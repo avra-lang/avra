@@ -1,0 +1,271 @@
+//! THE PLANNER: a comprehension head over a relation's whole set is a query. A head `for r in T.all(db)` whose static
+//! wears `@plans_all`, with a conjunct in its region — the `if` parts up to the next `for` — that compares the row's
+//! field to a value fixed for the walk (`r.f == v`, `v == r.f`, `r.f.contains(v)`), walks `T`'s static marked
+//! `@plans(f)`, asked of `db` and `v`, in place of the whole set. Every filter still runs, so the narrowed walk keeps
+//! the scan's meaning; the index is the type's own declaration, never a guess.
+//!
+//! THE TECHNIQUE: predicate pushdown into an index scan, access-path selection as System R chose it (Selinger et al.,
+//! "Access Path Selection in a Relational Database Management System", SIGMOD 1979) — without its cost model: the first
+//! qualifying conjunct in written order picks the lookup, never the most selective one.
+//!
+//! COST: a bucket read, O(bucket), in place of O(n) rows, asked once per head per outer turn — never more than the scan.
+//! The lookup a head walks is a question of the package, asked once for each file, head and field.
+//!
+//! THE LAW THE SWAP RESTS ON: a head is planned only where the lookup is proved to answer what the scan would, else it
+//! scans. The head binds its row alone: a place would be one in the lookup. The lookup is asked once, before the walk and
+//! whether or not a row stands, so its value is quiet — it neither traps, nor acts, nor runs a fn — is the same on every
+//! turn — read of nothing the walk binds or may write — and is never absent, which no bucket holds. And a scan asks each
+//! conjunct before that one of every row, so each is quiet too.
+use @std.engine.marks.{question}
+use @std.ir.{Operation, Reg}
+use @std.syntax.{SyntaxHead, made_type}
+use avra.{AVRA, AvraComp, AvraPostfix, AvraPrimary, AvraStep, parse_avra_rule_id_grouped, parse_avra_rule_id_postfix, parse_avra_rule_id_primary}
+use items.{AvraSourceFile, AvraTypeMember, avra_typing}
+use package.{AvraPackage}
+use types.{AvraLayers}
+use features.lists.planning.{PLANS, PLANS_ALL}
+use features.lists.voices.{plans_mark_unread}
+use layouts.{LIST, avra_element_type}
+use lowers.{AvraLowering, AvraStepAt}
+
+/// The rules of the nodes a quiet expression is made of.
+const QUIET: List<string> = ["expr", "binary", "test", "coalesced", "unary", "postfix", "step", "primary", "grouped", "str", "word", "ident", "bool_lit", "bool_not", "dotted"]
+
+/// The operations that neither trap nor act, whatever they are asked of.
+const QUIET_OPERATIONS: List<Operation> = [
+    Operation.Eq,
+    Operation.Ne,
+    Operation.Lt,
+    Operation.Le,
+    Operation.Gt,
+    Operation.Ge,
+    Operation.And,
+    Operation.Or,
+]
+
+/// The `List` member a list field's lookup answers.
+const CONTAINS: string = "contains"
+
+/// A relation scanned whole: its type, the node of the Db it is asked of.
+type AvraScanned = { head: SyntaxHead, db: int }
+
+/// A row field compared to a value fixed for the walk: the field, the value's node.
+type AvraAsked = { field: string, value: int }
+
+/// A head narrowed: the lookup static it walks, the node of the value it is asked of.
+type AvraPlan = { lookup: AvraTypeMember, value: int }
+
+export impl AvraLowering {
+    /// The lookup the comprehension head over `source` walks in its place, called; none where the head scans whole.
+    fn planned(source: int) -> Reg? {
+        let tree = self.file.meant.tree
+        let c? = self.comprehending else { return null }
+        let at? = tree.around(source) else { return null }
+        let head = AvraComp { tree: tree, at: at }
+        if head.source()?.at != source { return null }
+        let scan? = self.scanned(source) else { return null }
+        let unread = self.declared_members(scan.head).find((m) -> (m.marks.get(PLANS) ?? []).any(it.given_name() == null))
+        if unread != null {
+            return self.refuse(source, plans_mark_unread((unread!.marks.get(PLANS) ?? []).map(it.word()).join(", "), unread!.name))
+        }
+        if head.also() != null { return null }
+        let row? = head.bound()?.at else { return null }
+        let later = [AvraComp { tree: tree, at: p } for p in c.parts]
+        let walked = [at].concat(later.filter(it.source() != null).map(it.at)).flat_map((h) -> self.comp_binders(h))
+        let region = later.take_while(it.source() == null).map(it.expr()?.at).filter(it != null).map(it!)
+        let plan? = self.first_plan(scan.head, region.flat_map((cond) -> self.conjuncts(cond)), row, walked) else { return null }
+        let db? = self.lowered(scan.db) else { return null }
+        let value? = self.lowered(plan.value) else { return null }
+        let l? = self.laid(source) else { return null }
+        self.called(source, self.member_symbol(scan.head, plan.lookup.name, plan.lookup.package), [db, value], l)
+    }
+
+    /// The plan of the first of `conjuncts` a lookup of `head` answers; none where one before it is not quiet.
+    fn first_plan(head: SyntaxHead, conjuncts: List<int>, row: int, walked: List<int>) -> AvraPlan? {
+        for k in conjuncts {
+            let asked = self.asked_of(k, row, walked)
+            let plan = asked.find_map((a) -> self.plan_of(head, a))
+            if plan != null || asked.is_empty() && !self.quiet(k) { return plan }
+        }
+        null
+    }
+
+    /// The relation `source` scans whole: a call of its type's `@plans_all` static over one Db; none where it is another.
+    fn scanned(source: int) -> AvraScanned? {
+        let p? = self.postfix_at(source) else { return null }
+        let root? = self.root_of(p) else { return null }
+        let steps = p.step()
+        if steps.length != 2 || self.binds(root) { return null }
+        let named? = steps[0].named()?.written() else { return null }
+        let given = steps[1].argument()
+        if given.length != 1 { return null }
+        let head = self.static_head(AvraStepAt { node: root, held: false })
+        if !self.declared_members(head).any((m) -> m.name == named && m.marks.has(PLANS_ALL)) { return null }
+        let db? = given[0].expr()?.at else { return null }
+        AvraScanned { head: head, db: db }
+    }
+
+    /// The lookup of `head` that answers `a`, as the file's package answers it; none where `head` declares none for its
+    /// field.
+    fn plan_of(head: SyntaxHead, a: AvraAsked) -> AvraPlan? {
+        let m? = (self.plans)(head, a.field) else { return null }
+        AvraPlan { lookup: m, value: a.value }
+    }
+
+    /// Each member every declaration of `head` gives it, in the order declared.
+    fn declared_members(head: SyntaxHead) -> List<AvraTypeMember> { members_seen(self.declared, head) }
+
+    /// The binders the comprehension part `h` names: its key's and its element's definitions.
+    fn comp_binders(h: int) -> List<int> {
+        let c = AvraComp { tree: self.file.meant.tree, at: h }
+        [c.bound()?.at, c.also()?.at].filter(it != null).map(it!)
+    }
+
+    /// The one part the node `n` is, nothing done to it — parentheses may stand about it; none where `n` is more, or a `!` or
+    /// a `-` turns what it holds.
+    fn passed_through(n: int) -> int? {
+        let tree = self.file.meant.tree
+        let parts = tree.nodes_in(n)
+        if parts.length == 1 && (tree.rule_of(n) == parse_avra_rule_id_grouped || tree.operator_kinds(n).is_empty()) { parts[0] } else { null }
+    }
+
+    /// The conjuncts of the condition `n`, `&&` flattened.
+    fn conjuncts(n: int) -> List<int> {
+        let same = self.passed_through(n)
+        if same != null { return self.conjuncts(same!) }
+        let parts = self.file.meant.tree.nodes_in(n)
+        if parts.length == 2 && self.file.meant.tree.conjoins(n, avra_typing()) { return self.conjuncts(parts[0]).concat(self.conjuncts(parts[1])) }
+        [n]
+    }
+
+    /// Whether the call site `call` on the value at `receiver` reaches `List`'s own `contains`: what its resolution decided
+    /// is what that member is on a list of the receiver's elements — never a member a named list declares of its own.
+    fn calls_contains(receiver: int, call: int) -> bool {
+        let element? = avra_element_type(self.type_of(receiver), self.laying) else { return false }
+        let listed? = self.member_callee(made_type(LIST, [element]), CONTAINS).reaches() else { return false }
+        self.resolution.get(call)?.reaches() == listed
+    }
+
+    /// What the conjunct `k` asks of the row bound at `row`: the field an `==` compares to a fixed value on either side,
+    /// or the list field a `contains` asks of one; `walked` the binders the walk itself binds.
+    fn asked_of(k: int, row: int, walked: List<int>) -> List<AvraAsked> {
+        let sides = self.file.meant.tree.nodes_in(k)
+        if sides.length == 2 && self.operation_at(k) == Operation.Eq {
+            return [
+                a
+                for i in [0, 1]
+                for f in [self.row_field(sides[i], row)]
+                if f != null && self.steady(sides[1 - i], walked)
+                for a in [AvraAsked { field: f!, value: sides[1 - i] }]
+            ]
+        }
+        let p? = self.postfix_at(k) else { return [] }
+        let steps = p.step()
+        if steps.length != 3 || !self.reads_row(self.root_of(p) ?? -1, row) { return [] }
+        let field? = steps[0].named()?.written() else { return [] }
+        if !self.calls_contains(steps[0].at, steps[2].at) || steps[2].argument().length != 1 { return [] }
+        let v? = steps[2].argument()[0].expr()?.at else { return [] }
+        if self.steady(v, walked) { [AvraAsked { field: field, value: v }] } else { [] }
+    }
+
+    /// The field `n` reads of the row bound at `row` — `r.f` — none where it reads another thing.
+    fn row_field(n: int, row: int) -> string? {
+        let p? = self.postfix_at(n) else { return null }
+        let root? = self.root_of(p) else { return null }
+        let steps = p.step()
+        if steps.length != 1 || !self.reads_row(root, row) { return null }
+        steps[0].named()?.written()
+    }
+
+    /// Whether the node `n` reads the binding defined at `row`.
+    fn reads_row(n: int, row: int) -> bool { self.read_in(n) == row }
+
+    /// Whether the value at `v` is quiet and the same on every turn of the walk: never absent, reading nothing `walked`
+    /// binds and nothing a turn may write.
+    fn steady(v: int, walked: List<int>) -> bool {
+        !self.read_type(v).nullable() &&
+            self.quiet(v) &&
+            self.within(v).all((x) -> !walked.contains(self.reads.get(x) ?? -1) && !self.rewritable(x))
+    }
+
+    /// The nodes `n` stands for: each it holds, and itself.
+    fn within(n: int) -> List<int> { [x for x in n - self.file.meant.tree.size(n) + 1..n + 1] }
+
+    /// Whether what the name `x` reads may be written while the walk runs: a `mut` or a `state` binding, a seat that writes,
+    /// or `self` in a method that writes it.
+    fn rewritable(x: int) -> bool {
+        self.names_written(x) ||
+            self.written_seats.get().has(self.reads.get(x) ?? -1) ||
+            self.reads_receiver(x) && self.method_writes()
+    }
+
+    /// Whether asking the node `n` neither traps, nor acts, nor runs a fn: names, literals, fields and variants, and what
+    /// compares or joins them.
+    fn quiet(n: int) -> bool { self.within(n).all((x) -> self.quiet_at(x)) }
+
+    /// Whether the node `x`, what it holds aside, is quiet: a text holds nothing it would have to spell, an operation is
+    /// one that cannot trap, a path steps through fields alone.
+    fn quiet_at(x: int) -> bool {
+        let tree = self.file.meant.tree
+        let rule? = tree.rule_of(x) else { return true }
+        if !QUIET.contains(AVRA.names[rule]) { return false }
+        if AVRA.names[rule] == "str" { return tree.nodes_in(x).is_empty() }
+        if rule == parse_avra_rule_id_postfix { return self.quiet_path(AvraPostfix { tree: tree, at: x }) }
+        if rule == parse_avra_rule_id_primary { return self.quiet_name(x, AvraPrimary { tree: tree, at: x }.name()) }
+        if AVRA.names[rule] == "unary" { return tree.operator_text(x) != "-" }
+        tree.nodes_in(x).length < 2 || QUIET_OPERATIONS.any((o) -> self.operation_at(x) == o)
+    }
+
+    /// Whether the name `name` the node `x` reads, where it reads one, is quiet: a binding's or a type's, or a const's that
+    /// folds — any other const is made where it is first read.
+    fn quiet_name(x: int, name: string?) -> bool {
+        name == null ||
+            self.binds(x) ||
+            self.names_a_type(AvraStepAt { node: x, held: false }) ||
+            (self.folds)(self.named(name!)) != null
+    }
+
+    /// Whether each step of the path `p` is quiet.
+    fn quiet_path(p: AvraPostfix) -> bool {
+        let root? = self.root_of(p) else { return false }
+        let steps = p.step()
+        (0..steps.length).all((i) -> self.quiet_step(steps[i], AvraStepAt { node: if i == 0 { root } else { steps[i - 1].at }, held: i > 0 }))
+    }
+
+    /// Whether the step `s`, taken from `from`, reads a field of its own of what stands there, or a variant of the enum it
+    /// names — never a `state` field, which any holder may write.
+    fn quiet_step(s: AvraStep, from: AvraStepAt) -> bool {
+        let name? = s.named()?.written() else { return false }
+        let read = if self.names_a_type(from) {
+            self.declared_members(self.static_head(from)).filter(it.name == name)
+        } else {
+            self.members_on(self.read_type(from.node), name)
+        }
+        !read.is_empty() && read.all((m) -> m.property && !m.impl_fn && !m.stated)
+    }
+
+    /// The node a path starts from: its first part.
+    fn root_of(p: AvraPostfix) -> int? { self.file.meant.tree.nodes_in(p.at).first() }
+
+    /// The path at `n`, through nodes each nothing but its one part; none where none stands there.
+    fn postfix_at(n: int) -> AvraPostfix? {
+        let tree = self.file.meant.tree
+        if tree.rule_of(n) == parse_avra_rule_id_postfix { return AvraPostfix { tree: tree, at: n } }
+        let same? = self.passed_through(n) else { return null }
+        self.postfix_at(same)
+    }
+}
+
+export impl AvraPackage {
+    /// The static of `head` marked `@plans(field)` as the file `file` sees it; none where it declares none — asked once
+    /// for each file, head and field.
+    @question
+    fn plan_lookup(file: AvraSourceFile, head: SyntaxHead, field: string) -> AvraTypeMember? {
+        members_seen(self.file_layers(file), head).find((m) -> m.marks.get(PLANS)?.first()?.given_name() == field)
+    }
+}
+
+/// Each member every declaration of `head` among `layers` gives it, in the order declared.
+fn members_seen(layers: AvraLayers, head: SyntaxHead) -> List<AvraTypeMember> {
+    [m for by in layers.memberships(head) for ms in by.values() for m in ms]
+}

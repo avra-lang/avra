@@ -1,0 +1,91 @@
+// A method an annotation wraps is judged by the body its impl writes, as it stands in its file, whatever the wrapper made
+// of it holds.
+use @std.avrac.testing.{Judged, provided, said}
+use @std.test.{same}
+
+/// An annotation whose wrapper is longer than any file here, so nothing of it stands where the written body's does.
+const WRAPPER_PROVIDER: string = "use @std.meta.{Directive, Fn, name, wrapped}\nexport fn long(f: Fn) -> List<Directive> {\n    [Directive { twin: \"\", name: f.name, at: f.at, wraps: true, source: quote { fn \${f.name}(n: int) -> int {\n        let a = n + 1\n        let b = a + 1\n        let c = b + 1\n        let d = c + 1\n        let e = d + 1\n        let g = e + 1\n        let h = g + 1\n        self.\${wrapped(f)}(n) + h - h\n    } } }]\n}\nexport fn long_free(f: Fn) -> List<Directive> {\n    [Directive { twin: \"\", name: f.name, at: f.at, wraps: true, source: quote { fn \${f.name}(n: int) -> int { \${wrapped(f)}(n) } } }]\n}\nexport fn long_mut(f: Fn) -> List<Directive> {\n    [Directive { twin: \"\", name: f.name, at: f.at, wraps: true, source: quote { mut fn \${f.name}(n: int) -> int { self.\${wrapped(f)}(n) } } }]\n}\n"
+
+/// The type `T`, its one method of body `body` under `@<by>` with the word `word`, and what runs after.
+fn wrapped_over(body: string, after: string = "", by: string = "long", word: string = "fn") -> Judged {
+    provided(
+        "use @x.c.{${by}}\ntype T = { at: int }\nimpl T {\n    @${by}\n    ${word} m(n: int) -> int { ${body} }\n}\n${after}\n",
+        WRAPPER_PROVIDER,
+    )
+}
+
+/// What a free fn of body `body` says under the mark `mark`.
+fn free_kinds(mark: string, body: string) -> string {
+    wrapped_kinds(
+        provided(
+            "use @x.c.{long_free}\ntype T = { at: int }\n${mark}fn m(n: int) -> int { ${body} }\n",
+            WRAPPER_PROVIDER,
+        ),
+    )
+}
+
+/// Each thing said, by its kind, in the order said.
+fn wrapped_kinds(p: Judged) -> string { [d.kind for d in said(p)].join(" ") }
+
+/// What the same body says where nothing wraps it.
+fn unwrapped_kinds(body: string) -> string {
+    wrapped_kinds(
+        provided(
+            "use @x.c.{long}\ntype T = { at: int }\nimpl T {\n    fn m(n: int) -> int { ${body} }\n}\n",
+            WRAPPER_PROVIDER,
+        ),
+    )
+}
+
+spec "compiler/wrapped_method" {
+    given "a body with nothing wrong" {
+        then "says nothing, its wrapper's statements read as its own nowhere" { same(wrapped_kinds(wrapped_over("self.at + n")), "") }
+        then "nor one that binds what its wrapper doesn't" { same(wrapped_kinds(wrapped_over("let x = n * 2\n        x + self.at")), "") }
+        then "nor one that settles a const" { same(wrapped_kinds(wrapped_over("const K = 3\n        K + n + self.at")), "") }
+    }
+    given "a body with a mistake says what it does unwrapped" {
+        for body in [
+            "self.at + missing",
+            "self.nothing",
+            "\"text\"",
+            "self.at.upper()",
+            "let v? = 1 else { return 0 }\n        v + self.at",
+            "let v? = [n].first() else { 1 }\n        v + self.at",
+        ] {
+            then "${body}" { same(wrapped_kinds(wrapped_over(body)), unwrapped_kinds(body)) }
+        }
+    }
+    given "a free fn an annotation wraps" {
+        for body in ["T { at: n }.nothing", "n.upper()", "let v? = 1 else { return 0 }\n    v + n"] {
+            then "says what it does unwrapped: ${body}" { same(free_kinds("@long_free\n", body), free_kinds("", body)) }
+        }
+    }
+    given "whether it writes what it is called on" {
+        then "is read off the written body: a `let` refuses it" {
+            same(
+                wrapped_kinds(
+                    wrapped_over(
+                        "self.at = self.at + n\n        self.at",
+                        "let t = T { at: 1 }\nprintln(\"\${t.m(2)}\")",
+                        "long_mut",
+                        "mut fn",
+                    ),
+                ),
+                "type.receiver",
+            )
+        }
+        then "and a `mut` takes it" {
+            same(
+                wrapped_kinds(
+                    wrapped_over(
+                        "self.at = self.at + n\n        self.at",
+                        "mut t = T { at: 1 }\nlet _ = t.m(2)",
+                        "long_mut",
+                        "mut fn",
+                    ),
+                ),
+                "",
+            )
+        }
+    }
+}

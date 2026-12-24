@@ -1,0 +1,72 @@
+// Questions across cores: forked processes work them out into the shared store, and the asking process reads every
+// answer back by its trace, working out nothing itself; each answer is the one a single core makes. What an input's change
+// let go is worked out across cores again, as what never was.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.store.{EnginePath, disk_store, memory_store}
+use @std.io.{removed_tree, this_process}
+use @std.time.{now_ms}
+
+@Encoded
+type Number = { n: int }
+
+/// How many primes are below `n`: work enough to be worth a core.
+fn primes_below(n: int) -> int { [k for k in 2..n if (2..k).all(it * it > k || k % it != 0)].length }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "more",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _arguments) -> Number { n: 0 }.saved(),
+        },
+        primes_definition(),
+    ]
+}
+
+/// What `primes` is worked out by.
+fn primes_definition() -> EngineDefinition {
+    EngineDefinition {
+        query: "primes",
+        body_print: code_print("1"),
+        input: false,
+        run: (e, arguments) -> Number {
+            n: primes_below(Number.from_saved(arguments)!.n + Number.from_saved(e.asked(more()))!.n),
+        }
+            .saved(),
+    }
+}
+
+/// How many more than it was asked of each question looks at.
+fn more() -> EngineAsk { EngineQuestion { query: "more", arguments: "".bytes() }.keyed() }
+
+fn question(n: int) -> EngineAsk { EngineQuestion { query: "primes", arguments: Number { n: n }.saved() }.keyed() }
+
+/// This run's own directory.
+once fn run_base() -> string { "/tmp/avra-engine-cores-${this_process()}-${now_ms()}" }
+
+let questions = [question(2000 + i) for i in 0..40]
+let across = Engine.opened(disk_store(EnginePath("${run_base()}/store")), definitions())
+let answers = [Number.from_saved(b)!.n for b in across.all_asked(primes_definition(), questions, 4)]
+let alone = [Number.from_saved(Engine.opened(memory_store(), definitions()).asked(q))!.n for q in questions]
+println(
+    "${answers.length} answered across cores; each as one core answers: ${answers == alone}; worked out by the asking process: ${across.worked().filter(it == "primes").length}",
+)
+println(
+    "counted, whichever core did it: ${[w.computed for w in across.work_done() if w.of == "primes"].sum()}, ${[w.recomputed for w in across.work_done() if w.of == "primes"].sum()} of them again",
+)
+let before = across.worked().filter(it == "primes").length
+across.set(more(), Number { n: 500 }.saved())
+let again = [Number.from_saved(b)!.n for b in across.all_asked(primes_definition(), questions, 4)]
+println(
+    "after an edit, each moved: ${[n > answers[i] for i, n in again].all(it)}; worked out by the asking process: ${across.worked().filter(it == "primes").length - before}",
+)
+let full = Engine.opened(disk_store(EnginePath("${run_base()}/full")), definitions())
+full.worked_ahead(primes_definition(), questions, 4, room: -1)
+println(
+    "by cores that each end after one, as many as it takes: ${[Number.from_saved(full.asked(q))!.n for q in questions] == alone}, ${[w.computed for w in full.work_done() if w.of == "primes"].sum()} worked, by the asking process: ${full.worked().filter(it == "primes").length}",
+)
+let _ = removed_tree(run_base())

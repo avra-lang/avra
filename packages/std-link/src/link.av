@@ -1,0 +1,877 @@
+//! A PROGRAM'S IMAGE FROM ITS OBJECTS. A release is one file, linked whole. A development image is three: the STANDING file
+//! holds the program as it was laid, MOVED every unit that is otherwise since, and the image itself starts them — so an
+//! edit links what moved alone, and the system, which judges a file by its size, judges that small one. The standing file
+//! calls each unit through a slot, and the loader fills a moved one's with its new body before the program starts: no old
+//! body ever runs, so whatever a body keeps is kept by the new one alone. Mach-O's loader is told which body stands for
+//! which by a table of what moved (macho.av); ELF's gives a name to the first library that defines it, and what moved comes
+//! first.
+use @std.c.{CPackage, CWay}
+use @std.c.clang.{Ask, Clang}
+use @std.engine.drafts.{draft_of}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{engine, in_force, not_kept}
+use @std.engine.files.{EngineLocation, EnginePlace, file_text}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{question}
+use @std.engine.wall.{EngineWaited}
+use @std.io.{
+    draft_name,
+    read_bytes,
+    read_text,
+    exists,
+    identity,
+    list_dir,
+    make_dirs,
+    remove,
+    removed_tree,
+    renamed,
+    this_process,
+    write_bytes,
+}
+use @std.meta.{code_hash}
+use @std.path.{dir_of, file_name, joined_path}
+use @std.process.{Output, Tool, cmd, tool_at}
+use @std.test.{HostKind}
+use @std.text.{bytes_builder}
+use elf.{elf_symbols, is_elf}
+use file.{alone}
+use flags.{LinkFlags}
+use macho.{Replacement, is_macho, macho_symbols, replacing_object}
+use reason.{LaidReason}
+use symbols.{ENTRY, MOVED_SYMBOL, ObjectSymbols, standing_symbol, unit_symbol}
+use units.{LinkUnit, LinkedProgram, MovedUnit}
+
+/// What an image is for: an argument of every question that makes one, so the two kinds never share an answer.
+@Encoded
+export enum LinkKind {
+    /// One file that stands alone, optimized: what is shipped, timed, kept, or compared octet by octet.
+    Release
+    /// One run where it was built, over and over, between edits: not optimized, so an edit waits for no optimizer. A loop of
+    /// its own code takes some 1.6 times the instructions of one that stands alone, so nothing is timed by it.
+    Development
+}
+
+/// What an image is linked from: its kind, where it stands, its units (`parts` and `units`, a `LinkedProgram`), the words after
+/// them, then those that name libraries, those a file that stands alone is linked by too, and a print of all the
+/// words are and hold: the image is named by it, so it says nothing of where a file lies.
+export type LinkAsk = {
+    kind: LinkKind,
+    at: EngineLocation,
+    units: List<LinkUnit>,
+    parts: List<EngineHash> = [],
+    words: List<string>,
+    libraries: List<string>,
+    alone: List<string>,
+    around: string,
+}
+
+impl LinkAsk {
+    /// The units it links.
+    fn program() -> LinkedProgram { LinkedProgram { parts: self.parts, own: self.units } }
+}
+
+/// How an image was made.
+export enum LinkMade {
+    /// One file.
+    Whole
+    /// The standing file laid, and why.
+    Laid(reason: LaidReason)
+    /// These units beside the standing file.
+    Beside(units: List<string>)
+}
+
+impl LinkMade {
+    /// What is said of it.
+    fn told() -> string {
+        match self {
+            .Whole -> "one file",
+            .Laid(reason) -> "laid: ${reason.told()}",
+            .Beside([]) -> "nothing moved since it was laid",
+            .Beside(units) -> "moved since it was laid: ${units.join(", ")}",
+        }
+    }
+}
+
+/// The development image that stands, as it was laid: what it was linked around and from, its print, and which file its
+/// standing one is.
+@Encoded
+type ImageStanding = { around: EngineHash, linked: EngineHash, print: string, standing: int }
+
+/// The units that stand beside a standing file.
+@Encoded
+type ImageMoved = { units: List<LinkUnit> }
+
+/// THE STANDING of the image at `at`, the file `identity`: told by the link that left it, and none of any other file.
+@question
+fn image_standing(_at: EngineLocation, _identity: int) -> ImageStanding? { null }
+
+/// WHAT MOVED that the file `identity` at `at` holds: told by the link that wrote it, and none of any other file.
+@question
+fn image_moved(_at: EngineLocation, _identity: int) -> ImageMoved? { null }
+
+/// The image `ask` names, standing: how it was made.
+export fn linked_image(ask: LinkAsk) -> Result<LinkMade, string> {
+    let i = LinkedImage.of(ask)?
+    alone(
+        dir_of(i.path),
+        true,
+        () -> {
+            // a process that linked it while this one waited told what it left since this one read the store
+            in_force().store.refreshed()
+            i.linked()
+        },
+    ) ?? .Err("`${dir_of(i.path)}` cannot be held")
+}
+
+/// Whether so much stands beside the standing file of the image at `at` that it is to be laid again.
+export fn image_outgrown(at: EngineLocation) -> bool {
+    let was? = standing_at(at) else { return false }
+    (moved_at(moved_file(at, was.print)) ?? []).length > MOVED_UNITS
+}
+
+/// The standing file of the image `ask` names laid again with what moved in it, and loaded once, so the link after finds it
+/// and the program after waits for neither: whether it was. Links go on meanwhile, and one that ends first wins.
+export fn image_laid_again(ask: LinkAsk) -> Result<bool, string> {
+    let i = LinkedImage.of(ask)?
+    let was = i.stood() catch { return .Ok(false) }
+    // another process lays it
+    alone(file_of(i.path, was.print, STANDING), false, () -> i.laid_aside(was)) ?? .Ok(false)
+}
+
+/// The standing of the image at `at`, read of what the last link left: no answer is made from it.
+fn standing_at(at: EngineLocation) -> ImageStanding? { in_force().vouched_answer(.Unanswered, () -> standing_told(at)) }
+
+/// The units the file at `at` holds that moved, read as `standing_at` reads.
+fn moved_at(at: EngineLocation) -> List<LinkUnit>? { in_force().vouched_answer(.Unanswered, () -> moved_told(at)) }
+
+fn moved_told(at: EngineLocation) -> List<LinkUnit>? {
+    let identity? = in_force().identity_of(at) else { return null }
+    image_moved(at, identity)?.units
+}
+
+/// Where what moved stands beside the standing file of the print `print` of the image at `at`.
+fn moved_file(at: EngineLocation, print: string) -> EngineLocation { at with { path: file_of(at.path, print, MOVED) } }
+
+fn standing_told(at: EngineLocation) -> ImageStanding? {
+    let identity? = in_force().identity_of(at) else { return null }
+    image_standing(at, identity)
+}
+
+impl ImageStanding {
+    /// The program its standing file was linked from; none where the store lost it.
+    fn program() -> LinkedProgram? { LinkedProgram.from_saved(in_force().blob(self.linked)?) }
+}
+
+/// An image being linked, where it stands on this machine, and the hash of all it is linked around.
+type LinkedImage = { ask: LinkAsk, path: string, around: EngineHash }
+
+impl LinkedImage {
+    static fn of(ask: LinkAsk) -> Result<LinkedImage, string> {
+        let path? = in_force().on_disk(ask.at) else { fail "`${ask.at.path}` stands nowhere" }
+        .Ok(
+            LinkedImage {
+                ask: ask,
+                path: path,
+                around: hash("${ask.around}\n${laid_form()}".bytes()),
+            },
+        )
+    }
+
+    fn linked() -> Result<LinkMade, string> {
+        let e = in_force()
+        if self.ask.kind == LinkKind.Release || !self.interposes() { return e.step("the program linked whole", () -> self.whole()) }
+        match e.step("what moved linked beside the library", () -> self.beside()) {
+            .Ok(made) -> .Ok(made),
+            .Err(reason) -> e.step("the library linked whole: ${reason.told()}", () -> self.laid(reason)),
+        }
+    }
+
+    /// Whether this system's loader can put one body in place of another: its objects are of the format this one loads.
+    fn interposes() -> bool {
+        let o? = in_force().blob(self.ask.units.last()!.object) else { return false }
+        match HostKind.here() { .MachO -> is_macho(o), .Elf -> is_elf(o) }
+    }
+
+    // ── One file ──
+
+    fn whole() -> Result<LinkMade, string> {
+        self
+            .by_list(
+                self.objects()?,
+                (objects) -> linked_over(
+                    self.path,
+                    (out) -> clang(
+                        [objects, "-o", out]
+                            .concat(self.ask.alone)
+                            .concat(self.ask.words)
+                            .concat(self.ask.libraries),
+                    ),
+                ),
+            )?
+        self.let_go("")
+        .Ok(LinkMade.Whole)
+    }
+
+    // ── The standing file, and what moved ──
+
+    /// The standing file laid, nothing beside it yet, and the image made to start it.
+    fn laid(reason: LaidReason) -> Result<LinkMade, string> {
+        self.begun(self.prepared()?)?
+        .Ok(LinkMade.Laid(reason))
+    }
+
+    /// The standing file laid while `was` stands, and begun only where nothing linked the image meanwhile.
+    fn laid_aside(was: ImageStanding) -> Result<bool, string> {
+        let rows? = was.program()?.moved(self.ask.program()) else { return .Ok(false) }
+        // the program was written since: its own link says what it holds
+        if rows.map(it.unit) != moved_at(moved_file(self.ask.at, was.print)) { return .Ok(false) }
+        let before = self.files(was.print)
+        let next = self.prepared()?
+        if HostKind.here() == HostKind.MachO {
+            in_force()
+                .step(
+                    "the system's first-run check of the library laid",
+                    () -> self.judged(file_of(self.path, next.print, STANDING)),
+                )?
+        }
+        alone(dir_of(self.path), true, () -> self.begun_where(was.print, before, next)) ?? .Ok(
+            false,
+        )
+    }
+
+    /// `next` begun, where the files of the print `print` are still `before`: whether it was.
+    fn begun_where(print: string, before: List<int?>, next: ImageStanding) -> Result<bool, string> {
+        if self.files(print) != before {
+            self.given_up(next)
+            return .Ok(false)
+        }
+        self.begun(next)?
+        .Ok(true)
+    }
+
+    /// The files of `next`, which nothing starts, gone: where another process laid the same print since, they are its own.
+    fn given_up(next: ImageStanding) {
+        if identity(file_of(self.path, next.print, STANDING)) != next.standing { return }
+        for kind in [STANDING, MOVED] { let _ = remove(file_of(self.path, next.print, kind)) }
+    }
+
+    /// Which files the image of the print `print` is now.
+    fn files(print: string) -> List<int?> {
+        [
+            identity(self.path),
+            identity(file_of(self.path, print, STANDING)),
+            identity(file_of(self.path, print, MOVED)),
+        ]
+    }
+
+    /// The standing file of these units and what stands beside it, under their own print: nothing starts them yet.
+    fn prepared() -> Result<ImageStanding, string> {
+        let linked = in_force().kept(self.ask.program().saved())
+        let print = hash("${self.around.spelled()}\n${linked.spelled()}".bytes()).spelled()
+        let standing = file_of(self.path, print, STANDING)
+        let units = self.units()?
+        self
+            .by_list(
+                self.objects()?,
+                (objects) -> written_aside(
+                    "${standing}.names",
+                    names_laid([n for u in units for n in u.defined()]).bytes(),
+                    (names) -> linked_over(
+                        standing,
+                        (out) -> clang(
+                            [objects, "-o", out]
+                                .concat(named_words(names, standing))
+                                .concat(laid_words())
+                                .concat(self.ask.words)
+                                .concat(self.ask.libraries),
+                        ),
+                    ),
+                ),
+            )?
+        standing_symbols_kept(standing)
+        let moved = file_of(self.path, print, MOVED)
+        self.moved_linked([], standing, moved)?
+        .Ok(
+            ImageStanding {
+                around: self.around,
+                linked: linked,
+                print: print,
+                standing: identity(standing) ?? 0,
+            },
+        )
+    }
+
+    /// The image made to start the files of `next`, every other print's gone.
+    fn begun(next: ImageStanding) -> Result<string, string> {
+        let moved = file_of(self.path, next.print, MOVED)
+        let standing = file_of(self.path, next.print, STANDING)
+        let path = match HostKind.here() {
+            .MachO -> {
+                let start = started("start.c")?
+                linked_over(
+                    self.path,
+                    (out) -> clang(
+                        [
+                            start,
+                            "-o",
+                            out,
+                            "-Wl,-weak_library,${moved}",
+                            "-Wl,-weak_library,${standing}",
+                        ],
+                    ),
+                )?
+            },
+            .Elf -> self.written(moved, [])?,
+        }
+        self.let_go(next.print)
+        self.left(next, [])
+        .Ok(path)
+    }
+
+    /// The image of an ELF program written, to start the file `moved`, which holds `units`: another program is other octets.
+    fn written(moved: string, units: List<LinkUnit>) -> Result<string, string> {
+        let holds = hash(ImageMoved { units: units }.saved()).spelled()
+        linked_over(self.path, (out) -> starting(out, "\n${holds}\n${file_name(moved)}"))
+    }
+
+    /// The library at `path` loaded once, by a program that does nothing else: the system's first-run check runs whole, on
+    /// the very file a program will use, only sooner.
+    fn judged(path: string) -> Result<string, string> {
+        let loads = drafted("${self.path}.loads")
+        clang([started("load.c")?, "-o", loads])?
+        let said = ran(tool_at("loads", loads), [path])
+        let _ = remove(loads)
+        said
+    }
+
+    /// What moved since the standing file was laid, linked beside it; or why it is to be laid again.
+    fn beside() -> Result<LinkMade, LaidReason> {
+        let was = self.stood()?
+        if was.around != self.around { fail LaidReason.Around }
+        let linked? = was.program() else { fail LaidReason.Lost }
+        let rows? = linked.moved(self.ask.program()) else { fail LaidReason.Lost }
+        let units = rows.map(it.unit)
+        let standing = file_of(self.path, was.print, STANDING)
+        let moved = file_of(self.path, was.print, MOVED)
+        let _ = self.moved_linked(rows, standing, moved) catch why -> { fail LaidReason.Unlinked(why) }
+        if HostKind.here() == HostKind.Elf { let _ = self.written(moved, units) catch why -> { fail LaidReason.Unlinked(why) } }
+        self.left(was, units)
+        .Ok(LinkMade.Beside(units.map(it.name)))
+    }
+
+    /// The standing of the image that stands, read of what the last link left: neither is what this one is made from.
+    fn stood() -> Result<ImageStanding, LaidReason> {
+        let was? = standing_at(self.ask.at) else { fail LaidReason.Unknown }
+        if identity(file_of(self.path, was.print, STANDING)) != was.standing { fail LaidReason.Unknown }
+        .Ok(was)
+    }
+
+    /// The file at `to` linked of `rows`, each in place of the one `standing` holds.
+    fn moved_linked(rows: List<MovedUnit>, standing: string, to: string) -> Result<string, string> {
+        match HostKind.here() {
+            .MachO -> self.moved_told(rows, standing, to),
+            .Elf -> self.moved_first(rows, standing, to),
+        }
+    }
+
+    /// It for a loader that is told which body stands for which: by a table of what moved.
+    fn moved_told(rows: List<MovedUnit>, standing: string, to: string) -> Result<string, string> {
+        let like? = in_force().blob(self.ask.units.last()!.object) else { fail "the store lost the entry's object" }
+        let replacing = [Replacement { by: unit_symbol(n, HostKind.MachO), of: standing_symbol(n) } for r in rows for n in r.stood]
+        let objects = [placed(r.unit)? for r in rows]
+        let ld = linker_found()?
+        let pairs_object = replacing_object(replacing, MOVED_SYMBOL, like)
+        let why = match in_force()
+            .step(
+                "what moved linked in this process",
+                () -> self.linked_here(rows, objects, pairs_object, standing, to, ld),
+            ) { .Ok(at) -> { return .Ok(at) }, .Err(why) -> why }
+        in_force()
+            .step(
+                "the link, by ld: ${why}",
+                () -> self.linked_by_ld(pairs_object, objects, standing, to, ld),
+            )
+    }
+
+    /// It for a loader that gives a name to the first library that defines it: what moved, which loads the standing file
+    /// after itself.
+    fn moved_first(rows: List<MovedUnit>, standing: string, to: string) -> Result<string, string> {
+        let objects = [placed(r.unit)? for r in rows]
+        let why = match in_force()
+            .step(
+                "what moved linked in this process",
+                () -> if self.held_by_standing(rows, standing) {
+                    linked_over(
+                        to,
+                        (out) -> lld(
+                            to,
+                            ["-shared", "-o", out]
+                                .concat(first_words(to))
+                                .concat(objects)
+                                .concat([standing]),
+                        ),
+                    )
+                } else {
+                    .Err(NOT_HELD)
+                },
+            ) { .Ok(at) -> { return .Ok(at) }, .Err(why) -> why }
+        in_force()
+            .step(
+                "the link, by clang: ${why}",
+                () -> linked_over(
+                    to,
+                    (out) -> clang(
+                        ["-shared", "-w", "-Wl,-z,defs", "-o", out]
+                            .concat(first_words(to).map("-Wl,${it}"))
+                            .concat(objects)
+                            .concat([standing])
+                            .concat(self.ask.libraries),
+                    ),
+                ),
+            )
+    }
+
+    /// What moved linked by the linker run as a program, beside the standing file and every library: it says what is missing.
+    fn linked_by_ld(
+        pairs_object: Bytes,
+        objects: List<string>,
+        standing: string,
+        to: string,
+        ld: Linker,
+    ) -> Result<string, string> {
+        written_aside(
+            "${to}.pairs",
+            pairs_object,
+            (pairs) -> linked_over(
+                to,
+                (out) -> ld
+                    .run(
+                        ["-o", out, "-install_name", beside_program(to), pairs]
+                            .concat(objects)
+                            .concat([standing])
+                            .concat(self.ask.libraries),
+                    ),
+            ),
+        )
+    }
+
+    /// The standing files of every print but `print`, and what moved beside them, gone.
+    fn let_go(print: string) {
+        let dir = dir_of(self.path)
+        let name = self.path.substring(dir.length + 1, self.path.length)
+        for f in list_dir(dir) catch [] {
+            if f.starts_with("${name}-") &&
+                f.ends_with(library()) &&
+                (print == "" || !f.contains(print)) { let _ = remove(joined_path(dir, f)) }
+        }
+    }
+
+    /// `standing` told of the image as it now stands and `units` of what moved, and read: the answer being made holds them,
+    /// and what they name. Worked out by the link before they are told, so each reads the code that links.
+    fn left(standing: ImageStanding, units: List<LinkUnit>) {
+        let e = in_force()
+        e.kept_too(standing.linked)
+        // a part an edit moves is held by its question no more, and the next link reads what stood in it
+        for p in standing.program()?.parts ?? [] { e.kept_too(p) }
+        let moved = moved_file(self.ask.at, standing.print)
+        let image? = e.identity_of(self.ask.at) else { return }
+        let file? = e.identity_of(moved) else { return }
+        e
+            .settled(
+                image_standing_question(self.ask.at, image),
+                () -> {
+                    let _ = code_hash(linked_image)
+                    image_standing_answer(standing)
+                },
+            )
+        e
+            .settled(
+                image_moved_question(moved, file),
+                () -> {
+                    let _ = code_hash(linked_image)
+                    image_moved_answer(ImageMoved { units: units })
+                },
+            )
+        let _ = image_standing(self.ask.at, image)
+        let _ = image_moved(moved, file)
+        e.left(moved)
+        e.left(self.ask.at with { path: file_of(self.ask.at.path, standing.print, STANDING) })
+    }
+
+    /// Every unit's object, a line each; one that several units are in, once.
+    fn objects() -> Result<string, string> {
+        .Ok(
+            [placed(u)? for u in (self.units()?).distinct_by(it.object)].map("\"${it}\"").join("\n"),
+        )
+    }
+
+    /// Every unit it links, in order. Where the store lost a part, every answer that named it is let go, as of an object
+    /// lost: asked again, the program is made again.
+    fn units() -> Result<List<LinkUnit>, string> {
+        let units? = self.ask.program().units() else {
+            in_force().lost_let_go()
+            fail "the store lost what a file of the program links"
+        }
+        .Ok(units)
+    }
+
+    /// `act` given the word clang reads `words` by: a program's objects outrun an argument list.
+    fn by_list(words: string, act: fn(string) -> Result<string, string>) -> Result<string, string> {
+        written_aside("${self.path}.objects", words.bytes(), (at) -> act("@${at}"))
+    }
+}
+
+// ── Where each file stands ──
+
+/// What each file beside the image is named with, after the image's own name and its print: a pair of another print is
+/// other files, so no wrong two are ever loaded together.
+const STANDING: string = ".standing"
+
+const MOVED: string = ".moved"
+
+/// What a library's file ends in here.
+fn library() -> string { LinkFlags.library(HostKind.here()) }
+
+fn file_of(image: string, print: string, kind: string) -> string { "${image}-${print}${kind}${library()}" }
+
+/// `path` as the loader finds it: beside the program that runs.
+fn beside_program(path: string) -> string { "@executable_path/${path.substring(dir_of(path).length + 1, path.length)}" }
+
+/// This process's draft of the file at `path`, beside it.
+fn drafted(path: string) -> string { draft_name(path, this_process(), 0) }
+
+/// `act` given a file of this process's own beside `near` that holds `octets`, gone after.
+fn written_aside(near: string, octets: Bytes, act: fn(string) -> Result<string, string>) -> Result<
+    string,
+    string,
+> {
+    let at = drafted(near)
+    let _ = write_bytes(at, octets) catch e -> { fail e.describe().message }
+    let made = act(at)
+    let _ = remove(at)
+    made
+}
+
+/// The file at `path` as `link` writes it, published whole. A linker signs a file by the name it writes it under, so it
+/// writes under the file's own, in a directory of this process beside it: the same objects are the same octets.
+fn linked_over(path: string, link: fn(string) -> Result<string, string>) -> Result<string, string> {
+    let dir = drafted(path)
+    let _ = make_dirs(dir) catch e -> { fail e.describe().message }
+    let out = joined_path(dir, file_name(path))
+    let made = match link(out) { .Ok(_) -> moved_over(out, path), .Err(why) -> .Err(why) }
+    let _ = removed_tree(dir)
+    made
+}
+
+fn moved_over(draft: string, path: string) -> Result<string, string> { renamed(draft, path) catch e -> { fail e.describe().message } }
+
+/// How many units may stand beside a standing file before it is laid again.
+const MOVED_UNITS: int = 64
+
+// ── The linker ──
+
+/// The name this package's own C is placed under.
+export const LINK_PACKAGE: string = "@std/link"
+
+/// The words a standing file is linked by: every call between units goes through a slot the loader may fill anew, and each
+/// name a moved unit may read is told, C++'s own left out. ELF's loader fills a slot at its first call, and its linker lets
+/// a library leave a name to nobody unless it is told.
+fn laid_words() -> List<string> {
+    let unreached = LinkFlags.unreached(HostKind.here())
+    match HostKind.here() {
+        .MachO -> ["-w", "-dynamiclib", unreached, "-Wl,-interposable", "-Wl,-unexported_symbol,__Z*"],
+        .Elf -> ["-w", "-shared", unreached, "-Wl,-z,lazy", "-Wl,-z,defs"],
+    }
+}
+
+/// The names a moved unit may stand in place of, `units`, as the linker reads them: Mach-O's each given its second name;
+/// ELF's left to the loader to give, where it binds every other to the standing file's own.
+fn names_laid(units: List<string>) -> string {
+    let host = HostKind.here()
+    match host {
+        .MachO -> units.map((n) -> "${unit_symbol(n, host)} ${standing_symbol(n)}\n").join(""),
+        .Elf -> "{\n${units.map((n) -> "\"${unit_symbol(n, host)}\";\n").join("")}};\n",
+    }
+}
+
+/// The words that hand the linker those names, read at `names`, and name the file `standing` as a program loads it.
+fn named_words(names: string, standing: string) -> List<string> {
+    match HostKind.here() {
+        .MachO -> ["-Wl,-alias_list,${names}", "-Wl,-install_name,${beside_program(standing)}"],
+        .Elf -> ["-Wl,--dynamic-list=${names}", "-Wl,-soname,${file_name(standing)}"],
+    }
+}
+
+/// ELF's linker's words for what moved, loaded as `to`: the standing file is found beside it.
+fn first_words(to: string) -> List<string> { ["--eh-frame-hdr", "--hash-style=gnu", "-zlazy", "-soname=${file_name(to)}", "-rpath=\$ORIGIN"] }
+
+/// How this package lays a standing file: one laid otherwise, by another compiler, is laid again.
+fn laid_form() -> string {
+    let start = file_text(EnginePlace.Package(LINK_PACKAGE).at("src/start/start.c")) ?? ""
+    laid_words().concat([standing_symbol(ENTRY), MOVED_SYMBOL, start]).join("\n")
+}
+
+/// The object of this package's program `name`.
+fn started(name: string) -> Result<string, string> {
+    let c = CPackage { name: LINK_PACKAGE, way: CWay {}, directories: ["src/start"] }
+    match c.unit("src/start/${name}").object() {
+        .Ok(o) -> .Ok(o.path),
+        .Err(e) -> .Err(e.describe().message),
+    }
+}
+
+/// The program an ELF image starts as, which reads what to load after its own octets: linked once, whatever it starts.
+@question
+fn start_linked() -> Result<EngineHash, string> {
+    let made = start_made()
+    if made is .Err { not_kept() }
+    made
+}
+
+fn start_made() -> Result<EngineHash, string> {
+    let draft = draft_of("start")
+    clang([started("start.c")?, "-o", draft, "-ldl"])?
+    let kept? = in_force().kept_draft(draft) else { fail "the program an image starts as was not kept" }
+    .Ok(kept)
+}
+
+/// An image written at `out`, `told` after the program it starts as: what it holds, then the file beside it that moved.
+fn starting(out: string, told: string) -> Result<string, string> {
+    let start? = in_force().blob(start_linked()?) else { fail "the store lost the program an image starts as" }
+    let lines = told.bytes()
+    let w = bytes_builder(start.length + lines.length)
+    w.run(start)
+    w.run(lines)
+    let _ = write_bytes(out, w.built(0)) catch e -> { fail e.describe().message }
+    if avra_link_runnable(out) != 0 { fail "`${out}` cannot be made to run" }
+    .Ok(out)
+}
+
+extern fn avra_link_runnable(path: string) -> int
+
+/// The words what moved is linked by: a library, saying each file of an archive it took, and naming no library it reads
+/// nothing of.
+const BESIDE: List<string> = ["-dylib", "-w", "-why_load", "-dead_strip_dylibs"]
+
+/// `words` run by clang, linked by `ld.lld` where it stands beside clang — saving the system linker's slow walk over
+/// thousands of unit objects — and by the driver's own linker where none does (Apple's ld64 links its own).
+fn clang(words: List<string>) -> Result<string, string> {
+    let found = match Clang.found(CWay {}) { .Ok(c) -> c, .Err(e) -> { fail e.describe().message } }
+    let fast = if !found.apple && exists(joined_path(dir_of(found.tool.path), "ld.lld")) { ["-fuse-ld=lld"] } else { [] }
+    ran(found.tool, fast.concat(words))
+}
+
+/// The linker clang runs, and the words it always gives it.
+@Encoded
+type Linker = { path: string, words: List<string> }
+
+impl Linker {
+    /// What moved, linked: refused where it took a file of an archive, whose state would then be kept twice.
+    fn run(words: List<string>) -> Result<string, string> {
+        let o = said(tool_at("ld", self.path), self.words.concat(BESIDE).concat(words))?
+        let loads = o.stderr.trim()
+        if loads.is_empty() { .Ok(loads) } else { .Err(loads) }
+    }
+}
+
+/// THE LINKER, asked of clang by a link it only tells: run straight, it spends no time on clang's own start.
+@question
+fn linker() -> Linker? {
+    let found = Clang.found(CWay {}) catch { return null }
+    let said = found
+        .answer(Ask { words: ["-###", "-dynamiclib", "-o", UNNAMED, "-l${UNNAMED}"] }, UNNAMED) catch { return null }
+    let words = said.err.trim().split("\n").last()!.trim().split("\" \"").map(it.replace("\"", ""))
+    let out = words.index_of(UNNAMED)
+    if out < 1 { return null }
+    Linker {
+        path: words[0],
+        // the kind of file and what it is made of are each link's own to say
+        words: words
+            .take(out - 1)
+            .drop(1)
+            .filter(it != "-dylib")
+            .concat(words.drop(out + 1).filter(it != "-l${UNNAMED}")),
+    }
+}
+
+fn linker_found() -> Result<Linker, string> {
+    let l? = linker() else { fail "clang names no linker it runs" }
+    .Ok(l)
+}
+
+/// What the link clang only tells is made of and makes.
+const UNNAMED: string = "unnamed"
+
+fn ran(tool: Tool, words: List<string>) -> Result<string, string> { .Ok((said(tool, words)?).stdout) }
+
+/// What `tool` said of `words`; where it failed, everything it said of why, since the names a link wants follow its first line.
+fn said(tool: Tool, words: List<string>) -> Result<Output, string> {
+    match in_force().waited(EngineWaited.Tools, () -> cmd(tool, words).run()) {
+        .Ok(o) -> .Ok(o),
+        .Err(.Failed(_, o)) -> .Err(o.stderr.trim()),
+        .Err(e) -> .Err(e.describe().message),
+    }
+}
+
+/// The object of `u` as a file of its own.
+fn placed(u: LinkUnit) -> Result<string, string> {
+    match in_force().placed(u.object) {
+        .At(at) -> .Ok(at.of),
+        .Unheld -> .Err("the store holds no object of `${u.name}`"),
+        .Unwritten -> .Err("the object of `${u.name}` could not be placed"),
+        .Unleased(why) -> .Err("the object of `${u.name}` is held by no lease: ${why}"),
+    }
+}
+
+impl LinkedImage {
+    /// What moved linked by the linker in this process: the moved objects and the pairs alone, every other name left to the
+    /// images the program loads first. It fails, saying why, where no lld stands here, where the standing file's names are
+    /// not told, or where a moved object names what neither it nor the standing file holds: the linker run as a program then
+    /// links it, and says what is missing.
+    fn linked_here(
+        rows: List<MovedUnit>,
+        objects: List<string>,
+        pairs_object: Bytes,
+        standing: string,
+        to: string,
+        ld: Linker,
+    ) -> Result<string, string> {
+        if !self.held_by_standing(rows, standing) { fail NOT_HELD }
+        let words? = ld.own_words() else { fail "the linker names no machine" }
+        let system = drafted("${to}.system.tbd")
+        let _ = write_bytes(system, system_stub(words[2]).bytes()) catch e -> { fail e.describe().message }
+        let pairs = drafted("${to}.pairs")
+        let _ = write_bytes(pairs, pairs_object) catch e -> { fail e.describe().message }
+        let made = linked_over(
+            to,
+            (out) -> lld(
+                to,
+                words
+                    .concat(
+                        [
+                            "-o",
+                            out,
+                            "-install_name",
+                            beside_program(to),
+                            "-undefined",
+                            "dynamic_lookup",
+                            pairs,
+                            system,
+                        ],
+                    )
+                    .concat(objects),
+            ),
+        )
+        let _ = remove(pairs)
+        let _ = remove(system)
+        made
+    }
+
+    /// Whether every name the moved objects of `rows` leave to another is one the standing file at `standing` defines or is
+    /// itself given: told when the standing file was laid.
+    fn held_by_standing(rows: List<MovedUnit>, standing: string) -> bool {
+        let told? = in_force().named_blob(standing_symbols_key(standing)) else { return false }
+        let moved = [m! for r in rows for o in [in_force().blob(r.unit.object)] if o != null for m in [object_symbols(o!)] if m != null]
+        if moved.length != rows.length { return false }
+        let defined = moved.flat_map(it.defined)
+        let wanted = [n for m in moved for n in m.needed if !defined.contains(n)]
+        wanted.all((n) -> in_set(told, n))
+    }
+}
+
+impl Linker {
+    /// The words this linker is run with that say what it makes for which machine, and none that name what it reads.
+    fn own_words() -> List<string>? {
+        let arch = self.words.index_of("-arch")
+        let platform = self.words.index_of("-platform_version")
+        if arch < 0 || platform < 0 || platform + 3 >= self.words.length { return null }
+        ["-dylib", "-arch", self.words[arch + 1]].concat(self.words.drop(platform).take(4))
+    }
+}
+
+/// The names the standing file at `standing` defines or is given, told in the store for each link beside it to read.
+fn standing_symbols_kept(standing: string) {
+    let octets = read_bytes(standing) catch { return }
+    let told? = object_symbols(octets) else { return }
+    in_force()
+        .store
+        .name(
+            standing_symbols_key(standing),
+            in_force().store.kept(name_set(told.defined.concat(told.needed))),
+        )
+}
+
+/// The name the store tells what the standing file at `standing` defines and is given under.
+fn standing_symbols_key(standing: string) -> EngineHash { hash("names standing in ${standing}".bytes()) }
+
+/// The external symbols of `file`, of either format.
+fn object_symbols(file: Bytes) -> ObjectSymbols? { macho_symbols(file) ?? elf_symbols(file) }
+
+/// Why the linker in this process is not asked.
+const NOT_HELD: string = "a moved object names what the standing file does not hold, or its names are not told"
+
+/// lld run in this process with `words`, its drafts beside `near`.
+fn lld(near: string, words: List<string>) -> Result<string, string> {
+    let said = drafted("${near}.said")
+    let made = written_aside(
+        "${near}.words",
+        words.map("${it}\n").join("").bytes(),
+        (listed) -> match avra_link_lld(listed, said) {
+            0 -> .Ok(""),
+            2 -> .Err("no lld stands where LLVM_PREFIX and LLD_PREFIX say"),
+            rest -> .Err("lld refused: ${(read_text(said) catch "").trim()}"),
+        },
+    )
+    let _ = remove(said)
+    made
+}
+
+extern fn avra_link_lld(words: string, said: string) -> int
+
+/// The system's library as a stub for `arch`: its name and none of its names, so what moved loads it and binds every name
+/// where the program finds it.
+fn system_stub(arch: string) -> string {
+    "--- !tapi-tbd\ntbd-version: 4\ntargets: [ ${arch}-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\ncurrent-version: 1356\n...\n"
+}
+
+/// `names` as a set read where it lies: an open-addressed table of each name's hash, eight octets a slot, twice as many
+/// slots as names and a power of two, an empty slot zero. Asking it of a name reads a slot or two.
+fn name_set(names: List<string>) -> Bytes {
+    mut slots = 2
+    while slots < 2 * names.length { slots = slots * 2 }
+    mut held = [0 for _s in 0..slots]
+    for n in names {
+        let h = name_hash(n)
+        mut at = h & slots - 1
+        while held[at] != 0 && held[at] != h { at = at + 1 & slots - 1 }
+        held.set(at, h)
+    }
+    let out = bytes_builder(slots * 8)
+    for h in held { for i in 0..8 { out.octet((h >> 8 * i) & 255) } }
+    out.built(0)
+}
+
+/// Whether the set `set` (`name_set`) holds `name`.
+fn in_set(set: Bytes, name: string) -> bool {
+    let slots = set.length / 8
+    if slots == 0 { return false }
+    let h = name_hash(name)
+    mut at = h & slots - 1
+    while true {
+        let held = slot_at(set, at)
+        if held == h { return true }
+        if held == 0 { return false }
+        at = at + 1 & slots - 1
+    }
+    false
+}
+
+/// The eight octets of slot `at` of a set, the least first.
+fn slot_at(set: Bytes, at: int) -> int {
+    mut n = 0
+    for i in 0..8 { n = n | (set.at(at * 8 + i) << 8 * i) }
+    n
+}
+
+/// A name's hash as a set holds it: never zero, which marks an empty slot.
+fn name_hash(name: string) -> int { hash(name.bytes()).low | 1 }

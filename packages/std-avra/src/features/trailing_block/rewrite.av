@@ -1,0 +1,98 @@
+//! TRAILING_BLOCK'S READING: a block written after a name is a trailing block call where the name is no type, and a
+//! record literal or an instance where it is; the meant tree is read so before typing.
+use @std.syntax.{SyntaxFill, SyntaxMeant, SyntaxRuleId, SyntaxTree}
+use avra.{
+    AVRA,
+    AvraInstance,
+    avra_sugars,
+    parse_avra_rule_id_assign,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_named_trail,
+    parse_avra_rule_id_record,
+    parse_avra_token_id_name,
+}
+use names.{AVRA_SCOPING}
+
+/// `m` with each record literal whose name is no type read as the trailing block call on the value it names, so
+/// `each { it + 1 }` and `cli { sweep_spec() }` both read as written. `known` says whether a name names a type.
+export fn bare_trails(m: SyntaxMeant, known: fn(string) -> bool) -> SyntaxMeant {
+    blocks_called(
+        m,
+        known,
+        record_word,
+        parse_avra_rule_id_named_trail,
+        (inner) -> bare_trails(inner, known),
+    )
+}
+
+/// `m` with each instance standing as a statement whose word is no type — `handle { "ok" }` — read as the value it is, a
+/// trailing block call: read once each list slot an instance's block names is filled, a slot's word being no type either.
+export fn instances_called(m: SyntaxMeant, known: fn(string) -> bool) -> SyntaxMeant {
+    blocks_called(
+        m,
+        known,
+        called_word,
+        parse_avra_rule_id_assign,
+        (inner) -> instances_called(bare_trails(inner, known), known),
+    )
+}
+
+/// `m` with each block after a bare word that `known` says is no type read again as the rule `into`, what it holds read
+/// so by `again`; `word` says the bare word of a node, none for one that is no such block.
+fn blocks_called(
+    m: SyntaxMeant,
+    known: fn(string) -> bool,
+    word: fn(SyntaxTree, int) -> string?,
+    into: SyntaxRuleId,
+    again: fn(SyntaxMeant) -> SyntaxMeant,
+) -> SyntaxMeant {
+    let t = m.tree
+    let quoted = t.quoted(AVRA_SCOPING)
+    mut fills: Map<int, SyntaxFill> = {}
+    for e in 0..t.count() {
+        if quoted[e] { continue }
+        let name? = word(t, e) else { continue }
+        if known(name) { continue }
+        let made = AVRA.parsed_as(t.text_of(e), into)
+        if made.broken() { continue }
+        let inner = again(AVRA.meant(made, avra_sugars()))
+        fills.set(e, SyntaxFill { tree: inner.tree, stands_for: trail_stands(t, e, inner.tree) })
+    }
+    if fills.is_empty() { return m }
+    m.replaced(fills)
+}
+
+/// The word of the record `e` of `t` where its block follows the name alone — no type arguments, no hole — else none.
+fn record_word(t: SyntaxTree, e: int) -> string? {
+    if t.rule_of(e) != parse_avra_rule_id_record { return null }
+    let kids = t.children(e).filter((c) -> t.significant_at(c))
+    if kids.length < 2 || t.kind(kids[0]) != parse_avra_token_id_name { return null }
+    if t.text_of(kids[1]) == "{" { t.text_of(kids[0]) } else { null }
+}
+
+/// The word of the instance `e` of `t` where its block follows the word alone — no type arguments, no name bound — else
+/// none.
+fn called_word(t: SyntaxTree, e: int) -> string? {
+    if t.rule_of(e) != parse_avra_rule_id_instance { return null }
+    let i = AvraInstance { tree: t, at: e }
+    if i.targs() != null || i.bound() != null { null } else { i.name() }
+}
+
+/// Where each entry of the node `e` of `t` as rewritten stands in `t`, by its text span inside `e`'s; none where
+/// `t` holds no entry of that span.
+fn trail_stands(t: SyntaxTree, e: int, made: SyntaxTree) -> List<int> {
+    let whole? = t.span_of(e) else { return [] }
+    mut by: Map<string, int> = {}
+    for i in 0..t.count() {
+        let s? = t.span_of(i) else { continue }
+        if s.from < whole.from || s.to > whole.to { continue }
+        let key = "${s.from - whole.from}:${s.to - whole.from}"
+        if !by.has(key) { by.set(key, i) }
+    }
+    mut out: List<int> = []
+    for i in 0..made.count() {
+        let s = made.span_of(i)
+        if s == null { out.push(-1) } else { out.push(by.get("${s!.from}:${s!.to}") ?? -1) }
+    }
+    out
+}

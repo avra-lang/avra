@@ -1,0 +1,188 @@
+// `avra2 test`, end to end: a package on disk, its specs made, linked in memory, run and told, each run a process of
+// its own.
+use @avra.cli.commands.{Specs}
+use @std.avrac.compiler.place.{Place}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.path.{dir_of}
+use @std.test.{Child, Plain, facts, same}
+use tests_run.{InMemory, Ran, tested}
+
+/// What a run printed, and how it ended.
+type Said = { text: string, end: string }
+
+extern fn setenv(name: string, value: string, over: i32) -> i32
+
+/// What every package this process puts on disk stands under.
+fn run_base() -> string { "/tmp/avra2-test/${this_process()}" }
+
+/// What a setup's runs made, let go: its cases read what they said.
+fn tidied() { let _ = removed_tree("${run_base()}-cache") }
+
+/// A package of the file of specs that says `file` (and a second saying `beside`, where it says anything), run as `word`
+/// asks.
+fn run(name: string, file: string, word: string = "", prove: bool = false, beside: string = "") -> Said {
+    let root = "${run_base()}-${name}"
+    // what this process makes is kept apart from all the machine has
+    let _ = setenv("AVRA_CACHE_DIR", "${run_base()}-cache", 1)
+    let _ = make_dirs("${root}/src/tests")
+    let _ = write_text("${root}/avra.toml", "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n")
+    let _ = write_text("${root}/src/tests/a_spec.av", file)
+    if beside != "" { let _ = write_text("${root}/src/tests/b_spec.av", beside) }
+    let ended = Child.forked(() -> Child.tell(end_of(root, word, prove))).ended()
+    let _ = removed_tree(root)
+    Said { text: untimed(ended.said), end: ended.told }
+}
+
+fn end_of(root: string, word: string, prove: bool) -> string {
+    let how? = InMemory.waiting(root) else { return "no process" }
+    defer how.over()
+    let package? = Place { dir: root }.package() else { return "no package" }
+    match Specs.opened(package) {
+        .Ok(specs) -> match tested(specs, word, prove, how, Plain {}, []) {
+            .Well -> "well",
+            .Badly -> "badly",
+            .Broken -> "broken",
+        },
+        .Err(status) -> "status ${status}",
+    }
+}
+
+/// What a run printed, but how long it took, its last line.
+fn untimed(said: string) -> string {
+    let lines = said.trim().split("\n")
+    if lines.last()!.ends_with(" s") || lines.last()!.ends_with(")") { lines.take(lines.length - 1).join("\n") } else { lines.join("\n") }
+}
+
+/// A spec of one case, which answers `answer`.
+fn case(answer: string, beside: string = "") -> string { "${beside}spec \"s\" {\n    then \"c\" { ${answer} }\n}\n" }
+
+/// What a run of that one case says of it.
+fn why(name: string, answer: string, beside: string = "") -> string {
+    run(name, case(answer, beside))
+        .text
+        .split("\n")
+        .drop(1)
+        .filter(!it.starts_with("  rerun"))
+        .join("\n")
+}
+
+spec "avra2 test" {
+    given "a run in which all hold" {
+        let r = run("holds", case("1 + 1 == 2"))
+        tidied()
+        then "says so and nothing else" { same(r.text, "0 failed, 1 passed in holds") }
+        then "ends well" { same(r.end, "well") }
+    }
+    given "a run in which one fails" {
+        let r = run(
+            "fails",
+            "fn n() -> int { 6 }\nspec \"s\" {\n    given \"g\" {\n        then \"a\" { n() == 7 }\n        then \"b\" { n() == 6 }\n    }\n}\n",
+        )
+        tidied()
+        then "says which, where, why, and how to run it again" {
+            same(
+                r.text,
+                "FAIL src/tests/a_spec.av:4 s > g > a in fails\n  4 | then \"a\" { n() == 7 }\n  n() = 6\n  rerun: avra2 test src/tests/a_spec.av:4\n\n1 failed, 1 passed in fails",
+            )
+        }
+        then "ends badly" { same(r.end, "badly") }
+    }
+    given "a spec that reads a file by a path from its package's root" {
+        let r = run(
+            "rooted",
+            case(
+                "(text_at(\"avra.toml\") ?? \"\").contains(\"name = \\\"rooted\\\"\")",
+                "use @std.io.{text_at}\n",
+            ),
+        )
+        tidied()
+        then "reads it, wherever the run was asked from" { same(r.text, "0 failed, 1 passed in rooted") }
+    }
+    given "why" {
+        let text = why("text", "\"a\" + \"b\" == \"abc\"")
+        let half = why("and", "1 + 1 == 2 && 2 + 2 == 5")
+        let crash = why("crash", "[1][4 + 0] == 1")
+        let printed = why(
+            "print",
+            "said()",
+            "fn said() -> bool {\n    println(\"hello\")\n    false\n}\n",
+        )
+        let own = why(
+            "own",
+            "P { n: 4 }",
+            "use @std.test.{Answer, Verdict}\ntype P = { n: int }\nimpl Answer for P { fn verdict() -> Verdict { Verdict.Failed([\"n is \${self.n}\"]) } }\n",
+        )
+        tidied()
+        then "a text's" {
+            same(
+                text,
+                "  2 | then \"c\" { \"a\" + \"b\" == \"abc\" }\n  \"a\" + \"b\" = ab\n\n1 failed, 0 passed in text",
+            )
+        }
+        then "only of the half of an `and` that is false" {
+            facts(
+                {
+                    "the false half is said": half.contains("2 + 2 = 4"),
+                    "the true one isn't": !half.contains("  1 + 1 = 2"),
+                },
+            )
+        }
+        then "a crash's own words" {
+            facts(
+                {
+                    "it says it crashed": crash.contains("it crashed"),
+                    "and what": crash.contains("index 4 is out of bounds (length 1)"),
+                },
+            )
+        }
+        then "what it printed, marked" {
+            printed.contains("  | hello")
+        }
+        then "an answer's of its own" {
+            own.contains("  n is 4")
+        }
+    }
+    given "a file that can't be run" {
+        let typo = run("typo", case("shp == 1"))
+        let broken = run(
+            "law",
+            case("f(\"x\") == \"zx\"", "fn f(spec: string) -> string { \"z\" + spec }\n"),
+        )
+        let crashed = run("setup", case("n == 1", "let n = [1][4 + 0]\n"))
+        let exited = run(
+            "exits",
+            "extern fn avra_process_exit(n: int)\nspec \"s\" {\n    then \"a\" {\n        avra_process_exit(0)\n        true\n    }\n    then \"b\" { true }\n}\n",
+        )
+        tidied()
+
+        then "a typo is one error, and the run fails" {
+            facts(
+                {
+                    "it names it": typo.text.contains("`shp` is not defined"),
+                    "once": typo.text.split("error[").length == 2,
+                    "badly": typo.end == "badly",
+                },
+            )
+        }
+        then "a law broken is refused" {
+            same(broken.end, "badly")
+        }
+        then "a setup that crashes fails its file, and says so" {
+            facts(
+                {
+                    "badly": crashed.end == "badly",
+                    "why": crashed.text.contains("index 4 is out of bounds"),
+                    "where": crashed.text.contains("FAIL src/tests/a_spec.av"),
+                },
+            )
+        }
+        then "a case that ends the process takes no other with it" {
+            facts(
+                {
+                    "it failed": exited.text.contains("it ended its own process, with 0"),
+                    "the other held": exited.text.contains("1 failed, 1 passed"),
+                },
+            )
+        }
+    }
+}

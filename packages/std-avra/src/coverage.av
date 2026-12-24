@@ -1,0 +1,275 @@
+//! COVERAGE: whether a match takes every value of what it matches, and which of its arms no value reaches — @std/syntax's
+//! usefulness over the types the file sees known whole: its own enums and those its layers declare whole, `bool`,
+//! `Result`, a nullable, the open scalars, and a list or a record a pattern takes apart (features/destructure). An arm
+//! naming a value of a nullable takes it where it is present. A match over a type none of its layers knows whole, or with
+//! a pattern it cannot read, is not judged.
+use @std.syntax.{
+    CoverArm,
+    CoverCtor,
+    CoverForm,
+    CoverPat,
+    CoverSpace,
+    CoverType,
+    NULLABLE,
+    SyntaxHead,
+    SyntaxTermWritten,
+    SyntaxTerms,
+    SyntaxTree,
+    SyntaxType,
+    coverage,
+    param_type,
+    shown as cover_shown,
+    written_type,
+}
+use avra.{AvraArm, AvraArms, AvraPattern, AvraTrail, parse_avra_rule_id_trail}
+use features.arms.voices.{ARMS_BLOCK_MISSED, ARMS_MISSED, ARMS_UNREACHED, ARMS_UNREACHED_PAST}
+use features.arms.covers.{AvraTypedFile as ArmsTyped}
+use features.destructure.covers.{
+    AvraCovering as DestructureCovering,
+    AvraListReach,
+    list_ctors,
+    list_reach,
+    record_patterns,
+}
+use items.{AvraLaid, AvraVoice}
+use layouts.{LIST, MARKS, RESULT_HEAD, avra_answer, avra_payloads, avra_spread_of, language_layout}
+use laws.{AvraFault}
+use types.{AvraLayers, AvraTypedFile}
+
+/// Whether the node `e` of `t` is a block after a call, whose arms are its fn.
+fn blocks_arms(t: SyntaxTree, e: int) -> bool { t.rule_of(e) == parse_avra_rule_id_trail }
+
+/// The arms the node `e` of `t` holds.
+fn arms_in(t: SyntaxTree, e: int) -> List<AvraArm> { if blocks_arms(t, e) { AvraTrail { tree: t, at: e }.arm() } else { AvraArms { tree: t, at: e }.arm() } }
+
+export impl AvraTypedFile {
+    /// What coverage refuses of the arms the node `m` of this typed file holds, over the type their patterns take: a value
+    /// none takes, at what holds them, then each arm no value reaches. Nothing where that type or a pattern is not known
+    /// whole, nor of a block after a call that holds no arm.
+    fn coverage_faults(m: int) -> List<AvraFault> {
+        let tree = self.meant.tree
+        let written = arms_in(tree, m)
+        if written.is_empty() && blocks_arms(tree, m) { return [] }
+        let c = AvraCovering {
+            seen: self.seen,
+            types: Cell.new([]),
+            made: Cell.new([]),
+            placed: Cell.new({}),
+            lists: list_reach(tree, m),
+            records: [h! for e in record_patterns(tree, m) for h in [self.typed.head_of(e)] if h != null],
+        }
+        let subject? = self.typed.terms.arguments(self.typed.slots[m]).first() else { return [] }
+        let ty = c.placed_at(term_at(self.typed.terms, subject))
+        if !c.known(ty) { return [] }
+        let arms? = c.arms_of(written, ty) else { return [] }
+        let space = CoverSpace { types: c.types.get() }
+        let result = coverage(space, ty, arms)
+        [self.missed_at(m, cover_shown(space, ty, w!, "")) for w in [result.missing] if w != null && !(blocks_arms(tree, m) && self.gives_unmatched(m))]
+            .concat(
+                [AvraFault { at: written[i].at, voice: unreached(taker(written.take(i))) } for i in result.unreachable],
+            )
+    }
+
+    /// The value `witness` no arm of the node `m` takes, said at what holds the arms — an arms block at itself, naming
+    /// what it answers.
+    fn missed_at(m: int, witness: string) -> AvraFault {
+        let tree = self.meant.tree
+        if blocks_arms(tree, m) {
+            let answer = self
+                .typed
+                .terms
+                .spoken(self.typed.terms.arguments(self.typed.slots[m]).last()!)
+            return AvraFault {
+                at: m,
+                voice: ARMS_BLOCK_MISSED.said({"witness": witness, "answer": answer}),
+            }
+        }
+        let holder = tree.around(m) ?? m
+        AvraFault { at: holder, voice: ARMS_MISSED.said({"holder": tree.lead(holder), "witness": witness}) }
+    }
+}
+
+/// The type the slot `s` of `terms` holds, as a term; a variable where it is not known.
+fn term_at(terms: SyntaxTerms, s: int) -> SyntaxTermWritten {
+    let head? = terms.head(s) else { return .Var("'_") }
+    let args = terms.arguments(s).map((a) -> term_at(terms, a))
+    if head == NULLABLE && args.length == 1 { .Nullable(args[0]) } else { .Made(head, args) }
+}
+
+/// A type's constructors: its name, as a pattern writes it, the types of its fields, how it is written, and the names of
+/// its fields where it is a record.
+export type AvraCtor = { name: string, fields: List<SyntaxTermWritten>, form: CoverForm = CoverForm.Named, named: List<string> = [] }
+
+/// The types a match reaches, being placed, a named one as what it stands over: each type's coverage type, its constructors — none where it is not known
+/// whole, no one of them where it is open — and each type's place by the type it is; and what the match takes apart: how
+/// far its list patterns read, and the records its patterns name.
+export type AvraCovering = {
+    seen: AvraLayers,
+    types: Cell<List<CoverType>>,
+    made: Cell<List<List<AvraCtor>?>>,
+    placed: Cell<Map<SyntaxType, int>>,
+    lists: AvraListReach?,
+    records: List<SyntaxHead>,
+}
+
+impl AvraCovering {
+    /// The place of the type `t`, each type its constructors' fields hold placed too.
+    fn placed_at(t: SyntaxTermWritten) -> int {
+        let ty = written_type(t, MARKS)
+        let was = self.placed.get().get(ty)
+        if was != null { return was! }
+        let at = self.types.get().length
+        self.placed.put(ty, at)
+        self.types.push(CoverType.Open)
+        let read = self.seen.laying().seen(ty)
+        let ctors = self.ctors_of(if read == ty { t } else { read.term() })
+        self.made.push(ctors)
+        if ctors != null && !ctors!.is_empty() {
+            let cs = [CoverCtor { name: c.name, fields: c.fields.map(self.placed_at), form: c.form } for c in ctors!]
+            self.types.set_at(at, CoverType.Closed(cs))
+        }
+        at
+    }
+
+    /// Whether the type at `ty` is known whole.
+    fn known(ty: int) -> bool { self.made.get()[ty] != null }
+
+    /// The constructor of the type at `ty` that `test` holds of; none where it has none.
+    fn made_by(ty: int, test: fn(AvraCtor) -> bool) -> int? { (self.made.get()[ty] ?? []).find_index(test) }
+
+    /// The names of the fields of the record type at `ty`.
+    fn field_names(ty: int) -> List<string> { (self.made.get()[ty] ?? []).first()?.named ?? [] }
+
+    /// The constructors of the type `t`: none for an open scalar; null where it is not known whole.
+    fn ctors_of(t: SyntaxTermWritten) -> List<AvraCtor>? {
+        match t {
+            .Nullable(inner) -> [
+                AvraCtor { name: "null", fields: [] },
+                AvraCtor { name: "", fields: [inner], form: CoverForm.Held },
+            ],
+            .Made(head, args) -> self.made_ctors(head, args),
+            .Var(_) or .Spread(_) or .Marked(_, _) -> null,
+        }
+    }
+
+    /// The constructors of the type `head` over `args`.
+    fn made_ctors(head: SyntaxHead, args: List<SyntaxTermWritten>) -> List<AvraCtor>? {
+        if head.plain() == "bool" { return [AvraCtor { name: "false", fields: [] }, AvraCtor { name: "true", fields: [] }] }
+        if head == RESULT_HEAD && args.length == 2 {
+            return [
+                AvraCtor { name: ".Ok", fields: [args[0]] },
+                AvraCtor { name: ".Err", fields: [args[1]] },
+            ]
+        }
+        let reach = self.lists
+        if head == LIST && args.length == 1 && reach != null { return list_ctors(args[0], reach!) }
+        // A language type that is neither is open: no finite list of constructors names its values.
+        if language_layout(head) != null { return [] }
+        let laid? = self.seen.laid(head) else { return null }
+        let vars = self.seen.answered(head, (e) -> e.params) ?? []
+        if vars.length != args.length { return null }
+        mut given: Map<string, SyntaxTermWritten> = {}
+        for i, a in args { given.set(param_type(i).spelled(), a) }
+        match laid {
+            .Enum(_, variants, names) -> [AvraCtor {
+                name: ".${names[i]}",
+                fields: avra_payloads(v).map(substituted(it.term(), given)),
+            } for i, v in variants],
+            .Record(_, fields, names, _) -> when {
+                !self.records.contains(head) -> []
+                fields.any(avra_spread_of(it) != null) -> null
+                _ -> [
+                    AvraCtor {
+                        name: head.name(),
+                        fields: [substituted((avra_answer(f) ?? f).term(), given) for f in fields],
+                        named: names,
+                    },
+                ]
+            },
+        }
+    }
+
+    /// The arms `arms` over the type at `ty`; null where a pattern cannot be read.
+    fn arms_of(arms: List<AvraArm>, ty: int) -> List<CoverArm>? {
+        [CoverArm { pat: self.alternatives(a.pattern(), ty)?, guarded: a.guard() != null } for a in arms]
+    }
+
+    /// The patterns `ps`, any of which an arm takes.
+    fn alternatives(ps: List<AvraPattern>, ty: int) -> CoverPat? {
+        let read = [self.pat_of(p, ty)? for p in ps]
+        if read.length == 1 { read[0] } else { CoverPat.Or(read) }
+    }
+
+    /// The pattern `p` over the type at `ty`; null where it cannot be read. One naming a value takes a nullable's where it
+    /// is present.
+    fn pat_of(p: AvraPattern, ty: int) -> CoverPat? {
+        let held = if names_value(p) { self.made_by(ty, it.form is .Held) } else { null }
+        if held != null { return CoverPat.Ctor(held!, [self.pat_of(p, self.fields(ty, held!)[0])?]) }
+        when {
+            p.any() != null -> CoverPat.Any
+            p.const_read() != null -> CoverPat.Lit(p.written())
+            p.bound() != null && p.present() == null -> CoverPat.Any
+            p.bound() != null -> self.ctor(ty, "", [CoverPat.Any])
+            p.none() != null -> self.ctor(ty, "null", [])
+            p.yes() != null -> self.ctor(ty, "true", [])
+            p.no() != null -> self.ctor(ty, "false", [])
+            p.number() != null || p.text() != null -> if self.known(ty) { CoverPat.Lit(p.written()) } else { null }
+            p.variant() != null -> self.variant(p, ty)
+            p.list_pattern() != null -> self.list_pat(p.list_pattern()!, ty)
+            p.taken() != null -> self.record_pat(p.taken()!, ty)
+            _ -> null
+        }
+    }
+
+    /// The variant pattern `p` over the type at `ty`, its payload's patterns over its fields' types.
+    fn variant(p: AvraPattern, ty: int) -> CoverPat? {
+        let name = ".${p.variant()?.written() ?? ""}"
+        let c? = self.made_by(ty, it.name == name) else { return null }
+        let fields = self.fields(ty, c)
+        let parts = p.either()
+        if parts.length != fields.length { return null }
+        CoverPat.Ctor(c, [self.alternatives(q.pattern(), fields[i])? for i, q in parts])
+    }
+
+    /// The constructor named `name` of the type at `ty` over `ps`; null where the type has none of that name.
+    fn ctor(ty: int, name: string, ps: List<CoverPat>) -> CoverPat? {
+        let c? = self.made_by(ty, it.name == name) else { return null }
+        CoverPat.Ctor(c, ps)
+    }
+
+    /// The types of the fields of constructor `c` of the type at `ty`.
+    fn fields(ty: int, c: int) -> List<int> {
+        match self.types.get()[ty] { .Closed(cs) -> cs[c].fields, .Open -> [] }
+    }
+}
+
+/// `t` with each variable `given` names written as what it is given.
+fn substituted(t: SyntaxTermWritten, given: Map<string, SyntaxTermWritten>) -> SyntaxTermWritten {
+    match t {
+        .Var(name) -> given.get(name) ?? t,
+        .Made(head, args) -> .Made(head, args.map(substituted(it, given))),
+        .Nullable(inner) -> .Nullable(substituted(inner, given)),
+        .Marked(mark, inner) -> .Marked(mark, substituted(inner, given)),
+        .Spread(_) -> t,
+    }
+}
+
+/// Whether the pattern `p` names a value: a variant, a literal, or a list or a record taken apart.
+fn names_value(p: AvraPattern) -> bool {
+    p.variant() != null ||
+        p.yes() != null ||
+        p.no() != null ||
+        p.number() != null ||
+        p.text() != null ||
+        p.list_pattern() != null ||
+        p.taken() != null
+}
+
+/// An arm no value reaches, `taker` the name above it that binds every value, where one does.
+fn unreached(taker: string?) -> AvraVoice { if taker == null { ARMS_UNREACHED.said({}) } else { ARMS_UNREACHED_PAST.said({"name": taker!}) } }
+
+/// The name one of `arms` binds to every value, where one does.
+fn taker(arms: List<AvraArm>) -> string? {
+    [p.bound()!.written() for a in arms if a.guard() == null for p in a.pattern() if p.bound() != null && p.present() == null]
+        .first()
+}

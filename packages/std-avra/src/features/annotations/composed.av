@@ -1,0 +1,119 @@
+//! A COMPOSITION CARRIES ITS RECORD: a component holding statements is derived over the trait wearing `@composes` its
+//! file reaches, and carries the record that trait names as if it spread it — so what the trait reads of every such
+//! component, where it stands, is a field the author never writes (`@std/meta`'s `composes`). A component already
+//! holding every field of that record carries nothing more. The trait is found by walking out from the file along
+//! what each file names, nearest first, over written files' own items alone, so nothing a generator makes is asked.
+use @std.syntax.{FN, SyntaxTermWritten, head_named}
+use @std.engine.marks.{question}
+use features.annotations.marks.{COMPOSES}
+use imports.{modules_of}
+use items.{AvraDeclared, AvraFace, AvraHome, AvraImport, AvraItemKind, AvraPackageFile, AvraSourceFile, AvraSurface, AvraTypeMember, avra_head, member_of}
+use layouts.{SPREAD_FIELDS}
+use package.{AvraPackage}
+use walks.{walked}
+use types.{module_dir}
+
+/// A trait wearing `@composes`: the package and file it stands in, and the record its mark names, by the name that
+/// file reads it as.
+type AvraComposed = { owner: AvraPackage, file: AvraSourceFile, record: string }
+
+export impl AvraPackage {
+    /// What the component `f` of the file `file`, whose surface is `s`, carries past its own members: a spread of the
+    /// record its one composing trait names — none where it holds no statements, reaches no one such trait, or already
+    /// holds every field of that record.
+    fn carried(file: AvraSourceFile, s: AvraSurface, f: AvraFace) -> List<AvraTypeMember> {
+        let name? = f.declared.name else { return [] }
+        if !f.bodied || f.declared.kind != AvraItemKind.Component { return [] }
+        let c? = self.composed(file, s) else { return [] }
+        let r = c.owner.annotation(c.file, c.owner.read(c.file).surface(), c.record)
+        let p? = r.files().find((p) -> r.owner.faces(p).any((g) -> g.declared.name == r.name && g.declared.kind == AvraItemKind.Type)) else { return [] }
+        let fields = [m.name for g in r.owner.faces(p) if g.declared.name == r.name for m in g.members if m.property]
+        if fields.all((n) -> f.members.any(it.name == n)) { return [] }
+        let home = r.owner.file_home(p)
+        let receiver = SyntaxTermWritten.Made(head_named(name), f.params.map((q) -> SyntaxTermWritten.Var("'${q}")))
+        let spread = SyntaxTermWritten.Made(SPREAD_FIELDS, [SyntaxTermWritten.Made(avra_head(r.name, home.package, home.module()), [])])
+        [member_of("..${r.name}", SyntaxTermWritten.Made(FN, [receiver, spread]), f.params) with { property: true }]
+    }
+
+    /// The one trait wearing `@composes` the file `file`, whose surface is `s`, reaches, and the record it names; none
+    /// where it reaches none, or more than one.
+    fn composed(file: AvraSourceFile, s: AvraSurface) -> AvraComposed? {
+        let reading = self.composing(file, s)
+        let names = self.composed_names(file, reading)
+        if names.length != 1 { return null }
+        let a = self.annotation(file, reading, names[0])
+        [AvraComposed { owner: a.owner, file: p, record: w! } for p in a.files() for t in a.owner.faces(p) if t.declared.kind == AvraItemKind.Trait && t.declared.name == a.name for w in [t.marks.get(COMPOSES)?.first()?.word()] if w != null]
+            .first()
+    }
+
+    /// The file `file`, whose surface is `s`, as a composition in it reads it: each composing trait it reaches and does
+    /// not name taken as though it imported it — `s` itself where it holds no composition.
+    fn composing(file: AvraSourceFile, s: AvraSurface) -> AvraSurface {
+        if !s.faces.any(it.bodied) { return s }
+        let taken = [AvraFace { declared: AvraDeclared { kind: AvraItemKind.Use, name: null }, exported: false, import: i, brings: i.names } for i in self.composers(file)]
+        if taken.is_empty() { s } else { s with { faces: taken.concat(s.faces) } }
+    }
+
+    /// THE TRAITS THAT MAY COMPOSE A COMPONENT OF `file`: of the nearest files, walking out along what each one names —
+    /// where each declaration it imports is written, and each file of its own module declaring a component — those
+    /// declaring a trait wearing `@composes`, each as an import naming it. Breadth first over the files reached, each
+    /// once.
+    @question
+    fn composers(file: AvraSourceFile) -> List<AvraImport> {
+        if !self.composes_reached() { return [] }
+        let start = AvraPackageFile { package: self.name, file: file }
+        mut seen: Map<string, bool> = {}
+        seen.set(start.shown(), true)
+        mut ring = [start]
+        while !ring.is_empty() {
+            let found = ring.flat_map((g) -> AvraPackage { name: g.package }.composing_in(g.file))
+            if !found.is_empty() { return found }
+            ring = ring
+                .flat_map((g) -> AvraPackage { name: g.package }.named_files(g.file))
+                .distinct_by(it.shown())
+                .filter((g) -> !seen.has(g.shown()))
+            for g in ring { seen.set(g.shown(), true) }
+        }
+        []
+    }
+
+    /// Whether any package this one reads, itself among them, declares a trait wearing `@composes`: none does for nearly
+    /// every package, and then no file of it walks. One answer a package, over its written files' own items.
+    @question
+    fn composes_reached() -> bool {
+        walked([self.name], (p) -> AvraPackage { name: p }.imported())
+            .keys()
+            .any((p) -> AvraPackage { name: p }.composes_declared())
+    }
+
+    /// Whether a written file of this package declares a trait wearing `@composes`.
+    @question
+    fn composes_declared() -> bool { self.listed().any((g) -> !self.composing_in(g).is_empty()) }
+
+    /// The traits wearing `@composes` the file `g` declares, each as an import of its module naming it.
+    fn composing_in(g: AvraSourceFile) -> List<AvraImport> {
+        let path = self.dotted_module(g).split(".").filter(it != "")
+        [AvraImport { path: path, names: [n!], package: self.name } for f in self.faces(g) if f.import == null && f.declared.kind == AvraItemKind.Trait && f.marks.has(COMPOSES) for n in [f.declared.name] if n != null]
+    }
+
+    /// The files `g` names, one step out: where each declaration it imports is written — each file of a module it takes
+    /// whole — and each file of its own module declaring a component.
+    fn named_files(g: AvraSourceFile) -> List<AvraPackageFile> {
+        [x for f in self.faces(g) for i in [f.import] if i != null for x in self.files_bringing(i!, f.brings)]
+            .concat([AvraPackageFile { package: self.name, file: m } for m in self.beside(g) if self.faces(m).any(it.declared.kind == AvraItemKind.Component)])
+    }
+
+    /// The files of the module the import `i` names that declare a name it brings, `brings`: every one where it brings
+    /// the module itself.
+    fn files_bringing(i: AvraImport, brings: List<string>) -> List<AvraPackageFile> {
+        let p = AvraPackage { name: i.package ?? self.name }
+        let files = p.module_files(i.path.join(".")).filter(it.made_by() == null)
+        let wanted = brings.map((n) -> i.original(n))
+        let named = files.filter((m) -> p.faces(m).any((f) -> f.import == null && wanted.contains(f.declared.name ?? "")))
+        let reached = if named.is_empty() { files } else { named }
+        reached.map((m) -> AvraPackageFile { package: p.name, file: m })
+    }
+
+    /// The module the file `g` declares into, dotted as a `use` names it.
+    fn dotted_module(g: AvraSourceFile) -> string { modules_of(g.path(), self.source_root()).first() ?? "" }
+}

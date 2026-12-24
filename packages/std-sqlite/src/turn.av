@@ -1,0 +1,153 @@
+//! WHOSE TURN IT IS: the one task that may run a statement on a
+//! connection.
+//!
+//! SQLite knows a connection and never a task, and a task is turned
+//! away between any two turns of a loop. So a transaction one task
+//! opened is open to every other: a statement of theirs would run inside
+//! it, be told as done, and go when it is rolled back. A turn is held for
+//! one statement, or for a whole transaction, and whoever else asks
+//! waits in the order they came.
+//!
+//! A WAIT HAS A LIMIT, the connection's own busy wait. A holder that
+//! waits on the task waiting for it can never end, and only a limit ends
+//! that one. Where the holder names itself in `ctx.turn_of`, a task it
+//! began is refused at once.
+use @std.meta.{identity}
+use error.{Cause, SqlError, Waiting}
+use c.{sqlite3_get_autocommit}
+
+extern fn avra_task_id() -> int
+extern fn avra_now_ns() -> int
+extern fn avra_sqlite_pid() -> int
+extern fn avra_gate_new() -> List<int>
+extern fn avra_gate_claim(gate: List<int>) -> int
+extern fn avra_wait_gate(gate: List<int>, arm: int, member: int)
+extern fn avra_wait_until(at_ns: int, arm: int, member: int)
+extern fn avra_wait_park() -> int
+
+/// No task: what a gate nobody waits at answers.
+const nobody: int = -1
+
+/// The longest wait, in milliseconds: thirty years, which no clock's count of nanoseconds runs out of.
+const longest: int = 1000000000000
+
+/// The task whose turn the running code was begun in: a task begun there
+/// can't wait for that turn to pass, since its holder may be waiting for
+/// it. Set by who holds a turn over code it doesn't know.
+export ctx turn_of: int = nobody
+
+@identity
+export type Turn = {
+    /// The id of the task whose turn it is, or `nobody`.
+    holder: Cell<int>,
+    /// Where the others wait, first come first; made by the first to wait.
+    line: Cell<List<int>?>,
+    /// How many times over its holder keeps the turn from one statement to the next.
+    kept: Cell<int>,
+    /// How long a task waits, in milliseconds.
+    patience: Cell<int>,
+    /// The process the holder runs in: a fork copies the turn and leaves its tasks behind.
+    owner: Cell<int>,
+}
+
+/// A turn nobody has, waited for up to `patience` milliseconds.
+export fn free_turn(patience: int) -> Turn {
+    Turn {
+        holder: Cell.new(nobody),
+        line: Cell.new(null),
+        kept: Cell.new(0),
+        patience: Cell.new(patience),
+        owner: Cell.new(avra_sqlite_pid()),
+    }
+}
+
+impl Turn {
+    /// Whether it is this task's turn.
+    fn mine() -> bool { self.holder.get() == avra_task_id() }
+
+    /// The id of the task that has the turn: what it sets `ctx.turn_of` to.
+    fn task() -> int { self.holder.get() }
+
+    /// Whether this task has the turn, taken where nobody has it. Where another does, `waited` is asked next.
+    fn got() -> bool {
+        let me = avra_task_id()
+        if self.holder.get() == nobody { self.holder.set(me) }
+        self.holder.get() == me
+    }
+
+    /// The turn passed to who waited longest, or to nobody. One this task does not have is left as it is.
+    fn passed() {
+        if self.mine() { self.handed_on() }
+    }
+
+    /// `passed` by the task that has it.
+    fn handed_on() {
+        self.kept.set(0)
+        let line? = self.line.get() else {
+            self.holder.set(nobody)
+            return
+        }
+        self.holder.set(avra_gate_claim(line))
+    }
+
+    /// What a statement on `conn` ends with: the turn passed on, unless this task keeps it or its transaction stands
+    /// open there.
+    fn left(conn: ptr?) {
+        if !self.mine() || self.kept.get() > 0 { return }
+        if conn != null && sqlite3_get_autocommit(conn) == 0 { return }
+        self.handed_on()
+    }
+
+    /// The turn another task has, waited for no longer than `patience` milliseconds, the connection's own where none
+    /// is given. The one that passes it on names the next holder, so no task that asks later comes between.
+    fn waited(patience: int? = null) -> Result<int, SqlError> {
+        let limit = patience ?? self.patience.get()
+        if self.owner.get() != avra_sqlite_pid() { return self.taken_anew() }
+        if ctx.turn_of == self.holder.get() { fail held_above(self.holder.get()) }
+        if limit > 0 {
+            avra_wait_gate(self.lined(), 0, avra_task_id())
+            avra_wait_until(
+                avra_now_ns() + (if limit < longest { limit } else { longest }) * 1000000,
+                1,
+                0,
+            )
+            let _ = avra_wait_park()
+        }
+        if !self.got() { fail held_by(self.holder.get(), limit) }
+        0
+    }
+
+    /// The turn taken in a process its holder was not copied into.
+    fn taken_anew() -> Result<int, SqlError> {
+        self.owner.set(avra_sqlite_pid())
+        self.line.set(null)
+        self.kept.set(0)
+        self.holder.set(avra_task_id())
+        0
+    }
+
+    /// Where the others wait.
+    fn lined() -> List<int> {
+        let line = self.line.get() ?? avra_gate_new()
+        self.line.set(line)
+        line
+    }
+}
+
+// ── The voices ──────────────────────────────────────────────────
+
+fn held_by(holder: int, patience: int) -> SqlError {
+    SqlError
+        .refused(
+            Cause.Busy(Waiting.Held(holder)),
+            "task ${holder} holds this connection, and its transaction did not end in the ${patience} ms this task waited: ask again, or give this task a connection of its own; where task ${holder} awaits this one, let it do so after its commit",
+        )
+}
+
+fn held_above(holder: int) -> SqlError {
+    SqlError
+        .refused(
+            Cause.TransactionOpen,
+            "this task was begun inside the transaction task ${holder} holds on this connection, and would wait for one that may wait for it: await it after the commit, or give it a connection of its own",
+        )
+}

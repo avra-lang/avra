@@ -1,0 +1,144 @@
+// A union seat lays its member behind the member's type tag, and a `catch` over an error union takes each member's
+// variants.
+use @std.syntax.{SyntaxHead, UNION, made_type}
+use @std.test.{all_of, same}
+use features.unions.lowers.{union_tag}
+use layouts.{union_holds}
+use tests.prelude_support.{prelude_built}
+
+/// What lowering `text` over the real prelude refuses, `|` between.
+fn refused(text: string) -> string {
+    let b = prelude_built(text)
+    b.refused
+        .map((s) -> s.voice.said)
+        .concat(b.units.flat_map(it.refused).map((s) -> s.voice.said))
+        .join(" | ")
+}
+
+spec "a union of types lowers" {
+    then "a member fills a fn's union seat" {
+        same(refused("fn f(x: int or string) -> int { 1 }\nf(3)"), "")
+    }
+    then "a member fills a binding with a written union type" {
+        same(refused("let x: int or string = 3\n1"), "")
+    }
+    then "a written alias member fills a union seat" {
+        same(refused("type N = int\nfn f(x: N or string) -> int { 1 }\nf(3)"), "")
+    }
+    then "a union seat holds a member in a payload and a binding" {
+        same(
+            refused(
+                "enum E {\n    a(int or string), b\n}\nfn show(e: E) -> int {\n    match e {\n        .a(v) -> 1,\n        .b -> 0,\n    }\n}\nlet x: int or string = \"s\"\nfn f(u: int or string) -> int { 2 }\nshow(E.a(3)) + show(E.a(\"t\")) + f(x) + f(4)",
+            ),
+            "",
+        )
+    }
+    then "a member's failure widens into the declared error union" {
+        same(
+            refused(
+                "enum A { A(n: int) }\nenum B { B(n: int) }\nfn a_only(k: int) -> Result<int, A> {\n    if k == 0 { fail A.A(9) }\n    4\n}\nfn widened(k: int) -> Result<int, A or B> { a_only(k)? }\nlet w = widened(0) catch { .A(a) -> match a { .A(n) -> n }, .B(_) -> -2 }\nw",
+            ),
+            "",
+        )
+    }
+    then "an error union catches each member by its type's name, the member whole (spec 12.3)" {
+        same(
+            refused(
+                "enum A { A(n: int) }\nenum B { B(n: int) }\nfn f(k: int) -> Result<int, A or B> {\n    if k == 0 { fail A.A(7) }\n    if k == 1 { fail B.B(8) }\n    5\n}\nfn g(k: int) -> Result<int, A or B> { f(k)? }\nlet a = f(0) catch { .A(a) -> match a { .A(n) -> n }, .B(_) -> 10 }\nlet b = g(1) catch { .A(a) -> match a { .A(n) -> n }, .B(_) -> 10 }\nlet c = match g(2) { .Ok(v) -> v, .Err(_) -> -1 }\na + b + c",
+            ),
+            "",
+        )
+    }
+    then "a union target that does not hold the failure refuses it" {
+        let target = made_type(SyntaxHead.Named("B", ["@q.b"]), [])
+        let other = made_type(SyntaxHead.Named("C", ["@q.c"]), [])
+        let from = made_type(SyntaxHead.Named("A", ["@q.a"]), [])
+        same(
+            "${union_holds(made_type(UNION, [target, other]), from)} ${refused(
+                "enum A { A(n: int) }\nenum B { B(n: int) }\nenum C { C(n: int) }\nfn a_only() -> Result<int, A> { fail A.A(9) }\nfn bad() -> Result<int, B or C> { a_only()? }\nlet b = bad() catch { .B(b) -> match b { .B(n) -> n }, .C(_) -> 0 }\nb",
+            ).contains("a failure of `A` carried into `B or C`, which doesn't hold it")}",
+            "false true",
+        )
+    }
+    then "a union's tag follows declared identity, not its bare spelling" {
+        let a = made_type(SyntaxHead.Named("E", ["@q.a"]), [])
+        let b = made_type(SyntaxHead.Named("E", ["@q.b"]), [])
+        let c = made_type(SyntaxHead.Named("E", ["@q.c"]), [])
+        same(
+            "${a.spelled() == b.spelled()} ${union_tag(a) == union_tag(b)} ${union_tag(a) == union_tag(c)} ${union_holds(made_type(UNION, [a, b]), a)} ${union_holds(made_type(UNION, [a, b]), b)}",
+            "true false false true true",
+        )
+    }
+    then "same-named enums in two packages fill one union seat" {
+        let r = prelude_built(
+            "use @q.a.{E as A}\nuse @q.b.{E as B}\nfn f(x: A or B) -> int { 1 }\nlet a = A.E(2)\nlet b = B.E(3)\nf(a) + f(b)",
+            {"@q.a": "export enum E { E(n: int) }", "@q.b": "export enum E { E(n: int) }"},
+        )
+        same(
+            r.refused
+                .map((s) -> s.voice.said)
+                .concat(r.units.flat_map(it.refused).map((s) -> s.voice.said))
+                .join(" | "),
+            "",
+        )
+    }
+    then "an arm takes a member that carries nothing whole, as spec 12.3 names it" {
+        same(
+            refused(
+                "enum Lost { Lost(n: int) }\nenum Denied { Denied }\nfn f(k: int) -> Result<int, Lost or Denied> {\n    if k == 0 { fail Denied.Denied }\n    k\n}\nlet d = f(0) catch { .Lost(e) -> 1, .Denied(e) -> 2 }\nd",
+            ),
+            "",
+        )
+    }
+    then "an arm naming a member's variant, not a member type, is refused" {
+        same(
+            refused(
+                "enum Lost { Gone(n: int) }\nenum B { B }\nfn f(k: int) -> Result<int, Lost or B> {\n    if k == 0 { fail B.B }\n    k\n}\nlet d = f(0) catch { .Gone(n) -> n, .B -> 0 }\nd",
+            ),
+            "a union's arm names one of its member types, and `Gone` is a variant of `Lost`",
+        )
+    }
+}
+
+spec "a literal filling a union seat" {
+    then "is refused where two named members would take it, once, wherever it is bound" {
+        let said = "a literal is one member of the union it fills, and this `int` would be `N` and `M` alike"
+        let seat = "type N = int\ntype M = int\nfn f(x: N or M) -> int { 1 }\n"
+        all_of(
+            [
+                same(
+                    ["f(5)", "f(-5)", "let i = 5\nf(i)"]
+                        .map((call) -> refused(seat + call))
+                        .distinct()
+                        .join("; "),
+                    said,
+                ),
+                same(refused(seat + "f(N(5)) + f(M(5))"), ""),
+            ],
+        )
+    }
+    then "is refused where no member is its type, a name over another type among them" {
+        same(
+            ["float or string", "W or float"]
+                .map((seat) -> refused("type W = string\nfn f(x: ${seat}) -> int { 1 }\nf(5)"))
+                .join("; "),
+            "this is `int`, and `float or string` is wanted here — the two cannot be one; this is `int`, and `W or float` is wanted here — the two cannot be one",
+        )
+    }
+    then "a list or a map fills the member of its kind, and is refused where there is none" {
+        all_of(
+            [
+                same(
+                    refused(
+                        "fn f(x: List<int> or string) -> int { 1 }\nfn g(x: Map<string, int> or string) -> int { 1 }\nlet xs = [1]\nf([1]) + f([]) + f(xs) + g({ \"k\": 1 })",
+                    ),
+                    "",
+                ),
+                same(
+                    refused("fn f(x: int or string) -> int { 1 }\nf([1])"),
+                    "this is a `List` whose parts are not known yet, and `int or string` is wanted here — the two cannot be one",
+                ),
+            ],
+        )
+    }
+}

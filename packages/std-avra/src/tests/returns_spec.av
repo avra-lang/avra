@@ -1,0 +1,110 @@
+// A `return` is its fn's wherever it stands: each place a body holds one, its value is held to the fn's answer.
+use @std.test.{same}
+use lowers.{avra_lowered}
+
+/// What lowering `text` refuses, said.
+fn returns_refused(text: string) -> string {
+    let l = avra_lowered(text)
+    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join("; ")
+}
+
+/// A fn answering a number whose body holds `left` at the place `at`, where `@` stands.
+fn body(at: string, left: string) -> string { "fn f(c: int, n: int?) -> int {\n${at.replace("@", left)}\n1\n}\nlet r = f(0, 2)" }
+
+type ReturnPlace = { name: string, at: string }
+
+const PLACES: List<ReturnPlace> = [
+    ReturnPlace { name: "a body's end", at: "@" },
+    ReturnPlace { name: "an `if`", at: "if c == 0 { @ }" },
+    ReturnPlace { name: "a `match`'s arm", at: "match c {\n0 -> { @ }\n_ -> {}\n}" },
+    ReturnPlace {
+        name: "an arm's `if`",
+        at: "match c {\n0 -> { if c == 0 { @ } }\n_ -> { let z = 0 }\n}",
+    },
+    ReturnPlace {
+        name: "an arm of an arm's `match`",
+        at: "match c {\n0 -> { match c {\n0 -> { @ }\n_ -> {}\n} }\n_ -> {}\n}",
+    },
+    ReturnPlace { name: "a `when`'s arm", at: "when {\nc == 0 -> { @ }\n_ -> {}\n}" },
+    ReturnPlace { name: "a bound `match`", at: "let x = match c {\n0 -> { @ }\n_ -> 3\n}" },
+    ReturnPlace { name: "a map's value", at: "let m = {\"a\": if c == 0 { @ } else { 3 }}" },
+    ReturnPlace { name: "a loop", at: "while c == 0 { @ }" },
+]
+
+spec "returns — each is its fn's, wherever it stands" {
+    for p in PLACES {
+        then "${p.name}: a value of another type is refused by its typing" {
+            returns_refused(body(p.at, "return \"x\"")).contains("int")
+        }
+        then "${p.name}: a chosen value is the answer" {
+            same(returns_refused(body(p.at, "return if c == 0 { 5 } else { 6 }")), "")
+        }
+        then "${p.name}: a value chosen by `when` is the answer" {
+            same(returns_refused(body(p.at, "return when { c == 0 -> 5, _ -> 6 }")), "")
+        }
+    }
+    then "a lambda in an arm owns its own" {
+        same(
+            returns_refused(
+                "fn f(c: int) -> int {\nmatch c {\n0 -> {\nlet g = fn() { return \"x\" }\nlet s = g()\nif s == \"x\" { 2 } else { 3 }\n}\n_ -> 1\n}\n}\nlet r = f(0)",
+            ),
+            "",
+        )
+    }
+}
+
+spec "an `if` with no `else` answers nothing" {
+    then "a body ending in one falls short of the value its fn answers" {
+        returns_refused("fn f(a: int) -> int { if a == 2 { return 3 } }\nlet r = f(1)")
+            .contains("`void`")
+    }
+    then "so does a chain of them with no last `else`" {
+        returns_refused(
+            "fn f(a: int) -> int { if a == 1 { 1 } else if a == 2 { 2 } }\nlet r = f(3)",
+        )
+            .contains("`void`")
+    }
+    then "an empty arm beside one is an empty block, never a map" {
+        same(
+            returns_refused(
+                "fn g() {}\nfn f(c: int) {\nmatch c {\n0 -> { if c == 0 { g() } }\n_ -> {}\n}\n}\nlet r = f(0)",
+            ),
+            "",
+        )
+    }
+    then "a chain that answers on every way is a value" {
+        same(
+            returns_refused(
+                "fn f(a: int) -> int { if a == 1 { 1 } else if a == 2 { 2 } else { 3 } }\nlet r = f(3)",
+            ),
+            "",
+        )
+    }
+}
+
+spec "a choice that answers nothing is no value" {
+    let choices: Map<string, string> = {
+        "an `if` with no `else`": "if c == 0 { 1 }",
+        "a chain with no last `else`": "if c == 0 { 1 } else if c == 1 { 2 }",
+        "a `match` whose arms answer nothing": "match c { 0 -> g(), _ -> g() }",
+        "a `when` whose arms answer nothing": "when { c == 0 -> g(), _ -> g() }",
+    }
+    for name, choice in choices {
+        then "${name}: no hole shows it" {
+            returns_refused("fn g() {}\nfn f(c: int) -> string { \"\${${choice}}\" }\nlet r = f(0)")
+                .contains("laid out `void`")
+        }
+        then "${name}: nor once it is bound" {
+            returns_refused(
+                "fn g() {}\nfn f(c: int) -> string {\nlet x = ${choice}\n\"\${x}\"\n}\nlet r = f(0)",
+            )
+                .contains("laid out `void`")
+        }
+        then "${name}: it stands as a statement" {
+            same(
+                returns_refused("fn g() {}\nfn f(c: int) -> int {\n${choice}\n3\n}\nlet r = f(0)"),
+                "",
+            )
+        }
+    }
+}

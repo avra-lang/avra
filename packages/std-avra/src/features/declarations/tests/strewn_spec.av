@@ -1,0 +1,81 @@
+// A name two files of a module each keep to themselves is none of a third's: a read of it there says who keeps it, and a
+// file that has one of its own, or a module that offers one, reads that.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use tests.package_support.{P, built_from, listed_from}
+
+/// What the package of `src/util/a.av`, `b.av` and `c.av` is refused for, `a` and `c` as written.
+fn refused(a: string, c: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(
+        [
+            "src/util/a.av",
+            a,
+            "src/util/b.av",
+            "fn h() -> int { 2 }\n",
+            "src/util/c.av",
+            c,
+            "src/main.av",
+            "use util.{g}\ng()\n",
+        ],
+    )
+    P.checked().map(it.told().split("\n").first() ?? "").join(" / ")
+}
+
+/// What the program of a test reading `h` from the module `module` is refused for, `util/a.av` keeping a number of that name
+/// and `util/b.av` words.
+fn read_from(module: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    built_from(
+        [
+            "src/util/a.av",
+            "fn h() -> int { 1 }\n",
+            "src/util/b.av",
+            "fn h() -> string { \"b\" }\n",
+            "src/util/tests/reads.av",
+            "use ${module}.{h}\nlet said: string = h()\nsaid\n",
+        ],
+    )
+        .refused
+        .map(it.voice.said)
+        .join(" / ")
+}
+
+spec "a name kept apart" {
+    then "is the one the file an import names keeps, whichever file stands first" {
+        same(
+            "${read_from("util.b")} | ${read_from("util.a")}",
+            " | this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "is read by no third file of the module" {
+        same(
+            refused("fn h() -> int { 1 }\n", "export fn g() -> int { h() }\n"),
+            "p/src/util/c.av:1:24: error[declarations.private_apart]: `h` is private to each of `src/util/a.av` and `src/util/b.av` in `util`, so it names no one declaration",
+        )
+    }
+    then "is read by a file that has one of its own, and is any file's where one file alone keeps it" {
+        same(
+            [
+                refused(
+                    "fn h() -> int { 1 }\n",
+                    "fn h() -> int { 3 }\nexport fn g() -> int { h() }\n",
+                ),
+                refused("fn k() -> int { 1 }\n", "export fn g() -> int { h() + k() }\n"),
+            ]
+                .join(""),
+            "",
+        )
+    }
+    then "a trait two files each keep to themselves is filled as each file's own takes types" {
+        same(
+            refused(
+                "export fn g() -> int { 1 }\n\ntrait Counted {\n    fn n() -> int\n}\n\ntype A = { x: int }\n\nimpl Counted for A {\n    fn n() -> int { self.x }\n}\n",
+                "trait Counted<T> {\n    fn n(of: T) -> int\n}\n\ntype C = { x: int }\n\nimpl Counted<int> for C {\n    fn n(of: int) -> int { of }\n}\n",
+            ),
+            "",
+        )
+    }
+}

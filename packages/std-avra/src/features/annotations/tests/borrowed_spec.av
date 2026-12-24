@@ -1,0 +1,101 @@
+// What a quote further down a generator's calls reads: the imports of each module reached through the names the
+// module before it takes, the nearest import keeping a name.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{AvraGeneratorAsk, AvraGenerated, AvraMade, generating, per_ask}
+use package.{AvraPackage, AvraSources}
+
+/// `@std.meta` as a generator reads it: a directive declares.
+const BORROWED_META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
+
+/// The generator `gr`, whose module calls `@b.e`'s `maker`.
+const GENERATOR: string = "use @std.meta.{Directive, Type}\nuse @b.e.{maker}\n\nexport fn gr(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// A package of one module: its name and its file's text.
+type BorrowedModule = { name: string, text: string }
+
+/// What `gr` makes: a fn calling `four()`, a name imported two modules down its calls.
+fn made_by(a: AvraGeneratorAsk) -> AvraGenerated {
+    match a.name {
+        "gr" -> AvraGenerated.Made([AvraMade { text: "fn from_r() -> int { four() }" }]),
+        _ -> AvraGenerated.Unrun,
+    }
+}
+
+/// What `app`, whose one site takes `@b.a`'s `gr`, is refused, typed and built, over the packages `modules` (each its
+/// name and its one file's text): each voice, `/` between.
+fn borrowed_refused(modules: List<BorrowedModule>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(made_by)
+    for m in [BorrowedModule { name: "@std.meta", text: BORROWED_META }, BorrowedModule { name: "@b.a", text: GENERATOR }].concat(modules) {
+        ctx.engine.buffered(EnginePlace.Package(m.name).at("src/m.av"), m.text)
+        AvraPackage { name: m.name }.list(AvraSources { root: "src", paths: ["src/m.av"] })
+    }
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/t.av"), "use @b.a.{gr}\n\n@gr\nexport type T = { k: int }\n")
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), "let v = from_r()\n")
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/main.av", "src/t.av"] })
+    app
+        .checked()
+        .map(it.voice.said)
+        .concat(app.program("src/main.av").refused.map(it.voice.said))
+        .distinct()
+        .join(" / ")
+}
+
+spec "borrowed — a quote further down a generator's calls reads where it was written" {
+    then "a name imported two modules down the generator's calls is read" {
+        same(
+            borrowed_refused(
+                [
+                    BorrowedModule { name: "@b.e", text: "use @b.f.{deep}\n\nexport fn maker() -> int { deep() }\n" },
+                    BorrowedModule { name: "@b.f", text: "use @b.c.{writer as four}\n\nexport fn deep() -> int { four() }\n" },
+                    BorrowedModule { name: "@b.c", text: "export fn writer() -> int { 4 }\n" },
+                ],
+            ),
+            "",
+        )
+    }
+    then "one import reached through two modules is one" {
+        same(
+            borrowed_refused(
+                [
+                    BorrowedModule { name: "@b.e", text: "use @b.f.{deep}\nuse @b.h.{wide}\n\nexport fn maker() -> int { deep() + wide() }\n" },
+                    BorrowedModule { name: "@b.f", text: "use @b.c.{writer as four}\n\nexport fn deep() -> int { four() }\n" },
+                    BorrowedModule { name: "@b.h", text: "use @b.c.{writer as four}\n\nexport fn wide() -> int { four() }\n" },
+                    BorrowedModule { name: "@b.c", text: "export fn writer() -> int { 4 }\n" },
+                ],
+            ),
+            "",
+        )
+    }
+    then "the nearer module's import of a name keeps it" {
+        same(
+            borrowed_refused(
+                [
+                    BorrowedModule { name: "@b.e", text: "use @b.f.{deep}\n\nexport fn maker() -> int { deep() }\n" },
+                    BorrowedModule { name: "@b.f", text: "use @b.g.{other as four}\nuse @b.h.{wide}\n\nexport fn deep() -> int { four() }\n" },
+                    BorrowedModule { name: "@b.h", text: "use @b.c.{writer as four}\n\nexport fn wide() -> string { four() }\n" },
+                    BorrowedModule { name: "@b.g", text: "export fn other() -> int { 4 }\n" },
+                    BorrowedModule { name: "@b.c", text: "export fn writer() -> string { \"four\" }\n" },
+                ],
+            ),
+            "",
+        )
+    }
+    then "modules whose imports reach one another end" {
+        same(
+            borrowed_refused(
+                [
+                    BorrowedModule { name: "@b.e", text: "use @b.f.{deep}\n\nexport fn maker() -> int { deep() }\n" },
+                    BorrowedModule { name: "@b.f", text: "use @b.c.{writer as four}\nuse @b.e.{maker}\n\nexport fn deep() -> int { four() }\n" },
+                    BorrowedModule { name: "@b.c", text: "export fn writer() -> int { 4 }\n" },
+                ],
+            ),
+            "",
+        )
+    }
+}

@@ -1,0 +1,59 @@
+//! SEEDS THAT START NOWHERE: a component seeded at need may start one `state` from another of its own. Two that start from each
+//! other never start; and a plain field, made with the instance, that starts from a seed starts from whatever that seed reads.
+//! Read of the component as written, so each is said whether or not anything makes one.
+use avra.{AvraComponent_, parse_avra_rule_id_component_}
+use features.components.default_reads.{AvraInstanceRead, instance_reads}
+use features.components.types.{AvraLayers as ComponentLayers}
+use features.components.voices.{default_reads_later, seeds_ring}
+use laws.{AvraFault, law}
+use types.{AvraTypedFile}
+use walks.{walked}
+
+/// A field of a component as its default starts it: its name, whether it is a `state` one, and what the default reads of the
+/// instance; nothing where it is written with none.
+type AvraStarted = { name: string, seed: bool, reads: List<AvraInstanceRead> }
+
+/// The component at `e` of `t`, seeded at need: each ring of its seeds, said at the first one's read into it, and each plain
+/// field whose default reads, by way of a seed, itself or a plain field after it.
+@law(parse_avra_rule_id_component_)
+fn seeds_astray(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let c = AvraComponent_ { tree: t.meant.tree, at: e }
+    let fields = started(c)
+    let seeds = fields.filter((f) -> f.seed && !f.reads.is_empty())
+    if seeds.is_empty() { return [] }
+    let owner = c.word()?.written() ?? ""
+    if !t.seen.seeds_at_need(t.head(owner)) { return [] }
+    let leads = (n: string) -> seeds.find(it.name == n)?.reads?.map(it.name) ?? []
+    let reach = (n: string) -> walked(leads(n), leads)
+    let ringed = seeds.filter((s) -> reach(s.name).has(s.name))
+    let rings = ringed
+        .map((s) -> ringed.filter((o) -> reach(s.name).has(o.name) && reach(o.name).has(s.name)))
+        .distinct_by(it[0].name)
+    let names = fields.map(it.name)
+    let after = (i: int, n: string) -> walked([n], leads)
+        .keys()
+        .find((m) -> names.index_of(m) >= i && !fields[names.index_of(m)].seed)
+    rings
+        .map(
+            (ring) -> AvraFault {
+                at: ring_read(ring[0], ring).at,
+                voice: seeds_ring(owner, ring.map((s) -> "`${s.name}` from `${ring_read(s, ring).name}`")),
+            },
+        )
+        .concat(
+            [AvraFault { at: r.at, voice: default_reads_later(f.name, late!) } for i, f in fields if !f.seed for r in f.reads if seeds.any(it.name == r.name) for late in [after(i, r.name)] if late != null],
+        )
+}
+
+/// The first read of the seed `s` that a seed of `ring` answers.
+fn ring_read(s: AvraStarted, ring: List<AvraStarted>) -> AvraInstanceRead { s.reads.find((r) -> ring.any(it.name == r.name))! }
+
+/// Each field of the component `c`, in the order its instance lays them: head seats, then the fields of its body.
+fn started(c: AvraComponent_) -> List<AvraStarted> {
+    let reads = (at: int?) -> if at == null { [] } else { instance_reads(c.tree, at!) }
+    let seats = [AvraStarted { name: b!.written(), seed: false, reads: reads(p.expr()?.at) } for p in c.param() for b in [p.bound()] if b != null]
+    seats
+        .concat(
+            [AvraStarted { name: w!.written(), seed: m.shared() != null, reads: reads(m.expr()?.at) } for m in c.cmember() if m.ty() != null for w in [m.word()] if w != null],
+        )
+}

@@ -1,0 +1,114 @@
+//! A quote lowers as ONE `template` call: this file by its name, the quote's
+//! offset, its runs, and its fills — each fill coerced by its seat's
+//! kind through a `@std/meta` row — wrapped as the kind the body
+//! parsed as. No new instruction.
+use core.{
+    code_handles,
+    ExprId,
+    SyntaxArena,
+    Reg,
+    DeclId,
+    PatId,
+    TypeId,
+    Type,
+    HoleKind,
+    MetaKind,
+    FillClass,
+    Shape,
+    Open,
+    Slot,
+    StaticBox,
+    QuoteHole,
+    hole_kinds,
+    quote_kind,
+    holes_kind,
+    holes_seat,
+    quote_pat_holes,
+    quote_pat_names,
+    quote_pat_root,
+    quote_pat_shape,
+    quote_pat_is_text,
+    quote_pat_is_run,
+    quote_pat_is_type,
+    quote_pat_whole,
+}
+use features.{EnumSig, FnSig}
+
+/// The joining row for a list of templates of a kind.
+fn list_row(k: MetaKind) -> string {
+    match k {
+        .Code -> "code_nodes",
+        .Stmts -> "stmts_nodes",
+        .Arms -> "arms_nodes",
+        .Decls -> "decls_nodes",
+        .Rewrite -> "rewrite_nodes",
+    }
+}
+
+// ── the quote AS A PATTERN — matches, never splices ──
+//
+// The Shape is COMPUTED at compile time, from the PATTERN's own
+// store — never the subject's — and never changes after: CLAUDE.md's
+// "A SETTLED AGGREGATE IS STATIC DATA" law, so it is laid out ONCE as
+// an immortal box (`shape_static`) and every match reads its address,
+// never a construction sequence replayed per attempt. `matched_runs`
+// is called by symbol through the same one-door lookup `meta_call`
+// uses, over `@std/avrac` instead of `@std/meta`.
+
+// ── a package's rule: matched by the compiler, never called ──
+//
+// A rule over a `dyn Subject` is DATA to the compiler that checks with
+// it; its own fn holds no matcher, so a call traps, and the binds and
+// fills its arms would read stand in as values of their types.
+
+/// A quote subject's reads: its `of`, its `at` (and the `At` type,
+/// which the binds unpack), and the store its `of.view` carries.
+type Subject = { of: Reg, at: Reg, at_ty: TypeId, store: Reg }
+
+/// A pattern Shape's resolved variant tags — looked up once, so the
+/// recursive lay-out below never repeats a lookup or a defect.
+type ShapeTags = { hole: int, run: int, typed_node: int, open_name: int, open_type: int }
+
+/// `Shape`/`Open`, laid out as boxes child-first, the root last — the
+/// same recursion `shape_reg` used to run at every match, over `Slot`/
+/// `StaticBox` instead of `Reg`/`Ins` (features/statics.av's
+/// `StaticBuild` is this same idea over a value that crossed the
+/// const evaluator; this one lays out a value the lowering computed
+/// directly, with no crossing to do).
+type ShapeBuild = { tags: ShapeTags, boxes: List<StaticBox> = [] }
+
+impl ShapeBuild {
+    mut fn shape_slot(s: Shape) -> Slot {
+        match s {
+            .Hole(index) -> self.variant(self.tags.hole, [Slot.Int(index)]),
+            .Run(index) -> self.variant(self.tags.run, [Slot.Int(index)]),
+            .TypedNode(shallow, kids, opens) -> {
+                let kid_slots = [self.shape_slot(k) for k in kids]
+                let kids_box = self.pushed(StaticBox.Slots(kid_slots))
+                let open_slots = [self.open_slot(o) for o in opens]
+                let opens_box = self.pushed(StaticBox.Slots(open_slots))
+                self.variant(self.tags.typed_node, [Slot.Int(shallow), kids_box, opens_box])
+            },
+        }
+    }
+
+    /// One `Open`, laid out — `shape_slot`'s twin over the smaller
+    /// enum a `TypedNode`'s own open fields carry.
+    mut fn open_slot(o: Open) -> Slot {
+        match o {
+            .Name(index) -> self.variant(self.tags.open_name, [Slot.Int(index)]),
+            .Type(index) -> self.variant(self.tags.open_type, [Slot.Int(index)]),
+        }
+    }
+
+    mut fn variant(tag: int, payload: List<Slot>) -> Slot {
+        self.pushed(StaticBox.Slots([Slot.Int(tag)].concat(payload)))
+    }
+
+    /// One more box, child-first: its address is its index.
+    mut fn pushed(b: StaticBox) -> Slot {
+        self.boxes.push(b)
+        Slot.Box(self.boxes.length - 1)
+    }
+}
+

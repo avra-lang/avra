@@ -1,0 +1,115 @@
+//! WHAT THE ENGINE DOES, AS IT HAPPENS: each question worked out and how long it took, each answered by a trace that held.
+//! A command prints them, an editor draws them, and a build says where its time went from them alone.
+use @std.process.spent.{ProcessSpent, memory_live}
+use @std.time.{now_ns}
+use @std.engine.wrote.{EngineSpan, EngineWrote, EngineWritten}
+
+/// One thing the engine did.
+export enum EngineEvent {
+    /// A question worked out, taking `spent` — what was worked out inside it among it — `own` of it its own.
+    Worked(question: EngineAsk, spent: ProcessSpent, own: ProcessSpent)
+    /// A step that is no question passed, taking `spent`, `own` of it its own.
+    Passed(step: string, spent: ProcessSpent, own: ProcessSpent)
+    /// A question answered by a trace that held, nothing run.
+    Found(question: EngineAsk)
+}
+
+impl Engine {
+    /// `listen` told every event from now on.
+    fn on_event(listen: fn(EngineEvent)) { self.listeners.push(listen) }
+
+    /// What `work` answers, told as the step `name`: a part of what this process does that is no question, taking time and
+    /// memory as one does.
+    fn step<T>(name: string, work: fn() -> T) -> T {
+        let began = self.begun()
+        let made = work()
+        let spent = self.spent_here().since(began)
+        let own = self.own_of(spent)
+        self.step_counted(name, own)
+        self.alone_counted(name, own.spent.micros)
+        self.told(EngineEvent.Passed(name, spent.spent, own.spent))
+        made
+    }
+
+    /// The step `name`, timed before this engine stood, counted as one with nothing around it.
+    fn step_timed(name: string, spent: ProcessSpent) {
+        self.covered.set(self.covered.get() + spent.micros)
+        self.step_counted(name, EngineSpan { spent: spent })
+    }
+
+    /// `own` counted for the step `name`.
+    fn step_counted(name: string, own: EngineSpan) {
+        self
+            .steps_counted(
+                EngineWork {
+                    of: name,
+                    computed: 1,
+                    micros: own.spent.micros,
+                    octets: own.spent.octets,
+                    wrote: EngineWritten { all: own.wrote },
+                },
+            )
+    }
+
+    /// A question or a step begun: what was spent by now, and nothing yet inside it.
+    fn begun() -> EngineSpan {
+        self.inner.push(NOTHING_SPENT)
+        self.wall_opened()
+        self.spent_here()
+    }
+
+    /// Whether anyone is told what each question spends.
+    fn timed() -> bool { !self.listeners.get().is_empty() || traced() }
+
+    /// What was spent by now: the time — the processor's, timed by it — and the memory every box alive holds, and what was
+    /// written.
+    fn spent_here() -> EngineSpan {
+        EngineSpan {
+            spent: ProcessSpent {
+                micros: if self.cpu_timed.get() { self.cpu_own() } else { now_ns() / 1000 },
+                octets: memory_live(),
+            },
+            wrote: self.wrote_here(),
+        }
+    }
+
+    /// What this process wrote to its store by now, under a timed build alone.
+    fn wrote_here() -> EngineWrote { if self.cpu_timed.get() { self.store.wrote() } else { EngineWrote {} } }
+
+    /// `bytes` kept as what every question shares, `name`: whichever question met it first, what that wrote is a row of its
+    /// own and none of that question's.
+    fn kept_shared(name: string, bytes: Bytes) -> EngineHash {
+        let before = self.wrote_here()
+        let h = self.store.kept(bytes)
+        let wrote = self.wrote_here().since(before)
+        if wrote.octets == 0 { return h }
+        self
+            .steps_counted(EngineWork { of: name, computed: 1, wrote: EngineWritten { all: wrote } })
+        let around = self.inner.get().length - 1
+        if around >= 0 {
+            self
+                .inner
+                .set_at(around, self.inner.get()[around].plus(NOTHING_SPENT with { wrote: wrote }))
+        }
+        h
+    }
+
+    /// What the question or step ending now spent of its own: `spent` but what was worked out inside it. Its frame is let
+    /// go, and all it spent is the frame's around it.
+    fn own_of(spent: EngineSpan) -> EngineSpan {
+        let inside = popped(self.inner)
+        let around = self.inner.get().length - 1
+        if around >= 0 { self.inner.set_at(around, self.inner.get()[around].plus(spent)) } else { self.covered.set(self.covered.get() + spent.spent.micros) }
+        self.wall_closed()
+        spent.since(inside)
+    }
+
+    /// Every listener told `e`, an answer found counted.
+    fn told(e: EngineEvent) {
+        if e is .Found(q) { self.work_counted(EngineWork { of: q.question.query, found: 1 }) }
+        for listen in self.listeners.get() { listen(e) }
+    }
+}
+
+/// What a question or step spent before anything was worked out inside it.
+const NOTHING_SPENT: EngineSpan = EngineSpan { spent: ProcessSpent { micros: 0, octets: 0 } }

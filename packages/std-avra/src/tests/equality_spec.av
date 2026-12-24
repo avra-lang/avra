@@ -1,0 +1,74 @@
+// `==` and `!=` compare by value, whatever a value is laid out as: a scalar by the machine, a box by its row, a
+// nullable by its presence and then what it holds, a record held in registers part by part.
+use @std.test.{same}
+use lowers.{avra_lowered}
+use @std.ir.{Ins}
+use types.{prelude_layer}
+
+/// What lowering `text` over a two-word record and the list verbs refuses, `|` between.
+fn refused(text: string) -> string {
+    let l = avra_lowered(
+        "type P = { a: int, b: int }\n${text}",
+        [],
+        [
+            prelude_layer(
+                prelude_verbs({"verbs/List.av": "fn contains<T>(xs: List<T>, x: T) -> bool {}"}),
+            ),
+        ],
+    )
+    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join(" | ")
+}
+
+spec "`==` by value" {
+    then "two records held in registers" {
+        same(
+            refused(
+                "let p = P { a: 1, b: 2 }\nlet h = p == P { a: 1, b: 2 }\nlet n = p != P { a: 1, b: 3 }",
+            ),
+            "",
+        )
+    }
+    then "two nullable words" { same(refused("let a: int? = 1\nlet b: int? = null\nlet h = a == b"), "") }
+    then "two nullable truths" { same(refused("let a: bool? = true\nlet b: bool? = null\nlet h = a != b"), "") }
+    then "two nullable records, each in a box of its own" { same(refused("let a: P? = P { a: 1, b: 2 }\nlet b: P? = null\nlet h = a == b"), "") }
+    then "a value against its nullable, either way" {
+        let l = avra_lowered("let a = 1\nlet b: int? = null\nlet h = a == b\nlet k = b == a")
+        same(
+            [l.layouts[x.index].spelled() for i in l.ins for x in match i {
+                    .Bin(_, _, x, y) -> if l.layouts[x.index].same(l.layouts[y.index]) { [] } else { [x] },
+                    rest -> [],
+                }].join(" ") +
+                l.refused.map(it.voice.said).join("; "),
+            "",
+        )
+    }
+    then "a record against its nullable, either way" {
+        let l = avra_lowered("type P = { a: int, b: int }\nlet p: P? = null\nlet q = P { a: 1, b: 2 }\nlet h = q == p\nlet k = p == q")
+        let calls = [f for i in l.ins for f in match i { .CallRt(_, f, _) -> [f], rest -> [] }]
+        same("${calls.contains("avra_shape_same") && !calls.contains("avra_slot_get")}", "true")
+    }
+    then "`contains` over records held in registers" { same(refused("let xs = [P { a: 1, b: 2 }]\nlet h = xs.contains(P { a: 1, b: 2 })"), "") }
+}
+
+/// Whether each register `text` hands the shape row is laid out as a pointer, at its top level.
+fn shape_seats_pointers(text: string) -> string {
+    let l = avra_lowered(
+        "type P = { a: int, b: int }\n${text}",
+        [],
+        [prelude_layer(prelude_verbs({}))],
+    )
+    [l.layouts[x.index].pointer() for i in l.ins for x in match i { .CallRt(_, f, xs) -> if f == "avra_shape_same" { xs } else { [] }, rest -> [] }]
+        .map((p) -> if p { "ptr" } else { "word" })
+        .join(" ")
+}
+
+spec "an enum's payload compared by its shape" {
+    then "reaches the shape row as a pointer" {
+        same(
+            shape_seats_pointers(
+                "enum E {\n    A(string)\n    B(int)\n}\nlet h = E.A(\"x\") == E.B(1)",
+            ),
+            "ptr ptr",
+        )
+    }
+}

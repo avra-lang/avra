@@ -1,0 +1,49 @@
+// Nothing in this package is kept by hand that something else declares: a table of names written out as a literal is
+// the one source of what it says, and carries `@source` to say so. The package reads its own sources with its own
+// front end.
+use @std.test.{same}
+use avra.{parsed}
+use items.{AvraItem, read_tree}
+
+/// The source directories held: this package's and the two it stands on.
+const HELD: List<string> = ["src", "../std-syntax/src", "../std-ir/src"]
+
+/// Each source file held, beside its tests.
+fn sources() -> List<string> { HELD.flat_map(sources_in) }
+
+/// Each source file directly in the directory `dir`.
+fn sources_in(dir: string) -> List<string> {
+    ["${dir}/${n}" for n in package_names(dir) if n.ends_with(".av")]
+}
+
+/// The names of the tables the file `text` writes out by hand without saying it is their one source.
+fn unsourced(text: string) -> List<string> {
+    [i.face.declared.name ?? "" for i in read_tree(parsed(text)).items if hand_kept(i, text) && !i.face.marks.has("source")]
+}
+
+/// Whether the item `i` of `text` is a table of names whose value is written out: a list or map literal, spreading
+/// nothing it derives from and computing nothing.
+fn hand_kept(i: AvraItem, text: string) -> bool {
+    let t = if i.face.signature == null { "" } else { i.face.signature!.ty.spelled() }
+    let value = text.substring(i.span.from, i.span.to).split(" = ").drop(1).join(" = ").trim()
+    (t.starts_with("Map<string") || t == "List<string>") &&
+        (value.starts_with("[") || value.starts_with("{")) &&
+        !value.contains("..") &&
+        !value.contains(" for ")
+}
+
+spec "nothing hand-kept" {
+    then "it reads sources in each package it holds" { same(HELD.map("${sources_in(it).length > 0}").join(" "), "true true true") }
+    then "a table of names written out is the one source of what it says" {
+        same([n for p in sources() for n in unsourced(package_text(p))].join(", "), "")
+    }
+    then "a table written out is found, and one derived or marked is not" {
+        same(
+            unsourced(
+                "const A: List<string> = [\"x\"]\nconst B: List<string> = [..A, \"y\"]\nconst D: List<string> = [x for x in A]\n@source\nconst C: Map<string, int> = {\"c\": 1}",
+            )
+                .join(", "),
+            "A",
+        )
+    }
+}

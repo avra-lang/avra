@@ -1,0 +1,387 @@
+//! A GRAMMAR IN THE NOTATION, read as a language: `name = items -> action(labels) | …`, each alternative a rule of its
+//! own — alternatives that begin alike share the rule reading their beginning, so one token decides between them —
+//! each `label:` a part, each terminal class (`NAME`, `STRING`, `PKG`, `NUMBER`) a token. A body the grammar reads is a
+//! tree of that language, and what the body MEANS is its actions called over what each alternative captured: an
+//! expansion, data its host spells in its own words. Written with no block word — the notations a block word reads by
+//! are read here.
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{SyntaxPattern, line, quoted, run, whitespace}
+use shape.{SyntaxShape, choice_of, label, lit, many, maybe, sep, seq, seq_of}
+use syntax.{rule, syntax, token}
+use views.{slots_of}
+
+const LETTERS: string = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+const DIGITS: string = "0123456789"
+
+/// What a captured token is: a name, a quoted text, a package's name, a number, or one of its grammar's own literals.
+export enum SyntaxClass {
+    Name
+    Text
+    Package
+    Number
+    Literal
+}
+
+/// A terminal class: the word a grammar names it by, its class, and the bytes that make one.
+type SyntaxClassRow = { word: string, class: SyntaxClass, pattern: SyntaxPattern }
+
+/// The terminal classes a grammar in the notation reads by.
+fn class_rows() -> List<SyntaxClassRow> {
+    [
+        SyntaxClassRow { word: "NAME", class: .Name, pattern: run(LETTERS, LETTERS + DIGITS) },
+        SyntaxClassRow { word: "STRING", class: .Text, pattern: quoted("\"") },
+        SyntaxClassRow { word: "PKG", class: .Package, pattern: run("@", LETTERS + DIGITS) },
+        SyntaxClassRow { word: "NUMBER", class: .Number, pattern: run(DIGITS, DIGITS) },
+    ]
+}
+
+/// The tokens a grammar in the notation reads by: the trivia between them, and its terminal classes.
+fn classes() -> List<token> {
+    [token_of("SPACE", whitespace(), true), token_of("COMMENT", line("//"), true)]
+        .concat(class_rows().map((r) -> token_of(r.word, r.pattern, false)))
+}
+
+/// The class of a token whose kind is named `kind`: a terminal class's, else one of the grammar's literals.
+fn class_named(kind: string) -> SyntaxClass { class_rows().find(it.word == kind)?.class ?? .Literal }
+
+/// The notation as a language: rules, each a name and its alternatives, each alternative its items and its action.
+fn notation() -> syntax {
+    let name = SyntaxShape.Ref("NAME")
+    language(
+        "notation",
+        "grammar",
+        classes(),
+        [
+            rule_of("grammar", many(SyntaxShape.Ref("rule"))),
+            rule_of(
+                "rule",
+                seq(
+                    [
+                        name,
+                        lit("="),
+                        SyntaxShape.Ref("alt"),
+                        many(seq([lit("|"), SyntaxShape.Ref("alt")])),
+                    ],
+                ),
+            ),
+            rule_of(
+                "alt",
+                seq(
+                    [
+                        SyntaxShape.Ref("item"),
+                        many(SyntaxShape.Ref("item")),
+                        lit("->"),
+                        SyntaxShape.Ref("action"),
+                    ],
+                ),
+            ),
+            rule_of("action", seq([name, maybe(seq([lit("("), sep(name, lit(",")), lit(")")]))])),
+            rule_of(
+                "item",
+                seq(
+                    [
+                        maybe(seq([name, lit(":")])),
+                        SyntaxShape.Ref("atom"),
+                        maybe(choice_of([lit("*"), lit("+"), lit("?")])),
+                    ],
+                ),
+            ),
+            rule_of(
+                "atom",
+                choice_of(
+                    [
+                        name,
+                        SyntaxShape.Ref("STRING"),
+                        seq([lit("("), SyntaxShape.Ref("group"), lit(")")]),
+                    ],
+                ),
+            ),
+            rule_of(
+                "group",
+                seq([SyntaxShape.Ref("seq"), many(seq([lit("|"), SyntaxShape.Ref("seq")]))]),
+            ),
+            rule_of("seq", seq([SyntaxShape.Ref("item"), many(SyntaxShape.Ref("item"))])),
+        ],
+    )
+}
+
+/// The notation's parser, made once.
+const NOTATION: SyntaxParser = notation().compiled()
+
+/// A grammar read from its notation: the language its rules make, its parser, each label's place among the language's
+/// labels — what its tree files a part under — and each alternative.
+export type SyntaxNotated = { language: syntax, parser: SyntaxParser, labels: List<string>, alternatives: List<SyntaxAlternative> }
+
+/// What an alternative's action does: calls the fn `verb` over the parts it names, or hands one part on.
+export enum SyntaxAction {
+    Call(verb: string, parts: List<string>)
+    Passed(part: string)
+}
+
+impl SyntaxAction {
+    /// The fn it calls; none where it hands a part on.
+    fn called() -> string? {
+        match self { .Call(verb, _parts) -> verb, .Passed(_part) -> null }
+    }
+}
+
+/// An alternative as its language reads it: the rules whose nodes hold what it matched, outermost first, its own last —
+/// alternatives that begin alike share the rule reading what they begin with, so one token decides between them — the
+/// whole of what it matched, and its action.
+export type SyntaxAlternative = { path: List<string>, whole: SyntaxShape, action: SyntaxAction }
+
+/// What a body means: an action called over what each of its seats is handed, a token captured — its class and
+/// its text as written — each capture of a repeated part, or a part that may stand and does not.
+export enum SyntaxExpansion {
+    Call(verb: string, args: List<SyntaxExpansion>)
+    Captured(class: SyntaxClass, text: string)
+    Listed(items: List<SyntaxExpansion>)
+    Absent
+}
+
+/// The grammar named `name` whose notation is `body`, read as a language; why not, where the notation does not read or
+/// its rules make no parser.
+export fn notated(name: string, body: string) -> Result<SyntaxNotated, string> {
+    let t = NOTATION.parsed(body)
+    if t.broken() { return .Err(unread(name, failed_at(t))) }
+    let read = NotationRead { tree: t }
+    let written = [read.factored(read.texts(r)[0], read.nodes(r, "alt").map((a) -> read.alternative(a)), []) for r in read.nodes(t.root(), "rule")]
+    let first? = written.first() else { return .Err(no_rules(name)) }
+    let lang = language(name, first.rules[0].name, classes(), written.flat_map(it.rules))
+    .Ok(
+        SyntaxNotated {
+            language: lang,
+            parser: lang.parser()?,
+            labels: lang.kinds_named().labels,
+            alternatives: written.flat_map(it.alternatives),
+        },
+    )
+}
+
+/// The token where the parse of `t` first failed, as written; `the end` where it failed past the last.
+fn failed_at(t: SyntaxTree) -> string {
+    let met? = t.met_at(t.errors()[0]) else { return "the end" }
+    t.token_text(t.place(met))
+}
+
+/// An alternative as written: its items, and its action.
+type NotationAlt = { items: List<SyntaxShape>, action: SyntaxAction }
+
+/// What a notation's rule makes: the rules reading it, and its alternatives as they read them.
+type NotationRules = { rules: List<rule>, alternatives: List<SyntaxAlternative> }
+
+/// A notation's tree, read by the notation's own rule names.
+type NotationRead = { tree: SyntaxTree }
+
+impl NotationRead {
+    /// The children of `e` that are nodes of the notation's rule `name`.
+    fn nodes(e: int, name: string) -> List<int> {
+        [c for c in self.tree.nodes_in(e) if NOTATION.names[self.tree.rule_of(c)!] == name]
+    }
+
+    /// The text of each token of `e`'s own, trivia left out.
+    fn texts(e: int) -> List<string> {
+        [self.tree.token_text(self.tree.place(c)) for c in self.tree.children(e) if self.tree.significant_at(c)]
+    }
+
+    /// The text of each name of `e`'s own.
+    fn names(e: int) -> List<string> {
+        [self.tree.token_text(self.tree.place(c)) for c in self.tree.children(e) if NOTATION.lexicon.names[self.tree.kind(c)] == "NAME"]
+    }
+
+    /// The alternative `e`: its items, and its action — a call of the fn it names over the parts it lists, or, a part
+    /// named alone, that part handed on.
+    fn alternative(e: int) -> NotationAlt {
+        let action = self.nodes(e, "action")[0]
+        let words = self.names(action)
+        NotationAlt {
+            items: self.nodes(e, "item").map((i) -> self.item(i)),
+            action: if self.texts(action).contains("(") { .Call(words[0], words.drop(1)) } else { .Passed(words[0]) },
+        }
+    }
+
+    /// The rule `name` reading `alts`, each after the items `before` that rules around it read: one alternative is a rule
+    /// of its items; alternatives that all begin alike are a rule of what they begin with, then a rule of their rests;
+    /// else a rule choosing among a rule for each beginning.
+    fn factored(name: string, alts: List<NotationAlt>, before: List<SyntaxShape>) -> NotationRules {
+        if alts.length == 1 {
+            return NotationRules {
+                rules: [rule_of(name, seq_of(alts[0].items))],
+                alternatives: [
+                    SyntaxAlternative {
+                        path: [name],
+                        whole: seq_of(before.concat(alts[0].items)),
+                        action: alts[0].action,
+                    },
+                ],
+            }
+        }
+        let heads = alts.map((a) -> a.items.first()?.key() ?? "")
+        let firsts = [i for i in 0..heads.length if heads.index_of(heads[i]) == i]
+        if firsts.length == 1 && heads[0] != "" {
+            let head = alts[0].items[0]
+            let rest = self
+                .factored(
+                    "${name}/0",
+                    alts.map((a) -> a with { items: a.items.drop(1) }),
+                    before.concat([head]),
+                )
+            return NotationRules {
+                rules: [rule_of(name, seq([head, SyntaxShape.Ref("${name}/0")]))].concat(rest.rules),
+                alternatives: rest.alternatives.map((a) -> a with { path: [name].concat(a.path) }),
+            }
+        }
+        let each = [self
+            .factored("${name}/${g}", [alts[i] for i in 0..alts.length if heads[i] == heads[f]], before) for g, f in firsts]
+        NotationRules {
+            rules: [
+                rule_of(
+                    name,
+                    choice_of([SyntaxShape.Ref("${name}/${g}") for g in 0..firsts.length]),
+                ),
+            ]
+                .concat(each.flat_map(it.rules)),
+            alternatives: each.flat_map(it.alternatives).map((a) -> a with { path: [name].concat(a.path) }),
+        }
+    }
+
+    /// The item `e`: its atom, perhaps labelled, perhaps repeated (`*`), repeated at least once (`+`) or optional (`?`).
+    fn item(e: int) -> SyntaxShape {
+        let texts = self.texts(e)
+        let atom = self.atom(self.nodes(e, "atom")[0])
+        let labelled = if texts.contains(":") { label(texts[0], atom) } else { atom }
+        match texts.last() ?? "" {
+            "*" -> many(labelled),
+            "+" -> seq([labelled, many(labelled)]),
+            "?" -> maybe(labelled),
+            rest -> labelled,
+        }
+    }
+
+    /// The atom `e`: a group of alternatives, a quoted literal, or a name — a rule's, or a terminal class's.
+    fn atom(e: int) -> SyntaxShape {
+        let group? = self.nodes(e, "group").first() else {
+            let written = self.texts(e)[0]
+            if written.starts_with("\"") { return lit(unquoted(written)) }
+            return SyntaxShape.Ref(written)
+        }
+        choice_of(
+            self
+                .nodes(group, "seq")
+                .map((s) -> seq_of(self.nodes(s, "item").map((i) -> self.item(i)))),
+        )
+    }
+}
+
+/// The text a quoted literal `written` stands for: its quotes dropped, each escaped byte itself.
+fn unquoted(written: string) -> string {
+    let b = written.bytes()
+    mut out: List<string> = []
+    mut i = 1
+    while i < b.length - 1 {
+        let from = if b.at(i) == 92 { i + 1 } else { i }
+        out.push(written.substring(from, from + 1))
+        i = from + 1
+    }
+    out.join("")
+}
+
+impl SyntaxNotated {
+    /// Every fn its actions call, once each.
+    fn verbs() -> List<string> { [v! for a in self.alternatives for v in [a.action.called()] if v != null].distinct() }
+
+    /// The body `text` as a tree of this grammar.
+    fn read(text: string) -> SyntaxTree { self.parser.parsed(text) }
+
+    /// What the body `text` means: its actions called over what each alternative captured; why not, where this grammar
+    /// does not read it.
+    fn expanded(text: string) -> Result<SyntaxExpansion, string> {
+        let t = self.read(text)
+        if t.broken() { return .Err(misread(self.language.name, failed_at(t))) }
+        .Ok(self.minted(t, t.root(), [t.root()]))
+    }
+
+    /// What the node `e` of `t` means, `held` the nodes from the outermost reading its alternative down to it: where an
+    /// alternative's node, its action called over its parts, or the part it hands on; else what the last node it holds
+    /// means — a rule's alternatives, or the rest of those beginning alike.
+    fn minted(t: SyntaxTree, e: int, held: List<int>) -> SyntaxExpansion {
+        let name = self.language.rules[t.rule_of(e)!].name
+        let alt? = self.alternatives.find(it.path.last() == name) else {
+            let inner = t.nodes_in(e).last()!
+            return self.minted(t, inner, held.concat([inner]))
+        }
+        match alt.action {
+            .Call(verb, parts) -> .Call(verb, parts.map((p) -> self.handed(t, alt, p, held))),
+            .Passed(part) -> self.handed(t, alt, part, held),
+        }
+    }
+
+    /// What the part `name` of the alternative `alt` is handed as, read from its nodes `held`: a list of each where it
+    /// repeats, else its one capture, or none.
+    fn handed(t: SyntaxTree, alt: SyntaxAlternative, name: string, held: List<int>) -> SyntaxExpansion {
+        let id = self.labels.index_of(name)
+        let each = [self.captured(t, c) for n in held for c in t.children(n) if t.labels.get(c) == id]
+        if slots_of(alt.whole).any(it.name == name && it.many) { return .Listed(each) }
+        each.first() ?? .Absent
+    }
+
+    /// The entry `x` of `t` as captured: a token as its kind and text, a node as what it means.
+    fn captured(t: SyntaxTree, x: int) -> SyntaxExpansion {
+        match t.entry(x) {
+            .Token(kind, place) -> .Captured(class_named(self.parser.lexicon.names[kind]), t.token_text(place)),
+            .Node(_) -> self.minted(t, x, [x]),
+            .Missing(_) or .Error or .Hole(_, _) -> .Absent,
+        }
+    }
+}
+impl SyntaxExpansion {
+    /// This expansion written out, to read or compare: a call as its fn over its arguments, a capture as written, a list
+    /// bracketed, an absent part `_`.
+    fn shown() -> string {
+        match self {
+            .Call(verb, args) -> "${verb}(${args.map(it.shown()).join(", ")})",
+            .Captured(_class, text) -> text,
+            .Listed(items) -> "[${items.map(it.shown()).join(", ")}]",
+            .Absent -> "_",
+        }
+    }
+}
+
+/// The language `name`, starting at the rule `start`, of `tokens` and `rules`.
+fn language(name: string, start: string, tokens: List<token>, rules: List<rule>) -> syntax {
+    syntax made {
+        name: name
+        start: Ref<rule> { name: start }
+        tokens: tokens
+        rules: rules
+    }
+    made
+}
+
+/// The rule `name` of `shape`.
+fn rule_of(name: string, shape: SyntaxShape) -> rule {
+    rule made {
+        name: name
+        shape: shape
+    }
+    made
+}
+
+/// The token `name` of `pattern`, trivia or not.
+fn token_of(name: string, pattern: SyntaxPattern, trivia: bool) -> token {
+    token made {
+        name: name
+        pattern: pattern
+        trivia: trivia
+    }
+    made
+}
+
+// ── voices ──
+
+fn unread(name: string, at: string) -> string { "the grammar `${name}` does not read as the notation at `${at}`" }
+
+fn no_rules(name: string) -> string { "the grammar `${name}` writes no rule" }
+
+fn misread(name: string, at: string) -> string { "`${name}` does not read `${at}`" }

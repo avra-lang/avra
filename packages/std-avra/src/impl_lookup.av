@@ -1,0 +1,86 @@
+//! WHETHER A TYPE IMPLEMENTS A TRAIT, asked in one place by every reader: the seat a `dyn` fills, the bound a call's type
+//! meets, the table a box is made with, an instance's own fillings. An impl is kept by its head — the trait over the type it
+//! is for, then the trait's arguments (`impls_headed`) — and is for a type the head has as an instance (`stands_for`): so an
+//! impl for `Box<int>` never answers for `Box<string>`, nor one of `Realize<Text>` for `Realize<Button>`. Selection by
+//! one-way matching of instance heads (Wadler and Blott, "How to make ad-hoc polymorphism less ad hoc", POPL 1989; the
+//! resolution of Haskell 98's instances, Jones, "Typing Haskell in Haskell", 1999), whose heads never overlap here
+//! (`AvraImplMember.overlaps`), so the first that matches is the only one.
+//!
+//! COST: one match of each impl of the trait for the type's head, linear in the two types; one answer a type and a trait,
+//! kept for the stack that gave it.
+use @std.syntax.{SyntaxHead, SyntaxType, head_named, made_type, param_type, param_word}
+use items.{AvraScheme}
+use layouts.{DYN_HEAD}
+use types.{AvraImplAsked, AvraImplJudged, AvraLayers}
+
+/// A type parameter a call fills, by its name: the type filling it, and the trait it is bound by.
+export type AvraBoundAsked = { param: string, type: SyntaxType, of: SyntaxType }
+
+export impl AvraScheme {
+    /// Each bound of this fn's parameters as `fill` fills them, by place: none for a parameter it leaves open.
+    fn bounds_filled(fill: Map<int, SyntaxType>) -> List<AvraBoundAsked> {
+        [AvraBoundAsked { param: param_word(name), type: t!, of: self.filled_named(of, fill) } for name, of in self.bounds for t in [fill.get(self.names.index_of(name))] if t != null]
+    }
+
+    /// The type `t`, which names each of this fn's parameters by its own name, as `fill` fills them, by place.
+    fn filled_named(t: SyntaxType, fill: Map<int, SyntaxType>) -> SyntaxType {
+        mut read = t
+        for i, n in self.names { read = read.at_head(head_named(param_word(n)), fill.get(i) ?? param_type(i)) }
+        read
+    }
+}
+
+export impl AvraLayers {
+    /// Whether the type `t` implements the trait `of`, over the arguments `of` is written with: none where the instances of
+    /// the body it is asked in decide, or where a layer that cannot be read would tell.
+    fn implemented(t: SyntaxType, of: SyntaxType) -> bool? {
+        let asked = AvraImplAsked { type: t, of: of }
+        let known = self.judged.get().get(asked)
+        let judged = known ?? self.judge(t, of)
+        if known == null { self.judged.put(asked, judged) }
+        match judged { .Holds -> true, .Lacks -> false, .Open -> null }
+    }
+
+    /// Whether a layer declares an impl of the trait `of` for the type `t` or for some instance of it.
+    fn implements_some(t: SyntaxHead, of: SyntaxHead) -> bool { !self.impl_heads(t, of).is_empty() }
+
+    /// The head of each impl of the trait `of` a layer declares for the type `t`.
+    fn impl_heads(t: SyntaxHead, of: SyntaxHead) -> List<SyntaxType> { [p for i in 0..self.count for p in (self.fills)(i, t, of)] }
+
+    /// What `implemented` answers of `t` and `of`, worked out: a `dyn` box by its own trait, a type parameter by its
+    /// bounds, any other type by the impls whose heads have it as an instance — `t` alone where `of` is written bare.
+    fn judge(t: SyntaxType, of: SyntaxType) -> AvraImplJudged {
+        let h? = t.head() else { return .Open }
+        let wanted? = of.head() else { return .Open }
+        if !self.any(wanted, it.trait) { return .Open }
+        if h == DYN_HEAD { return if t.args().first()?.head() == wanted { .Holds } else { .Lacks } }
+        let bounds = self.first(h, it.bounded != null)?.bounded
+        if bounds != null { return self.judged_by(h, bounds!.filter(it.head() == wanted), of) }
+        if self.any(h, it.hidden) { return .Open }
+        let heads = self.impl_heads(h, wanted)
+        let bare = of.args().is_empty()
+        let asked = made_type(wanted, [t].concat(of.args()))
+        when {
+            heads.any((p) -> if bare { p.args()[0].stands_for(t) } else { p.stands_for(asked) }) -> .Holds
+            !heads.is_empty() && t.args().concat(of.args()).any(self.undecided) -> .Open
+            _ -> .Lacks
+        }
+    }
+
+    /// What the type parameter `h` answers of the trait `of`, `bounds` those of its bounds that name it: with none it lacks the
+    /// trait where `h` is its binder's own, and is open where it is a name alone, which another fn's parameter may wear.
+    fn judged_by(h: SyntaxHead, bounds: List<SyntaxType>, of: SyntaxType) -> AvraImplJudged {
+        when {
+            bounds.is_empty() -> match h { .Bound(_name, _binder) -> .Lacks, rest -> .Open }
+            of.args().is_empty() || bounds.any((b) -> b.args().is_empty() || b == of) -> .Holds
+            bounds.concat([of]).any((b) -> b.args().any(self.undecided)) -> .Open
+            _ -> .Lacks
+        }
+    }
+
+    /// Whether a part of `t` is not known here: one still open, a type parameter's, or a type no layer can read.
+    fn undecided(t: SyntaxType) -> bool {
+        t.open() ||
+            t.heads().any((h) -> self.any(h, (e) -> e.parameter || e.bounded != null || e.hidden))
+    }
+}

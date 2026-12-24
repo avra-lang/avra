@@ -1,0 +1,70 @@
+// A question that writes rows keeps them when its answer is taken up from a resumed frontier, not only when it is worked
+// out or found by a trace.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.hash.{EngineHash}
+use @std.engine.rows.{EngineFact}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+
+fn sheet() -> EngineAsk { EngineQuestion { query: "sheet", arguments: "".bytes() }.keyed() }
+
+fn blank() -> EngineAsk { EngineQuestion { query: "blank", arguments: "".bytes() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "sheet",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> {
+                e.noted(EngineFact { relation: "R", row: "r1".bytes(), keys: [] })
+                e.noted(EngineFact { relation: "R", row: "r2".bytes(), keys: [] })
+                "done".bytes()
+            },
+        },
+        EngineDefinition {
+            query: "blank",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _a) -> "none".bytes(),
+        },
+    ]
+}
+
+fn said(e: Engine) -> string { e.rows_of("R").map(it.text_lossy()).join(" ") }
+
+spec "rows of a held answer" {
+    then "a row-writing question asked twice over a resumed frontier keeps its rows both times" {
+        let store = memory_store()
+        let first = Engine.opened(store, definitions())
+        let before = [said(first), first.asked(sheet()).text_lossy(), said(first)].join(" | ")
+        first.kept_frontier("w")
+        let second = Engine.opened(store, definitions())
+        second.resumed("w")
+        let after = [
+            said(second),
+            second.asked(sheet()).text_lossy(),
+            said(second),
+            second.asked(sheet()).text_lossy(),
+            said(second),
+        ]
+            .join(" | ")
+        same("${before} / ${after}", " | done | r1 r2 /  | done | r1 r2 | done | r1 r2")
+    }
+
+    then "a held answer that wrote none, and none under it, brings back none and leaves the rest to be asked" {
+        let store = memory_store()
+        let first = Engine.opened(store, definitions())
+        let _ = first.asked(sheet())
+        let _ = first.asked(blank())
+        first.kept_frontier("w")
+        let second = Engine.opened(store, definitions())
+        second.resumed("w")
+        let _ = second.asked(blank())
+        let none = second.rows_of("R").length
+        let _ = second.asked(sheet())
+        same("${none} ${said(second)}", "0 r1 r2")
+    }
+}

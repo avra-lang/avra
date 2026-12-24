@@ -1,0 +1,425 @@
+//! A MAP KEYED BY A WORD, MET IN LINE: in an optimized module the probe of such a map, the read of the value a probe
+//! found and the write over it are loads, compares and a store. What they do not decide — a map not indexed yet, one
+//! whose keys were filed again under a secret, a key to file, a map another holds — is the runtime's row, called.
+use @std.ir.{Ins, MapKeys, Reg, RtHost}
+
+/// The parts of a map, by their places (runtime/avra_box.h's `AvraMap`).
+const MAP_KEYS: int = 0
+const MAP_VALUES: int = 1
+const MAP_INDEX: int = 2
+const MAP_CHUNKS: int = 3
+
+/// A map's index (runtime/avra_runtime.c, "The index"): a chunk is a line of 64 octets, its tags in its first word and a
+/// word an entry after it, and the index's head is the line before the first chunk, whose lowest bit says its keys were
+/// filed again under a secret.
+const CHUNK_OCTETS: int = 64
+const CHUNK_WORDS: int = 8
+
+/// Where a list keeps its length, by the place of the part.
+const LIST_LENGTH: int = 1
+
+/// A one in each octet of a word; the high bit of each of a chunk's seven tags, and of a small index's eight.
+const EACH_OCTET: int = 72340172838076673
+const CHUNK_TAGS: int = 36170086419038336
+const SMALL_TAGS: int = -9187201950435737472
+
+/// The high bit of a tag, which says an entry stands there.
+const TAG_STANDS: int = 128
+
+/// The two words a word's hash is drawn from, the process's own.
+const HASH_SEED: string = "avra_text_key"
+
+/// LLVMIntPredicate codes (llvm-c/Core.h), by name.
+const INT_EQ: int = 32
+const INT_NE: int = 33
+const INT_SGT: int = 38
+const INT_SGE: int = 39
+const INT_SLT: int = 40
+
+/// LLVM's own fn that counts the zeros below a word's lowest bit.
+const TRAILING_ZEROS: string = "llvm.cttz.i64"
+
+/// LLVM's linkage of a fn no other module sees.
+const INTERNAL: int = 8
+
+/// What a key's hash gives each kind of index: all of it, and its low half.
+type HashedKey = { whole: ptr, low: ptr }
+
+/// The registers of `ins` that hold a probe a write files its key by.
+fn probes_written(ins: List<Ins>) -> Map<int, bool> {
+    let files = word_row("avra_map_set_at")
+    mut out: Map<int, bool> = {}
+    for i in ins {
+        match i {
+            .CallRtVoid(callee, args) -> if callee == files { out.set(args[2].index, true) },
+            rest -> {},
+        }
+    }
+    out
+}
+
+/// The runtime's row of a map keyed by a word where a map of text calls `row`.
+fn word_row(row: string) -> string { MapKeys.Words.row(row) }
+
+impl Emit {
+    /// The row `callee` of a map met in line, where this module is optimized and the row is one that is; whether it was.
+    mut fn mapped_row(dst: Reg?, callee: string, args: List<Reg>) -> bool {
+        if !self.in_line { return false }
+        let row? = self.rt.get(callee) else { return false }
+        match row.host {
+            .MapSlot -> {
+                if callee != word_row("avra_map_slot") { return false }
+                let probe = self.probe_fn(self.written.has(dst!.index))
+                self.define(self.called(probe, self.rt_args(callee, args)))
+            },
+            .MapHas -> {
+                if callee != word_row("avra_map_has") { return false }
+                let at = self.called(self.probe_fn(false), self.rt_args(callee, args))
+                let there = avra_llvm_build_icmp(self.b, INT_SGE, at, self.word(0), "there")
+                self.define(self.answered_as(dst!, self.widened(there)))
+            },
+            .MapValueAt -> {
+                if callee != "avra_map_value_at" { return false }
+                let words = self.rt_args(callee, args)
+                let values = self.map_list(words[0], MAP_VALUES)
+                self.define(self.answered_as(dst!, self.cell_word(self.cells_of(values), words[1])))
+            },
+            .MapSetAt -> {
+                if callee != word_row("avra_map_set_at") { return false }
+                let _ = self.called(self.overwrite_fn(), self.rt_args(callee, args))
+            },
+            rest -> { return false },
+        }
+        true
+    }
+
+    /// The call of `f` with `args`, landing where the position's cleanup asks.
+    mut fn called(f: ptr, args: List<ptr>) -> ptr {
+        let row = avra_llvm_value_array_new(args.length)
+        for j, a in args { avra_llvm_value_array_set(row, j, a) }
+        self.emitted(avra_llvm_fn_type_of(f), f, row, args.length)
+    }
+
+    /// This module's own fn `name`, seated and answering as the row `twin` does; whether it is new, its body yet to lay.
+    fn own_fn(name: string, twin: ptr, seats: int) -> bool {
+        if avra_llvm_has_named_function(self.m, name) != 0 { return false }
+        declare(
+            self.m,
+            name,
+            avra_llvm_return_type_of(twin),
+            [avra_llvm_type_of(avra_llvm_get_param(twin, j)) for j in 0..seats],
+            false,
+        )
+        LLVMSetLinkage(avra_llvm_get_named_function(self.m, name), INTERNAL)
+        true
+    }
+
+    /// The fn answering the slot a key names in a map: for a key that is not there, what the runtime's own probe answers
+    /// where a write files the key by it (`filed`), else -1, which says no more than that.
+    fn probe_fn(filed: bool) -> ptr {
+        let name = if filed { "avra.map.slot" } else { "avra.map.found" }
+        let row = self.callee_fn(word_row("avra_map_slot"))
+        if self.own_fn(name, row, 2) {
+            let back = avra_llvm_get_insert_block(self.b)
+            self.probe_laid(avra_llvm_get_named_function(self.m, name), row, filed)
+            avra_llvm_position_at_end(self.b, back)
+        }
+        avra_llvm_get_named_function(self.m, name)
+    }
+
+    fn probe_laid(f: ptr, row: ptr, filed: bool) {
+        let map = avra_llvm_get_param(f, 0)
+        let key = avra_llvm_get_param(f, 1)
+        let _ = self.at_new(f, "entry")
+        let hashed = self.key_hashed(key)
+        let chunks = self.loaded_word(self.map_part(map, MAP_CHUNKS))
+        let index = self.loaded_ptr(self.map_part(map, MAP_INDEX))
+        let keys = self.map_list(map, MAP_KEYS)
+        let cells = self.cells_of(keys)
+        let large = self.block(f, "table")
+        let less = self.block(f, "less")
+        let small = self.block(f, "small")
+        let ask = self.block(f, "ask")
+        let none = if filed { ask } else { self.block(f, "none") }
+        self.parted(self.compared(INT_SGT, chunks, self.word(0)), large, less)
+        avra_llvm_position_at_end(self.b, less)
+        self.parted(self.compared(INT_SLT, chunks, self.word(0)), small, ask)
+        avra_llvm_position_at_end(self.b, large)
+        let head = self.loaded_word(self.octet_at(index, self.word(-CHUNK_OCTETS)))
+        let walked = self.block(f, "walked")
+        self.parted(self.compared(INT_EQ, self.masked(head, 1), self.word(0)), walked, ask)
+        avra_llvm_position_at_end(self.b, walked)
+        self.chunks_walked(f, index, chunks, cells, key, hashed, none)
+        avra_llvm_position_at_end(self.b, small)
+        self.small_asked(f, index, keys, cells, key, hashed, none)
+        avra_llvm_position_at_end(self.b, ask)
+        let _ = avra_llvm_build_ret(self.b, self.plainly_called(row, [map, key]))
+        if !filed {
+            avra_llvm_position_at_end(self.b, none)
+            let _ = avra_llvm_build_ret(self.b, self.word(-1))
+        }
+    }
+
+    /// The hash of the word `key` as the runtime draws it: the halves of a wide product by the process's seed, met.
+    fn key_hashed(key: ptr) -> HashedKey {
+        let seed = avra_llvm_runtime_byte(self.m, HASH_SEED)
+        let wide = LLVMIntTypeInContext(self.lc, 128)
+        let word = avra_llvm_int64_type(self.lc)
+        let mixed = avra_llvm_build_xor(self.b, key, self.loaded_word(seed), "mixed")
+        let by = self.loaded_word(self.octet_at(seed, self.word(8)))
+        let product = avra_llvm_build_mul(
+            self.b,
+            avra_llvm_build_zext(self.b, mixed, wide, "wide"),
+            avra_llvm_build_zext(self.b, by, wide, "wide"),
+            "product",
+        )
+        let high = LLVMBuildLShr(self.b, product, avra_llvm_const_int(wide, 64, 0), "high")
+        let whole = avra_llvm_build_xor(
+            self.b,
+            avra_llvm_build_trunc(self.b, product, word, "low"),
+            avra_llvm_build_trunc(self.b, high, word, "high"),
+            "hash",
+        )
+        HashedKey { whole: whole, low: self.masked(whole, 4294967295) }
+    }
+
+    /// Each chunk from the key's own on, asked for the key until one that none was pushed past, which leads to `none`.
+    fn chunks_walked(f: ptr, index: ptr, chunks: ptr, cells: ptr, key: ptr, hashed: HashedKey, none: ptr) {
+        let from = avra_llvm_get_insert_block(self.b)
+        let mask = avra_llvm_build_sub(self.b, chunks, self.word(1), "mask")
+        let home = avra_llvm_build_and(self.b, hashed.low, mask, "home")
+        let tags = self.each_octet(self.shifted(hashed.low, 25))
+        let chunk = self.at_new(f, "chunk")
+        let c = avra_llvm_build_phi(self.b, avra_llvm_int64_type(self.lc), "c")
+        let steps = avra_llvm_build_phi(self.b, avra_llvm_int64_type(self.lc), "steps")
+        let line = self
+            .octet_at(index, avra_llvm_build_mul(self.b, c, self.word(CHUNK_OCTETS), "octets"))
+        let held = self.loaded_word(line)
+        let first = self.lanes_alike(held, tags, CHUNK_TAGS)
+        let lane = self.block(f, "lane")
+        let look = self.block(f, "look")
+        let here = self.block(f, "here")
+        let found = self.block(f, "found")
+        let past = self.block(f, "past")
+        let on = self.block(f, "on")
+        self.goes(from, chunk)
+        self.goes(chunk, lane)
+        avra_llvm_position_at_end(self.b, lane)
+        let left = avra_llvm_build_phi(self.b, avra_llvm_int64_type(self.lc), "left")
+        self.parted(self.compared(INT_EQ, left, self.word(0)), past, look)
+        avra_llvm_position_at_end(self.b, look)
+        let rest = self.one_less(left)
+        let entry = self
+            .loaded_word(self.octet_at(self.octet_at(line, self.word(CHUNK_WORDS)), self.lane_octets(left)))
+        let slot = self.masked(entry, 4294967295)
+        self
+            .parted(
+                self.both(self.compared(INT_EQ, self.shifted(entry, 32), hashed.low), self.compared(INT_NE, slot, self.word(0))),
+                here,
+                lane,
+            )
+        avra_llvm_position_at_end(self.b, here)
+        let at = avra_llvm_build_sub(self.b, slot, self.word(1), "slot")
+        self.parted(self.compared(INT_EQ, self.cell_word(cells, at), key), found, lane)
+        avra_llvm_position_at_end(self.b, found)
+        let _ = avra_llvm_build_ret(self.b, at)
+        avra_llvm_position_at_end(self.b, past)
+        self.parted(self.compared(INT_EQ, self.shifted(held, 56), self.word(0)), none, on)
+        avra_llvm_position_at_end(self.b, on)
+        let next = avra_llvm_build_add(self.b, steps, self.word(1), "steps")
+        let to = avra_llvm_build_and(self.b, avra_llvm_build_add(self.b, c, next, "to"), mask, "c")
+        let _ = avra_llvm_build_br(self.b, chunk)
+        self.comes(c, [home, to], [from, on])
+        self.comes(steps, [self.word(0), next], [from, on])
+        self.comes(left, [first, rest, rest], [chunk, look, here])
+    }
+
+    /// A small index's eight tags asked for the key at once; `none` where it is not there.
+    fn small_asked(f: ptr, index: ptr, keys: ptr, cells: ptr, key: ptr, hashed: HashedKey, none: ptr) {
+        let from = avra_llvm_get_insert_block(self.b)
+        let first = self
+            .lanes_alike(self.loaded_word(index), self.each_octet(self.shifted(hashed.whole, 57)), SMALL_TAGS)
+        let many = self.loaded_word(self.list_part(keys, LIST_LENGTH))
+        let lane = self.block(f, "tag")
+        let look = self.block(f, "tagged")
+        let here = self.block(f, "filed")
+        let found = self.block(f, "met")
+        let _ = avra_llvm_build_br(self.b, lane)
+        avra_llvm_position_at_end(self.b, lane)
+        let left = avra_llvm_build_phi(self.b, avra_llvm_int64_type(self.lc), "left")
+        self.parted(self.compared(INT_EQ, left, self.word(0)), none, look)
+        avra_llvm_position_at_end(self.b, look)
+        let rest = self.one_less(left)
+        let at = self.shifted(self.lane_octets(left), 3)
+        self.parted(self.compared(INT_SLT, at, many), here, lane)
+        avra_llvm_position_at_end(self.b, here)
+        self.parted(self.compared(INT_EQ, self.cell_word(cells, at), key), found, lane)
+        avra_llvm_position_at_end(self.b, found)
+        let _ = avra_llvm_build_ret(self.b, at)
+        self.comes(left, [first, rest, rest], [from, look, here])
+    }
+
+    /// The fn writing a word over the value in the slot a probe found, where the slot still holds the very key and the
+    /// map's values are its own to write; the runtime's row for any other.
+    fn overwrite_fn() -> ptr {
+        let name = "avra.map.overwrite"
+        let row = self.callee_fn(word_row("avra_map_set_at"))
+        if self.own_fn(name, row, 4) {
+            let back = avra_llvm_get_insert_block(self.b)
+            self.overwrite_laid(avra_llvm_get_named_function(self.m, name), row)
+            avra_llvm_position_at_end(self.b, back)
+        }
+        avra_llvm_get_named_function(self.m, name)
+    }
+
+    fn overwrite_laid(f: ptr, row: ptr) {
+        let seats = [avra_llvm_get_param(f, j) for j in 0..4]
+        let slot = seats[2]
+        let _ = self.at_new(f, "entry")
+        let ask = self.block(f, "ask")
+        self.unless(f, self.compared(INT_SGE, slot, self.word(0)), ask)
+        let keys = self.map_list(seats[0], MAP_KEYS)
+        self.unless(f, self.compared(INT_SLT, slot, self.loaded_word(self.list_part(keys, LIST_LENGTH))), ask)
+        self.unless(f, self.compared(INT_EQ, self.cell_word(self.cells_of(keys), slot), seats[1]), ask)
+        self.unmarked(f, keys, slot, ask)
+        let values = self.map_list(seats[0], MAP_VALUES)
+        self.unless(f, self.owned_plain(values), ask)
+        self.unmarked(f, values, slot, ask)
+        let _ = avra_llvm_build_store(self.b, seats[3], self.cell_place(self.cells_of(values), slot))
+        let _ = avra_llvm_build_ret_void(self.b)
+        avra_llvm_position_at_end(self.b, ask)
+        let _ = self.plainly_called(row, seats)
+        let _ = avra_llvm_build_ret_void(self.b)
+    }
+
+    /// Whether the list `box` is held once, its writes told to nothing, and no count is checked.
+    fn owned_plain(box: ptr) -> ptr {
+        let narrow = avra_llvm_int32_type(self.lc)
+        let part = (at: ptr, name: string) -> avra_llvm_build_load(self.b, narrow, at, name)
+        let kind = avra_llvm_build_and(self.b, part(self.header_part(box, HEADER_KIND), "kind"), self.narrow(KIND_AND_FLAGS), "kind")
+        self
+            .both(
+                self.compared(INT_EQ, part(avra_llvm_runtime_byte(self.m, GUARD_ON), "guard"), self.narrow(0)),
+                self
+                    .both(
+                        self.compared(INT_EQ, part(self.header_part(box, HEADER_COUNT), "count"), self.narrow(1)),
+                        self.compared(INT_EQ, kind, self.narrow(PLAIN_LIST)),
+                    ),
+            )
+    }
+
+    /// The builder led on where cell `at` of the list `box` keeps no mark, and to `ask` where it keeps one.
+    fn unmarked(f: ptr, box: ptr, at: ptr, ask: ptr) {
+        let octet = avra_llvm_int8_type(self.lc)
+        let marks = self.loaded_ptr(self.list_part(box, LIST_MARKS))
+        let kept = self.block(f, "kept")
+        let on = self.block(f, "on")
+        let nothing_kept = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
+        self.parted(self.compared(INT_EQ, marks, nothing_kept), on, kept)
+        avra_llvm_position_at_end(self.b, kept)
+        let mark = avra_llvm_build_load(self.b, octet, self.octet_at(marks, at), "mark")
+        self.parted(self.compared(INT_EQ, mark, avra_llvm_const_int(octet, 0, 0)), on, ask)
+        avra_llvm_position_at_end(self.b, on)
+    }
+
+    /// The builder led on in `f` where `holds`, and to `other` where it does not.
+    fn unless(f: ptr, holds: ptr, other: ptr) {
+        let on = self.block(f, "on")
+        self.parted(holds, on, other)
+        avra_llvm_position_at_end(self.b, on)
+    }
+
+    fn block(f: ptr, name: string) -> ptr { avra_llvm_append_basic_block(self.lc, f, name) }
+
+    /// A new block of `f`, which the builder now stands in.
+    fn at_new(f: ptr, name: string) -> ptr {
+        let made = self.block(f, name)
+        avra_llvm_position_at_end(self.b, made)
+        made
+    }
+
+    fn parted(holds: ptr, yes: ptr, no: ptr) { let _ = avra_llvm_build_cond_br(self.b, holds, yes, no) }
+
+    /// The end of the block `from` led to `to`.
+    fn goes(from: ptr, to: ptr) {
+        avra_llvm_position_at_end(self.b, from)
+        let _ = avra_llvm_build_br(self.b, to)
+    }
+
+    /// `phi` is each of `values` as it is come to from each of `blocks`.
+    fn comes(phi: ptr, values: List<ptr>, blocks: List<ptr>) { for j, v in values { avra_llvm_add_incoming(phi, v, blocks[j]) } }
+
+    fn plainly_called(f: ptr, args: List<ptr>) -> ptr {
+        let row = avra_llvm_value_array_new(args.length)
+        for j, a in args { avra_llvm_value_array_set(row, j, a) }
+        avra_llvm_build_call(self.b, avra_llvm_fn_type_of(f), f, row, args.length, "")
+    }
+
+    fn compared(how: int, a: ptr, b: ptr) -> ptr { avra_llvm_build_icmp(self.b, how, a, b, "is") }
+
+    fn masked(v: ptr, mask: int) -> ptr { avra_llvm_build_and(self.b, v, self.word(mask), "masked") }
+
+    fn shifted(v: ptr, by: int) -> ptr { LLVMBuildLShr(self.b, v, self.word(by), "shifted") }
+
+    fn widened(truth: ptr) -> ptr { avra_llvm_build_zext(self.b, truth, avra_llvm_int64_type(self.lc), "word") }
+
+    /// The tag an entry whose hash's top bits are `bits` wears, in each octet of a word.
+    fn each_octet(bits: ptr) -> ptr {
+        avra_llvm_build_mul(
+            self.b,
+            avra_llvm_build_or(self.b, bits, self.word(TAG_STANDS), "tag"),
+            self.word(EACH_OCTET),
+            "tags",
+        )
+    }
+
+    /// The high bit of each octet `lanes` names in which `held` and `tags` are alike; one past such an octet may be
+    /// named too, so each is asked for its key.
+    fn lanes_alike(held: ptr, tags: ptr, lanes: int) -> ptr {
+        let apart = avra_llvm_build_xor(self.b, held, tags, "apart")
+        self
+            .masked(
+                avra_llvm_build_and(
+                    self.b,
+                    avra_llvm_build_sub(self.b, apart, self.word(EACH_OCTET), "less"),
+                    avra_llvm_build_not(self.b, apart, "not"),
+                    "alike",
+                ),
+                lanes,
+            )
+    }
+
+    /// `lanes` without its lowest.
+    fn one_less(lanes: ptr) -> ptr { avra_llvm_build_and(self.b, lanes, avra_llvm_build_sub(self.b, lanes, self.word(1), "less"), "rest") }
+
+    /// Eight times the place of the lowest of `lanes`: how far on the word of that lane lies.
+    fn lane_octets(lanes: ptr) -> ptr {
+        let word = avra_llvm_int64_type(self.lc)
+        let bit = avra_llvm_int1_type(self.lc)
+        let zeros = self
+            .plainly_called(self.llvm_fn(TRAILING_ZEROS, word, [word, bit]), [lanes, avra_llvm_const_int(bit, 1, 0)])
+        self.masked(zeros, 56)
+    }
+
+    /// Where part `k` of the map `map` lies.
+    fn map_part(map: ptr, k: int) -> ptr {
+        let word = avra_llvm_int64_type(self.lc)
+        let p = avra_llvm_pointer_type(self.lc)
+        self.stepped_to(self.struct_of([p, p, p, word, word]), map, [self.word(0), self.narrow(k)])
+    }
+
+    fn map_list(map: ptr, k: int) -> ptr { self.loaded_ptr(self.map_part(map, k)) }
+
+    /// Where the cells of the list `box` lie.
+    fn cells_of(box: ptr) -> ptr { self.loaded_ptr(self.list_part(box, LIST_CELLS)) }
+
+    fn cell_place(cells: ptr, at: ptr) -> ptr { self.stepped_to(avra_llvm_int64_type(self.lc), cells, [at]) }
+
+    fn cell_word(cells: ptr, at: ptr) -> ptr { self.loaded_word(self.cell_place(cells, at)) }
+
+    fn octet_at(base: ptr, octets: ptr) -> ptr { self.stepped_to(avra_llvm_int8_type(self.lc), base, [octets]) }
+
+    fn loaded_word(at: ptr) -> ptr { avra_llvm_build_load(self.b, avra_llvm_int64_type(self.lc), at, "word") }
+
+    fn loaded_ptr(at: ptr) -> ptr { avra_llvm_build_load(self.b, avra_llvm_pointer_type(self.lc), at, "at") }
+}

@@ -1,0 +1,122 @@
+//! Lists — the first aggregate. `[e, e, e]` builds one; access
+//! (`xs[i]`, `xs.length`) is the spine's postfix ladder; the walks,
+//! the scans, the growth words and the copies are this feature's
+//! method rows. A comprehension builds one by walking another:
+//! `[e for x in xs if p]`, naming the index too with `[e for i, x
+//! in xs]`, or by counting with `[e for i in lo..hi]` — each head is
+//! the `for` statement's. A comprehension nests any number of heads,
+//! left outermost, each reading every earlier one's binder — `[a + b
+//! for a in xs for b in a.children if p(a, b)]` — with an `if`
+//! filter after any head, in written order. `collect { for o in xs {
+//! if o.ok { o.id } } }` gathers every value its statements would
+//! discard.
+use features.{
+    LanguageFeature,
+    RefusalRow,
+    MethodRow,
+    ReceiverEffect,
+    TypeRow,
+    PropertyRow,
+    no_law,
+    no_variants,
+    bool_answer,
+    held_element_answer,
+    same_answer,
+    str_answer,
+    unknown_answer,
+    void_answer,
+}
+use features.lists.{last_index, bool_comprehension_list, bool_comprehension_range}
+use @std.grammar.{Grammar, Rule, Alt, Seq, Item, Prim, Rep, Build, Expect, Recover}
+use diagnostics.{DiagCode}
+
+export fn lists() -> LanguageFeature {
+    let codes = table<DiagCode> {
+        kind                      | summary
+        "type.spread_list"        | "a list literal spreads lists"
+        "parse.blockless_collect" | "`collect` gathers what a block's statements leave"
+        "type.list_pattern"       | "a list pattern matches a list"
+        "type.list_element"       | "a list's elements share one type"
+        "type.kept_arm"           | "a kept arm answers one of what its collect holds"
+        "type.list_scalar"        | "a list holds scalars for now"
+        "type.place"              | "a mutation needs a mut place"
+        "type.list"               | "a comprehension walks a list"
+        "type.plan_residual"      | "a filter over a whole relation hands its rows to a call with no index narrowing it"
+        "type.plans_mismatch"     | "a planned lookup files by its field's own type"
+        "type.plan_scan"          | "a relation a census counts past the floor is scanned whole for a compare no index answers"
+    }
+    let methods = table<MethodRow> {
+        name         | takes   | effect               | answers
+        "map"        | on_walk | ReceiverEffect.Read  | unknown_answer
+        "filter"     | on_walk | ReceiverEffect.Read  | same_answer
+        "filter_map" | on_walk | ReceiverEffect.Read  | unknown_answer
+        "flat_map"   | on_walk | ReceiverEffect.Read  | unknown_answer
+        "flatten"    | on_walk | ReceiverEffect.Read  | unknown_answer
+        "chars"      | on_text | ReceiverEffect.Read  | chars_answer
+        "take"       | on_walk | ReceiverEffect.Read  | same_answer
+        "drop"       | on_walk | ReceiverEffect.Read  | same_answer
+        "take_while" | on_walk | ReceiverEffect.Read  | same_answer
+        "drop_while" | on_walk | ReceiverEffect.Read  | same_answer
+        "find"       | on_walk | ReceiverEffect.Lends | held_element_answer
+        "find_last"  | on_walk | ReceiverEffect.Lends | held_element_answer
+        "find_map"   | on_walk | ReceiverEffect.Read  | unknown_answer
+        "find_index" | on_walk | ReceiverEffect.Read  | unknown_answer
+        "any"        | on_walk | ReceiverEffect.Read  | bool_answer
+        "all"        | on_walk | ReceiverEffect.Read  | bool_answer
+        "contains"   | on_walk | ReceiverEffect.Read  | bool_answer
+        "index_of"   | on_walk | ReceiverEffect.Read  | unknown_answer
+        "fold"       | on_walk | ReceiverEffect.Read  | unknown_answer
+        "count"      | on_walk | ReceiverEffect.Read  | unknown_answer
+        "sum"        | on_walk | ReceiverEffect.Read  | unknown_answer
+        "min"        | on_walk | ReceiverEffect.Read  | unknown_answer
+        "max"        | on_walk | ReceiverEffect.Read  | unknown_answer
+        "min_by"     | on_walk | ReceiverEffect.Read  | unknown_answer
+        "max_by"     | on_walk | ReceiverEffect.Read  | unknown_answer
+        "push"       | on_list | ReceiverEffect.Write | void_answer
+        "extend"     | on_list | ReceiverEffect.Write | void_answer
+        "pop"        | on_list | ReceiverEffect.Write | unknown_answer
+        "set"        | on_list | ReceiverEffect.Write | void_answer
+        "is_empty"   | on_list | ReceiverEffect.Read  | bool_answer
+        "first"      | on_list | ReceiverEffect.Lends | held_element_answer
+        "last"       | on_list | ReceiverEffect.Lends | held_element_answer
+        "get"        | on_list | ReceiverEffect.Lends | held_element_answer
+        "concat"     | on_list | ReceiverEffect.Read  | same_answer
+        "removed_at" | on_list | ReceiverEffect.Read  | same_answer
+        "inserted"   | on_list | ReceiverEffect.Read  | same_answer
+        "slice"      | on_list | ReceiverEffect.Read  | same_answer
+        "enumerate"  | on_list | ReceiverEffect.Read  | unknown_answer
+        "join"       | on_list | ReceiverEffect.Read  | str_answer
+    }
+    let types = table<TypeRow> {
+        name   | arity | slots | judge  | builds     | variants
+        "List" | 1     | true  | no_law | list_shape | no_variants
+    }
+    let properties = table<PropertyRow> {
+        name     | takes
+        "length" | on_list
+    }
+    LanguageFeature lists {
+        gram: grammar {
+            primary = "[" elem:expression clauses:comp_head ( clauses:comp_head | clauses:comp_filter )* "]" @expect("]", "expected `]` to close the comprehension") -> Expr.Comp | "[" BREAK? ( elems:element ( "," BREAK? elems:element )* ","? BREAK? )? "]" @expect("]", "expected `]` to close the list") -> Expr.ListLit | "collect" "{" ( stmts:stmt | BREAK )* "}" @expect("}", "expected `}` to close the `collect`") -> Expr.Collect | "collect" expression -> Refusal.blockless_collect
+            pattern = p:list_pattern -> p
+            asked = p:list_pattern -> p
+            destructure = p:list_pattern -> p
+            list_pattern = "[" BREAK? ( ( before:pattern ( "," BREAK? before:pattern )* ( "," BREAK? rest:list_middle ( "," BREAK? ( after:pattern | rest:list_middle ) )* )? | rest:list_middle ( "," BREAK? ( after:pattern | rest:list_middle ) )* ) ","? BREAK? )? "]" -> Pat.Seq
+            list_middle = ".." name:NAME -> Pat.Bind | ".." -> Pat.Wild @alias
+            comp_head = "for" ( "(" index:NAME "," name:NAME ")" | index:NAME "," name:NAME | name:NAME ) "in" source:expression ( ".." hi:expression )? -> CompClause.Head
+            comp_filter = "if" cond:expression -> CompClause.Filter
+        }
+        refusals: [
+            RefusalRow {
+                name: "blockless_collect",
+                kind: "parse.blockless_collect",
+                voice: blockless_collect,
+            },
+        ]
+        diags: codes
+        methods: methods
+        types: types
+        properties: properties
+    }
+    lists
+}

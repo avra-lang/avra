@@ -1,0 +1,512 @@
+//! A RUNNER, REACHED: ssh over a peer-to-peer pipe whose address both sides work out from one key, kept open between
+//! commands. `host/there.sh` is what answers at the other end.
+use @std.io.{
+    env,
+    exists,
+    list_dir,
+    make_dirs,
+    open_beneath,
+    read_text,
+    remove,
+    removed_tree,
+    renamed,
+    text_at,
+    touch,
+    write_text,
+}
+use @std.path.{dir_of, joined_path}
+use @std.process.{Command, Exit}
+use @std.text.{parse_int}
+use @std.time.{Duration, ms, now_ms, now_ns, secs, sleep, wall_secs}
+use commands.children.{bounded, bounded_pipeline_run}
+use commands.steps.{printed, run_of, stage_cause}
+use remote.github.{RemoteName}
+use remote.net.{config, ready, shared, socket}
+use remote.room.{RemoteRoom}
+use runs.commit.{WispCommit}
+use remote.quiet.{hushed}
+use remote.wire.{RemoteExit, RemoteLaneId, RemotePlace, RemoteStatus, RemoteToken, RemoteTreeId}
+
+/// What ssh answers where the connection failed, which a command of its own may answer too.
+export const LOST: RemoteExit = 255
+
+/// How long one dial may take, how long after a failed dial the next is refused to waiters, and the pause between
+/// tries of one dialling loop.
+export const DIAL_SECS = 4
+
+/// How long a runner may take to give a place or to take one back, in milliseconds: one of many runs waits there for its cores.
+const PLACE_WITHIN_MS = 8000
+
+/// Where a runner's official store lies, as `host/there.sh` has it, and how long it has to put a claim into the pool.
+const STORE_THERE = "/w/store"
+const CLAIM_WITHIN_MS = 20000
+const DIAL_PAUSE_MS = 300
+
+/// How long, in wall seconds, a lane's record of what it sent stands untouched before it is swept: two hours.
+export const SENT_STALE_SECS = 2 * 60 * 60
+
+/// What a change directory is called beside the record of what was last sent.
+const CHANGE = ".change"
+
+/// The id of a tree never sent.
+const UNSENT: RemoteTreeId = "unsent"
+
+/// A tree as it was last sent: its id, and its files.
+export type RemoteSent = { tree: RemoteTreeId, files: List<string> }
+
+/// A runner, by its name, where what reaches it is kept, and how many times the usual wait it is given to answer.
+export type Runner = { name: RemoteName, home: string, patience: int = 1 }
+
+impl Runner {
+    /// The runner called `name`.
+    static fn named(name: RemoteName) -> Result<Runner, string> { .Ok(Runner { name: name, home: Runner.home_here()? }) }
+
+    /// Where what reaches the runners is kept.
+    static fn home_here() -> Result<string, string> {
+        let home? = env("HOME") else { fail "no HOME is set" }
+        .Ok(joined_path(home, ".avra/warm"))
+    }
+
+    /// A file kept of this runner.
+    fn file(what: string) -> string { joined_path(self.home, "${self.name.of}.${what}") }
+
+    /// This driver's config for it, which names the connection every driver here shares.
+    fn conf() -> string { config(self.name.of) }
+
+    /// ssh to it, with `words` of ssh's own before the host and `line` for its shell: its config written first
+    /// where this driver does not have it yet.
+    fn ssh(words: List<string>, line: string) -> Result<Command, string> {
+        if !exists(self.conf()) { self.described()? }
+        run_of(
+            "ssh",
+            ["-F", self.conf()]
+                .concat(words)
+                .concat(["w"])
+                .concat(if line.is_empty() { [] } else { [line] }),
+        )
+    }
+
+    /// One verb of `host/there.sh`, with its words.
+    fn there(words: List<string>) -> Result<Command, string> { self.ssh([], "bash warm/there.sh ${words.join(" ")}") }
+
+    /// Whether it answers, and takes commands, a dial bounded so a peer that never answers is stopped.
+    fn answers() -> bool { self.answers_within(secs(DIAL_SECS)) }
+
+    /// Whether it answers `up` within `limit`, bounded so a peer that never answers is stopped.
+    fn answers_within(limit: Duration) -> bool {
+        let c = self.there(["up"]) catch { return false }
+        let o = bounded(c with { timeout: limit, drain_grace: ms(0) }) catch { return false }
+        if !(o.exit is .Clean) {
+            if status(o.exit) == LOST { self.address_doubted() }
+            return false
+        }
+        true
+    }
+
+    /// How it stands, from one bounded ask; none where it does not answer within `limit`.
+    fn status_within(limit: Duration) -> RemoteStatus? {
+        let asked = self.there(["status"]) catch { return null }
+        let o = bounded(asked with { timeout: limit, drain_grace: ms(0) }) catch { return null }
+        if !(o.exit is .Clean) {
+            if status(o.exit) == LOST { self.address_doubted() }
+            return null
+        }
+        RemoteStatus.from_json_text(o.out.stdout) catch null
+    }
+
+    /// Whether a connection to it is held open here, whoever opened it: the socket stands before ssh is asked, so one
+    /// never opened costs no ssh timeout.
+    fn linked() -> bool {
+        let address = self.address() catch { return false }
+        exists(self.conf()) &&
+            exists(socket(self.name.of, address)) &&
+            passed(self.ssh(["-O", "check"], ""))
+    }
+
+    /// The connection held open here asked for nothing more, so the next ask opens another: what others run through it goes
+    /// on to its end.
+    fn unlinked() { let _ = passed(self.ssh(["-O", "stop"], "")) }
+
+    /// Whether it is reached: at once where a connection is open, else dialled for as long as `limit`.
+    fn reached(limit: Duration) -> Result<bool, string> {
+        if self.linked() {
+            if self.answers() { return .Ok(true) }
+            self.unlinked()
+        }
+        self.described()?
+        .Ok(self.answered(limit))
+    }
+
+    /// What it answers `lane`, which asks for `room` of it by `token`; none where nothing answers there. It is asked as unsent,
+    /// so it answers with the files it holds, read there, and never with this machine's record of what was sent. One that answers and
+    /// cannot be understood is a fault here, never a runner that is gone.
+    fn place(lane: RemoteLaneId, token: RemoteToken, room: RemoteRoom) -> Result<
+        RemotePlace?,
+        string,
+    > {
+        let asked = self.there(["level", lane.of, UNSENT.of, token.of, room.word()])?
+        let said = bounded(
+            asked with { timeout: ms(PLACE_WITHIN_MS * self.patience), drain_grace: ms(0) },
+        ) catch e -> { fail e.describe().message }
+        if status(said.exit) == LOST { return .Ok(null) }
+        match RemotePlace.from_json_text(said.out.stdout) {
+            .Ok(p) -> {
+                let why = said.out.stderr.trim()
+                if p is .Full && !why.is_empty() { fail "${self.name.of}: ${why}" }
+                if why.contains(NO_TREE) { self.gone_told(lane) }
+                .Ok(p)
+            },
+            .Err(e) -> .Err(
+                "${self.name.of} gave no answer to read (${e.describe().message}): ${said.out.stderr.trim()}",
+            ),
+        }
+    }
+
+    /// Said where a tree sent here for `lane` stands no more: what it built is built again, and how long it was away says whether
+    /// the runner waited long enough before it let go.
+    fn gone_told(lane: RemoteLaneId) {
+        let at? = Runner.written_at(self.home, self.sent_word(lane)) else { return }
+        self.said(away_told((wall_secs() - at) / 60))
+    }
+
+    /// Room begun to be made on it for a run that wants its disk; whether it takes that ask.
+    fn clears() -> bool { self.answer(["roomy-asked"]) != null }
+
+    /// Whether its next place is `lane`'s for `within_s` seconds, whoever asks before it; 0 gives that up.
+    fn promises(lane: RemoteLaneId, within_s: int) -> bool { (self.answer(["promise", lane.of, "${within_s}"]) ?? "").contains("Same") }
+
+    /// How much of its disk the run `id` filled at its fullest, in MB; none where it does not say.
+    fn took(id: RemoteRunId) -> int? { parse_int((self.answer(["took", id.of]) ?? "").trim()) }
+
+    /// The place `lane` holds by `token` given up. It is waited for as long as a place is asked for: one not heard leaves the
+    /// place kept for nobody.
+    fn left(lane: RemoteLaneId, token: RemoteToken) { let _ = self.answer(["leave", lane.of, token.of], PLACE_WITHIN_MS) }
+
+    /// The runs `lane` has there stopped, whoever began them, or those alone that `names` call, by a run's own name or the token
+    /// its place is held under: the name of each that was. Bounded, so a silent runner does not hold up a stop.
+    fn cancelled(lane: RemoteLaneId, names: List<string> = []) -> List<string> {
+        let asked = self.there(cancel_words(lane.of, names)) catch { return [] }
+        let done = bounded(asked with { timeout: secs(10), drain_grace: ms(0) }) catch { return [] }
+        done.out.stdout.split("\n").filter(!it.is_empty())
+    }
+
+    /// Whether the runner's official store holds the wisp2 build under `key`.
+    fn store_has(key: string) -> bool { self.store_told(key) ?? false }
+
+    /// Whether it says that its official store holds the compiler `key`; none where it does not answer.
+    fn store_told(key: string) -> bool? {
+        let said? = self.answer(["store-have", key]) else { return null }
+        said.trim() == "yes"
+    }
+
+    /// The commit `tip` claimed for the compiler it keeps as `key`, which is put once the trunk stands there: whether the claim stands.
+    fn claims(key: string, tip: WispCommit) -> bool {
+        self
+            .answer(["trunk-soon", tip.of, "${STORE_THERE}/wisp2-build/${key}/avra3"], CLAIM_WITHIN_MS) != null
+    }
+
+    /// The compiler `from` keeps as `key` put into this runner's official store, through this machine and never kept on it.
+    fn store_from(from: Runner, key: string) -> Result<bool, string> {
+        let pack = from.there(["store-get", key, KEPT_PACK])?
+        let pipe = pack.pipe(run_of("gzip", ["-dc"])?).pipe(self.there(["store-put", key])?)
+        match bounded_pipeline_run(pipe) {
+            .Ok(_) -> .Ok(true),
+            .Err(.StageFailed(stage, exit, outs)) -> .Err(
+                "the compiler did not go from ${from.name.of} to ${self.name.of}: ${stage_cause(stage, exit, outs)}",
+            ),
+            .Err(e) -> .Err(
+                "the compiler did not go from ${from.name.of} to ${self.name.of}: ${e.describe().message}",
+            ),
+        }
+    }
+
+    /// The published host commit it booted with; empty from a runner too old to say.
+    fn host() -> string { (self.answer(["host"]) ?? "").trim() }
+
+    /// The host protocol number it speaks; 0 from a host too old to say.
+    fn protocol() -> int { parse_int((self.answer(["protocol"]) ?? "").trim()) ?? 0 }
+
+    /// The runner ended, its connection let go of.
+    fn stop() {
+        let _ = self.answer(["stop"])
+        self.unlinked()
+    }
+
+    /// How it stands.
+    fn status() -> RemoteStatus? {
+        let said? = self.answer(["status"]) else { return null }
+        RemoteStatus.from_json_text(said) catch null
+    }
+
+    /// What it says to `words`; none where it does not answer within `within_ms`.
+    fn answer(words: List<string>, within_ms: int = 3000) -> string? { self.answer_or_why(words, within_ms) catch null }
+
+    /// What it says to `words`, or why it says nothing: the last two lines of its own script, or how it ended within `within_ms`.
+    fn answer_or_why(words: List<string>, within_ms: int) -> Result<string, string> {
+        let asked = self.there(words)?
+        let o = bounded(asked with { timeout: ms(within_ms * self.patience), drain_grace: ms(0) }) catch e -> { fail e.describe().message }
+        if o.exit is .Clean { return .Ok(o.out.stdout) }
+        let said = o.out.stderr.split("\n").filter(!it.trim().is_empty())
+        .Err(
+            if said.is_empty() { "it ended by status ${status(o.exit).of} and said nothing" } else { said.drop([said.length - 2, 0].max()!).join("; ") },
+        )
+    }
+
+    /// Whether it hears at all, within the time a place is asked for.
+    fn hears() -> Result<bool, string> {
+        let line = self.ssh([], "true")?
+        let o = bounded(
+            line with { timeout: ms(PLACE_WITHIN_MS * self.patience), drain_grace: ms(0) },
+        ) catch e -> { fail e.describe().message }
+        if o.exit is .Clean { .Ok(true) } else { .Err("it does not hear: ssh ended by status ${status(o.exit).of}") }
+    }
+
+    /// Where what was last sent to it for `lane` is kept: the tree's id, then a line a file, as git, tar and awk read them.
+    fn sent_at(lane: RemoteLaneId) -> string { joined_path(self.home, self.sent_word(lane)) }
+
+    /// That record's name under this machine's warm home.
+    fn sent_word(lane: RemoteLaneId) -> string { "sent/${lane.of}.${self.name.of}" }
+
+    /// Whether a tree of this lane's was ever sent here, so its copy is likely warm.
+    fn sent_before(lane: RemoteLaneId) -> bool { exists(self.sent_at(lane)) }
+
+    /// `sent` kept as what it holds of `lane`.
+    fn keeps(lane: RemoteLaneId, sent: RemoteSent) -> Result<string, string> {
+        let at = self.sent_at(lane)
+        let _ = make_dirs(dir_of(at))
+        let _ = kept(at, [sent.tree.of].concat(sent.files).join("\n"))?
+        let _ = touch(at)
+        .Ok(at)
+    }
+
+    /// What was last sent to it for `lane` is no longer trusted, so the runner itself is asked what it holds.
+    fn unsent(lane: RemoteLaneId) { let _ = removed_tree(self.sent_at(lane)) }
+
+    /// What was last sent to it for `lane`, if anything was.
+    fn sent(lane: RemoteLaneId) -> RemoteSent? {
+        let at = self.sent_at(lane)
+        let was? = text_at(at) else { return null }
+        let _ = touch(at)
+        let lines = was.split("\n")
+        let id? = lines.first() else { return null }
+        RemoteSent { tree: RemoteTreeId(id), files: lines.drop(1) }
+    }
+
+    /// When what stands at `rel` beneath `home` was last written, in whole seconds since the epoch; none where nothing
+    /// stands.
+    static fn written_at(home: string, rel: string) -> int? {
+        let opened = open_beneath(home, rel) catch { return null }
+        let moment = opened.mtime
+        opened.close()
+        if moment <= 0 { null } else { moment }
+    }
+
+    /// A lane's records gone on every runner kept in `home`: what was last sent to it, and the change it went as.
+    static fn forgot(home: string, lane: RemoteLaneId) {
+        let dir = joined_path(home, "sent")
+        for name in list_dir(dir) catch [] {
+            if name == lane.of || name.starts_with("${lane.of}.") {
+                let _ = removed_tree(joined_path(dir, name))
+            }
+        }
+    }
+
+    /// Every lane's record in `home` untouched for `SENT_STALE_SECS` gone, both the `sent` record and its change. A record
+    /// is touched whenever it is kept or read. `now` is wall seconds since the epoch, as the record's mtime is.
+    static fn swept(home: string, now: int) {
+        let dir = joined_path(home, "sent")
+        let names = list_dir(dir) catch { return }
+        mut bases: List<string> = []
+        for n in names {
+            let base = if n.ends_with(CHANGE) { n.strip_suffix(CHANGE) ?? n } else { n }
+            if !bases.contains(base) { bases.push(base) }
+        }
+        for base in bases {
+            let record = joined_path(dir, base)
+            let change = "${record}${CHANGE}"
+            let stamps = [
+                Runner.written_at(home, "sent/${base}"),
+                Runner.written_at(home, "sent/${base}${CHANGE}"),
+                Runner.written_at(home, "sent/${base}${CHANGE}/.warm-change"),
+            ]
+            mut newest = -1
+            for s in stamps {
+                if s != null && s! > newest { newest = s! }
+            }
+            if newest >= 0 && now - newest > SENT_STALE_SECS {
+                let _ = removed_tree(record)
+                let _ = removed_tree(change)
+            }
+        }
+    }
+
+    /// Every record in this machine's warm home untouched for `SENT_STALE_SECS` gone.
+    static fn swept_here() {
+        let home = Runner.home_here() catch null
+        if home != null { Runner.swept(home!, wall_secs()) }
+    }
+
+    /// Dialled until it answers, for as long as `limit`, one dial at a time per runner across every task of this driver.
+    /// One connection is then established and reused; a runner that just failed is left alone for a moment.
+    fn answered(limit: Duration) -> bool {
+        let gates = dialing()
+        while true {
+            mut states = gates.get()
+            let state = states.get(self.name.of) ?? ""
+            if state == DIALING {
+                sleep(ms(20))
+                continue
+            }
+            if state.starts_with(FAILED) {
+                let until = parse_int(state.substring(FAILED.length, state.length)) ?? 0
+                if now_ms() < until { return false }
+            }
+            states.set(self.name.of, DIALING)
+            let ok = if self.linked() && self.answers() { true } else { self.dialed(limit) }
+            states.set(self.name.of, if ok { "" } else { "${FAILED}${now_ms() + DIAL_PAUSE_MS}" })
+            return ok
+        }
+        false
+    }
+
+    /// One dialling loop: tries `answers` until `limit` is spent, each dial bounded by `DIAL_SECS`.
+    fn dialed(limit: Duration) -> bool {
+        let began = now_ms()
+        while now_ms() - began < limit.ms() {
+            if self.answers() { return true }
+            let left = limit.ms() - (now_ms() - began)
+            if left <= 0 { return false }
+            sleep(ms([left, DIAL_PAUSE_MS + DIAL_SECS * 1000].min() ?? left))
+        }
+        false
+    }
+
+    /// What reaches it, written where ssh reads it: its address, and the one host key it may answer by.
+    fn described() -> Result<string, string> {
+        let _ = ready()
+        let host = "warm-${self.name.of}"
+        let key = (text(joined_path(self.home, "host.pub"))?).split(" ")
+        kept(self.file("known"), "${host} ${key.take(2).join(" ")}\n")?
+        kept(
+            self.conf(),
+            [
+                "Host w",
+                "  HostName ${host}",
+                "  HostKeyAlias ${host}",
+                "  User runner",
+                "  IdentityFile ${joined_path(self.home, "key")}",
+                "  IdentitiesOnly yes",
+                "  BatchMode yes",
+                "  UserKnownHostsFile ${self.file("known")}",
+                "  StrictHostKeyChecking yes",
+                "  ConnectTimeout 3",
+                "  Compression yes",
+                ..shared(self.name.of, self.address()?),
+                "  ServerAliveInterval 5",
+                "  ServerAliveCountMax 3",
+                "  LogLevel ERROR",
+                "",
+            ]
+                .join("\n"),
+        )
+    }
+
+    /// Where its pipe is found, worked out once a driver, since every ask of a connection names it.
+    fn address() -> Result<string, string> {
+        let known = addresses().get().get(self.name.of)
+        if known != null { return .Ok(known!) }
+        let found = self.address_made()?
+        addresses().put(self.name.of, found)
+        .Ok(found)
+    }
+
+    /// Its address made again at the next ask, since nothing answered at it.
+    fn address_doubted() {
+        let _ = remove(self.file("ticket"))
+        addresses().set({})
+    }
+
+    /// That address: the public half of a key made of the pack's and its name, as `host/boot.sh` makes it.
+    fn address_made() -> Result<string, string> {
+        let shared = (text(joined_path(self.home, "pack.key"))?).trim()
+        let sum = run_of("shasum", ["-a", "256"])? with { stdin: .Text("${shared}\n${self.name.of}") }
+        let secret = (printed(sum)?).substring(0, 64)
+        let cache = self.file("ticket")
+        let hit = cached_ticket(secret, text(cache) catch "")
+        if hit != null { return .Ok(hit!) }
+        let _ = remove(cache)
+        let pipe = run_of("dumbpipe", ["generate-ticket"]) catch {
+            fail "no `dumbpipe` here, which reaches a runner: brew install dumbpipe"
+        }
+        let ticket = (printed(pipe.hidden_var("IROH_SECRET", secret))?).trim()
+        let draft = "${cache}.${now_ns()}"
+        let _ = kept(draft, "${secret}\n${ticket}")
+        let _ = renamed(draft, cache)
+        .Ok(ticket)
+    }
+
+    /// A word about it, aside from what a command prints.
+    fn said(what: string) { if !hushed() { eprintln("remote: ${self.name.of} ${what}") } }
+}
+
+/// Whether a command ran and ended well. The connection ssh leaves open behind it holds its streams, and is not waited for.
+fn passed(c: Result<Command, string>) -> bool {
+    let c = c catch { return false }
+    let o = bounded(c with { drain_grace: ms(0), timeout: secs(5) }) catch { return false }
+    o.exit is .Clean
+}
+
+/// Each runner's address as this driver worked it out, by its name.
+once fn addresses() -> Cell<Map<string, string>> { Cell.new({}) }
+
+const DIALING = "dialing"
+const FAILED = "failed:"
+
+/// One dialling gate per runner across every task of this driver.
+once fn dialing() -> Cell<Map<string, string>> { Cell.new({}) }
+
+/// Whether a ticket has the shape dumbpipe prints.
+export fn valid_ticket(t: string) -> bool { t.starts_with("endpoint") && t.length >= 48 }
+
+/// The ticket a cache text holds for `secret`, or null where it is stale, corrupt or absent.
+export fn cached_ticket(secret: string, text: string) -> string? {
+    let rows = text.split("\n")
+    if rows.length < 2 { return null }
+    if rows[0].trim() != secret { return null }
+    let ticket = rows[1].trim()
+    if !valid_ticket(ticket) { return null }
+    ticket
+}
+
+/// An exit as the status a shell says it by.
+export fn status(e: Exit) -> RemoteExit {
+    match e {
+        .Clean -> RemoteExit(0),
+        .Code(n) -> RemoteExit(n),
+        .Signal(n, _) -> RemoteExit(128 + n),
+    }
+}
+
+/// The file at `path`, whole.
+fn text(path: string) -> Result<string, string> { match read_text(path) { .Ok(t) -> .Ok(t), .Err(e) -> .Err(e.describe().message) } }
+
+/// `text` kept at `path`, left as it is where it says that already.
+export fn kept(path: string, said: string) -> Result<string, string> {
+    if text_at(path) == said { return .Ok(path) }
+    match write_text(path, said) { .Ok(_) -> .Ok(path), .Err(e) -> .Err(e.describe().message) }
+}
+
+/// What a runner says of a lane it holds no tree of.
+export const NO_TREE = "no tree of this lane stood here"
+
+/// What a lane is told that comes back to a runner after `minutes` and finds its tree gone.
+export fn away_told(minutes: int) -> string { "your compiler was gone, you were away ${minutes} minutes" }
+
+/// The pack a runner keeps beside a compiler it built, for another to be handed: a tar of it, compressed.
+export const KEPT_PACK = "avra3.tgz"
+
+/// What a runner is asked to stop the runs of `lane` by, or those alone that `names` call: a verb of its own for them, since a runner
+/// that knows no names reads `cancel` as the whole lane's.
+export fn cancel_words(lane: string, names: List<string>) -> List<string> {
+    if names.is_empty() { ["cancel", lane] } else { ["cancel-named", lane, ..names] }
+}

@@ -1,0 +1,218 @@
+//! TOLD UP, SETTLED DOWN. An engine is told when an input changes: the input is gone, and everything that rests on it is
+//! suspect, by the graph of reads alone. A suspect asked again is settled by its own reads, in the order it made them:
+//! each settled first, one that is gone asked, and where every one answers as it did the suspect stands, nothing of it
+//! read back. The first that answers otherwise ends it, so a question whose read vanished is never asked.
+use @std.engine.hash.{EngineHash}
+
+impl Engine {
+    /// The input `q` set to `value` from outside, as an editor sets a buffer: it answers `value` until it is unset. Set to
+    /// what it answers already, nothing that read it is let go. What reads it names it, so the question is
+    /// kept as any asked is.
+    fn set(q: EngineAsk, value: Bytes) {
+        let _ = self.store.kept(q.question.saved())
+        let kept = self.store.kept(value)
+        if self.set_inputs.get().get(q.key) == kept { return }
+        self.set_inputs.put(q.key, kept)
+        self.changed([q.key])
+    }
+
+    /// The input `q` read from the world again.
+    fn unset(q: EngineAsk) {
+        self.set_inputs.set(self.set_inputs.get().filter(it.key != q.key))
+        self.changed([q.key])
+    }
+
+    /// The questions known as `keys` changed: each, and everything that read it, let go — here, and in each engine that
+    /// read through this one.
+    fn changed(keys: List<EngineHash>) {
+        if keys.is_empty() { return }
+        self.revision.set(self.revision.get() + 1)
+        self.rows_forgotten()
+        let graph = self.graph.get()
+        // another engine that read through this one is told of all above
+        if !self.watchers.get().is_empty() { graph.given_up() }
+        graph.inputs_owed(keys)
+        let told = graph.moved([p! for k in keys for p in [graph.place_of(k)] if p != null])
+        if asked_while_kept() { self.kept_moved(true) }
+        if told.is_empty() || self.watchers.get().is_empty() { return }
+        let gone = [graph.key_at(p) for p in told]
+        let named = self.identity()
+        for id in self.watchers.get() {
+            let watcher? = engine_reading(id) else { continue }
+            watcher.through_moved(named, gone)
+        }
+    }
+
+    /// Every question known to have read the question known as `k`, each once.
+    fn readers_known(k: EngineHash) -> List<EngineHash> {
+        let graph = self.graph.get()
+        let place? = graph.place_of(k) else { return [] }
+        mut readers: Map<int, bool> = {}
+        for r in graph.readers_of(place) { readers.set(r, true) }
+        [graph.key_at(p) for p in readers.keys()]
+    }
+
+    /// Whether what `q` answers may not stand: an edit put it in doubt and nothing settled it, or it is not held. Asks nothing.
+    fn doubted(q: EngineAsk) -> bool {
+        let graph = self.graph.get()
+        let place? = graph.place_of(q.key) else { return true }
+        !graph.stands_now(place)
+    }
+
+    /// Whether what `q` answers is held here, what an edit put in doubt settled first.
+    fn held_here(q: EngineAsk) -> bool {
+        self.outside_noted(q.key)
+        let owed = self.graph.get().owed
+        let was = owed.inquiring.get()
+        owed.inquiring.set(self.asked_outside())
+        defer owed.inquiring.set(was)
+        let held = self.held_now(q.key)
+        held != null && self.store.contains(held!)
+    }
+
+    /// What `check` answers, what is known as `key` among those being checked meanwhile.
+    fn while_checked<T>(key: EngineHash, check: fn() -> T) -> T {
+        self.checking.push(key)
+        self.checked_now.put(key, false)
+        self.graph.get().opened(self.graph.get().place_of(key))
+        defer { self.graph.get().closed(self.graph.get().place_of(key)) }
+        let found = check()
+        let _ = popped(self.checking)
+        without(self.checked_now, [key])
+        found
+    }
+
+    /// What the question known as `key` answers, a suspect settled first; none where its reads alone do not say.
+    fn held_now(key: EngineHash) -> EngineHash? {
+        let graph = self.graph.get()
+        let place? = graph.place_of(key) else { return null }
+        self.order_held()
+        let trusted = self.trusted_in_order(place)
+        if graph.owed.deciding() {
+            return if trusted || self.settled_in_order(place) { graph.answered_at(place) } else { null }
+        }
+        if self.settled_at(place) { graph.answered_at(place) } else { null }
+    }
+
+    /// Whether `place` stands, settled by its reads where it is suspect: each, in order, settled or asked, until one
+    /// answers otherwise than it did. One met again while it is settled is on a cycle, which its traces answer for. Those
+    /// being settled are a list, each over the one that read it, so a long chain of reads takes no stack.
+    fn settled_at(place: int) -> bool {
+        let graph = self.graph.get()
+        if !self.settling_begun(place) { return graph.stands(place) }
+        if !self.cpu_timed.get() { return self.settled_down(place) }
+        self.step(SETTLED, () -> self.settled_down(place))
+    }
+
+    /// `place`, marked as being settled, settled by its reads: whether it stands.
+    fn settled_down(place: int) -> bool {
+        let graph = self.graph.get()
+        let opened = Cell.new([place])
+        mut open = [place]
+        mut taken = [0]
+        // how often a place that stood had stopped when each was opened
+        mut since = [graph.unstood.get()]
+        // what a run ended part way leaves open is settled no more: every place this run opened, a popped one's mark already gone
+        defer { for p in opened.get() { graph.settling.drop(p) } }
+        while !open.is_empty() {
+            let top = open.length - 1
+            let at = open[top]
+            let settling = graph.suspects.has(at) && !graph.gone.has(at)
+            let from = taken[top]
+            // learned again while it was open, it may have read fewer than were taken
+            let next = if settling { graph.first_unstanding(at, from) } else { from }
+            let stood = if next > from { next - from } else { 0 }
+            graph.edges_walked(stood)
+            if !settling || next >= graph.read_count(at) {
+                if settling { self.settled_by_reads(at, since[top]) }
+                graph.settling.drop(at)
+                graph
+                    .place_walked(at, if graph.stands(at) { EngineWalkedAs.Stood } else { EngineWalkedAs.Fell })
+                let _ = open.pop()
+                let _ = taken.pop()
+                let _ = since.pop()
+                continue
+            }
+            graph.edges_walked(1)
+            let read = graph.read_at(at, next)
+            if self.settling_begun(read) {
+                taken.set(top, next)
+                open.push(read)
+                opened.push(read)
+                taken.push(0)
+                since.push(graph.unstood.get())
+                continue
+            }
+            if !graph.stands(read) {
+                // whoever hands it out makes it: what rests on it stays in doubt till then
+                if self.handed_out(read) { return false }
+                let key = graph.key_at(read)
+                if !self.checked_now.get().has(key) && self.open_at(key) == null { self.asked_whole(key) }
+                if !graph.stands(read) { graph.lost(at) }
+            }
+            taken.set(top, next + 1)
+        }
+        graph.stands(place)
+    }
+
+    /// Whether `place` is suspect and its reads may say it stands, marked as being settled. One whose reads alone do not say
+    /// is gone, and so is one whose code moved: what it read then may be nothing it reads now, so none of it is asked.
+    fn settling_begun(place: int) -> bool {
+        let graph = self.graph.get()
+        if !graph.suspects.has(place) || !graph.holds(place) { return false }
+        if !graph.sure_at(place) || self.code_moved(place) {
+            graph.lost(place)
+            return false
+        }
+        graph.settling.put(place)
+    }
+
+    /// Whether what `place` ran, the last it read, is a set this image is not all of: one a build before found so stands no
+    /// more in the frontier that build kept, whichever image takes it up.
+    fn code_moved(place: int) -> bool {
+        let graph = self.graph.get()
+        let reads = graph.read_count(place)
+        if reads == 0 { return false }
+        let ran = graph.read_at(place, reads - 1)
+        !graph.stands(ran) &&
+            (graph.answered_at(ran)?.of_ran() ?? false) &&
+            !self.set_stands(graph.key_at(ran))
+    }
+
+    /// `place`, each of whose reads was settled or asked, stands where all of them do. A read asked can put one settled before
+    /// it in doubt again, on a cycle, or `place` be learned again by it: so where any place that stood has stopped since
+    /// `since`, as `place` was opened, each read is looked at once more.
+    fn settled_by_reads(place: int, since: int) {
+        let graph = self.graph.get()
+        if graph.unstood.get() != since && !self.reads_stand(place) { return graph.lost(place) }
+        graph.suspects.drop(place)
+        if graph.owed.told(place) { graph.answered_for(place) }
+        self.stood(place)
+    }
+
+    /// Whether the reads of `place` alone say it stands, and each does.
+    fn reads_stand(place: int) -> bool {
+        let graph = self.graph.get()
+        let count = graph.read_count(place)
+        graph.edges_walked(count)
+        graph.sure_at(place) && graph.first_unstanding(place, 0) >= count
+    }
+
+    /// `place` stands as it did: its answer is this run's alone where what it read is.
+    fn stood(place: int) {
+        self.graph.get().verified_rev(place, self.revision.get())
+        self.stood.push(place)
+        if self.fleeting.get().is_empty() { return }
+        self.fleeting_told(self.graph.get().key_at(place), self.rests_on_run_at(place))
+    }
+
+    /// Whether what `place` read is of an answer this run's alone.
+    fn rests_on_run_at(place: int) -> bool {
+        let graph = self.graph.get()
+        (0..graph.read_count(place))
+            .any((i) -> self.fleeting.get().get(graph.key_at(graph.read_at(place, i))) ?? false)
+    }
+}
+
+/// The step of a timed build in which what an edit put in doubt is settled by its reads, nothing worked out.
+export const SETTLED: string = "what stood in doubt settled by its reads"

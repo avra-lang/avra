@@ -1,0 +1,115 @@
+// Where a command finds the tree it is run in, and what a portable archive carries.
+use @std.io.{env, exists, make_dirs, removed_tree, write_text}
+use @std.test.{awaited}
+use @std.path.{joined_path}
+use @std.process.{Command}
+use commands.children.{GITS_AT_ONCE, bounded, git_seats}
+use commands.steps.{portable_tar, printed, run_of, tree_over}
+
+/// A tree of this spec's own whose root holds `mark`.
+fn tree_of(mark: string) -> string {
+    let at = "${env("PWD") ?? "."}/build/steps/${mark}"
+    let _ = removed_tree(at)
+    let _ = make_dirs("${at}/packages/deep")
+    let _ = write_text("${at}/${mark}", "")
+    at
+}
+
+/// Whether an xattr-carrying file packs with no xattr header, and the xattr really stood.
+fn xattr_packed_cleanly() -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/steps/xattr")
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    let _ = write_text(joined_path(at, "carried"), "x")
+    let set = run_of("xattr", ["-w", "user.witness", "carried", joined_path(at, "carried")]) catch {
+        return "not-this-host"
+    }
+    let shown = match printed(set) {
+        .Ok(_) -> {
+            let read = run_of("xattr", ["-p", "user.witness", joined_path(at, "carried")]) catch {
+                return "not-this-host"
+            }
+            match printed(read) { .Ok(text) -> text.trim(), .Err(_) -> { return "xattr refused" } }
+        },
+        .Err(_) -> { return "xattr refused" },
+    }
+    let packed = portable_tar(["-cf", joined_path(at, "portable.tar"), "-C", at, "carried"]) catch {
+        return "no tar"
+    }
+    if printed(packed) is .Err(_) { return "tar refused" }
+    let grep = run_of(
+        "sh",
+        [
+            "-c",
+            "if grep -aq 'LIBARCHIVE.xattr' '${joined_path(at, "portable.tar")}'; then echo yes; else echo no; fi",
+        ],
+    ) catch { return "no grep" }
+    let found = match printed(grep) {
+        .Ok(text) -> text.trim(),
+        .Err(_) -> { return "grep refused" },
+    }
+    "${shown} ${found}"
+}
+
+/// `n` commands of the tool `name`, none run.
+fn asked_of(name: string, n: int) -> List<Command> {
+    match run_of(name, ["--version"]) { .Ok(c) -> [c for _i in 0..n], .Err(_) -> [] }
+}
+
+/// What still locks the refs of a repository whose git was ended while it cleared one: its hook holds it there, the lock taken.
+fn left_by_an_ended_git() -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/steps/refs")
+    let _ = removed_tree(at)
+    let made = [
+        "set -e; git init -q --bare '${at}'; cd '${at}'",
+        "c=\$(git -c user.name=s -c user.email=s@s commit-tree \$(git mktree < /dev/null) -m x)",
+        "git update-ref refs/warm/x \$c; git pack-refs --all; mkdir -p hooks",
+        "printf '#!/bin/sh\\n[ \"\$1\" != prepared ] || { : > held; sleep 60; }\\n' > hooks/reference-transaction; chmod +x hooks/reference-transaction",
+    ]
+        .join("\n")
+    let _ = printed(run_of("sh", ["-c", made]) catch { return "no sh" }) catch why -> { return why }
+    let clearing = run_of("git", ["-C", at, "update-ref", "-d", "refs/warm/x"]) catch { return "no git" }
+    let task = spawn bounded(clearing)
+    let _ = awaited(() -> exists("${at}/held"))
+    let locked = exists("${at}/packed-refs.lock")
+    task.cancel()
+    let _ = task.await catch _c -> { return "locked ${locked}, left ${exists("${at}/packed-refs.lock")}" }
+    "it was not ended"
+}
+
+spec "a git that is ended while it clears a ref" {
+    then "takes its lock of all refs away" { left_by_an_ended_git() == "locked true, left false" }
+}
+
+spec "the gits a driver runs at once" {
+    then "are counted apart from what else it runs, and no more than their own seats" {
+        [
+            git_seats(asked_of("sh", 9)),
+            git_seats(asked_of("git", 2).concat(asked_of("sh", 3))),
+            git_seats(asked_of("git", 40)),
+        ] == [0, 2, GITS_AT_ONCE]
+    }
+}
+
+spec "where the tree stands" {
+    for mark in [".git", ".warm-list"] {
+        let at = tree_of(mark)
+        then "from anywhere in a tree whose root holds ${mark}, its root" {
+            (tree_over("${at}/packages/deep") catch "none") == at &&
+                (tree_over(at) catch "none") == at
+        }
+    }
+    then "outside every tree, said so" { match tree_over("/") { .Ok(_) -> false, .Err(why) -> why.contains("is in no tree") } }
+    then "a root holding only a stale .warm-id is no tree of its own" {
+        let at = tree_of("stale-id")
+        let _ = write_text("${at}/.warm-id", "old")
+        (tree_over("${at}/packages/deep") catch "none") != at
+    }
+}
+
+spec "portable tar" {
+    then "an xattr-carrying file packs with no xattr header" {
+        let answer = xattr_packed_cleanly()
+        answer == "carried no" || answer == "not-this-host"
+    }
+}

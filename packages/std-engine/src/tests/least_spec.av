@@ -1,0 +1,204 @@
+// A fixpoint question on a cycle is solved as the least answer every question on the cycle agrees with: whether a node
+// reaches one that waits, over a graph with cycles, asked from any node first.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.store.{EngineStore, memory_store}
+use @std.test.{same}
+
+@Encoded
+type Reaches = { yes: bool }
+
+/// Each node's callees and whether it waits itself, keyed by name.
+fn graph() -> Map<string, List<string>> {
+    {
+        "a": ["b"],
+        "b": ["a", "c"],
+        "c": [],
+        "w": [],
+        "x": ["y"],
+        "y": ["x", "w"],
+        "p": ["q"],
+        "q": ["p"],
+        "r": ["p", "x"],
+        "s": ["s", "w"],
+        "t": ["t"],
+        "m": ["n"],
+        "n": ["m", "u"],
+        "u": ["v"],
+        "v": ["u", "w"],
+    }
+}
+
+fn waits(n: string) -> bool { n == "w" }
+
+fn reaches(n: string) -> EngineAsk { EngineQuestion { query: "reaches", arguments: n.bytes() }.keyed() }
+
+fn least_definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "reaches",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> {
+                let n = a.text() ?? ""
+                Reaches {
+                    yes: waits(n) ||
+                        (graph().get(n) ?? [])
+                            .any((c) -> Reaches.from_saved(e.asked(reaches(c)))!.yes),
+                }
+                    .saved()
+            },
+            cycle: (_e, _a) -> Reaches { yes: false }.saved(),
+            fixpoint: true,
+        },
+    ]
+}
+
+/// What a fresh engine answers for each of `order`, asked in that order.
+fn answered(order: List<string>) -> string {
+    let e = Engine.opened(memory_store(), least_definitions())
+    [n for n in order if Reaches.from_saved(e.asked(reaches(n)))!.yes].join(" ")
+}
+
+spec "a question solved least over a cycle" {
+    then "a cycle that reaches a node that waits answers yes at every member, whichever is asked first" {
+        same(
+            "${answered(["x", "y", "r"])} | ${answered(["y", "x", "r"])} | ${answered(["r", "y", "x"])}",
+            "x y r | y x r | r y x",
+        )
+    }
+    then "a cycle that reaches none answers no at every member" {
+        same("${answered(["a", "b", "p", "q"])}|${answered(["q", "b"])}", "|")
+    }
+}
+
+spec "a question solved least under attack" {
+    then "a node calling itself and a waiting node answers yes, and one calling only itself answers no" {
+        same(answered(["s", "t"]), "s")
+    }
+    then "two cycles joined by an edge, the lower reaching a waiting node, answer yes at every member of both" {
+        same(
+            "${answered(["m", "n", "u", "v"])} | ${answered(["v", "u", "n", "m"])}",
+            "m n u v | v u n m",
+        )
+    }
+}
+
+/// The edges out of a node, as an editor sets them: names, spaced.
+fn edges(n: string) -> EngineAsk { EngineQuestion { query: "edges", arguments: n.bytes() }.keyed() }
+
+/// Whether a node reaches `w` by the edges set.
+fn arrives(n: string) -> EngineAsk { EngineQuestion { query: "arrives", arguments: n.bytes() }.keyed() }
+
+fn edited_definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "edges",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> "".bytes(),
+        },
+        EngineDefinition {
+            query: "arrives",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> {
+                let n = a.text() ?? ""
+                let to = [t for t in (e.asked(edges(n)).text() ?? "").split(" ") if t != ""]
+                Reaches {
+                    yes: n == "w" || to.any((c) -> Reaches.from_saved(e.asked(arrives(c)))!.yes),
+                }
+                    .saved()
+            },
+            cycle: (_e, _a) -> Reaches { yes: false }.saved(),
+            fixpoint: true,
+        },
+    ]
+}
+
+/// An engine over `store` whose edges are `set`.
+fn edged(set: Map<string, string>, store: dyn EngineStore = memory_store()) -> Engine {
+    let e = Engine.opened(store, edited_definitions())
+    e.set(edges("w"), "".bytes())
+    for n, to in set { e.set(edges(n), to.bytes()) }
+    e
+}
+
+/// Each of `asked` that `e` says arrives.
+fn arriving(e: Engine, asked: string) -> string { asked.split(" ").filter((n) -> Reaches.from_saved(e.asked(arrives(n)))!.yes).join(" ") }
+
+/// `before` with each of `edited` in its place.
+fn laid_over(before: Map<string, string>, edited: Map<string, string>) -> Map<string, string> {
+    mut out: Map<string, string> = {}
+    for set in [before, edited] { for n, to in set { out.set(n, to) } }
+    out
+}
+
+/// What arrives of `asked` by the edges `before`, then once `edited` is set over them: by the engine that answered
+/// before, and by another over its store.
+fn turned(before: Map<string, string>, edited: Map<string, string>, asked: string) -> string {
+    let store = memory_store()
+    let e = edged(before, store)
+    let first = arriving(e, asked)
+    for n, to in edited { e.set(edges(n), to.bytes()) }
+    "${first} | ${arriving(e, asked)} | ${arriving(edged(laid_over(before, edited), store), asked)}"
+}
+
+/// Every way out of a node of two: none, one, or two in either order.
+const WAYS: List<string> = ["", "a", "b", "w", "a b", "a w", "b a", "b w", "w a", "w b"]
+
+/// What arrives of `asked` by the edges `set`, worked out with no engine.
+fn arrived(set: Map<string, string>, asked: string) -> string {
+    mut met = ["w"]
+    for _turn in 0..set.length { for n, to in set { if !met.contains(n) && to.split(" ").any((t) -> met.contains(t)) { met.push(n) } } }
+    asked.split(" ").filter((n) -> met.contains(n)).join(" ")
+}
+
+/// What goes wrong where `a` and `b` have the ways out `a` and `b`, one of them is given another, and `asked` is asked.
+fn astray(a: string, b: string, asked: string) -> List<string> {
+    let before = {"a": a, "b": b}
+    ["${a}; ${b}; ${n} to ${to}: ${told}" for n in ["a", "b"] for to in WAYS for edit in [{n: to}] for told in [turned(before, edit, asked)] for want in [arrived(laid_over(before, edit), asked)] if told != "${arrived(before, asked)} | ${want} | ${want}"]
+}
+
+spec "a question solved least over a cycle, edited" {
+    then "each way two questions can read each other, through every edit of one, answers as plain code does" {
+        same(
+            [f for a in WAYS for b in WAYS for asked in ["a b", "b a"] for f in astray(a, b, asked)]
+                .take(3)
+                .join("\n"),
+            "",
+        )
+    }
+    then "a question that comes to read a cycle's way out, asked after it, answers yes" { same(turned({"a": "", "b": "a w"}, {"a": "b"}, "b a"), "b | b a | b a") }
+    then "a cycle that loses its way out answers no at every member" { same(turned({"a": "b", "b": "a w"}, {"b": "a"}, "a b"), "a b |  | ") }
+    then "a cycle whose member lost its way out, asked from the other, answers no" { same(turned({"a": "b", "b": "a w"}, {"b": "a"}, "b a"), "b a |  | ") }
+    then "a cycle given a way out answers yes at every member" { same(turned({"a": "b", "b": "a"}, {"a": "b w"}, "a b"), " | a b | a b") }
+    then "a cycle given a way out at its far end answers yes at every member" { same(turned({"a": "b", "b": "c a", "c": "a"}, {"c": "a w"}, "a b c"), " | a b c | a b c") }
+    then "a cycle cut in two keeps the way out of one half only" {
+        same(
+            turned({"a": "b", "b": "a c", "c": "d a", "d": "c w"}, {"c": "d"}, "a b c d"),
+            "a b c d | a b c d | a b c d",
+        )
+    }
+    then "a way out behind two cycles, lost, is lost to both" {
+        same(
+            turned({"m": "n", "n": "m u", "u": "v", "v": "u w"}, {"v": "u"}, "m n u v"),
+            "m n u v |  | ",
+        )
+    }
+    then "an edit taken back answers as before, nothing worked out" {
+        let store = memory_store()
+        let _ = arriving(edged({"a": "b", "b": "a w"}, store), "a b")
+        let _ = arriving(edged({"a": "b", "b": "a"}, store), "a b")
+        let e = edged({"a": "b", "b": "a w"}, store)
+        same("${arriving(e, "a b")} ${e.worked().length}", "a b 0")
+    }
+    then "a cycle stands whole: a member asked after another stood answers from it" {
+        let store = memory_store()
+        let _ = arriving(edged({"a": "b", "b": "a w"}, store), "a b")
+        let e = edged({"a": "b", "b": "a w"}, store)
+        same("${arriving(e, "b")} ${arriving(e, "a")} ${e.worked().length}", "b a 0")
+    }
+}

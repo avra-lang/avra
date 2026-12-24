@@ -1,0 +1,199 @@
+//! The literal's typing law: the name resolved to a declaration
+//! (resolve spoke otherwise), and the written fields match it —
+//! each declared field exactly once, each value the field's type.
+use core.{LiteralFault, Type}
+use features.{this_is, fields_named}
+use diagnostics.{Voice}
+
+/// How often a written field's name stood before it.
+enum Written { Once, Twice, Again }
+
+fn written_at(fields: List<string>, j: int) -> Written {
+    match [i for i in 0..j if fields[i] == fields[j]].length {
+        0 -> .Once,
+        1 -> .Twice,
+        _ -> .Again,
+    }
+}
+
+/// The fields a spread of a record carrying `from` writes into a record declaring `declared`: those
+/// both name. A spread carrying a field the record doesn't declare is refused apart.
+export fn carried_into(from: List<string>, declared: List<string>) -> List<string> { [n for n in from if declared.contains(n)] }
+
+// ── The field-law voices, worded once for both paths ──
+
+/// A record literal of `name` that writes no `n`, a field no default fills.
+export fn needs_field(name: string, n: string) -> Voice {
+    Voice {
+        message: "`${name}` needs field `${n}`",
+        label: "this literal",
+        help: "every declared field appears exactly once",
+    }
+}
+
+/// What a record literal is refused for, as `fault` says.
+export fn literal_fault(fault: LiteralFault) -> Voice {
+    match fault {
+        .Unknown(record, field, fields) -> Voice {
+            message: "`${record}` has no field `${field}`",
+            label: "written here",
+            help: fields_named(fields),
+        },
+        .Enum(name) -> Voice {
+            message: "`${name}` is an enum, not a record — it has no fields to fill",
+            label: "built here",
+            help: "construct a variant instead — `${name}.<variant>`",
+        },
+        .Fieldless(name, of) -> Voice {
+            message: "`${name}` names `${of}`, which has no fields to fill",
+            label: "built here",
+            help: "a literal `${name} { … }` builds the record an alias names",
+        },
+        .Owned(name) -> Voice {
+            message: "`${name}` is a type the language owns; a record literal can't make one",
+            label: "built here",
+            help: "write a value of `${name}` as its own literal, or take the one a verb answers",
+        },
+    }
+}
+
+/// A setting that names `event` holds the event's handler, typed `want`, and this is `found`.
+export fn handler_mistyped(event: string, want: string, found: string) -> Voice {
+    Voice {
+        message: "`${event}` is heard by a handler, `${want}`, and this is `${found}`",
+        label: "heard here",
+        help: "hear it with `on ${event} { … }`, or set a fn",
+    }
+}
+
+/// A spread into a literal of `name` carrying `f`, which `name` doesn't declare among `fields`.
+export fn carried_undeclared(name: string, f: string, fields: List<string>) -> Voice {
+    Voice {
+        message: "this spread carries `${f}`, and `${name}` declares no such field",
+        label: "spread here",
+        help: "spread a `${name}`, or write the fields of `${name}` directly — ${fields_named(fields)}",
+    }
+}
+
+/// A spread into a literal of `name` carrying `f` as `have`, which `name` declares `want`.
+export fn carried_otherwise(name: string, f: string, have: string, want: string) -> Voice {
+    Voice {
+        message: "this spread carries `${f}` as `${have}`, and `${name}` declares it `${want}`",
+        label: "spread here",
+        help: "spread a record whose `${f}` is `${want}`, or write `${f}` after the spread",
+    }
+}
+
+/// A literal of `name` that spreads and leaves its field `n` unwritten.
+export fn leaves_unset(name: string, n: string) -> Voice {
+    Voice {
+        message: "this `${name}` leaves field `${n}` unset",
+        label: "this literal",
+        help: "add `${n}: …`, or spread a record that has it",
+    }
+}
+
+/// A record literal's field `f` a spread after it overwrites.
+export fn field_overwritten(f: string) -> Voice {
+    Voice {
+        message: "field `${f}` is overwritten by a spread after it",
+        label: "overwritten",
+        help: "write `${f}` after the spread to keep it",
+    }
+}
+
+/// `with` over a value of `found`, which is no struct.
+export fn with_unstructured(found: string) -> Voice {
+    Voice {
+        message: "`with` copies a struct, found `${found}`",
+        label: this_is(found),
+        help: "`with` copies a struct — `p with { x: 1 }`; build any other value directly",
+    }
+}
+
+/// `..` over a value of `found`, which may be null.
+export fn spread_absent(found: string) -> Voice {
+    Voice {
+        message: "`..` spreads `${found}`, which may be null",
+        label: "spread here",
+        help: "unwrap it first — `..(x ?? fallback)`",
+    }
+}
+
+/// `..` over a value of `found`, which has no fields.
+export fn spread_fieldless(found: string) -> Voice {
+    Voice {
+        message: "`..` spreads `${found}`, which has no fields",
+        label: "spread here",
+        help: "a literal spreads a record — `P { ..p, x: 1 }`; for any other value, write each field",
+    }
+}
+
+/// A literal of the generic record `name` that spreads.
+export fn spread_of_generic(name: string) -> Voice {
+    Voice {
+        message: "`${name}` takes type parameters, and a literal that spreads builds only a record that takes none",
+        label: "this literal",
+        help: "copy a generic record with `with` — `p with { x: 1 }`",
+    }
+}
+
+/// The field `f` a literal writes a second time.
+export fn field_repeated(f: string) -> Voice {
+    Voice {
+        message: "field `${f}` is written more than once",
+        label: "written again here",
+        help: "write each field once — drop the repeat, or keep the value you mean",
+    }
+}
+
+/// A count of type arguments, singular or plural.
+fn counted(n: int) -> string {
+    if n == 1 { return "1 type argument" }
+    "${n} type arguments"
+}
+
+// ── A NAME'S SHAPE ──
+
+/// A NAME IS OPAQUE AT A SEAT, so a named value reaching a seat of
+/// its shape needs a word for the crossing — `id.of` is that word,
+/// the declaration read backwards (`type Name = <of>`). The row takes
+/// every NOMINAL shape, which is a record's and a name's alike; a
+/// record answers its FIELDS first, so only a name reaches here.
+export fn on_nominal(t: Type) -> bool {
+    t is .Struct
+}
+
+/// A literal of the record `name`, whose parameters are `tparams`, writing `found` type arguments.
+export fn literal_targs_counted(name: string, tparams: List<string>, found: int) -> Voice {
+    Voice {
+        message: "`${name}` takes ${counted(tparams.length)}, and this literal writes ${found}",
+        label: "written here",
+        help: "write `${name}<${tparams.join(", ")}> { … }`",
+    }
+}
+
+/// A literal of the record `name` writing the leading type arguments `args`, which leaves its parameter
+/// `param` pinned by nothing; `fields` are the fields it leaves unwritten whose type names `param`.
+export fn literal_unpinned(name: string, param: string, shown: List<string>, fields: List<string>) -> Voice {
+    Voice {
+        message: "`${param}` is not pinned — `${name}` takes it, and nothing this literal writes names it",
+        label: "built here",
+        help: unpinned_help("`${name}<${shown.join(", ")}> { … }`", param, name, fields),
+    }
+}
+
+/// How a literal pins `param` of `name`: written out as `spelled`, else through one of `fields`.
+fn unpinned_help(spelled: string, param: string, name: string, fields: List<string>) -> string {
+    if fields.is_empty() { return "write it — ${spelled} — or give `${param}` a default where `${name}` declares it" }
+    "write it — ${spelled} — or write ${[f + ":" for f in fields].map("`${it}`").join(" or ")} with a value whose type names it"
+}
+
+/// A literal writing `found` type arguments on the record `name`, which takes none.
+export fn literal_targs_ungeneric(name: string, found: int) -> Voice {
+    Voice {
+        message: "`${name}` takes no type arguments, and this literal writes ${found}",
+        label: "written here",
+        help: "drop them — a literal pins a record's parameters through its fields",
+    }
+}

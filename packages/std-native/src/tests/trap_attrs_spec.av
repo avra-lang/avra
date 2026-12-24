@@ -1,0 +1,41 @@
+// The trap row's LLVM promise: a call never returns and stands cold off the hot path; it may unwind, as a guard above has it do.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_text, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.path.{joined_path}
+use @std.test.{same}
+use llvm.{emit_ll}
+use native.{Body, Lowered}
+
+/// The attribute words of `avra_trap`'s declaration in an emitted module that calls it.
+fn trap_attrs() -> string {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-trap-attrs-${this_process()}.ll")
+    let entry = Body {
+        name: "main",
+        gives: null,
+        ins: [
+            Ins.ConstStr(Reg { index: 0 }, "boom"),
+            Ins.CallRtVoid("avra_trap", [Reg { index: 0 }]),
+            Ins.Ret(0),
+        ],
+        layouts: [Layout.Boxed(BoxKind.Text)],
+        answer: Layout.Void,
+    }
+    let failure = emit_ll(
+        Lowered { fns: [], entry: entry, externs: [], statics: [] },
+        path,
+        BuildTarget.Host,
+    )
+    if failure != null { return "FAILED: ${failure!}" }
+    let text = read_text(path) catch { "" }
+    let _ = remove(path)
+    let decl = text.split("\n").find((l) -> l.starts_with("declare ") && l.contains("@avra_trap(")) ?? ""
+    let group = decl.trim().split(" ").last() ?? ""
+    let attrs = text.split("\n").find((l) -> l.starts_with("attributes ${group} = ")) ?? ""
+    if attrs.is_empty() { return "NOATTR [${decl}]" }
+    [w for w in ["cold", "noreturn", "nounwind"] if attrs.contains(w)].join(" ")
+}
+
+spec "llvm — the trap row" {
+    then "is cold and noreturn, and may unwind" { same(trap_attrs(), "cold noreturn") }
+}

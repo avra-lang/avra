@@ -1,0 +1,232 @@
+#!/bin/sh
+# conjure: a working compiler, from a clone and a C compiler.
+#
+# bootstrap/seed.tar.gz holds both compilers' parts: the old compiler's at the kit's root while it is still
+# judged, and avra3's under avra3/. Each part is that compiler's code, the C it links, and a recipe saying
+# how each file of that C is compiled. This replays the recipes and knows nothing of C: a line is what to
+# make, from which file, under which words, parted by tabs. The seeds then compile the tree's own compilers.
+#
+# What the seed makes is kept by content in ~/.avra/cache/seed and shared by every checkout.
+#
+#   ./conjure            NO_COLOR=1 for plain text, LLVM_PREFIX to name an LLVM
+
+case $0 in */*) cd "${0%/*}" || exit 2 ;; esac
+work=build/conjure
+kit=$work/kit
+
+# --- what it says -------------------------------------------------------------
+
+if [ -t 1 ]; then live=1; else live=; fi
+if [ "$live" ] && [ -z "$NO_COLOR" ]; then
+    esc=$(printf '\033')
+    dim="${esc}[2m" bold="${esc}[1m" glow="${esc}[38;5;141m" good="${esc}[38;5;114m" bad="${esc}[38;5;203m" off="${esc}[0m"
+else
+    dim= bold= glow= good= bad= off=
+fi
+
+# milliseconds where `date` has nanoseconds, whole seconds where it does not
+now() { t=$(date +%s%N); case $t in *N) t=$(date +%s)000 ;; *) t=${t%??????} ;; esac; echo "$t"; }
+since() { ms=$(($(now) - $1)); printf '%d.%d' $((ms / 1000)) $((ms % 1000 / 100)); }
+
+line() { printf '  %s%s%s %s%-10s%s %s%-34s%s %s%6ss%s\n' "$1" "$2" "$off" "$bold" "$3" "$off" "$dim" "$4" "$off" "$dim" "$5" "$off"; }
+done_line() { [ "$live" ] && printf '\r\033[K'; line "$good" '✓' "$@"; }
+
+# every process this run started, and theirs: a compile never outlives the run that asked for it
+children() {
+    command -v pgrep >/dev/null && { pgrep -P "$1"; return; }
+    for s in /proc/[0-9]*/stat; do
+        read -r pid _ _ parent _ 2>/dev/null <"$s" && [ "$parent" = "$1" ] && echo "$pid"
+    done
+}
+ended() { for p in $(children "$1"); do ended "$p"; kill "$p" 2>/dev/null; done; }
+
+# refused <step> <what> <remedy>
+refused() {
+    ended $$
+    [ "$live" ] && printf '\r\033[K\033[?25h'
+    printf '  %s✗%s %s%-10s%s %s\n' "$bad" "$off" "$bold" "$1" "$off" "$2"
+    [ -s "$work/$1.log" ] && { echo; tail -12 "$work/$1.log" | sed 's/^/      /'; }
+    printf '\n    %s→%s %s\n\n' "$glow" "$off" "$3"
+    exit 1
+}
+
+# step <name> <what> <pid>: waits for it, alive on the line while it runs
+step() {
+    if [ "$live" ]; then
+        set -- "$1" "$2" "$3" ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏
+        printf '\033[?25l'
+        while kill -0 "$3" 2>/dev/null; do
+            frame=$4; name=$1 what=$2 pid=$3; shift 4
+            printf '\r  %s%s%s %s%-10s%s %s%-34s %6ss%s' "$glow" "$frame" "$off" "$bold" "$name" "$off" "$dim" "$what" "$(since "$begun")" "$off"
+            set -- "$name" "$what" "$pid" "$@" "$frame"
+            sleep 0.08
+        done
+        printf '\033[?25h'
+    fi
+    wait "$3"
+}
+
+trap '[ "$live" ] && printf "\033[?25h"; ended $$; printf "\n\n"; exit 130' INT TERM
+
+install_clang() { case $(uname -s) in Darwin) echo 'xcode-select --install' ;; *) echo "install clang: on Debian or Ubuntu, apt install clang llvm-dev libzstd-dev zlib1g-dev" ;; esac; }
+install_llvm() { case $(uname -s) in Darwin) echo 'brew install llvm, or name one with LLVM_PREFIX' ;; *) install_clang; esac; }
+
+# --- the tools ----------------------------------------------------------------
+
+start=$(now)
+mkdir -p "$work"
+printf '\n  %s✦ conjure%s  %sa compiler, from its seed%s\n\n' "$glow" "$off" "$dim" "$off"
+
+command -v clang >/dev/null || refused tools 'no clang on the PATH' "$(install_clang)"
+[ -z "$LLVM_PREFIX" ] || [ -f "$LLVM_PREFIX/include/llvm-c/Core.h" ] ||
+    refused tools "LLVM_PREFIX names no LLVM: $LLVM_PREFIX" "unset it, or name a directory holding include/llvm-c"
+llvm=
+for p in "$LLVM_PREFIX" /opt/homebrew/opt/llvm /usr/local/opt/llvm /usr/lib/llvm-2[9876543210]; do
+    [ -f "$p/include/llvm-c/Core.h" ] && { llvm=$p; break; }
+done
+[ "$llvm" ] || { command -v llvm-config >/dev/null && llvm=$(llvm-config --prefix); }
+[ -x "$llvm/bin/clang" ] || refused tools "no whole LLVM here${llvm:+ ($llvm has no bin/clang)}" "$(install_llvm)"
+read -r clang <<EOF
+$(clang --version)
+EOF
+read -r version <<EOF
+$("$llvm/bin/llvm-config" --version)
+EOF
+[ -f bootstrap/seed.tar.gz ] || refused tools 'no seed here: bootstrap/seed.tar.gz is gone' 'git checkout bootstrap/seed.tar.gz'
+clang_short=${clang#*version }; clang_short=${clang_short%%[. ]*}
+
+case $(uname -s) in
+    Darwin) probes= cxx=c++ search=/opt/homebrew/lib clone=-c dl= ;;
+    *) probes=-fstack-clash-protection cxx=stdc++ search=/usr/lib clone=--reflink=auto dl=-ldl ;;
+esac
+lib=LLVM-${version%%.*}
+for l in "$llvm/lib/libLLVM.so" "$llvm/lib/libLLVM.dylib"; do [ -e "$l" ] && lib=LLVM; done
+
+# A seed is what it is made of: this script, the kit, and the tools that replay it.
+key=$({ echo "$clang $version $llvm $(uname -sm)"; cat conjure bootstrap/seed.tar.gz; } | git hash-object --stdin)
+cache="${AVRA_CACHE_DIR:-$HOME/.avra/cache}/seed/$key"
+done_line tools "clang $clang_short, llvm $version" "$(since "$start")"
+
+# A compiler is placed whole or not at all.
+placed() { cp $clone "$1" "$2.next.$$" 2>/dev/null || cp "$1" "$2.next.$$"; mv -f "$2.next.$$" "$2"; }
+
+# --- the seed -----------------------------------------------------------------
+
+# replayed <hot> <objects> <kind> <file> <words…>: one line of a recipe, in the kit
+replayed() {
+    hot=$1 objects=$2 kind=$3 from=$4; shift 4
+    case $kind in
+        bitcode) "$llvm/bin/clang" -w -c "$@" -o "$hot" "$from" ;;
+        object) clang -w -c "$@" $probes -o "$objects/$(echo "$from" | tr / .).o" "$from" ;;
+    esac
+}
+
+# recipe <recipefile> <hot> <objects> <kind>: each of its lines of that kind, its holes filled, replayed beside the others
+recipe() (
+    recipefile=$1 hot=$2 objects=$3 kind=$4
+    cd "${recipefile%/*}" || exit 1
+    tab=$(printf '\t')
+    pids=
+    while IFS= read -r row; do
+        case $row in "$kind$tab"*) ;; *) continue ;; esac
+        row=$(printf '%s\n' "$row" | sed "s|{llvm}|$llvm|g; s|{hot}|$hot|g")
+        (IFS=$tab; set -f; set -- $row; unset IFS; replayed "$hot" "$objects" "$@") &
+        pids="$pids $!"
+    done <"$recipefile"
+    wrong=0
+    for p in $pids; do wait "$p" || wrong=1; done
+    exit $wrong
+)
+
+grown() {
+    begun=$(now)
+    find "$kit" "$work/objects" "$work/objects3" -type f -delete 2>/dev/null
+    mkdir -p "$kit" "$work/objects" "$work/objects3"
+    { tar xzf bootstrap/seed.tar.gz -C "$kit" && tar xf "$kit/cli/c.tar" -C "$kit/cli" && tar xf "$kit/avra3/c.tar" -C "$kit/avra3"; } >"$work/seed.log" 2>&1 ||
+        refused seed 'the seed does not unpack' 'git checkout bootstrap/seed.tar.gz, then ./conjure'
+    root=$(pwd)
+
+    # The old compiler's part: one long code compile and many short C ones, beside each other.
+    clang -w -O0 -x ir -c "$kit/cli/seed.ll" -o "$work/objects/seed.o" >>"$work/seed.log" 2>&1 &
+    seed=$!
+    files=$(grep -c '^object' "$kit/cli/recipe")
+    { recipe "$root/$kit/cli/recipe" "$root/$kit/cli/hot.bc" "$root/$work/objects" bitcode && recipe "$root/$kit/cli/recipe" "$root/$kit/cli/hot.bc" "$root/$work/objects" object; } >"$work/c.log" 2>&1 &
+    step c "$files files" $! || refused c 'a C file of the seed does not compile' 'the words above are clang'"'"'s; is it whole?'
+    done_line c "$files files" "$(since "$begun")"
+    step seed 'the old compiler put by' "$seed" || refused seed 'the seed does not compile' 'git checkout bootstrap/seed.tar.gz, then ./conjure'
+    done_line seed 'the old compiler put by' "$(since "$begun")"
+
+    # avra3's part: its buckets of code and its C build beside each other.
+    begun3=$(now)
+    files3=$(grep -c '^object' "$kit/avra3/recipe")
+    (
+        wrong=0
+        pids=
+        for f in "$kit"/avra3/seed*.ll; do
+            clang -w -O0 -x ir -c "$f" -o "$work/objects3/$(basename "$f" .ll).o" &
+            pids="$pids $!"
+        done
+        for p in $pids; do wait "$p" || wrong=1; done
+        { recipe "$root/$kit/avra3/recipe" "$root/$kit/avra3/hot.bc" "$root/$work/objects3" bitcode && recipe "$root/$kit/avra3/recipe" "$root/$kit/avra3/hot.bc" "$root/$work/objects3" object; } || wrong=1
+        exit $wrong
+    ) >"$work/c3.log" 2>&1 &
+    step c3 "$files3 files, code" $! || refused c3 'a C file or code bucket of avra3 does not compile' 'the words above are clang'"'"'s; is it whole?'
+    done_line c3 "$files3 files, code" "$(since "$begun3")"
+
+    begun=$(now)
+    { clang -rdynamic "$work"/objects/*.o "-L$llvm/lib" "-L$search" "-Wl,-rpath,$llvm/lib" "-l$lib" -lz -lzstd -l$cxx -lpthread -lm \
+        -o "$work/avra" && "$work/avra" --version; } >"$work/link.log" 2>&1 &
+    step link 'the seed' $! || refused link 'the seed does not link, or does not run' "is $llvm a whole LLVM $version? name another with LLVM_PREFIX"
+    done_line link 'the seed' "$(since "$begun")"
+
+    begun=$(now)
+    { clang -rdynamic "$work"/objects3/*.o "-L$llvm/lib" "-L$search" "-Wl,-rpath,$llvm/lib" -lpthread -lm $dl \
+        -o "$work/avra3-seed" && "$work/avra3-seed" --version; } >"$work/link3.log" 2>&1 &
+    step link3 'avra3, the seed' $! || refused link3 'the avra3 seed does not link, or does not run' "is $llvm a whole LLVM $version? name another with LLVM_PREFIX"
+    mkdir -p "$cache"
+    placed "$work/avra" "$cache/avra"
+    placed "$work/avra3-seed" "$cache/avra3"
+    done_line link3 'avra3, the seed' "$(since "$begun")"
+}
+
+# --- the tree's own compiler --------------------------------------------------
+
+with=build/avra-seed
+with3=build/avra3-seed
+if [ -x "$with" ] && [ -x "$with3" ] && [ "$(cat "$work/key" 2>/dev/null)" = "$key" ]; then
+    done_line seed 'standing' 0.0
+else
+    if [ -x "$cache/avra" ] && [ -x "$cache/avra3" ]; then done_line seed 'from the shared cache' 0.0; else grown; fi
+    placed "$cache/avra" "$with"
+    placed "$cache/avra3" "$with3"
+    echo "$key" >"$work/key"
+fi
+
+# The seeds always do the building: what they know of the tree is kept, so a second run asks what moved.
+export LLVM_PREFIX="$llvm" AVRA_CXX_RUNTIME="$cxx" AVRA_SYS_SEARCH="$search" AVRA_STORE_KEPT_HERE=1
+AVRA_CWD=$(pwd) AVRA_PROGRAM_MODE=release,llvm=shared
+export AVRA_CWD AVRA_PROGRAM_MODE
+if [ -z "$AVRA_MACHINE_STORE_DIR" ]; then
+    AVRA_MACHINE_STORE_DIR="$(pwd)/$work/store"
+    export AVRA_MACHINE_STORE_DIR
+fi
+mkdir -p "$AVRA_MACHINE_STORE_DIR"
+begun=$(now)
+"$with" build packages/cli >"$work/compiler.log" 2>&1 &
+step compiler "from source" $! ||
+    refused compiler 'the compiler does not build' "its words are above, and whole in $work/compiler.log"
+cmp -s packages/cli/src/main build/avra || placed packages/cli/src/main build/avra
+done_line compiler "from source" "$(since "$begun")"
+
+begun=$(now)
+"$with3" packages/avra3 link=whole >"$work/compiler3.log" 2>&1 &
+step compiler3 "avra3, from source" $! ||
+    refused compiler3 'avra3 does not build' "its words are above, and whole in $work/compiler3.log"
+placed packages/avra3/build/avra3 build/avra3
+done_line compiler3 "avra3, from source" "$(since "$begun")"
+
+# What the compiler was built from, beside it: the commit hook asks before it trusts the formatter.
+built=build/.avra-built-from
+if sh tools/work built-from . "$built" >"$built.next" 2>/dev/null; then mv -f "$built.next" "$built"; else : >"$built"; fi
+
+printf '\n  %sbuild/avra and build/avra3 are ready%s  %s%ss%s\n\n' "$good" "$off" "$dim" "$(since "$start")" "$off"

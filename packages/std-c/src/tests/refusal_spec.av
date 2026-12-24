@@ -1,0 +1,62 @@
+// What clang says, read into faults and their places.
+use @std.process.{Output, ProcessError, Stream}
+use clang.{unfinished}
+use named.{named_by_rule}
+use refusal.{CFault, faults}
+use symbols.{defined_on, wanted_on}
+
+/// A fault as one line: its place, its words, and how many notes are its own.
+fn shown(f: CFault) -> string { "${f.at.file}:${f.at.line}:${f.at.column} ${f.at.message} +${f.notes.length}" }
+
+/// Every fault of clang's words, a line each.
+fn read(said: string) -> string { faults(said).map(shown(it)).join("\n") }
+
+spec "c/refusal" {
+    given "clang's words" {
+        then "an error is a fault at its place" { read("src/c/a.c:2:46: error: expected expression\n") == "src/c/a.c:2:46 expected expression +0" }
+        then "a fatal error is one too, its word no part of its sentence" { read("a.c:1:10: fatal error: 'x.h' file not found") == "a.c:1:10 'x.h' file not found +0" }
+        then "a note is the error's before it" { read("a.c:1:1: error: e\nb.h:3:4: note: declared here\na.c:9:1: error: f") == "a.c:1:1 e +1\na.c:9:1 f +0" }
+        then "a note before any error is nobody's" { read("a.c:1:1: note: n") == "" }
+        then "a warning is no fault" { read("a.c:1:1: warning: w") == "" }
+        then "the source clang quotes and its count are no faults" { read("    2 | int x = ;\n      |         ^\n1 error generated.") == "" }
+        then "a message's own colons stay" { read("a.c:1:2: error: no type: error: 'x'") == "a.c:1:2 no type: error: 'x' +0" }
+        then "a colon in a file's name stays" { read("/a:b/c.c:7:8: error: e") == "/a:b/c.c:7:8 e +0" }
+        then "a place with no column is no sentence" { read("a.c:7: error: e") == "" }
+        then "nothing said is no fault" { read("") == "" }
+    }
+    given "the rule clang writes of what it read" {
+        then "each file after the colon is named" { named_by_rule("o: a.c b.h\n") == ["a.c", "b.h"] }
+        then "a line that continues is one line" { named_by_rule("o: a.c \\\n  b.h \\\n  c.h\n") == ["a.c", "b.h", "c.h"] }
+        then "an escaped space is the name's own" { named_by_rule("o: a\\ b.c c.h") == ["a b.c", "c.h"] }
+        then "a colon in the target is not the rule's" { named_by_rule("/c:d/o: a.c") == ["a.c"] }
+        then "a hash and a dollar are read back" { named_by_rule("o: a\\#b.h c\$\$d.h") == ["a#b.h", "c\$d.h"] }
+        then "no rule names nothing" { named_by_rule("").is_empty() }
+    }
+    given "a dump past the cap a header's read holds" {
+        then "the read is refused whole, naming the cap" {
+            unfinished(
+                ProcessError
+                    .TooMuch(Stream.Stdout, 268435456, Output { stdout: "", stderr: "", truncated: true }),
+            ) == "its declarations pass the 268435456 bytes a header's read holds, and a part of them is no answer"
+        }
+    }
+}
+
+spec "c/symbols" {
+    given "a line of nm's" {
+        then "a function defined is named as C names it" { defined_on("0000000000000508 T _fast_hash", true) == ["fast_hash"] }
+        then "an ELF name keeps its own first letter" { defined_on("0000000000000000 T _fast", false) == ["_fast"] }
+        then "data and a common are defined too" { defined_on("0 D _a", true) == ["a"] && defined_on("4 C _b", true) == ["b"] }
+        then "a name asked of another is not" {
+            defined_on("                 U _malloc", true).is_empty() &&
+                defined_on("0 U _x", true).is_empty()
+        }
+        then "a name asked of another is wanted, and one defined is not" {
+            wanted_on("                 U _malloc", true) == ["malloc"] &&
+                wanted_on("                 U __open", false) == ["__open"] &&
+                wanted_on("0000000000000508 T _fast", true).is_empty() &&
+                wanted_on("a.o:", true).is_empty()
+        }
+        then "a file's heading and an empty line are nothing" { defined_on("a.o:", true).is_empty() && defined_on("", true).is_empty() }
+    }
+}

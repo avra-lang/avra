@@ -1,0 +1,221 @@
+//! HOW A GATHERING ORDERS ITS MEMBERS: by their names, or by the keys its `by` reads — `it.name`, `it.module`,
+//! `it.mark.name`, `it.mark.args[i]` — and, written `dense`, by one int key that numbers the members 0 to n-1, which
+//! is each variant's tag.
+//!
+//! An explicit number is the variant's identity, as Rust's and C's explicit discriminants and Protocol Buffers' field
+//! numbers are: adding a member renumbers none of the others. `dense` places each member at the slot its key names, a
+//! direct-address table (CLRS §11.1) whose one pass finds a key two members hold and one past the last — n keys in
+//! 0..n-1 none holds twice leave no gap — Θ(n), no sort at all. Any other order is a stable sort over the name order,
+//! so a key the members share keeps their names' order: one int key by radix (`sorted_by_key`), any other by merge
+//! sort (`sorted_by`). Asked once per gathering: its types, its laws and its dispatch read one answer.
+//!
+//! COST: n members, k keys — reading the keys O(n·k); `dense` O(n) time and n words; one int key O(n); any other order
+//! O(n log n · k) comparisons. All of it at compile time.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.text.{text_before}
+use @std.syntax.{SyntaxTree}
+use avra.{AvraPostfix}
+use features.annotations.marks.{AvraMarkArg}
+use items.{lone_primary}
+use literals.{whole_of}
+use features.collected.voices.{
+    COLLECTED_ARG_MISSING,
+    COLLECTED_DENSE_BEYOND,
+    COLLECTED_DENSE_INT,
+    COLLECTED_DENSE_ONE,
+    COLLECTED_KEY_UNREAD,
+    COLLECTED_TIE,
+}
+use items.{AvraVoice}
+
+/// A key a gathering orders its members by: a member's name, its module, its mark's name, or its mark's argument at a
+/// place — or a key that reads none of these, as written.
+@Encoded
+export enum AvraOrderKey {
+    Name
+    Module
+    MarkName
+    MarkArg(index: int)
+    Unread(written: string)
+}
+
+impl AvraOrderKey {
+    /// What it was written as, where it reads no member's part; none for any other key.
+    fn unread() -> string? {
+        match self { .Unread(w) -> w, rest -> null }
+    }
+}
+
+/// A member as an order reads it: its name, its module, and its mark's name and arguments.
+@Encoded
+export type AvraOrderedMember = { name: string, module: string, mark: string, args: List<AvraMarkArg>, symbol: string = "" }
+
+/// What a member holds for a key: a number or a text.
+@Encoded
+enum AvraOrderValue {
+    Int(value: int)
+    Text(text: string)
+}
+
+/// An order: the members' places in it, and each law it breaks.
+@Encoded
+export type AvraOrdered = { places: List<int>, said: List<AvraVoice> }
+
+/// The order of `members` by `keys` — their names where none — `dense` numbering them by the one key; `apart` refuses
+/// two members one key holds, as an enum's tags must stand apart. Two that share a name are a variant named twice,
+/// which that law says, so an order reading the name refuses no tie of its own. A question: every reader of one gathering — its
+/// types, its laws, its dispatch — reads the one answer.
+@question
+export fn ordered(members: List<AvraOrderedMember>, keys: List<AvraOrderKey>, dense: bool, apart: bool) -> AvraOrdered {
+    let named = [i for i, _m in members].sorted_by((a, b) -> name_before(members[a], members[b]))
+    if keys.is_empty() || keys.any(it.unread() != null) { return AvraOrdered { places: named, said: [] } }
+    let read = [[value_of(m, k) for k in keys] for m in members]
+    let unread = [v for i, m in members for k, key in keys for v in [key_unheld(m, key, read[i][k])] if v != null].map(it!)
+    if !unread.is_empty() { return AvraOrdered { places: named, said: unread } }
+    let values = read.map((vs) -> vs.map(it!))
+    if dense { return placed(members, keys, values) }
+    let places = if keys.length == 1 && values.all(it[0] is .Int) {
+        named.sorted_by_key((i) -> int_of(values[i][0]))
+    } else {
+        named.sorted_by((a, b) -> before(values[a], values[b]))
+    }
+    let ties = if apart && !keys.contains(AvraOrderKey.Name) { tied(members, keys, values, places) } else { [] }
+    AvraOrdered { places: places, said: ties }
+}
+
+/// Whether `a` comes before `b` by name, then module, then symbol — the order a tie falls to.
+fn name_before(a: AvraOrderedMember, b: AvraOrderedMember) -> bool {
+    if a.name != b.name { return text_before(a.name, b.name) }
+    if a.module != b.module { return text_before(a.module, b.module) }
+    text_before(a.symbol, b.symbol)
+}
+
+/// The members placed by `dense`: each at the slot its one int key names, so its key is its tag.
+fn placed(members: List<AvraOrderedMember>, keys: List<AvraOrderKey>, values: List<List<AvraOrderValue>>) -> AvraOrdered {
+    let named = [i for i, _m in members]
+    if keys.length != 1 { return AvraOrdered { places: named, said: [COLLECTED_DENSE_ONE.said({})] } }
+    let unnumbered = [COLLECTED_DENSE_INT.said({"member": m.name, "key": key_words(keys[0]), "value": value_words(values[i][0])}) for i, m in members if !(values[i][0] is .Int)]
+    if !unnumbered.is_empty() { return AvraOrdered { places: named, said: unnumbered } }
+    let n = members.length
+    let beyond = [COLLECTED_DENSE_BEYOND.said({"member": m.name, "key": "${k}", "n": "${n}", "last": "${n - 1}"}) for i, m in members for k in [int_of(values[i][0])] if k < 0 || k >= n]
+    if !beyond.is_empty() { return AvraOrdered { places: named, said: beyond } }
+    mut slots = [-1 for _s in 0..n]
+    mut said: List<AvraVoice> = []
+    for i, m in members {
+        let k = int_of(values[i][0])
+        if slots[k] >= 0 {
+            said.push(COLLECTED_TIE.said({"first": members[slots[k]].name, "second": m.name, "key": "${k}"}))
+        } else {
+            slots[k] = i
+        }
+    }
+    AvraOrdered { places: if said.is_empty() { slots } else { named }, said: said }
+}
+
+/// Each two members `places` puts side by side that hold every key alike.
+fn tied(members: List<AvraOrderedMember>, keys: List<AvraOrderKey>, values: List<List<AvraOrderValue>>, places: List<int>) -> List<AvraVoice> {
+    [COLLECTED_TIE.said({"first": members[a].name, "second": members[b].name, "key": values[b].map(value_words).join(", ")}) for p in 1..places.length for a in [places[p - 1]] for b in [places[p]] if values[a] == values[b]]
+}
+
+/// Each key of `keys` that holds a number for one of `members` and a text for another, as its `by` writes it.
+export fn mixed_keys(members: List<AvraOrderedMember>, keys: List<AvraOrderKey>) -> List<string> {
+    [key_words(k) for k in keys for vs in [[v! for m in members for v in [value_of(m, k)] if v != null]] if vs.any(it is .Int) && vs.any(it is .Text)]
+}
+
+/// Whether the keys `a` come before the keys `b`: the first that differs decides — a number before a text.
+fn before(a: List<AvraOrderValue>, b: List<AvraOrderValue>) -> bool {
+    for k, x in a {
+        let y = b[k]
+        if x != y { return value_before(x, y) }
+    }
+    false
+}
+
+/// Whether `x` comes before `y`, which differ.
+fn value_before(x: AvraOrderValue, y: AvraOrderValue) -> bool {
+    match x {
+        .Int(i) -> match y { .Int(j) -> i < j, .Text(_) -> true },
+        .Text(s) -> match y { .Int(_) -> false, .Text(t) -> text_before(s, t) },
+    }
+}
+
+/// The number `v` holds; zero for a text, which a caller asks only of a number.
+fn int_of(v: AvraOrderValue) -> int { match v { .Int(i) -> i, .Text(_) -> 0 } }
+
+/// What the member `m` holds for `key`: none where it holds no literal there.
+fn value_of(m: AvraOrderedMember, key: AvraOrderKey) -> AvraOrderValue? {
+    match key {
+        .Name -> AvraOrderValue.Text(m.name),
+        .Module -> AvraOrderValue.Text(m.module),
+        .MarkName -> AvraOrderValue.Text(m.mark),
+        .MarkArg(i) -> arg_value(m.args.get(i)),
+        .Unread(_) -> null,
+    }
+}
+
+/// What the mark argument `a` holds as a key: a number or a text; none for a name or any other expression, or none.
+fn arg_value(a: AvraMarkArg?) -> AvraOrderValue? {
+    let given? = a else { return null }
+    match given { .Int(v) -> AvraOrderValue.Int(v), .Said(t) -> AvraOrderValue.Text(t), .Named(_) or .Written(_) -> null }
+}
+
+/// Why the member `m` holds nothing for `key`, read as `v`: none where it holds a value.
+fn key_unheld(m: AvraOrderedMember, key: AvraOrderKey, v: AvraOrderValue?) -> AvraVoice? {
+    if v != null { return null }
+    match key {
+        .MarkArg(i) -> {
+            let arg? = m.args.get(i) else { return COLLECTED_ARG_MISSING.said({"member": m.name, "mark": m.mark, "index": "${i}"}) }
+            COLLECTED_KEY_UNREAD.said({"member": m.name, "key": key_words(key), "written": arg.word()})
+        },
+        .Name or .Module or .MarkName or .Unread(_) -> null,
+    }
+}
+
+/// The key `key` as its `by` writes it.
+fn key_words(key: AvraOrderKey) -> string {
+    match key {
+        .Name -> "it.name",
+        .Module -> "it.module",
+        .MarkName -> "it.mark.name",
+        .MarkArg(i) -> "it.mark.args[${i}]",
+        .Unread(w) -> w,
+    }
+}
+
+/// The value `v` as a reader is shown it.
+fn value_words(v: AvraOrderValue) -> string { match v { .Int(i) -> "${i}", .Text(t) -> "\"${t}\"" } }
+
+/// The key the `by` expression at `at` of `t` reads: the pronoun `it`, then a run of named steps and at most one
+/// index, a whole number written there.
+export fn order_key(t: SyntaxTree, at: int) -> AvraOrderKey {
+    let p = AvraPostfix { tree: t, at: at }
+    let first? = p.primary() else {
+        let kids = t.children(at)
+        return if kids.length == 1 { order_key(t, kids[0]) } else { AvraOrderKey.Unread(t.text_of(at)) }
+    }
+    let steps = p.step()
+    let words = steps.map(it.named()?.written() ?? "")
+    let unread = AvraOrderKey.Unread(t.text_of(at))
+    if first.pronoun() == null { return unread }
+    when {
+        words == [NAME_WORD] -> AvraOrderKey.Name
+        words == [MODULE_WORD] -> AvraOrderKey.Module
+        words == [MARK_WORD, NAME_WORD] -> AvraOrderKey.MarkName
+        steps.length == 3 && words.take(2) == [MARK_WORD, ARGS_WORD] -> index_of_step(t, steps[2].expr()?.at) ?? unread
+        _ -> unread
+    }
+}
+
+/// The place an index step at `at` of `t` names, where it is a whole number written there.
+fn index_of_step(t: SyntaxTree, at: int?) -> AvraOrderKey? {
+    let written? = at else { return null }
+    let i? = whole_of(lone_primary(t, written)?.number() ?? "") else { return null }
+    AvraOrderKey.MarkArg(i)
+}
+
+/// The words an order key is read by.
+const NAME_WORD: string = "name"
+const MODULE_WORD: string = "module"
+const MARK_WORD: string = "mark"
+const ARGS_WORD: string = "args"

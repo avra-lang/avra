@@ -1,0 +1,62 @@
+//! A TRAIT'S CONTRACT: what a trait says of its members, and an impl's member read as the trait it fills signs it, whichever
+//! file or package declares the trait. What the impl alone says of the seats stands on the member, for a caller sees the type
+//! and not the trait.
+use @std.engine.encoding.{Encoded}
+use @std.syntax.{SyntaxHead, param_type}
+use items.{AvraFill, AvraSurface, AvraTypeMember, SELF_TYPE}
+use layouts.{defaulted_alone, defaulted_beside}
+
+/// What a trait says of its members: its type parameters, and each member's type by its name.
+@Encoded
+export type AvraContract = { head: SyntaxHead, params: List<string>, members: Map<string, AvraTypeMember> }
+
+/// What each trait the surfaces declare says of its members, by the trait's name: each type named as the trait's own file
+/// names it, its type parameters aside.
+export fn contracts_of(surfaces: List<AvraSurface>) -> Map<string, AvraContract> {
+    mut out: Map<string, AvraContract> = {}
+    for s in surfaces {
+        for f in s.faces {
+            if f.declared.kind != .Trait { continue }
+            mut ms: Map<string, AvraTypeMember> = {}
+            mut renamed = s.renamed
+            for p in f.params { renamed.remove(p) }
+            for m in f.members { ms.set(m.name, spelled_member(m, renamed)) }
+            out
+                .set(
+                    f.declared.name ?? "",
+                    AvraContract {
+                        head: s.head(f.declared.name ?? ""),
+                        params: f.params,
+                        members: ms,
+                    },
+                )
+        }
+    }
+    out
+}
+
+/// The type of the member `m` of an impl filling `fills`: the trait's member of its name — the contract — its `Self`
+/// read as the impl's receiver, its parameters as the arguments the impl fills them with, over the impl's own
+/// parameters; `m`'s own where the trait declares none, or is filled with other than its arity.
+export fn contracted(m: AvraTypeMember, fills: AvraFill?, contracts: Map<string, AvraContract>) -> AvraTypeMember {
+    let f? = fills else { return m }
+    let k? = contracts.get(f.trait_name) else { return m }
+    let c? = k.members.get(m.name) else { return m }
+    if k.params.length != f.args.length { return m }
+    let trait_count = k.params.length
+    let ty = c
+        .scheme
+        .ty
+        .mapped_params((at) -> if at < trait_count { f.args[at] } else { param_type(f.params.length + at - trait_count) })
+    let names = f.params.map((w) -> "'${w}").concat(c.scheme.names.drop(trait_count))
+    let alone = defaulted_alone(ty, m.scheme.ty)
+    m with {
+        scheme: c.scheme with { ty: defaulted_beside(ty.at_head(SELF_TYPE, f.receiver), alone), names: names },
+        writes: c.writes,
+        seats_of: k.head,
+        defaults: alone,
+    }
+}
+
+/// The member `m` as the file that wrote it names each type, its renames `renamed`.
+export fn spelled_member(m: AvraTypeMember, renamed: Map<string, SyntaxHead>) -> AvraTypeMember { m with { scheme: m.scheme.spelled(renamed) } }

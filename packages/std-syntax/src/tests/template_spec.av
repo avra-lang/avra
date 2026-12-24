@@ -1,0 +1,99 @@
+// A language's source with holes is a template: filled, each hole is a tree of what it stands for; matched, each hole
+// binds what stands in its place.
+use @std.test.{facts, same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{quoted, run, whitespace}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+
+syntax Tj {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token string { pattern: quoted("\"") }
+    token number { pattern: run("-0123456789", "0123456789.eE+-") }
+    rule value { shape: shape { object | array | string | number | "true" | "false" | "null" | "tag" string } }
+    rule object { shape: shape { "{" field % "," "}" } }
+    rule field { shape: shape { string ":" value } }
+    rule array { shape: shape { "[" value % "," "]" } }
+}
+
+/// The language's parser, made at compile time.
+const TJ: SyntaxParser = Tj.compiled()
+
+/// `template` filled from `fills`, printed; the refusal where it is one.
+fn filled(template: string, fills: Map<string, string>) -> string {
+    match TJ.filled(TJ.template(template), fills) { .Ok(t) -> t.printed(), .Err(e) -> e }
+}
+
+/// What `template`'s holes bind in `source`, each as the text it spans, by name; "none" where it does not match.
+fn bound(template: string, source: string) -> string {
+    let tree = TJ.parsed(source)
+    let found? = TJ.matched(TJ.template(template), tree) else { return "none" }
+    [k + "=" + v.map((e) -> tree.text_of(e).trim()).join(",") for k, v in found].join(" ")
+}
+
+spec "syntax — a template" {
+    given "filled" {
+        then "each hole becomes the tree of its fill" {
+            same(
+                filled("{\"a\": \$v, \"b\": [\$w]}", {"v": "[1, 2]", "w": "true"}),
+                "{\"a\": [1, 2], \"b\": [true]}",
+            )
+        }
+        then "the spliced tree is the tree a parse of its text makes" {
+            let made = (TJ.filled(TJ.template("{\"a\": \$v}"), {"v": "{\"b\": null}"}) catch null)!
+            same(TJ.shown(made), TJ.shown(TJ.parsed(made.printed())))
+        }
+        then "a hole stands for the outermost thing that can start where it stands" {
+            same(filled("{\$f}", {"f": "\"key\": 1"}), "{\"key\": 1}")
+        }
+        then "a hole where only a token can stand takes that one token" {
+            facts(
+                {
+                    "one": filled("tag \$s", {"s": "\"x\""}) == "tag \"x\"",
+                    "another kind": filled("tag \$s", {"s": "1"}) == "`\$s` stands for `string`, and `1` is not one",
+                },
+            )
+        }
+        then "a fill that is not one whole thing of what its hole stands for is refused, naming both" {
+            same(filled("[\$v]", {"v": "1, 2"}), "`\$v` stands for `value`, and `1, 2` is not one")
+        }
+        then "a hole with no fill is refused, naming it" {
+            same(filled("[\$v]", {}), "`\$v` has no fill")
+        }
+    }
+    given "matched" {
+        then "each hole binds what stands in its place" {
+            same(bound("{\"a\": \$v, \"b\": \$w}", "{\"a\": [1], \"b\": null}"), "v=[1] w=null")
+        }
+        then "a tree of another shape matches nothing" {
+            same(bound("{\"a\": \$v}", "{\"b\": 1}"), "none")
+        }
+        then "a name holed twice binds trees that print alike" {
+            facts(
+                {
+                    "alike": bound("[\$x, \$x]", "[1, 1]") == "x=1",
+                    "unalike": bound("[\$x, \$x]", "[1, 2]") == "none",
+                },
+            )
+        }
+    }
+}
+
+syntax Tb {
+    start: call
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule call { shape: shape { word "(" ")" (block "!"? | "?")? } }
+    rule block { shape: shape { "{" word* "}" } }
+}
+
+spec "syntax — a hole naming a rule" {
+    then "stands wherever that rule may start, a branch it begins taken" {
+        let p = Tb.compiled()
+        let t = p.template("f() \$b:block")
+        let found = p.matched(t, p.parsed("f() { x y }")) ?? {}
+        same("${p.shown(t)} / ${(found.get("b") ?? []).length}", "(call f ( ) \$b) / 1")
+    }
+}

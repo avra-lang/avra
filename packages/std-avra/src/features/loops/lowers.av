@@ -1,0 +1,101 @@
+//! LOOPS' LOWERING: a loop runs while its condition holds, and a `for` over what its source gives. A `break` or a
+//! `continue` is one `LoopJump` past every loop and `within` turn inside the one it ends, what the frames it leaves
+//! deferred run first. A loop is named by what its `for` binds, by definition and never by name: a binder that hides
+//! another's names its own loop, and a lambda's body stands in no turn of the loop around it.
+use @std.ir.{Ins, Level, Reg}
+use @std.meta.{source}
+use @std.syntax.{SyntaxLowered}
+use features.loops.voices.{LOOP_LABEL}
+use lowers.{AvraFailure, AvraLowering, CANCEL, RESTORE, WITHIN_END, lowering, not_one, rows}
+use walks.{walked}
+
+/// A `break` or a `continue`: an early end of the turn of the innermost loop, or of the `for` whose binder it names —
+/// `again` starts its next.
+@lowering
+fn jump(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let again = !cx.nodes(args[0]).is_empty()
+    let label = cx.nodes(args[1]).first()
+    let outward? = cx.jumping(if label == null { null } else { cx.read_in(label!) ?? -1 }) else {
+        return cx
+            .refuse(
+                e,
+                LOOP_LABEL
+                    .said({"word": if again { "continue" } else { "break" }, "name": cx.text(args[1])}),
+            )
+    }
+    cx.ins.push(Ins.LoopJump(outward, again))
+    null
+}
+
+export impl AvraLowering {
+    /// What the frames inside the loop a jump ends hold, run before it leaves: the innermost loop, or the one whose turn
+    /// binds the definition `binder`. How many loops stand inside that one, a `within`'s turn each one the jump leaves
+    /// too; none where no loop open here binds it.
+    fn jumping(binder: int?) -> int? {
+        let frames = self.frames.get()
+        let turns = [i for i, f in frames if f.looped && (binder == null || f.binds.contains(binder!))]
+        let at? = turns.last() ?? if binder == null { 0 } else { null } else { return null }
+        self.ran_deferred(at, AvraFailure.Never)
+        frames.drop(at + 1).filter((f) -> f.looped || f.landing != null).length
+    }
+}
+
+/// A loop: its condition asked each turn, its body run while it holds — the condition between `LoopStart` and
+/// `LoopCond`, so it runs again each turn, the body in a scope of its own. Its back edge hears the scheduler's tick, so a
+/// spinning loop lets another task run and hears a cancel. It answers nothing.
+@lowering
+@rows("avra_tick_cold")
+fn loop(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    cx.loop_start()
+    let asked = if cx.nodes(args[0]).is_empty() { null } else { cx.asking(args[0]) }
+    let found = if asked == null {
+        null
+    } else {
+        let f? = cx.ask(asked!.at, asked!.args) else { return null }
+        f
+    }
+    let more? = (if cx.nodes(args[0]).is_empty() {
+        cx.truth(true)
+    } else if found != null {
+        found!.took
+    } else {
+        cx.operand(e, args[0])
+    }) else { return null }
+    cx.ins.push(Ins.LoopCond(more))
+    cx.ins.push(Ins.ScopeEnter(Level.Application))
+    let _ = cx
+        .framed(
+            true,
+            () -> {
+                if found != null { (cx with { scrutinee: found!.scrutinee }).bind_taken(found!.patterns) }
+                cx.nodes(args[1]).fold(null, (_last: Reg?, n) -> cx.lowered(n))
+            },
+        )
+    cx.ins.push(Ins.ScopeExit(null))
+    cx.tick_check(e)
+    cx.loop_end()
+    null
+}
+
+/// A `for`: a counter from where its source starts to where it ends, each turn binding its names — one names the
+/// element, two the place and the element — before the body runs.
+@lowering
+@rows("avra_tick_cold")
+fn walk(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let source? = cx.nodes(args[2]).first() else { return cx.refuse(e, not_one(0)) }
+    let body = cx.nodes(args[3])
+    let names = cx.nodes(args[0]).concat(cx.nodes(args[1]))
+    cx
+        .walked(
+            names,
+            source,
+            (inner) -> {
+                let _ = inner
+                    .framed(
+                        true,
+                        () -> body.fold(null, (_last: Reg?, n) -> inner.lowered(n)),
+                        binds: names,
+                    )
+            },
+        )
+}

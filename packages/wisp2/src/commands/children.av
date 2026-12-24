@@ -1,0 +1,103 @@
+//! HOW MANY CHILDREN THIS DRIVER RUNS AT ONCE: one small pool for every command the driver starts, so a wave of workers
+//! asking for places or files cannot turn into a storm of git, ssh and dumbpipe children on the machine.
+use @std.process.{Command, Outcome, Output, PipeOutcome, Pipeline, ProcessError, Ready, parallel}
+use @std.process.at_once.{processes_at_once}
+use @std.time.{ms, secs, sleep}
+
+/// More children than the base pool holds, asked for by a round that runs long runner pipes.
+once fn room() -> Cell<int> { Cell.new(0) }
+
+/// Raises the pool so `children` live at once all run: a round asks for its workers' whole pipes plus short commands,
+/// so no worker waits on another worker's pipe for a seat.
+export fn room_for(children: int) {
+    if children > room().get() { room().set(children) }
+}
+
+/// The most children one driver runs at once: half the machine's processes, between two and eight, or what a round
+/// asked for as room.
+export fn width() -> int {
+    let half = processes_at_once() / 2
+    let capped = [half, 8].min() ?? 8
+    let base = [capped, 2].max() ?? 2
+    [base, room().get()].max() ?? base
+}
+
+once fn held() -> Cell<int> { Cell.new(0) }
+
+/// Take one seat per child, waiting for a seat to free.
+fn take(seats: int) {
+    let state = held()
+    while state.get() + seats > width() { sleep(ms(5)) }
+    state.set(state.get() + seats)
+}
+
+/// Give back the seats taken for children that ended.
+fn give(seats: int) {
+    let state = held()
+    state.set(state.get() - seats)
+}
+
+/// The most git children one driver runs at once, however much room its runners' pipes were given: each hashes, packs or
+/// speaks to GitHub here, where a pipe only waits.
+export const GITS_AT_ONCE = 6
+
+once fn gits() -> Cell<int> { Cell.new(0) }
+
+/// How many of the `cs` take a seat among the gits, no more than those hold.
+export fn git_seats(cs: List<Command>) -> int { [cs.filter(it.tool.name == "git").length, GITS_AT_ONCE].min() ?? 0 }
+
+/// Take `seats` among the gits, waiting for them to free.
+fn take_gits(seats: int) {
+    if seats == 0 { return }
+    while gits().get() + seats > GITS_AT_ONCE { sleep(ms(5)) }
+    gits().set(gits().get() + seats)
+}
+
+/// `c` run inside the pool: at most `width` children of this driver are live at once, and `GITS_AT_ONCE` gits of those.
+export fn bounded(c: Command) -> Result<Outcome, ProcessError> {
+    let among = git_seats([c])
+    take_gits(among)
+    defer gits().set(gits().get() - among)
+    take(1)
+    defer give(1)
+    if among == 0 { c.outcome() } else { seen_out(c) }
+}
+
+/// How long a git that is asked to end has to let go of what it locked.
+const GIT_LETS_GO = secs(30)
+
+/// The git `c` to its end. Where its task is cancelled it is asked to end by TERM, at which it takes its own locks away: one
+/// killed as it clears a ref leaves the lock of all refs, and no lane's git writes one again.
+fn seen_out(c: Command) -> Result<Outcome, ProcessError> {
+    mut child = (c with { stop_grace: GIT_LETS_GO }).start(Ready.Started, secs(10))?
+    child.wait(c.timeout)
+}
+
+/// `cs` run in parallel inside the pool, no more than `limit` and never more than the pool holds.
+export fn bounded_many(cs: List<Command>, limit: int) -> Result<List<Outcome>, ProcessError> {
+    if cs.is_empty() { return .Ok([]) }
+    let wanted = [limit, cs.length].min() ?? 1
+    let width_here = [wanted, width()].min() ?? 1
+    let among = [git_seats(cs), width_here].min() ?? 0
+    take_gits(among)
+    defer gits().set(gits().get() - among)
+    take(width_here)
+    defer give(width_here)
+    parallel(cs, width_here)
+}
+
+/// `p` run to its end inside the pool, with one seat per stage.
+export fn bounded_pipeline_outcome(p: Pipeline) -> Result<PipeOutcome, ProcessError> {
+    let seats = [p.stages.length, width()].min() ?? 1
+    take(seats)
+    defer give(seats)
+    p.outcome()
+}
+
+/// `p` run and judged inside the pool, with one seat per stage.
+export fn bounded_pipeline_run(p: Pipeline) -> Result<Output, ProcessError> {
+    let seats = [p.stages.length, width()].min() ?? 1
+    take(seats)
+    defer give(seats)
+    p.run()
+}

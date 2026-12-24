@@ -1,0 +1,199 @@
+//! VALUES' CIRCLES: a const's value, an instance's and a module `state`'s start are each worked out once, the first time they
+//! are read, from what stands without them. So none is read while it is worked out itself: not in its own value, nor in that
+//! of one it reads, nor by a fn it calls. A closure a value makes may read it, since that is called after.
+use @std.engine.marks.{by_key, question, whole}
+use @std.ir.{rt_sig_of}
+use declarations.{AvraRefusal}
+use feature.{CLOSES_ROLE}
+use features.consts.lowers.{consts_in}
+use features.consts.read.{AvraValueWords, WORDS_UNTOLD, words_of}
+use features.consts.voices.{AvraMet, value_circled}
+use imports.{ITSELF, refusal_at}
+use items.{AvraDeclared, AvraItemKind, AvraSourceFile, avra_lowering, state_declarations}
+use lowers.{enclosing, played}
+use names.{avra_resolved}
+use package.{AvraDefiner, AvraItemName, AvraPackage, defining}
+use package_laws.{file_law}
+use settle.{AvraPackage as SettlingPackage}
+use walks.{walked, walked_by}
+
+export impl AvraItemKind {
+    /// Whether a declaration of this kind holds a value worked out once, the first time it is read.
+    fn valued() -> bool {
+        match self {
+            .Const or .Instance or .State -> true,
+            .Fn or .Type or .Enum or .Trait or .Impl or .Component or .Collect or .Context or .Grammar or .Use or .Statement -> false,
+        }
+    }
+}
+
+/// Each value a file declares that its own working out comes back to.
+@file_law
+fn values_circled(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
+    [refusal_at(ITSELF, p.item_names(file).index_of(d.item), value_circled(way)) for d in p.values_asked(file) for way in [p.value_circle(d)] if !way.is_empty()]
+}
+
+/// What tells the definition `d` from every other.
+fn told_apart(d: AvraDefiner) -> string { "${d.in_package().shown()} ${d.item.shown()}" }
+
+export impl AvraPackage {
+    /// Whether the file `file` declares a value: one answer a file, so an edit that adds a fn or a type moves no reader.
+    @question
+    fn holds_values(file: AvraSourceFile) -> bool { self.faces(file).any(it.declared.kind.valued()) }
+
+    /// Each value the file `file` of this package declares whose working out may read another, and what its words say it comes
+    /// to: every one but a const of literals alone, which reads nothing and calls nothing. A file that declares none is asked for
+    /// its faces alone, and an edit that leaves which they are moves no reader.
+    @question
+    @by_key
+    @whole("a file's laws go over every value it declares")
+    fn values_of(file: AvraSourceFile) -> Map<AvraItemName, AvraValueWords> {
+        mut out: Map<AvraItemName, AvraValueWords> = {}
+        if !self.holds_values(file) { return out }
+        let texts = self.piece_texts(file, self.pieces(file))
+        for i, n in self.item_names(file) {
+            if !n.declared.kind.valued() { continue }
+            let words = if n.declared.kind == AvraItemKind.Const { words_of(self.meant_item(file, texts[i]).tree) } else { WORDS_UNTOLD }
+            if !words.literal() { out.set(n, words) }
+        }
+        out
+    }
+
+    /// Those of them that may come back to themselves or look up a declaration, as definitions: each but a const whose words
+    /// say it hands literals to fns that come neither to it nor to a declaration. Of a thousand made alike, the one fn they
+    /// call is asked.
+    @question
+    fn values_asked(file: AvraSourceFile) -> List<AvraDefiner> {
+        let written = self.values_of_whole(file)
+        let called = written.values().flat_map(it.calls).distinct()
+        mut met: Map<string, List<AvraDefiner>> = {}
+        for n in called {
+            let values? = self.met_by_call(file, n) else { continue }
+            met.set(n, values)
+        }
+        let stands = (n: string, d: AvraDefiner) -> met.has(n) && !(met.get(n) ?? []).contains(d)
+        [d for n, w in written for d in [AvraDefiner { package: self.name, file: file, item: n }] if w.reads || !w.calls.all((c) -> stands(c, d))]
+    }
+
+    /// The values of this package a call of the fn the file `file` names `n` comes to: none where it comes to a declaration,
+    /// or `n` names no fn of its own.
+    fn met_by_call(file: AvraSourceFile, n: string) -> List<AvraDefiner>? {
+        let fns = self.fns_named(file, n)
+        if fns.is_empty() || fns.any((f) -> AvraPackage { name: f.package }.looks_up(f)) { return null }
+        walked(fns.filter(it.package == self.name), self.met_at_once)
+            .keys()
+            .filter(it.item.declared.kind.valued())
+    }
+
+    /// The fns the file `file` names `n`: none where it names a value too, or a row of the runtime, by whatever name.
+    fn fns_named(file: AvraSourceFile, n: string) -> List<AvraDefiner> {
+        let found = defining(self.symbol_in(file, n), self.name)
+        let written = (d: AvraDeclared) -> d.kind == AvraItemKind.Fn && rt_sig_of(d.name ?? "") == null
+        if rt_sig_of(n) == null && found.all(written(it.item.declared)) { found } else { [] }
+    }
+
+    /// Whether working the value `d` of this package out may come back to it: told of its words before any name of it is read.
+    fn comes_back(d: AvraDefiner) -> bool {
+        let words? = self.values_of_at(d.file, d.item) else { return false }
+        words.reads && self.value_recurs(d)
+    }
+
+    /// Whether what the value `d` of this package names comes back to `d`, by a closure it makes or without one: its type is
+    /// not told of its value then.
+    @question
+    fn value_recurs(d: AvraDefiner) -> bool {
+        self.values_named(d).any((c) -> AvraPackage { name: c.package }.recurs_through(c, d))
+    }
+
+    /// Each name the value `d` of this package reads whose type is told without asking its own: each but a value that comes
+    /// back to it, read as nothing is known of it, since the circle is refused where it stands.
+    fn names_standing(d: AvraDefiner) -> List<string> {
+        let names = self.names_read(d.file, self.definition_texts(d))
+        if !self.comes_back(d) { return names }
+        names
+            .filter(
+                (n) -> !defining(self.symbol_in(d.file, n), self.name)
+                    .any((c) -> AvraPackage { name: c.package }.recurs_through(c, d)),
+            )
+    }
+
+    /// Whether what the value `c` of this package names comes to the value `d`.
+    fn recurs_through(c: AvraDefiner, d: AvraDefiner) -> bool {
+        let named = (at: AvraDefiner) -> AvraPackage { name: at.package }.values_named(at)
+        c.item.declared.kind.valued() && (c == d || walked(named(c), named).has(d))
+    }
+
+    /// What the working out of the value `d` of this package comes back to it by, itself first, by the shortest way; none
+    /// where it does not.
+    @question
+    fn value_circle(d: AvraDefiner) -> List<AvraMet> {
+        if !walked(self.met_at_once(d), self.met_at_once).has(d) { return [] }
+        let ways = walked_by(
+            [[d]],
+            (way) -> told_apart(way.last()!),
+            (way) -> self.met_at_once(way.last()!).map((c) -> way.concat([c])),
+        )
+        let way? = ways.find((w) -> self.met_at_once(w.last()!).contains(d)) else { return [] }
+        way.map((c) -> AvraMet { name: c.item.shown(), called: !c.item.declared.kind.valued() })
+    }
+
+    /// What working the value `d` of this package out, or running the fn `d`, comes to at once: each value it reads and each
+    /// fn it calls, but for those inside a closure it makes, which runs when it is called. Of this package alone: none it
+    /// stands on reads it back.
+    @question
+    fn met_at_once(d: AvraDefiner) -> List<AvraDefiner> {
+        let called = self.called_written(d)
+        if called != null { return self.values_named(d).concat(called!).filter(it.package == self.name).distinct() }
+        let sites = self
+            .resolution(d.file, self.definition_texts(d), null)
+            .sites
+            .filter(it.closures.is_empty())
+        self
+            .values_among(d, true)
+            .concat(
+                [c for s in sites for f in s.resolved.reaches()?.bodies() ?? [] for c in defining(f, self.name)],
+            )
+            .filter(it.package == self.name)
+            .distinct()
+    }
+
+    /// Each fn the code of the const or fn `d` of this package calls, where its words alone say it, so no call of it is
+    /// decided: none for any other definition, and for one that calls a value or a row of the runtime by its name.
+    fn called_written(d: AvraDefiner) -> List<AvraDefiner>? { self.called_by(d, self.words_written(d)) }
+
+    /// Each definition the const or fn `d` of this package names, where its words alone say what it calls: those it calls,
+    /// where it reads no other name.
+    fn defs_named(d: AvraDefiner) -> List<AvraDefiner>? {
+        let words = self.words_written(d)
+        let called? = self.called_by(d, words) else { return null }
+        if words.any(it.reads) { self.words_name(d) } else { called }
+    }
+
+    /// The words of each item of the const or fn `d` of this package: none of a const of literals alone, which says nothing.
+    fn words_written(d: AvraDefiner) -> List<AvraValueWords> {
+        match d.item.declared.kind {
+            .Const -> [w! for w in [self.values_of_at(d.file, d.item)] if w != null],
+            .Fn -> self.definition_texts(d).map((x) -> words_of(self.meant_item(d.file, x).tree)),
+            rest -> [WORDS_UNTOLD],
+        }
+    }
+
+    /// Each fn of this package the definition `d`, whose words are `words`, calls: none where they do not say.
+    fn called_by(d: AvraDefiner, words: List<AvraValueWords>) -> List<AvraDefiner>? {
+        if !words.all(it.told) { return null }
+        let fns = words.flat_map(it.calls).map((n) -> self.fns_named(d.file, n))
+        if fns.any(it.is_empty()) { null } else { fns.flatten() }
+    }
+
+    /// The values the text of the definition `d` of this package names. Told from its words, so no type is asked.
+    @question
+    fn values_named(d: AvraDefiner) -> List<AvraDefiner> { self.values_among(d, false) }
+
+    /// The same, but for those named inside a closure it makes where `at_once`.
+    fn values_among(d: AvraDefiner, at_once: bool) -> List<AvraDefiner> {
+        let l = avra_lowering()
+        [c for x in self.definition_texts(d) for t in [self.meant_item(d.file, x).tree] for own in [consts_in(t).keys().concat(state_declarations(t).values())] for r in avra_resolved(t) if (r.signed() || own.contains(r.definition)) &&
+            !(at_once && enclosing(t, r.reference.at).any((n) -> played(t, l, n, CLOSES_ROLE))) for c in defining(self.symbol_in(d.file, r.reference.name), self.name) if c.item.declared.kind.valued()]
+            .distinct()
+    }
+}

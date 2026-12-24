@@ -1,0 +1,48 @@
+# A RUNNER HELD WARM, for `wisp2 remote`: a ref warm/<name> starts one. It opens sshd (one key, no passwords)
+# behind a peer-to-peer pipe whose address only the holder of the pack's key can work out. What it starts with (compilers,
+# libraries, kept answers) is encrypted at rest, since this repository is public. It ends itself after IDLE seconds with
+# no command, and at its job's bound.
+name: warm
+on:
+  push:
+    branches: ["warm/**"]
+  # a pack check, started by a saving runner, whose token can dispatch a run but not start one by a push
+  workflow_dispatch:
+    inputs:
+      name: { description: "warm/validate-<pack>-<parts>", required: true }
+permissions:
+  contents: write
+  actions: write
+jobs:
+  warm:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      NAME: ${{ inputs.name || github.ref_name }}
+    steps:
+      - name: hold
+        env:
+          WARM_PACK_KEY: ${{ secrets.WARM_PACK_KEY }}
+          WARM_HOST_KEY: ${{ secrets.WARM_HOST_KEY }}
+          PUB: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFlfWHxQbGRcmBNyUNPR9/Q8Eq3PbUlkqWzVRZw9CsWv avra-warm"
+          SHA: ${{ github.sha }}
+          IDLE: "1800"
+        run: |
+          mkdir -p ~/warm && curl -fsSLZ "https://raw.githubusercontent.com/$REPO/$SHA/{boot.sh,there.sh,disk.sh,PACK}" -o ~/warm/#1
+          exec bash ~/warm/boot.sh
+      - name: its ref let go of
+        if: always() && !cancelled() && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
+        # a cancelled job leaves the ref to the caller that cancelled it (forgotten deletes it after cancelling the run);
+        # a failed job lets go only the ref still pointing at this run's commit, by git's protocol, no API call
+        run: |
+          [ -f ~/warm/let-go ] || {
+            mkdir -p ~/warm/q.git; [ -d ~/warm/q.git/objects ] || git init -q --bare ~/warm/q.git
+            GIT_TERMINAL_PROMPT=0 git --git-dir=$HOME/warm/q.git -c credential.helper= \
+              -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' \
+              push -q --force-with-lease="refs/heads/$NAME:$SHA" "https://github.com/$REPO" ":refs/heads/$NAME" >/dev/null 2>&1 || true
+          }

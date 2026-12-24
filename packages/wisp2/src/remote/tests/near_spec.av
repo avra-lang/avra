@@ -1,0 +1,78 @@
+// The compiler a run made of its tree is put for the row after it: only one the row's own line builds in time, under the row's key.
+use @std.io.{env, make_dirs, text_at, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.time.{now_ns}
+use remote.near.{near_build, near_kept, near_sources}
+use remote.round.{IN_PLACE, SpecJudge, compiler_key_at, compiler_key_folded}
+
+/// What builds `new`, and what never comes to an end.
+const BUILDS = "echo new > packages/avra3/build/avra3; chmod +x packages/avra3/build/avra3"
+const STUCK = "exec sleep 1000"
+
+/// A tree of its own called for `name`, its list as a runner has it, its `avra3` one that does what `builds` says, and `run's` what a
+/// run left built there.
+fn near_tree(name: string, builds: string = BUILDS) -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/near-${name}-${now_ns()}")
+    let _ = make_dirs("${at}/packages/avra3/src")
+    let _ = make_dirs("${at}/packages/avra3/build")
+    let _ = make_dirs("${at}/tools")
+    let _ = make_dirs("${at}/.warm-bin")
+    let _ = write_text("${at}/packages/avra3/src/main.av", "fn main() -> int { 1 }\n")
+    let _ = write_text("${at}/Makefile", "all:\n")
+    let _ = write_text("${at}/.gitignore", ".warm-bin/\nbuild/\nstore/\n.warm-list\n")
+    let _ = write_text("${at}/.warm-bin/avra3", "#!/bin/sh\n${builds}\n")
+    let _ = write_text("${at}/packages/avra3/build/avra3", "run's\n")
+    let _ = said_in(
+        at,
+        "chmod +x .warm-bin/avra3; cp ../../../../tools/compiler-sources.sh tools/; git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -q -m init; for f in $(git ls-files); do echo \"$(git hash-object --no-filters -- $f) $f\"; done | LC_ALL=C sort > .warm-list",
+    )
+    at
+}
+
+/// What `line` says in the tree at `at`, over a store there, then the status it ended by.
+fn said_in(at: string, line: string) -> string {
+    let shell = "cd '${at}' && export AVRA_MACHINE_STORE_DIR='${at}/store' PATH='${at}/build':'${at}/.warm-bin':\"$PATH\"; ( ${line} ) 2>/dev/null; echo \"= $?\""
+    match cmd(tool_at("sh", "/bin/sh"), ["-c", shell]).outcome() {
+        .Ok(o) -> o.out.stdout.trim(),
+        .Err(_) -> "not run",
+    }
+}
+
+/// What stands at `path` in the tree at `at`.
+fn holds(at: string, path: string) -> string { (text_at("${at}/${path}") ?? "nothing").trim() }
+
+spec "wisp2/remote, the compiler a run made of its tree" {
+    given "a run that built one" {
+        let at = near_tree("quick")
+        let told = said_in(at, near_sources(5)).split("\n")
+        let folded = compiler_key_folded(told.take(told.length - 1), SpecJudge.Avra3, IN_PLACE)
+        let row = compiler_key_at(at, SpecJudge.Avra3, IN_PLACE) catch why -> "no: ${why}"
+        then "has the key a row over the same files asks for" { folded == row && !row.starts_with("no:") }
+        let built = said_in(at, near_build("t", 20))
+        let kept = said_in(at, near_kept("k1"))
+        then "is built again by the row's line, and that one is kept" { "${built} ${kept} ${holds(at, "store/wisp2-build/k1/avra3")}" == "= 0 = 0 new" }
+        then "leaves what the run built where it stood, and nothing beside it" { "${holds(at, "packages/avra3/build/avra3")} ${said_in(at, "ls packages/avra3/build")}" == "run's avra3\n= 0" }
+    }
+    given "a run whose answers do not make the row's in time" {
+        let at = near_tree("slow", STUCK)
+        let built = said_in(at, near_build("t", 1))
+        then "has the build stopped, and what it left stands as it was" { "${built} ${holds(at, "packages/avra3/build/avra3")} ${said_in(at, "ls packages/avra3/build")}" == "= 124 run's avra3\n= 0" }
+    }
+    given "a run that left another compiler on the path" {
+        let at = near_tree("other")
+        let _ = said_in(
+            at,
+            "mkdir -p build && echo '#!/bin/sh' > build/avra3 && chmod +x build/avra3",
+        )
+        let built = said_in(at, near_build("t", 20))
+        then "has none built by that one, and what it left stands as it was" { "${built} ${holds(at, "packages/avra3/build/avra3")}" == "= 3 run's" }
+    }
+    given "a run that built none" {
+        let at = near_tree("none")
+        let _ = said_in(at, "touch -d '2 hours ago' packages/avra3/build/avra3")
+        let old = said_in(at, near_sources(5))
+        let _ = said_in(at, "find packages/avra3/build -name avra3 -delete")
+        then "says no source, by an older compiler or by none" { "${old} ${said_in(at, near_sources(5))}" == "= 0 = 0" }
+    }
+}

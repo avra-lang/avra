@@ -1,0 +1,87 @@
+// A collected enum: the records a mark names, gathered in the order of their names, as the variants of one type —
+// each carrying its record's fields, built, matched and laid out as any enum's.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use tests.package_support.{P, listed_from}
+use tests.prelude_support.{prelude_built}
+
+/// Two records marked `@node`, written out of name order, and the enum gathering them.
+const NODES: string = "type Named = { name: string }\n\nfn node(_n: Named) {}\n\n@node\ntype Pair = { left: int, right: int }\n\n@node\ntype Leaf = { n: int, label: string }\n\ncollect enum Node = @node in self by it.name\n\nfn sum(x: Node) -> int {\n    match x {\n        .Leaf(n, _label) -> n,\n        .Pair(l, r) -> l + r,\n    }\n}\n"
+
+/// What the program `NODES` then `main` refuses: each voice, `/` between.
+fn refused(main: string) -> string { prelude_built(NODES + main).refused.map(it.voice.said).join(" / ") }
+
+spec "collected — a gathered enum" {
+    then "each variant is built from its record's fields and matched over them" {
+        same(refused("let v = sum(.Leaf(1, \"a\")) + sum(Node.Pair(2, 3))\n"), "")
+    }
+    then "a match that leaves a gathered variant out is refused, naming it" {
+        same(
+            "${refused("fn only(x: Node) -> int {\n    match x {\n        .Leaf(n, _label) -> n,\n    }\n}\n\nlet v = only(.Leaf(1, \"a\"))\n").contains("Pair")}",
+            "true",
+        )
+    }
+    then "a variant is built only from its record's fields" {
+        same("${refused("let v = sum(.Leaf(1))\n").is_empty()}", "false")
+    }
+}
+
+/// A record gathered `@node` from a directory of its own, beside a fn whose body is `body`.
+fn leaf_file(body: string) -> string { "use mark.{node}\n\n@node\nexport type Leaf = { n: int }\n\nfn helper() -> int { ${body} }\n" }
+
+/// A package whose enum gathers `@node` across its directories: the mark, the record beside `helper`, and the enum
+/// read by its entry.
+fn gathered_package() -> List<string> {
+    [
+        "src/mark.av",
+        "export type Named = { name: string }\n\nexport fn node(_n: Named) {}\n",
+        "src/nodes/leaf.av",
+        leaf_file("1"),
+        "src/main.av",
+        "use mark.{node}\n\ncollect enum Node = @node in package by it.name\n\nfn n_of(x: Node) -> int {\n    match x {\n        .Leaf(n) -> n,\n    }\n}\n\nlet v = n_of(.Leaf(1))\n",
+    ]
+}
+
+/// How often the entry's directory's types are worked out again once `helper`'s body is edited, then what the program
+/// refuses.
+fn reworked_after_body_edit() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let entry = listed_from(gathered_package()).last()!
+    let first = P.program(entry).refused.map(it.voice.said).join(" / ")
+    let worked = () -> ctx.engine
+        .worked()
+        .filter((w) -> w.ends_with("AvraPackage.types_standing"))
+        .length
+    let was = worked()
+    ctx.engine.buffered(EnginePlace.Package(P.name).at("src/nodes/leaf.av"), leaf_file("2"))
+    let edited = P.program(entry).refused.map(it.voice.said).join(" / ")
+    "[${first}] ${worked() - was} [${edited}]"
+}
+
+spec "collected — an edit beside a member" {
+    then "a member gathered across directories builds, and an edit leaving its name, mark and fields alone works out no type again" {
+        same(reworked_after_body_edit(), "[] 0 []")
+    }
+}
+
+/// A library gathering `@node` records into an exported enum, one record in a file of its own.
+const LIBRARY: string = "export type Named = { name: string }\n\nexport fn node(_n: Named) {}\n\nexport collect enum Node = @node in package by it.name\n"
+
+spec "collected — read from another package" {
+    then "a program importing a library's collected enum builds and matches its variants" {
+        same(
+            prelude_built(
+                "use @q.lib.{Node}\n\nfn n_of(x: Node) -> int {\n    match x {\n        .Leaf(n) -> n,\n    }\n}\n\nlet v = n_of(.Leaf(1))\n",
+                {"@q.lib": LIBRARY},
+                more: {"@q.lib": {"src/leaf.av": "@node\nexport type Leaf = { n: int }\n"}},
+            )
+                .refused
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+}

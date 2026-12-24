@@ -1,0 +1,485 @@
+//! WHAT A VALUE IS TO THE MACHINE: the register class it rides and, for a pointer, the box behind it — all the
+//! backend, the evaluator and the memory pass read of a register, shared by every front end that lowers to them.
+use @std.program.saved_derive.{Saved}
+use @std.engine.encoding.{Encoded}
+
+use @std.derive.{Words}
+use @std.meta.{derive, registry}
+use @std.relation.{codec, Storable}
+use @std.relation.stable.{indexed_scope}
+
+/// The keys a map files, and so the runtime rows it is read and written by: each key's word names its rows' twins.
+@derive(Words)
+export enum MapKeys {
+    @word("") Text
+    @word(w) Words
+    /// A record, an enum or a list whose parts make keys, hashed and compared by its type's descriptor.
+    @word(g) Composite
+    /// A value held in registers — a record of several words, a value enum, a nullable — laid inline
+    /// as its cells, hashed and compared cell by cell.
+    @word(c) Cells
+    /// A value of whole words alone, held in registers, laid inline as its words and handed to a probe where it
+    /// stands, hashed and compared word by word.
+    @word(p) Plain
+}
+
+impl MapKeys {
+    /// The runtime row a map keyed so calls where a map of text calls `row`: its twin, named by this key's word after
+    /// `avra_map_`, where `row` reads a key or makes a map (`keyed`); `row` itself for text, or where it reads none.
+    fn row(row: string) -> string {
+        if self.word() == "" || rt_sig_of(row)?.keyed != true { return row }
+        "${MAP_ROW}${self.word()}_${row.substring(MAP_ROW.length, row.length)}"
+    }
+
+    /// Whether a map keyed so is laid out as the binary's data: a static map's keys are text, which
+    /// the runtime hashes on first lookup.
+    fn laid_out() -> bool {
+        match self { .Text -> true, .Words or .Composite or .Cells or .Plain -> false }
+    }
+}
+
+/// The head every map row's name begins with, a keyed twin's word following it.
+const MAP_ROW: string = "avra_map_"
+
+/// What a box holds, behind a pointer the runtime counts.
+@codec
+@Encoded
+@derive(Saved)
+export enum BoxKind {
+    Text
+    Bytes
+    List
+    Map
+    /// A record that isn't flat: one with a field that isn't a scalar, or with type parameters.
+    Record
+    /// An enum a variant of which carries more than one word.
+    Enum
+    /// A fn value: its code and what it captured.
+    Closure
+    Cell
+    Task
+    /// A `dyn` value: the value beside its methods.
+    Dyn
+    /// A union's value.
+    Union
+    Range
+    /// One slot holding a flat record: what a flat record's nullable points at.
+    Slot
+    /// A resource the OS holds: closed by its last release, never copied.
+    Handle
+}
+
+/// An enum's spare tag: the one no variant has, which its nullable spends on absence.
+export const ABSENT_TAG: int = -1
+
+/// What a value is to the machine.
+@registry
+@codec
+@Encoded
+@derive(Saved)
+export enum Layout {
+    /// No value: `void`, whose register is a word nobody reads.
+    Void
+    /// An integer word: an `int`, or an enum whose variants carry nothing, as its tag.
+    Word
+    /// A `bool`.
+    Truth
+    /// A `float`: an IEEE-754 double.
+    Real
+    /// A pointer to a box the runtime counts.
+    Boxed(box: BoxKind)
+    /// A pointer the runtime doesn't count: a foreign `ptr`, and `null` alone.
+    Bare
+    /// A flat record of several fields, carried in registers as its fields.
+    Fields(fields: List<Layout>)
+    /// An enum each variant of which carries at most one word: its tag and that word in registers.
+    /// Bit `t` of `counted` is set when variant `t`'s word is a pointer the runtime counts.
+    Tagged(counted: int)
+    /// A nullable that rides no pointer and has no spare tag: whether it's present, then the value.
+    Maybe(value: Layout)
+}
+
+impl BoxKind {
+    /// How a map keyed by a value in this box files it: text as its text, and null for a box no map
+    /// files.
+    fn map_keys() -> MapKeys? {
+        match self {
+            .Text -> MapKeys.Text,
+            .Bytes or .List or .Record or .Enum or .Slot -> MapKeys.Composite,
+            .Map or .Closure or .Cell or .Task or .Handle or .Dyn or .Union or .Range -> null,
+        }
+    }
+}
+
+/// How a value crosses into a runtime row's one value seat.
+export enum Crossing {
+    /// As itself, one word.
+    Whole
+    /// As its presence beside what it holds — the row's `_maybe` twin.
+    Flagged
+    /// Not at all: it is more than one word, or none.
+    Refused
+}
+
+impl Layout {
+    /// Whether a value of this layout is one cell where it is stored, as itself.
+    fn lone() -> bool {
+        match self {
+            .Word or .Truth or .Real or .Boxed(_) or .Bare -> true,
+            .Void or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// Whether a value of this layout is stored as one cell, whole: a lone value, a nullable over one — its absence
+    /// the cell's mark — and the one empty cell nothing is.
+    fn one_cell() -> bool {
+        match self {
+            .Maybe(value) -> value.lone(),
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare -> true,
+            .Fields(_) or .Tagged(_) -> false,
+        }
+    }
+
+    /// This layout as the cells holding a value of it read it: a nullable stored as one cell is what it holds, its absence
+    /// the cell's mark.
+    fn at_rest() -> Layout {
+        match self {
+            .Maybe(value) -> if value.lone() { value } else { self },
+            .Fields(fields) -> Layout.Fields(fields.map(it.at_rest())),
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Tagged(_) -> self,
+        }
+    }
+
+    /// How many cells a value of this layout fills where it is stored — a list's element, a record's field, a
+    /// payload: its stride. One where it is one cell; else its parts' cells, each in turn.
+    fn cells() -> int { if self.one_cell() { 1 } else { self.parts().map(it.cells()).sum() } }
+
+    /// How a value of this layout crosses into a runtime row's one value seat.
+    fn crossing() -> Crossing {
+        match self {
+            .Word or .Truth or .Real or .Boxed(_) or .Bare -> Crossing.Whole,
+            .Maybe(_) -> Crossing.Flagged,
+            .Void or .Fields(_) or .Tagged(_) -> Crossing.Refused,
+        }
+    }
+
+    /// How a map keyed by a value of this layout files it: a word as itself, text as its text, and
+    /// null for a layout no map files.
+    fn map_keys() -> MapKeys? {
+        match self {
+            .Word or .Truth -> MapKeys.Words,
+            .Boxed(b) -> b.map_keys(),
+            .Fields(_) or .Tagged(_) or .Maybe(_) -> MapKeys.Composite,
+            .Void or .Real or .Bare -> null,
+        }
+    }
+
+    /// Whether a machine operation reads a value of this layout as it stands: a word, a truth or a real.
+    fn scalar() -> bool {
+        match self {
+            .Word or .Truth or .Real -> true,
+            .Void or .Bare or .Boxed(_) or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// The layout as the IR's text writes it.
+    fn spelled() -> string {
+        match self {
+            .Void -> "void",
+            .Word -> "word",
+            .Truth -> "truth",
+            .Real -> "real",
+            .Boxed(box) -> "box ${box_word(box)}",
+            .Bare -> "bare",
+            .Fields(fields) -> "fields(${[f.spelled() for f in fields].join(", ")})",
+            .Tagged(counted) -> "tagged ${counted}",
+            .Maybe(value) -> "maybe ${value.spelled()}",
+        }
+    }
+
+    /// Whether the value is a pointer, so its nullable is the pointer itself, null when absent.
+    fn pointer() -> bool {
+        match self {
+            .Boxed(_) or .Bare -> true,
+            .Void or .Word or .Truth or .Real or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// Whether the value is a pointer to a box the runtime counts.
+    fn boxed() -> bool {
+        match self {
+            .Boxed(_) -> true,
+            .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// Whether a value of this layout is whole machine words alone — a word, or a value record of them — so its
+    /// cells read alike exactly where their words do.
+    fn words_only() -> bool {
+        match self {
+            .Word -> true,
+            .Fields(fields) -> fields.all(it.words_only()),
+            .Void or .Truth or .Real or .Boxed(_) or .Bare or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// Whether the runtime counts a reference the value holds: a box, a value record holding one, a
+    /// value enum a variant of which carries one, a nullable of any of these.
+    fn counted() -> bool {
+        match self {
+            .Boxed(_) -> true,
+            .Fields(fields) -> fields.any(it.counted()),
+            .Tagged(counted) -> counted != 0,
+            .Maybe(value) -> value.counted(),
+            .Void or .Word or .Truth or .Real or .Bare -> false,
+        }
+    }
+
+    /// Whether the value holds a `Cell` in its own registers: one, a nullable one, or a value record
+    /// with one among its fields.
+    fn carries_cell() -> bool {
+        match self {
+            .Boxed(box) -> match box {
+                .Cell -> true,
+                .Text or .Bytes or .List or .Map or .Record or .Enum or .Closure or .Task or .Handle or .Dyn or .Union or .Range or .Slot -> false,
+            },
+            .Fields(fields) -> fields.any(it.carries_cell()),
+            .Maybe(value) -> value.carries_cell(),
+            .Void or .Word or .Truth or .Real or .Bare or .Tagged(_) -> false,
+        }
+    }
+
+    /// Whether the value rides several registers as one aggregate: a value record, a value enum, a
+    /// nullable pair.
+    fn aggregate() -> bool {
+        match self {
+            .Fields(_) or .Tagged(_) or .Maybe(_) -> true,
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare -> false,
+        }
+    }
+
+    /// Whether two layouts are one: a layout is what its spelling says.
+    fn same(other: Layout) -> bool { self.spelled() == other.spelled() }
+
+    /// Whether a value of this layout and a part of it laid out as `part` are one value: it rides no
+    /// aggregate, or the part is laid out as it is — a record of one field IS its field, so packing or
+    /// reading that field moves nothing.
+    fn one_with(part: Layout) -> bool { !self.aggregate() || self.same(part) }
+
+    /// Whether the value is a pointer to text.
+    fn text() -> bool {
+        match self {
+            .Boxed(box) -> match box {
+                .Text -> true,
+                .Bytes or .List or .Map or .Record or .Enum or .Closure or .Cell or .Task or .Handle or .Dyn or .Union or .Range or .Slot -> false,
+            },
+            .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// A value enum's counted variants, bit `t` for tag `t`; absent for any other value.
+    fn tag_mask() -> int? {
+        match self {
+            .Tagged(counted) -> counted,
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Maybe(_) -> null,
+        }
+    }
+
+    /// Whether the value is a double.
+    fn real() -> bool {
+        match self {
+            .Real -> true,
+            .Void or .Word or .Truth or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// Whether the value is nothing: a `void`'s.
+    fn empty() -> bool {
+        match self {
+            .Void -> true,
+            .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// Whether the value is one word: what a runtime row's seat and a box's slot take as it is.
+    fn one_word() -> bool {
+        match self {
+            .Word or .Truth or .Real or .Boxed(_) or .Bare -> true,
+            .Void or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// Whether the value is a one-slot box holding a flat record: what that record's nullable is.
+    fn slot_box() -> bool {
+        match self {
+            .Boxed(box) -> match box {
+                .Slot -> true,
+                .Text or .Bytes or .List or .Map or .Record or .Enum or .Closure or .Cell or .Task or .Handle or .Dyn or .Union or .Range -> false,
+            },
+            .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        }
+    }
+
+    /// The layouts of the parts a packed value is made of: a value record's fields, a value enum's tag and word, a
+    /// nullable pair's flag and value; none for a value that is one part.
+    fn parts() -> List<Layout> {
+        match self {
+            .Fields(fields) -> fields,
+            .Tagged(_) -> [Layout.Word, Layout.Word],
+            .Maybe(inner) -> [Layout.Truth, inner],
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare -> [],
+        }
+    }
+
+    /// The slots the value takes in a box that holds it: a value record's fields, a value enum's tag
+    /// and word, else one.
+    fn slots() -> int {
+        match self {
+            .Fields(fields) -> fields.length,
+            .Tagged(_) -> 2,
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Maybe(_) -> 1,
+        }
+    }
+
+    /// Whether a box holding the value lays it out across its own slots: a value record or a value enum.
+    fn inline() -> bool {
+        match self {
+            .Fields(_) or .Tagged(_) -> true,
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Maybe(_) -> false,
+        }
+    }
+
+    /// Whether the value has a tag no variant spends, so its nullable is the same registers.
+    fn spare_tag() -> bool {
+        match self {
+            .Tagged(_) -> true,
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Maybe(_) -> false,
+        }
+    }
+}
+
+/// A box's word.
+fn box_word(b: BoxKind) -> string {
+    match b {
+        .Text -> "text",
+        .Bytes -> "bytes",
+        .List -> "list",
+        .Map -> "map",
+        .Record -> "record",
+        .Enum -> "enum",
+        .Closure -> "closure",
+        .Cell -> "cell",
+        .Task -> "task",
+        .Handle -> "handle",
+        .Dyn -> "dyn",
+        .Union -> "union",
+        .Range -> "range",
+        .Slot -> "slot",
+    }
+}
+
+impl Layout {
+    /// What it is to the machine, as short text: two layouts are laid out alike exactly where their keys are one text.
+    fn key() -> string {
+        match self {
+            .Void -> "v",
+            .Word -> "w",
+            .Truth -> "t",
+            .Real -> "r",
+            .Boxed(b) -> "b${b.key()}",
+            .Bare -> "_",
+            .Fields(fields) -> "f(${fields.map(it.key()).join(",")})",
+            .Tagged(counted) -> "g${counted}",
+            .Maybe(value) -> "m(${value.key()})",
+        }
+    }
+}
+
+impl BoxKind {
+    /// Which box it is, as a word of its own.
+    fn key() -> string {
+        match self {
+            .Text -> "text",
+            .Bytes -> "bytes",
+            .List -> "list",
+            .Map -> "map",
+            .Record -> "record",
+            .Enum -> "enum",
+            .Closure -> "closure",
+            .Cell -> "cell",
+            .Task -> "task",
+            .Dyn -> "dyn",
+            .Union -> "union",
+            .Range -> "range",
+            .Slot -> "slot",
+            .Handle -> "handle",
+        }
+    }
+}
+
+/// A value's stable word: the fold of its codec octets — one hash for every value the IR holds, the same in every
+/// process.
+export fn stable_word<T: Storable>(v: T) -> int {
+    let b = v.encoded_in(indexed_scope())
+    (0..b.length).fold(b.length, (h, i) -> mixed(h, b.at(i)))
+}
+
+/// `h` with `v` folded in, under a prime so the fold never overflows.
+fn mixed(h: int, v: int) -> int { (h * 131 + v + 7) % 1000000007 }
+
+/// `x` as a list: itself alone, or nothing where it is absent.
+export fn listed<T>(x: T?) -> List<T> { if x == null { [] } else { [x!] } }
+/// A machine operation over two operands of one layout — what `Ins.Bin` computes. APPEND-ONLY: a renumbering
+/// rewrites every stable word.
+@codec
+@Encoded
+@derive(Saved)
+export enum Operation { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge, And, Or, BitAnd, BitOr, BitXor, Shl, Shr }
+
+impl Operation {
+    /// The operation's symbol, as source and the IR's text spell it.
+    fn symbol() -> string {
+        match self {
+            .Add -> "+",
+            .Sub -> "-",
+            .Mul -> "*",
+            .Div -> "/",
+            .Mod -> "%",
+            .Eq -> "==",
+            .Ne -> "!=",
+            .Lt -> "<",
+            .Le -> "<=",
+            .Gt -> ">",
+            .Ge -> ">=",
+            .And -> "&&",
+            .Or -> "||",
+            .BitAnd -> "&",
+            .BitOr -> "|",
+            .BitXor -> "^",
+            .Shl -> "<<",
+            .Shr -> ">>",
+        }
+    }
+}
+
+/// Every operation, in declaration order: the roster a symbol is read back against.
+export const OPERATIONS: List<Operation> = [
+    Operation.Add,
+    Operation.Sub,
+    Operation.Mul,
+    Operation.Div,
+    Operation.Mod,
+    Operation.Eq,
+    Operation.Ne,
+    Operation.Lt,
+    Operation.Le,
+    Operation.Gt,
+    Operation.Ge,
+    Operation.And,
+    Operation.Or,
+    Operation.BitAnd,
+    Operation.BitOr,
+    Operation.BitXor,
+    Operation.Shl,
+    Operation.Shr,
+]

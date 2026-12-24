@@ -1,0 +1,127 @@
+// Which of the names that stand is said first to one who wrote another, and how a type is written to one who reads it.
+use @std.syntax.{UNION, head_named, made_type, param_type, text_type, written_type}
+use @std.test.{Same, all_of, same}
+use avra.{parse_avra_rule_id_ty, parsed}
+use items.{DEFAULTED, STATE_HEAD, avra_head, avra_shown, avra_spelled}
+use layouts.{MARKS}
+use spelling.{avra_said, nearest_first}
+
+/// What the type written `text` is read as, in the notation a type is kept in.
+fn read_back(text: string) -> string {
+    let tree = parsed("type T = { x: ${text} }")
+    let at? = [n for n in 0..tree.count() if tree.rule_of(n) == parse_avra_rule_id_ty].last() else { return "nothing" }
+    written_type(avra_spelled(tree, at), MARKS).spelled()
+}
+
+/// The type kept as `text`, shown as a voice shows it.
+fn shown(text: string) -> string { avra_shown(text_type(text, MARKS)) }
+
+/// Whether the type kept as `text` is shown as `written`, and `written` is read as that type.
+fn both(text: string, written: string) -> Same { same("${shown(text)} / ${read_back(written)}", "${written} / ${text}") }
+
+spec "spelling — the nearest name first" {
+    then "a letter left out, put in or changed is one slip, two changed places two" {
+        all_of(
+            [
+                same(nearest_first("lengt", ["take", "length"]).join(" "), "length take"),
+                same(nearest_first("lengthh", ["take", "length"]).join(" "), "length take"),
+                same(nearest_first("lemgth", ["take", "length"]).join(" "), "length take"),
+                same(nearest_first("fitler", ["take", "filter"]).join(" "), "filter take"),
+            ],
+        )
+    }
+    then "fewer slips before more, and names as near in the order they stand" {
+        same(
+            nearest_first("mapped", ["taken", "mopper", "mapper", "napped"]).join(" "),
+            "mapper napped mopper taken",
+        )
+    }
+    then "a name of one letter is near none, and one far from all moves none" {
+        all_of(
+            [
+                same(nearest_first("z", ["a", "b"]).join(" "), "a b"),
+                same(nearest_first("group_by", ["map", "filter"]).join(" "), "map filter"),
+                same(nearest_first("", ["map", "a"]).join(" "), "map a"),
+            ],
+        )
+    }
+}
+
+spec "spelling — a type as a program writes it" {
+    then "a named type, its arguments and `?`" {
+        all_of(
+            [
+                both("int", "int"),
+                both("int?", "int?"),
+                both("Map<string, List<int?>>", "Map<string, List<int?>>"),
+            ],
+        )
+    }
+    then "a fn, with an answer and with none" {
+        all_of(
+            [
+                both("fn<int, bool>", "fn(int) -> bool"),
+                both("fn<int, string, void>", "fn(int, string)"),
+                both("fn<int>", "fn() -> int"),
+                both("fn<void>", "fn()"),
+                both("fn<int, int?>", "fn(int) -> int?"),
+            ],
+        )
+    }
+    then "a seat of a fn is a type like any, a mark before the one it writes" {
+        both(
+            "fn<mut<List<int>>, fn<int, bool>, string>",
+            "fn(mut List<int>, fn(int) -> bool) -> string",
+        )
+    }
+    then "a type held by its trait, and one that may be absent" {
+        all_of(
+            [
+                both("dyn<View>", "dyn View"),
+                both("dyn<Box<int>>", "dyn Box<int>"),
+                both("dyn<View>?", "dyn View?"),
+            ],
+        )
+    }
+    then "a list of fns" { both("List<fn<int, bool>>", "List<fn(int) -> bool>") }
+    then "a union, alone and as an argument" {
+        let union = made_type(UNION, [text_type("A", []), text_type("B", [])])
+        all_of(
+            [
+                same(avra_shown(union), "A or B"),
+                same(
+                    avra_shown(made_type(head_named("Result"), [text_type("int", []), union])),
+                    "Result<int, A or B>",
+                ),
+                same(read_back("A or B"), union.spelled()),
+            ],
+        )
+    }
+    then "a type of another package by its name, or where two are apart by the path a `use` names it with" {
+        let held = made_type(
+            head_named("List"),
+            [made_type(avra_head("Kind", "@std.meta", "kinds"))],
+        )
+        same(
+            "${avra_shown(held)} / ${avra_said(held, true)}",
+            "List<Kind> / List<@std.meta.kinds.Kind>",
+        )
+    }
+    then "a type parameter by its name, and one no name is known for by its place" {
+        same(
+            "${shown("fn<T, T>")} / ${avra_shown(made_type(head_named("List"), [param_type(0)]))}",
+            "fn(T) -> T / List<'a>",
+        )
+    }
+    then "what no program writes is read through: a `state` field's box, a seat that may be left off" {
+        let state = made_type(STATE_HEAD, [text_type("int", [])])
+        let left = made_type(DEFAULTED, [text_type("int", [])])
+        same(
+            "${avra_shown(state)} / ${avra_shown(made_type(head_named("fn"), [left, text_type("bool", [])]))}",
+            "int / fn(int) -> bool",
+        )
+    }
+    then "a fn that may be absent, which the grammar has no form for, in brackets" {
+        same("${shown("fn<int, bool>?")} / ${shown("mut<int>")}", "(fn(int) -> bool)? / mut int")
+    }
+}

@@ -1,0 +1,240 @@
+//! `avra3 test [dir] [word]` — a package's tests, each made as any image is and run in a process of its own from the
+//! package's root: a file of specs by the count its run prints, a program by the proof beside it. One engine runs
+//! programs until P4: the native run is the truth (MEANING, lane TEST).
+use @std.avra.features.annotations.generated.{generating, refusal_told}
+use @std.avra.package.{AvraPackage}
+use @std.avra.tested.{AvraHeldTest}
+use @std.engine.engine.{in_force}
+use @std.link.{LinkKind}
+use @std.path.{joined_path}
+use @std.process.{Command, Env, Exit, exit, inherited, this_program, tool}
+use @std.test.{HostKind, PROOF_KINDS, ProgramRun, Proof, Verdict}
+use @std.text.{parse_int}
+use @std.time.{secs}
+use generators.{STD_ROOT, runner}
+use @std.io.{env}
+use work.{BUILT, COLLECT_ASIDE, absolute, over_store, placed, times_for, work_kept}
+use image.{generators_owed_ahead, image, objects_owed_ahead}
+
+/// The package whose C tests link, and its name a `use` spells.
+const TESTS_C: string = "@std.test"
+
+/// How long one test may run before it is stopped, in seconds.
+const LIMIT_SECS: int = 120
+
+/// What one test's run left: how it ended, in words and as a status, what it printed, and what it wrote to its standard
+/// error.
+type TestRun = { ended: string, status: int, said: string, errs: string }
+
+/// What one test came to: its failed and passed cases, and the lines a failure says.
+type Tally = { failed: int, passed: int, loud: List<string> }
+
+/// Every test of the package at `dir` going by `word`, made and run: its status 0 where every one held, 1 where one failed or the package was unplaced. `timed` tells what each part took.
+export fn testing(dir: string, word: string, timed: bool) -> int {
+    let root = absolute(dir)
+    let std = env(STD_ROOT) ?? joined_path(root, "..")
+    let times = times_for(timed)
+    let answer = over_store(
+        root,
+        std,
+        BUILT,
+        times,
+        () -> held_in(root, std, word),
+        () -> [COLLECT_ASIDE],
+        () -> work_kept(root),
+    )
+    if times != null { eprintln(times!.told()) }
+    match answer {
+        .Ok(held) -> if held { 0 } else { 1 },
+        .Err(why) -> {
+            eprintln(why)
+            1
+        },
+    }
+}
+
+/// Whether every test of the package placed at `root` going by `word` held, or why it could not be placed.
+fn held_in(root: string, std: string, word: string) -> Result<bool, string> { .Ok(tests_held(placed(root, std)?, word, std)) }
+
+/// Every test of `package` that goes by `word`, made and run: whether every one held, with its count and every failure
+/// said on stdout. A package with no test going by `word` is refused on stderr.
+export fn tests_held(package: AvraPackage, word: string, std: string) -> bool {
+    let tests = package.tests().filter(it.goes_by(word))
+    if tests.is_empty() {
+        eprintln(untested(package.name, word))
+        return false
+    }
+    let _ = AvraPackage.lying_at(TESTS_C, joined_path(std, "std-test"))
+    for p in tests.map(it.package).distinct_by(it.name) { p.place_reached(std) }
+    mut failed = 0
+    mut passed = 0
+    for t in tests {
+        let one = run_one(t, std)
+        failed = failed + one.failed
+        passed = passed + one.passed
+        for line in one.loud { println(line) }
+        in_force().eased()
+    }
+    println("${failed} failed, ${passed} passed in ${package.name}")
+    failed == 0 && passed > 0
+}
+
+/// What the test `t` came to, its package placed under `std`; one nobody runs fails, since unsaid it reads as one that held.
+fn run_one(t: AvraHeldTest, std: string) -> Tally {
+    match t.kind {
+        .Specs -> tally_of(t, std, (run: TestRun) -> spec_tally(t.path, run)),
+        .Program(proof) -> tally_of(t, std, (run: TestRun) -> program_tally(t.path, proof, run)),
+        .Unrun -> failed_one(unrun(t.path)),
+    }
+}
+
+/// Why the file at `path` fails as a test: it holds what nothing runs.
+fn unrun(path: string) -> string {
+    let proofs = PROOF_KINDS.map("`${it.ending()}`").join(", ")
+    "${path}: nothing runs it, and it holds a statement: name it `*_spec.av`, or put its proof beside it (${proofs})"
+}
+
+/// The test `t` made and run, its package placed under `std`, and what `told` makes of the run.
+fn tally_of(t: AvraHeldTest, std: string, told: fn(TestRun) -> Tally) -> Tally {
+    let root? = in_force().on_disk(t.package.file("")) else {
+        return failed_one("`${t.package.name}` stands nowhere")
+    }
+    if HostKind.elsewhere(joined_path(root, t.path)) { return not_here(t.path) }
+    ctx generating = runner(root, std)
+    generators_owed_ahead(t.package.name, t.path, LinkKind.Development)
+    objects_owed_ahead(t.package.name, t.path, LinkKind.Development)
+    let at = match image(t.package.name, t.path, LinkKind.Development) {
+        .Ok(location) -> location,
+        .Err(why) -> {
+            refusal_told(why.refused())
+            return failed_one(why.told())
+        },
+    }
+    let binary? = in_force().on_disk(at) else { return failed_one("no image stood for `${t.path}`") }
+    match ran(
+        binary,
+        root,
+        TestStand { compiler: this_program().path, std: absolute(std) },
+    ) { .Ok(run) -> told(run), .Err(why) -> failed_one(why) }
+}
+
+/// Where a test stands beside its own package, which is the directory it runs in: the compiler it was made by, which one
+/// that builds a program runs, its own image being none; and the root its std packages lie under.
+export type TestStand = { compiler: string, std: string }
+
+/// What tells a test the compiler it was made by.
+const COMPILER: string = "AVRA_COMPILER"
+
+impl TestStand {
+    /// `given`, telling a test run in `root` where it stands. `PWD` is that directory's name too, never the one its
+    /// runner was started in.
+    fn told(given: Env, root: string) -> Env {
+        given.with_var(COMPILER, self.compiler).with_var(STD_ROOT, self.std).with_var("PWD", root)
+    }
+}
+
+/// Where the test told `compiler` and `std` stands; none where it is not told both.
+export fn stand_told(compiler: string?, std: string?) -> TestStand? {
+    let c? = compiler else { return null }
+    let s? = std else { return null }
+    TestStand { compiler: c, std: s }
+}
+
+/// Where this test stands, as `avra3 test` told it: never where it was started. An image run by hand is told nothing: it
+/// says that and ends. A file of specs that needs it asks before its first case, each case being a process of its own, so
+/// that is said once and no case is judged.
+export fn standing() -> TestStand {
+    let told = stand_told(env(COMPILER), env(STD_ROOT))
+    if told == null {
+        eprintln(
+            "this test is not told where it stands: run it by `avra3 test <package> <word>`, which tells it `${COMPILER}` and `${STD_ROOT}`",
+        )
+        exit(Exit.Code(2))
+    }
+    told!
+}
+
+/// The program at `binary` run from `root`, told it stands at `stand`, its standard error kept apart from what it prints.
+fn ran(binary: string, root: string, stand: TestStand) -> Result<TestRun, string> {
+    let program = match tool(binary) {
+        .Ok(p) -> p,
+        .Err(e) -> { return .Err(e.describe().message) },
+    }
+    let command = Command { tool: program, args: [] } with { cwd: root, env: stand.told(inherited(), root), timeout: secs(LIMIT_SECS) }
+    match command.outcome() {
+        .Ok(o) -> .Ok(
+            TestRun {
+                ended: ended_as(o.exit),
+                status: status_as(o.exit),
+                said: o.out.stdout,
+                errs: o.out.stderr,
+            },
+        ),
+        .Err(e) -> .Err(e.describe().message),
+    }
+}
+
+/// How a run ended, in words.
+fn ended_as(e: Exit) -> string {
+    match e { .Clean -> "finishing", .Code(n) -> "status ${n}", .Signal(sig, _) -> "signal ${sig}" }
+}
+
+/// The status a run leaves: its own, 0 where it finished, 2 where a signal stopped it as a trap does.
+fn status_as(e: Exit) -> int {
+    match e { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 }
+}
+
+/// What the file of specs at `path` came to by the count its run `run` printed.
+fn spec_tally(path: string, run: TestRun) -> Tally {
+    let counts = counted(run.said)
+    match counts {
+        .Ok(c) -> {
+            if c[0] == 0 { return Tally { failed: 0, passed: c[1], loud: [] } }
+            Tally { failed: c[0], passed: c[1], loud: ["FAIL ${path}", run.said.trim()] }
+        },
+        .Err(why) -> failed_one("${path}: did not run: ${why}"),
+    }
+}
+
+/// What a program held to `proof` came to by `run`.
+fn program_tally(path: string, proof: Proof, run: TestRun) -> Tally {
+    let verdict = proof
+        .held_to(ProgramRun { ended: run.ended, status: run.status, said: run.said, errs: run.errs })
+    match verdict {
+        .Held -> Tally { failed: 0, passed: 1, loud: [] },
+        .Elsewhere -> not_here(path),
+        .Failed(why) -> Tally { failed: 1, passed: 0, loud: ["FAIL ${path}"].concat(why.map("\n  ${it}")) },
+    }
+}
+
+/// The program at `path`, which proves another host: neither passed nor failed.
+fn not_here(path: string) -> Tally { Tally { failed: 0, passed: 0, loud: ["not this host ${path}"] } }
+
+/// One failed case, saying `why`.
+fn failed_one(why: string) -> Tally { Tally { failed: 1, passed: 0, loud: ["FAIL ${why}"] } }
+
+/// The last `<failed> failed, <passed> passed` count in `said`, or why there is none.
+export fn counted(said: string) -> Result<List<int>, string> {
+    mut found: List<int>? = null
+    for line in said.split("\n") {
+        let one = count_of(line.trim())
+        if one != null { found = one }
+    }
+    if found != null { return .Ok(found!) }
+    let first = said.trim().split("\n").find(!it.is_empty()) ?? "it printed nothing"
+    .Err(first)
+}
+
+/// The failed and passed count a line `<n> failed, <m> passed…` carries, if it is one.
+fn count_of(line: string) -> List<int>? {
+    let halves = line.split(" failed, ")
+    if halves.length != 2 { return null }
+    let failed? = parse_int(halves[0]) else { return null }
+    let passed? = parse_int(halves[1].split(" passed")[0]) else { return null }
+    [failed, passed]
+}
+
+/// Why a package holds no test going by `word`.
+fn untested(package: string, word: string) -> string {
+    if word.is_empty() { "no tests in `${package}`" } else { "no test of `${package}` goes by `${word}`" }
+}

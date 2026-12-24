@@ -1,0 +1,194 @@
+//! COVERAGE of a match: is every value some arm's, and which arms can no value reach. Maranget's usefulness over
+//! pattern matrices ("Warnings for pattern matching", JFP 2007), language-agnostic: a caller names its types as
+//! data — a closed type's constructors and the types of their fields, or an open type (ints, text) — and its
+//! patterns in the small vocabulary below. A wildcard column over a complete closed head recurses per constructor;
+//! anywhere else it takes the default matrix once, so a wide enum costs one pass per constructor met.
+use set.{first_places}
+
+/// How a constructor over its fields is written: its name before them, the one value it holds as it stands, or a run of
+/// them between brackets, a `..` before the field at `rest` where it holds any number more.
+export enum CoverForm {
+    Named
+    Held
+    Listed(rest: int?)
+}
+
+/// A constructor: its name, the types of its fields, by index into the space, and how it is written.
+export type CoverCtor = { name: string, fields: List<int>, form: CoverForm = CoverForm.Named }
+
+/// A type: closed over its constructors, or open (no finite list of values).
+export enum CoverType {
+    Closed(List<CoverCtor>)
+    Open
+}
+
+/// Every type a match may reach, by index.
+export type CoverSpace = { types: List<CoverType> }
+
+/// A pattern: anything, a constructor (by index in its type) over its fields, a literal of an open type, or a choice.
+export enum CoverPat {
+    Any
+    Ctor(int, List<CoverPat>)
+    Lit(string)
+    Or(List<CoverPat>)
+}
+
+/// An arm's pattern, and whether a guard may refuse it (a guarded arm covers nothing).
+export type CoverArm = { pat: CoverPat, guarded: bool }
+
+/// What coverage found: a value no arm takes, if any, and the arms no value reaches, by index.
+export type Coverage = { missing: CoverPat?, unreachable: List<int> }
+
+/// The coverage of `arms` over a value of type `ty`.
+export fn coverage(space: CoverSpace, ty: int, arms: List<CoverArm>) -> Coverage {
+    Coverage {
+        missing: space.witness(covering(arms), ty),
+        unreachable: [i for i, arm in arms if space.useful(covering(arms.take(i)), [arm.pat], [ty]) == null],
+    }
+}
+
+/// `p` over `ty` written with `lead` before each constructor's name: `.Err(_)`.
+export fn shown(space: CoverSpace, ty: int, p: CoverPat, lead: string) -> string {
+    match p {
+        .Any -> "_",
+        .Lit(text) -> text,
+        .Or(alts) -> [shown(space, ty, alt, lead) for alt in alts].join(" or "),
+        .Ctor(c, ps) -> space.ctor_shown(ty, c, ps, lead),
+    }
+}
+
+/// The rows of the unguarded `arms`.
+fn covering(arms: List<CoverArm>) -> List<List<CoverPat>> { [[arm.pat] for arm in arms if !arm.guarded] }
+
+/// `n` wildcards.
+fn anys(n: int) -> List<CoverPat> { [CoverPat.Any for _i in 0..n] }
+
+/// `rows` with every or-headed row spread into a row per alternative.
+fn spread(rows: List<List<CoverPat>>) -> List<List<CoverPat>> { rows.flat_map(spread_row(it)) }
+
+/// `row` as rows whose heads are no choice.
+fn spread_row(row: List<CoverPat>) -> List<List<CoverPat>> {
+    match row[0] {
+        .Or(alts) -> spread([[alt].concat(row.drop(1)) for alt in alts]),
+        .Any or .Ctor(_, _) or .Lit(_) -> [row],
+    }
+}
+
+/// `row` specialised by constructor `c` of `arity` fields: its head's fields lead, or no row.
+fn by_ctor(row: List<CoverPat>, c: int, arity: int) -> List<List<CoverPat>> {
+    match row[0] {
+        .Any -> [anys(arity).concat(row.drop(1))],
+        .Ctor(d, ps) -> if d == c { [ps.concat(row.drop(1))] } else { [] },
+        .Lit(_) or .Or(_) -> [],
+    }
+}
+
+/// `row` specialised by literal `l`: its tail, or no row.
+fn by_lit(row: List<CoverPat>, l: string) -> List<List<CoverPat>> {
+    match row[0] {
+        .Any -> [row.drop(1)],
+        .Lit(m) -> if m == l { [row.drop(1)] } else { [] },
+        .Ctor(_, _) or .Or(_) -> [],
+    }
+}
+
+/// `row` in the default matrix: its tail when its head is a wildcard.
+fn by_default(row: List<CoverPat>) -> List<List<CoverPat>> {
+    match row[0] { .Any -> [row.drop(1)], .Ctor(_, _) or .Lit(_) or .Or(_) -> [] }
+}
+
+/// The constructor of a head, or none.
+fn head_ctor(row: List<CoverPat>) -> List<int> {
+    match row[0] { .Ctor(c, _) -> [c], .Any or .Lit(_) or .Or(_) -> [] }
+}
+
+impl CoverSpace {
+    /// The constructors of type `ty`; none for an open type.
+    fn ctors(ty: int) -> List<CoverCtor> {
+        match self.types[ty] { .Closed(cs) -> cs, .Open -> [] }
+    }
+
+    /// A value of `ty` no row of `rows` takes, or none.
+    fn witness(rows: List<List<CoverPat>>, ty: int) -> CoverPat? {
+        let w? = self.useful(rows, [CoverPat.Any], [ty]) else { return null }
+        w[0]
+    }
+
+    /// A vector of values `q` matches and no row of `rows` does, columns typed by `tys`; none when `q` is useless.
+    fn useful(rows: List<List<CoverPat>>, q: List<CoverPat>, tys: List<int>) -> List<CoverPat>? {
+        if q.is_empty() { return if rows.is_empty() { [] } else { null } }
+        match q[0] {
+            .Or(alts) -> self.first_useful(rows, [[alt].concat(q.drop(1)) for alt in alts], tys),
+            .Ctor(c, ps) -> self.through_ctor(rows, c, ps.concat(q.drop(1)), tys),
+            .Lit(l) -> self.through_lit(rows, l, q.drop(1), tys),
+            .Any -> self.useful_any(spread(rows), q.drop(1), tys),
+        }
+    }
+
+    /// The first of `qs` useful against `rows`, its witness.
+    fn first_useful(rows: List<List<CoverPat>>, qs: List<List<CoverPat>>, tys: List<int>) -> List<
+        CoverPat,
+    >? {
+        for q in qs {
+            let w = self.useful(rows, q, tys)
+            if w != null { return w }
+        }
+        null
+    }
+
+    /// `useful` past constructor `c` of the first column, its fields already leading `q`.
+    fn through_ctor(rows: List<List<CoverPat>>, c: int, q: List<CoverPat>, tys: List<int>) -> List<
+        CoverPat,
+    >? {
+        let fields = self.ctors(tys[0])[c].fields
+        let w? = self
+            .useful(spread(rows).flat_map(by_ctor(it, c, fields.length)), q, fields.concat(tys.drop(1))) else { return null }
+        [CoverPat.Ctor(c, w.take(fields.length))].concat(w.drop(fields.length))
+    }
+
+    /// `useful` past literal `l` of the first column, `q` the query's tail.
+    fn through_lit(rows: List<List<CoverPat>>, l: string, q: List<CoverPat>, tys: List<int>) -> List<
+        CoverPat,
+    >? {
+        let w? = self.useful(spread(rows).flat_map(by_lit(it, l)), q, tys.drop(1)) else { return null }
+        [CoverPat.Lit(l)].concat(w)
+    }
+
+    /// `useful` under a wildcard head: per constructor when the heads name all of a closed type, else the default.
+    fn useful_any(rows: List<List<CoverPat>>, rest: List<CoverPat>, tys: List<int>) -> List<
+        CoverPat,
+    >? {
+        let met = first_places(rows.flat_map(head_ctor(it)))
+        let cs = self.ctors(tys[0])
+        if !cs.is_empty() && met.length == cs.length {
+            return self.first_ctor(rows, [c for c in met.keys()], rest, tys)
+        }
+        let w? = self.useful(rows.flat_map(by_default(it)), rest, tys.drop(1)) else { return null }
+        let missed = [i for i in 0..cs.length if !met.has(i)]
+        if met.length == 0 || missed.is_empty() { return [CoverPat.Any].concat(w) }
+        [CoverPat.Ctor(missed[0], anys(cs[missed[0]].fields.length))].concat(w)
+    }
+
+    /// The first of constructors `cs` under which a wildcard head over `rest` is useful, its witness.
+    fn first_ctor(rows: List<List<CoverPat>>, cs: List<int>, rest: List<CoverPat>, tys: List<int>) -> List<
+        CoverPat,
+    >? {
+        let ctors = self.ctors(tys[0])
+        for c in cs {
+            let w = self.through_ctor(rows, c, anys(ctors[c].fields.length).concat(rest), tys)
+            if w != null { return w }
+        }
+        null
+    }
+
+    /// Constructor `c` of `ty` over `ps`, written.
+    fn ctor_shown(ty: int, c: int, ps: List<CoverPat>, lead: string) -> string {
+        let ctor = self.ctors(ty)[c]
+        let parts = [shown(self, ctor.fields[i], p, lead) for i, p in ps]
+        match ctor.form {
+            .Named -> if ps.is_empty() { "${lead}${ctor.name}" } else { "${lead}${ctor.name}(${parts.join(", ")})" },
+            .Held -> if ps[0] is .Any { "v?" } else { parts[0] },
+            .Listed(rest) -> "[${if rest == null { parts } else { parts.take(rest!).concat([".."]).concat(parts.drop(rest!)) }.join(", ")}]",
+        }
+    }
+}

@@ -1,0 +1,76 @@
+//! HOW A ROW PAST ITS LIMIT LANDS: by a `Cost:` line of the branch's own commits that names that row alone, the most it may
+//! reach and why. `Cost: rework typed, body changed | 3 | the pass is worked twice until its answer is kept`.
+use measure.limit.{MeasureJudged}
+use measure.reading.{MeasureAmount}
+use @std.json.codec.{json}
+use @std.text.{parse_int}
+
+const COST: string = "Cost:"
+
+const PARTED: string = " | "
+
+/// One `Cost:` line: the row it lets past its limit, in the row's own words, the most that row may reach, and why.
+export type WispCost = { row: string, most: MeasureAmount, why: string }
+
+/// The `Cost:` lines among a branch's commit messages, one after another as one word of a command line.
+export fn cost_lines(messages: string) -> string {
+    [l.trim() for l in messages.split("\n") if l.trim().starts_with(COST)].join(" ")
+}
+
+/// A row of a landing's table as the gate reads it, and as it is kept: what a line names it by, its amount, whether it is
+/// within its limit, whether it is a `count`, or another row no second build changes, and what is said of it.
+@json
+export type WispRow = { row: string, amount: MeasureAmount, held: bool, count: bool, told: string }
+
+impl MeasureJudged {
+    /// It as the gate reads it.
+    fn gated() -> WispRow {
+        WispRow { row: self.row(), amount: self.reading.amount, held: self.held(), count: self.is_settled(), told: self.told() }
+    }
+}
+
+/// What follows `Cost:` in one line read: its row, its figure and its cause.
+fn cost_of(line: string) -> Result<WispCost, string> {
+    let parts = line.split(PARTED).map(it.trim())
+    let most = if parts.length < 3 { null } else { parse_int(parts[1]) }
+    if most == null || parts[0].is_empty() || parts[2].is_empty() { fail "`${COST} ${line}` is no cost of a row: write `${COST} <the row>${PARTED}<the most it may reach>${PARTED}<why>`" }
+    .Ok(WispCost { row: parts[0], most: most!, why: parts.drop(2).join(PARTED) })
+}
+
+/// The rows that the `Cost:` lines among `lines` let past, or the first that is written wrong.
+export fn costs_in(lines: string) -> Result<List<WispCost>, string> { .Ok([cost_of(l.trim())? for l in lines.split(COST) if !l.trim().is_empty()]) }
+
+/// Those of `all` past their limits that none of `costs` lets past.
+export fn refused_rows(all: List<WispRow>, costs: List<WispCost>) -> List<WispRow> { all.filter((r) -> !r.held && !costs.any(it.lets(r))) }
+
+/// A row that is refused, and the line that alone lands it.
+export fn refusal(r: WispRow) -> string {
+    "${r.told}\n        lands only by: ${COST} ${r.row}${PARTED}${r.amount}${PARTED}<why>"
+}
+
+/// What the landing rows `all` come to with the branch's `Cost:` lines: nothing to say where each is within its limit, what
+/// was let past it where each such row has a line of its own that it keeps to, and else why the branch may not land. A line
+/// for a row the table does not have is refused, and one for a row within its limit is said to be needless.
+export fn landing_gate(all: List<WispRow>, lines: string) -> Result<string, string> {
+    let costs = costs_in(lines)?
+    let astray = costs.filter((c) -> !all.any(it.row == c.row))
+    let over = all.filter(!it.held)
+    let told = refused_rows(all, costs)
+        .map(refusal(it))
+        .concat(astray.map("      `${COST} ${it.row}` names no row of the table"))
+    if !told.is_empty() { fail "the landing table is past its limit, or a `${COST}` line is astray:\n${told.join("\n")}" }
+    let needless = costs.filter((c) -> !over.any(it.row == c.row))
+    .Ok(
+        [c.said(r) for r in over for c in costs.filter(it.lets(r)).take(1)]
+            .concat(needless.map("      within its limit, so its line is needless: ${COST} ${it.row}"))
+            .join("\n"),
+    )
+}
+
+impl WispCost {
+    /// Whether it lets `r` past its limit: its own row, and no further than it says.
+    fn lets(r: WispRow) -> bool { r.row == self.row && r.amount <= self.most }
+
+    /// That it let `r` past, and why.
+    fn said(r: WispRow) -> string { "${r.told}\n        past its limit, accepted: ${COST} ${self.why}" }
+}

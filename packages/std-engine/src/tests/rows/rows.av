@@ -1,0 +1,102 @@
+// Rows: a question's facts are a relation's rows, found whole or by an index, and brought back with a reused answer.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.rows.{Relation, fact, filled_by}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+
+/// Who calls whom: each caller, the names it calls.
+once fn world() -> Cell<Map<string, string>> { Cell.new({}) }
+
+@Relation
+type Call = { caller: string, @indexed callee: string }
+
+@Encoded
+type Name = { name: string }
+
+@Encoded
+type Count = { n: int }
+
+/// The question of what `caller` calls: a row for each, answering how many.
+fn calls_of(caller: string) -> EngineAsk { EngineQuestion { query: "calls", arguments: Name { name: caller }.saved() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "calls",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, args) -> {
+                let caller = Name.from_saved(args)!.name
+                let callees = (world().get().get(caller) ?? "").split(" ")
+                for callee in callees { fact(Call { caller: caller, callee: callee }) }
+                Count { n: callees.length }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "called",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, args) -> {
+                let caller = Name.from_saved(args)!.name
+                let callees = (world().get().get(caller) ?? "").split(" ")
+                for callee in callees { fact(Called { caller: caller, callee: callee }) }
+                Count { n: callees.length }.saved()
+            },
+        },
+    ]
+}
+
+/// What `ask` answers under a fresh engine over `store`, as a new process would.
+fn under(store: EngineMemoryStore, ask: fn() -> string) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ask()
+}
+
+/// Who calls whom, filled by asking every caller.
+@Relation
+@filled_by("all_calls")
+type Called = { caller: string, @indexed callee: string }
+
+/// What fills `Called`: each caller of the world asked.
+fn all_calls() -> int {
+    for caller in world().get().keys() { let _ = asked(called_by(caller)) }
+    0
+}
+
+/// The question of what `caller` calls, writing `Called` rows.
+fn called_by(caller: string) -> EngineAsk { EngineQuestion { query: "called", arguments: Name { name: caller }.saved() }.keyed() }
+
+/// Every caller of `callee`, by the index.
+fn callers_of(callee: string) -> string { Call.where_callee(callee).map(it.caller).join(",") }
+
+world().set({"main": "parse print", "parse": "print"})
+println(
+    under(
+        memory_store(),
+        () -> {
+            let _ = asked(calls_of("main"))
+            let _ = asked(calls_of("parse"))
+            "found whole and by index: ${Call.rows().length} rows; print is called by ${callers_of("print")}; parse by ${callers_of("parse")}"
+        },
+    ),
+)
+
+let store = memory_store()
+let _ = under(store, () -> "${asked(calls_of("main")).length}")
+println(
+    under(
+        store,
+        () -> {
+            let _ = asked(calls_of("main"))
+            "brought back with a reused answer: ${ctx.engine.worked().length} worked; callers of parse: ${callers_of("parse")}"
+        },
+    ),
+)
+println(
+    under(
+        memory_store(),
+        () -> "filled by what it names: ${Called.rows().length} rows, print called by ${Called.where_callee("print").map(it.caller).join(",")}",
+    ),
+)

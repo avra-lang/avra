@@ -1,0 +1,89 @@
+//! A person at a terminal.
+use @std.text.{from_codepoint}
+use outcome.{Outcome}
+use report.{Place, Total, View, path_read, placed, seconds, told_lines}
+
+extern fn avra_test_write(text: string)
+
+const ESC: string = from_codepoint(27)
+
+const DIM: string = ESC + "[2m"
+
+const RED: string = ESC + "[38;5;203m"
+
+const GREEN: string = ESC + "[38;5;114m"
+
+const BOLD: string = ESC + "[1m"
+
+const OFF: string = ESC + "[0m"
+
+/// The line again, where it stands.
+const AGAIN: string = "\r" + ESC + "[K"
+
+/// Opens each failure up; a case that holds is never listed.
+export type Terminal = { slow: Cell<List<Slow>> }
+
+/// A case that took its time.
+type Slow = { name: string, micros: int }
+
+/// How long a case runs before it is named at the end.
+const SLOW: int = 100000
+
+impl View for Terminal {
+    fn doing(what: string) { avra_test_write("${AGAIN}  ${DIM}${what}${OFF}\r") }
+
+    fn refused(why: string, help: List<string>) {
+        println("${AGAIN}\n  ${RED}✗${OFF} ${BOLD}${why}${OFF}")
+        for line in help { println("    ${DIM}${line}${OFF}") }
+        println("")
+    }
+
+    fn saw(o: Outcome, place: Place?) {
+        if o.micros > SLOW { self.slow.push(Slow { name: "${placed(place)}${path_read(o)}", micros: o.micros }) }
+        if o.held() { return }
+        if o.verdict is .Elsewhere {
+            println("  ${DIM}not this host ${path_read(o)}${OFF}")
+            return
+        }
+        println("${AGAIN}\n  ${RED}✗${OFF} ${BOLD}${path_read(o)}${OFF}")
+        if place != null {
+            println(
+                "    ${DIM}${place!.package} ${placed(place).trim()}${OFF}".replace("${DIM} ", DIM),
+            )
+        }
+        for line in told_lines(o, place) { println("    ${line}") }
+        if o.micros > SLOW { println("    ${DIM}${seconds(o.micros)}${OFF}") }
+    }
+
+    fn package(t: Total) {
+        let stood = if t.stood == 0 { "" } else { ", ${t.stood} unchanged" }
+        let failed = if t.failed == 0 { "" } else { ", ${t.failed} failed" }
+        let words = if t.unbuilt > 0 {
+            "didn't build"
+        } else {
+            "${t.passed()} passed${failed}${stood}${t.not_host_words()}  ${t.time()}"
+        }
+        println("${AGAIN}  ${mark(t)} ${t.package}  ${DIM}${words}${OFF}")
+    }
+
+    fn ended(t: Total) {
+        avra_test_write(AGAIN)
+        let slowest = self.slow.get()
+        for s in by_time(slowest).take(5) { println("  ${DIM}${seconds(s.micros)}  ${s.name}${OFF}") }
+        println("\n  ${mark(t)} ${t.words()}  ${DIM}${t.time()}${OFF}")
+        if t.failed > 0 && !t.again.is_empty() { println("    ${DIM}avra2 test ${t.again}${OFF}") }
+        println("")
+    }
+}
+
+/// Whether all of it held, as a mark.
+fn mark(t: Total) -> string { if t.held() { "${GREEN}✓${OFF}" } else { "${RED}✗${OFF}" } }
+
+/// The slowest first.
+fn by_time(all: List<Slow>) -> List<Slow> { if all.length < 2 { all } else { merged(by_time(all.take(all.length / 2)), by_time(all.drop(all.length / 2))) } }
+
+fn merged(a: List<Slow>, b: List<Slow>) -> List<Slow> {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    if a[0].micros >= b[0].micros { [a[0]].concat(merged(a.drop(1), b)) } else { [b[0]].concat(merged(a, b.drop(1))) }
+}

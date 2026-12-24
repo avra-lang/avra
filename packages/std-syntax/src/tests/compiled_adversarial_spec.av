@@ -1,0 +1,67 @@
+// Attacks on compiled rules: every shape a rule can take, and every rule name a table's name could be, held to the
+// interpreted tree.
+use @std.test.{facts, same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{run, whitespace}
+use shape.{fold, left, ref, right, shape}
+use syntax.{rule, syntax, token}
+
+/// Repeats with no separator, optional items, a choice that may be empty, and a prefix operator in a fold.
+syntax Ka {
+    start: block
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule block { shape: shape { "{" item* "}" } }
+    rule item { shape: shape { word ("=" expr)? ";"? | block } }
+    rule expr { shape: fold(ref(unit), [left(["+"]), right(["^"])]) }
+    rule unit { shape: shape { number | word | "-" unit | "(" expr ")" | "[" (number % ",")? "]" } }
+}
+
+/// Rules named as the tables a language's code declares are.
+syntax Kb {
+    start: top
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule top { shape: shape { set0 | jump0 | "x" x } }
+    rule set0 { shape: shape { "s" number } }
+    rule jump0 { shape: shape { "j" number } }
+    rule x { shape: fold(ref(fold_x), [left(["+"])]) }
+    rule fold_x { shape: shape { number } }
+}
+
+const KA: SyntaxParser = Ka.compiled()
+const KB: SyntaxParser = Kb.compiled()
+
+/// How many of `sources` the compiled rules of `p` parse otherwise than `p` does, of how many.
+fn differing(sources: List<string>, compiled: fn(string) -> SyntaxTree, p: SyntaxParser) -> string {
+    "${sources.filter((s) -> !alike(compiled(s), p.parsed(s))).length} of ${sources.length} differ"
+}
+
+spec "syntax compiled rules — attacks" {
+    given "every shape a rule takes" {
+        then "repeats, optional items, an empty choice and a prefix operator parse to the interpreted tree" {
+            same(differing(KA.sources(200), parse_ka, KA), "0 of 800 differ")
+        }
+        then "a deep nesting parses to the interpreted tree" {
+            let deep = ["{a=" for _i in 0..200].join("") + "1" + ["}" for _i in 0..200].join("")
+            alike(parse_ka(deep), KA.parsed(deep))
+        }
+        then "breakage at every depth recovers alike" {
+            facts(
+                {
+                    "unclosed": alike(parse_ka("{ a = (1 + "), KA.parsed("{ a = (1 + ")),
+                    "stray closers": alike(parse_ka("} ] ) {"), KA.parsed("} ] ) {")),
+                    "an empty list": alike(parse_ka("{ a = []; }"), KA.parsed("{ a = []; }")),
+                    "a dangling separator": alike(parse_ka("{ a = [1,]; }"), KA.parsed("{ a = [1,]; }")),
+                },
+            )
+        }
+    }
+    given "rule names against the code's own names" {
+        then "rules named as tables are, and as a fold, compile and parse alike" {
+            same(differing(KB.sources(50), parse_kb, KB), "0 of 200 differ")
+        }
+    }
+}

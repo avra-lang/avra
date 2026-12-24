@@ -1,0 +1,79 @@
+// A frontier names its inputs by their keys, and tells what a stamped one was asked beside its stamp: taking a frontier up
+// reads no question, and an input whose question the store lost stands by its stamp.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.engine.hash.{hash}
+use @std.test.{same}
+
+@Encoded
+type Line = { line: string }
+
+/// The sheet `name`, an input stamped by its words.
+fn sheet(name: string) -> EngineAsk { EngineQuestion { query: "sheet", arguments: name.bytes() }.keyed() }
+
+/// The sheet `name`, read aloud.
+fn aloud(name: string) -> EngineAsk { EngineQuestion { query: "aloud", arguments: name.bytes() }.keyed() }
+
+fn definitions(words: string, runs: Cell<int>) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "sheet",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Line { line: words }.saved(),
+            stamp: (_e, _a) -> hash(words.bytes()).low,
+        },
+        EngineDefinition {
+            query: "aloud",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> {
+                runs.set(runs.get() + 1)
+                Line { line: "${Line.from_saved(e.asked(sheet(a.text_lossy())))!.line}!" }.saved()
+            },
+        },
+    ]
+}
+
+/// One process over `store`: the frontier taken up, the sheet `name` read aloud with its words `words`, the frontier kept; what
+/// it said, and how many times reading aloud ran.
+fn ran(store: EngineMemoryStore, words: string, name: string = "s") -> string {
+    let runs: Cell<int> = Cell.new(0)
+    let e = Engine.opened(store, definitions(words, runs))
+    e.resumed("w")
+    let said = Line.from_saved(e.asked(aloud(name)))!.line
+    e.kept_frontier("w")
+    "${said} ${runs.get()}"
+}
+
+spec "a frontier names its inputs by their keys" {
+    then "what an input was asked is told once by a frontier's chain while its stamp stands" {
+        let store = memory_store()
+        let asked_for = "a sheet asked by a name no hash holds"
+        let first = ran(store, "a", asked_for)
+        let second = ran(store, "a", asked_for)
+        let holding = store
+            .blobs
+            .get()
+            .values()
+            .filter(
+                (b) -> EngineQuestion.from_saved(b)?.query != "aloud" &&
+                    b.text_lossy().contains(asked_for),
+            )
+        same("${first} | ${second} | ${holding.length}", "a! 1 | a! 0 | 2")
+    }
+    then "with an input's question gone from the store, what read it stands while its stamp does, and is worked out again after" {
+        let store = memory_store()
+        let first = ran(store, "a")
+        mut blobs = store.blobs.get()
+        let _ = blobs.remove(sheet("s").key.spelled())
+        store.blobs.set(blobs)
+        same(
+            "${first} | ${ran(store, "a")} | ${ran(store, "a")} | ${ran(store, "b")}",
+            "a! 1 | a! 0 | a! 0 | b! 1",
+        )
+    }
+}

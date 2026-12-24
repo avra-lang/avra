@@ -1,0 +1,195 @@
+//! A PACKAGE'S SPECS, RUN: each file of them that comes to what it came to stands, and the rest are made and run.
+//! What a file came to is kept by what its cases reach, where that is code alone.
+use @std.avrac.compiler.{
+    lock_claimed,
+    phased,
+    SpecPlace,
+    spec_places,
+    spec_reach,
+    specs_program,
+    program_refused,
+    program_worked,
+    use_build_target,
+}
+use @std.avrac.compiler.place.{AvraPackage}
+use @std.c.{BuildTarget}
+use @std.avrac.core.settings.{avrac_settings}
+use @std.program.pass.{Pass}
+use @std.io.{make_dirs, remove}
+use @std.path.{dir_of, joined_path}
+use @std.time.{ms as millis, sleep}
+use @std.program.address.{SourceFileAddress}
+use @std.program.package.{Package}
+use @std.program.disk_store.{waits_quietly}
+use @std.program.layered_store.{LayeredStore}
+use @std.program.query_engine.{QueryEngine}
+use @std.process.at_once.{processes_at_once}
+
+/// A package's specs, open to be asked; and what is worked out once a run has been told, for the next to find.
+export type Specs = { package: Package, disk: Disk, engine: QueryEngine, store: LayeredStore, later: Cell<List<fn() -> void>> }
+
+impl Specs {
+    /// The specs of `package`, or the status its refusal spoke.
+    static fn opened(package: Package) -> Result<Specs, int> {
+        let root = package.root
+        let disk? = disk_at(root, "") else { return .Err(std_unfound()) }
+        let lock = run_lock(root)
+        let _ = make_dirs(dir_of(lock))
+        while lock_claimed(lock) != null { sleep(millis(2)) }
+        objects_counted().set([0, 0])
+        waits_quietly()
+        objects_shared_by_machine()
+        use_build_target(BuildTarget.Host)
+        let worked = program_worked(
+            joined_path(root, ".avra-cache/tapes"),
+            disk.name,
+            build_definitions(),
+            processes_at_once(),
+            avrac_settings().debug.query_times,
+            (e: QueryEngine) -> vouched_files(e, disk),
+            walks: specs_program(disk.name),
+        )
+        if avrac_settings().debug.query_times { worked.engine.time_queries() }
+        let door = manifests_door(worked.engine, disk)
+        if door != null {
+            let _ = remove(lock)
+            return .Err(door!)
+        }
+        .Ok(
+            Specs {
+                package: package,
+                disk: disk,
+                engine: worked.engine,
+                store: worked.store,
+                later: Cell.new([]),
+            },
+        )
+    }
+
+    /// Every file of specs the package has, by its path.
+    fn files() -> List<string> { self.package.tests(self.engine).map(it.path_in_package) }
+
+    /// Where each case of `file` is written.
+    fn places(file: string) -> List<SpecPlace> { spec_places(self.engine, self.at(file)) }
+
+    fn at(file: string) -> SourceFileAddress { self.package.file(file) }
+
+    /// `files` run, each in the order given: those `paths` names, where it names any, else every case of each that
+    /// doesn't stand; every one where `prove`, held to what stood.
+    fn run(files: List<string>, paths: List<List<string>>, prove: bool, how: dyn Runner) -> Result<
+        SpecsRan,
+        int,
+    > {
+        let entry = specs_program(self.disk.name)
+        let refusing = program_refused(
+            self.engine,
+            entry,
+            self.disk.name,
+            vouched_files(self.engine, self.disk),
+        )
+        if !refusing.is_empty() { return .Err(refusals_said(self.engine, self.disk, refusing, entry)) }
+        let uncompiled = c_door(self.engine, self.disk, entry, true)
+        if uncompiled != null { return .Err(uncompiled!) }
+        let asked = match native_asked(
+            self.engine,
+            self.disk,
+            entry.path_in_package,
+            joined_path(self.disk.root, BUILD_DIR),
+            dev_mode() with { opt: "-O1" },
+        ) { .Ok(a) -> a, .Err(e) -> { return .Err(library_refused(e)) } }
+        let stood = phased(
+            self.engine,
+            "what stands",
+            Pass.Lower,
+            () -> [if paths.is_empty() { self.kept(f, asked) } else { null } for f in files],
+        )
+        let owed = [f for k, f in files if prove || stood[k] == null]
+        let stood_already = self.libraries()
+        let made = phased(self.engine, "the specs made", Pass.Codegen, () -> self.made(owed, asked))
+        let program = match made { .Ok(p) -> p, .Err(status) -> { return .Err(status) } }
+        let told = phased(
+            self.engine,
+            "the specs run",
+            Pass.Link,
+            () -> self.told(owed, paths, program, how),
+        )
+        let fresh? = told else { return .Err(2) }
+        let again = () -> self.leave(if paths.is_empty() { owed } else { [] }, asked, fresh)
+        if !owed.is_empty() && (self.learned() || !specs_known(self.engine, asked)) { self.later.push(again) }
+        .Ok(
+            SpecsRan {
+                runs: [SpecRun {
+                    file: f,
+                    told: if owed.contains(f) { fresh.get(f) ?? "" } else { stood[k] ?? "" },
+                    ran: owed.contains(f),
+                } for k, f in files],
+                unproved: [Unproved { file: f, kept: stood[k]!, told: fresh.get(f) ?? "" } for k, f in files if prove && stood[k] != null && !how.same(stood[k]!, fresh.get(f) ?? "")],
+                cost: self
+                    .cost(owed.length, self.libraries().filter((l) -> !stood_already.contains(l)).length),
+            },
+        )
+    }
+
+    /// The program of what `owed` names, made; none where nothing is.
+    fn made(owed: List<string>, asked: BinaryAsked) -> Result<SpecProgram?, int> {
+        if owed.is_empty() { return .Ok(null) }
+        match specs_standing(self.engine, asked) {
+            .Made(program) -> .Ok(program),
+            .Unmade(why, at) -> .Err(specs_unmade("${at}: ${why}")),
+            .Unlinked(why) -> .Err(specs_unmade(why)),
+        }
+    }
+
+    /// What each of `owed` told, run by `how`.
+    fn told(owed: List<string>, paths: List<List<string>>, program: SpecProgram?, how: dyn Runner) -> Map<
+        string,
+        string,
+    >? {
+        let p? = program else { return {} }
+        how.run(p, if paths.is_empty() { [[f] for f in owed] } else { paths })
+    }
+
+    /// What `file` came to, where what its cases reach is code alone and none of it has moved; none where what stands told
+    /// nothing.
+    fn kept(file: string, asked: BinaryAsked) -> string? {
+        let reach = spec_reach(self.engine, self.at(file))
+        if reach.print.is_empty() || !reach.outside.is_empty() { return null }
+        if !spec_outcomes_is_known(self.engine, self.at(file), reach.print, asked.linked) { return null }
+        let told = spec_outcomes(self.engine, self.at(file), reach.print, asked.linked)
+        if told == "" { null } else { told }
+    }
+
+    /// What the run of `asked` leaves the next: the program as an answer, and what each of `files` told; a file that told
+    /// nothing ended before its cases did, so nothing is kept of it.
+    fn leave(files: List<string>, asked: BinaryAsked, fresh: Map<string, string>) {
+        let _ = specs_asked(self.engine, asked)
+        for f in files {
+            let told = fresh.get(f) ?? ""
+            if told != "" { self.keep(f, asked, told) }
+        }
+    }
+
+    /// `told` kept as what `file` came to, where what its cases reach is code alone.
+    fn keep(file: string, asked: BinaryAsked, told: string) {
+        let reach = spec_reach(self.engine, self.at(file))
+        if reach.print.is_empty() || !reach.outside.is_empty() { return }
+        outcomes_kept(self.engine, self.at(file), reach.print, asked.linked, told)
+    }
+
+    /// Whether this run read an input that moved, or worked anything out: else there is nothing to keep.
+    fn learned() -> bool { self.engine.inputs_moved() != 0 || self.worked() > 0 }
+
+    fn left() { for work in self.later.get() { work() } }
+
+    /// What this run learned, kept for the next, which may begin.
+    fn closed() {
+        if self.learned() || !self.later.get().is_empty() { store_left_kept(self.engine, self.store, () -> self.left()) }
+        let _ = remove(run_lock(self.package.root))
+        times_said(self.engine)
+    }
+}
+
+/// The file that says which process runs the specs of the package at `root`: one at a time, so what one works out
+/// another takes.
+fn run_lock(root: string) -> string { joined_path(root, ".avra-cache/specs.lock") }
+

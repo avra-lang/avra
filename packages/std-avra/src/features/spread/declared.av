@@ -1,0 +1,172 @@
+//! SPREAD'S DECLARED LAWS: a `..S` in a record's or a component's fields brings a record, never comes back to the record
+//! that spreads it, and brings no field the record gives twice — each said at the field.
+use @std.syntax.{SyntaxHead, SyntaxSpan, SyntaxTree, SyntaxType}
+use avra.{AvraComponent_, AvraType_, parse_avra_rule_id_component_, parse_avra_rule_id_type_}
+use items.{AvraLaid, AvraSaid, voiced_at}
+use layouts.{avra_spread_of}
+use features.spread.voices.{spread_cycle, spread_duplicate, unspread}
+
+/// A field as a record's or component's fields bring it: its name, where it stands, and whether a spread brought it.
+type AvraSpreadField = { name: string, span: SyntaxSpan?, spread: bool }
+
+/// Each spread in a record's or component's fields that brings no record, comes back to its record, or brings a field
+/// the record gives twice, said at the field.
+export fn spreads_said(t: SyntaxTree, head: fn(string) -> SyntaxHead, laid: fn(SyntaxHead) -> AvraLaid?) -> List<
+    AvraSaid,
+> {
+    let type_rule = parse_avra_rule_id_type_
+    let component_rule = parse_avra_rule_id_component_
+    let types = [s for n in 0..t.count() if t.rule_of(n) == type_rule for ty in [AvraType_ { tree: t, at: n }] for s in type_spreads_said(t, ty, head, laid)]
+    let components = [s for n in 0..t.count() if t.rule_of(n) == component_rule for c in [AvraComponent_ { tree: t, at: n }] for s in component_spreads_said(t, c, head, laid)]
+    types.concat(components)
+}
+
+/// The spreads of the record type `ty` and the fields its spreads give twice.
+fn type_spreads_said(
+    t: SyntaxTree,
+    ty: AvraType_,
+    head: fn(string) -> SyntaxHead,
+    laid: fn(SyntaxHead) -> AvraLaid?,
+) -> List<AvraSaid> {
+    let owner = ty.ident()?.written() ?? ""
+    let fields = ty.record_type()?.field() ?? []
+    let found = [s! for f in fields if f.word() == null for word in [f.name()] if word != null for s in [spread_said(t.span_of(f.at), owner, word!, head, laid)] if s != null]
+    let entries = fields
+        .flat_map(
+            (f) -> if f.word() != null {
+                [
+                    AvraSpreadField {
+                        name: f.word()!.written(),
+                        span: t.span_of(f.at),
+                        spread: false,
+                    },
+                ]
+            } else {
+                [s for word in [f.name()] if word != null for s in spread_fields_of(head(word!), t.span_of(f.at), laid, [])]
+            },
+        )
+    found.concat(duplicates_said(owner, entries))
+}
+
+/// The spreads of the component `c` and the fields its spreads give twice.
+fn component_spreads_said(
+    t: SyntaxTree,
+    c: AvraComponent_,
+    head: fn(string) -> SyntaxHead,
+    laid: fn(SyntaxHead) -> AvraLaid?,
+) -> List<AvraSaid> {
+    let owner = c.word()?.written() ?? ""
+    let fields = c.cmember()
+    let found = [s! for m in fields if m.ty() == null for word in [m.name()] if word != null for s in [spread_said(t.span_of(m.at), owner, word!, head, laid)] if s != null]
+    let entries = fields
+        .flat_map(
+            (m) -> if m.ty() != null {
+                [
+                    AvraSpreadField {
+                        name: m.word()?.written() ?? "",
+                        span: t.span_of(m.at),
+                        spread: false,
+                    },
+                ]
+            } else {
+                [s for word in [m.name()] if word != null for s in spread_fields_of(head(word!), t.span_of(m.at), laid, [])]
+            },
+        )
+    found.concat(duplicates_said(owner, entries))
+}
+
+/// The fields the record `h` brings, each `span` as its spread stands in the record spreading it; none for a record
+/// whose spread a law already refuses.
+fn spread_fields_of(
+    h: SyntaxHead,
+    span: SyntaxSpan?,
+    laid: fn(SyntaxHead) -> AvraLaid?,
+    seen: List<SyntaxHead>,
+) -> List<AvraSpreadField> {
+    if seen.contains(h) { return [] }
+    let reached? = laid(h) else { return [] }
+    match reached {
+        .Enum(_, _, _) -> [],
+        .Record(_, members, names, _defaulted) -> [i for i in 0..members.length]
+            .flat_map((i) -> spread_field_at(members[i], names[i], span, laid, seen.concat([h]))),
+    }
+}
+
+/// The field `member` named `name` of a record spread from `span`, its own or what the record it spreads brings.
+fn spread_field_at(
+    member: SyntaxType,
+    name: string,
+    span: SyntaxSpan?,
+    laid: fn(SyntaxHead) -> AvraLaid?,
+    seen: List<SyntaxHead>,
+) -> List<AvraSpreadField> {
+    let spread? = avra_spread_of(member) else { return [AvraSpreadField { name: name, span: span, spread: true }] }
+    let hd? = spread.head() else { return [] }
+    spread_fields_of(hd, span, laid, seen)
+}
+
+/// Each field the record `owner` gives twice that a spread brings, said where the second stands.
+fn duplicates_said(owner: string, entries: List<AvraSpreadField>) -> List<AvraSaid> {
+    mut seen: Map<string, bool> = {}
+    mut out: List<AvraSaid> = []
+    for f in entries {
+        if seen.has(f.name) {
+            if seen.get(f.name)! || f.spread { out.push(voiced_at(f.span, spread_duplicate(owner, f.name))) }
+        } else {
+            seen.set(f.name, f.spread)
+        }
+    }
+    out
+}
+
+/// What the spread `word` in the fields of the record `owner` is refused for — no record brought, or a cycle back to
+/// `owner`; none where it is lawful.
+fn spread_said(
+    span: SyntaxSpan?,
+    owner: string,
+    word: string,
+    head: fn(string) -> SyntaxHead,
+    laid: fn(SyntaxHead) -> AvraLaid?,
+) -> AvraSaid? {
+    let h = head(word)
+    let reached? = laid(h) else { return voiced_at(span, unspread(word)) }
+    match reached {
+        .Enum(_, _, _) -> voiced_at(span, unspread(word)),
+        .Record(_, _, _, _) -> spread_cycle_said(span, owner, h, head, laid),
+    }
+}
+
+/// What the spread of the record `h` in `owner`'s fields is refused for where its spreads come back to `owner`; none
+/// otherwise, the record naming the chain it spreads through.
+fn spread_cycle_said(
+    span: SyntaxSpan?,
+    owner: string,
+    h: SyntaxHead,
+    head: fn(string) -> SyntaxHead,
+    laid: fn(SyntaxHead) -> AvraLaid?,
+) -> AvraSaid? {
+    let target = head(owner)
+    if h == target { return voiced_at(span, spread_cycle(owner, owner)) }
+    let path? = chain_to(h, target, laid, []) else { return null }
+    voiced_at(span, spread_cycle(owner, path.map((x) -> x.name()).join(" -> ")))
+}
+
+/// The records the spreads from `start` pass through to reach `target`, `start` first and `target` left out; none where
+/// they never reach it.
+fn chain_to(
+    start: SyntaxHead,
+    target: SyntaxHead,
+    laid: fn(SyntaxHead) -> AvraLaid?,
+    seen: List<SyntaxHead>,
+) -> List<SyntaxHead>? {
+    if seen.contains(start) { return null }
+    let reached? = laid(start) else { return null }
+    let fields = match reached { .Record(_, fs, _, _) -> fs, .Enum(_, _, _) -> [] }
+    let spreads = [h! for f in fields for s in [avra_spread_of(f)] if s != null for h in [s!.head()] if h != null]
+    if spreads.any((s) -> s == target) { return [start] }
+    for s in spreads {
+        let rest? = chain_to(s, target, laid, seen.concat([start])) else { continue }
+        return [start].concat(rest)
+    }
+    null
+}

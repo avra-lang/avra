@@ -1,0 +1,126 @@
+// A SITE'S LITERAL AND `@std.meta` AGREE FIELD BY FIELD: a record the literal leaves a field off of hands its generator
+// that field's default, and nothing says so. Each field it leaves is named here, so a field `@std.meta` grows is a
+// decision the writer makes, never one its default makes for it.
+use @std.engine.hash.{EngineHash, hash}
+use @std.meta.{Code, Node, Stmts}
+use @std.test.{same}
+use avra.{parse_avra_rule_id_init, parse_avra_rule_id_record, parsed}
+use items.{statements}
+use tests.package_files.{package_text}
+use features.annotations.meta_literal.{AvraSiteTypes, annotations_written, site_literal}
+
+/// The `@std.meta` records a site's literal writes.
+const WRITTEN: List<string> = [
+    "Type",
+    "Field",
+    "Variant",
+    "Fn",
+    "Param",
+    "Seat",
+    "Mark",
+    "MarkArg",
+    "Annotation",
+]
+
+/// A quote's member seat splices a component body's statements.
+fn body_spliced(body: Stmts) -> Code { quote { sourced made { ${body} } } }
+
+/// Each record `@std.meta` declares, by its name: its fields, in order.
+fn meta_records() -> Map<string, List<string>> {
+    mut out: Map<string, List<string>> = {}
+    for s in statements(parsed(package_text("../std-meta/src/meta.av"))) {
+        let t? = s.decl()?.type_() else { continue }
+        let name? = t.ident()?.written() else { continue }
+        let r? = t.record_type() else { continue }
+        out.set(name, [w!.written() for f in r.field() for w in [f.word()] if w != null])
+    }
+    out
+}
+
+/// The literal of the site written as `text`, `owner` its owner, each annotation in it keyed as the site's file keys it.
+fn keyed_literal(text: string, owner: string? = null) -> string {
+    mut keys: Map<int, EngineHash> = {}
+    for a in annotations_written(text) { keys.set(a.at, hash("${a.at}".bytes())) }
+    site_literal(text, owner, AvraSiteTypes { keys: keys }) ?? ""
+}
+
+/// Each record the literals `texts` spell, by its name: every field one of them writes.
+fn written_fields(texts: List<string>) -> Map<string, List<string>> {
+    let record = parse_avra_rule_id_record
+    let init = parse_avra_rule_id_init
+    mut out: Map<string, List<string>> = {}
+    for text in texts {
+        let t = parsed("let x = ${text}\n")
+        for e in 0..t.count() {
+            if t.rule_of(e) != record { continue }
+            let whole = t.text_of(e)
+            let name = whole.substring(0, whole.index_of(" {"))
+            let words = [w.substring(0, w.index_of(":")) for i in t.nodes_in(e) if t.rule_of(i) == init for w in [t.text_of(i)]]
+            out.set(name, (out.get(name) ?? []).concat(words).distinct())
+        }
+    }
+    out
+}
+
+spec "meta literal — component bodies" {
+    then "carry the statements after its fields as a template at the file's place" {
+        let text = "component Shop {\n    name: string = \"a\"\n    let x = 1\n}\n"
+        let lit = site_literal(text, null, AvraSiteTypes { file: "@app/src/shop.av", offset: 100 }) ?? ""
+        let at = 100 + text.index_of("let x = 1")
+        let body = "body: Stmts { node: Node.Template(\"@app/src/shop.av\", ${at}, [\"let x = 1\"], []) }"
+        same("${lit.contains(body)}", "true")
+    }
+    then "a quote splices `Stmts` where a wrapper's members stand" {
+        same("${body_spliced(Stmts { node: Node.Name("f()") }).text().contains("f()")}", "true")
+    }
+}
+
+spec "meta literal — docs and places" {
+    then "a declaration, a variant and a fn carry the `///` lines before them; each part its place from the start of the item, its doc first" {
+        let site = AvraSiteTypes { file: "app/src/t.av" }
+        let lit = (text: string) -> site_literal(text, null, site) ?? ""
+        let record = "/// One,\n/// two.\n@gen\ntype T = { k: int }"
+        let at = (from: int, to: int) -> "at: Loc { file: \"app/src/t.av\", lo: ${from}, hi: ${to} }"
+        same(
+            [
+                lit(record).contains("doc: \"One,\\ntwo.\""),
+                lit(record).contains("variants: [], ${at(record.index_of("type"), record.length)}"),
+                lit(record).contains("ty: Kind.Int.spelled(), ${at(record.index_of("k:"), record.index_of("k:") + 1)}"),
+                lit(record).contains("args: [], ${at(record.index_of("@gen"), record.index_of("@gen") + 4)}"),
+                lit("enum E {\n    /// The unit.\n    A\n}").contains("doc: \"The unit.\""),
+                lit("/// Runs.\nfn f(const b: int) -> int { b }").contains("settled: true"),
+                lit("/// Runs.\nfn f(const b: int) -> int { b }").contains("doc: \"Runs.\""),
+            ]
+                .map((held) -> "${held}")
+                .join(" "),
+            "true true true true true true true",
+        )
+    }
+    then "an edit of a fn's body moves no place" {
+        let site = AvraSiteTypes { file: "app/src/t.av" }
+        same(
+            "${site_literal("fn f() -> int { 1 }", null, site) == site_literal("fn f() -> int { 1 + 22 }", null, site)}",
+            "true",
+        )
+    }
+}
+
+spec "meta literal — every field `@std.meta` declares" {
+    then "a record, an enum and a method: a site's literal writes each field, and leaves to their defaults the rest" {
+        let written = written_fields(
+            [
+                keyed_literal(
+                    "@Relation\n@keyed(\"k\")\ntype T = { @column @parts(\"a\", b, present: k) k: int, g: fn(int) -> bool = f }\n",
+                ),
+                keyed_literal("@Words\nenum E {\n    @word(\"x\") A(n: int)\n    B\n}\n"),
+                keyed_literal("@question\nfn f(mut a: int) -> int { a }\n", "O"),
+            ],
+        )
+        let meta = meta_records()
+        same(
+            ["${r}: ${[f for f in meta.get(r) ?? ["unread"] if !(written.get(r) ?? []).contains(f)].join(" ")}" for r in WRITTEN]
+                .join(" | "),
+            "Type: doc over spreads body impls | Field: doc says state spelled prop | Variant: doc impls | Fn: doc | Param:  | Seat:  | Mark:  | MarkArg:  | Annotation: call",
+        )
+    }
+}

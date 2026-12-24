@@ -1,0 +1,110 @@
+// What a file of specs reaches: its print stands while what its cases come to does, and what answers by more than
+// code is named, so nothing that could come to something else is taken as it was.
+use @std.avrac.testing.{vendored_task}
+use @std.avrac.testing.held.{held_at}
+use @std.meta.{embed}
+use @std.program.address.{source_file}
+use compiler.{SpecReach, spec_reach}
+
+// LICENSED input.compile_embed: the package's own files, read when the test is built
+const ANSWER_AV: string = embed("@std/test/src/answer.av")
+
+// LICENSED input.compile_embed: the package's own files, read when the test is built
+const PART_AV: string = embed("@std/test/src/part.av")
+
+const TEST_AV: string = "export use answer.{Answer, Verdict, judged}\nexport use part.{Part, given, parts, spec, then}\nexport use ran.{ran}\n"
+
+/// A runner that reaches the world, as the real one does.
+const RAN_AV: string = "use part.{Part}\nextern fn avra_own_pid() -> int\nexport fn ran(files: List<Part>) -> int { avra_own_pid() + files.length }\n"
+
+const LIB: string = "export fn used() -> int { 2 }\nexport fn unused() -> int { 3 }\n"
+
+/// What the file of specs `spec` reaches, `lib` and `other` beside it.
+fn reach(text: string, lib: string = LIB, other: string = "") -> SpecReach {
+    let held = held_at(
+        vendored_task(
+            {
+                "/w/avra.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[bin]\npath = \"src/main.av\"\n",
+                "/w/src/main.av": "1\n",
+                "/w/src/lib/lib.av": lib,
+                "/w/src/tests/a_spec.av": text,
+                "/w/src/tests/b_spec.av": other,
+                "/std/std-test/avra.toml": "[package]\nname = \"@std/test\"\nversion = \"0.0.1\"\n",
+                "/std/std-test/src/test.av": TEST_AV,
+                "/std/std-test/src/answer.av": ANSWER_AV,
+                "/std/std-test/src/part.av": PART_AV,
+                "/std/std-test/src/ran.av": RAN_AV,
+            },
+        ),
+        "/w",
+    )
+    spec_reach(
+        held.judged_at("/w/src/tests/a_spec.av").engine,
+        source_file("app", "src/tests/a_spec.av"),
+    )
+}
+
+const SPEC: string = "use lib.{used}\nspec \"a\" { then \"b\" { used() == 2 } }\n"
+
+fn outside(text: string) -> string { reach(text).outside.join(" ") }
+
+spec "compiler/spec_reach" {
+    given "its print" {
+        then "stands for the same text" { reach(SPEC).print == reach(SPEC).print && !reach(SPEC).print.is_empty() }
+        then "moves with a case" { reach(SPEC).print != reach(SPEC.replace("== 2", "== 3")).print }
+        then "moves with a case's name" { reach(SPEC).print != reach(SPEC.replace("\"b\"", "\"c\"")).print }
+        then "moves with what it calls" { reach(SPEC).print != reach(SPEC, LIB.replace("{ 2 }", "{ 4 }")).print }
+        then "stands through what it never calls" { reach(SPEC).print == reach(SPEC, LIB.replace("{ 3 }", "{ 4 }")).print }
+        then "stands through another file of specs" { reach(SPEC).print == reach(SPEC, LIB, "spec \"z\" { then \"y\" { true } }\n").print }
+        then "stands through a comment" { reach(SPEC).print == reach("// c\n" + SPEC.replace("{ then", "{\n // d\n then")).print }
+        then "moves with a value it was made with" {
+            let a = "const K: List<int> = [1, 2]\nspec \"a\" { then \"b\" { K.length == 2 } }\n"
+            reach(a).print != reach(a.replace("[1, 2]", "[1, 3]")).print
+        }
+        then "moves with a method reached through a trait" {
+            let a = "trait T { fn t() -> int }\ntype A = { n: int }\nimpl T for A { fn t() -> int { 1 } }\nfn f(x: dyn T) -> int { x.t() }\nspec \"a\" { then \"b\" { f(A { n: 1 }) == 1 } }\n"
+            reach(a).print != reach(a.replace("{ 1 } }\nfn", "{ 2 } }\nfn")).print
+        }
+    }
+    given "what it reads past code" {
+        then "is nothing, of code alone" { outside(SPEC) == "" }
+        then "its runner's is not its own" { outside(SPEC) == "" }
+        then "printing is none" { outside("spec \"a\" { then \"b\" {\n println(\"x\")\n true } }\n") == "" }
+        then "a clock" {
+            outside(
+                "extern fn avra_now_ns() -> int\nspec \"a\" { then \"b\" { avra_now_ns() > 0 } }\n",
+            ) == "avra_now_ns"
+        }
+        then "two, in order" {
+            outside(
+                "extern fn avra_own_pid() -> int\nextern fn avra_now_ns() -> int\nspec \"a\" { then \"b\" { avra_own_pid() + avra_now_ns() > 0 } }\n",
+            ) == "avra_now_ns avra_own_pid"
+        }
+        then "C of its own" { outside("extern fn getpid() -> i32\nspec \"a\" { then \"b\" { getpid() > 0 } }\n") == "getpid" }
+        then "in its setup" {
+            outside(
+                "extern fn avra_now_ns() -> int\nlet n = avra_now_ns()\nspec \"a\" { then \"b\" { n > 0 } }\n",
+            ) == "avra_now_ns"
+        }
+        then "behind a fn it hands on" {
+            outside(
+                "extern fn avra_now_ns() -> int\nfn now() -> int { avra_now_ns() }\nfn f(g: fn() -> int) -> int { g() }\nspec \"a\" { then \"b\" { f(now) > 0 } }\n",
+            ) == "avra_now_ns"
+        }
+        then "behind a trait" {
+            outside(
+                "extern fn avra_now_ns() -> int\ntrait T { fn t() -> int }\ntype A = { n: int }\nimpl T for A { fn t() -> int { avra_now_ns() } }\nfn f(x: dyn T) -> int { x.t() }\nspec \"a\" { then \"b\" { f(A { n: 1 }) > 0 } }\n",
+            ) == "avra_now_ns"
+        }
+        then "in a const a run settles, is none" { outside("const K: int = 4 * 5\nspec \"a\" { then \"b\" { K == 20 } }\n") == "" }
+        then "a task" {
+            outside("spec \"a\" { then \"b\" {\n let t = spawn { 1 }\n t.await == 1 } }\n")
+                .contains("the scheduler")
+        }
+        then "a once fn's" {
+            outside(
+                "extern fn avra_now_ns() -> int\nonce fn at() -> List<int> { [avra_now_ns()] }\nspec \"a\" { then \"b\" { at().length == 1 } }\n",
+            ) == "avra_now_ns"
+        }
+    }
+}

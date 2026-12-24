@@ -1,0 +1,80 @@
+//! WHERE AN `embed` READS: a file beside the source that writes it, or one under a package it depends on, by that package's
+//! `@scope/name`; anything outside either is refused.
+use @std.engine.files.{EngineFileFault, EngineLocation, file_state, file_text}
+use @std.path.{dir_of, is_absolute, joined_path, normalized}
+use @std.syntax.{SyntaxTree}
+use avra.{AvraStep, parse_avra_rule_id_step}
+use features.asset.voices.{
+    ASSET_LINKED,
+    ASSET_REFUSED,
+    EMBED_MISSING,
+    EMBED_NOT_TEXT,
+    EMBED_OUTSIDE,
+    EMBED_UNDECLARED,
+}
+use items.{AvraVoice, lone_primary, unquote_text}
+
+/// The name of `@std/meta`'s fn that reads a file's text at compile time.
+export const EMBED: string = "embed"
+
+/// Where an `embed` literal's file stands: beside its source in its package, or under a package's `@scope/name` key.
+export enum AvraEmbedSpot {
+    Own(path: string)
+    Package(key: string, path: string)
+}
+
+/// Where the `embed` literal `rel` written in `source` names, or why its place is refused.
+export fn embed_spot(source: string, rel: string) -> Result<AvraEmbedSpot, AvraVoice> {
+    if is_absolute(rel) { return .Err(EMBED_OUTSIDE.said({"rel": rel})) }
+    if !rel.starts_with("@") {
+        let path? = embed_inside(joined_path(dir_of(source), rel)) else { return .Err(EMBED_OUTSIDE.said({"rel": rel})) }
+        return .Ok(AvraEmbedSpot.Own(path))
+    }
+    let segments = rel.split("/")
+    let key = segments.slice(0, 2).join("/")
+    if segments.length < 3 { return .Err(EMBED_UNDECLARED.said({"key": key, "rel": rel})) }
+    let path? = embed_inside(segments.slice(2, segments.length).join("/")) else { return .Err(EMBED_OUTSIDE.said({"rel": rel})) }
+    .Ok(AvraEmbedSpot.Package(key, path))
+}
+
+/// A path below a package's root as it stands there, `.` and `..` folded; none where it is the root itself or climbs
+/// past it.
+fn embed_inside(path: string) -> string? {
+    let at = normalized(path)
+    if at.is_empty() || at == "." || at == ".." || at.starts_with("../") || at.starts_with("/") { return null }
+    at
+}
+
+/// The path the expression at `n` of `t` spells: none where it is no literal, or one with a hole.
+export fn path_literal(t: SyntaxTree, n: int) -> string? {
+    let written? = lone_primary(t, n)?.str()?.text() else { return null }
+    unquote_text(written)
+}
+
+/// Each package an `embed` in the tree `t` of the source at `source` may name a file of, by its `@scope/name` key.
+export fn embed_packages(source: string, t: SyntaxTree) -> List<string> {
+    [key! for e in 0..t.count() if t.rule_of(e) == parse_avra_rule_id_step for given in [AvraStep { tree: t, at: e }.argument()] if given.length == 1 for rel in [path_literal(t, given[0].expr()?.at ?? given[0].at)] if rel != null for key in [package_named(embed_spot(source, rel!))] if key != null]
+        .distinct()
+}
+
+/// The package `spot` stands in, by its key; none for a file of the source's own package, or for none.
+fn package_named(spot: Result<AvraEmbedSpot, AvraVoice>) -> string? {
+    match spot { .Ok(.Package(key, _path)) -> key, .Ok(.Own(_path)) -> null, .Err(_v) -> null }
+}
+
+/// The text of the file at `at`, which an `embed` names `rel`, or why it cannot be taken in.
+export fn embed_read(at: EngineLocation, rel: string) -> Result<string, AvraVoice> {
+    let state = file_state(at)
+    if state.linked { return .Err(ASSET_LINKED.said({"word": "embed", "rel": rel})) }
+    let text? = file_text(at) else { return .Err(embed_faulted(rel, state.fault ?? EngineFileFault.Missing)) }
+    .Ok(text)
+}
+
+/// Why the file an `embed` names `rel`, which stands with `fault`, gives no text.
+fn embed_faulted(rel: string, fault: EngineFileFault) -> AvraVoice {
+    match fault {
+        .Missing or .Dangling -> EMBED_MISSING.said({"rel": rel}),
+        .NotText(at) -> EMBED_NOT_TEXT.said({"rel": rel, "at": "${at}"}),
+        .Refused(why) -> ASSET_REFUSED.said({"word": "embed", "rel": rel, "why": why}),
+    }
+}

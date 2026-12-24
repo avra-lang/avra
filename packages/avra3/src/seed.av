@@ -1,0 +1,59 @@
+//! THE SEED'S CODE AND C, read off the compiler itself: the whole program as LLVM text buckets a machine with no
+//! compiler yet makes with clang alone, and every file of C that program links with the words it is compiled under.
+use @std.c.{BuildTarget, CUnit}
+use @std.c.unit.{root_of}
+use @std.engine.files.{EnginePlace}
+use @std.io.{make_dirs}
+use @std.json.{Json, field, to_text}
+use @std.native.{emit_buckets, emit_ll}
+use @std.path.{joined_path}
+use image.{recipe_units}
+use objects.{whole_lowered}
+
+/// How many modules a seed's code is split into: bucket 0 carries the entry, the rest are compiled side by side.
+export const SEED_BUCKETS: int = 32
+
+/// `package`'s whole program written as LLVM text in `out`: `seed.ll` whole, or one `seed-<n>.ll` a bucket.
+export fn emitted(package: string, entry: string, out: string) -> Result<List<string>, string> {
+    let _ = make_dirs(out) catch e -> { fail e.describe().message }
+    let lowered = whole_lowered(package, entry)?
+    if SEED_BUCKETS <= 1 {
+        let path = joined_path(out, "seed.ll")
+        let why = emit_ll(lowered, path, BuildTarget.Host)
+        if why != null { fail "the seed's code did not write: ${why!}" }
+        return .Ok([path])
+    }
+    let paths = [joined_path(out, "seed-${i}.ll") for i in 0..SEED_BUCKETS]
+    let why = emit_buckets(lowered, paths, BuildTarget.Host)
+    if why != null { fail "the seed's code did not write: ${why!}" }
+    .Ok(paths)
+}
+
+/// The C `package`'s program from `entry` links, as one JSON array of `{makes, package, at, file, words}` — the same
+/// schema the old compiler's `c --json` speaks, read off the new compiler's own image.
+export fn recipe_json(package: string, entry: string) -> Result<string, string> {
+    let units = recipe_units(package, entry)?
+    .Ok(to_text(Json.Arr(units.map((u) -> unit_json(u)))))
+}
+
+/// One C file and how it is compiled on every machine; the OS-specific words are the replaying machine's.
+fn unit_json(u: CUnit) -> Json {
+    Json
+        .Obj(
+            [
+                field("makes", Json.Str(if u.way.bitcode { "bitcode" } else { "object" })),
+                field("package", package_json(u)),
+                field("at", match root_of(u.file.place) { at? -> Json.Str(at), null -> Json.Null }),
+                field("file", Json.Str(u.path())),
+                field("words", Json.Arr([Json.Str(w) for w in u.way.words(apple: true)])),
+            ],
+        )
+}
+
+/// The package a file is of; null for the machine's.
+fn package_json(u: CUnit) -> Json {
+    match u.file.place.package() {
+        name? -> Json.Str(name)
+        null -> Json.Null
+    }
+}

@@ -1,0 +1,76 @@
+//! HOW A READ SEES A TYPE: a name is opaque at a seat and transparent at a read, so what a value is read as is the shape its
+//! name stands over, and a member the name does not declare is read on that shape. Every feature that reads a value asks
+//! here.
+use @std.ir.{Layout, Reg}
+use @std.syntax.{SyntaxType}
+use held_as.{AvraLaying as HeldLaying}
+use lowers.{AvraLowering}
+use types.{SHAPE_READ}
+
+/// What a value of `t` holds where it is there: a nullable's, else `t` itself.
+export fn held_type(t: SyntaxType) -> SyntaxType { if t.nullable() { t.args().first() ?? t } else { t } }
+
+/// What a `?.` step of the nullable type `t` reads where its subject is present: what `t` holds, or — where what it
+/// reaches answers absence itself (`whole`) — `t` as it is, never widened twice.
+export fn asked_read(t: SyntaxType, whole: bool) -> SyntaxType? { if whole { t } else { t.args().first() } }
+
+export impl AvraLowering {
+    /// Whether `v`, the value of node `e`, is there: always, where its type is no nullable or a test found it present.
+    fn there(e: int, v: Reg) -> Reg { self.present(v, self.read_type(e).nullable()) }
+
+    /// Whether reading node `e`'s value as a `held` asks that it is there: its type is a nullable, and `held` another type —
+    /// what a test found present is read as its own type, a name whose absence, where it stands over a nullable, is its own.
+    fn asks_for(e: int, held: SyntaxType) -> bool { self.read_type(e).nullable() && self.type_of(e) != held }
+
+    /// `v`, node `e`'s value read as a `held`, in layout `l` at node `at`: what it holds where that was asked for, else itself.
+    fn read_for(e: int, held: SyntaxType, at: int, v: Reg, l: Layout) -> Reg? { if self.asks_for(e, held) { self.present_as(at, v, l) } else { self.laid_as(at, v, l) } }
+
+    /// `v`, what node `e` answers, as its type says it is held. A read a test found present is typed as what is there while
+    /// the place it reads still holds the nullable: THE ONE PLACE the value is taken out of the pair, or the box, it is in.
+    fn found_there(e: int, v: Reg?) -> Reg? {
+        let at? = v else { return null }
+        match self.held_layout(at) {
+            .Maybe(inner) -> self.found_as(e, at, (l) -> l.saved_bytes() == inner.saved_bytes()),
+            .Boxed(.Slot) -> self.found_as(e, at, (l) -> !l.pointer()),
+            rest -> at,
+        }
+    }
+
+    /// `t` as a read or a literal it types sees it: what it stands over, through every name, where it is a named type;
+    /// else itself.
+    fn shape_seen(t: SyntaxType) -> SyntaxType { self.laying.seen(t) }
+
+    /// The type node `e`'s value is READ as: what an operator, a pattern, a step or a call asks of a value — whether it may
+    /// be absent, what it holds, what its seats write — is asked of this, never of `type_of`, which is the name a seat
+    /// judges. A value made anew for the seat it fills is read as what was made.
+    fn read_type(e: int) -> SyntaxType {
+        let own = self.type_of(e)
+        let filled = self.lowered_type(e)
+        self.shape_seen(if own != filled && self.laying.remade(own, filled) { filled } else { own })
+    }
+
+    /// `v`, what a place holds, read in layout `l`: taken out of the nullable it stands in where `l` is no nullable one.
+    fn taken_in(v: Reg, l: Layout) -> Reg {
+        if self.held_layout(v) is .Maybe && !(l is .Maybe) { self.held_in(v) } else { v }
+    }
+
+    /// `v`, node `e`'s nullable, taken out as `e`'s own layout where that is the layout of what it `holds`; else as it is.
+    fn found_as(e: int, v: Reg, holds: fn(Layout) -> bool) -> Reg? {
+        let l? = self.layout_of(e) else { return v }
+        if holds(l) { self.present_as(e, v, l) } else { v }
+    }
+
+    /// What a read of the member `name` of a value of `t` reads it on: `t`'s shape where `t` is a named type declaring no
+    /// member of that name; none for any other.
+    fn read_through(t: SyntaxType, name: string) -> SyntaxType? { if self.declares_member(t, name) { null } else { self.laying.opened(t) } }
+
+    /// The type a read of the member `name` of a value of `t` reads it as: the first of `t` and what it stands over, name
+    /// by name, that declares it, else its shape — `t` itself for `of`, which every named type answers.
+    fn read_as(t: SyntaxType, name: string) -> SyntaxType { self.laying.seen(t, (s) -> name == SHAPE_READ || self.declares_member(s, name)) }
+
+    /// Whether the type `t` itself declares a member `name`.
+    fn declares_member(t: SyntaxType, name: string) -> bool {
+        let head? = t.head() else { return false }
+        !self.members_named(head, name).is_empty()
+    }
+}

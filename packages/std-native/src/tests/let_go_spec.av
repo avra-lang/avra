@@ -1,0 +1,113 @@
+// A slot lets its value go before the first row that writes the value in place, and only where nothing may see it empty.
+use @std.ir.{BoxKind, Ins, Layout, Reg, dst_of}
+use @std.test.{same}
+use let_go.{slots_let_go}
+use native.{Body}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+const MAP: Layout = Layout.Boxed(BoxKind.Map)
+const WORD: Layout = Layout.Word
+
+/// The seats every shape reads, a key and a list to append; the cell its map is in; the map read, the word the probe finds
+/// and the value there; the map opened for the write; and the first register past them.
+const KEY: int = 0
+const MORE: int = 1
+const CELL: int = 2
+const SEEN: int = 3
+const SLOT: int = 4
+const READ: int = 5
+const OPEN: int = 6
+const FIRST: int = 7
+
+/// A fn that reads the list its map has under a key, does `between`, and writes the register `last` back at the word the
+/// read's probe found. `before` stands first: what makes the cell the map is in.
+fn put_back(
+    between: List<Ins>,
+    last: int,
+    made: List<Layout>,
+    before: List<Ins> = [Ins.Alloca(r(CELL))],
+) -> Body {
+    Body {
+        name: "f",
+        gives: null,
+        ins: before
+            .concat(
+                [
+                    Ins.Load(r(SEEN), r(CELL)),
+                    Ins.CallRt(r(SLOT), "avra_map_w_slot", [r(SEEN), r(KEY)]),
+                    Ins.CallRt(r(READ), "avra_map_value_at_owned", [r(SEEN), r(SLOT)]),
+                ],
+            )
+            .concat(between)
+            .concat(
+                [
+                    Ins.CallRt(r(OPEN), "avra_cell_unique", [r(CELL)]),
+                    Ins.CallRtVoid("avra_map_w_set_at_owned", [r(OPEN), r(KEY), r(SLOT), r(last)]),
+                    Ins.RetVal(r(KEY)),
+                ],
+            ),
+        layouts: [WORD, LIST, MAP, MAP, WORD, LIST, MAP].concat(made),
+        seats: [WORD, LIST],
+    }
+}
+
+/// What stands just after the slot is emptied, by its row; `as written` where it never is, and `out of order` where a
+/// register is not numbered where it is defined.
+fn told(b: Body) -> string {
+    let out = slots_let_go(b)
+    let taken? = out.ins.find_index((i) -> row(i) == "avra_map_value_taken_at") else { return "as written" }
+    let defined = [d!.index for i in out.ins for d in [dst_of(i)] if d != null]
+    if defined != [i for i in b.seats.length..out.layouts.length] { return "out of order" }
+    row(out.ins[taken + 4])
+}
+
+fn row(i: Ins) -> string {
+    match i {
+        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> callee,
+        .LoopStart -> "a loop",
+        rest -> "no row",
+    }
+}
+
+fn append(d: int, xs: int) -> Ins { Ins.CallRt(r(d), "avra_array_concat_reusing", [r(xs), r(MORE)]) }
+fn grown(before: List<Ins>) -> Body { put_back(before.concat([append(FIRST, READ)]), FIRST, [LIST, WORD, WORD]) }
+
+spec "a value read from a slot, changed and written back" {
+    then "leaves the slot before the append" { same(told(grown([])), "avra_array_concat_reusing") }
+    then "leaves it before the loop that pushes" {
+        let turns = [
+            Ins.LoopStart,
+            Ins.LoopCond(r(KEY)),
+            Ins.CallRtVoid("avra_array_push", [r(READ), r(KEY)]),
+            Ins.LoopEnd,
+        ]
+        same(told(put_back(turns, READ, [])), "a loop")
+    }
+    then "stays where nothing writes the value in place" { same(told(put_back([], MORE, [])), "as written") }
+    then "stays through a call, before which it is written" {
+        let call = Ins.Call(r(FIRST + 1), "g", [r(KEY)])
+        same(
+            "${told(put_back([append(FIRST, READ), call], FIRST, [LIST, WORD]))}, ${told(grown([call]))}",
+            "as written, avra_array_concat_reusing",
+        )
+    }
+    then "leaves it where a row that may trap follows, as the map ends with the body" {
+        let write = Ins.CallRtVoid("avra_slot_set", [r(READ), r(KEY), r(KEY)])
+        same(told(put_back([write], READ, [])), "avra_slot_set")
+    }
+    then "stays in a map the caller holds, a closure keeps or a deferred entry reads" {
+        let kept = Ins.CallRtVoid("avra_array_push", [r(MORE), r(CELL)])
+        let read = [Ins.Cleanup(0), Ins.Load(r(FIRST + 1), r(CELL)), Ins.ScopeExit(null)]
+        let ways = [[], [Ins.Alloca(r(CELL)), kept], [Ins.Alloca(r(CELL))].concat(read)]
+        same(
+            [told(put_back([append(FIRST, READ)], FIRST, [LIST, MAP], w)) for w in ways].join(", "),
+            "as written, as written, as written",
+        )
+    }
+    then "stays where another row reads a map" {
+        let length = Ins.CallRt(r(FIRST + 1), "avra_map_len", [r(SEEN)])
+        same(told(put_back([append(FIRST, READ), length], FIRST, [LIST, WORD])), "as written")
+    }
+}

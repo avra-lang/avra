@@ -1,0 +1,168 @@
+//! `avra3 build [dir] [link=whole] [--release] [--time] [--made <package>/<path>]` — the package's program built by
+//! Avra's own front end alone, from a package or a file of specs in one. Old CLI flags avra3 does not answer yet (or
+//! at all) refuse by name: `--target`/wasm name their carrier, `--passes_*`/`--reads_saved` name their replacement.
+use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.io.{env}
+use @std.link.{LinkKind}
+use @std.path.{joined_path}
+use generators.{STD_ROOT}
+use image.{STANDS_ALONE}
+use paths.{CliPath}
+use work.{
+    BUILT,
+    COLLECT_ASIDE,
+    LAY_ASIDE,
+    absolute,
+    build_asked,
+    built,
+    image_owed,
+    link_kind_told,
+    over_store,
+    times_for,
+    work_kept,
+}
+
+/// What a build line asks: the typed path, its image kind, and the annotation path `--made` names.
+export type BuildAsk = { dir: CliPath, kind: LinkKind, made: string? }
+
+/// Why a target flag is refused until the wasm target lands: it names the task that carries it.
+const TARGET_REFUSED: string = "not carried yet: wasm is avra-35ol.58.3 (docs/2026_11_25_TARGETS.md)"
+
+type BuildCmd = {}
+
+impl Runnable for BuildCmd {
+    fn run(args: CliResult) -> int {
+        match build_asked_of(args) {
+            .Ok(ask) -> {
+                let asked = build_asked(ask.dir.of())
+                let std = env(STD_ROOT) ?? joined_path(asked.dir, "..")
+                let times = times_for(args.has_flag("time"))
+                let answer = over_store(
+                    asked.dir,
+                    std,
+                    BUILT,
+                    times,
+                    () -> built(asked.dir, asked.file, std, ask.made, ask.kind, (w) -> eprintln(w)),
+                    () -> if image_owed(asked.dir) { [LAY_ASIDE, absolute(asked.dir)] } else { [COLLECT_ASIDE] },
+                    () -> work_kept(asked.dir),
+                )
+                if times != null { eprintln(times!.told()) }
+                match answer {
+                    .Ok(out) -> {
+                        println(out)
+                        if ask.made == null { eprintln(link_kind_told(ask.kind)) }
+                        0
+                    },
+                    .Err(why) -> {
+                        eprintln(why)
+                        1
+                    },
+                }
+            },
+            .Err(why) -> {
+                eprintln("avra3: ${why}")
+                2
+            },
+        }
+    }
+}
+
+/// What the parsed build line `args` asks, or the named voice refusing it: a flag not carried, or no such link.
+export fn build_asked_of(args: CliResult) -> Result<BuildAsk, string> {
+    if args.has_flag("passes_shown") { fail passes_shown_refused() }
+    if args.has_flag("passes_rows") { fail passes_rows_refused() }
+    if args.has_flag("reads_saved") { fail reads_saved_refused() }
+    if args.has_option("target") { fail target_refused() }
+    if args.has_flag("wasm_reactor") { fail wasm_reactor_refused() }
+    if args.has_flag("wasm_debug") { fail wasm_debug_refused() }
+    if args.has_flag("no_wasm_fallback") { fail no_wasm_fallback_refused() }
+    let raw = args.arg("dir")
+    let link = args.arg("link")
+    let release = args.has_flag("release")
+    let cwd = CliPath.cwd().of()
+    let dir_word = if raw == STANDS_ALONE {
+        if link.is_empty() { cwd } else { link }
+    } else if raw.is_empty() { cwd } else { raw }
+    let kind = if raw == STANDS_ALONE || release || link == STANDS_ALONE {
+        LinkKind.Release
+    } else if link.is_empty() {
+        LinkKind.Development
+    } else {
+        fail link_refused(link)
+    }
+    let made = args.option("made")
+    .Ok(
+        BuildAsk {
+            dir: CliPath.read(dir_word),
+            kind: kind,
+            made: if made.is_empty() { null } else { made },
+        },
+    )
+}
+
+/// The build command's declaration, its behaviour `run`: the words a spec reads without dragging in the behavior
+/// `build_command` gives it.
+export fn build_declared(run: dyn Runnable) -> command {
+    command {
+        name: "build"
+        description: "Build a package's program, or a file of specs in one: its image path printed"
+        flag release { description: "make the one file that stands alone, optimized — the same image as link=whole" }
+        flag time { description: "tell what each part of the build took" }
+        flag passes_shown {
+            description: "refused: avra3 has no pass ledger; --time says where the build's time and memory went"
+            aliases: ["--passes_shown", "--passes"]
+        }
+        flag passes_rows {
+            description: "refused: avra3 has no pass ledger; --time says where the build's time and memory went"
+            aliases: ["--passes_rows"]
+        }
+        flag reads_saved {
+            description: "refused: avra3 keeps what a build reads in its engine store"
+            aliases: ["--reads_saved"]
+        }
+        flag wasm_reactor {
+            description: "refused: wasm is avra-35ol.58.3"
+            aliases: ["--wasm_reactor"]
+        }
+        flag wasm_debug {
+            description: "refused: wasm is avra-35ol.58.3"
+            aliases: ["--wasm_debug"]
+        }
+        flag no_wasm_fallback {
+            description: "refused: wasm is avra-35ol.58.3"
+            aliases: ["--no_wasm_fallback"]
+        }
+        option target { description: "refused: wasm is avra-35ol.58.3" }
+        option made { description: "print what the annotations of `<package>/<path>` make, its companions' text as one, building nothing" }
+        arg dir { description: "the package directory, or a file in one; here when none is named" }
+        arg link { description: "`link=whole` makes the one file that stands alone, optimized; none is a development image" }
+        run: run
+    }
+}
+
+/// The build command as `avra3` runs it.
+export fn build_command() -> command { build_declared(BuildCmd {}) }
+
+fn target_refused() -> string { "`--target` is ${TARGET_REFUSED}" }
+
+fn wasm_reactor_refused() -> string { "`--wasm_reactor` is ${TARGET_REFUSED}" }
+
+fn wasm_debug_refused() -> string { "`--wasm_debug` is ${TARGET_REFUSED}" }
+
+fn no_wasm_fallback_refused() -> string { "`--no_wasm_fallback` is ${TARGET_REFUSED}" }
+
+fn passes_shown_refused() -> string {
+    "`--passes_shown` is refused: avra3 has no pass ledger; `--time` says where the build's time and memory went"
+}
+
+fn passes_rows_refused() -> string {
+    "`--passes_rows` is refused: avra3 has no pass ledger; `--time` says where the build's time and memory went"
+}
+
+fn reads_saved_refused() -> string {
+    "`--reads_saved` is refused: avra3 keeps what a build reads in its engine store"
+}
+
+fn link_refused(word: string) -> string {
+    "`${word}` is no link — `${STANDS_ALONE}` (or `--release`) makes the standalone image, or none a development image"
+}

@@ -1,0 +1,81 @@
+// The waits law: what it refuses and what it lets stand, and the tree held to it.
+use @std.io.{exists}
+use @std.test.{same}
+use commands.{
+    WaitsRead,
+    WaitsStanding,
+    tests_under,
+    waits_found,
+    waits_judged,
+    waits_refused,
+    waits_standing,
+}
+
+/// How many lines of `text` break the law.
+fn broken(text: string) -> int { waits_found(text).length }
+
+/// The tree this suite stands in.
+fn tree() -> string { [".", "..", "../..", "../../.."].find(exists("${it}/runtime/tests/flow_test.c")) ?? "." }
+
+const SLEPT = WaitsRead {
+    path: "packages/x/src/tests/a_spec.av",
+    text: "sh(\"begin & sleep 1; look\")\nsh(\"begin & sleep 1; look\")\n",
+}
+
+/// What `SLEPT` is refused for beside a row that lets `count` stand.
+fn beside(count: int) -> int { waits_refused([SLEPT], [WaitsStanding { path: SLEPT.path, count: count }]).length }
+
+spec "wisp waits_law — a test waits for a thing, never for a while" {
+    given "a sleep after which a test goes on" {
+        then "a script's is refused, however the next step is joined to it" {
+            broken("sh(\"begin & sleep 0.3; look\")") == 1 &&
+                broken("sh(\"cp a b && sleep 3 && look\")") == 1 &&
+                broken("begin &\nsleep \$long; look") == 1
+        }
+        then "a call's is refused in Avra and in C, by what stands on its line or the next" {
+            broken("    sleep(ms(5), Clock.Host)\n    judged()\n") == 1 &&
+                broken("    usleep(100); judged();\n") == 1 &&
+                broken("    sleep(1);\n    judged();\n") == 1 &&
+                broken("    nanosleep(&nap, NULL);\n\n    judged();\n") == 1
+        }
+        then "the line refused is the one that sleeps" { same(waits_found("a\nb\nusleep(1);\nc\n").map("${it}").join(" "), "3") }
+    }
+    given "what keeps the law" {
+        then "a sleep that is all its process still does stands" {
+            broken("cmd(sh, [\"-c\", \"sleep 5\"])") == 0 &&
+                broken("sh(\"echo \$\$; exec sleep 30\")") == 0 &&
+                broken("sh(\"sleep 30 & p=\$!; look\")") == 0 &&
+                broken("cmd(sleep, [\"1000\"])") == 0
+        }
+        then "the rest between two looks stands" {
+            broken("until look; do sleep 0.1; done; judge") == 0 &&
+                broken("until look; do sleep 0.1; i=\$((i + 1)); done") == 0 &&
+                broken("while (!done) {\n    usleep(100);\n}\njudged();") == 0 &&
+                broken("while (!done) usleep(100);\njudged();") == 0
+        }
+        then "Avra's own sleep stands: a case runs its clock without waiting" { broken("    sleep(ms(5))\n    judged()\n") == 0 }
+        then "a comment, a name that only holds the word and a licensed line stand" {
+            broken("// sleep 1; look\nx") == 0 &&
+                broken("let slept = asleep(t)\njudged()") == 0 &&
+                broken("// LICENSED waits_law: nothing may come of it\nusleep(5);\njudged()") == 0
+        }
+    }
+    given "a file with a row" {
+        then "it holds exactly what its row says: more is refused by its lines, less by its row" { beside(2) == 0 && beside(1) == 2 && beside(3) == 1 }
+        then "a row of no test is refused" { waits_refused([], [WaitsStanding { path: "gone", count: 1 }]).length == 1 }
+        then "tests alone are read, none of them vendored" {
+            waits_judged("packages/x/src/tests/a.av") &&
+                waits_judged("runtime/tests/flow_test.c") &&
+                !waits_judged("packages/x/src/a.av") &&
+                !waits_judged("packages/x/vendor/tests/a.c")
+        }
+    }
+    given "the tree" {
+        let read = tests_under(tree())
+        then "its tests are read" {
+            read.any(it.path == "packages/wisp/src/commands/tests/reclaim_spec.av") &&
+                read.any(it.path == "runtime/tests/flow_test.c")
+        }
+        then "no test sleeps and then judges but those that stand" { same(waits_standing(read).join("\n"), "") }
+    }
+}

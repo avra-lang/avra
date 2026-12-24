@@ -1,0 +1,318 @@
+// A chain under attack: links alone, then the two kept as one, a frontier and its besides. A build that told one question anew
+// writes that question and the few links as short as it, a compaction keeps what a base tells, reached only through the chain,
+// and unchanged builds keep a frontier whose octets stay flat.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.chain.{EngineChainAt}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.frontier.{LAYOUT, besides_key}
+use @std.engine.graph.{EngineLeft, EngineNode, EngineOver, EngineOverMoved}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.store.{EnginePath, disk_store, memory_store}
+use @std.io.{removed_tree, this_process}
+use @std.test.{facts, same}
+use @std.time.{now_ms}
+
+@Encoded
+type Words = { words: string }
+
+/// A world: the blob its question kept beside its answer.
+@Encoded
+type World = { blob: EngineHash }
+
+/// The source of the world `w`, set from outside.
+fn source(w: string) -> EngineAsk { EngineQuestion { query: "source", arguments: w.bytes() }.keyed() }
+
+/// The world `w`, made from its source.
+fn world(w: string) -> EngineAsk { EngineQuestion { query: "world", arguments: w.bytes() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "source",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Words { words: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "world",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> World {
+                blob: e
+                    .kept(
+                        octets(
+                            Words.from_saved(e.asked(source(a.text_lossy())))!.words.length +
+                                a.length * 7,
+                        ),
+                    ),
+            }
+                .saved(),
+        },
+    ]
+}
+
+/// A big blob's octets, one for each `seed`.
+fn octets(seed: int) -> Bytes { [(i * seed + seed) % 251 for i in 0..100000].bytes()! }
+
+/// This run's own directory.
+once fn run_base() -> string { "/tmp/avra-engine-chain-${this_process()}-${now_ms()}" }
+
+/// One process over the store in `dir`: the frontier resumed, the world `a` from `a_is` and `bb` from `b_is`, both asked,
+/// six hundred sources more, so what one world moves is a small share of what is laid, the frontier kept, the store compacted
+/// after where `compact`; the blob of the world `a`.
+fn ran(dir: EnginePath, a_is: string, b_is: string, compact: bool = false, extra: string = "") -> EngineHash {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.resumed("w")
+    e.set(source("a"), Words { words: a_is }.saved())
+    e.set(source("bb"), Words { words: b_is }.saved())
+    let a = World.from_saved(e.asked(world("a")))!
+    let _ = e.asked(world("bb"))
+    for i in 0..600 { let _ = e.asked(source("f${i}")) }
+    if extra != "" { let _ = e.asked(source(extra)) }
+    e.kept_frontier("w")
+    if compact { let _ = e.compacted() }
+    store.closed()
+    a.blob
+}
+
+/// How many links the besides chain of the frontier `w` in the store in `dir` has, and how many worlds it and the columns under
+/// it tell of: `links, chain, columns`.
+fn told_of(dir: EnginePath) -> string {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions())
+    let f? = e.begun_now("w") else { return "no frontier" }
+    "${besides_chain(e, f).length}, ${e.besides_of(f).length}, ${e.besides_of(e.frontier("w")!.columns).length}"
+}
+
+/// How many links the frontier `w` in the store in `dir` is.
+fn links_of(dir: EnginePath) -> int {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions())
+    e.chain_at(LAYOUT, e.begun_now("w")!)!.links.length
+}
+
+/// How many blobs of the besides chain of the frontier `w` in the store in `dir` a compaction marks reached, of how many.
+fn chain_marked(dir: EnginePath) -> string {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions())
+    let f? = e.begun_now("w") else { return "no frontier" }
+    let all = besides_chain(e, f)
+    let job = e.compacting()
+    let marked = all.filter((b) -> job.reached.has(b)).length
+    let _ = job.ended()
+    "${marked} of ${all.length}"
+}
+
+/// Whether a store opened anew in `dir` holds the blob `h` whole.
+fn holds(dir: EnginePath, h: EngineHash) -> bool {
+    let store = disk_store(dir)
+    defer store.closed()
+    store.blob(h)?.length == 100000
+}
+
+/// Every blob of the besides chain of the frontier kept as `f`, the newest first.
+fn besides_chain(e: Engine, f: EngineHash) -> List<EngineHash> {
+    let b? = e.store.named(besides_key(f)) else { return [] }
+    (e.chain_at("besides ", b)?.links ?? []).map(it.blob)
+}
+
+/// How many octets the store in `dir` holds, and the frontier `w` kept whole.
+fn sizes(dir: EnginePath) -> List<int> {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions())
+    [store.octets(), e.frontier("w")?.saved()?.length ?? 0]
+}
+
+spec "a frontier kept unchanged" {
+    then "eight builds that each ask one question more write under four frontiers of octets, and four that move nothing keep it flat" {
+        let dir = EnginePath("${run_base()}/flat")
+        let _ = ran(dir, "x", "0")
+        let _ = ran(dir, "x", "1")
+        let first = sizes(dir)
+        for i in 2..10 { let _ = ran(dir, "x", "1", extra: "n${i}") }
+        let mid = sizes(dir)
+        for _i in 0..4 { let _ = ran(dir, "x", "1", extra: "n9") }
+        let last = sizes(dir)
+        let verdict = facts(
+            {
+                "the frontier is laid (${first[1]})": first[1] > 1000,
+                "four builds more that move nothing keep a frontier as long (${mid[1]} then ${last[1]})": mid[1] == last[1],
+                "and write under one frontier of octets (${last[0] - mid[0]})": last[0] - mid[0] < mid[1],
+                "eight builds wrote ${mid[0] - first[0]} octets, under four frontiers": mid[0] - first[0] < 4 * first[1],
+            },
+        )
+        let _ = removed_tree(run_base())
+        verdict
+    }
+}
+
+/// The numbers `from` to `to`, each a word.
+fn counted(from: int, to: int) -> string { [" ${i}" for i in from..to + 1].join("") }
+
+/// What `bodies` say one after another.
+fn joined(bodies: List<Bytes>) -> Bytes? { bodies.map(it.text_lossy()).join("").bytes() }
+
+/// `bodies` linked over a bottom that says ` 0`, one after another, each link taking in what it may: the newest.
+fn chained(e: Engine, bodies: List<string>) -> EngineHash {
+    mut at = EngineChainAt { blob: e.whole_link("words", " 0".bytes()), links: 0 }
+    for b in bodies {
+        let h = e.linked("words", at, b.bytes(), joined)
+        at = EngineChainAt { blob: h, links: e.link_at("words", h)!.links }
+    }
+    at.blob
+}
+
+/// The bodies of the chain whose newest link is `h`, the oldest first.
+fn bodies_of(e: Engine, h: EngineHash) -> List<string> {
+    let links = e.chain_at("words", h)!.links
+    [links[links.length - 1 - i].link.body.text_lossy() for i in 0..links.length]
+}
+
+spec "links of like size" {
+    then "two hundred links of a word each stand as a few, and say every word in its order" {
+        let e = Engine.opened(memory_store(), definitions())
+        let bodies = bodies_of(e, chained(e, [" ${i}" for i in 1..201]))
+        facts(
+            {
+                "every word stands in its order": bodies.join("") == counted(0, 200),
+                "as nine links or fewer (${bodies.length})": bodies.length <= 9,
+                "each longer than all above it but the bottom": [bodies[i].length for i in 1..bodies.length - 1 if bodies[i].length <= bodies[i + 1].length]
+                    .is_empty(),
+            },
+        )
+    }
+    then "no link takes in more than its bound, however many are as long as it" {
+        let e = Engine.opened(memory_store(), definitions())
+        let word = ["x" for _i in 0..100000].join("")
+        let bodies = bodies_of(e, chained(e, [word for _i in 0..8]))
+        same(bodies.map((b) -> "${b.length}").join(" "), "2 200000 200000 200000 200000")
+    }
+    then "a link that cannot take in the ones under it rests on them" {
+        let e = Engine.opened(memory_store(), definitions())
+        let under = chained(e, [" 1"])
+        let h = e
+            .linked("words", EngineChainAt { blob: under, links: 1 }, " 2".bytes(), (_b) -> null)
+        same(bodies_of(e, h).join("|"), " 0| 1| 2")
+    }
+    then "a chain is not whole where a link under it does not stand as deep as it is said to" {
+        let e = Engine.opened(memory_store(), definitions())
+        let bottom = e.whole_link("words", " 0".bytes())
+        let h = e.link_over("words", EngineChainAt { blob: bottom, links: 3 }, " 1".bytes())
+        same("${e.chain_at("words", h)!.whole}", "false")
+    }
+}
+
+/// The place `p` as learned the `t`th time it was.
+fn learned(p: int, t: int) -> EngineNode { EngineNode { place: p, answer: hash("${p} ${t}".bytes()), reads: [p + 1], sure: true } }
+
+/// What a process knows at the turn `t`: it learned, doubted and lost other places than at the turn before, some of them again.
+fn known_at(t: int) -> EngineOver {
+    let some = (by: int, of: int) -> [p for p in 0..12 if (p * by + t * of) % 5 < 2]
+    EngineOver {
+        fresh: [hash("fresh ${i}".bytes()) for i in 0..t],
+        learned: [learned(p, (p + t) / 3) for p in some(3, 2)],
+        suspects: some(2, 3),
+        gone: some(1, 4),
+    }
+}
+
+/// `over` in one spelling, whatever order it holds its places in.
+fn spelled_over(over: EngineOver) -> string {
+    let nodes = [n for p in 0..12 for n in over.learned if n.place == p]
+    let listed = (of: List<int>) -> [p for p in 0..12 for q in of if q == p]
+        .map((p) -> "${p}")
+        .join(" ")
+    "${over.fresh.map(it.spelled()).join(" ")} | ${nodes.map((n) -> "${n.place}:${n.answer.spelled()}").join(" ")} | ${listed(over.suspects)} | ${listed(over.gone)}"
+}
+
+/// `a` then `b`, over whatever `a` lies over.
+fn both_moved(a: EngineOverMoved, b: EngineOverMoved) -> EngineOverMoved { EngineOverMoved { added: a.added.then(b), left: a.left.and(b.left) } }
+
+spec "what moved, and what moved after it" {
+    then "taken together they come to what each laid after the other does, from every turn and over every run of turns" {
+        let nothing = EngineOverMoved { added: EngineOver {}, left: EngineLeft {} }
+        same(
+            ["${from} to ${to}" for from in 0..12 for to in from..12 for all in [
+                [known_at(t + 1).since(known_at(t))! for t in from..to]
+                    .fold(nothing, (a, b) -> both_moved(a, b)),
+            ] if spelled_over(known_at(from).then(all)) != spelled_over(known_at(to))]
+                .join(", "),
+            "",
+        )
+    }
+}
+
+spec "besides told over a base" {
+    then "a world told only in the base stands through a compaction, however long the chain grows" {
+        let dir = EnginePath("${run_base()}/chain")
+        let a = ran(dir, "x", "1")
+        let anew = told_of(dir)
+        let after_one = ran(dir, "x", "22")
+        let _ = ran(dir, "x", "333")
+        let _ = ran(dir, "x", "4444", true)
+        let one = holds(dir, a)
+        let marked = chain_marked(dir)
+        let _ = ran(dir, "x", "55555")
+        let _ = ran(dir, "x", "666666", true)
+        let verdict = facts(
+            {
+                "the same world was asked": a == after_one,
+                "a frontier laid anew leaves its besides to its columns (${anew})": anew == "1, 0, 2",
+                "a base's world stands three links on": one,
+                "a compaction marks every blob of the chain (${marked})": marked == "2 of 2",
+                "it stands past another": holds(dir, a),
+                "five builds on, one link over it tells of the two worlds each build checked (${told_of(dir)})": told_of(dir) == "2, 2, 2",
+            },
+        )
+        let _ = removed_tree(run_base())
+        verdict
+    }
+}
+
+spec "a frontier edited again and again" {
+    then "sixty builds that each move a world stand as a few links, and one that moves nothing works nothing" {
+        let dir = EnginePath("${run_base()}/often")
+        let _ = ran(dir, "x", "1")
+        let words = (i: int) -> ["y" for _j in 0..i % 7 + 1].join("")
+        let worlds = [ran(dir, words(i), "1") for i in 1..61]
+        let links = links_of(dir)
+        let again = ran(dir, words(60), "1")
+        let verdict = facts(
+            {
+                "eight links or fewer (${links})": links <= 8,
+                "each world is the one its source says": [i for i in 7..60 if worlds[i] != worlds[i - 7]].is_empty() &&
+                    worlds.distinct().length == 7,
+                "and the last stands": again == worlds[59] && holds(dir, again),
+            },
+        )
+        let _ = removed_tree(run_base())
+        verdict
+    }
+}
+
+/// The frontier `w` in the store in `dir` taken up: how many answers hold blobs kept beside them as this process knows.
+fn taken(dir: EnginePath) -> string {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions())
+    e.resumed("w")
+    "${e.beside.get().values().filter(!it.is_empty()).length}"
+}
+
+spec "a frontier taken up" {
+    then "reads none of its besides: they are read where a whole is told" {
+        let dir = EnginePath("${run_base()}/taken")
+        let _ = ran(dir, "x", "1")
+        let _ = ran(dir, "x", "22")
+        let verdict = same(taken(dir), "0")
+        let _ = removed_tree(run_base())
+        verdict
+    }
+}

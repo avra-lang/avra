@@ -1,0 +1,212 @@
+// A question is no wider than what moves with it: which are refused, what licenses one, and what a package owes.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.annotations.generated.{AvraGenerated, AvraMade, generating, per_ask}
+use owed.{OWED}
+use package.{AvraPackage, AvraSources}
+
+/// The engine as a program under judgement reads it.
+const ENGINE: string = "export fn question() {}\nexport fn input() {}\nexport fn by_key() {}\nexport fn whole(_why: string) {}\n"
+
+/// `@std.meta` as a generator reads it: a directive declares.
+const META: string = "export trait Declares {}\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n\nimpl Directive { fn woven() -> string { self.name } }\n\nexport type Fn = { name: string }\n"
+
+/// The engine whose `question` wraps the fn it marks.
+const WRAPPING: string = "use @std.meta.{Directive, Fn}\n\nexport fn question(f: Fn) -> Directive { Directive { name: f.name } }\n"
+
+const MARKS: string = "use @std.engine.{question, input, by_key, whole}\n\n"
+
+/// What `check` says of a package of the file `path` holding `text`, which owes `owed`: each kind and its place.
+fn said_at(path: string, text: string, owed: string, marks: string = ENGINE) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/lib.av"), META)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    ctx.engine.buffered(EnginePlace.Package("@std.engine").at("src/lib.av"), marks)
+    AvraPackage { name: "@std.engine" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    ctx.engine.buffered(EnginePlace.Package("t").at(path), text)
+    ctx.engine
+        .buffered(EnginePlace.Package("t").at("avra.toml"), "[package]\nname = \"t\"\nversion = \"0.0.1\"\n")
+    ctx.engine.buffered(EnginePlace.Package("t").at(OWED), "[annotations]\n${owed}")
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: [path] })
+    t.checked().map((s) -> "${s.voice.kind?.word ?? ""}@${s.span.from}").join(" ")
+}
+
+/// What is said of `text`, read under the engine's marks, nothing owed: each kind and where in `text` it stands.
+fn said(text: string) -> string { said_at("src/a.av", "${MARKS}${text}", "") }
+
+/// Where a refusal of the kind `word` at the start of a text stands.
+fn first(word: string) -> string { "annotations.${word}@${MARKS.length}" }
+
+spec "a question that answers a map" {
+    then "is refused, and so is one that may be absent or fail" {
+        all_of(
+            [
+                same(said("@question\nfn q() -> Map<string, int> { {} }\n"), first("map_whole")),
+                same(said("@question\nfn q() -> Map<string, int>? { null }\n"), first("map_whole")),
+                same(said("@input\nfn q() -> Map<string, int> { {} }\n"), first("map_whole")),
+                same(
+                    said("@question\nfn q() -> Result<Map<string, int>, string> { .Err(\"\") }\n"),
+                    first("map_whole"),
+                ),
+            ],
+        )
+    }
+    then "is refused by the type an alias names" {
+        same(
+            said("@question\nfn q() -> Homes { {} }\nalias Homes = Map<string, int>\n"),
+            first("map_whole"),
+        )
+    }
+    then "stands where it is read by key, or says why it is walked, and not where it says nothing" {
+        all_of(
+            [
+                same(said("@question\n@by_key\nfn q() -> Map<string, int> { {} }\n"), ""),
+                same(
+                    said("@question\n@whole(\"all of it\")\nfn q() -> Map<string, int> { {} }\n"),
+                    "",
+                ),
+                same(
+                    said("@question\n@whole(\"\")\nfn q() -> Map<string, int> { {} }\n"),
+                    first("map_whole"),
+                ),
+            ],
+        )
+    }
+    then "a method is refused at its own mark" {
+        let before = "type T = { n: int }\n\nimpl T {\n    fn plain() -> Map<string, int> { {} }\n    "
+        same(
+            said("${before}@question\n    fn q() -> Map<string, int> { {} }\n}\n"),
+            "annotations.map_whole@${MARKS.length + before.length}",
+        )
+    }
+}
+
+spec "a question whose written body the engine moves aside" {
+    then "a fn is refused by its own name, at its own mark, and is owed by it" {
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated
+                .Made([AvraMade { text: "@wraps\nfn q() -> Map<string, int> { q\$body() }\n" }]),
+        )
+        let text = "use @std.engine.{question}\n\n@question\nfn q() -> Map<string, int> { {} }\n"
+        all_of(
+            [
+                same(said_at("src/a.av", text, "", WRAPPING), "annotations.map_whole@28"),
+                same(said_at("src/a.av", text, "map_whole = [\"q\"]\n", WRAPPING), ""),
+            ],
+        )
+    }
+    then "a method is, by its type's name and its own" {
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated
+                .Made([AvraMade { text: "@wraps\nfn m() -> Map<string, int> { self.m\$body() }\n" }]),
+        )
+        let text = "use @std.engine.{question}\n\ntype T = { n: int }\nimpl T {\n    @question\n    fn m() -> Map<string, int> { {} }\n}\n"
+        same(said_at("src/a.av", text, "map_whole = [\"T.m\"]\n", WRAPPING), "")
+    }
+}
+
+spec "a question asked by a list or a map" {
+    then "is refused once, whatever its answer is read by" {
+        all_of(
+            [
+                same(
+                    said("@question\nfn q(n: int, xs: List<int>, ys: List<int>) -> int { n }\n"),
+                    first("key_whole"),
+                ),
+                same(
+                    said("@question\nfn q(m: Map<string, int>) -> int { 1 }\n"),
+                    first("key_whole"),
+                ),
+                same(said("@question\nfn q(xs: List<int>?) -> int { 1 }\n"), first("key_whole")),
+                same(
+                    said("@question\n@by_key\nfn q(xs: List<int>) -> Map<string, int> { {} }\n"),
+                    first("key_whole"),
+                ),
+            ],
+        )
+    }
+    then "stands where it says why" { same(said("@question\n@whole(\"a digest of all\")\nfn q(xs: List<int>) -> int { 1 }\n"), "") }
+}
+
+/// The engine whose questions asked by a key want a seat nothing fills.
+const ALONE: string = "export type EngineAskedByKeyOrMarkedWhole = { name: string }\n"
+
+/// What is said of `text`, which reads that seat's type.
+fn alone_said(text: string) -> string { said_at("src/a.av", "use @std.engine.{EngineAskedByKeyOrMarkedWhole}\n\n${text}", "", ALONE) }
+
+/// Where `whole_asked` is said of the text `at` of `text`, and nowhere else.
+fn asked_at(text: string, at: string) -> string { "annotations.whole_asked@${"use @std.engine.{EngineAskedByKeyOrMarkedWhole}\n\n".length + text.index_of(at)}" }
+
+spec "a question asked by its key alone" {
+    let homes = "fn homes(part: int, alone: EngineAskedByKeyOrMarkedWhole) {}\n\n"
+    let plain = "${homes}fn f() { homes(7) }\n"
+    let keyed = "${homes}fn f() { homes(7, \"k\") }\n"
+    let named = "${homes}fn f() { homes(part: 7) }\n"
+    let method = "type T = { n: int }\n\nimpl T {\n    fn homes(alone: EngineAskedByKeyOrMarkedWhole) {}\n}\n\nfn f(t: T) { t.homes() }\n"
+    then "is refused once where its written name is called, whatever is handed" {
+        all_of(
+            [
+                same(alone_said(plain), asked_at(plain, "(7)")),
+                same(alone_said(keyed), asked_at(keyed, "\"k\"")),
+                same(alone_said(named), asked_at(named, "(part: 7)")),
+                same(alone_said(method), asked_at(method, ".homes()")),
+            ],
+        )
+    }
+    then "is no other fn that wants a seat of its own by that name" {
+        let own = "type EngineAskedByKeyOrMarkedWhole = { name: string }\n\nfn homes(alone: EngineAskedByKeyOrMarkedWhole) {}\n\nfn f() { homes() }\n"
+        same(said_at("src/a.av", own, "", ALONE), "closures.unfilled_seat@${own.index_of("() }")}")
+    }
+}
+
+spec "what is no question of the engine's" {
+    then "a plain fn, one marked by another's `question`, and a test's own" {
+        all_of(
+            [
+                same(said("fn q(xs: List<int>) -> Map<string, int> { {} }\n"), ""),
+                same(
+                    said_at(
+                        "src/a.av",
+                        "fn question() {}\n\n@question\nfn q(xs: List<int>) -> int { 1 }\n",
+                        "",
+                    ),
+                    "",
+                ),
+                same(
+                    said_at(
+                        "src/tests/a_spec.av",
+                        "${MARKS}@question\nfn q(xs: List<int>) -> int { 1 }\n",
+                        "",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "what a package owes" {
+    let text = "${MARKS}@question\nfn q(xs: List<int>) -> Map<string, int> { {} }\n\ntype T = { n: int }\nimpl T {\n    @question\n    fn m() -> Map<string, int> { {} }\n}\n"
+    then "holds back each law by the question's name, and that law alone" {
+        all_of(
+            [
+                same(
+                    said_at("src/a.av", text, "map_whole = [\"q\", \"T.m\"]\nkey_whole = [\"q\"]\n"),
+                    "",
+                ),
+                same(
+                    said_at("src/a.av", text, "map_whole = [\"q\", \"T.m\"]\n"),
+                    first("key_whole"),
+                ),
+            ],
+        )
+    }
+    then "a name that breaks nothing any more is refused at the manifest's head" {
+        let one = "${MARKS}@question\nfn q() -> int { 1 }\n"
+        same(said_at("src/a.av", one, "map_whole = [\"q\"]\n"), "owed.nothing@0")
+    }
+}

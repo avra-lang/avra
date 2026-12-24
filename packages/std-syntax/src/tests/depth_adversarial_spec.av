@@ -1,0 +1,62 @@
+// Attacks on how deep a parse goes: input built to nest past any stack, in rules and in an operator fold, read as one
+// error where the bound is passed — never a crash — and alike interpreted and compiled.
+use @std.test.{facts, same}
+use green.{SyntaxTree}
+use parser.{DEPTH, SyntaxParser}
+use pattern.{run, whitespace}
+use shape.{fold, ref, right, shape}
+use syntax.{rule, syntax, token}
+
+syntax Dn {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule value { shape: shape { list | power } }
+    rule list { shape: shape { "[" value % "," "]" } }
+    rule power { shape: fold(ref(atom), [right(["^"])]) }
+    rule atom { shape: shape { number } }
+}
+
+const DN: SyntaxParser = Dn.compiled()
+
+/// `n` copies of `s`.
+fn times(s: string, n: int) -> string { [s for _i in 0..n].join("") }
+
+/// What a parse of `source` says of its errors.
+fn said(source: string) -> List<string> {
+    let t = DN.parsed(source)
+    [DN.said(Dn, t, e) for e in t.errors()]
+}
+
+spec "syntax depth — attacks" {
+    then "fifty thousand open lists print back, broken at the bound, saying so" {
+        let source = times("[", 50000) + times("]", 50000)
+        let t = DN.parsed(source)
+        facts(
+            {
+                "prints back": t.printed() == source,
+                "broken": t.broken(),
+                "said": said(source)
+                    .contains("nested too deeply to read — past ${DEPTH} rules under way at once"),
+            },
+        )
+    }
+    then "fifty thousand right-binding operators print back" {
+        let source = times("1 ^ ", 50000) + "1"
+        DN.parsed(source).printed() == source
+    }
+    then "a nesting well within the bound — two frames a list, a list in a list — parses whole" {
+        let source = times("[", DEPTH / 4) + "1" + times("]", DEPTH / 4)
+        !DN.parsed(source).broken()
+    }
+    then "the compiled rules meet the bound alike" {
+        let deep = times("[", 3000) + times("]", 3000)
+        let chain = times("1 ^ ", 3000) + "1"
+        facts(
+            {
+                "lists": alike(parse_dn(deep), DN.parsed(deep)),
+                "operators": alike(parse_dn(chain), DN.parsed(chain)),
+            },
+        )
+    }
+}

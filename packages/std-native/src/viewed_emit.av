@@ -1,0 +1,250 @@
+//! A LIST OPENED ONCE, as the machine meets it: `Ins.Viewed` tests the list and fetches its length and where its cells
+//! lie, and each row that meets an open list's cells is a compare, a load or a store by those two, never the runtime's.
+use @std.ir.{Meets, Reg, ViewUse}
+
+/// An open list: how many cells it has, and where they lie.
+export type OpenList = { length: ptr, cells: ptr }
+
+/// A box's header and a list's, by the place of each part (runtime/avra_box.h).
+const HEADER_KIND: int = 1
+const HEADER_COUNT: int = 2
+const LIST_LENGTH: int = 1
+const LIST_CELLS: int = 2
+const LIST_MARKS: int = 3
+
+/// The kind word of a list with no flag, under the bits that hold its kind and its flags.
+const KIND_AND_FLAGS: int = 65535
+const PLAIN_LIST: int = 1
+
+/// The word that is not zero where the runtime checks each count: no list is opened then, so each check is made.
+const GUARD_ON: string = "avra_rc_guard_on"
+
+/// LLVMIntPredicate codes (llvm-c/Core.h), by name.
+const INT_EQ: int = 32
+const INT_NE: int = 33
+const INT_ULT: int = 36
+
+impl Emit {
+    /// `dst` is `list` where it may be met so for `need`, its length and its cells' place kept; else null.
+    mut fn list_opened(dst: Reg, list: Reg, need: ViewUse) {
+        let box = self.vals[list.index]
+        let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
+        let zero = self.word(0)
+        let looked = avra_llvm_append_basic_block(self.lc, self.fn_val, "looked")
+        let opened = avra_llvm_append_basic_block(self.lc, self.fn_val, "opened")
+        let met = avra_llvm_append_basic_block(self.lc, self.fn_val, "met")
+        let before = avra_llvm_get_insert_block(self.b)
+        let _ = avra_llvm_build_cond_br(
+            self.b,
+            avra_llvm_build_icmp(self.b, INT_NE, box, none, "there"),
+            looked,
+            met,
+        )
+        avra_llvm_position_at_end(self.b, looked)
+        let _ = avra_llvm_build_cond_br(self.b, self.may_open(box, need), opened, met)
+        avra_llvm_position_at_end(self.b, opened)
+        let length = avra_llvm_build_load(
+            self.b,
+            avra_llvm_int64_type(self.lc),
+            self.list_part(box, LIST_LENGTH),
+            "length",
+        )
+        let cells = avra_llvm_build_load(
+            self.b,
+            avra_llvm_pointer_type(self.lc),
+            self.list_part(box, LIST_CELLS),
+            "cells",
+        )
+        let _ = avra_llvm_build_br(self.b, met)
+        avra_llvm_position_at_end(self.b, met)
+        let from = [before, looked, opened]
+        self.define(self.merged([none, none, box], from))
+        self
+            .opened
+            .set(
+                dst.index,
+                OpenList {
+                    length: self.merged([zero, zero, length], from),
+                    cells: self.merged([none, none, cells], from),
+                },
+            )
+    }
+
+    /// The value the block built next holds, `values` as it is come to `from` each block.
+    fn merged(values: List<ptr>, from: List<ptr>) -> ptr {
+        let phi = avra_llvm_build_phi(self.b, avra_llvm_type_of(values[0]), "met")
+        for j, v in values { avra_llvm_add_incoming(phi, v, from[j]) }
+        phi
+    }
+
+    /// Whether the list `box` may be met for `need`.
+    fn may_open(box: ptr, need: ViewUse) -> ptr {
+        let narrow = avra_llvm_int32_type(self.lc)
+        let guard = avra_llvm_build_load(
+            self.b,
+            narrow,
+            avra_llvm_runtime_byte(self.m, GUARD_ON),
+            "guard",
+        )
+        let unguarded = avra_llvm_build_icmp(
+            self.b,
+            INT_EQ,
+            guard,
+            avra_llvm_const_int(narrow, 0, 0),
+            "unguarded",
+        )
+        match need {
+            .Read -> unguarded,
+            .Set -> self.both(unguarded, self.untold(box)),
+            .Own -> {
+                let count = avra_llvm_build_load(
+                    self.b,
+                    narrow,
+                    self.header_part(box, HEADER_COUNT),
+                    "count",
+                )
+                let alone = avra_llvm_build_icmp(
+                    self.b,
+                    INT_EQ,
+                    count,
+                    avra_llvm_const_int(narrow, 1, 0),
+                    "alone",
+                )
+                self.both(unguarded, self.both(alone, self.untold(box)))
+            },
+        }
+    }
+
+    /// Whether a cell of the list `box` may be written with nothing to tell: it is counted, no flag is set on it, and it
+    /// keeps no marks.
+    fn untold(box: ptr) -> ptr {
+        let narrow = avra_llvm_int32_type(self.lc)
+        let kind = avra_llvm_build_load(self.b, narrow, self.header_part(box, HEADER_KIND), "kind")
+        let plain = avra_llvm_build_and(
+            self.b,
+            kind,
+            avra_llvm_const_int(narrow, KIND_AND_FLAGS, 0),
+            "kind",
+        )
+        let marks = avra_llvm_build_load(
+            self.b,
+            avra_llvm_pointer_type(self.lc),
+            self.list_part(box, LIST_MARKS),
+            "marks",
+        )
+        let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
+        self
+            .both(
+                avra_llvm_build_icmp(
+                    self.b,
+                    INT_EQ,
+                    plain,
+                    avra_llvm_const_int(narrow, PLAIN_LIST, 0),
+                    "plain",
+                ),
+                avra_llvm_build_icmp(self.b, INT_EQ, marks, none, "unmarked"),
+            )
+    }
+
+    fn both(a: ptr, b: ptr) -> ptr { avra_llvm_build_and(self.b, a, b, "both") }
+
+    fn word(n: int) -> ptr { avra_llvm_const_int(avra_llvm_int64_type(self.lc), n, 0) }
+
+    /// Where part `k` of the list `box` lies.
+    fn list_part(box: ptr, k: int) -> ptr {
+        let i64t = avra_llvm_int64_type(self.lc)
+        let p = avra_llvm_pointer_type(self.lc)
+        self.stepped_to(self.struct_of([i64t, i64t, p, p, p]), box, [self.word(0), self.narrow(k)])
+    }
+
+    /// Where part `k` of the header before `box` lies.
+    fn header_part(box: ptr, k: int) -> ptr {
+        let narrow = avra_llvm_int32_type(self.lc)
+        self
+            .stepped_to(self.struct_of([narrow, narrow, narrow, narrow]), box, [self.word(-1), self.narrow(k)])
+    }
+
+    fn narrow(k: int) -> ptr { avra_llvm_const_int(avra_llvm_int32_type(self.lc), k, 0) }
+
+    fn struct_of(parts: List<ptr>) -> ptr {
+        let types = avra_llvm_type_array_new(parts.length)
+        for j, t in parts { avra_llvm_type_array_set(types, j, t) }
+        let made = avra_llvm_struct_type(self.lc, types, parts.length)
+        avra_llvm_type_array_free(types)
+        made
+    }
+
+    /// The address `steps` on from `at`, which is laid `ty`.
+    fn stepped_to(ty: ptr, at: ptr, steps: List<ptr>) -> ptr {
+        let row = avra_llvm_value_array_new(steps.length)
+        for j, s in steps { avra_llvm_value_array_set(row, j, s) }
+        let to = LLVMBuildInBoundsGEP2(self.b, ty, at, row, steps.length, "at")
+        avra_llvm_value_array_free(row)
+        to
+    }
+
+    /// The row `callee` met through an open list, where its first seat is one; whether it was.
+    mut fn opened_row(dst: Reg?, callee: string, args: List<Reg>) -> bool {
+        if self.opened.is_empty() { return false }
+        let first? = args.first() else { return false }
+        let list? = self.opened.get(first.index) else { return false }
+        let row? = self.rt.get(callee) else { return false }
+        let words = self.rt_args(callee, args)
+        match row.meets {
+            .Whole -> { return false },
+            .Length -> self.define(self.elements(list, words.get(1))),
+            .Holds -> {
+                let there = avra_llvm_build_icmp(
+                    self.b,
+                    INT_ULT,
+                    words[1],
+                    self.elements(list, words.get(2)),
+                    "holds",
+                )
+                self
+                    .define(
+                        self
+                            .answered_as(
+                                dst!,
+                                avra_llvm_build_zext(
+                                    self.b,
+                                    there,
+                                    avra_llvm_int64_type(self.lc),
+                                    "holds",
+                                ),
+                            ),
+                    )
+            },
+            .Reads -> self.define(self.answered_as(dst!, self.cell_of(list, words[1]))),
+            .Counts -> {
+                self
+                    .define(
+                        avra_llvm_build_int_to_ptr(
+                            self.b,
+                            self.cell_of(list, words[1]),
+                            avra_llvm_pointer_type(self.lc),
+                            "held",
+                        ),
+                    )
+                self.retained(dst!)
+            },
+            .Writes -> { let _ = avra_llvm_build_store(self.b, words[2], self.cell_at(list, words[1])) },
+        }
+        true
+    }
+
+    /// The word a row answers, as the register `dst` holds it.
+    fn answered_as(dst: Reg, word: ptr) -> ptr { self.unworded(slot_form(self.layouts[dst.index]), word) }
+
+    /// How many elements the open `list` has, each `stride` words where one is said.
+    fn elements(list: OpenList, stride: ptr?) -> ptr {
+        if stride == null { return list.length }
+        avra_llvm_build_sdiv(self.b, list.length, stride!, "elements")
+    }
+
+    fn cell_at(list: OpenList, i: ptr) -> ptr { self.stepped_to(avra_llvm_int64_type(self.lc), list.cells, [i]) }
+
+    fn cell_of(list: OpenList, i: ptr) -> ptr {
+        avra_llvm_build_load(self.b, avra_llvm_int64_type(self.lc), self.cell_at(list, i), "cell")
+    }
+}

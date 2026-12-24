@@ -1,0 +1,402 @@
+//! `wisp2 affected` — THE SUITES A CHANGE OWES, DERIVED. The files a change touched since `<base>` (the tree's
+//! merge-base with its trunk where none is named; the working tree's own edits and new files besides) name the
+//! packages they stand in, and every package reaching one joins, until the set stops growing: by a manifest's
+//! `[dependencies]` row or a `use @std.<x>` in any of its files, its tests' too, since a suite exercises what it
+//! imports. A change to any test owes the suite that holds every test to a law. A change inside THE NEW COMPILER —
+//! a package avra3's library is made of, or the runtime it links — owes every suite, since the new compiler builds
+//! every one. The OLD compiler's packages owe nothing: `cli`, what reaches it, and what outside the new compiler only
+//! they reach. Suites are ordered by how much of the new compiler each one's library reaches, most first.
+//!
+//! `--run` runs each by build/avra2 under tools/watch.sh, as many at once as the machine holds, and judges each against
+//! `tools/affected.baseline`, the suites known red: a suite newly red fails, and so does a known one whose count moved
+//! or that went green — until its line says so. Where the change reached the new compiler, `--run` then builds avra3 from
+//! the tree and judges what it costs (`measure`) and whether it is right (`prove`).
+//!
+//!     wisp2 affected [<base>]          the suites owed, in the order they start
+//!     wisp2 affected [<base>] --run    each run and judged
+use @std.cli.{CliResult, Runnable, arg, command, flag}
+use @std.io.{exists, is_dir, list_dir, make_dirs, text_at, write_text}
+use @std.path.{file_name, joined_path, normalized}
+use @std.process.{Command, Outcome, Streams, parallel}
+use @std.process.at_once.{processes_at_once}
+use @std.text.{parse_int, text_before}
+use @std.toml.{TomlDoc, parse_toml, toml_field, toml_text}
+use commands.measure.{costs_judged}
+use commands.prove.{asked_for, commits_made, proven}
+use commands.steps.{git_said, printed, run_of, step, told, tree_root}
+use runs.way.{STANDING, standing_compiler}
+
+type AffectedCmd = {}
+
+impl Runnable for AffectedCmd {
+    fn run(args: CliResult) -> int {
+        let base = args.arg("base")
+        if args.has_flag("run") {
+            told("affected --run", "the suites a change owes, each run and judged", () -> ran(base))
+        } else {
+            told("affected", "the suites a change owes", () -> listed(base))
+        }
+    }
+}
+
+export command affected {
+    description: "The suites a change owes — its packages and every package reaching them, or every suite when the new compiler changed"
+    flags: [run]
+    args: [base]
+    run: AffectedCmd {}
+}
+
+export arg base {
+    description: "the commit the change is read against (default: the tree's merge-base with its trunk)"
+}
+
+export flag run {
+    description: "run each suite owed by build/avra2 under tools/watch.sh, judged against tools/affected.baseline"
+}
+
+/// Where the packages stand; the new compiler's package and the old one's; the runtime every program links; the
+/// package whose suite holds every test of the tree to a law (`waits_law`), so a change to any test owes it; the
+/// suites known red; where what each suite said is kept.
+const PACKAGES = "packages"
+const NEW_COMPILER = "avra3"
+const OLD_COMPILER = "cli"
+const RUNTIME = "runtime/"
+const TESTS_JUDGE = "wisp"
+const BASELINE = "tools/affected.baseline"
+const LOGS = "build/affected"
+
+/// A package of the tree: its directory under `packages/`, the packages its library reaches, the packages any of its
+/// files reach, whether it carries a suite — a file of specs, or a program beside its `.expected` — and how large its
+/// library's own files are, in octets.
+type Package = { dir: string, library: List<string>, reaches: List<string>, suite: bool, octets: int }
+
+/// The word a `use @std.<word>` names a package by.
+type Worded = { word: string, dir: string }
+
+/// The packages one file reaches, whether it is a test's, and how large it is.
+type FileReach = { test: bool, reaches: List<string>, octets: int }
+
+/// What a change owes: the suites, in the order they start; whether the new compiler changed; the old compiler's
+/// packages left out; how many files and packages were read; and the suites each is `alike`.
+export type Owed = {
+    suites: List<string>,
+    compiler: bool,
+    old: List<string>,
+    files: int,
+    packages: int,
+    alike: Map<string, List<string>>,
+}
+
+/// A suite known red: its package, its count of failures (`broken` where it never counts them), and why.
+type Known = { dir: string, failed: string, why: string }
+
+/// A suite run: its package, its failures as a baseline line spells them (empty where none), and what it said.
+type Ran = { dir: string, failed: string, said: string, took_ms: int }
+
+/// The suites owed, each said.
+fn listed(base: string) -> Result<string, string> {
+    let o = derived(base)?
+    for s in o.suites { println("    ${s}") }
+    .Ok(summary(o))
+}
+
+/// The suites owed, run at once as far as the machine holds, each judged against the baseline.
+fn ran(base: string) -> Result<string, string> {
+    let o = step("derive", () -> derived(base))?
+    let known = baseline()?
+    let runs = step("run", () -> suites_ran(o.suites))?
+    let _ = make_dirs(LOGS) catch { fail "${LOGS} could not be made" }
+    for r in runs { let _ = write_text(log_of(r.dir), r.said) catch { fail "${log_of(r.dir)} could not be written" } }
+    for r in runs { println("    ${mark(r, known)} ${r.dir}  ${r.took_ms / 1000}s${spelled_failures(r)}") }
+    let wrong = [w for r in runs for w in judged(r, known)]
+    if !wrong.is_empty() { fail "${wrong.join("\n\n  ✗ ")}" }
+    let measures = if o.compiler { "; ${measured()?}" } else { "" }
+    "${summary(o)} — ${runs.filter(it.failed.is_empty()).length} green, ${runs.filter(!it.failed.is_empty()).length} known red${measures}"
+}
+
+/// What the new compiler costs, held to its limits, and whether every way of building with it agrees: owed by a change that reached it, avra3 built from the tree first.
+fn measured() -> Result<string, string> {
+    let avra3 = step("avra3", () -> compiler_built())?
+    "${costs_judged(avra3)?}; ${proven(asked_for([], commits_made())?, avra3, tree_root()?)?}"
+}
+
+/// avra3 built from the tree where it does not stand, and where it stands.
+fn compiler_built() -> Result<string, string> { standing_compiler(tree_root()?, STANDING) }
+
+/// `names` in byte order, so what is listed of them reads the same on every machine.
+fn in_order(names: List<string>) -> List<string> {
+    names
+        .fold(
+            [],
+            (done: List<string>, n: string) -> [d for d in done if text_before(d, n)]
+                .concat([n])
+                .concat([d for d in done if !text_before(d, n)]),
+        )
+}
+
+/// What a run examined and what it owes, in a line.
+fn summary(o: Owed) -> string {
+    let why = if o.compiler { " — the new compiler changed, so every suite" } else { "" }
+    "${o.files} file(s) changed, ${o.packages} package(s) read, the old compiler's ${o.old.length} left out (${in_order(o.old).join(", ")}): ${o.suites.length} suite(s) owed${why}"
+}
+
+/// What the change since `base` owes, read from the tree.
+export fn owed_since(base: string) -> Result<Owed, string> { derived(base) }
+
+/// What the change since `base` owes, read from the tree.
+fn derived(base: string) -> Result<Owed, string> {
+    let since = if base.is_empty() { trunk_base()? } else { base }
+    let tree = tree_packages()
+    if tree.is_empty() { fail "read no package under ${PACKAGES}/ — run it from the tree's root" }
+    .Ok(owed(tree, changed_since(since)?))
+}
+
+/// What a change to `files` owes, over the packages `tree`.
+fn owed(tree: List<Package>, files: List<string>) -> Owed {
+    let tested = files.any(it.contains("/tests/"))
+    let touched = [p.dir for p in tree if files.any(it.starts_with("${PACKAGES}/${p.dir}/")) || tested && p.dir == TESTS_JUDGE]
+    let compiler = made_of([NEW_COMPILER], tree)
+    let old = old_packages(tree, compiler)
+    let changed = touched.any((d) -> compiler.contains(d)) || files.any(it.starts_with(RUNTIME))
+    let reached = if changed { tree.map(it.dir) } else { reaching(touched, tree) }
+    let suites = [p for p in tree if p.suite && reached.contains(p.dir) && !old.contains(p.dir)]
+    Owed {
+        suites: suites
+            .sorted_by_key((p) -> 0 - made_of([p.dir], tree).filter((d) -> compiler.contains(d)).length)
+            .map(it.dir),
+        compiler: changed,
+        old: old,
+        files: files.length,
+        packages: tree.length,
+        alike: alike(suites, tree),
+    }
+}
+
+/// The others of `suites` each is alike: the sources both are built of are more than half of what either is, so what one's first
+/// file works out is most of what the other's would.
+fn alike(suites: List<Package>, tree: List<Package>) -> Map<string, List<string>> {
+    let built = [made_of([p.dir].concat(p.reaches), tree) for p in suites]
+    let octets = (dirs: List<string>) -> tree
+        .filter((p) -> dirs.contains(p.dir))
+        .map(it.octets)
+        .sum() ?? 0
+    let sizes = built.map((dirs) -> octets(dirs))
+    mut out: Map<string, List<string>> = {}
+    for i, p in suites {
+        out
+            .set(
+                p.dir,
+                [q.dir for k, q in suites if k != i &&
+                    2 * octets(built[i].filter((d) -> built[k].contains(d))) > [sizes[i], sizes[k]].max()!],
+            )
+    }
+    out
+}
+
+/// The old compiler's packages: `cli` and what reaches it, then every package outside the new compiler that only they
+/// reach.
+fn old_packages(tree: List<Package>, compiler: List<string>) -> List<string> {
+    closed(
+        reaching([OLD_COMPILER], tree),
+        (set) -> [p.dir for p in tree if !compiler.contains(p.dir) && only_reached_by(p.dir, set, tree)],
+    )
+}
+
+/// Whether `dir` is reached by some package, and only by those in `set`.
+fn only_reached_by(dir: string, set: List<string>, tree: List<Package>) -> bool {
+    let reachers = [p.dir for p in tree if p.dir != dir && p.reaches.contains(dir)]
+    !reachers.is_empty() && reachers.all((r) -> set.contains(r))
+}
+
+/// `from` and every package whose files reach one of them, until the set stops growing.
+fn reaching(from: List<string>, tree: List<Package>) -> List<string> {
+    closed(from, (set) -> [p.dir for p in tree if p.reaches.any((d) -> set.contains(d))])
+}
+
+/// `from` and every package their libraries reach, until the set stops growing.
+fn made_of(from: List<string>, tree: List<Package>) -> List<string> {
+    closed(from, (set) -> [d for p in tree if set.contains(p.dir) for d in p.library])
+}
+
+/// `from` grown by `step` until a step adds nothing.
+fn closed(from: List<string>, step: fn(List<string>) -> List<string>) -> List<string> {
+    let grown = from.concat(step(from).filter((d) -> !from.contains(d)).distinct())
+    if grown.length == from.length { from } else { closed(grown, step) }
+}
+
+/// Every package of the tree, in byte order.
+fn tree_packages() -> List<Package> {
+    let dirs = in_order([d for d in list_dir(PACKAGES) catch [] if exists(manifest_path(d))])
+    let words = [Worded { word: w!, dir: d } for d in dirs for w in [std_word(d)] if w != null]
+    dirs.map((d) -> package_of(d, words))
+}
+
+/// The package at `dir`, its files read.
+fn package_of(dir: string, words: List<Worded>) -> Package {
+    let files = files_under(joined_path(joined_path(PACKAGES, dir), "src"))
+    let rows = dependency_rows(dir)
+    let read = [file_reach(f, dir, words) for f in files if f.ends_with(".av")]
+    Package {
+        dir: dir,
+        library: rows.concat([d for r in read if !r.test for d in r.reaches]).distinct(),
+        reaches: rows.concat([d for r in read for d in r.reaches]).distinct(),
+        suite: files.any(it.ends_with("_spec.av") || it.ends_with(".expected")),
+        octets: read.filter(!it.test).map(it.octets).sum() ?? 0,
+    }
+}
+
+/// The file at `path` of the package at `dir`, by the packages other than that it imports by their `@std` word.
+fn file_reach(path: string, dir: string, words: List<Worded>) -> FileReach {
+    let text = text_at(path) ?? ""
+    FileReach {
+        test: path.contains("/tests/"),
+        reaches: [n.dir for line in text.split("\n") for w in [std_use(line)] if w != null for n in words if n.word == w! && n.dir != dir],
+        octets: text.length,
+    }
+}
+
+/// The word a `use @std.<word>…` line imports; none for any other line.
+fn std_use(line: string) -> string? {
+    let t = line.trim()
+    let head? = USE_HEADS.find((h) -> t.starts_with(h)) else { return null }
+    let rest = t.substring(head.length, t.length)
+    let word = rest
+        .substring(0, [rest.index_of("."), rest.index_of("{"), rest.length].filter(it >= 0).min() ?? 0)
+    if word.is_empty() { null } else { word }
+}
+
+/// How an import of a `@std` package begins.
+const USE_HEADS: List<string> = ["use @std.", "export use @std."]
+
+/// The packages a manifest's `[dependencies]` rows name by their `path`, as directories under `packages/`.
+fn dependency_rows(dir: string) -> List<string> {
+    [file_name(normalized(joined_path(joined_path(PACKAGES, dir), p!))) for e in manifest(dir)?.entries_of("dependencies") ?? [] for v in [toml_field(e.value, "path")] if v != null for p in [toml_text(v!)] if p != null]
+}
+
+/// The word a `use @std.<word>` names the package at `dir` by; none for a package outside `@std`.
+fn std_word(dir: string) -> string? {
+    let named? = manifest(dir)?.get("package", "name") else { return null }
+    let name? = toml_text(named) else { return null }
+    if !name.starts_with("@std/") { return null }
+    name.substring(5, name.length)
+}
+
+/// The manifest of the package at `dir`; none where it has none.
+fn manifest(dir: string) -> TomlDoc? {
+    let text? = text_at(manifest_path(dir)) else { return null }
+    parse_toml(text)
+}
+
+fn manifest_path(dir: string) -> string { joined_path(joined_path(PACKAGES, dir), "avra.toml") }
+
+/// The files under `dir`, hidden names skipped.
+fn files_under(dir: string) -> List<string> {
+    [f for n in list_dir(dir) catch [] if !n.starts_with(".") for f in files_at(joined_path(dir, n))]
+}
+
+fn files_at(path: string) -> List<string> { if is_dir(path) { files_under(path) } else { [path] } }
+
+/// The files the working tree changed since `base`: committed, uncommitted and new.
+fn changed_since(base: string) -> Result<List<string>, string> {
+    let diffed = printed(run_of("git", ["diff", "--name-only", base])?)?
+    let added = printed(run_of("git", ["ls-files", "--others", "--exclude-standard"])?)?
+    .Ok([f for f in diffed.split("\n").concat(added.split("\n")) if !f.is_empty()].distinct())
+}
+
+/// The tree's merge-base with its trunk: program's where it holds a commit main lacks, else main's.
+fn trunk_base() -> Result<string, string> {
+    let program = git_said(["merge-base", "HEAD", "origin/program"])
+    if program != null && git_said(["merge-base", "--is-ancestor", program!, "origin/main"]) == null { return .Ok(program!) }
+    let main? = git_said(["merge-base", "HEAD", "origin/main"]) else { fail "this tree's trunk is not known here (no origin/program or origin/main) — name a base" }
+    .Ok(main)
+}
+
+/// Each suite of `dirs` run by build/avra2 under the watchdog, as many at once as the machine holds.
+fn suites_ran(dirs: List<string>) -> Result<List<Ran>, string> {
+    let tree = tree_root()?
+    let cs = [suite_command(tree, d)? for d in dirs]
+    let outs = parallel(cs, processes_at_once()) catch { fail "the suites could not be run" }
+    .Ok([ran_of(d, outs[i]) for i, d in dirs])
+}
+
+/// The suite of the package at `dir` as a command: build/avra2 standing in it, under tools/watch.sh.
+fn suite_command(tree: string, dir: string) -> Result<Command, string> {
+    let at = joined_path(tree, joined_path(PACKAGES, dir))
+    let c = run_of(
+        "sh",
+        [
+            joined_path(tree, "tools/watch.sh"),
+            SUITE_CAP_MB,
+            joined_path(tree, "build/avra2"),
+            "test",
+        ],
+    )?
+    .Ok(c with { cwd: at, streams: Streams.Captured, env: c.env.with_var("AVRA_CWD", at) })
+}
+
+/// The memory a suite may grow to before the watchdog ends it.
+const SUITE_CAP_MB = "6000"
+
+/// A suite's outcome read: its failures summed over every package it ran, `broken` where it failed without counting.
+fn ran_of(dir: string, o: Outcome) -> Ran {
+    let said = "${o.out.stdout}${o.out.stderr}"
+    let counts = [n for line in said.split("\n") if line.contains(" failed, ") && line.contains(" passed in ") for n in [parse_int(line.trim().split(" ")[0]) ?? -1]]
+    let failed = counts.sum()
+    let spelled = when {
+        o.exit is .Clean && failed == 0 -> ""
+        counts.is_empty() || counts.contains(-1) -> "broken"
+        _ -> "${failed}"
+    }
+    Ran { dir: dir, failed: spelled, said: said, took_ms: o.took_ms }
+}
+
+/// What is wrong with `r` against the suites known red: nothing, or one finding.
+fn judged(r: Ran, known: List<Known>) -> List<string> {
+    let want = known.find(it.dir == r.dir)?.failed ?? ""
+    if r.failed == want { return [] }
+    if r.failed.is_empty() { return ["${r.dir}: green — strike its line in ${BASELINE}"] }
+    let was = if want.is_empty() { "newly red" } else { "where its line in ${BASELINE} says ${want}" }
+    [
+        "${r.dir}: ${r.failed} failed, ${was} — all it said is in ${log_of(r.dir)}, its last:\n${tail(r.said)}",
+    ]
+}
+
+/// How a run reads beside its name: passed, known red, or wrong.
+fn mark(r: Ran, known: List<Known>) -> string {
+    when {
+        !judged(r, known).is_empty() -> "✗"
+        r.failed.is_empty() -> "✓"
+        _ -> "·"
+    }
+}
+
+/// A run's failures as its line says them.
+fn spelled_failures(r: Ran) -> string { if r.failed.is_empty() { "" } else { "  ${r.failed} failed" } }
+
+/// Where all a suite said is kept.
+fn log_of(dir: string) -> string { "${LOGS}/${dir}.log" }
+
+/// The last lines of what a suite said.
+fn tail(said: string) -> string {
+    let lines = said.trim().split("\n")
+    lines.drop([lines.length - TAIL_LINES, 0].max() ?? 0).map("      ${it}").join("\n")
+}
+
+const TAIL_LINES = 16
+
+/// The suites known red, a line each: `<package> <failures|broken> — <why>`, `#` beginning a comment.
+fn baseline() -> Result<List<Known>, string> {
+    let text? = text_at(BASELINE) else { fail "no ${BASELINE} — it lists the suites known red, and may list none" }
+    let lines = [l.trim() for l in text.split("\n") if !l.trim().is_empty() && !l.trim().starts_with("#")]
+    let read = [known_of(l) for l in lines]
+    let bad = [l for i, l in lines if read[i] == null]
+    if !bad.is_empty() { fail "${BASELINE} holds a line that is not `<package> <failures|broken> — <why>`: ${bad[0]}" }
+    .Ok([k! for k in read])
+}
+
+/// A baseline line read; none where it is not one.
+fn known_of(line: string) -> Known? {
+    let words = line.split(" ")
+    if words.length < 4 || words[2] != "—" { return null }
+    Known { dir: words[0], failed: words[1], why: words.drop(3).join(" ") }
+}

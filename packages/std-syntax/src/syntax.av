@@ -1,0 +1,233 @@
+//! `@std.syntax` — a language declared once, as components: its tokens, its rules, where it starts. Everything else is
+//! derived from that declaration — first the parser (parser.av), whose one output is a lossless tree (green.av).
+use @std.meta.{Diagnostic, Directive, Named, derive, refuse}
+use columns.{Columns}
+use parts.{Parts}
+use pattern.{SyntaxPattern}
+use notation.{SyntaxBindsIn, SyntaxLowers, SyntaxMeans, SyntaxWritten}
+use shape.{SyntaxPart, SyntaxShape, SyntaxSpacing}
+
+/// A language, or a sublanguage a program embeds.
+export component syntax {
+    name: string
+    start: Ref<rule>
+    tokens: List<token> = []
+    rules: List<rule> = []
+    /// What a source may write that stands for other source of it, rewritten before it is read further.
+    sugars: List<sugar> = []
+    /// How its marks stand on a line, where it is printed.
+    spacing: SyntaxSpacing = SyntaxSpacing {}
+    /// A view type for each rule, reading its tree by the rule's own names (views.av).
+    fn declares(site: Named) -> List<Directive> { self.views(site).concat(self.compiled_rules(site)) }
+
+    /// What this language refuses, said where it is declared: a name nothing declares, a rule that reaches itself, a
+    /// choice one token cannot decide, and a name its view could not answer with one type.
+    fn check() -> List<Diagnostic> { self.refusals().map(refuse) }
+}
+
+/// A kind of token: what bytes make one, and whether it is trivia — kept in the tree, stepped over by the rules.
+export component token {
+    name: string
+    /// Whether the code generated for this language exports a const naming this token's id.
+    exported: bool = false
+    pattern: SyntaxPattern
+    trivia: bool = false
+    /// A line's end: read only where a line can end (`layout.av`).
+    breaks: bool = false
+    /// The words a `balanced` token stands after: lexed only where one of them, then its opener, came before.
+    after: List<string> = []
+}
+
+/// A rule: the shape of what it matches, and what to say where a parse of it fails.
+@derive(Columns)
+export component rule {
+    name: string
+    /// Whether the code generated for this language exports a const naming this rule's id.
+    exported: bool = false
+    shape: SyntaxShape
+    says: List<say> = []
+    /// Whether a node of this rule is a scope: what is defined in it is seen through the whole of it.
+    @column scope: bool = false
+    /// Whether what a node of this rule holds is another program's — a template's: no name in it is defined or referred to.
+    @column opaque: bool = false
+    /// Whether a node of this rule is a hole in a template: what it holds is this program's again, its names read.
+    @column unquoted: bool = false
+    /// The parts of its shape, by the names its view reads them by, that define a name in the nearest scope holding them.
+    @parts defines: List<string> = []
+    /// The parts of its shape that define a name in the scope holding this node, not in its own — a fn's name, seen beside it.
+    @parts names: List<string> = []
+    /// Whether what it defines is seen only after it — a `let`, read from the next statement on, never in its own value.
+    @column after: bool = false
+    /// The parts of its shape what it defines is seen only past — a `for`'s source, read before its binder stands.
+    @parts seen_past: List<string> = []
+    /// Whether what is defined directly inside a node of this rule, a scope, is seen through the whole of it, ahead of
+    /// its definition too, whatever `after` says — a block of declarations, which name each other ahead of their lines.
+    @column whole: bool = false
+    /// The parts of its shape that refer to a name.
+    @parts refers: List<string> = []
+    /// The parts of its shape whose text differs from that of each sibling of its rule under one node — a field's word
+    /// among its type's fields, a parameter's among its fn's.
+    @parts distinct: List<string> = []
+    /// The parts of its shape whose texts differ from each other's in one node — a `for`'s index and its element.
+    @parts apart: List<string> = []
+    /// The names a node of this rule defines for what it holds, no part writing them — an argument's `it`.
+    @column binds: List<string> = []
+    /// The names the nodes a part of its node reaches each define for what they hold, where its guards stand — an
+    /// argument of a call right after a member read binds `it` (`binding { it in argument when called, before.named }`).
+    binds_in: List<SyntaxBindsIn> = []
+    /// Whether a node of this rule, binding an implicit name as a call's argument, hides that name from what it holds —
+    /// a lambda handed as an argument names its own scope, never that call's `it`.
+    @column seals: bool = false
+    /// Whether what is named inside a node of this rule, directly or in the scope directly inside it, is a member of it,
+    /// reached through it and never by a bare name — an impl's and a trait's fns.
+    @column members: bool = false
+    /// Whether a node of this rule sees, of the names bound around it, none a run-time binding defines — a fn body sees
+    /// declarations, never the values around it.
+    @column floors: bool = false
+    /// Whether what this rule defines is a run-time binding — a value, hidden from a floor's holdings.
+    @column runtime: bool = false
+    /// Whether a node of this rule holding nothing takes its type from what reads it: void — an empty block — where
+    /// nothing does, else its default's type, and refused where it is read and nothing says, or is wanted as another.
+    @column vacant: bool = false
+    /// Whether its brackets hold no space inside (`{"a": 1}`).
+    tight: bool = false
+    /// Whether a list of its own a line may part keeps the form it was written in: one line, or an item a line.
+    written: bool = false
+    /// Whether each of its parts after the first is measured from its line's indent, whatever stands before it there.
+    alone: bool = false
+    /// Those of its own brackets that stay on one line however wide what they hold, by the literal that opens each.
+    inline: List<string> = []
+    /// The literals a step of its chain begins a line at, where the chain is too long for one.
+    leads: List<string> = []
+    /// The roles this rule plays that a `within` names in place of a rule — each body a `return` may leave.
+    plays: List<string> = []
+    /// The rules one of which must hold a node of this rule — `return` within a fn — each named, or by a role it plays;
+    /// none where it stands anywhere.
+    within: List<string> = []
+    /// What is said where a node of this rule stands within none of `within`: the law it breaks.
+    @column strays: string = ""
+    /// What its node's type is, as constraints between its parts, itself (`it`), its own text read as a type (`written`)
+    /// and type terms (`bool`, `List<'a>`): `left = right`, perhaps `unless` a part stands.
+    types: List<SyntaxWritten> = []
+    /// What a test its node holds narrows: a name the test finds present reads as what it holds there.
+    narrows: SyntaxNarrows? = null
+    /// How its node spells a type; none where its node spells none.
+    spells: SyntaxSpells? = null
+    /// The part of its shape that is the language's absence, which a test compares a name with.
+    absence: string = ""
+    /// The part holding the type arguments the name its node refers to is read with, in order: each fills the scheme's
+    /// parameter at its place (`none<int>()`). Dotted where it reaches through another rule's (`targs.targ`).
+    pins: string = ""
+    /// The binders of a function literal, dotted where each stands in another rule's node (`param.bound`): where the
+    /// literal's type fills a function type of one seat holding a record, and each binder writes no type and names a member
+    /// of that record, the literal takes those members by name — its one seat the record. One naming no binder takes
+    /// none of them.
+    offers: string = ""
+    /// Whether its node leaves the body around it — what follows it there is never reached past it.
+    exits: bool = false
+    /// The parts that run wherever its node does: it leaves where one of them leaves.
+    runs: List<string> = []
+    /// The parts one of which runs, so that its node leaves where each that stands does.
+    chooses: SyntaxChooses? = null
+    /// The parts that must leave where they stand.
+    leaving: List<string> = []
+    /// The part where whose standing its node never ends of itself — `while true`: it leaves, unless a jump inside it ends it.
+    endless: string = ""
+    /// The node around it that its node ends, where it ends one: a `break`.
+    ends: SyntaxEnds? = null
+    /// Where its node reads a place a test may find present — a name, then parts of it: where the part `when` names
+    /// stands and the one `unless` names does not; never where none is said.
+    place: SyntaxReads? = null
+    /// The place its node writes, where it writes one: a test of that place, or of a place within it, holds nowhere
+    /// past the write, nor before it where both may run again.
+    writes: SyntaxWrites? = null
+    /// What its node lowers to: one emission verb over its parts and constants (`bin(operator, left, right)`).
+    lowers: List<SyntaxLowers> = []
+    /// What its node means: one inline meaning fn over its parts and constants (`coalesce_meaning(left, right)`).
+    means: List<SyntaxMeans> = []
+    /// The parts of its node no jump that ends it may stand in: a loop's condition, which a jump there reads two ways.
+    jumpless: List<string> = []
+}
+
+/// The parts among which one runs, and the parts one of which must stand for that to be so — an `else`,
+/// or an arm's own `_`, dotted: with none of them a path passes them all by. None named: one always runs.
+export type SyntaxChooses = { among: List<string>, needs: List<string> = [] }
+
+/// What a node ends: the nearest around it that plays `nearest`, none past one that plays `past`; none where the part
+/// `unless` names stands.
+export type SyntaxEnds = { nearest: string, past: string = "", unless: string = "" }
+
+/// The part holding a test, the part reached where it held, and the part reached where it did not: none for a loop, whose
+/// test asks again at each turn.
+export type SyntaxNarrows = { test: string, yes: string, no: string = "" }
+
+/// How a node spells a type, each a part of its rule — dotted where it reaches through another rule's (`list.item`). A
+/// node with `of` is the type that part spells — a union where it stands several times, unknown where it stands none;
+/// else it is a `fn` type over `seats` and `answer` (none: `void`) where `fn` stands, else the constructor its `name` part
+/// names over each of `args`, unknown where none stands. Either way nullable where `nullable` stands, and marked by the
+/// word at `mark` where one stands.
+@derive(Parts)
+export type SyntaxSpells = {
+    name: string = "",
+    @held args: string = "",
+    nullable: string = "",
+    mark: string = "",
+    fn: string = "",
+    @held seats: string = "",
+    @held answer: string = "",
+    @held of: string = "",
+    /// Whether arguments left off are the named type's own parameter names: `impl Table` is `impl<T> Table<T>`.
+    parameters: bool = false,
+    /// Whether it is a value's head: an argument left off that has a default is learned from the value, and is its default
+    /// where nothing says it.
+    learned: bool = false,
+}
+
+impl SyntaxSpells {
+    /// Each part it names, by the field that names it.
+    fn named() -> Map<string, string> {
+        mut out: Map<string, string> = {}
+        for p in self.parts_named() { out.set(p.key, p.value) }
+        out
+    }
+
+    /// The parts it names.
+    fn parts() -> List<string> { self.named().values().filter(!it.is_empty()) }
+
+    /// The parts it names that are types it holds, each of which must spell one too.
+    fn holding() -> List<string> { self.parts_held().filter(!it.is_empty()) }
+}
+
+/// Where a node reads a place: the part that must stand, and the part that must not; empty for none.
+export type SyntaxReads = { when: string = "", unless: string = "" }
+
+/// The part a node writes, where the part `when` names stands; always, where it names none.
+export type SyntaxWrites = { place: string, when: string = "" }
+
+impl rule {
+    /// Whether a `within` naming `w` names this rule: its own name, or a role it plays.
+    fn stands_for(w: string) -> bool { self.name == w || self.plays.contains(w) }
+}
+
+/// What to say where a parse of its rule fails wanting the token `expected` — or, `expected` left out, wanting anything.
+export component say {
+    expected: string = ""
+    words: string
+}
+
+impl SyntaxPart for token {
+    fn part_name() -> string { self.name }
+}
+
+impl SyntaxPart for rule {
+    fn part_name() -> string { self.name }
+}
+
+/// A sugar: what a node of the rule `of` may write — `pattern` — and the source it stands for — `means` — each a
+/// template of that rule, `$name` one thing and `$name...` the rest of a list.
+export component sugar {
+    name: string
+    of: string
+    pattern: string
+    means: string
+}

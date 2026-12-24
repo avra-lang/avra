@@ -1,0 +1,50 @@
+//! WHERE A NAME A MODULE PASSES ON IS TAKEN FROM: an `export use` declares nothing, so whatever asks what an imported name
+//! IS — its signature, its component's template, the annotation it names — asks the module that declares it. The
+//! passing is followed module by module, each read from its files' written heads alone, so nothing here asks what a file
+//! means and only the modules passed through are read.
+use @std.engine.marks.{question}
+use declarations.{declared_name}
+use features.externs.hosted.{AvraHosted}
+use items.{AvraFace, AvraImport, AvraItemKind, AvraSourceFile}
+use package.{AvraPackage}
+use types.{AvraNameIn}
+
+export impl AvraPackage {
+    /// The import taking the name `name` from the module that declares it, where the module `i` names passes it on by
+    /// `export use`; none where that module does not pass it on, or its passing comes back to a module it left.
+    fn passed_in(i: AvraImport, name: string) -> AvraImport? {
+        let next? = self.passing_of(i, name) else { return null }
+        self.passed_to(next, [])
+    }
+
+    /// Where the passing that reached the import `i` ends, `met` the names it took before it: none where it goes around.
+    fn passed_to(i: AvraImport, met: List<AvraNameIn>) -> AvraImport? {
+        let here = AvraNameIn { package: i.package ?? self.name, module: i.path, name: i.names[0] }
+        if met.contains(here) { return null }
+        let next? = self.passing_of(i, here.name) else { return i }
+        self.passed_to(next, met.concat([here]))
+    }
+
+    /// The import the module `i` names takes the name `name` by where it passes it on, naming its package and that name
+    /// alone; none where it declares it or passes no such name.
+    fn passing_of(i: AvraImport, name: string) -> AvraImport? {
+        let p = AvraPackage { name: i.package ?? self.name }
+        let files = p.files_of(i.path)
+        let by? = files.flat_map(p.faces_sought).find(it.passes(name))?.import else { return null }
+        if files.any((f) -> p.faces(f).any(declared_name(it) == name)) { return null }
+        AvraImport { package: by.package ?? p.name, path: by.path, names: [by.original(name)] }
+    }
+
+    /// The items of the file `file` its readers look for by kind, which few files hold: components, each name passed on by
+    /// `export use`, and each fn that is the host's. A declaration of any other kind moves no reader of these.
+    @question
+    fn faces_sought(file: AvraSourceFile) -> List<AvraFace> {
+        self
+            .faces(file)
+            .filter(
+                (f) -> f.declared.kind == AvraItemKind.Component ||
+                    f.hosted != AvraHosted.Own ||
+                    f.exported && f.import != null,
+            )
+    }
+}

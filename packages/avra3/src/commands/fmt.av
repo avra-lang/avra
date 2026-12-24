@@ -1,0 +1,82 @@
+//! `avra3 fmt [path…] [--write | --check]` — each source at or below the paths as its canonical text: said, or with
+//! `--check` told where it differs, or with `--write` written.
+use @std.cli.{CliResult, Runnable, arg, command, flag}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{disk_store, machine_store}
+use @std.io.{env}
+use @std.path.{joined_path}
+use formatted.{FmtMode, formatted_at}
+use fmt_voices.{FMT_ONE_OF_TWO, fmt_told}
+use generators.{STD_ROOT}
+use paths.{CliPath}
+use work.{STORE, absolute}
+
+/// What a format line asks: the paths it covers, and what to do with each canonical text.
+export type FmtAsk = { paths: List<CliPath>, mode: FmtMode }
+
+type FmtCmd = {}
+
+impl Runnable for FmtCmd {
+    fn run(args: CliResult) -> int {
+        match fmt_asked_of(args) {
+            .Ok(ask) -> formatting(ask),
+            .Err(why) -> {
+                eprintln(why)
+                2
+            },
+        }
+    }
+}
+
+/// What the parsed format line `args` asks, or the named voice refusing it: both what to tell and what to write.
+export fn fmt_asked_of(args: CliResult) -> Result<FmtAsk, string> {
+    if args.has_flag("write") && args.has_flag("check") { fail fmt_told(FMT_ONE_OF_TWO, "") }
+    let words = args.args_of("paths").map((w) -> CliPath.read(w))
+    .Ok(
+        FmtAsk {
+            paths: if words.is_empty() { [CliPath.cwd()] } else { words },
+            mode: when {
+                args.has_flag("write") -> FmtMode.Write
+                args.has_flag("check") -> FmtMode.Check
+                _ -> FmtMode.Say
+            },
+        },
+    )
+}
+
+/// `ask` done: each text or differing file on stdout, each refusal and a line of counts on stderr.
+fn formatting(ask: FmtAsk) -> int {
+    let here = absolute(CliPath.cwd().of())
+    let std = env(STD_ROOT) ?? joined_path(here, "..")
+    let r = match formatted_at(
+        ask.paths.map(it.of()),
+        here,
+        ask.mode,
+        std,
+        () -> disk_store(machine_store(STORE)),
+        definitions(),
+    ) {
+        .Ok(r) -> r,
+        .Err(why) -> {
+            eprintln(why)
+            return 2
+        },
+    }
+    for t in r.texts { println(t.substring(0, t.length - 1)) }
+    if !(ask.mode is .Say) { for f in r.differs { println(f) } }
+    for w in r.refused { eprintln(w) }
+    eprintln(r.summary(ask.mode))
+    r.status(ask.mode)
+}
+
+export command fmt {
+    name: "fmt"
+    description: "Each source as its canonical text: said, checked or written"
+    flag write { description: "write each source its canonical text" }
+    flag check { description: "tell each source that differs from its canonical text, and end 1 where one does" }
+    arg paths {
+        description: "source files and directories; here when none is named"
+        variadic: true
+    }
+    run: FmtCmd {}
+}

@@ -1,0 +1,503 @@
+//! `wisp externs [--avra <compiler>] [--clang <clang>]` — THE C BODIES HELD TO WHAT AVRA SAYS OF THEM.
+//! A header is a prototype, and the compiler holds every extern to its header; what only a BODY
+//! shows stays here. Each is read by identity: the rows from `avra rt --json`, the declarations from
+//! `avra externs --json`, and the bodies from clang's own AST of the tree's C (`c_ast.av`).
+//!   - a body that MINTS an owned box answers through a row, since `owns_result` lives on rows alone;
+//!   - a row whose body RETAINS a seat says so, `keeps` or `owns_result`;
+//!   - a row marked `inert` resolves no text it is handed;
+//!   - a row's boxes and answer box are the C seat and return it names;
+//!   - a `ptr` answer in a package that names no headers has a body here to be held to;
+//!   - the externs whose text ends at a NUL are the ones tools/terminated.allow records.
+//! Vendored C is not read: it calls none of the runtime's verbs, and its prototypes are held by the
+//! headers its package names. Exit 0 held, 1 refused.
+use @std.cli.{CliResult, Runnable, command, option}
+use @std.process.{minimal, cmd, tool_at}
+use @std.io.{read_text, exists, env}
+use @std.json.{Json, parse}
+use @std.toml.{TomlDoc, TomlValue, parse_toml}
+use @std.path.{dir_of, joined_path, is_absolute}
+use @std.time.{secs}
+use commands.{CBody, c_bodies, git}
+
+type ExternsCmd = {}
+
+impl Runnable for ExternsCmd {
+    fn run(args: CliResult) -> int {
+        let avra = args.option("avra")
+        let rows? = rt_rows(avra) else { return 1 }
+        let declared? = declared_externs(avra, declaring_sources()) else { return 1 }
+        let units = c_units()
+        let read = [read_unit(args.option("clang"), u) for u in units]
+        let unread = [r.file for r in read if r.bodies == null]
+        if !unread.is_empty() {
+            for f in unread { eprintln(unread_unit_voice(f)) }
+            return 1
+        }
+        let bodies = [b for r in read for b in r.bodies ?? []]
+        let allowed? = recorded_terminators() else {
+            println(no_record_voice())
+            return 1
+        }
+        let found = externs_held(rows, declared, bodies, allowed, headed_packages())
+        for line in found.refusals { println(line) }
+        for line in found.counts { println(line) }
+        println(read_voice(declared.length, units.length, bodies.length, rows.length))
+        if found.refusals.is_empty() { 0 } else { 1 }
+    }
+}
+
+export command externs_keeper {
+    name: "externs"
+    description: "Hold the tree's C bodies to the rows and the externs that name them"
+    option avra {
+        description: "the compiler whose `rt` and `externs` the rows and declarations come from"
+        default: "./avra"
+    }
+    option clang {
+        description: "the clang that dumps the C"
+        default: "clang"
+    }
+    run: ExternsCmd {}
+}
+
+/// A runtime row as `avra rt --json` gives it.
+export type RtRow = { name: string, params: List<string>, boxes: List<string>, answer: string, keeps: List<bool>, owns_result: bool, inert: bool }
+
+/// An extern as `avra externs --json` gives it.
+export type ExternDecl = { file: string, line: int, name: string, seats: List<string>, answer: string, hosted: bool }
+
+/// What the checks found: every refusal, and the counts said when nothing is refused.
+export type ExternsFound = { refusals: List<string>, counts: List<string> }
+
+/// One C file, the flags its package compiles it with, and what clang read of it.
+type CFile = { file: string, flags: List<string> }
+
+type CFileRead = { file: string, bodies: List<CBody>? }
+
+/// THE CHECKS, over what was read: the refusals of each, then what held.
+export fn externs_held(
+    rows: List<RtRow>,
+    declared: List<ExternDecl>,
+    bodies: List<CBody>,
+    allowed: List<string>,
+    headed: List<string>,
+) -> ExternsFound {
+    let names = rows.map(it.name)
+    let walls = declared.filter(!it.hosted)
+    let leaks = [e for e in walls if minting(bodies).contains(e.name) && !names.contains(e.name)]
+    let unsaid = [r for r in rows for h in [managed_retained(r, bodies)] if !h.is_empty() && !keeps_said(r, h)]
+    let loud = [r for r in rows if r.inert for b in bodies_named(bodies, r.name) if !resolved(b).is_empty()]
+    let boxed = [f for r in rows for b in bodies_named(bodies, r.name).take(1) for f in box_faults(r, b)]
+    let answers = [f for r in rows for b in bodies_named(bodies, r.name).take(1) for f in answer_faults(r, b)]
+    let minted = [e for e in walls if e.answer == "ptr" &&
+        !headed.any((h) -> e.file.starts_with(h)) &&
+        bodies_named(bodies, e.name).is_empty()]
+    let ending = terminating(bodies, walls.filter(it.seats.contains("string")).map(it.name))
+    let strayed = [n for n in ending if !allowed.contains(n)]
+    let gone = [n for n in allowed if !ending.contains(n)]
+    ExternsFound {
+        refusals: [leak_voice(e) for e in leaks]
+            .concat([keep_voice(r, managed_retained(r, bodies)) for r in unsaid])
+            .concat(
+                [inert_voice(r.name, resolved(bodies_named(bodies, r.name)[0])) for r in dedup_rows(loud)],
+            )
+            .concat(boxed)
+            .concat(answers)
+            .concat([unread_pointer_voice(e) for e in minted])
+            .concat([strayed_voice(n) for n in strayed])
+            .concat([gone_voice(n) for n in gone]),
+        counts: [
+            "externs: ${walls.length} extern(s) read, none minting a box no row accounts for",
+            "externs: ${rows.length} row(s) held to the C bodies that answer them",
+            "externs: ${allowed.length} extern(s) end their text at a terminator, each recorded with its door",
+        ],
+    }
+}
+
+// THE MINT RULE. `owns_result` lives on a row in `rt_sigs()` and nowhere else, so an extern whose
+// name is not one owns nothing and the memory pass plans no release for what it mints. The test is
+// MINTS, not "answers a managed type": `str_static` allocates what must never be released.
+
+/// The C verbs that make a box the caller must release.
+const MINTERS: List<string> = ["str_owned", "box_alloc", "sized_box", "bytes_owned"]
+
+/// The verb that allocates what must never be released.
+const IMMORTAL: string = "str_static"
+
+/// Every function that hands back an owned box: it calls a minter, or returns what one answers.
+export fn minting(bodies: List<CBody>) -> List<string> {
+    let seeds = [b.name for b in bodies if b.name != IMMORTAL && b.calls.any((c) -> MINTERS.contains(c.callee))]
+    grown(bodies, seeds)
+}
+
+/// The mint set grown by every function that returns a member's answer, to its fixed point.
+fn grown(bodies: List<CBody>, held: List<string>) -> List<string> {
+    let more = [b.name for b in bodies if b.name != IMMORTAL && !held.contains(b.name) && b.returned.any((r) -> held.contains(r))]
+    if more.is_empty() { held } else { grown(bodies, held.concat(distinct_texts(more))) }
+}
+
+// THE KEEP RULE. A row body that RETAINS a seat either KEEPS it (`keeps`) or ANSWERS it
+// (`owns_result`); unsaid, the seat reads as borrowed and whatever asks about escape is told wrong.
+
+/// The seats a row's body retains, by position; null where no body retains one.
+export fn retained(bodies: List<CBody>, name: string) -> List<int>? {
+    let held = distinct_ints(
+        [j for b in bodies_named(bodies, name) for c in b.calls if c.callee == "avra_rc_retain" for a in c.args.take(1) for j in a],
+    )
+    if held.is_empty() { null } else { held }
+}
+
+/// The POINTER seats a row's body retains: `keeps` is the memory pass's claim about a managed seat, and a
+/// word seat's reference (a tagged retain) is `takes`' to say.
+fn managed_retained(r: RtRow, bodies: List<CBody>) -> List<int> { [j for j in retained(bodies, r.name) ?? [] if j < r.params.length && r.params[j] == "ptr"] }
+
+/// Whether a row says what its body retains.
+fn keeps_said(r: RtRow, held: List<int>) -> bool { r.owns_result || [j for j, k in r.keeps if k] == held }
+
+// THE INERT RULE. `inert` claims a row resolves nothing, which exempts its seat from the crossing
+// check; a body that hands a text seat to the filesystem, the environment or a spawn resolves it.
+
+/// The calls that resolve a name outside the program.
+const RESOLVING: List<string> = [
+    "getenv",
+    "setenv",
+    "fopen",
+    "freopen",
+    "open",
+    "open64",
+    "openat",
+    "creat",
+    "stat",
+    "lstat",
+    "fstatat",
+    "access",
+    "faccessat",
+    "opendir",
+    "unlink",
+    "unlinkat",
+    "rmdir",
+    "mkdir",
+    "mkdirat",
+    "rename",
+    "renameat",
+    "link",
+    "symlink",
+    "readlink",
+    "chdir",
+    "chmod",
+    "chown",
+    "truncate",
+    "utimes",
+    "execv",
+    "execve",
+    "execvp",
+    "execl",
+    "execlp",
+    "execle",
+    "posix_spawn",
+    "posix_spawnp",
+    "system",
+    "popen",
+    "dlopen",
+    "connect",
+    "bind",
+    "getaddrinfo",
+    "gethostbyname",
+]
+
+/// The resolving calls a body with a text seat makes.
+export fn resolved(b: CBody) -> List<string> {
+    if !b.params.any(text_seat(it.ty)) { return [] }
+    distinct_texts([c.callee for c in b.calls if RESOLVING.contains(c.callee)])
+}
+
+// THE BOX RULE. `Text` and `Bytes` are a `char*` and nothing else is; an answer box is how a row is
+// held to the box its body builds.
+
+fn box_faults(r: RtRow, b: CBody) -> List<string> {
+    [box_voice(r.name, j + 1, r.boxes[j], p.ty) for j, p in b.params if j < r.boxes.length && p.ty.contains("*") && text_box(r.boxes[j]) != p.ty.contains("char")]
+}
+
+fn answer_faults(r: RtRow, b: CBody) -> List<string> {
+    if r.answer == "Any" ||
+        !b.answer.contains("*") ||
+        text_box(r.answer) == b.answer.contains("char") { return [] }
+    [answer_voice(r.name, r.answer, b.answer)]
+}
+
+fn text_box(b: string) -> bool { b == "Text" || b == "Bytes" }
+
+// THE TERMINATOR RULE. A `string` crossing to C means a PREFIX of itself wherever the callee stops
+// at the first NUL; that set is a fact about our C, and tools/terminated.allow records it with each
+// row's door. A body that hands its text to a helper ends wherever the helper does.
+
+/// The calls that end text at its first NUL.
+const TERMINATES: List<string> = [
+    "getenv",
+    "setenv",
+    "unsetenv",
+    "putenv",
+    "fopen",
+    "freopen",
+    "open",
+    "openat",
+    "creat",
+    "stat",
+    "lstat",
+    "access",
+    "mkdir",
+    "rmdir",
+    "remove",
+    "unlink",
+    "rename",
+    "opendir",
+    "execvp",
+    "execv",
+    "execve",
+    "system",
+    "popen",
+    "realpath",
+    "dlopen",
+    "dlsym",
+    "strdup",
+    "sqlite3_open",
+    "sqlite3_open_v2",
+    "sqlite3_bind_text",
+]
+
+/// Each of `takes_text` whose body hands one of its text seats, however deep, to a terminating call.
+export fn terminating(bodies: List<CBody>, takes_text: List<string>) -> List<string> {
+    distinct_texts(
+        [n for n in takes_text for b in bodies_named(bodies, n).take(1) if b.params.any(text_seat(it.ty)) && ends_text(bodies, b, [n])],
+    )
+}
+
+/// Whether `b`, or a body it hands a text seat to, makes a terminating call.
+fn ends_text(bodies: List<CBody>, b: CBody, seen: List<string>) -> bool {
+    if b.calls.any((c) -> TERMINATES.contains(c.callee)) { return true }
+    let texts = [j for j, p in b.params if text_seat(p.ty)]
+    let handed = distinct_texts(
+        [c.callee for c in b.calls if !seen.contains(c.callee) && c.args.any(it.any((j) -> texts.contains(j)))],
+    )
+    handed
+        .any((h) -> bodies_named(bodies, h).take(1).any(ends_text(bodies, it, seen.concat(handed))))
+}
+
+/// Whether a C type is a `char` pointer.
+fn text_seat(ty: string) -> bool { ty.contains("char *") || ty.contains("char*") }
+
+/// Every body of that name — a static helper may be defined in more than one file.
+fn bodies_named(bodies: List<CBody>, name: string) -> List<CBody> { bodies.filter(it.name == name) }
+
+fn dedup_rows(rows: List<RtRow>) -> List<RtRow> { [r for i, r in rows if rows.take(i).all(it.name != r.name)] }
+
+fn distinct_texts(xs: List<string>) -> List<string> { [x for i, x in xs if !xs.take(i).contains(x)] }
+
+fn distinct_ints(xs: List<int>) -> List<int> { [x for i, x in xs if !xs.take(i).contains(x)] }
+
+// THE INPUTS.
+
+/// The rows, as the compiler carries them.
+fn rt_rows(avra: string) -> List<RtRow>? {
+    let said? = asked(avra, ["rt", "--json"]) else { return null }
+    [row_of(j) for j in said.items()]
+}
+
+export fn row_of(j: Json) -> RtRow {
+    RtRow {
+        name: text_at(j, "name"),
+        params: j.member("params").items().map(it.text() ?? ""),
+        boxes: j.member("boxes").items().map(it.text() ?? ""),
+        answer: text_at(j, "answer"),
+        keeps: j.member("keeps").items().map(it.truth() ?? false),
+        owns_result: j.member("owns_result").truth() ?? false,
+        inert: j.member("inert").truth() ?? false,
+    }
+}
+
+/// The externs the files declare, as the compiler parses them.
+fn declared_externs(avra: string, files: List<string>) -> List<ExternDecl>? {
+    let said? = asked(avra, ["externs", "--json"].concat(files)) else { return null }
+    [extern_of(j) for j in said.items()]
+}
+
+export fn extern_of(j: Json) -> ExternDecl {
+    ExternDecl {
+        file: text_at(j, "file"),
+        line: j.member("line").int() ?? 0,
+        name: text_at(j, "name"),
+        seats: j.member("seats").items().map(text_at(it, "type")),
+        answer: text_at(j, "answer"),
+        hosted: j.member("hosted").truth() ?? false,
+    }
+}
+
+fn text_at(j: Json, key: string) -> string { j.member(key).text() ?? "" }
+
+/// What the compiler prints for `words`, as JSON; null, said, when it could not.
+fn asked(avra: string, words: List<string>) -> Json? {
+    let c = cmd(tool_at(avra, avra), words) with { env: minimal().passing(["LLVM_PREFIX"]), timeout: secs(600) }
+    let o = match c.outcome() {
+        .Ok(o) -> o,
+        .Err(_) -> {
+            eprintln(unasked_voice(avra, words[0]))
+            return null
+        },
+    }
+    match parse(o.out.stdout) {
+        .Ok(j) -> j,
+        .Err(_) -> {
+            eprintln(unasked_voice(avra, words[0]))
+            null
+        },
+    }
+}
+
+/// WHERE AN EXTERN CAN BE DECLARED: every tracked `.av` under `packages/` and `tools/`, but not the
+/// refusal suite's cases — a declaration there is wrong on purpose and never linked against a body.
+fn declaring_sources() -> List<string> {
+    [p for p in tracked(["packages/*.av", "tools/*.av"]) if !p.starts_with("tools/program-refusals/")]
+}
+
+/// THE TREE'S OWN C: every tracked `.c` in a directory directly under the root but `packages/`, and
+/// every tracked `.c` of a package that links native code, but none that is vendored or a test's.
+fn c_units() -> List<CFile> {
+    let tree = [CFile { file: f, flags: package_flags("packages/std-avrac") } for f in tracked(["*.c"]) if f.split("/").length == 2]
+    let linked = [p for p in package_dirs() if links(p)]
+    tree
+        .concat(
+            [CFile { file: f, flags: package_flags(p) } for p in linked for f in tracked(["${p}/*.c"]) if !f.contains("/vendor/") && !f.contains("/tests/")],
+        )
+}
+
+/// The packages that name headers: the compiler holds their externs' prototypes.
+fn headed_packages() -> List<string> { ["${p}/" for p in package_dirs() if manifest(p)?.has_key("link", "headers") ?? false] }
+
+/// Every package directory, by its manifest.
+fn package_dirs() -> List<string> { [dir_of(m) for m in tracked(["packages/*/avra.toml"]) if m.split("/").length == 3] }
+
+/// Whether a package links native code.
+fn links(dir: string) -> bool { manifest(dir)?.has_section("link") ?? false }
+
+/// A package's manifest, read.
+fn manifest(dir: string) -> Manifest? {
+    let text = read_text(joined_path(dir, "avra.toml")) catch { return null }
+    Manifest { doc: parse_toml(text) }
+}
+
+type Manifest = { doc: TomlDoc }
+
+impl Manifest {
+    fn has_section(s: string) -> bool { self.doc.has_section(s) }
+    fn has_key(s: string, k: string) -> bool { self.doc.get(s, k) != null }
+    fn words(s: string, k: string) -> List<string> {
+        let v? = self.doc.get(s, k) else { return [] }
+        match v {
+            .Strs(items) -> items,
+            .Str(one) -> [one],
+            .Int(_) or .Float(_) or .Bool(_) or .Table(_) -> [],
+        }
+    }
+}
+
+/// The flags a package's C is compiled with: the runtime's headers, its `include` rows rooted at the
+/// package with their `${NAME}` holes filled from the environment, and its `defines`.
+fn package_flags(dir: string) -> List<string> {
+    let m = manifest(dir)
+    let includes = [filled(d) for d in m?.words("link", "include") ?? []]
+    ["-Iruntime"]
+        .concat(
+            [w for d in includes for w in ["-I", if is_absolute(d) { d } else { joined_path(dir, d) }]],
+        )
+        .concat(["-D${d}" for d in m?.words("link", "defines") ?? []])
+}
+
+/// A word with its `${NAME}` holes filled from the environment; an unset name fills nothing.
+fn filled(word: string) -> string {
+    let open = word.index_of("\${")
+    if open < 0 { return word }
+    let rest = word.substring(open + 2, word.length)
+    let close = rest.index_of("}")
+    if close < 0 { return word }
+    "${word.substring(0, open)}${env(rest.substring(0, close)) ?? ""}${filled(rest.substring(close + 1, rest.length))}"
+}
+
+/// What clang reads of one file: its bodies, or none where clang could not read it.
+fn read_unit(clang: string, u: CFile) -> CFileRead {
+    let words = ["-fsyntax-only", "-fno-color-diagnostics", "-Xclang", "-ast-dump"]
+        .concat(u.flags)
+        .concat([u.file])
+    let c = cmd(tool_at(clang, clang), words) with { env: minimal(), timeout: secs(120), max_capture: 268435456 }
+    match c.outcome() {
+        .Ok(o) -> CFileRead {
+            file: u.file,
+            bodies: if o.out.stderr.contains("fatal error") { null } else { c_bodies(u.file, o.out.stdout) },
+        },
+        .Err(_) -> CFileRead { file: u.file, bodies: null },
+    }
+}
+
+/// The files git tracks under `patterns`.
+fn tracked(patterns: List<string>) -> List<string> {
+    match git("", ["ls-files", "--"].concat(patterns)) {
+        .Ok(o) -> o.stdout.split("\n").filter(!it.is_empty()),
+        .Err(_) -> [],
+    }
+}
+
+/// The rows tools/terminated.allow records, by name; null where it is missing.
+fn recorded_terminators() -> List<string>? {
+    let text = read_text("tools/terminated.allow") catch { return null }
+    [l.split(" ")[0] for l in text.split("\n") if !l.trim().is_empty() && !l.starts_with("#")]
+}
+
+// VOICES.
+
+fn leak_voice(e: ExternDecl) -> string {
+    "externs: ${e.name} is declared in ${e.file}:${e.line} and its C body MINTS an owned box — `owns_result` lives on a row in `rt_sigs()` and nowhere else, so the memory pass plans no release for what it makes. Give it a row, or answer text it does not own."
+}
+
+fn keep_voice(r: RtRow, held: List<int>) -> string {
+    "externs: ${r.name} retains seat(s) ${held.map("${it}").join(", ")} in C and its row marks ${marked_seats(r)} — a body that retains a seat KEEPS it (`keeps`) or ANSWERS it (`owns_result`); unsaid, the seat reads as borrowed."
+}
+
+fn marked_seats(r: RtRow) -> string {
+    let marked = [j for j, k in r.keeps if k]
+    if marked.is_empty() { "none" } else { marked.map("${it}").join(", ") }
+}
+
+fn inert_voice(name: string, calls: List<string>) -> string {
+    "externs: ${name} is marked `inert` and its C body calls ${calls.join(", ")} — `inert` claims the row resolves nothing, and a NUL in a name it resolves is two names and no correct answer."
+}
+
+fn box_voice(name: string, seat: int, box: string, c: string) -> string {
+    "externs: `${name}` seat ${seat} names box ${box} and its C seat is `${c}`"
+}
+
+fn answer_voice(name: string, box: string, c: string) -> string {
+    "externs: `${name}` answers box ${box} and its C body returns `${c}`"
+}
+
+fn unread_pointer_voice(e: ExternDecl) -> string {
+    "externs: ${e.name} answers `ptr` in ${e.file}:${e.line} and no C in the tree defines it — a pointer from a body nothing reads is an address minted from whatever the register held. Name it in tree C, name its package's headers, or answer its width."
+}
+
+fn strayed_voice(name: string) -> string {
+    "externs: `${name}` ends its text at a terminator and tools/terminated.allow does not record it"
+}
+
+fn gone_voice(name: string) -> string {
+    "externs: tools/terminated.allow records `${name}`, whose C no longer ends text at a terminator"
+}
+
+fn no_record_voice() -> string { "externs: tools/terminated.allow is missing — the terminator set is unrecorded" }
+
+fn unread_unit_voice(file: string) -> string {
+    "externs: clang could not read ${file} — a body this keeper cannot read is one it holds to nothing"
+}
+
+fn unasked_voice(avra: string, verb: string) -> string { "externs: `${avra} ${verb} --json` did not answer JSON" }
+
+fn read_voice(externs: int, units: int, bodies: int, rows: int) -> string {
+    "externs: read ${externs} extern(s), ${rows} row(s), and ${bodies} C bodies in ${units} C file(s)"
+}

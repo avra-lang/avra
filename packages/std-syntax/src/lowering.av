@@ -1,0 +1,147 @@
+//! WHAT A NODE LOWERS TO, read off the grammar: its rule's lowerings, or — a fold's node holding an operator — its tier's,
+//! the first whose guards hold, each argument a part's nodes, the operator's text or a constant. The verb it names is the
+//! language's behavior; this is only the data that picks it.
+use @std.meta.{source}
+use green.{SyntaxNear, SyntaxTree}
+use notation.{SyntaxLowerArg, SyntaxLowers}
+use syntax.{rule, syntax}
+use typing.{SyntaxOperatorKey}
+use views.{SyntaxKinds, SyntaxPath}
+
+/// A language's lowerings, compiled: each rule's, and each fold operator's, by its fold and its tokens' kinds; each
+/// rule's name, and whether its node stands outside a quote's text (`unquoted`), and the roles it plays.
+export type SyntaxLowering = {
+    rules: List<List<SyntaxLowerAt>>,
+    operators: Map<SyntaxOperatorKey, List<SyntaxLowerAt>>,
+    names: List<string>,
+    unquoted: List<bool>,
+    plays: List<List<string>>,
+}
+
+/// A lowering with its parts reached: the verb, each argument, and the guards' paths.
+export type SyntaxLowerAt = { verb: string, args: List<SyntaxLowerSeat>, unless: List<SyntaxPath>, when: List<SyntaxPath> }
+
+impl SyntaxLowerAt {
+    /// Whether an argument it reads is a part of the node before its own, which its node then stands for.
+    fn reads_before() -> bool { self.args.any((a) -> match a { .Part(paths) -> paths.any(it.beside < 0), _ -> false }) }
+}
+
+/// How an argument is reached: a part's paths, a fold's first or last operand, its operator, or a constant.
+enum SyntaxLowerSeat {
+    Part(paths: List<SyntaxPath>)
+    Left
+    Right
+    Operator
+    Const(name: string)
+}
+
+/// An argument at a node: the nodes a part holds, an operator's text, or a constant.
+export enum SyntaxLowered {
+    Nodes(at: List<int>)
+    Text(text: string)
+    Const(name: string)
+}
+
+/// The lowering standing at a node: its verb, its arguments, and whether it reads the node before its own — which its
+/// node then stands for.
+export type SyntaxLowerCall = { verb: string, args: List<SyntaxLowered>, reads_before: bool = false }
+
+impl SyntaxLowering {
+    /// Every verb a lowering names, once each.
+    fn verbs() -> List<string> {
+        [x.verb for xs in self.rules for x in xs]
+            .concat([x.verb for xs in self.operators.values() for x in xs])
+            .distinct()
+    }
+}
+
+impl syntax {
+    /// What this language's rules lower to.
+    fn lowering() -> SyntaxLowering {
+        let k = self.kinds_named()
+        SyntaxLowering {
+            rules: self.rules.map((r) -> r.lowers.map((l) -> k.lower_at(r, l))),
+            operators: k.by_operator(self.rules, (r, t) -> t.lowers.map((l) -> k.lower_at(r, l))),
+            names: self.rules.map(it.name),
+            unquoted: self.rules.map(it.unquoted),
+            plays: self.rules.map(it.plays),
+        }
+    }
+}
+
+impl SyntaxKinds {
+    /// `l` with its parts reached in rule `r`.
+    fn lower_at(r: rule, l: SyntaxLowers) -> SyntaxLowerAt {
+        SyntaxLowerAt {
+            verb: l.verb,
+            args: l.args.map((a) -> self.seat(r, a)),
+            unless: [p for u in l.unless for p in self.part_beside(r, u)],
+            when: [p for u in l.when for p in self.part_beside(r, u)],
+        }
+    }
+
+    /// How rule `r` reaches the argument `a`.
+    fn seat(r: rule, a: SyntaxLowerArg) -> SyntaxLowerSeat {
+        match a {
+            .Const(n) -> SyntaxLowerSeat.Const(n),
+            .Part(n) -> FOLD_SEATS.get(n) ?? SyntaxLowerSeat.Part(self.part_beside(r, n)),
+        }
+    }
+}
+
+impl SyntaxTree {
+    /// The lowering standing at `e`: of its operator's tier where it holds one, else of its rule — the first whose guards
+    /// hold; none where none does. A part beside `e` is read only where `near` is given.
+    fn lowering_at(e: int, l: SyntaxLowering, near: SyntaxNear? = null) -> SyntaxLowerCall? {
+        let key? = self.operator_key(e) else { return null }
+        let tier = if key.kinds.is_empty() { null } else { l.operators.get(key) }
+        let at? = (tier ?? l.rules[key.fold]).find((x) -> self.guards_stand(e, x.when, x.unless, near)) else { return null }
+        SyntaxLowerCall {
+            verb: at.verb,
+            args: at.args.map((s) -> self.lowered(e, s, near)),
+            reads_before: at.reads_before(),
+        }
+    }
+
+    /// The kinds of `e`'s own tokens that are not trivia — a fold's operator.
+    fn operator_kinds(e: int) -> List<int> {
+        [self.kind(c) for c in self.children(e) if self.kind(c) < self.rules_from && !self.trivia[self.kind(c)]]
+    }
+
+    /// The key `e`'s operator is filed under: its rule and its own tokens' kinds, none of them where it holds no operator;
+    /// none where `e` is no rule's node.
+    fn operator_key(e: int) -> SyntaxOperatorKey? {
+        let r? = self.rule_of(e) else { return null }
+        SyntaxOperatorKey { fold: r, kinds: self.operator_kinds(e) }
+    }
+
+    /// The text of `e`'s operator as written, its first token to its last: tokens a tier joins read as one.
+    fn operator_text(e: int) -> string {
+        let tokens = [c for c in self.children(e) if self.rule_of(c) == null && !self.trivia[self.kind(c)]]
+        let first? = tokens.first() else { return "" }
+        self.text.substring(self.span_of(first)?.from ?? 0, self.span_of(tokens.last()!)?.to ?? 0)
+    }
+
+    /// The argument the seat `s` reaches at `e`.
+    fn lowered(e: int, s: SyntaxLowerSeat, near: SyntaxNear?) -> SyntaxLowered {
+        let operands = self.nodes_in(e)
+        match s {
+            .Part(paths) -> SyntaxLowered
+                .Nodes(
+                    [c for p in paths for n in self.read_from(e, p, near) for c in self.along(n, p, near)],
+                ),
+            .Left -> SyntaxLowered.Nodes(operands.take(1)),
+            .Right -> SyntaxLowered.Nodes(operands.drop(operands.length - 1)),
+            .Operator -> SyntaxLowered.Text(self.operator_text(e)),
+            .Const(n) -> SyntaxLowered.Const(n),
+        }
+    }
+}
+
+/// The words a fold's lowering reads its operands and operator by.
+@source
+const FOLD_SEATS: Map<string, SyntaxLowerSeat> = {
+    "left": SyntaxLowerSeat.Left,
+    "right": SyntaxLowerSeat.Right,
+    "operator": SyntaxLowerSeat.Operator,
+}

@@ -1,0 +1,299 @@
+//! `wisp ci_path_gate <name> --event <event>` — whether a change owes a job or a keeper a run,
+//! decided from the changed paths on stdin (one per line). Prints 1 when it is owed, 0 when not.
+//! A push, a hand-run and any other non-PR event owe every one, so a landed run always carries them;
+//! judged by paths (`pull_request`), one is owed only when a path it reads is changed. THE ONE TABLE
+//! of what a check reads: the workflows, tools/gate.sh and the preflight all ask it, and a name it
+//! holds no row of reads every path, so a row only ever narrows.
+use @std.cli.{CliResult, Runnable, arg, command, option}
+use @std.io.{read_text}
+
+type PathGateCmd = {}
+
+impl Runnable for PathGateCmd {
+    fn run(args: CliResult) -> int {
+        // LICENSED compiler.read_emptied: an event stdin cannot give says nothing, as an empty one does
+        let changed = [l.trim() for l in (read_text("/dev/stdin") catch "").split("\n") if l.trim() != ""]
+        let job = args.arg("job")
+        let compiler = if reads_compiler(job) == null { [] } else { lines(stdout_of("sh tools/compiler_paths.sh")) }
+        println(if owed(job, args.option("event"), changed, compiler) { "1" } else { "0" })
+        0
+    }
+}
+
+export command ci_path_gate {
+    description: "Whether a change owes a job or keeper a run: 1 when a path it reads changed (or on an event not judged by paths), else 0"
+    arg job {
+        description: "the job or keeper: a name with no row reads every path"
+        required: true
+    }
+    option event { description: "the workflow event (`pull_request` is judged by paths, every other owes the job)" }
+    run: PathGateCmd {}
+}
+
+/// WHAT EACH JOB OR KEEPER READS, where that is narrower than the tree: a trailing slash is a
+/// directory, `*.<ext>` every file of that extension, a bare `*` every file whose name has no dot, any
+/// other entry one file. A row `beside_compiler` reads those beside the compiler's own source
+/// (tools/compiler_paths.sh), for a check whose input is otherwise fixed. A keeper that drives the
+/// compiler over the tree reads nearly every path and has no row; a name with no row reads every
+/// path. Every entry names something the tree holds (`wisp ci_invariants`, path-rows): a row naming
+/// nothing is a gate that examines nothing.
+export type PathRow = { job: string, reads: List<string>, beside_compiler: bool }
+
+export const PATH_ROWS: List<PathRow> = [
+    PathRow {
+        job: "runtime-keep",
+        reads: ["runtime/", "conjure", "tools/memcap.sh"],
+        beside_compiler: false,
+    },
+    PathRow {
+        job: "layout-oracle",
+        reads: ["packages/std-ui/", "packages/std-text/", "tools/layout-oracle/", "tools/layout_oracle.sh"],
+        beside_compiler: false,
+    },
+    // each break is a line of runtime/ killed by runtime/tests, listed in mutation_rows.av
+    PathRow {
+        job: "runtime-mutations",
+        reads: [
+            "runtime/",
+            "packages/wisp/src/commands/mutation_rows.av",
+            "packages/wisp/src/commands/mutations.av",
+        ],
+        beside_compiler: false,
+    },
+    PathRow { job: "runtime-tests", reads: ["runtime/", "conjure"], beside_compiler: false },
+    PathRow {
+        job: "tick-object",
+        reads: ["runtime/", "packages/wisp/src/commands/tick.av", "conjure"],
+        beside_compiler: false,
+    },
+    PathRow {
+        job: "no-threads",
+        reads: ["runtime/", "packages/wisp/src/commands/tick.av", "conjure"],
+        beside_compiler: false,
+    },
+    PathRow { job: "hash-door", reads: ["packages/std-hash/", "conjure"], beside_compiler: false },
+    // every tracked `.sh` file and every script a first line names sh or bash, which has no extension
+    PathRow {
+        job: "bash-parse",
+        reads: ["*.sh", "*", "tools/bash_parse.sh"],
+        beside_compiler: false,
+    },
+    PathRow {
+        job: "ci-invariants",
+        reads: [".github/", "tools/", "conjure"],
+        beside_compiler: false,
+    },
+    // the pinned snapshot is fixed: only the compiler that checks it, and the pin, move the answer
+    PathRow {
+        job: "cost-snapshot",
+        reads: ["cost/SNAPSHOT", "tools/cost_snapshot.sh"],
+        beside_compiler: true,
+    },
+    // the generated runtime header is the compiler's own rows printed, and
+    // both what it prints and what it is compared with are compiler source
+    PathRow { job: "rt-header", reads: ["packages/std-ir/src/rows.av"], beside_compiler: true },
+    // every keeper below drives the compiler over the tree, so its row is the compiler's source and,
+    // beside it, the scripts, fixtures, baselines and documents it reads or compares with
+    PathRow { job: "clock-holds", reads: ["tools/clock_holds.py"], beside_compiler: true },
+    PathRow {
+        job: "speed-ratchet",
+        reads: ["cost/", "tools/speed_ratchet.sh", "tools/speed_measure.sh", "tools/ledger_rows.sh"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "cost",
+        reads: [
+            "cost/",
+            "packages/wisp/",
+            "tools/cost.sh",
+            "tools/census_compiler.sh",
+            "tools/cost.verdicts",
+            "tools/memcap.sh",
+            "tools/std_answers.sh",
+        ],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "fmt-lossless",
+        reads: ["*.av", "tools/fmt_lossless.sh", "tools/fmt_roundtrip.sh"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "item-parse",
+        reads: ["*.av", "packages/wisp/src/commands/item_parse.av"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "stems",
+        reads: ["packages/wisp/", "conjure"],
+        beside_compiler: true,
+    },
+    PathRow { job: "read-cost", reads: ["benchmarks/db/"], beside_compiler: true },
+    PathRow {
+        job: "warm-edit",
+        reads: [
+            "cost/",
+            "benchmarks/db/",
+            "tools/warm_edit_bench.sh",
+            "tools/host_key.sh",
+            "tools/ledger_rows.sh",
+        ],
+        beside_compiler: true,
+    },
+    PathRow { job: "traps", reads: ["tools/traps.sh"], beside_compiler: true },
+    PathRow { job: "compile-slots", reads: ["tools/compile_slots.sh"], beside_compiler: true },
+    PathRow { job: "witness", reads: ["packages/wisp/"], beside_compiler: true },
+    PathRow {
+        job: "flow-trace",
+        reads: ["tools/flow_trace/", "tools/flow_trace_engines.sh"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "libscope",
+        reads: ["tools/libscope.sh", "packages/"],
+        beside_compiler: true,
+    },
+    PathRow { job: "determinism", reads: ["packages/wisp/"], beside_compiler: true },
+    PathRow { job: "units-kept", reads: ["packages/wisp/"], beside_compiler: true },
+    PathRow {
+        job: "h2spec",
+        reads: ["tools/h2spec/", "tools/h2spec.sh", "tools/tls_renegotiation.sh"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "pool-check",
+        reads: ["tools/pool/", "tools/pool_check.sh"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "inputs",
+        reads: ["packages/wisp/", "tools/inputs.baseline"],
+        beside_compiler: true,
+    },
+    PathRow { job: "trap-marks", reads: ["tools/traps.py"], beside_compiler: true },
+    PathRow {
+        job: "externs",
+        reads: ["runtime/", "packages/std-avrac/src/compiler/backend/", "tools/terminated.allow", "packages/wisp/"],
+        beside_compiler: true,
+    },
+    PathRow { job: "parser", reads: ["packages/wisp/"], beside_compiler: true },
+    PathRow { job: "witnesses", reads: ["docs/DIAGNOSTICS.md"], beside_compiler: true },
+    PathRow { job: "dogfooding-rules", reads: ["DOGFOODING.md"], beside_compiler: true },
+    PathRow { job: "rule-examples", reads: [], beside_compiler: true },
+    PathRow {
+        job: "attack",
+        reads: ["tools/attack.sh", "tools/attack.baseline"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "voices",
+        reads: ["docs/VOICES.md", "docs/DIAGNOSTICS.md", "tools/voices.baseline", "tools/voices_spoken.py"],
+        beside_compiler: true,
+    },
+    PathRow { job: "defects", reads: ["packages/wisp/", "tools/watch.sh"], beside_compiler: true },
+    PathRow { job: "bench-build", reads: ["packages/wisp/", "benchmarks/"], beside_compiler: true },
+    PathRow { job: "ui-host", reads: ["tools/ui_host.sh"], beside_compiler: true },
+    PathRow { job: "ui-host-test", reads: ["tools/ui_host_test.sh"], beside_compiler: true },
+    PathRow {
+        job: "ui-board",
+        reads: ["tools/ui-board/", "tools/ui_board.sh"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "exact-patches",
+        reads: ["tools/exact-patches/", "tools/ui-board/"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "dev-server",
+        reads: ["tools/lib/", "tools/dev_server_check.sh", "tools/bounded.sh"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "ui-browser",
+        reads: [
+            "tools/ui-board/",
+            "tools/ui-observed/",
+            "tools/ui-shown/",
+            "tools/ui-warns/",
+            "tools/ui_board_browser.sh",
+            "tools/bounded.sh",
+        ],
+        beside_compiler: true,
+    },
+    PathRow { job: "tool-witnesses", reads: ["tools/"], beside_compiler: true },
+    PathRow {
+        job: "footprint",
+        reads: [
+            "cost/",
+            "tools/footprint/",
+            "tools/lib/",
+            "packages/wisp/src/commands/footprint.av",
+            "tools/footprint_bytes.sh",
+        ],
+        beside_compiler: true,
+    },
+    PathRow { job: "seed-check", reads: ["tools/seed_guard.sh"], beside_compiler: true },
+    PathRow {
+        job: "pkgs-witness",
+        reads: ["packages/", "tools/witness_gate_pkgs.sh", "tools/gate.sh", "tools/affected_packages.sh"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "wasm-host-check",
+        reads: ["tools/wasm-host/", "tools/wasm-host-check.sh"],
+        beside_compiler: true,
+    },
+    PathRow { job: "wasm-check", reads: ["tools/wasm-check.sh"], beside_compiler: true },
+    PathRow { job: "wasm-seam", reads: ["tools/wasm-seam-check.sh"], beside_compiler: true },
+    PathRow { job: "wasm-refuses", reads: ["tools/wasm-refuses.sh"], beside_compiler: true },
+    PathRow {
+        job: "wasm-tasks-mutations",
+        reads: ["tools/wasm-tasks-mutations.sh", "tools/wasm-node.mjs"],
+        beside_compiler: true,
+    },
+    PathRow { job: "wasm-cache", reads: ["tools/wasm-cache-attacks.sh"], beside_compiler: true },
+    PathRow { job: "wasm-archive", reads: ["tools/wasm-archive.sh"], beside_compiler: true },
+    PathRow {
+        job: "wasm-size-guard",
+        reads: ["tools/ui-board/", "tools/wasm-size-guard.sh"],
+        beside_compiler: true,
+    },
+    PathRow {
+        job: "wasm-routes-size",
+        reads: ["tools/wasm-routes/", "tools/wasm-routes-size.sh"],
+        beside_compiler: true,
+    },
+]
+
+/// The paths `job` reads where they're narrower than the tree; null is every path.
+fn reads_of(job: string) -> List<string>? { PATH_ROWS.find(it.job == job && !it.beside_compiler)?.reads }
+
+/// What a check reads beside the compiler's own source, for one whose input is otherwise fixed: null
+/// for every other.
+export fn reads_compiler(job: string) -> List<string>? { PATH_ROWS.find(it.job == job && it.beside_compiler)?.reads }
+
+fn reads(path: string, entry: string) -> bool {
+    let name = path.split("/").last() ?? path
+    path == entry ||
+        entry.ends_with("/") && path.starts_with(entry) ||
+        entry == "*" && !name.contains(".") ||
+        entry.starts_with("*.") && name.ends_with(entry.substring(1, entry.length))
+}
+
+/// Whether a change owes `job`, `compiler` the compiler's source paths a compiler-read row is judged by.
+export fn owed(job: string, event: string, changed: List<string>, compiler: List<string>) -> bool {
+    let beside? = reads_compiler(job) else { return owes(job, event, changed) }
+    if event != "pull_request" { return true }
+    changed
+        .any(
+            (path) -> beside.any((entry) -> reads(path, entry)) ||
+                compiler.any((c) -> reads(path, c) || reads(path, "${c}/")),
+        )
+}
+
+export fn owes(job: string, event: string, changed: List<string>) -> bool {
+    if event != "pull_request" { return true }
+    let entries? = reads_of(job) else { return !changed.is_empty() }
+    changed.any((path) -> entries.any((entry) -> reads(path, entry)))
+}

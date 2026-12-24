@@ -1,0 +1,166 @@
+// An edit of each kind to a declaration other files read: what is typed again is what uses the name it moved, never
+// every file that names the type — and each warm build is the one a new engine makes of the edited text.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use lowers.{AvraBuilt}
+use package.{AvraSources}
+use tests.package_files.{package_text}
+use tests.prelude_support.{real_prelude_listed}
+
+/// A module other files read: a record, its methods, an enum, a trait, and a fn.
+const KINDS_LIB: string = "export type Box = { n: int, s: string = \"\" }\n\nexport impl Box {\n    fn one() -> int { self.n }\n    fn two() -> int { self.n * 2 }\n}\n\nexport enum Kind {\n    A\n    B\n}\n\nexport trait Sized {\n    fn size() -> int\n}\n\nexport impl Sized for Box {\n    fn size() -> int { self.n }\n}\n\nexport fn made(n: int) -> Box { Box { n: n } }\n"
+
+/// The package whose `lib` is written `lib`: a user of each method, one of the enum, one of the trait's method and one
+/// that asks nothing of it but a value, all called by the entry.
+fn kinds_files(lib: string) -> Map<string, string> {
+    {
+        "src/main.av": "use a.{a}\nuse b.{b}\nuse c.{c}\nuse d.{d}\nuse e.{e}\n\nlet v = a() + b() + c() + d() + e()\n",
+        "src/lib.av": lib,
+        "src/a.av": "use lib.{Box, made}\n\nexport fn a() -> int { made(1).one() }\n",
+        "src/b.av": "use lib.{Box, made}\n\nexport fn b() -> int { made(1).two() }\n",
+        "src/c.av": "use lib.{Kind}\n\nfn rank(k: Kind) -> int { if k == Kind.A { 1 } else { 0 } }\n\nexport fn c() -> int { rank(Kind.B) }\n",
+        "src/d.av": "use lib.{Box, Sized, made}\n\nexport fn d() -> int { made(1).size() }\n",
+        "src/e.av": "use lib.{made}\n\nexport fn e() -> int { made(3).n }\n",
+    }
+}
+
+fn kinds_built(lib: string) -> AvraBuilt {
+    let files = kinds_files(lib)
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    APP.list(AvraSources { root: "src", paths: files.keys() })
+    APP.program("src/main.av")
+}
+
+fn kinds_fresh(lib: string) -> AvraBuilt {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    kinds_built(lib)
+}
+
+/// The edit `edit` of `KINDS_LIB`: how many definitions are typed, resolved and lowered again, of them those typed in a
+/// file beside it and which of their reads moved; how many other files' indexes of what they see are worked again; what is refused; and "stale" where a new engine builds another program.
+fn kind_edited(edit: fn(string) -> string) -> string {
+    let after = edit(KINDS_LIB)
+    let cold = kinds_fresh(after)
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = kinds_built(KINDS_LIB)
+    let standing = ctx.engine.done.get().length
+    let warm = kinds_built(after)
+    let again = ctx.engine.done.get().drop(standing)
+    let counts = ["typed_file", "resolution", "piece"]
+        .map((q) -> "${again.filter(it.question.query.ends_with(".${q}")).length}")
+    let why = again
+        .filter(it.question.query.ends_with(".typed_file"))
+        .flat_map((q) -> ctx.engine.moved_reads(q))
+        .map((q) -> q.question.query.split(".").last()!)
+        .distinct()
+    let indexes = again
+        .filter(
+            (q) -> [".index_taken", ".index_carried"].any((x) -> q.question.query.ends_with(x)) &&
+                !ctx.engine.named(q).contains("src/lib.av"),
+        )
+        .length
+    println("${counts.join(" ")} of ${again.length} questions, moved: ${why.join(", ")}")
+    let said = warm.refused.map(it.voice.said).distinct().join(" / ")
+    "${counts.join(" ")}${if why.is_empty() { "" } else { " by ${why.join(", ")}" }}${if indexes == 0 { "" } else { ", ${indexes} index(es)" }}${if warm.saved() == cold.saved() { "" } else { ", stale" }}${if said == "" { "" } else { ": ${said}" }}"
+}
+
+/// `KINDS_LIB` with `declared` written before its enum.
+fn declaring_too(declared: string) -> fn(string) -> string { (t) -> t.replace("export enum Kind", "${declared}\n\nexport enum Kind") }
+
+spec "an edit to a declaration other files read" {
+    then "a new private fn types itself alone" { same(kind_edited(declaring_too("fn quiet() -> int { 1 }")), "1 0 0") }
+    then "a new exported fn types itself alone" { same(kind_edited(declaring_too("export fn loud() -> int { 1 }")), "1 0 0") }
+    then "a new method types itself alone" {
+        same(
+            kind_edited(
+                (t) -> t.replace("    fn one()", "    fn three() -> int { 3 }\n    fn one()"),
+            ),
+            "1 0 0",
+        )
+    }
+    then "a method gone types what called it alone, refused there" {
+        same(
+            kind_edited((t) -> t.replace("    fn two() -> int { self.n * 2 }\n", "")),
+            "1 1 1 by layer_named: `Box` has no member `two`",
+        )
+    }
+    then "a new impl of a trait standing types itself alone" {
+        same(
+            kind_edited(
+                declaring_too("export impl Sized for Kind {\n    fn size() -> int { 9 }\n}"),
+            ),
+            "1 0 0, 2 index(es)",
+        )
+    }
+    then "a new trait and an impl of it type themselves and what reads `Self`, which every trait bounds" {
+        same(
+            kind_edited(
+                declaring_too(
+                    "export trait Named {\n    fn name() -> string\n}\n\nexport impl Named for Box {\n    fn name() -> string { \"b\" }\n}",
+                ),
+            ),
+            "3 0 1 by layer_entry",
+        )
+    }
+    then "a method's signature changed types it and what calls it" {
+        same(
+            kind_edited((t) -> t.replace("fn two() -> int", "fn two(by: int = 1) -> int")),
+            "2 2 2 by layer_named",
+        )
+    }
+    then "an exported fn's signature changed types it and what calls it" {
+        same(
+            kind_edited(
+                (t) -> t
+                    .replace(
+                        "fn made(n: int) -> Box { Box { n: n } }",
+                        "fn made(n: int, m: int = 0) -> Box { Box { n: n + m } }",
+                    ),
+            ),
+            "5 5 5 by layer_entry",
+        )
+    }
+    then "a new variant types the enum and what reads it" { same(kind_edited((t) -> t.replace("    B\n", "    B\n    C\n")), "1 0 2") }
+    then "a new field types the record, resolves what fills it and lowers what reads a field" {
+        same(
+            kind_edited((t) -> t.replace("Box = { n: int,", "Box = { m: int = 0, n: int,")),
+            "1 1 6",
+        )
+    }
+}
+
+/// How many of a program's definitions are typed, resolved and lowered again once the prelude's file `path` ends in `more`.
+fn prelude_grown(path: string, more: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    let _ = kinds_built(KINDS_LIB)
+    let standing = ctx.engine.done.get().length
+    mut grown: Map<string, string> = {}
+    grown.set(path, "${package_text("../std-prelude/${path}")}\n${more}\n")
+    real_prelude_listed(grown)
+    let _ = kinds_built(KINDS_LIB)
+    let own = kinds_files(KINDS_LIB).keys()
+    let again = ctx.engine
+        .done
+        .get()
+        .drop(standing)
+        .filter((q) -> own.any((name) -> ctx.engine.named(q).contains(name)))
+    ["typed_file", "resolution", "piece"]
+        .map((q) -> "${again.filter(it.question.query.ends_with(".${q}")).length}")
+        .join(" ")
+}
+
+spec "an edit to the prelude" {
+    then "a verb more types nothing that names no such verb" {
+        same(
+            prelude_grown("verbs/List.av", "fn thrice<T>(xs: List<T>) -> int { xs.length * 3 }"),
+            "0 0 0",
+        )
+    }
+    then "a type more types nothing that names no such type" {
+        same(prelude_grown("src/prelude.av", "export type Unread = { n: int }"), "0 0 0")
+    }
+}

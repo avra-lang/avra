@@ -1,0 +1,113 @@
+// The tasks feature's laws: channel/produce/yield lower through @std/task's open_channel; an @owns source settles
+// cancel-then-join; a @supply walks by next/taken; each refusal is named.
+use @std.ir.{Ins}
+use @std.test.{all_of, same}
+use lowers.{AvraBuilt, avra_lowered}
+use tests.prelude_support.{prelude_built}
+use tests.unwind_spec.{tested}
+
+/// The smallest `@std/task` the tasks feature reads: Sink, Source and Channel, and `open_channel`.
+const TASK: string = "export type Sink<T> = { send: fn(T) -> bool, close: fn() -> void }\n@owns\nexport type Source<T> = { next: fn() -> T?, taken: fn() -> T?, work: Task<bool>? = null }\nexport type Channel<T> = { sink: Sink<T>, source: Source<T> }\nexport fn open_channel<T>(cap: int) -> Channel<T> { while true { } }\n"
+
+/// A `@supply` type with its four members.
+const SUPPLY_TYPE: string = "@supply\ntype S = { ready: fn() -> bool, taken: fn() -> int?, arm: fn(int) -> void, ended: fn() -> bool }\n"
+
+/// The program `entry` lowered beside the fake task package.
+fn task_built(entry: string) -> AvraBuilt { prelude_built(entry, {"@std.task": TASK}) }
+
+/// Each called name in `ins`, in order: a fn call, a closure call, or a runtime row.
+fn called_names(ins: List<Ins>) -> List<string> {
+    [match i {
+        .Call(_, callee, _) -> callee
+        .CallPtr(_, _, _) -> "call_closure"
+        .CallRt(_, callee, _) -> callee
+        .CallRtVoid(callee, _) -> callee
+        rest -> ""
+    } for i in ins].filter(it != "")
+}
+
+/// Each called name the program `b` lowered, entry then units.
+fn program_calls(b: AvraBuilt) -> List<string> { called_names(b.entry.ins).concat(b.units.flat_map((u) -> called_names(u.ins))) }
+
+/// The kinds the program `entry` refuses, `/` between.
+fn task_kinds(entry: string) -> string { task_built(entry).refused.map(it.voice.kind?.word ?? "none").join(" / ") }
+
+/// The kinds `text` refuses when lowered alone.
+fn lowered_kinds(text: string) -> string {
+    let l = avra_lowered(text)
+    l.refused.concat(l.units.flat_map((u) -> u.refused)).map(it.voice.kind?.word ?? "none").join(" / ")
+}
+
+/// Each called name the file `text` lowered alone.
+fn lowered_calls(text: string) -> List<string> {
+    let l = avra_lowered(text)
+    called_names(l.ins).concat(l.units.flat_map((u) -> called_names(u.ins)))
+}
+
+spec "tasks — channel, produce and yield" {
+    then "channel<T>() lowers to open_channel<T> and a bind settles no task" {
+        let b = task_built("use @std.task.{Channel}\nlet ch = channel<int>()\n")
+        let calls = called_names(b.entry.ins)
+        all_of(
+            [
+                same("${b.refused.length}", "0"),
+                same("${calls.any((c) -> c.contains("open_channel"))}", "true"),
+                same("${calls.contains("avra_task_cancel")}", "false"),
+            ],
+        )
+    }
+    then "produce<T> spawns its body, sends each yield and closes its sink" {
+        let b = task_built("use @std.task.{Source}\nlet s = produce<int>(0) {\n    yield 1\n}\n")
+        let calls = program_calls(b)
+        all_of(
+            [
+                same("${b.refused.length}", "0"),
+                same("${calls.any((c) -> c.contains("open_channel"))}", "true"),
+                same("${calls.contains("avra_task_spawn")}", "true"),
+                same("${calls.filter(it == "call_closure").length >= 2}", "true"),
+            ],
+        )
+    }
+    then "an @owns source settles with cancel then settle" {
+        let b = task_built("use @std.task.{Source}\nlet s = produce<int>(0) {\n    yield 1\n}\n")
+        let calls = called_names(b.entry.ins)
+        let cancelled = calls.find_index(it == "avra_task_cancel") ?? -1
+        let joined = calls.find_index(it == "avra_task_settle") ?? -1
+        all_of(
+            [
+                same("${cancelled >= 0}", "true"),
+                same("${joined > cancelled}", "true"),
+            ],
+        )
+    }
+    then "yield outside produce is refused as tasks.yield_unenclosed" {
+        same(task_kinds("yield 1"), "tasks.yield_unenclosed")
+    }
+    then "yield of another type is refused as tasks.yield_mismatch" {
+        same(task_kinds("use @std.task.{Source}\nlet f = produce<int>(0) {\n    yield \"x\"\n}\n"), "tasks.yield_mismatch")
+    }
+    then "a for over @supply lowers and pulls its next closure" {
+        let text = "${SUPPLY_TYPE}fn f(s: S) {\n    for v in s { }\n}\n"
+        all_of(
+            [
+                same(lowered_kinds(text), ""),
+                same("${lowered_calls(text).contains("call_closure")}", "true"),
+            ],
+        )
+    }
+    then "a for with two binders over @supply is refused as tasks.supply_pair" {
+        same(lowered_kinds("${SUPPLY_TYPE}fn f(s: S) {\n    for i, v in s { }\n}\n"), "tasks.supply_pair")
+    }
+}
+
+spec "tasks — a frame's ends" {
+    then "a task nothing binds is joined where its block ends" {
+        let text = "fn f() -> int { 1 }\nfn g() -> int {\n    spawn f()\n    0\n}\n"
+        all_of([same(lowered_kinds(text), ""), same("${lowered_calls(text).contains("avra_task_settle")}", "true")])
+    }
+    then "a frame ends what it holds last first: a defer written after a spawn runs before its join" {
+        let text = "fn f() -> int { 1 }\nfn h() {}\nfn g() -> int {\n    let _t = spawn f()\n    defer h()\n    0\n}\n"
+        let calls = tested(avra_lowered(text).units.find((u) -> u.symbol.spelled() == "g")!).split(", ")
+        same("${calls.index_of("h") < calls.index_of("avra_task_settle")}", "true")
+    }
+}

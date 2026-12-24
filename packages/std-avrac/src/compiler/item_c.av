@@ -1,0 +1,344 @@
+//! A PACKAGE'S C, AS THE COMPILER ASKS FOR IT: the one place a manifest, its externs and the build target
+//! become a `CPackage`. The runtime is one too, standing at a directory of the toolchain.
+use compiler.backend.{built_llvm_prefix, platform_defines}
+use compiler.host.{lawful_header_word}
+use core.{distinct, flatten, rt_sig_of}
+use diagnostics.{Diag}
+use compiler.store.cas.{machine_cache}
+use @std.c.{BuildTarget, CDecl, CLibrary, CLinkage, CObject, CPackage, CRefusal, CWay}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EnginePath, disk_store, unkept_writes}
+use @std.errors.{Error}
+use @std.io.{env, exists}
+use @std.path.{joined_path}
+use @std.program.address.{SourceFileAddress, source_file}
+use @std.program.query_engine.{QueryDefinition, QueryEngine}
+use @std.program.saved_derive.{Saved}
+use @std.program.source_facts.{package_lies}
+use @std.program.saved_query.{
+    ListedQuery,
+    cut_query,
+    definitions_of,
+    input,
+    query,
+    query_definition,
+}
+
+// ── What a build is for, settled by the process ─────────────────
+
+/// The machine a build of this process compiles for and the C compiler that makes its code, and where the runtime's C stands.
+@Saved
+type CWorld = { target: BuildTarget = BuildTarget.Host, clang: string? = null, runtime: string? = null }
+
+/// What this process settled.
+once fn world_cell() -> Cell<CWorld> { Cell.new(CWorld {}) }
+
+/// What this process settled, as an input: a build for another machine reads every header again.
+@input("laws")
+fn c_world(_engine: QueryEngine) -> CWorld { world_cell().get() }
+
+/// Sets the machine this process builds for, before its engine works, and the C compiler that makes its code: the
+/// machine's own where absent.
+export fn use_build_target(target: BuildTarget, clang: string? = null) {
+    world_cell().set(world_cell().get() with { target: target, clang: clang })
+}
+
+/// The machine `tools` builds for: this one where it names none.
+export fn built_target(tools: Toolchain?) -> BuildTarget { tools?.target ?? BuildTarget.Host }
+
+/// Sets where the runtime's C stands, before an engine works.
+export fn use_runtime_at(dir: string) { world_cell().set(world_cell().get() with { runtime: dir }) }
+
+// ── Packages of C ───────────────────────────────────────────────
+
+/// How C is compiled for the build target: for its octets on WebAssembly, for its speed elsewhere.
+fn target_way(engine: QueryEngine) -> CWay {
+    let world = c_world(engine)
+    CWay { target: world.target, clang: world.clang, size: world.target.wasm() }
+}
+
+/// The C of `package` under the build target: what its manifest says of it, each hole filled.
+export fn c_package(engine: QueryEngine, package: string) -> CPackage {
+    let judged = manifest_judged(engine, package)
+    CPackage {
+        name: package,
+        way: target_way(engine) with { include: link_filled(judged.include, asked_world(engine)), defines: link_filled(judged.defines, asked_world(engine)) },
+    }
+}
+
+/// THE RUNTIME'S C, which every program links. With no `instruments` it carries none, and a program that
+/// asks for none pays nothing. Each file is told the digest of them all, which a compiler keys what its
+/// compile-time runs answer by.
+export fn runtime_c(engine: QueryEngine, instruments: bool) -> CPackage {
+    let way = target_way(engine) with { include: ["."] }
+    let held = c_held(engine, CPackage { name: RUNTIME, way: way, directories: [""] })
+    let told = [
+        "AVRA_RUNTIME_SOURCE_HIGH=0x${held.substring(0, 16)}ULL",
+        "AVRA_RUNTIME_SOURCE_LOW=0x${held.substring(16, 32)}ULL",
+    ]
+    CPackage {
+        name: RUNTIME,
+        way: way with { defines: told.concat(if instruments { [] } else { ["AVRA_INSTRUMENTS=0"] }) },
+        directories: if way.target.wasm() { [""] } else { ["", "host"] },
+    }
+}
+
+/// The name the runtime's C goes by.
+const RUNTIME = "@avra/runtime"
+
+/// The C a program carries: each package's whose externs it calls, then the runtime's.
+export fn c_carried(
+    engine: QueryEngine,
+    package: string,
+    entry: SourceFileAddress?,
+    instruments: bool,
+) -> List<CPackage> {
+    linked_packages(engine, package, entry)
+        .map(c_package(engine, it))
+        .concat([runtime_c(engine, instruments)])
+}
+
+/// The library the evaluator opens for `package`'s C, linked with `words`, or what was refused of it; absent where the
+/// compiler's own image answers every extern the package declares, so there is never a second copy of what is single.
+export fn opened_library(engine: QueryEngine, package: string, words: List<string>) -> Result<
+    string?,
+    CRefusal,
+> {
+    if package_extern_names(engine, package).names.all(platform_defines(it)) { return .Ok(null) }
+    .Ok(library_path(c_library(engine, c_package(engine, package), CLinkage.Opened(words)))?)
+}
+
+/// The runtime a program for the build target links, as an archive.
+export fn runtime_library(engine: QueryEngine, instruments: bool) -> Result<string, CRefusal> {
+    library_path(c_library(engine, runtime_c(engine, instruments), CLinkage.Linked))
+}
+
+/// The archive of `package`'s C a link in memory searches: a member is pulled only for a symbol nothing searched
+/// before it answers, so the linking process's own copy of the same C stays the one.
+export fn linked_library(engine: QueryEngine, package: string) -> Result<string, CRefusal> {
+    library_path(c_library(engine, c_package(engine, package), CLinkage.Linked))
+}
+
+/// Where a library stands, or what was refused of it.
+fn library_path(made: Result<CLibrary, CRefusal>) -> Result<string, CRefusal> { .Ok((made?).path) }
+
+/// THE RUNTIME'S HOT LEAVES, as bitcode the backend carries to inline. BITCODE IS THE READER'S: the LLVM
+/// this compiler is built on makes it, where that LLVM has a clang, since another's says what this one does
+/// not take the same way (Apple's marks each fn with its own probe). Its one file is `HOT_LEAVES_FILE`. Absent where that
+/// LLVM has no clang: another clang's bitcode is never carried.
+export fn hot_leaves_c(engine: QueryEngine) -> CPackage? {
+    let prefix? = link_variable(engine, "LLVM_PREFIX") ?? built_llvm_prefix() else { return null }
+    let clang = joined_path(prefix, "bin/clang")
+    if !link_there(engine, clang) { return null }
+    let runtime = runtime_c(engine, true)
+    let way = runtime.way with { defines: [], target: BuildTarget.Host, bitcode: true, clang: clang }
+    runtime with { way: way }
+}
+
+/// The one file of the runtime that holds its hot leaves.
+export const HOT_LEAVES_FILE: string = "avra_hot.c"
+
+/// Where the hot leaves stand compiled; absent where this compiler's LLVM has no clang to make them, so the C that
+/// embeds them goes without; why not, where they were refused.
+fn hot_leaves(engine: QueryEngine) -> Result<string?, string> {
+    let leaves? = hot_leaves_c(engine) else { return .Ok(null) }
+    match c_unit_object(engine, leaves, HOT_LEAVES_FILE) {
+        .Ok(o) -> .Ok(o.path),
+        .Err(e) -> .Err(e.describe().message),
+    }
+}
+
+/// What a build notes of the hot leaves the C `carried` asks for: that they go without, where this compiler's LLVM has no
+/// clang to make them; nothing where none of it asks, or they are made.
+export fn hot_leaves_noted(engine: QueryEngine, carried: List<CPackage>) -> Diag? {
+    if hot_leaves_c(engine) != null || !carried.any(asks_hot_leaves) { return null }
+    hot_leaves_unmade()
+}
+
+/// The writes this process's stores could not make, noted; absent where every one was made.
+export fn store_noted() -> Diag? {
+    let n = unkept_writes()
+    if n == 0 { null } else { store_unkept(n) }
+}
+
+/// Whether the C `c` embeds the hot leaves.
+export fn asks_hot_leaves(c: CPackage) -> bool { c.way.defines.any(it.starts_with("${HOT_LEAVES}=")) }
+
+// ── The headers a manifest names ────────────────────────────────
+
+/// A header that declared nothing to read: its word as the manifest wrote it, and why.
+@Saved
+export type UnreadHeader = { header: string, why: string }
+
+/// What a package's headers declare, and the headers that could not be read.
+@Saved
+export type PackageHeaders = { decls: List<CDecl>, unread: List<UnreadHeader> }
+
+/// Every function the headers `package`'s manifest names declare, of those its externs name, in the order
+/// the manifest names them; a package naming no headers declares none.
+@query("laws")
+export fn package_headers(engine: QueryEngine, package: string) -> PackageHeaders {
+    let words = [h for h in manifest_judged(engine, package).headers if lawful_header_word(h)]
+    if words.is_empty() { return PackageHeaders { decls: [], unread: [] } }
+    let c = c_package(engine, package)
+    let names = package_extern_names(engine, package).names
+    let read = [c_declared(engine, c, w, names) for w in words]
+    PackageHeaders {
+        decls: flatten([r catch _e -> [] for r in read]),
+        unread: [UnreadHeader { header: words[i], why: w } for i, r in read for w in why_unread(r)],
+    }
+}
+
+/// Why a header's read declares nothing, as a list of none or one.
+fn why_unread(read: Result<List<CDecl>, CRefusal>) -> List<string> {
+    match read {
+        .Ok(_) -> [],
+        .Err(.NoClang) -> ["no clang is found"],
+        .Err(.Refused(_, _, said)) -> [said],
+        .Err(.Stopped(_, how)) -> [how],
+        .Err(.Unplaced(path)) -> [path],
+        .Err(.Nowhere(file)) -> ["`${file}` stands nowhere"],
+        .Err(.Unheld(blob)) -> [blob],
+        .Err(.Unleased(blob, _)) -> [blob],
+        .Err(.Empty(package, _, _)) -> ["`${package}` holds no C file"],
+        .Err(.Twice(name, _, _)) -> ["two packages define `${name}`"],
+    }
+}
+
+/// The names `package`'s `extern fn`s declare, each once, a runtime row's aside: those are the
+/// registry's to hold.
+@Saved
+export type ExternNames = { names: List<string> }
+
+/// What `package`'s `extern fn`s name.
+@query("laws")
+export fn package_extern_names(engine: QueryEngine, package: string) -> ExternNames {
+    let files = [source_file(package, f) for f in package_sources(engine, package, "src")]
+    ExternNames {
+        names: distinct(
+            [n for f in files for n in file_extern_names(engine, f).names if rt_sig_of(n) == null],
+        ),
+    }
+}
+
+/// The names the `extern fn`s of `file` declare: an answer of the file's own, so a package's is worked out again only
+/// where one of its files declares another.
+@cut_query("laws")
+fn file_extern_names(engine: QueryEngine, file: SourceFileAddress) -> ExternNames {
+    ExternNames {
+        names: [p!.name for i in item_ids(engine, file) for item in [read_item(engine, file, i)] for s in item.stmts for p in [item.store.extern_parts(s)] if p != null],
+    }
+}
+
+// ── What a manifest word's holes are filled from ────────────────
+
+/// Each read an input, the runtime's hot leaves made where a word asks for them.
+export fn asked_world(engine: QueryEngine) -> LinkWorld {
+    LinkWorld {
+        env: (name: string) -> if name == HOT_LEAVES { hot_leaves(engine) } else { .Ok(link_variable(engine, name)) },
+        there: (path: string) -> link_there(engine, path),
+    }
+}
+
+/// The hole the runtime's hot leaves fill, as a path.
+export const HOT_LEAVES: string = "AVRA_HOT_LEAVES"
+
+/// A variable of the environment a link word's hole reads, as an input.
+@input("laws")
+fn link_variable(_engine: QueryEngine, name: string) -> string? {
+    // LICENSED input.asked: a hole in an include row, filled as a link word's is from the environment
+    env(name)
+}
+
+/// Whether anything stands at `path`, which a link word's hole may ask, as an input.
+@input("laws")
+fn link_there(_engine: QueryEngine, path: string) -> bool {
+    // LICENSED input.asked: a hole in an include row, filled as a link word's is
+    exists(path)
+}
+
+// ── What @std/c answers, as inputs ──────────────────────────────
+
+/// THE ENGINE @std/c IS ASKED OF: one this process opens over the machine's store, so every checkout shares what its C
+/// made. Each answer below is an input here, asked again each process: the engine answers it from what it kept unless a
+/// file it read moved.
+once fn c_engine() -> Engine {
+    Engine
+        .opened(disk_store(EnginePath(joined_path(machine_cache() ?? ".avra-cache", "c"))), definitions())
+}
+
+/// The C engine, `c`'s package placed where this compiler finds it: what is asked of `c` is asked through its
+/// `answering`, since this compiler may be asked from inside another engine's question, which a context set here
+/// would not win.
+fn c_asking(program: QueryEngine, c: CPackage) -> Engine {
+    let e = c_engine()
+    let root = c_root(program, c)
+    if root != null { e.place(c.name, root!) }
+    e
+}
+
+/// Where `c`'s package stands: the runtime at the toolchain's directory, any other where the program finds it; none where
+/// it lies on no disk.
+export fn c_root(program: QueryEngine, c: CPackage) -> string? {
+    if c.name == RUNTIME { c_world(program).runtime } else { package_lies(c.name) }
+}
+
+/// Where an object a compile made stands; absent where it was refused.
+export fn made_path(r: Result<CObject, CRefusal>) -> string? { match r { .Ok(o) -> o.path, .Err(_) -> null } }
+
+/// The paths of `c`'s C files, in name order.
+@input("link")
+export fn c_files(program: QueryEngine, c: CPackage) -> List<string> {
+    c_asking(program, c).answering(() -> c.units().map(it.path()))
+}
+
+/// `c`'s objects, each or what was refused.
+@input("link")
+export fn c_objects(program: QueryEngine, c: CPackage) -> List<Result<CObject, CRefusal>> {
+    c_asking(program, c).answering(() -> c.objects())
+}
+
+/// The object of `c`'s file `path`, asked alone.
+@input("link")
+export fn c_unit_object(program: QueryEngine, c: CPackage, path: string) -> Result<
+    CObject,
+    CRefusal,
+> {
+    c_asking(program, c).answering(() -> c.unit(path).object())
+}
+
+/// The library of `c` a link names or a run opens.
+@input("link")
+export fn c_library(program: QueryEngine, c: CPackage, linkage: CLinkage) -> Result<
+    CLibrary,
+    CRefusal,
+> {
+    c_asking(program, c).answering(() -> c.library(linkage))
+}
+
+/// Every name `c` defines for another to use; absent where nothing here reads an object.
+@input("link")
+export fn c_defines(program: QueryEngine, c: CPackage) -> List<string>? {
+    c_asking(program, c).answering(() -> c.defines())
+}
+
+/// Everything in `c`'s directories, as one digest.
+@input("link")
+export fn c_held(program: QueryEngine, c: CPackage) -> string {
+    c_asking(program, c).answering(() -> c.held())
+}
+
+/// What the header `word` of `c` declares of `names`.
+@input("laws")
+fn c_declared(program: QueryEngine, c: CPackage, word: string, names: List<string>) -> Result<
+    List<CDecl>,
+    CRefusal,
+> {
+    c_asking(program, c).answering(() -> c.declared(word, names))
+}
+
+collect listed_c_facts: List<ListedQuery> = @query_definition in self as ListedQuery { definition: it } by it.name
+
+/// The queries a package's C is asked for through, for a process to hand its engine.
+export fn c_fact_definitions() -> List<QueryDefinition> { definitions_of(listed_c_facts) }

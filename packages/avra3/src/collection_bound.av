@@ -1,0 +1,75 @@
+//! WHAT THE STORE'S JOB MAY TAKE: a compaction reads what is kept in no order, so one of a store larger than the memory it
+//! may hold reads its own pages back without end, and every build beside it waits for the disk. It is begun where the store
+//! fits, and gives up past a time, or past what it read.
+use @std.engine.engine.{in_force}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.store.{EngineStore}
+use @std.io.{text_at}
+use @std.process.at_once.{available_mb}
+use @std.text.{parse_int}
+use @std.time.{wall_secs}
+
+/// How long a compaction may take.
+const MOST_SECS: int = 900
+
+/// How many times the octets of its store a compaction may read.
+const MOST_READ: int = 4
+
+/// How long no other is begun once one gave up, or did not fit.
+const WAIT_SECS: int = 3600
+
+const MB: int = 1000000
+
+/// A compaction under way: when it began, what its process had read by then, and the octets of its store.
+export type CollectionBound = { began: int, read: int, octets: int }
+
+/// The bound of a compaction of `store` begun now.
+export fn bound_begun(store: dyn EngineStore) -> CollectionBound { CollectionBound { began: wall_secs(), read: octets_read(), octets: store.octets() } }
+
+impl CollectionBound {
+    /// Whether it may go on.
+    fn holds() -> bool { in_bound(self.octets, wall_secs() - self.began, octets_read() - self.read) }
+
+    /// What is said of it once it gave up.
+    fn passed() -> string {
+        "the store is not compacted: its job gave up after ${wall_secs() - self.began} s and ${(octets_read() - self.read) / MB} MB read, over a store of ${self.octets / MB} MB. It may take ${MOST_SECS} s and read ${MOST_READ} times the store"
+    }
+}
+
+/// Whether a compaction of a store of `octets` may go on that took `secs` seconds and read `read` octets.
+export fn in_bound(octets: int, secs: int, read: int) -> bool { secs < MOST_SECS && read < MOST_READ * octets }
+
+/// Why no compaction of a store of `octets` is begun where a process may take `room` megabytes more: none where it fits, or
+/// where the machine does not say.
+export fn unfit(octets: int, room: int?) -> string? {
+    let mb? = room else { return null }
+    if octets < mb * 1048576 { return null }
+    "the store is not compacted: it holds ${octets / MB} MB, more than the ${mb * 1048576 / MB} MB of memory left to its job. `avra3 --collect --force` compacts it all the same"
+}
+
+/// Why no compaction of `store` is begun now for want of memory: none where it fits.
+export fn unfit_now(store: dyn EngineStore) -> string? { unfit(store.octets(), available_mb()) }
+
+/// What the last job said that gave up or did not fit, while no other is to be begun.
+export fn stood_by() -> string? {
+    let store = in_force().store
+    let note? = store.blob(store.named(stood_by_key())?) else { return null }
+    let words = note.text_lossy()
+    let until? = parse_int(words.split(" ").first() ?? "") else { return null }
+    if wall_secs() < until { words.split(" ").drop(1).join(" ") } else { null }
+}
+
+/// A job gave up or did not fit, saying `words`: no other is begun for `WAIT_SECS`.
+export fn stands_by(words: string) {
+    let store = in_force().store
+    store.name(stood_by_key(), store.kept("${wall_secs() + WAIT_SECS} ${words}".bytes()))
+}
+
+fn stood_by_key() -> EngineHash { hash("compaction past its bound".bytes()) }
+
+/// How many octets this process had the disk read for it, its files' pages among them; 0 where the machine does not say.
+fn octets_read() -> int {
+    // LICENSED input.work_ahead: what the store's job read decides when it gives up, never an answer
+    let line? = (text_at("/proc/self/io") ?? "").split("\n").find(it.starts_with("read_bytes: ")) else { return 0 }
+    parse_int(line.substring(12, line.length).trim()) ?? 0
+}

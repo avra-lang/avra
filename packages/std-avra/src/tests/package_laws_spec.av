@@ -1,0 +1,184 @@
+// What a package breaks is one question: `check` says each law of it, a build says each its program reaches, and no law
+// is said by one and unknown to the other.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use declarations.{AvraRefusal}
+use features.annotations.generated.{AvraGenerated, generating, per_ask}
+use features.manifest.shape.{MANIFEST}
+use items.{AvraSpan, AvraVoice}
+use package.{AvraPackage, AvraPlacedSaid, AvraSources}
+use package_laws.{AvraPackage as JudgedPackage}
+
+/// The package whose files are `src/main.av`, written `main`, and `src/m/b.av`, written `module`.
+fn package_of(e: Engine, main: string, module: string) -> AvraPackage {
+    e.buffered(EnginePlace.Package("t").at("src/main.av"), main)
+    e.buffered(EnginePlace.Package("t").at("src/m/b.av"), module)
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av", "src/m/b.av"] })
+    t
+}
+
+/// What `check` says of that package, and what a build of `src/main.av` says of it: `/` between.
+fn both_said(main: string, module: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let t = package_of(ctx.engine, main, module)
+    let checked = t.checked().map(it.voice.said).join(" / ")
+    let built = t.program("src/main.av").refused.map(it.voice.said).join(" / ")
+    "${checked} | ${built}"
+}
+
+/// Twice `said`, as `check` and a build each say it.
+fn twice(said: string) -> string { "${said} | ${said}" }
+
+spec "package laws — said by check and by build alike" {
+    then "a host fn whose seat no one word carries" {
+        same(
+            both_said(
+                "let v = 1\n",
+                "type Two = { a: int, b: int }\n\nextern fn bad(t: Two) -> int { t.a }\n",
+            ),
+            twice("seat `t` of `bad` is `Two`, which C cannot read"),
+        )
+    }
+    then "an import of a name its module lacks" {
+        same(
+            both_said("use m.{gone}\n\nlet v = 1\n", "export fn here() -> int { 1 }\n"),
+            twice("`m` declares no `gone`"),
+        )
+    }
+    then "what its manifest breaks" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let t = package_of(ctx.engine, "let v = 1\n", "export fn here() -> int { 1 }\n")
+        ctx.engine.buffered(EnginePlace.Package("t").at(MANIFEST), "[package]\nname = \"t\"\n")
+        same(
+            "${t.checked().map(it.voice.kind?.word ?? "").join(", ")} | ${t.program("src/main.av").refused.map(it.voice.kind?.word ?? "").join(", ")}",
+            twice("manifest.owed"),
+        )
+    }
+    then "a statement a module file writes, but where that file is the program asked for" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let t = package_of(ctx.engine, "let v = 1\n", "let a = 1\n")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("t").at(MANIFEST),
+                "[package]\nname = \"t\"\nversion = \"0.0.1\"\n",
+            )
+        let built = (path: string) -> t.program(path).refused.map(it.voice.kind?.word ?? "").join(", ")
+        same(
+            "${t.checked().map(it.voice.kind?.word ?? "").join(", ")} | ${built("src/main.av")} | ${built("src/m/b.av")}",
+            "${twice("declarations.statement_apart")} | ",
+        )
+    }
+    then "a host fn two files declare with two signatures, at each" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let t = package_of(
+            ctx.engine,
+            "extern fn q_two(n: int) -> int\n\nlet v = q_two(1)\n",
+            "let a = 1\nextern fn q_two(n: string) -> int\n",
+        )
+        let said = t.checked()
+        same(
+            "${said.map((s) -> "${s.file.file.path()}@${s.span.from}").join(" ")} ${t.program("src/main.av").refused.length}",
+            "src/main.av@0 src/m/b.av@10 2",
+        )
+    }
+}
+
+spec "package laws — where one stands" {
+    then "at its item, or at the place in the item it names" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(EnginePlace.Package("t").at("src/a.av"), "let a = 1\nlet b = 2\n")
+        let t = AvraPackage { name: "t" }
+        t.list(AvraSources { root: "src", paths: ["src/a.av"] })
+        let whole = AvraRefusal { file: 0, item: 1, voice: AvraVoice { said: "no", help: "" } }
+        let inside = whole with { place: AvraSpan { from: 4, to: 5 } }
+        same(
+            t.said_at_items([whole, inside]).map((s) -> "${s.span.from}-${s.span.to}").join(" "),
+            "10-19 14-15",
+        )
+    }
+}
+
+/// A library of an entry and a module that holds a trait, a type that fills it and `more`.
+fn filled_module(body: string, member: string, more: string) -> string {
+    "trait Named {\n    fn named() -> string\n}\n\nexport type Two = { n: int }\n\nimpl Named for Two {\n    fn ${member}() -> string { \"${body}\" }\n}\n${more}"
+}
+
+/// How often the package's laws, and those of its files, are asked again once its module is `after`, and what it says then.
+fn asked_after(after: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let t = package_of(ctx.engine, "let v = 1\n", filled_module("a", "named", ""))
+    ctx.engine
+        .buffered(EnginePlace.Package("t").at(MANIFEST), "[package]\nname = \"t\"\nversion = \"0.0.1\"\n")
+    let _ = t.package_said()
+    let before = ctx.engine.worked().length
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/m/b.av"), after)
+    let said = t.package_said().items.map(it.voice.kind?.word ?? "").join(", ")
+    let worked = ctx.engine.worked().drop(before)
+    "package ${worked.filter(it.ends_with("package_said")).length}, files ${worked.filter(it.ends_with("file_said")).length}: ${said}"
+}
+
+spec "package laws — asked once" {
+    then "in a package with a manifest, an edit inside a body asks no law of what a file declares" {
+        same(asked_after(filled_module("b", "named", "")), "package 0, files 0: ")
+    }
+    then "a fn more asks its file's laws once, all together, and the package nothing where no law of it answers another way" {
+        same(
+            asked_after(filled_module("a", "named", "\nfn more() -> int { 1 }\n")),
+            "package 0, files 1: ",
+        )
+    }
+    then "an impl that no longer writes what its trait leaves open is said" {
+        same(
+            asked_after(filled_module("a", "other", "")),
+            "package 1, files 1: declarations.impl_unanswered",
+        )
+    }
+    then "a module that does not parse is not told of its statements" {
+        same(
+            asked_after(filled_module("a", "named", "\nlet x = 1\nlet y = (\n")),
+            "package 0, files 1: ",
+        )
+    }
+    then "an edit inside a body asks no package law again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(EnginePlace.Package("t").at("src/a.av"), "export fn a() -> int { 1 }\n")
+        let t = AvraPackage { name: "t" }
+        t.list(AvraSources { root: "src", paths: ["src/a.av"] })
+        let _ = t.package_said()
+        let before = ctx.engine.worked().length
+        ctx.engine.buffered(EnginePlace.Package("t").at("src/a.av"), "export fn a() -> int { 2 }\n")
+        let _ = t.package_said()
+        let worked = ctx.engine.worked().drop(before)
+        same(
+            "${worked.filter(it.ends_with("package_said") || it.ends_with("law_said")).length}",
+            "0",
+        )
+    }
+    then "nor does one inside a body of a file that wears an annotation" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((_a) -> AvraGenerated.Made([]))
+        let at = (n: int) -> "use @q.g.{judge}\n\n@judge\nexport type T = { k: int }\n\nexport fn a() -> int { ${n} }\n"
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@q.g").at("src/g.av"),
+                "use @std.meta.{Diagnostic, Type}\n\nexport fn judge(_t: Type) -> List<Diagnostic> { [] }\n",
+            )
+        AvraPackage { name: "@q.g" }.list(AvraSources { root: "src", paths: ["src/g.av"] })
+        ctx.engine.buffered(EnginePlace.Package("t").at("src/a.av"), at(1))
+        let t = AvraPackage { name: "t" }
+        t.list(AvraSources { root: "src", paths: ["src/a.av"] })
+        let _ = t.package_said()
+        let before = ctx.engine.worked().length
+        ctx.engine.buffered(EnginePlace.Package("t").at("src/a.av"), at(22))
+        let _ = t.package_said()
+        let worked = ctx.engine.worked().drop(before)
+        same(
+            "${worked.filter(it.ends_with("judgements_asked")).length} ${worked.filter(it.ends_with("package_said")).length}",
+            "1 0",
+        )
+    }
+}

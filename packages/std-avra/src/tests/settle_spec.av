@@ -1,0 +1,664 @@
+// What settles while the program is built, what one run answers, and what asks the tool again: a runner stands in for the
+// tool, and every edit is a build over one store.
+use @std.engine.engine.{Engine, answers_read, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineStore, memory_store}
+use @std.test.{all_of, same}
+use features.annotations.generated.{
+    AvraAnswered,
+    AvraGenerated,
+    AvraMade,
+    AvraRunner,
+    generating,
+    tool_program,
+}
+use settle.{AvraSettled}
+use items.{AvraSourceFile, AvraVoice}
+use package.{AvraDefiner, AvraPackage, AvraPart, AvraSources}
+
+/// The declaration a const reads, as `@std.meta` reads one.
+const LOOK: string = "extern fn avra_type_named(name: string) -> ptr\n\nexport fn looked(n: int) -> int {\n    let _ = avra_type_named(\"P\")\n    n\n}\n"
+
+/// What stands beside every world: a package its own reads from.
+const FAR_LIB: string = "export fn far() -> int { 7 }\n"
+
+/// A tool that answers each const `value`, telling where it `asks` for no declaration that none was asked for, how many
+/// consts each of its runs read and the programs it was; built by the compiler `maker`.
+type Told = { value: string, runs: Cell<List<int>>, programs: Cell<List<string>> = Cell.new([]), refuses: Cell<bool> = Cell.new(false), endless: bool = false, asks: bool = true, maker: string = "" }
+
+fn told_tool(value: string = "7") -> Told { Told { value: value, runs: Cell.new([]) } }
+
+impl Told {
+    fn runner() -> AvraRunner {
+        AvraRunner {
+            told: "one way",
+            maker: () -> self.maker,
+            program: "app",
+            run: (asks, known) -> {
+                let consts = asks.filter(it.lift != null).length
+                if consts > 0 {
+                    self.runs.push(consts)
+                    self.programs.push(tool_program(known))
+                }
+                asks
+                    .map(
+                        (a) -> AvraAnswered {
+                            made: self.makes(a.name),
+                            asked: if self.asks { null } else { [] },
+                        },
+                    )
+            },
+            codes: (calls) -> calls.map((_c) -> null),
+        }
+    }
+
+    /// What it makes of the ask named `name`.
+    fn makes(name: string) -> AvraGenerated {
+        if self.endless { return AvraGenerated.Overran(name) }
+        if self.refuses.get() { return AvraGenerated.Failed("its source is refused") }
+        AvraGenerated.Made([AvraMade { text: self.value }])
+    }
+}
+
+/// How each const named in `names` settles in a program whose module `look` reads a declaration, whose file `src/c.av` is
+/// `text` and whose dependency `@q.lib` is `lib`, built over `store`.
+fn settled(
+    store: dyn EngineStore,
+    t: Told,
+    names: List<string>,
+    text: string,
+    lib: string = FAR_LIB,
+    manifest: string = "",
+) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ctx generating = t.runner()
+    let at = (package: string, path: string, held: string) -> ctx.engine
+        .buffered(EnginePlace.Package(package).at(path), held)
+    at("app", "src/look/look.av", LOOK)
+    at("app", "src/c.av", text)
+    at("@q.lib", "src/lib.av", lib)
+    at("app", "avra.toml", manifest)
+    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/look/look.av", "src/c.av"] })
+    let file = AvraSourceFile.Written("src/c.av")
+    let items = app.item_names(file)
+    names
+        .map(
+            (n) -> settled_shown(
+                app
+                    .settled(
+                        AvraDefiner {
+                            package: "app",
+                            file: file,
+                            item: items.find(it.declared.name == n)!,
+                        },
+                    ),
+            ),
+        )
+        .join(" ")
+}
+
+fn settled_shown(s: AvraSettled) -> string {
+    match s {
+        .To(f) -> match f {
+            .Int(n) -> "${n}",
+            .Bool(b) -> "${b}",
+            .Float(bits) -> "bits ${bits}",
+            .Text(t) -> t,
+            .Laid(_, _) -> "laid",
+            .Held(_) -> "held",
+        },
+        .Unrun -> "unrun",
+        .Unlaid(g) -> g.said(),
+        .Worldly(way) -> "world: ${way.join(" ")}",
+        .Stopped(said) -> "stopped: ${said}",
+        .Unbuilt(said) -> "unbuilt: ${said}",
+    }
+}
+
+/// How many consts each run read when `text` over `lib` was built, then each of `edits`, one store beneath them all.
+fn runs_over(text: string, edits: List<string>, lib: string = FAR_LIB, libs: List<string> = []) -> string {
+    let store = memory_store()
+    let t = told_tool()
+    let _ = settled(store, t, ["C"], text, lib)
+    for e in edits { let _ = settled(store, t, ["C"], e, lib) }
+    for l in libs { let _ = settled(store, t, ["C"], text, l) }
+    t.runs.get().map("${it}").join(" ")
+}
+
+/// How each const named in `names` settles where its file is `text` beneath its `use`, then how many consts each run read.
+fn waves(names: List<string>, text: string) -> string {
+    let t = told_tool()
+    let said = settled(memory_store(), t, names, USE + text)
+    "${said} | ${t.runs.get().map("${it}").join(" ")}"
+}
+
+/// How many consts each run read where the file is `text` beneath its `use` and the dependency `lib`, how many tools they
+/// were runs of, and which of the consts `held` the last of them holds.
+fn tools(names: List<string>, text: string, held: List<string>, lib: string = FAR_LIB) -> string {
+    let t = told_tool()
+    let said = settled(memory_store(), t, names, USE + text, lib)
+    let programs = t.programs.get().distinct()
+    "${said} | runs ${t.runs.get().map("${it}").join(" ")} | tools ${programs.length} | ${held.filter((n) -> programs.last()!.contains(".{${n} as ")).join(" ")}"
+}
+
+/// How the const `C` settles where its file is `was` and the package's manifest `manifest_was`, its tool's source refused,
+/// then where they are `now` and `manifest_now` and it is not, one store beneath both.
+fn mended(was: string, now: string, manifest_was: string, manifest_now: string) -> string {
+    let store = memory_store()
+    let t = told_tool()
+    t.refuses.set(true)
+    let first = settled(store, t, ["C"], was, manifest: manifest_was)
+    t.refuses.set(false)
+    "${first}, then ${settled(store, t, ["C"], now, manifest: manifest_now)}"
+}
+
+/// What `read` reads of the package of the file `text` where its tool's source is refused, built over `store`.
+fn unbuilt(text: string, read: fn(AvraPackage) -> string, store: dyn EngineStore = memory_store()) -> string {
+    let t = told_tool()
+    t.refuses.set(true)
+    ctx engine = Engine.opened(store, definitions())
+    ctx generating = t.runner()
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/look/look.av"), LOOK)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/c.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/look/look.av", "src/c.av"] })
+    read(app)
+}
+
+/// Each of `voices`, up to its first comma.
+fn begun(voices: List<AvraVoice>) -> string { voices.map(it.said.split(", so")[0].split(" is not")[0]).join(" / ") }
+
+/// What the package of the file `text` is refused where its tool's source is.
+fn unbuilt_said(text: string) -> string { unbuilt(text, (app) -> begun(app.checked().map(it.voice))) }
+
+/// What the program of the file `text` is refused where its tool's source is, and how many refusals it holds back.
+fn unbuilt_held(text: string) -> string {
+    unbuilt(
+        text,
+        (app) -> {
+            let b = app.program("src/c.av")
+            "${begun(b.refused.map(it.voice))}, ${b.held} held"
+        },
+    )
+}
+
+/// How the const `C` settles where its file is `text`.
+fn one(text: string, value: string = "7") -> string { settled(memory_store(), told_tool(value), ["C"], text) }
+
+const USE: string = "use look.{looked}\n\n"
+
+const PLAIN: string = USE + "export const C: int = looked(1)\n"
+
+const DYN: string = USE +
+    "trait Told { fn said() -> int }\n\ntype A = { n: int }\n\nimpl Told for A { fn said() -> int { self.n + 1 } }\n\nfn asked(t: dyn Told) -> int { looked(t.said()) }\n\nexport const C: int = asked(A { n: 1 })\n"
+
+const HANDED: string = USE +
+    "fn add(n: int) -> int { n + 1 }\n\nfn over(f: fn(int) -> int) -> int { looked(f(1)) }\n\nexport const C: int = over(add)\n"
+
+const FAR: string = "use @q.lib.{far}\nuse look.{looked}\n\nexport const C: int = looked(far())\n"
+
+spec "a const that reads a declaration of the program" {
+    given "one run for a package" {
+        then "every such const is worked out by one run, whichever is asked first" {
+            let t = told_tool()
+            let text = USE +
+                "const A: int = looked(1)\nconst B: int = looked(2)\nconst C: int = looked(3)\nconst D: int = 4 + 5\n"
+            let said = settled(memory_store(), t, ["B", "A", "C", "D"], text)
+            same("${said} | ${t.runs.get().map("${it}").join(" ")}", "7 7 7 unrun | 3")
+        }
+        then "those that read another are worked out after it, a run for each wave, whichever is asked first" {
+            let first = "const A: int = looked(1)\n"
+            let line = first + "const B: int = looked(A)\nconst C: int = looked(B)\n"
+            same(
+                "${waves(["A", "B"], first + "const B: int = looked(A)\n")}, ${waves(["A", "B", "C"], line)}, ${waves(["C", "B", "A"], line)}, ${waves(["C", "A"], first + "const B: int = looked(A)\nconst C: int = looked(A)\n")}",
+                "7 7 | 1 1, 7 7 7 | 1 1 1, 7 7 7 | 1 1 1, 7 7 | 1 2",
+            )
+        }
+        then "ten that read one are two runs" {
+            let ten = (1..11).map((n) -> "const B${n}: int = looked(A)\n")
+            same(waves(["B3", "A"], "const A: int = looked(1)\n${ten.join("")}"), "7 7 | 1 10")
+        }
+        then "one that names another and asks for nothing itself takes its value, and no run" {
+            same(
+                waves(
+                    ["B", "C", "A"],
+                    "const A: int = looked(1)\nconst B: int = A\nconst C: int = A + 1\n",
+                ),
+                "unrun unrun 7 | 1",
+            )
+        }
+        then "one that reads another by a method a value or a type's own trait chooses waits for it too" {
+            let told = "trait Told { fn said() -> int }\n\ntype A = { n: int }\n\nimpl Told for A { fn said() -> int { N } }\n\nconst N: int = looked(1)\n"
+            let read = told +
+                "fn asked(t: dyn Told) -> int { looked(t.said()) }\n\nconst C: int = asked(A { n: 1 })\n"
+            let bound = told +
+                "fn asked<T: Told>(t: T) -> int { looked(t.said()) }\n\nconst C: int = asked(A { n: 1 })\n"
+            same(
+                "${waves(["C", "N"], read)}, ${waves(["N", "C"], read)}, ${waves(["C", "N"], bound)}",
+                "7 7 | 1 1, 7 7 | 1 1, 7 7 | 1 1",
+            )
+        }
+        then "one that reads another package's is worked out after it" {
+            let t = told_tool()
+            let far = "extern fn avra_type_named(name: string) -> ptr\n\nfn asked() -> int {\n    let _ = avra_type_named(\"P\")\n    1\n}\n\nexport const F: int = asked()\n"
+            let said = settled(
+                memory_store(),
+                t,
+                ["C"],
+                USE + "use @q.lib.{F}\n\nconst C: int = looked(F)\n",
+                far,
+            )
+            same("${said} | ${t.runs.get().map("${it}").join(" ")}", "7 | 1 1")
+        }
+        then "two that read each other are refused, each by name, and no run asks for either" {
+            let told = "a value is worked out from what stands without it, and"
+            all_of(
+                [
+                    same(
+                        waves(["A", "B"], "const A: int = looked(B)\nconst B: int = looked(A)\n"),
+                        "unrun unrun | ",
+                    ),
+                    same(
+                        unbuilt_said(USE + "const A: int = looked(B)\nconst B: int = looked(A)\n"),
+                        "${told} `A` reads `B`, which reads `A` / ${told} `B` reads `A`, which reads `B`",
+                    ),
+                ],
+            )
+        }
+        then "two that read each other by the fns they call are left to the program, and no run asks for either" {
+            same(
+                waves(
+                    ["A", "B"],
+                    "fn a() -> int { looked(B) }\n\nfn b() -> int { looked(A) }\n\nconst A: int = a()\nconst B: int = b()\n",
+                ),
+                "unrun unrun | ",
+            )
+        }
+        then "a line of consts, each reading the next, is a run for each and one tool" {
+            let line = "const A: int = looked(1)\nconst B: int = looked(A)\nconst C: int = looked(B)\n"
+            same(
+                "${tools(["C"], line, ["A", "B", "C"])}, ${tools(["A"], line, ["A", "B", "C"])}",
+                "7 | runs 1 1 1 | tools 1 | A B C, 7 | runs 1 | tools 1 | A B C",
+            )
+        }
+        then "one of twenty that typing refuses is in no tool, and the nineteen beside it are answered by one" {
+            let names = (1..21).map((n) -> "C${n}")
+            let text = names
+                .map((n) -> "const ${n}: int = looked(${if n == "C7" { "missing" } else { "1" }})\n")
+                .join("")
+            same(
+                tools(names, text, names),
+                "${names.map((n) -> if n == "C7" { "unrun" } else { "7" }).join(" ")} | runs 19 | tools 1 | ${names.filter(it != "C7").join(" ")}",
+            )
+        }
+        then "another package's are in the tool of the program that reads them" {
+            let far = LOOK + "\nexport const F: int = looked(1)\n"
+            same(
+                tools(["C"], "use @q.lib.{F}\n\nconst C: int = looked(F)\n", ["C", "F"], far),
+                "7 | runs 1 1 | tools 1 | C F",
+            )
+        }
+        then "asked again over one store, nothing runs" { same(runs_over(PLAIN, [PLAIN]), "1") }
+    }
+    given "what reads one" {
+        then "a const that names no fn that does is left alone" { same(one("fn f() -> int { 1 }\n\nconst C: int = f() + 1\n"), "unrun") }
+        then "a const that calls a closure and nothing that does is left alone" {
+            same(one("fn f(g: fn() -> int) -> int { g() }\n\nconst C: int = f(() -> 1)\n"), "unrun")
+        }
+        then "a fn that does, handed on by its name, is read" {
+            same(
+                one(
+                    USE +
+                        "type R = { ask: fn(int) -> int }\n\nfn r() -> R { R { ask: looked } }\n\nconst C: int = r().ask(1)\n",
+                ),
+                "7",
+            )
+        }
+        then "one named in a closure is read" {
+            same(
+                one(
+                    USE +
+                        "fn over(f: fn(int) -> int) -> int { f(1) }\n\nconst C: int = over((n) -> looked(n))\n",
+                ),
+                "7",
+            )
+        }
+    }
+    given "what runs the tool again" {
+        then "another compiler does, since no tool says the code a const reaches, and what the first had made stands for it" {
+            let store = memory_store()
+            let by = (maker: string, value: string) -> settled(
+                store,
+                Told { value: value, runs: Cell.new([]), maker: maker },
+                ["C"],
+                PLAIN,
+            )
+            same("${by("a", "7")} ${by("b", "8")} ${by("a", "9")}", "7 8 7")
+        }
+        then "a fn beside it, a comment and its own place run nothing" {
+            same(
+                runs_over(
+                    PLAIN,
+                    [
+                        PLAIN + "\nexport fn beside() -> int { 2 }\n",
+                        PLAIN + "\nexport fn beside() -> int { 3 }\n",
+                        "// a line above\n" + PLAIN,
+                    ],
+                ),
+                "1",
+            )
+        }
+        then "its own value does" { same(runs_over(PLAIN, [PLAIN.replace("looked(1)", "looked(2)")]), "1 1") }
+        then "a fn handed on as a value does" { same(runs_over(HANDED, [HANDED.replace("n + 1", "n + 2")]), "1 1") }
+        then "a method a `dyn` value calls does" { same(runs_over(DYN, [DYN.replace("self.n + 1", "self.n + 2")]), "1 1") }
+        then "a fn of a dependency does, and one beside it does not" {
+            same(
+                runs_over(
+                    FAR,
+                    [],
+                    FAR_LIB,
+                    [
+                        FAR_LIB + "\nexport fn near() -> int { 1 }\n",
+                        "export fn far() -> int { 8 }\n\nexport fn near() -> int { 1 }\n",
+                    ],
+                ),
+                "1 1",
+            )
+        }
+        then "a const it reads, and a default it leaves off, do" {
+            let read = USE +
+                "const N: int = 2\n\nfn seat(n: int = 3) -> int { n }\n\nexport const C: int = looked(N + seat())\n"
+            same(
+                runs_over(
+                    read,
+                    [read.replace("int = 2", "int = 4"), read.replace("int = 3", "int = 5")],
+                ),
+                "1 1 1",
+            )
+        }
+        then "a type it may ask for does" {
+            let typed = PLAIN + "\ntype P = { x: int }\n"
+            same(runs_over(typed, [typed.replace("x: int", "x: string")]), "1 1")
+        }
+        then "a declaration a gathered type holds does" {
+            let gathers = USE +
+                "type Named = { name: string }\n\nfn node(_t: Named) {}\n\n@node\ntype Leaf = { n: int }\n\ncollect enum N = @node in package by it.name\n\nexport const C: int = looked(1)\n"
+            same(
+                runs_over(
+                    gathers,
+                    [gathers.replace("Leaf = { n: int }", "Leaf = { n: int, m: int }")],
+                ),
+                "1 1",
+            )
+        }
+    }
+    given "a fn an annotation of a type it may ask names" {
+        then "come, moved and gone asks again each time, though no code it reaches moved" {
+            let bare = PLAIN + "\n@later\ntype P = { x: int }\n"
+            let fn_of = (seats: string) -> bare + "\nfn later(${seats}) {}\n"
+            same(
+                "${runs_over(bare, [fn_of("_t: int"), fn_of("_t: int, _n: int")])} | ${runs_over(fn_of("_t: int"), [bare])}",
+                "1 1 1 | 1 1",
+            )
+        }
+    }
+    given "a tool whose source is refused" {
+        then "a refusal is never kept: it is asked again whatever moved, an import, a manifest or nothing" {
+            same(
+                "${mended(PLAIN + "\nuse look.{gone}\n", PLAIN, "", "")} | ${mended(PLAIN, PLAIN, "[package]\nname = \"apt\"\n", "[package]\nname = \"app\"\n")} | ${mended(PLAIN, PLAIN, "", "")}",
+                "unbuilt: its source is refused, then 7 | unbuilt: its source is refused, then 7 | unbuilt: its source is refused, then 7",
+            )
+        }
+        then "three consts one mistake stops are refused once, at the first, and by nothing where the mistake is said" {
+            let three = USE +
+                "const A: int = looked(1)\nconst B: int = looked(2)\nconst C: int = looked(3)\n"
+            same(
+                "${unbuilt_said(three)} | ${unbuilt_said(three + "\nfn broken() -> int { missing }\n")}",
+                "`A`, `B` and `C` read a declaration of the program | `missing`",
+            )
+        }
+        then "whichever they are, a build that moved nothing reads them as one answer, and one that mended one reads it no more" {
+            let worldly = (names: List<string>) -> USE +
+                "extern fn q_count(n: int) -> int\n\n" +
+                names.map((n) -> "const ${n}: int = looked(q_count(1))\n").join("")
+            let read = (text: string, store: dyn EngineStore) -> unbuilt(
+                text,
+                (app) -> {
+                    let before = answers_read()
+                    let found = app
+                        .consts_unsettled()
+                        .map((c) -> c.at.item.declared.name ?? "")
+                        .join(" ")
+                    "${found} in ${answers_read() - before}"
+                },
+                store,
+            )
+            let again = (first: List<string>, then_of: List<string>) -> {
+                let store = memory_store()
+                let _ = read(worldly(first), store)
+                read(worldly(then_of), store).split(" in ")
+            }
+            let two = again(["A", "B"], ["A", "B"])
+            let five = again(["A", "B", "C", "D", "E"], ["A", "B", "C", "D", "E"])
+            same(
+                "${two[0]}, ${five[0]}, ${two[1] == five[1]}, ${again(["A", "B"], ["B"])[0]}",
+                "A B, A B C D E, true, B",
+            )
+        }
+        then "a program holds back what follows from the mistake it says, and counts it; with none it holds nothing" {
+            let three = USE +
+                "const A: int = looked(1)\nconst B: int = looked(2)\nconst C: int = looked(3)\n\nfn sum() -> int { A + B + C }\n\nlet n = sum()\n"
+            same(
+                "${unbuilt_held(three)} | ${unbuilt_held(three + "\nfn broken() -> int { missing }\n\nlet m = broken()\n")}",
+                "`A`, `B` and `C` read a declaration of the program, 0 held | `missing`, 1 held",
+            )
+        }
+    }
+    given "what no run can tell" {
+        then "a const that asked for no declaration as it was worked out is left to the program, whatever it holds or stopped at" {
+            let quiet = (text: string, value: string) -> settled(
+                memory_store(),
+                Told { value: value, runs: Cell.new([]), asks: false },
+                ["C"],
+                text,
+            )
+            same(
+                "${quiet(USE + "type R = { n: int, ask: fn(int) -> int }\n\nconst C: R = R { n: 1, ask: looked }\n", "7")} ${quiet(PLAIN, "seven of them")} ${quiet(PLAIN, "7")}",
+                "unrun unrun 7",
+            )
+        }
+        then "a const whose working out has no end is stopped, by its own words and no annotation's" {
+            let endless = (asks: bool) -> settled(
+                memory_store(),
+                Told { value: "7", runs: Cell.new([]), endless: true, asks: asks },
+                ["C"],
+                PLAIN,
+            )
+            let said = "stopped: it spent 20 seconds of processor time and had no answer"
+            same("${endless(true)} / ${endless(false)}", "${said} / ${said}")
+        }
+        then "a const that comes back to itself is left to the program" {
+            same(
+                one(
+                    USE +
+                        "fn f(n: int) -> int { if n == 0 { C } else { looked(n) } }\n\nconst C: int = f(1)\n",
+                ),
+                "unrun",
+            )
+        }
+        then "a const whose code is refused is left to the program, which says why" {
+            same(one(USE + "fn f() -> int { looked(missing) }\n\nconst C: int = f()\n"), "unrun")
+        }
+        then "a value that does not read back stops it, saying what it was" {
+            same(
+                one(PLAIN, "seven of them"),
+                "stopped: its value does not read back: seven of them",
+            )
+        }
+    }
+    given "what comes to the world" {
+        let world = (text: string, lib: string) -> settled(
+            memory_store(),
+            told_tool(),
+            ["C"],
+            USE + text,
+            lib,
+        )
+        let clock = "extern fn avra_now_ns() -> int\n\n"
+        then "is run by no tool, whichever way it comes there, and the way is told: itself, by two fns, by another const, by another package" {
+            same(
+                [
+                    world(clock + "export const C: int = looked(avra_now_ns())\n", FAR_LIB),
+                    world(
+                        clock +
+                            "fn a() -> int { b() }\n\nfn b() -> int { avra_now_ns() }\n\nexport const C: int = looked(a())\n",
+                        FAR_LIB,
+                    ),
+                    world(
+                        clock + "const D: int = avra_now_ns()\n\nexport const C: int = looked(D)\n",
+                        FAR_LIB,
+                    ),
+                    world(
+                        "use @q.lib.{far}\n\nexport const C: int = looked(far())\n",
+                        clock + "export fn far() -> int { avra_now_ns() }\n",
+                    ),
+                    world(
+                        clock +
+                            "fn over(f: fn() -> int) -> int { f() }\n\nfn now() -> int { avra_now_ns() }\n\nexport const C: int = looked(over(now))\n",
+                        FAR_LIB,
+                    ),
+                ]
+                    .join(" / "),
+                "world: avra_now_ns / world: a b avra_now_ns / world: D avra_now_ns / world: far avra_now_ns / world: now avra_now_ns",
+            )
+        }
+        then "a box's address is one process's, so it is the world's" {
+            same(
+                world(
+                    "extern fn avra_box_key(cell: ptr) -> int\n\nextern fn avra_type_named(name: string) -> ptr\n\nexport const C: int = looked(avra_box_key(avra_type_named(\"P\")))\n",
+                    FAR_LIB,
+                ),
+                "world: avra_box_key",
+            )
+        }
+        then "a fn a package's own C answers says nothing of itself, so it is the world's" {
+            same(
+                world(
+                    "extern fn q_count(n: int) -> int\n\nexport const C: int = looked(q_count(1))\n",
+                    FAR_LIB,
+                ),
+                "world: q_count",
+            )
+        }
+        then "a const beside one that does is worked out" {
+            same(
+                world(
+                    clock + "const D: int = avra_now_ns()\n\nexport const C: int = looked(1)\n",
+                    FAR_LIB,
+                ),
+                "7",
+            )
+        }
+    }
+    given "a part that is no data" {
+        then "a fn is told by its path" {
+            same(
+                one(
+                    USE +
+                        "type R = { n: int, ask: fn(int) -> int }\n\nconst C: R = R { n: 1, ask: looked }\n",
+                ),
+                "`ask` holds no `fn(int) -> int`",
+            )
+        }
+        then "a cell in a list in a record is told by its path" {
+            same(
+                one(
+                    USE +
+                        "type R = { n: int, held: List<Cell<int>> }\n\nconst C: R = R { n: looked(1), held: [] }\n",
+                ),
+                "`held` holds no `Cell<int>`",
+            )
+        }
+        then "a map no text keys is told whole" {
+            same(
+                one(USE + "const C: Map<int, int> = {1: looked(1)}\n"),
+                "the value holds no `Map<int, int>`",
+            )
+        }
+        then "nor may a record key one, and a name over text keys it as text does" {
+            let over = (key: string) -> one(
+                USE +
+                    "type K = ${key}\n\nconst C: Map<K, int> = when { looked(1) > 9 -> {}, _ -> {} }\n",
+                "{\"a\": 1}",
+            )
+            same(
+                "${over("{ n: int }")} | ${over("string")}",
+                "the value holds no `Map<K, int>` | laid",
+            )
+        }
+    }
+    given "a value read back" {
+        then "a number, one below zero, a truth, a text and an absence" {
+            same(
+                [
+                    one(PLAIN, "-9223372036854775808"),
+                    one(USE + "const C: int? = looked(1)\n", "6"),
+                    one(USE + "const C: bool = looked(1) == 1\n", "true"),
+                    one(USE + "const C: string = \"\${looked(1)}\"\n", "\"a\\\"b\\n\\\$c\""),
+                    one(
+                        USE + "const C: string? = if looked(1) == 1 { null } else { \"\" }\n",
+                        "null",
+                    ),
+                    one(
+                        USE +
+                            "type R = { a: int, b: bool }\n\nconst C: R = R { a: looked(1), b: true }\n",
+                        "R {a: 1, b: true}",
+                    ),
+                    one(
+                        USE +
+                            "type R = { a: List<string> }\n\nconst C: R = R { a: [\"\${looked(1)}\"] }\n",
+                        "R {a: [\"x\"]}",
+                    ),
+                ]
+                    .join(" | "),
+                "-9223372036854775808 | held | true | a\"b\n\$c | held | held | laid",
+            )
+        }
+    }
+}
+
+/// The program of the tool that reads the consts of the file `text`.
+fn tool_text(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = told_tool().runner()
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/look/look.av"), LOOK)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/c.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/look/look.av", "src/c.av"] })
+    tool_program(app.settle_asks(AvraPart.Package, 0))
+}
+
+/// The lines of the tool's program over `text` that write a value, each type's print dropped.
+fn writers(text: string) -> string {
+    tool_text(text).split("\n").filter((l) -> l.contains("Woven { text:")).map(it.trim()).join("\n")
+}
+
+spec "how a tool writes a const's value" {
+    then "a number, a text, a list and a nullable, each by an expression of its own" {
+        same(
+            writers(
+                USE +
+                    "const A: int = looked(1)\nconst B: List<string> = [\"\${looked(1)}\"]\nconst C: int? = looked(1)\n",
+            ),
+            ".Ok(Woven { text: \"\${settled}\", runs: [] })\n.Ok(Woven { text: \"[\" + settled.map((e0) -> quoted(\"\${e0}\")).join(\", \") + \"]\", runs: [] })\n.Ok(Woven { text: (if settled == null { \"null\" } else { \"\${(settled)!}\" }), runs: [] })",
+        )
+    }
+    then "a type two consts hold is written by one fn, and one that holds itself ends" {
+        let text = USE +
+            "enum Tree {\n    Leaf(n: int)\n    Pair(l: Tree, r: Tree)\n}\n\nconst A: Tree = Tree.Leaf(looked(1))\nconst B: List<Tree> = [Tree.Leaf(looked(2))]\n"
+        same("${tool_text(text).split("\n").filter(it.starts_with("fn written_")).length}", "1")
+    }
+}

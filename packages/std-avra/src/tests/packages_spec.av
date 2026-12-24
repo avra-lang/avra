@@ -1,0 +1,978 @@
+// A program across packages: a symbol is asked of its own package's definitions, so a dependency's fn and its generic's
+// instance are each lowered in the dependency, once in the engine whichever program asks, and two packages' private
+// helpers of one name stay apart.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{make_dirs, real_path, removed_tree, this_process}
+use @std.syntax.{head_named}
+use @std.test.{all_of, same}
+use @std.time.{now_ms}
+use items.{AvraSymbol}
+use package.{AvraPackage, AvraSources, defining, reached_dir}
+
+const LIB: AvraPackage = AvraPackage { name: "@x.lib" }
+
+/// `@x.lib`: a plain fn calling its private helper, and a generic.
+const LIB_TEXT: string = "fn helper() -> int { 1 }\n\nexport fn f() -> int { helper() }\n\nexport fn id<T>(x: T) -> T { x }\n"
+
+/// An entry of `app` calling both of `@x.lib`'s fns, and a private helper of its own named as `@x.lib`'s is.
+const MAIN_TEXT: string = "use @x.lib.{f, id}\n\nfn helper() -> int { 2 }\n\nlet v = f() + id(3) + helper()\n"
+
+/// Both packages listed in the engine here: `@x.lib` its one file, `app` its entries.
+fn listed() {
+    ctx.engine.buffered(EnginePlace.Package("@x.lib").at("src/lib.av"), LIB_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), MAIN_TEXT)
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("app").at("src/other.av"),
+            "use @x.lib.{f, id}\n\nlet w = f() + id(4)\n",
+        )
+    LIB.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/other.av"] })
+}
+
+spec "program — across packages" {
+    then "a dependency's fn, its generic's instance and its private helper are lowered in it, beside the caller's own helper" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed()
+        same(
+            units_shown(APP.program("src/main.av")),
+            "f@@x.lib/ id@@x.lib/<int> helper@app/ helper@@x.lib/ — ",
+        )
+    }
+    then "a second program asking what the first lowered of the dependency lowers only its own entry" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed()
+        let _first = units_shown(APP.program("src/main.av"))
+        let before = ctx.engine.worked().length
+        let second = units_shown(APP.program("src/other.av"))
+        let pieces = ctx.engine.worked().drop(before).filter((w) -> w.split(".").last()! == "piece")
+        same(
+            "${second}${pieces.length} piece(s)",
+            "f@@x.lib/ id@@x.lib/<int> helper@@x.lib/ — 1 piece(s)",
+        )
+    }
+    then "an edit inside a dependency's fn body re-lowers that fn alone, and asks no package's definitions anew" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed()
+        let _first = units_shown(APP.program("src/main.av"))
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/lib.av"),
+                LIB_TEXT.replace("{ helper() }", "{ helper() + 1 }"),
+            )
+        let before = ctx.engine.worked().length
+        let _second = units_shown(APP.program("src/main.av"))
+        let worked = ctx.engine.worked().drop(before).map((w) -> w.split(".").last()!)
+        same(
+            "${worked.filter(it == "piece").length} piece(s), ${worked.filter(it == "definers").length} definers",
+            "1 piece(s), 0 definers",
+        )
+    }
+    then "a fn the dependency leaves to the host is the host's where the caller brings it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed()
+        ctx.engine
+            .buffered(EnginePlace.Package("@x.lib").at("src/host.av"), "export fn ping(x: int) -> int\n")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/pinged.av"),
+                "use @x.lib.{ping}\n\nlet v = ping(1)\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av", "src/host.av"] })
+        APP
+            .list(AvraSources { root: "src", paths: ["src/main.av", "src/other.av", "src/pinged.av"] })
+        same(units_shown(APP.program("src/pinged.av")), " — ")
+    }
+    then "a fn a package names and does not declare is not the prelude's, though the prelude declares one of its name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed()
+        prelude_listed("export fn println(s: string) { }\n")
+        let named = defining(AvraSymbol { head: head_named("println"), package: "@x.lib" }, "app")
+            .length
+        let unnamed = defining(AvraSymbol { head: head_named("println") }, "app").length
+        same("${named} ${unnamed}", "0 1")
+    }
+    then "a name the prelude declares is defined in every package beneath it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        prelude_listed("export fn println(s: string) { }\n")
+        same(refused_with("fn g() { println(\"x\") }\n"), "")
+    }
+    then "a member an impl in another package declares is linked apart from the type's own member of its name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(EnginePlace.Package("@x.lib").at("src/lib.av"), SIZED_LIB)
+        ctx.engine.buffered(EnginePlace.Package("@x.dec").at("src/dec.av"), SIZED_DEC)
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/main.av"),
+                "use @x.lib.{J, read}\nuse @x.dec.{zero}\n\nlet v = read(J { n: 7 }) + zero(J { n: 1 })\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        DEC.list(AvraSources { root: "src", paths: ["src/dec.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        let b = APP.program("src/main.av")
+        let sizes = b.units.map(it.symbol.spelled()).filter(it.contains("::size"))
+        same(
+            "${sizes.distinct().length} of ${sizes.length} named apart — ${b.refused.map(it.voice.said).join(" / ")}",
+            "2 of 2 named apart — ",
+        )
+    }
+    then "a member two packages' impls declare on a language type is linked apart in each" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/lib.av"),
+                counted_on_string("La", "count_la", "1"),
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.dec").at("src/dec.av"),
+                counted_on_string("Lb", "count_lb", "2"),
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/main.av"),
+                "use @x.lib.{count_la}\nuse @x.dec.{count_lb}\n\nlet v = count_la(\"a\") + count_lb(\"b\")\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        DEC.list(AvraSources { root: "src", paths: ["src/dec.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        let b = APP.program("src/main.av")
+        let counts = b.units.map(it.symbol.spelled()).filter(it.contains("::count"))
+        same(
+            "${counts.distinct().length} of ${counts.length} named apart — ${b.refused.map(it.voice.said).join(" / ")}",
+            "2 of 2 named apart — ",
+        )
+    }
+}
+
+/// A package's trait `name` with a static `count`, implemented for `string` answering `n`, read through a bound by
+/// `reader`.
+fn counted_on_string(name: string, reader: string, n: string) -> string {
+    "export trait ${name} {\n    static fn count() -> int\n}\n\nimpl ${name} for string {\n    static fn count() -> int { ${n} }\n}\n\nexport fn ${reader}<T: ${name}>(_t: T) -> int { T.count() }\n"
+}
+
+const DEC: AvraPackage = AvraPackage { name: "@x.dec" }
+
+/// `@x.lib`: a type with a method `size` of its own, read by a fn of the package.
+const SIZED_LIB: string = "export type J = { n: int }\n\nimpl J {\n    fn size() -> int { self.n }\n}\n\nexport fn read(j: J) -> int { j.size() }\n"
+
+/// `@x.dec`: a trait whose static `size` it implements for `@x.lib`'s type, read through a bound.
+const SIZED_DEC: string = "use @x.lib.{J}\n\nexport trait Sized {\n    static fn size() -> int\n}\n\nimpl Sized for J {\n    static fn size() -> int { 0 }\n}\n\nexport fn zero<T: Sized>(_t: T) -> int { T.size() }\n"
+
+/// The packages the program whose entry is `path` of `app` stands in.
+fn packages_of(path: string) -> string { APP.program(path).packages().join(" ") }
+
+spec "program — coverage across a package seam" {
+    then "a match over a dependency's enum missing a variant is refused" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/lib.av"),
+                "export enum Shape {\n    A\n    B\n    C\n}\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/main.av"),
+                "use @x.lib.{Shape}\n\nfn f(s: Shape) -> int {\n    match s {\n        .A -> 1\n        .B -> 2\n    }\n}\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        same(
+            APP.mistyped(source_at("src/main.av")).map(it.voice.said).join(" / "),
+            "`match` misses `.C`",
+        )
+    }
+    then "a match taking every variant of a dependency's enum says nothing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/lib.av"),
+                "export enum Shape {\n    A\n    B\n}\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/main.av"),
+                "use @x.lib.{Shape}\n\nfn f(s: Shape) -> int {\n    match s {\n        .A -> 1\n        .B -> 2\n    }\n}\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        same(APP.mistyped(source_at("src/main.av")).map(it.voice.said).join(" / "), "")
+    }
+}
+
+spec "program — the packages it stands in" {
+    then "a program stands in its own package and each its units are lowered in; one it imports and never calls is none" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed()
+        ctx.engine
+            .buffered(EnginePlace.Package("app").at("src/idle.av"), "use @x.lib.{f}\n\nlet z = 1\n")
+        APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/other.av", "src/idle.av"] })
+        same("${packages_of("src/main.av")} | ${packages_of("src/idle.av")}", "app @x.lib | app")
+    }
+}
+
+spec "program — a variant named through its enum" {
+    then "`E.b` bare and inside `.w(…)` lower in a package's file, nothing refused" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/enum.av"),
+                "enum E {\n    a\n    b\n}\n\nlet x = E.b\nenum W {\n    w(E)\n}\n\nlet y: W = .w(E.a)\n",
+            )
+        APP.list(AvraSources { root: "src", paths: ["src/enum.av"] })
+        same(units_shown(APP.program("src/enum.av")), " — ")
+    }
+}
+
+/// What `app` refuses with `text` as one more of its files, beside `@x.lib`.
+fn refused_with(text: string) -> string {
+    listed()
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/taken.av"), text)
+    APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/taken.av"] })
+    APP.refused().map((r) -> "${r.voice.said} (${r.voice.help ?? ""})").join(" / ")
+}
+
+/// What `app` is refused of an impl filling a trait of its own, whose one member is `member`, a `word`, for `target`, a type of `@x.lib`'s,
+/// which gives its `X` and its `Box<int>` a member `n`.
+fn extending(target: string, member: string, word: string = "fn") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = refused_with("")
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@x.lib").at("src/lib.av"),
+            LIB_TEXT + "\nexport type X = { v: int }\n\nexport type Box<T> = { v: T }\n\nexport impl X {\n    fn n() -> int { 1 }\n}\n\nexport impl Box<int> {\n    fn n() -> int { 1 }\n}\n",
+        )
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("app").at("src/taken.av"),
+            "use @x.lib.{Box, X}\n\ntrait Mine { ${word} ${member}() -> int }\n\nimpl Mine for ${target} {\n    ${word} ${member}() -> int { 2 }\n}\n",
+        )
+    APP.refused().map(it.voice.said).join(" / ")
+}
+
+/// Where a program whose entry is `main` is refused a name two files of `@x.lib`'s module `m` declare, their texts `one` and
+/// `other`: each place once, in order.
+fn over_two(one: string, other: string, main: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = refused_with("")
+    ctx.engine.buffered(EnginePlace.Package("@x.lib").at("src/m/one.av"), one)
+    ctx.engine.buffered(EnginePlace.Package("@x.lib").at("src/m/other.av"), other)
+    LIB.list(AvraSources { root: "src", paths: ["src/lib.av", "src/m/one.av", "src/m/other.av"] })
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/taken.av"), main)
+    APP
+        .program_refused("src/taken.av")
+        .filter(it.contains("exported_twice"))
+        .map(it.split(": ")[0].replace("@x.lib/src/m/", ""))
+        .distinct()
+        .join(" ")
+}
+
+/// `@x.a` and `@x.b` each reading `@x.c`'s record, and an entry of `app` reading both: a diamond.
+fn diamond() {
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@x.c").at("src/c.av"),
+            "export type Cnt = { n: int }\n\nexport fn bump(c: Cnt) -> Cnt { Cnt { n: c.n + 1 } }\n",
+        )
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@x.a").at("src/a.av"),
+            "use @x.c.{Cnt, bump}\n\nexport fn twice(c: Cnt) -> Cnt { bump(bump(c)) }\n\nexport fn start() -> Cnt { Cnt { n: 10 } }\n",
+        )
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@x.b").at("src/b.av"),
+            "use @x.c.{Cnt, bump}\n\nexport fn thrice(c: Cnt) -> Cnt { bump(bump(bump(c))) }\n",
+        )
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("app").at("src/d.av"),
+            "use @x.a.{start}\nuse @x.b.{thrice}\n\nlet c = thrice(start())\nlet v = c.n\n",
+        )
+    AvraPackage { name: "@x.c" }.list(AvraSources { root: "src", paths: ["src/c.av"] })
+    AvraPackage { name: "@x.a" }.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    AvraPackage { name: "@x.b" }.list(AvraSources { root: "src", paths: ["src/b.av"] })
+    APP.list(AvraSources { root: "src", paths: ["src/d.av"] })
+}
+
+spec "program — imports across packages" {
+    then "a record two dependencies each read from a third is one type through both: its field reads" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        diamond()
+        same(units_shown(APP.program("src/d.av")), "start@@x.a/ thrice@@x.b/ bump@@x.c/ — ")
+    }
+    then "a package nothing places is no package" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused_with("use @y.none.{f}\n"),
+            "no package `@y.none` stands here (a `use` names a package by the name its manifest gives it)",
+        )
+    }
+    then "a module the package does not hold is none" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused_with("use @x.lib.nowhere.{f}\n"),
+            "`@x.lib` has no module `nowhere` (a module is a file, or a directory below its sources' root)",
+        )
+    }
+    then "a name the module does not declare is none" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused_with("use @x.lib.{g}\n"),
+            "`@x.lib` declares no `g` (a `use` takes a name its module declares)",
+        )
+    }
+    then "another package's tests are its own: a `use` of them is refused, naming its library's `testing` module" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed()
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/tests/support.av"),
+                "export fn up() -> int { 1 }\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av", "src/tests/support.av"] })
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/tests/t.av"),
+                "use @x.lib.tests.support.{up}\n\nlet n = up()\n",
+            )
+        APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/tests/t.av"] })
+        same(
+            APP
+                .refused()
+                .map((r) -> "${r.voice.kind?.word ?? ""} ${r.voice.said} (${r.voice.help ?? ""})")
+                .join(" / "),
+            "imports.foreign_tests `@x.lib.tests.support` is `@x.lib`'s own tests — another package reads its library alone (a helper other packages' tests share stands in `@x.lib`'s library as its `testing` module: `use @x.lib.testing.{up}`)",
+        )
+    }
+    then "a name the module keeps private is not taken" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused_with("use @x.lib.{helper}\n"),
+            "`@x.lib` keeps `helper` private (only its module's own tests read a private name; `export` it to share it)",
+        )
+    }
+    then "a tool reads its site's package as the site does, private names and all" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("avra.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nsites = [\"@x/lib\"]\n",
+            )
+        same(refused_with("use @x.lib.{helper}\n"), "")
+    }
+    then "a tool reads its site's package's tests and places their names as the module does" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("avra.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nsites = [\"@x/lib\"]\n",
+            )
+        ctx.engine
+            .buffered(EnginePlace.Package("@x.lib").at("src/lib.av"), "export fn base() -> int { 1 }\n")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/tests/box_spec.av"),
+                "export fn helper() -> int { 2 }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/main.av"),
+                "use @x.lib.tests.box_spec.{helper as g0}\n\nlet v = g0()\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av", "src/tests/box_spec.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        same(units_shown(APP.program("src/main.av")), "helper@@x.lib/tests — ")
+    }
+    then "a tool reads of its site's tests the file its import names and the siblings that file reads, typed names and all, never an unrelated spec, asking no question of itself" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("avra.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nsites = [\"@x/lib\"]\n",
+            )
+        ctx.engine
+            .buffered(EnginePlace.Package("@x.lib").at("src/lib.av"), "export fn base() -> int { 1 }\n")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/tests/box_spec.av"),
+                "export fn helper() -> int { fixture() }\n\nfn twin() -> int { 1 }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/tests/fixture.av"),
+                "type Kept = { n: int }\n\nfn fixture() -> int { Kept { n: 2 }.n }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/tests/other_spec.av"),
+                "fn twin() -> int { 3 }\n\nexport fn unrelated() -> int { twin() }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/main.av"),
+                "use @x.lib.tests.box_spec.{helper as g0}\n\nlet v = g0()\n",
+            )
+        LIB
+            .list(
+                AvraSources {
+                    root: "src",
+                    paths: [
+                        "src/lib.av",
+                        "src/tests/box_spec.av",
+                        "src/tests/fixture.av",
+                        "src/tests/other_spec.av",
+                    ],
+                },
+            )
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        same(
+            "${APP.site_reached("@x.lib").join(" ")} | ${APP.program("src/main.av").refused.map(it.voice.said).join(" / ")}",
+            "src/tests/box_spec.av src/tests/fixture.av | ",
+        )
+    }
+    then "a tool reads its site's tests part as the site does, so a name its tests declare is typed" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("avra.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.0.1\"\n\n[tool]\nsites = [\"@x/lib\"]\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/tests/demo_spec.av"),
+                "export type Tested = { n: int }\n\nexport const one: Tested = Tested { n: 1 }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/taken.av"),
+                "use @x.lib.tests.demo_spec.{one}\n\nlet z = one.n\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/tests/demo_spec.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/taken.av"] })
+        same(APP.program("src/taken.av").refused.map(it.voice.said).join(" / "), "")
+    }
+    then "what the module exports is taken, nothing said" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(refused_with("use @x.lib.{f, id}\n"), "")
+    }
+    then "a name imported twice in one file is refused" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused_with("use @x.lib.{f, f}\n"),
+            "`f` is imported twice in this file (a `use` takes a name once)",
+        )
+    }
+    then "two files of one module each import one name, each from another module: each reads its own" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed()
+        ctx.engine
+            .buffered(EnginePlace.Package("@x.two").at("src/two.av"), "export fn f() -> int { 20 }\n")
+        AvraPackage { name: "@x.two" }.list(AvraSources { root: "src", paths: ["src/two.av"] })
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/a.av"),
+                "use @x.lib.{f}\n\nexport fn a() -> int { f() }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/b.av"),
+                "use @x.two.{f}\n\nexport fn b() -> int { f() }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/d.av"),
+                "use a.{a}\nuse b.{b}\n\nlet v = a() + b()\n",
+            )
+        APP.list(AvraSources { root: "src", paths: ["src/a.av", "src/b.av", "src/d.av"] })
+        let b = APP.program("src/d.av")
+        let units = b.units.map(it.symbol.spelled())
+        same(
+            "${APP.refused().map(it.voice.said).join(" / ")} | ${b.refused.map(it.voice.said).join(" / ")} | ${units.contains("f@@x.lib/")} ${units.contains("f@@x.two/")}",
+            " |  | true true",
+        )
+    }
+    then "a name a file imports and declares is refused: one name, one meaning in both engines" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused_with("use @x.lib.{f}\n\nfn f() -> int { 2 }\n"),
+            "`f` is imported and declared in this file — a name is one declaration (take it under another name: `use m.{f as g}`)",
+        )
+    }
+    then "an impl of a dependency's trait for a dependency's type is refused" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = refused_with("")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/lib.av"),
+                LIB_TEXT + "\nexport trait Tr { fn n() -> int }\n\nexport type T = { v: int }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/taken.av"),
+                "use @x.lib.{T, Tr}\n\nimpl Tr for T {\n    fn n() -> int { self.v }\n}\n",
+            )
+        same(
+            APP.refused().map((r) -> "${r.voice.said} (${r.voice.help ?? ""})").join(" / "),
+            "`impl Tr for T` stands in the package that declares its type or its trait, and this one declares neither (declare a trait here and fill it for `T`, or move the `impl` to that package)",
+        )
+    }
+    then "an impl giving a dependency's type a member the dependency gives it is refused at the impl, naming the first" {
+        same(
+            extending("X", "n"),
+            "`X.n` is declared twice — `src/lib.av` of `@x.lib` declares it already; a type's member is one fn for each instance it reaches",
+        )
+    }
+    then "one giving it another member, or one of its name for another instance, stands" {
+        same("${extending("X", "k")} | ${extending("Box<string>", "n")} | ${extending("Box<int>", "n").contains("`Box.n` is declared twice")}", " |  | true")
+    }
+    then "a `static fn` beside a method of its name stands: one is read on the type, the other on a value" {
+        same(extending("X", "n", "static fn"), "")
+    }
+    then "a build falling on two members of a dependency's type says the dependency's refusal, where it stands" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = refused_with("")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/m/x.av"),
+                "export type X = { v: int }\n\nexport impl X {\n    fn n() -> int { 1 }\n}\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/z/more.av"),
+                "use m.{X}\n\nexport impl X {\n    fn n() -> int { 2 }\n}\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av", "src/m/x.av", "src/z/more.av"] })
+        ctx.engine
+            .buffered(EnginePlace.Package("app").at("src/taken.av"), "use @x.lib.m.{X}\n\nlet v = X { v: 1 }.n()\n")
+        same(
+            APP.program_refused("src/taken.av").map(it.split("\n")[0]).join(" / "),
+            "@x.lib/src/z/more.av:3:1: error[declarations.member_twice]: `X.n` is declared twice — `src/m/x.av` declares it already; a type's member is one fn for each instance it reaches",
+        )
+    }
+    then "one whose own call two such members make refused says first that the member is written twice" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = refused_with("")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/m/x.av"),
+                "export type X = { v: int }\n\nexport impl X {\n    fn n(by: int?) -> int { by ?? 1 }\n\n    fn called(by: int?) -> int { self.n(by) }\n}\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/z/more.av"),
+                "use m.{X}\n\nexport impl X {\n    fn n(by: string, beside: int) -> int { beside }\n}\n",
+            )
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av", "src/m/x.av", "src/z/more.av"] })
+        ctx.engine
+            .buffered(EnginePlace.Package("app").at("src/taken.av"), "use @x.lib.m.{X}\n\nlet v = X { v: 1 }.called(2)\n")
+        same(
+            APP.program_refused("src/taken.av").map(it.split("\n")[0]).first() ?? "none",
+            "@x.lib/src/z/more.av:3:1: error[declarations.member_twice]: `X.n` is declared twice — `src/m/x.av` declares it already; a type's member is one fn for each instance it reaches",
+        )
+    }
+    then "a type two files of a dependency's module declare is refused where a definition the program reaches reads it" {
+        let one = "export type S = { n: int, s: string }\n\nexport fn made() -> S { S { n: 1, s: \"one\" } }\n\nexport fn plain() -> int { 1 }\n"
+        let other = "export type S = { s: string, n: int }\n\nexport fn told(x: S) -> string { x.s }\n"
+        same(
+            "${over_two(one, other, "use @x.lib.m.{made, told}\n\nlet v = told(made())\n")} | ${over_two(one, other, "use @x.lib.m.{plain}\n\nlet v = plain()\n")}",
+            "one.av:3:21 one.av:3:25 other.av:3:19 | ",
+        )
+    }
+    then "and so is an enum, a trait, and one whose value a const holds with no type written" {
+        same(
+            [
+                over_two(
+                    "export enum W { Up, Down }\n\nexport fn made() -> W { W.Down }\n",
+                    "export enum W { Down, Up }\n\nexport fn told(x: W) -> int { 1 }\n",
+                    "use @x.lib.m.{made, told}\n\nlet v = told(made())\n",
+                ),
+                over_two(
+                    "export trait T { fn n() -> int }\n\nexport type X = { v: int }\n\nexport impl T for X { fn n() -> int { 1 } }\n",
+                    "export trait T {\n    fn o() -> int { 2 }\n    fn n() -> int\n}\n\nexport fn told(x: dyn T) -> int { x.n() }\n",
+                    "use @x.lib.m.{X, told}\n\nlet v = told(X { v: 1 })\n",
+                ),
+                over_two(
+                    "export enum W { Up, Down }\n\nconst c = W.Down\n\nexport fn up() -> bool { c is .Up }\n",
+                    "export enum W { Down, Up }\n",
+                    "use @x.lib.m.{up}\n\nlet v = up()\n",
+                ),
+            ]
+                .join(" | "),
+            "one.av:3:21 one.av:3:25 other.av:3:19 | other.av:6:19 | one.av:3:11",
+        )
+    }
+    then "a package whose manifest names it otherwise than the row that placed it is refused at each `use`" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(EnginePlace.Package("@x.lib").at("avra.toml"), "[package]\nname = \"@x/other\"\n")
+        same(
+            refused_with("use @x.lib.{f}\n"),
+            [0, 1]
+                .map(
+                    (_i) -> "a package is read by the name its own manifest gives it: the one read as `@x/lib` calls itself `@x/other` (name it `\"@x/other\"`, or point the row at the package `@x/lib` is)",
+                )
+                .join(" / "),
+        )
+    }
+    then "a type declared twice in the entry's file fails the program" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = refused_with("enum E { a, b }\n\nenum E { c }\n\nlet z = 1\n")
+        same(
+            APP.program("src/taken.av").refused.map(it.voice.said).join(" / "),
+            "`E` is declared twice in this file — a name is one declaration",
+        )
+    }
+    then "a fn declared twice in the entry's file is one voice at the second, and its call lowers the first" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = refused_with("fn g() -> int { 1 }\nfn g() -> int { 2 }\n\nlet z = g()\n")
+        let b = APP.program("src/taken.av")
+        same(
+            "${b.units.map(it.symbol.spelled()).join(" ")} — ${b.refused.map((r) -> "${r.span.from}: ${r.voice.said}").join(" / ")}",
+            "g@app/ — 20: `g` is declared twice in this file — a name is one declaration",
+        )
+    }
+    then "a program speaks each import law its package breaks, a name it never reads among them, at the `use`" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = refused_with("use @x.lib.{g}\nuse @y.none.{h}\n\nlet z = 1\n")
+        let b = APP.program("src/taken.av")
+        same(
+            b.refused.map((s) -> "${s.span.from}: ${s.voice.said}").join(" / "),
+            "0: `@x.lib` declares no `g` / 15: no package `@y.none` stands here",
+        )
+    }
+}
+
+/// `@std.meta` as an annotation's fn reads it: one that checks, one that generates.
+const META_TEXT: string = "export trait Declares {}\n\nexport type Declared = { made: int }\n\nimpl Declares for Declared {}\n\nexport type Grown = { made: int }\n\nimpl Declares for Grown {}\n\nexport fn grown(t: int) -> Grown { Grown { made: 0 } }\n\nexport type Diagnostic = { said: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n\nexport fn listed(t: int) -> List<Directive> { [] }\n\nexport fn checked(t: int) -> List<Diagnostic> { [] }\n\nexport fn made(t: int) -> Declared { Declared { made: 0 } }\n"
+
+/// What `app` refuses where `src/a.av` takes `x` from the module `b`, whose one type `annotation` marks.
+fn annotated(annotation: string) -> string {
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), "use b.{x}\n")
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("app").at("src/b.av"),
+            "use @std.meta.{checked, grown, listed, made}\n\n@${annotation}\nexport type T = int\n",
+        )
+    APP.list(AvraSources { root: "src", paths: ["src/a.av", "src/b.av"] })
+    APP.refused().map(it.voice.said).join(" / ")
+}
+
+/// What `app` refuses where `src/a.av` takes `x` from the module `b`, whose one type an annotation marks whose fn `b`
+/// declares, answering a type of `@std.meta` — a package no listing holds.
+fn annotated_unread() -> string {
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), "use b.{x}\n")
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("app").at("src/b.av"),
+            "use @std.meta.{Declared}\n\nfn gen(t: int) -> Declared { Declared { made: 0 } }\n\n@gen\nexport type T = int\n",
+        )
+    APP.list(AvraSources { root: "src", paths: ["src/a.av", "src/b.av"] })
+    APP.refused().map(it.voice.said).join(" / ")
+}
+
+spec "program — an annotation's role is its fn's answer" {
+    then "a module whose one annotation checks declares what it spells, and no more" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(annotated("checked"), "`b` declares no `x`")
+    }
+    then "a module whose annotation generates may declare `x`: nothing is said" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(annotated("made"), "")
+    }
+    then "one whose fn answers any type `@std.meta` marks as declaring generates: nothing is said" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(annotated("grown"), "")
+    }
+    then "one whose fn answers a list of directives generates too" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(annotated("listed"), "")
+    }
+    then "one whose fn no file it reads declares may generate: nothing is said" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(annotated("unread"), "")
+    }
+    then "one whose fn answers a type no package read declares may generate: only the missing package is said" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(annotated_unread(), "no package `@std.meta` stands here")
+    }
+}
+
+/// `@x.lib`: a trait, a generic calling its method, and a flat record of one scalar with its fns and a method.
+const TRAIT_LIB: string = "export trait Area { fn area() -> int }\n\nexport fn total<T: Area>(x: T) -> int { x.area() + 1 }\n\nexport type Meters = { n: int }\n\nexport fn meters(n: int) -> Meters { Meters { n: n } }\n\nexport fn length(m: Meters) -> int { m.n }\n\nimpl Meters {\n    fn doubled() -> int { self.n * 2 }\n}\n"
+
+/// An entry of `app`: its own type filling `@x.lib`'s trait, passed to its generic, and its flat record passed through.
+const TRAIT_APP: string = "use @x.lib.{Area, Meters, length, meters, total}\n\ntype Sq = { s: int }\n\nimpl Area for Sq {\n    fn area() -> int { self.s * self.s }\n}\n\nfn kept(m: Meters) -> Meters { m }\n\nlet v = total(Sq { s: 3 }) + length(kept(meters(4))) + meters(5).doubled()\n"
+
+/// The program of `app` over `@x.lib`'s trait, its units and what it refuses.
+fn across(app: string) -> string {
+    ctx.engine.buffered(EnginePlace.Package("@x.lib").at("src/lib.av"), TRAIT_LIB)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), app)
+    LIB.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    units_shown(APP.program("src/main.av"))
+}
+
+spec "program — a trait and a record across packages" {
+    then "a dependency's generic calls the caller's impl at the caller's type, and its flat record passes through" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            across(TRAIT_APP),
+            "total@@x.lib/<Sq@app/> meters@@x.lib/ kept@app/ length@@x.lib/ Meters@@x.lib/::doubled Sq@app/::area — ",
+        )
+    }
+    then "a dependency's impl of its trait for another dependency's type is read by a caller of neither" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.ty").at("src/ty.av"),
+                "export type T = { v: int }\n\nexport fn made() -> T { T { v: 1 } }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@x.lib").at("src/lib.av"),
+                "use @x.ty.{T}\n\nexport trait Tr { fn n() -> int }\n\nimpl Tr for T {\n    fn n() -> int { self.v }\n}\n\nexport fn use_it(x: dyn Tr) -> int { x.n() }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/main.av"),
+                "use @x.lib.{use_it}\nuse @x.ty.{made}\n\nlet v = use_it(made())\n",
+            )
+        AvraPackage { name: "@x.ty" }.list(AvraSources { root: "src", paths: ["src/ty.av"] })
+        LIB.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        same(APP.program("src/main.av").refused.map(it.voice.said).join(" / "), "")
+    }
+}
+
+/// The package `across` placed where its witness stands, and each it reaches placed from its manifest: `@x.lib`'s
+/// sources, read where that placed it.
+fn reached_sources() -> string {
+    ctx.engine.place("across", "witness/across")
+    AvraPackage { name: "across" }.place_reached(null)
+    AvraPackage { name: "@x.lib" }.sources().map(it.shown()).join(" ")
+}
+
+/// Where `@x.lib` stands once `across` reaches it, a kept frontier having placed it elsewhere first.
+fn reached_over_stale() -> string {
+    ctx.engine.place("across", "witness/across")
+    ctx.engine.place("@x.lib", "witness/elsewhere")
+    AvraPackage { name: "across" }.place_reached(null)
+    ctx.engine.on_disk(EnginePlace.Package("@x.lib").at("")) ?? "none"
+}
+
+spec "program — a package reaches its dependencies" {
+    then "a dependency its caller never placed is placed by the caller's manifest, and its sources read" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(reached_sources(), "src/lib.av")
+    }
+    then "a dependency placed elsewhere before is placed again where this run reaches it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(reached_over_stale(), real_path("witness/across/lib") ?? "none")
+    }
+}
+
+/// The package `name` as it is written now: one file importing each of `imports`, by its last word, and a manifest whose
+/// rows name each of `rows`, `<package>=<path>`. Nothing is placed.
+fn package_written(name: string, imports: List<string>, rows: List<string>) {
+    let p = AvraPackage { name: name }
+    let lines = ["\"${r.split("=")[0]}\" = { path = \"${r.split("=")[1]}\" }" for r in rows]
+    ctx.engine
+        .buffered(
+            EnginePlace.Package(name).at("avra.toml"),
+            "[package]\nname = \"${name}\"\n\n[dependencies]\n${lines.join("\n")}\n",
+        )
+    ctx.engine
+        .buffered(EnginePlace.Package(name).at("src/m.av"), ["use ${i}.m.{f}\n" for i in imports].join(""))
+    p.list(AvraSources { root: "src", paths: ["src/m.av"] })
+}
+
+/// Where each package of `names` lies, `-` for one that lies nowhere.
+fn where_lie(names: List<string>) -> string { [ctx.engine.on_disk(EnginePlace.Package(n).at("")) ?? "-" for n in names].join(" ") }
+
+/// `app`, which uses `gens`, which uses `base`, placed as a build before left them; `deep` stands and nothing names it.
+fn gens_stood() -> AvraPackage {
+    package_written("@w.app", ["@w.gens"], ["@w.gens=/w/gens"])
+    package_written("@w.gens", ["@w.base"], ["@w.base=/w/base"])
+    package_written("@w.base", [], [])
+    package_written("@w.deep", [], [])
+    let app = AvraPackage.lying_at("@w.app", "/w/app")
+    app.place_reached(null)
+    app
+}
+
+spec "program — what a package reaches moves beneath one that stands" {
+    then "a package newly reached beneath one placed already is placed, two packages down" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let app = gens_stood()
+        let before = where_lie(["@w.gens", "@w.base", "@w.deep"])
+        package_written("@w.base", ["@w.deep"], ["@w.deep=/w/deep"])
+        app.place_reached(null)
+        same(
+            "${before} | ${where_lie(["@w.gens", "@w.base", "@w.deep"])}",
+            "/w/gens /w/base - | /w/gens /w/base /w/deep",
+        )
+    }
+    then "a package that moves beneath one that stands is placed where it lies now" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let app = gens_stood()
+        package_written("@w.gens", ["@w.base"], ["@w.base=/moved/base"])
+        app.place_reached(null)
+        same(where_lie(["@w.gens", "@w.base"]), "/w/gens /moved/base")
+    }
+    then "two packages that import each other are each placed once, and the walk ends" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let app = gens_stood()
+        package_written("@w.base", ["@w.gens", "@w.app"], ["@w.gens=/w/gens", "@w.app=/w/app"])
+        app.place_reached(null)
+        same(where_lie(["@w.app", "@w.gens", "@w.base"]), "/w/app /w/gens /w/base")
+    }
+    then "a package two name by two paths lies where the nearer one says, however often it is asked" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        package_written("@w.app", ["@w.gens", "@w.base"], ["@w.gens=/w/gens", "@w.base=/near/base"])
+        package_written("@w.gens", ["@w.base"], ["@w.base=/far/base"])
+        package_written("@w.base", [], [])
+        let app = AvraPackage.lying_at("@w.app", "/w/app")
+        app.place_reached(null)
+        let first = where_lie(["@w.base"])
+        app.place_reached(null)
+        same("${first} ${where_lie(["@w.base"])}", "/near/base /near/base")
+    }
+    then "a package whose row is gone lies nowhere, though what imports it still does" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let app = gens_stood()
+        package_written("@w.gens", ["@w.base"], [])
+        app.place_reached(null)
+        same(where_lie(["@w.gens", "@w.base"]), "/w/gens -")
+    }
+}
+
+/// `app`, which imports no std package but names a file of `@std/held` in an `embed`, placed under a std root where
+/// `@std/other` comes to stand after: where the two lie, and how many questions the second placing works out.
+fn std_embedded() -> string {
+    let root = "/tmp/avra-std-${this_process()}-${now_ms()}"
+    let _ = make_dirs("${root}/std-held")
+    package_written("@w.app", [], [])
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@w.app").at("src/m.av"),
+            "use @std.meta.{embed}\n\nconst T: string = embed(\"@std/held/x.txt\")\n",
+        )
+    let app = AvraPackage.lying_at("@w.app", "/w/app")
+    app.place_reached(root)
+    let before = ctx.engine.worked().length
+    let _ = make_dirs("${root}/std-other")
+    app.place_reached(root)
+    let lie = [d.split("/").last() ?? d for d in where_lie(["@std.held", "@std.other"]).split(" ")]
+    let _ = removed_tree(root)
+    "${lie.join(" ")}, ${ctx.engine.worked().length - before} worked"
+}
+
+spec "program — a std package only an embed names" {
+    then "it lies where it stands, and another come beside it is neither placed nor wakes a question" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(std_embedded(), "std-held -, 0 worked")
+    }
+}
+
+/// The package `@q/own` placed by its manifest's name and named as a `use` spells it: the name, the packages its
+/// program stands in, its units and what it refuses.
+fn own_program() -> string {
+    let own = AvraPackage.lying_at("@q/own", "witness/own")
+    own.place_reached(null)
+    let b = own.program("src/main.av")
+    "${own.name} [${b.packages().join(" ")}] ${units_shown(b)}"
+}
+
+spec "program — a package importing itself by name" {
+    then "a file importing its own package by name reads the one package" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(own_program(), "@q.own [@q.own] f@@q.own/ — ")
+    }
+}
+
+spec "program — where a dependency lies" {
+    then "a manifest row's path is read from the package that names it, an absolute one as written, a std one under the std root" {
+        same(
+            "${reached_dir("@q.x", "../x", "/here", null) ?? "-"} ${reached_dir("@q.x", "/abs/x", "/here", null) ?? "-"} ${reached_dir("@std.text", null, "/here", "/std") ?? "-"} ${reached_dir("@q.x", null, "/here", "/std") ?? "-"}",
+            "/here/../x /abs/x /std/std-text -",
+        )
+    }
+}
+
+/// The package `nested` placed where its witness stands: its sources, read from the disk.
+fn nested_sources() -> string {
+    ctx.engine.place("nested", "witness/nested")
+    AvraPackage { name: "nested" }.sources().map(it.shown()).join(" ")
+}
+
+spec "program — a package nested in another's sources" {
+    then "is a package of its own: none of its files is the outer package's" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(nested_sources(), "src/main.av")
+    }
+}
+
+/// `@q.own`: a trait and a type, and an `impl` of the one for the other in a file that names both through its own
+/// package.
+const OWN_IMPL: List<string> = [
+    "src/t.av",
+    "export trait T {\n    fn d() -> int\n}\n\nexport type Ty = { n: int }\n",
+    "src/i.av",
+    "use @q.own.t.{T, Ty}\n\nimpl T for Ty {\n    fn d() -> int { self.n }\n}\n",
+]
+
+spec "package — an `impl` named through its own package" {
+    then "stands in the package declaring both, refused nothing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        beside_listed("@q.own", OWN_IMPL)
+        same(AvraPackage { name: "@q.own" }.refused().map(it.voice.said).join(" / "), "")
+    }
+}
+
+spec "package — its own tests through its own package name" {
+    then "read a sibling module's private names, while another file of it still does not" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(EnginePlace.Package("@q.own").at("src/a.av"), "fn helper() -> int { 1 }\n")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@q.own").at("src/tests/a_spec.av"),
+                "use @q.own.a.{helper}\n\nlet v = helper()\n",
+            )
+        ctx.engine.buffered(EnginePlace.Package("@q.own").at("src/b.av"), "use @q.own.a.{helper}\n")
+        beside_listed("@std.test", ["src/test.av", "export use part.{specs_ended}\n", "src/part.av", "export fn specs_ended() {}\n"])
+        let p = AvraPackage { name: "@q.own" }
+        p.list(AvraSources { root: "src", paths: ["src/a.av", "src/tests/a_spec.av", "src/b.av"] })
+        all_of(
+            [
+                same(
+                    units_shown(p.program("src/tests/a_spec.av")),
+                    "helper@@q.own/ specs_ended@@std.test/ — `@q.own.a` keeps `helper` private",
+                ),
+                same(
+                    p.refused().map((r) -> "${r.file}: ${r.voice.said}").join(" / "),
+                    "2: `@q.own.a` keeps `helper` private",
+                ),
+            ],
+        )
+    }
+    then "do not read a directory module's private names" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(EnginePlace.Package("@q.own").at("src/m/k.av"), "fn hidden() -> int { 2 }\n")
+        ctx.engine
+            .buffered(EnginePlace.Package("@q.own").at("src/tests/t.av"), "use @q.own.m.{hidden}\n")
+        let p = AvraPackage { name: "@q.own" }
+        p.list(AvraSources { root: "src", paths: ["src/m/k.av", "src/tests/t.av"] })
+        same(
+            p.refused().map((r) -> "${r.file}: ${r.voice.said}").join(" / "),
+            "1: `@q.own.m` keeps `hidden` private",
+        )
+    }
+}

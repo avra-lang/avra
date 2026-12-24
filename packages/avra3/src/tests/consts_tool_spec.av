@@ -1,0 +1,138 @@
+// The one tool of a program's consts, built and run by a compiler as a person runs it: what each const comes to where one of
+// them has no value, how many tools stand, and two programs asked at once.
+use generators.{STD_ROOT}
+use tested.{standing}
+use @std.io.{list_dir, make_dirs, removed_tree, this_process, write_text}
+use @std.process.{Command, Outcome, cmd, inherited, parallel, tool_at}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+let _ = standing()
+
+/// How many consts the program of many holds.
+const MANY: int = 20
+
+/// What no other run of these cases names: the machine's store holds what a program came to, and a tool nobody needs is not made.
+once fn told_apart() -> string { "${this_process()}_${now_ms()}" }
+
+/// The program whose type `P` has `fields` fields, where the `at`th of its consts reads `extra` too, and one more const reads
+/// the last of them: what it prints is every one.
+fn program(fields: int, at: int = 0, extra: string = "0") -> string {
+    let value = (i: int) -> "counted(\"P\") * ${i} + ${if i == at { extra } else { "0" }}"
+    [
+        "use @std.meta.{type_named}",
+        "extern fn nobody_defines(n: int) -> int",
+        "type P = { ${(0..fields).map((i) -> "f${i}_${told_apart()}: int").join(", ")} }",
+        "fn counted(name: string) -> int { type_named(name)?.fields?.length ?? -1 }",
+        (1..MANY + 1).map((i) -> "const C${i}: int = ${value(i)}").join("\n"),
+        "const LAST: int = counted(\"P\") + C${MANY}",
+        "println([${(1..MANY + 1).map((i) -> "C${i}").join(", ")}, LAST].map(\"\${it}\").join(\" \"))",
+        "",
+    ]
+        .join("\n")
+}
+
+/// What that program prints where no const of it reads anything more.
+fn printed(fields: int) -> string { (1..MANY + 1).map((i) -> fields * i).concat([fields * MANY + fields]).map("${it}").join(" ") }
+
+/// A program of a test: the directory it stands in, and its name.
+type Stood = { root: string, name: string }
+
+/// One named `name` whose file is `text`, written beneath `base`.
+fn stood(base: string, name: string, text: string) -> Stood {
+    let s = Stood { root: "${base}/${name}", name: name }
+    let _ = make_dirs("${s.root}/src") catch ""
+    let _ = write_text(
+        "${s.root}/avra.toml",
+        "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"${name}\"\npath = \"src/main.av\"\n",
+    ) catch ""
+    s.written(text)
+    s
+}
+
+impl Stood {
+    fn written(text: string) { let _ = write_text("${self.root}/src/main.av", text) catch "" }
+
+    /// The compiler asked to `verb` it.
+    fn asked(verb: string) -> Command { cmd(tool_at("avra3", standing().compiler), [verb, self.root]) with { env: inherited().with_var(STD_ROOT, standing().std) } }
+
+    /// What it prints, built; or why it was not.
+    fn runs() -> string {
+        let built = told(self.asked("build"))
+        if built.starts_with("failed") { built } else { told(cmd(tool_at(self.name, "${self.root}/build/${self.name}"), [])) }
+    }
+
+    /// How many tools stand for it.
+    fn tools() -> int { (list_dir("${self.root}/.avra-cache/tool") catch []).filter(it.starts_with("tool-")).length }
+}
+
+/// What `c` prints; or how it failed.
+fn told(c: Command) -> string {
+    match c.outcome() {
+        .Ok(o) -> shown(o),
+        .Err(e) -> "failed: ${e.describe().message}",
+    }
+}
+
+fn shown(o: Outcome) -> string { if o.exit is .Clean { o.out.stdout.trim() } else { "failed: ${o.out.stdout}${o.out.stderr}" } }
+
+/// Which consts of the program the check that said `said` refuses.
+fn refused_in(said: string) -> string { (1..MANY + 1).map((i) -> "C${i}").concat(["LAST"]).filter((n) -> said.contains("`${n}`")).join(" ") }
+
+/// What `act` says of a place of its own; nothing left of it after.
+fn placed<T>(act: fn(string) -> T) -> T {
+    let base = "/tmp/avra3-consts-tool-${this_process()}-${now_ms()}"
+    let said = act(base)
+    let _ = removed_tree(base)
+    said
+}
+
+/// What a check of the program of `fields` fields whose seventh const reads `extra` refuses, then what the program prints once that is mended,
+/// and how many tools stand.
+fn mended(fields: int, extra: string) -> string {
+    placed(
+        (base) -> {
+            let s = stood(base, "one", program(fields, 7, extra))
+            let said = told(s.asked("check"))
+            s.written(program(fields))
+            "${said.starts_with("failed")} ${refused_in(said)} | ${s.runs()} | ${s.tools()}"
+        },
+    )
+}
+
+once fn unlinked() -> List<string> { [mended(2, "nobody_defines(1)")] }
+
+once fn mistaken() -> List<string> { [mended(4, "missing")] }
+
+/// What two programs of one name and two texts print, checked and built at the same time, beside how many tools stand for
+/// each, and what each prints once the other was built.
+once fn at_once() -> List<string> {
+    placed(
+        (base) -> {
+            let both = [stood("${base}/a", "one", program(1)), stood("${base}/b", "one", program(3))]
+            let ended = match parallel(both.concat(both).map((s) -> s.asked("check")), 4) {
+                .Ok(outs) -> outs.map((o) -> if o.exit is .Clean { "stands" } else { shown(o) }).distinct().join(" "),
+                .Err(e) -> e.describe().message,
+            }
+            [ended].concat(both.map((s) -> "${s.runs()} | ${s.tools()}"))
+        },
+    )
+}
+
+let _ = unlinked()
+
+let _ = mistaken()
+
+let _ = at_once()
+
+spec "the one tool of a program's consts" {
+    given "twenty consts, one of them refused" {
+        then "one whose code no tool can link is refused alone, and mending it leaves every other right" { same(unlinked()[0], "true C7 | ${printed(2)} | 1") }
+        then "one that names nothing there is no const's refusal, and mending it leaves every other right" { same(mistaken()[0], "true  | ${printed(4)} | 1") }
+    }
+    given "two programs of one name asked at once, each by two compilers" {
+        then "each stands, is told its own values and has one tool of its own" {
+            same(at_once().join(" / "), "stands / ${printed(1)} | 1 / ${printed(3)} | 1")
+        }
+    }
+}

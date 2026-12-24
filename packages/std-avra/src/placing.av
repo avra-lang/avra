@@ -1,0 +1,241 @@
+//! WHERE A CALL'S ARGUMENTS GO: each at the seat it stands at or is named for, a spread record's fields at the seats named
+//! as they are, every seat left off its default — whatever the call reaches: a declared fn, a method a `dyn` box's table
+//! names, a trait's own body, a runtime row, a variant. A callee whose seats have no names takes its arguments bare.
+//!
+//! COST: one pass over the arguments and a name lookup each; a call that names none and leaves none off is handed them as
+//! they stand.
+use @std.ir.{Reg}
+use @std.syntax.{SPREAD, SyntaxArgument, SyntaxHead, SyntaxType, seats_given}
+use features.defers.lowers.{AvraLowering as DefersLowering}
+use features.closures.voices.{nameless_seats, past_seats, seated_twice, unfilled_seat, unnamed_seat}
+use features.members.lowers.{AvraLowering as MembersLowering}
+use features.rest_seats.lowers.{AvraLowering as RestSeatsLowering}
+use features.spread.seats.{AvraLowering as SpreadLowering}
+use features.spread.voices.{spread_variant}
+use items.{AvraCause, AvraSymbol, AvraTypeMember, AvraVoice}
+use layouts.{avra_defaulted, avra_layout, avra_seat_writes_through, avra_seats, avra_unmarked, seat_word}
+use features.generics.lowers.{AvraLowering as GenericsLowering}
+use lowers.{AvraLowering, AvraReceived}
+use type_reads.{AvraLowering as TypeReadsLowering}
+
+/// What a call of a member reaches: the fn called, the unit each of its seats' default is filed as, and its seats past the
+/// receiver as the call reads them.
+export type AvraReach = { symbol: AvraSymbol, defaults: fn(int) -> AvraSymbol, seats: List<SyntaxType> }
+
+/// The arguments of a call as its callee's seats take them, a value each, the seat each written argument fills, and the fn
+/// they are for, where the callee is a declared one.
+export type AvraSeatsTaken = { xs: List<Reg>, placed: List<int>, symbol: AvraSymbol? = null }
+
+export impl AvraSeatsTaken {
+    /// Whether each seat writes through what fills it, `given` saying it of each argument: a default is written nowhere.
+    fn writes(given: List<bool>) -> List<bool> {
+        [self.placed.contains(j) && given.get(self.placed.index_of(j)) ?? false for j in 0..self.xs.length]
+    }
+}
+
+export impl AvraLowering {
+    /// The seat each of the arguments `given` fills among seats named `names`: where it stands, past the record spreads
+    /// before it, or the seat its name names; none (-1) for a record spread, whose fields fill seats by their names —
+    /// said at the call `e` where a name is no seat's, two arguments fill one seat, or the callee is a value, whose seats
+    /// `names` none, as its typing says it.
+    fn placed_at(e: int, given: List<int>, names: List<string>?) -> List<int>? {
+        let words = given.map(self.argument_name)
+        let named = [w! for w in words if w != null].first() ?? [self.text_of(a) for a in given if self.record_spread(a) != null]
+            .first()
+        if names == null && named != null {
+            return self.misplaced(e, nameless_seats(named!))
+        }
+        let known = names ?? []
+        let at = self.seats_of_args(given, known)
+        let stray = [words[i]! for i, j in at if j < 0 && words[i] != null].first()
+        if stray != null {
+            return self.misplaced(e, unnamed_seat(stray!))
+        }
+        let twice = [j for i, j in at if j >= 0 && at.take(i).contains(j)].first()
+        if twice == null { at } else { self.misplaced(e, seated_twice(known[twice!])) }
+    }
+
+    /// The seat among `names` each of the arguments `given` goes to, as the solver sends them.
+    fn seats_of_args(given: List<int>, names: List<string>) -> List<int> {
+        seats_given(given.map((n) -> SyntaxArgument { name: self.argument_name(n), spreads: self.record_spread(n) != null }), names)
+    }
+
+    /// Whether the seats `params` take the argument `n` at the one it goes to, `at`: any for a record spread, whose fields
+    /// go by name, and at one of `shared`; at a seat that takes the rest or past it, an element of its list, or a `..` of one.
+    fn takes_placed(params: List<SyntaxType>, at: int, n: int, shared: List<int>, lifts: bool) -> bool {
+        if at < 0 { return self.record_spread(n) != null }
+        let got = self.type_of(n)
+        let rest = self.rest_seat(params)
+        if rest != null && at >= rest! && self.argument_name(n) == null {
+            if shared.contains(rest!) { return true }
+            let list = avra_unmarked(params[rest!]).args()[0]
+            return if got.head() == SPREAD { self.seat_takes(list, got.args()[0], lifts) } else { list.args().all((t) -> self.seat_takes(t, got, lifts)) }
+        }
+        at < params.length && (shared.contains(at) || self.seat_takes(params[at], got, lifts))
+    }
+
+    /// `voice` said at node `e`: no list stands for what was refused.
+    fn refused_none<T>(e: int, voice: AvraVoice) -> List<T>? {
+        let _ = self.refuse(e, voice)
+        null
+    }
+
+    /// `voice` said at the call `e`, whose arguments go to no seats: it follows what the call's typing says.
+    fn misplaced<T>(e: int, voice: AvraVoice) -> List<T>? {
+        self.refused_none(e, voice with { cause: AvraCause.Follows })
+    }
+
+    /// Whether any of the arguments `given` goes to a seat by a name: its own, or a field's of the record it spreads.
+    fn seats_named(given: List<int>) -> bool {
+        given.any((n) -> self.argument_name(n) != null || self.record_spread(n) != null)
+    }
+
+    /// The values the seats `written` — named `names` — take at the call `e` of `given`, `defaults` the unit of each one's default:
+    /// each argument of `xs` at the seat `at` places it, a spread record's field at its name's seat, a rest seat
+    /// the list of those at it or past it, every other seat its default, run at the call. None where a seat has no layout
+    /// or no default. Values no node names stand in seat order, a rest seat's its list already.
+    fn seats_filled(
+        e: int,
+        written: List<SyntaxType>,
+        names: List<string>,
+        defaults: fn(int) -> AvraSymbol,
+        given: List<int>,
+        xs: List<Reg>,
+        at: List<int>,
+    ) -> List<Reg>? {
+        let rest = if given.is_empty() && !xs.is_empty() { null } else { self.rest_seat(written) }
+        let past = at.find_index((j) -> rest == null && j >= written.length)
+        if past != null {
+            return self.misplaced(e, past_seats(given.length, written.length))
+        }
+        let seated? = self.spreads_seated(names, written, given, xs, at) else { return null }
+        let values = [if j == rest {
+            self.rest_packed(e, s, j, given, xs, at)
+        } else if seated.at.contains(j) {
+            seated.xs[seated.at.index_of(j)]
+        } else {
+            self.defaulted_at(e, s, seat_word(names, j), defaults(j))
+        } for j, s in written]
+        if values.any(it == null) { null } else { values.map(it!) }
+    }
+
+    /// The unit of the default of the seat `at`, past the receiver, of the member `m` called as `symbol`: filed under `symbol`
+    /// where its own `impl` writes it, else under the trait whose seats it wears.
+    fn seat_default(m: AvraTypeMember, symbol: AvraSymbol, at: int) -> AvraSymbol {
+        let t = m.seats_of
+        (if t == null || m.defaults.contains(at) { symbol } else { self.member_symbol(t!, m.name, null) }) with { defaulted: at }
+    }
+
+    /// The default of the seat `seat`, named `name`, a call `e` leaves off, its unit `default` run there, and opened where the
+    /// seat writes through it; refused where none is written, which follows what its typing says of the call.
+    fn defaulted_at(e: int, seat: SyntaxType, name: string, default: AvraSymbol) -> Reg? {
+        let t? = avra_defaulted(seat) else {
+            return self.refuse(e, unfilled_seat(name, seat) with { cause: AvraCause.Follows })
+        }
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        let v? = self.called(e, default, [], l) else { return null }
+        if avra_seat_writes_through(seat) { self.its_own(v) } else { v }
+    }
+
+    /// The arguments `xs` of the call at `e` of the member `name` on `r`, as its seats take them — a member the trait
+    /// `dispatched` declares, where a `dyn` box's table names it. As they stand where none is named and none left off, or
+    /// `verb`, whose lowering reads what is left off itself; refused where one is named and the member's seats have no
+    /// names.
+    fn member_seated_all(
+        e: int,
+        r: AvraReceived,
+        name: string,
+        xs: List<Reg>,
+        dispatched: SyntaxHead? = null,
+        verb: bool = false,
+    ) -> AvraSeatsTaken? {
+        let given = r.given ?? []
+        let m? = self.member_on(r.type, name, given, r.asked) else { return self.nameless_taken(e, given, xs) }
+        if m.property { return self.nameless_taken(e, given, xs) }
+        let seats = avra_seats(m.scheme.ty).drop(1)
+        let bare = xs.length >= seats.length && self.rest_seat(seats) == null
+        if !self.seats_named(given) && (verb || bare) { return self.nameless_taken(e, given, xs) }
+        let owner = dispatched ?? m.scheme.ty.args()[0].head()!
+        let named_as = self.member_symbol(owner, name, m.package)
+        self
+            .member_taken(
+                e,
+                m,
+                r.given,
+                xs,
+                (placed) -> {
+                    let symbol = if dispatched != null ||
+                        !seats.any((s) -> avra_defaulted(s) != null) {
+                        named_as
+                    } else {
+                        let written = if m.scheme.ty.open() { self.generic_method_written(m, r, placed, xs, seats) } else { m.scheme.ty }
+                        self.instanced_as(named_as, m.scheme, written, e, r.type)
+                    }
+                    AvraReach { symbol: symbol, defaults: (j) -> self.seat_default(m, symbol, j), seats: seats }
+                },
+            )
+    }
+
+    /// The arguments `xs`, given as the nodes `given`, of a call of a closure of the type `written`, each as the seat it
+    /// stands at holds it; as they stand where one is passed by a name, which no closure's seat has.
+    fn closure_args(written: SyntaxType, given: List<int>, xs: List<Reg>) -> List<Reg>? {
+        if given.length != xs.length || self.seats_named(given) { return xs }
+        let seats = avra_seats(self.shape_seen(written))
+        let filled = [self.argument_filled(given[i], x, self.seat_lowered_for(seats, i)) for i, x in xs]
+        if filled.any(it == null) { null } else { filled.map(it!) }
+    }
+
+    /// `v`, the argument `n`'s value, as the seat `seat` holds it: as it stands where no seat is known, or its own typing
+    /// laid it out as that seat already.
+    fn argument_filled(n: int, v: Reg, seat: SyntaxType?) -> Reg? {
+        let t? = seat else { return v }
+        let recorded = self.file.types.seats[n]
+        if recorded != null && self.instance_type(recorded!) == t { v } else { self.filled(n, v, t) }
+    }
+
+    /// The arguments `xs` of the call at `e`, given as the nodes `given`, as they stand: a callee whose seats have no names
+    /// takes none by name.
+    fn nameless_taken(e: int, given: List<int>, xs: List<Reg>) -> AvraSeatsTaken? {
+        if self.seats_named(given) && self.placed_at(e, given, null) == null { return null }
+        AvraSeatsTaken { xs: xs, placed: [i for i in 0..xs.length] }
+    }
+
+    /// The arguments `xs` of the call at `e` of the member `m`, given as the nodes `given` — in seat order where no node
+    /// names one — each at the seat it goes to, every other seat its default, of what `reached` says the call reaches from
+    /// where they go.
+    fn member_taken(
+        e: int,
+        m: AvraTypeMember,
+        given: List<int>?,
+        xs: List<Reg>,
+        reached: fn(List<int>) -> AvraReach,
+    ) -> AvraSeatsTaken? {
+        let names = m.scheme.seats.drop(1)
+        let placed? = (if given == null { [i for i in 0..xs.length] } else { self.placed_at(e, given!, names) }) else { return null }
+        let to = reached(placed)
+        let filled? = self.seats_filled(e, to.seats, names, to.defaults, given ?? [], xs, placed) else { return null }
+        AvraSeatsTaken { xs: filled, placed: placed, symbol: to.symbol }
+    }
+
+    /// The values the variant `name` of the enum `head` heads takes at `e`, its payloads `seats`: each of the arguments
+    /// `given` lowered for the payload it fills — so a nested shorthand variant takes its own enum, never the one around
+    /// it. A record spreads into a call's seats alone.
+    fn payloads_filled(
+        e: int,
+        head: SyntaxHead,
+        name: string,
+        seats: List<SyntaxType>,
+        given: List<int>,
+    ) -> List<Reg>? {
+        let spread = given.find((n) -> self.record_spread(n) != null)
+        if spread != null {
+            return self.misplaced(spread!, spread_variant(name))
+        }
+        let names = self.members_named(head, name).first()?.scheme?.seats?.drop(1) ?? []
+        let at? = self.placed_at(e, given, names) else { return null }
+        let lowered = [self.seated_arg(n, seats.get(at[i])) for i, n in given]
+        if lowered.any(it == null) { return null }
+        self
+            .seats_filled(e, seats, names, (j) -> self.member_symbol(head, name, null) with { defaulted: j }, given, lowered.map(it!), at)
+    }
+}

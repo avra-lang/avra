@@ -1,0 +1,37 @@
+//! A release program carries the runtime's hot leaves INLINED: a list read in a loop is a load, never a call into
+//! the runtime. A leaf left with a word of the machine it was compiled for reads to the inliner as another target,
+//! and every call stays one with nothing said — so the disassembly is asked, not the compiler.
+use @std.io.{make_dirs, write_text}
+use @std.process.{cmd, tool}
+use @std.time.{stamp}
+
+/// A program whose one fn reads a list in a loop.
+const program: string = "fn total(xs: List<int>) -> int {\n    mut t = 0\n    for i in 0..xs.length { t = t + xs[i] }\n    t\n}\n\nprintln(\"\${total([1, 2, 3])}\")\n"
+
+/// The release binary built of `program`; absent where the build failed.
+once fn built() -> string? {
+    let root = "${scratch_dir()}/hot_inlined_${stamp()}"
+    let _ = make_dirs("${root}/src")
+    let _ = write_text(
+        "${root}/avra.toml",
+        "[package]\nname = \"hot\"\nversion = \"0.1.0\"\n\n[bin]\npath = \"src/main.av\"\n",
+    )
+    let _ = write_text("${root}/src/main.av", program)
+    let _built? = clean_stdout(avra_ran(["build", "--release", root])) else { return null }
+    "${root}/src/main"
+}
+
+/// The disassembly of `total` in the built binary, one line an instruction.
+fn total_disassembled() -> List<string> {
+    let binary? = built() else { return [] }
+    let objdump? = tool("objdump") catch null else { return [] }
+    let shown? = cmd(objdump, ["-d", "--no-show-raw-insn", binary]).outcome() catch null else { return [] }
+    let lines = shown.out.stdout.split("\n")
+    let at? = lines.find_index(it.contains("2Etotal>:")) else { return [] }
+    lines.drop(at + 1).take_while(!it.trim().is_empty())
+}
+
+spec "cli — a release program inlines the runtime's hot leaves" {
+    then "the program built and its fn was found" { !total_disassembled().is_empty() }
+    then "its list read is no call into the runtime" { !total_disassembled().any(it.contains("avra_array_get>")) }
+}

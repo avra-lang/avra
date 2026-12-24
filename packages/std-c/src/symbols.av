@@ -1,0 +1,118 @@
+//! WHAT OBJECTS DEFINE, and what they ask another for, by the names C gives them.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{engine, not_kept}
+use @std.engine.hash.{EngineHash}
+use @std.engine.marks.{question, whole}
+use @std.process.{cmd, tool}
+use @std.program.saved_derive.{Saved}
+use clang.{Clang}
+use object.{CObject, standing_paths}
+use way.{CWay}
+
+/// Every name `objects` define for another to use; absent where nothing here reads an object.
+export fn defined_by(objects: List<CObject>, way: CWay) -> List<string>? {
+    if objects.is_empty() { return [] }
+    names_defined(objects.map(it.blob()), way)
+}
+
+/// The names the objects of the blobs `objects` define, as `nm` says them. Absent where it reads
+/// none, which is never kept: an `nm` that comes to stand is nothing this read.
+@question
+fn names_defined(objects: List<EngineHash>, way: CWay) -> List<string>? {
+    let clang = Clang.found(way) catch _e -> { return null }
+    let said? = symbols_said(objects) else {
+        not_kept()
+        return null
+    }
+    [n for line in said.split("\n") for n in defined_on(line, clang.apple)]
+}
+
+/// A name two objects each define, and which two of them do, by place.
+@Encoded
+@Saved
+export type CTwin = { name: string, first: int, second: int }
+
+/// The first name two of the objects of the blobs `objects` each define for good, as `nm` says them: a weak definition gives way
+/// to another, so it is none. Absent where there is none, or nothing here reads an object, which is never kept.
+@whole("a name is told a twin beside the names of every other object")
+@question
+export fn twin_among(objects: List<EngineHash>, way: CWay) -> CTwin? {
+    let clang = Clang.found(way) catch _e -> { return null }
+    let said? = symbols_said(objects, if clang.apple { ["-m"] } else { [] }) else {
+        not_kept()
+        return null
+    }
+    mut by: Map<string, int> = {}
+    mut at = -1
+    for line in said.split("\n") {
+        if line.ends_with(":") { at = at + 1 }
+        for n in strong_on(line, clang.apple) {
+            let first = by.get(n)
+            if first != null && first! != at { return CTwin { name: n, first: first!, second: at } }
+            by.set(n, at)
+        }
+    }
+    null
+}
+
+/// The name a line of `nm`'s defines so no other may, as C spells it: `-m`'s words for Mach-O, `external` of a section and not
+/// `weak`; else the kind's letter, a capital that is neither weak, common nor undefined.
+export fn strong_on(line: string, apple: bool) -> List<string> {
+    let words = [w for w in line.trim().split(" ") if !w.is_empty()]
+    let name? = words.last() else { return [] }
+    if apple {
+        let held = words.contains("external") &&
+            !["weak", "(undefined)", "(common)"].any((w) -> words.contains(w))
+        return if held { [c_name(name, true)] } else { [] }
+    }
+    if words.length == 3 && ["T", "D", "B", "R", "G", "S", "A"].contains(words[1]) { [name] } else { [] }
+}
+
+/// Every name `objects` ask for and none of them defines; absent where nothing here reads an object.
+export fn wanted_by(objects: List<CObject>, way: CWay) -> List<string>? {
+    if objects.is_empty() { return [] }
+    names_wanted(objects.map(it.blob()), way)
+}
+
+/// The names the objects of the blobs `objects` leave to another, as `nm` says them. Absent where it reads none, which is never kept.
+@question
+fn names_wanted(objects: List<EngineHash>, way: CWay) -> List<string>? {
+    let clang = Clang.found(way) catch _e -> { return null }
+    let said? = symbols_said(objects) else {
+        not_kept()
+        return null
+    }
+    let lines = said.split("\n")
+    mut own: Map<string, bool> = {}
+    for line in lines { for n in defined_on(line, clang.apple) { own.set(n, true) } }
+    [n for line in lines for n in wanted_on(line, clang.apple) if !own.has(n)].distinct()
+}
+
+/// `nm`, told `more`, run over the objects of the blobs `objects`.
+fn symbols_said(objects: List<EngineHash>, more: List<string> = []) -> string? {
+    let nm = match tool("nm") { .Ok(t) -> t, .Err(_) -> { return null } }
+    let paths = standing_paths(objects) catch _e -> { return null }
+    // LICENSED input.tool_run: the symbols of objects named by everything they are made of
+    match (cmd(nm, ["-g"].concat(more).concat(paths)) with { max_capture: 67108864 }).outcome() {
+        .Ok(o) -> if o.exit is .Clean { o.out.stdout } else { null },
+        .Err(_) -> null,
+    }
+}
+
+/// The name a line of `nm`'s defines, as C spells it: `<address> <kind> <name>`, every kind but the one
+/// that asks another for it.
+export fn defined_on(line: string, apple: bool) -> List<string> {
+    let words = [w for w in line.trim().split(" ") if !w.is_empty()]
+    if words.length != 3 || words[1] == "U" { return [] }
+    [c_name(words[2], apple)]
+}
+
+/// The name a line of `nm`'s asks another for, as C spells it: `U <name>`, an address before it or none.
+export fn wanted_on(line: string, apple: bool) -> List<string> {
+    let words = [w for w in line.trim().split(" ") if !w.is_empty()]
+    if words.length < 2 || words[words.length - 2] != "U" { return [] }
+    [c_name(words[words.length - 1], apple)]
+}
+
+/// The name C gives what an object names `name`: Mach-O writes a `_` before each.
+fn c_name(name: string, apple: bool) -> string { if apple && name.starts_with("_") { name.substring(1, name.length) } else { name } }

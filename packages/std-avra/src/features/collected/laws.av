@@ -1,0 +1,94 @@
+//! COLLECTED ENUMS' LAWS: where a collected enum gathers, how it orders its members, what each member must be to be
+//! a variant, and what each trait it implements over them must be — each said at the enum.
+use declarations.{AvraRefusal}
+use features.collected.dispatch.{takes_self}
+use features.collected.expand.{AvraGatheredMember, gathered_members, unfit_member}
+use features.collected.voices.{
+    COLLECTED_EMPTY,
+    COLLECTED_GENERIC_TRAIT,
+    COLLECTED_MEMBER,
+    COLLECTED_ORDER_KEY,
+    COLLECTED_SCOPE,
+    COLLECTED_SELF_SEAT,
+    COLLECTED_TRAIT,
+    COLLECTED_UNIMPLEMENTED,
+    COLLECTED_VARIANT,
+    COLLECTED_WRITES_MEMBER,
+}
+use features.collected.gathers.{AvraDispatch, AvraGathers}
+use ordering.{ordered}
+use @std.syntax.{SyntaxHead}
+use imports.{ITSELF, refusal_at}
+use items.{AvraSourceFile, AvraVoice}
+use package.{AvraPackage}
+use package_laws.{file_law}
+
+/// Every law a collected enum of the file `file` of `p` breaks.
+@file_law
+fn collected_enums(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> { p.collected_refused(file) }
+
+export impl AvraPackage {
+    /// Every law a collected enum of the file `file` breaks, said at the enum: the package's surfaces are read only where
+    /// the file declares one.
+    fn collected_refused(file: AvraSourceFile) -> List<AvraRefusal> {
+        let s = self.marked(file)
+        if !s.faces.any(it.gathers != null) { return [] }
+        let surfaces = self.sources().map(self.marked)
+        [refusal_at(ITSELF, ii, v) for ii, f in s.faces for g in [f.gathers] if g != null for members in [gathered_members(g!, s, surfaces)] for v in gathering_refused(f.declared.name ?? "", g!, members)
+            .concat(
+                self
+                    .dispatch_refused(f.declared.name ?? "", self.placed(file).faces[ii].gathers ?? g!, members),
+            )]
+    }
+
+    /// What the collected enum `name`, gathering as `g` read where its file is placed, breaks in the traits it implements
+    /// over its members `members`: each it names that is no trait or takes type parameters, each method taking or
+    /// answering `Self` or writing its receiver, and each member with no impl of one.
+    fn dispatch_refused(name: string, g: AvraGathers, members: List<AvraGatheredMember>) -> List<AvraVoice> {
+        g
+            .dispatch
+            .flat_map((d) -> trait_refused(name, d))
+            .concat(
+                [COLLECTED_UNIMPLEMENTED.said({"name": name, "trait": d.trait_name, "member": m.name()}) for d in g.dispatch for k in [d.contract] if k != null && k!.params.is_empty() for m in members if !self.member_implements(m, k!.head)],
+            )
+    }
+
+    /// Whether the member `m` has an impl of the trait `t`, as the file declaring it reads its types.
+    fn member_implements(m: AvraGatheredMember, t: SyntaxHead) -> bool {
+        let file? = m.surface.home?.file else { return true }
+        self.file_layers(file).implements_some(self.placed(file).head(m.name()), t)
+    }
+}
+
+/// What the trait `d` a collected enum `name` implements breaks: naming no trait, taking type parameters, or a method
+/// taking or answering `Self` or writing its receiver.
+fn trait_refused(name: string, d: AvraDispatch) -> List<AvraVoice> {
+    let k? = d.contract else { return [COLLECTED_TRAIT.said({"trait": d.trait_name})] }
+    if !k.params.is_empty() { return [COLLECTED_GENERIC_TRAIT.said({"trait": d.trait_name, "name": name})] }
+    [COLLECTED_SELF_SEAT.said(method_fills(d, n, name)) for n, m in k.members if !m.on_type && takes_self(m)]
+        .concat([COLLECTED_WRITES_MEMBER.said(method_fills(d, n, name)) for n, m in k.members if !m.on_type && m.writes])
+}
+
+/// The words a voice about the method `method` of the trait `d` the collected enum `name` implements fills.
+fn method_fills(d: AvraDispatch, method: string, name: string) -> Map<string, string> { {"trait": d.trait_name, "method": method, "name": name} }
+
+/// What the collected enum `name`, gathering as `g`, breaks over its members `members`: an unnamed scope alone, else its
+/// order, an empty gathering, each member that cannot be a variant and each name two members share.
+fn gathering_refused(name: string, g: AvraGathers, members: List<AvraGatheredMember>) -> List<AvraVoice> {
+    let scope = match g.scope {
+        .Unnamed(w) -> [COLLECTED_SCOPE.said({"scope": w})],
+        .Module or .Package -> [],
+    }
+    if !scope.is_empty() { return scope }
+    let unread = [COLLECTED_ORDER_KEY.said({"written": w!}) for k in g.order for w in [k.unread()] if w != null]
+    let order = if unread.is_empty() { ordered(members.map(it.ordered_as(g.mark)), g.order, g.dense, true).said } else { unread }
+    if members.is_empty() { return order.concat([COLLECTED_EMPTY.said({"name": name, "mark": g.mark})]) }
+    order
+        .concat([COLLECTED_MEMBER.said({"member": m.name(), "why": why!}) for m in members for why in [unfit_member(m)] if why != null])
+        .concat(
+            [COLLECTED_VARIANT.said({"member": m.name(), "first": file_of(first!), "second": file_of(m)}) for k, m in members for first in [members.take(k).find(it.name() == m.name())] if first != null],
+        )
+}
+
+/// The file the member `m` stands in, as its package names it.
+fn file_of(m: AvraGatheredMember) -> string { m.surface.home?.file?.path() ?? "" }

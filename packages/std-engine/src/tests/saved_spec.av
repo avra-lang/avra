@@ -1,0 +1,203 @@
+// `@Encoded` over every shape a field can take: each value round-trips, and a broken one reads as none.
+use @std.engine.encoding.{Encoded, viewed}
+use @std.test.{facts, same}
+
+@Encoded
+type Point = { x: int, y: int }
+
+@Encoded
+enum Shape {
+    Dot
+    Circle(centre: Point, radius: float)
+    Path(points: List<Point>, closed: bool)
+}
+
+/// A count, by its own name.
+type Count = int
+
+@Encoded
+type Everything = {
+    number: int,
+    ratio: float,
+    flag: bool,
+    label: string,
+    octets: Bytes,
+    numbers: List<int>,
+    nested: List<List<string>>,
+    maybe: int?,
+    nothing: string?,
+    present: string?,
+    maybe_list: List<int?>,
+    ages: Map<string, int>,
+    shapes: List<Shape>,
+    count: Count,
+    outcomes: List<Result<int, string>>,
+}
+
+fn everything() -> Everything {
+    Everything {
+        number: -7,
+        ratio: 0.25,
+        flag: true,
+        label: "naïve",
+        octets: [0, 1, 255].bytes()!,
+        numbers: [1, 2, 3],
+        nested: [["a"], [], ["b", "c"]],
+        maybe: 5,
+        nothing: null,
+        present: "here",
+        maybe_list: [1, null, 3],
+        ages: {"ann": 3, "bo": 40},
+        shapes: [
+            Shape.Dot,
+            Shape.Circle(Point { x: 1, y: 2 }, 1.5),
+            Shape.Path([Point { x: 0, y: 0 }], false),
+        ],
+        count: 9,
+        outcomes: [Result.Ok(1), Result.Err("no")],
+    }
+}
+
+/// A result as text: its value, or why it failed.
+fn shown(r: Result<int, string>) -> string {
+    match r { .Ok(n) -> "${n}", .Err(why) -> why }
+}
+
+spec "saved — every shape round-trips" {
+    then "a record of every shape reads back equal" {
+        let back = Everything.from_saved(everything().saved())!
+        facts(
+            {
+                "scalars": back.number == -7 && back.ratio == 0.25 && back.flag && back.label == "naïve",
+                "octets": back.octets.length == 3 && back.octets.at(2) == 255,
+                "lists": back.numbers == [1, 2, 3] && back.nested == [["a"], [], ["b", "c"]],
+                "options": back.maybe == 5 &&
+                    back.nothing == null &&
+                    back.present == "here" &&
+                    back.maybe_list == [1, null, 3],
+                "map, in order": back.ages.keys() == ["ann", "bo"] && back.ages.get("bo") == 40,
+                "enums": back.shapes.map(it.saved()) == everything().shapes.map(it.saved()) &&
+                    back.shapes.length == 3,
+                "a named int": back.count == 9,
+                "results, either side": back.outcomes.map(shown) == ["1", "no"],
+            },
+        )
+    }
+    then "one value has one byte form" { same("${everything().saved() == everything().saved()}", "true") }
+    then "a field reads alone" {
+        let id = match viewed(everything().saved()) {
+            .Ok(v) -> match Everything.number_in(v) { .Ok(n) -> n, .Err(_) -> 0 },
+            .Err(_) -> 0,
+        }
+        same("${id}", "-7")
+    }
+    then "broken bytes read as none" { same("${Everything.from_saved([1, 2, 3].bytes()!) == null}", "true") }
+}
+
+/// Entries, and each one's value: a generic record.
+@Encoded
+type Sparse<T> = { at: List<int>, of: List<T> }
+
+/// A generic enum whose payload holds its parameter, nested and absent.
+@Encoded
+enum Either<T> {
+    Neither
+    One(value: T, maybe: T?)
+    Many(values: Sparse<T>)
+}
+
+@Encoded
+type Tables = {
+    notes: Sparse<List<int>>,
+    counts: Sparse<int>,
+    maybes: Sparse<int?>,
+    points: Sparse<Point>,
+    choices: List<Either<string>>,
+    words: Either<int>,
+}
+
+fn tables() -> Tables {
+    Tables {
+        notes: Sparse { at: [1, 4], of: [[2], [3, 5]] },
+        counts: Sparse { at: [0], of: [7] },
+        maybes: Sparse { at: [2, 3], of: [null, 6] },
+        points: Sparse { at: [9], of: [Point { x: 1, y: 2 }] },
+        choices: [Either.Neither, Either.One("a", null), Either.Many(Sparse { at: [1], of: ["b"] })],
+        words: Either.One(3, 4),
+    }
+}
+
+spec "saved — a generic type round-trips at every instance" {
+    then "each instance reads back equal" {
+        let back = Tables.from_saved(tables().saved())!
+        facts(
+            {
+                "lists": back.notes.at == [1, 4] && back.notes.of == [[2], [3, 5]],
+                "words": back.counts.of == [7],
+                "absent words": back.maybes.of == [null, 6],
+                "records": back.points.of[0].x == 1 && back.points.of[0].y == 2,
+                "enums": back.choices.map(told) == ["none", "a", "b"] && told_int(back.words) == "3 4",
+                "the whole, byte for byte": back.saved() == tables().saved(),
+            },
+        )
+    }
+}
+
+/// A text choice as text.
+fn told(e: Either<string>) -> string {
+    match e { .Neither -> "none", .One(v, _) -> v, .Many(s) -> s.of.join(",") }
+}
+
+/// A number choice as text.
+fn told_int(e: Either<int>) -> string {
+    match e { .One(v, m) -> "${v} ${m ?? 0}", .Neither or .Many(_) -> "" }
+}
+
+/// Two parameters, the second written first: an instance hands them in declared order.
+@Encoded
+type Pair<K, V> = { values: List<V>, keys: List<K>, first: Pair1<V>? }
+
+/// A generic record over one parameter, inside another's.
+@Encoded
+type Pair1<T> = { only: T }
+
+@Encoded
+type Pairs = { named: Pair<string, int>, flipped: Pair<int, string> }
+
+spec "saved — a type over two parameters takes them in declared order" {
+    then "each side reads back where it was" {
+        let p = Pairs {
+            named: Pair { values: [1, 2], keys: ["a", "b"], first: Pair1 { only: 1 } },
+            flipped: Pair { values: ["x"], keys: [9], first: null },
+        }
+        let back = Pairs.from_saved(p.saved())!
+        facts(
+            {
+                "named": back.named.keys == ["a", "b"] &&
+                    back.named.values == [1, 2] &&
+                    back.named.first?.only == 1,
+                "flipped": back.flipped.keys == [9] &&
+                    back.flipped.values == ["x"] &&
+                    back.flipped.first == null,
+            },
+        )
+    }
+}
+
+@Encoded
+type Empty = {}
+
+@Encoded
+type Holds = { empty: Empty, maybe: Empty?, after: int }
+
+spec "saved — the empty record" {
+    then "an empty record reads back" { same("${Empty.from_saved(Empty {}.saved()) != null}", "true") }
+    then "an empty record a field holds reads back, told apart from an absent one" {
+        let held = Holds { empty: Empty {}, maybe: Empty {}, after: 3 }
+        let none = Holds { empty: Empty {}, maybe: null, after: 4 }
+        same(
+            "${Holds.from_saved(held.saved())?.maybe != null} ${Holds.from_saved(none.saved())?.maybe == null} ${Holds.from_saved(held.saved())?.after ?? -1}",
+            "true true 3",
+        )
+    }
+}

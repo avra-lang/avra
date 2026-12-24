@@ -1,0 +1,78 @@
+//! WHAT A PACKAGE'S C DECLARES of the fns its files leave to C, as clang reads it (`@std.c`): the headers its manifest
+//! names under `[link] headers`, else its own C files. Nothing checks the two sides at the link, so what an `extern fn`
+//! says is compared with this.
+//!
+//! COST: clang once for each header named, or each C file where none is, whenever one of them or an `extern fn`'s name
+//! moves; kept after. A package that leaves no fn to C, and names no
+//! header, asks nothing.
+use @std.c.{CDecl, CPackage, CRefusal, CWay}
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.ir.{rt_sig_of}
+use features.manifest.holes.{environment, hole_filled}
+use features.manifest.shape.{AvraManifestRead}
+use items.{AvraSourceFile}
+use package.{AvraPackage}
+
+/// What a package's C declares of the fns its files leave to C, and each header of it that could not be read, and why.
+/// `named` says its manifest names the headers, so a fn none of them declares is known to none.
+@Encoded
+export type AvraCRead = { declared: List<CDecl> = [], unread: Map<string, string> = {}, named: bool = false }
+
+/// What is known of a fn left to C: what C declares it, that no header named declares it, or nothing.
+export enum AvraCSaid {
+    Declared(decl: CDecl)
+    Unknown
+    Unsaid
+}
+
+impl AvraCRead {
+    /// What is known of the fn `name`.
+    fn of(name: string) -> AvraCSaid {
+        let d = self.declared.find(it.name == name)
+        when {
+            d != null -> AvraCSaid.Declared(d!)
+            self.named && self.unread.is_empty() -> AvraCSaid.Unknown
+            _ -> AvraCSaid.Unsaid
+        }
+    }
+}
+
+export impl AvraPackage {
+    /// The fns the file `f` leaves to C: each it leaves to the host but the runtime's own, which its row holds.
+    fn left_to_c(f: AvraSourceFile) -> List<string> { self.hosts(f).filter(rt_sig_of(it) == null) }
+
+    /// What this package's C declares of the fns its files leave to C: nothing where no C compiler stands, or its manifest
+    /// names what this machine does not set.
+    @question
+    fn c_read() -> AvraCRead {
+        let names = self.sources().flat_map(self.left_to_c).distinct()
+        let said = self.link_words(AvraManifestRead.LinkHeaders)
+        if names.is_empty() && said.is_empty() { return AvraCRead {} }
+        let way = match self.c_way() { .Ok(w) -> w, .Err(_) -> { return AvraCRead {} } }
+        let c = CPackage { name: self.name, way: way }
+        mut declared: List<CDecl> = []
+        mut unread: Map<string, string> = {}
+        for word in if said.is_empty() { c.files().filter(it.ends_with(".c")) } else { said } {
+            match c.declared(word, names) {
+                .Ok(found) -> { declared = declared.concat(found) },
+                .Err(.NoClang) -> { return AvraCRead {} },
+                .Err(e) -> { unread.set(word, e.describe().message) },
+            }
+        }
+        AvraCRead { declared: declared, unread: unread, named: !said.is_empty() }
+    }
+
+    /// The way this package's manifest has its C compiled, each hole filled by the environment, or the name it does not set.
+    fn c_way() -> Result<CWay, string> {
+        let include = [hole_filled(w, set_by_environment)? for w in self.link_words(AvraManifestRead.LinkInclude)]
+        let defines = [hole_filled(w, set_by_environment)? for w in self.link_words(AvraManifestRead.LinkDefines)]
+        .Ok(CWay { include: include, defines: defines })
+    }
+}
+
+/// What the environment sets `name` to, or `name` where it sets nothing.
+fn set_by_environment(name: string) -> Result<string, string> {
+    let v? = environment(name) else { fail name }
+    .Ok(v)
+}

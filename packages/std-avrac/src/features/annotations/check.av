@@ -1,0 +1,337 @@
+//! THE ANNOTATION LAW: `@name(args)` is the call `name(<the
+//! declaration>, args)` made at compile time. So `name` is a fn; its
+//! FIRST seat says what it takes — `Fn` for a fn, `Type` for a record
+//! or enum; the written arguments fill the seats after it, settled
+//! like a const's value; and what it ANSWERS is its effect — `void`
+//! records, `List<Diagnostic>` validates. The law
+//! satisfied, the call runs, and what it said is spoken here.
+use core.{
+    StmtId,
+    ExprId,
+    TypeId,
+    DeclId,
+    DeclKind,
+    Annotation,
+    same_stmt,
+    source_spelled,
+    same_file,
+    user_kind,
+    is_kind_word,
+}
+use features.{kind_word, Unsettled, unsettled_label, nothing, fills_type_seat}
+use @std.meta.{Diagnostic}
+use diagnostics.{Voice, guessed, refusal, loc_at, said_as}
+use @std.errors.{Loc}
+
+/// An annotation's ANSWER as what it does — the effect census the
+/// gate and the voice share. A new answer effect is one arm here,
+/// one row in `effect_census`, and one sentence in `effect_words`.
+enum Effect { Records, Validates, Declares, Derives, Marks }
+
+/// The effects in census order — consumers enumerate through this,
+/// never by hand.
+const effect_census: List<Effect> = [
+    Effect.Records,
+    Effect.Validates,
+    Effect.Declares,
+    Effect.Derives,
+    Effect.Marks,
+]
+
+// ── The voices ──
+
+/// An annotation whose name names no fn.
+export fn names_no_fn(name: string) -> Voice {
+    Voice {
+        message: "an annotation names a fn or a trait",
+        label: "`@${name}` names no fn and no trait",
+        help: "write `fn ${name}(f: Fn) -> List<Diagnostic>` — or `t: Type` for a record or enum — or a trait `${name}` that declares `derive`, and import it",
+    }
+}
+
+/// A `@derive` of the traits `words`, which `spelled` writes as the traits' own words.
+export fn derive_spelled(words: string, spelled: string) -> Voice {
+    Voice {
+        message: "`@derive(X)` is `@X`: a trait's word is its derive",
+        label: "`@derive(${words})` is `${spelled}`",
+        help: "write `${spelled}` — `avra fix --repair` writes it",
+    }
+}
+
+/// An annotation whose word names both a fn and a trait, so it could mean the fn or the trait's derive.
+export fn names_fn_and_trait(name: string) -> Voice {
+    Voice {
+        message: "a word an annotation wears names one thing: a fn or a trait, never both",
+        label: "`@${name}` names both the fn `${name}` and the trait `${name}`",
+        help: "import one of the two under another name, so the word names one thing",
+    }
+}
+
+/// A mark whose word a module in reach exports as a mark's fn, which `home` brings and the file
+/// doesn't import.
+export fn mark_unimported(word: string, home: string) -> Voice {
+    Voice {
+        message: "a mark names a fn its file imports — the `use` shows where it comes from",
+        label: "`@${word}` is imported nowhere here",
+        help: "import it — `use ${home}`",
+    }
+}
+
+/// `@${name}`, whose fn says it is worn only on `wears`, worn on another declaration.
+export fn worn_only_on(name: string, wears: List<string>) -> Voice {
+    Voice {
+        message: "an annotation is worn where its fn says it may be",
+        label: "`${name}` is worn on ${wears.map("`.${it}`").join(", ")} alone",
+        help: "wear it where its `@worn_on` says, or have its fn say this place too",
+    }
+}
+
+/// An annotation naming a fn that takes no declaration.
+export fn takes_nothing(name: string) -> Voice {
+    Voice {
+        message: receiver_law,
+        label: "`${name}` takes nothing",
+        help: "its first parameter is the declaration: `f: Fn`, or `t: Type` for a record or enum",
+    }
+}
+
+/// `@${name}`, whose first seat takes `@std/meta`'s `took`, on a declaration of another kind,
+/// `found` in a refusal's words (`a fn`).
+export fn takes_another_kind(name: string, took: string, found: string) -> Voice { receiver_unfit("`${name}` takes `${took}`, and this is ${found}") }
+
+fn receiver_unfit(found: string) -> Voice {
+    Voice {
+        message: receiver_law,
+        label: found,
+        help: "`Fn` crosses a fn, `Type` a record or an enum, `Named` any declaration",
+    }
+}
+
+/// The annotation `name` written with `written` arguments, where its fn takes `least..most` after
+/// the declaration.
+export fn miscounted(name: string, least: string, most: string, written: string) -> Voice {
+    let count = if least == most { most } else { "${least}..${most}" }
+    Voice {
+        message: seats_law,
+        label: "`${name}` takes ${count} after the declaration, this writes ${written}",
+        help: "write the arguments the annotation takes — `@${name}(…)`",
+    }
+}
+
+/// An argument of `@${name}` that doesn't fit its seat, which takes `want`.
+export fn seat_takes(name: string, want: string) -> Voice {
+    Voice {
+        message: seats_law,
+        label: "this seat of `${name}` takes `${want}`",
+        help: "an argument is evaluated at compile time and must fit the written seat",
+    }
+}
+
+/// `@${name}`, which generates declarations, handed an argument the source doesn't spell.
+export fn argument_computed(name: string) -> Voice {
+    Voice {
+        message: seats_law,
+        label: "`${name}` generates declarations, so its arguments come from the source alone",
+        help: "a computed argument needs typed answers that do not exist until the name it makes is known",
+    }
+}
+
+/// `@${ann}`, which generates declarations, handed the const `name`, whose value is no literal.
+export fn const_unspelled(ann: string, name: string) -> Voice {
+    Voice {
+        message: "`@${ann}` generates declarations, so `${name}` must name a literal",
+        label: "names a value the source does not spell",
+        help: "a declaring annotation's argument is a literal, or a const whose value is one",
+    }
+}
+
+/// The trait `name`, whose `derive` takes `@std/meta`'s `took`, derived on a declaration of another
+/// kind, `found` in a refusal's words.
+export fn derive_takes(name: string, took: string, found: string) -> Voice { receiver_unfit("`${name}`'s `derive` takes `${took}`, and this is ${found}") }
+
+/// `@${name}`, whose first seat takes a type named `took` that `@std/meta` doesn't declare.
+export fn counterfeit_receiver(name: string, took: string) -> Voice { receiver_unfit("`${name}` takes `${took}` from another module, not `@std.meta.${took}`") }
+
+/// `@${annotation}` handed `name`, which is no trait.
+export fn derives_no_trait(annotation: string, name: string) -> Voice {
+    Voice {
+        message: derive_law_words,
+        label: "`${name}` is not a trait",
+        help: "`@${annotation}` names a trait — `trait ${name} { static fn derive(t: Type) -> List<Directive> }`",
+    }
+}
+
+/// A trait `name` a `@derive` names, which declares no `derive`.
+export fn derives_nothing(name: string) -> Voice {
+    Voice {
+        message: derive_law_words,
+        label: "`${name}` declares no `derive`",
+        help: "add `static fn derive(t: Type) -> List<Directive>` to the trait",
+    }
+}
+
+/// The annotation `name`, whose fn answers `shown` — written as the refusal shows it — which is no
+/// effect.
+export fn answers_no_effect(name: string, shown: string) -> Voice {
+    Voice {
+        message: "an annotation answers an effect",
+        label: "`${name}` answers ${shown}",
+        help: [effect_words(x) for x in effect_census].join("; "),
+    }
+}
+
+/// The effects' words, one sentence per arm.
+fn effect_words(e: Effect) -> string {
+    match e {
+        .Records -> "`void` records the annotation and says nothing",
+        .Validates -> "`List<Diagnostic>` validates the declaration",
+        .Declares -> "`List<Directive>` generates declarations beside the one stood under",
+        .Derives -> "`Derived` runs each named trait's `derive` over the declaration",
+        .Marks -> "`Marker` marks the declaration for a reader that claims the word",
+    }
+}
+
+/// What the annotation `@${name}` said refusing the declaration: its words, and its help or the
+/// annotation's own way out.
+export fn annotation_said(message: string, name: string, help: string?) -> Voice { Voice { message: message, label: "refused by `@${name}`", help: help ?? said_help } }
+
+/// The annotation `@${name}` naming the kind `kind`, which is no word, saying `message`.
+export fn kind_unworded(name: string, kind: string, message: string) -> Voice {
+    Voice {
+        message: "an annotation's kind is a word",
+        label: "`@${name}` named `${kind}`, saying: ${message}",
+        help: "spell the kind `[A-Za-z0-9_-]+`, like `E1`",
+    }
+}
+
+/// A loaded `@std/meta` whose shapes part from the ones this compiler was built against, where
+/// `moved` says the first that does.
+export fn meta_foreign(moved: string) -> Voice {
+    Voice {
+        message: "the compiler crosses `@std/meta`'s own shapes",
+        label: "the compiler was built against another `@std/meta` — ${moved}",
+        help: "build against the `@std/meta` this compiler ships",
+    }
+}
+
+/// An annotation that ran and stopped before it answered, `label` saying why.
+export fn could_not_run(label: string) -> Voice {
+    Voice {
+        message: "an annotation could not run",
+        label: label,
+        help: "an annotation runs at compile time from pure computation alone",
+    }
+}
+
+/// What a refusal says when the annotation gave no way out.
+const said_help: string = "change the declaration the annotation refuses, or the annotation's arguments"
+
+const derive_law_words: string = "an annotation derives through a trait that declares `derive`"
+export const receiver_law: string = "an annotation's first seat says what it takes"
+/// A list of a `Diagnostic` another module declares, as an annotation's answer is shown.
+export const foreign_diagnostics: string = "`List<Diagnostic>` from another module, not `List<@std.meta.Diagnostic>`"
+
+const seats_law: string = "an annotation's arguments fill its seats"
+
+/// `word`, written into a seat taking fields of `decl`, names none of `fields`.
+export fn no_such_field(word: string, decl: string, fields: List<string>) -> Voice {
+    guessed(
+        Voice {
+            message: seats_law,
+            label: "`${word}` is no field of `${decl}`",
+            help: "its fields are ${["`${f}`" for f in fields].join(", ")}",
+        },
+        word,
+        fields,
+    )
+}
+
+/// A seat of `@${name}` taking fields, written something other than a field's bare name.
+export fn field_not_bare(name: string) -> Voice {
+    Voice {
+        message: seats_law,
+        label: "a field seat of `${name}` takes a field's name, written bare",
+        help: "write the field's name as it is declared — `@${name}(id)`",
+    }
+}
+
+/// `@${name}`, whose seats name fields, on a declaration with none, `found` in a refusal's words.
+export fn takes_fields(name: string, found: string) -> Voice {
+    Voice {
+        message: receiver_law,
+        label: "`${name}` takes fields of a record, and this is ${found}",
+        help: "an annotation that names fields stands on a record or a component",
+    }
+}
+
+/// The fn `name`, a seat of which takes fields, whose first seat takes no `Type`.
+export fn fields_without_type(name: string) -> Voice {
+    Voice {
+        message: seats_law,
+        label: "a `Field` seat names fields of the declaration the annotation stands on, and `${name}`'s first seat takes no `Type`",
+        help: "make `${name}`'s first seat `t: Type`",
+    }
+}
+
+/// `@${ann}` generates `name`, which its file already declares.
+export fn generated_name_taken(ann: string, name: string) -> Voice {
+    Voice {
+        message: "`@${ann}` generates `${name}`, which this file already declares",
+        label: "asked here",
+        help: "rename the written declaration, or the generated one",
+    }
+}
+
+/// `${name}` declared in a file of specs, which its specs are named by.
+export fn file_name_taken(name: string) -> Voice {
+    Voice {
+        message: "`${name}` is what this file's specs are named by",
+        label: "declared here too",
+        help: "rename this, or the file",
+    }
+}
+
+/// `@${name}`, which generates declarations, standing in the file its annotation is written in.
+export fn stands_in_this_file(name: string) -> Voice {
+    Voice {
+        message: seats_law,
+        label: "`${name}` generates declarations and stands in this file",
+        help: "declare the annotation fn in another file — expanding it needs this file's names, which are still being made",
+    }
+}
+
+/// `@${ann}` asks to wrap `name`, and the source it writes declares no fn of that name.
+export fn wrap_source_unnamed(ann: string, name: string) -> Voice {
+    Voice {
+        message: "`@${ann}` asks to wrap `${name}`, and its `source` declares no fn of that name",
+        label: "asked here",
+        help: "a WRAP directive's `source` writes the wrapper under the annotated fn's own name",
+    }
+}
+
+/// `@${ann}` asks to wrap `name`, which has no written body.
+export fn wrap_unbodied(ann: string, name: string) -> Voice {
+    Voice {
+        message: "`@${ann}` asks to wrap `${name}`, which has no body to move",
+        label: "asked here",
+        help: "WRAP moves a written body behind its wrapper — an extern or a trait member has none",
+    }
+}
+
+/// `@${ann}`'s wrapper for `name` signed otherwise than `name` is written.
+export fn wrap_resigned(ann: string, name: string) -> Voice {
+    Voice {
+        message: "`@${ann}`'s wrapper for `${name}` does not redeclare its exact signature",
+        label: "asked here",
+        help: "match the `static`/`mut fn` word, the params (marks and defaults included) and the answer type, word for word",
+    }
+}
+
+/// `@${ann}`'s wrapper for `name`, a `static fn`, written as a method: signed as `name` is in all but that.
+export fn wrap_unstatic(ann: string, name: string) -> Voice {
+    Voice {
+        message: "`${name}` is a `static fn`, and `@${ann}` wraps it in a method: the one thing its wrapper doesn't redeclare is `static`",
+        label: "asked here",
+        help: "`@${ann}` makes a method of what it wraps; drop `static`, or write `${name}` as a free fn outside the impl",
+    }
+}

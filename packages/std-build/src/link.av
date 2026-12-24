@@ -1,0 +1,99 @@
+//! THE LINK: every group's object, beside what the program links, made one binary by the system linker. The binary is
+//! a question that reads each object, so a build whose objects didn't move links nothing.
+use @std.avrac.compiler.backend.{not_closed, program_closed}
+use @std.avrac.compiler.lower.{Lowered}
+use @std.engine.derivation.{EngineDerivation}
+use @std.engine.engine.{EngineDefinition, engine}
+use @std.engine.marks.{definitions, question}
+use @std.engine.drafts.{draft_of}
+use @std.engine.hash.{EngineHash}
+use @std.io.{write_bytes}
+use @std.process.{cmd, inherited, tool_at}
+
+/// Every question a build asks: every question the program declares, this package's among them, as the engine's
+/// `definitions` gathers them over the program it is read for.
+export fn build_definitions() -> List<EngineDefinition> { definitions() }
+
+impl Build {
+    /// What the build refuses before it makes anything: the program, as its front reads it, then what it links; absent
+    /// where both stand. Asked first, so a refusal is said rather than met halfway through the making.
+    fn refused() -> BuildRefusal? {
+        let program: BuildRefusal? = match lowered_program(self.entries[0]) {
+            .Ok(l) -> unclosed(l),
+            .Err(why) -> BuildRefusal.Program(why),
+        }
+        program ?? match link_plan(self.entries[0], self.target, self.profile) {
+            .Ok(_) -> null,
+            .Err(r) -> r,
+        }
+    }
+
+    /// Each group's object, placed as a file of its own by its hash: what a link or a run in memory takes. An object that
+    /// didn't move is the file it was; what the store could not hold, where it could not.
+    fn objects() -> Result<List<string>, BuildRefusal> {
+        .Ok(
+            [placed_at(self.object(BuildGroup(g))?, "group ${g}'s object")? for g in 0..self.group_total()],
+        )
+    }
+
+    /// The archives a run in memory searches for what its objects leave undefined, after the process that runs it: its
+    /// packages' C, then the runtime.
+    fn archives() -> List<string> {
+        let plan = entry_planned(self)
+        plan.c_archives.concat([plan.runtime])
+    }
+
+    /// The binary this build makes, written to `out`, its derivation beside it as `<out>.provenance`: the proof anyone
+    /// re-derives it by; what the linker refused, where it did.
+    fn binary(out: string) -> BuildRefusal? {
+        let program = match self.linked() { .Ok(h) -> h, .Err(r) -> { return r } }
+        let bytes? = ctx.engine.blob(program) else { return BuildRefusal.Unheld("linked program") }
+        let _ = write_bytes(out, bytes)
+        let _ = write_bytes("${out}.provenance", self.derivation().saved())
+        let _ = cmd(tool_at("chmod", "/bin/chmod"), ["755", out]).run()
+        null
+    }
+
+    /// Everything the binary rests on, each question with its answer and its reads.
+    fn derivation() -> EngineDerivation { ctx.engine.derivation(Build_linked_question(self)) }
+
+    /// The program linked, a blob of the engine's store: every group's object, placed, beside what the program links, by
+    /// the system linker. Kept by the objects it read, so a build whose objects didn't move links nothing. The
+    /// objects' files are let go once it is linked. What the linker refused, where it did.
+    @question
+    fn linked() -> Result<EngineHash, BuildRefusal> {
+        let objects = self.objects()?
+        let plan = entry_planned(self)
+        let out = draft_of("program")
+        let words = plan
+            .head
+            .concat(objects)
+            .concat(plan.words)
+            .concat([plan.runtime, "-lm", "-o", out])
+        let ran = match (cmd(tool_at(plan.linker, plan.linker), words) with { env: inherited() })
+            .outcome() {
+            .Ok(o) -> o,
+            .Err(e) -> { fail BuildRefusal.Link("the link didn't run: ${e.describe().message}") },
+        }
+        if !(ran.exit is .Clean) { fail BuildRefusal.Link("the link failed: ${ran.out.stderr}") }
+        let program? = ctx.engine.kept_draft(out) else { fail this_run_only(BuildRefusal.Unread("the linked program", out)) }
+        ctx.engine.placed_released()
+        .Ok(program)
+    }
+}
+
+/// Where the blob `h` stands as a file; why it stands in none, naming `what` it is.
+fn placed_at(h: EngineHash, what: string) -> Result<string, BuildRefusal> {
+    match ctx.engine.placed(h) {
+        .At(at) -> .Ok(at.of),
+        .Unheld -> .Err(this_run_only(BuildRefusal.Unheld(what))),
+        .Unwritten -> .Err(this_run_only(BuildRefusal.Unplaced(what))),
+        .Unleased(why) -> .Err(this_run_only(BuildRefusal.Unleased(what, why))),
+    }
+}
+
+/// What a build refuses of the program `l` whose steps call a name it declares nothing of; none where it is closed.
+fn unclosed(l: Lowered) -> BuildRefusal? {
+    let open? = program_closed(l) else { return null }
+    BuildRefusal.Program(not_closed(open))
+}

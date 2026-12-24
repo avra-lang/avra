@@ -1,0 +1,105 @@
+// The planner: a comprehension head over a relation's whole set walks the lookup a conjunct of its region asks, where
+// the value asked is the same on every turn; else it scans whole. What each walk answers is std-relation's planner
+// program's to hold equal to the scan's.
+use @std.test.{same}
+use tests.unwind_spec.{unit_tested}
+use tests.verbs_spec.{prelude_refused}
+
+/// A relation by hand: its whole set and its `tag` lookup, each a static wearing the planner's mark, and a static with no
+/// mark.
+const ITEMS: string = "type Item = { tag: string, n: int }\n\nimpl Item {\n    @plans_all\n    static fn all(db: int) -> List<Item> { [] }\n    @plans(\"tag\")\n    static fn by_tag(db: int, v: string) -> List<Item> { [] }\n    static fn some(db: int) -> List<Item> { [] }\n}\n\nfn pick() -> string { \"a\" }\n\nfn echoed(s: string) -> string { s }\n\n"
+
+/// A relation whose list field has a lookup, and a field of a named list that declares a `contains` of its own.
+const TAGGED: string = "type Tags = List<string>\n\nimpl Tags {\n    fn contains(s: string) -> bool { true }\n}\n\ntype Item = { tags: List<string>, marks: Tags, n: int }\n\nimpl Item {\n    @plans_all\n    static fn all(db: int) -> List<Item> { [] }\n    @plans(\"tags\")\n    static fn by_tag(db: int, v: string) -> List<Item> { [] }\n    @plans(\"marks\")\n    static fn by_tag_of_marks(db: int, v: string) -> List<Item> { [] }\n}\n\n"
+
+/// A relation whose one field is a truth, with its lookup.
+const FLAGGED: string = "type Flag = { on: bool }\n\nimpl Flag {\n    @plans_all\n    static fn all(db: int) -> List<Flag> { [] }\n    @plans(\"on\")\n    static fn by_tag(db: int, v: bool) -> List<Flag> { [] }\n}\n\n"
+
+/// What each walk of `f`, whose body answers `walk`, reads: `scan` for the whole set, `lookup` for the lookup, `other`
+/// for a static with no mark, in order.
+fn walks(walk: string, items: string = ITEMS) -> string {
+    let calls = unit_tested(
+        "${items}fn f(db: int, want: string, maybe: string?) -> int { ${walk}.length }\n\nlet r = f(1, \"a\", null)\n",
+        "f",
+    )
+    [if c.contains("by_tag") { "lookup" } else if c.contains("some") { "other" } else { "scan" } for c in calls.split(", ") if c.contains("Item") || c.contains("Flag")]
+        .join(" ")
+}
+
+spec "the planner — a head over a whole set" {
+    then "walks the lookup where its region compares the row's field to a local" {
+        same(walks("[i.n for i in Item.all(db) if i.tag == want]"), "lookup")
+    }
+    then "walks it where the value stands on the left" { same(walks("[i.n for i in Item.all(db) if want == i.tag]"), "lookup") }
+    then "walks it where a later conjunct asks, the first asking no lookup" {
+        same(walks("[i.n for i in Item.all(db) if i.n > 1 && i.tag == \"a\"]"), "lookup")
+    }
+    then "scans whole where the value is read through a call" {
+        same(walks("[i.n for i in Item.all(db) if i.tag == pick()]"), "scan")
+    }
+    then "scans whole where the value holds a call inside it" {
+        same(walks("[i.n for i in Item.all(db) if i.tag == \"\${pick()}\"]"), "scan")
+    }
+    then "scans whole where the value is a call of a steady argument" {
+        same(walks("[i.n for i in Item.all(db) if i.tag == echoed(want)]"), "scan")
+    }
+    then "scans whole where the value reads a binder of its own head" {
+        same(walks("[i.n for at, i in Item.all(db) if i.tag == \"\${at}\"]"), "scan")
+    }
+    then "scans whole where the value may be absent" { same(walks("[i.n for i in Item.all(db) if i.tag == maybe]"), "scan") }
+    then "scans whole where its head binds places, which would be those of the lookup" {
+        same(walks("[at for at, i in Item.all(db) if i.tag == want]"), "scan")
+    }
+    then "scans whole where a conjunct before the key may trap" {
+        same(walks("[i.n for i in Item.all(db) if 6 / i.n > 1 && i.tag == want]"), "scan")
+    }
+    then "scans whole where an `if` part before the key may trap" {
+        same(walks("[i.n for i in Item.all(db) if 6 / i.n > 1 if i.tag == want]"), "scan")
+    }
+    then "scans whole where a conjunct before the key runs a fn" {
+        same(walks("[i.n for i in Item.all(db) if echoed(i.tag) == \"a\" && i.tag == want]"), "scan")
+    }
+    then "walks the lookup where a fn runs after the key" {
+        same(walks("[i.n for i in Item.all(db) if i.tag == want && echoed(i.tag) == \"a\"]"), "lookup")
+    }
+    then "walks it where what stands before the key joins, turns and compares fields" {
+        same(walks("[i.n for i in Item.all(db) if !(i.n == 1) && (i.n > 2 || i.tag == \"b\") && i.tag == want]"), "lookup")
+    }
+    then "scans whole where the test of the key is turned" {
+        same(walks("[i.n for i in Item.all(db) if !(i.tag == want)]"), "scan")
+    }
+    then "walks the lookup past a turned test of another field's value" {
+        same(walks("[i.n for i in Item.all(db) if !(i.tag == \"b\") && i.tag == want]"), "lookup")
+    }
+    then "scans whole where the field is turned before it is compared" {
+        same(walks("[i.on for i in Flag.all(db) if !i.on == true]", FLAGGED), "scan")
+    }
+    then "scans whole where the value is read by an index" {
+        same(walks("[i.n for i in Item.all(db) if i.tag == [want][0]]"), "scan")
+    }
+    then "scans whole where the value holds a division" {
+        same(walks("[i.n for i in Item.all(db) if i.tag == \"\${1 / db}\"]"), "scan")
+    }
+    then "scans whole where the value is read of a binding that may be written" {
+        same(walks("{\n    mut w = want\n    if db > 1 { w = \"b\" }\n    [i.n for i in Item.all(db) if i.tag == w]\n}"), "scan")
+    }
+    then "narrows a join's inner head per outer row, the outer one scanning" {
+        same(walks("[i.n + j.n for i in Item.all(db) for j in Item.all(db) if j.tag == i.tag]"), "scan lookup")
+    }
+    then "walks a lookup whose mark names its field bare" {
+        same(walks("[i.n for i in Item.all(db) if i.tag == want]", ITEMS.replace("@plans(\"tag\")", "@plans(tag)")), "lookup")
+    }
+    then "refuses a lookup whose mark spells its field as an expression, naming the lookup" {
+        prelude_refused(
+            "${ITEMS.replace("@plans(\"tag\")", "@plans(1 + 1)")}let r = [i.n for i in Item.all(1) if i.tag == \"a\"].length\n",
+        )
+            .contains("`@plans(1 + 1)` on `by_tag` names its field as an expression")
+    }
+    then "walks a static with no mark as written" { same(walks("[i.n for i in Item.some(db) if i.tag == want]"), "other") }
+    then "walks the lookup of a list field its region asks `contains` of" {
+        same(walks("[i.n for i in Item.all(db) if i.tags.contains(want)]", TAGGED), "lookup")
+    }
+    then "scans whole where `contains` is a named list's own member, never the list's" {
+        same(walks("[i.n for i in Item.all(db) if i.marks.contains(want)]", TAGGED), "scan")
+    }
+}

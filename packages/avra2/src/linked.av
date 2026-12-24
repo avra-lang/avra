@@ -1,0 +1,50 @@
+//! A program of specs, run: linked in memory in a process of its own, what it tells read back. The process is made
+//! before there is a program, while this one is small: each case is a copy of it.
+use @avra.cli.commands.{SpecProgram}
+use @std.test.{Child, End, Ended, Outcome}
+
+extern fn avra2_waits() -> bool
+extern fn avra2_linked(tells: int, root: string) -> int
+extern fn avra2_handed(program: string)
+extern fn avra_now_ns() -> int
+
+/// A process that waits to be handed a program of specs, and runs it.
+export type Linker = { child: Child }
+
+/// What a run of a program of specs came to: each case's outcome, or why the program never said.
+export enum Told {
+    Outcomes(all: List<Outcome>, micros: int)
+    Nothing(why: string)
+}
+
+impl Linker {
+    /// A process that waits, to run the specs of the package at `root` standing there; absent where none can be made.
+    static fn waiting(root: string) -> Linker? {
+        if !avra2_waits() { return null }
+        let linked = () -> {
+            let _ = avra2_linked(Child.told_to(), root)
+        }
+        Linker { child: Child.forked(linked) }
+    }
+
+    /// What the cases at `paths` of `program` came to, every one where none is named.
+    fn told(program: SpecProgram, paths: List<List<string>>) -> Told {
+        let pieces = program.pieces.join("\n")
+        let words = [Outcome.path_word(p) for p in paths].join("\n")
+        let began = avra_now_ns()
+        avra2_handed("${program.world}\t${pieces}\t${words}")
+        told_by(self.child.ended(), began)
+    }
+
+    /// Lets it go, where it was handed nothing.
+    fn over() { avra2_handed("") }
+}
+
+/// What a run handed its program at `began` came to.
+fn told_by(ended: Ended, began: int) -> Told {
+    match ended.end {
+        .Done or .Ended(_) -> if ended.said.trim().is_empty() || !ended.told.is_empty() { Told.Outcomes(Outcome.read(ended.told), (avra_now_ns() - began) / 1000) } else { Told.Nothing(ended.said.trim()) },
+        .Stopped(signal) -> Told.Nothing("signal ${signal} ended it\n${ended.said.trim()}"),
+        .Leaked or .Slow -> Told.Nothing(ended.said.trim()),
+    }
+}

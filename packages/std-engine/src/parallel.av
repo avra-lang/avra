@@ -1,0 +1,126 @@
+//! QUESTIONS ACROSS CORES. A process runs on one thread, so questions worked out at once are worked out in processes:
+//! forked cores, each taking the next question no other has taken, each writing into the shared store through a
+//! segment of its own. The asking process then reads every answer back by its trace, so what a core worked out is
+//! never worked out twice, and an answer is the same whichever core made it. How many cores run is the machine's one
+//! budget's to say (`@std/process`'s `jobs_taken`), so cores inside a child inside a core never run past it.
+//!
+//! A CORE LIVES THROUGH ITS ROUND. What one reads back and learns dies with it, and one forked after it does all of it
+//! again, so a core ends early for one reason alone: it holds more than its room of memory. New ones then go on with what
+//! is left. It ends, and never lets go of values to go on: those it was forked with stand in pages it shares, and letting
+//! go of one writes to its page, so each core would come to hold all of them again.
+use @std.engine.store.{EngineStore}
+use @std.io.{this_process}
+use @std.process.at_once.{jobs_given, jobs_taken}
+use @std.process.spent.{memory_live}
+
+impl Engine {
+    /// The answers to `questions`, each of the query `of` defines, worked out ahead across up to `cores` processes, then read in order.
+    fn all_asked(of: EngineDefinition, questions: List<EngineAsk>, cores: int) -> List<Bytes> {
+        self.worked_ahead(of, questions, cores)
+        [self.asked(q) for q in questions]
+    }
+
+    /// `questions`, each of the query `of` defines, worked out ahead, in the order given, across up to `cores` processes — as many as the machine's
+    /// budget lends — so asking any of them after finds it worked out. Only what does not stand is handed out, each
+    /// once, and nothing forks for fewer than two: a warm build forks nothing. One that stands is held from here on, so
+    /// it is looked at once. Largest first is the caller's order to give. EACH IS ONE THE ASKER READS: it is read back
+    /// here, so the asking process holds it and its frontier keeps it. An answer worked out ahead that nothing read would be
+    /// let go by the next compaction, and worked out again after it. A core holding `room` octets more than it began with
+    /// takes no more.
+    fn worked_ahead(of: EngineDefinition, questions: List<EngineAsk>, cores: int, room: int = CORE_ROOM) {
+        self.defined(of)
+        let open = questions.distinct_by(it.key.spelled()).filter((q) -> !self.stands(q))
+        let lent = jobs_taken([cores, open.length].min()! - 1)
+        if lent > 0 {
+            mut left = open
+            while !left.is_empty() {
+                let taken = self.worked_across(left, lent + 1, room)
+                for q in left.take(taken) { let _ = self.answer_of(q) }
+                left = left.drop(taken)
+            }
+        }
+        jobs_given(lent)
+    }
+
+    /// The first of `questions` worked out by `cores` forked processes, into the store, until each holds `room` octets more
+    /// than it began with: how many. All of them where nothing could be forked or no core lived to take one, left to who
+    /// asks each.
+    fn worked_across(questions: List<EngineAsk>, cores: int, room: int) -> int {
+        let wave = self.waves.get()
+        self.waves.set(wave + 1)
+        self.traces_told()
+        let process = this_process()
+        let group = avra_cores_group(cores)
+        if group < 0 { return questions.length }
+        let core = avra_cores_fork(group, -1)
+        if core < 0 { return questions.length }
+        if core < cores {
+            self.work_forked()
+            self.step(CORE_SEGMENT, () -> self.store.forked())
+            let began = memory_live()
+            mut turn = avra_cores_claimed(group)
+            while turn < questions.length {
+                let _ = self.answer_of(questions[turn])
+                turn = if memory_live() - began > room { questions.length } else { avra_cores_claimed(group) }
+            }
+            self.traces_told()
+            self.work_left(core_work(process, wave, core))
+            let _ = avra_cores_leave(group, core, 0, 0)
+        }
+        self
+            .waited(
+                EngineWaited.Cores,
+                () -> self
+                    .step(
+                        CORES_WAITED,
+                        () -> {
+                            for c in 0..cores {
+                                while avra_cores_heard(group, c) != 0 {
+                                    let _ = avra_fiber_park_fd(
+                                        avra_cores_end_fd(group, c),
+                                        0,
+                                        CORE_WAIT_MS,
+                                    )
+                                }
+                            }
+                        },
+                    ),
+            )
+        self.step(CORES_READ_BACK, () -> self.store.refreshed())
+        self
+            .step(
+                CORES_JOINED,
+                () -> { for c in 0..cores { let _ = self.work_joined(core_work(process, wave, c)) } },
+            )
+        let claimed = avra_cores_claimed(group)
+        if claimed == 0 { questions.length } else { [claimed, questions.length].min()! }
+    }
+}
+
+/// Each of `questions` asked, one after another.
+export fn asked_each(e: Engine, questions: List<EngineAsk>) { for q in questions { let _ = e.answer_of(q) } }
+
+/// The step the asking process waits in while its cores work ahead: their questions are told by family in the work they leave.
+const CORES_WAITED: string = "the cores working ahead, waited for"
+
+/// The step a forked core opens its own segment of the store in.
+const CORE_SEGMENT: string = "a core's store segment opened"
+
+/// The steps the asking process reads back what its cores wrote, then folds in what they did.
+const CORES_READ_BACK: string = "the cores' answers read back"
+
+const CORES_JOINED: string = "the cores' work folded in"
+
+/// The octets a core may come to hold beyond what it began with: with a core on each of eight processors, 1 GB.
+const CORE_ROOM: int = 134217728
+
+/// How long the asking process sleeps between looks at a core still working.
+const CORE_WAIT_MS: int = 50
+
+extern fn avra_cores_group(count: int) -> int
+extern fn avra_cores_fork(group: int, serving: int) -> int
+extern fn avra_cores_claimed(group: int) -> int
+extern fn avra_cores_leave(group: int, core: int, accepted: int, err: int) -> int
+extern fn avra_cores_end_fd(group: int, core: int) -> int
+extern fn avra_cores_heard(group: int, core: int) -> int
+extern fn avra_fiber_park_fd(fd: int, events: int, timeout_ms: int) -> int

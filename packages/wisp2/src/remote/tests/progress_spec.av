@@ -1,0 +1,103 @@
+// One progress line and one ticker serve remote test and land: elapsed time, work done of the total, and names.
+use @std.time.{ms, now_ms, sleep}
+use remote.progress.{PROGRESS_MS, progress_line, red_line, watch_progress}
+use runs.verdict.{SpecCase, SpecRun, SpecVerdict}
+
+/// A task that only a cancel ends before its long sleep.
+fn parking() -> int {
+    sleep(ms(5000))
+    1
+}
+
+spec "a job still running says where it stands" {
+    then "names the elapsed time, work done of the total, and the names still at it" {
+        let line = progress_line(3, 12, "file(s)", "runners", ["p1", "p02"], 30000)
+        line.contains("30.0s") && line.contains("3/12 file(s)") && line.contains("runners: p1, p02")
+    }
+    then "names packages still running through the same line" {
+        let line = progress_line(2, 5, "package(s)", "still running", ["std-avra", "wisp2"], 90000)
+        line.contains("1m30s") &&
+            line.contains("2/5 package(s)") &&
+            line.contains("still running: std-avra, wisp2")
+    }
+    then "says none yet where no name is at it yet" {
+        let line = progress_line(0, 4, "file(s)", "runners", [], 30000)
+        line.contains("0/4 file(s)") && line.contains("runners: none yet")
+    }
+}
+
+/// A run of `a.av` that came to `verdict` with `failures`.
+fn ran(verdict: SpecVerdict, failures: List<string>) -> SpecRun { SpecRun { file: "a.av", verdict: verdict, failures: failures.map((f) -> SpecCase(f)), log: "" } }
+
+spec "a file that is not green, said before the trunk's is looked at" {
+    then "names its package, its count and its first case, and how many more" {
+        [
+            red_line("p", ran(.Ran(1, 3), ["FAIL s > one"])),
+            red_line("p", ran(.Ran(2, 3), ["FAIL s > one", "FAIL s > two"])),
+            red_line("p", ran(.Broke("no count"), [])),
+        ] == [
+            "✗ p a.av  1 failed, 3 passed; FAIL s > one; the trunk's own is looked at next",
+            "✗ p a.av  2 failed, 3 passed; FAIL s > one, and 1 more; the trunk's own is looked at next",
+            "✗ p a.av  did not run: no count; the trunk's own is looked at next",
+        ]
+    }
+}
+
+spec "the watch ticks every 30 s and ends its job" {
+    then "ticks once at a past 30 s and stops where the tick says stop" {
+        let stopped: Cell<bool> = Cell.new(false)
+        let seen: Cell<int> = Cell.new(0)
+        let elapsed_seen: Cell<int> = Cell.new(0)
+        watch_progress(
+            now_ms() - PROGRESS_MS,
+            stopped,
+            0,
+            (elapsed) -> {
+                seen.set(seen.get() + 1)
+                elapsed_seen.set(elapsed)
+                false
+            },
+            [],
+        )
+        seen.get() == 1 && elapsed_seen.get() >= PROGRESS_MS
+    }
+    then "does nothing where stopped already stands" {
+        let stopped: Cell<bool> = Cell.new(true)
+        let seen: Cell<int> = Cell.new(0)
+        watch_progress(
+            now_ms() - PROGRESS_MS,
+            stopped,
+            0,
+            (elapsed) -> {
+                seen.set(seen.get() + 1)
+                true
+            },
+            [],
+        )
+        seen.get() == 0
+    }
+    then "calls a positive deadline once and ends there" {
+        let stopped: Cell<bool> = Cell.new(false)
+        let seen: Cell<int> = Cell.new(0)
+        let began = now_ms()
+        watch_progress(
+            began,
+            stopped,
+            1,
+            (elapsed) -> {
+                seen.set(seen.get() + 1)
+                true
+            },
+            [],
+        )
+        seen.get() == 1
+    }
+    then "cancels the tasks it was given at its deadline" {
+        let stopped: Cell<bool> = Cell.new(false)
+        let began = now_ms()
+        let job = spawn parking()
+        let _ = watch_progress(began, stopped, 1, (elapsed) -> true, [job])
+        let ended = job.await catch _c -> 0
+        ended == 0 && job.done
+    }
+}

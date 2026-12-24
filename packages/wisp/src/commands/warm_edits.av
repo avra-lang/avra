@@ -1,0 +1,330 @@
+//! `wisp warm_edits --compiler <avra3> --tree <checkout> [--bound <ms>] [--only <kind>]` — HOW LONG AN EDIT TAKES: the compiler's own
+//! package built again after one edit of each kind, over a store already warm, a row a kind. Each edit is new text, so
+//! no answer kept from an earlier run stands for it, and is undone before the next. The checkout must hold no
+//! uncommitted change to a file an edit touches. A declaration edit finds its declaration by name through the
+//! compiler's `code def`, never by literal text in a whole file, so a row holds wherever the file's lines moved.
+//! Exit 0 where every kind built within the bound, 1 where one did not, 2 usage.
+use @std.cli.{CliResult, Runnable, command, option}
+use @std.io.{is_file, make_dirs, read_text, removed_tree, write_text}
+use @std.json.{parse}
+use @std.path.{joined_path}
+use @std.process.{
+    Command,
+    Env,
+    EnvPair,
+    ProcessError,
+    Stdin,
+    Streams,
+    children_spent,
+    cmd,
+    tool,
+    tool_at,
+}
+use @std.text.{parse_int}
+use @std.time.{now_ms}
+use commands.edit.{edited_text}
+
+/// A wall time, in milliseconds.
+alias WallMs = int
+
+/// What an edit does to its file's text.
+enum WarmChange {
+    /// `text` stands before the file's first line.
+    Above(text: string)
+    /// `text` stands after the file's last line.
+    Below(text: string)
+    /// The one `old` inside the declaration `declaration` becomes `new`, found through the compiler's code tool.
+    Inside(declaration: string, old: string, new: string)
+    /// `added` stands after the declaration `declaration`, found through the compiler's code tool.
+    After(declaration: string, added: string)
+    /// A field `added` stands at the end of the declaration `declaration`, found through the compiler's code tool.
+    Field(declaration: string, added: string)
+    /// A blank line is added inside the declaration `declaration`, found through the compiler's code tool.
+    Spaced(declaration: string)
+}
+
+impl WarmChange {
+    /// `text` so changed at its edge, each `@` of what is written the run's own number: none where `text`
+    /// does not stand at an edge.
+    fn made(text: string, run: int) -> string? {
+        match self {
+            .Above(t) -> t.replace("@", "${run}") + text,
+            .Below(t) -> text + t.replace("@", "${run}"),
+            .Inside(_, _, _) -> null,
+            .After(_, _) -> null,
+            .Field(_, _) -> null,
+            .Spaced(_) -> null,
+        }
+    }
+}
+
+/// One kind of edit: what it is called, the file it is made to, and the change.
+type WarmKind = { name: string, file: string, change: WarmChange }
+
+/// Every kind of edit held to the bound, a leaf's before a library's.
+fn warm_kinds() -> List<WarmKind> {
+    table<WarmKind> {
+        name                         | file                              | change
+        "a comment, a leaf's end"    | "packages/avra3/src/main.av"      | .Below("// @\n")
+        "a format, a leaf"           | "packages/avra3/src/times.av"     | .Spaced("BuildTimes")
+        "a text, a leaf's body"      | "packages/avra3/src/image.av"     | .Inside("units_listed", "units.take(units.length - 1)", "units.take(units.length)")
+        "a new fn, a leaf"           | "packages/avra3/src/image.av"     | .After("units_listed", "\nfn warm_@() -> int { @ }\n")
+        "a signature, a leaf"        | "packages/avra3/src/image.av"     | .Inside(
+        "units_listed",
+        "units: List<LinkUnit>) -> string",
+        "units: List<LinkUnit>, _w@: int = 0) -> string",
+    )
+        "a comment, above a library" | "packages/std-text/src/text.av"   | .Above("// @\n")
+        "a body, a library"          | "packages/std-path/src/path.av"   | .Inside("joined_path", "|| is_absolute(name) {", "|| is_absolute(name) || name == \"@\" {")
+        "a new fn, a library"        | "packages/std-path/src/path.av"   | .After("joined_path", "\nfn warm_@() -> int { @ }\n")
+        "a signature, a library"     | "packages/std-path/src/path.av"   | .Inside(
+        "joined_path",
+        "(dir: string, name: string) -> string",
+        "(dir: string, name: string, _w@: int = 0) -> string",
+    )
+        "a field, the IR's program"  | "packages/std-avra/src/lowers.av" | .Field("AvraBuilt", "w@: int = 0")
+    }
+}
+
+/// The compiler measured, and the checkout it builds.
+type WarmBench = { compiler: string, tree: string }
+
+/// A declaration the compiler's code tool found: its body and its lines in the file, one-based.
+type WarmDecl = { line: int, end_line: int, body: string }
+
+/// The program the run rows build and execute, until `avra3 run` stands at the tip.
+const WARM_PROGRAM: string = "benchmarks/warm/generated"
+
+impl WarmBench {
+    /// The environment a build of this checkout over `store` runs in.
+    fn env(store: string? = null) -> Env {
+        let pair = EnvPair { name: "AVRA_STD", value: joined_path(self.tree, "packages") }
+        match store {
+            path? -> Env.Inherit([pair, EnvPair { name: "AVRA_MACHINE_STORE_DIR", value: path }])
+            null -> Env.Inherit([pair])
+        }
+    }
+
+    /// The declaration `declaration` of `file`, through the compiler's code tool: its body and the lines it stands on.
+    fn declared(file: string, declaration: string) -> Result<WarmDecl, string> {
+        let t = tool(self.compiler) catch { fail "no compiler at `${self.compiler}`" }
+        let at = joined_path(self.tree, file)
+        let said = match (cmd(t, ["code", "def", declaration, at]) with { env: self.env() }).run() {
+            .Ok(o) -> o.stdout,
+            .Err(e) -> { fail "the code tool did not answer for declaration `${declaration}` in `${file}`: ${e.describe().message}" },
+        }
+        let doc = parse(said) catch { fail "the code tool did not answer JSON for declaration `${declaration}` in `${file}`" }
+        let def = doc.member("defs").item(0)
+        let line? = def.member("line").int() else { fail "no declaration `${declaration}` in `${file}`" }
+        let end_line? = def.member("end_line").int() else { fail "no span for declaration `${declaration}` in `${file}`" }
+        let body? = def.member("body").text() else { fail "no body for declaration `${declaration}` in `${file}`" }
+        .Ok(WarmDecl { line: line, end_line: end_line, body: body })
+    }
+
+    /// The file `text` with the declaration `decl`'s body become `body`, keeping its lines around it.
+    fn span_replaced(text: string, decl: WarmDecl, body: string) -> string {
+        let lines = text.split("\n")
+        let before = lines.take(decl.line - 1)
+        let after = lines.drop(decl.end_line)
+        let head = if before.is_empty() { "" } else { before.join("\n") + "\n" }
+        let tail = if after.is_empty() { "" } else { "\n" + after.join("\n") }
+        head + body + tail
+    }
+
+    /// The file `file` with `added` after the declaration `declaration`, found by name.
+    fn after_made(file: string, text: string, declaration: string, added: string, run: int) -> Result<
+        string,
+        string,
+    > {
+        let decl = self.declared(file, declaration)?
+        let lines = text.split("\n")
+        let before = lines.take(decl.end_line)
+        let after = lines.drop(decl.end_line)
+        let head = before.join("\n")
+        let tail = if after.is_empty() { "" } else { "\n" + after.join("\n") }
+        .Ok(head + added.replace("@", "${run}") + tail)
+    }
+
+    /// The file `file` with the field `added` at the end of the declaration `declaration`, found by name.
+    fn field_made(file: string, text: string, declaration: string, added: string, run: int) -> Result<
+        string,
+        string,
+    > {
+        let decl = self.declared(file, declaration)?
+        let closed = decl.body.substring(0, decl.body.length - 1) +
+            "    ${added.replace("@", "${run}")},\n}"
+        .Ok(self.span_replaced(text, decl, closed))
+    }
+
+    /// The file `file` with a blank line added inside the declaration `declaration`, found by name.
+    fn spaced_made(file: string, text: string, declaration: string) -> Result<string, string> {
+        let decl = self.declared(file, declaration)?
+        .Ok(self.span_replaced(text, decl, decl.body.substring(0, decl.body.length - 1) + "\n}"))
+    }
+
+    /// The file `file` with the one `old` inside the declaration `declaration` become `new`, found by name.
+    fn inside_made(
+        file: string,
+        text: string,
+        declaration: string,
+        old: string,
+        new: string,
+        run: int,
+    ) -> Result<string, string> {
+        let decl = self.declared(file, declaration)?
+        let made? = edited_text(decl.body, old, new.replace("@", "${run}"), true) else {
+            fail "declaration `${declaration}` in `${file}` does not hold the one text it swaps"
+        }
+        .Ok(self.span_replaced(text, decl, made))
+    }
+
+    /// `e`'s edited text, each declaration-scoped change found through the compiler's code tool.
+    fn edited(e: WarmKind, text: string, run: int) -> Result<string, string> {
+        match e.change {
+            .After(declaration, added) -> self.after_made(e.file, text, declaration, added, run),
+            .Field(declaration, added) -> self.field_made(e.file, text, declaration, added, run),
+            .Spaced(declaration) -> self.spaced_made(e.file, text, declaration),
+            .Inside(declaration, old, new) -> self.inside_made(e.file, text, declaration, old, new, run),
+            .Above(added) -> {
+                let made? = WarmChange.Above(added).made(text, run) else { fail "`${e.file}` cannot take text above its first line" }
+                .Ok(made)
+            },
+            .Below(added) -> {
+                let made? = WarmChange.Below(added).made(text, run) else { fail "`${e.file}` cannot take text below its last line" }
+                .Ok(made)
+            },
+        }
+    }
+
+    /// `package` built and the program it names executed over `store`, from build to exit.
+    fn built_and_ran(package: string, store: string) -> Result<WallMs, string> {
+        let began = now_ms()
+        let t = tool(self.compiler) catch { fail "no compiler at `${self.compiler}`" }
+        let built = match (cmd(t, [joined_path(self.tree, package)]) with { env: self.env(store) })
+            .run() {
+            .Ok(o) -> o,
+            .Err(e) -> { fail "the program did not build: ${e.describe().message}" },
+        }
+        let path = built.stdout.trim()
+        let _ = match (cmd(tool_at("warm-program", path), []) with { env: self.env(store) }).run() {
+            .Ok(_) -> true,
+            .Err(e) -> { fail "the program did not run: ${e.describe().message}" },
+        }
+        .Ok(now_ms() - began)
+    }
+
+    /// The build + execute rows of the small program: cold, nothing changed, and a body edit.
+    fn runs(run: int, bound: WallMs) -> bool {
+        if !is_file(joined_path(self.tree, "${WARM_PROGRAM}/avra.toml")) {
+            println("SKIP build+exec rows: this tree has no ${WARM_PROGRAM}/avra.toml")
+            return true
+        }
+        let store = joined_path(self.tree, "build/warm-run-store")
+        let _ = removed_tree(store) catch ""
+        let _ = make_dirs(store) catch ""
+        let cold = self.built_and_ran(WARM_PROGRAM, store)
+        println(warm_row("build+exec (run pending), cold", cold, bound))
+        let still = self.built_and_ran(WARM_PROGRAM, store)
+        println(warm_row("build+exec (run pending), nothing changed", still, bound))
+        let file = "${WARM_PROGRAM}/src/gen.av"
+        let at = joined_path(self.tree, file)
+        let text = read_text(at) catch { return false }
+        let change = WarmKind {
+            name: "a body edit",
+            file: file,
+            change: .Inside("mark", "\"!\"", "\"!@\""),
+        }
+        let edited = match self.edited(change, text, run) {
+            .Ok(t) -> t,
+            .Err(why) -> {
+                println(warm_row("build+exec (run pending), a body edit", .Err(why), bound))
+                return false
+            },
+        }
+        let _ = write_text(at, edited) catch { return false }
+        let one = self.built_and_ran(WARM_PROGRAM, store)
+        let _ = write_text(at, text) catch { return false }
+        let _ = removed_tree(store) catch ""
+        println(warm_row("build+exec (run pending), a body edit", one, bound))
+        held(cold, bound) && held(still, bound) && held(one, bound)
+    }
+
+    /// The compiler's own package built: how long it took, or why it did not build.
+    fn built() -> Result<WallMs, string> {
+        let began = now_ms()
+        let t = tool(self.compiler) catch { fail "no compiler at `${self.compiler}`" }
+        let run = cmd(t, [joined_path(self.tree, "packages/avra3")]) with { env: self.env() }
+        match run.run() { .Ok(_) -> .Ok(now_ms() - began), .Err(e) -> .Err(e.describe().message) }
+    }
+
+    /// `e` made, built, and undone with the build that takes it back.
+    fn timed(e: WarmKind, run: int) -> Result<WallMs, string> {
+        let at = joined_path(self.tree, e.file)
+        let text = read_text(at) catch { fail "no text at `${at}`" }
+        let edited = self.edited(e, text, run)?
+        let _ = write_text(at, edited) catch { fail "`${at}` could not be written" }
+        let took = self.built()
+        let _ = write_text(at, text) catch { fail "`${at}` could not be put back" }
+        let _ = self.built()?
+        took
+    }
+}
+
+/// One row as it is said.
+fn warm_row(name: string, took: Result<WallMs, string>, bound: WallMs) -> string {
+    match took {
+        .Ok(n) -> "${if n <= bound { "ok  " } else { "SLOW" }} ${n} ms  ${name}",
+        .Err(why) -> "FAIL ${name}: ${why}",
+    }
+}
+
+type WarmCmd = {}
+
+impl Runnable for WarmCmd {
+    fn run(args: CliResult) -> int {
+        let bench = WarmBench { compiler: args.option("compiler"), tree: args.option("tree") }
+        if bench.compiler == "" || bench.tree == "" {
+            eprintln(
+                "usage: wisp warm_edits --compiler <avra3> --tree <checkout> [--bound <ms>] [--only <kind>]",
+            )
+            return 2
+        }
+        let bound = parse_int(args.option("bound")) ?? WARM_BOUND
+        // the first build warms the store; only the ones after it are measured
+        match bench.built() {
+            .Ok(_) -> {},
+            .Err(why) -> {
+                eprintln("warm: the tree does not build as it stands: ${why}")
+                return 1
+            },
+        }
+        let run = now_ms()
+        let still = bench.built()
+        println(warm_row("nothing changed", still, bound))
+        mut all_held = held(still, bound)
+        let only = args.option("only")
+        for i, e in warm_kinds().filter((k) -> only == "" || k.name.contains(only)) {
+            let took = bench.timed(e, run + i)
+            println(warm_row(e.name, took, bound))
+            if !held(took, bound) { all_held = false }
+        }
+        if !bench.runs(run, bound) { all_held = false }
+        println("warm: the largest build peaked at ${children_spent().peak_kb / 1024} MB")
+        if all_held { 0 } else { 1 }
+    }
+}
+
+/// Whether a build ended within `bound`.
+fn held(took: Result<WallMs, string>, bound: WallMs) -> bool { match took { .Ok(n) -> n <= bound, .Err(_) -> false } }
+
+/// What every kind of edit is held to.
+const WARM_BOUND: WallMs = 100
+
+export command warm_edits {
+    description: "How long the compiler takes to build itself again after one edit of each kind"
+    option compiler { description: "the avra3 measured" }
+    option tree { description: "the checkout it builds, holding no uncommitted change" }
+    option bound { description: "the most milliseconds an edit may take (default 100)" }
+    option only { description: "only the kinds whose name holds this" }
+    run: WarmCmd {}
+}

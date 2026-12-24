@@ -1,0 +1,619 @@
+//! A RULE RESOLVED: its shape with every literal and name made a token kind or a rule, and every place a choice is made
+//! given the set of tokens that can start each way on — so the parser decides by looking at one token, never by trying.
+use lexicon.{SyntaxTokenId}
+use set.{SyntaxSet, no_kinds, one_kind, set_of}
+use shape.{SyntaxShape, SyntaxTier}
+
+/// A rule, by its place in its language.
+export alias SyntaxRuleId = int
+
+/// A shape resolved. Each set is what can start the way it guards.
+export enum SyntaxStep {
+    Token(id: SyntaxTokenId)
+    /// A rule called, `call` numbering the place among every call the rules make: where its network returns to.
+    Rule(id: SyntaxRuleId, call: int)
+    /// Items in order; each one's `follows` is what can start the items after it, where a parse that went wrong in it can
+    /// go on from.
+    Seq(items: List<SyntaxStep>, follows: List<SyntaxSet>)
+    /// Where `ordered`, a later branch is taken only where no earlier one can start, and its first set says so.
+    /// Where branches start alike, `decision` numbers the choice among those decided by looking further — at the tokens
+    /// themselves, as far as the branches differ (`predict.av`); -1 where one token decides.
+    Choice(
+        branches: List<SyntaxStep>,
+        firsts: List<SyntaxSet>,
+        empty: bool,
+        ordered: bool,
+        decision: int,
+    )
+    Many(item: SyntaxStep, first: SyntaxSet)
+    Maybe(item: SyntaxStep, first: SyntaxSet)
+    /// Items with one of `between` between each two, and perhaps after the last where `ended`; `between` is also
+    /// where a recovery inside an item stops.
+    Sep(item: SyntaxStep, first: SyntaxSet, between: SyntaxSet, ended: bool)
+    /// An operator fold of `rule`: each kind's tier, -1 for a kind that is no operator; each tier's binding to the right.
+    /// Its joins: each an operator read as tokens side by side, and its tier.
+    Fold(
+        operand: SyntaxStep,
+        rule: SyntaxRuleId,
+        tiers: List<int>,
+        right: List<bool>,
+        joins: List<SyntaxJoin>,
+    )
+    /// An item read by a name: what it matches, its last entry filed under the name's place among its language's labels.
+    Label(id: int, item: SyntaxStep)
+}
+
+/// An operator read as several tokens standing side by side, nothing between: their kinds, and its tier.
+export type SyntaxJoin = { kinds: List<int>, tier: int }
+
+/// An ordered choice with the later branches a token alone reaches never taken left out, and each kept branch's
+/// predicted set.
+type SyntaxOrdered = { branches: List<SyntaxStep>, firsts: List<SyntaxSet> }
+
+/// The names a shape resolves against: each token kind's, by its kind, and the rules'.
+/// `groups` are names that stand for a choice of tokens — a run token's keywords (`name.keywords`).
+export type SyntaxNames = { kinds: List<string>, rules: List<string>, owner: SyntaxRuleId = 0, groups: Map<string, List<SyntaxTokenId>> = {}, labels: List<string> = [] }
+
+impl SyntaxNames {
+    /// `shape` resolved, its sets left empty for `firsts` to fill; the first name nothing declares, where one is.
+    fn resolved(shape: SyntaxShape) -> Result<SyntaxStep, string> {
+        let none = no_kinds(0)
+        match shape {
+            .Lit(text) -> self.literal(text),
+            .Ref(name) -> self.named(name),
+            .Seq(items) -> .Ok(SyntaxStep.Seq([self.resolved(s)? for s in items], [])),
+            .Choice(branches, ordered) -> .Ok(SyntaxStep.Choice([self.resolved(s)? for s in branches], [], false, ordered, -1)),
+            .Many(item) -> .Ok(SyntaxStep.Many(self.resolved(item)?, none)),
+            .Maybe(item) -> .Ok(SyntaxStep.Maybe(self.resolved(item)?, none)),
+            .Label(name, item) -> .Ok(SyntaxStep.Label(self.labels.index_of(name), self.resolved(item)?)),
+            .Without(item, _) -> self.resolved(item),
+            .Sep(item, between, ended) -> .Ok(SyntaxStep.Sep(self.resolved(item)?, none, self.separators(between)?, ended)),
+            .Fold(operand, tiers) -> .Ok(
+                SyntaxStep
+                    .Fold(
+                        self.resolved(operand)?,
+                        self.owner,
+                        self.tiered(tiers),
+                        tiers.map(it.right),
+                        self.joins(tiers)?,
+                    ),
+            ),
+        }
+    }
+
+    /// The tokens `between` names, a list's separators: one token, or a choice of them; refused where it names a rule.
+    fn separators(between: SyntaxShape) -> Result<SyntaxSet, string> {
+        let steps = (self.resolved(between)?).within()
+        if steps.any(it.rule_id() != null) { return .Err(rule_separator(between.key())) }
+        .Ok(set_of([k! for s in steps for k in [s.token_id()] if k != null], self.kinds.length))
+    }
+
+    /// The token or rule called `name`; a token where both are.
+    fn named(name: string) -> Result<SyntaxStep, string> {
+        match self.token_named(name) {
+            t? -> { .Ok(SyntaxStep.Token(t)) }
+            null -> { self.group_named(name) ?? self.rule_named(name) }
+        }
+    }
+
+    /// Each join of `tiers`, its characters' literals resolved; the first one the lexicon lacks, where one is.
+    fn joins(tiers: List<SyntaxTier>) -> Result<List<SyntaxJoin>, string> {
+        .Ok(
+            [SyntaxJoin { kinds: [self.literal_kind(c)? for c in j], tier: i } for i, t in tiers for j in t.joined()],
+        )
+    }
+
+    /// Each kind's place among `tiers`, -1 where it is no operator of theirs.
+    fn tiered(tiers: List<SyntaxTier>) -> List<int> {
+        [tiers.find_index(it.names().contains(self.kinds[k])) ?? -1 for k in 0..self.kinds.length]
+    }
+
+    /// The token the literal `text` is; refused where the lexicon has no such literal.
+    fn literal(text: string) -> Result<SyntaxStep, string> { .Ok(SyntaxStep.Token(self.literal_kind(text)?)) }
+
+    /// The kind of the literal `text`; refused where the lexicon has no such literal.
+    fn literal_kind(text: string) -> Result<SyntaxTokenId, string> {
+        match self.token_named("\"${text}\"") {
+            t? -> { .Ok(t) }
+            null -> { .Err(no_literal(text)) }
+        }
+    }
+
+    /// The choice of tokens the group `name` stands for; none where no group is so named.
+    fn group_named(name: string) -> Result<SyntaxStep, string>? {
+        let kinds? = self.groups.get(name) else { return null }
+        .Ok(SyntaxStep.Choice(kinds.map((k) -> SyntaxStep.Token(k)), [], false, false, -1))
+    }
+
+    fn rule_named(name: string) -> Result<SyntaxStep, string> {
+        let at = self.rules.index_of(name)
+        if at < 0 { return .Err(no_name(name)) }
+        .Ok(SyntaxStep.Rule(at, -1))
+    }
+
+    fn token_named(name: string) -> SyntaxTokenId? {
+        let at = self.kinds.index_of(name)
+        if at < 0 { null } else { at }
+    }
+}
+
+/// What can start each rule, and whether each can match nothing.
+export type SyntaxFirsts = {
+    firsts: List<SyntaxSet>,
+    empty: List<bool>,
+    width: int,
+    rules: List<SyntaxStep> = [],
+}
+
+/// What can start each of `rules`, read to a fixed point: a rule's set grows only, so the reading ends.
+export fn firsts(rules: List<SyntaxStep>, width: int) -> SyntaxFirsts {
+    mut known = SyntaxFirsts {
+        firsts: [no_kinds(width) for _r in rules],
+        empty: [false for _r in rules],
+        width: width,
+    }
+    while true {
+        let next = SyntaxFirsts {
+            firsts: rules.map(known.first),
+            empty: rules.map(known.can_be_empty),
+            width: width,
+        }
+        if next.firsts == known.firsts && next.empty == known.empty { return known }
+        known = next
+    }
+    known
+}
+
+impl SyntaxFirsts {
+    /// What can start `step`.
+    fn first(step: SyntaxStep) -> SyntaxSet {
+        match step {
+            .Token(id) -> one_kind(id, self.width),
+            .Rule(id, _call) -> self.firsts[id],
+            .Seq(items, _follows) -> self.seq_first(items),
+            .Choice(branches, _firsts, _empty, _ordered, _decision) -> branches.fold(no_kinds(self.width), (set, b) -> set.with(self.first(b))),
+            .Many(item, _first) or .Maybe(item, _first) -> self.first(item),
+            .Label(_id, item) -> self.first(item),
+            .Sep(item, _first, _anchor, _ended) -> self.first(item),
+            .Fold(operand, _rule, _tiers, _right, _joins) -> self.first(operand),
+        }
+    }
+
+    /// What can start a sequence: its first item's set, and the next's while the ones before can be empty.
+    fn seq_first(items: List<SyntaxStep>) -> SyntaxSet {
+        mut set = no_kinds(self.width)
+        for item in items {
+            set = set.with(self.first(item))
+            if !self.can_be_empty(item) { return set }
+        }
+        set
+    }
+
+    /// Whether `step` can match no token at all.
+    fn can_be_empty(step: SyntaxStep) -> bool {
+        match step {
+            .Token(_id) -> false,
+            .Rule(id, _call) -> self.empty[id],
+            .Seq(items, _follows) -> items.all(self.can_be_empty),
+            .Choice(branches, _firsts, _empty, _ordered, _decision) -> branches.any(self.can_be_empty),
+            .Many(_item, _first) or .Maybe(_item, _first) -> true,
+            .Label(_id, item) -> self.can_be_empty(item),
+            .Sep(_item, _first, _anchor, _ended) -> true,
+            .Fold(operand, _rule, _tiers, _right, _joins) -> self.can_be_empty(operand),
+        }
+    }
+
+    /// The tokens `step` can read as exactly one token and finish: where it can read more, the one-token ways still count.
+    fn one_token(step: SyntaxStep) -> SyntaxSet? { self.one_token_seen(step, [], false) }
+
+    /// The tokens `step` reads as exactly one token on every way through it: none where it may read none or more.
+    fn only_one_token(step: SyntaxStep) -> SyntaxSet? { self.one_token_seen(step, [], true) }
+
+    fn one_token_seen(step: SyntaxStep, seen: List<SyntaxRuleId>, only: bool) -> SyntaxSet? {
+        match step {
+            .Token(id) -> one_kind(id, self.width),
+            .Rule(id, _call) -> {
+                if seen.contains(id) || id < 0 || id >= self.rules.length { return null }
+                self.one_token_seen(self.rules[id], [..seen, id], only)
+            },
+            .Label(_id, item) -> self.one_token_seen(item, seen, only),
+            .Seq(items, _follows) -> {
+                if items.is_empty() { return null }
+                let head? = self.one_token_seen(items[0], seen, only) else { return null }
+                let rest = items.drop(1)
+                if if only { rest.is_empty() } else { rest.all(self.can_be_empty) } { head } else { null }
+            },
+            .Choice(branches, _firsts, _empty, _ordered, _decision) -> {
+                if branches.is_empty() { return null }
+                mut set = no_kinds(self.width)
+                for branch in branches {
+                    let one? = self.one_token_seen(branch, seen, only) else { return null }
+                    set = set.with(one)
+                }
+                set
+            },
+            .Many(_item, _first) or .Maybe(_item, _first) -> null,
+            .Sep(_item, _first, _between, _ended) -> null,
+            .Fold(_operand, _rule, _tiers, _right, _joins) -> null,
+        }
+    }
+
+    /// `branches` of an ordered choice with each later branch that reads only tokens an earlier branch already finishes on
+    /// left out: a later branch is taken only where no earlier one can start, so it can never be taken.
+    fn ordered_kept(branches: List<SyntaxStep>, predicted: List<SyntaxSet>) -> SyntaxOrdered {
+        mut kept: List<SyntaxStep> = []
+        mut firsts: List<SyntaxSet> = []
+        mut starts = no_kinds(self.width)
+        for i, branch in branches.enumerate() {
+            let only = self.only_one_token(branch)
+            mut alone = false
+            if only != null {
+                for k in only!.members() {
+                    if !starts.has(k) { alone = true }
+                }
+            }
+            if i > 0 && only != null && !alone { continue }
+            kept.push(branch)
+            firsts.push(predicted[i])
+            let one = self.one_token(branch)
+            if one != null { starts = starts.with(one!) }
+        }
+        SyntaxOrdered { branches: kept, firsts: firsts }
+    }
+
+    /// `step` with every set it guards a choice by filled in, `follow` what can come after it.
+    fn guarded(step: SyntaxStep, follow: SyntaxSet) -> SyntaxStep {
+        match step {
+            .Token(_) or .Rule(_, _) -> step,
+            .Seq(items, _follows) -> SyntaxStep
+                .Seq(
+                    [self.guarded(items[i], self.followed_by(items.drop(i + 1), follow)) for i in 0..items.length],
+                    [self.followed_by(items.drop(i + 1), follow) for i in 0..items.length],
+                ),
+            .Choice(branches, _firsts, _empty, ordered, _decision) -> {
+                let guarded = branches.map((b) -> self.guarded(b, follow))
+                let predicted = branches.map((b) -> self.predicted(b, follow))
+                let kept = if ordered {
+                    self.ordered_kept(guarded, predicted)
+                } else {
+                    SyntaxOrdered { branches: guarded, firsts: predicted }
+                }
+                SyntaxStep
+                    .Choice(
+                        kept.branches,
+                        kept.firsts,
+                        kept.branches.any(self.can_be_empty),
+                        ordered,
+                        if shared_of(kept.firsts, self.width).empty() { -1 } else { 0 },
+                    )
+            },
+            .Many(item, _first) -> SyntaxStep
+                .Many(
+                    self.guarded(self.or_nothing(item, follow), self.first(item).with(follow)),
+                    self.first(item),
+                ),
+            .Maybe(item, _first) -> SyntaxStep.Maybe(self.guarded(self.or_nothing(item, follow), follow), self.first(item)),
+            .Label(id, item) -> SyntaxStep.Label(id, self.guarded(item, follow)),
+            .Sep(item, _first, between, ended) -> SyntaxStep
+                .Sep(self.guarded(item, between.with(follow)), self.first(item), between, ended),
+            .Fold(operand, rule, tiers, right, joins) -> SyntaxStep
+                .Fold(
+                    self.guarded(operand, operators(tiers, joins, self.width).with(follow)),
+                    rule,
+                    tiers,
+                    right,
+                    joins,
+                ),
+        }
+    }
+
+    /// The tokens a choice takes `branch` on: what it can start with, and what can follow the choice where the branch
+    /// can be empty (LL(1)'s predict set).
+    fn predicted(branch: SyntaxStep, follow: SyntaxSet) -> SyntaxSet {
+        if self.can_be_empty(branch) { self.first(branch).with(follow) } else { self.first(branch) }
+    }
+
+    /// An optional `item` as the choice it is where what can follow it starts like it — the item, or nothing — so the
+    /// decision looks further as any choice does; the item itself where one token decides.
+    fn or_nothing(item: SyntaxStep, follow: SyntaxSet) -> SyntaxStep {
+        if self.first(item).and(follow).empty() { return item }
+        SyntaxStep.Choice([item, SyntaxStep.Seq([], [])], [], false, false, -1)
+    }
+
+    /// What can follow a step that `rest` comes after, `follow` coming after them: what `rest` can start with, and
+    /// `follow` too where `rest` can be empty.
+    fn followed_by(rest: List<SyntaxStep>, follow: SyntaxSet) -> SyntaxSet {
+        if rest.all(self.can_be_empty) { self.seq_first(rest).with(follow) } else { self.seq_first(rest) }
+    }
+
+    /// What can follow each of `rules`, `start` followed by the end alone: read to a fixed point, each rule's set the
+    /// union of what follows it wherever another rule names it.
+    fn follows_of(rules: List<SyntaxStep>, start: SyntaxRuleId, end: SyntaxTokenId) -> List<
+        SyntaxSet,
+    > {
+        mut known = [if r == start { one_kind(end, self.width) } else { no_kinds(self.width) } for r in 0..rules.length]
+        while true {
+            mut next = known.map(it)
+            for r, rule in rules.enumerate() { self.spread(rule, known[r], next) }
+            if next.map(it.members()) == known.map(it.members()) { return known }
+            known = next
+        }
+        known
+    }
+
+    /// Adds to `into` what follows each rule `step` names, `follow` coming after `step`.
+    fn spread(step: SyntaxStep, follow: SyntaxSet, mut into: List<SyntaxSet>) {
+        match step {
+            .Token(_) -> { return },
+            .Rule(id, _call) -> {
+                into[id] = into[id].with(follow)
+            },
+            .Seq(items, _follows) -> {
+                for i, item in items.enumerate() { self.spread(item, self.followed_by(items.drop(i + 1), follow), into) }
+            },
+            .Choice(branches, _firsts, _empty, _ordered, _decision) -> {
+                for b in branches { self.spread(b, follow, into) }
+            },
+            .Many(item, _first) -> self.spread(item, self.first(item).with(follow), into),
+            .Maybe(item, _first) -> self.spread(item, follow, into),
+            .Label(_id, item) -> self.spread(item, follow, into),
+            .Sep(item, _first, between, _ended) -> self.spread(item, between.with(follow), into),
+            .Fold(operand, _rule, tiers, _right, joins) -> self.spread(operand, operators(tiers, joins, self.width).with(follow), into),
+        }
+    }
+
+    /// The rules `step` can enter before it reads a token.
+    fn leading(step: SyntaxStep) -> List<SyntaxRuleId> {
+        match step {
+            .Token(_id) -> [],
+            .Rule(id, _call) -> [id],
+            .Seq(items, _follows) -> self.seq_leading(items),
+            .Choice(branches, _firsts, _empty, _ordered, _decision) -> branches.flat_map(self.leading),
+            .Many(item, _first) or .Maybe(item, _first) -> self.leading(item),
+            .Label(_id, item) -> self.leading(item),
+            .Sep(item, _first, _anchor, _ended) -> self.leading(item),
+            .Fold(operand, _rule, _tiers, _right, _joins) -> self.leading(operand),
+        }
+    }
+
+    /// The rules a sequence can enter before it reads a token: its first item's, and the next's while the ones before can be
+    /// empty.
+    fn seq_leading(items: List<SyntaxStep>) -> List<SyntaxRuleId> {
+        let upto = items.find_index((s) -> !self.can_be_empty(s)) ?? items.length - 1
+        items.take(upto + 1).flat_map(self.leading)
+    }
+}
+
+/// `rules` with each choice that looks further and each rule called numbered, in the order a walk meets them: a
+/// decision's place, and a call's.
+export fn numbered(rules: List<SyntaxStep>) -> List<SyntaxStep> {
+    mut count = SyntaxCount { next: 0, calls: 0 }
+    [count.numbered(r) for r in rules]
+}
+
+/// How many decisions and calls a walk has numbered.
+type SyntaxCount = { next: int, calls: int }
+
+impl SyntaxCount {
+    /// `step` with each choice within it that looks further numbered from `next` on.
+    mut fn numbered(step: SyntaxStep) -> SyntaxStep {
+        match step {
+            .Token(_) -> step,
+            .Rule(id, _call) -> SyntaxStep.Rule(id, self.called()),
+            .Seq(items, follows) -> SyntaxStep.Seq(self.each(items), follows),
+            .Choice(branches, firsts, empty, ordered, decision) -> {
+                let at = if decision < 0 { -1 } else { self.counted() }
+                SyntaxStep.Choice(self.each(branches), firsts, empty, ordered, at)
+            },
+            .Many(item, first) -> SyntaxStep.Many(self.numbered(item), first),
+            .Maybe(item, first) -> SyntaxStep.Maybe(self.numbered(item), first),
+            .Label(id, item) -> SyntaxStep.Label(id, self.numbered(item)),
+            .Sep(item, first, between, ended) -> SyntaxStep.Sep(self.numbered(item), first, between, ended),
+            .Fold(operand, rule, tiers, right, joins) -> SyntaxStep.Fold(self.numbered(operand), rule, tiers, right, joins),
+        }
+    }
+
+    mut fn each(steps: List<SyntaxStep>) -> List<SyntaxStep> {
+        [self.numbered(s) for s in steps]
+    }
+
+    /// The next decision's place, taken.
+    mut fn counted() -> int {
+        self.next = self.next + 1
+        self.next - 1
+    }
+
+    /// The next call's place, taken.
+    mut fn called() -> int {
+        self.calls = self.calls + 1
+        self.calls - 1
+    }
+}
+
+/// An operator fold: its operand, its rule, each token kind's tier (-1 for none) and which tiers bind to the right.
+export type SyntaxFoldAt = { operand: SyntaxStep, rule: int, tiers: List<int>, right: List<int>, joins: List<SyntaxJoin> }
+
+impl SyntaxStep {
+    /// The label this step reads its item by; none for a step no name reads.
+    fn label() -> int? {
+        match self { .Label(id, _item) -> id, _ -> null }
+    }
+
+    /// This step without the names its items are read by: what it matches.
+    fn bare() -> SyntaxStep {
+        match self { .Label(_id, item) -> item.bare(), rest -> self }
+    }
+
+    /// The rule this step is; none for any other step.
+    fn rule_id() -> SyntaxRuleId? {
+        match self.bare() { .Rule(id, _call) -> id, _ -> null }
+    }
+
+    /// The token this step is; none for any other step.
+    fn token_id() -> SyntaxTokenId? {
+        match self.bare() { .Token(id) -> id, _ -> null }
+    }
+
+    /// The tokens this step puts between two of its parts: a fold's operators, a list's separator.
+    fn joiners() -> List<SyntaxTokenId> {
+        match self {
+            .Fold(_operand, _rule, tiers, _right, joins) -> [k for k in 0..tiers.length if tiers[k] >= 0].concat(joins.map(it.kinds[0])),
+            .Sep(_item, _first, between, _ended) -> between.members(),
+            .Token(_) or .Rule(_, _) or .Seq(_, _) or .Choice(_, _, _, _, _) or .Many(_, _) or .Maybe(_, _) -> [],
+            .Label(_id, item) -> item.joiners(),
+        }
+    }
+
+    /// Whether this step matches nothing at all: an empty sequence.
+    fn nothing() -> bool {
+        match self.bare() { .Seq(items, _follows) -> items.is_empty(), _ -> false }
+    }
+
+    /// Whether this step is an optional item looked at: a choice one branch of which is nothing.
+    fn optional() -> bool {
+        match self {
+            .Choice(branches, _firsts, _empty, _ordered, _decision) -> branches.any(it.nothing()),
+            _ -> false,
+        }
+    }
+
+    /// Whether this step is one whole thing a hole can stand for: a rule, or a token.
+    fn whole() -> bool {
+        match self {
+            .Rule(_, _) or .Token(_) -> true,
+            .Seq(_, _) or .Choice(_, _, _, _, _) or .Many(_, _) or .Maybe(_, _) or .Sep(_, _, _, _) or .Fold(_, _, _, _, _) -> false,
+            .Label(_id, item) -> item.whole(),
+        }
+    }
+
+    /// This step, and every step within it, each once: a label read as the step it labels.
+    fn within() -> List<SyntaxStep> {
+        match self {
+            .Label(_id, item) -> item.within(),
+            rest -> [self].concat(self.parts().flat_map(it.within())),
+        }
+    }
+
+    /// The rules a node of this step may be the one child of: the rules it calls where one call is all it must make.
+    fn units() -> List<SyntaxRuleId> {
+        match self {
+            .Rule(id, _) -> [id],
+            .Token(_) -> [],
+            .Seq(items, _) -> {
+                let needed = items.filter(!it.may_be_empty())
+                if needed.length == 1 { needed[0].units() } else { [] }
+            },
+            .Choice(branches, _, _, _, _) -> branches.flat_map(it.units()),
+            .Many(item, _) or .Maybe(item, _) or .Sep(item, _, _, _) or .Fold(item, _, _, _, _) -> item.units(),
+            .Label(_id, item) -> item.units(),
+        }
+    }
+
+    /// Whether this step may match nothing at all.
+    fn may_be_empty() -> bool {
+        match self {
+            .Many(_, _) or .Maybe(_, _) -> true,
+            .Label(_id, item) -> item.may_be_empty(),
+            .Choice(_, _, empty, _, _) -> empty,
+            .Seq(items, _) -> items.all(it.may_be_empty()),
+            .Rule(_, _) or .Token(_) or .Sep(_, _, _, _) or .Fold(_, _, _, _, _) -> false,
+        }
+    }
+
+    /// The steps directly within this one.
+    fn parts() -> List<SyntaxStep> {
+        match self {
+            .Token(_) or .Rule(_, _) -> [],
+            .Seq(items, _follows) -> items,
+            .Choice(branches, _firsts, _empty, _ordered, _decision) -> branches,
+            .Many(item, _first) or .Maybe(item, _first) -> [item],
+            .Label(_id, item) -> [item],
+            .Sep(item, _first, _anchor, _ended) -> [item],
+            .Fold(operand, _rule, _tiers, _right, _joins) -> [operand],
+        }
+    }
+
+    /// The sets this step decides by, not those of the steps within it.
+    fn sets() -> List<SyntaxSet> {
+        match self {
+            .Token(_) or .Rule(_, _) or .Fold(_, _, _, _, _) or .Label(_, _) -> [],
+            .Seq(_items, follows) -> follows,
+            .Choice(_branches, firsts, _empty, _ordered, _decision) -> firsts,
+            .Many(_item, first) or .Maybe(_item, first) -> [first],
+            .Sep(_item, first, anchor, _ended) -> [first, anchor],
+        }
+    }
+
+    /// The fold this step is; none for any other step.
+    fn fold_at() -> SyntaxFoldAt? {
+        match self.bare() {
+            .Fold(operand, rule, tiers, right, joins) -> SyntaxFoldAt {
+                operand: operand,
+                rule: rule,
+                tiers: tiers,
+                right: right.map(if it { 1 } else { 0 }),
+                joins: joins,
+            },
+            _ -> null,
+        }
+    }
+
+    /// The kinds each branch of the choice this step is starts with; none for any other step.
+    fn choice_firsts() -> List<List<int>>? {
+        match self.bare() {
+            .Choice(_branches, firsts, _empty, _ordered, _decision) -> firsts.map(it.members()),
+            _ -> null,
+        }
+    }
+
+    /// The decision this step is, numbered among those decided by looking further; -1 for any other step.
+    fn decision() -> int {
+        match self.bare() {
+            .Choice(_branches, _firsts, _empty, _ordered, decision) -> decision,
+            _ -> -1,
+        }
+    }
+
+    /// Whether this step is an ordered choice; false for any other step.
+    fn ordered_choice() -> bool {
+        match self.bare() {
+            .Choice(_branches, _firsts, _empty, ordered, _decision) -> ordered,
+            _ -> false,
+        }
+    }
+
+    /// What can start this step where it may be left out or repeated; none for a step that must stand once.
+    fn optional_first() -> SyntaxSet? {
+        match self {
+            .Many(item, first) or .Maybe(item, first) -> if item.decision() >= 0 { null } else { first },
+            .Sep(_item, first, anchor, _ended) -> first.with(anchor),
+            .Label(_id, item) -> item.optional_first(),
+            .Token(_) or .Rule(_, _) or .Seq(_, _) or .Choice(_, _, _, _, _) or .Fold(_, _, _, _, _) -> null,
+        }
+    }
+}
+
+// ── voices ──
+
+fn rule_separator(between: string) -> string { "a list's separator is a token or a choice of tokens, and `${between}` names a rule" }
+
+fn no_name(name: string) -> string { "`${name}` names no token or rule" }
+
+fn no_literal(text: string) -> string { "`\"${text}\"` is no literal of this lexicon — a parser over another language's tokens reads only theirs" }
+
+/// The kinds an operator of a fold can start with: each with a tier in `tiers` (-1 for none), and each join's first.
+fn operators(tiers: List<int>, joins: List<SyntaxJoin>, width: int) -> SyntaxSet {
+    set_of([k for k in 0..tiers.length if tiers[k] >= 0].concat(joins.map(it.kinds[0])), width)
+}
+
+/// The kinds two or more of `sets` hold: what each adds that one before it held, gathered a word at a time.
+fn shared_of(sets: List<SyntaxSet>, width: int) -> SyntaxSet {
+    mut seen = no_kinds(width)
+    mut twice = no_kinds(width)
+    for s in sets {
+        twice = twice.with(seen.and(s))
+        seen = seen.with(s)
+    }
+    twice
+}
+

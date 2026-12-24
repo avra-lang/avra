@@ -1,0 +1,337 @@
+//! A RULE'S SHAPE: alternatives, sequences and repeats of literals and names, as typed values.
+use notation.{SyntaxLowers, SyntaxMeans, SyntaxWritten}
+
+/// What a rule matches.
+export enum SyntaxShape {
+    /// These exact bytes, a token of their own.
+    Lit(text: string)
+    /// A token or a rule, by its name.
+    Ref(name: string)
+    Seq(items: List<SyntaxShape>)
+    /// The first branch the next token can start.
+    /// Where `ordered` (`/`), a later branch only where no earlier one can start; else (`|`) branches that part.
+    Choice(branches: List<SyntaxShape>, ordered: bool)
+    /// Any number of `item`.
+    Many(item: SyntaxShape)
+    /// `item`, or nothing.
+    Maybe(item: SyntaxShape)
+    /// Any number of `item`, a token `between` names (one, or a choice of them) between each two — and, where `ended`,
+    /// perhaps after the last.
+    Sep(item: SyntaxShape, between: SyntaxShape, ended: bool)
+    /// Operands joined by operators, the tiers loosest first: each operation a node of the rule, grouped by how tightly
+    /// its operator binds (Pratt's parsing).
+    Fold(operand: SyntaxShape, tiers: List<SyntaxTier>)
+    /// `item`, named `name` in the view of its rule.
+    Label(name: string, item: SyntaxShape)
+    /// `item` where none of the rules `cut` names can stand (`expr - trail`): the rules reaching one, copied without it.
+    Without(item: SyntaxShape, cut: List<string>)
+}
+
+impl SyntaxShape {
+    /// Every literal this shape names, in order, repeats kept.
+    fn literals() -> List<string> {
+        match self {
+            .Lit(text) -> [text],
+            .Ref(_name) -> [],
+            .Seq(items) or .Choice(items, _) -> items.flat_map(it.literals()),
+            .Many(item) or .Maybe(item) or .Label(_, item) or .Without(item, _) -> item.literals(),
+            .Sep(item, between, _ended) -> item.literals().concat(between.literals()),
+            .Fold(operand, tiers) -> operand.literals().concat(tiers.flat_map((t) -> t.ops.concat(t.joined().flatten()))),
+        }
+    }
+
+    /// Every rule or token this shape reads by name, in order, repeats kept.
+    fn refs() -> List<string> {
+        match self {
+            .Lit(_text) -> [],
+            .Ref(name) -> [name],
+            .Seq(items) or .Choice(items, _) -> items.flat_map(it.refs()),
+            .Many(item) or .Maybe(item) or .Label(_, item) or .Without(item, _) -> item.refs(),
+            .Sep(item, between, _ended) -> item.refs().concat(between.refs()),
+            .Fold(operand, _tiers) -> operand.refs(),
+        }
+    }
+
+    /// Every name this shape reads an item by, in order, repeats kept.
+    fn label_names() -> List<string> {
+        match self {
+            .Label(name, item) -> [name].concat(item.label_names()),
+            .Lit(_text) or .Ref(_text) -> [],
+            .Seq(items) or .Choice(items, _) -> items.flat_map(it.label_names()),
+            .Many(item) or .Maybe(item) or .Without(item, _) or .Sep(item, _, _) or .Fold(item, _) -> item.label_names(),
+        }
+    }
+}
+
+/// Every name `shapes` read an item by, once each, in the order first read: a label's place is its id.
+export fn labels_of(shapes: List<SyntaxShape>) -> List<string> {
+    shapes.flat_map(it.label_names()).distinct()
+}
+
+export fn lit(text: string) -> SyntaxShape { SyntaxShape.Lit(text) }
+
+/// A token or a rule: what a `ref` names.
+export trait SyntaxPart {
+    fn part_name() -> string
+}
+
+/// The token or rule `target`, by its name: checked where it is written, read by nothing until the parser is made.
+export fn ref(target: Ref<SyntaxPart>) -> SyntaxShape { SyntaxShape.Ref(target.name) }
+
+/// One of the kinds a token is read as — an interpolated text's `begin`, `middle` or `end` — named through the token.
+export fn part(target: Ref<SyntaxPart>, kind: string) -> SyntaxShape { SyntaxShape.Ref("${target.name}_${kind}") }
+
+/// The token or rule `name`, by name: resolved when the language is made, where every feature's tokens and rules meet,
+/// so a rule a feature declares in another file is named like any other.
+export fn ref_by_name(name: string) -> SyntaxShape { SyntaxShape.Ref(name) }
+
+/// The part `kind` of the token or rule `name`, by name: resolved when the language is made.
+export fn part_by_name(name: string, kind: string) -> SyntaxShape { SyntaxShape.Ref("${name}_${kind}") }
+
+export fn seq(items: List<SyntaxShape>) -> SyntaxShape { SyntaxShape.Seq(items) }
+
+export fn choice(branches: List<SyntaxShape>) -> SyntaxShape { SyntaxShape.Choice(branches, false) }
+
+/// Branches tried in order: a later one taken only where no earlier one can start.
+export fn ordered(branches: List<SyntaxShape>) -> SyntaxShape { SyntaxShape.Choice(branches, true) }
+
+export fn many(item: SyntaxShape) -> SyntaxShape { SyntaxShape.Many(item) }
+
+export fn maybe(item: SyntaxShape) -> SyntaxShape { SyntaxShape.Maybe(item) }
+
+export fn sep(item: SyntaxShape, between: SyntaxShape) -> SyntaxShape { SyntaxShape.Sep(item, between, false) }
+
+/// Items with `between` between each two, and perhaps after the last.
+export fn sep_ended(item: SyntaxShape, between: SyntaxShape) -> SyntaxShape { SyntaxShape.Sep(item, between, true) }
+
+/// Operators that bind alike: to the left, `1 - 2 - 3` as `(1 - 2) - 3`, or to the right; and what an operation of them
+/// is typed as (`types`: constraints between `operand`, `left`, `right` and `it`). A JOIN is an operator the
+/// lexer never makes one token — `>>`, whose characters also close two type argument lists — read as its characters'
+/// tokens standing side by side, nothing between. A tier may BIND names on its right side (`binds_right`): each operand right of
+/// one of its operators is the scope of an implicit definition of each, as a rule's `binds` makes its node one.
+export type SyntaxTier = {
+    ops: List<string>,
+    right: bool,
+    joins: List<string> = [],
+    types: List<SyntaxWritten> = [],
+    lowers: List<SyntaxLowers> = [],
+    means: List<SyntaxMeans> = [],
+    binds_right: List<string> = [],
+    /// Its operators whose operation holds where a name compared with the language's absence is present, and absent.
+    present: List<string> = [],
+    absent: List<string> = [],
+    /// Its operators whose operation holds only where each operand does, and fails only where each operand does.
+    both: List<string> = [],
+    either: List<string> = [],
+    /// Its operators a run of which breaks after each, where it is too long for its line.
+    wraps: List<string> = [],
+}
+
+/// How a language's marks stand on a line: those tight against what is before them, those joining both their sides, and
+/// the brackets with a space inside.
+export type SyntaxSpacing = {
+    before: List<string> = [",", ":", "?", "."],
+    around: List<string> = [".", ".."],
+    padded: List<string> = ["{"],
+}
+
+impl SyntaxTier {
+    /// Its operators as the lexicon names them.
+    fn names() -> List<string> { self.ops.map("\"${it}\"") }
+
+    /// Each operator, as the literals it is read as: an operator one, a join each of its characters.
+    fn tokens() -> List<List<string>> { self.ops.map([it]).concat(self.joined()) }
+
+    /// This tier without the operators `names` names, by their kinds' names.
+    fn cut(names: List<string>) -> SyntaxTier { self with { ops: self.ops.filter((o) -> !names.contains("\"${o}\"")) } }
+
+    /// Each join, as the literals of its characters.
+    fn joined() -> List<List<string>> { self.joins.map(characters) }
+}
+
+/// Each character of `text`, as a text of its own.
+fn characters(text: string) -> List<string> { [text.substring(i, i + 1) for i in 0..text.length] }
+
+export fn fold(operand: SyntaxShape, tiers: List<SyntaxTier>) -> SyntaxShape { SyntaxShape.Fold(operand, tiers) }
+
+export fn label(name: string, item: SyntaxShape) -> SyntaxShape { SyntaxShape.Label(name, item) }
+
+export fn left(
+    ops: List<string>,
+    joins: List<string> = [],
+    types: List<SyntaxWritten> = [],
+    lowers: List<SyntaxLowers> = [],
+    binds_right: List<string> = [],
+    present: List<string> = [],
+    absent: List<string> = [],
+    both: List<string> = [],
+    either: List<string> = [],
+    means: List<SyntaxMeans> = [],
+    wraps: List<string> = [],
+) -> SyntaxTier {
+    SyntaxTier {
+        ops: ops,
+        right: false,
+        joins: joins,
+        types: types,
+        lowers: lowers,
+        means: means,
+        binds_right: binds_right,
+        present: present,
+        absent: absent,
+        both: both,
+        either: either,
+        wraps: wraps,
+    }
+}
+
+export fn right(
+    ops: List<string>,
+    joins: List<string> = [],
+    types: List<SyntaxWritten> = [],
+    lowers: List<SyntaxLowers> = [],
+    binds_right: List<string> = [],
+    present: List<string> = [],
+    absent: List<string> = [],
+    both: List<string> = [],
+    either: List<string> = [],
+    means: List<SyntaxMeans> = [],
+    wraps: List<string> = [],
+) -> SyntaxTier {
+    SyntaxTier {
+        ops: ops,
+        right: true,
+        joins: joins,
+        types: types,
+        lowers: lowers,
+        means: means,
+        binds_right: binds_right,
+        present: present,
+        absent: absent,
+        both: both,
+        either: either,
+        wraps: wraps,
+    }
+}
+
+/// A rule's shape, written: alternatives (`|` where they part, `/` where the first that can start wins) of sequences of atoms — a name (a token or a rule, resolved when the language is
+/// made, where every feature's tokens and rules meet; `text.begin`, a part of a token read as several), a quoted literal or a group — each repeated (`*`), optional (`?`), or a list with a separator (`% ","`, `% newline`, `% ("," | newline)`; `% ","?` where one may end it too), and
+/// each perhaps labelled (`key:string`), the name its rule's view reads it by — or with rules cut from it (`expr - trail`).
+export grammar shape {
+    alts = b:seq ( "/" b:seq )+ -> ordered(b)
+        | b:seq ( "|" b:seq )* -> choice_of(b)
+    seq = i:labelled ( i:labelled )* -> seq_of(i)
+    labelled = l:NAME ":" i:item -> label(l, i)
+        | i:item -> i
+    item = a:atom "*" -> many(a)
+        | a:atom "?" -> maybe(a)
+        | a:atom "%" s:atom "?" -> sep_ended(a, s)
+        | a:atom "%" s:atom -> sep(a, s)
+        | a:atom ( "-" c:NAME )+ -> without(a, c)
+        | a:atom ( "-" c:STRING )+ -> without_literals(a, c)
+        | a:atom -> a
+    atom = n:NAME "." p:NAME -> part_by_name(n, p)
+        | n:NAME -> ref_by_name(n)
+        | t:STRING -> lit(t)
+        | "(" g:alts ")" -> g
+}
+
+/// `item` where none of the rules `cut` names can stand.
+export fn without(item: SyntaxShape, cut: List<string>) -> SyntaxShape { SyntaxShape.Without(item, cut) }
+
+/// `item` where none of the operators `cut` names can join an operation (`expr - "|"`): each a literal, by its kind's name.
+export fn without_literals(item: SyntaxShape, cut: List<string>) -> SyntaxShape { SyntaxShape.Without(item, cut.map("\"${it}\"")) }
+
+/// One branch is itself; more are a choice.
+export fn choice_of(branches: List<SyntaxShape>) -> SyntaxShape { one_or(branches, false) }
+
+/// One branch is itself; more are a choice, ordered or not.
+fn one_or(branches: List<SyntaxShape>, ordered: bool) -> SyntaxShape { if branches.length == 1 { branches[0] } else { SyntaxShape.Choice(branches, ordered) } }
+
+/// One item is itself; more are a sequence.
+export fn seq_of(items: List<SyntaxShape>) -> SyntaxShape { if items.length == 1 { items[0] } else { seq(items) } }
+
+impl SyntaxShape {
+    /// This shape as a parser reads it: a choice's branches that begin alike begun once — `a b | a c` read as `a (b | c)`
+    /// — so one token decides where it could not. A choice makes no node, so the tree is the same either way.
+    fn factored() -> SyntaxShape {
+        match self {
+            .Lit(_) or .Ref(_) -> self,
+            .Seq(items) -> SyntaxShape.Seq(items.map(it.factored())),
+            .Choice(branches, ordered) -> factored_choice(branches.map(it.factored()), ordered),
+            .Many(item) -> SyntaxShape.Many(item.factored()),
+            .Maybe(item) -> SyntaxShape.Maybe(item.factored()),
+            .Sep(item, between, ended) -> SyntaxShape.Sep(item.factored(), between, ended),
+            .Fold(operand, tiers) -> SyntaxShape.Fold(operand.factored(), tiers),
+            .Label(name, item) -> SyntaxShape.Label(name, item.factored()),
+            .Without(item, cut) -> SyntaxShape.Without(item.factored(), cut),
+        }
+    }
+
+    /// What this shape begins with: a sequence's first item, else itself.
+    fn head() -> SyntaxShape {
+        match self { .Seq(items) -> items.first() ?? self, _ -> self }
+    }
+
+    /// What comes after `head`: the rest of a sequence, else nothing.
+    fn tail() -> SyntaxShape {
+        match self { .Seq(items) -> seq_or_none(items.drop(1)), _ -> SyntaxShape.Seq([]) }
+    }
+
+    /// This shape written out: two shapes are one where they write alike.
+    fn key() -> string {
+        match self {
+            .Lit(text) -> "\"${text}\"",
+            .Ref(name) -> name,
+            .Seq(items) -> "(${items.map(it.key()).join(" ")})",
+            .Choice(branches, ordered) -> "(${branches.map(it.key()).join(if ordered { " / " } else { " | " })})",
+            .Many(item) -> "${item.key()}*",
+            .Maybe(item) -> "${item.key()}?",
+            .Sep(item, between, ended) -> "${item.key()} % ${between.key()}${if ended { "?" } else { "" }}",
+            .Fold(operand, tiers) -> "fold(${operand.key()}, ${tiers.map((t) -> t.ops.concat(t.joins.map("+${it}")).join(" ")).join(" ; ")})",
+            .Label(name, item) -> "${name}:${item.key()}",
+            .Without(item, cut) -> "(${item.key()} - ${cut.join(" - ")})",
+        }
+    }
+}
+
+/// The `written` branches, each written alike once, with those beginning alike begun once — in the order each beginning
+/// is first met, each group's rests factored in their turn. Every group's rests are smaller than its branches, so it ends.
+fn factored_choice(written: List<SyntaxShape>, ordered: bool) -> SyntaxShape {
+    let keys = written.map(it.key())
+    let branches = [written[i] for i in 0..written.length if keys.index_of(keys[i]) == i]
+    let heads = branches.map(it.head().key())
+    let groups = [i for i in 0..heads.length if heads.index_of(heads[i]) == i]
+    one_or([factored_group(branches, heads, heads[g], ordered) for g in groups], ordered)
+}
+
+/// The branches whose beginning writes `head`: the one, or that beginning followed by a choice of their rests.
+fn factored_group(branches: List<SyntaxShape>, heads: List<string>, head: string, ordered: bool) -> SyntaxShape {
+    let members = [branches[i] for i in 0..branches.length if heads[i] == head]
+    if members.length == 1 { return members[0] }
+    seq_or_none([members[0].head(), factored_choice(members.map(it.tail()), ordered)])
+}
+
+/// `items` as one shape: the one, a sequence of several, or the empty sequence.
+fn seq_or_none(items: List<SyntaxShape>) -> SyntaxShape { if items.length == 1 { items[0] } else { SyntaxShape.Seq(items) } }
+
+impl SyntaxShape {
+    /// The text this shape is where it is a literal; none for any other shape.
+    fn literal() -> string? {
+        match self { .Lit(text) -> text, _ -> null }
+    }
+
+    /// The operators this shape folds by, as the lexicon names them — a join by its first character; none for any other
+    /// shape.
+    /// The tiers this shape folds by; none for any other shape.
+    fn tiers() -> List<SyntaxTier> {
+        match self { .Fold(_operand, tiers) -> tiers, _ -> [] }
+    }
+
+    fn operators() -> List<string> {
+        match self {
+            .Fold(_operand, tiers) -> tiers.flat_map((t) -> t.names().concat(t.joined().map("\"${it[0]}\""))),
+            _ -> [],
+        }
+    }
+}

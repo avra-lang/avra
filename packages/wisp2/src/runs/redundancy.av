@@ -1,0 +1,89 @@
+//! WHAT A PROFILED COMPILER WORKED OUT AGAIN: the redundancy profile a compiler built with `AVRA_PROFILE=redundancy` writes
+//! (runtime/avra_redund.c), read back as one row a call site, every process's section summed, ranked by the time that went to
+//! making its calls again, and the share of the whole that was.
+use @std.io.{removed_tree, text_at}
+use @std.text.{parse_int}
+
+/// A length of processor time, in microseconds.
+export alias WispMicros = int
+
+/// A call site: the fn called, the one that calls it, and which of its calls it is.
+export alias WispSite = string
+
+/// A call site the profile names: what its calls made again took with all they called, no call beneath another counted twice;
+/// how many of its calls those were, how many it made, how many arguments were too large to read whole; and the call of a
+/// question's body most of it was spent under, none where it was under none.
+export type WispRedundant = {
+    site: WispSite,
+    wasted_us: WispMicros,
+    redundant: int,
+    calls: int,
+    cut: int = 0,
+    question: WispSite? = null,
+}
+
+/// A profile: every process's sites, the time they ran, and how much of it went to calls made again.
+export type WispRedundancy = { sites: List<WispRedundant> = [], ran_us: WispMicros = 0, wasted_us: WispMicros = 0 }
+
+/// Where a build's profile is written, from the tree's root.
+export const REDUNDANCY_FILE: string = "build/runs/redundancy.txt"
+
+/// The profile at `path`, the most wasteful site first; empty where none stands. The file is let go after, so the next build
+/// writes one of its own.
+export fn redundant_in(path: string) -> WispRedundancy {
+    let text? = text_at(path) else { return WispRedundancy {} }
+    let _ = removed_tree(path)
+    mut by: Map<WispSite, WispRedundant> = {}
+    mut ran = 0
+    mut wasted = 0
+    for line in text.split("\n") {
+        let cells = line.split("\t")
+        if cells[0] == PROCESS && cells.length == PROCESS_CELLS {
+            wasted = wasted + cell_count(cells[3])
+            ran = ran + cell_count(cells[4])
+        }
+        if cells[0] == SITE && cells.length >= SITE_CELLS {
+            let r = site_row(cells)
+            by.set(r.site, by.get(r.site)?.plus(r) ?? r)
+        }
+    }
+    WispRedundancy {
+        sites: by.values().sorted_by((a, b) -> a.wasted_us > b.wasted_us),
+        ran_us: ran,
+        wasted_us: wasted,
+    }
+}
+
+/// The first cell of a process's row (its id, its sites, what it wasted, how long it ran) and of a site's, and how many
+/// cells each holds: a site under no question ends at its name.
+const PROCESS: string = "process"
+const PROCESS_CELLS: int = 5
+const SITE: string = "site"
+const SITE_CELLS: int = 10
+
+/// A site's row: wasted, redundant, calls, the same as the call before, spent, its own, unseen, cut, its name, its question.
+fn site_row(cells: List<string>) -> WispRedundant {
+    let question = cells.get(10) ?? ""
+    WispRedundant {
+        site: cells[9],
+        wasted_us: cell_count(cells[1]),
+        redundant: cell_count(cells[2]),
+        calls: cell_count(cells[3]),
+        cut: cell_count(cells[8]),
+        question: if question.is_empty() { null } else { question },
+    }
+}
+
+fn cell_count(cell: string) -> int { parse_int(cell) ?? 0 }
+
+impl WispRedundant {
+    /// This and `other`, the same site in another process; the question the one that wasted more was under.
+    fn plus(other: WispRedundant) -> WispRedundant {
+        self with { wasted_us: self.wasted_us + other.wasted_us, redundant: self.redundant + other.redundant, calls: self.calls + other.calls, cut: self.cut + other.cut, question: if other.wasted_us > self.wasted_us { other.question } else { self.question } }
+    }
+}
+
+impl WispRedundancy {
+    /// The share of the time that went to calls made again, in hundredths of a percent.
+    fn share() -> int { if self.ran_us <= 0 { 0 } else { self.wasted_us * 10000 / self.ran_us } }
+}

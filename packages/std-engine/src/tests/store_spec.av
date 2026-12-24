@@ -1,0 +1,1454 @@
+// Both stores keep and find blobs; the disk store across opens, past a torn tail, and through collection.
+use @std.engine.drafts.{draft_of}
+use @std.engine.encoding.{EngineBroken, EngineView, writer}
+use @std.engine.engine.{Engine}
+use @std.engine.hash.{EngineHash, hash, hashes, hashes_of}
+use @std.engine.print.{own_print}
+use @std.engine.ran.{units_told}
+use @std.engine.store.{
+    COPY_MOST,
+    EngineDiskStore,
+    EngineMemoryStore,
+    EnginePath,
+    EnginePlaced,
+    EngineStore,
+    disk_store,
+    noted_root,
+    machine_root,
+    machine_store,
+    memory_store,
+}
+use @std.io.{
+    append_bytes,
+    env,
+    exists,
+    list_dir,
+    make_dirs,
+    read_bytes,
+    remove,
+    removed_tree,
+    this_process,
+    write_bytes,
+}
+use @std.path.{dir_of}
+use @std.process.{cmd, tool, tool_at}
+use @std.text.{parse_int, repeat}
+use @std.test.{Answer, Child, facts, same}
+use @std.time.{now_ms}
+
+/// This run's own directory, removed after each case.
+once fn run_base() -> string { "/tmp/avra-engine-${this_process()}-${now_ms()}" }
+
+/// What `body` answers over a store directory of the case's own, left behind by none.
+fn in_dir<A: Answer>(case: string, body: fn(EnginePath) -> A) -> A {
+    let verdict = body(EnginePath("${run_base()}/${case}"))
+    let _ = removed_tree(run_base())
+    verdict
+}
+
+/// Octets of `n`, each its place mod 251.
+fn octets(n: int) -> Bytes { [i % 251 for i in 0..n].bytes()! }
+
+/// Whether `s` holds `bytes` under their hash.
+fn holds(s: EngineDiskStore, bytes: Bytes) -> bool { s.blob(hash(bytes)) == bytes }
+
+/// A store of its own in `dir` that keeps `n` records told by `text`, and closes.
+fn wrote(dir: EnginePath, text: string, n: int) {
+    let s = disk_store(dir)
+    for i in 0..n { let _ = s.kept(record_of(text, i)) }
+    s.closed()
+}
+
+/// The files of the tiers that stand in `dir`.
+fn tiers_of(dir: EnginePath) -> List<string> {
+    let at = "${dir.of}/tiers"
+    ["${at}/${n}" for n in list_dir(at) catch _e -> [] if n.ends_with(".tier")]
+}
+
+/// A record of a text and an int, written.
+fn record_of(text: string, n: int) -> Bytes {
+    let w = writer()
+    w.text(text)
+    w.int(n)
+    w.record(2)
+    w.finished()
+}
+
+/// What `laid` views, spelled: its text, or its length past five octets, and its int.
+fn laid_shown(laid: Result<EngineView, EngineBroken>?) -> string {
+    let v? = laid else { return "none" }
+    match laid_fields(v) { .Ok(text) -> text, .Err(b) -> "broken at ${b.at}" }
+}
+
+fn laid_fields(laid: Result<EngineView, EngineBroken>) -> Result<string, EngineBroken> {
+    let v = laid?
+    let text = v.text(0)?
+    "${if text.length > 5 { "${text.length}" } else { text }} ${v.int(1)?}"
+}
+
+/// What `program` says given `args`: nothing where the system has none.
+fn said(program: string, args: List<string>) -> string {
+    match tool(program) {
+        .Ok(t) -> match cmd(t, args).run() { .Ok(out) -> out.stdout, .Err(_) -> "" },
+        .Err(_) -> "",
+    }
+}
+
+/// How the file system holds `at`: "compressed", "plain", or "never" on a system that has no compressed files.
+fn held_as(at: string) -> string {
+    if said("stat", ["-f", "%Sf", at]).contains("compressed") { return "compressed" }
+    if tool("ditto") is .Ok { "plain" } else { "never" }
+}
+
+/// The file `at` replaced by itself held compressed, where the system can: how it is held then.
+fn compressed(at: string) -> string {
+    let packed = "${at}.packed"
+    let _ = said("ditto", ["--hfsCompression", at, packed])
+    let _ = said("mv", [packed, at])
+    held_as(at)
+}
+
+/// The one segment a directory holds.
+fn segment_of(dir: EnginePath) -> string {
+    match list_dir("${dir.of}/segments") {
+        .Ok(names) -> "${dir.of}/segments/${names.first() ?? ""}",
+        .Err(_) -> "",
+    }
+}
+
+spec "store — blobs by their hash" {
+    then "a blob names nothing, whatever its first octets are" {
+        in_dir(
+            "unnamed",
+            (dir) -> {
+                let s = disk_store(dir)
+                let blob = s.kept(octets(40))
+                let file = s.kept(octets(100000))
+                s.name(hash("a name".bytes()), blob)
+                let told = "${s.named(blob) == null} ${s.named(file) == null} ${s.named(hash("a name".bytes())) == blob}"
+                s.closed()
+                same(told, "true true true")
+            },
+        )
+    }
+    then "memory: a kept blob is found, and a missing one isn't" {
+        let s = memory_store()
+        let h = s.kept("apple".bytes())
+        facts(
+            {"found": s.blob(h) == "apple".bytes(), "missing": s.blob(hash("pear".bytes())) == null},
+        )
+    }
+    then "disk: a kept blob is found by another opening" {
+        in_dir(
+            "reopen",
+            (dir) -> {
+                let first = disk_store(dir)
+                let _ = first.kept(octets(100))
+                let _ = first.kept(octets(100000))
+                let second = disk_store(dir)
+                facts(
+                    {
+                        "small": holds(second, octets(100)),
+                        "big, a file of its own": holds(second, octets(100000)),
+                        "missing": second.blob(hash(octets(7))) == null,
+                    },
+                )
+            },
+        )
+    }
+    then "disk: a value is read where it lies, small or a file of its own, and still reads once its store is closed" {
+        in_dir(
+            "laid",
+            (dir) -> {
+                let s = disk_store(dir)
+                let small = s.kept(record_of("apple", 7))
+                let big = s.kept(record_of(repeat("pear", 20000), 9))
+                let small_laid = s.laid(small)
+                let big_laid = s.laid(big)
+                s.closed()
+                facts(
+                    {
+                        "small": laid_shown(small_laid) == "apple 7",
+                        "big": laid_shown(big_laid) == "80000 9",
+                        "missing": disk_store(dir).laid(hash(octets(7))) == null,
+                    },
+                )
+            },
+        )
+    }
+    then "disk: two writers write at once, each its own segment, and a third sees both" {
+        in_dir(
+            "writers",
+            (dir) -> {
+                let _ = disk_store(dir).kept(octets(1))
+                let _ = disk_store(dir).kept(octets(2))
+                let third = disk_store(dir)
+                same("${holds(third, octets(1))} ${holds(third, octets(2))}", "true true")
+            },
+        )
+    }
+    then "disk: a missing hash reads no file" {
+        in_dir(
+            "missing",
+            (dir) -> {
+                let s = disk_store(dir)
+                let _ = s.kept(octets(100))
+                s.merged()
+                let again = disk_store(dir)
+                same(
+                    "${(1000..2000).all((i) -> again.blob(hash(octets(i))) == null)} ${again.io_reads()}",
+                    "true 0",
+                )
+            },
+        )
+    }
+    then "disk: a merged index leaves nothing to scan" {
+        in_dir(
+            "merged",
+            (dir) -> {
+                let s = disk_store(dir)
+                for i in 0..50 { let _ = s.kept(octets(i + 1)) }
+                s.merged()
+                s.closed()
+                let again = disk_store(dir)
+                same("${again.fresh()} ${holds(again, octets(20))}", "0 true")
+            },
+        )
+    }
+    then "disk: an open that scans many records past the index merges them, so the next open scans none" {
+        in_dir(
+            "open_merges",
+            (dir) -> {
+                let s = disk_store(dir)
+                for i in 0..2000 { let _ = s.kept(octets(i + 1)) }
+                s.closed()
+                let first = disk_store(dir)
+                let scanned = first.fresh()
+                first.closed()
+                let again = disk_store(dir)
+                same("${scanned} ${again.fresh()} ${holds(again, octets(1500))}", "2000 0 true")
+            },
+        )
+    }
+    then "disk: an open's merge covers what it scanned, so what a live writer adds after it is scanned by the next open" {
+        in_dir(
+            "open_merge_live",
+            (dir) -> {
+                let live = disk_store(dir)
+                let _ = live.kept(octets(1))
+                let many = disk_store(dir)
+                for i in 0..2000 { let _ = many.kept(octets(i + 2)) }
+                many.closed()
+                let merging = disk_store(dir)
+                merging.closed()
+                let _ = live.kept(octets(5000))
+                let again = disk_store(dir)
+                same(
+                    "${again.fresh()} ${holds(again, octets(5000))} ${holds(again, octets(1))}",
+                    "1 true true",
+                )
+            },
+        )
+    }
+    then "disk: a merge places each slot in one pass, however big the index it merges into" {
+        in_dir(
+            "merge_linear",
+            (dir) -> {
+                let first = disk_store(dir)
+                for i in 0..20000 { let _ = first.kept(record_of("a", i)) }
+                first.merged()
+                first.closed()
+                let more = disk_store(dir)
+                for i in 0..1100 { let _ = more.kept(record_of("b", i)) }
+                more.closed()
+                let again = disk_store(dir)
+                again.merged()
+                let slots = again.merge_slots()
+                same(
+                    "${slots >= 21100} ${again.merge_probes() <= 3 * slots} ${holds(again, record_of("b", 500))}",
+                    "true true true",
+                )
+            },
+        )
+    }
+    then "disk: what opens read past the tiers is kept in few of them, each store found, and the next open reads little" {
+        in_dir(
+            "tiers_few",
+            (dir) -> {
+                let counts = [{
+                    wrote(dir, "store ${n}", 40)
+                    tiers_of(dir).length
+                } for n in 0..80]
+                let last = disk_store(dir)
+                facts(
+                    {
+                        "some stood": counts.any(it > 0),
+                        "never many": counts.all(it <= 4),
+                        "all found": (0..80).all((n) -> holds(last, record_of("store ${n}", 39))),
+                        "little read again": last.scanned() < 32 * 41 * 33,
+                    },
+                )
+            },
+        )
+    }
+    then "disk: a tier cut short anywhere says nothing: all is found, and the next tier takes its place" {
+        in_dir(
+            "tier_short",
+            (dir) -> {
+                wrote(dir, "a", 600)
+                disk_store(dir).closed()
+                let found = [{
+                    let at = tiers_of(dir)[0]
+                    let whole = read_bytes(at) catch _e -> octets(0)
+                    let _ = write_bytes(at, whole.slice(0, whole.length * part / 4))
+                    let s = disk_store(dir)
+                    let all = (0..600).all((i) -> holds(s, record_of("a", i)))
+                    s.closed()
+                    all && tiers_of(dir).length == 1 && tiers_of(dir)[0] != at
+                } for part in 0..4]
+                facts({"each": found.all(it), "four": found.length == 4})
+            },
+        )
+    }
+    then "disk: a tier that begins past what the others cover does not count, so what lies between is read again" {
+        in_dir(
+            "tier_gap",
+            (dir) -> {
+                let live = disk_store(dir)
+                for i in 0..4000 { let _ = live.kept(record_of("live", i)) }
+                disk_store(dir).closed()
+                let first = tiers_of(dir)
+                for i in 4000..4700 { let _ = live.kept(record_of("live", i)) }
+                disk_store(dir).closed()
+                let both = tiers_of(dir).length
+                let _ = remove(first[0])
+                let s = disk_store(dir)
+                let all = (0..4700).all((i) -> holds(s, record_of("live", i)))
+                same("${first.length} ${both} ${s.fresh()} ${all}", "1 2 4700 true")
+            },
+        )
+    }
+    then "disk: a name is the one written last, whichever tier or segment holds it" {
+        in_dir(
+            "tier_names",
+            (dir) -> {
+                let key = hash(octets(1))
+                let newest = [{
+                    let s = disk_store(dir)
+                    s.name(key, hash(octets(n + 2)))
+                    s.closed()
+                    wrote(dir, "beside ${n}", n % 3 * 300)
+                    disk_store(dir).named(key) == hash(octets(n + 2))
+                } for n in 0..24]
+                let s = disk_store(dir)
+                s.merged()
+                s.closed()
+                facts(
+                    {
+                        "at each open": newest.all(it),
+                        "once all is merged": disk_store(dir).named(key) == hash(octets(25)),
+                    },
+                )
+            },
+        )
+    }
+    then "disk: a segment sealed at its close is read by its slots, 32 octets a record; one still written is walked" {
+        in_dir(
+            "sealed",
+            (dir) -> {
+                let live = disk_store(dir)
+                for i in 0..200 { let _ = live.kept(octets(4000 + i)) }
+                let walked = disk_store(dir).scanned()
+                live.closed()
+                let read = disk_store(dir)
+                same(
+                    "${walked > 800000} ${read.scanned()} ${holds(read, octets(4100))}",
+                    "true 6432 true",
+                )
+            },
+        )
+    }
+    then "disk: a dead writer's torn tail is stepped over, the file as it was, and what came before it stands" {
+        in_dir(
+            "torn",
+            (dir) -> {
+                let s = disk_store(dir)
+                let _ = s.kept(octets(64))
+                s.closed()
+                let at = segment_of(dir)
+                let _ = append_bytes(at, octets(40))
+                let was = read_bytes(at) catch octets(0)
+                let again = disk_store(dir)
+                same(
+                    "${again.torn()} ${holds(again, octets(64))} ${(read_bytes(at) catch octets(0)) == was}",
+                    "40 true true",
+                )
+            },
+        )
+    }
+    then "disk: a segment copied in while stores open and close is whole, and each finds what has come" {
+        in_dir("copied-in", (dir) -> same(copied_in(dir, 2000), "some whole | 2000 2000 0"))
+    }
+    then "disk: a segment that ends in no whole record is let go once it stood unwritten for long, not before" {
+        in_dir(
+            "torn-stands",
+            (dir) -> {
+                wrote(dir, "gone", 100)
+                let at = segment_of(dir)
+                let _ = append_bytes(at, octets(40))
+                let _ = swept_whole(dir, [])
+                let young = exists(at)
+                let _ = said("touch", ["-t", "202001010000", at])
+                let _ = swept_whole(dir, [])
+                same("${young} ${exists(at)}", "true false")
+            },
+        )
+    }
+    then "disk: a segment the file system holds compressed stays so while another store reads it" {
+        in_dir(
+            "compressed",
+            (dir) -> {
+                wrote(dir, "packed", 5000)
+                let at = segment_of(dir)
+                let was = compressed(at)
+                let read = disk_store(dir)
+                let first = found_in(dir, recorded("packed", 5000))
+                let _ = read.kept(octets(64))
+                read.refreshed()
+                read.closed()
+                same("${first} ${was != "plain"} ${held_as(at) == was}", "5000 true true")
+            },
+        )
+    }
+    then "disk: a store that wrote before a fork goes on writing on both sides of it, the child having read it first" {
+        in_dir(
+            "written-forked",
+            (dir) -> {
+                let s = disk_store(dir)
+                let before = s.kept(record_of("before", 0))
+                let _ = Child
+                    .forked(
+                        () -> {
+                            let read = s.blob(before) == record_of("before", 0)
+                            let _ = s.kept(record_of(if read { "child" } else { "blind" }, 0))
+                            s.closed()
+                        },
+                    )
+                    .ended()
+                let read = s.blob(before) == record_of("before", 0)
+                let _ = s.kept(record_of("parent", 0))
+                s.closed()
+                let all = [hash(record_of(text, 0)) for text in ["before", "child", "parent"]]
+                same("${read} ${s.unkept()} ${found_in(dir, all)}", "true 0 3")
+            },
+        )
+    }
+    then "disk: a child names anew what its parent named and merges the index: both read the newest, and nothing of either goes" {
+        in_dir(
+            "named-forked",
+            (dir) -> {
+                let s = disk_store(dir)
+                for i in 0..600 { let _ = s.kept(record_of("before", i)) }
+                let name = hash(record_of("name", 0))
+                let old = s.kept(record_of("old", 0))
+                s.name(name, old)
+                let _ = Child
+                    .forked(
+                        () -> {
+                            let was = s.named(name) == old
+                            s.name(name, s.kept(record_of(if was { "new" } else { "blind" }, 0)))
+                            let read = s.named(name) == hash(record_of("new", 0)) && holds(s, record_of("before", 599))
+                            for i in 0..600 { let _ = s.kept(record_of(if read { "child" } else { "blind" }, i)) }
+                            s.merged()
+                            if s.unkept() > 0 { let _ = s.kept(record_of("unmerged", 0)) }
+                            s.closed()
+                        },
+                    )
+                    .ended()
+                s.refreshed()
+                let parent = s.named(name) == hash(record_of("new", 0))
+                s.closed()
+                let after = disk_store(dir)
+                let named = after.named(name) == hash(record_of("new", 0))
+                after.closed()
+                same(
+                    "${parent} ${named} ${found_in(dir, recorded("before", 600))} ${found_in(dir, recorded("child", 600))} ${found_in(dir, recorded("unmerged", 1))}",
+                    "true true 600 600 0",
+                )
+            },
+        )
+    }
+    then "disk: a segment the file system holds compressed stays so where its torn tail is stepped over" {
+        in_dir(
+            "compressed-torn",
+            (dir) -> {
+                wrote(dir, "packed", 5000)
+                let at = segment_of(dir)
+                let _ = append_bytes(at, octets(40))
+                let was = compressed(at)
+                let read = disk_store(dir)
+                same(
+                    "${was != "plain"} ${read.torn()} ${found_in(dir, recorded("packed", 5000))} ${held_as(at) == was}",
+                    "true 40 5000 true",
+                )
+            },
+        )
+    }
+    then "disk: a big blob a collection let go is written again by a store that knew it before" {
+        in_dir(
+            "collect-big-again",
+            (dir) -> {
+                let big = octets(70000)
+                let writer = disk_store(dir)
+                let _ = writer.kept(big)
+                writer.closed()
+                let reader = disk_store(dir)
+                let _ = reader.blob(hash(big))
+                let _ = disk_store(dir).collected(hashes())
+                let _ = reader.kept(big)
+                facts(
+                    {
+                        "read where it was kept again": holds(reader, big),
+                        "read by a store opened after": holds(disk_store(dir), big),
+                    },
+                )
+            },
+        )
+    }
+    then "disk: collection keeps what it's told, and nothing goes while a store opened before stands, reading the rest" {
+        in_dir(
+            "collect",
+            (dir) -> {
+                let writer = disk_store(dir)
+                let kept = writer.kept(octets(10))
+                let _ = writer.kept(octets(11))
+                writer.closed()
+                let reader = disk_store(dir)
+                let _ = reader.blob(hash(octets(11)))
+                let collector = disk_store(dir)
+                let during = collector.collected(hashes_of([kept]))
+                let read = holds(reader, octets(11))
+                reader.closed()
+                let gone = collector.collected(hashes_of([kept]))
+                let after = disk_store(dir)
+                facts(
+                    {
+                        "nothing went while it stood": during == null && read,
+                        "a dead segment went": gone == 1,
+                        "the kept blob stands": holds(after, octets(10)),
+                        "the rest is gone": after.blob(hash(octets(11))) == null,
+                    },
+                )
+            },
+        )
+    }
+    then "disk: collection keeps what its own segment grew by past where it was read" {
+        in_dir(
+            "collect-own",
+            (dir) -> {
+                let s = disk_store(dir)
+                let first = s.kept(octets(10))
+                let _ = s.blob(first)
+                let grown = [s.kept(octets(1000 + n)) for n in 0..200]
+                let _ = s.collected(hashes_of(grown))
+                let after = disk_store(dir)
+                facts({"each kept": grown.all((h) -> after.blob(h) != null)})
+            },
+        )
+    }
+    then "disk: collection keeps what its own segment grew by across several reads, each past the last map" {
+        in_dir(
+            "collect-steps",
+            (dir) -> {
+                let s = disk_store(dir)
+                let steps = [stepped(s, n) for n in 0..20]
+                let _ = s.collected(hashes_of(steps))
+                let after = disk_store(dir)
+                facts({"each kept": steps.all((h) -> after.blob(h) != null)})
+            },
+        )
+    }
+    then "disk: collection keeps a record that ends where the map ends and one that starts there" {
+        in_dir(
+            "collect-edge",
+            (dir) -> {
+                let s = disk_store(dir)
+                let edge = s.kept(octets(64))
+                let _ = s.blob(edge)
+                let past = s.kept(octets(60000))
+                let _ = s.collected(hashes_of([edge, past]))
+                let after = disk_store(dir)
+                facts(
+                    {
+                        "the edge kept": holds(after, octets(64)),
+                        "the next kept": holds(after, octets(60000)),
+                    },
+                )
+            },
+        )
+    }
+    then "disk: a store opened beside a writer collects what the writer wrote past its map, once the writer is gone" {
+        in_dir(
+            "collect-beside",
+            (dir) -> {
+                let writer = disk_store(dir)
+                let first = writer.kept(octets(10))
+                let collector = disk_store(dir)
+                let _ = collector.blob(first)
+                let grown = [writer.kept(octets(2000 + n)) for n in 0..100]
+                writer.closed()
+                let alone = collector.drained()
+                let _ = collector.collected(hashes_of([first].concat(grown)))
+                let after = disk_store(dir)
+                facts(
+                    {
+                        "alone once the writer is gone": alone,
+                        "the first kept": holds(after, octets(10)),
+                        "each grown kept": grown.all((h) -> after.blob(h) != null),
+                    },
+                )
+            },
+        )
+    }
+}
+
+/// A blob kept in `s` and read back, so the map of `s`'s segment ends at it, then one kept past it: the latter's hash.
+fn stepped(s: EngineDiskStore, n: int) -> EngineHash {
+    let h = s.kept(octets(4000 + n))
+    let _ = s.blob(h)
+    s.kept(octets(40000 + n))
+}
+
+/// The octets of the file `placed` names; none where it names none or it cannot be read.
+fn placed_octets(placed: EnginePlaced?) -> Bytes? {
+    let p? = placed else { return null }
+    let at? = path_of(p) else { return null }
+    read_bytes(at.of) catch null
+}
+
+/// The file `placed` names; none where it names none.
+fn path_of(placed: EnginePlaced) -> EnginePath? {
+    match placed { .At(path) -> path, .Unheld or .Unwritten or .Unleased(_) -> null }
+}
+
+/// How many files this process holds open.
+fn held_open() -> int { (list_dir("/dev/fd") catch []).length }
+
+/// The file or directory `at` given the mode `mode`, by the tool: C's own takes a mode as wide as its system has it.
+fn moded(at: string, mode: string) { let _ = cmd(tool_at("chmod", "/bin/chmod"), [mode, at]).outcome() }
+
+/// This process held to the octets `most` spells of what `what` counts.
+extern fn setrlimit(what: i32, most: Bytes) -> i32
+
+/// What one opening of the store in `dir` finds of `all`.
+fn found_in(dir: EnginePath, all: List<EngineHash>) -> int {
+    let s = disk_store(dir)
+    defer s.closed()
+    [h for h in all if s.blob(h) != null].length
+}
+
+/// The segment of a store of `n` records copied into `dir` in two halves, a store opened and closed between them and one
+/// standing open throughout: whether the first found some and left the file as it was, then how many each finds of all
+/// once the rest came, and how many octets a store that opens then steps over.
+fn copied_in(dir: EnginePath, n: int) -> string {
+    let from = EnginePath("${dir.of}/from")
+    let into = EnginePath("${dir.of}/into")
+    let all = recorded("copied", n)
+    wrote(from, "copied", n)
+    disk_store(into).closed()
+    let whole = read_bytes(segment_of(from)) catch octets(0)
+    let half = whole.length / 2 + 13
+    let at = "${into.of}/segments/${segment_of(from).split("/").last() ?? ""}"
+    let _ = write_bytes(at, whole.slice(0, half))
+    let standing = disk_store(into)
+    let some = found_in(into, all)
+    let left = (read_bytes(at) catch octets(0)).length
+    let _ = append_bytes(at, whole.slice(half, whole.length))
+    standing.refreshed()
+    let heard = [h for h in all if standing.blob(h) != null].length
+    standing.closed()
+    let after = disk_store(into)
+    let torn = after.torn()
+    after.closed()
+    "${if some > 0 && some < n { "some" } else { "${some}" }} ${if left == half { "whole" } else { "cut" }} | ${heard} ${found_in(into, all)} ${torn}"
+}
+
+/// `s` swept of all but `keep` by `steps` steps at most, and what the last came to.
+fn swept_by(s: EngineDiskStore, keep: List<EngineHash>, steps: int) -> string {
+    s.sweeping(0, COPY_MOST)
+    s.kept_through(hashes_of(keep))
+    swept_by_steps(s, keep, steps)
+}
+
+/// What the last of `steps` steps of the sweep `s` began came to, fewer where one ends it, `keep` told again each time it
+/// is asked for.
+fn swept_by_steps(s: EngineDiskStore, keep: List<EngineHash>, steps: int) -> string {
+    mut last = "more"
+    for _n in 0..steps {
+        if last != "more" { break }
+        last = match s.swept() {
+            .Done(_) -> "done",
+            .More -> "more",
+            .Stands -> "stands",
+            .Moved -> {
+                s.kept_through(hashes_of(keep))
+                "more"
+            },
+            .Unkept -> "unkept",
+            .Short(_) -> "short",
+        }
+    }
+    last
+}
+
+/// The hashes of the `n` records told by `text`.
+fn recorded(text: string, n: int) -> List<EngineHash> { [hash(record_of(text, i)) for i in 0..n] }
+
+/// How many of 600 records stand that a sweep kept, given up once what it copied them from went: a build beside it merged
+/// the index of the copy with that of what went.
+fn hidden_run(n: int) -> string {
+    let dir = EnginePath("${run_base()}/hidden-${n}")
+    let keep = recorded("keep", 600)
+    let first = disk_store(dir)
+    for i in 0..600 { let _ = first.kept(record_of("keep", i)) }
+    for i in 0..14000 { let _ = first.kept(record_of("dead", i)) }
+    first.closed()
+    disk_store(dir).closed()
+    let sweep = disk_store(dir)
+    sweep.sweeping(0, COPY_MOST)
+    sweep.kept_through(hashes_of(keep))
+    let _ = sweep.swept()
+    wrote(dir, "beside", 15000)
+    disk_store(dir).closed()
+    let _ = sweep.swept()
+    sweep.kept_through(hashes_of(keep))
+    let _ = sweep.swept()
+    sweep.closed()
+    let stand = found_in(dir, keep)
+    let _ = removed_tree(run_base())
+    "${stand}"
+}
+
+/// A build that opened after the file of `bytes` was listed to leave, and keeps or places it once the sweep has been told
+/// what is kept for the last time: whether the sweep then ended, and the build and one opened after it read it.
+fn taken_again(dir: EnginePath, bytes: Bytes) -> string {
+    let h = hash(bytes)
+    let first = disk_store(dir)
+    if bytes.length < 65536 { let _ = first.kept(bytes) }
+    first.closed()
+    let _ = write_bytes("${dir.of}/blobs/${h.spelled()}", bytes)
+    let before = disk_store(dir)
+    let sweep = disk_store(dir)
+    let waited = swept_by(sweep, [], 50)
+    let build = disk_store(dir)
+    before.closed()
+    let told = sweep.swept() is .Moved
+    sweep.kept_through(hashes())
+    let _ = build.kept(bytes)
+    let placed = build.placed(h)
+    let ended = swept_by_steps(sweep, [], 50)
+    sweep.closed()
+    let read = placed_octets(placed) == bytes && build.blob(h) == bytes
+    build.closed()
+    let after = disk_store(dir)
+    let found = after.blob(h) == bytes && after.lost_files() == 0
+    after.closed()
+    "${waited} ${told} ${ended} ${read} ${found}"
+}
+
+spec "store — red team: what a sweep is told to keep stands" {
+    then "disk: a file listed to leave that a build keeps or places again stands, though the sweep was told what is kept before" {
+        in_dir(
+            "again-big",
+            (dir) -> same(taken_again(dir, octets(70000)), "stands true done true true"),
+        )
+    }
+    then "disk: a small blob's file listed to leave that a build places again stands" {
+        in_dir(
+            "again-small",
+            (dir) -> same(taken_again(dir, octets(700)), "stands true done true true"),
+        )
+    }
+    then "disk: what a sweep wrote again is found once what it was copied from goes, though a build merged the index between" {
+        same([hidden_run(n) for n in 0..6].join(" "), "600 600 600 600 600 600")
+    }
+    then "disk: a sweep told to keep what no record holds keeps the rest it was told, and lets go of what it was not" {
+        in_dir(
+            "unkept",
+            (dir) -> {
+                wrote(dir, "stands", 20)
+                wrote(dir, "goes", 20)
+                let sweep = disk_store(dir)
+                let came = swept_by(sweep, [hash(octets(9))].concat(recorded("stands", 20)), 50)
+                sweep.closed()
+                same(
+                    "${came} ${found_in(dir, recorded("stands", 20))} ${found_in(dir, recorded("goes", 20))}",
+                    "done 20 0",
+                )
+            },
+        )
+    }
+    then "disk: a sweep lets a segment it cannot read be, and lets go of nothing of it" {
+        in_dir(
+            "unread",
+            (dir) -> {
+                wrote(dir, "stands", 20)
+                let sweep = disk_store(dir)
+                let at = segment_of(dir)
+                moded(at, "000")
+                sweep.sweeping(0, COPY_MOST)
+                sweep.kept_through(hashes_of(recorded("stands", 20)))
+                let came = swept_by_steps(sweep, [], 50)
+                moded(at, "644")
+                sweep.closed()
+                same("${came} ${found_in(dir, recorded("stands", 20))}", "done 20")
+            },
+        )
+    }
+    then "disk: a blob that cannot be read is placed nowhere, though an empty one was read before it" {
+        in_dir(
+            "unread-placed",
+            (dir) -> {
+                wrote(dir, "stands", 1)
+                let h = hash(record_of("stands", 0))
+                let s = disk_store(dir)
+                let at = segment_of(dir)
+                let _ = s.blob(s.kept(octets(0)))
+                moded(at, "000")
+                let refused = placed_octets(s.placed(h))
+                moded(at, "644")
+                let whole = placed_octets(s.placed(h))
+                same("${refused == null} ${whole == record_of("stands", 0)}", "true true")
+            },
+        )
+    }
+    then "disk: a store holds no file open for the builds it stood beside, nor for the empty segments of writers gone" {
+        in_dir(
+            "descriptors",
+            (dir) -> {
+                let _ = make_dirs("${dir.of}/segments")
+                for n in 0..20 { let _ = write_bytes("${dir.of}/segments/99999${n}-1-1.seg", octets(0)) }
+                let none = held_open()
+                let s = disk_store(dir)
+                let alone = held_open() - none
+                for n in 0..20 {
+                    let beside = disk_store(dir)
+                    let _ = beside.kept(record_of("beside", n))
+                    s.refreshed()
+                    beside.closed()
+                }
+                s.refreshed()
+                let after = held_open() - none
+                same("${alone} ${after} ${found_in(dir, recorded("beside", 20))}", "2 2 20")
+            },
+        )
+    }
+    then "disk: a big blob half written by a writer that died is gone after the next sweep" {
+        in_dir(
+            "half",
+            (dir) -> {
+                disk_store(dir).closed()
+                let _ = Child
+                    .forked(
+                        () -> {
+                            let s = disk_store(dir)
+                            let _ = setrlimit(1, [0 for _i in 0..16].bytes()!)
+                            let _ = s.kept(octets(70000))
+                        },
+                    )
+                    .ended()
+                let blobs = "${dir.of}/blobs"
+                let half = (list_dir(blobs) catch []).length
+                let sweep = disk_store(dir)
+                let came = swept_by(sweep, [], 50)
+                sweep.closed()
+                same("${half} ${came} ${(list_dir(blobs) catch []).length}", "1 done 0")
+            },
+        )
+    }
+}
+
+spec "store — a blob placed as a file" {
+    then "disk: a small blob placed is a file named by its hash, holding its octets, and placed again is that file" {
+        in_dir(
+            "placed_small",
+            (dir) -> {
+                let s = disk_store(dir)
+                let h = s.kept(octets(10))
+                let first = s.placed(h)
+                facts(
+                    {
+                        "it holds the octets": placed_octets(first) == octets(10),
+                        "named by the hash": path_of(first)?.of?.ends_with(h.spelled()) ?? false,
+                        "placed again, the same file": s.placed(h) == first,
+                        "another opening places the same file": disk_store(dir).placed(h) == first,
+                    },
+                )
+            },
+        )
+    }
+    then "disk: a big blob read over and over, whole or where it lies, is opened once" {
+        in_dir(
+            "mapped_once",
+            (dir) -> {
+                let big = octets(100000)
+                let h = disk_store(dir).kept(big)
+                let store = disk_store(dir)
+                let before = store.io_reads()
+                let read = (0..50).all((_i) -> store.blob(h) == big && store.laid(h) != null)
+                facts(
+                    {
+                        "every read holds the octets": read,
+                        "one file opened": store.io_reads() - before == 1,
+                    },
+                )
+            },
+        )
+    }
+    then "disk: a big blob's map goes once nothing reads it, and a view keeps its own past a thousand others and the store" {
+        in_dir(
+            "mapped_let_go",
+            (dir) -> {
+                let store = disk_store(dir)
+                let first = store.kept(record_of(repeat("pear", 20000), 9))
+                let view = store.laid(first)
+                let others = (0..1000)
+                    .map((i) -> store.kept(record_of(repeat("fig ${i} ", 12000), i)))
+                let read = others.all((h) -> laid_shown(store.laid(h)).length > 0)
+                let stood = store.mapped()
+                let views = others.take(200).map((h) -> store.laid(h))
+                let held = store.mapped()
+                store.closed()
+                facts(
+                    {
+                        "each was read": read,
+                        "few stand": stood <= 64,
+                        "those read all stand": held >= 201 && held <= 402,
+                        "the first view is whole": laid_shown(view) == "80000 9",
+                        "and so are the others": (0..200)
+                            .all((i) -> laid_shown(views[i]) == "${"fig ${i} ".length * 12000} ${i}"),
+                    },
+                )
+            },
+        )
+    }
+    then "disk: a big blob's file that goes, or is written anew, is read whole by who mapped it and by who maps it after" {
+        in_dir(
+            "mapped_anew",
+            (dir) -> {
+                let whole = record_of(repeat("pear", 20000), 9)
+                let reader = disk_store(dir)
+                let h = reader.kept(whole)
+                let view = reader.laid(h)
+                let file = "${dir.of}/blobs/${h.spelled()}"
+                let was = read_bytes(file).ok() == whole
+                let gone = remove(file) is .Ok(_)
+                let lost = reader.laid(h) == null
+                let after_gone = laid_shown(view)
+                let writer = disk_store(dir)
+                let _ = writer.kept(whole)
+                facts(
+                    {
+                        "its file": was && gone,
+                        "gone, the store holds it no more": lost,
+                        "gone, the view is whole": after_gone == "80000 9",
+                        "written anew, the view is whole": laid_shown(view) == "80000 9",
+                        "and so is each new read": laid_shown(reader.laid(h)) == "80000 9" &&
+                            laid_shown(writer.laid(h)) == "80000 9" &&
+                            reader.blob(h) == whole,
+                    },
+                )
+            },
+        )
+    }
+    then "disk: a big blob placed is the file it already lies in" {
+        in_dir(
+            "placed_big",
+            (dir) -> {
+                let s = disk_store(dir)
+                let h = s.kept(octets(70000))
+                let at = s.placed(h)
+                facts(
+                    {
+                        "it holds the octets": placed_octets(at) == octets(70000),
+                        "one file in the store's blobs": (list_dir("${dir.of}/blobs") catch []).length == 1,
+                    },
+                )
+            },
+        )
+    }
+    then "disk: a missing blob is placed nowhere" {
+        in_dir(
+            "placed_missing",
+            (dir) -> facts(
+                {
+                    "placed nowhere": disk_store(dir).placed(hash("pear".bytes())) == EnginePlaced.Unheld,
+                },
+            ),
+        )
+    }
+    then "memory: a blob placed is a file of this process's, holding its octets, and placed again is that file" {
+        let s = memory_store()
+        let h = s.kept(octets(10))
+        let first = s.placed(h)
+        facts(
+            {
+                "it holds the octets": placed_octets(first) == octets(10),
+                "named by the hash": path_of(first)?.of?.ends_with(h.spelled()) ?? false,
+                "placed again, the same file": s.placed(h) == first,
+            },
+        )
+    }
+    then "memory: a store closed leaves no file it placed, nor their directory" {
+        let s = memory_store()
+        let at = s.placed(s.kept(octets(10)))
+        s.closed()
+        facts(
+            {
+                "placed": path_of(at) != null,
+                "its directory gone": !exists(dir_of(path_of(at)?.of ?? "/")),
+            },
+        )
+    }
+    then "memory: every directory whose process is gone is collected when a store first places" {
+        // LICENSED input.asked: a directory of this case's own, so no other store sweeps beside it
+        let root = "${env("TMPDIR") ?? "/tmp"}/avra-scratch-case-${this_process()}-${now_ms()}"
+        let gone = ["a", "b", "c"].map("${root}/avra-engine-gone-${it}")
+        for g in gone {
+            let _ = make_dirs(g)
+            let _ = write_bytes("${g}/owner.lock", octets(0))
+            let _ = write_bytes("${g}/blob", octets(10))
+        }
+        let s = EngineMemoryStore { scratch: root }
+        let _ = s.placed(s.kept(octets(10)))
+        s.closed()
+        let left = gone.filter(exists(it))
+        let _ = removed_tree(root)
+        facts({"every one collected": left.is_empty()})
+    }
+    then "memory: a missing blob is placed nowhere" {
+        facts(
+            {"placed nowhere": memory_store().placed(hash("pear".bytes())) == EnginePlaced.Unheld},
+        )
+    }
+}
+
+spec "engine — what a tool writes, kept" {
+    then "a draft kept is its blob, placed holding its octets, and the draft is gone" {
+        let e = Engine.opened(memory_store(), [])
+        let draft = draft_of("probe")
+        let _ = write_bytes(draft, octets(10))
+        let h = e.kept_draft(draft)
+        facts(
+            {
+                "kept by its hash": h == hash(octets(10)),
+                "placed, it holds the octets": placed_octets(if h == null { null } else { e.placed(h!) }) == octets(10),
+                "the draft is gone": !exists(draft),
+            },
+        )
+    }
+    then "a draft nobody wrote is kept as nothing" {
+        facts(
+            {
+                "kept as nothing": Engine.opened(memory_store(), []).kept_draft(draft_of("never")) == null,
+            },
+        )
+    }
+}
+
+spec "store — what the disk refuses" {
+    then "disk: a store whose directory cannot be made holds what it keeps in this process, and counts each write" {
+        // LICENSED input.asked: a file of this case's own, a store under which no directory can be made
+        let file = "${env("TMPDIR") ?? "/tmp"}/avra-store-refusing-${this_process()}-${now_ms()}"
+        let _ = write_bytes(file, octets(1))
+        let s = disk_store(EnginePath("${file}/store"))
+        let h = s.kept(octets(10))
+        s.name(hash(octets(1)), h)
+        let verdict = facts(
+            {
+                "held": s.blob(h) == octets(10),
+                "named": s.named(hash(octets(1))) == h,
+                "counted": s.unkept() == 2,
+            },
+        )
+        let _ = remove(file)
+        verdict
+    }
+    then "disk: a blob held whose file cannot be written is placed unwritten" {
+        in_dir(
+            "placed_unwritten",
+            (dir) -> {
+                let s = disk_store(dir)
+                let h = s.kept(octets(10))
+                let _ = removed_tree("${dir.of}/blobs")
+                let _ = write_bytes("${dir.of}/blobs", octets(1))
+                facts({"unwritten": s.placed(h) == EnginePlaced.Unwritten})
+            },
+        )
+    }
+    then "disk: a blob held whose lease cannot be written is placed unleased, never unwritten, saying why" {
+        in_dir(
+            "placed_unleased",
+            (dir) -> {
+                let s = disk_store(dir)
+                let h = s.kept(octets(10))
+                let _ = removed_tree("${dir.of}/leases")
+                let _ = write_bytes("${dir.of}/leases", octets(1))
+                facts(
+                    {
+                        "unleased, in the system's own words": s.placed(h) == EnginePlaced.Unleased("Not a directory"),
+                    },
+                )
+            },
+        )
+    }
+    then "memory: a blob whose directory cannot be made is placed unwritten" {
+        let s = EngineMemoryStore { scratch: "/dev/null/scratch" }
+        facts({"unwritten": s.placed(s.kept(octets(10))) == EnginePlaced.Unwritten})
+    }
+}
+
+spec "store — red team: what the disk refuses, held aside" {
+    then "disk: an empty blob kept where the disk refuses is held, and found again" {
+        // LICENSED input.asked: a file of this case's own, a store under which no directory can be made
+        let file = "${env("TMPDIR") ?? "/tmp"}/avra-store-refusing-empty-${this_process()}-${now_ms()}"
+        let _ = write_bytes(file, octets(1))
+        let s = disk_store(EnginePath("${file}/store"))
+        let h = s.kept(octets(0))
+        let verdict = facts({"held": s.blob(h) == octets(0), "counted": s.unkept() == 1})
+        let _ = remove(file)
+        verdict
+    }
+    then "disk: a blob held aside is placed as a file holding its octets" {
+        // LICENSED input.asked: a file of this case's own, a store under which no directory can be made
+        let file = "${env("TMPDIR") ?? "/tmp"}/avra-store-refusing-placed-${this_process()}-${now_ms()}"
+        let _ = write_bytes(file, octets(1))
+        let s = disk_store(EnginePath("${file}/store"))
+        let h = s.kept(octets(10))
+        let placed = s.placed(h)
+        let verdict = facts({"holds": placed_octets(placed) == octets(10)})
+        let _ = remove(file)
+        verdict
+    }
+    then "disk: a name refused twice answers the second" {
+        // LICENSED input.asked: a file of this case's own, a store under which no directory can be made
+        let file = "${env("TMPDIR") ?? "/tmp"}/avra-store-refusing-renamed-${this_process()}-${now_ms()}"
+        let _ = write_bytes(file, octets(1))
+        let s = disk_store(EnginePath("${file}/store"))
+        s.name(hash(octets(1)), hash(octets(2)))
+        s.name(hash(octets(1)), hash(octets(3)))
+        let verdict = facts(
+            {"named": s.named(hash(octets(1))) == hash(octets(3)), "counted": s.unkept() == 2},
+        )
+        let _ = remove(file)
+        verdict
+    }
+    then "memory: an empty blob placed is an empty file" {
+        let s = memory_store()
+        let placed = s.placed(s.kept(octets(0)))
+        let verdict = facts({"holds": placed_octets(placed) == octets(0)})
+        s.closed()
+        verdict
+    }
+}
+
+spec "store — red team: ownership of what is placed" {
+    then "memory: a store closed twice is closed once" {
+        let s = memory_store()
+        let at = s.placed(s.kept(octets(10)))
+        s.closed()
+        s.closed()
+        facts({"its directory gone": !exists(dir_of(path_of(at)?.of ?? "/"))})
+    }
+    then "memory: a store closed and placed again places in a fresh directory, holding the octets" {
+        let s = memory_store()
+        let h = s.kept(octets(10))
+        let _ = s.placed(h)
+        s.closed()
+        let again = s.placed(h)
+        let verdict = facts({"holds": placed_octets(again) == octets(10)})
+        s.closed()
+        verdict
+    }
+    then "memory: two stores placing one blob each hold their own file" {
+        let a = memory_store()
+        let b = memory_store()
+        let at_a = a.placed(a.kept(octets(10)))
+        let at_b = b.placed(b.kept(octets(10)))
+        a.closed()
+        let verdict = facts(
+            {"apart": at_a != at_b, "the other still holds": placed_octets(at_b) == octets(10)},
+        )
+        b.closed()
+        verdict
+    }
+    then "disk: a blob placed and leased stands through a collection that keeps nothing" {
+        in_dir(
+            "leased_collect",
+            (dir) -> {
+                let s = disk_store(dir)
+                let at = s.placed(s.kept(octets(10)))
+                let _ = s.collected(hashes())
+                facts({"still holds": placed_octets(at) == octets(10)})
+            },
+        )
+    }
+    then "disk: a blob released and collected keeping nothing is gone" {
+        in_dir(
+            "released_collect",
+            (dir) -> {
+                let s = disk_store(dir)
+                let at = s.placed(s.kept(octets(10)))
+                s.released()
+                let _ = s.collected(hashes())
+                facts({"gone": placed_octets(at) == null})
+            },
+        )
+    }
+}
+
+/// What pads a blob to fifty thousand octets: kept in a segment, and a hundred of them past a small one.
+once fn padding() -> string { repeat("x", 50000) }
+
+fn padded(text: string, i: int) -> Bytes { "${text} ${i} ${padding()}".bytes() }
+
+/// A segment of its own in `dir` of `n` padded blobs told by `text`.
+fn wrote_padded(dir: EnginePath, text: string, n: int) {
+    let s = disk_store(dir)
+    for i in 0..n { let _ = s.kept(padded(text, i)) }
+    s.closed()
+}
+
+/// The hashes of the padded blobs told by `text`, from `lo` to below `hi`.
+fn padded_hashes(text: string, lo: int, hi: int) -> List<EngineHash> { [hash(padded(text, i)) for i in lo..hi] }
+
+/// One sweep of the store in `dir` that keeps `keep`: what it came to, and how many millions of octets it wrote again.
+fn swept_whole(dir: EnginePath, keep: List<EngineHash>) -> string {
+    let s = disk_store(dir)
+    let came = swept_by(s, keep, 100)
+    let copied = s.sweep_told().copied
+    s.closed()
+    "${came} ${(copied + 500000) / 1000000}"
+}
+
+/// The paths of what lies in the directory `sub` of the store in `dir`.
+fn lies_in(dir: EnginePath, sub: string) -> List<string> { ["${dir.of}/${sub}/${n}" for n in list_dir("${dir.of}/${sub}") catch []] }
+
+/// How many octets the index of the store in `dir` takes.
+fn index_octets(dir: EnginePath) -> int { [(read_bytes(at) catch octets(0)).length for at in lies_in(dir, "tiers")].sum() }
+
+/// How many thousands of octets each step writes again that writes any, of a store whose segments hold
+/// 80, 10, 60, 30 and 70 of a hundred blobs to keep: all but the first a quarter dead or more. `most` is what a step may
+/// write.
+fn steps_of(dir: EnginePath, most: int) -> string {
+    for text in ["80", "10", "60", "30", "70"] { wrote_padded(dir, text, 100) }
+    let keep = ["80", "10", "60", "30", "70"].flat_map((t) -> padded_hashes(t, 0, parse_int(t)!))
+    let s = disk_store(dir)
+    s.sweeping(0, copy_most: most)
+    s.kept_through(hashes_of(keep))
+    let wrote: Cell<List<int>> = Cell.new([])
+    mut before = 0
+    for _step in 0..40 {
+        if s.swept() is .Moved { s.kept_through(hashes_of(keep)) }
+        let now = s.sweep_told().copied
+        if now != before { wrote.push((now - before + 50000) / 100000 * 100) }
+        before = now
+    }
+    s.closed()
+    ["${n}" for n in wrote.get()].join(" ")
+}
+
+/// The most segments that lay in `dir` at once while ten, each half dead, were swept a segment a step, with a reader
+/// that stood before where `beside`.
+fn most_standing(dir: EnginePath, beside: bool) -> string {
+    let texts = ["${i}" for i in 0..10]
+    for t in texts { wrote_padded(dir, t, 100) }
+    let keep = texts.flat_map((t) -> padded_hashes(t, 0, 50))
+    let reader = if beside { disk_store(dir) } else { null }
+    let s = disk_store(dir)
+    s.sweeping(0, copy_most: 1)
+    s.kept_through(hashes_of(keep))
+    mut most = 0
+    for _step in 0..80 {
+        if s.swept() is .Moved { s.kept_through(hashes_of(keep)) }
+        let lie = lies_in(dir, "segments").length
+        if lie > most { most = lie }
+    }
+    reader?.closed()
+    s.closed()
+    "${most} of ${texts.length}"
+}
+
+/// Three segments, each half dead, swept a segment a step and stopped after the first copy: how many segments lie there
+/// and whether what is kept reads, then what the next sweep came to, and whether it reads.
+fn halfway(dir: EnginePath) -> string {
+    let texts = ["0", "1", "2"]
+    for t in texts { wrote_padded(dir, t, 100) }
+    let keep = texts.flat_map((t) -> padded_hashes(t, 0, 50))
+    let s = disk_store(dir)
+    s.sweeping(0, copy_most: 1)
+    s.kept_through(hashes_of(keep))
+    while s.sweep_told().copied == 0 { let _ = s.swept() }
+    s.closed()
+    let stopped = "${lies_in(dir, "segments").length} ${whole(dir, keep)}"
+    let then_came = swept_whole(dir, keep)
+    "${stopped} | ${then_came.split(" ")[0]} ${whole(dir, keep)}"
+}
+
+/// Whether a store opened in `dir` now reads every one of `keep`.
+fn whole(dir: EnginePath, keep: List<EngineHash>) -> string {
+    let s = disk_store(dir)
+    let lost = keep.filter((h) -> s.blob(h) == null).length
+    s.closed()
+    if lost == 0 { "whole" } else { "${lost} lost" }
+}
+
+/// How many segments lie in `dir` once `n` writers each wrote one record and a sweep kept them all, and how many it finds.
+fn many_writers(dir: EnginePath, n: int) -> string {
+    for i in 0..n { wrote(dir, "writer ${i}", 1) }
+    let keep = [hash(record_of("writer ${i}", 0)) for i in 0..n]
+    let _ = swept_whole(dir, keep)
+    let some = if lies_in(dir, "segments").length < n { "fewer" } else { "each" }
+    "${some} ${found_in(dir, keep)}"
+}
+
+spec "store — what a sweep writes again" {
+    then "disk: a segment under a quarter dead is let be, one more than that is written again, and neither by the next sweep" {
+        in_dir(
+            "quarter",
+            (dir) -> {
+                wrote_padded(dir, "whole", 100)
+                wrote_padded(dir, "dead", 100)
+                let keep = padded_hashes("whole", 0, 80).concat(padded_hashes("dead", 0, 60))
+                let first = swept_whole(dir, keep)
+                let lain = found_in(dir, padded_hashes("whole", 80, 100))
+                let gone = found_in(dir, padded_hashes("dead", 60, 100))
+                same(
+                    "${first} | ${lain} ${gone} ${found_in(dir, keep)} | ${swept_whole(dir, keep)}",
+                    "done 3 | 20 0 140 | done 0",
+                )
+            },
+        )
+    }
+    then "disk: the deadest are written again first, and no step writes more than it may" {
+        in_dir("deadest", (dir) -> same(steps_of(dir, 2200000), "2000 3000 3500"))
+    }
+    then "disk: a step that may write more takes more segments, and one that may write less takes one" {
+        in_dir(
+            "bound",
+            (dir) -> same(
+                "${steps_of(EnginePath("${dir.of}/more"), 5500000)} | ${steps_of(EnginePath("${dir.of}/less"), 1)}",
+                "5000 3500 | 500 1500 3000 3500",
+            ),
+        )
+    }
+    then "disk: alone, a sweep lets go of what it copied before it copies more, so it takes the disk of a few copies" {
+        in_dir(
+            "unpaid",
+            (dir) -> same(
+                "${most_standing(EnginePath("${dir.of}/alone"), false)} ${most_standing(EnginePath("${dir.of}/beside"), true)}",
+                "11 of 10 20 of 10",
+            ),
+        )
+    }
+    then "disk: a sweep stopped after a copy and before what it copied went leaves both, and the next loses nothing" {
+        in_dir("halfway", (dir) -> same(halfway(dir), "4 whole | done whole"))
+    }
+    then "disk: many small segments are written as fewer, and a few are let be" {
+        in_dir(
+            "small",
+            (dir) -> same(
+                "${many_writers(EnginePath("${dir.of}/many"), 60)} ${many_writers(EnginePath("${dir.of}/few"), 6)}",
+                "fewer 60 each 6",
+            ),
+        )
+    }
+    then "disk: the index takes what stands, not what went" {
+        in_dir(
+            "index",
+            (dir) -> {
+                wrote(dir, "dead", 20000)
+                wrote(dir, "kept", 1000)
+                disk_store(dir).closed()
+                let before = index_octets(dir)
+                let keep = recorded("kept", 1000)
+                let came = swept_whole(dir, keep)
+                same(
+                    "${came} ${before > 640000} ${index_octets(dir) * 4 < before} ${found_in(dir, keep)}",
+                    "done 0 true true 1000",
+                )
+            },
+        )
+    }
+    then "disk: an index a disk lost half of is read again from the segments, so nothing to be kept goes" {
+        in_dir(
+            "zeroed",
+            (dir) -> {
+                wrote(dir, "kept", 3000)
+                disk_store(dir).closed()
+                for at in lies_in(dir, "tiers") {
+                    let whole = read_bytes(at) catch octets(0)
+                    let half = whole.slice(0, whole.length / 2)
+                    let _ = write_bytes(
+                        at,
+                        half.concat([0 for _i in half.length..whole.length].bytes()!),
+                    )
+                }
+                let keep = recorded("kept", 3000)
+                let lost = found_in(dir, keep) < 3000
+                same("${lost} ${swept_whole(dir, keep)} ${found_in(dir, keep)}", "true done 0 3000")
+            },
+        )
+    }
+}
+
+spec "store — the root a compiler reads" {
+    then "the machine store root names this binary's own print, never a shared fallback" {
+        let own = own_print()
+        let at = machine_root("/srv/store", "engine3", own).of
+        own != null && at == "/srv/store/engine3/${own!}"
+    }
+    then "an unreadable compiler gets one fresh root for this process, not one root shared by all" {
+        let first = machine_root("/srv/store", "engine3", null).of
+        let second = machine_root("/srv/store", "engine3", null).of
+        first == second &&
+            first.starts_with("/srv/store/engine3/unnamed-") &&
+            first != "/srv/store/engine3/unprinted"
+    }
+    then "a publish inside the restamp window writes no stamp over the open's" {
+        let placed = env("AVRA_MACHINE_STORE_DIR")
+        if placed == null {
+            true
+        } else {
+            let name = "probe-refresh-${this_process()}-${now_ms()}"
+            let at = machine_store(name).of
+            let store = disk_store(machine_store(name))
+            let opened = exists("${at}/used")
+            let _ = remove("${at}/used")
+            let _ = store.kept(octets(7))
+            let _ = store.name(hash(octets(7)), hash(octets(8)))
+            let restamped = exists("${at}/used")
+            let _ = store.closed()
+            let _ = removed_tree(at)
+            opened && !restamped
+        }
+    }
+    then "the machine store opens under that root and marks it used" {
+        let placed = env("AVRA_MACHINE_STORE_DIR")
+        if placed == null {
+            true
+        } else {
+            let name = "probe-${this_process()}-${now_ms()}"
+            let at = machine_store(name).of
+            let expected = machine_root(
+                placed!,
+                name,
+                if units_told() { noted_root() } else { own_print() },
+            )
+                .of
+            let marked = exists("${at}/used")
+            let _ = removed_tree(at)
+            at == expected && marked
+        }
+    }
+}

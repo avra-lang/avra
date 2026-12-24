@@ -1,0 +1,52 @@
+// What the program wrote into an instance, handed by its expansion to a generic fn, has no type where a name in
+// it is read that nothing answers: the name is said, and nothing else of the instance.
+use @std.avrac.testing.{judged, provided}
+use @std.avrac.testing.held.{Judged}
+
+/// A template handing its block to a fn over any type that implements a trait.
+const LIBRARY: string = "export trait Told { fn told() -> string }\nimpl Told for bool { fn told() -> string { \"\${self}\" } }\nexport fn say<T: Told>(v: T) -> string { v.told() }\nexport fn later<T: Told>(f: fn() -> T) -> string { f().told() }\nexport component said(name: string) {\n    body: Code\n    fn expand() -> Code { quote { say({ \${self.body} }) } }\n}\nexport component delayed(name: string) {\n    body: Code\n    fn expand() -> Code { quote { later(() -> { \${self.body} }) } }\n}\n"
+
+/// The program whose one instance of `word` holds `block`.
+fn holding(block: string, word: string = "said", beside: string = "") -> Judged {
+    provided("use @x.c.{said, delayed}\n${beside}${word} \"x\" { ${block} }\n", LIBRARY)
+}
+
+/// The kind of everything a program says, in order.
+fn kinds(p: Judged) -> string {
+    [part.split("]")[0] for part in p.report().split("error[").drop(1)].join(" ")
+}
+
+spec "features/components — a name nothing answers, in a block" {
+    given "handed to a generic fn" {
+        then "what it holds is right" { holding("1 == 1").ran() == "true" }
+        then "a typo is one error" { kinds(holding("shp == 1")) == "resolve.unresolved" }
+        then "at the name" { holding("shp == 1").report().contains("`shp` is not defined") }
+        then "deep in what it holds" { kinds(holding("[1, 2].any(it == shp)")) == "resolve.unresolved" }
+        then "behind a let" { kinds(holding("let n = shp\n n == 1")) == "resolve.unresolved" }
+        then "a fn nothing declares" { kinds(holding("missing(1) == 1")) == "resolve.unresolved" }
+        then "a method its value lacks" { kinds(holding("\"a\".nope() == 1")) == "type.method" }
+        then "a field it lacks" { kinds(holding("P { n: 1 }.m == 1", "said", "type P = { n: int }\n")).split(" ").length == 1 }
+        then "two are two" { kinds(holding("shp == cart")) == "resolve.unresolved resolve.unresolved" }
+        then "the one that is read again" { kinds(holding("shp == shp")) == "resolve.unresolved resolve.unresolved" }
+    }
+    given "handed as a fn to be called" {
+        then "what it holds is right" { holding("1 == 1", "delayed").ran() == "true" }
+        then "a typo is one error" { kinds(holding("shp == 1", "delayed")) == "resolve.unresolved" }
+        then "behind a let" { kinds(holding("let n = shp\n n == 1", "delayed")) == "resolve.unresolved" }
+    }
+    given "another mistake beside it" {
+        then "a value that implements nothing is still said" { kinds(holding("5")) == "type.mismatch" }
+        then "two types compared are said once" { kinds(holding("1 == \"x\"")) == "type.mismatch" }
+        then "a typo and it are each said" {
+            kinds(holding("if 1 == \"x\" { true } else { shp }")).split(" ").length == 2
+        }
+    }
+    given "a name that is a context's" {
+        then "is not its value, read bare" { kinds(holding("db == \"x\"", "said", "ctx db: string = \"x\"\n")) == "resolve.unresolved" }
+        then "nor in a fn" { kinds(judged("ctx db: string = \"x\"\nfn f() -> string { db }\nf()\n")) == "resolve.unresolved" }
+        then "is, read of the context" { holding("ctx.db == \"x\"", "said", "ctx db: string = \"x\"\n").ran() == "true" }
+    }
+    given "a name that is a type's" {
+        then "is said" { !holding("P == 1", "said", "type P = { n: int }\n").clean() }
+    }
+}

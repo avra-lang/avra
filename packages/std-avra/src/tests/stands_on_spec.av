@@ -1,0 +1,85 @@
+// A program stands on libraries it cannot mend: what one declares against a law, and a mistake in a body the program does
+// not lower, are said by that library's own check, and stop no program. What the program does lower is the program's.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use package.{AvraPackage, AvraPlacedSaid, AvraSources}
+use tests.package_support.{APP}
+use tests.prelude_support.{prelude_built}
+
+const DEP: AvraPackage = AvraPackage { name: "@x.dep" }
+
+/// The library as the one file `text`, and `app` as one entry written `main`.
+fn listed(text: string, main: string) {
+    ctx.engine.buffered(EnginePlace.Package(DEP.name).at("src/a.av"), text)
+    DEP.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    ctx.engine.buffered(EnginePlace.Package(APP.name).at("src/main.av"), main)
+    APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+}
+
+/// Each refusal of `said`: its kind, or its words where it has none.
+fn told(said: List<AvraPlacedSaid>) -> string { said.map((s) -> s.voice.kind?.word ?? s.voice.said).join(", ") }
+
+/// What the build of a program reading `f` of the library `text` is refused for, the check of that program, and the check of
+/// the library, in turn.
+fn three(text: string, main: string = "use @x.dep.{f}\n\nlet v = f()\n") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    listed(text, main)
+    let built = APP
+        .program("src/main.av")
+        .refused
+        .map((s) -> s.voice.kind?.word ?? s.voice.said)
+        .join(", ")
+    "${built} | ${told(APP.checked())} | ${told(DEP.checked())}"
+}
+
+/// What a mistake of `WRONG_BODY` is told.
+const WANTED: string = "this is `string`, and `int` is wanted here — the two cannot be one"
+
+/// A library whose `g` holds a mistake.
+const WRONG_BODY: string = "export fn f() -> int { 1 }\n\nexport fn g() -> int { \"a\" }\n"
+
+spec "stands on — a library's mistake no program of it lowers" {
+    then "in a declaration, is said by the library's check alone" {
+        all_of(
+            [
+                same(
+                    three("export enum E {}\n\nexport fn f() -> int { 1 }\n"),
+                    " |  | declarations.enum_empty",
+                ),
+                same(
+                    three(
+                        "export trait T {\n    fn a() -> int\n    fn b() -> int\n}\n\nexport type X = { v: int }\n\nexport impl T for X {\n    fn a() -> int { 1 }\n}\n\nexport fn f() -> int { 1 }\n",
+                    ),
+                    " |  | declarations.impl_unanswered",
+                ),
+            ],
+        )
+    }
+    then "in a body, is said by the library's check alone" { same(three(WRONG_BODY), " |  | ${WANTED}") }
+}
+
+spec "stands on — a library's body a program lowers" {
+    then "refuses the build that lowers it, where the library is wrong" {
+        same(three(WRONG_BODY, "use @x.dep.{g}\n\nlet v = g()\n"), "${WANTED} |  | ${WANTED}")
+    }
+    then "lets no other task run where it is `@unbroken`" {
+        all_of([same(unbroken_in("ring"), "tasks.broken_call"), same(unbroken_in("free"), "")])
+    }
+}
+
+/// What a program calling `name` of a library whose `@unbroken` fn `ring` calls a fn unmarked is refused for.
+fn unbroken_in(name: string) -> string {
+    prelude_built(
+        "use @x.dep.lib.{${name}}\n\nlet a = ${name}(1)\n",
+        {
+            "@std.meta": "export fn unbroken() {}\n",
+            "@x.dep": "use @std.meta.{unbroken}\n\nfn helper(n: int) -> int { n + 1 }\n\n@unbroken\nexport fn ring(n: int) -> int { helper(n) }\n\nexport fn free(n: int) -> int { n }\n",
+        },
+    )
+        .refused
+        .map(it.voice.kind?.word ?? "none")
+        .join(", ")
+}

@@ -1,0 +1,74 @@
+// A redundancy profile read back: every process's section summed by call site, the most wasteful first.
+use @std.io.{env, write_text}
+use runs.redundancy.{WispRedundancy, redundant_in}
+
+/// Two processes' sections, as the runtime writes them.
+fn profile() -> string {
+    [
+        ["process", "11", "2", "1750", "10000"],
+        [
+            "site",
+            "1500",
+            "10",
+            "20",
+            "9",
+            "2500",
+            "2000",
+            "0",
+            "0",
+            "f called by g, call 1",
+            "a called by b, call 1",
+        ],
+        ["site", "250", "5", "5", "5", "250", "250", "0", "0", "h called by g, call 2", ""],
+        ["process", "12", "1", "2000", "5000"],
+        [
+            "site",
+            "2000",
+            "1",
+            "2",
+            "0",
+            "3000",
+            "3000",
+            "0",
+            "3",
+            "h called by g, call 2",
+            "c called by d, call 1",
+        ],
+    ]
+        .map(it.join("\t"))
+        .join("\n")
+}
+
+/// Where the case running this writes its profile: in its own scratch directory, for cases run at once.
+fn profile_path() -> string { "${env("TMPDIR") ?? "."}/redundancy.txt" }
+
+/// What the profile reads back as, written where a build writes one.
+fn read_back(text: string) -> WispRedundancy {
+    let _ = write_text(profile_path(), text)
+    redundant_in(profile_path())
+}
+
+/// Its sites, each with what it wasted, its calls and the question it was under.
+fn sites(r: WispRedundancy) -> string {
+    r
+        .sites
+        .map(
+            "${it.site}: ${it.wasted_us} us, ${it.redundant} of ${it.calls}, ${it.cut} cut, under ${it.question ?? "none"}",
+        )
+        .join("; ")
+}
+
+spec "a redundancy profile read back" {
+    then "sums a site over the processes and puts the most wasteful first" {
+        sites(read_back(profile())) == "h called by g, call 2: 2250 us, 6 of 7, 3 cut, under c called by d, call 1; f called by g, call 1: 1500 us, 10 of 20, 0 cut, under a called by b, call 1"
+    }
+    then "its share is what the calls made again took of the time every process ran" { read_back(profile()).share() == 2500 }
+    then "no profile is no site and no share" {
+        let none = read_back("")
+        none.sites.is_empty() && none.share() == 0
+    }
+    then "the file is let go once read, so the next build writes its own" {
+        let _ = read_back(profile())
+        redundant_in(profile_path()).sites.is_empty()
+    }
+}

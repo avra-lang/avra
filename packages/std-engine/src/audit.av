@@ -1,0 +1,98 @@
+//! SELF-AUDIT: answers found rather than worked out are re-derived, a sample at a time, and held to what was kept. A key
+//! that covers less than its answer reads — a forgotten field, an undeclared input, a body that isn't deterministic —
+//! answers a kept value its body no longer gives, and the audit names the question. Nothing an audit works out is kept but an
+//! answer that differs: it is noted beside what was kept, and every audit over the store begins at it until it holds.
+use @std.engine.encoding.{Encoded}
+use @std.engine.hash.{EngineHash, hash}
+use @std.time.{now_ns}
+
+/// An answer this process found rather than worked out, and the trace that answered it.
+type EngineFound = { question: EngineAsk, trace: EngineTrace }
+
+/// One found answer worked out again: the question, what was kept, and what its body gives now.
+export type EngineAudited = { question: EngineAsk, kept: EngineHash, now: EngineHash }
+
+/// The answer last found wrong in a store: the question's key, what was kept of it, and what its body gave. One that came
+/// to hold since is noted as giving what was kept.
+@Encoded
+type EngineWrong = { question: EngineHash, kept: EngineHash, now: EngineHash }
+
+/// The name a store keeps its last wrong answer under.
+fn wrong_key() -> EngineHash { hash("the answer an audit found wrong".bytes()) }
+
+impl EngineAudited {
+    /// Whether the body gives what was kept.
+    fn held() -> bool { self.kept == self.now }
+}
+
+impl Engine {
+    /// Up to `most` answers this process found, or settled by what they read, worked out again within about `budget_ms`:
+    /// from the one last found wrong while it stands so, else a different place each run, any whose first working-out took
+    /// longer than what is left passed over.
+    fn audited(most: int, budget_ms: int) -> List<EngineAudited> {
+        let stood = self.stood.get()
+        let count = stood.length
+        if count == 0 { return [] }
+        let start = self.wrong_among(stood) ?? now_ns() / 1000 % count
+        let ends = now_ns() + budget_ms * 1000000
+        mut out: List<EngineAudited> = []
+        for k in 0..count {
+            if out.length >= most || now_ns() > ends { break }
+            let i = (start + k) % count
+            let f? = self.settled_found(stood[i]) else { continue }
+            if now_ns() + f.trace.micros * 1000 > ends { continue }
+            out.push(self.rederived(f))
+        }
+        out
+    }
+
+    /// What answers the question that stands at `place`, and the trace that says so; none of an input, or of one let
+    /// go since.
+    fn settled_found(place: int) -> EngineFound? {
+        let graph = self.graph.get()
+        if !graph.stands(place) { return null }
+        let q? = self.question_known(graph.key_at(place)) else { return null }
+        if self.defining(q)?.input ?? true { return null }
+        let trace? = self.trace_answering(q.key, graph.answered_at(place)!) else { return null }
+        EngineFound { question: q, trace: trace }
+    }
+
+    /// `f`'s question worked out again by its definition, nothing kept: its reads are found as they stand.
+    fn rederived(f: EngineFound) -> EngineAudited {
+        let definition = self.definitions.get().get(f.question.question.query)!
+        let run = self.recorded(f.question, () -> (definition.run)(self, f.question.question.arguments))
+        let found = EngineAudited {
+            question: f.question,
+            kept: f.trace.answer,
+            now: hash(run.bytes),
+        }
+        if !found.held() { let _ = self.store.kept(run.bytes) }
+        if !found.held() || self.wrong_noted()?.question == found.question.key { self.wrong_left(found) }
+        found
+    }
+
+    /// `found` left in the store as the last answer found wrong.
+    fn wrong_left(found: EngineAudited) {
+        let wrong = EngineWrong { question: found.question.key, kept: found.kept, now: found.now }
+        self.store.name(wrong_key(), self.store.kept(wrong.saved()))
+    }
+
+    /// The answer last found wrong in the store; none where it came to hold.
+    fn wrong_noted() -> EngineWrong? {
+        let named? = self.store.named(wrong_key()) else { return null }
+        let wrong? = EngineWrong.from_saved(self.store.blob(named) ?? "".bytes()) else { return null }
+        if wrong.kept == wrong.now { null } else { wrong }
+    }
+
+    /// Where among the places `stood` the answer last found wrong stands.
+    fn wrong_among(stood: List<int>) -> int? {
+        let wrong? = self.wrong_noted() else { return null }
+        let place? = self.graph.get().place_of(wrong.question) else { return null }
+        stood.index_of(place)
+    }
+
+    /// `found` as a person reads it: the question and what it was asked, its key, and the names both answers are kept under.
+    fn told_audited(found: EngineAudited) -> string {
+        "${self.named(found.question)}, known as ${found.question.key.spelled()}, kept as ${found.kept.spelled()} and now ${found.now.spelled()}"
+    }
+}

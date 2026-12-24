@@ -1,0 +1,85 @@
+// An `@unbroken` fn lets no other task run: it calls C, the prelude and its own kind, and waits on nothing.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+
+/// The kinds the program `body`, whose fns may be marked, refuses.
+fn broken(body: string) -> string {
+    prelude_built(
+        "use @std.meta.{unbroken}\nfn helper(n: int) -> int { n + 1 }\n@unbroken\nfn step(n: int) -> int { n + 1 }\n${body}\n",
+        {"@std.meta": "export fn unbroken() {}\n"},
+    )
+        .refused
+        .map(it.voice.kind?.word ?? "none")
+        .join(" / ")
+}
+
+spec "an `@unbroken` fn" {
+    then "calls C, the prelude and its own kind" {
+        same(
+            broken(
+                "extern fn labs(n: int) -> int\n@unbroken\nfn ring(xs: List<int>) -> int { step(xs.length) + labs(2) }\nlet a = ring([1])",
+            ),
+            "",
+        )
+    }
+    then "calls no fn unmarked, no value and no default that calls one" {
+        all_of(
+            [
+                same(broken("@unbroken\nfn ring(n: int) -> int { helper(n) }"), "tasks.broken_call"),
+                same(
+                    broken("@unbroken\nfn ring(f: fn() -> int) -> int { f() }"),
+                    "tasks.broken_value",
+                ),
+                same(
+                    broken(
+                        "@unbroken\nfn take(n: int = helper(1)) -> int { n }\n@unbroken\nfn ring() -> int { take() }",
+                    ),
+                    "tasks.broken_default",
+                ),
+                same(
+                    broken(
+                        "@unbroken\nfn take(n: int = helper(1)) -> int { n }\n@unbroken\nfn ring() -> int { take(1) }",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "awaits nothing and spawns nothing, a method alike" {
+        all_of(
+            [
+                same(
+                    broken("@unbroken\nfn ring(t: Task<int>) -> int { t.await }"),
+                    "tasks.broken_wait",
+                ),
+                same(
+                    broken("@unbroken\nfn ring(t: Task<int>?) -> int { t?.await ?? 0 }"),
+                    "tasks.broken_wait",
+                ),
+                same(
+                    broken(
+                        "type T = { n: int }\nimpl T {\n    @unbroken\n    static fn ring() {\n        let t = spawn helper(1)\n    }\n}",
+                    ),
+                    "tasks.broken_spawn",
+                ),
+                same(
+                    broken(
+                        "type T = { n: int }\nimpl T {\n    @unbroken\n    fn ring() -> int { helper(self.n) }\n    fn free() -> int { helper(self.n) }\n}",
+                    ),
+                    "tasks.broken_call",
+                ),
+            ],
+        )
+    }
+    then "is marked by `@std/meta`, never by a fn of the program's own" {
+        same(
+            prelude_built(
+                "fn unbroken() {}\nfn helper(n: int) -> int { n + 1 }\n@unbroken\nfn ring(n: int) -> int { helper(n) }\nlet a = ring(1)\n",
+            )
+                .refused
+                .map(it.voice.kind?.word ?? it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+}

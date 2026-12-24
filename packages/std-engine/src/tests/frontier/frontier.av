@@ -1,0 +1,69 @@
+// The frontier: a process that resumes where the last one stopped works out nothing when nothing changed, and only
+// what read a file whose stamp moved when one did. Each "process" is a fresh engine over one store.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.files.{EngineLocation, EnginePlace, file_text}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.time.{Clock, ms, now_ms, sleep}
+
+@Encoded
+type Text = { text: string }
+
+/// The question of `path`'s text, shouted.
+fn shout(path: string) -> EngineAsk {
+    EngineQuestion { query: "shout", arguments: EnginePlace.Package("demo").at(path).saved() }
+        .keyed()
+}
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "shout",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, arguments) -> Text {
+                text: "${file_text(EngineLocation.from_saved(arguments)!) ?? ""}!",
+            }
+                .saved(),
+        },
+    ]
+}
+
+/// One process's run: an engine over `store` that resumes the frontier, asks both files, keeps the frontier, and says
+/// what it worked out.
+fn ran(store: EngineMemoryStore, dir: string, pin: string? = null) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.place("demo", dir)
+    if pin != null { ctx.engine.pinned("demo", pin!) }
+    ctx.engine.resumed("demo")
+    let shouted = [Text.from_saved(asked(shout(p)))!.text for p in ["a.txt", "b.txt"]].join(" ")
+    ctx.engine.kept_frontier("demo")
+    "${shouted}; worked out: ${if ctx.engine.worked().is_empty() { "nothing" } else { ctx.engine.worked().join(", ") }}"
+}
+
+/// Waits out the stamp's two seconds on the host's clock, the one a file is stamped by, so a file just written can
+/// be held by its stamp.
+fn settled() { sleep(ms(2100), Clock.Host) }
+
+/// This run's own directory.
+once fn run_base() -> string { "/tmp/avra-engine-frontier-${this_process()}-${now_ms()}" }
+
+let dir = run_base()
+let _ = make_dirs(dir)
+let _ = write_text("${dir}/a.txt", "apple")
+let _ = write_text("${dir}/b.txt", "berry")
+settled()
+let store = memory_store()
+println("first: ${ran(store, dir)}")
+println("nothing changed: ${ran(store, dir)}")
+let _ = write_text("${dir}/b.txt", "bramble")
+settled()
+println("b edited: ${ran(store, dir)}")
+let pinned = memory_store()
+println("pinned, first: ${ran(pinned, dir, "demo 1.0")}")
+let _ = removed_tree(dir)
+println("pinned, its files gone: ${ran(pinned, dir, "demo 1.0")}")
+println("pin moved: ${ran(pinned, dir, "demo 1.1")}")

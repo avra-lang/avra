@@ -1,0 +1,243 @@
+#!/bin/sh
+# WHICH COMPILER A TREE WANTS, AND WHERE ONE IS (to run a thing on another machine: `./wisp2 remote`):
+#
+#   sh tools/work compiler [--get]   the nearest stamped compiler copied into this worktree; --get goes on to the
+#                                    published one for this source, then builds it
+#   sh tools/work main-compiler      main's compiler built once a source into the depot every worktree takes from
+#   sh tools/work compiler-hash [t]  the hash of a tree's compiler source
+#   sh tools/work built-from [t] [b] what a compiler built there now is built from: hash, commit, generation
+#   sh tools/work program-base [t]   where a tree of program's leaves it; 1 for a tree of main's
+set -eu
+
+tools=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$tools/.." && pwd)
+. "$tools/lib/scratch.sh"
+# a scratch every command may make its own under, gone however the run ends
+scratch_dir work_tmp
+
+die() { echo "work: $*" >&2; exit 1; }
+
+# THE COMPILER'S SOURCE, hashed by content: packages/cli plus every std
+# package its `use @std.x` graph reaches, the runtime, the backend, the
+# seed and the Makefile — never a package's tests/, which a build never
+# reads. A tree whose hash moved owes itself a compiler.
+compiler_paths() {
+    sh "$tools/compiler_paths.sh" "$1"
+}
+
+# THE COMPILER SOURCE'S HASH: its key (tools/compiler_paths.sh --key), one hash computed one way, every
+# file git tracks under the compiler's paths as it stands; a tree that holds no compiler source answers
+# the one word `none`, and a listing that failed answers nothing and fails
+compiler_hash() {
+    k=$(sh "$tools/compiler_paths.sh" --key "$1" 2>/dev/null) && { echo "$k"; return 0; }
+    [ $? = 3 ] || return 1
+    echo none
+}
+
+# WHAT A BUILT COMPILER WAS BUILT FROM, said by `make avra` beside the
+# binary (build/.avra-built-from): the compiler source's hash, then the
+# commit it stood at — or `edited` when that source differed from the
+# commit, which only its own tree can account for — then its GENERATION
+# of that source: one more than its builder's where the builder (whose
+# record `$2` names) was built from the same source, else 1. Two
+# generations of one source reach its fixed point; a compiler built once
+# from another source's is not that source's compiler yet.
+built_from() {
+    tree=${1:-$PWD}
+    at=$(git -C "$tree" rev-parse HEAD 2>/dev/null) || at=edited
+    if [ -n "$(git -C "$tree" status --porcelain -- $(compiler_paths "$tree") 2>/dev/null | grep -v '/tests/' | head -n 1)" ]; then at=edited; fi
+    hash=$(compiler_hash "$tree")
+    gen=1
+    if [ -n "${2:-}" ] && [ -s "$2" ]; then
+        read -r by_hash _by_at by_gen < "$2" || :
+        if [ "$by_hash" = "$hash" ]; then gen=$(( ${by_gen:-1} + 1 )); fi
+    fi
+    echo "$hash $at $gen"
+}
+
+# THE DEPOT: every compiler `make avra` builds from a clean tree is kept, stamped, under the user's cache
+# (newest AVRA_DEPOT_KEEP, default 8), so a fresh worktree has a compiler to start from after the
+# worktree that built it is gone. A Linux binary from a published release cannot run on macOS, so on a
+# Mac the depot (or a worktree) is the only source short of `make bootstrap`.
+depot() { echo "${AVRA_COMPILER_DEPOT:-${XDG_CACHE_HOME:-$HOME/.cache}/avra/compilers}"; }
+
+# deposit [tree]: keep the tree's built compiler in the depot — only one built from the commit's own source
+# (`edited` says a lane's edits went in, which no other tree can account for).
+deposit() {
+    tree=${1:-$PWD}
+    [ -x "$tree/build/avra" ] && [ -s "$tree/build/.avra-built-from" ] || return 0
+    read -r hash at _gen < "$tree/build/.avra-built-from" || return 0
+    [ "$at" != edited ] || return 0
+    d=$(depot)/$hash
+    mkdir -p "$d"
+    for f in avra libavra_runtime.a .avra-built-from; do
+        [ ! -f "$tree/build/$f" ] || cp -p "$tree/build/$f" "$d/$f"
+    done
+    touch "$d"
+    keep=${AVRA_DEPOT_KEEP:-8}
+    ls -t "$(depot)" | tail -n +$((keep + 1)) | while IFS= read -r old; do find "$(depot)/$old" -delete; done
+}
+
+# THE MAC'S PUBLISHED COMPILER: the `gate-builder` release's tree built on macOS arm64
+# (.github/workflows/compiler-macos.yml), laid into the depot under the compiler source its stamp names, so a
+# Mac lane — whose pre-commit hook wants a stamped compiler, and which can run no Linux release — starts
+# from it. Elsewhere, or with AVRA_MAC_COMPILER=0, nothing is fetched.
+mac_compiler_url=https://github.com/avra-lang/avra/releases/download/gate-builder/compiler-macos.tar.gz
+deposit_mac() {
+    case ${AVRA_MAC_COMPILER:-$(uname -s)-$(uname -m)} in Darwin-arm64 | 1) ;; *) return 0 ;; esac
+    url=${AVRA_MAC_COMPILER_URL:-$mac_compiler_url}
+    scratch_dir md
+    if ! curl -fsSL --retry 2 -m 300 -o "$md/pack.tar.gz" "$url" || ! gzip -t "$md/pack.tar.gz" 2>/dev/null ||
+        ! tar -xzf "$md/pack.tar.gz" -C "$md" build/avra build/.avra-built-from; then
+        echo "work: the Mac's published compiler did not download whole ($url) — the depot is as it was"
+        find "$md" -delete
+        return 0
+    fi
+    tar -xzf "$md/pack.tar.gz" -C "$md" build/libavra_runtime.a 2>/dev/null || :
+    read -r mhash mat _mgen < "$md/build/.avra-built-from" || mhash=
+    if [ -z "$mhash" ] || [ "$mat" = edited ]; then
+        echo "work: the Mac's published compiler says no clean source it was built from — not kept"
+    elif [ -x "$(depot)/$mhash/avra" ]; then
+        echo "work: the depot already holds the Mac's published compiler (source $(printf '%.12s' "$mhash"), at $(printf '%.8s' "$mat"))"
+    else
+        mkdir -p "$(depot)/$mhash"
+        for f in avra libavra_runtime.a .avra-built-from; do
+            [ ! -f "$md/build/$f" ] || cp -p "$md/build/$f" "$(depot)/$mhash/$f"
+        done
+        echo "work: the depot holds the Mac's published compiler — source $(printf '%.12s' "$mhash"), at $(printf '%.8s' "$mat")"
+    fi
+    find "$md" -delete
+}
+
+# A NEW WORKTREE STARTS FROM A COMPILER THAT CAN BUILD IT, OR FROM NONE.
+# Every worktree's binary says what it was built from; the one built from
+# THIS tree's compiler source is this tree's, and failing that the one
+# fewest compiler commits behind origin/main is a start that `make avra`
+# brings level. A binary that does not say, one built from a lane's own
+# edits, and one more than AVRA_SEED_BEHIND (10) compiler commits behind
+# are never copied: a stale compiler types nothing and says so badly. $1
+# the new worktree, standing at origin/main.
+seed_local() {
+    want=$(compiler_hash "$1")
+    paths=$(compiler_paths "$1")
+    best=
+    best_n=
+    holders=$( { git -C "$1" worktree list --porcelain | sed -n 's/^worktree //p' | sed 's|$|/build|'; ls -d "$(depot)"/*/ 2>/dev/null | sed 's|/$||'; } )
+    for tree in $holders; do
+        [ "$tree" != "$1/build" ] || continue
+        [ -x "$tree/avra" ] && [ -s "$tree/.avra-built-from" ] || continue
+        read -r hash at _gen < "$tree/.avra-built-from" || continue
+        if [ "$hash" = "$want" ]; then best=$tree; best_n=0; break; fi
+        [ "$at" != edited ] && git -C "$1" merge-base --is-ancestor "$at" origin/main 2>/dev/null || continue
+        n=$(git -C "$1" rev-list --count "$at..origin/main" -- $paths ':(exclude,glob)**/tests/**' 2>/dev/null) || continue
+        if [ -z "$best_n" ] || [ "$n" -lt "$best_n" ]; then best=$tree; best_n=$n; fi
+    done
+    limit=${AVRA_SEED_BEHIND:-10}
+    if [ -z "$best" ]; then
+        echo "work: no worktree or depot entry holds a compiler that says what it was built from — this lane starts with none. \`make bootstrap\` here builds one from the seed."
+        return 0
+    fi
+    if [ "$best_n" -gt "$limit" ]; then
+        echo "work: the nearest compiler ($best) is $best_n compiler commits behind origin/main, past $limit — not copied; this lane starts with none. \`make bootstrap\` here builds one from the seed."
+        return 0
+    fi
+    mkdir -p "$1/build"
+    for f in avra libavra_runtime.a .avra-built-from; do
+        [ ! -f "$best/$f" ] || cp -p "$best/$f" "$1/build/$f"
+    done
+    made=$(date -r "$best/avra" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "an unknown time")
+    if [ "$best_n" = 0 ]; then
+        echo "work: compiler from $best, built $made — it is this tree's"
+    else
+        echo "work: compiler from $best, built $made — $best_n compiler commit(s) behind origin/main; \`make avra\` twice brings it level"
+    fi
+}
+
+# main-compiler: main's compiler, built ONCE per compiler source into the depot, for every lane's
+# pre-commit hook. A tree of its own (detached at origin/main, beside the depot) builds it with
+# `make compiler` (the one build verb: the standing compiler twice, else the seed) under the watchdog; the build lock is machine-wide, a lane that waits
+# finds the depot already holding the compiler and skips. AVRA_MAINC_BUILD replaces the build
+# (a witness's stub), AVRA_MAINC_WAIT_S (300) bounds the wait for another lane's build.
+main_compiler() {
+    dep=$(depot)
+    mt=${AVRA_MAIN_TREE:-$(dirname "$dep")/main-tree}
+    lock=$(dirname "$dep")/main-compiler.lock
+    mkdir -p "$(dirname "$dep")"
+    git -C "$repo" fetch -q origin main || die "main-compiler: could not fetch origin/main"
+    sha=$(git -C "$repo" rev-parse origin/main)
+    waited=0
+    until mkdir "$lock" 2>/dev/null; do
+        holder=$(cat "$lock/pid" 2>/dev/null || :)
+        [ -n "$holder" ] || { sleep 1; holder=$(cat "$lock/pid" 2>/dev/null || :); }
+        if [ -z "$holder" ] || ! kill -0 "$holder" 2>/dev/null; then
+            find "$lock" -delete 2>/dev/null
+            continue
+        fi
+        [ "$waited" -lt "${AVRA_MAINC_WAIT_S:-300}" ] || { echo "work: main-compiler: pid $holder is still building — run it again" >&2; return 75; }
+        [ $((waited % 30)) -ne 0 ] || echo "work: main-compiler: waiting on pid $holder's build" >&2
+        sleep 5
+        waited=$((waited + 5))
+    done
+    echo $$ > "$lock/pid"
+    scratch_also 'find "$lock" -delete 2>/dev/null'
+    [ -e "$mt/.git" ] || git -C "$repo" worktree add -q --detach "$mt" "$sha" || die "main-compiler: no tree at $mt"
+    git -C "$mt" checkout -q --detach "$sha" || die "main-compiler: $mt cannot stand at $sha"
+    h=$(compiler_hash "$mt")
+    if [ -x "$dep/$h/avra" ]; then
+        echo "work: main-compiler: the depot holds $dep/$h — main at $(printf '%.8s' "$sha"), nothing to build"
+        return 0
+    fi
+    if [ -n "${AVRA_MAINC_BUILD:-}" ]; then
+        (cd "$mt" && sh -c "$AVRA_MAINC_BUILD") || die "main-compiler: the build failed"
+    else
+        [ -x "$mt/build/avra" ] || seed_local "$mt"
+        (cd "$mt" && sh tools/watch.sh 6000 make -s compiler) || die "main-compiler: \`make compiler\` failed in $mt"
+    fi
+    deposit "$mt"
+    [ -x "$dep/$h/avra" ] || die "main-compiler: built, but the depot holds nothing for $h (the tree's compiler says what it was built from?)"
+    echo "work: main-compiler: $dep/$h — main at $(printf '%.8s' "$sha"); \`sh tools/work compiler\` copies it into a lane"
+}
+
+# get_compiler: this tree's compiler by the cheapest door — one the depot or a worktree holds for its
+# source, else the one published for its key (a Linux machine), else `make compiler`. AVRA_GET_BUILD
+# replaces the last (a witness's stub).
+get_compiler() {
+    held() { [ -x build/avra ] && [ "$(cut -d' ' -f1 build/.avra-built-from 2>/dev/null)" = "$(compiler_hash "$PWD")" ]; }
+    held || seed_local "$PWD" >&2
+    if held; then
+        echo "work: compiler: this tree's, from the depot or a worktree"
+        return 0
+    fi
+    if [ -f wisp ] && sh wisp release install >&2; then
+        echo "work: compiler: the published one for this tree's source"
+        return 0
+    fi
+    echo "work: compiler: none held or published for this source — \`make compiler\`" >&2
+    sh -c "${AVRA_GET_BUILD:-make -s compiler}"
+}
+
+# A TREE OF PROGRAM'S: its merge-base with origin/program holds a commit
+# origin/main lacks. Answers that merge-base; a tree of main's, or one with no program ref, answers nothing.
+program_base() {
+    (
+        cd "$1"
+        git rev-parse -q --verify origin/program >/dev/null && git rev-parse -q --verify origin/main >/dev/null || exit 1
+        pb=$(git merge-base HEAD origin/program 2>/dev/null) || exit 1
+        ! git merge-base --is-ancestor "$pb" origin/main || exit 1
+        echo "$pb"
+    )
+}
+
+usage() { sed -n '2,/^set -eu/{/^#/s/^# \{0,1\}//p;}' "$0"; }
+
+case "${1:-}" in
+    "" | -h | --help | help) usage ;;
+    program-base) program_base "${2:-$PWD}" ;;
+    compiler-hash) compiler_hash "${2:-$PWD}" ;;
+    built-from) built_from "${2:-$PWD}" "${3:-}" ;;
+    deposit) deposit "${2:-$PWD}" ;;
+    compiler) deposit_mac >&2; if [ "${2:-}" = --get ]; then get_compiler; else seed_local "$PWD"; fi ;;
+    main-compiler) main_compiler ;;
+    seed-local) seed_local "$2" ;;
+    *) echo "work: no verb \`$1\`" >&2; usage >&2; exit 64 ;;
+esac

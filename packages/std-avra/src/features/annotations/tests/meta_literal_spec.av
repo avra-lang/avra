@@ -1,0 +1,637 @@
+// A declaration as a generator reads it: its `@std.meta` value written as source, each type its `Kind`.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{read_text}
+use @std.meta.{quoted}
+use @std.test.{same}
+use avra.{parsed}
+use features.annotations.generated.{
+    AvraGeneratorAsk,
+    AvraGivenFn,
+    AvraSited,
+    batch_entry,
+    tool_entry,
+}
+use package.{AvraAnswerRecipe, AvraPackage, AvraSources, answer_recipe}
+use items.{AvraGeneratorCall, AvraPackageFile, AvraSourceFile, avra_head, statements}
+use features.annotations.type_reach.{AvraTypeReach}
+use features.annotations.meta_literal.{
+    AvraSiteTypes,
+    annotations_written,
+    decl_literal,
+    site_literal,
+    site_types,
+}
+
+/// The literal each statement of `text` is, one per line; `-` for a statement no generator reads.
+fn literals(text: string) -> string {
+    [if d == null { "-" } else { decl_literal(d!) ?? "-" } for s in statements(parsed(text)) for d in [s.decl()]]
+        .join("\n")
+}
+
+/// The field `name` of the kind `k`, as a literal spells it, carrying the default `default` where one is written.
+fn field(name: string, k: string, default: string? = null) -> string {
+    let given = if default == null { "" } else { ", default: ${default!}" }
+    "Field { name: \"${name}\", ty: ${k}.spelled(), at: null, kind: ${k}, defaulted: ${default != null}${given} }"
+}
+
+/// The default written `text` at the offset `at` of a source with no file, as a field's literal carries it.
+fn code(at: int, text: string) -> string { "Code { node: Node.Template(\"\", ${at}, [${quoted(text)}], []) }" }
+
+/// A record or an enum `name`, as a literal spells it, carrying the annotations `annotations` as literals spell them.
+fn typed(
+    name: string,
+    fields: List<string>,
+    variants: List<string> = [],
+    params: List<string> = [],
+    annotations: List<string> = [],
+) -> string {
+    let carried = if annotations.is_empty() { "" } else { ", annotations: [${annotations.join(", ")}]" }
+    "Type { name: \"${name}\", fields: [${fields.join(", ")}], variants: [${variants.join(", ")}], at: null, module: \"\", exported: false, params: [${params.map("\"${it}\"").join(", ")}]${carried} }"
+}
+
+/// The annotation `name` over the arguments `args`, as a literal spells it.
+fn annotation(name: string, args: List<string> = []) -> string {
+    "Annotation { name: \"${name}\", args: [${args.map("\"${it}\"").join(", ")}], at: null }"
+}
+
+spec "meta literal — a declaration as source" {
+    then "a record: each field its kind, a defaulted one carrying its default where it stands" {
+        same(
+            literals("type P = { x: int, tags: List<string> = [], next: P? }\n"),
+            typed(
+                "P",
+                [
+                    field("x", "Kind.Int"),
+                    field("tags", "Kind.List(Kind.Str)", code(40, "[]")),
+                    field("next", "Kind.Opt(Kind.Named(\"P\", []))"),
+                ],
+            ),
+        )
+    }
+    then "a field carries the `///` lines written right before it as its doc, a plain comment above them left out" {
+        same(
+            literals("type P = {\n    // a note\n    /// The x.\n    ///Two lines.\n    x: int,\n    y: int,\n}\n"),
+            typed(
+                "P",
+                [
+                    "Field { name: \"x\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: false, doc: ${quoted("The x.\nTwo lines.")} }",
+                    field("y", "Kind.Int"),
+                ],
+            ),
+        )
+    }
+    then "a component member carries its doc as a record field does" {
+        same(
+            literals("component c {\n    /// How many.\n    n: int = 1\n}\n"),
+            "Type { name: \"c\", fields: [Field { name: \"n\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: true, default: ${code(45, "1")}, doc: ${quoted("How many.")} }], variants: [], at: null, module: \"\", exported: false, params: [] }",
+        )
+    }
+    then "a generic record: a parameter is a variable" {
+        same(
+            literals("type B<T> = { v: T, m: Map<string, Cell<T>> }\n"),
+            typed(
+                "B",
+                [
+                    field("v", "Kind.Var(\"T\")"),
+                    field("m", "Kind.Map(Kind.Str, Kind.Cell(Kind.Var(\"T\")))"),
+                ],
+                [],
+                ["T"],
+            ),
+        )
+    }
+    then "an enum: a payload's field named by its word, else by its place as a binder (`_1`)" {
+        same(
+            literals("enum E {\n    A\n    B(n: int, string)\n}\n"),
+            typed(
+                "E",
+                [],
+                [
+                    "Variant { name: \"A\", payload: [], at: null, fields: [] }",
+                    "Variant { name: \"B\", payload: [Kind.Int.spelled(), Kind.Str.spelled()], at: null, fields: [${field("n", "Kind.Int")}, ${field("_1", "Kind.Str")}] }",
+                ],
+            ),
+        )
+    }
+    then "a fn: each seat its kind, a written one marked, the answer a Result or void" {
+        same(
+            literals(
+                "fn f(mut a: Bytes, g: fn(int) -> bool) -> Result<int, string> { .Ok(1) }\nfn h() {}\n",
+            ),
+            "Fn { name: \"f\", params: [Param { name: \"a\", ty: Kind.Bytes.spelled(), mutable: true, settled: false, at: null, kind: Kind.Bytes }, Param { name: \"g\", ty: Kind.Fn([Seat { kind: Kind.Int, mutable: false, settled: false }], Kind.Bool).spelled(), mutable: false, settled: false, at: null, kind: Kind.Fn([Seat { kind: Kind.Int, mutable: false, settled: false }], Kind.Bool) }], answer: Kind.Result(Kind.Int, Kind.Str).spelled(), at: null, answers: Kind.Result(Kind.Int, Kind.Str) }\nFn { name: \"h\", params: [], answer: Kind.Void.spelled(), at: null, answers: Kind.Void }",
+        )
+    }
+    then "a component is a `Type` over each member written as a word and a type, its annotations kept" {
+        same(
+            literals("component c {\n    @column a: int\n    b: string = \"x\"\n}\n"),
+            "Type { name: \"c\", fields: [Field { name: \"a\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: false, marks: [Mark { name: \"column\", args: [], at: null }], annotations: [Annotation { name: \"column\", args: [], at: null }] }, Field { name: \"b\", ty: Kind.Str.spelled(), at: null, kind: Kind.Str, defaulted: true, default: ${code(49, "\"x\"")} }], variants: [], at: null, module: \"\", exported: false, params: [] }",
+        )
+    }
+    then "a field carries each annotation written on it, by its name and its arguments, as a mark and as an annotation" {
+        same(
+            literals("type T = { @column @parts(\"a\", b) k: int }\n"),
+            "Type { name: \"T\", fields: [Field { name: \"k\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: false, marks: [Mark { name: \"column\", args: [], at: null }, Mark { name: \"parts\", args: [\"a\", \"b\"], at: null }], annotations: [Annotation { name: \"column\", args: [], at: null }, Annotation { name: \"parts\", args: [\"a\", \"b\"], at: null }] }], variants: [], at: null, module: \"\", exported: false, params: [] }",
+        )
+    }
+    then "a field mark's named argument is its label and value, apart from its positional arguments" {
+        same(
+            literals("type T = { @index(queue, present: in_line) due: int }\n"),
+            "Type { name: \"T\", fields: [Field { name: \"due\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: false, marks: [Mark { name: \"index\", args: [\"queue\"], at: null, named: [MarkArg { label: \"present\", value: \"in_line\" }] }], annotations: [Annotation { name: \"index\", args: [\"queue\"], at: null, named: [MarkArg { label: \"present\", value: \"in_line\" }] }] }], variants: [], at: null, module: \"\", exported: false, params: [] }",
+        )
+    }
+    then "a mark's variant argument is the variant's name, positional or named, as `@attr(.Label)` reads it" {
+        same(
+            literals("type T = { @attr(.Label, web: .Click) k: int }\n"),
+            "Type { name: \"T\", fields: [Field { name: \"k\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: false, marks: [Mark { name: \"attr\", args: [\"Label\"], at: null, named: [MarkArg { label: \"web\", value: \"Click\" }] }], annotations: [Annotation { name: \"attr\", args: [\"Label\"], at: null, named: [MarkArg { label: \"web\", value: \"Click\" }] }] }], variants: [], at: null, module: \"\", exported: false, params: [] }",
+        )
+    }
+    then "a component's head seats are fields, a stateful one's unmarked seat a prop, a `state` member a place and an event a field that says its seats" {
+        same(
+            literals("component c(@attr(.L) label: string, title: string) {\n    state open: bool\n    @sets(open) on change(v: bool)\n}\n"),
+            "Type { name: \"c\", fields: [Field { name: \"label\", ty: Kind.Str.spelled(), at: null, kind: Kind.Str, defaulted: false, marks: [Mark { name: \"attr\", args: [\"L\"], at: null }], annotations: [Annotation { name: \"attr\", args: [\"L\"], at: null }] }, Field { name: \"title\", ty: Kind.Str.spelled(), at: null, kind: Kind.Str, defaulted: false, state: true, prop: true }, Field { name: \"open\", ty: Kind.Bool.spelled(), at: null, kind: Kind.Bool, defaulted: false, state: true }, Field { name: \"change\", ty: Kind.Unspelled(\"\").spelled(), at: null, kind: Kind.Unspelled(\"\"), defaulted: false, says: [Param { name: \"v\", ty: Kind.Bool.spelled(), mutable: false, settled: false, at: null, kind: Kind.Bool }], marks: [Mark { name: \"sets\", args: [\"open\"], at: null }], annotations: [Annotation { name: \"sets\", args: [\"open\"], at: null }] }], variants: [], at: null, module: \"\", exported: false, params: [] }",
+        )
+    }
+    then "a `dyn` is the trait it is known by, inside a list as alone" {
+        same(
+            literals("type T = { items: List<dyn View>, one: dyn View }\n"),
+            typed("T", [field("items", "Kind.List(Kind.Dyn(\"View\"))"), field("one", "Kind.Dyn(\"View\")")]),
+        )
+    }
+    then "a record and a component name each record they spread in, as written" {
+        same(
+            literals("type T = { k: int, ..S }\ncomponent c {\n    ..Box\n    a: int\n}\n"),
+            "Type { name: \"T\", fields: [${field("k", "Kind.Int")}], variants: [], at: null, module: \"\", exported: false, params: [], spreads: [\"S\"] }\nType { name: \"c\", fields: [${field("a", "Kind.Int")}], variants: [], at: null, module: \"\", exported: false, params: [], spreads: [\"Box\"] }",
+        )
+    }
+    then "a record's and a fn's own annotations are its `Type`'s and its `Fn`'s, each argument as written — what `@keyed` beside `@Relation` reads" {
+        same(
+            [
+                site_literal("@Relation\n@keyed(\"a\", \"b\")\ntype T = { a: int, b: int }\n") ?? "-",
+                site_literal("@query\nfn f() {}\n") ?? "-",
+            ]
+                .join("\n"),
+            [
+                typed(
+                    "T",
+                    [field("a", "Kind.Int"), field("b", "Kind.Int")],
+                    [],
+                    [],
+                    [annotation("Relation"), annotation("keyed", ["a", "b"])],
+                ),
+                "Fn { name: \"f\", params: [], answer: Kind.Void.spelled(), at: null, answers: Kind.Void, annotations: [${annotation("query")}] }",
+            ]
+                .join("\n"),
+        )
+    }
+    then "an annotation carries, as its `key`, the identity its site keys it under; one keyed under none carries none" {
+        let text = "type T = { @column @parts(\"a\") k: int }\n"
+        mut keys: Map<int, EngineHash> = {}
+        keys.set(annotations_written(text)[0].at, hash("column".bytes()))
+        let k = hash("column".bytes()).spelled()
+        same(
+            site_literal(text, null, AvraSiteTypes { keys: keys }) ?? "-",
+            typed(
+                "T",
+                [
+                    "Field { name: \"k\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: false, marks: [Mark { name: \"column\", args: [], at: null, key: \"${k}\" }, Mark { name: \"parts\", args: [\"a\"], at: null }], annotations: [Annotation { name: \"column\", args: [], at: null, key: \"${k}\" }, Annotation { name: \"parts\", args: [\"a\"], at: null }] }",
+                ],
+            ),
+        )
+    }
+    then "a `Type` is exported as its declaration is: an exported record's is, a private record's and enum's are not" {
+        same(
+            literals("export type E = { k: int }\ntype P = { k: int }\nenum Q {\n    A\n}\n")
+                .split("\n")
+                .filter(it.starts_with("Type"))
+                .map("${it.contains("exported: true")}")
+                .join(" "),
+            "true false false",
+        )
+    }
+    then "a statement and a const are no site; a named type over a shape is one, its shape the `over`" {
+        same(
+            literals("let x = 1\nconst C: int = 2\ntype N = int\n"),
+            "-\n-\nType { name: \"N\", fields: [], variants: [], at: null, module: \"\", exported: false, params: [], over: Kind.Int }",
+        )
+    }
+}
+
+/// Where a tool writes its answers, in these cases.
+const ANSWERS: string = "/answers"
+
+const DIRECTIVE_RECIPE: AvraAnswerRecipe = AvraAnswerRecipe { woven: "made.woven()" }
+const DERIVED_RECIPE: AvraAnswerRecipe = AvraAnswerRecipe {
+    woven: "woven_joined(made.made.map(it.woven()), \"\\n\\n\")",
+}
+const DECLARED_RECIPE: AvraAnswerRecipe = AvraAnswerRecipe {
+    woven: "woven_joined(made.made.map(it.woven()), \"\\n\\n\")",
+    refusal: "if made.problems.is_empty() { null } else { made.problems.map(it.message).join(\"\\n\") }",
+}
+
+/// `@std/meta`'s own source, from this package's root as the runner stands every spec.
+fn real_meta() -> string {
+    match read_text("../std-meta/src/meta.av") {
+        .Ok(t) -> t,
+        .Err(e) -> {
+            avra_trap(
+                "a spec reads @std/meta from ../std-meta/src/meta.av and cannot: ${e.describe().message}",
+            )
+            ""
+        },
+    }
+}
+
+/// A recipe as one string: its woven expression, then its refusal or `none`.
+fn recipe_shown(r: AvraAnswerRecipe?) -> string {
+    if r == null { return "none" }
+    let one = r!
+    "${one.woven} | ${one.refusal ?? "none"}"
+}
+
+extern fn avra_trap(message: string)
+
+/// The types `text` declares in the package `package`, as an ask that names `names` of them reaches them.
+fn reached(package: string, text: string, names: List<string>) -> AvraTypeReach {
+    ctx.engine.buffered(EnginePlace.Package(package).at("src/t.av"), text)
+    AvraPackage { name: package }.list(AvraSources { root: "src", paths: ["src/t.av"] })
+    AvraTypeReach
+        .Site(
+            AvraPackageFile { package: package, file: AvraSourceFile.Written("src/t.av") },
+            names,
+            null,
+        )
+}
+
+spec "meta literal — a generator's tool" {
+    then "the recipe is read from the real `@std.meta` declarations" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), real_meta())
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        same(
+            [
+                recipe_shown(answer_recipe(avra_head("Directive", "@std.meta", ""))),
+                recipe_shown(answer_recipe(avra_head("Derived", "@std.meta", ""))),
+                recipe_shown(answer_recipe(avra_head("Declared", "@std.meta", ""))),
+                recipe_shown(answer_recipe(avra_head("NoRecipe", "@std.meta", ""))),
+            ]
+                .join(" | "),
+            "made.woven() | none | woven_joined(made.made.map(it.woven()), \"\\n\\n\") | none | woven_joined(made.made.map(it.woven()), \"\\n\\n\") | if made.problems.is_empty() { null } else { made.problems.map(it.message).join(\"\\n\") } | none",
+        )
+    }
+    then "its entry calls the generator on its site's literal, from the module the annotation's `use` names, and writes what it made to its answer's file" {
+        same(
+            (tool_entry(
+                AvraGeneratorAsk {
+                    package: "@q.gen",
+                    name: "gen",
+                    site: "@gen\ntype T = { k: int }",
+                    module: ["gen"],
+                    answer: avra_head("Directive", "@std.meta", ""),
+                    recipe: DIRECTIVE_RECIPE,
+                    call: AvraGeneratorCall.Named,
+                },
+                ANSWERS,
+            ) ?? "-")
+                .split("\n")
+                .filter(
+                    (l) -> l.starts_with("use ") ||
+                        l.starts_with("fn made") ||
+                        l.starts_with("    let made") ||
+                        l.starts_with("    .Ok") ||
+                        l.starts_with("answered("),
+                )
+                .join(" | "),
+            "use @std.io.{write_text} | use @std.meta.{Annotation, Code, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Type, Variant, Woven, woven_joined} | use @std.errors.{Loc} | use @q.gen.gen.{gen as g0} | fn made_0() -> Result<Woven, string> { |     let made = g0(${typed("T", [field("k", "Kind.Int")], [], [], [annotation("gen")])}) |     .Ok(made.woven()) | answered(\"/answers/0.made\", \"/answers/0.refused\", \"/answers/0.runs\", made_0())",
+        )
+    }
+    then "two generators of one name from two modules stand apart in one tool" {
+        let one = AvraGeneratorAsk {
+            package: "@q.a",
+            name: "Columns",
+            site: "@Columns\ntype T = { k: int }",
+            answer: avra_head("Directive", "@std.meta", ""),
+            recipe: DIRECTIVE_RECIPE,
+            call: AvraGeneratorCall.Member("derive"),
+        }
+        let two = one with { package: "@q.b" }
+        same(
+            (batch_entry([one, two], ANSWERS) ?? "-")
+                .split("\n")
+                .filter((l) -> l.starts_with("use @q") || l.contains("let made"))
+                .map(it.trim())
+                .join(" | "),
+            "use @q.a.{Columns as g0} | use @q.b.{Columns as g1} | let made = g0.derive(${typed("T", [field("k", "Kind.Int")], [], [], [annotation("Columns")])}) | let made = g1.derive(${typed("T", [field("k", "Kind.Int")], [], [], [annotation("Columns")])})",
+        )
+    }
+    then "two generators of one module stand apart in one tool, each its own name" {
+        let one = AvraGeneratorAsk {
+            package: "@q.a",
+            name: "Encoded",
+            site: "@Encoded\ntype T = { k: int }",
+            answer: avra_head("Directive", "@std.meta", ""),
+            recipe: DIRECTIVE_RECIPE,
+            call: AvraGeneratorCall.Member("derive"),
+        }
+        let two = one with { name: "Relation" }
+        same(
+            (batch_entry([one, two], ANSWERS) ?? "-")
+                .split("\n")
+                .filter((l) -> l.starts_with("use @q"))
+                .join(" | "),
+            "use @q.a.{Encoded as g0} | use @q.a.{Relation as g1}",
+        )
+    }
+    then "a generator answering a list answers each item it made" {
+        same(
+            tool_entry(
+                AvraGeneratorAsk {
+                    package: "@q.gen",
+                    name: "gen",
+                    site: "@gen\ntype T = { k: int }",
+                    module: ["gen"],
+                    answer: avra_head("Directive", "@std.meta", ""),
+                    recipe: DIRECTIVE_RECIPE,
+                    many: true,
+                    call: AvraGeneratorCall.Named,
+                },
+                ANSWERS,
+            )!
+                .split("\n")
+                .find((l) -> l.trim().starts_with(".Ok")) ?? "-",
+            "    .Ok(woven_joined(made.map((made) -> made.woven()), \"\\n\\n\"))",
+        )
+    }
+    then "a generator answering a `Derived` makes a tool, with no table to name it" {
+        let entry = tool_entry(
+            AvraGeneratorAsk {
+                package: "@q.gen",
+                name: "gen",
+                site: "@gen\ntype T = { k: int }",
+                module: ["gen"],
+                answer: avra_head("Derived", "@std.meta", ""),
+                recipe: DERIVED_RECIPE,
+                call: AvraGeneratorCall.Named,
+            },
+            ANSWERS,
+        )!
+        same(
+            entry
+                .split("\n")
+                .map(it.trim())
+                .filter((l) -> l.starts_with("let refused") || l.starts_with(".Ok(woven"))
+                .join(" | "),
+            ".Ok(woven_joined(made.made.map(it.woven()), \"\\n\\n\"))",
+        )
+    }
+    then "an answer type with no recipe refuses, and is never dropped" {
+        let entry = tool_entry(
+            AvraGeneratorAsk {
+                package: "@q.gen",
+                name: "gen",
+                site: "@gen\ntype T = { k: int }",
+                module: ["gen"],
+                answer: avra_head("NoRecipe", "@std.meta", ""),
+                call: AvraGeneratorCall.Named,
+            },
+            ANSWERS,
+        ) ?? "-"
+        same("${entry.contains("has no recipe")} ${entry.contains("NoRecipe")}", "true true")
+    }
+    then "a generator answering a `Declared` that refuses answers the refusal, never what it made" {
+        let entry = tool_entry(
+            AvraGeneratorAsk {
+                package: "@q.gen",
+                name: "gen",
+                site: "@gen\ntype T = { k: int }",
+                module: ["gen"],
+                answer: avra_head("Declared", "@std.meta", ""),
+                recipe: DECLARED_RECIPE,
+                call: AvraGeneratorCall.Named,
+            },
+            ANSWERS,
+        )!
+        same(
+            entry.split("\n").filter((l) -> l.contains("refused")).map(it.trim()).join(" | "),
+            "let refused = if made.problems.is_empty() { null } else { made.problems.map(it.message).join(\"\\n\") } | if refused != null { return .Err(refused!) } | fn answered(made: string, refused: string, runs: string, answer: Result<Woven, string>) { | .Err(said) -> { let _ = write_text(refused, said) catch \"\" } | answered(\"/answers/0.made\", \"/answers/0.refused\", \"/answers/0.runs\", made_0())",
+        )
+    }
+    then "two asks of one batch whose types share a name are each handed their own, never each other's" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = batch_entry(
+            [
+                AvraGeneratorAsk {
+                    package: "@q.gen",
+                    name: "gen",
+                    site: "@gen\ntype A = { t: Tree }",
+                    module: ["gen"],
+                    answer: avra_head("Directive", "@std.meta", ""),
+                    recipe: DIRECTIVE_RECIPE,
+                    call: AvraGeneratorCall.Named,
+                    reach: reached("@q.a", "type Tree = { rec: int }\n", ["Tree"]),
+                },
+                AvraGeneratorAsk {
+                    package: "@q.gen",
+                    name: "gen",
+                    site: "@gen\ntype B = { t: Tree }",
+                    module: ["gen"],
+                    answer: avra_head("Directive", "@std.meta", ""),
+                    recipe: DIRECTIVE_RECIPE,
+                    call: AvraGeneratorCall.Named,
+                    reach: reached("@q.b", "enum Tree { Leaf(n: int) }\n", ["Tree"]),
+                },
+            ],
+            ANSWERS,
+        )!
+        same(
+            entry
+                .split("\n")
+                .filter(it.trim().starts_with("avra_types_given"))
+                .map((l) -> "${l.contains("rec")} ${l.contains("Leaf")}")
+                .join(" | "),
+            "true false | false true",
+        )
+    }
+    then "its entry hands the runtime each type its site reaches, as `type_named` answers it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            tool_entry(
+                AvraGeneratorAsk {
+                    package: "@q.gen",
+                    name: "gen",
+                    site: "@gen\ntype T = { k: int }",
+                    module: ["gen"],
+                    answer: avra_head("Directive", "@std.meta", ""),
+                    recipe: DIRECTIVE_RECIPE,
+                    call: AvraGeneratorCall.Named,
+                    reach: reached("@q.a", "type T = { k: int }\n\ntype U = { n: int }\n", ["T", "U"]),
+                },
+                ANSWERS,
+            )!
+                .split("\n")
+                .find((l) -> l.trim().starts_with("avra_types_given")) ?? "-",
+            "    avra_types_given([${typed("T", [field("k", "Kind.Int")])}, ${typed("U", [field("n", "Kind.Int")])}])"
+                .replace("module: \"\"", "module: \"@q.a\""),
+        )
+    }
+    then "its entry hands the runtime each fn its site's annotations name, under its identity, as `decl` answers it" {
+        let named = "Kind.Named(\"Named\", [])"
+        let marker = "Kind.Named(\"Marker\", [])"
+        same(
+            tool_entry(
+                AvraGeneratorAsk {
+                    package: "@q.gen",
+                    name: "gen",
+                    site: "@gen\ntype T = { k: int }",
+                    module: ["gen"],
+                    answer: avra_head("Directive", "@std.meta", ""),
+                    recipe: DIRECTIVE_RECIPE,
+                    call: AvraGeneratorCall.Named,
+                    fns: [
+                        AvraGivenFn {
+                            key: hash("tag".bytes()),
+                            sited: AvraSited { text: "fn tag(d: Named) -> Marker { Marker {} }", home: "" },
+                        },
+                    ],
+                },
+                ANSWERS,
+            )!
+                .split("\n")
+                .find((l) -> l.trim().starts_with("avra_fns_given")) ?? "-",
+            "    avra_fns_given([\"${hash("tag".bytes()).spelled()}\"], [Fn { name: \"tag\", params: [Param { name: \"d\", ty: ${named}.spelled(), mutable: false, settled: false, at: null, kind: ${named} }], answer: ${marker}.spelled(), at: null, answers: ${marker} }])",
+        )
+    }
+    then "a site no generator reads, or an answer that is not `@std.meta`'s, has no tool" {
+        same(
+            "${tool_entry(AvraGeneratorAsk { package: "@q.gen", name: "gen", site: "let x = 1", answer: avra_head("Directive", "@std.meta", ""), recipe: DIRECTIVE_RECIPE, call: AvraGeneratorCall.Named }, ANSWERS) ?? "-"} ${tool_entry(AvraGeneratorAsk { package: "@q.gen", name: "gen", site: "type T = { k: int }", answer: avra_head("Directive", "@q.gen", ""), call: AvraGeneratorCall.Named }, ANSWERS) ?? "-"}",
+            "- -",
+        )
+    }
+}
+
+/// What is refused of a generator that reads `field` of the fn it is handed, over the real `@std/meta`: each that names
+/// the field.
+fn reading_of_fn(field: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), real_meta())
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@q.gen").at("src/gen.av"),
+            "use @std.meta.{Fn}\n\nexport fn read(f: Fn) -> string { \"\${f.${field}}\" }\n",
+        )
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    let gen = AvraPackage { name: "@q.gen" }
+    gen.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    "${field}: ${gen.checked().filter(it.voice.said.contains("`${field}`")).length}"
+}
+
+/// The literal of the fn `f` with the body `body`, its places told.
+fn placed_fn(body: string) -> string {
+    let site = "/// It.\n@tag(3)\nfn f(a: int) -> string ${body}"
+    site_literal(site, null, AvraSiteTypes { file: "a.av" }) ?? "-"
+}
+
+spec "meta literal — a fn's body is nothing a generator reads" {
+    then "a generator that reads one is refused, where one that reads the answer beside it is not" {
+        same("${reading_of_fn("body")} ${reading_of_fn("answer")}", "body: 1 answer: 0")
+    }
+    then "its literal, places and all, is one whatever the body holds" {
+        let one = placed_fn("{ \"a\" }")
+        same(
+            "${one.contains("hi: ")} ${one == placed_fn("{\n    /// Of it.\n    let b = \"b\"\n    b\n}")}",
+            "true true",
+        )
+    }
+}
+
+spec "meta literal — attacks" {
+    then "an empty record and a one-variant enum hold nothing more than they write" {
+        same(
+            literals("type Z = {}\nenum O { A }\n"),
+            "${typed("Z", [])}\n${typed("O", [], ["Variant { name: \"A\", payload: [], at: null, fields: [] }"])}",
+        )
+    }
+    then "a generic fn: its parameter is a variable in every seat it stands in" {
+        same(
+            literals("fn id<T>(x: T, xs: List<T?>) -> T { x }\n"),
+            "Fn { name: \"id\", params: [Param { name: \"x\", ty: Kind.Var(\"T\").spelled(), mutable: false, settled: false, at: null, kind: Kind.Var(\"T\") }, Param { name: \"xs\", ty: Kind.List(Kind.Opt(Kind.Var(\"T\"))).spelled(), mutable: false, settled: false, at: null, kind: Kind.List(Kind.Opt(Kind.Var(\"T\"))) }], answer: Kind.Var(\"T\").spelled(), at: null, answers: Kind.Var(\"T\") }",
+        )
+    }
+    then "a seat written with no type reads as unspelled" {
+        same(
+            literals("fn f(x) {}\n"),
+            "Fn { name: \"f\", params: [Param { name: \"x\", ty: Kind.Unspelled(\"\").spelled(), mutable: false, settled: false, at: null, kind: Kind.Unspelled(\"\") }], answer: Kind.Void.spelled(), at: null, answers: Kind.Void }",
+        )
+    }
+    then "a declared name over arguments is named, each argument its kind" {
+        same(
+            literals("type W = { d: Dead<int, string> }\n"),
+            typed("W", [field("d", "Kind.Named(\"Dead\", [Kind.Int, Kind.Str])")]),
+        )
+    }
+}
+
+spec "meta literal — an alias is the type it stands for" {
+    then "a field written in an alias the site reaches is that type's kind, through an alias of an alias and over arguments" {
+        same(
+            site_literal(
+                "type T = { k: Kind, ks: Many<Kind>, n: Named }\n",
+                null,
+                site_types(
+                    [
+                        "alias Kind = Word\n",
+                        "alias Word = int\n",
+                        "alias Many<E> = List<E?>\n",
+                        "type Named = int\n",
+                    ],
+                ),
+            ) ?? "-",
+            typed(
+                "T",
+                [
+                    field("k", "Kind.Int"),
+                    field("ks", "Kind.List(Kind.Opt(Kind.Int))"),
+                    field("n", "Kind.Named(\"Named\", [])"),
+                ],
+            ),
+        )
+    }
+    then "an alias that reaches itself stops at its own name" {
+        same(
+            site_literal("type T = { a: A }\n", null, site_types(["alias A = List<A>\n"])) ?? "-",
+            typed("T", [field("a", "Kind.List(Kind.Named(\"A\", []))")]),
+        )
+    }
+}
+
+spec "meta literal — a rule annotation's call" {
+    then "a rule carries its call template; one no rule matches carries none" {
+        let text = "type T = { @range(13, 130) age: int, @secret pin: string }\n"
+        let marks = annotations_written(text)
+        let rule = hash("range".bytes())
+        let other = hash("secret".bytes())
+        mut keys: Map<int, EngineHash> = {}
+        keys.set(marks[0].at, rule)
+        keys.set(marks[1].at, other)
+        let literal = site_literal(text, null, AvraSiteTypes { keys: keys, rules: [rule] }) ?? "-"
+        same(
+            "${literal.contains(", call: [\"range(\", \", 13, 130)\"]")} ${literal.contains(", call: [\"secret(\"")}",
+            "true false",
+        )
+    }
+}
+
+spec "meta literal — a type carries the traits it implements" {
+    then "the impls handed with a type stand in its literal" {
+        same(
+            "${site_literal("type P = { x: int }", null, AvraSiteTypes { impls: ["Eq", "Show"] })!.contains("impls: [\"Eq\", \"Show\"]")}",
+            "true",
+        )
+    }
+    then "a type that implements none writes no impls" {
+        same("${site_literal("type P = { x: int }")!.contains("impls")}", "false")
+    }
+}

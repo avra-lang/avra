@@ -1,0 +1,144 @@
+//! ABSENCE'S WARNINGS: each question asked of a value that is always absent, or never is. A type does not tell the first:
+//! `null` is typed by what it fills. So a value is always absent where it is written `null`, or is read by the name an
+//! immutable `let` gave one — a `T?` that happens to hold nothing is neither.
+//!
+//! COST: one walk down to the value asked, and one look for the `let` of each name on the way.
+use @std.syntax.{NULLABLE}
+use avra.{
+    AVRA,
+    AvraLet_,
+    AvraMatch_,
+    AvraPattern,
+    AvraPostfix,
+    AvraPrimary,
+    parse_avra_rule_id_binary,
+    parse_avra_rule_id_coalesced,
+    parse_avra_rule_id_grouped,
+    parse_avra_rule_id_let_,
+    parse_avra_rule_id_match_,
+    parse_avra_rule_id_pattern,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_primary,
+}
+use features.absence.voices.{
+    ABSENCE_BOUND,
+    ABSENCE_COALESCED,
+    ABSENCE_COMPARED,
+    ABSENCE_FORCED,
+    ABSENCE_NEVER,
+    ABSENCE_TRIED,
+}
+use items.{AvraVoice, avra_shown}
+use laws.{AvraFault, warning}
+use types.{AvraTypedFile}
+
+/// Whether the operation `e` of `t` is one of `glyphs`, each an operator of one token.
+fn operates(t: AvraTypedFile, e: int, glyphs: List<string>) -> bool {
+    let kinds = t.meant.tree.operator_kinds(e)
+    kinds.length == 1 && glyphs.any((g) -> AVRA.lexicon.literal_named(g) == kinds[0])
+}
+
+/// `voice` said at `e`, where it is always absent.
+fn absent_said(t: AvraTypedFile, e: int, voice: AvraVoice) -> List<AvraFault> { if t.always_absent(e) { [AvraFault { at: e, voice: voice }] } else { [] } }
+
+/// A `??` whose left side is always absent.
+@warning(parse_avra_rule_id_coalesced)
+fn coalesced_always(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let left? = t.meant.tree.nodes_in(e).first() else { return [] }
+    if operates(t, e, ["??"]) { absent_said(t, left, ABSENCE_COALESCED.said({})) } else { [] }
+}
+
+/// A `!` or a `?` right after what is always absent.
+@warning(parse_avra_rule_id_postfix)
+fn insisted_always(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let p = AvraPostfix { tree: t.meant.tree, at: e }
+    let value? = p.primary() else { return [] }
+    let step? = p.step().first() else { return [] }
+    when {
+        step.forced() != null -> absent_said(t, value.at, ABSENCE_FORCED.said({}))
+        step.tried() != null -> absent_said(t, value.at, ABSENCE_TRIED.said({}))
+        _ -> []
+    }
+}
+
+/// An `==` or a `!=` with `null` whose other side is always absent too, or is of a type that never is.
+@warning(parse_avra_rule_id_binary)
+fn compared_always(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let sides = t.meant.tree.nodes_in(e)
+    if sides.length != 2 || !operates(t, e, ["==", "!="]) { return [] }
+    let absent = sides.filter((s) -> t.always_absent(s))
+    if absent.length == 2 { return [AvraFault { at: sides[0], voice: ABSENCE_COMPARED.said({}) }] }
+    let other? = sides.find((s) -> !absent.contains(s) && !absent.is_empty()) else { return [] }
+    if t.may_be_absent(other) { return [] }
+    [
+        AvraFault {
+            at: other,
+            voice: ABSENCE_NEVER.said({"t": avra_shown(t.typed.type_at(other))}),
+        },
+    ]
+}
+
+/// A `let v? = … else` over what is always absent.
+@warning(parse_avra_rule_id_let_)
+fn bound_never(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let l = AvraLet_ { tree: t.meant.tree, at: e }
+    let value? = l.expr() else { return [] }
+    if l.present() == null { return [] }
+    absent_said(t, value.at, ABSENCE_BOUND.said({"name": l.bound()?.written() ?? ""}))
+}
+
+/// A `match` over what is always absent, one of whose arms binds what is there.
+@warning(parse_avra_rule_id_match_)
+fn matched_never(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let m = AvraMatch_ { tree: tree, at: e }
+    let value? = m.expr() else { return [] }
+    let binder? = (m.arms()?.arm() ?? [])
+        .flat_map((a) -> tree.nodes_in(a.at).filter((n) -> tree.rule_of(n) == parse_avra_rule_id_pattern))
+        .map((p) -> AvraPattern { tree: tree, at: p })
+        .find(it.present() != null) else { return [] }
+    absent_said(t, value.at, ABSENCE_BOUND.said({"name": binder.bound()?.written() ?? ""}))
+}
+
+export impl AvraTypedFile {
+    /// Whether the value `e` is absent whatever the program does: `null`, in parentheses or not, or a name an immutable
+    /// `let` gave one.
+    fn always_absent(e: int) -> bool {
+        let tree = self.meant.tree
+        if tree.rule_of(e) == parse_avra_rule_id_primary {
+            let p = AvraPrimary { tree: tree, at: e }
+            if p.nil() != null { return true }
+            if p.name() != null { return self.names_absence(e) }
+        }
+        let inside = tree.nodes_in(e)
+        if inside.length != 1 { return false }
+        (tree.rule_of(e) == parse_avra_rule_id_grouped || tree.operator_kinds(e).is_empty()) &&
+            self.always_absent(inside[0])
+    }
+
+    /// Whether the name the node `e` alone reads is an immutable `let`'s whose value is always absent.
+    fn names_absence(e: int) -> bool {
+        let tree = self.meant.tree
+        let read? = self
+            .resolved
+            .find((r) -> !r.signed() && e - tree.size(e) < r.reference.at && r.reference.at <= e) else { return false }
+        let around? = tree.around(read.definition) else { return false }
+        if tree.rule_of(around) != parse_avra_rule_id_let_ { return false }
+        let l = AvraLet_ { tree: tree, at: around }
+        let value? = l.expr() else { return false }
+        l.mutable() == null &&
+            l.present() == null &&
+            l.bound()?.at == read.definition &&
+            self.always_absent(value.at)
+    }
+
+    /// Whether the value `e` may be absent, as its type tells where it is read: a nullable, by its own name or through each
+    /// name it wears; a type parameter, which a nullable may fill; or one typing did not settle.
+    fn may_be_absent(e: int) -> bool {
+        let slot = self.typed.slots[e]
+        let terms = self.typed.terms
+        if slot < 0 || !terms.settled(slot) { return true }
+        let head? = terms.head(terms.seen(slot, null)) else { return true }
+        head == NULLABLE || self.binders.binders.any(it.binds_at(e, head.name()))
+    }
+}

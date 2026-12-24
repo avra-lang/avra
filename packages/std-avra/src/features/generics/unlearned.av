@@ -1,0 +1,160 @@
+//! WHAT NOTHING DECIDES: a type parameter no argument, no answer and no written type says, a literal or an instance of a
+//! generic type one of whose parameters no field names, and a binding whose value's type stays open. Lowering refuses such a
+//! value where it lays it out; typing says it here of every body, reached or not.
+//!
+//! One place is said a definition: what reads an undecided value is undecided by it, so the first is the mistake. Nothing
+//! is said where a name the definition reads is itself unknown, which another law says; and beside a value of a type whose
+//! file could not be read, it follows from that.
+use @std.syntax.{SyntaxHead, SyntaxResolved, SyntaxTree, SyntaxType}
+use avra.{
+    AvraFn_,
+    AvraLet_,
+    AvraPostfix,
+    AvraPrimary,
+    AvraSeated_head,
+    AvraTarg,
+    parse_avra_rule_id_expr,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_led,
+    parse_avra_rule_id_led_headed,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_let_,
+    parse_avra_rule_id_param,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_record,
+    parse_avra_rule_id_seated_head,
+    parse_avra_rule_id_targ,
+    parse_avra_rule_id_typed_headed,
+    parse_avra_rule_id_titled,
+}
+use features.generics.voices.{hole_unfilled, undecided_param}
+use items.{AvraCause, AvraVoice}
+use laws.{AvraFault, AvraTelling, law, read_alone}
+use lowers.{enclosing, generic_value, unstatic}
+use members_known.{AvraLayers as KnownLayers}
+use types.{AvraTypedFile}
+use voices.{UNLEARNED}
+
+/// Nothing decides the node `at` of `t`, for the reason `voice`: told last, since what reads a value refused already is
+/// undecided by it, and nowhere beside a name of no type this file knows, which another law says. Beside a value of a type
+/// whose file could not be read it follows from that file's own mistake.
+fn undecided(t: AvraTypedFile, at: int, voice: AvraVoice) -> List<AvraFault> {
+    if t.resolved.any(t.unknown) { return [] }
+    let follows = t.seen.half_known([t.typed.type_at(n) for n in 0..t.typed.slots.length])
+    [AvraFault { at: at, voice: if follows { voice with { cause: AvraCause.Follows } } else { voice }, told: AvraTelling.Last }]
+}
+
+/// The name at `e` of `t`, a generic fn's, one of whose parameters nothing here decides — read without its types written.
+@law(parse_avra_rule_id_primary, parse_avra_rule_id_seated_head)
+fn parameter_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let read = if tree.rule_of(e) == parse_avra_rule_id_primary { AvraPrimary { tree: tree, at: e }.name() } else { AvraSeated_head { tree: tree, at: e }.name() }
+    let name? = read else { return [] }
+    let r? = t.resolved.find((r) -> r.signed() && e - tree.size(e) < r.reference.at && r.reference.at <= e) else { return [] }
+    let head = (t.head)(name)
+    let scheme? = t.seen.signature(head) else { return [] }
+    if scheme.names.is_empty() || t.seen.any(head, (d) -> d.lays || d.shape != null) { return [] }
+    let filled = scheme.ty.matched(t.typed.type_at(r.reference.at))
+    let open? = [n for i, n in scheme.names if filled.get(i) == null || t.left_open(filled.get(i)!)].first() else { return [] }
+    undecided(t, r.reference.at, if read_alone(tree, r.reference.at) { generic_value(name) } else { undecided_param(name, open.replace("'", "")) })
+}
+
+/// The literal or instance at `e` of `t`, of a type one of whose parameters nothing decides.
+@law(parse_avra_rule_id_record, parse_avra_rule_id_instance, parse_avra_rule_id_led, parse_avra_rule_id_led_headed, parse_avra_rule_id_typed_headed, parse_avra_rule_id_titled)
+fn made_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> { if t.left_open(t.typed.type_at(e)) { undecided(t, e, UNLEARNED.said({})) } else { [] } }
+
+/// The binding at `e` of `t`, whose value's type stays open, said at the value.
+@law(parse_avra_rule_id_let_)
+fn bound_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let l = AvraLet_ { tree: t.meant.tree, at: e }
+    let value? = l.expr() else { return [] }
+    let bound? = l.bound() else { return [] }
+    if t.left_open(t.typed.type_at(bound.at)) && !t.undeclared_call(value.at) { undecided(t, value.at, t.off_static(value.at) ?? UNLEARNED.said({})) } else { [] }
+}
+
+/// The path at `e` of `t`, a static fn called on its type's bare name, that leaves a parameter of the type undecided.
+@law(parse_avra_rule_id_postfix)
+fn static_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    if !t.left_open(t.typed.type_at(e)) { return [] }
+    let path = AvraPostfix { tree: t.meant.tree, at: e }
+    let owner? = path.primary()?.name() else { return [] }
+    let steps = path.step()
+    let called? = steps.first()?.named()?.written() else { return [] }
+    let head = (t.head)(owner)
+    if steps.length != 2 || !t.seen.members_of(head, called).any(it.on_type) { return [] }
+    let open? = t.seen.params_of(head).first() else { return [] }
+    undecided(t, e, undecided_param("${owner}.${called}", open))
+}
+
+/// The `_` at `e` of `t`, written where a declaration says a type, but for the failure of the `Result` a fn answers.
+@law(parse_avra_rule_id_targ)
+fn hole_unlearned(t: AvraTypedFile, e: int) -> List<AvraFault> { if AvraTarg { tree: t.meant.tree, at: e }.blank() == null || learned(t.meant.tree, e) { [] } else { [AvraFault { at: e, voice: hole_unfilled(), told: AvraTelling.Instead }] } }
+
+impl AvraTypedFile {
+    /// Whether the reference `r` reads a value whose type this file is not told, or not told whole — an instance another
+    /// definition writes with its type arguments left off learned them there: what it makes undecided is no mistake here.
+    fn unknown(r: SyntaxResolved) -> bool {
+        if !r.signed() { return false }
+        let told = self.typed.type_at(r.reference.at)
+        let head = (self.head)(r.reference.name)
+        if told.is_param() && !self.seen.names_type(head) { return true }
+        self.left_open(told) &&
+            (self.seen.signature(head)?.names?.is_empty() ?? false) &&
+            !self.seen.any(head, (d) -> d.lays || d.shape != null)
+    }
+
+    /// Whether a part of the type `t` is decided by nothing: a parameter its type writes with a default is decided by that.
+    fn left_open(t: SyntaxType) -> bool {
+        let head? = t.head() else { return t.is_param() }
+        if !t.open() { return false }
+        let given = self.seen.answered(head, (e) -> e.defaults) ?? []
+        [a for i, a in t.args() if !a.is_param() || (given.get(i) ?? null) == null].any(self.left_open)
+    }
+
+    /// Whether the value `e` calls on a type's name a member nothing this file reads declares: what it answers is not known
+    /// here, which is no mistake of the binding's.
+    fn undeclared_call(e: int) -> bool {
+        let path? = path_in(self.meant.tree, e) else { return false }
+        let owner? = path.primary()?.name() else { return false }
+        let called? = path.step().first()?.named()?.written() else { return false }
+        let head = (self.head)(owner)
+        self.seen.names_type(head) && self.seen.members_of(head, called).is_empty()
+    }
+
+    /// Why the value `e` is of no type where it calls a method on its type's name that is no `static fn`; none for any other.
+    fn off_static(e: int) -> AvraVoice? {
+        let path? = path_in(self.meant.tree, e) else { return null }
+        let owner? = path.primary()?.name() else { return null }
+        let called? = path.step().first()?.named()?.written() else { return null }
+        let held = self.seen.members_of((self.head)(owner), called)
+        if held.is_empty() || held.any(it.on_type) { null } else { unstatic(owner, called) }
+    }
+}
+
+/// The path the node `e` of `t` is, through each node that holds one alone; none where it is none.
+fn path_in(t: SyntaxTree, e: int) -> AvraPostfix? {
+    if t.rule_of(e) == parse_avra_rule_id_postfix { return AvraPostfix { tree: t, at: e } }
+    let held = t.nodes_in(e)
+    if held.length == 1 { path_in(t, held[0]) } else { null }
+}
+
+/// Whether a body says what the `_` at `e` of `t` stands for: it stands in an expression or a binding, or is the failure of
+/// what a fn answers.
+fn learned(t: SyntaxTree, e: int) -> bool {
+    let around = enclosing(t, e)
+    let holder? = around
+        .find(
+            (n) -> [
+                parse_avra_rule_id_expr,
+                parse_avra_rule_id_let_,
+                parse_avra_rule_id_param,
+                parse_avra_rule_id_fn_,
+            ]
+                .any((r) -> t.rule_of(n) == r),
+        ) else { return false }
+    if t.rule_of(holder) == parse_avra_rule_id_param { return around.any((n) -> t.rule_of(n) == parse_avra_rule_id_expr) }
+    if t.rule_of(holder) != parse_avra_rule_id_fn_ { return true }
+    let answer? = AvraFn_ { tree: t, at: holder }.ty() else { return false }
+    answer.ty_atom().first()?.targs()?.targ()?.get(1)?.at == e
+}

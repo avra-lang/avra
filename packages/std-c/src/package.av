@@ -1,0 +1,159 @@
+//! A PACKAGE'S C: the files under its `src/c/` and `vendor/`, compiled one way, as many at once as the machine has
+//! cores.
+use @std.engine.encoding.{Encoded}
+use @std.engine.files.{EnginePlace, dir_entries, file_octets}
+use @std.engine.marks.{question}
+use @std.hash.{blake3_hex}
+use @std.path.{joined_path}
+use @std.program.saved_derive.{Saved}
+use library.{CLibrary, CLinkage, library_of}
+use object.{CObject, objects_of}
+use refusal.{CRefusal}
+use symbols.{defined_by, twin_among, wanted_by}
+use unit.{CUnit, root_of}
+use way.{CWay}
+
+/// The directories a package's own C stands in, in the order they are compiled.
+export const C_DIRECTORIES: List<string> = ["src/c", "vendor"]
+
+/// What a file that cannot be read is held as. A part of `held` is a digest or this word, which no digest spells.
+const UNREADABLE: string = "unreadable"
+
+/// A package's C, and the way it is compiled.
+@Encoded
+@Saved
+export type CPackage = { name: string, way: CWay = CWay {}, directories: List<string> = C_DIRECTORIES }
+
+impl CPackage {
+    /// Where it stands; none where it is placed nowhere.
+    fn root() -> string? { root_of(self.place()) }
+
+    /// The place its files are read from.
+    fn place() -> EnginePlace { EnginePlace.Package(self.name) }
+
+    /// One of its C files.
+    fn unit(path: string) -> CUnit { CUnit { file: self.place().at(path), way: self.way } }
+
+    /// Its C files, in name order; none of a package placed nowhere.
+    fn units() -> List<CUnit> { [self.unit(f) for f in self.files() if f.ends_with(".c")] }
+
+    /// The refusal a package holding no C file earns; absent where it holds one.
+    fn unfilled() -> CRefusal? {
+        if self.units().is_empty() { CRefusal.Empty(self.name, self.root() ?? "", self.directories) } else { null }
+    }
+
+    /// Every file in its own directories, from where it stands.
+    fn files() -> List<string> {
+        [joined_path(d, e.name) for d in self.directories for e in dir_entries(self.place().at(d)) ?? [] if !e.dir]
+    }
+
+    /// Everything in its own directories, as one digest: each file's name and what it holds, an unreadable file
+    /// held apart from every readable one.
+    fn held() -> string { digest_of([p for f in self.files() for p in [f, self.octets_digest(f)]]) }
+
+    /// The digest of what the file at `path` holds; `UNREADABLE` where it cannot be read.
+    fn octets_digest(path: string) -> string {
+        let octets? = file_octets(self.place().at(path)) else { return UNREADABLE }
+        blake3_hex(octets)
+    }
+
+    /// Its objects, compiled as many at once as the machine has cores, or what was refused.
+    fn objects() -> List<Result<CObject, CRefusal>> {
+        objects_of(self.units())
+    }
+
+    /// What it compiles to, as one digest: each C file and its object, so an edit no object says is none; everything it
+    /// holds where one is refused, which no link takes.
+    fn compiled() -> string {
+        let units = self.units()
+        let made = [o.digest() for o in self.made()]
+        if made.length < units.length { return self.held() }
+        digest_of([p for i, u in units for p in [u.file.path, made[i]]])
+    }
+
+    /// The objects that were made.
+    fn made() -> List<CObject> { [o for r in self.objects() for o in made_of(r)] }
+
+    /// What was refused.
+    fn refusals() -> List<CRefusal> { [e for r in self.objects() for e in refusal_of(r)] }
+
+    /// Whether every file of it compiles.
+    fn compiles() -> bool { self.refusals().is_empty() }
+
+    /// What a link names of it, or a run opens; refused where it holds no C file.
+    fn library(linkage: CLinkage) -> Result<CLibrary, CRefusal> {
+        let empty = self.unfilled()
+        if empty != null { fail empty! }
+        let objects = [o? for o in self.objects()]
+        library_of(objects, linkage, self.way)
+    }
+
+    /// Every name it defines for another to use; absent where nothing here reads an object.
+    fn defines() -> List<string>? { defined_by(self.made(), self.way) }
+
+    /// The first name two of its own files define, refused; none where every file's names are its own, or one does not compile.
+    fn twin() -> CRefusal? {
+        let units = self.units()
+        let made = self.made()
+        if made.length < units.length { return null }
+        let t? = twin_among(made.map(it.blob()), self.way) else { return null }
+        CRefusal.TwiceIn(self.name, t.name, units[t.first].file.path, units[t.second].file.path)
+    }
+
+    /// The first of its files that defines `name`; none where none does, or one does not compile.
+    fn defining(name: string) -> string? { self.first_file((o) -> (defined_by([o], self.way) ?? []).contains(name)) }
+
+    /// Every name its C asks for and does not define; absent where nothing here reads an object.
+    fn wants() -> List<string>? { wanted_by(self.made(), self.way) }
+
+    /// The first of its files that asks another for `name`; none where none does, or one does not compile.
+    fn asking(name: string) -> string? { self.first_file((o) -> (wanted_by([o], self.way) ?? []).contains(name)) }
+
+    /// The first of its files whose object `holds`; none where none does, or one does not compile.
+    fn first_file(holds: fn(CObject) -> bool) -> string? {
+        let units = self.units()
+        let made = self.made()
+        if made.length < units.length { return null }
+        for i, o in made { if holds(o) { return units[i].file.path } }
+        null
+    }
+}
+
+/// The parts as one digest, each folded first, so where one ends and the next begins is part of it.
+fn digest_of(parts: List<string>) -> string { blake3_hex([blake3_hex(p.bytes()) for p in parts].join("").bytes()) }
+
+/// The object a compile made, as a list of none or one.
+fn made_of(r: Result<CObject, CRefusal>) -> List<CObject> { match r { .Ok(o) -> [o], .Err(_) -> [] } }
+
+/// What a compile refused, as a list of none or one.
+fn refusal_of(r: Result<CObject, CRefusal>) -> List<CRefusal> { match r { .Ok(_) -> [], .Err(e) -> [e] } }
+
+/// The first C name two of `packages`, or two files of one, define, refused: a link takes one of the two and says nothing. A name C keeps
+/// for what compiles it may stand in two, as a C++ template's does. `main` is the program's own, so none of them defines it. None where
+/// every other stands once.
+@question
+export fn defined_twice(packages: List<CPackage>) -> CRefusal? {
+    mut by: Map<string, string> = {}
+    for c in packages {
+        let names = c.defines() ?? []
+        if names.contains(MAIN) { return CRefusal.Main(c.name, c.defining(MAIN) ?? "a file") }
+        let own = names.distinct()
+        let twin = if own.length < names.length { c.twin() } else { null }
+        if twin != null { return twin }
+        for n in own.filter((n) -> !reserved(n)) {
+            let first = by.get(n)
+            if first != null { return CRefusal.Twice(n, first!, c.name) }
+            by.set(n, c.name)
+        }
+    }
+    null
+}
+
+/// The fn a program begins at, by the name C gives it.
+const MAIN: string = "main"
+
+/// Whether C keeps the name `n` for what compiles it: two underscores, or one and a capital.
+fn reserved(n: string) -> bool { n.starts_with("__") || n.length > 1 && n.starts_with("_") && is_capital(n.bytes().at(1)) }
+
+/// Whether the octet `b` is a capital letter.
+fn is_capital(b: int) -> bool { b >= 65 && b <= 90 }

@@ -1,0 +1,204 @@
+//! A WRITTEN TYPE'S LAWS: a type is given the arguments it declares, `void` is no value so nothing holds one, a named type
+//! stands over another and never over itself, and a bound names a trait. Each is asked of the tree as meant, over the
+//! layers typing reads, so a type reads the same wherever it is written.
+//!
+//! COST: each written name one read of its layer's entry; where names stand over one another in a loop, one probe of where
+//! each is declared.
+use @std.syntax.{SyntaxHead, SyntaxTree, SyntaxType, void_type}
+use @std.text.{text_before}
+use avra.{
+    AvraCmember,
+    AvraField,
+    AvraPayload,
+    AvraRecord,
+    AvraTargs,
+    AvraTparam,
+    AvraTy,
+    AvraTy_atom,
+    AvraType_,
+    parse_avra_rule_id_cmember,
+    parse_avra_rule_id_field,
+    parse_avra_rule_id_payload,
+    parse_avra_rule_id_record,
+    parse_avra_rule_id_tparam,
+    parse_avra_rule_id_ty_atom,
+    parse_avra_rule_id_type_,
+}
+use features.type_expr.voices.{TYPE_MISCOUNTED, TYPE_OVER_ITSELF, TYPE_VOID_HELD}
+use items.{AvraVoice, avra_spelled, statements, written_scheme}
+use laws.{AvraFault, law}
+use layouts.{LIST}
+use package.{AvraPackage, AvraPart}
+use types.{AvraTypedFile}
+use type_names.{declares_type, placed_type, untraited}
+
+/// The type name at `e` of `t`, given other arguments than its type declares, or a `void` to hold.
+@law(parse_avra_rule_id_ty_atom)
+fn type_misapplied(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    t.atom_refused(AvraTy_atom { tree: t.meant.tree, at: e })
+}
+
+/// The record literal at `e` of `t`, of a type given other arguments than it declares.
+@law(parse_avra_rule_id_record)
+fn record_misapplied(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    t.record_refused(AvraRecord { tree: t.meant.tree, at: e })
+}
+
+/// The record's field at `e` of `t`, of `void`.
+@law(parse_avra_rule_id_field)
+fn field_void(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    t.held_refused("a record's field", AvraField { tree: t.meant.tree, at: e }.ty())
+}
+
+/// The component's member at `e` of `t`, a field of `void`.
+@law(parse_avra_rule_id_cmember)
+fn member_void(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    t.held_refused("a component's field", AvraCmember { tree: t.meant.tree, at: e }.ty())
+}
+
+/// The enum's payload at `e` of `t`, of `void`.
+@law(parse_avra_rule_id_payload)
+fn payload_void(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    t.held_refused("an enum's payload", AvraPayload { tree: t.meant.tree, at: e }.ty())
+}
+
+/// The named type at `e` of `t`, over `void` or over itself.
+@law(parse_avra_rule_id_type_)
+fn named_astray(t: AvraTypedFile, e: int) -> List<AvraFault> { t.named_refused(AvraType_ { tree: t.meant.tree, at: e }) }
+
+/// The type parameter at `e` of `t`, bounded by a type.
+@law(parse_avra_rule_id_tparam)
+fn bound_astray(t: AvraTypedFile, e: int) -> List<AvraFault> { t.bound_refused(AvraTparam { tree: t.meant.tree, at: e }) }
+
+impl AvraTypedFile {
+    /// What the name the atom `a` writes is refused for: arguments other than its type declares, or a `void` its type
+    /// would hold.
+    fn atom_refused(a: AvraTy_atom) -> List<AvraFault> {
+        let n? = a.name() else { return [] }
+        if a.fnt() != null || self.binders.placed_at(a.at, n) != null { return [] }
+        let given = a.targs()
+        let miscounted = self.miscounted(n, given)
+        if miscounted != null { return refused(a.at, miscounted!) }
+        if given == null { return [] }
+        let ty = self.type_written(a.tree, a.at)
+        let read = if ty.nullable() { ty.args()[0] } else { ty }
+        let holder? = read.head() else { return [] }
+        if !HOLDERS.contains(holder) || !read.args().contains(void_type()) { return [] }
+        refused(a.at, TYPE_VOID_HELD.said({"holder": "`${n}<…>`"}))
+    }
+
+    /// What the type a record literal is written of is refused for: arguments other than its type declares, where it
+    /// writes any.
+    fn record_refused(r: AvraRecord) -> List<AvraFault> {
+        let n? = r.name() else { return [] }
+        let given? = r.targs() else { return [] }
+        let v? = self.miscounted(n, given) else { return [] }
+        refused(given.at, v)
+    }
+
+    /// What `n` applied to the arguments `given` is refused for where its type declares another count, each parameter
+    /// written with a default one it may leave out.
+    fn miscounted(n: string, given: AvraTargs?) -> AvraVoice? {
+        let e? = self.seen.first(self.head(n), declares_type) else { return null }
+        let takes = (e.params ?? []).length
+        let needs = takes - (e.defaults ?? []).filter(it != null).length
+        let gives = (given?.targ() ?? []).length
+        if needs <= gives && gives <= takes { return null }
+        TYPE_MISCOUNTED
+            .said(
+                {
+                    "name": n,
+                    "takes": counted(needs, takes),
+                    "gives": "${gives}",
+                    "params": (e.params ?? []).join(", "),
+                },
+            )
+    }
+
+    /// What the type `ty` the place `holder` holds is refused for: `void`, which is no value.
+    fn held_refused(holder: string, ty: AvraTy?) -> List<AvraFault> {
+        let t? = ty else { return [] }
+        if self.type_written(t.tree, t.at) != void_type() { return [] }
+        refused(t.at, TYPE_VOID_HELD.said({"holder": holder}))
+    }
+
+    /// What the named type `d` is refused for: a shape of `void`, or one that comes back to it.
+    fn named_refused(d: AvraType_) -> List<AvraFault> {
+        let ty? = d.ty() else { return [] }
+        let own? = d.ident() else { return [] }
+        let h = self.head(own.written())
+        let round = self.loop_of(h)
+        if !round.is_empty() { return if self.leads(h, round) { refused(d.at, TYPE_OVER_ITSELF.said({"name": own.written()})) } else { [] } }
+        if d.aliased() == null { self.held_refused("a named type", ty) } else { [] }
+    }
+
+    /// The names the type `h` stands over, itself first, where they come back to it; none where they do not.
+    fn loop_of(h: SyntaxHead) -> List<SyntaxHead> {
+        mut met: List<SyntaxHead> = []
+        mut at: SyntaxHead? = h
+        while at != null && !met.contains(at!) {
+            met.push(at!)
+            at = self.seen.stands_over(at!)?.head()
+        }
+        if at == h { met } else { [] }
+    }
+
+    /// Whether `h` is declared before every other name of `round`: where the whole loop is said, once.
+    fn leads(h: SyntaxHead, round: List<SyntaxHead>) -> bool {
+        let own? = self.declared_at(h) else { return true }
+        !round.any((o) -> self.declared_at(o)?.before(own) ?? false)
+    }
+
+    /// Where the type `h` is declared: its file's path and its place there; none where no file of this one's package
+    /// declares it.
+    fn declared_at(h: SyntaxHead) -> AvraWrittenAt? {
+        let home? = self.home else {
+            let at? = [i for i, s in statements(self.source) if s.decl()?.type_()?.ident()?.written() == h.name()]
+                .first() else { return null }
+            return AvraWrittenAt { file: "", at: at }
+        }
+        let p = AvraPackage { name: home.package }
+        let a? = p
+            .faces_named(h.name(), [AvraPart.Package, AvraPart.Tests])
+            .find((a) -> p.placed(a.file).head(h.name()) == h) else { return null }
+        AvraWrittenAt { file: a.file.path(), at: a.at }
+    }
+
+    /// What the bound of the type parameter `p` is refused for: naming a type, which bounds nothing.
+    fn bound_refused(p: AvraTparam) -> List<AvraFault> {
+        let bound? = p.ty() else { return [] }
+        // a default alone is the one type the parameter writes
+        if bound.at == p.given()?.at { return [] }
+        bound.ty_atom().flat_map((a) -> self.atom_untraited(a)).take(1)
+    }
+
+    /// The bound's atom `a` refused where it names a type.
+    fn atom_untraited(a: AvraTy_atom) -> List<AvraFault> {
+        let n? = a.name() else { return [] }
+        let v? = untraited(self.seen, n, self.head(n)) else { return [] }
+        refused(a.at, v)
+    }
+
+    /// The type the node `at` of the tree `t` writes, each name read as the head it is declared by, through each alias.
+    fn type_written(t: SyntaxTree, at: int) -> SyntaxType { placed_type(self, written_scheme(avra_spelled(t, at), []).ty) }
+}
+
+/// Where a type is declared: its file's path, and its place in it.
+type AvraWrittenAt = { file: string, at: int }
+
+impl AvraWrittenAt {
+    /// Whether it stands before `other`: by file, then by place in it.
+    fn before(other: AvraWrittenAt) -> bool { text_before(self.file, other.file) || self.file == other.file && self.at < other.at }
+}
+
+/// The language's own types that hold values of their arguments.
+const HOLDERS: List<SyntaxHead> = [LIST, SyntaxHead.Named("Map", []), SyntaxHead.Named("Set", []), SyntaxHead.Named("Cell", [])]
+
+/// The one fault of the node `at`, said by `voice`.
+fn refused(at: int, voice: AvraVoice) -> List<AvraFault> { [AvraFault { at: at, voice: voice }] }
+
+/// How many arguments a type takes, as a reader is told it.
+fn counted(needs: int, takes: int) -> string {
+    let words = if takes == 1 { "type argument" } else { "type arguments" }
+    if needs == takes { "${takes} ${words}" } else { "${needs} to ${takes} ${words}" }
+}

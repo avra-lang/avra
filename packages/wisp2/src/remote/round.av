@@ -1,0 +1,2785 @@
+//! A PACKAGE'S TESTS OVER SEVERAL RUNNERS, or on this machine: one list of its files of specs and of the programs a proof
+//! stands beside, and each runner that is free takes the next. Each file is judged by the cases its log counts (`runs/verdict.av`), so one that did not run is never green, and the
+//! logs stand together in one file.
+use @std.hash.{blake3_hex}
+use @std.io.{
+    append_bytes,
+    exists,
+    is_file,
+    list_dir,
+    make_dirs,
+    read_bytes,
+    remove,
+    removed_tree,
+    renamed,
+    text_at,
+    write_text,
+}
+use @std.path.{dir_of, file_name, joined_path, relative_path}
+use @std.process.{Exit, cmd, exit, inherited, tool_at}
+use @std.test.{HostKind, PROOF_KINDS, ProgramRun, Proof}
+use @std.text.{from_base64, pad_right, parse_int}
+use @std.task.{Signals, signals}
+use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep}
+use @std.toml.{parse_toml, toml_text}
+use commands.children.{bounded, room_for}
+use commands.steps.{git_said, git_said_over, printed, run_of, tenths}
+use remote.avra2.{fresh_prefix_for, published_identity}
+use remote.copies.{copies_cleared, copies_root}
+use remote.dealing.{BEGUN, LineFile, LinePackage, LineSeat, LineTold, RemoteLine}
+use remote.github.{RemoteName}
+use remote.hand.{
+    HAND_BUILDS,
+    HAND_RUNS,
+    HandTest,
+    HandTold,
+    hand_line,
+    made_mark,
+    runners_paid,
+    wall_expected,
+    wanted_memory,
+    told_text,
+}
+use remote.infra.{INFRA_TRIES, infra_fault}
+use remote.job.{RUNS, RemoteEars, RemoteJob}
+use remote.lane.{RemoteLane}
+use remote.net.{lock_drop_script, lock_take_script}
+use remote.own_pool.{OwnMade, OwnStep, built_again, built_noted, own_step, pool_holds}
+use remote.pool.{
+    POOL,
+    RemotePassed,
+    RemoteSeeker,
+    grown_for,
+    maker_took_said,
+    needed_disk_mb,
+    not_placeable,
+    want_enter,
+    want_leave,
+    warm_runners,
+}
+use remote.progress.{ENDED_MS, PROGRESS_MS, ended_line, progress_line, red_line, watch_progress}
+use remote.queue_sweep.{own_asks_let_go}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.runner.{KEPT_PACK, Runner}
+use remote.spec_key.{
+    IMAGE_SAID,
+    LLVM_SAID,
+    KeptBy,
+    LOOKED_AT,
+    NAMES_LISTED,
+    SpecLook,
+    VERDICTS,
+    dropped_line,
+    found_by,
+    green_line,
+    greens_of,
+    places_of,
+}
+use remote.tree.{RUN_LOGS, RemoteFile, RemoteTree, sent_at_all}
+use remote.wire.{interrupted_by, RemoteExit, RemoteLaneId, RemoteToken}
+use remote.timings.{alone_key, begun_key, first_learnt, parsed_timings, timing_key, timing_path}
+use remote.trunk.{TRUNK, TrunkFollow, engine_edits}
+use runs.commit.{WispCommit, WispTree, compiler_kept_path}
+use runs.peak.{PEAKED, holder_told, is_peak, peaks_in, peaks_told}
+use runs.store.{machine_store_dir}
+use runs.unkept.{added_or_told, kept_or_told, worded}
+use runs.verdict.{
+    SpecLog,
+    SpecRun,
+    SpecVerdict,
+    added,
+    counted,
+    joined,
+    program_log,
+    runs_in,
+    said_of,
+    summed,
+    together,
+    untold,
+    without,
+    worse,
+}
+
+/// A package by its directory under `packages/`, and a file of one by its path in that.
+export type RemotePackage = string
+export type RemoteSpecFile = string
+
+/// A test: its file, the directory from the tree's root of the package it stands in, which may be nested in the one asked
+/// for, and the proofs beside it, which a file of specs has none of.
+export type RemoteTest = {
+    file: RemoteSpecFile,
+    home: string,
+    proofs: List<Proof>,
+    from: string = "",
+    host: HostKind? = null,
+    size: int = 0,
+}
+
+impl RemoteTest {
+    /// Its path in the package it stands in.
+    fn entry(package: RemotePackage) -> string { relative_path(self.home, joined_path(package.dir(), self.file.of)) }
+
+    /// The directory it runs in, from the tree's root.
+    fn cwd() -> string { if self.from.is_empty() { self.home } else { joined_path(self.from, self.home) } }
+
+    /// What comes before the line that runs it: the `` of the sources it stands in, where those are a commit's.
+    fn reads() -> string {
+        if self.from.is_empty() { return "" }
+        "export AVRA_STD=\$PWD/${self.home.split("/").map((_s) -> "../").join("")}packages; "
+    }
+}
+
+/// A runner with a place for this worker, and the host it said it runs on.
+type ReadySeat = { runner: Runner, host: HostKind }
+
+/// The path of the trunk's stored compiler of `trunk` on a runner: built there once per sha by the official store.
+export fn trunk_stored_path(trunk: WispCommit) -> string { compiler_kept_path(trunk) }
+
+/// Where the logs of a package's runs stand together, a file for each asking, from the tree's root.
+const TESTS = "build/remote/tests"
+
+/// The compiler that judges a package's specs. avra2 cannot read avra3's source, so avra3 judges its own until it judges
+/// every package's (MEANING 242).
+export enum SpecJudge {
+    Avra2
+    Avra3
+}
+
+impl SpecJudge {
+    /// The line that runs the test at `entry` from its package's directory, `avra2` the one that judges there. avra2 judges
+    /// a file of specs and a program alike. The tree's own avra3 builds the file as a program and prints the image's path
+    /// on stdout, and that image is run, never a guessed one: one of specs ends by counting them; any other is held to its
+    /// proofs here, once `MADE` says what ran was it. It is told the compiler it was made by, as `avra3 test`
+    /// tells it. `own`, where given, is an avra3 already built of the tree; where none is, the one built in place for the
+    /// round builds the file.
+    fn line(
+        entry: string,
+        program: bool,
+        avra2: string = "avra2",
+        packages: string = "..",
+        own: string = "",
+    ) -> string {
+        let built = if own.is_empty() { "${packages}/avra3/build/avra3" } else { own }
+        match self {
+            .Avra2 -> "${avra2} test ${entry}",
+            .Avra3 -> "img=\$(\$${HAND_BUILDS} ${built} \$PWD/${entry}) && ${made_mark()} && ${if program { "echo ${MADE} && " } else { "" }}export AVRA_COMPILER=\$(realpath ${built}) && exec \$${HAND_RUNS} \"\$img\"",
+        }
+    }
+
+    /// How many files a runner judges at once: one store serves them all. avra2 holds a whole package's program in memory for each.
+    fn width() -> int { match self { .Avra2 -> 1, .Avra3 -> 3 } }
+
+    /// The word its logs and the trunk cache name it by.
+    fn word() -> string { match self { .Avra2 -> "avra2", .Avra3 -> "avra3" } }
+}
+
+/// The line before all that a program avra3 made prints.
+const MADE = "made:"
+
+/// The status of a run `timeout` stopped.
+const TIMED_OUT = 124
+
+/// A test and its file's octets.
+type RemoteSized = { test: RemoteTest, size: int }
+
+/// How many seconds what a spec file made may run, and how many its compile may take before that.
+const SPEC_SECS = 900
+
+const SPEC_BUILD_SECS = 2400
+
+/// How many cores a compiler here works ahead on: the machine is a person's too.
+const HERE_CORES = "2"
+
+impl RemotePackage {
+    fn dir() -> string { "packages/${self.of}" }
+
+    /// The compiler its manifest's `[test] by` names to judge its specs: avra2 where it names none.
+    fn judge(root: string) -> Result<SpecJudge, string> {
+        let text = text_at(joined_path(root, "${self.dir()}/avra.toml")) ?? ""
+        let row = parse_toml(text).entries_of("test").find(it.key == "by")
+        match if row == null { null } else { toml_text(row!.value) } ?? "avra2" {
+            "avra2" -> .Ok(SpecJudge.Avra2),
+            "avra3" -> .Ok(SpecJudge.Avra3),
+            other -> .Err("`${self.of}`'s `[test] by` names `${other}`: avra2 or avra3 judge specs"),
+        }
+    }
+
+    /// Its tests in the tree at `root`, by what git lists of it.
+    fn tests(root: string) -> Result<List<RemoteTest>, string> {
+        let listed = git_said(
+            ["ls-files", "-co", "--exclude-standard"]
+                .concat(test_endings().map("${self.dir()}/src/*${it}")),
+        ) ?? ""
+        self.tests_among(listed.split("\n"), root)
+    }
+
+    /// Its tests in `commit`, whose sources stand in the tree at `root`, by what git lists of it there.
+    fn tests_at(commit: WispCommit, root: string) -> Result<List<RemoteTest>, string> {
+        let listed = git_said(
+            ["ls-tree", "-r", "--name-only", commit.of, "--", "${self.dir()}/src"],
+        ) ?? ""
+        self
+            .tests_among(
+                listed.split("\n").filter((f) -> test_endings().any((e) -> f.ends_with(e))),
+                root,
+                commit.dir(),
+            )
+    }
+
+    /// The tests the files of specs and the proofs `listed` make, the largest first, so none of the long ones is left to the
+    /// end. A proof whose program is gone is a test all the same, and one that does not run.
+    fn tests_among(listed: List<string>, root: string, from: string = "") -> Result<
+        List<RemoteTest>,
+        string,
+    > {
+        let at = if from.is_empty() { root } else { joined_path(root, from) }
+        mut files: Map<string, bool> = {}
+        for f in listed {
+            if !f.is_empty() && is_file(joined_path(at, f)) { files.set(program_of(f), true) }
+        }
+        if files.is_empty() { fail "`${self.of}` has no test: name a package under packages/" }
+        let sized = [RemoteSized {
+            test: RemoteTest {
+                file: RemoteSpecFile(relative_path(self.dir(), f)),
+                home: home_of(at, f),
+                proofs: proofs_of(at, f),
+                from: from,
+                host: HostKind.beside(joined_path(at, f)),
+                size: (read_bytes(joined_path(at, f)) catch "".bytes()).length,
+            },
+            size: (read_bytes(joined_path(at, f)) catch "".bytes()).length,
+        } for f in files.keys()]
+        let none: List<RemoteSized> = []
+        let largest = sized
+            .fold(
+                none,
+                (done: List<RemoteSized>, s: RemoteSized) -> done
+                    .filter(it.size >= s.size)
+                    .concat([s])
+                    .concat(done.filter(it.size < s.size)),
+            )
+        .Ok(largest.map(it.test))
+    }
+}
+
+/// How the name of a file of specs ends, and of each proof beside a program.
+fn test_endings() -> List<string> { ["_spec.av"].concat(PROOF_KINDS.map(it.ending())) }
+
+/// The program the proof at `path` stands beside; `path` itself where it is no proof.
+fn program_of(path: string) -> string {
+    let kind? = PROOF_KINDS.find((k) -> path.ends_with(k.ending())) else { return path }
+    "${path.strip_suffix(kind.ending()) ?? path}.av"
+}
+
+/// The proofs beside the file at `path` of the tree at `root`.
+fn proofs_of(root: string, path: string) -> List<Proof> {
+    let beside = joined_path(root, path.strip_suffix(".av") ?? path)
+    [Proof { kind: k, text: text! } for k in PROOF_KINDS for text in [text_at("${beside}${k.ending()}")] if text != null]
+}
+
+/// The directory of the package the file at `path` of the tree at `root` stands in: the nearest above it with a manifest.
+fn home_of(root: string, path: string) -> string {
+    mut dir = dir_of(path)
+    while dir.contains("/") && !is_file(joined_path(root, "${dir}/avra.toml")) { dir = dir_of(dir) }
+    dir
+}
+
+/// One asking for a package's tests: the files still to take, the runners its workers have, what is done, and the
+/// word every place of its is held by, between one spec and the next too.
+export type RemoteRound = {
+    lane: RemoteLane,
+    room: RemoteRoom,
+    store: RemoteStore,
+    package: RemotePackage,
+    judge: SpecJudge,
+    files: List<RemoteTest>,
+    token: RemoteToken = RemoteToken("${now_ns()}"),
+    // which worker of this round this asking is, for its own warm runner home
+    worker: int = 0,
+    // the line its files wait in: a landing's rounds share one, and any other has its own
+    line: RemoteLine = RemoteLine {},
+    shares: bool = false,
+    // the files whose end was said, and when something last was, in milliseconds from the round's start
+    spoken: Cell<Map<string, bool>> = Cell.new({}),
+    spoke_at: Cell<int> = Cell.new(0),
+    // when it is looked again whether it runs on fewer runners than it wants, in milliseconds from the round's start
+    short_said: Cell<int> = Cell.new(SHORT_FIRST_MS),
+    // what it is in its line, once it is in one
+    lined: Cell<LinePackage?> = Cell.new(null),
+    // by file, what a package's first on a runner took beyond its own last time, in milliseconds
+    firsts: Cell<Map<string, int>> = Cell.new({}),
+    // how the round is laid out, and the runner a worker keeps to: it ends where that one gives no place
+    plan: RoundPlan = RoundPlan {},
+    // whether this worker is the one that builds the tree's own avra3, by the lock it holds
+    elected: Cell<bool> = Cell.new(false),
+    // whether a runner of this round asked the pool for the tree's own avra3 and was given none
+    unpooled: Cell<bool> = Cell.new(false),
+    // one file at a time, the runner's memory all its own
+    alone: bool = false,
+    on: RemoteName? = null,
+    taken: Cell<List<RemoteName>> = Cell.new([]),
+    // how many of those there may be at once: a landing's rounds share the list, and so its runners
+    most: int = POOL.length,
+    // how many runners this round has or looks for
+    at_it: Cell<int> = Cell.new(0),
+    // runners whose cause was theirs, left out of the next try
+    avoided: Cell<List<RemoteName>> = Cell.new([]),
+    // those passed over for a while
+    passed: Cell<List<RemotePassed>> = Cell.new([]),
+    done: Cell<List<SpecRun>> = Cell.new([]),
+    // the first letters of the hash of the avra2 that judged on each runner, by its name
+    judges: Cell<Map<string, string>> = Cell.new({}),
+    // whether a file green over what it reads is told and not run: a landing's, since who runs a suite by hand asks to see it run
+    keeps: bool = false,
+    // of how many such files one is run all the same
+    looked_at: int = LOOKED_AT,
+    // what its verdicts are kept by, asked before its first file runs; none where nothing is kept
+    kept_by: Cell<KeptBy?> = Cell.new(null),
+    // a log of the same package's, whose failures are not this one's
+    beside: string = "",
+    // the trunk's commit this tree stands on, whose own run of the package this one is judged beside where it is not green
+    trunk: WispCommit? = null,
+    // the commit whose sources this round runs, sent along, where it is not the tree's own
+    over: WispCommit? = null,
+    // where the tree's own avra3 is built on each runner, from the tree's root, to judge instead of the one the runner stands
+    // on; none where the runner's judges
+    own: string = "",
+    // whether the tree's own avra3 is built a second time, by the first, and that one judges; a landing takes the first, since
+    // its proof holds what the first makes to what the second does
+    fixed_point: bool = false,
+    // the path of a compiler on the runner to judge with, where one judges instead of building the tree's own: the
+    // trunk's stored compiler of its commit
+    by: string = "",
+    // the runners the tree's own avra3 is built on this round
+    built: Cell<List<RemoteName>> = Cell.new([]),
+    // what was told of each file this round, by its path, and how long the tree's own avra3 took to stand
+    told_of: Cell<Map<string, HandTold>> = Cell.new({}),
+    // whether what a file missed of all its key leaves out was told: a package says it once
+    missed: Cell<bool> = Cell.new(false),
+    // the files this round that a runner had no room for among others, or that ran out their time
+    crowded: Cell<List<string>> = Cell.new([]),
+    compiler_ms: Cell<int> = Cell.new(0),
+    // the per-file lines and what was kept, said as it goes; false keeps the answer to its compact verdict
+    verbose: bool = false,
+    // whether this round says its own 30 s progress line; false where land says the whole proof's instead
+    progress: bool = true,
+    // whether each file that is not green is said as it ends, where nothing else is
+    reds: bool = false,
+    // compile each test file with the tree's own avra3 and judge only whether it built, never run it
+    compile_only: bool = false,
+    // infrastructure retries spent by this round's workers and acquisitions; shared by one proof's rounds
+    retries: Cell<int> = Cell.new(0),
+    // what this round does of the trunk's compiler where the head's does not stand, and what its runners gave meanwhile
+    follow: TrunkFollow = TrunkFollow {},
+}
+
+/// `missed`, how what a file said began where all its key leaves out was hidden from it, as its line tells it.
+export fn missed_words(missed: string) -> string {
+    let said = [l.trim() for l in missed.split("\n") if !l.trim().is_empty()].take(3).join(" | ")
+    if said.is_empty() { "; without those it said nothing" } else { "; without those it said: ${said}" }
+}
+
+/// How a round is laid out: the runners it keeps to, those that hold the trunk's answers, or none where any does; how many
+/// at the most; what each file is expected to take, by its path, in milliseconds; and the files of an edit nothing kept
+/// outlives.
+type RoundPlan = {
+    // the runners free now that hold the trunk's answers, taken first; the others lay them as they come
+    on: List<RemoteName?> = [],
+    // whether what the trunk's compiler kept fits this tree, so every runner of the round reads it
+    held: bool = false,
+    runners: int = 1,
+    // how many were asked for, the whole pool where none were
+    asked: int = 1,
+    ms: Map<string, int> = {},
+    moved: List<string> = [],
+    // the files a runner builds with no other beside them
+    alone: List<string> = [],
+    // what the first file on a runner is expected to take beyond its own time, in milliseconds
+    first_ms: int = 0,
+}
+
+impl RoundPlan {
+    /// How many runners it keeps to.
+    fn kept_to() -> int { self.on.filter(it != null).length }
+}
+
+/// How long a file never timed is expected to take, in milliseconds: about what a spec of std-avra does.
+const UNTIMED_MS = 5000
+
+/// When a round that runs on fewer runners than it wants first says so, and how often after that, in milliseconds.
+const SHORT_FIRST_MS = 20000
+const SHORT_MS = 60000
+
+/// Why a round of `files` files is laid out over fewer runners than were `asked` for by number; nothing where it is not.
+export fn fewer_told(asked: int, runners: int, files: int) -> string {
+    if asked >= POOL.length || runners >= asked || runners >= files { "" } else { " of the ${asked} ASKED FOR, since more end it no sooner by the last times," }
+}
+
+/// What a round that has `have` runners of the `wanted` says, each with `disk_mb` free; nothing where it has them all.
+export fn short_line(have: int, wanted: int, disk_mb: int) -> string {
+    if have >= wanted { "" } else { "!! ONLY ${have} OF ${wanted} RUNNERS: the others wait for one of their own with ${disk_mb / 1024} GB free" }
+}
+
+/// How many more runners are looked for, one after another, where every worker stopped with files left.
+const LEFT_TRIED = 5
+
+/// How long a round may take before it says what holds it up, in milliseconds.
+const ROUND_MOST_MS = 600000
+
+/// The stopped note at `path` removed through @std.io, never a shell line built from a path; nothing there is already clear.
+export fn stop_note_cleared(path: string) -> bool {
+    if !exists(path) { return true }
+    match remove(path) { .Ok(_) -> true, .Err(_) -> false }
+}
+
+impl RemoteRound {
+    static fn of(package: RemotePackage, room: RemoteRoom, store: RemoteStore) -> Result<
+        RemoteRound,
+        string,
+    > {
+        let lane = RemoteLane.here()?
+        let judge = package.judge(lane.root)?
+        .Ok(
+            RemoteRound {
+                lane: lane,
+                // several compilers at once want the memory of a whole runner
+                room: if judge is .Avra3 { RemoteRoom.Whole } else { room },
+                store: store,
+                package: package,
+                judge: judge,
+                files: package.tests(lane.root)?,
+                trunk: base_of(),
+            },
+        )
+    }
+
+    /// Every file run, over `count` runners; where not every one is green, judged beside the trunk's own run.
+    fn ran(count: int) -> Result<string, string> {
+        let verdict = self.ran_alone(count)
+        let trunk? = self.trunk else { return verdict }
+        let red = match verdict { .Ok(_) -> { return verdict }, .Err(why) -> why }
+        if self.follow.is_refused() || self.done.get().length < self.files.length { return verdict }
+        if self.verbose { println("  ${red}") }
+        self.beside_trunk(trunk, count)
+    }
+
+    /// What is worse here than in the trunk's own run of the package: an error naming each file, or that none is.
+    fn beside_trunk(trunk: WispCommit, count: int) -> Result<string, string> {
+        let red = [r.file for r in self.done.get() if !r.verdict.is_green()]
+        let before = self.trunk_runs(trunk, count, red)?
+        let found = worse(before, self.done.get())
+        if found.is_empty() {
+            return .Ok(
+                "no file worse than in the trunk ${trunk.short()}, whose own run is red the same way",
+            )
+        }
+        fail "worse than the trunk ${trunk.short()} in ${found.length} file(s):\n    ${found.join("\n    ")}"
+    }
+
+    /// What the compiler that judged this round is, by its logs: one identity across runners, none where none said.
+    fn compiler_identity() -> Result<string, string> {
+        let seen = self.judges.get().values().distinct()
+        if seen.is_empty() {
+            return .Err(
+                "no compiler identity was written by any run, so the trunk's own cannot be keyed",
+            )
+        }
+        if seen.length > 1 {
+            return .Err(
+                "judged by more than one compiler: ${[k + " " + v for k, v in self.judges.get()].join(", ")}",
+            )
+        }
+        .Ok(seen[0])
+    }
+
+    /// The judge a trunk baseline of this round holds: avra3 where this round only compiles, since a compile is avra3's
+    /// work whatever judges the package's specs.
+    fn baseline_judge() -> SpecJudge { if self.compile_only { .Avra3 } else { self.judge } }
+
+    /// The compiler identity the trunk's own run is judged by, from one runner before its kept log is chosen.
+    fn trunk_compiler(trunk: WispCommit) -> Result<string, string> {
+        let probe = self with { files: [], token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "" }
+        let runner = probe.acquire()?
+        let found = probe.probed(trunk, runner)
+        runner.left(self.lane.id, probe.token)
+        kept_compiler(found?)
+    }
+
+    /// The sidecar identity a probe run of `trunk` on `runner` writes, none where the runner went. avra3's compiler is
+    /// the trunk's stored compiler of that commit, built there once per sha.
+    fn probed(trunk: WispCommit, runner: Runner) -> Result<string?, string> {
+        let judge = self.baseline_judge()
+        if judge is .Avra3 {
+            let state = (runner.trunk_asked(trunk)?).head
+            if state is .Missing {
+                let _ = runner.trunk_begun(trunk)?
+                return .Err(
+                    "the trunk's compiler of ${trunk.short()} is being built on ${runner.name.of}; run again when it stands",
+                )
+            }
+            let why = match state {
+                .Stands -> "",
+                .Missing or .Building or .Put -> "the trunk's compiler of ${trunk.short()} is being built on ${runner.name.of}; run again when it stands",
+                .Failed(log) -> "the trunk's compiler of ${trunk.short()} did not build on ${runner.name.of} (${log})",
+                .Unknown -> "${runner.name.of} predates the trunk's compiler store",
+            }
+            if !why.is_empty() { return .Err(why) }
+        }
+        let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: self.store }
+        let sidecar = sidecar_name(job.id.of)
+        let command = match judge {
+            .Avra2 -> "sha256sum \"\$(command -v avra2)\" | cut -c1-12 > \"${sidecar}\"",
+            .Avra3 -> "sha256sum \"${trunk_stored_path(trunk)}\" | cut -c1-12 > \"${sidecar}\"",
+        }
+        let ended? = job.ran(".", command, self.room, RemoteEars.Log)? else { return .Ok(null) }
+        .Ok(job.sidecar(sidecar))
+    }
+
+    /// A round of the trunk `trunk`'s own sources over those of `asked` it has, for judging this package's files beside it.
+    fn trunk_round(trunk: WispCommit, asked: List<string>) -> Result<RemoteRound, string> {
+        let files = (self.package.tests_at(trunk, self.lane.root)?)
+            .filter((f) -> asked.contains(f.file.of))
+        let judge = self.baseline_judge()
+        .Ok(
+            self with { files: files, token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "", judge: judge, by: if judge is .Avra3 { trunk_stored_path(trunk) } else { "" }, compile_only: self.compile_only },
+        )
+    }
+
+    /// What a landing's round came to over this very tree told as this one's own, whatever a key leaves out of it: every file that was
+    /// green, and one that was red where the trunk's own run excuses it. Any other red is asked again. How many files those are.
+    fn told_of_tree() -> int {
+        let tree? = tree_stood_on(self.lane.root) else { return 0 }
+        let main = main_checkout(self.lane.root) catch _ -> { return 0 }
+        let kept = (tree: WispTree, landings: bool) -> trunk_known(
+            main,
+            tree,
+            self.baseline_judge(),
+            RUNNERS_HOST,
+            self.package,
+            self.compile_only,
+            landings,
+        )
+        let trunk = self.trunk_tree()
+        let excused = if trunk == null { [] } else { kept(trunk!, false) }
+        let held = kept(tree, true)
+            .filter((r) -> self.files.any(it.file.of == r.file) && worse(excused, [r]).is_empty())
+        for i, r in held {
+            let log = "${known_dir(self.package, self.compile_only)}/tree-${i}"
+            let _ = kept_or_told(
+                joined_path(self.lane.root, "${log}/${JUDGED_FILE}"),
+                said_of(SpecLog(text_at(r.log) ?? ""), r.file).of,
+            )
+            self.done.push(r with { log: log })
+        }
+        if !held.is_empty() {
+            println(
+                "    ${self.package.of}: ${held.length} of ${self.files.length} file(s)${if self.compile_only { " compiled" } else { "" }} over this very tree before, so they are not run again",
+            )
+        }
+        held.length
+    }
+
+    /// Every file told that this very tree answered before, and any other that was green over all its run finds, so no runner is asked
+    /// for it; the rest is asked. How many files are told. One in `looked_at` of the green is put off as well, to be looked at again
+    /// once the trunk has moved. A round of such looks is told of none.
+    fn known_told() -> int {
+        if !self.keeps || self.over != null { return 0 }
+        let kept = self.keyed() catch why -> {
+            println(
+                "    ${self.package.of}: every file runs, since what it reads has no key: ${why}",
+            )
+            return 0
+        }
+        self.kept_by.set(kept)
+        if self.line.looks.has(self.package.of) { return 0 }
+        let before = self.told_of_tree()
+        let image? = text_at(joined_path(dir_of(kept.dir), IMAGE_SAID)) else { return before }
+        let greens = greens_of(text_at(kept.at(image)) ?? "")
+        let told = self.done.get().map(it.file)
+        let green = self.files.map(it.file.of).filter((f) -> greens.has(f))
+        let again = green.filter((f) -> kept.looks_again(f, self.looked_at))
+        let held = green.filter((f) -> !told.contains(f))
+        for i, file in held {
+            let log = "${known_dir(self.package, self.compile_only)}/${i}"
+            let said = SpecLog(
+                "0 failed, ${greens.get(file) ?? 0} passed in ${self.package.of}, over all it reads before\n",
+            )
+            let _ = kept_or_told(joined_path(self.lane.root, "${log}/${JUDGED_FILE}"), said.of)
+            self.done.push(said.run_of(file, said.verdict(0), log) with { host: RUNNERS_HOST })
+        }
+        if !held.is_empty() {
+            println(
+                "    ${self.package.of}: ${held.length} of ${self.files.length} file(s)${if self.compile_only { " compiled" } else { "" }} over all they read before, so they are not run again",
+            )
+        }
+        if !again.is_empty() {
+            let off = self.line.put_off
+            off
+                .set(
+                    off
+                        .get()
+                        .concat([SpecLook { package: self.package.of, file: f } for f in again]),
+                )
+            println(
+                "    ${self.package.of}: green before, and looked at again once the trunk has moved, as one in ${self.looked_at} is: ${again.join(" ")}",
+            )
+        }
+        before + held.length
+    }
+
+    /// What the verdicts of this package are kept by, in the main checkout for every tree, as this one stands now.
+    fn keyed() -> Result<KeptBy, string> {
+        // avra2 is no tree's own, so nothing would say which judged
+        if self.baseline_judge() is .Avra2 { fail "avra2 judges it, which is not the tree's own" }
+        let files = RemoteTree { lane: self.lane }.files()?
+        .Ok(
+            KeptBy {
+                dir: joined_path(main_checkout(self.lane.root)?, "${VERDICTS}/${self.package.of}"),
+                found: found_by(self.package.dir(), places_of(files), names_in(self.lane.root, files)?),
+                files: files,
+                by: [
+                    self.compiler_key()?,
+                    trunk_judge_word(self.baseline_judge(), self.compile_only),
+                    RUNNERS_HOST.word(),
+                ],
+            },
+        )
+    }
+
+    /// `run`, told by a runner of `image`, written down where it is green with all its key leaves out hidden from it (`apart` 1). One
+    /// that needed what was hidden is named, and one that was green over the same and is red lets go of all that were.
+    fn green_kept(run: SpecRun, apart: int, image: string, missed: string = "", llvm: string = "") {
+        let kept? = self.kept_by.get() else { return }
+        if image.is_empty() || run.host != RUNNERS_HOST { return }
+        kept.says(IMAGE_SAID, image)
+        kept.says(LLVM_SAID, llvm)
+        let at = kept.at(image)
+        if run.verdict.is_green() {
+            if apart == 1 { let _ = added_or_told(at, green_line(run.file, run.verdict.passed())) }
+            if apart == 2 {
+                println(
+                    "    ${self.package.of} ${run.file}: green only with what its key leaves out, or the network, so it runs every time${if self.missed.get() { "" } else { missed_words(missed) }}",
+                )
+                self.missed.set(true)
+                self.line.twice.set(self.line.twice.get() + 1)
+            }
+        } else if run.verdict.failed() > 0 && greens_of(text_at(at) ?? "").has(run.file) {
+            println(
+                "    !! FLAKE: ${self.package.of} ${run.file} was green over all it reads and is red now, so every verdict of that key is let go",
+            )
+            let _ = added_or_told(at, dropped_line(run.file))
+        }
+    }
+
+    /// The files of the trunk's commit it is judged beside; none where it has none, or git knows none of it.
+    fn trunk_tree() -> WispTree? {
+        let commit? = self.trunk else { return null }
+        commit.tree() catch null
+    }
+
+    /// What this round came to kept as the run of the tree it stands on, where that is a commit's: what a landing's proof says
+    /// of a tree is known once that is the trunk or is asked to land again, and nobody asks a runner for it again.
+    fn kept_as_trees() {
+        if self.over != null { return }
+        let tree? = tree_stood_on(self.lane.root) else { return }
+        let compiler = self.compiler_identity() catch _ -> { return }
+        let main = main_checkout(self.lane.root) catch _ -> { return }
+        let judge = self.baseline_judge()
+        for host in self.done.get().map(it.host).distinct() {
+            let on? = host else { continue }
+            let path = joined_path(
+                main,
+                trunk_kept_path(tree, judge, compiler, on, self.package, self.compile_only),
+            )
+            if self.keeps { let _ = kept_or_told(joined_path(dir_of(dir_of(path)), LANDINGS), "") }
+            let kept = SpecLog(text_at(path) ?? "")
+            let told = runs_in(kept, path)
+            let verdicts = self
+                .done
+                .get()
+                .filter(
+                    (r) -> r.host == on &&
+                        is_verdict(
+                            r,
+                            text_at(joined_path(joined_path(self.lane.root, r.log), "err")) ?? "",
+                        ),
+                )
+            for r in verdicts {
+                let before? = told.find(it.file == r.file) else { continue }
+                if before.verdict.is_green() != r.verdict.is_green() {
+                    println(
+                        "    !! FLAKE: ${self.package.of} ${r.file} answered both ways over one tree and one compiler: ${before.verdict.told()}, then ${r.verdict.told()}",
+                    )
+                }
+            }
+            let fresh = verdicts.filter((r) -> stands_anew(told.find(it.file == r.file), r))
+            if fresh.is_empty() { continue }
+            let _ = kept_or_told(
+                path,
+                together(
+                    without(kept, fresh.map(it.file)),
+                    joined(fresh, (r) -> said_at(joined_path(self.lane.root, r.log))),
+                )
+                    .of,
+            )
+        }
+    }
+
+    /// What the trunk's commit `trunk` came to for the files `asked` of this package on the host this round ran on: each
+    /// kept from the first run of it any lane made on that host with the compiler that judged it, or run now, its sources
+    /// sent along, and kept beside them. A file that is green here is never asked of the trunk, which could only be as good.
+    /// A baseline run that did not finish its files is run once more before it refuses.
+    fn trunk_runs(trunk: WispCommit, count: int, asked: List<string>) -> Result<
+        List<SpecRun>,
+        string,
+    > {
+        let host = self.done.get().find((r) -> r.host != null)?.host ?? HostKind.here()
+        let main = main_checkout()?
+        let judge = self.baseline_judge()
+        let tree = trunk.tree()?
+        let known = trunk_known(main, tree, judge, host, self.package, self.compile_only)
+        if untold(asked, known).is_empty() {
+            if self.verbose { println("  the trunk's own: kept already") }
+            return .Ok(known)
+        }
+        let compiler = self.trunk_compiler(trunk)?
+        let path = joined_path(
+            main,
+            trunk_kept_path(tree, judge, compiler, host, self.package, self.compile_only),
+        )
+
+        let kept = SpecLog(text_at(path) ?? "")
+        let before = runs_in(kept, path)
+        let owed = untold(asked, before)
+        let _ = trunk.laid(self.lane.root)?
+        mut over = self.trunk_round(trunk, owed)?
+        if over.files.is_empty() {
+            if self.verbose { println("  the trunk's own: ${path}") }
+            return .Ok(before)
+        }
+        if self.verbose {
+            println(
+                "\n  the trunk ${trunk.short()}'s own run of ${over.files.length} file(s) of it, which none has made yet:",
+            )
+        }
+        mut why = match over.ran_alone(count) { .Ok(_) -> "", .Err(w) -> w }
+        if over.done.get().length < over.files.length {
+            println(
+                "  the trunk's own run of ${self.package.of} did not end (${why}); running it once more",
+            )
+            over = self.trunk_round(trunk, owed)?
+            why = match over.ran_alone(count) { .Ok(_) -> "", .Err(w) -> w }
+        }
+        if over.done.get().length < over.files.length {
+            fail "the trunk's own run of ${self.package.of} did not end twice: ${why}"
+        }
+        let ran = over.compiler_identity()?
+        if ran != compiler { fail "the trunk's own run of ${self.package.of} was judged by ${ran}, and its compiler identity said ${compiler}" }
+        // a compile that stands is silent; only a run whose passing files must count says something of each
+        let silent = over
+            .done
+            .get()
+            .filter((r) -> said_at(joined_path(self.lane.root, r.log)).of.trim().is_empty())
+        if !self.compile_only && !silent.is_empty() {
+            fail "the trunk's own run of ${silent[0].file} said nothing, so it judges nothing: ${silent[0].log}"
+        }
+        let _ = make_dirs(dir_of(path))
+        let _ = write_text(path, together(kept, over.log()).of) catch { fail "${path} could not be written" }
+        if self.verbose { println("  the trunk's own, kept: ${path}") }
+        .Ok(before.concat(over.done.get()))
+    }
+
+    /// Every file run, over `most` runners at the most, judged alone. The first line says what it should take; one every
+    /// 30 s names the files done and the runners at work, and past ten minutes what it waits for.
+    fn ran_alone(most: int) -> Result<string, string> {
+        if most < 1 || most > POOL.length { fail "--runners takes a number from 1 to ${POOL.length}" }
+        let known = self.known_told()
+        let told = self.done.get()
+        let owed = if known == 0 { self.files } else { self.files.filter((f) -> !told.any(it.file == f.file.of)) }
+        if owed.is_empty() { return self.judged() }
+        let plan = (self with { files: owed }).planned(most)
+        let round = self with { plan: plan, files: timed_order(owed, plan.ms, plan.alone), line: if self.shares { self.line } else { self.own_line() } }
+        // however it ends, what it knows by then is kept
+        defer { let _ = within secs(KEPT_WITHIN_S) { round.kept_as_trees() } }
+        if self.progress { println("  ${round.expected()}") }
+        let began = now_ms()
+        let package = round.in_line()
+        let stopped: Cell<bool> = Cell.new(false)
+        // spawned here and not in an arm, whose end a task of its own is waited for at
+        let watch = spawn watch_progress(
+            began,
+            stopped,
+            0,
+            (elapsed) -> {
+                if !self.progress && !self.reds { return false }
+                for line in round.news(elapsed) { println("  ${line}") }
+                true
+            },
+            [],
+            ENDED_MS,
+        )
+        let ended = if self.shares { round.told_whole(package) } else { round.manned(plan.runners) }
+        stopped.set(true)
+        watch.cancel()
+        for line in round.last_news() { println("  ${line}") }
+        let _ = ended?
+        let left = self.files.length - self.done.get().length
+        if left > 0 { fail "${left} of ${self.files.length} test files were left when every worker stopped" }
+        let _ = round.retried()?
+        let mixed = self.mixed_judges()
+        if mixed != null { fail mixed! }
+        if self.progress { println("  ${duration_text(now_ms() - began)}: ${self.spent()}") }
+        let verdict = round.judged()
+        if verdict is .Err && self.store is .Shared && self.over == null && self.verbose {
+            println(
+                "  a file red in the kept store may be the store's: --own-store runs it in an empty one",
+            )
+        }
+        verdict
+    }
+
+    /// A line of this round's own, which nobody takes from once the round is refused.
+    fn own_line() -> RemoteLine { RemoteLine { refused: () -> self.follow.is_refused() } }
+
+    /// `file` as a runner runs it, and by which compiler.
+    fn test_of(file: RemoteTest) -> HandTest {
+        let by_avra3 = self.judge is .Avra3 || self.compile_only
+        HandTest {
+            dir: file.cwd(),
+            line: self.line_of(file),
+            file: file.file.of,
+            by: if by_avra3 { self.compiler_from("packages") } else { "\$(command -v avra2)" },
+            asks_root: by_avra3,
+            found: self.kept_by.get()?.found?.join(" ") ?? "",
+        }
+    }
+
+    /// This round's files in its line, the longest first, each as a runner runs it.
+    fn in_line() -> LinePackage {
+        let files = self.files
+        let package = LinePackage {
+            name: self.package.of,
+            files: files.length,
+            first_ms: self.plan.first_ms,
+            left: Cell
+                .new(
+                    [LineFile {
+                        at: i,
+                        ms: self.plan.ms.get(f.file.of) ?? UNTIMED_MS,
+                        test: self.test_of(f) with { alone: self.alone || self.plan.alone.contains(f.file.of) },
+                        host: f.host,
+                    } for i, f in files],
+                ),
+            hears: (at, told) -> self.heard(files[at], told),
+            lost: (at, runner) -> self.told(lost(files[at], runner, ""), 0, runner.name.of),
+            elsewhere: (at, host) -> self
+                .told(
+                    SpecRun {
+                        file: files[at].file.of,
+                        verdict: SpecVerdict.NotHost,
+                        failures: [],
+                        log: "",
+                        host: host,
+                    },
+                    0,
+                    "here",
+                ),
+        }
+        self.lined.set(package)
+        self.line.enters(package)
+        package
+    }
+
+    /// Its files judged by those who work a line it shares: an error where that ended before them.
+    fn told_whole(package: LinePackage) -> Result<string, string> {
+        while !package.is_ended() {
+            let why = self.line.ended.get()
+            if why != null { return if why!.is_empty() { .Ok("") } else { .Err(why!) } }
+            sleep(ms(100))
+        }
+        .Ok("")
+    }
+
+    /// The files of its line judged over `runners` runners at the most, by a worker for each; as the last of them stopped, that is said
+    /// in the line.
+    fn manned(runners: int) -> Result<string, string> {
+        // Each worker's run holds two two-stage pipes (what it says and what it errors), and short commands need seats too.
+        room_for(runners * 4 + 16)
+        let short = runners - self.plan.kept_to()
+        if short > 0 {
+            want_enter(short)
+            grown_for(short)
+        }
+        defer want_leave()
+        rounds_out().set(rounds_out().get() + 1)
+        defer rounds_out().set(rounds_out().get() - 1)
+        let working = [spawn (self with { token: worker_token(self.token, k), worker: k, elected: Cell.new(false), on: if k < self.plan.on.length { self.plan.on[k] } else { null } })
+            .worked() for k in 0..runners]
+        let listening_done: Cell<bool> = Cell.new(false)
+        let listening = spawn stopped_round(
+            working,
+            self.taken,
+            self.lane,
+            self.token,
+            listening_done,
+        )
+        mut ended = [w.await for w in working].find(it is .Err) ?? .Ok("")
+        // a runner that gave no place, or was gone, leaves its files to whoever has room
+        mut more = runners
+        while ended is .Ok && !self.line.is_empty() && more < runners + LEFT_TRIED {
+            ended = (self with { token: worker_token(self.token, more), elected: Cell.new(false) })
+                .worked()
+            more = more + 1
+        }
+        listening_done.set(true)
+        listening.cancel()
+        self.line.ended.set(match ended { .Ok(_) -> "", .Err(why) -> why })
+        ended
+    }
+
+    /// How this round is laid out over `most` runners at the most: only where the store its compilers read may hold the
+    /// trunk's answers does it keep to the runners that do, and no more than pay for themselves by the files' last times.
+    fn planned(most: int) -> RoundPlan {
+        let reads_trunk = self.judge is .Avra3 && self.store.holds_trunk()
+        let moved = if reads_trunk && self.over == null { engine_edits(self.lane.root) } else { [] }
+        let held = reads_trunk && moved.is_empty()
+        let measured = parsed_timings(text_at(timing_path()) ?? "")
+        mut ms: Map<string, int> = {}
+        for f in self.files {
+            // a time of the other kind says more of a file than none
+            let told = measured.get(timing_key(self.package.of, f.file.of, self.judge.word(), held))
+            let known? = told ?? measured
+                .get(timing_key(self.package.of, f.file.of, self.judge.word(), !held)) else { continue }
+            ms.set(f.file.of, known)
+        }
+        // a number named is what is wanted where nothing kept makes the last times good; else as many as win something by them
+        let paid = if !held && most < POOL.length { most } else { runners_paid(self.files.map((f) -> ms.get(f.file.of) ?? UNTIMED_MS), self.width(), most) }
+        let runners = [paid, most, self.files.length].min()!
+        // a line many share is worked by nobody of this round's
+        let warm = if held && !self.shares { warm_runners(self.room_as(false)) } else { [] }
+        let names: List<RemoteName?> = [w.name for w in warm]
+        // the first worker is the one elected, so it keeps to a runner only where that one has the room to build
+        let elsewhere: List<RemoteName?> = [null]
+        let kept = if warm.first()?.builds ?? true { names } else { elsewhere.concat(names) }
+        let on = kept.take(runners)
+        let alone = [f.file.of for f in self.files if measured.has(alone_key(self.package.of, f.file.of, self.judge.word()))]
+        let first = measured.get(begun_key(self.package.of, self.judge.word(), held)) ?? measured
+            .get(begun_key(self.package.of, self.judge.word(), !held))
+        RoundPlan { on: on, held: held, runners: runners, asked: most, ms: ms, moved: moved, alone: alone, first_ms: first ?? ms.values().max() ?? UNTIMED_MS }
+    }
+
+    /// The room this round asks of a runner that is `elected` to build the tree's own avra3, or that judges by the one another
+    /// built. Where the trunk's answers fit the tree its avra3 is worked out of them, which fills no more than judging does.
+    fn room_as(elected: bool) -> RemoteRoom {
+        if !(self.room is .Whole) || !(self.judge is .Avra3) { return self.room }
+        if elected && !self.plan.held { RemoteRoom.Maker } else { RemoteRoom.Helper }
+    }
+
+    /// How many files a runner of this round judges at once.
+    fn width() -> int { if self.alone { 1 } else { self.judge.width() } }
+
+    /// What this round should take, and why, said before it begins.
+    fn expected() -> string {
+        let ms = self.plan.ms
+        let times = ms.values()
+        let longest = self.files.find((f) -> ms.has(f.file.of))?.file?.of ?? ""
+        let took = if times.length * 2 < self.files.length {
+            "its files were not timed yet"
+        } else {
+            "about ${duration_text(wall_expected(times, self.width(), self.plan.runners))} by their last times, no less than ${longest}, ${duration_text(times.max() ?? 0)}"
+        }
+        let coming = self.plan.runners - self.plan.kept_to()
+        let where = if self.plan.held && coming == 0 {
+            "that hold the trunk's answers"
+        } else if self.plan.held {
+            "of which ${self.plan.kept_to()} hold the trunk's answers now and ${coming} lay them as they come"
+        } else if !self.plan.moved.is_empty() {
+            "from nothing: this edit moves the engine, so nothing kept fits (${self.plan.moved.join(", ")})"
+        } else {
+            "with what each holds"
+        }
+        "${self.package.of}: ${self.files.length} file(s) on ${self.plan.runners} runner(s)${fewer_told(self.plan.asked, self.plan.runners, self.files.length)} ${where}; ${took}"
+    }
+
+    /// What is said `elapsed` ms in: each file that ended since this was last asked, and where the round stands once
+    /// nothing was said for 30 s.
+    fn news(elapsed: int) -> List<string> {
+        if !self.progress { return self.reds_since() }
+        let ended = self.ended_since()
+        let short = self.short_told(elapsed)
+        if ended.is_empty() && short.is_empty() && elapsed - self.spoke_at.get() < PROGRESS_MS { return [] }
+        self.spoke_at.set(elapsed)
+        short.concat(if ended.is_empty() { [self.stands(elapsed)] } else { ended })
+    }
+
+    /// Every `SHORT_MS` it is so, that it runs on fewer runners than it is laid out over while files are left to deal.
+    fn short_told(elapsed: int) -> List<string> {
+        if elapsed < self.short_said.get() || self.line.waiting().is_empty() { return [] }
+        self.short_said.set(elapsed + SHORT_MS)
+        let line = short_line(
+            self.taken.get().length,
+            self.plan.runners,
+            needed_disk_mb(self.room_as(false)),
+        )
+        if line.is_empty() { [] } else { [line] }
+    }
+
+    /// What is said once every worker stopped: each file that ended and was not said.
+    fn last_news() -> List<string> {
+        when {
+            self.progress -> self.ended_since()
+            self.reds -> self.reds_since()
+            _ -> []
+        }
+    }
+
+    /// Each file that ended since this was last asked.
+    fn newly_ended() -> List<Entry<string, HandTold>> {
+        let fresh = self.told_of.get().entries().filter((e) -> !self.spoken.get().has(e.key))
+        for e in fresh { self.spoken.put(e.key, true) }
+        fresh
+    }
+
+    /// A line for each file that ended since this was last asked and is not green, naming what failed of it. One that stopped
+    /// for memory is run again, so nothing is said of it yet.
+    fn reds_since() -> List<string> {
+        let runs = [file!.told_run(e.value, self.compile_only) for e in self.newly_ended() for file in [self.files.find(it.file.of == e.key)] if file != null]
+        [red_line(self.package.of, r!) for r in runs if r != null]
+    }
+
+    /// A line for each file that ended since this was last asked.
+    fn ended_since() -> List<string> {
+        let fresh = self.newly_ended()
+        let left = self.files.length - self.spoken.get().length
+        [ended_line(
+            e.key,
+            self.stood(e.key, e.value),
+            e.value.compile_ms,
+            e.value.run_ms,
+            left + fresh.length - 1 - i,
+        ) for i, e in fresh]
+    }
+
+    /// Whether what a hand told of `path` holds, judged as the count judges it.
+    fn stood(path: string, told: HandTold) -> bool {
+        let file? = self.files.find(it.file.of == path) else { return told.status == 0 }
+        told_green(file, told, self.compile_only)
+    }
+
+    /// Where the round stands `elapsed` ms in; past its most, what it waits for too.
+    fn stands(elapsed: int) -> string {
+        let line = progress_line(
+            self.done.get().length,
+            self.files.length,
+            "file(s)",
+            "runners",
+            self.taken.get().map(it.of),
+            elapsed,
+        )
+        if elapsed < ROUND_MOST_MS { line } else { "${line}; past ten minutes, it waits for ${self.waits_for()}" }
+    }
+
+    /// What the round waits for now: the tree's own avra3, else each file a runner has.
+    fn waits_for() -> string {
+        if self.builds_in_place() && self.built.get().is_empty() { return "this tree's own avra3 to build" }
+        let running = self.lined.get()?.running?.get() ?? {}
+        if running.is_empty() { "a runner" } else { ["${self.files[at].file.of} on ${on}" for at, on in running].join(", ") }
+    }
+
+    /// What the round's time went to: the tree's own avra3, the slowest file by its compile and its run, and the store root
+    /// its compilers opened.
+    fn spent() -> string {
+        let told = self.told_of.get()
+        let slowest? = told.entries().sorted_by_key((e) -> -e.value.took_ms()).first() else { return "nothing ran" }
+        let t = slowest.value
+        let built = if self.compiler_ms.get() == 0 { "" } else { "this tree's own avra3 stood after ${duration_text(self.compiler_ms.get())}; " }
+        let roots = told.values().map(it.root).filter(!it.is_empty()).distinct()
+        let store = if roots.is_empty() { "" } else { "; store root ${roots.join(", ")}" }
+        let again = told.values().map(it.again).sum() ?? 0
+        let put_back = if again == 0 { "" } else { "${again} put back for want of memory and built again alone; " }
+        "${built}${put_back}slowest ${slowest.key}, ${duration_text(t.compile_ms)} to compile and ${duration_text(t.run_ms)} to run${store}"
+    }
+
+    /// Which compiler judged on each runner where they are not all one; said where they are.
+    fn mixed_judges() -> string? {
+        let seen = self.judges.get().values().distinct()
+        if seen.length > 1 { return "judged by more than one compiler: ${[k + " " + v for k, v in self.judges.get()].join(", ")}" }
+        if seen.length == 1 && self.verbose {
+            for k, v in self.judges.get() { println("  judged by ${self.judge.word()} ${v} on ${k}") }
+        }
+        null
+    }
+
+    /// The same on this machine, a file at a time, by the tree's own avra2: it reads @std beside itself, so the copy that stands
+    /// in the tree is the one that reads the tree's. Stopped, it takes what it started with it.
+    fn ran_here() -> Result<string, string> {
+        let working = spawn self.worked_here()
+        let listening_done: Cell<bool> = Cell.new(false)
+        let listening = spawn stopped_by_signal(working, listening_done)
+        let ended = working.await catch _c -> .Err("stopped")
+        listening_done.set(true)
+        listening.cancel()
+        ended
+    }
+
+    fn worked_here() -> Result<string, string> {
+        let by = if self.judge is .Avra2 { self.compiler_here()? } else { "" }
+        let host = HostKind.here()
+        let log = joined_path(self.lane.root, "${RUNS}/${self.lane.id.of}-${self.token.of}")
+        let store = joined_path(log, "store")
+        let reads = inherited()
+            .with_var("AVRA_STD", joined_path(self.lane.root, "packages"))
+            .with_var("AVRA_WORK_AHEAD_CORES", HERE_CORES)
+            .with_var("AVRA_MACHINE_STORE_DIR", machine_store_dir())
+        let env = match self.store {
+            .Shared -> reads,
+            .Own or .Beside(_) or .Line(_) -> reads.with_var("AVRA_MACHINE_STORE_DIR", store),
+        }
+        if self.builds_in_place() {
+            let build = cmd(tool_at("sh", "/bin/sh"), ["-c", tree_build(self.run_token())]) with { env: env, cwd: self.lane.root, timeout: secs(OWN_SECS) }
+            let _ = printed(build) catch why -> {
+                let _ = removed_tree(store)
+                fail "this tree's own avra3 did not build here:\n${why}"
+            }
+        }
+        for i, file in self.files {
+            if file.host != null && file.host != host {
+                self
+                    .told(
+                        SpecRun {
+                            file: file.file.of,
+                            verdict: SpecVerdict.NotHost,
+                            failures: [],
+                            log: "",
+                            host: host,
+                        },
+                        0,
+                        "here",
+                    )
+                continue
+            }
+            let at = joined_path(log, "${i}")
+            let _ = make_dirs(at) catch { fail "${at} could not be made" }
+            let began = now_ns()
+            let line = self.line_of(file, by)
+            let asked = cmd(tool_at("sh", "/bin/sh"), ["-c", line]) with { env: env, cwd: joined_path(self.lane.root, file.cwd()), timeout: secs(SPEC_BUILD_SECS + SPEC_SECS) }
+            let status = match bounded(asked) {
+                .Ok(o) -> {
+                    let _ = worded(joined_path(at, "out"), o.out.stdout.bytes())?
+                    let _ = worded(joined_path(at, "err"), o.out.stderr.bytes())?
+                    match o.exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 1 }
+                },
+                .Err(e) -> {
+                    let _ = worded(
+                        joined_path(at, "err"),
+                        "${line}: ${e.describe().message}".bytes(),
+                    )?
+                    1
+                },
+            }
+            self
+                .told(
+                    spec_run(file, self.lane.root, relative_path(self.lane.root, at), status) with { host: host },
+                    now_ns() - began,
+                    "here",
+                )
+        }
+        let _ = removed_tree(store)
+        self.judged()
+    }
+
+    /// The tree's own avra2, the main checkout's put there where it has none.
+    fn compiler_here() -> Result<string, string> {
+        let own = joined_path(self.lane.root, "build/avra2")
+        if exists(own) { return .Ok(own) }
+        let mains = joined_path(main_checkout()?, "build/avra2")
+        if !exists(mains) { fail "no build/avra2 stands here or in the main checkout" }
+        let _ = make_dirs(dir_of(own))
+        let _ = printed(run_of("cp", [mains, own])?)?
+        .Ok(own)
+    }
+
+    /// Where this round's package log is kept, from the tree's root.
+    fn log_path() -> string { "${TESTS}/${self.package.of}-${self.token.of}.log" }
+
+    /// `ran` done, and its line said where verbose.
+    fn told(ran: SpecRun, took_ns: int, on: string) {
+        self.done.push(ran)
+        self.said_line(ran, took_ns, on)
+    }
+
+    /// How long this round's files took kept as their last times, for the next round's order, its runners and what it says
+    /// it should take.
+    fn record_timings() {
+        let path = timing_path()
+        let _ = make_dirs(dir_of(path))
+        mut measured = parsed_timings(text_at(path) ?? "")
+        // one that took far longer than it did waited for something of its runner's, and is not what it takes
+        for file, told in self.told_of.get() {
+            // one that did not build says nothing of how long it takes
+            if !(self.done.get().find(it.file == file)?.verdict?.ran() ?? false) { continue }
+            let key = timing_key(self.package.of, file, self.judge.word(), self.plan.held)
+            let known = measured.get(key)
+            // what it found nobody had worked out is the package's, and kept apart
+            if known != null && self.firsts.get().has(file) { continue }
+            let took = [told.took_ms(), 1].max()!
+            measured
+                .set(
+                    key,
+                    if known == null { took } else { [took, [known! * 5 / 4, UNTIMED_MS].max()!].min()! },
+                )
+        }
+        let begun = begun_key(self.package.of, self.judge.word(), self.plan.held)
+        let first = first_learnt(measured.get(begun), self.firsts.get().values())
+        if first != null { measured.set(begun, first!) }
+        for file in self.crowded.get() { measured.set(alone_key(self.package.of, file, self.judge.word()), 1) }
+        let next = "${path}.next.${now_ns()}"
+        let _ = write_text(next, ["${k}\t${v}" for k, v in measured].join("\n") + "\n")
+        let _ = renamed(next, path)
+    }
+
+    /// One run's line, whether it is the first or a whole one, said where verbose.
+    fn said_line(ran: SpecRun, took_ns: int, on: string) {
+        if self.verbose {
+            println(
+                "  ${ran.verdict.mark()} ${pad_right(ran.file, 48)} ${pad_right(tenths(took_ns), 7)} ${pad_right(on, 5)} ${ran.verdict.told()}",
+            )
+        }
+    }
+
+    /// Every file that stopped for a lane's memory is run again by itself, on a runner of its own (`--whole`), and its
+    /// whole verdict stands in the round's count where it did not run.
+    fn retried() -> Result<int, string> {
+        let stopped = self
+            .done
+            .get()
+            .filter(
+                (r) -> memory_stopped(
+                    r,
+                    text_at(joined_path(joined_path(self.lane.root, r.log), "err")) ?? "",
+                ),
+            )
+            .map(it.file)
+        if stopped.is_empty() { return .Ok(0) }
+        println("  ${stopped.join(", ")} stopped for memory: run again, a runner of its own")
+        let whole = self with { room: RemoteRoom.Whole, alone: true, files: self.files.filter((f) -> stopped.contains(f.file.of)), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), plan: self.plan with { runners: 1 }, on: null }
+        let _ = whole.in_line()
+        let _ = whole.manned(1)?
+        for ran in whole.done.get() { self.done.set(replaced_run(self.done.get(), ran)) }
+        self.judges.set(live_judges(self.done.get(), self.judges.get()))
+        .Ok(stopped.length)
+    }
+
+    /// What every file came to, their logs put together, and beside another's where one is named.
+    fn judged() -> Result<string, string> {
+        let done = self.done.get()
+        self.record_timings()
+        let path = self.log_path()
+        let at = joined_path(self.lane.root, path)
+        let log = self.log()
+        let _ = make_dirs(dir_of(at))
+        let _ = write_text(at, log.of) catch { fail "${at} could not be written" }
+        if self.verbose { println("\n  all of it: ${path}") }
+        if self.compile_only { return .Ok(counted(done)) }
+        if self.beside.is_empty() { return summed(done) }
+        let other? = text_at(self.beside) else { fail "--beside: no log at ${self.beside}" }
+        let more = added(SpecLog(other), log)?
+        if self.verbose { println("  ${summed(done) catch why -> why}") }
+        if !more.is_empty() { fail "beside ${self.beside} it adds ${more.length}:\n    ${more.map(it.of).join("\n    ")}" }
+        .Ok("beside ${self.beside} it adds no failure")
+    }
+
+    /// Its files' logs put together.
+    fn log() -> SpecLog { joined(self.done.get(), (r) -> said_at(joined_path(self.lane.root, r.log))) }
+
+    /// The line that runs `file` from the directory it runs in, `avra2` the one that judges there: one of this tree's own
+    /// avra3, built in place, only where this run built it.
+    fn line_of(file: RemoteTest, avra2: string = "avra2") -> string {
+        let packages = packages_from(file.home)
+        let compiler = self.compiler_from(packages)
+        let guard = if self.builds_in_place() {
+            let tok = self.run_token()
+            "if [ ! -x \"${compiler}\" ]; then echo \"this run built no avra3\" >&2; exit 1; fi; s=\$(cat \"${compiler}.stamp\" 2>/dev/null); if [ -n \"\$s\" ] && [ \"\$s\" != \"${tok}\" ]; then echo \"this tree avra3 was built by another run\" >&2; exit 1; fi; printf \"%s\\n\" \"${tok}\" > \"${compiler}.stamp\"; "
+        } else {
+            ""
+        }
+        "${guard}${file.reads()}${if self.compile_only { "\$${HAND_BUILDS} ${compiler} \$PWD/${file.entry(self.package)}" } else { self.judge.line(file.entry(self.package), !file.proofs.is_empty(), avra2, packages, compiler) }}"
+    }
+
+    /// The avra3 that judges, from a directory whose way to `packages/` is `packages`.
+    fn compiler_from(packages: string) -> string {
+        if !self.by.is_empty() {
+            self.by
+        } else if !self.own.is_empty() {
+            "\$PWD/${packages}/../${self.own}/avra3"
+        } else {
+            "${packages}/avra3/build/avra3"
+        }
+    }
+
+    /// The line that runs the files a runner is given, from the tree's root. `published` is the published avra2 identity the runner
+    /// refreshes to first, empty where none is published; the line reads no state of this machine.
+    fn hand(published: string = "") -> string {
+        hand_line(
+            self.width(),
+            SPEC_SECS,
+            if published.is_empty() { "" } else { fresh_prefix_for("\$PWD", published) },
+            SPEC_BUILD_SECS,
+        )
+    }
+
+    /// Whether the round builds the tree's own avra3 in place, once per runner per round: where avra3 judges and neither
+    /// an own compiler nor the trunk's stored one is named.
+    fn builds_in_place() -> bool { self.own.is_empty() && self.by.is_empty() && self.judge is .Avra3 }
+
+    /// This round's own token, shared by every worker of it, for the stamp a staged avra3 wears.
+    fn run_token() -> string { self.token.of.split("-")[0] }
+
+    /// How this round has the tree's own compiler: one generation built by the runner's is one kind whoever wants it, a lane's
+    /// round, a landing's proof or its suites, so each takes what another built; two generations are another.
+    fn compiler_mode() -> string {
+        if self.builds_in_place() { return IN_PLACE }
+        if self.own.is_empty() { "by" } else if self.fixed_point { "own" } else { IN_PLACE }
+    }
+
+    /// Which compiler of the tree the round is judged by.
+    fn own_made() -> OwnMade { if self.compiler_mode() == "own" { .Second } else { .First } }
+
+    /// The content key of the tree's own compiler: its source tree, the judge and how the round has it built.
+    fn compiler_key() -> Result<string, string> {
+        let mode = self.compiler_mode()
+        let of = "${self.lane.root}|${self.judge.word()}|${mode}"
+        while key_asked().get() { sleep(ms(20)) }
+        let known = keys_known().get().get(of)
+        if known != null { return .Ok(known!) }
+        key_asked().set(true)
+        defer key_asked().set(false)
+        let key = compiler_key_at(self.lane.root, self.judge, mode)?
+        keys_known().put(of, key)
+        .Ok(key)
+    }
+
+    /// Where the official store keeps this compiler's build: the binary and the warm store pack.
+    fn store_dir(key: string) -> string { joined_path(machine_store_dir(), "wisp2-build/${key}") }
+
+    /// The key's lock in the official store, taken or not; one whose recorded process is gone or older than a build is dropped.
+    fn take_build_lock(key: string) -> bool {
+        let lock = "${self.store_dir(key)}.lock"
+        let _ = make_dirs(dir_of(lock))
+        match run_of("sh", ["-c", lock_take_script(lock, OWN_SECS + 120)]) {
+            .Ok(c) -> match bounded(c) { .Ok(o) -> o.out.stdout.trim() == "yes", .Err(_) -> false },
+            .Err(_) -> false,
+        }
+    }
+
+    /// The key's lock let go, where it is this driver's, by pid, start time and command.
+    fn drop_build_lock(key: string) {
+        self.elected.set(false)
+        let lock = "${self.store_dir(key)}.lock"
+        if run_of("sh", ["-c", lock_drop_script(lock)]) is .Ok(c) { let _ = bounded(c) }
+    }
+
+    /// Where on `runner` the round's compiler stands once installed.
+    fn compiler_target() -> string {
+        if self.builds_in_place() { "packages/avra3/build/avra3" } else { "${self.own}/avra3" }
+    }
+
+    /// `key`'s compiler laid from `runner`'s own store where the round's specs are judged, and started there: false where the
+    /// runner is gone. One that does not start is this round's fault and says so, before any spec is given to it.
+    fn installed(runner: Runner, key: string) -> Result<bool, string> {
+        let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: RemoteStore.Shared }
+        let hands = holders_at(self.holder_path(key)).length < HOLDERS_MOST
+        let laid = kept_laid(key, self.compiler_target())
+        let ended = job
+            .ran(
+                ".",
+                if hands { "${laid} && ${kept_packed(key)}" } else { laid },
+                self.room,
+                RemoteEars.Log,
+            )?
+        if ended == null { return .Ok(false) }
+        if ended!.of == 0 {
+            if hands { self.names_holder(runner, key)? }
+            return .Ok(true)
+        }
+        fail unstarted(key, runner.name, text_at(joined_path(job.log, "err")) ?? "")
+    }
+
+    /// Where this machine names the runners that hand `key`'s compiler out, one a line: the compiler itself never lies here.
+    fn holder_path(key: string) -> string { "${self.store_dir(key)}.on" }
+
+    /// `runner` named as one that hands `key`'s compiler out.
+    fn names_holder(runner: Runner, key: string) -> Result<bool, string> {
+        let at = self.holder_path(key)
+        if holders_at(at).contains(runner.name) { return .Ok(true) }
+        let _ = make_dirs(dir_of(at))
+        let _ = append_bytes(at, "${runner.name.of}\n".bytes()) catch { fail "the runner that holds the built avra3 of ${key} could not be named here" }
+        .Ok(true)
+    }
+
+    /// `key`'s compiler laid and started on `runner`, handed over from the runner that built it, through this machine and
+    /// never kept on it. False where no runner holds it any more, which this machine then no longer says, so it is built again.
+    fn equip(runner: Runner, key: string) -> Result<bool, string> {
+        if !self.handed(runner, key)? || !self.installed(runner, key)? { return .Ok(false) }
+        .Ok(true)
+    }
+
+    /// `key`'s compiler in `runner`'s own store, handed over by the runner that built it, or by another it was handed to, where
+    /// it is not: false where each says that it holds it no more. A copy that did not come is asked for again, of another where
+    /// there is one, and so is a runner that gave no answer, for HANDED_MOST_S at most: many ask at once, and more hand it out
+    /// by the moment.
+    fn handed(runner: Runner, key: string) -> Result<bool, string> {
+        let at = self.holder_path(key)
+        if holders_at(at).is_empty() { return .Ok(false) }
+        if runner.store_has(key) { return .Ok(true) }
+        let began = now_ms()
+        mut why = ""
+        mut turn = 0
+        mut copies = 0
+        while copies < COPY_TRIES && now_ms() - began < HANDED_MOST_S * 1000 {
+            let names = holders_at(at).filter(it != runner.name)
+            let asked = handing_order(names, runner.name, turn)
+            why = match holder_among(asked, (n) -> told_of(n, key)) {
+                .Holds(n) -> match runner.store_from(Runner.named(n)?, key) {
+                    .Ok(_) -> { return .Ok(true) },
+                    .Err(said) -> {
+                        copies = copies + 1
+                        said
+                    },
+                },
+                .Gone -> {
+                    let named = names.map(it.of).join(", ")
+                    runner
+                        .said(
+                            "is handed no avra3 of ${key}: each that held it, ${named}, says it does no more",
+                        )
+                    // one that another has just built stands under the same name
+                    if holders_at(at).filter(it != runner.name) == names { let _ = stop_note_cleared(at) }
+                    return .Ok(false)
+                },
+                .Silent(n) -> "the compiler did not go from ${n.of} to ${runner.name.of}: it did not say whether it holds the avra3 of ${key}",
+            }
+            turn = turn + 1
+            runner.said("${why}; it is asked for again")
+            sleep(secs([turn, COPY_TRIES].min()!))
+        }
+        fail why
+    }
+
+    /// `key`'s compiler, just built on `runner`, kept in that runner's own store for the others, and the runner named here.
+    fn publish_build(runner: Runner, key: string) -> Result<bool, string> {
+        let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: RemoteStore.Shared }
+        let ended = job.ran(".", kept_put(key, self.compiler_target()), self.room, RemoteEars.Log)?
+        if ended == null { return .Ok(false) }
+        if ended!.of != 0 { fail "the built avra3 of ${key} could not be kept on ${runner.name.of}: ${build_stopped(job)}" }
+        built_noted(self.built_path(key), runner)
+        let named = self.names_holder(runner, key)?
+        // those that wait are handed it from now on, and it goes up before anything is judged by it here
+        let put = runner.own_put(key, self.own_made())
+        if !put.wrong.is_empty() { runner.said(put.wrong) }
+        .Ok(named)
+    }
+
+    /// Where this machine notes which runner last built `key`'s compiler.
+    fn built_path(key: string) -> string { "${self.store_dir(key)}.built" }
+
+    /// Where the elected builder says that it has its runner.
+    fn seated_path(key: string) -> string { "${self.store_dir(key)}.lock/seated" }
+
+    /// Whether `runner` may build it: one that was sought as a helper only with the disk such a build takes,
+    /// unless it is worked out of the trunk's answers.
+    fn may_build(runner: Runner) -> bool {
+        self.plan.held ||
+            !(self.room_as(false) is .Helper) ||
+            not_placeable(runner.status_within(secs(4)), RemoteRoom.Maker).is_empty()
+    }
+
+    /// Whether this worker, with a place on `runner` already, is the one that builds `key`'s compiler there.
+    fn elects_on(runner: Runner, key: string) -> bool {
+        self
+            .elected
+            .set(
+                self.may_build(runner) &&
+                    builds_alone(
+                        self.holder_path(key),
+                        () -> self.take_build_lock(key),
+                        () -> self.drop_build_lock(key),
+                    ),
+            )
+        self.elected.get()
+    }
+
+    /// Before this worker looks for a place: whether it is the one that builds the tree's own avra3, which alone wants the disk
+    /// for it. Where another is, that one has its runner first, so no two wait for each other's.
+    fn elect() -> Result<bool, string> {
+        if self.elected.get() ||
+            !(self.judge is .Avra3) ||
+            !self.builds_in_place() && self.own.is_empty() { return .Ok(self.elected.get()) }
+        let key = self.compiler_key()?
+        // one that anybody built is laid by each runner for itself, so nobody has to be its builder
+        if !self.unpooled.get() && pool_holds(key) { return .Ok(false) }
+        while !exists(self.holder_path(key)) {
+            if (self.on == null || self.worker == 0) && lock_asked("${self.store_dir(key)}.lock") { self.elected.set(self.take_build_lock(key)) }
+            match seat_step(
+                exists(self.holder_path(key)),
+                self.elected.get(),
+                exists(self.seated_path(key)),
+                self.on != null,
+            ) {
+                .Builds -> { break },
+                .Helps -> {
+                    if self.elected.get() { self.drop_build_lock(key) }
+                    break
+                },
+                .Waits -> sleep(secs(1)),
+            }
+        }
+        .Ok(self.elected.get())
+    }
+
+    /// Whether this worker's place on `runner` is its own still, held anew where it is: one no run stood on for two minutes ran
+    /// out, and another lane may have been given the runner while this one waited.
+    fn still_placed(runner: Runner) -> bool {
+        match runner.place(self.lane.id, self.token, self.room_as(self.elected.get())) {
+            .Ok(p) -> if p == null { false } else { match p! { .Same or .Differs(_) -> true, .Busy or .Full -> false } },
+            .Err(_) -> false,
+        }
+    }
+
+    /// The tree's own avra3 built on `runner` by the one elected, before any file is taken: false where the runner is gone.
+    fn built_for_all(runner: Runner) -> Result<bool, string> {
+        match self.compiled(runner, self.files.first()) {
+            .Ok(stands) -> .Ok(stands),
+            .Err(why) -> {
+                let fault? = infra_fault(why, runner.name) else {
+                    self.released(runner)
+                    fail why
+                }
+                self.drop_build_lock(self.compiler_key()?)
+                println(
+                    "  ${runner.name.of}: ${fault.kind.word()} (${why.trim().split("\n")[0]}); another builds",
+                )
+                .Ok(false)
+            },
+        }
+    }
+
+    /// Where a builder that failed or was cancelled leaves why it stopped, beside the lock, for the next waiter.
+    fn stopped_path(key: string) -> string { "${self.store_dir(key)}.lock.stopped" }
+
+    /// An older builder's stopped note gone, so a waiter reads no failure that was not this builder's.
+    fn clear_stopped(key: string) { let _ = stop_note_cleared(self.stopped_path(key)) }
+
+    /// The elected builder stopped without a build: keep its reason for the next waiter, drop the lock, and say it.
+    fn builder_stopped(key: string, why: string) -> Result<bool, string> {
+        match write_text(self.stopped_path(key), "${why.trim()}\n") { .Ok(_) -> {}, .Err(_) -> {} }
+        self.drop_build_lock(key)
+        fail why
+    }
+
+    /// `first`, the first file `runner` is to judge, built there by the trunk's compiler while the tree's own is made elsewhere:
+    /// no verdict, but the store's answers for it are read into memory and those the edit moved are worked out, which the
+    /// tree's own then finds. The tree's own is handed over meanwhile, and the work ends as that stands. What becomes of
+    /// either is asked by nobody here: the runner is equipped after it as one that never worked.
+    fn worked_ahead(runner: Runner, key: string, first: RemoteTest?) {
+        let first? = first else { return }
+        if !(self.judge is .Avra3) || self.over != null { return }
+        let job = RemoteJob.on(runner, self.lane) catch { return }
+        let line = ahead_line(key, first.cwd(), first.entry(self.package))
+        let ended: Cell<bool> = Cell.new(false)
+        let working = spawn self
+            .worked_line(job with { token: self.token, store: self.store }, line, ended)
+        while !ended.get() {
+            if exists(self.holder_path(key)) {
+                let _ = self.handed(runner, key)
+                break
+            }
+            sleep(ms(300))
+        }
+        working.await
+    }
+
+    /// `line` run by `job` to its end, and that marked.
+    fn worked_line(job: RemoteJob, line: string, ended: Cell<bool>) {
+        let _ = job.ran(".", line, self.room, RemoteEars.Log)
+        ended.set(true)
+    }
+
+    /// The tree's own avra3 standing on `runner` for `key`: fetched from the runner that holds it, or built once by the elected
+    /// builder, which keeps it for every other runner. A waiter whose builder lets the lock go without a build
+    /// elects itself on this same runner, with no other place or tree sent; False only where the runner is gone, and an
+    /// error where it does not build, naming the builder's failure.
+    fn compiled_on(runner: Runner, key: string, first: RemoteTest?) -> Result<bool, string> {
+        mut elections = 0
+        // whether the pool was asked for it and has none
+        mut unpooled = false
+        while true {
+            if self.built.get().contains(runner.name) { return .Ok(true) }
+            if !self.builds_in_place() && self.own.is_empty() { return .Ok(true) }
+            let holder = self.holder_path(key)
+            match own_step(runner.store_has(key), exists(holder), unpooled) {
+                .Lays -> {
+                    runner.said("fetches this tree's own avra3 of ${key} from its store")
+                    if !self.installed(runner, key)? { return .Ok(false) }
+                    if self.elected.get() { self.drop_build_lock(key) }
+                    self.built.push(runner.name)
+                    return .Ok(true)
+                },
+                .Handed -> {
+                    runner
+                        .said("is handed this tree's own avra3 of ${key} by the runner that built it")
+                    if !self.equip(runner, key)? { continue }
+                    self.built.push(runner.name)
+                    return .Ok(true)
+                },
+                .Pooled -> {
+                    unpooled = !runner.own_laid(key)
+                    if unpooled { self.unpooled.set(true) }
+                    continue
+                },
+                .Builds -> {},
+            }
+            if !self.elected.get() && !self.elects_on(runner, key) {
+                runner.said("waits for the elected builder of this tree's own avra3 ${key}")
+                self.worked_ahead(runner, key, first)
+                let lock = "${self.store_dir(key)}.lock"
+                mut waited = 0
+                mut lost = false
+                while true {
+                    match election_step(exists(holder), exists(lock), waited) {
+                        .Built -> {
+                            if !self.still_placed(runner) { return .Ok(false) }
+                            if !self.equip(runner, key)? {
+                                lost = true
+                                break
+                            }
+                            self.built.push(runner.name)
+                            return .Ok(true)
+                        },
+                        .Wait -> {
+                            sleep(secs(1))
+                            waited = waited + 1
+                            continue
+                        },
+                        .TimedOut -> {
+                            fail "the elected builder of this tree's own avra3 ${key} did not finish in ${OWN_SECS} s"
+                        },
+                        .Lost -> {
+                            // one with no room to build gives its place up, and is elected before it looks for another
+                            if !self.still_placed(runner) || !self.may_build(runner) { return .Ok(false) }
+                            lost = true
+                            break
+                        },
+                    }
+                }
+                if !lost { continue }
+                let note = (text_at(self.stopped_path(key)) ?? "").trim()
+                // a compiler that does not build is built by nobody again
+                if !note.is_empty() && infra_fault(note, runner.name) == null { fail note }
+                let said = if note.is_empty() { "" } else { "; it said: ${note.split("\n")[0]}" }
+                if elections + 1 >= ELECTION_TRIES {
+                    fail "the elected builder of this tree's own avra3 ${key} gave its lock up without a build ${elections + 1} times${said}"
+                }
+                elections = elections + 1
+                runner
+                    .said(
+                        "elects itself for this tree's own avra3 ${key}: the builder gave its lock up without a build${said}",
+                    )
+                continue
+            }
+            let again = built_again(self.built_path(key), key, pool_holds(key))
+            if !again.is_empty() { runner.said(again) }
+            let in_place = self.builds_in_place()
+            // the others look for a place from now on: none of them has the one runner the build could have
+            let _ = write_text(self.seated_path(key), runner.name.of)
+            self.clear_stopped(key)
+            let job = match RemoteJob.on(runner, self.lane) {
+                .Ok(j) -> j with { token: self.token, store: self.store },
+                .Err(why) -> { return self.builder_stopped(key, why) },
+            }
+            let line = if in_place {
+                runner.said("builds this tree's own avra3 once for ${key}: by the one it stands on")
+                tree_build(self.run_token(), STANDS_ALONE)
+            } else {
+                runner
+                    .said("builds this tree's own avra3 once for ${key}: ${own_words(self.fixed_point)}")
+                "[ -x ${self.own}/avra3 ] || timeout ${OWN_SECS} sh -c '${own_build(self.own, self.fixed_point)}'"
+            }
+            let ended: RemoteExit? = match job.ran(".", line, self.room, RemoteEars.Log) {
+                .Ok(null) -> {
+                    self.clear_stopped(key)
+                    self.drop_build_lock(key)
+                    return .Ok(false)
+                },
+                .Ok(e) -> e,
+                .Err(why) -> { return self.builder_stopped(key, why) },
+            }
+            let end? = ended else {
+                return self
+                    .builder_stopped(
+                        key,
+                        "this tree's own avra3 did not build on ${runner.name.of}, ending by status none: ${build_stopped(job)}",
+                    )
+            }
+            if end.of != 0 {
+                return self
+                    .builder_stopped(
+                        key,
+                        "this tree's own avra3 did not build on ${runner.name.of}, ending by status ${end.of}: ${build_stopped(job)}",
+                    )
+            }
+            let peaks = peaks_told(
+                "${text_at(joined_path(job.log, "out")) ?? ""}\n${text_at(joined_path(job.log, "err")) ?? ""}",
+            )
+            if !peaks.is_empty() { runner.said("built it; its builds ${peaks}") }
+            let took = runner.took(job.id)
+            if took != null { maker_took_said(took!) }
+            match self.publish_build(runner, key) {
+                .Ok(true) -> {},
+                .Ok(false) -> {
+                    self.clear_stopped(key)
+                    self.drop_build_lock(key)
+                    return .Ok(false)
+                },
+                .Err(why) -> { return self.builder_stopped(key, why) },
+            }
+            self.clear_stopped(key)
+            self.drop_build_lock(key)
+            self.built.push(runner.name)
+            let cleared = copies_cleared(copies_root())
+            if cleared != null { println("  ${cleared!}") }
+            return .Ok(true)
+        }
+        fail "the election for this tree's own avra3 ${key} ended with no answer"
+    }
+
+    /// The tree's own avra3 built on `runner`, where it is to judge and is not yet: this round's one in place, by the one
+    /// the runner stands on, or `self.own`'s, by the one the runner stands on and then by what that made. False where the
+    /// runner is gone; an error, with the end of what the build said, where it does not build.
+    fn compiled(runner: Runner, first: RemoteTest?) -> Result<bool, string> {
+        let began = now_ms()
+        let stands = self.compiled_on(runner, self.compiler_key()?, first)?
+        if self.compiler_ms.get() == 0 && !self.built.get().is_empty() { self.compiler_ms.set(now_ms() - began) }
+        .Ok(stands)
+    }
+
+    /// What this worker would have to do on a runner, by the files' last times, in milliseconds. One elected to build is waited
+    /// for by every other, and one whose line is unused asks for the runner itself, so none has more.
+    fn left_ms() -> int {
+        if self.elected.get() || self.line.is_unused() { OWN_SECS * 1000 } else { self.line.left_ms(self.width()) }
+    }
+
+    /// A runner given back, and free for another worker or suite of the same run.
+    fn released(runner: Runner) {
+        runner.left(self.lane.id, self.token)
+        self.taken.set(self.taken.get().filter(it != runner.name))
+        self.at_it.set(self.at_it.get() - 1)
+    }
+
+    /// A runner for this worker; none where it keeps to one that gives no place, or no file is left for it to take.
+    fn next_seat() -> Result<ReadySeat?, string> {
+        while true {
+            while self.left_ms() == 0 && !self.line.coming.get().is_empty() { sleep(ms(100)) }
+            if self.left_ms() == 0 { return .Ok(null) }
+            match self.ready() {
+                .Ok(s) -> {
+                    self.line.seated(s.runner)
+                    return .Ok(s)
+                },
+                .Err(why) -> {
+                    if self.on != null { return .Ok(null) }
+                    if self.left_ms() > 0 { fail why }
+                    if self.line.coming.get().is_empty() { return .Ok(null) }
+                },
+            }
+        }
+        .Ok(null)
+    }
+
+    /// The runner of `seat` given back, and no longer in the line.
+    fn gives_back(seat: ReadySeat) {
+        self.line.left_by(seat.runner.name.of, self.width())
+        self.released(seat.runner)
+    }
+
+    /// One runner's share after another's, until no file is left for this worker.
+    fn worked() -> Result<string, string> {
+        over_runners(
+            self.on != null,
+            (keeps) -> (if keeps { self } else { self with { on: null } }).next_seat(),
+            (seat) -> self.shared_on(seat),
+        )
+    }
+
+    /// Files judged on the runner of `seat` as its places come free: true once none is left for it, false where it stopped answering and is
+    /// left out.
+    fn shared_on(seat: ReadySeat) -> Result<bool, string> {
+        let on = seat.runner.name.of
+        while true {
+            // what the others wait for is built whether or not they leave this one a file
+            let built = !self.elected.get() || self.built_for_all(seat.runner)?
+            if built && self.line.next(on, self.width()) == null {
+                if !self.line.may_come(on) {
+                    self.gives_back(seat)
+                    return .Ok(true)
+                }
+                sleep(ms(100))
+                continue
+            }
+            let stays = built &&
+                match self.judged_on(seat) {
+                    .Ok(stays) -> stays,
+                    .Err(why) -> {
+                        let fault? = infra_fault(why, seat.runner.name) else {
+                            self.gives_back(seat)
+                            fail why
+                        }
+                        println(
+                            "  ${on}: ${fault.kind.word()} (${why.trim().split("\n")[0]}); its files are dealt again",
+                        )
+                        false
+                    },
+                }
+            if stays { continue }
+            self.gives_back(seat)
+            self.avoid(seat.runner.name)
+            self.spent_retry()
+            return .Ok(false)
+        }
+        .Ok(true)
+    }
+
+    /// Files of its line judged on the runner of `seat` until none is left for it there: false where the runner is gone, lost the run
+    /// or has no room.
+    fn judged_on(seat: ReadySeat) -> Result<bool, string> {
+        let runner = seat.runner
+        if !self.compiled(runner, self.files.first())? { return .Ok(false) }
+        if self.over != null &&
+            !(RemoteJob.on(runner, self.lane)? with { token: self.token })
+                .sent(self.over!, self.room)? { return .Ok(false) }
+        let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: self.store }
+        self
+            .line
+            .judged_on(
+                job,
+                self.hand(published_identity() ?? ""),
+                self.room,
+                LineSeat { runner: runner, host: seat.host, log: job.log },
+                self.width(),
+            )
+    }
+
+    /// What `told` says of `file`, a file of this round's: false where the runner had no room for it, which is no verdict.
+    fn heard(file: RemoteTest, told: LineTold) -> Result<bool, string> {
+        let t = told.told
+        let runner = told.seat.runner
+        if t.had_no_room() {
+            runner.said("had no room left on its disk; what it could not judge is dealt to another")
+            return .Ok(false)
+        }
+        self.judges.put(runner.name.of, kept_compiler(t.compiler)?)
+        let at = joined_path(told.seat.log, "${t.at}")
+        let _ = worded(joined_path(at, "out"), from_base64(t.out) ?? "".bytes())?
+        let _ = worded(joined_path(at, "err"), from_base64(t.err) ?? "".bytes())?
+        let log = relative_path(self.lane.root, at)
+        let ran = if self.compile_only {
+            compile_run(file, self.lane.root, log, t.status)
+        } else {
+            spec_run(file, self.lane.root, log, t.status)
+        }
+        self.told_of.put(file.file.of, t)
+        let known = self.plan.ms.get(file.file.of)
+        if told.first && known != null { self.firsts.put(file.file.of, [t.took_ms() - known!, 1].max()!) }
+        let short = memory_stopped(ran, told_text(t.err))
+        if short {
+            println(
+                "  ${self.package.of} ${file.file.of} was ended for memory after ${duration_text(t.took_ms())} on ${runner.name.of}",
+            )
+        }
+        if t.again > 0 || short || ran.status == TIMED_OUT { self.crowded.push(file.file.of) }
+        self
+            .told(
+                ran with { host: told.seat.host, on: runner.name.of },
+                t.took_ms() * 1000000,
+                runner.name.of,
+            )
+        self.green_kept(ran with { host: told.seat.host }, t.apart, t.image, t.missing(), t.llvm)
+        .Ok(true)
+    }
+
+    /// A runner that took a place for this worker and said its system, another tried where it lost its answer; the
+    /// runner whose cause it was is left out of the next try. One elected to build that gets none lets another be.
+    fn ready() -> Result<ReadySeat, string> {
+        let builds = self.elect()?
+        let seat = self.seated()
+        if builds && seat is .Err { self.drop_build_lock(self.compiler_key()?) }
+        seat
+    }
+
+    fn seated() -> Result<ReadySeat, string> {
+        mut runner = self.acquire()?
+        for _turn in 0..POOL.length {
+            match self.host_on(runner) {
+                .Ok(host) -> { return .Ok(ReadySeat { runner: runner, host: host }) },
+                .Err(why) -> {
+                    self.released(runner)
+                    let fault? = infra_fault(why, runner.name) else { fail why }
+                    if fault.runner != null { self.avoid(fault.runner!) } else { self.avoid(runner.name) }
+                    self.spent_retry()
+                    println("  ${fault.kind.word()}; trying another runner")
+                    sleep(secs(1))
+                    runner = self.acquire()?
+                },
+            }
+        }
+        fail "no runner said its system after ${POOL.length} tries"
+    }
+
+    /// A runner with a place for this worker, tried again over infrastructure causes; a runner named as the cause is
+    /// left out of the next try, and the tries are bounded.
+    fn acquire() -> Result<Runner, string> {
+        for attempt in 0..INFRA_TRIES {
+            match self.runner() {
+                .Ok(runner) -> { return .Ok(runner) },
+                .Err(why) -> {
+                    let fault? = infra_fault(why) else { fail why }
+                    if fault.runner != null { self.avoid(fault.runner!) }
+                    if attempt + 1 >= INFRA_TRIES {
+                        fail "no runner after ${INFRA_TRIES} attempts, ${fault.kind.word()}: ${why}"
+                    }
+                    self.spent_retry()
+                    println(
+                        "  ${fault.kind.word()}; trying another runner (attempt ${attempt + 2} of ${INFRA_TRIES})",
+                    )
+                    sleep(secs(attempt + 1))
+                },
+            }
+        }
+        fail "no runner after ${INFRA_TRIES} attempts"
+    }
+
+    /// One more infrastructure retry has been spent by this round.
+    fn spent_retry() {
+        self.retries.set(self.retries.get() + 1)
+    }
+
+    /// Left out of this round's later runner tries.
+    fn avoid(name: RemoteName) {
+        if !self.avoided.get().contains(name) { self.avoided.push(name) }
+    }
+
+    /// The host `runner` runs on, from its own system name.
+    fn host_on(runner: Runner) -> Result<HostKind, string> {
+        let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: self.store }
+        let ended? = job.ran(".", "uname -s", self.room, RemoteEars.Log)? else {
+            fail "runner ${runner.name.of} did not say its system"
+        }
+        if ended.of != 0 { fail "runner ${runner.name.of} could not say its system (ended by ${ended.of})" }
+        let said = text_at(joined_path(job.log, "out")) ?? ""
+        .Ok(HostKind.of_system(said))
+    }
+
+    /// A runner holding the tree, apart from those the other workers have.
+    fn runner() -> Result<Runner, string> {
+        let runner = RemoteTree { lane: self.lane }
+            .placed(
+                RemoteSeeker {
+                    lane: self.lane,
+                    room: self.room_as(self.elected.get()),
+                    worker: self.worker,
+                    taken: self.taken,
+                    most: self.most,
+                    avoid: self.avoided,
+                    passed: self.passed,
+                    token: self.token,
+                    follow: self.follow,
+                    only: self.on,
+                    at_once: self.on != null,
+                    left: () -> self.left_ms(),
+                    beside: self.at_it,
+                },
+            )?
+        self.lane.had_on(self.worker, runner.name)
+        .Ok(runner)
+    }
+
+}
+
+/// How many rounds of this process have workers out: with none, no runner is held for a file, and none is looked for.
+export once fn rounds_out() -> Cell<int> { Cell.new(0) }
+
+/// One worker over its runners: `works` on each that `seeks` finds, until it ends one by true or none is found. One that `keeps` to a
+/// runner, and has no place there or loses it, seeks any other from then on, so a round stays as wide as it is laid out.
+export fn over_runners<S>(
+    keeps: bool,
+    seeks: fn(bool) -> Result<S?, string>,
+    works: fn(S) -> Result<bool, string>,
+) -> Result<string, string> {
+    mut kept = keeps
+    while true {
+        let seat = seeks(kept)?
+        if seat == null && !kept { return .Ok("") }
+        if seat != null && works(seat!)? { return .Ok("") }
+        kept = false
+    }
+    .Ok("")
+}
+
+/// The files that compiled on the trunk in `before` and do not compile now, each named with its first error. Only a
+/// positive record counts as compiled: `.Ran(0, p)` with `p > 0`. A file the trunk did not have, did not run, ran with
+/// no case counted, or ran on another host is not a regression.
+export fn compile_regressions(before: List<SpecRun>, now: List<SpecRun>) -> List<string> {
+    mut bad: List<string> = []
+    for r in now {
+        let why = match r.verdict { .Broke(w) -> w, .Ran(_, _) -> "", .NotHost -> "" }
+        if why.is_empty() { continue }
+        let was? = before.find((b) -> b.file == r.file) else { continue }
+        let was_compiled = match was.verdict {
+            .Ran(0, passed) -> passed > 0,
+            .Ran(_, _) or .Broke(_) or .NotHost -> false,
+        }
+        if !was_compiled { continue }
+        if r.host != null && was.host != null && r.host != was.host { continue }
+        bad.push("${r.file}: ${why}")
+    }
+    bad
+}
+
+/// The first line `err` or `out` says that stopped a compile: the first error word, else the first line, else the status.
+export fn first_compile_error(err: string, out: string, status: int) -> string {
+    let lines = err.split("\n").concat(out.split("\n")).map(it.trim()).filter(!it.is_empty())
+    let error = lines
+        .find(
+            (l) -> l.starts_with("error") ||
+                l.starts_with("avra:") ||
+                l.starts_with("internal compiler error"),
+        )
+    error ?? lines.first() ?? "ended by ${status}"
+}
+
+/// One affected package's suite run for land: every file over `runners` runners, judged beside the trunk `base`, by the tree's own
+/// avra3 built once per runner where the package is judged by avra3. Where the package is still judged by avra2, its test
+/// files are first built with the tree's own avra3 (compile only, never run) and a file that compiled on the trunk and does
+/// not compile now refuses the suite. `taken` is shared by the suites of one land run.
+export type LandSuite = { package: RemotePackage, files: int, verdict: Result<string, string>, runs: List<SpecRun>, counts: string, note: string }
+
+/// Build every test file of `package` with the composed tree's own `avra3` (`own` from the tree's root), never run it, and
+/// name the files that compiled on the trunk in `trunk` and do not compile now. None where the package is judged by avra3.
+export fn land_compiles(
+    package: RemotePackage,
+    runners: int,
+    taken: Cell<List<RemoteName>>,
+    most: int,
+    retries: Cell<int>,
+    own: string,
+    trunk: WispCommit? = null,
+) -> Result<List<string>, string> {
+    let first = RemoteRound.of(package, RemoteRoom.Share, RemoteStore.Shared)?
+    if first.judge is .Avra3 || first.files.is_empty() { return .Ok([]) }
+    let base? = trunk ?? first.trunk else { fail "no trunk commit to compare ${package}'s compile against" }
+    let count = [capped_runners(runners), first.files.length].min()!
+    let round = first with { taken: taken, most: most, retries: retries, own: own, compile_only: true, keeps: true, progress: false, trunk: null, follow: TrunkFollow { behind: true } }
+    let _ = round.ran_alone(count)?
+    let done = round.done.get()
+    if done.length < round.files.length {
+        fail "${round.files.length - done.length} of ${round.files.length} test files of ${package} did not compile-check"
+    }
+    let broken = [r.file for r in done if match r.verdict { .Broke(_) -> true, .Ran(_, _) or .NotHost -> false }]
+    if broken.is_empty() { return .Ok([]) }
+    let before = round.trunk_runs(base, count, broken)?
+    .Ok(compile_regressions(before, done))
+}
+
+/// Where a landing of `tip` has the first compiler of the tree on each runner, from the tree's root.
+export fn landing_own(tip: string) -> string { "build/own/${tip}" }
+
+/// Whether the first compiler of the landing of `tip` stands on `runner`, whose place `token` holds: made there by the trunk's
+/// where nobody has it yet, and else handed over by who has, so the proof and every suite are over the one that was made. False
+/// where the runner is gone.
+export fn first_stands(runner: Runner, token: RemoteToken, tip: string) -> Result<bool, string> { (first_round(tip)? with { token: token }).compiled(runner, null) }
+
+/// The key by which every runner knows the compiler that the proof of the landing of `tip` comes to: the one of a round judged by what
+/// the tree's first compiler makes, and never the first's.
+export fn settled_key(tip: string) -> Result<string, string> { (first_round(tip)? with { fixed_point: true }).compiler_key() }
+
+/// The round of no file that only has that compiler stand.
+fn first_round(tip: string) -> Result<RemoteRound, string> {
+    .Ok(
+        RemoteRound.of(RemotePackage("avra3"), RemoteRoom.Whole, RemoteStore.Shared)? with { files: [], own: landing_own(tip), follow: TrunkFollow { behind: true } },
+    )
+}
+
+/// The store the files of `round`'s line run over: one of the line's own where its runners hand their answers on, which holds those alone
+/// beyond what the pool laid of the trunk; else the one every lane shares.
+fn line_store(round: RemoteRound) -> RemoteStore {
+    if !round.line.hands { return .Shared }
+    match round.compiler_key() { .Ok(key) -> RemoteStore.Line(key), .Err(_) -> RemoteStore.Shared }
+}
+
+/// What the runners of `round`'s line work out handed from one to the others, where it hands them on.
+fn answers_handed(round: RemoteRound) -> int {
+    let key = round.compiler_key() catch { return 0 }
+    if round.line.hands {
+        let heard: Cell<bool> = Cell.new(false)
+        round
+            .line
+            .handed_over(
+                LineHanding {
+                    puts: (r) -> r.answers_put(key, round.store, heard),
+                    lays: (r, p) -> r.answers_laid(p, round.store),
+                },
+            )
+    }
+    0
+}
+
+/// The files of `line` judged by the first compiler of the tree at `own`, over `runners` runners at the most: a landing's, whose rounds
+/// put their files in it. How it ended is said in the line.
+export fn line_judged(
+    line: RemoteLine,
+    runners: int,
+    taken: Cell<List<RemoteName>>,
+    retries: Cell<int>,
+    own: string,
+) -> int {
+    match RemoteRound.of(RemotePackage("avra3"), RemoteRoom.Whole, RemoteStore.Shared) {
+        .Err(why) -> line.ended.set(why),
+        .Ok(first) -> {
+            let shared = first with { files: [], line: line, taken: taken, most: runners, retries: retries, own: own, progress: false, trunk: null, follow: TrunkFollow { behind: true } }
+            let round = shared with { store: line_store(shared) }
+            let handing = spawn answers_handed(round)
+            let _ = (round with { plan: round.planned(runners) }).manned(runners)
+            handing.cancel()
+            let _ = handing.await catch _c -> 0
+        },
+    }
+    0
+}
+
+/// `package`'s suite run for land, or those of its files alone that `line` looks at again, which no other run excuses. It goes on
+/// behind a trunk whose compiler does not build, since what mends the trunk lands here.
+export fn land_suite(
+    package: RemotePackage,
+    line: RemoteLine,
+    taken: Cell<List<RemoteName>>,
+    most: int,
+    retries: Cell<int>,
+    own: string,
+    trunk: WispCommit? = null,
+) -> Result<LandSuite, string> {
+    let whole = RemoteRound.of(package, RemoteRoom.Share, RemoteStore.Shared)?
+    let looks = line.looks.get(package.of)
+    let first = if looks == null {
+        whole with { trunk: trunk ?? whole.trunk }
+    } else {
+        whole with { trunk: null, files: whole.files.filter((f) -> looks!.contains(f.file.of)) }
+    }
+    if first.judge is .Avra2 && looks == null {
+        let broken = land_compiles(package, most, taken, most, retries, own, first.trunk)?
+        if !broken.is_empty() {
+            fail "avra3 does not compile ${broken.length} test file(s) of ${package} that compiled on the trunk:\n    ${broken.join("\n    ")}"
+        }
+    }
+    let round = first with { taken: taken, most: most, retries: retries, own: if first.judge is .Avra3 { own } else { "" }, keeps: true, line: line, shares: first.judge is .Avra3, progress: false, reds: true, follow: TrunkFollow { behind: true } }
+    let verdict = if round.files.is_empty() {
+        .Err("no test files in ${package}")
+    } else {
+        round.ran([capped_runners(most), round.files.length].min()!)
+    }
+    let done = round.done.get()
+    let final = match verdict {
+        .Err(why) -> .Err(why),
+        .Ok(_) -> if done.length < round.files.length {
+            .Err("${done.length} of ${round.files.length} test files never ran")
+        } else {
+            verdict
+        },
+    }
+    let note = match final { .Ok(said) -> said, .Err(_) -> "" }
+    .Ok(
+        LandSuite {
+            package: package,
+            files: round.files.length,
+            verdict: final,
+            runs: done,
+            counts: counted(done),
+            note: note,
+        },
+    )
+}
+
+/// The test files `package` has in the tree this is run in.
+export fn suite_files(package: RemotePackage) -> Result<int, string> {
+    let lane = RemoteLane.here()?
+    let files = package.tests(lane.root)?
+    .Ok(files.length)
+}
+
+/// The compiler's source files in `root`, from the tree's one definition (`tools/compiler-sources.sh`).
+export fn compiler_sources_at(root: string) -> Result<List<string>, string> {
+    let said = printed(
+        run_of("sh", [joined_path(root, "tools/compiler-sources.sh"), "list", root])?,
+    )?
+    .Ok(said.split("\n").filter((p) -> !p.is_empty()))
+}
+
+/// The path of a file as `RemoteTree.files` names it: past its blob id and the space.
+fn file_path(file: RemoteFile) -> string {
+    let at = file.of.index_of(" ")
+    if at < 0 { "" } else { file.of.substring(at + 1, file.of.length) }
+}
+
+/// The content key of a tree's own avra3 from its files, its compiler source paths, the judge and the build mode.
+export fn compiler_key_of(
+    files: List<RemoteFile>,
+    sources: List<string>,
+    judge: SpecJudge,
+    mode: string,
+) -> string {
+    let named = marked(sources)
+    compiler_key_folded(files.filter((f) -> named.has(file_path(f))).map((f) -> f.of), judge, mode)
+}
+
+/// That key from its sources alone, each `<blob> <path>`, in path order.
+export fn compiler_key_folded(sources: List<string>, judge: SpecJudge, mode: string) -> string {
+    let digest = blake3_hex(sources.join("\n").bytes()).substring(0, 12)
+    blake3_hex("${digest}|${judge.word()}|${mode}|${STANDS_ALONE}".bytes()).substring(0, 16)
+}
+
+/// The mode of one generation, built by the runner's compiler: the first a landing's row and every round over the tree ask for.
+export const IN_PLACE = "in-place"
+
+/// What the files of each package of the tree of `files` at `root` name, asked once of a tree as it stands.
+fn names_in(root: string, files: List<RemoteFile>) -> Result<List<string>, string> {
+    let tree = blake3_hex(files.map(it.of).join("\n").bytes())
+    let known = names_known().get().get(tree)
+    if known != null { return .Ok(known!) }
+    let said = printed(run_of("sh", ["-c", NAMES_LISTED])? with { cwd: root })?
+    let names = said.trim().split("\n")
+    names_known().put(tree, names)
+    .Ok(names)
+}
+
+/// Those this process read, by the files of the tree.
+once fn names_known() -> Cell<Map<string, List<string>>> { Cell.new({}) }
+
+/// The keys this process worked out, by tree, judge and mode: one asking of git serves every worker of every round, and a round
+/// judges by the sources it began with.
+once fn keys_known() -> Cell<Map<string, string>> { Cell.new({}) }
+
+/// Whether one of them is being worked out now.
+once fn key_asked() -> Cell<bool> { Cell.new(false) }
+
+/// The content key of the tree's own avra3 at `root`.
+export fn compiler_key_at(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
+    let lane = RemoteLane { id: RemoteLaneId("key"), root: root, home: "." }
+    let files = RemoteTree { lane: lane }.files()?
+    let sources = compiler_sources_at(root)?
+    .Ok(compiler_key_of(files, sources, judge, mode))
+}
+
+/// The content key of the tree's own avra3 at `root`, from the runner's file list when git stands nowhere: the same
+/// sources, in path order, folded the same way.
+export fn compiler_key_warm(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
+    let listed = text_at(joined_path(root, ".warm-list")) ?? ""
+    if listed.is_empty() { fail "no .warm-list under ${root}" }
+    let script = joined_path(root, "tools/compiler-sources.sh")
+    let line = "sh '${script}' filter-warm '${root}' | LC_ALL=C sort -k2"
+    let asked = run_of("sh", ["-c", line])? with { cwd: root, stdin: .Text(listed) }
+    .Ok(
+        compiler_key_folded((printed(asked)?).split("\n").filter((l) -> !l.is_empty()), judge, mode),
+    )
+}
+
+/// The word that has avra3 build one file that stands alone, the only form a compiler is kept in and handed on: a development
+/// image starts only beside the files it was built with. It is part of a kept compiler's key, so one kept in another form is
+/// never taken for it.
+export const STANDS_ALONE = "link=whole"
+
+/// The content key of the tree's own avra3 at `root`, by git where it keeps the tree and by the runner's list elsewhere.
+export fn compiler_key_in(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
+    if exists(joined_path(root, ".git")) { return compiler_key_at(root, judge, mode) }
+    compiler_key_warm(root, judge, mode)
+}
+
+/// What is said of the compiler kept as `key` where it does not start on `runner`, by `err`, what it said there: the round's
+/// own fault, and none of a spec's.
+export fn unstarted(key: string, runner: RemoteName, err: string) -> string {
+    let last = err.split("\n").map(it.trim()).filter(!it.is_empty()).last() ?? "it said nothing"
+    "this round is at fault, and no spec: the tree's own avra3 kept as ${key} does not start on ${runner.of}, so no spec was given to it: ${last}"
+}
+
+/// The line that builds `entry` in `dir`, from a tree's root, by the trunk's compiler, until the compiler kept as `key` stands in
+/// the runner's store, and for `AHEAD_SECS` at most.
+export fn ahead_line(key: string, dir: string, entry: string) -> string {
+    "k=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}/avra3\"; cd ${dir} && { timeout ${AHEAD_SECS} avra3 \$PWD/${entry} > /dev/null 2>&1 & p=\$!; while kill -0 \$p 2> /dev/null; do [ ! -x \"\$k\" ] || kill \$p 2> /dev/null; sleep 0.1; done; }; true"
+}
+
+/// The longest a runner that waits for the tree's own compiler works ahead, where nothing tells it that stands.
+const AHEAD_SECS = 60
+
+/// The runners the note at `path` names, each once, the one that built it first; none where there is no note.
+export fn holders_at(path: string) -> List<RemoteName> {
+    let lines = (text_at(path) ?? "").split("\n").map(it.trim()).filter(!it.is_empty())
+    [RemoteName(n) for i, n in lines if lines.index_of(n) == i]
+}
+
+/// The most runners that hand one compiler out: each packs it for that, and more would win nothing by it.
+const HOLDERS_MOST = 8
+
+/// How long a runner asks for a compiler that others hold, in seconds.
+const HANDED_MOST_S = 300
+
+/// The order in which `asker` asks those that hand a compiler out, at its `turn`: each asker begins at another, and at the next
+/// one a turn, so that no one is asked by all.
+export fn handing_order(names: List<RemoteName>, asker: RemoteName, turn: int) -> List<RemoteName> {
+    if names.is_empty() { return [] }
+    let own = parse_int(asker.of.replace("p", "")) ?? 0
+    let first = (own + turn) % names.length
+    names.drop(first).concat(names.take(first))
+}
+
+/// Whether the one that calls builds the compiler whose holders the note at `note` names: `take` takes the lock on it, and the
+/// note is looked at once more under that lock, since the one that had it may have ended its build in between. Where it names one,
+/// `drop` lets the lock go and nothing is built.
+export fn builds_alone(note: string, take: fn() -> bool, drop: fn() -> void) -> bool {
+    if !take() { return false }
+    if holders_at(note).is_empty() { return true }
+    drop()
+    false
+}
+
+/// The line that keeps the compiler at `target`, from a tree's root, as `key` in its runner's own store, whole or not at all,
+/// beside a pack of it for another runner to be handed; `beside`, a directory, goes with it in both. What built it is kept as `by`.
+export fn kept_put(key: string, target: string, beside: string = "") -> string {
+    let along = if beside.is_empty() { "" } else { " && cp -Rp \"${beside}\" \"\$n/\"" }
+    let packed = if beside.is_empty() { "avra3" } else { "avra3 ${file_name(beside)}" }
+    "k=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}\"; n=\"\$k.next.\$\$\"; mkdir -p \"\$n\" && cp -p ${target} \"\$n/avra3\" && { cp ${target}.by \"\$n/by\" 2>/dev/null || true; }${along} && tar cf - -C \"\$n\" ${packed} | gzip -1 > \"\$n/${KEPT_PACK}\" && gzip -t \"\$n/${KEPT_PACK}\" && { find \"\$k\" -delete 2>/dev/null; mv \"\$n\" \"\$k\"; }"
+}
+
+/// The line that packs the compiler kept as `key` in its runner's own store, where no pack of it lies, so that it is handed on
+/// from there.
+export fn kept_packed(key: string) -> string {
+    "( cd \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}\" && { [ -f ${KEPT_PACK} ] || { tar cf - avra3 | gzip -1 > .pack.\$\$ && gzip -t .pack.\$\$ && mv .pack.\$\$ ${KEPT_PACK}; }; } )"
+}
+
+/// The line that lays the compiler kept as `key` at `target`, from a tree's root, in place of what stands there and its
+/// stamp, and starts it.
+export fn kept_laid(key: string, target: string) -> string {
+    "mkdir -p ${dir_of(target)} && cp -p \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}/avra3\" ${target}.next && mv ${target}.next ${target} && find ${dir_of(target)} -maxdepth 1 -name ${file_name(target)}.stamp -delete && ${target} --help > /dev/null"
+}
+
+/// What notes beside the compiler `target`, about to be built by the runner's, which one that is: the first of its sha256.
+fn noted_by(target: string) -> string { "sha256sum \"\$(command -v avra3)\" | cut -c1-12 > ${target}.by" }
+
+/// The line that builds the tree's own avra3 into `dir`, from the tree's root: the runner's builds the first, which alone is
+/// kept, or where `fixed_point` builds the second, which alone is kept; each build's words kept beside it, the end of the one
+/// that failed said, and the builds of earlier runs let go.
+export fn own_build(dir: string, fixed_point: bool) -> string {
+    let kept = if fixed_point {
+        "peaked ${dir}/first \$PWD/packages/avra3 ${STANDS_ALONE} > ${dir}/second.log 2>&1 && test -x packages/avra3/build/avra3 && ${peaks_in(["${dir}/first.log", "${dir}/second.log"])} && mv packages/avra3/build/avra3 ${dir}/avra3 && sha256sum ${dir}/first | cut -c1-12 > ${dir}/avra3.by && find ${dir}/first -delete"
+    } else {
+        "${peaks_in(["${dir}/first.log"])} && mv ${dir}/first ${dir}/avra3 && echo \"own_build one generation\""
+    }
+    "find ${dir_of(dir)} -mindepth 1 -maxdepth 1 ! -name ${file_name(dir)} -exec find {} -delete \\; 2>/dev/null; ${PEAKED}rm -f packages/avra3/build/avra3; mkdir -p ${dir} && ${noted_by("${dir}/avra3")} && echo \"own_build stands on avra3 \$(cat ${dir}/avra3.by)\" && peaked avra3 \$PWD/packages/avra3 ${STANDS_ALONE} > ${dir}/first.log 2>&1 && test -x packages/avra3/build/avra3 && mv packages/avra3/build/avra3 ${dir}/first && echo \"own_build first-stage avra3 \$(sha256sum ${dir}/first | cut -c1-12)\" && ${kept} || { tail -n 30 ${dir}/first.log ${dir}/second.log 2>/dev/null; rm -f packages/avra3/build/avra3; exit 1; }"
+}
+
+/// How the tree's own avra3 is built, in words: by the runner's, and where `fixed_point` again by what that made.
+export fn own_words(fixed_point: bool) -> string {
+    if fixed_point { "by the one it stands on, then by what that made" } else { "by the one it stands on, one generation" }
+}
+
+/// How long the tree's own avra3 may take to build on a runner, in seconds.
+export const OWN_SECS = 1500
+
+/// How many times a waiter elects itself after builders gave their lock up without a build before it stops.
+const ELECTION_TRIES = 3
+
+/// How many times a compiler that did not come whole is asked for.
+const COPY_TRIES = 3
+
+/// Whether the runner `name` says that it holds the compiler kept as `key`; none where it does not answer, and no where it is
+/// no runner any more.
+fn told_of(name: RemoteName, key: string) -> bool? { match Runner.named(name) { .Ok(r) -> r.store_told(key), .Err(_) -> false } }
+
+/// Which of the runners asked for a compiler hands it over.
+export enum Holder {
+    /// This one says that it holds it.
+    Holds(name: RemoteName)
+    /// None says so, and this one did not answer: it may hold it.
+    Silent(name: RemoteName)
+    /// Each says that it does not.
+    Gone
+}
+
+/// The first of `names` that `told` says holds it, asked in their order.
+export fn holder_among(names: List<RemoteName>, told: fn(RemoteName) -> bool?) -> Holder {
+    mut silent: RemoteName? = null
+    for n in names {
+        let has? = told(n) else {
+            silent = silent ?? n
+            continue
+        }
+        if has { return .Holds(n) }
+    }
+    if silent == null { .Gone } else { .Silent(silent!) }
+}
+
+/// What a waiter for the tree's own avra3 does at the election: take the built avra3, keep waiting while the builder's
+/// lock stands, give up when the builder took too long, or elect itself where the lock was let go without a build.
+export enum ElectionStep {
+    Built
+    Wait
+    TimedOut
+    Lost
+}
+
+/// What the waiter of the tree's own avra3 does now, by whether the avra3 stands, the builder's lock stands, and the
+/// seconds it has waited. A cancelled or failed builder leaves neither avra3 nor lock: `.Lost`, so the waiter elects
+/// itself on this same runner, with no other place or tree sent.
+export fn election_step(has_local: bool, has_lock: bool, waited: int) -> ElectionStep {
+    if has_local { return .Built }
+    if has_lock { return if waited < OWN_SECS { .Wait } else { .TimedOut } }
+    .Lost
+}
+
+/// What a worker looks for a place as, or that it does not yet.
+export enum ElectionSeat {
+    /// The one that builds the tree's own avra3.
+    Builds
+    /// One that is handed it.
+    Helps
+    /// Not yet: the one that builds has no runner yet, and this one might take the only one with the room.
+    Waits
+}
+
+/// How often a standing lock is looked at by this process, whether what holds it still lives, in milliseconds.
+const LOCK_LOOKED_MS = 10000
+
+/// When this process last looked at a standing lock.
+once fn lock_looked() -> Cell<int> { Cell.new(0) }
+
+/// Whether the lock at `at` is worth asking for now: where it does not stand, and else once every `LOCK_LOOKED_MS` for all of
+/// this process, since each asking is three processes.
+fn lock_asked(at: string) -> bool {
+    if !exists(at) { return true }
+    let now = now_ms()
+    if now - lock_looked().get() < LOCK_LOOKED_MS { return false }
+    lock_looked().set(now)
+    true
+}
+
+/// What a worker looks for a place as, by whether the avra3 is built already, whether it is `elected` to build it, whether the
+/// one that is has its runner, and whether this worker is kept to one runner, which is then no other's.
+export fn seat_step(built: bool, elected: bool, seated: bool, kept_to: bool) -> ElectionSeat {
+    if elected && !built { return .Builds }
+    if built || seated || kept_to { .Helps } else { .Waits }
+}
+
+/// The line that builds the tree's own avra3 in place, from the tree's root, by the avra3 that stands there. The old
+/// product and stamp go first and a failed or productless build leaves neither, so nothing reads an older compiler;
+/// a completed build stamps the binary with this run's token. `link` is the form it is built in; none is one that starts only
+/// where it was built. It is stopped after `most` seconds.
+export fn tree_build(token: string, link: string = "", most: int = OWN_SECS) -> string {
+    "${PEAKED}rm -f packages/avra3/build/avra3 packages/avra3/build/avra3.stamp; mkdir -p packages/avra3/build; ${noted_by("packages/avra3/build/avra3")}; st=0; peaked timeout ${most} avra3 packages/avra3${if link.is_empty() { "" } else { " ${link}" }} || st=\$?; if [ \$st = 0 ] && [ -x packages/avra3/build/avra3 ]; then printf '%s\\n' '${token}' > packages/avra3/build/avra3.stamp; else rm -f packages/avra3/build/avra3 packages/avra3/build/avra3.stamp; [ \$st != 0 ] && exit \$st; exit 1; fi"
+}
+
+/// A file no run told of in BEGUN tries, the last on `runner`.
+fn lost(file: RemoteTest, runner: Runner, log: string) -> SpecRun {
+    SpecLog("")
+        .run_of(
+            file.file.of,
+            .Broke("no run gave a verdict of it in ${BEGUN} tries, the last on ${runner.name.of}"),
+            log,
+        )
+}
+
+/// What stopped the build `job` ran: its last words that say why, which the verdict carries, then where all it said is.
+fn build_stopped(job: RemoteJob) -> string {
+    let said = text_at(joined_path(job.log, "err")) ?? ""
+    let out = text_at(joined_path(job.log, "out")) ?? ""
+    let last = said.split("\n").map(it.trim()).filter(!it.is_empty() && !is_peak(it)).last() ?? ""
+    let beside = [w for w in [holder_told("${out}\n${said}"), peaks_told("${out}\n${said}")] if !w.is_empty()]
+    "${[first_compile_error(last, out, 0)].concat(beside).join("; ")} (${job.log}/err)"
+}
+
+/// Where the runs a landing may ask for again are kept, the trunk's own among them, in the main checkout: a directory a git tree.
+const TRUNK_TESTS = "build/remote/trunk"
+
+/// Where all that is known of the tree `tree` is kept, from the main checkout's root: what its suites came to, and a landing's
+/// table and proof of it.
+export fn kept_of(tree: WispTree) -> string { "${TRUNK_TESTS}/${tree.of}" }
+
+/// What stands beside the runs a compiler judged where it is the one a landing judges by: the first that the trunk's makes of the tree.
+export const LANDINGS: string = "landings"
+
+/// How long a round that ends may take to keep what it knows, in seconds.
+const KEPT_WITHIN_S: int = 60
+
+/// The host every runner is.
+const RUNNERS_HOST: HostKind = .Elf
+
+/// Where what was kept of `package` stands as this round's own logs, from the lane's root.
+fn known_dir(package: RemotePackage, compile_only: bool) -> string { "build/remote/known/${package.of}${if compile_only { "-compile" } else { "" }}" }
+
+/// The trunk's commit this tree stands on: where it parts from the trunk.
+fn base_of() -> WispCommit? {
+    let sha? = git_said(["merge-base", "HEAD", TRUNK]) else { return null }
+    WispCommit(sha)
+}
+
+/// The main checkout of the tree at `root`, which every worktree's git is kept in.
+export fn main_checkout(root: string = ".") -> Result<string, string> {
+    let git? = git_said_over(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { fail "git knows no tree here" }
+    .Ok(dir_of(git))
+}
+
+/// The file of a run's directory that says what its program came to against its proofs.
+const JUDGED_FILE = "judged"
+
+/// `working` cancelled once this process is told to stop: what it runs has a group of its own, which no terminal reaches.
+fn stopped_by_signal(working: Task<Result<string, string>>, done: Cell<bool>) {
+    let asked: Signals = signals([.Int, .Term])
+    let got = asked.next()
+    if done.get() || got == null { return }
+    eprintln("remote: ${interrupted_by(got!)}")
+    working.cancel()
+}
+
+/// A signal to a round over runners stops every worker, ends the runs this round holds on its runners, then exits, so a
+/// killed driver leaves no run behind to keep its lane busy.
+fn stopped_round(
+    working: List<Task<Result<string, string>>>,
+    taken: Cell<List<RemoteName>>,
+    lane: RemoteLane,
+    token: RemoteToken,
+    done: Cell<bool>,
+) {
+    let asked: Signals = signals([.Int, .Term])
+    let got = asked.next()
+    if done.get() || got == null { return }
+    eprintln("remote: ${interrupted_by(got!)}")
+    for w in working { w.cancel() }
+    for name in taken.get() {
+        match Runner.named(name) {
+            .Ok(r) -> { let _ = r.cancelled(lane.id, [token.of]) },
+            .Err(_) -> { let _ = 0 },
+        }
+    }
+    let _ = own_asks_let_go()
+    exit(Exit.Code(130))
+}
+
+/// The name the sidecar of the run `mark` wears at the tree's root.
+fn sidecar_name(mark: string) -> string { "wisp-judge-${mark}" }
+
+/// The compiler identity a run told, refused where none or nothing: told on a line of the run's own, never by a test.
+export fn kept_compiler(said: string?) -> Result<string, string> {
+    let word? = said else { return .Err("the run wrote no compiler identity") }
+    let trimmed = word.trim()
+    if trimmed == "build-failed" { return .Err("the compiler build failed") }
+    if trimmed.is_empty() { return .Err("the run wrote no compiler identity") }
+    .Ok(trimmed)
+}
+
+/// Where the run of `package` over the tree `tree`, judged by `judge` with the compiler `compiler` on `host`, is
+/// kept: every thing that decides that answer is in its name. A compile-only run is kept apart from a run of the tests,
+/// since one holds whether each file built and the other what its cases came to.
+export fn trunk_kept_path(
+    tree: WispTree,
+    judge: SpecJudge,
+    compiler: string,
+    host: HostKind,
+    package: RemotePackage,
+    compile_only: bool = false,
+) -> string {
+    "${kept_of(tree)}/${trunk_judge_word(judge, compile_only)}/${compiler}/${host.word()}/${package.of}.log"
+}
+
+/// `n` runners asked for, capped at the size of the pool: one worker per runner, as many as the pool holds.
+export fn capped_runners(n: int) -> int { [n, POOL.length].min() ?? POOL.length }
+
+/// `files` the longest first by what each is expected to take, `ms` by its path; those never timed first of all, as they
+/// stand, since any of them may be the longest (LPT; Graham 1969).
+export fn timed_order(files: List<RemoteTest>, ms: Map<string, int>, alone: List<string> = []) -> List<
+    RemoteTest,
+> {
+    let rest = files.filter((f) -> !alone.contains(f.file.of))
+    files
+        .filter((f) -> alone.contains(f.file.of))
+        .concat(rest.filter((f) -> !ms.has(f.file.of)))
+        .concat(rest.filter((f) -> ms.has(f.file.of)).sorted_by_key((f) -> -(ms.get(f.file.of) ?? 0)))
+}
+
+/// The word the trunk cache names a `judge`'s run by: `-compile` apart where it judged only whether each file built.
+fn trunk_judge_word(judge: SpecJudge, compile_only: bool) -> string {
+    "${judge.word()}${if compile_only { "-compile" } else { "" }}"
+}
+
+/// What is kept under the checkout `root` of the runs of `package` over `tree`, judged by `judge` on `host`, each file as the
+/// first that told of it: before any runner is asked for the compiler's identity. avra3 is that tree's own, whoever built
+/// it, so every one of its runs tells the same; avra2 is no tree's, so where several judged, the exact one is needed and
+/// none is chosen by chance. Where `landings`, only what a landing's compiler judged: a lane's may be an older one's, and where two
+/// are marked so neither is taken.
+export fn trunk_known(
+    root: string,
+    tree: WispTree,
+    judge: SpecJudge,
+    host: HostKind,
+    package: RemotePackage,
+    compile_only: bool = false,
+    landings: bool = false,
+) -> List<SpecRun> {
+    let at = joined_path(root, "${kept_of(tree)}/${trunk_judge_word(judge, compile_only)}")
+    let paths = [joined_path(at, "${compiler}/${host.word()}/${package.of}.log") for compiler in list_dir(at) catch []]
+        .filter((p) -> exists(p) && (!landings || exists(joined_path(dir_of(dir_of(p)), LANDINGS))))
+    if (landings || judge is .Avra2) && paths.length > 1 { return [] }
+    mut runs: List<SpecRun> = []
+    for path in paths {
+        for r in runs_in(SpecLog(text_at(path) ?? ""), path) {
+            if !runs.any(it.file == r.file) { runs.push(r) }
+        }
+    }
+    runs
+}
+
+/// The tree of the commit the checkout at `root` is, file for file as a runner is sent it: none where anything stands otherwise.
+export fn tree_stood_on(root: string) -> WispTree? {
+    for words in [["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]] {
+        let moved? = git_said_over(root, words) else { return null }
+        if moved.split("\n").any((p) -> sent_at_all(p) && !p.starts_with("${RUN_LOGS}/")) { return null }
+    }
+    let tree? = git_said_over(root, ["rev-parse", "HEAD^{tree}"]) else { return null }
+    WispTree(tree)
+}
+
+/// Whether `run` is kept where `before` is what is kept of its file, over the same tree and by the same compiler: where nothing is, and a
+/// green where a red is, since that red was no word of the tree's.
+export fn stands_anew(before: SpecRun?, run: SpecRun) -> bool { before == null || run.verdict.is_green() && !before!.verdict.is_green() }
+
+/// Whether `run` is a verdict of its file, said in `err` and by its status, and no word of what became of a runner or its
+/// memory: one kept as red that was not would excuse a file that is.
+export fn is_verdict(run: SpecRun, err: string) -> bool {
+    match run.verdict {
+        .NotHost -> false,
+        .Ran(_, _) -> true,
+        .Broke(_) -> run.status == 1 && !wanted_memory(err),
+    }
+}
+
+/// All that a run said, kept in the directory `at`; what was judged of it here alone, where it was judged here.
+fn said_at(at: string) -> SpecLog {
+    let judged = text_at(joined_path(at, JUDGED_FILE))
+    if judged != null { return SpecLog(judged!) }
+    SpecLog("${text_at(joined_path(at, "out")) ?? ""}\n${text_at(joined_path(at, "err")) ?? ""}")
+}
+
+/// The runner's own line when a lane's memory ended a run.
+const MEMORY_STOP = "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own"
+
+/// The status a shell gives a run ended by signal 9 (128 + 9).
+const SIGNAL_NINE: int = 137
+
+/// Whether a run stopped for want of memory: the runner's marker line on its error stream, the machine's pool refusing it, or
+/// the status signal 9 leaves, never a line the run's own output merely mentions.
+fn memory_stopped(run: SpecRun, err: string) -> bool {
+    if run.verdict is .NotHost { return false }
+    run.status == SIGNAL_NINE ||
+        !run.verdict.is_green() && wanted_memory(err) ||
+        err.split("\n").any(it == MEMORY_STOP)
+}
+
+/// The token worker `k` of a round holds its runner under: each worker's own, so the runner refuses
+/// the others instead of every worker claiming the same first runner.
+export fn worker_token(base: RemoteToken, k: int) -> RemoteToken { RemoteToken("${base.of}-${k}") }
+
+/// `done` with the entry of `ran.file` replaced by `ran`, and every other entry left as it was.
+export fn replaced_run(done: List<SpecRun>, ran: SpecRun) -> List<SpecRun> {
+    [if r.file == ran.file { ran } else { r } for r in done]
+}
+
+/// The compiler of each runner that still judges a file `done` holds: one whose only runs were replaced is gone.
+export fn live_judges(done: List<SpecRun>, judges: Map<string, string>) -> Map<string, string> {
+    let live = done.map(it.on).distinct()
+    judges.filter((e) -> live.contains(e.key))
+}
+
+/// `file` compiled with avra3, never run, which ended by `status` and left what it said in the directory `log` of the tree
+/// at `root`: `.Ran(0, 1)` where the build stood, `.Broke` with its first error word where it did not. Its judged count
+/// is kept beside it too, so the kept log reads back as the same run: a compile that stood says nothing on its streams.
+export fn compile_run(file: RemoteTest, root: string, log: string, status: int) -> SpecRun {
+    let at = joined_path(root, log)
+    if status == 0 {
+        let _ = kept_or_told(joined_path(at, JUDGED_FILE), "0 failed, 1 passed\n")
+        return SpecRun {
+            file: file.file.of,
+            verdict: .Ran(0, 1),
+            failures: [],
+            log: log,
+            status: status,
+        }
+    }
+    let why = first_compile_error(
+        text_at(joined_path(at, "err")) ?? "",
+        text_at(joined_path(at, "out")) ?? "",
+        status,
+    )
+    let _ = kept_or_told(joined_path(at, JUDGED_FILE), "${why}\n1 failed, 0 passed\n")
+    SpecRun {
+        file: file.file.of,
+        verdict: .Broke(why),
+        failures: [],
+        log: log,
+        said: [why],
+        status: status,
+    }
+}
+
+/// `file` run, which ended by `status` and left what it said in the directory `log` of the tree at `root`.
+fn spec_run(file: RemoteTest, root: string, log: string, status: int) -> SpecRun {
+    let at = joined_path(root, log)
+    let heard = heard_of(
+        file,
+        status,
+        text_at(joined_path(at, "out")) ?? "",
+        text_at(joined_path(at, "err")) ?? "",
+    )
+    if heard.judged { let _ = kept_or_told(joined_path(at, JUDGED_FILE), heard.log.of) }
+    heard.log.run_of(file.file.of, heard.verdict(), log) with { status: status }
+}
+
+/// What a test that ended by `status` said, and whether it was judged here by the proofs beside it, as a program is.
+type SpecHeard = { log: SpecLog, status: int, judged: bool }
+
+impl SpecHeard {
+    /// What it came to: a program's proofs hold its status, so what they judged is the whole of it.
+    fn verdict() -> SpecVerdict { self.log.verdict(if self.judged { 0 } else { self.status }) }
+}
+
+/// `file` run, which ended by `status` and said `out` and `err`.
+fn heard_of(file: RemoteTest, status: int, out: string, err: string) -> SpecHeard {
+    let printed = out.strip_prefix("${MADE}\n")
+    if printed == null || status == TIMED_OUT { return SpecHeard { log: SpecLog("${out}\n${err}"), status: status, judged: false } }
+    let ran = ProgramRun { ended: "status ${status}", status: status, said: printed!, errs: err }
+    SpecHeard { log: program_log(file.file.of, file.proofs, ran), status: status, judged: true }
+}
+
+/// Whether `file` holds by what its hand told of it: by its build alone where that is all that was asked.
+fn told_green(file: RemoteTest, told: HandTold, compile_only: bool) -> bool {
+    if compile_only { return told.status == 0 }
+    heard_of(file, told.status, told_text(told.out), told_text(told.err)).verdict().is_green()
+}
+
+impl RemoteTest {
+    /// Its run by what its hand told of it, where that is not green; none where it is, or where it stopped for memory.
+    fn told_run(told: HandTold, compile_only: bool) -> SpecRun? {
+        if told_green(self, told, compile_only) { return null }
+        let err = told_text(told.err)
+        let heard = heard_of(self, told.status, told_text(told.out), err)
+        let run = heard.log.run_of(self.file.of, heard.verdict(), "") with { status: told.status }
+        if memory_stopped(run, err) { null } else { run }
+    }
+}
+
+/// The way from `home`, a directory under `packages/`, back up to `packages/`.
+fn packages_from(home: string) -> string { home.split("/").filter(!it.is_empty()).drop(1).map((_step) -> "..").join("/") }

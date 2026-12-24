@@ -1,0 +1,125 @@
+// The list of a program's units made from the last one: it is the one made from nothing, whatever was edited, and what an
+// edit reads is its own files' units and the chunks they fall in, however many units the program has.
+use @std.engine.hash.{EngineHash}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+use unit_list.{EngineUnitBlobs, EngineUnitList, EngineUnits, NO_UNITS}
+
+/// Blobs of units in `store`, each unit read counted in `looked` and each kept in `wrote`.
+fn counted(store: EngineMemoryStore, looked: Cell<int>, wrote: Cell<int>) -> EngineUnitBlobs {
+    EngineUnitBlobs {
+        read: (h) -> {
+            let units? = EngineUnits.from_saved(store.blob(h)?) else { return null }
+            looked.set(looked.get() + units.names.length)
+            units
+        },
+        keep: (u) -> {
+            wrote.set(wrote.get() + u.names.length)
+            store.kept(u.saved())
+        },
+    }
+}
+
+/// The blob of a file of the units `words`, the print of each `print` more than its word, kept in `store`.
+fn file_of(store: EngineMemoryStore, words: List<int>, print: int = 0) -> EngineHash {
+    store.kept(EngineUnits { names: words, prints: words.map(it + print) }.saved())
+}
+
+/// The words of the file `f` of a program whose units are numbered from 1, ten to a file: each multiple of 256 ends a chunk.
+fn ten(f: int) -> List<int> { [10 * f + i + 1 for i in 0..10] }
+
+/// What one edit of a program of `count` units looks at and writes, from its list as it stood: the file 30, whose words are
+/// 301 to 310, or the file 51, whose words 511 to 520 hold the cut 512, holding `words` with prints `print` more.
+fn looked_at(count: int, file: int, words: List<int>, print: int, back: bool = false) -> string {
+    let store = memory_store()
+    let looked = Cell.new(0)
+    let wrote = Cell.new(0)
+    let blobs = counted(store, looked, wrote)
+    let files = [file_of(store, ten(f)) for f in 0..count / 10]
+    let edited = [if i == file { file_of(store, words, print) } else { h } for i, h in files]
+    let from = if back { edited } else { files }
+    let to = if back { files } else { edited }
+    let was = NO_UNITS.moved_to(from, blobs)!
+    looked.set(0)
+    wrote.set(0)
+    let now = was.moved_to(to, blobs)!
+    let said = "${looked.get()} ${wrote.get()}"
+    if now == NO_UNITS.moved_to(to, blobs)! { said } else { "${said}, and not the list from nothing" }
+}
+
+/// `looked_at` of programs of 1,000 units and of 20,000, once where they are alike.
+fn whatever_size(file: int, words: List<int>, print: int, back: bool = false) -> string {
+    [looked_at(n, file, words, print, back) for n in [1000, 20000]].distinct().join(" / ")
+}
+
+/// The next number after `seed`.
+fn turned(seed: int) -> int { seed.wrapping_mul(6364136223846793005) + 1442695040888963407 & 4611686018427387903 }
+
+/// Every step at which the list made from the last parts from the one made from nothing, over `steps` edits from `seed` of
+/// some files of few words, many of them the same, a word in four ending a chunk.
+fn parted(seed: int, steps: int) -> string {
+    let store = memory_store()
+    let blobs = counted(store, Cell.new(0), Cell.new(0))
+    let row = (n: int) -> ((n >> 8) % 32 - 16) * 64
+    mut n = seed
+    mut files: List<EngineHash> = []
+    mut list: EngineUnitList = NO_UNITS
+    mut wrong: List<string> = []
+    for step in 0..steps {
+        n = turned(n)
+        let many = (n >> 20) % 6
+        mut words: List<int> = []
+        for _i in 0..many {
+            n = turned(n)
+            words.push(row(n))
+        }
+        n = turned(n)
+        let made = file_of(store, words, (n >> 30) % 3)
+        let at = if files.is_empty() { 0 } else { (n >> 12) % files.length }
+        files = match (n >> 5) % 5 {
+            0 or 1 -> files.concat([made]),
+            2 -> files.take(at).concat(files.drop(at + 1)),
+            3 -> [files[files.length - 1 - i] for i in 0..files.length],
+            _ -> [if i == at { made } else { h } for i, h in files],
+        }
+        list = list.moved_to(files, blobs)!
+        if list != NO_UNITS.moved_to(files, blobs)! { wrong.push("step ${step}") }
+    }
+    wrong.join(", ")
+}
+
+spec "the units of an image in chunks — what an edit looks at" {
+    then "a print moved: its file as it was and is, and the one chunk it falls in, in a program of any size" {
+        same(whatever_size(30, ten(30), 7), "276 256")
+    }
+    then "a unit more: one chunk, and no other moves for it" { same(whatever_size(30, ten(30).concat([300]), 0), "277 257") }
+    then "a unit taken out: one chunk" { same(whatever_size(30, ten(30).take(9), 0), "275 255") }
+    then "the word that ends a chunk taken out: that chunk and the next, which are one" {
+        same(whatever_size(51, [w for w in ten(51) if w != 512], 0), "531 511")
+    }
+    then "the word that ends a chunk come back: the one chunk, cut in two" {
+        same(whatever_size(51, [w for w in ten(51) if w != 512], 0, true), "530 512")
+    }
+    then "nothing edited: no unit" { same(whatever_size(30, ten(30), 0), "0 0") }
+}
+
+spec "the units of an image in chunks — over random edits" {
+    then "the list made from the last is the one made from nothing" {
+        same([parted(s, 60) for s in [1, 7, 42, 1234567]].filter(it != "").join("; "), "")
+    }
+}
+
+spec "the units of an image in chunks — a blob the store lost" {
+    then "there is no list from the last, and there is one from nothing" {
+        let store = memory_store()
+        let blobs = counted(store, Cell.new(0), Cell.new(0))
+        let files = [file_of(store, ten(f)) for f in 0..100]
+        let was = NO_UNITS.moved_to(files, blobs)!
+        let to = files.concat([file_of(store, [5000])])
+        store.let_go(was.chunks.last()!.units)
+        same(
+            "${was.moved_to(to, blobs) == null} ${NO_UNITS.moved_to(to, blobs)?.chunks?.length ?? 0}",
+            "true 4",
+        )
+    }
+}

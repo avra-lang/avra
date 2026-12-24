@@ -1,0 +1,97 @@
+//! A PACKAGE'S PROGRAM TESTS, RUN: each program a proof stands beside, made by the new front end and run in both
+//! engines — the evaluator, then its objects linked — each leg held to what the proof says.
+use @avra.cli.commands.{ProgramTest, program_tests}
+use @std.avrac.compiler.lower.{Lowered}
+use @std.build.child.{BuildRan, ran}
+use @std.build.front.{front}
+use @std.process.{Exit, exit}
+use @std.test.{Child, HostKind, Outcome, ProgramRun, Proof, Verdict}
+
+/// Each program test of the package at `root` that `word` names, each leg as a case: the file, then the leg.
+export fn programs_tested(root: string, word: string) -> List<Outcome> {
+    [o for t in program_tests(root, root, "") if named(word, in_package(t)) for o in legs(t)]
+}
+
+/// Whether `word` names the program test at `file`: everything where it names nothing, else the file, a directory it
+/// stands under, or its name.
+fn named(word: string, file: string) -> bool {
+    let path = word.split(":").first() ?? ""
+    path.is_empty() ||
+        file == path ||
+        path.ends_with("/") && file.starts_with(path) ||
+        file.ends_with("/${path}.av")
+}
+
+/// The path of `t` from its package's root.
+fn in_package(t: ProgramTest) -> string { t.path.substring(t.root.length + 1, t.path.length) }
+
+/// What `t`'s legs came to: one case where it is not made, in its refusal's words.
+fn legs(t: ProgramTest) -> List<Outcome> {
+    let file = in_package(t)
+    if t.host != null && t.host != HostKind.here() {
+        return [
+            Outcome {
+                path: [file, "not this host"],
+                verdict: Verdict.Elsewhere,
+                said: "",
+                micros: 0,
+            },
+        ]
+    }
+    let found: Cell<List<Outcome>> = Cell.new([unmade(file, ["no program here"])])
+    let _ = building_program(
+        t.root,
+        file,
+        (here) -> {
+            found.set(made_legs(t, file, here))
+            0
+        },
+        (r) -> {
+            found.set([unmade(file, r.words().split("\n"))])
+            1
+        },
+    )
+    found.get()
+}
+
+/// `t` made, then each of its legs run.
+fn made_legs(t: ProgramTest, file: string, here: Here) -> List<Outcome> {
+    let l = match ctx.front.lowered(here.build.entries[0]) {
+        .Ok(l) -> l,
+        .Err(why) -> { return [unmade(file, why.split("\n"))] },
+    }
+    let objects = match here.build.objects() {
+        .Ok(o) -> o,
+        .Err(r) -> { return [unmade(file, [r.words()])] },
+    }
+    let evaluated = if t.evaluated { [leg(t, file, "eval", evaluated(l))] } else { [] }
+    evaluated.concat([leg(t, file, "native", ran(objects, here.build.archives(), [], apart: true))])
+}
+
+/// The program `l` lowers run in the evaluator, in a process of its own: how it ended, what it printed, and what it
+/// wrote to its standard error.
+fn evaluated(l: Lowered) -> BuildRan {
+    let e = Child.apart(() -> exit(Exit.Code(ended_by(.Ok(l))))).ended()
+    BuildRan { end: e.end, told: e.told, said: e.said, errs: e.errs }
+}
+
+/// One leg of `t` as a case.
+fn leg(t: ProgramTest, file: string, which: string, r: BuildRan) -> Outcome {
+    Outcome {
+        path: [file, which],
+        verdict: proof_of(t).held_to(ProgramRun.over(r.end, r.said, r.errs)),
+        said: r.said + r.errs,
+        micros: 0,
+    }
+}
+
+/// A program test that was not made, as a case that failed.
+fn unmade(file: string, why: List<string>) -> Outcome {
+    Outcome { path: [file, "made"], verdict: Verdict.Failed(why), said: "", micros: 0 }
+}
+
+/// What a run of `t` is held to.
+fn proof_of(t: ProgramTest) -> Proof {
+    let c? = t.child else { return Proof { kind: .Expected, text: t.expected ?? "" } }
+    Proof { kind: match c.end { .Trap -> .Refuses, .Verdict -> .Verdict }, text: c.voice }
+}

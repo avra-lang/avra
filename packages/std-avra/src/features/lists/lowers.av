@@ -1,0 +1,304 @@
+//! WHAT A LIST LOWERS TO: a literal and a comprehension, and its verbs.
+use @std.ir.{Ins, Layout, Level, Operation, Reg, Slot, Static, StaticBox}
+use @std.meta.{source}
+use @std.relation.engine.{list_cell}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use items.{AvraVoice}
+use layouts.{avra_element, avra_element_type}
+use lowers.{
+    AvraComprehending,
+    AvraListing,
+    AvraLowering,
+    AvraMemberCall,
+    AvraRoom,
+    lowering,
+    not_one,
+    rows,
+    settling,
+    unlisted,
+    verb,
+}
+use tasks_held.{task_overwritten}
+use walks.{walked}
+
+/// A list literal: the binary's own data where it is written out whole; else a box with room for its elements, each
+/// then lowered into it in order — packed where its element is one word. A comprehension's box is made by its first
+/// part (`roomed`).
+@lowering
+fn listed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let l? = cx.laid(e) else { return null }
+    let data = cx.laid_down(e, l)
+    if data != null { return data }
+    let elem? = avra_element(cx.type_of(e), cx.laying) else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let parts = cx.nodes(args[1])
+    let wanted = avra_element_type(cx.type_of(e), cx.laying)
+    if !parts.is_empty() {
+        let room = AvraRoom { layout: l, element: elem, made: list_cell() }
+        (cx with { wanted: wanted, comprehending: AvraComprehending { parts: parts, element: cx.nodes(args[0])[0], room: room } })
+            .comprehended()
+        return room.made.get().first()
+    }
+    let made = cx.list_made(l, elem, cx.word(cx.nodes(args[0]).length))
+    let into = cx with { listing: AvraListing { list: made, element: elem }, wanted: wanted }
+    for n in cx.nodes(args[0]) { let _ = into.lowered(n) }
+    made
+}
+
+/// An element: its value, under the list's element type.
+@settling("pushed")
+fn element_settled(
+    cx: AvraLowering,
+    _e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    let n? = cx.nodes(args[0]).first() else { return null }
+    cx.data_slot(n, want, boxes)
+}
+
+/// A list literal with an element, no comprehension and no spread: its box, each element's slot in order.
+@settling("listed")
+fn list_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    let elements = cx.nodes(args[0])
+    if elements.is_empty() || !cx.nodes(args[1]).is_empty() || !cx.typed_as(e, want) { return null }
+    let elem? = avra_element_type(want, cx.laying) else { return null }
+    let cells = [cx.data_slot(n, elem, boxes) for n in elements]
+    if cells.any(it == null) { return null }
+    boxes.push(StaticBox.Slots(cells.map(it!)))
+    Slot.Box(boxes.get().length - 1)
+}
+
+/// An element: its value, filling the list's element seat, pushed onto the list being filled.
+@lowering
+fn pushed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let into? = cx.listing else { return cx.refuse(e, unlisted()) }
+    let n? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let v? = cx.element_held(n, into.element) else { return null }
+    cx.laid_in(e, into.list, v)
+    null
+}
+
+/// A `for` part of a list comprehension: its source walked, the parts after it lowered each turn — the list made with
+/// room for every turn where it waits to be made. A list literal of one item is no list: its item is bound, and the parts
+/// after it lowered once.
+@lowering
+@rows("avra_tick_cold")
+fn comp_walk(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let source? = cx.nodes(args[2]).first() else { return cx.refuse(e, not_one(0)) }
+    let names = cx.nodes(args[0]).concat(cx.nodes(args[1]))
+    let item = if names.length == 1 { cx.lone_item(source) } else { null }
+    if item != null { return cx.item_bound(names[0], source, item!) }
+    cx
+        .walked(
+            names,
+            source,
+            (inner) -> inner.comprehended(),
+            room: (outer, s) -> outer
+                .roomed((x) -> x.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, s.to, s.from))),
+        )
+}
+
+/// An `if` part of a list comprehension: the parts after it lowered where it holds — the list made with room for one
+/// where it waits to be made.
+@lowering
+fn comp_if(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let held? = cx.operand(e, args[0]) else { return null }
+    cx.roomed((x) -> x.word(1)).void_when(held, (inner) -> inner.comprehended())
+    null
+}
+
+/// `xs.push(x)`: `x` laid in after the list's last element, across its cells.
+@verb("List", "push")
+fn list_push(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let elem? = cx.element_of(c) else { return null }
+    let v? = cx.laid_as(c.e, c.xs[1], elem) else { return null }
+    cx.laid_in(c.e, c.xs[0], v)
+    null
+}
+
+/// `xs.length`: how many elements the list holds.
+@verb("List", "length")
+fn list_length(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let elem? = cx.element_of(c) else { return null }
+    cx.elements_in(c.xs[0], elem)
+}
+
+/// `xs.slice(lo, hi)`: the elements from `lo` up to `hi`, clamped to the list.
+@verb("List", "slice")
+fn list_slice(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let elem? = cx.element_of(c) else { return null }
+    cx.sliced(c.xs[0], c.xs[1], c.xs[2], elem, c.l)
+}
+
+/// `xs.set(at, x)`: `x` laid at index `at`, across the element's cells — the runtime refusing an index past the end.
+@verb("List", "set")
+fn list_set(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    if cx.laying.holds_tasks(c.receiver) { return cx.refuse(c.e, task_overwritten()) }
+    let elem? = cx.element_of(c) else { return null }
+    let v? = cx.laid_as(c.e, c.xs[2], elem) else { return null }
+    cx.index_bounded(c.e, c.xs[0], c.xs[1], elem)
+    cx.laid_past(c.e, c.xs[0], cx.strided(c.xs[1], elem), 0, v)
+    null
+}
+
+/// `xs.pop()`: the list's last element, taken off it — the runtime refusing an empty list.
+@verb("List", "pop")
+fn list_pop(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.popped(c.e, c.xs[0], c.l) }
+
+/// `xs.index_of(x)`: the index of the first element of `xs` equal to `x`, else -1.
+@verb("List", "index_of")
+fn list_index_of(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.index_in(c) }
+
+/// `xs.contains(x)`: whether an element of `xs` equals `x`.
+@verb("List", "contains")
+fn list_contains(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let at? = cx.index_in(c) else { return null }
+    let zero = cx.word(0)
+    cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, at, zero))
+}
+
+/// A list's `pop` takes a value one word wide so far.
+fn unpopped(l: string) -> AvraVoice {
+    AvraVoice {
+        said: "`pop` takes an element laid out `${l}` off a list, which is not lowered yet",
+    }
+}
+
+export impl AvraLowering {
+    /// Node `e`'s value, of layout `l`, as the binary's own data where it is written out whole: the address of a
+    /// static named by the body and the node; none for any other value.
+    fn laid_down(e: int, l: Layout) -> Reg? {
+        let boxes: Cell<List<StaticBox>> = list_cell()
+        let root? = self.data_slot(e, self.type_of(e), boxes) else { return null }
+        if !(root is .Box) { return null }
+        self
+            .laid_static(
+                Static {
+                    name: "${self.definer?.spelled() ?? self.here?.shown() ?? ""}~data_${self.named_within(e)}",
+                    boxes: boxes.get(),
+                },
+                l,
+            )
+    }
+
+    /// The first index from `from` up to `to` at which `found` holds, else -1 — the count ends at the first.
+    fn first_index(from: Reg, to: Reg, found: fn(AvraLowering, Reg) -> Reg) -> Reg {
+        let first = self.minted(Layout.Word, (r) -> Ins.Alloca(r))
+        self.ins.push(Ins.Store(first, self.word(-1)))
+        self
+            .counted(
+                from,
+                to,
+                (cx, here, at) -> cx
+                    .void_when(
+                        found(cx, here),
+                        (inner) -> {
+                            inner.ins.push(Ins.Store(first, here))
+                            inner.ins.push(Ins.Store(at, to))
+                        },
+                    ),
+            )
+        self.minted(Layout.Word, (r) -> Ins.Load(r, first))
+    }
+
+    /// The value of the element `n`, filling the element seat in force and laid out `l`, as a list holds it.
+    fn element_held(n: int, l: Layout) -> Reg? {
+        let given? = self.lowered(n) else { return null }
+        let held? = (if self.wanted == null { given } else { self.filled(n, given, self.wanted!) }) else { return null }
+        self.laid_as(n, held, l)
+    }
+
+    /// The one element of the list literal `source` is; none where it is another value, holds more or fewer, or spreads one.
+    fn lone_item(source: int) -> int? {
+        let p? = self.postfix_at(source) else { return null }
+        if !p.step().is_empty() { return null }
+        let l? = p.primary()?.list() else { return null }
+        let elements = l.element()
+        if elements.length != 1 || !l.comp().is_empty() || elements[0].spread() != null { return null }
+        elements[0].expr()?.at
+    }
+
+    /// `name` bound to `item`, the one element of `source`, as that list would hold it; then the comprehension's parts
+    /// after it lowered once, in a scope of their own.
+    fn item_bound(name: int, source: int, item: int) -> Reg? {
+        let l? = self.laid(name) else { return null }
+        let v? = (self with { wanted: avra_element_type(self.type_of(source), self.laying) })
+            .element_held(item, l) else { return null }
+        let into = self.roomed((x) -> x.word(1))
+        into.ins.push(Ins.ScopeEnter(Level.Application))
+        into.bound.put(name, v)
+        (into with { repeated: into.repeated + 1 }).comprehended()
+        into.ins.push(Ins.ScopeExit(null))
+        null
+    }
+
+    /// The comprehension's parts still to lower, each inside the one before; its element pushed inside the last.
+    fn comprehended() {
+        let c? = self.comprehending else { return }
+        let next? = c.parts.first() else {
+            let _ = self.lowered(c.element)
+            return
+        }
+        let _ = (self with { comprehending: c with { parts: c.parts.drop(1) } }).lowered(next)
+    }
+
+    /// The last value laid out `l` the list `xs` holds, taken off it: one cell by the row its layout reads, a value of
+    /// several fields each taken from the end, the last first, then packed in order.
+    fn popped(e: int, xs: Reg, l: Layout) -> Reg? {
+        match l {
+            .Word or .Truth or .Real -> self.row_called("avra_array_pop", [xs], l),
+            .Boxed(_) -> self.row_called("avra_array_pop_owned", [xs], l),
+            .Fields(parts) -> {
+                let last_first = [self.popped(e, xs, parts[parts.length - 1 - j]) for j in 0..parts.length]
+                if last_first.any(it == null) { return null }
+                self
+                    .minted(
+                        l,
+                        (r) -> Ins
+                            .Pack(r, [last_first[parts.length - 1 - j]! for j in 0..parts.length]),
+                    )
+            },
+            .Void or .Bare or .Tagged(_) or .Maybe(_) -> self.refuse(e, unpopped(l.spelled())),
+        }
+    }
+
+    /// The index of the first element of the list `c` asks equal to the value it hands, else -1 — elements compared by
+    /// value, as `==` compares them; refused there where `==` compares no element of it.
+    fn index_in(c: AvraMemberCall) -> Reg? {
+        if !self.alike(c.e, c.receiver) { return null }
+        let xs = c.xs[0]
+        let x = c.xs[1]
+        let l = self.held_layout(x)
+        let from = self.word(0)
+        let to = self.elements_in(xs, l)
+        self
+            .first_index(
+                from,
+                to,
+                (cx, here) -> {
+                    let y? = cx.element_walked(c.e, xs, here, l) else { return cx.truth(false) }
+                    cx.compared(c.e, Operation.Eq, y, x) ?? cx.truth(false)
+                },
+            )
+    }
+
+    /// A new list laid out `l` of elements laid out `elem`, with room for `room`.
+    /// The context a comprehension's first part lowers the rest in: where the list waits to be made, the list made — with
+    /// room for the `turns` it counts where it is the only part, else with none — and the rest finding it made; else this
+    /// one.
+    fn roomed(turns: fn(AvraLowering) -> Reg) -> AvraLowering {
+        let c? = self.comprehending else { return self }
+        let room? = c.room else { return self }
+        let made = self
+            .list_made(room.layout, room.element, if c.parts.is_empty() { turns(self) } else { self.word(0) })
+        room.made.push(made)
+        self with { listing: AvraListing { list: made, element: room.element }, comprehending: c with { room: null } }
+    }
+}

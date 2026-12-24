@@ -1,0 +1,1492 @@
+//! A FILE'S ITEMS: each top-level statement of its lossless tree, with what it declares and where it stands, known by
+//! its content — the hash of its text — so an edit to one item leaves every other item's identity, and every answer
+//! read from it, as it was. The unit of incremental meaning.
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.encoding.{Encoded}
+use @std.derive.{Show}
+use @std.meta.{derive, sealed, source}
+use @std.text.{builder}
+use @std.engine.rows.{grain}
+use layouts.{LANGUAGE_TYPES, MARKS, SPREAD_FIELDS, avra_unmarked}
+use features.annotations.marks.{AvraMarkArg, WRAPS, generators_named, marks_of, moved_key}
+use features.components.members.{component_members}
+use features.consts.signature.{held_signature}
+use features.externs.hosted.{AvraHosted, hosted_of}
+use features.collected.gathers.{AvraGatheredIn, AvraGathers, gathers_of}
+use features.formats.members.{format_members}
+use homes.{declared_apart}
+export use spelling.{avra_shown}
+use marked.{member_marks}
+use places.{held_in_state}
+use features.rest_seats.term.{rest_term}
+use @std.syntax.{
+    FN,
+    SyntaxHead,
+    SyntaxSpan,
+    SyntaxLowering,
+    SyntaxTermWritten,
+    SyntaxTree,
+    SyntaxType,
+    SyntaxTyping,
+    UNWRITTEN,
+    VOID,
+    head_named,
+    made_type,
+    param_type,
+    param_word,
+    written_type,
+}
+use avra.{
+    AvraDecl,
+    AvraComponent_,
+    AvraEnum_,
+    AvraFn_,
+    AvraInstance,
+    AvraMember,
+    AvraPayload,
+    AvraPostfix,
+    AvraPrimary,
+    AvraProgram,
+    AvraStmt,
+    AvraState_,
+    AvraTarg,
+    AvraTparam,
+    AvraTparams,
+    AvraUse_,
+    Avra,
+    AvraUse_item,
+    parse_avra_token_id_doc_comment,
+    parse_avra_token_id_newline,
+    parse_avra_token_id_space,
+    parsed_with,
+}
+use avra_text.{grammars_declared}
+
+/// The letters, digits and underscore a written name is drawn from.
+export const LOWER: string = "abcdefghijklmnopqrstuvwxyz"
+export const UPPER: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+export const DIGITS: string = "0123456789"
+
+/// Where in its file a thing stands: its bytes from `from` up to `to`.
+@Encoded
+@derive(Show)
+export type AvraSpan = { from: int, to: int }
+
+impl AvraSpan {
+    /// Whether the span `s` stands within this one.
+    fn holds(s: AvraSpan) -> bool { self.from <= s.from && s.to <= self.to }
+}
+
+/// A law broken at a place in a file: its voice, where it stands.
+@Encoded
+export type AvraSaid = { span: AvraSpan, voice: AvraVoice }
+
+/// A refusal's kind: `<feature>.<word>`, sealed so only `voice_kind` makes one.
+@sealed
+@Encoded
+export type VoiceKind = { word: string }
+
+/// The kind `word` names: the one door a kind is made by.
+export fn voice_kind(word: string) -> VoiceKind { VoiceKind { word: word } }
+
+/// What a law says, its remedy, each other place the one mistake stands, whose it is, and what it does to the program.
+@Encoded
+export type AvraVoice = {
+    said: string,
+    help: string? = null,
+    labels: List<AvraLabel> = [],
+    cause: AvraCause = AvraCause.Law,
+    kind: VoiceKind? = null,
+    weight: AvraWeight = AvraWeight.Refusal,
+}
+
+/// What a fault does to the program it is said of.
+@Encoded
+export enum AvraWeight {
+    /// No code is made of it.
+    Refusal
+    /// The program is made, and does what its writer cannot have meant: a check and a build each say so.
+    Warning
+    /// The program means what it says, and has a better way to say it: a check alone says so.
+    Idiom
+}
+
+impl AvraWeight {
+    /// The word a fault of this weight is led by.
+    fn word() -> string {
+        match self {
+            .Refusal -> "error",
+            .Warning -> "warning",
+            .Idiom -> "idiom",
+        }
+    }
+}
+
+/// Whose a refusal is: a law the program broke, the compiler's own defect, what follows from another refusal — said
+/// only where nothing else is, so a mistake is never said twice and what it costs never passes unsaid — or a law only the
+/// types a generic's instance is filled with break, said at the call that wants it (instance_owed.av).
+@Encoded
+export enum AvraCause {
+    Law
+    Defect
+    Follows
+    Filling
+}
+
+/// A second place one diagnostic points at, and what is said of it there.
+@Encoded
+export type AvraLabel = { span: AvraSpan, said: string }
+
+/// What is said, where `s` spans.
+export fn said_at(s: SyntaxSpan?, said: string) -> AvraSaid { voiced_at(s, AvraVoice { said: said }) }
+
+/// The voice `v`, where `s` spans.
+export fn voiced_at(s: SyntaxSpan?, v: AvraVoice) -> AvraSaid { AvraSaid { span: avra_span(s), voice: v } }
+
+/// Where `s` spans; the file's start where it spans nothing.
+export fn avra_span(s: SyntaxSpan?) -> AvraSpan { AvraSpan { from: s?.from ?? 0, to: s?.to ?? 0 } }
+
+/// What `v` says, under its cause, its remedy on a line of its own.
+export fn rendered(v: AvraVoice) -> string { "${headline(v)}${help_line(v)}" }
+
+/// What `v` says, under its cause.
+export fn headline(v: AvraVoice) -> string {
+    match v.cause {
+        .Law or .Follows or .Filling -> kinded(v),
+        .Defect -> "the compiler failed here: ${v.said}",
+    }
+}
+
+/// `v`'s remedy on a line of its own; nothing where it has none.
+export fn help_line(v: AvraVoice) -> string { if v.help == null { "" } else { "\n  = help: ${v.help!}" } }
+
+impl AvraSaid {
+    /// What is said, as a reader reads it.
+    fn shown() -> string { rendered(self.voice) }
+}
+
+/// What an item is.
+@Encoded
+@derive(Show)
+export enum AvraItemKind {
+    Fn
+    Type
+    Enum
+    Trait
+    Impl
+    Const
+    Component
+    Collect
+    Instance
+    Context
+    Grammar
+    Use
+    State
+    Statement
+}
+
+/// A namespace names are declared in: a component's name is a block word, apart from every other name.
+export enum AvraSpace {
+    Components
+    Names
+}
+
+impl AvraItemKind {
+    /// Whether an item of this kind declares a value's signature alone: what only a definition reading its name needs.
+    fn signs() -> bool {
+        match self {
+            .Fn or .Const or .Context or .Instance or .Collect or .State -> true,
+            .Type or .Enum or .Trait or .Impl or .Component or .Grammar or .Use or .Statement -> false,
+        }
+    }
+
+    /// Whether an item of this kind declares a name a type is written by.
+    fn names_type() -> bool {
+        match self {
+            .Type or .Enum or .Trait or .Component or .Collect -> true,
+            .Fn or .Const or .Context or .Instance or .State or .Impl or .Grammar or .Use or .Statement -> false,
+        }
+    }
+
+    /// Whether an item of this kind declares a name that is one thing wherever it is read, by its home.
+    fn homed() -> bool {
+        match self {
+            .Fn or .Type or .Enum or .Trait or .Const or .Context or .Instance or .Component or .Collect or .State -> true,
+            .Impl or .Grammar or .Use or .Statement -> false,
+        }
+    }
+
+    /// Whether an item of this kind is seen wherever what it is of is seen, marked or not: an `impl` goes with its type.
+    fn follows() -> bool {
+        match self {
+            .Impl -> true,
+            .Fn or .Type or .Enum or .Trait or .Const or .Component or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> false,
+        }
+    }
+
+    /// The namespace the name this kind of item declares is in.
+    fn space() -> AvraSpace {
+        match self {
+            .Component -> .Components,
+            .Fn or .Type or .Enum or .Trait or .Impl or .Const or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> .Names,
+        }
+    }
+
+    /// The word the language declares this kind of item with; `statement` for one that declares nothing.
+    fn said() -> string {
+        match self {
+            .Fn -> "fn",
+            .Type -> "type",
+            .Enum -> "enum",
+            .Trait -> "trait",
+            .Impl -> "impl",
+            .Const -> "const",
+            .Component -> "component",
+            .Collect -> "collect",
+            .Instance -> "instance",
+            .Context -> "ctx",
+            .Grammar -> "grammar",
+            .Use -> "use",
+            .State -> "state",
+            .Statement -> "statement",
+        }
+    }
+}
+
+/// What an item declares: its kind and the name it declares, where it declares one.
+@Encoded
+export type AvraDeclared = { kind: AvraItemKind, name: string? }
+
+/// A child instance a component carries in its settings: the component it is an instance of, and its name.
+@Encoded
+export type AvraPieceDecl = { kind: string, name: string }
+
+/// What an item offers its package — what it declares, whether it is exported, what it imports, and whether it may
+/// declare names it does not spell (an annotated declaration or a component instance, known once expanded): all a
+/// package's laws read, and nothing an edit inside the item moves.
+@Encoded
+@grain("definition")
+export type AvraFace = {
+    declared: AvraDeclared,
+    exported: bool,
+    import: AvraImport? = null,
+    /// Whether it may declare names it does not spell: an instance, or an annotation whose fn answers declarations or
+    /// cannot be read — known only to its package, which marks it; none as read alone.
+    generates: bool = false,
+    /// Whether it carries an annotation.
+    annotated: bool = false,
+    /// Whether a field or a variant it declares carries a mark.
+    marked: bool = false,
+    /// Whether a component holds body statements after its fields.
+    bodied: bool = false,
+    /// The component it is an instance of, by the name its file reads it by: it generates, whatever its annotations —
+    /// none for any other item.
+    instance: string? = null,
+    /// The names a `use` binds in its file: each it takes, by the name it takes it as; a module it names whole, its last word.
+    brings: List<string> = [],
+    /// The type the name it declares is read as, a term (`fn<int, bool>`, its type parameters variables): none where the
+    /// item says none — a type, a statement, a const written without one.
+    signature: AvraScheme? = null,
+    /// Whether the fn it declares writes through its first seat: marked `mut`.
+    writes: bool = false,
+    /// Whose the code of the fn it declares is: the program's, or the host's.
+    hosted: AvraHosted = AvraHosted.Own,
+    /// What an `alias` stands for: the type its name is the same type as, everywhere — its parameters variables.
+    expands: AvraScheme? = null,
+    /// What a named `type` is the shape of where it is read — a call, an index — its parameters variables.
+    shape: AvraScheme? = null,
+    /// Each type parameter's default, by place, of the type it declares (`enum Fate<E = string>`): none for one written
+    /// without.
+    defaults: List<SyntaxType?> = [],
+    /// The names of the type parameters of the type it declares, by place.
+    params: List<string> = [],
+    /// The members it gives the type it names: a record's fields, an impl's methods.
+    members: List<AvraTypeMember> = [],
+    /// The child instances of its settings: a syntax's rules, tokens and sugars, a language feature's rules.
+    pieces: List<AvraPieceDecl> = [],
+    /// Each mark it carries, by its name, beside its arguments — a prelude verb's `@row("avra_str_len")`.
+    marks: Map<string, List<AvraMarkArg>> = {},
+    /// The trait an impl fills, and the receiver it fills it for: each member the trait declares is the contract its own
+    /// member of that name is typed by.
+    fills: AvraFill? = null,
+    /// Each of its own type parameters written with a bound, and the bound: what an impl of the type it declares inherits.
+    bounded: List<AvraBounded> = [],
+    /// The type an `impl` names with no arguments, whose own parameters it binds: none for any other declaration.
+    implies: string? = null,
+    /// Each name an `impl`'s head writes its type's arguments with that its own text cannot tell from a parameter: a file
+    /// that sees a type of that name reads it as that type (`AvraSurface.seeing`).
+    binds: List<string> = [],
+    /// What a collected enum gathers as its variants: none for any other declaration.
+    gathers: AvraGathers? = null,
+}
+
+/// A type parameter, by name, and the trait its bound names, with the arguments the bound fills the trait's parameters
+/// with.
+@Encoded
+export type AvraBounded = { param: string, trait_name: string, args: List<SyntaxType> = [] }
+
+/// A trait an impl fills, by name: the receiver its `Self` is read as, the arguments it fills the trait's parameters with,
+/// and the impl's own parameters.
+@Encoded
+export type AvraFill = { trait_name: string, receiver: SyntaxType, args: List<SyntaxType>, params: List<string> }
+
+/// A type as a declaration writes it: the type, and the name each of its parameters is written by, by place.
+@Encoded
+export type AvraScheme = {
+    ty: SyntaxType,
+    names: List<string>,
+    /// A fn's seats, by the name each is written by, by place: a method's receiver first, as `self`.
+    seats: List<string> = [],
+    /// What each of a fn's own type parameters written with a default takes where no call says it, by the name it stands
+    /// under in `names`, each parameter it names by its own name.
+    given: Map<string, SyntaxType> = {},
+    /// The names of those marked `isolated`: a fn filling one shares nothing with its caller.
+    solo: List<string> = [],
+    /// Whether it is an `extern fn`'s with no body: a symbol C defines.
+    foreign: bool = false,
+    /// How many arguments a named instance writes after its component's name, each left off told as its default; none else.
+    wrote: int? = null,
+    /// The trait each of a fn's own type parameters is bound by, over its arguments, by the name it stands under in `names`.
+    bounds: Map<string, SyntaxType> = {},
+    /// Whether it is a value's, a const's or what lies as one: of a fn type, it holds a fn and declares none.
+    held: bool = false,
+}
+
+/// What each of the type parameters `ps` written with a default takes, as a scheme keeps it.
+export fn params_given(ps: AvraTparams?) -> Map<string, SyntaxType> {
+    mut out: Map<string, SyntaxType> = {}
+    for p in ps?.tparam() ?? [] {
+        let name? = p.bound() else { continue }
+        let given? = p.given() else { continue }
+        out.set("'${name}", written_scheme(ty_term(given, []), []).ty)
+    }
+    out
+}
+
+/// The type the term `w` writes, the parameters `params` its first.
+export fn written_scheme(w: SyntaxTermWritten, params: List<string>) -> AvraScheme {
+    let names = Cell.new(params.map("'${it}"))
+    AvraScheme { ty: written_type(w, MARKS, names), names: names.get() }
+}
+
+/// The member `name` the term `w` writes, the parameters `params` its first.
+export fn member_of(
+    name: string,
+    w: SyntaxTermWritten,
+    params: List<string>,
+    seats: List<string> = [],
+    given: Map<string, SyntaxType> = {},
+    solo: List<string> = [],
+    bounds: Map<string, SyntaxType> = {},
+) -> AvraTypeMember {
+    AvraTypeMember {
+        name: name,
+        scheme: written_scheme(w, params) with { seats: seats, given: given, solo: solo, bounds: bounds },
+        writes: receiver_writing(w),
+    }
+}
+
+/// How Avra's rules type their nodes, settled once a run.
+export once fn avra_typing() -> SyntaxTyping { Avra.typing() }
+
+/// What Avra's rules lower to, settled once a run.
+export once fn avra_lowering() -> SyntaxLowering { Avra.lowering() }
+
+/// Each head Avra's rules write standing in a package (`@std.time.TimedOut`).
+export once fn avra_standing() -> List<SyntaxHead> { avra_typing().standing() }
+
+/// The type the node `at` of `tree` writes, as Avra's grammar spells it, each of `vars` a variable: a union or `_`
+/// unknown, which no term spells.
+export fn avra_spelled(tree: SyntaxTree, at: int, vars: List<string> = []) -> SyntaxTermWritten { tree.spelled(at, avra_typing().spelling, vars) }
+
+/// The written type `t` as a term, each of `vars` a variable.
+export fn ty_term(t: AvraTy, vars: List<string>) -> SyntaxTermWritten { avra_spelled(t.tree, t.at, vars) }
+
+/// The written type `t` as a type term reads it; unknown where none is written.
+export fn readable_or(t: AvraTy?, vars: List<string>) -> SyntaxTermWritten {
+    let written? = t else { return SyntaxTermWritten.Var(UNWRITTEN) }
+    ty_term(written, vars)
+}
+
+/// The seat `w`, marked `mut` where it `writes`.
+fn marked_seat(writes: bool, w: SyntaxTermWritten) -> SyntaxTermWritten { if writes { SyntaxTermWritten.Marked(MUT, w) } else { w } }
+
+/// The type a declaration named `name` over its parameters `ps` makes, each a variable: `Dead<'T, 'E>`.
+export fn owner_term(name: string?, ps: AvraTparams?) -> SyntaxTermWritten {
+    let n? = name else { return SyntaxTermWritten.Var(UNWRITTEN) }
+    SyntaxTermWritten.Made(head_named(n), params_of(ps).map((p) -> SyntaxTermWritten.Var("'${p}")))
+}
+
+/// The mark a seat that writes through its value wears.
+export const MUT: string = "mut"
+
+/// Whether the member term `w` writes through its receiver: its first seat is `mut`.
+fn receiver_writing(w: SyntaxTermWritten) -> bool {
+    match w {
+        .Made(_, args) -> args.length > 0 && writing(args[0]),
+        .Var(_) or .Spread(_) or .Nullable(_) or .Marked(_, _) -> false,
+    }
+}
+
+/// Whether the seat `t` is a writing one: marked `mut`.
+fn writing(t: SyntaxTermWritten) -> bool {
+    match t {
+        .Marked(mark, _) -> mark == MUT,
+        .Made(_, _) or .Var(_) or .Spread(_) or .Nullable(_) -> false,
+    }
+}
+
+/// An item: its face, where it stands in its file, its identity — its text's hash — and how many
+/// octets the doc written right before it takes: none where it has none.
+@Encoded
+export type AvraItem = { face: AvraFace, span: AvraSpan, print: EngineHash, led: int }
+
+impl AvraItem {
+    /// Where it begins in its file, its doc first.
+    fn from() -> int { self.span.from - self.led }
+
+    /// It as its file `text` writes it, its doc first: what a generator is handed of it.
+    fn sited(text: string) -> string { text.substring(self.from(), self.span.to) }
+}
+
+/// A file as its package reads it: each item's face, whether a head did not parse, each name it takes by another name,
+/// where it stands when read from a path, and each private name it keeps apart from its module's other files.
+@Encoded
+export type AvraSurface = {
+    faces: List<AvraFace>,
+    torn: bool,
+    renamed: Map<string, SyntaxHead> = {},
+    home: AvraHome? = null,
+    apart: List<string> = [],
+}
+
+impl AvraSurface {
+    /// The head the name `n` this file writes is read as: the one thing it names, wherever it is read.
+    fn head(n: string) -> SyntaxHead { self.renamed.get(n) ?? head_named(n) }
+
+    /// Whether the word `mark` this file writes over a declaration is the mark the language reads: `@std/meta`'s, never
+    /// another fn the file reads by that name.
+    fn reads_mark(mark: string) -> bool { (avra_home_of(self.head(mark))?.package ?? META) == META }
+
+    /// Whether the language reads the mark `mark` among `marks`, those a declaration of this file wears.
+    fn wears(marks: Map<string, List<AvraMarkArg>>, mark: string) -> bool { marks.has(mark) && self.reads_mark(mark) }
+
+    /// The trait the impl `f` of this file fills, by the name it is declared by, whatever name the file takes it under.
+    fn filled(f: AvraFace) -> AvraFill? {
+        let fills? = f.fills else { return null }
+        fills with { trait_name: self.head(fills.trait_name).name() }
+    }
+
+    /// It where `types` says which names are types: a name an `impl`'s head writes that is one is no parameter of the impl.
+    fn seeing(types: fn(string) -> bool) -> AvraSurface {
+        if !self.faces.any((f) -> f.binds.any(types)) { return self }
+        self with { faces: self.faces.map((f) -> f.seeing(types)) }
+    }
+
+    /// Whether what it declares cannot be known: a head of it does not parse, or an item of it generates.
+    fn unknowable() -> bool { self.torn || self.faces.any(it.generates) }
+
+    /// It with everything its items generate made: what it declares is what it spells.
+    fn known() -> AvraSurface { self with { faces: self.faces.map((f) -> f with { generates: false }) } }
+
+    /// It read with no package to read its annotations' fns by: every annotated item, and every instance, may generate.
+    fn unmarked() -> AvraSurface { self with { faces: self.faces.map((f) -> f with { generates: f.instance != null || f.annotated }) } }
+
+    /// The import that brings `name` into this file: none where none does.
+    fn taking(name: string) -> AvraImport? { self.faces.find((f) -> f.import != null && f.brings.contains(name))?.import }
+}
+
+/// A file of a package's sources: one written at its path in the package, or the companion of the written file at
+/// `origin` holding what the generators taken from the module `from` make of its items — one companion each, so each
+/// reads the names its own generators' quotes were written among.
+@Encoded
+@grain("file")
+@derive(Show)
+export enum AvraSourceFile {
+    Written(path: string)
+    Made(origin: string, from: AvraModulePath)
+}
+
+impl AvraSourceFile {
+    /// The path of the written file it is, or is made of: where it stands among its package's files.
+    fn path() -> string {
+        match self { .Written(path) -> path, .Made(origin, _) -> origin }
+    }
+
+    /// The written file it is, or is made of.
+    fn origin() -> AvraSourceFile { AvraSourceFile.Written(self.path()) }
+
+    /// The module a companion's generators are taken from; none for a written file.
+    fn made_by() -> AvraModulePath? {
+        match self { .Written(_) -> null, .Made(_, from) -> from }
+    }
+
+    /// It as a reader is shown it: a written file by its path, a companion by its file's and its generators' module.
+    fn shown() -> string {
+        match self {
+            .Written(path) -> path,
+            .Made(origin, from) -> "${origin}, as `${from.shown()}` makes it",
+        }
+    }
+}
+
+/// How a generator is called: its fn by its name, or a member its type declares on itself — a trait's `derive`, a
+/// component's `declares`.
+@Encoded
+export enum AvraGeneratorCall {
+    Named
+    Member(name: string)
+}
+
+impl AvraGeneratorCall {
+    /// The call, as source, of the generator taken by the name `local`.
+    fn spelled(local: string) -> string {
+        match self { .Named -> local, .Member(name) -> "${local}.${name}" }
+    }
+}
+
+/// A module, by its package and its path there.
+@Encoded
+@grain("module")
+@derive(Show)
+export type AvraModulePath = { package: string, path: List<string> }
+
+impl AvraModulePath {
+    /// It as a `use` names it: its package, then its path, dotted.
+    fn shown() -> string { [self.package].concat(self.path).join(".") }
+}
+
+/// A file of a package's sources, wherever the package lies: the package, and the file there.
+@Encoded
+export type AvraPackageFile = { package: string, file: AvraSourceFile }
+
+impl AvraPackageFile {
+    /// It as a reader is shown it: its package, then the file.
+    fn shown() -> string { "${self.package}/${self.file.shown()}" }
+}
+
+/// Where a file stands: its package, by the name a `use` spells it with, its directory there — its module, whose files
+/// see one another's names — and the written file itself, which a name it keeps apart from its module's other files is
+/// declared by.
+@Encoded
+export type AvraHome = { package: string, dir: string, file: AvraSourceFile? = null }
+
+impl AvraHome {
+    /// It as a reader is shown it: its package, its directory, then the one file it is kept to where it is.
+    fn shown() -> string { [self.package, self.dir, self.file?.shown() ?? ""].filter(it != "").join("/") }
+
+    /// The module it is, dotted as a `use` names it: its directory.
+    fn module() -> string { self.dir.split("/").filter(it != "").join(".") }
+
+    /// The module it is as a reader is shown it: its package where it is that package's root.
+    fn shown_module() -> string { if self.module() == "" { self.package } else { self.module() } }
+
+    /// Whether the dotted path `written` (`@std.time.clock`) names it, read as a `use` reads its path.
+    fn written_as(written: string) -> bool {
+        let words = written.split(".")
+        let named = package_path(words.first() ?? "", words.drop(1))
+        named.package == self.package && named.path.join(".") == self.module()
+    }
+}
+
+/// An import: the package it names, by the name a `use` spells it with (`@std.http`) — none for this package —
+/// the module path it names within that package, and each name it takes — and each it takes by another name, by that name;
+/// `hygienic` where a companion takes
+/// the module its generator stands in, private names and all, as the quotes written there read them; `borrowed` where
+/// a companion reads its file's import, judged where it is written and never again.
+@Encoded
+@derive(Show)
+export type AvraImport = {
+    path: List<string>,
+    names: List<string>,
+    package: string? = null,
+    renamed: Map<string, string> = {},
+    hygienic: bool = false,
+    borrowed: bool = false,
+}
+
+impl AvraImport {
+    /// The name the local name `local` takes from its module: itself, unless it is taken by another.
+    fn original(local: string) -> string { self.renamed.get(local) ?? local }
+}
+
+impl AvraFace {
+    /// The name of each generator its annotations ask: each mark's own, but `@derive(A, B)`'s, which names the traits it
+    /// lists.
+    fn generator_names() -> List<string> {
+        generators_named(self.marks)
+            .concat(self.methods().flat_map((m) -> generators_named(m.marks)))
+    }
+
+    /// Whether this item, or a method of it, carries an annotation whose fn may make declarations: an instance's are its
+    /// component's.
+    fn annotates() -> bool { (self.annotated || self.methods().any(!it.marks.is_empty())) && self.instance == null }
+
+    /// The methods it declares: an impl's members; none for any other item.
+    fn methods() -> List<AvraTypeMember> { if self.declared.kind == AvraItemKind.Impl { self.members } else { [] } }
+
+    /// What it wraps, each by its moved key: a `@wraps` fn its name, an impl's `@wraps` methods theirs under its own.
+    fn wrapped() -> List<string> {
+        let name? = self.declared.name else { return [] }
+        if self.declared.kind == AvraItemKind.Fn { return if self.marks.has(WRAPS) { [name] } else { [] } }
+        [moved_key(name, m.name) for m in self.methods() if m.marks.has(WRAPS)]
+    }
+
+    /// Whether this item passes the name `name` on by `export use`.
+    fn passes(name: string) -> bool { self.exported && self.import != null && self.brings.contains(name) }
+
+    /// What this item imports from a module of its own package, spelled without the package's name.
+    fn local_import() -> AvraImport? {
+        let i? = self.import else { return null }
+        if i.package == null && !i.borrowed { i } else { null }
+    }
+
+    /// What this item imports from another package.
+    fn foreign_import() -> AvraImport? {
+        let i? = self.import else { return null }
+        if i.package == null || i.borrowed { null } else { i }
+    }
+}
+
+/// A file read: its items, in order; whether it parsed whole; and whether a declaration's head did not — what a file
+/// with a torn head declares cannot be known, while a fn whose body alone did not read still declares its head.
+@Encoded
+export type AvraRead = { items: List<AvraItem>, broken: bool, torn: bool }
+
+impl AvraRead {
+    /// This file as its package reads it.
+    fn surface() -> AvraSurface {
+        mut renamed: Map<string, SyntaxHead> = {}
+        for i in self.items {
+            for local, taken in i.face.import?.renamed ?? {} { renamed.set(local, head_named(taken)) }
+        }
+        let s = AvraSurface { faces: self.items.map(it.face), torn: self.torn, renamed: renamed }
+        let own = s.faces.flat_map((f) -> if f.declared.kind.names_type() && f.declared.name != null { [f.declared.name!] } else { f.brings })
+        s.seeing((n) -> own.contains(n))
+    }
+}
+
+/// The items of the Avra source `text`, in order.
+export fn items_of(text: string) -> List<AvraItem> { read_file(text).items }
+
+/// The file of text `text` parsed with the block words `words` and the grammars it declares.
+export fn parsed_file(text: string, words: List<string> = []) -> SyntaxTree { parsed_with(text, words.concat(grammars_declared(text))) }
+
+/// The Avra source `text`, read: one parse, `words` the block words its imports give it — its own it always sees.
+export fn read_file(text: string, words: List<string> = []) -> AvraRead { read_tree(parsed_file(text, words)) }
+
+/// The top-level statements of the tree `t`.
+export fn statements(t: SyntaxTree) -> List<AvraStmt> { AvraProgram { tree: t, at: t.root() }.stmt() }
+
+/// Each top-level `state` binding of the tree `t`, by name, at its name's node.
+export fn state_declarations(t: SyntaxTree) -> Map<string, int> {
+    mut out: Map<string, int> = {}
+    for s in statements(t) {
+        let st? = s.plain()?.state_() else { continue }
+        let b? = st.bound() else { continue }
+        out.set(b.written(), b.at)
+    }
+    out
+}
+
+/// The name node a top-level `state` binding of `name` stands at in the tree `t`: none where the tree declares no such
+/// state.
+export fn state_binding(t: SyntaxTree, name: string) -> int? { state_declarations(t).get(name) }
+
+/// The tree `t`, read.
+export fn read_tree(t: SyntaxTree) -> AvraRead {
+    let s = statements(t)
+    let bodies = [b for d in s for b in bodies_of(d)]
+    AvraRead {
+        items: s.map(item_of),
+        broken: t.broken(),
+        torn: t.errors().any((e) -> !bodies.any((b) -> b.at - t.size(b.at) < e && e < b.at)),
+    }
+}
+
+/// The bodies of the fns the statement `s` declares: its own fn's, or each of its impl's or trait's fns'.
+fn bodies_of(s: AvraStmt) -> List<AvraBlock> {
+    let d = s.decl()
+    let members = d?.impl_()?.block() ?? d?.trait_()?.block()
+    [b! for b in [d?.fn_()?.block()] if b != null]
+        .concat([b! for m in members?.stmt() ?? [] for b in [m.decl()?.fn_()?.block()] if b != null])
+}
+
+/// The instance the top-level statement `s` declares by name — exported, or its file's own; none for an unbound
+/// instance or any other statement.
+export fn declared_instance(s: AvraStmt) -> AvraInstance? {
+    let i? = s.decl()?.instance() ?? s.plain()?.instance() else { return null }
+    if i.bound() == null { return null }
+    i
+}
+
+/// The name node the top-level instance `name` stands at in the tree `t`: none where the tree declares no such instance.
+export fn instance_binding(t: SyntaxTree, name: string) -> int? {
+    [b!.at for s in statements(t) for b in [declared_instance(s)?.bound()] if b != null && b!.written() == name].first()
+}
+
+/// Where each doc line written right before the node `at` of `tree` stands: the run of them that ends at the node, read by
+/// their token kind — a plain comment above them ends it.
+export fn docs_led(tree: SyntaxTree, at: int) -> List<SyntaxSpan> {
+    tree
+        .led_by(
+            at,
+            parse_avra_token_id_doc_comment,
+            [parse_avra_token_id_newline, parse_avra_token_id_space],
+        )
+        .map((p) -> SyntaxSpan { from: tree.start_of(p), to: tree.lexed.ends[p] })
+}
+
+/// The item statement `s` is.
+fn item_of(s: AvraStmt) -> AvraItem {
+    let d = s.decl()
+    let found = s.tree.span_of(s.at)
+    let span = AvraSpan { from: found?.from ?? 0, to: found?.to ?? 0 }
+    let u = s.plain()?.use_() ?? d?.use_()
+    let plain = declared_instance(s)
+    let shared = s.plain()?.state_()
+    AvraItem {
+        face: AvraFace {
+            declared: declared_by(s),
+            exported: d?.exported() != null,
+            import: if u == null { null } else { import_of(u!) },
+            brings: if u == null { [] } else { brought(u!) },
+            annotated: !s.annotation().is_empty(),
+            marked: !member_marks(s).is_empty(),
+            bodied: d?.component_() != null &&
+                d!.component_()!.cmember().any((m) -> m.headed() != null || m.plain() != null),
+            instance: instance_of(s, d),
+            signature: state_signature(shared) ?? signature_of(d, plain),
+            writes: first_writes(d),
+            hosted: hosted_of(d),
+            expands: expansion_of(d?.type_()),
+            shape: shape_of(d?.type_()),
+            defaults: defaults_of(d),
+            params: params_of(own_tparams(d)),
+            members: members_of(d),
+            pieces: pieces_of(s),
+            marks: marks_of(s),
+            fills: fills_of(d),
+            bounded: bounds_in(own_tparams(d)),
+            implies: implied_of(d),
+            binds: impl_binds(d),
+            gathers: gathers_of(d),
+        },
+        span: span,
+        print: hash(s.tree.text.bytes().slice(span.from, span.to)),
+        led: span.from - (docs_led(s.tree, s.at).first()?.from ?? span.from),
+    }
+}
+
+/// What the statement `s` declares: its declaration's, a `use`, an instance bound to a name, a `state` binding, or nothing
+/// but itself.
+export fn declared_by(s: AvraStmt) -> AvraDeclared {
+    let d = s.decl()
+    if d != null { return declared_of(d!) }
+    let p = s.plain()
+    let bound = declared_instance(s)
+    when {
+        p?.use_() != null -> seen(.Use, null)
+        bound != null -> seen(.Instance, bound!.bound()?.written())
+        p?.state_() != null -> seen(.State, p!.state_()!.bound()?.written())
+        _ -> seen(.Statement, null)
+    }
+}
+
+/// The child instances of the settings `s` carries: each component instance its block holds.
+fn pieces_of(s: AvraStmt) -> List<AvraPieceDecl> {
+    let i = s.plain()?.instance() ?? s.decl()?.instance()
+    let members = i?.settings()?.member() ?? []
+    let tree = s.tree
+    [AvraPieceDecl { kind: kind, name: name } for m in members for c in [piece_child(tree, m.at)] if c != null for kind in [c!.name() ?? ""] if kind != "" for name in [c!.bound()?.written() ?? ""] if name != ""]
+}
+
+/// The child instance the settings member at `at` holds, if it holds one.
+export fn piece_child(tree: SyntaxTree, at: int) -> AvraInstance? {
+    let stmt = AvraMember { tree: tree, at: at }.stmt()
+    if stmt == null { return null }
+    stmt!.plain()?.instance() ?? stmt!.decl()?.instance()
+}
+
+/// What the declaration `d` declares: the one of its forms that stands, named by what it names — an impl by what it is
+/// for, the last name it reads (`impl T for U` and `impl U` alike).
+fn declared_of(d: AvraDecl) -> AvraDeclared {
+    when {
+        d.fn_() != null -> seen(.Fn, d.fn_()!.word()?.written())
+        d.type_() != null -> seen(.Type, d.type_()!.ident()?.written())
+        d.enum_() != null -> seen(.Enum, d.enum_()!.ident()?.written())
+        d.trait_() != null -> seen(.Trait, d.trait_()!.name())
+        d.impl_() != null -> seen(
+            .Impl,
+            (d.impl_()!.target() ?? d.impl_()!.head())?.ident()?.written(),
+        )
+        d.const_() != null || d.asset_() != null -> seen(
+            .Const,
+            (d.const_()?.ident() ?? d.asset_()?.ident())?.written(),
+        )
+        d.component_() != null -> seen(.Component, d.component_()!.word()?.written())
+        d.collected_enum() != null -> seen(.Enum, d.collected_enum()!.ident()?.written())
+        d.collect_() != null -> seen(.Collect, d.collect_()!.ident()?.written())
+        d.instance() != null -> seen(.Instance, d.instance()!.bound()?.written())
+        d.ctx_() != null -> seen(.Context, d.ctx_()!.bound()?.written())
+        d.grammar_d() != null -> seen(
+            if d.grammar_d()!.str() == null { .Grammar } else { .Type },
+            d.grammar_d()!.ident()?.written(),
+        )
+        d.use_() != null -> seen(.Use, null)
+        _ -> seen(.Statement, null)
+    }
+}
+
+fn seen(kind: AvraItemKind, name: string?) -> AvraDeclared { AvraDeclared { kind: kind, name: name } }
+
+/// The type a top-level `state` declaration writes, where it writes one.
+fn state_signature(st: AvraState_?) -> AvraScheme? {
+    let s? = st else { return null }
+    let written? = s.ty() else { return null }
+    written_scheme(ty_term(written, []), []) with { held: true }
+}
+
+/// What the `use` `u` imports: a path beginning `@` names a package, its first word with it, and the rest a module of it.
+fn import_of(u: AvraUse_) -> AvraImport {
+    let words = u.word().map(it.written())
+    let names = u.use_item().map((i: AvraUse_item) -> i.word()?.written() ?? "")
+    mut renamed: Map<string, string> = {}
+    for i in u.use_item() {
+        let local? = i.name() else { continue }
+        renamed.set(local, i.word()?.written() ?? "")
+    }
+    let at? = u.at_name() else { return AvraImport { path: words, names: names, renamed: renamed } }
+    package_path(at, words) with { names: names, renamed: renamed }
+}
+
+/// The package and module a path beginning with the `@` name `at` names, `words` the words after it: its first word
+/// with `at`, and the rest a module of it — `at` alone where no word follows, which names no package.
+export fn package_path(at: string, words: List<string>) -> AvraImport {
+    let first? = words.first() else { return AvraImport { package: at, path: [], names: [] } }
+    AvraImport { package: "${at}.${first}", path: words.drop(1), names: [] }
+}
+
+/// The names the `use` `u` binds in its file.
+fn brought(u: AvraUse_) -> List<string> {
+    let items = u.use_item()
+    if items.is_empty() { return [u.word().last()?.written() ?? u.at_name() ?? ""] }
+    items.map((i: AvraUse_item) -> i.name() ?? i.word()?.written() ?? "")
+}
+
+/// The type the name `d` declares is read as: a fn's, over its parameters' written types and its answer's (`void` where
+/// it names none), its own type parameters variables; a const's, a context's or a collect's written type; a named
+/// instance's component, over the types it is written with; a named type's, itself;
+/// none for any other declaration.
+fn signature_of(d: AvraDecl?, plain: AvraInstance? = null) -> AvraScheme? {
+    let i = d?.instance() ?? plain
+    if i?.bound() != null { return written_scheme(instance_term(i!), []) with { wrote: i!.targs()?.targ()?.length ?? 0, held: true } }
+    let e = d?.enum_()
+    if e != null {
+        let params = params_of(e!.tparams())
+        return written_scheme(owner_term(e!.ident()?.written(), e!.tparams()), params)
+    }
+    let t = d?.type_()
+    if t != null && shape_of(t) != null {
+        let params = params_of(t!.tparams())
+        return written_scheme(owner_term(t!.ident()?.written(), t!.tparams()), params)
+    }
+    let g = d?.collected_enum()
+    if g != null { return written_scheme(owner_term(g!.ident()?.written(), null), []) }
+    let f? = d?.fn_() else { return held_signature(d) }
+    let params = params_of(f.tparams())
+    written_scheme(fn_term(f, [], params), params) with { seats: seat_names(f), given: params_given(f.tparams()), solo: isolated_seats(f), bounds: params_bounds(f.tparams()), foreign: f.external() != null && f.block() == null }
+}
+
+/// The type the instance `i` is a value of: its component, over the types it is written with.
+fn instance_term(i: AvraInstance) -> SyntaxTermWritten {
+    SyntaxTermWritten
+        .Made(
+            head_named(i.name() ?? ""),
+            (i.targs()?.targ() ?? []).map((t: AvraTarg) -> avra_spelled(t.tree, t.at, [])),
+        )
+}
+
+/// The name each seat of the fn `f` is written by, by place.
+export fn seat_names(f: AvraFn_) -> List<string> { f.param().map(it.bound()?.written() ?? "") }
+
+/// The names of the seats of `f` marked `isolated`.
+export fn isolated_seats(f: AvraFn_) -> List<string> { [n! for p in f.param() if p.solo() != null for n in [p.bound()?.written()] if n != null] }
+
+/// The name a method's receiver seat is read by.
+export const RECEIVER: string = "self"
+
+/// Whether the fn `d` declares writes through its first seat.
+fn first_writes(d: AvraDecl?) -> bool {
+    let f? = d?.fn_() else { return false }
+    f.param().first()?.writes() != null
+}
+
+/// The fn `f` as a term: `receiver` its first seats, then its parameters' written types and its answer's, each of the
+/// type parameters `params` a variable.
+export fn fn_term(f: AvraFn_, receiver: List<SyntaxTermWritten>, params: List<string>) -> SyntaxTermWritten {
+    let vars = params
+    let seats = f
+        .param()
+        .map(
+            (p) -> {
+                let written = when {
+                    p.rest() != null -> rest_term(readable_or(p.ty(), vars))
+                    p.expr() != null -> SyntaxTermWritten
+                        .Made(DEFAULTED, [readable_or(p.ty(), vars)])
+                    _ -> readable_or(p.ty(), vars)
+                }
+                if p.shared() != null {
+                    SyntaxTermWritten.Made(STATE_HEAD, [written])
+                } else {
+                    marked_seat(p.writes() != null, written)
+                }
+            },
+        )
+    let answer? = f.ty() else {
+        return SyntaxTermWritten
+            .Made(FN, receiver.concat(seats).concat([SyntaxTermWritten.Made(head_named(VOID), [])]))
+    }
+    SyntaxTermWritten.Made(FN, receiver.concat(seats).concat([ty_term(answer, vars)]))
+}
+
+/// A member a declaration gives a type: its name, as a fn whose first seat is the receiver, and whether it is read as
+/// that fn's answer — a field.
+@Encoded
+export type AvraTypeMember = {
+    name: string,
+    scheme: AvraScheme,
+    property: bool = false,
+    on_type: bool = false,
+    /// Whether it writes through its receiver: its first seat is `mut`, or it is a `mut fn`.
+    writes: bool = false,
+    marks: Map<string, List<AvraMarkArg>> = {},
+    /// Whether it is a field written with a default, which a record literal may leave off.
+    defaulted: bool = false,
+    /// Whether it is a component's head seat: a field an instance fills by position, written after the component's word.
+    seated: bool = false,
+    /// Whether it is a field written `state`: one box its value stands in, which every copy of what holds it shares.
+    stated: bool = false,
+    /// Whether it is a stateful component's prop: a place where its type, read through aliases, compares by value.
+    prop: bool = false,
+    /// Whether a trait writes a body for it: a default an impl of the trait need not write.
+    bodied: bool = false,
+    /// The trait whose default it is, where the type's impl writes none of its own.
+    default_of: SyntaxHead? = null,
+    /// The trait whose seats it wears, where an impl fills one: a seat's default runs as that trait writes it.
+    seats_of: SyntaxHead? = null,
+    /// Of those seats, each by its place past the receiver, the ones whose default the impl writes and that trait does not.
+    defaults: List<int> = [],
+    /// Whether an `impl` or a trait declares it, so its receiver names the instance it is for.
+    impl_fn: bool = false,
+    /// Whether the type's own `impl`, which fills no trait, declares it: a value's call reaches it before a trait's default.
+    own: bool = false,
+    /// The package of the `impl` that declares it, wherever its type is declared: none where no `impl` in a package does.
+    package: string? = null,
+    /// The arguments the `impl` fills its trait with: what tells two impls of one generic trait from each other.
+    filled: List<SyntaxType> = [],
+    /// The record a collected enum's variant gathers, by its head: none for any other member.
+    gathered: SyntaxHead? = null,
+}
+
+impl AvraFace {
+    /// It where `types` says which of the names its head writes are types, each of those read as the type.
+    fn seeing(types: fn(string) -> bool) -> AvraFace {
+        let named = self.binds.filter(types)
+        if named.is_empty() { return self }
+        let fills = self.fills
+        self with {
+            binds: self.binds.filter((n) -> !named.contains(n)),
+            members: self.members.map((m) -> m with { scheme: m.scheme.seeing(named) }),
+            fills: if fills == null { null } else { fills!.seeing(named) },
+        }
+    }
+}
+
+impl AvraFill {
+    /// It with each of its parameters `named` read as the type of that name.
+    fn seeing(named: List<string>) -> AvraFill {
+        let read = params_seeing(self.params, named)
+        self with {
+            receiver: self.receiver.mapped_params(read),
+            args: self.args.map(it.mapped_params(read)),
+            params: self.params.filter((p) -> !named.contains(p)),
+        }
+    }
+}
+
+impl AvraScheme {
+    /// It with each of its parameters `named` read as the type of that name.
+    fn seeing(named: List<string>) -> AvraScheme {
+        let words = self.names.map(param_word)
+        self with { ty: self.ty.mapped_params(params_seeing(words, named)), names: [n for i, n in self.names if !named.contains(words[i])] }
+    }
+}
+
+/// How a type over the parameters `params` reads each where those `named` are types: that type, or the parameter at its
+/// place among the rest.
+fn params_seeing(params: List<string>, named: List<string>) -> fn(int) -> SyntaxType? {
+    let kept = params.filter((p) -> !named.contains(p))
+    (at) -> {
+        let p? = params.get(at) else { return null }
+        if named.contains(p) { made_type(head_named(p)) } else { param_type(kept.index_of(p)) }
+    }
+}
+
+impl AvraTypeMember {
+    /// Whether the impl declaring it is for the type `t`: every member no impl declares, one whose receiver is `Self`, and one
+    /// whose receiver `t` is an instance of.
+    fn serves(t: SyntaxType) -> bool { self.received_as()?.stands_for(t) ?? true }
+
+    /// The type the impl declaring it is for, a parameter of the impl's own standing for any: none where that is every
+    /// instance of its type — no impl declares it, or one naming its type with no arguments.
+    fn received_as() -> SyntaxType? {
+        if !self.impl_fn || self.received_by_self() { return null }
+        let seat? = self.scheme.ty.args().first() else { return null }
+        let receiver = avra_unmarked(seat)
+        if receiver.args().is_empty() { null } else { receiver }
+    }
+
+    /// Whether it is a method: called on a value, neither a field nor a `static fn`.
+    fn method() -> bool { !self.property && !self.on_type }
+
+    /// Its type as a layout reads it: a `state` field's answer is what its box holds.
+    fn held_type() -> SyntaxType { if self.stated { held_in_state(self.scheme.ty) } else { self.scheme.ty } }
+
+    /// The instance of its type the impl declaring it is for, as `instance_on` reads its receiver: none for a member no
+    /// impl declares.
+    fn instance() -> List<SyntaxType> { if self.impl_fn { instance_on(self.scheme.ty.args().first()) } else { [] } }
+
+    /// Whether an impl naming its type with no arguments declares it: its receiver is `Self`.
+    fn received_by_self() -> bool { self.impl_fn && self.scheme.ty.args().first()?.head() == SELF_TYPE }
+}
+
+/// The members the declaration `d` gives the type it names: a record's or a format's fields, an enum's variants, a
+/// trait's or an impl's fns — a `static` fn called on the type's name, so the type alone is its receiver.
+fn members_of(d: AvraDecl?) -> List<AvraTypeMember> {
+    if d?.type_() != null { return fields_of(d!.type_()!) }
+    if d?.enum_() != null { return variants_of(d!.enum_()!) }
+    if d?.grammar_d()?.str() != null { return format_members(d!.grammar_d()!) }
+    let tr = d?.trait_()
+    if tr != null { return fns_of(tr!.block(), SyntaxTermWritten.Made(SELF_TYPE, []), params_of(tr!.tparams())) }
+    if d?.component_() != null { return component_members(d!.component_()!) }
+    let i? = d?.impl_() else { return [] }
+    let params = impl_params(i)
+    fns_of(i.block(), received_by(i, params), params)
+}
+
+/// The fns the body `b` declares, each a member whose receiver is `receiver`, over the type parameters `params`.
+fn fns_of(b: AvraBlock?, receiver: SyntaxTermWritten, params: List<string>) -> List<AvraTypeMember> {
+    [member_of(w!.written(), fn_term(f!, [receiver], own), own, [RECEIVER].concat(seat_names(f!)), params_given(f!.tparams()), isolated_seats(f!), params_bounds(f!.tparams())) with { on_type: f!.statically() != null, writes: f!.writes() != null, property: marks.has(PROPERTY), marks: marks, bodied: f!.block() != null, impl_fn: true } for s in b?.stmt() ?? [] for f in [s.decl()?.fn_()] if f != null for w in [f!.word()] if w != null for own in [params.concat(params_of(f!.tparams()))] for marks in [marks_of(s)]]
+}
+
+/// The type parameters the impl `i` binds, its target's: each name its arguments write that is no language type —
+/// `impl Cell<List<T>>` binds `T`, `impl List<int>` none, `impl Draws<El> for Differ` none: a trait's are types.
+export fn impl_params(i: AvraImpl_) -> List<string> {
+    let written = (i.target() ?? i.head())?.params()?.targ() ?? []
+    [w! for t in written for h in avra_spelled(t.tree, t.at).lone() for w in [h.plain()] if w != null && !LANGUAGE_TYPES.has(w!)]
+        .distinct()
+}
+
+/// The names the declaration `d`, an `impl`, may bind: none for any other.
+fn impl_binds(d: AvraDecl?) -> List<string> {
+    let i? = d?.impl_() else { return [] }
+    impl_params(i)
+}
+
+/// The type parameters the impl `i` binds where `types` says which names are types: a name its head writes that is one is
+/// that type, as `AvraSurface.seeing` reads it.
+export fn impl_bound(i: AvraImpl_, types: fn(string) -> bool) -> List<string> { impl_params(i).filter((p) -> !types(p)) }
+
+/// The instance the `impl` at `at` of the tree `t` is for, as `instance_on` reads it, each name it writes placed by
+/// `placed` and a type where `types` says so: the one its members' faces say.
+export fn impl_instance_at(
+    t: SyntaxTree,
+    at: int,
+    placed: fn(string) -> SyntaxHead?,
+    types: fn(string) -> bool,
+) -> List<SyntaxType> {
+    let i = AvraImpl_ { tree: t, at: at }
+    let params = impl_bound(i, types)
+    instance_on(written_scheme(received_by(i, params).respelled(placed), params).ty)
+}
+
+/// Each argument the `impl` at `at` of the tree `t` fills its trait with, spelled, each name it writes placed by `placed`
+/// and a type where `types` says so: none for an impl of no trait.
+export fn impl_filled_at(
+    t: SyntaxTree,
+    at: int,
+    placed: fn(string) -> SyntaxHead?,
+    types: fn(string) -> bool,
+) -> List<SyntaxType> {
+    let i = AvraImpl_ { tree: t, at: at }
+    if i.target() == null { return [] }
+    let params = impl_bound(i, types)
+    [written_scheme(avra_spelled(it.tree, it.at, params).respelled(placed), params).ty for it in i.head()?.params()?.targ() ?? []]
+}
+
+/// The type the declaration `d` names with no arguments where it is an `impl`: it binds that type's own parameters.
+fn implied_of(d: AvraDecl?) -> string? {
+    let i? = d?.impl_() else { return null }
+    let n? = i.target() ?? i.head() else { return null }
+    if !(n.params()?.targ() ?? []).is_empty() { return null }
+    n.ident()?.written()
+}
+
+/// The receiver the impl `i`'s fns are members of: its type over its parameters, or `Self` where it names none.
+fn received_by(i: AvraImpl_, vars: List<string>) -> SyntaxTermWritten {
+    let named = i.target() ?? i.head()
+    let n? = named else { return SyntaxTermWritten.Made(SELF_TYPE, []) }
+    if (n.params()?.targ() ?? []).is_empty() { SyntaxTermWritten.Made(SELF_TYPE, []) } else { avra_spelled(n.tree, n.at, vars) }
+}
+
+/// The trait the declaration `d` fills, where it is an impl of one: its name, and what its `Self` is read as.
+fn fills_of(d: AvraDecl?) -> AvraFill? {
+    let i? = d?.impl_() else { return null }
+    let t? = i.target() else { return null }
+    let trait_name? = i.head()?.ident() else { return null }
+    let params = impl_params(i)
+    AvraFill {
+        trait_name: trait_name.written(),
+        receiver: written_scheme(avra_spelled(t.tree, t.at, params), params).ty,
+        args: (i.head()?.params()?.targ() ?? [])
+            .map(written_scheme(avra_spelled(it.tree, it.at, params), params).ty),
+        params: params,
+    }
+}
+
+/// The fields of the type declaration `t`, where it is a record: each a property of the type over its parameters.
+fn fields_of(t: AvraType_) -> List<AvraTypeMember> {
+    let record? = t.record_type() else { return [] }
+    let params = params_of(t.tparams())
+    let receiver = owner_term(t.ident()?.written(), t.tparams())
+    [m! for f in record.field() for m in [
+        field_of(
+            receiver,
+            params,
+            f.word()?.written(),
+            f.name(),
+            f.ty(),
+            f.expr() != null,
+            f.shared() != null,
+            (f.targs()?.targ() ?? []).map((a) -> avra_spelled(a.tree, a.at, params)),
+        ),
+    ] if m != null]
+}
+
+/// A field `receiver` declares: `name` of the type `ty`, else, where `spread` names a record, that record's fields in
+/// its place — a member named for the record, wearing `..<S>` over the arguments `args` it fills `S`'s parameters with;
+/// none for a hole.
+export fn field_of(
+    receiver: SyntaxTermWritten,
+    params: List<string>,
+    name: string?,
+    spread: string?,
+    ty: AvraTy?,
+    defaulted: bool,
+    stated: bool,
+    args: List<SyntaxTermWritten> = [],
+) -> AvraTypeMember? {
+    let n? = name else {
+        let s? = spread else { return null }
+        let spreading = SyntaxTermWritten
+            .Made(SPREAD_FIELDS, [SyntaxTermWritten.Made(head_named(s), args)])
+        return member_of("..${s}", SyntaxTermWritten.Made(FN, [receiver, spreading]), params) with { property: true }
+    }
+    member_of(n, SyntaxTermWritten.Made(FN, [receiver, readable_or(ty, params)]), params) with { property: true, defaulted: defaulted, stated: stated }
+}
+
+/// What the type declaration `t` stands for, where it is an `alias`: its shape; none for a `type`.
+export fn expansion_of(t: AvraType_?) -> AvraScheme? {
+    let declared? = t else { return null }
+    if declared.aliased() == null { null } else { written_shape(declared) }
+}
+
+/// What the type declaration `t` is the shape of where it is read, where it is a named `type` over a written type: its
+/// shape, its own parameters variables; none for an alias, which is its shape everywhere, and for a record.
+fn shape_of(t: AvraType_?) -> AvraScheme? {
+    let declared? = t else { return null }
+    if declared.aliased() == null { written_shape(declared) } else { null }
+}
+
+/// The shape the type declaration `declared` writes, its own parameters variables; none for a record.
+fn written_shape(declared: AvraType_) -> AvraScheme? {
+    let written? = declared.ty() else { return null }
+    let params = params_of(declared.tparams())
+    written_scheme(ty_term(written, params), params)
+}
+
+/// Each type parameter's default, by place, of the type `d` declares: none for a parameter written without one.
+fn defaults_of(d: AvraDecl?) -> List<SyntaxType?> {
+    let declared = d?.type_()?.tparams() ?? d?.enum_()?.tparams() ?? d?.component_()?.tparams()
+    let names = params_of(declared)
+    (declared?.tparam() ?? [])
+        .map(
+            (p: AvraTparam) -> if p.given() == null { null } else { written_scheme(ty_term(p.given()!, names), names).ty },
+        )
+}
+
+/// Each of the type parameters `ps` declares that is written with a bound, the bound's trait by name and the arguments
+/// it fills the trait with.
+export fn bounds_in(ps: AvraTparams?) -> List<AvraBounded> {
+    [AvraBounded {
+        param: t.bound() ?? "",
+        trait_name: n!,
+        args: (b!.targs()?.targ() ?? []).map(written_scheme(avra_spelled(it.tree, it.at), []).ty),
+    } for t in ps?.tparam() ?? [] for b in [(t.ty()?.ty_atom() ?? []).first()] if b != null for n in [b!.name()] if n != null]
+}
+
+/// The trait each of the type parameters `ps` is bound by, as a scheme keeps it.
+export fn params_bounds(ps: AvraTparams?) -> Map<string, SyntaxType> {
+    mut out: Map<string, SyntaxType> = {}
+    for b in bounds_in(ps) { out.set("'${b.param}", made_type(head_named(b.trait_name), b.args)) }
+    out
+}
+
+/// The fns the declaration `d` holds: itself where it is one, and each its impl, trait or component declares.
+export fn fns_held(d: AvraDecl?) -> List<AvraFn_> {
+    let blocks = (d?.impl_()?.block() ?? d?.trait_()?.block())?.stmt() ?? []
+    [d?.fn_()]
+        .concat(blocks.map(it.decl()?.fn_()))
+        .concat((d?.component_()?.cmember() ?? []).map(it.decl()?.fn_()))
+        .filter(it != null)
+        .map(it!)
+}
+
+/// The type parameters the declaration `d` declares of its own: a type's, an enum's, a component's or a trait's.
+export fn own_tparams(d: AvraDecl?) -> AvraTparams? {
+    d?.type_()?.tparams() ?? d?.enum_()?.tparams() ?? d?.component_()?.tparams() ?? d?.trait_()?.tparams()
+}
+
+/// The names of the type parameters `ps` declares.
+export fn params_of(ps: AvraTparams?) -> List<string> { (ps?.tparam() ?? []).map((p: AvraTparam) -> p.bound() ?? "") }
+
+/// The variants of the enum `e`, as members of it: a property, or a method taking each payload and answering the enum.
+fn variants_of(e: AvraEnum_) -> List<AvraTypeMember> {
+    let params = params_of(e.tparams())
+    let owner = owner_term(e.ident()?.written(), e.tparams())
+    [member_of(
+        w!.written(),
+        SyntaxTermWritten
+            .Made(
+                FN,
+                [owner]
+                    .concat(v.payload().map((p: AvraPayload) -> readable_or(p.ty(), params)))
+                    .concat([owner]),
+            ),
+        params,
+        [RECEIVER].concat(v.payload().map((p: AvraPayload) -> p.word()?.written() ?? "")),
+    ) with { property: v.payload().is_empty() } for v in e.variant() for w in [v.word()] if w != null]
+}
+
+/// What a defaulted seat of a fn type wears: `fn(a: int = 1)` is `fn<=<int>, void>`, a constructor no program can name, which a call may leave off.
+export const DEFAULTED: SyntaxHead = SyntaxHead.Named("=", [])
+
+/// What the prelude's members of every enum whose variants carry nothing are declared on: a stand-in for the enum.
+export const LISTED: SyntaxHead = SyntaxHead.Named("Listed", [])
+
+/// What a seat of a fn type that writes through what it is handed wears: `fn(mut List<int>)` is `fn<mut<List<int>>, void>`.
+/// A value fills it as it fills what it marks, so a fn that writes nothing fills a seat that may, never the reverse.
+export const MUT_HEAD: SyntaxHead = SyntaxHead.Named(MUT, [])
+
+/// What a `state` field's type wears where a layout reads it: the box its value stands in, a constructor no program can name.
+export const STATE_HEAD: SyntaxHead = SyntaxHead.Named("=state", [])
+
+/// What an argument passed by name wears in the fn a call wants: `f(step: 5)` wants `fn<:<step, int>, …>`, a constructor
+/// no program can name, placed at the seat of that name.
+export const SEAT: SyntaxHead = SyntaxHead.Named(":", [])
+
+/// A record or an enum as its layout reads it: how many type parameters it takes, and each field's member text
+/// (`fn<Owner, T>`) or each variant's (`fn<Owner, payloads..., Owner>`, or `fn<Owner, Owner>` for one carrying none).
+@Encoded
+export enum AvraLaid {
+    Record(params: int, fields: List<SyntaxType>, names: List<string>, defaulted: List<bool>)
+    Enum(params: int, variants: List<SyntaxType>, names: List<string>)
+}
+
+impl AvraFace {
+    /// What this item declares as its layout reads it, each text spelled by `spell`: a record's or a component's fields, an enum's
+    /// variants; none for any other item.
+    fn laid(spell: fn(SyntaxType) -> SyntaxType) -> AvraLaid? {
+        match self.declared.kind {
+            .Type or .Component -> if self.shape == null && self.expands == null {
+                AvraLaid
+                    .Record(
+                        self.defaults.length,
+                        [spell(m.held_type()) for m in self.members if m.property],
+                        [m.name for m in self.members if m.property],
+                        [m.defaulted for m in self.members if m.property],
+                    )
+            } else {
+                null
+            },
+            .Enum -> AvraLaid
+                .Enum(
+                    self.defaults.length,
+                    self.members.map((m) -> spell(m.scheme.ty)),
+                    self.members.map(it.name),
+                ),
+            .Fn or .Trait or .Impl or .Const or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> null,
+        }
+    }
+}
+
+/// The receiver a bare impl's methods are written over: the type it names, over that type's own parameters, read where
+/// the type is known.
+export const SELF: string = "Self"
+
+/// The receiver's type a bare impl's methods are written over, before it is read as the type it names.
+export const SELF_TYPE: SyntaxHead = SyntaxHead.Named(SELF, [])
+
+/// The primary an expression node `n` stands on alone: no step and nothing beside its one child — none for any other
+/// node.
+export fn lone_primary(tree: SyntaxTree, n: int) -> AvraPrimary? {
+    let p = AvraPostfix { tree: tree, at: n }
+    let first = p.primary()
+    if first != null { return if p.step().is_empty() { first } else { null } }
+    let kid? = tree.lone_node(n) else { return null }
+    lone_primary(tree, kid)
+}
+
+/// The text `t` without the quotes around it, where it is a text literal.
+export fn unquote_text(t: string) -> string {
+    if t.starts_with("\"") { decoded(t.substring(1, t.length - 1)) } else { t }
+}
+
+/// The text `body` spells, each `\\` escape read as what it spells, any other kept as written.
+export fn decoded(body: string) -> string {
+    mut out = builder()
+    mut run = 0
+    mut j = 0
+    while j + 1 < body.length {
+        if body.char_code(j) == 92 {
+            out.push(body.substring(run, j))
+            out.push(ESCAPES.get(body.substring(j + 1, j + 2)) ?? body.substring(j, j + 2))
+            j = j + 2
+            run = j
+        } else {
+            j = j + 1
+        }
+    }
+    out.push(body.substring(run, body.length))
+    out.built()
+}
+
+/// What a backslash spells before each character.
+@source
+const ESCAPES: Map<string, string> = {
+    "\"": "\"",
+    "\\": "\\",
+    "\$": "\$",
+    "n": "\n",
+    "t": "\t",
+    "r": "\r",
+}
+
+/// The mark a prelude member carries where it is a property: read off its receiver as its answer, with no call.
+const PROPERTY: string = "property"
+
+/// A thing the program names, one identity: the head of what declares it, the member of that head it is — a method,
+/// a verb — what its generic parameters read as, by place, and the package that declares its head — none where no home
+/// places it, so the asking package or the prelude answers it.
+@Encoded
+@derive(Show)
+export type AvraSymbol = {
+    head: SyntaxHead?,
+    member: string? = null,
+    args: List<SyntaxType> = [],
+    package: string? = null,
+    /// The closures it is, each inside the one before, by what the node that makes it is called in its fn.
+    lambdas: List<string> = [],
+    /// Whether it is the code that reads the fn it names as a value.
+    value: bool = false,
+    /// The type of the seat it makes a value of its own type fill: the code that makes one of that type of what the value
+    /// holds — of a fn, one that calls it, each seat and the answer as the other takes them.
+    into: SyntaxType? = null,
+    /// Whether it is the body a `once fn` runs the first time it is called.
+    ran: bool = false,
+    /// The seat, by place, whose default it is: the code a call leaving that seat off runs for its value.
+    defaulted: int? = null,
+    /// The field, by name, whose default it is: the code a literal leaving that field off runs for its value.
+    field: string? = null,
+    /// The trait a `dyn` box of it is called through: the code that reads the value back out of the box, then calls it.
+    dispatched: SyntaxHead? = null,
+    /// The instance of its head the impl declaring it is for, by the head's arguments: none for an impl over every instance,
+    /// so `impl Held<string>` and `impl Held<bool>` each name their own `shown`.
+    on: List<SyntaxType> = [],
+    /// The arguments the `impl` fills its trait with: none for an impl of no trait or a trait over none.
+    filled: List<SyntaxType> = [],
+}
+
+impl AvraSymbol {
+    /// The symbol of the definition that declares it: a seat's default's is the fn whose seat it is.
+    fn declaring() -> AvraSymbol { self with { defaulted: null, field: null } }
+
+    /// It as one derived id, every part of it hashed: what a mark's `key` holds, and what `marks(a, f)` holds it to.
+    fn identity() -> EngineHash { hash(self.saved()) }
+
+    /// It spelled for a link: the head, `::member`, `~in<package>` where an `impl` outside the head's own package (the prelude, for a language type) declares it, `#path`, `<args>`, `~lambda_<rule>_<n>` per closure, `~value`, `~as<seat>`, `~ran`, `~default<seat>`, `~default_<field>`, `~dyn<trait>`, `~on<instance>` — each part
+    /// behind a mark no head and no name carries, so no two symbols spell alike.
+    fn spelled() -> string {
+        let member = if self.member == null { "" } else { "::${self.member!}${declared_apart(self.head, self.package)}" }
+        let args = if self.args.is_empty() { "" } else { "<${self.args.map(it.spelled((h) -> h.placed())).join(", ")}>" }
+        let lambdas = self.lambdas.map("~lambda_${it}").join("")
+        let value = if self.value { "~value" } else { "" }
+        let into = if self.into == null { "" } else { "~as<${self.into!.spelled((h) -> h.placed())}>" }
+        let ran = if self.ran { "~ran" } else { "" }
+        let defaulted = if self.defaulted != null { "~default${self.defaulted!}" } else if self.field != null { "~default_${self.field!}" } else { "" }
+        let dispatched = if self.dispatched == null { "" } else { "~dyn<${self.dispatched!.placed()}>" }
+        let on = if self.on.is_empty() { "" } else { "~on<${self.on.map(it.spelled((h) -> h.placed())).join(", ")}>" }
+        let filled = if self.filled.is_empty() { "" } else { "~filled<${self.filled.map(it.spelled((h) -> h.placed())).join(", ")}>" }
+        "${self.head?.placed() ?? ""}${member}${args}${lambdas}${value}${into}${ran}${defaulted}${dispatched}${on}${filled}"
+    }
+}
+
+/// The package that says what a program asks the compiler.
+export const META: string = "@std.meta"
+
+/// The mark on the slot an instance's bare statements fill: the language's own, which no fn declares.
+export const DEFAULT: string = "default"
+
+/// The package that says what a test is.
+export const TEST: string = "@std.test"
+
+/// The head that names `name` declared in the dotted `module` of `package`: `name@package/a/b`, one thing wherever it
+/// is read.
+export fn avra_head(name: string, package: string, module: string) -> SyntaxHead { SyntaxHead.Named(name, [package, module.split(".").join("/")]) }
+
+/// Where the type whose head is `head` is declared: none for a type no package declares — the language's own.
+export fn avra_home_of(head: SyntaxHead) -> AvraHome? {
+    match head {
+        .Named(_, [package, dir]) -> AvraHome { package: package, dir: dir },
+        .Named(_, [package, dir, path]) -> AvraHome { package: package, dir: dir, file: AvraSourceFile.Written(path) },
+        _ -> null,
+    }
+}
+
+/// The component the statement `s`, declaring `d`, is an instance of, by the name it is written with; none for any other
+/// statement.
+fn instance_of(s: AvraStmt, d: AvraDecl?) -> string? {
+    let own = s.plain()?.instance()
+    if own != null { return own!.name() }
+    let declared? = d?.instance() else { return null }
+    declared.name()
+}
+
+/// The instance of its type an impl whose receiver is `receiver` is for, by the type's arguments, a parameter of the impl's
+/// own among them where it is for some: none where it is for every instance — each argument a parameter of its own — or
+/// the type takes none.
+export fn instance_on(receiver: SyntaxType?) -> List<SyntaxType> {
+    let seat? = receiver else { return [] }
+    let r = avra_unmarked(seat)
+    if r.args().all((a) -> a.head() == null) && r.params().length == r.args().length { [] } else { r.args() }
+}
+
+/// What a law says, led by its weight and its kind. A refusal with no kind is its words alone; what refuses nothing
+/// always says so.
+fn kinded(v: AvraVoice) -> string {
+    let kind? = v.kind else {
+        return if v.weight == AvraWeight.Refusal { v.said } else { "${v.weight.word()}: ${v.said}" }
+    }
+    "${v.weight.word()}[${kind.word}]: ${v.said}"
+}

@@ -1,0 +1,407 @@
+//! WHAT A SEAT TEACHES A CALL: a type parameter that stands inside a call's answer (`Cell<T>`, `List<T>`) takes the part
+//! the seat the answer fills writes there, before the call's arguments are fitted: a value then fills it as it fills any
+//! seat, where the answer, once made, could no longer be widened.
+//!
+//! A SEAT TEACHES ONLY WHAT IT WRITES, and only a parameter a value alone would say: each argument that names it is a value
+//! of it, or a literal fn that answers it. An argument holding the parameter inside a type of its own says it, as a type
+//! argument written does; a part of the seat not yet known, or only learned from another value, teaches nothing.
+//!
+//! THE SEAT IS FOUND BY THE RULES' OWN CONSTRAINTS, never by a rule's name: each node over the call says what it does with
+//! the value — hands it on, or fills a seat — and a seat that is a part of a holder has the holder said first.
+//!
+//! COST: nothing for a call whose answer holds no parameter still open; else one walk up from the call to what it fills, and
+//! what each node on the way holds beside the value said once, before its turn.
+use notation.{SPREAD, SyntaxMark}
+use types.{FN, NULLABLE, UNION}
+use typing.{SyntaxSide}
+
+/// What a node that holds a value does with it: hands it on as what the node `on` is, or fills a seat with it.
+enum SyntaxValueUse {
+    Handed(on: int)
+    Seated(seat: int)
+}
+
+impl SyntaxSolving {
+    /// The fn `f` as the call at `e` calls it by `call`, each parameter its answer's seat says taught first.
+    mut fn taught(e: int, f: int, call: int) -> int {
+        let open = self.left_to_seat(f, self.terms.arguments(call))
+        if open.is_empty() { return f }
+        self.told_by_seat(e, self.terms.arguments(f).last()!, open)
+        f
+    }
+
+    /// Each of the parts `open` of the type `t`, what the node `e` is, made what the seat `e` fills writes there.
+    mut fn told_by_seat(e: int, t: int, open: List<int>) {
+        if open.is_empty() { return }
+        let seat? = self.seat_over(e) else { return }
+        for v in open {
+            let part? = self.part_where(t, self.met_by(seat, t), v) else { continue }
+            if self.writes_whole(part) { let _ = self.terms.unified(v, part) }
+        }
+    }
+
+    /// What the node `e` is, said before its turn where it is still open: what its rule writes there, or the value it hands
+    /// on as its own.
+    mut fn said_early(e: int) {
+        if self.terms.head(self.slots[e]) != null { return }
+        self.said_by_holder(e)
+        for c in self.holding[e] {
+            if c.mark != SyntaxMark.Is ||
+                !(c.left is .Itself) ||
+                !(c.right is .Part || c.right is .Written || c.right is .Preceding) { continue }
+            for n in self.placed(e, c.right) { self.said_early(n) }
+            for r in self.sided(e, c.right) { let _ = self.terms.unified(self.slots[e], r) }
+        }
+        if self.holding[e].any((c) -> self.says_itself(e, c)) { return }
+        for n in self.operands(e) { self.said_early(n) }
+        self.passed_through(e)
+    }
+
+    /// The node `e` made what the node holding it is, where its rule says it is that and the holder writes its type.
+    mut fn said_by_holder(e: int) {
+        for c in self.holding[e] {
+            if c.mark != SyntaxMark.Is || !(c.left is .Itself) { continue }
+            if c.right is .Outer(of) {
+                let h = self.enclosing_of(e, of)
+                if h >= 0 && self.holding[h].any((o) -> o.right is .Written) {
+                    self.said_early(h)
+                    let _ = self.terms.unified(self.slots[e], self.slots[h])
+                }
+            }
+        }
+    }
+
+    /// The value whose member the side `s` reads at `e`, where that value is `e` or holds it, said before its turn, each part
+    /// of it still open taught by its own seat.
+    mut fn holder_said(e: int, s: SyntaxSide) {
+        match s {
+            .Member(receiver, _name, _called) -> self.holder_said(e, receiver),
+            .Applied(_function, arg) -> self.holder_said(e, arg),
+            .Outer(of) -> {
+                let h = self.enclosing_of(e, of)
+                if h >= 0 { self.holder_said(h, SyntaxSide.Itself) }
+            },
+            .Itself -> {
+                self.said_early(e)
+                self.told_by_seat(e, self.slots[e], self.open_inside(self.slots[e]).distinct())
+            },
+            rest -> {},
+        }
+    }
+
+    /// Each open parameter inside the answer of the fn `f` that the arguments `given` name, each a value of it or a literal
+    /// fn that answers it.
+    fn left_to_seat(f: int, given: List<int>) -> List<int> {
+        if self.terms.head(f) != FN { return [] }
+        let seats = self.terms.arguments(f)
+        let open = self.open_inside(self.present(seats.last()!)).distinct()
+        if open.is_empty() { return [] }
+        let naming = seats.take(seats.length - 1).map(self.unmarked)
+        open.filter((v) -> self.said_by_values(v, naming, given))
+    }
+
+    /// Whether some of the seats `naming`, handed `given`, names `v`, and each that does takes a value of it or a literal fn
+    /// that answers it.
+    fn said_by_values(v: int, naming: List<int>, given: List<int>) -> bool {
+        let over = [i for i, s in naming if self.names_part(s, v)]
+        !over.is_empty() && over.all((i) -> self.says_value(naming[i], v, given.drop(i)))
+    }
+
+    /// The class of each part still open inside the type `t`, a fn's own parts aside.
+    fn open_inside(t: int) -> List<int> {
+        if self.terms.head(t) == FN || self.terms.head(t) == UNION { return [] }
+        self
+            .terms
+            .arguments(t)
+            .flat_map(
+                (a) -> if self.terms.head(a) == null { [self.terms.root(a)] } else { self.open_inside(a) },
+            )
+    }
+
+    /// Whether the class `v` stands in the type `t`, itself or a part of it.
+    fn names_part(t: int, v: int) -> bool { self.terms.root(t) == v || self.terms.arguments(t).any((a) -> self.names_part(a, v)) }
+
+    /// Whether the seat `s`, handed `given` from its place on, takes a value of `v`: itself, as each of the rest, or as the
+    /// answer alone of a literal fn.
+    fn says_value(s: int, v: int, given: List<int>) -> bool {
+        let head = self.terms.head(s)
+        let parts = self.terms.arguments(s)
+        when {
+            head == SPREAD -> !given.any((g) -> self.terms.head(g) == SPREAD) &&
+                self.terms.arguments(parts[0]).map((p) -> self.terms.root(p)) == [v]
+            head == FN -> given.take(1).any(self.is_literal) &&
+                self.terms.root(parts.last()!) == v &&
+                !parts.take(parts.length - 1).any((p) -> self.names_part(p, v))
+            _ -> self.terms.root(s) == v
+        }
+    }
+
+    /// The seat `s` without the mark of a default, or of a `state` place; one that may write keeps its own.
+    fn unmarked(s: int) -> int {
+        let marks = [m! for m in [self.terms.facts.defaulted, self.terms.facts.stated] if m != null]
+        self.unmarked_one(s, marks)
+    }
+
+    /// The type a value of the constructor `answer` is of meets in the seat `seat`: what a nullable holds, a union's member,
+    /// one of what a gathering seat gathers, or what a value is lifted from into the seat; else what the seat holds.
+    fn met_by(seat: int, answer: int) -> int {
+        let gathered = self.terms.facts.gathered
+        if gathered != null && self.terms.head(seat) == gathered!.seat { return self.met_by(self.terms.arguments(seat)[0], answer) }
+        let held = self.present(seat)
+        let own = self.terms.head(self.present(answer))
+        self.members_of(held).find((m) -> self.terms.head(m) == own) ?? self
+            .lifted_from(held, answer) ?? held
+    }
+
+    /// What a value of the constructor `answer` is of meets in the part of `seat` a lift fills with it: none where no lift
+    /// reaches the seat from any value.
+    fn lifted_from(seat: int, answer: int) -> int? {
+        let head? = self.terms.head(seat) else { return null }
+        let into? = self.lift_into(head) else { return null }
+        let at = into.into.args().index_of(into.from)
+        if at < 0 || into.holds != "" { null } else { self.met_by(self.terms.arguments(seat)[at], answer) }
+    }
+
+    /// The part of `seat` that stands where the class `v` stands in the type `t`: none where the two are not of one shape.
+    fn part_where(t: int, seat: int, v: int) -> int? {
+        let own = if self.terms.head(t) == self.terms.head(seat) { t } else { self.present(t) }
+        if self.terms.head(own) == null || self.terms.head(own) != self.terms.head(seat) { return null }
+        let parts = self.terms.arguments(own)
+        let wants = self.terms.arguments(seat)
+        for i, p in parts.take(wants.length) {
+            if self.terms.root(p) == v { return wants[i] }
+            let deeper = self.part_where(p, wants[i], v)
+            if deeper != null { return deeper }
+        }
+        null
+    }
+
+    /// Whether the type `t` is known in every part, and no part of it only assumed from a value.
+    fn writes_whole(t: int) -> bool {
+        self.terms.head(t) != null &&
+            !self.terms.is_assumed(t) &&
+            self.terms.arguments(t).all(self.writes_whole)
+    }
+
+    /// The seat the value of the node `e` fills, through each node that hands it on as its own: none where nothing written
+    /// takes it.
+    mut fn seat_over(e: int) -> int? {
+        mut at = e
+        while true {
+            let over? = self.tree.around(at) else { return null }
+            let used? = self.use_of(over, at) ?? self.owner_use(over, at) ?? self.arm_use(over, at) ?? self
+                .lone_use(over, at) else { return null }
+            if used is .Seated(seat) { return seat }
+            if used is .Handed(on) { at = on }
+        }
+        null
+    }
+
+    /// What a node that owns `over`, a rule read as inner, does with the value `value` that stands in it.
+    mut fn owner_use(over: int, value: int) -> SyntaxValueUse? {
+        for o, inner in self.owned { if inner.contains(over) { return self.use_of(o, value) } }
+        null
+    }
+
+    /// What the node around `over`, an arm of it, does with the value `value` that stands in the arm.
+    mut fn arm_use(over: int, value: int) -> SyntaxValueUse? {
+        let up? = self.tree.around(over) else { return null }
+        self.use_of(up, value)
+    }
+
+    /// What the node `over` does with the value of the node `value`, one its rule names: none where it does nothing a seat
+    /// is told by, and none for a template or a hole, which make text of what they hold.
+    mut fn use_of(over: int, value: int) -> SyntaxValueUse? {
+        if self.makes_text(over) { return null }
+        let all = self.holding[over]
+        for c in all {
+            if c.mark == SyntaxMark.Is &&
+                c.left is .Itself &&
+                self.placed(over, c.right).contains(value) { return SyntaxValueUse.Handed(over) }
+            if c.mark == SyntaxMark.Reads &&
+                c.right is .Formed &&
+                self.side_nodes(over, c.right).contains(value) { return self.called_with(over, c, value) }
+            if c.mark == SyntaxMark.Fills && self.placed(over, c.left).contains(value) {
+                if c.right is .Itself { return SyntaxValueUse.Handed(over) }
+                self.holder_said(over, c.right)
+                let seat? = self.sided(over, c.right).first() else { continue }
+                if self.terms.head(seat) == null { return self.part_over(over, seat) }
+                self.beside_said(over, value)
+                if self.writes_whole(seat) || !all.any((o) -> self.fills_node(over, o, value)) { return SyntaxValueUse.Seated(seat) }
+            }
+        }
+        null
+    }
+
+    /// What the node `over` does with the one value it holds, `value`, where its rule says nothing of its own type.
+    fn lone_use(over: int, value: int) -> SyntaxValueUse? {
+        if self.makes_text(over) ||
+            self.holding[over].any((c) -> self.says_itself(over, c)) ||
+            self.operands(over) != [value] { return null }
+        SyntaxValueUse.Handed(over)
+    }
+
+    /// Whether the node `e` is a template or a hole, which make text of what they hold.
+    fn makes_text(e: int) -> bool {
+        let rule = self.tree.rule_of(e) ?? -1
+        (self.opaque.get(rule) ?? false) || (self.unquoted.get(rule) ?? false)
+    }
+
+    /// Whether `c` fills the node `over` itself with the value of the node `value`.
+    fn fills_node(over: int, c: SyntaxConstraint, value: int) -> bool {
+        c.fills_itself() && self.placed(over, c.left).contains(value)
+    }
+
+    /// What each part of the node `over` its rule reads as a nullable beside `value` holds, said where it is known whole: the
+    /// value before a `??` says what the one after it stands in for. Said by a copy, since a value still assumed may widen.
+    mut fn beside_said(over: int, value: int) {
+        for c in self.holding[over] {
+            if c.mark != SyntaxMark.Reads ||
+                !(c.right is .Term) ||
+                self.placed(over, c.left).contains(value) { continue }
+            let l? = self.sided(over, c.left).first() else { continue }
+            let r? = self.sided(over, c.right).first() else { continue }
+            let holds? = self.held_beside(l) else { continue }
+            let head? = self.terms.head(holds) else { continue }
+            if self.terms.head(r) == NULLABLE && self.terms.arguments(holds).all(self.writes_whole) {
+                let _ = self
+                    .terms
+                    .unified(self.terms.arguments(r)[0], self.terms.made(head, self.terms.arguments(holds)))
+            }
+        }
+    }
+
+    /// What the value `l` holds where it is present: where it is still open, what each value that is to fill it holds, where
+    /// all are one type known whole — a chain of `??` is what each value in it is. None where that is not known.
+    mut fn held_beside(l: int) -> int? {
+        let own = self.present(l)
+        if self.terms.head(own) != null { return own }
+        let brought? = self.brought_to(self.terms.root(own), self.nodes_of(l), []) else { return null }
+        let held = brought.map(self.present)
+        let one? = held.first() else { return null }
+        if held.all((h) -> self.held_alike(one, h)) { one } else { null }
+    }
+
+    /// Whether `a` and `b` are of one constructor over parts that are one type whatever is learned next.
+    fn held_alike(a: int, b: int) -> bool {
+        let xs = self.terms.arguments(a)
+        let ys = self.terms.arguments(b)
+        self.terms.head(a) == self.terms.head(b) &&
+            xs.length == ys.length &&
+            (0..xs.length).all((i) -> self.terms.settled_as(xs[i], ys[i]))
+    }
+
+    /// The nodes that are of the class of `t`, or a fn answering it: the value that makes it, each name read of it, and the
+    /// arms that answer it.
+    fn nodes_of(t: int) -> List<int> {
+        let at = self.terms.root(t)
+        [e for e in 0..self.tree.count() if self.answered_by(self.slots[e]) == at]
+    }
+
+    /// The class the type `t` answers in: a fn's answer's, else its own.
+    fn answered_by(t: int) -> int {
+        self
+            .terms
+            .root(if self.terms.head(t) == FN { self.terms.arguments(t).last() ?? t } else { t })
+    }
+
+    /// Each value the rules of `nodes` fill the open class `at` with, itself or as what a nullable over it holds, a value
+    /// still open asked in turn, each class in `met` once: none where one of them is filled by nothing known.
+    mut fn brought_to(at: int, nodes: List<int>, met: List<int>) -> List<int>? {
+        mut found: List<int> = []
+        for n in nodes {
+            for c in self.holding[n] {
+                if !self.fills_plainly(c) ||
+                    !self.sided(n, c.right).any((r) -> self.terms.root(self.present(r)) == at) { continue }
+                for v in self.sided(n, c.left) {
+                    let of = self.terms.root(self.present(v))
+                    if self.terms.head(of) != null {
+                        found.push(v)
+                        continue
+                    }
+                    if of == at || met.contains(of) { continue }
+                    let deeper? = self
+                        .brought_to(
+                            of,
+                            if c.left is .Term { [n] } else { self.nodes_of(of) },
+                            met.concat([at]),
+                        ) else { return null }
+                    found = found.concat(deeper)
+                }
+            }
+        }
+        if found.is_empty() { null } else { found }
+    }
+
+    /// Whether `c` hands a value a node holds, itself or deeper, or a part its rule names, to the node itself or to such a part.
+    fn fills_plainly(c: SyntaxConstraint) -> bool {
+        (c.mark == SyntaxMark.Fills || c.mark == SyntaxMark.Reads) &&
+            (c.right is .Itself || c.right is .Term) &&
+            (c.left is .Part ||
+                c.left is .Inner ||
+                c.left is .Left ||
+                c.left is .Right ||
+                c.left is .Term)
+    }
+
+    /// The seat of the part `v` of what the node `over` is: where its own type names it, what the seat `over` fills writes
+    /// there — an element of a list literal, the answer of a literal fn.
+    mut fn part_over(over: int, v: int) -> SyntaxValueUse? {
+        for c in self.holding[over] {
+            if !(c.left is .Itself) || !(c.right is .Term || c.right is .Formed) { continue }
+            let own? = self.sided(over, c.right).first() else { continue }
+            if !self.names_part(own, self.terms.root(v)) { continue }
+            let read = self.read_over(over, own, v)
+            if read != null { return read }
+            let seat? = self.seat_over(over) else { return null }
+            let part? = self.part_where(own, self.met_by(seat, own), self.terms.root(v)) else { return null }
+            return SyntaxValueUse.Seated(part)
+        }
+        null
+    }
+
+    /// The use of the part `v` of `own`, what the node `over` is, where the node around it reads it as a type of one shape: the
+    /// answer of a `match`'s arms is what the `match` is.
+    mut fn read_over(over: int, own: int, v: int) -> SyntaxValueUse? {
+        let up? = self.tree.around(over) else { return null }
+        for c in self.holding[up] {
+            if c.mark != SyntaxMark.Is ||
+                !(c.right is .Formed || c.right is .Term) ||
+                !self.placed(up, c.left).contains(over) { continue }
+            let as_read? = self.sided(up, c.right).first() else { continue }
+            let part? = self.part_where(own, as_read, self.terms.root(v)) else { continue }
+            if self.terms.root(part) == self.terms.root(self.slots[up]) { return SyntaxValueUse.Handed(up) }
+            return if self.terms.head(part) == null { self.part_over(up, part) } else { SyntaxValueUse.Seated(part) }
+        }
+        null
+    }
+
+    /// The seat the argument `value` of the call at `over` fills, by its place or by the name it wears, the fn it calls
+    /// taught by its own seat first: none where the fn is not known, or its seat may write.
+    mut fn called_with(over: int, c: SyntaxConstraint, value: int) -> SyntaxValueUse? {
+        for n in self.side_nodes(over, c.right) { self.said_early(n) }
+        let f? = self.sided(over, c.left).first() else { return null }
+        let call? = self.sided(over, c.right).first() else { return null }
+        if self.terms.head(f) != FN { return null }
+        let seats = self.terms.arguments(self.taught(over, f, call))
+        let named = self.seat_word(value)
+        let at = if named == null { self.side_nodes(over, c.right).index_of(value) } else { (self.seat_names.get(over) ?? []).index_of(named!) }
+        let rest = seats.find_index((s) -> self.terms.head(s) == SPREAD) ?? seats.length
+        if rest < seats.length && at >= rest {
+            let each? = self.terms.arguments(self.terms.arguments(seats[rest])[0]).first() else { return null }
+            return SyntaxValueUse.Seated(each)
+        }
+        if at < 0 || at >= seats.length - 1 { null } else { SyntaxValueUse.Seated(self.unmarked(seats[at])) }
+    }
+
+    /// The name of the seat the argument `value` says it fills: none where it goes by its place.
+    fn seat_word(value: int) -> string? {
+        for c in self.holding[value] {
+            match c.right {
+                .Seat(_value, name) -> { return self.words(value, name).first() },
+                rest -> {},
+            }
+        }
+        null
+    }
+}

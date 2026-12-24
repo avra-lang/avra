@@ -1,0 +1,108 @@
+// An owner's rows replaced alone: every other owner's rows stand, each owner where it first wrote.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.rows.{EngineFact}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+
+fn owner(name: string) -> EngineHash { hash(name.bytes()) }
+
+/// A row of `R` holding `text`, found under each of `keys`.
+fn row(text: string, keys: List<EngineHash> = []) -> EngineFact { EngineFact { relation: "R", row: text.bytes(), keys: keys } }
+
+fn rows(e: Engine) -> string { e.rows_of("R").map(it.text_lossy()).join(" ") }
+
+fn keyed(e: Engine, key: string) -> string { e.rows_where(owner(key)).map(it.text_lossy()).join(" ") }
+
+/// Three owners' rows filed, a then b then c.
+fn filed() -> Engine {
+    let e = Engine.opened(memory_store(), [])
+    e.owned(owner("a"), [row("a1", [owner("k")]), row("a2")])
+    e.owned(owner("b"), [row("b1", [owner("k")])])
+    e.owned(owner("c"), [row("c1")])
+    e
+}
+
+spec "rows — an owner replaced alone" {
+    then "its new rows stand where its old ones did, every other owner's untouched" {
+        let e = filed()
+        e.owned(owner("b"), [row("b2")])
+        same("${rows(e)} / ${keyed(e, "k")}", "a1 a2 b2 c1 / a1")
+    }
+    then "an owner emptied leaves the rest in their order, and one that writes again stands where it first did" {
+        let e = filed()
+        e.owned(owner("a"), [])
+        let emptied = rows(e)
+        e.owned(owner("a"), [row("a3")])
+        same("${emptied} / ${rows(e)}", "b1 c1 / a3 b1 c1")
+    }
+}
+
+/// The question `query` asks, of nothing.
+fn plain(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+/// `which` is an input; `first` asks `child` while it says so; `second` asks `child`, then `first`; `child` writes a row.
+fn dropping() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "which",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> "child".bytes(),
+        },
+        EngineDefinition {
+            query: "first",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> if e.asked(plain("which")) == "child".bytes() { e.asked(plain("child")) } else { "none".bytes() },
+        },
+        EngineDefinition {
+            query: "second",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> {
+                let child = e.asked(plain("child"))
+                let _ = e.asked(plain("first"))
+                child
+            },
+        },
+        EngineDefinition {
+            query: "child",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> {
+                e.noted(row("the child's"))
+                if e.asked(plain("which")) == "back".bytes() { let _ = e.asked(plain("first")) }
+                "answer".bytes()
+            },
+        },
+    ]
+}
+
+spec "rows — an edit forgets them, and what is asked after brings its own back" {
+    then "one asked again has its row, its one asker of before having dropped it meanwhile" {
+        let e = Engine.opened(memory_store(), dropping())
+        let _ = e.asked(plain("first"))
+        e.set(plain("which"), "none".bytes())
+        let _ = e.asked(plain("second"))
+        let first = rows(e)
+        let _ = e.asked(plain("second"))
+        same("${first} / ${rows(e)}", "the child's / the child's")
+    }
+    then "one worked again has its row, dropped by what it asks itself" {
+        let e = Engine.opened(memory_store(), dropping())
+        let _ = e.asked(plain("first"))
+        e.set(plain("which"), "back".bytes())
+        let _ = e.asked(plain("child"))
+        same(rows(e), "the child's")
+    }
+    then "one nothing asks any more has none" {
+        let e = Engine.opened(memory_store(), dropping())
+        let _ = e.asked(plain("first"))
+        e.set(plain("which"), "none".bytes())
+        let _ = e.asked(plain("first"))
+        same(rows(e), "")
+    }
+}

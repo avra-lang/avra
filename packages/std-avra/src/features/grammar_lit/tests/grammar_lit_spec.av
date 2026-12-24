@@ -1,0 +1,284 @@
+// The grammar literal's notation, read at compile time: rules, branch items, builds and annotations land in
+// `@std.grammar`'s records exactly where the engine expects them.
+use @std.test.{same}
+use @std.grammar.{Grammar, Prim, Rep}
+use features.grammar_lit.parse.{parse_grammar_dsl}
+
+fn parsed(source: string) -> Grammar { parse_grammar_dsl(source)! }
+
+fn item_prim(p: Prim) -> string {
+    match p {
+        .Lit(t) -> "lit:${t}",
+        .Named(t) -> "named:${t}",
+        .Ref(t) -> "ref:${t}",
+        .Group(inner) -> "group:${inner.branches.length}",
+        .NotChar(inner) -> "not:${item_prim(inner)}",
+    }
+}
+
+fn rep_word(r: Rep) -> string {
+    match r { .One -> "one", .Star -> "star", .Plus -> "plus", .Opt -> "opt" }
+}
+
+// A grammar written with the real notation, lowered by the feature this spec tests.
+const LOWERED: Grammar = grammar {
+    expr = first:term rest:(("+" | "*") term)* @fold(rest) @operators {
+        left "+" -> add
+        left "*" -> mul suffix "++" postfix -> inc
+    } -> Expr.Add
+    term = val:NUMBER @expect("NUMBER", "a number") @recover(sync_to: "SEMI") @alias
+}
+
+spec "features/grammar_lit — a grammar literal's notation" {
+    given "rules and alternatives" {
+        then "the start names the grammar and rules keep their order" {
+            let g = parsed(
+                """
+stmt = "let" n:NAME body:stmt* @alias
+expression = x:NAME
+""",
+            )
+            g.name == "stmt" && g.start == "stmt" && g.rules.length == 2 && g.rules[0].name == "stmt" &&
+                g.rules[1].name == "expression"
+        }
+        then "each alternative is its own branch" {
+            let g = parsed(
+                """
+stmt = "let" n:NAME
+    | "end"
+""",
+            )
+            g.rules[0].body.branches.length == 2
+        }
+        then "a literal, a capture, a reference and a repeat survive" {
+            let br = parsed(
+                """
+stmt = "let" n:NAME body:stmt*
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+            br.items.length == 3 && item_prim(br.items[0].prim) == "lit:let" && br.items[1].label! == "n" &&
+                item_prim(br.items[1].prim) == "named:NAME" && rep_word(br.items[0].rep) == "one" &&
+                br.items[2].label! == "body" && rep_word(br.items[2].rep) == "star" &&
+                item_prim(br.items[2].prim) == "ref:stmt"
+        }
+    }
+    given "groups and negation" {
+        then "a group keeps its alternatives" {
+            let br = parsed(
+                """
+alpha = (alpha | digit)+
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+            item_prim(br.items[0].prim) == "group:2" && rep_word(br.items[0].rep) == "plus"
+        }
+        then "not takes an atom and an optional atom takes `?`" {
+            let br = parsed(
+                """
+quoted = "\"" not("\"")* "\""?
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+            item_prim(br.items[0].prim) == "lit:\"" && item_prim(br.items[1].prim) == "not:lit:\"" &&
+                rep_word(br.items[1].rep) == "star" && rep_word(br.items[2].rep) == "opt"
+        }
+    }
+    given "builds" {
+        then "a call keeps its name and bare labels" {
+            let b = parsed(
+                """
+stmt = n:NAME body:stmt* -> let_stmt(n, body)
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+                .build!
+            match b {
+                .Call(name, args) -> name == "let_stmt" && args == ["n", "body"],
+                .Var(_) or .Node(_, _, _, _) or .Computed(_, _, _, _) -> false,
+            }
+        }
+        then "a bare name is a variable build" {
+            let b = parsed(
+                """
+number = n:NUMBER -> number
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+                .build!
+            match b { .Var(name) -> name == "number", _ -> false }
+        }
+        then "a node build states fixed payloads by label" {
+            let b = parsed(
+                """
+flag = "true" -> Expr.BoolLit(value = true, items = ["a", "1"])
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+                .build!
+            match b {
+                .Node(owner, variant, fixed, _) -> owner == "Expr" && variant == "BoolLit" &&
+                    fixed.length == 2 && fixed[0].name == "value" && fixed[0].text == "true" &&
+                    (match fixed[1].term! { .List(xs) -> xs.length == 2, _ -> false }),
+                _ -> false,
+            }
+        }
+        then "a computed build names its variant and its fn" {
+            let b = parsed(
+                """
+sum = a:NUMBER b:NUMBER -> Expr.Add by combine
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+                .build!
+            match b { .Computed(owner, variant, by, _) -> owner == "Expr" && variant == "Add" && by == "combine", _ -> false }
+        }
+    }
+    given "annotations attach to their branch" {
+        then "expect names the item by its token and recover lands on the branch" {
+            let br = parsed(
+                """
+pair = a:NAME b:NAME @expect("NAME", "a name here") @recover(sync_to: "SEMI")
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+            br.items[0].expect!.message == "a name here" && br.items[1].expect == null &&
+                br.recover!.sync_to == "SEMI"
+        }
+        then "head and trailer mark a labelled item through a group" {
+            let br = parsed(
+                """
+row = h:NAME (t:NAME)? @head(h) @trailer(t)
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+            br.items[0].head && !br.items[0].trailer &&
+                (match br.items[1].prim {
+                    .Group(inner) -> inner.branches[0].items[0].trailer,
+                    _ -> false,
+                })
+        }
+        then "fold seeds every branch of the second item's group" {
+            let br = parsed(
+                """
+sum = first:term rest:("+" term)* @fold(rest)
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+            br.fold! == "rest" &&
+                (match br.items[1].prim {
+                    .Group(inner) -> inner.branches[0].seed! == "rest",
+                    _ -> false,
+                })
+        }
+        then "alias marks the branch" {
+            parsed(
+                """
+expr = x:NAME @alias
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+                .aliased
+        }
+        then "operators build entries tightest first, by first word, with their reach" {
+            let br = parsed(
+                """
+sum = a:term @operators {
+    none "!" "!" -> bang
+    left "+" -> plus
+    left "*" -> times suffix "++" postfix -> inc
+}
+""",
+            )
+                .rules[0]
+                .body
+                .branches[0]
+            let ops = br.operators!
+            ops.tiers.length == 3 && ops.entries[0].words == ["*"] && ops.entries[0].tier == 2 &&
+                ops.entries[0].at == 0 - 1 && ops.entries[1].words == ["++"] &&
+                ops.entries[1].rule! == "postfix" && ops.entries[1].at == 0 &&
+                ops.by_first.get("+")!.length == 1 && ops.expects[0][0] is .Lit("!") &&
+                ops.reach[0].length == 5 && ops.lits == ["!", "+", "*", "++"]
+        }
+        then "two recovers on one branch are refused" {
+            parse_grammar_dsl(
+                """
+a = "x" @recover(sync_to: "A") @recover(sync_to: "B")
+""",
+            ) ==
+                null
+        }
+    }
+    given "a lowered grammar literal" {
+        then "fold, alias, expect and recover land on their branches" {
+            let expr = LOWERED.rules[0].body.branches[0]
+            let term = LOWERED.rules[1].body.branches[0]
+            LOWERED.name == "expr" && LOWERED.rules.length == 2 && expr.fold! == "rest" &&
+                term.recover!.sync_to == "SEMI" && term.aliased &&
+                term.items[0].expect!.message == "a number"
+        }
+        then "a group's fold seed is set on every branch" {
+            let expr = LOWERED.rules[0].body.branches[0]
+            match expr.items[1].prim {
+                .Group(inner) -> inner.branches[0].seed! == "rest",
+                _ -> false,
+            }
+        }
+        then "a node build keeps its owner and variant" {
+            let expr = LOWERED.rules[0].body.branches[0]
+            match expr.build! {
+                .Node(owner, variant, fixed, _) -> owner == "Expr" && variant == "Add" && fixed.is_empty(),
+                _ -> false,
+            }
+        }
+        then "operators lower their tiers, by-first map, expects, reach and lits" {
+            let ops = LOWERED.rules[0].body.branches[0].operators!
+            ops.tiers.length == 2 && ops.entries.length == 3 && ops.entries[0].words == ["*"] &&
+                ops.entries[1].words == ["++"] && ops.entries[1].rule! == "postfix" &&
+                ops.by_first.get("+")!.length == 1 && ops.expects[0][0] == Prim.Lit("+") &&
+                ops.reach[0].length == 3 && ops.lits == ["+", "*", "++"]
+        }
+    }
+    given "notation that does not parse" {
+        then "a malformed rule is null, not a partial grammar" {
+            parse_grammar_dsl("= = =") == null &&
+                parse_grammar_dsl(
+                    """
+a = "x" -> f()
+b =
+""",
+                ) ==
+                    null
+        }
+        then "an expect naming no matching item is null" {
+            parse_grammar_dsl(
+                """
+a = x:NAME @expect("STRING", "no string here")
+""",
+            ) ==
+                null
+        }
+    }
+}

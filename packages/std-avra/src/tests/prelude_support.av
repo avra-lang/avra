@@ -1,0 +1,108 @@
+// The prelude the specs stand on: every property file the real prelude declares, beside the verbs a spec names, so no
+// spec stands on a prelude missing a property.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineLocation, EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.syntax.{SyntaxHead}
+use homes.{PRELUDE}
+use items.{AvraSurface, AvraTypeMember, read_file}
+use lowers.{AvraBuilt}
+use package.{AvraPackage, AvraSources}
+use types.{verbs_of}
+
+/// Where the real prelude's properties stand, from this package's root.
+const PROPS: string = "../std-prelude/verbs/props"
+
+/// Every property file of the real prelude by its path under the prelude's root, then `verbs`, each its text.
+fn prelude_files(verbs: Map<string, string>) -> Map<string, string> {
+    mut files: Map<string, string> = {}
+    for n in package_names(PROPS).filter(it.ends_with(".av")) { files.set("verbs/props/${n}", package_text("${PROPS}/${n}")) }
+    for path, text in verbs { files.set(path, text) }
+    files
+}
+
+/// The members the prelude gives the language's own types: every property, and the fns `verbs` (path to text) declare.
+export fn prelude_verbs(verbs: Map<string, string> = {}) -> Map<
+    SyntaxHead,
+    Map<string, List<AvraTypeMember>>,
+> {
+    mut surfaces: Map<string, AvraSurface> = {}
+    for path, text in prelude_files(verbs) { surfaces.set(path, read_file(text).surface()) }
+    verbs_of(surfaces, "")
+}
+
+/// The prelude listed in the engine here: its `src/prelude.av` saying `text`, every property, and `verbs`.
+fn prelude_listed(text: string, verbs: Map<string, string> = {}) {
+    ctx.engine.buffered(EnginePlace.Package(PRELUDE).at("src/prelude.av"), text)
+    let files = prelude_files(verbs)
+    for path, t in files { ctx.engine.buffered(EnginePlace.Package(PRELUDE).at(path), t) }
+    AvraPackage { name: PRELUDE }
+        .list(AvraSources { root: "src", paths: ["src/prelude.av"], verbs: files.keys() })
+}
+
+/// Where the real prelude stands, from this package's root.
+const REAL_PRELUDE: string = "../std-prelude"
+
+/// The real prelude's files under the directory `dir` of its root, each by its path there.
+fn real_files(dir: string) -> Map<string, string> {
+    mut files: Map<string, string> = {}
+    for n in package_names("${REAL_PRELUDE}/${dir}").filter(it.ends_with(".av")) { files.set("${dir}/${n}", package_text("${REAL_PRELUDE}/${dir}/${n}")) }
+    files
+}
+
+/// The real prelude listed in the engine here — its `src/prelude.av` and every verb — each file `own` names standing in
+/// for the prelude's own: the floor a program a spec builds stands on, as a real program does.
+export fn real_prelude_listed(own: Map<string, string> = {}) {
+    let verbs = ["verbs", "verbs/props", "verbs/statics"].map(real_files)
+    mut files = {"src/prelude.av": package_text("${REAL_PRELUDE}/src/prelude.av")}
+    for path, text in real_files("src/slots") { files.set(path, text) }
+    for each in verbs { for path, text in each { files.set(path, text) } }
+    for path, text in own { files.set(path, text) }
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package(PRELUDE).at(path), text) }
+    AvraPackage { name: PRELUDE }
+        .list(
+            AvraSources {
+                root: "src",
+                paths: files.keys().filter(it.starts_with("src/")),
+                verbs: files.keys().filter(it.starts_with("verbs/")),
+            },
+        )
+}
+
+/// The program whose entry is `entry`, over the real prelude — each file `own` names standing in for the prelude's own —
+/// and each package `beside` names (its library file's text), each holding too the files `more` gives it by path, built:
+/// each unit it reaches, and what it refused. The program is the one `at` starts, where it names one.
+export fn prelude_built(
+    entry: string,
+    beside: Map<string, string> = {},
+    own: Map<string, string> = {},
+    more: Map<string, Map<string, string>> = {},
+    at: EngineLocation? = null,
+) -> AvraBuilt {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed(own)
+    for name, text in beside {
+        let extra = more.get(name) ?? {}
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
+        for path, t in extra { ctx.engine.buffered(EnginePlace.Package(name).at(path), t) }
+        AvraPackage { name: name }
+            .list(
+                AvraSources {
+                    root: "src",
+                    paths: ["src/lib.av"].concat(extra.keys().filter(it.ends_with(".av"))),
+                },
+            )
+    }
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), entry)
+    AvraPackage { name: "p" }.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let started = at ?? EnginePlace.Package("p").at("src/main.av")
+    AvraPackage { name: started.place.package() ?? "p" }.program(started.path)
+}
+
+/// A fn's name as the program wrote it: the place its symbol carries, `@` to the next `/`, dropped.
+export fn written_name(symbol: string) -> string {
+    let parts = symbol.split("@")
+    let place? = parts.get(1) else { return symbol }
+    "${parts[0]}${place.substring(place.index_of("/") + 1, place.length)}"
+}

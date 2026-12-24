@@ -1,0 +1,71 @@
+//! THE UNITS AN IMAGE LINKS, and which of them stand otherwise than in one linked before.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{engine, in_force}
+use @std.engine.hash.{EngineHash}
+
+/// A unit a program links: its name, one to a program, its object, a blob of the store, and the names that object defines
+/// for others, each a fn's or a datum's — none said where it is the one of its own name.
+@Encoded
+export type LinkUnit = { name: string, object: EngineHash, fns: List<string>? = null }
+
+impl LinkUnit {
+    /// Every name its object defines for others.
+    fn defined() -> List<string> { self.fns ?? [self.name] }
+}
+
+/// Units held as one: a part of a program, by its blob.
+@Encoded
+export type LinkedUnits = { units: List<LinkUnit> }
+
+/// A unit that stands otherwise than in an image, and those of its names that image holds.
+export type MovedUnit = { unit: LinkUnit, stood: List<string> }
+
+impl LinkedUnits {
+    /// The units of `units` that stand otherwise here.
+    fn moved(units: List<LinkUnit>) -> List<MovedUnit> {
+        mut stood: Map<string, LinkUnit> = {}
+        for u in self.units { stood.set(u.name, u) }
+        [MovedUnit { unit: u, stood: shared(stood.get(u.name), u) } for u in units if stood.get(u.name)?.object != u.object]
+    }
+}
+
+/// A PROGRAM'S UNITS, MOST BY THE PART THEY STAND IN: each of `parts` the blob of a `LinkedUnits`, a file's say, so of two
+/// programs only the parts whose hashes differ are ever read; and its own, which stand in none, its entry last. No two of
+/// its units share a name.
+@Encoded
+export type LinkedProgram = { parts: List<EngineHash>, own: List<LinkUnit> }
+
+impl LinkedProgram {
+    /// Every unit, in order; none where the store lost a part.
+    fn units() -> List<LinkUnit>? { units_in(self.parts)?.concat(self.own) }
+
+    /// The units of `now` that stand otherwise here; none where the store lost a part that differs.
+    fn moved(now: LinkedProgram) -> List<MovedUnit>? {
+        let was? = units_in(parts_beside(self.parts, now.parts)) else { return null }
+        let stand? = units_in(parts_beside(now.parts, self.parts)) else { return null }
+        LinkedUnits { units: was.concat(self.own) }.moved(stand.concat(now.own))
+    }
+}
+
+/// Those of `parts` that `others` does not hold.
+fn parts_beside(parts: List<EngineHash>, others: List<EngineHash>) -> List<EngineHash> {
+    let held = others.grouped_by((h) -> h)
+    parts.filter((h) -> !held.has(h))
+}
+
+/// The units of `parts`, in order; none where the store lost one.
+fn units_in(parts: List<EngineHash>) -> List<LinkUnit>? {
+    mut out: List<LinkUnit> = []
+    for p in parts {
+        let held? = in_force().blob(p) else { return null }
+        let part? = LinkedUnits.from_saved(held) else { return null }
+        for u in part.units { out.push(u) }
+    }
+    out
+}
+
+/// The names both `was` and `now` define.
+fn shared(was: LinkUnit?, now: LinkUnit) -> List<string> {
+    let old = was?.defined() ?? []
+    now.defined().filter((n) -> old.contains(n))
+}

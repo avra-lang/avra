@@ -1,0 +1,90 @@
+// A host fn has one body in a program. Whose a fn's code is stands on its face, so an edit inside a body asks no question about the host.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.externs.hosted.{AvraHosted}
+use features.externs.hosts.{AvraPackage as HostsPackage}
+use items.{read_file}
+use package.{AvraPackage, AvraSources}
+
+fn word_of(h: AvraHosted) -> string {
+    match h {
+        .Own -> "own",
+        .Left -> "left",
+        .Called -> "called",
+    }
+}
+
+/// Whose each item of `text` is, in order.
+fn whose(text: string) -> string { read_file(text).surface().faces.map(word_of(it.hosted)).join(" ") }
+
+spec "externs — whose a fn's code is" {
+    then "the program's with a body, the host's with none, the host's to call where an `extern fn` has one" {
+        same(
+            whose("fn a() -> int { 1 }\nextern fn b() -> int\nextern fn c() -> int { 1 }\nlet d = 1\n"),
+            "own left called own",
+        )
+    }
+    then "an edit inside a body asks no question about the host, beside a host fn or not" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let at = EnginePlace.Package("t").at("src/a.av")
+        ctx.engine.buffered(at, "extern fn b() -> int\nfn a() -> int { 1 }\n")
+        let t = AvraPackage { name: "t" }
+        t.list(AvraSources { root: "src", paths: ["src/a.av"] })
+        let _ = t.package_said()
+        let before = ctx.engine.worked().length
+        ctx.engine.buffered(at, "extern fn b() -> int\nfn a() -> int { 2 }\n")
+        let _ = t.package_said()
+        let asked = ctx.engine.worked().drop(before).map(it.split(".").last()!)
+        same(asked.filter((q) -> ["faces_sought", "hosts_apart"].contains(q)).join(" "), "")
+    }
+}
+
+/// Each second body of a host fn in the package of `files`, by path: where it is said, and what.
+fn twice(files: Map<string, string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("t").at(path), text) }
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: files.keys() })
+    let sources = t.sources()
+    t.hosts_twice().map((r) -> "${sources[r.file].shown()} ${r.item}: ${r.voice.said}").join("; ")
+}
+
+const BODY: string = "extern fn far(n: int) -> int { n }\n"
+
+const LEFT: string = "extern fn far(n: int) -> int\n"
+
+/// What is said of the second body the item `at` gives.
+fn second(at: string) -> string { "${at}: `far` has a body in `src/a.av` already, and a host fn's name is a symbol with one body" }
+
+spec "externs — a host fn's one body" {
+    then "a second in the library is said where it stands, each once" {
+        same(
+            twice(
+                {"src/a.av": BODY, "src/b.av": "fn own() -> int { 1 }\n" + BODY, "src/c.av": BODY},
+            ),
+            "${second("src/b.av 1")}; ${second("src/c.av 0")}",
+        )
+    }
+    then "one beside the library's in a test is said at the test, whatever its place" {
+        all_of(
+            [
+                same(twice({"src/a.av": BODY, "src/tests/t.av": BODY}), second("src/tests/t.av 0")),
+                same(
+                    twice({"src/tests/t.av": BODY, "src/web.av": BODY}),
+                    "src/tests/t.av 0: `far` has a body in `src/web.av` already, and a host fn's name is a symbol with one body",
+                ),
+            ],
+        )
+    }
+    then "one body is fine, beside any number of declarations with none, and so is one in each of two tests" {
+        all_of(
+            [
+                same(twice({"src/a.av": BODY, "src/b.av": LEFT, "src/c.av": LEFT}), ""),
+                same(twice({"src/a.av": LEFT, "src/tests/t.av": BODY, "src/tests/u.av": BODY}), ""),
+            ],
+        )
+    }
+}

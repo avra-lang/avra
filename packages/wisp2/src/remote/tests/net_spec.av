@@ -1,0 +1,190 @@
+// A driver's reaper ends only the proxy processes it started: it checks a recorded pid's start time and command before
+// signalling it, and a proxy removes its records when it ends.
+use @std.io.{env, make_dirs, removed_tree, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.test.{AWAITED, same}
+use remote.net.{
+    clients_ended_script,
+    lock_drop_script,
+    lock_take_script,
+    pipe_script,
+    reaper_script,
+    run_called,
+}
+use remote.runner.{cancel_words}
+
+/// A bench of this spec's own under `build/net-spec`.
+fn bench(name: string) -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/net-spec/${name}")
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    at
+}
+
+/// What `script` prints, from a command of the shell that knows a case's waits.
+fn sh(script: string) -> string {
+    match cmd(tool_at("sh", "/bin/sh"), ["-c", "${AWAITED}${script}"]).outcome() {
+        .Ok(o) -> o.out.stdout,
+        .Err(_) -> "not run",
+    }
+}
+
+spec "a driver's reaper checks a proxy's identity before it kills" {
+    then "a legacy record naming a live unrelated process is left alive" {
+        let at = bench("stale")
+        let _ = write_text(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
+        let out = sh(
+            "sleep 1000 >/dev/null 2>&1 & p=\$!; printf '%s\\n' \"\$p\" > '${at}/proxies'; /bin/sh '${at}/reaper.sh'; kill -0 \$p 2>/dev/null && echo alive || echo dead; kill \$p 2>/dev/null || true; wait \$p 2>/dev/null || true",
+        )
+        same(out.trim(), "alive")
+    }
+    then "a record naming a live process with the wrong start time is left alive" {
+        let at = bench("other-start")
+        let _ = make_dirs(joined_path(at, "proxies"))
+        let _ = write_text(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
+        let out = sh(
+            "sleep 1000 >/dev/null 2>&1 & p=\$!; awaited 'the sleeper' \"runs_as \$p sleep\"; c=\$(ps -o command= -p \$p); printf '%s\\n%s\\n%s\\n' \"\$p\" 'Thu Jan  1 00:00:00 1970' \"\$c\" > '${at}/proxies/'\$p.dumb; /bin/sh '${at}/reaper.sh'; kill -0 \$p 2>/dev/null && echo alive || echo dead; kill \$p 2>/dev/null || true; wait \$p 2>/dev/null || true",
+        )
+        same(out.trim(), "alive")
+    }
+    then "a live process whose start time matches but whose command does not is left alive" {
+        let at = bench("other-command")
+        let _ = make_dirs(joined_path(at, "proxies"))
+        let _ = write_text(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
+        let out = sh(
+            "sleep 1000 >/dev/null 2>&1 & p=\$!; s=\$(ps -o lstart= -p \$p); printf '%s\\n%s\\n%s\\n' \"\$p\" \"\$s\" 'dumbpipe connect elsewhere' > '${at}/proxies/'\$p.dumb; /bin/sh '${at}/reaper.sh'; kill -0 \$p 2>/dev/null && echo alive || echo dead; kill \$p 2>/dev/null || true; wait \$p 2>/dev/null || true",
+        )
+        same(out.trim(), "alive")
+    }
+    then "a recorded pid whose start time and command still match is killed" {
+        let at = bench("ours")
+        let _ = make_dirs(joined_path(at, "proxies"))
+        let _ = write_text(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
+        let out = sh(
+            "sleep 1000 >/dev/null 2>&1 & p=\$!; awaited 'the sleeper' \"runs_as \$p sleep\"; s=\$(ps -o lstart= -p \$p); c=\$(ps -o command= -p \$p); printf '%s\\n%s\\n%s\\n' \"\$p\" \"\$s\" \"\$c\" > '${at}/proxies/'\$p.dumb; /bin/sh '${at}/reaper.sh'; wait \$p 2>/dev/null; [ \$? -gt 128 ] && echo killed || echo 'ran to its end'",
+        )
+        same(out.trim(), "killed")
+    }
+}
+
+spec "a proxy keeps its records only while it runs" {
+    then "both proxy records exist while dumbpipe runs and are pruned when it ends" {
+        let at = bench("prune")
+        let _ = write_text(joined_path(at, "pipe.sh"), pipe_script(at))
+        let _ = make_dirs(joined_path(at, "bin"))
+        let _ = write_text(
+            joined_path(at, "bin/dumbpipe"),
+            "#!/bin/sh\n${AWAITED}awaited 'the scene to look' \"[ -e '${at}/looked' ]\"\n",
+        )
+        let _ = sh("chmod +x '${at}/bin/dumbpipe'")
+        let out = sh(
+            "PATH='${at}/bin':\$PATH bash '${at}/pipe.sh' endpoint >/dev/null 2>&1 & p=\$!; awaited 'both records' \"ls '${at}'/proxies/*.pipe '${at}'/proxies/*.dumb >/dev/null 2>&1\"; during=\$(find '${at}/proxies' -type f 2>/dev/null | wc -l | tr -d ' '); : > '${at}/looked'; wait \$p; after=\$(find '${at}/proxies' -type f 2>/dev/null | wc -l | tr -d ' '); echo \"\$during \$after\"",
+        )
+        same(out.trim(), "2 0")
+    }
+}
+
+spec "a pipe's watchdog watches its master and spawns no process per tick" {
+    then "it tests the live ssh or mux master pid and its timer is a shell read, never a stale socket file or sleep" {
+        let script = pipe_script(bench("watchdog-tick"))
+        script.starts_with("#!/bin/bash") &&
+            script.contains("ssh: \$sock [mux]") &&
+            script.contains("kill -0 \"\$master\"") &&
+            script.contains("ps -ww") &&
+            script.contains("grace=1") &&
+            !script.contains("|| [ -S") &&
+            script.contains("read -t 1 -u 9 _tick") &&
+            !script.contains("grep -F") &&
+            !script.contains("sleep 1")
+    }
+}
+
+spec "a driver's reaper sweeps dead siblings by their driver identity" {
+    then "it records its driver, checks identity, and sweeps dead sibling directories" {
+        let script = reaper_script(bench("reaper-sweep"), 2147483647)
+        script.starts_with("#!/bin/bash") &&
+            script.contains("record_identity \"\$D/driver\"") &&
+            script.contains("still_identity \"\$D/driver\"") &&
+            script.contains("sweep") &&
+            script.contains("ps -ww -ax -o pid= -o lstart= -o command=") &&
+            script.contains("reap \"\$D\"")
+    }
+}
+
+spec "a pipe's watchdog sees a long ControlPath master through ps -ww" {
+    then "a long socket path's live master keeps the pipe alive, and its end ends the pipe after the grace" {
+        let at = bench("long-master")
+        let _ = make_dirs(joined_path(at, "bin"))
+        let _ = write_text(joined_path(at, "bin/dumbpipe"), "#!/bin/bash\nsleep 1000\n")
+        let _ = write_text(joined_path(at, "pipe.sh"), pipe_script(at))
+        let out = sh(
+            "chmod +x '${at}/bin/dumbpipe'; sock=\"${at}/\$(printf 'a%.0s' {1..120}).sock\"; export sock; ( bash -c \"exec -a 'ssh: \$sock [mux]' sleep 1000\" & echo \$! > '${at}/master.pid' ); awaited 'the master' \"runs_as \$(cat '${at}/master.pid') 'ssh: '\"; PATH='${at}/bin':\$PATH sh -c 'bash \"${at}/pipe.sh\" endpoint \"\$sock\" >/dev/null 2>&1 & echo \$! > \"${at}/pipe.pid\"'; sleep 4; p=\$(cat '${at}/pipe.pid'); if kill -0 \$p 2>/dev/null; then a=alive; else a=dead; fi; kill \$(cat '${at}/master.pid') 2>/dev/null; awaited 'the end of the pipe' \"! kill -0 \$p 2>/dev/null\"; if kill -0 \$p 2>/dev/null; then b=alive; else b=dead; fi; kill \$p 2>/dev/null; echo \"\$a \$b\"",
+        )
+        same(out.trim(), "alive dead")
+    }
+}
+
+spec "a build lock many ask for at once" {
+    given "eight askers of one process, where a process is slow to be named" {
+        let at = bench("lock")
+        let lock = joined_path(at, "k.lock")
+        let slow = "ps() { sleep 0.3; command ps \"\$@\"; }\n"
+        let _ = write_text(joined_path(at, "take.sh"), "${slow}${lock_take_script(lock, 600)}")
+        let _ = write_text(joined_path(at, "drop.sh"), lock_drop_script(lock))
+        let line = "cd '${at}'; for i in 1 2 3 4 5 6 7 8; do sh take.sh > said.\$i & done; wait; cat said.* | sort | uniq -c | tr -s ' '; sed -n 1p k.lock/owner | grep -qx \$\$ && echo owned; sh drop.sh; [ -d k.lock ] || echo dropped; sh take.sh"
+        then "is taken for one of them, who is its owner and lets it go" {
+            same(sh(line).trim(), "7 no\n 1 yes\nowned\ndropped\nyes")
+        }
+    }
+    given "a lock whose owner is gone, asked for by eight at once" {
+        let at = bench("lock-dead")
+        let lock = joined_path(at, "k.lock")
+        let _ = make_dirs(lock)
+        let _ = write_text(joined_path(lock, "owner"), "999999\nThu Jan  1 00:00:00 1970\nwisp2\n")
+        let _ = write_text(joined_path(at, "take.sh"), lock_take_script(lock, 600))
+        let line = "cd '${at}'; for i in 1 2 3 4 5 6 7 8; do sh take.sh > said.\$i & done; wait; cat said.* | sort | uniq -c | tr -s ' '"
+        then "is taken over by one of them" { same(sh(line).trim(), "7 no\n 1 yes") }
+    }
+}
+
+spec "a cancel ends the clients of its own lane" {
+    given "a client of the lane, one of another, and one whose process is no more the one recorded" {
+        let at = bench("clients")
+        let _ = write_text(joined_path(at, "end.sh"), clients_ended_script(at))
+        let row = "row() { mkdir -p \$1; echo \$2 > \$1/lane; { echo \$3; ps -ww -o lstart= -p \$3 | sed 's/ *\$//'; ps -ww -o command= -p \$3 | sed 's/ *\$//'; } > \$1/driver; }"
+        let line = "cd '${at}'; ${row}; sleep 1000 > /dev/null 2>&1 & a=\$!; sleep 1001 > /dev/null 2>&1 & b=\$!; sleep 1002 > /dev/null 2>&1 & c=\$!; for p in \$a \$b \$c; do awaited 'a client' \"runs_as \$p sleep\"; done; row 1-\$a mine \$a; row 2-\$b other \$b; row 3-\$c mine \$c; { echo \$c; echo 'Thu Jan  1 00:00:00 1970'; echo wisp2; } > 3-\$c/driver; bash end.sh mine; wait \$a; echo \$?; kill -0 \$b && echo other stands; kill -0 \$c && echo unlike stands; kill \$b \$c"
+        then "ends the first alone, and says so" {
+            same(sh(line).trim(), "1\n143\nother stands\nunlike stands")
+        }
+        then "leaves the one that asks to go on, so it is there to tell the runners" {
+            let asks = "cd '${at}'; ${row}; sleep 33 > /dev/null 2>&1 & a=\$!; row 4 own \$a; bash end.sh own '${at}/4'; kill -0 \$a && echo stands; kill \$a"
+            same(sh(asks).trim(), "0\nstands")
+        }
+        then "ends the one it names alone, by its log or by a run of its, and says what else that one is called" {
+            let two = "cd '${at}'; ${row}; sleep 1000 > /dev/null 2>&1 & a=\$!; sleep 1001 > /dev/null 2>&1 & b=\$!; for p in \$a \$b; do awaited 'a client' \"runs_as \$p sleep\"; done; row 5-\$a two \$a; row 6-\$b two \$b; printf '71\\ntwo-1\\n' > 5-\$a/names; printf '72\\ntwo-12\\n' > 6-\$b/names; bash end.sh two none two-1; wait \$a; echo \$?; kill -0 \$b && echo stands; bash end.sh two none two-2; bash end.sh two none 72; wait \$b; echo \$?"
+            same(sh(two).trim(), "1 71 two-1\n143\nstands\n0\n1 72 two-12\n143")
+        }
+    }
+    then "a run is called by its own name, by its log's, or by where what it said is kept" {
+        same(
+            [
+                "71",
+                "/t/build/remote/wakes/71.log",
+                "/t/build/remote/runs/two-1/out",
+                "build/remote/runs/two-1",
+                "",
+            ]
+                .map(run_called(it))
+                .join(" "),
+            "71 71 two-1 two-1 ",
+        )
+    }
+}
+
+spec "a runner asked to stop runs" {
+    then "is asked for those a name calls by a verb of their own" {
+        same(cancel_words("t", ["51", "a"]).join(" "), "cancel-named t 51 a")
+    }
+    then "and for all of the lane's by the one every runner knows" { same(cancel_words("t", []).join(" "), "cancel t") }
+}

@@ -1,0 +1,50 @@
+//! HOW A COST GROWS WITH ITS PROGRAM: a family's cost at sizes that each double the one before, fitted to `cost = a·sizeᵇ` by
+//! least squares on the logarithms (the empirical-complexity fit of Goldsmith, Aiken and Wilkerson's trend-prof, FSE 2007;
+//! Zaparanuks and Hauswirth's algorithmic profiling, PLDI 2012). The sizes double, so log₂ size is the step 0, 1, 2…, and
+//! `b` is read straight off the slope: 1.00 is linear, 2.00 the square. O(k) a family over its k points, in integers.
+
+/// A cost fitted: its exponent and how well the line holds, both in hundredths.
+export type FitCurve = { exponent: int, fit: int }
+
+/// `costs`, one a size, each size twice the one before, fitted; none where fewer than three were measured or one is nothing,
+/// since a line through two points always holds and the logarithm of nothing is not one.
+export fn fitted(costs: List<int>) -> FitCurve? {
+    if costs.length < 3 || costs.any(it <= 0) { return null }
+    let ys = costs.map(log2_hundredths(it))
+    let k = costs.length
+    // x is the step 0..k-1; sums of x and x² are closed forms
+    let sx = k * (k - 1) / 2
+    let sxx = (k - 1) * k * (2 * k - 1) / 6
+    let sy = ys.sum()
+    let sxy = [i * y for i, y in ys].sum()
+    let spread = k * sxx - sx * sx
+    let exponent = (k * sxy - sx * sy) / spread
+    let mean = sy / k
+    let intercept = (sy - exponent * sx) / k
+    let total = ys.map((y) -> (y - mean) * (y - mean)).sum()
+    let left = [(y - intercept - exponent * i) * (y - intercept - exponent * i) for i, y in ys]
+        .sum()
+    FitCurve { exponent: exponent, fit: if total == 0 { 100 } else { 100 - left * 100 / total } }
+}
+
+/// log₂ of `n`, in hundredths: its highest bit, and the fraction read a bit at a time by squaring what is left.
+export fn log2_hundredths(n: int) -> int {
+    mut whole = 0
+    mut v = n
+    while v >= 2 {
+        v = v >> 1
+        whole = whole + 1
+    }
+    // what is left of n over 2^whole, as a fraction of 2^16 in [1, 2)
+    mut m = if whole >= 16 { n >> whole - 16 } else { n << 16 - whole }
+    mut bits = 0
+    for _b in 0..7 {
+        m = m * m >> 16
+        bits = bits * 2
+        if m >= 1 << 17 {
+            m = m >> 1
+            bits = bits + 1
+        }
+    }
+    whole * 100 + bits * 100 / 128
+}

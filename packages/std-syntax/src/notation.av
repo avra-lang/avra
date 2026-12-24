@@ -1,0 +1,305 @@
+//! THE CONSTRAINT NOTATION: what a rule says about types, written as `constraint { it = expr unless name }` and parsed by
+//! its own grammar where it is written — a value of sides, a mark and guards, never text read when the types are solved.
+use terms.{SyntaxTermWritten}
+use types.{SyntaxHead, head_named}
+
+/// A constraint as written: its two sides, how the left meets the right, and the parts whose presence decides it — none
+/// of `unless` standing, each of `when`.
+export type SyntaxWritten = { left: SyntaxSideWritten, mark: SyntaxMark, right: SyntaxSideWritten, unless: List<string> = [], when: List<string> = [], judged: bool = false }
+
+/// How a constraint's left meets its right: IS it (`=`), FILLS it as a value fills a seat (`<:`), fills it where it is
+/// READ — a named type as its shape (`<~`) — IS it where it is read, once its own type is known (`~=`: `before ~= A?` is
+/// a nullable and nothing else), DEFAULTS to it, a literal's own type (`?=`), or SHARES its members with it, each the
+/// right's member of that name (`..=`).
+export enum SyntaxMark {
+    Is
+    Fills
+    Reads
+    Matches
+    Defaults
+    Shares
+}
+
+impl SyntaxMark {
+    /// Whether a left so marked fills its right as a value fills a seat, read or not.
+    fn fills() -> bool {
+        match self { .Fills or .Reads -> true, .Is or .Matches or .Defaults or .Shares -> false }
+    }
+
+    /// Whether its left is read — a named type as its shape, a type by its members — so it waits until the left's own type is known.
+    fn reads() -> bool {
+        match self { .Reads or .Matches or .Shares -> true, .Is or .Fills or .Defaults -> false }
+    }
+}
+
+/// One side as written: a type term — a part, `it`, a type, or one naming parts (`fn<argument..., it>`); an INNER part
+/// of the nodes below that a node owns (`return_.expr`); or the member a part names of another side (`member(before,
+/// named)`, `method(…)` for one called); or a type function the language declares, of another side (`element(source)`); or a value wearing the name of the seat it fills (`seat(expr, name)`).
+export enum SyntaxSideWritten {
+    Term(term: SyntaxTermWritten)
+    Inner(rule: string, part: string)
+    Member(receiver: SyntaxSideWritten, name: SyntaxNameWritten, method: bool)
+    Applied(function: string, arg: SyntaxSideWritten)
+    /// A named argument: its value, wearing the name of the seat it fills (`seat(expr, name)`).
+    Seat(value: SyntaxSideWritten, name: SyntaxNameWritten)
+}
+
+/// The member a side names: the word a part holds (`member(before, named)`), or a word the notation writes
+/// (`method(before, "interned")`).
+export enum SyntaxNameWritten {
+    Part(part: string)
+    Word(text: string)
+}
+
+/// A guard: the parts it names, and whether each must stand (`when`) or none may (`unless`).
+export type SyntaxGuard = { parts: List<string>, when: bool }
+
+/// The constraint notation: `left mark right`, then guards. A left side takes no trailing `?` — none is ever wanted
+/// there — so `number ?= int` is a default, never `number? = int`. A variable is one capital letter (`List<T>`).
+export grammar constraint {
+    written = l:left m:mark r:right ( g:guard )* ( j:judged )? -> constraint_of(l, m, r, g, j)
+    judged = "judged" -> judged_mark()
+    mark = "<" k:fill -> k
+        | "?" "=" -> defaults_mark()
+        | "~" "=" -> matches_mark()
+        | ".." "=" -> shares_mark()
+        | "=" -> is_mark()
+    fill = "~" -> reads_mark()
+        | ":" -> fills_mark()
+    guard = "when" p:guarded ( "," p:guarded )* -> when_guard(p)
+        | "unless" p:guarded ( "," p:guarded )* -> unless_guard(p)
+    guarded = n:NAME ( "." b:NAME )? -> guarded_part(n, b)
+    left = n:NAME ( t:reach )? -> left_of(n, t)
+    right = n:NAME ( t:tail )? ( q:nullable )? -> right_of(n, t, q)
+        | k:PKG ( "." p:NAME )+ ( a:args )? ( q:nullable )? -> standing_of(k, p, a, q)
+        | "*" "<" a:right ">" -> spread_of(a)
+    reach = "(" r:left ( "," p:named )? ")" -> called_tail(r, p)
+        | "." p:NAME -> part_tail(p)
+        | ".." "." -> spread_tail()
+    named = p:NAME -> part_named(p)
+        | w:STRING -> word_named(w)
+    tail = r:reach -> r
+        | a:args -> a
+    args = "<" a:right ( "," a:right )* ">" -> args_tail(a)
+    nullable = "?" -> nullable_mark()
+}
+
+/// What follows a name in a side: a call's receiver and the name it asks (`member(before, named)`), a part of the rule
+/// it names (`return_.expr`), a spread (`argument...`), or a constructor's arguments.
+export enum SyntaxTail {
+    Call(receiver: SyntaxSideWritten, name: SyntaxNameWritten?)
+    Part(name: string)
+    Spread
+    Args(args: List<SyntaxSideWritten>)
+}
+
+export fn constraint_of(
+    l: SyntaxSideWritten,
+    m: SyntaxMark,
+    r: SyntaxSideWritten,
+    g: List<SyntaxGuard>,
+    j: bool?,
+) -> SyntaxWritten {
+    SyntaxWritten {
+        left: l,
+        mark: m,
+        right: r,
+        unless: guarded(g, false),
+        when: guarded(g, true),
+        judged: j ?? false,
+    }
+}
+
+/// `judged` after a constraint: its left is a value a seat judges, so a clash it causes is said at that value.
+export fn judged_mark() -> bool { true }
+
+export fn reads_mark() -> SyntaxMark { .Reads }
+
+export fn matches_mark() -> SyntaxMark { .Matches }
+
+export fn fills_mark() -> SyntaxMark { .Fills }
+
+export fn defaults_mark() -> SyntaxMark { .Defaults }
+
+export fn shares_mark() -> SyntaxMark { .Shares }
+
+export fn is_mark() -> SyntaxMark { .Is }
+
+export fn when_guard(p: List<string>) -> SyntaxGuard { SyntaxGuard { parts: p, when: true } }
+
+export fn unless_guard(p: List<string>) -> SyntaxGuard { SyntaxGuard { parts: p, when: false } }
+
+/// A guard's part as written: its own (`named`), or one of the node beside it (`before.named`, `after.called`).
+export fn guarded_part(n: string, b: string?) -> string { if b == null { n } else { "${n}.${b!}" } }
+
+export fn called_tail(r: SyntaxSideWritten, p: SyntaxNameWritten?) -> SyntaxTail { .Call(r, p) }
+
+export fn part_named(p: string) -> SyntaxNameWritten { .Part(p) }
+
+export fn word_named(w: string) -> SyntaxNameWritten { .Word(w) }
+
+export fn part_tail(p: string) -> SyntaxTail { .Part(p) }
+
+export fn spread_tail() -> SyntaxTail { .Spread }
+
+export fn args_tail(a: List<SyntaxSideWritten>) -> SyntaxTail { .Args(a) }
+
+export fn nullable_mark() -> bool { true }
+
+/// The left side the name `n` and its tail `t` write.
+export fn left_of(n: string, t: SyntaxTail?) -> SyntaxSideWritten { side_of(n, t) }
+
+/// A spread over `a` (`*<expr>`): what a `..` hands a rest seat, spelled as no program can name a type.
+export fn spread_of(a: SyntaxSideWritten) -> SyntaxSideWritten { .Term(.Made(SPREAD, [a.term()])) }
+
+/// The constructor a spread wears in the notation and in every term: `*`.
+export const SPREAD: SyntaxHead = SyntaxHead.Named("*", [])
+
+/// The right side the name `n`, its tail `t` and perhaps a `?` write.
+export fn right_of(n: string, t: SyntaxTail?, q: bool?) -> SyntaxSideWritten {
+    let side = side_of(n, t)
+    if q == null { return side }
+    .Term(.Nullable(side.term()))
+}
+
+/// The right side a head standing in a package writes (`@std.time.TimedOut`): the package `k` with each word after it
+/// but the last, dotted; the type by the last word, over the arguments `a`, nullable where `q` marks it.
+export fn standing_of(k: string, p: List<string>, a: SyntaxTail?, q: bool?) -> SyntaxSideWritten {
+    let made = SyntaxTermWritten
+        .Made(
+            SyntaxHead.Named(p.last()!, [[k].concat(p.take(p.length - 1)).join(".")]),
+            a?.terms() ?? [],
+        )
+    .Term(if q == null { made } else { .Nullable(made) })
+}
+
+impl SyntaxTail {
+    /// The terms its arguments write; none for any other tail.
+    fn terms() -> List<SyntaxTermWritten> {
+        match self { .Args(args) -> args.map(it.term()), rest -> [] }
+    }
+}
+
+/// The side the name `n` and its tail `t` write: `member(…)` or `method(…)` a member, `rule.part` an inner part, else a
+/// term — a spread, a constructor over its arguments, or the name alone.
+fn side_of(n: string, t: SyntaxTail?) -> SyntaxSideWritten {
+    let tail? = t else { return .Term(named_term(n)) }
+    match tail {
+        .Call(receiver, name) -> when {
+            name == null -> .Applied(n, receiver)
+            n == SEAT -> .Seat(receiver, name!)
+            _ -> .Member(receiver, name!, n == METHOD)
+        },
+        .Part(part) -> .Inner(n, part),
+        .Spread -> .Term(.Spread(n)),
+        .Args(_) -> .Term(.Made(head_named(n), tail.terms())),
+    }
+}
+
+/// The word that calls a member rather than reading it: `method(receiver, name)`.
+const METHOD: string = "method"
+
+/// The word that names the seat a value fills: `seat(value, name)`.
+const SEAT: string = "seat"
+
+/// The name `n` as a term: a variable where it is one capital letter, the notation's own spelling of one; a name else.
+export fn named_term(n: string) -> SyntaxTermWritten {
+    if n.length == 1 && CAPITALS.contains(n) { .Var(n) } else { .Made(head_named(n), []) }
+}
+
+/// The letters a variable is spelled by.
+const CAPITALS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+impl SyntaxSideWritten {
+    /// The name it is where it is a name alone — a part, `it`, a type with no arguments; none for any other side.
+    fn word() -> string? {
+        match self { .Term(t) -> t.word(), _ -> null }
+    }
+
+    /// Whether it is a variable alone, which only links what it meets.
+    fn variable() -> bool {
+        match self { .Term(t) -> t.variable(), _ -> false }
+    }
+
+    /// Whether a fill into it says what a node is — it names `it` or a variable, inference — rather than checking what
+    /// the context wants.
+    fn infers() -> bool {
+        match self { .Term(t) -> t.names().contains("it") || t.has_variable(), _ -> false }
+    }
+
+    /// The term a term side is; a member or an inner part read as a term is open.
+    fn term() -> SyntaxTermWritten {
+        match self { .Term(t) -> t, _ -> SyntaxTermWritten.Var("_") }
+    }
+
+    /// The names a term side is written in; none for any other side.
+    fn names() -> List<string> {
+        match self { .Term(t) -> t.names(), _ -> [] }
+    }
+}
+
+/// What a node lowers to: ONE emission verb, named, over its arguments — the template is data, the verb behavior.
+export type SyntaxLowers = { verb: string, args: List<SyntaxLowerArg>, unless: List<string> = [], when: List<string> = [] }
+
+/// A verb's argument: a part of the node, by the name its view reads it by (`left`), or a constant (`Add`) — a
+/// capitalized name, as a constraint's variable is.
+export enum SyntaxLowerArg {
+    Part(name: string)
+    Const(name: string)
+}
+
+/// The lowering notation: `verb(argument, …)`.
+export grammar lower {
+    lowered = v:NAME "(" ( a:arg ( "," a:arg )* ","? )? ")" ( g:guard )* -> lowered_of(v, a, g)
+    arg = n:NAME ( "." b:NAME )? -> arg_of(n, b)
+    guard = "when" p:guarded ( "," p:guarded )* -> when_guard(p)
+        | "unless" p:guarded ( "," p:guarded )* -> unless_guard(p)
+    guarded = n:NAME ( "." b:NAME )? -> guarded_part(n, b)
+}
+
+export fn lowered_of(v: string, a: List<SyntaxLowerArg>, g: List<SyntaxGuard>) -> SyntaxLowers {
+    SyntaxLowers { verb: v, args: a, unless: guarded(g, false), when: guarded(g, true) }
+}
+
+/// What a node means: ONE meaning fn, named, over its arguments — an inline fn whose pasted body is the node's
+/// behavior.
+export type SyntaxMeans = { verb: string, args: List<SyntaxLowerArg>, unless: List<string> = [], when: List<string> = [] }
+
+/// The meaning notation: `verb(argument, …)`, with the same guards a lowering has.
+export grammar means {
+    meant = v:NAME "(" ( a:arg ( "," a:arg )* ","? )? ")" ( g:guard )* -> meant_of(v, a, g)
+    arg = n:NAME ( "." b:NAME )? -> arg_of(n, b)
+    guard = "when" p:guarded ( "," p:guarded )* -> when_guard(p)
+        | "unless" p:guarded ( "," p:guarded )* -> unless_guard(p)
+    guarded = n:NAME ( "." b:NAME )? -> guarded_part(n, b)
+}
+
+export fn meant_of(v: string, a: List<SyntaxLowerArg>, g: List<SyntaxGuard>) -> SyntaxMeans {
+    SyntaxMeans { verb: v, args: a, unless: guarded(g, false), when: guarded(g, true) }
+}
+
+/// A name as an argument: a constant where it is capitalized, else a part — of the node beside its own where it is
+/// `before.part` or `after.part`.
+export fn arg_of(n: string, b: string?) -> SyntaxLowerArg {
+    let c = n.char_code(0)
+    if b == null && c >= 65 && c <= 90 { SyntaxLowerArg.Const(n) } else { SyntaxLowerArg.Part(guarded_part(n, b)) }
+}
+
+/// The parts `guards` name whose guard is `when` (a part that must stand), or `unless` (one that may not).
+fn guarded(guards: List<SyntaxGuard>, standing: bool) -> List<string> { [p for x in guards if x.when == standing for p in x.parts] }
+
+/// Names the nodes a part reaches each define for what they hold, as written: `it in argument when called,
+/// before.named` — the names, the part, and the guards, each part of the node or of the node beside it.
+export type SyntaxBindsIn = { names: List<string>, part: string, unless: List<string> = [], when: List<string> = [] }
+
+/// The binding notation: `names in part`, then guards.
+export grammar binding {
+    bound = n:NAME ( "," n:NAME )* "in" p:NAME ( g:guard )* -> bound_of(n, p, g)
+    guard = "when" p:guarded ( "," p:guarded )* -> when_guard(p)
+        | "unless" p:guarded ( "," p:guarded )* -> unless_guard(p)
+    guarded = n:NAME ( "." b:NAME )? -> guarded_part(n, b)
+}
+
+export fn bound_of(n: List<string>, p: string, g: List<SyntaxGuard>) -> SyntaxBindsIn {
+    SyntaxBindsIn { names: n, part: p, unless: guarded(g, false), when: guarded(g, true) }
+}

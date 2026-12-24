@@ -1,0 +1,217 @@
+//! WHERE A PARSE FAILS: every place in a language's rules where input can go wrong, derived from the rules — a token
+//! that must stand where nothing chose it, a choice that must take a branch — each with what it expected there, an
+//! input that fails there (found among the fuzzer's broken sources), and the words its author gave it (a rule's `say`).
+//! A place with no example, or no words, says so: the list is the author's checklist (Menhir's `.messages`).
+use set.{distinct_lists}
+use green.{SyntaxTree}
+use parser.{DEPTH, SyntaxParser, SyntaxRules}
+use steps.{SyntaxRuleId, SyntaxStep, firsts}
+use syntax.{syntax}
+
+/// A place a parse can fail: its rule, the token kinds it expected, an input failing there, and what is said there.
+export type SyntaxFailure = { rule: string, expected: List<string>, example: string?, words: string? }
+
+/// A place in a rule where a parse can fail, by what it expected there; an input met failing there, where one was.
+type SyntaxPlace = { rule: SyntaxRuleId, expected: List<int>, source: string = "" }
+
+/// What a step does where nothing has read its first token: fail, wanting one of `expected`, or enter a rule.
+enum SyntaxOpening {
+    Fails(expected: List<int>)
+    Enters(rule: SyntaxRuleId)
+}
+
+impl SyntaxOpening {
+    fn fails() -> List<int>? { match self { .Fails(expected) -> expected, _ -> null } }
+
+    fn enters() -> SyntaxRuleId? { match self { .Enters(rule) -> rule, _ -> null } }
+}
+
+impl SyntaxRules {
+    /// Every place a parse can fail, rule by rule — the start's last, wanting the end — by what it expected there.
+    fn places() -> List<SyntaxPlace> {
+        let open = self.entered_open()
+        [SyntaxPlace { rule: r, expected: e } for r in 0..self.rules.length for e in distinct_lists(
+            [f! for o in self.openings(self.rules[r], !open.contains(r)) for f in [o.fails()] if f != null],
+        )]
+            .concat([SyntaxPlace { rule: self.start, expected: [self.kinds.length - 1] }])
+    }
+
+    /// Why a rule's words can never be said: a `say` naming a token none of its rule's places wants.
+    fn unsaid(lang: syntax) -> List<string> {
+        let places = self.places()
+        [unsaid_words(r.name, s.expected) for i, r in lang.rules for s in r.says if s.expected != "" &&
+            !places.any(it.rule == i && it.expected.any(self.kinds[it] == s.expected))]
+    }
+
+    /// The rules a parse can enter where nothing has read their first token: the start, and each one any rule's body
+    /// enters so, that body read open where its rule is — read to a fixed point.
+    fn entered_open() -> List<SyntaxRuleId> {
+        mut open = [self.start]
+        while true {
+            let more = [r! for b in 0..self.rules.length for o in self.openings(self.rules[b], !open.contains(b)) for r in [o.enters()] if r != null && !open.contains(r!)]
+            if more.is_empty() { return open }
+            open = open.concat([more[i] for i in 0..more.length if more.index_of(more[i]) == i])
+        }
+        open
+    }
+
+    /// What `step` does where nothing has read its first token: each place it can fail, and each rule it enters.
+    /// `guarded` where what chose the step already read that token.
+    fn openings(step: SyntaxStep, guarded: bool) -> List<SyntaxOpening> {
+        match step {
+            .Token(id) -> if guarded { [] } else { [SyntaxOpening.Fails([id])] },
+            .Rule(id, _call) -> if guarded { [] } else { [SyntaxOpening.Enters(id)] },
+            .Seq(items, _follows) -> [o for i in 0..items.length for o in self.openings(items[i], guarded && i == 0)],
+            .Choice(branches, firsts, empty, _ordered, _decision) -> if guarded || empty {
+                []
+            } else {
+                [
+                    SyntaxOpening
+                        .Fails(kinds_in_order(firsts.flat_map(it.members()), self.kinds.length)),
+                ]
+            }
+                .concat(branches.flat_map((b) -> self.openings(b, true))),
+            .Label(_id, item) -> self.openings(item, guarded),
+            .Many(item, _first) or .Maybe(item, _first) -> self.openings(item, true),
+            .Sep(item, _first, _anchor, ended) -> self.openings(item, true).concat(if ended { [] } else { self.openings(item, false) }),
+            .Fold(operand, _rule, _tiers, _right, _joins) -> self.openings(operand, guarded).concat(self.openings(operand, false)),
+        }
+    }
+}
+
+impl SyntaxParser {
+    /// Every place a parse of this language can fail, rule by rule, an example sought among `n` made sources' broken
+    /// twins at a time, and the words `lang`'s rules give each.
+    fn failures(lang: syntax, n: int = 200) -> List<SyntaxFailure> {
+        let places = SyntaxRules {
+            kinds: self.lexicon.names,
+            rules: self.rules,
+            names: self.names,
+            start: self.start,
+        }
+            .places()
+        let met = self.sought(places, n)
+        places.map((p) -> self.failure(lang, p, met))
+    }
+
+    /// What is said of the error entry `e` of `t`: the words `lang` gives the place it stands in, else what it wanted.
+    fn said(lang: syntax, t: SyntaxTree, e: int) -> string {
+        let expected = kinds_in_order(t.note(e), self.lexicon.width())
+        let rule = t.rule_around(e)
+        let words = if rule == null { null } else { worded(lang, rule!, expected.map(self.lexicon.names[it])) }
+        let near = if rule == null { [] } else { self.rules[rule!].within().map(it.rule_id()).filter(it != null).map(it!) }
+        let said = self.kept(lang, t, e, expected) ?? words ?? if expected.is_empty() { too_deep() } else { "expected ${self.wanted(expected, t.rule_entered(e), near).join(" or ")}" }
+        if t.guessed(e) { past_look_ahead(said) } else { said }
+    }
+
+    /// What is said where a failure wanting one of `expected` met a word the language keeps that a token it wanted would
+    /// read: the word is no such token. None where it met no such word.
+    fn kept(lang: syntax, t: SyntaxTree, e: int, expected: List<int>) -> string? {
+        let found? = t.met_at(e) else { return null }
+        let run? = self.kept_for(lang, t, found, expected) else { return null }
+        kept_word(t.token_text(t.place(found)), run)
+    }
+
+    /// The word the language keeps that the error entry `e` of `t` met where a token it wanted would read it; none where
+    /// it met no such word.
+    fn kept_at(lang: syntax, t: SyntaxTree, e: int) -> string? {
+        let found? = t.met_at(e) else { return null }
+        if self.kept_for(lang, t, found, kinds_in_order(t.note(e), self.lexicon.width())) == null { return null }
+        t.token_text(t.place(found))
+    }
+
+    /// The token among `expected` that would read the kept word the token entry `found` of `t` is; none where it is none.
+    fn kept_for(lang: syntax, t: SyntaxTree, found: int, expected: List<int>) -> string? {
+        let kind = t.kind(found)
+        let runs = [n for n, words in lang.keyword_runs() if words.contains(kind)]
+        expected.map(self.lexicon.names[it]).find((n) -> runs.contains(n))
+    }
+
+    /// The kinds `kinds` named in as few words as say them. A want of most of what a rule may start with, and of nothing
+    /// else, is a want of that rule, named so: the rule `entered` — the one the parse had entered and read nothing of —
+    /// else the narrowest `near` calls. Otherwise each rule whose every possible first token is among them, and that
+    /// starts more than two, by its name — of those `near` calls first, the widest first, a rule the start is not before
+    /// the start — then each kind left by its own.
+    fn wanted(kinds: List<int>, entered: SyntaxRuleId?, near: List<SyntaxRuleId>) -> List<string> {
+        let starts = firsts(self.rules, self.lexicon.names.length).firsts.map(it.members())
+        let wants = (r: SyntaxRuleId) -> kinds.length > 2 &&
+            kinds.all((k) -> starts[r].contains(k)) &&
+            kinds.length * 2 >= starts[r].length
+        let whole = [r! for r in [entered] if r != null && wants(r!)].first() ?? near
+            .filter(wants)
+            .min_by(starts[it].length)
+        let called? = whole else { return self.named_by(kinds, starts, near) }
+        ["`${self.names[self.origins[called]]}`"]
+    }
+
+    /// `kinds` named as `wanted` names them, `starts` each rule's possible first tokens.
+    fn named_by(kinds: List<int>, starts: List<List<int>>, near: List<SyntaxRuleId>) -> List<string> {
+        let fitting = [r for r in 0..self.rules.length if starts[r].length > 2 && starts[r].all((k) -> kinds.contains(k))]
+        let nearest = fitting.filter((r) -> near.contains(r))
+        let among = if nearest.is_empty() { fitting } else { nearest }
+        let most = among.map(starts[it].length).max() ?? 0
+        let widest? = among.find(starts[it].length == most && it != self.start) ?? among
+            .find(starts[it].length == most) else {
+            return kinds.map(self.lexicon.names[it])
+        }
+        ["`${self.names[self.origins[widest]]}`"]
+            .concat(self.named_by(kinds.filter((k) -> !starts[widest].contains(k)), starts, near))
+    }
+
+    /// The places parses met failing, sought among made sources and their broken twins — `n` at a time, from one seed
+    /// after another, until every one of `places` is met or ten rounds are spent.
+    fn sought(places: List<SyntaxPlace>, n: int) -> List<SyntaxPlace> {
+        mut met: List<SyntaxPlace> = []
+        mut seed = 1
+        while seed <= 10 &&
+            !places.all((p) -> met.any(it.rule == p.rule && it.expected == p.expected)) {
+            met = met.concat(self.sources(n, seed).flat_map(self.met))
+            seed = seed + 1
+        }
+        met
+    }
+
+    /// `place` as its author reads it: the first input met failing there, and the words `lang` gives it.
+    fn failure(lang: syntax, place: SyntaxPlace, met: List<SyntaxPlace>) -> SyntaxFailure {
+        let expected = place.expected.map(self.lexicon.names[it])
+        SyntaxFailure {
+            rule: self.names[place.rule],
+            expected: expected,
+            example: met.find(it.rule == place.rule && it.expected == place.expected)?.source,
+            words: worded(lang, place.rule, expected),
+        }
+    }
+
+    /// Each place a parse of `source` failed: the rule its error stood in, and what it expected.
+    fn met(source: string) -> List<SyntaxPlace> {
+        let t = self.parsed(source)
+        [SyntaxPlace {
+            rule: r!,
+            expected: kinds_in_order(t.note(e), self.lexicon.width()),
+            source: source,
+        } for e in t.errors() for r in [t.rule_around(e)] if r != null]
+    }
+
+}
+
+/// `kinds` once each, in order, of `width` kinds.
+fn kinds_in_order(kinds: List<int>, width: int) -> List<int> { [k for k in 0..width if kinds.contains(k)] }
+
+/// The words `lang`'s rule `rule` gives a failure wanting one of `expected`: its first `say` naming one, or naming none.
+fn worded(lang: syntax, rule: SyntaxRuleId, expected: List<string>) -> string? {
+    lang.rules[rule].says.find((s) -> s.expected == "" || expected.contains(s.expected))?.words
+}
+
+// ── voices ──
+
+fn unsaid_words(rule: string, expected: string) -> string {
+    "`${rule}` says what to say wanting ${expected}, and nowhere does it want ${expected} — name a token it wants there, or leave `expected` out"
+}
+
+fn kept_word(word: string, run: string) -> string { "`${word}` is one of the language's own words, and cannot stand as a ${run}" }
+
+fn past_look_ahead(said: string) -> string {
+    "${said} — what stands before it can be read in more than one way for longer than is looked ahead, and the first way was taken; write it in smaller parts"
+}
+
+fn too_deep() -> string { "nested too deeply to read — past ${DEPTH} rules under way at once" }

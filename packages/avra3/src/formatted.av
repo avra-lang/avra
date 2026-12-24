@@ -1,0 +1,175 @@
+//! `avra3 fmt [path…]` — every source at or below each path held to its canonical text, over the machine's store. A file
+//! is parsed and never typed, printed from its grammar (`AvraPackage.formatted`), the files dealt across the
+//! machine's cores. One that does not parse, or whose text would not read as the same source, is told and never written.
+use @std.avra.items.{AvraSourceFile}
+use @std.avra.importing.{imports_ahead}
+use @std.avra.package.{AvraPackage, formatted_ahead}
+use @std.engine.apart.{apart}
+use @std.engine.engine.{EngineDefinition, in_force}
+use @std.engine.store.{EngineStore}
+use @std.io.{is_file, list_dir, write_text}
+use @std.path.{dir_of, joined_path, relative_path}
+use @std.process.at_once.{cores_at_once}
+use check.{entered, manifest_home}
+use fmt_voices.{FMT_NO_SOURCE, FMT_UNKEPT, FMT_UNWRITTEN, fmt_told}
+use named.{named_at}
+use work.{absolute, floor_placed}
+
+/// What a format keeps between runs, its frontier in the machine's store.
+const FORMATTED: string = "fmt"
+
+/// The name a source in no package goes by.
+const LONE: string = "lone"
+
+/// What a format does with a canonical text: says it, tells the file where the two differ, or writes it there too.
+export enum FmtMode {
+    Say
+    Check
+    Write
+}
+
+/// A source asked its canonical text: where it stands, and what it is of its package.
+type FmtSource = { at: string, package: AvraPackage, file: AvraSourceFile }
+
+/// What a format found: how many files it read, each canonical text where they were asked to be said, each file that
+/// differs from its own, and why each that has none has none.
+export type FmtReport = { files: int, texts: List<string>, differs: List<string>, refused: List<string> }
+
+impl FmtReport {
+    /// This report as one line.
+    fn summary(mode: FmtMode) -> string {
+        "${self.files} files, ${self.differs.length} ${if mode is .Write { "written" } else { "differing" }}, ${self.refused.length} refused"
+    }
+
+    /// The status it ends a format with: 0 where every file stands as its canonical text, or was written so.
+    fn status(mode: FmtMode) -> int {
+        if self.refused.is_empty() && (self.differs.is_empty() || !(mode is .Check)) { 0 } else { 1 }
+    }
+}
+
+/// Every source at or below each of `paths`, seen from `here`, held to its canonical text, its std packages under `std`,
+/// in one engine over the store `store` opens; the first path that holds none, where one does.
+export fn formatted_at(
+    paths: List<string>,
+    here: string,
+    mode: FmtMode,
+    std: string,
+    store: fn() -> dyn EngineStore,
+    definitions: List<EngineDefinition>,
+) -> Result<FmtReport, string> {
+    let found = paths.map((p) -> sources_at(absolute(p)))
+    let none = found.find_index(it.is_empty())
+    if none != null { return .Err(fmt_told(FMT_NO_SOURCE, paths[none!])) }
+    let files = found.flatten().distinct()
+    mut report = FmtReport { files: files.length, texts: [], differs: [], refused: [] }
+    // what one path's format learned is kept by that path: a file's never takes up its tree's
+    let kept_by = if paths.length == 1 { absolute(paths[0]) } else { here }
+    for round, held in rounds_of(files) {
+        let next = apart(
+            store,
+            definitions,
+            "${FORMATTED} ${round}",
+            [kept_by],
+            // a format parses alone: no input it reads is the process's
+            (_root, run) -> run(),
+            (_root) -> formatted_in(held, here, mode, std),
+            named: named_at,
+        )
+            .first()!
+        report.texts.extend(next.texts)
+        report.differs.extend(next.differs)
+        report.refused.extend(next.refused)
+    }
+    .Ok(report)
+}
+
+/// `files` dealt into rounds, an engine each: an engine places a package's name at one directory, so of the packages of one
+/// name each has a round of its own.
+fn rounds_of(files: List<string>) -> List<List<string>> {
+    let homes = files.map((f) -> home_of(f))
+    mut named: Map<string, int> = {}
+    mut round: Map<string, int> = {}
+    for r in homes.distinct() {
+        let name = name_at(r)
+        let nth = named.get(name) ?? 0
+        round.set(r, nth)
+        named.set(name, nth + 1)
+    }
+    [[f for i, f in files if round.get(homes[i])! == k] for k in 0..named.values().max() ?? 0]
+}
+
+/// What one round of a format found.
+type FmtRound = { texts: List<string>, differs: List<string>, refused: List<string> }
+
+/// The files `files`, seen from `here`, no two of their packages of one name, held to their canonical texts in the engine in
+/// force.
+fn formatted_in(files: List<string>, here: string, mode: FmtMode, std: string) -> FmtRound {
+    let sources = sources_placed(files, std)
+    formatted_ahead(sources.map((s) -> s.package.in_package(s.file)), cores_at_once())
+    mut report = FmtRound { texts: [], differs: [], refused: [] }
+    for s in sources {
+        let shown = relative_path(here, s.at)
+        match s.package.formatted(s.file) {
+            .Canonical -> { if mode is .Say { report.texts.push(s.package.text(s.file)) } },
+            .Text(text) -> {
+                report.differs.push(shown)
+                match mode {
+                    .Say -> report.texts.push(text),
+                    .Check -> {},
+                    .Write -> { if !written(s.at, text) { report.refused.push(fmt_told(FMT_UNWRITTEN, shown)) } },
+                }
+            },
+            .Unread or .Unkept -> report.refused.extend(s.unprinted(shown)),
+        }
+    }
+    report
+}
+
+/// Whether `text` was written at `at`.
+fn written(at: string, text: string) -> bool { match write_text(at, text) { .Ok(_) -> true, .Err(_) -> false } }
+
+impl FmtSource {
+    /// Why this source, shown as `shown`, has no canonical text: what it does not read, else the printer's own fault.
+    fn unprinted(shown: string) -> List<string> {
+        let unread = self.package.unread(self.file)
+        if unread.is_empty() { [fmt_told(FMT_UNKEPT, shown)] } else { unread.map((s) -> self.package.placed_said(self.file, s).told()) }
+    }
+}
+
+/// Each of `files` in the nearest package above it, each package placed once, its std packages under `std`; one in no
+/// package stands in one of its own.
+fn sources_placed(files: List<string>, std: string) -> List<FmtSource> {
+    floor_placed(std)
+    mut packages: Map<string, AvraPackage> = {}
+    for r in files.map((f) -> home_of(f)).distinct() { packages.set(r, package_at(r)) }
+    let sources = [FmtSource {
+        at: f,
+        package: packages.get(r)!,
+        file: AvraSourceFile.Written(relative_path(r, f)),
+    } for f in files for r in [home_of(f)]]
+    // a package's imports are read off its files: each parsed here, on every core, and nowhere again
+    imports_ahead(sources.map((s) -> s.package.in_package(s.file)), cores_at_once())
+    for p in packages.values() { p.place_reached(std) }
+    // a package that stands among the files lies where they do, wherever another said it does
+    for r, p in packages { in_force().place(p.name, r) }
+    sources
+}
+
+/// The directory of the package the file `at` lies in: the nearest above it holding a manifest, else its own.
+fn home_of(at: string) -> string { manifest_home(at) ?? dir_of(at) }
+
+/// The package at `root`, under its name.
+fn package_at(root: string) -> AvraPackage { AvraPackage.lying_at(name_at(root), root) }
+
+/// The name the manifest at `root` gives its package.
+fn name_at(root: string) -> string { named_at(root) ?? LONE }
+
+/// The source at `at`, or every one at or below it.
+fn sources_at(at: string) -> List<string> {
+    if is_file(at) { return [at] }
+    let entries = list_dir(at) catch []
+    [f for n in entries for f in if n.ends_with(SOURCE) { [joined_path(at, n)] } else if entered(at, n) { sources_at(joined_path(at, n)) } else { [] }]
+}
+
+/// What an Avra source's name ends with.
+const SOURCE: string = ".av"

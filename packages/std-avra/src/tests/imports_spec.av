@@ -1,0 +1,208 @@
+// What a file imports within its package, and whether it is there: a module and a name, each said where it is missing,
+// and a private name read only by its module's own tests.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use declarations.{AvraRefusal}
+use features.declarations.offers.{AvraPackage as OfferedPackage}
+use imports.{AvraModuleStanding, no_module, own_reader, said_of}
+use items.{AvraItem, items_of}
+
+/// The laws the imports of the package `pairs` lists break, each said as `shown` says it.
+fn broken(pairs: List<string>, shown: fn(AvraRefusal) -> string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(pairs)
+    [shown(r) for at, f in P.sources() for r in said_of(at, P.own_imports_refused(f))].join(" / ")
+}
+
+/// The laws `pairs`' imports break, under the root `src`.
+fn refused(pairs: List<string>) -> string { broken(pairs, (r) -> "${r.file}: ${r.voice.said} (${r.voice.help ?? ""})") }
+
+/// The kind and law `pairs`' imports break, under the root `src`.
+fn kinds(pairs: List<string>) -> string { broken(pairs, (r) -> "${r.voice.kind?.word ?? ""} ${r.voice.said}") }
+
+/// How many times what the file `src/a.av` imports is judged again, and what one more private fn in the module it takes
+/// `x` from makes of the answer.
+fn judged_again(more: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(["src/a.av", "use b.{x}", "src/b.av", "export fn x() {}\n"])
+    let _ = P.package_said()
+    let before = ctx.engine.worked().length
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/b.av"), "export fn x() {}\n${more}")
+    let _ = P.package_said()
+    let worked = ctx.engine.worked().drop(before)
+    "${worked.filter(it.ends_with("module_offers")).length} ${worked.filter(it.ends_with("file_said")).length}"
+}
+
+spec "imports — read" {
+    then "the path and the names, and none local from another package" {
+        let i = items_of("use a.b.{x, y}\nuse @std.io.{read}")
+            .filter((t: AvraItem) -> t.face.local_import() != null)
+            .map((t: AvraItem) -> t.face.local_import()!)
+        same("${i.length} ${i[0].path.join(".")} ${i[0].names.join(",")}", "1 a.b x,y")
+    }
+    then "another package's: its name as a `use` spells it, the module within it, the names" {
+        let i = items_of("use @std.http.server.{served}")[0].face.import!
+        same("${i.package!} ${i.path.join(".")} ${i.names.join(",")}", "@std.http server served")
+    }
+}
+
+spec "imports — the laws" {
+    then "a module the package does not have" {
+        same(
+            refused(["src/a.av", "use b.{x}"]),
+            "0: no module `b` in this package (a module is a file, or a directory below its sources' root)",
+        )
+    }
+    then "the sources' root's module, missing, is said as the root with no file" {
+        same(
+            [no_module(null, ""), no_module("@x", "")].map(it.said).join(" / "),
+            "this package has no file at its sources' root / `@x` has no file at its sources' root",
+        )
+    }
+    then "a name the module does not declare" {
+        same(
+            refused(["src/a.av", "use b.{x}", "src/b.av", "export fn y() {}"]),
+            "0: `b` declares no `x` (a `use` takes a name its module declares)",
+        )
+    }
+    then "a private name, from outside the module" {
+        same(
+            refused(["src/a.av", "use b.{x}", "src/b.av", "fn x() {}"]),
+            "0: `b` keeps `x` private (only its module's own tests read a private name; `export` it to share it)",
+        )
+    }
+    then "but read by its own tests, and a directory module's tests, and an exported name by anyone" {
+        same(
+            refused(
+                [
+                    "src/tests/t.av",
+                    "use b.{x}",
+                    "src/b.av",
+                    "fn x() {}",
+                    "src/m/k.av",
+                    "fn y() {}\nexport fn z() {}",
+                    "src/m/tests/u.av",
+                    "use m.{y}",
+                    "src/a.av",
+                    "use m.{z}",
+                ],
+            ),
+            "",
+        )
+    }
+    then "a directory's tests read the private names of a file standing in it, and of none below it" {
+        same(
+            refused(
+                [
+                    "src/m/k.av",
+                    "fn y() {}",
+                    "src/m/n/j.av",
+                    "fn z() {}",
+                    "src/m/tests/u.av",
+                    "use m.k.{y}\nuse m.n.j.{z}",
+                ],
+            ),
+            "2: `m.n.j` keeps `z` private (only its module's own tests read a private name; `export` it to share it)",
+        )
+    }
+    then "a root's tests read no directory module's private names" {
+        same(
+            refused(["src/tests/t.av", "use m.{y}", "src/m/k.av", "fn y() {}"]),
+            "0: `m` keeps `y` private (only its module's own tests read a private name; `export` it to share it)",
+        )
+    }
+}
+
+spec "imports — what cannot be known is not said" {
+    then "a module holding a generator may mint the name: nothing is said" {
+        same(
+            refused(["src/a.av", "use b.{made}", "src/b.av", "@derive(Thing)\nexport type T = int"]),
+            "",
+        )
+    }
+    then "a module a head of whose file does not parse: nothing is said" {
+        same(refused(["src/a.av", "use b.{x}", "src/b.av", "fn ( {"]), "")
+    }
+}
+
+spec "imports — a module's own tests" {
+    then "standing directly in the sources root's tests, read the package root's private names, and nested below them do not" {
+        let root = AvraModuleStanding { file_in: null, directory: true, known: true }
+        same(
+            ["src/tests/t.av", "src/tests/deep/u.av"]
+                .map((p) -> "${own_reader(p, "src", "", root).reads_private()}")
+                .join(" "),
+            "true false",
+        )
+    }
+    then "read its private names, but not names it never declares" {
+        same(
+            refused(["src/tests/t.av", "use b.{x, y}", "src/b.av", "fn x() {}"]),
+            "0: `b` declares no `y` (a `use` takes a name its module declares)",
+        )
+    }
+}
+
+spec "imports — asked by the name taken" {
+    then "a fn come beside the one taken moves what its module offers and its own file's laws, never the importer's" {
+        same(judged_again("fn y() {}\n"), "1 1")
+    }
+}
+
+spec "imports — module names" {
+    then "only a file's own `.av` ends its name: a directory or a file named with `.av` inside keeps it" {
+        same(
+            refused(
+                [
+                    "src/a.av",
+                    "use x.avid.{f}\nuse my.avatar.{g}",
+                    "src/x.avid/k.av",
+                    "export fn f() {}",
+                    "src/my.avatar.av",
+                    "export fn g() {}",
+                ],
+            ),
+            "",
+        )
+    }
+}
+
+spec "imports — a misspelled rule handle" {
+    then "is refused by the imports.no_name row" {
+        same(
+            kinds(
+                [
+                    "src/a.av",
+                    "use avra.{parse_avra_rule_id_ti}",
+                    "src/avra.av",
+                    "export const parse_avra_rule_id_ty: int = 1",
+                ],
+            ),
+            "imports.no_name `avra` declares no `parse_avra_rule_id_ti`",
+        )
+    }
+}
+
+spec "imports — names against names" {
+    then "a renamed import names what the module declares" {
+        same(
+            refused(["src/a.av", "use b.{f as g, h as f}", "src/b.av", "export fn f() {}"]),
+            "0: `b` declares no `h` (a `use` takes a name its module declares)",
+        )
+    }
+    then "a module named without braces, or with none in them, is judged as a module alone" {
+        same(
+            refused(["src/a.av", "use b\nuse c.{}", "src/b.av", "fn f() {}"]),
+            "0: no module `c` in this package (a module is a file, or a directory below its sources' root)",
+        )
+    }
+    then "a test reading a module the package does not have" {
+        same(
+            refused(["src/tests/t.av", "use nowhere.{x}"]),
+            "0: no module `nowhere` in this package (a module is a file, or a directory below its sources' root)",
+        )
+    }
+}

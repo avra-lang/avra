@@ -1,0 +1,173 @@
+//! Attacks on a quote's holes: where a hole stands in its quote, how many stand together, each seat with each type
+//! of value, and a hole whose own expression is wrong.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.ir.{Ins}
+use @std.test.{same}
+use lowers.{AvraBuilt}
+use package.{AvraPackage, AvraSources}
+
+/// `@std.meta` as a hole fills: a template, code, and one converter per seat and type.
+const META: string = "export enum Node {\n    Template(file: string, at: int, parts: List<string>, fills: List<Node>, definition: string?)\n    Name(text: string)\n    Int(v: int)\n    Many(items: List<Node>)\n}\n\nexport type Code = { node: Node }\n\nexport enum HoleSeat {\n    Expression\n    Name\n    Type\n    Run\n    Statement\n    Members\n}\n\nexport fn fills(.._seats: List<HoleSeat>) {}\n\n@fills(HoleSeat.Expression)\nexport fn int_node(v: int) -> Node { Node.Int(v) }\n\n@fills(HoleSeat.Expression)\nexport fn code_node(c: Code) -> Node { c.node }\n\n@fills(HoleSeat.Name, HoleSeat.Type)\nexport fn name_node(t: string) -> Node { Node.Name(t) }\n\n@fills(HoleSeat.Run)\nexport fn code_nodes(xs: List<Code>) -> Node { Node.Many([x.node for x in xs]) }\n\n@fills(HoleSeat.Members)\nexport fn members_node(xs: List<Code>) -> Node { Node.Many([x.node for x in xs]) }\n"
+
+/// The program asking `gen`, written as `body` over `params` beside the fns `beside`, of `args`, built: what it refuses,
+/// then each fn `gen`'s unit calls and each text it holds.
+fn asked(params: string, body: string, args: string, beside: string = "") -> string {
+    let b = built(params, body, args, beside)
+    let ins = [i for u in b.units if u.symbol.spelled() == "gen@@q.gen/" for i in u.ins]
+    let calls = [c! for i in ins for c in [called(i)] if c != null]
+    let texts = [t! for i in ins for t in [text(i)] if t != null && t != "@q.gen/src/gen.av" && t != "gen"]
+    "${b.refused.map(it.voice.said).join(" | ")} / ${calls.join(" ")} / ${texts.join("|")}"
+}
+
+/// What the program `asked` builds is told to do about what it refuses.
+fn helped(params: string, body: string, args: string) -> string { built(params, body, args, "").refused.map((r) -> r.voice.help ?? "-").join(" | ") }
+
+/// The program asking `gen`, as `asked` says it, built.
+fn built(params: string, body: string, args: string, beside: string) -> AvraBuilt {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META)
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@q.gen").at("src/gen.av"),
+            "use @std.meta.{Code}\n\nexport fn gen(${params}) -> Code { quote { ${body} } }\n${beside}",
+        )
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@q.gen").at("src/main.av"),
+            "use @std.meta.{Code}\nuse gen.{gen}\n\nfn one() -> Code { quote { 1 } }\n\nlet d = gen(${args})\n",
+        )
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    let me = AvraPackage { name: "@q.gen" }
+    me.list(AvraSources { root: "src", paths: ["src/gen.av", "src/main.av"] })
+    me.program("src/main.av")
+}
+
+/// The fn `i` calls, spelled; none where it calls none.
+fn called(i: Ins) -> string? {
+    match i { .Call(_, name, _) -> name.split("@").first(), rest -> null }
+}
+
+/// The text `i` holds; none where it holds none.
+fn text(i: Ins) -> string? {
+    match i { .ConstStr(_, s) -> s, rest -> null }
+}
+
+spec "holes — where a hole stands in its quote" {
+    then "a quote that is one hole cuts into two empty texts around it" { same(asked("n: int", "\${n}", "1"), " / int_node /  | ") }
+    then "a hole first and a hole last each leave an empty text at their end" {
+        same(asked("a: int, b: int", "\${a} + \${b}", "1, 2"), " / int_node int_node /  | + | ")
+    }
+    then "a quote with no hole is one text" { same(asked("", "1 + 2", ""), " /  /  1 + 2 ") }
+}
+
+spec "holes — every seat, every type" {
+    then "code fills an expression" { same(asked("c: Code", "\${c} + 1", "one()"), " / code_node /  | + 1 ") }
+    then "a name's text fills a name" { same(asked("n: string", "1.\${n}", "\"p\""), " / name_node /  1.| ") }
+    then "a name's text fills no expression — a name and a text read alike there" {
+        same(
+            asked("n: string", "\${n}.x", "\"p\""),
+            "a `\${…}` hole standing as `HoleSeat.Expression` takes no `string` /  / ",
+        )
+    }
+    then "a run of code fills a list" { same(asked("xs: List<Code>", "[\${..xs}]", "[one()]"), " / code_nodes /  [|] ") }
+    then "a quote in a hole fills its own holes" { same(asked("n: int", "\${quote { \${n} }}", "1"), " / int_node code_node /  | | | ") }
+    then "a run spread in a record literal splices members" {
+        same(
+            asked("xs: List<Code>", "\${\"P\"} { ..\${xs} }", "[]"),
+            " / name_node members_node / P| | { | } ",
+        )
+    }
+    then "a run spread among a call's arguments stays a run" { same(asked("xs: List<Code>", "f(1, ..\${xs})", "[]"), " / code_nodes /  f(1, |) ") }
+    then "a name's text called fills a name" { same(asked("n: string", "\${n}(1)", "\"p\""), " / name_node /  |(1) ") }
+    then "a member named by a hole holding a call, then called, asks the call" {
+        same(
+            asked(
+                "n: string",
+                "x.\${pick(n)}(1)",
+                "\"p\"",
+                "\nfn pick(s: string) -> string { s }\n",
+            ),
+            " / pick name_node /  x.|(1) ",
+        )
+    }
+    then "code asked `?` of fills the expression the `?` asks" { same(asked("c: Code", "\${c}?", "one()"), " / code_node /  |? ") }
+    then "code fills no name called, and the help says what does: the name's text" {
+        same(
+            "${asked("c: Code", "\${c}(1)", "one()")}; ${helped("c: Code", "\${c}(1)", "one()")}",
+            "a `\${…}` hole standing as `HoleSeat.Name` takes no `Code` /  / ; what stands there is `string` — a name is written as its text, `\${n}`, never as the node `name(n)` makes",
+        )
+    }
+    then "where no name stands the help names what fills the seat alone" { same(helped("b: bool", "\${b}", "true"), "what stands there is `int`, `Code`") }
+    then "a bool fills no expression" {
+        same(
+            asked("b: bool", "\${b}", "true"),
+            "a `\${…}` hole standing as `HoleSeat.Expression` takes no `bool` /  / ",
+        )
+    }
+    then "an int fills no run" {
+        same(
+            asked("n: int", "[\${..n}]", "1"),
+            "a `\${…}` hole standing as `HoleSeat.Run` takes no `int` /  / ",
+        )
+    }
+    then "a name's text in a pattern is the name it binds" {
+        same(
+            asked("n: string", "match 1 { .Ok(\${n}) -> 1, _ -> 2 }", "\"x\""),
+            " / name_node /  match 1 { .Ok(|) -> 1, _ -> 2 } ",
+        )
+    }
+    then "code in a pattern is the pattern it stands for" {
+        same(
+            asked("c: Code", "match 1 { \${c} -> 1, _ -> 2 }", "one()"),
+            " / code_node /  match 1 { | -> 1, _ -> 2 } ",
+        )
+    }
+}
+
+spec "holes — a hole that is a whole statement" {
+    then "stands as an expression where no fill takes it as a statement" { same(asked("n: int", "\${n}", "1"), " / int_node /  | ") }
+}
+
+spec "holes — a template's own text" {
+    then "is never typed — its names read nowhere — while what a hole holds is, and chooses its fill" {
+        same(
+            asked("n: int", "let p: Pair<int> = Pair { a: \${n} }", "1"),
+            " / int_node /  let p: Pair<int> = Pair { a: | } ",
+        )
+    }
+}
+
+spec "holes — a hole whose own expression is wrong" {
+    then "one refusal, of the expression, and no fill asked" {
+        same(
+            asked("n: int", "\${m}", "1"),
+            "`m` is not defined — nothing in scope declares it, and no `use` brings it /  / ",
+        )
+    }
+}
+
+/// Each type the real `@std/meta` fills a name's seat with, by its fills, in the order it declares them.
+fn real_name_fills() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@std.meta").at("src/meta.av"),
+            package_text("../std-meta/src/meta.av"),
+        )
+    let meta = AvraPackage { name: "@std.meta" }
+    meta.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    meta
+        .hole_fills()
+        .filter(it.seat == "HoleSeat.Name")
+        .map(it.takes.head()?.name() ?? "?")
+        .join(" ")
+}
+
+spec "holes — a name's seat in the real `@std/meta`" {
+    then "takes a name's text, a number, and every declaration by its name" {
+        same(real_name_fills(), "string int Type Variant Field Fn Trait Param Named")
+    }
+}

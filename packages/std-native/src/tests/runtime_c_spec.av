@@ -1,0 +1,60 @@
+// The C tests of the runtime, and those of the packages that have some: each is compiled, linked and run.
+use @std.c.{BuildTarget, CPackage, CWay}
+use @std.c.c_tests.{c_tested}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{env}
+use @std.path.{normalized}
+use @std.test.{same}
+use runtime.{RUNTIME_C, runtime_c}
+
+/// The tree this package stands in, which a spec of it runs two directories beneath: whole, as a place is named.
+fn tree() -> string { normalized("${env("PWD") ?? "."}/../..") }
+
+/// What the tests in `directory` of `package` said that failed, linked with `linked` and compiled `way`; "" where all ended
+/// well.
+fn failing(package: string, directory: string, linked: List<CPackage>, way: CWay = CWay {}) -> string {
+    match c_tested(CPackage { name: package, way: way, directories: [directory] }, linked) {
+        .Ok(t) -> t.failed.join("\n"),
+        .Err(why) -> why,
+    }
+}
+
+/// The C of the package `name`.
+fn c_of(name: string, include: List<string> = []) -> CPackage { CPackage { name: name, way: CWay { include: include } } }
+
+/// The runtime as a program links it, told `defines` besides.
+fn plain(defines: List<string> = []) -> CPackage { runtime_c(BuildTarget.Host, true, defines) }
+
+/// An engine every package tested is placed in.
+fn placed() -> Engine {
+    let e = Engine.opened(memory_store(), definitions())
+    e.place(RUNTIME_C, "${tree()}/runtime")
+    for p in ["hash", "io", "process"] { e.place("@std/${p}", "${tree()}/packages/std-${p}") }
+    e
+}
+
+spec "the C tests of the runtime" {
+    ctx engine = placed()
+    let linked = failing(RUNTIME_C, "tests", [plain()])
+    let counting = failing(RUNTIME_C, "tests/census", [plain(["AVRA_CENSUS"])])
+    let beside_io = failing(RUNTIME_C, "tests/io", [c_of("@std/io", ["../../runtime"]), plain()])
+    then "each ends well beside the runtime a program links" { same(linked, "") }
+    then "each ends well beside one that counts" { same(counting, "") }
+    then "each ends well beside @std/io" { same(beside_io, "") }
+}
+
+spec "the C tests of a package" {
+    ctx engine = placed()
+    let hashed = failing(
+        "@std/hash",
+        "src/c/tests",
+        [c_of("@std/hash", ["vendor"]), plain()],
+        CWay { include: ["vendor"] },
+    )
+    let processed = failing("@std/process", "src/c/tests", [c_of("@std/process"), plain()])
+    then "@std/hash's end well" { same(hashed, "") }
+    then "@std/process's end well" { same(processed, "") }
+    then "a directory with none is refused, never passed" { failing("@std/hash", "src/nowhere", []).contains("no C test stands in src/nowhere") }
+}

@@ -1,0 +1,270 @@
+//! HOW A LANGUAGE WRITES A TYPE: the inverse of `SyntaxTree.spelled`, read off the same rules, so what a voice says of a
+//! type is what a program may write. A rule that spells a type says which of its parts hold what (`SyntaxSpells`), its
+//! shape what stands between them, and the language's spacing how close its marks stand. The entry rule is asked first,
+//! then each other rule that spells one: a seat's mark is written as a fn type's seat writes it.
+//!
+//! COST: a walk of a rule's shape for each part of the type, so it is asked only for a voice.
+use printing.{closer_of, wordy}
+use shape.{SyntaxShape, SyntaxSpacing}
+use syntax.{SyntaxSpells, rule, syntax}
+use types.{FN, SyntaxHead, SyntaxType, UNION, void_type}
+
+/// What a part of a rule holds: what its shape writes there and nothing else, a word, or a type — `whole` where it is all
+/// the rule was asked for, so where that part cannot write it neither can the rule.
+enum SyntaxTypePart {
+    Stands
+    Word(text: string)
+    Holds(type: SyntaxType, whole: bool)
+}
+
+/// A token of a written type: its text, and whether it is a mark, no word.
+type SyntaxTypeToken = { text: string, mark: bool }
+
+/// The rules a language writes a type by, the one that writes any first; the marks one may stand under; how its marks
+/// stand; and the constructors no program writes, each read as the last type it is made over.
+export type SyntaxTypeForms = {
+    rules: List<rule>,
+    marks: List<string>,
+    shapes: Map<string, SyntaxShape>,
+    closers: List<string>,
+    spacing: SyntaxSpacing,
+    unwritten: List<SyntaxHead>,
+}
+
+impl syntax {
+    /// How this language writes a type, `entry` the place among its rules of the one that writes any, `unwritten` the
+    /// constructors no program writes. A rule that takes its arguments from a declaration, or learns them from a value,
+    /// writes no type whole.
+    fn type_forms(entry: int, unwritten: List<SyntaxHead> = []) -> SyntaxTypeForms {
+        let spelling = self
+            .rules
+            .filter((r) -> r.spells != null && !r.spells!.parameters && !r.spells!.learned)
+        mut shapes: Map<string, SyntaxShape> = {}
+        for r in self.rules { shapes.set(r.name, r.shape) }
+        SyntaxTypeForms {
+            rules: [self.rules[entry]].concat(spelling),
+            marks: spelling.filter_map(mark_of),
+            shapes: shapes,
+            closers: spelling
+                .flat_map((r) -> r.shape.refs().filter_map((n) -> shapes.get(n)).concat([r.shape]))
+                .flat_map(it.literals())
+                .filter_map(closer_of),
+            spacing: self.spacing,
+            unwritten: unwritten,
+        }
+    }
+}
+
+impl SyntaxTypeForms {
+    /// The type `t` as a program writes it, each constructor named as `named` names it.
+    fn written(t: SyntaxType, named: fn(SyntaxHead) -> string) -> string {
+        let tokens = SyntaxTypeWriter { forms: self, named: named }.tokens(t)
+        [if i > 0 && self.apart(tokens[i - 1], k) { " ${k.text}" } else { k.text } for i, k in tokens]
+            .join("")
+    }
+
+    /// Whether a space stands between the tokens `a` and `b`: none inside a bracket nor before one, and none where the
+    /// language's marks stand close.
+    fn apart(a: SyntaxTypeToken, b: SyntaxTypeToken) -> bool {
+        let close = a.mark && (closer_of(a.text) != null || self.spacing.around.contains(a.text)) ||
+            b.mark &&
+                (self.closers.contains(b.text) ||
+                    !a.mark && closer_of(b.text) != null ||
+                    self.spacing.before.contains(b.text))
+        !close
+    }
+}
+
+/// A type being written: by which forms, and what names a constructor.
+type SyntaxTypeWriter = { forms: SyntaxTypeForms, named: fn(SyntaxHead) -> string }
+
+impl SyntaxTypeWriter {
+    /// The type `t` written by the first rule that writes it; by none — a fn that may be absent — as its parts are.
+    fn tokens(t: SyntaxType) -> List<SyntaxTypeToken> { self.forms.rules.find_map((r) -> self.ruled(r, t)) ?? self.unruled(t) }
+
+    /// The type `whole` where no rule writes it: a nullable as what it holds, in brackets where that is no nullable itself, a
+    /// type of a mark's name over what it marks.
+    fn unruled(whole: SyntaxType) -> List<SyntaxTypeToken> {
+        let t = self.seen(whole)
+        let held? = t.args().first() else { return [word_token(self.word_of(t))] }
+        if t.nullable() {
+            let inner = self.tokens(held)
+            return (if held.nullable() { inner } else { [mark_token("(")].concat(inner).concat([mark_token(")")]) })
+                .concat([mark_token("?")])
+        }
+        let rest = t.args().drop(1).flat_map((a) -> [mark_token(",")].concat(self.tokens(a)))
+        [word_token(self.word_of(t)), mark_token("<")]
+            .concat(self.tokens(held))
+            .concat(rest)
+            .concat([mark_token(">")])
+    }
+
+    /// The type `t`, or what it is made over where no program writes its constructor.
+    fn seen(t: SyntaxType) -> SyntaxType {
+        let head? = t.head() else { return t }
+        if t.args().is_empty() || !self.forms.unwritten.contains(head) { t } else { self.seen(t.args().last()!) }
+    }
+
+    /// The word the type `t` is headed by: its constructor's, or its parameter's.
+    fn word_of(t: SyntaxType) -> string {
+        let head? = t.head() else { return t.spelled() }
+        (self.named)(head)
+    }
+
+    /// The type `t` written by the rule `r`; none where `r` writes no such type.
+    fn ruled(r: rule, t: SyntaxType) -> List<SyntaxTypeToken>? {
+        let s? = r.spells else { return null }
+        self.readings(s, mark_of(r), self.seen(t)).find_map((parts) -> self.shaped(r.shape, parts))
+    }
+
+    /// Each way the parts of a rule spelling types by `s`, under the mark `mark`, may hold the type `t`.
+    fn readings(s: SyntaxSpells, mark: string?, t: SyntaxType) -> List<
+        Map<string, List<SyntaxTypePart>>,
+    > {
+        let marked = mark != null && t.args().length == 1 && t.head()?.plain() == mark
+        if s.of.is_empty() { return [parts! for parts in [self.held(s, mark, t)] if parts != null] }
+        if marked {
+            return [
+                {s.mark: [SyntaxTypePart.Stands], s.of: [SyntaxTypePart.Holds(t.args()[0], false)]},
+            ]
+        }
+        let one = {s.of: [SyntaxTypePart.Holds(t, true)]}
+        if t.head() == UNION { [{s.of: t.args().map((a) -> SyntaxTypePart.Holds(a, false))}, one] } else { [one] }
+    }
+
+    /// What the parts of a rule that names a constructor hold of the type `t`, a nullable and the mark `mark` read off it
+    /// first; none where another nullable, a union or a mark of another rule's is left.
+    fn held(s: SyntaxSpells, mark: string?, t: SyntaxType) -> Map<string, List<SyntaxTypePart>>? {
+        mut parts: Map<string, List<SyntaxTypePart>> = {}
+        let present = if t.nullable() { t.args()[0] } else { t }
+        if t.nullable() { parts.set(s.nullable, [SyntaxTypePart.Stands]) }
+        let marked = mark != null && present.args().length == 1 && present.head()?.plain() == mark
+        let bare = if marked { present.args()[0] } else { present }
+        if marked { parts.set(s.mark, [SyntaxTypePart.Stands]) }
+        let args = bare.args()
+        let over = args.map((a) -> SyntaxTypePart.Holds(a, false))
+        if bare.head() == FN && !args.is_empty() {
+            parts.set(s.fn, [SyntaxTypePart.Stands])
+            parts.set(s.seats, over.take(args.length - 1))
+            if args.last() != void_type() { parts.set(s.answer, over.drop(args.length - 1)) }
+            return parts
+        }
+        if bare.nullable() ||
+            bare.head() == UNION ||
+            self.forms.marks.contains(bare.head()?.plain() ?? "") { return null }
+        parts.set(s.name, [SyntaxTypePart.Word(self.word_of(bare))])
+        parts.set(s.args, over)
+        parts
+    }
+
+    /// The shape `s` written with what `parts` hold, all of it; none where a part cannot write what it holds, or one is
+    /// left over.
+    fn shaped(s: SyntaxShape, parts: Map<string, List<SyntaxTypePart>>) -> List<SyntaxTypeToken>? {
+        mut laying = SyntaxTypeLaying { writer: self, left: parts }
+        let made? = laying.laid(s) else { return null }
+        if laying.left.values().all(it.is_empty()) { made } else { null }
+    }
+}
+
+/// A rule's shape being written, `left` what its parts still hold.
+type SyntaxTypeLaying = { writer: SyntaxTypeWriter, left: Map<string, List<SyntaxTypePart>> }
+
+impl SyntaxTypeLaying {
+    /// The shape `s` written: what may stand only where a part it names holds something.
+    mut fn laid(s: SyntaxShape) -> List<SyntaxTypeToken>? {
+        match s {
+            .Lit(text) -> [SyntaxTypeToken { text: text, mark: !wordy(text) }],
+            .Ref(name) -> if self.holds(name) { self.taken(name, s) } else { self.within(name) },
+            .Label(name, item) -> if self.holds(name) { self.taken(name, item) } else { self.laid(item) },
+            .Without(item, _cut) -> self.laid(item),
+            .Seq(items) -> self.run(items),
+            .Choice(branches, _ordered) -> self.laid(branches.find((b) -> self.awaits(b)) ?? branches[0]),
+            .Maybe(item) -> if self.awaits(item) { self.laid(item) } else { [] },
+            .Many(item) -> self.repeated(item, []),
+            .Sep(item, between, _ended) -> self.repeated(item, between.literals().take(1)),
+            .Fold(_operand, _tiers) -> null,
+        }
+    }
+
+    /// The shapes `items` written one after another.
+    mut fn run(items: List<SyntaxShape>) -> List<SyntaxTypeToken>? {
+        mut out: List<SyntaxTypeToken> = []
+        for i in items {
+            let next? = self.laid(i) else { return null }
+            out = out.concat(next)
+        }
+        out
+    }
+
+    /// The shape `item` written for as long as a part it names holds something, the marks `between` between each two.
+    mut fn repeated(item: SyntaxShape, between: List<string>) -> List<SyntaxTypeToken>? {
+        mut out: List<SyntaxTypeToken> = []
+        while self.awaits(item) {
+            let next? = self.laid(item) else { return null }
+            out = if out.is_empty() { next } else { out.concat(between.map(mark_token)).concat(next) }
+        }
+        out
+    }
+
+    /// Whether the part `name` holds something still.
+    fn holds(name: string) -> bool { !(self.left.get(name) ?? []).is_empty() }
+
+    /// Whether a part the shape `s` names, or one inside it, holds something still.
+    fn awaits(s: SyntaxShape) -> bool {
+        let refs = s.refs()
+        let names = refs.concat(s.label_names())
+        self
+            .left
+            .any(
+                (p) -> !p.value.is_empty() &&
+                    (names.contains(p.key) || refs.contains(p.key.split(".")[0])),
+            )
+    }
+
+    /// The first thing the part `name` holds, written as the shape `item` that stands there writes it.
+    mut fn taken(name: string, item: SyntaxShape) -> List<SyntaxTypeToken>? {
+        let held = self.left.get(name) ?? []
+        self.left.set(name, held.drop(1))
+        match held[0] {
+            .Stands -> self.laid(match item { .Maybe(held) -> held, rest -> item }),
+            .Word(text) -> [word_token(text)],
+            .Holds(t, whole) -> {
+                let r? = self.writer.forms.rules.find((r) -> item.refs().contains(r.name)) else { return null }
+                let made = self.writer.ruled(r, t)
+                if made != null || whole { made } else { self.writer.unruled(t) }
+            },
+        }
+    }
+
+    /// The rule `name` written with what the parts inside it (`name.part`) hold.
+    mut fn within(name: string) -> List<SyntaxTypeToken>? {
+        let shape? = self.writer.forms.shapes.get(name) else { return null }
+        mut inner: Map<string, List<SyntaxTypePart>> = {}
+        for part, held in self.left {
+            let own? = part.strip_prefix("${name}.") else { continue }
+            inner.set(own, held)
+            self.left.set(part, [])
+        }
+        if inner.is_empty() { null } else { self.writer.shaped(shape, inner) }
+    }
+}
+
+/// The literal a rule's mark is; none where it spells no type under one.
+fn mark_of(r: rule) -> string? {
+    let name = r.spells?.mark ?? ""
+    if name.is_empty() { null } else { labelled(r.shape, name)?.literals()?.first() }
+}
+
+/// The item the shape `s` reads by the name `name`; none where it reads none so.
+fn labelled(s: SyntaxShape, name: string) -> SyntaxShape? {
+    match s {
+        .Label(own, item) -> if own == name { item } else { labelled(item, name) },
+        .Seq(items) or .Choice(items, _) -> items.find_map((i) -> labelled(i, name)),
+        .Many(item) or .Maybe(item) or .Without(item, _) or .Sep(item, _, _) or .Fold(item, _) -> labelled(item, name),
+        .Lit(_text) or .Ref(_text) -> null,
+    }
+}
+
+fn word_token(text: string) -> SyntaxTypeToken { SyntaxTypeToken { text: text, mark: false } }
+
+fn mark_token(text: string) -> SyntaxTypeToken { SyntaxTypeToken { text: text, mark: true } }

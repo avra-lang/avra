@@ -1,0 +1,1273 @@
+// Compaction: a store keeps what its kept frontiers reach — each name's last frontier and the one before — and lets go
+// of the rest, a blob a question kept beside its answer among it. Each "process" is a fresh engine over one store.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print, engine_image, unit_ran}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, traces_key}
+use @std.engine.frontier.{
+    EngineRooted,
+    EngineRoots,
+    EngineStoodBack,
+    LAYOUT,
+    OUTGROWN,
+    OUTGROWN_SEGMENTS,
+}
+use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+use @std.engine.flat_frontier.{EngineFlatFrontier, EngineReaders}
+use @std.engine.store.{
+    COPY_MOST,
+    EngineDiskStore,
+    EngineJobHeld,
+    EnginePath,
+    EnginePlaced,
+    disk_store,
+}
+use @std.io.{exists, list_dir, make_dirs, remove, removed_tree, this_process, write_text}
+use @std.test.{Answer, facts, same}
+use @std.time.{now_ms, wall_secs}
+
+@Encoded
+type Words = { words: string }
+
+/// A world: the blob its question kept beside its answer.
+@Encoded
+type World = { blob: EngineHash }
+
+/// What one process saw: whether it worked the world out, and the blob the world names.
+type Ran = { worked: bool, blob: EngineHash }
+
+/// The source a world is made from: set from outside, as an editor sets a buffer.
+fn source() -> EngineAsk { EngineQuestion { query: "source", arguments: "".bytes() }.keyed() }
+
+/// The world made from the source.
+fn world() -> EngineAsk { world_of("") }
+
+/// The world of the arguments `words`: one apart from every other.
+fn world_of(words: string) -> EngineAsk { EngineQuestion { query: "world", arguments: words.bytes() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "source",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Words { words: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "world",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> World {
+                blob: e.kept(octets(Words.from_saved(e.asked(source()))!.words.length)),
+            }
+                .saved(),
+        },
+    ]
+}
+
+/// A big blob's octets, one for each `seed`.
+fn octets(seed: int) -> Bytes { [(i * seed + seed) % 251 for i in 0..100000].bytes()! }
+
+/// This run's own directory, removed after each case.
+once fn run_base() -> string { "/tmp/avra-engine-compaction-${this_process()}-${now_ms()}" }
+
+/// What `body` answers over a store directory of the case's own, left behind by none.
+fn in_dir<A: Answer>(case: string, body: fn(EnginePath) -> A) -> A {
+    let verdict = body(EnginePath("${run_base()}/${case}"))
+    let _ = removed_tree(run_base())
+    verdict
+}
+
+/// One process: an engine over the store in `dir` that resumes the frontier, sets the source to `words`, asks the
+/// world, keeps the frontier — compacting the store after, where `compact` — and says what it saw.
+fn ran(dir: EnginePath, words: string, compact: bool = false) -> Ran {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.resumed("w")
+    e.set(source(), Words { words: words }.saved())
+    let w = World.from_saved(e.asked(world()))!
+    e.kept_frontier("w")
+    if compact { let _ = e.compacted() }
+    store.closed()
+    Ran { worked: e.ran(world()), blob: w.blob }
+}
+
+/// One process of the program at `root` (none where no program is named), keeping its frontier as `name`: as `ran`.
+fn ran_kept(dir: EnginePath, name: string, root: string?, words: string, compact: bool = false) -> Ran {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.resumed(name, root: root)
+    e.set(source(), Words { words: words }.saved())
+    let w = World.from_saved(e.asked(world()))!
+    e.kept_frontier(name, root: root)
+    if compact { let _ = e.compacted() }
+    store.closed()
+    Ran { worked: e.ran(world()), blob: w.blob }
+}
+
+/// Whether a store opened anew in `dir` holds the blob `h` whole.
+fn holds(dir: EnginePath, h: EngineHash) -> bool {
+    let store = disk_store(dir)
+    defer store.closed()
+    store.blob(h)?.length == 100000
+}
+
+/// How many blobs lie in files of their own in the store in `dir`.
+fn files(dir: EnginePath) -> int {
+    match list_dir("${dir.of}/blobs") {
+        .Ok(names) -> names.filter(it.length == 32).length,
+        .Err(_) -> 0,
+    }
+}
+
+spec "compaction — what the kept frontiers reach" {
+    then "keeping a frontier compacts nothing, however the store has outgrown: a compaction is the store's own job" {
+        in_dir(
+            "kept_alone",
+            (dir) -> {
+                let first = ran(dir, "one")
+                let _ = ran(dir, "three")
+                let _ = ran(dir, "sixsix")
+                let kept = holds(dir, first.blob)
+                let job = Engine.opened(disk_store(dir), definitions())
+                let owed = job.outgrown()
+                let _ = job.compacted()
+                same("${kept} ${owed} ${holds(dir, first.blob)}", "true true false")
+            },
+        )
+    }
+    then "the store's own job is one holder's, known by its number, and a place with no store has none" {
+        in_dir(
+            "job_taken",
+            (dir) -> {
+                let _ = disk_store(dir)
+                facts(
+                    {
+                        "the first to ask takes it": EngineDiskStore.job_taken(dir) is .Here,
+                        "another is told who runs it": match EngineDiskStore.job_taken(dir) {
+                            .Runs(process) -> process == this_process(),
+                            _ -> false,
+                        },
+                        "where no store stands there is none": EngineDiskStore.job_taken(EnginePath("${dir.of}/none")) is .NoStore,
+                    },
+                )
+            },
+        )
+    }
+    then "a frontier whose program is gone from the disk is retired, and what it alone reached goes" {
+        in_dir(
+            "retired",
+            (dir) -> {
+                let root = "${run_base()}/gone-program"
+                let _ = make_dirs(root)
+                let kept = ran_kept(dir, "p", null, "a")
+                let gone = ran_kept(dir, "q", root, "bbbb")
+                let _ = removed_tree(root)
+                let _ = ran_kept(dir, "p", null, "a", true)
+                facts(
+                    {
+                        "the gone program's world goes": !holds(dir, gone.blob),
+                        "the standing program's world stands": holds(dir, kept.blob),
+                    },
+                )
+            },
+        )
+    }
+    then "one that goes with another directory stands while that does, its program's own gone, and is retired with it" {
+        in_dir(
+            "goes_with",
+            (dir) -> {
+                let package = "${run_base()}/package"
+                let _ = make_dirs(package)
+                let _ = write_text("${package}/a-manifest", "")
+                let store = disk_store(dir)
+                let e = Engine.opened(store, definitions())
+                e.goes_with.set(package)
+                e.set(source(), Words { words: "bbbb" }.saved())
+                let made = World.from_saved(e.asked(world()))!
+                e.kept_frontier("q", root: "${package}/tool")
+                store.closed()
+                let _ = ran_kept(dir, "p", null, "a", true)
+                let stood = holds(dir, made.blob)
+                let _ = removed_tree(package)
+                let _ = ran_kept(dir, "p", null, "a", true)
+                same("${stood} ${holds(dir, made.blob)}", "true false")
+            },
+        )
+    }
+    then "a frontier whose program's directory stands emptied is retired as one that is gone" {
+        in_dir(
+            "emptied",
+            (dir) -> {
+                let root = "${run_base()}/emptied-program"
+                let _ = make_dirs("${root}/src")
+                let _ = write_text("${root}/a-manifest", "")
+                let gone = ran_kept(dir, "q", root, "bbbb")
+                let _ = ran_kept(dir, "p", null, "a", true)
+                let stood = holds(dir, gone.blob)
+                let _ = remove("${root}/a-manifest")
+                let _ = ran_kept(dir, "p", null, "a", true)
+                same("${stood} ${holds(dir, gone.blob)}", "true false")
+            },
+        )
+    }
+    then "a frontier whose program stands is kept by another program's compaction" {
+        in_dir(
+            "standing",
+            (dir) -> {
+                let root = "${run_base()}/standing-program"
+                let _ = make_dirs(root)
+                let _ = write_text("${root}/a-manifest", "")
+                let kept = ran_kept(dir, "p", null, "a")
+                let other = ran_kept(dir, "q", root, "bbbb")
+                let _ = ran_kept(dir, "p", null, "a", true)
+                same("${holds(dir, kept.blob)} ${holds(dir, other.blob)}", "true true")
+            },
+        )
+    }
+    then "after three edits, the worlds of the last two frontiers stand and the first's is gone" {
+        in_dir(
+            "three",
+            (dir) -> {
+                let first = ran(dir, "a")
+                let second = ran(dir, "bb")
+                let third = ran(dir, "ccc", true)
+                facts(
+                    {
+                        "the first world is gone": !holds(dir, first.blob),
+                        "the one before stands": holds(dir, second.blob),
+                        "the last stands": holds(dir, third.blob),
+                        "two files lie in the store": files(dir) == 2,
+                    },
+                )
+            },
+        )
+    }
+    then "a revert inside the window works nothing out, and names the world it made before" {
+        in_dir(
+            "revert",
+            (dir) -> {
+                let first = ran(dir, "a")
+                let _ = ran(dir, "bb", true)
+                let back = ran(dir, "a")
+                same(
+                    "${back.worked} ${back.blob == first.blob} ${holds(dir, first.blob)}",
+                    "false true true",
+                )
+            },
+        )
+    }
+    then "a revert past the window works the world out again" {
+        in_dir(
+            "past",
+            (dir) -> {
+                let _ = ran(dir, "a")
+                let _ = ran(dir, "bb")
+                let _ = ran(dir, "ccc", true)
+                let back = ran(dir, "a")
+                same("${back.worked} ${holds(dir, back.blob)}", "true true")
+            },
+        )
+    }
+    then "a blob kept outside every question is held by nothing, and goes" {
+        in_dir(
+            "unheld",
+            (dir) -> {
+                let store = disk_store(dir)
+                let e = Engine.opened(store, definitions())
+                let loose = e.kept(octets(7))
+                e.kept_frontier("w")
+                let gone = e.compacted()
+                store.closed()
+                same("${gone != null} ${holds(dir, loose)} ${files(dir)}", "true false 0")
+            },
+        )
+    }
+    then "while a reader stands that leased a blob, as a link reads its objects, it is kept; closed, the blob goes" {
+        in_dir(
+            "leased",
+            (dir) -> {
+                let store = disk_store(dir)
+                let e = Engine.opened(store, definitions())
+                let object = e.kept(octets(9))
+                let linker = disk_store(dir)
+                let _ = linker.placed(object)
+                e.kept_frontier("w")
+                let during = e.compacted()
+                let read = "${holds(dir, object)} ${files(dir)}"
+                linker.closed()
+                let after = e.compacted()
+                store.closed()
+                same(
+                    "${during == 0} ${read} ${after != null} ${holds(dir, object)} ${files(dir)}",
+                    "true true 1 true false 0",
+                )
+            },
+        )
+    }
+    then "a reader closed lets go of what it leased, and a lease no live reader locks is let go of" {
+        in_dir(
+            "dead",
+            (dir) -> {
+                let store = disk_store(dir)
+                let e = Engine.opened(store, definitions())
+                let object = e.kept(octets(11))
+                let linker = disk_store(dir)
+                let _ = linker.placed(object)
+                linker.closed()
+                let left = "${dir.of}/leases/0-0.lease"
+                let _ = write_text(left, "sixteen octets!!")
+                e.kept_frontier("w")
+                let _ = e.compacted()
+                store.closed()
+                same("${holds(dir, object)} ${files(dir)} ${exists(left)}", "false 0 false")
+            },
+        )
+    }
+    then "while a writer that stood before stands, what is to go stays" {
+        in_dir(
+            "writer",
+            (dir) -> {
+                let first = ran(dir, "a")
+                let _ = ran(dir, "bb")
+                let other = disk_store(dir)
+                let _ = other.kept("another writer's".bytes())
+                let store = disk_store(dir)
+                let e = Engine.opened(store, definitions())
+                e.resumed("w")
+                e.set(source(), Words { words: "ccc" }.saved())
+                let _ = e.asked(world())
+                e.kept_frontier("w")
+                let gone = e.compacted()
+                store.closed()
+                other.closed()
+                same("${gone == null} ${holds(dir, first.blob)}", "true true")
+            },
+        )
+    }
+    then "a build that runs whole while a compaction marks loses nothing: the next works nothing out" {
+        in_dir(
+            "beside",
+            (dir) -> {
+                let first = ran(dir, "a")
+                let store = disk_store(dir)
+                let job = Engine.opened(store, definitions()).compacting()
+                let beside = ran(dir, "bb")
+                let went = job.ended()
+                store.closed()
+                let next = ran(dir, "bb")
+                same(
+                    "${went != null} ${holds(dir, first.blob)} ${holds(dir, beside.blob)} ${next.worked} ${lost(dir)}",
+                    "true true true false 0",
+                )
+            },
+        )
+    }
+    then "three builds while a compaction marks: the last two stand, what the first two frontiers alone held goes" {
+        in_dir(
+            "beside_three",
+            (dir) -> {
+                let first = ran(dir, "a")
+                let store = disk_store(dir)
+                let job = Engine.opened(store, definitions()).compacting()
+                let worlds = [ran(dir, "bb").blob, ran(dir, "ccc").blob, ran(dir, "dddd").blob]
+                let _ = job.ended()
+                let again = job.engine.compacted()
+                store.closed()
+                same(
+                    "${again != null} ${holds(dir, first.blob)} ${worlds.map((h) -> "${holds(dir, h)}").join(" ")} ${lost(dir)}",
+                    "true false false true true 0",
+                )
+            },
+        )
+    }
+    then "a compaction lets go of nothing a build that stood before may read, though it wrote nothing; asked again once it closed, it does" {
+        in_dir(
+            "standing_reader",
+            (dir) -> {
+                let first = ran(dir, "a")
+                let _ = ran(dir, "bb")
+                let _ = ran(dir, "ccc")
+                let store = disk_store(dir)
+                let job = Engine.opened(store, definitions()).compacting()
+                let reader = disk_store(dir)
+                let during = job.ended()
+                let read = reader.blob(first.blob)?.length
+                reader.closed()
+                let after = job.ended()
+                store.closed()
+                same(
+                    "${during == null} ${read ?? 0} ${after != null} ${holds(dir, first.blob)}",
+                    "true 100000 true false",
+                )
+            },
+        )
+    }
+    then "what another store wrote once a sweep began stands, its file too, though nothing names it" {
+        in_dir(
+            "unknown",
+            (dir) -> {
+                let old = ran(dir, "a")
+                let collector = disk_store(dir)
+                collector.sweeping(0, COPY_MOST)
+                let newer = disk_store(dir)
+                let h = newer.kept(octets(5))
+                newer.closed()
+                let steps = stepped(collector)
+                collector.closed()
+                same(
+                    "${steps[0]} ${steps.last()!} ${holds(dir, h)} ${holds(dir, old.blob)} ${lost(dir)}",
+                    "more done true false 0",
+                )
+            },
+        )
+    }
+    then "what a store already writing as a sweep begins writes after is known once what is kept is told again" {
+        in_dir(
+            "grown",
+            (dir) -> {
+                let _ = ran(dir, "a")
+                let writer = disk_store(dir)
+                let _ = writer.kept(octets(5))
+                let collector = disk_store(dir)
+                collector.sweeping(0, COPY_MOST)
+                let late = writer.kept(octets(6))
+                writer.closed()
+                let keep = hashes_of([late])
+                collector.kept_through(keep)
+                let steps = stepped_telling(collector, keep)
+                collector.closed()
+                same(
+                    "${steps.contains("moved")} ${steps.last()!} ${holds(dir, late)} ${lost(dir)}",
+                    "true done true 0",
+                )
+            },
+        )
+    }
+    then "two programs at once, each with its own answer to one question, both keep what their answers name" {
+        in_dir(
+            "named",
+            (dir) -> {
+                let stores = [disk_store(dir), disk_store(dir)]
+                let engines = [Engine.opened(s, definitions()) for s in stores]
+                let blobs = [named_world(e, "w${i}") for i, e in engines]
+                for s in stores { s.closed() }
+                let store = disk_store(dir)
+                let went = Engine.opened(store, definitions()).compacted()
+                store.closed()
+                same(
+                    "${went != null} ${blobs.map((h) -> "${holds(dir, h)}").join(" ")}",
+                    "true true true",
+                )
+            },
+        )
+    }
+    then "a file no record names, as a sweep that died leaves it, is counted, and the next sweep takes it" {
+        in_dir(
+            "stray",
+            (dir) -> {
+                let made = ran(dir, "a")
+                let _ = write_text("${dir.of}/blobs/00000000000000010000000000000002", "left")
+                let store = disk_store(dir)
+                let before = store.stray_files()
+                let _ = Engine.opened(store, definitions()).compacted()
+                let after = store.stray_files()
+                store.closed()
+                same("${before} ${after} ${files(dir)} ${holds(dir, made.blob)}", "1 0 1 true")
+            },
+        )
+    }
+    then "where a segment cannot be read, nothing goes and the sweep stops" {
+        in_dir(
+            "unread",
+            (dir) -> {
+                let made = ran(dir, "a")
+                let _ = make_dirs("${dir.of}/segments/unread.seg")
+                let store = disk_store(dir)
+                store.sweeping(0, COPY_MOST)
+                let steps = stepped(store)
+                store.closed()
+                same("${steps.join(" ")} ${holds(dir, made.blob)}", "stands true")
+            },
+        )
+    }
+    then "fifty segments nothing is kept of go, their files too, and what went is told" {
+        in_dir(
+            "bounded",
+            (dir) -> {
+                for n in 0..50 {
+                    let s = disk_store(dir)
+                    let _ = s.kept(octets(n + 1))
+                    s.closed()
+                }
+                let collector = disk_store(dir)
+                let gone = collector.collected(hashes())
+                let told = collector.sweep_told()
+                collector.closed()
+                same(
+                    "${gone ?? -1} ${told.copied} ${told.live} ${told.dead > 5000000} ${files(dir)}",
+                    "100 0 0 true 0",
+                )
+            },
+        )
+    }
+    then "a build between any two steps of a sweep keeps its world, and the next works nothing out" {
+        in_dir(
+            "between",
+            (dir) -> {
+                for n in 0..20 { let _ = ran(dir, ["a" for _k in 0..n + 1].join("")) }
+                let store = disk_store(dir)
+                let job = Engine.opened(store, definitions()).compacting()
+                let seen: Cell<List<string>> = Cell.new([])
+                mut words = "b"
+                while seen.get().length < 6 {
+                    words = words + "b"
+                    let made = ran(dir, words)
+                    let _ = job.stepped()
+                    let _ = job.stepped()
+                    seen.push("${holds(dir, made.blob)} ${ran(dir, words).worked} ${lost(dir)}")
+                }
+                let went = job.ended()
+                store.closed()
+                let next = ran(dir, words)
+                same(
+                    "${seen.get().distinct().join(", ")}; ${went != null} ${next.worked} ${holds(dir, next.blob)} ${lost(dir)}",
+                    "true false 0; true false true 0",
+                )
+            },
+        )
+    }
+    then "a blob whose file is gone is made again by the question that names it, whether a trace tells of it or a held answer does" {
+        in_dir(
+            "healed",
+            (dir) -> {
+                let made = ran(dir, "a")
+                let _ = remove("${dir.of}/blobs/${made.blob.spelled()}")
+                let broken = lost(dir)
+                let store = disk_store(dir)
+                let e = Engine.opened(store, definitions())
+                e.resumed("w")
+                e.set(source(), Words { words: "a" }.saved())
+                let traced = World.from_saved(e.asked(world()))!.blob
+                let healed = e.placed(traced) is .At
+                let _ = remove("${dir.of}/blobs/${traced.spelled()}")
+                let missed = e.placed(traced) == EnginePlaced.Unheld
+                let again = World.from_saved(e.asked(world()))!.blob
+                let found = e.placed(again) is .At
+                e.kept_frontier("w")
+                store.closed()
+                same(
+                    "${broken} ${healed} ${missed} ${e.ran_count(definitions()[1])} ${found} ${lost(dir)} ${ran(dir, "a").worked}",
+                    "1 true true 2 true 0 false",
+                )
+            },
+        )
+    }
+}
+
+/// How many blobs the store in `dir` records whose file is gone.
+fn lost(dir: EnginePath) -> int {
+    let store = disk_store(dir)
+    defer store.closed()
+    store.lost_files()
+}
+
+/// What each step of the sweep `store` began came to, to its end, nothing kept.
+fn stepped(store: EngineDiskStore) -> List<string> { stepped_telling(store, hashes()) }
+
+/// What each step of the sweep `store` began came to, to its end, `keep` told again each time it is asked for.
+fn stepped_telling(store: EngineDiskStore, keep: EngineHashes) -> List<string> {
+    mut out: List<string> = []
+    while !["done", "stands", "unkept"].contains(out.last() ?? "") {
+        out
+            .push(
+                match store.swept() {
+                    .Done(_) -> "done",
+                    .More -> "more",
+                    .Stands -> "stands",
+                    .Moved -> {
+                        store.kept_through(keep)
+                        "moved"
+                    },
+                    .Unkept -> "unkept",
+                    .Short(_) -> "short",
+                },
+            )
+    }
+    out
+}
+
+/// The world `e` makes of a source of its own, its frontier kept as `name`.
+fn named_world(e: Engine, name: string) -> EngineHash {
+    e.set(source(), Words { words: name.replace("w0", "longer") }.saved())
+    let blob = World.from_saved(e.asked(world()))!.blob
+    e.kept_frontier(name)
+    blob
+}
+
+/// A set holding each of `all`.
+fn hashes_of(all: List<EngineHash>) -> EngineHashes {
+    let set = hashes()
+    for h in all { set.mark(h) }
+    set
+}
+
+/// How many files a sweep staged beside the segments and the tiers of the store in `dir`, or put nowhere.
+fn staged(dir: EnginePath) -> int {
+    [n for at in ["segments", "tiers"] for n in list_dir("${dir.of}/${at}") catch [] if n.ends_with(".staged")]
+        .length
+}
+
+/// How many numbers stand in the store in `dir`: one where nothing is listed to leave.
+fn listed_to_leave(dir: EnginePath) -> int {
+    [n for n in list_dir("${dir.of}/leaving") catch [] if n != "files"].length
+}
+
+/// A store in `dir` holding three worlds, two of them reached, and its job's engine over it.
+fn job_over(dir: EnginePath) -> Engine {
+    for words in ["a", "bb", "ccc"] { let _ = ran(dir, words) }
+    Engine.opened(disk_store(dir), definitions())
+}
+
+/// Why a job stood back, spelled; "none" where none did.
+fn why(note: EngineStoodBack?) -> string {
+    let v? = note else { return "none" }
+    match v {
+        .Crowded -> "crowded",
+        .Short(_) -> "short",
+        .Unkept(_) -> "unkept",
+        .Strange(what, _) -> "strange: ${what}",
+        .Shrunk(now, before, _) -> "${now} of ${before}",
+    }
+}
+
+/// The frontier `w` kept by a build that asked `n` worlds, or nothing.
+fn kept_worlds(dir: EnginePath, n: int) {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    if n > 0 { e.set(source(), Words { words: "a" }.saved()) }
+    for i in 0..n { let _ = e.asked(world_of("${i}")) }
+    e.kept_frontier("w")
+    store.closed()
+}
+
+/// What a compaction of the store in `dir` came to: whether it ended, and why it did not.
+fn came_to(dir: EnginePath, less: bool = false) -> string {
+    let store = disk_store(dir)
+    let job = Engine.opened(store, definitions()).compacting(less: less)
+    let words = if job.ended() != null { "ended" } else { why(job.stopped.get()) }
+    store.closed()
+    words
+}
+
+/// The blob `key` names in `dir`, and `key` named `blob` there where one is given.
+fn named_in(dir: EnginePath, key: EngineHash, blob: EngineHash? = null) -> EngineHash? {
+    let store = disk_store(dir)
+    if blob != null { store.name(key, blob!) }
+    let now = store.named(key)
+    store.closed()
+    now
+}
+
+/// The frontier `w` of the store in `dir` kept as a compiler before laid it, as `layout`: half its answers in one it
+/// rests on where it `rests`.
+fn kept_flat(dir: EnginePath, layout: string, rests: bool) {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.set(source(), Words { words: "a" }.saved())
+    for q in [world()].concat([world_of("${i}") for i in 0..4]) { let _ = e.asked(q) }
+    let g = e.graph.get()
+    let held = e.every_held()
+    let half = if rests { held.length / 2 } else { 0 }
+    let whole = EngineFlatFrontier {
+        held: held.drop(half),
+        readers: [EngineReaders { read: g.key_at(p), by: g.readers_of(p).map((r) -> g.key_at(r)) } for p in 0..g.count()],
+        inputs: e.stamped.get().values(),
+    }
+    let listed = if rests { whole with { readers: [], base: store.kept((whole with { held: held.take(half) }).saved()) } } else { whole }
+    store.name(hash("${layout}w".bytes()), store.kept(listed.saved()))
+    store.closed()
+}
+
+/// What a compaction came to over a frontier kept so: whether it ended, its answer is here, asking again works anything
+/// out, and how many answers are lost.
+fn came_over(layout: string, rests: bool) -> string {
+    let dir = EnginePath("${run_base()}/older")
+    kept_worlds(dir, 4)
+    let first = ran(dir, "a")
+    kept_flat(dir, layout, rests)
+    kept_worlds(dir, 0)
+    let _ = named_in(
+        dir,
+        hash("${LAYOUT}before w".bytes()),
+        named_in(dir, hash("${LAYOUT}w".bytes())),
+    )
+    let came = came_to(dir)
+    let again = ran(dir, "a")
+    let out = "${came} ${holds(dir, first.blob)} ${again.worked} ${lost(dir)}"
+    let _ = removed_tree(dir.of)
+    out
+}
+
+spec "a compaction and frontiers other compilers kept" {
+    then "one laid as the compilers before laid theirs is kept, what it rests on too, and works nothing out again" {
+        same(
+            [came_over(layout, rests) for layout in ["laid frontier ", "laid frontier, cycles whole, "] for rests in [false, true]]
+                .join(" | "),
+            ["ended true false 0" for _i in 0..4].join(" | "),
+        )
+    }
+    then "one laid so and not to be read stands it back" {
+        in_dir(
+            "older-torn",
+            (dir) -> {
+                let first = ran(dir, "a")
+                let store = disk_store(dir)
+                store.name(hash("laid frontier w".bytes()), store.kept("not to be read".bytes()))
+                store.closed()
+                same("${came_to(dir)} ${holds(dir, first.blob)}", "strange: w true")
+            },
+        )
+    }
+    then "one laid in a way it does not know stands it back, and nothing goes" {
+        in_dir(
+            "strange",
+            (dir) -> {
+                let first = ran(dir, "a")
+                let store = disk_store(dir)
+                let key = hash("laid another way w".bytes())
+                store.name(key, store.kept("not to be read".bytes()))
+                let row = EngineRooted {
+                    layout: "laid another way ",
+                    name: "w",
+                    roots: [key],
+                    keeper: hash("nobody".bytes()),
+                }
+                store
+                    .name(hash("frontier roots".bytes()), store.kept(EngineRoots { all: [row] }.saved()))
+                let loose = store.kept(octets(7))
+                store.closed()
+                same(
+                    "${came_to(dir)} ${holds(dir, first.blob)} ${holds(dir, loose)}",
+                    "strange: w, laid as laid another way  true true",
+                )
+            },
+        )
+    }
+    then "one that lies there and cannot be read stands it back, and nothing goes" {
+        in_dir(
+            "broken",
+            (dir) -> {
+                let _ = ran(dir, "a")
+                let store = disk_store(dir)
+                store.name(hash("${LAYOUT}w".bytes()), store.kept("x".bytes()))
+                let loose = store.kept(octets(7))
+                store.closed()
+                same("${came_to(dir)} ${holds(dir, loose)}", "strange: w true")
+            },
+        )
+    }
+    then "where they hold far less than at the last one it stands back, until someone says so" {
+        in_dir(
+            "shrunk",
+            (dir) -> {
+                kept_worlds(dir, 150)
+                let first = came_to(dir)
+                kept_worlds(dir, 0)
+                let one = came_to(dir)
+                kept_worlds(dir, 1)
+                same(
+                    "${first} | ${one} | ${came_to(dir)} | ${came_to(dir, true)}",
+                    "ended | ended | 2 of 151 | ended",
+                )
+            },
+        )
+    }
+}
+
+spec "a compaction told before it runs" {
+    then "each frontier with what it is laid as and holds, what would go, and nothing gone" {
+        in_dir(
+            "told",
+            (dir) -> {
+                kept_worlds(dir, 3)
+                kept_flat(dir, "laid frontier ", false)
+                let store = disk_store(dir)
+                let loose = store.kept(octets(7))
+                let e = Engine.opened(store, definitions())
+                store.name(hash("laid frontier v".bytes()), hash("a record that is gone".bytes()))
+                e.frontier_listed("v")
+                let told = ["${f.layout}${f.name} ${f.answers} ${f.reaches > 3} ${f.lost}" for f in e.frontiers_told()]
+                let job = e.compacting()
+                let plan = store.sweep_planned()
+                let before = "${holds(dir, loose)} ${plan.files} ${plan.found.dead > 100000} ${plan.found.dead_records > 0}"
+                let went = job.ended()
+                store.closed()
+                same(
+                    "${told.join(", ")} | ${before} | ${went != null} ${holds(dir, loose)}",
+                    "${LAYOUT}w 4 true false, laid frontier w 6 true false, laid frontier v 0 false true | true 1 true true | true false",
+                )
+            },
+        )
+    }
+}
+
+spec "a compaction looks before it writes" {
+    then "while a store that stood before stands nothing goes, and once it closes the compaction goes on" {
+        in_dir(
+            "looks",
+            (dir) -> {
+                let e = job_over(dir)
+                let job = e.compacting()
+                let reader = disk_store(dir)
+                let during = "${job.ended() == null} ${staged(dir)} ${why(job.stopped.get())}"
+                reader.closed()
+                let after = "${job.ended() != null} ${staged(dir)} ${lost(dir)}"
+                e.store.closed()
+                same("${during} | ${after}", "true 0 crowded | true 0 0")
+            },
+        )
+    }
+    then "where the disk has no room for what it writes again it writes nothing, lets go of nothing, and says how much it wants" {
+        in_dir(
+            "short",
+            (dir) -> {
+                let e = job_over(dir)
+                let before = files(dir)
+                let job = e.compacting(spare: 1 << 60)
+                let went = job.ended()
+                let wants = match job.stopped.get() { .Short(n) -> n, rest -> 0 }
+                e.store.closed()
+                same(
+                    "${went == null} ${staged(dir)} ${files(dir) == before} ${wants > 1 << 60} ${why(job.stopped.get())}",
+                    "true 0 true true short",
+                )
+            },
+        )
+    }
+    then "told to go no further it lets go of nothing and says so, and the next goes on; told so between two steps, what is kept stands" {
+        in_dir(
+            "given-up",
+            (dir) -> {
+                let e = job_over(dir)
+                let before = files(dir)
+                let none = e.compacting(goes_on: () -> false)
+                let went = none.ended()
+                let first = "${went == null} ${none.given_up.get()} ${files(dir) == before} ${staged(dir)}"
+                let looks: Cell<int> = Cell.new(0)
+                let some = e
+                    .compacting(
+                        goes_on: () -> {
+                            looks.set(looks.get() + 1)
+                            looks.get() < 3
+                        },
+                    )
+                let half = "${some.ended() == null} ${some.given_up.get()} ${lost(dir)}"
+                let after = "${e.compacted() != null} ${lost(dir)}"
+                e.store.closed()
+                same("${first} | ${half} | ${after}", "true true true 0 | true true 0 | true 0")
+            },
+        )
+    }
+    then "told to keep what lies nowhere it keeps the rest and ends; one that stood back for a record it could not read is not begun again for a while" {
+        in_dir(
+            "unread",
+            (dir) -> {
+                let e = job_over(dir)
+                let job = e.compacting()
+                job.reached.mark(hash("nobody kept this".bytes()))
+                e.store.kept_through(job.reached)
+                let went = job.ended()
+                e.stood_back(EngineStoodBack.Unkept(wall_secs() + 60))
+                let after = why(e.stands_back())
+                e.store.closed()
+                same("${went != null} ${lost(dir)} ${after}", "true 0 unkept")
+            },
+        )
+    }
+    then "a job that stood back for room is not begun again until there is as much, and one that was crowded until it stands alone" {
+        in_dir(
+            "again",
+            (dir) -> {
+                let e = job_over(dir)
+                let fresh = why(e.stands_back())
+                e.stood_back(EngineStoodBack.Short(1 << 60))
+                let short = why(e.stands_back())
+                e.stood_back(EngineStoodBack.Short(1))
+                let roomy = why(e.stands_back())
+                let other = disk_store(dir)
+                let job = e.compacting()
+                let _ = job.ended()
+                e.stood_back(job.stopped.get())
+                let crowded = why(e.stands_back())
+                other.closed()
+                let alone = why(e.stands_back())
+                e.stood_back(EngineStoodBack.Short(1 << 60))
+                let _ = e.compacted()
+                let whole = why(e.stands_back())
+                e.store.closed()
+                same(
+                    "${fresh} ${short} ${roomy} ${crowded} ${alone} ${whole}",
+                    "none short none crowded none none",
+                )
+            },
+        )
+    }
+    then "a sweep given up part way leaves nothing staged, and all that stood is found by a store opened before and one opened after; the next goes on" {
+        in_dir(
+            "given_up",
+            (dir) -> {
+                let store = disk_store(dir)
+                let h = store.kept(octets(5))
+                for i in 0..200 { let _ = store.kept(octets(i).slice(0, 40000)) }
+                store.merged()
+                let keep = hashes_of([h].concat([hash(octets(i).slice(0, 40000)) for i in 0..200]))
+                store.sweeping(0, COPY_MOST)
+                store.kept_through(keep)
+                let reader = disk_store(dir)
+                let _ = store.swept()
+                let _ = store.swept()
+                store.closed()
+                let left = staged(dir)
+                let whole = reader.blob(h)?.length
+                let after = holds(dir, h)
+                reader.closed()
+                let next = disk_store(dir)
+                let went = next.collected(keep) != null
+                let kept = keep.listed().all((k) -> next.contains(k))
+                next.closed()
+                same(
+                    "${left} ${whole ?? 0} ${after} ${went} ${kept} ${listed_to_leave(dir)}",
+                    "0 100000 true true true 1",
+                )
+            },
+        )
+    }
+}
+
+/// Whether the frontier `w` is retired, last kept at `at` by a program that names no directory.
+fn retired_at(e: Engine, at: int) -> bool {
+    e.kept_by("w", null, at)
+    e.retired("w")
+}
+
+spec "a frontier found retired stays so, though what said it goes" {
+    then "its keeper's note went with a segment before what is kept is told again" {
+        in_dir(
+            "note",
+            (dir) -> {
+                let nowhere = "${dir.of}/nowhere"
+                let first = Engine.opened(disk_store(dir), definitions())
+                first.kept_by("q", nowhere, 7)
+                first.store.closed()
+                let e = Engine.opened(disk_store(dir), definitions())
+                e.set(source(), Words { words: "a" }.saved())
+                for i in 0..150 { let _ = e.asked(world_of("${i}")) }
+                e.kept_frontier("w")
+                e.kept_as("q", nowhere)
+                e.kept_by("q", nowhere, 7)
+                e.store.closed()
+                let over = Engine.opened(disk_store(dir), definitions())
+                let keeper = over.keeper_of("q", LAYOUT)
+                let note = over.store.named(keeper)!
+                let job = over.compacting()
+                let before = "${over.store.recorded(note)} ${over.store.absent()}"
+                mut steps = 0
+                while over.store.recorded(note) && steps < 100 {
+                    let _ = job.stepped()
+                    steps = steps + 1
+                }
+                let named = over.store.named(keeper) == note
+                job.marked()
+                let after = "${over.store.recorded(note)} ${named} ${over.store.absent()} ${job.lost.get().length}"
+                over.store.closed()
+                same("${before} | ${after}", "true 0 | false true 0 0")
+            },
+        )
+    }
+    then "one that reaches what lies nowhere is named and let go whole, and the rest stands" {
+        in_dir(
+            "whole",
+            (dir) -> {
+                let kept = ran_kept(dir, "p", null, "a")
+                let other = world_of("other")
+                let store = disk_store(dir)
+                let e = Engine.opened(store, definitions())
+                e.set(source(), Words { words: "bbbb" }.saved())
+                let lacking = World.from_saved(e.asked(other))!.blob
+                e.kept_frontier("q")
+                store.name(traces_key(other.key), hash("traces that are gone".bytes()))
+                let job = e.compacting()
+                let went = job.ended()
+                let lost = job.lost.get().map(it.name).join(", ")
+                store.closed()
+                same(
+                    "${went != null} ${lost} ${holds(dir, kept.blob)} ${holds(dir, lacking)}",
+                    "true q true false",
+                )
+            },
+        )
+    }
+}
+
+/// One process whose code prints as `print`, its table telling `ahead` units before it, the source at `words`: whether it worked
+/// the world out, and, where it compacts, how many frontiers the compaction let go whole and how much of what it kept lies
+/// nowhere.
+fn ran_as(dir: EnginePath, print: int, words: string, compact: bool = false, ahead: int = 0) -> string {
+    let store = disk_store(dir)
+    let e = Engine
+        .opened(
+            store,
+            definitions()
+                .map(
+                    (d) -> if d.input {
+                        d
+                    } else {
+                        d with { run: (e, a) -> {
+                            unit_ran("edited")
+                            (d.run)(e, a)
+                        } }
+                    },
+                ),
+        )
+    mut print_of: Map<string, int> = {}
+    for i in 0..ahead { print_of.set("ahead${i}", 900 + i) }
+    print_of.set("edited", print)
+    e.image_played(engine_image(print_of, false))
+    e.resumed("w")
+    e.set(source(), Words { words: words }.saved())
+    let _ = e.asked(world())
+    e.kept_frontier("w")
+    let said = if e.ran(world()) { "worked" } else { "found" }
+    if !compact {
+        store.closed()
+        return said
+    }
+    let job = e.compacting(less: true)
+    let ended = job.ended() != null
+    let told = "${said} ${ended} ${job.lost.get().length} ${store.absent()}"
+    store.closed()
+    told
+}
+
+spec "a compaction and a trace that lost what it read" {
+    then "a trace whose reads went while nobody held its answer is no reason to let a frontier go, once other code answers the same" {
+        in_dir(
+            "stale_trace",
+            (dir) -> {
+                let _ = ran_as(dir, 1, "a")
+                let _ = ran_as(dir, 1, "bb")
+                let away = ran_as(dir, 1, "cccc", compact: true)
+                let back = ran_as(dir, 2, "a", compact: true)
+                same(
+                    "${away} | ${back} | ${ran_as(dir, 2, "a")}",
+                    "worked true 0 0 | worked true 0 0 | found",
+                )
+            },
+        )
+    }
+}
+
+spec "a compaction and the code a question ran" {
+    then "the list a kept set tells its places in is kept with it: another image that holds the same code finds the answer" {
+        in_dir(
+            "units_listed",
+            (dir) -> {
+                // a list long enough that what lies unreached with it is let go
+                let first = ran_as(dir, 1, "a", ahead: 40000)
+                let away = [ran_as(dir, 1, "a", compact: true, ahead: 40000) for _i in 0..3].distinct().join("; ")
+                same(
+                    "${first} | ${away} | ${ran_as(dir, 1, "a", ahead: 2)} | ${ran_as(dir, 2, "a", ahead: 2)}",
+                    "worked | found true 0 0 | found | worked",
+                )
+            },
+        )
+    }
+}
+
+spec "how long since a frontier was kept" {
+    then "fourteen days unkept retire it, as does its keeper's note gone; a time counted from a boot, or one the clock has gone back before, does not" {
+        let store = disk_store(EnginePath("${run_base()}/ages"))
+        let e = Engine.opened(store, [])
+        let now = wall_secs() * 1000
+        let day = 86400000
+        let told = [now, now - 13 * day, now - 15 * day, 22000000, now + 30 * day]
+            .map((at) -> retired_at(e, at))
+        let root = "${run_base()}/ages-program"
+        let _ = make_dirs(root)
+        let _ = write_text("${root}/a-manifest", "")
+        e.kept_frontier("k", root)
+        let kept = e.retired("k")
+        store.name(e.keeper_of("k", LAYOUT), hash("a note that is gone".bytes()))
+        let gone = e.retired("k")
+        store.closed()
+        let _ = removed_tree(run_base())
+        same(
+            "${told.map("${it}").join(" ")} | ${kept} ${gone}",
+            "false false true false false | false true",
+        )
+    }
+}
+
+/// What nothing but itself decides: no source moves it, so a frontier that holds it holds it still when it is taken up.
+fn fixed() -> EngineAsk { EngineQuestion { query: "fixed", arguments: "".bytes() }.keyed() }
+
+/// An engine over a store of its own in `dir` that also knows `fixed`.
+fn engine_in(dir: EnginePath) -> Engine {
+    Engine
+        .opened(
+            disk_store(dir),
+            definitions()
+                .concat(
+                    [
+                        EngineDefinition {
+                            query: "fixed",
+                            body_print: code_print("1"),
+                            input: false,
+                            run: (e, _a) -> World { blob: e.kept(octets(77)) }.saved(),
+                        },
+                    ],
+                ),
+        )
+}
+
+/// The blob `fixed` names, as `e` answers it.
+fn fixed_blob(e: Engine) -> EngineHash { World.from_saved(e.asked(fixed()))!.blob }
+
+/// One process that takes up nothing, and keeps a frontier of its own as `w`.
+fn replaced(dir: EnginePath, words: string) {
+    let e = engine_in(dir)
+    e.set(source(), Words { words: words }.saved())
+    let _ = e.asked(world())
+    e.kept_frontier("w")
+    e.store.closed()
+}
+
+/// A build that began once what `fixed` keeps was listed to leave, over a job that then runs to its end: `fixed` worked out
+/// once and kept by no frontier; the job run while a build that stood before stands, which then finds it and keeps it as
+/// `w`; the build begun by `begins`, `between` run beside it, and the job ended. Whether the job listed it and then ended,
+/// and what the next process finds of what the build kept: whether it worked `fixed` out, held its blob, and lost none.
+fn begun_late(dir: EnginePath, begins: fn(Engine), between: fn()) -> string {
+    let first = engine_in(dir)
+    let blob = fixed_blob(first)
+    first.store.closed()
+    let before = engine_in(dir)
+    let e = engine_in(dir)
+    let job = e.compacting()
+    let waited = job.ended() == null
+    let _ = fixed_blob(before)
+    before.kept_frontier("w")
+    before.store.closed()
+    let build = engine_in(dir)
+    begins(build)
+    between()
+    let ended = job.ended() != null
+    e.store.closed()
+    let gone = !build.ran(fixed())
+    build.kept_frontier("w")
+    build.store.closed()
+    let next = engine_in(dir)
+    next.resumed("w")
+    let found = fixed_blob(next) == blob && next.store.blob(blob)?.length == 100000
+    let worked = next.ran(fixed())
+    next.store.closed()
+    "${waited} ${ended} ${gone} | ${worked} ${found} ${lost(dir)}"
+}
+
+spec "a compaction beside builds — what a build begins from and finds" {
+    then "a frontier a build took up and read nothing of stands though two others replaced it, so what the build keeps names nothing gone" {
+        in_dir(
+            "begun_replaced",
+            (dir) -> same(
+                begun_late(
+                    dir,
+                    (e) -> e.resumed("w"),
+                    () -> {
+                        replaced(dir, "a")
+                        replaced(dir, "bb")
+                    },
+                ),
+                "true true true | false true 0",
+            ),
+        )
+    }
+    then "a frontier a build took up stands though it is retired meanwhile" {
+        in_dir(
+            "begun_retired",
+            (dir) -> same(
+                begun_late(
+                    dir,
+                    (e) -> e.resumed("w"),
+                    () -> {
+                        let e = engine_in(dir)
+                        e.kept_by("w", null, (wall_secs() - 15 * 86400) * 1000)
+                        e.store.closed()
+                    },
+                ),
+                "true true true | false true 0",
+            ),
+        )
+    }
+    then "what a build found in a segment listed to leave is its own, so it stands once the segment goes" {
+        in_dir(
+            "found_leaving",
+            (dir) -> same(
+                begun_late(
+                    dir,
+                    (e) -> { let _ = fixed_blob(e) },
+                    () -> {
+                        replaced(dir, "a")
+                        replaced(dir, "bb")
+                    },
+                ),
+                "true true true | false true 0",
+            ),
+        )
+    }
+
+    then "a store is owed a compaction once its segments stand at four times what the last compaction kept, though its octets have not doubled" {
+        in_dir(
+            "segments_owed",
+            (dir) -> {
+                let _ = ran(dir, "one")
+                let _ = ran(dir, "sixsix")
+                let job = Engine.opened(disk_store(dir), definitions())
+                let _ = job.compacted()
+                job.store.closed()
+                let store = disk_store(dir)
+                let kept_segments = store.segments()
+                let kept_octets = store.octets()
+                let settled = Engine.opened(disk_store(dir), definitions()).outgrown()
+                mut n = 0
+                while store.segments() < kept_segments * OUTGROWN_SEGMENTS && n < 64 {
+                    let _ = ran_kept(dir, "s${n}", null, "sixsix")
+                    n = n + 1
+                }
+                let segments = store.segments()
+                let octets = store.octets()
+                store.closed()
+                let after = Engine.opened(disk_store(dir), definitions())
+                facts(
+                    {
+                        "not owed right after its own compaction": !settled,
+                        "octets did not reach twice what the compaction kept": octets < OUTGROWN * kept_octets,
+                        "segments reached four times what the compaction kept": segments >= kept_segments * OUTGROWN_SEGMENTS,
+                        "a compaction is owed": after.outgrown(),
+                    },
+                )
+            },
+        )
+    }
+
+    then "an empty store never compacted is owed no compaction" {
+        in_dir(
+            "empty_owed",
+            (dir) -> {
+                let store = disk_store(dir)
+                let empty = store.octets() == 0 && store.segments() == 0
+                let held = Engine.opened(store, definitions()).outgrown()
+                facts({"the store is empty": empty, "not owed": !held})
+            },
+        )
+    }
+}

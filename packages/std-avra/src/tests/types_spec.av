@@ -1,0 +1,3035 @@
+// Avra's types, declared on its rules: literals, names, lists, a for's binder, a condition — and nothing said where a
+// type is not yet known.
+use @std.test.{all_of, same}
+use @std.syntax.{SyntaxHead, head_named, made_type}
+use types.{
+    typed_in,
+    AvraDeclaredTypes,
+    prelude_layer,
+    AvraGatheredType,
+    AvraReading,
+    narrowed,
+    declarations_by_name,
+    declared_types,
+    declared_own_types,
+    directory_of,
+    mistyped_in,
+    placed_in,
+    name_homes,
+    layered,
+    AvraNaming,
+}
+use items.{AvraHome, AvraImport, AvraSourceFile, AvraTypeMember, AvraSaid, AvraSurface, read_file}
+use features.collected.expand.{gathered_types}
+use imports.{module_sources, paired}
+use layer_index.{AvraLayerIndex, beyond_index, carried_index, leads_of, taken_index}
+use package.{AvraPackage, AvraSources}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+
+fn said(text: string) -> string {
+    let found = mistyped_in(text)
+        .map((s: AvraSaid) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+        .join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+/// The variants the prelude gives `Result`.
+const RESULT_VERBS: string = "@variant\nfn Ok<T, E>(r: Result<T, E>, value: T) -> Result<T, E> {}\n@variant\nfn Err<T, E>(r: Result<T, E>, error: E) -> Result<T, E> {}"
+
+/// A `@supply` type whose `taken` answers `string`.
+const SUPPLY_STRING: string = "@supply\ntype S = { ready: fn() -> bool, taken: fn() -> string?, arm: fn(string) -> void, ended: fn() -> bool }\n"
+
+spec "types — a seat that writes" {
+    then "a fn that writes through a seat fills no seat that promised not to write" {
+        same(
+            said(
+                "fn written(mut xs: List<int>, v: int) { xs[0] = v }\nfn plain(f: fn(List<int>, int), xs: List<int>) { f(xs, 1) }\nfn g() { plain(written, [1, 2]) }",
+            ),
+            "written: a fn that writes through a seat fills no seat that promised not to write — this is `fn(mut List<int>, int)`, and `fn(List<int>, int)` is wanted here",
+        )
+    }
+    then "a fn that writes nothing fills a seat that may" {
+        same(
+            said(
+                "fn read(xs: List<int>, v: int) {}\nfn via(f: fn(mut List<int>, int), mut xs: List<int>) { f(xs, 1) }\nfn g() {\n    mut ys = [1]\n    via(read, ys)\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — catch" {
+    then "a caught `Result` is its ok type, and a fallback of another type is said" {
+        same(
+            said(
+                "fn f(r: Result<int, string>) -> int { r catch 0 }\nfn g(r: Result<int, string>) -> int {\n    let n = r catch \"x\"\n    n\n}",
+            ),
+            "\"x\": this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "its arms take the failure, each answering the ok type" {
+        same(
+            said(
+                "enum E {\n    lost\n    gone\n}\nfn f(r: Result<int, E>) -> int {\n    r catch {\n        .lost -> 1\n        .gone -> \"x\"\n    }\n}\nfn g(r: Result<int, string>) -> int { r catch e -> e.length }",
+            ),
+            "\"x\": this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a fallback joins the ok type: `catch null` answers a nullable a let-else takes" {
+        same(
+            said(
+                "fn f(r: Result<int, string>) -> int? { r catch null }\nfn g(r: Result<int, string>) -> int {\n    let n? = r catch null else { return 0 }\n    n\n}",
+            ),
+            "none",
+        )
+    }
+    then "an await's catch takes the cancel and answers what the task answers, and a task's answer is what it awaits" {
+        same(
+            verb_said(
+                "Task",
+                "fn await<T>(t: Task<T>) -> T {}",
+                "fn f(t: Task<List<int>>) -> List<int> { t.await catch c -> [0] }\nfn g(t: Task<int>) -> int { t.await catch _c -> \"x\" }\nfn h(t: Task<int>) -> string { t.await }",
+            ),
+            "this is `int`, and `string` is wanted here — the two cannot be one / this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a variant's payload fills the declared type's argument: `.Err(3)` and `.Ok(\"x\")` against `Result<int, string>`" {
+        same(
+            verb_said(
+                "Result",
+                RESULT_VERBS,
+                "fn f() -> Result<int, string> { .Err(3) }\nfn g() -> Result<int, string> { .Ok(\"x\") }\nfn h() -> Result<int, string> { .Ok(1) }",
+            ),
+            "`.Err` takes `string` here, and this is `int` / `.Ok` takes `int` here, and this is `string`",
+        )
+    }
+    then "a user enum's payload fills its declared argument: `.Put(1)` against `Box<string>`" {
+        same(
+            said(
+                "enum Box<T> {\n    Put(v: T)\n    Empty\n}\nfn f() -> Box<string> { .Put(1) }\nfn g() -> Box<string> { .Put(\"x\") }",
+            ),
+            "1: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "a `fail` is typed as the `return .Err(…)` it means, a payload the fn does not declare said alike" {
+        let failed = verb_said("Result", RESULT_VERBS, "fn f() -> Result<int, string> { fail 3 }")
+        same(
+            "${failed == verb_said("Result", RESULT_VERBS, "fn f() -> Result<int, string> { return .Err(3) }")} ${failed}",
+            "true `.Err` takes `string` here, and this is `int`",
+        )
+    }
+}
+
+spec "types — Avra's rules" {
+    then "a condition that is no bool, said at the literal that cannot be one" {
+        same(
+            said("fn f() { if 1 { } }"),
+            "1: this is `int`, and `bool` is wanted here — the two cannot be one",
+        )
+    }
+    then "a let is its value: a literal bound by a let, read where a bool is wanted" {
+        same(
+            said("fn f() {\n    let x = [1, 2][0]\n    let y = 1\n    if (y) { }\n}"),
+            "1: this is `int`, and `bool` is wanted here — the two cannot be one",
+        )
+    }
+    then "a list holding two types" {
+        same(
+            said("let xs = [1, true]"),
+            "true: this is `bool`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a parameter's written type reaches its uses" {
+        same(
+            said("fn f(ok: bool, n: int) {\n    if (ok) { }\n    if (n) { }\n}"),
+            "if (n) { }: this is `int`, and `bool` is wanted here — the two cannot be one",
+        )
+    }
+    then "nothing is said where a type is not yet known: a call, an operation, a field" {
+        same(said("fn f(p: P) { if g() { } if 1 < 2 { } if p.x { } }"), "none")
+    }
+    then "a fraction is a float, a value fills a nullable seat of its type, and a literal a named one" {
+        same(
+            said(
+                "fn f(n: int) { let a: int? = 5\n    let b: int? = n\n    let c: int? = null\n    let d: NodeId = \"x\"\n    let e = [1.5, 2.5] }",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — seats" {
+    then "a nullable fills no seat that is not, and a value of another type fills nothing" {
+        same(
+            said("fn f(n: int?, b: bool) {\n    let a: int = n\n    let c: int = b\n}"),
+            "n: this is `int?`, and `int` is wanted here — the two cannot be one / b: this is `bool`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — what a seat does not know" {
+    then "a value of unknown type compared with null is not made nullable, so its later use stands" {
+        same(
+            said(
+                "fn f(xs: List<int>) {\n    let n = xs[0]\n    if n != null { }\n    let m = n >> 8\n}",
+            ),
+            "none",
+        )
+    }
+    then "`is` asks after `??` is done, as the comparison tier does" {
+        same(said("fn f(u: K?, k: K) -> bool { u ?? k is .A }"), "none")
+    }
+}
+
+spec "types — declarations" {
+    then "a const's written type reaches its uses, and a fn's signature its name read as a value" {
+        same(
+            said(
+                "const LIMIT: int = 3\nfn g(a: int) -> bool { a > 0 }\nfn f() {\n    if (LIMIT) { }\n    let h: fn(int) -> bool = g\n}",
+            ),
+            "if (LIMIT) { }: this is `int`, and `bool` is wanted here — the two cannot be one",
+        )
+    }
+    then "a generic fn's type parameters are its own at each use" {
+        same(
+            said(
+                "fn same_of<T>(x: T) -> T { x }\nfn f() {\n    let a = same_of(1)\n    let b = same_of(\"x\")\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — aliases" {
+    then "an alias is the type it stands for, and a `type` of the same shape is not" {
+        same(
+            said(
+                "alias Kind = int\ntype Id = int\nfn f(k: Kind, i: Id) {\n    let a: int = k | 1\n    let b: int = i\n}",
+            ),
+            "i: this is `Id`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — calls" {
+    then "a call is its callee's answer, its arguments held to its seats, a nullable unwrapped by `!`" {
+        same(
+            said(
+                "fn g(a: int, b: int? = null) -> bool { a > 0 }\nfn f(n: int?) {\n    let ok: bool = g(1)\n    let m: int = n!\n    let bad: int = g(2, n)\n}",
+            ),
+            "g(2, n): this is `bool`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "an argument of another type is said at its call" {
+        same(
+            said("fn g(a: int) -> bool { a > 0 }\nfn f(s: string) -> bool { g(s) }"),
+            "s: `g` takes `int` for `a`, and this is `string`",
+        )
+    }
+}
+
+spec "types — aliases of fn types" {
+    then "a value of an alias of a fn type is called as what it stands for, its parameters its own arguments" {
+        same(
+            said(
+                "alias H = fn(int) -> bool\nalias D<T> = fn(string) -> T?\nfn f(q: H, d: D<int>) -> bool {\n    let n: int? = d(\"x\")\n    q(1)\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — what other files declare" {
+    then "an alias another file declares is read as what it stands for" {
+        let d = declared_types([read_file("export alias H = fn(int) -> bool").surface()])
+        same(
+            mistyped_in("fn f(q: H) -> bool {\n    q(1)\n}", [d]).map(it.voice.said).join("; "),
+            "",
+        )
+    }
+}
+
+spec "types — what other files declare, in a method" {
+    then "an alias another file declares is read as what it stands for in a method's seat" {
+        let d = declared_types([read_file("export alias H = fn(int) -> bool").surface()])
+        same(
+            mistyped_in(
+                "type C = {}\nimpl C {\n    fn f(q: int, next: H) -> bool { next(q) }\n}",
+                [d],
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "types — extern fns" {
+    then "an extern fn's seats are its signature's, whatever its parameters are named" {
+        same(
+            said("extern fn e(ctx: ptr, n: int) -> ptr\nfn g(p: ptr) -> ptr {\n    e(p, 1)\n}"),
+            "none",
+        )
+    }
+}
+
+spec "types — an import hides a sibling" {
+    then "a name a file imports from another package is unknown there, whatever a file beside it declares" {
+        let surfaces = {
+            "src/a.av": read_file("fn sql(n: int) -> int { n }").surface(),
+            "src/b.av": read_file("use @std.sqlite.{sql}\nfn g() -> string { sql(\"x\") }").surface(),
+        }
+        let seen = seen_in("src/b.av", surfaces, (_i) -> [])
+        same(
+            "${mistyped_in("use @std.sqlite.{sql}\nfn g() -> string { sql(\"x\") }", seen).length}",
+            "0",
+        )
+    }
+}
+
+spec "types — widths" {
+    then "a width word is the number type it carries" {
+        same(
+            said(
+                "extern fn c(n: i32) -> i32\nfn g(k: int) -> int {\n    let r: int = c(k)\n    r\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a file's own name" {
+    then "a name the file declares, with no type written, is never read as another file's" {
+        let d = declared_types([read_file("const rows: List<int> = [1]").surface()])
+        same(
+            mistyped_in("const rows = [\"a\"]\nfn f() {\n    let r: List<string> = rows\n}", [d])
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "types — red team: aliases that name themselves" {
+    then "an alias through itself is read once, the inner name a name" {
+        same(said("alias A = List<A>\nfn f(a: A) -> A { a }"), "none")
+    }
+    then "two aliases through each other end" {
+        same(said("alias A = List<B>\nalias B = Map<string, A>\nfn f(a: A) -> A { a }"), "none")
+    }
+    then "a shape with fewer arguments than parameters is miscounted, its trailing comma counted for none" {
+        same(said("alias P<X, Y> = fn(X) -> Y\nfn f(p: P<int,>) -> int { p(1) }"), "P<int,>: `P` takes 2 type arguments, and this gives 1")
+    }
+}
+
+spec "types — what another package exports" {
+    then "an alias a dependency exports is read as what it stands for; one it keeps is not taken" {
+        let dep = read_file("export alias H = fn(int) -> bool\nalias K = fn(string) -> int")
+            .surface()
+        let text = "use @std.dep.{H, K}\nfn f(q: H, k: K) -> bool { q(1) }"
+        let surfaces = {"src/b.av": read_file(text).surface()}
+        let seen = seen_in(
+            "src/b.av",
+            surfaces,
+            (i) -> if i.package == "@std.dep" { [dep] } else { [] },
+        )
+        same(
+            "${seen[0].aliases.has(head_named("H"))} ${seen[0].aliases.has(head_named("K"))} ${mistyped_in(text, seen).length}",
+            "true false 0",
+        )
+    }
+}
+
+spec "types — a name taken by another" {
+    then "`use m.{A as B}` reads `B` as `A`, a type or a fn" {
+        let dep = read_file("export type A = { n: int }\nexport fn mk() -> A { A { n: 1 } }")
+            .surface()
+        let text = "use @std.dep.{A as B, mk as make}\nfn f() -> B { make() }\nfn g() {\n    let n: int = make()\n}"
+        let surfaces = {"src/b.av": read_file(text).surface()}
+        let seen = seen_in("src/b.av", surfaces, (_i) -> [dep])
+        same(
+            mistyped_in(text, seen).map(it.voice.said).join("; "),
+            "this is `A`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a dependency's own renames" {
+    then "a signature written with a name its file takes by another is read as the name it takes" {
+        let dep = read_file("use @std.msg.{Request as Sent}\nexport fn send(r: Sent) -> int { 1 }")
+            .surface()
+        let text = "use @std.dep.{send}\nuse @std.msg.{Request}\nfn g(q: Request) {\n    let n: int = send(q)\n}"
+        let surfaces = {"src/b.av": read_file(text).surface()}
+        let seen = seen_in(
+            "src/b.av",
+            surfaces,
+            (i) -> if i.package == "@std.dep" { [dep] } else { [] },
+        )
+        same(mistyped_in(text, seen).map(it.voice.said).join("; "), "")
+    }
+}
+
+spec "types — `dyn` inside a type" {
+    then "`List<dyn View>` holds whatever has the trait" {
+        same(
+            said(
+                "type Row = {}\nfn row() -> Row { Row {} }\nfn f() {\n    let shown: List<dyn View> = [row()]\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — answers" {
+    then "a fn's body fills its answer: a value of another type is refused, an `Ok` lifted, a statement tail no value" {
+        same(
+            said(
+                "fn a() -> int {\n    \"x\"\n}\nfn b() -> Result<int, string> {\n    1\n}\nfn c() -> int {\n    let n = 1\n}",
+            ),
+            "{\n    let n = 1\n}: this is `void`, and `int` is wanted here — the two cannot be one / \"x\": this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a `let` binds after itself" {
+    then "its own value reads the name it shadows, and a use before it reads none of it" {
+        same(
+            said(
+                "fn amp() -> string { \"&\" }\nfn f(s: string) {\n    let amp = s.length\n    let n: int = amp\n}\nfn g() {\n    let t: string = amp()\n    let amp = 1\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — an instance binds its name" {
+    then "a component instance in a body is read by its name after it, never as the fn it shares a name with" {
+        same(
+            said(
+                "component text {\n    value: string\n}\nfn shown() -> text {\n    text shown { value: \"a\" }\n    shown\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — `?` takes the `Ok`" {
+    then "`r?` over a `Result<T, E>` is a `T`" {
+        same(
+            said(
+                "fn g() -> Result<int, string> { 1 }\nfn f() -> Result<int, string> {\n    let n: int = g()?\n    let m: int = 1 | g()?\n    n\n}\nfn h() -> Result<int, string> {\n    mut bits = 0\n    for p in [1] { bits = bits | g()? }\n    bits\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — `??` reads a name's shape" {
+    then "a named type over a nullable is asked for absence as its shape" {
+        same(said("type Count = int?\nfn pick(c: Count) -> int { c ?? 7 }"), "none")
+    }
+}
+
+spec "types — returns" {
+    then "a `return` fills its own fn's answer, never an enclosing one's" {
+        same(
+            said(
+                "fn f(b: bool) -> int {\n    if b { return \"no\" }\n    let g = (x: int) -> {\n        return \"inner\"\n    }\n    1\n}",
+            ),
+            "\"no\": this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — members" {
+    then "a field, a method of an impl, one through `?.`, a generic one: each its type's" {
+        same(
+            said(
+                "type Box<T> = { v: T, n: int }\nimpl Box<T> {\n    fn first() -> T { self.v }\n}\nfn f(b: Box<string>, o: Box<int>?) {\n    let v: string = b.v\n    let x: string = b.first()\n    let m: int? = o?.n\n    let bad: int = b.v\n    let worse: int = b.first()\n    let none: string = o?.n\n}",
+            ),
+            "b.v: this is `string`, and `int` is wanted here — the two cannot be one / b.first(): this is `string`, and `int` is wanted here — the two cannot be one / o?.n: this is `int?`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — `it` and `?.` calls" {
+    then "an expression over `it` fills a fn seat of one argument; a method called through `?.` reads what is present" {
+        let verbs = prelude_verbs(
+            {"verbs/List.av": "fn filter<T>(xs: List<T>, f: fn(T) -> bool) -> List<T> {}"},
+        )
+        let text = "type Box = { n: int }\nimpl Box {\n    fn twice() -> int { self.n }\n}\nfn f(xs: List<int>, b: Box?) {\n    let big: List<int> = xs.filter(it > 1)\n    let t: int? = b?.twice()\n    let bad: List<string> = xs.filter(it > 1)\n}"
+        same(
+            mistyped_in(text, [AvraDeclaredTypes { members: verbs }])
+                .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+                .join(" / "),
+            "xs.filter(it > 1): this is `List<int>`, and `List<string>` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+/// What the file at `path` sees among `surfaces`, a package's files below `src`, each module of another package
+/// `elsewhere` answers.
+fn seen_in(
+    path: string,
+    surfaces: Map<string, AvraSurface>,
+    elsewhere: fn(AvraImport) -> List<AvraSurface>,
+) -> List<AvraDeclaredTypes> {
+    let files = surfaces.keys().map(source_at)
+    let surface = (f: AvraSourceFile) -> surfaces.get(f.path())!
+    let own = declarations_by_name(surfaces.values())
+    let own_package = if files.is_empty() { null } else { surface(files[0]).home?.package }
+    let declared_in = (dir: string) -> declared_types(
+        files.filter(directory_of(it.path()) == dir).map(surface),
+        files.map(surface),
+    )
+    let reading = AvraReading {
+        own: (path: List<string>) -> module_sources(path, files, "src"),
+        package: own_package,
+        surface: surface,
+        module: elsewhere,
+        declared: (p: string?, n: string) -> if p == null { own } else { declarations_by_name(elsewhere(AvraImport { path: [], names: [], package: p })) }
+            .get(n) ?? [],
+        answered: (dir: string, h: SyntaxHead) -> declared_in(dir).answers(h),
+        gathered: (p: string, dir: string, h: SyntaxHead) -> {
+            if p != own_package { return AvraGatheredType {} }
+            let here = declared_in(dir)
+            AvraGatheredType { laid: here.laid.get(h), members: here.membership(h) }
+        },
+        opens: (_file: AvraSourceFile, i: AvraImport) -> i.package == null,
+        offered: (i: AvraImport, _opens: bool) -> if i.package == null { module_sources(i.path, files, "src").map(surface) } else { elsewhere(i) }
+            .map(
+                (s) -> narrowed(
+                    s,
+                    s
+                        .faces
+                        .filter(
+                            (f) -> i.names.contains(f.declared.name ?? "") &&
+                                (i.package == null || f.exported || f.declared.kind.follows()),
+                        ),
+                ),
+            ),
+    }
+    let at = source_at(path)
+    let dir = directory_of(path)
+    let taken = taken_index(at, reading)
+    let whole = (i: AvraLayerIndex) -> {
+        let seen = gathered_types(i.places().flat_map(reading.faces), reading)
+        seen with { hidden: seen.hidden.concat([h for h, s in i.heads if s.hidden]) }
+    }
+    [
+        whole(taken),
+        gathered_types(paired(at, files).filter((p) -> files.contains(p)).map(surface), reading, true),
+        declared_in(dir),
+        whole(carried_index(at, taken, reading)),
+        whole(
+            beyond_index(
+                dir,
+                files.filter(directory_of(it.path()) == dir).map(surface).flat_map(leads_of),
+                reading,
+            ),
+        ),
+    ]
+}
+
+spec "types — a field and a method of one name" {
+    then "`s.r` reads the field and `s.r()` calls the method" {
+        same(
+            said(
+                "type S = { r: List<int> }\nimpl S {\n    fn r() -> int { 1 }\n}\nfn f(s: S) {\n    let a: List<int> = s.r\n    let b: int = s.r()\n    let c: int = s.r\n}",
+            ),
+            "s.r: this is `List<int>`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — `?.` is one absence" {
+    then "a nullable member read through `?.` is nullable once" {
+        same(said("type B = { n: int? }\nfn f(b: B?) {\n    let m: int? = b?.n\n}"), "none")
+    }
+}
+
+spec "types — red team: members" {
+    then "a generic method's own parameter is its own, its type's the receiver's; a type that names itself ends" {
+        same(
+            said(
+                "type Box<T> = { v: T, next: Box<T>? }\nimpl Box<T> {\n    fn mapped<U>(f: fn(T) -> U) -> Box<U> { mapped_box(self.v, f) }\n    static fn made(v: T) -> Box<T> { Box { v: v, next: null } }\n}\nfn f(b: Box<int>) {\n    let s: Box<string> = b.mapped((n: int) -> \"x\")\n    let n: Box<int>? = b.next\n    let bad: Box<int> = b.mapped((n: int) -> \"x\")\n}",
+            ),
+            "\"x\": this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — lambdas" {
+    then "a lambda fills a named fn type as a literal does, a seat that answers nothing drops its tail, and a body is judged against the answer its seat names" {
+        same(
+            said(
+                "type F = fn(int) -> int\nfn run(f: fn() -> void) { f() }\nfn f() {\n    let g: F = (n: int) -> n * 2\n    run(() -> [1])\n    let bad: fn(int) -> string = (n: int) -> n\n}",
+            ),
+            "n: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — members overloaded by receiver" {
+    then "a verb of a `List<int>` and one of a `List<Bytes>` are each chosen by the receiver, and a refused one leaves it" {
+        let verbs = prelude_verbs(
+            {
+                "verbs/List.av": "fn bytes(xs: List<int>) -> Bytes? {}\nfn bytes(xs: List<Bytes>) -> Bytes {}",
+            },
+        )
+        let text = "fn f(b: Bytes) {\n    let one: Bytes? = [1].bytes()\n    let two: Bytes = [b].bytes()\n    let bad: Bytes = [1].bytes()\n}"
+        same(
+            mistyped_in(text, [AvraDeclaredTypes { members: verbs }])
+                .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+                .join(" / "),
+            ".bytes(): this is `fn() -> Bytes?`, and `fn() -> Bytes` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a torn file's own faces" {
+    then "a reader is given none of a torn file's declarations, while the file's own heads stand for itself" {
+        let torn = read_file("fn view() -> int { 1 }\n}").surface()
+        same(
+            "${declared_types([torn]).signatures.length} ${declared_own_types([torn]).signatures.length}",
+            "0 1",
+        )
+    }
+}
+
+spec "types — an import its module cannot answer" {
+    then "a name imported from a module whose heads do not parse is unknown, never a sibling's type of that name" {
+        let surfaces = {
+            "src/a.av": read_file("type Note = { args: List<int> }").surface(),
+            "src/b.av": read_file(
+                "use @std.meta.{Note as MetaNote}\nfn f(x: MetaNote) {\n    let a: List<string> = x.args\n}",
+            )
+                .surface(),
+        }
+        let broken = AvraSurface { faces: [], torn: true }
+        same(
+            "${mistyped_in("use @std.meta.{Note as MetaNote}\nfn f(x: MetaNote) {\n    let a: List<string> = x.args\n}", seen_in("src/b.av", surfaces, (_i) -> [broken])).length}",
+            "0",
+        )
+    }
+}
+
+spec "types — a pipe is the call it feeds" {
+    then "`x |> f(a)` is typed as `f(x, a)`, and `x |> f` as `f(x)`, each clash said where the writer wrote it" {
+        same(
+            said(
+                "fn keep(xs: List<int>, n: int) -> List<int> { xs }\nfn count(xs: List<int>) -> int { 0 }\nfn f(xs: List<int>) {\n    let a: List<int> = xs |> keep(1)\n    let b: int = xs |> count\n    let c: string = xs |> count\n}",
+            ),
+            "xs |> count: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — an absent member" {
+    then "a member the language's own type lacks is said, and one a declared record lacks" {
+        let verbs = prelude_verbs()
+        let text = "type P = { x: int }\nfn f(xs: List<int>, p: P) {\n    let n: int = xs.length\n    let m = xs.lengt\n    let y = p.y\n}"
+        same(
+            mistyped_in(text, [prelude_layer(verbs)])
+                .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+                .join(" / "),
+            ".lengt: `List<int>` has no member `lengt` / .y: `P` has no member `y`",
+        )
+    }
+}
+
+spec "types — a fn in scope is a member of what its first seat takes" {
+    then "`xs.second(1)` calls `second(xs, 1)` where `List` is known whole, typed as that call" {
+        let verbs = prelude_verbs({"verbs/List.av": "fn first<T>(xs: List<T>) -> T? {}"})
+        let text = "fn second(xs: List<int>, n: int) -> int { n }\nfn f(xs: List<int>) {\n    let a: int = xs.second(1)\n    let b: string = xs.second(1)\n}"
+        same(
+            mistyped_in(text, [prelude_layer(verbs)])
+                .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+                .join(" / "),
+            "xs.second(1): this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+/// The packages as `homes` and `dirs` read them, none of their modules passing a name on.
+fn named_by(
+    homes: fn(string) -> Map<string, List<AvraHome>>,
+    dirs: fn(string, List<string>) -> List<string>,
+) -> AvraNaming {
+    AvraNaming {
+        names: (h: AvraHome) -> homes(h.package).keys(),
+        beside: (h: AvraHome, n: string) -> homes(h.package).get(n) ?? [],
+        home_named: (p: string, n: string, _tested: bool) -> homes(p).get(n) ?? [],
+        passes: (_p: string, _n: string) -> [],
+        holds: (p: string, m: List<string>, h: AvraHome) -> dirs(p, m).contains(h.dir),
+    }
+}
+
+/// The file `text` standing in `package`'s directory `dir`.
+fn homed_at(text: string, package: string, dir: string) -> AvraSurface {
+    read_file(text).surface() with { home: AvraHome { package: package, dir: dir } }
+}
+
+spec "types — a type name is the one type it names" {
+    then "an imported name is the module's type, never a sibling's private one of that name" {
+        let queue = [homed_at("export enum Order { fifo }", "@q.queue", "")]
+        let tests = [
+            homed_at("type Order = { sku: string }", "@q.store", "/tests"),
+            homed_at("use @q.queue.{Order}\nfn f(o: Order) {}", "@q.store", "/tests"),
+        ]
+        let homes = (p: string) -> name_homes(if p == "@q.queue" { queue } else { tests })
+        let placed = placed_in(tests[1], named_by(homes, (_p, _module) -> [""]))
+        same(
+            "${placed.renamed.get("Order")?.placed() ?? "none"} ${placed.renamed.get("Order")?.name() ?? "none"}",
+            "Order@@q.queue/ Order",
+        )
+    }
+}
+
+spec "types — a head a rule writes standing in a package" {
+    then "`@q.lib.clock.Late` is the `Late` the module `clock` of `@q.lib` declares, and `@q.lib.Late` is not it" {
+        let lib = homed_at("export type Late = { n: int }", "@q.lib", "/clock")
+        let placed = placed_in(
+            lib,
+            named_by((_p) -> name_homes([lib]), (_p, _module) -> ["/clock"]),
+        )
+        let layers = layered([declared_types([placed])])
+        same(
+            "${layers.homed(SyntaxHead.Named("Late", ["@q.lib.clock"])).placed()} ${layers.homed(SyntaxHead.Named("Late", ["@q.lib"])).placed()}",
+            "Late@@q.lib/clock Late@@q.lib",
+        )
+    }
+}
+
+spec "types — a home's module is its directory" {
+    then "two types of one name in two directories are two heads, each its directory's" {
+        let a = homed_at("export type T = { n: int }", "p", "/a")
+        let b = homed_at("export type T = { s: string }", "p", "/b")
+        let homes = (_p: string) -> name_homes([a, b])
+        let in_a = placed_in(a, named_by(homes, (_p, _module) -> ["/a"]))
+        let in_b = placed_in(b, named_by(homes, (_p, _module) -> ["/b"]))
+        same(
+            "${in_a.renamed.get("T")?.placed() ?? "none"} ${in_b.renamed.get("T")?.placed() ?? "none"}",
+            "T@p/a T@p/b",
+        )
+    }
+}
+
+spec "types — an imported name its module cannot answer" {
+    then "stays the name it is, never a sibling's private type of that name" {
+        let tests = [
+            homed_at("type Order = { sku: string }", "@q.store", "/tests"),
+            homed_at("use @q.queue.{Order}\nfn f(o: Order) {}", "@q.store", "/tests"),
+        ]
+        let placed = placed_in(
+            tests[1],
+            named_by(
+                (p) -> if p == "@q.store" { name_homes(tests) } else { {} },
+                (_p, _module) -> [""],
+            ),
+        )
+        same(placed.renamed.get("Order")?.placed() ?? "none", "Order")
+    }
+}
+
+/// The packages `packages` listed in the engine here — each package's files below its `src`, by path — beside the
+/// prelude: every property, and its files `prelude` (by path under its root) — its `src/prelude.av` and its verbs.
+fn listed_among(packages: Map<string, Map<string, string>>, prelude: Map<string, string>) {
+    prelude_listed(
+        prelude.get("src/prelude.av") ?? "",
+        prelude.filter(it.key.starts_with("verbs/")),
+    )
+    for k, files in packages {
+        for rel, text in files { ctx.engine.buffered(EnginePlace.Package(k).at("src/${rel}"), text) }
+        AvraPackage { name: k }
+            .list(AvraSources { root: "src", paths: files.keys().map("src/${it}") })
+    }
+}
+
+/// What is said of the file `rel` of package `p`, among `packages`, as its package types it.
+fn said_among(
+    packages: Map<string, Map<string, string>>,
+    p: string,
+    rel: string,
+    prelude: Map<string, string> = {},
+) -> string {
+    let source = packages.get(p)?.get(rel) ?? ""
+    ctx engine = Engine.opened(memory_store(), definitions())
+    listed_among(packages, prelude)
+    let found = AvraPackage { name: p }
+        .mistyped(source_at("src/${rel}"))
+        .map((s: AvraSaid) -> "${source.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+        .join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+spec "types — a head is a value" {
+    then "two packages' types of one name are two types, each shown by that name" {
+        let a = homed_at("export type T = { n: int }", "p", "/a")
+        let b = homed_at("export type T = { s: string }", "q", "/b")
+        let homes = (_p: string) -> name_homes([a, b])
+        let ta = made_type(placed_in(a, named_by(homes, (_p, _module) -> ["/a"])).renamed.get("T")!)
+        let tb = made_type(placed_in(b, named_by(homes, (_p, _module) -> ["/b"])).renamed.get("T")!)
+        same("${ta == tb} ${ta.spelled()} ${tb.spelled()}", "false T T")
+    }
+    then "each type a file is typed with is shown by its name and placed where it is declared" {
+        let packages = {
+            "@m.msg": {"message.av": "export type Head = { fields: string }"},
+            "@app": {
+                "main.av": "use @m.msg.message.{Head}\ntype Line = { h: Head }\nfn f(l: Line) -> Head { l.h }",
+            },
+        }
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed_among(packages, {})
+        let app = AvraPackage { name: "@app" }
+        let main = source_at("src/main.av")
+        let at = app.definitions(main).flat_map((d) -> app.typed_items(main, d.texts).at)
+        same(
+            "${at.any(it.spelled().contains("@"))} ${at.map(it.spelled((h) -> h.placed())).filter(it.contains("@")).grouped_by(it).keys().join(" ")}",
+            "false Head@@m.msg/ Line@@app/",
+        )
+    }
+}
+
+spec "types — a name passed on by `export use` is the one its declaring module declares" {
+    then "an enum a package passes on fills a seat typed by the module that declares it, and the other way" {
+        let packages = {
+            "@i.ir": {"ir.av": "export enum Layout {\n    Word\n    Truth\n}"},
+            "@c.core": {
+                "layout.av": "export use @i.ir.ir.{Layout}\nexport fn laid() -> Layout { Layout.Word }",
+            },
+            "@app": {
+                "main.av": "use @c.core.layout.{Layout, laid}\nuse @i.ir.ir.{Layout as Declared}\nfn f(d: Declared) {\n    let a: Layout = laid()\n    let b: Layout = d\n    let c: Declared = a\n}",
+            },
+        }
+        same(said_among(packages, "@app", "main.av"), "none")
+    }
+    then "a name passed on twice is the one declared at the end of the passing" {
+        let packages = {
+            "@i.ir": {"ir.av": "export enum Layout {\n    Word\n    Truth\n}"},
+            "@c.core": {"layout.av": "export use @i.ir.ir.{Layout}"},
+            "@d.deep": {"deep.av": "export use @c.core.layout.{Layout as Laid}"},
+            "@app": {
+                "main.av": "use @d.deep.deep.{Laid}\nuse @i.ir.ir.{Layout}\nfn f(d: Layout) {\n    let a: Laid = d\n    let s: string = a\n}",
+            },
+        }
+        same(
+            said_among(packages, "@app", "main.av"),
+            "a: this is `Layout`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — two packages declare one name" {
+    then "each signature names its own package's type, whatever the reader imports by that name" {
+        let packages = {
+            "@m.msg": {"message.av": "export type Head = { fields: string }"},
+            "@h.http": {"http.av": "export type Head = { fields: int }\nexport type Request = { head: Head }"},
+            "@app": {
+                "main.av": "use @m.msg.message.{Head}\nuse @h.http.http.{Request}\nfn f(q: Request, h: Head) {\n    let n: int = q.head.fields\n    let s: string = h.fields\n    let w: string = q.head.fields\n}",
+            },
+        }
+        same(
+            said_among(packages, "@app", "main.av"),
+            "q.head.fields: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "a file's own type and one it takes by another name stay two" {
+        let packages = {
+            "@m.msg": {"message.av": "export type Head = { fields: string }"},
+            "@app": {
+                "main.av": "use @m.msg.message.{Head as Line}\ntype Head = { fields: int }\nfn f(a: Line, b: Head) {\n    let s: string = a.fields\n    let n: int = b.fields\n    let x: Head = a\n}",
+            },
+        }
+        same(
+            said_among(packages, "@app", "main.av"),
+            "a: this is `@m.msg.Head`, and `@app.Head` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — the prelude's type beside a file's own of its name" {
+    then "a type a verb answers is the prelude's, never the file's own of that name" {
+        let prelude = {
+            "src/prelude.av": "export type Entry<K, V> = { key: K, value: V }",
+            "verbs/Map.av": "fn entries<K, V>(m: Map<K, V>) -> List<Entry<K, V>> {}",
+        }
+        let packages = {
+            "@app": {
+                "pairs.av": "use @std.prelude.{Entry as Pair}\nexport type Entry = { label: string }\nfn pairs(m: Map<string, int>) -> List<Pair<string, int>> { m.entries() }\nfn mine(m: Map<string, int>) -> List<Entry> { m.entries() }",
+            },
+        }
+        same(
+            said_among(packages, "@app", "pairs.av", prelude),
+            "{ m.entries() }: this is `List<Entry<string, int>>`, and `List<Entry>` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a field and a method of one name, imported" {
+    then "a call reads the method, a read the field" {
+        let packages = {
+            "@e.pkg": {
+                "engine.av": "export type E = { w: List<int> }\nimpl E {\n    fn w() -> int { 1 }\n}",
+                "tests/t.av": "use engine.{E}\nfn f(e: E) {\n    let n: int = e.w()\n    let m: List<int> = e.w\n}",
+                "tests/u.av": "use @e.pkg.engine.{E}\nfn g(e: E) {\n    let n: int = e.w()\n}",
+            },
+        }
+        same(
+            said_among(packages, "@e.pkg", "tests/t.av") +
+                " " +
+                said_among(packages, "@e.pkg", "tests/u.av"),
+            "none none",
+        )
+    }
+}
+
+spec "types — two fns of one name" {
+    then "each local name reads the fn its import names" {
+        let packages = {
+            "@u.pkg": {
+                "html/element.av": "export fn lowered(n: int) -> string { \"\" }",
+                "native/native.av": "export fn lowered(n: int) -> bool { true }",
+            },
+            "@app.pkg": {
+                "main.av": "use @u.pkg.html.element.{lowered as html_lowered}\nuse @u.pkg.native.native.{lowered as native_lowered}\nfn f() {\n    let a: string = html_lowered(1)\n    let b: bool = native_lowered(1)\n    let c: bool = html_lowered(1)\n}",
+            },
+        }
+        same(
+            said_among(packages, "@app.pkg", "main.av"),
+            "html_lowered(1): this is `string`, and `bool` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a type parameter left off" {
+    then "is its default: `Dead<int>` is `Dead<int, string>`" {
+        same(
+            said(
+                "enum Dead<T, E = string> { Failed(item: T, error: E) }\nfn f(a: Dead<int, string>, b: Dead<int, bool>) {\n    let x: Dead<int> = a\n    let y: Dead<int> = b\n}",
+            ),
+            "b: this is `Dead<int, bool>`, and `Dead<int, string>` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a type parameter left off, imported" {
+    then "the default is its declaring package's" {
+        let packages = {
+            "@q.queue": {"queue.av": "export type Dead<T, E = string> = { item: T, error: E }"},
+            "@s.store": {
+                "l.av": "use @q.queue.{Dead}\nfn f(a: Dead<int, string>) {\n    let x: Dead<int> = a\n}",
+            },
+        }
+        same(said_among(packages, "@s.store", "l.av"), "none")
+    }
+}
+
+spec "types — a type parameter left off, in a generic answer" {
+    then "a generic fn's written answer takes the default too" {
+        let packages = {
+            "@q.queue": {
+                "queue.av": "export type Dead<T, E = string> = { item: T, error: E }\nexport type Durable<T> = { open: fn() -> T }",
+            },
+            "@s.store": {
+                "l.av": "use @q.queue.{Dead, Durable}\nfn made<T, E>() -> Durable<Dead<T, E>> { made() }\nfn f<T>() -> Durable<Dead<T>> {\n    made()\n}",
+            },
+        }
+        same(said_among(packages, "@s.store", "l.av"), "none")
+    }
+}
+
+spec "types — a record literal fills its fields" {
+    then "each field filled is checked against the field it fills" {
+        same(
+            said(
+                "type P = { x: int, y: string }\nlet p = P { x: 1, y: \"a\" }\nlet q = P { x: true, y: \"b\" }",
+            ),
+            "true: this is `bool`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a field filled by `with`" {
+    then "is no field of the record around it" {
+        same(
+            said(
+                "type S = { items: List<int> }\ntype A = { branches: List<S> }\nfn f(s: S) -> A {\n    A { branches: [s with { items: [1] }] }\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a variant built" {
+    then "takes its payload's types: a variant is a member of its enum" {
+        same(
+            said(
+                "enum S {\n    a(int)\n    b\n}\nlet x: S = S.a(1)\nlet y: S = S.b\nlet z = S.a(\"x\")\nlet w: int = S.b",
+            ),
+            "S.b: this is `S`, and `int` is wanted here — the two cannot be one / \"x\": `.a` takes `int` here, and this is `string`",
+        )
+    }
+}
+
+spec "types — a call leaves off only defaulted seats" {
+    then "a seat with a default may be left off; one without may not, a variant payload among them" {
+        same(
+            said(
+                "fn f(a: int, b: int = 1) -> int { a }\nenum S {\n    a(int)\n}\nlet x: int = f(1)\nlet y: int = f(1, 2)\nlet z = S.a()",
+            ),
+            ".a(): the seat `#1: int` has no default, and the call fills it neither where an argument stands nor by name",
+        )
+    }
+}
+spec "types — absence read where nothing can be absent" {
+    then "`!` and `let v? = … else` each want a nullable, and bind what it holds" {
+        same(
+            said(
+                "fn f(m: int?, k: int) {\n    let a: int = m!\n    let v? = m else { return }\n    let b: int = v\n    let c = k!\n    let w? = k else { return }\n}",
+            ),
+            "!: this is `int`, and a nullable value is wanted here — the two cannot be one / let w? = k else { return }: this is `int`, and a nullable value is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — absence read through a name and a literal" {
+    then "a named nullable takes `!`; a literal int, once known, does not" {
+        same(
+            said("type Count = int?\nfn f(c: Count) -> int { c! }\nlet n = 1\nlet m = n!"),
+            "!: this is `int`, and a nullable value is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a `@supply` type's rows come from its mark" {
+    then "a `select` arm's binder is what `taken` answers" {
+        same(
+            said(
+                "${SUPPLY_STRING}fn f(s: S) -> int {\n    select {\n        x in s if x -> 0\n        else -> 0\n    }\n}",
+            ),
+            "x in s if x -> 0: this is `string`, and `bool` is wanted here — the two cannot be one",
+        )
+    }
+    then "a one-binder `for` walks what `taken` answers" {
+        same(
+            said(
+                "${SUPPLY_STRING}fn f(s: S) -> int {\n    for x in s {\n        let n: int = x\n    }\n    0\n}",
+            ),
+            "x: this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a generic `@supply` type answers its own parameter" {
+        same(
+            said(
+                "@supply\ntype Q<T> = { ready: fn() -> bool, taken: fn() -> T?, arm: fn(T) -> void, ended: fn() -> bool }\nfn f(q: Q<string>) -> int {\n    select {\n        x in q if x -> 0\n        else -> 0\n    }\n}",
+            ),
+            "x in q if x -> 0: this is `string`, and `bool` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — what a `for` walks" {
+    then "an element of a list, a key and value of a map; a number, known whole, is walked by nothing" {
+        let verbs = prelude_verbs({"verbs/int.av": "fn abs(n: int) -> int {}"})
+        let text = "fn f(xs: List<string>, m: Map<string, int>) {\n    for x in xs { let a: string = x }\n    for k, v in m { let b: string = k\n let c: int = v }\n    let ys = [y.length for y in xs]\n    for i in 0..3 { let d: int = i }\n    for n in 3 { print(n) }\n}"
+        same(
+            mistyped_in(text, [prelude_layer(verbs)])
+                .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+                .join(" / "),
+            "3: `int` cannot be walked — a `for` walks a list, a map, a set, a range or bytes",
+        )
+    }
+}
+
+spec "types — a rest seat" {
+    then "takes any number of its elements, or a list spread whole; a wrong element is said" {
+        same(
+            said(
+                "fn total(a: int, ..xs: List<int>) -> int { a }\nfn f(ys: List<int>) {\n    let p: int = total(1)\n    let q: int = total(1, 2, 3)\n    let r: int = total(1, ..ys)\n    let s: int = total(1, \"x\")\n}",
+            ),
+            "\"x\": `total` takes `int` for `xs`, and this is `string`",
+        )
+    }
+}
+
+spec "types — `it` in an argument" {
+    then "is the element of the seat its argument fills; a binding named `it` outside any argument is that binding" {
+        same(
+            said(
+                "type P = { n: int, s: string }\nimpl List<T> {\n    fn each(f: fn(T) -> int) -> int { 1 }\n}\nfn g(ps: List<P>) {\n    let a: int = ps.each(it.n)\n    let b: int = ps.each(it.s)\n    let it = 3\n    let c: int = it\n}",
+            ),
+            "it.s: this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — `it` belongs to the nearest method call" {
+    then "a plain call inside a method's argument passes `it` on to the method" {
+        same(
+            said(
+                "type P = { n: int, s: string }\nfn ok(n: int) -> bool { true }\nfn g(ps: List<P>) {\n    let a = ps.keep(ok(it.n))\n}\nimpl List<T> {\n    fn keep(f: fn(T) -> bool) -> List<T> { self }\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a join on the nullable lattice" {
+    then "a value then a nullable, or a nullable then a value, is a list of nullables; a declared seat does not widen" {
+        same(
+            said(
+                "fn f(a: int?, b: int) {\n    let xs: List<int?> = [b, a]\n    let ys: List<int?> = [a, b]\n    let n: int = a\n}",
+            ),
+            "a: this is `int?`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a pattern is the type it matches" {
+    then "a variant's payload binds its parts' types" {
+        same(
+            said(
+                "enum S {\n    a(int)\n    b\n}\nfn f(s: S, n: int) -> int {\n    match s {\n        .a(x) -> g(x)\n        .b -> 1\n    }\n    match n {\n        .a -> 1\n    }\n}\nfn g(t: string) -> int { 1 }",
+            ),
+            ".a(x): `.a` takes `int` here, and this is `string`",
+        )
+    }
+}
+
+spec "types — a string's hole" {
+    then "shows text, a number or a truth; a list is said" {
+        let verbs = prelude_verbs({"verbs/List.av": "fn first<T>(xs: List<T>) -> T? {}"})
+        let text = "fn f(n: int, s: string, xs: List<int>) {\n    let a = \"\${n} \${s}\"\n    let b = \"\${xs}\"\n}"
+        same(
+            mistyped_in(text, [prelude_layer(verbs)]).map(it.voice.said).join(" / "),
+            "`List<int>` cannot stand in a string's hole — a hole shows text, a number or a truth",
+        )
+    }
+    then "a nullable is said at its hole" {
+        let text = "fn f(s: string?) -> string { \"a \${s}\" }"
+        same(
+            mistyped_in(text)
+                .map((m) -> "${text.substring(m.span.from, m.span.to)}: ${m.voice.said}")
+                .join(" / "),
+            "s: `string?` cannot stand in a string's hole — a hole shows text, a number or a truth",
+        )
+    }
+}
+
+spec "component members" {
+    then "a name then a list in a component's body is an instance with that head, never an index" {
+        same(
+            mistyped_in(
+                "let flags = [1]\ncomponent C {\n    depth: int = 3\n    flags [\"--depth=4\"]\n}",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "an instance is a value of the type it names" {
+    then "a record literal on a statement's line is its record, never its last field" {
+        same(
+            mistyped_in("type D = { ns: int }\nfn d(n: int) -> D {\n    D { ns: n }\n}")
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a bare impl of a generic type" {
+    then "its methods read the type's own parameters, so a method answers what the receiver holds" {
+        same(
+            mistyped_in(
+                "type Box<V> = { v: V }\nimpl Box {\n    fn got() -> V { self.v }\n}\nfn f(b: Box<int>) -> string { b.got() }",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "an if's arms join" {
+    then "a value in one arm and a nullable in the other make a nullable, in either order" {
+        same(
+            mistyped_in("fn a(c: bool, x: int, y: int?) -> int { if c { x } else { y } }")
+                .map(it.voice.said)
+                .join("; "),
+            "this is `int?`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "the nullable first joins the same" {
+        same(
+            mistyped_in("fn a(c: bool, x: int, y: int?) -> int { if c { y } else { x } }")
+                .map(it.voice.said)
+                .join("; "),
+            "this is `int?`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a joined nullable is forced" {
+        same(
+            mistyped_in("fn a(c: bool, x: int, y: int?) -> int { (if c { x } else { y })! }")
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "an exit answers nothing" {
+    then "an arm that fails fills the seat its sibling fills" {
+        same(
+            mistyped_in(
+                "type Bad = { n: int }\nfn c(x: int) -> Result<int, Bad> { if x > 0 { x } else { fail Bad { n: x } } }",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a `dyn` seat" {
+    then "values of two types each fill it, and a value of it is one type" {
+        same(
+            mistyped_in(
+                "trait Show { fn s() -> int }\ntype P = { x: int }\nenum G { hot }\nimpl Show for P { fn s() -> int { 1 } }\nimpl Show for G { fn s() -> int { 2 } }\nfn pick(hot: bool) -> dyn Show {\n    let a: dyn Show = G.hot\n    let b: dyn Show = P { x: 7 }\n    if hot { a } else { b }\n}",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a member pattern" {
+    then "`.Variant as name` binds the name in its arm" {
+        same(
+            mistyped_in(
+                "enum S {\n    Dot(int)\n}\nfn f(s: S) -> int {\n    match s { .Dot as d -> 1, _ -> 0 }\n}",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a null arm" {
+    then "an `if` whose arm is null is nullable, and forcing it is no mistake" {
+        same(
+            mistyped_in(
+                "fn f(c: bool, t: string) -> int {\n    let s = if c { t } else { null }\n    s!.length\n}",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+    then "`!` over an `if` joining a nullable and null, either order, reads what the nullable holds" {
+        let first = reads_of(
+            "fn g() -> int? { null }\nfn f(c: bool) {\n    let t = if c { g() } else { null }\n    let n = t!\n}",
+            "t!",
+        )
+        let last = reads_of(
+            "fn g() -> int? { null }\nfn f(c: bool) {\n    let t = if c { null } else { g() }\n    let n = t!\n}",
+            "t!",
+        )
+        same(first.concat(last).distinct().join(" "), "int")
+    }
+    then "`!` over a `match` whose arms are a nullable and null reads what the nullable holds" {
+        same(
+            reads_of(
+                "fn g() -> int? { null }\nfn f(c: bool) {\n    let t = match c { true -> g(), _ -> null }\n    let n = t!\n}",
+                "t!",
+            )
+                .distinct()
+                .join(" "),
+            "int",
+        )
+    }
+    then "`!` over a method's nullable alias joined with null under a null test reads what the alias names" {
+        same(
+            reads_of(
+                "alias Id = int\ntype S = { k: int }\nimpl S {\n    fn label() -> int? { null }\n    fn id() -> Id? { null }\n}\nfn f(s: S) {\n    let t = if s.label() == null { s.id() } else { null }\n    if t != null { let n = t! }\n}",
+                "t!",
+            )
+                .distinct()
+                .join(" "),
+            "int",
+        )
+    }
+    then "`!` over a join with null is checked against the seat it fills" {
+        same(
+            mistyped_in(
+                "fn g() -> int? { null }\nfn f(c: bool) {\n    let t = if c { g() } else { null }\n    let s: string = t!\n}",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "this is `int?`, and `string?` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "a `with` init fills its field" {
+    then "an empty list wears the field's type, as in a record literal" {
+        let text = "type R = { a: List<int>, b: int }\nfn f(r: R) -> R { r with { a: [] } }\nfn g() -> R { R { a: [], b: 1 } }"
+        same(reads_of(text, "[]").distinct().join(" "), "List<int>")
+    }
+    then "a value of another type is refused at the field" {
+        same(
+            mistyped_in(
+                "type R = { a: List<int>, b: int }\nfn f(r: R) -> R { r with { b: \"x\" } }",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "an init of a record inside a `with` fills its own record's field" {
+        same(
+            mistyped_in(
+                "type S = { xs: List<string> }\ntype R = { s: S, b: int }\nfn f(r: R) -> R { r with { s: S { xs: [] } } }",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a value that two verbs of one name take" {
+    then "is refused at the call, naming each, where nothing says which it is" {
+        same(
+            verb_said(
+                "List",
+                "fn bytes(xs: List<int>) -> Bytes? {}\nfn bytes(xs: List<Bytes>) -> Bytes {}",
+                "fn f() {\n    let b = [].bytes()\n}",
+            ),
+            "`bytes` is a verb of `List<int>` and of `List<Bytes>`, and this value — a `List` whose parts are not known yet — says which of neither",
+        )
+    }
+    then "takes the one its element names" {
+        same(
+            verb_said(
+                "List",
+                "fn bytes(xs: List<int>) -> Bytes? {}\nfn bytes(xs: List<Bytes>) -> Bytes {}",
+                "fn f() {\n    let b = [1].bytes()\n    let none: List<int> = []\n    let c = none.bytes()\n}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "an empty `{}` is what its seat says" {
+    then "an empty block where nothing wants a value: an arm of a match no one reads, a lambda answering nothing" {
+        let arm = "enum K { A, B }\nfn f(k: K) -> int {\n    match k {\n        .A -> { return 1 },\n        .B -> {},\n    }\n    0\n}"
+        let lambda = "fn run(body: fn(int)) { body(1) }\nfn f() { run((_x) -> {}) }"
+        same(
+            reads_of(arm, "{}").concat(reads_of(lambda, "{}")).distinct().join(" ") +
+                " | " +
+                mistyped_in(arm).concat(mistyped_in(lambda)).map(it.voice.said).join("; "),
+            "void | ",
+        )
+    }
+    then "an empty map where a map is wanted" {
+        let text = "fn f() -> Map<string, int> { {} }\nfn g() {\n    let m: Map<string, int> = {}\n}"
+        same(
+            reads_of(text, "{}").distinct().join(" ") +
+                " | " +
+                mistyped_in(text).map(it.voice.said).join("; "),
+            "Map<string, int> | ",
+        )
+    }
+    then "refused where it is read and nothing says which" {
+        same(
+            mistyped_in("fn f() -> int {\n    let m = {}\n    m.length\n}")
+                .map(it.voice.said)
+                .join("; "),
+            "`{}` is an empty block or an empty map — this seat says neither",
+        )
+    }
+    then "refused where another type is wanted" {
+        same(
+            mistyped_in("fn f(c: bool) -> int { if c { 1 } else { {} } }")
+                .map(it.voice.said)
+                .join("; "),
+            "this is a `Map` whose parts are not known yet, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "a widened join leaves its arms" {
+    then "an arm's binding stays what it is when the join it fills widens" {
+        same(
+            mistyped_in(
+                "fn g() -> string? { null }\nfn f(c: bool) -> string? {\n    let r? = g() else { return null }\n    return if c { r } else { null }\n}",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a bare generic name" {
+    then "a record literal of a generic type learns its arguments" {
+        same(
+            mistyped_in("type Box<V> = { v: V }\nfn f() { let b: Box<int> = Box { v: 1 } }")
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+    then "a list of values a `dyn` seat takes holds values of several types" {
+        same(
+            mistyped_in(
+                "trait Show { fn s() -> int }\ntype P = { x: int }\nenum G { hot }\nimpl Show for P { fn s() -> int { 1 } }\nimpl Show for G { fn s() -> int { 2 } }\nfn f() { let xs: List<dyn Show> = [P { x: 1 }, G.hot] }",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+    then "null fills a named type whose shape is nullable" {
+        same(
+            mistyped_in("type Count = int?\nfn f() { let c: Count = null }")
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+    then "null does not fill a named type whose shape is not" {
+        same(
+            mistyped_in("type Count = int\nfn f() { let c: Count = null }")
+                .map(it.voice.said)
+                .join("; "),
+            "this is a nullable value, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "the prelude's types" {
+    then "a record literal of the prelude's generic `Entry` learns its arguments" {
+        let prelude = declared_types(
+            [read_file("export type Entry<K, V> = { key: K, value: V }").surface()],
+        )
+        same(
+            mistyped_in("fn f() { let e: Entry<int, int> = Entry { key: 1, value: 2 } }", [prelude])
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "joins at the top and the nearest nullable" {
+    then "an `if` whose arm answers nothing is a statement, its other arm any type" {
+        same(
+            mistyped_in(
+                "fn g() -> int { 1 }\nfn f(c: bool) {\n    if c { g() } else { let _ = g() }\n}",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+    then "`?? null` over a nullable of a nullable is the inner nullable" {
+        same(
+            mistyped_in("fn f(m: Map<int, string?>) -> string? { m.get(1) ?? null }")
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+    then "a literal in a list a seat names a type of meets that type" {
+        same(
+            mistyped_in("type Id = string\nfn f() { let ids: List<Id> = [Id(\"a\"), \"b\"] }")
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "an absence before its seat is known" {
+    then "`x ?? null` over a nullable of a nullable a comprehension binds is the inner nullable" {
+        same(
+            mistyped_in(
+                "fn told(e: string?) -> int { 1 }\nfn f(p: List<string??>) -> List<int> { [told(x ?? null) for x in p] }",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+    then "`x ?? null` over a nullable of a nullable learned after the `??` is the inner nullable" {
+        let reads = reads_of(
+            "fn last<T>(xs: List<T>) -> T? { null }\nfn f() -> int {\n    let m = [null, \"why\"]\n    let w = last(m) ?? null\n    0\n}",
+            "w",
+        )
+        same(reads.last() ?? "none", "string?")
+    }
+}
+
+spec "a present-bind judges the whole join" {
+    then "`let v? =` over an `if` whose later arm is nullable binds" {
+        same(
+            mistyped_in(
+                "fn g() -> int? { null }\nfn f(c: bool) -> int {\n    let i = if c { 0 } else { g() }\n    let at? = i else { return 0 }\n    at\n}",
+            )
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+spec "a join" {
+    then "widens to nullable when `null` arrives after two agreeing values" {
+        same(
+            said(
+                "fn f(e: int) -> string? {\n    match e { 34 -> \"a\", 92 -> \"b\", _ -> null }\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "a join through a lift" {
+    then "takes a plain value and then a `Result` of it as the `Result`" {
+        same(
+            said(
+                "fn g() -> Result<string, int> { \"x\" }\nfn f(b: bool) -> Result<string, int> {\n    match b { true -> \"s\", false -> g() }\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "an impl of a trait" {
+    given "a trait whose members carry seat defaults" {
+        let decl = "trait Grows {\n    fn grown(by: int = 10) -> int\n    static fn scaled(n: int, by: int = 2) -> int\n}\ntype Pt = { n: int }\nimpl Grows for Pt {\n    fn grown(by: int) -> int { self.n + by }\n    static fn scaled(n: int, by: int) -> int { n * by }\n}\n"
+        then "its members take the trait's defaults" { same(said(decl + "let a = Pt { n: 1 }.grown()\nlet b = Pt.scaled(3)"), "none") }
+        then "and still refuse a wrong argument" {
+            same(
+                said(decl + "let b = Pt.scaled(\"x\")"),
+                "\"x\": `.scaled` takes `int` for `n`, and this is `string`",
+            )
+        }
+    }
+    then "a generic trait's parameters are the arguments the impl fills them with" {
+        same(
+            said(
+                "trait Holds<K, V> {\n    fn held(k: K) -> V\n}\ntype Box<T> = { v: T }\nimpl Holds<string, T> for Box<T> {\n    fn held(k: string) -> T { self.v }\n}\nlet b = Box { v: 3 }\nlet n: int = b.held(\"a\")",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — an impl's head" {
+    then "binds each name its arguments write that names no language type, so it may be specialized or nested" {
+        same(
+            said(
+                "type Box<T> = { v: T }\nimpl Box<List<T>> {\n    fn first() -> T { self.v[0] }\n}\nimpl Box<int> {\n    fn twice() -> int { self.v * 2 }\n}\nfn f(b: Box<List<string>>, n: Box<int>) {\n    let s: string = b.first()\n    let bad: int = b.first()\n    let t: int = n.twice()\n}",
+            ),
+            "b.first(): this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a member read is never lost to a check that writes" {
+    then "a member read on `it` is typed where a call chains after the one `it` belongs to" {
+        let verbs = prelude_verbs(
+            {
+                "verbs/List.av": "fn filter<T>(xs: List<T>, f: fn(T) -> bool) -> List<T> {}\nfn join(xs: List<string>, between: string) -> string {}",
+            },
+        )
+        let reads = length_reads(
+            "let xs = [\"a\", \"bb\"]\nlet a = xs.filter(it.length < 3).join(\"+\")",
+            verbs,
+        )
+        same("${reads.length > 0 && reads.all(it == "int")}", "true")
+    }
+}
+
+/// The type each node of `text` ending in a read of `.length` wears.
+fn length_reads(text: string, verbs: Map<SyntaxHead, Map<string, List<AvraTypeMember>>>) -> List<
+    string,
+> {
+    let f = typed_in(text, [prelude_layer(verbs)])
+    let t = f.meant.tree
+    [f.typed.type_of(e) for e in 0..t.root() if t.rule_of(e) != null && t.text_of(e).ends_with(".length")]
+}
+
+spec "types — a verb file calls the verbs it declares" {
+    then "a fn in scope that is the very member a type declares is one candidate, not two" {
+        let verbs = prelude_verbs(
+            {"verbs/List.av": "fn first<T>(xs: List<T>) -> T? {}\nfn min(xs: List<int>) -> int? {}"},
+        )
+        let f = typed_in(
+            "fn first<T>(xs: List<T>) -> T? {}\nfn min(xs: List<int>) -> int? {\n    let lowest? = xs.first() else { return null }\n    lowest\n}",
+            [prelude_layer(verbs)],
+        )
+        let t = f.meant.tree
+        let reads = [f.typed.type_of(e) for e in 0..t.root() if t.rule_of(e) != null && t.text_of(e) == "xs.first()"]
+        same("${reads.length > 0 && reads.all(it == "int?")}", "true")
+    }
+}
+
+/// The type each node of `text` spelled exactly `read` wears.
+fn reads_of(text: string, read: string) -> List<string> {
+    let f = typed_in(text, [])
+    let t = f.meant.tree
+    [f.typed.type_of(e) for e in 0..t.root() if t.rule_of(e) != null && t.text_of(e) == read]
+}
+
+spec "types — a generic body calls its fn parameters" {
+    then "a call through a fn parameter answers what its type names, a parameter of the fn included" {
+        let reads = reads_of("fn fm<T, U>(x: T, f: fn(T) -> U?) -> U? { f(x) }", "f(x)")
+        same("${reads.length > 0 && reads.all(it == "U?")}", "true")
+    }
+    then "a non-generic one answers the same way" {
+        let reads = reads_of("fn g(f: fn(int) -> string?) -> string? { f(2) }", "f(2)")
+        same("${reads.length > 0 && reads.all(it == "string?")}", "true")
+    }
+}
+
+spec "types — a seat still learning what it holds learns from the value once known" {
+    then "a lambda whose body is known after the call is typed teaches a generic answer seat" {
+        let reads = reads_of(
+            "fn h<U>(k: fn(int) -> U?) -> U? { k(1) }\nfn f() -> int? { h((x) -> if x > 1 { x * 10 } else { null }) }",
+            "(x) -> if x > 1 { x * 10 } else { null }",
+        )
+        same("${reads.length > 0 && reads.all(it == "fn<int, int?>")}", "true")
+    }
+    then "a literal filling a named nullable seat is judged as a literal, not refused" {
+        same(said("type Count = int\nfn f(c: Count?) {}\nfn g() { f(-3) }"), "none")
+    }
+    then "a lambda answering a nullable, called on a list literal, keeps its nullable answer and fills `U?` with `U` the value it holds" {
+        let verbs = prelude_verbs(
+            {"verbs/List.av": "fn find_map<T, U>(xs: List<T>, f: fn(T) -> U?) -> U? {}"},
+        )
+        let text = "let r = [1, 4, 9].find_map((x) -> if x > 3 { x * 10 } else { null })\n"
+        let f = typed_in(text, [prelude_layer(verbs)])
+        let t = f.meant.tree
+        let read = (s: string) -> [f.typed.type_of(e) for e in 0..t.root() if t.rule_of(e) != null && t.text_of(e) == s]
+            .first() ?? "none"
+        same(
+            "${read("(x) -> if x > 3 { x * 10 } else { null }")} ${read("[1, 4, 9].find_map((x) -> if x > 3 { x * 10 } else { null })")}",
+            "fn<int, int?> int?",
+        )
+    }
+}
+
+/// The declarations the pipe witness reads: its fns, a user record, and the list verbs it calls.
+const PIPE_DECLS: string = "type User = { name: string, age: int }\nfn each(xs: List<int>, f: fn(int) -> int) -> List<int> { [f(x) for x in xs] }\nfn each2(xs: List<List<int>>, f: fn(List<int>) -> int) -> List<int> { [f(x) for x in xs] }\nfn has(xs: List<int>, f: fn(int) -> bool) -> bool { false }\nfn keep<T>(xs: List<T>, f: fn(T) -> bool) -> List<T> { xs }\nfn names<T>(xs: List<T>, f: fn(T) -> string) -> List<string> { [] }\nfn joined(xs: List<string>) -> string { \"\" }\nfn add(a: int, b: int) -> int { a + b }\n"
+
+/// What is said of `line` beneath the pipe witness's declarations, its list verbs known.
+fn piped(line: string) -> string {
+    let verbs = prelude_verbs(
+        {
+            "verbs/List.av": "fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {}\nfn filter<T>(xs: List<T>, f: fn(T) -> bool) -> List<T> {}\nfn sum(xs: List<int>) -> int {}",
+        },
+    )
+    let text = PIPE_DECLS + line
+    let found = mistyped_in(text, [prelude_layer(verbs)])
+        .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+        .join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+spec "types — a pipe stage binds its own `it`" {
+    then "a chain of stages, each `it` the stage's element" {
+        same(
+            piped(
+                "let users = [User { name: \"ann\", age: 30 }]\nlet chain: string = users |> keep(it.age >= 18) |> names(it.name) |> joined",
+            ),
+            "none",
+        )
+    }
+    then "a stage inside a method's argument takes its own `it`, the piped value the method's" {
+        same(
+            piped(
+                "let rows = [[1, 5], [2], [7, 8]]\nlet nested: int = [rows.map(it |> has(it > 4)).length, rows.filter(it |> has(it > 4)).length].sum()",
+            ),
+            "none",
+        )
+    }
+    then "the stage's `it` is its seat's element, never the method's" {
+        same(
+            piped("let rows = [[1, 5]]\nlet n = rows.map(it |> has(it == \"a\"))"),
+            "\"a\": this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a plain call inside a stage's argument leaves `it` to the stage" {
+        same(piped("let inner: int = ([1, 2] |> each(add(it, 10)))[1]"), "none")
+    }
+    then "a method call inside a stage's argument takes its own" {
+        same(
+            piped(
+                "let rows = [[1, 5]]\nlet nearer: int = (rows |> each2(it.filter(it > 1).length)).sum()",
+            ),
+            "none",
+        )
+    }
+    then "a named argument and an applied value ride it too" {
+        same(
+            piped(
+                "let named: int = ([1, 2] |> each(f: it * 3))[1]\nlet applied: int = ([1, 2] |> (each)(it + 5))[0]",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a nullable answer learns from an arm typed after its absence" {
+    then "a lambda answering its parameter or null teaches the generic answer" {
+        let reads = reads_of(
+            "fn fm<T, U>(xs: List<T>, f: fn(T) -> U?) -> U? { f(xs[0]) }\nlet r = fm([1, 3], (x) -> if x > 3 { x } else { null })",
+            "fm([1, 3], (x) -> if x > 3 { x } else { null })",
+        )
+        same("${reads.length > 0 && reads.all(it == "int?")}", "true")
+    }
+}
+
+spec "a list pattern" {
+    then "its elements are the list's, and a rest binds a list of them" {
+        same(
+            said(
+                "fn sum(xs: List<int>) -> int {\n    match xs { [] -> 0, [h, ..t] -> h + sum(t) }\n}",
+            ),
+            "none",
+        )
+    }
+    then "an element read where another type is wanted is said" {
+        same(
+            said("fn f(xs: List<int>) -> string {\n    match xs { [h, ..] -> h, _ -> \"\" }\n}"),
+            "h: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "a destructuring `let` binds the same" {
+        same(
+            said(
+                "fn f(xs: List<int>) -> int {\n    let [a, ..rest] = xs else { return 0 }\n    a + rest.length\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "a record pattern" {
+    then "a destructuring `let` binds each field at its type" {
+        same(
+            said(
+                "type P = { x: int, y: string }\nfn f(p: P) -> int {\n    let P { x, y, .. } = p\n    x + y\n}",
+            ),
+            "y: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "a field's own pattern meets the field's type" {
+        same(
+            said(
+                "type P = { x: int, y: int }\nfn f(p: P) -> int {\n    let P { x: a, y } = p\n    a + y\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "a record pattern in a payload" {
+    then "is one of the payload's parts, so a record of another type is said" {
+        same(
+            said(
+                "type P = { x: int }\ntype Q = { y: int }\nenum S {\n    V(P)\n}\nfn f(s: S) -> int {\n    match s { .V(Q { y }) -> y }\n}",
+            ),
+            ".V(Q { y }): `.V` takes `P` here, and this is `Q`",
+        )
+    }
+}
+
+spec "a quote's arm" {
+    then "is a template, never an arm of the match around it" {
+        same(
+            said(
+                "enum Held { Int, Flag }\nfn f(h: Held, v: int) -> int {\n    match h {\n        .Int -> quote { .Int(\${v}) },\n        .Flag -> quote { .Int(\${v}) },\n    }\n    1\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "a pipe's stage" {
+    then "a method, a method value, a field and a forced stage each take the piped value first" {
+        same(
+            said(
+                "fn dbl(n: int) -> int { n * 2 }\nfn some(n: int) -> int? { if n > 0 { n } else { null } }\nfn each(xs: List<int>, f: fn(int) -> int) -> List<int> { [f(x) for x in xs] }\ntype Box = { n: int, f: fn(int) -> int }\nimpl Box {\n    fn plus(a: int, b: int) -> int { self.n + a - b }\n    fn bump(a: int) -> int { self.n + a }\n    fn piped() -> int { self.n |> dbl |> self.plus(1) }\n}\nfn pos(n: int) -> Result<int, string> { if n > 0 { .Ok(n) } else { .Err(\"neg\") } }\nfn t(n: int) -> Result<int, string> {\n    let v = n |> pos?\n    .Ok(v)\n}\nfn g(bx: Box) -> int {\n    let a = 10 |> bx.plus(1)\n    let b = 1 |> bx.bump\n    let c = 1 |> bx.f\n    let d = 7 |> some!\n    a + b + c + d\n}",
+            ),
+            "none",
+        )
+    }
+    then "a stage with a trailing block takes the piped value first" {
+        same(
+            said(
+                "fn each(xs: List<int>, f: fn(int) -> int) -> List<int> { [f(x) for x in xs] }\nfn g() -> List<int> { [1, 2, 3] |> each() { it + 1 } }",
+            ),
+            "none",
+        )
+    }
+    then "a method value stage answers what the method does" {
+        same(
+            said(
+                "type Box = { n: int }\nimpl Box {\n    fn bump(a: int) -> int { self.n + a }\n}\nfn h(bx: Box) -> string { 1 |> bx.bump }",
+            ),
+            "{ 1 |> bx.bump }: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "a join an arm is still to reach" {
+    then "an arm never known leaves the join unsure, so nothing is judged of it" {
+        same(
+            said(
+                "fn a<Q>(c: bool, q: Q) -> int? {\n    let i = if c { 0 } else { q.zz() }\n    let at? = i else { return null }\n    at\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+/// A trait two record types answer, for the seat specs.
+const SHOWN: string = "trait E { fn m() -> int }\ntype A = { a: int }\ntype B = { b: int }\nimpl E for A { fn m() -> int { 1 } }\nimpl E for B { fn m() -> int { 2 } }\n"
+
+spec "a declared seat is checked against" {
+    then "each arm fills a nullable `dyn` answer, never its sibling" {
+        same(
+            said(
+                "${SHOWN}enum W {\n    X(A)\n    Y(B)\n}\nfn f(w: W) -> dyn E? { match w { .X(a) -> a, .Y(b) -> b } }",
+            ),
+            "none",
+        )
+    }
+    then "an annotated `let` holds its arms the same" {
+        same(
+            said(
+                "${SHOWN}fn f(c: bool, a: A, b: B) -> int {\n    let x: dyn E? = if c { a } else { b }\n    1\n}",
+            ),
+            "none",
+        )
+    }
+    then "a value lifts into its nullable answer as before" {
+        same(
+            said(
+                "fn f(x: int) -> int? { x }\nfn g(c: bool, x: int) -> int? { if c { x } else { null } }",
+            ),
+            "none",
+        )
+    }
+    then "an arm that is not the seat's type is said" {
+        same(
+            said("${SHOWN}fn f(c: bool, a: A, x: int) -> A? { if c { a } else { x } }"),
+            "{ x }: this is `int`, and `A` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "a test narrows" {
+    then "`!` and `let v? =` on a narrowed name ask what it was declared, so a redundant unwrap is no mistake" {
+        same(
+            said(
+                "fn c(v: int?) -> int { if v == null { 0 } else { v! * 10 } }\nfn d(p: P?) -> int {\n    if p == null { return 0 }\n    let q? = p else { return 1 }\n    q.n\n}\ntype P = { n: int }\nfn e(k: int) -> int { if k != 0 { k! } else { 0 } }",
+            ),
+            "!: this is `int`, and a nullable value is wanted here — the two cannot be one",
+        )
+    }
+    then "the arm a null test holds reads the name present" {
+        same(
+            said(
+                "fn c(v: int?) -> int { if v == null { 0 } else { v * 10 } }\nfn d(v: int?) -> int { if v != null { v * 10 } else { 0 } }",
+            ),
+            "none",
+        )
+    }
+    then "an arm that exits narrows the rest of its block" {
+        same(said("fn d(v: int?) -> int {\n    if v == null { return 0 }\n    v * 10\n}"), "none")
+    }
+    then "outside the narrowed region the name is still nullable" {
+        same(
+            said("fn e(v: int?) -> int {\n    if v != null { 1 } else { 2 }\n    v * 10\n}"),
+            "{\n    if v != null { 1 } else { 2 }\n    v * 10\n}: this is `int?`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "a `dyn` seat takes what fills its trait" {
+    then "a value whose type has no impl of it is said" {
+        same(
+            said("${SHOWN}fn f(x: int) -> dyn E { x }"),
+            "{ x }: `int` has no `impl E`, which a `dyn E` seat takes",
+        )
+    }
+    then "and a nullable one the same" {
+        same(
+            said("${SHOWN}fn f(x: int) -> dyn E? { x }"),
+            "{ x }: `int` has no `impl E`, which a `dyn E` seat takes",
+        )
+    }
+    then "a value whose type has one fills it" {
+        same(said("${SHOWN}fn f(a: A) -> dyn E { a }\nfn g(b: B) -> dyn E? { b }"), "none")
+    }
+    then "each arm of an `if` fills it as a value of its own type, a literal's among them" {
+        same(
+            said("${SHOWN}impl E for int { fn m() -> int { 3 } }\nfn f(c: bool, a: A, b: B) -> dyn E { if c { a } else { b } }\nfn g(c: bool, b: B) -> dyn E { if c { 5 } else { b } }"),
+            "none",
+        )
+    }
+    then "a type parameter bound by the trait fills it" {
+        same(
+            said(
+                "${SHOWN}fn f<T: E>(x: T) -> dyn E { x }\nfn g<T: E>(x: T) -> string {\n    let d: dyn E = x\n    \"\"\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+/// What is said of `text` as the one file of a package: each definition typed apart, as a package types it.
+fn said_alone(text: string) -> string { said_among({"@app": {"main.av": text}}, "@app", "main.av") }
+
+spec "types — a parameter name several fns bound by one trait" {
+    then "reads the trait's member once" {
+        same(
+            said_alone(
+                "trait Tr {\n    fn a() -> int\n}\nfn g<R: Tr>(r: R) -> int { f(r) }\nfn f<R: Tr>(r: R) -> int { r.a() }",
+            ),
+            "none",
+        )
+    }
+
+    then "a bound parameter has its traits' members alone, though another fn binds it by a trait that has more" {
+        same(
+            said_alone(
+                "trait X {\n    fn x() -> int\n}\ntrait Y {\n    fn y() -> int\n}\nfn a<R: X>(r: R) -> int { r.y() }\nfn b<R: Y>(r: R) -> int { r.y() }",
+            ),
+            ".y: `R` has no member `y`",
+        )
+    }
+    then "a fn an impl, a trait or a component declares reads its parameter's members through its bound" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let mismatch = "this is `int`, and `string` is wanted here — the two cannot be one"
+        same(
+            units_built(
+                [
+                    "src/main.av",
+                    "trait X {\n    fn x() -> int\n}\ntype T = { n: int }\nimpl T {\n    static fn a<R: X>(r: R) { let n: string = r.x() }\n}\ntrait Y {\n    fn b<R: X>(r: R) { let n: string = r.x() }\n}\ncomponent c {\n    fn d<R: X>(r: R) { let n: string = r.x() }\n}",
+                ],
+            ),
+            " — ${mismatch} / ${mismatch} / ${mismatch}",
+        )
+    }
+}
+
+/// Two traits each declaring `d`, one by default.
+const TWO_DS: string = "trait A {\n    fn d() -> int\n}\ntrait B {\n    fn d() -> int { 2 }\n}\n"
+
+spec "types — a type parameter is its binder's" {
+    then "two methods of one impl each bind `T` by their own trait" {
+        same(
+            said_alone(
+                "${TWO_DS}type Y = { w: int }\nimpl Y {\n    fn via_a<T: A>(t: T) -> int { t.d() }\n    fn via_b<T: B>(t: T) -> int { t.d() }\n}",
+            ),
+            "none",
+        )
+    }
+    then "two fns read in one layer each see their own bound alone" {
+        same(
+            said(
+                "trait A {\n    fn a() -> int\n}\ntrait B {\n    fn b() -> int\n}\nfn f<T: A>(t: T) -> int { t.b() }\nfn g<T: B>(t: T) -> int { t.a() }",
+            ),
+            ".b: `T` has no member `b` / .a: `T` has no member `a`",
+        )
+    }
+    then "a method's own unbounded parameter is read as a lone fn's is, beside a method bounding its name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let traits = "trait A {\n    fn a() -> int\n}\n"
+        same(
+            units_built(
+                [
+                    "src/main.av",
+                    "${traits}type Y = { w: int }\nimpl Y {\n    fn m<T>(x: T) { let n: string = x.a() }\n    fn n<T: A>(x: T) -> int { x.a() }\n}",
+                ],
+            ),
+            units_built(
+                [
+                    "src/main.av",
+                    "${traits}fn m<T>(x: T) { let n: string = x.a() }\nfn n<T: A>(x: T) -> int { x.a() }",
+                ],
+            ),
+        )
+    }
+    then "an impl's parameter is bound as its type's parameter at that place, every one of them" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let mismatch = "this is `int`, and `string` is wanted here — the two cannot be one"
+        same(
+            units_built(
+                [
+                    "src/main.av",
+                    "trait A {\n    fn a() -> int\n}\ntrait B {\n    fn b() -> int\n}\ntype M<T: A, U: B> = { t: T, u: U }\nimpl M<P, Q> {\n    fn f() {\n        let x: string = self.t.a()\n        let y: string = self.u.b()\n    }\n}",
+                ],
+            ),
+            " — ${mismatch} / ${mismatch}",
+        )
+    }
+    then "an impl's type is the one its file names, never another of its name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let mismatch = "this is `int`, and `string` is wanted here — the two cannot be one"
+        same(
+            units_built(
+                [
+                    "src/traits.av",
+                    "export trait A {\n    fn a() -> int\n}\nexport trait B {\n    fn b() -> int\n}",
+                    "src/one.av",
+                    "type M<T: A> = { v: T }\nimpl M<U> {\n    fn f() { let x: string = self.v.a() }\n}",
+                    "src/main.av",
+                    "type M<T: B> = { v: T }\nimpl M<U> {\n    fn g() { let y: string = self.v.b() }\n}",
+                ],
+            ),
+            " — ${mismatch} / ${mismatch}",
+        )
+    }
+    then "a bound's arguments read the binder's parameters" {
+        same(
+            said_alone(
+                "trait Conv<E> {\n    fn conv(e: E) -> E\n}\ntype Y = { w: int }\nimpl Y {\n    fn run<E, D: Conv<E>>(d: D, e: E) -> E { d.conv(e) }\n    fn other<E>(e: E) -> E { e }\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "a loop's test narrows its body" {
+    then "up to where the body writes the name, and at each turn anew" {
+        same(
+            said(
+                "fn f(q: int?) -> int {\n    mut v = q\n    mut n = 0\n    while v != null {\n        n = n + v\n        v = if v > 1 { v - 1 } else { null }\n    }\n    n\n}",
+            ),
+            "none",
+        )
+    }
+    then "a read past the write is nullable again" {
+        same(
+            said(
+                "fn f(q: int?) {\n    mut v = q\n    while v != null {\n        v = null\n        let a: int = v\n    }\n}",
+            ),
+            "v: this is `int?`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a read before a write that an inner loop runs again is nullable" {
+        same(
+            said(
+                "fn f(q: int?) {\n    mut v = q\n    if v != null {\n        for i in 0..2 {\n            let a: int = v\n            v = null\n        }\n    }\n}",
+            ),
+            "v: this is `int?`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "past the loop the name is nullable" {
+        same(
+            said(
+                "fn f(q: int?) {\n    mut v = q\n    while v != null { v = null }\n    let a: int = v\n}",
+            ),
+            "v: this is `int?`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "a test of several names narrows each" {
+    then "each conjunct of `&&` narrows where the whole holds, and the right side reads the left's" {
+        same(
+            said(
+                "fn f(a: int?, b: int?) -> int { if a != null && b != null { a + b } else { 0 } }\nfn g(a: int?) -> bool { a != null && a > 3 }",
+            ),
+            "none",
+        )
+    }
+    then "each disjunct of `||` narrows where the whole fails" {
+        same(
+            said("fn f(a: int?, b: int?) -> int { if a == null || b == null { 0 } else { a + b } }"),
+            "none",
+        )
+    }
+    then "where an `||` holds, neither is known" {
+        same(
+            said("fn f(a: int?, b: int?) -> int { if a != null || b != null { a + 1 } else { 0 } }"),
+            "{ a + 1 }: this is `int?`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "a test of a field path narrows its reads" {
+    then "a read of the same path in the narrowed part is present" {
+        same(
+            said(
+                "type P = { n: int? }\nfn f(p: P) -> int { if p.n != null { p.n * 2 } else { 0 } }",
+            ),
+            "none",
+        )
+    }
+    then "a part that writes the path's root reads it nullable again" {
+        same(
+            said(
+                "type P = { n: int? }\nfn f(q: P, r: P) -> int {\n    mut p = q\n    if p.n != null {\n        p = r\n        p.n * 2\n    } else {\n        0\n    }\n}",
+            ),
+            "{\n        p = r\n        p.n * 2\n    }: this is `int?`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a write of a field whose name begins the path's leaves the path present" {
+        same(
+            said(
+                "type P = { a: int?, ab: int? }\nfn f(q: P) -> int {\n    mut p = q\n    if p.ab != null {\n        p.a = 1\n        p.ab * 2\n    } else {\n        0\n    }\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "a value learned late fills a nullable seat as itself" {
+    then "a method of `self` on the right of `??`" {
+        same(
+            said(
+                "fn got(k: string) -> int? { null }\ntype T = { n: int }\nimpl T {\n    fn opened(name: string) -> int { 1 }\n    fn a(k: string) -> int { got(k) ?? self.opened(k) }\n    fn b(k: string) -> List<int> { [got(k) ?? self.opened(k)] }\n}",
+            ),
+            "none",
+        )
+    }
+    then "a method of `self` compared, then passed on" {
+        same(
+            said(
+                "type D = { bucket: int, name: string }\ntype T = { n: int }\nimpl T {\n    fn bucket(name: string) -> int { 1 }\n    fn filed(i: int, name: string, b: int) {}\n    fn set(i: int, row: D) {\n        let b = self.bucket(row.name)\n        let d = if row.bucket == b { row } else { row with { bucket: b } }\n        self.filed(i, d.name, b)\n    }\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "a literal compared with a named type fills the name" {
+    then "an int, a string and a call's answer" {
+        same(
+            said(
+                "type Id = int\ntype Tag = string\nfn group(n: int) -> Id { Id(n) }\nfn f(at: Id, t: Tag) -> bool { at < 0 || t == \"it\" || group(1) == 8 }",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "an `if` whose value nothing reads joins nothing" {
+    then "a statement's arms may differ, last in a body that answers nothing, before the answer, or in a loop" {
+        same(
+            said(
+                "fn f(a: bool) {\n    if a { 1 } else { \"x\" }\n}\nfn g(a: bool) -> int {\n    if a { 1 } else { \"x\" }\n    2\n}\nfn h(a: bool) {\n    for i in 0..2 {\n        if a { 1 } else { \"x\" }\n    }\n}",
+            ),
+            "none",
+        )
+    }
+    then "a `??` nothing reads is typed by itself, and one within an unread `if`" {
+        same(
+            said(
+                "fn g() -> int? { null }\nfn f(a: bool) -> int {\n    g() ?? 3\n    if a { g() ?? 1 } else { \"x\" }\n    4\n}",
+            ),
+            "none",
+        )
+    }
+    then "a read `if` still joins" {
+        same(
+            "${said("fn f(a: bool) -> int { if a { 1 } else { \"x\" } }").contains("string")}",
+            "true",
+        )
+    }
+}
+
+spec "a generic's variable met by two values joins them" {
+    then "a list learned late as nullable, asked whether it holds a value" {
+        same(
+            said(
+                "type S = { n: int }\nimpl S {\n    fn id() -> int? { null }\n}\nfn has<T>(xs: List<T>, x: T) -> bool { false }\nfn mapped<A, B>(xs: List<A>, f: fn(A) -> B) -> List<B> { [] }\nfn a(steps: List<S>) -> List<bool> {\n    let ids = mapped(steps, (s) -> s.id())\n    [has(ids, k) for k in 0..3]\n}",
+            ),
+            "none",
+        )
+    }
+    then "what flows in keeps its own type" {
+        same(
+            said(
+                "fn has<T>(xs: List<T>, x: T) -> bool { false }\nfn a(ids: List<int?>) -> List<int> {\n    [k for k in 0..3 if has(ids, k)]\n}\nfn b(ids: List<int?>, k: int) -> int {\n    let _ = has(ids, k)\n    let j: int = k\n    j\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a member a generator may add" {
+    then "a call naming a field of a type a generator annotates reads no field" {
+        same(
+            said(
+                "type Many<T> = { n: int }\n@model\ntype Board = { cards: Many<int> }\nfn f(b: Board) -> List<int> { b.cards(1) }",
+            ),
+            "none",
+        )
+    }
+    then "a call of a fn-typed field of a plain type still types" {
+        same(
+            said("type P = { go: fn(int) -> int }\nfn f(p: P) -> string { p.go(1) }"),
+            "{ p.go(1) }: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "a method a type a generator annotates declares, read uncalled, is that method as a value" {
+        same(
+            said(
+                "@model\ntype Board = { n: int }\nimpl Board {\n    fn m(k: int) -> int { k }\n}\nfn f(b: Board) -> string { b.m }",
+            ),
+            "{ b.m }: this is `fn(int) -> int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a value read before its source has spoken" {
+    then "an index of a comprehension met by a nullable seat keeps its own type" {
+        same(
+            said(
+                "fn want(xs: List<int>) -> int { 0 }\nfn maybe(p: int?) -> int { 0 }\nfn f() -> int {\n    let reader = [at for at in 0..3][0]\n    let _ = want([reader])\n    maybe(reader)\n}",
+            ),
+            "none",
+        )
+    }
+    then "a field of a payload bound late, joined with null, keeps the field's type" {
+        same(
+            said(
+                "enum Cap<T, N> { Term(t: T), Node(n: N) }\nenum Kind { Name, Other }\ntype Tok = { kind: Kind, text: string }\nfn named(a: Cap<Tok, int>) -> string? {\n    let t? = match a { .Term(t) -> t, rest -> null } else { return null }\n    let name? = match t.kind { .Name -> t.text, rest -> null } else { return null }\n    name\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a null arm widens the join to the seat" {
+    then "an `if` with a null arm, under a match arm, fills a nullable answer" {
+        same(
+            said(
+                "type O = { out: string }\nfn f(r: Result<O, int>, b: bool) -> string? {\n    match r { .Ok(o) -> if b { o.out } else { null }, .Err(_) -> null }\n}",
+            ),
+            "none",
+        )
+    }
+    then "an `if` whose value arm is known late, with a null arm, fills a nullable answer" {
+        same(
+            said(
+                "enum L { Rec(n: int), En }\nfn f(b: bool) -> L? {\n    if b { L.Rec(1) } else { null }\n}\nfn g(b: bool, xs: List<string>) -> string? {\n    if b { [x for x in xs].first()! } else { null }\n}",
+            ),
+            "none",
+        )
+    }
+    then "a match whose arm is an `if` with a null arm, beside a plain arm, fills a nullable answer" {
+        same(
+            said(
+                "enum K { A, B }\nfn f(k: K, b: bool) -> string? {\n    match k { .A -> if b { \"x\" } else { null }, .B -> \"y\" }\n}",
+            ),
+            "none",
+        )
+    }
+    then "an `if` with a null arm fills a nullable answer" {
+        same(said("fn f(b: bool, s: string) -> string? { if b { s } else { null } }"), "none")
+    }
+}
+
+spec "types — a null arm widens what a seat checked" {
+    then "a lambda answering a value or null fills a generic nullable answer" {
+        same(
+            said(
+                "fn fm<T, U>(xs: List<T>, f: fn(T) -> U?) -> List<U> { [] }\nfn g(xs: List<int>) -> List<int> { fm(xs, (x: int) -> if x > 1 { x * 10 } else { null }) }",
+            ),
+            "none",
+        )
+    }
+    then "a match of a plain arm, a null arm and an `if` with a null arm fills a nullable answer" {
+        same(
+            said(
+                "type F = { n: int }\nenum L { A(n: int), B, C }\nfn g(l: L, k: int) -> F? {\n    match l {\n        .A(n) -> F { n: n },\n        .B -> null,\n        .C -> if k == 1 { F { n: 0 } } else { null },\n    }\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a type literal" {
+    then "`.type(T)` answers what the receiver's `interned` answers" {
+        same(
+            said(
+                "type R = { n: int }\nimpl R {\n    fn interned(l: int) -> bool { true }\n}\nfn f(r: R) -> bool { r.type(int?) }",
+            ),
+            "none",
+        )
+    }
+    then "and is held to it" {
+        same(
+            said(
+                "type R = { n: int }\nimpl R {\n    fn interned(l: int) -> bool { true }\n}\nfn f(r: R) -> string { r.type(List<string>) }",
+            ),
+            "{ r.type(List<string>) }: this is `bool`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a verb's receiver seat" {
+    then "holds the receiver to the type it declares, said once: `join` reads a list of text" {
+        same(
+            verb_said(
+                "List",
+                "fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> {}\nfn join(xs: List<string>, between: string) -> string {}",
+                "fn twice(x: int) -> int { x * 2 }\nlet s = [3, 8].map(twice).join(\",\")",
+            ),
+            "this is `List<int>`, and `List<string>` is wanted here — the two cannot be one",
+        )
+    }
+    then "`sum` reads a list of numbers, never of text" {
+        same(
+            verb_said(
+                "List",
+                "fn sum(xs: List<int>) -> int {}",
+                "fn f(xs: List<string>) -> int { xs.sum() }",
+            ),
+            "this is `List<string>`, and `List<int>` is wanted here — the two cannot be one",
+        )
+    }
+    then "a map verb holds the key type its receiver declares" {
+        same(
+            verb_said(
+                "Map",
+                "fn names<V>(m: Map<string, V>) -> List<string> {}",
+                "fn f(m: Map<int, bool>) -> List<string> { m.names() }",
+            ),
+            "this is `Map<int, bool>`, and a `Map` with `string`, its other parts not known yet is wanted here — the two cannot be one",
+        )
+    }
+}
+
+/// What is said of `text`, read under the prelude whose verbs of the type `owner` are `verbs`.
+fn verb_said(owner: string, verbs: string, text: string) -> string {
+    let layer = prelude_layer(prelude_verbs({"verbs/${owner}.av": verbs}))
+    mistyped_in(text, [layer]).map(it.voice.said).join(" / ")
+}
+
+spec "types — a body's written type" {
+    then "a union read as its members, a `_` argument as unknown, as a declaration reads them; a nested fn type as written, its writing seat marked" {
+        let shown = (t: string) -> {
+            let f = typed_in(t, [])
+            let tr = f.meant.tree
+            [tr.text_of(e) + " :: " + f.typed.type_of(e) for e in 0..tr.root() if tr.rule_of(e) != null && tr.text_of(e) == "y"]
+                .first() ?? ""
+        }
+        same(
+            [
+                "type A = { a: int }\ntype B = { b: int }\nfn f(x: Result<int, A or B>) {\n    let y: Result<int, A or B> = x\n}",
+                "fn f(x: Result<int, _>) {\n    let y: Result<int, _> = x\n}",
+                "fn f(x: fn(mut int, fn(int) -> bool) -> string?) {\n    let y: fn(mut int, fn(int) -> bool) -> string? = x\n}",
+            ]
+                .map(shown)
+                .join(" | "),
+            "y :: Result<int, A | B> | y :: Result<int, '_> | y :: fn<mut<int>, fn<int, bool>, string?>",
+        )
+    }
+}
+
+/// Two error enums and a fn that fails with each, as `Result`'s variants read them.
+const UNIONED: string = "enum A { A(n: int) }\nenum B { B(n: int) }\nenum C { C(n: int) }\n"
+
+/// What typing says of `text` over the prelude's `Result` and text.
+fn text_said(text: string) -> string {
+    let layer = prelude_layer(
+        prelude_verbs(
+            {"verbs/Result.av": RESULT_VERBS, "verbs/string.av": "fn length(s: string) -> int {}"},
+        ),
+    )
+    mistyped_in(text, [layer]).map(it.voice.said).join(" / ")
+}
+
+spec "types — a variant pattern over a type with no variants" {
+    then "a `catch` arm naming a variant of text is said" {
+        same(
+            text_said(
+                "fn f(r: Result<int, string>) -> int {\n    r catch {\n        .x -> 1\n    }\n}",
+            ),
+            "`string` has no member `x`",
+        )
+    }
+    then "a `match` arm naming a variant of text is said" {
+        same(
+            text_said(
+                "fn f(s: string) -> int {\n    match s {\n        .x -> 1\n        _ -> 2\n    }\n}",
+            ),
+            "`string` has no member `x`",
+        )
+    }
+}
+
+spec "types — a union of types" {
+    then "a member of a written union fills it, each member in turn" {
+        same(
+            verb_said(
+                "Result",
+                RESULT_VERBS,
+                "${UNIONED}fn f(k: int) -> Result<int, A or B> {\n    if k == 0 { fail A.A(1) }\n    if k == 1 { fail B.B(2) }\n    3\n}",
+            ),
+            "",
+        )
+    }
+    then "a type no member names does not fill it" {
+        same(
+            verb_said(
+                "Result",
+                RESULT_VERBS,
+                "${UNIONED}fn f() -> Result<int, A or B> { fail C.C(1) }",
+            ),
+            "`.Err` takes `A or B` here, and this is `C`",
+        )
+    }
+    then "a catch's arms take each member by its type's name, the member whole (spec 12.3)" {
+        same(
+            verb_said(
+                "Result",
+                RESULT_VERBS,
+                "${UNIONED}fn f(k: int) -> Result<int, A or B> { fail A.A(1) }\nfn g() -> int {\n    f(0) catch {\n        .A(a) -> match a { .A(n) -> n }\n        .B(b) -> match b { .B(n) -> n }\n    }\n}",
+            ),
+            "",
+        )
+    }
+    then "two arms answering two types make no union where the program wrote none" {
+        same(
+            verb_said(
+                "Result",
+                RESULT_VERBS,
+                "${UNIONED}fn f(c: bool) {\n    let x = if c { A.A(1) } else { B.B(2) }\n}",
+            ),
+            "this is `B`, and `A` is wanted here — the two cannot be one",
+        )
+    }
+    then "a `_` error takes a member for each type that fails, and a narrower union fills a wider" {
+        same(
+            verb_said(
+                "Result",
+                RESULT_VERBS,
+                "${UNIONED}fn f(k: int) -> Result<int, _> {\n    if k == 0 { fail A.A(1) }\n    if k == 1 { fail B.B(2) }\n    3\n}\nfn g(k: int) -> Result<int, C or B or A> { f(k)? }",
+            ),
+            "",
+        )
+    }
+}
+
+spec "types — a `Result` of a `Result`" {
+    then "an inner `Result` answered where an outer one is owed is its `Ok`" {
+        same(
+            verb_said(
+                "Result",
+                RESULT_VERBS,
+                "fn r(x: Result<int, string>, k: int) -> Result<Result<int, string>, bool> {\n    match k {\n        0 -> {\n            let held: Result<int, string> = x\n            held\n        },\n        rest -> { fail true },\n    }\n}",
+            ),
+            "",
+        )
+    }
+}
+
+/// What typing says of `text` over a prelude of `Result`'s, `string`'s and `int`'s verbs, each type known whole.
+fn whole_said(text: string) -> string {
+    let layer = prelude_layer(
+        prelude_verbs(
+            {
+                "verbs/Result.av": RESULT_VERBS,
+                "verbs/string.av": "fn length(s: string) -> int {}",
+                "verbs/int.av": "fn float(a: int) -> float {}",
+            },
+        ),
+    )
+    mistyped_in(text, [layer]).map(it.voice.said).join(" / ")
+}
+
+spec "types — a failure leaves only a fn that answers one" {
+    then "`fail` in a fn answering `int` is said as the variant `int` lacks" {
+        same(whole_said("fn f() -> int {\n    fail \"x\"\n}"), "`int` has no member `Err`")
+    }
+    then "`?` over a `Result` in a fn answering `int` is said" {
+        same(
+            whole_said(
+                "fn g() -> Result<int, string> { .Ok(1) }\nfn f() -> int {\n    let v = g()?\n    v\n}",
+            ),
+            "`?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `int`",
+        )
+    }
+    then "`?` over a nullable in a fn answering a nullable is not" {
+        same(
+            whole_said("fn g() -> int? { null }\nfn f() -> int? {\n    let v = g()?\n    v\n}"),
+            "",
+        )
+    }
+    then "`?` over a `Result` in a fn answering a `Result` of the same failure is not" {
+        same(
+            whole_said(
+                "fn g() -> Result<int, string> { .Ok(1) }\nfn f() -> Result<bool, string> {\n    let v = g()?\n    .Ok(v > 0)\n}",
+            ),
+            "",
+        )
+    }
+    then "a fn with no `?` and no `Result` says nothing" { same(whole_said("fn f() -> int { 1 }"), "") }
+}
+
+spec "types — a `catch` reads its subject for the `Result` it is" {
+    then "a literal that is no `Result` keeps its type and is said" {
+        same(
+            whole_said("fn g() -> int { 5 catch 0 }"),
+            "`catch` answers what a `Result` holds where it failed, and this is `int`",
+        )
+    }
+    then "a value declared `int` is said in `catch`'s own words" {
+        same(
+            whole_said("fn h(x: int) -> int { x catch 0 }"),
+            "`catch` answers what a `Result` holds where it failed, and this is `int`",
+        )
+    }
+    then "a `Result` caught answers its ok value" { same(whole_said("fn h(r: Result<int, string>) -> int { r catch 0 }"), "") }
+}
+
+spec "types — a lambda's `?` is held to the lambda's answer" {
+    then "once its answer is known to be `int`, it is said" {
+        same(
+            whole_said(
+                "fn g() -> Result<int, string> { .Ok(1) }\nfn f() -> int {\n    let k: fn() -> int = () -> {\n        let v = g()?\n        v\n    }\n    k()\n}",
+            ),
+            "`?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `int`",
+        )
+    }
+    then "a lambda answering a `Result` of the same failure is not" {
+        same(
+            whole_said(
+                "fn g() -> Result<int, string> { .Ok(1) }\nfn f() -> int {\n    let k: fn() -> Result<int, string> = () -> {\n        let v = g()?\n        .Ok(v)\n    }\n    0\n}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "types — each `?` in a fn hands on its own ok value" {
+    then "two `?`s over two ok types say nothing" {
+        same(
+            whole_said(
+                "fn a() -> Result<int, string> { .Ok(1) }\nfn b() -> Result<bool, string> { .Ok(true) }\nfn f() -> Result<bool, string> {\n    let x = a()?\n    let y = b()?\n    .Ok(y)\n}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "types — a lambda's `?` waits for the answer its seat gives" {
+    then "an arrow whose seat answers a `Result` hands its `?` on" {
+        same(
+            whole_said(
+                "fn checked(n: int) -> Result<int, string> { .Ok(n) }\nfn kept<T>(f: fn(int) -> Result<T, string>, n: int) -> Result<T, string> { f(n) }\nfn g() -> Result<int, string> { kept((m) -> checked(m)? + 1, 4) }",
+            ),
+            "",
+        )
+    }
+    then "an arrow over a `?` alone, its seat a `Result`, says nothing" {
+        same(
+            whole_said(
+                "fn half(n: int) -> Result<int, string> { .Ok(n) }\nfn apply(f: fn(int) -> Result<int, string>, n: int) -> Result<int, string> { f(n) }\nfn g() -> Result<int, string> { apply((m) -> half(m)?, 8) }",
+            ),
+            "",
+        )
+    }
+    then "a block whose last line is the ok value, its seat a binding's, hands its `?` on" {
+        same(
+            whole_said(
+                "fn g() -> Result<int, string> { .Ok(1) }\nfn f() -> int {\n    let k: fn() -> Result<int, string> = () -> {\n        let v = g()?\n        v + 1\n    }\n    0\n}",
+            ),
+            "",
+        )
+    }
+    then "an arrow in a field seat that answers a `Result` hands its `?` on" {
+        same(
+            whole_said(
+                "type S = { run: fn() -> Result<int, string> }\nfn g() -> Result<int, string> { .Ok(1) }\nfn f() -> S { S { run: () -> g()? + 1 } }",
+            ),
+            "",
+        )
+    }
+    then "a block in a field seat that answers a `Result` hands its `?` on" {
+        same(
+            whole_said(
+                "type S = { run: fn() -> Result<int, string> }\nfn g() -> Result<int, string> { .Ok(1) }\nfn f() -> S {\n    S {\n        run: () -> {\n            let v = g()?\n            v + 1\n        },\n    }\n}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "types — a setting fills its field" {
+    then "a setting of the wrong type is said against its field's type" {
+        same(
+            whole_said("type S = { n: int }\nfn f() -> S { S { n: \"x\" } }"),
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a setting the type has no field for says what an init naming it does" {
+        same(
+            whole_said("type S = { n: int }\nfn f() -> S { S { m: 1 } }"),
+            whole_said("type S = { n: int }\nfn f() -> S {\n    let s = S { m: 1 }\n    s\n}"),
+        )
+    }
+    then "a record standing as a fn's last statement is the record" {
+        same(
+            whole_said("type S = { n: int }\nfn f() -> S { S { n: 1 } }\nfn g() -> int { f().n }"),
+            "",
+        )
+    }
+}
+
+spec "types — a `catch`'s handler is held to what the catch answers" {
+    then "a handler answering text where the catch answers `int` is said once: the addition inside it says nothing more" {
+        same(
+            whole_said(
+                "fn g() -> Result<int, string> { .Err(\"q\") }\nfn f() -> int { g() catch e -> e + 1 }",
+            ),
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+/// The types each read of `read` in `text` holds, the first one only.
+fn read_of(text: string, read: string) -> string {
+    reads_of("trait S { fn blob(h: int) -> string? }\ntype E = { store: dyn S }\n${text}", read)
+        .first() ?? "none"
+}
+
+spec "types — a `dyn` value's members are its trait's" {
+    then "a `dyn` value reads its trait's members, however it is reached" {
+        same(
+            [
+                read_of("fn a(s: dyn S) -> string? { s.blob(1) }", "s.blob(1)"),
+                read_of(
+                    "fn a(e: E) -> string? {\n    let s = e.store\n    s.blob(1)\n}",
+                    "s.blob(1)",
+                ),
+                read_of(
+                    "fn st(e: E) -> dyn S { e.store }\nfn a(e: E) -> string? { st(e).blob(1) }",
+                    "st(e).blob(1)",
+                ),
+                read_of("fn a(e: E) -> string? { e.store.blob(1) }", "e.store.blob(1)"),
+                read_of("fn a(e: E) -> string? { (e.store).blob(1) }", "(e.store).blob(1)"),
+            ]
+                .join(", "),
+            "string?, string?, string?, string?, string?",
+        )
+    }
+}
+
+spec "types — a trait's default reads `Self`'s members as its trait's" {
+    then "a required method called on `self` answers what the trait declares" {
+        same(
+            reads_of(
+                "trait Sized {\n    fn size() -> int\n    fn twice() -> int { self.size() * 2 }\n}",
+                "self.size()",
+            )
+                .join(", "),
+            "int, int",
+        )
+    }
+}
+
+spec "types — a clash is said at the value a seat judges" {
+    then "an index write into a list whose element is still learned from its literals" {
+        same(
+            said("fn f() {\n    mut few = [1, 2]\n    few[0] = \"s\"\n}"),
+            "\"s\": this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "an index write into a list declared of its element" {
+        same(
+            said("fn f() {\n    mut few: List<int> = [1, 2]\n    few[0] = \"s\"\n}"),
+            "\"s\": this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "an argument" {
+        same(
+            said("fn g(n: int) -> int { n }\nfn f() -> int { g(\"s\") }"),
+            "\"s\": `g` takes `int` for `n`, and this is `string`",
+        )
+    }
+    then "a write to a binding" {
+        same(
+            said("fn f() {\n    mut n = 1\n    n = \"s\"\n}"),
+            "\"s\": this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a voice never shows a type still open" {
+    then "a list pattern against a number names the list it needs, its element unsaid" {
+        same(
+            said("fn f() -> int {\n    match 5 {\n        [_] -> 1,\n        _ -> 0,\n    }\n}"),
+            "[_]: this is `int`, and a `List` whose parts are not known yet is wanted here — the two cannot be one",
+        )
+    }
+}
+
+/// The type the value `if d { a } else { b }` is bound as, `n()` answering a `string?` and `s` a `bool` in scope.
+fn joined(a: string, b: string) -> string {
+    reads_of(
+        "fn n() -> string? { null }\nfn f(d: bool, s: bool) -> int {\n    let v = if d { ${a} } else { ${b} }\n    let w = v\n    0\n}",
+        "v",
+    )
+        .last() ?? "none"
+}
+
+spec "types — a join hears every arm, in any order" {
+    then "the join of each pair of arms is one type in either order: nullable where either arm is, its own arms joined or not" {
+        let arms = [
+            "\"a\"",
+            "null",
+            "n()",
+            "if s { \"b\" } else { null }",
+            "if s { null } else { \"b\" }",
+            "if s { \"b\" } else { \"c\" }",
+        ]
+        let nullable = [false, true, true, true, true, false]
+        let wrong = [p for i, a in arms for j, b in arms if i != j for p in ["${a} | ${b}: ${joined(a, b)}"] if joined(a, b) != if nullable[i] || nullable[j] { "string?" } else { "string" }]
+        same(wrong.join("\n"), "")
+    }
+    then "an else-if chain whose last arm is absent is nullable, and so is a match whose arm is" {
+        same(
+            [
+                reads_of(
+                    "fn f(d: bool, s: bool) -> int {\n    let v = if d { \"a\" } else if s { \"b\" } else { null }\n    let w = v\n    0\n}",
+                    "v",
+                )
+                    .last() ?? "none",
+                reads_of(
+                    "fn f(n: int) -> int {\n    let v = match n {\n        0 -> \"a\",\n        rest -> if n > 5 { \"b\" } else { null },\n    }\n    let w = v\n    0\n}",
+                    "v",
+                )
+                    .last() ?? "none",
+            ]
+                .join(" "),
+            "string? string?",
+        )
+    }
+}
+
+spec "types — a type's fields and an impl's methods meet across layers" {
+    then "a record literal field named like a method fills the field, not the method" {
+        same(
+            said_among(
+                {
+                    "@app": {
+                        "types.av": "export type Card = { id: int }\nexport type Board = { cards: List<Card>, n: int }",
+                        "impls.av": "use types.{Board, Card}\nimpl Board {\n    fn cards(x: int) -> int { x }\n}\nfn make() -> Board { Board { cards: [], n: 1 } }",
+                    },
+                },
+                "@app",
+                "impls.av",
+            ),
+            "none",
+        )
+    }
+    then "an impl's trait method is one member across a file layer and its directory's" {
+        same(
+            said_among(
+                {
+                    "@app": {
+                        "store.av": "export trait Store { fn closed() }",
+                        "disk.av": "use store.{Store}\nexport type Disk = { at: int }\nimpl Store for Disk { fn closed() { } }",
+                        "use.av": "use disk.{Disk}\nuse store.{Store}\nfn f(d: Disk) -> int {\n    d.closed()\n    0\n}",
+                    },
+                },
+                "@app",
+                "use.av",
+            ),
+            "none",
+        )
+    }
+    then "a torn sibling declaring the same private name does not erase the current file's field" {
+        same(
+            said_among(
+                {
+                    "@app": {
+                        "current.av": "type P = { x: int }\nfn f(p: P) -> int { p.x }",
+                        "torn.av": "type P = { y: int }\nfn (",
+                    },
+                },
+                "@app",
+                "current.av",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a value no fill reaches is its seat's type" {
+    then "an empty list a lambda answers into a seat of nullables holds the seat's nullables" {
+        let reads = reads_of(
+            "fn f() -> int {\n    let h: fn() -> List<int?> = () -> []\n    0\n}",
+            "[]",
+        )
+        same("${reads.length > 0 && reads.all(it == "List<int?>")}", "true")
+    }
+    then "a pattern's payload fills the seat a lift reaches, its binder no longer open" {
+        let reads = reads_of(
+            "fn take(r: Result<int, int>) -> int {\n    match r {\n        .Ok(v) -> v,\n        .Err(_) -> 0,\n    }\n}\nfn f(r: Result<Result<int, int>, int>) -> int {\n    match r {\n        .Ok(inner) -> take(inner),\n        .Err(_) -> 0,\n    }\n}",
+            "inner",
+        )
+        same("${reads.length > 0 && reads.all(it == "Result<int, int>")}", "true")
+    }
+}
+
+spec "types — a `Result` that may fill a `Result` as it is or lifted" {
+    then "waits until its parts are known, then fills the ok side its arguments name" {
+        same(
+            whole_said(
+                "type V = { n: int }\ntype W = { m: int }\nfn v_of(i: int) -> Result<V, string> { V { n: i } }\nfn w_of(i: int) -> Result<W, string> { W { m: i } }\nfn rr<T, E>(ok: fn(int) -> Result<T, string>, err: fn(int) -> Result<E, string>) -> Result<Result<T, E>, string> {\n    fail \"x\"\n}\nfn read() -> Result<Result<V, W>, string> { rr((s) -> v_of(s), (s) -> w_of(s))? }",
+            ),
+            "",
+        )
+    }
+}
+
+spec "types — a test whose arm only sometimes leaves" {
+    then "narrows nothing after it: a nullable read below stays nullable" {
+        let reads = reads_of(
+            "fn f(w: int?, k: bool) -> int {\n    if w == null {\n        if k { return 0 }\n    }\n    w ?? 1\n}",
+            "w",
+        )
+        same(reads.last() ?? "none", "int?")
+    }
+}
+
+spec "types — a join flows on as every arm makes it" {
+    then "a lambda answering a value or `null` answers the nullable, and a seat it fills hears so" {
+        same(
+            said(
+                "fn mapped<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> { [] }\nfn g() -> List<int> {\n    let named = mapped([1, -2, 3], (x) -> if x > 0 { x } else { null })\n    [k! for k in named if k != null]\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a named type's name, called" {
+    then "converts its shape into it, and its answer is it wherever it lands" {
+        let count = "type Count = int\n"
+        same(
+            [
+                "let n: Count = Count(9)",
+                "let s: string = Count(9)",
+                "let i: int = Count(9)",
+                "let n = Count(\"a\")",
+                "fn f(n: Count) -> bool { n < Count(9) }",
+                "impl Count { static fn zero() -> Count { Count(0) } }\nlet s: string = Count(9)",
+            ]
+                .map((text) -> said("${count}${text}") == "none")
+                .map("${it}")
+                .join(" "),
+            "true false false false true false",
+        )
+    }
+    then "converts at its name alone: a value of the type is called as what it holds" {
+        let handler = "type Handler = fn(int) -> int\ntype Count = int\n"
+        same(
+            [
+                "fn f() -> int {\n    let h = Handler((x) -> x + 1)\n    h(5)\n}",
+                "fn f(h: Handler) -> Handler {\n    let g = Handler((x) -> x + 1)\n    h(5)\n}",
+                "fn f(h: Handler) -> int {\n    let g = Handler((x) -> h(x))\n    g(h(5))\n}",
+                "let n = 9 |> Count\nlet m: Count = n",
+            ]
+                .map((text) -> said("${handler}${text}") == "none")
+                .map("${it}")
+                .join(" "),
+            "true false true true",
+        )
+    }
+    then "converts over the arguments its type is written with" {
+        let rows = "type Rows<T> = List<T>\n"
+        same(
+            [
+                "let r: Rows<int> = Rows([1, 2])",
+                "let r: Rows<string> = Rows([1, 2])",
+                "let r: Rows<int> = Rows<int>([1, 2])",
+                "let r = Rows<string>([1, 2])",
+                "let r: Rows<string> = Rows<int>([1, 2])",
+            ]
+                .map((text) -> said("${rows}${text}") == "none")
+                .map("${it}")
+                .join(" "),
+            "true false true false false",
+        )
+    }
+}
+
+spec "types — what ends in no value" {
+    then "is `void` where its value is read, and nothing where none reads it" {
+        let of = (arm: string) -> said(
+            "fn f(b: bool, mut m: int) -> int {\n    let x: int = if b {${arm}} else { 3 }\n    x\n}",
+        ) == "none"
+        let unread = (arm: string) -> said(
+            "fn f(b: bool, mut m: int) -> int {\n    if b {${arm}} else { 3 }\n    m\n}",
+        ) == "none"
+        let arms = [
+            "",
+            " let y = 3 ",
+            " for i in 0..3 { m = i } ",
+            " while m < 3 { m = 4 } ",
+            " m = 3 ",
+        ]
+        let whole = (body: string) -> said(
+            "fn x() -> bool { true }\nfn f(c: bool, d: bool) -> int {\n${body}\n}",
+        ) == "none"
+        all_of(
+            [
+                same(
+                    [
+                        "    while true && x() {}",
+                        "    while x() {}",
+                        "    while true {}",
+                        "    let n: int = if c {} else if d { 1 } else { 2 }\n    n",
+                        "    let n: int = if c { 1 } else if d {} else { 2 }\n    n",
+                        "    let n: int = if c { 1 } else {}\n    n",
+                        "    if c {} else if d { 1 }\n    3",
+                        "    let g: fn(int) -> void = (n) -> { for _i in 0..n {} }\n    3",
+                        "    let g: fn(int) -> int = (n) -> { for _i in 0..n {} }\n    3",
+                        "    while true { if c { return 4 } }",
+                        "    while true { break }",
+                        "    while true { if c { break } }",
+                        "    while true { if c { continue } }",
+                        "    while true { while true { break } }",
+                        "    while true { for _i in 0..3 { break } }",
+                        "    while true { let g = () -> { while d { break } } }",
+                        "    let n: int = if c { while true { if d { return 1 } } } else { 2 }\n    n",
+                    ]
+                        .map(whole)
+                        .map("${it}")
+                        .join(" "),
+                    "false false true false false false true true false true false false true true true true true",
+                ),
+                same(
+                    [
+                        arms.map(of),
+                        arms.map(unread),
+                        [" while true { return 1 } ", " return 1 ", " 4 "].map(of),
+                    ]
+                        .map((group) -> group.map("${it}").join(" "))
+                        .join(" | "),
+                    "false false false false false | true true true true true | true true true",
+                ),
+            ],
+        )
+    }
+}
+
+spec "types — a generic call's written type arguments" {
+    then "fill the callee's parameters in order" {
+        same(
+            said_alone("fn none<T>() -> List<T> { [] }\nfn f() -> bool { none<int>() == [1] }"),
+            "none",
+        )
+    }
+    then "are held to what the call is read as" {
+        same(
+            said_alone(
+                "fn none<T>() -> List<T> { [] }\nfn f() {\n    let xs: List<string> = none<int>()\n}",
+            ),
+            "none<int>(): this is `List<int>`, and `List<string>` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "types — a match that may answer nothing, bound present" {
+    then "binds what its value arm holds, never a nullable of it" {
+        same(
+            text_said(
+                "type P = { d: int }\nfn f(r: Result<P, string>) -> int? {\n    let h? = match r {\n        .Ok(p) -> p,\n        .Err(_) -> null,\n    } else {\n        return null\n    }\n    let x: int = h.d\n    x\n}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "types — a null arm beside a nullable arm" {
+    then "joins to that nullable, never a nullable of it" {
+        same(
+            text_said(
+                "type P = { d: int }\nfn f(r: Result<P?, string>) -> int? {\n    let h? = match r {\n        .Ok(p) -> p,\n        .Err(_) -> null,\n    } else {\n        return null\n    }\n    let x: int = h.d\n    x\n}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "types — a type parameter name bound twice in one definition" {
+    then "a method binding a name its impl binds is said at the method's parameter" {
+        same(
+            said_alone(
+                "trait A {\n    fn a() -> int\n}\ntype M<T: A> = { v: T }\nimpl M<T> {\n    fn f<T>(x: T) -> int { self.v.a() }\n}",
+            ),
+            "T: `T` is a type parameter of this definition and of this fn — one name bound twice",
+        )
+    }
+    then "distinct names bound by an impl and its method are kept apart" {
+        same(
+            said_alone(
+                "trait A {\n    fn a() -> int\n}\ntype M<T: A> = { v: T }\nimpl M<U> {\n    fn f<E>(x: E) -> int { self.v.a() }\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "types — a nullable's seat" {
+    then "takes what it holds or none, and no other type, however the value reaches it" {
+        let refused = [
+            "let n: int? = \"a\"",
+            "fn f() -> int? { \"a\" }",
+            "fn f() -> int? { return \"a\" }",
+            "fn f() -> int? {\n    let s = \"a\"\n    s\n}",
+            "fn f() -> string? { 1 }",
+            "fn f(n: int?) -> int { 1 }\nlet x = f(\"a\")",
+            "type P = { n: int? }\nlet p = P { n: \"a\" }",
+            "enum E { One(n: int?), None }\nlet e = E.One(\"a\")",
+            "enum K { A, B }\nlet k: K? = 1",
+            "enum K { A, B }\nfn f() -> K? { 77 }",
+            "let b: bool? = 1",
+            "let x: float? = 1",
+            "let b: Bytes? = \"a\"",
+            "let xs: List<int?> = [\"a\"]",
+            "let xs: List<string>? = [1, 2]",
+        ]
+        same(refused.filter((t) -> mistyped_in(t).is_empty()).join(" | "), "")
+    }
+    then "takes a value, a literal, a none, and a nullable of its own" {
+        same(
+            [
+                "let n: int? = 1",
+                "let n: int? = null",
+                "fn f() -> int? { 1 }\nlet n: int? = f()",
+                "fn f(b: bool) -> string? { if b { \"a\" } else { null } }",
+                "type P = { xs: List<int>? }\nlet p = P { xs: [] }",
+                "type Id = int\nlet n: Id? = 4",
+                "let f: float? = 1.5",
+            ]
+                .map((t) -> mistyped_in(t).map(it.voice.said).join(","))
+                .join(""),
+            "",
+        )
+    }
+}

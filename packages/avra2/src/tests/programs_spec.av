@@ -1,0 +1,106 @@
+// A package's program tests, run by `avra2 test`: each program a proof stands beside, made by the new front end and run
+// in both engines, each leg held to its proof — and a test whose proof is wrong fails the run.
+use @std.avrac.compiler.place.{Place}
+use @std.io.{make_dirs, removed_tree, write_text}
+use @std.test.{Child, HostKind, Plain, facts, same}
+use commands.{programs_tested}
+use packages_run.{packages_run}
+use targets.{Target}
+
+/// A package of one program test, `name.av` saying `source`, its proof `name.<marker>` saying `proof`; run from its
+/// root, what was printed and the status left.
+fn proved(name: string, source: string, marker: string, proof: string) -> Said {
+    proved_at(name, source, marker, proof, "")
+}
+
+/// `proved`, with a `.host` marker naming `named_host` where it is not empty.
+fn proved_at(name: string, source: string, marker: string, proof: string, named_host: string) -> Said {
+    let root = "${run_base()}-${name}"
+    let _ = setenv("AVRA_CACHE_DIR", "${run_base()}-cache", 1)
+    let _ = make_dirs("${root}/src/tests/${name}")
+    let _ = write_text("${root}/avra.toml", "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n")
+    let _ = write_text("${root}/src/tests/${name}/${name}.av", source)
+    let _ = write_text("${root}/src/tests/${name}/${name}.${marker}", proof)
+    let marker_host = if named_host.is_empty() { HostKind.here().word() } else { named_host }
+    let _ = write_text("${root}/src/tests/${name}/${name}.host", marker_host)
+    let here = Place { dir: root }
+    let ended = Child
+        .forked(
+            () -> Child
+                .tell("${packages_run(Target.of(here, ""), "", false, here, Plain {}, programs_tested)}"),
+        )
+        .ended()
+    let _ = removed_tree(root)
+    Said { text: untimed(ended.said), end: ended.told }
+}
+
+spec "avra2 test — program tests" {
+    let right = proved("right", "println(\"hi\")\n", "expected", "hi\n")
+    let wrong = proved("wrong", "println(\"hi\")\n", "expected", "hello\n")
+    let trap = proved(
+        "trap",
+        "let x: int? = null\nprintln(\"\${x!}\")\n",
+        "refuses",
+        "unwrapped an absent value\n",
+    )
+    let quiet = proved("quiet", "println(\"hi\")\n", "refuses", "unwrapped an absent value\n")
+    let unparsed = proved("unparsed", "let x = (1 +\nprintln(\"\${x}\")\n", "expected", "1\n")
+    let away = proved_at(
+        "away",
+        "println(\"hi\")\n",
+        "expected",
+        "hi\n",
+        if HostKind.here() == HostKind.MachO { "elf" } else { "macho" },
+    )
+    tidied()
+
+    given "a program that prints its `.expected`" {
+        then "passes in both engines" {
+            facts(
+                {
+                    "both legs": right.text.contains("0 failed, 2 passed in right"),
+                    "a pass": right.end == "0",
+                },
+            )
+        }
+    }
+    given "a program whose `.expected` is wrong" {
+        then "fails each leg, saying so" {
+            facts(
+                {
+                    "both legs": wrong.text.contains("2 failed, 0 passed in wrong"),
+                    "why": wrong.text.contains("printed otherwise than its `.expected`"),
+                },
+            )
+        }
+        then "is no pass" { same(wrong.end, "1") }
+    }
+    given "a program that traps as its `.refuses` says" {
+        then "passes in both engines" { same("${trap.text.contains("0 failed, 2 passed in trap")} ${trap.end}", "true 0") }
+    }
+    given "a program that never traps where its `.refuses` says it must" {
+        then "is no pass" { same("${quiet.text.contains("2 failed, 0 passed in quiet")} ${quiet.end}", "true 1") }
+    }
+    given "a program test whose host is not this one" {
+        then "is not this host, counted, and the run is no pass" {
+            facts(
+                {
+                    "counted": away.text.contains("0 failed, 0 passed, 1 not this host in away"),
+                    "no pass": away.end == "1",
+                },
+            )
+        }
+    }
+    given "a program that does not parse" {
+        then "fails in the parse error's words, the run ending as no pass" {
+            facts(
+                {
+                    "one case": unparsed.text.contains("1 failed, 0 passed in unparsed"),
+                    "the parse error": unparsed.text.contains("expected"),
+                    "no program here is not said": !unparsed.text.contains("no program here"),
+                    "no pass": unparsed.end == "1",
+                },
+            )
+        }
+    }
+}

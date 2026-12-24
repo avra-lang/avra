@@ -1,0 +1,257 @@
+// An annotation is a call of its fn over what it marks: held to the seat that takes the declaration, to the seats its
+// arguments fill, and to an answer something reads.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use package.{AvraPackage, AvraSources}
+use tests.package_files.{package_text}
+use tests.prelude_support.{prelude_built}
+
+/// `@std.meta` as an annotation's fn reads it.
+const META: string = "export trait Declares {}\n\nexport type Fn = { name: string }\n\nexport type Type = { name: string }\n\nexport type Trait = { name: string }\n\nexport type Named = { name: string }\n\nexport type Field = { name: string }\n\nexport type Diagnostic = { message: string }\n\nexport type Marker = {}\n"
+
+/// What the program `text`, its `@std.meta` brought whole, is refused for: each voice, `/` between.
+fn refused(text: string) -> string {
+    prelude_built(
+        "use @std.meta.{Diagnostic, Field, Fn, Marker, Named, Trait, Type}\n\n${text}\n",
+        {"@std.meta": META},
+    )
+        .refused
+        .map((s) -> "${s.voice.kind?.word ?? s.voice.said}")
+        .join(" / ")
+}
+
+/// A module exporting a marker.
+const KIT: string = "use @std.meta.{Marker, Named, Type}\n\nexport fn held(_d: Named) -> Marker { Marker {} }\nexport fn t(_t: Type) {}\n"
+
+/// What the package of the files `files` and the entry `main` is refused for, `@w.kit` beside it: each voice's kind and help.
+fn unimported(files: Map<string, string>, main: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    for name, text in {"@std.meta": META, "@w.kit": KIT} {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    let all = {..files, "src/main.av": main}
+    for path, text in all { ctx.engine.buffered(EnginePlace.Package("t").at(path), text) }
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: all.keys() })
+    t
+        .program("src/main.av")
+        .refused
+        .map((s) -> "${s.voice.kind?.word ?? s.voice.said}: ${s.voice.help ?? ""}")
+        .join(" / ")
+}
+
+spec "annotations — the declaration a first seat takes" {
+    then "a fn, a type, a trait, and any declaration, each where it stands" {
+        same(
+            refused(
+                "fn f(_f: Fn) {}\nfn t(_t: Type) {}\nfn r(_r: Trait) {}\nfn n(_n: Named) {}\n\n@f\n@n\nfn a() {}\n\n@t\n@n\ntype B = { x: int }\n\n@t\nenum C { D }\n\n@r\n@n\ntrait E {}\n\n@n\nconst g: int = 1",
+            ),
+            "",
+        )
+    }
+    then "a type's fn is worn on no fn, and a fn's on no const" {
+        same(
+            refused("fn f(_f: Fn) {}\nfn t(_t: Type) {}\n\n@t\nfn a() {}\n\n@f\nconst g: int = 1"),
+            "annotations.receiver / annotations.receiver",
+        )
+    }
+    then "a mark that takes nothing stands on any declaration, and takes no argument" {
+        same(
+            refused(
+                "fn tag() {}\n\n@tag\nfn a() {}\n\n@tag\ntype B = { x: int }\n\n@tag(1)\nfn c() {}",
+            ),
+            "annotations.seats",
+        )
+    }
+    then "a rule, whose first seat takes a value, is worn on the type of one" {
+        same(
+            refused("fn least(_v: int, _n: int) -> bool { true }\n\n@least(3)\ntype Age = int"),
+            "",
+        )
+    }
+    then "a rule over a value of any type learns it from the value it is handed, its arguments held as ever" {
+        let length = "fn length<T>(v: T, min: int = 0, max: int? = null) -> Result<T, string> { .Ok(v) }\n\n"
+        all_of(
+            [
+                same(refused("${length}@length(min: 3, max: 32)\ntype Username = string"), ""),
+                same(refused("${length}@length(max: 32)\ntype Username = string"), ""),
+                same(refused("${length}@length(3)\ntype Username = string"), ""),
+                same(
+                    refused("${length}@length(min: \"three\")\ntype Username = string"),
+                    "annotations.seats",
+                ),
+                same(refused("${length}@length(least: 3)\ntype Username = string"), "annotations.seats"),
+            ],
+        )
+    }
+    then "an argument written under a name fits its seat, fills it once, and leaves out none that has no default" {
+        let length = "fn length(v: string, min: int = 0) -> Result<string, string> { .Ok(v) }\n\n"
+        let verb = "fn verb(_on: string, _name: string, _at: int = 0) {}\n\n"
+        all_of(
+            [
+                same(refused("${length}@length(min: 3)\ntype Username = string"), ""),
+                same(
+                    refused("${length}@length(min: \"three\")\ntype Username = string"),
+                    "annotations.seats",
+                ),
+                same(
+                    refused("${length}@length(3, min: 3)\ntype Username = string"),
+                    "annotations.seats",
+                ),
+                same(refused("${verb}@verb(\"Map\", _name: \"get\")\nfn a() {}"), ""),
+                same(refused("${verb}@verb(_name: \"get\", _on: \"Map\")\nfn a() {}"), ""),
+                same(refused("${verb}@verb(_name: \"get\")\nfn a() {}"), "annotations.seats"),
+                same(
+                    refused(
+                        "fn rows(.._rows: List<string>, _at: int = 0) {}\n\n@rows(\"a\", \"b\", _at: 1)\nfn a() {}",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "a mark, whose seats all take values, is called over its arguments alone, on any declaration" {
+        same(
+            refused(
+                "fn rows(.._rows: List<string>) {}\nfn verb(_on: string, _name: string) {}\n\n@rows(\"a\", \"b\")\n@verb(\"Map\", \"get\")\nfn a() {}\n\n@rows\nconst k: int = 1\n\n@verb(\"Map\", \"set\")\ntype T = { x: int }",
+            ),
+            "",
+        )
+    }
+    then "a mark whose arguments fill none of its seats is refused, and one naming a record of the file's own as its declaration" {
+        same(
+            refused(
+                "fn verb(_on: string, _name: string) {}\ntype Own = { name: string }\nfn own(_f: Own) {}\n\n@verb(1)\nfn a() {}\n\n@own\nfn b() {}",
+            ),
+            "annotations.seats / annotations.receiver",
+        )
+    }
+    then "`@std/meta`'s own are held by the seats it writes: a trait is an identity, and no fn is sealed" {
+        same(
+            prelude_built(
+                "use @std.meta.{identity, sealed}\n\n@identity\ntrait F {\n    fn a() -> int\n}\n\n@identity\ntype T = { n: Cell<int> }\n\n@sealed\nfn g() {}\n",
+                {"@std.meta": package_text("../std-meta/src/meta.av")},
+            )
+                .refused
+                .map(it.voice.kind?.word ?? "")
+                .filter(it.starts_with("annotations."))
+                .join(" / "),
+            "annotations.receiver",
+        )
+    }
+    then "a method wears what a fn does" {
+        same(
+            refused(
+                "fn f(_f: Fn) {}\nfn t(_t: Type) {}\n\ntype B = { x: int }\n\nimpl B {\n    @f\n    fn a() {}\n    @t\n    fn b() {}\n}",
+            ),
+            "annotations.receiver",
+        )
+    }
+}
+
+spec "annotations — the seats an annotation fills" {
+    then "each argument is held to its seat by the call's own typing" {
+        same(
+            refused(
+                "fn tag(_f: Fn, _n: int, _m: int = 2) {}\n\n@tag(1)\nfn a() {}\n\n@tag(1, 2)\nfn b() {}\n\n@tag(1, _m: 3)\nfn c() {}\n\n@tag\nfn d() {}\n\n@tag(\"x\")\nfn e() {}\n\n@tag(1, 2, 3)\nfn g() {}",
+            ),
+            "annotations.seats / annotations.seats / annotations.seats",
+        )
+    }
+    then "a name is a seat's, once" {
+        let tag = "fn tag(_f: Fn, n: int = 1, m: int = 2) {}\n\n"
+        all_of(
+            [
+                same(refused("${tag}@tag(m: 3, n: 4)\nfn a() {}"), ""),
+                same(refused("${tag}@tag(q: 3)\nfn a() {}"), "annotations.seats"),
+                same(refused("${tag}@tag(m: 3, m: 4)\nfn a() {}"), "annotations.seats"),
+            ],
+        )
+    }
+    then "a value whose type is written elsewhere is read as this file reads it" {
+        same(
+            refused(
+                "type Grade = { n: int }\n\nconst high: Grade = Grade { n: 3 }\n\nfn graded(_f: Fn, _g: Grade) {}\n\n@graded(high)\nfn a() {}\n\n@graded(3)\nfn b() {}",
+            ),
+            "annotations.seats",
+        )
+    }
+    then "a rest seat takes as many as are written, a field by its bare name" {
+        same(
+            refused(
+                "fn keyed(_t: Type, .._fields: List<Field>) {}\n\n@keyed(a, b)\ntype K = { a: int, b: int }\n\n@keyed(\"a\")\ntype L = { a: int }",
+            ),
+            "annotations.unnamed",
+        )
+    }
+    then "an `extern fn` named to a seat that takes a fn's declaration stands, and handed to one that takes a value is refused" {
+        all_of(
+            [
+                same(
+                    refused(
+                        "fn ends(_t: Type, _f: Fn) {}\nextern fn far(n: int) -> int\n\n@ends(far)\ntype P = { a: int }",
+                    ),
+                    "",
+                ),
+                same(
+                    refused(
+                        "fn on(_t: Type, _f: fn(int) -> int) {}\nfn near(n: int) -> int { n }\nextern fn far(n: int) -> int\n\n@on(near)\ntype P = { a: int }\n\n@on(far)\ntype Q = { a: int }",
+                    ),
+                    "annotations.seats",
+                ),
+            ],
+        )
+    }
+}
+
+spec "annotations — an answer something reads" {
+    then "nothing, a judgement and a marker are effects; a number is none" {
+        same(
+            refused(
+                "fn a(_f: Fn) {}\nfn b(_f: Fn) -> List<Diagnostic> { [] }\nfn c(_f: Fn) -> Marker { Marker {} }\nfn d(_f: Fn) -> int { 1 }\n\n@a\n@b\n@c\nfn e() {}\n\n@d\nfn g() {}",
+            ),
+            "annotations.answer",
+        )
+    }
+}
+
+spec "annotations — a member's mark is read" {
+    then "a mark naming no fn, on a declaration no annotation stands on, is refused — on a field, a variant, a payload" {
+        same(
+            refused("type P = {\n    @nobody x: int\n}\n\nenum E {\n    @a A\n    B(@b n: int)\n}"),
+            "annotations.unread / annotations.unread / annotations.unread",
+        )
+    }
+    then "a file whose one mark is a field's is read for it" { same(refused("type P = { @nobody x: int }"), "annotations.unread") }
+    then "one a module of the package exports a marker for is told its import, whatever its declaration wears" {
+        same(
+            unimported(
+                {"src/kit/k.av": "${KIT}export fn claimed() -> int { 1 }\n"},
+                "use @std.meta.{Type}\n\nfn t(_t: Type) {}\n\ntype P = { @held x: int }\n\n@t\ntype Q = { @held x: int, @claimed y: int }\n",
+            ),
+            "annotations.unimported: import it: `use kit.{held}` / annotations.unimported: import it: `use kit.{held}`",
+        )
+    }
+    then "one another package exports a marker for is told it where the file imports that package, and is any word where not" {
+        same(
+            [unimported({}, head + "\n@t\ntype P = { @held x: int }\n") for head in [
+                "use @std.meta.{Type}\nuse @w.kit.{t}\n",
+                "use @std.meta.{Type}\n\nfn t(_t: Type) {}\n",
+            ]]
+                .join(" | "),
+            "annotations.unimported: import it: `use @w.kit.{held}` | ",
+        )
+    }
+    then "one naming a fn the file reads, or on a declaration a generator may read, stands" {
+        same(
+            refused(
+                "fn held(_f: Named) -> Marker { Marker {} }\nfn t(_t: Type) {}\n\ntype P = {\n    @held x: int\n}\n\n@t\ntype Q = {\n    @claimed x: int\n}",
+            ),
+            "",
+        )
+    }
+}

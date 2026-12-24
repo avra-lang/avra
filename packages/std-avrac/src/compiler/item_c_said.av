@@ -1,0 +1,247 @@
+//! WHAT IS WRONG WITH A PROGRAM'S C, as diagnostics: each fault clang found at its place, and each extern
+//! nothing defines at its declaration.
+use compiler.backend.{platform_defines}
+use compiler.host.{Manifest}
+use core.{CalledFn, distinct, rt_sig_of}
+use diagnostics.{Diag, SourceFile, Voice, guessed, new_source_file, note, refusal, said_as}
+use @std.c.{BuildTarget, CFault, CNote, CObject, CPackage, CRefusal}
+use @std.errors.{Error, Frame, Loc}
+use @std.io.{text_at}
+use @std.path.{is_absolute, joined_path}
+use @std.program.address.{SourceFileAddress}
+use @std.program.query_engine.{QueryEngine}
+
+/// Diagnostics, and the sources they show.
+export type CSaid = { diags: List<Diag>, sources: List<SourceFile> }
+
+/// Nothing wrong.
+const NOTHING_SAID: CSaid = CSaid { diags: [], sources: [] }
+
+// ── What clang refused ──────────────────────────────────────────
+
+/// What was refused of the C of `c`, each fault a diagnostic at its place.
+export fn c_diagnostics(engine: QueryEngine, c: CPackage) -> CSaid {
+    let refusals = [e for r in c_objects(engine, c) for e in refused_of(r)]
+    let root = c_root(engine, c)
+    let faults = [f for e in refusals for f in faults_of(e)]
+    let files = distinct(
+        [placed_file(root, n.file) for f in faults for n in [f.at].concat(f.notes)],
+    )
+    let sources = files.filter_map(read_source)
+    CSaid {
+        diags: [c_fault(c.name, f, (n: CNote) -> note_loc(root, n, sources)) for f in faults]
+            .concat([c_refused(e) for e in refusals if faults_of(e).is_empty()]),
+        sources: sources,
+    }
+}
+
+/// What was refused of the C the program rooted at `package` carries, each package's apart.
+export fn c_refusals(
+    engine: QueryEngine,
+    package: string,
+    entry: SourceFileAddress?,
+    instruments: bool,
+) -> List<CSaid> {
+    [s for c in c_carried(engine, package, entry, instruments) for s in [c_diagnostics(engine, c)] if !s.diags.is_empty()]
+}
+
+/// What a compile refused, as a list of none or one.
+fn refused_of(r: Result<CObject, CRefusal>) -> List<CRefusal> { match r { .Ok(_) -> [], .Err(e) -> [e] } }
+
+/// The faults a refusal names places for.
+fn faults_of(e: CRefusal) -> List<CFault> {
+    match e {
+        .Refused(_, faults, _) -> faults,
+        .NoClang or .Stopped(_, _) or .Unplaced(_) or .Nowhere(_) or .Unheld(_) or .Unleased(_, _) or .Empty(_, _, _) or .Twice(_, _, _) -> [],
+    }
+}
+
+/// A file clang names, where it stands.
+fn placed_file(root: string?, file: string) -> string { if is_absolute(file) || root == null { file } else { joined_path(root!, file) } }
+
+/// A place clang names, in the source it shows, the word there whole; absent where no such line stands.
+fn note_loc(root: string?, n: CNote, sources: List<SourceFile>) -> Loc? {
+    let path = placed_file(root, n.file)
+    let s? = sources.find(it.file == path) else { return null }
+    if n.line < 1 || n.line > s.line_starts.length { return null }
+    let at = s.line_starts[n.line - 1] + n.column - 1
+    if at > s.text.length { null } else { Loc { file: path, lo: at, hi: at + word_length(s.text, at) } }
+}
+
+/// The source at `path`, where its text can be read: a fault in a file gone since names no place.
+fn read_source(path: string) -> SourceFile? {
+    let text? = text_at(path) else { return null }
+    new_source_file(path, text)
+}
+
+/// How long the word at `at` is: the name that stands there, else one.
+fn word_length(text: string, at: int) -> int {
+    let past = (at..text.length).find((i) -> !c_name_code(text.char_code(i))) ?? text.length
+    if past > at { past - at } else { 1 }
+}
+
+/// Whether the code `c` may stand in a C name.
+fn c_name_code(c: int) -> bool { c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+
+/// One thing clang refused, and what it notes beside it.
+fn c_fault(package: string, f: CFault, at: fn(CNote) -> Loc?) -> Diag {
+    let words = without_flag(f.at.message)
+    let advice = advice_on(words)
+    refusal(
+        "c.refused",
+        at(f.at),
+        "the C of `${package}` does not compile: ${words}",
+        advice.label,
+        advice.help,
+    ) with { secondary: [Frame { label: n.message, loc: at(n) } for n in f.notes] }
+}
+
+/// clang's words without the flag that names their warning.
+fn without_flag(words: string) -> string { words.split(" [-W").first() ?? words }
+
+/// What clang's words about a fault hold, what stands at its place in a word or two, and what to do.
+type Advice = { words: string, label: string, help: string }
+
+/// The faults worth more than clang's own words, the first that fits answering.
+const ADVICE: List<Advice> = table<Advice> {
+    words             | label                   | help
+    "file not found"  | "no such file"          | "name the directory it stands in under `[link] include`, as a path from the package root"
+    "undeclared"      | "nothing declares this" | "include the header that declares it"
+    "incompatible"    | "another type"          | "make the two one type, or write the conversion"
+    "too many"        | "one too many"          | "pass what it declares, no more"
+    "too few"         | "one too few"           | "pass everything it declares"
+    "redefinition of" | "again here"            | "keep one of the two"
+    "expected "       | "expected here"         | "the C before it is unfinished"
+}
+
+/// What is said of a fault with none of its own.
+const ANY_ADVICE: Advice = Advice {
+    words: "",
+    label: "refused here",
+    help: "clang compiles every C file under `src/c/` and `vendor/` — put one that is not this package's elsewhere",
+}
+
+/// What to say of clang's `words`: what it says was meant, where it says so.
+fn advice_on(words: string) -> Advice {
+    let advice = ADVICE.find((a) -> words.contains(a.words)) ?? ANY_ADVICE
+    let meant = words.split(MEANT)
+    if meant.length < 2 { advice } else { advice with { help: "write `${meant[1].split("'").first() ?? ""}`" } }
+}
+
+/// What clang says before the name it takes to be meant.
+const MEANT = "did you mean '"
+
+/// The runtime's hot leaves going without, where the LLVM this compiler is built on has no clang to make them.
+export fn hot_leaves_unmade() -> Diag {
+    note(
+        "c.hot_leaves_unmade",
+        null,
+        "the runtime's hot leaves are not inlined: the LLVM this compiler is built on has no clang to make their bitcode",
+        "",
+        "install the clang of that LLVM, or name an LLVM that has one with `LLVM_PREFIX`",
+    )
+}
+
+/// `n` writes the machine's store could not make, its disk refusing them: answered, and worked out again next run.
+export fn store_unkept(n: int) -> Diag {
+    note(
+        "engine.store_unkept",
+        null,
+        "${n} writes to the store were refused by its disk: what they held was answered here and is worked out again next run",
+        "",
+        "make room on that disk, or make the store's directory writable",
+    )
+}
+
+/// A refusal with no place to point at.
+export fn c_refused(e: CRefusal) -> Diag {
+    let told = e.describe()
+    refusal(told.kind, null, told.message, "asked of the C compiler", c_remedy(e))
+}
+
+/// What to do about a refusal with no place.
+fn c_remedy(e: CRefusal) -> string {
+    match e {
+        .NoClang -> "install clang, or name a C compiler with `CC`",
+        .Refused(_, _, said) -> said,
+        .Stopped(_, _) -> "run the build again; a compile that ends this way twice is clang's own defect",
+        .Unplaced(_) -> "make room there, or move the machine's cache with `AVRA_CACHE_DIR`",
+        .Unleased(_, why) -> "free what the system names — ${why} — and run the build again",
+        .Nowhere(_) -> "name the C from a package's `[link]` row, or by a path that starts at the machine's root",
+        .Unheld(_) -> "the store lost a file outside its own collection: remove the machine's C cache, so what named it is made again",
+        .Empty(_, _, _) -> "put the package's C in one of the directories named, or build from a tree that holds it",
+        .Twice(_, _, _) -> "name the fn otherwise in one of the two packages, or make it static where nothing else calls it",
+    }
+}
+
+// ── An extern nothing defines ───────────────────────────────────
+
+/// Each extern the program `entry` calls that nothing it links defines, a diagnostic at its declaration.
+/// A program is judged only where every name it links is in sight: none of its packages names a library or
+/// a word of its own, the build is for this machine, and the objects read.
+export fn c_undefined(
+    engine: QueryEngine,
+    entry: SourceFileAddress,
+    packages: List<string>,
+    manifest_of: fn(string) -> Manifest?,
+    read: fn(SourceFileAddress) -> SourceFile?,
+) -> CSaid {
+    if c_world(engine).target != BuildTarget.Host || packages.any(links_beside(manifest_of(it))) { return NOTHING_SAID }
+    let defines = [c_defines(engine, c_package(engine, p)) for p in packages]
+    if defines.any(it == null) { return NOTHING_SAID }
+    let defined = [n for d in defines for n in d ?? []]
+        .concat(program_host_symbols(engine, entry, BuildTarget.Host))
+    let missing = [c for c in program_externs(engine, entry) if !defined.contains(c.symbol) && !answered_anyway(c.symbol)]
+    let sources = [s! for i, c in missing if !missing.take(i).any(it.file.same_as(c.file)) for s in [read(c.file)] if s != null]
+    CSaid {
+        diags: [c_undefined_said(
+            engine,
+            c,
+            entry.package_name,
+            defined,
+            read(c.file)?.file ?? spelled_file(c.file),
+        ) for c in missing],
+        sources: sources,
+    }
+}
+
+/// Whether the runtime or the platform answers a symbol whatever a program links.
+fn answered_anyway(symbol: string) -> bool { rt_sig_of(symbol) != null || platform_defines(symbol) }
+
+/// Whether a manifest links words whose names the compiler does not read; a package with no manifest links none.
+fn links_beside(written: Manifest?) -> bool {
+    let m? = written else { return false }
+    !(m.libs.is_empty() && m.raw.is_empty() && m.search.is_empty())
+}
+
+/// An extern nothing defines, at its declaration in `path`, and the nearest name something does.
+fn c_undefined_said(
+    engine: QueryEngine,
+    c: CalledFn,
+    own: string,
+    defined: List<string>,
+    path: string,
+) -> Diag {
+    let at = extern_at(engine, c.file, c.name)
+    let loc: Loc? = if at == null { null } else { Loc { file: path, lo: at!.lo, hi: at!.hi } }
+    let voice = Voice {
+        message: "nothing this program links defines `${c.symbol}`${declared_by(c.file.package_name, own)}",
+        label: "declared here, defined nowhere",
+        help: "define it in a C file under `src/c/`, or answer it in Avra: `extern fn ${c.name}(…) { … }`",
+    }
+    said_as("c.undefined", loc, guessed(voice, c.symbol, defined))
+}
+
+/// The package that declares an extern, where that is not the program's `own`.
+fn declared_by(package: string, own: string) -> string { if package == own { "" } else { ", which ${package} declares" } }
+
+/// Where `file` declares the extern `name`.
+fn extern_at(engine: QueryEngine, file: SourceFileAddress, name: string) -> FindingAt? {
+    for i in item_ids(engine, file) {
+        let item = read_item(engine, file, i)
+        let s? = item.stmts.find((x) -> item.store.extern_parts(x)?.name == name) else { continue }
+        let span? = item.store.stmt_span(s) else { return null }
+        return file_placed(engine, file, i, FindingAt { lo: span.lo, hi: span.hi })
+    }
+    null
+}

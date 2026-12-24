@@ -1,0 +1,37 @@
+// A named type is opaque at a seat and transparent at a read: lowering asks whether a node's value may be absent of
+// `read_type`, what the name stands over, never of `type_of`, the name itself — which answers no for `type Maybe = T?`,
+// and an absence is then read as a value.
+use @std.syntax.{SyntaxTree}
+use @std.test.{same}
+use avra.{AvraPostfix, parsed}
+
+/// The files that lower: the shared vocabulary, then each feature's own.
+fn lowering_files() -> List<string> {
+    ["src/lowers.av"].concat([p for f in package_names("src/features") for p in feature_files("src/features/${f}")])
+}
+
+/// The source files directly in the feature directory `dir`.
+fn feature_files(dir: string) -> List<string> { ["${dir}/${n}" for n in package_names(dir) if n.ends_with(".av")] }
+
+/// Each path of `t` that asks a node's own type whether it is nullable: `…type_of(e).nullable()`.
+fn asks_the_name(t: SyntaxTree) -> List<string> { [t.text_of(n) for n in 0..t.count() if names_nullable(t, n)] }
+
+/// Whether the node `n` of `t` is a path naming `type_of`, called, and then `nullable`.
+fn names_nullable(t: SyntaxTree, n: int) -> bool {
+    if t.rule_of(n) == null { return false }
+    let steps = AvraPostfix { tree: t, at: n }.step().map(it.named()?.written() ?? "")
+    let asked = steps.index_of("nullable")
+    asked >= 2 && steps[asked - 2] == "type_of"
+}
+
+spec "a named type's reads" {
+    then "no lowering asks a node's own type whether its value may be absent" {
+        same([s for f in lowering_files() for s in asks_the_name(parsed(package_text(f)))].join(" / "), "")
+    }
+    then "a path that asks the name is found, and one that asks the read type is not" {
+        same(
+            asks_the_name(parsed("fn f() { cx.type_of(e).nullable() }\nfn g() { cx.read_type(e).nullable() }")).join(" / "),
+            "cx.type_of(e).nullable()",
+        )
+    }
+}

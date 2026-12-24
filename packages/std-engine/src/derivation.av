@@ -1,0 +1,63 @@
+//! A DERIVATION: every question an answer rests on, each with its answer's hash and the questions it read — a Merkle DAG
+//! over the engine's own traces, whose digest names the whole of what made the answer. Kept beside an artifact, it is
+//! the artifact's proof: anyone re-derives it over an empty store and compares, and where two derivations part, the
+//! first step apart names the question that made the difference.
+use @std.engine.encoding.{Encoded}
+use @std.engine.hash.{EngineHash, hash}
+use @std.graph.{reach}
+
+/// One question of a derivation: the question, its query (what a person is told), the hash of what it answered, and
+/// the questions it read: the set of what it ran is none.
+@Encoded
+export type EngineStep = { question: EngineHash, query: string, answer: EngineHash, reads: List<EngineHash> }
+
+/// The questions an answer rests on, from the answer's own question down, in the order they are reached.
+@Encoded
+export type EngineDerivation = { root: EngineHash, steps: List<EngineStep> }
+
+impl EngineDerivation {
+    /// What the whole derivation is known by.
+    fn digest() -> EngineHash { hash(self.saved()) }
+
+    /// Where `other` parts from this derivation: a step of `other`'s that answers otherwise while everything it read answers
+    /// the same — the question that made the difference, not the ones it rippled up to; none where they agree.
+    fn where_apart(other: EngineDerivation) -> EngineStep? {
+        other.steps.find((s) -> self.apart(s) && !s.reads.any((r) -> self.apart_at(other, r)))
+    }
+
+    /// Whether `s` answers otherwise than this derivation's step of its question.
+    fn apart(s: EngineStep) -> bool { self.answered(s.question) != s.answer }
+
+    /// Whether `other`'s step of the question known as `key` answers otherwise than this derivation's.
+    fn apart_at(other: EngineDerivation, key: EngineHash) -> bool { self.answered(key) != other.answered(key) }
+
+    /// What the question known as `key` answered here; none where this derivation has no such step.
+    fn answered(key: EngineHash) -> EngineHash? { self.steps.find(it.question == key)?.answer }
+}
+
+impl Engine {
+    /// `q`'s derivation: `q` answered, then every question its answer rests on.
+    fn derivation(q: EngineAsk) -> EngineDerivation {
+        let _ = self.answer_of(q)
+        let reached = reach([q.key], (k) -> self.step_of(k)?.reads ?? [])
+        EngineDerivation {
+            root: q.key,
+            steps: [s! for k in reached.keys() for s in [self.step_of(k)] if s != null],
+        }
+    }
+
+    /// The question known as `key` as a step: its answer held in this process, and what the trace that answered it read.
+    fn step_of(key: EngineHash) -> EngineStep? {
+        let answer? = self.held_answer(key) else { return null }
+        self.rows_owed(key)
+        let made = self.trace_answering(key, answer)
+        let map = self.asked_through(key)
+        let read = if map != key { [EngineRead { question: map, saw: answer }] } else if made == null { [] } else { self.own_reads(key, made!) }
+        EngineStep {
+            question: key,
+            query: self.question_known(key)?.question?.query ?? "",
+            answer: answer,
+            reads: [r.question for r in read if !r.saw.of_ran()],
+        }
+    }
+}

@@ -1,0 +1,404 @@
+//! THE RUNNERS ARE GITHUB'S: a ref `warm/<name>` starts one, and stands for as long as it does, so only one client can start it.
+//! Starting, ending and listing runners uses git's own protocol; GitHub's API is asked only for a name's runs in flight
+//! before a start, when a name is let go, and for the published release's identity on a save.
+use @std.io.{env, renamed, text_at, write_text}
+use @std.json.codec.{json}
+use @std.path.{joined_path}
+use @std.process.{Command}
+use @std.text.{parse_int}
+use @std.time.{ms, now_ns, secs, sleep, wall_secs}
+use commands.children.{bounded}
+use commands.steps.{git_told, printed, run_of}
+use remote.pull.{queue_root}
+
+/// The repository whose runners are held, and the branch whose files one starts with.
+const OWNER = "avra-lang"
+const REPOSITORY = "avra"
+export const HOST_BRANCH = "warm-runner"
+
+/// What a runner is called: one stands under a name at a time.
+export type RemoteName = string
+
+/// A commit, by its sha.
+export type RemoteCommit = string
+
+/// What asking for a runner's start did: this caller pushed its start ref, or another caller's push took the ref first.
+export enum RemoteStart {
+    Pushed
+    Taken
+}
+
+@json
+type RemoteLimit = { remaining: int, reset: int }
+
+@json
+type RemoteResources = { graphql: RemoteLimit, core: RemoteLimit }
+
+@json
+type RemoteLimits = { resources: RemoteResources }
+
+@json
+type RemoteAsset = { name: string, digest: string? }
+
+@json
+type RemoteRelease = { assets: List<RemoteAsset> }
+
+/// How many leading hex letters of a published file's sha256 name its identity.
+const ASSET_IDENTITY_LETTERS = 12
+
+/// The first letters of the sha256 GitHub names for `wanted` in the release `said`; none where it names none.
+export fn release_asset_identity(said: string, wanted: string) -> string? {
+    let release = RemoteRelease.from_json_text(said) catch { return null }
+    let found? = release.assets.find(it.name == wanted) else { return null }
+    let digest? = found.digest else { return null }
+    if !digest.starts_with("sha256:") { return null }
+    let hex = digest.substring("sha256:".length, digest.length)
+    if hex.length < ASSET_IDENTITY_LETTERS { null } else { hex.substring(0, ASSET_IDENTITY_LETTERS) }
+}
+
+/// The identity GitHub names for `wanted` in the release `tag`, asked now; none where it names none.
+export fn asked_release_identity(tag: string, wanted: string) -> string? {
+    let said = answered(["api", "repos/${OWNER}/${REPOSITORY}/releases/tags/${tag}"]) catch { return null }
+    release_asset_identity(said, wanted)
+}
+
+/// Whether the release `tag`, which anyone may read, has the file `name`: asked by its address, so no limit of GitHub's API is
+/// spent on it.
+export fn release_has(tag: string, name: string) -> bool {
+    let url = "https://github.com/${OWNER}/${REPOSITORY}/releases/download/${tag}/${name}"
+    let asked = run_of("curl", ["-fsSIL", "--max-time", "5", "-o", "/dev/null", url]) catch { return false }
+    !(printed(asked) is .Err)
+}
+
+/// The runners that stand, and the commit one starts with.
+export type RemoteStanding = { names: List<RemoteName>, starts: RemoteCommit }
+
+impl RemoteStanding {
+    fn has(name: RemoteName) -> bool { self.names.contains(name) }
+
+    /// What stands, as GitHub said it to any lane of this machine within the last minute: a runner that frees itself is
+    /// seen by asking it, and only one started or ended is GitHub's to tell, so how often GitHub is asked does not grow with
+    /// the lanes waiting.
+    static fn now() -> Result<RemoteStanding, string> { RemoteStanding.said_within(STANDING_SECS) }
+
+    /// What stands, asked of GitHub now.
+    static fn fresh() -> Result<RemoteStanding, string> { RemoteStanding.said_within(0) }
+
+    /// What stands, as said within `age` seconds, or asked now and kept for every lane here.
+    static fn said_within(age: int) -> Result<RemoteStanding, string> {
+        let at = standing_file()?
+        let kept = RemoteStanding.kept_within(at, age)
+        if kept != null { return .Ok(kept!) }
+        let busy = asking()
+        while busy.get() { sleep(ms(20)) }
+        let again = RemoteStanding.kept_within(at, age)
+        if again != null { return .Ok(again!) }
+        busy.set(true)
+        let said = match RemoteStanding.asked() {
+            .Ok(s) -> s,
+            .Err(why) -> {
+                busy.set(false)
+                return .Err(why)
+            },
+        }
+        let next = "${at}.${now_ns()}"
+        let _ = write_text(next, "${wall_secs()}\n${said}")
+        let _ = renamed(next, at)
+        busy.set(false)
+        RemoteStanding.read(said)
+    }
+
+    /// What was kept at `at`, where it was said less than `age` seconds ago and still reads.
+    static fn kept_within(at: string, age: int) -> RemoteStanding? {
+        let lines = (text_at(at) ?? "").split("\n")
+        if wall_secs() - (parse_int(lines.first() ?? "") ?? 0) >= age { return null }
+        let standing = RemoteStanding.read(lines.drop(1).join("\n")) catch { return null }
+        standing
+    }
+
+    /// What GitHub says stands, from the refs git itself lists in one request.
+    static fn asked() -> Result<string, string> {
+        git_told(["ls-remote", "--heads", "origin", "refs/heads/warm/*", "refs/heads/warm-runner"])
+    }
+
+    /// What git's `ls-remote` lines `said` say stands.
+    static fn read(said: string) -> Result<RemoteStanding, string> {
+        mut names: List<RemoteName> = []
+        mut starts: RemoteCommit? = null
+        for line in said.split("\n") {
+            let words = line.trim().split("\t")
+            if words.length != 2 { continue }
+            let sha = words[0]
+            let ref = words[1]
+            if ref == "refs/heads/${HOST_BRANCH}" {
+                starts = RemoteCommit(sha)
+            } else if ref.starts_with("refs/heads/warm/") {
+                let name = ref.substring("refs/heads/warm/".length, ref.length)
+                if !name.is_empty() { names.push(RemoteName(name)) }
+            }
+        }
+        let start? = starts else { fail "no branch ${HOST_BRANCH}: `wisp2 remote publish` makes it" }
+        .Ok(RemoteStanding { names: names, starts: start })
+    }
+
+    /// What is kept of it let go, since a runner was started or ended here.
+    static fn moved() {
+        let at = standing_file() catch { return }
+        let _ = write_text(at, "0\n")
+    }
+}
+
+/// How many seconds what GitHub said stands is read by every lane of this machine.
+const STANDING_SECS = 60
+
+/// One `ls-remote` at a time across every task of this driver.
+once fn asking() -> Cell<bool> { Cell.new(false) }
+
+/// The `warm-runner` commit last fetched by this driver, keyed by the start it fetched for, one fetch at a time.
+once fn start_fetch_busy() -> Cell<bool> { Cell.new(false) }
+
+once fn start_fetched() -> Cell<string> { Cell.new("") }
+
+/// The file it is kept in, the second it was said on its first line.
+fn standing_file() -> Result<string, string> {
+    let home? = env("HOME") else { fail "no HOME is set" }
+    .Ok(joined_path(home, ".avra/warm/standing"))
+}
+
+/// A warm run GitHub has in flight: its id and the runner name it was started for.
+export type WarmRun = { id: string, name: RemoteName }
+
+/// How many seconds one reading of the warm runs in flight is shared by every task of this machine.
+const WARM_RUNS_SECS = 15
+
+/// One reading at a time across every task of this driver.
+once fn runs_asking() -> Cell<bool> { Cell.new(false) }
+
+/// The file one reading is kept in, its wall second first.
+fn runs_file() -> Result<string, string> {
+    let home? = env("HOME") else { fail "no HOME is set" }
+    .Ok(joined_path(home, ".avra/warm/runs"))
+}
+
+/// The warm runs GitHub has queued or in progress, read once per WARM_RUNS_SECS by every task here.
+export fn warm_runs_now() -> Result<List<WarmRun>, string> { warm_runs_within(WARM_RUNS_SECS) }
+
+/// The warm runs GitHub has queued or in progress, as kept at `at` when said less than `age` seconds ago, else asked now.
+fn warm_runs_within(age: int) -> Result<List<WarmRun>, string> {
+    let at = runs_file()?
+    let kept = warm_runs_kept(at, age)
+    if kept != null { return .Ok(kept!) }
+    let busy = runs_asking()
+    while busy.get() { sleep(ms(20)) }
+    let again = warm_runs_kept(at, age)
+    if again != null { return .Ok(again!) }
+    busy.set(true)
+    let said = match warm_runs_asked() {
+        .Ok(s) -> s,
+        .Err(why) -> {
+            busy.set(false)
+            return .Err(why)
+        },
+    }
+    let next = "${at}.${now_ns()}"
+    let _ = write_text(next, "${wall_secs()}\n${said}")
+    let _ = renamed(next, at)
+    busy.set(false)
+    return .Ok(warm_runs_from(said))
+}
+
+/// What was kept at `at`, where it was said less than `age` seconds ago and still reads.
+fn warm_runs_kept(at: string, age: int) -> List<WarmRun>? {
+    let lines = (text_at(at) ?? "").split("\n")
+    if wall_secs() - (parse_int(lines.first() ?? "") ?? 0) >= age { return null }
+    return warm_runs_from(lines.drop(1).join("\n"))
+}
+
+/// The warm workflow's queued and in-progress runs, asked of GitHub now.
+fn warm_runs_asked() -> Result<string, string> {
+    mut said = ""
+    for status in ["queued", "in_progress"] {
+        let asked = printed(
+            gh(
+                [
+                    "api",
+                    "repos/${OWNER}/${REPOSITORY}/actions/workflows/warm.yml/runs?status=${status}&per_page=100",
+                    "--jq",
+                    ".workflow_runs[] | \"\\(.id)\\t\\(.head_branch)\"",
+                ],
+            )?,
+        )?
+        let text = asked.trim()
+        if !text.is_empty() { said = if said.is_empty() { text } else { "${said}\n${text}" } }
+    }
+    return .Ok(said)
+}
+
+/// The runner name a ref names: `warm/p3` as GitHub's branch field answers it, or `refs/heads/warm/p3` as git does.
+export fn warm_name_of(ref: string) -> RemoteName? {
+    let branch = if ref.starts_with("refs/heads/") {
+        ref.substring("refs/heads/".length, ref.length)
+    } else {
+        ref
+    }
+    if !branch.starts_with("warm/") { return null }
+    return RemoteName(branch.substring("warm/".length, branch.length))
+}
+
+/// The runs `said` names, from lines of an id, a tab and a warm branch.
+export fn warm_runs_from(said: string) -> List<WarmRun> {
+    mut runs: List<WarmRun> = []
+    for line in said.split("\n") {
+        let words = line.trim().split("\t")
+        if words.length != 2 { continue }
+        let name? = warm_name_of(words[1]) else { continue }
+        runs.push(WarmRun { id: words[0], name: name })
+    }
+    runs
+}
+
+/// The ids `said` names, one a line.
+export fn warm_run_ids_from(said: string) -> List<string> {
+    [line.trim() for line in said.split("\n") if !line.trim().is_empty()]
+}
+
+/// Whether a start for `name` may be pushed while `runs` are the warm runs in flight: never for a name that has one.
+export fn warm_may_start(runs: List<WarmRun>, name: RemoteName) -> bool {
+    !runs.any(it.name == name)
+}
+
+impl RemoteName {
+    /// A runner of this name asked for, beginning with `starts`, by git's own push: one that stands already is no push,
+    /// a name with a run already queued or in progress is never pushed again, and a push another caller's lease beat is
+    /// told as `.Taken`, so the seeker moves on to another runner instead of waiting out this one. A reading GitHub
+    /// cannot give leaves the git lease alone to guard a start, so an API outage never stops the pool growing; a push
+    /// that goes through forgets the reading, so the next start asks GitHub again.
+    fn started(starts: RemoteCommit) -> Result<RemoteStart, string> {
+        let runs = warm_runs_now() catch { [] }
+        if !warm_may_start(runs, self) { return .Ok(.Taken) }
+        let root = queue_root()?
+        let fetched = self.fetched_start(root, starts)?
+        RemoteStanding.moved()
+        let lease = "--force-with-lease=refs/heads/warm/${self.of}:"
+        let pushing = run_of(
+            "git",
+            ["-C", root, "push", "-q", lease, "origin", "${fetched}:refs/heads/warm/${self.of}"],
+        )?
+        match printed(pushing) {
+            .Ok(_) -> {
+                let at = runs_file() catch { "" }
+                if !at.is_empty() { let _ = write_text(at, "0\n") }
+                return .Ok(.Pushed)
+            },
+            .Err(why) -> if start_taken(why) { .Ok(.Taken) } else { .Err(why) },
+        }
+    }
+
+    /// The `warm-runner` commit fetched once per start this driver was told about, never once per worker asking.
+    fn fetched_start(root: string, starts: RemoteCommit) -> Result<string, string> {
+        let busy = start_fetch_busy()
+        let fetched = start_fetched()
+        let mark = "${starts.of} "
+        while true {
+            while busy.get() { sleep(ms(20)) }
+            let said = fetched.get()
+            if said.starts_with(mark) { return .Ok("refs/warm/start") }
+            busy.set(true)
+            let got = match run_of(
+                "git",
+                ["-C", root, "fetch", "-q", "origin", "+refs/heads/${HOST_BRANCH}:refs/warm/start"],
+            ) { .Ok(c) -> printed(c), .Err(why) -> .Err(why) }
+            busy.set(false)
+            match got {
+                .Ok(_) -> {
+                    fetched.set("${mark}1")
+                    return .Ok("refs/warm/start")
+                },
+                .Err(why) -> { return .Err(why) },
+            }
+        }
+        .Ok("refs/warm/start")
+    }
+
+    /// Its ref taken away: every warm run GitHub has for this name is cancelled first, so no job boots or holds a slot
+    /// behind a ref nobody stands by; where GitHub could not be asked, its ref stands.
+    fn forgotten() {
+        if !self.cancelled() { return }
+        RemoteStanding.moved()
+        let root = queue_root() catch { return }
+        match run_of("git", ["-C", root, "push", "-q", "origin", ":refs/heads/warm/${self.of}"]) {
+            .Ok(c) -> { let _ = bounded(c) },
+            .Err(_) -> { let _ = 0 },
+        }
+    }
+
+    /// Cancels every queued and in-progress warm run of this name; true when GitHub was asked and every cancel taken.
+    fn cancelled() -> bool {
+        let ids = match self.run_ids() { .Ok(xs) -> xs, .Err(_) -> { return false } }
+        for id in ids {
+            match gh(
+                ["api", "-X", "POST", "repos/${OWNER}/${REPOSITORY}/actions/runs/${id}/cancel"],
+            ) { .Ok(c) -> { let _ = bounded(c) }, .Err(_) -> { return false } }
+        }
+        true
+    }
+
+    /// The ids of the warm runs GitHub has queued or in progress for this name, asked now.
+    fn run_ids() -> Result<List<string>, string> {
+        mut ids: List<string> = []
+        for status in ["queued", "in_progress"] {
+            let asked = printed(
+                gh(
+                    [
+                        "api",
+                        "repos/${OWNER}/${REPOSITORY}/actions/workflows/warm.yml/runs?status=${status}&branch=warm/${self.of}&per_page=100",
+                        "--jq",
+                        ".workflow_runs[].id",
+                    ],
+                )?,
+            )?
+            for id in warm_run_ids_from(asked) { ids.push(id) }
+        }
+        return .Ok(ids)
+    }
+}
+
+fn gh(words: List<string>) -> Result<Command, string> { run_of("gh", words) }
+
+/// Whether git refused a start push because another caller took the runner's ref first: the lease saw it moved, or
+/// GitHub's ref lock says it already exists.
+export fn start_taken(said: string) -> bool {
+    said.contains("stale info") ||
+        said.contains("cannot lock ref") && said.contains("reference already exists")
+}
+
+/// How many times a question GitHub refused for its limit is asked again, and how long it is waited for the first time
+/// where GitHub does not say when the limit lifts, doubled each time after.
+const LIMITED_TIMES = 6
+const LIMITED_SECS = 30
+
+/// What `gh` answers to `words`: asked again, once GitHub's limit lifts, as often as GitHub refuses it for that limit.
+fn answered(words: List<string>) -> Result<string, string> {
+    for turn in 0..LIMITED_TIMES {
+        let said = printed(gh(words)?)
+        let words_said = match said { .Ok(s) -> s, .Err(why) -> why }
+        if !limited(words_said) { return said }
+        let wait = lifts_in() ?? LIMITED_SECS * (1 << turn)
+        eprintln("remote: GitHub's limit is reached; asked again in ${wait} s, once it lifts")
+        sleep(secs(wait + now_ns() % 7))
+    }
+    printed(gh(words)?)
+}
+
+/// Whether GitHub refused for its limit, by what it said.
+fn limited(said: string) -> bool { said.contains("RATE_LIMIT") || said.contains("rate limit") }
+
+/// How many seconds until every limit that is spent lifts, as GitHub says, which asking costs nothing of; none where none
+/// is spent, so a limit on how fast it is asked is what refused.
+fn lifts_in() -> int? {
+    let asking? = gh(["api", "rate_limit"]) catch null else { return null }
+    let said? = printed(asking) catch null else { return null }
+    let limits = RemoteLimits.from_json_text(said) catch { return null }
+    let spent = [l.reset - wall_secs() for l in [limits.resources.graphql, limits.resources.core] if l.remaining == 0]
+    if spent.is_empty() { null } else { [spent.max()!, 1].max() }
+}

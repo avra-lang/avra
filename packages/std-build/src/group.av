@@ -1,0 +1,79 @@
+//! GROUPS, only because LLVM pays a fixed cost per module: a body's group is the jump hash of its name over as many
+//! groups as the program's size asks (Lamping and Veach, 2014). No table is kept, and one group more moves one body
+//! in that many. Group 0 carries the entry and the program's data.
+use @std.avrac.compiler.lower.{Body, Lowered}
+use @std.avrac.core.{Layout}
+use @std.engine.encoding.{writer}
+use @std.engine.hash.{hash}
+
+/// A group of a build's bodies, by its place.
+export type BuildGroup = int
+
+/// How many instructions a group is made to hold.
+const GROUP_INSTRUCTIONS: int = 4096
+
+/// How many groups a program of bodies of `sizes` instructions falls in: one per `GROUP_INSTRUCTIONS`, rounded up to a
+/// power of two, so the count moves rarely.
+export fn group_count(sizes: List<int>) -> int {
+    let wanted = 1 + sizes.sum() / GROUP_INSTRUCTIONS
+    mut n = 1
+    while n < wanted { n = n * 2 }
+    n
+}
+
+/// The group a body named `name` falls in among `count`.
+export fn group_of(name: string, count: int) -> BuildGroup { BuildGroup(jump_hash(hash(name.bytes()).low, count)) }
+
+/// THE JUMP HASH of `key` over `buckets`: the bucket `key` falls in, such that one bucket more moves one key in
+/// `buckets + 1` and no other.
+fn jump_hash(key: int, buckets: int) -> int {
+    mut k = key
+    mut b = -1
+    mut j = 0
+    while j < buckets {
+        b = j
+        k = k.wrapping_mul(JUMP_MULTIPLIER).wrapping_add(1)
+        j = (b + 1) * JUMP_SPAN / (((k >> 33) & JUMP_SPAN - 1) + 1)
+    }
+    b
+}
+
+const JUMP_MULTIPLIER: int = 2862933555777941757
+
+const JUMP_SPAN: int = 2147483648
+
+/// THE KEY OF THE CODE AN OBJECT IS MADE FROM, by construction: each body's derived fingerprint — every field of it, its
+/// registers' types and layouts among them — for group 0 the entry's and each static's saved form, and the signatures every
+/// call across groups compiles against (`signed`). Nothing is spelled by hand, so a field a body grows is in the key the day
+/// it lands.
+export fn code_key(l: Lowered, bodies: List<Body>, own_entry: bool, signed: string) -> string {
+    let w = writer()
+    for b in bodies { w.int(b.fingerprint()) }
+    w.list(bodies.length)
+    let data = if own_entry { l.statics } else { [] }
+    for s in data { w.octets(s.saved_bytes()) }
+    w.list(data.length)
+    w.int(if own_entry { l.entry.fingerprint() } else { 0 })
+    w.text(signed)
+    w.record(4)
+    hash(w.finished()).spelled()
+}
+
+/// Each body by name and fingerprint, a line each: written beside an object, so why it was made again is a diff naming the
+/// body that moved.
+export fn prints_text(bodies: List<Body>) -> string { bodies.map("${it.name} ${it.fingerprint()}").join("\n") }
+
+/// Every body's signature, hashed by construction: each body's name, its seats' and its answer's layouts, written.
+export fn signatures_key(l: Lowered) -> string {
+    let w = writer()
+    for b in l.fns {
+        w.text(b.name)
+        for s in b.seats { w.octets(s.saved_bytes()) }
+        w.list(b.seats.length)
+        w.octets((b.answer ?? Layout.Void).saved_bytes())
+        w.record(3)
+    }
+    w.list(l.fns.length)
+    w.record(1)
+    hash(w.finished()).spelled()
+}

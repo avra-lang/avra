@@ -1,0 +1,125 @@
+//! WHAT A PROGRAM LINKS, a question of the build keyed by its entry: each package's words read off its own manifest,
+//! its C and the runtime's compiled and archived by `@std/c`'s questions, beside what the front end says of the program
+//! that no manifest does. An edit to one package's `[link]` row asks that package's link again; an edit to no manifest
+//! asks none.
+use @std.avrac.compiler.{LinkWorld, c_refused, link_filled, manifest_link_words, native_link_head}
+use @std.avrac.compiler.backend.{host_kept_words, units_kept}
+use @std.avrac.compiler.host.{read_manifest}
+use @std.avrac.diagnostics.{new_source_file, rendered_among}
+use @std.c.{BuildTarget, CLinkage, CPackage, CRefusal, CWay}
+use @std.engine.encoding.{Encoded}
+use @std.engine.files.{EngineLocation, EnginePlace, file_text}
+use @std.engine.marks.{input, question}
+use @std.io.{env, exists}
+use @std.native.runtime.{RUNTIME_C, runtime_c, target_way}
+
+/// What the front end says of a program's link that no manifest says: its root package, the packages it links in the
+/// order their words are said, the C compiler that links it, and the linker that compiler is told to run — the
+/// compiler's own choice where absent. Each package is named as the engine in force places it, and the runtime's C is
+/// placed as `RUNTIME_C`.
+@Encoded
+export type BuildLinking = { root: string, packages: List<string>, linker: string, ld: string? }
+
+/// What a package's manifest says of a program that reaches it: the words it links, how its C is compiled, whether its
+/// C names the program's own symbols, and whether it asks for the runtime's instruments.
+@Encoded
+export type BuildPackageLink = { words: List<string>, way: CWay, names_symbols: bool = false, instruments: bool = false }
+
+/// What the front end says of the link of the program `entry` starts: asked each process, kept by its value.
+@input
+export fn program_linking(entry: EngineLocation) -> Result<BuildLinking, string> { ctx.front.linking(entry) }
+
+/// What the program `entry` starts links beside its objects, built for `target` under `profile`: the head, each
+/// package's words then its own objects, the runtime's members its profile and instruments pull, the runtime, and the
+/// archives of the packages with C; what was refused, where the front or any C was.
+@question
+export fn link_plan(entry: EngineLocation, target: BuildTarget, profile: BuildProfile) -> Result<
+    BuildLinkPlan,
+    BuildRefusal,
+> {
+    let l = match program_linking(entry) {
+        .Ok(l) -> l,
+        .Err(why) -> { fail BuildRefusal.Plan(why) },
+    }
+    let links = [package_link(p, p == l.root, target) for p in l.packages]
+    let made = [c_made(p, links[i].way) for i, p in l.packages]
+    let instruments = package_link(l.root, true, target).instruments
+    let runtime = runtime_c(target, instruments)
+    if runtime.units().is_empty() { fail BuildRefusal.Plan(runtime_nowhere()) }
+    .Ok(
+        BuildLinkPlan {
+            linker: l.linker,
+            head: native_link_head(links.any(it.names_symbols), l.ld, [], PROGRAM).concat(units_kept()),
+            words: [w for i, k in links for w in k.words.concat(made[i])]
+                .concat(stack_words(profile))
+                .concat(pool_words(instruments)),
+            runtime: archived(runtime)?,
+            c_archives: [archived(CPackage { name: p, way: links[i].way })? for i, p in l.packages if has_c(p, links[i].way)],
+        },
+    )
+}
+
+/// What the manifest of the package `p` says of a program that reaches it, built for `target` — `root` where it is
+/// the program's own, whose raw words it links too: none where it has no manifest.
+@question
+export fn package_link(p: string, root: bool, target: BuildTarget) -> BuildPackageLink {
+    let way = target_way(target)
+    let text? = file_text(EnginePlace.Package(p).at(MANIFEST)) else { return BuildPackageLink { words: [], way: way } }
+    let m = read_manifest(new_source_file(MANIFEST, text))
+    BuildPackageLink {
+        words: if target.wasm() { [] } else { manifest_link_words(m, root, link_world()) },
+        way: way with { include: link_filled_by(m.include), defines: link_filled_by(m.defines) },
+        names_symbols: m.dynamic_symbols,
+        instruments: m.instruments,
+    }
+}
+
+/// The runtime's members a link under `profile` pulls for its task stack: at no optimisation, whose frames keep every
+/// value in a slot of their own, the member holding the deeper stack they need, by its marker; none otherwise.
+fn stack_words(profile: BuildProfile) -> List<string> {
+    if profile.opt() == 0 { host_kept_words(["avra_task_stack_unoptimised"]) } else { [] }
+}
+
+/// The runtime's member holding the machine's memory pool, by its marker, where the program asks for `instruments`;
+/// none otherwise.
+fn pool_words(instruments: bool) -> List<string> { if instruments { host_kept_words(["avra_pool_linked"]) } else { [] } }
+
+/// Whether the package `p` has C of its own: a file of it, compiled or refused.
+fn has_c(p: string, way: CWay) -> bool { !CPackage { name: p, way: way }.units().is_empty() }
+
+/// The objects of the package `p`'s own C, compiled `way`.
+fn c_made(p: string, way: CWay) -> List<string> { CPackage { name: p, way: way }.made().map(it.path) }
+
+/// The archive of `c`; what was refused, said, and asked again the next run.
+fn archived(c: CPackage) -> Result<string, BuildRefusal> {
+    match c.library(CLinkage.Linked) {
+        .Ok(lib) -> .Ok(lib.path),
+        .Err(e) -> .Err(this_run_only(c_said(e))),
+    }
+}
+
+/// C refused, in the refusal's own words.
+fn c_said(e: CRefusal) -> BuildRefusal { BuildRefusal.Plan(rendered_among([c_refused(e)], [])) }
+
+/// `words` with their holes filled from the machine.
+fn link_filled_by(words: List<string>) -> List<string> { link_filled(words, link_world()) }
+
+/// The machine a link's words read: its environment and its files, each an input.
+fn link_world() -> LinkWorld { LinkWorld { env: (n: string) -> .Ok(link_variable(n)), there: (p: string) -> link_there(p) } }
+
+/// The environment variable `name`, as a link's hole reads it.
+@input
+fn link_variable(name: string) -> string? { env(name) }
+
+/// Whether a file stands at `path`, as a link's word reads it.
+@input
+fn link_there(path: string) -> bool { exists(path) }
+
+/// The runtime's C, placed where no C file stands.
+fn runtime_nowhere() -> string { "the runtime's C stands nowhere: the toolchain places it as `${RUNTIME_C}`" }
+
+/// The file a package's manifest stands in.
+const MANIFEST: string = "avra.toml"
+
+/// The name a linked program goes by, the same on every checkout: Mach-O's build id hashes it.
+const PROGRAM: string = "program"

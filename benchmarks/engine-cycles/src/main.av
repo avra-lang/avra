@@ -1,0 +1,120 @@
+// Every graph of two questions that read each other, and 1,584 of three, through every edit of one of them, asked in
+// several orders: each answer solved least over a cycle held to what plain code answers, in the process that saw the
+// edit and in the next. About a minute. It says each wrong answer, and ends by a trap where there is one.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.store.{EngineStore, memory_store}
+
+@Encoded
+type Reaches = { yes: bool }
+
+extern fn avra_trap(message: string)
+
+/// The edges out of a node, as an editor sets them: names, spaced.
+fn edges(n: string) -> EngineQuestion { EngineQuestion { query: "edges", code: "1", arguments: n.bytes() } }
+
+/// Whether a node reaches `w` by the edges set.
+fn arrives(n: string) -> EngineQuestion { EngineQuestion { query: "arrives", code: "1", arguments: n.bytes() } }
+
+fn edited_definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition { query: "edges", code: "1", input: true, run: (_e, _a) -> "".bytes() },
+        EngineDefinition {
+            query: "arrives",
+            code: "1",
+            input: false,
+            run: (e, a) -> {
+                let n = a.text() ?? ""
+                let to = [t for t in (e.asked(edges(n)).text() ?? "").split(" ") if t != ""]
+                Reaches {
+                    yes: n == "w" || to.any((c) -> Reaches.from_saved(e.asked(arrives(c)))!.yes),
+                }
+                    .saved()
+            },
+            cycle: (_e, _a) -> Reaches { yes: false }.saved(),
+            fixpoint: true,
+        },
+    ]
+}
+
+/// An engine over `store` whose edges are `set`.
+fn edged(set: Map<string, string>, store: dyn EngineStore = memory_store()) -> Engine {
+    let e = Engine.opened(store, edited_definitions())
+    e.set(edges("w"), "".bytes())
+    for n, to in set { e.set(edges(n), to.bytes()) }
+    e
+}
+
+/// Each of `asked` that `e` says arrives.
+fn arriving(e: Engine, asked: string) -> string { asked.split(" ").filter((n) -> Reaches.from_saved(e.asked(arrives(n)))!.yes).join(" ") }
+
+/// `before` with each of `edited` in its place.
+fn laid_over(before: Map<string, string>, edited: Map<string, string>) -> Map<string, string> {
+    mut out: Map<string, string> = {}
+    for set in [before, edited] { for n, to in set { out.set(n, to) } }
+    out
+}
+
+/// What arrives of `asked` by the edges `before`, then once `edited` is set over them: by the engine that answered
+/// before, and by another over its store.
+fn turned(before: Map<string, string>, edited: Map<string, string>, asked: string) -> string {
+    let store = memory_store()
+    let e = edged(before, store)
+    let first = arriving(e, asked)
+    for n, to in edited { e.set(edges(n), to.bytes()) }
+    "${first} | ${arriving(e, asked)} | ${arriving(edged(laid_over(before, edited), store), asked)}"
+}
+
+/// Every way out of a node: none, one of `to`, or two of them in order.
+fn outs(to: List<string>) -> List<string> { [""].concat(to).concat(["${x} ${y}" for x in to for y in to if x != y]) }
+
+/// What arrives of `asked`, worked out with no engine.
+fn arrived(set: Map<string, string>, asked: string) -> string {
+    mut met = ["w"]
+    for _i in 0..set.length { for n, to in set { if !met.contains(n) && to.split(" ").any((t) -> met.contains(t)) { met.push(n) } } }
+    asked.split(" ").filter((n) -> met.contains(n)).join(" ")
+}
+
+/// Each case whose answer after its edit is not plain code's: one that says yes for a no, and one no for a yes.
+fn searched(nodes: List<string>, ways: List<List<string>>, orders: List<string>) -> int {
+    let all = outs(nodes.concat(["w"]))
+    mut yes = 0
+    mut no = 0
+    mut looked = 0
+    for way in ways {
+        mut before: Map<string, string> = {}
+        for i, n in nodes { before.set(n, way[i]) }
+        for n in nodes {
+            for to in all {
+                for asked in orders {
+                    looked = looked + 1
+                    let parts = turned(before, {n: to}, asked).split(" | ")
+                    let want = arrived(laid_over(before, {n: to}), asked)
+                    for p, got in parts.drop(1) {
+                        if got.trim() == want { continue }
+                        let over = got.trim().length > want.length
+                        if over { yes = yes + 1 } else { no = no + 1 }
+                        if if over { yes } else { no } < 4 {
+                            println(
+                                "${["${k}: ${before.get(k)!}" for k in nodes].join(", ")}; ${n} -> ${to}; asked ${asked}; process ${p}: `${got}`, true `${want}`",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println("looked at ${looked}: ${yes} yes for no, ${no} no for yes")
+    yes + no
+}
+
+let two = outs(["a", "b", "w"])
+let twos = searched(["a", "b"], [[x, y] for x in two for y in two], ["a b", "b a", "a", "b"])
+// the ways out of a question of three: none, each alone, some pairs
+let three = ["", "a", "b", "c", "a c", "b c", "c a", "c b", "a w", "b w", "c w", "w"]
+let threes = searched(
+    ["a", "b", "c"],
+    [[x, y, z] for x in three for y in three for z in three if x != "a"],
+    ["a b c", "c b a", "b", "a"],
+)
+if twos + threes > 0 { avra_trap("an answer solved least is not what plain code answers") }

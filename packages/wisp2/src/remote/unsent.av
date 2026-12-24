@@ -1,0 +1,75 @@
+//! WHAT A LINE NAMES AND DOES NOT TRAVEL: a file that stands in the worktree and that git ignores is not sent, so a run that
+//! names one goes on without it and answers for something else.
+use @std.io.{is_dir, is_file}
+use @std.path.{joined_path}
+use commands.children.{bounded}
+use commands.steps.{run_of}
+
+/// Where a lane's tree stands on a runner.
+const TREE_THERE = "/w/tree/"
+
+/// The letters a path in a line is made of, beside those of words and numbers.
+const PATH_LETTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+@~/"
+
+/// The most a word may be long and still be looked for: what is longer is a file's content sent as text.
+const PATH_MOST = 400
+
+/// The words of `text` that may name a file of the tree at `root`, from that root, each once; a comment's are none.
+export fn paths_named(root: string, text: string) -> List<string> {
+    mut seen: Map<string, bool> = {}
+    for line in text.split("\n") {
+        if line.trim().starts_with("#") { continue }
+        for word in path_words(line) {
+            let path = from_root(root, word)
+            if !path.is_empty() && path.length <= PATH_MOST { seen.set(path, true) }
+        }
+    }
+    seen.keys()
+}
+
+/// The runs of `line` that hold nothing but a path's letters.
+fn path_words(line: string) -> List<string> {
+    mut words: List<string> = []
+    mut from = 0
+    for i in 0..line.length {
+        if PATH_LETTERS.contains(line.substring(i, i + 1)) { continue }
+        if i > from { words.push(line.substring(from, i)) }
+        from = i + 1
+    }
+    if from < line.length { words.push(line.substring(from, line.length)) }
+    words
+}
+
+/// `word` from the tree's root, however it says that root: by where it stands here or there, by `$PWD`, or by `./`.
+fn from_root(root: string, word: string) -> string {
+    let from = ["${root}/", TREE_THERE, "PWD/", "./"].find((p) -> word.starts_with(p))
+    let path = if from == null { word } else { word.substring(from!.length, word.length) }
+    if path.ends_with("/") { path.substring(0, path.length - 1) } else { path }
+}
+
+/// Whether `path` is what a build makes, which a run makes again for itself.
+fn is_made(path: string) -> bool { path.split("/").any(it == "build" || it == ".avra-cache" || it == ".avra") }
+
+/// Those of `text`'s paths that stand in the tree at `root` and are ignored there by git, so no runner is sent them. A
+/// directory is one only where it is named by its slash: a bare word is a word.
+export fn unsent_in(root: string, text: string) -> Result<List<string>, string> {
+    let named = paths_named(root, text)
+        .filter((p) -> !is_made(p) && !p.starts_with("/"))
+        .filter((p) -> is_file(joined_path(root, p)) || p.contains("/") && is_dir(joined_path(root, p)))
+    if named.is_empty() { return .Ok([]) }
+    let asked = run_of("git", ["-C", root, "check-ignore", "--stdin"])? with { stdin: .Lines(named) }
+    match bounded(asked) {
+        // it ends by 1 where it ignores none of them
+        .Ok(o) -> .Ok(o.out.stdout.split("\n").filter(!it.is_empty())),
+        .Err(e) -> { fail e.describe().message },
+    }
+}
+
+/// Why `line`, and the script `given` it, are not handed over from the tree at `root`; empty where all they name travels.
+export fn unsent_refusal(root: string, line: string, given: string) -> Result<string, string> {
+    let unsent = unsent_in(root, "${line}\n${given}")?
+    if unsent.is_empty() { return .Ok("") }
+    .Ok(
+        "it names what stands here and does not travel, since git ignores it: ${unsent.join(", ")}. Give it by --stdin, or keep it where git sees it; nothing was run",
+    )
+}

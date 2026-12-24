@@ -1,0 +1,174 @@
+// What nothing decides is said where it stands, once a definition, whether or not anything runs it.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use package.{AvraPackage, AvraSources}
+use types.{mistyped_in}
+
+/// What typing says of `text`, each at the text it stands at.
+fn said(text: string) -> string {
+    let found = mistyped_in(text)
+        .map(
+            (s) -> "${text.substring(s.span.from, s.span.to).split("\n")[0]}: ${s.voice.kind?.word ?? s.voice.said}",
+        )
+        .join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+/// What `check` says of the package whose one file is `main`, each definition of it typed alone.
+fn checked(main: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), main)
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let found = t.checked().map(it.voice.kind?.word ?? it.voice.said).join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+/// What `check` says of the file reading a member of `Store` through a record, where the file declaring `Store` ends in `tail`.
+fn checked_over(tail: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let store = "export type Spot = { lo: int }\nexport type Store = { n: int }\nimpl Store { fn at() -> Spot? { Spot { lo: self.n } } }\n${tail}"
+    let main = "use kept.store.{Store}\ntype Held = { store: Store }\nfn f(h: Held) -> int {\n    let at? = h.store.at() else { return 0 }\n    let next = at.lo\n    next\n}\nfn none<T>() -> T? { null }\nfn g() { let _ = none() }\n"
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/kept/store.av"), store)
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), main)
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/kept/store.av", "src/main.av"] })
+    t.checked().filter(it.file.file.path() == "src/main.av").map(it.voice.kind?.word ?? it.voice.said).join(" / ")
+}
+
+/// The files, and what of each, `check` says of a package reading `Store` of another, the file declaring it ending in `tail`.
+fn checked_across(tail: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let dep = AvraPackage { name: "@q.dep" }
+    ctx.engine.buffered(
+        EnginePlace.Package(dep.name).at("src/store.av"),
+        "export type Spot = { lo: int }\nexport type Store = { n: int }\nimpl Store { fn at() -> Spot? { Spot { lo: self.n } } }\n${tail}",
+    )
+    dep.list(AvraSources { root: "src", paths: ["src/store.av"] })
+    let app = AvraPackage { name: "app" }
+    ctx.engine.buffered(
+        EnginePlace.Package(app.name).at("src/main.av"),
+        "use @q.dep.store.{Store}\ntype Held = { store: Store }\nfn f(h: Held) -> int {\n    let at? = h.store.at() else { return 0 }\n    let next = at.lo\n    next\n}\n",
+    )
+    app.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    app.checked().map(it.file.package).distinct().join(" / ")
+}
+
+/// A component of a type nothing writes, one whose handler's failure is a type too, and a fn over each.
+const CRATES: string = "component crate<T> { v: T }\nfn got<T>(c: crate<T>) -> T { c.v }\nfn size<T>(c: crate<T>) -> int { [c.v, c.v].length }\ncomponent trial<T, E> {\n    v: T\n    each: fn(T) -> Result<int, E>\n}\nfn tried<T, E>(c: trial<T, E>) -> int { 1 }\n"
+
+spec "generics — a value over a type whose file could not be read" {
+    then "is said nothing of, while what no type decides beside it is" {
+        all_of(
+            [
+                same(checked_over(""), "generics.undecided"),
+                same(checked_over("fn (\n"), "generics.undecided"),
+            ],
+        )
+    }
+
+    then "is said nothing of in another package, whose file that does not read is said instead" {
+        all_of([same(checked_across(""), ""), same(checked_across("fn (\n"), "@q.dep")])
+    }
+}
+
+spec "generics — a parameter nothing decides" {
+    then "of a fn called where no argument names it" {
+        all_of(
+            [
+                same(
+                    said("fn zero<T>(n: int) -> int { n }\nfn f() -> int { zero(5) }"),
+                    "zero: generics.undecided",
+                ),
+                same(
+                    said("fn none<T>() -> T? { null }\nfn f() { let _ = none() }"),
+                    "none: generics.undecided",
+                ),
+                same(
+                    said(
+                        "fn none<T>() -> T? { null }\nfn f() -> int? { none() }\nfn g() { let _ = none<int>() }",
+                    ),
+                    "none",
+                ),
+                same(said("fn ident<T>(t: T) -> T { t }\nfn f<U>(u: U) -> U { ident(u) }"), "none"),
+            ],
+        )
+    }
+    then "of a literal's type, and of a lambda nothing hears" {
+        all_of(
+            [
+                same(
+                    said(
+                        "type Qd<T, E> = { name: string = \"\", hint: List<E> = [] }\nfn f() -> int {\n    let q = Qd { hint: [\"a\"] }\n    1\n}",
+                    ),
+                    "Qd { hint: [\"a\"] }: types.unlearned",
+                ),
+                same(said("component qd<T, E> {\n    hint: List<E> = []\n}\nfn f() -> int {\n    let q = qd { hint: [\"a\"] }\n    1\n}"), "qd { hint: [\"a\"] }: types.unlearned"),
+                same(said("let f = (x) -> x"), "(x) -> x: types.unlearned"),
+                same(said("fn f() -> int {\n    let c = Cell.new(1)\n    c.get()\n}"), "none"),
+                same(
+                    said("type Qd<E, T = never> = { hint: List<E> = [] }\nfn f() -> int {\n    let q = Qd { hint: [1] }\n    1\n}"),
+                    "none",
+                ),
+                same(
+                    said("type Qd<E, T = never> = { hint: List<E> = [] }\nfn f() -> int {\n    let q = Qd {}\n    1\n}"),
+                    "Qd {}: types.unlearned",
+                ),
+            ],
+        )
+    }
+    then "of a type whose static fn is called on its bare name" {
+        let box = "type Box<T> = { value: T }\nimpl Box<T> {\n    static fn made(value: T) -> Box<T> { Box { value: value } }\n    static fn absent() -> Box<T>? { null }\n}\n"
+        all_of(
+            [
+                same(said("${box}fn f() { let _ = Box.absent() }"), "Box.absent(): generics.undecided"),
+                same(said("${box}fn f() -> Box<int>? { Box.absent() }\nfn g() -> int { Box.made(1).value }"), "none"),
+            ],
+        )
+    }
+    then "of a generic fn read as a value, and of a method called on its type's name" {
+        all_of(
+            [
+                same(
+                    said("fn ident<T>(t: T) -> T { t }\nfn f() { let g = ident }"),
+                    "ident: a generic fn is not a value — `ident` has no single signature to wear",
+                ),
+                same(
+                    said("type Pt = { x: int }\nimpl Pt { fn get() -> int { self.x } }\nfn f() { let a = Pt.get() }"),
+                    "Pt.get(): `get` is called on a value of `Pt`, and this is `Pt`'s name — only a `static fn` is called on it",
+                ),
+            ],
+        )
+    }
+    then "a `_` in a declaration, but for the failure of what a fn answers" {
+        all_of(
+            [
+                same(said("fn f(xs: List<_>) -> int { 1 }"), "_: generics.hole_unfilled"),
+                same(said("fn f() -> Result<_, int> { 1 }"), "_: generics.hole_unfilled"),
+            ],
+        )
+    }
+}
+
+spec "generics — what another definition learned" {
+    then "an instance with its type arguments left off is no mistake of its reader, and one that learned not all is refused itself" {
+        all_of(
+            [
+                same(checked("${CRATES}crate c { v: 5 }\nlet a = size(c)\nlet b = got(c)\n"), "none"),
+                same(checked("${CRATES}crate c { v: 5 }\nfn f() -> int { size(c) }\n"), "none"),
+                same(checked("${CRATES}crate<int> c { v: 5 }\nlet a = size(c)\n"), "none"),
+                same(
+                    checked("${CRATES}trial t { v: 5, each: (n: int) -> .Ok(n) }\nlet a = tried(t)\n"),
+                    "types.unlearned",
+                ),
+                same(
+                    checked("fn none<T>() -> T? { null }\nlet a = none()\n"),
+                    "generics.undecided",
+                ),
+            ],
+        )
+    }
+}

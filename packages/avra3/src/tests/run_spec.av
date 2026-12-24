@@ -1,0 +1,140 @@
+// `avra3 run`: the words after `run` name the path and the program's own arguments, the program's exit is the run's,
+// and a package with no `[bin] path` runs its `src/main.av`.
+use tested.{standing}
+use work.{placed}
+use image.{image, program_entry}
+use commands.run.{RunAsk, run_asked_of, run}
+use run.{binary_ran, status_of_exit}
+use generators.{runner}
+use @std.cli.{cli, parse}
+use @std.avra.features.annotations.generated.{generating}
+use @std.avra.package.{AvraPackage}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.link.{LinkKind}
+use @std.process.{Exit}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+let _ = standing()
+
+/// The app the run command is declared in.
+fn run_app() -> cli {
+    cli {
+        name: "avra3"
+        version: "0"
+        commands: [run]
+    }
+}
+
+/// What the line `words` after `run` asks, or the refusal it says.
+fn run_line(words: List<string>) -> Result<RunAsk, string> {
+    let p = parse(run_app(), ["run"].concat(words)) catch e -> { return .Err(e.describe().message) }
+    run_asked_of(p)
+}
+
+/// What the line `words` read: the path, its arguments and `--time`; a refusal as `refused`.
+fn parsed(words: List<string>) -> string {
+    match run_line(words) {
+        .Ok(a) -> "${a.path.of()}|${a.args.join(",")}|${a.times}"
+        .Err(_) -> "refused"
+    }
+}
+
+/// The words the line `words` refused with, or `accepted` where it took them.
+fn refused(words: List<string>) -> string {
+    match run_line(words) {
+        .Ok(_) -> "accepted"
+        .Err(why) -> why
+    }
+}
+
+/// A package named `tag` standing at a fresh directory, its manifest and source each written below it: its root.
+fn laid(tag: string, manifest: string, source: string?) -> string {
+    let root = "/tmp/avra3-run-${tag}-${this_process()}-${now_ms()}"
+    let _ = make_dirs("${root}/src") catch ""
+    let _ = write_text("${root}/avra.toml", manifest) catch ""
+    let s? = source else { return root }
+    let _ = write_text("${root}/src/main.av", s) catch ""
+    root
+}
+
+/// How `program_entry` answers for the package placed at `root`: its entry, or `refused`.
+fn entry_at(root: string) -> string {
+    let std = standing().std
+    match placed(root, std) {
+        .Ok(_) -> match program_entry("p") { .Ok(entry) -> entry, .Err(_) -> "refused" },
+        .Err(_) -> "unplaced",
+    }
+}
+
+/// Why no image is made of a package a file stands in where its build directory would, its own directory left out.
+fn unmade_beside_a_file() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let root = laid("nobuild", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", "let v = 1\n")
+    let _ = write_text("${root}/build", "a file") catch ""
+    let std = standing().std
+    let _ = placed(root, std) catch { return "unplaced" }
+    ctx generating = runner(root, std)
+    match image("p", "src/main.av", LinkKind.Development) {
+        .Ok(_) -> "made",
+        .Err(why) -> why.told().replace(root, ""),
+    }
+}
+
+spec "avra3 — an image that cannot be written" {
+    then "says why in the file system's own words" { same(unmade_beside_a_file(), "`/build` is not a directory") }
+}
+
+spec "avra3 run — the line it reads" {
+    then "the path is the first word, and every word after it is the program's own" {
+        same(
+            "${parsed(["pkg"])} / ${parsed(["pkg", "a", "--flag", "2"])} / ${parsed(["--time", "pkg", "x"])} / ${parsed(["--", "-odd", "a"])}",
+            "pkg||false / pkg|a,--flag,2|false / pkg|x|true / -odd|a|false",
+        )
+    }
+    then "no path, the evaluator and a wasm target are refused in words naming the task that carries them" {
+        let none = refused([])
+        let eval = refused(["--eval", "pkg"])
+        let target = refused(["--target", "wasm", "pkg"])
+        let flag = refused(["--wasm-reactor", "pkg"])
+        let nope = refused(["--nope", "pkg"])
+        same(
+            "${none.contains("name the package or file")} ${eval.contains("avra-35ol.29")} ${target.contains("avra-35ol.58.3")} ${flag.contains("avra-35ol.58.3")} ${nope.contains("`--nope`")}",
+            "true true true true true",
+        )
+    }
+}
+
+spec "avra3 run — the program's exit and words" {
+    then "a clean exit is 0, a code is itself, a signal is a trap's 2" {
+        same(
+            "${status_of_exit(Exit.Clean)} ${status_of_exit(Exit.Code(7))} ${status_of_exit(Exit.Signal(9, false))}",
+            "0 7 2",
+        )
+    }
+    then "the binary runs with the words after the path, its own exit mapped" {
+        same("${binary_ran("/bin/sh", ["-c", "exit 0"])} ${binary_ran("/bin/sh", ["-c", "exit 7"])} ${binary_ran("/bin/sh", ["-c", "exit $1", "sh", "42"])} ${binary_ran("/bin/sh", ["-c", "test -n \"$PATH\""])}", "0 7 42 0")
+    }
+    then "a signal ends it 2" {
+        same("${binary_ran("/bin/sh", ["-c", "kill -TERM $$"])}", "2")
+    }
+}
+
+spec "avra3 run — the entry law" {
+    then "a package naming `[bin] path` begins there, and one naming none begins at `src/main.av`" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let binned = laid("binned", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/app.av\"\n", "println(\"app\")\n")
+        let plain = laid("plain", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", "println(\"main\")\n")
+        let bare = laid("bare", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", null)
+        let a = entry_at(binned)
+        let b = entry_at(plain)
+        let c = entry_at(bare)
+        let _ = removed_tree(binned)
+        let _ = removed_tree(plain)
+        let _ = removed_tree(bare)
+        same("${a} ${b} ${c}", "src/app.av src/main.av refused")
+    }
+}

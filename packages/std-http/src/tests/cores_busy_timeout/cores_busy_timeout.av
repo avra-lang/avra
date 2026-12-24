@@ -1,0 +1,48 @@
+// proves: every forked core's first use of a forked database connection already carries the configured busy timeout
+use @std.http.http.{text}
+use @std.http.route.{post}
+use @std.http.server.{server}
+use @std.io.{make_dirs}
+use @std.net.{NetError}
+use @std.sqlite.{Db, sql}
+use @std.sqlite.open.{Journal, OpenConfig}
+use @std.time.{stamp}
+use tests.support.{asked, refused}
+
+fn prepared() -> Result<Db, NetError> {
+    let dir = "/tmp/avra-http-cores-busy-timeout/${stamp()}"
+    let _ = make_dirs(dir)
+    match Db.open_with(OpenConfig.config_at("${dir}/rows.db") with { journal: Journal.Wal }) {
+        .Ok(db) -> .Ok(db),
+        .Err(e) -> .Err(refused(e.message)),
+    }
+}
+
+/// The wait, in milliseconds, this core's connection carries, read on its first use.
+fn waited(db: Db) -> string {
+    match db.scalar(sql("PRAGMA busy_timeout")) {
+        .Ok(v) -> match v.int() { .Ok(n) -> "${n}", .Err(e) -> e.message },
+        .Err(e) -> e.message,
+    }
+}
+
+fn shown() -> Result<string, NetError> {
+    let db = prepared()?
+    server app {
+        port: 0
+        post "/" { _req -> text(200, waited(db)) }
+    }
+    let up = match app.listening() {
+        .Ok(s) -> s,
+        .Err(e) -> { return .Err(refused(e.describe().message)) },
+    }
+    let ran = spawn up.run(3)
+    let port = up.listener.port
+    let sent = [spawn asked(port, "POST") for i in 0..30]
+    let answers = [t.await? for t in sent]
+    up.stop()
+    let _ = ran.await
+    .Ok("${answers.all(it == "5000")}")
+}
+
+match shown() { .Ok(t) -> t, .Err(e) -> "failed: ${e.describe().message}" }

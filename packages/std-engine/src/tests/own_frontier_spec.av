@@ -1,0 +1,122 @@
+// A program several compilers build over one store: each starts where it stopped itself, whoever built since. A compiler is
+// a number, the print of the unit `code`, which every question it asks runs; `top` reads `mid`, which reads the input `leaf`.
+use @std.engine.encoding.{Encoded}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.frontier.{OTHER_IMAGES, other_keys}
+use @std.engine.ran.{code_print, engine_image, unit_ran}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{removed_tree, this_process}
+use @std.test.{all_of, same}
+
+@Encoded
+type Word = { word: string }
+
+fn plain(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+fn reading(query: string, read: string) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (_e, _a) -> {
+            unit_ran("code")
+            Word { word: "${query} ${Word.from_saved(asked(plain(read)))!.word}" }.saved()
+        },
+    }
+}
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "leaf",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Word { word: "leaf" }.saved(),
+            stamp: (_e, _a) -> 1,
+        },
+        reading("mid", "leaf"),
+        reading("top", "mid"),
+    ]
+}
+
+/// One build by the compiler `code` over the store in `dir`, compacted after where `compact`: `own` where it started from a
+/// frontier it kept itself, `other` from another's, `none` from none; then what it worked out, inputs apart.
+fn built(dir: EnginePath, code: int, compact: bool = false) -> string {
+    let store = disk_store(dir)
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.image_played(engine_image({"code": 100 + code}, false))
+    ctx.engine.resumed("w")
+    let up = ctx.engine.chain_taken.get()
+    let from = if up == null { "none" } else { if up!.image == ctx.engine.running_image()!.print { "own" } else { "other" } }
+    let _ = asked(plain("top"))
+    ctx.engine.kept_frontier("w")
+    if compact { let _ = ctx.engine.compacted() }
+    let worked = ctx.engine.worked().filter(it == "top" || it == "mid")
+    store.closed()
+    [from].concat(worked).join(" ")
+}
+
+/// What `body` answers over a store directory of the case's own, left behind by none.
+fn in_dir(case: string, body: fn(EnginePath) -> string) -> string {
+    let base = "/tmp/avra-engine-own-frontier-${this_process()}"
+    let verdict = body(EnginePath("${base}/${case}"))
+    let _ = removed_tree(base)
+    verdict
+}
+
+/// The builds of the compilers `codes`, one after another.
+fn builds(dir: EnginePath, codes: List<int>) -> string { codes.map((c) -> built(dir, c)).join(" | ") }
+
+spec "a compiler starts where it stopped" {
+    then "alone, or after another, it takes up its own frontier and works nothing out" {
+        same(
+            in_dir("back", (d) -> builds(d, [1, 1, 2, 1, 2])),
+            "none top mid | own | other top mid | own | own",
+        )
+    }
+    then "after as many others as a program keeps it does, and after one more it takes the last" {
+        all_of(
+            [
+                same(
+                    in_dir("three", (d) -> builds(d, [1, 2, 3, 4, 1])),
+                    "none top mid | other top mid | other top mid | other top mid | own",
+                ),
+                same(
+                    in_dir("four", (d) -> builds(d, [1, 2, 3, 4, 5, 1])),
+                    "none top mid | other top mid | other top mid | other top mid | other top mid | other",
+                ),
+            ],
+        )
+    }
+    then "one that keeps coming back is none of those let go" {
+        same(
+            in_dir("lately", (d) -> builds(d, [1, 2, 1, 3, 1, 4, 1, 5, 1])),
+            "none top mid | other top mid | own | other top mid | own | other top mid | own | other top mid | own",
+        )
+    }
+    then "each other image is kept once, and no more of them than a program keeps" {
+        same(
+            in_dir(
+                "once",
+                (d) -> {
+                    let _ = builds(d, [1, 2, 1, 2, 3, 4, 5, 2])
+                    let store = disk_store(d)
+                    let kept = [h! for k in other_keys("w") for h in [store.named(k)] if h != null]
+                    store.closed()
+                    "${kept.length == OTHER_IMAGES} ${kept.distinct().length == OTHER_IMAGES}"
+                },
+            ),
+            "true true",
+        )
+    }
+    then "a compaction keeps what each of them holds" {
+        same(
+            in_dir(
+                "compacted",
+                (d) -> "${builds(d, [1, 2, 3])} | ${built(d, 4, true)} | ${builds(d, [1, 2, 3])}",
+            ),
+            "none top mid | other top mid | other top mid | other top mid | own | own | own",
+        )
+    }
+}

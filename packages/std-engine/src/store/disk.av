@@ -1,0 +1,444 @@
+//! THE MACHINE'S STORE, on disk: segments each appended by one writer and mapped by every reader, a file of its own
+//! for a big blob, and one index of where each hash lies, merged between runs. A blob is read where it was mapped,
+//! even after collection unlinks its segment, so no reader ever loses one.
+use @std.engine.encoding.{EngineBroken, EngineView, viewed_at}
+use @std.engine.hash.{EngineHash, EngineHashes, hash, hash_of_words}
+use @std.io.{list_dir, make_dirs}
+use @std.meta.{sealed}
+use @std.path.{joined_path}
+use @std.engine.wrote.{EngineWrote}
+
+/// Who has a store's own job.
+export enum EngineJobHeld {
+    /// This process, until it ends.
+    Here
+    /// Another, which runs it: the number the system knows it by.
+    Runs(process: int)
+    /// One that runs no job and only keeps it from being run, for as long as it likes.
+    Withheld
+    /// Nobody: no store stands there.
+    NoStore
+}
+
+/// The store in a directory on disk, and `aside`, what it holds in this process where the disk refused a write: answered
+/// here, kept nowhere, and counted in `unkept`. A name of a blob held aside is held aside too: the disk names only what
+/// it holds, so no other process reads a name with nothing behind it. `confirmed` holds each hash this process has seen
+/// kept here, answered from memory until a collection or another writer's segments could move it, or one is missed.
+@sealed
+export type EngineDiskStore = {
+    at: ptr,
+    dir: EnginePath,
+    open: Cell<bool>,
+    holds: Cell<int>,
+    aside: EngineMemoryStore = memory_store(),
+    unkept: Cell<int> = Cell.new(0),
+    confirmed: Cell<Map<EngineHash, bool>> = Cell.new({}),
+}
+
+/// The store in `dir`, made where none stands.
+export fn disk_store(dir: EnginePath) -> EngineDiskStore {
+    let _ = make_dirs(dir.of)
+    EngineDiskStore {
+        at: avra_engine_store_open(dir.of),
+        dir: dir,
+        open: Cell.new(true),
+        holds: Cell.new(0),
+    }
+}
+
+/// What a sweep did: how many segments and files went, how many octets it wrote again, and how many it counted dead and
+/// live.
+export type EngineSweepTold = { gone: int, copied: int, dead: int, live: int, live_records: int, dead_records: int }
+
+/// What a sweep would do: what it found, the octets it would write again and let go of, and how many files would go.
+export type EngineSweepPlan = { found: EngineSweepTold, copies: int, frees: int, files: int }
+
+/// Where a blob's octets lie, how many there are, and what a view into them holds: none in a segment, which stands while the
+/// process does.
+type EngineLies = { at: ptr, length: int, box: Bytes? }
+
+/// A blob this many octets or longer lies in a file of its own.
+const BIG_BLOB: int = 65536
+
+impl EngineStore for EngineDiskStore {
+    fn held() { self.holds.set(self.holds.get() + 1) }
+
+    fn unheld() {
+        self.holds.set(self.holds.get() - 1)
+        if self.holds.get() <= 0 { self.closed() }
+    }
+
+    fn identity() -> string? { self.dir.of }
+
+    fn blob(h: EngineHash) -> Bytes? {
+        let lies? = self.lies(h) else { return self.aside.blob(h) }
+        avra_bytes_adopted(lies.at, lies.length)
+    }
+
+    fn laid(h: EngineHash) -> Result<EngineView, EngineBroken>? {
+        let lies? = self.lies(h) else { return self.aside.laid(h) }
+        viewed_at(lies.at, lies.length, lies.box)
+    }
+
+    fn contains(h: EngineHash) -> bool {
+        if self.confirmed.get().has(h) { return true }
+        let kept = avra_engine_store_contains(self.live(), h.high, h.low) == 0 ||
+            self.aside.contains(h)
+        if kept { self.confirmed.put(h, true) }
+        kept
+    }
+
+    fn held_aside(h: EngineHash) -> bool { self.aside.contains(h) }
+
+    fn let_go(h: EngineHash) {
+        avra_engine_store_let_go(self.live(), h.high, h.low)
+        self.confirmed.set(self.confirmed.get().filter((c) -> c.key != h))
+        file_unread(EngineMappedAt { dir: self.dir.of, of: h })
+    }
+
+    fn kept(bytes: Bytes) -> EngineHash {
+        let h = hash(bytes)
+        if avra_engine_store_put(self.live(), h.high, h.low, bytes, bytes.length, BIG_BLOB) < 0 {
+            self.refused()
+            return self.aside.kept(bytes)
+        }
+        self.confirmed.put(h, true)
+        refreshed_used(self.dir.of)
+        h
+    }
+
+    fn named(key: EngineHash) -> EngineHash? { self.aside.named(key) ?? self.named_on_disk(key) }
+
+    fn name(key: EngineHash, value: EngineHash) {
+        if self.aside.blob(value) != null {
+            self.refused()
+            self.aside.name(key, value)
+            refreshed_used(self.dir.of)
+            return
+        }
+        if avra_engine_store_name(self.live(), key.high, key.low, value.high, value.low) < 0 {
+            self.refused()
+            self.aside.name(key, value)
+        } else if self.aside.named(key) != null {
+            self.aside.name(key, value)
+        }
+        refreshed_used(self.dir.of)
+    }
+
+    fn forked() { avra_engine_store_forked(self.live()) }
+
+    fn wrote() -> EngineWrote {
+        EngineWrote {
+            octets: avra_engine_store_wrote_octets(self.live()),
+            records: avra_engine_store_wrote_records(self.live()),
+        }
+    }
+
+    fn refreshed() {
+        if avra_engine_store_refreshed(self.live()) > 0 { self.confirmed.set({}) }
+    }
+
+    fn in_turn(body: fn()) {
+        let turn = avra_engine_store_turn_taken(self.live())
+        defer avra_engine_store_turn_ended(turn)
+        self.refreshed()
+        body()
+    }
+
+    fn placed(h: EngineHash) -> EnginePlaced {
+        if self.aside.blob(h) != null { return self.aside.placed(h) }
+        let refused = self.lease_refused(h)
+        if refused != null { return EnginePlaced.Unleased(refused!) }
+        let placing = avra_engine_store_placed(self.live(), h.high, h.low)
+        if placing == UNHELD {
+            self.confirmed.set({})
+            return EnginePlaced.Unheld
+        }
+        if placing < 0 { return EnginePlaced.Unwritten }
+        EnginePlaced.At(EnginePath("${self.dir.of}/blobs/${h.spelled()}"))
+    }
+
+    fn drained() -> bool { avra_engine_store_drained(self.live()) == 1 }
+
+    fn lasting() -> bool { true }
+
+    fn sweeping(spare: int, copy_most: int) {
+        self.confirmed.set({})
+        avra_engine_store_sweeping(self.live(), spare, copy_most)
+    }
+
+    fn room() -> int { avra_engine_store_room(self.live()) }
+
+    fn kept_through(keep: EngineHashes) {
+        avra_engine_store_leases_kept(self.live())
+        keep.each((h) -> { let _ = avra_engine_store_kept_anew(self.live(), h.high, h.low) })
+    }
+
+    fn absent() -> int { avra_engine_store_absent(self.live()) }
+
+    fn looked() -> bool { avra_engine_store_looked(self.live()) == 1 }
+
+    fn recorded(h: EngineHash) -> bool { avra_engine_store_recorded(self.live(), h.high, h.low) == 1 }
+
+    fn gone(h: EngineHash) -> bool { avra_engine_store_gone(self.live(), h.high, h.low) == 1 }
+
+    /// Where what is kept cannot be written again nothing more goes, and the job stops, saying so.
+    fn swept() -> EngineSwept {
+        self.confirmed.set({})
+        match avra_engine_store_swept(self.live()) {
+            0 -> EngineSwept.Done(self.sweep_told().gone),
+            1 -> EngineSwept.More,
+            2 -> EngineSwept.Stands,
+            3 -> EngineSwept.Moved,
+            4 -> EngineSwept.Unkept,
+            5 -> EngineSwept.Short(avra_engine_store_wants(self.live())),
+            _ -> {
+                avra_trap(
+                    "the store at `${self.dir.of}` could not write again what it keeps, so it let go of nothing more",
+                )
+                EngineSwept.Stands
+            },
+        }
+    }
+
+    fn leased(h: EngineHash) -> bool { self.lease_refused(h) == null }
+
+    fn begun_from(h: EngineHash) -> bool { avra_engine_store_begun_from(self.live(), h.high, h.low) == 0 }
+
+    fn leases() -> List<EngineHash> {
+        let held = avra_engine_store_leases(self.live())
+        [hash_of_words(
+            avra_engine_store_lease_high(self.live(), i),
+            avra_engine_store_lease_low(self.live(), i),
+        ) for i in 0..held]
+    }
+
+    fn released() { avra_engine_store_released(self.live()) }
+
+    fn octets() -> int { avra_engine_store_octets(self.live()) }
+
+    fn segments() -> int {
+        match list_dir(joined_path(self.dir.of, "segments")) {
+            .Ok(names) -> names.length,
+            .Err(_) -> 0,
+        }
+    }
+
+    /// Its mappings, its files and its lock on its own segment let go, for every copy of it; closed twice, it is closed
+    /// once.
+    fn closed() {
+        if !self.open.get() { return }
+        self.open.set(false)
+        self.confirmed.set({})
+        self.aside.closed()
+        self.aside.forgotten()
+        avra_engine_store_close(self.at)
+    }
+
+    fn unkept() -> int { self.unkept.get() }
+}
+
+impl EngineDiskStore {
+    /// What the last sweep did.
+    fn sweep_told() -> EngineSweepTold {
+        let told = [avra_engine_store_sweep_told(self.live(), what) for what in 0..6]
+        EngineSweepTold {
+            gone: told[0],
+            copied: told[1],
+            dead: told[2],
+            live: told[3],
+            live_records: told[4],
+            dead_records: told[5],
+        }
+    }
+
+    /// What the sweep begun here would do, kept as it was last told: nothing of it done.
+    fn sweep_planned() -> EngineSweepPlan {
+        let told = [avra_engine_store_sweep_planned(self.live(), what) for what in 0..3]
+        EngineSweepPlan {
+            found: self.sweep_told(),
+            copies: told[0],
+            frees: told[1],
+            files: told[2],
+        }
+    }
+
+    /// A sweep whole: everything but what `keep` names let go, and how many files went; none where a store that stood
+    /// before it still does, or something to be kept cannot be.
+    fn collected(keep: EngineHashes) -> int? {
+        self.sweeping(0, COPY_MOST)
+        self.kept_through(keep)
+        while true {
+            match self.swept() {
+                .Done(gone) -> { return gone },
+                .Stands or .Unkept or .Short(_) -> { return null },
+                .Moved -> self.kept_through(keep),
+                .More -> { continue },
+            }
+        }
+        null
+    }
+
+    /// Why the system refused to hold `h` for this store's reader; none where it holds it.
+    fn lease_refused(h: EngineHash) -> string? {
+        let fault = avra_engine_store_leased(self.live(), h.high, h.low)
+        if fault == 0 { null } else { avra_errno_text(fault) }
+    }
+
+    /// The index merged: every hash the store holds in a segment that stands, so the next open scans nothing. An index
+    /// the disk refused is a write unkept: the next open scans what it would have covered.
+    fn merged() {
+        if avra_engine_store_merged(self.live()) < 0 { self.refused() }
+    }
+
+    /// A write the disk refused, counted here and in the process's count.
+    fn refused() {
+        self.unkept.set(self.unkept.get() + 1)
+        refused_writes().set(refused_writes().get() + 1)
+    }
+
+    /// The hash `key` names on disk, or none.
+    fn named_on_disk(key: EngineHash) -> EngineHash? {
+        let at? = avra_engine_store_named(self.live(), key.high, key.low) else { return null }
+        let words = avra_bytes_adopted(at, 16)
+        hash_of_words(avra_engine_word_at(words, 0), avra_engine_word_at(words, 8))
+    }
+
+    /// Where the blob `h` lies, in a segment or in a file of its own, mapped; none where the store does not hold it.
+    fn lies(h: EngineHash) -> EngineLies? {
+        let at = avra_engine_store_got(self.live(), h.high, h.low)
+        let length = avra_engine_store_got_length()
+        if at != null { return EngineLies { at: at!, length: length, box: null } }
+        if avra_engine_store_got_apart() == 0 { return null }
+        let file? = file_mapped(
+            EngineMappedAt { dir: self.dir.of, of: h },
+            length,
+            () -> avra_engine_store_file(self.live(), h.high, h.low, length),
+        ) else { return null }
+        EngineLies { at: file.at, length: file.length, box: file.box }
+    }
+
+    /// How many times a lookup opened or read a file rather than its mapping.
+    fn io_reads() -> int { avra_engine_store_io_reads(self.live()) }
+
+    /// How many blobs' files this process has mapped, each read by something or not yet let go.
+    fn mapped() -> int { mapped_count() }
+
+    /// Octets that follow the last whole record of the segments no writer holds, stepped over when the store opened.
+    fn torn() -> int { avra_engine_store_torn(self.live()) }
+
+    /// Who has the own job of the store at `dir` — a compaction — which one process at a time runs: this one from here to
+    /// its end, where none had it. No store is opened to ask.
+    static fn job_taken(dir: EnginePath) -> EngineJobHeld {
+        let held = avra_engine_store_job_taken(dir.of)
+        if held > 0 { return EngineJobHeld.Runs(held) }
+        if held == 0 { EngineJobHeld.Here } else if held == -1 { EngineJobHeld.Withheld } else { EngineJobHeld.NoStore }
+    }
+
+    /// How many blobs the store records whose file is gone: none in a whole store. Nothing is written.
+    fn lost_files() -> int { avra_engine_store_files_lost(self.live(), 0) }
+
+    /// How many of those are of what `kept_through` was last told: none, unless something kept was let go of.
+    fn kept_files_lost() -> int { avra_engine_store_files_lost(self.live(), 1) }
+
+    /// How many of `all` lie here and are not what they are named by, every octet of each read: a name, which is named by no
+    /// hash of its own, is held to its record's header alone.
+    fn not_as_named(all: EngineHashes) -> int {
+        let broken = Cell.new(0)
+        all
+            .each(
+                (h) -> {
+                    if self.recorded(h) && self.named_on_disk(h) == null && !self.reads_back(h) { broken.set(broken.get() + 1) }
+                },
+            )
+        broken.get()
+    }
+
+    /// How many records this process found that are not what they are named by.
+    fn broken() -> int { avra_engine_store_broken(self.live()) }
+
+    /// How many files lie in the store that no record names: what a sweep that died left, for the next to let go of.
+    fn stray_files() -> int { avra_engine_store_files_stray(self.live()) }
+
+    /// How many hashes the store found or wrote past its tiers.
+    fn fresh() -> int { avra_engine_store_fresh_count(self.live()) }
+
+    /// How many slots the last merge of the index placed, and how many probes placing them took: a merge is one pass,
+    /// so the probes stay within a small multiple of the slots.
+    fn merge_slots() -> int { avra_engine_store_merge_slots(self.live()) }
+
+    fn merge_probes() -> int { avra_engine_store_merge_steps(self.live()) }
+
+    /// How many octets of segments the store read past its tiers: a sealed segment's slots, another's records.
+    fn scanned() -> int { avra_engine_store_scanned_octets(self.live()) }
+
+    /// The store's handle, while it is open: a closed store answers nothing — its memory is gone.
+    fn live() -> ptr {
+        if !self.open.get() { avra_trap(closed_store()) }
+        self.at
+    }
+}
+
+export fn closed_store() -> string { "a closed store is asked nothing: what it held was let go when it closed" }
+
+/// How many writes every disk store in this process could not make.
+export fn unkept_writes() -> int { refused_writes().get() }
+
+once fn refused_writes() -> Cell<int> { Cell.new(0) }
+
+/// What placing answers where the store holds no such blob.
+const UNHELD: int = -1
+
+extern fn avra_engine_store_open(dir: string) -> ptr
+extern fn avra_errno_text(err: int) -> string
+extern fn avra_engine_store_put(s: ptr, high: int, low: int, b: Bytes, n: int, big: int) -> int
+extern fn avra_engine_store_let_go(s: ptr, high: int, low: int)
+extern fn avra_engine_store_broken(s: ptr) -> int
+extern fn avra_engine_store_got(s: ptr, high: int, low: int) -> ptr?
+extern fn avra_engine_store_got_apart() -> int
+extern fn avra_engine_store_file(s: ptr, high: int, low: int, n: int) -> ptr?
+extern fn avra_engine_store_named(s: ptr, high: int, low: int) -> ptr?
+extern fn avra_engine_store_got_length() -> int
+extern fn avra_engine_store_contains(s: ptr, high: int, low: int) -> int
+extern fn avra_engine_store_placed(s: ptr, high: int, low: int) -> int
+extern fn avra_engine_store_kept_anew(s: ptr, high: int, low: int) -> int
+extern fn avra_engine_store_leases_kept(s: ptr)
+extern fn avra_engine_store_leases(s: ptr) -> int
+extern fn avra_engine_store_lease_high(s: ptr, at: int) -> int
+extern fn avra_engine_store_lease_low(s: ptr, at: int) -> int
+extern fn avra_engine_store_begun_from(s: ptr, high: int, low: int) -> int
+extern fn avra_engine_store_wants(s: ptr) -> int
+extern fn avra_engine_store_absent(s: ptr) -> int
+extern fn avra_engine_store_looked(s: ptr) -> int
+extern fn avra_engine_store_recorded(s: ptr, high: int, low: int) -> int
+extern fn avra_engine_store_gone(s: ptr, high: int, low: int) -> int
+extern fn avra_engine_store_room(s: ptr) -> int
+extern fn avra_engine_store_drained(s: ptr) -> int
+extern fn avra_engine_store_sweeping(s: ptr, spare: int, copy_most: int)
+extern fn avra_engine_store_swept(s: ptr) -> int
+extern fn avra_engine_store_sweep_told(s: ptr, what: int) -> int
+extern fn avra_engine_store_sweep_planned(s: ptr, what: int) -> int
+extern fn avra_engine_store_files_lost(s: ptr, kept: int) -> int
+extern fn avra_engine_store_files_stray(s: ptr) -> int
+extern fn avra_engine_store_turn_taken(s: ptr) -> int
+extern fn avra_engine_store_turn_ended(turn: int)
+extern fn avra_engine_store_leased(s: ptr, high: int, low: int) -> int
+extern fn avra_engine_store_released(s: ptr)
+extern fn avra_engine_store_octets(s: ptr) -> int
+extern fn avra_engine_store_merged(s: ptr) -> int
+extern fn avra_engine_store_job_taken(dir: string) -> int
+extern fn avra_engine_store_io_reads(s: ptr) -> int
+extern fn avra_engine_store_wrote_octets(s: ptr) -> int
+extern fn avra_engine_store_wrote_records(s: ptr) -> int
+extern fn avra_engine_store_torn(s: ptr) -> int
+extern fn avra_engine_store_fresh_count(s: ptr) -> int
+extern fn avra_engine_store_scanned_octets(s: ptr) -> int
+extern fn avra_engine_store_merge_slots(s: ptr) -> int
+extern fn avra_engine_store_merge_steps(s: ptr) -> int
+extern fn avra_engine_store_name(s: ptr, high: int, low: int, named_high: int, named_low: int) -> int
+extern fn avra_engine_word_at(b: Bytes, at: int) -> int
+extern fn avra_engine_store_forked(s: ptr)
+extern fn avra_engine_store_refreshed(s: ptr) -> int
+extern fn avra_engine_store_close(s: ptr)
+extern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes
+extern fn avra_trap(message: string)

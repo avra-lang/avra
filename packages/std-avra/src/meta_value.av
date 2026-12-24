@@ -1,0 +1,328 @@
+//! A DECLARATION'S `@std.meta` VALUE, as one structure with two projections: SPOKEN, the source a generator's tool takes
+//! as a literal of its own entry, and LAID, the binary's own data a collect's member reads — each record, list and boxed
+//! variant a box laid child-first under the type that reads it, so a member is one address, never allocated. This is
+//! compile-time reflection reified as constant data, as Zig's `@typeInfo` and C++26 reflection (P2996) make it.
+use @std.engine.encoding.{Encoded}
+use @std.ir.{ABSENT_TAG, Layout, Reg, Slot, Static, StaticBox}
+use @std.meta.{Kind, Seat, quoted}
+use @std.relation.engine.{list_cell}
+use @std.syntax.{NULLABLE, SyntaxHead, SyntaxType}
+use layouts.{avra_answer, avra_element_type, avra_keys, avra_layout, avra_payloads, avra_valued}
+use features.consts.folds.{AvraFold}
+use lowers.{AvraLowering}
+use layouts.{AvraLaying}
+use items.{AvraLaid, AvraSymbol, avra_shown}
+
+/// A `@std.meta` value: a record by its type's name, a list, a text, a number, a truth, an enum's variant, a type's words
+/// beside the `Kind` they spell, or nothing.
+@Encoded
+export enum AvraMetaValue {
+    Record(head: string, fields: List<AvraMetaField>)
+    List(items: List<AvraMetaValue>)
+    Text(t: string)
+    Int(v: int)
+    Float(bits: int)
+    Bool(v: bool)
+    Bytes(octets: Bytes)
+    Map(entries: List<AvraMetaEntry>)
+    Variant(head: string, name: string, payloads: List<AvraMetaValue>)
+    Spelled(kind: AvraMetaValue, words: string)
+    Absent
+}
+
+/// A record's field and its value; one not `said` is left to the field's own default where the value is spoken.
+@Encoded
+export type AvraMetaField = { name: string, value: AvraMetaValue, said: bool = true }
+
+/// A map entry: its key's text and its value.
+@Encoded
+export type AvraMetaEntry = { key: string, value: AvraMetaValue }
+
+/// Where a meta value cannot fill the type that reads it: the path to the part that cannot, outermost first — a field
+/// by its name, a map entry by its key — and the type that part cannot fill.
+@Encoded
+export type AvraMetaGap = { at: List<string>, want: string }
+
+export impl AvraMetaGap {
+    /// Where the gap stands and what it cannot fill: `["i64"].kind` holds no `Kind?`; a field with no type is named alone.
+    fn said() -> string {
+        let path = if self.at.is_empty() { "the value" } else { "`${self.at.join(".")}`" }
+        if self.want.is_empty() { "${path} has no type" } else { "${path} holds no `${self.want}`" }
+    }
+}
+
+/// The field `name` of `value`, spoken where `said`.
+export fn told(name: string, value: AvraMetaValue, said: bool = true) -> AvraMetaField { AvraMetaField { name: name, value: value, said: said } }
+
+/// The field `name` of `value`, spoken where it is present.
+export fn told_present(name: string, value: AvraMetaValue?) -> AvraMetaField { told(name, value ?? AvraMetaValue.Absent, value != null) }
+
+/// The field `name` of the text `t`, spoken where it is present.
+export fn told_text(name: string, t: string?) -> AvraMetaField {
+    let said? = t else { return told(name, AvraMetaValue.Absent, false) }
+    told(name, meta_text(said))
+}
+
+/// A text.
+export fn meta_text(t: string) -> AvraMetaValue { AvraMetaValue.Text(t) }
+
+/// A list of texts.
+export fn meta_texts(words: List<string>) -> AvraMetaValue { AvraMetaValue.List(words.map(meta_text)) }
+
+impl AvraMetaValue {
+    /// It as source: a record's said fields by name, a variant by its enum's name, a type's words as its `Kind` spells
+    /// them.
+    fn spoken() -> string {
+        match self {
+            .Record(head, fields) -> "${head} { ${[f.value.spoken_as(f.name) for f in fields if f.said].join(", ")} }",
+            .List(items) -> "[${items.map((v) -> v.spoken()).join(", ")}]",
+            .Text(t) -> quoted(t),
+            .Int(v) -> "${v}",
+            .Float(bits) -> avra_float_text_bits(bits),
+            .Bool(v) -> "${v}",
+            .Bytes(b) -> "[${(0..b.length).map((i) -> "${b.at(i)}").join(", ")}].bytes()",
+            .Map(entries) -> "{ ${entries.map((e) -> "${quoted(e.key)}: ${e.value.spoken()}").join(", ")} }",
+            .Variant(head, name, payloads) -> if payloads.is_empty() { "${head}.${name}" } else { "${head}.${name}(${payloads.map((v) -> v.spoken()).join(", ")})" },
+            .Spelled(kind, _words) -> "${kind.spoken()}.spelled()",
+            .Absent -> "null",
+        }
+    }
+
+    /// Whether it is spoken with no name of a type: a number, a truth, a text, octets, an absence, or a list or map of them.
+    fn plain() -> bool {
+        match self {
+            .Text(_) or .Int(_) or .Float(_) or .Bool(_) or .Bytes(_) or .Absent -> true,
+            .List(items) -> items.all(it.plain()),
+            .Map(entries) -> entries.all(it.value.plain()),
+            .Record(_, _) or .Variant(_, _, _) or .Spelled(_, _) -> false,
+        }
+    }
+
+    /// It spoken as the field `name`'s value.
+    fn spoken_as(name: string) -> string { "${name}: ${self.spoken()}" }
+}
+
+/// The `Kind` `k` as a meta value: its variant of `Kind`, each payload in turn.
+export fn kind_value(k: Kind) -> AvraMetaValue {
+    match k {
+        .Int -> kind_called("Int", []),
+        .Float -> kind_called("Float", []),
+        .Bool -> kind_called("Bool", []),
+        .Str -> kind_called("Str", []),
+        .Ptr -> kind_called("Ptr", []),
+        .Void -> kind_called("Void", []),
+        .Bytes -> kind_called("Bytes", []),
+        .List(elem) -> kind_called("List", [kind_value(elem)]),
+        .Cell(inner) -> kind_called("Cell", [kind_value(inner)]),
+        .Map(key, value) -> kind_called("Map", [kind_value(key), kind_value(value)]),
+        .Opt(inner) -> kind_called("Opt", [kind_value(inner)]),
+        .Result(ok, err) -> kind_called("Result", [kind_value(ok), kind_value(err)]),
+        .Named(name, args) -> kind_called("Named", [meta_text(name), AvraMetaValue.List(args.map(kind_value))]),
+        .Fn(seats, answer) -> kind_called("Fn", [AvraMetaValue.List(seats.map(seat_value)), kind_value(answer)]),
+        .Dyn(name) -> kind_called("Dyn", [meta_text(name)]),
+        .Var(name) -> kind_called("Var", [meta_text(name)]),
+        .Unspelled(text) -> kind_called("Unspelled", [meta_text(text)]),
+    }
+}
+
+/// The variant `name` of `Kind`, carrying `payloads`.
+fn kind_called(name: string, payloads: List<AvraMetaValue>) -> AvraMetaValue { AvraMetaValue.Variant("Kind", name, payloads) }
+
+/// The seat `s` of a fn type as a meta value.
+fn seat_value(s: Seat) -> AvraMetaValue {
+    AvraMetaValue.Record("Seat", [told("kind", kind_value(s.kind)), told("mutable", AvraMetaValue.Bool(s.mutable)), told("settled", AvraMetaValue.Bool(s.settled))])
+}
+
+/// The words `k` spells, beside it.
+export fn spelled_value(k: Kind) -> AvraMetaValue { AvraMetaValue.Spelled(kind_value(k), k.spelled()) }
+
+export impl AvraLowering {
+    /// The meta value `v` laid down whole as the static `name`, a value of `want` laid out `l`: its address, read by every
+    /// evaluation; the gap where it cannot fill `want`.
+    fn meta_laid(name: string, v: AvraMetaValue, want: SyntaxType, l: Layout) -> Result<Reg, AvraMetaGap> {
+        let data = self.laying.meta_static(name, v, want)?
+        .Ok(self.laid_static(data, l))
+    }
+}
+
+impl AvraLaying {
+    /// The static `name` the meta value `v` lays down as a value of `want`; the gap where it cannot fill `want`.
+    fn meta_static(name: string, v: AvraMetaValue, want: SyntaxType) -> Result<Static, AvraMetaGap> {
+        let boxes: Cell<List<StaticBox>> = list_cell()
+        let root = self.meta_cells(v, want, boxes)?
+        if root.length != 1 || !(root[0] is .Box) { fail gap_of(want) }
+        .Ok(Static { name: name, boxes: boxes.get() })
+    }
+
+    /// What the const `by` of the type `want` whose value is `v` folds to: the one word it is, the address of its box, or its
+    /// parts where it is no one word; the gap where it cannot fill `want`.
+    fn meta_fold(by: AvraSymbol, v: AvraMetaValue, want: SyntaxType) -> Result<AvraFold, AvraMetaGap> {
+        let name = "${by.spelled()}~settled"
+        let boxes: Cell<List<StaticBox>> = list_cell()
+        let cells = self.meta_cells(v, want, boxes)?
+        let held = () -> AvraFold
+            .Held(Static { name: name, boxes: boxes.get().concat([StaticBox.Slots(cells)]) })
+        let l? = avra_layout(want, self) else { fail gap_of(want) }
+        // a pair says in a word of its own whether its value is there, though the box it lies in marks that on the cell
+        if cells.length != 1 || l is .Maybe || l is .Tagged || l is .Fields { return .Ok(held()) }
+        .Ok(
+            match cells[0] {
+                .Int(n) -> AvraFold.Int(n),
+                .Bool(b) -> AvraFold.Bool(b),
+                .Float(bits) -> AvraFold.Float(bits),
+                .Text(t) -> AvraFold.Text(t),
+                .Box(_) -> AvraFold.Laid(Static { name: name, boxes: boxes.get() }, by),
+                .Null or .Absent or .Code(_) -> held(),
+            },
+        )
+    }
+
+    /// The cells the meta value `v` fills as a value of `want`, each box it needs laid in `boxes` first; where it cannot,
+    /// the gap — its path named by the parts around it.
+    fn meta_cells(v: AvraMetaValue, want: SyntaxType, boxes: Cell<List<StaticBox>>) -> Result<List<Slot>, AvraMetaGap> {
+        let seen = self.seen(want)
+        if seen != want { return self.meta_cells(v, seen, boxes) }
+        if want.head() == NULLABLE { return self.meta_held(v, want, boxes) }
+        match v {
+            .Record(head, fields) -> self.meta_record(head, fields, want, boxes),
+            .List(items) -> {
+                let elem? = avra_element_type(want, self) else { fail gap_of(want) }
+                self.meta_boxed([s for i in items for s in self.meta_cells(i, elem, boxes)?], want, boxes)
+            },
+            .Text(t) -> .Ok([Slot.Text(t)]),
+            .Int(n) -> .Ok([Slot.Int(n)]),
+            .Float(bits) -> .Ok([Slot.Float(bits)]),
+            .Bool(b) -> .Ok([Slot.Bool(b)]),
+            .Bytes(b) -> {
+                boxes.push(StaticBox.Octets(b))
+                .Ok([Slot.Box(boxes.get().length - 1)])
+            },
+            .Map(entries) -> self.meta_map(entries, want, boxes),
+            .Variant(_head, name, payloads) -> self.meta_variant(name, payloads, want, boxes),
+            .Spelled(_kind, words) -> .Ok([Slot.Text(words)]),
+            .Absent -> .Err(gap_of(want)),
+        }
+    }
+
+    /// The record `head` written `fields`, as a value of `want`: each field `want` declares, in its order.
+    fn meta_record(head: string, fields: List<AvraMetaField>, want: SyntaxType, boxes: Cell<List<StaticBox>>) -> Result<
+        List<Slot>,
+        AvraMetaGap,
+    > {
+        let h? = want.head() else { fail gap_of(want) }
+        if h.name() != head { fail gap_of(want) }
+        let declared? = self.fields_of(h) else { fail gap_of(want) }
+        let cells = [s for i, f in declared for s in self
+            .meta_field(
+                f.name,
+                (avra_answer(f.member) ?? f.member).filled(want.args()),
+                fields.find(it.name == f.name)?.value,
+                boxes,
+            )?]
+        self.meta_boxed(cells, want, boxes)
+    }
+
+    /// The field `name`, of type `t`, holding `v` — absent where the value writes none; the gap names
+    /// the field where its value cannot fill it.
+    fn meta_field(name: string, t: SyntaxType?, v: AvraMetaValue?, boxes: Cell<List<StaticBox>>) -> Result<
+        List<Slot>,
+        AvraMetaGap,
+    > {
+        let held? = t else { fail AvraMetaGap { at: [name], want: "" } }
+        gap_beneath(self.meta_cells(v ?? AvraMetaValue.Absent, held, boxes), name)
+    }
+
+    /// The map `entries` as a value of the text-keyed map `want`: its keys in written order beside each value's one slot.
+    fn meta_map(entries: List<AvraMetaEntry>, want: SyntaxType, boxes: Cell<List<StaticBox>>) -> Result<List<Slot>, AvraMetaGap> {
+        if want.head()?.name() != "Map" || want.args().length != 2 { fail gap_of(want) }
+        let key = want.args()[0]
+        if !(avra_keys(key, self)?.laid_out() ?? false) { fail gap_of(want) }
+        let value = want.args()[1]
+        mut cells: List<Slot> = []
+        for e in entries {
+            let held = gap_beneath(self.meta_cells(e.value, value, boxes), "[\"${e.key}\"]")?
+            if held.length == 1 {
+                cells.push(held[0])
+            } else {
+                boxes.push(StaticBox.Slots(held))
+                cells.push(Slot.Box(boxes.get().length - 1))
+            }
+        }
+        boxes.push(StaticBox.Table(entries.map((e) -> e.key), cells))
+        .Ok([Slot.Box(boxes.get().length - 1)])
+    }
+
+    /// The variant `name` carrying `payloads` as a value of the enum `want`: its tag alone, its tag beside its word, or its
+    /// box of the tag and each payload.
+    fn meta_variant(name: string, payloads: List<AvraMetaValue>, want: SyntaxType, boxes: Cell<List<StaticBox>>) -> Result<
+        List<Slot>,
+        AvraMetaGap,
+    > {
+        let head? = want.head() else { fail gap_of(want) }
+        let tag = self.variant_names(head)?.index_of(name) ?? -1
+        if tag < 0 { fail gap_of(want) }
+        let seats = self.payload_seats(want, tag)
+        if seats.length != payloads.length { fail gap_of(want) }
+        let l? = avra_layout(want, self) else { fail gap_of(want) }
+        let carried = [s for i, v in payloads for s in self.meta_cells(v, seats[i], boxes)?]
+        let spare = if l.spare_tag() && carried.is_empty() { [Slot.Int(0)] } else { [] }
+        self.meta_boxed([Slot.Int(tag)].concat(carried).concat(spare), want, boxes)
+    }
+
+    /// The value `v` as a value of the nullable `want`: its absence as the nullable lays it, else the value — boxed where
+    /// the nullable rides a pointer its value does not.
+    fn meta_held(v: AvraMetaValue, want: SyntaxType, boxes: Cell<List<StaticBox>>) -> Result<List<Slot>, AvraMetaGap> {
+        let l? = avra_layout(want, self) else { fail gap_of(want) }
+        if v is .Absent {
+            return match l {
+                .Boxed(_) or .Bare -> .Ok([Slot.Null]),
+                .Word -> .Ok([Slot.Int(ABSENT_TAG)]),
+                .Tagged(_) -> .Ok([Slot.Int(ABSENT_TAG), Slot.Int(0)]),
+                .Maybe(_) -> if l.one_cell() { .Ok([Slot.Absent]) } else { .Err(gap_of(want)) },
+                .Void or .Truth or .Real or .Fields(_) -> .Err(gap_of(want)),
+            }
+        }
+        let inner = want.args()[0]
+        let cells = self.meta_cells(v, inner, boxes)?
+        let carried? = avra_layout(inner, self) else { fail gap_of(want) }
+        if carried.pointer() { .Ok(cells) } else { self.meta_boxed(cells, want, boxes) }
+    }
+
+    /// The cells `cells` of a value of `want`: in a box of their own laid in `boxes` where it rides a pointer, else as they
+    /// stand.
+    fn meta_boxed(cells: List<Slot>, want: SyntaxType, boxes: Cell<List<StaticBox>>) -> Result<List<Slot>, AvraMetaGap> {
+        let l? = avra_layout(want, self) else { fail gap_of(want) }
+        if !l.pointer() { return .Ok(cells) }
+        boxes.push(StaticBox.Slots(cells))
+        .Ok([Slot.Box(boxes.get().length - 1)])
+    }
+
+    /// The names of the variants of the enum its head names.
+    fn variant_names(head: SyntaxHead) -> List<string>? {
+        let laid? = self.laid(head) else { return null }
+        match laid { .Enum(_, _, names) -> names, .Record(_, _, _, _) -> null }
+    }
+
+    /// The payload types of variant `tag` of the enum `written`.
+    fn payload_seats(written: SyntaxType, tag: int) -> List<SyntaxType> {
+        let head? = written.head() else { return [] }
+        let laid? = self.laid(head) else { return [] }
+        let variants = match laid {
+            .Enum(_p, vs, _n) -> vs,
+            .Record(_p, _f, _n, _d) -> [],
+        }
+        let v? = variants.get(tag) else { return [] }
+        avra_payloads(v).map((p) -> avra_valued(p).filled(written.args()))
+    }
+}
+
+extern fn avra_float_text_bits(bits: int) -> string
+
+/// The gap where a value cannot fill `want`, its path named by the parts around it.
+export fn gap_of(want: SyntaxType) -> AvraMetaGap { AvraMetaGap { at: [], want: avra_shown(want) } }
+
+/// `cells`, a gap among them placed beneath the part `part`.
+export fn gap_beneath<T>(cells: Result<T, AvraMetaGap>, part: string) -> Result<T, AvraMetaGap> {
+    match cells { .Ok(c) -> .Ok(c), .Err(g) -> .Err(g with { at: [part].concat(g.at) }) }
+}
+

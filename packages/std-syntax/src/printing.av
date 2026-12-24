@@ -1,0 +1,1013 @@
+//! THE PRINTER, DERIVED: a tree printed as its language's canonical text — the parser's inverse, its layout read off the
+//! same rules. A GROUP is a bracketed list, a run of one operator or a chain of reads; it lies on one line, or each of its
+//! items begins one (Oppen's consistent breaking, 1980; the `group` of Wadler, "A prettier printer", 1998). A group is
+//! decided INSIDE OUT: its items are laid first, where they stand if it breaks, and it breaks where one of them did or
+//! where it passes the edge. A group left whole holds none that broke, so nothing is laid twice, and its width is one
+//! subtraction over sums: linear in the tokens, with neither the lookahead of the one printer nor the buffer of the other.
+//! What stands between two tokens — a comment, a blank line — stays between them: nothing a writer wrote is lost.
+use green.{SyntaxKind, SyntaxTree}
+use lexicon.{SyntaxTokenId}
+use parser.{SyntaxParser}
+use shape.{SyntaxSpacing, SyntaxTier}
+use steps.{SyntaxRuleId, SyntaxStep}
+use syntax.{rule, syntax}
+use @std.text.{codepoint_count, repeat}
+
+/// The column no line passes where a group can break.
+const LINE_WIDTH: int = 100
+
+/// How much deeper a broken group's items stand.
+const INDENT_WIDTH: int = 4
+
+/// A list a bracket holds: the kinds its items begin with, its separator (-1 where only a line parts them), whether a
+/// line may part them, and whether a separator may follow the last.
+type SyntaxListed = { begins: List<SyntaxKind>, separator: SyntaxTokenId, lines: bool, trailing: bool }
+
+/// A bracket a rule writes: its two literals, the literals a header before its items ends at, and its lists.
+type SyntaxEnclosure = {
+    open: SyntaxTokenId,
+    close: SyntaxTokenId,
+    headers: List<SyntaxTokenId>,
+    lists: List<SyntaxListed>,
+}
+
+/// How a rule's nodes lie: what its declaration says (`rule`), read by the kinds of its tokens, and what its shape does —
+/// its brackets, whether it folds operators, whether it stands only right after something, and whether it is a row: items
+/// apart by one mark and nothing else, its columns aligned with its neighbours'.
+type SyntaxLaying = {
+    enclosures: List<SyntaxEnclosure>,
+    folds: bool,
+    follows: bool,
+    row: bool,
+    tight: bool,
+    written: bool,
+    alone: bool,
+    inline: List<SyntaxTokenId>,
+    kind: SyntaxKind,
+    opaque: bool,
+    leads: List<SyntaxTokenId>,
+}
+
+/// A language's printer: each rule's laying, and what each token kind is.
+export type SyntaxPrinter = {
+    rules: List<SyntaxLaying>,
+    breaks: List<bool>,
+    punctuation: List<bool>,
+    before: List<bool>,
+    around: List<bool>,
+    padded: List<bool>,
+    /// The operators a run too long for its line breaks after.
+    wraps: List<bool>,
+    /// The kinds a text goes on in — a hole's opener, a foreign body — with nothing between: after them, and before.
+    raw_after: List<bool>,
+    raw_before: List<bool>,
+    /// The kinds whose text is the source's own — a name, a number, a text; those that open a bracket holding no space,
+    /// and those that open one inside a name (`${`).
+    plain: List<bool>,
+    opens: List<bool>,
+    holes: List<bool>,
+    /// The kinds that part a list's items.
+    separators: List<bool>,
+    /// Each kind's literal text; empty for a kind that is not a literal.
+    glyphs: List<string>,
+}
+
+impl syntax {
+    /// This language's printer over `p`, its parser: how its rules lie, and how its marks stand.
+    fn printer(p: SyntaxParser) -> SyntaxPrinter {
+        let lex = p.lexicon
+        let kinds = (0..lex.names.length)
+        let raw = lex.raws.map(it.kind)
+        let starting = p.rules.flat_map((r) -> p.elsewhere(r, false))
+        let rules = [p.laying(self.rules[p.origins[i]], i, starting, self.spacing) for i in 0..p.rules.length]
+        let parting = rules.flat_map(it.enclosures).flat_map(it.lists).map(it.separator)
+        let glyphs = [lex.glyph(k) for k in kinds]
+        let opening = glyphs.map((g) -> closer_of(g) != null)
+        let padded = glyphs.map((g) -> self.spacing.padded.contains(g))
+        SyntaxPrinter {
+            rules: rules,
+            breaks: lex.breaks,
+            punctuation: glyphs.map((g) -> !g.is_empty() && !wordy(g)),
+            before: glyphs.map((g) -> self.spacing.before.contains(g)),
+            around: glyphs.map((g) -> self.spacing.around.contains(g)),
+            padded: padded,
+            wraps: glyphs.map((g) -> self.tiers().flat_map(it.wraps).contains(g)),
+            raw_after: [raw.contains(k) || k < lex.roles.length && lex.roles[k].before_hole() for k in kinds],
+            raw_before: [raw.contains(k) || k < lex.roles.length && lex.roles[k].after_hole() for k in kinds],
+            plain: [!lex.literal(k) && !lex.breaks[k] for k in kinds],
+            opens: [opening[k] && glyphs[k].length == 1 && !padded[k] for k in kinds],
+            holes: [opening[k] && glyphs[k].length > 1 for k in kinds],
+            separators: [parting.contains(k) for k in kinds],
+            glyphs: glyphs,
+        }
+    }
+
+    /// Every tier of operators its rules fold.
+    fn tiers() -> List<SyntaxTier> { self.rules.flat_map(it.shape.tiers()) }
+}
+
+impl SyntaxParser {
+    /// How the nodes of the rule `i` lie, `said` its declaration, `starting` the rules that stand where nothing is before
+    /// them, `spacing` how the language's marks stand.
+    fn laying(said: rule, i: SyntaxRuleId, starting: List<SyntaxRuleId>, spacing: SyntaxSpacing) -> SyntaxLaying {
+        let shape = self.rules[i]
+        SyntaxLaying {
+            enclosures: self.enclosures(shape),
+            folds: match shape.bare() { .Fold(_, _, _, _, _) -> true, _ -> false },
+            follows: !starting.contains(i) && self.origins[i] == i,
+            row: self.row(shape, spacing),
+            tight: said.tight,
+            written: said.written,
+            alone: said.alone,
+            inline: self.literals(said.inline),
+            kind: self.lexicon.names.length + self.origins[i],
+            opaque: said.opaque,
+            leads: self.literals(said.leads),
+        }
+    }
+
+    /// The kinds of the literals `glyphs`, each one the language writes.
+    fn literals(glyphs: List<string>) -> List<SyntaxTokenId> { glyphs.map((g) -> self.lexicon.literal_named(g)!) }
+
+    /// The brackets the rule `shape` writes: each literal that opens one, and the nearest one after it in its sequence that
+    /// closes it.
+    fn enclosures(shape: SyntaxStep) -> List<SyntaxEnclosure> {
+        shape.within().flat_map((s) -> self.brackets(sequence(s)))
+    }
+
+    /// The brackets the sequence `items` writes.
+    fn brackets(items: List<SyntaxStep>) -> List<SyntaxEnclosure> {
+        [self.enclosure(items[i].token_id()!, items[j!].token_id()!, items.slice(i + 1, j!)) for i in 0..items.length for shut in [self.closer(items[i])] if shut != null for j in [(i + 1..items.length).find((j: int) -> items[j].token_id() == shut)] if j != null]
+    }
+
+    /// The literal that closes the bracket `step` opens; none where it opens none.
+    fn closer(step: SyntaxStep) -> SyntaxTokenId? {
+        let k? = step.token_id() else { return null }
+        if !self.lexicon.literal(k) { return null }
+        let close? = closer_of(self.lexicon.glyph(k)) else { return null }
+        self.lexicon.literal_named(close)
+    }
+
+    /// The bracket of `open` and `close` around `inner`.
+    fn enclosure(open: SyntaxTokenId, close: SyntaxTokenId, inner: List<SyntaxStep>) -> SyntaxEnclosure {
+        let steps = inner.flat_map(it.within())
+        let ending = steps.flat_map(ended_perhaps)
+        SyntaxEnclosure {
+            open: open,
+            close: close,
+            headers: [inner].concat(steps.map(sequence)).flat_map(self.headers),
+            lists: steps.flat_map((s) -> self.listed(s, ending)),
+        }
+    }
+
+    /// The literals of the sequence `items` a list stands right after, one ending an optional header (`(name % "," "->")?`)
+    /// among them.
+    fn headers(items: List<SyntaxStep>) -> List<SyntaxTokenId> {
+        [k! for i in 1..items.length if listing(optional_of(items[i])) for held in [branches_of(optional_of(items[i - 1])).flat_map(sequence)] for k in [held.last()!.token_id()] if k != null && self.lexicon.literal(k!)]
+    }
+
+    /// The list `step` is: items apart by a separator, or any number of a separator and an item; `ending` what may stand
+    /// after the last of one.
+    fn listed(step: SyntaxStep, ending: List<SyntaxTokenId>) -> List<SyntaxListed> {
+        let breaks = self.lexicon.breaks
+        match step.bare() {
+            .Sep(item, _, between, ended) -> [
+                SyntaxListed {
+                    begins: self.begins(item),
+                    separator: between.members().find(!breaks[it]) ?? -1,
+                    lines: between.members().any(breaks[it]),
+                    trailing: ended,
+                },
+            ],
+            .Many(item, _) -> {
+                let held? = branches_of(item).map(sequence).find(it.length > 1) else { return [] }
+                let k? = held[0].token_id() else { return [] }
+                [
+                    SyntaxListed {
+                        begins: self.begins(held[1]),
+                        separator: if breaks[k] { -1 } else { k },
+                        lines: breaks[k],
+                        trailing: ending.contains(k),
+                    },
+                ]
+            },
+            _ -> [],
+        }
+    }
+
+    /// The kinds of entry `step` can begin with, a rule's node one of them.
+    fn begins(step: SyntaxStep) -> List<SyntaxKind> {
+        match step {
+            .Token(id) -> [id],
+            .Rule(id, _) -> [self.lexicon.names.length + self.origins[id]],
+            .Seq(items, _) -> {
+                let upto = items.find_index((s) -> !s.may_be_empty()) ?? items.length - 1
+                items.take(upto + 1).flat_map(self.begins)
+            },
+            .Choice(branches, _, _, _, _) -> branches.flat_map(self.begins),
+            .Many(item, _) or .Maybe(item, _) or .Label(_, item) or .Sep(item, _, _, _) or .Fold(item, _, _, _, _) -> self.begins(item),
+        }
+    }
+
+    /// Each rule `step` calls where it does not stand right after something other than a literal, `after` whether `step` does.
+    fn elsewhere(step: SyntaxStep, after: bool) -> List<SyntaxRuleId> {
+        match step {
+            .Token(_) -> [],
+            .Rule(id, _) -> if after { [] } else { [id] },
+            .Seq(items, _) -> [r for i, s in items for r in self.elsewhere(s, if i == 0 { after } else { self.stands(items[i - 1]) })],
+            .Choice(branches, _, _, _, _) -> branches.flat_map((b) -> self.elsewhere(b, after)),
+            .Many(item, _) or .Maybe(item, _) or .Label(_, item) -> self.elsewhere(item, after),
+            .Sep(item, _, _, _) or .Fold(item, _, _, _, _) -> self.elsewhere(item, false),
+        }
+    }
+
+    /// Whether `step` is something, not one literal.
+    fn stands(step: SyntaxStep) -> bool {
+        let k? = step.token_id() else { return true }
+        !self.lexicon.literal(k)
+    }
+
+    /// Whether `shape` is items apart by one mark and nothing else, one that stands apart from both.
+    fn row(shape: SyntaxStep, spacing: SyntaxSpacing) -> bool {
+        match shape.bare() {
+            .Sep(_, _, between, ended) -> !ended &&
+                between
+                    .members()
+                    .all(
+                        (k) -> !self.lexicon.breaks[k] &&
+                            !spacing.before.contains(self.lexicon.glyph(k)),
+                    ),
+            _ -> false,
+        }
+    }
+}
+
+/// Each way `step` may go: its branches where it is a choice, else itself alone.
+fn branches_of(step: SyntaxStep) -> List<SyntaxStep> { match step.bare() { .Choice(branches, _, _, _, _) -> branches, rest -> [step] } }
+
+/// `step`'s items where it is a sequence, else itself alone.
+fn sequence(step: SyntaxStep) -> List<SyntaxStep> { match step.bare() { .Seq(items, _) -> items, rest -> [step] } }
+
+/// What `step` holds where it is optional, else itself.
+fn optional_of(step: SyntaxStep) -> SyntaxStep { match step.bare() { .Maybe(item, _) -> item, rest -> step } }
+
+/// The token `step` is where it may be left out.
+fn ended_perhaps(step: SyntaxStep) -> List<SyntaxTokenId> {
+    match step.bare() { .Maybe(item, _) -> [k! for k in [item.token_id()] if k != null], _ -> [] }
+}
+
+/// Whether `step` is items apart by a separator.
+fn listing(step: SyntaxStep) -> bool { match step.bare() { .Sep(_, _, _, _) -> true, _ -> false } }
+
+/// Whether the literal `glyph` holds a letter or an underscore: a word, not punctuation.
+export fn wordy(glyph: string) -> bool {
+    let b = glyph.bytes()
+    (0..b.length)
+        .any(
+            (i) -> b.at(i) >= 97 && b.at(i) <= 122 ||
+                b.at(i) >= 65 && b.at(i) <= 90 ||
+                b.at(i) == 95,
+        )
+}
+
+/// The literal that closes the bracket the literal `glyph` ends by opening; none where it opens none.
+export fn closer_of(glyph: string) -> string? {
+    if glyph.is_empty() { return null }
+    match glyph.bytes().at(glyph.length - 1) {
+        40 -> ")",
+        91 -> "]",
+        123 -> "}",
+        60 -> if glyph.length == 1 { ">" } else { null },
+        _ -> null,
+    }
+}
+
+/// A comment: its words, whether it stands on a line of its own, and whether a blank line stands before it.
+type SyntaxRemark = { text: string, own: bool, blank: bool }
+
+/// A bracketed list as a source wrote it: its brackets, by the child each is of its node and by its token; the child each
+/// item begins at, its token, and the last token of the last; whether it keeps the lines it was written on; and the
+/// separator that ends it where each item has a line.
+type SyntaxGroup = {
+    opens: int,
+    shuts: int,
+    open: int,
+    close: int,
+    starts: List<int>,
+    heads: List<int>,
+    last: int,
+    written: bool,
+    trailing: string,
+}
+
+/// A tree being printed. By entry: `heads` and `tails`, the places among the significant tokens its text begins and ends
+/// at, and `tight`, whether it stands against what is before it. By a token's place: `at` its entry, `text` its words and
+/// `wide` their length, `space` how many spaces stand before it on its line, `after` what is said right after it, `line`
+/// the column it begins a line at (-1 where it begins none), `forced` whether one must begin there, and `wrote` whether
+/// one did in the source.
+type SyntaxPrinting = {
+    printer: SyntaxPrinter,
+    tree: SyntaxTree,
+    at: List<int>,
+    heads: List<int>,
+    tails: List<int>,
+    tight: List<bool>,
+    text: List<string>,
+    wide: List<int>,
+    space: List<int>,
+    after: List<string>,
+    dropped: List<bool>,
+    line: List<int>,
+    forced: List<bool>,
+    wrote: List<bool>,
+    /// Whether a source wrote something, if only a space, before each; whether each ends a bracket inside a name; and
+    /// whether each closes a bracket, whose comments stand as its items do.
+    gap: List<bool>,
+    ends: List<bool>,
+    shuts: List<bool>,
+    blank: List<bool>,
+    remarks: List<List<SyntaxRemark>>,
+    /// Each list a bracket holds, by the token that opens it.
+    groups: Map<int, SyntaxGroup>,
+    /// The widths of the tokens before each place, and how many of them a source began a line at, summed.
+    widths: List<int>,
+    lines: List<int>,
+    /// How many lines have begun, and how many texts hold what is being laid, where no width breaks a line.
+    begun: int = 0,
+    held: int = 0,
+}
+
+impl SyntaxPrinter {
+    /// `tree` as canonical text; the last remarks among it, and no line's end after.
+    fn printed(tree: SyntaxTree) -> string {
+        mut p = self.started(tree)
+        p.remarked()
+        p.spaced()
+        p.verbatim()
+        p.aligned()
+        p.summed()
+        p.lay(tree.root(), 0, 0)
+        p.joined()
+    }
+
+    /// `tree` with nothing laid yet: its significant tokens, and where each entry begins and ends among them.
+    fn started(tree: SyntaxTree) -> SyntaxPrinting {
+        let n = tree.count()
+        let at = [e for e in 0..n if tree.significant_at(e)]
+        mut heads = [-1 for _e in 0..n]
+        mut tails = [-1 for _e in 0..n]
+        for t, e in at {
+            heads[e] = t
+            tails[e] = t
+        }
+        for e in 0..n {
+            if tree.kind(e) >= tree.rules_from {
+                mut k = e - 1
+                while k > e - tree.size(e) {
+                    if heads[k] >= 0 {
+                        heads[e] = heads[k]
+                        if tails[e] < 0 { tails[e] = tails[k] }
+                    }
+                    k = k - tree.size(k)
+                }
+            }
+        }
+        let m = at.length
+        SyntaxPrinting {
+            printer: self,
+            tree: tree,
+            at: at,
+            heads: heads,
+            tails: tails,
+            tight: [false for _e in 0..n],
+            text: at.map((e) -> tree.token_text(tree.place(e))),
+            wide: [0 for _t in 0..m],
+            space: [0 for _t in 0..m],
+            after: ["" for _t in 0..m],
+            dropped: [false for _t in 0..m],
+            line: [-1 for _t in 0..m],
+            forced: [false for _t in 0..m],
+            wrote: [false for _t in 0..m],
+            gap: [false for _t in 0..m],
+            ends: [false for _t in 0..m],
+            shuts: [false for _t in 0..m],
+            blank: [false for _t in 0..m + 1],
+            remarks: [[] for _t in 0..m + 1],
+            groups: {},
+            widths: [],
+            lines: [],
+        }
+    }
+}
+
+impl SyntaxPrinting {
+    /// The children of `e` that hold a significant token.
+    fn kids(e: int) -> List<int> { self.tree.children(e).filter(self.heads[it] >= 0) }
+
+    fn laying(e: int) -> SyntaxLaying { self.printer.rules[self.tree.rule_of(e)!] }
+
+    /// The kind of the token entry `e`; -1 for a node.
+    fn token(e: int) -> int { if self.tree.kind(e) < self.tree.rules_from { self.tree.kind(e) } else { -1 } }
+
+    fn breaking(e: int) -> bool { self.token(e) >= 0 && self.printer.breaks[self.token(e)] }
+
+    /// What stands between each two tokens: its comments, whether a blank line stands before the next, and whether a
+    /// line began there.
+    mut fn remarked() {
+        let lexed = self.tree.lexed
+        mut t = 0
+        mut held: List<SyntaxRemark> = []
+        mut ends = 1
+        for place, k in lexed.kinds {
+            let text = self.tree.token_text(place)
+            if self.printer.breaks[k] || text.trim().is_empty() {
+                ends = ends + lines_ended(text)
+            } else if self.tree.trivia[k] {
+                held.push(SyntaxRemark { text: text, own: ends > 0, blank: ends > 1 })
+                ends = 0
+            }
+            if !self.tree.trivia[k] {
+                let before = if place > 0 { lexed.kinds[place - 1] } else { k }
+                self.gap[t] = self.tree.trivia[before] || self.printer.breaks[before]
+                if self.printer.breaks[k] {
+                    self.dropped[t] = true
+                    self.text[t] = ""
+                } else {
+                    self.wrote[t] = ends > 0 || !held.is_empty()
+                    self.remarks[t] = held
+                    self.blank[t] = ends > 1
+                    self.forced[t] = !held.is_empty() || ends > 1
+                    held = []
+                    ends = 0
+                }
+                t = t + 1
+            }
+        }
+        self.remarks[t] = held
+    }
+
+    /// Each bracket's list, and how many spaces stand before each token, read at the one node it and the token before it
+    /// are both held by.
+    mut fn spaced() {
+        for e in 0..self.tree.count() {
+            if self.tree.rule_of(e) != null && self.heads[e] >= 0 {
+                let kids = self.kids(e)
+                let laying = self.laying(e)
+                self.tight[e] = laying.follows || self.tight[kids[0]]
+                self.bracketed(kids, laying)
+                let said = kids.filter(!self.dropped[self.heads[it]])
+                for i in 1..said.length { self.space[self.heads[said[i]]] = self.space_between(said, i, laying) }
+            }
+        }
+    }
+
+    /// How many spaces stand between the children `i - 1` and `i` of a node.
+    fn space_between(kids: List<int>, i: int, laying: SyntaxLaying) -> int {
+        let t = self.heads[kids[i]]
+        if self.breaking(kids[i]) { return 0 }
+        let apart = if !laying.folds && self.names_on(self.tails[kids[i - 1]], t) { self.gap[t] } else { !self.tight_between(kids, i, laying) }
+        if apart { 1 } else { 0 }
+    }
+
+    /// Whether what stands between the token `s` and the token `t` after it is the source's to say: a name, and what may be
+    /// the rest of it or only follow it — a bracket, a text, a hole (`${t}Key`, `b"x"`, `tally (x)`).
+    fn names_on(s: int, t: int) -> bool {
+        let p = self.printer
+        let l = self.token(self.at[s])
+        let r = self.token(self.at[t])
+        if p.raw_after[l] || p.raw_before[r] { return false }
+        (p.plain[l] || self.ends[s]) && (p.plain[r] || p.opens[r])
+    }
+
+    /// Whether nothing stands between the children `i - 1` and `i` of a node.
+    fn tight_between(kids: List<int>, i: int, laying: SyntaxLaying) -> bool {
+        let p = self.printer
+        let left = self.at[self.tails[kids[i - 1]]]
+        let right = self.at[self.heads[kids[i]]]
+        let l = self.token(left)
+        let r = self.token(right)
+        if p.raw_after[l] || p.raw_before[r] { return true }
+        let opened = kids[i - 1] == left && laying.enclosures.any(it.open == l)
+        let closed = kids[i] == right && laying.enclosures.any(it.close == r)
+        if opened && closed { return true }
+        if opened { return laying.tight || !p.padded[l] || self.glued(kids[i - 1]) }
+        if closed { return laying.tight || !self.braced(kids, i) }
+        if laying.folds {
+            let after = kids[i - 1] == left
+            let before = kids[i] == right
+            return after && p.around[l] || before && p.around[r] || after && before
+        }
+        if self.tight[kids[i]] && p.punctuation[r] && !p.padded[r] { return true }
+        if kids[i] == right && p.punctuation[r] {
+            if laying.enclosures.any(it.open == r) && !p.padded[r] && l != r { return !self.separates(left, laying) }
+            if p.before[r] { return true }
+        }
+        if laying.enclosures.any(it.close == l) { return false }
+        if self.heads[kids[i - 1]] == self.tails[kids[i - 1]] && p.punctuation[l] && !p.padded[l] {
+            return p.around[l] || i == 1 || self.separates(kids[i - 2], laying)
+        }
+        false
+    }
+
+    /// Whether the token `kids[i]` closes a padded bracket.
+    fn braced(kids: List<int>, i: int) -> bool {
+        kids
+            .take(i)
+            .any((k) -> self.token(k) >= 0 && self.printer.padded[self.token(k)] && !self.glued(k))
+    }
+
+    /// Whether the token `e` stands right after a mark that joins it to what is before it: a bracket there holds no space.
+    fn glued(e: int) -> bool {
+        let t = self.heads[e]
+        t > 0 && self.printer.around[self.token(self.at[t - 1])]
+    }
+
+    /// Whether the child `e` opens a bracket or parts a list's items: what stands after it heads an item.
+    fn separates(e: int, laying: SyntaxLaying) -> bool {
+        let k = self.token(e)
+        k >= 0 && laying.enclosures.any((b) -> b.open == k || b.lists.any(it.separator == k))
+    }
+
+    /// Each bracket `kids` write, and the list it holds.
+    mut fn bracketed(kids: List<int>, laying: SyntaxLaying) {
+        for i in 0..kids.length {
+            let k = self.token(kids[i])
+            let found = laying.enclosures.filter(it.open == k)
+            let close? = (i + 1..kids.length)
+                .find((j) -> found.any(it.close == self.token(kids[j]))) else { continue }
+            self.shuts[self.heads[kids[close]]] = true
+            self.ends[self.heads[kids[close]]] = self.printer.holes[k]
+            for b in found {
+                let header = (i + 1..close)
+                    .filter((j) -> b.headers.contains(self.token(kids[j])))
+                    .first() ?? i
+                if header + 1 == close { continue }
+                let l? = b.lists.find(it.begins.contains(self.tree.kind(kids[header + 1]))) else { continue }
+                self.listed(kids, i, header + 1, close, l, laying)
+                break
+            }
+        }
+    }
+
+    /// The list `l`, `kids` from `first` up to the bracket `close` that `open` opens: none where two items stand with
+    /// nothing between them, which is one and what goes on from it. One whose items its source parted by lines alone keeps
+    /// them so.
+    mut fn listed(
+        kids: List<int>,
+        open: int,
+        first: int,
+        close: int,
+        l: SyntaxListed,
+        laying: SyntaxLaying,
+    ) {
+        let between = kids.slice(first, close)
+        if l.separator >= 0 &&
+            (1..between.length)
+                .any((j) -> self.token(between[j - 1]) < 0 && self.token(between[j]) < 0) {
+            return
+        }
+        let commas = l.separator >= 0 && between.any((e) -> self.token(e) == l.separator)
+        let lined = l.lines &&
+            !commas &&
+            (between.any(self.breaking) || self.wrote[self.heads[between[0]]])
+        let inline = laying.inline.contains(self.token(kids[open]))
+        let written = l.separator < 0 || lined || laying.written && l.lines
+        let parts = (e: int) -> self.breaking(e) || l.separator >= 0 && self.token(e) == l.separator
+        let starts = [j for j in first..close if !parts(kids[j]) && (j == first || parts(kids[j - 1]))]
+        let last? = kids.slice(first, close).filter((e) -> !parts(e)).last() else { return }
+        for j in first..close {
+            let t = self.heads[kids[j]]
+            if parts(kids[j]) {
+                self.handed(t)
+                if !written { if j > starts.last()! { self.unsaid(t) } else { self.parted_by(t, l.separator) } }
+            } else if (lined || l.separator < 0) && j > first && starts.contains(j) {
+                self.forced[t] = true
+            }
+        }
+        if inline { return }
+        self
+            .groups
+            .set(
+                self.heads[kids[open]],
+                SyntaxGroup {
+                    opens: open,
+                    shuts: close,
+                    open: self.heads[kids[open]],
+                    close: self.heads[kids[close]],
+                    starts: starts,
+                    heads: starts.map(self.heads[kids[it]]),
+                    last: self.tails[last],
+                    written: written,
+                    trailing: if written || !l.trailing { "" } else { self.printer.glyphs[l.separator] },
+                },
+            )
+    }
+
+    /// The token `t`, which parts two items, said as the separator `k`: a line's end that did among them.
+    mut fn parted_by(t: int, k: SyntaxTokenId) {
+        self.text[t] = self.printer.glyphs[k]
+        self.dropped[t] = false
+    }
+
+    /// The token `t` left out.
+    mut fn unsaid(t: int) {
+        self.text[t] = ""
+        self.dropped[t] = true
+    }
+
+    /// The comments before the separator `t` stand after it.
+    mut fn handed(t: int) {
+        if self.remarks[t].is_empty() { return }
+        self.remarks[t + 1] = self.remarks[t].concat(self.remarks[t + 1])
+        self.forced[t + 1] = true
+        self.remarks[t] = []
+        self.forced[t] = false
+    }
+
+    /// Each node of an opaque rule said as its source wrote it, one text.
+    mut fn verbatim() {
+        for e in 0..self.tree.count() {
+            if self.tree.rule_of(e) == null || !self.laying(e).opaque { continue }
+            let from = self.heads[e]
+            let to = self.tails[e]
+            let begins = self.tree.start_of(self.tree.place(self.at[from]))
+            for t in from + 1..to + 1 {
+                self.unsaid(t)
+                self.space[t] = 0
+                self.remarks[t] = []
+            }
+            self.text[from] = self
+                .tree
+                .text
+                .substring(begins, self.tree.lexed.ends[self.tree.place(self.at[to])])
+        }
+    }
+
+    /// The rows of each table padded so its columns align: rows are the nodes of one rule that stand together.
+    mut fn aligned() {
+        for e in 0..self.tree.count() {
+            if self.tree.rule_of(e) != null && self.heads[e] >= 0 {
+                let rows = self
+                    .kids(e)
+                    .filter((k) -> self.token(k) < 0 && self.laying(k).row)
+                    .map(self.kids)
+                for c in 0..rows.map(it.length).max() ?? 0 {
+                    if c % 2 == 0 { self.column_aligned(rows.filter(it.length > c + 1), c) }
+                }
+            }
+        }
+    }
+
+    /// The cells `row[c]` of `rows` made as wide as the widest, each by the space before the mark after it.
+    mut fn column_aligned(rows: List<List<int>>, c: int) {
+        let wide = rows.map((r) -> self.cell_width(r[c])).max() ?? 0
+        for r in rows {
+            let mark = self.heads[r[c + 1]]
+            self.space[mark] = 1 + wide - self.cell_width(r[c])
+        }
+    }
+
+    /// How wide the entry `e` is on one line.
+    fn cell_width(e: int) -> int {
+        let a = self.heads[e]
+        mut wide = codepoint_count(self.text[a])
+        for t in a + 1..self.tails[e] + 1 { wide = wide + self.space[t] + codepoint_count(self.text[t]) }
+        wide
+    }
+
+    /// The sums a group is measured by.
+    mut fn summed() {
+        mut wide = 0
+        mut lines = 0
+        for t in 0..self.at.length {
+            self.widths.push(wide)
+            self.lines.push(lines)
+            self.wide[t] = codepoint_count(self.text[t])
+            wide = wide + self.space[t] + self.wide[t]
+            if self.wrote[t] { lines = lines + 1 }
+        }
+        self.widths.push(wide)
+        self.lines.push(lines)
+    }
+
+    /// How wide the tokens from `a` to `b` are on one line.
+    fn width(a: int, b: int) -> int { self.widths[b + 1] - self.widths[a] - self.space[a] }
+
+    /// Whether the source began a line after the token `a`, up to the token `b`.
+    fn wrote_within(a: int, b: int) -> bool { self.lines[b + 1] > self.lines[a + 1] }
+
+    /// Whether `width` more than the column `at` passes the edge, where a line may break.
+    fn passes(at: int, width: int) -> bool { self.held == 0 && at + width > LINE_WIDTH }
+
+    /// The token `t` begins a line at `column`.
+    mut fn begin(t: int, column: int) {
+        self.line[t] = column
+        self.begun = self.begun + 1
+    }
+
+    /// The token `t` begins a line at `column` where one must begin.
+    mut fn begin_forced(t: int, column: int) { if self.forced[t] && self.line[t] < 0 { self.begin(t, column) } }
+
+    /// The token `t` said at the column `at`, in a line indented `indent`: the column after it.
+    mut fn said(t: int, indent: int, at: int) -> int {
+        if self.dropped[t] { return at }
+        if t > 0 { self.begin_forced(t, if self.shuts[t] { indent } else { indent + INDENT_WIDTH }) }
+        let text = self.text[t]
+        if text.contains("\n") {
+            self.begun = self.begun + 1
+            return codepoint_count(text.split("\n").last()!)
+        }
+        if self.line[t] >= 0 { self.line[t] } else { at } + self.wide[t]
+    }
+
+    /// The entry `e` laid from the column `at`, in a line indented `indent`: the column after it.
+    mut fn lay(e: int, indent: int, at: int) -> int {
+        if self.token(e) >= 0 { return self.said(self.heads[e], indent, at) }
+        let laying = self.laying(e)
+        if laying.opaque { return self.said(self.heads[e], indent, at) }
+        let kids = self.kids(e)
+        if kids.is_empty() { return at }
+        if !laying.leads.is_empty() && kids.length > 1 { return self.chained(kids, laying, indent, at) }
+        if laying.folds && kids.length > 2 && self.printer.wraps[self.token(kids[1])] { return self.run(e, indent, at) }
+        if self.token(kids[0]) >= 0 && self.printer.raw_after[self.token(kids[0])] {
+            self.held = self.held + 1
+            let after = self.through(kids, 0, kids.length, laying, indent, at)
+            self.held = self.held - 1
+            return after
+        }
+        self.together(kids, laying, indent, at)
+    }
+
+    /// The children `kids` of one node laid: where two of them or more are bodies, those break together.
+    mut fn together(kids: List<int>, laying: SyntaxLaying, indent: int, at: int) -> int {
+        let bodies = [i for i in 0..kids.length if self.body(kids[i])]
+        if bodies.length < 2 { return self.through(kids, 0, kids.length, laying, indent, at) }
+        let first = self.heads[kids[bodies[0]]]
+        let before = self.through(kids, 0, bodies[0], laying, indent, at)
+        let begun = self.begun
+        let after = self
+            .through(kids, bodies[0], kids.length, laying, indent, before + self.space[first])
+        let last = self.tails[kids.last()!]
+        if self.begun == begun && !self.wrote_within(first, last) { return after }
+        for i in bodies { self.broken(self.groups.get(self.heads[kids[i]])!, indent) }
+        if bodies.last()! == kids.length - 1 { indent + self.wide[last] } else { after }
+    }
+
+    /// Whether the entry `e` is a bracketed list that keeps its lines, and no more: one with a header lies on its own.
+    fn body(e: int) -> bool {
+        let g? = self.groups.get(self.heads[e]) else { return false }
+        g.written && self.token(e) < 0 && self.tails[e] == g.close && g.starts[0] == g.opens + 1
+    }
+
+    /// The children `kids` from `from` up to `to` laid, the first at the column `at`, each bracketed list among them a
+    /// group and each after a line's end beginning one: the column after them. Where the rule says its parts are measured
+    /// alone, one that is a node is measured from the line's indent, whatever stands before it.
+    mut fn through(kids: List<int>, from: int, to: int, laying: SyntaxLaying, indent: int, at: int) -> int {
+        mut column = at
+        mut ended = false
+        mut i = from
+        while i < to {
+            let e = kids[i]
+            let t = self.heads[e]
+            if self.breaking(e) {
+                ended = i > from
+                i = i + 1
+                continue
+            }
+            if ended { self.begin(t, indent) }
+            let start = when {
+                ended -> indent
+                i == from -> at
+                _ -> column + self.space[t]
+            }
+            ended = false
+            let g = if self.token(e) >= 0 { self.groups.get(t) } else { null }
+            if g != null {
+                column = self.group(kids, g!, laying, indent, start)
+                i = g!.shuts + 1
+                continue
+            }
+            column = if self.measured_alone(e, i, laying) { self.lay_alone(e, indent, start) } else { self.lay(e, indent, start) }
+            i = i + 1
+        }
+        column
+    }
+
+    /// Whether the child `e`, the `i`th of its node, is measured from its line's indent: where the rule says so, and a node
+    /// in one of its own rule, which goes on with it (`else if`).
+    fn measured_alone(e: int, i: int, laying: SyntaxLaying) -> bool {
+        i > 0 && self.token(e) < 0 && (laying.alone || self.tree.kind(e) == laying.kind)
+    }
+
+    /// The entry `e`, which stands at the column `at`, measured from its line's indent: the column after it.
+    mut fn lay_alone(e: int, indent: int, at: int) -> int {
+        let begun = self.begun
+        let after = self.lay(e, indent, indent)
+        if self.begun == begun { at + self.width(self.heads[e], self.tails[e]) } else { after }
+    }
+
+    /// The list `g` of `kids`, its bracket opening at the column `at`: the column after it. One that keeps its lines breaks
+    /// where its source did, any other where it passes the edge; both where an item broke.
+    mut fn group(kids: List<int>, g: SyntaxGroup, laying: SyntaxLaying, indent: int, at: int) -> int {
+        let begun = self.begun
+        let deeper = indent + INDENT_WIDTH
+        let opened = self.said(g.open, indent, at)
+        self
+            .through(kids, g.opens + 1, g.starts[0], laying, indent, opened + self.space[g.open + 1])
+        for n, s in g.starts {
+            self.begin_forced(g.heads[n], deeper)
+            self
+                .through(
+                    kids,
+                    s,
+                    if n + 1 < g.starts.length { g.starts[n + 1] } else { g.shuts },
+                    laying,
+                    deeper,
+                    deeper,
+                )
+        }
+        self.begin_forced(g.close, indent)
+        let wide = self.width(g.open, g.close)
+        let breaks = if g.written { self.wrote_within(g.open, g.close) } else { self.passes(at, wide) }
+        if self.begun == begun && !breaks { return at + wide }
+        self.broken(g, indent)
+        indent + self.wide[g.close]
+    }
+
+    /// The list `g` broken, in a line indented `indent`: each item on a line of its own, its closer on the next.
+    mut fn broken(g: SyntaxGroup, indent: int) {
+        for t in g.heads { if self.line[t] < 0 { self.begin(t, indent + INDENT_WIDTH) } }
+        if self.line[g.close] < 0 { self.begin(g.close, indent) }
+        self.after[g.last] = g.trailing
+    }
+
+    /// A value and what is read off it: each run of links — a step that leads a line, and the brackets right after it — on
+    /// the value's line, or each link on a line of its own.
+    mut fn chained(kids: List<int>, laying: SyntaxLaying, indent: int, at: int) -> int {
+        let begun = self.begun
+        let deeper = indent + INDENT_WIDTH
+        let first = self.heads[kids[0]]
+        mut column = self.lay(kids[0], indent, at)
+        mut line = indent
+        mut j = 1
+        while j < kids.length {
+            if self.trails(kids, j, laying) || !self.leads(kids[j], laying) {
+                column = self.lay(kids[j], line, column + self.space[self.heads[kids[j]]])
+                j = j + 1
+                continue
+            }
+            let from = j
+            while j < kids.length &&
+                !self.trails(kids, j, laying) &&
+                (self.leads(kids[j], laying) || self.brackets(kids[j])) {
+                let t = self.heads[kids[j]]
+                if self.leads(kids[j], laying) {
+                    self.begin_forced(t, deeper)
+                    column = self.lay(kids[j], deeper, deeper)
+                } else {
+                    column = if laying.alone { self.lay_alone(kids[j], deeper, column + self.space[t]) } else { self.lay(kids[j], deeper, column + self.space[t]) }
+                }
+                j = j + 1
+            }
+            let wide = self.width(first, self.tails[kids[j - 1]])
+            if self.begun == begun && !self.passes(at, wide) {
+                column = at + wide
+            } else {
+                line = deeper
+                for k in from..j {
+                    let t = self.heads[kids[k]]
+                    if self.leads(kids[k], laying) && self.line[t] < 0 { self.begin(t, deeper) }
+                }
+            }
+        }
+        column
+    }
+
+    /// Whether the step `e` of a chain is a link a line can begin at.
+    fn leads(e: int, laying: SyntaxLaying) -> bool { laying.leads.contains(self.token(self.at[self.heads[e]])) }
+
+    /// Whether the step `j` of the chain `kids` is its last, and a body or a link that ends with one: it goes on the line it
+    /// is on, and its body's lines are the body's own.
+    fn trails(kids: List<int>, j: int, laying: SyntaxLaying) -> bool {
+        j == kids.length - 1 &&
+            (self.body(kids[j]) || self.leads(kids[j], laying) && self.ends_with_body(kids[j]))
+    }
+
+    /// Whether the entry `e` is a body, or what it holds ends with one.
+    fn ends_with_body(e: int) -> bool {
+        if self.token(e) >= 0 { return false }
+        self.body(e) || self.ends_with_body(self.kids(e).last()!)
+    }
+
+    /// Whether the step `e` of a chain begins with a bracketed list: what is handed to the link before it.
+    fn brackets(e: int) -> bool {
+        let k = self.token(self.at[self.heads[e]])
+        self.token(e) < 0 &&
+            self.laying(e).enclosures.any((b) -> b.open == k && !b.lists.is_empty())
+    }
+
+    /// The operation `e` and each its left side is of the same operator: on one line, or a line after each operator.
+    mut fn run(e: int, indent: int, at: int) -> int {
+        let kids = self.run_kids(e, self.token(self.kids(e)[1]))
+        let begun = self.begun
+        let deeper = indent + INDENT_WIDTH
+        mut column = deeper
+        for i, k in kids {
+            let t = self.heads[k]
+            if self.token(k) >= 0 && i % 2 == 1 {
+                column = self.said(t, indent, column + self.space[t])
+            } else {
+                if i > 0 { self.begin_forced(t, deeper) }
+                column = self.lay(k, deeper, deeper)
+            }
+        }
+        let wide = self.width(self.heads[e], self.tails[e])
+        if self.begun == begun && !self.passes(at, wide) { return at + wide }
+        for i, k in kids { if i > 0 && i % 2 == 0 && self.line[self.heads[k]] < 0 { self.begin(self.heads[k], deeper) } }
+        column
+    }
+
+    /// The operands of the operation `e` of `operator` and of each its left side is, an operator between each two.
+    fn run_kids(e: int, operator: SyntaxTokenId) -> List<int> {
+        mut right: List<int> = []
+        mut at = e
+        mut kids = self.kids(at)
+        while self.token(at) < 0 &&
+            self.tree.kind(at) == self.tree.kind(e) &&
+            kids.length > 2 &&
+            self.token(kids[1]) == operator {
+            right.push(kids[2])
+            right.push(kids[1])
+            at = kids[0]
+            kids = if self.token(at) < 0 { self.kids(at) } else { [] }
+        }
+        [at].concat([right[right.length - 1 - i] for i in 0..right.length])
+    }
+
+    /// Every token at its place, and what stood between them.
+    fn joined() -> string {
+        mut out: List<string> = []
+        for t in 0..self.at.length {
+            if self.dropped[t] {
+                out.push(self.after[t])
+                continue
+            }
+            if t == 0 || self.line[t] >= 0 {
+                let column = if t == 0 { 0 } else { self.line[t] }
+                told(self.remarks[t], column + if self.shuts[t] { INDENT_WIDTH } else { 0 }, out)
+                parted(self.blank[t], out)
+                out.push(repeat(" ", column))
+            } else if self.space[t] > 0 {
+                out.push(repeat(" ", self.space[t]))
+            }
+            out.push(self.text[t])
+            out.push(self.after[t])
+        }
+        told(self.remarks[self.at.length], 0, out)
+        out.join("")
+    }
+}
+
+/// The comments `remarks`, each trailing its line or on one of its own at `column`.
+fn told(remarks: List<SyntaxRemark>, column: int, mut out: List<string>) {
+    for r in remarks {
+        if r.own {
+            parted(r.blank, out)
+            out.push(repeat(" ", column))
+        } else {
+            out.push(" ")
+        }
+        out.push(r.text)
+    }
+}
+
+/// The line `out` holds ended, a blank one after it where `blank`: at the start, only the blank one.
+fn parted(blank: bool, mut out: List<string>) {
+    if !out.is_empty() { out.push("\n") }
+    if blank { out.push("\n") }
+}
+
+/// How many lines `text` ends.
+fn lines_ended(text: string) -> int {
+    let b = text.bytes()
+    (0..b.length).filter((i) -> b.at(i) == 10).length
+}
+
+impl SyntaxPrinter {
+    /// Whether the printing `again` gives back all `tree` says: the same nodes over the same tokens, every comment where it
+    /// stood among them. Linear in the two.
+    fn gives_back(tree: SyntaxTree, again: SyntaxTree) -> bool {
+        self.outline(tree) == self.outline(again) && self.words(tree) == self.words(again)
+    }
+
+    /// The shape of `tree`: each node's rule and how many nodes it holds, children before their parent.
+    fn outline(tree: SyntaxTree) -> List<int> {
+        [x for e in 0..tree.count() if tree.kind(e) >= tree.rules_from for x in [tree.kind(e), tree.nodes_in(e).length]]
+    }
+
+    /// Each token and comment of `tree` in order, but those a printing says its own way and the nodes stand without: the
+    /// lines' ends and the separators.
+    fn words(tree: SyntaxTree) -> List<string> {
+        [w for i, k in tree.lexed.kinds if !self.breaks[k] && !self.separators[k] for w in [tree.token_text(i).trim()] if !w.is_empty()]
+    }
+}

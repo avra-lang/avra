@@ -1,0 +1,422 @@
+//! FACTS: what a package declares, as indexed rows of the engine — each declaration, each fn's seats, each record's
+//! fields and each type's members — so a question about the program is a probe of an index ("which fns take `int`",
+//! "which types have a field `id`") rather than a walk of every file. The rows are derived from the files' surfaces
+//! alone, so an edit inside an item files nothing anew.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.derive.{Show, Words}
+use @std.meta.{derive}
+use @std.engine.rows.{EngineSymbol, Relation, fact, grain, keyed, relations_shown}
+use @std.syntax.{SyntaxHead, SyntaxType, head_named, made_type}
+use declarations.{AvraRefusal}
+use items.{
+    AvraFace,
+    AvraItemKind,
+    AvraScheme,
+    AvraSourceFile,
+    AvraSurface,
+    AvraSymbol,
+    AvraTypeMember,
+    SELF_TYPE,
+}
+use features.annotations.marks.{AvraMarkArg}
+use language_features.{FEATURES}
+use layouts.{MARK_HEADS, avra_answer, avra_defaulted, avra_seats}
+use lowers.{avra_member_tables}
+use features.lists.searched.{AvraPackage as SearchedPackage}
+use package.{AvraPackage}
+use voices.{avra_voices}
+use placement.{AvraPackage as PlacedPackage, COMPILER, FeatureImport, feature_import, misplaced}
+
+/// A declaration, by its package, its file in the package, and its name: never where the file stands on a disk.
+@Encoded
+@grain("definition")
+@derive(Show)
+export type AvraDef = { package: string, file: AvraSourceFile, name: string }
+
+/// A declaration a file makes: what it declares, by name, of what kind, and the head that names it wherever it is read.
+@Relation
+export type Declared = { def: AvraDef, @indexed name: string, kind: AvraItemKind, file: AvraSourceFile, head: SyntaxHead }
+
+/// A fn's seat — a method's receiver its first: its package, the fn, the seat's place, its name and the type it takes; found
+/// by its name or its type within its package.
+@Relation
+@keyed("package", "name")
+@keyed("package", "ty")
+export type Param = { package: string, @indexed fn_def: AvraDef, at: int, name: string, @unifying("type_symbols") ty: SyntaxType }
+
+/// A record's field: its package, the type it is of, its name and the type it holds; found by its owner, and by its name or
+/// its type within its package.
+@Relation
+@keyed("package", "name")
+@keyed("package", "ty")
+export type Field = { package: string, @indexed owner: AvraDef, name: string, ty: SyntaxType }
+
+/// A member a head is given: the head of the type, the member's name, and the declaration that is the member.
+@Relation
+export type Member = { @indexed owner: SyntaxHead, name: string, def: AvraDef }
+
+/// A rule of a language feature: the feature it stands in, its rule name, and whether the language exports its rule id.
+@Relation
+export type FeatureRule = {
+    package: string,
+    @indexed feature: string,
+    @indexed name: string,
+    exported: bool,
+}
+
+/// A member of a type a language feature owns: the feature, the type it is a member of, the member's name, and the
+/// lowering fn that answers its data.
+@Relation
+export type FeatureMember = {
+    package: string,
+    @indexed feature: string,
+    @indexed head: string,
+    @indexed member: string,
+    name: string,
+}
+
+/// A law the language declares: the word its kind begins with, its kind, its words and whether it carries a checked fix.
+@Relation
+export type FeatureVoice = {
+    package: string,
+    @indexed family: string,
+    @indexed kind: string,
+    law: string,
+    help: string,
+    witness: string,
+    golden: string,
+    fixed: bool,
+}
+
+/// A question a package declares — a fn or a method the engine remembers: the symbol a call reaches it by, its
+/// declaration, and whether it reads the world (`@input`) or is solved as a least answer (`@least`). How much of the
+/// program it is asked over is its seats' `Grained` rows.
+@Relation
+export type Question = { @indexed symbol: AvraSymbol, @indexed package: string, def: AvraDef, input: bool, least: bool }
+
+/// How much of the program a value of a type names, as the type's `@grain` says: what a question asked with one is
+/// asked over.
+@Relation
+export type Grained = { @indexed head: SyntaxHead, grain: AvraGrain }
+
+/// How much of the program a value names, finest first.
+@Encoded
+@derive(Show)
+@derive(Words)
+export enum AvraGrain {
+    @word("definition") Definition
+    @word("file") File
+    @word("module") Module
+    @word("package") Package
+    @word("program") Program
+}
+
+/// The annotations that make a fn a question.
+const QUESTION: string = "question"
+
+const INPUT: string = "input"
+
+const LEAST: string = "least"
+
+const GRAIN_MARK: string = "grain"
+
+/// The grain `@grain`'s arguments `args` name; none where they name none.
+fn grain_of(args: List<AvraMarkArg>) -> AvraGrain? {
+    let w? = args.first()?.word() else { return null }
+    AvraGrain.worded(w)
+}
+
+/// Whether the marks `marks` make what they mark a question.
+export fn asked_marks(marks: Map<string, List<AvraMarkArg>>) -> bool { marks.keys().any(asking) }
+
+/// Whether the annotation `word` makes a fn a question.
+export fn asking(word: string) -> bool { word == QUESTION || word == INPUT || word == LEAST }
+
+/// The rows an item makes.
+export type AvraFacts = {
+    declared: List<Declared>,
+    params: List<Param>,
+    fields: List<Field>,
+    members: List<Member>,
+    imports: List<FeatureImport>,
+    questions: List<Question>,
+    grained: List<Grained>,
+}
+
+/// The rows the item `f` of the file `file` of the package `package` makes, `head` the head that names it wherever
+/// it is read: the name it declares, a fn's seats, a record's fields, and each member it gives a type, filed under that
+/// head — so an impl's members reach the one type its file sees, and no file is searched.
+export fn facts_of(package: string, file: AvraSourceFile, item: int, f: AvraFace, head: SyntaxHead) -> AvraFacts {
+    let def = (n: string) -> AvraDef { package: package, file: file, name: n }
+    let named = some(f.declared.name)
+    AvraFacts {
+        declared: [Declared { def: def(n), name: n, kind: f.declared.kind, file: file, head: head } for n in named if !f.declared.kind.follows()],
+        params: [p for n in named if f.declared.kind == .Fn for p in seats_of(def(n), f.signature, 0, null)]
+            .concat(
+                [p for n in named if f.declared.kind == .Impl for m in f.members for p in seats_of(def("${n}.${m.name}"), m.scheme, if m.on_type { 1 } else { 0 }, n)],
+            ),
+        fields: [Field { package: package, owner: def(n), name: m.name, ty: t! } for n in named if f.declared.kind == .Type for m in f.members if m.property for t in [answer_type(m.scheme.ty)] if t != null],
+        members: [Member { owner: head, name: m.name, def: def("${n}.${m.name}") } for n in named for m in f.members],
+        imports: [i! for i in [feature_import(package, file, item, f)] if i != null],
+        questions: questions_of(package, file, f, head),
+        grained: [Grained { head: head, grain: g! } for g in [grain_of(f.marks.get(GRAIN_MARK) ?? [])] if g != null],
+    }
+}
+
+/// The questions the item `f` of the file `file` of `package` declares, named by `head`: a fn, or an impl's members.
+fn questions_of(package: string, file: AvraSourceFile, f: AvraFace, head: SyntaxHead) -> List<
+    Question,
+> {
+    let def = (n: string) -> AvraDef { package: package, file: file, name: n }
+    let named = some(f.declared.name)
+    [question_row(package, AvraSymbol { head: head }, def(n), f.marks) for n in named if f.declared.kind == .Fn && asked_marks(f.marks)]
+        .concat(
+            [question_row(
+                package,
+                AvraSymbol { head: head, member: m.name },
+                def("${n}.${m.name}"),
+                m.marks,
+            ) for n in named if f.declared.kind == .Impl for m in f.members if asked_marks(m.marks)],
+        )
+}
+
+/// The row of the question `symbol`, declared as `def` under `marks`.
+fn question_row(
+    package: string,
+    symbol: AvraSymbol,
+    def: AvraDef,
+    marks: Map<string, List<AvraMarkArg>>,
+) -> Question {
+    Question {
+        symbol: symbol,
+        package: package,
+        def: def,
+        input: marks.has(INPUT),
+        least: marks.has(LEAST),
+    }
+}
+
+/// The seats of the fn `fn_def` of the type `signature` (`fn<int, 'T, void>`), its first `skip` none — a static fn's receiver
+/// is its type, never a value it takes; `Self` read as `owner`, the type a method is given to. None where there is no
+/// signature.
+fn seats_of(fn_def: AvraDef, signature: AvraScheme?, skip: int, owner: string?) -> List<Param> {
+    let s? = signature else { return [] }
+    [Param {
+        package: fn_def.package,
+        fn_def: fn_def,
+        at: at - skip,
+        name: if at < s.seats.length { s.seats[at] } else { "" },
+        ty: owned_by(seat_type(x), owner),
+    } for at, x in avra_seats(s.ty) if at >= skip]
+}
+
+/// The type a member (`fn<Owner, T>`) answers, a mark read through.
+export fn answer_type(member: SyntaxType) -> SyntaxType? {
+    let t? = avra_answer(member) else { return null }
+    unmarked(t)
+}
+
+/// The type a seat takes, a mark read through: a written default is the seat's, never its type's.
+export fn seat_type(s: SyntaxType) -> SyntaxType {
+    let plain = unmarked(s)
+    avra_defaulted(plain) ?? plain
+}
+
+/// `t` with each `Self` read as the type `owner`; unchanged where there is none.
+fn owned_by(t: SyntaxType, owner: string?) -> SyntaxType {
+    let head? = t.head() else { return t }
+    let o? = owner else { return t }
+    if head == SELF_TYPE { made_type(head_named(o), []) } else { made_type(head, t.args().map((a) -> owned_by(a, owner))) }
+}
+
+/// `t` with each mark read through.
+fn unmarked(t: SyntaxType) -> SyntaxType {
+    let head? = t.head() else { return t }
+    if MARK_HEADS.contains(head) && t.args().length == 1 { unmarked(t.args()[0]) } else { made_type(head, t.args().map(unmarked)) }
+}
+
+/// The symbols of the type `t` in preorder, as a term index reads them: each made type its head and arity.
+fn type_symbols(t: SyntaxType) -> List<EngineSymbol> {
+    let head? = t.head() else { return [.Var] }
+    [EngineSymbol.Made(head.placed(), t.args().length)].concat(t.args().map(type_symbols).flatten())
+}
+
+/// `defs`, each once, in the order first found.
+fn distinct(defs: List<AvraDef>) -> List<AvraDef> {
+    mut seen: Map<AvraDef, bool> = {}
+    for d in defs { seen.set(d, true) }
+    seen.keys()
+}
+
+/// `x` as a list of what is there: one where present, none where absent.
+fn some(x: string?) -> List<string> { if x == null { [] } else { [x!] } }
+
+impl AvraItemKind {
+    /// Whether a declaration of this kind is a type members are given to.
+    fn owns() -> bool {
+        match self {
+            .Type or .Enum or .Trait -> true,
+            .Fn or .Impl or .Const or .Component or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> false,
+        }
+    }
+}
+
+impl AvraPackage {
+    /// The questions the file `file` declares, each by its symbol, no row filed: a build asks these alone of what a file's
+    /// facts are.
+    @question
+    fn questions_in(file: AvraSourceFile) -> List<AvraSymbol> {
+        let s = self.placed(file)
+        [q.symbol for f in s.faces for q in questions_of(self.name, file, f, s.head(f.declared.name ?? ""))]
+    }
+
+    /// The rows the file `file` makes, filed item by item, and its pieces of the language's features: how many. Each item's
+    /// head is read here, from the file's names, so a name moving elsewhere refiles only the items it names.
+    @question
+    fn filed_in(file: AvraSourceFile) -> int {
+        let s = self.placed(file)
+        let pieces = self.feature_pieces(file)
+        for p in pieces { fact(p) }
+        pieces.length + [self.filed_item(file, i, f, s.head(f.declared.name ?? "")) for i, f in s.faces].sum()
+    }
+
+    /// The rows the item `face` at `item` of the file `file` makes, `head` the head that names it, filed: how many.
+    /// Asked by the item's face, so an edit inside one item refiles that item alone and an unchanged item is the same
+    /// question.
+    @question
+    fn filed_item(file: AvraSourceFile, item: int, face: AvraFace, head: SyntaxHead) -> int {
+        let facts = facts_of(self.name, file, item, face, head)
+        for r in facts.declared { fact(r) }
+        for r in facts.params { fact(r) }
+        for r in facts.fields { fact(r) }
+        for r in facts.members { fact(r) }
+        for r in facts.imports { fact(r) }
+        for r in facts.questions { fact(r) }
+        for r in facts.grained { fact(r) }
+        facts.declared.length +
+            facts.params.length +
+            facts.fields.length +
+            facts.members.length +
+            facts.imports.length +
+            facts.questions.length +
+            facts.grained.length
+    }
+
+    /// This package's facts, filed file by file, and the language features' rules, members and voices where it is the
+    /// compiler's own: how many.
+    fn filed() -> int {
+        let held = self.sources().map(self.filed_in).sum()
+        if self.name == COMPILER { held + feature_rows_filed() } else { held }
+    }
+
+    /// Each import the file `file` makes of another feature's directory than its own: the compiler's alone are held to it.
+    fn placement_refused(file: AvraSourceFile) -> List<AvraRefusal> { misplaced(self.name, file, self.surface(file).faces) }
+
+    /// Every declaration this package makes.
+    fn declared() -> List<AvraDef> {
+        let _ = self.filed()
+        [r.def for r in Declared.rows() if r.def.package == self.name]
+    }
+
+    /// Every fn of this package with a seat of the type `ty`.
+    fn fns_taking(ty: SyntaxType) -> List<AvraDef> {
+        let _ = self.filed()
+        distinct(Param.where_package_ty(self.name, ty).map(it.fn_def))
+    }
+
+    /// Every fn of this package with a seat that could take the type `ty`: one of that type, or one a variable of it
+    /// stands for.
+    fn fns_could_take(ty: SyntaxType) -> List<AvraDef> {
+        let _ = self.filed()
+        distinct([r.fn_def for r in Param.unifying_ty(ty) if r.package == self.name])
+    }
+
+    /// Every fn of this package with a seat named `name`.
+    fn fns_with_seat(name: string) -> List<AvraDef> {
+        let _ = self.filed()
+        distinct(Param.where_package_name(self.name, name).map(it.fn_def))
+    }
+
+    /// Every type of this package with a field named `name`.
+    fn types_with_field(name: string) -> List<AvraDef> {
+        let _ = self.filed()
+        distinct(Field.where_package_name(self.name, name).map(it.owner))
+    }
+
+    /// Every type of this package with a field of the type `ty`.
+    fn types_with_field_of(ty: SyntaxType) -> List<AvraDef> {
+        let _ = self.filed()
+        distinct(Field.where_package_ty(self.name, ty).map(it.owner))
+    }
+
+    /// Every member the type `owner` is given.
+    fn members_of(owner: AvraDef) -> List<Member> {
+        let _ = self.filed()
+        let d? = Declared.where_name(owner.name).find(it.def == owner && it.kind.owns()) else { return [] }
+        Member.where_owner(d.head)
+    }
+}
+
+impl AvraPackage {
+    /// Every question this package declares.
+    fn questions() -> List<Question> {
+        let _ = self.filed()
+        Question.where_package(self.name)
+    }
+
+    /// The rows of the relation named `relation`, each shown as a line — this package's facts, call sites and the seats
+    /// each question reads filed first — those holding `value` where one is given; `relation` its whole name or the last
+    /// word of one; a name naming no one relation refused.
+    fn asked_rows(relation: string, value: string?) -> Result<List<string>, string> {
+        let _ = self.filed()
+        let _ = self.calls_filed()
+        let _ = self.searches_filed()
+        let _ = self.questions().map((q) -> self.reads_filed(q.symbol))
+        let named = relations_shown().filter((r) -> r.name == relation || r.qualified() == relation)
+        if named.length != 1 { return .Err(relation_unknown(relation)) }
+        let shown = named[0]
+        .Ok([r for r in (shown.rows)() if value == null || r.contains(value!)])
+    }
+}
+
+/// Every language feature's rules, members and voices, filed as rows of their relations: how many. Asked where the
+/// compiler package's facts are filed, so `ask` reaches the feature rows by the one store.
+@question
+export fn feature_rows_filed() -> int {
+    let rules = [FeatureRule { package: COMPILER, feature: f.name, name: r.name, exported: r.exported } for f in FEATURES for r in f.rules]
+    let members = [FeatureMember {
+        package: COMPILER,
+        feature: t.mark.args.first() ?? "",
+        head: v.head,
+        member: v.member,
+        name: v.name,
+    } for t in avra_member_tables() for v in (t.rows)()]
+    let voices = [FeatureVoice {
+        package: COMPILER,
+        family: v.family(),
+        kind: v.kind.word,
+        law: v.law,
+        help: v.help,
+        witness: v.witness,
+        golden: v.golden,
+        fixed: v.fix != null,
+    } for v in avra_voices()]
+    for r in rules { fact(r) }
+    for r in members { fact(r) }
+    for r in voices { fact(r) }
+    rules.length + members.length + voices.length
+}
+
+/// How much of the program the question `q` is asked over: the finest grain its seats' types declare; none where no seat's
+/// type declares one.
+export fn question_grain(q: Question) -> AvraGrain? {
+    let grains = [g.grain for p in Param.where_fn_def(q.def) for h in [p.ty.head()] if h != null for g in Grained.where_head(h!)]
+    grains.find((g) -> grains.all(g.ordinal() <= it.ordinal()))
+}
+
+/// What `ask` says of a relation the program does not declare.
+fn relation_unknown(relation: string) -> string {
+    let known = relations_shown().map(it.qualified()).join(", ")
+    "no one relation is named `${relation}`; the program declares ${known}"
+}

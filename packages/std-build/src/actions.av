@@ -1,0 +1,48 @@
+//! ACTIONS: what changes the world — deploy, publish, sign. An action reads a build's artifacts and is never one. What
+//! it observes comes back as an OBSERVATION: a pinned snapshot with a version, kept in the store under the action's name
+//! and read by the next build as an input, so production can teach a build while two builds over one snapshot agree.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{engine}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{input}
+
+/// Something done to the world with a build's artifacts.
+export trait BuildAction {
+    /// What the action is known by: its observations are kept under it.
+    fn name() -> string
+
+    /// The action done with `build`'s artifacts: what it observed, or why it failed.
+    fn performed(build: Build) -> Result<Bytes, string>
+}
+
+/// What an action observed, pinned: its version, one past the snapshot before it, and the bytes.
+@Encoded
+export type BuildObservation = { version: int, observed: Bytes }
+
+/// What the action named `name` last observed, as the store keeps it: version 0 and nothing before any.
+@input
+export fn observation(name: string) -> BuildObservation {
+    let kept = ctx.engine.store.named(observation_key(name))
+    let bytes = if kept == null { null } else { ctx.engine.store.blob(kept!) }
+    BuildObservation.from_saved(bytes ?? "".bytes()) ?? BuildObservation {
+        version: 0,
+        observed: "".bytes(),
+    }
+}
+
+impl Build {
+    /// `a` performed with this build's artifacts, what it observed pinned as its next snapshot: what a build after reads.
+    fn acted(a: dyn BuildAction) -> Result<BuildObservation, string> {
+        let observed = a.performed(self)?
+        let pinned = BuildObservation {
+            version: observation(a.name()).version + 1,
+            observed: observed,
+        }
+        ctx.engine.store.name(observation_key(a.name()), ctx.engine.store.kept(pinned.saved()))
+        observation_set(a.name(), pinned)
+        pinned
+    }
+}
+
+/// The name an action's snapshot is kept under, apart from every blob's.
+fn observation_key(name: string) -> EngineHash { hash("observation of ${name}".bytes()) }

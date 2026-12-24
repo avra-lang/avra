@@ -1,0 +1,102 @@
+//! WHAT HOLDS AT EACH NODE of a tree being typed: the constraints of its rule and its operator that apply there, and whether
+//! anything reads its value. Both are the tree's and its names' to say, never a type's, so each is worked out once, before
+//! any constraint is held.
+
+impl SyntaxSolving {
+    /// Node `e`'s constraints: its rule's and its operator's; none where it is no rule's node.
+    fn constraints_at(e: int, typing: SyntaxTyping) -> List<SyntaxConstraint> {
+        let key? = self.tree.operator_key(e) else { return [] }
+        typing.rules[key.fold].concat(typing.operators.get(key) ?? [])
+    }
+
+    /// Whether constraint `c` applies at `e`: none of its `unless` parts stands, and each of its `when` parts does.
+    fn applies(e: int, c: SyntaxConstraint) -> bool {
+        self.tree.guards_stand(e, c.when, c.unless, self.near) &&
+            (!c.if_bound || self.binders.has(e)) &&
+            (!c.unless_bound || !self.binders.has(e)) &&
+            (!c.if_leaves || self.tree.leaves(self.leaving, e)) &&
+            (!c.unless_leaves || !self.tree.leaves(self.leaving, e))
+    }
+
+    /// Whether each node's value is read: a constraint of its holder names it beside anything but the holder itself, or
+    /// beside the holder where the holder is read, or a read holder passes its one operand through. The first node written
+    /// is read, and so is what an operator works out, which has a type of its own. What nothing reads is a statement, and
+    /// joins nothing. Each node found read is passed on from once, however far before it what it reads stands.
+    fn reads(written: List<int>, typing: SyntaxTyping) -> List<bool> {
+        mut read = [false for _e in 0..self.tree.count()]
+        mut found = [n for e, all in self.holding for c in all if !c.of_itself() for n in self.named_by(e, c)]
+            .concat(written.take(1))
+            .concat(
+                [e for e, all in self.holding if all.any(it.fills_itself()) && self.operates(e, typing)],
+            )
+        while !found.is_empty() {
+            let e = found.pop()
+            if read[e] { continue }
+            read[e] = true
+            for c in self.holding[e] { if c.of_itself() { for n in self.named_by(e, c) { found.push(n) } } }
+            if self.passes_through(e) { for n in self.operands(e) { found.push(n) } }
+        }
+        read
+    }
+
+    /// Whether node `e` is an operator's, typed by constraints of its own.
+    fn operates(e: int, typing: SyntaxTyping) -> bool {
+        let key? = self.tree.operator_key(e) else { return false }
+        typing.operators.has(key)
+    }
+
+    /// The nodes constraint `c` names at node `e`, where every part it names stands; none where one does not.
+    fn named_by(e: int, c: SyntaxConstraint) -> List<int> {
+        if self.parts_stand(e, c) { self.side_nodes(e, c.left).concat(self.side_nodes(e, c.right)) } else { [] }
+    }
+
+    /// Whether node `e` holds one operand and says nothing of its own type.
+    fn passes_through(e: int) -> bool { !self.holding[e].any((c) -> self.says_itself(e, c)) && self.operands(e).length == 1 }
+
+    /// Whether `c` fills node `e` from a part, where nothing reads `e`: a join nobody asks for. A member read of the node
+    /// itself is no join — it asks what the node is.
+    fn joins_unread(e: int, c: SyntaxConstraint) -> bool {
+        c.fills_itself() && c.left.joins() && e < self.read.length && !self.read[e]
+    }
+
+    /// The nodes side `s` names at node `e`: those whose value it reads.
+    fn side_nodes(e: int, s: SyntaxSide) -> List<int> {
+        match s {
+            .Part(paths) or .WrittenPart(paths) -> self.reached(e, paths),
+            .Operands -> self.operands(e),
+            .Left -> self.operands(e).take(1),
+            .Right -> self.operands(e).drop(self.operands(e).length - 1),
+            .Preceding -> self.near.before_of(e),
+            .Member(receiver, _name, _called) -> self.side_nodes(e, receiver),
+            .Applied(_function, arg) -> self.side_nodes(e, arg),
+            .Seat(value, _name) -> self.side_nodes(e, value),
+            .Inner(of, paths) -> self.inner(e, of, paths),
+            .Formed(_t, _names, paths) -> [c for ps in paths for c in self.reached(e, ps)],
+            .Itself or .Written or .Binder or .Outer(_) or .Term(_) -> [],
+        }
+    }
+
+    /// Whether constraint `c` says what node `e` is: it names the node, and every part it names stands.
+    fn says_itself(e: int, c: SyntaxConstraint) -> bool {
+        (c.left.names_itself() || c.right.names_itself()) && self.parts_stand(e, c)
+    }
+
+    /// Whether every part constraint `c` names stands at node `e`.
+    fn parts_stand(e: int, c: SyntaxConstraint) -> bool { self.stands_on(e, c.left) && self.stands_on(e, c.right) }
+
+    /// Whether the part side `s` names stands at `e`; any other side stands.
+    fn stands_on(e: int, s: SyntaxSide) -> bool {
+        match s {
+            .Part(paths) -> paths.any((p) -> self.tree.reaches(e, p, self.near)),
+            .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder or .Member(_, _, _) or .Applied(_, _) or .Seat(_, _) -> true,
+        }
+    }
+}
+
+impl SyntaxConstraint {
+    /// Whether what it fills is its node itself.
+    fn fills_itself() -> bool { self.fills() && self.right is .Itself }
+
+    /// Whether one of its sides is its node itself.
+    fn of_itself() -> bool { self.left is .Itself || self.right is .Itself }
+}

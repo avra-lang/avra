@@ -1,0 +1,312 @@
+//! WHAT A TEST RUN'S LOG SAYS, read in this one place. A run is judged by how many cases it counts, never by its status
+//! alone: one that counts none examined nothing, and is told apart from one that passed.
+use @std.test.{HostKind, ProgramRun, Proof}
+use @std.text.{parse_int}
+
+/// All that avra2 said of a test run.
+export type SpecLog = string
+
+/// A case as its run names it: `FAIL <file>:<line> <its words>`.
+export type SpecCase = string
+
+export enum SpecVerdict {
+    /// Its cases ran to the end.
+    Ran(failed: int, passed: int)
+    /// It did not run, or not to its end, and why.
+    Broke(why: string)
+    /// Its host marker names another host: neither passed nor failed.
+    NotHost
+}
+
+/// How a line begins that says what stopped a run.
+const WHYS: List<string> = [
+    "error",
+    "avra2:",
+    "STOPS",
+    "CAPPED",
+    "remote:",
+    "internal compiler error",
+]
+
+/// How a line begins that names a case that failed.
+const FAILED = "FAIL "
+
+/// How much of a line that says why is told.
+const WHY_WIDE = 160
+
+impl SpecLog {
+    fn lines() -> List<string> { self.of.split("\n") }
+
+    /// A package's log without the line it ends by: what it says of each file.
+    fn sections() -> string {
+        let lines = self.of.trim().split("\n")
+        lines.take(lines.length - 1).join("\n")
+    }
+
+    /// What it says of its run, which ended by `status`.
+    fn verdict(status: int) -> SpecVerdict {
+        let counted? = [c! for c in self.lines().map(counted_by) if c != null].last() else { return .Broke(self.why(status)) }
+        match counted {
+            .Ran(0, 0) -> .Broke("no case in it"),
+            .Ran(0, p) -> if status == 0 { counted } else { .Broke("ended by ${status} after ${p} passed") },
+            rest -> counted,
+        }
+    }
+
+    /// Why it counts nothing: its first line that says what stopped it, or the status it ended by.
+    fn why(status: int) -> string {
+        let said? = self.lines().find((l) -> WHYS.any((w) -> l.starts_with(w))) else { return "no count, ended by ${status}" }
+        said.substring(0, [said.length, WHY_WIDE].min()!)
+    }
+
+    /// The run of `file` it says, whose verdict is `verdict` and whose log stands at `log`.
+    fn run_of(file: string, verdict: SpecVerdict, log: string) -> SpecRun {
+        SpecRun {
+            file: file,
+            verdict: verdict,
+            failures: self.failures(),
+            log: log,
+            said: self.first_error(),
+        }
+    }
+
+    /// The first lines it says of why its run is not green: from the first that names a failed case, else the first that
+    /// says what stopped it, else its last; none blank.
+    fn first_error() -> List<string> {
+        let lines = self.lines().filter(!it.trim().is_empty())
+        let at = lines.find_index((l) -> l.starts_with(FAILED)) ?? lines
+            .find_index((l) -> WHYS.any((w) -> l.starts_with(w)))
+        if at == null { return lines.drop([lines.length - SAID, 0].max()!) }
+        lines.drop(at!).take(SAID)
+    }
+
+    /// The cases it says failed, each once.
+    fn failures() -> List<SpecCase> {
+        mut all: Map<string, bool> = {}
+        for l in self.lines() { if l.starts_with(FAILED) { all.set(l.split(" in @std")[0], true) } }
+        [SpecCase(c) for c in all.keys()]
+    }
+}
+
+/// The verdict a line `<n> failed, <m> passed…` counts, if it is one.
+fn counted_by(line: string) -> SpecVerdict? {
+    let halves = line.split(" failed, ")
+    if halves.length != 2 || !halves[1].contains(" passed") { return null }
+    let failed? = parse_int(halves[0].split(" ").last() ?? "") else { return null }
+    let passed? = parse_int(halves[1].split(" passed")[0]) else { return null }
+    .Ran(failed, passed)
+}
+
+impl SpecVerdict {
+    fn is_green() -> bool { match self { .Ran(f, _) -> f == 0, .Broke(_) or .NotHost -> false } }
+
+    /// Whether its cases ran to the end.
+    fn ran() -> bool { match self { .Ran(_, _) -> true, .Broke(_) or .NotHost -> false } }
+
+    fn passed() -> int { match self { .Ran(_, p) -> p, .Broke(_) or .NotHost -> 0 } }
+
+    fn failed() -> int { match self { .Ran(f, _) -> f, .Broke(_) or .NotHost -> 0 } }
+
+    /// The mark its line wears.
+    fn mark() -> string {
+        match self {
+            .Ran(f, _) -> if f == 0 { "✓" } else { "✗" },
+            .Broke(_) -> "-",
+            .NotHost -> "~",
+        }
+    }
+
+    /// It in words.
+    fn told() -> string {
+        match self {
+            .Ran(f, p) -> if f == 0 { "${p} passed" } else { "${f} failed, ${p} passed" },
+            .Broke(why) -> "did not run: ${why}",
+            .NotHost -> "not this host",
+        }
+    }
+}
+
+/// A spec file run: what it came to, the cases that failed, the log that says so, the host it ran on, the runner whose
+/// judge ran it, and the status it ended by where one is known.
+export type SpecRun = { file: string, verdict: SpecVerdict, failures: List<SpecCase>, log: string, said: List<string> = [], host: HostKind? = null, on: string = "", status: int? = null }
+
+/// How many files that are not green are told at the end, and how many lines of why each.
+const NAMED = 20
+const SAID = 8
+
+/// How many files and cases `runs` came to, in one line: the count `summed` opens with.
+export fn counted(runs: List<SpecRun>) -> string {
+    let broke = runs.filter(it.verdict is .Broke)
+    let elsewhere = runs.filter(it.verdict is .NotHost)
+    "${runs.length} files: ${runs.map(it.verdict.passed()).sum()} passed, ${runs.map(it.verdict.failed()).sum()} failed, ${broke.length} did not run, ${elsewhere.length} not this host"
+}
+
+/// The files of `runs` that are not green, each once.
+export fn red_files(runs: List<SpecRun>) -> List<string> {
+    runs
+        .filter(match it.verdict { .Ran(f, _) -> f > 0, .Broke(_) -> true, .NotHost -> false })
+        .map(it.file)
+}
+
+/// The status a test process answers: 0 only where its verdict holds and no file is not green; a failing test exits 1
+/// even where its verdict is that it is no worse than the trunk's.
+export fn test_status(verdict: Result<string, string>, runs: List<SpecRun>) -> int {
+    if verdict is .Err { return 1 }
+    if red_files(runs).is_empty() { 0 } else { 1 }
+}
+
+/// What `runs` came to together: the files, the cases, and the files that did not run; then each that is not green, with
+/// the first lines it said of why and its log. An error where any is not.
+export fn summed(runs: List<SpecRun>) -> Result<string, string> {
+    let count = counted(runs)
+    let elsewhere = runs.filter(it.verdict is .NotHost)
+    let red = runs
+        .filter(match it.verdict { .Ran(f, _) -> f > 0, .Broke(_) -> true, .NotHost -> false })
+    if red.is_empty() {
+        if runs.length > 0 && elsewhere.length == runs.length {
+            return .Err("${count}\n    no file ran here: every file is not this host")
+        }
+        return .Ok(count)
+    }
+    let more = if red.length > NAMED { ["    and ${red.length - NAMED} more not green"] } else { [] }
+    .Err([count].concat(red.take(NAMED).map(told_red)).concat(more).join("\n"))
+}
+
+/// A file that is not green: what it came to, the first lines it said of why, and its log.
+fn told_red(r: SpecRun) -> string {
+    ["    ${r.file}  ${r.verdict.told()}"]
+        .concat(r.said.map("        ${it}"))
+        .concat(["        log: ${r.log}"])
+        .join("\n")
+}
+
+/// The log of a program `file` that ran as `ran` says: each of `proofs` a case.
+export fn program_log(file: string, proofs: List<Proof>, ran: ProgramRun) -> SpecLog {
+    let wrong = [["${FAILED}${file}:1 its ${p.kind.ending()}"].concat(why!).join("\n  ") for p in proofs for why in [match p.held_to(ran) { .Held or .Elsewhere -> null, .Failed(lines) -> lines }] if why != null]
+    SpecLog(
+        "${wrong.map("${it}\n").join("")}${wrong.length} failed, ${proofs.length - wrong.length} passed\n",
+    )
+}
+
+/// How a line of a package's log begins that names a file which did not run.
+const UNRUN = "DID NOT RUN "
+
+/// The runs of one package in one log: what each said, and at the end what they count together.
+export fn joined(runs: List<SpecRun>, said: fn(SpecRun) -> SpecLog) -> SpecLog {
+    let each = ["== ${r.file}\nhost: ${r.host?.word() ?? ""}\n${if r.verdict is .NotHost { "not this host" } else { said(r).of }}\n${match r.verdict { .Broke(why) -> "${UNRUN}${r.file}: ${why}\n", .Ran(_, _) or .NotHost -> "" }}" for r in runs]
+    SpecLog("${each.join("\n")}\n${counted_line(runs)}")
+}
+
+/// The line a package's log ends by.
+fn counted_line(runs: List<SpecRun>) -> string {
+    let passed = runs.map(it.verdict.passed()).sum()
+    let failed = runs.map(it.verdict.failed()).sum()
+    let elsewhere = runs.filter(it.verdict is .NotHost).length
+    "${failed} failed, ${passed} passed in ${runs.length} files, ${elsewhere} not this host\n"
+}
+
+impl SpecCase {
+    /// It without the line it stands at, which an edit above it moves.
+    fn words() -> string {
+        let place = self.of.split(" ").take(2).join(" ")
+        "${place.split(":")[0]}${self.of.substring(place.length, self.of.length)}"
+    }
+}
+
+/// The failures `after` has that `before` had not. Where either did not run they compare nothing, which is an error and
+/// never a pass.
+export fn added(before: SpecLog, after: SpecLog) -> Result<List<SpecCase>, string> {
+    if before.unrun() != null { fail "they compare nothing: the one before ${before.unrun()!}" }
+    if after.unrun() != null { fail "they compare nothing: this one ${after.unrun()!}" }
+    let had = [c.words() for c in before.failures()]
+    .Ok(after.failures().filter((c) -> !had.contains(c.words())))
+}
+
+impl SpecLog {
+    /// What of it did not run, if anything did not.
+    fn unrun() -> string? {
+        let named = self.lines().find((l) -> l.starts_with(UNRUN))
+        if named != null { return "has a file that did not run, ${named!.substring(UNRUN.length, named!.length)}" }
+        match self.verdict(0) {
+            .Broke(why) -> "did not run: ${why}",
+            .Ran(_, _) or .NotHost -> null,
+        }
+    }
+}
+
+/// What a package's log, as `joined` wrote it, says of each of its files, the log of each its own.
+export fn runs_in(log: SpecLog, path: string) -> List<SpecRun> {
+    [section_run(s, path) for s in "\n${log.sections()}".split("\n== ").drop(1)]
+}
+
+/// What a package's log, as `joined` wrote it, holds that `file`'s own run said.
+export fn said_of(log: SpecLog, file: string) -> SpecLog {
+    let section = "\n${log.sections()}".split("\n== ").find(it.split("\n").first() == file) ?? ""
+    let lines = section.split("\n").drop(1)
+    SpecLog(lines.drop(if (lines.first() ?? "").starts_with("host: ") { 1 } else { 0 }).join("\n"))
+}
+
+/// Those of `files` that `runs` tells nothing of.
+export fn untold(files: List<string>, runs: List<SpecRun>) -> List<string> { files.filter((f) -> !runs.any(it.file == f)) }
+
+/// `log` with nothing told of `files`.
+export fn without(log: SpecLog, files: List<string>) -> SpecLog {
+    let sections = "\n${log.sections()}"
+        .split("\n== ")
+        .drop(1)
+        .filter((s) -> !files.contains(s.split("\n")[0]))
+    if sections.is_empty() { return SpecLog("") }
+    let told = SpecLog("== ${sections.join("\n== ")}")
+    SpecLog("${told.of}\n${counted_line(runs_in(told, ""))}")
+}
+
+/// One package's log of the files of `log` and of `more`, which tell of no file twice.
+export fn together(log: SpecLog, more: SpecLog) -> SpecLog {
+    let runs = runs_in(log, "").concat(runs_in(more, ""))
+    let sections = [l.sections() for l in [log, more]].filter(!it.is_empty()).join("\n\n")
+    SpecLog("${sections}\n${counted_line(runs)}")
+}
+
+/// The run one section of a package's log says, the file it names on its first line.
+fn section_run(section: string, path: string) -> SpecRun {
+    let lines = section.split("\n")
+    let file = lines.first() ?? ""
+    let head = lines.drop(1).first() ?? ""
+    let host = if head.starts_with("host: ") { HostKind.parsed(head.substring(6, head.length)) } else { null }
+    let rest = if head.starts_with("host: ") { lines.drop(2) } else { lines.drop(1) }
+    let said = SpecLog("\n${rest.join("\n")}")
+    let unrun = said.lines().find(it.starts_with("${UNRUN}${file}: "))
+    said
+        .run_of(
+            file,
+            if unrun == null { said.verdict(0) } else { .Broke(unrun!.substring(UNRUN.length + file.length + 2, unrun!.length)) },
+            path,
+        ) with { host: host }
+}
+
+/// What `now` says worse than `before` did, a line a file: one before has not and is not green, one that ran before and does
+/// not now, or a failure before had not. A file before did not run is worse in nothing, since before tells nothing of it.
+export fn worse(before: List<SpecRun>, now: List<SpecRun>) -> List<string> {
+    [w! for r in now for w in [worse_file(before.find(it.file == r.file), r)] if w != null]
+}
+
+/// How `now` is worse than `was`, if it is.
+fn worse_file(was: SpecRun?, now: SpecRun) -> string? {
+    if now.verdict is .NotHost { return "${now.file}: not this host here — not comparable with the trunk" }
+    let before? = was else {
+        if now.verdict.is_green() { return null }
+        return "${now.file}: ${now.verdict.told()}, and the trunk has no such file"
+    }
+    if before.verdict is .NotHost { return "${now.file}: the trunk's run was not this host — not comparable here" }
+    if now.host != null && before.host != null && now.host != before.host {
+        return "${now.file}: this run was on ${now.host!.word()}, the trunk's on ${before.host!.word()} — not comparable here"
+    }
+    if now.verdict.is_green() { return null }
+    if !before.verdict.ran() { return null }
+    if !now.verdict.ran() { return "${now.file}: ${now.verdict.told()}, where the trunk's ${before.verdict.told()}" }
+    let had = [c.words() for c in before.failures]
+    let new = now.failures.filter((c) -> !had.contains(c.words()))
+    if !new.is_empty() { return "${now.file}: ${new.length} failing the trunk's does not\n      ${new.map(it.of).join("\n      ")}" }
+    if now.verdict.failed() > before.verdict.failed() { return "${now.file}: ${now.verdict.told()}, where the trunk's ${before.verdict.told()}" }
+    null
+}

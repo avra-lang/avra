@@ -1,0 +1,84 @@
+//! `Cell<T>` — one explicit shared slot. Copies of a cell share its
+//! referent, and `set` replaces it without requiring the cell binding
+//! itself to be `mut`. `get` answers the held value as the reader's
+//! OWN: nothing is copied at the read — the box is shared until a
+//! write comes — and a `push`, `set_at` or `put` through the cell
+//! opens it first, so no write ever reaches what was read out.
+use core.{Type, TypeId, ExprId, Reg}
+use features.{
+    LanguageFeature,
+    MethodRow,
+    ReceiverEffect,
+    TypeRow,
+    TypeArgs,
+    no_law,
+    no_variants,
+    unknown_answer,
+    void_answer,
+}
+use diagnostics.{DiagCode, Voice}
+
+export fn cells() -> LanguageFeature {
+    let methods = table<MethodRow> {
+        name     | takes        | effect                | answers
+        "new"    | on_cell_type | ReceiverEffect.Read   | unknown_answer
+        "get"    | on_cell      | ReceiverEffect.Lends  | unknown_answer
+        "set"    | on_cell      | ReceiverEffect.Shared | void_answer
+        "push"   | on_cell      | ReceiverEffect.Shared | void_answer
+        "set_at" | on_cell      | ReceiverEffect.Shared | void_answer
+        "put"    | on_cell      | ReceiverEffect.Shared | void_answer
+    }
+    let types = table<TypeRow> {
+        name   | arity | slots | judge  | builds     | variants
+        "Cell" | 1     | true  | no_law | cell_shape | no_variants
+    }
+    let codes = table<DiagCode> {
+        kind             | summary
+        "type.cell_map"  | "`put` needs a cell holding a map"
+        "type.cell_list" | "`push`, `set_at` and `taken_at` need a cell holding a list"
+    }
+    LanguageFeature cells {
+        methods: methods
+        types: types
+        diags: codes
+    }
+    cells
+}
+
+fn on_cell_type(t: Type) -> bool {
+    match t { .TypeName(_, "Cell") -> true, _ -> false }
+}
+
+fn on_cell(t: Type) -> bool { t is .Cell }
+
+/// Whether a cell writes this shape in place — the list `push` and
+/// `set_at` grow and the map `put` fills. No other held value is ever
+/// written through the cell, so no other seed needs opening.
+fn written_in_place(t: Type) -> bool {
+    match t { .List(_) or .Map(_, _) -> true, _ -> false }
+}
+
+fn cell_shape(args: TypeArgs) -> Type { Type.Cell(args.parts[0]) }
+
+// ── The voices ──
+
+/// A cell holding `held` made over a value of `found`.
+export fn cell_holds(held: string, found: string) -> string { "this cell holds `${held}`, this is `${found}`" }
+
+/// `put` on a cell holding `held`, which is no map.
+export fn cell_unmapped(held: string) -> Voice {
+    Voice {
+        message: "`put` inserts into the map a cell holds, and this cell holds `${held}`",
+        label: "not a map",
+        help: "put values in through a `Cell<Map<string, V>>`",
+    }
+}
+
+/// The verb `verb`, which works the list a cell holds, on a cell holding `held`, which is no list.
+export fn cell_unlisted(verb: string, held: string) -> Voice {
+    Voice {
+        message: "`${verb}` works the list a cell holds, and this cell holds `${held}`",
+        label: "not a list",
+        help: "hold the elements in a `Cell<List<T>>`",
+    }
+}

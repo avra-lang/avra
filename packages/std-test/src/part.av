@@ -1,0 +1,83 @@
+//! WHAT A TEST IS MADE OF: cases, and groups that set up what their cases share. A group's parts are made when they
+//! are asked for, so what it sets up is set up then and for nobody else.
+use @std.meta.{Code}
+use answer.{Answer, Verdict, judged}
+use ran.{ran}
+
+/// What a block of a test holds.
+export enum Part {
+    /// A case, and what it answers.
+    Case(name: string, run: fn() -> Verdict)
+    /// Parts that share a setup.
+    Group(name: string, parts: fn() -> List<Part>)
+}
+
+impl Part {
+    fn name() -> string { match self { .Case(name, _) or .Group(name, _) -> name } }
+
+    /// This part put by for the group whose block is running, or, where none is, for the file's end.
+    fn kept() { gathering().get().last()!.push(self) }
+
+    /// The group `name` of the parts `block` keeps as it runs.
+    static fn gathered(name: string, block: fn() -> void) -> Part {
+        Part
+            .Group(
+                name,
+                () -> {
+                    let outer = gathering().get()
+                    let parts: Cell<List<Part>> = Cell.new([])
+                    gathering().push(parts)
+                    block()
+                    gathering().set(outer)
+                    parts.get()
+                },
+            )
+    }
+}
+
+/// The parts kept so far: the file's own first, then those of each group whose block is running, the innermost last.
+once fn gathering() -> Cell<List<Cell<List<Part>>>> {
+    let file: Cell<List<Part>> = Cell.new([])
+    Cell.new([file])
+}
+
+/// The end of a file of specs: every part it kept, run and told.
+export fn specs_ended() { ran(gathering().get()[0].get()) }
+
+/// The parts a block holds, in the order written.
+export component parts {
+    all: List<Part> = []
+}
+
+/// A case that holds where what its block answers does.
+export component then(name: string) {
+    body: Code
+    fn expand() -> Code { quote { Part.Case(${self.name}, () -> judged({ ${self.body} })) } }
+}
+
+impl then {
+    /// What `then "name" { … }` stands for, its block handed over.
+    static fn block<T: Answer>(name: string, run: fn() -> T) { Part.Case(name, () -> judged(run())).kept() }
+}
+
+/// Cases over one setup.
+export component given(name: string) {
+    body: Code
+    fn expand() -> Code { quote { Part.Group(${self.name}, () -> (parts { ${self.body} }).all) } }
+}
+
+impl given {
+    /// What `given "name" { … }` stands for, its block handed over.
+    static fn block(name: string, run: fn() -> void) { Part.gathered(name, run).kept() }
+}
+
+/// What is said of one thing.
+export component spec(name: string) {
+    body: Code
+    fn expand() -> Code { quote { Part.Group(${self.name}, () -> (parts { ${self.body} }).all) } }
+}
+
+impl spec {
+    /// What `spec "name" { … }` stands for, its block handed over.
+    static fn block(name: string, run: fn() -> void) { Part.gathered(name, run).kept() }
+}

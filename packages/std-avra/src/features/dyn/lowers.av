@@ -1,0 +1,282 @@
+//! DYN'S LOWERING: a `dyn` box holds its type's method table for the trait, then the value itself, and is the one place
+//! that value stands. The table says the code of each method and which type it is; a call reads the code and hands it the
+//! box, a method that writes its receiver writes the value where the box holds it, and an argument in a box chooses among
+//! members by its table's type.
+use @std.engine.hash.{hash}
+use @std.ir.{BoxKind, Ins, Layout, Reg, Slot, Static, StaticBox}
+use @std.syntax.{FN, SyntaxHead, SyntaxType, NULLABLE, made_type}
+use calls.{AvraCallee, AvraResolved}
+use features.dyn.types.{unimplemented}
+use impl_lookup.{AvraLayers}
+use items.{AvraTypeMember, AvraVoice, avra_shown}
+use member_reach.{avra_reached}
+use layouts.{DYN_HEAD, avra_answer, avra_layout, avra_seats, rest_listed}
+use lowers.{AvraEnding, AvraLowering, AvraPlace, AvraReceived, unlaid, unresolved}
+use placing.{AvraLowering as PlacingLowering}
+use types.{AvraTypeMarks}
+use unwinds.{tested_value}
+
+/// Where a `dyn` box holds its method table.
+const TABLE_AT: int = 0
+
+/// Where a `dyn` box holds its value, from this cell on.
+const VALUE_AT: int = 1
+
+/// A call one `dyn` argument's own type chooses the member of: the argument's place among those given, and the members.
+type AvraBoxedChoice = { at: int, members: List<AvraTypeMember> }
+
+export impl AvraLowering {
+    /// The type whose members a value of `t` is read by: a `dyn` box's trait, else `t`'s own.
+    fn member_head(t: SyntaxType) -> SyntaxHead? { if t.head() == DYN_HEAD { t.args().first()?.head() } else { t.head() } }
+
+    /// Where the `dyn` box `box` of the trait `trait_head` holds its value, of type `t` laid out `l`: past its table — in a
+    /// box of its own there where the trait is placed and the value fills more than one cell — opened for a write where
+    /// `opening`. A closure's box holds its receiver at the same place, no trait named.
+    fn boxed_place(
+        e: int,
+        box: Reg,
+        t: SyntaxType,
+        l: Layout,
+        trait_head: SyntaxHead?,
+        opening: bool = false,
+    ) -> AvraPlace {
+        let at = AvraPlace { box: box, at: VALUE_AT, t: t }
+        if trait_head == null || !self.trait_placed(trait_head!) || l.one_cell() { return at }
+        let whole = Layout.Boxed(BoxKind.List)
+        if opening { return self.box_opened(at, whole) }
+        AvraPlace { box: self.slot(e, box, VALUE_AT, whole) ?? self.nothing(), t: t }
+    }
+
+    /// The `dyn` type the seat `t` carries: `t` itself, or what a nullable of one carries.
+    fn dyn_seat(t: SyntaxType) -> SyntaxType? {
+        if t.head() == DYN_HEAD { return t }
+        if t.head() == NULLABLE && t.args().length == 1 && t.args()[0].head() == DYN_HEAD { return t.args()[0] }
+        null
+    }
+
+    /// Whether a value of `own` fills the `dyn` seat `t` as a value of its own type, boxed beside its method table.
+    fn boxes_dyn(own: SyntaxType, t: SyntaxType) -> bool { self.dyn_seat(t) != null && self.dyn_seat(own) == null }
+
+    /// `v`, a value of `own`, boxed as the `dyn` seat `into` holds it: its type's method table for the trait first, the
+    /// value laid in place after it.
+    fn dyn_boxed(e: int, v: Reg, own: SyntaxType, into: SyntaxType) -> Reg? {
+        let of? = into.args().first() else { return self.unlaid_at(e, into) }
+        let trait_head? = of.head() else { return self.unlaid_at(e, into) }
+        if self.instancing != null && self.declared.implemented(own, of) == false { return self.refuse(e, unimplemented(avra_shown(own), avra_shown(of)) with { cause: self.blamed() }) }
+        let methods? = self.method_table(e, own, of) else { return null }
+        let addr = self.laid_static(methods, Layout.Boxed(BoxKind.List))
+        let placed = self.trait_placed(trait_head)
+        let held = if placed && !self.held_layout(v).one_cell() {
+            let boxed? = self.boxed_record(e, Layout.Boxed(BoxKind.List), [v]) else { return null }
+            boxed
+        } else { v }
+        let box? = self.boxed_record(e, Layout.Boxed(BoxKind.Dyn), [addr, held]) else { return null }
+        if placed { let _ = placed_boxed(self, box) }
+        box
+    }
+
+    /// Whether the trait `trait_head` wears `@placed`: a `dyn` box of it is drawn under the frame of contexts where it
+    /// is placed.
+    fn trait_placed(trait_head: SyntaxHead) -> bool {
+        self.declared.any(trait_head, (it) -> it.type_marks.placed)
+    }
+
+    /// The word a method table says it is `t`'s by: the hash of the symbol `t` is declared by over its arguments, one word
+    /// in every unit and every run.
+    fn type_tag(t: SyntaxType) -> int { hash((self.placed(t.head()!) with { args: t.args() }).spelled().bytes()).low }
+
+    /// The static table of `own`'s methods for the trait `of`, over the arguments it is written with: the code a `dyn` box of it calls for
+    /// each method, in the trait's declared order, then `own`'s tag — each code a unit filed once, the table laid out by
+    /// this body.
+    fn method_table(e: int, own: SyntaxType, of: SyntaxType) -> Static? {
+        let trait_head? = of.head() else { return null }
+        let type_head? = own.head() else {
+            let _ = self.refuse(e, unboxable(avra_shown(own)))
+            return null
+        }
+        let codes = [self.dispatch_code(e, own, type_head, of, trait_head, m) for m in self.trait_methods(trait_head)]
+        if codes.any(it == null) { return null }
+        Static {
+            name: (self.placed(type_head) with { dispatched: trait_head, on: own.args(), filled: of.args() }).spelled(),
+            boxes: [
+                StaticBox
+                    .Slots([Slot.Code(c!) for c in codes].concat([Slot.Int(self.type_tag(own))])),
+            ],
+        }
+    }
+
+    /// The code a `dyn` box over a value of `own` calls for its method `name` of the trait `of`, `trait_head`: a unit taking
+    /// the box, then the method's seats, that calls the method on the value where the box holds it — filed once.
+    fn dispatch_code(
+        e: int,
+        own: SyntaxType,
+        type_head: SyntaxHead,
+        of: SyntaxType,
+        trait_head: SyntaxHead,
+        name: string,
+    ) -> string? {
+        let symbol = self.placed(type_head) with { member: name, dispatched: trait_head, on: own.args(), filled: of.args() }
+        if !self.first_filed(symbol) { return symbol.spelled() }
+        let m? = avra_reached(self.members_named(type_head, name), of).find((m) -> m.method() && m.serves(own)) else {
+            let _ = self.refuse(e, unfilled_member(avra_shown(own), trait_head.name(), name))
+            return null
+        }
+        let seats = avra_seats(m.scheme.ty).drop(1)
+        let answer? = avra_answer(m.scheme.ty) else { return null }
+        let callee = AvraCallee.Defined(self.member_reached(type_head, m))
+        if !self
+            .eta_filed(
+                e,
+                symbol,
+                own,
+                made_type(FN, seats.map(rest_listed).concat([answer])),
+                name,
+                callee,
+                of,
+                m.writes,
+            ) { return null }
+        symbol.spelled()
+    }
+
+    /// The methods the trait `trait_head` declares, in its order: none a static.
+    fn trait_methods(trait_head: SyntaxHead) -> List<string> { self.declared.trait_methods(trait_head) }
+
+    /// What the method `name` of a `dyn` value of the type `t` reaches: the place its trait declares it at.
+    fn dispatch_callee(t: SyntaxType, name: string) -> AvraResolved {
+        let trait_head? = t.args().first()?.head() else { return AvraResolved { on: .Value, callee: .Err(unlaid(t)) } }
+        let at = self.trait_methods(trait_head).index_of(name)
+        if at < 0 { return AvraResolved { on: .Value, callee: .Err(self.uncallable(t, name)) } }
+        AvraResolved { on: .Value, callee: .Ok(.Dispatched(trait_head, at)) }
+    }
+
+    /// The method table the `dyn` box `box` holds.
+    fn table_of(e: int, box: Reg) -> Reg? { self.slot(e, box, TABLE_AT, Layout.Boxed(BoxKind.List)) }
+
+    /// The members `name` a call on a value of `t`, given the nodes `given`, may reach where one `dyn` argument's own type
+    /// chooses among them as the program runs: several, none of whose seats takes what is given. The typing admits such a
+    /// call only where each takes a type of its own there and they are otherwise one fn. None for any other call.
+    fn boxed_choice(t: SyntaxType, name: string, given: List<int>, asked: SyntaxType?) -> AvraBoxedChoice? {
+        let boxes = [i for i, n in given if self.type_of(n).head() == DYN_HEAD]
+        if boxes.length != 1 { return null }
+        let members = self.members_on(t, name, asked)
+        if members.length < 2 || self.taking(members, given) != null { return null }
+        AvraBoxedChoice { at: boxes[0], members: members }
+    }
+
+    /// The member `name` of `r` the `dyn` argument among `xs` chooses, called with what the box holds, answering in layout
+    /// `l`: the tag of the box's table switched over each member's type, one jump — a type no member takes stops the
+    /// program, saying so.
+    fn boxed_chosen(e: int, r: AvraReceived, name: string, xs: List<Reg>, l: Layout) -> Reg? {
+        let given = r.given ?? []
+        let choice? = self.boxed_choice(r.type, name, given, r.asked) else { return self.refuse(e, unresolved()) }
+        let owner? = r.type.head() else { return self.unlaid_at(e, r.type) }
+        let of = self.type_of(given[choice.at])
+        let trait_head? = of.args().first()?.head() else { return self.unlaid_at(e, of) }
+        let takes = choice.members
+            .map((m) -> avra_seats(m.scheme.ty)[self.seats_of_args(given, m.scheme.seats.drop(1))[choice.at] + 1])
+        let methods? = self.table_of(e, xs[choice.at]) else { return null }
+        let tag? = self.slot(e, methods, self.trait_methods(trait_head).length, Layout.Word) else { return null }
+        self
+            .switched(
+                tag,
+                takes.map(self.type_tag),
+                l,
+                (arm, i) -> {
+                    let m? = choice.members.get(i) else { return arm.unchosen(owner, trait_head, name) }
+                    let held? = avra_layout(takes[i], arm.laying) else { return arm.unlaid_at(e, takes[i]) }
+                    let value? = arm
+                        .place_value(e, arm.boxed_place(e, xs[choice.at], takes[i], held, trait_head), held) else { return null }
+                    let seats = [if j == choice.at + 1 { takes[i] } else { s } for j, s in r.seats]
+                    arm
+                        .declared_called(
+                            e,
+                            r with { seats: seats },
+                            m,
+                            arm.member_reached(owner, m),
+                            name,
+                            [if j == choice.at { value } else { x } for j, x in xs],
+                            l,
+                        )
+                },
+            )
+    }
+
+    /// The program stopped where a `dyn` argument's type is one no member `name` of `owner` takes.
+    fn unchosen(owner: SyntaxHead, trait_head: SyntaxHead, name: string) -> Reg? {
+        self
+            .ins
+            .push(
+                Ins
+                    .CallRtVoid(
+                        "avra_trap",
+                        [
+                            self
+                                .spelled_const(no_member_takes(owner.name(), trait_head.name(), name)),
+                        ],
+                    ),
+            )
+        null
+    }
+
+    /// The method at `at` of the trait the `dyn` box `me` holds a table for, called at `e` with `xs`, answering in
+    /// layout `l`: the code the table names there, handed the box first.
+    fn dispatched(e: int, me: Reg, at: int, xs: List<Reg>, l: Layout) -> Reg? {
+        let methods? = self.table_of(e, me) else { return null }
+        let code? = self.slot(e, methods, at, Layout.Word) else { return null }
+        let v = self.minted(l, (r) -> Ins.CallPtr(r, code, [me].concat(xs)))
+        tested_value(self, e, v)
+    }
+}
+
+/// A placed box carries the frame of the contexts where it stands: stamped at boxing, entered at each call.
+export fn placed_boxed(cx: AvraLowering, box: Reg) -> Reg? {
+    let _ = cx.row_called("avra_ctx_frame_pushed", [box], Layout.Void)
+    null
+}
+
+/// Running `run`, the placed box `me` enters its frame and every exit takes it back with `avra_ctx_back`: an
+/// answer, a failure or an unwind.
+export fn placed_entered(cx: AvraLowering, e: int, me: Reg, run: fn(AvraLowering) -> Reg?) -> Reg? {
+    let frame? = cx.slot(e, me, 2, Layout.Boxed(BoxKind.List)) else { return null }
+    cx.framed(false, () -> {
+        let entered? = cx.row_called("avra_ctx_enter", [frame], Layout.Word) else { return null }
+        cx.ending(AvraEnding.Entered(entered))
+        run(cx)
+    })
+}
+
+/// A `dyn` box holds a value of a named type, whose methods its table names.
+fn unboxable(t: string) -> AvraVoice {
+    AvraVoice {
+        said: "a `dyn` box holds a value of a named type, whose impl names its methods, and this is `${t}`",
+        help: "wrap the value in a type of its own and write the impl for that type",
+    }
+}
+
+/// Every method a trait declares is the type's own where a `dyn` box calls it.
+fn unfilled_member(t: string, trait_name: string, name: string) -> AvraVoice {
+    AvraVoice {
+        said: "a `dyn ${trait_name}` box over `${t}` calls `${name}`, and `${t}` writes no `${name}` of its own",
+        help: "write `${name}` in `${t}`'s impl of `${trait_name}`",
+    }
+}
+
+/// A `dyn` seat holds a box of its type's method table and the value, made where the value fills the seat.
+export fn untabled(l: string) -> AvraVoice {
+    AvraVoice {
+        said: "a `dyn` seat holds a value beside its type's method table, and this value laid out `${l}` reached it without one — the compiler's defect",
+    }
+}
+
+/// What a program says as it stops where a `dyn` argument's own type chooses a member its receiver has none of.
+fn no_member_takes(owner: string, trait_name: string, name: string) -> string { "`${owner}.${name}` has no member for the type this `dyn ${trait_name}` holds" }
+
+/// Whether a value of layout `l` is a `dyn` box: a value beside its type's method table.
+export fn dyn_box(l: Layout) -> bool {
+    match l { .Boxed(.Dyn) -> true, rest -> false }
+}
+
+export impl AvraLayers {
+    /// The methods the trait `trait_head` declares, in its order: none a static. What a `dyn` box's table is laid out by.
+    fn trait_methods(trait_head: SyntaxHead) -> List<string> { [n for by in self.memberships(trait_head) for n, ms in by if ms.any(!it.on_type)].distinct() }
+}

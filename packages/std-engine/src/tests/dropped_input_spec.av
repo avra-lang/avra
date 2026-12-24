@@ -1,0 +1,92 @@
+// A frontier kept under one set of definitions and taken up under another: an input whose family is gone is let go, and
+// what read it asked again, never a trap; one this process asked before taking the frontier up is checked like the rest.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.hash.{hash}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+
+@Encoded
+type Word = { word: string }
+
+/// The page `name`, an input stamped by the words `pages` holds for it.
+fn page(name: string) -> EngineAsk { EngineQuestion { query: "page", arguments: name.bytes() }.keyed() }
+
+/// The page `name`, shouted.
+fn loud(name: string) -> EngineAsk { EngineQuestion { query: "loud", arguments: name.bytes() }.keyed() }
+
+/// The page `name` counted: a query that reads no page.
+fn counted(name: string) -> EngineAsk { EngineQuestion { query: "counted", arguments: name.bytes() }.keyed() }
+
+fn page_definition(words: string) -> EngineDefinition {
+    EngineDefinition {
+        query: "page",
+        body_print: code_print("1"),
+        input: true,
+        run: (_e, _a) -> Word { word: words }.saved(),
+        stamp: (_e, _a) -> hash(words.bytes()).low,
+    }
+}
+
+fn loud_definition() -> EngineDefinition {
+    EngineDefinition {
+        query: "loud",
+        body_print: code_print("1"),
+        input: false,
+        run: (e, a) -> Word { word: "${Word.from_saved(e.asked(page(a.text_lossy())))!.word}!" }.saved(),
+    }
+}
+
+fn counted_definition() -> EngineDefinition {
+    EngineDefinition {
+        query: "counted",
+        body_print: code_print("1"),
+        input: false,
+        run: (_e, a) -> Word { word: "${a.length}" }.saved(),
+    }
+}
+
+/// One process over `store` under `definitions`: `before` asked ahead of the frontier taken up, then `asks`, the frontier
+/// kept; each answer.
+fn ran(
+    store: EngineMemoryStore,
+    definitions: List<EngineDefinition>,
+    before: List<EngineAsk>,
+    asks: List<EngineAsk>,
+) -> string {
+    let e = Engine.opened(store, definitions)
+    let early = [Word.from_saved(e.asked(q))!.word for q in before]
+    e.resumed("w")
+    let said = [Word.from_saved(e.asked(q))!.word for q in asks]
+    e.kept_frontier("w")
+    early.concat(said).join(" ")
+}
+
+spec "a frontier taken up under other definitions" {
+    then "one missing the input family takes it up, lets the input go and asks again what it can" {
+        let store = memory_store()
+        let _ = ran(
+            store,
+            [page_definition("a"), loud_definition(), counted_definition()],
+            [],
+            [loud("x"), counted("x")],
+        )
+        same(ran(store, [counted_definition()], [], [counted("xy")]), "2")
+    }
+    then "the family back with other words asks again what read the page" {
+        let store = memory_store()
+        let _ = ran(store, [page_definition("a"), loud_definition()], [], [loud("x")])
+        let _ = ran(store, [counted_definition()], [], [counted("x")])
+        same(ran(store, [page_definition("b"), loud_definition()], [], [loud("x")]), "b!")
+    }
+    then "an input asked before the frontier is taken up is checked as any other" {
+        let store = memory_store()
+        let _ = ran(store, [page_definition("a"), loud_definition()], [], [loud("x")])
+        same(
+            ran(store, [page_definition("c"), loud_definition()], [page("x")], [loud("x")]),
+            "c c!",
+        )
+    }
+}

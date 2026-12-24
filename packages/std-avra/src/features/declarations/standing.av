@@ -1,0 +1,102 @@
+//! WHERE A DECLARATION STANDS: one table says the places each kind of item stands in — its file's top level, an `impl`'s
+//! or a `trait`'s block, a body — and a statement standing elsewhere is refused in the words of the place that holds it.
+//! What a template holds is judged where it lands. Beside it, the marks a place decides: `mut` and `static` mark a method
+//! alone.
+//!
+//! COST: one sweep over a definition's tree names each node's holder, and one look at each statement reads the table.
+use @std.syntax.{SyntaxTree}
+use avra.{
+    AVRA,
+    AvraStmt,
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_impl_,
+    parse_avra_rule_id_program,
+    parse_avra_rule_id_quote_,
+    parse_avra_rule_id_stmt,
+    parse_avra_rule_id_trait_,
+}
+use features.declarations.voices.{MEMBER_NOT_FN, NESTED, RECEIVERLESS}
+use items.{AvraItemKind, AvraSaid, AvraVoice, declared_by, voiced_at}
+
+/// Where a statement stands: at its file's top level, directly in an `impl`'s or a `trait`'s block, in a template, or in
+/// any other body.
+export enum AvraPlace {
+    Top
+    Member
+    Template
+    Body
+}
+
+impl AvraItemKind {
+    /// The places an item of this kind stands in.
+    fn stands_in() -> List<AvraPlace> {
+        match self {
+            .Fn -> [.Top, .Member, .Template],
+            .Type or .Enum or .Trait or .Impl or .Component or .Collect or .Grammar or .Use -> [.Top, .Template],
+            // a context declared in a body is its own feature's to refuse
+            .Context or .Const or .Instance or .State or .Statement -> [.Top, .Template, .Body],
+        }
+    }
+}
+
+impl AvraPlace {
+    /// What the place says of an item of the kind `kind` that never stands in it.
+    fn refusal(kind: AvraItemKind) -> AvraVoice {
+        match self {
+            .Member -> MEMBER_NOT_FN.said({}),
+            .Top or .Template or .Body -> NESTED.said({"kind": kind.said()}),
+        }
+    }
+}
+
+/// Each statement of the tree `t` standing where its kind never does, or marked as its place never lets it be, said
+/// where it stands.
+export fn misplaced_items(t: SyntaxTree) -> List<AvraSaid> {
+    let holders = t.enclosing(AVRA.names.map((_n) -> true))
+    [voiced_at(t.span_of(e), v!) for e in 0..t.count() if t.rule_of(e) == parse_avra_rule_id_stmt for v in [refusal_of(t, e, holders)] if v != null && !templated(t, e, holders)]
+}
+
+/// What the statement at `e` of the tree `t`, each node's holder in `holders`, is refused for: none where it stands well.
+fn refusal_of(t: SyntaxTree, e: int, holders: List<int>) -> AvraVoice? {
+    let place? = place_of(t, holders[e], holders) else { return null }
+    let s = AvraStmt { tree: t, at: e }
+    let kind = declared_by(s).kind
+    if kind.stands_in().contains(place) { mismarked(s, place) } else { place.refusal(kind) }
+}
+
+/// The place the node `holder` of the tree `t` is to what it holds; none where nothing holds it.
+fn place_of(t: SyntaxTree, holder: int, holders: List<int>) -> AvraPlace? {
+    if holder < 0 { return null }
+    let rule? = t.rule_of(holder) else { return null }
+    when {
+        rule == parse_avra_rule_id_program -> .Top
+        rule == parse_avra_rule_id_quote_ -> .Template
+        rule == parse_avra_rule_id_block && holds_members(t, holders[holder]) -> .Member
+        _ -> .Body
+    }
+}
+
+/// Whether the node `e` of the tree `t` is an `impl` or a `trait`: its block holds members.
+fn holds_members(t: SyntaxTree, e: int) -> bool {
+    if e < 0 { return false }
+    let rule? = t.rule_of(e) else { return false }
+    rule == parse_avra_rule_id_impl_ || rule == parse_avra_rule_id_trait_
+}
+
+/// Whether a template holds the node `e` of the tree `t`, at any depth.
+fn templated(t: SyntaxTree, e: int, holders: List<int>) -> bool {
+    mut at = holders[e]
+    while at >= 0 {
+        if t.rule_of(at) == parse_avra_rule_id_quote_ { return true }
+        at = holders[at]
+    }
+    false
+}
+
+/// What a mark of the declaration `s`, standing in `place`, is refused for: a method's mark on a fn of the top level.
+fn mismarked(s: AvraStmt, place: AvraPlace) -> AvraVoice? {
+    if place != .Top { return null }
+    let f? = s.decl()?.fn_() else { return null }
+    let mark? = f.writes() ?? f.statically() else { return null }
+    RECEIVERLESS.said({"mark": mark, "name": f.word()?.written() ?? ""})
+}

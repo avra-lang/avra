@@ -1,0 +1,1206 @@
+//! THE ENGINE: a question is asked once, and its answer is kept by what it read. A question names its query and its
+//! arguments; asking one finds the newest of its traces whose every read still answers what it
+//! saw, and answers what that trace answered, running nothing. Only where none holds does it run, recording what it
+//! reads, and its new trace goes first. A read is checked by asking it in turn, so a read that ran again and answered
+//! the same still matches, and a revert finds the trace it left. A question asked again while it is worked out is a
+//! CYCLE: each question on it answers the cycle value it declares, whichever was asked first, or the cycle is a defect.
+use @std.engine.encoding.{EngineBroken, EngineView, Encoded, viewed}
+use @std.engine.graph.{EngineGraph}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.store.{EnginePlaced, EngineStore, memory_store}
+use @std.io.{env}
+use @std.meta.{told}
+use @std.process.spent.{memory_live}
+use @std.engine.wrote.{EngineSpan, EngineWritten, EngineWrote}
+
+/// A question as it is written: its query, how what it is asked and answers is laid out, and its arguments' bytes. The code its query runs is no part of
+/// what it is known by: what it ran is the last thing it reads (`ran_read`).
+@Encoded
+@root_form
+export type EngineQuestion = { query: string, laid: int = 0, arguments: Bytes }
+
+/// How a query is answered: its name, how what it is asked and answers is laid out, its body print — none where no compiler answered it, and then what it answers is never
+/// kept past this process — whether it reads the world, how it runs, handed the engine asking
+/// and its arguments, and, for an input, the stamp of what it reads now: none where there is no telling; the pin it rests
+/// on, where it reads what is resolved by content (§22.6); and what it answers on a cycle — a question asked again while
+/// it is worked out — none where a cycle through it is the asker's defect.
+export type EngineDefinition = {
+    query: string,
+    laid: int = 0,
+    body_print: EngineCodePrint?,
+    input: bool,
+    run: fn(Engine, Bytes) -> Bytes,
+    stamp: fn(Engine, Bytes) -> int? = unstamped,
+    pin: fn(Engine, Bytes) -> string? = unpinned,
+    cycle: fn(Engine, Bytes) -> Bytes? = uncycled,
+    /// What the question was asked, as text: what a refusal naming it says.
+    shown: fn(Bytes) -> string = unshown,
+    fixpoint: bool = false,
+    /// Whether what moved of it is worked out in one go, never one after another, and what works them out: each it leaves is
+    /// asked after, and finds it made.
+    together: bool = false,
+    hand_out: fn(Engine, List<EngineAsk>) = asked_each,
+}
+
+/// No text for what a question was asked: it is named by its query alone.
+export fn unshown(_arguments: Bytes) -> string { "" }
+
+/// No cycle value: a cycle through the question is its asker's defect.
+export fn uncycled(_engine: Engine, _arguments: Bytes) -> Bytes? { null }
+
+/// No pin: an input of nothing resolved by content.
+export fn unpinned(_engine: Engine, _arguments: Bytes) -> string? { null }
+
+/// No stamp: what an input reads is read again in each process.
+export fn unstamped(_engine: Engine, _arguments: Bytes) -> int? { null }
+
+/// One read a question made: the question read, and the hash of the answer it saw.
+@Encoded
+type EngineRead = { question: EngineHash, saw: EngineHash }
+
+/// A question of another engine read through it: that engine's identity and the question's key. Kept, its hash is the
+/// key a read of it is filed under, so a trace that read it is checked by asking that engine again.
+@Encoded
+@root_form
+type EngineThrough = { engine: string, question: EngineHash }
+
+impl EngineThrough {
+    /// The key a read of it is filed under: its hash, turned apart from every question's.
+    fn key() -> EngineHash {
+        let h = hash(self.saved())
+        EngineHash { high: h.high ^ THROUGH_HIGH, low: h.low ^ THROUGH_LOW }
+    }
+}
+
+/// What a read through another engine's hash is turned by: a key no question's hash meets but by chance.
+const THROUGH_HIGH: int = 3170648339529170013
+const THROUGH_LOW: int = 8813209372917360589
+
+/// What a question answered, what it read to answer it, in order, the rows it wrote, and, for an input, the stamp of what
+/// it read, how long working it out took, and the blobs it kept beside its answer, held while the trace is.
+@Encoded
+@root_form
+type EngineTrace = {
+    answer: EngineHash,
+    reads: List<EngineRead>,
+    rows: List<EngineFact>,
+    stamp: int?,
+    micros: int = 0,
+    kept: List<EngineHash> = [],
+}
+
+impl EngineTrace {
+    /// The cycle the question was on, as its record's blob: what the trace read then, and nothing else. None on no cycle.
+    fn cycle() -> EngineHash? {
+        let r? = self.reads.first() else { return null }
+        if r.saw.turned() == r.question { r.saw } else { null }
+    }
+}
+
+/// A question's traces, the last used first (traces.av), at most `KEPT_TRACES`, each by its blob: one kept writes none of the others again,
+/// and one looked for reads no more than it looks at.
+@Encoded
+@root_form
+type EngineTraces = { newest: List<EngineHash> }
+
+/// The last read of the trace `laid`, that one alone read out; none where it read nothing.
+fn last_read(laid: EngineView) -> Result<EngineRead?, EngineBroken> {
+    let reads = EngineTrace.reads_node(laid)?
+    let count = reads.header()?
+    if count == 0 { .Ok(null) } else { .Ok(EngineRead.viewed_as(reads.child(count)?)?) }
+}
+
+/// What a process has learned, over the store it keeps answers in.
+@told
+export type Engine = {
+    store: dyn EngineStore,
+    id: int = engine_minted(),
+    definitions: Cell<Map<string, EngineDefinition>>,
+    /// The image whose code its questions run, where it is not the process's own: one a spec plays.
+    image: Cell<EngineImage?> = Cell.new(null),
+    /// The list of the image's units, where this engine kept it; and of each list a set tells places in, which this image holds.
+    units_listed: Cell<EngineListKept?> = Cell.new(null),
+    units_held: Cell<Map<EngineHash, EngineRunsHeld>> = Cell.new({}),
+    /// The key of each set of ran units this engine has kept, by its level's key.
+    ran_found: Cell<Map<EngineHash, EngineRanLevel>> = Cell.new({}),
+    /// How many kept values were let go when they were found (`kept_gone`).
+    ran_found_at: Cell<int> = Cell.new(0),
+    /// The sets this image was found not to be all of.
+    ran_failed: Cell<Map<EngineHash, bool>> = Cell.new({}),
+    /// What is held, what read what, and what a move has put in doubt.
+    graph: Cell<EngineGraph> = Cell.new(EngineGraph {}),
+    /// The blobs kept beside each answer held since this process took it up.
+    beside: Cell<Map<EngineHash, List<EngineHash>>> = Cell.new({}),
+    /// The questions whose kept blobs this process told anew.
+    beside_told: Cell<Map<EngineHash, bool>> = Cell.new({}),
+    /// The frontier this process took up, where it took one up as a chain: what the frontier it keeps rests on.
+    chain_taken: Cell<EngineTakenUp?> = Cell.new(null),
+    /// The frontier whose besides this process took up, read only where they are told whole.
+    besides_up: Cell<EngineHash?> = Cell.new(null),
+    /// Whether the frontier this process kept is owed laying anew, by a job beside it.
+    laying_owed: Cell<bool> = Cell.new(false),
+    /// The directory what this process keeps stands and goes with, where that is not its program's own: a tool goes with the
+    /// package it is made for.
+    goes_with: Cell<string?> = Cell.new(null),
+    /// How each input stamped is asked, by its key: what a frontier keeps beside the input to stamp it again.
+    asked_inputs: Cell<Map<EngineHash, EngineInputAsked>> = Cell.new({}),
+    frames: Cell<List<EngineFrame>> = Cell.new([]),
+    /// Where among those frames each question open has its own.
+    framed_at: Cell<Map<EngineHash, int>> = Cell.new({}),
+    done: Cell<List<EngineAsk>> = Cell.new([]),
+    /// The traces kept here for each question that the store does not name yet, newest first.
+    untold: Cell<Map<EngineHash, List<EngineHash>>> = Cell.new({}),
+    /// Where the graph has each question answered with nothing run: found by a trace that holds, or put in doubt and found as
+    /// it was. What answered it is read from the store where it is asked for: a run holds no trace but the one it looks at.
+    stood: Cell<List<int>> = Cell.new([]),
+    /// What the process may hold before the values held live are let go (`eased`).
+    eased_past: Cell<int> = Cell.new(LIVE_MOST),
+    /// The question the last run worked out and the answer its own bytes made, while no run has begun since: what a
+    /// question's wrapper takes the value that run returned by, rather than reading the answer back.
+    made: Cell<EngineRead?> = Cell.new(null),
+    /// The revision edits are numbered by: one bump for each move of what the world says.
+    revision: Cell<int> = Cell.new(1),
+    listeners: Cell<List<fn(EngineEvent)>> = Cell.new([]),
+    owners: Cell<Map<EngineHash, List<EngineFact>>> = Cell.new({}),
+    /// The questions answering what this process did not work out whose rows, and those under them, are not looked for yet.
+    rows_owing: Cell<Map<EngineHash, bool>> = Cell.new({}),
+    /// Where the graph has each question whose rows and those under it are back; and each a row was written by or under, once
+    /// it was asked.
+    rows_back: EnginePlaces = EnginePlaces {},
+    rows_borne: EnginePlaces = EnginePlaces {},
+    rows_borne_known: Cell<bool> = Cell.new(false),
+    /// Whether rows were forgotten since this engine opened: then an answer read from a live value owes its rows too.
+    rows_lapsed: Cell<bool> = Cell.new(false),
+    /// Each place a row is found — a relation whole, an indexed key — its rows by owner, each owner where it first wrote.
+    filed: Cell<Map<EngineRowsAt, Cell<Map<EngineHash, List<Bytes>>>>> = Cell.new({}),
+    /// What each place read answers: the fold of every owner's rows filed there, by the place's key.
+    place_versions: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+    /// Each term index's root, by the index's name.
+    branches: Cell<Map<string, EngineBranch>> = Cell.new({}),
+    places: Cell<Map<string, string>> = Cell.new({}),
+    pins: Cell<Map<string, string>> = Cell.new({}),
+    stamped: Cell<Map<EngineHash, EngineStamped>> = Cell.new({}),
+    /// Each question held here whose answer is this run's alone, or rests on one that is.
+    fleeting: Cell<Map<EngineHash, bool>> = Cell.new({}),
+    set_inputs: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+    /// Each engine a question here has read through, its id by its identity: asked again, through `reading()`, whether
+    /// what was read still holds.
+    partners: Cell<Map<string, int>> = Cell.new({}),
+    /// The engines this one answers for, innermost last: the engine working a question around each `answering`.
+    serving: Cell<List<Engine>> = Cell.new([]),
+    /// Each engine that read through this one, by id: told, through `reading()`, the keys an input change let go.
+    watchers: Cell<List<int>> = Cell.new([]),
+    /// The questions, and the cycles, whose kept traces are being checked, innermost last: nothing read of one holds, so
+    /// no answer stands on itself.
+    checking: Cell<List<EngineHash>> = Cell.new([]),
+    /// The same, found by key: whether each was answered while it was checked.
+    checked_now: Cell<Map<EngineHash, bool>> = Cell.new({}),
+    /// The questions answered on a cycle that is not closed: asked again, each answers that until the climb turns.
+    climbers: Cell<Map<EngineHash, EngineClimber>> = Cell.new({}),
+    /// Every group of climbers the open climb made, in the order made.
+    groups: Cell<List<EngineGroup>> = Cell.new([]),
+    /// Those of them that are part of no other, each climb's after those begun before it.
+    live: Cell<List<int>> = Cell.new([]),
+    /// The read that felled each kept cycle found fallen: while its question answers otherwise, the cycle stands for none
+    /// of its questions, and is not looked at again.
+    felled: Cell<Map<EngineHash, EngineRead>> = Cell.new({}),
+    /// Every run those questions made, of every turn of the climb, in the order they ended.
+    climbed: Cell<List<EngineClimbed>> = Cell.new([]),
+    /// Each fixpoint question a cycle met while it is worked out, and what it answers so far: met again, it answers that.
+    heads: Cell<Map<EngineHash, Bytes>> = Cell.new({}),
+    /// Each question an earlier turn of a climb ran, and the question climbing: what it answered then is what it answers
+    /// met again, and rests on reads of that climb, so whoever meets it is on the climbing one's cycle.
+    carried: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+    /// What was done here for the questions of each query, and each question worked out here.
+    work: Cell<Map<string, Cell<EngineWork>>> = Cell.new({}),
+    computed: Cell<Map<EngineHash, bool>> = Cell.new({}),
+    /// Whether questions and steps are timed by the processor, and each question worked out, here and in every process
+    /// folded in: a timed build's alone.
+    cpu_timed: Cell<bool> = Cell.new(false),
+    keyed: Cell<Map<EngineKeyedAt, Cell<EngineKeyed>>> = Cell.new({}),
+    /// Under a timed build: what each fn took under each question, by the stacks read.
+    sampled: Cell<List<EngineSampled>> = Cell.new([]),
+    /// Each query a timed build worked, by the number its samples know it by.
+    sampled_queries: Cell<Map<string, int>> = Cell.new({}),
+    /// Under a timed build: whose the places are that the processes folded in walked.
+    walked: Cell<List<EngineWalked>> = Cell.new([]),
+    /// Under a timed build: why each query's questions were worked out, here and in every process folded in.
+    whys: Cell<Map<EngineMovedAt, Cell<EngineMoved>>> = Cell.new({}),
+    /// The kinds of process this one is, as `EngineKeyed.by` counts them.
+    worked_by: Cell<int> = Cell.new(WORKED_IN_PARENT),
+    /// In a forked core, the questions its parent worked out: held, so letting them go writes none of the pages it shares.
+    forked_from: Cell<Map<EngineKeyedAt, Cell<EngineKeyed>>> = Cell.new({}),
+    /// What the processes folded in here spent.
+    folded: Cell<EngineProcessesFolded> = Cell.new(EngineProcessesFolded {}),
+    /// How many times this process forked cores.
+    waves: Cell<int> = Cell.new(0),
+    /// What the store had been written by the process that forked this one, which is not this one's to tell.
+    wrote_from: Cell<EngineWrote> = Cell.new(EngineWrote {}),
+    /// Under a timed build: what this process stood still waiting on, whether it waits now, and the child builds it folded
+    /// in.
+    waits: Cell<List<EngineWait>> = Cell.new([]),
+    waiting: Cell<bool> = Cell.new(false),
+    builds: Cell<List<EngineBuilt>> = Cell.new([]),
+    /// Under a timed build: the walls under way, innermost last, and the own wall of the one that ended last; the first
+    /// process's own work by question and step; its stretches between waits, where the last began, and its own work by then.
+    wall_frames: Cell<List<EngineWallFrame>> = Cell.new([]),
+    wall_own: Cell<int> = Cell.new(0),
+    alone: Cell<Map<string, Cell<EngineWork>>> = Cell.new({}),
+    gaps: Cell<List<EngineGap>> = Cell.new([]),
+    gap_from: Cell<int> = Cell.new(0),
+    gap_mark: Cell<Map<string, EngineWork>> = Cell.new({}),
+    /// What was spent on what was worked out inside each question and step under way, innermost last.
+    inner: Cell<List<EngineSpan>> = Cell.new([]),
+    /// The time spent inside a question or step with none around it, in microseconds: the rest of a build is between them.
+    covered: Cell<int> = Cell.new(0),
+    /// What each step that is no question took of its own, by its name, in the order each first ended.
+    steps: Cell<Map<string, Cell<EngineWork>>> = Cell.new({}),
+    /// Whether it is open: closed, it holds its store no more.
+    open: Cell<bool> = Cell.new(true),
+}
+
+/// What a question being worked out has read — each read once for each answer it was seen to give, `saw` the last answer
+/// recorded for each — the rows it has written and the blobs it has kept; the question, where one is being worked out.
+type EngineFrame = {
+    asking: EngineAsk?,
+    /// What the question asking is known by, worked out once.
+    key: EngineHash? = null,
+    reads: Cell<List<EngineRead>> = Cell.new([]),
+    saw: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+    rows: Cell<List<EngineFact>> = Cell.new([]),
+    kept: Cell<List<EngineHash>> = Cell.new([]),
+    /// The outermost frame being worked out that what it answers rests on; `UNRESTED` where it rests on none.
+    rests: Cell<int> = Cell.new(UNRESTED),
+    /// The outermost frame from which every question in to this one is found to declare what it answers on a cycle.
+    declared: Cell<int> = Cell.new(UNRESTED),
+    /// Whether the units it enters are noted apart, till it answers.
+    ran: Cell<int> = Cell.new(UNOPENED),
+}
+
+/// What a frame rests on where no cycle holds it: past every frame.
+const UNRESTED: int = 9223372036854775807
+
+impl EngineFrame {
+    /// It rests on the frame `at`, where that is further out than what it rested on.
+    fn rested(at: int) { if at < self.rests.get() { self.rests.set(at) } }
+
+    /// The read of the question known as `key`, answering `answer`, recorded: a read of the answer just recorded for it
+    /// adds nothing.
+    fn read(key: EngineHash, answer: EngineHash) {
+        if self.saw.get().get(key) == answer { return }
+        self.saw.put(key, answer)
+        self.reads.push(EngineRead { question: key, saw: answer })
+    }
+}
+
+impl Engine {
+    /// An engine over `store`, answering the queries `definitions` define.
+    static fn opened(store: dyn EngineStore, definitions: List<EngineDefinition>) -> Engine {
+        store.held()
+        Engine {
+            store: store,
+            definitions: Cell.new(by_query(definitions.concat(file_inputs()).concat([this_run_input()]))),
+        }
+    }
+
+    /// `definition` learned, where this engine doesn't know its query yet.
+    fn defined(definition: EngineDefinition) {
+        if !self.definitions.get().has(definition.query) { self.definitions.put(definition.query, definition) }
+    }
+
+    /// The definition `q` is worked out by: every asker hands its own over before it asks, so one unknown is a question
+    /// handed over by name alone to an engine opened without it.
+    fn definition_of(q: EngineAsk) -> EngineDefinition {
+        let d = self.definitions.get().get(q.question.query)
+        if d == null {
+            // A closed engine holds no definition; its store is asked first, so a closed store says so.
+            if !self.open.get() { let _ = self.store.blob(q.key) }
+            undefined_defect(q)
+        }
+        d!
+    }
+
+    /// `q` as a refusal names it: its query, and what it was asked where its definition can say.
+    fn named(q: EngineAsk) -> string {
+        let shown = (self.definition_of(q).shown)(q.question.arguments)
+        if shown == "" { "`${q.question.query}`" } else { "`${q.question.query}(${shown})`" }
+    }
+
+    /// The answer to `q`, its bytes; the question asking, if any, records that it read it.
+    fn asked(q: EngineAsk) -> Bytes {
+        let was = ran_aside()
+        defer ran_again(was)
+        self.store.blob(self.asked_hash(q))!
+    }
+
+    /// The hash of `q`'s answer; the question asking, if any, records that it read it.
+    fn asked_hash(q: EngineAsk) -> EngineHash {
+        let was = ran_aside()
+        defer ran_again(was)
+        self.outside_noted(q.key)
+        let answer = self.answer_of(q)
+        self.read_noted(q.key, answer)
+        answer
+    }
+
+    /// The question asking, if any, records that it read the question known as `key`, answering `answer`; and, where that
+    /// is on a cycle not closed, that it is on it too.
+    fn read_noted(key: EngineHash, answer: EngineHash) {
+        self.read_resting(key, answer, if self.held_answer(key) == null { self.open_at(key) } else { null })
+    }
+
+    /// The outermost frame the question known as `key` rests on, while it is worked out or on a cycle not closed; none
+    /// where its answer is final.
+    fn open_at(key: EngineHash) -> int? {
+        let climbs = self.climber_rests(key)
+        if climbs != null { return climbs }
+        let at? = self.framed_at.get().get(key) else { return null }
+        least_of(at, self.carrier_rests(key) ?? at)
+    }
+
+    /// The frame the question that carried what `key` answered rests on, or the one that carried that, itself run by an
+    /// earlier turn alone.
+    fn carrier_rests(key: EngineHash) -> int? {
+        let by? = self.carried.get().get(key) else { return null }
+        self.open_at(by) ?? self.carrier_rests(by)
+    }
+
+    /// The frame the climber known as `key` rests on.
+    fn climber_rests(key: EngineHash) -> int? {
+        let c? = self.climbers.get().get(key) else { return null }
+        self.groups.get()[self.group_of(c.group)].rests
+    }
+
+    /// The group the group `at` is part of now.
+    fn group_of(at: int) -> int {
+        let into? = self.groups.get()[at].into else { return at }
+        let whole = self.group_of(into)
+        if whole != into { self.parted(at, whole) }
+        whole
+    }
+
+    /// The group `at` made part of the group `into`.
+    fn parted(at: int, into: int) {
+        let part = self.groups.get()[at] with { into: into }
+        self.groups.set_at(at, part)
+    }
+
+    /// The question this engine is working out, if any, records that it read the question known as `key` of `other`,
+    /// answering `answer`: a read of the key that names both, which this engine asks `other` again to check.
+    fn read_through(other: Engine, key: EngineHash, answer: EngineHash) {
+        let frame? = self.frames.get().last() else { return }
+        self.partnered(other)
+        let through = EngineThrough { engine: other.identity(), question: key }
+        self.store.name(through.key(), self.store.kept(through.saved()))
+        frame.read(through.key(), answer)
+    }
+
+    /// `other` known as an engine questions here read through: asked again whether a read of it still holds, and
+    /// telling this one what an input change there lets go.
+    fn partnered(other: Engine) {
+        reading().put(self.id, self)
+        reading().put(other.id, other)
+        self.partners.put(other.identity(), other.id)
+        if !other.watchers.get().contains(self.id) { other.watchers.push(self.id) }
+    }
+
+    /// The engine known as `named` that questions here read through, while it is open.
+    fn partner(named: string) -> Engine? { engine_reading(self.partners.get().get(named)?) }
+
+    /// The engine known as `named`, which questions here read through, moved: what read the keys `gone` there is let go.
+    fn through_moved(named: string, gone: List<EngineHash>) { self.changed([EngineThrough { engine: named, question: k }.key() for k in gone]) }
+
+    /// The read through another engine the key `key` names, where it names one.
+    fn through_at(key: EngineHash) -> EngineThrough? { EngineThrough.from_saved(self.store.blob(self.store.named(key)?)?) }
+
+    /// This engine closed: nothing reads through it, it reads through nothing, the process holds it no more, what it
+    /// found the questions' live tables forget, and its hold on its store is let go — the last engine over a store
+    /// closes it. Closed twice, it is closed once.
+    fn closed() {
+        if !self.open.get() { return }
+        self.open.set(false)
+        for id in self.partners.get().values() {
+            let partner? = engine_reading(id) else { continue }
+            partner.watchers.set(partner.watchers.get().filter(it != self.id))
+        }
+        for id in self.watchers.get() {
+            let watcher? = engine_reading(id) else { continue }
+            watcher.partners.set(watcher.partners.get().filter(it.value != self.id))
+        }
+        self.partners.set({})
+        self.watchers.set([])
+        reading().set(reading().get().filter(it.key != self.id))
+        lives_forgotten(self.id)
+        if asked_while_kept() { self.kept_closed() }
+        self.traces_told()
+        self.forgotten()
+        self.store.unheld()
+    }
+
+    /// What the engine held let go: every table emptied, so a closed engine kept alive by a value made under its frame
+    /// holds no package, no answer and no closure of its own. Nothing reads a closed engine.
+    fn forgotten() {
+        self.definitions.set({})
+        self.graph.set(EngineGraph {})
+        self.beside.set({})
+        self.beside_told.set({})
+        self.chain_taken.set(null)
+        self.besides_up.set(null)
+        self.asked_inputs.set({})
+        self.frames.set([])
+        self.framed_at.set({})
+        self.done.set([])
+        self.stood.set([])
+        self.made.set(null)
+        self.listeners.set([])
+        self.owners.set({})
+        self.rows_owing.set({})
+        self.rows_unplaced()
+        self.filed.set({})
+        self.place_versions.set({})
+        self.branches.set({})
+        self.places.set({})
+        self.pins.set({})
+        self.stamped.set({})
+        self.fleeting.set({})
+        self.set_inputs.set({})
+        self.serving.set([])
+        self.checking.set([])
+        self.checked_now.set({})
+        self.climbers.set({})
+        self.groups.set([])
+        self.live.set([])
+        self.felled.set({})
+        self.climbed.set([])
+        self.heads.set({})
+        self.carried.set({})
+        self.work.set({})
+        self.computed.set({})
+        self.waves.set(0)
+        self.inner.set([])
+        self.covered.set(0)
+        self.steps.set({})
+    }
+
+    /// What names this engine to another that reads through it, across processes where its store is on disk.
+    fn identity() -> string { self.store.identity() ?? "engine ${self.id}" }
+
+    /// The hash of `q`'s answer: held in this process, or a trace's that still holds, or worked out now. An answer the
+    /// store no longer contains is none of these, whatever held or kept it, so it is worked out again. What a question on
+    /// a cycle answers while the cycle is open is held by nothing.
+    fn answer_of(q: EngineAsk) -> EngineHash { self.answered_by(q, (d) -> d) }
+
+    /// The hash of `q`'s answer as `answer_of` finds it, worked out — where nothing holds — under the definition `under`
+    /// makes of its query's own.
+    fn answered_by(q: EngineAsk, under: fn(EngineDefinition) -> EngineDefinition) -> EngineHash {
+        let key = q.key
+        if self.frames.get().is_empty() { self.climb_forgotten() }
+        let held = self.held_now(key)
+        if held != null && self.store.contains(held!) {
+            self.rows_owed(key)
+            return held!
+        }
+        let known = self.climbers.get().get(key)
+        if known != null { return known!.answer }
+        let met = self.framed_at.get().get(key)
+        if met != null { return self.met_again(q, met!) }
+        let definition = under(self.definition_of(q))
+        let standing = self.checked(key, () -> self.standing(q, definition))
+        // the check may work `q` out: a read it asked again now asks `q`
+        let since = self.answer_known(key)
+        if since != null { return since! }
+        if standing == null { return self.worked_out(q, definition) }
+        self.found_again(q, definition, standing!)
+        standing!.answer
+    }
+
+    /// `q` answered by `trace`, which its check found to hold.
+    fn found_again(q: EngineAsk, definition: EngineDefinition, trace: EngineTrace) {
+        self.told(EngineEvent.Found(q))
+        self.taken_up(q, definition, trace, true)
+        if !definition.input { self.stood.push(self.graph.get().placed_at(q.key)) }
+    }
+
+    /// What a climb that never ended left, let go: with nothing worked out, no cycle is open.
+    fn climb_forgotten() {
+        if !self.climbers.get().is_empty() { self.climbers.set({}) }
+        if !self.climbed.get().is_empty() { self.climbed.set([]) }
+        if !self.heads.get().is_empty() { self.heads.set({}) }
+        if !self.carried.get().is_empty() { self.carried.set({}) }
+        if !self.groups.get().is_empty() {
+            self.groups.set([])
+            self.live.set([])
+        }
+    }
+
+    /// What the question known as `key` answers with nothing asked: what is held of it, where the store has it, or what
+    /// it answers on a cycle not closed.
+    fn answer_known(key: EngineHash) -> EngineHash? {
+        let held = self.held_answer(key)
+        if held != null && self.store.contains(held!) {
+            self.rows_owed(key)
+            held
+        } else {
+            self.climbers.get().get(key)?.answer
+        }
+    }
+
+    /// What `check` finds of the kept traces of what is known as `key`, nothing read of it holding meanwhile; none where
+    /// they are being checked already, or where the store lost the answer found. The check may work it out, a read asked
+    /// again asking it: an older trace found then is of what it was before, so they are checked anew.
+    fn checked(key: EngineHash, check: fn() -> EngineTrace?) -> EngineTrace? {
+        if self.checked_now.get().has(key) { return null }
+        let found = self
+            .while_checked(
+                key,
+                () -> {
+                    mut found = check()
+                    while self.checked_now.get().get(key) == true {
+                        self.checked_now.put(key, false)
+                        found = check()
+                    }
+                    found
+                },
+            )
+        if found != null && self.store.contains(found!.answer) { found } else { null }
+    }
+
+    /// What `trace` says of `q` beside its answer and its reads: its stamp and what it kept.
+    fn written_up(q: EngineAsk, definition: EngineDefinition, trace: EngineTrace) {
+        let key = q.key
+        if self.checked_now.get().has(key) { self.checked_now.put(key, true) }
+        self.fleeting_told(key, q.question.query == THIS_RUN || self.rests_on_run(trace.reads))
+        if definition.input {
+            self
+                .asked_inputs
+                .put(
+                    key,
+                    EngineInputAsked {
+                        by: EngineDefined { query: q.question.query, laid: q.question.laid },
+                        arguments: if trace.stamp == null { null } else { q.question.arguments },
+                    },
+                )
+            self
+                .stamped
+                .put(
+                    key,
+                    EngineStamped {
+                        key: key,
+                        stamp: trace.stamp,
+                        pin: (definition.pin)(self, q.question.arguments),
+                    },
+                )
+        }
+        // asked after, so what a compaction lists to leave and this run goes on to name stands in what this run wrote
+        if !self.store.contains(key) { let _ = self.store.kept(q.question.saved()) }
+        for b in trace.kept { let _ = self.store.contains(b) }
+        self.beside.put(key, trace.kept)
+        self.beside_told.put(key, true)
+    }
+
+    /// Whether `q` answers without its body running: an answer held here, or a kept trace whose every read still answers
+    /// what it saw, taken up so asking `q` after looks at nothing. Nothing is worked out but the reads the check asks.
+    fn stands(q: EngineAsk) -> bool {
+        let was = ran_aside()
+        defer ran_again(was)
+        if self.held_here(q) { return true }
+        let definition? = self.defining(q) else { return false }
+        let found? = self.checked(q.key, () -> self.standing(q, definition)) else { return false }
+        // the check may work `q` out: a read it asked again now asks `q`
+        if !self.held_here(q) { self.found_again(q, definition, found) }
+        true
+    }
+
+    /// Whether one of `reads` is of an answer this run's alone.
+    fn rests_on_run(reads: List<EngineRead>) -> bool {
+        !self.fleeting.get().is_empty() &&
+            reads.any((r) -> self.fleeting.get().get(r.question) ?? false)
+    }
+
+    /// The answer held of `key` told to be this run's alone, or any run's.
+    fn fleeting_told(key: EngineHash, alone: bool) { if alone || self.fleeting.get().has(key) { self.fleeting.put(key, alone) } }
+
+    /// What the question asking answers is this run's alone: what would change it is nothing it read — a tool that did
+    /// not run, a file that was not written — so the next run asks it again.
+    fn not_kept() { if !self.frames.get().is_empty() { let _ = self.asked_hash(this_run_question()) } }
+
+    /// `q` settled by `run` in place of its body, where it does not stand: an answer made beside others — one run over
+    /// many questions' work — kept under `q`'s own key, its trace what `run` reads. `run` reads what the body reads and
+    /// answers what it answers, so the trace holds exactly where the body's would, and asking `q` after finds it.
+    fn settled(q: EngineAsk, run: fn() -> Bytes) {
+        let _ = self.answered_by(q, (d) -> d with { run: (_engine, _arguments) -> run() })
+    }
+
+    /// The trace that answers `q` without running it: a set input's value, a stamped input's trace whose stamp still
+    /// holds, or the newest trace whose every read still answers what it saw.
+    fn standing(q: EngineAsk, definition: EngineDefinition) -> EngineTrace? {
+        let set = self.set_inputs.get().get(q.key)
+        if set != null { return EngineTrace { answer: set!, reads: [], rows: [], stamp: null } }
+        if definition.body_print == null { return null }
+        if !definition.input { return self.trace_holding(q.key, (t) -> self.unbroken(t)) }
+        let now? = (definition.stamp)(self, q.question.arguments) else { return null }
+        self.trace_holding(q.key, (t) -> t.stamp == now)
+    }
+
+    /// Whether every read of `t`, whose code stands, still answers what it saw, looked at in order. Where it read a
+    /// relation, the rows of what it asked before that are owed first: the relation answers with them.
+    fn reads_hold(t: EngineTrace) -> bool {
+        let rows_read = t.reads.any(is_place_key(it.question) && it.question != WROTE)
+        for r in t.reads {
+            if !self.holds(r) { return false }
+            if rows_read { self.rows_owed(r.question) }
+        }
+        true
+    }
+
+    /// Whether what the trace kept as `h` ran, the last it read, is all of this image, that read alone looked at; so too of
+    /// one that read nothing or whose code nothing noted, and of none the store lost.
+    fn code_stands(h: EngineHash) -> bool {
+        let laid? = self.trace_laid(h) else { return false }
+        let ran = last_read(laid) catch { return false }
+        ran == null || !ran!.saw.of_ran() || self.set_stands(ran!.question)
+    }
+
+    /// Whether the read `r` still answers what it saw. One of a question being checked or worked out, or on a cycle not
+    /// closed, does not: whoever reads it is on a cycle, and is worked out with it.
+    fn holds(r: EngineRead) -> bool {
+        if is_place_key(r.question) { return self.place_answer(r.question) == r.saw }
+        if r.saw.of_ran() { return self.set_stands(r.question) }
+        let held = self.held_answer(r.question)
+        if held != null { return held! == r.saw }
+        if self.checked_now.get().has(r.question) || self.open_at(r.question) != null { return false }
+        self.current(r.question) == r.saw && self.open_at(r.question) == null
+    }
+
+    /// The hash the question known as `key` answers now — a set input its value — none for one this engine can't ask
+    /// again: a query it doesn't know, or one laid out otherwise now, so what it was asked is never read in another shape.
+    fn current(key: EngineHash) -> EngineHash? {
+        if is_place_key(key) { return self.place_answer(key) }
+        let held = self.held_now(key)
+        if held != null {
+            self.rows_owed(key)
+            return held
+        }
+        if self.ran_failed.get().has(key) { return null }
+        let set = self.set_inputs.get().get(key)
+        if set != null {
+            self.learned(key, set!, [], [], true)
+            return set
+        }
+        if self.store.named(key) == key.turned() { return self.cycle_stood(key.turned()) }
+        let through = self.through_at(key)
+        if through != null { return self.partner(through!.engine)?.current(through!.question) }
+        let q? = self.question_known(key) else { return null }
+        if q.question.query == RAN { return if self.set_stands(key) { ran_stood() } else { null } }
+        if q.question.query == PART { return self.part_now(q) }
+        if self.defining(q) != null { self.answer_of(q) } else { null }
+    }
+
+    /// `q` run under `definition`, its answer and its new trace kept; what it answers. One on a cycle is kept as its cycle
+    /// closes, at the outermost question of it: till then it is one of the climbers.
+    fn worked_out(q: EngineAsk, definition: EngineDefinition) -> EngineHash {
+        let key = q.key
+        let at = self.frames.get().length
+        // held, it would not be known as open
+        self.opened_again(key)
+        defer { self.graph.get().closed(self.graph.get().place_of(key)) }
+        let since = self.climbed.get().length
+        let sampled_before = self.sampled_under(q.question.query)
+        defer self.sampled_back(sampled_before)
+        self.done.push(q)
+        let began = self.begun()
+        let before_it = if traced() || self.cpu_timed.get() { self.trace_last(key) } else { null }
+        let before = (definition.stamp)(self, q.question.arguments)
+        let run = self.solved(q, definition, since)
+        mut same = false
+        let cycled = run.rests <= at
+        let unanswered = self.wrote_here()
+        let answer = self
+            .store
+            .kept(if cycled && !definition.fixpoint { self.cycle_value(q)! } else { run.bytes })
+        let answered = self.wrote_here()
+        let micros = self.spent_here().since(began).spent.micros
+        let _ = self.store.kept(q.question.saved())
+        let told = self.wrote_here()
+        if cycled {
+            let group = self.grouped(since, run.rests)
+            self
+                .climbers
+                .put(
+                    key,
+                    EngineClimber {
+                        question: q,
+                        answer: answer,
+                        group: group,
+                        run: run,
+                        micros: micros,
+                    },
+                )
+            if run.rests == at { self.cycle_closed(since, at) }
+        } else {
+            let stamp = if before != null &&
+                before == (definition.stamp)(self, q.question.arguments) { before } else { null }
+            let trace = run.trace(answer, run.reads, micros) with { stamp: stamp }
+            same = self.work_traced(q, trace)
+            // a check that failed may have worked out what rests on `q`: nothing else ends that
+            if self.climbed.get().length > since { self.climb_ended(since, at) }
+            self.taken_up(q, definition, trace, false)
+        }
+        let traced_by = self.wrote_here()
+        if !cycled || definition.fixpoint { self.made.set(EngineRead { question: key, saw: answer }) }
+        let spent = self.spent_here().since(began)
+        let own = self.own_of(spent)
+        let again = self.computed.get().has(key)
+        self.alone_counted(q.question.query, own.spent.micros)
+        if !again { self.computed.put(key, true) }
+        self
+            .work_counted(
+                EngineWork {
+                    of: q.question.query,
+                    computed: 1,
+                    recomputed: if again { 1 } else { 0 },
+                    micros: own.spent.micros,
+                    octets: own.spent.octets,
+                    wrote: EngineWritten {
+                        all: own.wrote,
+                        answers: answered.since(unanswered).octets,
+                        questions: told.since(answered).octets,
+                        traces: if cycled { 0 } else { traced_by.since(told).octets },
+                    },
+                },
+            )
+        if self.cpu_timed.get() {
+            self
+                .keyed_counted(
+                    EngineKeyed {
+                        key: key,
+                        of: q.question.query,
+                        read: reads_print(run.reads),
+                        seen: seen_print(run.reads),
+                        answer: answer,
+                        computed: 1,
+                        micros: own.spent.micros,
+                        by: self.worked_by.get(),
+                    },
+                )
+            if !cycled {
+                self.moved_counted(key, q.question.query, before_it, run.reads, same, own.spent.micros)
+            }
+        }
+        if self.timed() {
+            self.told(EngineEvent.Worked(q, spent.spent, own.spent))
+            if traced() {
+                eprintln(
+                    "Q worked ${q.question.query} ${spent.spent.micros} ${run.bytes.length} ${own.spent.micros} ${settled_word(before_it?.answer, answer)} ${self.named(q)}",
+                )
+            }
+        }
+        answer
+    }
+
+    /// `trace` kept for `q`, worked out here, and counted as work for nothing where it answers as `q` did: whether it does.
+    /// What it did is what this process held, for another over the same store may answer `q` otherwise and have kept that since;
+    /// where this one held nothing, what the newest trace says.
+    fn work_traced(q: EngineAsk, trace: EngineTrace) -> bool {
+        let held = self.last_answer(q.key)
+        let as_newest = self.trace_kept(q.key, trace)
+        let same = if held == null { as_newest } else { held! == trace.answer }
+        if same { self.work_counted(EngineWork { of: q.question.query, computed_same: 1 }) }
+        same
+    }
+
+    /// What the question known as `key` last answered here, standing or not; none where it never did.
+    fn last_answer(key: EngineHash) -> EngineHash? {
+        let graph = self.graph.get()
+        let place? = graph.place_of(key) else { return null }
+        graph.answered_at(place)
+    }
+
+    /// What `run` answers, and every read it made, asking `asking` where it works a question out.
+    fn recorded(asking: EngineAsk?, run: fn() -> Bytes) -> EngineRun {
+        self.made.set(null)
+        let frame = EngineFrame { asking: asking, key: asking?.key }
+        if frame.key != null { self.framed_at.put(frame.key!, self.frames.get().length) }
+        self.frames.push(frame)
+        working().push(self)
+        defer self.framed_off()
+        if asking != null { frame.ran.set(self.ran_opened()) }
+        let bytes = run()
+        if asking != null {
+            let opened = frame.ran.get()
+            frame.ran.set(UNOPENED)
+            if opened != UNOPENED { let _ = ran_aside() }
+            self.ran_read(asking!, opened)
+        }
+        // what a vouched run rests on, the question around it does
+        if asking == null { self.frames.get().get(self.frames.get().length - 2)?.rested(frame.rests.get()) }
+        EngineRun {
+            rests: frame.rests.get(),
+            bytes: bytes,
+            reads: frame.reads.get(),
+            rows: frame.rows.get(),
+            kept: frame.kept.get(),
+        }
+    }
+
+    /// The innermost frame and this engine's place among those working let go: however a run ended.
+    fn framed_off() {
+        let off = popped(self.frames)
+        if off.ran.get() != UNOPENED { self.ran_dropped(off.ran.get()) }
+        if off.asking == null && self.frames.get().is_empty() { self.traces_told() }
+        let key = off.key
+        if key != null { without(self.framed_at, [key!]) }
+        working_popped()
+    }
+
+    /// What `body` answers with this engine in force: what it asks, this engine answers, whatever engine is working out
+    /// the question around it, and let go however `body` ends. Setting the `engine` context there is not enough — the
+    /// engine working wins it. Where another engine works a question around it, that question reads through this one: each
+    /// answer it reads here is kept as a read of both, so it holds while this engine answers the same and is let go when
+    /// an input here moves.
+    fn answering<T>(body: fn() -> T) -> T {
+        let around = working().get().last()
+        let serves = around != null && around!.id != self.id
+        if serves { self.serving.push(around!) }
+        working().push(self)
+        defer self.served(serves)
+        body()
+    }
+
+    /// This engine let go from among those working, and from serving the engine around it, where it was.
+    fn served(serves: bool) {
+        working_popped()
+        if !serves { return }
+        let _ = popped(self.serving)
+    }
+
+    /// `bytes` kept as a blob of this engine's store, held by the question asking: what a question makes beside its
+    /// answer (an object, a library) is kept through here, never through the store, so it stands while the answer does.
+    /// One kept outside every question is held by nothing.
+    fn kept(bytes: Bytes) -> EngineHash {
+        let was = ran_aside()
+        defer ran_again(was)
+        let h = self.store.kept(bytes)
+        self.kept_too(h)
+        h
+    }
+
+    /// The blob `h`, kept by another question, held by the question asking too: its answer names it, so it stands while
+    /// that answer does, whoever lets the other go.
+    fn kept_too(h: EngineHash) {
+        let making = self.making()
+        if making != null { making!.kept.push(h) }
+        let frame? = self.frames.get().last() else { return }
+        frame.kept.push(h)
+    }
+
+    /// Whether the store holds the answer of `t` and every blob it kept beside it.
+    fn unbroken(t: EngineTrace) -> bool { self.store.contains(t.answer) && t.kept.all((h) -> self.store.contains(h)) }
+
+    /// The blob `h` as a file of its own, for a tool that reads files, leased to this process until `placed_released`; or
+    /// why it is none. Where the store lost it, it is `Unheld`, and every answer naming a blob the store lost is let go: asked
+    /// again, the question that made it makes it again.
+    fn placed(h: EngineHash) -> EnginePlaced {
+        let placing = self.store.placed(h)
+        if placing == EnginePlaced.Unheld { self.lost_let_go() }
+        placing
+    }
+
+    /// Each question held that keeps a blob the store lost let go, no trace of what is held of it unbroken — and all that
+    /// read one, which may name the blob and keep none. A set of ran prints or a part keeps none and has no trace.
+    fn lost_let_go() {
+        self
+            .changed(
+                [h.key for h in self.every_held() if !h.answer.of_ran() &&
+                    !h.answer.of_part() &&
+                    !self.traces_of(h.key).any((t) -> t.answer == h.answer && self.unbroken(t))],
+            )
+    }
+
+    /// How many writes the store could not make: what they kept was answered here and is asked again by the next process.
+    fn unkept() -> int { self.store.unkept() }
+
+    /// Every file this process was placed let go: a collection may take what nothing else holds.
+    fn placed_released() { self.store.released() }
+
+    /// The octets of the blob `h`; none where the store holds no such blob.
+    fn blob(h: EngineHash) -> Bytes? { self.store.blob(h) }
+
+    /// The newest trace kept for the question known as `key` that answers `answer`, each other passed by its answer alone.
+    fn trace_answering(key: EngineHash, answer: EngineHash) -> EngineTrace? {
+        self.trace_at(self.traces_named(key).find((h) -> self.answered_in(h) == answer)?)
+    }
+
+    /// The trace of what the question known as `key` last answered here; the newest kept where it answered nothing here, or
+    /// none says so.
+    fn trace_last(key: EngineHash) -> EngineTrace? {
+        let last = self.last_answer(key)
+        let answering = if last == null { null } else { self.trace_answering(key, last!) }
+        if answering != null { answering } else { self.traces_of(key).first() }
+    }
+
+    /// The trace kept as `h`, where it lies; none where the store lost it.
+    fn trace_laid(h: EngineHash) -> EngineView? { viewed(self.store.blob(h)?).ok() }
+
+    /// The trace kept as `h`, read out.
+    fn trace_at(h: EngineHash) -> EngineTrace? { EngineTrace.viewed_as(self.trace_laid(h)?).ok() }
+
+    /// What the trace kept as `h` answered, nothing else of it read.
+    fn answered_in(h: EngineHash) -> EngineHash? { EngineTrace.answer_in(self.trace_laid(h)?).ok() }
+
+    /// The traces kept for the question known as `key`, newest first, each read out.
+    fn traces_of(key: EngineHash) -> List<EngineTrace> { [t! for h in self.traces_named(key) for t in [self.trace_at(h)] if t != null] }
+
+    /// Whether `q` is to be worked out whatever it would read answers: nothing held of it stands, and no trace the store keeps of
+    /// it is of code that does. Works nothing out.
+    fn owed(q: EngineAsk) -> bool { self.held_answer(q.key) == null && !self.traces_named(q.key).any((h) -> self.code_stands(h)) }
+
+    /// What the question known as `key` answers, where it stands: a suspect answers nothing until it is settled.
+    fn held_answer(key: EngineHash) -> EngineHash? { self.graph.get().answer_of(key) }
+
+    /// Every answer held, standing or suspect.
+    fn every_held() -> List<EngineHeld> { held_in(self.graph.get()) }
+
+    /// The questions known as `gone` no longer held, and what rests on them in doubt: asked again, each is answered by its
+    /// traces or worked out.
+    fn let_go(gone: List<EngineHash>) {
+        let graph = self.graph.get()
+        graph.inputs_owed(gone)
+        let _ = graph.moved([p! for k in gone for p in [graph.place_of(k)] if p != null])
+        if asked_while_kept() { self.kept_moved(false) }
+    }
+
+    /// The queries this process worked out, in order: what a person is shown.
+    fn worked() -> List<string> { self.done.get().map(it.question.query) }
+
+    /// The definition the stored question `q` is asked again under: none where its query is unknown here, or laid
+    /// out otherwise.
+    fn defining(q: EngineAsk) -> EngineDefinition? { self.definition_as(q.question.query, q.question.laid) }
+
+    /// The definition of `query` where it is laid out as `laid` says.
+    fn definition_as(query: string, laid: int) -> EngineDefinition? {
+        let d? = self.definitions.get().get(query) else { return null }
+        if d.laid == laid { d } else { null }
+    }
+
+    /// Whether this process worked `q` out, rather than finding its answer.
+    fn ran(q: EngineAsk) -> bool { self.done.get().any(it == q) }
+
+    /// How many questions of `d`'s query this process worked out.
+    fn ran_count(d: EngineDefinition) -> int { self.done.get().filter(it.question.query == d.query).length }
+}
+
+/// A question whose query the engine asked doesn't know.
+fn undefined_defect(q: EngineAsk) {
+    avra_trap(
+        "no definition of `${q.question.query}`: open an engine with this program's definitions (`Engine.opened(store, definitions())`)",
+    )
+}
+
+fn unread_defect() { avra_trap("the engine kept bytes that do not read back as what was saved") }
+
+extern fn avra_trap(message: string)
+
+/// What a run answered, what it read, the rows it wrote, and the blobs it kept.
+type EngineRun = { bytes: Bytes, reads: List<EngineRead>, rows: List<EngineFact>, kept: List<EngineHash>, rests: int }
+
+impl EngineRun {
+    /// The trace of it: it answered `answer`, reading `reads`, `micros` long.
+    fn trace(answer: EngineHash, reads: List<EngineRead>, micros: int) -> EngineTrace {
+        EngineTrace {
+            answer: answer,
+            reads: reads,
+            rows: self.rows,
+            stamp: null,
+            micros: micros,
+            kept: self.kept,
+        }
+    }
+}
+
+/// Each definition by the query it defines.
+fn by_query(definitions: List<EngineDefinition>) -> Map<string, EngineDefinition> {
+    mut out: Map<string, EngineDefinition> = {}
+    for d in definitions { out.set(d.query, d) }
+    out
+}
+
+/// The name a question's traces are kept under: its key, apart from every blob's.
+fn traces_key(key: EngineHash) -> EngineHash { EngineHash { high: key.high ^ TRACES_HIGH, low: key.low ^ TRACES_LOW } }
+
+/// What a question's key is turned by to name its traces: a name no hash of a question's bytes meets but by chance.
+const TRACES_HIGH: int = 7046029254386353131
+const TRACES_LOW: int = 4354685564936845355
+
+/// The engine every question asks, unless a program opens its own: one in memory, which learns each definition from the
+/// first ask of it. Listing every one here would make each question's code reach every question's.
+export ctx engine: Engine = default_engine()
+
+once fn default_engine() -> Engine { Engine.opened(memory_store(), []) }
+
+/// The value `bytes` the engine kept hold, read by `read`: an argument or an answer. Bytes it kept that don't read
+/// back are its defect. What read back rides a one-cell list, never a `T?`: `T` may itself be absent.
+export fn read_back<T>(bytes: Bytes, read: fn(EngineView) -> Result<T, EngineBroken>) -> T { read_viewed(viewed(bytes), read) }
+
+/// The value the view `v` of what the engine kept holds, read by `read` where it lies.
+fn read_viewed<T>(
+    v: Result<EngineView, EngineBroken>,
+    read: fn(EngineView) -> Result<T, EngineBroken>,
+) -> T {
+    let whole: List<T> = match v {
+        .Ok(v) -> match read(v) { .Ok(t) -> [t], .Err(_) -> [] },
+        .Err(_) -> [],
+    }
+    if whole.is_empty() { unread_defect() }
+    whole[0]
+}
+
+/// The answer to `q` from the engine in force, which learns `definition` first where it doesn't know it: what a
+/// question's wrapper asks through, so a question no `collect` sees (one a test declares) is still answered.
+export fn asked_defined(q: EngineAsk, definition: EngineDefinition) -> Bytes {
+    in_force().defined(definition)
+    in_force().asked(q)
+}
+
+/// `q`'s answer pinned as `answer` in the engine in force: what a question's generated `_set` pins through.
+export fn answer_set(q: EngineAsk, answer: Bytes) { in_force().set(q, answer) }
+
+/// AN ANSWER HELD LIVE: the engine that found it, its question's key and its answer's hash, and the value itself — what
+/// a question's wrapper answers from without writing or reading a byte, while that engine still holds that answer for
+/// that question.
+export type EngineLive<T> = { engine: int, key: EngineHash, answer: EngineHash, value: T }
+
+/// What each table of live answers forgets of an engine closed: every answer that engine found, which no engine reads
+/// again once it is gone.
+once fn live_forgetters() -> Cell<List<fn(int)>> { Cell.new([]) }
+
+/// The table of live answers `forget` empties of an engine, forgotten with the rest when one closes.
+export fn live_table_kept(forget: fn(int)) { live_forgetters().push(forget) }
+
+/// Every live answer the engine known as `engine` found, forgotten in every table.
+fn lives_forgotten(engine: int) {
+    for f in live_forgetters().get() { f(engine) }
+}
+
+/// How much the values held live may add to what a process holds before they are let go, in octets.
+const LIVE_MOST: int = 1610612736
+
+impl Engine {
+    /// The values this engine answered with let go, and every row it holds, where what the process holds has grown by `LIVE_MOST` since they last were:
+    /// each answer stands, and one asked again is read from the store. Asked between two programs of a run over many, and once
+    /// a run asks no more, so a long run holds what its answers are and not every value they ever were.
+    fn eased() {
+        if memory_live() < self.eased_past.get() { return }
+        lives_forgotten(self.id)
+        self.rows_forgotten()
+        self.eased_past.set(memory_live() + LIVE_MOST)
+    }
+}
+
+/// Whether the engine in force answers from a live value made in `engine` for the question known as `key`, answering
+/// `answer`: it is that engine and it holds that answer for it still — an answer let go, or one a cycle has not settled,
+/// is held by nothing. Where it does, the question asking records the read, as an ask would.
+export fn live_found(engine: int, key: EngineHash, answer: EngineHash) -> bool {
+    let e = in_force()
+    if e.id != engine || e.held_answer(key) != answer { return false }
+    if e.rows_lapsed.get() { e.rows_owed(key) }
+    e.read_resting(key, answer, null)
+    true
+}
+
+/// Whether the last run the engine in force began worked out the question known as `key` and made `answer` from its own
+/// bytes: then the value that run returned is that answer, and its asker takes it rather than reading it back.
+export fn made_here(key: EngineHash, answer: EngineHash) -> bool {
+    let m? = in_force().made.get() else { return false }
+    m.question == key && m.saw == answer
+}
+
+/// The hash of `q`'s answer from the engine in force, which learns `definition` first where it doesn't know it.
+export fn answered_defined(q: EngineAsk, definition: EngineDefinition) -> EngineHash {
+    let e = in_force()
+    e.defined(definition)
+    e.asked_hash(q)
+}
+
+/// How many answers this process has read back from a store: what a question's wrapper reads where no live value holds.
+export fn answers_read() -> int { read_backs().get() }
+
+once fn read_backs() -> Cell<int> { Cell.new(0) }
+
+/// Which engine is in force: what a live value is made under.
+export fn engine_in_force() -> int { in_force().id }
+
+/// A fresh engine's identity in this process.
+fn engine_minted() -> int {
+    engines_minted().set(engines_minted().get() + 1)
+    engines_minted().get()
+}
+
+once fn engines_minted() -> Cell<int> { Cell.new(0) }
+
+/// The answer to `q` from the engine in force: what generated code asks through.
+export fn asked(q: EngineAsk) -> Bytes { in_force().asked(q) }
+
+/// THE ENGINE IN FORCE: the one working out the innermost question, else the `engine` context. A question's asks go to
+/// the engine answering it, whatever context its code was made under — a fn value keeps the contexts set where it was
+/// made, so a definition made where another engine was in force would otherwise ask that one.
+export fn in_force() -> Engine { working().get().last() ?? ctx.engine }
+
+/// What the question being worked out answers is this run's alone, asked again by the next (`Engine.not_kept`).
+export fn not_kept() { in_force().not_kept() }
+
+/// The engines in this process that read through another or are read through, by id: held until each is closed, so no
+/// engine holds another and two that read through each other are no cycle.
+once fn reading() -> Cell<Map<int, Engine>> { Cell.new({}) }
+
+/// How many engines in this process read through another or are read through, and are not closed.
+export fn engines_reading() -> int { reading().get().length }
+
+/// The engine known as `id` among those reading, while it is open.
+fn engine_reading(id: int) -> Engine? { reading().get().get(id) }
+
+/// The engines working out a question in this process, innermost last.
+once fn working() -> Cell<List<Engine>> { Cell.new([]) }
+
+/// The innermost engine working let go.
+fn working_popped() { let _ = popped(working()) }
+
+/// The innermost of `stack`, taken off it in place.
+fn popped<T>(stack: Cell<List<T>>) -> T {
+    mut open = stack.get()
+    stack.set([])
+    let last = open.pop()
+    stack.set(open)
+    last
+}
+
+/// Each of `keys` taken out of `known`, in place.
+fn without<V>(known: Cell<Map<EngineHash, V>>, keys: List<EngineHash>) {
+    if known.get().is_empty() { return }
+    mut left = known.get()
+    known.set({})
+    for k in keys { let _ = left.remove(k) }
+    known.set(left)
+}
+
+/// The lesser of `a` and `b`.
+fn least_of(a: int, b: int) -> int { if b < a { b } else { a } }
+
+/// Whether this process says each question it works out on stderr — its kind, its time and its answer's octets —
+/// as it goes, so a run that dies still names what it was making.
+fn traced() -> bool { trace_word() != TRACE_OFF }
+
+/// The trace switch as this process reads it, once.
+once fn trace_word() -> string { env(TRACE_SWITCH) ?? TRACE_OFF }
+
+/// The variable that switches the trace on, and the value that holds it off: a process this one runs to make an answer is
+/// handed it off, so what the answer says never depends on whether its maker was traced.
+export const TRACE_SWITCH: string = "AVRA_ENGINE_TRACE"
+
+export const TRACE_OFF: string = "0"
+
+/// How a worked question's answer stands beside the one it held before: `new` where it held none.
+fn settled_word(was: EngineHash?, now: EngineHash) -> string {
+    let w? = was else { return "new" }
+    if w == now { "same" } else { "changed" }
+}

@@ -1,0 +1,97 @@
+// What a timed build says its own time went to: each fn's own, under the question the engine worked then, wherever in the
+// program it stood.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.hash.{hash}
+use @std.engine.ran.{code_print}
+use @std.engine.samples.{EngineSampled, sampled_summed}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+
+/// Its rows, each a fn and its time, under its question.
+fn shown(rows: List<EngineSampled>) -> string { rows.map("${it.by} ${it.micros} ${it.question}").join("; ") }
+
+fn row(question: string, by: string, micros: int) -> EngineSampled { EngineSampled { question: question, by: by, micros: micros } }
+
+/// Work of its own, a while of it.
+fn busy(n: int) -> int {
+    mut x = 1
+    for i in 0..n { x = (x * 1103515245 + i) % 2147483648 }
+    x
+}
+
+/// `busy` under `n` calls of this one, each with work left that no loop could do in its place.
+fn deep(n: int) -> int { if n == 0 { busy(40000000) } else { (deep(n - 1) * 31 + n) % 1000003 } }
+
+fn in_task() -> int {
+    let t = spawn deep(3)
+    t.await
+}
+
+/// The work of C this program links: the hash of a long text, again and again.
+fn in_c() -> int {
+    let b = ["0123456789abcdef" for _i in 0..65536].join("").bytes()
+    for _i in 0..400 { let _ = hash(b) }
+    1
+}
+
+fn asking(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+fn defined(query: string, run: fn(Engine) -> int) -> EngineDefinition {
+    EngineDefinition { query: query, body_print: code_print("1"), input: false, run: (e, _a) -> "${run(e)}".bytes() }
+}
+
+/// The rows of a timed engine that worked the question `query`.
+fn sampled_of(query: string) -> List<EngineSampled> {
+    let e = Engine.opened(
+        memory_store(),
+        [
+            defined("deep", (_e) -> deep(300)),
+            defined("deeper", (_e) -> deep(20000)),
+            defined("task", (_e) -> in_task()),
+            defined("c", (_e) -> in_c()),
+            defined("inner", (_e) -> busy(40000000)),
+            defined("outer", (e) -> {
+                let _ = e.asked(asking("inner"))
+                deep(1)
+            }),
+        ],
+    )
+    e.timed_by_cpu()
+    let _ = e.asked(asking(query))
+    e.work_here(0).sampled
+}
+
+/// How much of what the question `question` took, in hundredths, the fns `held` holds for took; -1 where it took under a
+/// twentieth of a second.
+fn part(rows: List<EngineSampled>, question: string, held: fn(string) -> bool) -> int {
+    let own = rows.filter(it.question == question)
+    let all = own.map(it.micros).sum()
+    if all < 50000 { return -1 }
+    own.filter((r) -> held(r.by)).map(it.micros).sum() * 100 / all
+}
+
+/// Whether nearly all of the question `question` went to `busy`: "" where it did, else its dearest rows.
+fn busied(rows: List<EngineSampled>, question: string) -> string {
+    if part(rows, question, (by) -> by.contains("busy")) >= 80 { "" } else { shown(rows.take(5)) }
+}
+
+spec "the rows of a timed build's samples" {
+    then "one fn under one question adds up, the most time first, and another question's stands apart" {
+        same(shown(sampled_summed([row("b", "lexed", 5), row("a", "lexed", 10), row("a", "lexed", 30)])), "lexed 40 a; lexed 5 b")
+    }
+}
+
+spec "a program looked at as it runs" {
+    then "deep in recursion, names the fn it stands in" { same(busied(sampled_of("deep"), "deep"), "") }
+    then "however deep" { same(busied(sampled_of("deeper"), "deeper"), "") }
+    then "in a task's own stack, under the question that began the task" { same(busied(sampled_of("task"), "task"), "") }
+    then "inside C, names the C and not the fn that called it" {
+        let rows = sampled_of("c")
+        same(if part(rows, "c", (by) -> !by.contains("@@") && by != "") >= 80 { "" } else { shown(rows.take(5)) }, "")
+    }
+    then "a question asked inside is billed to itself, and what follows it to the one that asked" {
+        let rows = sampled_of("outer")
+        same("${busied(rows, "inner")}|${busied(rows, "outer")}", "|")
+    }
+}

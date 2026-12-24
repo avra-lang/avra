@@ -1,0 +1,184 @@
+//! `realize/tui/paint.av` — a placed tree drawn on a grid of cells, the grid a
+//! value a terminal can diff. Every
+//! node writes its own lines at its box, in tree order, so a child covers
+//! what its parent drew under it; a list draws a bullet beside each child,
+//! and the node the keys go to draws its focus mark in the gutter it keeps. A glyph
+//! takes the cells it is wide, and what passes the grid's width is cut off.
+use @std.text.{graphemes, cells}
+use tree.node.{Node}
+use place.solve.{Placed}
+use realize.tui.glyphs.{Glyphs}
+use realize.tui.said.{said_of}
+use realize.tui.layout.{
+    own_lines,
+    kept_cells,
+    pad_cols,
+    gap_rows,
+    closed_node,
+    holds_children,
+    selected_item,
+    pointer_cells,
+}
+
+/// One cell of a grid (a tile): the glyph that starts in it (a whole cluster), whether
+/// it is two cells wide, and its look (0 is none: the terminal prints no look
+/// yet). The cell a wide glyph spills into holds no text and is not wide.
+export type Tile = { text: string, wide: bool, style: int }
+
+/// A place in a grid.
+export type Pos = { x: int, y: int }
+
+/// The screen as a value: `width` by `height` cells, row by row, and where
+/// the caret goes (nothing when no control holds the focus).
+export type Grid = { width: int, height: int, cells: List<Tile>, cursor: Pos? }
+
+/// What is being drawn on: a row at a time, each as long as what is written
+/// in it, the looks laid over it, and the caret once the focused node has
+/// drawn its mark.
+type Canvas = { width: int, rows: List<Cell<List<string>>>, looks: Cell<List<Look>>, cursor: Cell<Pos?>, glyphs: Glyphs }
+
+/// A look laid over `rows` rows from row `y`, each from column `from` up to `to`.
+type Look = { y: int, rows: int = 1, from: int, to: int, style: int }
+
+/// A tree drawn: its rows (each only as long as it is written), the looks
+/// laid over them, and the caret.
+export type Painted = { rows: List<List<string>>, looks: List<Look> = [], cursor: Pos? }
+
+/// The look a node's own lines wear, over the marks that already say its
+/// state: dim while it is unavailable, red while it is invalid, reversed
+/// while it holds the keys. A tile's style: bit 2 dim, bit 16 reverse, and
+/// a 256-colour foreground one above its index in the second byte.
+fn look_of(n: Node, focused: bool) -> int {
+    let said = said_of(n.attrs)
+    if said.disabled { dim } else { 0 } +
+        if said.error != null { red } else { 0 } +
+        if focused { reverse } else { 0 }
+}
+
+const dim = 2
+const reverse = 16
+const red = 512
+
+fn blank_row() -> Cell<List<string>> { Cell.new([]) }
+
+/// A row blank out to column `to`: rows grow as far as something is written,
+/// never as far as the width allows.
+fn reached(row: Cell<List<string>>, to: int) {
+    while row.get().length < to { row.push(" ") }
+}
+
+/// The tree `root` placed as `placed`, drawn in `width` cells; `focus` is
+/// the path of the node the keys go to.
+export fn painted(root: Node, placed: Placed, width: int, focus: string, glyphs: Glyphs) -> Painted {
+    let canvas = Canvas {
+        width: width,
+        rows: [blank_row() for _y in 0..placed.rect.h],
+        looks: no_looks(),
+        cursor: no_caret(),
+        glyphs: glyphs,
+    }
+    paint(canvas, root, placed, "0", focus)
+    Painted {
+        rows: [row.get() for row in canvas.rows],
+        looks: canvas.looks.get(),
+        cursor: canvas.cursor.get(),
+    }
+}
+
+fn no_caret() -> Cell<Pos?> { Cell.new(null) }
+
+fn no_looks() -> Cell<List<Look>> { Cell.new([]) }
+
+/// A row as text, its trailing blanks dropped.
+export fn trimmed(cells_of: List<string>) -> string {
+    let last = [i for i, c in cells_of if c != " "].last() ?? -1
+    cells_of.slice(0, last + 1).join("")
+}
+
+/// The grid of a drawing: `width` by `height` cells (absent: as many rows as
+/// were drawn), rows past the drawing blank, rows past the height cut off.
+export fn gridded(p: Painted, width: int, height: int?) -> Grid {
+    let h = height ?? p.rows.length
+    Grid {
+        width: width,
+        height: h,
+        cells: [cell_at(p, x, y) for y in 0..h for x in 0..width],
+        cursor: p.cursor,
+    }
+}
+
+/// The tile at a cell: its glyph, and the look of the last laid over it.
+fn cell_at(p: Painted, x: int, y: int) -> Tile {
+    let text = if y < p.rows.length && x < p.rows[y].length { p.rows[y][x] } else { " " }
+    let style = [l.style for l in p.looks if y >= l.y && y < l.y + l.rows && x >= l.from && x < l.to]
+        .last() ?? 0
+    Tile { text: text, wide: cells(text) == 2, style: style }
+}
+
+/// The rows of a grid as text, trailing blanks dropped.
+export fn lines(g: Grid) -> List<string> {
+    [trimmed([g.cells[y * g.width + x].text for x in 0..g.width]) for y in 0..g.height]
+}
+
+/// `line` written at column `x` of row `y`; a glyph that does not wholly fit
+/// the grid is not drawn, nor any after it. A glyph cut in two by what is
+/// written over it leaves blank where its other half was.
+fn put(canvas: Canvas, x: int, y: int, line: string) {
+    if y < 0 || y >= canvas.rows.length { return }
+    mut at = x
+    for g in graphemes(line) {
+        let n = cells(g)
+        if at + n > canvas.width { return }
+        if at >= 0 && n > 0 {
+            let row = canvas.rows[y]
+            reached(row, at + n + 1)
+            if row.get()[at] == "" && at > 0 { row.set_at(at - 1, " ") }
+            if row.get()[at + n] == "" { row.set_at(at + n, " ") }
+            row.set_at(at, g)
+            for k in 1..n { row.set_at(at + k, "") }
+        }
+        at = at + n
+    }
+}
+
+/// A node's own lines at its box, then each child's box over them; a list
+/// draws its bullet in the gutter it keeps beside each child, and a selected item its selected
+/// mark before what it holds, its whole box reversed.
+fn paint(grid: Canvas, n: Node, p: Placed, path: string, focus: string) {
+    if closed_node(n) { return }
+    let r = p.rect
+    let pad = n.box.layout.pad
+    let left = r.x + pad_cols(pad?.start ?? .None)
+    let top = r.y + gap_rows(pad?.top ?? .None)
+    let gutter = if path == focus { pointer_cells } else { 0 }
+    if gutter > 0 {
+        put(grid, left, top, grid.glyphs.focus)
+        grid.cursor.set(Pos { x: left + gutter, y: top })
+    }
+    let inner = r.w - (left - r.x) - pad_cols(pad?.end ?? .None) - gutter - kept_cells(n)
+    if selected_item(n) {
+        put(grid, left + gutter, top, grid.glyphs.selected)
+        grid.looks.push(Look { y: r.y, rows: r.h, from: left, to: r.x + r.w, style: reverse })
+    }
+    let style = look_of(n, gutter > 0)
+    for i, line in own_lines(n, inner, grid.glyphs) {
+        put(grid, left + gutter + kept_cells(n), top + i, line)
+        if style > 0 {
+            grid
+                .looks
+                .push(
+                    Look {
+                        y: top + i,
+                        from: left,
+                        to: left + gutter + kept_cells(n) + cells(line),
+                        style: style,
+                    },
+                )
+        }
+    }
+    let held = if holds_children(n) { n.children } else { [] }
+    for i, c in held {
+        if n.prim is .List && !closed_node(c) { put(grid, p.kids[i].rect.x - kept_cells(n), p.kids[i].rect.y, "• ") }
+        paint(grid, c, p.kids[i], "${path}.${i}", focus)
+    }
+}

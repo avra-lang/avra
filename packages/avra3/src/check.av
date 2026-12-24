@@ -1,0 +1,305 @@
+//! `avra3 check [dir]` — every package at or below the directory judged over the machine's store: each refusal on
+//! stdout as `AvraPlacedSaid.told()` tells it, one line of counts on stderr, and a verdict for its status — 2 where an
+//! answer the store kept is not what its question answers now, 1 where anything is refused, else 0. It asks what a build
+//! asks of each package, through one door, `AvraPackage.checked`, and reads no file or definition of its own. Each
+//! package is judged in an engine of its own (`apart`), its generators' runner standing around the whole of that run.
+use @std.avra.features.annotations.generated.{AvraRunner, generating}
+use @std.avra.features.manifest.shape.{MANIFEST}
+use @std.avra.package.{AvraPackage}
+use @std.engine.apart.{apart}
+use @std.engine.deal.{EngineDeal}
+use @std.engine.engine.{EngineDefinition, in_force}
+use @std.engine.leaving.{EngineEnd}
+use @std.engine.store.{EngineStore}
+use work.{absolute, floor_placed, kept_wrong}
+use @std.io.{exists, is_dir, is_file, list_dir}
+use @std.path.{dir_of, joined_path}
+use @std.process.spent.{spent_by_now}
+use @std.time.{now_ms}
+use generators.{runner}
+use named.{named_at}
+use times.{BuildTimes}
+
+/// What a check keeps between runs, its frontier in the machine's store: one a package, kept by where it stands, and the
+/// last of the package wherever it stands.
+export const CHECKED: string = "check"
+
+/// What a check found: each refusal as told, each warning as told, which refuses nothing, how many packages and files it judged and how many of those read
+/// unbroken, how long it took, how many questions it worked out rather than found kept, and each question whose kept
+/// answer, sampled, is not what it answers now.
+export type CheckReport = {
+    said: List<string>,
+    warned: List<string>,
+    packages: int,
+    files: int,
+    unbroken: int,
+    ms: int,
+    worked: int,
+    wrong: List<string>,
+    /// What each package's parts took, where that is asked.
+    times: List<string> = [],
+}
+
+impl CheckReport {
+    /// This report as one line.
+    fn summary() -> string {
+        "${self.packages} packages, ${self.files} files, ${self.unbroken} unbroken, ${self.said.length} refused${if self.warned.is_empty() { "" } else { ", ${self.warned.length} warned" }} — ${self.ms} ms, ${self.worked} worked"
+    }
+
+    /// The exact counts `--counts` says: the packages and files judged, how many read unbroken, how many refused, how
+    /// many warned of, and how many questions this run worked out rather than found kept.
+    fn counts_line() -> string {
+        "counts: packages=${self.packages} files=${self.files} unbroken=${self.unbroken} refused=${self.said.length} warned=${self.warned.length} worked=${self.worked}"
+    }
+}
+
+/// What one package came to.
+type CheckedPackage = {
+    said: List<string>,
+    warned: List<string>,
+    files: int,
+    unbroken: int,
+    worked: int,
+    wrong: List<string>,
+    /// What its parts took, where that is asked.
+    times: string? = null,
+}
+
+/// What `checked` answers of the package at `root`, and where `timed` what its parts took.
+fn told_times(root: string, timed: bool, checked: fn() -> CheckedPackage) -> CheckedPackage {
+    if !timed { return checked() }
+    let before = spent_by_now()
+    let e = in_force()
+    let own = e.cpu_own()
+    let cpu = own + e.cpu_reaped()
+    e.timed_by_cpu()
+    let c = checked()
+    let done = e.work_here(spent_by_now().since(before).micros)
+    let took = BuildTimes.none()
+    // the process's own clock runs over every package it checks
+    took
+        .ended(
+            done with { cpu: done.cpu - cpu, own_cpu: done.own_cpu - own, outside: done.outside - own },
+        )
+    c with { times: "${root}\n${took.told()}" }
+}
+
+/// What runs the generators of the package at a root, its std packages under a std root: none where none can run.
+export alias CheckGenerators = fn(string, string) -> AvraRunner?
+
+/// What `each` answers of each of `roots`, packages or lone files, each in an engine of its own over the store `store`
+/// opens, the runner `generators` answers for it standing from before its last run is taken up. A package nothing is refused
+/// of is where a check of it in another checkout starts.
+fn judged(
+    roots: List<string>,
+    std: string,
+    store: fn() -> dyn EngineStore,
+    definitions: List<EngineDefinition>,
+    generators: CheckGenerators,
+    each: fn(string) -> CheckedPackage,
+    last: EngineEnd,
+) -> List<CheckedPackage> {
+    apart(
+        store,
+        definitions,
+        CHECKED,
+        roots,
+        (root, run) -> {
+            ctx generating = generators(if is_dir(root) { root } else { dir_of(root) }, std)
+            run()
+        },
+        each,
+        last,
+        named: named_at,
+        stood: (c) -> c.said.is_empty(),
+    )
+}
+
+/// Every package at or below `dir` judged, its std packages under `std`, each in an engine of its own over the store
+/// `store` opens, its generators run by what `generators` answers. The engine judged last ends as `last` says: of packages
+/// dealt as listed that is `dir`'s own, the one a check is mostly of, though its words stay first.
+export fn checked_at(
+    dir: string,
+    std: string,
+    store: fn() -> dyn EngineStore,
+    definitions: List<EngineDefinition>,
+    deal: EngineDeal = EngineDeal.Listed,
+    generators: CheckGenerators = runner,
+    timed: bool = false,
+    last: EngineEnd = EngineEnd.Closed,
+) -> CheckReport {
+    let started = now_ms()
+    let roots = package_roots(dir)
+    let listed = match deal { .Listed -> roots.drop(1).concat(roots.take(1)), .Reversed -> roots }
+    let found = judged(
+        deal.dealt(listed),
+        std,
+        store,
+        definitions,
+        generators,
+        (root) -> told_times(root, timed, () -> checked_one(root, std)),
+        last,
+    )
+    let each = match deal { .Listed -> last_first(found), .Reversed -> found }
+    CheckReport {
+        said: each.flat_map(it.said),
+        warned: each.flat_map(it.warned),
+        packages: roots.length,
+        files: each.map(it.files).sum(),
+        unbroken: each.map(it.unbroken).sum(),
+        ms: now_ms() - started,
+        worked: each.map(it.worked).sum(),
+        wrong: each.flat_map(it.wrong),
+        times: [e.times! for e in each if e.times != null],
+    }
+}
+
+/// `xs`, its last standing first.
+fn last_first<T>(xs: List<T>) -> List<T> {
+    let most = [xs.length - 1, 0].max()!
+    xs.drop(most).concat(xs.take(most))
+}
+
+/// The source file or directory `target` judged, its std packages under `std`: a directory as `checked_at` judges
+/// every package below it; a source file in the nearest package above it judged as that package; a source file in no
+/// package judged alone, as a package of that one file. Refused where `target` stands nowhere, and where it is a directory
+/// no package stands at or below: a check that examined nothing is never one that passed. The engine judged last ends as
+/// `last` says.
+export fn checked_target(
+    target: string,
+    std: string,
+    store: fn() -> dyn EngineStore,
+    definitions: List<EngineDefinition>,
+    deal: EngineDeal = EngineDeal.Listed,
+    timed: bool = false,
+    last: EngineEnd = EngineEnd.Closed,
+) -> Result<CheckReport, string> {
+    let at = absolute(target)
+    if is_dir(at) {
+        if package_roots(at).is_empty() { return .Err(unpackaged(target)) }
+        return .Ok(checked_at(at, std, store, definitions, deal, timed: timed, last: last))
+    }
+    if !is_file(at) { return .Err("`${target}` stands nowhere") }
+    let home? = manifest_home(at) else { return .Ok(checked_lone(at, std, store, definitions, last)) }
+    .Ok(checked_at(home, std, store, definitions, deal, timed: timed, last: last))
+}
+
+/// Why the directory `target` is not checked.
+fn unpackaged(target: string) -> string { "no package stands at or below `${target}`, so nothing was checked: name a package, or a file in one" }
+
+/// Where a check of `target` stands: the directory itself, the package root a file belongs to, or the directory a
+/// lone file stands in; absent where `target` stands nowhere.
+export fn target_root(target: string) -> string? {
+    let at = absolute(target)
+    if is_dir(at) { return at }
+    if !is_file(at) { return null }
+    manifest_home(at) ?? dir_of(at)
+}
+
+/// The nearest directory at or above `file` holding a manifest, where one does.
+export fn manifest_home(file: string) -> string? {
+    let parts = file.split("/")
+    let at = [i for i in 2..parts.length if is_file(joined_path(parts.take(i).join("/"), MANIFEST))]
+        .last()
+    if at == null { return null }
+    parts.take(at!).join("/")
+}
+
+/// The one source file `file`, standing in no package, judged in an engine of its own over the store: a package of
+/// that one file, at the directory it stands in.
+fn checked_lone(
+    file: string,
+    std: string,
+    store: fn() -> dyn EngineStore,
+    definitions: List<EngineDefinition>,
+    last: EngineEnd,
+) -> CheckReport {
+    let started = now_ms()
+    let each = judged(
+        [file],
+        std,
+        store,
+        definitions,
+        runner,
+        (at) -> checked_lone_one(at, std),
+        last,
+    )
+    CheckReport {
+        said: each.flat_map(it.said),
+        warned: each.flat_map(it.warned),
+        packages: 1,
+        files: each.map(it.files).sum(),
+        unbroken: each.map(it.unbroken).sum(),
+        ms: now_ms() - started,
+        worked: each.map(it.worked).sum(),
+        wrong: each.flat_map(it.wrong),
+    }
+}
+
+/// The lone file `file` judged in the engine in force: its one file admitted into a package at its own directory.
+fn checked_lone_one(file: string, std: string) -> CheckedPackage {
+    let root = dir_of(file)
+    floor_placed(std)
+    let p = AvraPackage.lying_at("lone", root)
+    p.admit(file.split("/").last() ?? file)
+    p.place_reached(std)
+    let before = in_force().worked().length
+    let said = p.checked().map(it.told())
+    let warned = p.warned_placed(p.listed()).concat(p.links_warned()).map(it.told())
+    CheckedPackage {
+        said: said,
+        warned: warned,
+        files: p.listing().paths.length,
+        unbroken: p.unbroken(),
+        worked: in_force().worked().length - before,
+        wrong: kept_answers_wrong(),
+    }
+}
+
+/// The package at `root` judged in the engine in force, a kept answer of it sampled again: under its directory's
+/// name where its manifest gives it none, which is refused there.
+fn checked_one(root: string, std: string) -> CheckedPackage {
+    floor_placed(std)
+    let p = AvraPackage.lying_at(named_at(root) ?? root.split("/").last() ?? root, root)
+    if !is_dir(joined_path(root, "src")) {
+        for n in list_dir(root) catch [] {
+            if n.ends_with(".av") { p.admit(n) }
+        }
+    }
+    p.place_reached(std)
+    let before = in_force().worked().length
+    let said = p.checked().map(it.told())
+    let warned = p.warned_placed(p.listed()).concat(p.links_warned()).map(it.told())
+    CheckedPackage {
+        said: said,
+        warned: warned,
+        files: p.listing().paths.length,
+        unbroken: p.unbroken(),
+        worked: in_force().worked().length - before,
+        wrong: kept_answers_wrong(),
+    }
+}
+
+/// Each kept answer sampled again that is not what it was kept as, as a person reads it.
+fn kept_answers_wrong() -> List<string> { in_force().audited(AUDITED, AUDIT_MS).filter(!it.held()).map((a) -> in_force().told_audited(a)) }
+
+/// How many kept answers a package's check works out again, and in about how long.
+const AUDITED: int = 1
+
+const AUDIT_MS: int = 30
+
+/// Every directory at or below `dir` holding a manifest, `dir` among them: hidden directories and build output never
+/// entered.
+fn package_roots(dir: string) -> List<string> {
+    let here = if exists(joined_path(dir, MANIFEST)) { [dir] } else { [] }
+    here
+        .concat(
+            [r for n in list_dir(dir) catch [] if entered(dir, n) for r in package_roots(joined_path(dir, n))],
+        )
+}
+
+/// Whether the entry `n` of `dir` is a directory a check walks into.
+export fn entered(dir: string, n: string) -> bool { !n.starts_with(".") && n != BUILD && is_dir(joined_path(dir, n)) }
+
+/// Where a tree's builds stand, never a package's sources.
+const BUILD: string = "build"

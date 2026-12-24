@@ -1,0 +1,373 @@
+// The closure feature: `fn(…) { … }`, `(…) -> e`, an arrow's `seat` and a trailing block, the unit a closure makes
+// and carries what it caught in, and the write a lambda caught a binding to.
+use @std.test.{all_of, same}
+use avra.{parsed}
+use lowers.{avra_lowered}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+
+spec "closures — its grammar" {
+    then "a lambda, an arrow, a seat and a trailing block parse and print back" {
+        let forms = [
+            "let f = fn(x: int) { x + 1 }",
+            "let f = (x: int) -> x + 1",
+            "let f = (mut x: int, y) -> x",
+            "let ys = xs.map() { x -> x + 1 }",
+        ]
+        same(forms.filter((s) -> parsed(s).broken() || parsed(s).printed() != s).join(" | "), "")
+    }
+}
+
+spec "closures — its lowering" {
+    then "a lambda is a unit of its own and its call carries what it caught" {
+        let l = avra_lowered("let k = 10\nlet f = (x: int) -> x + k\nf(2)")
+        same("${l.refused.length} ${l.units.length} ${l.ins.length > 0}", "0 1 true")
+    }
+    then "a write to a binding a lambda caught is refused as closures.caught_write" {
+        let l = avra_lowered("let held = [1, 2]\nlet g = () -> { held[0] = 9 }")
+        same(
+            [it.voice.kind?.word ?? "" for it in l.refused.concat(l.units.flat_map(it.refused))]
+                .join(","),
+            "closures.caught_write",
+        )
+    }
+    then "a binding of the lambda's own and a read of one caught each lower" {
+        let l = avra_lowered(
+            "let held = [1, 2]\nlet g = () -> {\n    mut own = held\n    own[0] = held[1]\n    own[0]\n}",
+        )
+        same("${l.refused.length} ${l.units.flat_map(it.refused).length}", "0 0")
+    }
+}
+
+spec "closures — what fills a fn's seat" {
+    then "is no value that is not a fn, a literal or a name alike" {
+        let refused = [
+            "let n = [1, 2].map(\"..\")",
+            "let n = [1, 2].filter(true)",
+            "fn each(f: fn(int) -> int) -> int { f(1) }\nlet n = each(f: 7)",
+            "fn each(f: fn(int) -> int) -> int { f(1) }\nlet k = 7\nlet n = each(k)",
+            "let f: fn(int) -> int = 7",
+        ]
+        same(refused.filter((t) -> prelude_built(t).refused.is_empty()).join(" | "), "")
+    }
+    then "is an argument its own `it` makes a fn, a fn by its name, a lambda, or none where none may stand" {
+        same(
+            [
+                "let n = [1, 2].map(it + 1)",
+                "fn up(n: int) -> int { n + 1 }\nlet n = [1, 2].map(up)",
+                "let n = [1, 2].map((_x) -> \"..\")",
+                "type F = fn() -> int\nfn on(f: F? = null) -> int { 1 }\nlet n = on(null)",
+            ]
+                .map((t) -> prelude_built(t).refused.map(it.voice.said).join(","))
+                .join(""),
+            "",
+        )
+    }
+}
+
+spec "closures — what is called" {
+    then "is refused as no fn where it is none, and by its seats where it is one, a named fn type's among them" {
+        same(
+            [
+                "let k = 3\nlet n = k(1)",
+                "type F = fn(int) -> int\nfn run(f: F) -> int { f(\"x\") }",
+                "type F = fn(int) -> int\nfn run(f: F?) -> int { f(1) }",
+            ]
+                .map(
+                    (t) -> prelude_built(t)
+                        .refused
+                        .map(it.voice.said.contains("only a fn is called"))
+                        .map((b) -> "${b}")
+                        .join(","),
+                )
+                .join(" / "),
+            "true / false / false",
+        )
+    }
+}
+
+/// The kinds of what the method `ends` of `T`, written `body` and called, is refused for: `T` a record of the fields
+/// `fields` beside its own, given as `given`.
+fn ends_said(fields: string, given: string, body: string) -> string {
+    let inner = "type In = { k: int, j: int }\nimpl In {\n    mut fn up() -> int {\n        self.k = self.k + 1\n        self.k\n    }\n}\n"
+    let owner = "type T = { n: int, m: int${fields}, in_: In }\nimpl T {\n    fn read() -> int { self.n }\n    mut fn bump() -> int {\n        self.n = self.n + 1\n        self.n\n    }\n    mut fn ends(xs: List<int>) {\n        ${body}\n    }\n}\n"
+    let called = "mut t = T { n: 0, m: 0${given}, in_: In { k: 0, j: 0 } }\nt.ends([1, 2])\n"
+    prelude_built("${inner}${owner}${called}")
+        .refused
+        .map(it.voice.kind?.word ?? it.voice.said)
+        .join(",")
+}
+
+spec "closures — a receiver caught" {
+    given "a receiver held in registers, and one in a box" {
+        let wide = ", a: string, b: string, c: string, d: List<int>"
+        let said = (body: string) -> "${ends_said("", "", body)} ${ends_said(wide, ", a: \"\", b: \"\", c: \"\", d: []", body)}"
+        let caught = "closures.caught_write closures.caught_write"
+        then "it is written by no lambda, by a field or by a writing method" {
+            all_of(
+                [
+                    same(said("let ys = xs.map((_x) -> self.bump())"), caught),
+                    same(said("let f = () -> { self.n = 5 }"), caught),
+                ],
+            )
+        }
+        then "nor by a lambda in a lambda, or through a field of it" {
+            all_of(
+                [
+                    same(
+                        said("let ys = xs.map((_x) -> xs.map((_y) -> self.bump()).length)"),
+                        caught,
+                    ),
+                    same(said("let ys = xs.map((_x) -> self.in_.up())"), caught),
+                ],
+            )
+        }
+        then "it is read by any, and written where the method itself runs" {
+            all_of(
+                [
+                    same(said("let ys = xs.map((_x) -> self.read() + self.n)"), " "),
+                    same(
+                        said(
+                            "for _x in xs { let _ = self.bump() }\n        let ys = [self.bump() for _x in xs]",
+                        ),
+                        " ",
+                    ),
+                ],
+            )
+        }
+    }
+}
+
+/// What the calls of `text` are refused for, each in its law's kind and words.
+fn counted(text: string) -> string {
+    let l = avra_lowered(text)
+    [("${it.voice.kind?.word ?? ""}: ${it.voice.said.split(",").first() ?? ""}") for it in l.refused.concat(l.units.flat_map(it.refused))]
+        .join(" / ")
+}
+
+/// How a seat left, of its name and its type, is said by `counted`.
+fn left(seat: string) -> string { "closures.unfilled_seat: the seat `${seat}` has no default" }
+
+spec "closures — a call fills each seat its fn takes" {
+    then "the first seat left with no default is named, by its type where that is known" {
+        all_of(
+            [
+                same(
+                    counted("fn f(n: int, by: string) -> int { n }\nlet a: int = f(1)"),
+                    left("by: string"),
+                ),
+                same(
+                    counted("fn f(n: int, by: string) -> int { n }\nlet a: int = f()"),
+                    left("n: int"),
+                ),
+                same(
+                    counted("fn f(n: int, b: int = 1, c: int) -> int { n }\nlet a: int = f(1)"),
+                    left("c: int"),
+                ),
+                same(counted("fn f<T>(n: T, by: T) -> int { 1 }\nlet a: int = f(1)"), left("by")),
+                same(
+                    counted("fn f(n: int, ..xs: List<int>) -> int { n }\nlet a: int = f()"),
+                    left("n: int"),
+                ),
+            ],
+        )
+    }
+    then "a method's seat is named past its receiver, and a fn value's by its place" {
+        all_of(
+            [
+                same(
+                    counted(
+                        "type B = { n: int }\nimpl B {\n    fn plus(by: int, times: int) -> int { by }\n}\nlet a: int = B { n: 1 }.plus(1)",
+                    ),
+                    left("times: int"),
+                ),
+                same(
+                    counted("let f = (a: int, b: string) -> a\nlet v: int = f(1)"),
+                    left("#2: string"),
+                ),
+            ],
+        )
+    }
+    then "an argument past the last seat is counted, and none is where a seat takes the rest" {
+        all_of(
+            [
+                same(
+                    counted("fn f(n: int) -> int { n }\nlet a: int = f(1, 2)"),
+                    "closures.past_seats: this call hands over 2",
+                ),
+                same(
+                    counted("fn f(n: int, ..xs: List<int>) -> int { n }\nlet a: int = f(1, 2, 3)"),
+                    "",
+                ),
+                same(counted("fn f(n: int, by: int = 2) -> int { n }\nlet a: int = f(1)"), ""),
+            ],
+        )
+    }
+}
+
+/// What typing alone says of `text`: what a check says of it, each in its law's kind and words.
+fn typed_said(text: string) -> string {
+    [("${it.voice.kind?.word ?? ""}: ${it.voice.said.split(",").first() ?? ""}") for it in mistyped_in(text)]
+        .join(" / ")
+}
+
+/// The fns and the type every case below calls.
+const NAMING: string = "fn two(a: string, b: int) -> int { b }\nfn plain(v: string, min: int = 0) -> int { min }\nfn rested(n: int, ..xs: List<int>) -> int { n }\nfn both<T>(a: T, b: T) -> int { 1 }\ntype B = { n: int }\nimpl B {\n    fn m(a: int, b: int) -> int { a }\n}\nenum S { Area(w: int, h: int) }\n"
+
+spec "closures — typing says what a call that names a seat leaves wrong" {
+    then "a seat left out is named, whatever the call reaches" {
+        all_of(
+            [
+                same(typed_said("${NAMING}let x = two(b: 3)"), left("a: string")),
+                same(typed_said("${NAMING}let x = two(a: \"a\")"), left("b: int")),
+                same(typed_said("${NAMING}let x = B { n: 1 }.m(b: 2)"), left("a: int")),
+                same(typed_said("${NAMING}let x: S = .Area(w: 3)"), left("h: int")),
+                same(typed_said("${NAMING}let q: B? = null\nlet x = q?.m(b: 2)"), left("a: int")),
+                same(typed_said("${NAMING}let x = both(b: 1)"), left("a")),
+            ],
+        )
+    }
+    then "a seat left out is what is said, whatever the seat that is named was handed" {
+        same(typed_said("${NAMING}let x = plain(min: \"three\")"), left("v: string"))
+    }
+    then "a name no seat wears, a seat filled twice, and an argument past the last are each said" {
+        all_of(
+            [
+                same(
+                    typed_said("${NAMING}let x = two(\"a\", c: 3)"),
+                    "closures.unnamed_seat: no seat is named `c`",
+                ),
+                same(
+                    typed_said("${NAMING}let x = two(\"a\", a: \"b\", b: 1)"),
+                    "closures.seated_twice: the seat `a` is filled twice — once where an argument stands",
+                ),
+                same(
+                    typed_said("${NAMING}let x = two(a: \"a\", 2, 3)"),
+                    "closures.past_seats: this call hands over 3",
+                ),
+            ],
+        )
+    }
+    then "a fn value's seats have no names, a declared fn held as a value among them" {
+        all_of(
+            [
+                same(
+                    typed_said("let f = (a: int) -> a\nlet x = f(a: 1)"),
+                    "closures.nameless_seats: `a` names a seat",
+                ),
+                same(
+                    typed_said("${NAMING}let g = two\nlet x = g(a: \"a\", b: 1)"),
+                    "closures.nameless_seats: `a` names a seat",
+                ),
+                same(
+                    typed_said("${NAMING}let x = (two)(a: \"a\", b: 1)"),
+                    "closures.nameless_seats: `a` names a seat",
+                ),
+            ],
+        )
+    }
+    then "a call that fills each seat, by its name or where it stands, is said nothing of" {
+        all_of(
+            [
+                same(
+                    typed_said(
+                        "${NAMING}let x = two(b: 3, a: \"a\") + two(\"a\", b: 3) + plain(\"a\")",
+                    ),
+                    "",
+                ),
+                same(typed_said("${NAMING}let x = rested(n: 1) + rested(n: 1, 2, 3)"), ""),
+                same(
+                    typed_said(
+                        "${NAMING}let x = B { n: 1 }.m(b: 2, a: 1) + both(b: 1, a: 2) + both<int>(b: 1, a: 2)",
+                    ),
+                    "",
+                ),
+                same(typed_said("${NAMING}let x: S = .Area(h: 3, w: 1)"), ""),
+                same(typed_said("${NAMING}let q: B? = null\nlet x = q?.m(b: 2, a: 1)"), ""),
+                same(
+                    typed_said(
+                        "fn put(mut xs: List<int>, n: int) { xs[0] = n }\nmut ys = [1]\nput(n: 2, xs: ys)",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+/// What the calls of `text` are refused for, each after what it is said at.
+fn unfit(text: string) -> string {
+    let l = avra_lowered(text)
+    ["${text.substring(s.span.from, s.span.to)}: ${s.voice.said}" for s in l.refused.concat(l.units.flat_map(it.refused))]
+        .join(" / ")
+}
+
+spec "closures — an argument is of the type its seat takes" {
+    then "said at the argument, after one that a lift takes" {
+        all_of(
+            [
+                same(
+                    unfit("fn f(n: int?, by: string) -> int { n ?? 0 }\nlet a: int = f(1, 2)"),
+                    "2: `f` takes `string` for `by`, and this is `int`",
+                ),
+                same(
+                    unfit("fn f(n: int, by: string) -> int { n }\nlet a: int = f(by: 1, n: 2)"),
+                    "by: 1: `f` takes `string` for `by`, and this is `int`",
+                ),
+                same(
+                    unfit(
+                        "fn f(n: int, ..by: List<string>) -> int { n }\nlet a: int = f(1, \"a\", 2)",
+                    ),
+                    "2: `f` takes `string` for `by`, and this is `int`",
+                ),
+            ],
+        )
+    }
+    then "of a method by its name, and of a fn a value holds by the value's, its seats unnamed" {
+        all_of(
+            [
+                same(
+                    unfit(
+                        "type B = { n: int }\nimpl B {\n    fn plus(by: int) -> int { by }\n}\nlet a: int = B { n: 1 }.plus(true)",
+                    ),
+                    "true: `.plus` takes `int` for `by`, and this is `bool`",
+                ),
+                same(
+                    unfit("let f = (a: int) -> a\nlet v: int = f(true)"),
+                    "true: `f` takes `int` here, and this is `bool`",
+                ),
+            ],
+        )
+    }
+}
+
+/// Generic fns a closure is handed to, and one that answers what may be absent.
+const HANDED: string = "fn each<A, B>(xs: List<A>, f: fn(A) -> B) -> List<B> { [f(x) for x in xs] }\nfn has<T>(xs: List<T>, x: T) -> bool { false }\nfn maybe(k: int) -> int? { if k > 1 { k } else { null } }\nlet n: int = 5\n"
+
+/// What typing says of `text` after them, each at the text it stands at.
+fn handed(text: string) -> string {
+    let whole = "${HANDED}${text}"
+    mistyped_in(whole)
+        .map((s) -> "${whole.substring(s.span.from, s.span.to)}: ${s.voice.kind?.word ?? s.voice.said}")
+        .join(" / ")
+}
+
+spec "closures — what a closure's answer makes, a plainer value handed to it later" {
+    then "stays what may be absent, so its `!` is no fault" {
+        same(
+            handed(
+                "let ks = each([1, 2], (k) -> maybe(k))\nlet a: int = ks[0]!\nlet b = has(ks, n)",
+            ),
+            "",
+        )
+    }
+    then "a closure answering a plain value makes plain ones, and `!` on one is refused" {
+        same(
+            handed("let ks = each([1, 2], (k) -> k + n)\nlet a: int = ks[0]!").split(":").first() ?? "",
+            "!",
+        )
+    }
+    then "fills the union its seat writes" {
+        same(handed("let ks: List<int or string> = each([1, 2], (k) -> k + n)"), "")
+    }
+}

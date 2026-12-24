@@ -1,0 +1,164 @@
+// What an `extern fn` crosses to C with is what C reads, and a runtime fn is declared as the runtime declares it.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+
+/// The kinds of what typing says of `text`, each at its place.
+fn said(text: string) -> string {
+    mistyped_in(text)
+        .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.kind?.word ?? s.voice.said}")
+        .join(" / ")
+}
+
+spec "an `extern fn` of C's" {
+    then "takes and answers words, addresses, and fns over words" {
+        all_of(
+            [
+                same(
+                    said(
+                        "extern fn f(a: int, b: bool, c: float, d: i32, e: string, g: Bytes, h: ptr, i: ptr?, j: string?, mut k: i32, mut l: ptr?, m: fn(ptr, int) -> int) -> ptr?",
+                    ),
+                    "",
+                ),
+                same(
+                    said(
+                        "type Fd = int\nextern fn shut(fd: Fd) -> i32\nextern fn name(fd: Fd) -> string?",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "takes no box of Avra's, no absence of a value, and no fn answering an address" {
+        all_of(
+            [
+                same(
+                    said(
+                        "type P = { a: int }\nextern fn f(p: P, xs: List<int>, m: Map<string, int>)",
+                    ),
+                    "P: externs.seat / List<int>: externs.seat / Map<string, int>: externs.seat",
+                ),
+                same(said("extern fn f(x: void)"), "void: externs.seat"),
+                same(said("extern fn f(cb: fn(int) -> ptr)"), "fn(int) -> ptr: externs.seat"),
+                same(said("extern fn f() -> List<int>"), "List<int>: externs.answer"),
+                same(said("extern fn f() -> Bytes"), "Bytes: externs.answer"),
+            ],
+        )
+    }
+    then "writes a cell only of a width it says" {
+        same(
+            said("extern fn f(mut n: int, mut s: string)"),
+            "int: externs.cell / string: externs.cell",
+        )
+    }
+}
+
+/// An `extern fn` of C's, then `rest`.
+fn far(rest: string) -> string { said("extern fn far(n: int) -> int\n" + rest) }
+
+spec "the name of an `extern fn` of C's" {
+    then "is no value: bound, handed over, answered" {
+        all_of(
+            [
+                same(far("let f = far"), "far: externs.value"),
+                same(far("let xs = [1].map(far)"), "far: externs.value"),
+                same(far("fn g() -> fn(int) -> int { far }"), "far: externs.value"),
+            ],
+        )
+    }
+    then "is called, in a lambda too" { same(far("let a = far(1)\nlet f = (n: int) -> far(n)"), "") }
+    then "is another binding's where one takes it" { same(far("fn g(far: int) -> int {\n    let n = far\n    n\n}"), "") }
+    then "with a body is a value, as any fn's" {
+        same(said("extern fn near(n: int) -> int { n }\nlet f = near"), "")
+    }
+    then "names itself to a mark, whose own call says what its seat takes" { same(far("@keep(far)\ntype P = { a: int }"), "") }
+    then "closes a resource, named by `@resource`" {
+        same(
+            prelude_built(
+                "use @std.meta.{resource}\n\nextern fn page_close(p: ptr)\nextern fn page_open(n: i32) -> Handle<Page>?\n\n@resource(page_close)\ntype Page = { }\n\nlet p = page_open(1)\n",
+                {
+                    "@std.meta": "export type Fn = { name: string }\n\nexport type Type = { name: string }\n\nexport fn resource(_t: Type, _closer: Fn) {}\n",
+                },
+            )
+                .refused
+                .map((s) -> s.voice.kind?.word ?? s.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+}
+
+spec "an `extern fn` of the runtime's" {
+    then "is declared as it stands" {
+        same(
+            said(
+                "extern fn avra_array_new() -> List<int>\nextern fn avra_str_len(s: string) -> int\nextern fn avra_rc_release(p: ptr)",
+            ),
+            "",
+        )
+    }
+    then "with its seats, its boxes, its answer, and no absence" {
+        all_of(
+            [
+                same(
+                    said("extern fn avra_rc_release(a: ptr, b: ptr)"),
+                    "avra_rc_release: externs.row",
+                ),
+                same(said("extern fn avra_str_len(xs: List<int>) -> int"), "List<int>: externs.row"),
+                same(said("extern fn avra_str_len(s: string?) -> int"), "string?: externs.row"),
+                same(said("extern fn avra_array_new() -> bool"), "bool: externs.row"),
+            ],
+        )
+    }
+}
+
+spec "a width" {
+    then "stands only where C reads it" {
+        all_of(
+            [
+                same(said("fn n() -> i64 { 3 }"), "i64: externs.width"),
+                same(said("extern fn f(xs: List<i32>)"), "List<i32>: externs.seat"),
+                same(said("type P = { n: u32 }"), "u32: externs.width"),
+            ],
+        )
+    }
+}
+
+spec "a type read through its names" {
+    then "ends where names stand over one another" {
+        same(
+            said("type A = B\ntype B = A\nextern fn f(a: A)"),
+            "type A = B: type_expr.over_itself / A: externs.seat",
+        )
+    }
+    then "is what C reads when that is, and no more" {
+        same(
+            said(
+                "type Rows = List<int>\ntype Fd = int\ntype Up = Fd\nextern fn f(a: Up, b: Rows, c: int?)",
+            ),
+            "Rows: externs.seat / int?: externs.seat",
+        )
+    }
+    then "a tag alone is a word" {
+        same(said("enum Mode { Read, Write }\nextern fn f(m: Mode) -> Mode"), "")
+    }
+}
+
+spec "a host fn's name" {
+    then "is none C's library, the runtime, a program's start or C's compiler has" {
+        same(
+            said(
+                "extern fn malloc(n: int) -> int { 0 }\nextern fn cosf(x: float) -> float { x }\nextern fn avra_array_new() { }\nextern fn main() -> int { 0 }\nextern fn _Exit(n: int) { }\nextern fn __w() { }",
+            ),
+            "malloc: externs.taken / cosf: externs.taken / avra_array_new: externs.taken / main: externs.taken / _Exit: externs.taken / __w: externs.taken",
+        )
+    }
+    then "is free otherwise; and an extern fn with no body names what C has" {
+        same(
+            said(
+                "extern fn page_event(n: int) -> int { n }\nextern fn _quiet() { }\nextern fn open_door() { }\nextern fn malloc(n: int) -> ptr\nextern fn time(at: ptr) -> int\nfn malloc_all() { }",
+            ),
+            "",
+        )
+    }
+}

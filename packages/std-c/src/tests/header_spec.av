@@ -1,0 +1,76 @@
+// What a header declares, asked of the machine's clang. A system header needs no package on disk; the
+// compiler's own suite holds the headers a manifest names (compiler/tests/headers_spec.av).
+use @std.engine.engine.{engine}
+use declared.{CDecl, CType}
+use package.{CPackage}
+use refusal.{CRefusal}
+use tests.support.{Place, place}
+use way.{CWay}
+
+/// What `<word>` declares of `names`.
+fn asked(name: string, word: string, names: List<string>) -> Result<List<CDecl>, CRefusal> {
+    let p = place(name)
+    p.c("none", "")
+    own(p, word, names)
+}
+
+/// What `<word>` declares of `names`, the place's own directories searched.
+fn own(p: Place, word: string, names: List<string>) -> Result<List<CDecl>, CRefusal> {
+    ctx engine = p.engine()
+    CPackage { name: "p", way: CWay { include: ["one", "two"] } }.declared(word, names)
+}
+
+/// How many of `names` it declares; -1 where it was refused.
+fn count(p: Place, word: string, names: List<string>) -> int { match own(p, word, names) { .Ok(d) -> d.length, .Err(_) -> -1 } }
+
+spec "c/header — a system header" {
+    then "a function it declares is read, its seats and its answer" {
+        match asked("sys", "<stdlib.h>", ["abs"]) {
+            .Ok(decls) -> decls == [
+                CDecl {
+                    name: "abs",
+                    answer: CType.Int(32, true),
+                    seats: [CType.Int(32, true)],
+                    variadic: false,
+                },
+            ],
+            .Err(_) -> false,
+        }
+    }
+    then "a name it does not declare is none" {
+        match asked("sys_none", "<stdlib.h>", ["avra_nowhere"]) {
+            .Ok(decls) -> decls.is_empty(),
+            .Err(_) -> false,
+        }
+    }
+    then "one clang does not find is refused, and named" {
+        match asked("sys_lost", "<avra_nowhere.h>", ["abs"]) {
+            .Err(.Refused(word, _, said)) -> word == "<avra_nowhere.h>" && said.contains("file not found"),
+            rest -> false,
+        }
+    }
+}
+
+spec "c/header — asked again" {
+    then "a header that comes to stand lifts the refusal" {
+        let p = place("header_lift")
+        p.c("none", "")
+        let refused = count(p, "<own_h.h>", ["f"])
+        p.c("one/own_h.h", "int f(int);\n")
+        refused == -1 && count(p, "<own_h.h>", ["f"]) == 1
+    }
+    then "one that comes to stand before another is the one read" {
+        let p = place("header_before")
+        p.c("two/own_h.h", "int f(int);\n")
+        let other = count(p, "<own_h.h>", ["g"])
+        p.c("one/own_h.h", "int g(int);\n")
+        other == 0 && count(p, "<own_h.h>", ["g"]) == 1
+    }
+    then "and a directory below" {
+        let p = place("header_below")
+        p.c("two/sub/own_h.h", "int f(int);\n")
+        let other = count(p, "<sub/own_h.h>", ["g"])
+        p.c("one/sub/own_h.h", "int g(int);\n")
+        other == 0 && count(p, "<sub/own_h.h>", ["g"]) == 1
+    }
+}

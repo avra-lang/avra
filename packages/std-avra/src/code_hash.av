@@ -1,0 +1,507 @@
+//! A FN'S CODE HASH, as a program answers `@std/meta`'s `code_hash`: what the fn's lowered code does and everything it
+//! reaches, as one key. Each unit it reaches is its layouts and its instructions with every symbol taken out, then the
+//! units it names, each by its own hash — so a rename or a reindent moves nothing,
+//! and an edit to the fn or to anything it reaches moves the hash. What no unit answers is folded by what does: a
+//! runtime row by its name, a package's C by its name and every C file of that package, a settled aggregate by its
+//! boxes, and a body's frame — which moves with the lines above the body — by nothing.
+use @std.c.{CPackage, CWay}
+use @std.engine.encoding.{Encoded}
+use @std.engine.files.{file_text}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{question}
+use @std.engine.sums.{summed}
+use @std.graph.{components}
+use @std.text.{text_before}
+use items.{AvraPackageFile, AvraSymbol}
+use @std.ir.{
+    Digest,
+    Ins,
+    Static,
+    blake_key,
+    digest_bytes,
+    digest_ins,
+    digest_int,
+    digest_key,
+    digest_text,
+    new_digest,
+    resymbolled,
+    rt_sig_of,
+    static_syms,
+    symbols_of,
+}
+use lowers.{AvraBuilt, AvraInstanced, AvraRelocation, AvraUnit, called_by}
+use features.manifest.package.{AvraPackage as ManifestPackage}
+use features.manifest.shape.{AvraManifestRead, MANIFEST}
+use features.externs.hosts.{AvraPackage as HostsPackage}
+use package.{AvraDefiner, AvraPackage, AvraPart, parts_at}
+use reached.{AvraHomeUnits, AvraUnitAt, AvraUnitId, AvraUnitSpot, unit_id}
+
+/// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
+@Encoded
+export type AvraOwnCode = { key: string, refs: List<AvraUnitId> }
+
+/// A unit's own code, which unit it is, and each fn whose code hash it asks.
+@Encoded
+export type AvraNamedCode = { unit: AvraUnitId, code: AvraOwnCode, targets: List<AvraUnitId> }
+
+impl AvraUnit {
+    /// Its own code and which unit it is, standing in the package `package`, `hosts` the packages leaving each
+    /// fn to the host.
+    fn named_code(package: string, hosts: Map<string, List<string>>) -> AvraNamedCode {
+        AvraNamedCode {
+            unit: unit_id(self.symbol.spelled()),
+            code: self.own_code(package, hosts),
+            targets: self.relocations.map(it.hashed()).distinct_by(it.of.spelled()),
+        }
+    }
+
+    /// Its own code: its layouts, its instructions with every unit it names taken out, and the C answering what it
+    /// calls of a package's own: `package`'s, and that of each `hosts` says leaves one of them to the host too, since the C
+    /// may lie beside either.
+    fn own_code(package: string, hosts: Map<string, List<string>>) -> AvraOwnCode {
+        mut units: Map<string, bool> = {}
+        for n in called_by(self) { units.set(n, true) }
+        mut statics: Map<string, Static> = {}
+        for st in self.statics { statics.set(st.name, st) }
+        let laid = self
+            .seats
+            .map(it.spelled())
+            .concat([self.answer?.spelled() ?? "none"])
+            .fold(new_digest(), digest_text)
+        let code = self
+            .ins
+            .fold(laid, (d, i) -> digest_ins(d, resymbolled(i, (s) -> taken_out(s, units, statics))))
+        let called = self.calls_c()
+        let foreign = if called.is_empty() { "" } else { " c ${c_beneath(package, called, hosts).join(" ")}" }
+        AvraOwnCode {
+            key: "${digest_key(code)}${foreign}",
+            refs: [unit_id(r) for i in self.ins for s in symbols_of(i) for r in refs_of(s, units, statics)]
+                .concat(self.relocations.map(it.hashed())),
+        }
+    }
+
+    /// The fns C answers that it calls, each once.
+    fn calls_c() -> List<string> { self.ins.flat_map(called_in_c).distinct() }
+
+    /// It with each constant it holds a place for answered by the code hash its relocation names, as `hash` says it.
+    fn hashes_answered(hash: fn(AvraUnitId) -> string) -> AvraUnit {
+        if self.relocations.is_empty() { return self }
+        self with { ins: self.ins.map((i) -> hash_answered(i, self.relocations, hash)), relocations: [] }
+    }
+
+    /// It with each code hash it asks called by name, `hash_fn`'s: no hash stands in its code, so one that moves moves
+    /// what answers it and not what asks it.
+    fn hashes_called() -> AvraUnit {
+        if self.relocations.is_empty() { return self }
+        self with { ins: self.ins.map((i) -> hash_called(i, self.relocations)), relocations: [] }
+    }
+}
+
+/// What the fn answering the code hash of the unit `of` is named in a program that holds each hash once (`hashes_called`).
+export fn hash_fn(of: AvraUnitId) -> string { "code hash of ${of.of.spelled()}" }
+
+impl AvraRelocation {
+    /// The unit whose code hash fills it.
+    fn hashed() -> AvraUnitId { unit_id(self.target.spelled()) }
+}
+
+/// `i`, a constant one of `relocations` holds a place for answered by the hash of its fn.
+fn hash_answered(i: Ins, relocations: List<AvraRelocation>, hash: fn(AvraUnitId) -> string) -> Ins {
+    match i {
+        .ConstStr(dst, _) -> {
+            let at? = relocations.find(it.reg == dst) else { return i }
+            Ins.ConstStr(dst, hash(at.hashed()))
+        },
+        rest -> i,
+    }
+}
+
+/// `i`, a constant one of `relocations` holds a place for as the call that answers the hash of its fn.
+fn hash_called(i: Ins, relocations: List<AvraRelocation>) -> Ins {
+    match i {
+        .ConstStr(dst, _) -> {
+            let at? = relocations.find(it.reg == dst) else { return i }
+            Ins.Call(dst, hash_fn(at.hashed()), [])
+        },
+        rest -> i,
+    }
+}
+
+/// What stands for the symbol `s` in a unit's own code: nothing for one of `units`, or for data one of them lays, which its
+/// place says; a settled aggregate's boxes; a frame's mark; any other name itself.
+fn taken_out(s: string, units: Map<string, bool>, statics: Map<string, Static>) -> string {
+    if units.has(s) { return "" }
+    let st? = statics.get(s) else { return s }
+    if st.debug { "frame" } else if st.elsewhere { "" } else { static_key(st) }
+}
+
+/// The units the symbol `s` names: itself, or each a settled aggregate's boxes hold the code of, or the one that lays it.
+fn refs_of(s: string, units: Map<string, bool>, statics: Map<string, Static>) -> List<string> {
+    if units.has(s) { return [s] }
+    let st? = statics.get(s) else { return [] }
+    if st.debug { [] } else { static_syms([st]).filter((c) -> units.has(c)) }
+}
+
+/// The fn C answers that `i` calls where it is no runtime row: a package's own.
+fn called_in_c(i: Ins) -> List<string> {
+    match i {
+        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> if rt_sig_of(callee) == null { [callee] } else { [] },
+        rest -> [],
+    }
+}
+
+/// A settled aggregate by its boxes alone: its name and where it was read are no part of what it holds.
+fn static_key(st: Static) -> string {
+    digest_key(
+        digest_bytes(
+            new_digest(),
+            (st with { name: "", home: null, at_item: null, laid_by: null }).saved(),
+        ),
+    )
+}
+
+/// A unit, the units its own code names in the order it names them, and each fn whose code hash it asks: what its code
+/// does is no part of it.
+@Encoded
+export type AvraUnitNames = { unit: AvraUnitId, refs: List<AvraUnitId>, targets: List<AvraUnitId> }
+
+impl AvraNamedCode {
+    /// What it names.
+    fn names() -> AvraUnitNames { AvraUnitNames { unit: self.unit, refs: self.code.refs, targets: self.targets } }
+
+    /// Its own code's key, as a hash folds it.
+    fn digest() -> Digest { digest_text(new_digest(), self.code.key) }
+}
+
+/// WHAT NAMES WHAT among the units a program's code hashes are made of. No unit's code is part of it, so a body that
+/// names what it named moves none of it. A unit is numbered as its cycle closes: whatever it names beyond its own cycle
+/// has a lower number.
+@Encoded
+export type AvraCodeOrder = {
+    /// Which of the codes each unit's own is; past the last of them, which of `leaves` it is.
+    codes: List<int>,
+    /// Where each unit's names start among `names`, the numbers of the units it names, and where the last one's end.
+    starts: List<int>,
+    names: List<int>,
+    /// The first unit of each cycle, and how many units there are.
+    cycles: List<int>,
+    /// Each unit named that no code stands for.
+    leaves: List<AvraUnitId>,
+    /// Each fn whose hash is asked, and its number.
+    targets: List<AvraUnitId>,
+    asked: List<int>,
+}
+
+/// What the units `units` name of one another, as far as the fns they ask the hash of reach.
+fn code_order_of(units: List<AvraUnitNames>) -> AvraCodeOrder {
+    mut at: Map<AvraUnitId, int> = {}
+    for i, u in units { if !at.has(u.unit) { at.set(u.unit, i) } }
+    mut leaves: List<AvraUnitId> = []
+    for u in units {
+        for n in [..u.refs, ..u.targets] {
+            if at.has(n) { continue }
+            at.set(n, units.length + leaves.length)
+            leaves.push(n)
+        }
+    }
+    let named = units.map((u) -> u.refs.map((n) -> at.get(n)!))
+    let next = (i: int) -> if i < named.length { named[i] } else { [] }
+    let targets = units.flat_map(it.targets).distinct_by(it.of.spelled())
+    let cycle = components(targets.map((t) -> at.get(t)!), next)
+    // `components` files each node as its cycle closes
+    let codes = cycle.keys()
+    let closed = cycle.values()
+    mut number = [-1 for _i in 0..units.length + leaves.length]
+    for k, i in codes { number.set(i, k) }
+    mut starts: List<int> = [0]
+    for i in codes { starts.push(starts.last()! + next(i).length) }
+    AvraCodeOrder {
+        codes: codes,
+        starts: starts,
+        names: [number[n] for i in codes for n in next(i)],
+        cycles: [k for k, c in closed if k == 0 || closed[k - 1] != c].concat([codes.length]),
+        leaves: leaves,
+        targets: targets,
+        asked: targets.map((t) -> number[at.get(t)!]),
+    }
+}
+
+/// The units of the file `home` a program's code hashes are made of, by their places among those it reaches.
+@Encoded
+export type AvraCodesIn = { home: AvraPackageFile, places: List<int> }
+
+/// WHAT A PROGRAM'S CODE HASHES READ: the order of their units, numbered over the units of `homes` alone and the entry after
+/// them all. A unit no hash reaches is told of nowhere here, so an edit of one asks no hash again.
+@Encoded
+export type AvraCodesRead = { order: AvraCodeOrder, homes: List<AvraCodesIn> }
+
+impl AvraCodeOrder {
+    /// It over the units it reads alone, those of each of `homes`, which hold `counts` units each, and the entry's after them.
+    fn read_alone(homes: List<AvraPackageFile>, counts: List<int>) -> AvraCodesRead {
+        let home_of = [j for j, n in counts for _i in 0..n]
+        let entry = home_of.length
+        let firsts = [counts.take(j).sum() for j in 0..counts.length]
+        let read = self.codes.filter(it < entry).sorted_by_key(it)
+        mut number: Map<int, int> = {}
+        number.set(entry, read.length)
+        for k, i in read { number.set(i, k) }
+        AvraCodesRead {
+            order: self with { codes: self.codes.map((i) -> number.get(i) ?? i - entry + read.length) },
+            homes: [AvraCodesIn { home: homes[j], places: ats.map((i) -> i - firsts[j]) } for j, ats in read.grouped_by((i) -> home_of[i])],
+        }
+    }
+
+    /// The hash of each fn asked, `codes` the digest of each code in turn: each unit hashed once, over the hashes of
+    /// the units it names, those of one cycle together, since each names the others.
+    fn hashed(codes: List<Digest>) -> Map<AvraUnitId, string> {
+        mut told = self.codes.map((i) -> self.own(i, codes))
+        for c in 0..self.cycles.length - 1 { self.cycle_told(told, self.cycles[c], self.cycles[c + 1]) }
+        mut out: Map<AvraUnitId, string> = {}
+        for i, t in self.targets { out.set(t, blake_key(digest_key(told[self.asked[i]]))) }
+        out
+    }
+
+    /// What the unit whose own code is the code `i` does itself; a unit no code stands for is its name.
+    fn own(i: int, codes: List<Digest>) -> Digest {
+        if i < codes.length { return codes[i] }
+        digest_text(new_digest(), "leaf ${self.leaves[i - codes.length].of.spelled()}")
+    }
+
+    /// `told` of the units `lo` up to `hi`, one cycle, made their hashes: each told apart by its own code and those it
+    /// names, as far as the cycle tells two apart, then held to what the whole cycle is.
+    fn cycle_told(mut told: List<Digest>, lo: int, hi: int) {
+        mut apart = 0
+        while told_apart(told, lo, hi) > apart {
+            apart = told_apart(told, lo, hi)
+            let next = [self.over(told, k) for k in lo..hi]
+            for j, d in next { told.set(lo + j, d) }
+        }
+        if hi - lo == 1 { return }
+        let whole = [told[k] for k in lo..hi].sorted_by_key(it.a).fold(new_digest(), digest_into)
+        for k in lo..hi { told.set(k, digest_into(told[k], whole)) }
+    }
+
+    /// What the unit `k` does over what is told of each unit it names, in the order it names them.
+    fn over(told: List<Digest>, k: int) -> Digest {
+        let from = self.starts[k]
+        let to = self.starts[k + 1]
+        mut out = told[k]
+        for i in from..to { out = digest_into(out, told[self.names[i]]) }
+        digest_int(out, to - from)
+    }
+}
+
+/// `d` with `more` folded into it.
+fn digest_into(d: Digest, more: Digest) -> Digest { digest_int(digest_int(digest_int(digest_int(d, more.a), more.b), more.c), more.d) }
+
+/// How many of the units `lo` up to `hi` are told apart.
+fn told_apart(told: List<Digest>, lo: int, hi: int) -> int { if hi - lo == 1 { 1 } else { [told[k].a for k in lo..hi].distinct().length } }
+
+/// The program `b` with each code hash its units hold a place for answered, as text; `package` is the program's own, whose
+/// entry stands in no home and reads its parts `parts`.
+export fn code_hashes_answered(b: AvraBuilt, package: string, parts: List<AvraPart>) -> AvraBuilt {
+    let all = b.units.concat([b.entry])
+    if all.all(it.relocations.is_empty()) { return b }
+    let hosts = AvraPackage { name: package }.hosts_called(all, parts)
+    let codes = all
+        .map(
+            (u) -> u
+                .named_code(if u.home == null { package } else { b.homes[u.home!].package }, hosts),
+        )
+    let hashes = code_order_of(codes.map(it.names())).hashed(codes.map(it.digest()))
+    let hash = (t: AvraUnitId) -> hashes.get(t)!
+    b with { entry: b.entry.hashes_answered(hash), units: b.units.map(it.hashes_answered(hash)) }
+}
+
+/// The name the runtime's C is placed under.
+export const RUNTIME: string = "@avra/runtime"
+
+/// The runtime's C, as every program links it.
+export fn runtime_c() -> CPackage { CPackage { name: RUNTIME, way: CWay { include: ["."] }, directories: ["", "host"] } }
+
+/// What the runtime's C compiles to, as one print: what a question of a program ran is this code, whatever its text says.
+@question
+export fn runtime_print() -> string { runtime_c().compiled() }
+
+/// The C the packages `packages` hold, a print of each that holds any: the same for the same packages in whatever order
+/// they are reached, one that holds none adding nothing.
+fn c_prints(packages: List<string>) -> List<string> {
+    packages
+        .map((p) -> AvraPackage { name: p }.c_print())
+        .filter(!it.is_empty())
+        .distinct()
+        .sorted_by(text_before)
+}
+
+/// The C beneath a unit of `package` that calls the fns `called` of C, a print of each package's: its own package's, and that
+/// of each package `hosts` says leaves one of them to the host too; none beneath one that calls none.
+/// A package's C that itself calls another package's is not followed there: no C an answer rests on does.
+export fn c_beneath(package: string, called: List<string>, hosts: Map<string, List<string>>) -> List<
+    string,
+> {
+    if called.is_empty() { return [] }
+    c_prints([package].concat(called.flat_map((f) -> hosts.get(f) ?? [])))
+}
+
+/// The C a program links that stands in `packages`, the runtime's with it, as one print: never moved by the order the
+/// packages are reached in.
+export fn c_linked(packages: List<string>) -> EngineHash {
+    hash([runtime_print()].concat(c_prints(packages)).join("\n").bytes())
+}
+
+impl AvraPackage {
+    /// Every C file this package holds, as one digest.
+    @question
+    fn c_held() -> string { CPackage { name: self.name }.held() }
+
+    /// What this package's own C is made from, as one print: every file of it, and the way its manifest has it
+    /// compiled; nothing where it holds no C.
+    @question
+    fn c_print() -> string {
+        if CPackage { name: self.name }.units().is_empty() { return "" }
+        let way = CWay { include: self.link_words(AvraManifestRead.LinkInclude), defines: self.link_words(AvraManifestRead.LinkDefines) }
+        "${self.c_held()} ${hash(way.words(false).join("\n").bytes()).spelled()}"
+    }
+
+    /// This package's manifest, as one print: what any row of it says.
+    @question
+    fn manifest_print() -> string { hash((file_text(self.file(MANIFEST)) ?? "").bytes()).spelled() }
+
+    /// Which packages leave each fn to the host, among those a reader of the parts `parts` of this package reads.
+    @question
+    fn host_fns(parts: List<AvraPart>) -> Map<string, List<string>> {
+        mut out: Map<string, List<string>> = {}
+        for p in self.reached_written(parts) {
+            for f in AvraPackage { name: p }.hosted(self.parts_for(p, parts)).distinct() { out.set(f, (out.get(f) ?? []).concat([p])) }
+        }
+        out
+    }
+
+    /// `host_fns`, for `units`: asked only where one of them calls a fn C answers.
+    fn hosts_called(units: List<AvraUnit>, parts: List<AvraPart>) -> Map<string, List<string>> { if units.all(it.calls_c().is_empty()) { {} } else { self.host_fns(parts) } }
+
+    /// The own code of the unit `at` at `spot`, standing in this package, and the code hash of every fn it asks; none where
+    /// it hears what `spot` does not name: a fn a package's C answers is any package's a program reads, so what calls one
+    /// hears which program.
+    @question
+    fn unit_named_code(spot: AvraUnitSpot, at: AvraUnitAt) -> AvraNamedCode? {
+        let unit? = spot.unit(at) else { return null }
+        let by? = spot.program else { return if unit.calls_c().is_empty() { unit.named_code(self.name, {}) } else { null } }
+        unit.named_code(self.name, AvraPackage { name: by.package }.hosts_called([unit], by.parts))
+    }
+
+    /// The own code of the entry's own top-level unit `at` of the file at `path`: its key is the entry itself.
+    @question
+    fn entry_named_code(path: string, at: AvraUnitAt, package: string) -> AvraNamedCode {
+        let unit = self.unit_read(path, at).unit
+        let hosts = self.hosts_called([unit], parts_at(path))
+        unit.named_code(package, hosts)
+    }
+
+    /// The own code of each of `h`, which stand in this package: none where it hears what their spot does not name.
+    @question
+    fn home_codes(h: AvraHomeUnits) -> List<AvraNamedCode?> { h.units.map((at) -> self.unit_named_code(h.spot, at)) }
+
+    /// The own code of the entry of the program at `path`.
+    @question
+    fn entry_code(path: string) -> AvraNamedCode {
+        let unit = self.entry_read(path).unit
+        unit.named_code(self.name, self.hosts_called([unit], parts_at(path)))
+    }
+
+    /// The own code of each unit of the definition `d` of this package, `instance` of it where it is one, in their order.
+    @question
+    fn definition_codes(d: AvraDefiner, instance: AvraInstanced?) -> List<AvraNamedCode> {
+        self
+            .piece_of(d, instance, null)
+            .lowered
+            .units
+            .map((u) -> u.named_code(self.name, self.hosts_called([u], [AvraPart.Package])))
+    }
+
+    /// WHAT THE CODE OF `symbol` DOES, AS ONE KEY, no program named: the own code of every unit it reaches, each beside the
+    /// units it names, in the order first reached. A fn's address and a `dyn` box's table name the units they hold, so what
+    /// is called through a value is reached as what is called by name. None where only a program says what it does.
+    @question
+    fn code_beneath(symbol: AvraSymbol) -> string? {
+        let units? = self.units_beneath(symbol) else { return null }
+        let codes = [AvraPackage { name: u.definer.package }.definition_codes(u.definer, u.instance)[u.place] for u in units]
+        digest_key(codes.fold(new_digest(), (d, c) -> digest_bytes(d, c.saved())))
+    }
+
+    /// What each of `h` names: none where it hears what their spot does not name.
+    @question
+    fn home_names(h: AvraHomeUnits) -> List<AvraUnitNames?> { self.home_codes(h).map((c) -> c?.names()) }
+
+    /// The digest of the own code of each of `h`, in order: none where it hears what their spot does not name.
+    @question
+    fn home_keys(h: AvraHomeUnits) -> List<Digest?> { self.home_codes(h).map((c) -> c?.digest()) }
+
+    /// What each unit of the file `home` the program at `path` reaches names.
+    fn names_reached(path: string, home: AvraPackageFile) -> List<AvraUnitNames> {
+        let h = self.home_units(path, home)
+        let owner = AvraPackage { name: home.package }
+        [n ?? self.entry_named_code(path, h.units[i], home.package).names() for i, n in h.held((o) -> owner.home_names(o))]
+    }
+
+    /// The digest of the own code of each unit `at` names, in order.
+    fn digests_reached(path: string, at: AvraCodesIn) -> List<Digest> {
+        let h = self.home_units(path, at.home)
+        let owner = AvraPackage { name: at.home.package }
+        let held = h.held((o) -> owner.home_keys(o))
+        at
+            .places
+            .map((i) -> held[i] ?? self.entry_named_code(path, h.units[i], at.home.package).digest())
+    }
+
+    /// `names_reached` of each of the files `homes`, a list each, in order.
+    @question
+    fn names_over(path: string, homes: List<AvraPackageFile>) -> List<List<AvraUnitNames>> {
+        summed(
+            homes,
+            (h) -> h.shown(),
+            (h) -> [self.names_reached(path, h)],
+            (run) -> self.names_over(path, run),
+            (sums) -> sums.flatten(),
+        )
+    }
+
+    /// `digests_reached` of each of the files `homes`, in order.
+    @question
+    fn digests_over(path: string, homes: List<AvraCodesIn>) -> List<Digest> {
+        summed(
+            homes,
+            (h) -> h.home.shown(),
+            (h) -> self.digests_reached(path, h),
+            (run) -> self.digests_over(path, run),
+            (sums) -> sums.flatten(),
+        )
+    }
+
+    /// What the entry of the program at `path` names.
+    @question
+    fn entry_names(path: string) -> AvraUnitNames { self.entry_code(path).names() }
+
+    /// What names what among the units the code hashes of the program at `path` are made of, the entry's last.
+    @question
+    fn code_order(path: string) -> AvraCodesRead {
+        let homes = self.homes_reached(path)
+        let named = self.names_over(path, homes)
+        code_order_of(named.flatten().concat([self.entry_names(path)]))
+            .read_alone(homes, named.map(it.length))
+    }
+
+    /// The code hash of each fn the program at `path` asks the hash of: worked out over the own code of each unit one
+    /// reaches, and read one at a time through `code_hashed`.
+    @question
+    fn code_hashes(path: string) -> Map<AvraUnitId, string> {
+        let read = self.code_order(path)
+        read
+            .order
+            .hashed(self.digests_over(path, read.homes).concat([self.entry_code(path).digest()]))
+    }
+
+    /// The code hash of the fn `target` in the program at `path`.
+    @question
+    fn code_hashed(path: string, target: AvraUnitId) -> string { self.code_hashes(path).get(target)! }
+}

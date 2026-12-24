@@ -1,0 +1,74 @@
+//! COMPONENTS' TYPING LAWS: an instance's head is written before its block, never set in it by name; and a value is shown
+//! over a place, or the place is handed, never both.
+use @std.syntax.{SyntaxHead, SyntaxTree}
+use avra.{
+    AvraRecord,
+    AvraSettings,
+    parse_avra_rule_id_led,
+    parse_avra_rule_id_led_headed,
+    parse_avra_rule_id_record,
+    parse_avra_rule_id_settings,
+    parse_avra_rule_id_targs,
+    parse_avra_rule_id_typed_headed,
+    parse_avra_rule_id_titled,
+}
+use features.components.types.{AvraLayers as ComponentLayers}
+use features.components.voices.{head_named_setting, shown_over_place}
+use laws.{AvraFault, AvraTelling, law}
+use types.{AvraTypedFile}
+
+/// The block at `e` of `t`, which sets by name the head its instance would write before it.
+@law(parse_avra_rule_id_settings, parse_avra_rule_id_record)
+fn sets_head(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let owner? = t.typed.type_at(e).head() else { return [] }
+    let tree = t.meant.tree
+    let set = AvraSettings { tree: tree, at: e }
+        .member()
+        .find((m) -> m.expr() != null && t.seats_head(owner, m.word()?.written()))
+    let filled = AvraRecord { tree: tree, at: e }
+        .init()
+        .find((i) -> i.expr() != null && t.seats_head(owner, i.word()?.written()))
+    let value? = set?.expr() ?? filled?.expr() else { return [] }
+    if headed(tree, e) { return [] }
+    let seat = set?.word()?.written() ?? filled?.word()?.written() ?? ""
+    [AvraFault { at: set?.at ?? filled?.at ?? value.at, voice: head_named_setting(owner.name(), seat, value.written()), told: AvraTelling.Instead }]
+}
+
+impl AvraTypedFile {
+    /// Whether `word` names the first head seat of `owner`: the member is asked first, as typing asked it, so a record that has
+    /// none is never read whole.
+    fn seats_head(owner: SyntaxHead, word: string?) -> bool { word != null && self.seen.members_of(owner, word!).any(it.seated) && self.seen.head_seat(owner) == word }
+}
+
+/// Whether the instance the block at `e` of `t` is of writes a head before it.
+fn headed(t: SyntaxTree, e: int) -> bool {
+    let holder? = t.around(e) else { return false }
+    let r = t.rule_of(holder)
+    if r != parse_avra_rule_id_led && r != parse_avra_rule_id_led_headed && r != parse_avra_rule_id_typed_headed && r != parse_avra_rule_id_titled { return false }
+    t.nodes_in(holder).any((n) -> n < e && t.rule_of(n) != parse_avra_rule_id_targs)
+}
+
+/// The mark a member shown over a place of its component wears, naming that place: `@over(value)`.
+const OVER: string = "over"
+
+/// The block at `e` of `t`, which sets a member shown over a place and hands that place too: the caller holds what the
+/// member would show.
+@law(parse_avra_rule_id_settings, parse_avra_rule_id_record)
+fn shown_beside_place(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let set = AvraSettings { tree: tree, at: e }
+        .member()
+        .map((m) -> AvraSetting { word: m.word()?.written() ?? "", value: m.expr()?.at })
+        .concat(
+            AvraRecord { tree: tree, at: e }
+                .init()
+                .map((i) -> AvraSetting { word: i.word()?.written() ?? "", value: i.expr()?.at }),
+        )
+        .filter(it.value != null)
+    if set.length < 2 { return [] }
+    let owner? = t.typed.type_at(e).head() else { return [] }
+    [AvraFault { at: s.value!, voice: shown_over_place(owner.name(), s.word, place!) } for s in set for place in [t.seen.members_of(owner, s.word).find_map(it.marks.get(OVER)?.first()?.word())] if place != null && set.any(it.word == place!)]
+}
+
+/// A setting of an instance's block: the member it names, and the node of its value.
+type AvraSetting = { word: string, value: int? }

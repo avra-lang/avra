@@ -1,0 +1,83 @@
+//! DEFERS' TYPING CHECKS: a deferred body is work to run, whose failure is heard, and an `errdefer` stands in a body that
+//! can fail — one answering a `Result`.
+//!
+//! COST: one read of the type of each deferred body and of the body around it.
+use @std.syntax.{FN, SyntaxTree, SyntaxType, void_type}
+use avra.{
+    AvraControl,
+    AvraFn_,
+    AvraStep,
+    parse_avra_rule_id_control,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_step,
+}
+use features.defers.voices.{defer_inert, defer_unheard, errdefer_unfailing}
+use feature.{ANSWERS_ROLE}
+use items.{AvraVoice, avra_lowering}
+use laws.{AvraFault, law}
+use layouts.{RESULT_HEAD}
+use lowers.{enclosing, played}
+use types.{AvraTypedFile}
+
+/// What stands around a deferred body: a body answering a type, one whose answer is not known, or nothing.
+enum AvraDeferredIn {
+    Answering(ty: SyntaxType)
+    Unknown
+    Nothing
+}
+
+/// The `defer` or `errdefer` at `e` of `t`, where it names no work, loses a failure, or waits on one that cannot come: one
+/// law said of each.
+@law(parse_avra_rule_id_control)
+fn deferral_refused(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let v? = t.deferral_voice(AvraControl { tree: t.meant.tree, at: e }) else { return [] }
+    [AvraFault { at: e, voice: v }]
+}
+
+impl AvraTypedFile {
+    /// Why the deferral `c` is refused; none where it holds, or is no deferral.
+    fn deferral_voice(c: AvraControl) -> AvraVoice? {
+        let work? = c.later()?.at ?? c.body()?.at else { return null }
+        let word = if c.failing() == null { "defer" } else { "errdefer" }
+        if c.later() != null && names_alone(c.tree, work) { return defer_inert(word) }
+        let answer = self.typed.type_at(work)
+        if answer.head() == RESULT_HEAD { return defer_unheard(word, answer) }
+        if c.failing() == null { return null }
+        match self.deferred_in(c.at) {
+            .Answering(t) -> if t.head() == RESULT_HEAD { null } else { errdefer_unfailing(t) },
+            .Nothing -> errdefer_unfailing(null),
+            .Unknown -> null,
+        }
+    }
+
+    /// What stands around the node `e`: the nearest body that answers — a fn's by the type it writes, a lambda's by the
+    /// one its type settled.
+    fn deferred_in(e: int) -> AvraDeferredIn {
+        let tree = self.meant.tree
+        let l = avra_lowering()
+        let body? = enclosing(tree, e).find((n) -> played(tree, l, n, ANSWERS_ROLE)) else { return AvraDeferredIn.Nothing }
+        let made = self.typed.type_at(body)
+        if made.head() == FN { return if made.args().last()!.is_param() { AvraDeferredIn.Unknown } else { AvraDeferredIn.Answering(made.args().last()!) } }
+        if tree.rule_of(body) != parse_avra_rule_id_fn_ { return AvraDeferredIn.Unknown }
+        let written = AvraFn_ { tree: tree, at: body }.ty()
+        AvraDeferredIn
+            .Answering(if written == null { void_type() } else { self.typed.type_at(written!.at) })
+    }
+}
+
+/// Whether the expression `e` of `t` names a value and runs nothing: a literal, a name, or a path of fields from one.
+fn names_alone(t: SyntaxTree, e: int) -> bool {
+    let held = t.nodes_in(e)
+    when {
+        held.is_empty() -> true
+        held.drop(1).any(!reads_field(t, it)) -> false
+        _ -> names_alone(t, held[0])
+    }
+}
+
+/// Whether the node `e` of `t` is a step that reads a field.
+fn reads_field(t: SyntaxTree, e: int) -> bool {
+    if t.rule_of(e) != parse_avra_rule_id_step { return false }
+    let s = AvraStep { tree: t, at: e }
+    s.dot() != null && s.named() != null
+}

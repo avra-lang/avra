@@ -1,0 +1,148 @@
+// A reading held to the number kept for it, and what keeping a reading makes of the book.
+use measure.kept.{MeasureBook, MeasureKept}
+use measure.limit.{MeasureJudged, MeasureLimit}
+use @std.engine.work.{EngineWorkDone}
+use measure.reading.{MeasureAmount, MeasureOf, MeasureReading, MeasureSeat, outside_part}
+
+/// The time of one program's first build.
+fn reading(amount: MeasureAmount) -> MeasureReading {
+    MeasureReading {
+        seat: MeasureSeat { of: .Time, program: "small", edit: .First },
+        amount: amount,
+    }
+}
+
+/// A book that keeps `amount` for it.
+fn book(amount: MeasureAmount) -> MeasureBook { MeasureBook { kept: [MeasureKept.of(reading(amount), "")] } }
+
+/// Whether `amount` is held by `limit` where what it is held by came to `by`.
+fn held(limit: MeasureLimit, by: MeasureAmount?, amount: MeasureAmount) -> bool { MeasureJudged { reading: reading(amount), limit: limit, by: by }.held() }
+
+/// The same program built after nothing changed, and another program.
+fn again() -> MeasureReading { MeasureReading { seat: reading(9).seat with { edit: .Nothing }, amount: 9 } }
+fn other(amount: MeasureAmount) -> MeasureReading { MeasureReading { seat: reading(amount).seat with { program: "text" }, amount: amount } }
+
+spec "a limit" {
+    then "the most it may be is held, and one past that is not" { held(.Kept(150, 500), 1000, 2000) && !held(.Kept(150, 500), 1000, 2001) }
+    then "over nothing kept as zero only the room is left" { held(.Kept(150, 500), 0, 500) && !held(.Kept(150, 500), 0, 501) }
+    then "a count that may not grow is held only at the same" { held(.Beside(100, 0), 7, 7) && !held(.Beside(100, 0), 7, 8) }
+    then "one that was nothing there may not begin" { !held(.Beside(100, 0), 0, 1) }
+    then "where no number is kept none is passed" { held(.Kept(150, 500), null, 9999) }
+}
+
+/// `amount` held to a goal of 100.
+fn aimed(amount: MeasureAmount, idle: bool) -> MeasureJudged { MeasureJudged { reading: reading(amount) with { idle: idle }, limit: .AtMost(100) } }
+
+spec "a goal" {
+    then "is held on an idle machine" { aimed(100, true).held() && !aimed(101, true).held() }
+    then "is not judged on a busy one, and says so" { aimed(101, false).unjudged() }
+    then "is held on a busy one all the same" { aimed(100, false).held() && !aimed(100, false).unjudged() }
+    then "needs no number kept" { !aimed(100, true).unkept() }
+}
+
+spec "the number a reading is held to" {
+    then "is its own program's" { book(1).of(other(9)) == null }
+    then "is its own edit's" { book(1).of(again()) == null }
+    then "may be zero" { book(0).of(reading(9)) == 0 }
+}
+
+spec "the kept numbers" {
+    given "a reading kept again" {
+        let kept = book(1000).keeping(reading(700), "a reason")
+        then "it takes the old one's place" { kept.kept.length == 1 && kept.of(reading(0)) == 700 }
+        then "the reason stands beside it" { kept.kept[0].why == "a reason" }
+    }
+    given "its text" {
+        let text = book(1000).keeping(other(3), "").text()
+        then "each number has a line of its own" { text.split("\n").length == 4 }
+        then "it reads back the same" {
+            match MeasureBook.from_json_text(text) {
+                .Ok(b) -> b == book(1000).keeping(other(3), ""),
+                .Err(_) -> false,
+            }
+        }
+    }
+}
+
+spec "what keeping makes of a reading" {
+    let kept = (by: MeasureAmount?, amount: MeasureAmount) -> {
+        let before = if by == null { MeasureBook { kept: [] } } else { MeasureBook { kept: [MeasureKept.of(reading(by!), "an old one")] } }
+        let k = MeasureJudged { reading: reading(amount), limit: .Kept(150, 0), by: by }
+            .kept_in(before, "a reason")
+            .kept[0]
+        "${k.amount} ${k.why}"
+    }
+    then "a first one stands with the reason given" { kept(null, 100) == "100 a reason" }
+    then "one past its limit stands with the reason given" { kept(100, 151) == "151 a reason" }
+    then "one that fell gives up its reason" { kept(100, 99) == "99 " }
+    then "one that rose within its limit leaves what was kept" { kept(100, 149) == "100 an old one" }
+}
+
+spec "a program that is gone" {
+    let two = book(1000).keeping(other(3), "")
+    then "its number goes with it" { two.without_gone([.Time], [reading(1)]).kept.map(it.program) == ["small"] }
+    then "a measure not read keeps its numbers" { two.without_gone([.Disk], [reading(1)]).kept.length == 2 }
+}
+
+/// What of a build of `micros` was spent outside every question and step, `outside` of it, held to 5%.
+fn outside_held(outside: int, micros: int, idle: bool) -> bool {
+    let d = EngineWorkDone {
+        work: [],
+        instructions: null,
+        peak_octets: 0,
+        micros: micros,
+        outside: outside,
+    }
+    MeasureJudged {
+        reading: MeasureReading {
+            seat: MeasureSeat { of: .Outside, program: "small", edit: .Body },
+            amount: outside_part(d),
+            idle: idle,
+        },
+        limit: .AtMost(500),
+    }
+        .held()
+}
+
+spec "the time between the steps" {
+    then "is a share of the whole build" {
+        outside_part(
+            EngineWorkDone {
+                work: [],
+                instructions: null,
+                peak_octets: 0,
+                micros: 2000000,
+                outside: 100000,
+            },
+        ) == 500
+    }
+    then "under 5% is held" { outside_held(99000, 2000000, true) && outside_held(100000, 2000000, false) }
+    then "a planted 1.3 s between the steps of a 10 s build fails, busy machine or not" { !outside_held(1300000, 10000000, true) && !outside_held(1300000, 10000000, false) }
+}
+
+/// The memory a family left held of its own at a program, and at twice it, held as the family-memory row holds it.
+fn family_memory_held(at: int, twice: int) -> bool {
+    MeasureJudged {
+        reading: MeasureReading {
+            seat: MeasureSeat {
+                of: .FamilyMemory,
+                program: "400 definitions",
+                edit: .First,
+                what: "typed",
+            },
+            amount: twice,
+        },
+        limit: .Beside(260, 1000000),
+        by: at,
+    }
+        .held()
+}
+
+spec "the memory a family holds" {
+    then "linear in the program is held" { family_memory_held(40000000, 80000000) }
+    then "a planted family that holds three times as much at twice the program fails" { !family_memory_held(40000000, 120000000) }
+    then "is told as octets, given back below zero" {
+        MeasureOf.FamilyMemory.told(0 - 1500000) == "-1.5 MB" &&
+            MeasureOf.FamilyMemory.told(2500) == "2 KB"
+    }
+}

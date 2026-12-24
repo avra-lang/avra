@@ -1,0 +1,143 @@
+// A big answer is a file of its own, named by its hash, beside a store's packs.
+use answer_record.{ContentHash, content_hash}
+use answer_files.{ANSWER_FILE_CUT, answer_file_path, answer_files_fitted}
+use disk_store.{DiskStore, disk_store_at}
+use @std.io.{dated, exists, list_dir, make_dirs, read_bytes, remove, removed_tree, this_process}
+use @std.test.{Child, facts, same}
+use @std.time.{stamp}
+
+/// Where this run's stores stand.
+once fn run_base() -> string { "/tmp/avra-answer-files/${stamp()}" }
+
+/// An empty store of its own, named `name`.
+fn fresh(name: string) -> string {
+    let at = "${run_base()}/${this_process()}/${name}"
+    let _ = removed_tree(at)
+    let _ = make_dirs(at) catch ""
+    at
+}
+
+/// `n` octets, each told apart by `seed`.
+fn octets(n: int, seed: int) -> Bytes { [(i * 7 + seed) % 251 for i in 0..n].bytes()! }
+
+/// What `directory`'s store, opened anew, reads back of `answer`; empty where it reads none.
+fn read_back(directory: string, answer: ContentHash) -> Bytes { opened(directory).answer_bytes(answer)?.copied() ?? "".bytes() }
+
+/// The store at `directory`, answering for this spec's compiler.
+fn opened(directory: string) -> DiskStore {
+    let store = disk_store_at(directory)
+    store.answering_for(PRINT)
+    store
+}
+
+/// The compiler this spec's stores answer for.
+const PRINT: string = "answer-files-spec"
+
+spec "answer_files — a big answer is a file of its own" {
+    let big = octets(ANSWER_FILE_CUT + 1, 3)
+    let small = octets(64, 5)
+    let big_hash = content_hash(big)
+    let small_hash = content_hash(small)
+
+    then "a big answer is named once its process publishes, and comes back the same, from its file" {
+        let at = fresh("big")
+        let store = opened(at)
+        store.keep_answer_bytes(big_hash, big)
+        let unnamed = !exists(answer_file_path(at, big_hash))
+        let _ = store.saved()
+        facts(
+            {
+                "no file of its name before": unnamed,
+                "its file": exists(answer_file_path(at, big_hash)),
+                "the same octets": read_back(at, big_hash) == big,
+            },
+        )
+    }
+    then "a small one stays in the packs" {
+        let at = fresh("small")
+        let store = opened(at)
+        store.keep_answer_bytes(small_hash, small)
+        let _ = store.saved()
+        facts(
+            {
+                "no file": !exists(answer_file_path(at, small_hash)),
+                "read back": read_back(at, small_hash) == small,
+            },
+        )
+    }
+    then "a pack never holds a big one" {
+        let at = fresh("packed")
+        let store = opened(at)
+        store.keep_answer_bytes(big_hash, big)
+        store.keep_answer_bytes(small_hash, small)
+        let _ = store.saved()
+        let packs = [n for n in list_dir(at) catch [] if n.starts_with("pack-")]
+        let octets_packed = packs
+            .fold(0, (sum, n) -> sum + (read_bytes("${at}/${n}") catch "".bytes()).length)
+        facts(
+            {
+                "a pack was written": packs.length == 1,
+                "it holds no big answer": octets_packed < ANSWER_FILE_CUT,
+                "the big one read back": read_back(at, big_hash) == big,
+            },
+        )
+    }
+    then "two processes writing it at once both read it" {
+        let at = fresh("twice")
+        let writers = [Child
+            .forked(
+                () -> {
+                    let store = opened(at)
+                    store.keep_answer_bytes(big_hash, big)
+                    let _ = store.saved()
+                    Child.tell(if read_back(at, big_hash) == big { "read" } else { "lost" })
+                },
+            ) for _k in 0..2]
+        same([w.ended().told for w in writers].join(" "), "read read")
+    }
+    then "a process forked from this one keeps it, and this one reads it once it reads its store again" {
+        let at = fresh("forked")
+        let store = opened(at)
+        let _ = Child
+            .forked(
+                () -> {
+                    let forked = opened(at)
+                    forked.keep_answer_bytes(big_hash, big)
+                    let _ = forked.saved()
+                },
+            )
+            .ended()
+        store.packs_read_again()
+        same("${store.answer_bytes(big_hash)?.copied() == big}", "true")
+    }
+    then "its file gone, it is a miss" {
+        let at = fresh("gone")
+        let store = opened(at)
+        store.keep_answer_bytes(big_hash, big)
+        let _ = store.saved()
+        let _ = remove(answer_file_path(at, big_hash))
+        facts(
+            {
+                "nothing read": opened(at).answer_bytes(big_hash) == null,
+                "not kept": !opened(at).answer_kept(big_hash),
+            },
+        )
+    }
+    then "past its ceiling, the least recently read go first" {
+        let at = fresh("fitted")
+        let store = opened(at)
+        let hashes = [content_hash(octets(ANSWER_FILE_CUT + 1, k)) for k in 10..13]
+        for k in 0..3 { store.keep_answer_bytes(hashes[k], octets(ANSWER_FILE_CUT + 1, k + 10)) }
+        let _ = store.saved()
+        for k in 0..3 { let _ = dated(answer_file_path(at, hashes[k]), 1000 * (k + 1)) }
+        let _ = opened(at).answer_bytes(hashes[0])
+        answer_files_fitted(at, 2 * (ANSWER_FILE_CUT + 1))
+        facts(
+            {
+                "the one read lately stays": exists(answer_file_path(at, hashes[0])),
+                "the oldest goes": !exists(answer_file_path(at, hashes[1])),
+                "within the ceiling": [h for h in hashes if exists(answer_file_path(at, h))].length == 2,
+            },
+        )
+    }
+}

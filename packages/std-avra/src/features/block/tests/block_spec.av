@@ -1,0 +1,60 @@
+// The block feature: braces, the statements they hold, the test sugars that hand a block to their word, and the
+// lowerings that run statements in a frame, spell a program's last value, and leave a fn.
+use @std.test.{same}
+use avra.{avra_sugars, parsed}
+use lowers.{avra_lowered}
+
+spec "block — its grammar and sugars" {
+    then "a block, an empty block and nested blocks parse and print back" {
+        let forms = [
+            "if x { y } else if z { w } else { v }",
+            "let x = if true { 1 } else { 2 }",
+            "fn f() {\n    let a = 1\n    a + 1\n}",
+            "match x {\n    1 -> {\n        let a = 1\n        a + 1\n    }\n    _ -> 0\n}",
+        ]
+        same(forms.filter((s) -> parsed(s).broken() || parsed(s).printed() != s).join(" | "), "")
+    }
+    then "the spec, given and then block sugars parse and print back, and no sugar is refused" {
+        let forms = ["spec \"s\" {\n    1\n}", "given \"g\" {\n    1\n}", "then \"t\" {\n    1\n}"]
+        same(
+            "${forms.filter((s) -> parsed(s).broken() || parsed(s).printed() != s).join(" | ")} — ${avra_sugars().refused.join(" / ")}",
+            " — ",
+        )
+    }
+}
+
+/// How many times the program `text` writes to standard output.
+fn writes(text: string) -> int {
+    avra_lowered(text).ins
+        .filter((i) -> match i { .CallRtVoid(row, _) -> row == "avra_puts", _ -> false })
+        .length
+}
+
+spec "block — its lowering" {
+    then "a declaration lowers no code, and statements lower in order to their last's value" {
+        let l = avra_lowered("type P = { x: int }\nconst N = 1\nlet a = N\na + 1")
+        same("${l.refused.length} ${l.ins.length > 0}", "0 true")
+    }
+    then "a program's last value is spelled as text and written once its statements are done" {
+        let l = avra_lowered("1 + 2")
+        let wrote = l.ins.filter((i) -> i is .CallRtVoid).length
+        same("${l.refused.length} ${wrote}", "0 1")
+    }
+    then "a last value of a named type is spelled as its shape, through every name; one that may be absent is not" {
+        let texts = [
+            "type A = int\ntype B = A\nlet b: B = 5\nb + B(1)",
+            "type Rows = List<int>\nlet r: Rows = [1, 2]\nr",
+            "type Tag = string\nTag(\"hi\")",
+            "type Maybe = int?\nlet m: Maybe = 5\nm",
+        ]
+        same(texts.map((t) -> "${writes(t)}").join(" "), "1 1 1 0")
+    }
+    then "a return with no value in a fn answering one is refused as block.unvalued" {
+        let l = avra_lowered("fn f() -> int {\n    return\n}\nlet n = f()")
+        same(
+            [it.voice.kind?.word ?? "" for it in l.refused.concat(l.units.flat_map(it.refused))]
+                .join(","),
+            "block.unvalued",
+        )
+    }
+}

@@ -1,0 +1,438 @@
+// A generator's asks as data: what a tool reads of a site's literal is what the compiler reads the same literal as.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.errors.{Loc}
+use @std.meta.{
+    Annotation,
+    Asked,
+    Code,
+    Field,
+    Fn,
+    Kind,
+    Mark,
+    Node,
+    Param,
+    Seat,
+    Type,
+    applied,
+    asks_in,
+    quoted,
+}
+use @std.test.{same}
+use features.annotations.generated.{AvraGeneratorAsk, asks_text, tool_program}
+use features.annotations.type_reach.{AvraTypeReach}
+use items.{AvraGeneratorCall, AvraPackageFile, AvraSourceFile, avra_head}
+use package.{AvraAnswerRecipe, AvraPackage, AvraSources}
+
+/// Every part of `k`, its variants told apart where their words are not: a match with no rest, so a `Kind` `@std/meta`
+/// grows is a case here before this builds.
+fn kind(k: Kind) -> string {
+    match k {
+        .Int -> "Int",
+        .Float -> "Float",
+        .Bool -> "Bool",
+        .Str -> "Str",
+        .Ptr -> "Ptr",
+        .Void -> "Void",
+        .Bytes -> "Bytes",
+        .List(e) -> "List(${kind(e)})",
+        .Cell(e) -> "Cell(${kind(e)})",
+        .Opt(e) -> "Opt(${kind(e)})",
+        .Map(a, b) -> "Map(${kind(a)}, ${kind(b)})",
+        .Result(a, b) -> "Result(${kind(a)}, ${kind(b)})",
+        .Named(n, args) -> "Named(${n}, [${args.map(kind).join(", ")}])",
+        .Fn(seats, a) -> "Fn([${seats.map((s) -> "${kind(s.kind)} ${s.mutable} ${s.settled}").join(", ")}], ${kind(a)})",
+        .Dyn(n) -> "Dyn(${n})",
+        .Var(n) -> "Var(${n})",
+        .Unspelled(t) -> "Unspelled(${t})",
+    }
+}
+
+fn marks(ms: List<Mark>) -> string { ms.map((m) -> "@${m.name}(${m.args.join(", ")}) ${m.key}").join(" ") }
+
+fn annotations(xs: List<Annotation>) -> string { xs.map((a) -> "@${a.name}(${a.args.join(", ")}) ${a.key}").join(" ") }
+
+fn fields(fs: List<Field>) -> string {
+    fs
+        .map(
+            (f) -> "${f.name}: ${f.ty} ${kind(f.kind)} ${f.defaulted} [${marks(f.marks)}] [${annotations(f.annotations)}]",
+        )
+        .join("; ")
+}
+
+fn place(at: Loc?) -> string { if at == null { "nowhere" } else { "${at!.file ?? "-"} ${at!.lo} ${at!.hi}" } }
+
+/// Every part a site's literal writes of `t`.
+fn type_shown(t: Type) -> string {
+    let variants = t
+        .variants
+        .map(
+            (v) -> "${v.name}(${v.payload.join(", ")}) {${fields(v.fields)}} [${marks(v.marks)}] [${annotations(v.annotations)}]",
+        )
+    "${t.name}<${t.params.join(", ")}> in ${t.module} ${t.exported} at ${place(t.at)} {${fields(t.fields)}} ${variants.join(" | ")} [${annotations(t.annotations)}]"
+}
+
+/// Every part a site's literal writes of `f`.
+fn fn_shown(f: Fn) -> string {
+    let seats = f.params.map((p) -> "${p.name}: ${p.ty} ${p.mutable} ${p.settled} ${kind(p.kind)}")
+    "${f.owner ?? "-"}.${f.name}(${seats.join(", ")}) -> ${f.answer} ${kind(f.answers)} at ${place(f.at)} [${annotations(f.annotations)}]"
+}
+
+/// A template's text and where it stands; `none` where no code is.
+fn placed(c: Code?) -> string {
+    let n? = c?.node else { return "none" }
+    match n { .Template(file, lo, parts, _) -> "${parts.join("")} at ${file} ${lo}", rest -> "-" }
+}
+
+/// The one ask whose site is the literal `site`, read as a tool reads it.
+fn read(site: string, file: string = "") -> Asked {
+    asks_in(
+        "Ask { call: 0, file: \"${file}\", site: ${site}, types: [], keys: [], fns: [], made: \"m\", refused: \"r\", runs: \"w\" }",
+    )
+        .next()
+}
+
+/// The `Kind` the literal `written` is read as.
+fn kind_read(written: string) -> string {
+    kind(
+        read(
+            "Type { name: \"T\", fields: [Field { name: \"k\", ty: ${written}.spelled(), at: null, kind: ${written}, defaulted: false }], variants: [], at: null, module: \"\", exported: true, params: [] }",
+        )
+            .site
+            .as_type()
+            .fields[0]
+            .kind,
+    )
+}
+
+/// The ask of the generator `name` over the item written as `site`.
+fn ask(name: string, site: string, arguments: List<string> = []) -> AvraGeneratorAsk {
+    AvraGeneratorAsk {
+        package: "@q.gen",
+        name: name,
+        site: site,
+        module: ["gen"],
+        answer: avra_head("Directive", "@std.meta", ""),
+        recipe: AvraAnswerRecipe { woven: "made.woven()" },
+        call: AvraGeneratorCall.Named,
+        arguments: arguments,
+        file: "app/src/t.av",
+    }
+}
+
+spec "asks — a literal read as the compiler reads it" {
+    then "every `Kind` there is" {
+        same(
+            [
+                kind_read("Kind.Int"),
+                kind_read("Kind.Float"),
+                kind_read("Kind.Bool"),
+                kind_read("Kind.Str"),
+                kind_read("Kind.Ptr"),
+                kind_read("Kind.Void"),
+                kind_read("Kind.Bytes"),
+                kind_read("Kind.List(Kind.Int)"),
+                kind_read("Kind.Cell(Kind.Int)"),
+                kind_read("Kind.Opt(Kind.Int)"),
+                kind_read("Kind.Map(Kind.Str, Kind.Int)"),
+                kind_read("Kind.Result(Kind.Int, Kind.Str)"),
+                kind_read("Kind.Named(\"N\", [Kind.Int, Kind.Str])"),
+                kind_read(
+                    "Kind.Fn([Seat { kind: Kind.Int, mutable: true, settled: false }], Kind.Void)",
+                ),
+                kind_read("Kind.Dyn(\"D\")"),
+                kind_read("Kind.Var(\"V\")"),
+                kind_read("Kind.Unspelled(\"\")"),
+            ]
+                .join("\n"),
+            [
+                Kind.Int,
+                Kind.Float,
+                Kind.Bool,
+                Kind.Str,
+                Kind.Ptr,
+                Kind.Void,
+                Kind.Bytes,
+                Kind.List(Kind.Int),
+                Kind.Cell(Kind.Int),
+                Kind.Opt(Kind.Int),
+                Kind.Map(Kind.Str, Kind.Int),
+                Kind.Result(Kind.Int, Kind.Str),
+                Kind.Named("N", [Kind.Int, Kind.Str]),
+                Kind.Fn([Seat { kind: Kind.Int, mutable: true, settled: false }], Kind.Void),
+                Kind.Dyn("D"),
+                Kind.Var("V"),
+                Kind.Unspelled(""),
+            ]
+                .map(kind)
+                .join("\n"),
+        )
+    }
+    then "a record carrying marks, annotations, a default and its file" {
+        same(
+            type_shown(
+                read(
+                    "Type { name: \"T\", fields: [Field { name: \"k\", ty: Kind.Opt(Kind.Int).spelled(), at: null, kind: Kind.Opt(Kind.Int), defaulted: true, marks: [Mark { name: \"m\", args: [\"a\", \"b\"], at: null, key: \"1f\" }], annotations: [Annotation { name: \"m\", args: [\"a\", \"b\"], at: null, key: \"1f\" }] }], variants: [], at: null, module: \"@q.a\", exported: true, params: [\"P\"], annotations: [Annotation { name: \"gen\", args: [], at: null }] }",
+                    "app/src/t.av",
+                )
+                    .site
+                    .as_type(),
+            ),
+            type_shown(
+                Type {
+                    name: "T",
+                    fields: [
+                        Field {
+                            name: "k",
+                            ty: Kind.Opt(Kind.Int).spelled(),
+                            at: null,
+                            kind: Kind.Opt(Kind.Int),
+                            defaulted: true,
+                            marks: [Mark { name: "m", args: ["a", "b"], at: null, key: "1f" }],
+                            annotations: [Annotation { name: "m", args: ["a", "b"], at: null, key: "1f" }],
+                        },
+                    ],
+                    variants: [],
+                    at: Loc { file: "app/src/t.av", lo: 0, hi: 0 },
+                    module: "@q.a",
+                    exported: true,
+                    params: ["P"],
+                    annotations: [Annotation { name: "gen", args: [], at: null }],
+                },
+            ),
+        )
+    }
+    then "a field with no written default reads none" {
+        let t = read(
+            "Type { name: \"T\", fields: [Field { name: \"n\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: false }], variants: [], at: null, module: \"\", exported: true, params: [] }",
+        )
+            .site
+            .as_type()
+        t.fields[0].default == null
+    }
+    then "a mark and an annotation keep their named arguments apart from positional ones" {
+        let t = read(
+            "Type { name: \"T\", fields: [Field { name: \"q\", ty: Kind.Str.spelled(), at: null, kind: Kind.Str, defaulted: false, marks: [Mark { name: \"index\", args: [\"queue\"], at: null, named: [MarkArg { label: \"present\", value: \"in_line\" }], key: \"k\" }], annotations: [Annotation { name: \"index\", args: [], at: null, named: [MarkArg { label: \"absent\", value: \"done\" }] }] }], variants: [], at: null, module: \"\", exported: true, params: [] }",
+        )
+            .site
+            .as_type()
+        let mark = t.fields[0].marks[0]
+        let note = t.fields[0].annotations[0]
+        same("${mark.args.join(",")}|${mark.named.map((a) -> a.label + ":" + a.value).join(",")}|${note.args.length}|${note.named.map((a) -> a.label + ":" + a.value).join(",")}", "queue|present:in_line|0|absent:done")
+    }
+    then "a method, its owner and its seats" {
+        same(
+            fn_shown(
+                read(
+                    "Fn { name: \"f\", params: [Param { name: \"a\", ty: Kind.Int.spelled(), mutable: true, settled: false, at: null, kind: Kind.Int }], answer: Kind.Void.spelled(), at: null, answers: Kind.Void, owner: \"O\" }",
+                )
+                    .site
+                    .as_fn(),
+            ),
+            fn_shown(
+                Fn {
+                    name: "f",
+                    params: [
+                        Param {
+                            name: "a",
+                            ty: Kind.Int.spelled(),
+                            mutable: true,
+                            settled: false,
+                            at: null,
+                            kind: Kind.Int,
+                        },
+                    ],
+                    answer: Kind.Void.spelled(),
+                    at: null,
+                    answers: Kind.Void,
+                    owner: "O",
+                },
+            ),
+        )
+    }
+    then "a field's default is read as a `Code` template, where it stands" {
+        let t = read(
+            "Type { name: \"T\", fields: [Field { name: \"k\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: true, default: Code { node: Node.Template(\"app/src/t.av\", 20, [\"42\"], []) } }], variants: [], at: null, module: \"\", exported: true, params: [] }",
+            "app/src/t.av",
+        )
+            .site
+            .as_type()
+        same(placed(t.fields[0].default), "42 at app/src/t.av 20")
+    }
+    then "a component body is read as a `Stmts` template, in its file" {
+        let t = read(
+            "Type { name: \"T\", fields: [], variants: [], at: null, module: \"\", exported: true, params: [], body: Stmts { node: Node.Template(\"app/src/t.av\", 12, [\"let x = 1\"], []) } }",
+            "app/src/t.av",
+        )
+            .site
+            .as_type()
+        same(t.body?.text() ?? "none", "let x = 1")
+    }
+    then "a text's quotes and backslashes, its last one among them, an empty text and a line end" {
+        let texts = ["", "\\", "a\\", "\"", "\\\"", "\\\\n", "{ ], \"x\" }", "a\nb"]
+        let written = texts
+            .map((t) -> "\"${t.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+            .join(", ")
+        same(
+            read(
+                "Type { name: \"T\", fields: [], variants: [], at: null, module: \"\", exported: true, params: [${written}] }",
+            )
+                .site
+                .as_type()
+                .params
+                .join("|"),
+            texts.join("|"),
+        )
+    }
+    then "every escape the writer's `quoted` makes reads back as the octet it stands for" {
+        let texts = ["a\nb", "tab\there", "cr\rx", "\$name", "\${hole}", "\\n", "flags [\"--a\", \"--b\"]"]
+        same(
+            read(
+                "Type { name: \"T\", fields: [], variants: [], at: null, module: \"\", exported: true, params: [${texts.map(quoted).join(", ")}] }",
+            )
+                .site
+                .as_type()
+                .params
+                .join("|"),
+            texts.join("|"),
+        )
+    }
+    then "a text `quoted` writes reads back as it was: a line end, a return, a tab, a `\$`, a quote and a backslash" {
+        let texts = ["ctx form = self.name\n    column { self.body }", "a\rb\tc", "\$x \${y}", "\"q\"", "back\\slash\\n"]
+        same(
+            read(
+                "Type { name: \"T\", fields: [], variants: [], at: null, module: \"\", exported: true, params: [${texts.map(quoted).join(", ")}] }",
+            )
+                .site
+                .as_type()
+                .params
+                .join("|"),
+            texts.join("|"),
+        )
+    }
+    then "a field's place, its prop and the seats an event says are read as written, and absent where none is" {
+        let t = read(
+            "Type { name: \"c\", fields: [Field { name: \"title\", ty: \"string\", at: null, kind: Kind.Str, defaulted: false, state: true, prop: true }, Field { name: \"change\", ty: \"\", at: null, kind: Kind.Unspelled(\"\"), defaulted: false, says: [Param { name: \"v\", ty: \"bool\", mutable: false, settled: false, at: null, kind: Kind.Bool }] }, Field { name: \"n\", ty: \"int\", at: null, kind: Kind.Int, defaulted: false }], variants: [], at: null, module: \"\", exported: true, params: [] }",
+        )
+            .site
+            .as_type()
+        same(
+            t.fields.map((f) -> "${f.name} ${f.state} ${f.prop} ${(f.says ?? []).map(it.name).join(",")} ${f.says == null}").join(" | "),
+            "title true true  true | change false false v false | n false false  true",
+        )
+    }
+}
+
+/// The one type `text` declares in the package `package`, as an ask that reaches it asks for it.
+fn reached(package: string, text: string, name: string) -> AvraTypeReach {
+    ctx.engine.buffered(EnginePlace.Package(package).at("src/t.av"), text)
+    AvraPackage { name: package }.list(AvraSources { root: "src", paths: ["src/t.av"] })
+    AvraTypeReach
+        .Site(
+            AvraPackageFile { package: package, file: AvraSourceFile.Written("src/t.av") },
+            [name],
+            null,
+        )
+}
+
+spec "asks — what the compiler writes, a tool reads" {
+    then "an enum's and a generic record's literals, each in its file, one ask at a time" {
+        let asks = [
+            ask("gen", "@gen\nenum E {\n    A\n    B(n: int, string)\n}\n"),
+            ask("gen", "@gen\ntype B<T> = { v: T, m: Map<string, List<T>> = {} }\n"),
+        ]
+        let read = asks_in(asks_text(asks, asks, "/answers"))
+        mut out: List<string> = []
+        while read.more() {
+            let a = read.next()
+            let t = a.site.as_type()
+            out
+                .push(
+                    "${a.made} ${t.name} ${place(t.at)} ${t.variants.map((v) -> "${v.name}:${v.payload.join(",")}").join(" ")}${fields(t.fields)}",
+                )
+        }
+        same(
+            out.join("\n"),
+            "/answers/0.made E app/src/t.av 5 43 A: B:int,string\n/answers/1.made B app/src/t.av 5 55 v: T Var(T) false [] []; m: Map<string, List<T>> Map(Str, List(Var(T))) true [] []",
+        )
+    }
+    then "a type an ask reaches is that ask's alone, though another's shares its name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let asks = [
+            ask("gen", "@gen\ntype A = { t: Tree }") with { reach: reached("@q.a", "type Tree = { rec: int }\n", "Tree") },
+            ask("gen", "@gen\ntype B = { t: Tree }") with { reach: reached("@q.b", "enum Tree { Leaf(n: int) }\n", "Tree") },
+        ]
+        let read = asks_in(asks_text(asks, asks, "/answers"))
+        let one = read.next()
+        let two = read.next()
+        same(
+            "${one.types.map((t) -> "${t.module} ${t.fields.length}").join("")} | ${two.types.map((t) -> "${t.module} ${t.variants.length}").join("")}",
+            "@q.a 1 | @q.b 1",
+        )
+    }
+}
+
+spec "asks — a rule annotation's call" {
+    then "its call is a template with one hole" {
+        let t = read(
+            "Type { name: \"T\", fields: [Field { name: \"age\", ty: Kind.Int.spelled(), at: null, kind: Kind.Int, defaulted: false, annotations: [Annotation { name: \"range\", args: [\"13\", \"130\"], at: null, call: [\"range(\", \", 13, 130)\"] }] }], variants: [], at: null, module: \"\", exported: true, params: [] }",
+        )
+            .site
+            .as_type()
+        let call = applied(t.fields[0].annotations[0], Code { node: Node.Name("v") })
+        same(call?.text() ?? "-", "range(v, 13, 130)")
+    }
+}
+
+/// The lines of the tool `program` that bring its one generator in and call it, whatever it is brought in as said `it`.
+fn generators_read(program: string) -> string {
+    let lines = program.split("\n").filter((l) -> l.starts_with("use @q") || l.contains("let made")).map(it.trim())
+    let local = lines[0].split(" as ").last()!.replace("}", "")
+    lines.join(" | ").replace(local, "it")
+}
+
+/// The fns of the tool `program` that answer a call.
+fn call_fns(program: string) -> List<string> { program.split("\n\n").filter(it.starts_with("fn call_")) }
+
+spec "asks — one program, whatever it is asked" {
+    then "an item edited, or the asks met in another order, is the same program" {
+        let a = ask("gen", "@gen\ntype T = { k: int }")
+        let b = ask("other", "@other\nfn f() {}")
+        let edited = a with { site: "@gen\ntype T = { k: int, n: string }" }
+        same("${tool_program([a, b]) == tool_program([b, edited])}", "true")
+    }
+    then "another argument, or a site of another shape, is another call, so another program" {
+        let a = ask("gen", "@gen\ntype T = { k: int }")
+        same(
+            "${tool_program([a]) == tool_program([ask("gen", "@gen\ntype T = { k: int }", ["\"w\""])])} ${tool_program([a]) == tool_program([ask("gen", "@gen\nfn f() {}")])}",
+            "false false",
+        )
+    }
+    then "two calls of one generator bring it in once" {
+        let program = tool_program(
+            [ask("gen", "@gen\ntype T = {}"), ask("gen", "@gen\ntype T = {}", ["\"w\""])],
+        )
+        same(
+            generators_read(program),
+            "use @q.gen.gen.{gen as it} | let made = it(site.as_type()) | let made = it(site.as_type(), \"w\")",
+        )
+    }
+    then "a call added before, between or after others leaves the fn of each as it was" {
+        let held = ["\"b\"", "\"d\""].map((w) -> ask("gen", "@gen\ntype T = {}", [w]))
+        let more = ["\"a\"", "\"c\"", "\"e\""].map((w) -> ask("gen", "@gen\ntype T = {}", [w]))
+        let before = call_fns(tool_program(held))
+        let after = call_fns(tool_program(held.concat(more)))
+        same("${before.length} ${after.length} ${before.all((f) -> after.contains(f))}", "2 5 true")
+    }
+    then "two calls come in their shown text's order, whichever ask came first" {
+        let plain = ask("gen", "@gen\ntype T = {}")
+        let argued = ask("gen", "@gen\ntype T = {}", ["\"w\""])
+        let both = tool_program([argued, plain])
+        same(
+            "${both == tool_program([plain, argued])} ${generators_read(both)}",
+            "true use @q.gen.gen.{gen as it} | let made = it(site.as_type()) | let made = it(site.as_type(), \"w\")",
+        )
+    }
+}

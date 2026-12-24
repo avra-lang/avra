@@ -1,0 +1,252 @@
+// Every kind of agreement, run over a stand-in for the compiler: one that always makes the same of the same source, and for
+// each kind one with the very fault that kind is there to find. A stand-in is a program of the shell, so the one that makes a
+// compiler makes another stand-in: the one whose source the tree holds.
+use @std.io.{exists, make_dirs, removed_tree, text_at, write_text}
+use @std.path.{joined_path}
+use @std.test.{same}
+use commands.prove.{AGREEMENTS, ProveRow, asked_for, proven}
+use commands.steps.{printed, run_of}
+use runs.workload.{WispWorkload}
+
+/// Where the stand-ins are written.
+const STANDS: string = "build/stand-ins"
+
+/// A stand-in: it copies the sources it is given into one file, `fault` worked in between, and calls that the program.
+fn stand_in(fault: string) -> string {
+    [
+            "#!/bin/sh",
+            "[ \"\$1\" = --collect ] && exit 0",
+            "[ \"\$1\" = --compare ] && { grep -q \"wrongly[_]kept\" \$0 && { echo \"a question answers otherwise\"; exit 1; }; exit 0; }",
+            "tree=\${1%%/build/*}; tree=\${tree%%/packages/*}; store=\$AVRA_MACHINE_STORE_DIR; case \$store in \$tree/*) ;; *) store=\$tree/machine-store; mkdir -p \$store; : >\$store/machine;; esac; made=\$1/build/program; mkdir -p \$1/build \$store",
+            "find \$1 -name '*.av' | LC_ALL=C sort | xargs cat >\$made.next",
+            fault,
+            "chmod +x \$made.next",
+            "case \"\$*\" in *--time*) echo \"a step of it\" >&2;; esac",
+            "mv \$made.next \$made; echo \$made",
+        ]
+            .join("\n") +
+        "\n"
+}
+
+/// What the checks `words` ask for come to by a stand-in with `fault`, of those whose programs this package need not be given, in
+/// a tree of the case's own; "" where they hold.
+fn came_to(words: List<string>, fault: string) -> string { in_scratch((tree) -> came_to_in(tree, words, fault)) }
+
+/// The same in the tree at `tree`.
+fn came_to_in(tree: string, words: List<string>, fault: string) -> string {
+    let at = joined_path(tree, joined_path(STANDS, "${words[0]}-${fault.length}"))
+    let _ = make_dirs(joined_path(tree, STANDS))
+    let _ = write_text(at, stand_in(fault))
+    let _ = printed(run_of("chmod", ["+x", at]) catch { return "no chmod" })
+    let rows = [r for r in asked_for(words, 0) catch { return "no row" } if r.programs != .Written]
+    match proven(rows, at, tree) { .Ok(_) -> "", .Err(why) -> why }
+}
+
+/// What `f` answers of a tree of the case's own, made empty and let go after: the cases run at once, so none builds where
+/// another does.
+fn in_scratch(f: fn(string) -> string) -> string {
+    let made = run_of("mktemp", ["-d"]) catch { return "no mktemp" }
+    let tree = (printed(made) catch { return "no scratch tree" }).trim()
+    let said = f(tree)
+    let _ = removed_tree(tree)
+    said
+}
+
+/// What the compiler's checks come to with `fault` in the stand-in named, and `own` in the one whose source is the compiler's.
+fn compiler_came_to(fault: string, own: string) -> string { in_scratch((tree) -> compiler_came_in(tree, fault, own)) }
+
+/// The same in the tree at `tree`, the compiler's source laid there first.
+fn compiler_came_in(tree: string, fault: string, own: string, check: string = "compiler") -> string {
+    let _ = make_dirs(joined_path(tree, "packages/avra3/src"))
+    let _ = write_text(joined_path(tree, "packages/avra3/avra.toml"), "")
+    let _ = write_text(joined_path(tree, "packages/avra3/src/main.av"), stand_in(own))
+    came_to_in(tree, [check], fault)
+}
+
+/// How many lines the file at `path` holds.
+fn lines_of(path: string) -> int { (text_at(path) ?? "").split("\n").length }
+
+/// It leaves a line in the tree for each build it makes.
+const COUNTED: string = "echo built >>\$tree/builds"
+
+/// What the warm checks `words` ask for come to with `fault`, the program with a generator standing where they read it.
+fn generated_came_to(fault: string, words: List<string> = ["warm"]) -> string {
+    in_scratch(
+        (tree) -> {
+            let _ = make_dirs(joined_path(tree, "benchmarks"))
+            let copy = run_of(
+                "cp",
+                ["-R", "../../benchmarks/warm", joined_path(tree, "benchmarks/warm")],
+            ) catch { return "no cp" }
+            let _ = printed(copy) catch { return "no copy" }
+            came_to_in(tree, words, fault)
+        },
+    )
+}
+
+const NO_FAULT: string = ":"
+/// It answers rightly while an edit stands, and wrongly once it is undone.
+const NOT_UNDONE: string = "sum=\$(cksum <\$made.next); [ \"\$(tail -1 \$store/seen)\" != \"\$sum\" ] && grep -q \"\$sum\" \$store/seen && echo undone >>\$made.next; echo \"\$sum\" >>\$store/seen"
+/// It makes of an edited source what it made of the one before.
+const STALE: string = "[ -f \$store/kept ] || cp \$made.next \$store/kept; cp \$store/kept \$made.next"
+/// It takes a program whose files are all two seconds old for the one it made last.
+const BY_AGE: string = "[ -f \$store/kept ] && [ -z \"\$(find \$1 -name '*.av' -newermt '2 seconds ago')\" ] && cp \$store/kept \$made.next; cp \$made.next \$store/kept"
+/// It writes the directory of the first build it made over a store into every one after.
+const PATH_KEPT: string = "[ -f \$store/at ] || echo \$1 >\$store/at; cat \$store/at >>\$made.next"
+/// The file it makes holds nothing.
+const MAKES_NOTHING: string = ": >\$made.next"
+/// What it makes turns on its cores.
+const CORES_TOLD: string = "echo \$AVRA_WORK_AHEAD_CORES >>\$made.next"
+/// It takes what a build that was stopped had begun for whole.
+const HALF_KEPT: string = "[ -f \$store/half ] && echo half >>\$made.next; echo >\$store/half; sleep 0.3; mv \$store/half \$store/whole"
+/// As long as that one, with nothing left behind.
+const SLOW: string = "sleep 0.3"
+
+/// What it made with no generator run it takes for what it makes with one.
+const TAKEN_FROM_TOOL: string = "was=\$store/\$(cksum <\$made.next | tr ' ' -); [ -n \"\$AVRA_IN_TOOL\" ] && echo >\$was; [ -z \"\$AVRA_IN_TOOL\" ] && [ -f \$was ] && echo bare >>\$made.next"
+/// It writes a line today's source does not.
+const OLDER: string = "echo \"# an older one\" >>\$made.next"
+/// What it makes turns on what it is itself, so no two in a row are the same.
+const NEVER_SETTLED: string = "echo \"# by \$(cksum <\$0)\" >>\$made.next"
+/// It makes another program where nothing is kept.
+const FRESH_TOLD: string = "[ -z \"\$(ls \$store)\" ] && echo \"# nothing kept\" >>\$made.next"
+
+/// It makes the same program, and says one question of it was answered otherwise over nothing.
+const WRONGLY_KEPT: string = ": wrongly_kept"
+
+spec "the agreements, each shown its fault" {
+    then "a warm build that answers from before the edit is found" {
+        generated_came_to(STALE, ["warm", "body changed"]).contains("are not the same program")
+    }
+    then "a build wrong once an edit is undone is found, by that alone" {
+        let said = generated_came_to(NOT_UNDONE, ["warm", "body changed"])
+        said.contains("body changed and undone") && !said.contains("body changed: ")
+    }
+    then "a build that knows a file by its age is found where none was just written" {
+        came_to(["aged"], BY_AGE).contains("body changed: ")
+    }
+    then "and by that check alone: no other waits for a file to age" {
+        same(
+            [r.name for r in AGREEMENTS if r.one.store == .Aged || r.other.store == .Aged].join(" "),
+            "aged",
+        )
+    }
+    then "a build that answers with another directory's path is found" {
+        generated_came_to(PATH_KEPT, ["places"]).contains("1 of 1 are not the same program") &&
+            generated_came_to(NO_FAULT, ["places"]) == ""
+    }
+    then "a build that makes an empty file has made nothing, however alike two are" { came_to(["stopped"], MAKES_NOTHING).contains("is empty") }
+    then "no compiler where one is named is said before anything is built" {
+        match proven([], "build/nowhere", ".") {
+            .Ok(_) -> false,
+            .Err(why) -> why.contains("no compiler stands at build/nowhere"),
+        }
+    }
+    then "a build that turns on its cores is found" {
+        came_to(["cores"], CORES_TOLD).contains("2 of 2 are not the same program") &&
+            generated_came_to(NO_FAULT, ["cores"]) == ""
+    }
+    then "a build that takes up what a stopped one had half done is found" {
+        came_to(["stopped"], HALF_KEPT).contains("are not the same program") &&
+            came_to(["stopped"], SLOW) == ""
+    }
+    then "a build that takes what one with no generator run kept is found, by that edit alone" {
+        generated_came_to(TAKEN_FROM_TOOL, ["warm", "library changed, no generator run first"])
+                .contains(
+                    "1 of 2 are not the same program\n      generated, library changed, no generator run first",
+                ) &&
+            generated_came_to(NO_FAULT) == ""
+    }
+    then "a compiler that kept an answer its question gives no more is found, though what it makes is the same" { compiler_came_to(NO_FAULT, WRONGLY_KEPT).contains("a question answers otherwise") }
+    then "a compiler that makes itself at once holds" { compiler_came_to(NO_FAULT, NO_FAULT) == "" }
+    then "over nothing alone, one that makes itself is built once, and one that does not until what it makes does" {
+        let built = (given: string, own: string) -> in_scratch(
+            (tree) -> "${compiler_came_in(tree, given, own, "empty")}${lines_of(joined_path(tree, "builds"))}",
+        )
+        same(
+            "${built(COUNTED, COUNTED)} ${built("${COUNTED}; :", COUNTED)} ${built("${COUNTED}; ${OLDER}", COUNTED)}",
+            "1 2 3",
+        )
+    }
+    then "over nothing alone, one that never makes itself is found" {
+        in_scratch((tree) -> compiler_came_in(tree, NO_FAULT, NEVER_SETTLED, "empty"))
+            .contains("by compiler 2 made of it")
+    }
+    then "over what is kept alone, the third is held to the second where the second is not the first" {
+        in_scratch(
+            (tree) -> "${compiler_came_in(tree, OLDER, NO_FAULT, "kept")}${exists(joined_path(tree, "build/proved/avra3-3"))} ${exists(joined_path(tree, "build/proved/avra3-empty"))}",
+        ) == "true false"
+    }
+    then "each compiler made is left, with what its build said beside it" {
+        in_scratch(
+            (tree) -> {
+                let said = compiler_came_in(tree, OLDER, NO_FAULT)
+                let left = ["avra3-1", "avra3-2", "avra3-3", "avra3-empty"]
+                    .all(
+                        (n) -> (text_at(joined_path(tree, "build/proved/${n}.log")) ?? "")
+                                .contains("a step of it") &&
+                            exists(joined_path(tree, "build/proved/${n}")),
+                    )
+                if said == "" && left { "" } else { "not left: ${said}" }
+            },
+        ) == ""
+    }
+    then "a compiler that stands where those made are left is refused, not removed" {
+        match proven(asked(["compiler"]), "build/proved/avra3-2", ".") {
+            .Ok(_) -> false,
+            .Err(why) -> why.contains("copy it elsewhere first"),
+        }
+    }
+    then "one an older builder wrote otherwise holds once the third is the second" { compiler_came_to(OLDER, NO_FAULT) == "" }
+    then "one that never makes itself is found, at the third" {
+        compiler_came_to(NO_FAULT, NEVER_SETTLED).contains("by compiler 2 made of it") &&
+            compiler_came_to(NO_FAULT, NEVER_SETTLED).contains("Not run: ")
+    }
+    then "one that makes another over an empty store is found" {
+        compiler_came_to(NO_FAULT, FRESH_TOLD)
+            .contains("over nothing, by the compiler that makes itself")
+    }
+    then "one that fails stops the rest, which are named, and says how to look closer" {
+        let said = came_to(["stopped"], HALF_KEPT)
+        said.contains("Not run: ") &&
+            said.contains("wisp2 prove stopped") &&
+            said.contains("built by ")
+    }
+}
+
+/// The rows `names` ask for; none where they are refused.
+fn asked(names: List<string>, commits: int = 0) -> List<ProveRow> { match asked_for(names, commits) { .Ok(rows) -> rows, .Err(_) -> [] } }
+
+spec "what is asked for" {
+    then "with no word, every check but the compiler's own" {
+        let rows = asked([])
+        rows.length == AGREEMENTS.filter((r) -> r.programs != .Compiler).length &&
+            rows.length < AGREEMENTS.length
+    }
+    then "a name asks for its checks alone" {
+        let rows = asked(["compiler"])
+        rows.length == 2 && rows.all((r) -> r.programs == WispWorkload.Compiler)
+    }
+    then "`large` asks for the same checks over larger programs" {
+        asked(["large"]).length == asked([]).length &&
+            asked(["stopped", "large"])
+                .all((r) -> r.name == "stopped" && r.programs == .Scaled(200, 2)) &&
+            !asked(["stopped"]).any((r) -> r.programs == .Scaled(200, 2))
+    }
+    then "an edit asks for what is built after it alone" {
+        let rows = asked(["warm", "field added", "library changed"])
+        rows.map(it.picked!.word()) == ["field added", "field added", "library changed", "field added"] &&
+            rows.all((r) -> r.edits.length == 2)
+    }
+    then "one commit after another picks every edit in turn, and one commit always the same" {
+        let seen = [r.picked!.word() for c in 0..7 for r in asked(["warm"], c) if r.programs is .Scaled]
+        seen.distinct().length == 7 && asked(["warm"], 5) == asked(["warm"], 5)
+    }
+    then "where they are large, none is picked" { asked(["large"], 3).all((r) -> r.picked == null) }
+    then "a word no check has is refused, with those there are" {
+        match asked_for(["warmth"], 0) {
+            .Ok(_) -> false,
+            .Err(why) -> why.contains("`warmth`") && why.contains("cores, warm, aged, stopped, places, compiler"),
+        }
+    }
+}

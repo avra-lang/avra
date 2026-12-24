@@ -1,0 +1,108 @@
+// An interpolated text is a mode: its holes hold code, read by the language's own rules, their brackets counted, and the
+// text goes on where a hole closes — derived from one `interpolated` pattern, every byte still printing back.
+use @std.test.{facts, same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{interpolated, run, whitespace}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+
+syntax Spliced {
+    start: exprs
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token text { pattern: interpolated("\"") }
+    rule exprs { shape: shape { expr* } }
+    rule expr { shape: shape { word | text | joined | "{" expr* "}" } }
+    rule joined { shape: shape { text.begin expr* (text.middle expr*)* text.end } }
+}
+
+/// A language of words, braces and texts with holes, made at compile time.
+const SPLICED: SyntaxParser = Spliced.compiled()
+
+fn spliced(source: string) -> string { SPLICED.shown(SPLICED.parsed(source)) }
+
+spec "syntax — an interpolated text is a mode" {
+    then "a text with no hole is one token" { same(spliced("\"ab\""), "(exprs (expr \"ab\"))") }
+    then "a hole's code is read by the rules, and the text goes on after it" {
+        same(spliced("\"a \${x} b\""), "(exprs (expr (joined \"a \${ (expr x) } b\")))")
+    }
+    then "holes after holes" {
+        same(
+            spliced("\"\${x}-\${y}\""),
+            "(exprs (expr (joined \"\${ (expr x) }-\${ (expr y) }\")))",
+        )
+    }
+    then "a bracket inside a hole is the hole's own, and its closer does not end the hole" {
+        same(
+            spliced("\"a \${ { x } } b\""),
+            "(exprs (expr (joined \"a \${ (expr { (expr x) }) } b\")))",
+        )
+    }
+    then "a text inside a hole has holes of its own" {
+        same(
+            spliced("\"a \${ \"b \${c}\" } d\""),
+            "(exprs (expr (joined \"a \${ (expr (joined \"b \${ (expr c) }\")) } d\")))",
+        )
+    }
+    then "an escaped opener and a lone mark are text" {
+        same(spliced("\"a \\\${x} \$ b\""), "(exprs (expr \"a \\\${x} \$ b\"))")
+    }
+    then "outside every hole a closer is the language's own" { same(spliced("{ x }"), "(exprs (expr { (expr x) }))") }
+    then "an unterminated hole and an unterminated text print back, and are broken" {
+        let sources = ["\"a \${x", "\"a \${x} b", "\"a \${ { x } b\""]
+        facts(
+            {
+                "print back": sources.all((s) -> SPLICED.parsed(s).printed() == s),
+                "broken": sources.all((s) -> SPLICED.parsed(s).broken()),
+            },
+        )
+    }
+    then "every source the rules make parses whole, and compiled alike" {
+        let found = SPLICED.fuzzed(300)
+        let sources = SPLICED.sources(150)
+        same(
+            "${found.failures.length} failed, ${sources.filter((s) -> !alike(parse_spliced(s), SPLICED.parsed(s))).length} differ${found.failures.map(" | ${it.source}").join("")}",
+            "0 failed, 0 differ",
+        )
+    }
+}
+
+syntax Long {
+    start: exprs
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token long { pattern: interpolated("\"\"\"") }
+    token text { pattern: interpolated("\"") }
+    rule exprs { shape: shape { expr* } }
+    rule expr { shape: shape { word | text | long | joined | spliced } }
+    rule joined { shape: shape { long.begin expr* (long.middle expr*)* long.end } }
+    rule spliced { shape: shape { text.begin expr* (text.middle expr*)* text.end } }
+}
+
+/// Texts of two marks, one the other's prefix, made at compile time.
+const LONG: SyntaxParser = Long.compiled()
+
+spec "syntax — a text whose mark another text's begins" {
+    then "a short text ending is no end of a longer one still reading" {
+        same(
+            LONG.shown(LONG.parsed("\"\"\"a \"q\" b\"\"\" \"\" x")),
+            "(exprs (expr \"\"\"a \"q\" b\"\"\") (expr \"\") (expr x))",
+        )
+    }
+    then "its holes resume the longer text" {
+        same(
+            LONG.shown(LONG.parsed("\"\"\"a \${x} \"b\"\"\"")),
+            "(exprs (expr (joined \"\"\"a \${ (expr x) } \"b\"\"\")))",
+        )
+    }
+}
+
+spec "syntax — a hole goes on with the text that opened it" {
+    then "each text's holes resume it, the other's beside it" {
+        same(
+            LONG.shown(LONG.parsed("\"a \${x} b \${y} c\" \"\"\"d \${z} e \${w} f\"\"\"")),
+            "(exprs (expr (spliced \"a \${ (expr x) } b \${ (expr y) } c\")) (expr (joined \"\"\"d \${ (expr z) } e \${ (expr w) } f\"\"\")))",
+        )
+    }
+}

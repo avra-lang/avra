@@ -1,0 +1,436 @@
+//! CTXS' LOWERING: a context's default unit, its set for a block, its read, their sites and the unknown-context voice.
+use @std.engine.hash.{hash}
+use @std.ir.{BoxKind, HeardKind, Ins, Layout, Operation, Reg, RtFlag, heard_code}
+use @std.syntax.{SyntaxLowered, SyntaxLowering, SyntaxTree, SyntaxType}
+use calls.{AvraCallSite, AvraResolved}
+use items.{AvraSaid, AvraSymbol, avra_lowering, voiced_at}
+use field_reads.{AvraLowering as FieldsLowering}
+use lowers.{
+    AvraEnding,
+    AvraFields,
+    AvraLowering,
+    AvraSiting,
+    enclosing,
+    lowered_text,
+    lowering,
+    not_one,
+    played,
+    resolving,
+    rows,
+}
+use features.ctxs.mod.{CONTEXT_HEARD, CONTEXT_READ, CONTEXT_ROLE, CONTEXT_SET_ROLE}
+use layouts.{avra_field_layout, avra_layout}
+use features.ctxs.voices.{context_declared_inside, context_set_aloft, context_set_unread, context_unknown, context_unset, context_untold}
+use types.{IDENTITY, TOLD}
+
+/// A context: its default a body of its own with no seats answering the context's type, run at the first read no set
+/// answers.
+@lowering
+fn contextual(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let word = cx.text(args[0])
+    if cx.definer != null { return cx.refuse(e, context_declared_inside(word)) }
+    let d? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    if cx.nodes(args[1]).is_empty() { return cx.required_filed(d, cx.filing(word), word) }
+    cx.filed(e, cx.filing(word), [], args[1], true, answer: cx.type_of(d), once: true)
+}
+
+export impl AvraLowering {
+    /// The default of the required context `word`, whose name is node `d`, filed as `named`: a body that traps, saying
+    /// nothing set the context before it was read.
+    fn required_filed(d: int, named: AvraSymbol, word: string) -> Reg? {
+        let l? = self.layout_of(d) else { return self.unlaid_at(d, self.type_of(d)) }
+        self
+            .unit_filed(
+                named,
+                l,
+                (cx) -> cx
+                    .row_called("avra_trap", [cx.spelled_const(context_unset(word))], Layout.Void),
+            )
+    }
+    /// The cell holding the context `word`'s default, of layout `l`: the one kept for the process, else built here at
+    /// the read `e` and kept.
+    fn defaulted_cell(e: int, word: string, l: Layout) -> Reg? {
+        self
+            .kept_cell(
+                e,
+                context_kept(self.named(word)),
+                (cx) -> cx.called(e, cx.named(word), [], l, written: word),
+            )
+    }
+}
+
+/// A context set: the frame in force made one holding the value's cell and the word telling it apart, until the block
+/// ends.
+@lowering
+fn context_set(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let word = cx.text(args[0])
+    if cx.definer == null { return cx.refuse(e, context_set_aloft(word)) }
+    if cx.sets_unread.contains(e) { return cx.refuse(e, context_set_unread(word)) }
+    let v? = cx.operand(e, args[1]) else { return null }
+    let cell? = cx.answer_cell(e, v) else { return null }
+    let t = cx.type_of(e)
+    let l = cx.held_layout(v)
+    let told = if context_tellable(cx, t, l, 0) {
+        let told? = context_word(cx, e, v, t, l, 0) else { return cx.refuse(e, context_untold(word, t)) }
+        told
+    } else {
+        cx.word(0)
+    }
+    let _ = cx.row_called(
+        "avra_ctx_set_told",
+        [cx.word(context_key(cx.named(cx.text(args[0])))), cell, told],
+        Layout.Void,
+    )
+    cx.ending(AvraEnding.Restored)
+    null
+}
+
+/// A context read: the value in the cell the frame in force holds for it, else in its default's.
+@lowering
+fn context_read(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let word = cx.text(args[0])
+    let l? = cx.laid(e) else { return null }
+    let cell = Layout.Boxed(BoxKind.List)
+    let key = context_key(cx.named(word))
+    let set? = cx.row_called(CONTEXT_READ, [cx.word(key)], cell) else { return null }
+    let t = cx.type_of(e)
+    if !under_mark(cx, "input") {
+        if context_tellable(cx, t, l, 0) {
+            heard(cx, key, set, HeardKind.Told)
+        } else if under_mark(cx, "question") {
+            return cx.refuse(e, context_untold(word, t))
+        } else {
+            cx.owe_question(e, context_untold(word, t))
+            heard(cx, key, set, HeardKind.Untold)
+        }
+    }
+    let held = cx
+        .chosen(cell, cx.present(set, true), (_cx) -> set, (inner) -> inner.defaulted_cell(e, word, l))
+    cx.read_back(e, held, l)
+}
+
+/// Whether the fn lowering now stands is marked `mark` in its file.
+fn under_mark(cx: AvraLowering, mark: string) -> bool {
+    let d? = cx.definer else { return false }
+    cx.module_fns(mark).any((m) -> m.symbol == d)
+}
+
+/// A read of the context keyed `key`, which `set` answered — its cell, or none for its default — filed on the recording
+/// of the query running on the task as told by the word its set laid in the frame: an answer stands only while what it
+/// heard holds. One load of the runtime's word tested; the filing is the cold path.
+fn heard(cx: AvraLowering, key: int, set: Reg, kind: HeardKind) {
+    let none = cx.word(0)
+    let now = cx.minted(Layout.Word, (r) -> Ins.FlagRead(r, RtFlag.Heard))
+    let open = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, now, none))
+    cx.void_when(
+        open,
+        (inner) -> {
+            let _ = inner.row_called(CONTEXT_HEARD, [inner.word(key), inner.word(heard_code(kind)), set], Layout.Void)
+        },
+    )
+}
+
+/// The seed a context fold starts from.
+const CONTEXT_SEED: int = 1242173772
+
+/// Whether `t` or a type it names wears `mark`.
+fn context_marked(cx: AvraLowering, t: SyntaxType, mark: string, depth: int) -> bool {
+    if depth > 8 { return false }
+    if cx.type_marked(t, mark) { return true }
+    t.args().any((a) -> context_marked(cx, a, mark, depth + 1))
+}
+
+/// Whether a field `i` of `fields` can be told apart.
+fn context_field_tellable(cx: AvraLowering, fields: AvraFields, i: int, depth: int) -> bool {
+    let ft = fields.type_at(i) ?? fields.members[i]
+    let fl? = avra_field_layout(fields.members[i], fields.owner, cx.laying) else { return false }
+    context_tellable(cx, ft, fl, depth + 1)
+}
+
+/// Whether a context of the type `t`, laid out `l`, can have a word telling it apart: every part it folds is one.
+fn context_tellable(cx: AvraLowering, t: SyntaxType, l: Layout, depth: int) -> bool {
+    if depth > 16 { return false }
+    if cx.type_marked(t, TOLD) || context_marked(cx, t, IDENTITY, 0) { return true }
+    let opened = cx.laying.opened(t)
+    if opened != null { return context_tellable(cx, opened!, l, depth + 1) }
+    if t.nullable() {
+        let inner = t.args().first() ?? t
+        let il = match l { .Maybe(x) -> x, other -> other }
+        return context_tellable(cx, inner, il, depth + 1)
+    }
+    match l {
+        .Word or .Truth or .Real -> true,
+        .Boxed(.Text) or .Boxed(.Bytes) or .Boxed(.Cell) -> true,
+        .Boxed(.List) -> {
+            let el? = t.args().first() else { return false }
+            let ll? = avra_layout(el, cx.laying) else { return false }
+            context_tellable(cx, el, ll, depth + 1)
+        },
+        .Boxed(.Record) -> {
+            let fields? = cx.fields(t) else { return false }
+            [i for i in 0..fields.names.length].all((i) -> context_field_tellable(cx, fields, i, depth))
+        },
+        .Boxed(.Enum) -> context_enum_tellable(cx, t, depth),
+        .Boxed(.Dyn) -> context_marked(cx, t, TOLD, 0) || context_marked(cx, t, IDENTITY, 0),
+        .Fields(fs) -> fs.all((fl) -> context_tellable_layout(fl, depth + 1)),
+        .Maybe(inner) -> context_tellable_layout(inner, depth + 1),
+        .Boxed(_) or .Bare or .Void or .Tagged(_) -> false,
+    }
+}
+
+/// Whether a value's shape is honest to hash: no mark's word or untellable box is inside it.
+fn context_shape_honest(cx: AvraLowering, t: SyntaxType, l: Layout, depth: int) -> bool {
+    if depth > 16 { return false }
+    if cx.type_marked(t, TOLD) || context_marked(cx, t, IDENTITY, 0) { return false }
+    let opened = cx.laying.opened(t)
+    if opened != null { return context_shape_honest(cx, opened!, l, depth + 1) }
+    if t.nullable() {
+        let inner = t.args().first() ?? t
+        let il = match l { .Maybe(x) -> x, other -> other }
+        return context_shape_honest(cx, inner, il, depth + 1)
+    }
+    match l {
+        .Word or .Truth or .Real -> true,
+        .Boxed(.Text) or .Boxed(.Bytes) -> true,
+        .Boxed(.List) -> {
+            let el? = t.args().first() else { return false }
+            let ll? = avra_layout(el, cx.laying) else { return false }
+            context_shape_honest(cx, el, ll, depth + 1)
+        },
+        .Boxed(.Record) -> {
+            let fields? = cx.fields(t) else { return false }
+            [i for i in 0..fields.names.length].all((i) -> {
+                let ft = fields.type_at(i) ?? fields.members[i]
+                let fl? = avra_field_layout(fields.members[i], fields.owner, cx.laying) else { return false }
+                context_shape_honest(cx, ft, fl, depth + 1)
+            })
+        },
+        .Maybe(inner) -> context_tellable_layout(inner, depth + 1),
+        .Boxed(_) or .Bare or .Void or .Fields(_) or .Tagged(_) -> false,
+    }
+}
+
+/// Whether the payload of each variant of the enum type `t` is shape-honest.
+fn context_enum_tellable(cx: AvraLowering, t: SyntaxType, depth: int) -> bool {
+    let head? = t.head() else { return false }
+    cx.variants_marked(head).all((m) -> {
+        let args = m.scheme.ty.args()
+        let n = args.length
+        if n <= 2 { return true }
+        [i for i in 1..n - 1].all((i) -> {
+            let pt = args[i]
+            if avra_layout(pt, cx.laying) == null { return false }
+            context_shape_honest(cx, pt, avra_layout(pt, cx.laying)!, depth + 1)
+        })
+    })
+}
+
+/// The word telling a list apart: the seed folded with each element's typed word, in order.
+fn context_list_word(cx: AvraLowering, e: int, v: Reg, t: SyntaxType, depth: int) -> Reg? {
+    let et? = t.args().first() else { return null }
+    let el? = avra_layout(et, cx.laying) else { return null }
+    if !context_tellable(cx, et, el, depth + 1) { return null }
+    let at = cx.minted(Layout.Word, (r) -> Ins.Alloca(r))
+    cx.ins.push(Ins.Store(at, cx.word(CONTEXT_SEED)))
+    let to = cx.length_of(v)
+    cx.looped(cx.word(0), to, (inner, here) -> {
+        let elem? = inner.element_walked(e, v, here, el) else { return }
+        let w? = context_word(inner, e, elem, et, el, depth + 1) else { return }
+        let cur = inner.minted(Layout.Word, (r) -> Ins.Load(r, at))
+        let mixed? = inner.row_called("avra_key_mix", [cur, w, inner.word(CONTEXT_SEED)], Layout.Word) else {
+            return
+        }
+        inner.ins.push(Ins.Store(at, mixed))
+    })
+    cx.minted(Layout.Word, (r) -> Ins.Load(r, at))
+}
+
+/// Whether a value laid out `l` is tellable by layout alone.
+fn context_tellable_layout(l: Layout, depth: int) -> bool {
+    if depth > 16 { return false }
+    match l {
+        .Word or .Truth or .Real -> true,
+        .Boxed(.Text) or .Boxed(.Bytes) or .Boxed(.Cell) -> true,
+        .Maybe(inner) -> context_tellable_layout(inner, depth + 1),
+        .Fields(fs) -> fs.all((p) -> context_tellable_layout(p, depth + 1)),
+        .Boxed(_) or .Bare or .Void or .Tagged(_) -> false,
+    }
+}
+
+fn context_mix(cx: AvraLowering, h: Reg, part: Reg) -> Reg {
+    cx.row_called("avra_key_mix", [h, part, cx.word(CONTEXT_SEED)], Layout.Word) ?? cx.word(0)
+}
+
+fn context_hash_of(t: SyntaxType, cx: AvraLowering) -> Reg { cx.word(hash(t.spelled().bytes()).low) }
+
+/// The fields of a record value fold their words, each in order.
+fn context_fields_word(cx: AvraLowering, e: int, v: Reg, t: SyntaxType, fields: AvraFields, depth: int) -> Reg? {
+    let seed = cx.word(CONTEXT_SEED)
+    mut acc = seed
+    for i, name in fields.names {
+        let ft = fields.type_at(i) ?? fields.members[i]
+        let fl? = avra_field_layout(fields.members[i], fields.owner, cx.laying) else { return null }
+        let fv? = cx.field_read(e, v, t, name, fl) else { return null }
+        let fw? = context_word(cx, e, fv, ft, fl, depth + 1) else { return null }
+        acc = context_mix(cx, acc, fw)
+    }
+    acc
+}
+
+/// The word telling a context value `v` of the type `t`, laid out `l`, apart: a word by itself, a float by its bits,
+/// text by its hash, a nullable by presence and its inside, an identity by its type, and a record by its fields.
+fn context_word(cx: AvraLowering, e: int, v: Reg, t: SyntaxType, l: Layout, depth: int) -> Reg? {
+    if depth > 16 { return null }
+    if cx.type_marked(t, IDENTITY) {
+        return match l {
+            .Boxed(_) -> cx.row_called("avra_box_key", [v], Layout.Word),
+            .Word or .Truth -> v,
+            rest -> null,
+        }
+    }
+    if cx.type_marked(t, TOLD) {
+        let fields? = cx.fields(t) else { return context_hash_of(t, cx) }
+        let seed = cx.word(CONTEXT_SEED)
+        mut acc = seed
+        mut seen = false
+        for i, name in fields.names {
+            let ft = fields.type_at(i) ?? fields.members[i]
+            let fl? = avra_field_layout(fields.members[i], fields.owner, cx.laying) else { continue }
+            if !context_tellable(cx, ft, fl, depth + 1) { continue }
+            let fv? = cx.field_read(e, v, t, name, fl) else { return null }
+            let fw? = context_word(cx, e, fv, ft, fl, depth + 1) else { return null }
+            acc = context_mix(cx, acc, fw)
+            seen = true
+        }
+        if !seen { return null }
+        return acc
+    }
+    let opened = cx.laying.opened(t)
+    if opened != null { return context_word(cx, e, v, opened!, l, depth + 1) }
+    if t.nullable() {
+        let inner_t = t.args().first() ?? t
+        let il = match l { .Maybe(x) -> x, other -> other }
+        let flag = cx.present(v, true)
+        return cx.chosen(
+            Layout.Word,
+            flag,
+            (c) -> {
+                let w? = context_word(c, e, c.held_in(v), inner_t, il, depth + 1) else { return null }
+                c.row_called("avra_key_mix", [c.word(1), w, c.word(CONTEXT_SEED)], Layout.Word)
+            },
+            (c) -> c.row_called("avra_key_mix", [c.word(0), c.word(0), c.word(CONTEXT_SEED)], Layout.Word),
+        )
+    }
+    let maybe_inner = context_maybe_inner(l)
+    if maybe_inner != null { return context_maybe(cx, e, v, maybe_inner!, depth) }
+    match l {
+        .Word or .Truth -> v,
+        .Real -> cx.row_called("avra_f64_bits", [v], Layout.Word),
+        .Boxed(.Text) -> cx.row_called("avra_text_key_hash", [v], Layout.Word),
+        .Boxed(.Cell) -> cx.row_called("avra_box_key", [v], Layout.Word),
+        .Boxed(.Bytes) -> cx.row_called("avra_shape_key", [v], Layout.Word),
+        .Boxed(.List) -> context_list_word(cx, e, v, t, depth),
+        .Boxed(.Enum) -> if context_enum_tellable(cx, t, depth) {
+            cx.row_called("avra_shape_key", [v], Layout.Word)
+        } else {
+            null
+        },
+        .Boxed(.Dyn) -> if context_marked(cx, t, TOLD, 0) || context_marked(cx, t, IDENTITY, 0) {
+            cx.row_called("avra_box_key", [v], Layout.Word)
+        } else {
+            null
+        },
+        .Boxed(.Record) -> {
+            let fields? = cx.fields(t) else { return null }
+            context_fields_word(cx, e, v, t, fields, depth)
+        },
+        .Fields(fs) -> {
+            mut acc = cx.word(CONTEXT_SEED)
+            for i, p in fs {
+                let part = cx.part(v, i)
+                let w? = context_word_layout(cx, e, part, p, depth + 1) else { return null }
+                acc = context_mix(cx, acc, w)
+            }
+            acc
+        },
+        .Maybe(inner) -> context_maybe(cx, e, v, inner, depth),
+        .Boxed(_) or .Bare or .Void or .Tagged(_) -> null,
+    }
+}
+
+/// The inside layout of a nullable laid as a pair.
+fn context_maybe_inner(l: Layout) -> Layout? {
+    match l { .Maybe(inner) -> inner, rest -> null }
+}
+
+/// A nullable laid as a pair: present with its inside folded, or absent apart.
+fn context_maybe(cx: AvraLowering, e: int, v: Reg, inner: Layout, depth: int) -> Reg? {
+    let flag = cx.present(v, true)
+    let held = cx.held_in(v)
+    cx.chosen(
+        Layout.Word,
+        flag,
+        (c) -> {
+            let w? = context_word_layout(c, e, held, inner, depth + 1) else { return null }
+            c.row_called("avra_key_mix", [c.word(1), w, c.word(CONTEXT_SEED)], Layout.Word)
+        },
+        (c) -> c.row_called("avra_key_mix", [c.word(0), c.word(0), c.word(CONTEXT_SEED)], Layout.Word),
+    )
+}
+
+/// The word telling a value `v` laid out `l` apart, by its layout alone.
+fn context_word_layout(cx: AvraLowering, e: int, v: Reg, l: Layout, depth: int) -> Reg? {
+    if depth > 16 { return null }
+    match l {
+        .Word or .Truth -> v,
+        .Real -> cx.row_called("avra_f64_bits", [v], Layout.Word),
+        .Boxed(.Text) -> cx.row_called("avra_text_key_hash", [v], Layout.Word),
+        .Boxed(.Cell) -> cx.row_called("avra_box_key", [v], Layout.Word),
+        .Boxed(.Bytes) -> cx.row_called("avra_shape_key", [v], Layout.Word),
+        .Maybe(inner) -> context_maybe(cx, e, v, inner, depth),
+        .Fields(fs) -> {
+            mut acc = cx.word(CONTEXT_SEED)
+            for i, p in fs {
+                let part = cx.part(v, i)
+                let w? = context_word_layout(cx, e, part, p, depth + 1) else { return null }
+                acc = context_mix(cx, acc, w)
+            }
+            acc
+        },
+        .Boxed(_) or .Bare or .Void or .Tagged(_) -> null,
+    }
+}
+
+/// The key the frames hold the context `s` under: its symbol's hash, one wherever it is read or set.
+export fn context_key(s: AvraSymbol) -> int { hash(context_kept(s).bytes()).low }
+
+/// The name the context `s`'s default is kept by, for the process.
+fn context_kept(s: AvraSymbol) -> string { "ctx ${s.spelled()}" }
+
+/// A context's sites: its default's, filed under it.
+@resolving("contextual")
+fn contextual_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    cx.sites_of_body(e, cx.text(args[0]), at)
+}
+
+/// A context read's site: the context it reads, what a body reaching a read of it is told by.
+@resolving("context_read")
+fn context_read_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    cx.site(e, AvraResolved { on: .Named, callee: .Ok(.Context(cx.named(cx.text(args[0])))) }, at)
+}
+
+/// Each read or set of the tree `t` naming no context among `contexts`, said where it stands.
+export fn contexts_unknown(t: SyntaxTree, contexts: List<string>) -> List<AvraSaid> {
+    let l = avra_lowering()
+    [voiced_at(t.span_of(e), context_unknown(name)) for e in 0..t.count() if played(t, l, e, CONTEXT_ROLE) || played(t, l, e, CONTEXT_SET_ROLE) for name in [context_named(t, l, e)] if !contexts.contains(name)]
+}
+
+/// The context node `e` of the tree `t`, lowered as `l` says, names.
+export fn context_named(t: SyntaxTree, l: SyntaxLowering, e: int) -> string {
+    let first? = (t.lowering_at(e, l)?.args ?? []).first() else { return "" }
+    lowered_text(t, first)
+}

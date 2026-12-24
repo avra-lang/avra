@@ -1,0 +1,124 @@
+//! WHAT A VARIANT LOWERS TO, written and taken by a pattern, and what an enum's own members answer.
+use @std.ir.{BoxKind, Ins, Layout, Operation, Reg}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use grammar.chosen.{ALTERNATIVES_ROLE}
+use lowers.{AvraLowering, AvraMemberCall, AvraScrutinee, lowering, unarmed, unindexed, unread_member, verb}
+
+/// A variant written with a leading dot, its payload after it: `.none`, `.Ok(6)`.
+@lowering
+fn variant(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let name = cx.text(args[0])
+    let payloads? = cx.variant_payloads(e, name, cx.nodes(args[1])) else { return null }
+    cx.made_variant(e, name, payloads)
+}
+
+/// A variant pattern: the value's tag is the variant's, and each payload is taken by its pattern — bound, once taken.
+@lowering
+fn variant_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    let name = cx.text(args[0])
+    let parts = cx.nodes(args[1]).map(cx.lone_pattern)
+    if cx.union_subject(s.subject) { return cx.union_variant_taken(e, name, parts, s with { parts: parts }) }
+    let t = cx.read_type(e)
+    let held = s with { parts: parts, value: cx.held_in(s.value) }
+    let head? = if t.nullable() { cx.shape_seen(t.args()[0]) } else { t }.head() else { return cx.unlaid_at(e, t) }
+    let tag = cx.variant_names(head)?.index_of(name) ?? -1
+    if tag < 0 { return cx.refuse(e, unread_member(head, name)) }
+    if s.binds {
+        for i, p in parts { cx.within_payload(e, held, i, p) }
+        return cx.truth(true)
+    }
+    if !t.nullable() { return cx.variant_held(e, held, tag) }
+    cx
+        .chosen(
+            Layout.Truth,
+            cx.present(s.value, true),
+            (c) -> c.variant_held(e, held, tag),
+            (c) -> c.truth(false),
+        )
+}
+
+/// `K.all()`: every variant of the enum `K`, in the order its declaration writes them, each made as `.V` makes it.
+@verb("Listed", "all")
+fn listed_all(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let own? = c.receiver.args().first() else { return cx.unlaid_at(c.e, c.receiver) }
+    let names? = cx.enum_names(c.e, own) else { return null }
+    let elem? = cx.element_of(c) else { return null }
+    let made = cx.list_made(c.l, elem, cx.word(names.length))
+    for n in names {
+        let v? = cx.variant_of(c.e, own, n, []) else { return null }
+        cx.laid_in(c.e, made, v)
+    }
+    made
+}
+
+/// `k.ordinal`: the place the variant `k` holds in its enum's declaration, from 0 — its tag.
+@verb("Listed", "ordinal")
+fn listed_ordinal(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.tag_of(c.e, c.xs[0]) }
+
+/// `k.name`: the name the declaration writes for the variant `k`, read from the enum's names at its tag.
+@verb("Listed", "name")
+fn listed_name(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let names? = cx.enum_names(c.e, c.receiver) else { return null }
+    let tag? = cx.tag_of(c.e, c.xs[0]) else { return null }
+    let text = Layout.Boxed(BoxKind.Text)
+    let all = cx.list_made(Layout.Boxed(BoxKind.List), text, cx.word(names.length))
+    for n in names { cx.laid_in(c.e, all, cx.spelled_const(n)) }
+    cx.element_within(c.e, all, tag, text, unindexed(text.spelled()))
+}
+
+export impl AvraLowering {
+    /// The names of the variants of the enum `head`, in tag order; none where `head` names no enum.
+    /// The variant names the declaration of the enum `t` writes, in order; none where `t` is no enum, said at `e`.
+    fn enum_names(e: int, t: SyntaxType) -> List<string>? {
+        let h? = t.head() else {
+            let _ = self.unlaid_at(e, t)
+            return null
+        }
+        let names? = self.variant_names(h) else {
+            let _ = self.unlaid_at(e, t)
+            return null
+        }
+        names
+    }
+
+    /// The pattern `p` stands for: the one pattern an `or` of one holds, else `p` itself.
+    fn lone_pattern(p: int) -> int {
+        let r? = self.file.meant.tree.rule_of(p) else { return p }
+        let inner = self.file.meant.tree.nodes_in(p)
+        if self.lowering.plays[r].contains(ALTERNATIVES_ROLE) && inner.length == 1 { inner[0] } else { p }
+    }
+
+    /// Whether the present value `s` holds is the variant numbered `tag`, each payload taken by its pattern.
+    fn variant_held(e: int, s: AvraScrutinee, tag: int) -> Reg? {
+        let own? = self.tag_of(e, s.value) else { return null }
+        let wanted = self.word(tag)
+        let same = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, own, wanted))
+        if s.parts.is_empty() { return same }
+        self
+            .chosen(Layout.Truth, same, (c) -> c.payloads_taken(e, s, s.parts, 0), (c) -> c.truth(false))
+    }
+
+    /// Whether the payloads from `i` on are each taken by their patterns in `parts`, each asked only where the ones
+    /// before were.
+    fn payloads_taken(e: int, s: AvraScrutinee, parts: List<int>, i: int) -> Reg {
+        if i >= parts.length { return self.truth(true) }
+        let l? = self.layout_of(parts[i]) else { return self.payloads_taken(e, s, parts, i + 1) }
+        let held? = self.payload(e, s, i, l) else { return self.truth(false) }
+        let took = (self with { scrutinee: s with { value: held } }).lowered(parts[i]) ?? self
+            .truth(false)
+        if i + 1 >= parts.length { return took }
+        self
+            .chosen(Layout.Truth, took, (c) -> c.payloads_taken(e, s, parts, i + 1), (c) -> c.truth(false))
+    }
+
+    /// Payload `i` of `s`'s value, bound by its pattern `p` — none where its type has no layout, as `_`'s may not.
+    fn within_payload(e: int, s: AvraScrutinee, i: int, p: int) {
+        let l? = self.layout_of(p) else {
+            let _ = self.unlaid_at(p, self.type_of(p))
+            return
+        }
+        let held? = self.payload(e, s, i, l) else { return }
+        let _ = (self with { scrutinee: s with { value: held } }).lowered(p)
+    }
+}

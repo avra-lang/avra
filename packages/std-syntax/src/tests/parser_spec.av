@@ -1,0 +1,617 @@
+// A language declared as components parses losslessly: every source prints back, broken or not.
+use @std.test.{all_of, facts, same}
+use parser.{SyntaxParser, parser_of}
+use pattern.{chain, exact, line, optional, quoted, run, whitespace}
+use shape.{SyntaxShape, choice, fold, left, lit, maybe, ref, right, sep, seq, shape}
+use steps.{SyntaxStep}
+use syntax.{rule, syntax, token}
+
+syntax Json {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token string { pattern: quoted("\"") }
+    token number { pattern: run("-0123456789", "0123456789.eE+-") }
+    rule value { shape: shape { object | array | string | number | "true" | "false" | "null" } }
+    rule object { shape: shape { "{" field % "," "}" } }
+    rule field { shape: shape { string ":" value } }
+    rule array { shape: shape { "[" value % "," "]" } }
+}
+
+/// JSON's parser, made at compile time.
+const JSON: SyntaxParser = Json.compiled()
+
+spec "syntax — a parser derived from its declaration" {
+    then "a source prints back, trivia and all" {
+        let source = " {\"a\": [1, 2.5e3, true],\n  \"b\": {\"c\": null} }\n"
+        same(JSON.parsed(source).printed(), source)
+    }
+    then "the tree names the rules that made it" {
+        same(
+            JSON.shown(JSON.parsed("{\"a\": [1, true]}")),
+            "(value (object { (field \"a\" : (value (array [ (value 1) , (value true) ]))) }))",
+        )
+    }
+    then "a missing token is an error that says what was expected, and the parse goes on" {
+        same(JSON.shown(JSON.parsed("[1 2]")), "(value (array [ (value 1) (error 2) ]))")
+    }
+    then "a broken source still prints back" {
+        let broken = ["{", "}", "[1,,2]", "{\"a\" 1}", "@", "\"open", "[1, {\"x\": ]"]
+        facts(
+            {
+                "every one prints back": broken.all((s) -> JSON.parsed(s).printed() == s),
+                "every one is broken": broken.all((s) -> JSON.parsed(s).broken()),
+            },
+        )
+    }
+    then "a shape built by hand naming nothing is refused" {
+        same(
+            refusal(parser_of(JSON.lexicon, ["value"], [SyntaxShape.Ref("nothing")], "value")),
+            "`nothing` names no token or rule",
+        )
+    }
+}
+
+/// What a parser's making refused; "" where it was made.
+fn refusal(made: Result<SyntaxParser, string>) -> string {
+    match made { .Ok(_) -> "", .Err(e) -> e }
+}
+
+/// A parser over JSON's tokens whose rule `pair` chooses between two rules alike for their first `n` tokens, each `true`
+/// — no factoring can part them, each branch being a node of its own.
+fn overlap(n: int = 5) -> Result<SyntaxParser, string> {
+    let alike = [lit("true") for _i in 0..n - 1]
+    parser_of(
+        JSON.lexicon,
+        ["pair", "comma", "close"],
+        [
+            choice([SyntaxShape.Ref("comma"), SyntaxShape.Ref("close")]),
+            seq(alike.concat([lit(",")])),
+            seq(alike.concat([lit("]")])),
+        ],
+        "pair",
+    )
+}
+
+/// A parser over JSON's tokens whose rule's two branches begin with the same token and differ after it.
+fn alike_start() -> SyntaxParser {
+    (parser_of(
+        JSON.lexicon,
+        ["pair"],
+        [choice([seq([lit("true"), lit(",")]), seq([lit("true"), lit("]")])])],
+        "pair",
+    ) catch null)!
+}
+
+/// The parser made; none where making it was refused.
+fn made(made: Result<SyntaxParser, string>) -> SyntaxParser? {
+    made catch null
+}
+
+spec "syntax — a grammar fuzzes itself" {
+    then "every made source parses whole and prints back; every broken twin prints back" {
+        let found = JSON.fuzzed(300)
+        same(
+            "${found.tried} tried, ${found.failures.length} failed${found.failures.map(" | ${it.source}").join("")}",
+            "1200 tried, 0 failed",
+        )
+    }
+}
+
+spec "syntax — a choice reads as far as its branches differ, and says where they never do" {
+    then "branches alike for four tokens are told apart by the fifth: no conflict, and each parses whole" {
+        let p = made(overlap())!
+        facts(
+            {
+                "no conflict": p.conflicts().is_empty(),
+                "the first": !p.parsed("true true true true ,").broken(),
+                "the second": !p.parsed("true true true true ]").broken(),
+            },
+        )
+    }
+    then "branches that never part are said, naming the tokens that reach where they meet" {
+        same(
+            made(
+                parser_of(
+                    JSON.lexicon,
+                    ["pair", "comma", "close"],
+                    [
+                        choice([SyntaxShape.Ref("comma"), SyntaxShape.Ref("close")]),
+                        seq([lit("true"), lit(",")]),
+                        seq([lit("true"), lit(",")]),
+                    ],
+                    "pair",
+                ),
+            )!
+                .conflicts()
+                .map(it.said())
+                .join(" / "),
+            "in `pair`, branches 1 and 2 both start with \"true\" \",\" — the second is never taken there",
+        )
+    }
+    then "branches beginning with the same token are begun once, so each is read whole" {
+        let p = alike_start()
+        facts(
+            {
+                "no conflict": p.conflicts().is_empty(),
+                "the first": !p.parsed("true ,").broken(),
+                "the second": !p.parsed("true ]").broken(),
+            },
+        )
+    }
+    then "an item that may be left out and begins like what follows it is taken only where the tokens after fit" {
+        let p = made(
+            parser_of(JSON.lexicon, ["pair"], [seq([maybe(lit("true")), lit("true")])], "pair"),
+        )!
+        facts(
+            {
+                "no conflict": p.conflicts().is_empty(),
+                "one": !p.parsed("true").broken(),
+                "two": !p.parsed("true true").broken(),
+            },
+        )
+    }
+    then "the same overlap fuzzes clean: every source made, either branch, parses whole" {
+        same("${made(overlap())!.fuzzed(40).failures.length} failed", "0 failed")
+    }
+}
+
+syntax Calc {
+    start: sum
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule sum { shape: fold(ref(atom), [left(["+", "-"]), left(["*", "/"]), right(["^"])]) }
+    rule atom { shape: shape { number | "(" sum ")" } }
+}
+
+/// The calculator's parser, made at compile time.
+const CALC: SyntaxParser = Calc.compiled()
+
+fn calc(source: string) -> string { CALC.shown(CALC.parsed(source)) }
+
+spec "syntax — operators folded by how tightly they bind" {
+    then "a tighter tier groups first" { same(calc("1 + 2 * 3"), "(sum (atom 1) + (sum (atom 2) * (atom 3)))") }
+    then "a left tier groups from the left" { same(calc("1 - 2 - 3"), "(sum (sum (atom 1) - (atom 2)) - (atom 3))") }
+    then "a right tier groups from the right" { same(calc("2 ^ 3 ^ 4"), "(sum (atom 2) ^ (sum (atom 3) ^ (atom 4)))") }
+    then "brackets are an operand" { same(calc("(1 + 2) * 3"), "(sum (atom ( (sum (atom 1) + (atom 2)) )) * (atom 3))") }
+    then "JSON and a fold have no conflicts" { same("${JSON.conflicts().length} ${CALC.conflicts().length}", "0 0") }
+    then "a fold fuzzes clean" {
+        let found = CALC.fuzzed(300)
+        same(
+            "${found.tried} tried, ${found.failures.length} failed${found.failures.map(" | ${it.source}").join("")}",
+            "1200 tried, 0 failed",
+        )
+    }
+    then "a rule that reaches itself before a token is refused, naming the fold" {
+        let sum = choice([seq([SyntaxShape.Ref("sum"), lit(",")]), SyntaxShape.Ref("number")])
+        same(
+            refusal(parser_of(JSON.lexicon, ["sum"], [sum], "sum")),
+            "`sum` can reach itself before reading a token — write its operators as a `fold`",
+        )
+    }
+}
+
+spec "syntax — a parse that goes wrong goes on where it can" {
+    then "a stray token is skipped, and the bracket after it still closes" {
+        same(JSON.shown(JSON.parsed("[1 @ 2]")), "(value (array [ (value 1) (error @ 2) ]))")
+    }
+    then "a missing token is missing, and what can follow it is read" {
+        same(
+            JSON.shown(JSON.parsed("{\"a\" 1}")),
+            "(value (object { (field \"a\" (missing \":\") (value 1)) }))",
+        )
+    }
+    then "a broken item leaves its siblings whole" {
+        same(
+            JSON.shown(JSON.parsed("[1, :, 3]")),
+            "(value (array [ (value 1) , (value (error :)) , (value 3) ]))",
+        )
+    }
+}
+
+spec "syntax — the tree is one postorder table" {
+    then "an empty source is the start rule missing its first token, and prints back empty" {
+        same(
+            "${JSON.shown(JSON.parsed(""))}|${JSON.parsed("").printed()}",
+            "(value (missing \"{\" | \"[\" | string | number | \"true\" | \"false\" | \"null\"))|",
+        )
+    }
+    then "a source of trivia alone keeps it" { same(JSON.parsed("  \n ").printed(), "  \n ") }
+    then "an error at the very start and at the very end both print back" {
+        let source = ":: [1] ]]"
+        same(
+            "${JSON.parsed(source).printed() == source} ${JSON.parsed(source).broken()}",
+            "true true",
+        )
+    }
+    then "deep nesting is entries, never a deep stack of lists" {
+        let deep = ["[" for _i in 0..500].concat(["]" for _i in 0..500]).join("")
+        same("${JSON.parsed(deep).printed() == deep} ${JSON.parsed(deep).broken()}", "true false")
+    }
+    then "a node spans exactly its children" {
+        let t = JSON.parsed("[1, 2]")
+        same(
+            t.children(t.root()).map((c) -> JSON.shown_at(t, c)).join("|"),
+            "(array [ (value 1) , (value 2) ])",
+        )
+    }
+    then "a node's lead is its first significant token, the trivia before it aside" {
+        let t = JSON.parsed("  [1, 2]")
+        same(t.lead(t.root()), "[")
+    }
+}
+
+syntax Words {
+    start: text
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token text_ { pattern: quoted("\"") }
+    token note { pattern: line("#") }
+    token sql { pattern: quoted("'", "'") }
+    rule text { shape: shape { ("true" | word | text_ | note | sql)* } }
+}
+
+/// The lexicon of `Words`, made at compile time.
+const WORDS: SyntaxParser = Words.compiled()
+
+/// Each token `source` lexes to, as `kind:text`, trivia left out.
+fn lexed(source: string) -> string {
+    let x = WORDS.lexicon.lexed(source)
+    let t = WORDS.parsed(source)
+    ["${WORDS.lexicon.names[x.kinds[i]]}:${t.token_text(i)}" for i in 0..x.kinds.length if !WORDS.lexicon.trivia[x.kinds[i]]]
+        .join(" ")
+}
+
+spec "syntax — the lexicon is one automaton" {
+    then "a literal wins a tie, the longer token wins outright" { same(lexed("true trueish"), "\"true\":true word:trueish") }
+    then "an escaped mark stays inside a quoted token" { same(lexed("\"a\\\"b\" x"), "text_:\"a\\\"b\" word:x") }
+    then "an unterminated quote is one unknown byte, and lexing goes on" { same(lexed("\"ab"), "unknown:\" word:ab") }
+    then "a line token stops at the line's end" { same(lexed("# hi there\nok"), "note:# hi there word:ok") }
+    then "a mark that is its own escape ends the token" { same(lexed("'it''s'"), "sql:'it' sql:'s'") }
+    then "a byte no token starts is unknown, alone" { same(lexed("a@b"), "word:a unknown:@ word:b") }
+}
+
+syntax Loose {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule value { shape: shape { array | number } }
+    rule array { shape: shape { "[" value % ","? "]" } }
+}
+
+/// A JSON-like array whose list may end in its comma, made at compile time.
+const LOOSE: SyntaxParser = Loose.compiled()
+
+spec "syntax — a list whose separator may also end it" {
+    then "a list read with and without its last comma" {
+        same(
+            "${LOOSE.shown(LOOSE.parsed("[1, 2,]"))} | ${LOOSE.shown(LOOSE.parsed("[1, 2]"))} | ${LOOSE.shown(LOOSE.parsed("[]"))}",
+            "(value (array [ (value 1) , (value 2) , ])) | (value (array [ (value 1) , (value 2) ])) | (value (array [ ]))",
+        )
+    }
+    then "two commas in a row, and a comma alone, are still errors" {
+        facts(
+            {"two in a row": LOOSE.parsed("[1,,]").broken(), "alone": LOOSE.parsed("[,]").broken()},
+        )
+    }
+    then "it decides by one token, so has no conflict, and fuzzes clean" {
+        let found = LOOSE.fuzzed(300)
+        same(
+            "${LOOSE.conflicts().length} conflicts, ${found.tried} tried, ${found.failures.length} failed${found.failures.map(" | ${it.source}").join("")}",
+            "0 conflicts, 1200 tried, 0 failed",
+        )
+    }
+    then "a list followed by its own separator is a conflict, naming it" {
+        same(
+            made(
+                parser_of(
+                    JSON.lexicon,
+                    ["pair"],
+                    [seq([sep(lit("true"), lit(",")), lit(",")])],
+                    "pair",
+                ),
+            )!
+                .conflicts()
+                .map(it.said())
+                .join(" / "),
+            "in `pair`, item 1 may be left out or repeated, and what follows it can start with \",\" too — the parser always reads it as the item",
+        )
+    }
+}
+
+syntax Prefer {
+    start: line
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule line { shape: shape { keyword / phrase } }
+    rule keyword { shape: shape { "if" word } }
+    rule phrase { shape: shape { (word | "if")* } }
+}
+
+/// A line that is a keyword's where `if` starts it, else a phrase — a priority written, made at compile time.
+const PREFER: SyntaxParser = Prefer.compiled()
+
+spec "syntax — an ordered choice: the first that can start wins, and says so" {
+    then "the earlier branch takes what both can start; the later takes the rest" {
+        same(
+            "${PREFER.shown(PREFER.parsed("if x"))} | ${PREFER.shown(PREFER.parsed("x if"))}",
+            "(line (keyword if x)) | (line (phrase x if))",
+        )
+    }
+    then "a priority written is no conflict, and fuzzes clean" {
+        let found = PREFER.fuzzed(300)
+        same(
+            "${PREFER.conflicts().length} conflicts, ${found.failures.length} failed${found.failures.map(" | ${it.source}").join("")}",
+            "0 conflicts, 0 failed",
+        )
+    }
+    then "the same branches unordered are a conflict" {
+        same(
+            made(
+                parser_of(
+                    PREFER.lexicon,
+                    ["line", "keyword", "phrase"],
+                    [
+                        choice([SyntaxShape.Ref("keyword"), SyntaxShape.Ref("phrase")]),
+                        seq([lit("if"), SyntaxShape.Ref("word")]),
+                        SyntaxShape.Many(choice([SyntaxShape.Ref("word"), lit("if")])),
+                    ],
+                    "line",
+                ),
+            )!
+                .conflicts()
+                .map(it.said())
+                .join(" / "),
+            "in `line`, branches 1 and 2 both start with \"if\" word end — the second is never taken there",
+        )
+    }
+}
+
+spec "syntax — a choice looks further where one token cannot decide" {
+    then "two rules alike for one token are told apart by the second, and both parse" {
+        let p = made(overlap(2))!
+        facts(
+            {
+                "no conflict": p.conflicts().is_empty(),
+                "the first": p.shown(p.parsed("true ,")) == "(pair (comma true ,))",
+                "the second": p.shown(p.parsed("true ]")) == "(pair (close true ]))",
+            },
+        )
+    }
+    then "alike for two tokens, told apart by the third" {
+        let p = made(overlap(3))!
+        facts(
+            {
+                "no conflict": p.conflicts().is_empty(),
+                "the second": p.shown(p.parsed("true true ]")) == "(pair (close true true ]))",
+            },
+        )
+    }
+    then "a decision looked at fuzzes clean" {
+        let found = made(overlap(3))!.fuzzed(100)
+        same(
+            "${found.failures.length} failed${found.failures.map(" | ${it.source}").join("")}",
+            "0 failed",
+        )
+    }
+}
+
+syntax Recs {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { "if" e block | e } }
+    rule e { shape: shape { rec / word } }
+    rule rec { shape: shape { word "{" field % ","? "}" } }
+    rule field { shape: shape { word ":" word } }
+    rule block { shape: shape { "{" item* "}" } }
+}
+
+/// A language where `name {` is a record or a name before a block, made at compile time.
+const RECS: SyntaxParser = Recs.compiled()
+
+spec "syntax — an ordered choice looks ahead before its priority speaks" {
+    then "a record where its runs fit, a name before a block where they do not" {
+        same(
+            "${RECS.shown(RECS.parsed("p { a: b }"))} | ${RECS.shown(RECS.parsed("if x { y }"))}",
+            "(items (item (e (rec p { (field a : b) })))) | (items (item if (e x) (block { (item (e y)) })))",
+        )
+    }
+    then "a written priority is no conflict, fuzzes clean and parses alike compiled" {
+        let found = RECS.fuzzed(300)
+        let sources = RECS.sources(150)
+        same(
+            "${RECS.conflicts().length} conflicts, ${found.failures.length} failed, ${sources.filter((s) -> RECS.shown(parse_recs(s)) != RECS.shown(RECS.parsed(s))).length} differ${found.failures.map(" | ${it.source}").join("")}",
+            "0 conflicts, 0 failed, 0 differ",
+        )
+    }
+}
+
+syntax Twin {
+    start: pick
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule pick { shape: shape { word / aliased } }
+    rule aliased { shape: shape { word } }
+}
+
+/// A language whose ordered choice has a later branch only the earlier branch's token can start, made at compile time.
+const TWIN: SyntaxParser = Twin.compiled()
+
+spec "syntax — an ordered branch a token alone reaches never taken is left out" {
+    then "the choice keeps one branch, and parses alike" {
+        let at = TWIN.names.index_of("pick")
+        let branches = match TWIN.rules[at] {
+            .Choice(branches, _, _, _, _) -> branches.length,
+            _ -> -1,
+        }
+        same("${branches} | ${TWIN.parsed("a").printed()}", "1 | a")
+    }
+}
+
+syntax Trail {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { "if" call block | call } }
+    rule call { shape: shape { word "(" ")" trail* } }
+    rule trail { shape: shape { "{" word "->" word "}" } }
+    rule block { shape: shape { "{" item* "}" } }
+}
+
+/// A language where a block after a call is its trailing lambda or a condition's body, made at compile time.
+const TRAIL: SyntaxParser = Trail.compiled()
+
+spec "syntax — a repetition looks further where its next token could end it" {
+    then "a trailing block where its runs fit, a condition's body where they do not" {
+        same(
+            "${TRAIL.shown(TRAIL.parsed("f() { x -> y }"))} | ${TRAIL.shown(TRAIL.parsed("if f() { g() }"))}",
+            "(items (item (call f ( ) (trail { x -> y })))) | (items (item if (call f ( )) (block { (item (call g ( ))) })))",
+        )
+    }
+    then "it fuzzes clean and parses alike compiled" {
+        let found = TRAIL.fuzzed(300)
+        let sources = TRAIL.sources(150)
+        same(
+            "${TRAIL.conflicts().length} conflicts, ${found.failures.length} failed, ${sources.filter((s) -> TRAIL.shown(parse_trail(s)) != TRAIL.shown(TRAIL.parsed(s))).length} differ${found.failures.map(" | ${it.source}").join("")}",
+            "0 conflicts, 0 failed, 0 differ",
+        )
+    }
+}
+
+syntax Members {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token name { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { "if" name "{" "}" | name "." member } }
+    rule member { shape: shape { name | name.keywords } }
+}
+
+/// A language whose member names may be its keywords, named through the token, made at compile time.
+const MEMBERS: SyntaxParser = Members.compiled()
+
+spec "syntax — a token's keywords, derived" {
+    then "after a dot, a keyword is read as a name — the literals the name token would also read" {
+        same(
+            MEMBERS.shown(MEMBERS.parsed("a.if b.c")),
+            "(items (item a . (member if)) (item b . (member c)))",
+        )
+    }
+    then "and the keyword stays a keyword where the rules want it" {
+        same(MEMBERS.shown(MEMBERS.parsed("if x { }")), "(items (item if x { }))")
+    }
+    then "the group holds exactly the literals the run reads: `if`, never `.` or a brace" {
+        same(
+            (Members.keyword_groups().get("name_keywords") ?? [])
+                .map(MEMBERS.lexicon.names[it])
+                .join(" "),
+            "\"if\"",
+        )
+    }
+}
+
+syntax Mangled {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token name {
+        pattern: chain(
+            [
+                run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"),
+                optional(
+                    chain(
+                        [
+                            exact("\$"),
+                            run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"),
+                        ],
+                    ),
+                ),
+            ],
+        )
+    }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { "if" name "{" "}" | name "." (name | name.keywords) } }
+}
+
+/// A language whose names may carry one `\$` tail, made at compile time.
+const MANGLED: SyntaxParser = Mangled.compiled()
+
+spec "syntax — the keywords of a run with an optional tail" {
+    then "a chain whose parts after its run may read nothing claims the literals its run reads" {
+        same(
+            (Mangled.keyword_groups().get("name_keywords") ?? [])
+                .map(MANGLED.lexicon.names[it])
+                .join(" "),
+            "\"if\"",
+        )
+    }
+    then "and its tail reads on past the run: `a\$b` is one name" {
+        same(MANGLED.shown(MANGLED.parsed("a\$b.if")), "(items (item a\$b . if))")
+    }
+}
+
+syntax Heads {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { "if" (e - trail) block | e } }
+    rule e { shape: shape { word trail? } }
+    rule trail { shape: shape { "{" word "}" } }
+    rule block { shape: shape { "{" item* "}" } }
+}
+
+/// A language whose condition may not take a trailing block, though an expression elsewhere may.
+const HEADS: SyntaxParser = Heads.compiled()
+
+spec "syntax — a rule without some of its parts" {
+    then "in the head, the block after the condition is the `if`'s; the copy's node reads as the rule it copies" {
+        same(
+            HEADS.shown(HEADS.parsed("if x { y }")),
+            "(items (item if (e x) (block { (item (e y)) })))",
+        )
+    }
+    then "elsewhere the same expression takes its trailing block" {
+        same(HEADS.shown(HEADS.parsed("x { y }")), "(items (item (e x (trail { y }))))")
+    }
+    then "the restriction leaves no conflict, and the grammar fuzzes clean" {
+        same(
+            "${HEADS.conflicts().length} conflicts, ${HEADS.fuzzed(100).failures.length} failed",
+            "0 conflicts, 0 failed",
+        )
+    }
+}
+
+syntax Folded {
+    start: program
+    token space { pattern: run(" \t\r", " \t\r"), trivia: true }
+    token comment { pattern: line("//"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { word } }
+}
+
+/// A language whose breaks and comments are trivia to the structure, not to the parse.
+const FOLDED: SyntaxParser = Folded.compiled()
+
+spec "syntax — the structure a parse leaves out trivia, breaks and places" {
+    then "a comment, a blank line and a reindent leave the structure as it was" {
+        all_of(
+            [
+                same(FOLDED.structural(FOLDED.parsed("a\nb\nc")), "(program (stmt a) (stmt b) (stmt c))"),
+                same(FOLDED.structural(FOLDED.parsed("// note\n\na\nb\n  c")), "(program (stmt a) (stmt b) (stmt c))"),
+            ],
+        )
+    }
+    then "a token's text is still the structure, and shown keeps the break the structure folds" {
+        facts(
+            {
+                "another word is another structure": FOLDED.structural(FOLDED.parsed("a\nd\nc")) != FOLDED.structural(FOLDED.parsed("a\nb\nc")),
+                "shown keeps the break": FOLDED.shown(FOLDED.parsed("a\nb")) != FOLDED.structural(FOLDED.parsed("a\nb")),
+                "the structure folds it": FOLDED.structural(FOLDED.parsed("a\nb")) == "(program (stmt a) (stmt b))",
+            },
+        )
+    }
+}

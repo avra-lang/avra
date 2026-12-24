@@ -1,0 +1,75 @@
+// `@parted_by_key`: a record of maps and lists by one key is read apart by it, and a field that cannot be is refused.
+use @std.derive.{parted_by_key}
+use @std.meta.{Field, Kind, Type}
+use @std.test.{same}
+
+@parted_by_key
+type Shelf = { prices: Map<string, int> = {}, notes: Map<string, List<string>> = {}, sold: List<string> = [] }
+
+fn shown(s: Shelf) -> string {
+    let prices = s.prices.entries().map("${it.key}=${it.value}").join(",")
+    let notes = s.notes.entries().map("${it.key}=${it.value.join("+")}").join(",")
+    "[${prices}|${notes}|${s.sold.join(",")}]"
+}
+
+/// The record `T` of the fields `fields`, each with a default but those `bare` names.
+fn record(fields: Map<string, Kind>, bare: List<string>) -> Type {
+    Type {
+        name: "T",
+        fields: [Field { name: n, ty: k.spelled(), at: null, kind: k, defaulted: !bare.contains(n) } for n, k in fields],
+        variants: [],
+        at: null,
+    }
+}
+
+/// What `@parted_by_key` makes and says of that record.
+fn said(fields: Map<string, Kind>, bare: List<string> = []) -> string {
+    let d = parted_by_key(record(fields, bare))
+    "${d.made.length} made${d.problems.map((p) -> "; ${p.message} (${p.help ?? "-"})").join("")}"
+}
+
+/// The kind of a map of prices.
+fn prices() -> Kind { Kind.Map(Kind.Str, Kind.Int) }
+
+spec "a record parted by key" {
+    then "each key's part holds what every field says of it, and nothing of another" {
+        let shelf = Shelf {
+            prices: {"fig": 3, "pear": 4},
+            notes: {"fig": ["ripe", "last"], "plum": []},
+            sold: ["pear", "kiwi"],
+        }
+        same(
+            shelf.by_key().entries().map("${it.key} ${shown(it.value)}").join("; "),
+            "fig [fig=3|fig=ripe+last|]; pear [pear=4||pear]; plum [|plum=|]; kiwi [||kiwi]",
+        )
+    }
+    then "one that says nothing has no parts" { same("${Shelf {}.by_key().length}", "0") }
+}
+
+spec "a field that cannot be parted" {
+    then "maps and lists by one key are all it takes" { same(said({"prices": prices(), "sold": Kind.List(Kind.Str)}), "1 made") }
+    then "a field of another shape is refused, so none is added and lost from the parts" {
+        same(
+            said({"prices": prices(), "count": Kind.Int}),
+            "0 made; `T` is read apart by `string`, and `count: int` is neither a map by it nor a list of it (keep `count` as a map by `string`, or outside `T`)",
+        )
+    }
+    then "so is a map by another key" {
+        same(
+            said({"prices": prices(), "rows": Kind.Map(Kind.Int, Kind.Str)}),
+            "0 made; `T` is read apart by `string`, and `rows: Map<int, string>` is neither a map by it nor a list of it (keep `rows` as a map by `string`, or outside `T`)",
+        )
+    }
+    then "so is one with no default" {
+        same(
+            said({"prices": prices(), "sold": Kind.List(Kind.Str)}, ["sold"]),
+            "0 made; a part of `T` leaves off what it says nothing of, and `sold` has no default (give `sold` an empty default: `sold: List<string> = []`)",
+        )
+    }
+    then "and a record of no map and no list" {
+        same(
+            said({"count": Kind.Int}),
+            "0 made; `@parted_by_key` reads `T` apart by the key of its maps, and it holds no map and no list (-)",
+        )
+    }
+}

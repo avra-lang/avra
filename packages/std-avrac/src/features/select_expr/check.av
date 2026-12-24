@@ -1,0 +1,239 @@
+//! The typing rules. An arm waits on what its head's type says it can:
+//! one task, a list of tasks, a running `Source` (its `.ended` for the
+//! source's end), or a timer of `@std/time`. A task arm binds the
+//! answer; a list arm the member's answer, and its index when asked; a
+//! `Source` arm the item it takes; an `AnyOf` arm the item and its
+//! place; a timer binds nothing. A guard is a `bool` read BEFORE its
+//! head, so it reads nothing the arm binds. The arms answer one type,
+//! by `match`'s rule, and that is the `select`'s.
+use core.{
+    ExprId,
+    StmtId,
+    TypeId,
+    Type,
+    Span,
+    DeclId,
+    PlaceStep,
+    flatten,
+    joined,
+    some_list,
+    same_type,
+    same_decl,
+    Decision,
+}
+use features.{FileView, post_order, this_is}
+use diagnostics.{Diag, Voice, refusal, said_as}
+
+/// What an arm waits on, read from its head's type.
+enum Waited {
+    Task(answer: TypeId)
+    Tasks(answer: TypeId)
+    Source(answer: TypeId)
+    AnyOf(answer: TypeId)
+    Ended
+    Deadline
+    Quiet
+    Every
+    Nothing
+}
+
+impl Waited {
+    /// Whether the head is a `Quiet` — the one wait an `else` beside it
+    /// never lets begin.
+    fn quiet() -> bool {
+        match self {
+            .Quiet -> true,
+            .Task(_) or .Tasks(_) or .Source(_) or .AnyOf(_) or .Ended or .Deadline or .Every or .Nothing -> false,
+        }
+    }
+
+    /// Whether the arm can fire again after it was taken — a running
+    /// supply fires once per item, a list and a deadline once.
+    fn again() -> bool {
+        match self {
+            .Quiet or .Every or .Source(_) or .AnyOf(_) -> true,
+            .Task(_) or .Tasks(_) or .Ended or .Deadline or .Nothing -> false,
+        }
+    }
+
+    /// Whether a head of this kind MADE inside a loop is refused: a
+    /// period always, a deadline beside an arm that fires `again`.
+    fn stale_made_fresh(again: bool) -> bool {
+        match self {
+            .Every -> true,
+            .Deadline -> again,
+            .Task(_) or .Tasks(_) or .Source(_) or .AnyOf(_) or .Ended or .Quiet or .Nothing -> false,
+        }
+    }
+}
+
+/// The timers `@std/time` declares, as types.
+type Timers = { deadline: TypeId, quiet: TypeId, every: TypeId }
+
+/// One arm's written seats: the arm, its index and binder names — each
+/// empty when unwritten — and its head.
+type ArmSeats = { arm: ExprId, index: string, bind: string, head: ExprId }
+
+impl ArmSeats {
+    fn indexed() -> bool { self.index != "" }
+
+    /// Whether the binder names a value: `_` names none.
+    fn named() -> bool { self.bind != "" && self.bind != "_" }
+}
+
+/// The names an arm binds, in order: the index when written, then the
+/// binder unless it is `_`.
+fn arm_binds(index: string, bind: string) -> List<string> {
+    [n for n in [index, bind] if n != "" && n != "_"]
+}
+
+/// Whether `outer` holds `inner`; an unknown span holds nothing.
+fn spans(outer: Span?, inner: Span) -> bool {
+    let o? = outer else { return false }
+    o.lo <= inner.lo && inner.hi <= o.hi
+}
+
+// ── The voices ──
+
+/// A `select` arm waiting on a value of `found`, `help` saying what it waits on instead.
+fn arm_unwaitable(found: string, help: string) -> Voice {
+    Voice {
+        message: "a `select` arm waits on a task, a list of tasks, a source or a timer, and this is `${found}`",
+        label: "this is `${found}`",
+        help: help,
+    }
+}
+
+/// A `select` arm waiting on a value of `found`, in a program that loads `@std/time` where `timers`.
+export fn arm_unwaited(found: string, timers: bool) -> Voice { arm_unwaitable(found, if timers { waitable() } else { timers_unloaded() }) }
+
+fn waitable() -> string {
+    "wait on what `spawn` answers, on a `Source`, or on `after`, `quiet` or `every` of `@std/time` — a head ending `.await` has already waited: drop it"
+}
+
+fn timers_unloaded() -> string {
+    "wait on what `spawn` answers — a head ending `.await` has already waited: drop it — or `use @std.time` for the timers"
+}
+
+/// A timer made inside the loop it waits in, which starts over each turn.
+export fn timer_made_fresh() -> Voice {
+    Voice {
+        message: "a timer made inside a loop starts over each turn, so it never runs out across the loop",
+        label: "made anew each turn",
+        help: "for one limit over the whole loop bind it before the loop; for nothing having happened for `d` write `quiet(d)`; for each `d`, bind `every(d)` before the loop",
+    }
+}
+
+/// A supply `n` waited on, which can end, with no `.ended` arm of its own.
+export fn end_unanswered(n: string) -> Voice {
+    Voice {
+        message: "`${n}` can end and this `select` does not say what then",
+        label: "no `.ended` arm for it",
+        help: "add `${n}.ended -> …`",
+    }
+}
+
+/// A supply a call makes, which no `.ended` arm can name.
+export fn supply_unnamed() -> Voice {
+    Voice {
+        message: "a supply made by a call cannot be named, so no `.ended` arm can answer for it",
+        label: "a call here",
+        help: "bind the supply first — `let s = …` — then wait on `s` and `s.ended`",
+    }
+}
+
+/// A select arm's guard reading a name its own arm binds, which the guard is read before.
+export fn guard_reads_binder() -> Voice {
+    Voice {
+        message: "a guard is read before its arm's head, so it reads no name the arm binds",
+        label: "bound by this arm",
+        help: "test the value in the arm's body",
+    }
+}
+
+/// The arm-set law no arm waits under.
+export const NO_WAITING_ARM: string = "no waiting arm"
+
+/// The arm-set law a second `else` breaks.
+export const ELSE_TWICE: string = "else twice"
+
+/// The arm-set law an `else` with an arm waiting after it breaks.
+export const ELSE_NOT_LAST: string = "else not last"
+
+/// What a `select` the language refuses says: an arm-set law by its name, else a shape no lowering
+/// stands for, `what` naming it.
+export fn select_refused_voice(what: string) -> Voice {
+    when {
+        what == NO_WAITING_ARM -> Voice {
+            message: "a `select` needs an arm to wait on",
+            label: "every arm here is `else`",
+            help: "wait on a task, a source or a timer — `else` runs when no arm is ready",
+        }
+        what == ELSE_TWICE -> Voice {
+            message: "a `select` has ONE `else` arm",
+            label: "a second `else`",
+            help: "drop it — `else` runs when no arm is ready, so the second never runs",
+        }
+        what == ELSE_NOT_LAST -> Voice {
+            message: "the `else` arm ends a `select` — move it last",
+            label: "an arm waits after it",
+            help: "move `else` below every arm that waits",
+        }
+        _ -> select_unlowered_voice(what)
+    }
+}
+
+/// A `Quiet` waited on beside `else`, which runs before any quiet has passed.
+export fn quiet_beside_else() -> Voice {
+    Voice {
+        message: "a `Quiet` beside `else` is never taken — `else` runs before any quiet has passed",
+        label: "armed as the `select` is entered",
+        help: "drop the `else`, or wait on a `Deadline`",
+    }
+}
+
+/// A `select` arm binding what its head hands over not as it does, `how` as `Seating.ArmBinder` says,
+/// naming the index `index` and the binder `bind`.
+export fn arm_binder_said(how: string, index: string, bind: string) -> Voice {
+    match how {
+        "one" -> Voice {
+            message: "`${index}` counts a list's members, and this arm waits on one task",
+            label: "one task here",
+            help: "drop the index — `${bind} in …`",
+        },
+        "literal" -> Voice {
+            message: "`${index}` counts the members of a list written in the head — each has its place there",
+            label: "the list is written here",
+            help: "give each task its own arm, or name the list first and wait on the name",
+        },
+        "source" -> Voice {
+            message: "`${index}` counts a list's members, and a source hands one item at a time",
+            label: "one item here",
+            help: "drop the index — `${bind} in …`",
+        },
+        "ended" -> Voice {
+            message: "an `.ended` arm waits on a supply's end and binds nothing",
+            label: "waits on an end",
+            help: "drop the binder — `x.ended -> …`",
+        },
+        "nothing" -> Voice {
+            message: "`${bind}` has nothing to hold — the task this arm waits on answers nothing",
+            label: "answers nothing",
+            help: "a task answering nothing binds nothing — write the head bare, or `_ in t`",
+        },
+        _ -> Voice {
+            message: "a timer arm binds nothing — a timer fires and hands nothing over",
+            label: "a timer here",
+            help: "write the head alone",
+        },
+    }
+}
+
+/// A `select` arm waiting on a list of tasks inside a loop.
+export fn arm_spent_said() -> Voice {
+    Voice {
+        message: "a list arm is taken once, so no loop holds it",
+        label: "waits on a list, inside a loop",
+        help: "wait on the list once, outside the loop",
+    }
+}

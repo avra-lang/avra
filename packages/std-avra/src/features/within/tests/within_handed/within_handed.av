@@ -1,0 +1,83 @@
+// What a `within` over a block answers holds the block's own value, whatever it is: a `Result`, one inside another, a
+// record, a list, one of a union, or nothing; handed on as an argument, bound, answered, caught or opened by `?`, its
+// block's call through a `dyn` or not.
+use @std.time.{TimedOut, ms, secs, sleep}
+
+type Torn = { why: string }
+type Shut = { code: int }
+type Page = { name: string, sizes: List<int> }
+
+trait Source {
+    fn read(n: int) -> Result<string?, Torn>
+    fn opened(n: int) -> Result<Result<string?, Torn>, Shut>
+    fn page() -> Page
+    fn close()
+}
+
+type Disk = { name: string, left: int }
+
+impl Source for Disk {
+    fn read(n: int) -> Result<string?, Torn> {
+        if n > self.left { return .Err(Torn { why: "past ${self.left}" }) }
+        if n == 0 { null } else { "${self.name}${n}" }
+    }
+    fn opened(n: int) -> Result<Result<string?, Torn>, Shut> { if n < 0 { .Err(Shut { code: n }) } else { .Ok(self.read(n)) } }
+    fn page() -> Page { Page { name: self.name, sizes: [self.left, 2] } }
+    fn close() { println("${self.name} closed") }
+}
+
+fn timely<T>(r: Result<Result<T, Torn>, TimedOut>) -> Result<T, Torn> {
+    match r { .Ok(inner) -> inner, .Err(_) -> .Err(Torn { why: "late" }) }
+}
+
+fn told(r: Result<string?, Torn>) -> string {
+    match r { .Ok(v) -> v ?? "nothing", .Err(t) -> "torn: ${t.why}" }
+}
+
+fn told_deep(r: Result<Result<Result<string?, Torn>, Shut>, TimedOut>) -> string {
+    match r {
+        .Ok(whole) -> match whole { .Ok(inner) -> told(inner), .Err(s) -> "shut ${s.code}" }
+        .Err(_) -> "late"
+    }
+}
+
+fn answered(s: dyn Source, n: int) -> Result<Result<string?, Torn>, TimedOut> { within secs(5) { s.read(n) } }
+
+fn first_two(s: dyn Source) -> Result<string, TimedOut> {
+    let a = within secs(5) { s.page() }?
+    let b = within secs(5) { [s.page(), a] }?
+    .Ok("${a.name} ${a.sizes.length} ${b.length} ${b[1].sizes[0]}")
+}
+
+fn either(n: int) -> int or string { if n > 0 { n } else { "none" } }
+
+fn named(r: Result<int or string, TimedOut>) -> string {
+    match r {
+        .Ok(v) -> match v { .int(n) -> "int ${n}", .string(t) -> "text ${t}" }
+        .Err(_) -> "late"
+    }
+}
+
+fn closing(s: dyn Source) -> int {
+    defer { let _ = within secs(5) { s.close() } }
+    defer { let _ = within secs(5) { s.read(1) } }
+    7
+}
+
+fn slow() -> Result<string?, Torn> {
+    sleep(secs(5))
+    .Ok("slept")
+}
+
+let disk = Disk { name: "d", left: 3 }
+let source: dyn Source = disk
+for n in [1, 0, 9] {
+    let kept = within secs(5) { source.read(n) }
+    println("${told(timely(within secs(5) { disk.read(n) }))} ${told(timely(within secs(5) { source.read(n) }))} ${told(timely(kept))} ${told(timely(answered(source, n)))}")
+}
+println("${told_deep(within secs(5) { source.opened(2) })} ${told_deep(within secs(5) { source.opened(9) })} ${told_deep(within secs(5) { disk.opened(0 - 4) })}")
+println(match first_two(source) { .Ok(t) -> t, .Err(_) -> "late" })
+println("${named(within secs(5) { either(4) })}, ${named(within secs(5) { either(0) })}")
+println("${closing(source)}")
+println(told(timely(within ms(20) { slow() })))
+println(told((within ms(20) { slow() }) catch .Err(Torn { why: "caught" })))

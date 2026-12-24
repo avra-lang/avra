@@ -1,0 +1,116 @@
+//! A FIELD, AS LOWERING READS IT: found by its name alone, so what reads one field rests on where that field stands and on
+//! nothing of the fields beside it. What builds a record, or goes through all of one, asks `fields`.
+use @std.ir.{Ins, Layout, Operation, Reg}
+use @std.syntax.{SyntaxHead, SyntaxType}
+use features.components.lowers.{AvraLowering as ComponentsLowering}
+use features.components.types.{AvraLayers as ComponentLayers}
+use features.members.lowers.{AvraLowering as MembersLowering}
+use layouts.{
+    AvraFieldPlace,
+    AvraLaidField,
+    SHARED,
+    avra_field_layout,
+    avra_field_type,
+    avra_layout,
+}
+use lowers.{AvraFields, AvraLowering, slot_after, unread_member}
+
+export impl AvraLowering {
+    /// The slot a boxed record's field `i` begins at: the slots of the fields before it, however many each fills — none
+    /// where one of them is of a type no layout reads yet.
+    fn slot_of(f: AvraFields, i: int) -> int? { slot_after([avra_field_layout(t, f.owner, self.laying) for t in f.members.take(i)]) }
+
+    /// A field of a record of the type `owner` refused at `e`, its place `i` not known: the first field before it whose type
+    /// no layout reads is what is said.
+    fn unlaid_before(e: int, owner: SyntaxType, i: int) -> Reg? {
+        let members = self.fields(owner)?.members ?? []
+        let m? = members.take(i).find((f) -> avra_field_layout(f, owner, self.laying) == null) else { return self.unlaid_at(e, owner) }
+        self.unlaid_at(e, avra_field_type(m, owner) ?? m)
+    }
+
+    /// The field `i` of the boxed record `me`, read at its slots as `l`, at `e`.
+    fn slot_read(e: int, me: Reg, f: AvraFields, i: int, l: Layout) -> Reg? {
+        let at? = self.slot_of(f, i) else { return self.unlaid_before(e, f.owner, i) }
+        self.gathered(e, me, at, l)
+    }
+
+    /// Where the field `name` of a value of the record `owner` stands; none where `owner` has none.
+    fn field_at(owner: SyntaxType, name: string) -> AvraFieldPlace? { self.laying.field_at(owner.head()?, name) }
+
+    /// The part the field at `i` of a record of type `t` held in registers is: its place among the record's parts — none
+    /// where the record is laid out as its one field, which it then is.
+    fn field_part(t: SyntaxType, i: int) -> List<int> {
+        let l? = avra_layout(t, self.laying) else { return [i] }
+        match l { .Fields(_) -> [i], rest -> [] }
+    }
+
+    /// The type of the field `name` of the record `owner`; none where it has none, or `owner` fills not its parameters.
+    fn field_type(owner: SyntaxType, name: string) -> SyntaxType? { self.field_at(owner, name)?.field?.type_in(owner) }
+
+    /// The field `name` of `me`, a value of the record `owner`, read in layout `l`; refused where `owner` has none.
+    fn field_read(e: int, me: Reg, owner: SyntaxType, name: string, l: Layout) -> Reg? {
+        let head = owner.head()
+        let at? = self.field_at(owner, name) else { return if self.lacked(e, owner, name) { null } else { self.refuse(e, unread_member(head, name)) } }
+        match self.held_layout(me) {
+            .Fields(_) -> self.part(me, at.index),
+            .Boxed(_) -> {
+                let from? = self.laying.cells_before(at, owner) else { return self.unlaid_before(e, owner, at.index) }
+                if !at.field.stated() { return self.gathered(e, me, from, l) }
+                let box? = self.gathered(e, me, from, SHARED) else { return null }
+                if self.seeded_field(owner, at.field) {
+                    let zero = self.zero(SHARED)
+                    let has = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, box, zero))
+                    return self
+                        .chosen(
+                            l,
+                            has,
+                            (cx) -> cx.gathered(e, box, 0, l),
+                            (cx) -> cx.seed_default(e, owner, at.field, me, l),
+                        )
+                }
+                self.gathered(e, box, 0, l)
+            },
+            .Word or .Truth or .Real or .Bare or .Tagged(_) or .Maybe(_) -> me,
+            .Void -> self.refuse(e, unread_member(head, name)),
+        }
+    }
+
+    /// Whether `f`, a field of the record `owner`, is the record's own `state` field seeded at need.
+    fn seeded_field(owner: SyntaxType, f: AvraLaidField) -> bool {
+        let head? = owner.head() else { return false }
+        f.stated() && f.defaulted && f.home == head && self.seeds_field(head, f.name)
+    }
+
+    /// Whether the type `t` seeds its own `state` fields at need.
+    fn type_seeded(t: SyntaxType) -> bool {
+        let head? = t.head() else { return false }
+        self.declared.seeds_at_need(head)
+    }
+
+    /// Whether the type `head` seeds its own `state` field `name` at need.
+    fn seeds_field(head: SyntaxHead, name: string) -> bool {
+        self.declared.seeds_at_need(head) &&
+            self.declared.members_of(head, name).any((m) -> m.stated && !m.seated && !m.prop)
+    }
+
+    /// The seed the default of the field `f` of `owner` answers over the record `record`, in layout `l`.
+    fn seed_default(e: int, owner: SyntaxType, f: AvraLaidField, record: Reg, l: Layout) -> Reg? {
+        let unit? = self.default_unit(e, owner, f) else { return null }
+        let t? = f.type_in(owner) else { return self.unlaid_at(e, f.member) }
+        let lf? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        let xs = if self.reads_instance(unit) { [record] } else { [] }
+        let v? = self.called(e, unit, xs, lf) else { return null }
+        self.laid_as(e, v, l)
+    }
+
+    /// The cell holding the seed of the field `f` of `owner` over `record`, stored into the record's slot at `offset` and
+    /// answered.
+    fn seed_cell(e: int, owner: SyntaxType, f: AvraLaidField, record: Reg, base: Reg?, offset: int) -> Reg? {
+        let t? = f.type_in(owner) else { return self.unlaid_at(e, f.member) }
+        let lf? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        let v? = self.seed_default(e, owner, f, record, lf) else { return null }
+        let cell? = self.boxed_record(e, SHARED, [v]) else { return null }
+        self.laid_past(e, record, base, offset, cell)
+        cell
+    }
+}

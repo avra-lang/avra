@@ -1,0 +1,67 @@
+// A run over roots taken up again: what an input reads of the process stands before its frontier is taken up, so a root
+// asked again with nothing moved works nothing out, and one whose context moved works out what read it.
+use @std.engine.apart.{apart}
+use @std.engine.encoding.{Encoded}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{EngineDefinition, EngineQuestion, asked, in_force}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, EngineStore, disk_store}
+use @std.io.{removed_tree, this_process}
+use @std.test.{same}
+use @std.time.{now_ns}
+
+@Encoded
+type Word = { word: string }
+
+/// The word the input `spoken` reads: none where nothing stands.
+ctx speaking: string = "nothing"
+
+fn spoken() -> EngineAsk { EngineQuestion { query: "spoken", arguments: Word { word: "" }.saved() }.keyed() }
+
+fn shouted() -> EngineAsk { EngineQuestion { query: "shouted", arguments: Word { word: "" }.saved() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "spoken",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Word { word: ctx.speaking }.saved(),
+        },
+        EngineDefinition {
+            query: "shouted",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _a) -> Word { word: "${Word.from_saved(asked(spoken()))!.word}!" }.saved(),
+        },
+    ]
+}
+
+/// What each of two roots shouts where each is told `word`, and how many questions it worked out.
+fn heard(store: fn() -> dyn EngineStore, word: string) -> string {
+    apart(
+        store,
+        definitions(),
+        "heard",
+        ["one", "two"],
+        (_root, run) -> {
+            ctx speaking = word
+            run()
+        },
+        (root) -> {
+            let said = Word.from_saved(asked(shouted()))!.word
+            "${root} ${said} ${in_force().worked().length}"
+        },
+    )
+        .join(", ")
+}
+
+spec "a run over roots" {
+    then "taken up again under the context its inputs read, works nothing; under another, what read it" {
+        let at = "/tmp/avra-apart-${this_process()}-${now_ns()}"
+        let store = () -> disk_store(EnginePath(at))
+        let said = [heard(store, w) for w in ["bee", "bee", "cow"]].join(" / ")
+        let _ = removed_tree(at)
+        same(said, "one bee! 2, two bee! 1 / one bee! 0, two bee! 0 / one cow! 2, two cow! 1")
+    }
+}

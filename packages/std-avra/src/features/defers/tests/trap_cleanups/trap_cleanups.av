@@ -1,0 +1,61 @@
+// proves: a trap caught by `contained` runs, in every frame it unwinds through, what that frame ends — newest first, a
+// `defer` and an `errdefer` alike, each over the values that stood at it, however many — and a task the frame holds is
+// cancelled and joined there, so nothing waits on it
+use @std.meta.{contained}
+use @std.time.{secs, sleep}
+
+state log: List<string> = []
+
+fn note(s: string) { log = log.concat([s]) }
+
+fn boom() -> int {
+    let xs = [1]
+    let i = 4
+    xs[i]
+}
+
+/// Traps itself, in the frame that defers.
+fn own() -> Result<int, string> {
+    errdefer note("own errdefer")
+    defer note("own defer")
+    let xs = [1]
+    let i = 4
+    .Ok(xs[i])
+}
+
+fn four(a: int, b: int, c: int, d: int) { note("${a} ${b} ${c} ${d}") }
+
+fn made(n: int) -> int { [n, n + 1, n + 2][n] }
+
+/// Defers a call of values its frame worked out, then traps below.
+fn several(n: int) -> Result<int, string> {
+    let a = made(n - 7)
+    let b = made(n - 6)
+    let c = made(n - 5)
+    defer four(a, b, c, n)
+    .Ok(made(n))
+}
+
+fn idle() -> int {
+    sleep(secs(600))
+    0
+}
+
+fn inner() -> Result<int, string> {
+    errdefer note("inner errdefer")
+    defer note("inner defer")
+    .Ok(boom())
+}
+
+fn outer() -> Result<int, string> {
+    defer note("outer defer")
+    let t = spawn idle()
+    let n = inner()?
+    t.cancel()
+    .Ok(n)
+}
+
+let worded = match contained(outer) { .Ok(_) -> "ok", .Err(w) -> "err ${w}" }
+let _ = contained(own)
+let _ = contained(() -> several(7))
+"${worded} | ${log.join(",")}"

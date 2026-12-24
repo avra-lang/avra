@@ -1,0 +1,98 @@
+// Several packages run as one: each in a process of its own, what each says said in order, and one total.
+use @std.avrac.compiler.place.{Place}
+use @std.io.{make_dirs, removed_tree, write_text}
+use @std.test.{Child, Plain, facts, same}
+use commands.{programs_tested}
+use packages_run.{packages_run}
+use targets.{Target}
+
+/// What a run from `dir` prints, and the status it leaves with.
+fn ran_from(dir: string, word: string) -> Said {
+    let here = Place { dir: dir }
+    let run = () -> Child
+        .tell("${packages_run(Target.of(here, word), word, false, here, Plain {}, programs_tested)}")
+    let ended = Child.forked(run).ended()
+    Said { text: untimed(ended.said), end: ended.told }
+}
+
+/// A package in `dir` whose one file of specs says `text`.
+fn package_at(dir: string, name: string, text: string) {
+    let _ = make_dirs("${dir}/${name}/src")
+    let _ = write_text(
+        "${dir}/${name}/avra.toml",
+        "[package]\nname = \"@it/${name}\"\nversion = \"0.0.1\"\n",
+    )
+    let _ = write_text("${dir}/${name}/src/a_spec.av", text)
+}
+
+spec "avra2 test — several packages" {
+    let dir = "${run_base()}-several"
+    let _ = setenv("AVRA_CACHE_DIR", "${run_base()}-cache", 1)
+    package_at(dir, "holds", case("1 + 1 == 2"))
+    package_at(dir, "fails", case("1 + 1 == 3"))
+    let two = ran_from(dir, "")
+    let file = ran_from(dir, "holds/src/a_spec.av")
+    let under = ran_from(dir, "fails/src")
+    let named = ran_from(dir, "c")
+    let nothing = ran_from(dir, "nope")
+    package_at(dir, "breaks", case("shp == 1"))
+    let three = ran_from(dir, "")
+    let _ = removed_tree(dir)
+    tidied()
+
+    given "one that holds and one that fails" {
+        then "each is named, in order, and all of it is one total" {
+            same(
+                two.text,
+                "FAIL fails/src/a_spec.av:2 s > c in @it/fails\n  2 | then \"c\" { 1 + 1 == 3 }\n  1 + 1 = 2\n  rerun: avra2 test fails/src/a_spec.av:2\n\n1 failed, 0 passed in @it/fails\n0 failed, 1 passed in @it/holds\n1 failed, 1 passed",
+            )
+        }
+        then "is no pass" { same(two.end, "1") }
+    }
+    given "a path" {
+        then "that is a file runs its package alone" { same("${file.text} ${file.end}", "0 failed, 1 passed in @it/holds 0") }
+        then "that is a directory runs what is under it" {
+            facts(
+                {
+                    "that": under.text.contains("in @it/fails"),
+                    "alone": !under.text.contains("@it/holds"),
+                    "no pass": under.end == "1",
+                },
+            )
+        }
+    }
+    given "a name" {
+        then "that each has runs in each" {
+            facts(
+                {
+                    "one": named.text.contains("@it/fails"),
+                    "the other": named.text.contains("@it/holds"),
+                },
+            )
+        }
+        then "that none has is no pass, and says so once" {
+            facts(
+                {
+                    "said": nothing.text.contains("nothing here goes by `nope`"),
+                    "once": nothing.text.split("goes by").length == 2,
+                    "no pass": nothing.end == "1",
+                },
+            )
+        }
+    }
+    given "one that doesn't compile beside them" {
+        then "says its error, the others run, and it is no pass" {
+            facts(
+                {
+                    "it is named": three.text.contains("@it/breaks didn't build"),
+                    "and counted": three.text.contains("1 failed, 1 passed, 1 package didn't build"),
+                    "its error": three.text.contains("`shp` is not defined"),
+                    "once": three.text.split("error[").length == 2,
+                    "the one that holds": three.text.contains("0 failed, 1 passed in @it/holds"),
+                    "the one that fails": three.text.contains("1 failed, 0 passed in @it/fails"),
+                    "no pass": three.end == "1",
+                },
+            )
+        }
+    }
+}

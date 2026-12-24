@@ -1,0 +1,106 @@
+//! `avra3 check [dir | file] [--counts] [--time] [--deal listed|reversed]` — every package at or below a directory, or the
+//! package a file lies in, or a lone file as a package of its own, judged over the machine's store. A package's check says
+//! that package's mistakes: a library's are said by the check of the library, and by no other. `--baseline` is refused by
+//! name until avra-9nv2.6 carries rule findings: a refusal is never accepted debt.
+use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.engine.deal.{EngineDeal}
+use @std.engine.leaving.{EngineEnd}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{disk_store, machine_store}
+use @std.io.{env}
+use @std.path.{joined_path}
+use check.{checked_target, target_root}
+use generators.{STD_ROOT}
+use paths.{CliPath}
+use work.{STORE, absolute, kept_wrong}
+
+/// How a baseline option is refused until rule findings exist.
+const BASELINE_YET: string = "is not carried yet: avra3 has no rule findings to ratchet; avra-9nv2.6 carries it (baseline form avra-35ol.86)"
+
+/// What a check line asks: the typed target where one is named, whether to print exact counts, the deal order, and whether
+/// to tell what each part took.
+export type CheckAsk = { target: CliPath?, counts: bool, deal: EngineDeal, timed: bool = false }
+
+type CheckCmd = {}
+
+impl Runnable for CheckCmd {
+    fn run(args: CliResult) -> int {
+        match check_asked_of(args) {
+            .Ok(ask) -> judging(ask),
+            .Err(why) -> {
+                eprintln("avra3: ${why}")
+                2
+            },
+        }
+    }
+}
+
+/// What the parsed check line `args` asks, or the named voice refusing it: a baseline, or a deal order not
+/// `listed`/`reversed`.
+export fn check_asked_of(args: CliResult) -> Result<CheckAsk, string> {
+    if args.has_option("baseline") { fail baseline_refused() }
+    if args.has_flag("baseline_accept") { fail baseline_accept_refused() }
+    let deal_word = args.option("deal")
+    if deal_word != "listed" && deal_word != "reversed" { fail deal_refused(deal_word) }
+    let deal = if deal_word == "reversed" { EngineDeal.Reversed } else { EngineDeal.Listed }
+    let raw = args.arg("dir")
+    let target = if raw.is_empty() { null } else { CliPath.read(raw) }
+    .Ok(CheckAsk { target: target, counts: args.has_flag("counts"), deal: deal, timed: args.has_flag("time") })
+}
+
+/// The target `ask` names judged, its refusals on stdout and counts on stderr: status 2 where a kept answer sampled
+/// again is not what it was kept as, 1 where anything is refused, else 0: a warning is said, and changes no status.
+fn judging(ask: CheckAsk) -> int {
+    let target = ask.target?.of() ?? CliPath.cwd().of()
+    let root = target_root(target) ?? absolute(target)
+    let std = env(STD_ROOT) ?? joined_path(root, "..")
+    let r = match checked_target(
+        target,
+        std,
+        () -> disk_store(machine_store(STORE)),
+        definitions(),
+        ask.deal,
+        ask.timed,
+        EngineEnd.WithProcess,
+    ) {
+        .Ok(r) -> r,
+        .Err(why) -> {
+            eprintln("avra3: ${why}")
+            return 1
+        },
+    }
+    for s in r.said.concat(r.warned) { println(s) }
+    for q in r.wrong { eprintln(kept_wrong(q)) }
+    for t in r.times { eprintln(t) }
+    if ask.counts { eprintln(r.counts_line()) }
+    eprintln(r.summary())
+    when {
+        !r.wrong.is_empty() -> 2
+        !r.said.is_empty() -> 1
+        _ -> 0
+    }
+}
+
+export command check {
+    name: "check"
+    description: "Judge every package at or below a directory, or the package a file lies in, over the machine's store"
+    flag counts { description: "also print the exact packages/files/unbroken/refused/worked counts line" }
+    flag time { description: "also tell what each part of each package's check took" }
+    option deal {
+        description: "the order packages are dealt to engines: `listed` or `reversed`"
+        default: "listed"
+    }
+    option baseline { description: "refused: rule findings are avra-9nv2.6 (baseline form avra-35ol.86)" }
+    flag baseline_accept {
+        description: "refused: rule findings are avra-9nv2.6 (baseline form avra-35ol.86)"
+        aliases: ["--baseline_accept"]
+    }
+    arg dir { description: "a file or directory to judge; here when none is named" }
+    run: CheckCmd {}
+}
+
+fn deal_refused(word: string) -> string { "`--deal` is `listed` or `reversed`, not `${word}`" }
+
+fn baseline_refused() -> string { "`--baseline` ${BASELINE_YET}" }
+
+fn baseline_accept_refused() -> string { "`--baseline_accept` ${BASELINE_YET}" }

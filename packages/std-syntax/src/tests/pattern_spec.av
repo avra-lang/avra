@@ -1,0 +1,66 @@
+// Patterns made of patterns, attacked: a fraction is one token where a digit follows its point and two where none
+// does, a range stays a range, and a pattern that could match nothing never makes an empty token.
+use @std.test.{same}
+use lexicon.{SyntaxLexicon, lexicon}
+use pattern.{chain, exact, optional, quoted, run, whitespace}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+
+syntax Nums {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token number {
+        pattern: chain(
+            [
+                run("0123456789", "0123456789"),
+                optional(chain([exact("."), run("0123456789", "0123456789")])),
+            ],
+        )
+    }
+    token maybe_x { pattern: optional(exact("x")) }
+    rule items { shape: shape { (number | maybe_x | "." | "..")* } }
+}
+
+syntax Octs {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token name { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token text { pattern: quoted("\"") }
+    token octets { pattern: chain([exact("b"), quoted("\"")]) }
+    rule items { shape: shape { (name | text | octets)* } }
+}
+
+/// `text` cut by `lx`, each token as its kind's name and its text.
+fn cut(lx: SyntaxLexicon, text: string) -> string {
+    let l = lx.lexed(text)
+    ["${lx.names[l.kinds[i]]}:${text.substring(if i == 0 { 0 } else { l.ends[i - 1] }, l.ends[i])}" for i in 0..l.kinds.length if lx.names[l.kinds[i]] != "space"]
+        .join(" ")
+}
+
+spec "patterns made of patterns" {
+    then "a fraction is one token" { same(cut(lexicon(Nums), "2.5"), "number:2.5") }
+    then "a range stays a range: no digit follows the first point" {
+        same(cut(lexicon(Nums), "1..3"), "number:1 \"..\":.. number:3")
+    }
+    then "a point with no digit after it, or none before it, is its own token" {
+        same(cut(lexicon(Nums), "1. .5"), "number:1 \".\":. \".\":. number:5")
+    }
+    then "a pattern that could match nothing makes no empty token: one where it matches, an unknown byte where not" {
+        same(cut(lexicon(Nums), "x y"), "maybe_x:x unknown:y")
+    }
+}
+
+spec "a quoted text inside a chain" {
+    then "an empty one is one token" { same(cut(lexicon(Octs), "b\"\""), "octets:b\"\"") }
+    then "a lead touching its quote is one token with it" { same(cut(lexicon(Octs), "b\"ab\""), "octets:b\"ab\"") }
+    then "an escaped mark is stepped over, never the end" {
+        same(cut(lexicon(Octs), "b\"a\\\"b\""), "octets:b\"a\\\"b\"")
+    }
+    then "it ends at the first mark nothing escapes" {
+        same(cut(lexicon(Octs), "b\"a\"\"c\""), "octets:b\"a\" text:\"c\"")
+    }
+    then "a lead apart from its quote is a name and a text" {
+        same(cut(lexicon(Octs), "b \"a\""), "name:b text:\"a\"")
+    }
+    then "a longer name before a quote stays a name" { same(cut(lexicon(Octs), "ab\"c\""), "name:ab text:\"c\"") }
+}

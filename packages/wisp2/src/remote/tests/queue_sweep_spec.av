@@ -1,0 +1,246 @@
+// Stale warmq/warmc refs left on origin are swept by a lane with git's own protocol, while fresh refs and everything
+// outside the queue stay untouched.
+use @std.io.{env, exists, make_dirs, removed_tree}
+use @std.process.{inherited}
+use @std.test.{awaited}
+use @std.time.{now_ns}
+use commands.steps.{run_of}
+use remote.pull.{queue_at}
+use remote.asked.{cancel_told}
+use remote.net.{ClientsEnded}
+use remote.queue_sweep.{
+    SWEEP_EVERY,
+    asks_let_go,
+    asks_of,
+    stale_refs,
+    sweep_at,
+    sweep_pushes,
+    sweep_taken,
+    sweeping,
+}
+use remote.wire.{RemoteLaneId}
+
+/// `script` run in `at`, its trimmed output or the error it refused with.
+fn sh_at(at: string, script: string) -> Result<string, string> {
+    let c = run_of("sh", ["-c", script])? with { cwd: at, env: inherited() }
+    let o = match c.outcome() { .Ok(o) -> o, .Err(e) -> { fail e.describe().message } }
+    if o.exit is .Clean { .Ok(o.out.stdout.trim()) } else { .Err(o.out.stderr.trim()) }
+}
+
+/// What `script` printed in `at`, or empty where it refused.
+fn said_at(at: string, script: string) -> string {
+    match sh_at(at, script) { .Ok(s) -> s, .Err(_) -> "" }
+}
+
+/// A tree with a bare origin holding old and fresh warmq/warmc refs and a warm ref; `work` its verdict.
+fn with_queue(mark: string, work: fn(string) -> bool) -> bool {
+    let at = "${env("PWD") ?? "."}/build/queue-sweep-spec/${mark}-${now_ns()}"
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    let setup = [
+        "set -e",
+        "git init -q --bare remote.git",
+        "git init -q work",
+        "cd work",
+        "git config user.email s@example.com",
+        "git config user.name S",
+        "git remote add origin ../remote.git",
+        "t=\$(printf '' | git mktree)",
+        "old=\$(GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z git commit-tree \"\$t\" -m request)",
+        "fresh=\$(GIT_AUTHOR_DATE=2030-01-01T00:00:00Z GIT_COMMITTER_DATE=2030-01-01T00:00:00Z git commit-tree \"\$t\" -m request)",
+        "git push -q origin \"\$old:refs/heads/warmq/lane/share/1/old\"",
+        "git push -q origin \"\$old:refs/heads/warmc/lane/share/1/old\"",
+        "git push -q origin \"\$fresh:refs/heads/warmq/lane/share/1/fresh\"",
+        "git push -q origin \"\$fresh:refs/heads/warmc/lane/share/1/fresh\"",
+        "git push -q origin \"\$fresh:refs/heads/warm/untouched\"",
+    ]
+        .join("\n")
+    let ok = match sh_at(at, setup) { .Ok(_) -> work(at), .Err(_) -> false }
+    let _ = removed_tree(at)
+    ok
+}
+
+spec "the queue's own repository" {
+    then "has the tree's origin and none of its refs, and is made once" {
+        with_queue(
+            "own",
+            (at) -> {
+                let queue = "${at}/warm/queue.git"
+                let _ = said_at(at, "git -C work remote set-url origin '${at}/remote.git'")
+                let first = queue_at(queue, "${at}/work") catch why -> why
+                let made = said_at(
+                    at,
+                    "ls warm; git -C warm/queue.git ls-remote --heads origin 'refs/heads/warm/*' | wc -l | tr -d ' '; git -C warm/queue.git config --get-all remote.origin.fetch | wc -l | tr -d ' '",
+                )
+                let again = queue_at(queue, "${at}/work") catch why -> why
+                first == queue && again == queue && made == "queue.git\n1\n0"
+            },
+        )
+    }
+}
+
+/// Each push from the tree `at` told from here on, whatever it names.
+fn pushes_counted(at: string) -> string {
+    said_at(
+        at,
+        ": > pushes && git -C work config remote.origin.receivepack \"echo push >> '${at}/pushes'; git-receive-pack\"",
+    )
+}
+
+/// How many were.
+fn pushes(at: string) -> int { said_at(at, "cat pushes").split("\n").filter(it == "push").length }
+
+/// The queue refs left on the origin of the tree `at`, by name.
+fn queue_left(at: string) -> string {
+    said_at(
+        at,
+        "cd work && git ls-remote --heads origin 'refs/heads/warmq/*' 'refs/heads/warmc/*' | awk '{print \$2}' | sort | tr '\\n' ' '",
+    )
+}
+
+spec "a client that ends" {
+    then "takes back every ask of its lane, claimed or not, and no other lane's" {
+        with_queue(
+            "ended",
+            (at) -> {
+                let _ = said_at(
+                    at,
+                    "cd work && c=\$(git ls-remote origin refs/heads/warm/untouched | cut -f1) && git fetch -q origin refs/heads/warm/untouched && for r in lane-2/share/1/a lane2/share/1/a; do git push -q origin \$c:refs/heads/warmq/\$r; done",
+                )
+                let took = asks_let_go("${at}/work", asks_of(RemoteLaneId("lane")))
+                took == 2 &&
+                    queue_left(at) == "refs/heads/warmq/lane-2/share/1/a refs/heads/warmq/lane2/share/1/a"
+            },
+        )
+    }
+    then "takes back the asks it names though one is gone already" {
+        with_queue(
+            "own-asks",
+            (at) -> {
+                let took = asks_let_go(
+                    "${at}/work",
+                    [
+                        "refs/heads/warmq/lane/share/1/gone",
+                        "refs/heads/warmq/lane/share/1/fresh",
+                        "refs/heads/warmc/lane/share/1/fresh",
+                    ],
+                )
+                took == 1 &&
+                    queue_left(at) == "refs/heads/warmc/lane/share/1/old refs/heads/warmq/lane/share/1/old"
+            },
+        )
+    }
+    then "that asked for nothing takes nothing back" { asks_let_go("nowhere", []) == 0 }
+    then "says how many it took back, beside the clients and the runs" {
+        cancel_told(ClientsEnded { count: 1, names: ["71", "a-1"] }, 2, ["a-1 on p1"]) == "ended 1 client(s) here (71, a-1); took back 2 ask(s) for a place; stopped a-1 on p1" &&
+            cancel_told(ClientsEnded {}, 0, []) == "nothing of this lane runs"
+    }
+}
+
+spec "the one sweep of a machine" {
+    then "is the first that asks, and no other's till it is due again" {
+        let at = "${env("PWD") ?? "."}/build/queue-sweep-spec/taken-${now_ns()}/swept"
+        [
+            sweep_taken(at, 1000000),
+            sweep_taken(at, 1000000),
+            sweep_taken(at, 1000000 + SWEEP_EVERY - 1),
+            sweep_taken(at, 1000000 + SWEEP_EVERY),
+        ] == [true, false, false, true]
+    }
+}
+
+spec "stale queue refs" {
+    given "lines from for-each-ref over the sweep namespace" {
+        then "old warmq and warmc refs are swept, fresh ones and every other ref are kept" {
+            let said = "999996399\trefs/warm/sweep/warmq/lane/share/1/old\n999996399\trefs/warm/sweep/warmc/lane/share/1/old\n999996400\trefs/warm/sweep/warmq/a/b/c/exact\n999999999\trefs/warm/sweep/warmc/a/b/c/fresh\n1\trefs/warm/sweep/other/x\n1\trefs/heads/warmq/a/b/c/real\nbad"
+            let got = stale_refs(said, 1000000000)
+            got == ["refs/heads/warmq/lane/share/1/old", "refs/heads/warmc/lane/share/1/old"]
+        }
+    }
+    then "go by a push for each hundred, and none where there is none" {
+        let lines = sweep_pushes((0..101).map((i) -> "r${i}"))
+        lines.map(it.length) == [103, 4] &&
+            lines[0].take(4) == ["push", "-q", "origin", ":r0"] &&
+            lines[1] == ["push", "-q", "origin", ":r100"] &&
+            sweep_pushes([]).is_empty()
+    }
+    given "a bare origin with old and fresh queue refs" {
+        then "a sweep deletes the old refs and keeps the fresh ones and the warm ref" {
+            with_queue(
+                "sweep",
+                (at) -> {
+                    let root = "${at}/work"
+                    sweep_at(root, 1893456060)
+                    let left = said_at(
+                        at,
+                        "cd work && git ls-remote --heads origin 'refs/heads/warmq/*' 'refs/heads/warmc/*' 'refs/heads/warm/*' | awk '{print \$2}' | sort | tr '\\n' ' '",
+                    )
+                    left == "refs/heads/warm/untouched refs/heads/warmc/lane/share/1/fresh refs/heads/warmq/lane/share/1/fresh"
+                },
+            )
+        }
+        then "a hundred old ones cost one push" {
+            with_queue(
+                "hundred",
+                (at) -> {
+                    let _ = pushes_counted(at)
+                    let _ = said_at(
+                        at,
+                        "cd work && git fetch -q origin refs/heads/warmq/lane/share/1/old && git push -q origin \$(for i in \$(seq 98); do echo FETCH_HEAD:refs/heads/warmc/many/share/\$i/old; done) && : > ../pushes",
+                    )
+                    sweep_at("${at}/work", 1893456060)
+                    pushes(at) == 1 &&
+                        queue_left(at) == "refs/heads/warmc/lane/share/1/fresh refs/heads/warmq/lane/share/1/fresh"
+                },
+            )
+        }
+        then "a mark left here that origin holds no more costs no push" {
+            with_queue(
+                "lost",
+                (at) -> {
+                    let _ = said_at(
+                        at,
+                        "cd work && git fetch -q origin refs/heads/warmq/lane/share/1/old && git update-ref refs/warm/sweep/warmc/lost/share/1/old FETCH_HEAD && git push -q origin :refs/heads/warmq/lane/share/1/old :refs/heads/warmc/lane/share/1/old",
+                    )
+                    let _ = pushes_counted(at)
+                    sweep_at("${at}/work", 1893456060)
+                    pushes(at) == 0 &&
+                        said_at(at, "cd work && git for-each-ref refs/warm/sweep/warmc/lost") == ""
+                },
+            )
+        }
+        then "one origin refuses to let go of keeps none beside it" {
+            with_queue(
+                "refused",
+                (at) -> {
+                    let _ = said_at(at, ": > remote.git/refs/heads/warmq/lane/share/1/old.lock")
+                    sweep_at("${at}/work", 1893456060)
+                    queue_left(at) == "refs/heads/warmc/lane/share/1/fresh refs/heads/warmq/lane/share/1/fresh refs/heads/warmq/lane/share/1/old"
+                },
+            )
+        }
+    }
+}
+
+spec "a lane that seeks a place" {
+    then "waits for no sweep, though a push of one hangs beside it" {
+        with_queue(
+            "hangs",
+            (at) -> {
+                let _ = said_at(
+                    at,
+                    "git -C work config remote.origin.receivepack \"echo push >> '${at}/pushes'; until [ -f '${at}/let-go' ]; do sleep 0.05; done; : > '${at}/passed'; git-receive-pack\"",
+                )
+                let found = sweeping(
+                    () -> sweep_at("${at}/work", 1893456060),
+                    () -> {
+                        if awaited(() -> pushes(at) == 1) { "p1" } else { "no push" }
+                    },
+                )
+                let hung = !exists("${at}/passed")
+                let _ = said_at(at, ": > let-go")
+                found == "p1" && hung && pushes(at) == 1
+            },
+        )
+    }
+}

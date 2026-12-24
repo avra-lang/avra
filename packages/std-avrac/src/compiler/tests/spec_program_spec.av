@@ -1,0 +1,183 @@
+// A file of specs, judged and run: what it costs, the program a package's are, and what is said where one is wrong.
+// Its packages are put together by `spec_file_spec.av`.
+use @std.avrac.testing.{refused_n}
+use @std.avrac.testing.held.{Judged, empty_store, held_at}
+use compiler.{
+    spec_chunk,
+    specs_program,
+    generated_id,
+    is_program_file,
+    item_judged,
+    read_back,
+    spec_file_generated,
+}
+use @std.text.{from_codepoint}
+use core.{ExprId}
+use @std.program.address.{SourceFileAddress, source_file}
+use @std.program.source_facts.{PlacedTape}
+
+/// What the cases of a file say of why they don't hold.
+fn explained(text: string) -> string { lines_explaining(plain(text)) }
+
+fn lines_explaining(p: Judged) -> string {
+    let said = match p.run() { .Ok(v) -> v, .Err(why) -> why }
+    [l.substring(1, l.length) for l in said.split("\n") if l.starts_with(from_codepoint(31))]
+        .join("|")
+}
+
+/// A file of specs, the program asked for.
+fn entry(text: string) -> Judged { specs_package("cart_spec", text, "1\n").judged_at("/w/src/tests/cart_spec.av") }
+
+/// The program of the specs of a package whose `tests/` holds `files`.
+fn specs(files: Map<string, string>) -> Judged {
+    mut held = specs_package("main_test2", "fn x() -> int { 1 }\n", "1\n").files
+    for name, text in files { held.set("/w/src/tests/${name}.av", text) }
+    held_at(held, "/w").judged(specs_program("app"))
+}
+
+fn one_spec() -> Judged { plain("spec \"a\" { then \"b\" { true } }\n") }
+
+fn spec_file(p: Judged) -> SourceFileAddress { p.held.file_at("/w/src/tests/cart_spec.av") }
+
+/// The text of a file of specs each node of the instance made of it stands at.
+fn made_from(text: string) -> List<string> {
+    let judged = program("cart_spec", text)
+    let file = spec_file(judged)
+    let tape = spec_file_generated(judged.engine, file)[0].items[0].tape
+    let store = read_back("", [PlacedTape { start: 0, tape: tape }]).store
+    [text.substring(s!.lo, s!.hi) for e in 0..store.expr_count() for s in [store.expr_span(ExprId { index: e })] if s != null && s!.hi <= text.length]
+}
+
+spec "compiler/spec_file — judged and run" {
+    given "what it costs" {
+        then "its statements are judged where they are written, never again in the instance" {
+            !item_judged(one_spec().engine, spec_file(one_spec()), generated_id(0))
+        }
+        then "it is no program of its package" { !is_program_file(one_spec().engine, spec_file(one_spec())) }
+    }
+    given "run as a program" {
+        then "a file of specs reads its instance" { entry("spec \"a\" { then \"b\" { true } }\n").ran() != null }
+        then "nothing refuses it" { entry("let n = 1\nspec \"a\" { then \"b\" { n == 1 } }\n").clean() }
+        then "one that holds none runs too" { entry("fn two() -> int { 2 }\n").ran() != null }
+        then "all of a package's, its one program" {
+            specs(
+                {
+                    "a_spec": "spec \"a\" { then \"b\" { true } }\n",
+                    "b_spec": "fn b() -> int { 1 }\n",
+                    "c": "fn c() -> int { 1 }\n",
+                },
+            )
+                .ran() == "ran 2"
+        }
+        then "a package of none has one that runs nothing" { specs({"c": "fn c() -> int { 1 }\n"}).ran() == "ran 0" }
+        then "a file of it that breaks a law is refused, as any a program reads is" {
+            specs(
+                {
+                    "a_spec": "fn f(spec: string) -> string { \"z\" + spec }\nspec \"a\" { then \"b\" { f(\"x\") == \"zx\" } }\n",
+                },
+            )
+                .report()
+                .contains("resolve.block_word")
+        }
+        then "so is one beside it that it reads" {
+            specs(
+                {
+                    "a_spec": "spec \"a\" { then \"b\" { two() == 2 } }\n",
+                    "two": "fn two() -> int { 2 }\nfn broken() -> int { \"x\" }\n",
+                },
+            )
+                .report()
+                .contains("type.mismatch")
+        }
+        then "each file's code in an object of its own" {
+            let chunks = [spec_chunk(f) for f in [
+                source_file("app", "src/a_spec.av"),
+                source_file("app", "src/b_spec.av"),
+                source_file("app", "src/c.av"),
+            ]]
+            chunks[0] != null && chunks[1] != null && chunks[0] != chunks[1] && chunks[2] == null
+        }
+    }
+    given "why a case doesn't hold" {
+        then "is each comparison its answer is made of that is false, its sides in the words they are written in" {
+            explained("let n = 3\nspec \"a\" { then \"b\" { n + 1 == 4 && n * 2 == 7 } }\n") == "n * 2 = 6"
+        }
+        then "a side written as what it is says nothing" { explained("spec \"a\" { then \"b\" { 1 == 2 } }\n") == "" }
+        then "both of two that are not" { explained("let n = 3\nlet m = 4\nspec \"a\" { then \"b\" { n == m } }\n") == "n = 3|m = 4" }
+        then "nothing of a case that holds" { explained("let n = 3\nspec \"a\" { then \"b\" { n == 3 } }\n") == "" }
+        then "nothing of a comparison that is no case's answer" {
+            explained(
+                "let n = 3\nspec \"a\" { then \"b\" { let k = n == 4\n k } }\n"
+                    .replace("{ let", "{\n let"),
+            ) == ""
+        }
+        then "nothing in a file that is none" {
+            lines_explaining(
+                program("cart", "export fn f() -> bool { 1 + 1 == 3 }\n", "use tests.{f}\nf()\n"),
+            ) == ""
+        }
+    }
+    given "what is wrong in it" {
+        then "is said once, where it is written" {
+            refused_n(
+                    plain("spec \"a\" { then \"b\" { 1 == \"x\" } }\n"),
+                    "`==` compares matching types",
+                    1,
+                ) &&
+                plain("spec \"a\" { then \"b\" { 1 == \"x\" } }\n")
+                    .report()
+                    .contains("cart_spec.av:1:")
+        }
+        then "below a declaration, at its own line" {
+            plain("let n = 1\nfn two() -> int { 2 }\nspec \"a\" { then \"b\" { n == \"x\" } }\n")
+                .report()
+                .contains("cart_spec.av:3:")
+        }
+        then "what judges nothing" { refused_n(plain("spec \"a\" { then \"b\" { 5 } }\n"), "does not implement `Answer`", 1) }
+        then "a value that is no part" {
+            refused_n(
+                    plain("spec \"a\" { then \"b\" { true } }\n5\n"),
+                    "this list holds `Part`, this is `int`",
+                    1,
+                ) &&
+                plain("spec \"a\" { then \"b\" { true } }\n5\n")
+                    .report()
+                    .contains("cart_spec.av:2:")
+        }
+        then "an answer nothing takes" {
+            refused_n(
+                plain(
+                    "f()\nspec \"a\" { then \"b\" { true } }\n",
+                    "fn f() -> Result<int, string> { .Ok(1) }\n",
+                ),
+                "this list holds `Part`",
+                1,
+            )
+        }
+        then "a name declared as the file's, where it is declared" {
+            let said = specs_package(
+                "cart_spec",
+                "fn cart_spec() -> int { 1 }\nspec \"a\" { then \"b\" { true } }\n",
+                "1\n",
+            )
+                .checked_over(empty_store())
+            said.contains("`cart_spec` is what this file's specs are named by") &&
+                said.contains("cart_spec.av:1:") &&
+                said.split("error[").length == 2
+        }
+        then "each node of it stands where it is written" {
+            made_from(
+                "let n = 1\nspec \"a\" { then \"b\" { n == 77 } }\nspec \"c\" { then \"d\" { n == 88 } }\n",
+            )
+                .contains("n == 88")
+        }
+        then "a warning, once" {
+            let said = specs_package(
+                "cart_spec",
+                "let n = match 1 {\n x -> x,\n 1 -> 2,\n}\nspec \"a\" { then \"b\" { n == 1 } }\n",
+            )
+                .checked_over(empty_store())
+            said.contains("cart_spec.av:3:") && said.split("warning[").length == 2
+        }
+    }
+}

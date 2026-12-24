@@ -1,0 +1,161 @@
+// What a declaration may be named, where it stands and what an impl answers, over a file read alone: what is lawful says
+// nothing, and what breaks two laws says each once.
+use @std.test.{all_of, same}
+use items.{AvraSaid}
+use lowers.{avra_lowered}
+
+/// The kind of each law `text` breaks, in the order said.
+fn broken(text: string) -> string {
+    let l = avra_lowered(text)
+    l
+        .refused
+        .concat(l.units.flat_map(it.refused))
+        .map((s: AvraSaid) -> s.voice.kind?.word ?? s.voice.said)
+        .join(" / ")
+}
+
+spec "declarations — a name stands once in its list" {
+    then "type parameters, a lambda's seats, a loop's two names, a payload's parts" {
+        all_of(
+            [
+                same(broken("type R<T, T> = { v: T }"), "declarations.name_twice"),
+                same(broken("for i, i in [1] {\n    i\n}"), "declarations.name_twice"),
+                same(broken("let xs = [i for i, i in [1]]"), "declarations.name_twice"),
+                same(broken("enum E { a(n: int, n: int) }"), "declarations.name_twice"),
+            ],
+        )
+    }
+    then "but one name in two lists, and a loop beside another of its name, are two" {
+        all_of(
+            [
+                same(broken("fn f<T>(x: T) -> T { x }\nfn g<T>(x: T) -> T { x }"), ""),
+                same(
+                    broken("fn f() {\n    for i in [1] { let _ = i }\n    for i in [2] { let _ = i }\n}"),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "a type a program declares by such a name is its own, and so are its impl's members" {
+        same(
+            broken(
+                "type Cell = { v: int }\nimpl Cell {\n    fn get() -> int { self.v }\n}\nlet n = Cell { v: 1 }.get()",
+            ),
+            "",
+        )
+    }
+    then "a type parameter takes no name the language owns" {
+        same(broken("enum Bad<int> { a(n: int) }"), "declarations.name_owned")
+    }
+}
+
+spec "declarations — where each kind stands" {
+    then "a declaration in a fn, a loop or a lambda is refused" {
+        all_of(
+            [
+                same(broken("fn f() -> int {\n    fn g() -> int { 1 }\n    2\n}"), "declarations.nested"),
+                same(broken("for x in [1] {\n    enum E { a }\n}"), "declarations.nested"),
+                same(broken("let f = () -> {\n    type P = { n: int }\n    1\n}"), "declarations.nested"),
+            ],
+        )
+    }
+    then "a const, a binding and an expression stand in a body" {
+        same(broken("fn f() -> int {\n    const N: int = 1\n    let x = 2\n    x\n}"), "")
+    }
+    then "a method wears the marks a plain fn may not" {
+        all_of(
+            [
+                same(
+                    broken(
+                        "type P = { n: int }\nimpl P {\n    static fn one() -> P { P { n: 1 } }\n    fn get() -> int { self.n }\n}",
+                    ),
+                    "",
+                ),
+                same(broken("mut fn f() -> int { 1 }"), "declarations.receiverless"),
+            ],
+        )
+    }
+}
+
+spec "declarations — an impl answers its trait" {
+    then "a default need not be written, a parameter is read as the impl fills it, and `Self` as its type" {
+        same(
+            broken(
+                "trait T<A> {\n    fn made(a: A) -> Self\n    fn also() -> int { 1 }\n}\ntype P = { n: int }\nimpl T<int> for P {\n    fn made(a: int) -> P { P { n: a } }\n}",
+            ),
+            "",
+        )
+    }
+    then "a seat of another type, and one more seat, are each another signature" {
+        all_of(
+            [
+                same(
+                    broken(
+                        "trait T {\n    fn m(a: int) -> int\n}\ntype P = { n: int }\nimpl T for P {\n    fn m(a: bool) -> int { 1 }\n}",
+                    ),
+                    "declarations.impl_unworn",
+                ),
+                same(
+                    broken(
+                        "trait T {\n    fn m() -> int\n}\ntype P = { n: int }\nimpl T for P {\n    fn m(a: int) -> int { a }\n}",
+                    ),
+                    "declarations.impl_unworn",
+                ),
+            ],
+        )
+    }
+    then "a seat's default is its trait's, or the impl's where the trait writes none, never both" {
+        let said = (theirs: string, mine: string) -> broken(
+            "trait T {\n    fn m(a: int, by: int${theirs}) -> int\n}\ntype P = { n: int }\nimpl T for P {\n    fn m(a: int, by: int${mine}) -> int { a + by }\n}",
+        )
+        all_of(
+            [
+                same(said(" = 10", " = 3"), "declarations.impl_defaults"),
+                same(said(" = 10", ""), ""),
+                same(said("", " = 3"), ""),
+            ],
+        )
+    }
+    then "an impl fills each parameter its trait takes, and no more" {
+        let filled = (params: string, args: string) -> broken(
+            "trait T${params} {\n    fn m() -> int\n}\ntype P = { n: int }\nimpl T${args} for P {\n    fn m() -> int { 1 }\n}",
+        )
+        all_of(
+            [
+                same(filled("<A>", ""), "declarations.impl_arity"),
+                same(filled("", "<int>"), "declarations.impl_arity"),
+                same(filled("<A, B>", "<int>"), "declarations.impl_arity"),
+                same(filled("<A, B>", "<int, int>"), ""),
+                same(filled("", ""), ""),
+            ],
+        )
+    }
+    then "an impl of a type for a type names no trait" {
+        same(
+            broken("type Q = { n: int }\ntype P = { n: int }\nimpl Q for P {}"),
+            "type_expr.no_trait",
+        )
+    }
+}
+
+/// A trait whose fn takes a seat written `seat`, and an impl of it whose fn takes one written `own`.
+fn seated(seat: string, own: string) -> string {
+    broken(
+        "trait T {\n    fn m(${seat}) -> int\n}\ntype P = { n: int }\nimpl T for P {\n    fn m(${own}) -> int { a }\n}",
+    )
+}
+
+spec "a default an impl writes for a seat" {
+    then "is refused beside its trait's, whatever the impl names the seat" {
+        all_of(
+            [
+                same(seated("a: int = 1", "a: int = 2"), "declarations.impl_defaults"),
+                same(seated("b: int = 1", "a: int = 2"), "declarations.impl_defaults"),
+            ],
+        )
+    }
+    then "is none where the impl takes the trait's" { same(seated("a: int = 1", "a: int"), "") }
+    then "stands in an impl of no trait" {
+        same(broken("type P = { n: int }\nimpl P {\n    fn m(a: int = 2) -> int { a }\n}"), "")
+    }
+}

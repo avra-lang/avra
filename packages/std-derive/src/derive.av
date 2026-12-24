@@ -1,0 +1,238 @@
+//! `@std/derive` — traits that write their own `impl`.
+//!
+//!     use @std.meta.{derive}
+//!     use @std.derive.{Show, Eq}
+//!
+//!     @derive(Show)
+//!     @derive(Eq)
+//!     type Point = { x: int, y: string }
+//!
+//! Each trait carries an ASSOCIATED `derive(t: Type) -> List<Directive>`:
+//! the compiler runs it over the annotated type and admits the code it
+//! answers beside it. The templates are quotes, parsed in THIS file,
+//! so their own names resolve here and a hole's (`${t}`, `${f}`) at
+//! the type's. A trait's `derive` must stand in another file than the
+//! type — expanding needs the type's file while its names are still
+//! being made — which `@std/derive` satisfies.
+use @std.meta.{
+    Arms,
+    Code,
+    Declared,
+    Decls,
+    Diagnostic,
+    Directive,
+    Field,
+    Kind,
+    Stmts,
+    Type,
+    Variant,
+    beside,
+    literal,
+    name,
+    nothing_made,
+    refuse,
+    refuse_at,
+}
+
+/// `@derive(Show)` gives a type `fn show() -> string`: a record its name and each field, an enum its variant's name and
+/// payload — a variant of one field as its name and that field. A field shows by its type: a scalar as written, text
+/// quoted, a list, an option, a map and a result by their parts, a declared type by its own `show`.
+export trait Show {
+    fn show() -> string
+
+    static fn derive(t: Type) -> List<Directive> {
+        if !t.variants.is_empty() {
+            let arms = [variant_shown(t, v) for v in t.variants]
+            return [
+                beside(
+                    t,
+                    quote { impl Show for ${t} { fn show() -> string { match self { ${arms} } } } },
+                ),
+            ]
+        }
+        let shown = fields_shown(t.name, t.fields, (f) -> quote { self.${f} })
+        [beside(t, quote { impl Show for ${t} { fn show() -> string { ${shown} } } })]
+    }
+}
+
+/// One enum arm of `show`: the variant's name, and its payload by position; a variant of one field as its name and
+/// that field, `Written("a.av")`.
+fn variant_shown(t: Type, v: Variant) -> Arms {
+    let named = "${t.name}.${v.name}"
+    if v.fields.is_empty() { return quote { .${v} -> ${literal(named)} } }
+    if v.fields.length == 1 { return quote { .${v}(${v.fields.map(bound_name)}) -> ${literal("${v.name}(")} + ${shown_of(v.fields[0].kind, name(bound_name(v.fields[0])), 0)} + ")" } }
+    quote { .${v}(${v.fields.map(bound_name)}) -> ${fields_shown(named, v.fields, (f) -> name(bound_name(f)))} }
+}
+
+/// The name an arm binds the payload field `f` by: its own and a suffix, since a field may wear a word no pattern binds
+/// (`type`).
+fn bound_name(f: Field) -> string { "${f.name}_own" }
+
+/// Code answering `named` and each of `fields` as text, a field's value spelled by `value`.
+fn fields_shown(named: string, fields: List<Field>, value: fn(Field) -> Code) -> Code {
+    let labels = fields.map((f) -> literal(f.name))
+    let values = fields.map((f) -> shown_of(f.kind, value(f), 0))
+    quote { show_record(${literal(named)}, [..${labels}], [..${values}]) }
+}
+
+/// Code answering `value`, of the kind `kind`, as text; `depth` names a nested lambda's binder. A kind with no text form
+/// shows its spelling.
+export fn shown_of(kind: Kind, value: Code, depth: int) -> Code {
+    let item = "item${depth}"
+    let each = (of: Kind) -> quote { (${item}) -> ${shown_of(of, name(item), depth + 1)} }
+    match kind {
+        .Int -> quote { show_int(${value}) },
+        .Float -> quote { show_float(${value}) },
+        .Bool -> quote { show_bool(${value}) },
+        .Str -> quote { show_text(${value}) },
+        .Bytes -> quote { show_bytes(${value}) },
+        .List(of) -> quote { show_list(${value}, ${each(of)}) },
+        .Opt(of) -> quote { show_option(${value}, ${each(of)}) },
+        .Map(key, of) -> quote { show_map(${value}, ${each(key)}, ${each(of)}) },
+        .Result(ok, err) -> quote { show_result(${value}, ${each(ok)}, ${each(err)}) },
+        .Named(_n, _args) -> quote { ${value}.show() },
+        .Ptr or .Void or .Cell(_) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> literal(kind.spelled()),
+    }
+}
+
+/// A record or a variant: its name, then each field by its label.
+export fn show_record(named: string, labels: List<string>, values: List<string>) -> string {
+    if labels.is_empty() { return named }
+    "${named} { ${["${l}: ${values[i]}" for i, l in labels].join(", ")} }"
+}
+
+export fn show_int(v: int) -> string { "${v}" }
+
+export fn show_float(v: float) -> string { "${v}" }
+
+export fn show_bool(v: bool) -> string { if v { "true" } else { "false" } }
+
+export fn show_text(v: string) -> string { "\"${v}\"" }
+
+export fn show_bytes(v: Bytes) -> string { "${v.length} octets" }
+
+export fn show_list<T>(xs: List<T>, each: fn(T) -> string) -> string { "[${xs.map(each).join(", ")}]" }
+
+export fn show_option<T>(x: T?, each: fn(T) -> string) -> string {
+    let v? = x else { return "null" }
+    each(v)
+}
+
+export fn show_map<K, V>(m: Map<K, V>, key: fn(K) -> string, value: fn(V) -> string) -> string {
+    "{${["${key(k)}: ${value(v)}" for k, v in m].join(", ")}}"
+}
+
+export fn show_result<T, E>(r: Result<T, E>, ok: fn(T) -> string, err: fn(E) -> string) -> string {
+    match r { .Ok(v) -> "Ok(${ok(v)})", .Err(e) -> "Err(${err(e)})" }
+}
+
+/// `@derive(Eq)` gives a type `fn eq(other: T) -> bool` — every field
+/// equal, or the same variant with equal payloads.
+export trait Eq {
+    static fn derive(t: Type) -> List<Directive> {
+        if !t.variants.is_empty() {
+            let arms = [eq_arm(v) for v in t.variants]
+            return [
+                beside(
+                    t,
+                    quote { impl ${t} { fn eq(other: ${t}) -> bool { match self { ${arms} } } } },
+                ),
+            ]
+        }
+        let checks = [quote { self.${f} == other.${f} } for f in t.fields]
+        let all = conj(checks)
+        [beside(t, quote { impl ${t} { fn eq(other: ${t}) -> bool { ${all} } } })]
+    }
+}
+
+/// The checks joined by `&&`, left to right — `true` when there are
+/// none.
+fn conj(checks: List<Code>) -> Code {
+    if checks.is_empty() { return quote { true } }
+    mut all = checks[0]
+    for c in checks.slice(1, checks.length) {
+        let sofar = all
+        all = quote { ${sofar} && ${c} }
+    }
+    all
+}
+
+/// One enum arm of `eq`: the same variant, its payloads compared
+/// position by position. The binders and their reads are both the
+/// derive's own names, so they wear one origin.
+fn eq_arm(v: Variant) -> Arms {
+    if v.payload.is_empty() { return quote { .${v} -> match other { .${v} -> true, _ -> false } } }
+    let ls = ["l${i}" for i in 0..v.payload.length]
+    let rs = ["r${i}" for i in 0..v.payload.length]
+    let same = conj([quote { ${name(ls[i])} == ${name(rs[i])} } for i in 0..v.payload.length])
+    quote { .${v}(${ls}) -> match other { .${v}(${rs}) -> ${same}, _ -> false } }
+}
+
+/// A struct literal of `t`, each field given the code at its position in
+/// `vs` (as long as `t.fields`): one entry template per field, run into the
+/// literal at any width.
+export fn record_of(t: Type, vs: List<Code>) -> Code {
+    let inits = [quote { W { ${t.fields[j].name}: ${v} } } for j, v in vs]
+    quote { ${t} { ..${inits} } }
+}
+
+/// `@parted_by_key`: a record whose every field is a map by one type of key, or a list of that key, read apart by it:
+/// `by_key()` maps each key to the record of what it says of that key alone, every other entry left off. A FIELD OF ANOTHER
+/// SHAPE IS REFUSED, so none is added to the record and lost from its parts unsaid; and so is one with no default, which a part
+/// that says nothing of it leaves off.
+export fn parted_by_key(t: Type) -> Declared {
+    let key? = t.fields.find_map((f) -> key_of(f.kind)) else { return nothing_made([refuse(keyless(t))]) }
+    let problems = [unparted(t, f, key) for f in t.fields if key_of(f.kind)?.spelled() != key.spelled() || !f.defaulted]
+    if !problems.is_empty() { return nothing_made(problems) }
+    Declared { made: [beside(t, parted(t, key.spelled()))] }
+}
+
+/// The type of key a field of the kind `kind` is read apart by; none where it is neither a map nor a list.
+fn key_of(kind: Kind) -> Kind? {
+    match kind {
+        .Map(key, _) -> key,
+        .List(key) -> key,
+        .Int or .Float or .Bool or .Str or .Bytes or .Ptr or .Void or .Cell(_) or .Opt(_) or .Result(_, _) or .Named(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> null,
+    }
+}
+
+/// `by_key` of the record `t`, its keys spelled `key`.
+fn parted(t: Type, key: string) -> Decls {
+    let parts = t.fields.map(field_parted)
+    quote {
+        impl ${t} {
+            /// What it says of each key it says anything of, apart.
+            fn by_key() -> Map<${key}, ${t}> {
+                let parts: Cell<Map<${key}, ${t}>> = Cell.new({})
+                let said = (k: ${key}, more: fn(${t}) -> ${t}) -> parts.put(k, more(parts.get().get(k) ?? ${t} {}))
+                ${parts}
+                parts.get()
+            }
+        }
+    }
+}
+
+/// The statement that says each entry of the field `f` in its key's part.
+fn field_parted(f: Field) -> Stmts {
+    match f.kind {
+        .Map(_, _) -> quote { for k, v in self.${f} { said(k, (p) -> p with { ${f.name}: {k: v} }) } },
+        rest -> quote { for k in self.${f} { said(k, (p) -> p with { ${f.name}: [k] }) } },
+    }
+}
+
+fn keyless(t: Type) -> string { "`@parted_by_key` reads `${t.name}` apart by the key of its maps, and it holds no map and no list" }
+
+fn unparted(t: Type, f: Field, key: Kind) -> Diagnostic {
+    if key_of(f.kind)?.spelled() == key.spelled() {
+        return refuse_at(
+            f.at,
+            "a part of `${t.name}` leaves off what it says nothing of, and `${f.name}` has no default",
+            "give `${f.name}` an empty default: `${f.name}: ${f.ty} = ${if f.kind is .Map(_, _) { "{}" } else { "[]" }}`",
+        )
+    }
+    refuse_at(
+        f.at,
+        "`${t.name}` is read apart by `${key.spelled()}`, and `${f.name}: ${f.ty}` is neither a map by it nor a list of it",
+        "keep `${f.name}` as a map by `${key.spelled()}`, or outside `${t.name}`",
+    )
+}

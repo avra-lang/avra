@@ -1,0 +1,84 @@
+//! TASKS' TYPING LAWS: a `yield` stands in a producer, its value that producer's element, said under its own kind; and a task stays in the block
+//! that spawned it — no declaration answers, holds or carries one, and no binding holds one in a value nothing joins.
+use avra.{
+    AvraEnum_,
+    AvraFn_,
+    AvraLet_,
+    AvraTy,
+    AvraType_,
+    parse_avra_rule_id_enum_,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_let_,
+    parse_avra_rule_id_produce_,
+    parse_avra_rule_id_type_,
+    parse_avra_rule_id_yield_,
+}
+use laws.{AvraFault, law}
+use lowers.{enclosing}
+use tasks_held.{AvraLaying as TasksLaying, task_unheld}
+use types.{AvraTypedFile, OWNS}
+use features.tasks.voices.{TASKS_YIELD_MISMATCH, TASKS_YIELD_UNENCLOSED, task_outlives}
+
+/// The fn at `e` of `t`, whose answer carries a task past the block that would join it.
+@law(parse_avra_rule_id_fn_)
+fn answers_task(t: AvraTypedFile, e: int) -> List<AvraFault> { tasks_out(t, [AvraFn_ { tree: t.meant.tree, at: e }.ty()]) }
+
+/// The type at `e` of `t`, a field of which carries a task out — none of one marked `@owns`, which the block binding it
+/// joins.
+@law(parse_avra_rule_id_type_)
+fn field_holds_task(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let d = AvraType_ { tree: t.meant.tree, at: e }
+    let found = tasks_out(t, (d.record_type()?.field() ?? []).map(it.ty()))
+    let name? = d.ident()?.written() else { return found }
+    if !found.is_empty() && t.own.any(t.head(name), it.type_marks.has(OWNS)) { [] } else { found }
+}
+
+/// The enum at `e` of `t`, a payload of which carries a task out.
+@law(parse_avra_rule_id_enum_)
+fn payload_holds_task(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    tasks_out(
+        t,
+        AvraEnum_ { tree: t.meant.tree, at: e }.variant().flat_map(it.payload()).map(it.ty()),
+    )
+}
+
+/// The binding at `e` of `t`, whose value holds a task no block joins, said at its name.
+@law(parse_avra_rule_id_let_)
+fn binds_unheld(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let name? = AvraLet_ { tree: t.meant.tree, at: e }.bound() else { return [] }
+    let held = t.typed.type_at(name.at)
+    if t.seen.laying().unowned(held) { [AvraFault { at: name.at, voice: task_unheld(held) }] } else { [] }
+}
+
+/// Each of the types `written` in a declaration of `t` that carries a task past the block that spawned it.
+fn tasks_out(t: AvraTypedFile, written: List<AvraTy?>) -> List<AvraFault> {
+    let laying = t.seen.laying()
+    [AvraFault { at: w!.at, voice: task_outlives() } for w in written if w != null && laying.escapes(t.typed.type_at(w!.at))]
+}
+
+/// The `yield` at `e` of `t`, whose value is not the element its nearest producer hands over.
+@law(parse_avra_rule_id_yield_)
+fn yielded_apart(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let terms = t.typed.terms
+    let producer? = enclosing(tree, e).find((n) -> tree.rule_of(n) == parse_avra_rule_id_produce_) else { return [] }
+    let value? = tree.nodes_in(e).first() else { return [] }
+    let given = t.typed.slots[value]
+    let made = t.typed.slots[producer]
+    if given < 0 || made < 0 { return [] }
+    let element? = terms.arguments(made).first() else { return [] }
+    if !terms.settled(given) || !terms.settled(element) || terms.agrees(given, element) { return [] }
+    [
+        AvraFault {
+            at: value,
+            voice: TASKS_YIELD_MISMATCH.said({"left": terms.spoken(given), "right": terms.spoken(element)}),
+        },
+    ]
+}
+
+/// The `yield` at `e` of `t`, which no producer encloses.
+@law(parse_avra_rule_id_yield_)
+fn yields_nowhere(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    if enclosing(tree, e).any((n) -> tree.rule_of(n) == parse_avra_rule_id_produce_) { [] } else { [AvraFault { at: e, voice: TASKS_YIELD_UNENCLOSED.said({}) }] }
+}

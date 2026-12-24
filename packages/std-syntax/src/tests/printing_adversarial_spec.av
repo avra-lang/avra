@@ -1,0 +1,66 @@
+// The printer against sources meant to break it: the empty ones, the deep ones, notes in every place, widths counted in
+// characters, and text that is no source at all.
+use @std.test.{facts, same}
+use @std.text.{repeat}
+use tests.printing_fixtures.{NOTES, long, printed, printer}
+
+/// What the printer makes of `source`, said beside `source` alone where it is unmoved.
+fn unmoved(source: string) -> bool { printed(source) == source }
+
+spec "syntax — printing sources that say nothing" {
+    then "an empty one is empty, and one of spaces or lines alone too" {
+        facts(
+            {
+                "empty": printed("") == "",
+                "spaces": printed("   ") == "",
+                "lines": printed("\n\n\n") == "",
+            },
+        )
+    }
+    then "a note alone is kept" { facts({"alone": unmoved("# n"), "two, apart": unmoved("# n\n\n# m")}) }
+}
+
+spec "syntax — printing what does not parse" {
+    then "no hole is printed, wherever the source stops" {
+        let source = "a = [b, {c: (d + e).f(g)}]"
+        let cut = (1..source.length).filter((n) -> !NOTES.parsed(source.substring(0, n)).broken())
+        same(cut.map("${it}").join(" "), "")
+    }
+    then "a closer too many is broken" { same(printed("a = (b))"), "broken") }
+}
+
+spec "syntax — a note in every place" {
+    then "none is lost or moved past a word, whichever space of the source it stands in" {
+        let words = "a = [ b , { c : ( d + e ) . f ( g ) } ]".split(" ")
+        let wrong = (1..words.length)
+            .map((n) -> printed("${words.take(n).join(" ")} # n\n${words.drop(n).join(" ")}"))
+            .filter((t) -> t.starts_with("lost") || t.starts_with("moves"))
+        same(wrong.join(" | "), "")
+    }
+}
+
+spec "syntax — printing at the edge" {
+    then "a width is its characters, never its bytes" {
+        let source = "a = [${long(40)}, ${long(52)}] # nn"
+        let wide = "a = [${long(40)}, ${long(52)}] # é"
+        facts(
+            {
+                "a letter": unmoved(source),
+                "an accent": printed(wide) == wide || printed(wide) == "broken",
+            },
+        )
+    }
+    then "a word longer than the line stands alone on its own" {
+        same(printed("a = [${long(130)}]"), "a = [\n    ${long(130)},\n]")
+    }
+    then "a list deep in lists breaks from the outside in, and reads back" {
+        let deep = "a = ${repeat("[", 40)}${long(60)}${repeat("]", 40)}"
+        facts(
+            {"read back": !printed(deep).starts_with("lost") && !printed(deep).starts_with("moves")},
+        )
+    }
+    then "a list of ten thousand items is printed, one a line" {
+        let many = "a = [${(0..10000).map((_i) -> "b").join(", ")}]"
+        same("${printed(many).split("\n").length}", "10002")
+    }
+}

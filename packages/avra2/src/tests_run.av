@@ -1,0 +1,170 @@
+//! A package's specs, run and told.
+use @avra.cli.commands.{Runner, SpecProgram, Specs, SpecsRan}
+use @std.avrac.compiler.{SpecPlace}
+use @std.test.{Outcome, Place, Total, View}
+use chosen.{Chosen}
+use linked.{Linker}
+
+extern fn avra_now_ns() -> int
+
+/// How a run ended: every case held, one didn't, or the run itself broke.
+export enum Ran { Well, Badly, Broken }
+
+/// The runner of files of specs that links them in memory, and how long it has run them.
+export type InMemory = { linker: Linker, micros: Cell<int> }
+
+impl InMemory {
+    /// A runner whose process waits, to run the specs of the package at `root` standing there; absent where none can be
+    /// made.
+    static fn waiting(root: string) -> InMemory? {
+        let linker? = Linker.waiting(root) else { return null }
+        InMemory { linker: linker, micros: Cell.new(0) }
+    }
+
+    /// Lets its process go, where nothing was run.
+    fn over() { self.linker.over() }
+}
+
+impl Runner for InMemory {
+    fn run(program: SpecProgram, paths: List<List<string>>) -> Map<string, string>? {
+        match self.linker.told(program, paths) {
+            .Outcomes(all, micros) -> {
+                self.micros.set(micros)
+                by_file(all)
+            },
+            .Nothing(why) -> {
+                eprintln(why)
+                null
+            },
+        }
+    }
+
+    fn same(a: string, b: string) -> bool { untimed(a) == untimed(b) }
+}
+
+/// What each file's outcomes tell, by its path.
+fn by_file(all: List<Outcome>) -> Map<string, string> {
+    mut told: Map<string, string> = {}
+    for o in all { told.set(o.path[0], (told.get(o.path[0]) ?? "") + o.told()) }
+    told
+}
+
+/// What a run told, how long each case took aside.
+fn untimed(told: string) -> string { Outcome.read(told).map((it with { micros: 0 }).told()).join("") }
+
+/// Runs what `word` names of the specs of `specs`, told to `view` beside `programs`, the package's program tests that
+/// ran; proved where `prove`.
+export fn tested(
+    specs: Specs,
+    word: string,
+    prove: bool,
+    how: InMemory,
+    view: dyn View,
+    programs: List<Outcome>,
+) -> Ran {
+    let chosen? = Chosen.of(specs, word) else {
+        if !programs.is_empty() {
+            specs.closed()
+            return programs_alone(programs, specs.package.name.of, word, view)
+        }
+        view
+            .refused(
+                "nothing in ${specs.package.name.of} goes by `${word}`",
+                ["ask for a file, `file:line`, or a name"],
+            )
+        specs.closed()
+        return Ran.Badly
+    }
+    let began = avra_now_ns()
+    let ran = match specs.run(chosen.files, chosen.paths, prove, how) {
+        .Ok(r) -> r,
+        .Err(status) -> { return if status == 1 { Ran.Badly } else { Ran.Broken } },
+    }
+    let end = said(
+        specs,
+        ran,
+        programs,
+        word,
+        view,
+        (avra_now_ns() - began) / 1000 - how.micros.get(),
+        how.micros.get(),
+    )
+    specs.closed()
+    end
+}
+
+/// Says what `ran` and `programs` came to.
+fn said(
+    specs: Specs,
+    ran: SpecsRan,
+    programs: List<Outcome>,
+    word: string,
+    view: dyn View,
+    built: int,
+    tested: int,
+) -> Ran {
+    mut total = programs_told(programs, specs.package.name.of, view) with { built: built, tested: tested, again: word, package: specs.package.name.of }
+    for r in ran.runs {
+        let outcomes = Outcome.read(r.told)
+        let places = if outcomes.all(it.held()) && !r.ran { [] } else { specs.places(r.file) }
+        for o in outcomes {
+            view
+                .saw(
+                    o with { path: o.path.drop(1) },
+                    place_of(r.file, places, o.path.drop(1), specs.package.name.of),
+                )
+        }
+        let failed = outcomes.filter(!it.held()).length
+        total = total with { ran: total.ran + if r.ran { outcomes.length } else { 0 }, stood: total.stood + if r.ran { 0 } else { outcomes.length }, failed: total.failed + failed }
+    }
+    for u in ran.unproved {
+        eprintln(
+            "avra2: ${u.file} was kept as one thing and comes to another — run it twice, then say so",
+        )
+    }
+    let unread = [r.file for r in ran.runs if Outcome.read(r.told).is_empty()]
+    for f in unread {
+        view
+            .refused(
+                "${f}: no test in what was read",
+                [
+                    "`then \"…\" { … }` is one; a file of specs whose cases cannot be read fails the run",
+                ],
+            )
+    }
+    total = total with { failed: total.failed + unread.length }
+    view.ended(total)
+    when {
+        !ran.unproved.is_empty() -> Ran.Broken
+        total.held() -> Ran.Well
+        _ -> Ran.Badly
+    }
+}
+
+/// Says what a package's program tests came to, where it runs no specs.
+export fn programs_alone(programs: List<Outcome>, package: string, word: string, view: dyn View) -> Ran {
+    let total = programs_told(programs, package, view) with { again: word, package: package }
+    view.ended(total)
+    if total.held() { Ran.Well } else { Ran.Badly }
+}
+
+/// Each leg of a program test seen, and what they came to.
+fn programs_told(programs: List<Outcome>, package: string, view: dyn View) -> Total {
+    for o in programs {
+        view
+            .saw(
+                o with { path: o.path.drop(1) },
+                Place { file: o.path[0], line: 1, source: "", package: package },
+            )
+    }
+    let elsewhere = programs.filter(it.verdict is .Elsewhere)
+    let run = programs.filter(!(it.verdict is .Elsewhere))
+    Total { ran: run.length, failed: run.filter(!it.held()).length, elsewhere: elsewhere.length }
+}
+
+/// Where the case at `path` of `file` is written, or what holds it, where it isn't.
+fn place_of(file: string, places: List<SpecPlace>, path: List<string>, package: string) -> Place? {
+    if path.is_empty() { return Place { file: file, line: 1, source: "", package: package } }
+    let here? = places.find(it.is_at(path)) else { return place_of(file, places, path.take(path.length - 1), package) }
+    Place { file: file, line: here.line, source: here.source, package: package }
+}

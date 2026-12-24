@@ -1,0 +1,82 @@
+// A language's rules compiled to code of their own parse exactly as the interpreted rules do: the same tree, entry for
+// entry, on every source the language makes and every broken twin of one.
+use @std.test.{facts, same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{quoted, run, whitespace}
+use shape.{fold, left, ref, right, shape}
+use syntax.{rule, syntax, token}
+
+syntax Cj {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token string { pattern: quoted("\"") }
+    token number { pattern: run("-0123456789", "0123456789.eE+-") }
+    rule value { shape: shape { object | array | string | number | "true" | "false" | "null" } }
+    rule object { shape: shape { "{" field % "," "}" } }
+    rule field { shape: shape { string ":" value } }
+    rule array { shape: shape { "[" value % "," "]" } }
+}
+
+syntax Cc {
+    start: sum
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule sum { shape: fold(ref(atom), [left(["+", "-"]), left(["*"]), right(["^"])]) }
+    rule atom { shape: shape { number | "(" sum ")" | "-" atom } }
+}
+
+syntax Ck {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { (map | block | test)* } }
+    rule map { shape: shape { "{" entry % ","? "}" } }
+    rule entry { shape: shape { word ":" word } }
+    rule block { shape: shape { "{" word* ";" "}" } }
+    rule test { shape: shape { ("if" word) / ("if" "!") / word } }
+}
+
+const CJ: SyntaxParser = Cj.compiled()
+const CK: SyntaxParser = Ck.compiled()
+const CC: SyntaxParser = Cc.compiled()
+
+spec "syntax — rules compiled to code" {
+    then "every source JSON makes, and every broken twin, parses to the interpreted tree" {
+        let sources = CJ.sources(150)
+        same(
+            "${sources.filter((s) -> !alike(parse_cj(s), CJ.parsed(s))).length} of ${sources.length} differ",
+            "0 of 600 differ",
+        )
+    }
+    then "an operator fold, its groups and its recoveries, parse to the interpreted tree" {
+        let sources = CC.sources(150)
+        same(
+            "${sources.filter((s) -> !alike(parse_cc(s), CC.parsed(s))).length} of ${sources.length} differ",
+            "0 of 600 differ",
+        )
+    }
+    then "a choice looked at, an ordered choice and an ended list parse to the interpreted tree" {
+        let sources = CK.sources(300)
+        same(
+            "${CK.conflicts().length} conflicts, ${sources.filter((s) -> !alike(parse_ck(s), CK.parsed(s))).length} of ${sources.length} differ",
+            "0 conflicts, 0 of 1200 differ",
+        )
+    }
+    then "a brace is a map or a block by its third token, read alike compiled" {
+        same(
+            CK.shown(parse_ck("{ a : b, } { a b ; } if x if ! y")),
+            "(items (map { (entry a : b) , }) (block { a b ; }) (test if x) (test if !) (test y))",
+        )
+    }
+    then "hand-picked breakage recovers alike" {
+        facts(
+            {
+                "unclosed": alike(parse_cj("{\"a\": [1, 2"), CJ.parsed("{\"a\": [1, 2")),
+                "stray": alike(parse_cj("] 1 }"), CJ.parsed("] 1 }")),
+                "empty": alike(parse_cj(""), CJ.parsed("")),
+                "dangling operator": alike(parse_cc("1 + * 2 ^"), CC.parsed("1 + * 2 ^")),
+            },
+        )
+    }
+}

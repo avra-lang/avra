@@ -1,0 +1,325 @@
+// A collect: the members a mark names in its package, gathered into one list — each made as the collect's settings
+// project it, in the order of its keys' words — read by its name as a const is.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineLocation, EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.ir.{Ins}
+use @std.test.{same}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{prelude_built}
+
+/// `@std.meta` as a collect reads it: a mark, its name and its words.
+fn meta_beside() -> Map<string, string> {
+    {
+        "@std.meta": "export type Annotation = { name: string, args: List<string>, at: int?, key: string = \"\" }\n\nexport type Named = { name: string }\n",
+    }
+}
+
+/// A package marking two fns `@step`, each step carrying a word, and gathering them by name.
+const STEPS: string = "use @std.meta.{Annotation}\n\nuse @std.meta.{Named}\n\nfn step(_f: Named, _word: string) {}\n\n@step(\"twice\")\nfn two(n: int) -> int { n * 2 }\n\n@step(\"once\")\nfn one(n: int) -> int { n + 1 }\n\ntype Stepping = { name: string, word: string, mark: Annotation, run: fn(int) -> int }\n\ncollect steps: List<Stepping> = @step in self as Stepping { name: it.name, word: it.mark.args[0], mark: it.mark, run: it } by it.name\n"
+
+/// What the program `entry`, beside `@std.meta`, refuses: each voice, `/` between.
+fn collect_refused(entry: string) -> string { prelude_built(entry, meta_beside()).refused.map(it.voice.said).join(" / ") }
+
+/// What `check` says of the package whose one file is `text`, beside `@std.meta`: each voice, `/` between.
+fn checked_said(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    for name, lib in meta_beside() {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), lib)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), text)
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    p.checked().map(it.voice.said).join(" / ")
+}
+
+/// Each text constant the unit `symbol` of the program `entry`, beside the packages `beside` names — each holding too
+/// the files `more` gives it — makes, in order, among `wanted`: of the program `at` starts, where it names one.
+fn texts_of(
+    entry: string,
+    symbol: string,
+    wanted: List<string>,
+    beside: Map<string, string> = meta_beside(),
+    more: Map<string, Map<string, string>> = {},
+    at: EngineLocation? = null,
+) -> string {
+    let u? = prelude_built(entry, beside, more: more, at: at)
+        .units
+        .find(it.symbol.spelled() == symbol) else { return "no unit" }
+    [s for i in u.ins for s in [text_made(i)] if wanted.contains(s)].join(" ")
+}
+
+/// The text a constant instruction makes; empty for any other.
+fn text_made(i: Ins) -> string {
+    match i { .ConstStr(_, s) -> s, rest -> "" }
+}
+
+spec "collects — `in self`" {
+    then "gathers each fn its mark names, made as its settings project it, and lowers clean" {
+        same(
+            collect_refused(
+                "${STEPS}\nfn f() -> int { steps[0].run(3) + steps.length + steps[1].word.length }\n\nlet v = f()\n",
+            ),
+            "",
+        )
+    }
+    then "is a body of its own, each member read as a value" {
+        same(
+            prelude_built("${STEPS}\nlet v = steps.length\n", meta_beside())
+                .units
+                .map(it.symbol.spelled())
+                .filter((s) -> s.starts_with("steps") || s.starts_with("one") || s.starts_with("two"))
+                .join(" "),
+            "steps@p/ one@p/~value two@p/~value one@p/ two@p/",
+        )
+    }
+    then "makes its members in the order of their names, each mark with its words" {
+        same(
+            texts_of(
+                "${STEPS}\nlet v = steps.length\n",
+                "steps@p/",
+                ["one", "two", "once", "twice"],
+            ),
+            "one once once two twice twice",
+        )
+    }
+    then "reads `in package by it.name` after a mark, with no projection between, as the collect's order" {
+        same(
+            "${collect_refused("use @std.meta.{Annotation}\n\nuse @std.meta.{Named}\n\nfn step(_f: Named) {}\n\n@step\nfn two(n: int) -> int { n * 2 }\n\nexport collect steps: List<fn(int) -> int> = @step in package by it.name\n\nlet v = steps.length\n").contains("never settles")}",
+            "false",
+        )
+    }
+    then "orders by an argument of its members' marks" {
+        same(
+            texts_of(
+                STEPS.replace("\"once\"", "\"z\"").replace("by it.name", "by it.mark.args[0]") +
+                    "\nlet v = steps.length\n",
+                "steps@p/",
+                ["one", "two"],
+            ),
+            "two one",
+        )
+    }
+    then "a `dense` order numbers its members from 0, each once" {
+        same(
+            collect_refused(
+                STEPS
+                    .replace("_word: string", "_word: int")
+                    .replace("\"twice\"", "0")
+                    .replace("\"once\"", "2")
+                    .replace("by it.name", "by it.mark.args[0] dense"),
+            ),
+            "`one` numbers itself 2, and `dense` numbers these 2 members 0 to 1",
+        )
+    }
+    then "a key that reads nothing a member holds is refused" {
+        same(
+            collect_refused(STEPS.replace("by it.name", "by it.mark")),
+            "a collect orders by `it.name`, `it.module`, `it.mark.name` or `it.mark.args[i]` — `it.mark` reads none of these",
+        )
+    }
+    then "each field its settings leave, name twice or make up is refused, though nothing reads the collect" {
+        same(
+            collect_refused(
+                STEPS.replace("name: it.name, word:", "word: it.name, wrd: it.name, word:"),
+            ),
+            "a collect's settings fill each field of `Stepping` once — `wrd` is none of them / a collect's settings fill each field of `Stepping` once — `word` is given twice / a collect's settings fill each field of `Stepping` once — `name` is given no value, and it has no default",
+        )
+    }
+    then "a record named by an alias is the record it names" {
+        same(
+            collect_refused(
+                STEPS.replace("as Stepping", "as Step") +
+                    "\nalias Step = Stepping\n\nlet v = steps.length\n",
+            ),
+            "",
+        )
+    }
+    then "a collect nothing reads is judged by `check` as by a build" {
+        same(
+            checked_said(STEPS.replace("in self", "in nowhere").replace(" by it.name\n", "\n")),
+            "a collect gathers in its own module — `in self` — in its package — `in package` — or in every package the program links — `in closure` — and `nowhere` is none of these / a collect says the order its members stand in, and `steps` says none",
+        )
+    }
+    then "orders by `it.module` then `it.name`, a tie inside a module by name" {
+        same(
+            texts_of(
+                "use @q.lib.{steps}\n\nlet v = steps.length\n",
+                "steps@@q.lib/",
+                ["beta", "zeta", "alpha"],
+                {
+                    "@std.meta": meta_beside().get("@std.meta")!,
+                    "@q.lib": "use @std.meta.{Named}\n\nexport fn step(_f: Named) {}\n\nexport type Stepping = { name: string, run: fn(int) -> int }\n\nexport collect steps: List<Stepping> = @step in package as Stepping { name: it.name, run: it } by it.module, it.name\n",
+                },
+                {
+                    "@q.lib": {
+                        "src/m1/one.av": "use lib.{step}\n\n@step\nfn beta(n: int) -> int { n * 2 }\n\n@step\nfn zeta(n: int) -> int { n * 3 }\n",
+                        "src/m2/two.av": "use lib.{step}\n\n@step\nfn alpha(n: int) -> int { n * 4 }\n",
+                    },
+                },
+            ),
+            "beta zeta alpha",
+        )
+    }
+    then "orders by the full module path, so aa/shared comes first though listed second" {
+        same(
+            texts_of(
+                "use @q.lib.{steps}\n\nlet v = steps.length\n",
+                "steps@@q.lib/",
+                ["aa", "bb"],
+                {
+                    "@std.meta": "export type Annotation = { name: string, args: List<string>, at: int?, key: string = \"\" }\n\nexport type Named = { name: string }\n",
+                    "@q.lib": "use @std.meta.{Named}\n\nexport fn step(_f: Named, _word: string) {}\n\nexport type Stepping = { name: string, run: fn(int) -> int }\n\nexport collect steps: List<Stepping> = @step in package as Stepping { name: it.mark.args[0], run: it } by it.module\n",
+                },
+                {
+                    "@q.lib": {
+                        "src/bb/shared/two.av": "use lib.{step}\n\n@step(\"bb\")\nfn same(n: int) -> int { n * 2 }\n",
+                        "src/aa/shared/one.av": "use lib.{step}\n\n@step(\"aa\")\nfn same(n: int) -> int { n * 3 }\n",
+                    },
+                },
+            ),
+            "aa bb",
+        )
+    }
+    then "a member whose fn is not the one its seat takes is refused, by name" {
+        same(
+            collect_refused(
+                STEPS
+                        .replace("fn one(n: int) -> int { n + 1 }", "fn one(n: string) -> int { 1 }") +
+                    "\nlet v = steps.length\n",
+            ),
+            "`one` is marked `@step` and gathered as a `fn(int) -> int`, but it is a `fn(string) -> int`",
+        )
+    }
+    then "a member's fn is the one its seat takes however either is spelled: through an alias, on either side" {
+        same(
+            collect_refused(
+                STEPS
+                        .replace("run: fn(int) -> int", "run: Step")
+                        .replace("fn one(n: int) -> int { n + 1 }", "fn one(n: Count) -> Count { n + 1 }") +
+                    "\nalias Step = fn(int) -> int\n\nalias Count = int\n\nlet v = steps.length\n",
+            ),
+            "",
+        )
+    }
+}
+
+/// `@q.lib`: a mark, one fn it marks, and a collect of every fn it marks in the program's closure.
+fn lib_beside() -> Map<string, string> {
+    {
+        "@std.meta": meta_beside().get("@std.meta")!,
+        "@q.lib": "use @std.meta.{Named}\n\nexport fn step(_f: Named) {}\n\nexport type Stepping = { name: string, run: fn(int) -> int }\n\n@step\nfn two(n: int) -> int { n * 2 }\n\nexport collect steps: List<Stepping> = @step in closure as Stepping { name: it.name, run: it } by it.name\n",
+    }
+}
+
+/// `@q.lib`'s own program, which its manifest names, and a test of it: each marking a fn with its mark — and the files
+/// `extra` gives.
+fn lib_more(extra: Map<string, string> = {}) -> Map<string, Map<string, string>> {
+    {
+        "@q.lib": {
+            "avra.toml": "[package]\nname = \"@q/lib\"\nversion = \"0.0.1\"\n\n[bin]\npath = \"src/main.av\"\n",
+            "src/main.av": "@step\nfn eight(n: int) -> int { n * 8 }\n",
+            "src/tests/t.av": "use lib.{step}\n\n@step\nfn nine(n: int) -> int { n * 9 }\n",
+            ..extra,
+        },
+    }
+}
+
+/// A program marking one more fn with `@q.lib`'s mark, and reading the collect.
+const LINKING: string = "use @q.lib.{step, steps}\n\n@step\nfn one(n: int) -> int { n + 1 }\n\n@step\nfn three(n: int) -> int { n + 3 }\n\nlet v = steps[0].run(1) + steps.length\n"
+
+/// `@q.lib` gathering its mark in `scope`, from its own file and a sibling module.
+fn scoped_beside(scope: string) -> Map<string, string> {
+    {
+        "@std.meta": meta_beside().get("@std.meta")!,
+        "@q.lib": "use @std.meta.{Named}\n\nexport fn step(_f: Named) {}\n\nexport type Stepping = { name: string, run: fn(int) -> int }\n\n@step\nfn two(n: int) -> int { n * 2 }\n\nexport collect steps: List<Stepping> = @step in ${scope} as Stepping { name: it.name, run: it } by it.name\n",
+    }
+}
+
+/// `@q.lib`'s sibling module, marking one more fn with its mark.
+fn scoped_other() -> Map<string, string> {
+    {"src/other.av": "use lib.{step}\n\n@step\nfn three(n: int) -> int { n * 3 }\n"}
+}
+
+/// A program reading `@q.lib`'s scoped collect.
+const SCOPED: string = "use @q.lib.{steps}\n\nlet v = steps.length\n"
+
+spec "collects — `in self` and `in package`" {
+    then "`in self` gathers its own module's mark alone" {
+        same(
+            texts_of(
+                SCOPED,
+                "steps@@q.lib/",
+                ["two", "three"],
+                scoped_beside("self"),
+                more: {"@q.lib": scoped_other()},
+            ),
+            "two",
+        )
+    }
+    then "`in package` gathers a sibling module's mark too" {
+        same(
+            texts_of(
+                SCOPED,
+                "steps@@q.lib/",
+                ["two", "three"],
+                scoped_beside("package"),
+                more: {"@q.lib": scoped_other()},
+            ),
+            "three two",
+        )
+    }
+}
+
+spec "collects — `in closure`" {
+    then "gathers what the program and every package it links mark, and lowers clean" { same(collect_beside(LINKING), "") }
+    then "orders them by name, wherever each is declared" {
+        same(
+            texts_of(LINKING, "steps@@q.lib/", ["one", "two", "three"], lib_beside()),
+            "one three two",
+        )
+    }
+    then "gathers what a package it links marks in its library alone — never in its tests, nor in its program" {
+        same(
+            texts_of(
+                LINKING,
+                "steps@@q.lib/",
+                ["one", "two", "three", "eight", "nine"],
+                lib_beside(),
+                more: lib_more(),
+            ),
+            "one three two",
+        )
+    }
+    then "a program of the package's own gathers its library and its own module — never another of its tests" {
+        same(
+            texts_of(
+                "",
+                "steps@@q.lib/",
+                ["two", "eight", "nine", "ten"],
+                lib_beside(),
+                more: lib_more(
+                    {
+                        "src/tests/run/run.av": "use lib.{step, steps}\n\n@step\nfn ten(n: int) -> int { n * 10 }\n\nlet v = steps[0].run(1) + steps.length\n",
+                    },
+                ),
+                at: EnginePlace.Package("@q.lib").at("src/tests/run/run.av"),
+            ),
+            "ten two",
+        )
+    }
+    then "a scope other than `self`, `package` or `closure` is refused" {
+        same(
+            collect_beside(
+                LINKING.replace("{step, steps}", "{Stepping, step, steps}") +
+                    "\ncollect mine: List<Stepping> = @step in nowhere as Stepping { name: it.name, run: it } by it.name\n\nlet w = mine.length\n",
+            ),
+            "a collect gathers in its own module — `in self` — in its package — `in package` — or in every package the program links — `in closure` — and `nowhere` is none of these",
+        )
+    }
+}
+
+/// What the program `entry`, beside `@q.lib`, refuses: each voice, `/` between.
+fn collect_beside(entry: string) -> string { prelude_built(entry, lib_beside()).refused.map(it.voice.said).join(" / ") }

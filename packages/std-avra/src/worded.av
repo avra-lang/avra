@@ -1,0 +1,141 @@
+//! A BLOCK WORD'S BODY, READ AS WHAT IT MEANS: its grammar run over the body, and the actions it names — fns of the
+//! module declaring the grammar — called over what it captured. The expansion stands in the block's place as the call
+//! a writer would write, each action named by its key (`expansion_key`), the name the block word's file takes it by
+//! through an import of its own: a name a seat takes as a declaration (`Ref<…>`) is that name, read where the
+//! block stands; any other name or word the body captured is a string, a quoted text is as written, a list is
+//! bracketed, and an absent part is `null`.
+use @std.meta.{code_hash, quoted}
+use @std.syntax.{
+    SyntaxClass,
+    SyntaxExpansion,
+    SyntaxHead,
+    SyntaxNotated,
+    SyntaxTree,
+    head_named,
+    notated,
+}
+use avra.{AVRA, parse_avra_rule_id_primary, parse_avra_rule_id_worded, parse_avra_token_id_name}
+
+/// The type of a seat that takes a declaration by its name.
+export const REF: SyntaxHead = head_named("Ref")
+
+/// A block as written: its word and its body.
+export type AvraBlockWritten = { word: string, body: string }
+
+/// The block the node `e` of `t` is — `worded` the rule a block is, `parse_avra_rule_id_worded`; none where it is no block.
+export fn worded_at(t: SyntaxTree, e: int, worded: int) -> AvraBlockWritten? {
+    if t.rule_of(e) != worded { return null }
+    let texts = [t.token_text(t.place(c)) for c in t.children(e) if t.significant_at(c)]
+    AvraBlockWritten { word: texts[0], body: texts.get(2) ?? "" }
+}
+
+/// Every block `t` holds, in order.
+export fn worded_in(t: SyntaxTree) -> List<AvraBlockWritten> {
+    [w! for e in 0..t.count() for w in [worded_at(t, e, parse_avra_rule_id_worded)] if w != null]
+}
+
+/// A grammar as written: its block word and its notation.
+type AvraGrammarText = { word: string, notation: string }
+
+/// Each grammar this process has read, by its word and its notation.
+once fn grammars_read() -> Cell<Map<AvraGrammarText, Result<SyntaxNotated, string>>> { Cell.new({}) }
+
+/// The grammar of the block word `word` written as `notation`, read once in this process whichever file asks: the
+/// language it makes, or why it makes none. One read for another file is the same code's, which whoever asks reads.
+export fn grammar_read(word: string, notation: string) -> Result<SyntaxNotated, string> {
+    let _ = code_hash(notated)
+    let key = AvraGrammarText { word: word, notation: notation }
+    let known = grammars_read().get().get(key)
+    if known != null { return known! }
+    let read = notated(word, notation)
+    grammars_read().put(key, read)
+    read
+}
+
+/// The name `name`, as written in the module `home`, is read by where a word declared there expands: a block word's
+/// action, a template's name — its module's path and its name, the way a writer reads it from afar, as one name token,
+/// which no writer spells.
+export fn expansion_key(home: string, name: string) -> string { "${home}.${name}" }
+
+/// The entry `e` of `t` read again as a node of the rule `rule`, each name a copy respelled to its key still that one name.
+export fn keyed_reading(t: SyntaxTree, e: int, rule: int) -> SyntaxTree {
+    let keyed = [x for x in e - t.size(e) + 1..e + 1 if t.kind(x) == parse_avra_token_id_name && t.token_text(t.place(x)).contains(KEY_DOT)]
+    if keyed.is_empty() { return AVRA.parsed_as(t.text_of(e), rule) }
+    let keys = keyed.map((x) -> t.token_text(t.place(x))).distinct()
+    let from = t.span_of(e)!.from
+    let text = t.text_of(e)
+    mut said: List<string> = []
+    mut at = 0
+    for x in keyed {
+        let s = t.span_of(x)!
+        said.push(text.substring(at, s.from - from))
+        said.push(key_marker(keys.index_of(t.token_text(t.place(x)))))
+        at = s.to - from
+    }
+    said.push(text.substring(at, text.length))
+    let read = AVRA.parsed_as(said.join(""), rule)
+    read.respelled(keys_placed(read, keys))
+}
+
+/// What a key holds that no name a writer spells does.
+const KEY_DOT: string = "."
+
+/// Each place of `t` the marker of one of `keys` stands at, by that key: the name it is spelled as.
+export fn keys_placed(t: SyntaxTree, keys: List<string>) -> Map<int, string> {
+    mut out: Map<int, string> = {}
+    for e in 0..t.count() {
+        if t.kind(e) != parse_avra_token_id_name { continue }
+        let i? = (0..keys.length).find((k) -> key_marker(k) == t.token_text(t.place(e))) else { continue }
+        out.set(t.place(e), keys[i])
+    }
+    out
+}
+
+/// The name a text spells its `i`th key as until it is parsed: one name token, as a key with its dots is not.
+export fn key_marker(i: int) -> string { "k${i}\$key" }
+
+/// The body `body` the grammar `n`, declared in the module `home`, reads, as the tree it stands for — `refs` the seats
+/// of each action that take a declaration by its name; none where `n` does not read it.
+export fn expanded_fill(n: SyntaxNotated, body: string, home: string, refs: Map<string, List<int>>) -> SyntaxTree? {
+    match n.expanded(body) { .Ok(x) -> worded_fill(x, home, refs), .Err(_) -> null }
+}
+
+/// The expansion `x` of a block whose grammar is declared in the module `home`, as the tree it stands for: one
+/// parenthesised `primary`, each action called by its key.
+export fn worded_fill(x: SyntaxExpansion, home: string, refs: Map<string, List<int>>) -> SyntaxTree {
+    let t = AVRA.parsed_as("(${worded_source(x, refs)})", parse_avra_rule_id_primary)
+    let name = parse_avra_token_id_name
+    let tokens = [e for e in 0..t.count() if t.significant_at(e)]
+    mut keys: Map<int, string> = {}
+    for j in 0..tokens.length - 1 {
+        let at = t.place(tokens[j])
+        if t.kind(tokens[j]) == name && t.token_text(t.place(tokens[j + 1])) == "(" { keys.set(at, expansion_key(home, t.token_text(at))) }
+    }
+    t.respelled(keys)
+}
+
+/// The expansion `x` written as Avra, each action by its own name, `refs` the seats of each that take a declaration by
+/// its name.
+export fn worded_source(x: SyntaxExpansion, refs: Map<string, List<int>>) -> string {
+    match x {
+        .Call(verb, args) -> "${verb}(${[seat_source(a, (refs.get(verb) ?? []).contains(i), refs) for i, a in args].join(", ")})",
+        .Captured(class, text) -> captured_source(class, text),
+        .Listed(items) -> "[${items.map((i) -> worded_source(i, refs)).join(", ")}]",
+        .Absent -> "null",
+    }
+}
+
+/// What a seat is handed, as Avra: where it takes a declaration by its name, a name captured is that name.
+fn seat_source(x: SyntaxExpansion, by_name: bool, refs: Map<string, List<int>>) -> string {
+    if by_name { captured_name(x) } else { null } ?? worded_source(x, refs)
+}
+
+/// The name a capture of a name is; none for any other expansion.
+fn captured_name(x: SyntaxExpansion) -> string? {
+    match x { .Captured(.Name, text) -> text, rest -> null }
+}
+
+/// A token a body captured, as Avra: a quoted text and a number as written, any other its text as a string.
+fn captured_source(class: SyntaxClass, text: string) -> string {
+    match class { .Text or .Number -> text, .Name or .Package or .Literal -> quoted(text) }
+}

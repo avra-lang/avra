@@ -1,0 +1,158 @@
+//! `wisp s5_link_witness [--avra <compiler>]` — A `--syntax` BUILD LINKS THE C OF THE PACKAGES ITS PROGRAM STANDS
+//! IN, AND ONLY THEIRS. `app` imports `@w/used` and `@w/idle` and calls only `@w/used`; `@w/idle`'s C is no C, so a
+//! build that asks for its archive fails. Four builds, each run: the first answers `@w/used`'s word; a second of the
+//! unchanged program leaves the binary as it was, and no build writes a copy of an object or the binary beside the
+//! store; an edit to `@w/used`'s C relinks; and a `[link]` row of `@w/used` moved to other C relinks.
+//! Each in a store of its own. Exit 0 clean, 1 a build answered otherwise.
+use @std.cli.{CliResult, Runnable, command, option}
+use @std.io.{env_or, list_dir, make_dirs, read_bytes, removed_tree, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, inherited, tool_at}
+use @std.time.{stamp}
+use commands.tree.{from_tree}
+
+type S5LinkWitnessCmd = {}
+
+impl Runnable for S5LinkWitnessCmd {
+    fn run(args: CliResult) -> int {
+        let w = LinkWitness {
+            root: joined_path(env_or("TMPDIR", "/tmp"), "avra-s5-link-${stamp()}"),
+            avra: from_tree(args.option("avra")),
+        }
+        w.laid()
+        let failures = w.failures()
+        let _ = removed_tree(w.root)
+        for f in failures { eprintln("FAIL  ${f}") }
+        println("s5_link_witness: 4 builds, ${failures.length} failed")
+        if failures.is_empty() { 0 } else { 1 }
+    }
+}
+
+export command s5_link_witness {
+    description: "A --syntax build links the C of the packages its program stands in, and only theirs; a C edit and a [link] edit each relink"
+    option avra {
+        description: "the compiler under test"
+        default: "build/avra2"
+    }
+    run: S5LinkWitnessCmd {}
+}
+
+/// The witness's packages under `root`, built by `avra`.
+type LinkWitness = { root: string, avra: string }
+
+impl LinkWitness {
+    /// `path` under the witness's root.
+    fn at(path: string) -> string { joined_path(self.root, path) }
+
+    /// `text` written at `path` under the root.
+    fn write(path: string, text: string) { let _ = write_text(self.at(path), text) }
+
+    /// The three packages, `@w/used`'s C answering 41 and naming `used.c`, and a store that is theirs.
+    fn laid() {
+        for d in ["app/src", "used/src/c", "idle/src/c"] { let _ = make_dirs(self.at(d)) }
+        for f in FIXTURE { self.write(f.path, f.text) }
+        self.write(".git", "")
+        self.write("used/avra.toml", used_manifest("src/c/used.c"))
+        self.write("used/src/c/used.c", word_c(41))
+        self.write("used/src/c/other.c", word_c(43))
+    }
+
+    /// The four builds, in order, and what each answered otherwise than wanted.
+    fn failures() -> List<string> {
+        let first = self.built()
+        let kept = self.binary()
+        let again = self.built()
+        let unchanged = kept != null && kept == self.binary()
+        let copies = self.copies()
+        self.write("used/src/c/used.c", word_c(42))
+        let c_edit = self.built()
+        self.write("used/avra.toml", used_manifest("src/c/other.c"))
+        let link_edit = self.built()
+        [
+            wanted(
+                first,
+                "word 41",
+                "the first build: `@w/idle`'s C was asked, or `@w/used`'s not linked",
+            ),
+            wanted(again, "word 41", "the second build"),
+            if unchanged { null } else { "a second build of the unchanged program changed the binary" },
+            if copies.is_empty() { null } else { "a build wrote copies beside the store: ${copies.join(", ")}" },
+            wanted(c_edit, "word 42", "after `@w/used`'s C moved: nothing relinked"),
+            wanted(link_edit, "word 43", "after `@w/used`'s `[link]` row moved: nothing relinked"),
+        ]
+            .filter_map(it)
+    }
+
+    /// `app` built by the new front end and run: its one line, or what the build said.
+    fn built() -> string {
+        let app = self.at("app")
+        let env = inherited()
+            .with_var("AVRA_CWD", app)
+            .with_var("AVRA_CACHE_DIR", self.at(".avra-cache"))
+        let build = (cmd(tool_at("avra", self.avra), ["build", "--syntax"]) with { cwd: app, env: env })
+            .run()
+        if build is .Err {
+            return "build failed: ${run_words(build).split("\n").filter(!it.starts_with("Q ")).take(3).join(" ")}"
+        }
+        match (cmd(tool_at("program", self.at("app/program")), []) with { cwd: app }).run() {
+            .Ok(out) -> out.stdout.replace("\n", ""),
+            .Err(_) -> "the program failed",
+        }
+    }
+
+    /// What the build wrote of its objects and its binary beside the engine's store: none, each a blob of the store.
+    fn copies() -> List<string> {
+        let dir = self.at("app/.avra-cache/std-build")
+        [n for n in list_dir(dir) catch [] if n.ends_with(".o") || n == "link"]
+    }
+
+    /// The built program's octets; none where it is not there.
+    fn binary() -> Bytes? {
+        match read_bytes(self.at("app/program")) { .Ok(b) -> b, .Err(_) -> null }
+    }
+}
+
+/// One file of the witness's packages.
+type FixtureFile = { path: string, text: string }
+
+/// Every fixed file: `app`, `@w/used`'s source and `@w/idle` whole.
+const FIXTURE: List<FixtureFile> = [
+    FixtureFile {
+        path: "app/avra.toml",
+        text: "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@w/used\" = { path = \"../used\" }\n\"@w/idle\" = { path = \"../idle\" }\n",
+    },
+    FixtureFile {
+        path: "app/src/main.av",
+        text: "use @w.used.{word}\nuse @w.idle.{mark}\n\nprintln(\"word \${word()}\")\n",
+    },
+    FixtureFile {
+        path: "used/src/used.av",
+        text: "extern fn w_used_word() -> int\n\nexport fn word() -> int { w_used_word() }\n",
+    },
+    FixtureFile {
+        path: "idle/avra.toml",
+        text: "[package]\nname = \"@w/idle\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"w-idle\"\npath = \"src/idle.av\"\n\n[link]\nheaders = [\"src/c/idle.c\"]\n",
+    },
+    FixtureFile {
+        path: "idle/src/idle.av",
+        text: "extern fn w_idle_mark() -> int\n\nexport fn mark() -> int { w_idle_mark() }\n",
+    },
+    FixtureFile {
+        path: "idle/src/c/idle.c",
+        text: "this is no C: a build that compiles it fails\n",
+    },
+]
+
+/// `@w/used`'s manifest, its C the one file `header` names.
+fn used_manifest(header: string) -> string {
+    "[package]\nname = \"@w/used\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"w-used\"\npath = \"src/used.av\"\n\n[link]\nheaders = [\"${header}\"]\n"
+}
+
+/// C whose `w_used_word` answers `n`.
+fn word_c(n: int) -> string { "#include <stdint.h>\nint64_t w_used_word(void) { return ${n}; }\n" }
+
+/// Null where `said` is `want`, else `why` with both.
+fn wanted(said: string, want: string, why: string) -> string? {
+    if said == want { null } else { "${why} — answered \"${said}\", wanting \"${want}\"" }
+}
+

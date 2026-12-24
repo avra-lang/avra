@@ -1,0 +1,127 @@
+// A component whose `expand` answers one quote: each instance is that quote copied where it stands, its head and block
+// in the holes, every name the quote writes read where it was written.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use avra.{AVRA}
+use items.{AvraSourceFile}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{prelude_built, real_prelude_listed}
+
+/// `@std/meta` as a template reads it: the type a quote is.
+const META: string = "export type Code = { n: int }\n"
+
+/// A package declaring `twin`, a template over a head and a block calling a fn of its own its reader never imports, and
+/// `marked`, a template whose block stands as statements.
+const TWIN: string = "use @std.meta.{Code}\n\nexport component rowsof {\n    all: List<int> = []\n}\n\nexport component grp(label: string) {\n    body: Code\n    fn expand() -> Code { quote { (rowsof { \${self.body} }).all } }\n}\n\nexport fn told(label: string, f: fn(int) -> int) -> int { f(label.length) }\n\nfn kept(n: int) -> int { n }\n\nexport component twin(label: string) {\n    body: Code\n    fn expand() -> Code { quote { told(\${self.label}, \${self.body}) } }\n}\n\nexport component marked(label: string) {\n    body: Code\n    fn expand() -> Code { quote { kept({ \${self.body} }) } }\n}\n\nexport component outer(label: string) {\n    body: Code\n    fn expand() -> Code { quote { (marked \"in\" { \${self.body} }) + 1 } }\n}\n\nexport component ping(label: string) {\n    body: Code\n    fn expand() -> Code { quote { (pong \"in\" { \${self.body} }) + 1 } }\n}\n\nexport component pong(label: string) {\n    body: Code\n    fn expand() -> Code { quote { (ping \"in\" { \${self.body} }) + 1 } }\n}\n"
+
+/// What the program `main` refuses, beside `@std/meta` and `TWIN` as `@std/c`.
+fn refused_with(main: string) -> string {
+    prelude_built(main, {"@std.meta": META, "@std.c": TWIN}).refused.map(it.voice.said).join(" / ")
+}
+
+spec "expand — an instance is its component's template copied in its place" {
+    then "a head and a block with seats fill the holes, the block a closure over its seats" {
+        same(refused_with("use @std.c.{twin}\n\nlet n = twin \"ab\" { k -> k + 1 }\n"), "")
+    }
+    then "a block standing as a statement is its statements" {
+        same(refused_with("use @std.c.{marked}\n\nlet n = marked \"ab\" { 2 }\n"), "")
+    }
+    then "a component taken by another name expands under it" {
+        same(refused_with("use @std.c.{twin as pair}\n\nlet n = pair \"ab\" { k -> k + 1 }\n"), "")
+    }
+    then "a head in parentheses is the head, its block the instance's and no call's" {
+        same(refused_with("use @std.c.{marked, twin}\n\nlet n = twin (\"ab\") { k -> k + 1 }\nlet m = marked (\"a\") { 2 }\n"), "")
+    }
+    then "an instance a template's own quote writes expands in turn, named by its reader or not, in the module or out of it" {
+        same(
+            [
+                refused_with("use @std.c.{outer}\n\nlet n = outer \"ab\" { 1 }\n"),
+                refused_with("use @std.c.{outer, marked}\n\nlet n = outer \"ab\" { marked \"x\" { 1 } }\n"),
+                refused_with("use @std.meta.{Code}\n\nfn kept(f: fn() -> int) -> int { f() }\ncomponent inner(label: string) {\n    body: Code\n    fn expand() -> Code { quote { kept(() -> { \${self.body} }) } }\n}\ncomponent mine(label: string) {\n    body: Code\n    fn expand() -> Code { quote { (inner \"in\" { \${self.body} }) + 1 } }\n}\nlet n = mine \"ab\" { 1 }\n"),
+            ].join(" | "),
+            " |  | ",
+        )
+    }
+    then "a head is handed on alone or with steps after it, and a block alone after a template's word is its instance" {
+        same(
+            refused_with("use @std.meta.{Code}\n\nfn kept(f: fn() -> string) -> string { f() }\nfn led(a: string, b: string) -> string { a + b }\ncomponent tag(label: string) {}\ncomponent row {\n    body: Code\n    fn expand() -> Code { quote { kept(() -> { \${self.body} }) } }\n}\ncomponent mine(title: string) {\n    body: Code\n    fn expand() -> Code { quote { led((tag \${self.title} {}).label, (tag \${self.title}.trim() {}).label) + led(\"\", row { \${self.body} }) } }\n}\nlet n: string = mine \"ab\" { \"x\" }\nlet m: string = row { n }\n"),
+            "",
+        )
+    }
+    then "two templates that write one another are read once each, and stop" {
+        same("${refused_with("use @std.c.{ping}\n\nlet n = ping \"a\" { 1 }\n") == ""}", "false")
+    }
+    then "an instance in a template's block expands in turn" {
+        same(refused_with("use @std.c.{marked, twin}\n\nlet n = marked \"x\" { twin \"ab\" { k -> k + 1 } }\n"), "")
+    }
+}
+
+spec "expand — the copy" {
+    then "a block a name heads, a template's instance, gathers its statements" { same(refused_with("use @std.c.{grp}\n\nlet n = grp \"x\" { 1 }\n"), "") }
+    then "reads each name the quote writes by its key, its block a closure over its seats or a call of its statements" {
+        let meant = meant_with("use @std.c.{marked, twin}\n\nlet n = twin \"ab\" { k -> k + 1 }\nlet m = marked \"ab\" { 2 }\n")
+        let lines = meant.split("\n").map(it.trim()).filter(!it.is_empty()).join(" ")
+        meant.contains(".told(") && meant.contains(".kept(") && !meant.contains("twin \"ab\"") && lines.contains("fn() { 2 }()")
+    }
+}
+
+spec "expand — a template's laws" {
+    then "a hole reading anything but a field of its instance is refused at its component" {
+        same(
+            refused_with("use @std.meta.{Code}\n\ncomponent bare(label: string) {\n    fn expand() -> Code { quote { \${self} } }\n}\n\nlet n = 1\n"),
+            "`\${self}` in `bare`'s template reads no field of its instance — a hole is filled by what the instance writes",
+        )
+    }
+    then "an instance in its component's own module, at the sources' root, reads a name private to it" {
+        same(
+            refused_with("use @std.meta.{Code}\n\nfn kept(n: int) -> int { n }\n\ncomponent mk(label: string) {\n    body: Code\n    fn expand() -> Code { quote { kept(\${self.label}.length) } }\n}\n\nlet n = mk \"ab\" {}\n"),
+            "",
+        )
+    }
+    then "an `expand` answering anything but one quote is refused at its component" {
+        same(
+            refused_with("component bare(label: string) {\n    fn expand() -> int { 1 }\n}\n\nlet n = 1\n"),
+            "`bare`'s `expand` answers one `quote { … }`, which each instance becomes where it stands, and this answers anything else",
+        )
+    }
+}
+
+/// The program `main` as meant, beside `@std/meta` and `TWIN` as `@std/c`.
+fn meant_with(main: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    for name, text in {"@std.meta": META, "@std.c": TWIN} {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), main)
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    p.meant(AvraSourceFile.Written("src/main.av")).tree.text
+}
+
+/// A component in one file at a package's sources' root whose template reads a fn another file there declares.
+const ROOTED: Map<string, string> = {
+    "src/helpers.av": "export fn doubled(n: int) -> int { n * 2 }\n",
+    "src/lib.av": "use @std.meta.{Code}\n\nexport component twice(label: string) {\n    body: Code\n    fn expand() -> Code { quote { doubled(\${self.label}.length) } }\n}\n",
+    "src/main.av": "use lib.{twice}\n\nlet n = twice \"ab\" {}\n",
+}
+
+/// What the package `@x.p`, its files `files` in byte order, is refused for, each as it is told: `/` between.
+fn rooted_told(files: Map<string, string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/lib.av"), META)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("@x.p").at(path), text) }
+    let p = AvraPackage { name: "@x.p" }
+    p.list(AvraSources { root: "src", paths: files.keys() })
+    p.checked().map(it.told()).distinct().join(" / ")
+}
+
+spec "expand — the module a template's file stands in" {
+    then "a name a sibling file at the sources' root declares is read from the root module" { same(rooted_told(ROOTED), "") }
+}

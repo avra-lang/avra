@@ -1,0 +1,75 @@
+// Every place a parse of a language can fail, derived from its rules: what it expected, an input failing there, and
+// the words its author gave it.
+use @std.test.{facts, same}
+use failures.{SyntaxFailure}
+use parser.{SyntaxParser}
+use pattern.{quoted, run, whitespace}
+use shape.{shape}
+use syntax.{rule, say, syntax, token}
+
+syntax Fj {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token string { pattern: quoted("\"") }
+    token number { pattern: run("-0123456789", "0123456789.eE+-") }
+    rule value { shape: shape { object | array | string | number | "true" | "false" | "null" } }
+    rule object { shape: shape { "{" field % "," "}" } }
+    rule field {
+        shape: shape { string ":" value }
+        say { expected: "\":\"", words: "a key is followed by `:` and its value" }
+    }
+    rule array { shape: shape { "[" value % "," "]" } }
+}
+
+const FJ: SyntaxParser = Fj.compiled()
+
+/// A failure as one line: its rule, what it expected, whether an input fails there, and its words.
+fn line(f: SyntaxFailure) -> string {
+    "${f.rule}: ${f.expected.join(" ")} — ${if f.example == null { "no example" } else { "example" }} — ${f.words ?? "unworded"}"
+}
+
+/// The words said of each error in a parse of `source`.
+fn said(source: string) -> string {
+    let t = FJ.parsed(source)
+    [FJ.said(Fj, t, e) for e in t.errors()].join(" | ")
+}
+
+spec "syntax — where a parse fails" {
+    then "every place, derived from the rules: none that cannot fail, each with an input failing there" {
+        same(
+            FJ.failures(Fj).map(line).join("\n"),
+            [
+                "value: \"true\" \"false\" \"null\" \"{\" \"[\" string number — example — unworded",
+                "object: \"}\" — example — unworded",
+                "field: string — example — unworded",
+                "field: \":\" — example — a key is followed by `:` and its value",
+                "array: \"]\" — example — unworded",
+                "value: end — example — unworded",
+            ]
+                .join("\n"),
+        )
+    }
+    then "each example fails where its place says" {
+        FJ.failures(Fj).all((f) -> f.example != null && said(f.example!) != "")
+    }
+    then "an error is said in its author's words where they gave some, else as what it wanted" {
+        facts(
+            {
+                "worded": said("{\"a\" 1}") == "a key is followed by `:` and its value",
+                "unworded": said("[1 2]") == "expected \"]\"",
+            },
+        )
+    }
+}
+
+spec "syntax — what a failure names and where it stands" {
+    then "a want of every token a rule may start with names the rule, not each token" { same(said("{\"a\": }"), "expected `value`") }
+    then "a token found missing stands at the token it was wanted after" {
+        let t = FJ.parsed("{\"a\": }")
+        same(
+            [t.text.substring(s!.from, s!.to) for e in t.errors() for s in [t.stand_of(e)] if s != null]
+                .join(" | "),
+            ":",
+        )
+    }
+}

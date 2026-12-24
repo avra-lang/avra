@@ -1,0 +1,103 @@
+// Each way a fn's own code traps, under `contained`, in both kinds of image: what the frame deferred runs once, newest first,
+// over the values that stood at each `defer`, and a task it holds is cancelled and joined.
+use tested.{standing}
+use tests.support.packaged.{package_run}
+use @std.link.{LinkKind}
+use @std.test.{same}
+
+let _ = standing()
+
+/// A way to trap: its name, and the whole number whose reading traps where `n` is 4.
+type Way = { name: string, reads: string }
+
+const WAYS: List<Way> = table<Way> {
+    name       | reads
+    "index"    | "xs[n]"
+    "octet"    | "\"a\".bytes().at(n)"
+    "slice"    | "\"a\".bytes().slice(0, n).length"
+    "division" | "1 / (n - 4)"
+    "rest"     | "1 % (n - 4)"
+    "absent"   | "found(n)!"
+    "shift"    | "1 << (n + 60)"
+    "called"   | "past(xs, n)"
+    "closure"  | "[n].map((i) -> xs[i])[0]"
+    "write"    | "{ mut ys = [1]\n        ys[n] = 2\n        ys[0] }"
+    "loop"     | "{ mut t = 0\n        for i in 0..n { t = t + xs[i] }\n        t }"
+}
+
+/// The body that defers three calls of four values, holds a task that waits, then traps reading `reads`.
+fn body(reads: string) -> string {
+    [
+        "{",
+        "    let xs = [1]",
+        "    let word = \"last\${n - 4}\"",
+        "    let a = plus(n, 1)",
+        "    let b = plus(n, 2)",
+        "    let c = plus(n, 3)",
+        "    defer told(\"first\", a, b, c)",
+        "    errdefer told(\"failed\", a, b, c)",
+        "    let t = spawn waits()",
+        "    sleep(ms(1))",
+        "    defer told(word, a, b, c)",
+        "    let v = ${reads}",
+        "    t.cancel()",
+        "    .Ok(v)",
+        "}",
+    ]
+        .join("\n")
+}
+
+/// The program that ends each way, as a fn's body and as a closure's.
+fn program() -> string {
+    [
+        "use @std.meta.{contained}",
+        "use @std.time.{ms, secs, sleep}",
+        "state log: List<string> = []",
+        "fn note(s: string) { log = log.concat([s]) }",
+        "fn plus(n: int, by: int) -> int { n + by }",
+        "fn found(n: int) -> int? { if n == 4 { null } else { n } }",
+        "fn past(xs: List<int>, n: int) -> int { xs[n] }",
+        "fn told(s: string, a: int, b: int, c: int) { note(if a == 5 && b == 6 && c == 7 { s } else { \"\${s} of \${a} \${b} \${c}\" }) }",
+        "fn waits() -> int {",
+        "    defer note(\"task\")",
+        "    sleep(secs(600))",
+        "    0",
+        "}",
+        "fn ended(name: string, r: Result<Result<int, string>, string>) {",
+        "    println(\"\${name}: \${if r is .Err { \"trapped\" } else { \"ran on\" }}, \${log.join(\" \")}\")",
+        "    log = []",
+        "}",
+    ]
+        .concat([w for way in WAYS for w in written(way)])
+        .concat([""])
+        .join("\n")
+}
+
+/// The lines that end the way `way` twice.
+fn written(way: Way) -> List<string> {
+    [
+        "fn by_${way.name}(n: int) -> Result<int, string> ${body(way.reads)}",
+        "let in_${way.name}: fn(int) -> Result<int, string> = (n: int) -> ${body(way.reads)}",
+        "ended(\"${way.name}\", contained(() -> by_${way.name}(4)))",
+        "ended(\"${way.name} in a closure\", contained(() -> in_${way.name}(4)))",
+    ]
+}
+
+/// What the program prints where each frame ended all it held.
+fn wanted() -> string {
+    ["${name}: trapped, last0 task failed first" for w in WAYS for name in [w.name, "${w.name} in a closure"]]
+        .join("\n")
+}
+
+/// What the program prints, linked as `kind`.
+fn printed(kind: LinkKind) -> string {
+    package_run(
+        {"avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", "src/main.av": program()},
+        kind,
+    )
+}
+
+spec "a frame that traps ends what it holds" {
+    then "in a development image" { same(printed(LinkKind.Development), wanted()) }
+    then "in a release image" { same(printed(LinkKind.Release), wanted()) }
+}

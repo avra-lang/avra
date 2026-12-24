@@ -1,0 +1,200 @@
+// A landing's profile rows: rework, family processor time, the unnamed remainder and the cores busy, each seen failing.
+use @std.engine.hash.{hash_of_words}
+use @std.engine.moved.{EngineMoved}
+use @std.engine.work.{EngineKeyed, EngineWork, EngineWorkDone}
+use measure.limit.{MeasureJudged}
+use runs.cost.{cost_lines, landing_gate}
+use runs.landing.{WispLanded, WispSide, landing_judged}
+use runs.profiled.{profile_judged, unprofiled_told}
+
+/// A timed build's record: 4 s of processor time over 1 s, so 4.00 cores busy, every microsecond named.
+fn profile(keyed: List<EngineKeyed> = [], parse: int = 3000000) -> EngineWorkDone {
+    EngineWorkDone {
+        work: [
+            EngineWork { of: "a.av:parse", computed: 10, micros: parse },
+            EngineWork { of: "a.av:typed", computed: 10, micros: 4000000 - parse },
+        ],
+        instructions: null,
+        peak_octets: 0,
+        micros: 1000000,
+        keyed: keyed,
+        cpu: 4000000,
+    }
+}
+
+/// One question worked out `times` times over the reads `read`, `micros` of processor time in all.
+fn question(low: int, times: int, micros: int, read: int = 0, named: string? = "typed(main.av)") -> EngineKeyed {
+    EngineKeyed {
+        key: hash_of_words(7, low),
+        read: hash_of_words(9, read),
+        named: named,
+        of: "a.av:typed",
+        computed: times,
+        micros: micros,
+    }
+}
+
+/// The profile rows of a body edit past their limits.
+fn past(before: EngineWorkDone, after: EngineWorkDone) -> List<MeasureJudged> { profile_judged(.Body, before, after).filter(!it.held()) }
+
+/// The landing gate over the table's rows for one edit, with the branch's lines `cause`.
+fn gated(before: EngineWorkDone, after: EngineWorkDone, cause: string) -> Result<string, string> {
+    let built = [
+        WispLanded { side: WispSide.Before, edit: .Body, took: 10000, peak: null, done: before },
+        WispLanded { side: WispSide.After, edit: .Body, took: 10000, peak: null, done: after },
+    ]
+    landing_gate(landing_judged(built).map(it.gated()), cause)
+}
+
+spec "a landing's profile rows" {
+    then "equal profiles pass, rework and all" {
+        let p = profile([question(1, 3, 300000)])
+        past(p, p).is_empty() &&
+            match gated(p, p, "") { .Ok(said) -> said.is_empty(), .Err(_) -> false }
+    }
+    then "a planted rework row turns the gate red and names its family, question and wasted time" {
+        match gated(profile(), profile([question(1, 2, 400000)]), "") {
+            .Err(why) -> why.contains("rework typed typed(main.av), 200.0 ms wasted"),
+            .Ok(_) -> false,
+        }
+    }
+    then "a rework row with no name kept is named by its key, and says so" {
+        match gated(profile(), profile([question(1, 2, 400000, named: null)]), "") {
+            .Err(why) -> why
+                .contains("rework typed ${hash_of_words(7, 1).spelled()} (no name kept), 200.0 ms wasted"),
+            .Ok(_) -> false,
+        }
+    }
+    given "a planted rework row, once more than before and 200 ms of it wasted" {
+        let gate = (cause: string) -> match gated(
+            profile(),
+            profile([question(1, 2, 400000)]),
+            cause,
+        ) { .Ok(said) -> "lands: ${said}", .Err(why) -> why }
+        let row = "Cost: rework typed typed(main.av), body changed"
+        let time = "Cost: rework-cpu, body changed | 200000 | the same work"
+        then "the refusal gives the line that would land it" { gate("").contains("lands only by: ${row} | 1 | <why>") }
+        then "a line for it and one for its time land it, each saying why" {
+            let said = gate("${row} | 1 | worked twice for now ${time}")
+            said.starts_with("lands: ") &&
+                said.contains("accepted: Cost: worked twice for now") &&
+                said.contains("accepted: Cost: the same work")
+        }
+        then "its line alone leaves its time refused" {
+            let said = gate("${row} | 1 | worked twice for now")
+            !said.contains("lands only by: ${row}") &&
+                said.contains("lands only by: Cost: rework-cpu, body changed | 200000 | <why>")
+        }
+        then "a line that allows less does not" { gate("${row} | 0 | worked twice for now").contains("lands only by") }
+        then "a line of another row lands nothing and is refused by name" {
+            let other = gate("Cost: rework parse, body changed | 9 | why")
+            other.contains("lands only by") &&
+                other.contains("`Cost: rework parse, body changed` names no row of the table")
+        }
+        then "a line with no figure is refused, saying how one is written" { gate("Cost: a pass worked twice for now").contains("is no cost of a row: write") }
+        then "every line of the branch's messages is read, wherever it stands" {
+            gate(
+                cost_lines(
+                    "feat: x\n\n  Cost: landing, body changed | 9 | y\nmore\n${row} | 1 | twice\n\n${time}",
+                ),
+            )
+                .starts_with("lands: ")
+        }
+    }
+    then "a line for a row within its limit is said to be needless, and refuses nothing" {
+        match gated(profile(), profile(), "Cost: landing, body changed | 99999 | slow for now") {
+            .Ok(said) -> said.contains("needless"),
+            .Err(_) -> false,
+        }
+    }
+    given "a question worked out again where the before did not" {
+        let more = (wasted: int, cpu: int) -> past(
+            profile() with { cpu: cpu },
+            profile([question(1, 2, wasted * 2)]) with { cpu: cpu },
+        )
+            .any(it.reading.seat.of == .Rework)
+        then "6 ms of it is told and not held" { !more(6000, 4000000) }
+        then "5 % of the edit is refused" { more(200000, 4000000) && more(7000000, 140000000) }
+        then "what the clock moves by is the least that is held, and a thousandth of a long edit" {
+            more(20000, 4000000) &&
+                !more(19999, 4000000) &&
+                more(140000, 140000000) &&
+                !more(139999, 140000000)
+        }
+        then "it is told with the time it took" {
+            let rows = profile_judged(.Body, profile(), profile([question(1, 2, 12000)]))
+            rows
+                .any(
+                    it.slight() &&
+                        it.told().contains("6.0 ms more, under 20.0 ms, so told and not held"),
+                )
+        }
+    }
+    then "a question both worked out as often is no row, whatever each compiler's code reads as" {
+        past(profile([question(1, 9, 900000, 1)]), profile([question(1, 9, 900000, 2)])).is_empty()
+    }
+    then "a rework count is held exactly: one more time is past, the same is not" {
+        let before = profile([question(1, 3, 300000)])
+        past(before, profile([question(1, 4, 400000)])).any(it.reading.seat.of == .Rework) &&
+            !past(before, profile([question(1, 3, 300000)])).any(it.reading.seat.of == .Rework)
+    }
+    then "a family's processor time is held by the margin" {
+        past(profile(), profile(parse: 3400000)).any(it.reading.seat.of == .FamilyCpu) &&
+            !past(profile(), profile(parse: 3300000)).any(it.reading.seat.of == .FamilyCpu)
+    }
+    then "the unnamed remainder may not pass 5%" {
+        let named = (d: EngineWorkDone, cpu: int) -> past(profile(), d with { cpu: cpu })
+            .any(it.reading.seat.of == .Unnamed)
+        named(profile(), 4250000) && !named(profile(), 4200000)
+    }
+    then "cores busy may not fall" {
+        past(profile(), profile() with { micros: 1200000 }).any(it.reading.seat.of == .Serial) &&
+            !past(profile(), profile() with { micros: 1100000 }).any(it.reading.seat.of == .Serial)
+    }
+    then "the same question over different reads is no rework" {
+        past(profile(), profile([question(1, 1, 100, 1), question(1, 1, 100, 2)]))
+            .all(it.reading.seat.of != .Rework)
+    }
+    then "a planted shared key turns the gate red and names its family, key and reads" {
+        match gated(profile(), profile([question(1, 1, 90000, 1), question(1, 1, 90000, 2)]), "") {
+            .Err(why) -> why.contains("shared typed typed(main.av), 2 reads"),
+            .Ok(_) -> false,
+        }
+    }
+    then "a shared key's read count is held exactly: one more read is past, the same is not" {
+        let two = [question(1, 1, 90000, 1), question(1, 1, 90000, 2)]
+        past(profile(two), profile(two.concat([question(1, 1, 90000, 3)])))
+                .any(it.reading.seat.of == .Shared) &&
+            !past(profile(two), profile(two)).any(it.reading.seat.of == .Shared)
+    }
+    then "questions worked again to the answer they had more often than before are past, named with what moved them" {
+        let again = (n: int) -> profile() with { moved: [
+            EngineMoved {
+                of: "a.av:typed",
+                by: "a.av:entry",
+                worked: n + 1,
+                same: n,
+                micros: 900,
+                same_micros: n * 40000,
+                asker: hash_of_words(7, 1),
+                asker_micros: 10,
+                read: hash_of_words(7, 2),
+                asker_named: "typed(main.av)",
+                read_named: "entry(Box)",
+            },
+        ] }
+        match gated(again(83), again(84), "") {
+                .Err(why) -> why
+                    .contains(
+                        "typed <- entry, 84 of 85 to the answer they had; one: typed(main.av), by entry(Box)",
+                    ),
+                .Ok(_) -> false,
+            } &&
+            !past(again(83), again(83)).any(it.reading.seat.of == .SameAgain)
+    }
+    then "a table whose before kept no profile says so in one line, and one whose builds all did says nothing" {
+        unprofiled_told([profile() with { cpu: 0 }], [profile()]) == ["      profile rows: none judged — the before kept no profile in its record"] &&
+            unprofiled_told([profile()], [profile()]).is_empty()
+    }
+    then "a before that kept no profile holds nothing" { profile_judged(.Body, profile() with { cpu: 0 }, profile([question(1, 9, 1)])).is_empty() }
+}

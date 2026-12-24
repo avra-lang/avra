@@ -1,0 +1,131 @@
+//! CALLS: what each call site reaches, decided once for a definition before it is lowered — a declared fn, a runtime
+//! row, a closure, or a verb the compiler lowers itself. Lowering reads that decision, and each site is filed as a row of
+//! the engine, so any tool asks who calls a definition, or what a definition calls.
+use @std.engine.encoding.{Encoded}
+use @std.derive.{Show}
+use @std.meta.{derive}
+use @std.engine.rows.{Relation}
+use @std.syntax.{SyntaxHead}
+use items.{AvraSaid, AvraSpan, AvraSymbol, AvraVoice}
+
+/// What a call reaches.
+@Encoded
+@derive(Show)
+export enum AvraCallee {
+    /// A declared fn or method, by its definition's symbol: a generic one's, never an instance's.
+    Defined(symbol: AvraSymbol)
+    /// A runtime row: a fn the host defines, or a member of the language's own type the prelude marks `@row`.
+    Row(row: string)
+    /// The closure a value holds: a binding's, a field's, or what an earlier step answered.
+    Closure
+    /// A member of the language's own type the compiler lowers itself, by its `@verb`: the type and the member.
+    Verb(owner: SyntaxHead, name: string)
+    /// A method of a trait called through a `dyn` value: the trait, and the method's place among those it declares.
+    Dispatched(trait_head: SyntaxHead, at: int)
+    /// The members of one name a `dyn` argument's own type chooses among as the program runs, each by its definition's
+    /// symbol.
+    Chosen(members: List<AvraSymbol>)
+    /// A context read: the frame in force asked for the context its declaration's symbol names — reached, never called.
+    Context(symbol: AvraSymbol)
+}
+
+impl AvraCallee {
+    /// The fn a declaration names that it reaches; none for any other callee.
+    fn defined() -> AvraSymbol? {
+        match self { .Defined(s) -> s, rest -> null }
+    }
+
+    /// Each fn a declaration names that a call of it may run: one, or those it is chosen among; none for any other callee.
+    fn bodies() -> List<AvraSymbol> {
+        match self {
+            .Defined(s) -> [s],
+            .Chosen(members) -> members,
+            .Row(_) or .Closure or .Verb(_, _) or .Dispatched(_, _) or .Context(_) -> [],
+        }
+    }
+
+    /// It as the rows of `Calls` name it: each fn it is chosen among on its own, any other callee itself.
+    fn named() -> List<AvraCallee> {
+        match self { .Chosen(members) -> members.map((m) -> AvraCallee.Defined(m)), rest -> [self] }
+    }
+
+    /// Whether it is the closure a value holds.
+    fn held() -> bool {
+        match self { .Closure -> true, rest -> false }
+    }
+
+    /// Whether a call of it runs code the program wrote: a fn's, a closure's or a trait's method.
+    fn runs() -> bool {
+        match self {
+            .Defined(_) or .Closure or .Dispatched(_, _) or .Chosen(_) -> true,
+            .Row(_) or .Verb(_, _) or .Context(_) -> false,
+        }
+    }
+
+    /// Whether a fn the program declares is reached: a body that may read one seat after writing through another.
+    fn declared() -> bool {
+        match self {
+            .Defined(_) or .Dispatched(_, _) or .Chosen(_) -> true,
+            .Row(_) or .Closure or .Verb(_, _) or .Context(_) -> false,
+        }
+    }
+}
+
+/// How a call's subject stands to what it reaches.
+@Encoded
+export enum AvraOn {
+    /// The subject is the callee: a fn's name, or a value holding a closure.
+    Named
+    /// The subject names a type, and the callee is that type's own.
+    Type
+    /// The subject's value is handed first.
+    Value
+    /// A field of the subject's value holds the closure called.
+    Field
+}
+
+impl AvraOn {
+    /// Whether the subject's value is handed to the callee first.
+    fn received() -> bool {
+        match self { .Value -> true, .Named or .Type or .Field -> false }
+    }
+
+    /// Whether the callee is reached through the subject's value — handed, or a field of it read.
+    fn valued() -> bool {
+        match self { .Value or .Field -> true, .Named or .Type -> false }
+    }
+}
+
+/// A call site's decision: how its subject stands, and what it reaches — or the law it breaks there.
+@Encoded
+export type AvraResolved = { on: AvraOn, callee: Result<AvraCallee, AvraVoice> }
+
+impl AvraResolved {
+    /// What the site reaches; none where it breaks a law.
+    fn reaches() -> AvraCallee? {
+        match self.callee { .Ok(c) -> c, .Err(_) -> null }
+    }
+}
+
+/// A call site of a definition, by its node: the body it stands in — none for a file's own run — where it stands in the
+/// definition's text, its decision, and the closures it stands in, each inside the one before, by node.
+@Encoded
+export type AvraCallSite = { node: int, caller: AvraSymbol?, span: AvraSpan?, resolved: AvraResolved, closures: List<int> }
+
+/// Every call site of a definition, decided, and what the gate refuses it for: none of its sites then.
+@Encoded
+export type AvraResolution = { sites: List<AvraCallSite>, refused: List<AvraSaid> = [] }
+
+/// A call site: the body making it — none for a file's own run — where it stands in its file, what it reaches, and
+/// whether its subject's value is handed first.
+@Relation
+export type Calls = {
+    @indexed caller: AvraSymbol?,
+    site: AvraSpan?,
+    @indexed callee: AvraCallee,
+    received: bool,
+}
+
+/// A seat a fn's body reads, by the fn's symbol and the seat's name: a seat with no row is never read.
+@Relation
+export type Reads = { @indexed symbol: AvraSymbol, seat: string }

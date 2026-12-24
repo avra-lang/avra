@@ -1,0 +1,115 @@
+// A host with no cores names none of their symbols. A page and a phone fork no cores (`AVRA_CORES`,
+// runtime/avra_cores.h), so what runtime/avra_cores.c defines is defined nowhere there, and C that names it there does
+// not link. The runtime's C and every package's own is compiled as such a host (`-DAVRA_CORES=0`), and none may want
+// a symbol the cores define — the set read from runtime/avra_cores.c compiled for this host, never written by hand.
+use @std.io.{env, list_dir, make_dirs, read_text, this_process}
+use @std.path.{joined_path, normalized}
+use @std.process.{cmd, minimal, tool}
+use @std.test.{same}
+use @std.time.{secs}
+use @std.toml.{TomlDoc, TomlValue, parse_toml}
+
+/// The tree this package stands in, which a spec of it runs two directories beneath.
+fn tree() -> string { normalized("${env("PWD") ?? "."}/../..") }
+
+/// One C file and the flags its package compiles it with.
+type CorelessUnit = { file: string, flags: List<string> }
+
+/// What compiling the units as a host with no cores found: how many were read, the cores' symbols, and each refusal.
+type CorelessFound = { units: int, defined: int, refusals: List<string> }
+
+/// The `.c` files directly in `dir`.
+fn c_files(dir: string) -> List<string> {
+    match list_dir(dir) {
+        .Ok(names) -> [joined_path(dir, n) for n in names if n.ends_with(".c")],
+        .Err(_) -> [],
+    }
+}
+
+/// The words a manifest's `[link] key` holds, each `${NAME}` hole filled from the environment.
+fn link_words(doc: TomlDoc, key: string) -> List<string> {
+    let v? = doc.get("link", key) else { return [] }
+    match v {
+        .Strs(items) -> items.map(filled),
+        .Str(one) -> [filled(one)],
+        rest -> [],
+    }
+}
+
+/// A word with each `${NAME}` hole filled from the environment; an unset name fills nothing.
+fn filled(word: string) -> string {
+    let open = word.index_of("\${")
+    if open < 0 { return word }
+    let rest = word.substring(open + 2, word.length)
+    let close = rest.index_of("}")
+    if close < 0 { return word }
+    "${word.substring(0, open)}${env(rest.substring(0, close)) ?? ""}${filled(rest.substring(close + 1, rest.length))}"
+}
+
+/// The flags the package at `dir` compiles its C with: the runtime's headers, its `include` rows rooted at it, its
+/// `defines`.
+fn package_flags(dir: string) -> List<string> {
+    let doc = parse_toml(read_text(joined_path(dir, "avra.toml")) catch "")
+    let includes = link_words(doc, "include").map((i) -> if i.starts_with("/") { i } else { joined_path(dir, i) })
+    ["-I", joined_path(tree(), "runtime")]
+        .concat([w for i in includes for w in ["-I", i]])
+        .concat(link_words(doc, "defines").map("-D${it}"))
+}
+
+/// The packages whose C stands only where a compiler stands, which has cores: the old compiler's extern host names
+/// every row of the runtime, the cores' among them, and reaches no program it builds.
+const HOSTED_ONLY: List<string> = ["std-avrac"]
+
+/// Every unit: the runtime's C, then each package's own beneath `src/c`.
+fn units() -> List<CorelessUnit> {
+    let runtime = [CorelessUnit { file: f, flags: ["-I", joined_path(tree(), "runtime")] } for f in c_files(joined_path(tree(), "runtime"))]
+    // LICENSED coreless.hosted_only: a compiler's own C stands where a compiler stands, never on a phone or a page
+    let packages = match list_dir(joined_path(tree(), "packages")) { .Ok(names) -> names.filter((n) -> !HOSTED_ONLY.contains(n)), .Err(_) -> [] }
+    runtime
+        .concat(
+            [CorelessUnit { file: f, flags: package_flags(d) } for p in packages for d in [joined_path(joined_path(tree(), "packages"), p)] for f in c_files(joined_path(d, "src/c"))],
+        )
+}
+
+/// How many seconds one compile may take before it is taken for one that hangs.
+const COMPILE_HANGS: int = 600
+
+/// The symbols `nm` lists with `listing` of `u` compiled with `defines` into `object`; none where either fails.
+fn symbols_of(u: CorelessUnit, defines: List<string>, object: string, listing: List<string>) -> List<string>? {
+    let cc = tool("clang") catch null
+    let nm = tool("nm") catch null
+    if cc == null || nm == null { return null }
+    let words = ["-c", "-o", object].concat(defines).concat(u.flags).concat([u.file])
+    let built = (cmd(cc!, words) with { env: minimal(), timeout: secs(COMPILE_HANGS) }).run() catch null
+    if built == null { return null }
+    let listed = (cmd(nm!, listing.concat([object])) with { env: minimal() }).run() catch null
+    if listed == null { return null }
+    [s! for l in listed!.stdout.split("\n") for s in [l.split(" ").filter(it != "").last()] if s != null]
+}
+
+/// Every unit compiled as a host with no cores and held to what the cores define.
+fn found() -> CorelessFound {
+    let scratch = joined_path(env("TMPDIR") ?? "/tmp", "coreless-${this_process()}")
+    let _ = make_dirs(scratch)
+    let cores = CorelessUnit { file: joined_path(tree(), "runtime/avra_cores.c"), flags: ["-I", joined_path(tree(), "runtime")] }
+    let defined = symbols_of(cores, [], joined_path(scratch, "cores.o"), ["-g", "--defined-only"]) ?? []
+    let all = units()
+    let refusals = [r! for i, u in all for r in [refused(u, defined, joined_path(scratch, "${i}.o"))] if r != null]
+    CorelessFound { units: all.length, defined: defined.length, refusals: refusals }
+}
+
+/// What `u` breaks, compiled as a host with no cores into `object`: a symbol of the cores it still wants, or that it
+/// could not be read; none where it holds.
+fn refused(u: CorelessUnit, defined: List<string>, object: string) -> string? {
+    let wanted? = symbols_of(u, ["-DAVRA_CORES=0"], object, ["-u"]) else { return "${u.file}: did not compile, or nm could not read it" }
+    let named = wanted.filter((s) -> defined.contains(s))
+    if named.is_empty() { null } else { "${u.file}: names ${named.join(", ")} — read it under `#if AVRA_CORES`" }
+}
+
+spec "coreless — a host with no cores names none of their symbols" {
+    let f = found()
+    then "the cores define symbols, and the runtime's C and the packages' were compiled" {
+        same("${f.defined > 0} ${f.units > 0}", "true true")
+    }
+    then "no file compiled as a host with no cores wants one" { same(f.refusals.join("\n"), "") }
+}

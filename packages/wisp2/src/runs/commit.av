@@ -1,0 +1,162 @@
+//! A COMMIT'S SOURCES, and the compiler they make: what a change is set beside is the trunk it stands on, named, never a
+//! compiler that happens to be at hand. They stand at `build/commits/<sha>`, one commit at a time, taken from git; a runner's
+//! lane has no git, so `wisp2 remote run --with-commit <commit>` sends them there.
+use @std.io.{exists, list_dir}
+use @std.path.{dir_of, joined_path}
+use @std.process.{cmd, inherited, tool_at}
+use commands.steps.{git_told, printed, run_of}
+use runs.workload.{WispPath}
+
+/// A commit by its whole hash.
+export type WispCommit = string
+
+/// What a commit's files are, by git's own id of them: two commits that differ in their words alone are one tree.
+export type WispTree = string
+
+/// Where commits' sources stand in a tree, and what of a commit the compiler is made of.
+const COMMITS: WispPath = "build/commits"
+const KEPT: string = ".kept"
+export const MADE_OF: List<string> = ["packages", "runtime"]
+
+/// How many octets a commit's archive may be, as text.
+const ARCHIVE: int = 128000000
+
+/// As few letters of a hash as name a commit where git cannot be asked.
+const LEAST: int = 7
+
+impl WispCommit {
+    /// The commit git calls `word`.
+    static fn called(word: string) -> Result<WispCommit, string> {
+        let sha = git_told(
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", "${word}^{commit}"],
+        ) catch { fail "git knows no commit `${word}`" }
+        .Ok(WispCommit(sha))
+    }
+
+    /// The commit whose sources stand in the tree at `root` under `word`, the start of its hash; or why none does.
+    static fn standing(root: WispPath, word: string) -> Result<WispCommit, string> {
+        let stand = (list_dir(joined_path(root, COMMITS)) catch [])
+            .filter((s) -> !s.ends_with(UNDER_WAY) && s != KEPT)
+        let mine = stand.filter((s) -> word.length >= LEAST && s.starts_with(word))
+        if mine.length == 1 { return .Ok(WispCommit(mine[0])) }
+        .Err(
+            "no commit `${word}` stands here, by the start of its hash: git is not asked on a runner, so name the same commit to `wisp2 remote run --with-commit <commit>`${if stand.is_empty() { "" } else { "; ${stand.join(", ")} does" }}",
+        )
+    }
+
+    /// What its files are.
+    fn tree() -> Result<WispTree, string> {
+        let id = git_told(
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", "${self.of}^{tree}"],
+        ) catch {
+            fail "git knows no tree of the commit `${self.of}`"
+        }
+        .Ok(WispTree(id))
+    }
+
+    /// Where its sources stand, from the tree's root.
+    fn dir() -> WispPath { "${COMMITS}/${self.of}" }
+
+    /// Where its built compiler stands, from the tree's root, kept across sends.
+    fn kept_at() -> WispPath { "${COMMITS}/${KEPT}/${self.of}/avra3" }
+
+    /// How its first letters name it to a person.
+    fn short() -> string { self.of.substring(0, 10) }
+
+    /// Its sources as one archive, in text.
+    fn archived() -> Result<string, string> {
+        let words = ["-c", "git archive --format=tar.gz \"\$0\" \"\$@\" | base64", self.of]
+            .concat(MADE_OF)
+        printed(run_of("sh", words)? with { max_capture: ARCHIVE })
+    }
+
+    /// The line of a shell that lays the archive it reads where they stand, any other commit's sources let go; the built
+    /// compilers stand under `.kept` and stay.
+    fn laying() -> string {
+        let next = "${self.dir()}${UNDER_WAY}"
+        "mkdir -p ${COMMITS} && find ${COMMITS} -mindepth 1 -maxdepth 1 ! -name ${KEPT} -exec rm -rf -- {} + && mkdir ${next} && base64 -d | tar xzf - -C ${next} && mv ${next} ${self.dir()}"
+    }
+
+    /// The line of a shell that answers whether they stand.
+    fn asking() -> string { "test -d ${self.dir()}" }
+
+    /// Its sources laid in the tree at `root`, where they do not stand yet.
+    fn laid(root: WispPath) -> Result<WispPath, string> {
+        let at = joined_path(root, self.dir())
+        if !exists(at) {
+            let _ = printed(
+                run_of("sh", ["-c", self.laying()])? with { cwd: root, stdin: .Text(self.archived()?) },
+            )?
+        }
+        .Ok(at)
+    }
+}
+
+/// How the name ends that a commit's sources have until all of them stand.
+const UNDER_WAY = ".next"
+
+/// Where a commit's built compiler is kept on a runner, shared by every lane and kept with the saved disk.
+export fn compiler_kept_path(commit: WispCommit) -> string { "/w/trunk/${commit.of}/avra3" }
+
+/// Where a commit's built compiler is kept in the tree at `root`, across sends.
+export fn compiler_local_path(root: WispPath, commit: WispCommit) -> WispPath {
+    joined_path(root, commit.kept_at())
+}
+
+/// Where a commit's built compiler already stands: on the runner's shared store first, else in the tree at `root`.
+export fn compiler_kept(root: WispPath, commit: WispCommit) -> WispPath? {
+    for at in [compiler_kept_path(commit), compiler_local_path(root, commit)] {
+        if exists(at) { return at }
+    }
+    null
+}
+
+/// The compiler of the commit `word` names, over a tree at `root`: its sources built by `builder` over `store`, and once more
+/// by what that made, so it is the one that commit makes of itself. Made once and kept across sends and, on a runner,
+/// beside every lane's.
+export fn compiler_of(root: WispPath, word: string, builder: WispPath, store: WispPath) -> Result<
+    WispPath,
+    string,
+> {
+    let commit = if exists(joined_path(root, ".git")) { WispCommit.called(word)? } else { WispCommit.standing(root, word)? }
+    let stood = compiler_kept(root, commit)
+    if stood != null { return .Ok(stood!) }
+    let at = commit.laid(root)?
+    let kept = compiler_local_path(root, commit)
+    let _ = compiler_made(at, builder, store, kept)?
+    kept_shared(kept, compiler_kept_path(commit))
+    .Ok(kept)
+}
+
+/// `from` put where the runner keeps a commit's compiler, `to`, whole or not at all; nothing where this is no runner.
+fn kept_shared(from: WispPath, to: string) {
+    if !exists("/w") { return }
+    let said = run_of(
+        "sh",
+        [
+            "-c",
+            "mkdir -p '${dir_of(to)}' && cp '${from}' '${to}.next.\$\$' && chmod +x '${to}.next.\$\$' && mv -f '${to}.next.\$\$' '${to}'",
+        ],
+    ) catch { return }
+    let _ = printed(said)
+}
+
+/// The compiler the sources at `at` make of themselves, put by at `to`: built by `builder` over `store`, and once more by what
+/// that made, so who built it first does not tell in it.
+export fn compiler_made(at: WispPath, builder: WispPath, store: WispPath, to: WispPath) -> Result<
+    WispPath,
+    string,
+> {
+    let first = made_of(at, builder, store, "${to}.first")?
+    made_of(at, first, store, to)
+}
+
+/// The compiler the sources at `at` make, built by `by` over `store` and put by at `to`.
+fn made_of(at: WispPath, by: WispPath, store: WispPath, to: WispPath) -> Result<WispPath, string> {
+    let env = inherited()
+        .with_var("AVRA_STD", joined_path(at, "packages"))
+        .with_var("AVRA_MACHINE_STORE_DIR", store)
+    let building = cmd(tool_at("avra3", by), [joined_path(at, "packages/avra3"), WHOLE]) with { env: env }
+    let built = ended("the compiler of ${at} did not build", building)?
+    put_by(built.out.stdout.trim(), to, built.out.stderr)
+}

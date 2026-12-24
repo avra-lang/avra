@@ -1,0 +1,219 @@
+//! WHETHER WHAT A FILE IMPORTS IS THERE: each `use a.b.{x, y}` within the package resolved to its module — a file by its
+//! path, or a directory below the sources' root — and each name to that module's declaration, with the laws said where
+//! they break: no such module, no such name, or a name kept private from all but the module's own tests. What a module
+//! declares cannot be known while a head of one of its files does not parse, or it holds a generator not yet expanded, so
+//! nothing is said against it then. A module offers its names one at a time, so an import rests on those it takes alone.
+//! An import of another package is held to the same laws over that package's surfaces, beside one more: that the package
+//! stands at all; and only what it exports is taken.
+use @std.engine.encoding.{Encoded}
+use declarations.{AvraRefusal}
+use features.declarations.voices.{private_apart}
+use items.{AvraImport, AvraSourceFile, AvraSurface, AvraVoice}
+use voices.{IMPORTS_FOREIGN_TESTS, IMPORTS_NO_NAME}
+
+/// The modules the written file at `path` belongs to, `root` where its package's sources stand.
+export fn modules_of(path: string, root: string) -> List<string> { modules_named(below(path, root)) }
+
+/// The directory a package's tests stand in: each file under it a test, a program of its own.
+const TESTS: string = "tests"
+
+/// Whether the file at `path` stands in a package's tests.
+export fn in_tests(path: string) -> bool { path.split("/").contains(TESTS) }
+
+/// The written file `file` is, or is made of, and each companion of it among `files`, the written file first: one file
+/// wherever a module's private names are kept apart.
+export fn paired(file: AvraSourceFile, files: List<AvraSourceFile>) -> List<AvraSourceFile> {
+    let origin = file.origin()
+    [origin].concat(files.filter((f) -> f.made_by() != null && f.origin() == origin))
+}
+
+/// `path` below `root`.
+export fn below(path: string, root: string) -> string { if root == "" { path } else { path.strip_prefix(root + "/") ?? path } }
+
+/// The modules a file at `relative` below the root belongs to, as the dotted paths a `use` names them by: the file
+/// itself, then the directory it stands in — the sources' root's, empty, as well.
+fn modules_named(relative: string) -> List<string> {
+    let parts = relative.split("/")
+    let dir = parts.take(parts.length - 1)
+    [dir.concat([parts.last()!.strip_suffix(".av") ?? parts.last()!]).join("."), dir.join(".")]
+}
+
+/// What a module offers by one name: whether a file of it passes the name on, whether one that declares it exports it, and
+/// the written files declaring it, each once.
+@Encoded
+export type AvraOffer = { passed: bool, exported: bool, keeping: List<AvraSourceFile> }
+
+/// What stands at a module's path, whatever name is taken of it: the module of the directory its file stands in, where the
+/// path names a file; whether files stand directly in the directory it names; and whether what they declare can be known.
+@Encoded
+export type AvraModuleStanding = { file_in: string?, directory: bool, known: bool }
+
+/// What the files `files`, read as `surfaces`, offer as one module, by each name.
+export fn offers_of(files: List<AvraSourceFile>, surfaces: List<AvraSurface>) -> Map<
+    string,
+    AvraOffer,
+> {
+    mut out: Map<string, AvraOffer> = {}
+    for i, s in surfaces {
+        for f in s.faces {
+            let own = f.declared.name
+            if own != null {
+                let o = out.get(own!) ?? AvraOffer { passed: false, exported: false, keeping: [] }
+                out
+                    .set(
+                        own!,
+                        o with { exported: o.exported || f.exported, keeping: o.keeping.concat([files[i].origin()]).distinct() },
+                    )
+            }
+            for n in f.brings.filter((n) -> f.passes(n)) {
+                out
+                    .set(
+                        n,
+                        (out.get(n) ?? AvraOffer { passed: false, exported: false, keeping: [] }) with { passed: true },
+                    )
+            }
+        }
+    }
+    out
+}
+
+/// How the file at `path` below `root` reads the module `module` of its own package, `standing` what stands there: as one
+/// of the module's own tests, which read its private names, or as another of its files. Its own tests stand directly in a
+/// directory's tests — the sources root's among them — and the module is that directory or a file standing in it.
+export fn own_reader(path: string, root: string, module: string, standing: AvraModuleStanding) -> AvraReader {
+    let tested? = tested_directory(modules_of(path, root).last()!) else { return AvraReader.Own(false) }
+    AvraReader.Own(module == tested || standing.file_in == tested)
+}
+
+/// The directory whose tests a file homed in `home` stands directly in, as a `use` names it: "" for the sources root's;
+/// none where it stands in no tests.
+fn tested_directory(home: string) -> string? { if home == TESTS { "" } else { home.strip_suffix(".${TESTS}") } }
+
+/// Who reads a module's names: a file of its own package — one of the module's own tests, or not — or a file of
+/// another package.
+export enum AvraReader {
+    Own(tested: bool)
+    Foreign
+}
+
+impl AvraReader {
+    /// Whether it reads what the module keeps private.
+    fn reads_private() -> bool {
+        match self { .Own(tested) -> tested, .Foreign -> false }
+    }
+
+    /// Whether it reads the module's package's tests: a file of that package alone does.
+    fn reads_tests() -> bool {
+        match self { .Own(_) -> true, .Foreign -> false }
+    }
+}
+
+/// The laws the import `i`, item `at` of file `f`, breaks for `reader`, `standing` what stands at its module and `offer`
+/// what it offers by a name: no such module, a name it does not declare, one it keeps from `reader`, or one several of its
+/// files each keep; none where what the module declares cannot be known.
+export fn import_judged(
+    f: int,
+    at: int,
+    reader: AvraReader,
+    i: AvraImport,
+    standing: AvraModuleStanding,
+    offer: fn(string) -> AvraOffer?,
+) -> List<AvraRefusal> {
+    if standing.file_in == null && !standing.directory { return [refusal_at(f, at, no_module(i.package, i.path.join(".")))] }
+    if !standing.known { return [] }
+    let named = [i.package].filter(it != null).map(it!).concat(i.path).join(".")
+    [refusal_at(f, at, v!) for n in i.names for v in [taken(offer(n), named, n, reader, i.hygienic)] if v != null]
+}
+
+/// The law taking `name` from the module `named`, which offers `offer` by it, breaks for `reader`: no declaration of it nor
+/// `export use` passing it on, one it keeps private from `reader` — a hygienic import reads it all — or one private to
+/// each of several of its files, and so no one declaration; none where it is there to take.
+fn taken(offer: AvraOffer?, named: string, name: string, reader: AvraReader, hygienic: bool) -> AvraVoice? {
+    let o? = offer else { return declares_no(named, name) }
+    if o.passed || o.exported || hygienic { return null }
+    if !reader.reads_private() { return keeps_private(named, name) }
+    if o.keeping.length > 1 { private_apart(name, named, o.keeping.map(it.path())) } else { null }
+}
+
+/// The files among `files` below `root` that make the module `module`: those standing directly in the root where it is
+/// empty — a package's own module — else those it names, a file or a directory; a companion with its file.
+export fn module_sources(module: List<string>, files: List<AvraSourceFile>, root: string) -> List<
+    AvraSourceFile,
+> {
+    files.filter(modules_of(it.path(), root).contains(module.join(".")))
+}
+
+/// The place of a file among itself alone. A question asked of one file says each refusal of it here, so a file added or
+/// gone before it moves no question; what asks it of a package's files places them among those (`said_of`).
+export const ITSELF: int = 0
+
+/// `rs`, each said of one file by itself, as refusals of the `f`th file of its package.
+export fn said_of(f: int, rs: List<AvraRefusal>) -> List<AvraRefusal> { rs.map((r) -> r with { file: f }) }
+
+/// The refusal of item `at` of file `f`, said as `voice`.
+export fn refusal_at(f: int, at: int, voice: AvraVoice) -> AvraRefusal { AvraRefusal { file: f, item: at, voice: voice } }
+
+/// The import of `faces` that brings each name they bring, the first standing.
+export fn brought_by(faces: List<AvraFace>) -> Map<string, AvraImport> {
+    mut out: Map<string, AvraImport> = {}
+    for f in faces {
+        let i? = f.import else { continue }
+        for n in f.brings { if !out.has(n) { out.set(n, i) } }
+    }
+    out
+}
+
+// ── voices ──
+
+/// No module of the package `package` — this one's where it is absent — is `module`, the sources' root's where it is
+/// empty.
+export fn no_module(package: string?, module: string) -> AvraVoice {
+    AvraVoice {
+        said: when {
+            package == null && module == "" -> "this package has no file at its sources' root"
+            package == null -> "no module `${module}` in this package"
+            module == "" -> "`${package!}` has no file at its sources' root"
+            _ -> "`${package!}` has no module `${module}`"
+        },
+        help: "a module is a file, or a directory below its sources' root",
+    }
+}
+
+fn declares_no(named: string, name: string) -> AvraVoice { IMPORTS_NO_NAME.said({"named": named, "name": name}) }
+
+/// The law the `use` `i` of another package's tests breaks for `reader`: they are that package's own, and another reads
+/// its library alone — none where `reader` is of the package, or where the package is a tool's site (`site`), whose
+/// tests the tool reads.
+export fn tests_unread(i: AvraImport, reader: AvraReader, site: bool) -> AvraVoice? {
+    if site || reader.reads_tests() || !in_tests(i.path.join("/")) { return null }
+    let package = i.package!
+    IMPORTS_FOREIGN_TESTS
+        .said(
+            {
+                "module": [package].concat(i.path).join("."),
+                "package": package,
+                "names": i.names.join(", "),
+            },
+        )
+}
+
+fn keeps_private(named: string, name: string) -> AvraVoice {
+    AvraVoice {
+        said: "`${named}` keeps `${name}` private",
+        help: "only its module's own tests read a private name; `export` it to share it",
+    }
+}
+
+export fn no_package(package: string) -> AvraVoice {
+    AvraVoice {
+        said: "no package `${package}` stands here",
+        help: "a `use` names a package by the name its manifest gives it",
+    }
+}
+
+export fn unscoped(package: string) -> AvraVoice {
+    AvraVoice {
+        said: "`${package}` is one word, and a package is named by its scope and its name: `@scope.name`",
+        help: "name the package as its manifest does, its scope first — `use @std.text.{from_codepoint}`",
+    }
+}

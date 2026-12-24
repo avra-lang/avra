@@ -1,0 +1,181 @@
+//! WHAT A VALUE THE PROCESS KEEPS ASKED IS ASKED BY EVERY QUESTION THAT READS IT. A `once fn`'s value, a const's, a
+//! context's default and an entry's named instance are made once, inside whichever question reads them first, and what
+//! they read as they were made would be that question's read alone. So while one is made, what it reads, the rows it
+//! writes and the blobs it keeps are kept beside it, as a frame's are, under the id of its unit (runtime/avra_units.c);
+//! and a question that read it takes them for its own as it closes, whoever read it first. Where a read of it moves, or
+//! another engine begins to work, the process lets the value go, and its next reader makes it anew. One the entry's own run
+//! bound has no maker to run again: its readers are told the reads it was made by, so none of them stands once one moved.
+//! A value that read nothing costs nothing here.
+use @std.engine.hash.{EngineHash}
+
+/// What one making of a kept value read: which making it was, the engine it was made under, and, of each engine it asked,
+/// what it read, wrote and kept there.
+type EngineKept = { serial: int, under: int, parts: Cell<List<EngineKeptPart>> = Cell.new([]) }
+
+type EngineKeptPart = { engine: Engine, frame: EngineFrame }
+
+/// The code a question ran, its level closed: the key of its set, and the units of the kept values it read.
+type EngineRanLevel = { set: EngineHash?, kept: List<int> }
+
+/// What each kept value was made by, by its unit's id: those that read something alone.
+once fn kept_values() -> Cell<Map<int, EngineKept>> { Cell.new({}) }
+
+/// Whether any value this process keeps read something as it was made: most programs hold none.
+fn asked_while_kept() -> bool { !kept_values().get().is_empty() }
+
+/// How many kept values this process let go: what a level of units was closed into holds till one more goes.
+once fn kept_gone() -> Cell<int> { Cell.new(0) }
+
+extern fn avra_engine_units_making_now() -> int
+extern fn avra_engine_units_making_serial() -> int
+extern fn avra_engine_units_unkept()
+extern fn avra_engine_units_is_made(id: int) -> int
+extern fn avra_engine_units_made_of(id: int, after: int) -> int
+extern fn avra_engine_units_read_in(at: int, id: int) -> int
+extern fn avra_engine_units_forgotten(id: int) -> int
+
+/// Whether the unit `id` is that of a value the process keeps.
+fn is_kept_unit(id: int) -> bool { avra_engine_units_is_made(id) == 1 }
+
+impl EngineKept {
+    /// The frame of what it read of `engine`, made where it read nothing there yet.
+    fn frame_of(engine: Engine) -> EngineFrame {
+        let known = self.parts.get().find(it.engine.id == engine.id)
+        if known != null { return known!.frame }
+        let part = EngineKeptPart { engine: engine, frame: EngineFrame { asking: null } }
+        self.parts.push(part)
+        part.frame
+    }
+
+    /// Whether everything it read of `engine` is answered there as it was.
+    fn stands_in(engine: Engine) -> bool {
+        self
+            .parts
+            .get()
+            .all(
+                (p) -> p.engine.id != engine.id ||
+                    p.frame.reads.get().all((r) -> engine.held_answer(r.question) == r.saw),
+            )
+    }
+
+    /// Whether it read a relation's rows in `engine`.
+    fn rows_read(engine: Engine) -> bool {
+        self
+            .parts
+            .get()
+            .any(
+                (p) -> p.engine.id == engine.id &&
+                    p.frame.reads.get().any(is_place_key(it.question) && it.question != WROTE),
+            )
+    }
+}
+
+impl Engine {
+    /// The frame of the value being made here, which what is read now is a read of too; none where none is being made.
+    fn making() -> EngineFrame? {
+        let id = avra_engine_units_making_now()
+        if id == 0 { return null }
+        let serial = avra_engine_units_making_serial()
+        let known = kept_values().get().get(id)
+        if known != null && known!.serial == serial { return known!.frame_of(self) }
+        let kept = EngineKept { serial: serial, under: self.asked_under() }
+        kept_values().put(id, kept)
+        kept.frame_of(self)
+    }
+
+    /// The engine whose code asks this one: the one it serves, or the one that serves, else itself.
+    fn asked_under() -> int { self.serving.get().last()?.asked_under() ?? self.id }
+
+    /// The question known as `key`, answering `answer`, read by the question asking, if any, and by the value being made
+    /// here, where one is: `open` the frame it rests on where it is on a cycle not closed, none where it is held.
+    fn read_resting(key: EngineHash, answer: EngineHash, open: int?) {
+        self.making_read(key, answer, open)
+        let frame? = self.frames.get().last() else {
+            let around? = self.serving.get().last() else { return }
+            return around.read_through(self, key, answer)
+        }
+        let at? = open else { return frame.read(key, answer) }
+        frame.rested(at)
+        frame.read(key, ON_CYCLE)
+    }
+
+    /// The question known as `key`, answering `answer`, read by the value being made here, where one is. One that rests on
+    /// a cycle not closed, `open` its frame, is no value to keep: what it was made of may be answered otherwise yet.
+    fn making_read(key: EngineHash, answer: EngineHash, open: int?) {
+        let making? = self.making() else { return }
+        if open != null { avra_engine_units_unkept() }
+        making.read(key, answer)
+    }
+
+    /// What each kept value of the units `ids` was made by, read by the question closing; and one made of what moved
+    /// meanwhile let go.
+    fn kept_read(ids: List<int>) {
+        let frame? = self.frames.get().last() else { return }
+        for id in ids {
+            let kept? = kept_values().get().get(id) else { continue }
+            self.kept_into(kept, frame)
+            if !kept.stands_in(self) { kept_forgotten(id) }
+        }
+    }
+
+    /// What `kept` was made by, read, written and kept by the question of `frame`: a row or a blob it has already is not
+    /// taken twice.
+    fn kept_into(kept: EngineKept, frame: EngineFrame) {
+        for p in kept.parts.get() {
+            if p.engine.id != self.id {
+                self.kept_through(p)
+                continue
+            }
+            for r in p.frame.reads.get() { frame.read(r.question, r.saw) }
+            for f in p.frame.rows.get() { if !frame.rows.get().contains(f) { frame.rows.push(f) } }
+            for h in p.frame.kept.get() { if !frame.kept.get().contains(h) { frame.kept.push(h) } }
+        }
+    }
+
+    /// What a kept value read of another engine, read through it; one closed can be asked nothing, so what rests on it is
+    /// this run's alone.
+    fn kept_through(part: EngineKeptPart) {
+        if !part.engine.open.get() { return self.not_kept() }
+        for r in part.frame.reads.get() { self.read_through(part.engine, r.question, r.saw) }
+    }
+
+    /// The kept values made under another engine let go, as this one begins to work: what they asked is answered here now.
+    fn kept_of_others() {
+        for id, kept in kept_values().get() { if kept.under != self.id { kept_forgotten(id) } }
+    }
+
+    /// The kept values made of an answer this engine holds no more let go; where it was told of a change, `told`, those that
+    /// read its rows too, which are brought back as they are asked.
+    fn kept_moved(told: bool) {
+        for id, kept in kept_values().get() {
+            if !kept.stands_in(self) || told && kept.rows_read(self) { kept_forgotten(id) }
+        }
+    }
+
+    /// The kept values made of an answer of this engine let go: it answers no more.
+    fn kept_closed() {
+        for id, kept in kept_values().get() {
+            if kept.under == self.id || kept.parts.get().any(it.engine.id == self.id) { kept_forgotten(id) }
+        }
+    }
+}
+
+/// The value of the unit `id` let go, and each made of it, their next readers making them anew. A question open now that
+/// read it takes what it was made by first, since the value is not there to tell it as it closes. One the entry's run bound
+/// stays.
+fn kept_forgotten(id: int) {
+    let kept = kept_values().get().get(id)
+    if kept != null {
+        for e in working().get().distinct_by(it.id) {
+            for f in e.frames.get() { if avra_engine_units_read_in(f.ran.get(), id) == 1 { e.kept_into(kept!, f) } }
+        }
+    }
+    if avra_engine_units_forgotten(id) == 0 { return }
+    kept_values().set(kept_values().get().filter(it.key != id))
+    kept_gone().set(kept_gone().get() + 1)
+    mut on = avra_engine_units_made_of(id, 0)
+    while on != 0 {
+        kept_forgotten(on)
+        on = avra_engine_units_made_of(id, on)
+    }
+}

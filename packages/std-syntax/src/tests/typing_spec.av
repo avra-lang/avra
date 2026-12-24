@@ -1,0 +1,937 @@
+// Types declared on rules and solved once: literals typed by their rule, a definition's type reaching each reference,
+// a constructor's argument flowing to a binder, a pass-through rule typed as its part, and a clash said where its
+// constraint could not hold.
+use @std.test.{same}
+use pattern.{run, whitespace}
+use notation.{constraint}
+use shape.{SyntaxShape, fold, left, ref, shape}
+use syntax.{SyntaxNarrows, SyntaxSpells, rule, syntax, token}
+use typing.{types_refused, unspelled}
+use terms.{SyntaxMember, SyntaxShapeOf, SyntaxTypeFacts, lift, row}
+use types.{SyntaxHead, SyntaxType, head_named, scheme_type, text_type}
+
+syntax Typed {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token word {
+        pattern: run(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "abcdefghijklmnopqrstuvwxyz",
+        )
+    }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule prog { shape: shape { stmt* } }
+    rule stmt { shape: shape { let_ | for_ | if_ | fn_ | ret | quoted | value } }
+    rule quoted { shape: shape { "quote" block }, opaque: true }
+    rule fn_ { shape: shape { "fn" ":" ty block }, types: [constraint { ret.value <: ty }] }
+    rule ret { shape: shape { "return" value } }
+    rule let_ { shape: shape { "let" bound:word (":" ty)? "=" value }, defines: ["bound"], types: [constraint { bound = value }, constraint { bound = ty }] }
+    rule for_ { shape: shape { "for" bound:word "in" value block }, scope: true, defines: ["bound"], types: [constraint { value = List<A> }, constraint { bound = A }] }
+    rule if_ { shape: shape { "if" value block }, types: [constraint { value = bool }] }
+    rule block { shape: shape { "{" stmt* "}" }, scope: true }
+    rule ty { shape: shape { word ("<" ty ">")? }, spells: SyntaxSpells { name: "word", args: "ty" }, types: [constraint { it = written }] }
+    rule value {
+        shape: shape { number | yes:"true" | no:"false" | list | name:word }
+        refers: ["name"]
+        types: [
+            constraint { number ?= int },
+            constraint { yes ?= bool },
+            constraint { no ?= bool },
+            constraint { it = number },
+            constraint { it = yes },
+            constraint { it = no },
+            constraint { it = list },
+            constraint { it = name },
+        ]
+    }
+    rule list { shape: shape { "[" value* "]" }, types: [constraint { it = List<A> }, constraint { value = A }] }
+}
+
+/// `text` typed: each name defined, with its type; then each clash, at its node's text.
+fn typed(text: string) -> string {
+    let t = Typed.compiled().parsed(text)
+    if t.broken() { return "broken" }
+    let solved = t.typed(Typed.scoping(), Typed.typing())
+    let bound = [e for e in 0..t.count() if t.rule_of(e) != null && Typed.rules[t.rule_of(e)!].name == "value"]
+    let shown = bound.map((e) -> "${t.text_of(e)}: ${solved.type_of(e)}").join(", ")
+    let misses = solved
+        .misses
+        .map((m) -> "`${t.text_of(m.at)}`: ${m.mismatch.left} vs ${m.mismatch.right}")
+        .join("; ")
+    if misses == "" { shown } else { "${shown} | ${misses}" }
+}
+
+/// What `Typed`'s assembly refuses of how it spells types, its rule `name` spelling as `spells` says.
+fn respelled(name: string, spells: SyntaxSpells?) -> List<string> {
+    unspelled(Typed.rules.map((r) -> if r.name == name { r with { spells: spells } } else { r }))
+}
+
+spec "typing — declared on rules, solved once" {
+    then "literals, and a list of them" {
+        same(typed("1 true [1 2]"), "1: int, true: bool, 1: int, 2: int, [1 2]: List<int>")
+    }
+    then "a definition's type reaches every reference" {
+        same(typed("let a = 1 a"), "1: int, a: int")
+    }
+    then "a constructor's argument flows to a binder" {
+        same(typed("for x in [true] { x }"), "true: bool, [true]: List<bool>, x: bool")
+    }
+    then "a written type is the term it spells, and a value must agree with it" {
+        same(
+            typed("let a: List<int> = [true]"),
+            "true: int, [true]: List<int> | `true`: bool vs int",
+        )
+    }
+    then "a literal takes the type its context wants, and is said where it cannot be that type" {
+        same(typed("if 1 { }"), "1: bool | `1`: int vs bool")
+    }
+    then "a name nothing defines stays open" {
+        same(typed("gone"), "gone: '_")
+    }
+}
+
+spec "typing — attacked" {
+    then "an inner definition shadows an outer one of its name, inside its scope only" {
+        same(
+            typed("let a = 1 for x in [true] { let a = true a } a"),
+            "1: int, true: bool, [true]: List<bool>, true: bool, a: bool, a: int",
+        )
+    }
+    then "an `unless` naming no part is refused" {
+        same(
+            types_refused(
+                ["r"],
+                [SyntaxShape.Ref("word")],
+                [[constraint { it = word unless nosuch }, constraint { it = word unless word }]],
+            )
+                .join(" / "),
+            "in `r`, `unless nosuch` names no part of its shape",
+        )
+    }
+    then "a rule read as a written type that spells none is refused" {
+        same(
+            respelled("ty", null).join(" / "),
+            "rule `ty` is read as a written type, so it spells one: give it `spells`",
+        )
+    }
+    then "a rule a spelling rule holds as a type of its own that spells none is refused" {
+        same(
+            respelled("let_", SyntaxSpells { of: "value" }).join(" / "),
+            "rule `value` is read as a written type, so it spells one: give it `spells`",
+        )
+    }
+    then "a `spells` part that is no part of its rule, or that reaches through a token, is refused" {
+        same(
+            "${respelled("ty", SyntaxSpells { name: "wrod", args: "ty" }).join(" / ")} | ${respelled("ty", SyntaxSpells { name: "word", args: "word.x" }).join(" / ")}",
+            "in rule `ty`, `spells.name` names `wrod`, which is no part of it | in rule `ty`, `spells.args` names `word.x`, but no rule stands at `word` to reach through",
+        )
+    }
+}
+
+syntax Ops {
+    start: e
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule e { shape: fold(ref(atom), [left(["<"]), left(["+"])]), types: [constraint { it = atom unless operator }] }
+    rule atom { shape: shape { number }, types: [constraint { it = int }] }
+}
+
+spec "typing — a fold" {
+    then "a node is its operand only where no operator stands in it" {
+        let t = Ops.compiled().parsed("1 < 2 + 3")
+        let solved = t.typed(Ops.scoping(), Ops.typing())
+        same("${solved.type_of(t.root())} ${solved.misses.length}", "'_ 0")
+    }
+    then "and with none, its operand's type" {
+        let t = Ops.compiled().parsed("7")
+        same(t.typed(Ops.scoping(), Ops.typing()).type_of(t.root()), "int")
+    }
+}
+
+spec "typing — literals default" {
+    then "a literal meeting a type no literal defaults to fills it" {
+        same(
+            typed("let a: Name = 1 for x in [a 2] { x }"),
+            "1: Name, a: Name, 2: Name, [a 2]: List<Name>, x: Name",
+        )
+    }
+    then "two literals of two defaults in one list: the second is said" {
+        same(typed("[1 true]"), "1: int, true: int, [1 true]: List<int> | `true`: bool vs int")
+    }
+}
+
+syntax Seats {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token word {
+        pattern: run(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "abcdefghijklmnopqrstuvwxyz",
+        )
+    }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule prog { shape: shape { let_* } }
+    rule let_ { shape: shape { "let" bound:word ":" ty "=" value }, defines: ["bound"], types: [constraint { bound = ty }, constraint { value <: ty }] }
+    rule ty { shape: shape { word ("<" ty ">")? nullable:"?"? }, spells: SyntaxSpells { name: "word", args: "ty", nullable: "nullable" }, types: [constraint { it = written }] }
+    rule list { shape: shape { "[" value* "]" }, types: [constraint { it ?= List<A> }, constraint { value = A }] }
+    rule value {
+        shape: shape { number | yes:"true" | nil:"null" | list | name:word }
+        refers: ["name"]
+        types: [
+            constraint { number ?= int },
+            constraint { yes ?= bool },
+            constraint { it = number },
+            constraint { it = yes },
+            constraint { nil ?= A? },
+            constraint { it = nil },
+            constraint { it = list },
+            constraint { it = name },
+        ]
+    }
+}
+
+/// `text`'s seats judged: each clash, at its node's text.
+fn seated(text: string) -> string {
+    let t = Seats.compiled().parsed(text)
+    if t.broken() { return "broken" }
+    let misses = t
+        .typed(Seats.scoping(), Seats.typing())
+        .misses
+        .map((m) -> "`${t.text_of(m.at)}`: ${m.mismatch.left} vs ${m.mismatch.right}")
+        .join("; ")
+    if misses == "" { "none" } else { misses }
+}
+
+spec "typing — seats" {
+    then "a value fills a nullable seat of its type, and a null fills any nullable seat" {
+        same(seated("let a: int = 1 let b: int? = a let c: int? = 2 let d: int? = null"), "none")
+    }
+    then "a nullable does not fill a seat that is not, and a value of another type fills nothing" {
+        same(
+            seated("let a: int? = null let b: int = a let c: bool = 1"),
+            "`a`: int? vs int; `1`: int vs bool",
+        )
+    }
+}
+
+spec "typing — fitting inside a constructor" {
+    then "a list literal fills a list seat element by element, a value a nullable element" {
+        same(seated("let a: int = 1 let b: List<int?> = [a null]"), "none")
+    }
+}
+
+syntax Arith {
+    start: e
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule e {
+        shape: fold(
+            ref(atom),
+            [
+                left(["<", ">"], types: [constraint { operand = A }, constraint { it = bool }]),
+                left(
+                    ["+"],
+                    joins: [">>"],
+                    types: [constraint { operand = int }, constraint { it = int }],
+                ),
+            ],
+        )
+        types: [constraint { it = atom unless operator }]
+    }
+    rule atom {
+        shape: shape { number | yes:"true" }
+        types: [
+            constraint { number ?= int },
+            constraint { yes ?= bool },
+            constraint { it = number },
+            constraint { it = yes },
+        ]
+    }
+}
+
+/// `text`'s type, then each clash at its node's text.
+fn arith(text: string) -> string {
+    let t = Arith.compiled().parsed(text)
+    if t.broken() { return "broken" }
+    let s = t.typed(Arith.scoping(), Arith.typing())
+    let misses = s
+        .misses
+        .map((m) -> "`${t.text_of(m.at)}`: ${m.mismatch.left} vs ${m.mismatch.right}")
+        .join("; ")
+    "${s.type_of(t.root())}${if misses == "" { "" } else { " | ${misses}" }}"
+}
+
+spec "typing — operators, declared on their tiers" {
+    then "an operation is typed by its operator's tier: a comparison answers bool, an addition its operands' int" {
+        same("${arith("1 < 2 + 3")} / ${arith("1 + 2")} / ${arith("7")}", "bool / int / int")
+    }
+    then "a join is typed by its own tier, never as the comparison its first token is" {
+        same(arith("1 >> 2"), "int")
+    }
+    then "a comparison's operands are one type, and an addition's must be ints" {
+        same(
+            "${arith("1 < true")} / ${arith("true + 1")}",
+            "bool | `true`: bool vs int / int | `true`: bool vs int",
+        )
+    }
+}
+
+syntax Rows {
+    start: rows
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule rows { shape: shape { cell % "|" } }
+    rule cell { shape: fold(ref(atom), [left(["+"])]), types: [constraint { it = atom unless operator }] }
+    rule bits {
+        shape: fold(
+            ref(atom),
+            [left(["|"], types: [constraint { operand = int }, constraint { it = int }])],
+        )
+    }
+    rule atom {
+        shape: shape { word | number | "(" bits ")" }
+        types: [
+            constraint { word ?= string },
+            constraint { number ?= int },
+            constraint { it = word },
+            constraint { it = number },
+            constraint { it = bits },
+        ]
+    }
+}
+
+spec "typing — an operator is its fold's" {
+    then "a token another rule reads as a separator is never typed as an operator of the same spelling" {
+        let t = Rows.compiled().parsed("a | b")
+        same("${t.broken()} ${t.typed(Rows.scoping(), Rows.typing()).misses.length}", "false 0")
+    }
+}
+
+spec "typing — names from outside" {
+    then "a reference no scope defines takes the term its name is given from outside, and is held to it" {
+        let t = Typed.compiled().parsed("if gone { } if kept { }")
+        let s = t
+            .typed_with(
+                Typed.scoping(),
+                Typed.typing(),
+                (n) -> if n == "gone" { text_type("int", []) } else { null },
+            )
+        same(
+            s
+                .misses
+                .map((m) -> "`${t.text_of(m.at)}`: ${m.mismatch.left} vs ${m.mismatch.right}")
+                .join("; "),
+            "`if gone { }`: int vs bool",
+        )
+    }
+    then "a generic one is fresh at each use" {
+        let t = Typed.compiled().parsed("let a: int = pick let b: bool = pick")
+        let s = t
+            .typed_with(
+                Typed.scoping(),
+                Typed.typing(),
+                (n) -> if n == "pick" { text_type("'t", []) } else { null },
+            )
+        same("${s.misses.length}", "0")
+    }
+}
+
+syntax Calls {
+    start: e
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule e { shape: shape { atom step* }, types: [constraint { it = atom unless step }, constraint { it = last when step }] }
+    rule step {
+        shape: shape { "(" arg % "," ")" | dot:"." field:word | sized:"#" | "?" pick:word }
+        types: [
+            constraint { before <~ fn<arg..., it> unless dot, sized, pick },
+            constraint { it = member(before, field) when dot },
+            constraint { it = member(before, "size") when sized },
+            constraint { before = it when pick },
+            constraint { member(it, pick) <~ it when pick },
+        ]
+    }
+    rule arg { shape: shape { atom }, types: [constraint { it = atom }] }
+    rule atom { shape: shape { word | number }, refers: ["word"], types: [constraint { number ?= int }, constraint { it = word }, constraint { it = number }] }
+}
+
+syntax Methods {
+    start: e
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule e { shape: shape { atom step* }, types: [constraint { it = atom unless step }, constraint { it = last when step }] }
+    rule step {
+        shape: shape { "." field:word "(" arg % "," ")" }
+        types: [constraint { method(before, field) <~ fn<arg..., it> }]
+    }
+    rule arg { shape: shape { atom }, types: [constraint { it = atom }] }
+    rule atom { shape: shape { word | number }, refers: ["word"], types: [constraint { number ?= int }, constraint { it = word }, constraint { it = number }] }
+}
+
+/// `text`'s type, its names from `outside`; then each clash.
+fn called(text: string, outside: fn(string) -> string?, facts: SyntaxTypeFacts = SyntaxTypeFacts {}) -> string {
+    let t = Calls.compiled().parsed(text)
+    if t.broken() { return "broken" }
+    let s = t.typed_with(Calls.scoping(), Calls.typing(), (n) -> type_named(outside, n), facts)
+    let misses = s
+        .misses
+        .map((m) -> "`${t.text_of(m.at)}`: ${m.mismatch.left} vs ${m.mismatch.right}")
+        .join("; ")
+    "${s.type_of(t.root())}${if misses == "" { "" } else { " | ${misses}" }}"
+}
+
+spec "typing — a chain's steps" {
+    then "a call is its callee's answer, each step reading what stands before it" {
+        same(
+            called("f(1)(2)", (n) -> if n == "f" { "fn<int, fn<int, bool>>" } else { null }),
+            "bool",
+        )
+    }
+    then "an argument of another type is said at its call" {
+        same(
+            called(
+                "f(x)",
+                (n) -> when {
+                    n == "f" -> "fn<bool, int>"
+                    n == "x" -> "int"
+                    _ -> null
+                },
+            ),
+            "'_ | `(x)`: fn<bool, int> vs fn<int, …>",
+        )
+    }
+}
+
+spec "typing — a call is a seat" {
+    then "an argument fills a nullable seat; a callee's seats past those passed are taken only where defaulted" {
+        let outside = (n: string) -> when {
+            n == "f" -> "fn<int?, bool>"
+            n == "g" -> "fn<int, opt<int>, bool>"
+            n == "h" -> "fn<int, int, bool>"
+            n == "x" -> "int"
+            _ -> null
+        }
+        let facts = SyntaxTypeFacts {
+            defaulted: head_named("opt"),
+            lifts: [lift("'t", "opt<'t>", direct: true)],
+        }
+        same(
+            "${called("f(x)", outside, facts)} / ${called("g(x)", outside, facts)} / ${called("g(x, x)", outside, facts)} / ${called("h(x)", outside, facts)}",
+            "bool / bool / bool / '_ | `(x)`: fn<int, int, bool> vs fn<int, …>",
+        )
+    }
+    then "more arguments than seats, or one of another type, is said" {
+        let outside = (n: string) -> when {
+            n == "f" -> "fn<int, bool>"
+            n == "x" -> "int"
+            n == "y" -> "string"
+            _ -> null
+        }
+        same(
+            "${called("f(x, x)", outside)} / ${called("f(y)", outside)}",
+            "'_ | `(x, x)`: fn<int, bool> vs fn<int, int, …> / '_ | `(y)`: fn<int, bool> vs fn<string, …>",
+        )
+    }
+}
+
+spec "typing — a read sees a name's shape" {
+    then "a value of a named fn type is called as its shape, its parameters the name's own arguments" {
+        let t = Calls.compiled().parsed("h(x)")
+        let outside = (n: string) -> when {
+            n == "h" -> "Handler<int>"
+            n == "x" -> "int"
+            _ -> null
+        }
+        let shapes = {"Handler": SyntaxShapeOf { ty: scheme_type("fn<'t, bool>", ["'t"]) }}
+        let s = t
+            .typed_with(
+                Calls.scoping(),
+                Calls.typing(),
+                (n) -> type_named(outside, n),
+                SyntaxTypeFacts { shapes: (n) -> shapes.get(n.name()) },
+            )
+        same("${s.type_of(t.root())} ${s.misses.length}", "bool 0")
+    }
+}
+
+spec "typing — lifts" {
+    then "a value fills a seat of what it lifts into, and only what it lifts from" {
+        let t = Calls.compiled().parsed("h(x)")
+        let outside = (n: string) -> when {
+            n == "h" -> "fn<Result<int, string>, bool>"
+            n == "x" -> "int"
+            _ -> null
+        }
+        let facts = SyntaxTypeFacts { lifts: [lift("'t", "Result<'t, 'e>")] }
+        let lifted = t
+            .typed_with(Calls.scoping(), Calls.typing(), (n) -> type_named(outside, n), facts)
+            .misses
+            .length
+        let wrong = (n: string) -> when {
+            n == "h" -> "fn<Result<int, string>, bool>"
+            n == "x" -> "bool"
+            _ -> null
+        }
+        let refused = t
+            .typed_with(Calls.scoping(), Calls.typing(), (n) -> type_named(wrong, n), facts)
+            .misses
+            .length
+        let unlifted = t
+            .typed_with(Calls.scoping(), Calls.typing(), (n) -> type_named(outside, n))
+            .misses
+            .length
+        let open = (n: string) -> when {
+            n == "h" -> "fn<Result<int, string>, bool>"
+            _ -> null
+        }
+        let kept = t.typed_with(Calls.scoping(), Calls.typing(), (n) -> type_named(open, n), facts)
+        same(
+            "${lifted} ${refused} ${unlifted} ${kept.terms.spelled(kept.slots[[i for i in 0..t.count() if t.text_of(i) == "x"][0]])}",
+            "0 1 1 '_",
+        )
+    }
+}
+
+/// A seat filled by a value that names its own type's member: `h(.err(1))`.
+syntax Made {
+    start: e
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule e { shape: shape { callee:word "(" made ")" }, refers: ["callee"], types: [constraint { callee <~ fn<made, it> }] }
+    rule made { shape: shape { "." word "(" arg ")" }, types: [constraint { method(it, word) <~ fn<arg, it> }] }
+    rule arg { shape: shape { word | number }, refers: ["word"], types: [constraint { number ?= int }, constraint { it = word }, constraint { it = number }] }
+}
+
+spec "typing — a value its own member makes" {
+    then "takes a lifting seat's type where nothing else tells it, so its member's seats are held" {
+        let outside = (n: string) -> when {
+            n == "h" -> "fn<Result<int, string>, bool>"
+            n == "x" -> "string"
+            _ -> null
+        }
+        let result = {
+            "err": SyntaxMember { ty: text_type("fn<Result<'t, 'e>, 'e, Result<'t, 'e>>", []) },
+        }
+        let facts = SyntaxTypeFacts {
+            lifts: [lift("'t", "Result<'t, 'e>")],
+            members: (t, n) -> [m! for m in [{"Result": result}.get(t.name())?.get(n)] if m != null],
+        }
+        let shown = ["h(.err(1))", "h(.err(x))"]
+            .map(
+                (text) -> {
+                    let t = Made.compiled().parsed(text)
+                    let s = t
+                        .typed_with(Made.scoping(), Made.typing(), (n) -> type_named(outside, n), facts)
+                    "${s.type_of(t.root())} ${s.misses.map(".${it.mismatch.member} takes ${it.mismatch.unseated?.takes ?? "-"}, given ${it.mismatch.unseated?.value ?? "-"}").join("; ")}"
+                },
+            )
+        same(shown.join(" / "), "bool .err takes `string`, given `int` / bool ")
+    }
+}
+
+spec "typing — inner parts" {
+    then "a node holds the parts it reads of the nodes below it it owns, and none a nearer owner holds" {
+        let t = Typed.compiled().parsed("fn : int { return true fn : bool { return 1 } return 2 }")
+        let solved = t.typed(Typed.scoping(), Typed.typing())
+        same(
+            solved.misses.map("${it.mismatch.left} vs ${it.mismatch.right}").join("; "),
+            "bool vs int; int vs bool",
+        )
+    }
+}
+
+spec "typing — a template's inner parts" {
+    then "are never an owner's around it" {
+        let t = Typed.compiled().parsed("fn : int { quote { return true } return 2 }")
+        let solved = t.typed(Typed.scoping(), Typed.typing())
+        same(solved.misses.map("${it.mismatch.left} vs ${it.mismatch.right}").join("; "), "")
+    }
+}
+
+spec "typing — members" {
+    then "a member is its type's, over the receiver's arguments — a field, a method called, one known only once defaulted" {
+        let box = {
+            "v": SyntaxMember { ty: text_type("fn<Box<'t>, 't>", []), property: true },
+            "get": SyntaxMember { ty: text_type("fn<Box<'t>, 't>", []) },
+        }
+        let facts = SyntaxTypeFacts {
+            members: (t, n) -> [m! for m in [
+                {"Box": box, "int": {"neg": SyntaxMember { ty: text_type("fn<int, int>", []) }}}
+                    .get(t.name())?.get(n),
+            ] if m != null],
+        }
+        let outside = (n: string) -> if n == "b" { "Box<bool>" } else { null }
+        let shown = ["b.v", "b.get()", "5.neg()", "b.gone"]
+            .map(
+                (text) -> {
+                    let t = Calls.compiled().parsed(text)
+                    let s = t
+                        .typed_with(Calls.scoping(), Calls.typing(), (n) -> type_named(outside, n), facts)
+                    "${s.type_of(t.root())}"
+                },
+            )
+        same(shown.join(" "), "bool bool int '_")
+    }
+}
+
+spec "typing — a member named by the notation" {
+    then "a member a constraint names by its word is read as one a part names" {
+        let facts = SyntaxTypeFacts {
+            members: (t, n) -> if t == head_named("Box") && n == "size" { [SyntaxMember { ty: text_type("fn<Box<'t>, int>", []), property: true }] } else { [] },
+        }
+        same(called("b#", (n) -> if n == "b" { "Box<bool>" } else { null }, facts), "int")
+    }
+}
+
+spec "typing — a member read through a shape" {
+    then "a type with a declared shape answers a read its own members lack from its shape, over the name's arguments" {
+        let facts = SyntaxTypeFacts {
+            members: (t, n) -> if t == head_named("Box") && n == "size" { [SyntaxMember { ty: text_type("fn<Box<'t>, 't>", []), property: true }] } else { [] },
+            shapes: (n) -> if n == head_named("Crate") { SyntaxShapeOf { ty: scheme_type("Box<'t>", ["'t"]) } } else { null },
+        }
+        same(called("b#", (n) -> if n == "b" { "Crate<int>" } else { null }, facts), "int")
+    }
+}
+
+spec "typing — an absent member" {
+    then "a read of a member a type known whole lacks is said — one read into the node that reads it too; of a type not known whole, never" {
+        let box = {"v": SyntaxMember { ty: text_type("fn<Box<'t>, 't>", []), property: true }}
+        let outside = (n: string) -> when {
+            n == "b" -> "Box<bool>"
+            n == "c" -> "Other"
+            _ -> null
+        }
+        let facts = SyntaxTypeFacts {
+            members: (t, n) -> [m! for m in [{"Box": box}.get(t.name())?.get(n)] if m != null],
+            complete: (t) -> t == head_named("Box"),
+        }
+        let absent = ["b.v", "b.gone", "c.gone", "b?gone"]
+            .map(
+                (text) -> {
+                    let t = Calls.compiled().parsed(text)
+                    t
+                        .typed_with(Calls.scoping(), Calls.typing(), (n) -> type_named(outside, n), facts)
+                        .absent
+                        .map("${it.type}.${it.name}")
+                        .join(",")
+                },
+            )
+        same(absent.join(" / "), " / Box<bool>.gone /  / Box<bool>.gone")
+    }
+    then "a call of a method a type known whole lacks is said, as a read of it is" {
+        let facts = SyntaxTypeFacts {
+            members: (t, n) -> if t == head_named("Box") && n == "v" { [SyntaxMember { ty: text_type("fn<Box<'t>, 't>", []), property: true }] } else { [] },
+            complete: (t) -> t == head_named("Box"),
+        }
+        let t = Methods.compiled().parsed("b.gone(1)")
+        same(
+            t
+                .typed_with(
+                    Methods.scoping(),
+                    Methods.typing(),
+                    (n) -> type_named((w) -> if w == "b" { "Box<bool>" } else { null }, n),
+                    facts,
+                )
+                .absent
+                .map("${it.type}.${it.name}")
+                .join(","),
+            "Box<bool>.gone",
+        )
+    }
+}
+
+spec "typing — a constraint naming what is not there" {
+    then "an inner part of no rule, an inner part its rule lacks, and a member read by no part are each refused" {
+        same(
+            types_refused(
+                ["r", "s"],
+                [SyntaxShape.Ref("word"), SyntaxShape.Ref("word")],
+                [
+                    [
+                        constraint { nope.word <: it },
+                        constraint { s.nosuch <: it },
+                        constraint { it = member(word, nosuch) },
+                        constraint { s.word <: it },
+                        constraint { it = member(word, word) },
+                    ],
+                    [],
+                ],
+            )
+                .join(" / "),
+            "in `r`, `nope.word` names no rule / in `r`, `s.nosuch` names no part of `s` / in `r`, `member(…, nosuch)` names no part of its shape",
+        )
+    }
+}
+
+syntax Narrowed {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule prog { shape: shape { stmt* }, scope: true }
+    rule stmt { shape: shape { let_ | if_ | quit | use_ } }
+    rule let_ { shape: shape { "let" bound:word "=" "maybe" }, defines: ["bound"], types: [constraint { bound = int? }] }
+    rule if_ {
+        shape: shape { "if" test "{" then:stmt* "}" ("else" "{" otherwise:stmt* "}")? }
+        narrows: SyntaxNarrows { test: "test", yes: "then", no: "otherwise" }
+    }
+    rule test { shape: fold(ref(atom), [left(["is", "isnt"], present: ["isnt"], absent: ["is"])]) }
+    rule atom { shape: shape { name:word | nil:"none" }, refers: ["name"], absence: "nil", types: [constraint { it = name }] }
+    rule quit { shape: shape { "quit" }, exits: true }
+    rule use_ { shape: shape { "use" atom }, types: [constraint { atom = int }] }
+}
+
+/// `text` typed by `Narrowed`: each clash, as its two types.
+fn narrowed(text: string) -> string {
+    let t = Narrowed.compiled().parsed(text)
+    if t.broken() { return "broken" }
+    let misses = t.typed(Narrowed.scoping(), Narrowed.typing()).misses
+    if misses.is_empty() { "none" } else { misses.map("${it.mismatch.left} vs ${it.mismatch.right}").join("; ") }
+}
+
+spec "typing — a test narrows what the grammar says it does" {
+    then "the part a test holds in reads the name present, and nowhere else" {
+        same(
+            "${narrowed("let a = maybe if a isnt none { use a }")} / ${narrowed("let a = maybe if a is none { } else { use a }")} / ${narrowed("let a = maybe if a is none { use a }")}",
+            "none / none / int? vs int",
+        )
+    }
+    then "a part that only exits narrows what follows the test in its scope" {
+        same(
+            "${narrowed("let a = maybe if a is none { quit } use a")} / ${narrowed("let a = maybe if a is none { } use a")}",
+            "none / int? vs int",
+        )
+    }
+}
+
+/// The type `outside` writes for `n`, as a declaration crosses to the solver; none where it writes none.
+fn type_named(outside: fn(string) -> string?, n: string) -> SyntaxType? {
+    let written? = outside(n) else { return null }
+    text_type(written, [])
+}
+
+spec "typing — a type the facts know" {
+    then "no literal fills it, while a named type takes one through its shape" {
+        let outside = (n: string) -> when {
+            n == "f" -> "fn<P, bool>"
+            n == "g" -> "fn<Id, bool>"
+            _ -> null
+        }
+        let facts = SyntaxTypeFacts {
+            shapes: (n) -> if n == head_named("Id") { SyntaxShapeOf { ty: text_type("int", []) } } else { null },
+            known: (n) -> n == head_named("P"),
+        }
+        same(
+            "${called("f(1)", outside, facts)} / ${called("g(1)", outside, facts)}",
+            "bool | `1`: int vs P / bool",
+        )
+    }
+}
+
+/// A seat several written types spell together: `fill : a or b = x`.
+syntax Joined {
+    start: e
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule e { shape: shape { "fill" ":" union "=" value:word }, refers: ["value"], types: [constraint { value <: union }] }
+    rule union { shape: shape { ty ("or" ty)* }, spells: SyntaxSpells { of: "ty" }, types: [constraint { it = written }] }
+    rule ty { shape: shape { word }, spells: SyntaxSpells { name: "word" }, types: [constraint { it = written }] }
+}
+
+spec "typing — a union" {
+    then "a part spelled several times is the union of what it spells, filled by a value of any one of them" {
+        let outside = (n: string) -> when {
+            n == "x" -> "b"
+            n == "y" -> "c"
+            _ -> null
+        }
+        let facts = SyntaxTypeFacts { nominal: (_t) -> true }
+        let shown = ["fill : a or b = x", "fill : a or b = y"]
+            .map(
+                (text) -> {
+                    let t = Joined.compiled().parsed(text)
+                    let s = t
+                        .typed_with(Joined.scoping(), Joined.typing(), (n) -> type_named(outside, n), facts)
+                    s.misses.map("${it.mismatch.left} vs ${it.mismatch.right}").join("; ")
+                },
+            )
+        same(shown.join(" / "), " / c vs a | b")
+    }
+}
+
+syntax Failing {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token word {
+        pattern: run(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "abcdefghijklmnopqrstuvwxyz",
+        )
+    }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule prog { shape: shape { (fn_ | any_ | use_ | rec_)* } }
+    rule fn_ { shape: shape { "fn" ":" ty "{" fail_* "}" }, types: [constraint { fail_.value <: failure(ty) }] }
+    rule any_ { shape: shape { "any" ":" ty "{" fail_* "}" }, types: [constraint { fail_.value <: fresh(ty) }] }
+    rule use_ { shape: shape { "use" ":" ty lam_ }, types: [constraint { lam_ <: ty }] }
+    rule rec_ { shape: shape { "rec" ":" ty "{" init_ "}" }, types: [constraint { it = ty }] }
+    rule init_ { shape: shape { word ":" lam_ }, types: [constraint { lam_ <: member(rec_, word) }] }
+    rule lam_ {
+        shape: shape { "lam" value "{" fail_* "}" }
+        types: [
+            constraint { value <: R },
+            constraint { fail_.value <: failure(R) },
+            constraint { it ?= Lam<R> },
+        ]
+    }
+    rule fail_ { shape: shape { "fail" value } }
+    rule ty { shape: shape { word ("<" ty ">")? }, spells: SyntaxSpells { name: "word", args: "ty" }, types: [constraint { it = written }] }
+    rule value {
+        shape: shape { number | yes:"true" }
+        types: [
+            constraint { number ?= int },
+            constraint { yes ?= bool },
+            constraint { it = number },
+            constraint { it = yes },
+        ]
+    }
+}
+
+/// `text` typed under `Failing`, `failure` taking a `Box<'e>` to its `'e` and `fresh` to a variable of its own: each clash, then each type no row takes.
+fn failing(text: string) -> string {
+    let t = Failing.compiled().parsed(text)
+    if t.broken() { return "broken" }
+    let facts = SyntaxTypeFacts {
+        functions: (n) -> when {
+            n == "failure" -> [row("Box<'e>", "'e")]
+            n == "fresh" -> [row("Box<'e>", "'u")]
+            _ -> []
+        },
+        members: (t, n) -> if t.name() == "Rec" && n == "run" { [SyntaxMember { ty: text_type("fn<Rec, Lam<Box<bool>>>", []), property: true }] } else { [] },
+        complete: (_t) -> true,
+        lifts: [lift("'t", "Box<'t>")],
+    }
+    let solved = t.typed_with(Failing.scoping(), Failing.typing(), (_n) -> null, facts)
+    solved
+        .misses
+        .map("${it.mismatch.left} vs ${it.mismatch.right}")
+        .concat(solved.unfit.map((u) -> "${t.text_of(u.at)}: ${u.function} ${u.type}"))
+        .join("; ")
+}
+
+spec "typing — a fill into a type function" {
+    then "whose argument is known fires, its answer the seat" {
+        same(failing("fn : Box<bool> { fail 1 fail true }"), "int vs bool")
+    }
+    then "whose argument no row takes is said where the argument stands" { same(failing("fn : int { fail 1 }"), "int: failure int") }
+    then "whose inner part stands nowhere holds nothing, and says nothing" { same(failing("fn : int { }"), "") }
+    then "is applied once per node its left reaches, a free variable of its row fresh at each" {
+        same(failing("any : Box<int> { fail 1 fail true }"), "")
+    }
+    then "waits for the answer a seat gives what defaults to a type over it" {
+        same(failing("use : Lam<Box<bool>> lam true { fail true }"), "")
+    }
+    then "waits for the answer a field seat gives what defaults to a type over it" {
+        same(failing("rec : Rec { run : lam true { fail true } }"), "")
+    }
+}
+
+syntax Cascade {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule prog { shape: shape { stmt* } }
+    rule stmt { shape: shape { let_ | if_ | value } }
+    rule let_ { shape: shape { "let" bound:word "=" value }, defines: ["bound"], types: [constraint { bound = value }] }
+    rule if_ { shape: shape { "if" value "{" "}" }, types: [constraint { value = bool }] }
+    rule value {
+        shape: shape { number | yes:"true" | pair | call | name:word }
+        refers: ["name"]
+        types: [
+            constraint { it = name },
+            constraint { it = call },
+            constraint { number = int },
+            constraint { yes = bool },
+            constraint { it = number },
+            constraint { it = yes },
+            constraint { it = pair },
+        ]
+    }
+    rule pair { shape: shape { "(" first:value "," second:value ")" }, types: [constraint { first = second }, constraint { it = first }] }
+    rule call { shape: shape { callee:word "(" ")" }, refers: ["callee"], types: [constraint { callee <~ fn<it> }] }
+}
+
+/// `text` typed under `Cascade`, `gone` a name from outside whose definition was refused: each clash at its node's text,
+/// then the type the last value grounds to.
+fn cascaded(text: string) -> string {
+    let t = Cascade.compiled().parsed(text)
+    if t.broken() { return "broken" }
+    let facts = SyntaxTypeFacts { refused: (n) -> n == "gone" }
+    let solved = t.typed_with(Cascade.scoping(), Cascade.typing(), (_n) -> null, facts)
+    let last = [e for e in 0..t.count() if t.rule_of(e) != null && Cascade.rules[t.rule_of(e)!].name == "value"]
+        .last()!
+    solved
+        .misses
+        .map((m) -> "`${t.text_of(m.at)}`: ${m.mismatch.left} vs ${m.mismatch.right}")
+        .concat([solved.type_at(last).spelled()])
+        .join("; ")
+}
+
+spec "typing — one mistake, one message" {
+    then "a node whose own constraint was refused is said once, and what reads it says nothing" {
+        same(cascaded("let a = (1, true) if a { }"), "`(1, true)`: int vs bool; int")
+    }
+    then "a mistake elsewhere is still said" {
+        same(
+            cascaded("let a = (1, true) if a { } if 2 { }"),
+            "`(1, true)`: int vs bool; `if 2 { }`: int vs bool; int",
+        )
+    }
+    then "a name whose definition was refused is a refused value: what reads it says nothing" {
+        same(
+            cascaded("if gone { } let b = (gone, 1) if b { } if 3 { }"),
+            "`if 3 { }`: int vs bool; int",
+        )
+    }
+    then "a refused value nothing was learned of grounds to the refused type" { same(cascaded("let c = gone c"), "!") }
+    then "what waits on a refused value to be known is refused too" { same(cascaded("let d = gone() d"), "!") }
+}
+
+syntax Standing {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token word {
+        pattern: run(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "abcdefghijklmnopqrstuvwxyz",
+        )
+    }
+    rule prog { shape: shape { (at_ | box_)* } }
+    rule at_ { shape: shape { "at" ":" ty }, types: [constraint { ty = @lib.clock.Late }] }
+    rule box_ { shape: shape { "box" ty }, types: [constraint { it = Pair<ty, @lib.Early> }] }
+    rule ty { shape: shape { word }, spells: SyntaxSpells { name: "word" }, types: [constraint { it = written }] }
+}
+
+/// What `text` typed under `Standing` says, each head standing in a package read as `homed` reads it.
+fn standing(text: string, homed: fn(SyntaxHead) -> SyntaxHead) -> string {
+    let t = Standing.compiled().parsed(text)
+    let solved = t
+        .typed_with(Standing.scoping(), Standing.typing(), (_n) -> null, SyntaxTypeFacts { homed: homed })
+    solved.misses.map("${it.mismatch.left} vs ${it.mismatch.right}").join("; ")
+}
+
+spec "typing — a head a rule writes standing in a package" {
+    then "is the package by its dotted name and the type by the last word, over a rule's parts too" {
+        same(Standing.typing().standing().map(it.placed()).join(" "), "Late@@lib.clock Early@@lib")
+    }
+    then "is its own type where the program reads it as itself" { same(standing("at : Late", (h) -> h), "Late vs Late") }
+    then "is the type the program reads it as" {
+        same(
+            standing("at : Late", (h) -> if h.home().is_empty() { h } else { head_named(h.name()) }),
+            "",
+        )
+    }
+}

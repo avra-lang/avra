@@ -1,0 +1,642 @@
+//! COMPONENTS' LOWERING: an instance's head, its child instances, and the list fields they fill.
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.syntax.{SyntaxLowered, SyntaxTree, SyntaxType, void_type}
+use avra.{
+    AvraCmember,
+    AvraLed,
+    AvraParam,
+    AvraStep,
+    AvraStr,
+    parse_avra_rule_id_hole,
+    parse_avra_rule_id_led,
+    parse_avra_rule_id_led_headed,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_str,
+    parse_avra_rule_id_typed_headed,
+    parse_avra_rule_id_titled,
+}
+use calls.{AvraCallSite, AvraCallee}
+use feature.{CLOSES_ROLE, RECEIVER_ROLE}
+use features.components.default_reads.{instance_reads}
+use features.components.types.{AvraLayers as ComponentLayers}
+use features.components.voices.{
+    default_reads_later,
+    head_twice,
+    headless_default,
+    headless_instance,
+    key_mistyped,
+    row_unkeyed,
+    unplaced_child,
+}
+use field_reads.{AvraLowering as FieldsLowering}
+use impl_lookup.{AvraLayers}
+use items.{AvraSymbol, AvraVoice, avra_shown, statements}
+use kept.{kept_read}
+use lent.{AvraLowering as LentLowering}
+use layouts.{AvraLaidField, DYN_HEAD, SHARED, avra_element, avra_element_type, avra_layout}
+use lowers.{
+    AvraChild,
+    AvraFields,
+    AvraGiven,
+    AvraGivenField,
+    AvraLowering,
+    AvraSiting,
+    apply,
+    apply_sites,
+    frame_scan,
+    lowering,
+    no_field,
+    placed_listed,
+    placed_seat,
+    played,
+    resolving,
+    rows,
+    unread_member,
+    unrecorded,
+}
+
+/// A record field as a default reads it: its type, and the name the record writes it by.
+export type AvraNamedMember = { member: SyntaxType, name: string }
+
+/// Where an instance's children land: the children each field takes, and the open field it fills empty when none are written.
+export type AvraLanded = { kids: List<List<AvraChild>>, empty: List<bool> }
+
+export impl AvraLowering {
+    /// The default `at` of the field `i` of a record whose fields are `names`, filed as `named` over the record `e` names
+    /// as `word`: a unit with no seats, its answer the default — or, where it reads `self`, one whose seat is the instance
+    /// the fields before it make, a read of any field from `i` on refused; a `state` one seeded at need reads the instance
+    /// whole, so it reads any field.
+    fn default_filed(e: int, word: SyntaxLowered, at: int, named: AvraSymbol, answer: SyntaxType?, names: List<string>, i: int) {
+        let reads = instance_reads(self.file.meant.tree, at)
+        if reads.is_empty() {
+            let _ = self.filed(at, named, [], SyntaxLowered.Nodes([at]), true, answer: answer, received: false)
+            return
+        }
+        let late = reads.filter((r) -> names.index_of(r.name) ?? -1 >= i)
+        if !late.is_empty() && !self.seeds_field(self.head(self.text(word)), names[i]) {
+            for r in late { let _ = self.refuse(r.at, default_reads_later(names[i], r.name)) }
+        }
+        let _ = self
+            .owned_as(e, word)
+            .filed(at, named, [], SyntaxLowered.Nodes([at]), true, answer: answer, received: true)
+    }
+
+    /// The unit the default of the field `f` of the record `owner` is filed as: the record's that writes the field, a
+    /// spread's own over the arguments it names; over a record of parameters, the instance's the literal `e` fills.
+    fn default_unit(e: int, owner: SyntaxType, f: AvraLaidField) -> AvraSymbol? {
+        let head? = owner.head() else {
+            let _ = self.refuse(e, headless_default(f.name))
+            return null
+        }
+        let unit = if f.home == head { self.record_instanced(head, owner.args()) } else { self.record_instanced(f.home, f.args.map(it.filled(owner.args()))) }
+        unit with { field: f.name }
+    }
+
+    /// The record `e` of the type `t`, laid out `l`, made in TWO PHASES, as Swift's initializers are: `values` first, each
+    /// field of `reading` laid zero, then each of those in order given its default over the instance the fields before it
+    /// make — a default reads no field after its own, so no zero is read. With none reading the instance, one phase.
+    fn made_in_phases(e: int, l: Layout, t: SyntaxType, fields: AvraFields, values: List<Reg>, reading: List<int>) -> Reg? {
+        mut now = values
+        for i in reading {
+            let made? = self.made_record(e, l, now, t) else { return null }
+            let unit? = self.default_unit(e, t, fields.homes[i]) else { return null }
+            let ft? = fields.type_at(i) else { return self.unlaid_at(e, fields.members[i]) }
+            let fl? = avra_layout(ft, self.laying) else { return self.unlaid_at(e, ft) }
+            let v? = self.field_stood(e, fields, i, self.called(e, unit, [made], fl)) else { return null }
+            now = [if k == i { v } else { r } for k, r in now]
+        }
+        self.made_record(e, l, now, t)
+    }
+
+    /// The key a keyed list's row wears, taken by the first instance of it whose component has a `key` field; none for
+    /// any other.
+    fn row_key_took(fields: AvraFields) -> Reg? {
+        let key? = self.row_key else { return null }
+        if self.row_key_taken.get() || !fields.names.contains(KEY_FIELD) { return null }
+        self.row_key_taken.set(true)
+        key
+    }
+
+    /// `given` wearing `key` on its `key` field where a keyed list's row lowers it; refused where a repeated instance of
+    /// a component that keeps state wears no key.
+    fn row_given(e: int, t: SyntaxType, fields: AvraFields, given: AvraGiven, key: Reg?) -> AvraGiven? {
+        let keyed = if key != null && !given.values.has(KEY_FIELD) {
+            mut values = given.values
+            values.set(KEY_FIELD, AvraGivenField { at: e, value: key!, held: true })
+            given with { values: values }
+        } else {
+            given
+        }
+        if self.repeated <= 0 || keyed.values.has(KEY_FIELD) || !(0..fields.names.length).any((i) -> fields.stated_at(i)) { return keyed }
+        let _ = self.refuse(e, row_unkeyed(avra_shown(t)))
+        null
+    }
+
+    /// The record of the type `e` has, its field `field` answered by `value` and the rest as they default.
+    fn record_with_field(e: int, field: string, value: Reg) -> Reg? {
+        let t = self.type_of(e)
+        let fields? = self.fields(t) else { return self.unlaid_at(e, t) }
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        mut values: Map<string, AvraGivenField> = {}
+        values.set(field, AvraGivenField { at: e, value: value })
+        let count = fields.names.length
+        self.made_of(e, t, l, fields, AvraGiven { values: values, children: [] }, [[] for _i in 0..count], [false for _i in 0..count], null)
+    }
+
+    /// What is said where the element `owner`'s field `field` is not of the type the row `row`'s `key` field holds; none
+    /// where it is, or where either is not known.
+    fn key_unfit(owner: SyntaxType, field: string, row: SyntaxType) -> AvraVoice? {
+        let got? = self.field_type(owner, field) else { return null }
+        let want? = self.field_type(row, KEY_FIELD) else { return null }
+        let read = self.shape_seen(want)
+        let held = if read.nullable() { read.args().first() ?? want } else { want }
+        if got.spelled() == held.spelled() || got.spelled() == want.spelled() || self.key_takes(got, want) { return null }
+        key_mistyped(field, avra_shown(got), avra_shown(row), avra_shown(held))
+    }
+
+    /// One row of the keyed instance `e`: the body `body` lowered for the element `bound` holds, wearing the key its field
+    /// `field` reads, filled into `made` as the element `held` its list holds, laid out `elem`.
+    fn keyed_row(bound: int, field_node: int, field: string, body: List<int>, made: Reg, elem: Layout, held: SyntaxType) {
+        let binder? = self.bound.get().get(bound) else { return }
+        let owner = self.type_of(bound)
+        let f? = self.field_at(owner, field)?.field else {
+            let _ = self.refuse(field_node, unread_member(owner.head(), field))
+            return
+        }
+        let kt? = f.type_in(owner) else { return }
+        let kl? = avra_layout(kt, self.laying) else { return }
+        let read? = self.field_read(field_node, binder, owner, field, kl) else { return }
+        let key? = self
+            .key_worn(
+                field_node,
+                read,
+                kt,
+                self.field_type(self.type_of(body.last() ?? field_node), KEY_FIELD),
+            ) else { return }
+        let step = self with { row_key: key, row_key_taken: Cell.new(false) }
+        let child? = body.fold(null, (_last: Reg?, n) -> step.lowered(n)) else { return }
+        let last = body.last() ?? field_node
+        let filled? = step.filled_unseated(last, child, held) else { return }
+        let laid? = step.laid_as(last, filled, elem) else { return }
+        step.laid_in(last, made, laid)
+    }
+
+    /// The instance led by its head that the statement at `at` holds, where it holds one.
+    fn led_in(at: int) -> int? { self.file.meant.tree.children(at).find((c) -> self.file.meant.tree.rule_of(c) == parse_avra_rule_id_led) }
+
+    /// Where the children `given` writes land: a child instance in the ONE list field whose element is its type, any other
+    /// child in the field no setting names — the only one, or the open one that gathers — after what a setting writes.
+    fn children_placed(e: int, t: SyntaxType, fields: AvraFields, given: AvraGiven) -> AvraLanded? {
+        let count = fields.names.length
+        let slots = [i for i in 0..count if !fields.stated_at(i) && self.holds_children(fields.type_at(i))]
+        let open = [i for i in slots if given.values.get(fields.names[i]) == null]
+        if given.children.is_empty() {
+            let empty = [open.length == 1 && i == open[0] && !fields.defaulted[i] for i in 0..count]
+            return AvraLanded { kids: [[] for _i in 0..count], empty: empty }
+        }
+        let fits = [if c.slot != null { [c.slot!] } else { [i for i in slots if self.takes_child(fields.type_at(i), c)] } for c in given.children]
+        let stray = fits.find_index(it.length != 1)
+        let rest = if stray != null {
+            let picked? = self.taker(slots, open, fields) else {
+                let c = given.children[stray!]
+                let _ = self
+                    .refuse(c.at, unplaced_child(avra_shown(self.type_of(c.at)), avra_shown(t)))
+                return null
+            }
+            picked
+        } else {
+            -1
+        }
+        let landed = [if fits[j].length == 1 { fits[j][0] } else { rest } for j in 0..given.children.length]
+        let kids = [[given.children[j] for j in 0..given.children.length if landed[j] == i] for i in 0..count]
+        AvraLanded { kids: kids, empty: [false for _i in 0..count] }
+    }
+
+    /// The slot a child lands in when its type names no list: the `@default` slot, else the only slot, or the open one
+    /// that gathers anything.
+    fn taker(spots: List<int>, open: List<int>, fields: AvraFields) -> int? {
+        let marked = [i for i in spots if self.slot_defaulted(fields, i)]
+        if marked.length == 1 { return marked[0] }
+        let takers = if spots.length == 1 {
+            spots
+        } else {
+            [i for i in open if self.gathering(fields.type_at(i))]
+        }
+        if takers.length == 1 { takers[0] } else { null }
+    }
+
+    /// Whether a list of the element type `t` gathers children of no component named for it: it names no record's type.
+    fn gathering(t: SyntaxType?) -> bool {
+        let held? = t else { return false }
+        let element? = avra_element_type(held, self.laying) else { return false }
+        let head? = element.head() else { return true }
+        self.laying.fields_of(head) == null
+    }
+
+    /// Whether a field of type `t` is a list of the child `c`'s type.
+    fn takes_child(t: SyntaxType?, c: AvraChild) -> bool { self.lists(t, c.at) }
+
+    /// Whether a field of type `t` is a list of what the node `at` is: its type, or a `dyn` of a trait it implements.
+    fn lists(t: SyntaxType?, at: int) -> bool {
+        let field? = t else { return false }
+        let element? = avra_element_type(field, self.laying) else { return false }
+        let want = element.head()
+        let have = self.type_of(at).head()
+        if have == want { return true }
+        if want != DYN_HEAD { return false }
+        let of? = element.args().first() else { return false }
+        self.declared.implemented(self.type_of(at), of) == true
+    }
+
+    /// What the head at `at` gives the first head seat of `t`, whose fields are `fields`: the `state` place it names, where that
+    /// seat is a `state` one, else its value; none where that is refused.
+    fn head_valued(t: SyntaxType, fields: AvraFields, at: int) -> AvraGivenField? {
+        let owner = t.head()
+        let seat = if owner == null { null } else { self.declared.head_seat(owner!) }
+        let i = if seat == null { -1 } else { fields.names.index_of(seat!) }
+        let lent = self.lent_box(fields, i, at)
+        if lent != null { return lent }
+        let v? = self.lowered(at) else { return null }
+        AvraGivenField { at: at, value: v }
+    }
+
+    /// `given` with `head`, what `t`'s first head seat is given; refused where `t` has none, or its block writes that seat too.
+    fn head_given(e: int, t: SyntaxType, given: AvraGiven, head: AvraGivenField?) -> AvraGiven? {
+        let h? = head else { return given }
+        let owner? = t.head() else { return given }
+        let seat? = self.declared.head_seat(owner) else {
+            let _ = self.refuse(e, headless_instance(avra_shown(t)))
+            return null
+        }
+        if given.values.has(seat) {
+            let _ = self.refuse(e, head_twice(seat))
+            return null
+        }
+        mut values = given.values
+        values.set(seat, h)
+        given with { values: values }
+    }
+
+    /// The list of type `t` holding what `written` holds, then each of `kids`, in order — a list its block gathered
+    /// for this field, each of its elements.
+    fn children_listed(e: int, t: SyntaxType, written: Reg?, kids: List<AvraChild>) -> Reg? {
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        let element? = avra_element_type(t, self.laying) else { return self.unlaid_at(e, t) }
+        let elem? = avra_layout(element, self.laying) else { return self.unlaid_at(e, element) }
+        let made = self.list_made(l, elem, self.word(kids.length))
+        let placed = placed_seat(self, element)
+        if written != null {
+            if placed {
+                let _ = placed_listed(self, e, written!, elem, made)
+            } else {
+                self.ins.push(Ins.CallRtVoid("avra_array_extend", [made, written!]))
+            }
+        }
+        for k in kids {
+            if k.slot != null {
+                if placed {
+                    let _ = placed_listed(self, k.at, k.value, elem, made)
+                } else {
+                    self.ins.push(Ins.CallRtVoid("avra_array_extend", [made, k.value]))
+                }
+                continue
+            }
+            if k.prepared != null {
+                self.laid_in(k.at, made, k.prepared!)
+                continue
+            }
+            let held? = self.filled_unseated(k.at, k.value, element) else { return null }
+            let v? = self.laid_as(k.at, held, elem) else { return null }
+            self.laid_in(k.at, made, v)
+        }
+        made
+    }
+}
+
+/// An instance led by its head, where it has one: the head's value, then the record its block makes around it.
+@lowering
+fn headed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let members = AvraLed { tree: cx.file.meant.tree, at: e }.settings()?.member() ?? []
+    let at? = cx.nodes(args[0]).first() ?? cx.nodes(args[1]).first() else {
+        return cx.record_given(e, cx.type_of(e), SyntaxLowered.Nodes(members.map(it.at)))
+    }
+    cx.record_given(e, cx.type_of(e), SyntaxLowered.Nodes(members.map(it.at)), null, at)
+}
+
+/// A head written as a path from a name: its base read and each step taken on it, as `postfix` does.
+@lowering
+fn led_path(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let steps = SyntaxLowered.Nodes(cx.nodes(args[1]).concat(cx.nodes(args[2])))
+    apply(cx, e, [args[0], steps])
+}
+
+/// A headed instance's written path: its base and its steps, decided as `apply_sites` decides a postfix.
+@resolving("led_path")
+fn led_path_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    let steps = SyntaxLowered.Nodes(cx.nodes(args[1]).concat(cx.nodes(args[2])))
+    apply_sites(cx, e, [args[0], steps], at)
+}
+
+/// A head that is one bare name: that name read.
+@lowering
+fn bare_head(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.nodes(args[0]).first() else { return null }
+    cx.lowered(at)
+}
+
+/// An instance led by its written head alone: the head's value, then the record its block makes around it — and where a
+/// `with` follows, that record made again with what it gives, the head among it.
+@lowering
+fn headed_written(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let members = AvraLed { tree: cx.file.meant.tree, at: e }.settings()?.member() ?? []
+    let given = SyntaxLowered.Nodes(members.map(it.at))
+    let made? = cx.record_given(e, cx.type_of(e), given, null, cx.nodes(args[0]).first()) else { return null }
+    if args.length < 3 || cx.nodes(args[2]).is_empty() { made } else { cx.record_updated(e, made, args[2]) }
+}
+
+export impl AvraLowering {
+    /// The head node of the instance `e`, where it has one.
+    fn head_node_of(e: int) -> int? {
+        let call? = self.lowering_of(e) else { return null }
+        let rule = self.file.meant.tree.rule_of(e)
+        if rule == parse_avra_rule_id_led_headed || rule == parse_avra_rule_id_typed_headed || rule == parse_avra_rule_id_titled { return self.nodes(call.args[0]).first() }
+        if rule == parse_avra_rule_id_led { return self.nodes(call.args[0]).first() ?? self.nodes(call.args[1]).first() }
+        null
+    }
+
+    /// Whether the head node `at` holds a hole.
+    fn holey_head(at: int) -> bool {
+        let t = self.file.meant.tree
+        t.subtree(at).any((n) -> {
+            if t.rule_of(n) == parse_avra_rule_id_hole { return true }
+            if t.rule_of(n) != parse_avra_rule_id_str { return false }
+            let s = AvraStr { tree: t, at: n }
+            s.spliced() != null || s.long_spliced() != null
+        })
+    }
+
+    /// The field `i` of the instance `e`, a `Words` role: the closure over its holey head text, else its default.
+    fn words_made(e: int, f: AvraFields, i: int, reading: Cell<List<int>>? = null) -> Reg? {
+        let at? = self.head_node_of(e) else { return self.field_default(e, f, i, reading) }
+        if !self.holey_head(at) { return self.field_default(e, f, i, reading) }
+        let v? = self.closed(at, [], SyntaxLowered.Nodes([at])) else { return null }
+        v
+    }
+
+    /// The field of type `t` of the instance `e`, a `Cells` role: the state cells its holey head text reads.
+    fn cells_made(e: int, t: SyntaxType) -> Reg? {
+        let at? = self.head_node_of(e) else { return self.empty_cells(e, t) }
+        if !self.holey_head(at) { return self.empty_cells(e, t) }
+        self.cells_listed(e, t, self.placed_cells(e, at))
+    }
+
+    /// The state cells the head `at` reads: the direct state bindings and the module states its called fns reach. Empty
+    /// where a read cannot be placed.
+    fn placed_cells(e: int, at: int) -> List<Reg> {
+        let tree = self.file.meant.tree
+        let scan = frame_scan(tree, self.lowering, self.reads, self.state_of, self.resolution, [at], self.shared.get(), true)
+        if scan.unnamed { return [] }
+        mut boxes: List<Reg> = scan.cells
+        for n in scan.receivers {
+            let cell? = self.receiver_state_cell(n) else { return [] }
+            if !boxes.any((q) -> q.index == cell.index) { boxes.push(cell) }
+        }
+        for s in scan.states {
+            let b? = self.state_box_named(e, s) else { return [] }
+            if !boxes.any((q) -> q.index == b.index) { boxes.push(b) }
+        }
+        for c in scan.callees {
+            let reached = (self.structural)(c)
+            if reached.unnamed { return [] }
+            for s in reached.states {
+                let b? = self.state_box_named(e, s) else { return [] }
+                if !boxes.any((q) -> q.index == b.index) { boxes.push(b) }
+            }
+        }
+        boxes
+    }
+
+    /// The cell of the receiver's state field that the `self` at `n` reads: none where it reaches no state field.
+    fn receiver_state_cell(n: int) -> Reg? {
+        let t = self.file.meant.tree
+        mut at = n
+        while t.rule_of(at) != parse_avra_rule_id_postfix {
+            let up? = t.around(at) else { return null }
+            at = up
+        }
+        let p? = self.postfix_of(at) else { return null }
+        let root? = p.primary() else { return null }
+        let steps = p.step().map(it.at)
+        let taken = self.taken(steps)
+        mut place = self.root_opened(root.at, !steps.is_empty())
+        mut box: Reg? = null
+        for i, step in taken {
+            if step.member != null { break }
+            let here? = place else { break }
+            let s = AvraStep { tree: t, at: step.node }
+            let named = s.named()
+            if named != null && s.dot() != null && self.field_at(here.t, named!.written()) == null { break }
+            let reached? = self.step_reached(here, s) else { break }
+            if reached.stated { box = reached.box }
+            if i < taken.length - 1 {
+                let l? = avra_layout(reached.t, self.laying) else { break }
+                place = if l.pointer() { self.box_opened(reached, l) } else { reached }
+            } else {
+                place = reached
+            }
+        }
+        box
+    }
+
+    /// The list of `boxes` as a field of type `t`.
+    fn cells_listed(e: int, t: SyntaxType, boxes: List<Reg>) -> Reg? {
+        if boxes.is_empty() { return self.empty_cells(e, t) }
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        let elem? = avra_element(t, self.laying) else { return self.unlaid_at(e, t) }
+        let made = self.list_made(l, elem, self.word(boxes.length))
+        for b in boxes {
+            let v? = self.laid_as(e, b, elem) else { return null }
+            self.laid_in(e, made, v)
+        }
+        made
+    }
+}
+
+/// Whether the callee `callee` is a free fn the read set can follow into another body.
+fn followed(callee: AvraCallee) -> AvraSymbol? {
+    match callee {
+        .Defined(s) -> if s.member == null &&
+            s.lambdas.is_empty() &&
+            !s.value &&
+            s.into == null &&
+            s.dispatched == null &&
+            s.defaulted == null { s } else { null },
+        .Row(_) or .Closure or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) -> null,
+    }
+}
+
+/// Each named instance at the top of `t` — exported or its file's own — by the node of its name: its name.
+export fn loose_in(t: SyntaxTree) -> Map<int, string> {
+    mut out: Map<int, string> = {}
+    for s in statements(t) {
+        let n? = s.plain()?.instance()?.bound() else { continue }
+        out.set(n.at, n.written())
+    }
+    out
+}
+
+/// A keyed instance — `list rows by it.id { r -> item { … } }`: its body's row for each element of its source, each
+/// wearing the key the element's field names, gathered into the list field the rows fill.
+@lowering
+@rows("avra_tick_cold")
+fn keyed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let t = cx.type_of(e)
+    let source? = cx.nodes(args[0]).first() else { return cx.refuse(e, unplaced_child("", avra_shown(t))) }
+    let bound? = cx.nodes(args[1]).first() else { return cx.refuse(e, unplaced_child("", avra_shown(t))) }
+    let body = cx.nodes(args[3])
+    let last? = body.last() else { return cx.refuse(e, unplaced_child("", avra_shown(t))) }
+    let fields? = cx.fields(t) else { return cx.unlaid_at(e, t) }
+    let fi? = (0..fields.names.length).find((i) -> cx.lists(fields.type_at(i), last)) else {
+        return cx.refuse(last, unplaced_child(avra_shown(cx.type_of(last)), avra_shown(t)))
+    }
+    let ft? = fields.type_at(fi) else { return cx.unlaid_at(e, t) }
+    let l? = avra_layout(ft, cx.laying) else { return cx.unlaid_at(e, ft) }
+    let elem? = avra_element(ft, cx.laying) else { return cx.unlaid_at(e, ft) }
+    let held? = avra_element_type(ft, cx.laying) else { return cx.unlaid_at(e, ft) }
+    let made = cx.list_made(l, elem, cx.word(0))
+    let field_node = cx.nodes(args[2]).first() ?? e
+    let field = cx.text(args[2])
+    let unfit = cx.key_unfit(cx.type_of(bound), field, cx.type_of(last))
+    if unfit != null { return cx.refuse(field_node, unfit!) }
+    let _ = cx.walked([bound], source, (inner) -> inner.keyed_row(bound, field_node, field, body, made, elem, held))
+    cx.record_with_field(e, fields.names[fi], made)
+}
+
+/// The field a repeated component row wears its key in.
+const KEY_FIELD: string = "key"
+
+/// A named instance: one a file declares at its top (exported or its own) with no seats, answering the record its
+/// settings make — read by calling it, as a const is; any other — a statement of a body, or an unbound instance of the
+/// file's own run — that record, bound to its name as a `let` binds it.
+@lowering
+fn instanced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let name = cx.text(args[0])
+    if cx.declares(args[0]) {
+        let l? = cx.laid(e) else { return null }
+        let named_at = cx.nodes(args[0]).first() ?? -1
+        if cx.entry && cx.loose.values().any(it == name) {
+            let kept = "const ${cx.named(name).spelled()}"
+            // absent here, which says its making begins: what runs till it is kept is what made it
+            let _ = kept_read(cx, cx.spelled_const(kept))
+            let v? = cx.record_given(e, cx.type_of(e), cx.settings_of(e, args[1]), name) else { return null }
+            let cell? = cx.answer_cell(e, v) else { return null }
+            cx.ins.push(Ins.OnceCommit(kept, cell))
+            let _ = cx
+                .unit_filed(
+                    cx.filing(name),
+                    l,
+                    (body) -> body
+                        .read_back(
+                            e,
+                            body.minted(Layout.Boxed(BoxKind.List), (r) -> Ins.OnceRead(r, kept)),
+                            l,
+                        ),
+                )
+            return null
+        }
+        return cx
+            .unit_filed(
+                cx.filing(name),
+                l,
+                (body) -> body.record_given(e, body.type_of(e), body.settings_of(e, args[1]), name),
+                once: true,
+            )
+    }
+    cx.attempting(args[0])
+    let v? = cx.record_given(e, cx.type_of(e), cx.settings_of(e, args[1]), name) else { return null }
+    cx.bound_as(args[0], v)
+}
+
+/// A component: each field written with a default filed as a record type's is, numbered as its type lays them — head
+/// seats, fields, then events — and each fn its body declares lowered as a method of the component, as an `impl`'s are.
+@lowering
+fn component_body(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let tree = cx.file.meant.tree
+    let members = cx.nodes(args[1]).map((n) -> AvraCmember { tree: tree, at: n })
+    let _ = cx
+        .defaults_filed_of(
+            e,
+            args[0],
+            args[2],
+            [AvraParam { tree: tree, at: n }.expr()?.at for n in cx.nodes(args[3])]
+                .concat([m.expr()?.at for m in members if m.word() != null && m.ty() != null])
+                .concat([m.event()?.at for m in members if m.event() != null]),
+        )
+    if cx.instance != null && !cx.nodes(args[2]).is_empty() { return null }
+    let inner = cx.owned_as(e, args[0])
+    for d in members.map(it.decl()) { if d != null { let _ = inner.lowered(d!.at) } }
+    null
+}
+
+/// A component's sites: its methods', under its name.
+@resolving("component_body")
+fn component_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    let named = cx.placed(cx.head(cx.text(args[0])))
+    cx.owned_as(e, args[0]).sites_within(e, cx.kept_for(named, at))
+}
+
+/// A named instance's sites: one the file declares at its top filed under it; any other's under the body its statement
+/// stands in.
+@resolving("instanced")
+fn instanced_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    if !cx.declares(args[0]) { return cx.sites_within(e, at) }
+    cx.sites_of_body(e, cx.text(args[0]), at)
+}
+
+/// A field's init: its value, filed under its name for the record being made — refused where its record declares no field
+/// of that name.
+@lowering
+fn given(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let giving? = cx.giving else { return cx.refuse(e, unrecorded()) }
+    let name = cx.text(args[0])
+    if !giving.fields.names.contains(name) {
+        giving.refused.set(true)
+        return cx
+            .refuse(
+                cx.file.meant.tree.nodes_in(e).first() ?? e,
+                no_field(avra_shown(giving.fields.owner), name, giving.fields.names),
+            )
+    }
+    let at = cx.nodes(args[1]).first() ?? e
+    let i = giving.fields.names.index_of(name)
+    let lent = if giving.lends { cx.lent_box(giving.fields, i, at) } else { null }
+    if lent != null {
+        giving.values.put(name, lent!)
+        return null
+    }
+    let wanted = if i >= 0 { giving.fields.type_at(i) ?? cx.wanted } else { cx.wanted }
+    let v? = cx.seated_arg(at, wanted) else {
+        giving.refused.set(true)
+        return null
+    }
+    giving.values.put(name, AvraGivenField { at: at, value: v })
+    null
+}
+
+/// An init that names no field — a spread, a handler — is not lowered yet.
+@lowering
+fn unnamed_init(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? { cx.refuse(e, handler_unlowered()) }
+
+/// A handler in a record literal is not lowered yet.
+fn handler_unlowered() -> AvraVoice { AvraVoice { said: "a record literal's handler is not lowered yet" } }
+
+export impl AvraLowering {
+    /// This context inside the component `e` named `word`: its fns are the component's methods.
+    fn owned_as(e: int, word: SyntaxLowered) -> AvraLowering { self with { impl_at: e, impl_head: self.head(self.text(word)) } }
+}

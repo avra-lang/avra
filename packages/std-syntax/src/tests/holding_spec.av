@@ -1,0 +1,47 @@
+// Whose value anything reads: what nothing reads joins nothing, and a read reaches through every node that only holds
+// another, however far before the reader it stands.
+use @std.test.{same}
+use pattern.{run, whitespace}
+use notation.{constraint}
+use shape.{SyntaxShape, shape}
+use syntax.{rule, syntax, token}
+
+syntax Reads {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule prog { shape: shape { stmt* } }
+    rule stmt { shape: shape { let_ | value } }
+    rule let_ { shape: shape { "let" value }, types: [constraint { value = A }] }
+    rule value {
+        shape: shape { number | yes:"true" | pick | held }
+        types: [
+            constraint { number ?= int },
+            constraint { yes ?= bool },
+            constraint { it = number },
+            constraint { it = yes },
+        ]
+    }
+    rule held { shape: shape { "(" value ")" } }
+    rule pick { shape: shape { "?" a:value ":" b:value }, types: [constraint { a <: it }, constraint { b <: it }] }
+}
+
+/// How many clashes `text` holds.
+fn clashes(text: string) -> int {
+    let t = Reads.compiled().parsed(text)
+    if t.broken() { return -1 }
+    t.typed(Reads.scoping(), Reads.typing()).misses.length
+}
+
+spec "holding — whose value is read" {
+    then "two parts of a node nothing reads join nothing, and of one a definition reads they meet" {
+        same("${clashes("? 1 : true 2")} ${clashes("let ? 1 : true 2")}", "0 1")
+    }
+    then "a read reaches through each node that holds one other, to the node that joins" {
+        same("${clashes("( ( ? 1 : true ) ) 2")} ${clashes("let ( ( ? 1 : true ) ) 2")}", "0 1")
+    }
+    then "a part of a node that is read is read, so what it holds meets too" {
+        same("${clashes("? 1 : ( ? 2 : true ) 2")} ${clashes("let ? 1 : ( ? 2 : true ) 2")}", "0 1")
+    }
+    then "what the first node written holds alone is read" { same("${clashes("? 1 : true")}", "1") }
+}

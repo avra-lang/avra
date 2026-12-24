@@ -1,0 +1,215 @@
+// `@question` and `@input` over plain fns and a method: asked once, kept by what they read, with no definitions written.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, answers_read, engine, in_force}
+use @std.engine.marks.{definitions, input, least, question}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+
+once fn world() -> Cell<Map<string, string>> { Cell.new({}) }
+
+once fn runs() -> Cell<int> { Cell.new(0) }
+
+@input
+fn word(path: string) -> string { world().get().get(path) ?? "" }
+
+@question
+fn shout(path: string) -> string {
+    runs().set(runs().get() + 1)
+    "${word(path)}!"
+}
+
+/// The word at `path`, or why there is none.
+@question
+fn required(path: string) -> Result<string, string> {
+    let w? = world().get().get(path) else { fail "no word at ${path}" }
+    w
+}
+
+/// The word at `path`, absent where there is none.
+@question
+fn found(path: string) -> string? { world().get().get(path) }
+
+/// The length of the word at `path`, absent where there is none: a word that may be absent.
+@question
+fn length_at(path: string) -> int? { world().get().get(path)?.length }
+
+/// A shout of a shout: a question asking another.
+@question
+fn louder(path: string) -> string { "${shout(path)}!" }
+
+/// How many words the world holds: a question asked of nothing.
+@question
+fn count() -> int { world().get().length }
+
+/// Whether `n` passes two: a least question that asks itself, so asking it solves a cycle.
+@least
+fn passes(n: int) -> bool { passes(n) || n > 2 }
+
+@Encoded
+type Shelf = { path: string }
+
+impl Shelf {
+    @question
+    fn width() -> int { word(self.path).length }
+}
+
+/// Where a thing stands: on a shelf, a row of it named or not, or nowhere.
+@Encoded
+enum Stood {
+    Shelved(row: string?, spot: string)
+    Loose
+}
+
+/// Where a thing stands, spelled, and what it is tagged: asked with what may be absent inside an argument, as one, and in a list.
+@question
+fn stood(at: Stood, nth: int?, tags: List<string?>) -> string {
+    let place = match at { .Shelved(row, spot) -> "${row ?? "-"} ${spot}", .Loose -> "loose" }
+    "${place} ${nth ?? -1} ${tags.map(it ?? "-").join("+")}"
+}
+
+/// A row by its name, spelled: asked with a text that may be absent and nothing else.
+@question
+fn row_named(row: string?) -> string { "row ${row ?? "-"}" }
+
+@Encoded
+type Tally = { words: List<string> }
+
+/// Each word that stood at `path` while it was asked, by what it answered last.
+@question
+fn tally(path: string) -> Tally {
+    let last = in_force().answered_last((v) -> Tally.viewed_as(v))
+    Tally { words: (last?.words ?? []).concat([word(path)]) }
+}
+
+spec "marks — questions with nothing declared" {
+    then "a question reads what it answered last: none the first time, its own once an input moved, a run later too" {
+        let store = memory_store()
+        let told = (w: string) -> {
+            world().set({"a": w})
+            ctx engine = Engine.opened(store, definitions())
+            ctx.engine.resumed("tally")
+            let words = tally("a").words.join(" ")
+            ctx.engine.kept_frontier("tally")
+            words
+        }
+        same(
+            [told("fig"), told("plum"), told("plum"), told("kiwi")].join(", "),
+            "fig, fig plum, fig plum, fig plum kiwi",
+        )
+    }
+    then "a question is worked out once" {
+        world().set({"a": "fig"})
+        let before = runs().get()
+        let first = shout("a")
+        let second = shout("a")
+        same("${first} ${second} ${runs().get() - before}", "fig! fig! 1")
+    }
+    then "an answer that may be absent keeps what it holds past the next question" {
+        world().set({"a": "fig"})
+        let present = found("a")
+        let absent = found("b")
+        same("${present ?? "-"} ${absent ?? "none"}", "fig none")
+    }
+    then "a word that may be absent keeps either side" {
+        world().set({"a": "fig"})
+        same("${length_at("a") ?? -1} ${length_at("b") ?? -1}", "3 -1")
+    }
+    then "an answer that may fail keeps either side" {
+        world().set({"a": "fig"})
+        let shown = [match required(p) { .Ok(w) -> w, .Err(why) -> why } for p in ["a", "b"]]
+        same(shown.join(", "), "fig, no word at b")
+    }
+    then "a question's asks go to the engine working it out, whatever engine was in force where its code was made" {
+        world().set({"a": "fig"})
+        let outer = Engine.opened(memory_store(), definitions())
+        ctx engine = outer
+        let inner = Engine.opened(memory_store(), definitions())
+        inner.defined(louder_definition())
+        let _ = inner.asked(louder_question("a"))
+        same(
+            "${inner.worked().length} worked by the engine asked, ${outer.worked().length} by the one in force",
+            "3 worked by the engine asked, 0 by the one in force",
+        )
+    }
+    then "a question asked of nothing is worked out once" {
+        world().set({"a": "fig", "b": "date"})
+        same("${count()} ${count()}", "2 2")
+    }
+    then "a method is a question too" {
+        world().set({"s": "kiwi"})
+        same("${Shelf { path: "s" }.width()}", "4")
+    }
+}
+
+spec "marks — a live answer stands while the engine holds it" {
+    then "asked with what may be absent, it is live by its arguments as they stand" {
+        let on = Stood.Shelved(null, "a")
+        let first = [stood(on, null, [null]), stood(Stood.Loose, 2, [])].join(", ")
+        let asked = [
+            stood_asked { s0: on, s1: null, s2: [null] },
+            stood_asked { s0: Stood.Loose, s1: 2, s2: [] },
+            stood_asked { s0: on, s1: 2, s2: [] },
+        ]
+        let live = ["${stood_live().get().has(a)}" for a in asked].join(" ")
+        let before = answers_read()
+        same(
+            "${first} / ${live} / ${stood(on, null, [null])} ${answers_read() - before}",
+            "- a -1 -, loose 2  / true true false / - a -1 - 0",
+        )
+    }
+    then "asked with one text that may be absent and nothing else, an absent one is live too" {
+        let asked = () -> [row_named(row) for row in [null, "", "a"]].join(", ")
+        let first = asked()
+        let before = answers_read()
+        same(
+            "${first} / ${asked()} / ${answers_read() - before} / ${row_named_live().get().keys().length} live",
+            "row -, row , row a / row -, row , row a / 0 / 3 live",
+        )
+    }
+    then "two asks that differ in absent against empty text alone share no live answer" {
+        let asked = () -> [stood(Stood.Shelved(row, "b"), null, tags) for row in [null, ""] for tags in [[null], [""], []]]
+            .join(", ")
+        let first = asked()
+        let again = asked()
+        let live = stood_live()
+            .get()
+            .keys()
+            .filter((k) -> match k.s0 { .Shelved(_, spot) -> spot == "b", .Loose -> false })
+            .length
+        same(
+            "${first} / ${again == first} / ${live} live",
+            "- b -1 -, - b -1 , - b -1 ,  b -1 -,  b -1 ,  b -1  / true / 6 live",
+        )
+    }
+    then "a cycle solved elsewhere leaves a held answer live: asked again, nothing is read back" {
+        world().set({"a": "fig"})
+        let _ = shout("a")
+        let _ = passes(3)
+        let before = answers_read()
+        let again = shout("a")
+        same("${again} ${answers_read() - before}", "fig! 0")
+    }
+    then "an answer let go does not stand live: a word pinned anew lets its readers go, and the reader asks again" {
+        world().set({"a": "fig"})
+        let _ = shout("a")
+        word_set("a", "plum")
+        same(shout("a"), "plum!")
+    }
+}
+
+spec "marks — an answer worked out here is the value its run returned" {
+    then "asked once, a question worked out here reads nothing back" {
+        world().set({"n": "pear"})
+        let before = answers_read()
+        let first = shout("n")
+        same("${first} ${answers_read() - before}", "pear! 0")
+    }
+    then "a least question solved over its cycle answers its settled value, and asked again reads nothing back" {
+        let first = "${passes(4)} ${passes(0)}"
+        let before = answers_read()
+        same(
+            "${first} ${passes(4)} ${passes(0)} ${answers_read() - before}",
+            "true false true false 0",
+        )
+    }
+}

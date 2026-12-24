@@ -1,0 +1,224 @@
+// What a companion reads of the names its site's module declares: each name its own text writes, declared there or not,
+// and no other — so a declaration come or gone asks again the companions that write its name, and no companion beside.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+use features.annotations.generated.{
+    AvraGenerated,
+    AvraGeneratorAsk,
+    AvraMade,
+    AvraTemplateRun,
+    generating,
+    per_ask,
+}
+use lowers.{AvraBuilt}
+use package.{AvraPackage, AvraSources}
+
+const SITE_META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
+
+/// A module of `@q.gen`: the generator `gen`, and the fn `helper` its template calls.
+fn gen_text(gen: string, helper: string) -> string { "use @std.meta.{Directive, Type}\n\nexport fn ${helper}() -> int { 7 }\n\nexport fn ${gen}(t: Type) -> Directive { Directive { name: t.name } }\n" }
+
+/// What a generator makes: a fn calling the helper of its own module, by its bare name.
+fn site_made(a: AvraGeneratorAsk) -> AvraGenerated {
+    match a.name {
+        "ga" -> templated("export fn from_a() -> int { helped() }", "@q.gen/src/one.av"),
+        "gb" -> templated("export fn from_b() -> int { other() }", "@q.gen/src/two.av"),
+        _ -> AvraGenerated.Unrun,
+    }
+}
+
+/// `text` made, every octet its template's own, written in the file `home`.
+fn templated(text: string, home: string) -> AvraGenerated {
+    AvraGenerated
+        .Made(
+            [
+                AvraMade {
+                    text: text,
+                    runs: [AvraTemplateRun { from: 0, to: text.length, home: home }],
+                },
+            ],
+        )
+}
+
+const SITE_A: string = "use @q.gen.one.{ga}\n\n@ga\nexport type T = { k: int }\n"
+
+const SITE_B: string = "use @q.gen.two.{gb}\n\n@gb\nexport type U = { k: int }\n"
+
+/// `app`: its module `m` holds the two annotated files `t` and `u`, each with a companion of its generator's and one of the
+/// prelude's formats, and `side` and `more`, which declare a fn each.
+const SITES: Map<string, string> = {
+    "src/main.av": "use m.{from_a, from_b}\n\nlet v = from_a() + from_b()\n",
+    "src/m/t.av": SITE_A,
+    "src/m/u.av": SITE_B,
+    "src/m/side.av": "export fn side() -> int { 1 }\n",
+    "src/m/more.av": "export fn more() -> int { 2 }\n",
+    "src/far/far.av": "export fn far() -> int { 1 }\n",
+}
+
+/// `SITES` with the file `path` written `text`.
+fn with_file(path: string, text: string) -> Map<string, string> {
+    mut out = SITES
+    out.set(path, text)
+    out
+}
+
+/// `app` of the files `files`, built.
+fn sites_built(files: Map<string, string>) -> AvraBuilt {
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), SITE_META)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/one.av"), gen_text("ga", "helped"))
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/two.av"), gen_text("gb", "other"))
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@q.gen" }
+        .list(AvraSources { root: "src", paths: ["src/one.av", "src/two.av"] })
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: files.keys() })
+    app.program("src/main.av")
+}
+
+fn sites_fresh(files: Map<string, string>) -> AvraBuilt {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(site_made)
+    sites_built(files)
+}
+
+/// `app` built of `before`, then of `after`: the annotated files whose companions are asked again, in order; what is
+/// refused; and "stale" where a new engine builds or refuses other than the warm one.
+fn renamed(before: Map<string, string>, after: Map<string, string>) -> string {
+    let cold = sites_fresh(after)
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(site_made)
+    let _ = sites_built(before)
+    let standing = ctx.engine.done.get().length
+    let warm = sites_built(after)
+    let asked = ctx.engine
+        .done
+        .get()
+        .drop(standing)
+        .filter(it.question.query.ends_with(".companion"))
+        .map((q) -> ctx.engine.named(q))
+    let files = [f for f in ["t", "u"] for q in asked if q.contains("src/m/${f}.av")]
+    let said = warm.refused.map(it.voice.said)
+    let stale = warm.saved() != cold.saved() || said != cold.refused.map(it.voice.said)
+    "[${files.join(" ")}]${if stale { " stale" } else { "" }}${if said.is_empty() { "" } else { ": ${said.join(" / ")}" }}"
+}
+
+/// `side` declaring `declared` too.
+fn beside(declared: string) -> Map<string, string> { with_file("src/m/side.av", "export fn side() -> int { 1 }\n${declared}") }
+
+/// A private fn of the name `ga`'s template calls, of another type: read by the companion, it would be refused.
+const TAKEN: string = "fn helped() -> string { \"site\" }\n"
+
+spec "a companion reads the names its text writes, one by one" {
+    then "a name no companion writes asks none again" { same(renamed(SITES, beside("fn quiet() -> int { 1 }\n")), "[]") }
+    then "an exported name no companion writes asks none again" { same(renamed(SITES, beside("export fn loud() -> int { 1 }\n")), "[]") }
+    then "a name one companion writes, taken by the site's module, asks that one, which still reads its template's" {
+        same(renamed(SITES, beside(TAKEN)), "[t]")
+    }
+    then "a name one companion writes, let go by the site's module, asks that one" { same(renamed(beside(TAKEN), SITES), "[t]") }
+    then "a name moved from one file of the module to another asks none" {
+        same(renamed(beside(TAKEN), with_file("src/m/more.av", "export fn more() -> int { 2 }\n${TAKEN}")), "[]")
+    }
+    then "a name moved out of the module asks the one that writes it" {
+        same(
+            renamed(
+                beside(TAKEN),
+                with_file("src/far/far.av", "export fn far() -> int { 1 }\n${TAKEN}"),
+            ),
+            "[t]",
+        )
+    }
+    then "a name another module declares asks none" {
+        same(
+            renamed(SITES, with_file("src/far/far.av", "export fn far() -> int { 1 }\n${TAKEN}")),
+            "[]",
+        )
+    }
+}
+
+spec "a companion rests on the text its generators make, never on what they were asked" {
+    then "a field more in the annotated type, which moves the ask and not the text, asks none again" {
+        same(renamed(SITES, with_file("src/m/t.av", SITE_A.replace("k: int", "k: int, j: int"))), "[]")
+    }
+    then "a name written beside the annotated type that the text reads asks its companion again" {
+        same(renamed(SITES, with_file("src/m/t.av", "${SITE_A}\n${TAKEN}")), "[t]")
+    }
+}
+
+/// One file both generators mark, `side` declaring `declared` too.
+fn both_marked(declared: string) -> Map<string, string> {
+    mut out = beside(declared)
+    out
+        .set(
+            "src/m/t.av",
+            "use @q.gen.one.{ga}\nuse @q.gen.two.{gb}\n\n@ga\n@gb\nexport type T = { k: int }\n",
+        )
+    out.set("src/m/u.av", "export type U = { k: int }\n")
+    out
+}
+
+spec "a file of two generators has a companion of each" {
+    then "a name one of them writes asks that one alone" { same(renamed(both_marked(""), both_marked(TAKEN)), "[t]") }
+    then "a name neither writes asks neither" { same(renamed(both_marked(""), both_marked("fn quiet() -> int { 1 }\n")), "[]") }
+    then "a name each writes, both taken at once, asks both" {
+        same(
+            renamed(both_marked(""), both_marked("${TAKEN}fn other() -> string { \"site\" }\n")),
+            "[t t]",
+        )
+    }
+}
+
+spec "a name a generator makes, declared beside its site too" {
+    then "is refused after an edit as it is in a fresh build" {
+        let edited = renamed(SITES, beside("export fn from_a() -> int { 2 }\n"))
+        same("${edited.contains("stale")} ${edited.contains("`from_a`")}", "false true")
+    }
+}
+
+/// How many companions a build of `files` over the store `store`, its generators run, works out.
+fn made_over(store: EngineMemoryStore, files: Map<string, string>) -> int {
+    ctx engine = Engine.opened(store, definitions())
+    ctx generating = per_ask(site_made)
+    companions_built(files)
+}
+
+/// How many a tool's own build of them does: it runs no generator, so every companion of it is empty.
+fn unrun_over(store: EngineMemoryStore, files: Map<string, string>) -> int {
+    ctx engine = Engine.opened(store, definitions())
+    companions_built(files)
+}
+
+fn companions_built(files: Map<string, string>) -> int {
+    let _ = sites_built(files)
+    ctx.engine.worked().filter(it.ends_with(".companion")).length
+}
+
+spec "a build and a tool's own build over one store keep each its own answer of a companion" {
+    then "a companion is worked once for each text it is made of, and neither build makes the other work one again" {
+        let store = memory_store()
+        let first = [made_over(store, SITES), unrun_over(store, SITES)]
+        let again = [made_over(store, SITES), unrun_over(store, SITES), made_over(store, SITES)]
+        same("${first[0]} ${first[1]} / ${again.map((n) -> "${n}").join(" ")}", "4 2 / 0 0 0")
+    }
+    then "after an edit no companion reads, none is worked again in either" {
+        let store = memory_store()
+        let _first = [made_over(store, SITES), unrun_over(store, SITES)]
+        let edited = beside("fn quiet() -> int { 1 }\n")
+        same(
+            "${made_over(store, edited)} ${unrun_over(store, edited)} ${made_over(store, edited)}",
+            "0 0 0",
+        )
+    }
+    then "after an edit one reads, each works that one again once" {
+        let store = memory_store()
+        let _first = [made_over(store, SITES), unrun_over(store, SITES)]
+        let edited = beside(TAKEN)
+        same(
+            "${made_over(store, edited)} ${made_over(store, edited)} ${unrun_over(store, edited)} ${made_over(store, edited)}",
+            "1 0 0 0",
+        )
+    }
+}

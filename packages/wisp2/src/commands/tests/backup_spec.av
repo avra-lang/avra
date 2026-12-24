@@ -1,0 +1,49 @@
+// What a landing says of the last whole backup, and the one it begins.
+use @std.io.{env, make_dirs, read_text, removed_tree, write_text}
+use @std.test.{AWAITED, awaited}
+use commands.backup.{backup_age, backup_begun, backup_failed}
+
+/// The text of the file at `path` once it is there.
+fn once_there(path: string) -> string {
+    let text = () -> (read_text(path) catch "").trim()
+    if awaited(() -> !text().is_empty()) { text() } else { "none" }
+}
+
+spec "the backup a landing owes" {
+    given "what the script left of its last whole one" {
+        then "one within the day is said" { backup_age("1000000\n", 1000000 + 7300) == "the last whole backup is 2 h old" }
+        then "one over a day old is said loudly, and what to run" {
+            backup_age("1000000", 1000000 + 86401) == "!! THE LAST WHOLE BACKUP IS 24 HOURS OLD: sh .lead/backup.sh"
+        }
+        then "none known is as loud" {
+            backup_age(null, 5) == "!! NO WHOLE BACKUP IS KNOWN: sh .lead/backup.sh" &&
+                backup_age("", 5) == backup_age(null, 5)
+        }
+    }
+    given "what the last one came to" {
+        then "one that was not copied is said loudly, by its own words" {
+            backup_failed("NOT COPIED 202612221457\n") == "!! THE LAST BACKUP IS NOT WHOLE: NOT COPIED 202612221457"
+        }
+        then "a whole one, or none, is not" { backup_failed("backed up 2026: 3 worktrees, abc\n") == "" && backup_failed(null) == "" }
+    }
+    given "a trunk that moved" {
+        let tree = "${env("PWD") ?? "."}/build/backup-spec"
+        let _ = removed_tree(tree)
+        let bare = backup_begun(tree)
+        let _ = make_dirs("${tree}/.lead")
+        let _ = write_text(
+            "${tree}/.lead/backup.sh",
+            "${AWAITED}awaited 'the case to look' \"[ -e '${tree}/looked' ]\"; echo NOT COPIED; exit 1\n",
+        )
+        let said = backup_begun(tree)
+        let log = said.split("last line of ").last() ?? ""
+        let at = log.split(",").first() ?? ""
+        let early = read_text("${at}.exit") catch "still running"
+        let _ = write_text("${tree}/looked", "")
+        let status = once_there("${at}.exit")
+        let words = once_there(at)
+        then "its backup is begun and not waited for" { early == "still running" }
+        then "and leaves its words and its status where the landing said" { status == "1" && words.contains("NOT COPIED") }
+        then "a checkout without the script is told, and refuses nothing" { bare.starts_with("!! NO BACKUP WAS BEGUN: ") }
+    }
+}

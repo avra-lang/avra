@@ -1,0 +1,132 @@
+// A read of a relation is a read: a question probing one key is told when that key's rows move, and only then.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.rows.{Relation, fact}
+use @std.engine.store.{EnginePath, disk_store, memory_store}
+use @std.io.{removed_tree, this_process}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+/// What each caller calls, as its source says: read only through the `source` input.
+once fn world() -> Cell<Map<string, string>> { Cell.new({}) }
+
+@Relation
+type Call = { @indexed caller: string, callee: string }
+
+@Encoded
+type Name = { name: string }
+
+const CALLERS: List<string> = ["f", "g"]
+
+fn question(query: string, caller: string) -> EngineAsk { EngineQuestion { query: query, arguments: Name { name: caller }.saved() }.keyed() }
+
+/// Each caller's rows filed: what a reader asks before it reads them. It answers nothing, so only the rows tell.
+fn filled() { for c in CALLERS { let _ = asked(question("calls", c)) } }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "source",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, args) -> Name { name: world().get().get(Name.from_saved(args)!.name) ?? "" }
+                .saved(),
+        },
+        EngineDefinition {
+            query: "calls",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, args) -> {
+                let caller = Name.from_saved(args)!.name
+                for callee in Name.from_saved(asked(question("source", caller)))!.name.split(" ") { fact(Call { caller: caller, callee: callee }) }
+                Name { name: "" }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "law",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, args) -> {
+                filled()
+                Name {
+                    name: Call.where_caller(Name.from_saved(args)!.name).map(it.callee).join(" "),
+                }
+                    .saved()
+            },
+        },
+        EngineDefinition {
+            query: "whole",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _args) -> {
+                filled()
+                Name { name: Call.rows().map(it.callee).join(" ") }.saved()
+            },
+        },
+    ]
+}
+
+fn answer(query: string, caller: string) -> string { Name.from_saved(asked(question(query, caller)))!.name }
+
+/// `caller`'s source edited to call `to`: what the law on `f` and the whole reader answer before and after, and how
+/// often each is worked out again.
+fn edited(caller: string, to: string) -> string {
+    world().set({"f": "a b", "g": "c"})
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let law = answer("law", "f")
+    let whole = answer("whole", "")
+    let from = ctx.engine.worked().length
+    mut w = world().get()
+    w.set(caller, to)
+    world().set(w)
+    ctx.engine.changed([question("source", caller).key])
+    let law_now = answer("law", "f")
+    let whole_now = answer("whole", "")
+    let again = ctx.engine.worked().drop(from)
+    "law ${law} -> ${law_now} (${again.filter(it == "law").length} again), whole ${whole} -> ${whole_now} (${again.filter(it == "whole").length} again)"
+}
+
+spec "rows — a probe of one key is a read of that key" {
+    then "another caller's rows move: the probe is not worked again, a whole read is" {
+        same(edited("g", "d"), "law a b -> a b (0 again), whole a b c -> a b d (1 again)")
+    }
+    then "the probed caller's rows move: the probe is worked again and answers the new rows" {
+        same(edited("f", "a e"), "law a b -> a e (1 again), whole a b c -> a e c (1 again)")
+    }
+    then "the probed caller worked again with the same rows: nothing is worked again" {
+        same(edited("f", "a b"), "law a b -> a b (0 again), whole a b c -> a b c (0 again)")
+    }
+}
+
+/// The law on `f` asked over the store at `at` by an engine of its own that takes up and keeps the frontier `p`, the store
+/// compacted after where `compact`: how much was worked, and how many records the frontier reaches that lie nowhere.
+fn kept_over(at: EnginePath, compact: bool) -> string {
+    let store = disk_store(at)
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.resumed("p")
+    let said = answer("law", "f")
+    ctx.engine.kept_frontier("p")
+    let missing = ctx.engine.frontiers_told().map(it.missing)
+    if compact { let _ = ctx.engine.compacted() }
+    let worked = ctx.engine.worked().length
+    store.closed()
+    "${said}, ${worked} worked, ${missing.map("${it}").join(" ")} nowhere"
+}
+
+/// The law on `f` asked by one engine, its store compacted, then by another.
+fn asked_over_a_compaction() -> string {
+    world().set({"f": "a b", "g": "c"})
+    let at = EnginePath("/tmp/avra-probed-reads-${this_process()}-${now_ms()}")
+    let first = kept_over(at, true)
+    let again = kept_over(at, false)
+    let _ = removed_tree(at.of)
+    "${first} | ${again}"
+}
+
+spec "rows — what read a place is kept by a compaction" {
+    then "the place is no record that lies nowhere, and the next engine works nothing" {
+        same(asked_over_a_compaction(), "a b, 5 worked, 0 nowhere | a b, 0 worked, 0 nowhere")
+    }
+}

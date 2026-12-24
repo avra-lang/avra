@@ -1,0 +1,141 @@
+// A program is walked a file a round, and what it reaches is what a walk of one definition after another reaches, in the
+// same order, after any edit as from nothing; an edit works again the rounds its own file stands in.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use items.{AvraSymbol}
+use lowers.{AvraInstanced}
+use features.externs.hosts.{AvraPackage as HostsPackage}
+use package.{AvraAsk, AvraPackage, parts_at}
+use reached.{AvraReached, definer_id}
+
+/// Each definition the program at `entry` asks, by its identity, met one after another from the entry's on: a queue of
+/// symbols, each asked by itself.
+fn asked_plainly(entry: string) -> List<string> {
+    let begun = P.entry_calls(entry).piece
+    mut instances: Map<AvraSymbol, AvraInstanced> = {}
+    for w in begun.wanted { instances.set(w.symbol, w) }
+    mut todo = begun.asks.concat(P.hosted_body_symbols(entry))
+    mut met: Map<AvraAsk, bool> = {}
+    mut out: List<string> = []
+    mut next = 0
+    while next < todo.length {
+        let symbol = todo[next]
+        next = next + 1
+        let site? = P.closure_site(parts_at(entry), symbol, instances.get(symbol)) else { continue }
+        let ask = AvraAsk { definer: site.definer, instance: site.apart }
+        if met.has(ask) { continue }
+        met.set(ask, true)
+        out.push(definer_id(site.definer).of.spelled())
+        let calls = AvraPackage { name: site.definer.package }
+            .piece_calls(site.definer, site.instance, P.gathered_for(entry, site.definer))
+        for w in calls.wanted { instances.set(w.symbol, w) }
+        todo.extend(calls.asks)
+    }
+    out.distinct()
+}
+
+/// How many files a drawn program has beside its entry.
+const DRAWN_FILES: int = 9
+
+/// The file `i` of a drawn program: a type with a method, and a fn that calls the fns of the files `calls` names, a
+/// generic of the first file's at a type of its own, and its method.
+fn drawn_file(i: int, calls: List<int>) -> string {
+    let uses = calls.filter(it != i).map((j) -> "use m${j}.{f${j}}\n").join("")
+    let shared = if i == 0 { "export fn first<T>(xs: List<T>) -> T { xs[0] }\n\n" } else { "use m0.{first}\n\n" }
+    let called = calls.map((j) -> " + f${j}(x - 1)").join("")
+    "${uses}${shared}type T${i} = { n: int }\n\nimpl T${i} {\n    fn twice() -> int { self.n * 2 }\n}\n\nexport fn f${i}(x: int) -> int { if x < 1 { 0 } else { first([T${i} { n: x }]).twice()${called} } }\n"
+}
+
+/// `n` numbers from `seed`: a linear congruential run (Knuth, TAOCP 3.2.1).
+fn rounds_drawn(seed: int, n: int) -> List<int> {
+    mut x = seed
+    mut out: List<int> = []
+    for _i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push(x / 65536)
+    }
+    out
+}
+
+/// The files `of` numbers calls, by the bits of `of`.
+fn calls_drawn(of: int) -> List<int> { [j for j in 0..DRAWN_FILES if of / two_to(j) % 8 == 1] }
+
+fn two_to(j: int) -> int { if j == 0 { 1 } else { 2 * two_to(j - 1) } }
+
+/// The files of a drawn program by path and text, its entry last, the file `i` calling what `calls[i]` draws.
+fn drawn_files(calls: List<int>) -> List<string> {
+    [t for i, of in calls for t in ["src/m${i}.av", drawn_file(i, calls_drawn(of))]]
+        .concat(["src/main.av", "use m0.{f0}\n\nlet n = f0(3)\n"])
+}
+
+/// What the program of `files`, listed in the engine in force, reaches.
+fn reached_of(files: List<string>) -> AvraReached { P.reached(listed_from(files).last()!) }
+
+/// How many definitions each of some walks met, and what was wrong with any.
+type WalksApart = { sizes: List<int>, wrong: List<string> }
+
+/// What is wrong with a drawn program's walk after each of `edits` edits drawn from `seed`, each file's calls drawn anew:
+/// a walk of one definition after another meets others, or a new engine answers otherwise.
+fn walks_apart(seed: int, edits: int) -> WalksApart {
+    let numbers = rounds_drawn(seed, DRAWN_FILES + 2 * edits)
+    mut calls = numbers.take(DRAWN_FILES)
+    ctx engine = Engine.opened(memory_store(), definitions())
+    mut wrong: List<string> = []
+    mut sizes: List<int> = []
+    for e in 0..edits {
+        let r = reached_of(drawn_files(calls))
+        sizes.push(r.asked.length)
+        if !r.stands { wrong.push("edit ${e}: it does not stand") }
+        if r.asked.map(it.of.spelled()) != asked_plainly("src/main.av") { wrong.push("edit ${e}: another walk") }
+        if r.saved() != reached_anew(drawn_files(calls)) { wrong.push("edit ${e}: another answer from nothing") }
+        calls[numbers[DRAWN_FILES + 2 * e] % DRAWN_FILES] = numbers[DRAWN_FILES + 2 * e + 1]
+    }
+    WalksApart { sizes: sizes, wrong: wrong.map("seed ${seed}, ${it}") }
+}
+
+/// What a new engine answers of the program of `files`, written.
+fn reached_anew(files: List<string>) -> Bytes {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    reached_of(files).saved()
+}
+
+spec "rounds — a program walked a file a round" {
+    then "reaches what a walk of one definition after another does, in its order, after every edit as from nothing" {
+        let walks = [1, 7, 42].map((seed) -> walks_apart(seed, 12))
+        same(
+            "${walks.flat_map(it.wrong).join("\n")}, sizes drawn apart: ${walks.flat_map(it.sizes).distinct().length > 4}",
+            ", sizes drawn apart: true",
+        )
+    }
+}
+
+/// A program of `n` files under one fn that calls each: how many rounds, sites and pieces are asked again once the first
+/// file's fn calls one more of them.
+fn round_asked(n: int) -> string {
+    let file = (i: int, calls: string) -> "export fn f${i}(x: int) -> int { x${calls} }\n"
+    let hub = "${(0..n).map((i) -> "use m${i}.{f${i}}\n").join("")}\nexport fn hub() -> int { ${(0..n).map((i) -> "f${i}(1)").join(" + ")} }\n"
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let texts = [t for i in 0..n for t in ["src/m${i}.av", file(i, "")]]
+        .concat(["src/hub.av", hub, "src/main.av", "use hub.{hub}\n\nlet v = hub()\n"])
+    let before = reached_of(texts)
+    let standing = ctx.engine.worked().length
+    ctx.engine
+        .buffered(EnginePlace.Package(P.name).at("src/m0.av"), "use m1.{f1}\n\n${file(0, " + f1(x)")}")
+    let after = P.reached("src/main.av")
+    let again = ctx.engine.worked().drop(standing).map(it.split(".").last()!)
+    let counts = ["reached", "round_gone", "closure_site", "piece_calls"]
+        .map((q) -> "${q} ${again.filter(it == q).length}")
+    "${before.asked.length == n + 1 && after.asked == before.asked} ${counts.join(", ")}"
+}
+
+spec "rounds — a call more in one fn" {
+    then "works that fn's round again and no other file's, whatever the count of files" {
+        same(
+            "${round_asked(4)}\n${round_asked(16)}",
+            "true reached 1, round_gone 1, closure_site 0, piece_calls 1\ntrue reached 1, round_gone 1, closure_site 0, piece_calls 1",
+        )
+    }
+}

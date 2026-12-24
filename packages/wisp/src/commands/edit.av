@@ -1,0 +1,58 @@
+//! `wisp edit [--unique] [--to <out>] -- <file> <old> <new>` — a file with its first `<old>` replaced by
+//! `<new>`, written back or to `<out>`: the one text edit the tree's attacks, mutations and benches
+//! make. `<old>` and `<new>` are plain text, nothing in them read as a pattern. An `<old>` the file
+//! does not hold is refused, and with `--unique` so is one it holds more than once, so an edit never
+//! lands where its author did not look. Exit 0 edited, 1 refused, 2 usage.
+use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.io.{read_text, write_text}
+
+type EditCmd = {}
+
+impl Runnable for EditCmd {
+    fn run(args: CliResult) -> int {
+        let file = args.arg("file")
+        let old = args.arg("old")
+        if file == "" || old == "" {
+            eprintln("usage: wisp edit [--unique] [--to <out>] -- <file> <old> <new>")
+            return 2
+        }
+        let text = read_text(file) catch {
+            eprintln("edit: no text at ${file}")
+            return 1
+        }
+        let edited? = edited_text(text, old, args.arg("new"), args.has_flag("unique")) else {
+            eprintln(
+                if args.has_flag("unique") { "edit: ${file} does not hold `${old}` exactly once" } else { "edit: ${file} does not hold `${old}`" },
+            )
+            return 1
+        }
+        let out = if args.option("to") == "" { file } else { args.option("to") }
+        match write_text(out, edited) {
+            .Ok(_) -> 0,
+            .Err(_) -> {
+                eprintln("edit: ${out} could not be written")
+                1
+            },
+        }
+    }
+}
+
+export command edit {
+    description: "A file with its first <old> replaced by <new>, plain text: refused where <old> is absent (or, with --unique, not unique)"
+    arg file { description: "the file to edit" }
+    arg old { description: "the text to replace" }
+    arg new { description: "what replaces it" }
+    flag unique { description: "refuse unless the file holds <old> exactly once" }
+    option to { description: "write the edited text here, leaving the file as it was" }
+    run: EditCmd {}
+}
+
+/// `text` with its first `old` replaced by `new`, or null where `old` is absent — or, when `only_one`, where
+/// it stands more than once.
+export fn edited_text(text: string, old: string, new: string, only_one: bool) -> string? {
+    let at = text.index_of(old)
+    if at < 0 { return null }
+    let after = text.substring(at + old.length, text.length)
+    if only_one && after.index_of(old) >= 0 { return null }
+    "${text.substring(0, at)}${new}${after}"
+}

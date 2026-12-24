@@ -1,0 +1,350 @@
+// An engine answering inside another's question: what is asked under it goes to it, nested to any depth, and lets go
+// of it however the body ends; an answer read through another engine moves when what it read there moves; and a
+// closed store refuses rather than answer from freed memory.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.frontier.{held_in}
+use @std.engine.hash.{hash}
+use @std.engine.rows.{EngineFact}
+use @std.engine.engine.{
+    Engine,
+    EngineDefinition,
+    EngineQuestion,
+    asked,
+    engine_in_force,
+    engines_reading,
+}
+use @std.engine.work.{EngineWork}
+use @std.engine.store.{
+    EnginePath,
+    EnginePlaced,
+    EngineStore,
+    closed_store,
+    disk_store,
+    memory_store,
+}
+use @std.io.{env, removed_tree, this_process, write_bytes}
+use @std.meta.{contained}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+@Encoded
+type Spot = { path: string }
+
+@Encoded
+type Word = { text: string }
+
+@Encoded
+type Count = { n: int }
+
+/// The question `query` asks of `path`.
+fn asking(query: string, path: string) -> EngineAsk { EngineQuestion { query: query, arguments: Spot { path: path }.saved() }.keyed() }
+
+/// The engine a question asks through, where a case sets one.
+once fn through() -> Cell<List<Engine>> { Cell.new([]) }
+
+/// `word` is an input each case sets; `length` reads it; `through` asks `length` of the engine `through()` holds;
+/// `broken` traps; `tool` counts its runs, an answer its run's alone; `asking tool` asks it; `vouching` vouches for asking
+/// that; `telling` reads the words at `a` and `b`, and its answer tells of `a` alone; `maker` answers what names the blob it
+/// keeps, and `naming` answers the same and keeps none.
+fn questions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "word",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _args) -> Word { text: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "length",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, args) -> Count {
+                n: Word.from_saved(e.asked(asking("word", Spot.from_saved(args)!.path)))!.text.length,
+            }
+                .saved(),
+        },
+        EngineDefinition {
+            query: "through",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, args) -> through().get().first()!
+                .answering(() -> asked(asking("length", Spot.from_saved(args)!.path))),
+        },
+        EngineDefinition {
+            query: "broken",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _args) -> never(),
+        },
+        EngineDefinition {
+            query: "tool",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _args) -> {
+                e.not_kept()
+                tool_runs().set(tool_runs().get() + 1)
+                Count { n: tool_runs().get() }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "asking tool",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, args) -> {
+                let _ = e.asked(asking("tool", Spot.from_saved(args)!.path))
+                Count { n: 0 }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "vouching",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, args) -> {
+                let path = Spot.from_saved(args)!.path
+                let _ = e.vouched_answer(.Content, () -> e.asked(asking("asking tool", path)))
+                Count { n: tool_runs().get() }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "telling",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _args) -> {
+                let said = e
+                    .told_answer(
+                        () -> ["a", "b"].map((at) -> e.asked(asking("word", at)))[0],
+                        (_said) -> { let _ = e.asked(asking("word", "a")) },
+                    )
+                Count { n: Word.from_saved(said)!.text.length }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "maker",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _args) -> e.kept(MADE.bytes()).saved(),
+        },
+        EngineDefinition {
+            query: "naming",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, args) -> e.asked(asking("maker", Spot.from_saved(args)!.path)),
+        },
+    ]
+}
+
+/// What `maker` makes beside its answer, which names it.
+const MADE: string = "an object"
+
+/// How many times `tool` ran in this process.
+once fn tool_runs() -> Cell<int> { Cell.new(0) }
+
+/// Octets a store lost.
+fn lost() -> Bytes? { null }
+
+/// Octets that are never there.
+fn never() -> Bytes { lost()! }
+
+/// An engine over `store` whose word at `a` is `word`.
+fn worded(word: string, store: dyn EngineStore = memory_store()) -> Engine {
+    let e = Engine.opened(store, questions())
+    e.set(asking("word", "a"), Word { text: word }.saved())
+    e
+}
+
+/// What `query` counts at `a`, asked of `e`.
+fn counted(e: Engine, query: string) -> int { Count.from_saved(e.asked(asking(query, "a")))!.n }
+
+/// The word at `a`, from the engine in force.
+fn word_in_force() -> string { Word.from_saved(asked(asking("word", "a")))!.text }
+
+/// A body that traps.
+fn trapping() -> bool { lost()!.length > 0 }
+
+spec "engine — answering" {
+    then "an answer whose blob the store lost is worked out again, never trapped on" {
+        let store = memory_store()
+        let _ = counted(worded("fig", store), "length")
+        mut blobs = store.blobs.get()
+        blobs.remove(hash(Count { n: 3 }.saved()).spelled())
+        store.blobs.set(blobs)
+        same("${counted(worded("fig", store), "length")}", "3")
+    }
+    then "an answer held, whose blob the store lost, is worked out again, never trapped on" {
+        let store = memory_store()
+        let e = worded("fig", store)
+        let _ = counted(e, "length")
+        mut blobs = store.blobs.get()
+        blobs.remove(hash(Count { n: 3 }.saved()).spelled())
+        store.blobs.set(blobs)
+        same("${counted(e, "length")}", "3")
+    }
+    then "what one run alone answers is asked again by the next, through a question asked and through one vouched for" {
+        let store = memory_store()
+        tool_runs().set(0)
+        let ran = [counted(Engine.opened(store, questions()), "vouching") for _i in 0..2]
+        let e = Engine.opened(store, questions())
+        same(
+            "${ran.map("${it}").join(" ")} ${counted(e, "vouching")} ${counted(e, "vouching")}",
+            "1 2 3 3",
+        )
+    }
+    then "an answer that tells what it is made of moves with that, and with nothing else its run read" {
+        let e = worded("fig")
+        e.set(asking("word", "b"), Word { text: "plum" }.saved())
+        let first = counted(e, "telling")
+        e.set(asking("word", "b"), Word { text: "melon" }.saved())
+        let beside = "${counted(e, "telling")} ${e.worked().filter(it == "telling").length}"
+        e.set(asking("word", "a"), Word { text: "kiwi" }.saved())
+        same(
+            "${first}, ${beside}, ${counted(e, "telling")} ${e.worked().filter(it == "telling").length}",
+            "3, 3 1, 4 2",
+        )
+    }
+    then "a blob the store lost is made again for a question that names it and keeps none" {
+        let store = memory_store()
+        let e = Engine.opened(store, questions())
+        let _ = e.asked(asking("naming", "a"))
+        let made = hash(MADE.bytes())
+        mut blobs = store.blobs.get()
+        blobs.remove(made.spelled())
+        store.blobs.set(blobs)
+        let missed = e.placed(made)
+        let _ = e.asked(asking("naming", "a"))
+        same("${missed == EnginePlaced.Unheld} ${e.blob(made) != null}", "true true")
+    }
+    then "a frontier kept where the disk refuses lists no answer the disk does not hold" {
+        // LICENSED input.asked: a file of this case's own, a store under which no directory can be made
+        let file = "${env("TMPDIR") ?? "/tmp"}/avra-frontier-refusing-${this_process()}-${now_ms()}"
+        let _ = write_bytes(file, [1].bytes()!)
+        let e = worded("fig", disk_store(EnginePath("${file}/store")))
+        let _ = counted(e, "length")
+        e.kept_frontier("w")
+        let _ = removed_tree(file)
+        same("${held_in(e.graph_of(e.frontier("w")!)!).length}", "0")
+    }
+    then "an answer read through another engine moves when what it read there moves" {
+        let other = worded("kiwi")
+        through().set([other])
+        let e = worded("fig")
+        let before = counted(e, "through")
+        other.set(asking("word", "a"), Word { text: "banana" }.saved())
+        same("${before} ${counted(e, "through")}", "4 6")
+    }
+    then "a question that read through another engine is worked again by a new engine over its store" {
+        let other = worded("kiwi")
+        through().set([other])
+        let store = memory_store()
+        let _ = counted(worded("fig", store), "through")
+        other.set(asking("word", "a"), Word { text: "banana" }.saved())
+        same("${counted(worded("fig", store), "through")}", "6")
+    }
+    then "an answer read through another engine is reused while what it read there holds" {
+        let other = worded("kiwi")
+        through().set([other])
+        let e = worded("fig")
+        let _ = counted(e, "through")
+        let again = counted(e, "through")
+        other.set(asking("word", "b"), Word { text: "plum" }.saved())
+        same(
+            "${again} ${counted(e, "through")} ${e.worked().filter(it == "through").length}",
+            "4 4 1",
+        )
+    }
+    then "a new engine over the store reuses an answer read through another, the other unmoved" {
+        let other = worded("kiwi")
+        through().set([other])
+        let store = memory_store()
+        let _ = counted(worded("fig", store), "through")
+        let stranger = worded("fig", store)
+        let _ = counted(stranger, "through")
+        let e = worded("fig", store)
+        e.partnered(other)
+        same(
+            "${counted(e, "through")} [${e.worked().join(" ")}] [${stranger.worked().join(" ")}]",
+            "4 [] [through]",
+        )
+    }
+    then "engines read through and closed leave nothing watching" {
+        let before = engines_reading()
+        let other = worded("kiwi")
+        through().set([other])
+        for _round in 0..20 {
+            let e = worded("fig")
+            let _ = counted(e, "through")
+            e.closed()
+        }
+        let watching = other.watchers.get().length
+        other.closed()
+        other.closed()
+        same("${watching} ${engines_reading() - before}", "0 0")
+    }
+    then "a closed engine lets go of every table it held" {
+        let store = memory_store()
+        let e = worded("fig", store)
+        let other = worded("kiwi")
+        e.partnered(other)
+        e.work_counted(EngineWork { of: "x" })
+        e.owned(hash("owner".bytes()), [EngineFact { relation: "r", row: "x".bytes(), keys: [] }])
+        let _ = counted(e, "length")
+        let held = "${e.filed.get().length > 0} ${e.work.get().length > 0} ${e.partners.get().length > 0} ${store.octets() > 0}"
+        e.closed()
+        other.closed()
+        same(
+            "${held} | ${e.definitions.get().length} ${e.worked().length} ${e.frames.get().length} ${e.listeners.get().length} ${e.filed.get().length} ${e.work.get().length} ${e.partners.get().length} ${store.octets()}",
+            "true true true true | 0 0 0 0 0 0 0 0",
+        )
+    }
+    then "answerings nest, the innermost answering, each let go after" {
+        let base = engine_in_force()
+        let x = worded("fig")
+        let y = worded("kiwi")
+        let z = worded("melon")
+        let said = x
+            .answering(
+                () -> y.answering(() -> z.answering(() -> word_in_force()) + word_in_force()) +
+                    word_in_force(),
+            )
+        same("${said} ${engine_in_force() == base}", "melonkiwifig true")
+    }
+    then "a body that traps lets go of its engine" {
+        let base = engine_in_force()
+        let r = contained(() -> worded("fig").answering(() -> trapping()))
+        same("${r is .Err} ${engine_in_force() == base}", "true true")
+    }
+    then "a question whose run traps lets go of its engine and its frame" {
+        let base = engine_in_force()
+        let e = worded("fig")
+        let r = contained(() -> e.answering(() -> e.asked(asking("broken", "a")).length > 0))
+        same(
+            "${r is .Err} ${engine_in_force() == base} ${e.frames.get().length} ${counted(e, "length")}",
+            "true true 0 3",
+        )
+    }
+    then "an engine closed leaves the store open under another over it, and the last closes it" {
+        let dir = "/tmp/avra-engine-answering-two-${this_process()}-${now_ms()}"
+        let store = disk_store(EnginePath(dir))
+        let first = worded("fig", store)
+        let second = worded("kiwi", store)
+        first.closed()
+        let r = contained(() -> second.answering(() -> word_in_force() == "kiwi"))
+        second.closed()
+        let after = contained(() -> second.answering(() -> word_in_force() == "kiwi"))
+        let _ = removed_tree(dir)
+        same(
+            "${match r { .Ok(b) -> "${b}", .Err(why) -> why }} ${match after { .Ok(_) -> "answered", .Err(why) -> "${why == closed_store()}" }}",
+            "true true",
+        )
+    }
+    then "a closed store refuses what it is asked" {
+        let dir = "/tmp/avra-engine-answering-${this_process()}-${now_ms()}"
+        let store = disk_store(EnginePath(dir))
+        let e = worded("fig", store)
+        store.closed()
+        let r = contained(() -> e.answering(() -> word_in_force() == "fig"))
+        let _ = removed_tree(dir)
+        same(match r { .Ok(_) -> "answered", .Err(why) -> why }, closed_store())
+    }
+}

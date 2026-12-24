@@ -1,0 +1,52 @@
+//! HOW THE SEED'S C IS COMPILED, for a machine with no compiler yet: a line a file — what to make, the
+//! file, and the words it is compiled under, parted by tabs. It is what the compiler says of its own C
+//! (`avra c --json`), every path from the tree's root, what a machine answers for itself left as a hole.
+use @std.c.{C_DIRECTORIES}
+use @std.json.codec.{json}
+use @std.path.{dir_of, joined_path, normalized, relative_path}
+
+/// One file of C, as `avra c --json` says it is compiled.
+@json
+export type CompiledFile = { makes: string, package: string, at: string, file: string, words: List<string> }
+
+/// Every file `avra c --json` named.
+@json
+export type Compiled = { files: List<CompiledFile> }
+
+/// A path of this machine, and the hole it is written as.
+export type Hole = { path: string, name: string }
+
+/// The recipe of `files`, the tree standing at `tree` and this machine's own paths written as `holes`.
+export fn recipe_of(files: List<CompiledFile>, tree: string, holes: List<Hole>) -> string {
+    [line_of(f, relative_path(tree, f.at), holes) for f in files].join("\n")
+}
+
+/// One file's line, its package standing at `dir` of the tree; its own directory is searched first.
+fn line_of(f: CompiledFile, dir: string, holes: List<Hole>) -> string {
+    let source = normalized(joined_path(dir, f.file))
+    let words = [word_of(w, dir, holes) for w in f.words]
+    [f.makes, source, "-I${dir_of(source)}"].concat(words).join("\t")
+}
+
+/// A word as any machine takes it: this machine's paths as holes, a directory of the package from the root.
+fn word_of(word: string, dir: string, holes: List<Hole>) -> string {
+    let holed = holes
+        .fold(word, (w, h) -> if h.path.is_empty() { w } else { w.replace(h.path, "{${h.name}}") })
+    if !holed.starts_with("-I") || holed.starts_with("-I{") { return holed }
+    "-I${normalized(joined_path(dir, holed.substring(2, holed.length)))}"
+}
+
+/// The directories of C a recipe's files stand in, each once: a package's `src/c` or `vendor`, whole, and
+/// the runtime.
+export fn directories_of(files: List<CompiledFile>, tree: string) -> List<string> {
+    let dirs = [relative_path(tree, copied_whole(f)) for f in files]
+    [d for i, d in dirs if !dirs.take(i).contains(d)]
+}
+
+/// The directory copied whole for a file: the one of its package's that holds C, or, for C that stands
+/// outright, where that stands.
+fn copied_whole(f: CompiledFile) -> string {
+    let own = C_DIRECTORIES.find((d) -> f.file.starts_with("${d}/"))
+    if own == null { f.at } else { joined_path(f.at, own!) }
+}
+

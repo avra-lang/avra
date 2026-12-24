@@ -1,0 +1,615 @@
+//! A VALUE'S LAYOUT, read off the new front end's types: the register class a value of a written type rides and, for a
+//! pointer, its box — decided by the type's shape and, for a type the program declares, by its declaration, exactly as
+//! the old compiler decides (core/layout.av's rules, ported over type terms). The layouts are `@std/ir`'s.
+use @std.engine.encoding.{Encoded}
+use @std.ir.{BoxKind, Layout, MapKeys, Reg, RtKind}
+use @std.meta.{Kind, source}
+use @std.syntax.{FN, NULLABLE, SPREAD, UNION, SyntaxHead, SyntaxType, made_type, text_type}
+use feature.{AvraInC, feature_types, language_feature}
+use language_features.{FEATURES}
+use items.{AvraLaid, DEFAULTED, MUT, MUT_HEAD, SEAT, STATE_HEAD}
+use features.unions.layout.{union_layout}
+
+/// What a layout reads of the declarations a type names: each record's and enum's shape, and what each named type and
+/// alias stands over — by head; and what is answered of a declared type one part at a time.
+export type AvraLaying = {
+    laid: fn(SyntaxHead) -> AvraLaid?,
+    shape: fn(SyntaxHead) -> SyntaxType?,
+    reads: AvraLaidReads = AvraLaidReads {},
+}
+
+/// What is answered of a declared type one part at a time, none where no answer of it is kept: what it is as a register,
+/// and where its field of a name stands.
+export type AvraLaidReads = {
+    declares: fn(SyntaxHead) -> AvraDeclaredRead? = (_h) -> null,
+    field: fn(SyntaxHead, string) -> AvraFieldRead? = (_h, _n) -> null,
+}
+
+/// The members a union type holds: each of its arguments, each union within it flattened; a type that is no union is
+/// itself one member.
+export fn union_members(t: SyntaxType) -> List<SyntaxType> {
+    if t.head() == UNION { t.args().flat_map(union_members) } else { [t] }
+}
+
+/// Whether every member of `from` is a member of `into`, compared by declared type identity.
+export fn union_holds(into: SyntaxType, from: SyntaxType) -> bool {
+    let held = union_members(into)
+    union_members(from).all((m) -> held.any(it == m))
+}
+
+/// What a value of the type `t` is to the machine; none for a type no value has yet — a parameter, a name that names no
+/// type, a named type that stands over itself.
+export fn avra_layout(t: SyntaxType, at: AvraLaying) -> Layout? { laid_term(t, at, []) }
+
+/// How a map files keys of the type `t`: text, words, a composite box read by its shape, or a key held in registers laid
+/// inline as its cells; none for a type with no layout, or that is no key. THE ONE PLACE a key's absence is met: a pair
+/// files its own, a spare tag is a word like another, and a nullable that rides its pointer is read by its shape, which
+/// asks whether it is there before it reads the box.
+export fn avra_keys(t: SyntaxType, at: AvraLaying) -> MapKeys? {
+    let key? = avra_layout(t, at) else { return null }
+    let keys? = key.map_keys() else { return null }
+    when {
+        !key.lone() -> if key.words_only() { MapKeys.Plain } else { MapKeys.Cells }
+        key.pointer() && at.seen(t).nullable() -> MapKeys.Composite
+        _ -> keys
+    }
+}
+
+/// What a declared type is as a register, read off its declaration: none where no record or enum declares it. It moves only
+/// where an edit moves how the type is held, so a field added to a boxed record moves nothing that holds one.
+@Encoded
+export type AvraDeclaredRead = { of: AvraDeclaredLayout? }
+
+/// What a declared type is as a register.
+@Encoded
+export enum AvraDeclaredLayout {
+    WordEnum
+    ValueEnum(counted: int)
+    BoxedEnum
+    FlatRecord(fields: List<Layout>)
+    BoxedRecord
+}
+
+/// `t`'s layout while the types `laying` are being laid out — each read meanwhile as boxed, a named type among them
+/// standing over itself; a seat's mark or written default is the type it marks.
+fn laid_term(t: SyntaxType, at: AvraLaying, laying: List<SyntaxHead>) -> Layout? {
+    let name? = t.head() else { return null }
+    let union = union_layout(name)
+    if union != null { return union }
+    let opened = at.opened(t)
+    if opened != null { return if laying.contains(name) { null } else { laid_term(opened!, at, laying.concat([name])) } }
+    when {
+        name == NULLABLE -> nullable_laid(t.args()[0], at, laying)
+        name == DYN_HEAD -> Layout.Boxed(BoxKind.Dyn)
+        name == STATE_HEAD -> SHARED
+        name == MUT_HEAD || name == DEFAULTED -> laid_term(t.args()[0], at, laying)
+        _ -> made_laid(name, t.args(), at, laying)
+    }
+}
+
+/// What a constructor `name` over `args` is: the language's own type, a fn's closure, a `Result` packed, or a declaration's
+/// layout.
+fn made_laid(name: SyntaxHead, args: List<SyntaxType>, at: AvraLaying, laying: List<SyntaxHead>) -> Layout? {
+    let language = language_layout(name)
+    if language != null { return language }
+    if name == FN { return Layout.Boxed(BoxKind.Closure) }
+    if name == RESULT_HEAD { return result_layout(args, at, laying) }
+    let d? = declared(name, at, laying) else { return null }
+    declared_layout(d)
+}
+
+/// A nullable of `inner`: the pointer itself where `inner` rides one, the same registers where it has a spare tag, a
+/// one-slot box where it is a flat record, else a pair — `null` alone a bare pointer. A named type is what it stands over,
+/// so a nullable of a named nullable holds two absences.
+fn nullable_laid(held: SyntaxType, at: AvraLaying, laying: List<SyntaxHead>) -> Layout? {
+    let carried? = laid_term(held, at, laying) else { return if held.is_param() { Layout.Bare } else { null } }
+    let inner = at.seen(held)
+    if inner.nullable() { return Layout.Maybe(carried) }
+    if carried.pointer() || carried.spare_tag() { return carried }
+    if carried is .Fields { return Layout.Boxed(BoxKind.Slot) }
+    let head? = inner.head() else { return Layout.Maybe(carried) }
+    let d? = declared(head, at, laying) else { return Layout.Maybe(carried) }
+    match d {
+        .WordEnum -> Layout.Word,
+        .FlatRecord(_) -> Layout.Boxed(BoxKind.Slot),
+        .ValueEnum(_) or .BoxedEnum or .BoxedRecord -> Layout.Maybe(carried),
+    }
+}
+
+/// A `Result` is a value enum where each side is one word, `Ok` tag 0 and `Err` tag 1.
+fn result_layout(args: List<SyntaxType>, at: AvraLaying, laying: List<SyntaxHead>) -> Layout? {
+    if args.length != 2 { return null }
+    let ok? = side_word(args[0], null, at, laying) else { return Layout.Boxed(BoxKind.Enum) }
+    let err? = side_word(args[1], null, at, laying) else { return Layout.Boxed(BoxKind.Enum) }
+    Layout.Tagged(ok + 2 * err)
+}
+
+/// What the declared type `name` is; none for a name no record or enum declares.
+fn declared(name: SyntaxHead, at: AvraLaying, laying: List<SyntaxHead>) -> AvraDeclaredLayout? {
+    if laying.is_empty() {
+        let kept = (at.reads.declares)(name)
+        if kept != null { return kept!.of }
+    }
+    declared_read(name, at, laying)
+}
+
+/// What the declared type `name` is, read off its declaration, inside the types `laying`.
+export fn declared_read(name: SyntaxHead, at: AvraLaying, laying: List<SyntaxHead> = []) -> AvraDeclaredLayout? {
+    let d? = at.laid(name) else { return null }
+    match d {
+        .Enum(params, variants, _names) -> {
+            if laying.contains(name) { return AvraDeclaredLayout.BoxedEnum }
+            enum_declared(name, params, variants.map(avra_payloads), at, laying.concat([name]))
+        },
+        .Record(params, _fields, _names, _defaulted) -> {
+            let fields? = at.fields_of(name) else { return null }
+            record_declared(params, fields.map(avra_answer(it.member)), at, laying)
+        },
+    }
+}
+
+/// An enum's layout: its tag alone, its tag and one word, or its box.
+fn enum_declared(
+    owner: SyntaxHead,
+    params: int,
+    variants: List<List<SyntaxType>>,
+    at: AvraLaying,
+    laying: List<SyntaxHead>,
+) -> AvraDeclaredLayout {
+    if params > 0 { return AvraDeclaredLayout.BoxedEnum }
+    if variants.all(it.is_empty()) { return AvraDeclaredLayout.WordEnum }
+    if variants.length > MOST_VALUED_VARIANTS { return AvraDeclaredLayout.BoxedEnum }
+    let words = [variant_word(owner, v, at, laying) for v in variants]
+    if words.any(it == null) { return AvraDeclaredLayout.BoxedEnum }
+    AvraDeclaredLayout.ValueEnum(counted_bits([w! for w in words]))
+}
+
+/// A record's layout: its fields in registers where it takes no parameters and each is a scalar, else its box.
+fn record_declared(params: int, fields: List<SyntaxType?>, at: AvraLaying, laying: List<SyntaxHead>) -> AvraDeclaredLayout? {
+    if params > 0 || fields.is_empty() { return AvraDeclaredLayout.BoxedRecord }
+    if !fields.all((f) -> f != null && scalar_field(f!, at)) { return AvraDeclaredLayout.BoxedRecord }
+    let laid = [laid_term(f!, at, laying) for f in fields]
+    if laid.any(it == null) { return null }
+    AvraDeclaredLayout.FlatRecord([l! for l in laid])
+}
+
+/// What one variant's payloads make of its word: none where it carries more than one or a payload is no one word, 0
+/// where the word is uncounted, 1 where it is a pointer the runtime counts.
+fn variant_word(
+    owner: SyntaxHead,
+    payloads: List<SyntaxType>,
+    at: AvraLaying,
+    laying: List<SyntaxHead>,
+) -> int? {
+    if payloads.length > 1 { return null }
+    let p? = payloads.first() else { return 0 }
+    side_word(p, owner, at, laying)
+}
+
+/// One side's word — a variant's payload, a `Result`'s side: 0 a scalar or a word enum, 1 a counted pointer; none for
+/// anything else. An enum carried inside its own variant (`owner`) is read as boxed.
+fn side_word(side: SyntaxType, owner: SyntaxHead?, at: AvraLaying, laying: List<SyntaxHead>) -> int? {
+    let t = at.seen(side)
+    let name? = t.head() else { return null }
+    if name == NULLABLE { return if t.args()[0].head() == owner || laid_term(t, at, laying)?.pointer() == true { 1 } else { null } }
+    if name == DYN_HEAD || name == FN { return 1 }
+    if name == owner { return null }
+    let layout? = laid_term(t, at, laying) else { return null }
+    match layout {
+        .Word -> 0,
+        .Boxed(_) -> 1,
+        .Void or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> null,
+    }
+}
+
+/// A field a flat record may hold: an `int`, a `bool`, an enum whose variants carry nothing, or that enum's nullable.
+fn scalar_field(field: SyntaxType, at: AvraLaying) -> bool {
+    let t = at.seen(field)
+    let name? = t.head() else { return false }
+    when {
+        name == NULLABLE -> word_enum(t.args()[0], at)
+        name == DYN_HEAD -> false
+        _ -> name.plain() == "int" || name.plain() == "bool" || word_enum(t, at)
+    }
+}
+
+/// Whether `t` names an enum whose variants carry nothing.
+fn word_enum(t: SyntaxType, at: AvraLaying) -> bool {
+    let h? = at.seen(t).head() else { return false }
+    let d? = at.laid(h) else { return false }
+    match d {
+        .Enum(params, variants, _names) -> params == 0 && variants.all(avra_payloads(it).is_empty()),
+        .Record(_, _, _, _) -> false,
+    }
+}
+
+/// A declared type's layout.
+fn declared_layout(d: AvraDeclaredLayout) -> Layout {
+    match d {
+        .WordEnum -> Layout.Word,
+        .ValueEnum(counted) -> Layout.Tagged(counted),
+        .BoxedEnum -> Layout.Boxed(BoxKind.Enum),
+        .FlatRecord(fields) -> if fields.length == 1 { fields[0] } else { Layout.Fields(fields) },
+        .BoxedRecord -> Layout.Boxed(BoxKind.Record),
+    }
+}
+
+/// The bits of the variants whose word is counted: bit `t` for variant `t`.
+fn counted_bits(words: List<int>) -> int { [w * (1 << t) for t, w in words].fold(0, (a, b) -> a + b) }
+
+/// The layout of the language's own type the head `h` names; none for any other.
+export fn language_layout(h: SyntaxHead) -> Layout? {
+    let word? = h.plain() else { return null }
+    LANGUAGE_TYPES.get(word)?.layout
+}
+
+/// What C does with a value of the language's own type the head `h` names; nothing for any other.
+export fn language_in_c(h: SyntaxHead) -> AvraInC { LANGUAGE_TYPES.get(h.plain() ?? "")?.in_c ?? AvraInC.Unread }
+
+/// A type the language owns: how it is laid out, and the `@std.meta` `Kind` variant it is read as by a generator —
+/// none where `Kind` reads it as a declared name — and what C does with one.
+export type AvraLanguageType = { layout: Layout, kind: Kind? = null, in_c: AvraInC = AvraInC.Unread }
+
+/// The language's built-in types, declared by the features that own them.
+export fn language_types(features: List<language_feature>) -> Map<string, AvraLanguageType> {
+    mut out: Map<string, AvraLanguageType> = {}
+    for t in feature_types(features) {
+        out.set(t.word, AvraLanguageType { layout: t.layout, kind: t.kind, in_c: t.in_c })
+    }
+    out
+}
+
+/// The types the language owns, read from its features.
+export const LANGUAGE_TYPES: Map<string, AvraLanguageType> = language_types(FEATURES)
+
+/// The language's own `Result`, packed as a value enum where each side is one word.
+export const RESULT: string = "Result"
+
+/// The constructor the language's own `Result` is.
+export const RESULT_HEAD: SyntaxHead = SyntaxHead.Named(RESULT, [])
+
+/// The mark a value carried with its methods wears: `dyn View`.
+export const DYN: string = "dyn"
+
+/// The constructor a value carried with its methods is: `dyn` over what it carries.
+export const DYN_HEAD: SyntaxHead = SyntaxHead.Named(DYN, [])
+
+/// The marks that make a type of their own over what they mark; any other is read through.
+@source
+export const MARKS: List<string> = [DYN, MUT]
+
+/// The heads the marks are read as.
+export const MARK_HEADS: List<SyntaxHead> = [DYN_HEAD, MUT_HEAD]
+
+/// An enum carrying more variants than this keeps its box.
+const MOST_VALUED_VARIANTS: int = 62
+
+/// The layout of an element of the list type `t`, read through what a named type stands over; none where it is no list.
+export fn avra_element(t: SyntaxType, at: AvraLaying) -> Layout? { laid_term(avra_element_type(t, at)?, at, []) }
+
+/// The element type of the list type `t`, read through what a named type stands over; none where it is no list.
+export fn avra_element_type(t: SyntaxType, at: AvraLaying) -> SyntaxType? {
+    let list = at.seen(t)
+    if list.head() == LIST && list.args().length == 1 { list.args()[0] } else { null }
+}
+
+/// How the box of a `state` binding or field lies: as a `Cell` does.
+export const SHARED: Layout = Layout.Boxed(BoxKind.Cell)
+
+export const LIST: SyntaxHead = SyntaxHead.Named("List", [])
+export const MAP: SyntaxHead = SyntaxHead.Named("Map", [])
+
+/// The layout of a record field written as its member (`fn<Owner, T>`) in a value of `owner`: `T` with each of the owner's
+/// parameters as `owner` fills it; none where that type has none yet. A `state` field is the box its value stands in.
+export fn avra_field_layout(member: SyntaxType, owner: SyntaxType, at: AvraLaying) -> Layout? {
+    let t? = field_held(member, owner) else { return null }
+    laid_term(t, at, [])
+}
+
+/// The type of the field `member` — a fn from its record to it — of a record of the type `owner`: its record's
+/// parameters read off `owner`; none where `owner` fills them not.
+export fn avra_field_type(member: SyntaxType, owner: SyntaxType) -> SyntaxType? {
+    let t? = field_held(member, owner) else { return null }
+    if t.head() == STATE_HEAD { t.args()[0] } else { t }
+}
+
+/// Whether the field `member` is a `state` one.
+export fn avra_field_stated(member: SyntaxType) -> bool { avra_answer(member)?.head() == STATE_HEAD }
+
+/// `avra_field_type`, a `state` field's as its record holds it.
+fn field_held(member: SyntaxType, owner: SyntaxType) -> SyntaxType? {
+    let t? = avra_answer(member) else { return null }
+    let seat? = avra_seats(member).first() else { return t }
+    let fill = seat.matched(owner)
+    let ordered = [fill.get(i) for i in 0..fill.length]
+    if ordered.any(it == null) { return null }
+    t.filled(ordered.map(it!))
+}
+
+/// How a `for` walks a value: counting from a range's start to its end, or reading in turn a list's elements, a map's
+/// entries, what a set holds, or octets.
+export enum AvraWalk { Counted, Listed, Keyed, Members, Octets }
+
+/// What a `for` walks: an index from `from` up to `to`, each element read from `items` by it, each key from `keys` —
+/// the index itself where either is absent — or read as the octet of `octets` standing there. Walked backwards, each
+/// element is read as far below `last` as the index has come, the key the index still.
+export type AvraWalkSource = {
+    from: Reg,
+    to: Reg,
+    items: Reg? = null,
+    keys: Reg? = null,
+    octets: Reg? = null,
+    last: Reg? = null,
+}
+
+/// What is said where one binder walks a type each turn of which binds two.
+export type AvraBoth = { said: string, help: string }
+
+const ENTRY_BOTH: AvraBoth = AvraBoth {
+    said: "a map walks as key and value — `for k, v in m` binds both",
+    help: "name the key and the value: `for k, v in m { … }`",
+}
+
+const PAIR_BOTH: AvraBoth = AvraBoth {
+    said: "two lists walk together — `for a, b in xs.zip(ys)` binds one of each",
+    help: "name an element of each: `for a, b in xs.zip(ys) { … }`",
+}
+
+/// Each type a `for` walks: the type, what each turn binds — its element and, where it has one, its key — how lowering
+/// walks its value, none where only the call making one is walked, and what is said where one binder walks a type whose
+/// turn binds two. Typing's `element`, `alone` and `key` and lowering's walk are each this table, read; a `@supply`
+/// type's rows come from its mark and `taken` answer in `types.av`, never listed here.
+export const WALKABLE: List<AvraWalkable> = table<AvraWalkable> {
+    over             | element | key   | how              | both
+    "List<'t>"       | "'t"    | "int" | AvraWalk.Listed  | null
+    "Map<'k, 'v>"    | "'v"    | "'k"  | AvraWalk.Keyed   | ENTRY_BOTH
+    "Set<'t>"        | "'t"    | null  | AvraWalk.Members | null
+    "Range"          | "int"   | null  | AvraWalk.Counted | null
+    "Bytes"          | "int"   | null  | AvraWalk.Octets  | null
+    "Zipped<'a, 'b>" | "'b"    | "'a"  | null             | PAIR_BOTH
+}
+
+/// The constructor each of `WALKABLE` walks, in its order, read once.
+once fn walked_heads() -> List<SyntaxHead?> { WALKABLE.map(text_type(it.over, MARKS).head()) }
+
+/// Each type only a walk's head makes: no value is one, so it has no member and all of it is known.
+export fn heads_alone() -> List<SyntaxHead> { [text_type(w.over, MARKS).head()! for w in WALKABLE if w.how == null] }
+
+/// A type a `for` walks: see `WALKABLE`.
+export type AvraWalkable = { over: string, element: string, key: string?, how: AvraWalk?, both: AvraBoth? }
+
+/// How a `for` walks a value of type `t`, a named type as its shape: none where it is no type a `for` walks.
+export fn avra_walk(t: SyntaxType, at: AvraLaying) -> AvraWalk? {
+    let name? = at.seen(t).head() else { return null }
+    if name == NULLABLE || name == DYN_HEAD { return null }
+    let i = walked_heads().index_of(name)
+    if i < 0 { null } else { WALKABLE[i].how }
+}
+
+/// Whether a `for` walks a value of the type headed `h`.
+export fn avra_walked(h: SyntaxHead?) -> bool { h != null && walked_heads().contains(h) }
+
+/// The type of each seat of the fn type `t`, in order; none where `t` is no fn type.
+export fn avra_seats(t: SyntaxType) -> List<SyntaxType> { if t.head() == FN { t.args().take(t.args().length - 1) } else { [] } }
+
+/// What a voice calls the seat `i` of those named `names`: its name, or its place, `#1` the first, where it has none.
+export fn seat_word(names: List<string>, i: int) -> string {
+    let name = names.get(i) ?? ""
+    if name.is_empty() { "#${i + 1}" } else { name }
+}
+
+/// The seats, each by its place past the receiver, an impl's fn written `mine` gives a default that the fn type `promised`
+/// its trait signs does not.
+export fn defaulted_alone(promised: SyntaxType, mine: SyntaxType) -> List<int> {
+    let own = mine.args()
+    let signed = promised.args()
+    if own.length != signed.length { return [] }
+    [i - 1 for i, s in signed if i > 0 && own[i].head() == DEFAULTED && s.head() != DEFAULTED && s.head() != MUT_HEAD]
+}
+
+/// The fn type `promised` a trait signs, each of its seats `at`, by its place past the receiver, left off as well.
+export fn defaulted_beside(promised: SyntaxType, at: List<int>) -> SyntaxType {
+    if at.is_empty() { return promised }
+    made_type(promised.head()!, [if at.contains(i - 1) { made_type(DEFAULTED, [s]) } else { s } for i, s in promised.args()])
+}
+
+/// The type a seat `s` written with a default takes; none where it is written with none.
+export fn avra_defaulted(s: SyntaxType) -> SyntaxType? {
+    let seat = avra_unmarked(s)
+    if seat.head() == DEFAULTED && seat.args().length == 1 { seat.args()[0] } else { null }
+}
+
+/// The seat `s` as it is filled: what it marks where it writes through what it is handed — through a nullable, whose
+/// mark stands on what it holds (`mut T?` is `(mut T)?`).
+export fn avra_unmarked(s: SyntaxType) -> SyntaxType {
+    if s.head() == MUT_HEAD && s.args().length == 1 { return s.args()[0] }
+    if s.head() == NULLABLE && s.args().length == 1 && s.args()[0].head() == MUT_HEAD { return made_type(NULLABLE, [avra_unmarked(s.args()[0])]) }
+    s
+}
+
+/// The seat `s` as a value handed in seat order fills it: a rest seat by its list whole, any other as it is.
+export fn rest_listed(s: SyntaxType) -> SyntaxType {
+    let bare = avra_unmarked(s)
+    if bare.head() == SPREAD { bare.args()[0] } else { s }
+}
+
+/// Whether the seat `s` writes through what it is handed: marked `mut`, itself or as what a nullable holds.
+export fn avra_seat_writes_through(s: SyntaxType) -> bool { avra_unmarked(s) != s }
+
+/// Whether each seat of the fn type `t` writes through what it is handed, in order.
+export fn avra_seat_writes(t: SyntaxType) -> List<bool> { avra_seats(t).map(avra_seat_writes_through) }
+
+/// Whether the seat `s` is a `state` place the caller owns: marked `state`, itself or as what a nullable holds.
+export fn avra_seat_stated(s: SyntaxType) -> bool {
+    if s.head() == STATE_HEAD && s.args().length == 1 { return true }
+    if s.head() == NULLABLE && s.args().length == 1 && s.args()[0].head() == STATE_HEAD { return true }
+    false
+}
+
+/// Whether each seat of the fn type `t` is a `state` place the caller owns, in order.
+export fn avra_seat_states(t: SyntaxType) -> List<bool> { avra_seats(t).map(avra_seat_stated) }
+
+/// The value an argument passed by name gives: `:<step, int>` gives `int`; any other type itself.
+export fn avra_valued(t: SyntaxType) -> SyntaxType { if t.head() == SEAT && t.args().length == 2 { t.args()[1] } else { t } }
+
+/// The type the fn type `t` answers: its last part; none where `t` is no fn type.
+export fn avra_answer(t: SyntaxType) -> SyntaxType? { if t.head() == FN { t.args().last() } else { null } }
+
+/// The payloads a variant's member (`fn<Owner, payloads..., Owner>`) carries: its seats past the owner.
+export fn avra_payloads(member: SyntaxType) -> List<SyntaxType> { avra_seats(member).drop(1) }
+
+/// A width word an extern seat may name: the number type it carries, and the kind it crosses to C as.
+export type AvraWidth = { carries: string, kind: RtKind }
+
+/// The width words an extern seat may name, read from the runtime kinds that carry a width.
+export const WIDTHS: Map<string, AvraWidth> = widths_of(RtKind.every())
+
+/// Each runtime kind that carries a width, keyed by its word.
+fn widths_of(kinds: List<RtKind>) -> Map<string, AvraWidth> {
+    mut out: Map<string, AvraWidth> = {}
+    for k in kinds {
+        let carries? = k.width_carries() else { continue }
+        out.set(k.word(), AvraWidth { carries: carries, kind: k })
+    }
+    out
+}
+
+/// The runtime row that appends a value of the layout `l` to the text being built — a text, a word, a real or a truth;
+/// none for any other, which no hole shows.
+export fn appended_by(l: Layout) -> string? {
+    match l {
+        .Word -> "avra_text_add_int",
+        .Real -> "avra_text_add_float",
+        .Truth -> "avra_text_add_bool",
+        .Boxed(box) -> if box is .Text { "avra_text_add" } else { null },
+        .Void or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> null,
+    }
+}
+
+/// The types the language owns that a hole shows: each laid out so it becomes text.
+export const SHOWN: List<string> = [t for t, l in LANGUAGE_TYPES if appended_by(l.layout) != null]
+
+/// A field of a record as its layout reads it: its member text (`fn<Owner, T>`), its name, whether it is written with a
+/// default, and the record that writes it with its place among that record's own written fields, over the arguments `args` a
+/// spread fills that record's parameters with, each as the outermost record's parameters read.
+@Encoded
+export type AvraLaidField = { member: SyntaxType, name: string, defaulted: bool, home: SyntaxHead, at: int, args: List<SyntaxType> = [] }
+
+impl AvraLaidField {
+    /// Whether it is a `state` field: every copy of its record holds the one box its value stands in.
+    fn stated() -> bool { avra_field_stated(self.member) }
+
+    /// Its type in a value of the record `owner`; none where `owner` fills not the record's parameters.
+    fn type_in(owner: SyntaxType) -> SyntaxType? { avra_field_type(self.member, owner) }
+}
+
+/// Where a field of a record stands: its place among the record's fields, and the cells of the fields before it — `cells`
+/// of those laid out alike in every value of the record, none where one of them has no layout yet, and in `open` the
+/// member text of each whose layout the record's arguments decide.
+@Encoded
+export type AvraFieldPlace = { field: AvraLaidField, index: int, cells: int?, open: List<SyntaxType> = [] }
+
+/// What a record answers of a name: where its field of that name stands; none where it has none.
+@Encoded
+export type AvraFieldRead = { at: AvraFieldPlace? }
+
+impl AvraLaying {
+    /// What the named type `t` stands over, its parameters filled by `t`'s arguments; none where `t` names none.
+    fn opened(t: SyntaxType) -> SyntaxType? {
+        let shape? = self.shape(t.head()?) else { return null }
+        let args = t.args()
+        if args.is_empty() { shape } else { shape.mapped_params((at) -> args.get(at)) }
+    }
+
+    /// `t` as a READ sees it: through each name it wears to what that stands over, down to a type that is no name's — or
+    /// the first `held` stops at. THE ONE PLACE a name is seen through; a seat judges `t` itself. A type standing over
+    /// itself is seen as itself, which no layout has.
+    fn seen(t: SyntaxType, held: fn(SyntaxType) -> bool = (_t) -> false) -> SyntaxType { self.seen_past(t, held, []) }
+
+    /// `seen`, the names `met` passed on the way.
+    fn seen_past(t: SyntaxType, held: fn(SyntaxType) -> bool, met: List<SyntaxHead>) -> SyntaxType {
+        let head? = t.head() else { return t }
+        if met.contains(head) || held(t) { return t }
+        let opened? = self.opened(t) else { return t }
+        self.seen_past(opened, held, met.concat([head]))
+    }
+
+    /// The fields of the record `h`, in order, each spread (`..S`) read as `S`'s fields in its place, worn as `h`'s;
+    /// none where `h` names no record, or a spread reaches a record it stands in.
+    fn fields_of(h: SyntaxHead) -> List<AvraLaidField>? { self.fields_within(h, []) }
+
+    /// `fields_of` the record `h`, spread inside the records `beneath`.
+    fn fields_within(h: SyntaxHead, beneath: List<SyntaxHead>) -> List<AvraLaidField>? {
+        if beneath.contains(h) { return null }
+        let laid? = self.laid(h) else { return null }
+        let written? = written_fields(h, laid) else { return null }
+        let parts = [self.spread_in(f, beneath.concat([h])) for f in written]
+        if parts.any(it == null) { null } else { parts.map(it!).flatten() }
+    }
+
+    /// Where the field `name` of the record `h` stands; none where it has none.
+    fn field_at(h: SyntaxHead, name: string) -> AvraFieldPlace? {
+        let kept = (self.reads.field)(h, name)
+        if kept != null { kept!.at } else { self.places_of(h)?.get(name) }
+    }
+
+    /// Where each field of the record `h` stands, by name; none where `h` names no record.
+    fn places_of(h: SyntaxHead) -> Map<string, AvraFieldPlace>? {
+        let fields? = self.fields_of(h) else { return null }
+        mut out: Map<string, AvraFieldPlace> = {}
+        mut cells: int? = 0
+        mut open: List<SyntaxType> = []
+        for i, f in fields {
+            if !out.has(f.name) { out.set(f.name, AvraFieldPlace { field: f, index: i, cells: cells, open: open }) }
+            let t = avra_answer(f.member)
+            if t != null && !t!.params().is_empty() {
+                open = open.concat([f.member])
+            } else {
+                let l = if t == null { null } else { avra_layout(t!, self) }
+                cells = if cells == null || l == null { null } else { cells! + l!.cells() }
+            }
+        }
+        out
+    }
+
+    /// The cell the field at `at` of a boxed value of the record `owner` begins at; none where a field before it is no whole
+    /// cells, or names a type no layout reads yet.
+    fn cells_before(at: AvraFieldPlace, owner: SyntaxType) -> int? {
+        let alike? = at.cells else { return null }
+        let open = [avra_field_layout(m, owner, self) for m in at.open]
+        if open.any(it == null) { null } else { alike + open.map(it!.cells()).sum() }
+    }
+
+    /// The field `f`, or where it spreads a record, its fields over the spread's arguments, worn as `f`'s owner's.
+    fn spread_in(f: AvraLaidField, beneath: List<SyntaxHead>) -> List<AvraLaidField>? {
+        let spread? = avra_spread_of(f.member) else { return [f] }
+        let head? = spread.head() else { return null }
+        let fields? = self.fields_within(head, beneath) else { return null }
+        fields
+            .map((g) -> g with { member: made_type(FN, [f.member.args()[0], g.member.args()[1].filled(spread.args())]), args: if g.home == head { spread.args() } else { g.args.map(it.filled(spread.args())) } })
+    }
+}
+
+/// The fields the record `h` writes, its layout `d`, each spread still a field of its own; none where `d` is no record.
+fn written_fields(h: SyntaxHead, d: AvraLaid) -> List<AvraLaidField>? {
+    match d {
+        .Record(_p, members, names, defaulted) -> [AvraLaidField {
+            member: m,
+            name: names[i],
+            defaulted: defaulted[i],
+            home: h,
+            at: members.take(i).filter(avra_spread_of(it) == null).length,
+        } for i, m in members],
+        .Enum(_p, _v, _n) -> null,
+    }
+}
+
+/// What a field spreading a record's fields wears: `..S` is `..<S>`, a constructor no program can name, read as `S`'s
+/// fields in its place.
+export const SPREAD_FIELDS: SyntaxHead = SyntaxHead.Named("..", [])
+
+/// The record a field of the member text `member` spreads (`..S`); none where it is no spread.
+export fn avra_spread_of(member: SyntaxType) -> SyntaxType? {
+    let t? = avra_answer(member) else { return null }
+    if t.head() == SPREAD_FIELDS && t.args().length == 1 { t.args()[0] } else { null }
+}

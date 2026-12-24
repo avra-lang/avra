@@ -1,0 +1,883 @@
+// A package's meaning as engine questions: an edit inside an item re-reads its file and judges nothing package-wide;
+// an edit to what a file offers judges the package anew, and its laws answer from the edit.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineEntry, EngineLocation, EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.syntax.{SyntaxHead}
+use @std.test.{all_of, same}
+use avra.{parsed}
+use declarations.{AvraRefusal}
+use items.{AvraSurface, AvraSymbol, avra_head}
+use package.{AvraPackage, AvraSources, structural_fingerprint}
+
+fn file(path: string) -> EngineLocation { EnginePlace.Package("p").at(path) }
+
+const SOURCES: AvraSources = AvraSources { root: "src", paths: ["src/a.av", "src/b.av"] }
+
+/// The questions about the whole package: what an edit inside one file should leave standing.
+const WIDE: List<string> = ["refused", "package_said", "module_names"]
+
+/// The package's laws, said; and which package-wide questions the engine worked out to answer them.
+fn judged(e: Engine) -> string {
+    let before = e.worked().length
+    P.list(SOURCES)
+    let said = P
+        .refused()
+        .map((r: AvraRefusal) -> "${r.file}#${r.item}: ${r.voice.said}")
+        .join(" / ")
+    let wide = [q for w in e.worked().drop(before) for q in [w.split(".").last()!] if WIDE.contains(q)]
+    "${if said == "" { "clean" } else { said }} — ${if wide.is_empty() { "none package-wide" } else { wide.join(", ") }}"
+}
+
+spec "package — remembered" {
+    then "an edit inside an item judges nothing package-wide; an edit to what a file offers does" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "use b.{f}\nfn g() { 1 }")
+        ctx.engine.buffered(file("src/b.av"), "export fn f() {}")
+        let first = judged(ctx.engine)
+        ctx.engine.buffered(file("src/a.av"), "use b.{f}\nfn g() { 2 }")
+        let inside = judged(ctx.engine)
+        ctx.engine.buffered(file("src/b.av"), "fn f() {}")
+        let offered = judged(ctx.engine)
+        same(
+            [first, inside, offered].join("\n"),
+            [
+                "clean — refused, package_said",
+                "clean — none package-wide",
+                "0#0: `b` keeps `f` private — package_said, refused",
+            ]
+                .join("\n"),
+        )
+    }
+}
+
+spec "package — attacked" {
+    then "lines added before every item move every span and judge nothing package-wide" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "use b.{f}")
+        ctx.engine.buffered(file("src/b.av"), "export fn f() {}")
+        let _ = judged(ctx.engine)
+        ctx.engine.buffered(file("src/b.av"), "\n\n// moved\n\nexport fn f() {}")
+        same(judged(ctx.engine), "clean — none package-wide")
+    }
+    then "a file that stops parsing whole is judged anew: what it declares is no longer known, and its failure is said, once a line" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "use b.{f}")
+        ctx.engine.buffered(file("src/b.av"), "fn f() {}")
+        let private = judged(ctx.engine)
+        ctx.engine.buffered(file("src/b.av"), "fn f() {}\nfn (")
+        same(
+            "${private.split(" — ")[0]} / ${judged(ctx.engine)}",
+            "0#0: `b` keeps `f` private / 1#1: expected \")\" — refused, package_said",
+        )
+    }
+    then "a package of no files, and a file that is nowhere, are clean" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        P.list(AvraSources { root: "src", paths: [] })
+        let none = P.refused().length
+        P.list(AvraSources { root: "src", paths: ["src/gone.av"] })
+        let nowhere = P.refused().length
+        same("${none} ${nowhere}", "0 0")
+    }
+}
+
+spec "package — passing a name on by `export use`" {
+    then "two modules each passing a name on from the other are refused at each `export use`, and a reader of it is typed" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/m1/a.av"), "export use m2.{X}")
+        ctx.engine.buffered(file("src/m2/b.av"), "export use m1.{X}")
+        ctx.engine.buffered(file("src/c.av"), "use m1.{X}\nfn f(x: X) -> int { 1 }")
+        P.list(AvraSources { root: "src", paths: ["src/m1/a.av", "src/m2/b.av", "src/c.av"] })
+        same(
+            [r for r in P.refused() if r.file < 2]
+                    .map((r: AvraRefusal) -> "${r.file}#${r.item}: ${r.voice.said}")
+                    .join(" / ") +
+                " — ${P.mistyped(source_at("src/c.av")).length}",
+            "0#0: `X` is passed on in a circle — m2, m1, back to m2 — and no module of it declares `X` / 1#0: `X` is passed on in a circle — m1, m2, back to m1 — and no module of it declares `X` — 0",
+        )
+    }
+    then "a name passed on to a module that declares it is there to take" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/m1/a.av"), "export use m2.{X}")
+        ctx.engine.buffered(file("src/m2/b.av"), "export type X = { n: int }")
+        ctx.engine.buffered(file("src/c.av"), "use m1.{X}\nfn f(x: X) -> int { x.n }")
+        P.list(AvraSources { root: "src", paths: ["src/m1/a.av", "src/m2/b.av", "src/c.av"] })
+        same("${P.refused().length} ${P.mistyped(source_at("src/c.av")).length}", "0 0")
+    }
+    then "a module's file passing on what a file beside it declares exports one declaration; one passing on another's of that name, two" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/all.av"), "export use part.{X}")
+        ctx.engine.buffered(file("src/part.av"), "export type X = { n: int }")
+        P.list(AvraSources { root: "src", paths: ["src/all.av", "src/part.av"] })
+        let one = P.refused().length
+        ctx.engine.buffered(file("src/m/x.av"), "export type X = { n: int }")
+        ctx.engine.buffered(file("src/all.av"), "export use m.{X}")
+        P.list(AvraSources { root: "src", paths: ["src/all.av", "src/part.av", "src/m/x.av"] })
+        same(
+            "${one} ${P.refused().map(it.voice.said).join(" / ")}",
+            "0 `X` is exported by two files of this module — `src/all.av` exports it already; an exported name is the module's one declaration",
+        )
+    }
+}
+
+spec "package — a module known by its heads" {
+    then "a module whose file's bodies alone do not parse is known by its heads: a name it does not declare is refused" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/m/a.av"), "export fn f() -> int {\n    (\n}")
+        ctx.engine.buffered(file("src/c.av"), "use m.{g}")
+        P.list(AvraSources { root: "src", paths: ["src/m/a.av", "src/c.av"] })
+        same([r.voice.said for r in P.refused() if r.file == 1].join(" / "), "`m` declares no `g`")
+    }
+}
+
+spec "package — names" {
+    then "a name nothing defines is said at its item, and defining it elsewhere in the package answers it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "use b.{f}\nfn g() { h() }")
+        ctx.engine.buffered(file("src/b.av"), "export fn f() {}")
+        let missing = judged(ctx.engine).split(" — ")[0]
+        ctx.engine.buffered(file("src/b.av"), "export fn f() {}\nfn h() {}")
+        same(
+            "${missing} / ${judged(ctx.engine)}",
+            "0#1: `h` is not defined / clean — module_names, refused",
+        )
+    }
+}
+
+spec "package — block words" {
+    then "a block word another file declares is read by a file that imports it, and only by one that does" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "use b.{g}\nlet s = g { x ) y }")
+        ctx.engine.buffered(file("src/b.av"), "export grammar g { a = b* }")
+        ctx.engine.buffered(file("src/c.av"), "let s = g { x ) y }")
+        P.list(AvraSources { root: "src", paths: ["src/a.av", "src/b.av", "src/c.av"] })
+        same(
+            "${P.read(source_at("src/a.av")).broken} ${P.read(source_at("src/b.av")).broken} ${P.read(source_at("src/c.av")).broken}",
+            "false false true",
+        )
+    }
+}
+
+/// A module declaring a block word: a record, the fn its grammar's action calls, and the grammar.
+const PAIRED: string = "export type Pair = { a: string, b: string }\n\nexport fn pair_of(a: string, b: string) -> Pair { Pair { a: a, b: b } }\n\nexport grammar pair { written = a:NAME \"<:\" b:NAME -> pair_of(a, b) }\n"
+
+spec "package — a block word's body is what its actions make" {
+    then "a block means the call its grammar's actions make, named by the module declaring it, and is typed as that call" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "use b.{Pair, pair}\n\nconst C: Pair = pair { x <: y }\nconst D: int = pair { x <: y }\n",
+            )
+        ctx.engine.buffered(file("src/b.av"), PAIRED)
+        P.list(SOURCES)
+        let m = P.meant(source_at("src/a.av")).tree
+        same(
+            "${m.text_of(m.root())} / ${P.mistyped(source_at("src/a.av")).length}",
+            "use b.{Pair, pair}\n\nconst C: Pair = (p.b.pair_of(\"x\", \"y\"))\nconst D: int = (p.b.pair_of(\"x\", \"y\"))\n / 1",
+        )
+    }
+    then "a program reading a block's const lowers it as the call it means" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/b.av",
+                    PAIRED,
+                    "src/a.av",
+                    "use b.{Pair, pair}\n\nconst C: Pair = pair { x <: y }\n\nlet v = C.a + C.b\n",
+                ],
+            ),
+            "C@p/ pair_of@p/ — ",
+        )
+    }
+    then "a name captured into a seat that takes a declaration by its name is that name, read where the block stands" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "use b.{Pair, pair, named}\n\nconst C: Pair = pair { x <: y }\nconst N: string = named { C }\n",
+            )
+        ctx.engine
+            .buffered(
+                file("src/b.av"),
+                "${PAIRED}\nexport fn named_of(target: Ref<Pair>) -> string { target.name }\n\nexport grammar named { written = n:NAME -> named_of(n) }\n",
+            )
+        P.list(SOURCES)
+        let m = P.meant(source_at("src/a.av")).tree
+        same(m.text_of(m.root()).split("\n").last()!, "const N: string = (p.b.named_of(C))")
+    }
+}
+
+spec "package — typed, attacked" {
+    then "typing a file follows an edit to it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "fn f() -> int { 1 }")
+        ctx.engine.buffered(file("src/b.av"), "fn g() {}")
+        P.list(SOURCES)
+        let before = P.mistyped(source_at("src/a.av")).length
+        ctx.engine.buffered(file("src/a.av"), "fn f() -> int { \"no\" }")
+        same("${before} ${P.mistyped(source_at("src/a.av")).length}", "0 1")
+    }
+    then "typing a file follows an edit to a type it reads from another file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "fn f(p: P) -> int { p.x }")
+        ctx.engine.buffered(file("src/b.av"), "type P = { x: int }")
+        P.list(SOURCES)
+        let before = P.mistyped(source_at("src/a.av")).length
+        ctx.engine.buffered(file("src/b.av"), "type P = { x: string }")
+        same("${before} ${P.mistyped(source_at("src/a.av")).length}", "0 1")
+    }
+    then "an empty file types to nothing said" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "")
+        ctx.engine.buffered(file("src/b.av"), "")
+        P.list(SOURCES)
+        same(
+            "${P.mistyped(source_at("src/a.av")).length} ${P.definitions(source_at("src/a.av")).length}",
+            "0 0",
+        )
+    }
+}
+
+spec "package — one parse" {
+    then "reading and typing a file parse each item of the package once" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "fn f() -> int { 1 }")
+        ctx.engine.buffered(file("src/b.av"), "fn g() {}")
+        P.list(SOURCES)
+        let before = ctx.engine.worked().length
+        P.read(source_at("src/a.av"))
+        P.mistyped(source_at("src/a.av"))
+        same("${ctx.engine.worked().drop(before).filter(it.ends_with(".item_tree")).length}", "2")
+    }
+}
+
+spec "package — one cut" {
+    then "a file is lexed whole once however many read its items, again where it is edited, and never for an edit elsewhere" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "fn f() -> int { 1 }\n\n@a\nfn g() -> int { 2 }\n")
+        ctx.engine.buffered(file("src/b.av"), "fn h() {}")
+        P.list(SOURCES)
+        let cuts = () -> ctx.engine.worked().filter(it.ends_with(".item_cuts")).length
+        let read = () -> {
+            for p in SOURCES.paths {
+                let f = source_at(p)
+                let _ = [
+                    P.item_trees(f).length,
+                    P.read(f).items.length,
+                    P.tree(f).count(),
+                    P.item_faces(f).length,
+                    P.unread(f).length,
+                ]
+            }
+            cuts()
+        }
+        let first = read()
+        ctx.engine.buffered(file("src/b.av"), "fn h() { 1 }")
+        let edited = read()
+        same("${first} ${edited} ${read()}", "2 3 3")
+    }
+}
+
+spec "package — item grain" {
+    then "an edit inside one item parses that item again, and the file reads as a whole parse of the edit" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "fn f() -> int { 1 }\n\nfn g() -> int { 2 }\n\nfn h() -> int { 3 }\n",
+            )
+        P.list(SOURCES)
+        let _ = P.tree(source_at("src/a.av"))
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "fn f() -> int { 1 }\n\nfn g() -> int { 20 }\n\nfn h() -> int { 3 }\n",
+            )
+        let before = ctx.engine.worked().length
+        let t = P.tree(source_at("src/a.av"))
+        same(
+            "${ctx.engine.worked().drop(before).filter(it.ends_with(".item_tree")).length} ${t.cells == parsed(t.text).cells}",
+            "1 true",
+        )
+    }
+}
+
+spec "package — whole-file trees" {
+    then "arming, structuring, formats and readings read items, never the whole-file tree" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "fn f() { let x = within secs(5) { 1 } }")
+        P.list(SOURCES)
+        let before = ctx.engine.worked().length
+        let armed = P.tree_armed(source_at("src/a.av"))
+        let _ = P.structure(source_at("src/a.av"))
+        let _ = P.patterns_minted(source_at("src/a.av"))
+        let _ = P.formats_own(source_at("src/a.av"))
+        let _ = P.heads_formatted(source_at("src/a.av"))
+        let _ = P.item_reading(source_at("src/a.av"), "f")
+        let trees = ctx
+            .engine
+            .worked()
+            .drop(before)
+            .filter((q) -> q.ends_with(".head_tree") || q.ends_with(":AvraPackage.tree"))
+            .length
+        same("${armed} ${trees}", "true 0")
+    }
+    then "items are folded by their own fixed-width hashes, never by a separator text can hold" {
+        same(
+            "${structural_fingerprint(["a\nb", "c"]) == structural_fingerprint(["a", "b\nc"])}",
+            "false",
+        )
+    }
+    then "two files whose newline falls inside an item vs between items get different structures" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "grammar G { a b }\nconst x = 1")
+        ctx.engine.buffered(file("src/b.av"), "grammar G { a\nb }\nconst x = 1")
+        P.list(SOURCES)
+        let sa = P.structure(source_at("src/a.av"))
+        let sb = P.structure(source_at("src/b.av"))
+        same("${sa == sb}", "false")
+    }
+}
+
+spec "package — tree, attacked" {
+    then "a file importing a block word has each of its items parsed again with it, and no other file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "use b.{g}\nlet s = g { x ) y }")
+        ctx.engine.buffered(file("src/b.av"), "export grammar g { a = b* }")
+        P.list(SOURCES)
+        let before = ctx.engine.worked().length
+        P.mistyped(source_at("src/a.av"))
+        same(
+            "${ctx.engine.worked().drop(before).filter(it.ends_with(".item_tree")).length} ${P.tree(source_at("src/a.av")).broken() == P.head_tree(source_at("src/a.av")).broken()}",
+            "5 false",
+        )
+    }
+    then "an edit that only moves text re-parses its one item and nothing else" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "fn f() -> int { 1 }")
+        ctx.engine.buffered(file("src/b.av"), "fn g() {}")
+        P.list(SOURCES)
+        P.mistyped(source_at("src/a.av"))
+        let before = ctx.engine.worked().length
+        ctx.engine.buffered(file("src/a.av"), "fn f() -> int {\n    1\n}")
+        P.mistyped(source_at("src/a.av"))
+        same("${ctx.engine.worked().drop(before).filter(it.ends_with(".item_tree")).length}", "1")
+    }
+    then "a file that cannot be read is an empty tree, never a trap" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/b.av"), "fn g() {}")
+        P.list(SOURCES)
+        same("${P.mistyped(source_at("src/a.av")).length}", "0")
+    }
+}
+
+/// A program: statements sharing a scope around declarations, a sugar among them, and one law broken.
+const PROGRAM: string = "let x = 1\n\nfn f(a: int) -> int { a }\n\nlet y = x |> f()\n\nfn g() -> int { \"no\" }\n"
+
+spec "package — typed by definition" {
+    then "an edit inside one fn's body types that fn again and no other definition" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "fn f() -> int { 1 }\n\nfn g() -> int { 2 }\n\nfn h() -> int { 3 }\n",
+            )
+        ctx.engine.buffered(file("src/b.av"), "")
+        P.list(SOURCES)
+        let _ = P.mistyped(source_at("src/a.av"))
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "fn f() -> int { 1 }\n\nfn g() -> int { 20 }\n\nfn h() -> int { 3 }\n",
+            )
+        let before = ctx.engine.worked().length
+        let _ = P.mistyped(source_at("src/a.av"))
+        same("${ctx.engine.worked().drop(before).filter(it.ends_with(".typed_file")).length}", "1")
+    }
+    then "a law broken late in a file is said where it stands" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), PROGRAM)
+        ctx.engine.buffered(file("src/b.av"), "")
+        P.list(SOURCES)
+        let at = P
+            .mistyped(source_at("src/a.av"))
+            .map((s) -> PROGRAM.substring(s.span.from, s.span.to))
+        same(at.join(" / "), "\"no\"")
+    }
+}
+
+spec "package — signatures by declaration" {
+    then "an edit inside one fn's body reads that fn's signature again and no other, and what a file sees is not asked again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "fn f() -> int { 1 }\n\nfn g() -> int { 2 }\n\nfn h() -> int { 3 }\n",
+            )
+        ctx.engine.buffered(file("src/b.av"), "fn k() -> int { 4 }")
+        P.list(SOURCES)
+        let _ = P.mistyped(source_at("src/b.av"))
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "fn f() -> int { 1 }\n\nfn g() -> int { 20 }\n\nfn h() -> int { 3 }\n",
+            )
+        let before = ctx.engine.worked().length
+        let _ = P.mistyped(source_at("src/b.av"))
+        let worked = ctx.engine.worked().drop(before)
+        same(
+            "${worked.filter(it.ends_with(".signature")).length} ${worked.filter(it.ends_with(".own_types")).length}",
+            "1 0",
+        )
+    }
+    then "a file's surface is its declarations' signatures, in order" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), PROGRAM)
+        ctx.engine.buffered(file("src/b.av"), "")
+        P.list(SOURCES)
+        let names = (s: AvraSurface) -> s
+            .faces
+            .map("${it.declared.name ?? "-"}:${it.signature != null}")
+            .join(",")
+        same(
+            names(P.surface(source_at("src/a.av"))),
+            names(P.read(source_at("src/a.av")).surface()),
+        )
+    }
+}
+
+/// The units a file's definitions lower to, by name, each definition's run apart.
+fn units_of(path: string) -> string {
+    P
+        .pieces_lowered(source_at(path))
+        .map((p) -> p.lowered.units.map(it.symbol.spelled()).join(" "))
+        .join(" | ")
+}
+
+spec "package — lowered by definition" {
+    then "each definition lowers to its own units, and an edit inside one fn's body lowers that fn again and no other" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "fn f() -> int { 1 }\n\nfn g() -> int { 2 }\n\nfn h() -> int { 3 }\n",
+            )
+        ctx.engine.buffered(file("src/b.av"), "")
+        P.list(SOURCES)
+        let first = units_of("src/a.av")
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "fn f() -> int { 1 }\n\nfn g() -> int { 20 }\n\nfn h() -> int { 3 }\n",
+            )
+        let before = ctx.engine.worked().length
+        let _ = units_of("src/a.av")
+        same(
+            "${first} — ${ctx.engine.worked().drop(before).filter(it.ends_with(".piece")).length}",
+            "f@p/ | g@p/ | h@p/ — 1",
+        )
+    }
+    then "a call of a generic fn wants its instance as data, and the fn's definition lowers that instance" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let id = "fn id<T>(x: T) -> T { x }"
+        ctx.engine.buffered(file("src/a.av"), "${id}\n\nlet y = id(1)\n")
+        ctx.engine.buffered(file("src/b.av"), "")
+        P.list(SOURCES)
+        let wanted = P
+            .pieces_lowered(source_at("src/a.av"))
+            .flat_map(it.wanted)
+            .filter(it.symbol != it.name)
+        let made = wanted
+            .flat_map(
+                (w) -> P
+                    .piece(source_at("src/a.av"), [id], w, null, false, null)
+                    .lowered
+                    .units
+                    .map(it.symbol.spelled()),
+            )
+        same(
+            "${wanted.map(it.symbol.spelled()).join(" ")} — ${made.join(" ")}",
+            "id@p/<int> — id@p/<int>",
+        )
+    }
+}
+
+/// The units the program whose entry is the file at `path` reaches, by name, and what it refuses.
+fn program_of(path: string) -> string {
+    let built = P.program(path)
+    "${built.units.map(it.symbol.spelled()).join(" ")} — ${built.refused.map(it.voice.said).join(" / ")}"
+}
+
+spec "package — a program" {
+    then "a fn whose body does not parse is an item of its own: the items after it stand, and the program speaks" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "")
+        ctx.engine
+            .buffered(
+                file("src/b.av"),
+                "let a = 1\nfn f() -> int {\n    let x = 1 2\n    x\n}\nlet b = f()\n",
+            )
+        P.list(SOURCES)
+        same(
+            "${P.pieces(source_at("src/b.av")).length} — ${program_of("src/b.av")}",
+            "3 —  — expected \"}\" / expected end",
+        )
+    }
+    then "a fn no call reaches whose body does not parse, in the program's own file, still speaks" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "")
+        ctx.engine
+            .buffered(file("src/b.av"), "fn g() {\n    defer h() h()\n}\n\nfn h() {}\n\nlet a = 1\n")
+        P.list(SOURCES)
+        same(program_of("src/b.av"), " — expected \"}\"")
+    }
+    then "a let-else that continues, in a generic's walk, lowers under its filling" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/b.av"),
+                "fn fm<T, U>(xs: List<T>, f: fn(T) -> U?) -> U? {\n    for x in xs {\n        let y? = f(x) else { continue }\n        return y\n    }\n    null\n}\n\nlet s = fm([1, 2, 3], (n) -> if n > 1 { \"a\" } else { null })\nlet t = s ?? \"none\"\n",
+            )
+        P.list(SOURCES)
+        same(program_of("src/b.av"), "~lambda_arrow_0 fm@p/<int, string> — ")
+    }
+    then "what a seat keeps is read of its definition's kept typing, and types nothing again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/b.av"),
+                "fn calls(n: int, f: fn(int) -> bool) -> bool { f(n) }\n\nlet a = calls(2, (x) -> x > 1)\n",
+            )
+        P.list(SOURCES)
+        let built = program_of("src/b.av")
+        let seats = ctx.engine.done.get().filter(it.question.query.ends_with(".seat_escapes"))
+        let read = seats
+            .flat_map((q) -> ctx.engine.step_of(q.key)!.reads)
+            .map((k) -> ctx.engine.question_known(ctx.engine.asked_through(k))!.question.query.split(".").last()!)
+        all_of(
+            [
+                same(built, "~lambda_arrow_0 calls@p/ — "),
+                same(
+                    "${seats.length}: ${read.join(" ")}",
+                    "1: definers texts_apart typed_file resolution",
+                ),
+            ],
+        )
+    }
+    then "an entry lowers what it reaches across files, each fn under its placed head and each instance after it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "export fn id<T>(x: T) -> T { x }\n\nexport fn double(x: int) -> int { x + x }\n\nfn unused() -> int { 0 }\n",
+            )
+        ctx.engine.buffered(file("src/b.av"), "use a.{double, id}\n\nlet y = double(id(2))\n")
+        P.list(SOURCES)
+        same(program_of("src/b.av"), "id@p/<int> double@p/ — ")
+    }
+    then "a fn read as a value stands where a component of its name also stands in the package" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "export fn get(n: int) -> int { n + 1 }\n")
+        ctx.engine.buffered(file("src/b.av"), "export component get {}\n")
+        ctx.engine
+            .buffered(
+                file("src/c.av"),
+                "use a.{get}\n\nfn call_it(f: fn(int) -> int) -> int { f(21) }\n\nlet c = call_it(get)\n",
+            )
+        P.list(AvraSources { root: "src", paths: ["src/a.av", "src/b.av", "src/c.av"] })
+        let built = P.program("src/c.av")
+        let values = built.units.map(it.symbol.spelled()).filter(it.ends_with("~value")).join(" ")
+        same("${built.refused.length}: ${values}", "0: get@p/~value")
+    }
+    then "a lambda is named under the definition it stands in, so two fns' lambdas never meet" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "export fn f() -> int { let g = (x: int) -> x\n g(1) }\n\nexport fn h() -> int { let g = (x: int) -> x\n g(2) }\n",
+            )
+        ctx.engine.buffered(file("src/b.av"), "use a.{f, h}\n\nlet y = f() + h()\n")
+        P.list(SOURCES)
+        same(
+            program_of("src/b.av")
+                .split(" ")
+                .filter(it.contains("lambda"))
+                .map(it.split("~lambda").first()!)
+                .join(" "),
+            "f@p/ h@p/",
+        )
+    }
+    then "an edit of one method renames no closure of the next" {
+        let called = (first: string) -> {
+            ctx engine = Engine.opened(memory_store(), definitions())
+            ctx.engine
+                .buffered(
+                    file("src/b.av"),
+                    "type S = { n: int }\n\nimpl S {\n    fn one() -> int { ${first} }\n    fn two() -> int { let g = (x: int) -> x\n g(self.n) }\n}\n\nlet s = S { n: 1 }\nlet y = s.one() + s.two()\n",
+                )
+            P.list(SOURCES)
+            program_of("src/b.av").split(" ").filter(it.contains("lambda")).join(" ")
+        }
+        let was = called("1")
+        all_of(
+            [
+                same("${was.contains("S@p/::two~lambda")}", "true"),
+                same(called("self.n + self.n + 1"), was),
+            ],
+        )
+    }
+    then "a fn another file leaves to the host is the host's, never asked of the package" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "export fn host_word(x: int) -> int\n")
+        ctx.engine.buffered(file("src/b.av"), "use a.{host_word}\n\nlet y = host_word(1)\n")
+        P.list(SOURCES)
+        same(program_of("src/b.av"), " — ")
+    }
+    then "a const that folds is read as its constant, and lowers no unit of its own" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "const N: int = 3\n\nexport fn n() -> int { N }\n")
+        ctx.engine.buffered(file("src/b.av"), "use a.{n}\n\nlet y = n()\n")
+        P.list(SOURCES)
+        same(program_of("src/b.av"), "n@p/ — ")
+    }
+    then "a method and a static fn of an impl in one file, called from another, each lower once by the impl" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(
+                file("src/a.av"),
+                "export type T = { n: int }\n\nimpl T {\n    fn m() -> int { self.n }\n    static fn s() -> T { T { n: 2 } }\n}\n",
+            )
+        ctx.engine.buffered(file("src/b.av"), "use a.{T}\n\nlet x = T.s()\nlet y = x.m() + x.m()\n")
+        P.list(SOURCES)
+        let built = program_of("src/b.av")
+        let before = ctx.engine.worked().length
+        let _ = P.program("src/b.av")
+        same(
+            "${built} ${ctx.engine.worked().drop(before).filter(it.ends_with(".piece")).length}",
+            "T@p/::s T@p/::m —  0",
+        )
+    }
+    then "an edit inside one fn's body re-works that fn's piece alone" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(file("src/a.av"), "export fn f() -> int { 1 }\n\nexport fn g() -> int { 2 }\n")
+        ctx.engine.buffered(file("src/b.av"), "use a.{f, g}\n\nlet y = f() + g()\n")
+        P.list(SOURCES)
+        let _ = program_of("src/b.av")
+        ctx.engine
+            .buffered(file("src/a.av"), "export fn f() -> int { 1 }\n\nexport fn g() -> int { 20 }\n")
+        let before = ctx.engine.worked().length
+        let _ = program_of("src/b.av")
+        same("${ctx.engine.worked().drop(before).filter(it.ends_with(".piece")).length}", "1")
+    }
+}
+
+spec "package — a program over the prelude" {
+    then "a prelude fn and a verb of the language's own type, each lowered by the prelude's file that declares it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        prelude_listed(
+            "export fn one() -> int { 1 }\n",
+            {"verbs/int.av": "fn twice(n: int) -> int { n + n }\n"},
+        )
+        ctx.engine.buffered(file("src/a.av"), "")
+        ctx.engine.buffered(file("src/b.av"), "let y = one().twice()\n")
+        P.list(SOURCES)
+        same(program_of("src/b.av"), "one int::twice — ")
+    }
+    then "an entry beside the source root, listed with its sources, reads its own fns" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(file("src/a.av"), "")
+        ctx.engine.buffered(file("src/b.av"), "")
+        ctx.engine
+            .buffered(
+                file("main.av"),
+                "fn half(x: int) -> int { x / 2 }\n\nfn ap(x: int, f: fn(int) -> int) -> int { f(x) }\n\nlet r = ap(8, half)\n",
+            )
+        P.list(AvraSources { root: "src", paths: SOURCES.paths.concat(["main.av"]) })
+        let beside = same(program_of("main.av"), "half@p/~value ap@p/ half@p/ — ")
+        ctx.engine
+            .buffered(
+                file("src/b.av"),
+                "fn h(x: int) -> int { x }\n\nfn apply(x: int, f: fn(int) -> int) -> int { f(x) }\n\nlet r = apply(8, h)\n",
+            )
+        all_of([beside, same(program_of("src/b.av"), "h@p/~value apply@p/ h@p/ — ")])
+    }
+}
+
+spec "package — a symbol's spelling" {
+    then "a method of a type and a type of a deeper module spell apart" {
+        same(
+            "${AvraSymbol { head: avra_head("T", "p", "a"), member: "s" }.spelled()} ${AvraSymbol { head: avra_head("T", "p", "a.s") }.spelled()}",
+            "T@p/a::s T@p/a/s",
+        )
+    }
+    then "a fn a file keeps apart and an instance's member spell apart" {
+        same(
+            "${AvraSymbol { head: SyntaxHead.Named("f", ["p", "", "src/a.av"]) }.spelled()} ${AvraSymbol { head: avra_head("f", "p", ""), member: "src" }.spelled()}",
+            "f@p//src/a.av f@p/::src",
+        )
+    }
+}
+
+spec "package — a prelude verb inside a generic" {
+    then "a list's verbs lower inside a generic's lambda" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        prelude_listed(
+            "",
+            {
+                "verbs/List.av": "fn map<T, U>(xs: List<T>, f: fn(T) -> U) -> List<U> { [f(x) for x in xs] }\n",
+            },
+        )
+        ctx.engine.buffered(file("src/a.av"), "")
+        ctx.engine
+            .buffered(
+                file("src/b.av"),
+                "fn each<T>(v: T) -> int {\n    let f = (x: T) -> [x].map((y) -> y).length\n    f(v)\n}\n\nlet n = each(1)\n",
+            )
+        P.list(SOURCES)
+        same(
+            program_of("src/b.av"),
+            "each@p/<int> each@p/<int>~lambda_arrow_1 each@p/<int>~lambda_arrow_1~lambda_arrow_0 List::map<int, int> — ",
+        )
+    }
+}
+
+/// The witness package `witness/two_modules`, its files read from the tree: a type, its methods and a generic box in one
+/// module, generic fns over them in another, and an entry that uses both.
+fn two_modules() -> string {
+    prelude_listed("export fn println(s: string)\n")
+    for p in WITNESS_SOURCES {
+        ctx.engine.buffered(EnginePlace.Package("p").at(p), witness_text(p))
+    }
+    P.list(AvraSources { root: "src", paths: WITNESS_SOURCES })
+    let b = P.program("src/main.av")
+    "${b.units.map(it.symbol.spelled()).join(" ")} — ${b.refused.map((s) -> "${if s.home == null { "src/main.av" } else { b.homes[s.home!].file.shown() }} ${s.span.from}-${s.span.to} ${s.voice.said}").join(" / ")}"
+}
+
+/// The text of the witness's source at `path`, under its root.
+fn witness_text(path: string) -> string { package_text("witness/two_modules/${path}") }
+
+/// The witness's file at `path` buffered with `from` made `to`.
+fn edited(path: string, from: string, to: string) { ctx.engine.buffered(EnginePlace.Package("p").at(path), witness_text(path).replace(from, to)) }
+
+/// The witness's sources, under its root.
+const WITNESS_SOURCES: List<string> = ["src/shapes/shapes.av", "src/calc/calc.av", "src/main.av"]
+
+spec "package — two modules" {
+    then "a type, its methods and a generic across two modules lower with nothing refused" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            two_modules(),
+            "far@p/calc ~lambda_arrow_0 twice@p/calc<int> boxed@p/shapes<string> opened@p/calc<string> Pt@p/shapes::moved Pt@p/shapes::sum far@p/calc~lambda_arrow_0 twice@p/calc<Pt@p/shapes> boxed@p/shapes<Pt@p/shapes> opened@p/calc<Pt@p/shapes> — ",
+        )
+    }
+}
+
+spec "package — a body edited" {
+    then "an edit inside one fn's body lowers that one piece again, and nothing else" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = two_modules()
+        let before = ctx.engine.worked().length
+        edited("src/calc/calc.av", ".sum() }", ".sum() + 0 }")
+        let b = P.program("src/main.av")
+        same(
+            "${ctx.engine.worked().drop(before).filter(it.ends_with(".piece")).length} ${b.refused.length}",
+            "1 0",
+        )
+    }
+}
+
+spec "package — a trait's method through an impl in another module" {
+    then "a method an `impl` of another module gives a type of a third is called by its type's symbol" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let files = {
+            "src/shown/shown.av": "export trait Shown {\n    fn shown() -> int\n}\n",
+            "src/pt/pt.av": "export type Pt = { x: int, y: int }\n",
+            "src/glue/glue.av": "use shown.{Shown}\nuse pt.{Pt}\n\nimpl Shown for Pt {\n    fn shown() -> int { self.x * 10 + self.y }\n}\n",
+            "src/main.av": "use pt.{Pt}\nuse shown.{Shown}\n\nlet p = Pt { x: 1, y: 2 }\nlet n = p.shown()\n",
+        }
+        for path, text in files { ctx.engine.buffered(file(path), text) }
+        P.list(AvraSources { root: "src", paths: files.keys() })
+        same(program_of("src/main.av"), "Pt@p/pt::shown — ")
+    }
+}
+
+/// The package `p` as its directory `src` lists `names`, with `verbs/int.av` beside it.
+fn p_listed(names: List<string>) {
+    ctx.engine
+        .listed(EnginePlace.Package("p").at("src"), names.map((n) -> EngineEntry { name: n, dir: false }))
+    ctx.engine
+        .listed(EnginePlace.Package("p").at("verbs"), [EngineEntry { name: "int.av", dir: false }])
+}
+
+spec "package — what its listing holds" {
+    then "a file admitted from outside its sources stands beside them, and the listing stays the directory's" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        p_listed(["a.av"])
+        P.admit("main.av")
+        let first = P.sources().map(it.shown()).join(" ")
+        p_listed(["a.av", "b.av"])
+        same(
+            "${first} / ${P.sources().map(it.shown()).join(" ")}",
+            "src/a.av main.av / src/a.av src/b.av main.av",
+        )
+    }
+    then "a package's `verbs` are the prelude's alone: another package's are no verbs" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        p_listed(["a.av"])
+        same(P.verbs_listed().join(" "), "")
+    }
+}
+
+spec "package — a type's statics in another file" {
+    then "a static an impl beside the file declares answers where the file declares its type, a record widened into its nullable" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(file("src/a.av"), "impl P {\n    static fn mk(n: int) -> P? { P { x: n, y: 0 } }\n}\n")
+        ctx.engine
+            .buffered(file("src/b.av"), "type P = { x: int, y: int }\nlet a = P.mk(3)\nlet b = a?.x ?? -1\n")
+        P.list(SOURCES)
+        same(program_of("src/b.av"), "P@p/::mk — ")
+    }
+}
+
+spec "package — a member a trait writes" {
+    then "is read as the trait's file names its types, wherever it is filled" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = listed_from(
+            [
+                "src/a.av",
+                "export type Held = { n: int }\n\nexport trait Holds {\n    fn kept() -> Held\n    fn held() -> Held { self.kept() }\n}\n",
+                "src/b.av",
+                "use m.k.{kept_of}\n\ntype B = { m: int }\n\nimpl Holds for B {\n    fn kept() -> Held { kept_of(self.m) }\n}\n",
+                "src/c.av",
+                "type C = { b: B }\n\nimpl C {\n    fn n() -> int { self.b.held().n + self.b.kept().n }\n}\n",
+                "src/m/k.av",
+                "use a.{Held}\n\nexport fn kept_of(n: int) -> Held { Held { n: n } }\n",
+            ],
+        )
+        same(P.checked().map(it.voice.said).join(" / "), "")
+    }
+}
+
+spec "package — a fixture's signature names a type it imports" {
+    then "a type a sibling fixture's signature names is read when the entry calls it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(EnginePlace.Package("@std.dep").at("src/dep.av"), "export type Kind = { n: int }\n")
+        AvraPackage { name: "@std.dep" }.list(AvraSources { root: "src", paths: ["src/dep.av"] })
+        real_prelude_listed()
+        let b = built_from(
+            [
+                "src/fixtures.av",
+                "use @std.dep.{Kind}\n\nexport fn give() -> Kind { Kind { n: 1 } }\n\nexport fn top_of(k: Kind) -> int { k.n }\n",
+                "src/main.av",
+                "let v = top_of(give())\n",
+            ],
+        )
+        same(b.refused.map(it.voice.said).join(" / "), "")
+    }
+}

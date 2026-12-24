@@ -1,0 +1,141 @@
+// The definition as the grain of lowering, attacked: instances wanted across pieces, generics through generics,
+// an edit moving what is wanted, one text in two files, a method's instance, a lambda in a generic, and an
+// instance a const alone wants.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineLocation, EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use lowers.{AvraInstanced, AvraPiece}
+use package.{AvraSources}
+
+const SOURCES: AvraSources = AvraSources { root: "src", paths: ["src/a.av", "src/b.av"] }
+
+fn file(path: string) -> EngineLocation { EnginePlace.Package("p").at(path) }
+
+/// One piece as read: its units, the instances it wants, and what it refuses.
+fn told(p: AvraPiece) -> string {
+    let units = p.lowered.units.map(it.symbol.spelled()).join(",")
+    let wanted = p.wanted.filter((w) -> w.symbol != w.name).map(it.symbol.spelled()).join(",")
+    let refused = p.lowered.refused.map(it.voice.said).join(";")
+    "[${units}|${wanted}|${refused}]"
+}
+
+/// Every definition of `path` lowered, then every instance any of them wants lowered by the definition that declares
+/// it, as each was told.
+fn all_told(path: string) -> string {
+    let pieces = P.pieces_lowered(source_at(path))
+    "${pieces.map(told(it)).join(" ")}"
+}
+
+/// The two files buffered and listed.
+fn opened(a: string, b: string) {
+    ctx.engine.buffered(file("src/a.av"), a)
+    ctx.engine.buffered(file("src/b.av"), b)
+    P.list(SOURCES)
+}
+
+/// The instance `w` lowered by the definition written `text` of `path`, as told.
+fn instance_told(path: string, text: string, w: AvraInstanced) -> string { told(P.piece(source_at(path), [text], w, null, false, null)) }
+
+/// Each instance the definitions of `path` want, lowered by the definition written `text`, as told.
+fn instances_told(path: string, text: string) -> string {
+    P
+        .pieces_lowered(source_at(path))
+        .flat_map(it.wanted)
+        .filter((w) -> w.symbol != w.name)
+        .map(instance_told(path, text, it))
+        .join(" ")
+}
+
+spec "pieces — what holds" {
+    then "two pieces want one generic at two types, each its own instance" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        opened(
+            "fn id<T>(x: T) -> T { x }\n\nfn f() -> int { id(1) }\n\nfn g() -> string { id(\"s\") }\n",
+            "",
+        )
+        same(all_told("src/a.av"), "[||] [f@p/|id@p/<int>|] [g@p/|id@p/<string>|]")
+    }
+    then "a generic recursing at its own instance wants only itself" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let down = "fn down<T>(x: T, n: int) -> T { if n == 0 { x } else { down(x, n - 1) } }"
+        opened("${down}\n\nfn f() -> int { down(1, 3) }\n", "")
+        same(instances_told("src/a.av", down), "[down@p/<int>|down@p/<int>|]")
+    }
+    then "an instance a const alone wants is wanted and lowered" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let id = "fn id<T>(x: T) -> T { x }"
+        opened("${id}\n\nconst N: int = id(1)\n", "")
+        same(
+            "${all_told("src/a.av")} ${instances_told("src/a.av", id)}",
+            "[||] [N@p/|id@p/<int>|] [id@p/<int>||]",
+        )
+    }
+    then "an edit that moves the wanted instance wants the new one and not the old" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        opened("fn id<T>(x: T) -> T { x }\n\nfn f() -> int { id(1) }\n", "")
+        let first = all_told("src/a.av")
+        opened("fn id<T>(x: T) -> T { x }\n\nfn f() -> string { id(\"s\") }\n", "")
+        same(
+            "${first} / ${all_told("src/a.av")}",
+            "[||] [f@p/|id@p/<int>|] / [||] [f@p/|id@p/<string>|]",
+        )
+    }
+}
+
+spec "pieces — survivors" {
+    then "a method's instance lowers its unit" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let b = "impl B {\n    fn pick<T>(x: T) -> T { x }\n}"
+        opened("type B = { n: int }\n\n${b}\n\nfn f() -> int { B { n: 1 }.pick(2) }\n", "")
+        same(instances_told("src/a.av", b), "[B@p/::pick<int>||]")
+    }
+    then "two instances of a generic each lower their own lambda" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let each = "fn each<T>(xs: List<T>) -> List<T> { xs.map((x) -> x) }"
+        opened(
+            "${each}\n\nfn f() -> List<int> { each([1]) }\n\nfn g() -> List<string> { each([\"s\"]) }\n",
+            "",
+        )
+        let names = P
+            .pieces_lowered(source_at("src/a.av"))
+            .flat_map(it.wanted)
+            .filter((w) -> w.symbol != w.name)
+            .flat_map(
+                (w) -> P
+                    .piece(source_at("src/a.av"), [each], w, null, false, null)
+                    .lowered
+                    .units
+                    .map(it.symbol.spelled()),
+            )
+        same(
+            "${names.length} ${names.filter((n) -> names.filter(it == n).length > 1).length}",
+            "4 0",
+        )
+    }
+    then "one private fn text in two files of one module lowers to two units of two names" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        opened("fn f() -> int { 1 }\n", "fn f() -> int { 1 }\n")
+        same(
+            "${all_told("src/a.av")} ${all_told("src/b.av")}",
+            "[f@p//src/a.av||] [f@p//src/b.av||]",
+        )
+    }
+    then "a fn body's piece refuses a read of a top-level `let`" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        opened("let x = 1\n\nfn f() -> int { x }\n", "")
+        same(
+            all_told("src/a.av"),
+            "[||`x` is a run-time binding of the top level — a fn body sees declarations, not the values around it] [||]",
+        )
+    }
+    then "a torn sibling file does not silence a fn body's floor law" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        opened("let x = 1\n\nfn f() -> int { x }\n", "fn broken( {\n")
+        same(
+            all_told("src/a.av"),
+            "[||`x` is a run-time binding of the top level — a fn body sees declarations, not the values around it] [||]",
+        )
+    }
+}

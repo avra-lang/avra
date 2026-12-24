@@ -1,0 +1,78 @@
+// A fn filling an `isolated` seat shares nothing with its caller.
+use @std.test.{all_of, same}
+use types.{mistyped_in}
+
+/// The kinds of what typing says of `body`, after a fn with an `isolated` seat.
+fn said(body: string) -> string {
+    mistyped_in(
+        "fn run(n: int, isolated make: fn() -> int) -> int { make() + n }\nfn one() -> int { 1 }\n${body}",
+    )
+        .map(it.voice.kind?.word ?? it.voice.said)
+        .join(" / ")
+}
+
+spec "what fills an `isolated` seat" {
+    then "a lambda capturing plain values, a declared fn, or an `isolated` seat passed on" {
+        all_of(
+            [
+                same(
+                    said(
+                        "type P = { n: int, xs: List<string> }\nfn g(n: int, p: P) -> int { run(1, () -> n + p.n) }",
+                    ),
+                    "",
+                ),
+                same(said("fn g() -> int { run(1, one) + run(make: one, n: 2) }"), ""),
+                same(said("fn g(isolated f: fn() -> int) -> int { run(1, f) }"), ""),
+                same(
+                    said(
+                        "fn g() -> int {\n    run(1, () -> {\n        let c = Cell.new(1)\n        c.get()\n    })\n}",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "no lambda capturing a cell, a fn value, a task, or what holds one" {
+        all_of(
+            [
+                same(
+                    said("fn g(c: Cell<int>) -> int { run(1, () -> c.get()) }"),
+                    "isolated.capture",
+                ),
+                same(
+                    said("fn g(cs: List<Cell<int>>) -> int { run(1, () -> cs.length) }"),
+                    "isolated.capture",
+                ),
+                same(said("fn g(f: fn() -> int) -> int { run(1, () -> f()) }"), "isolated.capture"),
+                same(
+                    said(
+                        "type Held = { at: Cell<int> }\ntype Holder = { h: Held? }\nfn g(h: Holder) -> int { run(1, () -> if h.h == null { 1 } else { 2 }) }",
+                    ),
+                    "isolated.capture",
+                ),
+                same(said("fn g(c: Cell<int>) -> int { run(1) { c.get() } }"), "isolated.capture"),
+                same(
+                    said(
+                        "fn made<T>(isolated make: fn() -> T) -> T { make() }\nfn g(c: Cell<int>) -> int { made<int>(() -> c.get()) }",
+                    ),
+                    "isolated.capture",
+                ),
+                same(
+                    said("fn g(c: Cell<int>) -> int { run(make: () -> c.get(), n: 1) }"),
+                    "isolated.capture",
+                ),
+            ],
+        )
+    }
+    then "no fn value, whatever it was made of" {
+        all_of(
+            [
+                same(said("fn g(f: fn() -> int) -> int { run(1, f) }"), "isolated.unknown"),
+                same(
+                    said("fn g() -> int {\n    let f = () -> 5\n    run(1, f)\n}"),
+                    "isolated.unknown",
+                ),
+            ],
+        )
+    }
+}

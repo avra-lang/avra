@@ -1,0 +1,96 @@
+// A file's items: what each declares, whether it is exported, and an identity that is its content — so an edit to one
+// item moves only that item's.
+use @std.test.{same}
+use items.{AvraItem, decoded, items_of}
+
+/// Each item said: its kind, its name, and whether it is exported.
+fn said(text: string) -> string {
+    items_of(text)
+        .map(
+            (i: AvraItem) -> "${i.face.declared.kind.said()} ${i.face.declared.name ?? "-"}${if i.face.exported { " exported" } else { "" }}",
+        )
+        .join(" | ")
+}
+
+spec "items — what each top-level statement declares" {
+    then "every declaring form, by name" {
+        same(
+            said(
+                "fn f() {}\ntype T = int\nenum E { A }\ntrait Tr {}\nimpl Tr for T {}\nconst C = 1\ncomponent k { }\nlet x = 1",
+            ),
+            "fn f | type T | enum E | trait Tr | impl T | const C | component k | statement -",
+        )
+    }
+    then "an exported declaration, and an exported instance" {
+        same(
+            said("export fn f() {}\nexport server app { }"),
+            "fn f exported | instance app exported",
+        )
+    }
+    then "an unexported named instance is a declaration of its own file" {
+        same(said("server app { }"), "instance app")
+    }
+    then "a bare impl implies the parameters of the type it names" {
+        same(
+            items_of("type Table<T> = { rows: List<T> }\nimpl Table { fn f(d: T) -> int { 1 } }")
+                .map(it.face.implies ?? "null")
+                .join(","),
+            "null,Table",
+        )
+    }
+    then "a component's event is a defaulted property field named by the event" {
+        let member = items_of("component tray<T> {\n    on took(item: T)\n}")[0].face.members[0]
+        same("${member.name} ${member.property} ${member.defaulted}", "took true true")
+    }
+}
+
+spec "items — the generators an item's marks ask" {
+    then "a mark written twice asks what each writes, as one written once with both" {
+        same(
+            items_of("@derive(A)\n@codec\n@derive(B)\nenum E { X }")[0]
+                .face
+                .generator_names()
+                .join(" "),
+            "A B codec",
+        )
+    }
+}
+
+spec "items — identity is content" {
+    then "editing one item leaves the others' identities as they were" {
+        let before = items_of("fn a() {}\nfn b() { 1 }\nfn c() {}")
+        let after = items_of("fn a() {}\nfn b() { 2 }\nfn c() {}")
+        same(
+            "${before[0].print == after[0].print} ${before[1].print == after[1].print} ${before[2].print == after[2].print}",
+            "true false true",
+        )
+    }
+    then "the same text is the same item wherever it stands" {
+        let moved = items_of("fn c() {}\nfn a() {}")
+        let first = items_of("fn a() {}\nfn b() {}")
+        same("${moved[1].print == first[0].print}", "true")
+    }
+}
+
+spec "items — attacked" {
+    then "an empty file and a file of comments hold none" {
+        same("${items_of("").length} ${items_of("// a\n/// b\n").length}", "0 0")
+    }
+    then "a broken declaration is still an item, named where its name stands" {
+        same(said("fn f( {\nfn g() {}"), said("fn f( {\nfn g() {}"))
+    }
+    then "an item's span is its own text: no trivia before it, none after" {
+        let i = items_of("\n\n   fn f() {}   \n")[0]
+        same("${i.span.from} ${i.span.to}", "5 14")
+    }
+}
+
+spec "items — a mark's text argument reads its escapes" {
+    then "escaped quotes reach the argument decoded, so an annotation carries grammar source" {
+        let marks = items_of("@x(\"a \\\"b\\\"\")\nenum E { X }")[0].face.marks
+        same((marks.get("x") ?? []).map(it.word()).join(","), "a \"b\"")
+    }
+    then "every escape backslash spells is read, and any other is kept as written" {
+        same("${decoded("a\\nb\\tc\\r\\\"\\\\\\$")}|${decoded("a\\qb")}", "a\nb\tc\r\"\\$|a\\qb")
+    }
+}

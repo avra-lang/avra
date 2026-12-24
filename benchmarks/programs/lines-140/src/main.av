@@ -1,0 +1,182 @@
+//! A PROGRAM THAT IS BUILT TO BE MEASURED, NEVER RUN: the shape of a small tool, and no tool of this tree.
+//!
+//! mbp: the build machine on the LAN as a place this worktree also stands — pushed by rsync, run over ssh with
+//! its output streamed here, pulled back by path. Each worktree stands in its own directory there, named as here,
+//! so its build products and warm stores stay between runs.
+//!
+//!   mbp push                  this worktree up: the files git tracks or would track
+//!   mbp run <shell line>      push, then run the line in the remote worktree; answers its exit status
+//!   mbp sh <shell line>       run the line there without pushing
+//!   mbp get <path> [to]       the remote worktree's `path` back, to `to` (default: the same path here)
+//!   mbp status                the machine's load, memory, disk and running builds
+
+use @std.cli.{argv}
+use @std.io.{env, env_or, make_dirs, read_text, stamp, write_text}
+use @std.text.{parse_int}
+use @std.process.{Exit, cmd, exit, inherited, tool}
+
+/// Where the build machine answers, and the directory its worktrees stand in.
+const HOST_VAR: string = "MBP_HOST"
+const HOST: string = "build-machine.local"
+const ROOT: string = "avra-runs"
+
+/// What crosses: every file git tracks or would track, but the lead's own notes.
+const NOT_CROSSING: List<string> = [".lead/", ".tasks/"]
+
+/// The environment a remote line runs in: the LLVM this tree builds with, installed there from conda-forge, and an
+/// open-file limit a build's store can work under — an ssh session starts at 256.
+const REMOTE_ENV: string = "ulimit -n 65536 && export LLVM_PREFIX=\$HOME/llvm23 PATH=\$HOME/llvm23/bin:/usr/local/bin:\$PATH"
+
+let words = argv()
+let verb = words.get(0) ?? "help"
+let rest = words.drop(1)
+exit(
+    match verb {
+        "push" -> pushed(),
+        "run" -> if pushed() == Exit.Clean { remote(rest.join(" ")) } else { Exit.Code(1) },
+        "sh" -> remote(rest.join(" ")),
+        "get" -> pulled(rest),
+        "status" -> streamed("ssh", ssh_words().concat([STATUS])),
+        rest -> helped(),
+    },
+)
+
+/// The machine this runs against.
+fn host() -> string { env_or(HOST_VAR, HOST) }
+
+/// This worktree's root, where the caller stands.
+fn here() -> string {
+    let at = env("AVRA_CWD") ?? "."
+    let found = cmd(tool("git") catch { return at }, ["-C", at, "rev-parse", "--show-toplevel"])
+        .run() catch { return at }
+    found.stdout.trim()
+}
+
+/// This worktree's directory on the build machine, under `ROOT`, named as here.
+fn there() -> string { "${ROOT}/${here().split("/").last() ?? "tree"}" }
+
+/// `t` run with its streams ours, answering how it ended.
+fn streamed(t: string, args: List<string>) -> Exit {
+    let found = tool(t) catch { return Exit.Code(127) }
+    let c = cmd(found, args) with { env: inherited(), streams: .Inherited, own_group: false, max_capture: 0 }
+    let o = c.outcome() catch { return Exit.Code(74) }
+    o.exit
+}
+
+/// The ssh words that reach the build machine and keep the link alive through a long run.
+fn ssh_words() -> List<string> {
+    [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
+        host(),
+    ]
+}
+
+/// This worktree's sources up: what git tracks or would track, as it stands here — never history, caches or build
+/// products, each made again on the side that uses it. Only what changed since the last push crosses, by each file's
+/// stamp; a file gone here goes there too.
+fn pushed() -> Exit {
+    let root = here()
+    let git = tool("git") catch { return Exit.Code(127) }
+    let listed = cmd(git, ["-C", root, "ls-files", "-co", "--exclude-standard"]).run() catch { return Exit.Code(74) }
+    let files = listed
+        .stdout
+        .split("\n")
+        .filter((f) -> !f.is_empty() && !NOT_CROSSING.any((p) -> f.starts_with(p)))
+    let now = [Pushed { path: f, stamp: stamp("${root}/${f}") } for f in files]
+    let book = "${root}/.avra-cache/mbp-pushed"
+    let was = pushed_before(book)
+    let changed = [p.path for p in now if p.stamp == null || was.get(p.path) != p.stamp]
+    mut kept: Map<string, bool> = {}
+    for p in now { kept.set(p.path, true) }
+    let gone = was.keys().filter((path) -> !kept.has(path))
+    let _ = make_dirs("${root}/.avra-cache") catch { return Exit.Code(73) }
+    let list = "${root}/.avra-cache/mbp-files"
+    let _ = write_text(list, changed.concat(if gone.is_empty() { [] } else { [GONE] }).join("\n")) catch { return Exit.Code(73) }
+    let _ = write_text("${root}/${GONE}", gone.join("\n")) catch { return Exit.Code(73) }
+    eprintln("mbp: ${changed.length} changed, ${gone.length} gone, of ${files.length}")
+    let _ = streamed("ssh", ssh_words().concat(["mkdir", "-p", there()]))
+    let sent = streamed(
+        "rsync",
+        [
+            "-a",
+            "-e",
+            "ssh -o BatchMode=yes -o ConnectTimeout=5",
+            "--files-from=${list}",
+            "${root}/",
+            "${host()}:${there()}/",
+        ],
+    )
+    if sent != Exit.Clean { return sent }
+    if !gone.is_empty() { let _ = remote(GONE_THERE) }
+    let _ = write_text(book, now.map("${it.path}\t${it.stamp ?? 0}").join("\n")) catch { return Exit.Code(73) }
+    Exit.Clean
+}
+
+/// A file as pushed: its path and its stamp then, absent where it was changing.
+type Pushed = { path: string, stamp: int? }
+
+/// Where the files gone since the last push are listed, beside the worktree's own caches.
+const GONE: string = ".avra-cache/mbp-gone"
+
+/// What takes the listed gone files away there.
+const GONE_THERE: string = "tr '\\n' '\\0' < .avra-cache/mbp-gone | xargs -0 -I{} find {} -maxdepth 0 -type f -delete"
+
+/// Each path's stamp as the last push saw it, from the book `at`; none before the first push.
+fn pushed_before(at: string) -> Map<string, int> {
+    let text = read_text(at) catch { return {} }
+    mut out: Map<string, int> = {}
+    for line in text.split("\n") {
+        let parts = line.split("\t")
+        let s = parse_int(parts.get(1) ?? "")
+        if parts.length == 2 && s != null && s! != 0 { out.set(parts[0], s!) }
+    }
+    out
+}
+
+/// `line` run in this worktree's remote directory, its output streamed here: one at a time on that machine, whoever asks,
+/// by a lock the system lets go of when its holder ends. One that waits past its bound is refused.
+fn remote(line: string) -> Exit {
+    streamed(
+        "ssh",
+        ssh_words()
+            .concat(
+                [
+                    "cd ${there()} && ${REMOTE_ENV} && caffeinate -i lockf -k -t ${LOCK_WAIT} ${LOCK} sh -c " +
+                        quoted(line),
+                ],
+            ),
+    )
+}
+
+/// The file a run there holds while it runs.
+const LOCK: string = "\$HOME/avra-runs/one-run.lock"
+
+/// How many seconds a run waits for the one before it.
+const LOCK_WAIT: int = 3600
+
+/// `line` as one shell word: single-quoted, each quote inside it closed, escaped and reopened.
+fn quoted(line: string) -> string { "'" + line.replace("'", "'\\''") + "'" }
+
+/// The remote worktree's `path` back, to the second word or the same path here.
+fn pulled(words: List<string>) -> Exit {
+    let path? = words.get(0) else { return helped() }
+    streamed("rsync", ["-a", "${host()}:${there()}/${path}", "${here()}/${words.get(1) ?? path}"])
+}
+
+/// What `mbp status` runs there.
+const STATUS: string = "uptime; memory_pressure | tail -1; df -h ~ | tail -1; pgrep -fl 'avra|clang' | head -20"
+
+/// What `mbp` says it does.
+fn helped() -> Exit {
+    eprintln(
+        "mbp push | run <line> | sh <line> | get <path> [to] | status   (MBP_HOST, default ${HOST})",
+    )
+    Exit.Code(2)
+}

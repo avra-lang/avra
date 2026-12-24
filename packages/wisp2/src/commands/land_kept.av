@@ -1,0 +1,199 @@
+//! WHAT A LANDING CAME TO ONCE AND IS NOT ASKED AGAIN, beside what its suites came to (`remote.round`): the rows of its table and
+//! the proof of its compiler. The rows stand by the tree that lands and the tree of the trunk it lands on, which name both
+//! compilers and the runtime. The proof stands by what it claims: the sources of the compiler and the runtime it links, which come
+//! out the same twice whichever trunk built the first, and the line that asks for it. The tool that proves is not in it: a change
+//! there leaves the compiler that was proven the one that lands. Nor is a spec, or a word of a commit, so a landing begun again with
+//! another `Cost:` line asks for neither.
+use @std.io.{text_at}
+use @std.json.codec.{json}
+use @std.path.{joined_path}
+use commands.steps.{printed, run_of}
+use remote.github.{RemoteName}
+use remote.lane.{RemoteLane}
+use remote.round.{SpecJudge, compiler_key_of, kept_of, main_checkout, tree_stood_on}
+use remote.spec_key.{LLVM_SAID, VERDICTS}
+use remote.tree.{RUN_LOGS, RemoteTree}
+use remote.wire.{RemoteLaneId}
+use runs.commit.{WispCommit, WispTree}
+use runs.cost.{WispRow, costs_in, landing_gate, refused_rows}
+use runs.landing.{NEW_TEST}
+use runs.peak.{PEAKS, peak_beside, peaks_of}
+use runs.unkept.{kept_or_told}
+use runs.workload.{WispPath}
+
+/// Where a table leaves its rows for whoever asked for it, from the tree's root.
+export const TABLE_ROWS: WispPath = "${RUN_LOGS}/landing.rows"
+
+/// Where a proof leaves which compilers of the tree it went through, from the tree's root: the digest of the one it was given, which
+/// the trunk's made of the tree, then of each made after it over the machine's store, one a line.
+export const COMPILERS_MADE: WispPath = "${RUN_LOGS}/proof.compilers"
+
+/// Where a proof leaves which LLVM its runner builds by, from the tree's root.
+export const PROVEN_BY: WispPath = "${RUN_LOGS}/proof.llvm"
+
+/// Whether the first compiler of those `text` says is another than the one it made: the tree changes the code a compiler makes,
+/// so what the first was made of is code the trunk's compiler made.
+export fn makes_other_code(text: string) -> bool {
+    let made = text.split("\n").map(it.trim()).filter(!it.is_empty())
+    made.length > 1 && made[0] != made[1]
+}
+
+/// A table's rows, judged.
+@json
+export type LandRows = { rows: List<WispRow> }
+
+/// Where what is kept of one tree set beside another stands, what is kept of the compiler of each of the two, and the LLVM a
+/// runner said last that it builds by.
+export type LandKept = { at: WispPath, own: WispPath, base: WispPath, llvm: string }
+
+/// What a proof came to where it stands: on the runner `on`, by the commit `tip` it was proven as; `sum` is the sha256 of the compiler,
+/// empty where the runner was not heard to say it, and `llvm` the LLVM that runner builds by, whose code is in every image it makes.
+export type LandStore = { tip: WispCommit, on: RemoteName, sum: string, llvm: string = "" }
+
+/// What the rows kept of a table answer a landing.
+export enum LandTable {
+    /// It lands, and what is said of the rows its lines let past.
+    Holds(said: string)
+    /// It does not, whoever builds again: a count is past its limit, or a line is astray.
+    Refused(why: string)
+    /// Nothing is kept, or a clock is past its limit, which another build may bring under it.
+    Asked
+}
+
+/// What stands in a line for a word nobody said.
+const UNSAID = "-"
+
+/// The rows that `text` says; none where it is no table's.
+export fn rows_said(text: string) -> List<WispRow>? {
+    match LandRows.from_json_text(text) { .Ok(told) -> told.rows, .Err(_) -> null }
+}
+
+/// What a landing with the `Cost:` lines `cause` is told by the rows kept, where any are.
+export fn table_by(rows: List<WispRow>?, cause: string) -> LandTable {
+    let known? = rows else { return .Asked }
+    match landing_gate(known, cause) {
+        .Ok(said) -> .Holds(said),
+        .Err(why) -> {
+            let costs = costs_in(cause) catch _ -> { return .Refused(why) }
+            if refused_rows(known, costs).all(it.count) { .Refused(why) } else { .Asked }
+        },
+    }
+}
+
+/// Whether the table `rows` were kept of is made, for a landing with the `Cost:` lines `cause`: where none is kept, and where its
+/// reader asks for it `again`, a clock of it past its limit. A landing that finds one kept reads that, so what answered it once does.
+export fn table_wanted(rows: List<WispRow>?, cause: string, again: bool) -> bool { rows == null || again && table_by(rows, cause) is .Asked }
+
+/// Where what is kept of the compilers proven stands, each by the key of its proof.
+const PROVEN: WispPath = "build/remote/proven"
+
+/// What a proof claims of a compiler, by its version: built from its sources by the trunk's, over what is kept and over nothing, it
+/// comes to one file that makes itself, whose answers are alike in both, and the specs of `SETTLED_SPECS` are green by it. It is
+/// written anew only where that claim changes, never where another word, step or runner asks for the same.
+const CLAIM = "the claim, 1"
+
+/// The key of what a proof claims of the compiler in the tree at `root`: the sources it is built from, the runtime's among them, the
+/// form it is built in, and the `claim`. Nothing of how it is asked for is in it.
+export fn proof_key(root: WispPath, claim: string = CLAIM) -> Result<string, string> {
+    let files = RemoteTree { lane: RemoteLane { id: RemoteLaneId("key"), root: root, home: "." } }
+        .files()?
+    let sources = printed(
+        run_of("sh", [joined_path(root, "tools/compiler-sources.sh"), "list", root])?,
+    )?
+    .Ok(compiler_key_of(files, sources.split("\n"), SpecJudge.Avra3, claim))
+}
+
+/// Those of the files `moved`, by their paths in the tree at `root`, that a landing's table measures: the sources a proof of the
+/// compiler is kept by, by the one definition of them, and the test the table builds, with the package it is written in.
+export fn measured_of(root: WispPath, moved: string) -> Result<List<string>, string> {
+    let words = [joined_path(root, "tools/compiler-sources.sh"), "filter", root, "std-test"]
+    let sources = printed(run_of("sh", words)? with { stdin: .Text(moved) })?
+    .Ok(sources.split("\n").concat(moved.split("\n").filter(it == NEW_TEST)).filter(!it.is_empty()))
+}
+
+/// What is kept of the tree at `root` set beside the commit `base`, the key of its proof said for the landings after it;
+/// none where that tree is no commit's.
+export fn land_kept(root: WispPath, base: WispCommit) -> LandKept? {
+    let tree? = tree_stood_on(root) else { return null }
+    let main = main_checkout(root) catch { return null }
+    let key = proof_key(root) catch { return null }
+    compiler_said(main, tree, key)
+    kept_as(main, tree, base.tree() catch { return null })
+}
+
+/// Said in the main checkout `main`: the compiler of the files `tree` is proven under `key`.
+export fn compiler_said(main: WispPath, tree: WispTree, key: string) { let _ = kept_or_told(joined_path(main, "${kept_of(tree)}/compiler"), "${key}\n") }
+
+/// Where what is kept of the compiler of the files `tree` stands: by the key of its proof, or by those files where nothing says one.
+fn compiler_of(main: WispPath, tree: WispTree) -> WispPath {
+    let own = joined_path(main, kept_of(tree))
+    let key = (text_at(joined_path(own, "compiler")) ?? "").trim()
+    if key.is_empty() { own } else { joined_path(main, "${PROVEN}/${key}") }
+}
+
+/// What is kept in the main checkout `main` of the files `tree` set beside the files `beside`.
+export fn kept_as(main: WispPath, tree: WispTree, beside: WispTree) -> LandKept {
+    LandKept {
+        at: joined_path(main, "${kept_of(tree)}/beside/${beside.of}"),
+        own: compiler_of(main, tree),
+        base: compiler_of(main, beside),
+        llvm: (text_at(joined_path(main, "${VERDICTS}/${LLVM_SAID}")) ?? "").trim(),
+    }
+}
+
+impl LandKept {
+    /// The rows of its table.
+    fn rows() -> List<WispRow>? { rows_said(text_at(joined_path(self.at, "table.rows")) ?? "") }
+
+    /// The rows a table left in the tree at `root` kept, where it left any.
+    fn rows_from(root: WispPath) {
+        let text = text_at(joined_path(root, TABLE_ROWS)) ?? ""
+        if rows_said(text) != null { self.keeps("table.rows", text) }
+    }
+
+    /// The commit whose name the pool holds what its compiler answered under; none where it was not put.
+    fn proven() -> WispCommit? {
+        let tip = (text_at(joined_path(self.own, "proven")) ?? "").trim()
+        if tip.is_empty() { null } else { WispCommit(tip) }
+    }
+
+    /// The pool holds what its compiler answered as `tip`'s.
+    fn proves(tip: WispCommit) { let _ = kept_or_told(joined_path(self.own, "proven"), "${tip.of}\n") }
+
+    /// Where the compiler that was proven, and what it answered over nothing, were left; none where it was not proven.
+    fn stored() -> LandStore? {
+        let words = (text_at(joined_path(self.own, "stored")) ?? "").trim().split(" ")
+        if words.length < 2 { return null }
+        let said = (at: int) -> if at < words.length && words[at] != UNSAID { words[at] } else { "" }
+        LandStore { tip: WispCommit(words[0]), on: RemoteName(words[1]), sum: said(2), llvm: said(3) }
+    }
+
+    /// Its compiler is proven, and that and what it answered stand at `held`.
+    fn stores(held: LandStore) {
+        let _ = kept_or_told(
+            joined_path(self.own, "stored"),
+            "${[held.tip.of, held.on.of, ..[if w.is_empty() { UNSAID } else { w } for w in [held.sum, held.llvm]]].join(" ")}\n",
+        )
+    }
+
+    /// What its compiler held as the proof in the tree at `root` built it from nothing kept, where that says any, and what that is
+    /// beside the trunk's, in words.
+    fn peaks_from(root: WispPath) -> string {
+        let text = text_at(joined_path(root, PEAKS)) ?? ""
+        if !peaks_of(text).is_empty() { let _ = kept_or_told(joined_path(self.own, "peaks"), text) }
+        peak_beside(peaks_in(self.own), peaks_in(self.base))
+    }
+
+    /// The compilers the proof in the tree at `root` made kept, where it left any.
+    fn made_from(root: WispPath) {
+        let text = text_at(joined_path(root, COMPILERS_MADE)) ?? ""
+        if !text.is_empty() { let _ = kept_or_told(joined_path(self.own, "compilers"), text) }
+    }
+
+    /// Whether its proof found that it changes the code a compiler makes.
+    fn other_code() -> bool { makes_other_code(text_at(joined_path(self.own, "compilers")) ?? "") }
+
+    fn keeps(name: string, text: string) { let _ = kept_or_told(joined_path(self.at, name), text) }
+}
+
+fn peaks_in(at: WispPath) -> List<int> { peaks_of(text_at(joined_path(at, "peaks")) ?? "") }

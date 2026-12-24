@@ -1,0 +1,52 @@
+//! AN OBJECT OF A PROGRAM OF SPECS, shared by every checkout: what one has made, another takes. Its octets are a blob
+//! of the machine's, so one that comes out the same under another key is held once.
+use @std.avrac.compiler.{Made, published, staged_within}
+use @std.avrac.compiler.store.{
+    blobs_kept_in,
+    cas_fitted,
+    cas_put_octets,
+    cas_ref_in,
+    cas_value_octets,
+    machine_cache,
+}
+use @std.io.{make_dirs, read_bytes, write_bytes}
+use @std.path.{dir_of}
+use @std.program.query_engine.{QueryEngine}
+use @std.program.saved_query.{ListedQuery, query, query_definition}
+
+/// WHERE THE OBJECT KEPT UNDER `key` OF A PACKAGE IS: its blob, whatever its size, or its octets where the machine keeps none. An answer that reads nothing, so
+/// every checkout's, and asked only of an object that stands, or whose answer does.
+@query("link")
+fn object_octets(engine: QueryEngine, package: string, key: string) -> Bytes {
+    let _ = engine
+    // LICENSED input.tool_run: an object this package's run has just made, named by everything it is made of
+    let octets = read_bytes(package_dir(package, "${BUILD_DIR}/obj/${key}.o")) catch "".bytes()
+    cas_put_octets(octets, machine_cache() ?? "", 0)?.bytes() ?? octets
+}
+
+/// This process's blobs are the machine's from here on.
+fn objects_shared_by_machine() {
+    let cache? = machine_cache() else { return }
+    blobs_kept_in(cache)
+}
+
+/// The object `o` put where the link finds it, where another checkout has made it and this one hasn't.
+fn object_placed(engine: QueryEngine, package: string, o: Made) {
+    if exists_at(o.obj) || !object_octets_is_known(engine, package, o.key) { return }
+    let held = object_octets(engine, package, o.key)
+    let blob = cas_ref_in(held)
+    let octets? = (if blob == null { held } else { cas_value_octets(blob!) }) else { return }
+    if octets.length == 0 { return }
+    let _ = make_dirs(dir_of(o.obj))
+    let staged = staged_within(dir_of(o.obj), o.obj)
+    let written = match write_bytes(staged, octets) { .Ok(_) -> true, .Err(_) -> false }
+    if written { let _ = published(staged, o.obj) }
+}
+
+/// The objects `made`, which stand, kept for every checkout.
+fn objects_shared(engine: QueryEngine, package: string, made: List<Made>) {
+    for o in made { let _ = object_octets(engine, package, o.key) }
+    cas_fitted()
+}
+
+collect listed_spec_objects: List<ListedQuery> = @query_definition in self as ListedQuery { definition: it } by it.name

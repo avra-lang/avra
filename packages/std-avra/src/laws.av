@@ -1,0 +1,128 @@
+//! THE LAWS OF A TYPED DEFINITION: what a feature holds a program to once its types are known. A law is a fn in its
+//! feature's own directory marked `@law` with the grammar rules it is about — each by the handle the grammar exports, so a
+//! misspelt rule does not compile — from the typed file and one node of such a rule to each fault that node is. No list
+//! names a law, and none looks for its nodes: the marks are gathered into a table by rule, and one pass over the tree
+//! hands each node to the laws of its rule and to no other. What a template holds is judged where it lands, never where it
+//! is written; a fault names the node it stands at, and one place says where that node was written.
+//!
+//! COST: one read a node and one call a law about it, whatever the number of laws; a template's nodes are told apart only
+//! where the tree holds one. A definition's faults are part of its own typing answer, so an edit judges what it moved.
+//! Dispatch by production, as an attribute grammar's visit sequences (Kastens, "Ordered attributed grammars", Acta
+//! Informatica 1980), and one walk for every law, as rustc fuses its late lints (`CombinedLateLintPass`) — but from a
+//! derived table, so a node no law is about costs its rule's list alone, where a fused pass calls each hook it has.
+use @std.meta.{Annotation, Named}
+use @std.syntax.{SyntaxSpan, SyntaxTree}
+use avra.{parse_avra_rule_id_annotation, parse_avra_rule_id_expr}
+use items.{AvraSaid, AvraVoice, AvraWeight, avra_lowering, voiced_at}
+use literals.{whole_of}
+use lowers.{enclosing}
+use names.{AVRA_SCOPING}
+use placement.{feature_rule}
+use types.{AvraTypedFile, written_at}
+
+/// Whether the name at `e` of `t` is a whole value, called by nothing.
+export fn read_alone(t: SyntaxTree, e: int) -> bool {
+    enclosing(t, e)
+        .any((n) -> t.rule_of(n) == parse_avra_rule_id_expr && t.span_of(n) == t.span_of(e))
+}
+
+/// Whether the node at `e` of `t` stands in an argument of a mark: a name of a declaration where its seat takes one, else a
+/// value of the call the mark writes, which is judged as that call.
+export fn in_mark(t: SyntaxTree, e: int) -> bool { enclosing(t, e).any((n) -> t.rule_of(n) == parse_avra_rule_id_annotation) }
+
+/// Marks a fn as a law about the nodes of the grammar rules `rules`: `@law(parse_avra_rule_id_yield_)`.
+@feature_rule
+export fn law(_f: Named, .._rules: List<int>) {}
+
+/// Marks a fn as a warning about the nodes of the grammar rules `rules`: the program is made all the same, and a check and
+/// a build each say what it says. It is what a law is but for its weight, which is its mark's.
+@feature_rule
+export fn warning(_f: Named, .._rules: List<int>) {}
+
+/// How a fault is told beside what else is said of its definition.
+export enum AvraTelling {
+    /// With all of it.
+    Beside
+    /// In place of what solving the types said of the same text, and of what any law says beside it: one mistake, one error,
+    /// in this law's words.
+    Instead
+    /// Only where nothing else is said of the definition, and then the first such alone: what follows from another mistake
+    /// is no mistake.
+    Last
+}
+
+/// A law broken: the node it is said at, why, and how it is told.
+export type AvraFault = { at: int, voice: AvraVoice, told: AvraTelling = AvraTelling.Beside }
+
+/// A law: its mark, naming the rules it is about, and what it says of a node of one.
+export type AvraLaw = { mark: Annotation, broken: fn(AvraTypedFile, int) -> List<AvraFault> }
+
+impl AvraLaw {
+    /// The rules whose nodes it is about.
+    fn rules() -> List<int> { [r! for a in self.mark.args for r in [whole_of(a)] if r != null] }
+}
+
+/// Every law the language's features declare.
+export collect laws: List<AvraLaw> = @law in closure as AvraLaw { mark: it.mark, broken: it } by it.module, it.name
+
+/// Every warning the language's features declare.
+export collect warnings: List<AvraLaw> = @warning in closure as AvraLaw { mark: it.mark, broken: it } by it.module, it.name
+
+/// The laws about each rule of the grammar, by the rule's id: `ls`, each under every rule it is about.
+export fn by_rule(ls: List<AvraLaw>) -> List<List<AvraLaw>> {
+    mut out: List<List<AvraLaw>> = [[] for _r in AVRA_SCOPING.rules.opaque]
+    for l in ls { for r in l.rules() { out[r].push(l) } }
+    out
+}
+
+/// Every law the language's features declare, by the rule each is about: settled once a run.
+export once fn avra_laws() -> List<List<AvraLaw>> { by_rule(laws) }
+
+/// Every warning the language's features declare, by the rule each is about: settled once a run.
+export once fn avra_warnings() -> List<List<AvraLaw>> { by_rule(warnings) }
+
+export impl AvraTypedFile {
+    /// Each fault of this file against the laws `about` holds of each rule, node by node, a node's in the laws' order.
+    fn broken(about: List<List<AvraLaw>>) -> List<AvraFault> {
+        [f for e in self.nodes_judged(about) for l in about[self.meant.tree.rule_of(e)!] for f in l.broken(self, e)]
+    }
+
+    /// Each node some law of `about` is about that no template holds.
+    fn nodes_judged(about: List<List<AvraLaw>>) -> List<int> {
+        let tree = self.meant.tree
+        let found = tree.marked(about.map(!it.is_empty()))
+        if found.is_empty() || tree.marked(AVRA_SCOPING.rules.opaque).is_empty() { return found }
+        let quoted = tree.quoted(AVRA_SCOPING)
+        found.filter(!quoted[it])
+    }
+
+    /// What is told of this file, which solving found `found` of and whose laws `faults` breaks: each where its node was
+    /// written.
+    fn told(found: List<AvraFault>, faults: List<AvraFault>) -> List<AvraSaid> {
+        if found.is_empty() && faults.is_empty() { return [] }
+        let at = self.placing()
+        let said = (fs: List<AvraFault>) -> fs.map((f) -> voiced_at(at(f.at), f.voice))
+        let instead = said(faults.filter(it.told == AvraTelling.Instead))
+        let hidden = instead.map(it.span)
+        let all = said(found.concat(faults.filter(it.told == AvraTelling.Beside)))
+            .filter((s) -> !hidden.contains(s.span))
+            .concat(instead)
+        if all.is_empty() { said(faults.take(1)) } else { all }
+    }
+
+    /// What the warnings `about` holds of each rule say of this file, each where its node was written. Nothing of a node a
+    /// sugar or a component's template made: that is no writer's to answer for.
+    fn warned(about: List<List<AvraLaw>>) -> List<AvraSaid> {
+        let faults = self.broken(about).filter((f) -> self.meant.as_written(f.at))
+        if faults.is_empty() { return [] }
+        let at = self.placing()
+        faults.map((f) -> voiced_at(at(f.at), f.voice with { weight: AvraWeight.Warning }))
+    }
+
+    /// Where each node of this file was written: its tree's links are made once for every node asked.
+    fn placing() -> fn(int) -> SyntaxSpan? {
+        let near = self.meant.tree.near()
+        let lowering = avra_lowering()
+        (e: int) -> written_at(self.source, self.meant, lowering, near, e)
+    }
+}

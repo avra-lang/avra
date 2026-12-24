@@ -1,0 +1,64 @@
+// When the library a package's specs run over is made again: where the code it holds moved, and never for a case.
+use @std.io.{list_dir, this_process}
+use @std.test.{same}
+
+/// A fn whose hash the program asks for, which calls whatever it is handed: what a case's body could be.
+const HASHED: string = "use @std.meta.{code_hash}\nextern fn avra_now_ns() -> int\nfn asks(by: fn() -> bool) -> bool { by() && true }\nfn held() -> bool { asks(() -> avra_now_ns() > 0) }\nexport fn hashed() -> string { code_hash(held) ?? \"\" }\n"
+
+spec "cli/spec_library" {
+    given "code that asks a hash of itself, and calls through a value" {
+        let p = Package.made("hashed", 2, 5)
+        p.writes("src/h/h.av", HASHED)
+        p.edits("src/tests/a1_spec.av", "spec \"a1\"", "use h.{hashed}\n\nspec \"a1\"")
+        p.edits("src/tests/a1_spec.av", "f1() == 1", "hashed() != \"\" && f1() == 1")
+        let _first = p.run()
+        p.edits_a_case()
+        let edited = p.run()
+        p
+            .edits(
+                "src/tests/a1_spec.av",
+                "spec \"a1\" {",
+                "spec \"a1\" {\n    then \"two\" { f1() == 1 }",
+            )
+        let added = p.run()
+        p.edits("src/h/h.av", "by() && true", "by() || false")
+        let below = p.run()
+        p.gone()
+
+        then "is hashed as if no spec were: a case edited is one object, and no library" { same(cost_line(edited.cost), "compiled 1, linked 0, ran 2") }
+        then "nor is a case added" { same(cost_line(added.cost), "compiled 1, linked 0, ran 2") }
+        then "and by what it does: its own edit makes the library again" { below.cost.linked == 1 }
+    }
+    given "a file of specs that asks a hash of its own code" {
+        let p = Package.made("own", 2, 6)
+        p
+            .edits(
+                "src/tests/a1_spec.av",
+                "spec \"a1\"",
+                "use @std.meta.{code_hash}\n\nfn mine() -> int { 1 }\n\nspec \"a1\"",
+            )
+        p.edits("src/tests/a1_spec.av", "f1() == 1", "code_hash(mine) != null && f1() == 1")
+        let first = p.run()
+        p.edits("src/tests/a1_spec.av", "-> int { 1 }", "-> int { 1 + 0 * ${this_process()} }")
+        let edited = p.run()
+        p.gone()
+
+        then "runs" { first.cost.ran == 3 }
+        then "its code edited is its own object alone, which holds its hash, and no library" { same(cost_line(edited.cost), "compiled 1, linked 0, ran 2") }
+    }
+    given "a library made again and again, and room for none" {
+        room_for_none()
+        let p = Package.made("room", 1, 7)
+        let _first = p.run()
+        for k in 1..4 {
+            p.edits("src/m0/m0.av", "{ 0 ", "{ 0 + ${k} - ${k} ")
+            let _ = p.run()
+        }
+        let still = p.run()
+        let left = list_dir("${p.root}/.avra-cache/tapes-build/specs") catch []
+        p.gone()
+
+        then "the last is kept, and no other" { same("${left.length}", "1") }
+        then "and is what the next runs over" { same(cost_line(still.cost), "compiled 0, linked 0, ran 1") }
+    }
+}

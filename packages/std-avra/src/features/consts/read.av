@@ -1,0 +1,296 @@
+//! A SETTLED CONST'S VALUE READ BACK: one reader over the parser's tree, the inverse of `AvraMetaValue.spoken`.
+use @std.engine.encoding.{Encoded}
+use @std.syntax.{SyntaxTree}
+use @std.text.{parse_float}
+use avra.{
+    AvraArgument,
+    AvraBraced,
+    AvraElement,
+    AvraEntry,
+    AvraInit,
+    AvraList,
+    AvraMap,
+    AvraPostfix,
+    AvraPrimary,
+    AvraRecord,
+    AvraStep,
+    AvraUnary,
+    parse_avra_rule_id_step,
+    parsed,
+}
+use feature.{CLOSES_ROLE}
+use items.{avra_lowering, lone_primary, statements, unquote_text}
+use meta_value.{AvraMetaEntry, AvraMetaField, AvraMetaValue}
+use literals.{whole_of}
+use lowers.{played, resolvers}
+use names.{avra_resolved}
+
+extern fn avra_float_bits(text: string) -> int
+
+/// The value `text` spells, as a meta value: a record, list, text, number, truth, null or enum variant; none for any
+/// other expression.
+export fn meta_read(text: string) -> AvraMetaValue? { const_literal("const _v = ${text}") }
+
+/// The value the const declared as `text` is written as, as a meta value; none where it is no literal of one.
+export fn const_literal(text: string) -> AvraMetaValue? {
+    let tree = parsed(text)
+    let at? = const_value(tree) else { return null }
+    read_value(tree, at)
+}
+
+/// Where the value of the const `tree` declares stands in it; none where it declares none.
+fn const_value(tree: SyntaxTree) -> int? { statements(tree).first()?.decl()?.const_()?.expr()?.at }
+
+/// What the words of a definition say its code comes to: each fn it calls, and whether it reads another name. They are
+/// `told` where each call in it is of a fn by its bare name and none stands in a closure; a method, a name read as one, a
+/// task or a closure may call more than they say, so of such a definition nothing is told but that it may read.
+@Encoded
+export type AvraValueWords = { calls: List<string>, reads: bool, told: bool = true }
+
+/// The words of a definition that do not say what it does.
+export const WORDS_UNTOLD: AvraValueWords = AvraValueWords { calls: [], reads: true, told: false }
+
+/// The lowerings whose calls the words tell: a body, a name called, and what it is handed.
+const CALLS_TOLD: List<string> = ["unit", "constant", "apply", "arguments", "pronounced"]
+
+export impl AvraValueWords {
+    /// Whether it is written out: literals, and operators over them.
+    fn literal() -> bool { self.calls.is_empty() && !self.reads }
+}
+
+/// What the words of the definition `tree` declares say.
+export fn words_of(tree: SyntaxTree) -> AvraValueWords {
+    let value = const_value(tree) ?? -1
+    let written = AvraValueWords { calls: [], reads: false }
+    if value >= 0 && (read_value(tree, value)?.plain() ?? false) { return written }
+    let read = avra_resolved(tree).filter((r) -> tree.holds(value, r.reference.at))
+    if value >= 0 && read.is_empty() && !takes_step(tree, value) { return written }
+    let heads? = called_heads(tree) else { return WORDS_UNTOLD }
+    mut called: Map<int, string> = {}
+    mut reads = false
+    for r in read {
+        if !r.signed() && tree.holds(value, r.definition) { continue }
+        let from = starts_at(tree, r.reference.at)
+        if heads.contains(from) { called.set(from, r.reference.name) } else { reads = true }
+    }
+    if !heads.all(called.has) { return WORDS_UNTOLD }
+    AvraValueWords { calls: called.values().distinct(), reads: reads }
+}
+
+/// Whether a value in the node `at` of `tree` is called, or a member of one is read.
+fn takes_step(tree: SyntaxTree, at: int) -> bool {
+    (at - tree.size(at) + 1..at + 1).any((n) -> tree.rule_of(n) == parse_avra_rule_id_step)
+}
+
+/// Where the name of each call in `tree` starts: none where one is of more than a bare name, or may stand in a closure.
+fn called_heads(tree: SyntaxTree) -> List<int>? {
+    let l = avra_lowering()
+    let calling = resolvers.flat_map(it.mark.args)
+    mut out: List<int> = []
+    for n in 0..tree.count() {
+        if played(tree, l, n, CLOSES_ROLE) { return null }
+        let verb? = tree.lowering_at(n, l)?.verb else { continue }
+        if !calling.contains(verb) { continue }
+        if !CALLS_TOLD.contains(verb) { return null }
+        if verb != "apply" { continue }
+        let p = AvraPostfix { tree: tree, at: n }
+        let steps = p.step()
+        if steps.is_empty() { continue }
+        if steps.length != 1 || steps[0].called() == null || !steps[0].trail().is_empty() { return null }
+        let head? = p.primary() else { return null }
+        if head.name() == null { return null }
+        out.push(starts_at(tree, head.at))
+    }
+    out
+}
+
+/// Where the entry `at` of `tree` starts.
+fn starts_at(tree: SyntaxTree, at: int) -> int { tree.span_of(at)?.from ?? -1 }
+
+fn read_value(tree: SyntaxTree, at: int) -> AvraMetaValue? {
+    let negated = negated_at(tree, at)
+    if negated != null { return negated }
+    let p? = lone_primary(tree, at) else {
+        let b? = read_bytes(tree, at) else {
+            let v? = read_variant(tree, at) else {
+                return null
+            }
+            return v
+        }
+        return b
+    }
+    read_primary(tree, p)
+}
+
+fn read_primary(tree: SyntaxTree, p: AvraPrimary) -> AvraMetaValue? {
+    if p.str() != null {
+        let st? = p.str()!.text() else { return null }
+        return AvraMetaValue.Text(unquote_text(st))
+    }
+    if p.number() != null {
+        let n? = whole_of(p.number()!) else { return null }
+        return AvraMetaValue.Int(n)
+    }
+    let fw = p.fraction() ?? p.scaled()
+    if fw != null {
+        if parse_float(fw!) == null { return null }
+        return AvraMetaValue.Float(avra_float_bits(fw!))
+    }
+    if p.yes() != null { return AvraMetaValue.Bool(true) }
+    if p.no() != null { return AvraMetaValue.Bool(false) }
+    if p.nil() != null { return AvraMetaValue.Absent }
+    if p.list() != null { return list_value(tree, p.list()!) }
+    if p.braced() != null {
+        let b = p.braced()!
+        if b.map() != null { return map_value(tree, b.map()!) }
+        return null
+    }
+    if p.record() != null { return read_record(tree, p.record()!) }
+    null
+}
+
+fn list_value(tree: SyntaxTree, l: AvraList) -> AvraMetaValue? {
+    mut out: List<AvraMetaValue> = []
+    for el in l.element() {
+        if el.spread() != null {
+            return null
+        }
+        let e? = el.expr() else {
+            return null
+        }
+        let v? = read_value(tree, e.at) else {
+            return null
+        }
+        out.push(v)
+    }
+    AvraMetaValue.List(out)
+}
+
+fn read_record(tree: SyntaxTree, r: AvraRecord) -> AvraMetaValue? {
+    let head? = r.name() else {
+        return null
+    }
+    mut fields: List<AvraMetaField> = []
+    for i in r.init() {
+        let w? = i.word() else {
+            continue
+        }
+        let e? = i.expr() else {
+            continue
+        }
+        let v? = read_value(tree, e.at) else {
+            return null
+        }
+        fields.push(AvraMetaField { name: w.written(), value: v, said: true })
+    }
+    AvraMetaValue.Record(head, fields)
+}
+
+/// `[...].bytes()` read back as the octets it spells; none for any other postfix expression.
+fn read_bytes(tree: SyntaxTree, at: int) -> AvraMetaValue? {
+    let p? = postfix_at(tree, at) else { return null }
+    let prim? = p.primary() else { return null }
+    let l? = prim.list() else { return null }
+    let steps = p.step()
+    if steps.length != 2 { return null }
+    let first = AvraStep { tree: tree, at: steps[0].at }
+    let word? = first.named() else { return null }
+    if word.written() != "bytes" { return null }
+    let call = AvraStep { tree: tree, at: steps[1].at }
+    if !call.argument().is_empty() { return null }
+    let read? = list_value(tree, l) else { return null }
+    let items = match read {
+        .List(xs) -> xs,
+        _ -> { return null },
+    }
+    mut octets: List<int> = []
+    for item in items {
+        match item {
+            .Int(n) -> octets.push(n),
+            _ -> { return null },
+        }
+    }
+    let b? = octets.bytes() else { return null }
+    AvraMetaValue.Bytes(b)
+}
+
+/// `{ "k": v, ... }` read back as a text-keyed map; none for any other map.
+fn map_value(tree: SyntaxTree, m: AvraMap) -> AvraMetaValue? {
+    mut entries: List<AvraMetaEntry> = []
+    for e in m.entry() {
+        if e.spread() != null { return null }
+        let ke? = e.key() else { return null }
+        let ve? = e.value() else { return null }
+        let kv? = read_value(tree, ke.at) else { return null }
+        let key = match kv {
+            .Text(t) -> t,
+            _ -> { return null },
+        }
+        let val? = read_value(tree, ve.at) else { return null }
+        entries.push(AvraMetaEntry { key: key, value: val })
+    }
+    AvraMetaValue.Map(entries)
+}
+
+/// The number a `-` before it negates, read back where `at` is one: `-1` the int it spells, `-0.5` the float; none for
+/// any other expression.
+fn negated_at(tree: SyntaxTree, at: int) -> AvraMetaValue? {
+    let u = AvraUnary { tree: tree, at: at }
+    if u.neg() == null {
+        let kid? = tree.lone_node(at) else { return null }
+        return negated_at(tree, kid)
+    }
+    let inner? = u.unary() else { return null }
+    let p? = lone_primary(tree, inner.at) else { return null }
+    // read with its sign: the least whole number has no positive one
+    let whole = if p.number() == null { null } else { whole_of("-${p.number()!}") }
+    if whole != null { return AvraMetaValue.Int(whole!) }
+    match read_primary(tree, p) {
+        .Float(bits) -> AvraMetaValue.Float(bits ^ SIGN_BIT),
+        .Int(_) or .Record(_, _) or .List(_) or .Text(_) or .Bool(_) or .Bytes(_) or .Map(_) or .Variant(_, _, _) or .Spelled(_, _) or .Absent or null -> null,
+    }
+}
+
+/// The bit a float's sign is.
+const SIGN_BIT: int = 1 << 63
+
+fn postfix_at(tree: SyntaxTree, at: int) -> AvraPostfix? {
+    let p = AvraPostfix { tree: tree, at: at }
+    if p.primary() != null { return p }
+    let kid? = tree.lone_node(at) else { return null }
+    postfix_at(tree, kid)
+}
+
+fn read_variant(tree: SyntaxTree, at: int) -> AvraMetaValue? {
+    let p? = postfix_at(tree, at) else {
+        return null
+    }
+    let prim? = p.primary() else {
+        return null
+    }
+    let head? = prim.name() else {
+        return null
+    }
+    let steps = p.step()
+    if steps.is_empty() || steps.length > 2 {
+        return null
+    }
+    let first = AvraStep { tree: tree, at: steps[0].at }
+    let vword? = first.named() else {
+        return null
+    }
+    mut payloads: List<AvraMetaValue> = []
+    if steps.length == 2 {
+        let call = AvraStep { tree: tree, at: steps[1].at }
+        for a in call.argument() {
+            let e? = a.expr() else {
+                return null
+            }
+            let v? = read_value(tree, e.at) else {
+                return null
+            }
+            payloads.push(v)
+        }
+    }
+    AvraMetaValue.Variant(head, vword.written(), payloads)
+}

@@ -1,0 +1,294 @@
+// A match's coverage: a value no arm takes is refused at the match, named by a witness; an arm no value reaches is
+// warned of — over the types the file sees known whole: its own enums and those its layers declare, `bool`, `Result`
+// and a nullable, and nothing said of a type no layer knows whole.
+use @std.test.{all_of, same}
+use items.{AvraSaid, read_file}
+use types.{AvraDeclaredTypes, declared_types, mistyped_in, name_homes, placed_in}
+
+const E: string = "enum E {\n    A\n    B\n    C\n}\n"
+
+/// What typing says of `text`, coverage with it: each refusal at the text it stands at.
+fn said(text: string) -> string {
+    let shown = (s: AvraSaid) -> "${text.substring(s.span.from, s.span.to).split("\n")[0]}: ${s.voice.said}"
+    let found = mistyped_in(text).map(shown).join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+spec "coverage — a value no arm takes" {
+    then "an enum missing a variant" {
+        same(
+            said(
+                E + "fn f(e: E) -> int {\n    match e {\n        .A -> 1\n        .B -> 2\n    }\n}",
+            ),
+            "match e {: `match` misses `.C`",
+        )
+    }
+    then "a named enum is judged as the enum it stands over, through every name and past an absence" {
+        same(
+            said(
+                E +
+                    "type F = E\ntype G = F\ntype M = G?\nfn f(e: G) -> int {\n    match e {\n        .A -> 1\n        .B -> 2\n    }\n}\nfn g(m: M) -> int { match m { v? -> 1 } }",
+            ),
+            "match e {: `match` misses `.C` / match m { v? -> 1 }: `match` misses `null`",
+        )
+    }
+    then "every variant taken says nothing" {
+        same(
+            said(
+                E +
+                    "fn f(e: E) -> int {\n    match e {\n        .A -> 1\n        .B or .C -> 2\n    }\n}",
+            ),
+            "none",
+        )
+    }
+    then "an enum a layer declares whole is judged" {
+        let text = "fn f(e: Far) -> int {\n    match e {\n        .A -> 1\n    }\n}"
+        let far = declared_types([read_file("export enum Far {\n    A\n    B\n    C\n}").surface()])
+        same(mistyped_in(text, [far]).map(it.voice.said).join(" / "), "`match` misses `.B`")
+    }
+    then "a hidden nearer layer over a lower laid head is not judged" {
+        let text = "fn f(e: Far) -> int {\n    match e {\n        .A -> 1\n    }\n}"
+        let far = declared_types([read_file("export enum Far {\n    A\n    B\n    C\n}").surface()])
+        let hidden = AvraDeclaredTypes { hidden: far.laid.keys() }
+        same(mistyped_in(text, [hidden, far]).map(it.voice.said).join(" / "), "")
+    }
+    then "a bool missing false" {
+        same(
+            said("fn f(b: bool) -> int {\n    match b {\n        true -> 1\n    }\n}"),
+            "match b {: `match` misses `false`",
+        )
+    }
+    then "a Result missing its error" {
+        same(
+            said(
+                "fn f(r: Result<int, string>) -> int {\n    match r {\n        .Ok(n) -> n\n    }\n}",
+            ),
+            "match r {: `match` misses `.Err(_)`",
+        )
+    }
+    then "a guarded arm covers nothing" {
+        same(
+            said(
+                "fn f(b: bool) -> int {\n    match b {\n        true -> 1\n        false if 1 > 0 -> 2\n    }\n}",
+            ),
+            "match b {: `match` misses `false`",
+        )
+    }
+    then "a payload's own values" {
+        same(
+            said(
+                "enum O {\n    N\n    S(bool)\n}\nfn f(o: O) -> int {\n    match o {\n        .N -> 0\n        .S(true) -> 1\n    }\n}",
+            ),
+            "match o {: `match` misses `.S(false)`",
+        )
+    }
+    then "a generic enum's payload, read as what it is given" {
+        same(
+            said(
+                "enum M<T> {\n    N\n    S(T)\n}\nfn f(m: M<bool>) -> int {\n    match m {\n        .N -> 0\n        .S(true) -> 1\n    }\n}",
+            ),
+            "match m {: `match` misses `.S(false)`",
+        )
+    }
+    then "an int with no catch-all" {
+        same(
+            said("fn f(n: int) -> int {\n    match n {\n        1 -> 1\n    }\n}"),
+            "match n {: `match` misses `_`",
+        )
+    }
+    then "no arm at all takes no value" {
+        all_of(
+            [
+                same(said("fn f(n: int) -> int { match n {} }"), "match n {}: `match` misses `_`"),
+                same(said("fn f(r: Result<void, int>) { r catch {} }"), "catch {}: `catch` misses `_`"),
+            ],
+        )
+    }
+    then "a list missing the empty one, a length past its closed patterns, and a value at one end" {
+        all_of(
+            [
+                same(
+                    said(
+                        "fn f(xs: List<int>) -> int {\n    match xs {\n        [a, ..rest] -> a\n    }\n}",
+                    ),
+                    "match xs {: `match` misses `[]`",
+                ),
+                same(
+                    said(
+                        "fn f(xs: List<int>) -> int {\n    match xs {\n        [] -> 0\n        [a] -> a\n        [a, b] -> b\n    }\n}",
+                    ),
+                    "match xs {: `match` misses `[_, _, _, ..]`",
+                ),
+                same(
+                    said(
+                        "fn f(xs: List<bool>) -> int {\n    match xs {\n        [] -> 0\n        [true, ..] -> 1\n        [.., true] -> 2\n    }\n}",
+                    ),
+                    "match xs {: `match` misses `[false]`",
+                ),
+            ],
+        )
+    }
+    then "a list whose every length is taken says nothing" {
+        same(
+            said(
+                "fn f(xs: List<bool>) -> int {\n    match xs {\n        [] -> 0\n        [true] or [false] -> 1\n        [a, .., b] -> 2\n    }\n}",
+            ),
+            "none",
+        )
+    }
+    then "a record a pattern takes apart, by the values of its fields" {
+        all_of(
+            [
+                same(
+                    said(
+                        "type P = { on: bool, n: int }\nfn f(p: P) -> int {\n    match p {\n        P { on: true, n } -> n\n    }\n}",
+                    ),
+                    "match p {: `match` misses `P(false, _)`",
+                ),
+                same(
+                    said(
+                        "type P = { on: bool, n: int }\nfn f(p: P) -> int {\n    match p {\n        P { on: true, n } -> n\n        P { on: false, .. } -> 0\n    }\n}",
+                    ),
+                    "none",
+                ),
+            ],
+        )
+    }
+    then "a nullable enum matched by its variants, missing one, and missing null" {
+        all_of(
+            [
+                same(
+                    said(
+                        E +
+                            "fn f(e: E?) -> int {\n    match e {\n        null -> 0\n        .A or .B -> 1\n    }\n}",
+                    ),
+                    "match e {: `match` misses `.C`",
+                ),
+                same(
+                    said(
+                        E +
+                            "fn f(e: E?) -> int {\n    match e {\n        .A or .B or .C -> 1\n    }\n}",
+                    ),
+                    "match e {: `match` misses `null`",
+                ),
+                same(
+                    said(
+                        E +
+                            "fn f(e: E?) -> int {\n    match e {\n        null -> 0\n        .A or .B or .C -> 1\n    }\n}",
+                    ),
+                    "none",
+                ),
+            ],
+        )
+    }
+    then "a nullable missing any value" {
+        same(
+            said(
+                "fn f(n: int?) -> int {\n    match n {\n        null -> 0\n        1 -> 1\n    }\n}",
+            ),
+            "match n {: `match` misses `v?`",
+        )
+    }
+    then "a nullable missing null" {
+        same(
+            said("fn f(n: int?) -> int {\n    match n {\n        v? -> v\n    }\n}"),
+            "match n {: `match` misses `null`",
+        )
+    }
+}
+
+spec "coverage — an arm no value reaches" {
+    then "an arm after a catch-all" {
+        same(
+            said(
+                E + "fn f(e: E) -> int {\n    match e {\n        _ -> 0\n        .A -> 1\n    }\n}",
+            ),
+            ".A -> 1: this arm is never reached",
+        )
+    }
+}
+
+spec "coverage — attacked" {
+    then "a type no file here declares is not judged" {
+        same(said("fn f(e: Far) -> int {\n    match e {\n        .A -> 1\n    }\n}"), "none")
+    }
+    then "a file with no match says nothing" {
+        same(said(""), "none")
+    }
+    then "a field typed by another module's enum of the match's name is that enum, never the match's own" {
+        let text = "use @q.b.{Order as Theirs}\nenum Order {\n    Open(t: Theirs)\n    Shut\n}\nfn f(o: Order) -> int {\n    match o {\n        .Open(.Shut) -> 1\n        .Shut -> 2\n    }\n}"
+        let theirs = homed_at("export enum Order {\n    Paid\n    Shut\n}", "@q.b", "")
+        let mine = homed_at(text, "@q.a", "")
+        let homes = (p: string) -> name_homes(if p == "@q.b" { [theirs] } else { [mine] })
+        same(
+            mistyped_in(text, placed: placed_in(mine, named_by(homes, (_p, _module) -> [""])))
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+    then "a refusal is among what the file's types say" {
+        same(
+            mistyped_in(
+                E +
+                    "fn f(e: E) -> int {\n    match e {\n        .A -> 1\n        _ -> 2\n    }\n}\nfn g(e: E) -> int {\n    match e {\n        .A -> 1\n    }\n}",
+            )
+                .map(it.voice.said)
+                .join(" / "),
+            "`match` misses `.B`",
+        )
+    }
+}
+
+spec "coverage — a `catch`'s arms" {
+    then "arms missing a failure's variant" {
+        same(
+            said(E + "fn f(r: Result<int, E>) -> int {\n    r catch {\n        .A -> 1\n    }\n}"),
+            "catch {: `catch` misses `.B`",
+        )
+    }
+    then "arms taking every failure say nothing" {
+        same(
+            said(
+                E +
+                    "fn f(r: Result<int, E>) -> int {\n    r catch {\n        .A -> 1\n        .B or .C -> 2\n    }\n}",
+            ),
+            "none",
+        )
+    }
+    then "a `catch` arm no failure reaches" {
+        same(
+            said(
+                E +
+                    "fn f(r: Result<int, E>) -> int {\n    r catch {\n        _ -> 1\n        .A -> 2\n    }\n}",
+            ),
+            ".A -> 2: this arm is never reached",
+        )
+    }
+}
+
+/// A fn handing `3` to a fn answering `answer`.
+fn asking(answer: string) -> string { "enum K {\n    A\n    B\n}\nfn ask(f: fn(K) -> ${answer}) { let _ = f(.A) }\n" }
+
+spec "coverage — an arms block after a call" {
+    then "misses a value where its answer gives it no meaning" {
+        same(
+            said(asking("int") + "fn g() { ask() { .A -> 1 } }"),
+            "{ .A -> 1 }: this block's arms miss `.B` — an arms block may leave a value to no arm only where it answers a `bool`, false there, or a nullable, absent there, and this answers `int`",
+        )
+    }
+    then "leaves one to no arm where it answers a truth or a nullable" {
+        all_of(
+            [
+                same(said(asking("bool") + "fn g() { ask() { .A -> true } }"), "none"),
+                same(said(asking("int?") + "fn g() { ask() { .A -> 1 } }"), "none"),
+            ],
+        )
+    }
+    then "an arm no value reaches is said under any answer" {
+        same(
+            said(asking("bool") + "fn g() { ask() { _ -> true, .A -> false } }"),
+            ".A -> false: this arm is never reached",
+        )
+    }
+}

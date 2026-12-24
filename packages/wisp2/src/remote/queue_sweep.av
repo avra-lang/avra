@@ -1,0 +1,145 @@
+//! A queue ref left behind by a crashed client or a direct fallback is clutter on origin: a lane sweeps every warmq/warmc
+//! ref older than STALE_AFTER while it waits for a place, using git's own protocol and never a GitHub API call.
+use @std.io.{env, make_dirs, text_at, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.text.{parse_int}
+use @std.time.{wall_secs}
+use commands.children.{bounded}
+use commands.steps.{git_said_over, printed, run_of}
+use remote.pull.{own_asks, queue_root}
+use remote.wire.{RemoteLaneId}
+
+/// Where a lane asks for a place, and where a runner that took it says so.
+const REQUEST = "warmq"
+const CLAIM = "warmc"
+
+/// The local namespace a sweep fetches the queue into for its commit dates. What stands there is what
+/// origin held at the last fetch, so what a sweep cut short left there costs the next nothing.
+const SWEEP = "refs/warm/sweep"
+
+/// How many seconds a queue ref may stand before a sweep deletes it. A live request or claim lasts seconds and no lane's
+/// wait on a runner is an hour, so an hour is safely beyond every live ref and lets a crash's clutter go.
+export const STALE_AFTER = 3600
+
+/// `words` of git at `root` run and their outcome dropped.
+fn quietly(root: string, words: List<string>) {
+    match run_of("git", ["-C", root].concat(words)) {
+        .Ok(c) -> { let _ = bounded(c) },
+        .Err(_) -> { let _ = 0 },
+    }
+}
+
+/// The origin queue ref a local ref under the sweep namespace names; none for any other ref.
+export fn origin_queue_ref(local: string) -> string? {
+    let head = "${SWEEP}/"
+    if !local.starts_with(head) { return null }
+    let tail = local.substring(head.length, local.length)
+    for name in [REQUEST, CLAIM] {
+        if tail.starts_with("${name}/") { return "refs/heads/${tail}" }
+    }
+    null
+}
+
+/// The origin refs in `said`, git's `for-each-ref` of the sweep namespace, whose commit is older than `STALE_AFTER`
+/// seconds before `now_secs`. Malformed lines and refs outside the queue are left alone.
+export fn stale_refs(said: string, now_secs: int) -> List<string> {
+    mut stale: List<string> = []
+    for line in said.split("\n") {
+        let words = line.trim().split("\t")
+        if words.length != 2 { continue }
+        let age? = parse_int(words[0]) else { continue }
+        let origin? = origin_queue_ref(words[1]) else { continue }
+        if now_secs - age > STALE_AFTER { stale.push(origin) }
+    }
+    stale
+}
+
+/// Sweep the queue of origin as `root` sees it at `now_secs`: refs older than STALE_AFTER are deleted, fresh ones and
+/// every ref outside warmq/warmc untouched. A ref origin holds no more is let go of here by the fetch, and a failed
+/// fetch sweeps nothing, so an old local copy is never taken as now.
+export fn sweep_at(root: string, now_secs: int) {
+    let fetched = match run_of(
+        "git",
+        [
+            "-C",
+            root,
+            "fetch",
+            "-q",
+            "--prune",
+            "--no-tags",
+            "origin",
+            "+refs/heads/${REQUEST}/*:${SWEEP}/${REQUEST}/*",
+            "+refs/heads/${CLAIM}/*:${SWEEP}/${CLAIM}/*",
+        ],
+    ) { .Ok(c) -> c, .Err(_) -> { return } }
+    match printed(fetched) { .Ok(_) -> {}, .Err(_) -> { return } }
+    let seen = git_said_over(
+        root,
+        ["for-each-ref", "--format=%(committerdate:unix)%09%(refname)", SWEEP],
+    ) ?? ""
+    for line in sweep_pushes(stale_refs(seen, now_secs)) { quietly(root, line) }
+}
+
+/// How many names one push lets go of: one gone already, or refused, keeps none beside it.
+const A_PUSH = 100
+
+/// The pushes that let go of `refs`, `A_PUSH` names each.
+export fn sweep_pushes(refs: List<string>) -> List<List<string>> {
+    [["push", "-q", "origin"].concat(refs.drop(i * A_PUSH).take(A_PUSH).map((r) -> ":${r}")) for i in 0..(refs.length + A_PUSH - 1) / A_PUSH]
+}
+
+/// Every ref of the queue on origin that `named` names, by whole name or by pattern, let go of, and how many places had
+/// been asked for by them.
+export fn asks_let_go(root: string, named: List<string>) -> int {
+    if named.is_empty() { return 0 }
+    let asked = run_of("git", ["-C", root, "ls-remote", "origin"].concat(named)) catch { return 0 }
+    let said = printed(asked) catch { return 0 }
+    let refs = [l.split("\t").last()!.trim() for l in said.split("\n") if l.contains("\trefs/heads/warm")]
+    for line in sweep_pushes(refs) { quietly(root, line) }
+    refs.filter(it.starts_with("refs/heads/${REQUEST}/")).length
+}
+
+/// What this process asked for and never had, taken back as it ends, so no runner is held for a client that is gone; it
+/// asks for nothing after.
+export fn own_asks_let_go() -> int {
+    own_asks().ended.set(true)
+    let root = queue_root() catch { return 0 }
+    asks_let_go(root, own_asks().standing.get())
+}
+
+/// Every place `lane` asked for taken back, whichever client of it asked and however that ended.
+export fn lane_asks_let_go(lane: RemoteLaneId) -> int {
+    let root = queue_root() catch { return 0 }
+    asks_let_go(root, asks_of(lane))
+}
+
+/// The names every ask of `lane` and every claim of one stand under.
+export fn asks_of(lane: RemoteLaneId) -> List<string> { [REQUEST, CLAIM].map("refs/heads/${it}/${lane.of}/*") }
+
+/// How many seconds after a sweep this machine sweeps again: what is swept is an hour old, so no sooner finds anything.
+export const SWEEP_EVERY = 1800
+
+/// Whether the sweep said by the file at `at` is due at `now_secs`, and said as taken where it is: before it begins, so that
+/// of the many that ask while it runs only the first sweeps.
+export fn sweep_taken(at: string, now_secs: int) -> bool {
+    let last = parse_int((text_at(at) ?? "").trim()) ?? 0
+    if now_secs - last < SWEEP_EVERY { return false }
+    make_dirs(dir_of(at)) is .Ok && write_text(at, "${now_secs}\n") is .Ok
+}
+
+/// What `seek` answers, `sweep` at work meanwhile: a seeker waits for none of it, and a sweep not done by then is let be.
+export fn sweeping<T>(sweep: fn(), seek: fn() -> T) -> T {
+    let beside = spawn sweep()
+    let found = seek()
+    beside.cancel()
+    found
+}
+
+/// Sweep the queue from this tree, once for this machine every `SWEEP_EVERY`; any failure is ignored so a sweep never
+/// blocks a run.
+export fn sweep_queue() {
+    let home? = env("HOME") else { return }
+    if !sweep_taken(joined_path(home, ".avra/warm/queue-swept"), wall_secs()) { return }
+    let root = queue_root() catch { return }
+    sweep_at(root, wall_secs())
+}

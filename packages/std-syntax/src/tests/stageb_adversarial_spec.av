@@ -1,0 +1,187 @@
+// Stage B's grammar machinery, attacked: left factoring, ended lists, ordered choice, looking further, and the line law
+// — degenerate shapes, malformed notation, the engines against each other.
+use @std.test.{facts, same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser, parser_of}
+use pattern.{line, run, whitespace}
+use shape.{SyntaxShape, choice, lit, maybe, ordered, sep, sep_ended, seq, shape}
+use syntax.{rule, syntax, token}
+
+syntax Words {
+    start: text
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule text { shape: shape { (word | "a" | ",")* } }
+}
+
+const WORDS: SyntaxParser = Words.compiled()
+
+/// A parser over `Words`' tokens of the one rule `r`, or what its making refused.
+fn one(r: SyntaxShape) -> string {
+    match parser_of(WORDS.lexicon, ["r"], [r], "r") {
+        .Ok(p) -> "conflicts: ${p.conflicts().map(it.said()).join(" / ")}",
+        .Err(e) -> "refused: ${e}",
+    }
+}
+
+syntax Lined {
+    start: program
+    token space { pattern: run(" \t", " \t"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { word ("=" word)? | "(" word* ")" | "{" stmt % (";" | newline)? "}" } }
+}
+
+const LINED: SyntaxParser = Lined.compiled()
+
+spec "syntax — stage B's machinery, attacked" {
+    given "degenerate shapes" {
+        then "two branches written alike factor to one, never forever" { same(one(choice([lit("a"), lit("a")])), "conflicts: ") }
+        then "two sequences written alike factor to one" {
+            same(one(choice([seq([lit("a"), lit(",")]), seq([lit("a"), lit(",")])])), "conflicts: ")
+        }
+        then "an empty branch beside an empty branch" { same(one(choice([seq([]), seq([])])), "conflicts: ") }
+        then "an ordered choice of one alike pair" { same(one(ordered([lit("a"), lit("a")])), "conflicts: ") }
+        then "a list of things that may be nothing, ended" { same(one(sep_ended(maybe(lit("a")), lit(","))), "conflicts: ") }
+        then "a separator that is also the item" {
+            same(one(sep(lit(","), lit(","))), "conflicts: ")
+        }
+    }
+    given "a repetition that ends its rule" {
+        then "is no conflict where what follows the rule, wherever it is named, tells it apart" {
+            same(
+                manyof(
+                    ["use", "path"],
+                    [
+                        seq([lit("a"), SyntaxShape.Ref("path"), lit(","), SyntaxShape.Ref("word")]),
+                        seq(
+                            [
+                                SyntaxShape.Ref("word"),
+                                SyntaxShape.Many(seq([lit(","), SyntaxShape.Ref("word")])),
+                            ],
+                        ),
+                    ],
+                ),
+                "conflicts: ",
+            )
+        }
+    }
+    given "wrong things in every slot" {
+        then "a literal the lexicon lacks is refused, never a crash" {
+            same(
+                one(lit("nope")),
+                "refused: `\"nope\"` is no literal of this lexicon — a parser over another language's tokens reads only theirs",
+            )
+        }
+        then "a separator naming a rule is refused at the declaration" {
+            same(
+                one(sep(lit("a"), SyntaxShape.Ref("r"))),
+                "refused: a list's separator is a token or a choice of tokens, and `r` names a rule",
+            )
+        }
+        then "a separator naming nothing is refused, naming it" {
+            same(
+                one(sep(lit("a"), SyntaxShape.Ref("nope"))),
+                "refused: `nope` names no token or rule",
+            )
+        }
+    }
+    given "the line law against brackets" {
+        then "an unclosed bracket still prints back, and is broken" {
+            facts(
+                {
+                    "prints back": LINED.parsed("(a\nb = c\nd").printed() == "(a\nb = c\nd",
+                    "broken": LINED.parsed("(a\nb = c\nd").broken(),
+                },
+            )
+        }
+        then "a stray closer closes nothing" { same(LINED.shown(LINED.parsed(")\na")), LINED.shown(LINED.parsed(")\na"))) }
+        then "a block's statements part by a break or a semicolon" {
+            same(
+                LINED.shown(LINED.parsed("{ a; b\nc }")),
+                "(program (stmt { (stmt a) ; (stmt b) \n (stmt c) }))",
+            )
+        }
+        then "a break inside parens inside a block is nothing; outside them it ends the line" {
+            same(
+                LINED.shown(LINED.parsed("{ (a\nb)\nc }")),
+                "(program (stmt { (stmt ( a b )) \n (stmt c) }))",
+            )
+        }
+    }
+    given "the engines" {
+        then "the line law's language parses alike compiled, over every made and broken source" {
+            let sources = LINED.sources(200)
+            same(
+                "${sources.filter((s) -> !alike(parse_lined(s), LINED.parsed(s))).length} of ${sources.length} differ",
+                "0 of 800 differ",
+            )
+        }
+        then "and fuzzes clean" {
+            let found = LINED.fuzzed(200)
+            same(
+                "${found.failures.length} failed${found.failures.map(" | ${it.source}").join("")}",
+                "0 failed",
+            )
+        }
+    }
+}
+
+syntax Offside {
+    start: program
+    token space { pattern: run(" \t", " \t"), trivia: true }
+    token note { pattern: line("//"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { "if" word block ("else" block)? | expr } }
+    rule block { shape: shape { "{" stmt % newline? "}" } }
+    rule expr { shape: shape { atom ("." word)* } }
+    rule atom { shape: shape { word | "." word } }
+}
+
+const OFFSIDE: SyntaxParser = Offside.compiled()
+
+/// How many statements `source` holds at its top; -1 where it is broken.
+fn tops(source: string) -> int {
+    let t = OFFSIDE.parsed(source)
+    if t.broken() { return -1 }
+    t.children(t.root()).filter((c) -> t.kind(c) >= t.rules_from).length
+}
+
+spec "syntax — the offside rule, attacked" {
+    then "a comment line, and a blank line, inside a chain" {
+        same("${tops("a\n    // why\n    .b\n\n    .c")}", "1")
+    }
+    then "a deeper chain step inside a brace goes on with the brace's line" {
+        same(
+            OFFSIDE.shown(OFFSIDE.parsed("if a {\n    x\n        .y\n}")),
+            "(program (stmt if a (block { (stmt (expr (atom x) . y)) })))",
+        )
+    }
+    then "`else` with nothing before it is broken, and prints back" {
+        facts(
+            {
+                "broken": OFFSIDE.parsed("else {\n}").broken(),
+                "prints back": OFFSIDE.parsed("else {\n}").printed() == "else {\n}",
+            },
+        )
+    }
+    then "the offside language fuzzes clean and parses alike compiled" {
+        let found = OFFSIDE.fuzzed(300)
+        let sources = OFFSIDE.sources(150)
+        same(
+            "${found.failures.length} failed, ${sources.filter((s) -> !alike(parse_offside(s), OFFSIDE.parsed(s))).length} differ${found.failures.map(" | ${it.source}").join("")}",
+            "0 failed, 0 differ",
+        )
+    }
+}
+
+/// A parser over `Words`' tokens of the rules `names`, starting at the first, or what its making refused.
+fn manyof(names: List<string>, shapes: List<SyntaxShape>) -> string {
+    match parser_of(WORDS.lexicon, names, shapes, names[0]) {
+        .Ok(p) -> "conflicts: ${p.conflicts().map(it.said()).join(" / ")}",
+        .Err(e) -> "refused: ${e}",
+    }
+}

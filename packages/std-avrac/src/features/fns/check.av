@@ -1,0 +1,455 @@
+//! The fn feature's typing rules. The call: the target's signature
+//! is the law — arity exact, every argument matching its param; the
+//! declared return answers either way; Error arguments absorb. The
+//! declaration: the body types under its params AND its type
+//! parameters — checked ONCE, abstractly (a T can only move). A
+//! generic call INSTANTIATES: pins pre-fill, arguments unify, a
+//! fully-bound param falls back to the ordinary assignment law, and
+//! the representation laws re-judge every substituted slot.
+use core.{TypeId, TypeRef, spelled, Param, RtKind, Box, TypeRegistry, width_named}
+use features.{nothing}
+use diagnostics.{Voice, refusal}
+
+/// What crosses a host fn's seam: Avra's one integer, a float, text,
+/// octets or a raw pointer — each one register wide in both engines'
+/// own shape, which is what lets the body be called as it stands.
+fn host_handed(types: TypeRegistry, ty: TypeId) -> bool {
+    match types.shape_of(ty) {
+        .Int or .Float or .Str or .Bytes or .Ptr or .Error -> true,
+        rest -> false,
+    }
+}
+
+/// WHAT A PLAIN EXTERN SEAT MAY WEAR: a machine word, or ONE pointer
+/// C can read — text, octets, an opaque host pointer, or absence over
+/// those. Everything else that RIDES a pointer is a box in OUR
+/// layout, and its address means nothing on the far side.
+///
+/// SPELLED AS WHAT IS ALLOWED, and the catch-all is the honest
+/// direction rather than a hole: every type the language grows is
+/// REFUSED at this seat until someone decides it crosses, which is a
+/// loud answer a writer can act on. A forbidden list would have
+/// admitted each new type in silence, and C is on the other side of
+/// this door.
+///
+/// `void` IS NOT ONE, and it read as one until a program wrote it: a
+/// `void` seat reaches the evaluator's frame as `defect: a `void`
+/// seat reached the extern frame` — whose own comment claimed no
+/// declaration could write it — and LLVM refuses the module the
+/// backend emits for it. Two internal failures for one user mistake.
+fn crossable(types: TypeRegistry, ty: TypeId) -> bool {
+    let held = types.carried(ty) ?? ty
+    match types.shape_of(held) {
+        .Int or .Float or .Bool or .Str or .Bytes or .Ptr or .Error -> true,
+        rest -> false,
+    }
+}
+
+/// WHAT AN EXTERN'S ANSWER MAY WEAR, and it is NOT the seat's set:
+/// the two ends of a crossing carry different things, so the
+/// asymmetry is spelled rather than shared.
+///
+/// `void` is allowed here and refused at a seat — an extern that
+/// answers nothing is the ordinary shape. `Bytes` is allowed at a
+/// SEAT and refused here, and that is the whole difference: a seat
+/// hands C a box whose length the caller already knows, while an
+/// answer would have to INVENT one for a pointer the callee owns.
+/// The evaluator has no arm for it and the native binary reads
+/// foreign memory as ours.
+fn answerable(types: TypeRegistry, ty: TypeId) -> bool {
+    let held = types.carried(ty) ?? ty
+    match types.shape_of(held) {
+        .Int or .Float or .Bool or .Str or .Ptr or .Void or .Error -> true,
+        rest -> false,
+    }
+}
+
+/// The WIDTH a return annotation named, when it named one — a bare
+/// name carries no arguments and is the only shape a width word can
+/// wear, exactly as a seat's is.
+export fn written_ret(hret: TypeRef) -> TypeRef? {
+    if width_named(hret.name) == null { return null }
+    hret
+}
+
+/// Whether a written seat type is the box a row's pointer seat reads.
+/// TEXT AND OCTETS ARE ONE HEADERED BOX natively, read at the header's
+/// length either way, so a text row takes a `Bytes` (those bytes viewed
+/// as text) and an octet row takes a `string` — the engines agree on
+/// both, and the program tests beside `features/bytes` pin it.
+export fn fits_box(t: TypeRef?, b: Box) -> bool {
+    let written? = t else { return false }
+    if written.name == "ptr" { return true }
+    match b {
+        .Any -> true,
+        .Text or .Bytes -> headered_text(written.name),
+        .List -> written.name == "List",
+        .Map -> written.name == "Map",
+    }
+}
+
+/// The types a `mut` extern seat may wear, by the word the seat
+/// WROTE. A `ptr` cell is a `void**` to C and `ptr?` is its twin
+/// with absence; an INTEGER cell must name its WIDTH, and a bare
+/// `int` is refused there though it is fine everywhere else.
+///
+/// THE REASON A BARE `int` IS REFUSED, which is the whole of this
+/// law: an integer inout is correct for an `int64_t*` and SILENTLY
+/// WRONG for an `int*`, and nothing at the seat distinguishes them.
+/// Measured on one C body through both spellings — `int` answers
+/// 4294967295 where `i32` answers -1. A seat that is right for three
+/// prototypes and wrong for nineteen must make the author say which,
+/// and `i64` is how they say "the wide one" out loud.
+export fn inout_able(t: TypeRef?) -> bool {
+    let written? = t else { return false }
+    ["ptr", "i64", "i32", "u32"].contains(written.name)
+}
+
+/// A `..seat` of `fname` that stands before another seat, or beside a second one.
+export fn rest_not_last(seat: string, fname: string) -> Voice {
+    Voice {
+        message: "`..${seat}` takes the rest of `${fname}`'s arguments, so it is the one seat that stands last",
+        label: "this seat",
+        help: "move it to the end, and keep one",
+    }
+}
+
+/// A `..seat` of `fname` whose type is no list.
+export fn rest_unlisted(seat: string, fname: string) -> Voice {
+    Voice {
+        message: "`..${seat}` of `${fname}` collects its arguments into a list",
+        label: "this seat",
+        help: "declare it a list — `..${seat}: List<T>`",
+    }
+}
+
+// ── The voices ──
+
+/// The seat `seat` of `fname` carrying a default whose type names one of `fname`'s type parameters.
+export fn default_opened(seat: string, fname: string) -> Voice {
+    Voice {
+        message: "`${seat}` carries a default, and its type names a type parameter of `${fname}` — a default is one body, lowered once, and that type differs per call",
+        label: "defaulted here",
+        help: "drop the default, or give `${fname}` a plain twin that fills the seat",
+    }
+}
+
+/// The seat `seat` of `fname`, a `kind` seat, carrying a default.
+export fn default_marked(seat: string, kind: string, fname: string) -> Voice {
+    Voice {
+        message: "`${seat}` is a ${kind} seat of `${fname}`, and a default body is neither a place nor a settled value",
+        label: "defaulted here",
+        help: "drop the default — every call writes this seat",
+    }
+}
+
+/// A seat `unfilled` with no default written after `first`, the first seat with one.
+export fn default_before_plain(unfilled: string, first: string) -> Voice {
+    Voice {
+        message: "`${unfilled}` has no default and follows `${first}`, which has one — defaulted seats come last",
+        label: "the first default",
+        help: "move the defaulted seats last, or give `${unfilled}` a default too",
+    }
+}
+
+/// The word for a seat's contract, as the default law names it.
+fn seat_kind(p: Param) -> string {
+    if p.promises.mutable { "`mut`" } else { "`const`" }
+}
+
+/// A call pinning type arguments on `callee`, a fn value.
+export fn fn_value_pinned(callee: string) -> Voice {
+    Voice {
+        message: "`${callee}` is a fn VALUE — it takes no type arguments",
+        label: "pinned here",
+        help: "drop the `<…>` — a fn value is already pinned to one signature",
+    }
+}
+
+/// What a meta fn taking a declared fn by name says of a value that names none.
+const NAMES_NO_DECLARED_FN: string = "this names no declared fn"
+
+/// `marks` asked after what names no declared fn.
+export fn marked_unnamed() -> Voice {
+    Voice {
+        message: "`marks` asks after a declared fn, named where it is called",
+        label: NAMES_NO_DECLARED_FN,
+        help: "name the fn the annotation is — `marks(a, secret)` — never its name as text, a value or a call",
+    }
+}
+
+/// `code_hash` handed what names no declared fn.
+export fn hashed_unnamed() -> Voice {
+    Voice {
+        message: "`code_hash` hashes a declared fn, named where it is called",
+        label: NAMES_NO_DECLARED_FN,
+        help: "name the fn itself — `code_hash(answer)` — never a value or a call",
+    }
+}
+
+/// A call of the name `callee`, which holds a value of `held`, no fn.
+export fn name_uncallable(callee: string, held: string) -> Voice {
+    Voice {
+        message: "`${callee}` is not callable — it holds a `${held}`",
+        label: "called here",
+        help: "only fns and fn-typed values take arguments",
+    }
+}
+
+/// What the program wrote into an instance of the component `word`, of `found`, handed by the
+/// instance's expansion to a seat of `want` that it does not fill: said in the instance's words,
+/// since the program wrote the instance and never the call its expansion makes.
+export fn instance_seat_unfilled(word: string, want: string, found: string) -> Voice {
+    Voice {
+        message: if found == "void" {
+            "what `${word}` is written with does not fit the seat `${word}` hands it to, which takes `${want}`"
+        } else {
+            "what `${word}` is written with is `${found}`, and the seat `${word}` hands it to takes `${want}`"
+        },
+        label: "written here",
+        help: if want.starts_with("fn(") {
+            "write it over what that seat hands it — `{ q -> … }` takes it as `q`"
+        } else {
+            "write it as a `${want}`"
+        },
+    }
+}
+
+/// A call of `callee` that leaves its type parameter `tparam` filled by nothing.
+export fn param_unpinned(tparam: string, callee: string) -> Voice {
+    Voice {
+        message: "`${tparam}` is not pinned by the arguments",
+        label: "in this call",
+        help: "write the type explicitly — `${callee}<...>(...)`",
+    }
+}
+
+/// The seat `name` of a fn, written with no type.
+export fn param_typeless(name: string) -> Voice {
+    Voice {
+        message: "parameter `${name}` declares no type",
+        label: "declared here",
+        help: "write `${name}: <type>`",
+    }
+}
+
+/// A call of `callee`, which declares `want` type parameters, pinning `found` type arguments.
+export fn pins_refused(callee: string, want: int, found: int) -> Voice {
+    if want == 0 {
+        return Voice {
+            message: "`${callee}` takes no type arguments",
+            label: "pinned here",
+            help: "drop the `<…>` — this fn declares no type parameters",
+        }
+    }
+    Voice {
+        message: "`${callee}` takes ${want} type arguments, found ${found}",
+        label: "pinned here",
+        help: "write exactly ${want} type argument(s) — `${callee}<…>`",
+    }
+}
+
+/// A bare `null` handed argument `place` of `callee`, a seat of `want` naming a type parameter
+/// nothing fills.
+export fn null_unpinning(callee: string, place: int, want: string) -> Voice {
+    Voice {
+        message: "argument ${place} of `${callee}` wants `${want}`, found `null`",
+        label: "always absent",
+        help: "a bare `null` cannot pin `T` — write `${callee}<...>(...)`",
+    }
+}
+
+/// A `return` no fn encloses.
+export fn return_fnless() -> Voice {
+    Voice {
+        message: "a `return` answers a fn, and there is none enclosing",
+        label: "returned here",
+        help: "at the top level the last statement IS the answer",
+    }
+}
+
+/// A bare `return` in a fn that declares it answers `want`.
+export fn return_bare(want: string) -> Voice {
+    Voice {
+        message: "a bare `return` answers nothing, but this fn declares `${want}`",
+        label: "here",
+        help: "write `return <value>`, or declare no return",
+    }
+}
+
+/// A runtime kind as a reader meets it.
+export fn kind_word(k: RtKind) -> string {
+    match k {
+        .I64 -> "a word",
+        .Ptr -> "a pointer",
+        .Void -> "nothing",
+        .I32 -> "a 32-bit signed word",
+        .U32 -> "a 32-bit unsigned word",
+        .F64 -> "a double",
+    }
+}
+
+/// The two names a headered text or octet box wears at a seat.
+fn headered_text(name: string) -> bool {
+    name == "string" || name == "Bytes"
+}
+
+export fn box_word(b: Box) -> string {
+    match b {
+        .Any -> "any box",
+        .Text -> "a text box",
+        .Bytes -> "an octet box",
+        .List -> "a list box",
+        .Map -> "a map box",
+    }
+}
+
+export fn box_seat(b: Box) -> string {
+    match b {
+        .Any -> "ptr",
+        .Text -> "string",
+        .Bytes -> "Bytes",
+        .List -> "List<…>",
+        .Map -> "Map<string, …>",
+    }
+}
+
+/// A place handed the `mut` seat `j` of the extern `callee` that is no `mut` binding's own cell, which
+/// is what C writes through.
+export fn cellless_seat(callee: string, j: int) -> Voice {
+    Voice {
+        message: "seat ${j + 1} of `${callee}` is `mut`, and only a LOCAL binding has a cell to hand over",
+        label: "handed here",
+        help: "bind it in this body first — `mut x = …` — then hand `x`; a parameter, a capture and a pattern bind are values with no cell behind them",
+    }
+}
+
+/// The stand-in when a seat wrote no type at all — the declare pass
+/// already refused it; the voice must still name something.
+const void_written: TypeRef = TypeRef {
+    name: "void",
+    applied: [],
+    optional: false,
+    dynamic: false,
+    arrow: false,
+    span: null,
+}
+
+// ── The extern-declaration voices, one per refusal, shared by both paths ──
+
+/// A callback seat `seat` of `hname` whose answer rides a pointer the C would follow under a cancel.
+export fn callback_pointer_voice(hname: string, seat: string) -> Voice {
+    Voice {
+        message: "seat `${seat}` of `${hname}` is a callback under a cancel, and it answers a pointer the C would follow",
+        label: "declared here",
+        help: "a callback under a cancel answers zero — answer a word, or read nothing on the C side when it does",
+    }
+}
+
+/// The runtime row `row`, of `seats` seats, declared with `declared`.
+export fn row_arity_voice(row: string, seats: int, declared: int) -> Voice {
+    Voice {
+        message: "`${row}` is a runtime row of ${seats} seat(s), declared here with ${declared}",
+        label: "this extern",
+        help: "declare the row's seats, or name a fn the runtime does not carry",
+    }
+}
+
+/// The runtime row `row`, answering `box` (a box's words), declared to answer `written`.
+export fn answer_box_voice(row: string, box: string, written: string, seat: string) -> Voice {
+    Voice {
+        message: "`${row}` answers ${box}, this declares `${written}`",
+        label: "this extern",
+        help: "a runtime row answers the box its C body built — declare the answer `${seat}`, or `ptr` for the raw crossing",
+    }
+}
+
+/// The runtime row `row`, answering in `kind`, declared to answer `written`, which rides `got`.
+export fn answer_kind_voice(row: string, kind: string, written: string, got: string) -> Voice {
+    Voice {
+        message: "`${row}` answers ${kind}, this declares `${written}`, which rides ${got}",
+        label: "this extern",
+        help: "a runtime row answers what its C body answers — declare the answer the row names, or name a fn the runtime does not carry",
+    }
+}
+
+/// Seat `j` of the runtime row `row`, which reads `box`, declared `written`.
+export fn seat_box_voice(row: string, j: int, box: string, written: string, seat: string) -> Voice {
+    Voice {
+        message: "seat ${j + 1} of `${row}` reads ${box}, this is `${written}`",
+        label: "this extern",
+        help: "a runtime row reads the box its header names — declare the seat `${seat}`, or `ptr` for the raw crossing",
+    }
+}
+
+/// The `mut` seat `j` of `hname`, wearing `written`, which no cell C writes is.
+export fn inout_unable_voice(hname: string, j: int, written: string) -> Voice {
+    Voice {
+        message: "seat ${j + 1} of `${hname}` is `mut` and wears `${written}` — a `mut` host seat hands C the ADDRESS of the caller's cell",
+        label: "declared here",
+        help: "a cell C writes is `ptr`, `ptr?`, or an integer at its declared width — `i32` for `int*`, `u32` for `unsigned*`, `i64` for `int64_t*`; a bare `int` is refused here alone, as only the declaration knows its width, and a managed value cannot cross: C keeps no refcount for what it writes",
+    }
+}
+
+/// The host fn `hname`, named as the runtime's own symbol.
+export fn host_row_voice(hname: string) -> Voice {
+    Voice {
+        message: "`${hname}` is the runtime's own symbol — a host fn cannot define it again",
+        label: "defined here",
+        help: "name the host fn for what the host asks of this program",
+    }
+}
+
+/// The seat `seat` of the host fn `hname`, marked.
+export fn host_promise_voice(hname: string, seat: string) -> Voice {
+    Voice {
+        message: "seat `${seat}` of the host fn `${hname}` is marked — a host makes no promise about a seat",
+        label: "marked here",
+        help: "drop the mark: a host fn's seats are plain values",
+    }
+}
+
+/// The seat `seat` of the host fn `hname`, wearing `ty`, which no host hands over.
+export fn host_seat_voice(hname: string, seat: string, ty: string) -> Voice {
+    Voice {
+        message: "seat `${seat}` of the host fn `${hname}` wears `${ty}`, which no host can hand over",
+        label: "declared here",
+        help: "a host fn's seat is `int`, `float`, `string`, `Bytes` or `ptr`",
+    }
+}
+
+/// The host fn `hname`, answering `ty`, which no host takes.
+export fn host_answer_voice(hname: string, ty: string) -> Voice {
+    Voice {
+        message: "the host fn `${hname}` answers `${ty}`, which no host can take",
+        label: "declared here",
+        help: "a host fn answers `int`, `float`, `string`, `Bytes`, `ptr`, or nothing",
+    }
+}
+
+/// Seat `j` of `hname`, wearing `ty`, which cannot cross to C.
+export fn crossing_voice(hname: string, j: int, ty: string) -> Voice {
+    Voice {
+        message: "seat ${j + 1} of `${hname}` wears `${ty}`, which cannot cross to C",
+        label: "declared here",
+        help: "a host seat is a machine word or one pointer C reads — `int`, `float`, `bool`, a width word, `string`, `Bytes`, `ptr`, or a nullable over those; any other box has an address C cannot follow. Pass its parts one at a time, or make the callee a runtime row",
+    }
+}
+
+/// The answer of `hname`, wearing `ty`, which cannot cross back from C.
+export fn answer_crossing_voice(hname: string, ty: string) -> Voice {
+    Voice {
+        message: "the answer of `${hname}` wears `${ty}`, which cannot cross to C",
+        label: "declared here",
+        help: "an extern's answer is what ONE frame reads back out of a register: a machine word (`int`, `bool`, a width word), a `float`, a pointer (`ptr`, `ptr?`), text (`string`, `string?`), or nothing at all. Everything else is a box in Avra's layout and a foreign address is not one — the compiled program reads C memory as ours and the evaluator has no arm to make a box from an address. `Bytes` is refused HERE though a seat takes it: a seat hands C a box whose length the caller already knows, and an answer would have to invent one. Answer `ptr` and read the bytes yourself, or make the callee a runtime row, whose arm materialises the box on both sides.",
+    }
+}
+
+/// Seat `j` of the runtime row `hname`, wearing the nullable `ty`.
+export fn absence_voice(hname: string, j: int, ty: string) -> Voice {
+    Voice {
+        message: "seat ${j + 1} of `${hname}` wears `${ty}`, and a runtime row's seat takes no absence",
+        label: "declared here",
+        help: "a runtime row reads the pointer it is handed, so its seat takes no absence — spell it without the `?` (a package's own C may take a pointer-or-NULL)",
+    }
+}

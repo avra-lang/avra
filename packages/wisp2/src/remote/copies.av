@@ -1,0 +1,243 @@
+//! WHAT THIS TOOL BUILT AND KEEPS OF ITSELF: a folder a source digest under the machine's store, `wisp2-build/<digest>`, one
+//! for each `wisp2` and each tree's own `avra3`. Each source ever run from leaves one, so what nothing has used for a day is
+//! let go of, by this alone and in that folder alone. A copy is used when it is started or read, which writes its mark. A
+//! `wisp2` is as old as the newest touch of any file in it, its mark among them, since starting one touches it; reading an `avra3` or
+//! starting it touches nothing on a Mac, so one with no mark has no age: it is marked as it is first seen, and is a day old a day later.
+use @std.io.{is_dir, renamed, removed_tree, write_text}
+use @std.path.{joined_path}
+use @std.text.{ascii_lower, parse_int}
+use @std.time.{now_ns, wall_secs}
+use commands.steps.{printed, run_of}
+use runs.store.{machine_store_dir}
+
+/// The mark a copy wears of when it was last used.
+export const USED = "used"
+
+/// Where this machine's copies stand.
+export fn copies_root() -> string { joined_path(machine_store_dir(), "wisp2-build") }
+
+/// How long a copy nothing uses is kept, in seconds.
+export const KEPT_SECS = 86400
+
+/// How a folder taken out of the way to be removed is called, so no start finds it half there.
+const GOING = ".going-"
+
+/// One thing in the folder of copies: its path from there, whether it is a plain file, a directory or anything else, when it
+/// was last read, written and changed, and its octets.
+export type CopyEntry = {
+    path: string,
+    kind: CopyKind,
+    read_at: int,
+    wrote_at: int,
+    changed_at: int,
+    size: int,
+}
+
+export enum CopyKind {
+    File
+    Folder
+    Other
+}
+
+/// A copy that nothing uses: its digest, how many seconds ago it was last used, whether its mark says so, and its octets.
+export type StaleCopy = { digest: string, idle: int, marked: bool, size: int, what: string }
+
+/// Every digest-named folder of `entries`, and its files.
+type BuiltCopy = { digest: string, folder: CopyEntry, files: List<CopyEntry> }
+
+/// Whether `name` is a digest a copy is named by: git's of its sources, or a tree's own compiler's key.
+fn is_digest(name: string) -> bool {
+    [40, 16].contains(name.length) &&
+        (0..name.length).all((i) -> "0123456789abcdef".contains(name.substring(i, i + 1)))
+}
+
+/// Whether `name` is of a file this tool puts in a copy: one that holds anything else is not of its making.
+fn is_ours(name: string) -> bool {
+    ["wisp2", "avra3", "store.tgz", "store.format", ".save.lock", USED].contains(name) ||
+        name.starts_with("wisp2-") && (name.ends_with(".dylib") || name.ends_with(".so"))
+}
+
+/// The copies in `entries` that nothing has used for `KEPT_SECS` before `now`, the longest idle first. None is one that a
+/// process of `running`, the command lines of this machine, was started from, one that is being built, the newest of its
+/// kind, or one that holds anything but this tool's own plain files.
+export fn stale_copies(entries: List<CopyEntry>, running: string, now: int) -> List<StaleCopy> {
+    let named = entries.map(it.path)
+    let known = copies_in(entries)
+    let newest = ["wisp2", "avra3"]
+        .map(
+            (p) -> known
+                .filter((c) -> copy_program(c) == p)
+                .sorted_by_key((c) -> -last_used(c))
+                .first()?.digest,
+        )
+    known
+        .filter((c) -> is_unused(c, running, now))
+        .filter((c) -> !newest.contains(c.digest))
+        .filter((c) -> !named.contains("${c.digest}.lock"))
+        .map(
+            (c) -> StaleCopy {
+                digest: c.digest,
+                idle: now - last_used(c),
+                marked: marked_at(c) == last_used(c),
+                size: c.files.map(it.size).sum() ?? 0,
+                what: copy_program(c) ?? "",
+            },
+        )
+        .sorted_by_key((s) -> -s.idle)
+}
+
+/// The copies in `entries` that hold a program.
+fn copies_in(entries: List<CopyEntry>) -> List<BuiltCopy> {
+    let folders = entries.filter((e) -> e.kind is .Folder && is_digest(e.path))
+    let copies = [BuiltCopy {
+        digest: f.path,
+        folder: f,
+        files: entries.filter((e) -> e.path.starts_with("${f.path}/")),
+    } for f in folders]
+    copies.filter((c) -> copy_program(c) != null)
+}
+
+/// Whether `c` is this tool's own making and nothing has used it for `KEPT_SECS` before `now`, nor runs it now.
+fn is_unused(c: BuiltCopy, running: string, now: int) -> bool {
+    let program? = copy_program(c) else { return false }
+    c
+            .files
+            .all(
+                (f) -> f.kind is .File &&
+                    is_ours(f.path.substring(c.digest.length + 1, f.path.length)),
+            ) &&
+        (program == "wisp2" || marked_at(c) != null) &&
+        !running.contains("/${c.digest}/") &&
+        now - last_used(c) > KEPT_SECS
+}
+
+/// The program a copy is of; none where it holds neither.
+fn copy_program(c: BuiltCopy) -> string? { ["wisp2", "avra3"].find((p) -> c.files.any(it.path == "${c.digest}/${p}")) }
+
+/// When the copy's mark says it was used; none where it has no mark.
+fn marked_at(c: BuiltCopy) -> int? { c.files.find(it.path == "${c.digest}/${USED}")?.wrote_at }
+
+/// When a copy was last used. A `wisp2`: the later of its mark and the newest touch of its files, since a start by a tool
+/// that writes no mark touches them. An `avra3`: its mark, since its touches say nothing.
+fn last_used(c: BuiltCopy) -> int {
+    let touched = [t for f in c.files for t in [f.read_at, f.wrote_at, f.changed_at]].max() ?? 0
+    if copy_program(c) == "avra3" { marked_at(c) ?? touched } else { touched }
+}
+
+/// What lies in the folder `root` and one below, none of it followed where it is a link.
+export fn copy_entries(root: string) -> Result<List<CopyEntry>, string> {
+    if !is_dir(root) { return .Ok([]) }
+    let line = "cd \"\$1\" && if stat -c %n . >/dev/null 2>&1; then find . -mindepth 1 -maxdepth 2 -exec stat -c '%F|%X|%Y|%Z|%s|%n' {} +; else find . -mindepth 1 -maxdepth 2 -exec stat -f '%HT|%a|%m|%c|%z|%N' {} +; fi"
+    let said = printed(run_of("sh", ["-c", line, "copies", root])?)?
+    .Ok([e! for e in said.split("\n").map(entry_of) if e != null])
+}
+
+/// The entry a line of `copy_entries` tells; none where it is no such line.
+export fn entry_of(line: string) -> CopyEntry? {
+    let w = line.split("|")
+    if w.length != 6 { return null }
+    let numbers = [n! for n in w.drop(1).take(4).map(parse_int) if n != null]
+    if numbers.length != 4 { return null }
+    let kind = ascii_lower(w[0])
+    CopyEntry {
+        path: w[5].strip_prefix("./") ?? w[5],
+        kind: if kind.starts_with("regular") { CopyKind.File } else if kind == "directory" { CopyKind.Folder } else { CopyKind.Other },
+        read_at: numbers[0],
+        wrote_at: numbers[1],
+        changed_at: numbers[2],
+        size: numbers[3],
+    }
+}
+
+/// The command lines of what this machine runs now.
+fn running_now() -> Result<string, string> { printed(run_of("ps", ["-axww", "-o", "command="])?) }
+
+/// The copies under `root` that nothing uses now.
+export fn stale_now(root: string) -> Result<List<StaleCopy>, string> {
+    .Ok(stale_copies(copy_entries(root)?, running_now()?, wall_secs()))
+}
+
+/// The digests of the avra3s among `entries` that wear no mark, so nothing says when one was used.
+export fn unmarked_copies(entries: List<CopyEntry>) -> List<string> {
+    copies_in(entries)
+        .filter((c) -> copy_program(c) == "avra3" && marked_at(c) == null)
+        .map(it.digest)
+}
+
+/// The copy `digest` of `root` used now, where it stands.
+export fn copy_used(root: string, digest: string) {
+    let at = joined_path(root, digest)
+    if is_dir(at) { let _ = write_text(joined_path(at, USED), "used\n") }
+}
+
+/// Whether the copy `digest`, standing at `at` out of every start's way, is still one nothing uses: asked of its files and
+/// of what runs as they are now. What cannot be asked is an error, and never a yes.
+fn still_unused(at: string, digest: string) -> Result<bool, string> {
+    let files = [e with { path: "${digest}/${e.path}" } for e in copy_entries(at)?]
+    let folder = CopyEntry {
+        path: digest,
+        kind: CopyKind.Folder,
+        read_at: 0,
+        wrote_at: 0,
+        changed_at: 0,
+        size: 0,
+    }
+    .Ok(
+        is_unused(
+            BuiltCopy { digest: digest, folder: folder, files: files },
+            running_now()?,
+            wall_secs(),
+        ),
+    )
+}
+
+/// `stale` gone from `root`, each first taken out of the way and then judged whole once more, so one that was used since the
+/// list was made, by whatever version of this tool, is put back; how many went and their octets.
+export fn copies_removed(root: string, stale: List<StaleCopy>) -> CopiesGone {
+    mut gone = CopiesGone { count: 0, size: 0 }
+    for s in stale {
+        let at = joined_path(root, s.digest)
+        let going = joined_path(root, "${GOING}${s.digest}-${now_ns()}")
+        if renamed(at, going) is .Err(_) { continue }
+        let unused = still_unused(going, s.digest) catch _ -> false
+        if !unused {
+            let _ = renamed(going, at)
+            continue
+        }
+        if removed_tree(going) is .Err(_) { continue }
+        gone = CopiesGone { count: gone.count + 1, size: gone.size + s.size }
+    }
+    gone
+}
+
+/// How many copies went, and their octets.
+export type CopiesGone = { count: int, size: int }
+
+/// `stale` as a person reads it: a line a copy, and the whole last.
+export fn copies_told(stale: List<StaleCopy>) -> string {
+    let lines = stale
+        .map(
+            (s) -> "${s.digest}  ${s.what}  ${s.idle / 86400} d ${s.idle % 86400 / 3600} h  ${if s.marked { "by its mark" } else { "by its files" }}  ${s.size / 1048576} MB",
+        )
+    lines
+        .concat(
+            [
+                "${stale.length} copies, ${(stale.map(it.size).sum() ?? 0) / 1048576} MB, unused for over a day",
+            ],
+        )
+        .join("\n")
+}
+
+/// The copies under `root` that nothing uses let go of, those with no mark given one, and what is said of the first: how many and how much, or why none was
+/// looked for; nothing where there is none.
+export fn copies_cleared(root: string) -> string? {
+    for digest in unmarked_copies(copy_entries(root) catch []) { copy_used(root, digest) }
+    match stale_now(root) {
+        .Err(why) -> "this tool's own unused copies were not looked for: ${why.trim().split("\n")[0]}",
+        .Ok(stale) -> {
+            if stale.is_empty() { return null }
+            let gone = copies_removed(root, stale)
+            "${gone.count} of this tool's own built copies, unused for over a day, removed from ${root}: ${gone.size / 1048576} MB"
+        },
+    }
+}

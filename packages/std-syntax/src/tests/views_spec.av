@@ -1,0 +1,110 @@
+// A language's tree reads by its rules' own names: a view type per rule, an accessor per name its shape reads.
+use @std.test.{same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{quoted, run, whitespace}
+use shape.{SyntaxShape, shape}
+use syntax.{rule, syntax, token}
+use views.{slots_of, views_refused}
+
+syntax Doc {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token text { pattern: quoted("\"") }
+    token number { pattern: run("-0123456789", "0123456789.eE+-") }
+    rule value { shape: shape { object | array | text | number | "true" | "false" | "null" } }
+    rule object { shape: shape { "{" fields:field % "," "}" } }
+    rule field { shape: shape { key:text ":" value } }
+    rule array { shape: shape { "[" items:value % "," "]" } }
+}
+
+/// The document language's parser, made at compile time.
+const DOC: SyntaxParser = Doc.compiled()
+
+/// `source` parsed, read from its root.
+fn doc(source: string) -> DocValue {
+    let t = DOC.parsed(source)
+    DocValue { tree: t, at: t.root() }
+}
+
+spec "syntax — a tree read by its rules' names" {
+    then "a field reads its key and its value" {
+        let fields = doc("{\"a\": 1, \"b\": [true, 2]}").object()!.fields()
+        same(fields.map(it.key() ?? "?").join(" "), "\"a\" \"b\"")
+    }
+    then "a value reads the one thing it is" {
+        let first = doc("{\"a\": 1}").object()!.fields()[0].value()!
+        same(first.number() ?? "?", "1")
+    }
+    then "a repeat reads every one, in order" {
+        same(doc("[1, 2, 3]").array()!.items().map(it.number() ?? "?").join(","), "1,2,3")
+    }
+    then "what a parse lacks reads as absent" {
+        doc("[1, 2]").object() == null
+    }
+}
+
+spec "syntax — every view says the source it was written as" {
+    then "a node's source, trivia between its tokens kept" {
+        same(doc("[1,  2]").array()!.written(), "[1,  2]")
+    }
+    then "but not the trivia before it, nor after: a node starts and ends at its own tokens" {
+        same(doc("[1,   2  ]").array()!.items().map("<${it.written()}>").join(""), "<1><2>")
+    }
+    then "a part named `written` is refused: every view answers that name with its own source" {
+        same(
+            views_refused(["item"], [SyntaxShape.Label("written", SyntaxShape.Ref("text"))])
+                .join(" / "),
+            "in `item`, a part is named `written`, which every view answers with its own source — name it otherwise",
+        )
+    }
+    then "a label on a choice is one slot reading every branch" {
+        let slots = slots_of(
+            SyntaxShape
+                .Label("v", SyntaxShape.Choice([SyntaxShape.Lit("a"), SyntaxShape.Lit("b")], true)),
+        )
+        same(
+            "${slots.map(it.name).join(",")} ${slots[0].targets.length} ${slots[0].many}",
+            "v 2 false",
+        )
+    }
+    then "a label on a sequence reads every part it names as many" {
+        let slots = slots_of(
+            SyntaxShape.Label("xs", SyntaxShape.Seq([SyntaxShape.Lit("a"), SyntaxShape.Lit("b")])),
+        )
+        same(
+            "${slots.map(it.name).join(",")} ${slots[0].targets.length} ${slots[0].many}",
+            "xs 2 true",
+        )
+    }
+    then "a label no view reads is refused, never dropped" {
+        same(
+            views_refused(
+                ["item"],
+                [SyntaxShape.Label("v", SyntaxShape.Label("inner", SyntaxShape.Ref("text")))],
+            )
+                .join(" / "),
+            "in `item`, `v` labels no part a view reads — a label names one part a view reads",
+        )
+    }
+    then "a name reading a rule and a token is refused: no one type answers it" {
+        same(
+            views_refused(
+                ["item", "inner"],
+                [
+                    SyntaxShape
+                        .Choice(
+                            [
+                                SyntaxShape.Label("v", SyntaxShape.Ref("inner")),
+                                SyntaxShape.Label("v", SyntaxShape.Ref("text")),
+                            ],
+                            false,
+                        ),
+                    SyntaxShape.Ref("text"),
+                ],
+            )
+                .join(" / "),
+            "`item` reads `v` as `inner` and `text`, and one name reads one rule — label each its own",
+        )
+    }
+}

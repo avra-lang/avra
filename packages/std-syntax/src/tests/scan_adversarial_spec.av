@@ -1,0 +1,46 @@
+// The scan kernel, attacked: it and the walk it stands in for must answer the same scan from every place and every
+// start, over bytes chosen to break a table walk — NUL, 0xFF, multi-byte text, an unterminated text, a hole never
+// closed, a run longer than any buffer, nothing at all.
+use @std.test.{same}
+use @std.text.{from_codepoint}
+use parser.{SyntaxParser}
+
+extern fn avra_syntax_scan(text: Bytes, at: int, state: int, dfa: Bytes, states: int, width: int) -> int
+
+/// The hostile sources.
+fn hostile() -> List<string> {
+    [
+        "",
+        "\"",
+        "\"abc",
+        "\"a \${ b",
+        "\"\${\"\${",
+        "\"a\" \"b \${ \"c\" } d\"",
+        "ab" + from_codepoint(0) + "cd \"" + from_codepoint(0) + "\"",
+        "é \"é\" ü" + from_codepoint(65533),
+        [255, 34, 254, 0, 97].bytes()!.text_lossy(),
+        ["a" for _i in 0..5000].join(""),
+        "\"" + ["x" for _i in 0..5000].join(""),
+        "{ \"\${ { } }\" }",
+    ]
+}
+
+/// Each place and start where the kernel and the walk answer differently, as `start@place`.
+fn disagreements(p: SyntaxParser, text: string) -> List<string> {
+    let b = text.bytes()
+    let dfa = p.lexicon.dfa
+    ["${start}@${at}" for at in 0..b.length for start in [1, 2] if start < dfa.kinds.length &&
+        avra_syntax_scan(b, at, start, dfa.packed, dfa.kinds.length, dfa.width) != p.lexicon.remembered(b, at, start, {})]
+}
+
+spec "scan kernel — the same answer as the walk, everywhere" {
+    then "a modal language (texts with holes): every place, every start" {
+        same(hostile().flat_map((t) -> disagreements(SPLICED, t)).join(" "), "")
+    }
+    then "JSON's lexicon" {
+        same(hostile().flat_map((t) -> disagreements(JSON, t)).join(" "), "")
+    }
+    then "every hostile source still prints back" {
+        same(hostile().filter((t) -> SPLICED.parsed(t).printed() != t).join(" | "), "")
+    }
+}

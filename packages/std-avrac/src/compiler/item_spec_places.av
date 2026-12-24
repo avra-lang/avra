@@ -1,0 +1,71 @@
+//! WHERE EACH CASE OF A FILE OF SPECS IS WRITTEN: what a run says of one, and what names one by its line. Read off
+//! the file as it stands and held in nothing a case comes to, so text that moves runs nothing again.
+use core.{ExprId, SyntaxArena, flatten}
+use @std.program.address.{SourceFileAddress}
+use @std.program.query_engine.{QueryEngine}
+use @std.program.source_facts.{source_text}
+use @std.text.{LineStarts, line_starts}
+
+/// A name a case or a group is written with: its text, or, where what makes it stands in it, none of its own.
+export type SpecName = { text: string, made: bool }
+
+/// A case or a group: the names that lead to it, its own last, the lines it is written on, and the first of them.
+export type SpecPlace = { names: List<SpecName>, line: int, last: int, source: string }
+
+/// Every case and group of the file of specs `file`, in the order written, each after what holds it.
+export fn spec_places(engine: QueryEngine, file: SourceFileAddress) -> List<SpecPlace> {
+    let text? = source_text(engine, file) else { return [] }
+    let lines = text.split("\n")
+    let starts = line_starts(text)
+    let parts = flatten([parts_written(engine, file, at) for at in item_ids(engine, file)])
+        .sorted_by((a, b) -> a.lo < b.lo)
+    [placed(p, parts, lines, starts) for p in parts]
+}
+
+/// A case or a group as it is written: its name, and where it stands in its file.
+type PartWritten = { name: SpecName, lo: int, hi: int }
+
+impl PartWritten {
+    fn holds(other: PartWritten) -> bool { self.lo <= other.lo && other.hi <= self.hi && self.hi - self.lo > other.hi - other.lo }
+}
+
+/// The cases and groups the item `at` writes.
+fn parts_written(engine: QueryEngine, file: SourceFileAddress, at: ItemId) -> List<PartWritten> {
+    let item = read_item(engine, file, at)
+    let store = item.store
+    let start = item_start(engine, file, at)
+    [PartWritten { name: named!, lo: span!.lo + start, hi: span!.hi + start } for e in 0..item.written for id in [ExprId { index: e }] for named in [part_name(store, id)] if named != null for span in [store.expr_span(id)] if span != null]
+}
+
+/// The name the case or group at `e` is written with; absent for any other node, and for one a template wrote.
+fn part_name(store: SyntaxArena, e: ExprId) -> SpecName? {
+    if store.spanned_elsewhere(e) { return null }
+    let word? = store.instance_word(e) else { return null }
+    if !SPEC_WORDS.contains(word) { return null }
+    let parts? = store.instance_parts(e) else { return null }
+    let head? = parts.heads.first() else { return null }
+    let text = store.expr(head).text_of()
+    SpecName { text: text ?? "", made: text == null }
+}
+
+/// `p` with the names of every one of `parts` that holds it, the outermost first.
+fn placed(p: PartWritten, parts: List<PartWritten>, lines: List<string>, starts: LineStarts) -> SpecPlace {
+    let line = starts.line_of(p.lo) + 1
+    SpecPlace {
+        names: [o.name for o in parts if o.holds(p)].concat([p.name]),
+        line: line,
+        last: starts.line_of(p.hi - 1) + 1,
+        source: lines[line - 1],
+    }
+}
+
+impl SpecPlace {
+    /// Whether this is where the case or group at `path` is written: each name it wears, or one made as it runs.
+    fn is_at(path: List<string>) -> bool {
+        path.length == self.names.length &&
+            [n.made || n.text == path[k] for k, n in self.names].all(it)
+    }
+
+    /// The names that lead to it, as far as they are written out.
+    fn path() -> List<string> { [n.text for n in self.names.take_while(!it.made)] }
+}

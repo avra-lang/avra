@@ -1,0 +1,96 @@
+// A format: a `grammar` over a text with holes declares the record of its holes, read and printed by one scan; a
+// template's `Format` head written as a text mints one beside the instance's file.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.formats.companion.{FORMATS_HOME}
+use items.{AvraSourceFile}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{prelude_built, real_prelude_listed}
+
+/// `@std/meta` as a template reads it: the type a quote is, and the one a pattern head is.
+const META: string = "export type Code = { n: int }\n\nexport type Format = { n: int }\n"
+
+/// A package declaring `route`, a template whose head is a pattern: the record it mints is read in its place.
+const ROUTE: string = "use @std.meta.{Code, Format}\n\nexport fn served<R>(pattern: string, read: fn(Bytes) -> R?, serve: fn(R) -> int) -> int {\n    let got? = read(pattern.bytes()) else { return 0 }\n    serve(got)\n}\n\nexport component route(path: Format) {\n    body: Code\n    fn expand() -> Code { quote { served(\${self.path}.pattern(), (t: Bytes) -> \${self.path}.parse_octets(t), \${self.body}) } }\n}\n"
+
+/// What the program `main` refuses, beside `@std/meta` and `ROUTE` as `@std/r`.
+fn refused_in(main: string) -> string { prelude_built(main, {"@std.meta": META, "@std.r": ROUTE}).refused.map(it.voice.said).join(" / ") }
+
+spec "formats — a `grammar` over a text declares the record of its holes" {
+    then "parsed, a text answers the record, a hole read as the type it names" {
+        same(refused_in("grammar Path = \"/ideas/{id: int}/{rest...}\"\n\nfn f() -> int { (Path.parse(\"/ideas/7/a/b\")!).id }\n\nlet n = f()\n"), "")
+    }
+    then "printed, the record reads back as its text, or none where a value would move a split" {
+        same(refused_in("grammar Path = \"/ideas/{id: int}\"\n\nfn f() -> string { (Path.print(Path { id: 3 }) ?? \"\") + Path.pattern() }\n\nlet n = f()\n"), "")
+    }
+    then "a text that is no format is refused at its `grammar`" {
+        same(refused_in("grammar Path = \"/a/{id\"\n\nlet n = 1\n"), "`/a/{id` opens a hole that is never closed — a hole is `{name}`, a literal brace `{{`")
+    }
+}
+
+spec "formats — a `Format` head mints its record" {
+    then "the instance reads the record its text mints, its holes the block's seat's fields" {
+        same(refused_in("use @std.r.{route}\n\nlet n = route \"/ideas/{id: int}\" { r -> r.id }\n"), "")
+    }
+}
+
+/// How many questions of the query `query` this engine has worked out.
+fn worked(query: string) -> int { ctx.engine.worked().filter(it.ends_with(query)).length }
+
+spec "formats — a file's formats are spelled once a revision" {
+    then "its companion's text and the records its heads mint are each asked once, however often they are read" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        for name, text in {"@std.meta": META, "@std.r": ROUTE} {
+            ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
+            AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        }
+        ctx.engine.buffered(
+            EnginePlace.Package("p").at("src/main.av"),
+            "use @std.r.{route}\n\ngrammar Path = \"/a/{id: int}\"\n\nlet n = route \"/ideas/{id: int}\" { r -> r.id }\n",
+        )
+        let p = AvraPackage { name: "p" }
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/other.av"), "fn h() -> int { 2 }\n")
+        p.list(AvraSources { root: "src", paths: ["src/main.av", "src/other.av"] })
+        let _ = p.program("src/main.av")
+        let text = worked(".formats_text")
+        let minted = worked(".formats_minted")
+        let companion = AvraSourceFile.Made("src/main.av", FORMATS_HOME)
+        let read = [p.text(companion), p.text(companion)].all(it.contains("grammar Format"))
+        let _ = p.placed(AvraSourceFile.Written("src/main.av"))
+        let again = [worked(".formats_text") - text, worked(".formats_minted") - minted]
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/other.av"), "fn h() -> int { 3 }\n")
+        let _ = p.program("src/main.av")
+        let beside = [worked(".formats_text") - text, worked(".formats_minted") - minted]
+        ctx.engine.buffered(
+            EnginePlace.Package("p").at("src/main.av"),
+            "use @std.r.{route}\n\ngrammar Path = \"/b/{id: int}\"\n\nlet n = route \"/ideas/{id: int}/x\" { r -> r.id }\n",
+        )
+        let _ = p.program("src/main.av")
+        same(
+            "${text > 0} ${minted > 0} ${read} / ${again[0]} ${again[1]} / ${beside[0]} ${beside[1]} / ${worked(".formats_text") - text} ${worked(".formats_minted") - minted}",
+            "true true true / 0 0 / 0 0 / 1 1",
+        )
+    }
+}
+
+spec "formats — a text with holes as a pattern takes its subject apart" {
+    then "each hole binds the field the text's record reads it as" {
+        same(refused_in("fn seen(line: string) -> string { match line { \"{method} {path}\" -> method + path, _ -> \"\" } }\n\nlet x = seen(\"a b\")\n"), "")
+    }
+    then "a subject of octets is read as text is" {
+        same(refused_in("fn port(b: Bytes) -> int { match b { \"{host}:{p: int}\" -> p + host.length, _ -> 0 } }\n\nlet x = port(\"a:1\".bytes())\n"), "")
+    }
+    then "over octets a text hole binds octets, over a text a text" {
+        same(refused_in("fn mid(b: Bytes) -> int { match b { \"{_}|{y}|{_}\" -> y.at(0), _ -> 0 } }\n\nfn word(s: string) -> string { match s { \"{_}|{y}|{_}\" -> y + \"!\", _ -> \"\" } }\n\nlet x = mid(\"a|b|c\".bytes())\nlet w = word(\"a|b|c\")\n"), "")
+    }
+    then "a subject that is no text is refused" {
+        same(refused_in("fn f(n: int) -> int { match n { \"{a}\" -> 1, _ -> 0 } }\n\nlet x = f(1)\n"), "a text with holes matches a `string` or `Bytes`, and this is `int`")
+    }
+    then "a text that is no format says why" {
+        same(refused_in("fn f(s: string) -> int { match s { \"a{b\" -> 1, _ -> 0 } }\n\nlet x = f(\"\")\n"), "`a{b` opens a hole that is never closed — a hole is `{name}`, a literal brace `{{`")
+    }
+}

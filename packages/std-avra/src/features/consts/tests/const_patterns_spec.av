@@ -1,0 +1,138 @@
+// A const's bare name in a pattern reads the const, wherever a pattern stands; any other bare name binds.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use avra.{meant_of, parse_avra_rule_id_const_read, parsed}
+use features.consts.const_patterns.{const_patterns}
+use tests.package_support.{P, listed_from, source_at}
+use types.{mistyped_in}
+
+/// Each pattern of `text` that reads a const, in the order they stand, `far` a const no line of it declares.
+fn consts_read(text: string) -> string {
+    let t = const_patterns(meant_of(parsed(text)), (n) -> n == "far").tree
+    let reads = parse_avra_rule_id_const_read
+    [t.text_of(e) for e in 0..t.count() if t.rule_of(e) == reads].join(" ")
+}
+
+/// `pattern` as the first arm of a match in a fn beside `const seven = 7`.
+fn armed(pattern: string) -> string { "const seven = 7\nfn f(n: T) -> int { match n { ${pattern} -> 1, _ -> 0 } }" }
+
+/// `body` as the body of a fn of `n` beside `const seven = 7`.
+fn bodied(body: string) -> string { "const seven = 7\nfn f(n: int) -> int { ${body} }" }
+
+/// Each of `names` the file `src/main.av` of a package of the files `pairs` writes reads as a const.
+fn seen(pairs: List<string>, names: List<string>) -> string {
+    let _ = listed_from(pairs)
+    names.filter((n) -> P.const_named(source_at("src/main.av"), n)).join(" ")
+}
+
+spec "a const's bare name in a pattern — each place a pattern stands" {
+    then "an arm's" { same(consts_read(armed("seven")), "seven") }
+    then "each of an `or`'s" { same(consts_read(armed("seven or far")), "seven far") }
+    then "a payload's" { same(consts_read(armed(".A(seven, b)")), "seven") }
+    then "an `or`'s in a payload" { same(consts_read(armed(".A(seven or far)")), "seven far") }
+    then "a list's element's" { same(consts_read(armed("[seven, ..rest]")), "seven") }
+    then "an `is`'s" { same(consts_read(bodied("if n is seven { 1 } else { 0 }")), "seven") }
+    then "one under a guard" { same(consts_read(armed("seven if true")), "seven") }
+    then "one a body declares" {
+        same(
+            consts_read(
+                "fn f(n: int) -> int {\n    const bell = 3\n    match n { bell -> 1, _ -> 0 }\n}",
+            ),
+            "bell",
+        )
+    }
+    then "one declared below" {
+        same(
+            consts_read("fn f(n: int) -> int { match n { low -> 1, _ -> 0 } }\nconst low = 1"),
+            "low",
+        )
+    }
+}
+
+spec "a bare name that binds" {
+    then "a name of no const" { same(consts_read(armed("eight")), "") }
+    then "one ending in `?`" { same(consts_read(armed("seven?")), "") }
+    then "a const's a parameter hides" {
+        same(
+            consts_read(
+                "const seven = 7\nfn f(seven: int, n: int) -> int { match n { seven -> 1 } }",
+            ),
+            "",
+        )
+    }
+    then "a const's a `let` hides" { same(consts_read(bodied("let seven = 2\nmatch n { seven -> 1 }")), "") }
+    then "a const's a lambda's seat hides" { same(consts_read(bodied("[n].map((seven) -> match n { seven -> 1 })[0]")), "") }
+    then "a const's an arm's `seven?` hides" { same(consts_read(bodied("match o { seven? -> match n { seven -> 1 }, _ -> 0 }")), "") }
+    then "a template's" { same(consts_read(bodied("quote { match n { seven -> 1 } }")), "") }
+}
+
+spec "a const in a pattern — its types and its arms" {
+    then "a const of another type is refused" {
+        let refused = mistyped_in(
+            "const word = \"a\"\nfn f(n: int) -> int { match n { word -> 1, _ -> 0 } }",
+        )
+        same("${refused.length}", "1")
+    }
+    then "a const alone takes not every value" {
+        same(
+            mistyped_in("const seven = 7\nfn f(n: int) -> int { match n { seven -> 1 } }")
+                .map(it.voice.said)
+                .join(" / "),
+            "`match` misses `_`",
+        )
+    }
+    then "a const of an enum's variant takes not that variant for coverage" {
+        same(
+            mistyped_in(
+                "enum E {\n    A\n    B\n}\nconst home: E = E.A\nfn f(e: E) -> int { match e { home -> 1, .B -> 2 } }",
+            )
+                .map(it.voice.said)
+                .join(" / "),
+            "`match` misses `.A`",
+        )
+    }
+    then "an arm after a name that binds is refused, the name said" {
+        same(
+            mistyped_in("fn f(n: int) -> int { match n { gone -> 1, 2 -> 0 } }")
+                .map(it.voice.said)
+                .join(" / "),
+            "this arm is never reached — `gone` above binds, and takes every value",
+        )
+    }
+    then "an arm after a guarded name is reached" {
+        let reached = mistyped_in("fn f(n: int) -> int { match n { big if big > 9 -> 1, _ -> 0 } }")
+        same("${reached.length}", "0")
+    }
+    then "a const written twice is never reached the second time" {
+        same(
+            mistyped_in(
+                "const seven = 7\nfn f(n: int) -> int { match n { seven -> 1, seven -> 2, _ -> 0 } }",
+            )
+                .map(it.voice.said)
+                .join(" / "),
+            "this arm is never reached",
+        )
+    }
+}
+
+spec "which names a file reads as consts" {
+    then "its own, its imports' by the names it takes them by, and its module's exported" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            seen(
+                [
+                    "src/far/far.av",
+                    "export const eight = 8\nconst mine = 1\nexport fn f() -> int { mine }\n",
+                    "src/beside.av",
+                    "export const shared = 5\nconst hidden = 6\nexport fn g() -> int { hidden }\n",
+                    "src/main.av",
+                    "use far.{eight as huit}\nconst seven = 7\nfn h() -> int { huit }\nfn g(x: int) -> string { match x { shared -> \"yes\", _ -> \"no\" } }\n",
+                ],
+                ["seven", "huit", "eight", "mine", "shared", "hidden", "h"],
+            ),
+            "seven huit shared",
+        )
+    }
+}

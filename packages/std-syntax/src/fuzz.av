@@ -1,0 +1,278 @@
+//! A GRAMMAR TESTS ITSELF: sources made from the rules — a seeded walk, depth-bounded by each rule's smallest
+//! derivation — and each made again with one token dropped or doubled. Every source must print back from its tree, and
+//! every made one must parse whole: a grammar's author gets this suite from the declaration alone.
+use green.{SyntaxTree}
+use lexicon.{SyntaxTokenId}
+use parser.{SyntaxParser}
+use pattern.{SyntaxPattern}
+use set.{SyntaxSet}
+use predict.{branch_settled, learned_for}
+use steps.{SyntaxStep}
+
+/// What fuzzing found: how many sources were tried, and each one that failed, with how.
+export type SyntaxFuzzed = { tried: int, failures: List<SyntaxFuzzFailure> }
+
+/// A source that failed: it did not print back, or it was made from the rules and did not parse whole.
+export type SyntaxFuzzFailure = { source: string, printed_back: bool, parsed_whole: bool }
+
+impl SyntaxParser {
+    /// `n` sources made from the rules from `seed`, each with its broken twins, held to the round trip — a made one held
+    /// to parse whole too.
+    fn fuzzed(n: int, seed: int = 1) -> SyntaxFuzzed {
+        mut failures: List<SyntaxFuzzFailure> = []
+        for i, source in self.sources(n, seed).enumerate() { self.held(source, i % 4 == 0, failures) }
+        SyntaxFuzzed { tried: n * 4, failures: failures }
+    }
+
+    /// `n` sources made from the rules from `seed`, each followed by its three broken twins.
+    fn sources(n: int, seed: int = 1) -> List<string> {
+        mut walk = SyntaxWalk {
+            parser: self,
+            sizes: self.smallest(),
+            state: seed,
+            texts: [],
+            kinds: [],
+        }
+        mut made: List<string> = []
+        for _i in 0..n {
+            let source = walk.made()
+            made.push(source)
+            made.extend(walk.broken(source))
+        }
+        made
+    }
+
+    /// Notes in `failures` where `source` fails the round trip, or — `whole` — fails to parse whole.
+    fn held(source: string, whole: bool, mut failures: List<SyntaxFuzzFailure>) {
+        let tree = self.parsed(source)
+        let back = tree.printed() == source
+        let clean = !whole || !tree.broken()
+        if !back || !clean {
+            failures
+                .push(SyntaxFuzzFailure { source: source, printed_back: back, parsed_whole: clean })
+        }
+    }
+
+    /// The fewest tokens each rule can be made of, read to a fixed point.
+    fn smallest() -> List<int> {
+        mut sizes = [FAR for _r in self.rules]
+        while true {
+            let next = self.rules.map((r) -> smallest_of(r, sizes))
+            if next == sizes { return sizes }
+            sizes = next
+        }
+        sizes
+    }
+}
+
+/// Beyond any real source's size: a rule not yet known to end.
+const FAR: int = 1000000
+
+/// The fewest tokens `step` can be made of, each rule's fewest read from `sizes`.
+fn smallest_of(step: SyntaxStep, sizes: List<int>) -> int {
+    match step {
+        .Token(_id) -> 1,
+        .Rule(id, _call) -> sizes[id],
+        .Seq(items, _follows) -> items.fold(0, (total, s) -> capped(total + smallest_of(s, sizes))),
+        .Choice(branches, _firsts, _empty, _ordered, _decision) -> branches.fold(FAR, (least, s) -> min(least, smallest_of(s, sizes))),
+        .Many(_item, _first) or .Maybe(_item, _first) -> 0,
+        .Sep(_item, _first, _anchor, _ended) -> 0,
+        .Fold(operand, _rule, _tiers, _right, _joins) -> smallest_of(operand, sizes),
+        .Label(_id, item) -> smallest_of(item, sizes),
+    }
+}
+
+fn capped(n: int) -> int { min(n, FAR) }
+
+fn min(a: int, b: int) -> int { if a < b { a } else { b } }
+
+/// A walk making sources: its seeded state, and the tokens made so far, by text and by kind.
+type SyntaxWalk = { parser: SyntaxParser, sizes: List<int>, state: int, texts: List<string>, kinds: List<SyntaxTokenId> }
+
+impl SyntaxWalk {
+    /// A source made from the start rule, its tokens apart by the first trivia the language has — none after a break, so
+    /// every line starts where the first did and no indentation reads as a line going on.
+    mut fn made() -> string {
+        self.texts = []
+        self.kinds = []
+        let start = self.parser.rules[self.parser.start]
+        self.walk(start, 0)
+        let apart = self.apart()
+        let breaks = self.parser.lexicon.breaks
+        [if i > 0 && !breaks[self.kinds[i - 1]] { apart } else { "" } + self.texts[i] for i in 0..self.texts.length]
+            .join("")
+    }
+
+    /// `source`'s tokens with one dropped, one doubled, and a stray byte before one, at a seeded place: three twins each.
+    mut fn broken(source: string) -> List<string> {
+        let stray = byte_text(self.parser.lexicon.stray() ?? 1)
+        let lexed = self.parser.lexicon.lexed(source)
+        if lexed.kinds.is_empty() { return [source, source, stray] }
+        let at = self.below(lexed.kinds.length)
+        let start = if at == 0 { 0 } else { lexed.ends[at - 1] }
+        let before = source.substring(0, start)
+        let token = source.substring(start, lexed.ends[at])
+        let after = source.substring(lexed.ends[at], source.length)
+        [before + after, before + token + token + after, before + stray + token + after]
+    }
+
+    /// Puts tokens `step` can be made of in `texts`; past depth 8, the fewest it can be.
+    mut fn walk(step: SyntaxStep, depth: int) {
+        let deep = depth > 8
+        match step {
+            .Token(id) -> self.put(id),
+            .Rule(id, _call) -> {
+                let body = self.parser.rules[id]
+                self.walk(body, depth + 1)
+            },
+            .Label(_id, item) -> self.walk(item, depth),
+            .Seq(items, _follows) -> {
+                for item in items { self.walk(item, depth) }
+            },
+            .Choice(branches, firsts, _empty, ordered, decision) -> self.chose(branches, firsts, ordered, decision, depth, deep),
+            .Many(item, _first) -> {
+                for _i in 0..self.count(deep) { self.walk(item, depth) }
+            },
+            .Maybe(item, _first) -> {
+                if self.count(deep) > 0 { self.walk(item, depth) }
+            },
+            .Sep(item, _first, between, ended) -> {
+                let n = self.count(deep)
+                for i in 0..n {
+                    if i > 0 { self.put(self.one_of(between)) }
+                    self.walk(item, depth)
+                }
+                if ended && n > 0 && self.below(2) == 1 { self.put(self.one_of(between)) }
+            },
+            .Fold(operand, _rule, tiers, _right, joins) -> {
+                let ops = [[k] for k in 0..tiers.length if tiers[k] >= 0]
+                    .concat(joins.map(it.kinds))
+                self.walk(operand, depth)
+                for _i in 0..self.count(deep) {
+                    for k in ops[self.below(ops.length)] { self.put(k) }
+                    self.walk(operand, depth)
+                }
+            },
+        }
+    }
+
+    /// A token of kind `id`, made.
+    mut fn put(id: SyntaxTokenId) {
+        self.texts.push(self.drawn(id))
+        self.kinds.push(id)
+    }
+
+    /// A text a token of kind `id` could be that lexes as that kind: a run drawn again where it spelled a literal (a
+    /// word drawn as `if`), a few times, then the last drawn.
+    mut fn drawn(id: SyntaxTokenId) -> string {
+        mut text = self.sample(id)
+        for _try in 0..8 {
+            if !self.runs(id) || self.parser.lexicon.lexed(text).kinds == [id] { return text }
+            text = self.sample(id)
+        }
+        text
+    }
+
+    /// Whether kind `id` is a run, which a draw can spell as a literal.
+    fn runs(id: SyntaxTokenId) -> bool {
+        id < self.parser.lexicon.patterns.length &&
+            match self.parser.lexicon.patterns[id] { .Run(_, _) -> true, _ -> false }
+    }
+
+    /// A branch of a choice, made. Where the choice is ordered and a parse would take another branch on what this one
+    /// made, the source would read as that one, so the first branch — which a parse takes on all it makes — is made instead.
+    mut fn chose(
+        branches: List<SyntaxStep>,
+        firsts: List<SyntaxSet>,
+        ordered: bool,
+        decision: int,
+        depth: int,
+        deep: bool,
+    ) {
+        let from = self.kinds.length
+        let b = self.branch(branches, deep)
+        self.walk(branches[b], depth)
+        if !ordered || self.kinds.length == from || self.picks(firsts, decision, from) == b { return }
+        self.texts = self.texts.take(from)
+        self.kinds = self.kinds.take(from)
+        self.walk(branches[0], depth)
+    }
+
+    /// The branch a parse would take on the tokens made from `from`: the first whose first set holds the first token,
+    /// or where that is a decision, the one it makes on them — past the last made, the least branch still alive.
+    fn picks(firsts: List<SyntaxSet>, decision: int, from: int) -> int {
+        let first = firsts.find_index(it.has(self.kinds[from])) ?? -1
+        if decision < 0 || first < 0 { return first }
+        let p = self.parser
+        let more = learned_for(p.print)
+        mut s = more.first(p.atn, decision)
+        mut i = from
+        while s >= 0 && i < self.kinds.length && !more.ending(s) {
+            s = more.stepped(p.atn, s, self.kinds[i])
+            i = i + 1
+        }
+        if s < 0 { branch_settled(s) } else { more.least(s) }
+    }
+
+    /// Which branch to take: any, or past the depth bound, the one made of the fewest tokens.
+    mut fn branch(branches: List<SyntaxStep>, deep: bool) -> int {
+        if !deep { return self.below(branches.length) }
+        let sizes = branches.map((b) -> smallest_of(b, self.sizes))
+        sizes.index_of(sizes.fold(FAR, (least, s) -> min(least, s)))
+    }
+
+    /// How many times to repeat: none to three, none past the depth bound.
+    mut fn count(deep: bool) -> int { if deep { 0 } else { self.below(4) } }
+
+    /// A text a token of kind `id` could be.
+    mut fn sample(id: SyntaxTokenId) -> string {
+        if id >= self.parser.lexicon.patterns.length { return "" }
+        let pattern = self.parser.lexicon.patterns[id]
+        self.drawn_from(pattern)
+    }
+
+    /// A text pattern `p` admits.
+    mut fn drawn_from(p: SyntaxPattern) -> string {
+        match p {
+            .Exact(text) -> text,
+            .Run(first, more) -> self.pick(first) + [self.pick(more) for _i in 0..self.below(3)].join(""),
+            .Then(parts) -> [self.drawn_from(part) for part in parts].join(""),
+            .Maybe(item) -> if self.below(2) == 1 { self.drawn_from(item) } else { "" },
+            .Quoted(mark, _escape) -> "${byte_text(mark)}ab${byte_text(mark)}",
+            .Line(opener) -> "${opener} a line\n",
+            .Texted(from, mark, _escape, open, holed) -> "${from}ab${if holed { open } else { mark }}",
+            .Interpolated(mark, _escape, _open, _close) -> "${mark}ab${mark}",
+            .Balanced(_open, _close) -> "ab",
+        }
+    }
+
+    /// A byte the class `class` admits, as text.
+    mut fn pick(class: Bytes) -> string {
+        let admitted = [c for c in 0..256 if class.at(c) == 1]
+        if admitted.is_empty() { "" } else { byte_text(admitted[self.below(admitted.length)]) }
+    }
+
+    /// What goes between two made tokens: the first trivia the language has, or nothing.
+    mut fn apart() -> string {
+        let lex = self.parser.lexicon
+        let at? = (0..lex.patterns.length).find(lex.trivia[it]) else { return "" }
+        match lex.patterns[at] {
+            .Line(_opener) -> "\n",
+            .Exact(_) or .Run(_, _) or .Then(_) or .Maybe(_) or .Quoted(_, _) or .Texted(_, _, _, _, _) or .Interpolated(_, _, _, _) or .Balanced(_, _) -> self.sample(at),
+        }
+    }
+
+    /// One of the kinds in `kinds`, picked.
+    mut fn one_of(kinds: SyntaxSet) -> SyntaxTokenId {
+        let all = kinds.members()
+        all[self.below(all.length)]
+    }
+
+    /// A number below `n`, the seeded state stepped.
+    mut fn below(n: int) -> int {
+        self.state = (self.state * 1103515245 + 12345) % 2147483648
+        self.state / 65536 % n
+    }
+}
+
+fn byte_text(b: int) -> string { [b].bytes()!.text() ?? "" }

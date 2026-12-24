@@ -1,0 +1,105 @@
+// A question that leaves a file behind answers for that very file: it holds while the file stands as it was left, and
+// works again where it is gone, replaced, written over or asked of another checkout.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.files.{EnginePlace, file_standing}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.io.{exists, make_dirs, removed_tree, renamed, this_process, write_text}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+@Encoded
+type Text = { text: string }
+
+/// This run's own directory, removed after each case.
+once fn run_base() -> string { "/tmp/avra-left-${this_process()}-${now_ms()}" }
+
+/// The question that writes `words` at `out` in the package `p`, and answers them.
+fn press(words: string) -> EngineAsk { EngineQuestion { query: "press", arguments: Text { text: words }.saved() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "press",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, arguments) -> {
+                let at = EnginePlace.Package("p").at("out")
+                let _ = write_text("${e.on_disk(at)!}.next", Text.from_saved(arguments)!.text)
+                let _ = renamed("${e.on_disk(at)!}.next", e.on_disk(at)!)
+                e.left(at)
+                arguments
+            },
+        },
+    ]
+}
+
+/// `words` pressed at `root` by a new engine over `store` that resumes what the last one there held: whether it worked.
+fn pressed(store: EngineMemoryStore, root: string, words: string) -> string {
+    let _ = make_dirs(root)
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.resumed("press", root)
+    ctx.engine.place("p", root)
+    let _ = asked(press(words))
+    ctx.engine.kept_frontier("press", root)
+    if ctx.engine.worked().contains("press") { "pressed" } else { "held" }
+}
+
+/// What two presses of `first` then `then_words` do, `between` run on the file the first left.
+fn twice(first: string, then_words: string, between: fn(string)) -> string {
+    let store = memory_store()
+    let root = "${run_base()}/one"
+    let a = pressed(store, root, first)
+    between("${root}/out")
+    let b = pressed(store, root, then_words)
+    let stands = exists("${root}/out")
+    let _ = removed_tree(run_base())
+    "${a}, ${b}, ${if stands { "stands" } else { "gone" }}"
+}
+
+spec "files — a file a question leaves" {
+    then "nothing moved, so it is held, however young the file" { same(twice("a", "a", (_at) -> {}), "pressed, held, stands") }
+    then "a file deleted is left again" { same(twice("a", "a", (at) -> { let _ = removed_tree(at) }), "pressed, pressed, stands") }
+    then "a file written over is left again" { same(twice("a", "a", (at) -> { let _ = write_text(at, "b") }), "pressed, pressed, stands") }
+    then "a file replaced by one holding the same is left again" {
+        same(
+            twice(
+                "a",
+                "a",
+                (at) -> {
+                    let _ = write_text("${at}.copy", "a")
+                    let _ = renamed("${at}.copy", at)
+                },
+            ),
+            "pressed, pressed, stands",
+        )
+    }
+    then "a reverted ask is left again: what stands is the other's" {
+        let store = memory_store()
+        let root = "${run_base()}/revert"
+        let said = [pressed(store, root, w) for w in ["a", "b", "a", "a"]].join(", ")
+        let _ = removed_tree(run_base())
+        same(said, "pressed, pressed, pressed, held")
+    }
+    then "another checkout over one store leaves its own, and neither undoes the other" {
+        let store = memory_store()
+        let said = [pressed(store, "${run_base()}/${c}", "a") for c in ["one", "two", "one", "two"]]
+            .join(", ")
+        let _ = removed_tree(run_base())
+        same(said, "pressed, pressed, held, held")
+    }
+    then "what stood before is never read for what was just left" {
+        let root = "${run_base()}/before"
+        let _ = make_dirs(root)
+        let _ = write_text("${root}/out", "old")
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.place("p", root)
+        let before = file_standing(EnginePlace.Package("p").at("out"))
+        let _ = asked(press("new"))
+        let after = file_standing(EnginePlace.Package("p").at("out"))
+        let _ = removed_tree(run_base())
+        same("${before != null && after != null && before != after}", "true")
+    }
+}

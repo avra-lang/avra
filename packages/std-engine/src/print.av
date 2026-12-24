@@ -1,0 +1,112 @@
+//! THE RUNNING COMPILER'S PRINT: its own binary's bytes as one digest, settled once a process — a binary rebuilt under a
+//! running process is not the code that runs. It is the key of the machine store's root, so every compiler reads only the
+//! answers it wrote, and the record beside the binary names that digest for the binary's stamp (size, times, inode): the
+//! bytes are read again when the stamp differs, the path differs, or the host cannot tell (a file written too recently
+//! to trust). The value is the bytes' digest either way.
+use @std.hash.{hasher}
+use @std.io.{env, stamp, text_at, this_process, write_text}
+use @std.path.{dir_of, file_name, joined_path}
+use @std.time.{now_ns}
+
+extern fn avra_self_path() -> string
+extern fn avra_mmap_open(path: string) -> ptr?
+extern fn avra_mmap_len(h: ptr) -> int
+extern fn avra_mmap_slice(h: ptr, lo: int, hi: int) -> Bytes
+extern fn avra_mmap_close(h: ptr)
+extern fn avra_qtrace(s: string)
+
+/// How much of the file is held at once while its bytes are digested — a print costs this much, never the binary's size.
+const WINDOW: int = 65536
+
+/// The digest of this running binary's bytes, or null where the host cannot say or read it.
+export once fn own_print() -> string? {
+    let at = avra_self_path()
+    if at.is_empty() { return null }
+    let mark? = stamp(at) else {
+        let read? = digest_of(at) else { return null }
+        printed_by("bytes", read)
+        return read
+    }
+    let head = "${wide(mark)}\t${at}\t"
+    let digest? = kept_print(at, head) else { return made_print(at, head) }
+    printed_by("stamp", digest)
+    digest
+}
+
+/// The digest the record beside the binary at `at` keeps under `head`, where it keeps one.
+fn kept_print(at: string, head: string) -> string? {
+    let kept? = text_at(print_record(at)) else { return null }
+    if !kept.starts_with(head) { return null }
+    let digest = kept.substring(head.length, kept.length)
+    if !is_print(digest) { return null }
+    digest
+}
+
+/// Whether `digest` is one print: 64 lowercase hexadecimal digits.
+fn is_print(digest: string) -> bool {
+    digest.length == 64 &&
+        (0..digest.length)
+            .all(
+                (i) -> {
+                    let c = digest.char_code(i)
+                    c >= 48 && c <= 57 || c >= 97 && c <= 102
+                },
+            )
+}
+
+/// THE PRINT OF A COMPILER THIS PROCESS CANNOT IDENTIFY: this process's id, the clock's nanoseconds and a serial
+/// this process alone walks, in the unnamed spelling — never a shared constant, so two unreadable compilers are two
+/// compilers and neither reads the other's answers nor a later process reads theirs.
+export fn unnamed_print() -> string {
+    // LICENSED input.scratch_name: a call-unique scratch name, never an input of what is built
+    "unnamed-${wide(this_process())}-${wide(now_ns())}-${next_serial()}"
+}
+
+once fn process_serial() -> Cell<int> { Cell.new(0) }
+
+fn next_serial() -> int {
+    let serial = process_serial()
+    let n = serial.get() + 1
+    serial.set(n)
+    n
+}
+
+/// The binary's digest read from its bytes, recorded beside it under `head`.
+fn made_print(at: string, head: string) -> string? {
+    let made? = digest_of(at) else { return null }
+    let _ = write_text(print_record(at), "${head}${made}")
+    printed_by("bytes", made)
+    made
+}
+
+/// Where a binary's digest is remembered: beside it, named for it.
+fn print_record(at: string) -> string { joined_path(dir_of(at), ".${file_name(at)}.print") }
+
+/// A digest read a window at a time through a mapping, so a compiler's own print never holds its binary whole.
+fn digest_of(at: string) -> string? {
+    let h? = avra_mmap_open(at) else { return null }
+    let len = avra_mmap_len(h)
+    mut state = hasher()
+    mut done = 0
+    while done < len {
+        let left = len - done
+        let n = if left < WINDOW { left } else { WINDOW }
+        state = state.update(avra_mmap_slice(h, done, done + n))
+        done = done + n
+    }
+    avra_mmap_close(h)
+    state.digest_hex()
+}
+
+/// The int `mark` spelled wide, as every print record names its binary's stamp.
+fn wide(mark: int) -> string { "${mark / 1000000000 + 10000000000}${mark % 1000000000 + 1000000000}" }
+
+once fn qtrace_flag() -> Cell<bool> {
+    // LICENSED input.debug_flag: instrumentation reads the trace switch, never an input of what is built
+    let raw = env("AVRA_QTRACE") ?? ""
+    Cell.new(raw == "1" || raw == "true")
+}
+
+fn printed_by(how: string, digest: string) {
+    if qtrace_flag().get() { avra_qtrace("Q\tprint\t${how}\t${digest.substring(0, 12)}\n") }
+}

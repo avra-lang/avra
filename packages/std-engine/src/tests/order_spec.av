@@ -1,0 +1,274 @@
+// What an edit owes a look, and in what order: only what read an answer that moved, each once the questions that would ask it
+// stand. Told by how many were asked in their turn, set aside under one to be run again, and left in doubt; and over a
+// thousand edits, how much of it is carried from one build to the next.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+
+@Encoded
+type Number = { n: int }
+
+fn asking(query: string, n: int) -> EngineAsk { EngineQuestion { query: query, arguments: Number { n: n }.saved() }.keyed() }
+
+fn told(e: Engine, query: string, n: int) -> int { Number.from_saved(e.asked(asking(query, n)))!.n }
+
+fn defined(query: string, run: fn(Engine, int) -> int) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, a) -> Number { n: run(e, Number.from_saved(a)!.n) }.saved(),
+    }
+}
+
+/// How many leaves a program has.
+const LEAVES: int = 40
+
+/// A program over inputs that hold `holds`: `parity` of a leaf answers whether its input is odd, `leaf` rests on it, and
+/// `program` reads every leaf, or none past the first whose parity is 9.
+fn definitions(holds: Cell<List<int>>) -> List<EngineDefinition> {
+    [
+        // each value an input held is a question of its own, asked no more once it holds another
+        defined("spelled", (e, n) -> n % 7 + told(e, "parity", n / 1000000)),
+        EngineDefinition {
+            query: "input",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, a) -> Number { n: holds.get()[Number.from_saved(a)!.n] }.saved(),
+            stamp: (_e, a) -> holds.get()[Number.from_saved(a)!.n],
+        },
+        defined(
+            "parity",
+            (e, i) -> {
+                let n = told(e, "input", i)
+                if n == 9 { 9 } else { n % 2 }
+            },
+        ),
+        defined("leaf", (e, i) -> 100 * i + told(e, "parity", i)),
+        defined("page", (e, i) -> told(e, "spelled", 1000000 * i + told(e, "input", i))),
+        defined("book", (e, _n) -> (0..LEAVES).fold(0, (sum, i) -> sum + told(e, "page", i))),
+        defined(
+            "program",
+            (e, _n) -> {
+                mut sum = 0
+                for i in 0..LEAVES {
+                    if told(e, "parity", i) == 9 { return sum }
+                    sum = sum + told(e, "leaf", i)
+                }
+                sum
+            },
+        ),
+    ]
+}
+
+/// The build after `edits`, each an input and what it holds now, over what the build before it kept: what it answers, how many
+/// questions it worked out, inputs apart, and what became of what was owed.
+fn built(store: EngineMemoryStore, holds: Cell<List<int>>, edits: List<List<int>>) -> string {
+    for edit in edits { holds.set_at(edit[0], edit[1]) }
+    let e = Engine.opened(store, definitions(holds))
+    e.resumed("w")
+    let said = told(e, "program", 0)
+    let worked = e.worked().filter(it != "input").length
+    let owed = e.graph.get().owed
+    let told_by = "${owed.asked.get()} asked ${owed.set_aside.get()} aside ${owed.left.get()} left"
+    e.kept_frontier("w")
+    "${said}: ${worked} worked, ${told_by}"
+}
+
+spec "what is owed after an edit" {
+    then "is what read an answer that moved, and nothing above one that came out the same" {
+        let store = memory_store()
+        let holds = Cell.new([0 for _i in 0..LEAVES])
+        same(
+            [built(store, holds, e) for e in [[], [], [[3, 2]], [[3, 1]], [[3, 9]], [[3, 0], [5, 1]]]]
+                .join("\n"),
+            [
+                "78000: 81 worked, 0 asked 0 aside 0 left",
+                "78000: 0 worked, 0 asked 0 aside 0 left",
+                "78000: 1 worked, 2 asked 0 aside 0 left",
+                "78001: 3 worked, 3 asked 1 aside 0 left",
+                "300: 2 worked, 3 asked 1 aside 1 left",
+                "78001: 3 worked, 5 asked 1 aside 0 left",
+            ]
+                .join("\n"),
+        )
+    }
+}
+
+/// The build after input 3 is edited, which asks its last leaves from outside before its program. How many it asked in their turn, and how many were left in doubt.
+fn asked_before() -> string {
+    let store = memory_store()
+    let holds = Cell.new([0 for _i in 0..LEAVES])
+    let _ = built(store, holds, [])
+    holds.set_at(3, 1)
+    let e = Engine.opened(store, definitions(holds))
+    e.resumed("w")
+    let last = [told(e, "leaf", LEAVES - 1 - i) for i in 0..5].fold(0, (a, b) -> a + b)
+    let said = told(e, "program", 0)
+    let owed = e.graph.get().owed
+    "${said} ${last} ${e.worked().length}: ${owed.asked.get()} asked, ${owed.left.get()} left"
+}
+
+spec "a run that asks out of the order its last one was laid in" {
+    then "has what is owed asked in its turn still" { same(asked_before(), "78001 18500 4: 3 asked, 0 left") }
+}
+
+/// How much was in doubt, of how many places, as some of `edits` builds began, the walk deciding where `walked`, else the order.
+fn carried(edits: int, walked: bool) -> string {
+    let store = memory_store()
+    let holds = Cell.new([0 for _i in 0..LEAVES])
+    mut doubted: List<int> = []
+    mut places: List<int> = []
+    for turn in 0..edits {
+        holds.set_at(turn * 7 % LEAVES, turn)
+        let e = Engine.opened(store, definitions(holds))
+        if walked { e.by_the_walk() } else { e.graph.get().owed.decides.set(true) }
+        e.resumed("w")
+        doubted.push(e.graph.get().owed.doubted.listed().length)
+        places.push(e.graph.get().count())
+        let _ = told(e, "program", 0) + told(e, "book", 0)
+        e.kept_frontier("w")
+    }
+    let at = (n: int) -> "${n}: ${doubted[n - 1]} of ${places[n - 1]}"
+    [at(10), at(100), at(300), at(edits)].join(", ")
+}
+
+spec "a thousand edits, a build after each" {
+    then "leave no more in doubt than ten do, where the walk decides" { same(carried(1000, true), "10: 8 of 217, 100: 6 of 215, 300: 6 of 215, 1000: 6 of 215") }
+    then "leave nothing in doubt, and carry no question asked no more, where the order does" { same(carried(1000, false), "10: 4 of 217, 100: 0 of 215, 300: 0 of 215, 1000: 0 of 215") }
+}
+
+/// A build that reads every parity, then asks which tools stand, makes those that do not in one go, and asks the shelf they
+/// lie on: what it answers, how many it made together, and how many were made alone.
+fn shelved(store: EngineMemoryStore, holds: Cell<List<int>>, edits: List<List<int>>) -> string {
+    for edit in edits { holds.set_at(edit[0], edit[1]) }
+    let alone = Cell.new(0)
+    let tool = defined(
+        "tool",
+        (e, i) -> {
+            alone.set(alone.get() + 1)
+            7 + told(e, "parity", i)
+        },
+    ) with { together: true }
+    let shelf = defined(
+        "shelf",
+        (e, _n) -> (0..LEAVES).fold(0, (sum, i) -> sum + told(e, "tool", i)),
+    )
+    let e = Engine.opened(store, definitions(holds).concat([tool, shelf]))
+    e.resumed("w")
+    for i in 0..LEAVES { let _ = told(e, "parity", i) }
+    let open = [i for i in 0..LEAVES if !e.held_here(asking("tool", i))]
+    for i in open { e.settled(asking("tool", i), () -> Number { n: 7 + told(e, "parity", i) }.saved()) }
+    let said = told(e, "shelf", 0)
+    e.kept_frontier("w")
+    "${said}: ${open.length} together, ${alone.get()} alone"
+}
+
+spec "questions worked out together" {
+    then "are left to whoever asked if they stand, however many moved, and none is worked out alone" {
+        let store = memory_store()
+        let holds = Cell.new([0 for _i in 0..LEAVES])
+        same(
+            [shelved(store, holds, e) for e in [[], [], [[3, 1], [5, 1], [30, 1]], [[5, 2]]]]
+                .join("\n"),
+            [
+                "280: 40 together, 0 alone",
+                "280: 0 together, 0 alone",
+                "283: 3 together, 0 alone",
+                "282: 1 together, 0 alone",
+            ]
+                .join("\n"),
+        )
+    }
+    then "are made by none who asks if what rests on them stands, two questions up, where the order decides and where the walk does" {
+        let told_of = [
+            "280: 40 open, 0 made by asking",
+            "280: 0 open, 0 made by asking",
+            "283: 3 open, 0 made by asking",
+            "283: 0 open, 0 made by asking",
+            "282: 1 open, 0 made by asking",
+        ]
+            .join("\n")
+        same("${crated_after(false)}\n${crated_after(true)}", "${told_of}\n${told_of}")
+    }
+}
+
+/// A build that asks which crates stand, each over a box over a tool, makes the tools of those that do not in one go, and
+/// asks every crate: what they answer, how many did not stand, and how many tools asking that made.
+fn crated(store: EngineMemoryStore, holds: Cell<List<int>>, edits: List<List<int>>, walked: bool) -> string {
+    for edit in edits { holds.set_at(edit[0], edit[1]) }
+    let made = Cell.new(0)
+    let tool = defined(
+        "tool",
+        (e, i) -> {
+            made.set(made.get() + 1)
+            7 + told(e, "parity", i)
+        },
+    ) with { together: true }
+    let box = defined("box", (e, i) -> told(e, "tool", i))
+    let crate = defined("crate", (e, i) -> told(e, "box", i))
+    let e = Engine.opened(store, definitions(holds).concat([tool, box, crate]))
+    if walked { e.by_the_walk() } else { e.graph.get().owed.decides.set(true) }
+    e.resumed("w")
+    let open = [i for i in 0..LEAVES if !e.held_here(asking("crate", i))]
+    let by_asking = made.get()
+    for i in open { e.settled(asking("tool", i), () -> Number { n: 7 + told(e, "parity", i) }.saved()) }
+    let said = (0..LEAVES).fold(0, (sum, i) -> sum + told(e, "crate", i))
+    e.kept_frontier("w")
+    "${said}: ${open.length} open, ${by_asking} made by asking"
+}
+
+/// `crated` from nothing, then over no edit, three that move a tool, one that moves none, and one that moves one back.
+fn crated_after(walked: bool) -> string {
+    let store = memory_store()
+    let holds = Cell.new([0 for _i in 0..LEAVES])
+    [crated(store, holds, e, walked) for e in [[], [], [[3, 1], [5, 1], [30, 1]], [[5, 3]], [[5, 2]]]]
+        .join("\n")
+}
+
+/// The program `mixed`: `lead` reads `tail` too where input 1 is odd, so it is put later in the order than it was laid; `made` is
+/// worked out together with its like, `over` rests on it, and `after` is met last and rests on what `lead` read.
+fn mixed(store: EngineMemoryStore, holds: Cell<List<int>>, edits: List<List<int>>) -> string {
+    for edit in edits { holds.set_at(edit[0], edit[1]) }
+    let e = Engine
+        .opened(
+            store,
+            definitions(holds)
+                .concat(
+                    [
+                        defined(
+                            "lead",
+                            (e, _n) -> if told(e, "parity", 1) == 1 { 7 + told(e, "tail", 0) } else { 7 },
+                        ),
+                        defined("tail", (e, _n) -> told(e, "parity", 2)),
+                        defined("made", (e, _n) -> 10 + told(e, "parity", 0)) with { together: true },
+                        defined("over", (e, _n) -> 10 * told(e, "made", 0)),
+                        defined("after", (e, _n) -> 1000 * told(e, "parity", 1)),
+                        defined(
+                            "mixed",
+                            (e, _n) -> ["lead", "tail", "over", "after"]
+                                .fold(0, (sum, q) -> sum + told(e, q, 0)),
+                        ),
+                    ],
+                ),
+        )
+    e.resumed("w")
+    let said = told(e, "mixed", 0)
+    let worked = e.worked().filter(it != "input").length
+    e.kept_frontier("w")
+    "${said}: ${worked} worked"
+}
+
+spec "what rests on a question worked out together" {
+    then "is trusted by none that looks at the order meanwhile" {
+        let store = memory_store()
+        let holds = Cell.new([0 for _i in 0..LEAVES])
+        same(
+            [mixed(store, holds, e) for e in [[], [[0, 1], [1, 1]]]].join("\n"),
+            "107: 9 worked\n1117: 7 worked",
+        )
+    }
+}

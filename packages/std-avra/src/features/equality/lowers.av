@@ -1,0 +1,103 @@
+//! EQUALITY, AS LOWERING HOLDS IT: what in a type compares by no value, read off the types its values are made of — its
+//! names seen through, a record's fields, an enum's payloads, what a list, a nullable or a `Result` holds — each type
+//! asked once, so a type that holds itself ends.
+use @std.ir.{BoxKind, Layout}
+use @std.syntax.{NULLABLE, SyntaxType}
+use features.equality.voices.{unalike_said, unfiled_said}
+use items.{AvraCause, AvraVoice}
+use layouts.{AvraLaying, LIST, MAP, RESULT_HEAD, avra_field_type, avra_layout, avra_payloads}
+use lowers.{AvraLowering}
+
+/// How `==` compares two boxes of a kind: by the runtime row that reads them alike — one no map files as a key, its hash
+/// hearing an order `==` does not, by that row too — or never: the part that compares by no value, named.
+export enum AvraSameness {
+    Row(row: string)
+    Unfiled(row: string, what: string)
+    Never(what: string)
+}
+
+/// How `==` compares two boxes of the kind `b`.
+export fn sameness(b: BoxKind) -> AvraSameness {
+    match b {
+        .Text -> .Row("avra_streq"),
+        .Bytes -> .Row("avra_bytes_eq"),
+        .List or .Record or .Enum or .Slot or .Range -> .Row("avra_shape_same"),
+        .Map -> .Unfiled("avra_shape_same", "a map"),
+        .Closure -> .Never("a fn"),
+        .Cell -> .Never("a cell"),
+        .Task -> .Never("a task"),
+        .Dyn -> .Never("a `dyn` value"),
+        .Union -> .Never("a union"),
+        .Handle -> .Never("a handle"),
+    }
+}
+
+/// What a value laid out `l` is where two of them compare by no value — or, `filed` as a key, by one no hash hears; none
+/// where they do.
+fn never_alike(l: Layout, filed: bool) -> AvraUnalike? {
+    match l {
+        .Boxed(box) -> match sameness(box) {
+            .Never(what) -> AvraUnalike { what: what, inside: null },
+            .Unfiled(_, what) -> if filed { AvraUnalike { what: what, inside: null, hashless: true } } else { null },
+            .Row(_) -> null,
+        },
+        .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> null,
+    }
+}
+
+/// A part of a value: its type, and the field or variant it stands in, none where it is one of many of one type.
+type AvraValuePart = { type: SyntaxType, inside: string? }
+
+/// A part that compares by no value: what it is, and the field or variant that holds it; or one that compares and is no
+/// key, for want of a hash that hears what `==` does and no more.
+export type AvraUnalike = { what: string, inside: string?, hashless: bool = false }
+
+impl AvraUnalike {
+    /// What is said of it where it is compared, or filed as a key.
+    fn said() -> AvraVoice { if self.hashless { unfiled_said(self.what, self.inside) } else { unalike_said(self.what, self.inside) } }
+}
+
+export impl AvraLaying {
+    /// What in a value of `t` compares by no value, or is no key where it is `filed` as one; none where every part of it
+    /// is, or a part's type is not known here.
+    fn unalike(t: SyntaxType, filed: bool) -> AvraUnalike? {
+        let none: Map<SyntaxType, bool> = {}
+        self.unalike_part(AvraValuePart { type: t, inside: null }, filed, Cell.new(none))
+    }
+
+    /// `unalike` of the part `p`, the types `met` asked on the way.
+    fn unalike_part(p: AvraValuePart, filed: bool, met: Cell<Map<SyntaxType, bool>>) -> AvraUnalike? {
+        let t = self.seen(p.type)
+        if met.get().has(t) { return null }
+        met.put(t, true)
+        let l = avra_layout(t, self)
+        let never = if l == null { null } else { never_alike(l!, filed) }
+        if never != null { return never! with { inside: p.inside } }
+        self.value_parts(t, p.inside).find_map((q) -> self.unalike_part(q, filed, met))
+    }
+
+    /// The parts a value of `t` is made of, itself standing `inside`: a record's fields, an enum's payloads, what a list, a
+    /// nullable or a `Result` holds; none of a type whose values are whole.
+    fn value_parts(t: SyntaxType, inside: string?) -> List<AvraValuePart> {
+        let head? = t.head() else { return [] }
+        if head == NULLABLE || head == LIST || head == RESULT_HEAD { return t.args().map((a) -> AvraValuePart { type: a, inside: inside }) }
+        // a map's keys are filed, so each compares: its values are what may not
+        if head == MAP { return t.args().drop(1).map((a) -> AvraValuePart { type: a, inside: inside }) }
+        let laid? = self.laid(head) else { return [] }
+        match laid {
+            .Record(_, _, _, _) -> [AvraValuePart { type: held!, inside: "${head.name()}.${f.name}" } for f in self.fields_of(head) ?? [] for held in [avra_field_type(f.member, t)] if held != null],
+            .Enum(_, variants, names) -> [AvraValuePart { type: p.filled(t.args()), inside: "${head.name()}.${names[i]}" } for i, v in variants for p in avra_payloads(v)],
+        }
+    }
+}
+
+export impl AvraLowering {
+    /// Whether two values of `t` compare by value — and are keys, where `t` is `filed` as one — said at `e` where a part of
+    /// one is not: as the filling's, where a type this instance is filled with brought it.
+    fn alike(e: int, t: SyntaxType, filed: bool = false) -> bool {
+        let part? = self.laying.unalike(t, filed) else { return true }
+        let brought = self.instancing?.filling?.any((f) -> self.laying.unalike(f, filed) != null) ?? false
+        let _ = self.refuse(e, part.said() with { cause: if brought { AvraCause.Filling } else { AvraCause.Law } })
+        false
+    }
+}

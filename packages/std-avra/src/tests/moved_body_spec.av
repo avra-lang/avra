@@ -1,0 +1,103 @@
+// What a body its generator moved aside calls is called by that body, under the one name it is filed by: whoever walks
+// the calls from it goes on through them.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use calls.{AvraCallee, Calls}
+use features.annotations.generated.{AvraGenerated, AvraMade, generating, per_ask}
+use items.{AvraSourceFile}
+use package.{AvraPackage, AvraSources}
+
+/// `@std.meta` and the generators' package, as far as a mark on a fn reads them.
+const MARKS: Map<string, string> = {
+    "@std.meta": "export trait Declares {}\n\nexport type Fn = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n\nimpl Directive { fn woven() -> string { self.name } }\n",
+    "@q.gen": "use @std.meta.{Directive, Fn}\n\nexport fn question(t: Fn) -> Directive { Directive { name: t.name } }\n",
+}
+
+/// A fn a question calls, reading a context no told field names; one that waits; and one that does neither.
+const CALLED: string = "fn d(_xs: List<int>) -> int { 1 }\n\nctx g: fn(List<int>) -> int = d\n\nfn read() -> int { (ctx.g)([1]) }\n\nfn leaf(x: int) -> int { x + 1 }\n\nfn waiting() -> int { (spawn leaf(1)).await }\n"
+
+/// What `ask` says of `app`, whose `src/t.av` holds `written` after `CALLED` and whose entry is `main`, each mark's generator
+/// making `made`.
+fn over_moved<T>(written: string, main: string, made: string, ask: fn(AvraPackage) -> T) -> T {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> AvraGenerated.Made([AvraMade { text: made }]))
+    for name, text in MARKS {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("app").at("src/t.av"),
+            "use @q.gen.{question}\n\n${CALLED}\n${written}",
+        )
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), main)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/main.av", "src/t.av"] })
+    ask(app)
+}
+
+/// What `ask` says of the question `q` answering `body`.
+fn over_question<T>(body: string, ask: fn(AvraPackage) -> T) -> T {
+    over_moved(
+        "@question\nexport fn q() -> int { ${body} }\n",
+        "use t.{q}\n\nlet v = q()\n",
+        "@wraps\nfn q() -> int { q\$body() }\n",
+        ask,
+    )
+}
+
+/// Each law the program of `app` breaks.
+fn refused_in_app(app: AvraPackage) -> string { app.program("src/main.av").refused.map((s) -> s.voice.kind?.word ?? s.voice.said).join(", ") }
+
+/// Whether the wrapper `q` is known to wait.
+fn q_waits(app: AvraPackage) -> bool {
+    let q = app
+        .program("src/main.av")
+        .units
+        .map(it.symbol)
+        .find((s) -> s.spelled().starts_with("q@"))!
+    app.waits(q)
+}
+
+/// Each fn of `app` its generator moved aside, by its written name.
+fn moved_names(app: AvraPackage) -> string { app.moved(AvraSourceFile.Written("src/t.av")).join(" ") }
+
+/// Each fn that calls `leaf`, by the name its unit is filed by.
+fn leaf_callers(app: AvraPackage) -> string {
+    let _ = app.calls_filed()
+    let of_leaf = Calls
+        .rows()
+        .filter((c) -> match c.callee { .Defined(s) -> s.spelled().starts_with("leaf@"), rest -> false })
+    of_leaf.filter_map((c) -> c.caller?.spelled()).filter((n) -> n.starts_with("q")).join(", ")
+}
+
+spec "a body moved aside" {
+    then "is filed apart from its wrapper, so what follows is of a body that moved" {
+        same(over_question("leaf(1)", moved_names), "q")
+    }
+    then "calls what it calls under the name its unit is filed by" { same(over_question("leaf(1)", leaf_callers), "q\$body@app/") }
+    then "that waits is a wait its wrapper reaches, and one that does not is none" {
+        same(
+            "${over_question("waiting()", q_waits)} ${over_question("leaf(1)", q_waits)}",
+            "true false",
+        )
+    }
+    then "of a question reaches a context no told field names, which is refused" {
+        same(over_question("read()", refused_in_app), "ctxs.context_untold")
+    }
+    then "of a method that is a question reaches it too" {
+        same(
+            over_moved(
+                "export type T = { k: int }\n\nimpl T {\n    @question\n    fn m() -> int { read() }\n}\n",
+                "use t.{T}\n\nlet v = T { k: 1 }.m()\n",
+                "@wraps\nfn m() -> int { self.m\$body() }\n",
+                refused_in_app,
+            ),
+            "ctxs.context_untold",
+        )
+    }
+    then "of a question that reaches none is refused nothing" { same(over_question("leaf(1)", refused_in_app), "") }
+}

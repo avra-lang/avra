@@ -1,0 +1,178 @@
+//! The nullability laws. `null` IS its own type — it inhabits every
+//! `T?` and nothing else. `??` ANSWERS an absence: its left side
+//! must be nullable, and the right must be what that nullable
+//! carries; the answer is the carried type, never nullable again.
+
+use features.{this_is}
+use diagnostics.{Voice}
+
+// ── The voices ──
+
+fn coalesce_never_remedy() -> string { "drop the `??` and its right side" }
+
+/// What `!` asks of its subject, what follows where it is always absent, and the remedy then.
+const FORCE_ASKS: string = "`!` insists on"
+
+const FORCE_SO: string = "`!` always fails"
+
+const FORCE_REMEDY: string = "there is nothing here to insist on"
+
+/// What `?` asks of its subject, what follows where it is always absent, and the remedy then.
+const PROPAGATE_ASKS: string = "`?` propagates"
+
+const PROPAGATE_SO: string = "`?` always propagates"
+
+const PROPAGATE_REMEDY: string = "write `return null`"
+
+/// A null check, which `asks` a nullable, of a value of `named`, which never is.
+fn present_checked_voice(asks: string, named: string) -> Voice {
+    Voice {
+        message: "${asks} a nullable, this is `${named}`",
+        label: this_is(named),
+        help: "`${named}` is never absent — drop the null check",
+    }
+}
+
+/// A null check of a value always absent, `so` following, `remedy` the way out.
+fn always_absent(so: string, remedy: string) -> Voice { Voice { message: "this is always absent, so ${so}", label: "always absent", help: remedy } }
+
+/// `!` on a value of `named`, which is never absent.
+export fn forced_present(named: string) -> Voice { present_checked_voice(FORCE_ASKS, named) }
+
+/// `!` on a value always absent.
+export fn forced_absent() -> Voice { always_absent(FORCE_SO, FORCE_REMEDY) }
+
+/// `?` on a value of `named`, which is never absent and no `Result`.
+export fn propagated_present(named: string) -> Voice { present_checked_voice(PROPAGATE_ASKS, named) }
+
+/// `?` on a value always absent.
+export fn propagated_absent() -> Voice { always_absent(PROPAGATE_SO, PROPAGATE_REMEDY) }
+
+/// `?` on an awaited answer of `named`, which carries no absence and no `Result`.
+export fn cancel_passed(named: string) -> Voice {
+    Voice {
+        message: "`?` cannot promise the failure a `${named}` carries — a cancel passes through the awaiter",
+        label: this_is(named),
+        help: "catch it where it is seen — `t.await catch c -> …` — or drop the `?`",
+    }
+}
+
+/// `?.name` on a value always absent.
+export fn chained_absent(name: string) -> Voice {
+    Voice {
+        message: "this is always absent, so `?.${name}` never reaches anything",
+        label: "always absent",
+        help: "there is nothing here to reach into",
+    }
+}
+
+/// `?.name` on a value of `found`, which is never absent.
+export fn chained_present(found: string, name: string) -> Voice {
+    Voice {
+        message: "`?.` reaches into a nullable, this is `${found}`",
+        label: this_is(found),
+        help: "`${found}` is never absent — write `.${name}`",
+    }
+}
+
+/// A `?.` call on a value of `named`, which is never absent.
+export fn chain_called_present(named: string) -> Voice { present_checked_voice("`?.` reaches into", named) }
+
+/// A `??` whose left side carries `carried` and whose right side is `found`, another type.
+export fn coalesce_answers(carried: string, found: string) -> Voice {
+    Voice {
+        message: "`??` answers with a `${carried}`, this is `${found}`",
+        label: this_is(found),
+        help: "a chain groups to the RIGHT — `a ?? (b ?? c)`",
+    }
+}
+
+/// A presence match whose present arm answers `present` and whose absent arm answers `absent`,
+/// another type.
+export fn presence_arms_apart(present: string, absent: string) -> Voice {
+    Voice {
+        message: "the arms disagree: `${present}` vs `${absent}`",
+        label: this_is(absent),
+        help: "make the arms answer one type — or declare the seat's type (`let x: T = match …`)",
+    }
+}
+
+/// A `let ${bind}? = … else { … }` whose `else` doesn't leave.
+export fn else_stays(bind: string) -> Voice {
+    Voice {
+        message: "the `else` must LEAVE — control cannot fall through to `${bind}`",
+        label: "falls through",
+        help: "end the else with `return`",
+    }
+}
+
+/// `let ${bind}? = …` over a value of `named`, which is never absent.
+export fn bound_present(bind: string, named: string) -> Voice { present_checked_voice("`${bind}?` asks", named) }
+
+/// `let ${bind}? = …` over a value always absent.
+export fn bound_absent(bind: string) -> Voice { always_absent("`${bind}?` can never bind", LET_ELSE_REMEDY) }
+
+/// `match … { ${bind}? -> … }` over a value always absent.
+export fn asked_absent(bind: string) -> Voice { always_absent("`${bind}?` can never bind", MATCH_OPT_REMEDY) }
+
+/// What a `match … { b? -> … }` over a value always absent is told to do instead.
+const MATCH_OPT_REMEDY: string = "write the absent arm's answer alone"
+
+/// What a `let … else` over a value always absent is told to do instead.
+const LET_ELSE_REMEDY: string = "the else always runs — write its statements alone"
+
+/// `?` over a nullable in a fn promising `promise`, which is never absent; `fallible` where the
+/// promise is a `Result`, whose channel a nullable doesn't ride.
+export fn absence_unanswered(promise: string, fallible: bool) -> Voice {
+    Voice {
+        message: "`?` makes this fn answer `null`, but it promises `${promise}`",
+        label: "propagates here",
+        help: if fallible { "a nullable propagates `null` — to ride the failure channel, the subject must be a `Result`; answer the absence here with `??`" } else { "declare the answer nullable — `-> ${promise}?` — or answer the absence here with `??`" },
+    }
+}
+
+/// `?` passing a failure where `failing`, else absence, to no caller: inside a lambda whose answer
+/// is inferred where `lambda`, else at the top level.
+export fn propagate_uncalled(failing: bool, lambda: bool) -> Voice {
+    Voice {
+        message: "`?` passes ${if failing { "the failure" } else { "absence" }} to a caller, and ${if lambda { "a lambda promises none — its answer is inferred" } else { "the top level has none" }}",
+        label: if lambda { "inside this lambda" } else { "at the top level" },
+        help: if failing { "handle it here — `match` the `.Ok`/`.Err`" } else { "answer the absence here — `?? value`, or ask with `== null`" },
+    }
+}
+
+/// `?` over a `Result` raising `err` in a fn promising `promise`, no `Result`.
+export fn failure_unanswered(promise: string, err: string) -> Voice {
+    Voice {
+        message: "`?` makes this fn answer the failure, but it promises `${promise}`",
+        label: "propagates here",
+        help: "declare the answer fallible — `-> Result<${promise}, ${err}>`",
+    }
+}
+
+/// `?` over a `Result` raising `raised` in a fn whose promise, failing with `promised`, doesn't
+/// cover it.
+export fn failures_apart(raised: string, promised: string) -> Voice {
+    Voice {
+        message: "the failures disagree: this raises `${raised}`, the fn promises `${promised}`",
+        label: "propagates here",
+        help: "the promise must COVER what this raises — widen it to a union, or `catch` what does not fit",
+    }
+}
+
+/// A `??` whose left side, of `n`, is never absent.
+export fn coalesce_never_said(n: string) -> Voice {
+    Voice {
+        message: "`??` never fires — `${n}` is never absent",
+        label: this_is(n),
+        help: coalesce_never_remedy(),
+    }
+}
+
+/// `??` written on a left side that is always absent.
+export fn coalesce_always_absent() -> Voice { always_absent(COALESCE_SO, COALESCE_REMEDY) }
+
+/// What follows where `??`'s left side is always absent, and the remedy then.
+const COALESCE_SO: string = "`??` always answers with the right side"
+
+const COALESCE_REMEDY: string = "write the right side alone"

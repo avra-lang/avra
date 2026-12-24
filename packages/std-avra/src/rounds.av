@@ -1,0 +1,155 @@
+//! A PROGRAM'S WALK, ROUND BY ROUND: the definitions a walk goes to next, each file's of a round asked by one question,
+//! which answers what they call already resolved to the definitions that answer it. So a definition that calls something
+//! else works its own file's round again, and the walk goes over rounds, never over every definition.
+//!
+//! COST: one question a file a round. A definition gone to is carried as octets, read once, where the walk first meets it;
+//! a call to one met already costs a look at sixteen.
+use @std.engine.encoding.{Encoded}
+use @std.engine.files.{EngineLocation}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{question}
+use items.{AvraPackageFile, AvraSymbol}
+use lowers.{AvraInstanceCall, AvraInstanced}
+use package.{AvraAsk, AvraDefiner, AvraPackage, AvraPart, asking_of, widest_wanted}
+use reached.{AvraDefinerId, AvraUnitCalls, definer_id}
+
+/// The definition that answers a symbol of a program, over which instance, another that answers it too, and whether it
+/// gathers in the closure of the program: one transition of the walked closure, shared by every entry that reads the same
+/// parts.
+@Encoded
+export type AvraClosureSite = {
+    definer: AvraDefiner,
+    apart: AvraSymbol?,
+    name: AvraSymbol,
+    instance: AvraInstanced?,
+    other: AvraDefiner? = null,
+    gathers: bool = false,
+}
+
+/// A definition a walk goes to, as what asks it says it: known by the hash of what is asked, the file it stands in by its
+/// place among the round's, whether it gathers, and the site itself, written.
+@Encoded
+export type AvraGoing = { id: EngineHash, home: int, gathers: bool, site: Bytes }
+
+/// What a definition gone to says to the walk: itself, what it goes to next by place among the round's, the calls an
+/// instance of a generic makes of one, how wide the widest instance it wants is, its units without their code, each fn it
+/// leaves to the host, and whether it is refused.
+@Encoded
+export type AvraGone = {
+    definer: AvraDefinerId,
+    next: List<int>,
+    grows: List<AvraInstanceCall>,
+    widest: int,
+    units: List<AvraUnitCalls>,
+    hosted: List<string>,
+    refused: bool,
+}
+
+/// What one round learns of the definitions of one file: what each says, in the order they were asked, and each
+/// definition they go to, once, in the order first gone to, the files those stand in beside them.
+@Encoded
+export type AvraRound = { gone: List<AvraGone>, next: List<AvraGoing>, homes: List<AvraPackageFile> }
+
+/// What a round goes to next, as it is gathered: each definition once, and each file they stand in.
+type AvraRoundNext = {
+    next: Cell<List<AvraGoing>>,
+    places: Cell<Map<EngineHash, int>>,
+    homes: Cell<Map<AvraPackageFile, int>>,
+}
+
+impl AvraRoundNext {
+    static fn of() -> AvraRoundNext { AvraRoundNext { next: Cell.new([]), places: Cell.new({}), homes: Cell.new({}) } }
+
+    /// The place of `site` among those gone to next.
+    fn place(site: AvraClosureSite) -> int {
+        let id = hash(AvraAsk { definer: site.definer, instance: site.apart }.saved())
+        let known = self.places.get().get(id)
+        if known != null { return known! }
+        let at = self.places.get().length
+        self.places.put(id, at)
+        self
+            .next
+            .push(
+                AvraGoing {
+                    id: id,
+                    home: self.home(site.definer.in_package()),
+                    gathers: site.gathers,
+                    site: site.saved(),
+                },
+            )
+        at
+    }
+
+    fn home(h: AvraPackageFile) -> int {
+        let known = self.homes.get().get(h)
+        if known != null { return known! }
+        let at = self.homes.get().length
+        self.homes.put(h, at)
+        at
+    }
+
+    fn round(gone: List<AvraGone>) -> AvraRound { AvraRound { gone: gone, next: self.next.get(), homes: self.homes.get().keys() } }
+}
+
+export impl AvraPackage {
+    /// What the symbol `symbol` asks of a program of this package whose entry reads the parts `parts`, through the instance
+    /// `wanted` what asks it wants: the definition that answers it and over which instance. None where nothing answers it.
+    /// One answer per symbol, shared by every entry that reads those parts.
+    @question
+    fn closure_site(parts: List<AvraPart>, symbol: AvraSymbol, wanted: AvraInstanced?) -> AvraClosureSite? {
+        let a? = asking_of(symbol, wanted, self.name, parts) else { return null }
+        let d = a.ask.definer
+        AvraClosureSite {
+            definer: d,
+            apart: a.ask.instance,
+            name: a.name,
+            instance: a.instance,
+            other: a.other(),
+            gathers: AvraPackage { name: d.package }.gathers_linked(d),
+        }
+    }
+
+    /// What the definitions the sites `sites` name, all of one file, go to in a program of this package whose entry reads
+    /// the parts `parts`: one that gathers does in the closure of the program `linking` names.
+    @question
+    fn round_gone(parts: List<AvraPart>, sites: List<Bytes>, linking: EngineLocation?) -> AvraRound {
+        let onward = AvraRoundNext.of()
+        let gone = [self.gone_to(parts, AvraClosureSite.from_saved(s)!, linking, onward) for s in sites]
+        onward.round(gone)
+    }
+
+    fn gone_to(
+        parts: List<AvraPart>,
+        site: AvraClosureSite,
+        linking: EngineLocation?,
+        onward: AvraRoundNext,
+    ) -> AvraGone {
+        let d = site.definer
+        let calls = AvraPackage { name: d.package }.piece_calls(d, site.instance, linking)
+        AvraGone {
+            definer: definer_id(d),
+            next: self.sites_asked(parts, calls.asks, calls.wanted).map(onward.place),
+            grows: calls.grows,
+            widest: widest_wanted(calls.wanted),
+            units: calls.units,
+            hosted: calls.hosted,
+            refused: calls.refused,
+        }
+    }
+
+    /// The definition each of the symbols `asks` that anything answers asks, `wanted` the instances what asks them wants.
+    fn sites_asked(parts: List<AvraPart>, asks: List<AvraSymbol>, wanted: List<AvraInstanced>) -> List<
+        AvraClosureSite,
+    > {
+        mut instances: Map<AvraSymbol, AvraInstanced> = {}
+        for w in wanted { instances.set(w.symbol, w) }
+        [s! for a in asks for s in [self.closure_site(parts, a, instances.get(a))] if s != null]
+    }
+
+    /// Where a walk of a program of this package begins: what its entry asks, as a round says it.
+    fn round_begun(parts: List<AvraPart>, asks: List<AvraSymbol>, wanted: List<AvraInstanced>) -> AvraRound {
+        let onward = AvraRoundNext.of()
+        for s in self.sites_asked(parts, asks, wanted) { let _ = onward.place(s) }
+        onward.round([])
+    }
+}

@@ -1,0 +1,162 @@
+//! Typing rules: one homogeneous-operand law (`op_over`) — both
+//! sides `want`, or each PRESENT wrong side speaks; `==`/`!=` want
+//! MATCHING operands. An Error operand ABSORBS everywhere — its
+//! cause was diagnosed where it happened; the wording lives here
+//! with the operators.
+use core.{ExprId, BinOp, Type, TypeId, op_symbol, DeclId}
+use features.{EnumSig, this_is, no_variant_read_of, build_a_record, nothing}
+use diagnostics.{Voice, refusal, said_as}
+
+/// Whether `op` is in the bitwise band.
+export fn in_band(op: BinOp) -> bool {
+    match op { .BitAnd or .BitOr or .BitXor or .Shl or .Shr -> true, rest -> false }
+}
+
+/// Whether a shape IS the scalar an operator wants — the three the
+/// operators speak.
+fn wears(sh: Type, want: Type) -> bool {
+    match want {
+        .Int -> sh is .Int,
+        .Float -> sh is .Float,
+        .Bool -> sh is .Bool,
+        .Str -> sh is .Str,
+        .Ptr or .Bytes or .List(_) or .Cell(_) or .Task(_) or .Tasks or .Struct(_, _) or .Enum(_, _) or .Res(_, _) or .App(_, _, _) or .TypeName(_, _) or .Var(_, _, _) or .Dyn(_, _) or .Fn(_, _, _) or .Opt(_) or .Null or .EmptyList or .Error or .Void or .Map(_, _) or .EmptyMap or .Union(_) or .Range -> false,
+    }
+}
+
+// ── The voices ──
+
+/// `[…]` on a value of `found`, which is no list.
+export fn unindexable(found: string) -> Voice {
+    Voice {
+        message: "`[...]` indexes a `List`, found `${found}`",
+        label: this_is(found),
+        help: "`[…]` reads a list — a map answers `.get(key)`, and text answers `.substring(lo, hi)`",
+    }
+}
+
+/// `[…]` on a `string`, whose elements are a view's.
+export fn text_unindexable() -> Voice {
+    Voice {
+        message: "an `int` names no place in a `string` — its elements are a view's",
+        label: this_is("string"),
+        help: "name the view: `s.bytes().at(i)` reads an octet, `s.chars()[i]` the code point `i` steps in, `s.substring(i, j)` a slice",
+    }
+}
+
+/// An index holding `found`, which is no `int`.
+export fn unplaced_index(found: string) -> Voice {
+    Voice {
+        message: "an index is an `int`, found `${found}`",
+        label: "this decides the position",
+        help: "an index is a position — `xs[0]` is the first, `xs[xs.length - 1]` the last",
+    }
+}
+
+/// A read through the name of the record `owner`, which holds no variant.
+export fn record_not_enum(owner: string) -> Voice {
+    Voice {
+        message: "`${owner}` is a record, not an enum",
+        label: "read here",
+        help: build_a_record(owner),
+    }
+}
+
+/// The variant `name` of `tname`, which carries `carried`, named without it.
+export fn variant_named_bare(tname: string, name: string, carried: string) -> Voice {
+    Voice {
+        message: "`${tname}.${name}` carries `${carried}`",
+        label: "named without it here",
+        help: "write `${tname}.${name}(<value>)`",
+    }
+}
+
+/// An operand of `op`, which needs `want` on both sides, holding `found`.
+export fn operand_needed(op: string, want: string, found: string) -> Voice {
+    Voice {
+        message: "`${op}` needs `${want}` operands, found `${found}`",
+        label: this_is(found),
+        help: "give the operand the type the operator needs — `.length` measures text and lists, and interpolation makes text of a number",
+    }
+}
+
+/// `!` over a value of `found`, which is no `bool`.
+export fn unnegated(found: string) -> Voice {
+    Voice {
+        message: "`!` negates a `bool`, found `${found}`",
+        label: this_is(found),
+        help: "`!` negates a `bool` — test a nullable with `v != null`, a number with `n == 0`",
+    }
+}
+
+/// `op` between two `null`s, whose answer never moves.
+export fn always_absent(op: string) -> Voice {
+    Voice {
+        message: "both sides are always absent, so `${op}` always answers",
+        label: "always absent",
+        help: "write the answer alone",
+    }
+}
+
+/// `op null` beside a value of `found`, which is never absent.
+export fn null_unasked(op: string, found: string) -> Voice {
+    Voice {
+        message: "`${op} null` asks a nullable, this is `${found}`",
+        label: this_is(found),
+        help: "`${found}` is never absent — drop the comparison",
+    }
+}
+
+/// `op` choosing by a value of `ty`, whose type is read and never chosen by.
+export fn chosen_by(op: string, ty: string) -> Voice {
+    Voice {
+        message: "a `${ty}` is read, never chosen by — `${op}` decides on it here",
+        label: "chosen by here",
+        help: "read it — print it, interpolate it — and hold what would differ by it as a value of its own",
+    }
+}
+
+/// `op` between a value of `left` and one of `right`, two types.
+export fn sides_unmatched(op: string, left: string, right: string) -> Voice {
+    Voice {
+        message: "`${op}` compares matching types, found `${left}` and `${right}`",
+        label: this_is(right),
+        help: "compare two values of one type — convert one side, or compare a field of each",
+    }
+}
+
+/// An operand of `found`, the shape the name `named` stands over, beside one wearing it.
+export fn shape_mixed(named: string, found: string) -> Voice {
+    Voice {
+        message: "an operand of `${named}` meets `${found}` — a named type never mixes with its shape",
+        label: this_is(found),
+        help: "`${named}` is its own type — a value of its shape crosses by construction",
+    }
+}
+
+/// An operand of `found`, a name, beside one wearing the name `named`.
+export fn two_named(named: string, found: string) -> Voice {
+    Voice {
+        message: "`${named}` and `${found}` are two types — a named type never mixes with another",
+        label: this_is(found),
+        help: "a named type is its own type — `Name(value)` crosses in and `.of` reads its shape out",
+    }
+}
+
+/// A shift by `count`, a literal past what an `int` holds.
+export fn shift_out_of_range(count: int) -> Voice {
+    Voice {
+        message: "a shift count must be between 0 and 63, this is ${count}",
+        label: "shifted by this",
+        help: "an `int` is 64 bits, so a wider shift has no answer to give",
+    }
+}
+
+/// A run of bitwise operators mixing `first` with `second`.
+export fn bitwise_mixed(first: string, second: string) -> Voice {
+    Voice {
+        message: "`${first}` and `${second}` in one expression have no agreed order",
+        label: "two bitwise operators in one run",
+        help: "write parentheses to say which binds first — `(a | b) & c`",
+    }
+}

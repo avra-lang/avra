@@ -1,0 +1,80 @@
+//! WHAT A STATIC'S BODY READS OF ITS IMPL'S TYPE PARAMETERS: each place a type a block writes names, so a static is
+//! generic over a parameter its call writes even where its signature names none. Asked of the defining declaration's
+//! meant tree, never of a file typed, so no lowering asks typing and brings a derived type back empty.
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxHead, SyntaxTree}
+use avra.{AvraBlock, AvraFn_, parse_avra_rule_id_ty}
+use items.{
+    AvraSymbol,
+    avra_home_of,
+    avra_spelled,
+    impl_bound,
+    impl_instance_at,
+    params_of,
+    statements,
+    written_scheme,
+}
+use package.{AvraPackage, defining}
+
+export impl AvraPackage {
+    /// The places among the impl's type parameters the body of the static `symbol` names in a type, once each: none
+    /// where it has no body or the parameter is never written. Asked once for each static, so one derivation serves
+    /// every call.
+    @question
+    fn body_reads_of(symbol: AvraSymbol) -> List<int> {
+        let head? = symbol.head else { return [] }
+        let d? = defining(symbol, self.name).first() else {
+            let home = symbol.package ?? avra_home_of(head)?.package ?? self.name
+            if home != self.name { return AvraPackage { name: home }.body_reads_of(symbol) }
+            return []
+        }
+        let owner = AvraPackage { name: d.package }
+        let t = owner.meant_reading(d.file, owner.definition_texts(d)).tree
+        let placed = owner.placed(d.file)
+        local_body_reads(t, symbol, placed.head, placed.renamed.has) ?? []
+    }
+}
+
+/// The fn `name` the block `b` declares, none where it declares none.
+fn fn_named(b: AvraBlock?, name: string) -> AvraFn_? {
+    for m in b?.stmt() ?? [] {
+        let f? = m.decl()?.fn_() else { continue }
+        if (f.word()?.written() ?? "") == name { return f }
+    }
+    null
+}
+
+/// The places among `params` each type the body of `f` writes names, once each: none for a fn with no body.
+fn body_reads(f: AvraFn_, params: List<string>) -> List<int> {
+    let b? = f.block() else { return [] }
+    let t = b.tree
+    [i for x in (b.at - t.size(b.at) + 1)..(b.at + 1) if t.rule_of(x) == parse_avra_rule_id_ty
+        for i in written_scheme(avra_spelled(t, x, params), params).ty.params()]
+        .distinct()
+}
+
+/// The body-read places of the static `symbol` a file's meant tree `t` declares, each name it writes placed by `placed` and a
+/// type where `types` says so; null where `t` declares no such member (so the caller may ask another file).
+export fn local_body_reads(
+    t: SyntaxTree,
+    symbol: AvraSymbol,
+    placed: fn(string) -> SyntaxHead?,
+    types: fn(string) -> bool,
+) -> List<int>? {
+    let owner = symbol.head?.name() ?? ""
+    let name = symbol.member ?? ""
+    for s in statements(t) {
+        let decl? = s.decl() else { continue }
+        let tr = decl.trait_()
+        if tr != null && tr.name() == owner {
+            let f? = fn_named(tr.block(), name) else { continue }
+            return body_reads(f, params_of(tr.tparams()))
+        }
+        let i? = decl.impl_() else { continue }
+        let i_owner = (i.target() ?? i.head())?.ident()?.written() ?? ""
+        if i_owner != owner || impl_instance_at(t, i.at, placed, types) != symbol.on { continue }
+        let f? = fn_named(i.block(), name) else { continue }
+        return body_reads(f, impl_bound(i, types))
+    }
+    null
+}

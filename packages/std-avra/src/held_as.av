@@ -1,0 +1,231 @@
+//! WHETHER A SEAT TAKES WHAT A VALUE HOLDS: a list's items, a map's values, a record's fields. Each was laid out when the value
+//! was made. Where the two types lay them out alike the value stands as it is: `List<int>` as `List<int?>`, absence being the
+//! cell's own mark. Where they do not, one of the seat's type is made of it (`converted.av`): `List<Dog>` as
+//! `List<dyn Animal>`, whose items stand beside a method table. What two names write — a cell, a `state` field, the place a
+//! `mut` seat is handed — is one type under both, for a second one would miss the other's writes; so is a map's key, filed by
+//! what it is; a union tells its members by their types, so each is a member, or turns into one alone.
+//!
+//! COST: one walk of the two types, a layout asked of each part where they part.
+use @std.syntax.{FN, NULLABLE, SPREAD, SyntaxHead, SyntaxType, UNION, VOID, head_named, made_type}
+use features.equality.lowers.{AvraLaying as EqualityLaying}
+use features.generics.voices.{held_otherwise}
+use items.{AvraVoice, MUT_HEAD, STATE_HEAD, avra_shown}
+use layouts.{
+    AvraLaying,
+    DYN_HEAD,
+    LIST,
+    MAP,
+    RESULT_HEAD,
+    SHARED,
+    avra_defaulted,
+    avra_keys,
+    avra_layout,
+    avra_seat_stated,
+    avra_seat_writes_through,
+    avra_unmarked,
+    union_holds,
+    union_members,
+}
+use places.{AvraLayers}
+use tasks_held.{TASK}
+use types.{AvraRelation, avra_lifts}
+
+/// The relation a value asks of the seat it fills, both of one constructor: what it holds stands as the seat reads it.
+export const HELD: string = "held"
+
+/// How many types deep two are walked before they are taken as laid out otherwise: a type that grows as it nests has no
+/// last part.
+const DEEPEST: int = 40
+
+/// A type a value was made as, and the type of the seat it stands in.
+type AvraStanding = { made: SyntaxType, seat: SyntaxType }
+
+/// HELD: whether a seat takes what a value holds, and what is said where it does not.
+export fn held_relation() -> AvraRelation { AvraRelation { holds: (l, t, of) -> l.held_as(t, of), voice: held_otherwise } }
+
+/// The type of the place a seat of `t` writes, marked `mut` or `state`, itself or as what a nullable holds; none for a
+/// seat that only reads.
+export fn avra_written_type(t: SyntaxType) -> SyntaxType? {
+    if !avra_seat_writes_through(t) && !avra_seat_stated(t) { return null }
+    let into = if t.head() == NULLABLE { made_type(NULLABLE, t.args()[0].args()) } else { t.args()[0] }
+    avra_defaulted(into) ?? into
+}
+
+/// Whether the seat `t` is a `mut T?`, which writes inside what is there and never takes it away.
+fn writes_inside(t: SyntaxType) -> bool { t.head() == NULLABLE && t.args()[0].head() == MUT_HEAD }
+
+/// What a caller of the fn seat `want` hands a fn whose seat is `own`: a value only read, where `own` writes nothing.
+fn handed(want: SyntaxType, own: SyntaxType) -> SyntaxType { if avra_seat_writes_through(own) { want } else { avra_unmarked(want) } }
+
+export impl AvraLayers {
+    /// Whether what a value of `t` holds stands as `of` reads it, or is made anew so: none where a part of either is still
+    /// open, or a type no layer can read.
+    fn held_as(t: SyntaxType, of: SyntaxType) -> bool? {
+        if t == of || of.head() == UNION && union_holds(of, t) { return true }
+        if self.untold(t, of) { return null }
+        self.laying().turns_as(t, of, [])
+    }
+
+    /// Whether a place of `t`, handed to the seat `of`, reads right once the seat wrote it; none where nothing here can
+    /// tell, and true of a seat that writes nothing.
+    fn written_as(t: SyntaxType, of: SyntaxType) -> bool? {
+        let into? = avra_written_type(of) else { return true }
+        if self.untold(t, into) { return null }
+        let laying = self.laying()
+        if laying.one_type(t, into) { return true }
+        writes_inside(of) && laying.one_type(t, into.args()[0]) && laying.alike(t, into, false)
+    }
+
+    /// Why a value of `t` fills no seat of `of`, both of one constructor; none where the seat takes what it holds, and
+    /// where nothing here can tell.
+    fn held_apart(t: SyntaxType, of: SyntaxType) -> AvraVoice? {
+        if self.held_as(t, of) == false { held_otherwise(avra_shown(t), avra_shown(of)) } else { null }
+    }
+
+    /// `held_apart` of what the two are past the names they wear and past an absence only the seat takes; none where they are
+    /// of two constructors, which a value is lifted between.
+    fn held_within(t: SyntaxType, of: SyntaxType) -> AvraVoice? {
+        let laying = self.laying()
+        let made = laying.seen(t)
+        let seat = laying.seen(of)
+        let wanted = if made.nullable() || !seat.nullable() { seat } else { laying.seen(seat.args()[0]) }
+        if made.head() == wanted.head() { self.held_apart(made, wanted) } else { null }
+    }
+
+    /// Whether a part of either type is still open, or a type no layer can read.
+    fn untold(t: SyntaxType, of: SyntaxType) -> bool { [t, of].any((x) -> x.open() || x.heads().any((h) -> self.any(h, it.hidden))) }
+}
+
+export impl AvraLaying {
+    /// Whether `a` and `b` are one type to what lies in memory, each seen through its names at every depth, the members of a
+    /// union in any order.
+    fn one_type(a: SyntaxType, b: SyntaxType) -> bool {
+        let x = self.seen(a)
+        let y = self.seen(b)
+        when {
+            x == y -> true
+            x.head() == null || x.head() != y.head() || x.args().length != y.args().length -> false
+            x.head() == UNION -> union_holds(x, y) && union_holds(y, x)
+            _ -> !x.args().is_empty() && (0..x.args().length).all((i) -> self.one_type(x.args()[i], y.args()[i]))
+        }
+    }
+
+    /// Whether a value of `t` stands as one of `of`, inside the pairs `met`: it is laid out alike — in cells where it is
+    /// `kept` in another value, in registers where it is handed over itself — and so is each value it holds. Nothing reads
+    /// a value kept as `void`, so any stands there; two types nothing lifts between are a clash, which typing says where
+    /// it stands.
+    fn stands_as(t: SyntaxType, of: SyntaxType, kept: bool, met: List<AvraStanding>) -> bool {
+        let made = self.seen(t)
+        let seat = self.seen(of)
+        let here = AvraStanding { made: made, seat: seat }
+        when {
+            self.one_type(made, seat) || kept && seat.head() == head_named(VOID) || met.contains(here) -> true
+            met.length == DEEPEST -> false
+            avra_written_type(made) != null || avra_written_type(seat) != null -> false
+            seat.head() == UNION -> made.head() == UNION && union_holds(seat, made)
+            made.head() == seat.head() -> !self.is_place(made) && self.alike(made, seat, kept) && self.parts_stand(made, seat, kept, met.concat([here]))
+            seat.head() == NULLABLE -> self.alike(made, seat, kept) && self.stands_as(made, seat.args()[0], kept, met)
+            avra_lifts().any(it.into.head() == seat.head()) -> self.alike(made, seat, kept)
+            _ -> true
+        }
+    }
+
+    /// Whether a value of `t` fills a seat of `of`, inside the pairs `met`: it stands as one, or one is made of it, each part
+    /// filling the part it meets.
+    fn turns_as(t: SyntaxType, of: SyntaxType, met: List<AvraStanding>) -> bool {
+        let made = self.seen(t)
+        let seat = self.seen(of)
+        let here = AvraStanding { made: made, seat: seat }
+        when {
+            self.stands_as(made, seat, false, []) || met.contains(here) -> true
+            met.length == DEEPEST || avra_written_type(made) != null || avra_written_type(seat) != null -> false
+            seat.head() == NULLABLE -> self.turns_as(if made.nullable() { made.args()[0] } else { made }, seat.args()[0], met)
+            made.head() == UNION -> false
+            made.head() == SPREAD && seat.head() == SPREAD -> self.turns_as(made.args()[0], seat.args()[0], met)
+            seat.head() == UNION -> union_members(seat).any((m) -> self.one_type(made, m)) || self.member_apart(made, seat, met) != null
+            made.head() == seat.head() -> self.parts_turn(made, seat, met.concat([here]))
+            seat.head() == RESULT_HEAD -> self.turns_as(made, seat.args()[0], met)
+            _ -> seat.head() == DYN_HEAD
+        }
+    }
+
+    /// Whether a value of `own` is made anew where it fills the seat `t`: the two are of one constructor, past an absence the
+    /// seat takes, or one member of the seat's union is, and what the value holds does not stand as the seat reads it. A
+    /// list spread is joined item by item into what takes it, so none is made of it.
+    fn remade(own: SyntaxType, t: SyntaxType) -> bool {
+        let made = self.seen(own)
+        let seat = self.seen(t)
+        when {
+            seat.nullable() -> self.remade(if made.nullable() { made.args()[0] } else { made }, seat.args()[0])
+            made.head() == UNION || made.head() == SPREAD -> false
+            seat.head() == UNION -> self.member_apart(made, seat, []) != null
+            _ -> made.head() == seat.head() && !self.stands_as(made, seat, false, [])
+        }
+    }
+
+    /// Whether each part values of `made` and `seat`, two types of one constructor, hold turns into the other's: a fn is
+    /// handed its seats, the other way about; a map's keys stand as they are; a value two names write never turns.
+    fn parts_turn(made: SyntaxType, seat: SyntaxType, met: List<AvraStanding>) -> bool {
+        let head? = made.head() else { return false }
+        if head == MAP && !(avra_keys(made.args()[0], self) == avra_keys(seat.args()[0], self) && self.stands_as(made.args()[0], seat.args()[0], true, [])) { return false }
+        if self.is_place(made) || self.states_apart(head, made, seat) { return false }
+        if self.laid(head) == null && ![FN, LIST, MAP, RESULT_HEAD, TASK].contains(head) { return false }
+        let have = self.held_types(head, made)
+        let want = self.held_types(head, seat)
+        let last = have.length - 1
+        have.length == want.length && (0..have.length).all((i) -> if head == FN && i < last { self.turns_as(handed(want[i], have[i]), have[i], met) } else { self.turns_as(have[i], want[i], met) })
+    }
+
+    /// The member of the union `seat` a value of `made` is made anew as: the one of its constructor it turns into; none where
+    /// it is a member as it is, or two would take it.
+    fn member_apart(made: SyntaxType, seat: SyntaxType, met: List<AvraStanding>) -> SyntaxType? {
+        let members = union_members(seat)
+        if members.any((m) -> self.one_type(made, m)) { return null }
+        let near = members.filter((m) -> self.seen(m).head() == made.head() && self.turns_as(made, m, met))
+        if near.length == 1 { near[0] } else { null }
+    }
+
+    /// Whether what values of `made` and `seat`, two types of one constructor, hold stands alike: a fn hands its answer over
+    /// and is handed its seats, the other way about; a nullable is what it holds; any other value keeps its parts.
+    fn parts_stand(made: SyntaxType, seat: SyntaxType, kept: bool, met: List<AvraStanding>) -> bool {
+        let head? = made.head() else { return true }
+        if head == MAP && avra_keys(made.args()[0], self) != avra_keys(seat.args()[0], self) || self.states_apart(head, made, seat) { return false }
+        let have = self.held_types(head, made)
+        let want = self.held_types(head, seat)
+        if have.length != want.length { return false }
+        let last = have.length - 1
+        (0..have.length)
+            .all((i) -> if head == FN && i < last { self.seat_stands(want[i], have[i], met) } else { self.stands_as(have[i], want[i], if head == NULLABLE { kept } else { head != FN }, met) })
+    }
+
+    /// Whether a fn's seat `own` takes what a caller of the seat `want` hands it, as it is: a caller that reads the seat back
+    /// from registers is answered it only by a fn that writes it.
+    fn seat_stands(want: SyntaxType, own: SyntaxType, met: List<AvraStanding>) -> bool {
+        let read = handed(want, own)
+        (read == want || (avra_layout(read, self)?.pointer() ?? false)) && self.stands_as(read, own, false, met)
+    }
+
+    /// The type of each part a value of `t`, headed `head`, holds: a declared type's fields or payloads, else what the
+    /// language's own type is over.
+    fn held_types(head: SyntaxHead, t: SyntaxType) -> List<SyntaxType> { if self.laid(head) == null { t.args() } else { self.value_parts(t, null).map(it.type) } }
+
+    /// Whether a `state` field of the record `head` holds another type in `a` than in `b`: one box both write.
+    fn states_apart(head: SyntaxHead, a: SyntaxType, b: SyntaxType) -> bool {
+        (self.fields_of(head) ?? []).any((f) -> {
+            if !f.stated() { return false }
+            let x? = f.type_in(a) else { return false }
+            let y? = f.type_in(b) else { return false }
+            !self.one_type(x, y)
+        })
+    }
+
+    /// Whether a value of `t` is a place, which two names reaching it both write.
+    fn is_place(t: SyntaxType) -> bool { avra_layout(t, self)?.same(SHARED) ?? false }
+
+    /// Whether the two types lay a value out alike: never, where one has no layout yet, as a type parameter has none.
+    fn alike(t: SyntaxType, of: SyntaxType, kept: bool) -> bool {
+        let laid? = avra_layout(t, self) else { return false }
+        let wanted? = avra_layout(of, self) else { return false }
+        if kept { laid.at_rest().same(wanted.at_rest()) } else { laid.same(wanted) }
+    }
+}

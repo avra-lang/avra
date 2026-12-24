@@ -1,0 +1,79 @@
+// A commit's sources: found by the start of its hash where git is not, and laid whole or not at all.
+use @std.io.{env, exists, make_dirs, removed_tree, text_at}
+use @std.path.{joined_path}
+use commands.steps.{printed, run_of}
+use runs.commit.{WispCommit, compiler_local_path}
+
+const ONE = "1234567890123456789012345678901234567890"
+const OTHER = "1234567999999999999999999999999999999999"
+
+/// An empty tree of its own.
+fn tree(name: string) -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/commit-spec/${name}")
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    at
+}
+
+/// The commit `word` names where `stand` do, or why none.
+fn found(name: string, stand: List<string>, word: string) -> string {
+    let at = tree(name)
+    for s in stand { let _ = make_dirs(joined_path(at, "build/commits/${s}")) }
+    match WispCommit.standing(at, word) { .Ok(c) -> c.of, .Err(why) -> why }
+}
+
+/// A shell's `line` run in `at` over `given`: whether it ended well.
+fn ran(at: string, line: string, reads: string) -> bool {
+    let asked = run_of("sh", ["-c", line]) catch { return false }
+    printed(asked with { cwd: at, stdin: .Text(reads) }) is .Ok
+}
+
+/// An archive of one file, as text.
+fn archive(at: string) -> string {
+    let _ = make_dirs(joined_path(at, "from/packages"))
+    let _ = ran(at, "echo held > from/packages/a", "")
+    let asked = run_of("sh", ["-c", "tar czf - -C from packages | base64"]) catch { return "" }
+    printed(asked with { cwd: at }) catch ""
+}
+
+spec "a commit's sources" {
+    then "are found by the start of the hash" { found("one", [ONE], "1234567") == ONE }
+    then "are not found by a start two share, one too short, another's, or one under way" {
+        [
+            found("two", [ONE, OTHER], "1234567"),
+            found("short", [ONE], "12"),
+            found("none", [ONE], "abcdef01"),
+            found("way", ["${ONE}.next"], "1234567"),
+        ]
+            .all(it.contains("--with-commit"))
+    }
+    then "are laid where they are looked for, and another commit's let go" {
+        let at = tree("laid")
+        let sent = archive(at)
+        let first = ran(at, WispCommit(OTHER).laying(), sent)
+        first &&
+            ran(at, WispCommit(ONE).laying(), sent) &&
+            ran(at, WispCommit(ONE).asking(), "") &&
+            !ran(at, WispCommit(OTHER).asking(), "") &&
+            text_at(joined_path(at, "${WispCommit(ONE).dir()}/packages/a")) ?? "" == "held\n"
+    }
+    then "keep each commit's built compiler across sends, its sources let go" {
+        let at = tree("kept")
+        let sent = archive(at)
+        let built = compiler_local_path(at, WispCommit(ONE))
+        ran(at, WispCommit(ONE).laying(), sent) &&
+            ran(
+                at,
+                "mkdir -p ${joined_path(at, "build/commits/.kept/${WispCommit(ONE).of}")} && echo built > ${built}",
+                "",
+            ) &&
+            ran(at, WispCommit(OTHER).laying(), sent) &&
+            exists(built) &&
+            !exists(joined_path(at, WispCommit(ONE).dir()))
+    }
+    then "cut short, do not stand" {
+        let at = tree("cut")
+        !ran(at, WispCommit(ONE).laying(), archive(at).substring(0, 40)) &&
+            !ran(at, WispCommit(ONE).asking(), "")
+    }
+}

@@ -1,0 +1,116 @@
+//! Native code from the IR: the memory pass places what each scope owes, then LLVM emits each body. A program
+//! reaches it as layouts alone — no compiler's types — so any front end that lowers to `@std/ir` builds natively.
+use @std.io.{env}
+use @std.ir.{Ins, Layout, Reg, RtSig, Static}
+
+/// One lowered body: its instructions in order and each register's layout, by its index. For a fn the first
+/// `seats.length` registers are its parameters, and `gives` is the register its answer leaves by.
+export type Body = {
+    name: string,
+    gives: Reg?,
+    ins: List<Ins>,
+    layouts: List<Layout> = [],
+    seats: List<Layout> = [],
+    answer: Layout? = null,
+    /// Instantiations may be emitted by more than one object.
+    weak: bool = false,
+    /// Where a task's body was written, `file:line`; none for a body that is no task's.
+    site: string? = null,
+    /// The file the body was written in, spelled; none for a body no file holds.
+    home: string? = null,
+    /// The bucket past the program's own it falls in.
+    apart: int? = null,
+    /// Its parameters' marks: what a caller reads to hand an argument over.
+    marks: List<SeatMark> = [],
+    /// A host fn's own: a symbol of the host seam stands for it, `host`, or its own name where that names none.
+    hosted: bool = false,
+    host: string? = null,
+    /// Whether its first act notes, for the question being worked out, that its unit ran (ran.av).
+    noted: bool = false,
+    /// Whether its code reads the whole program, so it stands in a module apart.
+    program_wide: bool = false,
+    /// Whether the body writes no cell.
+    writes_no_cell: bool = false,
+    /// Whether each of its instructions runs at most once in a process: no optimizer works on it, and what it calls stays called.
+    once: bool = false,
+}
+
+/// A package of the closure that owns native code: its manifest name, its library's stem, and the externs it declares.
+export type LinkedPackage = { name: string, library: string?, externs: List<string> = [], wasm: bool = false }
+
+/// A program to emit: its bodies, its entry, the externs it declares, the libraries it links, its static data, and the
+/// closer of each resource it opens.
+export type Lowered = {
+    fns: List<Body>,
+    entry: Body,
+    externs: List<RtSig>,
+    libraries: List<LinkedPackage> = [],
+    statics: List<Static>,
+    diagnostics: List<string> = [],
+    closers: List<string> = [],
+    /// Whether a map keyed by a word is met in line (mapped_emit.av): an optimized module.
+    in_line: bool = false,
+}
+
+/// A seat's promises: written `mut`/`const`, and `consumed` where the callee owns what it is handed.
+export type SeatMark = { mutable: bool, settled: bool, state: bool = false, unshared: bool = false, consumed: bool = false }
+
+/// Whether seat `j` of `marks` consumes what it is handed; an unmarked seat borrows.
+export fn consumed_mark(marks: List<SeatMark>, j: int) -> bool { marks.get(j)?.consumed ?? false }
+
+/// Why a value took a count of its own where a move at its last use would take none.
+export enum MoveDecline {
+    /// Its last reads stand in sibling arms of a region a loop runs again, and the next turn reads it.
+    LoopCarried
+    /// It is a parameter, borrowed from the caller: the arm that keeps it takes a count of its own.
+    Borrowed
+    /// An arm yields it, or a view riding it, so the scope holds it past the region.
+    YieldedView
+}
+
+/// Why a borrowed read took its owned twin.
+export enum BorrowDecline {
+    /// A call it is read across is handed only scalars, and its callee may write a cell.
+    CalleeMayWrite
+}
+
+/// A technique the memory pass declined, and why.
+export enum Declined {
+    Move(why: MoveDecline)
+    Borrow(why: BorrowDecline)
+}
+
+/// A technique declined at the instruction `at` of a body, by its place.
+export type InsDeclined = { at: int, declined: Declined }
+
+/// Whether the environment switch `name` is on: set to anything but `0`, or `on` where unset.
+export fn switched(name: string, on: bool) -> bool {
+    let v? = env(name) else { return on }
+    v != "0"
+}
+
+/// A statement that does nothing: the arm of a match with nothing to say.
+export fn nothing() {}
+
+/// The tag a nullable scalar's cell holds where no value is there.
+export const absent_tag: int = -1
+
+/// `xs` last first.
+export fn reversed<T>(xs: List<T>) -> List<T> { [xs[xs.length - 1 - i] for i in 0..xs.length] }
+
+/// A text's fold: its bytes eight to a word, the tail byte by byte, then its length — the same in every process.
+export fn text_fold(text: string) -> int {
+    let n = text.length
+    let words = [avra_str_word_at(text, i * 8) for i in 0..n / 8]
+    let tail = [text.char_code(i) for i in n / 8 * 8..n]
+    fold_mix(words.concat(tail).fold(0, (h, v) -> fold_mix(h, v)), n)
+}
+
+fn fold_mix(h: int, v: int) -> int {
+    let nv = v % 1000000007
+    (h * 131 + if nv < 0 { nv + 1000000007 } else { nv } + 7) % 1000000007
+}
+
+extern fn avra_str_word_at(s: string, at: int) -> int
+
+extern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes

@@ -1,0 +1,203 @@
+// A planned walk answers what the scan would: heads made at random from a seed, each written over a relation whose marks
+// let the compiler ask a lookup and over a twin with none, are built into one program, which runs both and tells every
+// head whose rows, traps or effects differ.
+use tested.{standing}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.process.{cmd, inherited, tool}
+use generators.{STD_ROOT}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n"
+
+/// How many heads a program holds.
+const HEADS: int = 150
+
+/// What the heads read: a relation's rows, its lookups counted, and its twin with no marks.
+const READ: List<string> = [
+    "use @std.meta.{contained, plans, plans_all}",
+    "enum Shade { Red, Green }",
+    "type Want = { tag: string }",
+    "type Item = { tag: string, shade: Shade, labels: List<string>, n: int }",
+    "type Plain = { tag: string, shade: Shade, labels: List<string>, n: int }",
+    "const WANT: string = \"b\"",
+    "once fn looked() -> Cell<int> { Cell.new(0) }",
+    "fn asked(xs: List<Item>) -> List<Item> {",
+    "    looked().set(looked().get() + 1)",
+    "    xs",
+    "}",
+    "impl Item {",
+    "    @plans_all",
+    "    static fn all(n: int) -> List<Item> { rows().take(n) }",
+    "    @plans(\"tag\")",
+    "    static fn by_tag(n: int, v: string) -> List<Item> { asked([r for r in rows().take(n) if r.tag == v]) }",
+    "    @plans(\"shade\")",
+    "    static fn by_shade(n: int, v: Shade) -> List<Item> { asked([r for r in rows().take(n) if r.shade == v]) }",
+    "    @plans(\"labels\")",
+    "    static fn by_label(n: int, v: string) -> List<Item> { asked([r for r in rows().take(n) if r.labels.contains(v)]) }",
+    "    @plans(\"n\")",
+    "    static fn by_n(n: int, v: int) -> List<Item> { asked([r for r in rows().take(n) if r.n == v]) }",
+    "}",
+    "impl Plain {",
+    "    static fn all(n: int) -> List<Plain> { [Plain { tag: r.tag, shade: r.shade, labels: r.labels, n: r.n } for r in rows().take(n)] }",
+    "}",
+    "fn seen(c: Cell<int>, n: int) -> bool {",
+    "    c.set(c.get() + 1)",
+    "    n != 1",
+    "}",
+    "fn picked(c: Cell<int>) -> string {",
+    "    c.set(c.get() + 1)",
+    "    \"a\"",
+    "}",
+    "fn turned(mut w: Want, n: int) -> int {",
+    "    w.tag = \"b\"",
+    "    n",
+    "}",
+    "type Given = { box: Want, tags: List<string>, zero: int, two: int }",
+    "let given = Given { box: Want { tag: \"a\" }, tags: [], zero: 0, two: 2 }",
+    "alias Head = fn(Cell<int>, Given) -> List<int>",
+    "fn told(head: Head, given: Given) -> string {",
+    "    let c = Cell.new(0)",
+    "    let rows = match contained(() -> head(c, given)) { .Ok(xs) -> xs.map(\"\${it}\").join(\",\"), .Err(_) -> \"trapped\" }",
+    "    \"\${rows} after \${c.get()}\"",
+    "}",
+]
+
+/// What a head asks before, beside or after its key, the row `r`.
+const ASIDES: List<string> = [
+    "r.n > 1",
+    "r.n != 2",
+    "6 / r.n > 1",
+    "seen(c, r.n)",
+    "given.tags.length > 0",
+    "!(r.n == 1)",
+    "(r.n > 0 || r.tag == \"a\")",
+    "given.tags[r.n] == \"a\"",
+]
+
+/// What a head asks a lookup could answer, or would trap, act or answer wrongly asked early.
+const KEYS: List<string> = [
+    "r.tag == \"a\"",
+    "WANT == r.tag",
+    "r.tag == given.box.tag",
+    "r.shade == Shade.Red",
+    "r.labels.contains(\"x\")",
+    "r.n == given.two",
+    "r.tag == w.tag",
+    "r.tag == given.tags[0]",
+    "r.n == 6 / given.zero",
+    "r.tag == picked(c)",
+    "r.labels.contains(given.tags[0])",
+    "r.n == x",
+    "!(r.tag == \"a\")",
+    "0 - r.n == x",
+    "-r.n == x",
+    "(r.tag) == (\"a\")",
+]
+
+/// A run of numbers that look random, the same from one seed.
+type Dice = { at: int }
+
+impl Dice {
+    /// A number from 0 to one less than `n`.
+    mut fn next(n: int) -> int {
+        self.at = (self.at * 1103515245 + 12345) % 2147483648
+        self.at / 65536 % n
+    }
+
+    /// One of `xs`.
+    mut fn one(xs: List<string>) -> string { xs[self.next(xs.length)] }
+}
+
+/// A row of the relation.
+fn row(mut dice: Dice) -> string {
+    let labels = dice.one(["", "\"x\"", "\"x\", \"y\""])
+    "Item { tag: ${dice.one(["\"a\"", "\"b\""])}, shade: ${dice.one(["Shade.Red", "Shade.Green"])}, labels: [${labels}], n: ${dice.next(4)} }"
+}
+
+/// A head at random over the whole set of `REL`, as the body of a fn: its places bound or not, up to two asides about its
+/// key, and what each row makes.
+fn head(mut dice: Dice) -> string {
+    let placed = dice.next(3) == 0
+    let writes = dice.next(3) == 0
+    let made = if placed { "at * 10 + r.n + x" } else { "r.n + x" }
+    let before = [dice.one(ASIDES) for _i in 0..dice.next(3) % 2]
+    let after = [dice.one(ASIDES) for _i in 0..dice.next(2)]
+    let asked = before.concat([dice.one(KEYS)]).concat(after).join(dice.one([" && ", " if "]))
+    let bound = if placed { "at, r" } else { "r" }
+    "    ${if writes { "mut" } else { "let" }} w = Want { tag: \"a\" }\n    [${if writes { "turned(w, ${made})" } else { made }} for x in [${dice.one(["0", "0, 2"])}] for ${bound} in REL.all(${dice.next(6)}) if ${asked}]\n"
+}
+
+/// The fn `name` whose body is the head `h`.
+fn written_fn(name: string, h: string) -> string { "fn ${name}(c: Cell<int>, given: Given) -> List<int> {\n${h}}" }
+
+/// The program over the heads the seed `seed` makes: it says how many differ, each as written, and whether a tenth of them
+/// or more asked a lookup.
+fn source(seed: int) -> string {
+    mut dice = Dice { at: seed }
+    let rows = "fn rows() -> List<Item> { [${[row(dice) for _i in 0..5].join(", ")}] }"
+    let heads = [head(dice) for _i in 0..HEADS]
+    let fns = [f for i, h in heads for f in [written_fn("planned_${i}", h.replace("REL", "Item")), written_fn("scanned_${i}", h.replace("REL", "Plain"))]]
+    let judged = ["judged(${i}, planned_${i}, scanned_${i}, given)" for i in 0..HEADS]
+    READ
+        .concat([rows])
+        .concat(fns)
+        .concat(
+            [
+                "fn judged(i: int, planned: Head, scanned: Head, given: Given) -> string {",
+                "    let p = told(planned, given)",
+                "    let s = told(scanned, given)",
+                "    if p == s { \"\" } else { \"head \${i}: planned \${p}, scanned \${s}\" }",
+                "}",
+                "let wrong = [${judged.join(", ")}].filter(!it.is_empty())",
+                "println(\"\${wrong.length} differ, \${if looked().get() >= ${HEADS / 10} { \"many\" } else { \"few\" }} planned\")",
+                "for w in wrong { println(w) }",
+                "",
+            ],
+        )
+        .join("\n")
+}
+
+/// What the program over the heads of the seed `seed` says: each differing head beside its text.
+fn walked(seed: int) -> string {
+    let at = standing()
+    let root = "/tmp/avra3-planned-${this_process()}-${now_ms()}"
+    let written = source(seed)
+    let _ = make_dirs("${root}/src") catch ""
+    let _ = write_text("${root}/avra.toml", MANIFEST) catch ""
+    let _ = write_text("${root}/src/main.av", written) catch ""
+    let said = match said_of(at.compiler, ["build", root], at.std) {
+        .Ok(_) -> match said_of("${root}/build/p", [], at.std) { .Ok(s) -> s, .Err(e) -> e },
+        .Err(e) -> e,
+    }
+    let _ = removed_tree(root)
+    let differs = said.split("\n").filter(it.starts_with("head ")).map((l) -> "${l}\n${body_of(written, l)}")
+    said.split("\n").take(1).concat(differs).join("\n")
+}
+
+/// The planned fn the line `l` of the program `written` tells of, as written.
+fn body_of(written: string, l: string) -> string {
+    let named = "fn planned_${l.substring(5, l.index_of(":") ?? 5)}("
+    written.split("\nfn ").find((f) -> "fn ${f}".starts_with(named)) ?? named
+}
+
+/// What the program at `path` printed over `args`, its std root `std`; what it said on its error channel where it failed.
+fn said_of(path: string, args: List<string>, std: string) -> Result<string, string> {
+    let t = tool(path) catch e -> { return .Err(e.describe().message) }
+    match (cmd(t, args) with { env: inherited().with_var(STD_ROOT, std) }).outcome() {
+        .Ok(o) -> if o.exit is .Clean { .Ok(o.out.stdout) } else { .Err("`${path}` failed: ${o.out.stderr.trim()}") },
+        .Err(e) -> .Err(e.describe().message),
+    }
+}
+
+/// What the program of each of two seeds says, asked before the first case: a build's time is no case's.
+once fn walks() -> List<string> { [walked(1), walked(20261222)] }
+
+let _ = walks()
+
+spec "a head planned over a lookup, made at random, answers what the scan does" {
+    then "over the heads of one seed" { same(walks()[0], "0 differ, many planned") }
+    then "over the heads of another" { same(walks()[1], "0 differ, many planned") }
+}

@@ -1,0 +1,65 @@
+//! `verify` — the program here made again over an empty store and held to the provenance its build wrote beside it:
+//! the binary is what its source makes, or the question the two builds first part at is named.
+use @std.build.link.{build_definitions}
+use @std.cli.{CliResult, Runnable, command}
+use @std.engine.derivation.{EngineDerivation}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.hash.{hash}
+use @std.engine.store.{memory_store}
+use @std.io.{read_bytes}
+
+type Verifying = {}
+
+impl Runnable for Verifying {
+    fn run(_args: CliResult) -> int { building(verified) }
+}
+
+/// The exit of holding the program at `here` to its provenance: 0 where the program made again is the one beside it.
+fn verified(here: Here) -> int {
+    let path = "${here.root}/program"
+    let kept? = kept_derivation("${path}.provenance") else {
+        eprintln("avra2 verify: no provenance beside ${path} — `avra2 build` writes one")
+        return 1
+    }
+    let binary = match read_bytes(path) { .Ok(b) -> b, .Err(_) -> "".bytes() }
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(memory_store(), build_definitions())
+    let package? = here.build.entries[0].place.package() else {
+        eprintln("avra2 verify: the program stands in no package")
+        return 1
+    }
+    ctx.engine.place(package, here.root)
+    let fresh = here.build.derivation()
+    let derived = kept.digest() == fresh.digest()
+    let made = match here.build.linked() {
+        .Ok(h) -> h == hash(binary),
+        .Err(r) -> { return refused_said(r) },
+    }
+    if derived && made {
+        println(
+            "verified: ${path} is what its source makes — ${fresh.steps.length} steps, ${fresh.digest().spelled()}",
+        )
+        return 0
+    }
+    println("not verified: ${path} — ${unverified_because(kept, fresh, derived, made)}")
+    1
+}
+
+/// Why a program is not what its source makes: the binary differs where the derivations agree, or where they part.
+fn unverified_because(kept: EngineDerivation, fresh: EngineDerivation, derived: bool, made: bool) -> string {
+    if derived { return "its derivation holds, but the binary beside it isn't the one it makes" }
+    let apart? = kept.where_apart(fresh) else {
+        return "its derivation names other questions (${kept.steps.length} kept, ${fresh.steps.length} now)${if made { ", though the binary is the same" } else { "" }}"
+    }
+    "the builds first part at `${apart.query}` (${apart.question.spelled()})"
+}
+
+/// The derivation kept at `path`; none where there is none, or it doesn't read back.
+fn kept_derivation(path: string) -> EngineDerivation? {
+    match read_bytes(path) { .Ok(b) -> EngineDerivation.from_saved(b), .Err(_) -> null }
+}
+
+export command verify {
+    description: "Make the program here again over an empty store and hold it to the provenance beside it"
+    run: Verifying {}
+}

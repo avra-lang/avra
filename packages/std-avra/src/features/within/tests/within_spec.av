@@ -1,0 +1,111 @@
+// A `within`: its body runs in a one-turn loop under a deadline's scope, and an unwind inside it leaves the turn, never
+// the fn — so a cleanup that bounds its own wait with one is no unbounded cleanup.
+use @std.ir.{Ins}
+use @std.test.{same}
+use lowers.{AvraBuilt}
+use tests.prelude_support.{prelude_built, written_name}
+
+/// `@std/time` as far as a `within` reads it: a span, its milliseconds, and the deadline a block ran past.
+const TIME: string = "export type Duration = { ns: int }\n\nimpl Duration {\n    fn ms() -> int { self.ns / 1000000 }\n}\n\nexport type TimedOut = { after: Duration, at: List<int> }\n\nexport fn ms(n: int) -> Duration { Duration { ns: n * 1000000 } }\n"
+
+/// A fn that parks on a task it spawns, and the import of `ms`, before each program.
+const WAITS: string = "use @std.time.{ms}\n\nfn leaf(x: int) -> int { x + 1 }\nfn waits() -> int {\n    let t = spawn leaf(1)\n    t.await\n}\n"
+
+/// The program `entry` lowers to, beside `@std/time`.
+fn timed(entry: string) -> AvraBuilt { prelude_built("${WAITS}${entry}", {"@std.time": TIME}) }
+
+/// What the program `entry` refuses, `/` between.
+fn timed_refused(entry: string) -> string { timed(entry).refused.map(it.voice.said).join(" / ") }
+
+/// The kinds of the refusals the program `entry` draws, `/` between.
+fn timed_kinds(entry: string) -> string { timed(entry).refused.map(it.voice.kind?.word ?? "").join(" / ") }
+
+/// The deadline rows the entry of `entry` calls, in order.
+fn deadline_rows(entry: string) -> string {
+    let built = timed(entry)
+    let said = built.refused.map(it.voice.said).join(" / ")
+    "${[r for i in built.entry.ins for r in [row_called(i) ?? ""] if r.starts_with("avra_fiber_within")].join(", ")} — ${said}"
+}
+
+/// How the first unwind test after the call of `name` in the entry of `entry` leaves: `jump` out of a loop's turn, or
+/// `exit` from the fn.
+fn left_by(entry: string, name: string) -> string {
+    let u = timed(entry).entry
+    let at? = u.ins.find_index((i) -> fn_called(i) == name) else { return "no call of `${name}`" }
+    [w for i in u.ins.drop(at) for w in [exit_word(i) ?? ""] if w != ""].first() ?? "no exit"
+}
+
+/// The row the instruction `i` calls; none where it calls no row.
+fn row_called(i: Ins) -> string? {
+    match i { .CallRt(_, f, _) -> f, .CallRtVoid(f, _) -> f, rest -> null }
+}
+
+/// The fn the instruction `i` calls by name, as the program wrote it; none where it calls none.
+fn fn_called(i: Ins) -> string? {
+    match i { .Call(_, f, _) -> written_name(f), rest -> null }
+}
+
+spec "within — a deadline's scope" {
+    then "arms its scope and ends it" {
+        same(
+            deadline_rows("let r = within ms(10) { 1 }\n"),
+            "avra_fiber_within, avra_fiber_within_end — ",
+        )
+    }
+    then "a body answering nothing keeps no answer" {
+        same(
+            deadline_rows("let r = within ms(10) { println(\"x\") }\n"),
+            "avra_fiber_within, avra_fiber_within_end — ",
+        )
+    }
+    then "an unwind test inside it leaves its turn" {
+        same(left_by("let r = within ms(10) { waits() }\n", "waits"), "jump")
+    }
+    then "the same test outside one leaves the fn" {
+        same(left_by("let b = waits()\n", "waits"), "exit")
+    }
+    then "a cleanup whose wait a `within` of its own bounds is no unbounded cleanup" {
+        same(
+            timed_refused(
+                "fn f() -> int {\n    defer { let _ = within ms(10) { waits() } }\n    1\n}\nlet a = f()\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "within — its failure" {
+    then "is `@std/time`'s `TimedOut`, its fields read where it is declared" {
+        same(
+            timed_refused(
+                "let r = within ms(10) { 1 }\nlet n = match r {\n    .Ok(v) -> v\n    .Err(t) -> t.after.ns\n}\n",
+            ),
+            "",
+        )
+    }
+    then "is refused where its limit is no span, in its own words" {
+        same(
+            timed_refused("let r = within 10 { 1 }\n"),
+            "a `within`'s limit is a span, and `int` has no `ms`",
+        )
+    }
+    then "is refused under its own kind" {
+        same(timed_kinds("let r = within 10 { 1 }\n"), "within.unmeasured")
+    }
+    then "is refused in its own words where no `@std/time` declares it" {
+        same(
+            prelude_built(
+                "type D = { n: int }\n\nimpl D {\n    fn ms() -> int { self.n }\n}\n\nlet d = D { n: 10 }\nlet r = within d { 1 }\n",
+            )
+                .refused
+                .map(it.voice.said)
+                .join(" / "),
+            "a `within` fails with `@std/time`'s `TimedOut`, and no `@std/time` is here to declare it",
+        )
+    }
+}
+
+/// How the instruction `i` leaves: `jump` out of a loop's turn, `exit` from the fn; none where it leaves nothing.
+fn exit_word(i: Ins) -> string? {
+    match i { .LoopJump(_, _) -> "jump", .FnExit(_) -> "exit", rest -> null }
+}

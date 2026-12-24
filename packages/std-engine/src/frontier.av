@@ -1,0 +1,1594 @@
+//! THE FRONTIER: what an engine held when it closed, so the next process starts where it stopped. It is every answer
+//! held, the graph of reads, and the stamp each input was read under. Resuming stats each stamped input once
+//! and lets go of what read the ones that moved; an input nothing stamped is asked again, and moves only where its
+//! answer did. Nothing else is asked, so a run where nothing changed is one stat pass. A frontier is a CHAIN: a process
+//! keeps what it changed over the frontier it took up as a link on it, the frontier it took up itself where nothing moved,
+//! and lays its columns anew once the change outgrows a share of them.
+//! A frontier is kept by where its program stands, and as the last run of the program itself too: a checkout nothing was
+//! built in starts where another stopped. What a frontier says of the disk is told from its program, so it is as true in
+//! one checkout as in the next.
+//! A frontier is a ROOT: each name keeps the frontier last saved under it and the one before, so a revert stays warm, and
+//! the last each of `OTHER_IMAGES` other compilers saved, so one that comes back to a program starts where IT stopped: over
+//! another's it would find each answer again by its traces. A store that outgrows what it held after its last compaction keeps what those reach and lets go of the rest.
+//! A COMPACTION RUNS BESIDE BUILDS: what is kept of what is mostly dead is written again and the rest listed to leave; it
+//! goes once every store that stood open before it was listed has closed, and what is kept is marked again then, what
+//! those builds kept among it. So an answer a kept frontier or a standing build holds never loses a blob it names, and no
+//! build waits for a compaction. A build holds the frontier it took up as long as it lives, so one replaced meanwhile is
+//! still a root. An answer whose blob is gone all the same — a file
+//! removed by hand — is let go where it is missed (`placed`), so it is asked again.
+use @std.engine.chain.{EngineChain, EngineChainAt, EngineLink}
+use @std.engine.encoding.{Encoded, viewed}
+use @std.engine.graph.{
+    EngineGraph,
+    EngineLaid,
+    EngineLeft,
+    EngineOver,
+    EngineOverMoved,
+    graph_over,
+    laid_columns,
+}
+use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+use @std.engine.store.{COPY_MOST, EngineStore, EngineSwept}
+use @std.io.{exists, is_dir, list_dir, real_path}
+use @std.path.{joined_path, normalized, relative_path}
+use @std.time.{wall_secs}
+
+/// An input held, the stamp it was read under (none where there was no telling), and the pin it rests on, where it reads
+/// what is resolved by content: while that pin is held, the input is as it was, and the disk is asked nothing.
+@Encoded
+export type EngineStamped = { key: EngineHash, stamp: int?, pin: string? = null }
+
+/// What an input nothing told of comes to, asked anew: it answers as it did, so all above it stands; it answers these octets
+/// now; or what read it is put in doubt and it is asked as any question is, its run asking others or nobody here able to ask it.
+enum EngineAnew {
+    Stands
+    Answers(EngineAsk, Bytes)
+    InDoubt
+}
+
+type AskedAnew = { key: EngineHash, now: EngineAnew }
+
+/// An answer held of a question.
+@Encoded
+export type EngineHeld = { key: EngineHash, answer: EngineHash }
+
+/// The columns a graph was laid in, and what its process knew over them: a graph laid anew has nothing over it but its
+/// suspects and what is gone.
+@Encoded
+type EngineFrontier = {
+    columns: EngineHash,
+    over: EngineOver,
+    inputs: List<EngineStamped>,
+    /// Where each package lay, from the program the frontier is of.
+    places: List<EnginePlacement> = [],
+}
+
+/// A link of a frontier's chain: the frontier, its over what moved since the link it rests on and its inputs those stamped
+/// anew since, what left of the over since, the inputs no longer held, and how each input it carries is asked.
+@Encoded
+type EngineFrontierLink = {
+    frontier: EngineFrontier,
+    left: EngineLeft = EngineLeft {},
+    unstamped: List<EngineHash> = [],
+    asked: EngineAskedColumns = EngineAskedColumns {},
+    /// The revision the frontier was kept at: the next process numbers its edits after it.
+    revision: int = 0,
+    /// The image that kept it: every set of ran prints it holds is of that one. None where the image told no unit.
+    image: EngineHash? = null,
+    /// What was asked from outside every question, in order, where the link it rests on does not say so: the graph is laid from
+    /// each in turn.
+    outside: List<EngineComeTo> = [],
+}
+
+/// How each of a link's inputs is asked, in its inputs' order: its query and layout as a place in `defined`, which holds each
+/// pair once, and what it is asked where a stamp tells it, so a process that stamps it again reads no question for it.
+@Encoded
+type EngineAskedColumns = { defined: List<EngineDefined> = [], definition_of: List<int> = [], arguments: List<Bytes?> = [] }
+
+/// A query, and how it is laid out.
+@Encoded
+type EngineDefined = { query: string, laid: int = 0 }
+
+/// How an input is asked: its query as laid out, and its arguments where a stamp tells it.
+type EngineInputAsked = { by: EngineDefined, arguments: Bytes? }
+
+/// A frontier taken up whole from its chain, how each input it holds is asked, by the input's key, and the revision and the
+/// image it was kept at.
+type EngineTakenWhole = {
+    frontier: EngineFrontier,
+    asked: Map<EngineHash, EngineInputAsked>,
+    revision: int,
+    image: EngineHash?,
+    outside: Map<EngineHash, int>,
+}
+
+/// A frontier a process took up as a chain: its newest link, the newest link of its besides where they are a chain, and
+/// the frontier whole, and the image that kept it.
+type EngineTakenUp = { at: EngineChainAt, besides: EngineChainAt?, frontier: EngineFrontier, image: EngineHash? }
+
+/// A frontier to start from: its blob, the chain that is, that chain folded, and the graph it keeps.
+type EngineBegun = { blob: EngineHash, chain: EngineChain, taken: EngineTakenWhole, graph: EngineGraph }
+
+/// A frontier laid anew beside the runs: the blob it was laid from, and the one it is kept as now.
+export type EngineLaidAside = { from: EngineHash, now: EngineHash }
+
+/// A package and the directory it lay in.
+@Encoded
+export type EnginePlacement = { package: string, dir: string }
+
+/// The blobs kept beside the answer `answer` of the question known as `key`.
+@Encoded
+type EngineBeside = { key: EngineHash, answer: EngineHash, kept: List<EngineHash> }
+
+/// What the answers a frontier holds kept beside them, named by the frontier's blob: a question's traces are one list for
+/// every program that asks it, so another's may have put this one's out, and what a frontier holds is told by none but it.
+/// Each is the body of a link of a chain (`BESIDES`): what a newer link tells of a question is told over an older's.
+@Encoded
+type EngineBesides = { all: List<EngineBeside> }
+
+/// Every name a frontier was kept under in a store.
+@Encoded
+@root_form
+type EngineFrontiers = { names: List<string> }
+
+/// What a compiler tells of a frontier it keeps, for every compiler to read whatever the frontier is laid as: the word its
+/// layout goes by, the names it is kept under, and the name its keeper is told under. THIS RECORD AND THE KEEPER'S NEVER
+/// CHANGE: by them a compaction knows of a frontier it cannot read.
+@Encoded
+export type EngineRooted = { layout: string, name: string, roots: List<EngineHash>, keeper: EngineHash }
+
+@Encoded
+@root_form
+export type EngineRoots = { all: List<EngineRooted> }
+
+/// A name a compaction starts from, a frontier's or its keeper's, and what the frontier goes by and is laid as: neither
+/// told of one a build took up.
+type EngineRoot = {
+    key: EngineHash,
+    frontier: bool = true,
+    name: string? = null,
+    layout: string? = null,
+}
+
+/// A frontier a compaction would keep: what it is laid as, when its keeper last told it kept, in milliseconds of the wall
+/// clock, how many answers it holds, and how many hashes it alone reaches with the one before it, and whether its own blob,
+/// or the one it rests on, is gone: then nothing reads it, and what it held is worked out again. `missing` is how many of
+/// what it reaches no record stands of: none, unless something kept was let go of.
+export type EngineFrontierTold = { name: string, layout: string, kept_ms: int, answers: int, reaches: int, lost: bool, missing: int = 0 }
+
+/// Whether a frontier was found retired by a compaction, and the note of its keeper that said so.
+type EngineJudged = { retired: bool, keeper: EngineHash? }
+
+/// How many answers the frontier `name` held.
+@Encoded
+type EngineStanding = { name: string, held: int }
+
+@Encoded
+@root_form
+type EngineStandings = { all: List<EngineStanding> }
+
+/// What a store held when it was last compacted.
+@Encoded
+@root_form
+type EngineCompacted = { octets: int }
+
+/// How many segments a store kept its records in when it was last compacted: a store whose segments stand at
+/// `OUTGROWN_SEGMENTS` times this is owed a compaction though its octets have not doubled.
+@Encoded
+@root_form
+type EngineCompactedSegments = { segments: int }
+
+/// Who keeps a frontier, and when it last did: the directory it goes with (`goes_with`, else its program's), none where no program
+/// named one, and the wall clock in milliseconds, since a clock counting from a boot says nothing after the next.
+@Encoded
+@root_form
+type EngineKeeper = { root: string? = null, kept_ms: int }
+
+/// Every answer `graph` holds.
+fn held_in(graph: EngineGraph) -> List<EngineHeld> { [EngineHeld { key: graph.key_at(p), answer: graph.answered_at(p)! } for p in graph.held()] }
+
+impl Engine {
+    /// What this engine holds that its store keeps for the processes after this one, kept as the frontier `name` of the
+    /// program at `root` — as `frontier_named` names it — and as the last run of `program`, where one is named, wherever a
+    /// checkout of it stands: the one each replaces kept as the one before. It reads and writes this frontier alone: a
+    /// compaction reads every frontier the store keeps, so it is the store's own job (`outgrown` says when one is owed),
+    /// never a keeper's.
+    fn kept_frontier(name: string, root: string? = null, program: string? = null) {
+        self.kept_as(frontier_named(name, root), root, frontier_shared(name, program))
+    }
+
+    /// What this engine holds kept as the frontier `name`, kept by the program at `root`, and as `shared`, kept by no
+    /// checkout: both name one blob, and in one turn.
+    fn kept_as(name: string, root: string?, shared: string? = null) {
+        self.traces_told()
+        self.order_held()
+        self.graph.get().all_told()
+        let resumed = self.over_resumed()
+        let f = (resumed ?? self.laid_anew()) with { places: self.placements(root) }
+        let now = if resumed == null { self.frontier_whole(f) } else { self.frontier_linked(f) }
+        if resumed == null { self.besides_untold(now, f.columns) } else { self.besides_linked(now, f.columns) }
+        self
+            .store
+            .in_turn(
+                () -> {
+                    self.frontier_replaced(name, now)
+                    if shared != null { self.frontier_replaced(shared!, now) }
+                },
+            )
+        // LICENSED input.clock: when a frontier was last kept, read only by compaction to retire one nobody keeps
+        let at_ms = wall_secs() * 1000
+        self.kept_by(name, root, at_ms)
+        if shared != null { self.kept_by(shared!, null, at_ms) }
+    }
+
+    /// The frontier `name` named `now`, the one it names as it stands kept as the one before, and listed: to be asked in turn,
+    /// so the one before is one that was a root until now, and nothing of it was let go.
+    fn frontier_replaced(name: string, now: EngineHash) {
+        let was = self.store.named(frontier_key(name))
+        if was != null && was != now { self.store.name(previous_key(name), was!) }
+        if was != null { self.others_told(name, was!) }
+        self.store.name(frontier_key(name), now)
+        if !self.frontier_names().contains(name) || !self.told_rooted(name) { self.frontier_listed(name) }
+    }
+
+    /// Where another image kept `was`, the last frontier `name`, it is the newest of the others', this image's own none of
+    /// them: to be asked in turn.
+    fn others_told(name: string, was: EngineHash) {
+        let mine = self.running_image()?.print
+        if self.image_of(was) == mine { return }
+        let others = [was]
+            .concat(self.others(name).filter((h) -> h != was && self.image_of(h) != mine))
+        for i, h in others.take(OTHER_IMAGES) { self.store.name(other_key(name, i), h) }
+    }
+
+    /// The last frontier `name` of each other image that kept one, the newest first.
+    fn others(name: string) -> List<EngineHash> { [h! for k in other_keys(name) for h in [self.store.named(k)] if h != null] }
+
+    /// The image that kept the frontier `h`, read where it lies: none where it told no unit, or `h` is gone.
+    fn image_of(h: EngineHash) -> EngineHash? {
+        let link? = self.store.laid(h)?.ok() else { return null }
+        let body? = EngineLink.body_in(link).ok() else { return null }
+        let laid? = viewed(body).ok() else { return null }
+        EngineFrontierLink.image_in(laid).ok() ?? null
+    }
+
+    /// Each answer held that this process took up, or the frontier it resumed told over its columns.
+    fn taken_up_held() -> List<EngineHeld> {
+        let graph = self.graph.get()
+        [EngineHeld { key: k, answer: a! } for k in self.beside.get().keys() for a in [graph.answer_held(k)] if a != null && self.keeps(k, a!)]
+            .concat([EngineHeld { key: b.key, answer: b.answer } for b in self.besides_taken()])
+    }
+
+    /// What the answers the columns `laid` tell of kept beside them: none where there are none.
+    fn besides_of_laid(laid: EngineLaid?) -> List<EngineBeside> { if laid == null { [] } else { self.besides_of(laid!.blob) } }
+
+    /// What the frontier this process took up told its answers kept beside them, each answer still held and told anew by
+    /// none here: read only where a whole is told, so a build that keeps a link reads none of it.
+    fn besides_taken() -> List<EngineBeside> {
+        let up? = self.besides_up.get() else { return [] }
+        let graph = self.graph.get()
+        [b for b in self.besides_of(up) if !self.beside.get().has(b.key) && graph.answer_held(b.key) == b.answer]
+    }
+
+    /// The keeper of the frontier `name` of this layout told: what it goes with, else the program at `root`, at `at_ms` of the
+    /// wall clock; no directory where `root` is none.
+    fn kept_by(name: string, root: string?, at_ms: int) {
+        self
+            .store
+            .name(
+                keeper_key("${LAYOUT}${name}"),
+                self
+                    .store
+                    .kept(
+                        EngineKeeper {
+                            root: if root == null { null } else { self.goes_with.get() ?? root },
+                            kept_ms: at_ms,
+                        }
+                            .saved(),
+                    ),
+            )
+    }
+
+    /// The frontier `name` listed among the store's, beside each already there, and what it stands by rooted for every
+    /// compiler.
+    fn frontier_listed(name: string) {
+        let names = self.frontier_names()
+        if !names.contains(name) {
+            self
+                .store
+                .name(
+                    frontiers_key(),
+                    self.store.kept(EngineFrontiers { names: names.concat([name]) }.saved()),
+                )
+        }
+        if self.told_rooted(name) { return }
+        let mine = EngineRooted {
+            layout: LAYOUT,
+            name: name,
+            roots: [frontier_key(name), previous_key(name)],
+            keeper: keeper_key("${LAYOUT}${name}"),
+        }
+        self
+            .store
+            .name(
+                roots_key(),
+                self.store.kept(EngineRoots { all: self.roots_told().concat([mine]) }.saved()),
+            )
+    }
+
+    /// What every compiler that kept a frontier here told of it.
+    fn roots_told() -> List<EngineRooted> {
+        let saved? = self.named_blob(roots_key()) else { return [] }
+        EngineRoots.from_saved(saved)?.all ?? []
+    }
+
+    /// Whether the frontier `name` of this layout is told for every compiler.
+    fn told_rooted(name: string) -> bool { self.roots_told().any((r) -> r.name == name && r.layout == LAYOUT) }
+
+    /// A frontier that stands here and is laid in a way this compiler does not know, so what it reaches cannot be told:
+    /// none where there is none.
+    fn strange_frontier(retired: fn(EngineHash, EngineHash) -> bool) -> EngineRooted? {
+        self
+            .roots_told()
+            .find(
+                (r) -> !LAYOUTS.contains(r.layout) &&
+                    !TAKEN_UP_NO_MORE.contains(r.layout) &&
+                    !retired(frontier_key(r.name, r.layout), r.keeper) &&
+                    r.roots.any((k) -> self.store.named(k) != null),
+            )
+    }
+
+    /// Whether the store holds `OUTGROWN` times the octets or `OUTGROWN_SEGMENTS` times the segments it held after its
+    /// last compaction: a compaction is owed.
+    fn outgrown() -> bool { compaction_owed(self.store).owed }
+
+    /// What this engine knows over the columns it resumed, as a frontier resting on them. None where it resumed none, where
+    /// what it learned beyond what it resumed has outgrown a share of them, where all it knows over them has outgrown
+    /// them, or where playing that back run after run has cost `LAID_HERE` times what laying them does. Once it has cost
+    /// what laying them does, laying them is owed: a job beside no run does it (`laid_aside`), and the run that keeps
+    /// does it only where each such job was outrun.
+    fn over_resumed() -> EngineFrontier? {
+        let laid? = self.graph.get().laid else { return null }
+        let over = self.graph.get().over(self.keeps)
+        let now = self.revision.get()
+        if (over.size() - self.graph.get().resumed) * OVER_SHARE > laid.count ||
+            over.size() > laid.count ||
+            played_out(over, now, laid.count, LAID_HERE) { return null }
+        self.laying_owed.set(played_out(over, now, laid.count, 1))
+        self.frontier_of(laid.blob, over)
+    }
+
+    /// The frontier `name` of the program at `root` laid in columns anew as it stands kept, asked nothing and nothing of it
+    /// settled, and not yet named. None where none stands, or playing it back has not yet cost what laying it does. To be
+    /// asked of an engine that resumed nothing.
+    fn laid_aside(name: string, root: string? = null) -> EngineLaidAside? {
+        let from? = self.begun_at(frontier_named(name, root), root) else { return null }
+        let taken? = self.taken_whole(from) else { return null }
+        let graph? = self.graph_of(taken.frontier) else { return null }
+        // the next run is the one spared
+        if !played_out(taken.frontier.over, taken.revision + 1, graph.laid!.count, 1) { return null }
+        graph.owed.outside_before.set(taken.outside)
+        self.revision.set(taken.revision)
+        self.graph.set(graph)
+        self.besides_up.set(from)
+        let laid = self.laid_anew() with { inputs: taken.frontier.inputs, places: taken.frontier.places }
+        let now = self.taken_kept(taken with { frontier: laid })
+        self.besides_untold(now, laid.columns)
+        EngineLaidAside { from: from, now: now }
+    }
+
+    /// The frontier kept as the blob `h`, its chain folded: none where `h` is none, or a link of it is gone.
+    fn taken_whole(h: EngineHash) -> EngineTakenWhole? { self.chain_whole(self.chain_at(LAYOUT, h)?) }
+
+    /// The graph the frontier `name` of the program at `root` keeps, as it stands kept; none where none is kept, or not whole.
+    fn kept_graph(name: string, root: string? = null) -> EngineGraph? {
+        let from? = self.begun_at(frontier_named(name, root), root) else { return null }
+        let taken? = self.taken_whole(from) else { return null }
+        self.graph_of(taken.frontier)
+    }
+
+    /// The frontier laid aside named wherever the one it was laid from is named still: whether it was anywhere. The one kept
+    /// before stays the one before, since this holds what the one it replaces does.
+    fn aside_named(laid: EngineLaidAside) -> bool {
+        let done = Cell.new(false)
+        self
+            .store
+            .in_turn(
+                () -> {
+                    for k in self
+                        .frontier_names()
+                        .flat_map((n) -> [frontier_key(n), ..other_keys(n)]) {
+                        if self.store.named(k) != laid.from { continue }
+                        self.store.name(k, laid.now)
+                        done.set(true)
+                    }
+                },
+            )
+        done.get()
+    }
+
+    /// Everything this engine holds laid in columns anew, and what its answers kept beside them told by those columns.
+    fn laid_anew() -> EngineFrontier {
+        let folded = self.graph.get().folded(self.keeps, self.revision.get())
+        let columns = self.store.kept(folded.columns.saved())
+        let before = self.graph.get().laid
+        self
+            .besides_kept(
+                columns,
+                () -> self
+                    .besides_all(self.every_held(), self.besides_of_laid(before).concat(self.besides_taken())),
+            )
+        self.frontier_of(columns, EngineOver { suspects: folded.suspects, gone: folded.gone })
+    }
+
+    /// The frontier `f` kept as a chain's whole link.
+    fn frontier_whole(f: EngineFrontier) -> EngineHash {
+        self
+            .taken_kept(
+                EngineTakenWhole {
+                    frontier: f,
+                    asked: self.asked_inputs.get(),
+                    revision: self.revision.get(),
+                    image: self.running_image()?.print,
+                    outside: self.graph.get().roots(self.revision.get()),
+                },
+            )
+    }
+
+    /// `taken` kept as a chain's whole link.
+    fn taken_kept(taken: EngineTakenWhole) -> EngineHash {
+        self
+            .whole_link(
+                LAYOUT,
+                EngineFrontierLink {
+                    frontier: taken.frontier,
+                    asked: asked_columns(taken.frontier.inputs, taken.asked),
+                    revision: taken.revision,
+                    image: taken.image,
+                    outside: come_to(taken.outside),
+                }
+                    .saved(),
+            )
+    }
+
+    /// The frontier `f`, over the columns this process took up, kept as a link of what moved since the frontier it took up:
+    /// that one where nothing moved and the same image keeps it, and `f` whole where it took up none as a chain.
+    fn frontier_linked(f: EngineFrontier) -> EngineHash {
+        let up? = self.chain_taken.get() else { return self.frontier_whole(f) }
+        if up.frontier.columns != f.columns { return self.frontier_whole(f) }
+        let moved? = f.over.since(up.frontier.over) else { return self.frontier_whole(f) }
+        mut was: Map<EngineHash, EngineStamped> = {}
+        for s in up.frontier.inputs { was.set(s.key, s) }
+        let stamped = [s for s in f.inputs if was.get(s.key) != s]
+        mut now: Map<EngineHash, bool> = {}
+        for s in f.inputs { now.set(s.key, true) }
+        let let_go = [s.key for s in up.frontier.inputs if !now.has(s.key)]
+        if moved.added.size() == 0 &&
+            moved.left.is_empty() &&
+            stamped.is_empty() &&
+            let_go.is_empty() &&
+            f.places == up.frontier.places &&
+            up.image == self.running_image()?.print { return up.at.blob }
+        self
+            .linked(
+                LAYOUT,
+                up.at,
+                EngineFrontierLink {
+                    frontier: f with { over: moved.added, inputs: stamped },
+                    left: moved.left,
+                    unstamped: let_go,
+                    asked: asked_columns(stamped, self.asked_inputs.get()),
+                    revision: self.revision.get(),
+                    image: self.running_image()?.print,
+                    outside: self.graph.get().roots_moved(self.revision.get()),
+                }
+                    .saved(),
+                links_merged,
+            )
+    }
+
+    /// The frontier the chain `chain` holds, its links folded oldest first; none where a link is gone or not to be read.
+    fn chain_folded(chain: EngineChain) -> EngineFrontier? { self.chain_whole(chain)?.frontier }
+
+    /// The frontier the chain `chain` holds, its links folded and laid over its bottom at once, and how each input is asked as
+    /// its newest link tells it; none where a link is gone or not to be read.
+    fn chain_whole(chain: EngineChain) -> EngineTakenWhole? {
+        if !chain.whole { return null }
+        let n = chain.links.length
+        let bottom? = EngineFrontierLink.from_saved(chain.links[n - 1].link.body) else { return null }
+        mut asked: Map<EngineHash, EngineInputAsked> = {}
+        asked_told(asked, bottom)
+        mut outside: Map<EngineHash, int> = {}
+        outside_told(outside, bottom)
+        if n == 1 {
+            return EngineTakenWhole {
+                frontier: bottom.frontier,
+                asked: asked,
+                revision: bottom.revision,
+                image: bottom.image,
+                outside: outside,
+            }
+        }
+        let above? = links_folded([chain.links[n - 1 - i].link.body for i in 1..n]) else { return null }
+        asked_told(asked, above)
+        outside_told(outside, above)
+        EngineTakenWhole {
+            frontier: bottom.frontier.under(above),
+            asked: asked,
+            revision: above.revision,
+            image: above.image,
+            outside: outside,
+        }
+    }
+
+    /// The frontier kept as `h`: the chain whose newest link it is, `chain` where it was read, folded, or a frontier laid
+    /// whole before frontiers were chains.
+    fn frontier_at(h: EngineHash, chain: EngineChain?) -> EngineFrontier? {
+        let c? = chain else { return self.frontier_saved(h) }
+        self.chain_folded(c)
+    }
+
+    fn frontier_of(columns: EngineHash, over: EngineOver) -> EngineFrontier {
+        EngineFrontier {
+            columns: columns,
+            over: over,
+            inputs: self.stamped.get().values().filter((s) -> !self.graph.get().told(s.key)),
+        }
+    }
+
+    /// Whether the store keeps `answer`, held for `key`, and each blob kept beside it, for the processes after this one:
+    /// what the disk refused is this process's alone.
+    fn keeps(key: EngineHash, answer: EngineHash) -> bool {
+        !self.store.held_aside(answer) &&
+            !(self.beside.get().get(key) ?? []).any((b) -> self.store.held_aside(b))
+    }
+
+    /// What the answers the frontier `h` holds kept beside them, but for what the columns `columns` it lies over tell alike:
+    /// what stands there is never told twice. A link even where that is all, for the next process to lay its own over.
+    fn besides_untold(h: EngineHash, columns: EngineHash) {
+        mut told: Map<EngineHash, EngineBeside> = {}
+        for b in self.besides_of(columns) { told.set(b.key, b) }
+        self
+            .besides_kept(
+                h,
+                () -> self
+                    .besides_all(self.taken_up_held(), self.besides_taken())
+                    .filter((b) -> told.get(b.key) != b),
+            )
+    }
+
+    /// The besides `all` works out, named by what tells of them, `h`, unless they stand.
+    fn besides_kept(h: EngineHash, all: fn() -> List<EngineBeside>) {
+        // a compaction lets go of what is named and not of its name, so what is named is asked for
+        if self.named_blob(besides_key(h)) != null { return }
+        self
+            .store
+            .name(besides_key(h), self.whole_link(BESIDES, EngineBesides { all: all() }.saved()))
+    }
+
+    /// What each of the answers `held` kept beside it, `before` what was told of each before this process took it up.
+    fn besides_all(held: List<EngineHeld>, before: List<EngineBeside>) -> List<EngineBeside> {
+        mut told: Map<EngineHash, EngineBeside> = {}
+        for b in before { told.set(b.key, b) }
+        for k, kept in self.beside.get() {
+            let answer = self.graph.get().answer_held(k)
+            if answer != null { told.set(k, EngineBeside { key: k, answer: answer!, kept: kept }) }
+        }
+        [b! for e in held for b in [told.get(e.key)] if b != null && b!.answer == e.answer && !b!.kept.is_empty()]
+    }
+
+    /// What the answers of the frontier kept as `h`, resting on the one this process took up, kept beside them, told as a
+    /// link over the besides it took up: what this process told anew, or the besides it took up where it told nothing.
+    /// Laid anew over the columns `columns` where it took up none as a chain.
+    fn besides_linked(h: EngineHash, columns: EngineHash) {
+        if self.store.named(besides_key(h)) != null { return }
+        let base = self.chain_taken.get()?.besides
+        if base == null {
+            self.besides_untold(h, columns)
+            return
+        }
+        let news = self.besides_told_anew()
+        if news.is_empty() {
+            self.store.name(besides_key(h), base!.blob)
+            return
+        }
+        self
+            .store
+            .name(
+                besides_key(h),
+                self.linked(BESIDES, base, EngineBesides { all: news }.saved(), besides_merged),
+            )
+    }
+
+    /// What each question this process told anew and holds kept beside its answer.
+    fn besides_told_anew() -> List<EngineBeside> {
+        let graph = self.graph.get()
+        [EngineBeside { key: k, answer: a!, kept: kept } for k, _told in self.beside_told.get() for kept in [self.beside.get().get(k) ?? []] for a in [graph.answer_held(k)] if a != null && !kept.is_empty() && self.keeps(k, a!)]
+    }
+
+    /// What the answers the blob `h` tells of kept beside them: each question as the newest link of its chain tells it, or
+    /// as besides kept before they were chains tell it.
+    fn besides_of(h: EngineHash) -> List<EngineBeside> {
+        let b? = self.store.named(besides_key(h)) else { return [] }
+        self.besides_told(b)
+    }
+
+    /// What the besides kept as `b` tell: each question as the newest link of its chain tells it, or as besides kept before
+    /// they were chains tell it.
+    fn besides_told(b: EngineHash) -> List<EngineBeside> {
+        let chain? = self.chain_at(BESIDES, b) else { return EngineBesides.from_saved(self.store.blob(b) ?? "".bytes())?.all ?? [] }
+        mut told: Map<EngineHash, EngineBeside> = {}
+        for l in chain.links { for e in EngineBesides.from_saved(l.link.body)?.all ?? [] { if !told.has(e.key) { told.set(e.key, e) } } }
+        told.values()
+    }
+
+    /// The newest link of the besides chain named by `b`; none where nothing is named or it is no link of one.
+    fn besides_at(b: EngineHash?) -> EngineChainAt? {
+        let h? = b else { return null }
+        let link? = self.link_at(BESIDES, h) else { return null }
+        EngineChainAt { blob: h, links: link.links }
+    }
+
+    /// Where each package lies, as a frontier of the program at `root` keeps it: from there.
+    fn placements(root: string?) -> List<EnginePlacement> {
+        let from = standing(root)
+        [EnginePlacement { package: p, dir: if from == null { d } else { relative_path(from!, d) } } for p, d in self.places.get()]
+    }
+
+    /// Every blob no kept frontier and nothing this engine holds reaches, let go: how many files went, or none where
+    /// a store that stood before still does.
+    fn compacted() -> int? { self.compacting().ended() }
+
+    /// A compaction begun, what stands now marked. It writes beside the store only where `spare` octets of its disk stay
+    /// free, and goes on though the frontiers hold far less than they did where `less`, for as long as `goes_on` says.
+    fn compacting(
+        spare: int = COMPACTION_SPARE,
+        less: bool = false,
+        goes_on: fn() -> bool = () -> true,
+    ) -> EngineCompaction {
+        self.store.sweeping(spare, COPY_MOST)
+        let begun = EngineCompaction { engine: self, less: less, goes_on: goes_on }
+        begun.marked()
+        begun
+    }
+
+    /// The frontier kept as `h`, laid as `layout` — as any this compiler reads, where none is named — read alone and let
+    /// go: its blobs and every question it knows marked reached, and each answer it holds marked held. How many answers it
+    /// holds; none where it lies here and is not to be read.
+    fn frontier_reached(
+        h: EngineHash,
+        layout: string?,
+        reached: EngineHashes,
+        asked: EngineHashes,
+        held: EngineHashes,
+    ) -> int? {
+        if !self.store.contains(h) { return 0 }
+        let chain = if layout == null || layout == LAYOUT { self.chain_at(LAYOUT, h) } else { null }
+        if chain != null { return self.chain_marked(h, chain!, reached, asked, held) }
+        if layout == LAYOUT { return null }
+        let f = if layout == null || layout == WHOLE { self.frontier_saved(h) } else { null }
+        let graph = if f == null { null } else { self.graph_of(f!) }
+        if graph != null { return self.graph_reached(h, f!, graph!, reached, asked, held) }
+        let flat = if layout == WHOLE { null } else { self.flat_reached(h, reached, asked, held) }
+        if flat != null { return flat }
+        if f == null || self.store.contains(f!.columns) { null } else { 0 }
+    }
+
+    /// The frontier whose chain `chain` is, its newest link kept as `h`, marked as `frontier_reached` marks one: every link
+    /// of it besides. Nothing where a link it rests on is gone.
+    fn chain_marked(
+        h: EngineHash,
+        chain: EngineChain,
+        reached: EngineHashes,
+        asked: EngineHashes,
+        held: EngineHashes,
+    ) -> int? {
+        if !chain.whole { return 0 }
+        let f? = self.chain_folded(chain) else { return null }
+        let graph? = self.graph_of(f) else { return if self.store.contains(f.columns) { null } else { 0 } }
+        for l in chain.links { reached.mark(l.blob) }
+        self.graph_reached(h, f, graph, reached, asked, held)
+    }
+
+    /// The frontier `f`, kept as `h`, marked as `frontier_reached` marks one, `graph` what it keeps. How many answers it
+    /// holds of the program's own questions.
+    fn graph_reached(
+        h: EngineHash,
+        f: EngineFrontier,
+        graph: EngineGraph,
+        reached: EngineHashes,
+        asked: EngineHashes,
+        held: EngineHashes,
+    ) -> int {
+        for b in [h, f.columns] { reached.mark(b) }
+        for s in f.inputs { question_marked(s.key, reached) }
+        for p in 0..graph.count() { question_marked(graph.key_at(p), reached) }
+        let holds = held_in(graph)
+        for e in holds { held_marked(e.key, e.answer, reached, asked, held) }
+        for b in [h, f.columns] { self.besides_reached(b, reached, held) }
+        own_answers(holds)
+    }
+
+    /// What the answers the blob `h` tells of kept beside them marked, each still held: the name and the
+    /// blob that tell it, and the blobs.
+    fn besides_reached(h: EngineHash, reached: EngineHashes, held: EngineHashes) {
+        let told? = self.store.named(besides_key(h)) else { return }
+        reached.mark(besides_key(h))
+        reached.mark(told)
+        self.chain_reached(BESIDES, told, reached)
+        for b in self.besides_of(h) { if held.has_pair(b.key, b.answer) { for k in b.kept { reached.mark(k) } } }
+    }
+
+    /// What the question known as `key` reaches marked: the question, its traces' name and list, and each trace answering
+    /// what is held of it, with the blobs it kept and the questions it read. A trace of an answer nobody holds is not kept:
+    /// its name is listed till the next is, and found by nobody.
+    /// Whether its traces, where they lie here, were to be read. A set of what was run has none, and reaches its list.
+    fn traces_kept(key: EngineHash, held: EngineHashes, reached: EngineHashes) -> bool {
+        reached.mark(key)
+        if held.has_pair(key, ran_stood()) {
+            self.list_reached(key, reached)
+            return true
+        }
+        // a cycle's record is held as what it answers is, so its blob is marked already: its members are not
+        if held.has_pair(key, key.turned()) { self.cycle_reached(key.turned(), held, reached) }
+        let blob? = self.store.named(traces_key(key)) else { return true }
+        reached.mark(traces_key(key))
+        reached.mark(blob)
+        let all? = self.kept_traces(key) else { return !self.store.contains(blob) }
+        for h in all.newest {
+            let t? = self.trace_at(h) else {
+                if self.store.contains(h) { return false }
+                continue
+            }
+            if !held.has_pair(key, t.answer) || self.let_go_since(t) { continue }
+            reached.mark(h)
+            for b in t.kept { reached.mark(b) }
+            for r in t.reads { self.read_marked(r, held, reached) }
+            let cycle = t.cycle()
+            // one record is every question's on the cycle: read once
+            if cycle != null && !reached.has(cycle!) {
+                reached.mark(cycle!)
+                self.cycle_reached(cycle!, held, reached)
+            }
+        }
+        true
+    }
+
+    /// Each question on the cycle kept as `blob` marked, and what each read: one only an earlier turn met answers nothing, so
+    /// the record alone names it, and the cycle is not found again without it.
+    fn cycle_reached(blob: EngineHash, held: EngineHashes, reached: EngineHashes) {
+        for m in self.cycle_kept(blob)?.members ?? [] {
+            question_marked(m.question, reached)
+            for r in m.reads { self.read_marked(r, held, reached) }
+        }
+    }
+
+    /// What the read `r` was of marked, and where it is a set of what was run, its list: once a set, held from there on as it
+    /// was seen. One held before is asked for its traces, which marks its list too.
+    fn read_marked(r: EngineRead, held: EngineHashes, reached: EngineHashes) {
+        question_marked(r.question, reached)
+        if !r.saw.of_ran() || held.has_pair(r.question, r.saw) { return }
+        held.mark_pair(r.question, r.saw)
+        self.list_reached(r.question, reached)
+    }
+
+    /// Whether something `t` read or kept went in a compaction while nobody held what it answers: it holds no longer,
+    /// though a later trace of its question may answer the same by other reads.
+    fn let_go_since(t: EngineTrace) -> bool {
+        t.reads.any((r) -> !is_place_key(r.question) && self.store.gone(r.question)) ||
+            t.kept.any((h) -> self.store.gone(h))
+    }
+
+    /// Whether the traces of the question known as `key` are other than those marked in `reached`.
+    fn traces_moved(key: EngineHash, reached: EngineHashes) -> bool {
+        let blob? = self.store.named(traces_key(key)) else { return false }
+        !reached.has(blob)
+    }
+
+    /// The name of every frontier a compaction keeps, of each layout this compiler reads, the one before it and its keeper,
+    /// where the store names one, and the name of each a standing build began from. Read in the turn a build takes a frontier up in, and what is held
+    /// before what is named: a build that kept one of its own and closed meanwhile named it by then.
+    fn compaction_roots(retired: fn(EngineHash, EngineHash) -> bool) -> List<EngineRoot> {
+        let roots: Cell<List<EngineRoot>> = Cell.new([])
+        self
+            .store
+            .in_turn(
+                () -> {
+                    let begun = self.store.leases()
+                    roots
+                        .set(
+                            [r for r in self
+                                .named_roots(retired)
+                                .concat(begun.map((k) -> EngineRoot { key: k })) if self.store.named(r.key) != null],
+                        )
+                },
+            )
+        roots.get()
+    }
+
+    fn named_roots(retired: fn(EngineHash, EngineHash) -> bool) -> List<EngineRoot> {
+        [r for n in self.frontier_names() for l in LAYOUTS if !retired(frontier_key(n, l), self.keeper_of(n, l)) for r in [
+            ..kept_keys(n, l).map((k) -> EngineRoot { key: k, name: n, layout: l }),
+            EngineRoot { key: self.keeper_of(n, l), frontier: false },
+        ]]
+    }
+
+    /// Every frontier a compaction begun now would keep, each read by itself, the last kept first.
+    fn frontiers_told() -> List<EngineFrontierTold> {
+        [self.frontier_told(n, l) for n in self.frontier_names() for l in LAYOUTS if !self.retired(n, l) && self.store.named(frontier_key(n, l)) != null]
+            .sorted_by_key(0 - it.kept_ms)
+    }
+
+    fn frontier_told(name: string, layout: string) -> EngineFrontierTold {
+        let reached = hashes()
+        let asked = hashes()
+        let held = hashes()
+        let answers = [self.frontier_reached(h!, layout, reached, asked, held) ?? 0 for k in kept_keys(name, layout) for h in [self.store.named(k)] if h != null]
+        asked.each((k) -> { let _ = self.traces_kept(k, held, reached) })
+        let missing: Cell<int> = Cell.new(0)
+        reached.each((h) -> { if !self.store.recorded(h) { missing.set(missing.get() + 1) } })
+        let told = EngineFrontierTold {
+            missing: missing.get(),
+            name: name,
+            layout: layout,
+            kept_ms: EngineKeeper.from_saved(self.named_blob(self.keeper_of(name, layout)) ?? "".bytes())?.kept_ms ?? 0,
+            answers: answers.first() ?? 0,
+            reaches: reached.count(),
+            lost: self.frontier_lost(name, layout),
+        }
+        for set in [reached, asked, held] { set.freed() }
+        told
+    }
+
+    /// Whether the frontier `name`, laid as `layout`, is told by name and is not to be read: its blob is gone, or one it
+    /// rests on.
+    fn frontier_lost(name: string, layout: string) -> bool {
+        let h? = self.store.named(frontier_key(name, layout)) else { return false }
+        if layout != LAYOUT && layout != WHOLE { return self.flat_lost(h) }
+        let f? = self.frontier_at(h, if layout == LAYOUT { self.chain_at(LAYOUT, h) } else { null }) else { return true }
+        self.graph_of(f) == null
+    }
+
+    /// The name the keeper of the frontier `name`, laid as `layout`, is told under: one told of the name alone speaks for
+    /// each layout that has none of its own.
+    fn keeper_of(name: string, layout: string) -> EngineHash {
+        let own = keeper_key("${layout}${name}")
+        if self.store.named(own) == null { keeper_key(name) } else { own }
+    }
+
+    /// The store's lists of its frontiers, as they reach: the name of each and its blob, where one is kept.
+    fn listing_reached() -> List<EngineHash> {
+        [h for k in [frontiers_key(), roots_key(), standing_key()] for b in [self.store.named(k)] if b != null for h in [k, b!]]
+    }
+
+    /// The frontier kept under `name`, its chain folded.
+    fn frontier(name: string) -> EngineFrontier? {
+        let h? = self.store.named(frontier_key(name)) else { return null }
+        self.chain_folded(self.chain_at(LAYOUT, h)?)
+    }
+
+    /// The frontier kept as the blob `h`.
+    fn frontier_saved(h: EngineHash) -> EngineFrontier? { EngineFrontier.from_saved(self.store.blob(h)?) }
+
+    /// The graph `f` keeps, its columns read where they lie; none where the store lost them.
+    fn graph_of(f: EngineFrontier) -> EngineGraph? {
+        let root? = self.store.laid(f.columns)?.ok() else { return null }
+        let laid? = laid_columns(f.columns, root).ok() else { return null }
+        graph_over(laid, f.over)
+    }
+
+    /// The names frontiers were kept under in this store.
+    fn frontier_names() -> List<string> {
+        let saved? = self.named_blob(frontiers_key()) else { return [] }
+        EngineFrontiers.from_saved(saved)?.names ?? []
+    }
+
+    /// WHETHER THE FRONTIER `name` IS RETIRED: the program it was the build of is gone from the disk (`program_stands`),
+    /// or nobody has kept it for `RETIRED_AFTER_MS`. A retired frontier roots nothing, so a compaction lets go of what it alone reached; a
+    /// frontier kept before keepers were told is no one's to retire.
+    fn retired(name: string, layout: string = LAYOUT) -> bool { self.kept_no_more(self.keeper_of(name, layout)) }
+
+    /// Whether the keeper told under `key` keeps its frontier no more.
+    fn kept_no_more(key: EngineHash) -> bool {
+        let told? = self.store.named(key) else { return false }
+        // told and gone: a compaction let the frontier go, and its keeper with it
+        let saved? = self.store.blob(told) else { return true }
+        let keeper? = EngineKeeper.from_saved(saved) else { return false }
+        // LICENSED input.clock: how long since a frontier was kept, read only to retire it
+        if keeper.kept_ms > BOOT_CLOCK_END && wall_secs() * 1000 - keeper.kept_ms > RETIRED_AFTER_MS { return true }
+        let root? = keeper.root else { return false }
+        !program_stands(root)
+    }
+
+    /// Why a compaction begun now would stand back as the last one did: the room it lacked is lacking still, or a store it
+    /// waited for stands open yet. None where none stood back since the last whole one, or what stopped it has changed.
+    fn stands_back() -> EngineStoodBack? {
+        let note? = EngineStoodBack.from_saved(self.named_blob(stood_back_key())?) else { return null }
+        match note {
+            .Crowded -> if self.store.drained() { null } else { note },
+            .Short(wants) -> if self.store.room() < wants { note } else { null },
+            .Unkept(until) -> if wall_secs() < until { note } else { null },
+            .Strange(_, until) -> if wall_secs() < until { note } else { null },
+            .Shrunk(_, _, until) -> if wall_secs() < until { note } else { null },
+        }
+    }
+
+    /// How many answers each frontier held when a compaction last ended, by its name.
+    fn last_standing() -> List<EngineStanding> {
+        let saved? = self.named_blob(standing_key()) else { return [] }
+        EngineStandings.from_saved(saved)?.all ?? []
+    }
+
+    /// A compaction stood back, and why: what the next one asks before it marks anything.
+    fn stood_back(why: EngineStoodBack) { self.store.name(stood_back_key(), self.store.kept(why.saved())) }
+
+    /// The octets the store held when it was last compacted; none where it never was.
+    fn compacted_octets() -> int {
+        let saved? = self.named_blob(compacted_key()) else { return 0 }
+        EngineCompacted.from_saved(saved)?.octets ?? 0
+    }
+
+    /// How many segments the store kept when it was last compacted; none where it never was, or where the compaction
+    /// that kept it did not say.
+    fn compacted_segments() -> int {
+        let saved? = self.named_blob(compacted_segments_key()) else { return 0 }
+        EngineCompactedSegments.from_saved(saved)?.segments ?? 0
+    }
+
+    /// The blob the name `key` names, where it names one the store holds.
+    fn named_blob(key: EngineHash) -> Bytes? { self.store.blob(self.store.named(key)?) }
+
+    /// The frontier `name`, whole in this store, to start from; none where none is kept, or it is not whole.
+    fn begun_whole(name: string, root: string?) -> EngineBegun? {
+        let blob? = self.begun_at(name, root) else { return null }
+        let chain? = self.chain_at(LAYOUT, blob) else { return null }
+        let taken? = self.chain_whole(chain) else { return null }
+        let graph? = self.graph_of(taken.frontier) else { return null }
+        EngineBegun { blob: blob, chain: chain, taken: taken, graph: graph }
+    }
+
+    /// The frontier `name` of the program at `root` taken up — as `frontier_named` names it — or, where none is whole, the
+    /// last run of `program` in any checkout: what it held is held again, and what read an input whose stamp moved, or that
+    /// this program cannot ask, is let go.
+    fn resumed(name: string, root: string? = null, program: string? = null) {
+        let shared = frontier_shared(name, program)
+        let own = self.begun_whole(frontier_named(name, root), root)
+        let up? = if own != null || shared == null { own } else { self.begun_whole(shared!, null) } else { return }
+        let blob = up.blob
+        let taken = up.taken
+        self.revision.set(taken.revision + 1)
+        let f = taken.frontier
+        let graph = up.graph
+        graph.owed.decides.set(self.graph.get().owed.decides.get())
+        graph.owed.outside_before.set(taken.outside)
+        self.graph.set(graph)
+        self.rows_unplaced()
+        self
+            .chain_taken
+            .set(
+                EngineTakenUp {
+                    at: EngineChainAt { blob: blob, links: up.chain.links[0].link.links },
+                    besides: self.besides_at(self.store.named(besides_key(blob))),
+                    frontier: f,
+                    image: taken.image,
+                },
+            )
+        self.besides_up.set(blob)
+        let from = standing(root) ?? ""
+        for p in f.places { if !self.places.get().has(p.package) { self.places.put(p.package, normalized(joined_path(from, p.dir))) } }
+        let inputs = f.inputs.filter((s) -> self.defines_as(taken.asked.get(s.key)))
+        for s in inputs {
+            self.asked_inputs.put(s.key, taken.asked.get(s.key)!)
+            self.stamped.put(s.key, s)
+        }
+        let held_pins = [self.pin_spelled(p, by) for p, by in self.pins.get()]
+        let known = self.stamped.get()
+        self
+            .changed(
+                [s.key for s in f.inputs if !known.has(s.key) || told(s) && !self.still(s, held_pins)]
+                    .concat(self.set_inputs.get().keys())
+                    .concat(self.sets_moved(taken.image)),
+            )
+        let untold = inputs.filter(!told(it)).map(it.key)
+        let anew = [AskedAnew { key: k, now: self.asked_anew(k) } for k in untold]
+        self.let_go([a.key for a in anew if !(a.now is .Stands)])
+        for a in anew {
+            match a.now {
+                .Stands or .InDoubt -> { continue },
+                .Answers(q, answer) -> self.settled(q, () -> answer),
+            }
+        }
+        self.changed([k for k in untold if self.current(k) == null])
+    }
+
+    /// The input known as `key`, which nothing told of, run before what read it is put in doubt.
+    fn asked_anew(key: EngineHash) -> EngineAnew {
+        let q? = self.question_known(key) else { return .InDoubt }
+        let definition? = self.defining(q) else { return .InDoubt }
+        let graph = self.graph.get()
+        let place? = graph.place_of(key) else { return .InDoubt }
+        let before = (definition.stamp)(self, q.question.arguments)
+        let run = self.recorded(null, () -> (definition.run)(self, q.question.arguments))
+        if !run.reads.is_empty() || !run.rows.is_empty() || !run.kept.is_empty() {
+            return .InDoubt
+        }
+        let answer = self.store.kept(run.bytes)
+        if !graph.stands(place) || graph.answered_at(place) != answer {
+            return .Answers(q, run.bytes)
+        }
+        let stamp = if before == (definition.stamp)(self, q.question.arguments) { before } else { null }
+        let trace = run.trace(answer, [], 0) with { stamp: stamp }
+        if stamp != null { let _ = self.trace_kept(key, trace) }
+        self.written_up(q, definition, trace)
+        .Stands
+    }
+
+    /// The frontier `name` held for as long as this store stands: its blob, named by a name of its own and that name leased,
+    /// in the turn a compaction reads both in, so it finds this one named or held. One retired is told kept, so it is no
+    /// more. None where it is named nothing.
+    fn begun_at(name: string, root: string?) -> EngineHash? {
+        // LICENSED input.clock: a frontier taken up is told kept, so no compaction retires it meanwhile
+        if self.retired(name) { self.kept_by(name, root, wall_secs() * 1000) }
+        let begun: Cell<EngineHash?> = Cell.new(null)
+        self.store.in_turn(() -> begun.set(self.begun_now(name)))
+        begun.get()
+    }
+
+    /// The frontier `name` laid as `layout` as it is named now, this image's own where it kept one, held: to be asked in turn.
+    fn begun_now(name: string, layout: string = LAYOUT) -> EngineHash? {
+        let last? = self.store.named(frontier_key(name, layout)) else { return null }
+        let now = if layout == LAYOUT { self.own_or(name, last) } else { last }
+        let held = taken_up_key(now)
+        if self.store.named(held) == null { self.store.name(held, now) }
+        let _ = self.store.begun_from(held)
+        now
+    }
+
+    /// The frontier `name` this image kept last; `last` where that is it, or it kept none that stands.
+    fn own_or(name: string, last: EngineHash) -> EngineHash {
+        let others = self.others(name)
+        if others.is_empty() { return last }
+        let mine? = self.running_image()?.print else { return last }
+        if self.image_of(last) == mine { return last }
+        others.find((h) -> self.image_of(h) == mine) ?? last
+    }
+
+    /// Whether the input `s` is as it was: the pin it rests on still held, else its stamp unmoved. One this
+    /// engine does not ask, or that neither the frontier nor its question tells the words of, is not as it was, so what
+    /// read it is let go.
+    fn still(s: EngineStamped, held_pins: List<string>) -> bool {
+        if s.pin != null { return held_pins.contains(s.pin!) }
+        if s.stamp == null { return false }
+        let as_asked? = self.asked_inputs.get().get(s.key) else { return false }
+        let definition? = self.definition_as(as_asked.by.query, as_asked.by.laid) else { return false }
+        let arguments? = as_asked.arguments ?? self.arguments_of(s.key) else { return false }
+        (definition.stamp)(self, arguments) == s.stamp
+    }
+
+    /// Whether this engine asks what is asked as `as_asked`: none tells nothing.
+    fn defines_as(as_asked: EngineInputAsked?) -> bool { as_asked != null && self.definition_as(as_asked!.by.query, as_asked!.by.laid) != null }
+
+    /// What the question known as `key` is asked, read out of it where it lies; none where the store lost it.
+    fn arguments_of(key: EngineHash) -> Bytes? {
+        let question? = self.store.laid(key)?.ok() else { return null }
+        EngineQuestion.arguments_in(question).ok()
+    }
+
+    /// Whether the question known as `key` is one this engine asks again: its query known here.
+    /// A frontier's input that is no such question can be told of by nothing here, so it is carried no further and what
+    /// read it is let go: asked again, each finds the trace that still holds.
+    fn defines(key: EngineHash) -> bool { self.asked_again(key) != null }
+
+    /// The question known as `key`, where this engine asks it again (`defines`).
+    fn asked_again(key: EngineHash) -> EngineAsk? {
+        let q? = self.question_known(key) else { return null }
+        if self.defining(q) == null { null } else { q }
+    }
+
+}
+
+/// A COMPACTION OF AN ENGINE'S STORE: every hash reached, every question whose traces are marked, each pair of a question
+/// and an answer held of it, and each root marked with what it named then.
+export type EngineCompaction = {
+    engine: Engine,
+    reached: EngineHashes = hashes(),
+    asked: EngineHashes = hashes(),
+    held: EngineHashes = hashes(),
+    /// How many answers the larger of each frontier's last two holds, by its name.
+    standing: Cell<Map<string, int>> = Cell.new({}),
+    /// What lies here and is not to be read, where something does.
+    strange: Cell<string?> = Cell.new(null),
+    /// Whether the frontiers may hold far less than they did after the last compaction: where someone said so.
+    less: bool = false,
+    roots: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+    /// Whether each frontier is retired, by the name it is kept under, as it was found when first asked: what says so may
+    /// go with it, so it is not asked again but where its keeper told another note since.
+    judged: Cell<Map<EngineHash, EngineJudged>> = Cell.new({}),
+    /// Each frontier let go whole, since something it reaches lies nowhere: none, unless something kept was let go of.
+    lost: Cell<List<EngineFrontierTold>> = Cell.new([]),
+    /// Why it went no further, when last asked.
+    stopped: Cell<EngineStoodBack> = Cell.new(EngineStoodBack.Crowded),
+    /// Whether it may go on, as whoever began it says: asked before each step, and every `MET_A_LOOK` questions marked.
+    goes_on: fn() -> bool = () -> true,
+    /// Whether it was told not to: it marks and lets go of nothing more.
+    given_up: Cell<bool> = Cell.new(false),
+    /// How many questions' traces it was to mark so far.
+    met: Cell<int> = Cell.new(0),
+}
+
+/// How many questions a compaction marks between two looks at whether it may go on.
+const MET_A_LOOK: int = 1000
+
+/// Why a compaction stood back.
+@Encoded
+@root_form
+export enum EngineStoodBack {
+    /// A store that stood open before what goes was listed to leave stood throughout.
+    Crowded
+    /// The disk had less than `wants` octets free.
+    Short(wants: int)
+    /// A record is not where the index says it is, so nothing may go: not looked at again before `until`, in seconds of
+    /// the wall clock.
+    Unkept(until: int)
+    /// `what`, a frontier or a part of one, lies here and this compiler cannot read it, so nothing it reaches may be told
+    /// dead: not looked at again before `until`.
+    Strange(what: string, until: int)
+    /// The frontiers that stood at the last compaction hold `now` answers where they held `before`, which is a fault until
+    /// someone says it is not: not looked at again before `until`.
+    Shrunk(now: int, before: int, until: int)
+}
+
+/// How long a compaction stands back for what it cannot read, and for frontiers that hold far less than they did: an hour.
+const UNKEPT_WAIT_SECS: int = 3600
+
+/// Frontiers hold far less than they did where they hold under one part in this many of it, and held more than `FEW`.
+const FAR_LESS: int = 4
+
+const FEW: int = 100
+
+impl EngineCompaction {
+    /// What no mark reaches let go, a step at a time, and how many files went; none where a store that stood before still
+    /// does, or where the disk has no room for what is written again, `stopped` saying which: asked again, it goes on from
+    /// where it stopped. None too where it may not go on, which `given_up` says. Ended once, it is asked nothing more.
+    fn ended() -> int? {
+        let e = self.engine
+        while true {
+            if self.gives_up() { return null }
+            let wait = wall_secs() + UNKEPT_WAIT_SECS
+            let strange = self.strange.get()
+            if strange != null { return self.stood(EngineStoodBack.Strange(strange!, wait)) }
+            let shrunk = self.shrunk(wait)
+            if shrunk != null { return self.stood(shrunk!) }
+            match self.stepped() {
+                .Done(gone) -> {
+                    for set in [self.reached, self.asked, self.held] { set.freed() }
+                    e
+                        .store
+                        .name(
+                            compacted_key(),
+                            e.store.kept(EngineCompacted { octets: e.store.octets() }.saved()),
+                        )
+                    e
+                        .store
+                        .name(
+                            compacted_segments_key(),
+                            e
+                                .store
+                                .kept(EngineCompactedSegments { segments: e.store.segments() }.saved()),
+                        )
+                    e
+                        .store
+                        .name(
+                            standing_key(),
+                            e
+                                .store
+                                .kept(
+                                    EngineStandings {
+                                        all: [EngineStanding { name: n, held: h } for n, h in self.standing.get()],
+                                    }
+                                        .saved(),
+                                ),
+                        )
+                    return gone
+                },
+                .Unkept -> { return self.stood(EngineStoodBack.Unkept(wait)) },
+                .Short(wants) -> { return self.stood(EngineStoodBack.Short(wants)) },
+                .Stands -> { return self.stood(EngineStoodBack.Crowded) },
+                rest -> { continue },
+            }
+        }
+        null
+    }
+
+    /// Whether it may not go on: told so once, it stays so.
+    fn gives_up() -> bool {
+        if !self.given_up.get() && !(self.goes_on)() { self.given_up.set(true) }
+        self.given_up.get()
+    }
+
+    /// It went no further, and why: none went.
+    fn stood(why: EngineStoodBack) -> int? {
+        self.stopped.set(why)
+        null
+    }
+
+    /// The frontiers that stood at the last compaction, and stand now or were let go whole, told to hold far less than they did, where they do.
+    fn shrunk(wait: int) -> EngineStoodBack? {
+        if self.less { return null }
+        let lost = self.lost.get().map(it.name)
+        let both = [s for s in self.engine.last_standing() if self.standing.get().has(s.name) || lost.contains(s.name)]
+        let before = both.fold(0, (sum, s) -> sum + s.held)
+        let now = both.fold(0, (sum, s) -> sum + (self.standing.get().get(s.name) ?? 0))
+        if before > FEW && now * FAR_LESS < before { EngineStoodBack.Shrunk(now, before, wait) } else { null }
+    }
+
+    /// One step, and what is kept marked again where it is to be; none where something is not to be read.
+    fn stepped() -> EngineSwept {
+        if self.strange.get() != null { return EngineSwept.Unkept }
+        let step = self.engine.store.swept()
+        if step is .Moved { self.marked() }
+        step
+    }
+
+    /// Whether the frontier kept under `name` is retired, whose keeper is told under `keeper`.
+    fn retired(name: EngineHash, keeper: EngineHash) -> bool {
+        let told = self.engine.store.named(keeper)
+        let was = self.judged.get().get(name)
+        if was != null && (!was!.retired || told == null || told == was!.keeper) { return was!.retired }
+        let now = self.engine.kept_no_more(keeper)
+        self.judged.put(name, EngineJudged { retired: now, keeper: told })
+        now
+    }
+
+    /// What every root reaches marked and told to the store, to be kept through the sweep. Where something reached lies
+    /// nowhere, each frontier that reaches it is let go whole, its program working it out again, and the rest told anew, a
+    /// trace that lost a read of its own among none of it.
+    fn marked() {
+        self.told()
+        if self.given_up.get() || self.engine.store.absent() == 0 || !self.engine.store.looked() { return }
+        for f in self.engine.frontiers_told() {
+            if f.missing == 0 || self.let_go(f) { continue }
+            self
+                .judged
+                .put(
+                    frontier_key(f.name, f.layout),
+                    EngineJudged {
+                        retired: true,
+                        keeper: self.engine.store.named(self.engine.keeper_of(f.name, f.layout)),
+                    },
+                )
+            self.lost.push(f)
+        }
+        for set in [self.reached, self.asked, self.held] { set.cleared() }
+        self.roots.set({})
+        self.standing.set({})
+        self.told()
+    }
+
+    /// Whether `f` was found retired, or let go for what it lacks.
+    fn let_go(f: EngineFrontierTold) -> bool { self.retired(frontier_key(f.name, f.layout), self.engine.keeper_of(f.name, f.layout)) }
+
+    /// What every root reaches as it stands now marked: each root that named otherwise when last marked, read; each
+    /// question it holds that was not asked before, and each whose traces moved since, its traces read.
+    fn told() {
+        let e = self.engine
+        let fresh = hashes()
+        let retired = (name: EngineHash, keeper: EngineHash) -> self.retired(name, keeper)
+        let strange = e.strange_frontier(retired)
+        if strange != null { self.strange.set("${strange!.name}, laid as ${strange!.layout}") }
+        for k in e.listing_reached().concat(e.set_inputs.get().values()) { self.reached.mark(k) }
+        for r in e.compaction_roots(retired) {
+            let now = e.store.named(r.key)!
+            if self.roots.get().get(r.key) == now { continue }
+            self.roots.put(r.key, now)
+            self.reached.mark(r.key)
+            if r.frontier { self.frontier_met(r, now, fresh) } else { self.reached.mark(now) }
+        }
+        for h in e.every_held() { held_marked(h.key, h.answer, self.reached, fresh, self.held) }
+        self.asked.each((k) -> { if e.traces_moved(k, self.reached) { self.traces_met(k) } })
+        fresh
+            .each(
+                (k) -> {
+                    self.traces_met(k)
+                    self.asked.mark(k)
+                },
+            )
+        fresh.freed()
+        if !self.given_up.get() { e.store.kept_through(self.reached) }
+    }
+
+    /// The frontier `r` names, or one a build took up, kept as the blob `h`, marked.
+    fn frontier_met(r: EngineRoot, h: EngineHash, fresh: EngineHashes) {
+        let holds? = self.engine.frontier_reached(h, r.layout, self.reached, fresh, self.held) else {
+            self.strange.set(r.name ?? "a frontier a build began from")
+            return
+        }
+        let n? = r.name else { return }
+        if holds > self.standing.get().get(n) ?? -1 { self.standing.put(n, holds) }
+    }
+
+    fn traces_met(key: EngineHash) {
+        self.met.set(self.met.get() + 1)
+        if self.met.get() % MET_A_LOOK == 0 { let _ = self.gives_up() }
+        if self.given_up.get() { return }
+        if !self.engine.traces_kept(key, self.held, self.reached) { self.strange.set("what a question read") }
+    }
+}
+
+/// The name the frontier kept as the blob `h` is held under by what took it up.
+fn taken_up_key(h: EngineHash) -> EngineHash { hash("taken up ${h.spelled()}".bytes()) }
+
+/// How many times the octets a store held after its last compaction it holds before it is compacted again.
+export const OUTGROWN: int = 2
+
+/// How many times the segments it kept after its last compaction a store keeps before it is compacted again.
+export const OUTGROWN_SEGMENTS: int = 4
+
+/// The name what the answers of the frontier kept as the blob `h` kept beside them is told under.
+fn besides_key(h: EngineHash) -> EngineHash { hash("beside ${h.spelled()}".bytes()) }
+
+/// HOW A FRONTIER AND WHAT IT REACHES ARE LAID, in a word: the names it is kept under begin with it, so a compiler never
+/// takes up what it cannot read. Another word wherever an older compiler would misread one of them.
+export const LAYOUT: string = "graph of reads, chained by size, asked by key and told, who asked "
+
+/// How a frontier was laid before it was a chain: one blob, read whole. Taken up where no chain is kept yet.
+const WHOLE: string = "graph of reads "
+
+/// The chain the besides of a frontier are kept as.
+const BESIDES: string = "besides "
+
+/// Layouts this compiler neither takes up nor reads: a frontier laid so is not resumed, roots nothing, and stands no
+/// compaction back.
+const TAKEN_UP_NO_MORE: List<string> = [
+    "graph of reads, chained ",
+    "graph of reads, chained, asked ",
+    "graph of reads, chained, asked as laid, revised ",
+    "graph of reads, chained, asked by key ",
+    "graph of reads, chained, asked by key, who asked ",
+    "graph of reads, chained by size, asked by key, who asked ",
+]
+
+/// Every layout whose frontiers a compaction reads: what they hold is kept for the compilers that kept it, the older ones
+/// as `EngineFlatFrontier`. One laid otherwise stands a compaction back (`strange_frontier`).
+const LAYOUTS: List<string> = [LAYOUT, WHOLE, "laid frontier, cycles whole, ", "laid frontier "]
+
+fn frontier_key(name: string, layout: string = LAYOUT) -> EngineHash { hash("${layout}${name}".bytes()) }
+
+/// The frontier `name` of the program at `root`: one store serves the machine, so each program keeps its own — the name
+/// alone where no program is named.
+fn frontier_named(name: string, root: string?) -> string {
+    let r? = root else { return name }
+    "${name} ${r}"
+}
+
+/// The name the last run of `program` is kept under as the frontier `name`, whichever checkout ran it; none where no
+/// program is named.
+fn frontier_shared(name: string, program: string?) -> string? {
+    let p? = program else { return null }
+    "${name} of ${p}"
+}
+
+/// Where the program at `root` stands, by the one name a place is known by; none where no program is named.
+fn standing(root: string?) -> string? {
+    let r? = root else { return null }
+    real_path(r) ?? r
+}
+
+/// The name the frontier kept under `name` before the last is kept under.
+fn previous_key(name: string, layout: string = LAYOUT) -> EngineHash { hash("${layout}before ${name}".bytes()) }
+
+/// How many images besides the one that kept the last frontier of a name keep one there: the newest, an older one let go.
+const OTHER_IMAGES: int = 3
+
+/// The names those are kept under, the newest first.
+fn other_keys(name: string, layout: string = LAYOUT) -> List<EngineHash> { [other_key(name, i, layout) for i in 0..OTHER_IMAGES] }
+
+fn other_key(name: string, at: int, layout: string = LAYOUT) -> EngineHash { hash("${layout}of another image ${at} ${name}".bytes()) }
+
+/// Every name a frontier `name` laid as `layout` is kept under: the last, the one before, and those of other images.
+fn kept_keys(name: string, layout: string) -> List<EngineHash> { [frontier_key(name, layout), previous_key(name, layout), ..other_keys(name, layout)] }
+
+/// The name who keeps the frontier `name`, and when, is kept under.
+fn keeper_key(name: string) -> EngineHash { hash("frontier keeper ${name}".bytes()) }
+
+/// Whether a program lies at `root`: a directory that holds a file, as every program's does. One emptied and left standing
+/// is as gone as one removed; one that cannot be listed is taken to stand.
+fn program_stands(root: string) -> bool {
+    match list_dir(root) {
+        .Ok(names) -> names.any((n) -> !is_dir("${root}/${n}")),
+        .Err(_) -> exists(root),
+    }
+}
+
+/// How long a frontier nobody keeps stands: fourteen days.
+const RETIRED_AFTER_MS: int = 1209600000
+
+/// How much of the disk a compaction leaves free, whatever it writes beside the store: one and a half gigabytes.
+const COMPACTION_SPARE: int = 1500000000
+
+/// The name why the last compaction stood back is kept under: a whole one lets go of it.
+fn stood_back_key() -> EngineHash { hash("compaction stood back".bytes()) }
+
+/// What no clock counting from a machine's boot reaches: a keeper's time at or under it is of such a clock, so it says
+/// nothing of the frontier's age.
+const BOOT_CLOCK_END: int = 1000000000000
+
+/// The name what every compiler tells of the frontiers it keeps is kept under.
+fn roots_key() -> EngineHash { hash("frontier roots".bytes()) }
+
+/// The name how much each frontier held at the last compaction is kept under.
+fn standing_key() -> EngineHash { hash("frontiers standing".bytes()) }
+
+/// The name the store's list of frontier names is kept under.
+fn frontiers_key() -> EngineHash { hash("frontiers".bytes()) }
+
+/// The name what the store held at its last compaction is kept under.
+fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
+
+/// The name how many segments the store kept at its last compaction is kept under.
+fn compacted_segments_key() -> EngineHash { hash("compacted segments".bytes()) }
+
+/// What a store holds against what its last compaction kept: whether a compaction is owed, and both sides of both
+/// measures (its octets and segments, and the octets and segments the last compaction kept).
+export type EngineOwed = {
+    owed: bool,
+    octets: int,
+    kept_octets: int,
+    segments: int,
+    kept_segments: int,
+}
+
+/// Whether the store `store` holds `OUTGROWN` times the octets or `OUTGROWN_SEGMENTS` times the segments it held after
+/// its last compaction: a compaction is owed. An empty store holds no positive basis and is owed nothing; a store never
+/// compacted that holds anything is owed one; a last compaction that did not say how many segments it kept is judged by
+/// octets alone.
+export fn compaction_owed(store: dyn EngineStore) -> EngineOwed {
+    let kept_octets = compacted_octets_saved(store)
+    let kept_segments = compacted_segments_saved(store)
+    let octets = store.octets()
+    let segments = store.segments()
+    let owed = octets > 0 && octets >= OUTGROWN * kept_octets ||
+        kept_segments > 0 && segments >= OUTGROWN_SEGMENTS * kept_segments
+    EngineOwed {
+        owed: owed,
+        octets: octets,
+        kept_octets: kept_octets,
+        segments: segments,
+        kept_segments: kept_segments,
+    }
+}
+
+fn named_blob_saved(store: dyn EngineStore, key: EngineHash) -> Bytes? {
+    let named? = store.named(key) else { return null }
+    store.blob(named)
+}
+
+fn compacted_octets_saved(store: dyn EngineStore) -> int {
+    let saved? = named_blob_saved(store, compacted_key()) else { return 0 }
+    EngineCompacted.from_saved(saved)?.octets ?? 0
+}
+
+fn compacted_segments_saved(store: dyn EngineStore) -> int {
+    let saved? = named_blob_saved(store, compacted_segments_key()) else { return 0 }
+    EngineCompactedSegments.from_saved(saved)?.segments ?? 0
+}
+
+/// How `inputs` are asked as a link keeps it, `asked` saying how by an input's key: each pair of a query and its layout
+/// once, and each input's place among them; an input `asked` does not know is laid at -1.
+fn asked_columns(inputs: List<EngineStamped>, asked: Map<EngineHash, EngineInputAsked>) -> EngineAskedColumns {
+    let ways = [asked.get(s.key) for s in inputs]
+    let defined = [w!.by for w in ways if w != null].distinct()
+    mut at: Map<EngineDefined, int> = {}
+    for i, d in defined { at.set(d, i) }
+    EngineAskedColumns {
+        defined: defined,
+        definition_of: [if w == null { -1 } else { at.get(w!.by)! } for w in ways],
+        arguments: [w?.arguments for w in ways],
+    }
+}
+
+/// Whether playing `over` back, run after run up to the revision `now`, has cost more than `times` what laying the `count`
+/// places it stands over does.
+fn played_out(over: EngineOver, now: int, count: int, times: int) -> bool {
+    over.played(now) * PLAYED_COST > count * LAID_COST * times
+}
+
+/// Whether the input `s` was kept with something to tell it by: a stamp, or a pin.
+fn told(s: EngineStamped) -> bool { s.stamp != null || s.pin != null }
+
+/// How many times what is known over columns they must hold, or the graph is laid anew.
+const OVER_SHARE: int = 4
+
+/// What a place known over the columns costs a run that plays it back, and what laying one costs, as one to the other: 4.7
+/// and 2.9 microseconds of the compiler's own graph, of 42,700 places played back and 880,908 laid.
+const PLAYED_COST: int = 5
+
+const LAID_COST: int = 3
+
+/// How many times what laying a graph costs playing it back has cost before the run that keeps it lays it itself.
+const LAID_HERE: int = 2
+
+/// The question known as `key` marked. A place of a relation is read by a key no store holds, and answers by a version of
+/// its rows none holds either: marked, they would be told as lying nowhere, and the frontier that reaches them let go whole.
+fn question_marked(key: EngineHash, reached: EngineHashes) { if !is_place_key(key) { reached.mark(key) } }
+
+/// What a frontier or this engine holds of `key`, answering `answer`, marked: the question asked, the pair held, and
+/// the answer reached: what a part answers is no blob.
+fn held_marked(
+    key: EngineHash,
+    answer: EngineHash,
+    reached: EngineHashes,
+    asked: EngineHashes,
+    held: EngineHashes,
+) {
+    if is_place_key(key) { return }
+    asked.mark(key)
+    held.mark_pair(key, answer)
+    if !answer.of_part() { reached.mark(answer) }
+}
+
+impl EngineFrontier {
+    /// This with the link `next` laid over it.
+    fn under(next: EngineFrontierLink) -> EngineFrontier {
+        next.frontier with { over: self.over.then(EngineOverMoved { added: next.frontier.over, left: next.left }), inputs: stamped_over(self.inputs, next) }
+    }
+}
+
+impl EngineFrontierLink {
+    /// This, then `next` over it, as one link: laid over what this rests on, it says what both do.
+    fn then(next: EngineFrontierLink) -> EngineFrontierLink {
+        mut asked: Map<EngineHash, EngineInputAsked> = {}
+        mut outside: Map<EngineHash, int> = {}
+        for link in [self, next] {
+            asked_told(asked, link)
+            outside_told(outside, link)
+        }
+        let frontier = self.frontier.under(next)
+        next with { frontier: frontier, left: self.left.and(next.left), unstamped: self.unstamped.concat(next.unstamped).distinct(), asked: asked_columns(frontier.inputs, asked), outside: come_to(outside) }
+    }
+}
+
+/// The links whose bodies are `bodies`, the oldest first, as one link; none where one is not to be read. FOLDED FROM THE
+/// NEWEST: an older link is as large as all above it or larger, so each is walked about twice however many there are.
+fn links_folded(bodies: List<Bytes>) -> EngineFrontierLink? {
+    let last = bodies.length - 1
+    mut all = EngineFrontierLink.from_saved(bodies[last])?
+    for i in 1..bodies.length { all = (EngineFrontierLink.from_saved(bodies[last - i])?).then(all) }
+    all
+}
+
+/// Them as the body of one link.
+fn links_merged(bodies: List<Bytes>) -> Bytes? { links_folded(bodies)?.saved() }
+
+/// The besides links whose bodies are `bodies`, the oldest first, as the body of one: each question as the newest tells it.
+fn besides_merged(bodies: List<Bytes>) -> Bytes? {
+    mut told: Map<EngineHash, EngineBeside> = {}
+    for body in bodies {
+        let link = EngineBesides.from_saved(body)?
+        for b in link.all { told.set(b.key, b) }
+    }
+    EngineBesides { all: told.values() }.saved()
+}
+
+/// The inputs `inputs`, then what the link `next` stamped anew and no longer holds.
+fn stamped_over(inputs: List<EngineStamped>, next: EngineFrontierLink) -> List<EngineStamped> {
+    mut out: Map<EngineHash, EngineStamped> = {}
+    for s in inputs { out.set(s.key, s) }
+    for k in next.unstamped { out.remove(k) }
+    for s in next.frontier.inputs { out.set(s.key, s) }
+    out.values()
+}
+
+/// What `link` says was asked from outside, and when last, over what the links before it say.
+fn outside_told(mut outside: Map<EngineHash, int>, link: EngineFrontierLink) { for r in link.outside { outside.set(r.key, r.at) } }
+
+/// How `link` tells each of its inputs is asked put in `asked`, over what an older link told: an input laid with nothing told
+/// tells nothing.
+fn asked_told(mut asked: Map<EngineHash, EngineInputAsked>, link: EngineFrontierLink) {
+    let columns = link.asked
+    for i, s in link.frontier.inputs {
+        let d = if i < columns.definition_of.length { columns.definition_of[i] } else { -1 }
+        let arguments = if i < columns.arguments.length { columns.arguments[i] } else { null }
+        if d >= 0 && d < columns.defined.length { asked.set(s.key, EngineInputAsked { by: columns.defined[d], arguments: arguments }) }
+    }
+}

@@ -1,0 +1,136 @@
+// What a file means, rewritten once a revision: each item by its own text, each name a rewrite asks by its name,
+// however many readers ask them.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use homes.{PRELUDE}
+use items.{AvraSourceFile}
+use names_apart.{AvraPackage as NamedPackage}
+use package.{AvraPackage, AvraSources}
+use tests.package_support.{P}
+
+/// A file whose items index a list, make a record and pass a trailing block: each asks a name of its own kind.
+const A_TEXT: string = "type R = { x: int }\nfn f(xs: List<int>) -> int { xs[0] }\nfn g() -> R { R { x: 1 } }\nfn k(go: fn() -> int) -> int { go { 1 } }\n"
+
+/// A second file of the package.
+const B_TEXT: string = "fn h() -> int { 2 }\n"
+
+/// The questions what a file means asks, each by its query.
+const MEANT_QUERIES: List<string> = [".meant_item", ".meant_reading", ".headed_named", ".laid_named", ".slot_named"]
+
+/// The package `p` of the files `a` and `b`, at `src/a.av` and `src/b.av`, over an empty prelude, in the engine in force.
+fn listed(a: string, b: string) { listed_at(["src/a.av", "src/b.av"], [a, b]) }
+
+/// The package `p` of the files `texts`, each at its path in `paths`, over an empty prelude, in the engine in force.
+fn listed_at(paths: List<string>, texts: List<string>) {
+    ctx.engine.buffered(EnginePlace.Package(PRELUDE).at("src/prelude.av"), "")
+    AvraPackage { name: PRELUDE }.list(AvraSources { root: "src", paths: ["src/prelude.av"] })
+    for i, t in texts { ctx.engine.buffered(EnginePlace.Package("p").at(paths[i]), t) }
+    P.list(AvraSources { root: "src", paths: paths })
+}
+
+/// Every reader of what the package's files mean: each typed, each file's names refused, and `R` asked twice whether
+/// it is laid out as a record, as a block written after the name alone asks it.
+fn meant_read() {
+    let a = AvraSourceFile.Written("src/a.av")
+    let _ = P.laid_named(a, "R") && P.laid_named(a, "R")
+    for p in ["src/a.av", "src/b.av"] { let _ = P.mistyped(AvraSourceFile.Written(p)) }
+    for p in ["src/a.av", "src/b.av"] { let _ = P.names_refused(AvraSourceFile.Written(p)) }
+}
+
+/// How many questions of each of `MEANT_QUERIES` this engine has worked out of the file at `path`.
+fn meant_worked(path: string) -> List<int> { worked_of(MEANT_QUERIES, path) }
+
+/// How many questions of each of `queries` this engine has worked out of the file at `path`.
+fn worked_of(queries: List<string>, path: string) -> List<int> {
+    [[q for q in ctx.engine.done.get() if q.question.query.ends_with(m) && ctx.engine.named(q).contains(path)].length for m in queries]
+}
+
+/// The counts `ns`, said.
+fn counts_said(ns: List<int>) -> string { ns.map((n) -> "${n}").join(" ") }
+
+/// The counts `now` past the counts `before`.
+fn past(now: List<int>, before: List<int>) -> List<int> { [n - before[i] for i, n in now] }
+
+spec "a file's items are meant once a revision" {
+    then "every question a rewrite asks is asked once; a second reading asks none; a body edit in one file asks its own alone" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(A_TEXT, B_TEXT)
+        meant_read()
+        let a1 = meant_worked("src/a.av")
+        let b1 = meant_worked("src/b.av")
+        meant_read()
+        let a2 = meant_worked("src/a.av")
+        let b2 = meant_worked("src/b.av")
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/b.av"), "fn h() -> int { 3 }\n")
+        meant_read()
+        same(
+            "${a1.map((n) -> "${n > 0}").join(" ")} / ${counts_said(past(a2, a1))} ${counts_said(past(b2, b1))} / ${counts_said(past(meant_worked("src/a.av"), a2))} / ${counts_said(past(meant_worked("src/b.av"), b2))}",
+            "true true true true true / 0 0 0 0 0 0 0 0 0 0 / 0 0 0 0 0 / 1 1 0 0 0",
+        )
+    }
+}
+
+/// A file that indexes a list and makes a record, beside a collected enum gathering in its module.
+const C_TEXT: string = "type R = { x: int }\nfn f(xs: List<int>) -> int { xs[0] }\nfn g() -> R { R { x: 1 } }\ntype Named = { name: string }\nfn node(_n: Named) {}\n@node\ntype Leaf = { n: int }\ncollect enum Node = @node in self by it.name\nfn s(x: Node) -> int {\n    match x {\n        .Leaf(n) -> n,\n    }\n}\n"
+
+/// What a file reads of its layers, one head at a time: its own types, and what a rewrite asks of a name.
+const READS: List<string> = [".index_taken", ".headed_named", ".laid_named", ".slot_named"]
+
+spec "a signature added in one file asks no reader in another what it does not name" {
+    then "a fn added to b.av re-reads none of a.av's types, its collected enum's among them, and no name its rewrite asked" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(C_TEXT, B_TEXT)
+        meant_read()
+        let a1 = worked_of(READS, "src/a.av")
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/b.av"), "${B_TEXT}fn added() -> int { 3 }\n")
+        meant_read()
+        same(
+            "${a1.map((n) -> "${n > 0}").join(" ")} / ${counts_said(past(worked_of(READS, "src/a.av"), a1))}",
+            "true true true true / 0 0 0 0",
+        )
+    }
+}
+
+spec "a fn added to a module a file imports asks none of the file's types again" {
+    then "the importer's types are asked once, and not again when the module gains a name the import does not take" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed_at(["src/a.av", "src/m/x.av"], ["use m.{T}\nfn f(t: T) -> int { t.n }\n", "export type T = { n: int }\n"])
+        let a = AvraSourceFile.Written("src/a.av")
+        let _ = P.mistyped(a)
+        let first = worked_of([".index_taken"], "src/a.av")
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/m/x.av"), "export type T = { n: int }\nexport fn added() -> int { 3 }\n")
+        let _ = P.mistyped(a)
+        same("${first[0] > 0} ${worked_of([".index_taken"], "src/a.av")[0] - first[0]}", "true 0")
+    }
+}
+
+spec "a package-local import takes the names it asks for and no other" {
+    then "a private name it asks for is read, and a name it does not ask for is not" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed_at(
+            ["src/a.av", "src/m/x.av"],
+            ["use m.{Hidden, Shown}\nfn f(h: Hidden, s: Shown) -> int { h.n }\n", "type Hidden = { n: int }\nexport type Shown = { s: string }\nexport type Other = { o: int }\n"],
+        )
+        let a = AvraSourceFile.Written("src/a.av")
+        same(
+            "${P.index_taken(a).laid.map(it.name()).join(" ")} / ${P.mistyped(a).length}",
+            "Hidden Shown / 0",
+        )
+    }
+}
+
+spec "a fn added to the package's first file asks none of another file's types again" {
+    then "a file's types are asked once, and not again when the first file listed gains a name it does not read" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(B_TEXT, "type W = { n: int }\nfn g(w: W) -> int { w.n }\n")
+        let b = AvraSourceFile.Written("src/b.av")
+        let _ = P.mistyped(b)
+        let first = worked_of([".index_taken"], "src/b.av")
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/a.av"), "${B_TEXT}fn added() -> int { 3 }\n")
+        let _ = P.mistyped(b)
+        same("${first[0] > 0} ${worked_of([".index_taken"], "src/b.av")[0] - first[0]}", "true 0")
+    }
+}

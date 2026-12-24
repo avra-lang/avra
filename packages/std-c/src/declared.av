@@ -1,0 +1,209 @@
+//! A C HEADER'S DECLARATIONS, AS CLANG READ THEM. The reader takes
+//! clang's text dump of one translation unit, narrowed to the functions it
+//! was asked about (`probes`: each asked name redeclared under a marked
+//! name, `-ast-dump-filter` on the mark, `-ast-dump-decl-types` for each
+//! one's type), and answers each: its name, its answer, its seats and
+//! whether it is variadic, every type in its CANONICAL form — the type
+//! tree followed through every typedef to what it stands for, so `int64_t`
+//! and `long` are one answer.
+//!
+//! A WIDTH IS THE DATA MODEL'S, NEVER THE SPELLING'S: `long` is 64 bits
+//! under LP64 and 32 under ILP32, and plain `char`'s sign is the
+//! target's. The reader is handed the model; it never guesses one.
+//!
+//! WHAT THE DUMP DOES NOT CARRY IS NOT INVENTED: a type the reader cannot
+//! place (`long double`, a function pointer, an array, an enum) is
+//! `Unread` with its spelling, never a near guess.
+
+use @std.engine.encoding.{Encoded}
+use @std.program.saved_derive.{Saved}
+
+/// The integer widths and `char`'s sign a target gives C.
+@Encoded
+@Saved
+export type DataModel = { long_bits: int, char_signed: bool }
+
+/// Linux and macOS on 64-bit machines.
+export fn lp64() -> DataModel { DataModel { long_bits: 64, char_signed: true } }
+
+/// A C type, canonical.
+@Encoded
+@Saved
+export enum CType {
+    Void
+    Int(bits: int, signed: bool)
+    Float(bits: int)
+    /// A pointer `depth` deep to `target`, canonical; `constant` when the
+    /// pointee is.
+    Pointer(target: string, depth: int, constant: bool)
+    /// A struct or union passed by value.
+    Record(spelling: string)
+    Unread(spelling: string)
+}
+
+/// One function a header declares.
+@Encoded
+@Saved
+export type CDecl = { name: string, answer: CType, seats: List<CType>, variadic: bool }
+
+/// The mark a probe's redeclaration carries before the name it asks about.
+export const PROBE_MARK: string = "__avra_c_"
+
+/// The lines that ask clang about `names`: each redeclared under the mark, with the type it has.
+export fn probes(names: List<string>) -> string {
+    ["__typeof__(${n}) ${PROBE_MARK}${n};\n" for n in names if c_identifier(n)].join("")
+}
+
+/// Whether `n` is a name C can spell.
+fn c_identifier(n: string) -> bool {
+    let codes = n.bytes()
+    !n.is_empty() && (0..n.length).all((i) -> name_byte(codes.at(i)))
+}
+
+/// Whether the octet `c` may stand in a C name: a letter, a digit or `_`.
+fn name_byte(c: int) -> bool {
+    c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+}
+
+/// The functions one narrowed dump declares, in the order it declares them.
+export fn c_decls(dump: string, model: DataModel) -> List<CDecl> {
+    let blocks = dump.split("Dumping ${PROBE_MARK}")
+    [d for b in blocks.drop(1) for d in declared(b, model)]
+}
+
+/// One node of clang's text dump: how deep it stands, its kind, its quoted spellings, and the words
+/// after them.
+type Node = { depth: int, kind: string, quoted: List<string>, after: List<string> }
+
+/// The function one block dumps, or none where the name is no function.
+fn declared(block: string, model: DataModel) -> List<CDecl> {
+    let lines = block.split("\n")
+    let name = (lines.first() ?? "").replace(":", "").trim()
+    let nodes = [noded(l) for l in lines.drop(1) if !l.trim().is_empty()]
+    let at? = [i for i, n in nodes if n.kind == "FunctionProtoType" || n.kind == "FunctionNoProtoType"]
+        .first() else { return [] }
+    let types = type_kids(nodes, at)
+    let answer = types.first() ?? -1
+    [
+        CDecl {
+            name: name,
+            answer: if answer < 0 { .Unread("") } else { answered(spelled_at(nodes, answer), model) },
+            seats: [canonical(spelled_at(nodes, k), model) for k in types.drop(1)],
+            variadic: nodes[at].after.contains("variadic"),
+        },
+    ]
+}
+
+/// A dump line as a node: the prefix's width is its depth, two characters a level.
+fn noded(line: string) -> Node {
+    let parts = line.split("'")
+    let head = parts.first() ?? ""
+    let starts = prefix_width(head)
+    Node {
+        depth: starts / 2,
+        kind: words_of(head.substring(starts, head.length)).first() ?? "",
+        quoted: [p for i, p in parts if i % 2 == 1],
+        after: words_of(if parts.length % 2 == 1 { parts.last() ?? "" } else { "" }),
+    }
+}
+
+/// How many characters of tree drawing stand before a dump line's node.
+fn prefix_width(line: string) -> int {
+    let codes = line.bytes()
+    mut i = 0
+    while i < line.length && [124, 96, 45, 32].contains(codes.at(i)) { i = i + 1 }
+    i
+}
+
+/// The type nodes directly under node `at`, in order.
+fn type_kids(nodes: List<Node>, at: int) -> List<int> {
+    let d = nodes[at].depth
+    let span = [i for i, n in nodes.drop(at + 1) if n.depth <= d].first() ?? nodes.length - at - 1
+    [at + 1 + i for i, n in nodes.drop(at + 1).take(span) if n.depth == d + 1 && n.kind.ends_with("Type")]
+}
+
+/// The canonical spelling of the type node `at`: sugar followed to what it stands for, a pointer's
+/// pointee spelled under its star, a pointee's qualifiers kept.
+fn spelled_at(nodes: List<Node>, at: int) -> string {
+    let n = nodes[at]
+    let inner = type_kids(nodes, at).last() ?? -1
+    if n.kind == "PointerType" && inner >= 0 {
+        let pointee = spelled_at(nodes, inner)
+        return if pointee.contains("(") { n.quoted.first() ?? "" } else { "${pointee} *" }
+    }
+    if n.kind == "QualType" && inner >= 0 {
+        let under = spelled_at(nodes, inner)
+        let kept = [w for w in n.after if qualifier(w)].join(" ")
+        return if under.ends_with("*") || kept.is_empty() { under } else { "${kept} ${under}" }
+    }
+    if n.after.contains("sugar") && inner >= 0 { return spelled_at(nodes, inner) }
+    n.quoted.first() ?? ""
+}
+
+/// A function's answer: `Unread` where it is no type alone, as for a function answering a function
+/// pointer.
+fn answered(answer: string, model: DataModel) -> CType {
+    if answer.is_empty() || answer.contains("(") { return .Unread(answer) }
+    canonical(answer, model)
+}
+
+/// A canonical spelling's type, its words read under the model.
+fn canonical(spelling: string, model: DataModel) -> CType {
+    if spelling.contains("(") || spelling.contains("[") { return .Unread(spelling) }
+    let parts = spelling.split("*")
+    let depth = parts.length - 1 + trailing_stars(spelling)
+    let base = (parts.first() ?? "").trim()
+    if depth > 0 { return .Pointer(plain(base), depth, words_of(base).contains("const")) }
+    valued(plain(base), model)
+}
+
+/// The stars `split` drops at a spelling's end, which it does for a
+/// trailing empty segment.
+fn trailing_stars(spelling: string) -> int {
+    if spelling.trim().ends_with("*") { 1 } else { 0 }
+}
+
+/// A spelling's words.
+fn words_of(s: string) -> List<string> {
+    [w for w in s.trim().split(" ") if !w.is_empty()]
+}
+
+/// A spelling without its qualifiers.
+fn plain(s: string) -> string {
+    [w for w in words_of(s) if !qualifier(w)].join(" ")
+}
+
+fn qualifier(w: string) -> bool {
+    ["const", "volatile", "restrict", "__restrict"].contains(w)
+}
+
+/// A value type's canonical form under the model.
+fn valued(base: string, model: DataModel) -> CType {
+    let words = words_of(base)
+    if words.is_empty() { return .Unread(base) }
+    let head = words[0]
+    if head == "struct" || head == "union" { return .Record(base) }
+    if base == "void" { return .Void }
+    if base == "float" { return .Float(32) }
+    if base == "double" { return .Float(64) }
+    if base == "_Bool" || base == "bool" { return .Int(8, false) }
+    if !words.all(integer_word(it)) { return .Unread(base) }
+    let signed = !words.contains("unsigned") &&
+        (!words.contains("char") || words.contains("signed") || model.char_signed)
+    .Int(integer_bits(words, model), signed)
+}
+
+fn integer_word(w: string) -> bool {
+    ["signed", "unsigned", "char", "short", "int", "long"].contains(w)
+}
+
+/// An integer's width: `char` 8, `short` 16, one `long` the model's,
+/// two 64, and anything else `int`'s 32.
+fn integer_bits(words: List<string>, model: DataModel) -> int {
+    if words.contains("char") { return 8 }
+    if words.contains("short") { return 16 }
+    let longs = words.filter(it == "long").length
+    if longs >= 2 { return 64 }
+    if longs == 1 { return model.long_bits }
+    32
+}

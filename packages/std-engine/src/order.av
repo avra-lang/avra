@@ -1,0 +1,999 @@
+//! WHAT IS OWED, IN ORDER. A place that moved tells only what read it, and that only once its answer came out another: each
+//! told is OWED, looked at in the order the graph was laid in, a place after all it read. So an answer below the lowest
+//! owed rests on nothing that moved, and is trusted with none of its reads looked at.
+//! One owed is asked where the place asked now is SURE to ask it: each place on the way between, by who asked whom first,
+//! stands. Under one that will itself run again it is set ASIDE, for that run says whether it is asked still. One no way
+//! leads to is left IN DOUBT, and what read it is owed a look.
+//! A place on a cycle has no order among its own: it is never trusted so.
+//! Which decides is `ORDER_DECIDES`. Where the walk does (verify.av), all above what moved is marked in doubt and settled by its
+//! reads. Where this does, nothing above what is owed is marked: an answer counts as held only once it was asked, with all
+//! before it in the order asked first. One trusted and told of after is a defect, spoken by name.
+//! What it looks at may cost no more than one part in `WALK_SHARE` of what the walk would here: past that it gives up, and the
+//! walk says all.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition}
+use @std.engine.hash.{EngineHash}
+
+/// Whether an answer stands because the order says so, or the walk down its reads.
+const ORDER_DECIDES: bool = true
+
+/// How far apart two places laid beside each other are in the order: what is new goes between.
+const ORDER_STEP: int = 1024
+
+/// The turn before every other's.
+const FIRST_TURN: int = 1
+
+/// How many bits of an owed item say which place it is, under those that say when its turn is.
+const PLACE_BITS: int = 28
+
+/// What is owed: a heap of places by the order, its first item no member, and what was set aside under each place that
+/// will run again.
+export type EnginePending = {
+    decides: Cell<bool> = Cell.new(ORDER_DECIDES),
+    turns: Cell<List<int>> = Cell.new([0]),
+    waiting: EnginePlaces = EnginePlaces {},
+    aside: Cell<Map<int, Cell<List<EngineAside>>>> = Cell.new({}),
+    /// What was set aside under each place that runs now.
+    begun: Cell<Map<int, Cell<List<EngineAside>>>> = Cell.new({}),
+    /// Each place that may rest on one set aside, and the turn of what that one waits for: looked for up its readers, once.
+    over_aside: Cell<Map<int, int>> = Cell.new({}),
+    /// By each owed place, those found not to rest on it: whatever is asked while it is owed looks under none of them again.
+    clear_of: Cell<Map<int, Cell<Map<int, bool>>>> = Cell.new({}),
+    /// How many are set aside, under any.
+    aside_count: Cell<int> = Cell.new(0),
+    /// No turn set aside since any last was is before this.
+    least_aside: Cell<int> = Cell.new(MOST_TURN),
+    doubted: EnginePlaces = EnginePlaces {},
+    /// Every place trusted since an input last changed: none may be found to rest on what moved.
+    trusted: EnginePlaces = EnginePlaces {},
+    /// The places being worked out, each beside the least place in the order of it and those before it.
+    open: Cell<List<int>> = Cell.new([]),
+    least_open: Cell<List<int>> = Cell.new([]),
+    /// A place told after it was trusted, and by what.
+    late: Cell<List<EngineLate>> = Cell.new([]),
+    /// Whether an input moved while a question ran: one trusted before it may be told of after, and is no defect.
+    moved_midway: Cell<bool> = Cell.new(false),
+    asked: Cell<int> = Cell.new(0),
+    set_aside: Cell<int> = Cell.new(0),
+    left: Cell<int> = Cell.new(0),
+    /// How many reads and readers were looked at to say what rests on what.
+    looks: Cell<int> = Cell.new(0),
+    /// Each place that may read one after another of a later turn: learned out of the columns, or over one put later than it was.
+    mixed: EnginePlaces = EnginePlaces {},
+    /// How far the reads of a place were looked at, while what is trusted is.
+    stood_to: Cell<Map<int, EngineLookedTo>> = Cell.new({}),
+    /// Whether every place learned out of the columns has its turn: asked of a graph taken up only where something moves.
+    in_order: Cell<bool> = Cell.new(false),
+    /// Whether more was looked at than a walk costs: nothing is owed or trusted here any more.
+    given_up: Cell<bool> = Cell.new(false),
+    /// What this run asked from outside every question, or asked whether it stands, each once and in order: the graph is laid
+    /// from each in turn, so the next run, asking alike, finds what it asks by the way it was asked.
+    outside: Cell<Map<EngineHash, bool>> = Cell.new({}),
+    /// What the runs before asked so, and at which revision last, as the frontier taken up says.
+    outside_before: Cell<Map<EngineHash, int>> = Cell.new({}),
+    /// Whether what is asked now is only whether an answer stands.
+    inquiring: Cell<bool> = Cell.new(false),
+}
+
+/// The question known as `key`, asked from outside every question, by a run at revision `at` last.
+@Encoded
+export type EngineComeTo = { key: EngineHash, at: int }
+
+/// Each of `roots`, by when it was last asked.
+export fn come_to(roots: Map<EngineHash, int>) -> List<EngineComeTo> { [EngineComeTo { key: k, at: at } for k, at in roots] }
+
+/// `place`, owed or set aside at the turn `turn`.
+type EngineAside = { place: int, turn: int }
+
+/// What `from` holds under `place`, which it no longer does.
+fn taken(from: Cell<Map<int, Cell<List<EngineAside>>>>, place: int) -> List<EngineAside> {
+    let there? = from.get().get(place) else { return [] }
+    let under = there.get()
+    there.set([])
+    under
+}
+
+/// What is `owed` of what a place rests on, and every place `seen` for that, itself among them, where the `whole` of it was.
+type EngineUnder = { owed: List<int>, seen: List<int>, whole: bool }
+
+/// `to`, of the reads of a place, were looked at, each known to stand but the `undecided`, in order; and the one found that is
+/// asked before.
+type EngineLookedTo = { to: int = 0, undecided: List<int> = [], first: int? = null }
+
+/// What one read says to one owed that is asked after it.
+enum EngineBefore {
+    Stood
+    Undecided
+    First
+    /// It is the one on the way, and nothing after it is asked before.
+    Reached
+}
+
+/// `place` was trusted, and `by`, which it read, moved after.
+type EngineLate = { place: int, by: int }
+
+/// What becomes of one owed where a place that may rest on it is asked.
+enum EngineTurn {
+    Asked
+    Aside(under: int)
+    /// Asked, but one that comes first where it is asked, and is put after it in the order, was not looked at yet.
+    After(first: int)
+    Doubted
+}
+
+impl EnginePending {
+    /// Whether the order is what says an answer stands.
+    fn deciding() -> bool { self.decides.get() && !self.given_up.get() }
+
+    /// Whether nothing owed, set aside or being worked out has its turn at or before `turn`.
+    fn clear_to(turn: int) -> bool { self.least_aside.get() > turn && self.clear_under(turn) }
+
+    /// So too, whatever is set aside.
+    fn clear_under(turn: int) -> bool {
+        while self.turns.get().length > 1 &&
+            !self.waiting.has(self.turns.get()[1] & ((1 << PLACE_BITS) - 1)) { let _ = self.sifted_down() }
+        if self.turns.get().length > 1 && (self.turns.get()[1] >> PLACE_BITS) <= turn { return false }
+        (self.least_open.get().last() ?? MOST_TURN) > turn
+    }
+
+    /// Everything owed, set aside, in doubt or trusted, forgotten.
+    fn emptied() {
+        self.turns.set([0])
+        for places in [self.waiting, self.doubted] { places.words.set([]) }
+        self.none_trusted()
+        self.aside.set({})
+        self.begun.set({})
+        self.aside_count.set(0)
+        self.clear_of.set({})
+        self.over_aside.set({})
+        self.least_aside.set(MOST_TURN)
+    }
+
+    /// `place` is owed no longer: what comes to read may rest on it when it is owed again.
+    fn clear_no_more(place: int) { if self.clear_of.get().has(place) { self.clear_of.put(place, Cell.new({})) } }
+
+    fn none_trusted() {
+        self.trusted.words.set([])
+        self.stood_to.set({})
+    }
+
+    fn distrusted(place: int) {
+        self.trusted.drop(place)
+        self.stood_to.set({})
+    }
+
+    /// Whether `place` was told of, and not yet answered for.
+    fn told(place: int) -> bool { self.waiting.has(place) || self.doubted.has(place) }
+
+    fn is_open(place: int) -> bool { self.open.get().contains(place) }
+
+    /// `place`, whose turn is `turn`, owed a look.
+    fn put(place: int, turn: int) {
+        if self.given_up.get() { return }
+        if self.waiting.put(place) { self.sifted_up((turn << PLACE_BITS) | place) }
+    }
+
+    /// `place` answered for: what was set aside under it, still owed.
+    fn answered(place: int) -> List<int> {
+        self.clear_no_more(place)
+        self.waiting.drop(place)
+        self.doubted.drop(place)
+        [a.place for a in self.under(place) if self.waiting.has(a.place)]
+    }
+
+    /// What was set aside under `place`, no longer kept there.
+    fn under(place: int) -> List<EngineAside> { self.aside_taken(place).concat(taken(self.begun, place)) }
+
+    /// What is set aside under `place`, which it no longer is.
+    fn aside_taken(place: int) -> List<EngineAside> {
+        let under = taken(self.aside, place)
+        if under.is_empty() { return [] }
+        self.aside_count.set(self.aside_count.get() - under.length)
+        if self.aside_count.get() == 0 {
+            self.least_aside.set(MOST_TURN)
+            self.over_aside.set({})
+        }
+        under
+    }
+
+    /// What is set aside, under a place not asked yet, and has its turn at or before `turn`.
+    fn aside_by(turn: int) -> List<int> {
+        if self.least_aside.get() > turn { return [] }
+        [a.place for under in self.aside.get().values() for a in under.get() if a.turn <= turn && self.waiting.has(a.place)]
+    }
+
+    /// The lowest owed whose turn is at or before `turn`, out of the heap, with the turn it was put at; none where none is. One
+    /// answered for since is passed over.
+    fn next(turn: int) -> EngineAside? {
+        while self.turns.get().length > 1 && self.turns.get()[1] >> PLACE_BITS <= turn {
+            let item = self.sifted_down()
+            let place = item & ((1 << PLACE_BITS) - 1)
+            if self.waiting.has(place) { return EngineAside { place: place, turn: item >> PLACE_BITS } }
+        }
+        null
+    }
+
+    fn sifted_up(item: int) {
+        self.turns.push(item)
+        mut at = self.turns.get().length - 1
+        while at > 1 && self.turns.get()[at >> 1] > item {
+            self.turns.set_at(at, self.turns.get()[at >> 1])
+            at = at >> 1
+        }
+        self.turns.set_at(at, item)
+    }
+
+    /// The least item, out of the heap.
+    fn sifted_down() -> int {
+        let least = self.turns.get()[1]
+        let item = popped(self.turns)
+        let count = self.turns.get().length
+        if count == 1 { return least }
+        mut at = 1
+        while at * 2 < count {
+            let left = at * 2
+            let child = if left + 1 < count && self.turns.get()[left + 1] < self.turns.get()[left] { left + 1 } else { left }
+            if self.turns.get()[child] >= item { break }
+            self.turns.set_at(at, self.turns.get()[child])
+            at = child
+        }
+        self.turns.set_at(at, item)
+        least
+    }
+}
+
+impl EngineGraph {
+    /// Where `place` stands in the order: after all it read, but on a cycle.
+    fn turn_of(place: int) -> int {
+        let own = self.turns.at(place)
+        if own != 0 { return own }
+        if place < self.laid_count() { (place + 1) * ORDER_STEP } else { 0 }
+    }
+
+    /// `place` read `reads` now, `among` on a cycle with it: after the last of the rest in the order, and
+    /// what rests on it after it.
+    fn ordered(place: int, reads: List<int>, among: EnginePlaces) {
+        if !self.owed.in_order.get() || self.owed.given_up.get() { return }
+        self.owed.stood_to.put(place, EngineLookedTo {})
+        if !self.looked(reads.length + 1) { return }
+        let _ = self.owed.mixed.put(place)
+        let own = self.turn_of(place)
+        mut last = 0
+        for r in reads {
+            if r == place || among.has(r) || self.turn_of(r) <= last { continue }
+            let turn = if self.turn_of(r) >= own { self.brought_first(r) } else { self.turn_of(r) }
+            if turn > last { last = turn }
+        }
+        if last >= own { self.raised(place, last + 1) }
+    }
+
+    /// The turn of `place` once it stands first where it may: one that stands and reads nothing comes after nothing, so what
+    /// read it late never climbs past where it was first met.
+    fn brought_first(place: int) -> int {
+        if self.read_count(place) > 0 || !self.answered(place) || !self.sure_at(place) || self.owed.waiting.has(place) { return self.turn_of(place) }
+        self.turns.put(place, FIRST_TURN)
+        FIRST_TURN
+    }
+
+    /// Every place learned out of the columns given its turn, and each laid cycle brought to one. What that looks at is held
+    /// to what all the order looks at is.
+    fn put_in_order() {
+        if self.owed.in_order.get() || self.owed.given_up.get() { return }
+        self.owed.in_order.set(true)
+        if self.laid != null { for i in 0..self.laid!.unsure.length { self.ordered_round(self.laid!.unsure.at(i)) } }
+        for known in self.learned.all() {
+            self.ordered(known.place, self.reads_of(known.place), EnginePlaces {})
+            if self.owed.given_up.get() { return }
+        }
+    }
+
+    /// `place`, whose reads alone do not say it stands, no earlier than any of them: laid on a cycle, it was met before some.
+    fn ordered_round(place: int) {
+        let turn = self.turn_most(self.reads_of(place))
+        if turn > self.turn_of(place) { self.raised(place, turn) }
+    }
+
+    /// The last turn of `places`.
+    fn turn_most(places: List<int>) -> int {
+        mut most = 0
+        for p in places { if self.turn_of(p) > most { most = self.turn_of(p) } }
+        most
+    }
+
+    /// The questions of one cycle at one turn, after all any of them read.
+    fn ordered_alike(among: List<int>) {
+        if !self.owed.in_order.get() || self.owed.given_up.get() { return }
+        let turn = self.turn_most(among)
+        for p in among { if self.turn_of(p) < turn { self.raised(p, turn) } }
+    }
+
+    /// `place` at `turn`, and what rests on it after it: one whose reads alone do not say it stands no earlier than what it
+    /// read, so a cycle comes to one turn. A place met again by what rests on it is on a cycle, and has no order.
+    fn raised(place: int, turn: int) {
+        self.turns.put(place, turn)
+        mut raised = [place]
+        mut at = 0
+        while at < raised.length {
+            let after = self.turn_of(raised[at])
+            let readers = self.readers_of(raised[at])
+            if !self.looked(readers.length + 1) { return }
+            for r in readers {
+                if r == raised[at] { continue }
+                let _ = self.owed.mixed.put(r)
+                if r == place && self.turn_of(r) <= after { let _ = self.around.put(place) }
+                let least = if self.sure_at(r) && !self.around.has(r) { after + 1 } else { after }
+                if self.turn_of(r) >= least { continue }
+                self.turns.put(r, least)
+                raised.push(r)
+            }
+            at = at + 1
+        }
+    }
+
+    /// Each question known as one of `keys` moved from outside: owed, and nothing trusted before it is any longer. Where one
+    /// moves while another is worked out, all that rests on it is told at once: what runs may have read it already.
+    fn inputs_owed(keys: List<EngineHash>) {
+        if self.owed.given_up.get() { return }
+        if self.owed.deciding() && !self.owed.open.get().is_empty() { return self.told_at_once([p! for k in keys for p in [self.place_of(k)] if p != null]) }
+        self.owed.none_trusted()
+        for k in keys {
+            let place? = self.place_of(k) else { continue }
+            self.put_in_order()
+            self.told_of(place, place)
+            // whoever ran code that moved runs again, whatever it read before: none of that is asked for it
+            if self.answered_at(place)?.of_ran() ?? false { for r in self.readers_of(place) { self.told_of(r, place) } }
+        }
+    }
+
+    /// `places` and all that rests on them in doubt, trusted no longer, and owed a look in their turn.
+    fn told_at_once(places: List<int>) {
+        let owed = self.owed
+        owed.moved_midway.set(true)
+        owed.decides.set(false)
+        let told = self.moved(places)
+        owed.decides.set(true)
+        for p in told {
+            owed.distrusted(p)
+            if !owed.is_open(p) { owed.put(p, self.turn_of(p)) }
+        }
+    }
+
+    /// What read `place`, whose answer moved, owed: run again.
+    fn readers_owed(place: int, readers: List<int>, apart: EnginePlaces) {
+        for r in readers {
+            if r == place || apart.has(r) { continue }
+            self.told_of(r, place)
+        }
+    }
+
+    /// `place` owed for `by`, which it read. One being worked out reads it anew.
+    fn told_of(place: int, by: int) {
+        let owed = self.owed
+        if owed.given_up.get() { return }
+        // being worked out, it reads it anew; being looked at, it is owed a look after
+        if owed.is_open(place) {
+            if owed.decides.get() { let _ = self.suspected(place) }
+            return
+        }
+        // what a cycle answers may be another where it is asked from another of its questions
+        if owed.trusted.has(place) && self.sure_at(place) { owed.late.push(EngineLate { place: place, by: by }) }
+        if owed.told(place) { return }
+        self.put_owed(place)
+        if self.sure_at(place) { return }
+        self.distrusted_above(place)
+        // the questions of a cycle stand at one turn, and are told as one
+        mut round = [place]
+        while !round.is_empty() {
+            let at = round.pop()
+            let readers = self.readers_of(at)
+            if !self.looked(readers.length + 1) { return }
+            for r in readers {
+                if self.sure_at(r) ||
+                    self.turn_of(r) != self.turn_of(place) ||
+                    owed.told(r) ||
+                    owed.is_open(r) { continue }
+                self.put_owed(r)
+                self.distrusted_above(r)
+                round.push(r)
+            }
+        }
+    }
+
+    /// `place` answered over a read that does not stand: owed, and what was trusted over it trusted no longer.
+    fn fallen_as_learned(place: int) {
+        self.owed.put(place, self.turn_of(place))
+        self.distrusted_above(place)
+    }
+
+    /// What was trusted over `place`, which stands no more, owed a look: a cycle asked from another of its questions moves
+    /// what the order had settled.
+    fn distrusted_above(place: int) {
+        mut open = [place]
+        while !open.is_empty() {
+            let readers = self.readers_of(open.pop())
+            if !self.looked(readers.length + 1) { return }
+            for r in readers {
+                if !self.owed.trusted.has(r) || self.owed.is_open(r) { continue }
+                self.owed.distrusted(r)
+                self.put_owed(r)
+                open.push(r)
+            }
+        }
+    }
+
+    /// `place` owed a look, and in doubt till then.
+    fn put_owed(place: int) {
+        if self.owed.decides.get() { let _ = self.suspected(place) }
+        self.owed.put(place, self.turn_of(place))
+    }
+
+    /// `place` answered for; what was set aside under it and it did not ask, left in doubt.
+    fn answered_for(place: int) { for p in self.owed.answered(place) { self.left_in_doubt(p) } }
+
+    /// `count` more looked at: past `looks_most` the walk is left to say it all. Whether the order still says.
+    fn looked(count: int) -> bool {
+        self.owed.looks.set(self.owed.looks.get() + count)
+        if self.owed.looks.get() > self.looks_most() { self.given_up() }
+        !self.owed.given_up.get()
+    }
+
+    /// How many reads and readers the order may look at here: its share of all the walk may have to, each place and each read
+    /// laid, and in a small graph `LOOKS_LEAST`.
+    fn looks_most() -> int {
+        let walked = self.count() + (self.laid?.reads?.length ?? 0)
+        if walked / WALK_SHARE > LOOKS_LEAST { walked / WALK_SHARE } else { LOOKS_LEAST }
+    }
+
+    /// The order says no more in this process: all that rests on what it owes is put in doubt, for the walk to settle.
+    fn given_up() {
+        if self.owed.given_up.get() { return }
+        let owing = self.owing()
+        self.owed.given_up.set(true)
+        self.owed.emptied()
+        if self.owed.decides.get() { let _ = self.told_above(owing) }
+    }
+
+    /// What was asked from outside every question, in order: by this run, at `revision`, then by those before it and not by it.
+    /// One no run asked for `ROOT_REVISIONS` is no root any more, and one
+    /// asked again is said anew only once half of that went by.
+    fn roots(revision: int) -> Map<EngineHash, int> {
+        let now = self.owed.outside.get()
+        let before = self.owed.outside_before.get()
+        mut roots: Map<EngineHash, int> = {}
+        for k in now.keys() {
+            let last = before.get(k) ?? revision - ROOT_REVISIONS
+            roots.set(k, if last + ROOT_REVISIONS / 2 > revision { last } else { revision })
+        }
+        for k, at in before { if !now.has(k) && at + ROOT_REVISIONS > revision { roots.set(k, at) } }
+        roots
+    }
+
+    /// Those of them the frontier taken up does not say as they are.
+    fn roots_moved(revision: int) -> List<EngineComeTo> {
+        let before = self.owed.outside_before.get()
+        come_to(self.roots(revision).filter((r) -> before.get(r.key) != r.value))
+    }
+
+    /// Every place told of and not answered for, and each being worked out.
+    fn owing() -> List<int> {
+        self
+            .owed
+            .waiting
+            .listed()
+            .concat(self.owed.doubted.listed())
+            .concat(self.owed.open.get().filter(it >= 0))
+    }
+
+    /// All that rests on what is still owed put in doubt, as whoever takes this graph up is told it.
+    fn all_told() {
+        let owed = self.owed
+        if !owed.deciding() || owed.clear_to(MOST_TURN - 1) { return }
+        let owing = self.owing()
+        owed.decides.set(false)
+        let _ = self.told_above(owing)
+        owed.decides.set(true)
+        owed.emptied()
+        owed.doubted.put_all(self.suspects.listed().concat(self.gone.listed()))
+    }
+
+    /// Whether `place` stands as this process may trust it now: where the order decides, asked in it since anything last moved
+    /// from outside, or nothing is owed.
+    fn stands_now(place: int) -> bool {
+        self.stands(place) &&
+            (!self.owed.deciding() ||
+                self.owed.trusted.has(place) ||
+                self.owed.clear_to(self.turn_of(place)))
+    }
+
+    /// `place` not looked at, for nothing is sure to ask it: what read it is owed a look.
+    fn left_in_doubt(place: int) {
+        let owed = self.owed
+        if owed.given_up.get() { return }
+        owed.clear_no_more(place)
+        owed.waiting.drop(place)
+        // in doubt before, what read it was told then
+        if !owed.doubted.put(place) { return }
+        owed.left.set(owed.left.get() + 1)
+        let readers = self.readers_of(place)
+        if !self.looked(readers.length + 1) { return }
+        for r in readers { if r != place { self.told_of(r, place) } }
+    }
+
+    /// The lowest owed whose turn is at or before `turn`, as it is now; none where none is.
+    fn next_owed(turn: int) -> int? {
+        while true {
+            let next? = self.owed.next(turn) else { return null }
+            if next.turn >= self.turn_of(next.place) { return next.place }
+            // put later since
+            for a in self.owed.aside.get().get(next.place)?.get() ?? [] { self.noted_over(a.place, self.turn_of(next.place)) }
+            self.owed_again([next.place])
+        }
+        null
+    }
+
+    /// Each of `places` still owed has its turn again.
+    fn owed_again(places: List<int>) { for p in places { if self.owed.waiting.has(p) { self.owed.sifted_up((self.turn_of(p) << PLACE_BITS) | p) } } }
+
+    /// The owed `place` left till what `under` asks is known.
+    fn set_aside(place: int, under: int) {
+        let owed = self.owed
+        owed.set_aside.set(owed.set_aside.get() + 1)
+        if !self.looked(1) { return }
+        let there = owed.aside.get().get(under)
+        if there == null { owed.aside.put(under, Cell.new([])) }
+        owed.aside_count.set(owed.aside_count.get() + 1)
+        owed.aside.get().get(under)!.push(EngineAside { place: place, turn: self.turn_of(place) })
+        self.noted_over(place, self.turn_of(under))
+        if self.turn_of(place) < owed.least_aside.get() { owed.least_aside.set(self.turn_of(place)) }
+    }
+
+    /// Each place that rests on `place`, set aside till one whose turn is `turn`, noted, up to that turn: past it, that one was
+    /// asked.
+    fn noted_over(place: int, turn: int) {
+        let over = self.owed.over_aside
+        mut open = [place]
+        while !open.is_empty() {
+            let readers = self.readers_of(open.pop())
+            if !self.looked(readers.length + 1) { return }
+            for r in readers {
+                if self.turn_of(r) > turn || (over.get().get(r) ?? 0) >= turn { continue }
+                over.put(r, turn)
+                open.push(r)
+            }
+        }
+    }
+
+    /// What becomes of the owed `place` where `asked`, after it in the order, is asked: read off the way between them, by
+    /// who asked whom first as the graph was laid.
+    fn turn_under(place: int, asked: int) -> EngineTurn {
+        let laid? = self.laid else { return .Doubted }
+        mut above = place
+        mut under = -1
+        mut parted = false
+        while above != asked {
+            if above >= laid.count { return .Doubted }
+            let child = above
+            above = laid.askers.at(child)
+            if above < 0 { return .Doubted }
+            if self.owed.waiting.has(above) && !self.owed.is_open(above) {
+                under = above
+                parted = false
+            } else if self.owed.doubted.has(above) ||
+                self.stretch_of(above) != null && !self.reads(above, child) { parted = true }
+        }
+        // one whose own turn is after `asked` says nothing in time
+        if under != -1 && self.turn_of(under) <= self.turn_of(asked) { return .Aside(under) }
+        if parted || under != -1 { return .Doubted }
+        let first? = self.first_before(place, asked) else { return .Asked }
+        .After(first)
+    }
+
+    /// What is to be asked before the owed `place` where `asked` is, each on the way between them sure to be: the highest such
+    /// comes first of all.
+    fn first_before(place: int, asked: int) -> int? {
+        mut first: int? = null
+        mut above = place
+        while above != asked {
+            let child = above
+            above = self.laid!.askers.at(child)
+            first = self.unsure_before(above, child, place) ?? first
+        }
+        first
+    }
+
+    /// What `place` read before `child`, and before the owed `p`, that is not known to stand, and has its turn after `p` or may
+    /// rest on one set aside: what it answers may send `place` another way. Those found
+    /// to stand are looked at no more, and those undecided each time.
+    fn unsure_before(place: int, child: int, p: int) -> int? {
+        if !self.owed.mixed.has(place) { return null }
+        let now = self
+            .looked_on(place, self.owed.stood_to.get().get(place) ?? EngineLookedTo {}, child, p)
+        self.owed.stood_to.put(place, now)
+        now.first
+    }
+
+    /// The reads of `place` looked at on from where they `were`, for the owed `p`, asked by way of `child`.
+    fn looked_on(place: int, were: EngineLookedTo, child: int, p: int) -> EngineLookedTo {
+        mut undecided: List<int> = []
+        for n, i in were.undecided {
+            let r = self.read_at(place, i)
+            let said = self.read_before(r, child, p)
+            if said is .Stood { continue }
+            undecided.push(i)
+            if said is .Undecided { continue }
+            return EngineLookedTo {
+                to: were.to,
+                undecided: undecided.concat(were.undecided.drop(n + 1)),
+                first: if said is .First { r } else { null },
+            }
+        }
+        for i in were.to..self.read_count(place) {
+            let r = self.read_at(place, i)
+            match self.read_before(r, child, p) {
+                .Stood -> {},
+                .Undecided -> undecided.push(i),
+                .First -> { return EngineLookedTo { to: i, undecided: undecided, first: r } },
+                .Reached -> { return EngineLookedTo { to: i, undecided: undecided } },
+            }
+        }
+        EngineLookedTo { to: self.read_count(place), undecided: undecided }
+    }
+
+    /// What the read `r` says to the owed `p`, asked by way of `child`: one trusted, or that may be now, stands.
+    fn read_before(r: int, child: int, p: int) -> EngineBefore {
+        let owed = self.owed
+        if !self.looked(1) || r == child || r == p { return .Reached }
+        if self.stands(r) && owed.trusted.has(r) { return .Stood }
+        let at = self.turn_of(r)
+        let turn = self.turn_of(p)
+        if at > turn || owed.over_aside.get().has(r) { return .First }
+        // one on a cycle with another has its turn, and says nothing alone
+        if !self.stands(r) ||
+            !self.sure_at(r) ||
+            self.around.has(r) ||
+            at == turn ||
+            !owed.clear_under(at) { return .Undecided }
+        let _ = owed.trusted.put(r)
+        .Stood
+    }
+
+    /// What is owed that `place` rests on, of a turn no earlier than `least`. Looked for down its reads, past none before
+    /// that, nor one trusted, which rests on nothing owed. One that takes more than `READS_MOST` reads to look
+    /// under is not looked at to the end.
+    fn owed_under(place: int, least: int, clear: Map<int, bool> = {}) -> EngineUnder {
+        let owed = self.owed
+        mut found: List<int> = []
+        mut met: Map<int, bool> = {}
+        mut open = [place]
+        mut at = 0
+        mut reads = 0
+        while at < open.length {
+            reads = reads + self.read_count(open[at]) + 1
+            if reads > READS_MOST || !self.looked(self.read_count(open[at]) + 1) { return EngineUnder { owed: found, seen: [], whole: false } }
+            for i in 0..self.read_count(open[at]) {
+                let r = self.read_at(open[at], i)
+                if self.turn_of(r) < least || owed.trusted.has(r) || met.has(r) || clear.has(r) { continue }
+                met.set(r, true)
+                if owed.waiting.has(r) { found.push(r) }
+                open.push(r)
+            }
+            at = at + 1
+        }
+        EngineUnder { owed: found, seen: open, whole: true }
+    }
+
+    /// Whether `place` may rest on the owed `p`, the first in the order of all that is.
+    fn may_rest_on(place: int, p: int) -> bool {
+        let known = self.owed.clear_of.get().get(p) ?? Cell.new({})
+        if known.get().has(place) { return false }
+        let under = self.owed_under(place, self.turn_of(p), known.get())
+        if !under.whole || under.owed.contains(p) { return true }
+        for s in under.seen { known.put(s, true) }
+        self.owed.clear_of.put(p, known)
+        false
+    }
+
+    /// The owed `p`, that nothing is sure to ask where `place` is asked, and each set aside for what it would ask: in doubt where
+    /// `place` may rest on it. Answers those it does not rest on.
+    fn parted(place: int, p: int) -> List<int> {
+        mut open = [p]
+        mut elsewhere: List<int> = []
+        while !open.is_empty() {
+            let o = open.pop()
+            for a in self.owed.aside_taken(o) { if self.owed.waiting.has(a.place) { open.push(a.place) } }
+            if self.may_rest_on(place, o) { self.left_in_doubt(o) } else { elsewhere.push(o) }
+        }
+        elsewhere
+    }
+
+    /// Whether `place` rests on one being worked out: what is after that one in the order, and reads it by way of any.
+    fn rests_on_open(place: int) -> bool {
+        let owed = self.owed
+        let least? = owed.least_open.get().last() else { return false }
+        let turn = self.turn_of(place)
+        if least > turn { return false }
+        let met = EnginePlaces {}
+        mut open = owed
+            .open
+            .get()
+            .filter((o) -> o >= 0 && o != place && self.answered(o) && self.turn_of(o) <= turn)
+        mut at = 0
+        while at < open.length {
+            if !self.looked(self.readers_of(open[at]).length + 1) { return true }
+            for r in self.readers_of(open[at]) {
+                if r == place { return true }
+                if self.turn_of(r) <= turn && met.put(r) { open.push(r) }
+            }
+            at = at + 1
+        }
+        false
+    }
+
+    /// What rests on one being worked out, and has its turn at or before `turn`, left in doubt: it is on a cycle with it, or
+    /// reads what it will answer.
+    fn told_of_open(turn: int) {
+        for o in self.owed.open.get() {
+            if o < 0 || !self.answered(o) || self.turn_of(o) > turn { continue }
+            for r in self.readers_of(o) { if r != o { self.told_of(r, o) } }
+        }
+        while true {
+            let p? = self.next_owed(turn) else { return }
+            if !self.owed.is_open(p) { self.left_in_doubt(p) }
+        }
+    }
+
+    /// `place` is being worked out, until `closed`.
+    fn opened(place: int?) {
+        let owed = self.owed
+        if owed.given_up.get() { return }
+        let known = place != null && self.answered(place!)
+        if known { self.put_in_order() }
+        let turn = if known { self.turn_of(place!) } else { MOST_TURN }
+        let least = owed.least_open.get().last() ?? MOST_TURN
+        owed.open.push(place ?? -1)
+        owed.least_open.push(if turn < least { turn } else { least })
+    }
+
+    /// The last opened, which stands at `place` now, is worked out no longer. Where nothing answered for it — its cycle not closed
+    /// yet, or its run ended part way — it is owed still.
+    fn closed(place: int?) {
+        if self.owed.given_up.get() { return }
+        let _ = popped(self.owed.open)
+        let _ = popped(self.owed.least_open)
+        if place == null || self.stands(place!) || !self.answered(place!) { return }
+        let _ = self.owed.waiting.put(place!)
+        self.owed.sifted_up((self.turn_of(place!) << PLACE_BITS) | place!)
+    }
+}
+
+/// The order looks at one part in so many of what the walk would: one look costs what one read walked does, so the worst an
+/// edit costs is the walk and this share of it.
+const WALK_SHARE: int = 8
+
+/// How many it may look at in the smallest graph: under a hundredth of a second.
+const LOOKS_LEAST: int = 75000
+
+/// How many reads are looked at for what an asked place rests on, before it is taken to rest on anything.
+const READS_MOST: int = 300
+
+/// For how many revisions a question is a root after a run last asked it from outside: a build here goes on by two or three.
+const ROOT_REVISIONS: int = 100
+
+/// After every place in the order.
+const MOST_TURN: int = 1 << 60
+
+impl Engine {
+    /// The walk decides in this engine, and in what it takes up, whatever `ORDER_DECIDES` says.
+    fn by_the_walk() { self.graph.get().owed.decides.set(false) }
+
+    /// The question known as `key` asked, or asked whether it stands, from outside every question: noted.
+    fn outside_noted(key: EngineHash) { if self.asked_outside() { self.graph.get().owed.outside.put(key, true) } }
+
+    /// Whether no question is being worked out: who asks now is the program itself.
+    fn asked_outside() -> bool { self.frames.get().last()?.asking == null && !self.frames.get().any(it.asking != null) }
+
+    /// Whether the order alone says `place` stands: what is owed at or before it asked, each where asking `place` is sure to,
+    /// and nothing it rests on left in doubt.
+    fn trusted_in_order(place: int) -> bool {
+        let graph = self.graph.get()
+        let owed = graph.owed
+        if !owed.deciding() { return false }
+        if owed.told(place) {
+            self.begun_again(place)
+            return false
+        }
+        if !graph.stands(place) || !graph.answered(place) { return false }
+        if graph.around.has(place) && !owed.clear_to(MOST_TURN - 1) {
+            graph.given_up()
+            return false
+        }
+        mut seen: List<int> = []
+        while true {
+            self.worked_in_order(place)
+            let turn = graph.turn_of(place)
+            if owed.least_aside.get() > turn || !owed.over_aside.get().has(place) { break }
+            let under = graph.owed_under(place, owed.least_aside.get())
+            let left = if under.whole { under.owed } else { owed.aside_by(turn) }
+            if left.is_empty() {
+                seen = under.seen
+                break
+            }
+            for p in left { graph.left_in_doubt(p) }
+        }
+        if owed.given_up.get() || owed.told(place) { return false }
+        if graph.rests_on_open(place) {
+            graph.told_of_open(graph.turn_of(place))
+            return false
+        }
+        // what it rests on rests on nothing owed either, and is not looked under again
+        for p in seen { if graph.stands(p) && graph.sure_at(p) && !owed.told(p) { let _ = owed.trusted.put(p) } }
+        let _ = owed.trusted.put(place)
+        true
+    }
+
+    /// What is owed before `place` asked in its turn, each where asking `place` is sure to. What is asked may come to read what
+    /// stood after it, and `place` be later for it: where that is now is looked at each time.
+    fn worked_in_order(place: int) {
+        let graph = self.graph.get()
+        let owed = graph.owed
+        mut elsewhere: List<int> = []
+        while true {
+            let p? = graph.next_owed(graph.turn_of(place)) else { break }
+            if !graph.looked(1) { break }
+            // being worked out, it is answered for by that
+            if owed.is_open(p) { continue }
+            match graph.turn_under(p, place) {
+                .Asked -> {
+                    // what runs now may rest on them, or come to
+                    graph.owed_again(elsewhere)
+                    elsewhere = []
+                    self.turn_taken(p, place)
+                },
+                .Aside(under) -> graph.set_aside(p, under),
+                .After(first) -> {
+                    graph.owed_again(elsewhere.concat([p]))
+                    elsewhere = []
+                    self.asked_whole(graph.key_at(first))
+                    // on a cycle it is never trusted
+                    if !owed.trusted.has(first) && graph.turn_under(p, place) is .After(_) { graph.left_in_doubt(p) }
+                },
+                .Doubted -> { elsewhere = elsewhere.concat(graph.parted(place, p)) },
+            }
+        }
+        graph.owed_again(elsewhere)
+    }
+
+    /// The owed `p` asked, its turn come under `place`. One worked out together with others takes with it all of its like that
+    /// are owed and as sure.
+    fn turn_taken(p: int, place: int) {
+        let definition = self.definition_at(p)
+        if definition?.together ?? false {
+            // whoever asked if it stands hands it out with its like
+            if self.graph.get().owed.inquiring.get() { return self.graph.get().left_in_doubt(p) }
+            // owed till it is handed out: what rests on it is trusted by none meanwhile
+            self.graph.get().owed_again([p])
+            let like = [p].concat(self.owed_like(place, p, definition!.query))
+            let questions = [q! for l in like for q in [self.question_known(self.graph.get().key_at(l))] if q != null]
+            self.vouched(() -> (definition!.hand_out)(self, questions))
+            for l in like { if self.graph.get().owed.waiting.has(l) { self.owed_asked(l) } }
+            return
+        }
+        // what rests on one handed out waits with it
+        if !self.inquired(p) { return self.graph.get().left_in_doubt(p) }
+        self.owed_asked(p)
+    }
+
+    /// The definition of the question that stands at `place`; none where this program has none.
+    fn definition_at(place: int) -> EngineDefinition? { self.defining(self.question_known(self.graph.get().key_at(place))?) }
+
+    /// Whether what stands at `place` is worked out together with its like.
+    fn together_at(place: int) -> bool { self.definition_at(place)?.together ?? false }
+
+    /// Each other place owed that asking `place` is sure to ask as things stand, and that is of `query`.
+    fn owed_like(place: int, but: int, query: string) -> List<int> {
+        let graph = self.graph.get()
+        [o for o in graph.owed.waiting.listed() if o != but &&
+            graph.gone.has(o) &&
+            graph.turn_under(o, place) is .Asked &&
+            self.definition_at(o)?.query == query]
+    }
+
+    /// The question known as `key` worked out from here: no longer held, and what rests on it in doubt.
+    fn opened_again(key: EngineHash) {
+        let graph = self.graph.get()
+        let place = graph.place_of(key)
+        if place != null { let _ = graph.moved([place!]) }
+        graph.opened(place)
+    }
+
+    /// Whether `place`, told of, stands by its reads: each asked in the order it made them, until one answers otherwise than it
+    /// did. One met again while it is settled is on a cycle, which its traces answer for.
+    fn settled_in_order(place: int) -> bool {
+        let graph = self.graph.get()
+        if !self.settling_begun(place) { return false }
+        defer graph.settling.drop(place)
+        let since = graph.unstood.get()
+        mut i = 0
+        while i < graph.read_count(place) {
+            let read = graph.read_at(place, i)
+            i = i + 1
+            if graph.stands_now(read) { continue }
+            let key = graph.key_at(read)
+            if !self.inquired(read) { return false }
+            if !self.checked_now.get().has(key) && self.open_at(key) == null { self.asked_whole(key) }
+            // worked out meanwhile, by what it read
+            if graph.stands(place) { return true }
+            if graph.gone.has(place) { return false }
+            if !graph.stands_now(read) {
+                graph.lost(place)
+                return false
+            }
+        }
+        self.settled_by_reads(place, since)
+        if !graph.stands(place) { return false }
+        let _ = graph.owed.trusted.put(place)
+        true
+    }
+
+    /// `place` itself is owed, and asked: what was set aside under it is owed again, for what it asks to ask.
+    fn begun_again(place: int) {
+        let graph = self.graph.get()
+        let under = graph.owed.aside_taken(place)
+        if under.is_empty() { return }
+        let before = graph.owed.begun.get().get(place)
+        graph.owed.begun.put(place, Cell.new((before?.get() ?? []).concat(under)))
+        graph.owed_again(under.map(it.place))
+    }
+
+    /// The question known as `key` asked, whatever is asked of who rests on it.
+    fn asked_whole(key: EngineHash) {
+        let owed = self.graph.get().owed
+        let was = owed.inquiring.get()
+        owed.inquiring.set(false)
+        defer owed.inquiring.set(was)
+        let _ = self.current(key)
+    }
+
+    /// Whether `place`, gone, is left to whoever hands it out with its like: who asks now asks only if an answer stands.
+    fn handed_out(place: int) -> bool {
+        let graph = self.graph.get()
+        graph.owed.inquiring.get() && graph.gone.has(place) && self.together_at(place)
+    }
+
+    /// Whether `place`, told of and met by one only asked if it stands, may be asked for that: not what is handed out with
+    /// its like, nor what rests on such a one.
+    fn inquired(place: int) -> bool {
+        let graph = self.graph.get()
+        if !graph.owed.inquiring.get() || !graph.owed.told(place) { return true }
+        if graph.gone.has(place) { return !self.together_at(place) }
+        self.held_now(graph.key_at(place)) != null ||
+            graph.gone.has(place) && !self.together_at(place)
+    }
+
+    /// The owed `p` asked, its turn come: still owed after, nothing answered for it, and it is left in doubt.
+    fn owed_asked(p: int) {
+        let graph = self.graph.get()
+        self.begun_again(p)
+        graph.owed.asked.set(graph.owed.asked.get() + 1)
+        self.asked_whole(graph.key_at(p))
+        if graph.owed.told(p) { graph.left_in_doubt(p) }
+    }
+
+    /// No place the order trusted was told of what moved after, or answered otherwise: or it is a defect of the order, but where
+    /// an input moved while a question ran. What is told of so is asked again.
+    fn order_held() {
+        let owed = self.graph.get().owed
+        if owed.late.get().is_empty() || owed.moved_midway.get() { return }
+        let first = owed.late.get()[0]
+        avra_trap(
+            "the order trusted ${self.place_named(first.place)}, and ${self.place_named(first.by)}, which it rests on, moved after: what is owed was not all asked before it",
+        )
+    }
+
+    /// The question that stands at `place`, as it is told.
+    fn place_named(place: int) -> string {
+        let key = self.graph.get().key_at(place)
+        let q? = self.question_known(key) else { return "`${key.spelled()}`" }
+        if self.defining(q) == null { "`${q.question.query}`" } else { self.named(q) }
+    }
+}

@@ -1,0 +1,190 @@
+#!/bin/sh
+# Refuses a commit whose staged Avra files are not canonical.
+# The fix is printed by `avra fmt --check --staged`: `avra fmt --write <files>`.
+# A file that stands in two packages commits as one (tools/twins.sh), whatever else is staged.
+# THE TRUNK IS THE LOCAL pipeline-rebuild BRANCH: a commit is judged by the tree it stages, never
+# by origin/main. A compiler is trusted when its stamp (build/.avra-built-from: source hash,
+# commit, generation) names this tree's very compiler source, or a clean ancestor of the trunk;
+# every door is tried before refusing.
+set -eu
+. "$(dirname "$0")/../lib/cases.sh"
+top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 1
+cd "$top" || exit 1
+sh tools/twins.sh --staged > /dev/null || exit 1
+files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.av')
+[ -n "$files" ] || exit 0
+
+# A staged .av whose package's manifest says `[test] by = "avra3"` is judged by avra3, not the old
+# fmt (which cannot read avra3's new syntax): skip it with a note until avra3 fmt checks it
+# (avra-35ol.30). Every other staged .av is checked as before. The manifest is read, never a list.
+package_manifest() {
+    dir=$(dirname "$1")
+    [ "$dir" = "." ] && dir=
+    while :; do
+        if [ -n "$dir" ] && [ -f "$dir/avra.toml" ]; then printf '%s\n' "$dir/avra.toml"; return 0; fi
+        [ -n "$dir" ] || return 1
+        case "$dir" in
+            */*) dir=${dir%/*} ;;
+            *) dir= ;;
+        esac
+    done
+}
+judged_by_avra3() {
+    [ -f "$1" ] || return 1
+    awk '
+        BEGIN { q = sprintf("%c", 39) }
+        /^[[:space:]]*\[/ {
+            section = $0
+            sub(/^[[:space:]]*\[/, "", section)
+            sub(/\].*$/, "", section)
+            gsub(/[[:space:]]/, "", section)
+            in_test = (section == "test")
+            next
+        }
+        in_test {
+            line = $0
+            sub(/#.*/, "", line)
+            if (line ~ /^[[:space:]]*by[[:space:]]*=/) {
+                sub(/^[^=]*=[[:space:]]*/, "", line)
+                sub(/[[:space:]]*$/, "", line)
+                gsub(/"/, "", line)
+                gsub(q, "", line)
+                if (line == "avra3") found = 1
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$1"
+}
+checked=
+skipped=
+for f in $files; do
+    if [ -z "$(printf '%s\n' "$f" | formattable)" ]; then
+        printf '%s: a case of the laws, not formatted\n' "$f" >&2
+        skipped="${skipped}${f}
+"
+    elif manifest=$(package_manifest "$f") && judged_by_avra3 "$manifest"; then
+        printf '%s: judged by avra3, not checked by the old fmt until avra-35ol.30\n' "$f" >&2
+        skipped="${skipped}${f}
+"
+    else
+        checked="${checked}${f}
+"
+    fi
+done
+[ -n "$checked" ] || exit 0
+
+trunk=pipeline-rebuild
+fix='run `sh tools/work compiler --get` to place the trunk'"'"'s compiler here'
+
+# This tree's compiler-source hash.
+top_hash=$(sh tools/work compiler-hash "$top" 2>/dev/null || sh tools/compiler_paths.sh --key "$top" 2>/dev/null || :)
+
+# A compiler is trusted when its stamp's source hash is this tree's compiler source, or when its
+# stamp names a clean ancestor of the trunk.
+trusted() {
+    stamp=$(dirname "$1")/.avra-built-from
+    [ -f "$stamp" ] || return 1
+    read -r hash at _gen < "$stamp" 2>/dev/null || return 1
+    [ -n "$hash" ] || return 1
+    if [ -n "$top_hash" ] && [ "$hash" = "$top_hash" ]; then return 0; fi
+    [ -n "$at" ] && [ "$at" != edited ] || return 1
+    git merge-base --is-ancestor "$at" "$trunk" 2>/dev/null
+}
+
+reason_of() {
+    stamp=$(dirname "$1")/.avra-built-from
+    if [ ! -f "$stamp" ]; then
+        echo "no stamp beside it"
+        return
+    fi
+    read -r hash at _gen < "$stamp" 2>/dev/null || { echo "its stamp does not read"; return; }
+    if [ "$at" = edited ]; then
+        echo "built from edits ($(printf '%.8s' "$hash")), not this tree's compiler source"
+    else
+        echo "built at $(printf '%.8s' "$at"), not this tree's compiler source and no clean ancestor of ${trunk}"
+    fi
+}
+
+compiler=
+tried=
+note_tried() {
+    if [ -z "$tried" ]; then tried="$2: $3"; else tried="${tried}
+  $2: $3"; fi
+}
+consider() { # consider <binary> <label>
+    [ -x "$1" ] || return 0
+    if trusted "$1"; then
+        compiler=$1
+        return 0
+    fi
+    note_tried "$1" "$2" "$(reason_of "$1")"
+    return 0
+}
+
+consider build/avra "this worktree's build/avra"
+if [ -z "$compiler" ]; then
+    common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :)
+    if [ -n "$common" ]; then
+        main=$(dirname "$common")
+        if [ "$main" != "$top" ]; then
+            consider "$main/build/avra" "the main checkout's compiler"
+        fi
+    fi
+fi
+if [ -z "$compiler" ]; then
+    found=$(command -v avra 2>/dev/null || :)
+    if [ -n "$found" ] && [ -x "$found" ]; then
+        if trusted "$found"; then
+            probe=$(mktemp -d "${TMPDIR:-/tmp}/pre-commit-probe.XXXXXX") || probe=
+            if [ -n "$probe" ] &&
+                GIT_INDEX_FILE="$probe/index" git read-tree --empty 2>/dev/null &&
+                GIT_INDEX_FILE="$probe/index" "$found" fmt --check --staged >/dev/null 2>&1; then
+                compiler=$found
+            else
+                note_tried "$found" "the avra on PATH" "does not answer \`fmt --check --staged\`"
+            fi
+            [ -z "$probe" ] || rm -rf "$probe"
+        else
+            note_tried "$found" "the avra on PATH" "$(reason_of "$found")"
+        fi
+    fi
+fi
+if [ -z "$compiler" ] && [ -f tools/work ]; then
+    sh tools/work compiler >&2 || :
+    consider build/avra "the compiler tools/work placed"
+fi
+if [ -z "$compiler" ]; then
+    echo "pre-commit: staged Avra and no trusted compiler was found, so the commit is refused — ${fix}" >&2
+    [ -z "$tried" ] || printf 'pre-commit: tried:\n  %s\n' "$tried" >&2
+    exit 1
+fi
+# THE fmt CHECK IS THE COMPILER'S ONE VERB (`avra fmt --check`), over the STAGED text of the checked `.av`.
+if [ -n "$skipped" ]; then
+    # The compiler's --staged asks git for every staged .av; with skipped files, hand it hidden
+    # siblings holding the checked files' staged text instead (its own staging seat).
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/pre-commit-seats.XXXXXX") || exit 1
+    trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+    seats=
+    for f in $checked; do
+        seat="$(dirname "$f")/.staged-$(basename "$f")"
+        git show ":$f" > "$seat" || exit 1
+        seats="${seats}${seat}
+"
+    done
+    if "$compiler" fmt --check $seats >"$tmp/out" 2>"$tmp/err"; then
+        status=0
+    else
+        status=$?
+    fi
+    rm -f $seats
+    sed 's#/\.staged-#/#' "$tmp/out"
+    sed 's#/\.staged-#/#' "$tmp/err" >&2
+    if [ "$status" != 0 ]; then
+        paths=$(for f in $checked; do printf '%s/%s ' "$top" "$f"; done)
+        printf 'avra fmt: staged Avra is not canonical — run: build/avra fmt --write %s\n' "${paths% }"
+    fi
+    rm -rf "$tmp"
+    trap - EXIT HUP INT TERM
+    exit "$status"
+fi
+"$compiler" fmt --check --staged

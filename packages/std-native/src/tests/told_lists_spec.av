@@ -1,0 +1,48 @@
+// A list another module lays out, read here by its name: told how many cells it holds, an index within them asks nothing.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_bytes, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, Operation, Reg, Static}
+use @std.path.{joined_path}
+use @std.test.{same}
+use llvm.{Owned, emit_bitcode, emit_index, inlines_runtime, object_of_bitcode}
+use native.{Body, Lowered}
+
+/// Whether the optimized object of a body that reads such a list at its seat's last three bits still tests the index, the
+/// list told to hold `cells`.
+fn tests_index(cells: int?) -> string {
+    let word = Layout.Word
+    let reads = Body {
+        name: "reads",
+        gives: null,
+        ins: [
+            Ins.ConstInt(Reg { index: 1 }, 7),
+            Ins.Bin(Reg { index: 2 }, Operation.BitAnd, Reg { index: 0 }, Reg { index: 1 }),
+            Ins.StaticAddr(Reg { index: 3 }, "told"),
+            Ins.CallRt(Reg { index: 4 }, "avra_array_get", [Reg { index: 3 }, Reg { index: 2 }]),
+            Ins.RetVal(Reg { index: 4 }),
+        ],
+        layouts: [word, word, word, Layout.Boxed(BoxKind.List), word],
+        seats: [word],
+        answer: word,
+    }
+    let l = Lowered {
+        fns: [reads],
+        entry: Body { name: "main", gives: null, ins: [] },
+        externs: [],
+        statics: [Static { name: "told", boxes: [], elsewhere: true, laid_by: "TOLD", cells: cells }],
+    }
+    let at = joined_path(env_or("TMPDIR", "/tmp"), "avra-told-${this_process()}-${cells ?? 0}")
+    let octets = emit_bitcode(l, emit_index(l), Owned.At([0], false), BuildTarget.Host) catch why -> { return "FAILED: ${why}" }
+    let failure = object_of_bitcode(octets, "${at}.o", 2, BuildTarget.Host)
+    if failure != null { return "FAILED: ${failure!}" }
+    let object = read_bytes("${at}.o") catch { return "no object" }
+    let _ = remove("${at}.o")
+    let said = object.text_lossy()
+    if said.contains("avra_trap_bounds") || said.contains("avra_array_get") { "tested" } else { "read" }
+}
+
+spec "llvm — a list another module lays out" {
+    then "is read with no test of an index within the cells it is told to hold" { same(tests_index(8), if inlines_runtime() { "read" } else { "tested" }) }
+    then "and with one where an index may pass them" { same(tests_index(7), "tested") }
+    then "and with one where no count is told" { same(tests_index(null), "tested") }
+}

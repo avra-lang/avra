@@ -1,0 +1,192 @@
+//! WHERE A LANGUAGE FEATURE STANDS: in one directory of its own, `features/<name>/`, holding every piece of it — each item
+//! a mark marked `@feature_rule` marks, each rule, token and sugar a component instance carries — and reading no other
+//! feature's directory. A piece outside of any is refused, but those `placement_owed` names; what one feature reads of
+//! another is a query over the rows `facts` files.
+//!
+//! COST: a file's pieces are one question over its surface and the marks a file declares another, so an edit inside an item
+//! asks nothing again, and one that moves a file's surface asks that file's alone.
+use @std.engine.marks.{question}
+use @std.engine.rows.{Relation}
+use @std.meta.{Named}
+use @std.path.{stem_of}
+use avra.{AvraStmt}
+use declarations.{AvraRefusal}
+use features.declarations.voices.{PIECE_AWAY, PIECE_CROSSED, PIECE_HOME}
+use imports.{ITSELF, in_tests, refusal_at}
+use items.{AvraFace, AvraPieceDecl, AvraSaid, AvraSourceFile, AvraSpan, AvraSurface, AvraVoice, piece_child, statements}
+use package.{AvraPackage}
+
+/// Marks a mark whose every item is a piece of a language feature.
+export fn feature_rule(_mark: Named) {}
+
+/// The word a mark of features' pieces wears.
+const FEATURE_RULE: string = "feature_rule"
+
+/// The package whose features this law holds.
+export const COMPILER: string = "@std.avra"
+
+/// A piece of a language feature waiting in a stage file, and the feature it goes home to.
+export component piece {
+    name: string
+    home: string
+}
+
+/// The pieces the stage file `<file>.av` still holds, named `in_<file>`, apart from what the package names `<file>` itself.
+/// Only what goes home leaves one, and nothing joins.
+export component owed {
+    name: string
+    pieces: List<piece>
+}
+
+/// The word an instance of `owed` is written by.
+const OWED_WORD: string = "owed"
+
+/// What the name of an `owed` puts before its stage file's.
+const STAGED: string = "in_"
+
+/// Where the pieces not home yet are named.
+const OWED_FILE: AvraSourceFile = AvraSourceFile.Written("src/placement_owed.av")
+
+/// A piece of a language feature: what it is, its name, the item that holds it, and the feature it stands in — none where
+/// it stands in a stage file.
+@Relation
+export type FeaturePiece = {
+    @indexed package: string,
+    @indexed feature: string?,
+    @indexed purpose: string,
+    @indexed name: string,
+    file: AvraSourceFile,
+    item: int,
+}
+
+/// An import one feature's file makes of another feature's directory.
+@Relation
+export type FeatureImport = {
+    @indexed package: string,
+    @indexed from: string?,
+    @indexed to: string?,
+    file: AvraSourceFile,
+    item: int,
+}
+
+/// The import of a feature's directory the item `face`, at `item` of the file `file` of `package`, makes from a feature's
+/// own: none of a package but the compiler's.
+export fn feature_import(package: string, file: AvraSourceFile, item: int, face: AvraFace) -> FeatureImport? {
+    if package != COMPILER { return null }
+    let i? = face.local_import() else { return null }
+    let from? = feature_of(file.path(), "src") else { return null }
+    let to? = feature_named(i.path) else { return null }
+    FeatureImport { package: package, from: from, to: to, file: file, item: item }
+}
+
+/// Each of the items `faces` of the file `file` of `package` that imports another feature's directory, said at the item.
+export fn misplaced(package: string, file: AvraSourceFile, faces: List<AvraFace>) -> List<
+    AvraRefusal,
+> {
+    [refusal_at(ITSELF, at, PIECE_CROSSED.said({"home": i!.from!, "other": i!.to!})) for at, face in faces for i in [feature_import(package, file, at, face)] if i != null && i!.from != i!.to]
+}
+
+export impl AvraPackage {
+    /// Each piece of a language feature the file `file` holds: none of a test, nor of a package but the compiler's own.
+    @question
+    fn feature_pieces(file: AvraSourceFile) -> List<FeaturePiece> {
+        if self.name != COMPILER || in_tests(file.path()) { return [] }
+        let s = self.surface(file)
+        let ruling = s.faces.flat_map(it.marks.keys()).distinct().filter((m) -> self.marks_pieces(file, s, m))
+        let home = feature_of(file.path(), self.source_root())
+        [FeaturePiece {
+            package: self.name,
+            feature: home,
+            purpose: p.kind,
+            name: p.name,
+            file: file,
+            item: i,
+        } for i, f in s.faces for p in pieces_held(f, ruling)]
+    }
+
+    /// Whether the mark `mark`, read in the file `file` whose surface is `s`, is one marked `@feature_rule`.
+    fn marks_pieces(file: AvraSourceFile, s: AvraSurface, mark: string) -> bool {
+        let a = self.annotation(file, s, mark)
+        a.files().any((p) -> a.owner.piece_marks(p).contains(a.name))
+    }
+
+    /// The name of each mark the file `file` declares marked `@feature_rule`.
+    @question
+    fn piece_marks(file: AvraSourceFile) -> List<string> {
+        [n! for f in self.surface(file).faces if f.marks.has(FEATURE_RULE) for n in [f.declared.name] if n != null]
+    }
+
+    /// Each piece of a language feature the file `file` holds outside of any feature's directory, but those still owed.
+    fn pieces_away(file: AvraSourceFile) -> List<AvraRefusal> {
+        let away = self.feature_pieces(file).filter(it.feature == null)
+        if away.is_empty() { return [] }
+        let owed_here = self.owed_of(stem_of(file.path()))
+        [self.refused_piece(file, p.item, p.name, PIECE_AWAY.said({"name": p.name, "purpose": p.purpose, "home": self.home_guessed(p.name)})) for p in away if !owed_here.contains(p.name)]
+    }
+
+    /// The name of each piece the stage file whose stem is `stem` is still owed a home for.
+    @question
+    fn owed_of(stem: string) -> List<string> {
+        [p.name for f in self.surface(OWED_FILE).faces if f.instance == OWED_WORD && f.declared.name == "${STAGED}${stem}" for p in f.pieces]
+    }
+
+    /// Each piece the file `file` names as owed that stands in its stage file no more.
+    fn pieces_gone(file: AvraSourceFile) -> List<AvraRefusal> {
+        if self.name != COMPILER || file != OWED_FILE { return [] }
+        [self.refused_piece(file, i, p.name, PIECE_HOME.said({"name": p.name, "stage": stage!})) for i, f in self.surface(file).faces if f.instance == OWED_WORD for stage in [f.declared.name?.strip_prefix(STAGED)] if stage != null for held in [self.waiting_in(stage!)] for p in f.pieces if !held.contains(p.name)]
+    }
+
+    /// The name of each piece the stage files whose stem is `stem` hold.
+    fn waiting_in(stem: string) -> List<string> {
+        [p.name for f in self.listed() if stem_of(f.path()) == stem && feature_of(f.path(), self.source_root()) == null for p in self.feature_pieces(f)]
+    }
+
+    /// The directory the piece `name` goes home to: the one feature's whose files write its name, else any.
+    fn home_guessed(name: string) -> string {
+        let homes = [h! for f in self.listed() for h in [feature_of(f.path(), self.source_root())] if h != null && !in_tests(f.path()) && self.names_written(f).contains(name)]
+            .distinct()
+        if homes.length == 1 { homes[0] } else { "<its feature>" }
+    }
+
+    /// `voice` said of the piece `name` the item `item` of the file `file` holds, at its name.
+    fn refused_piece(file: AvraSourceFile, item: int, name: string, voice: AvraVoice) -> AvraRefusal {
+        let named = [AvraSpan { from: p.item.from + at!.from, to: p.item.from + at!.to } for p in self.pieces(file) for s in statements(p.tree) for n in [piece_named(s, name)] if n != null for at in [p.tree.span_of(n!)] if at != null]
+            .first()
+        if named == null { return AvraRefusal { file: ITSELF, item: item, voice: voice } }
+        self.refused_within(ITSELF, file, AvraSaid { span: named!, voice: voice })
+    }
+}
+
+/// Each piece of a language feature the item `f` holds, `ruling` the marks whose every item is one: each instance its own
+/// settings carry, and itself once for each such mark it wears.
+fn pieces_held(f: AvraFace, ruling: List<string>) -> List<AvraPieceDecl> {
+    let carried = if f.instance == OWED_WORD { [] } else { f.pieces }
+    let name? = f.declared.name else { return carried }
+    carried.concat([AvraPieceDecl { kind: m, name: name } for m in f.marks.keys() if ruling.contains(m)])
+}
+
+/// Where the statement `s` writes the name `name` of a piece: a fn's or a const's own, or a child instance's.
+fn piece_named(s: AvraStmt, name: string) -> int? {
+    let d = s.decl()
+    let i = s.plain()?.instance() ?? d?.instance()
+    let child = [c!.bound()! for m in i?.settings()?.member() ?? [] for c in [piece_child(s.tree, m.at)] if c?.bound() != null].find(it.written() == name)
+    if child != null { return child!.at }
+    let word = d?.fn_()?.word()
+    if word?.written() == name { return word!.at }
+    let ident = d?.const_()?.ident()
+    if ident?.written() == name { ident!.at } else { null }
+}
+
+/// The file at `path` relative to the sources' root `root`, as a feature knows it.
+fn src_relative(path: string, root: string) -> string { if root == "" { path } else { path.strip_prefix(root + "/") ?? path } }
+
+/// The feature the path `parts`, a file's below a sources' root or an import's, names: none outside `features/`.
+export fn feature_named(parts: List<string>) -> string? {
+    if parts.length > 1 && parts[0] == "features" { parts[1] } else { null }
+}
+
+/// The feature the file at `path`, below the sources' root `root`, stands in: none outside `features/`.
+export fn feature_of(path: string, root: string) -> string? {
+    let parts = src_relative(path, root).split("/")
+    feature_named(parts.take(parts.length - 1))
+}

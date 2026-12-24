@@ -1,0 +1,101 @@
+//! The catch laws. The subject must be a `Result`; arms are judged
+//! against its failure side's variants, and COVERAGE decides the
+//! answer: a TOTAL catch (a catch-all arm, or every variant named)
+//! recovers to the ok side; a SELECTIVE one stays the Result, and
+//! the unmatched keep propagating — which needs the same channel
+//! `?` needs.
+use core.{CatchFault, ExprId, Type, TypeId, ResSides, TypeRegistry, same_type}
+use features.{EnumSig, this_is, variant_meant, TypeArgs, res_enum_sig, Refusal}
+use diagnostics.{Voice, refusal, said_as}
+
+/// The pronoun cannot ride a nested method call — the wrapper can.
+/// Shared with lowering's totality test.
+fn named_in(variants: List<string>, name: string) -> bool {
+    variants.contains(name)
+}
+
+/// `Result<T, E>` — the constructor row's shape.
+/// A `Result`'s sides hold values: a side of `void` — a verb that
+/// answers nothing but may fail — is recorded, not landed.
+export fn res_law(types: TypeRegistry, args: TypeArgs) -> List<Refusal> {
+    [side_holds_nothing(types, p) for p in args.parts if types.shape_of(p) is .Void]
+}
+
+export fn res_shape(args: TypeArgs) -> Type {
+    Type.Res(args.parts[0], args.parts[1])
+}
+
+/// The variants `.Ok(v)` / `.Err(e)` construct — the
+/// bridge's table over the row's two sides.
+export fn res_variants(args: TypeArgs) -> EnumSig? {
+    res_enum_sig(args.parts[0], args.parts[1])
+}
+
+// ── The voices ──
+
+/// What a `catch` is refused for, as `fault` says.
+export fn catch_fault(fault: CatchFault) -> Voice {
+    match fault {
+        .CancelledUnseen -> Voice {
+            message: "a caught `await` recovers the prelude's `Cancelled`, and this program sees no `@std/prelude`",
+            label: "caught here",
+            help: "a file in a package sees the prelude",
+        },
+        .Armless -> Voice {
+            message: "a `catch` needs at least one arm",
+            label: "no arm here",
+            help: "write the failure it recovers from: `catch e -> …`, or `catch { .Variant -> … }`",
+        },
+        .Rest(err) -> Voice {
+            message: "a selective `catch` lets the other failures pass, and this fn cannot carry them",
+            label: "the rest propagate",
+            help: "name every variant (a total catch), add a catch-all arm `e ->`, or promise `Result<_, ${err}>`",
+        },
+        .UnionRest(remaining) -> Voice {
+            message: "a selective `catch` lets the other members pass, and this fn cannot carry them",
+            label: "the rest propagate",
+            help: "name every member (a total catch), add a catch-all arm `e ->`, or promise `Result<_, ${remaining}>`",
+        },
+        .NoMember(vn, err) -> Voice {
+            message: "`${vn}` names no member of `${err}`",
+            label: "in this arm",
+            help: "catch by one of its members' own type names",
+        },
+        .Twice(vn) -> Voice {
+            message: "`${vn}` is named twice in this catch",
+            label: "in this arm",
+            help: "each member answers once",
+        },
+        .Variantless(vn, err) -> Voice {
+            message: "`.${vn}` names a variant, but `${err}` has none",
+            label: "in this arm",
+            help: "bind the whole error instead — `catch e ->`",
+        },
+        .NoFailure(err, vn, variants) -> Voice {
+            message: "`${err}` has no variant `${vn}`",
+            label: "in this arm",
+            help: variant_meant(vn, variants),
+        },
+        .NothingHeld(vn, bind) -> Voice {
+            message: "`.${vn}` carries nothing, so `${bind}` has nothing to hold",
+            label: "in this arm",
+            help: "drop the parentheses",
+        },
+    }
+}
+
+/// A `catch` over a value of type `found`, which has no failure to recover.
+export fn nothing_to_recover(found: string) -> Voice {
+    Voice {
+        message: "`catch` recovers a `Result`, this is `${found}`",
+        label: this_is(found),
+        help: "`${found}` has no failure — drop the `catch`",
+    }
+}
+
+fn side_holds_nothing(types: TypeRegistry, side: TypeId) -> Refusal {
+    Refusal {
+        message: "a `Result` side cannot hold `${types.name_of(side)}` yet",
+        help: "a verb that answers nothing but may fail is recorded — answer what it wrote",
+    }
+}

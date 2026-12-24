@@ -1,0 +1,112 @@
+// What a real generator asks types by name is what its answer rests on: a program whose generators count the fields of the
+// types they ask for, built where it stands, its library edited and the program built again, over what the build before
+// kept.
+use generators.{STD_ROOT}
+use tested.{standing}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+let _ = standing()
+
+/// Its generators, each saying how many fields a type it asks for has, -1 where none stands: `one` of `A`, `two` of
+/// `Late`, and both of `Kept`, which the first asked asks for and keeps.
+const GENERATORS: string = [
+    "use @std.meta.{Directive, Type, beside, type_named}",
+    "fn fields(name: string) -> int { type_named(name)?.fields?.length ?? -1 }",
+    "once fn kept() -> List<int> { [fields(\"Kept\")] }",
+    "export fn one(t: Type) -> Directive { beside(t, quote { fn one_said() -> List<int> { [\${fields(\"A\")}, \${kept()[0]}] } }) }",
+    "export fn two(t: Type) -> Directive { beside(t, quote { fn two_said() -> List<int> { [\${fields(\"Late\")}, \${kept()[0]}] } }) }",
+    "",
+]
+    .join("\n")
+
+/// The program: what each generator said, `taken` what it takes of its library.
+fn program(taken: string) -> string {
+    [
+        "use @o.gen.{one, two}",
+        "use lib.{${taken}}",
+        "@one",
+        "type First = { a: A }",
+        "@two",
+        "type Second = { n: int }",
+        "println(one_said().concat(two_said()).map(\"\${it}\").join(\" \"))",
+        "",
+    ]
+        .join("\n")
+}
+
+/// Each edit of the library, what the program takes of it — as long whatever it takes, since a site that moves is asked again
+/// for that alone — and what the generators then say.
+type LibraryEdit = { lib: string, taken: string, said: string }
+
+const EDITS: List<LibraryEdit> = [
+    LibraryEdit {
+        lib: "export type A = { n: int }\n\nexport type Kept = { n: int }\n",
+        taken: "A, Kept      ",
+        said: "1 1 -1 1",
+    },
+    LibraryEdit {
+        lib: "export type A = { n: int, m: int }\n\nexport type Kept = { n: int }\n",
+        taken: "A, Kept      ",
+        said: "2 1 -1 1",
+    },
+    LibraryEdit {
+        lib: "export type A = { n: int, m: int }\n\nexport type Kept = { n: int, m: int, o: int }\n",
+        taken: "A, Kept      ",
+        said: "2 3 -1 3",
+    },
+    LibraryEdit {
+        lib: "export type A = { n: int, m: int }\n\nexport type Kept = { n: int, m: int, o: int }\n\nexport type Late = { n: int }\n",
+        taken: "A, Kept, Late",
+        said: "2 3 1 3",
+    },
+    LibraryEdit {
+        lib: "export type A = { n: int }\n\nexport type Kept = { n: int }\n",
+        taken: "A, Kept      ",
+        said: "1 1 -1 1",
+    },
+]
+
+/// What the program at `path` prints over `args`; or how it failed.
+fn said_by(path: string, args: List<string>, std: string) -> string {
+    let t = match tool(path) { .Ok(t) -> t, .Err(e) -> { return e.describe().message } }
+    match (cmd(t, args) with { env: inherited().with_var(STD_ROOT, std) }).outcome() {
+        .Ok(o) -> if o.exit is .Clean { o.out.stdout.trim() } else { "failed: ${o.out.stderr.trim()}" },
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// What the program says after each of `EDITS`, built in turn where it stands.
+once fn said_after_edits() -> List<string> {
+    let root = "/tmp/avra3-asked-types-${this_process()}-${now_ms()}"
+    let at = standing()
+    let write = (path: string, text: string) -> { let _ = write_text("${root}/${path}", text) }
+    for d in ["gen", "p"] { let _ = make_dirs("${root}/${d}/src") }
+    write("gen/avra.toml", "[package]\nname = \"@o/gen\"\nversion = \"0.0.1\"\n")
+    write("gen/src/gen.av", GENERATORS)
+    write(
+        "p/avra.toml",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n\n[dependencies]\n\"@o/gen\" = { path = \"../gen\" }\n",
+    )
+    let said = EDITS
+        .map(
+            (e) -> {
+                write("p/src/lib.av", e.lib)
+                write("p/src/main.av", program(e.taken))
+                let built = said_by(at.compiler, ["build", "${root}/p"], at.std)
+                if built.starts_with("failed") { built } else { said_by("${root}/p/build/p", [], at.std) }
+            },
+        )
+    let _ = removed_tree(root)
+    said
+}
+
+let _ = said_after_edits()
+
+spec "what a generator asked types by name" {
+    then "is asked again as each stands now: one edited, one a value it keeps was made of, one declared, all put back" {
+        same(said_after_edits().join(" | "), EDITS.map(it.said).join(" | "))
+    }
+}

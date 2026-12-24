@@ -1,0 +1,204 @@
+// The wisp2 shim builds one binary per source identity in the machine's store: two worktrees with the same sources
+// build once and reuse that build, changed sources build anew, and the dylibs the build stands on go with it.
+use @std.io.{env, exists, make_dirs, read_text, removed_tree, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+
+const BENCH = "build/shim-spec"
+
+fn sh(line: string) -> string {
+    match cmd(tool_at("sh", "/bin/sh"), ["-c", line]).outcome() {
+        .Ok(o) -> o.out.stdout,
+        .Err(_) -> "not run",
+    }
+}
+
+fn exit_of(line: string) -> int {
+    match cmd(tool_at("sh", "/bin/sh"), ["-c", line]).outcome() {
+        .Ok(o) -> match o.exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 255 },
+        .Err(_) -> -1,
+    }
+}
+
+/// A tree that holds the shim, the store setting and a compiler that records each build in `builds`, makes a wisp2
+/// that prints where it stands and copies one dylib beside it, and holds the wisp2 source `source`. A refusing
+/// compiler records its build and exits 3 without making a wisp2.
+fn tool_tree(at: string, source: string, with_git: bool, refuses: bool) {
+    let _ = removed_tree(at)
+    let _ = make_dirs("${at}/packages/avra3/build")
+    let _ = make_dirs("${at}/packages/wisp2/src")
+    let _ = make_dirs("${at}/tools/lib")
+    let _ = write_text("${at}/packages/wisp2/src/main.av", source)
+    let _ = write_text("${at}/packages/wisp2/avra.toml", "[package]\nname = \"wisp2\"\n")
+    let compiler = if refuses {
+        "#!/bin/sh\necho build >> \"\$BUILDS\"\nexit 3\n"
+    } else {
+        "#!/bin/sh\necho build >> \"\$BUILDS\"\nmkdir -p packages/wisp2/build\ncat > packages/wisp2/build/wisp2 <<'EOS'\n#!/bin/sh\necho \"\$0\"\nEOS\nchmod +x packages/wisp2/build/wisp2\nprintf dylib > packages/wisp2/build/wisp2-abc.standing.dylib\n"
+    }
+    let _ = write_text("${at}/packages/avra3/build/avra3", compiler)
+    let _ = sh(
+        "cp ../../wisp2 ${at}/ && cp ../../tools/lib/store.sh ${at}/tools/lib/ && cp ../../tools/compiler-sources.sh ${at}/tools/ && chmod +x ${at}/packages/avra3/build/avra3 ${at}/wisp2",
+    )
+    if with_git {
+        let _ = sh(
+            "cd ${at} && git init -q . && git add . && git -c user.name=t -c user.email=t@t commit -qm t",
+        )
+    } else {
+        let _ = sh("touch ${at}/.git")
+    }
+}
+
+fn runs(at: string, store: string, builds: string) -> string {
+    sh("cd ${at} && BUILDS=${builds} AVRA_MACHINE_STORE_DIR=${store} ./wisp2")
+}
+
+fn builds_in(builds: string) -> int {
+    (read_text(builds) catch "").split("\n").filter((l: string) -> l != "").length
+}
+
+spec "wisp2 shim" {
+    given "two runner trees of the same wisp2 source" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/plain")
+        let _ = removed_tree(root)
+        let _ = make_dirs("${root}/store")
+        let builds = "${root}/builds"
+        let _ = write_text(builds, "")
+        let one = "${root}/one"
+        let two = "${root}/two"
+        tool_tree(one, "fn main() {}\n", false, false)
+        tool_tree(two, "fn main() {}\n", false, false)
+        then "build once in the one store, reuse it, and build changed source again with its dylibs" {
+            let first = runs(one, "${root}/store", builds)
+            let second = runs(two, "${root}/store", builds)
+            let shared = first.contains("/store/wisp2-build/") &&
+                second == first &&
+                builds_in(builds) == 1
+            let _ = write_text("${two}/packages/wisp2/src/main.av", "fn main() { 1 }\n")
+            let third = runs(two, "${root}/store", builds)
+            shared &&
+                third != runs(one, "${root}/store", builds) &&
+                third.contains("/store/wisp2-build/") &&
+                builds_in(builds) == 2 &&
+                sh("ls ${root}/store/wisp2-build/*/wisp2-abc.standing.dylib 2>/dev/null | wc -l")
+                    .trim() == "2"
+        }
+    }
+    given "two git trees of the same wisp2 source" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/git")
+        let _ = removed_tree(root)
+        let _ = make_dirs("${root}/store")
+        let builds = "${root}/builds"
+        let _ = write_text(builds, "")
+        let one = "${root}/one"
+        let two = "${root}/two"
+        tool_tree(one, "fn main() {}\n", true, false)
+        tool_tree(two, "fn main() {}\n", true, false)
+        then "key by content, not by commit, and an edit standing only in the worktree keys as committed" {
+            let first = runs(one, "${root}/store", builds)
+            let second = runs(two, "${root}/store", builds)
+            let shared = second == first && builds_in(builds) == 1
+            let _ = write_text("${two}/packages/wisp2/src/main.av", "fn main() { 1 }\n")
+            let dirty = runs(two, "${root}/store", builds)
+            let _ = sh(
+                "cd ${two} && git add packages/wisp2/src/main.av && git -c user.name=t -c user.email=t@t commit -qm edit",
+            )
+            let committed = runs(two, "${root}/store", builds)
+            shared && dirty == committed && builds_in(builds) == 2
+        }
+    }
+    given "a launch that reuses a cached build" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/launch")
+        let _ = removed_tree(root)
+        let _ = make_dirs("${root}/store")
+        let builds = "${root}/builds"
+        let _ = write_text(builds, "")
+        let at = "${root}/one"
+        tool_tree(at, "fn main() {}\n", true, false)
+        let first = runs(at, "${root}/store", builds)
+        let _ = write_text(
+            "${at}/tools/compiler-sources.sh",
+            "#!/bin/sh\necho walked > '${root}/walked'\nexit 1\n",
+        )
+        let second = runs(at, "${root}/store", builds)
+        then "does not walk the compiler's source set and reuses the build" {
+            second == first && builds_in(builds) == 1 && !exists("${root}/walked")
+        }
+    }
+    given "a kept copy, its mark a year old" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/mark")
+        let _ = removed_tree(root)
+        let _ = make_dirs("${root}/store")
+        let builds = "${root}/builds"
+        let _ = write_text(builds, "")
+        let at = "${root}/one"
+        tool_tree(at, "fn main() {}\n", true, false)
+        then "is marked as used by each start, and is built again with the same files where it was taken away" {
+            let marks = "find ${root}/store/wisp2-build/*/used -mmin -5 2>/dev/null | wc -l"
+            let first = runs(at, "${root}/store", builds)
+            let built = sh(marks).trim()
+            let old = sh("touch -t 202401010000 ${root}/store/wisp2-build/*/used; ${marks}").trim()
+            let second = runs(at, "${root}/store", builds)
+            let started = "${built} ${old} ${sh(marks).trim()} ${builds_in(builds)}"
+            let _ = sh("mv ${root}/store/wisp2-build/* ${root}/")
+            let third = runs(at, "${root}/store", builds)
+            second == first &&
+                started == "1 0 1 1" &&
+                third == first &&
+                builds_in(builds) == 2 &&
+                sh("cat ${root}/store/wisp2-build/*/wisp2-abc.standing.dylib") == "dylib"
+        }
+    }
+    given "a worktree beside the main checkout" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/worktree")
+        let _ = removed_tree(root)
+        let _ = make_dirs("${root}/store")
+        let builds = "${root}/builds"
+        let _ = write_text(builds, "")
+        let main = "${root}/main"
+        let lane = "${root}/lane"
+        tool_tree(main, "fn main() {}\n", true, false)
+        let _ = sh(
+            "cd ${main} && git worktree add -q -b lane ${lane} 2>&1 && cp -R packages/avra3/build ${lane}/packages/avra3/",
+        )
+        let kept = "ls -d ${root}/store/wisp2-build/*/wisp2 2>/dev/null | wc -l"
+        then "takes the main checkout's tool while only a std package differs, and its own once it changes wisp2" {
+            let first = runs(main, "${root}/store", builds)
+            let _ = make_dirs("${lane}/packages/std-x/src")
+            let _ = write_text("${lane}/packages/std-x/src/x.av", "export fn x() -> int { 1 }\n")
+            let _ = make_dirs("${lane}/packages/wisp2/src/tests")
+            let _ = write_text(
+                "${lane}/packages/wisp2/src/tests/a_spec.av",
+                "// a spec is no part of the tool\n",
+            )
+            let same_tool = runs(lane, "${root}/store", builds)
+            let before = "${builds_in(builds)} ${sh(kept).trim()}"
+            let _ = write_text("${lane}/packages/wisp2/src/main.av", "fn main() { 1 }\n")
+            let own = runs(lane, "${root}/store", builds)
+            first.contains("/store/wisp2-build/") &&
+                same_tool == first &&
+                before == "1 1" &&
+                own != first &&
+                builds_in(builds) == 2
+        }
+    }
+    given "a compiler that refuses the wisp2 build" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/refused")
+        let _ = removed_tree(root)
+        let _ = make_dirs("${root}/store")
+        let builds = "${root}/builds"
+        let _ = write_text(builds, "")
+        let at = "${root}/one"
+        tool_tree(at, "fn main() {}\n", false, true)
+        then "exits with the compiler's status and leaves no cached build or lock" {
+            let code = exit_of(
+                "cd ${at} && BUILDS=${builds} AVRA_MACHINE_STORE_DIR=${root}/store ./wisp2",
+            )
+            code == 3 &&
+                builds_in(builds) == 1 &&
+                sh(
+                    "ls -d ${root}/store/wisp2-build/*.lock ${root}/store/wisp2-build/*/wisp2 2>/dev/null | wc -l",
+                )
+                    .trim() == "0"
+        }
+    }
+}

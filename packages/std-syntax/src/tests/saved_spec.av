@@ -1,0 +1,46 @@
+// A tree keeps a byte form: saved and read back, it is the tree it was, field by field.
+use @std.test.{facts}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{quoted, run, whitespace}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+
+syntax Sj {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token string { pattern: quoted("\"") }
+    token number { pattern: run("-0123456789", "0123456789.eE+-") }
+    rule value { shape: shape { object | array | string | number | "true" } }
+    rule object { shape: shape { "{" field % "," "}" } }
+    rule field { shape: shape { k:string ":" value } }
+    rule array { shape: shape { "[" value % "," "]" } }
+}
+
+const SJ: SyntaxParser = Sj.compiled()
+
+/// Which fields of `a` and `b` agree.
+fn agreed(a: SyntaxTree, b: SyntaxTree) -> Map<string, bool> {
+    {
+        "text": a.text == b.text,
+        "tokens": a.lexed.kinds == b.lexed.kinds && a.lexed.ends == b.lexed.ends,
+        "kinds": a.rules_from == b.rules_from && a.error == b.error && a.trivia == b.trivia,
+        "cells": a.cells == b.cells,
+        "notes": a.notes.at == b.notes.at && a.notes.of == b.notes.of,
+        "labels": a.labels.at == b.labels.at && a.labels.of == b.labels.of,
+        "bound": a.bound.at == b.bound.at && a.bound.of == b.bound.of,
+    }
+}
+
+spec "syntax — a tree saved" {
+    then "a broken, labelled tree reads back field by field" {
+        let t = SJ.parsed("{\"a\": [1, true], \"b\" 2, }")
+        let back = SyntaxTree.from_saved(t.saved())!
+        facts(
+            {
+                ..agreed(back, t),
+                "carries notes and labels": !t.notes.at.is_empty() && !t.labels.at.is_empty(),
+            },
+        )
+    }
+}

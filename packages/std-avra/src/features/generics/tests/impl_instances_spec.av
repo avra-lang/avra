@@ -1,0 +1,115 @@
+// An impl for one instance answers for no other: what a seat, a bound and a call are refused, each said where it is written.
+use @std.test.{all_of, same}
+use types.{mistyped_in}
+
+/// What typing says of the `last` line of a program that declares `Show` for `Box<int>` alone, and more in `beside`.
+fn said(last: string, beside: string = "") -> string {
+    mistyped_in(
+        "trait Show { fn show() -> int }\ntype Cat = { n: int }\ntype Box<T> = { v: T }\ntype Pair<A, B> = { a: A, b: B }\nimpl Show for Box<int> { fn show() -> int { self.v } }\nfn boxed(s: dyn Show) -> int { 1 }\nfn bound<S: Show>(s: S) -> int { 1 }\n${beside}\n${last}",
+    )
+        .map(it.voice.said)
+        .join(" / ")
+}
+
+const UNBOXED: string = "`Box<string>` has no `impl Show`, which a `dyn Show` seat takes"
+
+const UNBOUND: string = "`Box<string>` does not implement `Show`, which `bound` asks of its `S`"
+
+spec "an impl for one instance" {
+    then "serves it at a `dyn` seat and at a bound" { same(said("let n = boxed(Box { v: 1 }) + bound(Box { v: 1 })"), "") }
+    then "serves no other at a `dyn` seat, alone, in a list, or bound first" {
+        all_of(
+            [
+                same(said("let n = boxed(Box { v: \"a\" })"), UNBOXED),
+                same(said("let xs: List<dyn Show> = [Box { v: 1 }, Box { v: \"a\" }]"), UNBOXED),
+                same(said("let b = Box { v: \"a\" }\nlet n = boxed(b)"), UNBOXED),
+            ],
+        )
+    }
+    then "serves no other at a bound, whose fn need not call its trait" { same(said("let n = bound(Box { v: \"a\" })"), UNBOUND) }
+    then "serves none that holds it" {
+        same(
+            said("let n = boxed(Box { v: Box { v: 1 } })"),
+            "`Box<Box<int>>` has no `impl Show`, which a `dyn Show` seat takes",
+        )
+    }
+    then "written over a declared type is for that type, never for a parameter of its name" {
+        same(
+            said("let n = boxed(Pair { a: 1, b: 2 })", "impl Show for Pair<Cat, int> { fn show() -> int { 1 } }"),
+            "`Pair<int, int>` has no `impl Show`, which a `dyn Show` seat takes",
+        )
+    }
+    then "written over a parameter is for each type it may be, the rest as written" {
+        let part = "impl Show for Pair<int, B> { fn show() -> int { 1 } }"
+        all_of(
+            [
+                same(said("let n = boxed(Pair { a: 1, b: true }) + bound(Pair { a: 1, b: \"x\" })", part), ""),
+                same(
+                    said("let n = boxed(Pair { a: true, b: 1 })", part),
+                    "`Pair<bool, int>` has no `impl Show`, which a `dyn Show` seat takes",
+                ),
+            ],
+        )
+    }
+    then "over one parameter twice is for one type twice" {
+        same(
+            said("let n = boxed(Pair { a: 1, b: \"x\" })", "impl Show for Pair<A, A> { fn show() -> int { 1 } }"),
+            "`Pair<int, string>` has no `impl Show`, which a `dyn Show` seat takes",
+        )
+    }
+}
+
+spec "a bound" {
+    then "of a trait with no members is held all the same" {
+        same(
+            said("let n = marked(true)", "trait Marker {}\nfn marked<T: Marker>(t: T) -> int { 1 }"),
+            "`bool` does not implement `Marker`, which `marked` asks of its `T`",
+        )
+    }
+    then "over the trait's arguments is met by an impl filling it with those" {
+        let realize = "trait Realize<T> { fn draw(t: T) -> int }\nimpl Realize<int> for Cat { fn draw(t: int) -> int { t } }\nfn drawn<T, R: Realize<T>>(r: R, t: T) -> int { r.draw(t) }"
+        all_of(
+            [
+                same(said("let n = drawn(Cat { n: 1 }, 2)", realize), ""),
+                same(
+                    said("let n = drawn(Cat { n: 1 }, \"x\")", realize),
+                    "`Cat` does not implement `Realize<string>`, which `drawn` asks of its `R`",
+                ),
+            ],
+        )
+    }
+    then "is met by a parameter bound alike, and by none bound otherwise" {
+        all_of(
+            [
+                same(said("fn on<R: Show>(r: R) -> int { bound(r) }"), ""),
+                same(
+                    said("fn on<R: Other>(r: R) -> int { bound(r) }", "trait Other { fn other() -> int }"),
+                    "`R` does not implement `Show`, which `bound` asks of its `S`",
+                ),
+            ],
+        )
+    }
+    then "of a method's own parameter is held where the method is called" {
+        same(
+            said("let n = Cat { n: 1 }.take(Box { v: \"a\" })", "impl Cat { fn take<S: Show>(s: S) -> int { 1 } }"),
+            "`Box<string>` does not implement `Show`, which `take` asks of its `S`",
+        )
+    }
+    then "over a type the body's instances decide is left to them" {
+        same(said("fn on<T>(b: Box<T>) -> int { bound(b) + boxed(b) }"), "")
+    }
+}
+
+spec "two impls of one trait" {
+    then "for instances apart stand together, and for one both reach they do not" {
+        all_of(
+            [
+                same(said("let n = Box { v: \"a\" }.show()", "impl Show for Box<string> { fn show() -> int { 2 } }"), ""),
+                same(
+                    said("let n = boxed(Pair { a: \"x\", b: 1 })", "impl Show for Pair<int, B> { fn show() -> int { 1 } }\nimpl Show for Pair<string, B> { fn show() -> int { 2 } }"),
+                    "",
+                ),
+            ],
+        )
+    }
+}

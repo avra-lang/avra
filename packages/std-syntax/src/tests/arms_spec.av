@@ -1,0 +1,115 @@
+// A pattern asks of a join only once its last arm is in, however many joins stand between that arm and what is asked.
+use @std.test.{all_of, same}
+use pattern.{run, whitespace}
+use notation.{constraint}
+use shape.{fold, left, ref, shape}
+use syntax.{SyntaxSpells, rule, syntax, token}
+
+syntax Arms {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule prog { shape: shape { (let_ | e)* } }
+    rule let_ {
+        shape: shape { "let" bound:word (present:"!" / ":" ty) "=" e }
+        defines: ["bound"]
+        after: true
+        types: [
+            constraint { bound = ty },
+            constraint { e <: ty },
+            constraint { e ~= B? when present },
+            constraint { bound = B when present },
+        ]
+    }
+    rule ty { shape: shape { word nullable:"?"? }, spells: SyntaxSpells { name: "word", args: "", nullable: "nullable" }, types: [constraint { it = written }] }
+    rule e {
+        shape: fold(
+            ref(atom),
+            [
+                left(
+                    ["??"],
+                    types: [constraint { left <~ A? }, constraint { right <: A? }, constraint { A <: it }, constraint { right <: it }],
+                ),
+            ],
+        )
+    }
+    rule pick { shape: shape { "pick" one:atom other:atom }, types: [constraint { one <: it }, constraint { other <: it }] }
+    rule atom {
+        shape: shape { number | nil:"null" | pick | name:word | "(" e ")" }
+        refers: ["name"]
+        types: [
+            constraint { number ?= int },
+            constraint { it = number },
+            constraint { nil ?= A? },
+            constraint { it = nil },
+            constraint { it = pick },
+            constraint { it = name },
+            constraint { it = e },
+        ]
+    }
+}
+
+/// What `text` misses, `a` an `int?` and `n` an `int` before it: each clash, at its node's text.
+fn missed(text: string) -> string {
+    let t = Arms.compiled().parsed("let a: int? = null let n: int = 1 ${text}")
+    if t.broken() { return "broken" }
+    let misses = t
+        .typed(Arms.scoping(), Arms.typing())
+        .misses
+        .map((m) -> "`${t.text_of(m.at)}`: ${m.mismatch.left} vs ${m.mismatch.right}")
+        .join("; ")
+    if misses == "" { "none" } else { misses }
+}
+
+/// The type of the first `??` `text` holds, `a` an `int?` before it; a word no type is where it has none.
+fn worked_out(text: string) -> string {
+    let t = Arms.compiled().parsed("let a: int? = null ${text}")
+    if t.broken() { return "broken" }
+    let at? = (0..t.count()).find((e) -> t.rule_of(e) != null && t.text_of(e) == text) else { return "none" }
+    t.typed(Arms.scoping(), Arms.typing()).type_of(at)
+}
+
+spec "arms — an operator nothing reads" {
+    then "is typed by what it works out, as one that is read" {
+        same(["a ?? 1", "a ?? a", "a ?? pick 0 null"].map((x) -> worked_out(x)).join("; "), "int; int?; int?")
+    }
+}
+
+spec "arms — an operator over a name nothing declares" {
+    then "has a type that never holds itself" {
+        same(["zz ?? zz", "zz ?? pick zz zz", "a ?? zz"].map((x) -> missed("let b! = ${x}")).join("; "), "none; none; none")
+    }
+}
+
+spec "arms — a pattern over a join" {
+    then "asks once a later arm made it nullable" { same(missed("let b! = pick 0 null let c: int = b"), "none") }
+    then "asks once an arm of the join within it did, whichever came first" {
+        all_of(
+            [
+                same(missed("let b! = pick n pick 0 null let c: int = b"), "none"),
+                same(missed("let b! = pick n pick null 0 let c: int = b"), "none"),
+            ],
+        )
+    }
+    then "asks once the right of a `??` is in, a literal its first arm" {
+        same(missed("let b! = a ?? pick 0 null let c: int = b"), "none")
+    }
+    then "asks once the right of a `??` is in, a literal its last arm" {
+        same(missed("let b! = a ?? pick null 0 let c: int = b"), "none")
+    }
+    then "asks once the right of a `??` is in, a known value its last arm" {
+        same(missed("let b! = a ?? pick null n let c: int = b"), "none")
+    }
+    then "asks once the right of a `??` is in, two joins down" {
+        same(missed("let b! = a ?? pick 0 pick 1 null let c: int = b"), "none")
+    }
+    then "is refused where no arm is absent" {
+        all_of(
+            [
+                same(missed("let b! = pick 0 1"), "`let b! = pick 0 1`: int vs …?"),
+                same(missed("let b! = a ?? pick 0 1"), "`let b! = a ?? pick 0 1`: int vs …?"),
+            ],
+        )
+    }
+}

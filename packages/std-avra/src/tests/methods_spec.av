@@ -1,0 +1,259 @@
+// An impl's every method is a definition of its own: typed alone under the impl's header, said where it stands in its
+// file, and asked again alone when its body moves — while every law over the whole impl still speaks, once.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.declarations.voices.{MEMBER_TWICE}
+use items.{AvraSourceFile, AvraSpan}
+use lowers.{AvraBuilt}
+use package.{AvraPackage, AvraSources}
+
+/// The package the specs build.
+const T: AvraPackage = AvraPackage { name: "t" }
+
+/// The program of the files `paths`, written `texts`, its entry the first, built in the engine in force.
+fn built_in(paths: List<string>, texts: List<string>) -> AvraBuilt {
+    for i, p in paths { ctx.engine.buffered(EnginePlace.Package("t").at(p), texts[i]) }
+    T.list(AvraSources { root: "src", paths: paths })
+    T.program(paths[0])
+}
+
+/// The program of the one file `text`, built in a fresh engine.
+fn method_built(text: string) -> AvraBuilt {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    built_in(["src/main.av"], [text])
+}
+
+/// What `b` is refused, each voice, `/` between.
+fn method_refusals(b: AvraBuilt) -> string { b.refused.map(it.voice.said).join(" / ") }
+
+/// Where the place at `at` of `text` stands: its line and column, from one.
+fn method_line_col(text: string, at: int) -> string {
+    mut line = 1
+    mut col = 1
+    for i in 0..at {
+        if text.substring(i, i + 1) == "\n" {
+            line = line + 1
+            col = 1
+        } else {
+            col = col + 1
+        }
+    }
+    "${line}:${col}"
+}
+
+/// How many `typed_file` questions the engine in force has worked of the file at `path`.
+fn typed_worked(path: string) -> int {
+    [q for q in ctx.engine.done.get() if q.question.query.ends_with(".typed_file") && ctx.engine.named(q).contains(path)]
+        .length
+}
+
+/// A type with three methods, one calling a sibling, read by the program's statements.
+const SIBLINGS: string = "type R = { x: int }\n\nimpl R {\n    fn a() -> int { self.b() + 1 }\n\n    fn b() -> int { self.x }\n\n    fn c() -> int { 3 }\n}\n\nlet v = R { x: 1 }.a()\n"
+
+spec "methods — each its own definition" {
+    then "a method calling a sibling reads it through its signature" {
+        same(method_refusals(method_built(SIBLINGS)), "")
+    }
+    then "a generic impl's methods read its type parameter and each other" {
+        same(
+            method_refusals(
+                method_built(
+                    "type Box<T> = { v: T }\n\nimpl Box<T> {\n    fn get() -> T { self.v }\n\n    fn both() -> List<T> { [self.get(), self.get()] }\n}\n\nlet v = Box { v: 1 }.both()\n",
+                ),
+            ),
+            "",
+        )
+    }
+    then "a trait impl takes the default it does not write" {
+        same(
+            method_refusals(
+                method_built(
+                    "trait Sized {\n    fn size() -> int\n\n    fn twice() -> int { self.size() * 2 }\n}\n\ntype A = { n: int }\n\nimpl Sized for A {\n    fn size() -> int { self.n }\n}\n\nlet v = A { n: 2 }.twice()\n",
+                ),
+            ),
+            "",
+        )
+    }
+    then "two impls of one type stand apart, each method a definition of its own" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let b = built_in(
+            ["src/main.av"],
+            [
+                "trait P {\n    fn n() -> int\n\n    fn o() -> int\n}\n\ntype A = { k: int }\n\nimpl P for A {\n    fn n() -> int { 1 }\n\n    fn o() -> int { 2 }\n}\n\nimpl A {\n    fn m() -> int { self.k }\n}\n\nlet v = A { k: 3 }.m() + A { k: 3 }.n()\n",
+            ],
+        )
+        same(
+            "${method_refusals(b)} / ${T.item_definitions(AvraSourceFile.Written("src/main.av")).length}",
+            " / 6",
+        )
+    }
+    then "one type's impls across files read each other's methods" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            method_refusals(
+                built_in(
+                    ["src/main.av", "src/lower.av", "src/type.av"],
+                    [
+                        "use type.{R}\n\nlet v = R { x: 1 }.a()\n",
+                        "use type.{R}\n\nimpl R {\n    fn b() -> int { self.c() + self.x }\n}\n",
+                        "export type R = { x: int }\n\nimpl R {\n    fn a() -> int { self.b() }\n\n    fn c() -> int { 2 }\n}\n",
+                    ],
+                ),
+            ),
+            "",
+        )
+    }
+}
+
+/// A file opening with a comment, whose impl's fifth method holds a mistake on its third line.
+const FIFTH: string = "// a comment above everything\n\ntype R = { x: int }\n\nimpl R {\n    fn a() -> int { 1 }\n\n    fn b() -> int { 2 }\n\n    fn c() -> int { 3 }\n\n    fn d() -> int { 4 }\n\n    fn e() -> int {\n        let k = 1\n        let y: string = 5\n        k\n    }\n}\n\nlet v = R { x: 1 }.a()\n"
+
+spec "methods — said where they stand" {
+    then "a mistake on the third line of an impl's fifth method is said at that line and column of the file" {
+        let b = method_built(FIFTH)
+        same(
+            b.refused.map((s) -> "${method_line_col(FIFTH, s.span.from)} ${s.voice.said}").join(" / "),
+            "16:25 this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "a word of the whole impl reaches from its head to its closing brace, through each of its methods" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let written = "impl R {\n    fn a() -> int { 1 }\n\n    fn longer() -> int { self.x + self.x }\n}"
+        let text = "type R = { x: int }\n\n${written}\n\nfn last() {}\n"
+        let _ = built_in(["src/main.av"], [text])
+        same(
+            T
+                .item_definitions(AvraSourceFile.Written("src/main.av"))
+                .values()
+                .filter(it.texts[0].starts_with("impl"))
+                .map((d) -> d.placed(AvraSpan { from: 0, to: d.texts[0].length }))
+                .map((s) -> "${text.substring(s.from, s.to) == written}")
+                .join(" "),
+            "true true",
+        )
+    }
+}
+
+/// A type whose impl holds `n` methods, each of them calling the one before, the last answering `last`.
+fn many(n: int, last: string) -> string {
+    let methods = ["    fn m${i}() -> int { ${if i == n - 1 { last } else if i == 0 { "self.x" } else { "self.m${i - 1}()" }} }" for i in 0..n]
+    "type R = { x: int }\n\nimpl R {\n${methods.join("\n\n")}\n}\n"
+}
+
+/// How many definitions a check types as the last of `n` methods goes from answering `was` to `now`, then what it says.
+fn checked_again(n: int, was: string, now: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let path = "src/main.av"
+    ctx.engine.buffered(EnginePlace.Package("t").at(path), many(n, was))
+    T.list(AvraSources { root: "src", paths: [path] })
+    let _ = T.checked()
+    let before = typed_worked(path)
+    ctx.engine.buffered(EnginePlace.Package("t").at(path), many(n, now))
+    let said = T.checked()
+    "${typed_worked(path) - before}${said.map(" " + it.voice.said).join("")}"
+}
+
+/// Three methods, the first wrong only in what it calls, each of them wrong once `b` answers text.
+const THREE: string = "type R = { x: int }\n\nimpl R {\n    fn a() -> int { self.b() }\n\n    fn b() -> int { self.x }\n\n    fn c() -> int { 3 }\n}\n"
+
+/// Where a check says something of `now`, line by line, with `was` checked before it in the same store.
+fn lines_said(was: string, now: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let at = EnginePlace.Package("t").at("src/main.av")
+    ctx.engine.buffered(at, was)
+    T.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let _ = T.checked()
+    ctx.engine.buffered(at, now)
+    T
+        .mistyped(AvraSourceFile.Written("src/main.av"))
+        .map((s) -> method_line_col(now, s.span.from))
+        .join(" ")
+}
+
+spec "methods — a check types one as a build does" {
+    then "three wrong methods are told from the top of the file down, over an empty store and over a warm one" {
+        let wrong = THREE
+            .replace("-> int { self.x }", "-> string { self.x }")
+            .replace("{ 3 }", "{ \"no\" }")
+        same(
+            "${lines_said(wrong, wrong)}, ${lines_said(THREE, wrong)}",
+            "4:19 6:22 8:21, 4:19 6:22 8:21",
+        )
+    }
+    then "a body edited in an impl of many methods types that method alone, however many there are" {
+        same("${checked_again(4, "1", "2")}, ${checked_again(40, "1", "2")}", "1, 1")
+    }
+    then "a mistake made in one method is said, that method alone typed" {
+        same(
+            checked_again(40, "1", "\"no\""),
+            "1 this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "what a check has typed, a build types no more" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), SIBLINGS)
+        T.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        let _ = T.checked()
+        let before = typed_worked("src/main.av")
+        same(
+            "${method_refusals(T.program("src/main.av"))}${typed_worked("src/main.av") - before}",
+            "0",
+        )
+    }
+}
+
+spec "methods — an edit asks again what it moved" {
+    then "a sibling's body edit types that one method again, and nothing else of its file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = built_in(["src/main.av"], [SIBLINGS])
+        let before = typed_worked("src/main.av")
+        let _ = built_in(
+            ["src/main.av"],
+            [SIBLINGS.replace("fn c() -> int { 3 }", "fn c() -> int { 4 }")],
+        )
+        same("${typed_worked("src/main.av") - before}", "1")
+    }
+    then "a signature edit types its caller again, which is said where the caller stands" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = built_in(["src/main.av"], [SIBLINGS])
+        let edited = SIBLINGS.replace("fn b() -> int { self.x }", "fn b() -> string { \"s\" }")
+        let b = built_in(["src/main.av"], [edited])
+        same(
+            b
+                .refused
+                .map((s) -> "${method_line_col(edited, s.span.from).split(":")[0]} ${s.voice.said}")
+                .join(" / "),
+            "4 this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+/// How many times the package of `text` is refused under the law `kind`, and the arity law's words where it speaks.
+fn checked_kinds(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), text)
+    T.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    T.checked().map((s) -> s.voice.kind?.word ?? s.voice.said).join(" / ")
+}
+
+spec "methods — every law over a whole impl still speaks" {
+    then "a member two impls of one type declare" {
+        same(
+            checked_kinds(
+                "type X = { v: int }\n\nimpl X {\n    fn m() -> int { 1 }\n\n    fn k() -> int { 2 }\n}\n\nimpl X {\n    fn m() -> int { 3 }\n}\n",
+            ),
+            MEMBER_TWICE.kind.word,
+        )
+    }
+    then "an impl of two methods filling a trait with other than its count of type arguments, said once" {
+        same(
+            checked_kinds(
+                "trait Tr<T> {\n    fn f() -> T\n}\n\nimpl Tr for int {\n    fn f() -> int { 1 }\n\n    fn g() -> int { 2 }\n}\n",
+            ),
+            "declarations.impl_arity",
+        )
+    }
+}

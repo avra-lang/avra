@@ -1,0 +1,95 @@
+// Tasks through the new front end, over the real prelude: `spawn` makes a task, `.await` joins it, a caught `.await`
+// binds the cancel, and a `Tasks` owner holds tasks — each lowers, and the program refuses nothing.
+use @std.ir.{Ins, dst_of, reads_of}
+use @std.test.{same}
+
+/// The registers of the program whose entry is `entry` minted before one their instruction reads, each as `%n`.
+fn minted_late(entry: string) -> string {
+    let built = prelude_built(entry)
+    [r for u in [built.entry].concat(built.units) for i in u.ins if !minted_in_order(i) for r in ["%${dst_of(i)!.index}"]]
+        .join(", ")
+}
+
+/// Whether `i` answers in a register minted after each it reads: the mint law.
+fn minted_in_order(i: Ins) -> bool {
+    let r? = dst_of(i) else { return true }
+    reads_of(i).all(it.index < r.index)
+}
+
+spec "tasks — spawned and awaited" {
+    then "`spawn` of a call and its `.await` lower" {
+        same(
+            prelude_refused(
+                "fn double(x: int) -> int { x * 2 }\n\nlet t = spawn double(21)\nlet v = t.await\n",
+            ),
+            "",
+        )
+    }
+    then "a spawn catching a binding lowers" {
+        same(prelude_refused("let n = 5\nlet t = spawn (n + 1)\nlet v = t.await\n"), "")
+    }
+    then "a spawn takes the whole expression after it" {
+        same(prelude_refused("let n = 5\nlet t = spawn n + 1\nlet v = t.await + 1\n"), "")
+    }
+    then "a task answering nothing is awaited" {
+        same(prelude_refused("fn hi() { println(\"hi\") }\n\nlet t = spawn hi()\nt.await\n"), "")
+    }
+    then "`done` and `cancel` lower" {
+        same(
+            prelude_refused(
+                "fn one() -> int { 1 }\n\nlet t = spawn one()\nt.cancel()\nlet d = t.done\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "tasks — a caught await and an owner" {
+    then "`.await catch c ->` lowers, binding the cancel" {
+        same(
+            prelude_refused(
+                "fn one() -> int { 1 }\n\nlet t = spawn one()\nt.cancel()\nlet v = t.await catch c -> c.by\n",
+            ),
+            "",
+        )
+    }
+    then "a `Tasks` owner takes tasks" {
+        same(
+            prelude_refused(
+                "fn one() -> int { 1 }\n\nlet owner = Tasks.new()\nowner.push(spawn one())\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "tasks — what a task holds" {
+    then "a task answering a value enum is awaited and matched" {
+        same(
+            prelude_refused(
+                "enum S {\n    Sq(n: int)\n    Dot\n}\n\nfn sq() -> S { S.Sq(9) }\n\nlet t = spawn sq()\nlet n = match t.await {\n    .Sq(s) -> s,\n    .Dot -> 0,\n}\n",
+            ),
+            "",
+        )
+    }
+    then "a task answering a record of two words is awaited" {
+        same(
+            prelude_refused(
+                "type P = { a: int, b: int }\n\nfn pair() -> P { P { a: 1, b: 2 } }\n\nlet t = spawn pair()\nlet p = t.await\n",
+            ),
+            "",
+        )
+    }
+    then "a task in a `mut` binding lowers" {
+        same(prelude_refused("fn one() -> int { 1 }\n\nmut t = spawn one()\nlet v = t.await\n"), "")
+    }
+}
+
+spec "tasks — minted in order" {
+    then "a task answering nothing mints its cell after the word that sizes it" {
+        same(minted_late("let q = spawn println(\"x\")\nq.await\n"), "")
+    }
+    then "an owner mints its list after the room it sizes" {
+        same(minted_late("let o = Tasks.new()\n"), "")
+    }
+}

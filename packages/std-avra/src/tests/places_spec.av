@@ -1,0 +1,258 @@
+// A write along a path: the root's box written through or opened in its cell, every box below it opened for the write
+// — so a second holder of a box never sees it — and the value laid at the cells its field or element fills.
+use @std.test.{same}
+use lowers.{avra_lowered}
+use @std.ir.{Ins, Reg}
+use types.{prelude_layer}
+
+/// Registers spelled, `, /// What lowering `text` writes: each method unit, then its top level, then every refusal — `|` between.
+fn regs(xs: List<Reg>) -> string { xs.map("r${it.index}").join(", ") }
+
+/// The runtime rows called and the computing instructions, spelled; `;` between.
+fn spelled(ins: List<Ins>) -> string {
+    ins
+        .map(
+            match it {
+                .ConstInt(d, v) -> "r${d.index} = ${v}",
+                .Bin(d, op, a, b) -> "r${d.index} = r${a.index} ${op.symbol()} r${b.index}",
+                .CallRtVoid(f, xs) -> "rt ${f}(${regs(xs)})",
+                .CallRt(d, f, xs) -> "r${d.index} = rt ${f}(${regs(xs)})",
+                .Extract(d, s, at) -> "r${d.index} = extract(r${s.index}, ${at})",
+                .Pack(d, xs) -> "r${d.index} = pack(${regs(xs)})",
+                .Call(d, f, xs) -> "r${d.index} = ${f}(${regs(xs)})",
+                .StaticAddr(d, _name) -> "r${d.index} = data",
+                .Alloca(d) -> "r${d.index} = cell",
+                .Load(d, c) -> "r${d.index} = *r${c.index}",
+                .Store(c, v) -> "*r${c.index} = r${v.index}",
+                .FnExit(g) -> "leave r${g.index}",
+                .RetVal(r) -> "ret r${r.index}",
+                rest -> "-",
+            },
+        )
+        .filter(it != "-")
+        .join("; ")
+}
+
+/// What lowering `text` writes: each method unit, then its top level, then every refusal — `|` between.
+fn refused(text: string) -> string {
+    let l = avra_lowered(
+        text,
+        [],
+        [
+            prelude_layer(
+                prelude_verbs(
+                    {
+                        "verbs/List.av": "@row(\"avra_array_push\")\nfn push<T>(mut xs: List<T>, x: T) {}",
+                    },
+                ),
+            ),
+        ],
+    )
+    l
+        .units
+        .filter(it.symbol.member != null)
+        .map((u) -> "${u.symbol.spelled()}: ${spelled(u.ins)}")
+        .concat(if spelled(l.ins) == "" { [] } else { [spelled(l.ins)] })
+        .concat(l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said))
+        .join(" | ")
+}
+
+const BOX: string = "type Inner = { a: int, b: int }\ntype R = { name: string, inner: Inner, tags: List<string>, items: List<Inner> }\nfn r() -> R { R { name: \"x\", inner: Inner { a: 1, b: 2 }, tags: [\"t\"], items: [Inner { a: 3, b: 4 }] } }\n"
+
+spec "a write along a path" {
+    then "a field of a `mut` binding's record" {
+        same(
+            refused("${BOX}mut x = r()\nx.name = \"y\""),
+            "r0 = r(); r1 = cell; *r1 = r0; r3 = rt avra_cell_unique(r1); r4 = 0; rt avra_slot_put(r3, r4, r2)",
+        )
+    }
+    then "a field of a field laid inline, two words wide" {
+        same(
+            refused("${BOX}mut x = r()\nx.inner.b = 5\nx.inner = Inner { a: 7, b: 8 }"),
+            "r0 = r(); r1 = cell; *r1 = r0; r2 = 5; r3 = rt avra_cell_unique(r1); r4 = 2; rt avra_slot_put(r3, r4, r2); r5 = 7; r6 = 8; r7 = pack(r5, r6); r8 = rt avra_cell_unique(r1); r9 = extract(r7, 0); r10 = extract(r7, 1); r11 = 1; rt avra_slot_put(r8, r11, r9); r12 = 2; rt avra_slot_put(r8, r12, r10)",
+        )
+    }
+    then "an element of a list field, and a field of an element" {
+        same(
+            refused("${BOX}mut x = r()\nx.tags[0] = \"u\"\nx.items[0].a = 9"),
+            "r0 = r(); r1 = cell; *r1 = r0; r3 = 0; r4 = rt avra_cell_unique(r1); r5 = 3; r6 = rt avra_slot_unique(r4, r5); r7 = rt avra_array_holds(r6, r3); r8 = 0; r9 = r7 != r8; r10 = 0; r11 = rt avra_array_len(r6); r13 = 0; rt avra_trap_index_at(r12, r13, r14, r3, r11); r15 = 0; r17 = 1; r18 = r3 * r17; rt avra_slot_put(r6, r18, r2); r19 = 9; r20 = 0; r21 = rt avra_cell_unique(r1); r22 = 4; r23 = rt avra_slot_unique(r21, r22); r24 = 2; r25 = rt avra_stride_holds(r23, r20, r24); r26 = 0; r27 = r25 != r26; r28 = 0; r29 = 2; r30 = rt avra_stride_len(r23, r29); r32 = 1; rt avra_trap_index_at(r31, r32, r33, r20, r30); r34 = 0; r36 = 2; r37 = r20 * r36; rt avra_slot_put(r23, r37, r19)",
+        )
+    }
+    then "a field of `self` in a `mut fn`" {
+        same(
+            refused("${BOX}impl R {\n    mut fn rename(n: string) { self.name = n }\n}"),
+            "R::rename: r2 = 0; rt avra_slot_put(r0, r2, r1); r3 = 0; ret r3",
+        )
+    }
+}
+
+spec "an index write into a `mut` list" {
+    then "of words" {
+        same(
+            refused("mut few = [1, 2, 3]\nlet j = 0\nfew[j + 1] = few[j]"),
+            "r0 = data; r1 = cell; *r1 = r0; r2 = 0; r3 = *r1; r4 = rt avra_array_holds(r3, r2); r5 = 0; r6 = r4 != r5; r7 = 0; r8 = rt avra_array_len(r3); r10 = 0; rt avra_trap_index_at(r9, r10, r11, r2, r8); r12 = 0; r14 = rt avra_slot_get(r3, r2); r15 = 1; r16 = r2 + r15; r17 = rt avra_cell_unique(r1); r18 = rt avra_array_holds(r17, r16); r19 = 0; r20 = r18 != r19; r21 = 0; r22 = rt avra_array_len(r17); r24 = 1; rt avra_trap_index_at(r23, r24, r25, r16, r22); r26 = 0; r28 = 1; r29 = r16 * r28; rt avra_slot_put(r17, r29, r14)",
+        )
+    }
+    then "of two-word records" {
+        same(
+            refused("${BOX}mut xs = [Inner { a: 1, b: 2 }]\nxs[0] = Inner { a: 3, b: 4 }"),
+            "r0 = 1; r1 = rt avra_array_sized(r0); r2 = 1; r3 = 2; r4 = pack(r2, r3); r5 = extract(r4, 0); r6 = extract(r4, 1); rt avra_array_push(r1, r5); rt avra_array_push(r1, r6); r7 = cell; *r7 = r1; r8 = 3; r9 = 4; r10 = pack(r8, r9); r11 = 0; r12 = rt avra_cell_unique(r7); r13 = 2; r14 = rt avra_stride_holds(r12, r11, r13); r15 = 0; r16 = r14 != r15; r17 = 0; r18 = 2; r19 = rt avra_stride_len(r12, r18); r21 = 0; rt avra_trap_index_at(r20, r21, r22, r11, r19); r23 = 0; r25 = 2; r26 = r11 * r25; r27 = extract(r10, 0); r28 = extract(r10, 1); rt avra_slot_put(r12, r26, r27); r29 = 1; r30 = r26 + r29; rt avra_slot_put(r12, r30, r28)",
+        )
+    }
+}
+
+spec "a method that writes its receiver, called on a path" {
+    then "opens every box down the path" {
+        same(
+            refused("${BOX}mut x = r()\nx.tags.push(\"u\")"),
+            "r0 = r(); r1 = cell; *r1 = r0; r3 = rt avra_cell_unique(r1); r4 = 3; r5 = rt avra_slot_unique(r3, r4); rt avra_array_push(r5, r2)",
+        )
+    }
+}
+
+spec "a value held in registers, written" {
+    then "a field of a `mut` binding's" {
+        same(
+            refused("${BOX}mut p = Inner { a: 1, b: 2 }\np.b = 5"),
+            "r0 = 1; r1 = 2; r2 = pack(r0, r1); r3 = cell; *r3 = r2; r4 = 5; r5 = *r3; r6 = extract(r5, 1); r7 = extract(r5, 0); r8 = extract(r5, 1); r9 = pack(r7, r4); *r3 = r9",
+        )
+    }
+    then "by its own method, called on the binding and down a path" {
+        same(
+            refused(
+                "${BOX}impl Inner {\n    mut fn bump() { self.a = self.a + 1 }\n}\nmut p = Inner { a: 1, b: 2 }\np.bump()\nmut x = r()\nx.inner.bump()",
+            ),
+            "Inner::bump: r1 = cell; *r1 = r0; r2 = *r1; r3 = extract(r2, 0); r4 = 1; r5 = r3 + r4; r6 = *r1; r7 = extract(r6, 0); r8 = extract(r6, 0); r9 = extract(r6, 1); r10 = pack(r5, r9); *r1 = r10; r11 = 0; r12 = *r1; ret r12 | r0 = 1; r1 = 2; r2 = pack(r0, r1); r3 = cell; *r3 = r2; r4 = *r3; r5 = Inner::bump(r4); r6 = *r3; *r3 = r5; r7 = 0; r8 = r(); r9 = cell; *r9 = r8; r10 = rt avra_cell_unique(r9); r11 = 1; r12 = rt avra_slot_get(r10, r11); r13 = 2; r14 = rt avra_slot_get(r10, r13); r15 = pack(r12, r14); r16 = Inner::bump(r15); r17 = rt avra_cell_unique(r9); r18 = extract(r16, 0); r19 = extract(r16, 1); r20 = 1; rt avra_slot_put(r17, r20, r18); r21 = 2; rt avra_slot_put(r17, r21, r19); r22 = 0",
+        )
+    }
+}
+
+spec "a method that writes a boxed receiver, called on a `mut` binding" {
+    then "opens the binding's box in its cell before the call, so another holder of it keeps its own" {
+        same(
+            refused(
+                "${BOX}impl R {\n    mut fn rename(n: string) { self.name = n }\n}\nmut x = r()\nlet keep = x\nx.rename(\"b\")",
+            ),
+            "R::rename: r2 = 0; rt avra_slot_put(r0, r2, r1); r3 = 0; ret r3 | r0 = r(); r1 = cell; *r1 = r0; r2 = *r1; r4 = rt avra_cell_unique(r1); r5 = R::rename(r4, r3)",
+        )
+    }
+}
+
+spec "a write along a path, refused" {
+    then "from a binding no `mut` declares" {
+        same(
+            refused("${BOX}let fixed = r()\nfixed.name = \"z\""),
+            "r0 = r() | `fixed.name` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may",
+        )
+    }
+    then "to a field its record does not declare" {
+        same(
+            refused("${BOX}mut x = r()\nx.nope = 3"),
+            "r0 = r(); r1 = cell; *r1 = r0; r2 = 3; r3 = rt avra_cell_unique(r1) | `R` declares no field `nope`",
+        )
+    }
+}
+
+const TALLY: string = "${BOX}alias Count = int\ntype Tag = int\ncomponent tally(n: int, r: R, c: Count, g: Tag) {\n    state hits: int = 0\n}\n"
+
+spec "a write through a stateful component's prop" {
+    then "of one whose type compares by value, landing in its cell" {
+        same(refused("${TALLY}fn told(held: tally) { held.n = 2 }"), "")
+    }
+    then "of one whose alias stands for a type that compares by value, landing in its cell" {
+        same(refused("${TALLY}fn told(held: tally) { held.c = 2 }"), "")
+    }
+    then "of a named type's, refused: a named type over `int` is a type of its own" {
+        same(
+            refused("${TALLY}fn told(held: tally) { held.g = Tag(2) }"),
+            "`held.g` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may",
+        )
+    }
+    then "of a record one, refused: a record prop is no place" {
+        same(
+            refused("${TALLY}fn told(held: tally, other: R) { held.r = other }"),
+            "`held.r` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may",
+        )
+    }
+}
+
+spec "a write along a path through a `mut` seat" {
+    then "lands in the caller's box, refusing nothing" {
+        same(refused("${BOX}fn rename(mut x: R) { x.name = \"n\" }"), "")
+    }
+    then "handed on whole, as `self` is, is the box its caller opened: no row is called" {
+        same(
+            refused(
+                "${BOX}fn named(mut x: R, n: string) { x.name = n }\nimpl R {\n    mut fn both(mut to: R, n: string) {\n        named(self, n)\n        named(to, n)\n    }\n}\n",
+            ),
+            "R::both: r3 = named(r0, r2); r4 = named(r1, r2); r5 = 0; ret r5",
+        )
+    }
+}
+
+const COUNT: string = "type Count = { next: int, calls: int }\n"
+
+spec "a write through `self`, in a method no `mut` marks" {
+    then "of a field, refused" {
+        same(
+            refused(
+                "${COUNT}impl Count {\n    fn called() -> int {\n        self.calls = self.calls + 1\n        self.calls - 1\n    }\n}",
+            ),
+            "Count::called: r1 = extract(r0, 1); r2 = 1; r3 = r1 + r2; r4 = extract(r0, 1); r5 = 1; r6 = r4 - r5; ret r6 | `called` writes `self`, and only a `mut fn` writes its receiver",
+        )
+    }
+    then "by a method that writes it, refused" {
+        same(
+            refused(
+                "${BOX}impl Inner {\n    mut fn bump() { self.a = self.a + 1 }\n    fn bumped() { self.bump() }\n}",
+            ),
+            "Inner::bump: r1 = cell; *r1 = r0; r2 = *r1; r3 = extract(r2, 0); r4 = 1; r5 = r3 + r4; r6 = *r1; r7 = extract(r6, 0); r8 = extract(r6, 0); r9 = extract(r6, 1); r10 = pack(r5, r9); *r1 = r10; r11 = 0; r12 = *r1; ret r12 | Inner::bumped: r1 = 0; ret r1 | `bumped` writes `self`, and only a `mut fn` writes its receiver",
+        )
+    }
+    then "by a verb that writes a list along it, refused" {
+        same(
+            refused("${BOX}impl R {\n    fn tag() { self.tags.push(\"u\") }\n}"),
+            "R::tag: r1 = 0; ret r1 | `tag` writes `self`, and only a `mut fn` writes its receiver",
+        )
+    }
+    then "in a `mut fn`, answering beside the receiver it hands back" {
+        same(
+            refused(
+                "${COUNT}impl Count {\n    mut fn called() -> int {\n        self.calls = self.calls + 1\n        self.calls - 1\n    }\n}",
+            ),
+            "Count::called: r1 = cell; *r1 = r0; r2 = *r1; r3 = extract(r2, 1); r4 = 1; r5 = r3 + r4; r6 = *r1; r7 = extract(r6, 1); r8 = extract(r6, 0); r9 = extract(r6, 1); r10 = pack(r8, r5); *r1 = r10; r11 = *r1; r12 = extract(r11, 1); r13 = 1; r14 = r12 - r13; r15 = *r1; r16 = pack(r14, r15); ret r16",
+        )
+    }
+}
+
+spec "a method that writes its receiver, called on a binding no `mut` declares" {
+    then "a `let`'s list, refused" {
+        same(
+            refused("${BOX}let fixed = r()\nfixed.tags.push(\"z\")"),
+            "r0 = r() | `fixed` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may",
+        )
+    }
+    then "a seat's value held in registers, refused" {
+        same(
+            refused(
+                "${COUNT}impl Count {\n    mut fn called() -> int {\n        self.calls = self.calls + 1\n        self.calls - 1\n    }\n}\nfn twice(c: Count) -> int { c.called() }",
+            ),
+            "Count::called: r1 = cell; *r1 = r0; r2 = *r1; r3 = extract(r2, 1); r4 = 1; r5 = r3 + r4; r6 = *r1; r7 = extract(r6, 1); r8 = extract(r6, 0); r9 = extract(r6, 1); r10 = pack(r8, r5); *r1 = r10; r11 = *r1; r12 = extract(r11, 1); r13 = 1; r14 = r12 - r13; r15 = *r1; r16 = pack(r14, r15); ret r16 | `c` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may",
+        )
+    }
+    then "a writing method called on an arrow's `mut` seat is not refused" {
+        !refused(
+            "${COUNT}impl Count {\n    mut fn called() -> int {\n        self.calls = self.calls + 1\n        self.calls - 1\n    }\n}\nlet twice = (mut c: Count) -> c.called()",
+        )
+            .contains("is no `mut` one")
+    }
+}
+
+spec "a write through a `state` field" {
+    then "lands whatever its root, by an assignment or a writing verb" {
+        !refused(
+            "type R = { state n: int = 0, state xs: List<int> = [] }\nfn add(r: R, v: int) { r.n = r.n + 1\nr.xs.push(v) }\nlet r = R {}\nadd(r, 7)",
+        )
+            .contains("is no `mut` one")
+    }
+}

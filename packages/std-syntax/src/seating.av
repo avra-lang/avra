@@ -1,0 +1,216 @@
+//! THE SEATS OF A CALL: which seat of a fn each argument goes to, by where it stands or by the name it wears — one rule,
+//! asked by what types a call, by what chooses among the overloads of a member and by what lowers one. What goes to no seat
+//! says why, for the clash to carry.
+//!
+//! COST: nothing for a call that names no seat and spreads no record, of what is no overload; else one look at each argument
+//! and seat, an overload each, and one read of a spread record's member for each seat.
+use notation.{SPREAD}
+use terms.{SyntaxMisplaced}
+use types.{FN, NULLABLE}
+
+/// What an argument says of the seat it goes to: the name it wears, where it wears one, or that it spreads a record, whose
+/// fields go by theirs.
+export type SyntaxArgument = { name: string? = null, spreads: bool = false }
+
+/// The seat among `names` each of the arguments `given` goes to: the one its name names, else the one where it stands, past
+/// the spreads before it; -1 where its name names none, or it spreads a record.
+export fn seats_given(given: List<SyntaxArgument>, names: List<string>) -> List<int> {
+    [if a.spreads { -1 } else if a.name == null { i - given.take(i).filter(it.spreads).length } else { names.index_of(a.name!) } for i, a in given]
+}
+
+/// What fills the seat `seat` of a call: the argument at `arg`, or the field `field` of the record it spreads.
+type SyntaxSeatSource = { seat: int, arg: int, field: string? = null }
+
+impl SyntaxSolving {
+    /// Whether the fn the call `e` calls, of seats and answer `haves`, fills one of `wants` naming some seats or spreading a
+    /// record into them: each seat filled by the source the call's plan gives it, and the answer fills the answer wanted.
+    /// Where the arguments do not place, why is kept for the clash to say; where what one spreads is no record known, only
+    /// the answer is fitted: what it spreads is the mistake.
+    mut fn named_fitted(e: int, haves: List<int>, wants: List<int>) -> bool {
+        let given = wants.take(wants.length - 1)
+        let seats = haves.take(haves.length - 1)
+        let plan = self.seat_plan(given, self.seat_names.get(e) ?? [], seats) catch why -> {
+            if self.spreads_fixed(haves, wants) && given.any(self.spreads_unknown) { return self.answered(e, haves, wants) }
+            self.misplaced = why
+            return false
+        }
+        for s in plan { if !self.source_fitted(e, given[s.arg], s, seats[s.seat]) { return false } }
+        self.answered(e, haves, wants)
+    }
+
+    /// Whether the argument `w` spreads what is not known to be a record.
+    fn spreads_unknown(w: int) -> bool {
+        if self.terms.head(w) != SPREAD { return false }
+        let held? = self.terms.head(self.terms.arguments(w)[0]) else { return true }
+        !self.terms.facts.record(held)
+    }
+
+    /// What fills the seats `seats` named `names` of a call given `given`, in written order: an argument where it goes, or
+    /// each field of a record a spread holds, at the seat named as it (none while what it spreads is not known) — a later
+    /// source winning a seat a spread filled. A seat that takes the rest takes each argument at it or past it, a `..` among
+    /// them, and none as well. Fails with why where an argument goes nowhere, two that are no spread go to one seat, or a
+    /// seat neither filled nor defaulted is left.
+    fn seat_plan(given: List<int>, names: List<string>, seats: List<int>) -> Result<List<SyntaxSeatSource>, SyntaxMisplaced> {
+        let rest = seats.find_index((s) -> self.terms.head(s) == SPREAD) ?? seats.length
+        let said = given.map((w) -> SyntaxArgument { name: self.named_seat(w), spreads: rest == seats.length && self.terms.head(w) == SPREAD })
+        mut plan: Map<int, SyntaxSeatSource> = {}
+        mut gathered: List<SyntaxSeatSource> = []
+        for i, j in seats_given(said, names) {
+            if said[i].spreads {
+                let record? = self.terms.head(self.terms.arguments(given[i])[0]) else { continue }
+                for k, n in names.take(seats.length) {
+                    if self.terms.facts.members(record, n).any(it.property) { plan.set(k, SyntaxSeatSource { seat: k, arg: i, field: n }) }
+                }
+                continue
+            }
+            if rest < seats.length && j >= rest && said[i].name == null {
+                gathered.push(SyntaxSeatSource { seat: rest, arg: i })
+                continue
+            }
+            if j < 0 { return .Err(if names.is_empty() && !seats.is_empty() { SyntaxMisplaced.Nameless(said[i].name!) } else { SyntaxMisplaced.Stray(said[i].name!) }) }
+            if j >= seats.length { return .Err(SyntaxMisplaced.Past(given.length, seats.length)) }
+            let filled = plan.get(j)
+            if filled != null && filled!.field == null { return .Err(SyntaxMisplaced.Twice(names.get(j) ?? "")) }
+            plan.set(j, SyntaxSeatSource { seat: j, arg: i })
+        }
+        let left = (0..seats.length)
+            .find((j) -> j != rest && !plan.has(j) && self.terms.head(seats[j]) != self.terms.facts.defaulted)
+        if left != null { return .Err(SyntaxMisplaced.Unfilled(names, left!, self.terms.grounded(seats[left!]))) }
+        .Ok(plan.values().concat(gathered))
+    }
+
+    /// Whether what `s` takes of the argument `w` fills the seat `seat`: one element of a seat that takes the rest, where `w`
+    /// names none.
+    mut fn source_fitted(e: int, w: int, s: SyntaxSeatSource, seat: int) -> bool {
+        if s.field == null && self.terms.head(seat) == SPREAD && self.named_seat(w) == null { return self.rest_fitted(e, w, seat, s.arg, s.seat) }
+        let value = if s.field == null { self.seat_value(w) } else { self.member_of(e, self.terms.arguments(w)[0], s.field!, false) }
+        self.seated(e, value, seat, s.arg, s.seat)
+    }
+
+    /// Whether a call of seats and answer `haves` spreads into seats none of which takes the rest: a `..` among `wants`
+    /// where no seat of `haves` is a rest seat, so what it spreads fills seats by name.
+    fn spreads_fixed(haves: List<int>, wants: List<int>) -> bool {
+        !haves.take(haves.length - 1).any((h) -> self.terms.head(h) == SPREAD) &&
+            wants.take(wants.length - 1).any((w) -> self.terms.head(w) == SPREAD)
+    }
+
+    /// The name of the seat the argument `w` names; none where it names none.
+    fn named_seat(w: int) -> string? {
+        let seat? = self.terms.facts.seat else { return null }
+        if self.terms.head(w) != seat { return null }
+        self.terms.head(self.terms.arguments(w)[0])?.name()
+    }
+
+    /// The value the argument `w` gives, whether or not it names its seat.
+    fn seat_value(w: int) -> int { if self.named_seat(w) == null { w } else { self.terms.arguments(w)[1] } }
+
+    /// Whether a call whose argument `at` spreads into fixed seats fits `haves`: the seats before it filled one by one,
+    /// the answer filled — the spread standing for however many seats its value names, past what the call can count.
+    mut fn spread_fitted(e: int, haves: List<int>, wants: List<int>, at: int) -> bool {
+        for i in 0..at {
+            if i >= haves.length - 1 || !self.seated(e, wants[i], haves[i], i, i) { return false }
+        }
+        self.answered(e, haves, wants)
+    }
+
+    /// Of the overloads `reads`, those whose seats take the arguments of the call being weighed, as they are, else past what may
+    /// be absent: all of them where they are one, no call is weighed, or none takes them — where an argument in a box
+    /// chooses among them, the one fn they are.
+    fn taking(reads: List<SyntaxRead>) -> List<SyntaxRead> {
+        if reads.length < 2 || self.against.length != 1 || self.terms.head(self.against[0]) != FN { return reads }
+        let given = self.terms.arguments(self.against[0])
+        let shared = self.shared_seats(reads)
+        for lifts in [false, true] {
+            let taken = reads.filter((r) -> self.takes(r, given, shared, lifts))
+            if !taken.is_empty() { return taken }
+        }
+        let whole? = self.boxed_among(reads, given) else { return reads }
+        [whole]
+    }
+
+    /// The seats past the receiver that each of `reads` writes alike. What is given there chooses none of them: it fills the
+    /// one chosen, as it fills any fn called.
+    fn shared_seats(reads: List<SyntaxRead>) -> List<int> {
+        let first = reads[0].seats
+        [i for i in 0..first.length - 2 if reads.all((r) -> i < r.seats.length - 2 && self.alike(r.seats[i + 1], first[i + 1]))]
+    }
+
+    /// Whether the terms `a` and `b` are written alike, a part still open like itself alone.
+    fn alike(a: int, b: int) -> bool {
+        if self.terms.root(a) == self.terms.root(b) { return true }
+        let h? = self.terms.head(a) else { return false }
+        let xs = self.terms.arguments(a)
+        let ys = self.terms.arguments(b)
+        h == self.terms.head(b) && xs.length == ys.length && (0..xs.length).all((i) -> self.alike(xs[i], ys[i]))
+    }
+
+    /// Whether a value of the type `w` may stand at the seat `s`: one type, or, where it `lifts`, what the seat holds when
+    /// present.
+    fn stands_at(s: int, w: int, lifts: bool) -> bool {
+        self.terms.agrees(s, w) || (lifts && self.terms.head(s) == NULLABLE && self.stands_at(self.terms.arguments(s)[0], w, lifts))
+    }
+
+    /// The one fn the overloads `reads` are to a call given `given`, its answer last, where one argument is a box holding a
+    /// value of a type of its own (`dyn View`), which chooses among them as the program runs: each overload takes there a
+    /// type known whole that may fill the box, and every other seat and the answer are alike — that seat taking the box.
+    /// None where they are no such fn.
+    fn boxed_among(reads: List<SyntaxRead>, given: List<int>) -> SyntaxRead? {
+        let args = given.take(given.length - 1).map(self.seat_value)
+        let boxes = [i for i, w in args for h in [self.terms.head(w)] if h != null && self.terms.facts.bears(h!)]
+        if boxes.length != 1 { return null }
+        let box = args[boxes[0]]
+        let first = reads[0]
+        let taken? = self.plan_of(first, given)?.find(it.arg == boxes[0]) else { return null }
+        let at = taken.seat + 1
+        let fits = reads
+            .all(
+                (r) -> r.seats.length == first.seats.length &&
+                    (self.plan_of(r, given)?.any((s) -> s.arg == boxes[0] && s.seat + 1 == at) ?? false) &&
+                    self.fills_box(self.seat_takes(r.seats[at], box), box) &&
+                    self.terms.agrees(r.seats.last()!, given.last()!) &&
+                    (1..r.seats.length).all((i) -> i == at || self.terms.agrees(r.seats[i], first.seats[i])),
+            )
+        if fits { first with { seats: [if i == at { box } else { s } for i, s in first.seats] } } else { null }
+    }
+
+    /// Whether the member read as `r` takes a call given `given`, its answer last: each argument going to a seat it may stand
+    /// at, past those of `shared` — a spread's fields, of types not yet read, to any.
+    fn takes(r: SyntaxRead, given: List<int>, shared: List<int>, lifts: bool) -> bool {
+        let plan? = self.plan_of(r, given) else { return false }
+        plan
+            .all(
+                (s) -> s.field != null ||
+                    shared.contains(s.seat) ||
+                    self.stands_at(self.seat_takes(r.seats[s.seat + 1], given[s.arg]), self.seat_value(given[s.arg]), lifts),
+            )
+    }
+
+    /// What fills the seats past its receiver of the member read as `r`, called with `given`, its answer last; none where
+    /// they do not take it.
+    fn plan_of(r: SyntaxRead, given: List<int>) -> List<SyntaxSeatSource>? {
+        match self.seat_plan(given.take(given.length - 1), r.member.seats.drop(1), r.seats.slice(1, r.seats.length - 1)) {
+            .Ok(plan) -> plan,
+            .Err(_) -> null,
+        }
+    }
+
+    /// What the seat `s` takes of the argument `w`: past the marks of a default and of writing, and an element where it takes
+    /// the rest.
+    fn seat_takes(s: int, w: int) -> int {
+        let t = self.unwritten(s)
+        let h = self.terms.head(t)
+        if h == null || h == self.terms.head(w) { return t }
+        if h == self.terms.facts.defaulted { return self.unwritten(self.terms.arguments(t)[0]) }
+        if h == SPREAD { self.terms.arguments(self.terms.arguments(t)[0]).first() ?? t } else { t }
+    }
+
+    /// Whether a value of the type the slot `s` holds, known whole, may fill the box `box`, as the lift into it asks.
+    fn fills_box(s: int, box: int) -> bool {
+        let h? = self.terms.head(s) else { return false }
+        let of = self.terms.arguments(box).first() ?? box
+        let l? = self.lift_into(self.terms.head(box)!) else { return false }
+        self.terms.settled(s) &&
+            h != self.terms.head(box) &&
+            self.terms.facts.related(l.holds, self.terms.grounded(s), self.terms.grounded(of)) != false
+    }
+}

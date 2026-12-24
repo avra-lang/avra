@@ -1,0 +1,92 @@
+//! OBJECTS TO WHAT A PROGRAM USES: an archive its link pulls from, or a library a run opens. Either is a question of
+//! the engine, kept by the objects it is made of, and a blob of its store, so the same objects make one blob on every
+//! checkout.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{engine, not_kept}
+use @std.engine.hash.{EngineHash}
+use @std.engine.marks.{question}
+use @std.meta.{sealed}
+use @std.program.saved_derive.{Saved}
+use clang.{Ask, Clang}
+use draft.{asked_while_lost, dropped, kept_draft, placed}
+use @std.engine.drafts.{draft_of}
+use object.{CObject, standing_paths}
+use refusal.{CRefusal}
+use way.{CWay}
+
+/// What a program does with a library.
+@Encoded
+@Saved
+export enum CLinkage {
+    /// A link pulls the members it reaches.
+    Linked
+    /// A run opens it whole, with the words its own link carries; a symbol it leaves open is the opening
+    /// process's to answer.
+    Opened(words: List<string>)
+}
+
+/// A library of C: where the file a link names or a run opens stands on this disk, and the blob it is in the engine's store.
+/// Sealed, so one is made of objects alone.
+@sealed
+@Encoded
+@Saved
+export type CLibrary = { path: string, high: int, low: int }
+
+impl CLinkage {
+    /// What its file's name ends in.
+    fn suffix(apple: bool) -> string { match self { .Linked -> ".a", .Opened(_) -> if apple { ".dylib" } else { ".so" } } }
+}
+
+/// The library of `objects`, its file standing: one gone is placed again from its blob, and one
+/// the store lost made again.
+export fn library_of(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<
+    CLibrary,
+    CRefusal,
+> {
+    asked_while_lost(() -> library_standing(objects, linkage, way))
+}
+
+/// The library of `objects` as a kept answer names it, placed: refused where the store lost it, and then let go.
+fn library_standing(objects: List<CObject>, linkage: CLinkage, way: CWay) -> Result<
+    CLibrary,
+    CRefusal,
+> {
+    let k = placed(library_made(objects.map(it.blob()), linkage, way)?)?
+    CLibrary { path: k.path, high: k.blob.high, low: k.blob.low }
+}
+
+/// A REFUSAL IS NEVER KEPT: what would lift it is nothing the refusal read.
+@question
+fn library_made(objects: List<EngineHash>, linkage: CLinkage, way: CWay) -> Result<
+    EngineHash,
+    CRefusal,
+> {
+    let made = linked(objects, linkage, way)
+    if made is .Err { not_kept() }
+    made
+}
+
+/// The library of `objects` made, kept in the store.
+fn linked(objects: List<EngineHash>, linkage: CLinkage, way: CWay) -> Result<EngineHash, CRefusal> {
+    let clang = Clang.found(way)?
+    let paths = standing_paths(objects)?
+    let draft = draft_of("library${linkage.suffix(clang.apple)}")
+    let why = match linkage {
+        .Linked -> clang.archived(paths, draft),
+        .Opened(words) -> clang
+            .refuses(
+                Ask {
+                    words: opening(clang.apple).concat(paths).concat(words).concat(["-o", draft]),
+                },
+                draft,
+            ),
+    }
+    if why != null {
+        dropped(draft)
+        fail why!
+    }
+    (kept_draft(draft)?).blob
+}
+
+/// The words that make a library a run opens.
+fn opening(apple: bool) -> List<string> { if apple { ["-dynamiclib", "-undefined", "dynamic_lookup"] } else { ["-shared", "-fPIC"] } }

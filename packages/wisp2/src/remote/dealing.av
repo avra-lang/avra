@@ -1,0 +1,575 @@
+//! ONE LINE OF TEST FILES FOR EVERY PACKAGE A RUN JUDGES. Whichever place of whichever runner is free takes the next file, of the
+//! package that would end last without it, so no runner stands idle for want of files of one package while another's wait. A
+//! package's first file on a runner works out what the rest there find, so it goes where that pays, and the rest there wait for it,
+//! as does the first of a package built of mostly the same sources. Where a line HANDS them on, what such a package's first file worked
+//! out goes from the one runner it was built on to every other, and its files wait for it there.
+use @std.io.{stamp, text_at}
+use @std.json.codec.{json}
+use @std.path.{joined_path}
+use @std.time.{ms, now_ms, secs, sleep}
+use commands.children.{bounded}
+use remote.hand.{HAND_END, HandTest, HandTold, built_told, hand_entry, hand_told, whole_lines}
+use remote.job.{RemoteEars, RemoteJob}
+use remote.room.{RemoteRoom}
+use remote.runner.{Runner}
+use remote.spec_key.{SpecLook}
+use @std.test.{HostKind}
+
+/// How often a file is given to a runner where none tells of it.
+export const BEGUN = 3
+
+/// A file nobody has: its place among its package's own, what it is expected to take in milliseconds, how a runner runs it, and
+/// the one host it runs on, where it has one.
+export type LineFile = { at: int, ms: int, test: HandTest, host: HostKind? = null }
+
+/// Where files are judged: a runner, its host, and where what the run there says is kept.
+export type LineSeat = { runner: Runner, host: HostKind, log: string }
+
+/// A file told of: by whom, and whether it was its package's first on that runner.
+export type LineTold = { told: HandTold, seat: LineSeat, first: bool }
+
+/// A package's answers on a runner: whether they stand there, and when its first file is expected to have worked them out.
+export type LineStand = { stands: bool, due_ms: int }
+
+/// A package in the line, by its files still to take, the longest first. `hears` is told of each file by its place, and says
+/// whether that was a verdict: false where the runner had no room for it. `lost` is told of one without a verdict in `BEGUN`
+/// tries, and `elsewhere` of one that runs on another host.
+export type LinePackage = {
+    name: string,
+    files: int,
+    // what its first file on a runner is expected to take beyond its own time, in milliseconds
+    first_ms: int,
+    left: Cell<List<LineFile>>,
+    hears: fn(int, LineTold) -> Result<bool, string>,
+    lost: fn(int, Runner) -> void,
+    elsewhere: fn(int, HostKind) -> void,
+    stands: Cell<Map<string, LineStand>> = Cell.new({}),
+    // the runner each file that is taken and not told of is on, by its place
+    running: Cell<Map<int, string>> = Cell.new({}),
+    tries: Cell<Map<int, int>> = Cell.new({}),
+    ended: Cell<int> = Cell.new(0),
+    // when a first file of it was begun with its answers nowhere, when one was built, and when they were put where every runner can lay
+    // them, and as what; the runners that could not put them, and those they did not come to
+    begun_ms: Cell<int?> = Cell.new(null),
+    built_ms: Cell<int?> = Cell.new(null),
+    put_ms: Cell<int?> = Cell.new(null),
+    put: Cell<LinePut?> = Cell.new(null),
+    unput: Cell<List<string>> = Cell.new([]),
+    unlaid: Cell<List<string>> = Cell.new([]),
+    // when it came into the line, until its first file is taken
+    came_ms: Cell<int?> = Cell.new(null),
+}
+
+/// What a runner had worked out, put where every other can lay it: the name it lies there by, the store root it is of, and its MB.
+@json
+export type LinePut = { name: string, root: string, mb: int }
+
+/// What `said` tells was put; none where it tells of none.
+export fn line_put(said: string) -> LinePut? { LinePut.from_json_text(said) catch null }
+
+/// How answers go from the runner they stand on to another: put, none where they were not; and laid, whether they came.
+export type LineHanding = { puts: fn(Runner) -> LinePut?, lays: fn(Runner, LinePut) -> bool }
+
+/// How long after a package's first file is built its answers are expected on every other runner, in milliseconds: put, and laid there.
+const HANDED_MS = 60000
+
+/// How long a package's first file must have taken for its answers to be worth the way to every other runner, in milliseconds.
+const HANDED_FROM_MS = 60000
+
+/// The line: its packages, the names of those still to come into it, and why it ended before its files did.
+export type RemoteLine = {
+    packages: Cell<List<LinePackage>> = Cell.new([]),
+    coming: Cell<List<string>> = Cell.new([]),
+    // whether one came, or was said to need nobody
+    used: Cell<bool> = Cell.new(false),
+    ended: Cell<string?> = Cell.new(null),
+    // since when each runner of it is held, what the places of those given back were held for, what its files took, and how
+    // long each package waited for its first place, in milliseconds
+    held: Cell<Map<string, int>> = Cell.new({}),
+    held_ms: Cell<int> = Cell.new(0),
+    worked_ms: Cell<int> = Cell.new(0),
+    waited: Cell<List<int>> = Cell.new([]),
+    // how many files were green only with what their key leaves out, each run twice and kept for nobody
+    twice: Cell<int> = Cell.new(0),
+    // the files green before that are looked at again once the trunk has moved, and are told green until then
+    put_off: Cell<List<SpecLook>> = Cell.new([]),
+    // the files that are looked at now, by their package: nothing else of it is run; none where all it has is
+    looks: Map<string, List<string>> = {},
+    // whether nobody is to take any more
+    refused: fn() -> bool = () -> false,
+    // the packages each is built of mostly the same sources as
+    alike: Map<string, List<string>> = {},
+    // whether the answers of those are handed on, and the runners held for it, by name
+    hands: bool = false,
+    seats: Cell<Map<string, Runner>> = Cell.new({}),
+}
+
+/// A file a runner has, and whether it is its package's first there.
+type LineTaken = { package: LinePackage, file: LineFile, first: bool }
+
+/// What a package has left, as a place chooses by it: its files' times, the longest first, what its first on one more runner
+/// takes beyond its own, how long until its answers stand on each runner that has or makes them, and until they do on this one;
+/// and what else those runners are owed, a runner, in milliseconds.
+export type LineLeft = { ms: List<int>, first_ms: int, stands: List<int>, here: int? = null, beside_ms: int = 0 }
+
+impl LineLeft {
+    /// What it has left for each runner it has, in milliseconds.
+    fn share_ms() -> int { (self.ms.sum() ?? 0) / [self.stands.length, 1].max()! }
+
+    /// How long until it ends with no more runners than it has, `width` files at once on each, where they are owed `beside_ms`
+    /// besides; none where it has none.
+    fn ends(width: int, beside_ms: int) -> int? {
+        let soonest? = self.stands.min() else { return null }
+        soonest + [self.ms.first() ?? 0, (self.share_ms() + beside_ms) / width].max()!
+    }
+
+    /// How late it ends with no help; one no runner has yet, later than any that one has.
+    fn weight(width: int) -> int {
+        self.ends(width, 0) ?? NOT_BEGUN + self.first_ms + [self.ms.first() ?? 0, (self.ms.sum() ?? 0) / width].max()!
+    }
+
+    /// Whether a place here is to take its next: where its answers stand here, or where, worked out here first, that file ends
+    /// before the package would without it, whose runners have the files of others too.
+    fn wants(width: int) -> bool {
+        if self.ms.is_empty() { return false }
+        if self.here != null { return self.here! == 0 }
+        let without? = self.ends(width, self.beside_ms) else { return true }
+        self.first_ms + self.ms[0] < without
+    }
+}
+
+/// What each runner is owed of the packages `all`, in milliseconds: of each its share of what is left.
+fn owed_by(all: List<LinePackage>) -> Map<string, int> {
+    mut out: Map<string, int> = {}
+    for p in all {
+        let on = p.stands.get().keys()
+        let share = (p.left.get().map(it.ms).sum() ?? 0) / [on.length, 1].max()!
+        for r in on { out.set(r, (out.get(r) ?? 0) + share) }
+    }
+    out
+}
+
+/// More than any package lasts, in milliseconds.
+const NOT_BEGUN = 100000000
+
+/// Which of `all` a free place takes a file of, `width` places on a runner: of those that want one here, the one that would end
+/// last without it. None where no file is worth it here now.
+export fn next_of(all: List<LineLeft>, width: int) -> int? {
+    let wants = [i for i, p in all if p.wants(width)]
+    let weights = [all[i].weight(width) for i in wants]
+    let most? = weights.max() else { return null }
+    wants[weights.index_of(most)]
+}
+
+/// How much work may wait on a runner behind the files it runs, a place, in milliseconds: files shorter than the asking for the
+/// next would leave the place idle.
+const BEHIND_MS = 2000
+
+/// Whether a runner that has files expected to take `ms` is owed another, `width` at once there.
+export fn is_owed(ms: List<int>, width: int) -> bool {
+    ms.length < width || ms.length < 2 * width && (ms.sum() ?? 0) < width * BEHIND_MS
+}
+
+/// How often a runner's words are looked at, how often what it was given and did not tell of is given again, and how long one
+/// giving may take, in milliseconds.
+const LOOKED_MS = 100
+const AGAIN_MS = 10000
+const GIVEN_WITHIN_S = 10
+
+impl LinePackage {
+    /// Whether every file of it was told of.
+    fn is_ended() -> bool { self.ended.get() >= self.files }
+
+    /// What it has left, as a place on `runner` chooses by it at `now`; on one more, where that is none. `owed` is what each
+    /// runner is owed of every package.
+    fn seen(runner: string?, now: int, owed: Map<string, int>) -> LineLeft {
+        let until = (s: LineStand) -> if s.stands { 0 } else { [s.due_ms - now, 1].max()! }
+        let here = if runner == null { null } else { self.stands.get().get(runner!) }
+        let left = LineLeft {
+            ms: self.left.get().map(it.ms),
+            first_ms: self.first_ms,
+            stands: self.stands.get().values().map((s) -> until(s)),
+            here: if here == null { null } else { until(here!) },
+        }
+        let all = [owed.get(on) ?? 0 for on in self.stands.get().keys()]
+        left with { beside_ms: [(all.sum() ?? 0) / [all.length, 1].max()! - left.share_ms(), 0].max()! }
+    }
+
+    /// Its answers stand on `runner`.
+    fn stood(runner: string) {
+        self.stands.put(runner, LineStand { stands: true, due_ms: 0 })
+        if self.built_ms.get() == null { self.built_ms.set(now_ms()) }
+    }
+
+    /// Whether its first file, once built, took too little for its answers to be handed on.
+    fn is_cheap() -> bool {
+        let built? = self.built_ms.get() else { return false }
+        built - (self.begun_ms.get() ?? built) < HANDED_FROM_MS
+    }
+
+    /// What its next file takes on a runner that has none of its answers, in milliseconds.
+    fn alone_ms() -> int { self.first_ms + (self.left.get().first()?.ms ?? 0) }
+
+    /// When its answers are expected on every runner: once put, once built on one that can put them, or once the first file is built.
+    /// None where nobody is to hand them on.
+    fn handed_at() -> int? {
+        if self.is_cheap() { return null }
+        let put = self.put_ms.get()
+        if put != null { return put! + HANDED_MS }
+        let built = self.built_ms.get()
+        if built != null { return if self.to_put() == null { null } else { built! + HANDED_MS } }
+        let first? = self.stands.get().values().map(it.due_ms).min() else { return null }
+        first + HANDED_MS
+    }
+
+    /// When its answers are expected on `runner`, which has none of them; none where they are not, or are later by now than its next
+    /// file takes there alone.
+    fn comes_at(runner: string, now: int) -> int? {
+        if self.unlaid.get().contains(runner) || self.stands.get().has(runner) { return null }
+        let at? = self.handed_at() else { return null }
+        if now < at + self.alone_ms() { at } else { null }
+    }
+
+    /// The runner its answers stand on that did not fail to put them, where nobody has put them yet; none where there is none.
+    fn to_put() -> string? {
+        if self.put.get() != null { return null }
+        self.stands.get().entries().find((e) -> e.value.stands && !self.unput.get().contains(e.key))?.key
+    }
+
+    /// Its answers put from `runner` by `handing`: from another that has them, where that one could not.
+    fn put_from(runner: Runner, handing: LineHanding) {
+        let put? = (handing.puts)(runner) else {
+            self.unput.push(runner.name.of)
+            return
+        }
+        self.put_ms.set(now_ms())
+        self.put.set(put)
+    }
+
+    /// `file` heard on `seat`, and whether that was a verdict.
+    fn heard(file: LineFile, told: LineTold) -> Result<bool, string> {
+        self.running.set(self.running.get().filter(it.key != file.at))
+        self.stood(told.seat.runner.name.of)
+        let held = self.hears(file.at, told)?
+        if held { self.ended.set(self.ended.get() + 1) } else { self.untold(file, told.seat.runner) }
+        .Ok(held)
+    }
+
+    /// Its answers, put as `put`, laid on `runner` by `handing`; where they do not come, its files work them out there.
+    fn laid_on(runner: Runner, put: LinePut, handing: LineHanding) {
+        if (handing.lays)(runner, put) { self.stood(runner.name.of) } else { self.unlaid.push(runner.name.of) }
+    }
+
+    /// `file`, which `runner` took and gave no verdict of, given to the next that asks, or told as lost.
+    fn untold(file: LineFile, runner: Runner) {
+        self.running.set(self.running.get().filter(it.key != file.at))
+        let tries = (self.tries.get().get(file.at) ?? 0) + 1
+        self.tries.put(file.at, tries)
+        if tries < BEGUN {
+            self.left.set([file].concat(self.left.get()))
+            return
+        }
+        self.lost(file.at, runner)
+        self.ended.set(self.ended.get() + 1)
+    }
+}
+
+impl RemoteLine {
+    /// `package` in the line.
+    fn enters(package: LinePackage) {
+        package.came_ms.set(now_ms())
+        self.packages.push(package)
+        self.comes_no_more(package.name)
+    }
+
+    /// The package `name` is in the line, or needs nobody.
+    fn comes_no_more(name: string) {
+        self.used.set(true)
+        self.coming.set(self.coming.get().filter(it != name))
+    }
+
+    /// The packages with files nobody has.
+    fn waiting() -> List<LinePackage> {
+        if self.refused() { [] } else { self.packages.get().filter(!it.left.get().is_empty()) }
+    }
+
+    /// The package a free place on `runner` takes a file of, `width` places there; on one more runner, where that is none. One whose
+    /// answers are handed there is taken last, and only where its file ends there alone before they are expected.
+    fn next(runner: string?, width: int) -> LinePackage? {
+        let now = now_ms()
+        let waiting = self.waiting()
+        let owed = owed_by(waiting)
+        let of = (all: List<LinePackage>) -> {
+            let at? = next_of([p.seen(runner, now, owed) for p in all], width) else { return null }
+            all[at]
+        }
+        let on? = runner else { return of(waiting) }
+        let free = waiting.filter((p) -> !self.finds_soon(p, on))
+        of(free.filter((p) -> self.handed_there(p, on, now) == null)) ?? of(
+            free.filter((p) -> (self.handed_there(p, on, now) ?? 0) - now >= p.alone_ms()),
+        )
+    }
+
+    /// Whether `package`, not begun on `runner`, finds most of its answers there once the first file of another is built, which
+    /// both would work out at once.
+    fn finds_soon(package: LinePackage, runner: string) -> bool {
+        let alike = self.alike.get(package.name) ?? []
+        !package.stands.get().has(runner) &&
+            self
+                .packages
+                .get()
+                .any((p) -> alike.contains(p.name) && p.stands.get().get(runner)?.stands == false)
+    }
+
+    /// The packages whose answers are handed on: those alike another.
+    fn handed() -> List<LinePackage> {
+        if self.hands { self.packages.get().filter((p) -> !(self.alike.get(p.name) ?? []).is_empty()) } else { [] }
+    }
+
+    /// When the answers `package` waits for are expected on `runner`: its own, or, where nobody works those out, those of one alike;
+    /// none where it waits for none there.
+    fn handed_there(package: LinePackage, runner: string, now: int) -> int? {
+        let handed = self.handed()
+        if !handed.any(it.name == package.name) || package.stands.get().has(runner) { return null }
+        let own = package.comes_at(runner, now)
+        if own != null || !package.stands.get().is_empty() { return own }
+        let alike = self.alike.get(package.name) ?? []
+        handed.find((p) -> alike.contains(p.name) && p.comes_at(runner, now) != null)?.comes_at(
+            runner,
+            now,
+        )
+    }
+
+    /// How many times a runner could not put what it worked out, or lay what another put, and which: nothing where none did.
+    fn refusals() -> string {
+        let told = (word: string, by: List<string>) -> if by.is_empty() { "" } else { "; answers not ${word} ${by.length} times, by ${by.join(", ")}" }
+        let of = (each: fn(LinePackage) -> List<string>) -> self
+            .packages
+            .get()
+            .map((p) -> each(p))
+            .flatten()
+        told("handed on", of((p) -> p.unput.get())) + told("laid", of((p) -> p.unlaid.get()))
+    }
+
+    /// Whether a file may still come to `runner`, which has none to take now.
+    fn may_come(runner: string) -> bool {
+        !self.coming.get().is_empty() ||
+            self.waiting().any((p) -> self.handed_there(p, runner, now_ms()) != null)
+    }
+
+    /// The answers of each package that hands them on put as they stand on one runner, and laid on every other the line holds, by
+    /// `handing`, until the line is at its end.
+    fn handed_over(handing: LineHanding) {
+        while self.ended.get() == null {
+            let wanted = self.handed().filter(!it.is_cheap() && !it.left.get().is_empty())
+            for p in wanted {
+                let on? = p.to_put() else { continue }
+                let runner? = self.seats.get().get(on) else { continue }
+                p.put_from(runner, handing)
+            }
+            for p in wanted {
+                let put? = p.put.get() else { continue }
+                let owed = self
+                    .seats
+                    .get()
+                    .entries()
+                    .filter((e) -> !p.stands.get().has(e.key) && !p.unlaid.get().contains(e.key))
+                let laying = [spawn p.laid_on(e.value, put, handing) for e in owed]
+                for l in laying { l.await }
+            }
+            sleep(ms(LOOKED_MS))
+        }
+    }
+
+    /// What is left to do on one more runner, in milliseconds: nothing where one would end the line no sooner.
+    fn left_ms(width: int) -> int {
+        if self.next(null, width) == null { return 0 }
+        [(self.waiting().map((p) -> p.left.get().map(it.ms).sum() ?? 0)).sum() ?? 0, 1].max()!
+    }
+
+    /// The next file for a place on `seat`, `width` places there; those of its package that run on another host told apart.
+    fn taken(seat: LineSeat, width: int) -> LineTaken? {
+        let on = seat.runner.name.of
+        while true {
+            let package? = self.next(on, width) else { return null }
+            let file = package.left.get()[0]
+            package.left.set(package.left.get().drop(1))
+            if file.host != null && file.host != seat.host {
+                package.elsewhere(file.at, seat.host)
+                package.ended.set(package.ended.get() + 1)
+                continue
+            }
+            let came = package.came_ms.get()
+            if came != null {
+                self.waited.push(now_ms() - came!)
+                package.came_ms.set(null)
+            }
+            let first = !package.stands.get().has(on)
+            if package.stands.get().is_empty() { package.begun_ms.set(now_ms()) }
+            if first {
+                package
+                    .stands
+                    .put(on, LineStand { stands: false, due_ms: now_ms() + package.first_ms + file.ms })
+            }
+            package.running.put(file.at, on)
+            return LineTaken { package: package, file: file, first: first }
+        }
+        null
+    }
+
+    /// Files run on `seat` by one run of `line`, `width` at once and each given as a place comes free, until none is left for it
+    /// here: false where the runner is gone or has no room. What it took and did not tell of is given to others.
+    fn judged_on(job: RemoteJob, line: string, room: RemoteRoom, seat: LineSeat, width: int) -> Result<
+        bool,
+        string,
+    > {
+        mut on: Map<int, LineTaken> = {}
+        mut given = 0
+        for t in self.owed([], seat, width) {
+            on.set(given, t)
+            given = given + 1
+        }
+        if on.is_empty() { return .Ok(true) }
+        let ended: Cell<bool> = Cell.new(false)
+        let running = spawn ran_marked(job with { given: entries(on) }, line, room, ended)
+        let out = joined_path(job.log, "out")
+        mut seen: int? = null
+        mut read = 0
+        mut asked = now_ms()
+        mut full = false
+        mut wrong: string? = null
+        while true {
+            // looked at before what it said, so its last words are read
+            let over = ended.get()
+            let stands = stamp(out)
+            if stands != seen {
+                seen = stands
+                let said = text_at(out) ?? ""
+                let whole = [whole_lines(said), read].max()!
+                let fresh = said.substring(read, whole)
+                read = whole
+                for at in built_told(fresh) {
+                    let taken? = on.get(at) else { continue }
+                    taken.package.stood(seat.runner.name.of)
+                }
+                for t in hand_told(fresh) {
+                    let taken? = on.get(t.at) else { continue }
+                    on.remove(t.at)
+                    self.worked_ms.set(self.worked_ms.get() + t.took_ms())
+                    match taken
+                        .package
+                        .heard(taken.file, LineTold { told: t, seat: seat, first: taken.first }) {
+                        .Ok(held) -> { full = full || !held },
+                        .Err(why) -> { wrong = why },
+                    }
+                }
+            }
+            if over { break }
+            let fresh = if full || wrong != null { [] } else { self.owed(on.values().map(it.file), seat, width) }
+            for t in fresh {
+                on.set(given, t)
+                given = given + 1
+            }
+            // one with nothing to run is kept only while a file may still come
+            let closes = on.is_empty() &&
+                (full || wrong != null || !self.may_come(seat.runner.name.of))
+            if !fresh.is_empty() ||
+                (closes || !on.is_empty()) &&
+                    now_ms() - asked >= (if closes { LOOKED_MS } else { AGAIN_MS }) {
+                gave(job, if closes { HAND_END } else { entries(on) })
+                asked = now_ms()
+            }
+            sleep(ms(LOOKED_MS))
+        }
+        for _at, t in on { t.package.untold(t.file, seat.runner) }
+        if wrong != null { fail wrong! }
+        let end = running.await?
+        if end { .Ok(!full) } else { .Ok(false) }
+    }
+
+    /// The files a runner on `seat` that has `on` is owed now: none while one of them is built alone, since no other begins before
+    /// that one is told.
+    fn owed(on: List<LineFile>, seat: LineSeat, width: int) -> List<LineTaken> {
+        mut has = on
+        mut all: List<LineTaken> = []
+        while !has.any(it.test.alone) && is_owed(has.map(it.ms), width) {
+            let t? = self.taken(seat, width) else { return all }
+            has.push(t.file)
+            all.push(t)
+        }
+        all
+    }
+
+    /// `runner` is held for the line from now.
+    fn seated(runner: Runner) {
+        self.held.put(runner.name.of, now_ms())
+        self.seats.put(runner.name.of, runner)
+    }
+
+    /// `runner`, which had `width` places, given back or gone: what stood there is nobody's.
+    fn left_by(runner: string, width: int) {
+        for p in self.packages.get() { p.stands.set(p.stands.get().filter(it.key != runner)) }
+        self.seats.set(self.seats.get().filter(it.key != runner))
+        let since? = self.held.get().get(runner) else { return }
+        self.held_ms.set(self.held_ms.get() + (now_ms() - since) * width)
+        self.held.set(self.held.get().filter(it.key != runner))
+    }
+
+    /// How full its places were, and how long its packages waited for the first of theirs.
+    fn told() -> string { fullness(self.worked_ms.get(), self.held_ms.get(), self.waited.get()) + self.refusals() }
+
+    /// What it still waits for where its files are at their end and nobody works, `idle` whether that was so when it was last asked: each
+    /// package of `waiting`, and how many of its files were told. Nothing where a runner may still tell of one.
+    fn stuck(waiting: List<string>, out: int, idle: Cell<bool>) -> string {
+        let still = out == 0 && !waiting.is_empty() && self.ended.get() != null
+        let before = idle.get()
+        idle.set(still)
+        if !still || !before { return "" }
+        let told = waiting
+            .map(
+                (name) -> {
+                    let p? = self.packages.get().find(it.name == name) else { return "${name}, which never came into the line" }
+                    "${name}, ${p.ended.get()} of its ${p.files} files told"
+                },
+            )
+        "${waiting.length} package(s) wait for nothing, with no runner held and none looked for: ${told.join("; ")}"
+    }
+
+    /// Whether nothing is left in it and nothing comes.
+    fn is_empty() -> bool { self.coming.get().is_empty() && self.waiting().is_empty() }
+
+    /// Whether no package was ever to come into it.
+    fn is_unused() -> bool { self.coming.get().is_empty() && !self.used.get() }
+}
+
+/// What a run of `files` files says where more than a tenth of them, `twice`, were each judged a second time with nothing hidden and are
+/// kept for nobody; nothing where no more were.
+export fn twice_told(twice: int, files: int) -> string {
+    if twice * 10 <= files { "" } else { "!! ${twice} OF ${files} FILES ARE GREEN ONLY WITH WHAT THEIR KEY LEAVES OUT: each ran twice, and no verdict of theirs is kept. The first words of each package say what was missing" }
+}
+
+/// Places held for `held` ms that worked for `worked`, and packages that `waited`, in words.
+export fn fullness(worked: int, held: int, waited: List<int>) -> string {
+    let sorted = waited.sorted_by_key((ms) -> ms)
+    let waits = if sorted.is_empty() { "no package waited" } else { "a package waited ${sorted[sorted.length / 2] / 1000} s at the median, ${sorted.last()! / 1000} s at most" }
+    "${if held == 0 { 0 } else { worked * 100 / held }}% of the places' time was at work: ${worked / 1000} s of files in ${held / 1000} s held; ${waits}"
+}
+
+/// The lines that give the files of `on`, each by its place in the run.
+fn entries(on: Map<int, LineTaken>) -> string { "\n${[hand_entry(at, t.file.test, t.first) for at, t in on].join("")}" }
+
+/// `said` given to the run `job` to read. One that did not come is given again, and one that came twice is read once.
+fn gave(job: RemoteJob, said: string) {
+    let line = job.runner.ssh([], "cat >> warm/runs/${job.id.of}/in") catch { return }
+    let _ = bounded(line with { stdin: .Text(said), timeout: secs(GIVEN_WITHIN_S) }) catch { return }
+}
+
+/// `line` run by `job` to its end, and that marked: false where its runner is gone.
+fn ran_marked(job: RemoteJob, line: string, room: RemoteRoom, ended: Cell<bool>) -> Result<
+    bool,
+    string,
+> {
+    defer ended.set(true)
+    let end = job.ran(".", line, room, RemoteEars.Log)?
+    .Ok(end != null)
+}

@@ -1,0 +1,144 @@
+//! `run` — the program of the package here, made by `@std/build` and run in memory in a process of its own: its groups'
+//! objects linked by the JIT over this process's runtime, no binary written. `--hot` keeps it running while its sources
+//! are edited: each group made again is swapped into the running program, and a change only a restart can take
+//! (the entry's group, or how many groups there are) restarts it.
+use @avra.cli.commands.{ended_as}
+use @std.avrac.compiler.backend.{program_ended}
+use @std.avrac.compiler.lower.{Lowered}
+use @std.build.front.{front}
+use @std.cli.{CliResult, Runnable, command, flag}
+use @std.engine.engine.{engine}
+use @std.io.{identity, is_dir, list_dir}
+use @std.build.child.{BuildChild, ran}
+use @std.time.{ms, sleep}
+
+type Running = {}
+
+impl Runnable for Running {
+    fn run(args: CliResult) -> int {
+        if args.has_flag("hot") { return hot() }
+        if args.has_flag("syntax") { evaluated_at(here_root()) } else { jitted_at(here_root()) }
+    }
+}
+
+/// The program of the package at `root`, made and run in memory by the JIT, its exit; by the new front end where
+/// `syntax`.
+export fn jitted_at(root: string, syntax: bool = false) -> int {
+    building_at(
+        root,
+        (here) -> match here.build.objects() {
+            .Ok(objects) -> jitted(objects, here.build.archives()),
+            .Err(r) -> refused_said(r),
+        },
+        syntax,
+    )
+}
+
+/// `objects` run in memory beside `archives`, what it printed said, its exit.
+fn jitted(objects: List<string>, archives: List<string>) -> int {
+    eprintln("avra2 run: ${groups_made()}")
+    let ran = ran(objects, archives, [])
+    if !ran.said.is_empty() {
+        println(ran.said.strip_suffix("\n") ?? ran.said)
+    }
+    ran.status()
+}
+
+/// The program of the package at `root` read and lowered by the new front end, then run in the compiler's own
+/// evaluator — the engine a native run is held to — ending as a native run ends.
+export fn evaluated_at(root: string) -> int {
+    building_at(root, (here) -> ended_by(ctx.front.lowered(here.build.entries[0])), true)
+}
+
+/// The exit of the program `made` lowers run in the evaluator; 3 where it was not made or the evaluator refused it.
+export fn ended_by(made: Result<Lowered, string>) -> int {
+    let l = match made {
+        .Ok(l) -> l,
+        .Err(why) -> {
+            eprintln(why)
+            return 3
+        },
+    }
+    match program_ended(l, l.entry.name, live: true) {
+        .Ok(end) -> ended_as(end),
+        .Err(words) -> {
+            eprintln("avra: ${words}")
+            3
+        },
+    }
+}
+
+/// What a round of a hot run made: each group's object, and its archives.
+type Made = { objects: List<string>, archives: List<string> }
+
+/// The program run hot: started, then made again and swapped in each time its sources move, until it ends.
+fn hot() -> int {
+    let first? = made() else { return 1 }
+    mut objects = first.objects
+    mut child = BuildChild.started(objects, first.archives)
+    mut sources = sources_stamp()
+    while child.running() {
+        sleep(ms(POLL_MS))
+        let now = sources_stamp()
+        if now == sources { continue }
+        sources = now
+        let again? = made() else { continue }
+        let moved = [g for g in 0..again.objects.length if g >= objects.length || objects[g] != again.objects[g]]
+        if moved.contains(0) || again.objects.length != objects.length {
+            eprintln("avra2 run: the entry's group moved, restarting")
+            child.stopped()
+            child = BuildChild.started(again.objects, again.archives)
+        } else {
+            for g in moved { child.swapped(again.objects[g]) }
+        }
+        objects = again.objects
+    }
+    child.status()
+}
+
+/// The objects made now, each a file named by what it holds: one that moved is a new file, so a running program still
+/// finds the ones it was given.
+fn made() -> Made? {
+    let none: List<Made> = []
+    let made = Cell.new(none)
+    let _ = building(
+        (here) -> {
+            match here.build.objects() {
+                .Ok(objects) -> {
+                    made.push(Made { objects: objects, archives: here.build.archives() })
+                    0
+                },
+                .Err(r) -> refused_said(r),
+            }
+        },
+    )
+    made.get().first()
+}
+
+/// Every source's identity under the package here, as one text: it moves when any source does.
+fn sources_stamp() -> string { identities(here_root()).join(",") }
+
+fn identities(dir: string) -> List<string> {
+    let names = match list_dir(dir) { .Ok(found) -> found, .Err(_) -> [] }
+    names.flat_map(identities_at(dir, it))
+}
+
+/// The identities under the entry `n` of `dir`: a directory's sources, a source's own, nothing else.
+fn identities_at(dir: string, n: string) -> List<string> {
+    let path = "${dir}/${n}"
+    when {
+        is_dir(path) && !n.starts_with(".") -> identities(path)
+        n.ends_with(".av") -> ["${n}:${identity(path) ?? 0}"]
+        _ -> []
+    }
+}
+
+/// How often a hot run looks at its sources.
+const POLL_MS: int = 250
+
+export command run {
+    description: "Run the program of the package here, in memory"
+    flag hot { description: "keep it running, and swap in what an edit makes again" }
+    flag syntax { description: "read and lower the program by the new front end, @std/avra, and run it in the compiler's own evaluator" }
+    run: Running {}
+}

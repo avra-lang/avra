@@ -1,0 +1,362 @@
+// A package's facts as indexed rows: what each file declares, each fn's seats, each record's fields and each type's
+// members, asked of an index rather than walked.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.rows.{relations_shown}
+use @std.engine.store.{memory_store}
+use @std.syntax.{head_named, made_type, param_type}
+use @std.test.{same}
+use facts.{AvraDef, Field, Param}
+use package.{AvraPackage, AvraSources}
+
+/// The package `p` of the files `texts`, at `src/a.av`, `src/b.av`, …, listed in the engine in force.
+fn listed(texts: List<string>) { listed_at([path_at(i) for i, _t in texts], texts) }
+
+/// The package `p` of the files `texts`, each at its path in `paths`.
+fn listed_at(paths: List<string>, texts: List<string>) {
+    for i, t in texts { ctx.engine.buffered(EnginePlace.Package("p").at(paths[i]), t) }
+    P.list(AvraSources { root: "src", paths: paths })
+}
+
+fn path_at(i: int) -> string { "src/${["a", "b", "c"][i]}.av" }
+
+/// Each def said as its file and name.
+fn said(defs: List<AvraDef>) -> string { defs.map("${it.file.shown()}:${it.name}").join(" ") }
+
+spec "facts — fns by a parameter's type" {
+    then "two fns sharing a seat's type, across files, and one that does not take it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["fn f(x: int) {}\nfn g(s: string) {}", "fn h(a: string, b: int) -> int { b }"])
+        same(said(P.fns_taking(made_type(head_named("int")))), "src/a.av:f src/b.av:h")
+    }
+    then "a generic seat is filed under its variable, never under what it is called with" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["fn id<T>(x: T) -> T { x }\nfn n(x: int) {}"])
+        same(
+            "${said(P.fns_taking(param_type(0)))} / ${said(P.fns_taking(made_type(head_named("int"))))}",
+            "src/a.av:id / src/a.av:n",
+        )
+    }
+    then "a made type is found by what it is made of" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["fn f(xs: Map<string,int>) {}"])
+        same(
+            said(
+                P
+                    .fns_taking(
+                        made_type(
+                            head_named("Map"),
+                            [made_type(head_named("string")), made_type(head_named("int"))],
+                        ),
+                    ),
+            ),
+            "src/a.av:f",
+        )
+    }
+}
+
+spec "facts — types by a field's name" {
+    then "a type with the field is found, one without is not" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(
+            [
+                "type A = { id: int, name: string }\ntype B = { size: int }",
+                "type C = { id: string }",
+            ],
+        )
+        same(
+            "${said(P.types_with_field("id"))} / ${said(P.types_with_field("missing"))}",
+            "src/a.av:A src/b.av:C / ",
+        )
+    }
+}
+
+spec "facts — members" {
+    then "a record's fields and an impl's methods, the impl in another file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["type A = { id: int }", "impl A {\n    fn size() -> int { 1 }\n}"])
+        same(
+            P
+                .members_of(AvraDef { package: "p", file: source_at("src/a.av"), name: "A" })
+                .map("${it.name}@${it.def.file.shown()}")
+                .join(" "),
+            "id@src/a.av size@src/b.av",
+        )
+    }
+}
+
+spec "facts — attacked" {
+    then "an empty file files nothing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed([""])
+        same(
+            "${P.declared().length} ${P.fns_taking(made_type(head_named("int"))).length} ${P.types_with_field("id").length}",
+            "0 0 0",
+        )
+    }
+    then "a record of no fields gives no field and no member" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["type E = {}\ntype F = { id: int }"])
+        same(
+            "${said(P.declared())} / ${said(P.types_with_field("id"))} / ${P.members_of(AvraDef { package: "p", file: source_at("src/a.av"), name: "E" }).length}",
+            "src/a.av:E src/a.av:F / src/a.av:F / 0",
+        )
+    }
+    then "a fn of no seats is declared and takes nothing, not even its answer" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["fn z() -> int { 1 }"])
+        same(
+            "${said(P.declared())} / ${said(P.fns_taking(made_type(head_named("int"))))} / ${said(P.fns_taking(made_type(head_named("void"))))}",
+            "src/a.av:z /  / ",
+        )
+    }
+    then "a private fn is filed as an exported one is" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["export fn e(x: int) {}\nfn p(x: int) {}"])
+        same(said(P.fns_taking(made_type(head_named("int")))), "src/a.av:e src/a.av:p")
+    }
+    then "one fn name in two directories is two declarations" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed_at(["src/a.av", "src/x/a.av"], ["fn f(x: int) {}", "fn f(x: int) {}"])
+        same(said(P.fns_taking(made_type(head_named("int")))), "src/a.av:f src/x/a.av:f")
+    }
+    then "an impl of a name the package declares only as a fn gives no member" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["impl Gone {\n    fn m() -> int { 1 }\n}\nfn Gone() {}\nfn k(g: Gone) {}"])
+        same(
+            "${said(P.declared())} / ${P.members_of(AvraDef { package: "p", file: source_at("src/a.av"), name: "Gone" }).length} / ${said(P.fns_taking(made_type(head_named("Gone"))))}",
+            "src/a.av:k src/a.av:Gone / 0 / src/a.av:k src/a.av:Gone.m",
+        )
+    }
+}
+
+spec "facts — filed by file" {
+    then "an impl gives its members to the type its file names, never to every type of that name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed_at(
+            ["src/a.av", "src/x/a.av", "src/b.av"],
+            [
+                "type T = { id: int }",
+                "type T = { n: int }",
+                "use x.{T}\nimpl T {\n    fn size() -> int { 1 }\n}",
+            ],
+        )
+        same(
+            "${P.members_of(AvraDef { package: "p", file: source_at("src/a.av"), name: "T" }).map(it.name).join(" ")} / ${P.members_of(AvraDef { package: "p", file: source_at("src/x/a.av"), name: "T" }).map(it.name).join(" ")}",
+            "id / n size",
+        )
+    }
+    then "an edit to one file refiles its rows and keeps the others'" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["type A = { id: int }", "impl A {\n    fn size() -> int { 1 }\n}"])
+        let before = P
+            .members_of(AvraDef { package: "p", file: source_at("src/a.av"), name: "A" })
+            .map(it.name)
+            .join(" ")
+        ctx.engine
+            .buffered(EnginePlace.Package("p").at("src/b.av"), "impl A {\n    fn len() -> int { 1 }\n}")
+        same(
+            "${before} / ${P.members_of(AvraDef { package: "p", file: source_at("src/a.av"), name: "A" }).map(it.name).join(" ")}",
+            "id size / id len",
+        )
+    }
+    then "what a program's questions reach is asked of the questions alone: no fact is filed for it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["@question\nfn q() -> int { helper() }\nfn helper() -> int { 1 }\nfn other() -> int { 2 }", "type T = {}\nimpl T {\n    @question\n    fn m() -> int { 3 }\n    fn n() -> int { 4 }\n}"])
+        let reached = P.question_reach("src/a.av").keys().join(" / ")
+        same(
+            "${reached}; ${ctx.engine.worked().filter((w) -> w.contains("filed_i")).length} filed; ${P.questions().map(it.symbol.spelled()).join(" ")}",
+            "p q@p/ / p T@p/::m / p helper@p/; 0 filed; T@p/::m q@p/",
+        )
+    }
+    then "an edit inside one fn's body refiles no item, and a changed signature refiles that item alone" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let file = EnginePlace.Package("p").at("src/a.av")
+        let filed = () -> ctx.engine.worked().filter(it.ends_with("filed_item")).length
+        listed(["type A = { id: int }\nfn f(x: int) -> int { x }\nfn g() {}"])
+        let _ = P.declared()
+        let first = filed()
+        ctx.engine.buffered(file, "type A = { id: int }\nfn f(x: int) -> int { x + 1 }\nfn g() {}")
+        let _ = P.declared()
+        let body = filed()
+        ctx.engine.buffered(file, "type A = { id: int }\nfn f(x: string) -> int { 1 }\nfn g() {}")
+        let _ = P.declared()
+        same(
+            "${first} ${body - first} ${filed() - body} ${said(P.fns_taking(made_type(head_named("string"))))}",
+            "3 0 1 src/a.av:f",
+        )
+    }
+}
+
+spec "facts — methods take seats" {
+    then "a method's seats are filed, its receiver the first, and a static fn's receiver is no seat" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(
+            [
+                "type T = { n: int }",
+                "impl T {\n    fn m(x: int) -> int { x }\n    static fn s(x: int) -> int { x }\n}",
+            ],
+        )
+        same(
+            "${said(P.fns_taking(made_type(head_named("int"))))} / ${said(P.fns_taking(made_type(head_named("T"))))}",
+            "src/b.av:T.m src/b.av:T.s / src/b.av:T.m",
+        )
+    }
+}
+
+spec "facts — seats by name, fields by type" {
+    then "a seat is found by its name, a receiver by `self`" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(
+            [
+                "fn f(x: int, y: string) {}",
+                "type T = { n: int }\nimpl T {\n    fn m(x: string) {}\n}",
+            ],
+        )
+        same(
+            "${said(P.fns_with_seat("x"))} / ${said(P.fns_with_seat("y"))} / ${said(P.fns_with_seat("self"))}",
+            "src/a.av:f src/b.av:T.m / src/a.av:f / src/b.av:T.m",
+        )
+    }
+    then "a type is found by a field's type, across files" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(
+            [
+                "type A = { id: int, name: string }",
+                "type B = { ids: List<int> }\ntype C = { n: int }",
+            ],
+        )
+        same(
+            "${said(P.types_with_field_of(made_type(head_named("int"))))} / ${said(P.types_with_field_of(made_type(head_named("List"), [made_type(head_named("int"))])))}",
+            "src/a.av:A src/b.av:C / src/b.av:B",
+        )
+    }
+}
+
+spec "facts — keyed by package" {
+    then "one probe answers one package's seats and fields, another package's rows never read" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let q = AvraPackage { name: "q" }
+        ctx.engine
+            .buffered(EnginePlace.Package("p").at("src/a.av"), "fn f(x: int) {}\ntype A = { id: int }")
+        ctx.engine
+            .buffered(EnginePlace.Package("q").at("src/a.av"), "fn g(x: int) {}\ntype B = { id: int }")
+        P.list(AvraSources { root: "src", paths: ["src/a.av"] })
+        q.list(AvraSources { root: "src", paths: ["src/a.av"] })
+        let _ = P.filed() + q.filed()
+        same(
+            "${Param.where_package_ty("q", made_type(head_named("int"))).map(it.fn_def.name).join(" ")} / ${Field.where_package_name("p", "id").map(it.owner.name).join(" ")} / ${Field.where_package_ty("q", made_type(head_named("int"))).map(it.owner.name).join(" ")} / ${Param.where_package_name("p", "x").map(it.fn_def.name).join(" ")}",
+            "g / A / B / f",
+        )
+    }
+}
+
+spec "facts — fns that could take a type" {
+    then "a seat over a variable could take what a written seat would, and one that disagrees could not" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(
+            [
+                "fn a(x: List<int>) {}\nfn b<T>(x: List<T>) {}\nfn c<T>(x: T) {}",
+                "fn d(x: List<string>) {}\nfn e(x: int) {}",
+            ],
+        )
+        let list_int = made_type(head_named("List"), [made_type(head_named("int"))])
+        same(
+            "${said(P.fns_could_take(list_int))} / ${said(P.fns_could_take(made_type(head_named("List"), [param_type(0)])))} / ${said(P.fns_could_take(made_type(head_named("bool"))))}",
+            "src/a.av:a src/a.av:b src/a.av:c / src/a.av:a src/a.av:b src/a.av:c src/b.av:d / src/a.av:c",
+        )
+    }
+}
+
+/// The rows of the relation named `relation` the package `p` holds, each a line; its refusal, alone, where it is refused.
+fn asked(relation: string) -> List<string> {
+    match P.asked_rows(relation, null) { .Ok(rows) -> rows, .Err(why) -> [why] }
+}
+
+/// How many of `rows` hold `text`.
+fn holding(rows: List<string>, text: string) -> int { rows.filter(it.contains(text)).length }
+
+spec "facts — questions" {
+    then "a fn marked `@question` or `@input` is a question, an unmarked one is not, and `@input` is filed as one" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(
+            [
+                "@grain(\"file\")\ntype Src = { path: string }\n@grain(\"definition\")\ntype Item = { n: int }",
+                "@question\nfn per_file(f: Src) -> int { 0 }\n@question\nfn per_item(f: Src, i: Item) -> int { 0 }\n@input\nfn read(f: Src) -> int { 0 }\nfn plain(f: Src) -> int { 0 }",
+            ],
+        )
+        let q = asked("Question")
+        same(
+            "${q.length} ${holding(q, "\"per_file\"")} ${holding(q, "\"per_item\"")} ${holding(q, "\"read\"")} ${holding(q, "\"plain\"")} ${holding(q, "input true")}",
+            "3 1 1 1 0 1",
+        )
+    }
+    then "each type marked `@grain` is filed with the grain it names" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(
+            [
+                "@grain(\"file\")\ntype Src = { path: string }\n@grain(\"definition\")\ntype Item = { n: int }\ntype Loose = { n: int }",
+            ],
+        )
+        let g = asked("Grained")
+        same(
+            "${g.length} ${holding(g, "AvraGrain.File")} ${holding(g, "AvraGrain.Definition")} ${holding(g, "\"Loose\"")}",
+            "2 1 1 0",
+        )
+    }
+}
+
+spec "facts — calls" {
+    then "each call of a declared fn is filed once, by its caller" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["fn a() -> int { b() + c() }\nfn b() -> int { c() }\nfn c() -> int { 1 }"])
+        same("${holding(asked("Calls"), "callee Defined(AvraSymbol {")}", "3")
+    }
+}
+
+spec "facts — reads" {
+    then "a question's seats its body names are filed as read, and a seat it never names is not" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["@question\nfn q(a: int, b: int, c: int) -> int { a + b }"])
+        let r = asked("Reads")
+        same(
+            "${r.length} ${holding(r, "seat \"a\"")} ${holding(r, "seat \"b\"")} ${holding(r, "seat \"c\"")}",
+            "2 1 1 0",
+        )
+    }
+}
+
+spec "facts — asked of a relation the program does not declare" {
+    then "the refusal names the relation asked" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["fn a() {}"])
+        same("${asked("Nope")[0].starts_with("no one relation is named `Nope`")}", "true")
+    }
+}
+
+spec "facts — a relation by its declaration" {
+    then "a relation is found by its declared name and by its module and name together, never by a suffix" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(["@question\nfn q(a: int) -> int { a }"])
+        let named = relations_shown().find(it.name == "Question")!
+        let by_name = asked("Question")
+        same(
+            "${by_name.length} ${by_name.join("|") == asked("${named.module}.${named.name}").join("|")} ${asked("uestion")[0].starts_with("no one relation is named `uestion`")}",
+            "1 true true",
+        )
+    }
+}
+
+spec "facts — reads of one question among namesakes" {
+    then "two methods named `made`, one asked: the asked one's seats are read" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(
+            [
+                "type A = { n: int }\ntype B = { n: int }\nimpl A {\n    fn made() -> int { 1 }\n}\nimpl B {\n    @question\n    fn made(x: int, y: int) -> int { x }\n}",
+            ],
+        )
+        let r = asked("Reads")
+        same("${r.length} ${holding(r, "seat \"x\"")} ${holding(r, "seat \"y\"")}", "1 1 0")
+    }
+}

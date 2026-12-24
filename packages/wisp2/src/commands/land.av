@@ -1,0 +1,1512 @@
+//! `wisp2 land <task> <ready>...` — PROVE A READY LIST ON RUNNERS AND TAKE IT ONTO THE TRUNK. Each ready is a branch, or
+//! `branch@sha`; its commits since its merge-base with the trunk are cherry-picked onto a scratch worktree. A branch that
+//! conflicts is named, and nothing lands. The composed tree derives the suites it owes, builds its own avra3 once per landing
+//! where a suite is judged by avra3, the first the trunk's makes of it, and runs every affected package's suite beside the
+//! trunk's own run: a file worse than the trunk's, a file that did not run, or a run that counts nothing refuses the whole
+//! land. Beside the suites, on two runners of its own, the compiler builds itself until it comes out the same, over what is kept
+//! on the one (`wisp2 prove kept`) and over nothing on the other (`wisp2 prove empty`), which is held to the first, and what it
+//! answered is put for every runner to lay; a third judges a few specs by what the first makes, while they still build. Only a
+//! proof no worse than the trunk moves the trunk, by one compare-and-swap, and refreshes its checkout. Then the backup is
+//! begun, which holds nothing (`commands/backup.av`), and the table of what landed, every edit timed beside the trunk's before
+//! it, which holds the next landing a table measures (`commands/land_debt.av`), as does a file that was green and is looked at again
+//! (`commands/land_looks.av`).
+use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.io.{env, is_file, make_dirs, remove, text_at}
+use @std.path.{dir_of, joined_path}
+use @std.process.{Streams, cmd, inherited, this_program}
+use commands.backup.{backup_begun, last_backup}
+use commands.children.{bounded}
+use commands.land_debt.{
+    LANDS,
+    LandDebt,
+    LandLast,
+    causes_between,
+    causes_with,
+    last_judged,
+    lock_let_go,
+    lock_taken,
+}
+use commands.land_apart.{discard_scratch, ran_apart, runs_ended}
+use commands.land_kept.{
+    COMPILERS_MADE,
+    PROVEN_BY,
+    TABLE_ROWS,
+    LandKept,
+    LandStore,
+    land_kept,
+    table_by,
+    table_wanted,
+}
+use commands.land_looks.{
+    by_package,
+    looked,
+    looks_at,
+    looks_lock,
+    looks_refusal,
+    looks_said,
+    put_off_at,
+    put_off_in,
+    unlooked_told,
+    LandLook,
+}
+use commands.land_put.{
+    COMPILERS_SHARED,
+    answers_proven,
+    claimed,
+    owed_first,
+    proof_before,
+    put_at,
+    put_here,
+    put_line,
+    put_name,
+    put_of_last,
+    soon_line,
+}
+use commands.land_said.{measured_aside, said_kept, verdict_said}
+use @std.text.{pad_right, parse_int}
+use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep, wall_secs}
+use commands.affected.{owed_since}
+use commands.owed_lists.{owed_at, owed_growth}
+use commands.steps.{git_told, printed, run_of, told, tree_over, tree_root}
+use remote.asked.{RemoteAsked, RemoteQuiet}
+use remote.dealing.{RemoteLine, twice_told}
+use remote.github.{RemoteName}
+use remote.hand.{LLVM_TOLD}
+use remote.infra.{retries_word}
+use remote.lane.{RemoteLane}
+use remote.pool.{COMING_S, POOL, landing_announced, lands_here}
+use remote.own_pool.{OwnMade, OwnPut}
+use remote.progress.{progress_line, watch_progress}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.round.{
+    LandSuite,
+    RemotePackage,
+    SpecJudge,
+    first_stands,
+    kept_laid,
+    kept_put,
+    land_suite,
+    landing_own,
+    line_judged,
+    main_checkout,
+    rounds_out,
+    settled_key,
+    suite_files,
+    tree_stood_on,
+}
+use remote.runner.{Runner}
+use remote.spec_key.{SpecLook}
+use remote.timings.{timing_path}
+use remote.trunk.{TRUNK, tree_store}
+use remote.wait.{detach}
+use remote.wire.{RemoteToken}
+use runs.commit.{WispCommit}
+use runs.unkept.{added_or_told}
+use runs.peak.{BUILD_CEILING, PEAKS}
+use runs.verdict.{SpecRun, SpecVerdict, counted}
+use runs.way.{PACKAGE}
+
+/// One READY branch: the name it is called by, and the commit it stands at.
+export type ReadyRef = { label: string, tip: string }
+
+/// What became of one READY branch in the composition.
+export enum Compose {
+    Applied(commits: int)
+    Nothing
+    Conflict(files: List<string>, why: string)
+}
+
+/// The compiler's shared stage files the CODING_GUIDELINES §15 gate keeps from growing: a feature's part of a stage stands
+/// beside the feature, not in these.
+export const LOWERING_TABLES: List<string> = [
+    "packages/std-avra/src/lowers.av",
+    "packages/std-avra/src/avra.av",
+    "packages/std-avra/src/types.av",
+    "packages/std-avra/src/items.av",
+    "packages/std-avra/src/package.av",
+    "packages/std-syntax/src/typing.av",
+    "packages/std-engine/src/engine.av",
+]
+
+/// How many lines each lowering table holds on one composed tree after a READY branch.
+export type ComposedTables = { label: string, counts: List<int> }
+
+/// One READY branch that grew a lowering table, and the table's count on the composed tree after it.
+export type BranchGrowth = { label: string, count: int }
+
+/// One lowering table file that the composed batch grew beyond the trunk, with its counts before and after and the
+/// READY branches that grew it.
+export type TableGrowth = { file: string, before: int, after: int, grew: List<BranchGrowth> }
+
+/// What a git command came to, both streams kept.
+type GitOut = { ok: bool, out: string, err: string }
+
+type LandCmd = {}
+
+impl Runnable for LandCmd {
+    fn run(args: CliResult) -> int {
+        if args.has_flag("row") {
+            return match land_row(args) {
+                .Ok(said) -> {
+                    println(said)
+                    0
+                },
+                .Err(why) -> {
+                    eprintln("land: ${why}")
+                    1
+                },
+            }
+        }
+        if args.has_flag("table") {
+            return told(
+                "land --table",
+                "the landing table, kept for the landing that asks for it",
+                () -> if args.option("base").is_empty() && on_trunk() { table_of_last(!args.has_flag("unmade")) } else { table_alone(args.option("base")) },
+            )
+        }
+        if args.has_flag("looks") {
+            return told(
+                "land --looks",
+                "the files that were green and are looked at again",
+                () -> if on_trunk() { looks_of_trunk() } else { looks_here() },
+            )
+        }
+        if args.has_flag("coming") {
+            return told(
+                "land --coming",
+                "a runner with the room kept for the landing this tree is of",
+                () -> .Ok(
+                    "the next place on ${(landing_announced((RemoteLane.here()?).id)?).of} is this tree's for ${COMING_S / 60} minutes",
+                ),
+            )
+        }
+        if args.has_flag("put") {
+            return told(
+                "land --put",
+                "what a landing proved, put for every runner to lay",
+                () -> if on_trunk() { put_of_last(tree_root()?) } else { put_here() },
+            )
+        }
+        if args.has_flag("suites") {
+            return told(
+                "land --suites",
+                "every suite the landing owes and nothing else, all that is red said together",
+                () -> suites_alone(args.option("base"), args.option("runners"), args.option("cap")),
+            )
+        }
+        let task = args.arg("task")
+        let runners = match runner_budget(args.option("runners")) {
+            .Ok(n) -> n,
+            .Err(why) -> {
+                eprintln("land: ${why}")
+                return 2
+            },
+        }
+        let cap = match cap_ms(args.option("cap")) {
+            .Ok(n) -> n,
+            .Err(why) -> {
+                eprintln("land: ${why}")
+                return 2
+            },
+        }
+        told(
+            "land",
+            "prove a READY list on runners and take it onto ${TRUNK}",
+            () -> started(task, args.args_of("ready"), runners, cap, args.has_flag("dry")),
+        )
+    }
+}
+
+export command land {
+    description: "Prove a READY list on runners and land it on the trunk: land <task> <branch[@sha]>..."
+    flags: [row, land_table, land_unmade, land_looks, land_put, land_suites, land_coming, land_dry]
+    options: [land_runners, land_base, land_cap]
+    args: [land_task, ready]
+    run: LandCmd {}
+}
+
+export arg land_task {
+    name: "task"
+    description: "the task the landing serves, avra-xxxx"
+    required: true
+}
+
+export arg ready {
+    description: "each READY branch, as branch or branch@sha; its commits since the merge-base with the trunk are landed"
+    variadic: true
+}
+
+export flag row {
+    description: "internal: prove the tree this is run in against --base, over the affected packages' suites"
+}
+
+export flag land_table {
+    name: "table"
+    description: "the landing table, of the commit this is run in beside the trunk; on the trunk checkout, the one its last landing owes, a clock past its limit read again"
+}
+
+export flag land_unmade {
+    name: "unmade"
+    description: "internal: with --table on the trunk checkout, only where none is kept"
+}
+
+export flag land_looks {
+    name: "looks"
+    description: "the files looked at again though they were green: on the trunk checkout, all it owes; in another commit, those red on the trunk, to show it mends them"
+}
+
+export flag land_put {
+    name: "put"
+    description: "internal: what the proof of the commit this is run in came to, put for every runner; on the trunk checkout, what its last landing still owes"
+}
+
+export flag land_suites {
+    name: "suites"
+    description: "the suites alone that a landing of the commit this is run in owes, each beside the trunk's: a landing of the same files takes those that hold"
+}
+
+export flag land_coming {
+    name: "coming"
+    description: "say that a landing of this tree comes: the next place on a runner with the room for its proof is kept for it"
+}
+
+export flag land_dry {
+    name: "dry"
+    description: "prove it all and move nothing: the trunk stays, and what the compiler answered goes to a pool that stands in"
+}
+
+export option land_runners {
+    name: "runners"
+    description: "how many runners the whole proof shares across its affected packages; all when unset"
+    default: ""
+}
+
+export option land_base {
+    name: "base"
+    description: "with --row, --table or --suites: the trunk commit the tree is judged against; the trunk's last when unset, but for --row"
+}
+
+export option land_cap {
+    name: "cap"
+    description: "how many minutes the whole proof may take before it is refused and its suites stopped; 60 when unset"
+    default: ""
+}
+
+/// How many runners the proof may use: all of them when unset, else 1..the pool.
+fn runner_budget(asked: string) -> Result<int, string> {
+    if asked.is_empty() { return .Ok(POOL.length) }
+    let n = parse_int(asked) ?? 0
+    if n < 1 || n > POOL.length { fail "--runners takes a number from 1 to ${POOL.length}" }
+    .Ok(n)
+}
+
+/// How long the whole proof may take, in milliseconds: the given minutes, `PROOF_MINUTES` when unset.
+export fn cap_ms(asked: string) -> Result<int, string> {
+    if asked.is_empty() { return .Ok(PROOF_MINUTES * 60 * 1000) }
+    let minutes = parse_int(asked) ?? 0
+    if minutes < 1 { fail "--cap takes a number of minutes from 1" }
+    .Ok(minutes * 60 * 1000)
+}
+
+/// One READY word: `branch@sha`, or `branch` (or any commit-ish) alone.
+export fn ready_ref(word: string) -> ReadyRef {
+    let parts = word.split("@")
+    if parts.length == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+        ReadyRef { label: parts[0], tip: parts[1] }
+    } else {
+        ReadyRef { label: word, tip: word }
+    }
+}
+
+fn started(task: string, words: List<string>, runners: int, cap: int, dry: bool) -> Result<
+    string,
+    string,
+> {
+    if task.is_empty() { fail "name the task this landing serves, as in wisp2 land avra-1dab <branch@sha>" }
+    let tree = tree_root() catch why -> { fail why }
+    println("    ${last_backup(now_ms() / 1000)}")
+    let branch = git_told(["rev-parse", "--abbrev-ref", "HEAD"])?
+    if branch != TRUNK { fail "land runs on the trunk checkout ${TRUNK}, and this is ${branch}" }
+    let base = git_told(["rev-parse", "${TRUNK}^{commit}"])?
+    let built = tree_over(dir_of(this_program().path)) catch ""
+    if !built.is_empty() {
+        let refusal = driver_base_error(built, base)?
+        if !refusal.is_empty() { fail refusal }
+    }
+    let readies = [ready_ref(w) for w in words]
+    if readies.is_empty() { fail "name the READY branches: wisp2 land <task> <branch[@sha]>..." }
+    for r in readies {
+        match git_told(["rev-parse", "--verify", "--quiet", "${r.tip}^{commit}"]) {
+            .Ok(_) -> {},
+            .Err(_) -> { fail "ready `${r.label}`: no commit at `${r.tip}`" },
+        }
+    }
+    let home = env("HOME") ?? "."
+    let land_home = joined_path(joined_path(home, ".avra"), "land")
+    let _ = make_dirs(land_home) catch { fail "${land_home} could not be made" }
+    let at = joined_path(land_home, "${task}-${now_ns()}")
+    let _ = git_told(["worktree", "add", "-q", "--detach", at, base])?
+    let began = wall_secs()
+    let ended = land_composed(tree, at, task, base, readies, runners, cap, dry)
+    if ended is .Err { let_go(tree, at) }
+    println(
+        "    ${locks_told(git_told(["rev-parse", "--path-format=absolute", "--git-common-dir"])?, began)}",
+    )
+    ended
+}
+
+/// The locks of the repository `common` that were made since `since`, in wall seconds, and still stand.
+export fn locks_since(common: string, since: int) -> Result<List<string>, string> {
+    let found = printed(
+        run_of("find", [common, "-name", "objects", "-prune", "-o", "-name", "*.lock", "-print"])?,
+    )?
+    .Ok(
+        lines_of(found)
+            .filter(
+                (at) -> (Runner.written_at(common, at.substring(common.length + 1, at.length)) ?? 0) >= since,
+            ),
+    )
+}
+
+/// How long a lock that stands as a landing ends is given to go, in seconds: another lane's git may hold it.
+const LOCKS_GO = 10
+
+/// What is said of the locks a landing leaves: each one made while it ran that nothing let go of, by its path.
+fn locks_told(common: string, since: int) -> string {
+    mut left = locks_since(common, since) catch []
+    for _turn in 0..LOCKS_GO {
+        if left.is_empty() { return "no lock of git's made meanwhile stands" }
+        sleep(secs(1))
+        left = locks_since(common, since) catch []
+    }
+    if left.is_empty() { "no lock of git's made meanwhile stands" } else { "!! A LOCK MADE WHILE THIS RAN STILL STANDS, and git writes nothing past it: ${left.join(", ")}" }
+}
+
+/// The composed tree at `at`: its branches applied, its tables and trunk clash judged, and its proof run before the
+/// trunk moves. A refusal leaves the tree for the caller to discard.
+fn land_composed(
+    tree: string,
+    at: string,
+    task: string,
+    base: string,
+    readies: List<ReadyRef>,
+    runners: int,
+    cap: int,
+    dry: bool,
+) -> Result<string, string> {
+    let owes = if dry { "" } else { owed_first(tree, () -> table_begun(tree, task)) }
+    if !owes.is_empty() { println("    ${owes}") }
+    let main = main_checkout(tree)?
+    let unlooked = if dry { "" } else { unlooked_told(looks_at(main).standing(.Owed), () -> looks_begun(tree, task)) }
+    if !unlooked.is_empty() { println("    ${unlooked}") }
+    let before = match tables_at(at, base) {
+        .Ok(counts) -> counts,
+        .Err(why) -> { fail "counting the lowering tables on the trunk: ${why}" },
+    }
+    mut composed: List<ComposedTables> = []
+    mut conflicts: List<string> = []
+    mut applied: int = 0
+    mut touched: int = 0
+    for r in readies {
+        match compose_one(at, base, r) {
+            .Ok(.Applied(n)) -> {
+                let counts = match tables_at(at, "HEAD") {
+                    .Ok(c) -> c,
+                    .Err(why) -> { fail "counting the lowering tables after ${r.label}: ${why}" },
+                }
+                composed.push(ComposedTables { label: r.label, counts: counts })
+                println("    ✓ ${r.label}  ${n} commit(s)")
+                applied = applied + n
+                touched = touched + 1
+            },
+            .Ok(.Nothing) -> println("    · ${r.label}  already on the trunk"),
+            .Ok(.Conflict(files, why)) -> {
+                let line = conflict_words(r, files, why)
+                println("    ✗ ${line}")
+                conflicts.push(line)
+            },
+            .Err(why) -> { fail "composing ${r.label}: ${why}" },
+        }
+    }
+    if !conflicts.is_empty() {
+        fail "branch conflict(s):\n    ${conflicts.join("\n    ")}\nthe trunk is unchanged"
+    }
+    if applied == 0 {
+        discard_scratch(tree, at)
+        return .Ok(
+            "nothing to land: no READY branch has a commit off ${short(base)}; the trunk is unchanged",
+        )
+    }
+    let growth = table_growth(before, composed)
+    if !growth.is_empty() {
+        let lines = [growth_words(g) for g in growth]
+        fail "the batch grows a shared stage file (CODING_GUIDELINES §15):\n    ${lines.join("\n    ")}\nthe trunk is unchanged"
+    }
+    let owed = owed_growth(owed_at(at, base)?, owed_at(at, "HEAD")?)
+    if !owed.is_empty() {
+        fail "the batch owes more than the trunk, and what is owed only shrinks:\n    ${owed.join("\n    ")}\nthe trunk is unchanged"
+    }
+    let tip = git_trim_at(at, ["rev-parse", "HEAD"])?
+    red_looks(main, at, base, tip)?
+    let last = last_judged(tree)
+    let lines = causes_with(tree, last, base, tip)?
+    let debt = debt_of(tree, last, base, tip, lines)?
+    if debt is .Unmade { println("    ${table_begun(tree, task)}") }
+    let clash = land_clash(tree, at, base, tip)?
+    if !clash.is_empty() {
+        fail "the trunk checkout has tracked changes to files this landing touches: ${clash.join(", ")}; the trunk is unchanged"
+    }
+    let child = cmd(
+        this_program(),
+        [
+            "land",
+            "--row",
+            task,
+            "--base",
+            base,
+            "--runners",
+            "${runners}",
+            "--cap",
+            "${cap / 60000}",
+        ]
+            .concat(if dry { ["--dry"] } else { [] }),
+    ) with { cwd: at, env: inherited().with_var("PWD", at), streams: Streams.Inherited }
+    let outcome = match bounded(child) {
+        .Ok(o) -> o,
+        .Err(e) -> { fail "could not start the proof: ${e.describe().message}" },
+    }
+    let scratch = RemoteLane.at(at) catch null
+    // however it ended, by itself or by a signal, no runner is left with a run of it
+    if scratch != null && !(outcome.exit is .Clean) { println("    ${runs_ended(scratch!)}") }
+    if scratch != null { scratch!.forgotten() }
+    if !(outcome.exit is .Clean) {
+        fail "the proof refused; the trunk stays at ${short(base)}"
+    }
+    // the last landing's table was still owed as this one began
+    if debt is .Unmade {
+        match table_of_last(false) {
+            .Ok(_) -> {},
+            .Err(why) -> println("    ${why.split("\n")[0]}"),
+        }
+        if debt_of(tree, last, base, tip, lines)? is .Unmade { fail "the last landing, ${last!.told()}, has no table, so nobody knows what it cost; the trunk stays at ${short(base)}" }
+    }
+    // one may have come out red meanwhile
+    red_looks(main, at, base, tip)?
+    if dry {
+        let_go(tree, at)
+        return .Ok(
+            "DRY: all of it held, and nothing moved: ${TRUNK} stays at ${short(base)}, where ${short(tip)} would have landed (${applied} commit(s) from ${touched} READY branch(es))",
+        )
+    }
+    let files = WispCommit(tip).tree()?
+    let messages = git_trim_at(at, ["log", "--format=%B", "${base}..${tip}"])?
+    let moved = git_at(tree, moving_words(task, tip, base))?
+    if !moved.ok { fail unmoved_told(base, git_trim_at(tree, ["rev-parse", TRUNK]) catch "", moved.err) }
+    let refreshed = git_at(tree, ["read-tree", "-m", "-u", base, tip])?
+    println("    ${backup_begun(tree)}\n    ${table_begun(tree, task)}")
+    looks_said(main, looks_at(main).landed(files, messages, put_off_in(at)))
+    if !looks_at(main).standing(.Owed).is_empty() { println("    ${looks_begun(tree, task)}") }
+    measured_aside(at)
+    if !refreshed.ok {
+        fail "landed ${short(base)}..${short(tip)} on ${TRUNK}, but the working tree could not be refreshed: ${refreshed.err.trim()}"
+    }
+    .Ok(
+        "landed ${task} on ${TRUNK}: ${short(base)}..${short(tip)} (${applied} commit(s) from ${touched} READY branch(es); scratch tree: ${at})",
+    )
+}
+
+/// The scratch worktree at `at` deleted once what its packages said is kept, and where that is told.
+fn let_go(tree: string, at: string) {
+    let said = said_kept(at)
+    if !said.is_empty() { println("    what each package said is kept: ${said}/verdicts, and its logs beside it") }
+    discard_scratch(tree, at)
+}
+
+/// The tracked files changed in the checkout at `tree` against `base` that the landing from `base` to `tip` also
+/// changes. Untracked files and tracked files the landing leaves are not a clash.
+export fn land_clash(tree: string, at: string, base: string, tip: string) -> Result<
+    List<string>,
+    string,
+> {
+    let mine = lines_of(git_trim_at(tree, ["diff", "--name-only", "--no-renames", base])?)
+    let landing = lines_of(git_trim_at(at, ["diff", "--name-only", "--no-renames", base, tip])?)
+    .Ok([f for f in mine if landing.contains(f)])
+}
+
+/// The commits of `ready` since its merge-base with `base`, picked onto the tree at `at`; a conflict leaves the tree at
+/// its place before the branch and says what did not apply.
+export fn compose_one(at: string, base: string, ready: ReadyRef) -> Result<Compose, string> {
+    let mb = git_trim_at(at, ["merge-base", base, ready.tip])?
+    let listed = git_trim_at(at, ["rev-list", "--reverse", "${mb}..${ready.tip}"])?
+    let commits = listed.split("\n").filter(!it.is_empty())
+    if commits.is_empty() { return .Ok(Compose.Nothing) }
+    let picked = git_at(at, ["cherry-pick", "--ff", "${mb}..${ready.tip}"])?
+    if picked.ok { return .Ok(Compose.Applied(commits.length)) }
+    let files = lines_of(git_said_at(at, ["diff", "--name-only", "--diff-filter=U"]))
+    let why = lines_of(picked.err).first() ?? "did not apply"
+    let _ = git_at(at, ["cherry-pick", "--abort"])?
+    .Ok(Compose.Conflict(files, why))
+}
+
+/// How a conflicting branch is named to the lead: the branch, and the files or git's first word of why.
+export fn conflict_words(ready: ReadyRef, files: List<string>, why: string) -> string {
+    if !files.is_empty() {
+        "${ready.label}: conflict in ${files.join(", ")}"
+    } else {
+        "${ready.label}: ${why}"
+    }
+}
+
+/// Why the trunk, which stood at `base`, is not the landing's: another landed meanwhile, so it stands at `now`, or git did not
+/// move it, by its own words `said`.
+export fn unmoved_told(base: string, now: string, said: string) -> string {
+    if !now.is_empty() && now != base {
+        "the trunk moved while proving: it stands at ${short(now)} and no longer at ${short(base)}; nothing landed"
+    } else {
+        "git did not move the trunk, which stays at ${short(base)}: ${said.trim()}; nothing landed, and what was proven is kept"
+    }
+}
+
+/// The trunk commit `asked`, the trunk's last where none is, which the commit here stands on.
+fn trunk_under(asked: string) -> Result<string, string> {
+    let base = git_told(["rev-parse", "--verify", if asked.is_empty() { TRUNK } else { asked }])?
+    if git_told(["merge-base", base, "HEAD"])? != base { fail "the commit here does not stand on the trunk ${base.substring(0, 10)}, so a landing would make other files of it: rebase it first" }
+    .Ok(base)
+}
+
+/// The table of the commit here beside the trunk's `asked`, made or judged from what is kept, and kept for the landing of the same
+/// files: a batch asks for it once it is joined, and hears of a count past its limit long before it lands.
+fn table_alone(asked: string) -> Result<string, string> {
+    let base = trunk_under(asked)?
+    let kept? = land_kept(".", WispCommit(base)) else { fail "a table is kept by the files of a commit, and what stands here is none: commit it first" }
+    let _ = landing_table_run(base, causes_between(".", base, "HEAD")?, kept)?
+    .Ok(
+        "the landing table holds, and it is kept for a landing that asks for these files beside ${base.substring(0, 10)}",
+    )
+}
+
+/// Whether this runs on the trunk checkout.
+fn on_trunk() -> bool { (git_told(["rev-parse", "--abbrev-ref", "HEAD"]) catch "") == TRUNK }
+
+/// What the last landing owes the one from `base` to `tip`, whose `Cost:` lines and its own are `lines`, said here where it owes
+/// nothing or its table is not made yet; a refusal where it owes a row.
+fn debt_of(tree: string, last: LandLast?, base: string, tip: string, lines: string) -> Result<
+    LandDebt,
+    string,
+> {
+    let owes? = last else {
+        println("    no landing on ${TRUNK} is known that owes a table")
+        return .Ok(LandDebt.Paid(""))
+    }
+    if !owes.stands_told().is_empty() { println(owes.stands_told()) }
+    if owes.stands.of != base {
+        println(
+            "    !! ${short(owes.stands.of)}..${short(base)} CAME ONTO ${TRUNK} BY NO LANDING, so what it cost no table says",
+        )
+    }
+    let next = LandLast {
+        before: WispCommit(base),
+        after: WispCommit(tip),
+        stands: WispCommit(tip),
+    }
+    let debt = owes.asks(tree, next, lines)?
+    match debt {
+        .Paid(said) -> println("    ${said}"),
+        .Unmade -> println(
+            "    the last landing, ${owes.told()}, has no table yet: this one does not move the trunk until it has one",
+        ),
+        .Owed(why) -> { fail "${why}\nthe trunk is unchanged" },
+    }
+    .Ok(debt)
+}
+
+/// The words that have git move the trunk from `base` to `tip`, where it still stands there, as the landing of `task`.
+export fn moving_words(task: string, tip: string, base: string) -> List<string> {
+    ["update-ref", "-m", "${LANDS} ${task}", "refs/heads/${TRUNK}", tip, base]
+}
+
+/// What the last landing on the trunk still owes begun apart from this command, its compiler put and then its table, and where the
+/// words of both will stand.
+fn table_begun(tree: string, task: string) -> string {
+    match detach(this_program(), ["land", task, "--table", "--unmade"], tree, null) {
+        .Ok(log) -> "the last landing's compiler is put in the background and then its table is made, which the next landing a table measures reads: ${log}",
+        .Err(why) -> "!! NEITHER THE PUT NOR THE TABLE OF THE LAST LANDING WAS BEGUN, so the next landing makes both: ${why}",
+    }
+}
+
+/// A refusal that names each file red on the trunk as it was looked at again, but one that the landing from `base` to `tip`, composed
+/// at `at`, mends or says why of.
+fn red_looks(main: string, at: string, base: string, tip: string) -> Result<bool, string> {
+    let messages = git_trim_at(at, ["log", "--format=%B", "${base}..${tip}"])?
+    let why = looks_refusal(looks_at(main).refused(WispCommit(tip).tree()?, messages))
+    if !why.is_empty() { fail "${why}\nthe trunk is unchanged" }
+    .Ok(true)
+}
+
+/// The files the trunk owes a look begun apart from this command, and where their words will stand.
+fn looks_begun(tree: string, task: string) -> string {
+    match detach(this_program(), ["land", task, "--looks"], tree, null) {
+        .Ok(log) -> "the files put off are looked at again in the background, and one that is red holds the next landing: ${log}",
+        .Err(why) -> "!! NOBODY LOOKS AT THE FILES PUT OFF, so they stay owed: ${why}",
+    }
+}
+
+/// Every file the trunk owes a look, and every one red there, run over it from a tree of its own: one who looks at a time.
+fn looks_of_trunk() -> Result<string, string> {
+    let tree = tree_root()?
+    let main = main_checkout(tree)?
+    let lock = looks_lock(main)
+    let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
+    mut waits = false
+    while !lock_taken(lock, TABLE_MOST_S) {
+        if !waits { println("    another looks at them now; it is waited for") }
+        waits = true
+        sleep(secs(10))
+    }
+    let tip = WispCommit(git_told(["rev-parse", "${TRUNK}^{commit}"])?)
+    let said = if owes_look(main) {
+        ran_apart(tree, "looks", tip, ["land", "looks", "--looks"]) catch why -> why
+    } else {
+        ""
+    }
+    lock_let_go(lock)
+    let red = looks_refusal(looks_at(main).standing(.Red))
+    let owed = unlooked_told(looks_at(main).standing(.Owed), () -> said)
+    let why = every_refusal([red, owed])
+    if why.is_empty() { .Ok("no file of the trunk that was green is owed a look, and none came out red") } else { .Err(why) }
+}
+
+/// Whether the trunk owes any.
+fn owes_look(main: string) -> bool {
+    let looks = looks_at(main)
+    !looks.standing(.Owed).concat(looks.standing(.Red)).is_empty()
+}
+
+/// How many runners look at once, beside a put, a table and every lane.
+const LOOK_RUNNERS = 4
+
+/// The files red on the trunk run over the commit here, and where that is the trunk's, those it owes a look as well: what each came
+/// to is said in the main checkout. One the trunk has no more is asked for no longer.
+fn looks_here() -> Result<string, string> {
+    let lane = RemoteLane.here()?
+    let main = main_checkout()?
+    let tree? = tree_stood_on(lane.root) else { fail "a look is kept by the files of a commit, and what stands here is none: commit it first" }
+    let tip = git_told(["rev-parse", "HEAD"])?
+    let trunk = git_told(["rev-parse", "${TRUNK}^{commit}"])? == tip
+    let looks = looks_at(main)
+    let asked = looks.standing(.Red).concat(if trunk { looks.standing(.Owed) } else { [] })
+    let stands = (f: SpecLook) -> is_file(
+        joined_path(lane.root, "${RemotePackage(f.package).dir()}/${f.file}"),
+    )
+    if trunk {
+        looks_said(
+            main,
+            [LandLook { word: .Passed, tree: tree, of: f } for f in asked if !stands(f)],
+        )
+    }
+    let left = by_package(asked.filter(stands(it)))
+    if left.is_empty() { return .Ok("no file is to be looked at again") }
+    let suites = suites_judged(
+        LandOwed { names: left.keys(), files: left.values().map(it.length), changed: 0, alike: {} },
+        tip,
+        tip,
+        LOOK_RUNNERS,
+        PROOF_MINUTES * 60 * 1000,
+        looks: left,
+    )
+    if suites.expired { println("    ${runs_ended(lane)}") }
+    let err = (r: SpecRun) -> text_at(joined_path(joined_path(lane.root, r.log), "err")) ?? ""
+    let came = [l for s in suites.each for l in looked(s.package.of, s.runs, tree, trunk, err)]
+    looks_said(main, looks_at(main).still(looks.said.length, came))
+    if suites.refused.is_empty() { .Ok(suites.said) } else { .Err(suites.refused) }
+}
+
+/// The table of the last landing on the trunk, from a tree of its own: made here, or waited for where another makes it. It is made
+/// over what the pool holds of both compilers, so what that landing proved is put first. One that is kept stands, unless it is
+/// asked for `again`.
+fn table_of_last(again: bool) -> Result<string, string> {
+    let tree = tree_root()?
+    let last? = last_judged(tree) else { fail "no landing on ${TRUNK} is known, so none owes a table" }
+    if !last.stands_told().is_empty() { println(last.stands_told()) }
+    println("    ${put_of_last(tree) catch why -> "!! ${why}"}")
+    let kept = last.kept(tree)?
+    let lock = "${kept.at}/table.lock"
+    let _ = make_dirs(kept.at) catch { fail "${kept.at} could not be made" }
+    let lines = last.causes(tree)?
+    mut waits = false
+    mut made = false
+    while !made && table_wanted(kept.rows(), lines, again) {
+        if !lock_taken(lock, TABLE_MOST_S) {
+            if !waits { println("    the table of ${last.told()} is being made; it is waited for") }
+            waits = true
+            sleep(secs(10))
+            continue
+        }
+        let said = ran_apart(
+            tree,
+            "table",
+            last.after,
+            ["land", "table", "--table", "--base", last.before.of],
+        ) catch why -> why
+        lock_let_go(lock)
+        if kept.rows() == null { fail "the table of ${last.told()} was not made: ${said}" }
+        made = true
+    }
+    match table_by(kept.rows(), lines) {
+        .Refused(why) -> .Err(why),
+        .Holds(_) or .Asked -> match last.debt(tree, last.after, lines)? {
+            .Owed(why) -> .Err(why),
+            .Paid(said) -> .Ok(said),
+            .Unmade -> .Err("the table of ${last.told()} is not kept"),
+        },
+    }
+}
+
+/// How long making a table may take before another may, in seconds.
+const TABLE_MOST_S = 7200
+
+/// The proof cap when `--cap` is not given, in minutes: where the tree changes the code a compiler makes, it builds itself two or
+/// three times in a row, eight to ten minutes each over nothing, and a wait for runners comes before.
+const PROOF_MINUTES = 60
+
+/// In the composed tree: the compiler's own proof on two runners of its own, and beside it the suites the change owes, ALL in
+/// parallel across the runners, each judged beside the trunk's own verdict. One own avra3 path is named by the composed tip, so a
+/// runner builds it once and every later suite there reuses it. Whatever one of them refuses, the rest go on, so one landing says everything that is owed.
+fn land_row(args: CliResult) -> Result<string, string> {
+    let base = args.option("base")
+    if base.is_empty() { fail "--row needs --base <the trunk commit judged against>" }
+    let cap = cap_ms(args.option("cap"))?
+    let budget = runner_budget(args.option("runners"))?
+    // a line written wrong is known before anything runs
+    let _ = causes_between(".", base, "HEAD")?
+    let owed = suites_owed(base)?
+    lands_here().set(true)
+    let proof_at = LandProofAt {}
+    let kept = land_kept(".", WispCommit(base))
+    let proof_refused: Cell<string> = Cell.new("")
+    let tip = git_told(["rev-parse", "HEAD"])?
+    let ended: Cell<bool> = Cell.new(false)
+    let proved = spawn proof_run(tip, args.has_flag("dry"), kept, proof_refused, ended, proof_at)
+    // it needs the most room, so it has its runners before the many that need less
+    let looked = now_ms()
+    let seated: Cell<int?> = Cell.new(null)
+    let watching = spawn proof_seated(looked, ended, proof_at, seated)
+    while now_ms() - looked < SEATED_FIRST_MS && !ended.get() && seated.get() == null { sleep(ms(200)) }
+    let suites = suites_judged(
+        owed,
+        base,
+        tip,
+        budget,
+        cap,
+        () -> seated_told(seated.get(), ended.get()),
+    )
+    watching.cancel()
+    put_off_at(".", suites.put_off)
+    if suites.expired { proved.cancel() }
+    let _ = proved.await catch _c -> 0
+    let again = begun_again([proof_at.kept_half(), proof_at.empty_half()])
+    let refused = every_refusal([proof_refused.get(), suites.refused])
+    if !refused.is_empty() { fail "${refused}${again}" }
+    .Ok(
+        "${suites.said}${if kept?.other_code() ?? false { "; ${first_judged()}" } else { "" }}${again}",
+    )
+}
+
+/// What a landing says where its tree changes the code a compiler makes.
+fn first_judged() -> string { "THIS TREE CHANGES THE CODE A COMPILER MAKES: the suites were judged by the first compiler of it, which is code of the trunk's, and ${SETTLED_SPECS.length} specs by the last, which is code of its own" }
+
+/// The suites that the commit here owes beside the trunk's `asked`, alone: a batch asks for them once it is joined, and hears of
+/// every red one long before it lands. A landing of the same files takes what is green and runs the others again.
+fn suites_alone(asked: string, runners: string, minutes: string) -> Result<string, string> {
+    let cap = cap_ms(minutes)?
+    let budget = runner_budget(runners)?
+    let base = trunk_under(asked)?
+    let lane = RemoteLane.here()?
+    let suites = suites_judged(
+        suites_owed(base)?,
+        base,
+        git_told(["rev-parse", "HEAD"])?,
+        budget,
+        cap,
+    )
+    if suites.expired { println("    ${runs_ended(lane)}") }
+    if suites.refused.is_empty() { .Ok(suites.said) } else { .Err(suites.refused) }
+}
+
+/// All that refuses a landing of what its `parts` say, each on lines of its own; empty where none does.
+export fn every_refusal(parts: List<string>) -> string { parts.filter(!it.is_empty()).join("\n  and ") }
+
+/// The packages a landing owes the suites of, how many test files each has, how many files of the change owe none, and the
+/// packages each is built of mostly the same sources as.
+type LandOwed = { names: List<string>, files: List<int>, changed: int, alike: Map<string, List<string>> }
+
+/// Those of the commit here past `base`.
+fn suites_owed(base: string) -> Result<LandOwed, string> {
+    let owed = owed_since(base)?
+    mut counts: List<int> = []
+    for p in owed.suites {
+        match suite_files(RemotePackage(p)) {
+            .Ok(n) -> counts.push(n),
+            .Err(why) -> { fail "counting ${p}'s test files: ${why}" },
+        }
+    }
+    .Ok(LandOwed { names: owed.suites, files: counts, changed: owed.files, alike: owed.alike })
+}
+
+/// What the suites of a landing came to: what is said where all hold, all that is refused, whether their time ran out, each that was
+/// judged, and the files green before that are to be looked at again.
+type LandSuites = {
+    said: string,
+    refused: string,
+    expired: bool,
+    each: List<LandSuite> = [],
+    put_off: List<SpecLook> = [],
+}
+
+/// Every suite of `owed` run, each beside the trunk's own verdict, over `budget` runners at the most, or of each package the files
+/// `looks` alone, judged by themselves: one that is red ends no other. A shared progress line is said every 30 s, and what still runs at `cap` is stopped.
+fn suites_judged(
+    owed: LandOwed,
+    base: string,
+    tip: string,
+    budget: int,
+    cap: int,
+    beside: fn() -> string = () -> "",
+    looks: Map<string, List<string>> = {},
+) -> LandSuites {
+    let names = owed.names
+    if names.is_empty() {
+        return LandSuites {
+            said: "no affected suites: ${owed.changed} changed file(s) owe none",
+            refused: "",
+            expired: false,
+        }
+    }
+    let files = owed.files.sum() ?? 0
+    let across = [budget, files].min()!
+    println(
+        "    running ${names.length} affected package(s), ${files} file(s) in one line, over up to ${across} runner(s)",
+    )
+    let own = landing_own(tip)
+    let taken: Cell<List<RemoteName>> = Cell.new([])
+    let retries: Cell<int> = Cell.new(0)
+    let done: Cell<List<string>> = Cell.new([])
+    let reports: Cell<List<LandSuite>> = Cell.new([])
+    let wrong: Cell<List<string>> = Cell.new([])
+    let stopped: Cell<bool> = Cell.new(false)
+    let expired: Cell<bool> = Cell.new(false)
+    let stuck: Cell<string> = Cell.new("")
+    let idle: Cell<bool> = Cell.new(false)
+    let line = RemoteLine { coming: Cell.new(names), alike: owed.alike, looks: looks }
+    let working = spawn line_judged(line, across, taken, retries, own)
+    let tasks = [spawn suite_run(name, line, taken, budget, retries, own, base, done, reports, wrong, expired) for name in names]
+    let watch = spawn watch_progress(
+        now_ms(),
+        stopped,
+        cap,
+        (elapsed) -> {
+            let finished = done.get()
+            let remaining = [n for n in names if !finished.contains(n)]
+            let going = progress_line(
+                finished.length,
+                names.length,
+                "package(s)",
+                "still running",
+                remaining,
+                elapsed,
+            )
+            let held = taken.get().length
+            stuck.set(line.stuck(remaining, rounds_out().get(), idle))
+            if !stuck.get().is_empty() {
+                expired.set(true)
+                println("    !! ${stuck.get()}")
+                false
+            } else if elapsed >= cap {
+                expired.set(true)
+                println(
+                    "    … ${duration_text(cap)}: proof exceeded ${cap / 60000} minutes after ${finished.length}/${names.length} package(s), holding ${held}/${across} runner(s); stopping the rest",
+                )
+                false
+            } else {
+                println("    ${going}; holding ${held}/${across} runner(s)")
+                true
+            }
+        },
+        tasks.concat([working]),
+    )
+    for t in tasks {
+        let _ = t.await catch _c -> 0
+    }
+    let _ = working.await catch _c -> 0
+    stopped.set(true)
+    watch.cancel()
+    println("    spent ${retries_word(retries.get())} on the runners")
+    // the record is of landings alone
+    if looks.is_empty() { println("    ${fullness_kept(fullness_path(), short(tip), "${line.told()}${beside()}")}") }
+    let twice = twice_told(line.twice.get(), files)
+    if !twice.is_empty() { println("    ${twice}") }
+    let late = if !stuck.get().is_empty() { "${stuck.get()}; the trunk is unchanged" } else if expired.get() { "the proof exceeded ${cap / 60000} minutes after ${done.get().length} of ${names.length} affected package(s); the trunk is unchanged" } else { "" }
+    let reds = wrong.get()
+    let red = if reds.is_empty() { "" } else { "${reds.length} of ${names.length} affected package(s) refused:\n    ${reds.join("\n    ")}" }
+    let all = [r for rep in reports.get() for r in rep.runs]
+    LandSuites {
+        said: "all ${reports.get().length} affected package(s) green: ${counted(all)}",
+        refused: every_refusal([late, red]),
+        expired: expired.get(),
+        each: reports.get(),
+        put_off: line.put_off.get(),
+    }
+}
+
+/// How full the places of each landing were, a line for each, the last one last.
+fn fullness_path() -> string { joined_path(dir_of(timing_path()), "landings.tsv") }
+
+/// `told` of the landing of `tip` kept as the last line at `path`, and said beside the line before it.
+export fn fullness_kept(path: string, tip: string, told: string) -> string {
+    let last = (text_at(path) ?? "").trim().split("\n").last() ?? ""
+    let _ = added_or_told(path, "${tip}\t${told}\n")
+    if last.is_empty() { told } else { "${told}\n    the landing before, ${last.split("\t").join(": ")}" }
+}
+
+/// One suite's whole run in its own task: prints its line as soon as it ends, and records it for the final verdict and
+/// the progress ticker.
+fn suite_run(
+    name: string,
+    line: RemoteLine,
+    taken: Cell<List<RemoteName>>,
+    budget: int,
+    retries: Cell<int>,
+    own: string,
+    base: string,
+    done: Cell<List<string>>,
+    reports: Cell<List<LandSuite>>,
+    wrong: Cell<List<string>>,
+    expired: Cell<bool>,
+) -> int {
+    let outcome = land_suite(
+        RemotePackage(name),
+        line,
+        taken,
+        budget,
+        retries,
+        own,
+        WispCommit(base),
+    )
+    line.comes_no_more(name)
+    let root = RemoteLane.here() catch null
+    if expired.get() { return 0 }
+    match outcome {
+        .Err(why) -> {
+            println("    ✗ ${pad_right(name, 18)} ${why}")
+            if root != null { verdict_said(root!.root, name, "refused\t${why}") }
+            wrong.push("${name}: ${why}")
+        },
+        .Ok(rep) -> {
+            if root != null {
+                verdict_said(
+                    root!.root,
+                    name,
+                    "${if rep.verdict is .Ok { "holds" } else { "refused" }}\t${rep.counts}",
+                )
+            }
+            match rep.verdict {
+                .Ok(_) -> {
+                    println("    ✓ ${pad_right(name, 18)} ${rep.counts}")
+                    let red = rep
+                        .runs
+                        .any(
+                            (r) -> match r.verdict {
+                                .Ran(failed, _) -> failed > 0,
+                                .Broke(_) -> true,
+                                .NotHost -> false,
+                            },
+                        )
+                    if red { println("      ${rep.note}") }
+                },
+                .Err(why) -> {
+                    println("    ✗ ${pad_right(name, 18)} ${rep.counts}\n${why}")
+                    wrong.push("${name}: ${why}")
+                },
+            }
+            reports.push(rep)
+        },
+    }
+    done.push(name)
+    0
+}
+
+/// The runners a proof has: the one that builds over what is kept, and the one that builds over nothing; and those either stood still on.
+type LandProofAt = { kept: Cell<RemoteName?> = Cell.new(null), empty: Cell<RemoteName?> = Cell.new(null), kept_stilled: Cell<RemoteName?> = Cell.new(null), empty_stilled: Cell<RemoteName?> = Cell.new(null) }
+
+/// A half of a proof: what it is called, the runner it stood still on, and the one it ran on last.
+export type LandHalf = { called: string, stilled: RemoteName?, on: RemoteName? }
+
+impl LandHalf {
+    /// Where it went after it stood still.
+    fn went() -> string { if self.on == null || self.on == self.stilled { "no other runner took it" } else { "was begun again on ${self.on!.of}" } }
+}
+
+/// What a landing's last words say of the `halves` that stood still and were begun again, each on a line of its own; empty where none was.
+export fn begun_again(halves: List<LandHalf>) -> string {
+    ["\n  ${h.called} STOOD STILL on ${h.stilled!.of} and ${h.went()}" for h in halves if h.stilled != null]
+        .join("")
+}
+
+const KEPT_HALF = "the proof's half over what is kept"
+
+const EMPTY_HALF = "the proof's half over nothing"
+
+impl LandProofAt {
+    fn kept_half() -> LandHalf { LandHalf { called: KEPT_HALF, stilled: self.kept_stilled.get(), on: self.kept.get() } }
+
+    fn empty_half() -> LandHalf { LandHalf { called: EMPTY_HALF, stilled: self.empty_stilled.get(), on: self.empty.get() } }
+
+    /// Whether it has both.
+    fn seated() -> bool { self.kept.get() != null && self.empty.get() != null }
+}
+
+/// How long the suites wait for the proof to have its runners, in milliseconds.
+const SEATED_FIRST_MS = 90000
+
+/// How long the proof looked for its runners since `looked`, in milliseconds, set in `seated` as it has both.
+fn proof_seated(looked: int, ended: Cell<bool>, at: LandProofAt, seated: Cell<int?>) {
+    while !ended.get() && !at.seated() { sleep(ms(200)) }
+    if at.seated() { seated.set(now_ms() - looked) }
+}
+
+/// What the record of a landing says of its proof's wait for a runner, `seated` ms long; nothing of one that `ended` and asked for none.
+export fn seated_told(seated: int?, ended: bool) -> string {
+    if seated != null { return "; its proof waited ${seated! / 1000} s for a runner" }
+    if ended { "" } else { "; its proof had no runner yet" }
+}
+
+/// The compiler's own proof in its own task, beside the suites: why it refused is left in `refused`, empty where it holds.
+fn proof_run(
+    tip: string,
+    dry: bool,
+    kept: LandKept?,
+    refused: Cell<string>,
+    ended: Cell<bool>,
+    at: LandProofAt,
+) -> int {
+    match compiler_proof_run(tip, dry, kept, at) { .Ok(_) -> {}, .Err(why) -> refused.set(why) }
+    ended.set(true)
+    0
+}
+
+/// The composed tree's compiler proven on two runners at once: on the one built by the trunk's, and by itself until two come out
+/// the same; on the other built over nothing until it makes itself, and that and all it answered held to what the first comes
+/// to. A few specs are judged by it on a third while the two still build. Where one of the two refuses, the others are stopped.
+/// What it came to stands on the second until the trunk does at `tip`, when it is put (`commands/land_put.av`). Sources proven
+/// before are not proven again while that still stands there, or the pool answers the very compiler it came to.
+fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt) -> Result<
+    bool,
+    string,
+> {
+    let key = settled_key(tip)?
+    let before = proof_before(
+        kept?.stored(),
+        kept?.llvm ?? "",
+        (held) -> claimed(held, WispCommit(tip), dry),
+        (held) -> answers_proven(held, key),
+    )
+    if before.said() != "" { println("    the compiler's proof: ${before.said()}") }
+    if before.stands() { return .Ok(true) }
+    let line = proof_line(tip, dry)
+    let first = kept_line(tip)
+    // what an earlier proof left is never taken for this one's
+    for left in [PEAKS, COMPILERS_MADE, PROVEN_BY] { let _ = remove(left) }
+    println(
+        "    the compiler's proof: it builds itself, over the trunk's store and over nothing, on two runners at once, and a third judges ${SETTLED_SPECS.length} specs by it as soon as it stands${if dry { ", and what it answered is put in a pool that stands in for the real one" } else { "" }}",
+    )
+    let over = (line: string, at: Cell<RemoteName?>) -> RemoteAsked {
+        on: null,
+        room: RemoteRoom.Whole,
+        store: tree_store(),
+        line: line,
+        reads: false,
+        with_commit: "",
+        verbose: true,
+        at: at,
+        readied: (runner, token) -> first_made(runner, token, tip),
+    }
+    let over_kept = over(first, at.kept) with { quiet: RemoteQuiet { called: KEPT_HALF }, stilled: at.kept_stilled }
+    let over_nothing = over(line, at.empty) with { quiet: RemoteQuiet { called: EMPTY_HALF }, stilled: at.empty_stilled }
+    let handing = spawn handed_over(over_kept, over_nothing, proof_key_of(tip))
+    let over_judged = over(beside_line(tip), Cell.new(null)) with { room: RemoteRoom.Helper, readied: (runner, _token) -> handed_to(runner.name, at.kept.get(), made_key_of(tip)) }
+    let judging = spawn judged_beside(over_judged, over_kept, over_nothing, tip)
+    let status = over_nothing.ran().of
+    let whole = over_kept.done.get()
+    // nothing is left to hand to where the build over nothing has refused
+    if !whole { over_kept.stop() }
+    let unhanded = handing.await catch _c -> ""
+    let _ = judging.await catch _c -> false
+    let why = run_refused(
+        "the compiler's proof over nothing",
+        status,
+        over_nothing.error.get(),
+        "the compiler does not hold over nothing (status ${status}): ${line}; the trunk is unchanged",
+    )
+    // the one that refused first is why, and the other was stopped for it
+    if !unhanded.is_empty() && whole { fail unhanded }
+    if !why.is_empty() { fail why }
+    let held = kept?.peaks_from(".") ?? ""
+    if !held.is_empty() { println("    the compiler's memory: ${held}") }
+    kept?.made_from(".")
+    let on = at.empty.get()
+    if on == null { return .Ok(true) }
+    let held = LandStore {
+        tip: WispCommit(tip),
+        on: on!,
+        sum: "",
+        llvm: (text_at(PROVEN_BY) ?? "").trim(),
+    }
+    kept?.stores(held)
+    let put = proved_put(on!, key, tip)
+    if !put.sum.is_empty() { kept?.stores(held with { sum: put.sum }) }
+    if !put.wrong.is_empty() { println("    ${put.wrong}") }
+    .Ok(true)
+}
+
+/// The compiler the proof of `tip` came to on the runner `on` put into the pool as `key`'s, whatever becomes of the landing: every
+/// runner that wants that key lays it from then on.
+fn proved_put(on: RemoteName, key: string, tip: string) -> OwnPut {
+    let runner = Runner.named(on) catch why -> { return OwnPut { sum: "", wrong: "!! the compiler proven DID NOT GO INTO THE POOL: ${why}" } }
+    runner.own_put(key, OwnMade.Settled, put_name(tip))
+}
+
+/// The compiler that makes itself over what is kept, and the graph of its build, handed as `key` from the runner `from` made them on
+/// to whichever has the build over `nothing`, for as long as that runs: why there is nothing to hand, `nothing` stopped for it;
+/// empty where it went.
+fn handed_over(from: RemoteAsked, nothing: RemoteAsked, key: string) -> string {
+    let status = from.ran().of
+    let why = run_refused(
+        "the compiler's proof",
+        status,
+        from.error.get(),
+        "the compiler does not make itself over what is kept (status ${status}): ${from.line}; the trunk is unchanged",
+    )
+    if !why.is_empty() {
+        nothing.stop()
+        return why
+    }
+    let lost = handed_while(from, nothing, key)
+    if lost.is_empty() { return "" }
+    nothing.stop()
+    "the compiler's proof could not be held together: ${lost}"
+}
+
+/// What `from` keeps as `key` handed to whichever runner has the build over `nothing`, for as long as that runs: why it could not
+/// be, after `HANDED_TRIES`; empty where it went.
+fn handed_while(from: RemoteAsked, nothing: RemoteAsked, key: string) -> string {
+    mut had: RemoteName? = null
+    mut tries = 0
+    // a runner that is replaced has nothing of it, so whichever runs it now is asked for anew
+    while !nothing.done.get() {
+        let on = nothing.at.get()
+        if on != null && on != had {
+            match handed_to(on!, from.at.get(), key) {
+                .Ok(_) -> {
+                    had = on
+                    tries = 0
+                },
+                .Err(said) -> {
+                    tries = tries + 1
+                    println("    the compiler's proof: ${said}")
+                    if tries == HANDED_TRIES { return said }
+                },
+            }
+        }
+        sleep(ms(500))
+    }
+    ""
+}
+
+/// The specs of a proof judged on a runner of their own by the first compiler `from` makes, as soon as that stands, and that
+/// compiler handed to the build over `nothing`, which judges them itself where it comes to another or hears of none in time:
+/// whether they were. Ended with that build, however far it came.
+fn judged_beside(beside: RemoteAsked, from: RemoteAsked, nothing: RemoteAsked, tip: string) -> bool {
+    while !keeps(from, made_key_of(tip)) {
+        if nothing.done.get() { return false }
+        sleep(secs(3))
+    }
+    let watching = spawn ended_with(beside, nothing)
+    let status = beside.ran().of
+    watching.cancel()
+    if nothing.done.get() { return false }
+    if status != 0 {
+        println(
+            "    the specs judged beside the proof's builds ended by ${status}: they are judged after them",
+        )
+        return false
+    }
+    handed_while(beside, nothing, judged_key_of(tip)).is_empty()
+}
+
+/// Whether the runner `asked` is on keeps the compiler `key`.
+fn keeps(asked: RemoteAsked, key: string) -> bool {
+    let on? = asked.at.get() else { return false }
+    let runner = Runner.named(on) catch _why -> { return false }
+    runner.store_has(key)
+}
+
+/// `beside` stopped once `nothing` has ended.
+fn ended_with(beside: RemoteAsked, nothing: RemoteAsked) -> bool {
+    while !nothing.done.get() { sleep(ms(500)) }
+    beside.stop()
+    true
+}
+
+/// How many times what one runner of a proof hands another is sent before that is given up.
+const HANDED_TRIES = 5
+
+/// What `from` keeps as `key` put on the runner `on`.
+fn handed_to(on: RemoteName, from: RemoteName?, key: string) -> Result<bool, string> {
+    let holder? = from else { fail "the runner that built over what is kept is gone" }
+    (Runner.named(on)?).store_from(Runner.named(holder)?, key)
+}
+
+/// The first compiler of the tree that lands as `tip` made or handed over on the proof's `runner`, and how long that took said:
+/// the suites wait for the same one.
+fn first_made(runner: Runner, token: RemoteToken, tip: string) -> Result<bool, string> {
+    println(
+        "    the tree's first compiler: made once by the trunk's, for the proof and every suite; ${runner.name.of} has it first",
+    )
+    let began = now_ms()
+    let stands = first_stands(runner, token, tip)?
+    if stands { println("    the tree's first compiler stands after ${duration_text(now_ms() - began)}") }
+    .Ok(stands)
+}
+
+/// Why the run `name` of a landing refuses it: `verdict` where it ended by a status of its own that is not 0, and what kept it
+/// from one where something did. Empty where it ended by 0, whatever else was lost of it.
+export fn run_refused(name: string, status: int, lost: string, verdict: string) -> string {
+    if status == 0 { "" } else if lost.is_empty() { verdict } else { "${name} could not run: ${lost}" }
+}
+
+/// What the last compiler of a proof judges, which no suite is judged by: a spec of what reads a program, of what keeps its
+/// answers, and of what serves over a socket.
+const SETTLED_SPECS: List<string> = [
+    "std-avra/src/tests/package_spec.av",
+    "std-engine/src/tests/engine_spec.av",
+    "std-http/src/tests/server_components_spec.av",
+]
+
+/// What judges them by the compiler at `compiler`, from the tree's root, over the store that `s` names.
+fn settled_line(compiler: string) -> string {
+    let each = ["(cd packages/${s.split("/")[0]} && ${SpecJudge.Avra3.line(s.split("/").drop(1).join("/"), false, "avra2", "..", "\$PWD/../../${compiler}")})" for s in SETTLED_SPECS]
+    "export AVRA_MACHINE_STORE_DIR=\"\$s\"; ${each.join(" && ")}"
+}
+
+/// What the half of the proof of `tip` over what is kept is handed on as.
+fn proof_key_of(tip: string) -> string { "proof-${tip}" }
+
+/// What the first compiler made in that half is handed on as, and what that is handed on as once it has judged the specs.
+fn made_key_of(tip: string) -> string { "proof-made-${tip}" }
+
+fn judged_key_of(tip: string) -> string { "proof-judged-${tip}" }
+
+/// Where a proof leaves the first compiler it makes over what is kept, where it leaves the last it makes over nothing, and where
+/// the one that judges the specs beside them lies.
+const FIRST_MADE = "build/proved/avra3-1"
+
+const MADE_OVER_NOTHING = "build/proved/avra3-empty"
+
+const JUDGES_BESIDE = "build/judged/avra3"
+
+/// What builds the composed tree's compiler over what is kept until it makes itself, and keeps that one and the graph of its build
+/// to be handed to the runner that builds over nothing. The first it makes is kept to be handed on while the next is built.
+export fn kept_line(tip: string) -> string {
+    // one an earlier proof left there is not taken for this one's
+    let first = "find build/proved -delete 2>/dev/null; ( until [ -x ${FIRST_MADE} ]; do sleep 1; done; ${kept_put(made_key_of(tip), FIRST_MADE)} ) & w=\$!"
+    let proven = "./wisp2 prove kept --compiler ${landing_own(tip)}/avra3 --hands \"\$d\" && { ${kept_put(proof_key_of(tip), "\$d/avra3", "\$d/engine3")}; }"
+    "export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; d=\"\$TMPDIR/handed\"; ${first}; ${proven}; e=\$?; if [ \$e -eq 0 ]; then wait \$w; else kill \$w 2>/dev/null; fi; exit \$e"
+}
+
+/// What judges the specs of a proof by the first compiler made over what is kept, as that is handed here, over this runner's own
+/// store, and keeps that compiler as the one that judged them.
+export fn beside_line(tip: string) -> string {
+    let judged = clocked("the specs judged beside the builds", "(${settled_line(JUDGES_BESIDE)})")
+    "export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; s=\"\$AVRA_MACHINE_STORE_DIR\"; ${kept_laid(made_key_of(tip), JUDGES_BESIDE)} && ${judged} && { ${kept_put(judged_key_of(tip), JUDGES_BESIDE)}; }"
+}
+
+/// What has the last compiler of a proof judge the specs, but where the very same file judged them beside its builds.
+export fn judged_line(tip: string) -> string {
+    let after = clocked(
+        "the specs judged by the last compiler",
+        "(${settled_line(MADE_OVER_NOTHING)})",
+    )
+    "{ if cmp -s \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${judged_key_of(tip)}/avra3\" ${MADE_OVER_NOTHING}; then echo \"    the specs were judged beside the builds, by the very compiler they came to\"; else ${after}; fi; }"
+}
+
+/// How long the build over nothing waits, once it is made, for what it is held to, in seconds: the other half of the proof builds
+/// the same compiler as often as it does, over no less.
+const HELD_WITHIN = 1200
+
+/// What holds the compiler made over nothing to the one made over what is kept, as that is handed here: the same file, and each
+/// question that stands in both builds answered alike.
+export fn held_line(tip: string) -> string {
+    let made = MADE_OVER_NOTHING
+    let at = "h=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${proof_key_of(tip)}\"; n=0"
+    let waited = "while [ ! -x \"\$h/avra3\" ]; do [ \$n -lt ${HELD_WITHIN} ] || { echo \"what was built over what is kept did not come within ${HELD_WITHIN} s\" >&2; exit 1; }; [ \$((n % 60)) -ne 59 ] || echo \"    what was built over what is kept is waited for since \$((n + 1)) s\"; sleep 1; n=\$((n + 1)); done"
+    let same = "cmp \"\$h/avra3\" ${made} >&2 || { echo \"over nothing the compiler comes to another file than over what is kept\" >&2; exit 1; }"
+    let alike = "AVRA_STD=\"\$PWD/packages\" AVRA_MACHINE_STORE_DIR=\"\$h\" ${made} --compare \"\$s\" \"\$PWD/${PACKAGE}\""
+    "{ ${at}; ${waited}; ${clocked("the comparison with what was built over what is kept, waited for \$n s,", "${same}; ${alike}")}; }"
+}
+
+/// `line` run, and how long it took said as `what` where it holds.
+fn clocked(what: string, line: string) -> string { "{ t=\$(date +%s); { ${line}; } && echo \"    ${what} took \$((\$(date +%s) - t)) s\"; }" }
+
+/// What proves the composed tree's compiler over nothing, held to the one made over what is kept, then judges a few
+/// specs by it where it did not judge them already: what the first compiler made is what every suite is judged by, and the two are one file unless the tree changes
+/// the code a compiler makes. The compiler and its store are left where the put takes them from, the compiler last, so what stands
+/// there was proven whole, and the commit is claimed for it: from then on no runner begins to build what is about to be put. Every
+/// build of it is under the ceiling a round's is, which the line names, so the tree that is proven need not. Where nothing is to
+/// land it is put at once, and both the pool and what the runner gives of it stand apart from the real ones.
+export fn proof_line(tip: string, dry: bool = false) -> string {
+    let apart = if dry { "export WARM_POOL=\"\$TMPDIR/pool\" WARM_TRUNKS=\"\$TMPDIR/trunks\"; mkdir -p \"\$WARM_POOL\" \"\$WARM_TRUNKS\"; " } else { "" }
+    "${apart}export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; p=\"${put_at(tip)}\"; s=\"\$p/store\"; find \"\$p\" -delete 2>/dev/null; mkdir -p \"\$p\" ${dir_of(PROVEN_BY)}; ${LLVM_TOLD} > ${PROVEN_BY}; ./wisp2 prove empty --compiler ${landing_own(tip)}/avra3 --leaves \"\$s\" && ${held_line(tip)} && ${judged_line(tip)} && cp -p ${MADE_OVER_NOTHING} \"\$p/avra3.next\" && mv \"\$p/avra3.next\" \"\$p/avra3\"${if dry { " && ${put_line(tip, tip)}" } else { " && { ${soon_line(tip, tip)} || echo '!! NOT CLAIMED, so a runner may build this compiler before it is put'; }" }}"
+}
+
+/// The landing table on one runner of its own, its table printed in the land log either way: the compiler of `base` and
+/// the composed tree's own avra3 built there and every edit timed beside the other, judged by the landing gate with the
+/// branch's `Cost:` lines. Refuses a row past its limit without a line of its own. The rows of a table made before of these two
+/// trees are judged by the lines the branch has now, and it is made again only where a clock of it is past its limit. One that is
+/// made is made over what the pool holds of both compilers.
+fn landing_table_run(base: string, cause: string, kept: LandKept) -> Result<bool, string> {
+    match table_by(kept.rows(), cause) {
+        .Holds(said) -> {
+            println(
+                "    the landing table: made before of these two trees, and judged by the lines the branch has now",
+            )
+            if !said.is_empty() { println(said) }
+            return .Ok(true)
+        },
+        .Refused(why) -> { fail "${why}\n${table_refusal(1)}" },
+        .Asked -> {},
+    }
+    let tip = kept.proven()?.of ?? ""
+    let line = table_line(base, cause, tip)
+    println(
+        "    the landing table: the before and the after compilers side by side on one runner${if tip.is_empty() { "" } else { ", each over what it answered as it was proven" }}",
+    )
+    // the rows of an earlier table are never taken for this one's
+    let _ = remove(TABLE_ROWS)
+    let asked = RemoteAsked {
+        on: null,
+        room: RemoteRoom.Whole,
+        store: tree_store(),
+        line: line,
+        reads: false,
+        with_commit: base,
+        verbose: true,
+    }
+    let status = asked.ran().of
+    kept.rows_from(".")
+    let why = run_refused("the landing table", status, asked.error.get(), table_refusal(status))
+    if why.is_empty() { .Ok(true) } else { .Err(why) }
+}
+
+/// What makes the table of the tree here beside `base`, judged by the `Cost:` lines `cause`; `tip` the commit the pool holds its
+/// compiler as, empty where it holds none. The tree here may be of a landing before this one, so its own tool is asked whether it
+/// knows that word, and where it does not the table is made without.
+export fn table_line(base: string, cause: string, tip: string) -> string {
+    let proven = if tip.is_empty() { "" } else { " \$(./wisp2 measure --help | grep -q -e --proven && echo --proven ${tip})" }
+    let because = if cause.is_empty() { "" } else { " --because ${shell_quoted(cause)}" }
+    "export ${BUILD_CEILING}; ./wisp2 measure landing --before ${base}${proven}${because}"
+}
+
+/// Why a landing table that ended by `status` refuses: a row of it, or that there is none.
+export fn table_refusal(status: int) -> string {
+    if status == 1 {
+        "the landing table refused, by the row it says: one past its limit needs a `Cost:` line of its own in the branch's commit messages, as the row's words give it, in what landed or in what lands next"
+    } else {
+        "no landing table was made (status ${status}), so no row was judged: its own last words say why"
+    }
+}
+
+/// `text` as one word of a shell line.
+export fn shell_quoted(text: string) -> string { "'${text.replace("'", "'\"'\"'")}'" }
+
+fn lines_of(text: string) -> List<string> { text.trim().split("\n").filter(!it.is_empty()) }
+
+/// How many lines one of the lowering tables holds on the tree at `ref`. A table absent from that tree counts as none.
+export fn tables_at(at: string, ref: string) -> Result<List<int>, string> {
+    mut counts: List<int> = []
+    for file in LOWERING_TABLES {
+        let shown = git_at(at, ["show", "${ref}:${file}"])?
+        counts.push(if shown.ok { line_count(shown.out) } else { 0 })
+    }
+    .Ok(counts)
+}
+
+/// How many lines `text` holds: newline-terminated lines, plus a final line that has no newline of its own. `split`
+/// drops a trailing empty segment, so its count is exactly the lines.
+export fn line_count(text: string) -> int { text.split("\n").length }
+
+/// The lowering tables the composed batch grew beyond the trunk, with the branch and count on the composed tree
+/// after each branch that raised the table's count.
+export fn table_growth(before: List<int>, steps: List<ComposedTables>) -> List<TableGrowth> {
+    if steps.is_empty() { return [] }
+    let after = steps.last()!.counts
+    mut growth: List<TableGrowth> = []
+    for i in 0..before.length {
+        if after[i] <= before[i] { continue }
+        mut grew: List<BranchGrowth> = []
+        mut previous = before[i]
+        for step in steps {
+            if step.counts[i] > previous {
+                grew.push(BranchGrowth { label: step.label, count: step.counts[i] })
+            }
+            previous = step.counts[i]
+        }
+        growth
+            .push(
+                TableGrowth {
+                    file: LOWERING_TABLES[i],
+                    before: before[i],
+                    after: after[i],
+                    grew: grew,
+                },
+            )
+    }
+    growth
+}
+
+/// A land driver built from a tree that does not contain `base` runs old land rules: refuse it before it judges the
+/// batch by a stale baseline record (the L10 false alarm ran a lane's wisp2 built before the trunk's fix).
+export fn driver_base_error(built: string, base: string) -> Result<string, string> {
+    let head = git_trim_at(built, ["rev-parse", "HEAD"])?
+    let ancestor = git_at(built, ["merge-base", "--is-ancestor", base, "HEAD"])?
+    if ancestor.ok {
+        .Ok("")
+    } else {
+        .Err(
+            "this wisp2 was built from ${short(head)}, which does not contain the trunk base ${short(base)}; a stale land driver judges by old rules (such as the avra2 trunk baseline) — run a wisp2 built on a tree that contains the trunk",
+        )
+    }
+}
+
+/// One grown lowering table said with its trunk count, its composed count and the branches that grew it.
+export fn growth_words(growth: TableGrowth) -> string {
+    let grew = ["${b.label} (${b.count} lines)" for b in growth.grew].join(", ")
+    "${growth.file}: ${growth.before} lines on the trunk, ${growth.after} on the composed tree; grew on ${grew}"
+}
+
+fn short(sha: string) -> string { if sha.length > 10 { sha.substring(0, 10) } else { sha } }
+
+fn git_at(path: string, words: List<string>) -> Result<GitOut, string> {
+    let c = run_of("git", ["-C", path].concat(words))?
+    let o = match bounded(c) { .Ok(o) -> o, .Err(e) -> { fail e.describe().message } }
+    .Ok(GitOut { ok: o.exit is .Clean, out: o.out.stdout, err: o.out.stderr })
+}
+
+fn git_trim_at(path: string, words: List<string>) -> Result<string, string> {
+    let r = git_at(path, words)?
+    if !r.ok { fail "git ${words.join(" ")}: ${r.err.trim()}" }
+    .Ok(r.out.trim())
+}
+
+fn git_said_at(path: string, words: List<string>) -> string {
+    match git_trim_at(path, words) { .Ok(said) -> said, .Err(_) -> "" }
+}

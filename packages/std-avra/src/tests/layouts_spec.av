@@ -1,0 +1,68 @@
+// Layouts read off the new front end's types, each against the old compiler's rule for the same declaration.
+use @std.test.{same}
+use layouts.{AvraLaying, MARKS, avra_layout}
+use @std.syntax.{text_type}
+use types.{declared_types}
+use items.{read_file}
+
+/// The layout of each of `types` (written types), among the declarations `text` makes, spelled.
+fn laid(text: string, types: List<string>) -> string {
+    let d = declared_types([read_file(text).surface()])
+    let at = AvraLaying { laid: (n) -> d.laid.get(n), shape: (n) -> d.shapes.get(n)?.ty }
+    types.map((t) -> avra_layout(text_type(t, MARKS), at)?.spelled() ?? "none").join(" / ")
+}
+
+spec "layouts — the language's own types" {
+    then "scalars in registers, boxes counted, a nullable box its own pointer, a nullable scalar a pair" {
+        same(
+            laid(
+                "",
+                [
+                    "int",
+                    "bool",
+                    "float",
+                    "string",
+                    "List<int>",
+                    "int?",
+                    "string?",
+                    "fn(int) -> int",
+                    "Range",
+                ],
+            ),
+            "word / truth / real / box text / box list / maybe word / box text / box closure / fields(word, word)",
+        )
+    }
+}
+
+spec "layouts — declared types" {
+    then "a word enum, a value enum's counted bits, flat and boxed records, a one-field record its field" {
+        let text = "enum E {\n    a\n    b\n}\nenum V {\n    a(int)\n    b(string)\n    c\n}\ntype P = { x: int, y: bool }\ntype Q = { s: string }\ntype One = { n: int }"
+        same(
+            laid(text, ["E", "E?", "V", "P", "P?", "Q", "One", "Result<int, string>"]),
+            "word / word / tagged 2 / fields(word, truth) / box slot / box record / word / tagged 2",
+        )
+    }
+}
+
+spec "layouts — the edges" {
+    then "an enum carrying its own nullable counts it; a generic record and an enum of many words keep their boxes" {
+        let text = "enum Tree {\n    leaf\n    node(Tree?)\n}\ntype G<T> = { x: T }\nenum Pair {\n    two(int, int)\n}"
+        same(
+            laid(text, ["Tree", "G<int>", "Pair", "Tree?"]),
+            "tagged 2 / box record / box enum / tagged 2",
+        )
+    }
+    then "a nullable of a named type is a nullable of what it stands over, each absence its own, a generic name over its arguments" {
+        let text = "type Name = string?\ntype Same = Name\nenum E {\n    a\n    b\n}\ntype F = E\ntype P = { x: int, y: bool }\ntype Q = P\ntype Opt<T> = T?\ntype Rows<T> = List<T>"
+        same(
+            laid(text, ["Same", "Name?", "Same?", "F?", "Q?", "Opt<int>", "Rows<int>"]),
+            "box text / maybe box text / maybe box text / word / box slot / maybe word / box list",
+        )
+    }
+    then "a named type is laid out as what it stands over; one standing over itself has none" {
+        same(
+            laid("type Id = int\ntype Name = string?\ntype Loop = Loop", ["Id", "Name", "Loop"]),
+            "word / box text / none",
+        )
+    }
+}

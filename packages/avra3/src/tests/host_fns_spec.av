@@ -1,0 +1,106 @@
+// A host fn's name in a real link: the program's own C calls it, and nobody else's C may be answered by it.
+use tested.{standing}
+use work.{placed}
+use image.{image}
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.link.{LinkKind}
+use @std.path.{dir_of}
+use @std.process.{cmd, tool_at}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+let _ = standing()
+
+/// The package `p`'s manifest, beside the package `@c/other`.
+const MANIFEST_TEXT: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@c/other\" = { path = \"other\" }\n"
+
+/// `@c/other`'s, whose C asks the link for `asked`.
+const OTHER: Map<string, string> = {
+    "other/avra.toml": "[package]\nname = \"@c/other\"\nversion = \"0.0.1\"\n\n[lib]\nname = \"c-other\"\npath = \"src/other.av\"\n",
+    "other/src/other.av": "extern fn other_through(n: i32) -> i32\n\nexport fn through(n: int) -> int { other_through(n) }\n",
+    "other/src/c/other.c": "int asked(int n);\nint other_through(int n) { return asked(n); }\n",
+}
+
+/// The one store every case works over: what they share is worked out once.
+once fn kept() -> EngineMemoryStore { memory_store() }
+
+/// What building and running the package `p` of the files `files` comes to: what it prints, or the first line of why it
+/// has no image.
+fn built(files: Map<string, string>) -> string {
+    ctx engine = Engine.opened(kept(), definitions())
+    let root = "/tmp/avra3-host-fns-${this_process()}-${now_ms()}"
+    for path, text in files {
+        let _ = make_dirs("${root}/${dir_of(path)}") catch ""
+        let _ = write_text("${root}/${path}", text) catch ""
+    }
+    let said = match placed(root, standing().std) {
+        .Err(why) -> "not placed: ${why}",
+        .Ok(_) -> match image("p", "src/main.av", LinkKind.Development) {
+            .Err(why) -> why.told().split("\n").first() ?? "",
+            .Ok(at) -> printed(in_force().on_disk(at) ?? ""),
+        },
+    }
+    let _ = removed_tree(root)
+    said
+}
+
+/// What the program at `path` prints.
+fn printed(path: string) -> string {
+    match cmd(tool_at("p", path), []).outcome() {
+        .Ok(o) -> o.out.stdout.trim(),
+        .Err(_) -> "did not run",
+    }
+}
+
+spec "a host fn's name in the link" {
+    then "is called by the program's own C" {
+        same(
+            built(
+                {
+                    "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
+                    "src/main.av": "extern fn asked(n: int) -> int { n + 1 }\nextern fn own_through(n: i32) -> i32\nprintln(\"\${own_through(4)}\")\n",
+                    "src/c/own.c": "long long asked(long long n);\nint own_through(int n) { return (int)asked(n); }\n",
+                },
+            ),
+            "5",
+        )
+    }
+    then "is never what another package's C asks for" {
+        mut files = OTHER
+        files.set("avra.toml", MANIFEST_TEXT)
+        files
+            .set(
+                "src/main.av",
+                "use @c.other.{through}\n\nextern fn asked(n: int) -> int { n + 1 }\nprintln(\"\${through(4)}\")\n",
+            )
+        same(
+            built(files),
+            "p/src/main.av:3:11: error[externs.taken]: `asked` is wanted by the C of `@c.other`, so a host fn of that name would answer every caller of it",
+        )
+    }
+    then "is never what the runtime's C asks for" {
+        same(
+            built(
+                {
+                    "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
+                    "src/main.av": "extern fn write(fd: int, at: ptr, n: int) -> int { 0 }\nprintln(\"x\")\n",
+                },
+            ),
+            "p/src/main.av:1:11: error[externs.taken]: `write` is wanted by the runtime's C, so a host fn of that name would answer every caller of it",
+        )
+    }
+    then "is never one of C's library, which no object need ask for" {
+        same(
+            built(
+                {
+                    "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
+                    "src/main.av": "extern fn wcstombs(n: int) -> int { 0 }\nprintln(\"x\")\n",
+                },
+            ),
+            "p/src/main.av:1:11: error[externs.taken]: `wcstombs` is C's own, of `<stdlib.h>`, so a host fn of that name would answer every caller of it",
+        )
+    }
+}

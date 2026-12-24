@@ -1,0 +1,491 @@
+//! HOW wisp2 BUILDS A PROGRAM: by avra3, over a store that holds nothing but what that program's own builds left there, so no
+//! run hears what another did. The machine's own store is built over only where a way says so, and never cleaned up from here.
+use @std.cli.{CliResult, option}
+use @std.derive.{Words}
+use @std.engine.work.{EngineWorkDone, work_left_at}
+use @std.hash.{blake3_hex}
+use @std.io.{
+    exists,
+    is_dir,
+    list_dir,
+    make_dirs,
+    open_beneath,
+    read_bytes,
+    read_text,
+    removed_tree,
+    renamed,
+    text_at,
+    write_text,
+}
+use @std.path.{dir_of, joined_path}
+use @std.process.{Command, Outcome, cmd, inherited, tool, tool_at}
+use @std.time.{ms, secs}
+use commands.steps.{git_said, printed, run_of, tree_root}
+use runs.edit.{WispEdit}
+use runs.peak.{holder_told, peak_told}
+use runs.redundancy.{REDUNDANCY_FILE, WispRedundancy, redundant_in}
+use runs.store.{machine_store_dir}
+use runs.workload.{WispCores, WispPath, WispMade, WispProgram, WispWorkload}
+
+/// A length of time, in milliseconds.
+export alias WispMillis = int
+
+/// An amount of memory or disk.
+export alias WispOctets = int
+
+/// The avra3 the tree builds, where a build of `packages/avra3` places it.
+export const STANDING: WispPath = "packages/avra3/build/avra3"
+
+export option compiler { description: "the avra3 that builds the programs", default: STANDING }
+
+/// Where the tip the standing compiler was built from is kept beside it.
+const STANDING_FROM: WispPath = "packages/avra3/build/.standing-tip"
+
+/// The tip that stands at `tree`: a clean commit's sha where git keeps the tree, else the digest of the runner's file
+/// list, which a level always leaves; none where the source is edited, has no single tip, or has no list.
+export fn tip_at(tree: WispPath) -> string {
+    if exists(joined_path(tree, ".git")) {
+        let commit = git_said(["-C", tree, "rev-parse", "HEAD"]) ?? ""
+        let dirty = git_said(["-C", tree, "status", "--porcelain"]) ?? "x"
+        if commit.is_empty() || !dirty.trim().is_empty() { return "" }
+        return commit
+    }
+    let list = text_at(joined_path(tree, ".warm-list")) ?? ""
+    if list.is_empty() { return "" }
+    blake3_hex(list.bytes())
+}
+
+/// Whether a standing compiler already built for `built` serves the tip at `tip`; a dry or empty tip rebuilds.
+export fn standing_kept(at_exists: bool, built: string, tip: string) -> bool {
+    at_exists && !tip.is_empty() && built == tip
+}
+
+/// The compiler at `compiler` of the tree at `tree`: where it is the tree's own standing compiler and does not stand for
+/// the tip that stands there, built from `packages/avra3` by the avra3 on PATH over the machine's store, once for that
+/// tip; any other path is taken as named and must stand.
+export fn standing_compiler(tree: WispPath, named: WispPath = STANDING) -> Result<WispPath, string> {
+    let at = joined_path(tree, named)
+    if named != STANDING { return .Ok(named) }
+    let tip = tip_at(tree)
+    let built = text_at(joined_path(tree, STANDING_FROM))?.trim() ?? ""
+    if standing_kept(exists(at), built, tip) { return .Ok(named) }
+    let package = joined_path(tree, "packages/avra3")
+    if !exists(package) { fail "no compiler stands at ${named} and no ${package} builds one" }
+    let builder = tool("avra3") catch { fail "no compiler stands at ${named} and no avra3 on PATH builds one" }
+    let env = inherited()
+        .with_var("AVRA_STD", joined_path(tree, "packages"))
+        .with_var("AVRA_CWD", tree)
+        .with_var("AVRA_MACHINE_STORE_DIR", machine_store_dir())
+    let _ = printed(cmd(builder, [package, WHOLE]) with { env: env, timeout: secs(900) })?
+    if !exists(at) { fail "the tree's own avra3 did not stand at ${named}" }
+    let _ = write_text(joined_path(tree, STANDING_FROM), "${tip}\n") catch ""
+    .Ok(named)
+}
+
+/// Where the programs are laid and built; nothing of a run is left there.
+const RUNS: WispPath = "build/runs"
+export const PACKAGE: WispPath = "${RUNS}/program"
+const OTHER_PLACE: WispPath = "${RUNS}/another/place"
+const STORE: WispPath = "${RUNS}/store"
+
+/// How long a file is too young for its times to tell it from the one before: two seconds, as `avra_io_stamp` counts them,
+/// waited by the world's clock, which a file's stamp reads, and never by this program's, which a case runs virtual.
+const YOUNG: string = "2.1"
+
+/// One build made, its store then at rest: the program and the edit before it, how long the build took, what it made, and the
+/// work it says it did, where its compiler leaves a record. `undone` is the program as it came out again with the edit
+/// undone, where what it left was built over; `cleaned` what the clean-up it starts came to, where the store is the run's
+/// own. `idle` says whether the machine did little else, so that its time is the build's own.
+export type WispRun = {
+    program: WispProgram,
+    edit: WispEdit,
+    took: WispMillis,
+    made: WispMadeProgram,
+    done: EngineWorkDone?,
+    cleaned: WispCleaned?,
+    undone: WispMadeProgram? = null,
+    idle: bool = false,
+    /// What its compiler worked out again, a call site a row, where the compiler was built profiled.
+    redundant: WispRedundancy = WispRedundancy {},
+}
+
+/// What a build's clean-up took, from the build's end until it let go of the store, what it freed, and what then stands on
+/// disk, the program and the store.
+export type WispCleaned = { took: WispMillis, freed: WispOctets, left: WispOctets }
+
+/// What a program is linked to be.
+@Words
+export enum WispKind {
+    /// What a person builds between edits: a file that stands, and beside it what moved since.
+    @word("development") Development
+    /// One file of everything: what two builds are compared by, and what is kept.
+    @word("whole") Whole
+}
+
+/// The program a build linked, as its file stands: how long it is, and the digest of its octets. Two are one program where
+/// both are the same.
+export type WispMadeProgram = { octets: WispOctets, digest: WispDigest }
+
+impl WispMadeProgram {
+    /// What it is called on the screen.
+    fn told() -> string { "made ${self.octets} octets, ${self.digest.substring(0, 12)}" }
+}
+
+/// A digest, in hex.
+export alias WispDigest = string
+
+/// What a build finds kept.
+export enum WispStore {
+    /// What the builds of the program before it left.
+    Kept
+    /// The same, no file of the program written in the last two seconds: each is known by its times, and not read again.
+    Aged
+    /// Nothing, and the program laid anew.
+    Fresh
+    /// What a build of the same program left that stood in another directory.
+    Elsewhere
+    /// What a first build left that was stopped once it had run `part` hundredths of the time one takes.
+    Stopped(part: int)
+    /// The machine's own, the one this command was started over, with all that stands in it.
+    Machine
+}
+
+impl WispStore {
+    /// What it is called on the screen.
+    fn told() -> string {
+        match self {
+            .Kept -> "over what was kept",
+            .Aged -> "over what was kept, no file just written",
+            .Fresh -> "over nothing",
+            .Elsewhere -> "over what a build in another directory left",
+            .Stopped(part) -> "stopped at ${part} hundredths and built again",
+            .Machine -> "over the machine's store",
+        }
+    }
+}
+
+/// A way to build: the compiler, the kind of program it links, the cores it may use (`null` as many as the machine gives),
+/// what it finds kept, where the program it makes is put by, what the build said beside it, and, where its time is
+/// wanted, how many times a build after nothing or after a body is made, the best of them taken.
+export type WispWay = {
+    compiler: WispPath = STANDING,
+    kind: WispKind = WispKind.Development,
+    cores: WispCores? = null,
+    store: WispStore = WispStore.Kept,
+    keeps: WispPath? = null,
+    /// Where the store of a build over nothing is made and left, for who goes on from it; none lets go of it.
+    leaves: WispPath? = null,
+    turns: int? = null,
+    before: string? = null,
+    /// The commit whose name the pool holds the tree's own compiler under, with all it answered as it was proven.
+    proven: string? = null,
+    /// Whether its compiler was built profiled for redundancy, and each build's profile is read back.
+    profiled: bool = false,
+    /// Whether what its build over nothing answered is held, question by question, to what the machine's store does.
+    answers: bool = false,
+    /// The tree it builds in, from its root: every path it reads or writes is under it, so two ways over two trees never meet.
+    tree: WispPath,
+}
+
+impl WispWay {
+    /// The one the command line names, linking programs of `kind`.
+    static fn named(args: CliResult, kind: WispKind) -> Result<WispWay, string> {
+        .Ok(
+            WispWay {
+                compiler: args.option("compiler"),
+                kind: kind,
+                before: given(args.option("before")),
+                proven: given(args.option("proven")),
+                tree: tree_root()?,
+            },
+        )
+    }
+
+    /// `path`, from the tree's root.
+    fn at(path: WispPath) -> WispPath { joined_path(self.tree, path) }
+
+    /// `package` built over `store`.
+    fn building(package: WispPath, store: WispPath) -> Result<Command, string> {
+        let at = self.at(package)
+        let linked = match self.kind { .Development -> [at], .Whole -> [at, WHOLE] }
+        // what a build says of its steps is kept with the program, and asked for nowhere else: it takes time to tell
+        self.asked(if self.keeps == null { linked } else { linked.concat([TIMED]) }, store)
+    }
+
+    /// The compiler given `words` over `store`, as a command: every path from the tree's root, whatever directory it runs in.
+    fn asked(words: List<string>, store: WispPath) -> Result<Command, string> {
+        let std = inherited().with_var("AVRA_STD", self.at("packages"))
+        let stored = if self.store == .Machine {
+            std.with_var("AVRA_MACHINE_STORE_DIR", machine_store_dir())
+        } else {
+            std.with_var("AVRA_MACHINE_STORE_DIR", self.at(store))
+        }
+        let env = if self.profiled { stored.with_var("AVRA_REDUND_OUT", self.at(REDUNDANCY_FILE)) } else { stored }
+        .Ok(
+            cmd(tool_at("avra3", self.at(self.compiler)), words) with { env: if self.cores == null { env } else { env.with_var("AVRA_WORK_AHEAD_CORES", "${self.cores!}") } },
+        )
+    }
+
+    /// Every program of `over`, or those of it in `only` where it names any, laid fresh and built after each of `edits`, one
+    /// build at a time.
+    fn runs(over: WispWorkload, edits: List<WispEdit>, only: List<WispProgram> = []) -> Result<
+        List<WispRun>,
+        string,
+    > {
+        let made = self.runs_of(over, edits, only)
+        self.cleared()
+        made
+    }
+
+    /// Those builds, the last one's files left.
+    fn runs_of(over: WispWorkload, edits: List<WispEdit>, only: List<WispProgram>) -> Result<
+        List<WispRun>,
+        string,
+    > {
+        .Ok(
+            [r! for p in over.programs(self.tree)? if only.is_empty() || only.contains(p) for way in [self with { cores: self.cores ?? over.cores(p) }] for e in edits for r in [way.run(over, p, e)?] if r != null],
+        )
+    }
+
+    /// The build after `edit`, the edit undone and the program built as it stood once it is read; where it is made in turns,
+    /// the best time of them and the rest read off the first. None where `program` takes no such edit.
+    fn run(over: WispWorkload, program: WispProgram, edit: WispEdit) -> Result<WispRun?, string> {
+        if !over.takes(program, edit) { return .Ok(null) }
+        let package = self.at(PACKAGE)
+        let kept = kept_for(over, program)
+        let store = self.at(if self.store == .Fresh { self.leaves ?? kept } else { kept })
+        if edit == .First || self.store == .Fresh { let _ = self.laid(over, program, package, store)? }
+        let _ = match self.store {
+            .Stopped(hundredths) -> {
+                let whole = self.build(program, edit, package, store)?
+                self.stopped(over, program, package, store, whole.took * hundredths / 100)?
+            },
+            .Elsewhere -> self.built_elsewhere(over, program, package, store)?,
+            .Kept or .Aged or .Fresh or .Machine -> store,
+        }
+        let stood_idle = self.turns != null && is_idle()
+        let runs = [if edit.changes() {
+            self
+                .build_changed(program, edit, over.changed(program, package, edit, t)?, package, store)?
+        } else {
+            self.build(program, edit, package, store)?
+        } for t in 1..if edit == .Nothing || edit == .Body { self.turns ?? 1 } else { 1 } + 1]
+        .Ok(runs[0] with { took: runs.map(it.took).min()!, idle: stood_idle && is_idle() })
+    }
+
+    /// The build with `change` made, then one with it undone.
+    fn build_changed(
+        program: WispProgram,
+        edit: WispEdit,
+        change: WispMade,
+        package: WispPath,
+        store: WispPath,
+    ) -> Result<WispRun, string> {
+        let stood = read_text(change.path) catch { fail "${change.path} could not be read" }
+        let _ = write_text(change.path, change.text) catch { fail "${change.path} could not be written" }
+        if edit == .ToolFirst && self.store != .Fresh { let _ = in_tool(self.building(package, store)?).outcome() }
+        let made = self.build(program, edit, package, store)?
+        let _ = write_text(change.path, stood) catch { fail "${change.path} could not be written" }
+        if self.store == .Fresh { return .Ok(made) }
+        .Ok(made with { undone: (self.build(program, edit, package, store)?).made })
+    }
+
+    /// `program` built in another directory over an empty `store`, then laid at `package`.
+    fn built_elsewhere(over: WispWorkload, program: WispProgram, package: WispPath, store: WispPath) -> Result<
+        WispPath,
+        string,
+    > {
+        let _ = self.laid(over, program, self.at(OTHER_PLACE), store)?
+        let _ = self.build(program, .First, self.at(OTHER_PLACE), store)?
+        let _ = over.laid(program, package, self.tree)?
+        .Ok(store)
+    }
+
+    /// The first build of `program` begun and stopped once it had run for `after`; one that ended before that is begun anew
+    /// and stopped in half the time.
+    fn stopped(
+        over: WispWorkload,
+        program: WispProgram,
+        package: WispPath,
+        store: WispPath,
+        after: WispMillis,
+    ) -> Result<WispPath, string> {
+        if after == 0 { fail "${program}: no build of it runs long enough to be stopped" }
+        let _ = self.laid(over, program, package, store)?
+        match (self.building(package, store)? with { timeout: ms(after) }).outcome() {
+            .Err(.TimedOut(_, _)) -> .Ok(store),
+            .Err(e) -> .Err("${program}: the build to be stopped did not run: ${e.describe().message}"),
+            .Ok(_) -> self.stopped(over, program, package, store, after / 2),
+        }
+    }
+
+    /// `program` of `over` laid at `package` over an empty `store`, all that stood there before gone.
+    fn laid(over: WispWorkload, program: WispProgram, package: WispPath, store: WispPath) -> Result<
+        WispPath,
+        string,
+    > {
+        self.cleared()
+        if self.leaves != null { let _ = removed_tree(self.at(self.leaves!)) }
+        let _ = make_dirs(store) catch { fail "${store} could not be made" }
+        over.laid(program, package, self.tree)
+    }
+
+    /// All that stands under `RUNS` gone, once the clean-up a build started aside has let go of the store there: it outlives
+    /// the build, one that failed or was stopped too, and would write into a directory that is gone.
+    fn cleared() {
+        if self.store != .Machine && is_dir(self.at(STORE)) { let _ = self.at_rest(self.at(STORE)) }
+        let _ = removed_tree(self.at(RUNS))
+    }
+
+    /// The clean-up of the store under `RUNS` waited for, or made.
+    fn at_rest(store: WispPath) -> Result<Outcome, string> { ended("the store was not cleaned up", self.asked([COLLECT], store)?) }
+
+    /// `entry` of `package` built over `store`, its work done read back from the package.
+    fn gate_built(package: WispPath, entry: WispPath, store: WispPath) -> Result<
+        EngineWorkDone?,
+        string,
+    > {
+        let _ = make_dirs(self.at(store)) catch { fail "${store} could not be made" }
+        let at = joined_path(self.at(package), entry)
+        let linked = match self.kind { .Development -> [at], .Whole -> [at, WHOLE] }
+        let _ = ended("${entry}: it did not build", self.asked(linked, store)?)?
+        .Ok(work_in(self.at(package)))
+    }
+
+    /// The store at `store` waited to rest, so what stands beside it may be removed.
+    fn gate_rested(store: WispPath) { let _ = self.at_rest(store) }
+
+    /// One build and its clean-up, which must both end well: no other build starts before the clean-up has let go of the store.
+    fn build(program: WispProgram, edit: WispEdit, package: WispPath, store: WispPath) -> Result<
+        WispRun,
+        string,
+    > {
+        if self.store == .Aged { let _ = printed(run_of("sleep", [YOUNG])?)? }
+        let _ = removed_tree(self.at(REDUNDANCY_FILE))
+        let built = ended(
+            "${program}, ${edit.word()}: it did not build",
+            self.building(package, store)?,
+        )?
+        let path = built.out.stdout.trim()
+        let made = program_at(path)?
+        if self.answers && self.store == .Fresh { let _ = self.answers_held(package, store)? }
+        if self.keeps != null {
+            let _ = put_by(path, self.at(self.keeps!), built.out.stderr)?
+            println("    ${self.keeps!}: its build ${peak_told(work_in(package))}")
+        }
+        // read before the clean-up, which is another process of the same compiler and writes a section of its own
+        let redundant = if self.profiled { redundant_in(self.at(REDUNDANCY_FILE)) } else { WispRedundancy {} }
+        .Ok(
+            WispRun {
+                program: program,
+                edit: edit,
+                took: built.took_ms,
+                made: made,
+                done: work_in(package),
+                redundant: redundant,
+                cleaned: if self.store == .Machine { null } else { self.cleaned(package, store)? },
+            },
+        )
+    }
+
+    /// What the build of `package` over `store` answered held to what the machine's store answers of it, each as its last build
+    /// by this compiler left it: refused with each question that answers otherwise in the two.
+    fn answers_held(package: WispPath, store: WispPath) -> Result<string, string> {
+        let machine = self with { store: WispStore.Machine }
+        printed(machine.asked([COMPARE, self.at(store), package], store)?)
+    }
+
+    /// What the clean-up of the store came to, beside the program at `package`.
+    fn cleaned(package: WispPath, store: WispPath) -> Result<WispCleaned, string> {
+        let full = octets_in(package)? + octets_in(store)?
+        let took = (self.at_rest(store)?).took_ms
+        let left = octets_in(package)? + octets_in(store)?
+        .Ok(WispCleaned { took: took, freed: [full - left, 0].max()!, left: left })
+    }
+}
+
+/// The program at `path` put by at `keeps`, whole or not at all, and beside it what its build `said`.
+fn put_by(path: WispPath, keeps: WispPath, said: string) -> Result<WispPath, string> {
+    let _ = make_dirs(dir_of(keeps)) catch { fail "${dir_of(keeps)} could not be made" }
+    let _ = printed(run_of("cp", [path, "${keeps}.next"])?)?
+    let _ = renamed("${keeps}.next", keeps) catch { fail "${keeps} could not be written" }
+    let _ = write_text(words_of(keeps), said) catch { fail "${words_of(keeps)} could not be written" }
+    .Ok(keeps)
+}
+
+/// The program that stands at `path`.
+export fn program_at(path: WispPath) -> Result<WispMadeProgram, string> {
+    let octets = read_bytes(path) catch { fail "${path} could not be read" }
+    if octets.length == 0 { fail "${path} is empty: no program was made" }
+    .Ok(WispMadeProgram { octets: octets.length, digest: blake3_hex(octets) })
+}
+
+/// `building` as a generator's own tool is built, which runs no generator.
+fn in_tool(building: Command) -> Command { building with { env: building.env.with_var("AVRA_IN_TOOL", "1") } }
+
+/// The record of its work the last build of `package` left; none where it left none that reads.
+/// The store a build of `program` is made over: a made program's OWN, so neither size of a pair hears what the other left —
+/// a size built over the smaller one's store reuses half its answers and its work reads half of what it costs — and the run's
+/// one store for every other program.
+fn kept_for(over: WispWorkload, program: WispProgram) -> WispPath {
+    match over {
+        .Scaled(_, _) or .Longer(_) -> joined_path(STORE, program.replace(" ", "-")),
+        .Written or .Generated or .OnCores(_) or .Compiler -> STORE,
+    }
+}
+
+fn work_in(package: WispPath) -> EngineWorkDone? {
+    let saved = read_bytes(work_left_at(package)) catch { return null }
+    EngineWorkDone.from_saved(saved)
+}
+
+/// The octets the files under `dir` hold.
+fn octets_in(dir: WispPath) -> Result<WispOctets, string> {
+    let names = list_dir(dir) catch { fail "${dir} could not be listed" }
+    .Ok([octets_at(dir, n)? for n in names].sum())
+}
+
+/// What the entry `name` of `dir` holds: nothing where a clean-up took it since it was listed.
+fn octets_at(dir: WispPath, name: string) -> Result<WispOctets, string> {
+    let at = joined_path(dir, name)
+    if is_dir(at) { return octets_in(at) }
+    let file = open_beneath(dir, name) catch { return .Ok(0) }
+    let _ = file.close()
+    .Ok(file.size)
+}
+
+/// Whether nothing used nine tenths of the machine's cores over a fifth of a second.
+fn is_idle() -> bool { wisp_idle_hundredths(200) >= 90 }
+
+extern fn wisp_idle_hundredths(ms: int) -> int
+
+/// The word by which a program is linked whole.
+const WHOLE: string = "link=whole"
+
+/// The word by which a build says the time of each of its steps.
+const TIMED: string = "--time"
+
+/// Where what a build said stands, beside the program it made at `path`.
+export fn words_of(path: WispPath) -> WispPath { "${path}.log" }
+
+/// The word by which avra3 holds what the machine's store answers of a package to what another does.
+const COMPARE: string = "--compare"
+
+/// The word by which avra3 waits for a store's clean-up, or makes it, and ends once the store is at rest.
+const COLLECT: string = "--collect"
+
+/// `asked` run to its end, which must be a good one; else `failure` and what it said.
+fn ended(failure: string, asked: Command) -> Result<Outcome, string> {
+    let o: Outcome = match asked.outcome() {
+        .Ok(o) -> o,
+        .Err(e) -> { fail "${failure}: ${e.describe().message}" },
+    }
+    if !(o.exit is .Clean) {
+        let holder = holder_told(o.out.stderr)
+        fail "${failure}\n\n${o.out.stderr}${if holder.is_empty() { "" } else { "\n${holder}" }}"
+    }
+    .Ok(o)
+}
+
+/// An option's word, none where it was not given.
+fn given(word: string) -> string? { if word == "" { null } else { word } }

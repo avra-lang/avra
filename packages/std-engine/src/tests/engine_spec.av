@@ -1,0 +1,337 @@
+// The engine answers once, keeps answers by what they read, stops where a read answers the same, and finds old
+// traces after a revert. A world of words is the input; `report` reads `parity`, which reads `length`, which reads it.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked}
+use @std.engine.store.{EngineMemoryStore, EnginePath, disk_store, memory_store}
+use @std.io.{env, remove, removed_tree, this_process, write_bytes}
+use @std.test.{facts, same}
+use @std.time.{now_ms}
+
+/// The world: a word at each path, set by a case between its engines.
+once fn world() -> Cell<Map<string, string>> { Cell.new({}) }
+
+@Encoded
+type At = { path: string }
+
+@Encoded
+type Number = { n: int }
+
+@Encoded
+type Text = { text: string }
+
+/// The question `query` asks of `path`.
+fn question(query: string, path: string) -> EngineAsk { EngineQuestion { query: query, arguments: At { path: path }.saved() }.keyed() }
+
+fn number(e: Engine, query: string, path: string) -> int { Number.from_saved(e.asked(question(query, path)))!.n }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "word",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, args) -> Text { text: world().get().get(At.from_saved(args)!.path) ?? "" }.saved(),
+        },
+        EngineDefinition {
+            query: "length",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, args) -> Number {
+                n: Text.from_saved(e.asked(question("word", At.from_saved(args)!.path)))!.text.length,
+            }
+                .saved(),
+        },
+        EngineDefinition {
+            query: "parity",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, args) -> Number { n: number(e, "length", At.from_saved(args)!.path) % 2 }.saved(),
+        },
+        EngineDefinition {
+            query: "report",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, args) -> Text { text: "parity ${number(e, "parity", At.from_saved(args)!.path)}" }
+                .saved(),
+        },
+        EngineDefinition {
+            query: "through",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, args) -> beside().get().first()!
+                .answering(() -> asked(question("length", At.from_saved(args)!.path))),
+        },
+        EngineDefinition {
+            query: "met",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, args) -> {
+                let n = number(e, "length", At.from_saved(args)!.path)
+                let other = beside().get().first()
+                beside().set([])
+                if other != null {
+                    world().set({"a": "kiwi"})
+                    let _ = other!.asked(question("met", "a"))
+                }
+                Number { n: n }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "unhashed",
+            body_print: code_print(null),
+            input: false,
+            run: (e, args) -> Number { n: number(e, "length", At.from_saved(args)!.path) }.saved(),
+        },
+        EngineDefinition {
+            query: "sneaky",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, args) -> Number { n: (world().get().get(At.from_saved(args)!.path) ?? "").length }
+                .saved(),
+        },
+    ]
+}
+
+/// The engine a question of another asks through, where a case sets one.
+once fn beside() -> Cell<List<Engine>> { Cell.new([]) }
+
+/// A fresh engine over `store`, as a new process would open.
+fn opened(store: EngineMemoryStore) -> Engine { Engine.opened(store, definitions()) }
+
+/// What `report` answers at `path`, and what the engine worked out to answer it.
+fn reported(e: Engine, path: string) -> string { "${Text.from_saved(e.asked(question("report", path)))!.text}: ${e.worked().join(" ")}" }
+
+spec "engine — answers kept by what they read" {
+    then "a question asked twice is worked out once" {
+        world().set({"a": "fig"})
+        let e = opened(memory_store())
+        let _ = reported(e, "a")
+        same(reported(e, "a"), "parity 1: report parity length word")
+    }
+    then "an engine answering inside another's question answers what is asked under it" {
+        world().set({"a": "fig"})
+        let other = opened(memory_store())
+        other.set(question("word", "a"), Text { text: "kiwi" }.saved())
+        beside().set([other])
+        same("${number(opened(memory_store()), "through", "a")}", "4")
+    }
+    then "an engine over a store whose disk refuses every write answers, and counts the writes it could not keep" {
+        world().set({"a": "fig"})
+        // LICENSED input.asked: a file of this case's own, a store under which no directory can be made
+        let file = "${env("TMPDIR") ?? "/tmp"}/avra-engine-refusing-${this_process()}-${now_ms()}"
+        let _ = write_bytes(file, "x".bytes())
+        let e = Engine.opened(disk_store(EnginePath("${file}/store")), definitions())
+        let said = reported(e, "a")
+        let unkept = e.unkept()
+        let _ = remove(file)
+        facts({"answered": said == "parity 1: report parity length word", "counted": unkept > 0})
+    }
+    then "a question whose code no compiler answered is worked out again by every process" {
+        world().set({"a": "fig"})
+        let store = memory_store()
+        let asked = EngineQuestion { query: "unhashed", arguments: At { path: "a" }.saved() }
+            .keyed()
+        let _ = opened(store).asked(asked)
+        let next = opened(store)
+        let _ = next.asked(asked)
+        same(next.worked().join(" "), "unhashed word @std/engine this run")
+    }
+    then "a new engine over the same store re-reads only its input" {
+        world().set({"a": "fig"})
+        let store = memory_store()
+        let _ = reported(opened(store), "a")
+        same(reported(opened(store), "a"), "parity 1: word")
+    }
+    then "a read that answers the same stops the ripple" {
+        world().set({"a": "apple"})
+        let store = memory_store()
+        let _ = reported(opened(store), "a")
+        world().set({"a": "melon"})
+        same(reported(opened(store), "a"), "parity 1: word length")
+    }
+    then "a set input lets go of what read it, and only that" {
+        world().set({"a": "apple", "b": "kiwi"})
+        let e = opened(memory_store())
+        let _ = reported(e, "a")
+        let _ = reported(e, "b")
+        let before = e.worked().length
+        e.set(question("word", "a"), Text { text: "melon" }.saved())
+        let parity = number(e, "parity", "a")
+        let _ = reported(e, "b")
+        same(
+            "parity ${parity}; worked again: ${e.worked().drop(before).join(" ")}",
+            "parity 1; worked again: length",
+        )
+    }
+    then "read_by names who read an answer, and why says which read moved" {
+        world().set({"a": "apple"})
+        let e = opened(memory_store())
+        let _ = reported(e, "a")
+        let readers = e.read_by(question("length", "a")).map(it.question.query).join(",")
+        e.set(question("word", "a"), Text { text: "kiwi" }.saved())
+        let why = e.why(question("parity", "a"))!
+        same(
+            "${readers}; parity read ${why.reads.map("${it.read.question.query} moved ${it.moved}").join(",")}",
+            "parity; parity read length moved true,@std/engine ran moved false",
+        )
+    }
+    then "history: what a question answered, newest first" {
+        let store = memory_store()
+        world().set({"a": "fig"})
+        let _ = reported(opened(store), "a")
+        world().set({"a": "kiwi"})
+        let e = opened(store)
+        let _ = reported(e, "a")
+        same(
+            ["${Number.from_saved(b)!.n}" for b in e.answered_before(question("length", "a"))]
+                .join(","),
+            "4,3",
+        )
+    }
+    then "events say what was worked out and what was found" {
+        world().set({"a": "fig"})
+        let store = memory_store()
+        let _ = reported(opened(store), "a")
+        let e = opened(store)
+        let said: Cell<List<string>> = Cell.new([])
+        e
+            .on_event(
+                (ev) -> said
+                    .push(
+                        match ev {
+                            .Worked(q, _spent, _own) -> "worked ${q.question.query}",
+                            .Found(q) -> "found ${q.question.query}",
+                            .Passed(step, _spent, _own) -> "passed ${step}",
+                        },
+                    ),
+            )
+        let _ = reported(e, "a")
+        same(said.get().join(", "), "worked word, found length, found parity, found report")
+    }
+    then "a question's own time is its time but the questions worked out inside it: the own times add up to the outermost's" {
+        world().set({"a": "fig"})
+        let e = opened(memory_store())
+        let times: Cell<List<List<int>>> = Cell.new([])
+        e
+            .on_event(
+                (ev) -> match ev {
+                    .Worked(_q, spent, own) -> times.push([spent.micros, own.micros]),
+                    .Found(_q) -> times.push([]),
+                    .Passed(_step, _spent, _own) -> times.push([]),
+                },
+            )
+        let _ = reported(e, "a")
+        let worked = times.get().filter(!it.is_empty())
+        same(
+            "${worked.length} worked, none below zero: ${worked.all(it[1] >= 0)}, own times add up: ${worked.map(it[1]).sum() == (worked.last() ?? [-1])[0]}",
+            "4 worked, none below zero: true, own times add up: true",
+        )
+    }
+    then "a step is told as a question is, and what is worked out inside it is none of its own" {
+        world().set({"a": "fig"})
+        let e = opened(memory_store())
+        let steps: Cell<List<List<int>>> = Cell.new([])
+        let asked: Cell<int> = Cell.new(0)
+        e
+            .on_event(
+                (ev) -> match ev {
+                    .Passed(_step, spent, own) -> steps.push([spent.micros, own.micros]),
+                    .Worked(_q, _spent, own) -> asked.set(asked.get() + own.micros),
+                    .Found(_q) -> asked.set(asked.get()),
+                },
+            )
+        let made = e.step("all of it", () -> reported(e, "a"))
+        let only = steps.get()[0]
+        same(
+            "${steps.get().length} step, its answer the question's: ${made == reported(e, "a")}, all but its own is the questions': ${only[0] - only[1] == asked.get()}",
+            "1 step, its answer the question's: true, all but its own is the questions': true",
+        )
+    }
+    then "an audit holds every honest answer, and names one that read what it never declared" {
+        world().set({"a": "fig"})
+        let store = memory_store()
+        let first = opened(store)
+        let _ = reported(first, "a")
+        let _ = first.asked(question("sneaky", "a"))
+        world().set({"a": "fig"})
+        let honest = opened(store)
+        let _ = reported(honest, "a")
+        let held = honest.audited(10, 1000)
+        world().set({"a": "kiwi"})
+        let fooled = opened(store)
+        let _ = fooled.asked(question("sneaky", "a"))
+        let wrong = fooled.audited(10, 1000).filter(!it.held()).map(it.question.question.query)
+        same(
+            "${held.length} audited, ${held.filter(it.held()).length} held; wrong: ${wrong.join(",")}",
+            "3 audited, 3 held; wrong: sneaky",
+        )
+    }
+    then "an answer found wrong is the first the next engine over its store audits, until it holds" {
+        world().set({"a": "fig", "b": "pear"})
+        let store = memory_store()
+        let first = opened(store)
+        let _ = reported(first, "b")
+        let _ = first.asked(question("sneaky", "a"))
+        world().set({"a": "kiwi", "b": "pear"})
+        // the one asked first and last by turns, so no place a clock draws is its own each time
+        let drawn = (turn: int) -> {
+            let e = opened(store)
+            if turn % 2 == 0 { let _ = e.asked(question("sneaky", "a")) }
+            let _ = reported(e, "b")
+            let _ = e.asked(question("sneaky", "a"))
+            e.audited(1, 1000).map("${it.question.question.query} ${it.held()}").join(",")
+        }
+        let fooled = opened(store)
+        let _ = fooled.asked(question("sneaky", "a"))
+        let of = fooled.audited(10, 1000).length
+        let wrong = [drawn(i) for i in 0..6].distinct().join(";")
+        world().set({"a": "fig", "b": "pear"})
+        let mended = drawn(0)
+        same(
+            "${of} | ${wrong} | ${mended} | ${fooled.wrong_noted() == null}",
+            "1 | sneaky false | sneaky true | true",
+        )
+    }
+    then "a derivation names every question an answer rests on, and where two builds part" {
+        world().set({"a": "fig"})
+        let kept = opened(memory_store()).derivation(question("report", "a"))
+        let again = opened(memory_store()).derivation(question("report", "a"))
+        world().set({"a": "kiwi"})
+        let moved = opened(memory_store()).derivation(question("report", "a"))
+        let apart = kept.where_apart(moved)
+        same(
+            "${kept.steps.length} steps; again the same: ${kept.digest() == again.digest()}; moved: ${kept.digest() == moved.digest()}; first apart is the word: ${apart?.question == question("word", "a").key}",
+            "4 steps; again the same: true; moved: false; first apart is the word: true",
+        )
+    }
+    then "two processes that work one question out at once each find their own trace again" {
+        let dir = EnginePath(
+            "${env("TMPDIR") ?? "/tmp"}/avra-engine-met-${this_process()}-${now_ms()}",
+        )
+        let one = Engine.opened(disk_store(dir), definitions())
+        beside().set([Engine.opened(disk_store(dir), definitions())])
+        world().set({"a": "fig"})
+        let _ = one.asked(question("met", "a"))
+        let again = [met_again_at(dir, word) for word in ["fig", "kiwi"]]
+        let _ = removed_tree(dir.of)
+        same(again.join("; "), "3: word; 4: word")
+    }
+    then "a revert finds the trace it left" {
+        let store = memory_store()
+        world().set({"a": "fig"})
+        let _ = reported(opened(store), "a")
+        world().set({"a": "kiwi"})
+        let _ = reported(opened(store), "a")
+        world().set({"a": "fig"})
+        same(reported(opened(store), "a"), "parity 1: word")
+    }
+}
+
+/// What a process opened after answers `met` with where the word is `word`, and what it worked out to.
+fn met_again_at(dir: EnginePath, word: string) -> string {
+    world().set({"a": word})
+    let e = Engine.opened(disk_store(dir), definitions())
+    "${number(e, "met", "a")}: ${e.worked().join(" ")}"
+}

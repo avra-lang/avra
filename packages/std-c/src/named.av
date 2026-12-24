@@ -1,0 +1,60 @@
+//! WHERE A FILE CLANG NAMES STANDS, as the engine reads it: one the package reaches by a path of its own — in itself, by
+//! an include directory it names from where it stands, or by climbing out of either — is told from the package, so every
+//! checkout asks the same and reads its own; any other is the machine's. A place
+//! searched before a file was found is read too, holding nothing: a header that comes to stand there is the one the
+//! next compile finds.
+use @std.engine.files.{EngineLocation, EnginePlace, file_octets}
+use @std.path.{is_absolute, joined_path, normalized, under_dir}
+use way.{CWay}
+
+/// Each file clang named, `named` as it spelled them, read as the engine reads it, and each place in `dirs` searched before
+/// one was found: of the place `own` standing at `root` and compiled `way`.
+export fn named_read(
+    own: EnginePlace,
+    root: string,
+    way: CWay,
+    dirs: List<string>,
+    named: List<string>,
+) { for n in named { for p in [n].concat(before(dirs, rooted(root, n))) { let _ = file_octets(located(own, root, way, p)) } } }
+
+/// The file clang spells `named` as the engine reads it, of the place `own` standing at `root` and compiled `way`.
+fn located(own: EnginePlace, root: string, way: CWay, named: string) -> EngineLocation {
+    let path = rooted(root, named)
+    let dirs = [root]
+        .concat([normalized(joined_path(root, d)) for d in way.include if !is_absolute(d)])
+    let package = if !is_absolute(named) || dirs.any(under_dir(named, it)) { own.package() } else { null }
+    if package == null { EnginePlace.Machine.at(path) } else { from_package(package!, root, path) }
+}
+
+/// The file at `path` told from the package `name`, which stands at `root`.
+fn from_package(name: string, root: string, path: string) -> EngineLocation {
+    let here = root.split("/")
+    let there = path.split("/")
+    let shared = (0..here.length).find((i) -> there.get(i) != here[i]) ?? here.length
+    let up = here.length - shared
+    let place = if up == 0 { EnginePlace.Package(name) } else { EnginePlace.Above(name, up) }
+    place.at(there.drop(shared).join("/"))
+}
+
+/// Where the file at `path` would have been found before where it was, `dirs` searched in order. One that
+/// stands in a directory and in another of them has been looked for by either name.
+fn before(dirs: List<string>, path: string) -> List<string> {
+    [joined_path(e, path.substring(d.length + 1, path.length)) for i, d in dirs if under_dir(path, d) for e in dirs.take(i)]
+}
+
+/// The files a make rule's right side names, where they stand: words cut at spaces, a line that ends in
+/// `\` continued and a `\ ` a space of the name's own.
+export fn named_by_rule(rule: string) -> List<string> {
+    let line = rule
+        .replace("\\\n", " ")
+        .replace("\n", " ")
+        .replace("\\ ", "\t")
+        .replace("\\#", "#")
+        .replace("\$\$", "\$")
+    let cut = line.index_of(": ")
+    if cut < 0 { return [] }
+    [w.replace("\t", " ") for w in line.substring(cut + 2, line.length).split(" ") if !w.is_empty()]
+}
+
+/// A path clang names, where it stands, clang run in `root`.
+fn rooted(root: string, path: string) -> string { normalized(if is_absolute(path) { path } else { joined_path(root, path) }) }

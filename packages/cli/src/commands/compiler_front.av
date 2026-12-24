@@ -1,0 +1,118 @@
+//! THE COMPILER'S FRONT END, AS `@std/build` ASKS IT: a package's program read, checked and lowered whole by this
+//! compiler's own engine, and what its link names. The bridge until the front end stands on `@std/engine`.
+use @std.avrac.compiler.{
+    linked_packages,
+    made_program,
+    program_refused,
+    program_worked,
+    spec_files,
+    specs_program,
+}
+use @std.avrac.compiler.lower.{Lowered}
+use @std.build.front.{BuildFront}
+use @std.build.plan.{BuildLinking}
+use @std.native.runtime.{RUNTIME_C}
+use @std.engine.engine.{in_force}
+use @std.engine.files.{EngineLocation, EnginePlace}
+use @std.path.{joined_path}
+use @std.program.query_engine.{QueryEngine}
+use @std.process.at_once.{processes_at_once}
+
+/// The front end of the package at `root`, and its program's entry; none where it holds no program.
+export fn compiler_front(root: string) -> CompilerFront? { front_over(root, entry_written(root)) }
+
+/// The front end of the package at `root` over its program of specs: every case of its spec files.
+export fn specs_front(root: string) -> CompilerFront? { front_over(root, specs_program(disk_at(root, "")?.name ?? "").path_in_package) }
+
+/// The front end of the package at `root` over the program at `bin`, one a proof stands beside; none where there is no
+/// package.
+export fn program_front(root: string, bin: string) -> CompilerFront? { front_over(root, bin) }
+
+/// The front end of the package at `root`, its entry `bin`.
+fn front_over(root: string, written: string?) -> CompilerFront? {
+    let bin? = written else { return null }
+    let disk? = disk_at(root, "") else { return null }
+    let none: List<QueryEngine> = []
+    let unlowered: List<Lowered> = []
+    CompilerFront { disk: disk, bin: bin, engine: Cell.new(none), lowered: Cell.new(unlowered) }
+}
+
+/// A package's program, as this compiler reads it; the engine it read it with and what it lowered, once it has.
+export type CompilerFront = { disk: Disk, bin: string, engine: Cell<List<QueryEngine>>, lowered: Cell<List<Lowered>> }
+
+impl CompilerFront {
+    /// The program's entry, as a build names it.
+    fn entry() -> EngineLocation { EnginePlace.Package(self.disk.name).at(self.bin) }
+
+    /// The engine this front reads with, opened the first time it is asked.
+    fn opened() -> QueryEngine {
+        let held = self.engine.get().first()
+        if held != null { return held! }
+        let disk = self.disk
+        let made = program_worked(
+            joined_path(disk.root, ".avra-cache/tapes"),
+            disk.name,
+            build_definitions(),
+            processes_at_once(),
+            false,
+            (e: QueryEngine) -> vouched_files(e, disk),
+            walks: disk.file_at(self.bin),
+        )
+            .engine
+        self.engine.push(made)
+        made
+    }
+}
+
+impl BuildFront for CompilerFront {
+    fn lowered(entry: EngineLocation) -> Result<Lowered, string> {
+        let held = self.lowered.get().first()
+        if held != null { return held! }
+        let engine = self.opened()
+        let file = self.disk.file_at(entry.path)
+        let refusing = program_refused(
+            engine,
+            file,
+            self.disk.name,
+            vouched_files(engine, self.disk),
+        )
+        if !refusing.is_empty() {
+            let _ = refusals_said(engine, self.disk, refusing, file)
+            fail refused_program()
+        }
+        match made_program(engine, file) {
+            .Made(l) -> {
+                self.lowered.push(l)
+                l
+            },
+            .Unmade(why, at) -> { fail "the program isn't made: ${why}, at ${at}" },
+            .Refused(_) -> { fail refused_program() },
+        }
+    }
+
+    fn case_files(entry: EngineLocation) -> List<EngineLocation> {
+        if entry.path != specs_program(self.disk.name).path_in_package { return [] }
+        [EnginePlace.Package(self.disk.name).at(f.path_in_package) for f in spec_files(self.opened(), self.disk.name)]
+    }
+
+    fn linking(entry: EngineLocation) -> Result<BuildLinking, string> {
+        let packages = linked_packages(self.opened(), self.disk.name, self.disk.file_at(entry.path))
+        for p in packages { in_force().place(p, self.disk.package_root(p)) }
+        machine_linking(self.disk.name, packages)
+    }
+}
+
+/// A program a law refused, said where the law already spoke.
+fn refused_program() -> string { "the program is refused" }
+
+/// The link of the program rooted in the package `root` over `packages` on this machine: the C compiler that links it
+/// and the linker it is told to run, the runtime's C placed where the toolchain keeps it; why not, where no C compiler
+/// stands.
+fn machine_linking(root: string, packages: List<string>) -> Result<BuildLinking, string> {
+    let linker? = link_compiler() else { fail no_linker() }
+    in_force().place(RUNTIME_C, runtime_dir())
+    .Ok(BuildLinking { root: root, packages: packages, linker: linker, ld: fast_linker() })
+}
+
+/// A link with no C compiler to run it.
+fn no_linker() -> string { "no C compiler stands on the PATH to link with" }

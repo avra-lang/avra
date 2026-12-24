@@ -1,0 +1,240 @@
+//! A PACKAGE BY ITS MANIFEST: what its manifest says of it, each a question, so an edit that moves none of an answer asks
+//! nothing again; where the packages its rows name lie; and the laws those rows are held to — a row names a package that
+//! stands and calls itself so, the packages never come back to themselves, and one package lies in one directory.
+//!
+//! COST: a walk over the rows of the packages a program names, each manifest read once: O(packages + rows), breadth
+//! first, so the way back a cycle is told by is a shortest one (Moore, 1959).
+use @std.engine.engine.{in_force}
+use @std.engine.files.{file_text}
+use @std.engine.marks.{question}
+use @std.io.{real_path}
+use @std.path.{joined_path, normalized}
+use features.manifest.holes.{environment, hole_filled, hole_owed}
+use features.manifest.names.{AvraPackageApart, AvraPackageName, spelled_by_manifest, spelled_by_use}
+use features.manifest.read.{AvraManifest, AvraManifestDependency, manifest_read, row_of}
+use features.manifest.shape.{AvraManifestRead, MANIFEST, MANIFEST_ROWS}
+use features.manifest.voices.{
+    absent,
+    apart,
+    circular,
+    header_unread,
+    hole_unset,
+    misnamed,
+    no_library,
+}
+use c_read.{AvraPackage as CRead}
+use homes.{PRELUDE}
+use items.{AvraSaid, AvraSourceFile, AvraVoice, AvraWeight}
+use package.{AvraPackage, AvraPlacedSaid}
+use package_laws.{manifest_law}
+use walks.{walked}
+
+/// The name the manifest `text` gives its package, as a `use` spells it: none where it names none.
+export fn manifest_named(text: string) -> AvraPackageName? {
+    let name? = manifest_read(text).name() else { return null }
+    spelled_by_use(name)
+}
+
+/// Every law the manifest of the package `p` breaks.
+@manifest_law
+fn manifest_broken(p: AvraPackage) -> List<AvraSaid> { p.manifest_refused() }
+
+/// Each header the manifest of the package `p` names that cannot be read.
+@manifest_law
+fn headers_unread(p: AvraPackage) -> List<AvraSaid> {
+    let line? = p.manifest().line(AvraManifestRead.LinkHeaders) else { return [] }
+    [AvraSaid { span: line, voice: header_unread(word, why) } for word, why in p.c_read().unread]
+}
+
+export impl AvraPackage {
+    /// This package's manifest: one that says nothing where none stands.
+    fn manifest() -> AvraManifest { manifest_read(file_text(self.file(MANIFEST)) ?? "") }
+
+    /// Whether a manifest stands for this package.
+    @question
+    fn manifested() -> bool { file_text(self.file(MANIFEST)) != null }
+
+    /// The name this package's manifest gives it, as a `use` spells it: none where no manifest stands or names it.
+    @question
+    fn manifest_name() -> AvraPackageName? {
+        let name? = self.manifest().name() else { return null }
+        spelled_by_use(name)
+    }
+
+    /// Each package this package's manifest names by a path, by the name a `use` spells it with, beside that path from
+    /// where this package lies: a row naming a std package pins it.
+    @question
+    fn dependencies() -> Map<AvraPackageName, string> {
+        mut rows: Map<AvraPackageName, string> = {}
+        for d in self.manifest().dependencies() { if d.path != null { rows.set(spelled_by_use(d.name), d.path!) } }
+        rows
+    }
+
+    /// The packages whose sites this package, a generator tool, runs generators for, as a `use` spells them: none for
+    /// any package but a tool.
+    @question
+    fn sites() -> List<AvraPackageName> { self.manifest().words(AvraManifestRead.ToolSites).map(spelled_by_use) }
+
+    /// The words this package's manifest gives `row`, as written: none where it gives none.
+    @question
+    fn link_words(row: AvraManifestRead) -> List<string> { self.manifest().words(row) }
+
+    /// Each word this package's manifest gives what `read` reads that a hole inside leaves unnamed on this machine, said at its
+    /// line: a build that needs the word is refused by it, where a check, which judges the source, warns of it.
+    @question
+    fn words_unset(read: AvraManifestRead) -> List<AvraPlacedSaid> {
+        let m = self.manifest()
+        self
+            .manifest_placed(
+                [AvraSaid { span: m.line(read)!, voice: hole_unset(w, row_of(read).key, name!) } for w in m.words(read) for name in [hole_owed(w)] if name != null],
+            )
+    }
+
+    /// Each word of this package's `[link]` this machine leaves unnamed, as a check says it.
+    fn links_warned() -> List<AvraPlacedSaid> { [s with { voice: s.voice with { weight: AvraWeight.Warning } } for r in MANIFEST_ROWS if r.kind is .LinkWords && r.read != null for s in self.words_unset(r.read!)] }
+
+    /// The refusal of the library `name`, which no directory a link looks in holds, said at the line that names it: none
+    /// where this manifest names no such library.
+    fn library_absent(name: string) -> AvraPlacedSaid? {
+        let m = self.manifest()
+        let held = (w) -> hole_filled(w, (n) -> .Ok(environment(n) ?? "")) catch w
+        if !m.words(AvraManifestRead.LinkLibs).any(held(it) == name) { return null }
+        self
+            .manifest_placed([AvraSaid { span: m.line(AvraManifestRead.LinkLibs)!, voice: no_library(name) }])
+            .first()
+    }
+
+    /// The path the manifest's `[bin]` gives this package's own program: none where it names none.
+    @question
+    fn bin_path() -> string? { self.manifest().text(AvraManifestRead.BinPath) }
+
+    /// Whether the program of this package shares the machine's measure of memory: unless its manifest says not.
+    @question
+    fn pooled() -> bool { !self.manifest().denies(AvraManifestRead.Pooled) }
+
+    /// Each package the program of this one gives two directories, as `place_rows` found.
+    @question
+    fn packages_apart() -> List<AvraPackageApart> { [] }
+
+    /// Places each package the manifest of a package of `met` names and no file imports, then each its own names: a row
+    /// is judged whether or not anything reads its package. `placed_by` is the package whose row placed each one placed
+    /// so, and `nowhere` each package imported that no row places.
+    fn place_rows(
+        mut met: Map<AvraPackageName, bool>,
+        mut placed_by: Map<AvraPackageName, AvraPackageName>,
+        nowhere: List<AvraPackageName>,
+    ) {
+        mut twice: List<AvraPackageApart> = []
+        mut open = met.keys().map((n) -> AvraPackage { name: n })
+        while !open.is_empty() {
+            mut next: List<AvraPackage> = []
+            for p in open {
+                let here? = in_force().on_disk(p.file("")) else { continue }
+                for name, path in p.dependencies() {
+                    if nowhere.contains(name) { continue }
+                    let dir = joined_path(here, path)
+                    if !met.has(name) {
+                        met.set(name, true)
+                        placed_by.set(name, p.name)
+                        next.push(AvraPackage.lying_at(name, dir))
+                        continue
+                    }
+                    let by? = placed_by.get(name) else { continue }
+                    let lies = in_force().on_disk(AvraPackage { name: name }.file(""))
+                    if lies != real_path(dir) ?? normalized(dir) {
+                        twice
+                            .push(
+                                AvraPackageApart {
+                                    name: name,
+                                    placed_by: by,
+                                    named_by: p.name,
+                                    path: path,
+                                },
+                            )
+                    }
+                }
+            }
+            open = next
+        }
+        if self.packages_apart() != twice { AvraPackage_packages_apart_set(self, twice) }
+    }
+
+    /// Every law this package's manifest breaks, said at the line that breaks it: none for a package no manifest stands
+    /// for. A row its own text is refused at says nothing more.
+    @question
+    fn manifest_refused() -> List<AvraSaid> {
+        if !self.manifested() { return [] }
+        let m = self.manifest()
+        let written = m.refused()
+        written
+            .concat(
+                [AvraSaid { span: d.span, voice: v! } for d in m.dependencies() if d.path != null && !written.any(it.span == d.span) for v in [self.row_refused(d)] if v != null],
+            )
+            .concat(self.apart_said(m.dependencies()))
+    }
+
+    /// Why the row `d` is refused, by the first law it breaks: none where it breaks none.
+    fn row_refused(d: AvraManifestDependency) -> AvraVoice? {
+        let name = spelled_by_use(d.name)
+        let round = self.way_back(name)
+        if round != null { return circular(round!.map(spelled_by_manifest)) }
+        self.row_unstanding(d)
+    }
+
+    /// Why the row `d` names no package that stands under that name: none where one does. A tool reads its sites by
+    /// names of its own.
+    fn row_unstanding(d: AvraManifestDependency) -> AvraVoice? {
+        let name = spelled_by_use(d.name)
+        let p = AvraPackage { name: name }
+        if !p.manifested() { return absent(d.name, d.path!) }
+        let named? = p.manifest_name() else { return null }
+        if named == name || self.sites().contains(name) { null } else { misnamed(d.name, spelled_by_manifest(named)) }
+    }
+
+    /// Each package this one's program gives two directories, said at the row of `rows` that comes to the second.
+    fn apart_said(rows: List<AvraManifestDependency>) -> List<AvraSaid> {
+        [AvraSaid { span: d!.span, voice: apart(a) } for a in self.packages_apart() for d in [rows.find((r) -> self.comes_to(spelled_by_use(r.name), a.named_by))] if d != null]
+    }
+
+    /// Whether the rows of `from`, or of a package they come to, name the package `to`, itself among them.
+    fn comes_to(from: AvraPackageName, to: AvraPackageName) -> bool { walked([from], (n) -> AvraPackage { name: n }.dependencies().keys()).has(to) }
+
+    /// The packages this one's manifest names that no package standing under the name answers: what a `use` of one says
+    /// is said at its row.
+    @question
+    fn unstanding() -> List<AvraPackageName> { [spelled_by_use(d.name) for d in self.manifest().dependencies() if d.path != null && self.row_unstanding(d) != null] }
+
+    /// The shortest way from this package through the one named `start` back to itself, by the rows of each manifest:
+    /// none where none comes back. Every package stands on the prelude, so whatever it names comes back to it.
+    fn way_back(start: AvraPackageName) -> List<AvraPackageName>? {
+        if self.name == PRELUDE { return [PRELUDE, start, PRELUDE] }
+        mut met: Map<AvraPackageName, bool> = {}
+        mut ways = [[self.name, start]]
+        while !ways.is_empty() {
+            let round = ways.find(it.last() == self.name)
+            if round != null { return round }
+            mut longer: List<List<AvraPackageName>> = []
+            for way in ways {
+                for name in AvraPackage { name: way.last()! }.dependencies().keys() {
+                    if met.has(name) { continue }
+                    met.set(name, true)
+                    longer.push(way.concat([name]))
+                }
+            }
+            ways = longer
+        }
+        null
+    }
+
+    /// What the manifests of the packages `packages` break, which a program of this one reaches, and the prelude's, which
+    /// every program stands on: this one's own is among its laws.
+    fn manifests_beside(packages: List<AvraPackageName>) -> List<AvraPlacedSaid> {
+        [s for n in [PRELUDE].concat(packages).distinct() if n != self.name for p in [AvraPackage { name: n }] for s in p.manifest_placed(p.manifest_refused())]
+    }
+
+    /// Whether a law is broken by this package's manifest, or by one of the packages `packages` its program reaches.
+    fn manifests_unfit(packages: List<AvraPackageName>) -> bool { !self.package_said().manifest.is_empty() || !self.manifests_beside(packages).is_empty() }
+
+    /// `said` of this package's manifest, each where it stands.
+    fn manifest_placed(said: List<AvraSaid>) -> List<AvraPlacedSaid> { said.map((s) -> self.placed_said(AvraSourceFile.Written(MANIFEST), s)) }
+}

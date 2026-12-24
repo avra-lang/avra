@@ -1,0 +1,159 @@
+//! WHAT A RUN STOPPED FOR THAT WAS NOT THE TEST'S OWN: Git's transport to GitHub, a runner that did not answer, a ref
+//! already taken, or a run that ended without its compiler identity. A file stopped for one of these is begun again,
+//! bounded, and on another runner where the runner named is the cause.
+use commands.steps.{SAID_NOTHING}
+use remote.github.{RemoteName}
+
+/// How many times a file stopped for an infrastructure cause is tried: the first run and its retries.
+export const INFRA_TRIES: int = 3
+
+/// The infrastructure causes a file's run is tried over.
+export enum InfraKind {
+    Github
+    RunnerSilent
+    RunnerTaken
+    NoIdentity
+    RunnerFull
+    TreeLost
+}
+
+/// A file's run stopped for `kind`; `runner`, where one is the cause, is the runner the next try leaves out.
+export type InfraFault = { kind: InfraKind, runner: RemoteName? = null }
+
+impl InfraKind {
+    /// The cause in words, for the refusal when every try failed.
+    fn word() -> string {
+        match self {
+            .Github -> "GitHub transport",
+            .RunnerSilent -> "runner did not answer",
+            .RunnerTaken -> "runner ref already taken",
+            .NoIdentity -> "no compiler identity",
+            .RunnerFull -> "runner's disk was full",
+            .TreeLost -> "runner lost the tree it was sent",
+        }
+    }
+}
+
+/// Why a run stopped, if it is an infrastructure cause; `on`, the runner the run was on, is the cause where the run
+/// wrote no compiler identity.
+export fn infra_fault(why: string, on: RemoteName? = null) -> InfraFault? {
+    if github_failed(why) { return InfraFault { kind: .Github } }
+    if why.contains("was asked for and did not answer in") {
+        return InfraFault { kind: .RunnerSilent, runner: asked_runner(why) }
+    }
+    if why.contains("cannot lock ref") && why.contains("reference already exists") {
+        return InfraFault { kind: .RunnerTaken, runner: locked_runner(why) }
+    }
+    if why.contains("the run wrote no compiler identity") {
+        return InfraFault { kind: .NoIdentity, runner: on }
+    }
+    if why.contains("did not say its system") || why.contains("could not say its system") {
+        return InfraFault { kind: .RunnerSilent, runner: named_after(why, "runner ") ?? on }
+    }
+    if why.contains("was lost while the runner stood") {
+        return InfraFault { kind: .RunnerSilent, runner: named_after(why, "its run on ") ?? on }
+    }
+    if why.contains(NO_ROOM) {
+        return InfraFault { kind: .RunnerFull, runner: named_after(why, "the runner ") ?? on }
+    }
+    if why.contains(TREE_LOST) {
+        return InfraFault { kind: .TreeLost, runner: named_after(why, "the runner ") ?? on }
+    }
+    if why.contains("the runner ended beneath it") ||
+        why.contains("did not start within") ||
+        why.contains("was lost before it started") {
+        return InfraFault { kind: .RunnerSilent, runner: on }
+    }
+    if why.contains("the compiler did not go from") { return InfraFault { kind: .RunnerSilent, runner: on } }
+    if why.contains("the files did not go") {
+        return InfraFault {
+            kind: .RunnerSilent,
+            runner: named_after(why, "the files did not go to ") ?? on,
+        }
+    }
+    if why.contains("Connection timed out") ||
+        why.contains("Connection reset by peer") ||
+        why.contains("banner exchange") ||
+        why.contains("ssh: connect to host") ||
+        why.contains("Operation timed out") ||
+        why.contains("No route to host") ||
+        why.contains("Connection refused") ||
+        why.contains("Connection closed by") ||
+        why.contains("kex_exchange_identification") ||
+        why.contains("client_loop: send disconnect") ||
+        why.contains("mux_client_") ||
+        why.contains(SAID_NOTHING) {
+        return InfraFault { kind: .RunnerSilent, runner: on }
+    }
+    null
+}
+
+/// What a run is told by whose runner had no room left on its disk, after that runner's name.
+const NO_ROOM = "had no room left on its disk"
+
+/// Why a run on `runner` is no verdict where that had no room left on its disk.
+export fn no_room_on(runner: RemoteName) -> string { "the runner ${runner.of} ${NO_ROOM}, so this is no verdict of the run" }
+
+/// What a run is told by that did not stand in the tree it was sent, after its runner's name.
+const TREE_LOST = "lost the tree it was sent"
+
+/// How `host/there.sh` begins its last word on such a run.
+const TREE_UNSENT = "remote: this runner's tree is not what was sent: "
+
+/// Why a run on `runner` that ended by `status` and said `err` is no verdict, where it did not stand in the tree it was sent, before it
+/// or to its end; none where it did.
+export fn tree_lost(runner: RemoteName, status: int, err: string) -> string? {
+    let last = err.trim().split("\n").last() ?? ""
+    if status != 2 || !last.starts_with(TREE_UNSENT) { return null }
+    tree_lost_on(runner, last.substring(TREE_UNSENT.length, last.length))
+}
+
+/// That, and `what` was found.
+export fn tree_lost_on(runner: RemoteName, what: string) -> string { "the runner ${runner.of} ${TREE_LOST} (${what}), so this is no verdict of the run" }
+
+/// The runner a message names just after `lead`, as `runner p56 did not say its system` or `its run on p31 was lost`.
+fn named_after(why: string, lead: string) -> RemoteName? {
+    let rest? = why.split(lead).drop(1).first() else { return null }
+    let word = rest.split(" ").first() ?? ""
+    let name = (word.split(":")[0] ?? word).trim()
+    if name.is_empty() { null } else { RemoteName(name) }
+}
+
+/// Whether Git said GitHub or the path to it failed, never another refusal of Git's own.
+fn github_failed(why: string) -> bool {
+    [
+        "Failed to connect to github.com",
+        "Error in the HTTP2 framing layer",
+        "expected flush after ref listing",
+        "Could not resolve host: github.com",
+        "Connection reset by peer",
+        "Recv failure",
+        "Transferred a partial file",
+        "RPC failed; curl",
+        "HTTP/2 stream",
+    ]
+        .any((phrase) -> why.contains(phrase))
+}
+
+/// The runner a failed start named: `the runner p47 was asked for and did not answer in 240 s`.
+fn asked_runner(why: string) -> RemoteName? {
+    let rest? = why.split("the runner ").drop(1).first() else { return null }
+    let name = (rest.split(" ").first() ?? "").trim()
+    if name.is_empty() { null } else { RemoteName(name) }
+}
+
+/// The runner whose ref a start found already taken: `cannot lock ref 'refs/heads/warm/p56': reference already exists`.
+fn locked_runner(why: string) -> RemoteName? {
+    for line in why.split("\n") {
+        if !line.contains("cannot lock ref") { continue }
+        let rest? = line.split("refs/heads/warm/").drop(1).first() else { continue }
+        let name = (rest.split("'").first() ?? rest).trim()
+        if !name.is_empty() { return RemoteName(name) }
+    }
+    null
+}
+
+/// How many infrastructure retries a proof spent, in words.
+export fn retries_word(count: int) -> string {
+    if count == 1 { "1 runner retry" } else { "${count} runner retries" }
+}

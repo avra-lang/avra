@@ -1,0 +1,178 @@
+//! A TREE'S OWN COMPILER, BUILT ONCE FOR EVERYBODY. The one that built it puts it, by the key of what it was built from and how,
+//! where every runner can lay it, as soon as it stands and whatever comes of the round that wanted it. The first compiler of a
+//! tree and a later one are of two keys, so neither is ever laid for the other; the later one is also what a landing's proof comes
+//! to, and puts. The pool says of each which it is, what built it, and its sha256, and names it only once it stands there whole. A
+//! runner asks there before it builds, since the one that built it may be gone the next minute. A compiler of a known key that is
+//! built again is a fault, and is said as one.
+use @std.io.{make_dirs, text_at, write_text}
+use @std.path.{dir_of}
+use @std.time.{ms, now_ms, sleep}
+use remote.dealing.{LinePut, line_put}
+use remote.room.{RemoteStore}
+use remote.github.{release_has}
+use remote.runner.{Runner}
+
+/// The release that holds what runners share, as `host/there.sh` names it.
+const POOL_RELEASE = "warm-trunk"
+
+/// How long a compiler may take to go up or come down, in milliseconds: some 30 MB.
+const POOLED_WITHIN_MS = 120000
+
+/// How long a runner's answers may take to go up, those still written waited for, and to come down, the trunk's root first where it was
+/// not laid there, in milliseconds: some 2500 MB, 600 of them packed.
+const ANSWERS_UP_MS = 90000
+const ANSWERS_DOWN_MS = 150000
+
+/// How long a name the pool was heard to have none of is not asked after again, in milliseconds.
+const UNHEARD_MS = 30000
+
+/// What this process heard of a name of the pool, and when.
+type OwnHeard = { held: bool, at_ms: int }
+
+once fn own_heard() -> Cell<Map<string, OwnHeard>> { Cell.new({}) }
+
+/// Whether one asks after a name now: many want the same one at once, and hear it from the first.
+once fn own_asking() -> Cell<bool> { Cell.new(false) }
+
+/// Whether the pool holds `key`'s compiler whole, by what this machine hears of it: false too where it hears nothing.
+export fn pool_holds(key: string, asked: fn(string) -> bool = (n) -> release_has(POOL_RELEASE, n)) -> bool {
+    while own_asking().get() { sleep(ms(20)) }
+    own_asking().set(true)
+    defer own_asking().set(false)
+    own_holds("own-${key}.whole", asked)
+}
+
+/// Which compiler of a tree one is: the first, which the trunk's makes of it; the second, which that made; or the one that makes
+/// itself, which a landing's proof comes to.
+export enum OwnMade {
+    First
+    Second
+    Settled
+}
+
+impl OwnMade {
+    /// As the pool says it.
+    fn word() -> string { match self { .First -> "first", .Second -> "second", .Settled -> "settled" } }
+}
+
+/// What a runner says of `key`'s compiler as it answers `said` to having laid it: which it is and what built it, where it came from
+/// the pool just now. Null where it laid none.
+export fn own_laid_told(key: string, said: string) -> string? {
+    let words = said.trim().split(" ")
+    if words.first() != "laid" { return null }
+    if words.length < 3 { return "has avra3 of ${key} already" }
+    "lays avra3 of ${key} from the pool: the ${words[1]} compiler of its tree, built by the avra3 ${words[2]}"
+}
+
+/// What came of a compiler put into the pool: its sha256, empty where the runner did not say it, and what went wrong, empty where it
+/// stands there and what is old was let go of.
+export type OwnPut = { sum: string, wrong: string }
+
+/// What `said`, a runner's answer to putting `key`'s compiler from `on`, comes to.
+export fn own_put_told(key: string, on: string, said: string) -> OwnPut {
+    let lines = said.trim().split("\n")
+    let words = (lines.first() ?? "").split(" ")
+    let sum = if words.length == 2 { words[1] } else { "" }
+    let wrong = if words.first() == "stands" { "" } else if words.first() == "other" { "!! THE POOL HOLDS ANOTHER FILE as avra3 of ${key} than ${on} has, so one of the two is not what that key says" } else { "!! avra3 of ${key} DID NOT GO INTO THE POOL from ${on}, so another may have to build it again" }
+    OwnPut { sum: sum, wrong: [wrong].concat(lines.drop(1).map("${on}: ${it}")).filter(!it.is_empty()).join("; ") }
+}
+
+/// What came of a runner's answers put into the pool: what lies there, none where nothing does, and what went wrong, empty where they do.
+export type AnswersPut = { put: LinePut?, wrong: string }
+
+/// What `said`, the answer of the runner `on` to putting what it worked out, or why it gave none, comes to. A script that does not
+/// know a verb says nothing, and ends well.
+export fn answers_put_told(on: string, said: Result<string, string>) -> AnswersPut {
+    let text = said catch ""
+    let why = match said { .Ok(_) -> text.trim(), .Err(w) -> w }
+    let put = line_put(text.trim())
+    let wrong = if put != null { "" } else if why.is_empty() { "!! NO RUNNER IS HANDED WHAT ANOTHER WORKED OUT: the scripts of ${on} do not know `answers-up`, so they are older than this driver, and each runner works it out: `wisp2 remote publish` from the trunk gives them the verb" } else { "${on} could not hand on what it worked out, so another that has it is asked: ${why}" }
+    AnswersPut { put: put, wrong: wrong }
+}
+
+/// Whether the pool holds the name `name`, by `asked` where that is not known.
+fn own_holds(name: string, asked: fn(string) -> bool) -> bool {
+    let heard = own_heard().get().get(name)
+    if heard != null && (heard!.held || now_ms() - heard!.at_ms < UNHEARD_MS) { return heard!.held }
+    let held = asked(name)
+    own_heard().put(name, OwnHeard { held: held, at_ms: now_ms() })
+    held
+}
+
+impl Runner {
+    /// `key`'s compiler laid in this runner's own store from the pool; false where the pool has none, or it did not come whole.
+    fn own_laid(key: string) -> bool {
+        let told? = own_laid_told(key, self.answer(["own-down", key], POOLED_WITHIN_MS) ?? "") else { return false }
+        self.said(told)
+        true
+    }
+
+    /// The compiler kept here as `kept`, or as `key`, put into the pool as `key`'s, which is the `made` of its tree.
+    fn own_put(key: string, made: OwnMade, kept: string = "") -> OwnPut {
+        let words = ["own-up", key, made.word()].concat(if kept.is_empty() { [] } else { [kept] })
+        own_put_told(key, self.name.of, self.answer(words, POOLED_WITHIN_MS) ?? "")
+    }
+
+    /// What the line's `store` holds here beyond the trunk's root it was begun from put into the pool, beside `key`'s compiler, for every
+    /// runner to lay; none where it did not go up, which is said, and once in all, by `heard`, where its scripts are too old.
+    fn answers_put(key: string, store: RemoteStore, heard: Cell<bool>) -> LinePut? {
+        let began = now_ms()
+        let told = answers_put_told(self.name.of, self.answers_asked(key, store))
+        let put? = told.put else {
+            let loud = told.wrong.starts_with("!!")
+            if !loud || !heard.get() { println("    ${told.wrong}") }
+            if loud { heard.set(true) }
+            return null
+        }
+        self
+            .said(
+                "hands on what it worked out: ${put.mb} MB in the pool after ${(now_ms() - began) / 1000} s",
+            )
+        put
+    }
+
+    /// What it says as it puts what it worked out with `key`'s compiler: one that does not hear within a place's time is not waited for.
+    fn answers_asked(key: string, store: RemoteStore) -> Result<string, string> {
+        self.hears()?
+        self.answer_or_why(["answers-up", key, store.word()], ANSWERS_UP_MS)
+    }
+
+    /// `put` laid in the line's `store` here: false where it did not come, which is said with why.
+    fn answers_laid(put: LinePut, store: RemoteStore) -> bool {
+        let said = self
+            .answer_or_why(["answers-down", put.name, put.root, "${put.mb}", store.word()], ANSWERS_DOWN_MS)
+        let why = match said {
+            .Ok(text) -> if text.trim() == "laid" { return true } else { text.trim() },
+            .Err(w) -> w,
+        }
+        println("    ${self.name.of} works out by itself what another handed on: ${why}")
+        false
+    }
+}
+
+/// What a runner without `key`'s compiler does for it, by whether its own store has it, a runner is named that hands it out, and
+/// the pool was asked and had none.
+export enum OwnStep {
+    Lays
+    Handed
+    Pooled
+    Builds
+}
+
+export fn own_step(stands: bool, named: bool, unpooled: bool) -> OwnStep {
+    if stands { .Lays } else if named { .Handed } else if !unpooled { .Pooled } else { .Builds }
+}
+
+/// What is said of `key`'s compiler as it is about to be built, where that is a fault: it is `pooled`, or the note at `note` tells
+/// of a build before. Nothing where it is the first.
+export fn built_again(note: string, key: string, pooled: bool) -> string {
+    let before = (text_at(note) ?? "").trim()
+    let why = if pooled { "the pool holds it, and it did not come whole" } else if !before.is_empty() { "it was built on ${before}, and no runner that answers and no pool holds it" } else { "" }
+    if why.is_empty() { "" } else { "!! A FAULT: avra3 of ${key} is BUILT AGAIN: ${why}" }
+}
+
+/// The build of a compiler on `runner` noted at `note`.
+export fn built_noted(note: string, runner: Runner) {
+    let _ = make_dirs(dir_of(note))
+    let _ = write_text(note, "${runner.name.of}\n")
+}

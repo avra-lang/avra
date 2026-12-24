@@ -1,0 +1,170 @@
+//! THE REDUNDANCY PROFILE'S PROBES: every direct call that answers something bracketed by the runtime's rows
+//! (runtime/avra_redund.c). The call is timed; what it was handed and what it answered are given to the runtime after it,
+//! each whole: a value carried in several registers a part at a time. So a call made again with equal arguments to an equal
+//! answer is counted where it was made, however far beneath it the work was done. A fn that writes no cell is judged at
+//! every call; any other only once a call took long enough to be worth its arguments being read. Only a program built to be
+//! profiled carries them.
+use @std.ir.{BoxKind, Ins, Layout, Reg, RtKind, RtSig, dst_of, extern_row, remapped}
+
+/// What each probe is, as the back end declares it: inert, since a probe reads a box and never resolves it as a name.
+export fn redundancy_rows() -> List<RtSig> {
+    [
+        extern_row(ENTER, RtKind.Void, [RtKind.Ptr]),
+        extern_row(ENTER_STILL, RtKind.Void, [RtKind.Ptr]),
+        extern_row(ENDED, RtKind.Void, []),
+        extern_row(WORD, RtKind.Void, [RtKind.I64]),
+        extern_row(REAL, RtKind.Void, [RtKind.F64]),
+        extern_row(BOX, RtKind.Void, [RtKind.Ptr]),
+        extern_row(PLACE, RtKind.Void, [RtKind.Ptr]),
+        extern_row(TAGGED, RtKind.Void, [RtKind.I64, RtKind.I64, RtKind.I64]),
+        extern_row(ANSWERED, RtKind.Void, []),
+        extern_row(LEAVE, RtKind.Void, []),
+    ]
+        .map(it with { inert: true })
+}
+
+/// A call begun: of any fn, and of one that writes no cell.
+const ENTER: string = "avra_redund_enter"
+const ENTER_STILL: string = "avra_redund_enter_still"
+
+/// The call over; each part of what it was handed; what follows is its answer; and the call judged.
+const ENDED: string = "avra_redund_ended"
+const WORD: string = "avra_redund_word"
+const REAL: string = "avra_redund_real"
+const BOX: string = "avra_redund_box"
+const PLACE: string = "avra_redund_place"
+const TAGGED: string = "avra_redund_tagged"
+const ANSWERED: string = "avra_redund_answered"
+const LEAVE: string = "avra_redund_leave"
+
+/// `b` with every direct call it makes that answers something bracketed by the probes, `still` naming the fns that write no
+/// cell, the site named by the callee and `b`. The registers the probes need are numbered where they are defined, between
+/// those `b` defined before and those after, so registers that stand side by side still do.
+export fn probed(b: Body, still: Map<string, bool>) -> Body {
+    if !b.ins.any(answering_call(it, b.layouts)) { return b }
+    let p = RedundancyProbing { body: b, moved: Cell.new([i for i in 0..b.seats.length]) }
+    for i in b.ins { p.passed(i, still) }
+    b with { ins: p.ins.get(), layouts: p.laid_out(), gives: if b.gives == null { null } else { p.at(b.gives!) } }
+}
+
+/// A body being probed: its instructions so far, where each register it defined now stands, and the layout of each register
+/// the probes defined, by its number.
+type RedundancyProbing = {
+    body: Body,
+    moved: Cell<List<int>>,
+    ins: Cell<List<Ins>> = Cell.new([]),
+    added: Cell<Map<int, Layout>> = Cell.new({}),
+    calls: Cell<int> = Cell.new(0),
+}
+
+impl RedundancyProbing {
+    /// `i` passed on, bracketed where it is a call that answers something.
+    fn passed(i: Ins, still: Map<string, bool>) {
+        match i {
+            .Call(dst, callee, args) -> if answers(self.body.layouts, dst) {
+                self.bracketed(i, dst, callee, args, still.has(callee))
+            } else {
+                self.kept(i)
+            },
+            rest -> self.kept(i),
+        }
+    }
+
+    /// The call `i` of `callee`, its answer in `dst`, between its probes.
+    fn bracketed(i: Ins, dst: Reg, callee: string, args: List<Reg>, still: bool) {
+        self.calls.set(self.calls.get() + 1)
+        let label = self
+            .minted(
+                Layout.Boxed(BoxKind.Text),
+                (r) -> Ins
+                    .ConstStr(
+                        r,
+                        "${callee} called by ${self.body.home ?? self.body.name}, call ${self.calls.get()}",
+                    ),
+            )
+        self.probe(if still { ENTER_STILL } else { ENTER }, [label])
+        self.kept(i)
+        self.probe(ENDED, [])
+        for a in args { self.handed(self.at(a), self.body.layouts[a.index]) }
+        self.probe(ANSWERED, [])
+        self.handed(self.at(dst), self.body.layouts[dst.index])
+        self.probe(LEAVE, [])
+    }
+
+    /// `i` as the body wrote it, its registers where they now stand.
+    fn kept(i: Ins) {
+        let d = dst_of(i)
+        if d != null { self.reaches(d!.index) }
+        self.ins.push(remapped(i, (r) -> self.at(r)))
+    }
+
+    /// Every register up to `index` placed past those the probes defined so far.
+    fn reaches(index: int) { for r in self.moved.get().length..index + 1 { self.moved.push(r + self.added.get().length) } }
+
+    /// Where the body's register `r` now stands.
+    fn at(r: Reg) -> Reg { Reg { index: self.moved.get().get(r.index) ?? r.index + self.added.get().length } }
+
+    /// A register of the probes' own, laid out as `l` and defined by what `make` makes of it.
+    fn minted(l: Layout, make: fn(Reg) -> Ins) -> Reg {
+        let r = Reg { index: self.moved.get().length + self.added.get().length }
+        self.added.put(r.index, l)
+        self.ins.push(make(r))
+        r
+    }
+
+    fn probe(row: string, args: List<Reg>) { self.ins.push(Ins.CallRtVoid(row, args)) }
+
+    /// The value in `r`, laid out as `l`, given to the runtime whole.
+    fn handed(r: Reg, l: Layout) {
+        match l {
+            .Void -> {},
+            .Word or .Truth -> self.probe(WORD, [r]),
+            .Real -> self.probe(REAL, [r]),
+            .Boxed(_) -> self.probe(BOX, [r]),
+            .Bare -> self.probe(PLACE, [r]),
+            .Fields(fields) -> { for i, f in fields { self.part(r, i, f) } },
+            .Tagged(counted) -> self
+                .probe(
+                    TAGGED,
+                    [
+                        self.minted(Layout.Word, (p) -> Ins.Extract(p, r, 0)),
+                        self.minted(Layout.Word, (p) -> Ins.Extract(p, r, 1)),
+                        self.minted(Layout.Word, (p) -> Ins.ConstInt(p, counted)),
+                    ],
+                ),
+            .Maybe(value) -> {
+                self.part(r, 0, Layout.Truth)
+                self.part(r, 1, value)
+            },
+        }
+    }
+
+    /// The part `i` of the value in `r`, laid out as `l`, given to the runtime.
+    fn part(r: Reg, i: int, l: Layout) { self.handed(self.minted(l, (p) -> Ins.Extract(p, r, i)), l) }
+
+    /// Every register's layout, by its number.
+    fn laid_out() -> List<Layout> {
+        self.reaches(self.body.layouts.length - 1)
+        let added = self.added.get()
+        mut out = [added.get(i) ?? Layout.Word for i in 0..self.moved.get().length + added.length]
+        for was, now in self.moved.get() { out[now] = self.body.layouts[was] }
+        out
+    }
+}
+
+/// Whether `i` calls a fn by name that answers something.
+fn answering_call(i: Ins, layouts: List<Layout>) -> bool {
+    match i { .Call(dst, _callee, _args) -> answers(layouts, dst), rest -> false }
+}
+
+fn answers(layouts: List<Layout>, dst: Reg) -> bool {
+    match layouts[dst.index] { .Void -> false, rest -> true }
+}
+
+/// The fns of `fns` that write no cell and take no seat they may write or keep, by name: equal arguments always make their
+/// answer equal, so a call of one is judged however short it is.
+export fn still_of(fns: List<Body>) -> Map<string, bool> {
+    mut still: Map<string, bool> = {}
+    for f in fns { if f.writes_no_cell && !f.marks.any(it.mutable || it.consumed) { still.set(f.name, true) } }
+    still
+}

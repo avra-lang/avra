@@ -1,0 +1,174 @@
+//! WALKS: what a `for` and a comprehension's `for` part read each turn. A value is walked as `WALKABLE` says. A call of
+//! `reversed` or `zip` written in a walk's head answers how to walk what it was called on, and no list is made for it.
+use @std.ir.{BoxKind, Ins, Layout, Operation, Reg}
+use homes.{PRELUDE}
+use layouts.{AvraWalk, AvraWalkSource, LIST, avra_walk}
+use features.loops.voices.{LOOP_ZIP_HEAD}
+use lowers.{AvraLowering, AvraMemberCall, AvraSubject, unwalked_walked, verb}
+use package.{answered_by}
+use types.{SUPPLY}
+
+/// The call a walk's head ends in that says how to walk: its node and the member it names.
+type AvraHeadCall = { node: int, name: string }
+
+/// A walk's head that ends in such a call: the layouts the walk binds its first and its last name at, and the walk the
+/// call answers once it is lowered.
+export type AvraHeading = { call: AvraHeadCall, first: Layout, element: Layout, walk: Cell<List<AvraWalkSource>> }
+
+/// The member that walks a list, a range or octets from its last element back.
+const REVERSED: string = "reversed"
+
+/// The member that walks two lists together.
+const ZIP: string = "zip"
+
+export impl AvraLowering {
+    /// The value of node `source` walked, each turn binding `names` — an index or key first where there are two, the
+    /// element last — then `body` run in a scope of its own, in the context `room` makes once the turns are known.
+    fn walked(
+        names: List<int>,
+        source: int,
+        body: fn(AvraLowering),
+        room: fn(AvraLowering, AvraWalkSource) -> AvraLowering = (cx, _s) -> cx,
+    ) -> Reg? {
+        let walked = self.type_of(source)
+        if self.type_marked(walked, SUPPLY) { return self.supplied_walked(names, source, walked, body) }
+        let call = self.head_call(source)
+        let how = avra_walk(walked, self.laying)
+        if call == null && how == null { return self.refuse(source, unwalked_walked(walked)) }
+        let laid = [self.laid(d) for d in names]
+        if laid.any(it == null) { return null }
+        let s? = self.source_walked(source, call, how, laid[0]!, laid[laid.length - 1]!) else { return null }
+        room(self, s)
+            .looped(
+                s.from,
+                s.to,
+                (inner, here) -> {
+                    let at = if s.last == null {
+                        here
+                    } else {
+                        inner.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, s.last!, here))
+                    }
+                    for i, d in names {
+                        let last = i == names.length - 1
+                        let read = if last { s.items } else { s.keys }
+                        let place = if last { at } else { here }
+                        let held = if last && s.octets != null {
+                            inner.octet_walked(s.octets!, place)
+                        } else if read == null {
+                            place
+                        } else {
+                            inner.element_walked(source, read!, place, laid[i]!) ?? place
+                        }
+                        inner.bound.put(d, held)
+                    }
+                    body(inner with { repeated: inner.repeated + 1 })
+                },
+            )
+        null
+    }
+
+    /// The walk of the node `source`, its first name laid out `first` and its last `element`: as the `call` its head ends
+    /// in answers, else its value as `how` says.
+    fn source_walked(
+        source: int,
+        call: AvraHeadCall?,
+        how: AvraWalk?,
+        first: Layout,
+        element: Layout,
+    ) -> AvraWalkSource? {
+        if call != null {
+            let head = AvraHeading {
+                call: call!,
+                first: first,
+                element: element,
+                walk: Cell.new([]),
+            }
+            let _ = (self with { heading: head }).lowered(source)
+            return head.walk.get().first()
+        }
+        let v? = self.planned(source) ?? self.lowered(source) else { return null }
+        self.walk_source(how!, v, first, element)
+    }
+
+    /// The call of `reversed` or `zip`, the prelude's own, the head `source` ends in; none where it ends in another.
+    fn head_call(source: int) -> AvraHeadCall? {
+        let steps = self.postfix_at(source)?.step() ?? []
+        let node? = steps.last()?.at else { return null }
+        let name? = steps.get(steps.length - 2)?.named()?.written() else { return null }
+        let callee? = self.resolution.get(node)?.reaches() else { return null }
+        let mine = match callee {
+            .Verb(owner, member) -> owner == LIST && member == ZIP && name == ZIP,
+            .Defined(s) -> name == REVERSED && s.member == REVERSED && answered_by(s) == PRELUDE,
+            rest -> false,
+        }
+        if mine { AvraHeadCall { node: node, name: name } } else { null }
+    }
+
+    /// The walk the call at the end of this head answers, called on `at` with `given`: its receiver backwards, or both
+    /// lists as far as the shorter goes.
+    fn head_answered(h: AvraHeading, at: AvraSubject, given: List<int>) -> Reg? {
+        let me? = self.subject_value(at) else { return null }
+        if h.call.name == REVERSED {
+            let how? = avra_walk(self.type_of(at.node), self.laying) else { return self.refuse(at.node, unwalked_walked(self.type_of(at.node))) }
+            h.walk.push(self.backwards(self.walk_source(how, me, h.first, h.element)))
+            return me
+        }
+        let other? = self.lowered(given[0]) else { return null }
+        let mine = self.elements_in(me, h.first)
+        let theirs = self.elements_in(other, h.element)
+        let shorter = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Lt, mine, theirs))
+        let from = self.word(0)
+        h
+            .walk
+            .push(
+                AvraWalkSource {
+                    from: from,
+                    to: self.chosen(Layout.Word, shorter, (_cx) -> mine, (_cx) -> theirs),
+                    items: other,
+                    keys: me,
+                },
+            )
+        me
+    }
+
+    /// The walk `s` from its last element back: as many turns, counted from zero.
+    fn backwards(s: AvraWalkSource) -> AvraWalkSource {
+        let one = self.word(1)
+        let last = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, s.to, one))
+        let turns = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, s.to, s.from))
+        s with { from: self.word(0), to: turns, last: last }
+    }
+
+    /// What a `for` walks over the value `v`, its first name binding a `first` and its last an `element` each turn: a
+    /// range its two ends; a list its elements by index; a map its keys and its values, and a set what it holds, read in
+    /// place by one index — held, so a write to it copies them first.
+    fn walk_source(how: AvraWalk, v: Reg, first: Layout, element: Layout) -> AvraWalkSource {
+        match how {
+            .Counted -> AvraWalkSource { from: self.part(v, 0), to: self.part(v, 1) },
+            .Octets -> self.octets_walked(v),
+            .Listed -> AvraWalkSource { from: self.word(0), to: self.elements_in(v, element), items: v },
+            .Members -> self.walk_source(AvraWalk.Listed, self.keys_walked(v), first, element),
+            .Keyed -> {
+                let zero = self.word(0)
+                let keys = self.keys_walked(v)
+                let items = self.values_of(v, element, "avra_map_walk_vals")
+                AvraWalkSource {
+                    from: zero,
+                    to: self.elements_in(keys, first),
+                    items: items,
+                    keys: keys,
+                }
+            },
+        }
+    }
+
+    /// The keys of the map `m` as a walk reads them, in the order they were filed.
+    fn keys_walked(m: Reg) -> Reg { self.minted(Layout.Boxed(BoxKind.List), (r) -> Ins.CallRt(r, "avra_map_walk_keys", [m])) }
+}
+
+/// `xs.zip(ys)` anywhere but at the end of a walk's head: there is no pair to hold.
+@verb("List", "zip")
+fn list_zip(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let none: Map<string, string> = {}
+    cx.refuse(c.e, LOOP_ZIP_HEAD.said(none))
+}

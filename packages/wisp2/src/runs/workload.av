@@ -1,0 +1,318 @@
+//! THE PROGRAMS wisp2 BUILDS. Every check takes its programs from here, each laid fresh where the run builds it.
+use @std.io.{list_dir, make_dirs, text_at, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.text.{repeat}
+use commands.steps.{printed, run_of}
+use runs.edit.{WispEdit, WispSource}
+
+/// Where something stands, from the tree's root.
+export alias WispPath = string
+
+/// A program's name among its workload's.
+export alias WispProgram = string
+
+/// How many definitions a made program holds.
+export alias WispSize = int
+
+/// How many cores a build may use.
+export alias WispCores = int
+
+/// A set of programs.
+export enum WispWorkload {
+    /// The programs under `benchmarks/programs`, where a directory added is a program built, and one that is a long const.
+    Written
+    /// One program made at `steps` sizes, `n` definitions and each after twice the one before, so only its size differs: at two, the
+    /// pair a ratio holds; at more, the points a cost curve is fitted to.
+    Scaled(n: WispSize, steps: int)
+    /// ONE function made at two lengths, `n` statements in its body and twice that: what a cost per line of code, rather than
+    /// per function, is found by — a program that adds functions moves no statement count.
+    Longer(n: WispSize)
+    /// One written program built on one core and on every core, so only the cores working ahead differ.
+    OnCores(program: WispProgram)
+    /// The compiler itself: minutes and gigabytes, so only a word that asks for it builds it.
+    Compiler
+    /// A program that reads a library, with a generator of its own that asks the library for a word.
+    Generated
+}
+
+/// Where the compiler's package stands among the others.
+const PACKAGES: WispPath = "packages"
+
+/// Where the written programs stand.
+export const WRITTEN: WispPath = "benchmarks/programs"
+
+/// Where the program with a generator stands, and its name.
+const GENERATED: WispPath = "benchmarks/warm"
+const GENERATED_PROGRAM: WispProgram = "generated"
+
+/// Where a program that stands in a file is edited: `more` is written after `after`, in `file`, once for each turn the edit
+/// is made, so a body edited again is another text.
+export type WispPlace = { program: WispProgram, edit: WispEdit, file: WispPath, after: WispSource, more: WispSource }
+
+/// The places edited. A program is built after no edit that is not here.
+export const PLACES: List<WispPlace> = table<WispPlace> {
+    program     | edit        | file             | after                              | more
+    "lines-3"   | .Body       | "src/main.av"    | "n + 6"                            | "1"
+    "lines-140" | .Body       | "src/main.av"    | "\"tree"                           | "1"
+    "modules"   | .Body       | "src/shapes.av"  | "b.w * 1"                          | "1"
+    "text"      | .Body       | "src/main.av"    | "\"x"                              | "1"
+    "host-fn"   | .Body       | "src/host.av"    | "{ n + 1"                          | "1"
+    "shape"     | .Field      | "src/shapes.av"  | "at: int"                          | ", more: int = 0"
+    "circle"    | .Field      | "src/trees.av"   | "name: string"                     | ", age: int = 0"
+    "circle"    | .FnBetween  | "src/trees.av"   | "name each other.\n"               | "\nfn extra() -> int { 5 }\n"
+    "circle"    | .Body       | "src/trees.av"   | "fold(1"                           | "0"
+    "waits"     | .CalledBody | "src/walks.av"   | "fn rested(n: int) -> int {\n    " | "// "
+    "generated" | .Library    | "lib/src/lib.av" | "\"two"                            | "1"
+    "generated" | .ToolFirst  | "lib/src/lib.av" | "\"two"                            | "s1"
+    "generated" | .Field      | "lib/src/lib.av" | "a: string"                        | ", more: string = \"1\""
+    "generated" | .Body       | "src/gen.av"     | "{ \"!"                            | "1"
+    "generated" | .Signature  | "src/gen.av"     | "fn twice("                        | "more: int = 0"
+    "avra3"     | .Body       | "src/objects.av" | "{ 120"                            | "0"
+}
+
+/// The file of a made program that is edited.
+export const EDITED: WispPath = "src/group0/part3.av"
+
+impl WispWorkload {
+    /// What a run of it is called on the screen.
+    fn word() -> string {
+        match self {
+            .Written -> "programs",
+            .Generated -> "a generator",
+            .Scaled(_, steps) -> "${steps} sizes",
+            .Longer(_) -> "one long fn, two lengths",
+            .OnCores(_) -> "one core, then every core",
+            .Compiler -> "the compiler",
+        }
+    }
+
+    /// Its programs' names, in the order they are built, those written as they stand in the tree at `tree`.
+    fn programs(tree: WispPath) -> Result<List<WispProgram>, string> {
+        match self {
+            .Written -> .Ok(
+                (list_dir(joined_path(tree, WRITTEN)) catch { fail "no ${WRITTEN} in ${tree}" })
+                    .concat([TABLE]),
+            ),
+            .Scaled(n, steps) -> .Ok(sizes(n, steps).map(sized(it))),
+            .Longer(n) -> .Ok([lined(n), lined(2 * n)]),
+            .OnCores(program) -> .Ok([alone(program), program]),
+            .Compiler -> .Ok([COMPILER]),
+            .Generated -> .Ok([GENERATED_PROGRAM]),
+        }
+    }
+
+    /// The program `program` is set beside: the one of half its size, or itself on one core. None where it is the one
+    /// others are set beside, or stands by itself.
+    fn beside(program: WispProgram) -> WispProgram? {
+        match self {
+            .Written or .Compiler or .Generated -> null,
+            .Scaled(n, steps) -> half_of(n, steps, program),
+            .Longer(n) -> if program == lined(2 * n) { lined(n) } else { null },
+            .OnCores(of) -> if program == of { alone(of) } else { null },
+        }
+    }
+
+    /// The cores the builds of `program` use, `null` as many as the machine gives: one for the made ones, so
+    /// a build of them is one thing after another unless a way says more.
+    fn cores(program: WispProgram) -> WispCores? {
+        match self {
+            .Written or .Compiler or .Generated -> null,
+            .Scaled(_, _) or .Longer(_) -> 1,
+            .OnCores(of) -> if program == of { null } else { 1 },
+        }
+    }
+
+    /// Whether `program` is built after `edit`: a made one after every edit made in one file, another after those with a place.
+    fn takes(program: WispProgram, edit: WispEdit) -> bool {
+        match self {
+            .Scaled(_, _) -> edit != .Library &&
+                edit != .ToolFirst &&
+                edit != .Generator &&
+                edit != .Method &&
+                edit != .NewTest &&
+                edit != .NewFolder,
+            .Longer(_) -> edit == .First || edit == .Nothing,
+            .OnCores(_) -> edit == .First || edit == .Nothing,
+            .Written or .Compiler or .Generated -> edit == .First || edit == .Nothing || place_of(program, edit) != null,
+        }
+    }
+
+    /// The edits that change a file of any of its programs.
+    fn changes() -> List<WispEdit> { [e for e in WispEdit.every() if e.changes() && self.changed_by(e)] }
+
+    /// Whether `edit` changes a file of any of its programs.
+    fn changed_by(edit: WispEdit) -> bool {
+        match self {
+            .Scaled(n, _) -> self.takes(sized(n), edit),
+            .Longer(n) -> self.takes(lined(n), edit),
+            .Generated -> place_of(GENERATED_PROGRAM, edit) != null,
+            .Written -> PLACES.any((p) -> p.edit == edit && p.program != GENERATED_PROGRAM),
+            .Compiler or .OnCores(_) -> false,
+        }
+    }
+
+    /// What `program`, laid at `at`, becomes by an `edit` it takes, made the `turn`th time: the file and its new text.
+    fn changed(program: WispProgram, at: WispPath, edit: WispEdit, turn: int = 1) -> Result<
+        WispMade,
+        string,
+    > {
+        match self {
+            .Longer(_) -> { fail "${program}, ${edit.word()}: a long fn is made, never edited" },
+            rest -> {},
+        }
+        let place = place_of(program, edit)
+        let path = joined_path(at, place?.file ?? EDITED)
+        let stood? = text_at(path) else { fail "${program}, ${edit.word()}: it has no ${path} to edit" }
+        let text = if place == null { edit.made_of(stood) } else { stood.replace(place!.after, "${place!.after}${repeat(place!.more, turn)}") }
+        if text == stood { fail "${program}, ${edit.word()}: the edit changes nothing in ${path}" }
+        .Ok(WispMade { path: path, text: text })
+    }
+
+    /// Where its programs stand, each a directory, the compiler's among the packages; none where they are made.
+    fn stands() -> WispPath? {
+        match self {
+            .Written or .OnCores(_) -> WRITTEN,
+            .Generated -> GENERATED,
+            .Compiler -> PACKAGES,
+            .Scaled(_, _) or .Longer(_) -> null,
+        }
+    }
+
+    /// The program `name` laid at `at`, what is written taken from the tree at `tree`: all of it but what a build left in it.
+    fn laid(name: WispProgram, at: WispPath, tree: WispPath) -> Result<WispPath, string> {
+        match self {
+            .Written or .Generated -> if name == TABLE { made(at, table_files(TABLE_LENGTH)) } else { copied(joined_path(joined_path(tree, self.stands()!), name), at) },
+            .OnCores(program) -> copied(joined_path(joined_path(tree, WRITTEN), program), at),
+            .Compiler -> {
+                let _ = make_dirs(at) catch { fail "${at} could not be made" }
+                let from = joined_path(joined_path(tree, PACKAGES), name)
+                let held = list_dir(from) catch { fail "no ${from}" }
+                for entry in held.filter(it != BUILD) { let _ = copied(joined_path(from, entry), joined_path(at, entry))? }
+                .Ok(at)
+            },
+            .Scaled(n, steps) -> made(at, files_of(sizes(n, steps).find(sized(it) == name) ?? n)),
+            .Longer(n) -> made(at, long_files(if name == lined(n) { n } else { 2 * n })),
+        }
+    }
+}
+
+/// Where `program` is edited by `edit`.
+fn place_of(program: WispProgram, edit: WispEdit) -> WispPlace? { PLACES.find(it.program == program && it.edit == edit) }
+
+/// What the written `program` is called where it is built on one core.
+fn alone(program: WispProgram) -> WispProgram { "${program}, one core" }
+
+/// Where a build leaves what it makes, in the package it builds.
+const BUILD: string = "build"
+
+/// The compiler's own program.
+const COMPILER: WispProgram = "avra3"
+
+/// `from` copied to `at`.
+fn copied(from: WispPath, at: WispPath) -> Result<WispPath, string> {
+    let _ = make_dirs(dir_of(at)) catch { fail "${dir_of(at)} could not be made" }
+    let _ = printed(run_of("cp", ["-R", from, at])?)?
+    .Ok(at)
+}
+
+/// The sizes of a program made at `steps` sizes from `n`, each twice the one before.
+export fn sizes(n: WispSize, steps: int) -> List<WispSize> { [n * (1 << i) for i in 0..steps] }
+
+/// The program of half the size of `program`, among those made at `steps` sizes from `n`; none for the smallest.
+fn half_of(n: WispSize, steps: int, program: WispProgram) -> WispProgram? {
+    let s? = sizes(n, steps).find((s) -> s > n && sized(s) == program) else { return null }
+    sized(s / 2)
+}
+
+/// A made program's name.
+fn sized(n: WispSize) -> WispProgram { "${n} definitions" }
+
+/// A made long function's name.
+fn lined(n: WispSize) -> WispProgram { "${n} statements" }
+
+/// The files of the program whose one function holds `n` statements: what a cost per LINE is found by, since the function
+/// count stands still while the statements double.
+export fn long_files(n: WispSize) -> List<WispMade> {
+    let steps = ["    t = t + ${i % 7 + 1}" for i in 0..n]
+    [
+        WispMade { path: "avra.toml", text: MANIFEST },
+        WispMade {
+            path: "src/main.av",
+            text: "fn sum(xs: List<int>) -> int {\n    mut t = xs[0]\n${steps.join("\n")}\n    t\n}\n\nprintln(\"\${sum([1, 2, 3])}\")\n",
+        },
+    ]
+}
+
+/// A file of a made program.
+export type WispMade = { path: WispPath, text: WispSource }
+
+/// The made program of `files` laid at `at`.
+fn made(at: WispPath, files: List<WispMade>) -> Result<WispPath, string> {
+    for f in files {
+        let path = joined_path(at, f.path)
+        let _ = make_dirs(dir_of(path)) catch { fail "${dir_of(path)} could not be made" }
+        let _ = write_text(path, f.text) catch { fail "${path} could not be written" }
+    }
+    .Ok(at)
+}
+
+/// The program that is a const of whole numbers, and how many: the binary's own data, compiled in time linear in its length.
+const TABLE: WispProgram = "table10k"
+const TABLE_LENGTH: int = 10000
+
+/// The files of the program that is a const of `n` whole numbers.
+export fn table_files(n: int) -> List<WispMade> {
+    let cells = ["    ${i * 7919 % 65536}," for i in 0..n]
+    [
+        WispMade { path: "avra.toml", text: MANIFEST },
+        WispMade {
+            path: "src/main.av",
+            text: "const XS: List<int> = [\n${cells.join("\n")}\n]\n\nprintln(\"\${XS.length} \${XS[7]}\")\n",
+        },
+    ]
+}
+
+/// How many definitions a file of a made program holds, and how many files a directory.
+const IN_A_FILE: WispSize = 10
+const IN_A_DIRECTORY: int = 10
+
+/// The files of the program of `n` definitions: the more it holds the more files it has, each as long as the next.
+export fn files_of(n: WispSize) -> List<WispMade> {
+    let parts = [p for p in 0..n / IN_A_FILE]
+    let uses = [use_of(p) for p in parts]
+    let calls = ["part${p}()" for p in parts]
+    [
+        WispMade { path: "avra.toml", text: MANIFEST },
+        WispMade {
+            path: "src/main.av",
+            text: "${uses.join("\n")}\n\nlet total = ${calls.join(" +\n    ")}\nprintln(\"\${total}\")\n",
+        },
+    ]
+        .concat(
+            [WispMade { path: "src/group${p / IN_A_DIRECTORY}/part${p}.av", text: part(p) } for p in parts],
+        )
+}
+
+const MANIFEST: WispSource = "[package]\nname = \"made\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"made\"\npath = \"src/main.av\"\n"
+
+fn use_of(p: int) -> WispSource { "use group${p / IN_A_DIRECTORY}.part${p}.{part${p}}" }
+
+/// The `p`th file: a type, fns generic over what their list holds, each walking it and calling the one before, and one
+/// the program calls.
+fn part(p: int) -> WispSource {
+    let first = p * IN_A_FILE
+    let last = first + IN_A_FILE - 2
+    [
+        "type Shape${p} = { side: int, name: string }\n",
+        "fn f${first}<T>(xs: List<T>) -> int { xs.length }\n",
+    ]
+        .concat(
+            ["fn f${i}<T>(xs: List<T>) -> int { [x for x in xs].length + f${i - 1}(xs) }\n" for i in first + 1..last + 1],
+        )
+        .concat(
+            [
+                "export fn part${p}() -> int { f${last}([1, 2, 3]) + Shape${p} { side: ${p}, name: \"s\" }.side }\n",
+            ],
+        )
+        .join("\n")
+}

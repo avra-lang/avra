@@ -1,0 +1,68 @@
+// A compaction keeps a cycle whole. `climb` rises to 2 from 0, a step a turn, each turn reading itself; while it stands at 0
+// it reads `detour` too, which reads `climb`. So `detour` is on the cycle and only its first turn met it: it answers nothing,
+// and its question is named by the cycle's record alone.
+use @std.engine.encoding.{Encoded}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{removed_tree, this_process}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+@Encoded
+type Height = { n: int }
+
+fn plain(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+fn height(e: Engine, query: string) -> int { Height.from_saved(e.asked(plain(query)))!.n }
+
+fn definitions() -> List<EngineDefinition> {
+    let climbing = (query: string, run: fn(Engine) -> int) -> EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, _a) -> Height { n: run(e) }.saved(),
+        cycle: (_e, _a) -> Height { n: 0 }.saved(),
+        fixpoint: true,
+    }
+    [
+        climbing(
+            "climb",
+            (e) -> {
+                let below = height(e, "climb")
+                if below == 0 { let _ = height(e, "detour") }
+                if below < 2 { below + 1 } else { 2 }
+            },
+        ),
+        climbing("detour", (e) -> height(e, "climb")),
+    ]
+}
+
+/// One process over the store in `dir`, taking the last one's run up where `resumed`: what `climb` answers, what was worked
+/// out, and, its frontier kept, whether a compaction begun then keeps `detour`'s question.
+fn ran(dir: EnginePath, resumed: bool) -> string {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    if resumed { e.resumed("w") }
+    let n = height(e, "climb")
+    let worked = e.worked().filter(!it.starts_with("@std")).join(" ")
+    e.kept_frontier("w")
+    let job = e.compacting()
+    let keeps = job.reached.has(plain("detour").key)
+    let _ = job.ended()
+    store.closed()
+    "${n} (${worked}) ${keeps}"
+}
+
+fn over(resumed: bool) -> string {
+    let dir = EnginePath("/tmp/avra-cycle-kept-${this_process()}-${now_ms()}")
+    let runs = [ran(dir, resumed), ran(dir, resumed)]
+    let _ = removed_tree(dir.of)
+    runs.join(" | ")
+}
+
+spec "a compaction and a cycle" {
+    then "the question only an earlier turn met is kept with the cycle that names it" { same(over(false), "2 (climb detour) true | 2 () true") }
+    then "and where a process takes the last one's run up" { same(over(true), "2 (climb detour) true | 2 () true") }
+}

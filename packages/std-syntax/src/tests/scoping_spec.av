@@ -1,0 +1,232 @@
+// Scopes, definitions and references declared on a language's rules, and one resolver for every language: a name seen
+// through the whole of its scope and nowhere else, a template's names left alone, a defining part's names defined, and
+// a rule that names a part its shape lacks refused.
+use @std.test.{same}
+use pattern.{run, whitespace}
+use scoping.{SyntaxNamed, SyntaxResolved, scopes_refused}
+use shape.{SyntaxShape, fold, left, ref, shape}
+use syntax.{rule, syntax, token}
+
+syntax Lets {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule prog { shape: shape { stmt* } }
+    rule stmt { shape: shape { let_ | var_ | def | block | quoted | made | case | hole | rec | ret | val | fun | read | each | pair } }
+    rule let_ { shape: shape { "let" word "=" read }, defines: ["word"] }
+    rule var_ { shape: shape { "var" word "=" read }, defines: ["word"], after: true }
+    rule each { shape: shape { "each" word "in" read block }, scope: true, defines: ["word"], seen_past: ["read"] }
+    rule pair { shape: shape { "pair" word "to" also:word }, apart: ["word", "also"] }
+    rule block { shape: shape { "{" stmt* "}" }, scope: true }
+    rule def { shape: shape { "def" word "(" arg:word ")" block }, scope: true, names: ["word"], defines: ["arg"] }
+    rule quoted { shape: shape { "quote" "{" stmt* "}" }, opaque: true }
+    rule made { shape: shape { "gen" "<" params:read ">" block }, scope: true, defines: ["params"], plays: ["body"] }
+    rule read { shape: shape { word }, refers: ["word"] }
+    rule rec { shape: shape { "rec" "{" fld* "}" } }
+    rule fld { shape: shape { word }, distinct: ["word"] }
+    rule ret { shape: shape { "ret" }, within: ["body", "rec"], strays: "a `ret` stands in a body or a `rec`" }
+    rule hole { shape: shape { "$" "(" inner ")" }, unquoted: true }
+    rule inner { shape: shape { read }, scope: true }
+    rule case { shape: shape { "case" pat:quoted block }, scope: true, defines: ["pat"] }
+    rule val { shape: shape { "val" word "=" read }, defines: ["word"], runtime: true }
+    rule fun { shape: shape { "fun" word block }, scope: true, names: ["word"], floors: true }
+}
+
+/// The names `text` reads that nothing defines, nor `known` — here, `print` alone.
+fn missing(text: string) -> string {
+    let t = Lets.compiled().parsed(text)
+    let found = t
+        .unresolved(Lets.scoping(), (n) -> n == "print")
+        .map((n: SyntaxNamed) -> t.text_of(n.at))
+        .join(" ")
+    if found == "" { "none" } else { found }
+}
+
+spec "scoping — a definition is seen through the whole of its scope" {
+    then "at the top, before and after it, and in every scope inside" {
+        same(missing("print let a = print a { a { a } }"), "none")
+    }
+    then "and nowhere outside its own" {
+        same(missing("{ let b = print b } b { { let c = print } c }"), "b c")
+    }
+    then "a name nothing defines, and one `known` answers" {
+        same(missing("gone print"), "gone")
+    }
+}
+
+spec "scoping — what a rule says about its parts" {
+    then "an opaque node's names are another program's: neither defined nor read" {
+        same(missing("quote { let d = x d } d"), "d")
+    }
+    then "a defining part that is a rule defines each name it reads, through the scope it stands in" {
+        same(missing("gen <t> { t } t"), "t")
+    }
+    then "an empty source reads nothing" {
+        same(missing(""), "none")
+    }
+}
+
+spec "scoping — refused where it says nothing true" {
+    then "a rule naming a part its shape does not read" {
+        same(
+            scopes_refused(
+                ["a", "b"],
+                [SyntaxShape.Ref("word"), SyntaxShape.Ref("word")],
+                [["nosuch"], ["word"]],
+            )
+                .join(" / "),
+            "`a` names `nosuch` among its names, and its shape reads no part by that name",
+        )
+    }
+}
+
+spec "scoping — a definition seen only after it" {
+    then "never in its own value, nor before it; from the next node on, and in scopes inside" {
+        same(missing("q var q = q r var r = print r { r }"), "q q r")
+    }
+    then "past the part it names: a loop's source reads the name around it, its body its own binder" {
+        same(missing("each q in q { q } let r = print each r in r { r }"), "q")
+    }
+}
+
+spec "scoping — a name defined again" {
+    then "is read as its nearest definition before the reference" {
+        let t = Lets.compiled().parsed("var q = print var q = print q")
+        let r = t
+            .resolved(Lets.scoping())
+            .filter((x: SyntaxResolved) -> t.text_of(x.reference.at) == "q")
+        same("${r.length} ${r[0].definition > 3}", "1 true")
+    }
+}
+
+spec "scoping — a template's holes" {
+    then "a hole reads the program's names, and the rest of the template stays its own" {
+        same(missing("quote { b \$(a) } let c = print quote { \$(c) }"), "a")
+    }
+    then "a matched template defines what its holes name, through the whole of the match — never the hole alone" {
+        same(missing("case quote { \$(x) } { print x } x"), "x")
+    }
+}
+
+spec "scoping — a name given twice among siblings" {
+    then "a part `distinct` names repeats under one node, each after the first said; apart under two nodes" {
+        let t = Lets.compiled().parsed("rec { a b a a } rec { a b }")
+        same(
+            t
+                .repeated(Lets.scoping())
+                .map((n: SyntaxNamed) -> "${n.name}@${t.span_of(n.at)?.from ?? -1}")
+                .join(" "),
+            "a@10 a@12",
+        )
+    }
+    then "two parts one node holds apart repeat inside it, and never beside another's" {
+        let t = Lets.compiled().parsed("pair a to a pair a to b")
+        same(
+            t
+                .repeated(Lets.scoping())
+                .map((n: SyntaxNamed) -> "${n.name}@${t.span_of(n.at)?.from ?? -1}")
+                .join(" "),
+            "a@10",
+        )
+    }
+}
+
+spec "scoping — a node standing within none of the rules it must" {
+    then "each `ret` outside every `gen` is said, one inside any is not" {
+        let t = Lets.compiled().parsed("ret gen < a > { ret { ret } } ret")
+        same(
+            t.astray(Lets.scoping()).map((e) -> t.span_of(e)?.from ?? -1).map("${it}").join(" "),
+            "0 30",
+        )
+    }
+    then "a `ret` in a rule playing the role it stands within is not said; one outside every such rule is" {
+        let t = Lets.compiled().parsed("rec { } ret gen < a > { ret }")
+        same(
+            t.astray(Lets.scoping()).map((e) -> t.span_of(e)?.from ?? -1).map("${it}").join(" "),
+            "8",
+        )
+    }
+}
+
+syntax Pipes {
+    start: prog
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule prog { shape: shape { flow* } }
+    rule flow { shape: fold(ref(atom), [left(["|>"], binds_right: ["it"]), left(["+"])]) }
+    rule atom { shape: shape { word | "(" flow ")" }, refers: ["word"] }
+}
+
+/// Each name `text` reads, and what defines it: `^` and the operand a tier's right side binds it in, else `-`.
+fn bound_by(text: string) -> string {
+    let t = Pipes.compiled().parsed(text)
+    t
+        .resolved(Pipes.scoping())
+        .map(
+            (r: SyntaxResolved) -> "${t.text_of(r.reference.at)}${if r.implicit { "^${t.text_of(r.definition).trim()}" } else { "-" }}",
+        )
+        .join(" ")
+}
+
+spec "scoping — an operator's right side binds names" {
+    then "each right side binds `it` for what it holds; the left side reads the name from outside" {
+        same(bound_by("it |> f + it |> it"), "it- f- it^f + it it^it")
+    }
+    then "a right side nested in a left one binds its own" {
+        same(bound_by("(a |> it) |> it"), "a- it^it it^it")
+    }
+    then "a tier that binds nothing defines nothing" {
+        same(bound_by("it + it"), "it- it-")
+    }
+}
+
+spec "scoping — a part named in the scope holding its node" {
+    then "is seen beside the node, before it and inside it, while what it defines stays its own" {
+        same(missing("f def f(x) { x f } f { f } x"), "x")
+    }
+    then "and nowhere outside the scope that holds the node" {
+        same(missing("{ def g(y) { g } } g"), "g")
+    }
+}
+
+/// The names `text` reads past a floor from a run-time binding outside it.
+fn floored(text: string) -> string {
+    let t = Lets.compiled().parsed(text)
+    let found = t
+        .floored(Lets.scoping(), (n) -> n == "print")
+        .map((n: SyntaxNamed) -> t.text_of(n.at))
+        .join(" ")
+    if found == "" { "none" } else { found }
+}
+
+spec "scoping — a floor hides the run-time bindings around it" {
+    then "a run-time binding read past a floor is floored, and not missing" {
+        same(
+            "${floored("val a = print fun f { a }")} ${missing("val a = print fun f { a }")}",
+            "a none",
+        )
+    }
+    then "a floored read resolves past the floor to a name from outside" { same(floored("val print = gone fun f { print }"), "none") }
+    then "a binding that is not run-time crosses the floor" { same(floored("let a = print fun f { a }"), "none") }
+    then "a run-time binding inside the floor, and one read where no floor stands" {
+        same(floored("fun f { val a = print a } val b = print { b }"), "none")
+    }
+    then "a hole in a quoted floor reads by what stands outside the quote" {
+        same(floored("fun f { val s = print quote { fun g { \$(s) } } }"), "none")
+    }
+    then "and a floor outside the quote still hides what stands past it" {
+        same(floored("val s = print fun f { quote { fun g { \$(s) } } }"), "s")
+    }
+    then "a floor's own run-time binding shadows nothing outside once past it" {
+        same(floored("val a = print fun f { val a = print a } fun g { a }"), "a")
+    }
+}
+
+spec "scoping — the nodes a rule flag marks" {
+    then "each node of a floor's rule, in postorder" {
+        same(
+            "${Lets.compiled().parsed("fun f { fun g { } } let a = print").marked(Lets.rules.map(it.floors)).length}",
+            "2",
+        )
+    }
+}

@@ -1,0 +1,90 @@
+// A deferred body is work whose failure is heard, and an `errdefer` stands where something can fail — wherever it is
+// written: a fn, a method, a trait's default, a lambda, a field's default.
+use @std.test.{all_of, same}
+use types.{mistyped_in}
+
+/// The kinds of what typing says of `body`, after a fn that fails and one that answers nothing.
+fn said(body: string) -> string {
+    mistyped_in("fn risky() -> Result<int, string> { .Ok(1) }\nfn plain() { }\n${body}")
+        .map(it.voice.kind?.word ?? "none")
+        .join(" / ")
+}
+
+spec "what a `defer` runs" {
+    then "drops no failure, in a fn, at the top level, in a block, in a field's default" {
+        all_of(
+            [
+                same(said("fn g() { defer risky() }"), "defers.unheard"),
+                same(said("defer risky()"), "defers.unheard"),
+                same(said("fn g() { defer { risky() } }"), "defers.unheard"),
+                same(
+                    said("type P = {\n    n: int = {\n        defer risky()\n        1\n    },\n}"),
+                    "defers.unheard",
+                ),
+            ],
+        )
+    }
+    then "drops one on purpose, or recovers it" {
+        all_of(
+            [
+                same(said("fn g() { defer { let _ = risky() } }"), ""),
+                same(said("fn g() { defer risky() catch _ -> 0 }"), ""),
+                same(said("fn g() { defer plain() }"), ""),
+            ],
+        )
+    }
+    then "is work: a value named is none" {
+        all_of(
+            [
+                same(said("fn g(n: int) { defer n }"), "defers.inert"),
+                same(said("type P = { n: int }\nfn g(p: P) { defer p.n }"), "defers.inert"),
+                same(said("errdefer 1"), "defers.inert"),
+            ],
+        )
+    }
+}
+
+spec "where an `errdefer` stands" {
+    then "a fn answering a `Result`, or a lambda that does" {
+        all_of(
+            [
+                same(
+                    said("fn g() -> Result<int, string> {\n    errdefer plain()\n    risky()\n}"),
+                    "",
+                ),
+                same(
+                    said(
+                        "fn g() {\n    let f = () -> {\n        errdefer plain()\n        risky()\n    }\n}",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "no fn that cannot fail, no lambda that cannot, and never outside one" {
+        all_of(
+            [
+                same(said("fn g() -> int {\n    errdefer plain()\n    1\n}"), "defers.unfailing"),
+                same(
+                    said(
+                        "trait T {\n    fn go() -> int {\n        errdefer plain()\n        1\n    }\n}",
+                    ),
+                    "defers.unfailing",
+                ),
+                same(
+                    said(
+                        "fn g() -> Result<int, string> {\n    let f = () -> {\n        errdefer plain()\n        1\n    }\n    .Ok(f())\n}",
+                    ),
+                    "defers.unfailing",
+                ),
+                same(said("errdefer plain()"), "defers.unfailing"),
+            ],
+        )
+    }
+}
+
+spec "what a template holds" {
+    then "defers nothing here: what it makes is judged where it lands" {
+        same(said("fn made() { let c = quote { defer risky() } }"), "")
+    }
+}

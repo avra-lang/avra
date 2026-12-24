@@ -1,0 +1,112 @@
+// What a run says, read by each reader: the words are what a process prints, so each is run in one.
+use answer.{Verdict}
+use child.{Child}
+use outcome.{Outcome}
+use plain.{Plain}
+use report.{Place, Total, View}
+use terminal.{Terminal}
+
+const AT: Place = Place { file: "cart_spec.av", line: 12, source: "        then \"b\" { n == 7 }" }
+
+fn failed(why: List<string>, said: string = "") -> Outcome { Outcome { path: ["cart", "b"], verdict: Verdict.Failed(why), said: said, micros: 5 } }
+
+const HELD: Outcome = Outcome {
+    path: ["cart", "a"],
+    verdict: Verdict.Held,
+    said: "noise",
+    micros: 5,
+}
+
+/// What a view says of `all`, then of how they ended.
+fn plain(all: List<Outcome>, place: Place?, t: Total) -> string {
+    Child
+        .forked(
+            () -> {
+                let v = Plain {}
+                v.doing("building")
+                for o in all { v.saw(o, place) }
+                v.ended(t)
+            },
+        )
+        .ended()
+        .said
+}
+
+/// The same, as a person is told it, with none of a terminal's marks.
+fn person(all: List<Outcome>, place: Place?, t: Total) -> string {
+    Child
+        .forked(
+            () -> {
+                let v = Terminal { slow: Cell.new([]) }
+                for o in all { v.saw(o, place) }
+                v.ended(t)
+            },
+        )
+        .ended()
+        .said
+}
+
+/// What a view says of nothing run, said while it was reading.
+fn refused(v: dyn View) -> string {
+    Child
+        .forked(
+            () -> {
+                v.doing("reading")
+                v.refused("no tests in p", ["a file of them is named x"])
+            },
+        )
+        .ended()
+        .said
+}
+
+spec "std/test/report" {
+    given "a run of nothing" {
+        then "says why, and what may help, to a program" { refused(Plain {}) == "avra2: no tests in p\n  a file of them is named x\n" }
+        then "and to a person on a line of its own, what was being done gone from it" {
+            let said = refused(Terminal { slow: Cell.new([]) })
+            said.contains("\r") &&
+                said.substring(said.index_of("reading"), said.length).contains("\r") &&
+                said.contains("no tests in p") &&
+                said.contains("a file of them is named x")
+        }
+    }
+    given "a reader that is no person" {
+        then "is told what failed, its place first, and how to run it again" {
+            plain([HELD, failed(["n = 6"])], AT, Total { ran: 2, failed: 1 }) == "FAIL cart_spec.av:12 cart > b\n  12 | then \"b\" { n == 7 }\n  n = 6\n  rerun: avra2 test cart_spec.av:12\n\n1 failed, 1 passed\n0.00 s\n"
+        }
+        then "with no place" { plain([failed([])], null, Total { ran: 1, failed: 1 }) == "FAIL cart > b\n\n1 failed, 0 passed\n0.00 s\n" }
+        then "what it printed is marked as its own" {
+            plain([failed([], "x\ny\n")], null, Total { ran: 1, failed: 1 })
+                .contains("  | x\n  | y\n")
+        }
+        then "nothing of what held" { plain([HELD], AT, Total { ran: 1, failed: 0 }) == "0 failed, 1 passed\n0.00 s\n" }
+        then "what stood is passed" { plain([], null, Total { ran: 0, failed: 0, stood: 9 }) == "0 failed, 9 passed\n0.00 s\n" }
+        then "nothing ran where every case was another host is not held" {
+            !Total { ran: 0, failed: 0, elsewhere: 2 }.held() &&
+                Total { ran: 0, failed: 0, elsewhere: 2 }.words() == "0 failed, 0 passed, 2 not this host"
+        }
+        then "both halves of a run that took a second" {
+            plain([], null, Total { ran: 1, failed: 0, built: 900000, tested: 250000 }) == "0 failed, 1 passed\n1.15 s (build 0.90 s, tests 0.25 s)\n"
+        }
+    }
+    given "a person" {
+        then "sees the case, its place, its line, and why" {
+            let said = person([failed(["n = 6"])], AT, Total { ran: 1, failed: 1, again: "cart" })
+            said.contains("cart > b") &&
+                said.contains("cart_spec.av:12") &&
+                said.contains("12 | then \"b\" { n == 7 }") &&
+                said.contains("n = 6") &&
+                said.contains("avra2 test cart")
+        }
+        then "is named a slow one, the slowest first, five at most" {
+            let all = [HELD with { path: ["p${k}"], micros: k * 100001 } for k in 1..8]
+            let said = person(all, null, Total { ran: 7, failed: 0 })
+            said.index_of("p7") < said.index_of("p6") && said.contains("p3") && !said.contains("p2")
+        }
+        then "a quick one is never named" { !person([HELD], AT, Total { ran: 1, failed: 0 }).contains("cart > a") }
+    }
+    given "a total" {
+        then "of none is no pass" { !Total { ran: 0, failed: 0 }.held() }
+        then "of what stood is" { Total { ran: 0, failed: 0, stood: 1 }.held() }
+    }
+}

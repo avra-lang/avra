@@ -1,0 +1,124 @@
+//! TYPE LITERALS' LOWERING: `x.type(T)` as the call it means, `x.interned(…)`, its argument the value that spells `T`.
+use @std.ir.{Reg}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use avra.{AvraTy, AvraTy_atom}
+use calls.{AvraCallSite}
+use features.type_literals.voices.{TYPE_LITERAL_UNSPELLED}
+use layouts.{avra_element, avra_layout}
+use lowers.{AvraLowering, AvraReceived, AvraSiting, lowering, resolving, unstepped}
+
+/// The method a type literal's receiver folds the spelled type by.
+const INTERNED: string = "interned"
+
+/// The variant each of the language's types is spelled by, and how many types it is written over.
+const SPELLED: Map<string, AvraSpelledType> = {
+    "int": AvraSpelledType { variant: "Int", over: 0 },
+    "float": AvraSpelledType { variant: "Float", over: 0 },
+    "bool": AvraSpelledType { variant: "Bool", over: 0 },
+    "string": AvraSpelledType { variant: "Str", over: 0 },
+    "Bytes": AvraSpelledType { variant: "Bytes", over: 0 },
+    "ptr": AvraSpelledType { variant: "Ptr", over: 0 },
+    "void": AvraSpelledType { variant: "Void", over: 0 },
+    "List": AvraSpelledType { variant: "List", over: 1 },
+    "Cell": AvraSpelledType { variant: "Cell", over: 1 },
+    "Map": AvraSpelledType { variant: "Map", over: 2 },
+    "Result": AvraSpelledType { variant: "Res", over: 2 },
+}
+
+/// A type as a type literal spells it: its variant, over as many types as it is written with.
+type AvraSpelledType = { variant: string, over: int }
+
+/// `x.type(T)`: `x`'s `interned`, called over the value that spells `T`.
+@lowering
+fn type_spelled(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+    let ty? = cx.nodes(args[0]).first() else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let owner = cx.read_as(cx.type_of(at.node), INTERNED)
+    let head? = owner.head() else { return cx.unlaid_at(e, owner) }
+    let seat? = cx.members_named(head, INTERNED).first()?.scheme?.ty?.args()?.get(1) else { return cx.unlaid_at(e, owner) }
+    let me? = cx.subject_value(at) else { return null }
+    let l? = cx.laid(e) else { return null }
+    let callee? = cx.reached(e) else { return null }
+    let v? = cx.type_written(e, AvraTy { tree: cx.file.meant.tree, at: ty }, seat) else { return null }
+    cx.method_on(e, AvraReceived { me: me, type: owner, seats: [owner, seat, cx.type_of(e)], given: null }, callee, INTERNED, [v], l)
+}
+
+/// A type literal's site: the receiver's `interned`.
+@resolving("type_spelled")
+fn type_spelled_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    let step? = at.step else { return cx.sites_within(e, at) }
+    cx.site(e, cx.called_member(cx.read_as(cx.type_of(step.node), INTERNED), INTERNED), at)
+}
+
+impl AvraLowering {
+    /// The value of the enum `into` that spells the written type `t`, at the literal `e`; refused there where it has none.
+    fn type_written(e: int, t: AvraTy, into: SyntaxType) -> Reg? {
+        let atoms = t.ty_atom()
+        if atoms.length != 1 { return self.unspelled(e, t.tree.text_of(t.at)) }
+        let a = atoms[0]
+        if a.nullable() == null { return self.atom_written(e, a, into) }
+        let held? = self.atom_written(e, a, into) else { return null }
+        self.variant_of(e, into, "Opt", [held])
+    }
+
+    /// The value spelling the type `a` as it is where it is present.
+    fn atom_written(e: int, a: AvraTy_atom, into: SyntaxType) -> Reg? {
+        if a.fnt() != null { return self.fn_written(e, a, into) }
+        let written = a.tree.text_of(a.at)
+        let name? = a.name() else { return self.unspelled(e, written) }
+        if a.dynamic() != null { return self.unspelled(e, written) }
+        let over = a.targs()?.targ() ?? []
+        let known? = SPELLED.get(name) else {
+            let bound? = self.binding_named(a) else { return self.unspelled(e, written) }
+            return self.variant_of(e, into, "Id", [bound])
+        }
+        if known.over != over.length { return self.unspelled(e, written) }
+        mut parts: List<Reg> = []
+        for o in over {
+            let part? = o.ty() else { return self.unspelled(e, written) }
+            parts.push(self.type_written(e, part, into)?)
+        }
+        self.variant_of(e, into, known.variant, parts)
+    }
+
+    /// The value the name `a` writes is bound to in this body; none where it names no binding.
+    fn binding_named(a: AvraTy_atom) -> Reg? {
+        let t = a.tree
+        let d? = t.children(a.at).find_map((c) -> self.reads.get(c)) else { return null }
+        if self.met(d) { self.current(d) } else { null }
+    }
+
+    /// The value spelling the fn type `a`: its seats' types, which of them write, which are settled, and its answer — `void`
+    /// where none is written.
+    fn fn_written(e: int, a: AvraTy_atom, into: SyntaxType) -> Reg? {
+        let tag = "Fn"
+        let seats = self.payload_seats(into, self.variant_names(into.head()?)?.index_of(tag) ?? -1)
+        if seats.length != 4 { return self.unspelled(e, a.tree.text_of(a.at)) }
+        mut types: List<Reg> = []
+        for s in a.fn_seat() { types.push(self.type_written(e, s.ty()!, into)?) }
+        let writes = a.fn_seat().map((s) -> self.truth(s.writes() != null))
+        let settled = a.fn_seat().map((s) -> self.truth(s.settled() != null))
+        let answer = a.answer()
+        let back? = (if answer == null { self.variant_of(e, into, "Void", []) } else { self.type_written(e, answer!, into) }) else { return null }
+        self.variant_of(
+            e,
+            into,
+            tag,
+            [self.run_made(e, seats[0], types)?, self.run_made(e, seats[1], writes)?, self.run_made(e, seats[2], settled)?, back],
+        )
+    }
+
+    /// A list of the type `t` holding `vs`, in order.
+    fn run_made(e: int, t: SyntaxType, vs: List<Reg>) -> Reg? {
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        let element? = avra_element(t, self.laying) else { return self.unlaid_at(e, t) }
+        let made = self.list_made(l, element, self.word(vs.length))
+        for v in vs { self.laid_in(e, made, self.laid_as(e, v, element)?) }
+        made
+    }
+
+    /// The type written `ty` in the literal `e`, which no value spells.
+    fn unspelled(e: int, ty: string) -> Reg? { self.refuse(e, TYPE_LITERAL_UNSPELLED.said({"ty": ty})) }
+}

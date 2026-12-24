@@ -1,0 +1,66 @@
+//! AN ANSWER THAT DOES NOT READ BACK IS WORKED OUT AGAIN. A store can lose octets: a file laid beside a run, a disk that
+//! filled or lost its power. What was kept is named by the hash of its octets, so an answer that does not decode is
+//! hashed, and one that is not what it is named by is let go, said by the store, and asked again. Octets that hash as
+//! they are named and still do not decode were written so, which is a defect and traps.
+//!
+//! WHAT IS HELD TO ITS NAME, AND WHEN. A record's header is, at every lookup, by the C that finds it. Its octets are only
+//! where they do not decode: hashing each answer read would cost an edit more than it has to spend. So octets lost inside
+//! a record that decode all the same are read as they lie, until `avra3 --verify`, which hashes everything kept.
+use @std.engine.encoding.{EngineBroken, EngineView, Saved, saved_at}
+use @std.engine.hash.{EngineHash}
+
+impl Engine {
+    /// `answer`, what `q` answers, let go by the store that lost octets of it, and `q` worked out again: the hash of what it
+    /// answers now, read by the question asking where that moved.
+    fn mended(q: EngineAsk, answer: EngineHash) -> EngineHash {
+        if self.store.reads_back(answer) { unread_defect() }
+        self.store.let_go(answer)
+        let now = self.answer_of(q)
+        if now != answer { self.read_noted(q.key, now) }
+        now
+    }
+
+    /// The view of `answer`, what `q` answers, worked out again where it does not read back.
+    fn answer_viewed(q: EngineAsk, answer: EngineHash) -> EngineView {
+        self.laid_whole(answer) ?? self.answer_viewed(q, self.mended(q, answer))
+    }
+
+    /// The view of the blob `h`; none where the store lost it, or lies it broken.
+    fn laid_whole(h: EngineHash) -> EngineView? { self.store.laid(h)?.ok() }
+}
+
+/// The answer hashed `answer` to `q`, saved where the store of the engine in force lies it and read by `read` only where
+/// it is owned, counted as one answer read back.
+export fn answer_saved<T>(
+    q: EngineAsk,
+    answer: EngineHash,
+    read: fn(EngineView) -> Result<T, EngineBroken>,
+) -> Saved<T> {
+    read_backs().set(read_backs().get() + 1)
+    let view = in_force().answer_viewed(q, answer)
+    if traced() { eprintln("Q read ${q.question.query} ${view.length}") }
+    saved_at(q.question.query, view, read)
+}
+
+/// That answer, decoded whole.
+export fn answer_owned<T>(
+    q: EngineAsk,
+    answer: EngineHash,
+    read: fn(EngineView) -> Result<T, EngineBroken>,
+) -> T {
+    match answer_saved(q, answer, read).decoded() {
+        .Ok(t) -> t,
+        .Err(_) -> answer_owned(q, in_force().mended(q, answer), read),
+    }
+}
+
+/// What `read` makes of the octets `q` answers from the engine in force: a question of the engine's own.
+fn asked_read<T>(q: EngineAsk, read: fn(Bytes) -> T?) -> T {
+    let e = in_force()
+    let answer = e.asked_hash(q)
+    let octets = e.store.blob(answer)
+    let whole = if octets == null { null } else { read(octets!) }
+    if whole != null { return whole! }
+    let _ = e.mended(q, answer)
+    asked_read(q, read)
+}

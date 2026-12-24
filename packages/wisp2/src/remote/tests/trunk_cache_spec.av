@@ -1,0 +1,434 @@
+// The trunk's kept run is keyed by every value that decides its answer: the tree, the judge, the compiler and the host.
+use @std.io.{env, make_dirs, removed_tree, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.process.{cmd, tool_at}
+use @std.test.{HostKind, same}
+use remote.dealing.{RemoteLine}
+use remote.lane.{RemoteLane}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.round.{
+    RemoteRound,
+    RemoteSpecFile,
+    RemoteTest,
+    SpecJudge,
+    kept_compiler,
+    is_verdict,
+    tree_stood_on,
+    trunk_known,
+    trunk_kept_path,
+    trunk_stored_path,
+}
+use remote.wire.{RemoteLaneId}
+use runs.commit.{WispCommit}
+use runs.verdict.{SpecLog, joined}
+
+/// Where the trunk's run of a package at commit c1 is kept, judged by judge with compiler on the Elf host.
+fn kept(judge: SpecJudge, compiler: string) -> string {
+    trunk_kept_path("c1", judge, compiler, HostKind.Elf, "p")
+}
+
+/// Whether the sidecar said is refused as a compiler identity.
+fn refused_identity(said: string?) -> bool {
+    match kept_compiler(said) { .Err(_) -> true, .Ok(_) -> false }
+}
+
+/// The compiler identity said names, empty where refused.
+fn kept_word(said: string?) -> string {
+    match kept_compiler(said) { .Ok(word) -> word, .Err(_) -> "" }
+}
+
+/// What refusing the sidecar said says, empty where it was kept.
+fn identity_error(said: string?) -> string {
+    match kept_compiler(said) { .Ok(_) -> "", .Err(why) -> why }
+}
+
+/// A round with judge and own, by an explicit compiler path where given.
+fn round_by(judge: SpecJudge, own: string, by: string) -> RemoteRound {
+    RemoteRound {
+        lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+        room: RemoteRoom.Share,
+        store: RemoteStore.Shared,
+        package: "p",
+        judge: judge,
+        files: [],
+        own: own,
+        by: by,
+    }
+}
+
+/// Whether `round` has a test judged by the compiler `by`, holds its compile and its run each to its time, and builds none itself.
+fn judged_by(round: RemoteRound, by: string) -> bool {
+    let test = round.test_of(RemoteTest { file: "src/a_spec.av", home: "packages/p", proofs: [] })
+    test.by == by &&
+        round.hand().contains("WISP_BUILDS=\"timeout 2400\" WISP_RUNS=\"timeout 900\"") &&
+        round.hand().contains("bare=(timeout 3300 sh -c \"\$3\")") &&
+        !test.line.contains("timeout 1500 avra3")
+}
+
+fn avra2_line_pinned() -> bool {
+    let round = round_by(SpecJudge.Avra2, "", "")
+    let warmed = round.hand("3bd544e1704a")
+    judged_by(round, "\$(command -v avra2)") &&
+        warmed.starts_with("if [ ") &&
+        warmed.contains("sha256sum \"\$PWD/.warm-bin/avra2\"") &&
+        warmed.contains("= \"3bd544e1704a\"")
+}
+
+fn built_avra3_line_pinned() -> bool { judged_by(round_by(SpecJudge.Avra3, "", ""), "packages/avra3/build/avra3") }
+
+fn own_avra3_line_pinned() -> bool {
+    judged_by(round_by(SpecJudge.Avra3, "build/own/7", ""), "\$PWD/packages/../build/own/7/avra3")
+}
+
+fn stored_avra3_line_pinned() -> bool {
+    judged_by(round_by(SpecJudge.Avra3, "", trunk_stored_path("c1")), "/w/trunk/c1/avra3")
+}
+
+/// An empty checkout of its own for the case `name`.
+fn home(name: string) -> string {
+    let root = "${env("PWD") ?? "."}/build/trunk-cache-spec/${name}"
+    let _ = removed_tree(root)
+    let _ = make_dirs(root)
+    root
+}
+
+/// A run of `files`, green, kept at `root` as commit c1's, judged by `judge` as `compiler` built it.
+fn kept_at(
+    root: string,
+    judge: SpecJudge,
+    compiler: string,
+    files: List<string>,
+    compile_only: bool = false,
+) {
+    let path = "${root}/${trunk_kept_path("c1", judge, compiler, HostKind.Elf, "p", compile_only)}"
+    let said = SpecLog("0 failed, 1 passed in @p\n")
+    let runs = files.map((f) -> said.run_of(f, said.verdict(0), "log") with { host: HostKind.Elf })
+    let _ = make_dirs(dir_of(path))
+    let _ = write_text(path, joined(runs, (_r) -> said).of)
+}
+
+/// The files of commit c1 whose verdict is known at `root`, by `judge`.
+fn told(root: string, judge: SpecJudge, compile_only: bool = false) -> string {
+    trunk_known(root, "c1", judge, HostKind.Elf, "p", compile_only)
+        .filter(it.verdict.is_green())
+        .map(it.file)
+        .join(" ")
+}
+
+/// What git prints for `words` in the tree at `root`.
+fn git(root: string, words: List<string>) -> string {
+    match (cmd(
+        tool_at("git", "/usr/bin/git"),
+        ["-c", "user.name=t", "-c", "user.email=t@t"].concat(words),
+    ) with { cwd: root })
+        .outcome() { .Ok(o) -> o.out.stdout.trim(), .Err(_) -> "" }
+}
+
+/// A checkout of a package `p`, of `q`, which it names, and of `s`, which it does not, each with its source and its specs, and the script that lists the compiler's sources.
+fn checkout(name: string) -> string {
+    let root = home(name)
+    for path, text in {
+        "packages/p/src/p.av": "let beside = \"../q\"\n",
+        "packages/p/src/tests/helper.av": "one\n",
+        "packages/q/src/q.av": "one\n",
+        "packages/q/src/tests/a_spec.av": "one\n",
+        "packages/s/src/there.sh": "one\n",
+        "runtime/r.c": "one\n",
+    } {
+        let _ = make_dirs(dir_of("${root}/${path}"))
+        let _ = write_text("${root}/${path}", text)
+    }
+    let _ = make_dirs("${root}/tools")
+    let _ = write_text("${root}/.gitignore", "build/\n")
+    let _ = cmd(
+        tool_at("cp", "/bin/cp"),
+        ["${env("PWD") ?? "."}/../../tools/compiler-sources.sh", "${root}/tools/"],
+    )
+        .outcome()
+    for words in [["init", "-q"], ["add", "-A"], ["commit", "-qm", "one"]] { let _ = git(root, words) }
+    root
+}
+
+/// What a landing's round at `root` is told of `files` with nothing run: how many, and which.
+fn told_of(root: string, files: List<string>) -> string {
+    let round = round_over(root, files, true)
+    "${round.known_told()} ${round.done.get().map(it.file).join(" ")}".trim()
+}
+
+/// `files` run by a landing's round at `root`, each ended as `said` and by `status` on `host`; the round itself is given up.
+fn ran_there(
+    root: string,
+    files: List<string>,
+    said: string = "0 failed, 3 passed in @p\n",
+    status: int = 0,
+    host: HostKind = HostKind.Elf,
+    apart: int = 1,
+    image: string = "i1",
+) -> RemoteRound {
+    let round = round_over(root, files, true)
+    let _ = round.known_told()
+    for f in files {
+        round
+            .green_kept(
+                SpecLog(said).run_of(f, SpecLog(said).verdict(status), "build/log") with { host: host },
+                apart,
+                image,
+            )
+    }
+    round
+}
+
+/// A round over `files` of the checkout at `root`, which asks no runner a question it would wait long for.
+fn round_over(root: string, files: List<string>, keeps: bool) -> RemoteRound {
+    RemoteRound {
+        lane: RemoteLane { id: RemoteLaneId("l"), root: root, home: root },
+        room: RemoteRoom.Share,
+        store: RemoteStore.Shared,
+        package: "p",
+        judge: SpecJudge.Avra3,
+        files: [RemoteTest { file: RemoteSpecFile(f), home: "packages/p", proofs: [] } for f in files],
+        keeps: keeps,
+        // none is looked at again by chance
+        looked_at: 1 << 40,
+        progress: false,
+    }
+}
+
+/// A round at `root`, a landing's where `landing`, that ran `files`, each ended as `said` and by `status`, and has ended: what it came to is the tree's.
+fn ended_there(
+    root: string,
+    files: List<string>,
+    landing: bool,
+    said: string = "0 failed, 3 passed in @p\n",
+    status: int = 0,
+) {
+    let round = round_over(root, files, landing)
+    let _ = make_dirs("${root}/build/log")
+    let _ = write_text("${root}/build/log/judged", said)
+    for f in files {
+        round
+            .done
+            .push(
+                SpecLog(said).run_of(f, SpecLog(said).verdict(status), "build/log") with { host: HostKind.Elf },
+            )
+    }
+    round.judges.set({"p1": "by"})
+    round.kept_as_trees()
+}
+
+/// What a landing's round is told of `files`, green in the checkout `name` before the file at `path` was edited.
+fn told_after(name: string, files: List<string>, path: string) -> string {
+    let root = checkout(name)
+    let _ = ran_there(root, files)
+    let _ = write_text("${root}/${path}", "two\n")
+    told_of(root, files)
+}
+
+spec "a landing's round over files that were green before" {
+    let files = ["src/tests/a_spec.av", "src/tests/b_spec.av"]
+    then "asks no runner where each was, whatever the commit says since, though the round that ran them never ended" {
+        let root = checkout("again")
+        let _ = ran_there(root, files)
+        let _ = git(root, ["commit", "-q", "--allow-empty", "-m", "Cost: a row | 1 | why"])
+        let round = round_over(root, files, true)
+        let said = round.ran_alone(1) catch why -> why
+        same(
+            "${said}, ${round.at_it.get()} runner(s)",
+            "2 files: 6 passed, 0 failed, 0 did not run, 0 not this host, 0 runner(s)",
+        )
+    }
+    then "asks for what was red, for what never ran, and for all where who asks is no landing" {
+        let root = checkout("again-red")
+        let _ = ran_there(root, ["src/tests/a_spec.av"])
+        let _ = ran_there(
+            root,
+            ["src/tests/b_spec.av"],
+            "FAIL b > c\n1 failed, 2 passed in @p\n",
+            1,
+        )
+        same(
+            "${told_of(root, files.concat(["src/tests/c_spec.av"]))}, ${round_over(root, files, false).known_told()}",
+            "1 src/tests/a_spec.av, 0",
+        )
+    }
+    then "asks for none again once another package's spec, its data, a script it does not name or the docs are edited" {
+        let root = checkout("again-apart")
+        let _ = ran_there(root, files)
+        let _ = write_text("${root}/packages/q/src/tests/a_spec.av", "two\n")
+        let _ = write_text("${root}/packages/q/src/tests/new.json", "{}")
+        let _ = write_text("${root}/packages/s/src/there.sh", "two\n")
+        let _ = write_text("${root}/tools/t.sh", "two\n")
+        let _ = make_dirs("${root}/docs")
+        let _ = write_text("${root}/docs/a.md", "two\n")
+        same(told_of(root, files), "2 ${files.join(" ")}")
+    }
+    then "asks for all once anything it finds is: its own helper, its source, that of one it names, the runtime" {
+        let edited = [
+            "packages/p/src/tests/helper.av",
+            "packages/p/src/p.av",
+            "packages/q/src/q.av",
+            "runtime/r.c",
+        ]
+        same([told_after("again-edited-${i}", files, p) for i, p in edited].join(" "), "0 0 0 0")
+    }
+    then "takes nothing of a run on another kind of host, nor of the trunk's own beside it" {
+        let root = checkout("again-host")
+        let _ = ran_there(root, ["src/tests/a_spec.av"], host: HostKind.MachO)
+        let beside = ran_there(root, []) with { over: WispCommit("c1") }
+        same("${told_of(root, files)} ${beside.known_told()}", "0 0")
+    }
+    then "asks for one that was green only with nothing hidden from it, and for all where the runner is of another image" {
+        let root = checkout("again-image")
+        let _ = ran_there(root, ["src/tests/a_spec.av"], apart: 2)
+        let _ = ran_there(root, ["src/tests/b_spec.av"])
+        let once = told_of(root, files)
+        let _ = ran_there(root, ["src/tests/c_spec.av"], image: "i2")
+        same("${once}, ${told_of(root, files)}", "1 src/tests/b_spec.av, 0")
+    }
+    then "keeps what ran under the tree it ran over, whatever is written there meanwhile" {
+        let root = checkout("again-meanwhile")
+        let round = round_over(root, files, true)
+        let _ = round.known_told()
+        let _ = write_text("${root}/packages/p/src/p.av", "two\n")
+        let green = SpecLog("0 failed, 3 passed in @p\n")
+        round
+            .green_kept(green.run_of(files[0], .Ran(0, 3), "build/log") with { host: HostKind.Elf }, 1, "i1")
+        let edited = told_of(root, files)
+        let _ = write_text("${root}/packages/p/src/p.av", "let beside = \"../q\"\n")
+        same("${edited}, ${told_of(root, files)}", "0, 1 ${files[0]}")
+    }
+    then "asks for none its own round ran over this very tree, though no key keeps it" {
+        let root = checkout("again-tree")
+        ended_there(root, files, true)
+        let next = round_over(root, files, true) with { looked_at: 1 }
+        let landed = "${next.known_told()} ${next.done.get().map(it.file).join(" ")}"
+        let _ = write_text("${root}/packages/s/src/there.sh", "two\n")
+        same("${landed}, ${told_of(root, files)}", "2 ${files.join(" ")}, 0")
+    }
+    then "asks for what was red over this very tree, and for all that no landing's compiler judged" {
+        let root = checkout("again-tree-red")
+        ended_there(root, [files[0]], true, "FAIL b > c\n1 failed, 2 passed in @p\n", 1)
+        let red = told_of(root, files)
+        let lane = checkout("again-tree-lane")
+        ended_there(lane, files, false)
+        same("${red}, ${told_of(lane, files)}", "0, 0")
+    }
+    then "waits for none of those looked at again: each is told green and put off until the trunk has moved" {
+        let root = checkout("again-looked-at")
+        let _ = ran_there(root, files)
+        let round = round_over(root, files, true) with { looked_at: 1 }
+        same(
+            "${round.known_told()} ${round.line.put_off.get().map(it.told()).join(" ")}",
+            "2 ${files.map("p ${it}").join(" ")}",
+        )
+    }
+    then "puts off the same ones where its own round ran over this very tree before" {
+        let root = checkout("again-looked-at-tree")
+        let _ = ran_there(root, files)
+        ended_there(root, files, true)
+        let round = round_over(root, files, true) with { looked_at: 1 }
+        same("${round.known_told()} ${round.line.put_off.get().length}", "2 2")
+    }
+    then "and once they are looked at, runs each, whatever was green" {
+        let root = checkout("again-looks")
+        let _ = ran_there(root, files)
+        let round = round_over(root, files, true) with { line: RemoteLine { looks: {"p": files} } }
+        same("${round.known_told()} ${round.kept_by.get() != null}", "0 true")
+    }
+    then "asks for all once one that was green over the same is red" {
+        let root = checkout("again-flake")
+        let _ = ran_there(root, files)
+        let _ = ran_there(
+            root,
+            ["src/tests/a_spec.av"],
+            "FAIL a > c\n1 failed, 2 passed in @p\n",
+            1,
+        )
+        same(told_of(root, files), "0")
+    }
+}
+
+spec "a round over a tree that is a commit's" {
+    then "is named by that tree, and by none where anything stands otherwise" {
+        let root = home("stood-on")
+        let _ = write_text("${root}/a", "a")
+        for words in [["init", "-q"], ["add", "-A"], ["commit", "-qm", "one"]] { let _ = git(root, words) }
+        let head = git(root, ["rev-parse", "HEAD^{tree}"])
+        let clean = tree_stood_on(root)
+        let _ = make_dirs("${root}/build/remote")
+        let _ = write_text("${root}/build/remote/log", "never sent")
+        let still = tree_stood_on(root)
+        let _ = write_text("${root}/b", "new")
+        let added = tree_stood_on(root)
+        let _ = removed_tree("${root}/b")
+        let _ = write_text("${root}/a", "edited")
+        let edited = tree_stood_on(root)
+        same(
+            "${clean?.of == head} ${still?.of == head} ${added == null} ${edited == null} ${head.length}",
+            "true true true true 40",
+        )
+    }
+    then "keeps a red it saw, and no file whose runner or memory was gone" {
+        let red = SpecLog("1 failed, 2 passed in @p\n")
+            .run_of("a", SpecLog("1 failed, 2 passed in @p\n").verdict(1), "log")
+        let unbuilt = SpecLog("error").run_of("b", .Broke("error"), "log") with { status: 1 }
+        let lost = SpecLog("").run_of("c", .Broke("no run told of it"), "log")
+        same(
+            "${is_verdict(red, "")} ${is_verdict(unbuilt, "error: no such name")} ${is_verdict(unbuilt, "memory ceiling exceeded: 6000 MB")} ${is_verdict(lost, "")}",
+            "true true false false",
+        )
+    }
+}
+
+spec "the trunk's kept run is named by what decides it" {
+    then "the commit, judge, compiler and host each stand in its path" {
+        same(
+            "${kept(SpecJudge.Avra2, "compiler-a")} ${kept(SpecJudge.Avra3, "compiler-a")} ${kept(SpecJudge.Avra2, "compiler-b")} ${trunk_kept_path("c1", SpecJudge.Avra2, "compiler-a", HostKind.MachO, "p")}",
+            "build/remote/trunk/c1/avra2/compiler-a/elf/p.log build/remote/trunk/c1/avra3/compiler-a/elf/p.log build/remote/trunk/c1/avra2/compiler-b/elf/p.log build/remote/trunk/c1/avra2/compiler-a/macho/p.log",
+        )
+    }
+    then "a kept verdict for the commit stands before any runner is asked for the compiler" {
+        let root = home("known")
+        kept_at(root, SpecJudge.Avra3, "one", ["src/a_spec.av"])
+        kept_at(root, SpecJudge.Avra2, "one", ["src/a_spec.av"])
+        same(
+            "${told(root, SpecJudge.Avra3)} | ${told(root, SpecJudge.Avra2)}",
+            "src/a_spec.av | src/a_spec.av",
+        )
+    }
+    then "whoever built the commit's own avra3, and never by one of several avra2s" {
+        let root = home("known-by-two")
+        for judge in [SpecJudge.Avra3, SpecJudge.Avra2] {
+            kept_at(root, judge, "one", ["src/a_spec.av"])
+            kept_at(root, judge, "two", ["src/a_spec.av", "src/b_spec.av"])
+        }
+        same(
+            "${told(root, SpecJudge.Avra3)} | ${told(root, SpecJudge.Avra2)}",
+            "src/a_spec.av src/b_spec.av | ",
+        )
+    }
+    then "a compile-only run is kept apart from a run of the tests" {
+        let root = home("known-compile")
+        kept_at(root, SpecJudge.Avra3, "one", ["src/a_spec.av"])
+        kept_at(root, SpecJudge.Avra3, "one", ["src/b_spec.av"], compile_only: true)
+        same(
+            "${told(root, SpecJudge.Avra3)} | ${told(root, SpecJudge.Avra3, compile_only: true)}",
+            "src/a_spec.av | src/b_spec.av",
+        )
+    }
+}
+
+spec "the compiler identity is the run's sidecar, never its output" {
+    then "a missing or empty sidecar is refused, a word is kept, a failed build says so" {
+        same(
+            "${refused_identity(null)} ${refused_identity("")} ${refused_identity("  ")} ${refused_identity("build-failed")} ${kept_word(" abc ")} ${identity_error("build-failed").contains("compiler build failed")}",
+            "true true true true abc true",
+        )
+    }
+    then "each judge writes its own compiler's hash at the tree root outside the timed test" {
+        avra2_line_pinned() &&
+            built_avra3_line_pinned() &&
+            own_avra3_line_pinned() &&
+            stored_avra3_line_pinned()
+    }
+}

@@ -1,0 +1,272 @@
+// An owner stands until the last read of whatever carries a raw pointer out of it: each shape by its own instructions,
+// its owner's release read against its last read.
+use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
+use @std.test.{same}
+use memory.{memory}
+use native.{Body, Lowered, SeatMark}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const TEXT: Layout = Layout.Boxed(BoxKind.Bytes)
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+const RECORD: Layout = Layout.Boxed(BoxKind.Record)
+const BARE: Layout = Layout.Bare
+const WORD: Layout = Layout.Word
+const PAIR: Layout = Layout.Fields([Layout.Bare, Layout.Word])
+
+/// A fn of one scope holding `ins`: a box in register 0 and a raw pointer into it in register 1, then what each shape
+/// does with it.
+fn body(layouts: List<Layout>, ins: List<Ins>, seats: int) -> Body {
+    Body {
+        name: "f",
+        gives: null,
+        ins: [Ins.ScopeEnter(Level.Application)].concat(ins).concat([Ins.ScopeExit(null)]),
+        layouts: layouts,
+        seats: layouts.take(seats),
+    }
+}
+
+/// What owns the octets, and a pointer a C fn answers into them.
+fn lent(owner: int, at: int) -> List<Ins> {
+    [Ins.CallRt(r(owner), "avra_array_sized", []), Ins.CallRt(r(at), "c_base", [r(owner)])]
+}
+
+/// A read through the raw pointer `p`.
+fn read(d: int, p: int) -> Ins { Ins.CallRt(r(d), "c_read", [r(p)]) }
+
+/// `b` through the memory pass beside `others`, as what happens to register `owner`: every read through a raw pointer, every count it
+/// takes or gives up, and every call it is handed to.
+fn told(b: Body, owner: int, others: List<Body> = []) -> string {
+    let l = memory(
+        Lowered {
+            fns: [b].concat(others),
+            entry: body([], [], 0) with { name: "main" },
+            externs: [],
+            statics: [],
+        },
+    )
+    [said(i, r(owner)) for i in l.fns[0].ins].filter(!it.is_empty()).join(" ")
+}
+
+fn said(i: Ins, owner: Reg) -> string {
+    match i {
+        .CallRt(_, callee, _) -> if callee == "c_read" { "read" } else { "" },
+        .Release(rs) -> if rs.contains(owner) { "free" } else { "" },
+        .Retain(x) -> if x == owner { "hold" } else { "" },
+        .CallRtVoid(callee, args) -> if args.contains(owner) && callee.ends_with("_moved") { "moved" } else { "" },
+        rest -> "",
+    }
+}
+
+spec "rides — an owner stands while what carries a raw pointer out of it is read" {
+    then "read where it lies" {
+        same(told(body([TEXT, BARE, WORD], lent(0, 1).concat([read(2, 1)]), 0), 0), "read free")
+    }
+    then "packed, and read out of the pack" {
+        let ins = lent(0, 1)
+            .concat(
+                [
+                    Ins.ConstInt(r(2), 4),
+                    Ins.Pack(r(3), [r(1), r(2)]),
+                    Ins.Extract(r(4), r(3), 0),
+                    read(5, 4),
+                ],
+            )
+        same(told(body([TEXT, BARE, WORD, PAIR, BARE, WORD], ins, 0), 0), "read free")
+    }
+    then "stored in a box, and read out of it" {
+        let ins = [Ins.CallRt(r(2), "avra_array_sized", [])]
+            .concat(lent(0, 1))
+            .concat(
+                [
+                    Ins.CallRtVoid("avra_array_push", [r(2), r(1)]),
+                    Ins.ConstInt(r(3), 0),
+                    Ins.CallRt(r(4), "avra_array_get", [r(2), r(3)]),
+                    read(5, 4),
+                ],
+            )
+        same(told(body([TEXT, BARE, RECORD, WORD, BARE, WORD], ins, 0), 0), "read free")
+    }
+    then "carried as an enum's word" {
+        let ins = lent(0, 1)
+            .concat(
+                [
+                    Ins.ConstInt(r(2), 0),
+                    Ins.Pack(r(3), [r(2), r(1)]),
+                    Ins.Extract(r(4), r(3), 1),
+                    read(5, 4),
+                ],
+            )
+        same(told(body([TEXT, BARE, WORD, Layout.Tagged(0), BARE, WORD], ins, 0), 0), "read free")
+    }
+    then "captured by a closure called after" {
+        let ins = lent(0, 1)
+            .concat(
+                [
+                    Ins.CallRt(r(2), "avra_array_sized", []),
+                    Ins.CallRtVoid("avra_array_push", [r(2), r(1)]),
+                    Ins.FnAddr(r(3), "g"),
+                    Ins.CallPtr(r(4), r(3), [r(2)]),
+                    Ins.CallRt(r(5), "c_read", [r(4)]),
+                ],
+            )
+        same(
+            told(body([TEXT, BARE, Layout.Boxed(BoxKind.Closure), WORD, WORD, WORD], ins, 0), 0),
+            "free read",
+        )
+    }
+    then "stored in a cell, and loaded" {
+        let ins = [Ins.Alloca(r(2))]
+            .concat(lent(0, 1))
+            .concat([Ins.Store(r(2), r(1)), Ins.Load(r(3), r(2)), read(4, 3)])
+        same(told(body([TEXT, BARE, BARE, BARE, WORD], ins, 0), 0), "read free")
+    }
+    then "a region's answer, whichever arm it came from" {
+        let ins = [
+            Ins.CallRt(r(0), "avra_array_sized", []),
+            Ins.CallRt(r(1), "avra_array_sized", []),
+            Ins.ConstBool(r(2), true),
+        ]
+            .concat(
+                [
+                    Ins.IfStart(r(2)),
+                    Ins.CallRt(r(3), "c_base", [r(0)]),
+                    Ins.ArmEnd(r(3)),
+                    Ins.CallRt(r(4), "c_base", [r(1)]),
+                    Ins.RegionEnd(r(5), r(4)),
+                    read(6, 5),
+                ],
+            )
+        let b = body([TEXT, TEXT, Layout.Truth, BARE, BARE, BARE, WORD], ins, 0)
+        same("${told(b, 0)}; ${told(b, 1)}", "read free; read free")
+    }
+}
+
+spec "rides — attacked" {
+    then "two steps out: a pack in a box in a box, read back through both" {
+        let ins = [
+            Ins.CallRt(r(2), "avra_array_sized", []),
+            Ins.CallRt(r(3), "avra_array_sized", []),
+        ]
+            .concat(lent(0, 1))
+            .concat(
+                [
+                    Ins.CallRtVoid("avra_array_push", [r(2), r(1)]),
+                    Ins.CallRtVoid("avra_array_push", [r(3), r(2)]),
+                    Ins.ConstInt(r(4), 0),
+                    Ins.CallRt(r(5), "avra_array_get", [r(3), r(4)]),
+                    Ins.CallRt(r(6), "avra_array_get", [r(5), r(4)]),
+                    read(7, 6),
+                ],
+            )
+        same(
+            told(body([TEXT, BARE, RECORD, LIST, WORD, RECORD, BARE, WORD], ins, 0), 0),
+            "read free",
+        )
+    }
+    then "written into a box read out of a cell, and read through the cell again" {
+        let ins = [
+            Ins.CallRt(r(2), "avra_array_sized", []),
+            Ins.Alloca(r(3)),
+            Ins.Store(r(3), r(2)),
+        ]
+            .concat(lent(0, 1))
+            .concat(
+                [
+                    Ins.CallRt(r(4), "avra_cell_thawed", [r(3)]),
+                    Ins.CallRtVoid("avra_array_push", [r(4), r(1)]),
+                    Ins.Load(r(5), r(3)),
+                    Ins.ConstInt(r(6), 0),
+                    Ins.CallRt(r(7), "avra_array_get", [r(5), r(6)]),
+                    read(8, 7),
+                ],
+            )
+        same(
+            told(body([TEXT, BARE, LIST, LIST, LIST, LIST, WORD, BARE, WORD], ins, 0), 0),
+            "read free",
+        )
+    }
+    then "a fn's answer rides what the fn was handed" {
+        let ins = [
+            Ins.CallRt(r(0), "avra_array_sized", []),
+            Ins.Call(r(1), "g", [r(0)]),
+            read(2, 1),
+        ]
+        same(told(body([TEXT, BARE, WORD], ins, 0), 0), "read free")
+    }
+    then "a callee that keeps the pointer in a box it was handed too" {
+        let ins = [Ins.CallRt(r(2), "avra_array_sized", [])]
+            .concat(lent(0, 1))
+            .concat(
+                [
+                    Ins.Call(r(3), "g", [r(2), r(1)]),
+                    Ins.ConstInt(r(4), 0),
+                    Ins.CallRt(r(5), "avra_array_get", [r(2), r(4)]),
+                    read(6, 5),
+                ],
+            )
+        same(told(body([TEXT, BARE, LIST, Layout.Void, WORD, BARE, WORD], ins, 0), 0), "read free")
+    }
+    then "an owner is not moved into a box while its pointer is read after" {
+        let ins = [Ins.CallRt(r(2), "avra_array_sized", [])]
+            .concat(lent(0, 1))
+            .concat(
+                [
+                    Ins.CallRtVoid("avra_array_push", [r(2), r(0)]),
+                    Ins.CallRtVoid("avra_cell_release", [r(2)]),
+                    read(3, 1),
+                ],
+            )
+        same(told(body([TEXT, BARE, LIST, WORD], ins, 0), 0), "read free")
+    }
+    then "an owner is not handed to a seat that consumes it while its pointer is read after" {
+        let g = body([TEXT], [], 1) with { name: "g", marks: [SeatMark { mutable: false, settled: false, consumed: true }] }
+        let ins = lent(0, 1).concat([Ins.Call(r(2), "g", [r(0)]), read(3, 1)])
+        same(told(body([TEXT, BARE, Layout.Void, WORD], ins, 0), 0, [g]), "hold read free")
+    }
+    then "an owner borrowed from a cell takes its own count where the cell is filled anew before the read" {
+        let ins = [
+            Ins.CallRt(r(0), "avra_array_sized", []),
+            Ins.Alloca(r(1)),
+            Ins.Store(r(1), r(0)),
+            Ins.Load(r(2), r(1)),
+            Ins.CallRt(r(3), "c_base", [r(2)]),
+            Ins.CallRt(r(4), "avra_array_sized", []),
+            Ins.Store(r(1), r(4)),
+            read(5, 3),
+        ]
+        same(told(body([TEXT, TEXT, TEXT, BARE, TEXT, WORD], ins, 0), 2), "hold read free")
+    }
+    then "a cell filled in a loop and read at its next turn" {
+        let ins = [Ins.Alloca(r(2))]
+            .concat(lent(0, 1))
+            .concat(
+                [
+                    Ins.LoopStart,
+                    Ins.ConstBool(r(3), true),
+                    Ins.LoopCond(r(3)),
+                    Ins.Load(r(4), r(2)),
+                    read(5, 4),
+                    Ins.Store(r(2), r(1)),
+                    Ins.LoopEnd,
+                ],
+            )
+        same(told(body([TEXT, BARE, BARE, Layout.Truth, BARE, WORD], ins, 0), 0), "read free")
+    }
+    then "a count read as a word, and a pointer to no box, keep nothing longer" {
+        let ins = [
+            Ins.CallRt(r(0), "avra_array_sized", []),
+            Ins.CallRt(r(1), "avra_array_len", [r(0)]),
+        ]
+            .concat(
+                [
+                    Ins.CallRt(r(2), "c_made", []),
+                    Ins.ConstInt(r(6), 1),
+                    Ins.Pack(r(3), [r(2), r(6)]),
+                    Ins.Extract(r(4), r(3), 0),
+                    read(5, 4),
+                ],
+            )
+        same(told(body([TEXT, WORD, BARE, PAIR, BARE, WORD, WORD], ins, 0), 0), "free read")
+    }
+}

@@ -1,0 +1,171 @@
+// A list of values wider than one word: each element laid in place across its `cells()`, read back at its index times
+// that stride — never a box per element.
+use @std.test.{same}
+use lowers.{avra_lowered}
+use types.{prelude_layer}
+use @std.ir.{Ins, Reg}
+
+/// Registers spelled, `, ` between.
+fn regs(xs: List<Reg>) -> string { xs.map("r${it.index}").join(", ") }
+
+/// The instructions that call a runtime row or compute, spelled; `;` between.
+fn spelled(ins: List<Ins>) -> string {
+    ins
+        .map(
+            match it {
+                .ConstInt(d, v) -> "r${d.index} = ${v}",
+                .Bin(d, op, a, b) -> "r${d.index} = r${a.index} ${op.symbol()} r${b.index}",
+                .CallRtVoid(f, xs) -> "rt ${f}(${regs(xs)})",
+                .CallRt(d, f, xs) -> "r${d.index} = rt ${f}(${regs(xs)})",
+                .Pack(d, xs) -> "r${d.index} = pack(${regs(xs)})",
+                .StaticAddr(d, _name) -> "r${d.index} = data",
+                .Extract(d, s, at) -> "r${d.index} = extract(r${s.index}, ${at})",
+                rest -> "-",
+            },
+        )
+        .filter(it != "-")
+        .join("; ")
+}
+
+/// The prelude's files these cases read.
+fn verbs() -> Map<string, string> {
+    {
+        "verbs/List.av": "@row(\"avra_array_push\")\nfn push<T>(mut xs: List<T>, x: T) {}\nfn contains<T>(xs: List<T>, x: T) -> bool {}\n@row(\"avra_array_slice\")\nfn slice<T>(xs: List<T>, lo: int, hi: int) -> List<T> {}",
+        "verbs/statics/Cell.av": "fn new<T>(value: T) -> Cell<T> {}",
+        "verbs/Cell.av": "fn get<T>(c: Cell<T>) -> T {}\nfn set<T>(c: Cell<T>, value: T) {}",
+        "verbs/Map.av": "fn get<K, V>(m: Map<K, V>, key: K) -> V? {}\nfn set<K, V>(mut m: Map<K, V>, key: K, value: V) {}\nfn remove<K, V>(mut m: Map<K, V>, key: K) -> V? {}\n@row(\"avra_map_vals\")\nfn values<K, V>(m: Map<K, V>) -> List<V> {}",
+        "verbs/props/List.av": "@row(\"avra_array_len\")\nfn length<T>(xs: List<T>) -> int {}",
+    }
+}
+
+/// The top level `text` lowers to over a list of two-word records, then every refusal: `|` between.
+fn strided(text: string) -> string {
+    let l = avra_lowered(
+        "type P = { a: int, b: int }\n${text}",
+        [],
+        [prelude_layer(prelude_verbs(verbs()))],
+    )
+    [spelled(l.ins)]
+        .concat(l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said))
+        .join(" | ")
+}
+
+/// The literal `[P { a: 1, b: 2 }]` laid in: its one element's two words pushed in turn.
+const LAID: string = "r0 = 1; r1 = rt avra_array_sized(r0); r2 = 1; r3 = 2; r4 = pack(r2, r3); r5 = extract(r4, 0); r6 = extract(r4, 1); rt avra_array_push(r1, r5); rt avra_array_push(r1, r6)"
+
+spec "a list of two-word records" {
+    then "a literal lays each element across its two cells" { same(strided("let xs = [P { a: 1, b: 2 }]"), LAID) }
+    then "an index reads the element's cells from its index times two" {
+        same(
+            strided("let xs = [P { a: 1, b: 2 }]\nlet q = xs[0]"),
+            "${LAID}; r7 = 0; r8 = 2; r9 = rt avra_stride_holds(r1, r7, r8); r10 = 0; r11 = r9 != r10; r12 = 0; r13 = 2; r14 = rt avra_stride_len(r1, r13); r16 = 0; rt avra_trap_index_at(r15, r16, r17, r7, r14); r18 = 0; r20 = 2; r21 = r7 * r20; r22 = rt avra_slot_get(r1, r21); r23 = 1; r24 = r21 + r23; r25 = rt avra_slot_get(r1, r24); r26 = pack(r22, r25)",
+        )
+    }
+    then "a walk counts elements and reads each from its count times two" {
+        same(
+            strided("let xs = [P { a: 1, b: 2 }]\nfor p in xs { let x = p.b }"),
+            "${LAID}; r7 = 0; r8 = 2; r9 = rt avra_stride_len(r1, r8); r12 = r11 < r9; r13 = 1; r14 = r11 + r13; r15 = 2; r16 = r11 * r15; r17 = rt avra_slot_get(r1, r16); r18 = 1; r19 = r16 + r18; r20 = rt avra_slot_get(r1, r19); r21 = pack(r17, r20); r22 = extract(r21, 1)",
+        )
+    }
+    then "a length counts elements" {
+        same(
+            strided("let xs = [P { a: 1, b: 2 }]\nlet n = xs.length"),
+            "${LAID}; r7 = 2; r8 = rt avra_stride_len(r1, r7)",
+        )
+    }
+    then "a push lays the element's two words in" {
+        same(
+            strided("mut xs: List<P> = []\nxs.push(P { a: 1, b: 2 })"),
+            "r0 = 0; r1 = rt avra_array_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = rt avra_cell_unique(r2); r7 = extract(r5, 0); r8 = extract(r5, 1); rt avra_array_push(r6, r7); rt avra_array_push(r6, r8)",
+        )
+    }
+    then "`contains` compares element by element, part by part" {
+        same(
+            strided("let xs = [P { a: 1, b: 2 }]\nlet h = xs.contains(P { a: 1, b: 2 })"),
+            "${LAID}; r7 = 1; r8 = 2; r9 = pack(r7, r8); r10 = 0; r11 = 2; r12 = rt avra_stride_len(r1, r11); r14 = -1; r17 = r16 < r12; r18 = 1; r19 = r16 + r18; r20 = 2; r21 = r16 * r20; r22 = rt avra_slot_get(r1, r21); r23 = 1; r24 = r21 + r23; r25 = rt avra_slot_get(r1, r24); r26 = pack(r22, r25); r27 = extract(r26, 0); r28 = extract(r9, 0); r29 = r27 == r28; r30 = extract(r26, 1); r31 = extract(r9, 1); r32 = r30 == r31; r38 = 0; r39 = 0; r42 = 0; r43 = r41 >= r42",
+        )
+    }
+    then "a slice cuts by elements" {
+        same(
+            strided("let xs = [P { a: 1, b: 2 }]\nlet ys = xs.slice(0, 1)"),
+            "${LAID}; r7 = 0; r8 = 1; r9 = 2; r10 = rt avra_stride_slice(r1, r7, r8, r9)",
+        )
+    }
+}
+
+spec "a cell of a two-word record" {
+    then "is set and read across its two cells" {
+        same(
+            strided("let c = Cell.new(P { a: 1, b: 2 })\nc.set(P { a: 3, b: 4 })\nlet q = c.get()"),
+            "r0 = 1; r1 = 2; r2 = pack(r0, r1); r3 = 2; r4 = rt avra_array_sized(r3); r5 = extract(r2, 0); r6 = extract(r2, 1); rt avra_array_push(r4, r5); rt avra_array_push(r4, r6); r7 = 3; r8 = 4; r9 = pack(r7, r8); r10 = extract(r9, 0); r11 = extract(r9, 1); r12 = 0; rt avra_slot_put(r4, r12, r10); r13 = 1; rt avra_slot_put(r4, r13, r11); r14 = 0; r15 = 0; r16 = rt avra_slot_get(r4, r15); r17 = 1; r18 = rt avra_slot_get(r4, r17); r19 = pack(r16, r18)",
+        )
+    }
+}
+
+spec "a map's value of one word" {
+    then "an address is filed and read back as itself" {
+        same(
+            strided("let m: Map<string, ptr> = {}\nlet p = m.get(\"a\")"),
+            "r0 = 0; r1 = rt avra_map_sized(r0); r3 = rt avra_map_slot(r1, r2); r4 = 0; r5 = r3 >= r4; r6 = rt avra_map_value_at(r1, r3); r7 = 0",
+        )
+    }
+}
+
+spec "a map of two-word records" {
+    then "a literal lays each value across its two cells, claimed under its key" {
+        same(
+            strided("let m = {\"a\": P { a: 1, b: 2 }}"),
+            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10)",
+        )
+    }
+    then "a read gathers the value from its slot times two" {
+        same(
+            strided("let m = {\"a\": P { a: 1, b: 2 }}\nlet q = m.get(\"a\")"),
+            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r14 = rt avra_map_slot(r1, r13); r15 = 0; r16 = r14 >= r15; r17 = 2; r18 = r14 * r17; r19 = rt avra_map_cells(r1); r20 = rt avra_slot_get(r19, r18); r21 = 1; r22 = r18 + r21; r23 = rt avra_slot_get(r19, r22); r24 = pack(r20, r23); r25 = 2; r26 = rt avra_array_sized(r25); r27 = extract(r24, 0); r28 = extract(r24, 1); rt avra_array_push(r26, r27); rt avra_array_push(r26, r28); r29 = 0",
+        )
+    }
+    then "a write claims the key's cells and lays the value there" {
+        same(
+            strided("mut m: Map<string, P> = {}\nm.set(\"a\", P { a: 1, b: 2 })"),
+            "r0 = 0; r1 = rt avra_map_sized(r0); r4 = 1; r5 = 2; r6 = pack(r4, r5); r7 = rt avra_cell_unique(r2); r8 = 2; r9 = rt avra_map_claim(r7, r3, r8); r10 = rt avra_map_cells(r7); r11 = extract(r6, 0); r12 = extract(r6, 1); rt avra_slot_put(r10, r9, r11); r13 = 1; r14 = r9 + r13; rt avra_slot_put(r10, r14, r12); r15 = 0",
+        )
+    }
+    then "a remove reads the value, then takes its two cells out" {
+        same(
+            strided("mut m = {\"a\": P { a: 1, b: 2 }}\nlet q = m.remove(\"a\")"),
+            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r15 = rt avra_cell_unique(r13); r16 = rt avra_map_slot(r15, r14); r17 = 0; r18 = r16 >= r17; r19 = 2; r20 = r16 * r19; r21 = rt avra_map_cells(r15); r22 = rt avra_slot_get(r21, r20); r23 = 1; r24 = r20 + r23; r25 = rt avra_slot_get(r21, r24); r26 = pack(r22, r25); r27 = 2; r28 = rt avra_array_sized(r27); r29 = extract(r26, 0); r30 = extract(r26, 1); rt avra_array_push(r28, r29); rt avra_array_push(r28, r30); r31 = 0; r33 = 2; rt avra_map_remove_cells_at(r15, r14, r16, r33); r34 = 0; r35 = 0",
+        )
+    }
+    then "a walk reads each value's two cells" {
+        same(
+            strided("let m = {\"a\": P { a: 1, b: 2 }}\nfor k, p in m { let x = p.b }"),
+            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r13 = 0; r14 = rt avra_map_walk_keys(r1); r15 = 2; r16 = rt avra_map_vals_cells(r1, r15); r17 = rt avra_array_len(r14); r20 = r19 < r17; r21 = 1; r22 = r19 + r21; r23 = rt avra_slot_get(r14, r19); r24 = 2; r25 = r19 * r24; r26 = rt avra_slot_get(r16, r25); r27 = 1; r28 = r25 + r27; r29 = rt avra_slot_get(r16, r28); r30 = pack(r26, r29); r31 = extract(r30, 1)",
+        )
+    }
+    then "`values` answers the values two cells each" {
+        same(
+            strided("let m = {\"a\": P { a: 1, b: 2 }}\nlet vs = m.values()"),
+            "r0 = 1; r1 = rt avra_map_sized(r0); r3 = 1; r4 = 2; r5 = pack(r3, r4); r6 = 2; r7 = rt avra_map_claim(r1, r2, r6); r8 = rt avra_map_cells(r1); r9 = extract(r5, 0); r10 = extract(r5, 1); rt avra_slot_put(r8, r7, r9); r11 = 1; r12 = r7 + r11; rt avra_slot_put(r8, r12, r10); r13 = 2; r14 = rt avra_map_vals_cells(r1, r13)",
+        )
+    }
+}
+
+spec "a boxed record's field past one whose type is an alias" {
+    then "is read at the cells the alias's expansion fills" {
+        same(
+            strided(
+                "alias Kind = int\ntype T = { text: string, k: Kind, ks: List<Kind>, cells: List<int> }\nfn first(t: T) -> int { t.cells[0] + t.k }\nlet n = first(T { text: \"\", k: 1, ks: [], cells: [3] })",
+            ),
+            "r1 = 1; r2 = 0; r3 = rt avra_array_sized_words(r2); r4 = data; r5 = 4; r6 = rt avra_array_sized(r5); rt avra_array_push(r6, r0); rt avra_array_push(r6, r1); rt avra_array_push(r6, r3); rt avra_array_push(r6, r4)",
+        )
+    }
+}
+
+spec "a list of nullables, walked" {
+    then "reads each element's presence beside what it holds, as an index does" {
+        same(
+            strided("let ms: List<int?> = [1, null]\nfor m in ms { let h = m == null }"),
+            "r0 = 2; r1 = rt avra_array_sized(r0); r2 = 1; r4 = pack(r3, r2); r5 = extract(r4, 0); r6 = extract(r4, 1); rt avra_array_push_maybe(r1, r5, r6); r7 = 0; r9 = 0; r10 = pack(r8, r9); r11 = extract(r10, 0); r12 = extract(r10, 1); rt avra_array_push_maybe(r1, r11, r12); r13 = 0; r14 = rt avra_array_len(r1); r17 = r16 < r14; r18 = 1; r19 = r16 + r18; r20 = rt avra_slot_present(r1, r16); r21 = rt avra_slot_get(r1, r16); r22 = pack(r20, r21); r23 = 0; r24 = extract(r22, 0)",
+        )
+    }
+}

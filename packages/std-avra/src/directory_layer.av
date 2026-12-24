@@ -1,0 +1,101 @@
+//! WHAT A DIRECTORY DECLARES OF TYPES, ONE HEAD AT A TIME: a head's declarations are read from the files they stand in, where
+//! the head is asked for, so an edit inside one works out that head again and no other. Where they stand rests on what each
+//! file's declarations say of themselves to an index (`AvraFaceOutline`), which no edit to a member moves.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{by_key, question}
+use @std.syntax.{SyntaxHead}
+use features.collected.dispatch.{implements_traits}
+use features.collected.expand.{gathered_members}
+use features.collected.gathers.{AvraGathers}
+use items.{AvraSourceFile, AvraSurface, SELF_TYPE}
+use layer_index.{AvraFaceOutline, outlines_of, traits_kept, types_kept}
+use package.{AvraPackage, parts_at}
+use types.{AvraDeclaredTypes, declared_types}
+
+/// What the declarations of a head in the file `file` say of it.
+@Encoded
+export type AvraHeadStands = { file: AvraSourceFile, says: AvraFaceOutline }
+
+export impl AvraPackage {
+    /// What each declaration of the file `file` says of itself to an index.
+    @question
+    fn outlines_in(file: AvraSourceFile) -> List<AvraFaceOutline> { outlines_of([self.placed(file)]) }
+
+    /// The files the directory `dir` declares types by: its own, and each standing in a directory a collected enum of it with
+    /// traits gathers a member from, since its dispatch reads each member's layout and methods where it is lowered.
+    fn layer_files(dir: string) -> List<AvraSourceFile> {
+        let own = self.among(parts_at(dir), self.standing_in(dir))
+        let members = [m for f in own for o in self.outlines_in(f) if o.collects for s in [self.file_faces(f).at(o.head.name())] if s != null for g in collecting([s!]) if implements_traits(g) for m in gathered_members(g, s!, self.gathered_from(g, dir))]
+        let dirs = members.map(it.surface.home?.dir).distinct()
+        if dirs.is_empty() { return own }
+        own
+            .concat(
+                self
+                    .files_in(parts_at(dir))
+                    .filter((f) -> dirs.contains(self.file_home(f).dir) && !own.contains(f)),
+            )
+    }
+
+    /// Where the declarations of each name the directory `dir` declares stand, a trait's under `Self` too, which it bounds.
+    @question
+    @by_key
+    fn standing_named(dir: string) -> Map<string, List<AvraHeadStands>> {
+        let all = [AvraHeadStands { file: f, says: o } for f in self.layer_files(dir) for o in self.outlines_in(f)]
+        mut by = all.grouped_by(it.says.head.name())
+        let traits = all.filter(it.says.trait)
+        if !traits.is_empty() { by.set(SELF_TYPE.name(), traits) }
+        by
+    }
+
+    /// Where the declarations of the head `h` in the directory `dir` stand: of `Self`, each trait's.
+    fn standing_of(dir: string, h: SyntaxHead) -> List<AvraHeadStands> {
+        let named = self.standing_named_at(dir, h.name()) ?? []
+        if h == SELF_TYPE { named } else { named.filter(it.says.head == h) }
+    }
+
+    /// The faces the declarations standing at `at` are, each file's together.
+    fn standing_faces(at: List<AvraHeadStands>) -> List<AvraSurface> {
+        [s! for a in at for s in [self.file_faces(a.file).at(a.says.head.name())] if s != null]
+    }
+
+    /// What the directory `dir` declares of the head `h`, typed by the traits its declarations fill.
+    @question
+    fn types_standing(dir: string, h: SyntaxHead) -> AvraDeclaredTypes {
+        let own = types_kept(self.standing_faces(self.standing_of(dir, h)), h)
+        if own.is_empty() { return AvraDeclaredTypes {} }
+        let filled = [s.head(f.fills!.trait_name) for s in own for f in s.faces if f.fills != null]
+            .distinct()
+        let contracts = traits_kept(
+            self.standing_faces(filled.flat_map((t) -> self.standing_of(dir, t))),
+        )
+        let gathering = collecting(own).flat_map((g) -> self.gathered_from(g, dir))
+        declared_types(own.concat(contracts), gathering).by_key().get(h) ?? AvraDeclaredTypes {}
+    }
+
+    /// The declarations wearing the mark of the collected enum `g` of the directory `dir`, where it gathers them.
+    fn gathered_from(g: AvraGathers, dir: string) -> List<AvraSurface> {
+        let files = match g.scope {
+            .Module -> self.among(parts_at(dir), self.standing_in(dir)),
+            .Package -> self.files_in(parts_at(dir)),
+            .Unnamed(_) -> [],
+        }
+        [s! for f in files if self.file_faces(f).wears(g.mark) for s in [self.file_faces(f).marked(g.mark)] if s != null]
+    }
+
+    /// Whether the directory `dir` says anything of the type `h`.
+    fn standing_answers(dir: string, h: SyntaxHead) -> bool { self.standing_of(dir, h).any(it.says.answers) }
+
+    /// The heads the directory `dir` lays out under the name `name`.
+    fn standing_laid(dir: string, name: string) -> List<SyntaxHead> {
+        (self.standing_named_at(dir, name) ?? []).filter(it.says.lays).map(it.says.head).distinct()
+    }
+
+    /// The heads the directory `dir` declares wearing the type mark `mark`.
+    fn standing_marked(dir: string, mark: string) -> List<SyntaxHead> {
+        [o.head for f in self.layer_files(dir) for o in self.outlines_in(f) if o.marks.has(mark)]
+            .distinct()
+    }
+}
+
+/// What each collected enum among the faces of `surfaces` gathers.
+fn collecting(surfaces: List<AvraSurface>) -> List<AvraGathers> { [g! for s in surfaces for f in s.faces for g in [f.gathers] if g != null] }

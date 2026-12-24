@@ -1,0 +1,77 @@
+// What reads one field of a record rests on where that field stands: a field added after it, or another's type held in as
+// many cells, lowers again only what builds the record or reads all of it.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraPackage, AvraSources}
+
+const H: AvraPackage = AvraPackage { name: "h" }
+
+/// Fns that hold a `Page`, each in a way of its own.
+const USES: string = "use page.{Page}\n\nexport fn read(p: Page) -> int { p.count }\n\nexport fn written(mut p: Page, n: int) { p.count = n }\n\nexport fn passed(p: Page) -> Page { p }\n\nexport fn listed(p: Page) -> List<Page> { [p] }\n"
+
+/// Fns that go through all of a `Page`.
+const WHOLE: string = "use page.{Page}\n\nexport fn turned(p: Page) -> Page { p with { count: 2 } }\n\nexport fn alike(a: Page, b: Page) -> bool { a == b }\n"
+
+/// A generic fn, whose directory sees no `Page`.
+const GENERIC: string = "export fn kept<T>(x: T) -> T { x }\n"
+
+const MAIN: string = "use page.{page}\nuse uses.{listed, passed, read, written}\nuse whole.{alike, turned}\n\nmut p = page()\nwritten(p, 3)\nlet n = read(passed(p))\nlet f = listed(p)\nlet t = alike(turned(p), p)\n"
+
+/// A program whose generic holds a `Page`.
+const HELD: string = "use far.generic.{kept}\nuse page.{page}\n\nlet p = kept(page())\n"
+
+fn placed(path: string, text: string) { ctx.engine.buffered(EnginePlace.Package("h").at(path), text) }
+
+/// `Page` of the fields `fields`, and the fn that builds one, giving them `given`.
+fn paged(fields: string, given: string) {
+    placed(
+        "src/page.av",
+        "export type Page = { ${fields} }\n\nexport fn page() -> Page { Page { ${given} } }\n",
+    )
+}
+
+/// What the program `main` is refused for, and how many pieces it lowers again once `Page` is of the fields `fields`.
+fn again(fields: string, given: string, main: string = MAIN) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let sources = {"uses": USES, "whole": WHOLE, "far/generic": GENERIC, "main": main}
+    for name, text in sources { placed("src/${name}.av", text) }
+    paged("name: string, count: int", "name: \"a\", count: 1")
+    let paths = sources.keys().concat(["page"]).map("src/${it}.av")
+    H.list(AvraSources { root: "src", paths: paths })
+    let refused = H.program_refused("src/main.av").join("; ")
+    let first = ctx.engine.worked()
+    paged(fields, given)
+    let refused_then = H.program_refused("src/main.av").join("; ")
+    let later = ctx.engine.worked().drop(first.length).filter(it.ends_with(".piece"))
+    "${refused}${refused_then}${later.length}"
+}
+
+spec "what a read of a field rests on" {
+    then "a field added last lowers again what builds the record or reads all of it, and no more" {
+        let more = again(
+            "name: string, count: int, more: string",
+            "name: \"a\", count: 1, more: \"\"",
+        )
+        same(more, "3")
+    }
+    then "a field before it of another type in as many cells moves no reader" { same(again("name: List<int>, count: int", "name: [], count: 1"), "3") }
+    then "a field added before it moves its reader and its writer too" {
+        let more = again(
+            "more: string, name: string, count: int",
+            "more: \"\", name: \"a\", count: 1",
+        )
+        same(more, "5")
+    }
+    then "one that moves how a value of the record is held moves all that holds one" { same(again("name: int, count: int", "name: 1, count: 1"), "8") }
+    then "a field added last lowers no instance of a generic that holds one" {
+        let more = again(
+            "name: string, count: int, more: string",
+            "name: \"a\", count: 1, more: \"\"",
+            HELD,
+        )
+        same(more, "1")
+    }
+}

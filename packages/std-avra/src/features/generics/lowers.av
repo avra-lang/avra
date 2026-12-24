@@ -1,0 +1,305 @@
+//! GENERICS' LOWERING: a call of a generic method or static lower its one instance, with every seat left off run from
+//! the default its declaration writes under that instance; a type parameter its body names is read as its binder binds it.
+use @std.ir.{Layout, Reg}
+use @std.syntax.{FN, SyntaxHead, SyntaxType, made_type, param_type, param_word}
+use items.{AvraScheme, AvraSymbol, SELF_TYPE, AvraTypeMember, avra_spelled, written_scheme}
+use layouts.{avra_answer, avra_defaulted, avra_seat_writes, avra_seats}
+use avra.{AvraGeneric, AvraTarg}
+use grammar.literal.{PINNED_ROLE}
+use lowers.{AvraLowering, AvraReceived, AvraStepAt, played, seats_written}
+use placing.{AvraLowering as PlacingLowering, AvraReach}
+use voices.{static_unfilled}
+use package.{AvraPackage}
+use features.generics.reads.{AvraPackage as ReadsPackage, local_body_reads}
+
+export impl AvraLowering {
+    /// The written call type of the generic method `m` called on `r` with the registers `xs` at the seats `placed`:
+    /// receiver, every explicit argument at its seat, every seat left off its declared type, then the answer. Full arity
+    /// so `instanced_as` reads the caller's filling off every seat, and `seat_default` finds defaults filed per instance.
+    fn generic_method_written(
+        m: AvraTypeMember,
+        r: AvraReceived,
+        placed: List<int>,
+        xs: List<Reg>,
+        seats: List<SyntaxType>,
+    ) -> SyntaxType {
+        let actual = [if placed.contains(j) && placed.index_of(j) < xs.length { r.seats[1 + placed.index_of(j)] } else { avra_defaulted(seats[j]) ?? seats[j] } for j in 0..seats.length]
+        made_type(FN, [r.seats[0]].concat(actual).concat([r.seats.last()!]))
+    }
+
+    /// The defined method `name` called on `r` as `symbol` with `xs`, answering in layout `l`: the fn the receiver's
+    /// type declares — instanced over `r`'s seats where it is generic, each seat left off its default lowered under
+    /// that instance.
+    fn defined_method_called(
+        e: int,
+        r: AvraReceived,
+        symbol: AvraSymbol,
+        name: string,
+        xs: List<Reg>,
+        l: Layout,
+    ) -> Reg? {
+        let declared? = self.member_on(r.type, name, r.given ?? [], r.asked) else { return self.called(e, symbol, [r.me].concat(xs), l) }
+        self.declared_called(e, r, declared, symbol, name, xs, l)
+    }
+
+    /// The method `declared`, named `name`, called on `r` as `symbol` with `xs`, as `defined_method_called` calls it.
+    fn declared_called(
+        e: int,
+        r: AvraReceived,
+        declared: AvraTypeMember,
+        symbol: AvraSymbol,
+        name: string,
+        xs: List<Reg>,
+        l: Layout,
+    ) -> Reg? {
+        let symbol = symbol with { filled: declared.filled, package: declared.package ?? symbol.package }
+        let taken? = self
+            .member_taken(
+                e,
+                declared,
+                r.given,
+                xs,
+                (placed) -> self.declared_reach(e, r, declared, symbol, name, placed, xs),
+            ) else { return null }
+        self
+            .received_call(
+                e,
+                taken.symbol!,
+                [r.me].concat(taken.xs),
+                l,
+                seats_written(declared),
+                (i) -> if i == 0 { self.receiver_place(r) } else { self.argument_place(r, taken.placed.index_of(i - 1)) },
+            )
+    }
+
+    /// What the call at `e` of the method `declared`, named `name`, reaches on `r`, filed as `symbol` and handed `xs`, each at
+    /// the seat `placed` says: a trait's own body for the receiver's type, else the fn, over the call's seats where it is
+    /// generic.
+    fn declared_reach(
+        e: int,
+        r: AvraReceived,
+        declared: AvraTypeMember,
+        symbol: AvraSymbol,
+        name: string,
+        placed: List<int>,
+        xs: List<Reg>,
+    ) -> AvraReach {
+        let seats = avra_seats(declared.scheme.ty).drop(1)
+        if declared.default_of != null {
+            let written = self.generic_method_written(declared, r, placed, xs, seats).args()
+            let instance = self
+                .default_instanced(r.type, declared.default_of!, name, declared, written)
+            return AvraReach {
+                symbol: instance,
+                defaults: (j) -> self.seat_default(declared, instance, j),
+                seats: seats,
+            }
+        }
+        let open = declared.scheme.ty.open()
+        let own = if r.given == null { null } else { self.member_seats(e, declared) }
+        let written = when {
+            !open -> made_type(FN, r.seats)
+            own != null -> made_type(FN, [r.seats[0]].concat(own!))
+            _ -> self.generic_method_written(declared, r, placed, xs, seats)
+        }
+        let instanced = self.instanced_as(symbol, declared.scheme, written, e, r.type)
+        AvraReach {
+            symbol: instanced,
+            defaults: (j) -> self.seat_default(declared, instanced, j),
+            seats: if open { own?.take(seats.length) ?? seats } else { seats },
+        }
+    }
+
+    /// The static `name` of the type `symbol` heads, called as `symbol` with `xs`, the values of the arguments `given`,
+    /// answering in layout `l`: each at the seat it stands at or is named for, every other seat its default.
+    fn called_static(
+        e: int,
+        subject: int,
+        symbol: AvraSymbol,
+        name: string,
+        xs: List<Reg>,
+        l: Layout,
+        given: List<int>,
+    ) -> Reg? {
+        let m? = self.static_member(self.static_type(subject, symbol.head!), name, given) else { return self.called(e, symbol, xs, l) }
+        let reached = when {
+            m.default_of == null -> symbol with { filled: m.filled, package: m.package ?? symbol.package }
+            self.members_named(m.default_of!, name).any((d) -> d.on_type && self.static_generic(m.default_of!, d)) -> {
+                let own = self.static_own(m, subject, symbol.head!)
+                self.default_instanced(own, m.default_of!, name, m, own.args())
+            }
+            _ -> self.member_symbol(m.default_of!, name, null)
+        }
+        let reach = AvraReach {
+            symbol: reached,
+            defaults: (j) -> self.seat_default(m, reached, j),
+            seats: avra_seats(m.scheme.ty).drop(1),
+        }
+        let taken? = self.member_taken(e, m, given, xs, (_placed) -> reach) else { return null }
+        self
+            .handing(
+                e,
+                taken.xs,
+                avra_seat_writes(m.scheme.ty).drop(1),
+                l,
+                (w) -> self.called(e, reached, taken.xs, w),
+                (j) -> self.seat_place(given, taken.placed, j),
+            )
+    }
+
+    /// The symbol a call at `e` of the static `symbol`, given the nodes `given`, reaches: its own, or — where its type's
+    /// parameters leave it generic — the instance over its arguments, each seat left off its declared type, and its
+    /// answer. The type's name is its receiver and fills nothing, so only the seats after it and the answer are read.
+    fn static_instanced(e: int, subject: int, symbol: AvraSymbol, given: List<int>) -> AvraSymbol {
+        let head? = symbol.head else { return symbol }
+        let m? = self.static_member(self.static_type(subject, head), symbol.member ?? "", given) else { return symbol }
+        if m.default_of != null { return symbol }
+        let symbol = symbol with { filled: m.filled, package: m.package ?? symbol.package }
+        let pinned = self.pinned_count(subject)
+        let answer? = avra_answer(m.scheme.ty) else { return symbol }
+        let seats = avra_seats(m.scheme.ty)
+        let first = if seats.length == given.length { 0 } else { 1 }
+        let taken = seats.drop(first)
+        let names = m.scheme.seats.drop(first)
+        let placed = self.seats_of_args(given, names)
+        let valid = placed.length <= taken.length && placed.all((j) -> j >= 0 && j < taken.length)
+        if !valid {
+            return self
+                .instanced_as(
+                    symbol,
+                    static_scheme(m.scheme, made_type(FN, [answer]), 0, []),
+                    made_type(FN, [self.written_type(e)]),
+                    subject,
+                )
+        }
+        let actual = [if placed.contains(j) { self.written_type(given[placed.index_of(j)]) } else { avra_defaulted(taken[j]) ?? taken[j] } for j in 0..taken.length]
+        let called = taken.concat([answer])
+        let written = actual.concat([self.written_type(e)])
+        self.static_called(e, subject, symbol, m, made_type(FN, called), made_type(FN, written), pinned)
+    }
+
+    /// `matched`, each place it leaves unfilled filled by the type argument written at that place on the reference to a
+    /// generic at `n`: what a pinned call fills where its seats and answer never name the parameter (`shape_of<Mail>()`).
+    fn pinned_matched(n: int, matched: Map<int, SyntaxType>) -> Map<int, SyntaxType> {
+        let held? = self.pinning(n) else { return matched }
+        let written = AvraGeneric { tree: self.file.meant.tree, at: held }.targs()?.targ() ?? []
+        mut out = matched
+        for i, a in written {
+            if a.blank() == null && !out.has(i) { out.set(i, self.pinned_type(a)) }
+        }
+        out
+    }
+
+    /// The symbol the static `m`, called at `e` as the fn type `ty` written as `written` with `pinned` type arguments,
+    /// reaches: its instance over what the call fills — refused at the call, and reaching nothing more, where its body
+    /// reads a parameter of its type that neither `ty` names nor the call writes.
+    fn static_called(
+        e: int,
+        subject: int,
+        symbol: AvraSymbol,
+        m: AvraTypeMember,
+        ty: SyntaxType,
+        written: SyntaxType,
+        pinned: int,
+    ) -> AvraSymbol {
+        let named = ty.params()
+        let reads = if m.scheme.names.is_empty() { [] } else { self.static_reads(symbol) }
+        let unfilled = reads.find((i) -> !named.contains(i) && i >= pinned)
+        if unfilled != null {
+            let _ = self.refuse(e, static_unfilled(symbol.head?.name() ?? "", m.name, param_word(m.scheme.names[unfilled!])))
+            return symbol
+        }
+        self.instanced_as(symbol, static_scheme(m.scheme, ty, pinned, reads), written, subject)
+    }
+
+    /// The type the subject at `n`, a type's name, is read as: what the instance fills a type parameter with, else the type of
+    /// the head `head` over the arguments written with it — none where none are.
+    fn static_type(n: int, head: SyntaxHead) -> SyntaxType {
+        if self.names_parameter(n) { return self.type_of(n) }
+        let held? = self.pinning(n) else { return made_type(head) }
+        made_type(head, (AvraGeneric { tree: self.file.meant.tree, at: held }.targs()?.targ() ?? []).map(self.pinned_type))
+    }
+
+    /// The type a static `m` is read on through the owner name at `subject` headed `head`: the type `m` receiver names,
+    /// its parameters filled by the type arguments the call pins, each left open where none does.
+    fn static_own(m: AvraTypeMember, subject: int, head: SyntaxHead) -> SyntaxType {
+        let named = self.static_type(subject, head)
+        if self.names_parameter(subject) { return named }
+        let base = m.scheme.ty.args().first() ?? named
+        let held = self.pinning(subject)
+        let targs = if held == null { [] } else { AvraGeneric { tree: self.file.meant.tree, at: held! }.targs()?.targ() ?? [] }
+        base.filled([self.pinned_type(a) for a in targs])
+    }
+
+    /// Whether the static `m` that `head`, a type or a trait, declares is one fn per instance: its seats or its answer name a
+    /// parameter or the `Self` of a trait, or its body reads a parameter. Else it is one fn, whatever it is called on.
+    fn static_generic(head: SyntaxHead, m: AvraTypeMember) -> bool {
+        let called = made_type(FN, m.scheme.ty.args().drop(1))
+        called.open() || called.heads().contains(SELF_TYPE) ||
+            !m.scheme.names.is_empty() && !self.static_reads(self.member_reached(head, m)).is_empty()
+    }
+
+    /// What the static `symbol` reads of its impl's parameters: from this file's meant tree where it declares the member,
+    /// else the defining package's declaration, without typing.
+    fn static_reads(symbol: AvraSymbol) -> List<int> {
+        let local = local_body_reads(self.file.meant.tree, symbol, (n) -> self.head(n), self.declares_type)
+        if local != null { return local! }
+        AvraPackage { name: symbol.package ?? self.package ?? "" }.body_reads_of(symbol)
+    }
+
+    /// How many type arguments the reference naming the static at `n` writes: none where nothing pins it.
+    fn pinned_count(n: int) -> int {
+        let held? = self.pinning(n) else { return 0 }
+        (AvraGeneric { tree: self.file.meant.tree, at: held }.targs()?.targ() ?? []).length
+    }
+
+    /// The reference that pins the name at `n` with written type arguments: `n` or the nearest node over it starting where
+    /// it starts, playing the pinned role; none where it is read without them.
+    fn pinning(n: int) -> int? {
+        let tree = self.file.meant.tree
+        if played(tree, self.lowering, n, PINNED_ROLE) { return n }
+        let up? = tree.around(n) else { return null }
+        if tree.span_of(up)?.from != tree.span_of(n)?.from { return null }
+        self.pinning(up)
+    }
+
+    /// The type the type argument `a` writes, each name as this file places it, read in this instance.
+    fn pinned_type(a: AvraTarg) -> SyntaxType {
+        self
+            .instance_type(
+                written_scheme(
+                    avra_spelled(a.tree, a.at).respelled((w) -> self.head_at(a.at, w)),
+                    [],
+                )
+                    .ty,
+            )
+    }
+
+    /// The head the name `word` written at the node `e` reads as: a type parameter as its binder there binds it, any
+    /// other name as this file places it.
+    fn head_at(e: int, word: string) -> SyntaxHead { self.binders.placed_at(e, word) ?? self.head(word) }
+
+    /// Whether the node `n` reads a type parameter's own name.
+    fn names_parameter(n: int) -> bool {
+        if !self.names_only(n) { return false }
+        let d? = self.read_in(n) else { return false }
+        let h = self.head_at(n, self.text_of(n))
+        self.declared.any(h, it.parameter) && self.written_type(d).head() == h
+    }
+
+    /// The head a subject `at` names a static of: a type parameter read as what its instance fills it with, any other
+    /// name as this file places it.
+    fn static_head(at: AvraStepAt) -> SyntaxHead {
+        let written = self.head_at(at.node, self.text_of(at.node))
+        if self.names_parameter(at.node) { self.type_of(at.node).head() ?? written } else { written }
+    }
+}
+
+/// The scheme `scheme` of a static read as the fn type `ty` a call of it reads: generic over each parameter `ty` names,
+/// and each of the first `pinned` its call writes that its body `reads`, each kept at its place among them — so a
+/// static naming none and reading none is one fn, whatever instance it is called on.
+fn static_scheme(scheme: AvraScheme, ty: SyntaxType, pinned: int, reads: List<int>) -> AvraScheme {
+    let named = ty.params()
+    let kept = [i for i in 0..scheme.names.length if named.contains(i) || i < pinned && reads.contains(i)]
+    scheme with { ty: ty.mapped_params((at) -> param_type(kept.index_of(at))), names: kept.map((i) -> scheme.names[i]) }
+}

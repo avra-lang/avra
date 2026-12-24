@@ -1,0 +1,346 @@
+//! THE LEXICON'S AUTOMATON: every pattern of a language compiled into ONE deterministic automaton over byte classes, so
+//! lexing reads one table entry a byte and never tries a pattern at a place. Its longest match and its ties are the
+//! patterns' own: the longest token wins, and of two as long, the earlier kind — a literal before a declared token.
+use lexicon.{SyntaxTokenId}
+use pattern.{SyntaxPattern}
+use set.{set_of}
+
+/// The automaton: each byte's class; for each state, the state each class leads to, row by row; whether each state
+/// accepts, and the kind it accepts. State 0 is the dead state — nothing goes on from it — and lexing starts at 1.
+export type SyntaxDfa = {
+    classes: List<int>,
+    width: int,
+    next: List<int>,
+    accepting: List<bool>,
+    kinds: List<SyntaxTokenId>,
+    /// For each state that a run of bytes keeps — the inside of a string, a run of digits — the bytes that keep it, one
+    /// octet each, so lexing runs past them at once (`Bytes.run`); empty for any other state.
+    keeps: List<Bytes>,
+    /// All of it laid out for the scan kernel (`avra_syntax_scan`): the classes, each state's accepted kind and skip row
+    /// as 32-bit words, the transitions, then the skip rows.
+    packed: Bytes,
+}
+
+/// How many bytes must keep a state for a run of them to be skipped rather than stepped.
+const RUN_BYTES: int = 32
+
+/// The bytes a move takes: one, a class, or every byte but a few.
+enum SyntaxBytes {
+    One(byte: int)
+    Of(class: Bytes)
+    AllBut(bytes: List<int>)
+}
+
+impl SyntaxBytes {
+    /// The bytes that set these apart from the rest: the one, the class's, or the few left out — a partition split by
+    /// a set and by its complement is the same partition.
+    fn singled() -> List<int> {
+        match self {
+            .One(byte) -> [byte],
+            .Of(class) -> [c for c in 0..256 if class.at(c) == 1],
+            .AllBut(bytes) -> bytes,
+        }
+    }
+
+    /// The classes these bytes take, `classes` each byte's and `firsts` each class's first byte: one byte's one, else
+    /// each class whose bytes are among them — a class is taken whole or not at all.
+    fn class_ids(classes: List<int>, firsts: List<int>) -> List<int> {
+        match self {
+            .One(byte) -> [classes[byte]],
+            .Of(_) or .AllBut(_) -> [k for k in 0..firsts.length if self.has(firsts[k])],
+        }
+    }
+
+    /// Whether the byte `c` is among them.
+    fn has(c: int) -> bool {
+        match self {
+            .One(byte) -> byte == c,
+            .Of(class) -> class.at(c) == 1,
+            .AllBut(bytes) -> !bytes.contains(c),
+        }
+    }
+}
+
+/// One move of the nondeterministic automaton: the bytes it takes, and the state it goes to.
+type SyntaxMove = { on: SyntaxBytes, to: int }
+
+/// The nondeterministic automaton the patterns make: each state's moves and the kind it accepts, and where each pattern
+/// starts.
+/// A FINAL state ends its token: nothing of that token goes on from it, so a text ends at the first mark that closes it,
+/// never a later one — while every other token still reading goes on (`""` ends a text, `"""` goes on). Each state
+/// is OWNED by the pattern that made it.
+type SyntaxNfa = {
+    moves: List<List<SyntaxMove>>,
+    accepts: List<SyntaxTokenId?>,
+    finals: List<bool>,
+    starts: List<int>,
+    owners: List<int>,
+    building: int,
+}
+
+/// The automaton of `patterns`, each its own kind by its place, with a start for each of `modes` — mode `m` starting at
+/// state `m + 1` and reading the kinds it holds — so lexing in a mode is starting elsewhere in one table.
+export fn automaton(patterns: List<SyntaxPattern>, modes: List<List<bool>>) -> SyntaxDfa {
+    mut nfa = SyntaxNfa { moves: [], accepts: [], finals: [], starts: [], owners: [], building: 0 }
+    for kind, p in patterns.enumerate() {
+        nfa.building = kind
+        nfa.starts.push(nfa.pattern(p, kind))
+    }
+    nfa.determinized(modes.map([nfa.starts[k] for k in 0..it.length if it[k]]))
+}
+
+impl SyntaxNfa {
+    /// A new state, accepting `accept` where one is given; its place.
+    mut fn state(accept: SyntaxTokenId?) -> int {
+        self.moves.push([])
+        self.accepts.push(accept)
+        self.finals.push(false)
+        self.owners.push(self.building)
+        self.moves.length - 1
+    }
+
+    /// A move from `from` on the bytes `on` admits, to `to`.
+    mut fn move(from: int, on: SyntaxBytes, to: int) { self.moves[from].push(SyntaxMove { on: on, to: to }) }
+
+    /// The states pattern `p` takes, accepting `kind`; where it starts.
+    mut fn pattern(p: SyntaxPattern, kind: SyntaxTokenId) -> int {
+        match p {
+            .Exact(_) or .Run(_, _) or .Quoted(_, _) or .Then(_) or .Maybe(_) -> {
+                let start = self.state(null)
+                for e in self.fragment(p, start) {
+                    if e != start { self.accepts[e] = kind }
+                }
+                start
+            },
+            .Line(opener) -> {
+                let rest = self.state(kind)
+                self.move(rest, SyntaxBytes.AllBut([10]), rest)
+                self.spelled(opener.bytes(), rest)
+            },
+            .Texted(from, mark, escape, open, holed) -> self.texted(from, mark, escape, open.bytes(), holed, kind),
+            .Interpolated(_, _, _, _) or .Balanced(_, _) -> self.state(null),
+        }
+    }
+
+    /// The states `p` makes from `from`, where it is a pattern made of others; each state it may end at — `from` itself
+    /// where it may match nothing, which no token does, so `from` never accepts.
+    mut fn fragment(p: SyntaxPattern, from: int) -> List<int> {
+        match p {
+            .Exact(text) -> {
+                mut at = from
+                for i in 0..text.bytes().length { at = self.stepping(at, SyntaxBytes.One(text.bytes().at(i))) }
+                [at]
+            },
+            .Run(first, more) -> {
+                let run = self.stepping(from, SyntaxBytes.Of(first))
+                self.move(run, SyntaxBytes.Of(more), run)
+                [run]
+            },
+            .Then(parts) -> {
+                mut ends = [from]
+                for part in parts { ends = [e for at in ends for e in self.fragment(part, at)] }
+                ends
+            },
+            .Maybe(item) -> self.fragment(item, from).concat([from]),
+            .Quoted(mark, escape) -> {
+                let inside = self.stepping(from, SyntaxBytes.One(mark))
+                if escape != mark { self.move(self.stepping(inside, SyntaxBytes.One(escape)), SyntaxBytes.AllBut([]), inside) }
+                self.move(inside, SyntaxBytes.AllBut([mark, escape]), inside)
+                [self.stepping(inside, SyntaxBytes.One(mark))]
+            },
+            .Line(_) or .Texted(_, _, _, _, _) or .Interpolated(_, _, _, _) or .Balanced(_, _) -> [],
+        }
+    }
+
+    /// The states of a text from `from` that ends at `mark`, or where `holed` at the hole opener `open` — and never runs
+    /// on across the other — accepting `kind`; where they start. Either ender, of any length, is spelled from inside the
+    /// text to a FINAL state, so the text stops at the first one; the subset construction works out where a partial
+    /// ender starts over (Knuth, Morris and Pratt's table, derived).
+    mut fn texted(
+        from: string,
+        mark: string,
+        escape: int,
+        open: Bytes,
+        holed: bool,
+        kind: SyntaxTokenId,
+    ) -> int {
+        let inside = self.state(null)
+        let escaped = self.state(null)
+        let escapes = escape != mark.bytes().at(0)
+        if escapes { self.move(inside, SyntaxBytes.One(escape), escaped) }
+        self.move(escaped, SyntaxBytes.AllBut([]), inside)
+        self.move(inside, SyntaxBytes.AllBut(if escapes { [escape] } else { [] }), inside)
+        let ender = if holed { open } else { mark.bytes() }
+        let other = if holed { mark.bytes() } else { open }
+        let _wanted = self.spelled_from(inside, ender, self.finished(kind))
+        let _crossed = self.spelled_from(inside, other, self.finished(null))
+        self.spelled(from.bytes(), inside)
+    }
+
+    /// A new final state, accepting `accept` where one is given.
+    mut fn finished(accept: SyntaxTokenId?) -> int {
+        let s = self.state(accept)
+        self.finals[s] = true
+        s
+    }
+
+    /// The states that spell `text` from `from` to `last`; `last`.
+    mut fn spelled_from(from: int, text: Bytes, last: int) -> int {
+        mut at = from
+        for i in 0..text.length - 1 { at = self.stepping(at, SyntaxBytes.One(text.at(i))) }
+        self.move(at, SyntaxBytes.One(text.at(text.length - 1)), last)
+        last
+    }
+
+    /// A new state `from` moves to on `on`; that state.
+    mut fn stepping(from: int, on: SyntaxBytes) -> int {
+        let to = self.state(null)
+        self.move(from, on, to)
+        to
+    }
+
+    /// A new state that moves on `on` to `to`; that state.
+    mut fn stepped(on: SyntaxBytes, to: int) -> int {
+        let from = self.state(null)
+        self.move(from, on, to)
+        from
+    }
+
+    /// The states that spell `text` and then stand at `last`; where they start.
+    mut fn spelled(text: Bytes, last: int) -> int {
+        mut at = last
+        for i in 0..text.length { at = self.stepped(SyntaxBytes.One(text.at(text.length - 1 - i)), at) }
+        at
+    }
+
+    /// The deterministic automaton: subset construction over the byte classes, each state the set of states it stands
+    /// for, the empty set the dead state, and each set of `starts` a start of its own after it.
+    fn determinized(starts: List<List<int>>) -> SyntaxDfa {
+        let classes = byte_classes(self.moves.flatten())
+        let width = [c + 1 for c in classes].fold(0, (a, b) -> if a > b { a } else { b })
+        let firsts = [classes.index_of(k) for k in 0..width]
+        let targets = [t for s in 0..self.moves.length for t in self.row(s, classes, firsts)]
+        mut sets: List<List<int>> = [[]].concat(starts.map(self.ordered))
+        mut ids: Map<string, int> = {"": 0}
+        for m in 1..sets.length {
+            if !ids.has(said(sets[m])) { ids.set(said(sets[m]), m) }
+        }
+        mut next: List<int> = []
+        mut at = 0
+        let live = [[k for k in 0..width if !targets[s * width + k].is_empty()] for s in 0..self.moves.length]
+        while at < sets.length {
+            let ended = [self.owners[s] for s in sets[at] if self.finals[s]]
+            let set = [s for s in sets[at] if !ended.contains(self.owners[s])]
+            mut row = [0 for _k in 0..width]
+            for k in when {
+                set.length == 1 -> live[set[0]]
+                _ -> self.ordered([k for s in set for k in live[s]])
+            } {
+                let reached = [targets[s * width + k] for s in set if !targets[s * width + k].is_empty()]
+                let to = if reached.length == 1 { reached[0] } else { self.ordered(reached.flatten()) }
+                let id = ids.get(said(to)) ?? sets.length
+                if id == sets.length {
+                    ids.set(said(to), id)
+                    sets.push(to)
+                }
+                row[k] = id
+            }
+            next.extend(row)
+            at = at + 1
+        }
+        let kinds = sets.map(self.accepted)
+        let keeps = keeps_of(next, classes, width, sets.length)
+        SyntaxDfa {
+            classes: classes,
+            width: width,
+            next: next,
+            accepting: kinds.map(it != null),
+            kinds: kinds.map(it ?? 0),
+            keeps: keeps,
+            packed: packed_of(classes, next, kinds.map(if it == null { 0 } else { it! + 1 }), keeps),
+        }
+    }
+
+    /// Where state `s` goes on each class: the states each class leads to, in order. Built move by move, each move
+    /// filling only the classes it takes — one, for a move on one byte.
+    fn row(s: int, classes: List<int>, firsts: List<int>) -> List<List<int>> {
+        mut row: List<List<int>> = [[] for _k in firsts]
+        for m in self.moves[s] {
+            for k in m.on.class_ids(classes, firsts) { row[k] = self.ordered(row[k].concat([m.to])) }
+        }
+        row
+    }
+
+    /// The states among `states`, once each, in order: a bit a state, read back in order — never a sort.
+    fn ordered(states: List<int>) -> List<int> { if states.length < 2 { states } else { set_of(states, self.moves.length).members() } }
+
+    /// The earliest kind a state of `set` accepts; none where none accepts.
+    fn accepted(set: List<int>) -> SyntaxTokenId? {
+        let kinds = [k! for s in set for k in [self.accepts[s]] if k != null]
+        kinds.find((k) -> kinds.all(k <= it))
+    }
+}
+
+/// Each byte's class: bytes every move takes or leaves alike share one, numbered as first met. The classes are refined
+/// by each move in turn, and a move touches only the bytes it singles out: each of those leaves its class for a fresh
+/// one, one fresh class for each class it leaves.
+fn byte_classes(moves: List<SyntaxMove>) -> List<int> {
+    mut classes = [0 for _c in 0..256]
+    mut count = 1
+    for m in moves {
+        mut fresh = [-1 for _k in 0..count]
+        for c in m.on.singled() {
+            let old = classes[c]
+            if old >= fresh.length { continue }
+            if fresh[old] < 0 {
+                fresh[old] = count
+                count = count + 1
+            }
+            classes[c] = fresh[old]
+        }
+    }
+    first_met(classes, count)
+}
+
+/// `classes` renumbered as each is first met, so none goes unused.
+fn first_met(classes: List<int>, count: int) -> List<int> {
+    mut renamed = [-1 for _k in 0..count]
+    mut made = 0
+    for c in classes {
+        if renamed[c] < 0 {
+            renamed[c] = made
+            made = made + 1
+        }
+    }
+    [renamed[c] for c in classes]
+}
+
+/// A set of states, as text: the key a set is found again by.
+fn said(states: List<int>) -> string { states.map("${it}").join(",") }
+
+/// For each of `states` states, the bytes that keep it, one octet each, where at least `RUN_BYTES` do; empty where
+/// fewer do. A state keeps a class or leaves it whole, so it is judged by its classes' sizes, and a byte table
+/// made only for the few states that keep a run.
+fn keeps_of(next: List<int>, classes: List<int>, width: int, states: int) -> List<Bytes> {
+    mut sizes = [0 for _k in 0..width]
+    for c in classes { sizes[c] = sizes[c] + 1 }
+    [if s > 0 && [sizes[k] for k in 0..width if next[s * width + k] == s].sum() >= RUN_BYTES {
+        [if next[s * width + classes[c]] == s { 1 } else { 0 } for c in 0..256].bytes()!
+    } else {
+        "".bytes()
+    } for s in 0..states]
+}
+
+/// The automaton as the scan kernel reads it: `classes` as bytes; per state its kind plus one (`accepts`, 0 for none)
+/// and its skip row plus one (0 for none), as 32-bit words; `next` as words; then each skip row's 256 bytes.
+fn packed_of(classes: List<int>, next: List<int>, accepts: List<int>, keeps: List<Bytes>) -> Bytes {
+    let skipping = [s for s in 0..keeps.length if keeps[s].length > 0]
+    mut row = [0 for _s in keeps]
+    for r, s in skipping.enumerate() { row[s] = r + 1 }
+    [classes.bytes()!, words(accepts), words(row), words(next)]
+        .concat(skipping.map(keeps[it]))
+        .bytes()
+}
+
+/// `xs` as 32-bit little-endian words.
+fn words(xs: List<int>) -> Bytes { [b for x in xs for b in [x & 255, (x >> 8) & 255, (x >> 16) & 255, (x >> 24) & 255]].bytes()! }

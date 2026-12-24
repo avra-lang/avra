@@ -1,0 +1,829 @@
+//! THE PARSER, DERIVED: a language's declaration made a lexicon and resolved rules, run by deciding on one token at a
+//! time. It never stops: a token a rule wanted and didn't find is an `Error` node saying what was expected, and the
+//! parse goes on, so every source — however broken — comes back as a tree that prints it again.
+use @std.graph.{reach}
+use green.{SyntaxKind, SyntaxTree, cell}
+use layout.{SyntaxLayout, layout_of}
+use lexicon.{SyntaxHole, SyntaxLexed, SyntaxLexicon, SyntaxTokenId, lexicon}
+use atn.{SyntaxAtn, atn_of}
+use predict.{FARTHEST, SyntaxLearned, branch_settled, learned_for, met}
+use set.{SyntaxSet, no_kinds}
+use shape.{SyntaxShape}
+use restrict.{restricted}
+use steps.{SyntaxJoin, SyntaxNames, SyntaxRuleId, SyntaxStep, firsts, numbered}
+use syntax.{syntax}
+
+extern fn avra_trap(message: string)
+
+/// How many tokens a decision reads past a branch ending its rule, knowing nothing of the calls under way, before it
+/// asks them: what follows a rule anywhere usually parts the branches at once.
+const PAST_END: int = 2
+
+/// How many rules and folds a parse may have under way at once: past it, what stands is read as one error, never as a
+/// stack that overflows on input built to.
+export const DEPTH: int = 1000
+
+/// A language's parser: its lexicon, its rules resolved, the line law they say, and the network its decisions are
+/// made in.
+export type SyntaxParser = {
+    lexicon: SyntaxLexicon,
+    rules: List<SyntaxStep>,
+    names: List<string>,
+    start: SyntaxRuleId,
+    /// The written rule each rule makes nodes of: itself, or the rule a restriction copied.
+    origins: List<int>,
+    layout: SyntaxLayout,
+    atn: SyntaxAtn,
+    /// The network's print: which of the process's learned tables this parser's parses learn into.
+    print: int,
+}
+
+impl syntax {
+    /// This language's rules, resolved over its token kinds' names: all its parser is but the automaton, and all its
+    /// `check`, its views and its compiled code read. The first name nothing declares, or rule reaching itself, where one is.
+    fn grammar() -> Result<SyntaxRules, string> {
+        rules_of(
+            self.kind_names(),
+            self.rules.map(it.name),
+            self.rules.map(it.shape),
+            self.start.name,
+            self.keyword_groups(),
+        )
+    }
+
+    /// This language's parser: its grammar, and the automaton that lexes it.
+    fn parser() -> Result<SyntaxParser, string> {
+        .Ok(parsing(lexicon(self), self.grammar()?))
+    }
+
+    /// Why this language is no language to parse by, each in its own words; none where it is one. Read from its grammar
+    /// alone, so a `check` never builds the automaton.
+    fn refusals() -> List<string> {
+        let refused = match self.grammar() {
+            .Ok(g) -> g.conflicts().take(1).map(it.said()).concat(g.unsaid(self)).concat(g.too_wide()),
+            .Err(e) -> [e],
+        }
+        self
+            .name_refusals()
+            .concat(refused)
+            .concat(self.view_refusals())
+            .concat(self.mode_refusals())
+            .concat(self.scope_refusals())
+            .concat(self.type_refusals())
+            .concat(self.sugar_refusals())
+    }
+
+    /// Why a name cannot be read one way: two of the language's tokens and rules share it, and a shape naming it would
+    /// read only one — each such name once.
+    fn name_refusals() -> List<string> {
+        let names = self.tokens.map(it.name).concat(self.rules.map(it.name))
+        [named_twice(names[i]) for i in 0..names.length if names.take(i).filter(it == names[i]).length == 1]
+    }
+
+    /// This language's parser, made where it is asked: held by a `const`, it is made at compile time and built into the
+    /// program. A grammar its `check` refuses is said there, once, and never runs, so its parser here parses nothing.
+    fn compiled() -> SyntaxParser {
+        self.parser() catch parsing(
+            lexicon(self),
+            SyntaxRules { kinds: [], rules: [], names: [], start: 0 },
+        )
+    }
+}
+/// The parser over `lex` of the rules `names` names, each of the shape `shapes` holds at its place, starting at `start`;
+/// the first name nothing declares, or the first rule that reaches itself, where one is.
+export fn parser_of(
+    lex: SyntaxLexicon,
+    names: List<string>,
+    shapes: List<SyntaxShape>,
+    start: string,
+) -> Result<SyntaxParser, string> {
+    .Ok(parsing(lex, rules_of(lex.names, names, shapes, start)?))
+}
+
+/// The parser of `g` over `lex`: its rules, and the layout they say.
+fn parsing(lex: SyntaxLexicon, g: SyntaxRules) -> SyntaxParser {
+    let atn = g.network()
+    SyntaxParser {
+        lexicon: lex,
+        rules: g.rules,
+        names: g.names,
+        start: g.start,
+        origins: g.origins,
+        layout: layout_of(lex, g.rules),
+        atn: atn,
+        print: atn.print(),
+    }
+}
+
+/// A language's rules resolved and guarded over its token kinds' names — all a parser is but the automaton that lexes.
+export type SyntaxRules = { kinds: List<string>, rules: List<SyntaxStep>, names: List<string>, start: SyntaxRuleId, origins: List<int> = [] }
+
+/// The rules `names` names over the token kinds `kinds` names, each of the shape `shapes` holds at its place, starting
+/// at `start`; the first name nothing declares, or the first rule that reaches itself, where one is.
+export fn rules_of(
+    kinds: List<string>,
+    names: List<string>,
+    shapes: List<SyntaxShape>,
+    start: string,
+    groups: Map<string, List<SyntaxTokenId>> = {},
+) -> Result<SyntaxRules, string> {
+    let all = restricted(names, shapes, kinds)?
+    let named = SyntaxNames {
+        kinds: kinds,
+        rules: all.names,
+        groups: groups,
+        labels: labels_of(shapes),
+    }
+    let resolved = [(named with { owner: i }).resolved(all.shapes[i].factored())? for i in 0..all.shapes.length]
+    let first? = (named.named(start)?).rule_id() else { return .Err("`${start}` names no rule to start at") }
+    let known = firsts(resolved, kinds.length)
+    let looping = (0..resolved.length)
+        .find((i) -> reach(known.leading(resolved[i]), (r) -> known.leading(resolved[r])).has(i))
+    if looping != null { return .Err(looping_rule(all.names[looping!])) }
+    let guarding = known with { rules: resolved }
+    let follows = guarding.follows_of(resolved, first, kinds.length - 1)
+    .Ok(
+        SyntaxRules {
+            kinds: kinds,
+            rules: numbered([guarding.guarded(resolved[i], follows[i]) for i in 0..resolved.length]),
+            names: all.names,
+            start: first,
+            origins: all.origins,
+        },
+    )
+}
+
+impl SyntaxParser {
+    /// The kind of an error entry: past every token kind and every rule.
+    fn error() -> SyntaxKind { self.lexicon.width() + self.rules.length }
+
+    /// The grammar defect at decision `d`, whose overlapping branches are `branches`: the decision and the rule that
+    /// holds it, so a walk that never settles names what to narrow.
+    fn decision_said(d: int, branches: List<int>) -> string {
+        let at = (0..self.rules.length).find((r) -> decision_in(self.rules[r], d))
+        let rule = if at == null { "?" } else { self.names[at!] }
+        let live = if branches.is_empty() { [0, 1] } else { branches }
+        let named = live.map((b) -> "${b + 1}").join(" and ")
+        "grammar defect: in `${rule}`, decision ${d} never settles — branches ${named} read the same tokens past the lookahead bound; narrow the rule so they part"
+    }
+
+    /// `text` as a tree that keeps every byte of it.
+    fn parsed(text: string, words: List<string> = []) -> SyntaxTree { self.parsed_from(text, self.lexicon.lexed(text, words), [], self.start) }
+
+    /// `text` as a tree of the rule `rule` alone.
+    fn parsed_as(text: string, rule: SyntaxRuleId) -> SyntaxTree { self.parsed_from(text, self.lexicon.lexed(text), [], rule) }
+
+    /// `text` as a template of the language's start, or of the rule named `rule`: each `$name` a hole standing for the rule or
+    /// token the grammar wants where it stands.
+    fn template(text: string, rule: string? = null) -> SyntaxTree {
+        let holed = self.lexicon.holed(text)
+        self
+            .parsed_from(
+                text,
+                holed.lexed,
+                holed.holes,
+                if rule == null { self.start } else { self.names.index_of(rule!) ?? self.start },
+            )
+    }
+
+    /// `text`, cut as `lexed` with its `holes` marked, as a tree of the rule `start`.
+    fn parsed_from(text: string, lexed: SyntaxLexed, holes: List<SyntaxHole?>, start: SyntaxRuleId) -> SyntaxTree {
+        mut run = self.running(text, lexed, holes)
+        if run.holed() && run.significant.length == 1 { run.hole(run.rules_from + self.origins[start]) } else { run.step(self.rules[start]) }
+        run.ended(start)
+    }
+
+    /// `text` as a tree of the rule `start`, its body read by `body` — the rule compiled to code of its own.
+    fn ran(text: string, start: SyntaxRuleId, body: fn(mut SyntaxRun), words: List<string> = []) -> SyntaxTree {
+        mut run = self.running(text, self.lexicon.lexed(text, words), [])
+        body(run)
+        run.ended(start)
+    }
+
+    /// A run over `text` cut as `lexed`, its `holes` marked, nothing in its tree yet.
+    fn running(text: string, lexed: SyntaxLexed, holes: List<SyntaxHole?>) -> SyntaxRun {
+        let laid = self.laid_out(text, lexed)
+        let more = learned_for(self.print)
+        more.guessed.set(false)
+        SyntaxRun {
+            parser: self,
+            text: text,
+            lexed: laid.lexed,
+            holes: holes,
+            significant: laid.significant,
+            kinds: laid.kinds,
+            at: 0,
+            depth: 0,
+            done: 0,
+            anchors: [],
+            rules_from: self.lexicon.width(),
+            cells: [],
+            notes: sparse(),
+            labels: sparse(),
+            labelling: [],
+            more: more,
+            calls: [],
+            unions: [],
+            unioned: [],
+        }
+    }
+
+    /// `t` as a nested list of rule names and token texts, trivia left out: what a parse made, to read or compare.
+    fn shown(t: SyntaxTree) -> string { self.text_at(t, t.root(), false) }
+
+    /// `t` as its structure alone: each rule's name and each token's text, trivia and line breaks left out — what a
+    /// comment, a blank line or a reindent leaves as it was.
+    fn structural(t: SyntaxTree) -> string { self.text_at(t, t.root(), true) }
+
+    fn shown_at(t: SyntaxTree, e: int) -> string { self.text_at(t, e, false) }
+
+    fn shown_all(t: SyntaxTree, e: int) -> string { self.text_all(t, e, false) }
+
+    fn text_at(t: SyntaxTree, e: int, structural: bool) -> string {
+        match t.entry(e) {
+            .Token(kind, place) -> if self.lexicon.trivia[kind] || (structural && self.lexicon.breaks[kind]) { "" } else { t.token_text(place) },
+            .Node(rule) -> "(${self.names[rule]}${self.text_all(t, e, structural)})",
+            .Missing(expected) -> "(missing ${expected.map(self.lexicon.names[it]).join(" | ")})",
+            .Error -> "(error${self.text_all(t, e, structural)})",
+            .Hole(_, _) -> "\$${t.hole_name(e)}",
+        }
+    }
+
+    fn text_all(t: SyntaxTree, e: int, structural: bool) -> string {
+        [" ${s}" for c in t.children(e) for s in [self.text_at(t, c, structural)] if s != ""]
+            .join("")
+    }
+}
+
+/// One parse under way: the tokens, which significant one is next, how many tokens are in the tree so far, and the tree's
+/// entries as they are appended.
+export type SyntaxRun = {
+    parser: SyntaxParser,
+    text: string,
+    lexed: SyntaxLexed,
+    /// Which tokens are a template's holes; none in a parse of a source.
+    holes: List<SyntaxHole?>,
+    /// The places of the tokens that are not trivia.
+    significant: List<int>,
+    /// The kind of each significant token.
+    kinds: List<SyntaxTokenId>,
+    at: int,
+    /// How many rules and folds are under way, each a frame of the parse's own: never past `DEPTH`.
+    depth: int,
+    done: int,
+    /// For each step under way, what can start where it goes on: a token any of them takes ends a recovery.
+    anchors: List<SyntaxSet>,
+    rules_from: SyntaxKind,
+    cells: List<int>,
+    notes: SyntaxSparse<List<int>>,
+    labels: SyntaxSparse<int>,
+    /// Where the entries stood as each label under way opened.
+    labelling: List<int>,
+    /// What its grammar's decisions have learned past what the parser came with, shared by every parse by it.
+    more: SyntaxLearned,
+    /// The state each rule under way returns to, the first call first: the real context a decision may need.
+    calls: List<int>,
+    /// What each prefix of `calls` can go on from, as far as a recovery last asked, and the call each prefix ended on.
+    unions: List<SyntaxSet>,
+    unioned: List<int>,
+}
+
+impl SyntaxRun {
+    /// The kind of the next token that is not trivia.
+    fn next() -> SyntaxTokenId { self.kind_at(self.at) }
+
+    /// The kind of the significant token at `at`; the end past the last.
+    fn kind_at(at: int) -> SyntaxTokenId {
+        if at < self.kinds.length { self.kinds[at] } else { self.parser.lexicon.end() }
+    }
+
+    /// Whether the next token that is not trivia is a template's hole.
+    fn holed() -> bool { self.holed_at(self.at) }
+
+    /// Whether the significant token at `at` is a template's hole.
+    fn holed_at(at: int) -> bool {
+        at < self.significant.length &&
+            self.holes.length > 0 &&
+            self.holes[self.significant[at]] != null
+    }
+
+    /// Whether the next token can start what `first` guards: one of its tokens, or a hole, which stands for anything.
+    /// Whether a hole stands here for the rule or token of `kind`: one naming no rule stands for the first it meets, one
+    /// naming a rule only for that rule — the parse goes into what holds it until it is met.
+    fn holed_for(kind: SyntaxKind) -> bool {
+        if !self.holed() { return false }
+        let wanted? = self.holes[self.significant[self.at]]!.stands else { return true }
+        kind >= self.rules_from && self.parser.names[kind - self.rules_from] == wanted
+    }
+
+    fn starts(first: SyntaxSet) -> bool { self.starts_at(self.at, first) }
+
+    /// Whether the significant token at `at` can start what `first` guards.
+    fn starts_at(at: int, first: SyntaxSet) -> bool { first.has(self.kind_at(at)) || self.holed_at(at) }
+
+    /// Whether a list goes on past its next token: that token is one of `between`, and — where the list may end in one
+    /// — the token after it starts an item. A separator that ends the list is taken here, as the list's last token.
+    mut fn goes_on(between: SyntaxSet, first: SyntaxSet, ended: bool) -> bool {
+        if !between.has(self.next()) { return false }
+        if !ended || self.starts_at(self.at + 1, first) { return true }
+        self.take()
+        false
+    }
+
+    /// The branch decision `d` takes on the tokens ahead: its automaton walked as far as they part the branches, a step
+    /// not learned yet worked out and kept — first knowing nothing of the calls under way, and where that meets a state
+    /// the caller decides, again on the nearest of them — as many as it last needed, four times more each time that is
+    /// too few — then all (SLL, then LL); `at`, the branch the next token starts, where
+    /// there is no decision or the tokens never part them.
+    fn decided(at: int, d: int) -> int {
+        if at < 0 || d < 0 { return at }
+        self.more.idle()
+        let start = self.more.first(self.parser.atn, d)
+        if self.more.exhausted.get() { return self.fell(d, start) }
+        let alone = self.walked(start, d, at, true)
+        if alone != null { return alone! }
+        mut k = self.more.context_for(d)
+        while k < self.calls.length {
+            let s = self.opened(d, k)
+            if self.more.exhausted.get() { return self.fell(d, s) }
+            let found = self.walked(s, d, at, true)
+            if found != null {
+                self.more.contexts.put(d, k)
+                return found!
+            }
+            k = k * 4
+        }
+        let full = self.opened(d, self.calls.length)
+        if self.more.exhausted.get() { return self.fell(d, full) }
+        self.walked(full, d, at, false) ?? at
+    }
+
+    /// The branch a decision that has read as far as it may takes: the earlier live branch where its choice is ordered —
+    /// a guess, noted for the parse's next error to say — else the grammar defect at `s`.
+    fn fell(d: int, s: int) -> int {
+        let atn = self.parser.atn
+        if d < atn.orders.length && atn.orders[d] {
+            if s < 0 { return branch_settled(s) }
+            let noted = self.more.over_branches.get()
+            let live = if !noted.is_empty() { noted } else { self.more.alive_branches(s) }
+            if !live.is_empty() {
+                self.more.guessed.set(true)
+                return live.min()!
+            }
+        }
+        self.defect(d, s)
+        0
+    }
+
+    /// Names the grammar defect at decision `d`: its live branches, from the walk or `s`.
+    fn defect(d: int, s: int) {
+        let noted = self.more.over_branches.get()
+        let live = if !noted.is_empty() {
+            noted
+        } else if s >= 0 {
+            self.more.alive_branches(s)
+        } else {
+            []
+        }
+        avra_trap(self.parser.decision_said(d, live))
+    }
+
+    /// The branch decision `d` takes walking from `s` over the tokens ahead, `at` where they never part the branches;
+    /// none where `partial` — the walk knowing only some of the calls under way, or none — reads `PAST_END` tokens past where a branch
+    /// ended the rule, or past there finds branches met — what follows the rule anywhere was a guess, and only the calls
+    /// under way can part them.
+    fn walked(s: int, d: int, at: int, partial: bool) -> int? {
+        self.more.begin()
+        let found = self.walked_on(s, d, at, partial)
+        self.more.idle()
+        found
+    }
+
+    /// The walk `walked` makes, with its work already begun.
+    fn walked_on(s: int, d: int, at: int, partial: bool) -> int? {
+        mut state = s
+        mut i = 0
+        mut past = 0
+        while state >= 0 && i < FARTHEST {
+            // Once a branch reaches its rule's end, every token after it is read against a guessed follow: count on
+            // from that state rather than only while a branch still stands at the end.
+            if partial && (past > 0 || self.more.ending(state)) { past = past + 1 }
+            if past > PAST_END { return null }
+            let was = state
+            state = self.more.stepped(self.parser.atn, state, self.kind_at(self.at + i))
+            if self.more.exhausted.get() { return self.fell(d, was) }
+            i = i + 1
+        }
+        if self.more.exhausted.get() { return self.fell(d, state) }
+        if state >= 0 {
+            if partial { return null }
+            return self.fell(d, state)
+        }
+        if partial && past > 0 && met(state) { return null }
+        branch_settled(state)
+    }
+
+    mut fn hole(kind: SyntaxKind) {
+        let mark = self.mark()
+        let run = self.holes[self.significant[self.at]]?.run ?? false
+        self.take()
+        self.noting(self.parser.error() + 1, mark, [kind, if run { 1 } else { 0 }])
+    }
+
+    /// How many entries the tree holds so far: where the next one goes.
+    fn mark() -> int { self.cells.length }
+
+    /// How many entries the entry `e` spans: a token, one.
+    fn span_of(e: int) -> int { if self.cells[e] & 65535 < self.rules_from { 1 } else { self.cells[e] >> 16 } }
+
+    /// Closes a node of `kind` over every entry since `mark`.
+    mut fn close(kind: SyntaxKind, mark: int) { self.cells.push(cell(kind, self.mark() - mark + 1)) }
+
+    /// Closes an error that wanted `expected` over every entry since `mark`; the first after a branch was guessed notes
+    /// that too.
+    mut fn erred(expected: List<SyntaxTokenId>, mark: int) {
+        let error = self.parser.error()
+        let guessed = self.more.guessed.get()
+        if guessed { self.more.guessed.set(false) }
+        self.noting(error, mark, if guessed { expected.concat([error]) } else { expected })
+    }
+
+    /// Opens a label: where the entries stand before its item.
+    mut fn open_label() { self.labelling.push(self.cells.length) }
+
+    /// Closes the label `id` over its item: each entry the item made at its own level filed under it — every element of a
+    /// list it reads — but trivia, and an entry a label inside it filed first.
+    mut fn close_label(id: int) {
+        let from = self.labelling.pop()
+        mut at = self.cells.length - 1
+        mut made: List<int> = []
+        while at >= from {
+            if !self.trivial(at) { made.push(at) }
+            at = at - self.spans(at)
+        }
+        for i in 0..made.length { self.labels.filed(made[made.length - 1 - i], id) }
+    }
+
+    /// How many entries the entry `e` appended so far spans: a token, one.
+    fn spans(e: int) -> int { if self.cells[e] & 65535 < self.rules_from { 1 } else { self.cells[e] >> 16 } }
+
+    /// Whether the entry `e` appended so far is a trivia token.
+    fn trivial(e: int) -> bool {
+        let kind = self.cells[e] & 65535
+        kind < self.rules_from && self.parser.lexicon.trivia[kind]
+    }
+
+    /// Closes an entry of `kind` over every entry since `mark`, its `note` beside it.
+    mut fn noting(kind: SyntaxKind, mark: int, note: List<int>) {
+        self.notes.put(self.mark(), note)
+        self.close(kind, mark)
+    }
+
+    /// Appends the next significant token, the trivia before it first.
+    mut fn take() {
+        self.leaves(self.significant[self.at] + 1)
+        self.at = self.at + 1
+    }
+
+    /// The tier of the operator standing here: a join's, where its tokens stand side by side here, else the next token's
+    /// in `tiers` (-1 for none).
+    fn tier_of(tiers: List<int>, joins: List<SyntaxJoin>) -> int { self.join_here(joins)?.tier ?? tiers[self.next()] }
+
+    /// The operator standing here taken: a join's every token, else one.
+    mut fn operator_taken(joins: List<SyntaxJoin>) {
+        let width = self.join_here(joins)?.kinds?.length ?? 1
+        for _k in 0..width { self.take() }
+    }
+
+    /// The join whose tokens stand here side by side, nothing between; none where none does.
+    fn join_here(joins: List<SyntaxJoin>) -> SyntaxJoin? {
+        joins
+            .find(
+                (j) -> (0..j.kinds.length)
+                    .all(
+                        (i) -> self.kind_at(self.at + i) == j.kinds[i] &&
+                            (i == 0 ||
+                                self.significant[self.at + i] == self.significant[self.at + i - 1] + 1),
+                    ),
+            )
+    }
+
+    /// Appends every token not yet in the tree, up to `upto`.
+    mut fn leaves(upto: int) {
+        // LICENSED loops.push_loop: the hot path of every parse; extend over a comprehension measured 25% slower
+        for i in self.done..upto { self.cells.push(cell(self.lexed.kinds[i], i)) }
+        self.done = upto
+    }
+    /// The tree this run made, the rule `start` its root: every token the start left in one error, and the trivia after.
+    mut fn ended(start: SyntaxRuleId) -> SyntaxTree {
+        self.finished()
+        self.close(self.rules_from + self.parser.origins[start], 0)
+        SyntaxTree {
+            text: self.text,
+            lexed: self.lexed,
+            rules_from: self.rules_from,
+            error: self.parser.error(),
+            trivia: self.parser.lexicon.trivia,
+            cells: self.cells,
+            notes: self.notes,
+            labels: self.labels,
+        }
+    }
+
+    /// Where the run stands among the tokens that are not trivia.
+    fn place() -> int { self.at }
+
+    /// Opens a step under way that can go on from what `anchor` holds.
+    mut fn anchor(anchor: SyntaxSet) { self.anchors.push(anchor) }
+
+    /// Closes the step under way last opened.
+    mut fn unanchor() { let _ = self.anchors.pop() }
+
+    /// The token `id`: a hole standing for it, it, or it past what recovery skips — an error where it is not there.
+    mut fn token(id: SyntaxTokenId) {
+        when {
+            self.holed_for(id) -> self.hole(id)
+            self.next() == id -> self.take()
+            _ -> self.recovered(id)
+        }
+    }
+
+    /// The token `id` where `anchor` is what the step under way can go on from: `token`, the anchor opened only where
+    /// recovery reads it.
+    mut fn token_in(id: SyntaxTokenId, anchor: SyntaxSet) {
+        if self.next() == id && !self.holed() { return self.take() }
+        self.anchor(anchor)
+        self.token(id)
+        self.unanchor()
+    }
+
+    /// The branch to take, `firsts` saying what starts each and `at` the one the next token starts (-1 for none): the
+    /// branch at `whole` where a hole stands, `at`, or the one the tokens up to a branch's start lead to; -1 where a branch
+    /// may be `empty`, or none is reached — an error said for the second.
+    mut fn branch_in(at: int, firsts: List<SyntaxSet>, empty: bool, whole: int) -> int {
+        if whole >= 0 && self.holed() { return whole }
+        if at >= 0 || empty { return at }
+        let expected = firsts.map(it.members()).flatten()
+        let skipped = self.skipped((k) -> firsts.any(it.has(k)), expected)
+        let found = firsts.find_index(it.has(self.next())) ?? -1
+        if found < 0 && !skipped { self.erred(expected, self.mark()) }
+        found
+    }
+
+    /// Appends what `step` matches here: the tokens it took, and an error for each one it wanted and didn't find.
+    mut fn step(step: SyntaxStep) {
+        match step {
+            .Token(id) -> self.token(id),
+            .Rule(id, call) -> self.ruled(id, call),
+            .Seq(items, follows) -> {
+                for i, item in items.enumerate() { self.anchored(follows[i], item) }
+            },
+            .Choice(branches, firsts, empty, _ordered, decision) -> self.chosen(branches, firsts, empty, decision),
+            .Many(item, first) -> self.repeated(item, first),
+            .Maybe(item, first) -> {
+                if self.starts(first) { self.step(item) }
+            },
+            .Sep(item, first, between, ended) -> self.separated(item, first, between, ended),
+            .Fold(operand, rule, tiers, right, joins) -> self.folded(operand, rule, tiers, right, joins, 0),
+            .Label(id, item) -> {
+                self.open_label()
+                self.step(item)
+                self.close_label(id)
+            },
+        }
+    }
+
+    /// Appends what `step` matches, with `anchor` the place a recovery inside it may stop.
+    mut fn anchored(anchor: SyntaxSet, step: SyntaxStep) {
+        if step.rule_id() != null { return self.step(step) }
+        // LICENSED compiler.bracket_ritual: this IS the bracket
+        self.anchors.push(anchor)
+        self.step(step)
+        let _ = self.anchors.pop()
+    }
+
+    /// Takes token `id` past whatever stands before it that nothing under way could go on from; an error that wanted it
+    /// where it is not there.
+    mut fn recovered(id: SyntaxTokenId) {
+        let skipped = self.skipped((k) -> k == id, [id])
+        if self.next() == id { self.take() } else if !skipped { self.erred([id], self.mark()) }
+    }
+
+    /// Appends, as one error that `expected`, every token up to one `wanted` takes, one a step under way can go on from,
+    /// or the end; whether any was.
+    mut fn skipped(wanted: fn(SyntaxTokenId) -> bool, expected: List<SyntaxTokenId>) -> bool {
+        let mark = self.mark()
+        if wanted(self.next()) || self.next() == self.parser.lexicon.end() { return false }
+        let resumes = self.resumed()
+        while !wanted(self.next()) &&
+            !resumes.has(self.next()) &&
+            self.next() != self.parser.lexicon.end() {
+            self.take()
+        }
+        if self.mark() == mark { return false }
+        self.erred(expected, mark)
+        true
+    }
+
+    /// The tokens a step under way can go on from: those a step's anchor holds, and those the state each call under way
+    /// returns to can read — a rule call's anchor is its return, so no call pushes one. The calls' part is kept per
+    /// prefix of them, with the call each ends on, so a recovery unites only the calls made since the last.
+    mut fn resumed() -> SyntaxSet {
+        mut kept = 0
+        while kept < self.unions.length &&
+            kept < self.calls.length &&
+            self.unioned[kept] == self.calls[kept] { kept = kept + 1 }
+        self.unions = self.unions.take(kept)
+        self.unioned = self.unioned.take(kept)
+        while self.unions.length < self.calls.length {
+            let back = self.calls[self.unions.length]
+            let below = self.unions.last() ?? no_kinds(self.parser.atn.kinds)
+            self.unions.push(below.with(self.more.reads_after(self.parser.atn, back)))
+            self.unioned.push(back)
+        }
+        self
+            .anchors
+            .fold(self.unions.last() ?? no_kinds(self.parser.atn.kinds), (all, a) -> all.with(a))
+    }
+
+    /// The branch the next token starts, or the one recovery reaches.
+    mut fn chosen(branches: List<SyntaxStep>, firsts: List<SyntaxSet>, empty: bool, decision: int) {
+        let at = self
+            .branch_in(
+                self.decided(firsts.find_index(it.has(self.next())) ?? -1, decision),
+                firsts,
+                empty,
+                self.held_branch(branches),
+            )
+        if at >= 0 { self.step(branches[at]) }
+    }
+
+    /// The branch a hole standing here takes: the first that may begin with the rule it names, else the one that is a
+    /// rule or token whole (-1 for none).
+    fn held_branch(branches: List<SyntaxStep>) -> int {
+        let whole = branches.find_index(it.whole()) ?? -1
+        if !self.holed() { return whole }
+        let named? = self.holes[self.significant[self.at]]!.stands else { return whole }
+        branches.find_index((b) -> self.begins_with(b, named, [])) ?? whole
+    }
+
+    /// Whether `step` may begin with the rule named `name`: that rule, or one it begins with that does.
+    fn begins_with(step: SyntaxStep, name: string, seen: List<SyntaxRuleId>) -> bool {
+        match step {
+            .Rule(id, _call) -> self.parser.names[self.parser.origins[id]] == name ||
+                !seen.contains(id) &&
+                    self.begins_with(self.parser.rules[id], name, seen.concat([id])),
+            .Token(_) -> false,
+            .Seq(items, _follows) -> !items.is_empty() && self.begins_with(items[0], name, seen),
+            .Choice(branches, _firsts, _empty, _ordered, _decision) -> branches.any((b) -> self.begins_with(b, name, seen)),
+            .Many(item, _first) or .Maybe(item, _first) -> self.begins_with(item, name, seen),
+            .Label(_id, item) -> self.begins_with(item, name, seen),
+            .Sep(item, _first, _between, _ended) -> self.begins_with(item, name, seen),
+            .Fold(operand, _rule, _tiers, _right, _joins) -> self.begins_with(operand, name, seen),
+        }
+    }
+
+    /// `item` while the next token can start it, stopping where one matches nothing.
+    mut fn repeated(item: SyntaxStep, first: SyntaxSet) {
+        while self.starts(first) {
+            let before = self.at
+            self.anchored(first, item)
+            if self.at == before { return }
+        }
+    }
+
+    mut fn separated(item: SyntaxStep, first: SyntaxSet, between: SyntaxSet, ended: bool) {
+        if !self.starts(first) { return }
+        self.anchored(between, item)
+        while self.goes_on(between, first, ended) {
+            self.take()
+            self.anchored(between, item)
+        }
+    }
+
+    /// What an operator fold matches: an operand, then each operator binding at least as tightly as tier `least`, with
+    /// its right side — each operation a node of `rule`, so the tree's shape is the operators' grouping.
+    mut fn folded(
+        operand: SyntaxStep,
+        rule: SyntaxRuleId,
+        tiers: List<int>,
+        right: List<bool>,
+        joins: List<SyntaxJoin>,
+        least: int,
+    ) {
+        if !self.enter() { return }
+        let mark = self.mark()
+        self.step(operand)
+        while self.tier_of(tiers, joins) >= least {
+            let tier = self.tier_of(tiers, joins)
+            self.grouped(mark, rule)
+            self.operator_taken(joins)
+            let rhs = self.mark()
+            self
+                .folded(operand, rule, tiers, right, joins, if right[tier] { tier } else { tier + 1 })
+            self.grouped(rhs, rule)
+        }
+        self.leave()
+    }
+
+    /// Rule `id` where it stands: a hole standing for it, or a node of it over what its body matches.
+    mut fn ruled(id: SyntaxRuleId, call: int) {
+        let kind = self.rules_from + self.parser.origins[id]
+        if self.holed_for(kind) { return self.hole(kind) }
+        if !self.enter() { return }
+        let mark = self.mark()
+        self.called(call)
+        let body = self.parser.rules[id]
+        self.step(body)
+        self.returned()
+        self.close(kind, mark)
+        self.leave()
+    }
+
+    /// Notes the call `call` under way: the state its rule returns to.
+    mut fn called(call: int) { self.calls.push(self.parser.atn.backs[call]) }
+
+    /// Notes the last call under way ended.
+    mut fn returned() { let _ = self.calls.pop() }
+
+    /// Decision `d`'s first state on the last `k` calls under way: kept by the calls themselves, so a context met again
+    /// is one lookup and names no stack.
+    fn opened(d: int, k: int) -> int {
+        let key = [d].concat(self.calls.drop(self.calls.length - k))
+        let known = self.more.contexted.get().get(key)
+        if known != null { return known! }
+        let p = self.parser
+        let made = self.more.started(p.atn, d, self.real(k))
+        self.more.contexted.put(key, made)
+        made
+    }
+
+    /// The stack the last `k` calls under way make, as the parser's learned tables name it — what lies below them
+    /// unknown, as the empty stack says.
+    fn real(k: int) -> int {
+        mut stack = 0
+        for back in self.calls.drop(self.calls.length - k) { stack = self.more.pushed(back, stack) }
+        stack
+    }
+
+    /// Opens a frame of the parse's own — a rule, or a fold's right side — where fewer than `DEPTH` are open: whether
+    /// it did. Past the bound, what stands is skipped, to a token something under way can go on from, as one error that
+    /// wanted nothing: nesting too deep to read, said where it stands, never a stack that overflows.
+    mut fn enter() -> bool {
+        if self.depth < DEPTH {
+            self.depth = self.depth + 1
+            return true
+        }
+        let skipped = self.skipped((_k) -> false, [])
+        if !skipped { self.erred([], self.mark()) }
+        false
+    }
+
+    /// Closes the frame `enter` last opened.
+    mut fn leave() { self.depth = self.depth - 1 }
+
+    /// The entries since `mark` as one operand: a node of `rule` over them where they are more than one.
+    mut fn grouped(mark: int, rule: SyntaxRuleId) {
+        mut top = self.mark()
+        mut pieces = 0
+        while top > mark {
+            pieces = pieces + 1
+            top = top - self.span_of(top - 1)
+        }
+        if pieces > 1 { self.close(self.rules_from + self.parser.origins[rule], mark) }
+    }
+
+    /// Every significant token the start rule left, in one error that expected the end, and the trivia after.
+    mut fn finished() {
+        if self.at < self.significant.length {
+            let mark = self.mark()
+            while self.at < self.significant.length { self.take() }
+            self.erred([self.parser.lexicon.end()], mark)
+        }
+        self.leaves(self.lexed.kinds.length)
+    }
+}
+
+fn looping_rule(name: string) -> string {
+    "`${name}` can reach itself before reading a token — write its operators as a `fold`"
+}
+
+fn named_twice(name: string) -> string { "`${name}` names two of this language's tokens and rules, and a shape naming it reads only one — rename one" }
+
+impl SyntaxRules {
+    /// The network these rules' decisions are made in, the last kind the end of the input.
+    fn network() -> SyntaxAtn { atn_of(self.rules, self.start, self.kinds.length - 1) }
+}
+
+/// Whether `step` holds decision `d`.
+fn decision_in(step: SyntaxStep, d: int) -> bool {
+    match step {
+        .Token(_) or .Rule(_, _) -> false,
+        .Seq(items, _follows) -> items.any((s) -> decision_in(s, d)),
+        .Choice(branches, _firsts, _empty, _ordered, choice) -> choice == d || branches.any((s) -> decision_in(s, d)),
+        .Many(item, _first) or .Maybe(item, _first) -> decision_in(item, d),
+        .Sep(item, _first, _anchor, _ended) -> decision_in(item, d),
+        .Fold(operand, _rule, _tiers, _right, _joins) -> decision_in(operand, d),
+        .Label(_id, item) -> decision_in(item, d),
+    }
+}

@@ -1,0 +1,149 @@
+//! TASKS' VOICES: the laws `channel`, `produce`, `yield` and a `@supply` `for` hold, each a row.
+use items.{AvraVoice, voice_kind}
+use voices.{AvraVoiceRow, voice}
+
+/// `yield` outside any `produce`: no producer is there to take its value.
+@voice
+export const TASKS_YIELD_UNENCLOSED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.yield_unenclosed"),
+    law: "`yield` gives its producer's element, and stands in no `produce`",
+    help: "put `yield` inside `produce<T> { … }`",
+    witness: "yield 1",
+    golden: "witness.av:1:1: error[tasks.yield_unenclosed]: `yield` gives its producer's element, and stands in no `produce`\n   |\n 1 | yield 1\n   | ^^^^^^^\n  = help: put `yield` inside `produce<T> { … }`",
+}
+
+/// `yield` a value other than the producer's element.
+@voice
+export const TASKS_YIELD_MISMATCH: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.yield_mismatch"),
+    law: "`yield` gives its producer's element, and this is \${left}, while \${right} is wanted here",
+    help: "yield a value of the producer's element type",
+    witness: "produce<int>(0) {\n    yield \"x\"\n}",
+    golden: "witness.av:2:11: error[tasks.yield_mismatch]: `yield` gives its producer's element, and this is `string`, while `int` is wanted here\n   |\n 2 |     yield \"x\"\n   |           ^^^\n  = help: yield a value of the producer's element type",
+}
+
+/// A `for` with two binders over a `@supply`: a supplied source hands one item, never a key.
+@voice
+export const TASKS_SUPPLY_PAIR: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.supply_pair"),
+    law: "a `for` over a `@supply` binds one name — its item; this binds a key and an item, and a `@supply` has no key",
+    help: "bind one name: `for v in source`, or walk a map or list for a key and a value",
+    witness: "@supply\ntype S = { ready: fn() -> bool, taken: fn() -> int?, next: fn() -> int?, arm: fn(int) -> void, ended: fn() -> bool }\nfn f(s: S) {\n    for i, v in s { }\n}",
+    golden: "witness.av:4:17: error[tasks.supply_pair]: a `for` over a `@supply` binds one name — its item; this binds a key and an item, and a `@supply` has no key\n   |\n 4 |     for i, v in s { }\n   |                 ^\n  = help: bind one name: `for v in source`, or walk a map or list for a key and a value",
+}
+
+/// A task is joined by the block that spawned it, so nothing carries one past that block: no answer, field, payload or
+/// capture.
+@voice
+export const TASKS_OUTLIVES: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.outlives"),
+    law: "a task cannot outlive the block that spawned it",
+    help: "keep it in a binding or a list of tasks here — its answer can leave: `t.await`",
+    witness: "type Held = { t: Task<int> }\n",
+    golden: "witness.av:1:18: error[tasks.outlives]: a task cannot outlive the block that spawned it\n   |\n 1 | type Held = { t: Task<int> }\n   |                  ^^^^^^^^^\n  = help: keep it in a binding or a list of tasks here — its answer can leave: `t.await`",
+}
+
+/// A write over a place holding a task leaves that task with no owner to join it.
+@voice
+export const TASKS_OVERWRITTEN: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.overwritten"),
+    law: "this write leaves the task it replaces unjoined",
+    help: "keep each task in its own binding, or push it onto a list of tasks",
+    witness: "mut t = spawn 1\nt = spawn 2\n",
+    golden: "witness.av:2:1: error[tasks.overwritten]: this write leaves the task it replaces unjoined\n   |\n 2 | t = spawn 2\n   | ^^^^^^^^^^^\n  = help: keep each task in its own binding, or push it onto a list of tasks",
+}
+
+/// Only a task, a nullable task, a list of tasks or `Tasks` owns a task: any other value holding one has no block to
+/// join it.
+@voice
+export const TASKS_UNHELD: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.unheld"),
+    law: "a `\${ty}` cannot own a task — nothing joins it where the block ends",
+    help: "hold each task in a binding, a nullable binding, or a `List<Task<…>>`",
+    witness: "fn f(t: Task<int>) {\n    let held = {\"a\": t}\n}\n",
+    golden: "witness.av:2:9: error[tasks.unheld]: a `Map<string, Task<int>>` cannot own a task — nothing joins it where the block ends\n   |\n 2 |     let held = {\"a\": t}\n   |         ^^^^\n  = help: hold each task in a binding, a nullable binding, or a `List<Task<…>>`",
+}
+
+/// Why nothing may carry a task past the block that spawned it.
+export fn task_outlives() -> AvraVoice { TASKS_OUTLIVES.said({}) }
+
+/// The marker an `@unbroken` witness wears.
+const UNBROKEN: string = "use @std.meta.{unbroken}\n\nfn helper(n: int) -> int { n + 1 }\n\n@unbroken\n"
+
+/// The package declaring that marker.
+const MARKS: Map<string, string> = {"@std.meta": "export fn unbroken() {}\n"}
+
+/// An `@unbroken` fn calls only what its declaration says lets no other task run.
+@voice
+export const TASKS_BROKEN_CALL: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.broken_call"),
+    law: "`\${name}` is `@unbroken`, and `\${callee}` may let another task run",
+    help: "mark `\${callee}` `@unbroken` if nothing in it can wait, or call it outside `\${name}`",
+    witness: "${UNBROKEN}fn ring(n: int) -> int { helper(n) }\n",
+    golden: "p/src/a.av:6:26: error[tasks.broken_call]: `ring` is `@unbroken`, and `helper` may let another task run\n   |\n 6 | fn ring(n: int) -> int { helper(n) }\n   |                          ^^^^^^^^^\n  = help: mark `helper` `@unbroken` if nothing in it can wait, or call it outside `ring`",
+    witness_entry: "src/a.av",
+    witness_beside: MARKS,
+}
+
+/// A default a call leaves its fn runs inside the caller.
+@voice
+export const TASKS_BROKEN_DEFAULT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.broken_default"),
+    law: "`\${name}` is `@unbroken`, and the default this call leaves to `\${seat}` may let another task run",
+    help: "pass `\${seat}`, or make the call outside `\${name}`",
+    witness: "${UNBROKEN}fn take(n: int = helper(1)) -> int { n }\n\n@unbroken\nfn ring() -> int { take() }\n",
+    golden: "p/src/a.av:9:20: error[tasks.broken_default]: `ring` is `@unbroken`, and the default this call leaves to `n` may let another task run\n   |\n 9 | fn ring() -> int { take() }\n   |                    ^^^^^^\n  = help: pass `n`, or make the call outside `ring`",
+    witness_entry: "src/a.av",
+    witness_beside: MARKS,
+}
+
+/// No declaration names the fn a value holds, so nothing says it lets no other task run.
+@voice
+export const TASKS_BROKEN_VALUE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.broken_value"),
+    law: "`\${name}` is `@unbroken`, and a call through a value may be of any fn",
+    help: "call the fn by its name, and mark it `@unbroken`",
+    witness: "${UNBROKEN}fn ring(f: fn() -> int) -> int { f() }\n",
+    golden: "p/src/a.av:6:34: error[tasks.broken_value]: `ring` is `@unbroken`, and a call through a value may be of any fn\n   |\n 6 | fn ring(f: fn() -> int) -> int { f() }\n   |                                  ^^^\n  = help: call the fn by its name, and mark it `@unbroken`",
+    witness_entry: "src/a.av",
+    witness_beside: MARKS,
+}
+
+/// A wait lets every other task run.
+@voice
+export const TASKS_BROKEN_WAIT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.broken_wait"),
+    law: "`\${name}` is `@unbroken`, and `\${wait}` waits",
+    help: "wait outside `\${name}`",
+    witness: "${UNBROKEN}fn ring(t: Task<int>) -> int { t.await }\n",
+    golden: "p/src/a.av:6:32: error[tasks.broken_wait]: `ring` is `@unbroken`, and `await` waits\n   |\n 6 | fn ring(t: Task<int>) -> int { t.await }\n   |                                ^^^^^^^\n  = help: wait outside `ring`",
+    witness_entry: "src/a.av",
+    witness_beside: MARKS,
+}
+
+/// A task a fn spawns is joined where the fn ends, which waits for it.
+@voice
+export const TASKS_BROKEN_SPAWN: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("tasks.broken_spawn"),
+    law: "`\${name}` is `@unbroken`, and a task it spawns is joined where its scope ends",
+    help: "spawn outside `\${name}`",
+    witness: "${UNBROKEN}fn ring() {\n    let t = spawn helper(1)\n}\n",
+    golden: "p/src/a.av:7:13: error[tasks.broken_spawn]: `ring` is `@unbroken`, and a task it spawns is joined where its scope ends\n   |\n 7 |     let t = spawn helper(1)\n   |             ^^^^^^^^^^^^^^^\n  = help: spawn outside `ring`",
+    witness_entry: "src/a.av",
+    witness_beside: MARKS,
+}
+
+/// Why the `@unbroken` `name` may not call `callee`.
+export fn broken_call(name: string, callee: string) -> AvraVoice { TASKS_BROKEN_CALL.said({"name": name, "callee": callee}) }
+
+/// Why the `@unbroken` `name` may not leave `seat` its default.
+export fn broken_default(name: string, seat: string) -> AvraVoice { TASKS_BROKEN_DEFAULT.said({"name": name, "seat": seat}) }
+
+/// Why the `@unbroken` `name` may not call a value.
+export fn broken_value(name: string) -> AvraVoice { TASKS_BROKEN_VALUE.said({"name": name}) }
+
+/// Why the `@unbroken` `name` may not wait by `wait`.
+export fn broken_wait(name: string, wait: string) -> AvraVoice { TASKS_BROKEN_WAIT.said({"name": name, "wait": wait}) }
+
+/// Why the `@unbroken` `name` may not spawn.
+export fn broken_spawn(name: string) -> AvraVoice { TASKS_BROKEN_SPAWN.said({"name": name}) }

@@ -1,0 +1,57 @@
+//! WHAT A FIELD'S DEFAULT READS of the instance it is made for: read off the declaration as written, so asking it of one
+//! field works out nothing of another.
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxTree}
+use avra.{AvraPostfix, parse_avra_rule_id_postfix, parse_avra_rule_id_self_}
+use items.{AvraSymbol, statements}
+use package.{AvraPackage, defining}
+
+/// A read of the instance a default makes: the field it reads, and the `self` that reads it.
+export type AvraInstanceRead = { name: string, at: int }
+
+/// Each read of `self` the expression `at` of `t` holds, by the member it reads first.
+export fn instance_reads(t: SyntaxTree, at: int) -> List<AvraInstanceRead> { [AvraInstanceRead { name: w!, at: n } for n in t.subtree(at) if t.rule_of(n) == parse_avra_rule_id_self_ for w in [first_step(t, n)] if w != null] }
+
+/// The member the path headed by the `self` at `n` of `t` reads first: none where `n` heads no path.
+fn first_step(t: SyntaxTree, n: int) -> string? {
+    mut at = n
+    while t.rule_of(at) != parse_avra_rule_id_postfix {
+        let up? = t.around(at) else { return null }
+        at = up
+    }
+    let path = AvraPostfix { tree: t, at: at }
+    let head? = path.primary()?.at else { return null }
+    if !t.subtree(head).contains(n) { return null }
+    path.step().first()?.named()?.written()
+}
+
+export impl AvraPackage {
+    /// Whether the field default `symbol` names — a record's, by the field's place — reads the instance: its unit takes the
+    /// instance as its one seat then. A fact of the record as written, asked by a literal in any file and answered once, so a
+    /// seed that reads another seed of its record works out neither.
+    @question
+    fn default_reads_instance(symbol: AvraSymbol) -> bool {
+        let d? = defining(symbol.declaring() with { args: [] }, self.name).first() else { return false }
+        let owner = AvraPackage { name: d.package }
+        default_reads_self(owner.typed_file(d.file, owner.definition_texts(d)).meant.tree, symbol.field ?? "")
+    }
+}
+
+/// Whether the default the type `t` declares gives its field `name` reads the instance it is made for.
+fn default_reads_self(t: SyntaxTree, name: string) -> bool {
+    let at? = default_of(t, name) else { return false }
+    !instance_reads(t, at).is_empty()
+}
+
+/// The default the type `t` declares gives its field `name`, a component's head seat among them: none where it gives none.
+fn default_of(t: SyntaxTree, name: string) -> int? {
+    for d in statements(t).map(it.decl()) {
+        let c = d?.component_()
+        let seat = c?.param()?.find(it.bound()?.written() == name)?.expr()
+        let member = c?.cmember()?.find(it.ty() != null && it.word()?.written() == name)?.expr()
+        let field = d?.type_()?.record_type()?.field()?.find(it.word()?.written() == name)?.expr()
+        let given? = seat ?? member ?? field else { continue }
+        return given.at
+    }
+    null
+}

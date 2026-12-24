@@ -1,0 +1,95 @@
+//! A CHAIN: a value kept as what one process changed over the value the process before kept, link on link. A link names
+//! the chain it is of, rests on the link before it and says how many stand under it; the bottom one rests on none and holds
+//! a value whole. A chain is read newest first, and nothing kept of it is ever written over.
+//! A new link TAKES IN the links right under it that are no longer than what it has gathered, and rests on the first it does
+//! not take: a binary counter's carry (Bentley and Saxe, Decomposable searching problems, 1980), so n links laid one after
+//! another stand as about log n, and each octet is written about log n times. What one link takes in is bounded, and the
+//! bottom is never taken in, so no process writes the whole for having changed a little: its maker lays a chain anew.
+//! A compaction marks every link of a chain it reaches.
+use @std.engine.encoding.{Encoded}
+use @std.engine.hash.{EngineHash, EngineHashes}
+
+/// A link of the chain `chain`: its body, the link it rests on, and how many links stand under it.
+@Encoded
+export type EngineLink = { chain: string, body: Bytes, base: EngineHash? = null, links: int = 0 }
+
+/// A link and the blob it is kept as.
+export type EngineLinked = { blob: EngineHash, link: EngineLink }
+
+/// The newest link of a chain a process took up, and how many stand under it: what the next link rests on.
+export type EngineChainAt = { blob: EngineHash, links: int }
+
+/// The links of a chain read, the newest first, and whether each it rests on was there to be read.
+export type EngineChain = { links: List<EngineLinked>, whole: bool }
+
+/// The bodies of the links a new one takes in and its own, the oldest first, and what it rests on.
+type EngineTakenIn = { bodies: List<Bytes>, base: EngineChainAt }
+
+/// The octets a link takes in at most.
+const TAKEN_IN_MOST: int = 262144
+
+impl Engine {
+    /// A link of the chain `chain` kept over `base`: of `body`, and of the links under it that it takes in, `merged` with it into
+    /// one body from theirs, the oldest first. It takes in none where one is not to be read.
+    fn linked(chain: string, base: EngineChainAt, body: Bytes, merged: fn(List<Bytes>) -> Bytes?) -> EngineHash {
+        let taken = self.taken_in(chain, base, body)
+        let all? = if taken.bodies.length == 1 { body } else { merged(taken.bodies) } else { return self.link_over(chain, base, body) }
+        self.link_over(chain, taken.base, all)
+    }
+
+    /// `body` kept as the link of the chain `chain` that rests on `base`.
+    fn link_over(chain: string, base: EngineChainAt, body: Bytes) -> EngineHash {
+        self
+            .store
+            .kept(
+                EngineLink { chain: chain, body: body, base: base.blob, links: base.links + 1 }
+                    .saved(),
+            )
+    }
+
+    /// What a link of the body `body` over `base` takes in. A link gone is taken in by none: whoever reads the chain finds it so.
+    fn taken_in(chain: string, base: EngineChainAt, body: Bytes) -> EngineTakenIn {
+        mut bodies = [body]
+        mut gathered = body.length
+        mut under = base
+        while under.links > 0 {
+            let link? = self.link_at(chain, under.blob) else { break }
+            let below? = link.base else { break }
+            let more = link.body.length
+            if more > gathered || gathered + more > TAKEN_IN_MOST { break }
+            bodies = [link.body, ..bodies]
+            gathered = gathered + more
+            under = EngineChainAt { blob: below, links: link.links - 1 }
+        }
+        EngineTakenIn { bodies: bodies, base: under }
+    }
+
+    /// `body` kept as the bottom of the chain `chain`.
+    fn whole_link(chain: string, body: Bytes) -> EngineHash { self.store.kept(EngineLink { chain: chain, body: body }.saved()) }
+
+    /// The link of the chain `chain` kept as `h`; none where `h` is no such link.
+    fn link_at(chain: string, h: EngineHash) -> EngineLink? {
+        let link? = EngineLink.from_saved(self.store.blob(h)?) else { return null }
+        if link.chain == chain { link } else { null }
+    }
+
+    /// The chain `chain` whose newest link is `h`, read to its bottom; none where `h` is no link of it. Not whole where
+    /// a link it rests on is gone, is not of it, or does not stand as many links deep as the one above it says.
+    fn chain_at(chain: string, h: EngineHash) -> EngineChain? {
+        let newest? = self.link_at(chain, h) else { return null }
+        mut links = [EngineLinked { blob: h, link: newest }]
+        mut above = newest
+        while above.base != null {
+            let link? = self.link_at(chain, above.base!) else { return EngineChain { links: links, whole: false } }
+            if link.links != above.links - 1 { return EngineChain { links: links, whole: false } }
+            links.push(EngineLinked { blob: above.base!, link: link })
+            above = link
+        }
+        EngineChain { links: links, whole: above.links == 0 }
+    }
+
+    /// Every link of the chain `chain` whose newest is `h` marked reached, as far as it can be read.
+    fn chain_reached(chain: string, h: EngineHash, reached: EngineHashes) {
+        for l in self.chain_at(chain, h)?.links ?? [] { reached.mark(l.blob) }
+    }
+}

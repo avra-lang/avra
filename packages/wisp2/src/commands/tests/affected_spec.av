@@ -1,0 +1,74 @@
+// What a change owes, over a tree of packages.
+use @std.test.{same}
+use commands.affected.{Package, owed}
+
+/// A package with a suite, whose library reaches `library` and whose tests reach `tested` besides.
+fn pkg(dir: string, library: List<string>, tested: List<string> = []) -> Package {
+    Package {
+        dir: dir,
+        library: library,
+        reaches: library.concat(tested),
+        suite: true,
+        octets: if dir == "std-avra" { 100 } else { 10 },
+    }
+}
+
+/// The new compiler over a front end, a syntax and an engine; a relation and a url whose tests read the engine and a graph; a server
+/// beside it all; and the old compiler over the front end, with a package only it reaches and one it shares.
+fn tree() -> List<Package> {
+    [
+        pkg("avra3", ["std-avra", "std-engine"]),
+        pkg("std-avra", ["std-syntax", "std-engine"]),
+        pkg("std-syntax", []),
+        pkg("std-engine", []),
+        pkg("std-relation", [], ["std-engine"]),
+        pkg("std-graph", []),
+        pkg("std-url", [], ["std-graph"]),
+        pkg("std-http", ["std-ui"]),
+        pkg("std-ui", []),
+        pkg("cli", ["std-avra", "std-avrac", "std-ui"]),
+        pkg("std-avrac", []),
+        pkg("avra2", ["cli"]),
+        pkg("wisp", []),
+    ]
+}
+
+/// The suites a change to `files` owes, in the order they start.
+fn suites(files: List<string>) -> string { owed(tree(), files).suites.join(" ") }
+
+spec "wisp2/affected" {
+    given "a change inside the new compiler" {
+        then "every suite is owed but the old compiler's, the one reaching most of the compiler first" {
+            suites(["packages/std-syntax/src/a.av"]) == "avra3 std-avra std-syntax std-engine std-relation std-graph std-url std-http std-ui wisp"
+        }
+        then "the runtime is the compiler's" {
+            owed(tree(), ["runtime/avra_runtime.c"]).compiler
+        }
+        then "the old compiler's packages are `cli`, what reaches it, and what only they reach" {
+            owed(tree(), []).old.join(" ") == "cli avra2 std-avrac"
+        }
+    }
+    given "suites built of the same sources" {
+        let alike = owed(tree(), ["runtime/avra_runtime.c"]).alike
+        then "each is alike those it shares more than half of either with, and no package it merely holds" {
+            same(
+                "${alike.get("avra3")!.join(" ")}; ${alike.get("std-avra")!.join(" ")}; ${alike.get("std-syntax")!.join(" ")}",
+                "std-avra; avra3; ",
+            )
+        }
+    }
+    given "a change outside the new compiler" {
+        then "its package and every package reaching it are owed" {
+            suites(["packages/std-ui/src/a.av"]) == "std-http std-ui"
+        }
+        then "a package whose tests alone reach it is owed too" {
+            suites(["packages/std-graph/src/a.av"]) == "std-graph std-url"
+        }
+        then "a change to a test owes the suite that judges every test" {
+            suites(["packages/std-ui/src/tests/a_spec.av"]) == "std-http std-ui wisp"
+        }
+        then "a file in no package owes nothing" {
+            suites(["docs/a.md"]) == ""
+        }
+    }
+}

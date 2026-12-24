@@ -1,0 +1,87 @@
+// A body another language parses is one token: from the opener a word stands before to the closer that balances it,
+// read through the language's own tokens — so a quoted closer inside it closes nothing — and every byte prints back.
+use @std.test.{facts, same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{balanced, quoted, run, whitespace}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+
+syntax Hosted {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token str { pattern: quoted("\"") }
+    token body { pattern: balanced("{", "}"), after: ["grammar"] }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { "grammar" "{" body? "}" | "{" item* "}" | word | str } }
+}
+
+/// A language whose `grammar { … }` holds another language's text, made at compile time.
+const HOSTED: SyntaxParser = Hosted.compiled()
+
+/// Each token `source` lexes to, as `kind:text`, trivia left out.
+fn tokens(source: string) -> string {
+    let x = HOSTED.lexicon.lexed(source)
+    let t = HOSTED.parsed(source)
+    ["${HOSTED.lexicon.names[x.kinds[i]]}:${t.token_text(i)}" for i in 0..x.kinds.length if !HOSTED.lexicon.trivia[x.kinds[i]]]
+        .join(" | ")
+}
+
+spec "syntax — a body another language parses is one token" {
+    then "braces and a quoted closer inside a body are the body's" {
+        same(
+            tokens("grammar {a {b} \"}\" c} d"),
+            "\"grammar\":grammar | \"{\":{ | body:a {b} \"}\" c | \"}\":} | word:d",
+        )
+    }
+    then "braces with no word before them are the language's own" {
+        same(tokens("{ a }"), "\"{\":{ | word:a | \"}\":}")
+    }
+    then "an empty body is no token" { same(tokens("grammar {}"), "\"grammar\":grammar | \"{\":{ | \"}\":}") }
+    then "a word inside a body opens nothing of its own" {
+        same(
+            tokens("grammar {grammar {x}}"),
+            "\"grammar\":grammar | \"{\":{ | body:grammar {x} | \"}\":}",
+        )
+    }
+    then "an unterminated body runs to the end, prints back, and is broken" {
+        let source = "grammar { a {"
+        facts(
+            {
+                "prints back": HOSTED.parsed(source).printed() == source,
+                "broken": HOSTED.parsed(source).broken(),
+            },
+        )
+    }
+    then "every source the rules make parses whole, and compiled alike" {
+        let found = HOSTED.fuzzed(300)
+        let sources = HOSTED.sources(150)
+        same(
+            "${found.failures.length} failed, ${sources.filter((s) -> !alike(parse_hosted(s), HOSTED.parsed(s))).length} differ${found.failures.map(" | ${it.source}").join("")}",
+            "0 failed, 0 differ",
+        )
+    }
+}
+
+/// Each token `source` lexes to, its block words `words`, as `kind:text`, trivia left out.
+fn worded(source: string, words: List<string>) -> string {
+    let x = HOSTED.lexicon.lexed(source, words)
+    [HOSTED.lexicon.names[x.kinds[i]] for i in 0..x.kinds.length if !HOSTED.lexicon.trivia[x.kinds[i]]]
+        .join(" ")
+}
+
+spec "syntax — a block word a context declares" {
+    then "a word its context names opens a body as an `after` word does, read by its text" {
+        same(worded("sql {a {b} c} d", ["sql"]), "word \"{\" body \"}\" word")
+    }
+    then "a word its context does not name is the language's own, braces and all" {
+        same(worded("sql {a} d", ["shape"]), "word \"{\" word \"}\" word")
+    }
+    then "with no words, only the `after` words open a body" {
+        same(
+            worded("grammar {a} sql {b}", []),
+            "\"grammar\" \"{\" body \"}\" word \"{\" word \"}\"",
+        )
+    }
+}

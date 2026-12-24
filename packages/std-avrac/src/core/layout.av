@@ -1,0 +1,245 @@
+//! A TYPE'S LAYOUT, decided by its shape and, for a type the program declares, by its declaration — the
+//! layouts themselves are `@std/ir`'s, shared by every front end.
+export use @std.ir.{BoxKind, Layout}
+/// A type the program declares, as its layout reads it.
+enum Declared {
+    /// An enum whose variants carry nothing: its tag.
+    WordEnum
+    /// An enum each variant of which carries at most one word.
+    ValueEnum(counted: int)
+    BoxedEnum
+    /// A record of scalar fields and no type parameters: its fields' layouts.
+    FlatRecord(fields: List<Layout>)
+    BoxedRecord
+}
+
+/// What a declared type is as a register.
+fn declared_layout(d: Declared?) -> Layout? {
+    let held? = d else { return null }
+    match held {
+        .WordEnum -> Layout.Word,
+        .ValueEnum(counted) -> Layout.Tagged(counted),
+        .BoxedEnum -> Layout.Boxed(BoxKind.Enum),
+        .FlatRecord(fields) -> if fields.length == 1 { fields[0] } else { Layout.Fields(fields) },
+        .BoxedRecord -> Layout.Boxed(BoxKind.Record),
+    }
+}
+
+/// An enum carrying more variants than this keeps its box.
+const MOST_VALUED_VARIANTS: int = 62
+
+impl CheckedProgram {
+    /// What a value of `ty` is to the machine; absent for a type no value has yet: one the body
+    /// decides, a type parameter the body isn't lowered under, a name that names no type, or a declared type that's neither a
+    /// record nor an enum. `never`, which no value is, holds nothing, as `void` does.
+    fn layout(ty: SignedType) -> Layout? {
+        if ty.generic() { return self.laid(ty, []) }
+        kept_answer(
+            self.memos,
+            self.memos.layouts,
+            "layout",
+            ty,
+            () -> self.laid(ty, []),
+            layout_said,
+        )
+    }
+
+    /// `ty`'s layout while the enums `laying` are being laid out, each read meanwhile as boxed, and
+    /// the named types among them followed to their shapes: one that stands over itself has none.
+    fn laid(ty: SignedType, laying: List<SignedType>) -> Layout? {
+        let shape = self.named_shape(ty)
+        if shape != null { return if laying.any(it.spelled() == ty.spelled()) { null } else { self.laid(shape!, laying.concat([ty])) } }
+        if ty.nullable() { return self.nullable_laid(ty.unwrapped(), laying) }
+        if ty.dynamic { return Layout.Boxed(BoxKind.Dyn) }
+        match ty.head {
+            .Owned(name) -> self.owned_layout(name, ty.args, laying),
+            .Declared(_, _) -> declared_layout(self.declared(ty, laying)),
+            .Function -> Layout.Boxed(BoxKind.Closure),
+            .Union -> Layout.Boxed(BoxKind.Union),
+            .Parameter(_, _) -> self.parameter_of(ty)?.layout,
+            .Never -> Layout.Void,
+            .Inferred or .Unnamed(_) or .Meta -> null,
+        }
+    }
+
+    /// What a nullable of `inner` is: the pointer itself where `inner` rides one, null when absent; the
+    /// same registers where `inner` has a spare tag; a one-slot box where `inner` is a flat record;
+    /// else a pair.
+    fn nullable_laid(inner: SignedType, laying: List<SignedType>) -> Layout? {
+        if inner.bottom() { return Layout.Bare }
+        let parameter = self.parameter_of(inner)
+        if parameter != null { return parameter!.nullable }
+        let carried? = self.laid(inner, laying) else { return null }
+        if inner.nullable() { return Layout.Maybe(carried) }
+        if carried.pointer() || carried.spare_tag() { return carried }
+        if carried is .Fields { return Layout.Boxed(BoxKind.Slot) }
+        let d? = self.declared(inner, laying) else { return Layout.Maybe(carried) }
+        match d {
+            .WordEnum -> Layout.Word,
+            .FlatRecord(_) -> Layout.Boxed(BoxKind.Slot),
+            .ValueEnum(_) or .BoxedEnum or .BoxedRecord -> Layout.Maybe(carried),
+        }
+    }
+
+    /// What a type the language owns is.
+    fn owned_layout(name: string, args: List<SignedType>, laying: List<SignedType>) -> Layout? {
+        match name {
+            "int" -> Layout.Word,
+            "bool" -> Layout.Truth,
+            "float" -> Layout.Real,
+            "void" -> Layout.Void,
+            "ptr" -> Layout.Bare,
+            "string" -> Layout.Boxed(BoxKind.Text),
+            "Bytes" -> Layout.Boxed(BoxKind.Bytes),
+            "List" -> Layout.Boxed(BoxKind.List),
+            "Map" -> Layout.Boxed(BoxKind.Map),
+            "Cell" -> Layout.Boxed(BoxKind.Cell),
+            "Task" or "Tasks" -> Layout.Boxed(BoxKind.Task),
+            "Handle" -> Layout.Boxed(BoxKind.Handle),
+            "Range" -> Layout.Fields([Layout.Word, Layout.Word]),
+            "Result" -> self.result_layout(args, laying),
+            _ -> null,
+        }
+    }
+
+    /// A `Result` is a value enum when each side is one word, `Ok` tag 0 and `Err` tag 1.
+    fn result_layout(args: List<SignedType>, laying: List<SignedType>) -> Layout? {
+        if args.length != 2 { return null }
+        let ok? = self.side_word(args[0], laying) else { return Layout.Boxed(BoxKind.Enum) }
+        let err? = self.side_word(args[1], laying) else { return Layout.Boxed(BoxKind.Enum) }
+        Layout.Tagged(ok + 2 * err)
+    }
+
+    /// A `Result` side's one word: 0 a scalar, an enum's tag or a record that is one word, 1 a pointer
+    /// the runtime counts; absent for anything else.
+    fn side_word(t: SignedType, laying: List<SignedType>) -> int? {
+        let shape = self.named_shape(t)
+        if shape != null { return self.side_word(shape!, laying) }
+        if t.nullable() { return if self.laid(t, laying)?.pointer() == true { 1 } else { null } }
+        if t.dynamic { return 1 }
+        match t.head {
+            .Owned(name) -> {
+                let side? = self.owned_layout(name, t.args, laying) else { return null }
+                match side {
+                    .Word or .Truth or .Real -> 0,
+                    .Boxed(_) -> 1,
+                    .Void or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> null,
+                }
+            },
+            .Declared(_, _) -> {
+                let d? = self.declared(t, laying) else { return null }
+                match d {
+                    .WordEnum -> 0,
+                    .BoxedEnum or .BoxedRecord -> 1,
+                    .FlatRecord(fields) -> if fields.length == 1 && fields[0] is .Word { 0 } else { null },
+                    .ValueEnum(_) -> null,
+                }
+            },
+            .Function -> 1,
+            .Parameter(_, _) -> self.parameter_of(t)?.side,
+            .Union or .Inferred or .Unnamed(_) or .Never or .Meta -> null,
+        }
+    }
+
+    /// What the type `ty` names is, read off its declaration; absent for a type the program declares
+    /// as neither a record nor an enum.
+    fn declared(ty: SignedType, laying: List<SignedType>) -> Declared? {
+        let shape = (self.enum_of)(ty)
+        if shape != null {
+            if laying.any(it.names_as(ty)) { return Declared.BoxedEnum }
+            return self.enum_declared(ty, shape!, laying.concat([ty]))
+        }
+        let record? = (self.record_of)(ty) else { return null }
+        if record.params > 0 || record.fields.is_empty() { return Declared.BoxedRecord }
+        let scalars = [f.type! for f in record.fields if f.type != null && !f.state && self.scalar_field(f.type!)]
+        if scalars.length != record.fields.length { return Declared.BoxedRecord }
+        let fields = [self.laid(f, laying) for f in scalars]
+        if fields.any(it == null) { return null }
+        Declared.FlatRecord([f! for f in fields])
+    }
+
+    /// An enum's layout: its tag alone, its tag and one word, or its box.
+    fn enum_declared(ty: SignedType, shape: EnumShape, laying: List<SignedType>) -> Declared {
+        if shape.params > 0 { return Declared.BoxedEnum }
+        if shape.variants.all(it.payloads.is_empty()) { return Declared.WordEnum }
+        if shape.variants.length > MOST_VALUED_VARIANTS { return Declared.BoxedEnum }
+        let words = [self.variant_word(ty, v, laying) for v in shape.variants]
+        if words.any(it == null) { return Declared.BoxedEnum }
+        Declared.ValueEnum(counted_bits([w! for w in words]))
+    }
+
+    /// What one variant's payloads make of its word: absent when it carries more than one or a payload
+    /// isn't one word, 0 when the word is uncounted, 1 when it's a pointer. An enum carried inside its
+    /// own variant is read as boxed.
+    fn variant_word(owner: SignedType, v: VariantSeat, laying: List<SignedType>) -> int? {
+        if v.payloads.length > 1 { return null }
+        let p? = v.payloads.first() else { return 0 }
+        let written? = p.type else { return null }
+        let t = self.named_shape(written) ?? written
+        if t.nullable() {
+            if t.unwrapped().names_as(owner) { return 1 }
+            return if self.laid(t, laying)?.pointer() == true { 1 } else { null }
+        }
+        if t.dynamic { return 1 }
+        match t.head {
+            .Owned(name) -> {
+                let layout? = self.owned_layout(name, t.args, laying) else { return null }
+                match layout {
+                    .Word -> 0,
+                    .Boxed(_) -> 1,
+                    .Void or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> null,
+                }
+            },
+            .Declared(_, _) -> {
+                let shape = (self.enum_of)(t)
+                if shape != null { return if !t.names_as(owner) && self.word_enum(t) { 0 } else { null } }
+                let record? = self.laid(t, laying) else { return null }
+                match record {
+                    .Word -> 0,
+                    .Boxed(_) -> 1,
+                    .Void or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> null,
+                }
+            },
+            .Function or .Union -> 1,
+            .Parameter(_, _) or .Inferred or .Unnamed(_) or .Never or .Meta -> null,
+        }
+    }
+
+    /// A field a flat record may hold: an `int`, a `bool`, an enum whose variants carry nothing, or
+    /// that enum's nullable.
+    fn scalar_field(t: SignedType) -> bool {
+        let shape = self.named_shape(t)
+        if shape != null { return self.scalar_field(shape!) }
+        if t.nulls > 1 || t.dynamic { return false }
+        match t.head {
+            .Owned(name) -> t.nulls == 0 && (name == "int" || name == "bool"),
+            .Declared(_, _) -> self.word_enum(t.unwrapped()),
+            .Parameter(_, _) or .Inferred or .Unnamed(_) or .Function or .Union or .Never or .Meta -> false,
+        }
+    }
+
+    /// The shape the named type `ty` stands over, its nulls kept: what a value of it is to the
+    /// machine. Absent for any other type.
+    fn named_shape(ty: SignedType) -> SignedType? {
+        if ty.dynamic { return null }
+        let shape? = (self.named_of)(if ty.nulls == 0 { ty } else { ty with { nulls: 0 } }) else { return null }
+        if ty.nulls == 0 { shape } else { shape with { nulls: shape.nulls + ty.nulls } }
+    }
+
+    /// The fn a value of `ty` is called as: a fn type itself, or the fn a named type stands over, each
+    /// seat taking one argument — a rest seat its list whole. Absent for a value that is no fn there to
+    /// call.
+    fn called_as(ty: SignedType) -> SignedType? {
+        let f = if ty.head is .Function { ty } else { self.named_shape(ty) ?? ty }
+        if f.callable() { f with { seats: [s with { rest: false } for s in f.seats] } } else { null }
+    }
+
+    /// Whether `t` names an enum whose variants carry nothing.
+    fn word_enum(t: SignedType) -> bool {
+        let shape? = (self.enum_of)(t) else { return false }
+        shape.params == 0 && shape.variants.all(it.payloads.is_empty())
+    }
+}
+
+/// The bits of the variants whose word is counted: bit `t` for variant `t`.
+fn counted_bits(words: List<int>) -> int { reversed(words).fold(0, (mask, w) -> mask * 2 + w) }

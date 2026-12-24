@@ -1,0 +1,259 @@
+//! WHAT A CONSTRAINT WAITS FOR, AND WHAT WAKES IT. One that cannot be held yet is filed under each class of types it read
+//! while it was judged, and is judged again only once one of those changed: joined to another, given a type, or marked. So a
+//! solve costs what changes, never what waits times how often anything does. One that asks what else still waits is judged at
+//! every pass: no class tells it.
+use notation.{SyntaxMark}
+use sharing.{SyntaxLiteral}
+use types.{FN, NULLABLE, SyntaxHead}
+
+/// One that waits: whether a class it read then changed since, and the roots it is filed under.
+export type SyntaxWaiter = { woken: Cell<bool> = Cell.new(false), under: Cell<List<int>> = Cell.new([]) }
+
+/// Who waits for which class to change: whether what is read is noted, and the roots read since; and for each root, each
+/// that is filed under it, once however often it was judged.
+type SyntaxWaits = {
+    listening: Cell<bool>,
+    heard: Cell<List<int>>,
+    filed: Cell<Map<int, Cell<List<SyntaxWaiter>>>>,
+}
+
+/// Nobody waiting.
+fn no_waits() -> SyntaxWaits { SyntaxWaits { listening: Cell.new(false), heard: Cell.new([]), filed: Cell.new({}) } }
+
+impl SyntaxWaits {
+    /// Each class read from here on noted.
+    fn listen() {
+        self.heard.set([])
+        self.listening.set(true)
+    }
+
+    /// The class of the root `r` read.
+    fn read(r: int) { if self.listening.get() { self.heard.push(r) } }
+
+    /// The roots read since `listen`, each once; nothing noted from here on.
+    fn heard_all() -> List<int> {
+        self.listening.set(false)
+        self.heard.get().distinct()
+    }
+
+    /// `w` filed under each of `roots` it is not filed under already.
+    fn file(w: SyntaxWaiter, roots: List<int>) {
+        for r in roots {
+            if w.under.get().contains(r) { continue }
+            w.under.push(r)
+            let held = self.filed.get().get(r)
+            if held == null { self.filed.put(r, Cell.new([w])) } else { held!.push(w) }
+        }
+    }
+
+    /// The class of the root `r` changed: each filed under it woken.
+    fn changed(r: int) {
+        let filed? = self.filed.get().get(r) else { return }
+        let woken = filed.get()
+        filed.set([])
+        for w in woken {
+            w.woken.set(true)
+            w.under.set(w.under.get().filter(it != r))
+        }
+    }
+}
+
+/// A constraint at a node, waiting: what for, as last judged, and who is woken by a change of what it read then.
+type SyntaxPending = { at: int, constraint: SyntaxConstraint, waits: Cell<SyntaxWaiting>, waiter: SyntaxWaiter }
+
+/// What a constraint waits for. UNLEARNED: a type or a member it reads. SEAT: only what its fill's seat is, or a sibling's
+/// value into it, or what a type that shares its members leaves open, so one held as it stands once nothing more can be
+/// learned. OTHERS: what else still waits. NOTHING: it can be held.
+enum SyntaxWaiting {
+    Nothing
+    Unlearned
+    Seat
+    Others
+}
+
+impl SyntaxPending {
+    /// Whether a class it read tells when to judge it again.
+    fn wakes() -> bool {
+        match self.waits.get() { .Unlearned or .Seat -> true, .Nothing or .Others -> false }
+    }
+
+    /// Whether nothing it read changed since it was judged.
+    fn sleeps() -> bool { self.wakes() && !self.waiter.woken.get() }
+}
+
+impl SyntaxSolving {
+    /// Whether constraint `c` at `e` can be held now: every member it reads names a receiver whose type is known, what a
+    /// read reads is known — a read sees a named type's shape, so it waits for the name; a member read, once its receiver
+    /// is, answers even where it finds no member — and a fill's seat is known — and, where the seat was only assumed from
+    /// another arm, the fill's value too, so a join hears every arm's own type; a match waits while a fill into what it asks
+    /// of still does. What it waits for, where it cannot.
+    mut fn awaited(e: int, c: SyntaxConstraint) -> SyntaxWaiting {
+        when {
+            !self.weighed(e, c) || c.mark.reads() && !self.read_known(e, c.left) -> SyntaxWaiting
+                .Unlearned
+            c.mark == SyntaxMark.Shares && !self.known_whole(e, c.left) -> SyntaxWaiting.Seat
+            c.mark == SyntaxMark.Fills && (!self.seat_known(e, c) || self.awaits_arm(e, c)) -> SyntaxWaiting
+                .Seat
+            c.mark == SyntaxMark.Matches && (self.still_filling(e, c) || self.judges_unsure(e, c)) -> SyntaxWaiting
+                .Others
+            _ -> SyntaxWaiting.Nothing
+        }
+    }
+
+    /// Constraint `c` at `e` held where it can be, left to wait where not.
+    mut fn heard(e: int, c: SyntaxConstraint, defaults: List<SyntaxHead>) {
+        self.instances.set([])
+        if self.awaited(e, c) is .Nothing { self.held(e, c, defaults) } else { self.waited_on(e, c) }
+    }
+
+    /// Constraint `c` at `e`, which cannot be held yet, left to wait: filed once it is judged again, so the most, held at
+    /// once, cost nothing of it.
+    mut fn waited_on(e: int, c: SyntaxConstraint) {
+        self
+            .pending
+            .push(
+                SyntaxPending {
+                    at: e,
+                    constraint: c,
+                    waits: Cell.new(SyntaxWaiting.Others),
+                    waiter: SyntaxWaiter {},
+                },
+            )
+    }
+
+    /// Whether `p` can be held now. One judged before is judged again only where a type it read then changed since, or where
+    /// it asked what else still waits; filed under what it read where it waits on.
+    mut fn judged(p: SyntaxPending) -> bool {
+        if p.sleeps() { return false }
+        self.asked_others = false
+        self.instances.set([])
+        self.terms.waits.listen()
+        let found = self.awaited(p.at, p.constraint)
+        p
+            .waits
+            .set(if found is .Unlearned && self.asked_others { SyntaxWaiting.Others } else { found })
+        p.waiter.woken.set(false)
+        let read = self.terms.waits.heard_all()
+        if p.wakes() { self.terms.waits.file(p.waiter, read.map((r) -> self.terms.root(r)).distinct()) }
+        p.waits.get() is .Nothing
+    }
+
+    /// Whether `p` can be held as it stands, once nothing more can be learned: only its seat, or a sibling's value into it,
+    /// is still to be known. Judged once more where judging the others changed what it read, or what else waits may tell.
+    mut fn forceable(p: SyntaxPending) -> bool { self.judged(p) || p.waits.get() is .Seat }
+
+    /// Whether what side `s` reads at `e` is known: each of its types has a constructor, and a member a type known whole
+    /// lacks is known absent — held at once, so its absence is said, never waited for.
+    mut fn read_known(e: int, s: SyntaxSide) -> bool {
+        let known = self.sided(e, s).all((t) -> self.terms.head(t) != null)
+        match s {
+            .Member(receiver, name, _called) -> known ||
+                self
+                    .sided(e, receiver)
+                    .any((r) -> self.words(e, name).any((n) -> self.lacked(r, n))),
+            .Preceding -> known || self.awaited_overload(e),
+            _ -> known,
+        }
+    }
+
+    /// Whether the node before `e` waits on an overloaded member read of a receiver whose type is settled, so what
+    /// reads it can fill its fn type without guessing among overloads a receiver with open parts still fits.
+    mut fn awaited_overload(e: int) -> bool {
+        self.asked_others = true
+        for n in self.near.before_of(e) {
+            for p in self.pending {
+                if p.at != n { continue }
+                let reads = self
+                    .overloaded(n, p.constraint.left)
+                    .concat(self.overloaded(n, p.constraint.right))
+                if reads.any((u) -> self.terms.settled(u.receiver)) { return true }
+            }
+        }
+        false
+    }
+
+    /// Whether the seat a fill at `e` fills is known: a seat still to be learned takes what fills it only once nothing more
+    /// can be learned, so a seat its context names (`List<dyn View>`) is named before its values arrive, and a join can
+    /// still widen without widening each arm.
+    mut fn seat_known(e: int, c: SyntaxConstraint) -> bool { self.sided(e, c.right).any((s) -> self.terms.head(s) != null) }
+
+    /// Whether a fill at `e` brings a value not known yet into a seat only assumed from what filled it first: a join
+    /// still to hear one of its arms.
+    mut fn awaits_arm(e: int, c: SyntaxConstraint) -> bool {
+        c.mark == SyntaxMark.Fills &&
+            !self.value_known(e, c) &&
+            self
+                .sided(e, c.right)
+                .any((s) -> self.terms.head(s) != null && self.terms.is_assumed(s))
+    }
+
+    /// Whether a fill or a flow still waits whose seat is what a match at `e` asks of: a join is judged once its last arm
+    /// is in, and the last of each join that filled it.
+    mut fn still_filling(e: int, c: SyntaxConstraint) -> bool {
+        let asked = self.fed_by(self.sided(e, c.left).map((s) -> self.terms.root(s)))
+        if self.flows.any((f) -> self.holds_one(f.want, asked)) || self.answers_unsaid(asked) { return true }
+        for p in self.pending {
+            if p.constraint.mark != SyntaxMark.Fills { continue }
+            if self.sided(p.at, p.constraint.right).any((s) -> self.holds_one(s, asked)) { return true }
+        }
+        false
+    }
+
+    /// Whether a literal fn whose own type is not said yet answers one of the classes `asked`, only assumed so far, or a type
+    /// that holds one: what its body makes may still widen it.
+    fn answers_unsaid(asked: List<int>) -> bool {
+        let open = asked.filter((r) -> self.terms.is_assumed(r) && self.terms.head(r) != NULLABLE)
+        !open.is_empty() &&
+            self
+                .literals
+                .any(
+                    (l) -> self.unsaid(l) &&
+                        self.holds_one(self.terms.arguments(l.slot).last()!, open),
+                )
+    }
+
+    /// Whether the type `t` is one of `classes`, or holds one.
+    fn holds_one(t: int, classes: List<int>) -> bool { classes.any((c) -> self.names_part(t, c)) }
+
+    /// Whether `l` is a literal fn met by a seat before its own type is said.
+    fn unsaid(l: SyntaxLiteral) -> bool { !l.given.get() && self.terms.head(l.slot) == FN }
+
+    /// The default `given` of the literal `slot` at `e` given it, and the literal's own type said from here on.
+    mut fn default_given(e: int, slot: int, given: int, defaults: List<SyntaxHead>) {
+        let own = self.literals.find(it.slot == slot)
+        self.defaulted(e, slot, given, defaults)
+        if own != null { own!.given.set(true) }
+    }
+
+    /// The classes `seats`, and each value only assumed so far that filled one of them, through every join between: what
+    /// widens it widens them. One walk, each class met once.
+    fn fed_by(seats: List<int>) -> List<int> {
+        mut met = seats
+        mut at = 0
+        while at < met.length {
+            for f in self.followers.filter((f) -> self.terms.root(f.want) == met[at]) {
+                let have = self.terms.root(f.have)
+                if !met.contains(have) { met.push(have) }
+            }
+            at = at + 1
+        }
+        met
+    }
+
+    /// Whether a match at `e` asks of a type learned through an unknown.
+    mut fn judges_unsure(e: int, c: SyntaxConstraint) -> bool {
+        let unsure = self
+            .unsure
+            .filter(
+                (u) -> u.borrowed ||
+                    u
+                        .values
+                        .any(
+                            (v) -> self.terms.is_refused(v) ||
+                                !self.is_absence(v) && (!self.told(v) || self.holds_unknown(v)),
+                        ),
+            )
+            .map((u) -> self.terms.root(u.seat))
+        self.sided(e, c.left).any((s) -> unsure.contains(self.terms.root(s)))
+    }
+}

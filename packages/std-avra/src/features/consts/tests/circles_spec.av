@@ -1,0 +1,305 @@
+// A value worked out once — a const's, an instance's, a module `state`'s start — that comes back to itself is refused where it
+// is declared, with the way it comes; one read only when a closure is called is not.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use items.{AvraItemKind, AvraSourceFile}
+use package.{AvraDefiner, AvraPackage, AvraSources}
+use tests.package_support.{built_from}
+
+/// What the program of the files `pairs`, its last its entry, is refused, each after its file and line.
+fn circled(pairs: List<string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    built_from(pairs)
+        .refused
+        .map((r) -> "${r.voice.kind?.word ?? ""}: ${r.voice.said.split(", and ").last()!}")
+        .join(" / ")
+}
+
+/// The same of a program that is the one file `text`.
+fn alone(text: string) -> string { circled(["src/main.av", text]) }
+
+/// The values of a file `text` whose working out may read another, by name.
+fn reading_values(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/c.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/c.av"] })
+    app.values_of_whole(AvraSourceFile.Written("src/c.av")).keys().map(it.shown()).join(" ")
+}
+
+spec "a const written out reads nothing, so nothing is asked of its working out" {
+    then "a number, a text, a truth, an absence, and a list or map of them" {
+        same(
+            reading_values(
+                "export const A: int = -7\n\n/// It.\nconst B: List<string> = [\"b\", \"c\"]\n\nconst C: Map<string, bool> = {\"c\": true}\n\nconst D: int? = null\n",
+            ),
+            "",
+        )
+    }
+    then "nor one of operators over them; but one with a name, a hole, a call, a record or a `state` in it does" {
+        same(
+            reading_values(
+                "const A: int = 7\n\nconst B: int = A\n\nconst C: string = \"\${A}\"\n\nconst D: List<int> = [1, f()]\n\nconst E: P = P { x: 1 }\n\nconst F: int = 1 + 2\n\nstate s: int = 1\n",
+            ),
+            "B C D E s",
+        )
+    }
+}
+
+/// The fns each const of the file `text` calls, where its words alone say it, by name.
+fn calls_told(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/c.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/c.av"] })
+    let file = AvraSourceFile.Written("src/c.av")
+    app
+        .values_of_whole(file)
+        .keys()
+        .map(
+            (n) -> "${n.shown()}:${app.called_written(AvraDefiner { package: "app", file: file, item: n })?.map(it.item.shown())?.join(",") ?? "?"}",
+        )
+        .join(" ")
+}
+
+spec "a const whose words say what it calls is asked no call of it" {
+    then "a fn called by its name with literals, names, lists of them and other such calls" {
+        same(
+            calls_told(
+                "fn f(xs: List<int>, n: int = 0) -> int { n }\n\nfn g() -> int { 1 }\n\nconst A: int = f([1, 2], n: 3)\n\nconst B: List<int> = [A, g(), f([])]\n\nconst C: List<int> = B\n",
+            ),
+            "A:f B:g,f C:",
+        )
+    }
+    then "an operator, a hole or a record of them" {
+        same(
+            calls_told(
+                "fn f(n: int) -> int { n }\n\nconst O: int = f(1) + 1\n\nconst H: string = \"\${f(1)}\"\n\nconst R: P = P { n: f(1) }\n\nconst X: bool = !(f(1) == 2)\n",
+            ),
+            "O:f H:f R:f X:f",
+        )
+    }
+    then "but a method, a name read as one, a closure, a type converted into, a value called or a row says less than it does" {
+        same(
+            calls_told(
+                "fn f(n: int) -> int { n }\n\ntype N = int\n\nconst M: int = f(1).abs()\n\nconst G: fn() -> int = X.abs\n\nconst K: fn(int) -> int = (n) -> n\n\nconst T: N = N(1)\n\nconst V: int = K(1)\n\nconst W: int = avra_str_len(\"a\")\n",
+            ),
+            "M:? G:? K:? T:? V:? W:?",
+        )
+    }
+}
+
+/// What each fn of the file `text` calls, where its words alone say it, by name.
+fn fns_told(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/c.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/c.av"] })
+    let file = AvraSourceFile.Written("src/c.av")
+    app
+        .item_names(file)
+        .filter(it.declared.kind == AvraItemKind.Fn)
+        .map(
+            (n) -> "${n.shown()}:${app.called_written(AvraDefiner { package: "app", file: file, item: n })?.map(it.item.shown())?.join(",") ?? "?"}",
+        )
+        .join(" ")
+}
+
+spec "a fn whose words say what it calls is asked no call of it" {
+    then "one that calls fns by their names, itself among them, and one that calls none" {
+        same(
+            fns_told(
+                "fn a(n: int) -> int { n * 2 + 1 }\n\nfn b(n: int) -> int { if n == 0 { a(1) } else { b(n - 1) + a(n) } }\n",
+            ),
+            "a: b:a,b",
+        )
+    }
+    then "but one that calls a seat, a method, or by a closure it makes is asked" {
+        same(
+            fns_told(
+                "fn a(n: int) -> int { n }\n\nfn b(a: fn(int) -> int) -> int { a(1) }\n\nfn c(xs: List<int>) -> int { xs.first() ?? 0 }\n\nfn d() -> fn() -> int { () -> a(1) }\n",
+            ),
+            "a: b:? c:? d:?",
+        )
+    }
+}
+
+/// The values of a file `text` that may come back to themselves or look up a declaration, by name.
+fn asked_values(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/c.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/c.av"] })
+    app.values_asked(AvraSourceFile.Written("src/c.av")).map(it.item.shown()).join(" ")
+}
+
+spec "of consts that hand literals to one fn, only one it comes back to is asked" {
+    then "none where it reads no value, or another's" {
+        same(
+            asked_values(
+                "const W: int = 8\n\nfn f(n: int) -> int { n + W }\n\nconst A: int = f(1)\n\nconst B: int = f(2)\n",
+            ),
+            "",
+        )
+    }
+    then "the one its call comes to, itself or by another fn" {
+        same(
+            asked_values(
+                "fn g() -> int { B }\n\nfn f(n: int) -> int { n + g() }\n\nconst A: int = f(1)\n\nconst B: int = f(2)\n",
+            ),
+            "B",
+        )
+    }
+    then "each that reads a name, an operator over a call reading none" {
+        same(
+            asked_values(
+                "fn f(n: int) -> int { n }\n\nconst A: int = f(1)\n\nconst B: int = f(A)\n\nconst C: int = f(1) + 1\n",
+            ),
+            "B",
+        )
+    }
+}
+
+spec "a const whose value comes back to it" {
+    then "read by itself, its type written or not" {
+        same(
+            "${alone("const a = a + 1\n\nlet n = a\n")} | ${alone("const a: int = a + 1\n\nlet n = a\n")}",
+            "consts.circled: `a` reads itself | consts.circled: `a` reads itself",
+        )
+    }
+    then "two that read each other, their types written or not, each refused once and by name" {
+        let both = "consts.circled: `a` reads `b`, which reads `a` / consts.circled: `b` reads `a`, which reads `b`"
+        same(
+            "${alone("const a = b + 1\n\nconst b = a + 1\n\nlet n = a\n")} | ${alone("const a: int = b + 1\n\nconst b: int = a + 1\n\nlet n = a\n")}",
+            "${both} | ${both}",
+        )
+    }
+    then "three, across the files of a module, by the shortest way" {
+        same(
+            circled(
+                [
+                    "src/m/one.av",
+                    "export const A: int = B + C\n",
+                    "src/m/two.av",
+                    "const B: int = C\n\nconst C: int = A\n",
+                    "src/main.av",
+                    "use m.{A}\n\nlet n = A\n",
+                ],
+            ),
+            "consts.circled: `A` reads `C`, which reads `A` / consts.circled: `B` reads `C`, which reads `A`, which reads `B` / consts.circled: `C` reads `A`, which reads `C`",
+        )
+    }
+    then "one that reads a circle and stands on none says nothing of its own" {
+        same(
+            alone("const a: int = b\n\nconst b: int = a\n\nconst c = b + 1\n\nlet n = c\n"),
+            "consts.circled: `a` reads `b`, which reads `a` / consts.circled: `b` reads `a`, which reads `b`",
+        )
+    }
+    then "read by nothing, it is refused all the same" { same(alone("const a = a\n\nlet n = 1\n"), "consts.circled: `a` reads itself") }
+}
+
+spec "a const its own value does not wait for" {
+    then "a fn it makes may read it, since that is called after" {
+        same(
+            alone(
+                "const f: fn(int) -> int = (n) -> if n == 0 { 0 } else { f(n - 1) }\n\nlet n = 1\n",
+            ),
+            "",
+        )
+    }
+    then "a name of its own scope is no const" {
+        same(
+            alone(
+                "fn one(f: fn(int) -> int) -> int { f(1) }\n\nconst a: int = one((a: int) -> a + 1)\n\nlet n = a\n",
+            ),
+            "",
+        )
+    }
+}
+
+/// A component of one number, which each instance below is of.
+const BOX: string = "component box {\n    n: int = 0\n}\n\n"
+
+spec "an instance or a module `state` whose value comes back to it" {
+    then "an instance, by a fn its block calls" {
+        same(
+            alone("${BOX}fn size() -> int { b.n }\n\nbox b { n: size() }\n\nlet n = b.n\n"),
+            "consts.circled: `b` calls `size`, which reads `b`",
+        )
+    }
+    then "two instances, one by a fn" {
+        same(
+            alone(
+                "${BOX}box a { n: c.n }\n\nfn first() -> int { a.n }\n\nbox c { n: first() }\n\nlet n = a.n\n",
+            ),
+            "consts.circled: `a` reads `c`, which calls `first`, which reads `a` / consts.circled: `c` calls `first`, which reads `a`, which reads `c`",
+        )
+    }
+    then "a `state`, by a fn, its type written or not, and by itself" {
+        same(
+            [
+                "state s: int = g()\n\nfn g() -> int { s + 1 }\n\nlet n = s\n",
+                "state s = g()\n\nfn g() -> int { s + 1 }\n\nlet n = s\n",
+                "state s: int = s + 1\n\nlet n = s\n",
+            ]
+                .map(alone)
+                .join(" | "),
+            "consts.circled: `s` calls `g`, which reads `s` | consts.circled: `s` calls `g`, which reads `s` | consts.circled: `s` reads itself",
+        )
+    }
+    then "a const, by a fn that calls another, and by a method" {
+        same(
+            [
+                "const A: int = one()\n\nfn one() -> int { two() }\n\nfn two() -> int { A }\n\nlet n = A\n",
+                "type P = { x: int }\n\nimpl P {\n    fn all() -> int { self.x + A }\n}\n\nconst A: int = P { x: 1 }.all()\n\nlet n = A\n",
+            ]
+                .map(alone)
+                .join(" | "),
+            "consts.circled: `A` calls `one`, which calls `two`, which reads `A` | consts.circled: `A` calls `all`, which reads `A`",
+        )
+    }
+    then "a const and a `state` that read each other" {
+        same(
+            alone("state s: int = A\n\nconst A: int = s\n\nlet n = A\n"),
+            "consts.circled: `s` reads `A`, which reads `s` / consts.circled: `A` reads `s`, which reads `A`",
+        )
+    }
+}
+
+spec "a value no working out of its own waits for" {
+    then "a fn that calls itself is none's circle" {
+        same(
+            alone(
+                "fn down(n: int) -> int { if n == 0 { 0 } else { down(n - 1) } }\n\nconst A: int = down(3)\n\nlet n = A\n",
+            ),
+            "",
+        )
+    }
+    then "a `state` a closure of its own instance or const writes" {
+        same(
+            alone(
+                "state s: int = 0\n\nconst bump: fn() -> int = () -> {\n    s = s + 1\n    s\n}\n\nlet n = bump()\n",
+            ),
+            "",
+        )
+    }
+    then "an instance whose handler reads it" {
+        same(
+            alone(
+                "component box {\n    n: int = 0\n    seen: fn() -> int\n}\n\nbox b { seen: () -> b.n }\n\nlet n = b.n\n",
+            ),
+            "",
+        )
+    }
+    then "a fn handed on by name reads it when it is called" {
+        same(
+            alone(
+                "component box {\n    n: int = 0\n    seen: fn() -> int\n}\n\nfn told() -> int { b.n }\n\nbox b { seen: told }\n\nlet n = b.n\n",
+            ),
+            "",
+        )
+    }
+}

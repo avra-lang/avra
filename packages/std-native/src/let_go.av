@@ -1,0 +1,230 @@
+//! A SLOT LETS GO OF WHAT IT IS ABOUT TO LOSE. `m.set(k, (m.get(k) ?? []).concat([x]))` reads a list, writes it, and puts
+//! it back where it was. The write copies the list where another holds it, and the map does until the last step: so each
+//! append would copy the whole list. Here the map's slot lets the value go just before the first row that writes the
+//! value in place. The body then holds it alone, and the write lands in the box that stood.
+//!
+//! It is a law of the instructions, after the memory pass has said every count, and names no verb: whatever stands between
+//! the read and the write back works in place where its row does (`RtSig.writes`). A value something else holds too is
+//! counted so still, and is copied by the row that writes it, as ever.
+//!
+//! THE SLOT STANDS EMPTY from there to the write, so nothing between may see it: no call of a body, no row that waits or
+//! reaches the world, no other use of a map, no way out. Running out of memory is a trap, a guard catches it, and every
+//! row that grows a list may meet it: so only a map in a cell of this body's own lets go, one no other body, closure or
+//! deferred entry reads, which ends with the body.
+use @std.ir.{
+    Ins,
+    Layout,
+    Operation,
+    Reg,
+    closes_region,
+    dst_of,
+    opens_region,
+    reads_of,
+    remapped,
+    rt_sig_of,
+}
+use native.{Body}
+use viewed.{made_places}
+
+/// A write of the value under a key at the word its probe found.
+type SlotWrite = { at: int, map: Reg, slot: Reg }
+
+/// `b`, each slot it reads, changes and writes back letting its value go before the change.
+export fn slots_let_go(b: Body) -> Body {
+    mut out = b
+    for w in slot_writes(b.ins).reversed() { out = let_go(out, w) }
+    if out.layouts.length == b.layouts.length { b } else { numbered(out) }
+}
+
+/// `b`, each register numbered where it is defined, as the back end reads them.
+fn numbered(b: Body) -> Body {
+    mut now = [Reg { index: i } for i in 0..b.layouts.length]
+    mut layouts = b.layouts.take(b.seats.length)
+    mut ins: List<Ins> = []
+    for i in b.ins {
+        let d = dst_of(i)
+        if d != null {
+            now[d!.index] = Reg { index: layouts.length }
+            layouts.push(b.layouts[d!.index])
+        }
+        ins.push(remapped(i, (r) -> now[r.index]))
+    }
+    b with { ins: ins, layouts: layouts, gives: if b.gives == null { null } else { now[b.gives!.index] } }
+}
+
+/// The writes of `ins` at a word a probe found, in order.
+fn slot_writes(ins: List<Ins>) -> List<SlotWrite> {
+    [w for at, i in ins for w in match i {
+        .CallRtVoid(callee, args) -> if rt_sig_of(callee)?.host is .MapSetAt {
+            [SlotWrite { at: at, map: args[0], slot: args[2] }]
+        } else {
+            []
+        },
+        rest -> [],
+    }]
+}
+
+/// `b`, the slot `w` writes letting its value go before the first row that changes it; as it is where none does, or
+/// where the slot may be seen empty.
+fn let_go(b: Body, w: SlotWrite) -> Body {
+    let read? = [at for at in 0..w.at if reads_slot(b.ins[at], w.slot)].last() else { return b }
+    let first? = first_change(b.ins, read, w.at) else { return b }
+    let from? = place_before(b.ins, first, w.at) else { return b }
+    let made = made_places(b)
+    let opened = made[w.map.index]
+    if opened < 0 { return b }
+    let cell? = own_cell(b.ins, made, b.ins[opened]) else { return b }
+    let between = b.ins.slice(from, w.at).filter((i) -> dst_of(i)?.index != w.map.index)
+    if !between.all((i) -> unseen_by(i, b.layouts, cell)) { return b }
+    let opening = if opened >= from { [b.ins[opened]] } else { [] }
+    let value = b.layouts[dst_of(b.ins[read])!.index]
+    let at = b.layouts.length
+    b with { ins: b.ins.take(from).concat(opening).concat(taken(w, at)).concat(between).concat(b.ins.drop(w.at)), layouts: b.layouts.concat([Layout.Word, Layout.Truth, value, Layout.Word]) }
+}
+
+/// The value at the slot `w` writes taken out of its map and let go, where the key is there; its registers from `at` on.
+fn taken(w: SlotWrite, at: int) -> List<Ins> {
+    let zero = Reg { index: at }
+    let there = Reg { index: at + 1 }
+    let value = Reg { index: at + 2 }
+    [
+        Ins.ConstInt(zero, 0),
+        Ins.Bin(there, Operation.Ge, w.slot, zero),
+        Ins.IfStart(there),
+        Ins.CallRt(value, "avra_map_value_taken_at", [w.map, w.slot]),
+        Ins.Release([value]),
+        Ins.ArmEnd(zero),
+        Ins.RegionEnd(Reg { index: at + 3 }, zero),
+    ]
+}
+
+/// Whether `i` reads the value at the word `slot`, holding it.
+fn reads_slot(i: Ins, slot: Reg) -> bool {
+    match i {
+        .CallRt(_, callee, args) -> {
+            let sig? = rt_sig_of(callee) else { return false }
+            sig.host is .MapValueAt && sig.owns_result && args[1] == slot
+        },
+        rest -> false,
+    }
+}
+
+/// Where the value read at `read` is first written in place before `to`: by a row handed it, whatever register, cell or
+/// arm it came through.
+fn first_change(ins: List<Ins>, read: int, to: int) -> int? {
+    mut held: Map<int, bool> = {}
+    held.set(dst_of(ins[read])!.index, true)
+    mut yielded = [false]
+    for at in read + 1..to {
+        match ins[at] {
+            .IfStart(_) or .SwitchStart(_, _) -> yielded.push(false),
+            .ArmEnd(gives) -> if held.has(gives.index) {
+                if !yielded.is_empty() { let _ = yielded.pop() }
+                yielded.push(true)
+            },
+            .RegionEnd(dst, gives) -> {
+                let before = if yielded.is_empty() { false } else { yielded.pop() }
+                if before || held.has(gives.index) { held.set(dst.index, true) }
+            },
+            .Store(cell, src) -> if held.has(src.index) { held.set(cell.index, true) },
+            .Load(dst, cell) -> if held.has(cell.index) { held.set(dst.index, true) },
+            .CallRt(_, callee, args) or .CallRtVoid(callee, args) -> {
+                let sig? = rt_sig_of(callee) else { continue }
+                if sig.host is .CellRelease { continue }
+                if ![a for j, a in args if held.has(a.index) && (sig.writes.get(j) ?? false)].is_empty() { return at }
+            },
+            rest -> {},
+        }
+    }
+    null
+}
+
+/// The last place before `first` from which `to` is reached by every way: the start of the region or loop beside `to`
+/// that holds `first`, or `first` itself. None where `first` stands before the arm or the turn `to` is in.
+fn place_before(ins: List<Ins>, first: int, to: int) -> int? {
+    mut depth = 0
+    for back in 1..to - first + 1 {
+        let i = ins[to - back]
+        if closes(i) { depth = depth + 1 } else if opens(i) {
+            if depth == 0 { return null }
+            depth = depth - 1
+        } else if depth == 0 && (i is .ArmEnd || i is .LoopCond) { return null }
+    }
+    mut at = first
+    while depth > 0 {
+        at = at - 1
+        if closes(ins[at]) { depth = depth + 1 }
+        if opens(ins[at]) { depth = depth - 1 }
+    }
+    at
+}
+
+fn opens(i: Ins) -> bool { opens_region(i) || i is .LoopStart || i is .ScopeEnter || i is .Cleanup }
+
+fn closes(i: Ins) -> bool { closes_region(i) || i is .LoopEnd || i is .ScopeExit }
+
+/// The cell of the body's own that `i` opens: one only read, stored, opened and let go, so no other body has it, and by
+/// no deferred entry, which a trap would run.
+fn own_cell(ins: List<Ins>, made: List<int>, i: Ins) -> Reg? {
+    let cell? = opened_cell(i) else { return null }
+    let at = made[cell.index]
+    if at < 0 ||
+        !(ins[at] is .Alloca) ||
+        ins.any(hands_on(it, cell)) ||
+        deferred(ins).any(reads_of(it).contains(cell)) {
+        null
+    } else {
+        cell
+    }
+}
+
+/// The instructions of the deferred entries of `ins`.
+fn deferred(ins: List<Ins>) -> List<Ins> {
+    mut depth = 0
+    mut out: List<Ins> = []
+    for i in ins {
+        if i is .Cleanup || depth > 0 && opens(i) { depth = depth + 1 }
+        if depth > 0 { out.push(i) }
+        if depth > 0 && closes(i) { depth = depth - 1 }
+    }
+    out
+}
+
+/// The cell `i` opens for a write.
+fn opened_cell(i: Ins) -> Reg? {
+    match i {
+        .CallRt(_, callee, args) -> if rt_sig_of(callee)?.host is .CellUnique { args.first() } else { null },
+        rest -> null,
+    }
+}
+
+/// Whether `i` hands the cell `cell` to what may keep it.
+fn hands_on(i: Ins, cell: Reg) -> bool {
+    match i {
+        .Alloca(_) or .Load(_, _) -> false,
+        .Store(_, src) -> src == cell,
+        .CallRt(_, callee, args) or .CallRtVoid(callee, args) -> {
+            let host = rt_sig_of(callee)?.host
+            args.contains(cell) && !(host is .CellUnique) && !(host is .CellRelease)
+        },
+        rest -> reads_of(i).contains(cell),
+    }
+}
+
+/// Whether the slot of the map in `cell` may stand empty over `i`.
+fn unseen_by(i: Ins, layouts: List<Layout>, cell: Reg) -> bool {
+    let read = reads_of(i)
+    if read.any((r) -> is_map(layouts[r.index])) || read.contains(cell) { return false }
+    match i {
+        .Call(_, _, _) or .CallPtr(_, _, _) or .FnExit(_) or .RetVal(_) or .Ret(_) or .LoopJump(_, _) or .Cleanup(_) or .OnceCommit(_, _) -> false,
+        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> {
+            let sig? = rt_sig_of(callee) else { return false }
+            !sig.waits && sig.reach is .Pure
+        },
+        rest -> true,
+    }
+}
+
+fn is_map(l: Layout) -> bool {
+    match l { .Boxed(box) -> box is .Map, rest -> false }
+}

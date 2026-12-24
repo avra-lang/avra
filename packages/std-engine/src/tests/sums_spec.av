@@ -1,0 +1,118 @@
+// A sum over many parts by a question that asks itself of fewer: a part that moves works out the runs it stands in, an
+// answer that came out alike ends it there, and a list of parts is cut alike whatever it was before.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{definitions, input, question}
+use @std.engine.store.{memory_store}
+use @std.engine.sums.{hash_joined, summed}
+use @std.test.{all_of, same}
+
+const PARTS: int = 1000
+
+/// What the part `part` says, as a test sets it: its own name where none was set.
+@input
+fn said(part: string) -> string { part }
+
+@question
+fn part_hash(part: string) -> EngineHash { hash(said(part).bytes()) }
+
+@question
+fn parts_hash(parts: List<string>) -> EngineHash { summed(parts, (p) -> p, part_hash, parts_hash, hash_joined) }
+
+/// The words the parts say, each once: a union, where most parts say what others do.
+@question
+fn part_words(part: string) -> List<string> { said(part).split(" ") }
+
+@question
+fn parts_words(parts: List<string>) -> List<string> { summed(parts, (p) -> p, part_words, parts_words, (ws) -> ws.flatten().distinct()) }
+
+fn parts(from: int, to: int) -> List<string> { [named_part(i) for i in from..to] }
+
+fn named_part(i: int) -> string { "part ${i}" }
+
+/// How many of the questions `query` `ask` works out, once.
+fn worked_by(query: string, ask: fn()) -> int {
+    let before = ctx.engine.worked().length
+    ask()
+    ctx.engine.worked().drop(before).filter(it.ends_with(":${query}")).length
+}
+
+/// The hash of the parts `list` in an engine that has answered nothing.
+fn hashed_fresh(list: List<string>, moved: Map<string, string>) -> EngineHash {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    for p, to in moved { said_set(p, to) }
+    parts_hash(list)
+}
+
+/// Whether `n` lies in `from` up to `to`: itself where not.
+fn between(n: int, from: int, to: int) -> string { if n >= from && n < to { "within" } else { "${n}" } }
+
+spec "sums — a hash over many parts" {
+    then "is made of runs of some sixteen, and one part moved works out its own and the few it stands in" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let all = parts(0, PARTS)
+        let whole = worked_by("parts_hash", () -> { let _ = parts_hash(all) })
+        let was = parts_hash(all)
+        said_set("part 500", "moved")
+        let runs = worked_by("parts_hash", () -> { let _ = parts_hash(all) })
+        let now = parts_hash(all)
+        said_set("part 500", "part 500")
+        all_of(
+            [
+                same(between(whole, 40, 125), "within"),
+                same(between(runs, 2, 8), "within"),
+                same(
+                    "${now == was} ${now == hashed_fresh(all, {"part 500": "moved"})} ${parts_hash(all) == was}",
+                    "false true true",
+                ),
+            ],
+        )
+    }
+    then "a part added, taken away or put back moves the runs beside it alone, and is as a fresh engine has it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let all = parts(0, PARTS)
+        let was = parts_hash(all)
+        let without = parts(0, 300).concat(parts(301, PARTS))
+        let added = parts(0, 700).concat(["new"]).concat(parts(700, PARTS))
+        let less = worked_by("parts_hash", () -> { let _ = parts_hash(without) })
+        let more = worked_by("parts_hash", () -> { let _ = parts_hash(added) })
+        let back = worked_by("parts_hash", () -> { let _ = parts_hash(all) })
+        all_of(
+            [
+                same("${between(less, 1, 10)} ${between(more, 1, 10)} ${back}", "within within 0"),
+                same(
+                    "${parts_hash(without) == hashed_fresh(without, {})} ${parts_hash(added) == hashed_fresh(added, {})} ${parts_hash(all) == was}",
+                    "true true true",
+                ),
+            ],
+        )
+    }
+    then "tells an order from another, and no parts, one and two apart" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let sums = [
+            parts_hash([]),
+            parts_hash(["a"]),
+            parts_hash(["a", "b"]),
+            parts_hash(["b", "a"]),
+        ]
+        same("${sums.map(it.spelled()).distinct().length}", "4")
+    }
+}
+
+spec "sums — a union over many parts" {
+    then "is every part's words once, in order, and a run that says what it said ends it there" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let all = parts(0, PARTS)
+        let first = parts_words(all).take(4).join(" ")
+        said_set("part 500", "part 500 part")
+        let runs = worked_by("parts_words", () -> { let _ = parts_words(all) })
+        said_set("part 500", "part new")
+        let told = parts_words(all)
+        all_of(
+            [
+                same("${first} ${runs}", "part 0 1 2 1"),
+                same("${told.length} ${told.index_of("new")}", "1001 501"),
+            ],
+        )
+    }
+}

@@ -1,0 +1,207 @@
+//! EXPRESSIONS BY TIER: operators, tests, unary forms, and the steps and calls after a value. Their order here is branch order.
+use @std.syntax.{
+    SyntaxLowers,
+    SyntaxReads,
+    SyntaxSpells,
+    SyntaxTier,
+    SyntaxWritten,
+    binding,
+    constraint,
+    fold,
+    left,
+    lower,
+    ref,
+    right,
+    rule,
+    shape,
+}
+use feature.{language_feature}
+
+/// The role a value asked `is` a pattern plays: the names the pattern binds are bound where it holds.
+export const ASKS_ROLE: string = "asks"
+
+/// What a logical operation is typed as: its operands and itself `bool`.
+const LOGIC: List<SyntaxWritten> = [constraint { operand = bool }, constraint { it = bool }]
+
+/// What a bitwise operation is typed as: its operands and itself `int`.
+const BITS: List<SyntaxWritten> = [constraint { operand = int }, constraint { it = int }]
+
+/// Avra's loose operators, loosest first: logic, then comparison — whose operand may be asked `is` a pattern — each
+/// tier with what its operations are typed as. A comparison holds `T` against `T?`.
+const LOOSE: List<SyntaxTier> = [
+    left(["||"], types: LOGIC, lowers: LOGICAL, either: ["||"], wraps: ["||"]),
+    left(["&&"], types: LOGIC, lowers: LOGICAL, both: ["&&"], wraps: ["&&"]),
+    left(
+        ["==", "!=", "<", "<=", ">=", ">"],
+        types: [constraint { left <: A? }, constraint { right <: A? }, constraint { it = bool }],
+        lowers: OPERATION,
+        present: ["!="],
+        absent: ["=="],
+    ),
+]
+
+/// Avra's tight operators, loosest first — a range loosest of all, so `0..n ?? 0` ends at `n ?? 0`. `a ?? b` is what either
+/// answers: what `a` holds, still nullable where `b` is.
+const TIERS: List<SyntaxTier> = [
+    left(
+        [".."],
+        types: [constraint { operand = int }, constraint { it = Range }],
+        lowers: [lower { ranged(left, right) }],
+    ),
+    left(
+        ["??"],
+        types: [
+            constraint { left <~ A? },
+            constraint { right <: A? },
+            constraint { A <: it },
+            constraint { right <: it },
+        ],
+        lowers: [lower { coalesce(left, right) }],
+    ),
+    left(["|"], types: BITS, lowers: OPERATION),
+    left(["^"], types: BITS, lowers: OPERATION),
+    left(["&"], types: BITS, lowers: OPERATION),
+    left(["<<"], joins: [">>"], types: BITS, lowers: OPERATION),
+    left(["|>"], binds_right: ["it"], wraps: ["|>"]),
+    left(
+        ["+", "-"],
+        types: [constraint { operand = A }, constraint { it = A }],
+        lowers: OPERATION,
+        wraps: ["+"],
+    ),
+    left(
+        ["*", "/", "%"],
+        types: [constraint { operand = A }, constraint { it = A }],
+        lowers: OPERATION,
+    ),
+]
+
+/// `&&` and `||` lower to a region: the right side asked only where the left does not decide.
+const LOGICAL: List<SyntaxLowers> = [lower { logic(operator, left, right) }]
+
+/// An operation lowers to the machine's, its operator read as one.
+const OPERATION: List<SyntaxLowers> = [lower { bin(operator, left, right) }]
+
+/// An operation's node is its operand only where no operator stands in it.
+const OPERAND: List<SyntaxWritten> = [constraint { it = unary unless operator }]
+
+/// Expressions by tier: operators, tests, unary forms, and the steps and calls after a value.
+export language_feature core_valued {
+    name: "valued"
+    rule expr {
+        exported: true
+        shape: shape { arrow / typed_headed / binary catch_? / keyed / led_headed }
+        types: [constraint { it = binary unless catch_ }, constraint { catch_ = fn<binary, it> }]
+        lowers: [lower { recovered(binary, catch_) when catch_ }]
+    }
+    /// What a `catch` answers where its value failed: its arms or its pattern over the failure, else its fallback — a fn
+    /// from the `Result` caught to what the catch answers, which its ok value fills too.
+    rule catch_ {
+        exported: true
+        shape: shape { "catch" (arms / (pattern "->" handled:binary) / fallback:binary) }
+        scope: true
+        types: [
+            constraint { it = fn<C, A> },
+            constraint { caught(C) = fn<E, T> },
+            constraint { T <: A },
+            constraint { arms = fn<E, A> },
+            constraint { pattern = E },
+            constraint { handled <: A },
+            constraint { fallback <: A },
+        ]
+        lowers: [lower { caught_by(arms, pattern, handled, fallback) }]
+    }
+    rule targs { exported: true, shape: shape { "<" targ % ","? ">" } }
+    rule targ { exported: true, shape: shape { ty | blank:"_" }, spells: SyntaxSpells { of: "ty" } }
+    rule fn_seat { shape: shape { (writes:"mut" | settled:"const")? ty }, spells: SyntaxSpells { of: "ty", mark: "writes" } }
+    rule binary { exported: true, alone: true, shape: fold(ref(test), LOOSE), types: [constraint { it = test unless operator }] }
+    rule test {
+        exported: true
+        plays: [ASKS_ROLE]
+        shape: shape { coalesced (asks:"is" pattern)? }
+        types: [
+            constraint { it = coalesced unless asks },
+            constraint { it = bool when asks },
+            constraint { pattern = coalesced when asks },
+        ]
+        lowers: [lower { tested(coalesced, pattern) when asks }]
+    }
+    rule coalesced { exported: true, shape: fold(ref(unary), TIERS), types: OPERAND }
+    rule cell { shape: fold(ref(unary), TIERS.filter(!it.ops.contains("|"))), types: OPERAND }
+    rule unary {
+        shape: shape { (not:"!" | neg:"-") unary | bit_not | postfix }
+        types: [constraint { it = bool when not }, constraint { unary = bool when not }]
+        lowers: [lower { not(unary) when not }, lower { negate(unary) when neg }]
+    }
+    rule postfix { exported: true, leads: ["."], alone: true, shape: shape { primary step* }, place: SyntaxReads {}, types: [constraint { it = last when step }], lowers: [lower { apply(primary, step) when step }] }
+    /// A `?` after a value: the value itself, handed on where it failed or is absent.
+    rule try_ { shape: shape { "?" } }
+    rule step {
+        exported: true
+        inline: ["{"]
+        plays: ["initialized"]
+        place: SyntaxReads { when: "dot" }
+        binds_in: [binding { it in argument when called, before.named }]
+        pins: "params.targ"
+        shape: shape { dot:"." (typed:"type" "(" ty ")" / awaited:"await" on_cancel:await_catch? / named:word params:targs?) | asked:"?." ("(" argument % ","? ")" | named:word) | called:"(" argument % ","? ")" (trail ("else" (trail / block))?)? | at:"[" expr "]" | forced:"!" | tried:try_ | trail ("else" (trail / block))? | withed:"with" "{" init % ("," | newline)? "}" }
+        lowers: [
+            lower { cancel_caught(on_cancel) when on_cancel },
+            lower { arguments(argument) when called unless before.named },
+            lower { method(before.named, argument) when called, before.named unless before.asked },
+            lower { asked_method(before.named, argument) when called, before.asked, before.named },
+            lower { property(named) when dot unless typed, awaited },
+            lower { asked_property(named) when asked, named },
+            lower { asked_applied(argument) when asked unless named },
+            lower { trail_call() when trail unless called },
+            lower { type_spelled(ty) when typed },
+            lower { property(awaited) when awaited unless on_cancel },
+            lower { indexed(expr) when at },
+            lower { forced() when forced },
+            lower { updated(init) when withed },
+            lower { tried() when tried },
+        ]
+        types: [
+            constraint { before <~ fn<argument..., trail..., it> when called unless before.asked },
+            constraint { before <~ fn<argument..., trail..., it> when called, before.asked unless before.named },
+            constraint { before <~ fn<trail..., it> when trail unless called },
+            constraint { before ~= N? when called, before.asked, before.named },
+            constraint { N <~ fn<argument..., trail..., M> when called, before.asked, before.named },
+            constraint { M <: P? when called, before.asked, before.named },
+            constraint { it = P? when called, before.asked, before.named },
+            constraint { before ~= A? when forced },
+            constraint { it = before when withed },
+            constraint { before <~ List<A> when at },
+            constraint { it = A when at },
+            constraint { expr <~ int when at },
+            constraint { it = A when forced },
+            constraint { it = carried(before) when tried },
+            constraint { tried = before when tried },
+            constraint { method(before, "interned") <~ fn<A, it> when typed },
+            constraint { it = member(before, named) when dot unless typed, awaited, after.called },
+            constraint { it = method(before, named) when dot, after.called },
+            constraint { it = member(before, "await") when awaited unless on_cancel },
+            constraint { member(before, "await") <: W when on_cancel },
+            constraint { it = W when on_cancel },
+            constraint { on_cancel <: W when on_cancel },
+            constraint { before ~= N? when asked },
+            constraint { member(N, named) <: P? when asked, named unless after.called },
+            constraint { method(N, named) <: P? when asked, named, after.called },
+            constraint { N <~ fn<argument..., M> when asked unless named },
+            constraint { M <: P? when asked unless named },
+            constraint { it = P? when asked },
+        ]
+    }
+    rule call { shape: shape { "(" argument % ","? ")" } }
+    rule argument {
+        exported: true
+        shape: shape { label:bindable ":" expr | ".." spread:expr | (expr / ty) }
+        types: [
+            constraint { it = expr unless label, spread, binder },
+            constraint { expr <: R when binder unless spread },
+            constraint { it ?= fn<binder, R> when binder unless spread },
+            constraint { it = seat(expr, label) when label unless binder },
+            constraint { it = *<expr> when spread },
+        ]
+        lowers: [lower { pronounced(expr) when expr unless spread }]
+    }
+}

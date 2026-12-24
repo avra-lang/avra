@@ -1,0 +1,67 @@
+//! A GENERATOR RUN FOR REAL: what an annotation's fn makes of the item it marks, worked out by a tool — one package
+//! beside the store, its entry rewritten for each ask as the generator called on the item's `@std.meta` literal — run by
+//! the new front end in a child, which writes what it made, or what it refused, to the file its kind names. Every ask
+//! shares the tool's one store, so what its entry reaches is worked out once and only the entry is worked out again.
+use @std.avra.features.annotations.generated.{
+    AvraGeneratorAsk,
+    AvraGenerated,
+    AvraRunner,
+    REFUSAL_FILE,
+    per_ask,
+    refusal_cleared,
+    tool_answer,
+    tool_entry,
+    unbuilt,
+}
+use @std.avra.features.manifest.shape.{MANIFEST}
+use @std.avra.package.{tool_rows}
+use @std.io.{env, make_dirs, read_text, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, inherited, this_program}
+
+/// The runner a build here answers its generators by: a tool for each ask — and none inside a tool, whose own build
+/// uses what is written alone, so no tool ever asks for one.
+export fn runner(root: string, own: string) -> AvraRunner? {
+    if env(IN_TOOL) != null { return null }
+    per_ask((ask) -> tool_made(root, own, ask))
+}
+
+/// Set in a tool's own process: its build runs no generator.
+const IN_TOOL: string = "AVRA_IN_TOOL"
+
+/// What the generator `ask` names makes, run as a tool beside the store of the package `own` at `root`: where it wrote
+/// no answer, what `unbuilt` says of why — a refusal of its source fails, anything else stops.
+export fn tool_made(root: string, own: string, ask: AvraGeneratorAsk) -> AvraGenerated {
+    let dir = "${root}/.avra-cache/tool"
+    let answers = "${dir}/answers"
+    let entry? = tool_entry(ask, answers) else { return AvraGenerated.Failed(no_site(ask.name)) }
+    let _ = make_dirs("${dir}/src") catch { return AvraGenerated.Stopped(unwritable(dir)) }
+    let _ = make_dirs(answers) catch { return AvraGenerated.Stopped(unwritable(answers)) }
+    let file = tool_answer(answers, 0)
+    file.cleared()
+    let _ = write_text("${dir}/avra.toml", manifest(root, own, ask.package)) catch { return AvraGenerated.Stopped(unwritable(dir)) }
+    let _ = write_text("${dir}/src/main.av", entry) catch { return AvraGenerated.Stopped(unwritable(dir)) }
+    let refusal = refusal_cleared(dir)
+    let ran = cmd(this_program(), ["run", "--syntax"]) with { cwd: dir, env: inherited().with_var("AVRA_CWD", dir).with_var(IN_TOOL, "1").with_var(REFUSAL_FILE, refusal) }
+    let said = match ran.run() {
+        .Ok(out) -> out.stderr,
+        .Err(.Failed(_, out)) -> out.stderr,
+        .Err(e) -> e.describe().message,
+    }
+    file.read() ?? unbuilt(refusal, said, (w) -> unrun(ask.name, w))
+}
+
+/// The tool's manifest: its program, the package that generates where it is the one here, and each it names by a path.
+fn manifest(root: string, own: string, generating: string) -> string {
+    let row = tool_rows(read_text(joined_path(root, MANIFEST)) catch "", root, own, [generating])
+    "[package]\nname = \"avra-tool\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"tool\"\npath = \"src/main.av\"\n${row}"
+}
+
+/// What is said of an annotation over an item no generator reads.
+fn no_site(name: string) -> string { "`@${name}` marks an item no generator reads — a record, an enum or a fn" }
+
+/// What is said of a tool whose directory cannot be written.
+fn unwritable(dir: string) -> string { "the tool directory `${dir}` cannot be written" }
+
+/// What is said of a generator whose tool did not run to its end.
+fn unrun(name: string, why: string) -> string { "`@${name}` did not run: ${why}" }

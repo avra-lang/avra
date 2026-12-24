@@ -1,0 +1,177 @@
+// proves: a `@query` body's `ctx` read is one of its answer's reads, as a Db read is — the answer
+// kept under one value of the context is never handed back under another, and is reused under a
+// later set of the same value; a context of text is told by its text; a query reused inside another
+// is heard by it, so the outer answer moves with the inner one's context; and a context its value
+// told by its word (a nullable's presence and inside, a record's fields) stands under the same value
+// and moves with another, while its default, the same every time, is reused — in both engines
+use @std.meta.{told}
+use @std.relation.{query}
+use @std.relation.db.{Db, new_db}
+
+ctx scale: int = 1
+ctx unit: string = "m"
+ctx maybe: int? = null
+
+type Pair = { a: int, b: string }
+
+@told
+type Named = { told: string, act: fn() -> int }
+
+ctx rec: Pair = Pair { a: 1, b: "x" }
+ctx items: List<int> = []
+ctx named: Named = Named { told: "a", act: one }
+ctx named_opt: Named? = null
+ctx named_list: List<Named> = []
+
+once fn runs() -> Cell<int> { Cell.new(0) }
+
+fn ran() {
+    let r = runs()
+    r.set(r.get() + 1)
+}
+
+@query
+fn scaled(_db: Db, n: int) -> int {
+    ran()
+    n * ctx.scale
+}
+
+@query
+fn labelled(_db: Db, n: int) -> string {
+    ran()
+    "${n}${ctx.unit}"
+}
+
+@query
+fn outer(db: Db, n: int) -> int { scaled(db, n) + 1 }
+
+@query
+fn maybe_scaled(_db: Db, n: int) -> int {
+    ran()
+    n * (ctx.maybe ?? 1)
+}
+
+fn maybe_set(db: Db, value: int) -> int {
+    ctx maybe = value
+    maybe_scaled(db, 2)
+}
+
+@query
+fn rec_read(_db: Db, n: int) -> int {
+    ran()
+    n + ctx.rec.a
+}
+
+fn rec_set(db: Db, a: int) -> int {
+    ctx rec = Pair { a: a, b: "x" }
+    rec_read(db, 1)
+}
+
+fn one() -> int { 1 }
+fn two() -> int { 2 }
+
+@query
+fn item_count(_db: Db) -> int {
+    ran()
+    ctx.items.length
+}
+
+fn items_set(db: Db, xs: List<int>) -> int {
+    ctx items = xs
+    item_count(db)
+}
+
+@query
+fn named_read(_db: Db) -> int {
+    ran()
+    ctx.named.told.length
+}
+
+fn named_set(db: Db, word: string) -> int {
+    ctx named = Named { told: word, act: one }
+    named_read(db)
+}
+
+@query
+fn named_opt_read(_db: Db) -> int {
+    ran()
+    let n? = ctx.named_opt else { return 0 }
+    n.told.length
+}
+
+fn named_opt_set(db: Db, word: string, act: fn() -> int) -> int {
+    ctx named_opt = Named { told: word, act: act }
+    named_opt_read(db)
+}
+
+@query
+fn named_list_read(_db: Db) -> int {
+    ran()
+    ctx.named_list.map((it) -> it.told.length).fold(0, (a, b) -> a + b)
+}
+
+fn named_list_set(db: Db, word: string, act: fn() -> int) -> int {
+    ctx named_list = [Named { told: word, act: act }]
+    named_list_read(db)
+}
+
+fn under_ten(db: Db) -> int {
+    ctx scale = 10
+    scaled(db, 2)
+}
+
+fn label_in(db: Db, u: string) -> string {
+    ctx unit = u
+    labelled(db, 3)
+}
+
+fn outer_under(db: Db, s: int) -> int {
+    ctx scale = s
+    outer(db, 2)
+}
+
+let db = new_db()
+println("plain ${scaled(db, 2)} runs ${runs().get()}")
+println("under 10 ${under_ten(db)} runs ${runs().get()}")
+println("under 10 again, a later set of the same value ${under_ten(db)} runs ${runs().get()}")
+println("plain again ${scaled(db, 2)} runs ${runs().get()}")
+println(
+    "labelled ${label_in(db, "km")} ${label_in(db, "km")} ${label_in(db, "cm")} runs ${runs().get()}",
+)
+println("outer ${outer_under(db, 3)} ${outer_under(db, 3)} ${outer_under(db, 4)}")
+let at_default = runs().get()
+let d1 = maybe_scaled(db, 2)
+let d2 = maybe_scaled(db, 2)
+println(
+    "a nullable's default, the same every time, is reused: ${d1} ${d2} ran ${runs().get() - at_default}",
+)
+let at_set = runs().get()
+let s1 = maybe_set(db, 5)
+let s2 = maybe_set(db, 5)
+let s3 = maybe_set(db, 6)
+println("a nullable set stands while its value holds: ${s1} ${s2} ${s3} ran ${runs().get() - at_set}")
+let at_rec = runs().get()
+let r1 = rec_set(db, 2)
+let r2 = rec_set(db, 2)
+let r3 = rec_set(db, 3)
+println("a record set stands while its fields hold: ${r1} ${r2} ${r3} ran ${runs().get() - at_rec}")
+let at_items = runs().get()
+let i1 = items_set(db, [1, 2])
+let i2 = items_set(db, [1, 2])
+let i3 = items_set(db, [3])
+println("a list set stands while its elements hold: ${i1} ${i2} ${i3} ran ${runs().get() - at_items}")
+let at_named = runs().get()
+let n1 = named_set(db, "a")
+let n2 = named_set(db, "a")
+let n3 = named_set(db, "bb")
+println("a told record stands while its told field holds: ${n1} ${n2} ${n3} ran ${runs().get() - at_named}")
+let at_opt = runs().get()
+let o1 = named_opt_set(db, "a", one)
+let o2 = named_opt_set(db, "a", two)
+let o3 = named_opt_set(db, "bb", one)
+println("a nullable told record stands while its told field holds: ${o1} ${o2} ${o3} ran ${runs().get() - at_opt}")
+let at_list = runs().get()
+let l1 = named_list_set(db, "a", one)
+let l2 = named_list_set(db, "a", two)
+let l3 = named_list_set(db, "bb", one)
+println("a list of told records folds each told field: ${l1} ${l2} ${l3} ran ${runs().get() - at_list}")

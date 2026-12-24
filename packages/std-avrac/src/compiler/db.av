@@ -1,0 +1,190 @@
+//! `DbRow` — every heterogeneous thing the compiler keeps about a package, one row per kind of fact
+//! (`DbKind`, its tag): a dense row a `Relation<DbRow>` holds inside one compile, or a durable row
+//! (`Sig`, `Answer`) whose text is its own wire format, read back by `decoded`.
+//!
+//! NAMED `DbRow`/`DbKind` on purpose: `compiler/record.av` and `compiler/voices.av` declare their OWN,
+//! unrelated `DbRow` types, and `compiler/` is one module, so a reader that could mean either reaches
+//! this one through `compiler.db.{DbRow, …}` explicitly.
+//!
+//! SIG AND WARN CARRY WHAT `record.av`/`derive.av`'s `checked()` ALREADY PRODUCE, VERBATIM: a module's
+//! record and a program's rendered warnings are already-serialized text by the time either reaches
+//! here, so their row is the text itself — no codec to write or derive, the wire format IS the value.
+use core.{DeclId}
+use compiler.host.{Read}
+use compiler.lower.{Unit}
+use features.{Namespace, NameFacts, TypeFacts, Settlement}
+use @std.meta.{derive}
+
+/// `DbRow`'s own tags — hand-written, not derived: an enum's variant
+/// list refuses a spliced `List<Code>` the same way a struct literal's
+/// field list does (confirmed against the real compiler while
+/// attempting it, twice) — neither has the "Many"-joining a Statement
+/// or Arms hole gets. Grows exactly when `DbRow` does.
+export enum DbKind {
+    Lowered
+    Plain
+    Items
+    Visible
+    Resolved
+    Folded
+    Lifted
+    Expanded
+    Settled
+    Sig
+    Answer
+    Input
+}
+
+impl DbKind {
+    fn tag() -> string {
+        match self {
+            .Lowered -> "Lowered",
+            .Plain -> "Plain",
+            .Items -> "Items",
+            .Visible -> "Visible",
+            .Resolved -> "Resolved",
+            .Folded -> "Folded",
+            .Lifted -> "Lifted",
+            .Expanded -> "Expanded",
+            .Settled -> "Settled",
+            .Sig -> "Sig",
+            .Answer -> "Answer",
+            .Input -> "Input",
+        }
+    }
+}
+
+extern fn avra_trap(message: string)
+
+/// EVERY FACT THE COMPILER PRODUCES, one enum. The variants before `Sig`
+/// are the ones a `Relation<DbRow>` actually caches — one
+/// dense slot per registered family, on `Db.families`
+/// (`Workspace.relation`, below), dying with the `Workspace` that
+/// computed them, proven across every access pattern that exists (an
+/// INPUT — `Manifest`; a plain derived query — `Parsed`,
+/// `Plain`, `Items`; a RECURSIVE one — `Lowered`,
+/// `Visible`, `Resolved`, `Typed`, `Folded`, `Analysis`, `Expanded`,
+/// each re-entering itself or a peer; a manual ask/begin/finish one
+/// folding real work between the two — `Lifted`,
+/// `Settled`). The last (`Sig`, `Answer`) are `Db`'s own
+/// durable rows, string-keyed, surviving across processes on disk
+/// (`Stored.Rows`) — `key()` is only ever asked of these three; a
+/// dense variant reaching it is a defect, since nothing ever calls it
+/// on one (a dense `Relation<DbRow>` addresses by `arg: int` alone).
+///
+/// NOT CACHED IN A `Relation<DbRow>`, each for a real reason, though
+/// each still owns a (permanently empty) slot on `Db.families` — every
+/// registered family gets one, whether or not anything ever asks it to
+/// hold a value: `Methods` carries `sig_voices`/`method_clashes`
+/// alongside its value (a struct payload would fit, not attempted this
+/// pass); `Sig`'s own IN-MEMORY answer lives in `Decls.sigs`, a
+/// different mechanism from its DURABLE row here; `Receivers` uses the
+/// raw kernel verbs directly over a side-effecting whole-program pass,
+/// never a typed value cache.
+///
+/// `Workspace`'s OTHER caches (`Keys`,
+/// `import_lists`, `externs`, `asks`/`lift_asks`/
+/// `settle_asks`) stay there too, and not because `Db` was once a
+/// process singleton (it no longer is — see `new_db`, below) but
+/// because they answer a DIFFERENT QUESTION than a row does. A row is
+/// addressed one of two ways, both spelled above: densely by
+/// `(family, arg)` through a `Relation<DbRow>`, or durably by a NAME
+/// that survives a witness check across processes. Every one of `Keys`'
+/// fields and the ask/lift/settle registries is keyed by a STRING
+/// this build computed on the fly (a digest, a path, a call site) and
+/// answers straight from memory with no witness to re-check and no
+/// disk to fall back to — a THIRD addressing scheme neither `Memo`'s
+/// dense arg nor `Db`'s witnessed name was built for. Folding them in
+/// would mean inventing that third scheme inside `DbRow`, not
+/// widening one that already exists.
+///
+/// `@derive(Unwrap)` (a `${variant}_of` helper per dense variant) was
+/// attempted and abandoned, confirmed twice: `avra expand` on this
+/// file alone generates every one of the sixteen correctly, but
+/// compiled as part of the full package, a DIFFERENT SUBSET of them
+/// resolve as undefined each time — the set moved when this file's own
+/// size changed, which means it is a real recursive-expansion
+/// correctness issue (a self-referential `expanded()` re-entry served
+/// a smaller view mid-derive, per compiler/expand.av's own documented
+/// mechanism, apparently mis-sized here), not a per-type problem to
+/// route around piecemeal. All sixteen are hand-written below instead
+/// — worth a real bug report against the derive/quote system; not
+/// blocking a working `DbRow` on it.
+@derive(Rows)
+export enum DbRow {
+    Lowered(Unit)
+    Plain(Parsed)
+    Items(List<DeclId>)
+    Visible(Namespace)
+    Resolved(NameFacts)
+    Folded(TypeFacts)
+    Lifted(LiftResult)
+    Expanded(List<DeclId>)
+    Settled(Settlement)
+    /// A module's interface record (`record.av`) — already flat,
+    /// structurally-encoded text; validity is record.av's own
+    /// business (a moved-records retry), not this row's.
+    Sig(name: string, text: string)
+    /// A `@query` answer computed while checking a file, its record in
+    /// hex, under that file's key parts (answers.av) — a moved part names
+    /// another key, so the row holds unconditionally.
+    Answer(name: string, text: string)
+    /// One read of the world, as the door answered it.
+    Input(Read)
+}
+
+impl DbRow {
+    fn kind() -> DbKind {
+        match self {
+            .Lowered(_) -> DbKind.Lowered,
+            .Plain(_) -> DbKind.Plain,
+            .Items(_) -> DbKind.Items,
+            .Visible(_) -> DbKind.Visible,
+            .Resolved(_) -> DbKind.Resolved,
+            .Folded(_) -> DbKind.Folded,
+            .Lifted(_) -> DbKind.Lifted,
+            .Expanded(_) -> DbKind.Expanded,
+            .Settled(_) -> DbKind.Settled,
+            .Sig(_, _) -> DbKind.Sig,
+            .Answer(_, _) -> DbKind.Answer,
+            .Input(_) -> DbKind.Input,
+        }
+    }
+
+    /// Only the durable variants carry a name; a dense variant
+    /// reaching here is a defect (a dense `Relation<DbRow>` never calls
+    /// this — it addresses by `arg: int`, not by name).
+    fn key() -> string {
+        match self {
+            .Sig(name, _) or .Answer(name, _) -> name,
+            rest -> {
+                avra_trap("defect: DbRow.key() asked of a dense (non-durable) variant")
+                ""
+            },
+        }
+    }
+}
+
+/// Every durable row is already text, so encoding it is
+/// identity — the wire format IS the value, not a second copy of it.
+/// Only the durable kinds are ever encoded.
+fn encoded(row: DbRow) -> string {
+    match row {
+        .Sig(_, text) or .Answer(_, text) -> text,
+        rest -> {
+            avra_trap("defect: encoded asked of a non-durable DbRow")
+            ""
+        },
+    }
+}
+
+fn decoded(kind: DbKind, name: string, text: string) -> DbRow? {
+    match kind {
+        .Sig -> DbRow.Sig(name, text),
+        .Answer -> DbRow.Answer(name, text),
+        rest -> {
+            avra_trap("defect: decoded asked of a non-durable DbKind")
+            null
+        },
+    }
+}

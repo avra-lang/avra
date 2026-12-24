@@ -1,0 +1,49 @@
+// A small language that is not Avra, and its printer: what the printing specs print.
+use @std.text.{repeat}
+use parser.{SyntaxParser}
+use pattern.{run}
+use printing.{SyntaxPrinter}
+use shape.{fold, left, ref, shape}
+use syntax.{rule, syntax, token}
+
+syntax Notes {
+    start: program
+    token space { pattern: run(" \t", " \t"), trivia: true }
+    token note { pattern: run("#", "# abcdefghijklmnopqrstuvwxyz"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { word "=" sum | block | either } }
+    rule sum { shape: fold(ref(chain), [left(["<"]), left(["+"], wraps: ["+"])]) }
+    rule chain { leads: ["."], shape: shape { atom link* } }
+    rule link { shape: shape { "." word ("(" sum % ","? ")" | "or" block)? | block } }
+    rule bracketed { shape: shape { "[" sum % ","? "]" } }
+    rule atom { shape: shape { word | "(" sum ")" | bracketed | pairs | picked | said } }
+    rule pairs { shape: shape { "{" pair % ("," | newline)? "}" }, tight: true }
+    rule pair { alone: true, shape: shape { word ":" sum } }
+    rule picked { inline: ["("], shape: shape { "@" "(" sum % ","? ")" } }
+    rule said { opaque: true, shape: shape { "'" sum "'" } }
+    rule either { shape: shape { "if" word block ("else" block)? } }
+    rule block { shape: shape { "{" stmt % newline? "}" } }
+}
+
+export const NOTES: SyntaxParser = Notes.compiled()
+
+export once fn printer() -> SyntaxPrinter { Notes.printer(NOTES) }
+
+/// `source` printed; what is wrong, where it does not parse, or its printing says another thing or moves again.
+export fn printed(source: string) -> string {
+    let tree = NOTES.parsed(source)
+    if tree.broken() { return "broken" }
+    let out = printer().printed(tree)
+    let again = NOTES.parsed(out)
+    if again.broken() || !printer().gives_back(tree, again) { return "lost: ${out}" }
+    if printer().printed(again) == out { out } else { "moves: ${out}" }
+}
+
+/// Whether the printer takes the printing `b` for the source `a`.
+export fn taken(a: string, b: string) -> bool { printer().gives_back(NOTES.parsed(a), NOTES.parsed(b)) }
+
+/// A word `n` letters long.
+export fn long(n: int) -> string { repeat("w", n) }
+

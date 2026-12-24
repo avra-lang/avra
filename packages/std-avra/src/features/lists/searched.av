@@ -1,0 +1,247 @@
+//! LISTS SEARCHED IN LOOPS: a search of a list reads it whole, so one made on every turn of a loop costs the loop's turns
+//! times the list's length — a nested-loop join, where a set or a map built once would answer each turn in O(1). Every
+//! search a definition makes inside a loop is filed as a row, with whether its list is the same on every turn; the rows
+//! are asked (`avra3 ask <package> Searched`), and refuse nothing.
+//!
+//! THE TECHNIQUE: a loop-invariant read, as code motion finds one (Aho, Lam, Sethi and Ullman, "Compilers", 9.5): the list
+//! is read of nothing bound inside the loop, through no call. The innermost loop decides, for what is bound inside it is
+//! bound inside every loop around it.
+//!
+//! WHAT IS A SEARCH, AND A LOOP: what its resolution decided, never a name: a site that reaches `List`'s own member; a
+//! `for`, a `while`, a comprehension, or a closure handed to a walk of the language's own.
+//!
+//! WHAT IT CANNOT TELL: how long the list is. A steady search is a shape, never a finding: most lists searched so are a few
+//! names, a grammar's own tables or what a definition writes, and cost nothing worth a set; a timed build says which do. Nor
+//! does it see past a definition: a search in a fn that a loop of another calls is no row.
+//!
+//! IT REFUSES NOTHING, AND MUST NOT: on 2026-12-22, over std-syntax, std-engine, std-avra and avra3, 41 of 50 steady searches
+//! drawn at random searched a list that cannot grow with the program, and none of the 205 was worth 1% of a build.
+//!
+//! COST: one read of a definition's meant tree and its resolution, both kept already, and for each search the nodes
+//! above it.
+use @std.derive.{Show, Words}
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.engine.rows.{Relation, fact}
+use @std.meta.{derive}
+use @std.syntax.{SyntaxHead, SyntaxResolved, SyntaxTree}
+use @std.text.{line_starts}
+use avra.{AvraAssign, parse_avra_rule_id_assign, parse_avra_rule_id_comp, parse_avra_rule_id_list, parse_avra_rule_id_postfix}
+use calls.{AvraCallSite, AvraCallee}
+use items.{AvraSourceFile, AvraSymbol}
+use layouts.{LIST}
+use looped.{turned_by}
+use names.{avra_resolved}
+use package.{AvraPackage}
+
+/// How the list of a search stands to the innermost loop around it.
+@Encoded
+@derive(Show)
+@derive(Words)
+export enum AvraSearchedHow {
+    /// The same on every turn: read of nothing the loop binds, through no call, and changed by nothing in it.
+    @word("steady") Steady
+    /// Bound outside the loop, and changed inside it: searched as it grows.
+    @word("grown") Grown
+    /// Written in the program: a literal, or a const, so no longer than the program says.
+    @word("written") Written
+    /// Answered by a call inside the loop.
+    @word("called") Called
+    /// Read of what the loop binds: another list on each turn.
+    @word("varies") Varies
+}
+
+/// A search of a list made inside a loop: the package and the file it stands in, its line, the member it calls, how its
+/// list stands to the loop, and the call as written.
+@Relation
+export type Searched = {
+    @indexed package: string,
+    @indexed how: AvraSearchedHow,
+    member: string,
+    file: string,
+    line: int,
+    caller: AvraSymbol?,
+    written: string,
+}
+
+/// The members of `List` that read it from its start until they find.
+const SEARCHES: List<string> = ["contains", "index_of", "find", "any"]
+
+/// The members of the language's own types that call the closure they are handed once for each thing they hold.
+const WALKS: List<string> = ["map", "filter", "filter_map", "flat_map", "find", "find_map", "any", "all", "fold"]
+
+/// The members of `List` that change it where it stands.
+const CHANGES: List<string> = ["push", "extend", "pop", "insert", "remove", "set", "set_at", "clear"]
+
+/// The heads whose walks call a closure for each thing held.
+const HELD: List<string> = ["List", "Map", "Range"]
+
+/// A member of the language's own type a site reaches.
+type AvraOwnMember = { owner: SyntaxHead, name: string }
+
+/// The member of a type `c` is, by the type's head; none for a fn, a closure or a value.
+fn own_member(c: AvraCallee) -> AvraOwnMember? {
+    match c {
+        .Verb(owner, name) -> AvraOwnMember { owner: owner, name: name },
+        .Defined(s) -> if s.head == null || s.member == null { null } else { AvraOwnMember { owner: s.head!, name: s.member! } },
+        _ -> null,
+    }
+}
+
+/// A definition's meant tree with what a search is judged by: each node's parent, the definition each name it reads is of
+/// by the reading node, and each call site by its node.
+type AvraSearching = {
+    tree: SyntaxTree,
+    parents: List<int>,
+    reads: Map<int, SyntaxResolved>,
+    sites: Map<int, AvraCallSite>,
+}
+
+impl AvraSearching {
+    static fn of(t: SyntaxTree, sites: List<AvraCallSite>) -> AvraSearching {
+        mut parents = [-1 for _i in 0..t.count()]
+        for p in 0..t.count() { for c in t.children(p) { parents.set(c, p) } }
+        mut reads: Map<int, SyntaxResolved> = {}
+        for r in avra_resolved(t) { reads.set(r.reference.at, r) }
+        mut by: Map<int, AvraCallSite> = {}
+        for s in sites { by.set(s.node, s) }
+        AvraSearching { tree: t, parents: parents, reads: reads, sites: by }
+    }
+
+    /// The member of the language's own type the site at `node` calls; none where it calls another thing.
+    fn member_at(node: int) -> AvraOwnMember? {
+        let c? = self.sites.get(node)?.resolved?.reaches() else { return null }
+        own_member(c)
+    }
+
+    /// The first node the subtree of `n` holds.
+    fn first(n: int) -> int { n - self.tree.size(n) + 1 }
+
+    /// Whether `inner` stands in the subtree of `n`.
+    fn holds(n: int, inner: int) -> bool { self.first(n) <= inner && inner <= n }
+
+    /// The innermost loop that runs the node `n` on each of its turns; none where none does.
+    fn loop_around(n: int, closures: List<int>) -> int? {
+        mut at = n
+        while self.parents[at] >= 0 {
+            let up = self.parents[at]
+            if self.runs(up, at, closures) { return up }
+            at = up
+        }
+        null
+    }
+
+    /// Whether `up` is a loop whose every turn runs `at`, the node of it that holds the search.
+    fn runs(up: int, at: int, closures: List<int>) -> bool {
+        if turned_by(self.tree, up, at) { return true }
+        let walk? = self.member_at(up) else { return false }
+        WALKS.contains(walk.name) && HELD.contains(walk.owner.name()) && closures.any((c) -> self.holds(up, c))
+    }
+
+    /// How the list the nodes from `from` to `to` read stands to the loop `l`.
+    fn how(from: int, to: int, l: int) -> AvraSearchedHow {
+        let inside = from..to + 1
+        if inside.any((n) -> self.sites.has(n)) { return AvraSearchedHow.Called }
+        let read = [r! for n in inside for r in [self.reads.get(n)] if r != null]
+        if read.any((r) -> !r.signed() && self.holds(l, r.definition)) { return AvraSearchedHow.Varies }
+        if self.literal(to) || !read.is_empty() && read.all(it.signed()) { return AvraSearchedHow.Written }
+        let bound = read.filter(!it.signed()).map(it.definition)
+        if bound.any((d) -> self.changed(d, l)) { AvraSearchedHow.Grown } else { AvraSearchedHow.Steady }
+    }
+
+    /// Whether the node `n` is a list written out: itself, or the one part of each node around it.
+    fn literal(n: int) -> bool {
+        if self.tree.rule_of(n) == parse_avra_rule_id_list { return !self.tree.nodes_in(n).any((k) -> self.tree.rule_of(k) == parse_avra_rule_id_comp) }
+        let parts = self.tree.nodes_in(n)
+        parts.length == 1 && self.literal(parts[0])
+    }
+
+    /// Whether the loop `l` changes what the binding defined at `d` holds: it is written there, or a member that changes a
+    /// list is called on it.
+    fn changed(d: int, l: int) -> bool {
+        let t = self.tree
+        (self.first(l)..l + 1)
+            .any((n) -> {
+                if t.rule_of(n) == parse_avra_rule_id_assign {
+                    let a = AvraAssign { tree: t, at: n }
+                    return a.set() != null && self.led_by(a.expr()?.at ?? -1, d)
+                }
+                let m? = self.member_at(n) else { return false }
+                CHANGES.contains(m.name) && self.handed(n) != null && self.led_by(self.handed(n)!, d)
+            })
+    }
+
+    /// Whether the first name the node `n` reads is of the binding defined at `d`.
+    fn led_by(n: int, d: int) -> bool {
+        if n < 0 { return false }
+        let r? = (self.first(n)..n + 1).find_map((x) -> self.reads.get(x)) else { return false }
+        r.definition == d
+    }
+
+    /// The last node of what the site at `node` is called on: the parts of its path before the member's name; none where it
+    /// is on no path.
+    fn handed(node: int) -> int? {
+        let path = self.parents[node]
+        if path < 0 || self.tree.rule_of(path) != parse_avra_rule_id_postfix { return null }
+        let parts = self.tree.nodes_in(path)
+        let i = parts.index_of(node)
+        if i < 2 { null } else { parts[i - 2] }
+    }
+}
+
+/// A search of a list inside a loop, by its call site: how its list stands to the loop, the member it calls, and the call as
+/// written.
+export type AvraSearch = { site: AvraCallSite, how: AvraSearchedHow, member: string, written: string }
+
+/// Each search of a list the definition whose meant tree is `t`, its call sites `sites`, makes inside a loop, in the order its
+/// sites stand.
+export fn searches_in(t: SyntaxTree, sites: List<AvraCallSite>) -> List<AvraSearch> {
+    if !sites.any(searching(it)) { return [] }
+    let all = AvraSearching.of(t, sites)
+    [
+        AvraSearch { site: s, how: all.how(all.first(path), list!, l!), member: own_member(s.resolved.reaches()!)!.name, written: t.text_of(path) }
+        for s in sites
+        if searching(s)
+        for list in [all.handed(s.node)]
+        if list != null
+        for path in [all.parents[s.node]]
+        for l in [all.loop_around(path, s.closures)]
+        if l != null
+    ]
+}
+
+export impl AvraPackage {
+    /// Each search of a list the definitions of the file `file` make inside a loop, filed as rows of `Searched`: how many.
+    @question
+    fn searched_in(file: AvraSourceFile) -> int {
+        let lines = line_starts(self.text(file))
+        mut filed = 0
+        for d in self.item_definitions(file).values() {
+            for s in searches_in(self.typed_file(file, d.texts).meant.tree, self.resolution(file, d.texts, null).sites) {
+                fact(
+                    Searched {
+                        package: self.name,
+                        how: s.how,
+                        member: s.member,
+                        file: file.path(),
+                        line: if s.site.span == null { 0 } else { lines.line_of(d.placed(s.site.span!).from) + 1 },
+                        caller: s.site.caller,
+                        written: s.written,
+                    },
+                )
+                filed = filed + 1
+            }
+        }
+        filed
+    }
+
+    /// This package's searches of lists inside loops, filed file by file: how many.
+    fn searches_filed() -> int { self.listed().map(self.searched_in).sum() }
+}
+
+/// Whether the site `s` searches a list: it reaches a member of `List` that reads the list until it finds.
+fn searching(s: AvraCallSite) -> bool {
+    let c? = s.resolved.reaches() else { return false }
+    let m? = own_member(c) else { return false }
+    m.owner.name() == LIST.name() && SEARCHES.contains(m.name)
+}

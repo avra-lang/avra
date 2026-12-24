@@ -1,0 +1,58 @@
+// A package placed is listed by asking: its sources are the `.av` files below `src`, at any depth, read off the
+// directory listings where it lies; an edit inside a file leaves its listing, and what is built on it, standing.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+/// This run's own directory, removed after each case.
+once fn run_base() -> string { "/tmp/avra-listed-${this_process()}-${now_ms()}" }
+
+/// The package `p` laid out in a directory of the case's own and placed in `e`: two modules, a file that is no source,
+/// and a source outside `src`.
+fn placed(e: Engine, case: string) -> string {
+    let root = "${run_base()}/${case}"
+    let _ = make_dirs("${root}/src/inner")
+    let _ = make_dirs("${root}/tools")
+    let _ = write_text("${root}/src/b.av", "export fn f() {}")
+    let _ = write_text("${root}/src/a.av", "use b.{f}\nfn g() { 1 }")
+    let _ = write_text("${root}/src/inner/c.av", "fn h() {}")
+    let _ = write_text("${root}/src/notes.md", "")
+    let _ = write_text("${root}/tools/t.av", "")
+    e.place("p", root)
+    root
+}
+
+/// `verdict`, once every case's directory is gone.
+fn cleared(verdict: string) -> string {
+    let _ = removed_tree(run_base())
+    verdict
+}
+
+spec "package — listed by asking" {
+    then "a package placed and never listed holds the sources below `src`, in byte order" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _root = placed(ctx.engine, "read")
+        let s = P.listing()
+        same(cleared("${s.root}: ${s.paths.join(" ")}"), "src: src/a.av src/b.av src/inner/c.av")
+    }
+    then "an edit inside a file asks neither the listing nor the modules again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _root = placed(ctx.engine, "edited")
+        let _first = P.modules_at("")
+        let before = ctx.engine.worked().length
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/a.av"), "use b.{f}\nfn g() { 2 }")
+        let _again = P.modules_at("")
+        let asked = [q for w in ctx.engine.worked().drop(before) for q in [w.split(".").last()!] if q == "sources" || q == "modules"]
+        same(cleared(if asked.is_empty() { "none" } else { asked.join(", ") }), "none")
+    }
+    then "a listing given stands over the disk's" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _root = placed(ctx.engine, "given")
+        P.list(P.listing() with { paths: ["src/b.av"] })
+        same(cleared(P.listing().paths.join(" ")), "src/b.av")
+    }
+}

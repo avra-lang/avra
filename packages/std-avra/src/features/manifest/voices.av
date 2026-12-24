@@ -1,0 +1,295 @@
+//! THE MANIFEST'S VOICES: the laws a manifest is held to, each a row, its fills read from the rows of `shape.av`.
+use features.manifest.names.{AvraPackageApart, spelled_by_manifest}
+use features.manifest.read.{AvraManifestHolder, rows_in}
+use features.manifest.shape.{
+    AvraManifestKey,
+    AvraManifestRow,
+    AvraManifestSection,
+    AvraManifestSectionName,
+    MANIFEST_SECTIONS,
+    UNREAD_SECTIONS,
+}
+use items.{AvraVoice, voice_kind}
+use voices.{AvraVoiceEdit, AvraVoiceFix, AvraVoiceRow, voice}
+
+/// The one source a witness stands on, where its manifest is what is refused.
+const WITNESS_SOURCE: Map<string, string> = {"src/main.av": "let x = 1\n"}
+
+/// The file a manifest witness is.
+const WITNESS_ENTRY: string = "avra.toml"
+
+@voice
+export const MANIFEST_SYNTAX: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.syntax"),
+    law: "a manifest is `[section]` headers and `key = value` lines, and this line does not read: \${why}",
+    help: "mend the line: what it gives is not read, and neither is what a refused header holds",
+    witness: "[package]\nname = \"app\"\nversion = \"0.1.0\"\ndescription = \"an app\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    golden: "p/avra.toml:4:1: error[manifest.syntax]: a manifest is `[section]` headers and `key = value` lines, and this line does not read: unterminated string\n   |\n 4 | description = \"an app\n   | ^^^^^^^^^^^^^^^^^^^^^\n  = help: mend the line: what it gives is not read, and neither is what a refused header holds",
+}
+
+@voice
+export const MANIFEST_UNREAD: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.unread"),
+    law: "a manifest says only what is read of it, and nothing reads \${what}",
+    help: "\${known}",
+    witness: "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[process.tools]\ngit = { from = \"path\", frobnicate = 1 }\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    golden: "p/avra.toml:6:1: error[manifest.unread]: a manifest says only what is read of it, and nothing reads `frobnicate` of `git` under `[process.tools]`\n   |\n 6 | git = { from = \"path\", frobnicate = 1 }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: it may give `from`, `var`, `default`, `at`, `terminator`",
+}
+
+@voice
+export const MANIFEST_UNFIT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.unfit"),
+    law: "\${what} is \${is}, and `\${given}` is not",
+    help: "write `\${like}`",
+    fix: AvraVoiceFix {
+        description: "write a version of three numbers",
+        edits: [AvraVoiceEdit { from: 33, to: 38, text: "\"0.1.0\"" }],
+    },
+    witness: "[package]\nname = \"app\"\nversion = \"one\"\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    golden: "p/avra.toml:3:1: error[manifest.unfit]: `version` of `[package]` is three numbers, `MAJOR.MINOR.PATCH`, and `\"one\"` is not\n   |\n 3 | version = \"one\"\n   | ^^^^^^^^^^^^^^^\n  = help: write `version = \"0.1.0\"`",
+}
+
+@voice
+export const MANIFEST_OWED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.owed"),
+    law: "\${holder} owes \${keys}, and does not give it",
+    help: "write \${like}",
+    fix: AvraVoiceFix {
+        description: "give the variable that names the tool",
+        edits: [AvraVoiceEdit { from: 77, to: 77, text: ", var = \"CC\"" }],
+    },
+    witness: "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[process.tools]\ncc = { from = \"env\" }\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    golden: "p/avra.toml:6:1: error[manifest.owed]: `cc` under `[process.tools]` owes `var`, the variable that names an `env` tool, and does not give it\n   |\n 6 | cc = { from = \"env\" }\n   | ^^^^^^^^^^^^^^^^^^^^^\n  = help: write `var = \"…\"`",
+}
+
+/// Why a line that does not read, for `why`, is refused.
+export fn unread_line(why: string) -> AvraVoice { MANIFEST_SYNTAX.said({"why": why}) }
+
+/// Why the section `name`, which no row declares, is refused.
+export fn unread_section(name: AvraManifestSectionName) -> AvraVoice {
+    let elsewhere = UNREAD_SECTIONS.find((s) -> name == s.name || name.starts_with("${s.name}."))
+    let known = if elsewhere != null {
+        "avra3 reads no `[${elsewhere!.name}]` today: ${elsewhere!.instead}"
+    } else {
+        "its sections are ${listed(MANIFEST_SECTIONS.map("[${it.name}]"))}"
+    }
+    MANIFEST_UNREAD.said({"what": "a section `[${name}]`", "known": known})
+}
+
+/// Why the key `key`, standing before every section, is refused.
+export fn unsectioned(key: AvraManifestKey) -> AvraVoice {
+    MANIFEST_UNREAD
+        .said(
+            {
+                "what": "`${key}` before any `[section]`",
+                "known": "move it under the section it belongs to: ${listed(MANIFEST_SECTIONS.map("[${it.name}]"))}",
+            },
+        )
+}
+
+/// Why the key `key` of `h`, which no row declares, is refused.
+export fn unread(h: AvraManifestHolder, key: AvraManifestKey) -> AvraVoice {
+    MANIFEST_UNREAD
+        .said(
+            {
+                "what": "`${key}` of ${h.shown}",
+                "known": "it may give ${listed(h.rows().map(it.key))}",
+            },
+        )
+}
+
+/// Why the value of `r` in `h`, for `given` of it, is refused in the manifest of the package named `own`.
+export fn unfit(h: AvraManifestHolder, r: AvraManifestRow, given: string, own: string?) -> AvraVoice {
+    let words = r.kind.words(own)
+    MANIFEST_UNFIT
+        .said(
+            {
+                "what": "`${r.key}` of ${h.shown}",
+                "is": words.said,
+                "given": given,
+                "like": "${r.key} = ${words.like}",
+            },
+        )
+}
+
+/// Why `name` names no row of the section `s`.
+export fn unfit_name(s: AvraManifestSection, name: string) -> AvraVoice {
+    let words = s.rows!.words(null)
+    MANIFEST_UNFIT
+        .said(
+            {
+                "what": "a key of `[${s.name}]`",
+                "is": words.said,
+                "given": name,
+                "like": row_like(s, words.like),
+            },
+        )
+}
+
+/// Why the line of the section `s` named `name`, giving `given`, is no row of it.
+export fn unfit_row(s: AvraManifestSection, name: string, given: string) -> AvraVoice {
+    MANIFEST_UNFIT
+        .said(
+            {
+                "what": "`${name}` of `[${s.name}]`",
+                "is": "a row, `{ key = value }`",
+                "given": given,
+                "like": row_like(s, "\"${name}\""),
+            },
+        )
+}
+
+/// A row of the section `s` named `name`, as one is written: with its first key.
+fn row_like(s: AvraManifestSection, name: string) -> string { "${name} = { ${rows_in(s.name).take(1).map("${it.key} = ${it.kind.words(null).like}").join(", ")} }" }
+
+/// Why `h` is refused for giving none of `owed`.
+export fn ungiven(h: AvraManifestHolder, owed: List<AvraManifestRow>) -> AvraVoice {
+    MANIFEST_OWED
+        .said(
+            {
+                "holder": h.shown,
+                "keys": owed.map("`${it.key}`, ${it.means}").join(", and "),
+                "like": owed.map("`${it.key} = ${it.kind.words(null).like}`").join(" and "),
+            },
+        )
+}
+
+/// `words` in a reader's list, each as code.
+fn listed(words: List<string>) -> string { words.map("`${it}`").join(", ") }
+
+@voice
+export const MANIFEST_ABSENT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.absent"),
+    law: "a row names the directory a package stands in, and `\${path}`, given for `\${name}`, holds no `avra.toml`",
+    help: "point `path` at the directory `\${name}`'s own `avra.toml` stands in, read from this manifest's",
+    witness: "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@x/y\" = { path = \"nowhere\" }\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    golden: "p/avra.toml:6:1: error[manifest.absent]: a row names the directory a package stands in, and `nowhere`, given for `@x/y`, holds no `avra.toml`\n   |\n 6 | \"@x/y\" = { path = \"nowhere\" }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: point `path` at the directory `@x/y`'s own `avra.toml` stands in, read from this manifest's",
+}
+
+@voice
+export const MANIFEST_MISNAMED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.misnamed"),
+    law: "a package is read by the name its own manifest gives it: the one read as `\${name}` calls itself `\${named}`",
+    help: "name it `\"\${named}\"`, or point the row at the package `\${name}` is",
+    fix: AvraVoiceFix {
+        description: "name the package as it names itself",
+        edits: [AvraVoiceEdit { from: 55, to: 61, text: "\"@x/z\"" }],
+    },
+    witness: "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@x/y\" = { path = \"vendor/z\" }\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    witness_manifests: {
+        "@x.y": "[package]\nname = \"@x/z\"\nversion = \"0.1.0\"\n",
+        "@x.z": "[package]\nname = \"@x/z\"\nversion = \"0.1.0\"\n",
+    },
+    golden: "p/avra.toml:6:1: error[manifest.misnamed]: a package is read by the name its own manifest gives it: the one read as `@x/y` calls itself `@x/z`\n   |\n 6 | \"@x/y\" = { path = \"vendor/z\" }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: name it `\"@x/z\"`, or point the row at the package `@x/y` is",
+}
+
+@voice
+export const MANIFEST_CYCLE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.cycle"),
+    law: "a package never depends on itself, by its own row or through others', and every package stands on `@std/prelude`: \${way}",
+    help: "cut one of these rows: move what both sides read into a package both name, and what a package reads of itself needs no row",
+    witness: "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@x/y\" = { path = \"vendor/y\" }\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    witness_manifests: {
+        "@x.y": "[package]\nname = \"@x/y\"\nversion = \"0.1.0\"\n\n[dependencies]\np = { path = \"../..\" }\n",
+    },
+    golden: "p/avra.toml:6:1: error[manifest.cycle]: a package never depends on itself, by its own row or through others', and every package stands on `@std/prelude`: p -> @x/y -> p\n   |\n 6 | \"@x/y\" = { path = \"vendor/y\" }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: cut one of these rows: move what both sides read into a package both name, and what a package reads of itself needs no row",
+}
+
+@voice
+export const MANIFEST_APART: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.apart"),
+    law: "one package stands in one directory: `\${name}` lies where `\${placed_by}` names it, and `\${named_by}` gives it another, `\${path}`",
+    help: "point both rows at one directory, or name the second package otherwise",
+    witness: "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@x/y\" = { path = \"vendor/y\" }\n\"@x/w\" = { path = \"vendor/w\" }\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    witness_manifests: {
+        "@x.w": "[package]\nname = \"@x/w\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@x/y\" = { path = \"../other\" }\n",
+        "@x.y": "[package]\nname = \"@x/y\"\nversion = \"0.1.0\"\n",
+    },
+    golden: "p/avra.toml:7:1: error[manifest.apart]: one package stands in one directory: `@x/y` lies where `p` names it, and `@x/w` gives it another, `../other`\n   |\n 7 | \"@x/w\" = { path = \"vendor/w\" }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: point both rows at one directory, or name the second package otherwise",
+}
+
+/// Why the row naming `name` at `path`, where no manifest stands, is refused.
+export fn absent(name: string, path: string) -> AvraVoice { MANIFEST_ABSENT.said({"name": name, "path": path}) }
+
+/// Why the package read as `name`, calling itself `named`, is refused.
+export fn misnamed(name: string, named: string) -> AvraVoice { MANIFEST_MISNAMED.said({"name": name, "named": named}) }
+
+/// Why a row that comes back to its own package by `way` is refused.
+export fn circular(way: List<string>) -> AvraVoice { MANIFEST_CYCLE.said({"way": way.join(" -> ")}) }
+
+/// Why the package `a`, given two directories, is refused.
+export fn apart(a: AvraPackageApart) -> AvraVoice {
+    MANIFEST_APART
+        .said(
+            {
+                "name": spelled_by_manifest(a.name),
+                "placed_by": spelled_by_manifest(a.placed_by),
+                "named_by": spelled_by_manifest(a.named_by),
+                "path": a.path,
+            },
+        )
+}
+
+/// A header is what each `extern fn` is held to: one that does not read holds nothing.
+@voice
+export const MANIFEST_HEADER_UNREAD: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.header_unread"),
+    law: "the header `\${word}` does not read: \${why}",
+    help: "mend it, or its path from the package's root — an `extern fn` is held to what its header declares",
+    witness: "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[link]\nheaders = [\"c.h\"]\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: {"src/main.av": "extern fn width(n: i32) -> i32\n", "c.h": "int width(int n;\n"},
+    golden: "p/avra.toml:6:1: error[manifest.header_unread]: the header `c.h` does not read: `c.h` does not compile: expected ')'\n   |\n 6 | headers = [\"c.h\"]\n   | ^^^^^^^^^^^^^^^^^\n  = help: mend it, or its path from the package's root — an `extern fn` is held to what its header declares",
+}
+
+/// Why the header `word`, which does not read for `why`, is refused.
+export fn header_unread(word: string, why: string) -> AvraVoice { MANIFEST_HEADER_UNREAD.said({"word": word, "why": why}) }
+
+/// A word of `[link]` names a path or a library, and a hole left empty inside it names another: what a build refuses, and
+/// a check warns of, since whether a variable is set is the machine's.
+@voice
+export const MANIFEST_UNSET: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.unset"),
+    law: "`\${word}` in `\${key}` needs `\${name}`, which is not set, and without it names another thing",
+    help: "set `\${name}` where this is built, or write the word without it — a word that is one hole and no more may go unset",
+    witness: "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[link]\nsearch = [\"\${AVRA_NEVER_SET}/lib\"]\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    golden: "p/avra.toml:6:1: warning[manifest.unset]: `\${AVRA_NEVER_SET}/lib` in `search` needs `AVRA_NEVER_SET`, which is not set, and without it names another thing\n   |\n 6 | search = [\"\${AVRA_NEVER_SET}/lib\"]\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: set `AVRA_NEVER_SET` where this is built, or write the word without it — a word that is one hole and no more may go unset",
+}
+
+/// Why the link word `word` of `key`, whose hole `name` nothing fills, names nothing.
+export fn hole_unset(word: string, key: string, name: string) -> AvraVoice { MANIFEST_UNSET.said({"key": key, "name": name, "word": word}) }
+
+/// A library is linked from a directory that holds it: a name no directory answers is a machine that lacks it, or a word
+/// misspelt. A build alone says it, since which directories a linker looks in is the machine's.
+@voice
+export const MANIFEST_NO_LIBRARY: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("manifest.no_library"),
+    law: "`libs` names the library `\${name}`, and no directory this machine links from holds it",
+    help: "install it, mend its name, or name the directory it stands in under `[link] search`",
+    witness: "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[link]\nlibs = [\"nosuch\"]\n",
+    witness_entry: WITNESS_ENTRY,
+    witness_files: WITNESS_SOURCE,
+    witness_unlinked: ["nosuch"],
+    golden: "p/avra.toml:6:1: error[manifest.no_library]: `libs` names the library `nosuch`, and no directory this machine links from holds it\n   |\n 6 | libs = [\"nosuch\"]\n   | ^^^^^^^^^^^^^^^^^\n  = help: install it, mend its name, or name the directory it stands in under `[link] search`",
+}
+
+/// Why the library `name`, which no directory holds, cannot be linked.
+export fn no_library(name: string) -> AvraVoice { MANIFEST_NO_LIBRARY.said({"name": name}) }

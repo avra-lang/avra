@@ -1,0 +1,344 @@
+// What a question ran is read, not part of what it is known by. Two compilers share one store: `top` reads `mid`, which
+// reads the input `leaf`; `side` reads `leaf`. A compiler is the print of each unit of code and what `mid` answers; `mid`
+// runs the unit `mid`, and the unit `rare` only where `leaf` answers `rare`, which it never does.
+use @std.engine.encoding.{Encoded, viewed}
+use ran.{
+    EngineImage,
+    EngineRunsHeld,
+    EngineUnitRuns,
+    EngineUnitsLaid,
+    RAN,
+    all_held,
+    code_print,
+    engine_image,
+    places_told,
+    run_ending,
+    unit_ran,
+    units_laid,
+    words_in,
+}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.hash.{EngineHash}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.engine.unit_list.{EngineUnits}
+use @std.test.{same}
+
+@Encoded
+type Word = { word: string }
+
+/// A compiler: the print of the units `mid`, `side` and `rare` and of the engine's own that close a question, how many units
+/// its table tells ahead of them, and what `mid` puts after what it read.
+type Compiler = { mid: int = 1, side: int = 1, rare: int = 1, engine: int = 1, ahead: int = 0, suffix: string = "" }
+
+fn plain(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+fn definitions(c: Compiler) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "leaf",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Word { word: "leaf" }.saved(),
+            stamp: (_e, _a) -> 1,
+        },
+        EngineDefinition {
+            query: "mid",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _a) -> {
+                unit_ran("mid")
+                let read: string = Word.from_saved(asked(plain("leaf")))?.word ?? ""
+                if read == "rare" { unit_ran("rare") }
+                Word { word: "${read}${c.suffix}" }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "top",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _a) -> Word { word: "top ${Word.from_saved(asked(plain("mid")))!.word}" }.saved(),
+        },
+        EngineDefinition {
+            query: "side",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _a) -> {
+                unit_ran("side")
+                Word { word: "side ${Word.from_saved(asked(plain("leaf")))!.word}" }.saved()
+            },
+        },
+    ]
+}
+
+/// The image of `c`: its units printed, every other none of what it tells.
+fn image(c: Compiler) -> EngineImage {
+    mut print_of: Map<string, int> = {}
+    for i in 0..c.ahead { print_of.set("ahead${i}", 900 + i) }
+    print_of.set("mid", 100 + c.mid)
+    print_of.set("side", 200 + c.side)
+    print_of.set("rare", 300 + c.rare)
+    for i, u in ["recorded", "ran_read", "units_closed", "set_stands", "set_kept"] { print_of.set("Engine@@std.engine/::${u}", 400 + 10 * i + c.engine) }
+    engine_image(print_of, false)
+}
+
+/// One process of `c` over `store`, resuming its frontier where `resume`: what `top` and `side` answer, then what it
+/// worked out, inputs apart.
+fn ran(store: EngineMemoryStore, c: Compiler, resume: bool = false) -> string { ran_by(store, c, image(c), resume) }
+
+/// The same by the image `by`.
+fn ran_by(store: EngineMemoryStore, c: Compiler, by: EngineImage, resume: bool) -> string {
+    ctx engine = Engine.opened(store, definitions(c))
+    ctx.engine.image_played(by)
+    if resume { ctx.engine.resumed("demo") }
+    let top = Word.from_saved(asked(plain("top")))!.word
+    let side = Word.from_saved(asked(plain("side")))!.word
+    if resume { ctx.engine.kept_frontier("demo") }
+    "${top}, ${side} | ${ctx.engine.worked().filter(it != "leaf" && !it.starts_with("@std")).join(" ")}"
+}
+
+const A: Compiler = Compiler {}
+
+/// Whether `places`, told and read back, stand where just those are held, and fail with any one of them not, and in a list that
+/// ends before the last.
+fn read_back(places: List<int>) -> bool {
+    let told = places_told(places)
+    let end = (places.last() ?? 0) + 1
+    let held = (all: List<bool>) -> all_held(
+        told,
+        EngineRunsHeld { ends: [all.length], whole: [false] },
+        (_run) -> all,
+    )
+    held([places.contains(i) for i in 0..end]) &&
+        !places.any((lost) -> held([i != lost for i in 0..end])) &&
+        (places.is_empty() || !held([true for _i in 0..end - 1]))
+}
+
+/// Which units of the list kept as `list` are of the image `e` plays, in order.
+fn each_held(e: Engine, list: EngineHash) -> List<bool> {
+    let held = e.list_held(list)!
+    [held
+        .holds(
+            run_ending(held.ends.length, (i) -> held.ends[i] - 1, p),
+            p,
+            (run) -> e.run_held(list, run) ?? [],
+        ) for p in 0..held.ends.last() ?? 0]
+}
+
+/// An image of many units, each printed as `print` says, none where it says none.
+fn many(print: fn(int) -> int?) -> EngineImage {
+    mut print_of: Map<string, int> = {}
+    for i in 0..3000 {
+        let p? = print(i) else { continue }
+        print_of.set("unit${i}", p)
+    }
+    engine_image(print_of, false)
+}
+
+spec "what a question ran" {
+    then "unmoved, a second compiler works nothing out" {
+        let store = memory_store()
+        let _ = ran(store, A)
+        same(ran(store, A), "top leaf, side leaf | ")
+    }
+    then "a unit moved, what ran it is worked out again and nothing that read only what stands" {
+        let store = memory_store()
+        let _ = ran(store, A)
+        same(ran(store, Compiler { mid: 2 }), "top leaf, side leaf | mid")
+    }
+    then "a unit moved and answering otherwise, what read it is worked out too" {
+        let store = memory_store()
+        let _ = ran(store, A)
+        same(ran(store, Compiler { mid: 2, suffix: "!" }), "top leaf!, side leaf | mid top")
+    }
+    then "a unit of the engine's own moved, nothing is worked out: closing a question is no code of it" {
+        let store = memory_store()
+        let _ = ran(store, A)
+        same(ran(store, Compiler { engine: 2 }), "top leaf, side leaf | ")
+    }
+    then "units come ahead of those it ran, and each stands elsewhere in its table: nothing is worked out but what moved" {
+        let store = memory_store()
+        let _ = ran(store, A)
+        same(
+            "${ran(store, Compiler { ahead: 300 })} / ${ran(store, Compiler { ahead: 1, side: 2 })}",
+            "top leaf, side leaf |  / top leaf, side leaf | side",
+        )
+    }
+    then "places told are read back: none, the first, those beside each other, and those far apart" {
+        same(
+            [read_back(p) for p in [[], [0], [0, 1, 2], [127], [128], [3, 131, 260], [5, 300, 17000]]]
+                .map("${it}")
+                .join(" "),
+            "true true true true true true true",
+        )
+    }
+    then "which units of a list stand is asked anew once another image is played" {
+        ctx engine = Engine.opened(memory_store(), definitions(A))
+        ctx.engine.image_played(image(A))
+        ctx.engine.runs_kept(ctx.engine.running_image()!, [0])
+        let list = ctx.engine.list_kept()
+        let own = each_held(ctx.engine, list)
+        ctx.engine.image_played(image(Compiler { mid: 2 }))
+        let other = each_held(ctx.engine, list)
+        same(
+            "${own.all(it)} ${other.filter(!it).length} ${ctx.engine.list_kept() == list}",
+            "true 1 false",
+        )
+    }
+    then "another's list of units gone from the store, no set that tells places in it stands: each is worked out again" {
+        let store = memory_store()
+        let _ = ran(store, A)
+        let list = {
+            ctx engine = Engine.opened(store, definitions(A))
+            ctx.engine.image_played(image(A))
+            ctx.engine.list_kept()
+        }
+        store.blobs.set(store.blobs.get().filter((e) -> e.key != list.spelled()))
+        same(ran(store, Compiler { ahead: 1 }), "top leaf, side leaf | top mid side")
+    }
+    then "another question's unit moved, only that question is worked out again" {
+        let store = memory_store()
+        let _ = ran(store, A)
+        same(ran(store, Compiler { side: 2 }), "top leaf, side leaf | side")
+    }
+    then "a unit its query could reach and did not run moved, nothing is worked out" {
+        let store = memory_store()
+        let _ = ran(store, A)
+        same(ran(store, Compiler { rare: 2 }), "top leaf, side leaf | ")
+    }
+    then "two compilers in turn each find their own answers and never the other's" {
+        let store = memory_store()
+        let b = Compiler { mid: 2, suffix: "!" }
+        let _ = ran(store, A)
+        let _ = ran(store, b)
+        same(
+            "${ran(store, A)} / ${ran(store, b)}",
+            "top leaf, side leaf |  / top leaf!, side leaf | ",
+        )
+    }
+    then "the compiler that kept a frontier takes it up reading no set of what ran, and another works out what it cannot read" {
+        let store = memory_store()
+        let _ = ran(store, A, true)
+        store
+            .blobs
+            .set(store.blobs.get().filter((e) -> EngineQuestion.from_saved(e.value)?.query != RAN))
+        same(
+            "${ran(store, A, true)} / ${ran(store, Compiler { rare: 2 }, true)}",
+            "top leaf, side leaf |  / top leaf, side leaf | top mid side",
+        )
+    }
+    then "an image is named by the key its list of prints is kept under: one print moved, two exchanged or one gone is another image, the order they are told in is none" {
+        ctx engine = Engine.opened(memory_store(), definitions(A))
+        ctx.engine.image_played(engine_image({"a": 1, "b": 2}, false))
+        let own = ctx.engine.running_image()!.print
+        let others: List<Map<string, int>> = [
+            {"a": 1, "b": 3},
+            {"a": 2, "b": 1},
+            {"a": 1},
+            {"b": 2, "a": 1},
+        ]
+        same(
+            "${ctx.engine.list_kept() == own} ${others.map((o) -> "${engine_image(o, false).print == own}").join(" ")}",
+            "true false false false true",
+        )
+    }
+    then "a unit is found by its word, least first, and two of one word are code no print tells" {
+        let chunk = viewed(
+            units_laid(EngineUnits { names: [7, -9, 40, 7, 0], prints: [1, 2, 3, 4, 5] }.ordered()),
+        )
+            .ok()!
+        let laid = words_in(EngineUnitsLaid.names_node(chunk))
+        let prints = words_in(EngineUnitsLaid.prints_node(chunk))
+        same(
+            "${[laid.at(i) for i in 0..5].map("${it}").join(" ")} | ${[prints.at(i) for i in 0..5].map("${it}").join(" ")} | ${[-9, 0, 7, 40, -10, 8, 41].map((w) -> "${laid.place(w) ?? -1}").join(" ")}",
+            "-9 0 7 7 40 | 2 5 0 0 3 | 0 1 2 4 -1 -1 -1",
+        )
+    }
+    then "of another image's list the chunks both hold are told whole, and in the others each unit by its print" {
+        ctx engine = Engine.opened(memory_store(), definitions(A))
+        ctx.engine.image_played(many((i) -> i))
+        let all = [i for i in 0..3000]
+        ctx.engine.runs_kept(ctx.engine.running_image()!, all)
+        let list = ctx.engine.list_kept()
+        // one print moved, one unit gone and one come
+        ctx.engine
+            .image_played(many((i) -> if i == 5 { 9000 } else if i == 1700 { null } else { i }))
+        let held = each_held(ctx.engine, list)
+        let runs = ctx.engine.list_held(list)!.whole
+        same(
+            "${held.length} ${held.filter(!it).length}, chunks ${runs.length > 5}, apart ${runs.filter(!it).length <= 3}",
+            "3000 2, chunks true, apart true",
+        )
+    }
+    then "of its own list a run keeps the prints of the chunks it ran a unit of, and of no other" {
+        let store = memory_store()
+        let c = Compiler { ahead: 3000 }
+        let _ = ran(store, c)
+        let runs = EngineUnitRuns.from_saved(image(c).listed)!
+        same(
+            "${runs.kept.length > 5} ${runs.kept.filter((k) -> store.contains(k)).length <= 2}",
+            "true true",
+        )
+    }
+    then "two compilers in turn over one frontier each find their own answers and never the other's" {
+        let store = memory_store()
+        let b = Compiler { mid: 2, suffix: "!" }
+        let _ = ran(store, A, true)
+        let _ = ran(store, b, true)
+        same(
+            "${ran(store, A, true)} / ${ran(store, b, true)}",
+            "top leaf, side leaf |  / top leaf!, side leaf | ",
+        )
+    }
+    then "a question is owed where it was never worked or its code moved, and not where only what it read may have" {
+        let store = memory_store()
+        let owed = (c: Compiler) -> {
+            ctx engine = Engine.opened(store, definitions(c))
+            ctx.engine.image_played(image(c))
+            ["top", "mid", "side"].filter((q) -> ctx.engine.owed(plain(q))).join(" ")
+        }
+        let never = owed(A)
+        let _ = ran(store, A)
+        same("${never} / ${owed(A)} / ${owed(Compiler { mid: 2 })}", "top mid side /  / mid")
+    }
+}
+
+/// Two compilers whose questions read one another the other way round: `between` reads `two` in both. In the first `one`
+/// reads `between`, and `two` reads the input; in the second, `turned`, `two` reads `one`, and `one` reads the input.
+fn turning(turned: bool) -> List<EngineDefinition> {
+    let reading = (query: string, read: string) -> EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (_e, _a) -> {
+            unit_ran(query)
+            Word { word: "${query} ${Word.from_saved(asked(plain(read)))!.word}" }.saved()
+        },
+    }
+    definitions(A)
+        .filter(it.query == "leaf")
+        .concat(
+            [
+                reading("between", "two"),
+                reading("one", if turned { "leaf" } else { "between" }),
+                reading("two", if turned { "one" } else { "leaf" }),
+            ],
+        )
+}
+
+/// One process of either over `store`: what `query` answers, then what it worked out, inputs apart.
+fn turned_ran(store: EngineMemoryStore, turned: bool, query: string) -> string {
+    ctx engine = Engine.opened(store, turning(turned))
+    let print = if turned { 2 } else { 1 }
+    ctx.engine.image_played(engine_image({"between": 1, "one": 10 + print, "two": 20 + print}, false))
+    let said = Word.from_saved(asked(plain(query)))!.word
+    "${said} | ${ctx.engine.worked().filter(it != "leaf" && !it.starts_with("@std")).join(" ")}"
+}
+
+spec "what a question ran — its code before what it read" {
+    then "a compiler whose questions read one another the other way round takes up the other's store, and asks nothing its own code does not" {
+        let store = memory_store()
+        let first = turned_ran(store, false, "one")
+        same("${first} / ${turned_ran(store, true, "two")}", "one between two leaf | one between two / two one leaf | two one")
+    }
+}

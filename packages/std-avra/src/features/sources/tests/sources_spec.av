@@ -1,0 +1,70 @@
+// A source that gives no text is said, in its cause's words, by a check and by a build, and is quiet once it gives its text.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineFileFault, EngineFileState, EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraSources}
+use tests.package_support.{P, listed_from}
+
+/// The package of an entry and the file at `path`, which stands as `state`.
+fn listed_with(path: string, state: EngineFileState) {
+    let paths = listed_from(["src/main.av", "let n = 1\n"])
+    ctx.engine.standing_as(EnginePlace.Package(P.name).at(path), state)
+    P.list(AvraSources { root: "src", paths: paths.concat([path]) })
+}
+
+/// What a check, then a build of the entry, say of a package whose file at `path` stands so for `fault`.
+fn said_of_fault(path: string, fault: EngineFileFault) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    listed_with(path, EngineFileState { fault: fault })
+    let checked = P.checked().map((s) -> "${s.voice.kind?.word ?? ""} ${s.voice.said}").join(" / ")
+    let built = P.program_refused("src/main.av").map((s) -> s.split("\n").first() ?? "").join(" / ")
+    "${checked} | ${built}"
+}
+
+spec "sources — a file that gives no text" {
+    then "a missing one is said by a check and by a build" {
+        same(
+            said_of_fault("src/other.av", EngineFileFault.Missing),
+            "sources.missing `src/other.av` does not exist | p/src/other.av: error[sources.missing]: `src/other.av` does not exist",
+        )
+    }
+    then "a link to nothing is said as one" {
+        same(
+            said_of_fault("src/other.av", EngineFileFault.Dangling),
+            "sources.dangling `src/other.av` is a link to nothing | p/src/other.av: error[sources.dangling]: `src/other.av` is a link to nothing",
+        )
+    }
+    then "octets that are no text are said with the byte they stop at" {
+        same(
+            said_of_fault("src/other.av", EngineFileFault.NotText(7)),
+            "sources.not_text `src/other.av` is not UTF-8 — byte 7 | p/src/other.av: error[sources.not_text]: `src/other.av` is not UTF-8 — byte 7",
+        )
+    }
+    then "one the machine keeps back is said with the machine's reason" {
+        same(
+            said_of_fault("src/other.av", EngineFileFault.Refused("permission denied")),
+            "sources.refused `src/other.av` can't be read — permission denied | p/src/other.av: error[sources.refused]: `src/other.av` can't be read — permission denied",
+        )
+    }
+    then "one among the tests is said by a check, and by no build of another program" {
+        same(
+            said_of_fault("src/tests/other_spec.av", EngineFileFault.Missing),
+            "sources.missing `src/tests/other_spec.av` does not exist | ",
+        )
+    }
+    then "an empty file is no fault" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = listed_from(["src/other.av", "", "src/main.av", "let n = 1\n"])
+        same("${P.checked().length}", "0")
+    }
+    then "it is said no more once it gives its text" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed_with("src/other.av", EngineFileState { fault: EngineFileFault.Missing })
+        let before = P.checked().length
+        ctx.engine
+            .buffered(EnginePlace.Package(P.name).at("src/other.av"), "export fn f() -> int { 1 }\n")
+        same("${before} ${P.checked().length}", "1 0")
+    }
+}

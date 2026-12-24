@@ -1,0 +1,140 @@
+//! SAVED VALUES: what the engine keeps, read where it lies. A `Saved<T>` is a view of a value and how a whole one is
+//! read; a list is read an item at a time and a map a key at a time, each where it lies. `owned()` is the one decode,
+//! and it is counted — `values_owned`, `octets_owned`, and with `AVRA_ENGINE_OWNED=1` a line a decode on stderr — so a
+//! site that decodes a value whole is seen.
+use @std.io.{env}
+use @std.meta.{sealed}
+
+/// A value of `T`, read where it lies: what it answers, its view, and how a whole one is read from it.
+@sealed
+export type Saved<T> = { of: string, view: EngineView, whole: fn(EngineView) -> Result<T, EngineBroken> }
+
+/// The value `view` lies as, the answer of `of`, read whole by `whole` only where it is owned.
+export fn saved_at<T>(
+    of: string,
+    view: EngineView,
+    whole: fn(EngineView) -> Result<T, EngineBroken>,
+) -> Saved<T> {
+    Saved { of: of, view: view, whole: whole }
+}
+
+impl Saved<T> {
+    /// The value, decoded whole: the one copy, counted.
+    fn owned() -> T { held(self.decoded()) }
+
+    /// That, or what of its octets does not read back.
+    fn decoded() -> Result<T, EngineBroken> {
+        owned_counted(self.of, self.view.length)
+        (self.whole)(self.view)
+    }
+}
+
+/// A list of `T`, read where it lies: what it answers, its node, and how one item is read from a slot of it.
+@sealed
+export type SavedList<T> = { of: string, items: EngineView, each: fn(EngineView, int) -> Result<T, EngineBroken> }
+
+/// The list slot `slot` of `node` points at, the answer of `of`, each item read by `each` only where it is asked for.
+export fn saved_list<T>(
+    of: string,
+    node: EngineView,
+    slot: int,
+    each: fn(EngineView, int) -> Result<T, EngineBroken>,
+) -> Result<SavedList<T>, EngineBroken> {
+    SavedList { of: of, items: node.child(slot)?, each: each }
+}
+
+impl SavedList<T> {
+    /// How many items it holds: its header, one load.
+    fn length() -> int { held(self.items.header()) }
+
+    /// Item `i`, read alone.
+    fn at(i: int) -> T {
+        if i < 0 || i >= self.length() { avra_trap(past_end(i, self.length())) }
+        held((self.each)(self.items, i + 1))
+    }
+
+    /// Every item, decoded: the one copy, counted.
+    fn owned() -> List<T> {
+        owned_counted(self.of, self.items.length)
+        [self.at(i) for i in 0..self.length()]
+    }
+}
+
+/// A map, read where it lies: what it answers, its entries in written order, each a record of a key and a value read one
+/// at a time, and whether two keys are one.
+@sealed
+export type SavedMap<K, V> = {
+    of: string,
+    entries: EngineView,
+    key: fn(EngineView, int) -> Result<K, EngineBroken>,
+    value: fn(EngineView, int) -> Result<V, EngineBroken>,
+    same: fn(K, K) -> bool,
+}
+
+/// The map slot `slot` of `node` points at, the answer of `of`, each key and value read only where it is asked for, two
+/// keys one where `same` says so.
+export fn saved_map<K, V>(
+    of: string,
+    node: EngineView,
+    slot: int,
+    key: fn(EngineView, int) -> Result<K, EngineBroken>,
+    value: fn(EngineView, int) -> Result<V, EngineBroken>,
+    same: fn(K, K) -> bool,
+) -> Result<SavedMap<K, V>, EngineBroken> {
+    SavedMap { of: of, entries: node.child(slot)?, key: key, value: value, same: same }
+}
+
+impl SavedMap<K, V> {
+    /// How many entries it holds.
+    fn length() -> int { held(self.entries.header()) }
+
+    /// The value of the entry keyed `k`, read alone: each key is read until one is `k`.
+    fn get(k: K) -> V? {
+        let at? = (0..self.length()).find((i) -> (self.same)(self.key_at(i), k)) else { return null }
+        self.value_at(at)
+    }
+
+    /// Entry `i`'s value.
+    fn value_at(i: int) -> V { held((self.value)(self.entry(i), 1)) }
+
+    /// Entry `i`'s key.
+    fn key_at(i: int) -> K { held((self.key)(self.entry(i), 0)) }
+
+    /// Entry `i`'s record.
+    fn entry(i: int) -> EngineView { held(self.entries.child(i + 1)) }
+}
+
+/// A value of `octets` decoded whole as the answer of `of`, counted, and said where the census is on.
+fn owned_counted(of: string, octets: int) {
+    owned_values().set(owned_values().get() + 1)
+    owned_octets().set(owned_octets().get() + octets)
+    if owned_traced() { eprintln("Q owned ${of} ${octets}") }
+}
+
+/// How many values this process has decoded whole from where they lie.
+export fn values_owned() -> int { owned_values().get() }
+
+/// How many octets the values this process decoded whole lay in.
+export fn octets_owned() -> int { owned_octets().get() }
+
+once fn owned_values() -> Cell<int> { Cell.new(0) }
+
+once fn owned_octets() -> Cell<int> { Cell.new(0) }
+
+/// Whether each value decoded whole is said on stderr: what it answers and its octets.
+fn owned_traced() -> bool { env(OWNED_SWITCH) ?? "0" != "0" }
+
+/// The variable that switches the census of whole decodes on.
+export const OWNED_SWITCH: string = "AVRA_ENGINE_OWNED"
+
+/// What a read of kept octets answered: a read that finds them lying is the engine's defect. What read back rides a
+/// one-cell list, never a `T?`: `T` may itself be absent.
+fn held<T>(read: Result<T, EngineBroken>) -> T {
+    let whole: List<T> = match read { .Ok(t) -> [t], .Err(_) -> [] }
+    if whole.is_empty() { avra_trap(lying()) }
+    whole[0]
+}
+
+fn lying() -> string { "kept octets do not read back as what was saved" }
+
+fn past_end(i: int, length: int) -> string { "item ${i} of a saved list of ${length}" }

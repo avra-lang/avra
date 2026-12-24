@@ -1,0 +1,455 @@
+//! SCOPES, DEFINITIONS AND REFERENCES: a rule may open a scope, and name the parts of its shape that define a name and
+//! the parts that refer to one. A definition is seen through the whole of its nearest enclosing scope — that scope's
+//! subtree, which is one run of the tree's postorder — so a reference resolves where a definition of its text has a
+//! scope whose run holds it: interval containment, with no scope tree built and none walked.
+use @std.engine.encoding.{Encoded}
+use green.{SyntaxTree}
+use shape.{SyntaxShape}
+use notation.{SyntaxBindsIn}
+use syntax.{columns_of, rule, RuleColumns, syntax}
+use views.{SyntaxKinds, SyntaxPath, slots_of}
+
+/// What a language's rules say about names, rule by rule: whether each opens a scope, and the paths its view reads its
+/// defining parts and its referring parts by.
+export type SyntaxScoping = {
+    /// Each marked rule fact, one list per fact, rule by rule.
+    rules: RuleColumns,
+    defines: List<List<SyntaxPath>>,
+    names: List<List<SyntaxPath>> = [],
+    refers: List<List<SyntaxPath>>,
+    /// For each rule, the paths to the parts what it defines is seen only past.
+    seen_past: List<List<SyntaxPath>> = [],
+    distinct: List<List<SyntaxPath>> = [],
+    apart: List<List<SyntaxPath>> = [],
+    within: List<List<int>> = [],
+    /// For each rule, the rules its node's jump never reaches past: one nearer than any it stands within puts it astray.
+    past: List<List<int>> = [],
+    /// Each operator that binds names on its right side: its token kind, and the names.
+    binds_right: List<SyntaxBinding> = [],
+    /// What each rule binds in the nodes a part of it reaches, where its guards stand.
+    binds_in: List<List<SyntaxBoundIn>>,
+}
+
+impl syntax {
+    /// What this language's rules say about names.
+    fn scoping() -> SyntaxScoping {
+        let k = self.kinds_named()
+        SyntaxScoping {
+            rules: columns_of(self.rules),
+            defines: self.rules.map((r) -> k.paths(r, r.defines)),
+            names: self.rules.map((r) -> k.paths(r, r.names)),
+            refers: self.rules.map((r) -> k.paths(r, r.refers)),
+            seen_past: self.rules.map((r) -> k.paths(r, r.seen_past)),
+            distinct: self.rules.map((r) -> k.paths(r, r.distinct)),
+            apart: self.rules.map((r) -> k.paths(r, r.apart)),
+            within: [[i for i, x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
+            past: [[i for i, x in self.rules if r.ends != null && x.stands_for(r.ends!.past)] for r in self.rules],
+            binds_right: right_bound_by(k, self.rules),
+            binds_in: self.rules.map((r) -> r.binds_in.map((b) -> k.bound_in(r, b))),
+        }
+    }
+
+    /// Why a rule's names are not read: a part it says defines or refers that its shape does not name.
+    fn scope_refusals() -> List<string> {
+        scopes_refused(
+            self.rules.map(it.name),
+            self.rules.map(it.shape),
+            self.rules.map(it.parts_named()),
+        )
+            .concat(
+                [within_nothing(r.name, w) for r in self.rules for w in r.within if !self.rules.any(it.stands_for(w))],
+            )
+            .concat(
+                [bound_in_nothing(r.name, w) for r in self.rules for b in r.binds_in for w in [b.part].concat(b.when.concat(b.unless).map(beside_part)) if !slots_of(r.shape).any(it.name == w)],
+            )
+            .concat(
+                strays_unspoken(
+                    self.rules.map(it.name),
+                    self.rules.map(it.within),
+                    self.rules.map(it.strays),
+                    parse_made(self.start.name, self.rules.map(it.name), self.rules.map(it.shape)),
+                ),
+            )
+    }
+}
+
+impl SyntaxKinds {
+    /// How a view reaches each part of `r` that `names` name.
+    fn paths(r: rule, names: List<string>) -> List<SyntaxPath> { [self.path_of(s) for s in self.rule_slots(r) if names.contains(s.name)] }
+}
+
+/// A name a tree reads: its text, and the node that holds it.
+export type SyntaxNamed = { name: string, at: int }
+
+impl SyntaxTree {
+    /// Each node of a rule that must stand within others standing within none of them — a `return` outside every fn, a
+    /// `break` in a lambda in a loop: one sweep for each such rule the tree holds a node of.
+    fn astray(s: SyntaxScoping) -> List<int> {
+        let strict = [e for e in 0..self.count() for r in [self.rule_of(e)] if r != null && !s.within[r!].is_empty()]
+        [e for r, w in s.within if strict.any((e) -> self.rule_of(e) == r) for past in [s.past.get(r) ?? []] for inner in [self.enclosing([w.contains(i) || past.contains(i) for i in 0..s.within.length])] for e in strict if self.rule_of(e) == r && (inner[e] < 0 || !w.contains(self.rule_of(inner[e])!))]
+    }
+
+    /// Each name a node gives that a sibling of its rule under the same node gave before it — a field declared twice —
+    /// or that the node itself gave before it, where its rule holds the two apart.
+    fn repeated(s: SyntaxScoping) -> List<SyntaxNamed> {
+        [n for p in 0..self.count() for n in self.repeated_under(p, s).concat(self.repeated_within(p, s))]
+    }
+
+    /// The names the node `e` repeats among the parts its rule holds apart, each after the first of its text.
+    fn repeated_within(e: int, s: SyntaxScoping) -> List<SyntaxNamed> {
+        let named = self.named(e, s.apart)
+        [n for i, n in named if named.take(i).any(it.name == n.name)]
+    }
+
+    /// The names the children of `p` repeat, each after the first of its rule and text.
+    fn repeated_under(p: int, s: SyntaxScoping) -> List<SyntaxNamed> {
+        let named = [SyntaxGiven { by: r!, name: n } for c in self.children(p) for r in [self.rule_of(c)] if r != null for n in self.named(c, s.distinct)]
+        [x.name for i, x in named if named.take(i).any(it.by == x.by && it.name.name == x.name.name)]
+    }
+
+    /// Every reference no definition answers from a scope holding it, nor `known` — the names that come from outside.
+    fn unresolved(s: SyntaxScoping, known: fn(string) -> bool) -> List<SyntaxNamed> {
+        unresolved_among(self.resolved(s), known)
+    }
+
+    /// Each reference and the definition it reads: of those of its name whose scope holds it, the innermost — the
+    /// shadowing one; -1 for none. A defining part that is a whole rule defines its own text and each name referred to
+    /// inside it, in the part's own scope; nothing in a template counts but what its holes hold; and what a rule defining
+    /// `after` defines is seen only past its node, unless a scope seen whole holds it.
+    fn resolved(s: SyntaxScoping) -> List<SyntaxResolved> { self.resolved_keeping(s, (_d, _r) -> true) }
+
+    /// `resolved`, of the definitions `keep` allows: asked of each definition's node and the node reading it.
+    fn resolved_keeping(s: SyntaxScoping, keep: fn(int, int) -> bool) -> List<SyntaxResolved> {
+        let inner = self.enclosing(s.rules.scope)
+        let opaque = self.quoted(s)
+        let floor = self.floors_of(s)
+        let parts = [SyntaxScoped {
+            name: n.name,
+            scope: inner[n.at],
+            at: n.at,
+            from: self.seen_from(e, inner[n.at], s),
+            runtime: self.flagged(e, s.rules.runtime),
+        } for e in 0..self.count() if !opaque[e] for n in self.named(e, s.defines)]
+            .concat(
+                [SyntaxScoped { name: n.name, scope: inner[e], at: n.at, declared: true } for e in 0..self.count() if !opaque[e] && !self.member_of(inner[e], inner, s) for n in self.named(e, s.names)],
+            )
+            .concat(
+                [implicit(n, e) for e in 0..self.count() if !opaque[e] for r in [self.rule_of(e)] if r != null for n in s.rules.binds.get(r!) ?? []],
+            )
+            .concat(
+                [SyntaxScoped { name: n, scope: b.at, at: b.at, implicit: true } for e in 0..self.count() if !opaque[e] for b in self.right_bound(e, s.binds_right) for n in b.names],
+            )
+            .concat([implicit(n, e) for i, e in self.bound.at for n in self.bound.of[i]])
+            .concat(self.implicit_in(s, opaque))
+        let defining = self
+            .owners([p.at for p in parts if !p.implicit && self.rule_of(p.at) != null])
+        let refs = [n for e in 0..self.count() if !opaque[e] for n in self.named(e, s.refers)]
+        let defined = parts
+            .concat(
+                [SyntaxScoped { name: r.name, scope: inner[defining[r.at]], at: r.at } for r in refs if defining[r.at] >= 0],
+            )
+            .grouped_by(it.name)
+        [SyntaxResolved {
+            reference: n,
+            definition: d?.at ?? -1,
+            implicit: d?.implicit ?? false,
+            declared: d?.declared ?? false,
+            floored: d == null && seen.any((c) -> self.floored_from(c, n.at, floor)),
+        } for n in refs if defining[n.at] < 0 for seen in [
+            (defined.get(n.name) ?? [])
+                .filter(
+                    (c) -> self.holds(c.scope, n.at) &&
+                        n.at > c.from &&
+                        !self.sealed(c, s) &&
+                        keep(c.at, n.at),
+                ),
+        ] for d in [self.innermost_of(seen.filter((c) -> !self.floored_from(c, n.at, floor)))]]
+    }
+
+    /// The nodes `paths` reach from node `e`.
+    fn along_any(e: int, paths: List<SyntaxPath>) -> List<int> { [x for p in paths for x in self.along(e, p)] }
+
+    /// For each node, the floor nearest it, or -1 for none: a hole is scoped by what stands outside its quote, so the
+    /// search passes from a hole to the quote holding it.
+    fn floors_of(s: SyntaxScoping) -> List<int> {
+        let stop = self
+            .enclosing([f || s.rules.unquoted.get(r) ?? false for r, f in s.rules.floors])
+        let quoting = self.enclosing(s.rules.opaque)
+        mut floor = [-1 for _e in 0..self.count()]
+        for k in 0..self.count() {
+            let e = self.count() - 1 - k
+            let f = stop[e]
+            floor[e] = if f < 0 { -1 } else if self.flagged(f, s.rules.floors) { f } else if quoting[f] < 0 { -1 } else { floor[quoting[f]] }
+        }
+        floor
+    }
+
+    /// Whether the run-time definition `d` is hidden from the reference at `at` by the floor nearest it, `floor` each
+    /// node's nearest, standing between them.
+    fn floored_from(d: SyntaxScoped, at: int, floor: List<int>) -> bool { d.runtime && floor[at] >= 0 && !self.holds(floor[at], d.at) }
+
+    /// Each reference a floor keeps from the run-time definition it would read, and that nothing past the floor answers —
+    /// no definition, nor `known`.
+    fn floored(s: SyntaxScoping, known: fn(string) -> bool) -> List<SyntaxNamed> {
+        floored_among(self.resolved(s), known)
+    }
+
+    /// What a floor hides once this tree is read beside others: each reference under a floor that nothing here answers,
+    /// and each run-time name its outermost level binds — a reference of one tree is floored where another binds it.
+    fn floor_parts(s: SyntaxScoping) -> SyntaxFloorParts {
+        let floor = self.floors_of(s)
+        let opaque = self.quoted(s)
+        let inner = self.enclosing(s.rules.scope)
+        SyntaxFloorParts {
+            under: [r.reference.name for r in self.resolved(s) if r.definition < 0 && floor[r.reference.at] >= 0],
+            bound: [n.name for e in 0..self.count() if !opaque[e] && self.flagged(e, s.rules.runtime) for n in self.named(e, s.defines) if inner[n.at] < 0],
+        }
+    }
+
+    /// Whether the implicit definition `d` is hidden from what it holds: a lambda handed as a call's argument binds its
+    /// own scope, never that call's `it`; an outer call's `it` captured through a lambda inside a larger argument stays
+    /// visible.
+    fn sealed(d: SyntaxScoped, s: SyntaxScoping) -> bool {
+        d.implicit && (self.flagged(d.at, s.rules.seals) || self.expression_seals(d.at, s))
+    }
+
+    /// Whether the whole expression a binder node holds is a sealing rule: an argument's expression is its last node
+    /// child, and the expression wrapper's first node child is what it stands for.
+    fn expression_seals(a: int, s: SyntaxScoping) -> bool {
+        let inner = self.nodes_in(a).last() ?? -1
+        if inner < 0 { return false }
+        let root = self.nodes_in(inner).first() ?? -1
+        root >= 0 && self.flagged(root, s.rules.seals)
+    }
+
+    /// Of `defs`, the one whose scope is smallest — the innermost — and of those the last: a name defined again in one
+    /// scope (`let x = …` twice) is read as the definition nearest before.
+    fn innermost_of(defs: List<SyntaxScoped>) -> SyntaxScoped? {
+        let n = self.count() + 1
+        defs.min_by((d) -> if d.scope < 0 { n } else { self.size(d.scope) } * n + n - d.at)
+    }
+
+    /// For each node, whether it stands in a template: an opaque node is, and so is what it holds, but for what a hole in
+    /// it holds — the nearer of the two decides.
+    fn quoted(s: SyntaxScoping) -> List<bool> {
+        let marks = [o || s.rules.unquoted.get(r) ?? false for r, o in s.rules.opaque]
+        let inner = self.enclosing(marks)
+        [self.flagged(e, s.rules.opaque) || inner[e] >= 0 && self.flagged(inner[e], s.rules.opaque) for e in 0..self.count()]
+    }
+
+    /// For each node, the one of `runs` that holds it — the last given where two do; -1 for none.
+    fn owners(runs: List<int>) -> List<int> {
+        mut owner = [-1 for _e in 0..self.count()]
+        for r in runs {
+            for x in r - self.size(r) + 1..r + 1 { owner[x] = r }
+        }
+        owner
+    }
+
+    /// For each node, the nearest node holding it — its own excepted — of a rule `flags` marks, or -1 for none: one sweep
+    /// from the root down the postorder, a marked node's run closing once the sweep passes its first node.
+    fn enclosing(flags: List<bool>) -> List<int> {
+        mut open: List<int> = []
+        mut inner = [-1 for _e in 0..self.count()]
+        for k in 0..self.count() {
+            let e = self.count() - 1 - k
+            while !open.is_empty() && open.last()! - self.size(open.last()!) + 1 > e { let _ = open.pop() }
+            inner[e] = open.last() ?? -1
+            if self.flagged(e, flags) { open.push(e) }
+        }
+        inner
+    }
+
+    /// Each hole of this template standing in an operand an operator binds names in, by its name, with the names.
+    fn holes_bound(s: SyntaxScoping) -> Map<string, List<string>> {
+        mut out: Map<string, List<string>> = {}
+        for e in 0..self.count() {
+            for b in self.right_bound(e, s.binds_right) {
+                for h in b.at - self.size(b.at) + 1..b.at + 1 { if self.kind(h) == self.hole() { out.set(self.hole_name(h), b.names) } }
+            }
+        }
+        out
+    }
+
+    /// The operands of `e` standing right of an operator that binds names there, each with the names: the first node
+    /// or hole after the operator.
+    fn right_bound(e: int, binds: List<SyntaxBinding>) -> List<SyntaxBinding> {
+        if binds.is_empty() || self.rule_of(e) == null { return [] }
+        let kids = self.children(e)
+        [SyntaxBinding { at: o!, names: found!.names } for i, c in kids for found in [binds.find(it.at == self.kind(c))] if found != null for o in [kids.drop(i + 1).find((x) -> self.rule_of(x) != null || self.kind(x) == self.hole())] if o != null]
+    }
+
+    /// Whether `e` is a node of a rule `flags` marks.
+    /// Each node whose rule `flags` marks, in postorder.
+    fn marked(flags: List<bool>) -> List<int> { [e for e in 0..self.count() if self.flagged(e, flags)] }
+
+    fn flagged(e: int, flags: List<bool>) -> bool {
+        let r? = self.rule_of(e) else { return false }
+        flags[r]
+    }
+
+    /// Whether what is named in the scope `scope` is a member: that scope is one whose rule holds members, or the one
+    /// directly inside such a scope — `inner` each node's scope.
+    fn member_of(scope: int, inner: List<int>, s: SyntaxScoping) -> bool {
+        if scope < 0 { return false }
+        self.flagged(scope, s.rules.members) ||
+            inner[scope] >= 0 && self.flagged(inner[scope], s.rules.members)
+    }
+
+    /// Whether what is defined directly inside the scope `scope` is seen through the whole of it — none where it is -1.
+    fn seen_whole(scope: int, s: SyntaxScoping) -> bool { scope >= 0 && self.flagged(scope, s.rules.whole) }
+
+    /// The node a reference must stand past to see what the node `e` defines in `scope`: `e` itself where its rule defines
+    /// `after` and the scope is not seen whole, else the last node of its `seen_past` parts; -1 where it is seen through the
+    /// whole of its scope.
+    fn seen_from(e: int, scope: int, s: SyntaxScoping) -> int {
+        if self.flagged(e, s.rules.after) && !self.seen_whole(scope, s) { return e }
+        let r? = self.rule_of(e) else { return -1 }
+        self
+            .along_any(e, s.seen_past.get(r) ?? [])
+            .fold(-1, (last, x) -> if x > last { x } else { last })
+    }
+
+    /// Whether the scope `scope` holds `e`: the whole tree, where it is -1; else its run of the postorder.
+    fn holds(scope: int, e: int) -> bool { scope < 0 || scope - self.size(scope) + 1 <= e && e <= scope }
+
+    /// The names node `e` reads by `paths`, as its rule's are listed in them.
+    fn named(e: int, paths: List<List<SyntaxPath>>) -> List<SyntaxNamed> {
+        let r? = self.rule_of(e) else { return [] }
+        [SyntaxNamed { name: self.text_of(c), at: c } for p in paths[r] for c in self.along(e, p)]
+    }
+}
+
+/// Names bound implicitly: where — a node, or an operator's token kind — and the names.
+export type SyntaxBinding = { at: int, names: List<string> }
+
+/// The names each operator of `rules`' tiers binds on its right side, by its token kind among `k`'s.
+fn right_bound_by(k: SyntaxKinds, rules: List<rule>) -> List<SyntaxBinding> {
+    [SyntaxBinding { at: kind, names: t.binds_right } for r in rules for t in r.shape.tiers() if !t.binds_right.is_empty() for kind in k.of(t.names()) if kind >= 0]
+}
+
+/// A definition: its name, the scope it is seen through, the node that holds it, and the node only past which it is seen
+/// — -1 where it is seen through the whole scope.
+type SyntaxScoped = {
+    name: string,
+    scope: int,
+    at: int,
+    from: int = -1,
+    implicit: bool = false,
+    declared: bool = false,
+    runtime: bool = false,
+}
+
+/// A tree's part in what floors hide: the names its floors stand over unanswered, and the run-time names its outermost
+/// level binds.
+@Encoded
+export type SyntaxFloorParts = { under: List<string>, bound: List<string> }
+
+/// A reference, and the node of the definition it reads — -1 for none; `declared` where that definition is a
+/// declaration's name, read through its signature.
+/// `floored` where the definition it would read is a run-time binding a floor between them hides.
+export type SyntaxResolved = {
+    reference: SyntaxNamed,
+    definition: int,
+    implicit: bool = false,
+    declared: bool = false,
+    floored: bool = false,
+}
+
+impl SyntaxResolved {
+    /// Whether it is read through a signature: no definition of its own tree answers it, or a declaration's name does.
+    fn signed() -> bool { self.definition < 0 || self.declared }
+}
+
+// ── voices ──
+
+fn within_nothing(r: string, w: string) -> string { "`${r}` stands within `${w}`, and no rule is named so or plays it" }
+
+fn bound_in_nothing(r: string, part: string) -> string { "in `${r}`, `binds_in` names `${part}`, which is no part of its shape" }
+/// Each rule of `names` a parse makes (`made`) that stands within its `holders` and says nothing, in `strays`, of a node
+/// that does not. A rule no parse makes has no writer to speak to.
+export fn strays_unspoken(
+    names: List<string>,
+    holders: List<List<string>>,
+    strays: List<string>,
+    made: List<bool>,
+) -> List<string> {
+    [unspoken_stray(n) for i, n in names if made[i] && !holders[i].is_empty() && strays[i].is_empty()]
+}
+
+/// Whether a parse makes a node of each rule of `names`, read by `shapes`: the rule `start`, and each one a shape of a
+/// made rule reads. A sublanguage is a syntax of its own, made from its own start. A rule no parse makes is a fill's
+/// alone, spliced where the meaning stage puts it — so one standing astray is the scope pass's defect, never a writer's.
+/// One walk from the start: O(rules + the names their shapes read).
+export fn parse_made(start: string, names: List<string>, shapes: List<SyntaxShape>) -> List<bool> {
+    mut ids: Map<string, int> = {}
+    for i, n in names { ids.set(n, i) }
+    mut made = names.map(it == start)
+    mut reached = [i for i, n in names if n == start]
+    mut at = 0
+    while at < reached.length {
+        for r in shapes[reached[at]].refs() {
+            let j? = ids.get(r) else { continue }
+            if made[j] { continue }
+            made[j] = true
+            reached.push(j)
+        }
+        at = at + 1
+    }
+    made
+}
+
+fn unspoken_stray(r: string) -> string { "`${r}` stands within others, and says nothing of a node that does not — give it `strays`" }
+
+fn names_no_part(r: string, part: string) -> string { "`${r}` names `${part}` among its names, and its shape reads no part by that name" }
+
+/// Each part named among a rule's names — `parts`, rule by rule — that the rule's shape does not read.
+export fn scopes_refused(names: List<string>, shapes: List<SyntaxShape>, parts: List<List<string>>) -> List<
+    string,
+> {
+    [names_no_part(names[r], p) for r in 0..names.length for p in parts[r] if !slots_of(shapes[r]).any(it.name == p)]
+}
+
+/// A name a node gives, and the rule `by` of the node giving it.
+type SyntaxGiven = { by: int, name: SyntaxNamed }
+
+/// The name `n` the node `e` defines without writing it, in scope over `e` alone.
+fn implicit(n: string, e: int) -> SyntaxScoped { SyntaxScoped { name: n, scope: e, at: e, implicit: true } }
+
+/// Of the references `found` resolves, each no definition answers from a scope holding it, nor `known`.
+export fn unresolved_among(found: List<SyntaxResolved>, known: fn(string) -> bool) -> List<
+    SyntaxNamed,
+> {
+    [r.reference for r in found if r.definition < 0 && !r.floored && !known(r.reference.name)]
+}
+
+/// Of the references `found` resolves, each a floor keeps from the run-time definition it would read, and that nothing
+/// past the floor answers — no definition, nor `known`.
+export fn floored_among(found: List<SyntaxResolved>, known: fn(string) -> bool) -> List<SyntaxNamed> {
+    [r.reference for r in found if r.floored && !known(r.reference.name)]
+}
+
+/// Names a node binds in what a part of it reaches: the part's paths, the names, the guards that must stand and those
+/// that may not.
+type SyntaxBoundIn = { parts: List<SyntaxPath>, names: List<string>, when: List<SyntaxPath>, unless: List<SyntaxPath> }
+
+impl SyntaxKinds {
+    /// How a node of `r` reaches what `b` binds names in, and the guards it binds them under.
+    fn bound_in(r: rule, b: SyntaxBindsIn) -> SyntaxBoundIn {
+        SyntaxBoundIn {
+            parts: self.paths(r, [b.part]),
+            names: b.names,
+            when: [p for w in b.when for p in self.part_beside(r, w)],
+            unless: [p for w in b.unless for p in self.part_beside(r, w)],
+        }
+    }
+}
+
+impl SyntaxTree {
+    /// The implicit definitions nodes make where their holder's rule binds names in them and its guards stand.
+    fn implicit_in(s: SyntaxScoping, opaque: List<bool>) -> List<SyntaxScoped> {
+        if s.binds_in.all(it.is_empty()) { return [] }
+        let near = self.near()
+        [implicit(n, a) for e in 0..self.count() if !opaque[e] for r in [self.rule_of(e)] if r != null for b in s.binds_in[r!] if self.guards_stand(e, b.when, b.unless, near) for p in b.parts for a in self.along(e, p, near) for n in b.names]
+    }
+}

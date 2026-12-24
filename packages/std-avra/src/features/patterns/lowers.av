@@ -1,0 +1,133 @@
+//! WHAT A PATTERN LOWERS TO: whether the value it stands before is one it takes, and the names it binds.
+use @std.ir.{Ins, Layout, Operation, Reg}
+use @std.syntax.{SyntaxLowered}
+use avra.{AvraPattern}
+use layouts.{avra_element}
+use lowers.{AvraLowering, AvraScrutinee, literal, lowering, not_one, unarmed, unindexed}
+
+/// A value asked `is` a pattern: whether the pattern takes it, binding nothing.
+@lowering
+fn tested(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? { cx.ask(e, args)?.took }
+
+/// A name, perhaps ending in `?`: it takes every value, or a present one, and binds it — what it holds, for `?`.
+@lowering
+fn bound_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    let d? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let asked = !cx.nodes(args[1]).is_empty() && cx.asks_for(e, cx.type_of(d))
+    if !s.binds { return cx.present(s.value, asked) }
+    cx.bound.put(d, if asked { cx.held_in(s.value) } else { s.value })
+    cx.truth(true)
+}
+
+/// An `or` of patterns inside another's payload: taken where one of them takes the value, binding as an arm's `or` does.
+@lowering
+fn either_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    let patterns = cx.nodes(args[0])
+    if !s.binds { return cx.alternatives(patterns) }
+    cx.bind_taken(patterns)
+    cx.truth(true)
+}
+
+/// A const: the value is equal to it, as `==` compares two.
+@lowering
+fn const_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    if s.binds { return cx.truth(true) }
+    let held? = cx.operand(e, args[0]) else { return null }
+    if s.type != null && !cx.alike(e, s.type!) { return null }
+    cx.compared(e, Operation.Eq, s.value, held)
+}
+
+/// `null`: the value is absent.
+@lowering
+fn absence_taken(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    if s.binds { return cx.truth(true) }
+    cx.null_compared(e, Operation.Eq, s.value, cx.read_type(e).nullable())
+}
+
+/// `_`: every value.
+@lowering
+fn any_taken(cx: AvraLowering, _e: int, _args: List<SyntaxLowered>) -> Reg? { cx.truth(true) }
+
+/// A list pattern: the list holds as many elements as its patterns — at least as many where a `..` stands — and each
+/// pattern takes the element at its place, counted from the end after the `..`; a `..rest` binds the elements skipped.
+@lowering
+fn list_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    let elem? = avra_element(cx.type_of(e), cx.laying) else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let patterns = cx.nodes(args[0])
+    let spread = cx.nodes(args[1]).first()
+    let lead = if spread == null { patterns.length } else { patterns.filter(it < spread!).length }
+    let shape = AvraListShape {
+        patterns: patterns,
+        lead: lead,
+        open: spread != null,
+        elem: elem,
+        count: cx.elements_in(s.value, elem),
+    }
+    if s.binds {
+        for i, p in patterns { cx.element_bound(e, s, shape, i, p) }
+        let rest? = cx.nodes(args[2]).first() else { return cx.truth(true) }
+        let l? = cx.layout_of(rest) else { return cx.unlaid_at(rest, cx.type_of(rest)) }
+        let skipped? = cx.sliced(s.value, cx.word(lead), cx.element_place(shape, lead), elem, l) else { return null }
+        cx.bound.put(rest, skipped)
+        return cx.truth(true)
+    }
+    let wanted = cx.word(patterns.length)
+    let fits = cx
+        .minted(
+            Layout.Truth,
+            (r) -> Ins
+                .Bin(r, if shape.open { Operation.Ge } else { Operation.Eq }, shape.count, wanted),
+        )
+    cx.chosen(Layout.Truth, fits, (c) -> c.elements_taken(e, s, shape, 0), (c) -> c.truth(false))
+}
+
+/// What a list pattern asks of the list it meets: its element patterns, how many stand before a `..`, whether one
+/// stands, the layout of an element, and the register holding how many elements the list holds.
+type AvraListShape = { patterns: List<int>, lead: int, open: bool, elem: Layout, count: Reg }
+
+export impl AvraLowering {
+    /// The place in the list of the pattern at `i` of `shape`: from the start before a `..`, from the end after it.
+    fn element_place(shape: AvraListShape, i: int) -> Reg {
+        if i < shape.lead { return self.word(i) }
+        let back = self.word(shape.patterns.length - i)
+        self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, shape.count, back))
+    }
+
+    /// Whether the element patterns of `shape` from `i` on each take the element at their place in `s`'s list.
+    fn elements_taken(e: int, s: AvraScrutinee, shape: AvraListShape, i: int) -> Reg {
+        if i >= shape.patterns.length { return self.truth(true) }
+        let held? = self
+            .element_within(e, s.value, self.element_place(shape, i), shape.elem, unindexed(shape.elem.spelled())) else { return self.truth(false) }
+        let took = (self with { scrutinee: s with { value: held } }).lowered(shape.patterns[i]) ?? self
+            .truth(false)
+        if i + 1 >= shape.patterns.length { return took }
+        self
+            .chosen(Layout.Truth, took, (c) -> c.elements_taken(e, s, shape, i + 1), (c) -> c.truth(false))
+    }
+
+    /// The element at the place of the pattern `p`, at `i` of `shape`, bound by it.
+    fn element_bound(e: int, s: AvraScrutinee, shape: AvraListShape, i: int, p: int) {
+        let held? = self
+            .element_within(e, s.value, self.element_place(shape, i), shape.elem, unindexed(shape.elem.spelled())) else { return }
+        let _ = (self with { scrutinee: s with { value: held } }).lowered(p)
+    }
+}
+
+/// A number or a text, as it is written: the value is equal to it — octets to the octets the text spells — and an absent
+/// value is equal to neither.
+@lowering
+fn equal_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    if s.binds { return cx.truth(true) }
+    let numbered = AvraPattern { tree: cx.file.meant.tree, at: e }.number() != null
+    let literal? = (match cx.held_layout(s.value) {
+        .Boxed(.Bytes) if !numbered -> cx.octets_laid(e, literal(cx.text(args[0])).bytes()),
+        rest -> cx.lowered_by(e, if numbered { "const_int" } else { "const_str" }, args),
+    }) else { return null }
+    cx.compared(e, Operation.Eq, s.value, literal)
+}

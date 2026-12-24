@@ -1,0 +1,765 @@
+//! ROWS: every fact a question works out is a row of a typed relation, owned by the question that wrote it. A question
+//! run again replaces its rows as one change. An answer this process did not work out stands for every row under it: its
+//! own and those of each question it rests on, found down the reads the graph keeps, so a relation holds what the
+//! questions asked since the last edit wrote, whichever process worked them out. They are brought back as a relation is
+//! looked at, so a run that looks at none brings none. A relation is read whole or by an indexed field,
+//! and the field's index is a probe.
+use @std.engine.encoding.{EngineWriter, Encoded, shape, writer}
+use @std.derive.{
+    shown_of,
+    show_bool,
+    show_bytes,
+    show_float,
+    show_int,
+    show_list,
+    show_map,
+    show_option,
+    show_result,
+    show_text,
+}
+use @std.engine.hash.{EngineHash, hash}
+use @std.meta.{
+    Code,
+    Declared,
+    Decls,
+    Diagnostic,
+    Field,
+    Named,
+    Stmts,
+    Type as MetaType,
+    as_stmts,
+    beside,
+    literal,
+    name,
+    nothing_made,
+    refuse,
+}
+
+/// A row of a relation: which relation, its bytes, and the key of each indexed field it holds.
+export trait EngineRow {
+    fn row_relation() -> string
+
+    fn row_saved() -> Bytes
+
+    fn row_keys() -> List<EngineHash>
+
+    fn row_terms() -> List<EngineTerm>
+}
+
+/// `@Relation`: a record whose values are rows. `@indexed` on a field gives it an index; `@keyed("a", "b")` on the record
+/// gives one over its fields `a` and `b` together, so a probe names both.
+export trait Relation {
+    /// Generates the record's byte form, its rows' keys, `rows()`, and `where_<field>(v)` for each indexed field —
+    /// `where_<a>_<b>(a, b)` for each key over several.
+    static fn derive(t: MetaType) -> Declared {
+        if !t.variants.is_empty() { return nothing_made([unrecorded(t.name)]) }
+        let saved = Encoded.derive(t)
+        if !saved.problems.is_empty() { return saved }
+        let relation = RelationShape { t: t }
+        Declared {
+            made: saved
+                .made
+                .concat(
+                    [
+                        beside(t, relation.row_impl()),
+                        beside(t, relation.readers()),
+                        beside(t, relation.listing()),
+                    ],
+                ),
+        }
+    }
+
+    /// The marks `Relation` reads: `@indexed`.
+    static fn marks(_t: MetaType) -> List<string> { [INDEXED, UNIFYING] }
+}
+
+/// The annotation giving a relation an index over the fields it names together.
+export fn keyed(_t: MetaType, _first: string, _second: string) {}
+
+const KEYED: string = "keyed"
+
+/// The annotation saying how much of the program a value of the type names — `definition`, `file`, `module`, `package` or
+/// `program`: a question asked with one is asked over that much.
+export fn grain(_t: MetaType, _word: string) {}
+
+/// The mark on a relation's listing, which `collect` gathers.
+export fn relation_listing(_f: Named) {}
+
+/// Every relation the program declares, wherever it stands.
+collect relation_listings: List<EngineRelationListed> = @relation_listing in closure as EngineRelationListed { listing: it } by it.name
+
+/// A relation's listing, as `collect` lists it.
+export type EngineRelationListed = { listing: fn() -> EngineRelationShown }
+
+/// A relation by the name and module its declaration gives, and its rows each shown as a line.
+export type EngineRelationShown = { name: string, module: string, rows: fn() -> List<string> }
+
+impl EngineRelationShown {
+    /// Its whole name: the module it stands in and the name it declares.
+    fn qualified() -> string { "${self.module}.${self.name}" }
+}
+
+/// Every relation the program declares, by name, each with its rows as lines.
+export fn relations_shown() -> List<EngineRelationShown> { [(l.listing)() for l in relation_listings] }
+
+/// The annotation naming what fills a relation: a fn of no arguments whose answer writes every row.
+export fn filled_by(_t: MetaType, _filler: string) {}
+
+const FILLED_BY: string = "filled_by"
+
+/// The mark that indexes a field.
+const INDEXED: string = "indexed"
+
+/// The mark that indexes a field by unification, naming the fn that reads a value's symbols in preorder.
+const UNIFYING: string = "unifying"
+
+/// The names generated code binds: a value looked up by, and the writer of its key.
+const VALUE: string = "row_value"
+
+const KEY_WRITER: string = "row_key_writer"
+
+/// A relation's record, read for what its derive generates.
+type RelationShape = { t: MetaType }
+
+impl RelationShape {
+    fn row_impl() -> Decls {
+        let keys = [quote { ${name(self.t.name)}.${key_name(k)}(..${k.map(quote { self.${it.name} })}) } for k in self.keys()]
+        let terms = [quote { EngineTerm { index: ${literal(self.index_of(f))}, symbols: ${self.symbols_fn(f)}(self.${f.name}) } } for f in self.unified()]
+        quote {
+            impl EngineRow for ${self.t} {
+                fn row_relation() -> string { ${literal(self.relation())} }
+
+                fn row_saved() -> Bytes { self.saved() }
+
+                fn row_keys() -> List<EngineHash> { [..${keys}] }
+
+                fn row_terms() -> List<EngineTerm> { [..${terms}] }
+            }
+        }
+    }
+
+    fn readers() -> Decls {
+        let by_field = [self.key_readers(k) for k in self.keys()]
+            .concat([self.unifying_reader(f) for f in self.unified()])
+        quote {
+            impl ${self.t} {
+                /// Every row of the relation: what fills it asked first, where it names that.
+                static fn rows() -> List<${self.t}> {
+                    ${self.filling()}
+                    [${name(self.t.name)}.from_saved(r)! for r in relation_rows(${literal(self.relation())})]
+                }
+
+                ${by_field}
+            }
+        }
+    }
+
+    /// The key of values of the fields `k` together, and the rows holding them there.
+    fn key_readers(k: List<Field>) -> Decls {
+        let seats = [quote { fn _(${value_name(at)}: ${f.ty}) {} } for at, f in k]
+        let values = [name(value_name(at)) for at, _f in k]
+        let writes = [quote { (${KEY_WRITER}) -> ${shape(f.kind)!.written(name(value_name(at)), name(KEY_WRITER), 0)} } for at, f in k]
+        quote {
+            static fn ${key_name(k)}(..${seats}) -> EngineHash { index_key(${literal("${self.relation()}.${k.map(it.name).join("+")}")}, [..${writes}]) }
+
+            static fn ${"where_${fields_word(k)}"}(..${seats}) -> List<${self.t}> {
+                [${name(self.t.name)}.from_saved(r)! for r in indexed_rows(${name(self.t.name)}.${key_name(k)}(..${values}))]
+            }
+        }
+    }
+
+    /// The rows whose value of the field `f`, a term, could unify with a term asked.
+    fn unifying_reader(f: Field) -> Decls {
+        quote {
+            static fn ${"unifying_${f.name}"}(${VALUE}: ${f.ty}) -> List<${self.t}> {
+                [${name(self.t.name)}.from_saved(r)! for r in unifying_rows(${literal(self.index_of(f))}, ${self.symbols_fn(f)}(${name(VALUE)}))]
+            }
+        }
+    }
+
+    /// The call that fills the relation before it is read: `@filled_by(f)` names `f`; nothing where none is named.
+    fn filling() -> Stmts {
+        let filler? = self.t.annotations.find(it.name == FILLED_BY)?.args?.first() else { return quote {} }
+        quote { let _ = ${unquoted(filler)}() }
+    }
+
+    /// What `collect` gathers of the relation: its name, and its rows each shown as a line, field by field.
+    fn listing() -> Decls {
+        let fields = [quote { ${literal("${f.name} ")} + ${shown_of(f.kind, quote { row.${f} }, 0)} } for f in self.t.fields]
+        quote {
+            @relation_listing
+            fn ${"${self.t.name}_listing"}() -> EngineRelationShown {
+                EngineRelationShown { name: ${literal(self.t.name)}, module: ${literal(self.t.module)}, rows: () -> [[..${fields}].join("  ") for row in ${name(self.t.name)}.rows()] }
+            }
+        }
+    }
+
+    /// The fields indexed by unification.
+    fn unified() -> List<Field> { self.t.fields.filter(it.marks.any(it.name == UNIFYING)) }
+
+    /// The fn the field `f`'s mark names, reading a value's symbols.
+    fn symbols_fn(f: Field) -> string { unquoted(f.marks.find(it.name == UNIFYING)!.args[0]) }
+
+    /// The term index of the field `f`.
+    fn index_of(f: Field) -> string { "${self.relation()}.${f.name}" }
+
+    /// Each key the relation is indexed by: an indexed field alone, and the fields each `@keyed` names together.
+    fn keys() -> List<List<Field>> {
+        let single = [[f] for f in self.t.fields if f.marks.any(it.name == INDEXED)]
+        single
+            .concat(
+                [[f for n in a.args for f in self.t.fields if f.name == unquoted(n)] for a in self.t.annotations if a.name == KEYED],
+            )
+    }
+
+    /// What the relation is known by: its module and its name.
+    fn relation() -> string { "${self.t.module}.${self.t.name}" }
+}
+
+/// An annotation's argument, without the quotes a text literal is spelled in.
+fn unquoted(arg: string) -> string { if arg.starts_with("\"") && arg.ends_with("\"") { arg.substring(1, arg.length - 1) } else { arg } }
+
+fn key_name(k: List<Field>) -> string { "${fields_word(k)}_key" }
+
+/// The fields `k` as one word of a generated name.
+fn fields_word(k: List<Field>) -> string { k.map(it.name).join("_") }
+
+/// The name a generated seat takes the value of the `at`th field of a key by.
+fn value_name(at: int) -> string { "${VALUE}_${at}" }
+
+/// The key values of indexed fields are found by: the fields' names and the values' bytes, hashed.
+export fn index_key(fields: string, writes: List<fn(EngineWriter)>) -> EngineHash {
+    let w = writer()
+    for write in writes { write(w) }
+    w.record(writes.length)
+    hash(fields.bytes().concat(w.finished()))
+}
+
+/// `row`, written by the question being worked out, owned by it.
+export fn fact<R: EngineRow>(row: R) { in_force().noted(fact_of(row)) }
+
+/// `row` as the engine files it: its relation, its bytes, and where it is found.
+export fn fact_of<R: EngineRow>(row: R) -> EngineFact {
+    EngineFact {
+        relation: row.row_relation(),
+        row: row.row_saved(),
+        keys: row.row_keys(),
+        terms: row.row_terms(),
+    }
+}
+
+/// Every row of `relation` in the engine in force.
+export fn relation_rows(relation: string) -> List<Bytes> { in_force().rows_of(relation) }
+
+/// Every row of the term index `index` in the engine in force whose term could unify with the term `symbols`.
+export fn unifying_rows(index: string, symbols: List<EngineSymbol>) -> List<Bytes> { in_force().unifying(index, symbols) }
+
+/// Every row found under `key` in the engine in force.
+export fn indexed_rows(key: EngineHash) -> List<Bytes> { in_force().rows_where(key) }
+
+/// A row as a question writes it: its relation, its bytes, and the key of each of its indexed fields.
+@Encoded
+export type EngineFact = { relation: string, row: Bytes, keys: List<EngineHash>, terms: List<EngineTerm> = [] }
+
+/// A term a row is found by unification under: its index, and its symbols in preorder.
+@Encoded
+export type EngineTerm = { index: string, symbols: List<EngineSymbol> }
+
+/// Where a row is found: its relation whole, or one of its keys.
+enum EngineRowsAt {
+    Whole(relation: string)
+    Keyed(key: EngineHash)
+}
+
+impl EngineFact {
+    /// Where the row is found: its relation whole, and each of its keys.
+    fn places() -> List<EngineRowsAt> {
+        [EngineRowsAt.Whole(self.relation)]
+            .concat([EngineRowsAt.Keyed(k) for k in self.keys])
+            .concat([EngineRowsAt.Keyed(branch_key(t.index, t.symbols)) for t in self.terms])
+            .concat([EngineRowsAt.Keyed(branch_key(t.index, [])) for t in self.terms])
+    }
+}
+
+impl EngineRowsAt {
+    /// The key a read of the place is known by, as a question's is: its low thirty-two high bits are `PLACE_TAG`, so a
+    /// read of a place is told from a read of a question with no lookup.
+    fn key() -> EngineHash {
+        let w = writer()
+        w.text(PLACE)
+        match self { .Whole(r) -> w.text(r), .Keyed(k) -> w.text(k.spelled()) }
+        w.record(2)
+        let h = hash(w.finished())
+        EngineHash { high: ((h.high >> 32) << 32) | PLACE_TAG, low: h.low }
+    }
+}
+
+/// Whether `key` is a place's, as `EngineRowsAt.key` makes one.
+fn is_place_key(key: EngineHash) -> bool { key.high & PLACE_MASK == PLACE_TAG }
+
+/// What a place answers while no row stands there.
+const EMPTY_PLACE: EngineHash = EngineHash { high: 0, low: 0 }
+
+/// What every question that writes a row reads: a place no row is found at. The questions that wrote one are its readers,
+/// and those under which one was written are what rests on it, so the graph's own edges say both and nothing else is kept.
+const WROTE: EngineHash = EngineHash { high: PLACE_TAG, low: 1 }
+
+const PLACE: string = "engine place"
+
+const PLACE_MASK: int = 4294967295
+
+const PLACE_TAG: int = 1513233775
+
+/// One owner's rows at a place, as the place's version counts them: none count nothing.
+fn share(owner: EngineHash, rows: List<Bytes>) -> EngineHash {
+    if rows.is_empty() { return EMPTY_PLACE }
+    let w = writer()
+    w.text(owner.spelled())
+    for r in rows { w.octets(r) }
+    w.list(rows.length)
+    w.record(2)
+    hash(w.finished())
+}
+
+/// `rows` as their octets stand, so what is read of a relation is the rows it holds and nothing else: never which question
+/// was worked out first, or in which process.
+fn in_order(rows: List<Bytes>) -> List<Bytes> { if rows.length < 2 { rows } else { rows.sorted_by(octets_before) } }
+
+/// Whether `a` stands before `b`: a lesser octet where they first part, else the shorter.
+fn octets_before(a: Bytes, b: Bytes) -> bool {
+    let shared = least_of(a.length, b.length)
+    for i in 0..shared { if a.at(i) != b.at(i) { return a.at(i) < b.at(i) } }
+    a.length < b.length
+}
+
+fn xored(a: EngineHash, b: EngineHash) -> EngineHash { EngineHash { high: a.high ^ b.high, low: a.low ^ b.low } }
+
+impl Engine {
+    /// `fact` written by the question being worked out.
+    fn noted(fact: EngineFact) {
+        let making = self.making()
+        if making != null {
+            making!.read(WROTE, EMPTY_PLACE)
+            making!.rows.push(fact)
+        }
+        let frame? = self.frames.get().last() else { return }
+        if frame.rows.get().is_empty() {
+            let graph = self.graph.get()
+            if graph.answer_of(WROTE) == null {
+                graph.answer_learned(WROTE, EMPTY_PLACE, [], true, self.revision.get())
+                if self.rows_borne_known.get() { self.borne_above(graph, graph.placed_at(WROTE)) }
+            }
+            frame.read(WROTE, EMPTY_PLACE)
+        }
+        frame.rows.push(fact)
+    }
+
+    /// The rows of `owner` replaced by `facts`, and what reads a place they stood at or stand at now told.
+    fn owned(owner: EngineHash, facts: List<EngineFact>) {
+        let before = self.places_before(owner)
+        if before.is_empty() && facts.is_empty() { return }
+        let moved = self.rows_put(owner, facts)
+        self.places_told(before.concat(moved))
+    }
+
+    /// Where the rows `owner` wrote before stand; where they were not brought back, each place any kept trace of it wrote,
+    /// for which of them it held is no longer to be told.
+    fn places_before(owner: EngineHash) -> List<EngineRowsAt> {
+        let known = self.owners.get().get(owner)
+        if known != null { return places_of(known!) }
+        let graph = self.graph.get()
+        let place? = graph.place_of(owner) else { return [] }
+        if !graph.answered(place) || self.rows_back.has(place) || !self.bears(place) { return [] }
+        places_of(self.traces_of(owner).flat_map(it.rows))
+    }
+
+    /// `facts` put in place of `owner`'s rows: each place it wrote is written again under its own key alone, so a place
+    /// keeps every other owner's rows untouched and the owner where it first stood. Each place whose version moved.
+    fn rows_put(owner: EngineHash, facts: List<EngineFact>) -> List<EngineRowsAt> {
+        let was = self.owners.get().get(owner) ?? []
+        let now = rows_by_place(facts)
+        let before = self.shares_at(owner, places_of(was).concat(now.keys()))
+        for place in places_of(was) { if !now.has(place) { self.filed_at(place).put(owner, []) } }
+        for place, rows in now { self.filed_at(place).put(owner, rows.get()) }
+        for f in was { for t in f.terms { self.branched(t, -1) } }
+        for f in facts { for t in f.terms { self.branched(t, 1) } }
+        self.owners.put(owner, facts)
+        [place for place, share in before if self.version_moved(place, xored(share, self.share_at(owner, place)))]
+    }
+
+    /// Every row this process holds forgotten, the answers they were written beside standing: what is asked from here on
+    /// brings back the rows under it, so a relation holds what was asked since — an edit, or the end of one program of a run
+    /// over many — whichever process it is. What a question open now has read is asked already.
+    fn rows_forgotten() {
+        if self.owners.get().is_empty() && self.rows_owing.get().is_empty() { return }
+        self.rows_lapsed.set(true)
+        self.owners.set({})
+        self.filed.set({})
+        self.place_versions.set({})
+        self.branches.set({})
+        self.rows_owing.set({})
+        self.rows_back.words.set([])
+        for f in self.frames.get() { for r in f.reads.get() { self.rows_owed(r.question) } }
+    }
+
+    /// What is known by place of the rows brought back forgotten: the graph is another.
+    fn rows_unplaced() {
+        for set in [self.rows_back, self.rows_borne] { set.words.set([]) }
+        self.rows_borne_known.set(false)
+    }
+
+    /// Whether the question at `place`, or one it rests on, wrote a row: told of every place at once, up from what those
+    /// that wrote one read, the first time it is asked, and of each learned after as it is learned.
+    fn bears(place: int) -> bool {
+        if !self.rows_borne_known.get() {
+            self.rows_borne_known.set(true)
+            let graph = self.graph.get()
+            let wrote? = graph.place_of(WROTE) else { return false }
+            self.borne_above(graph, wrote)
+        }
+        self.rows_borne.has(place)
+    }
+
+    /// A row written by or under the question at `place`, so under all that rests on it, each told once.
+    fn borne_above(graph: EngineGraph, place: int) {
+        if !self.rows_borne.put(place) { return }
+        let open = Cell.new([place])
+        while !open.get().is_empty() { for reader in graph.readers_of(popped(open)) { if self.rows_borne.put(reader) { open.push(reader) } } }
+    }
+
+    /// `reads`, the places the question known as `key` was learned to rest on, say whether a row was written under it.
+    fn borne_learned(key: EngineHash, reads: List<int>) {
+        if !self.rows_borne_known.get() { return }
+        let graph = self.graph.get()
+        if reads.any(self.bears) { self.borne_above(graph, graph.placed_at(key)) }
+    }
+
+    /// `trace` taken up as what `q` answers, `found` where it was kept before: its answer held, its rows its own, and what
+    /// it read learned, each read's place looked for once.
+    fn taken_up(q: EngineAsk, definition: EngineDefinition, trace: EngineTrace, found: bool) {
+        let places = self.graph.get().places_at(trace.reads)
+        self.rows_taken_up(q.key, trace, places)
+        self.written_up(q, definition, trace)
+        self.learned(q.key, trace.answer, trace.reads, places, trace.cycle() == null)
+        self.rows_learned(q.key, found)
+    }
+
+    /// The rows of the question known as `key`, about to be taken up as `trace` tells it, before the graph hears of it: those
+    /// of what it reads anew, or no more, told, then its own. What it reads stands at `reads`.
+    fn rows_taken_up(key: EngineHash, trace: EngineTrace, reads: List<int>) {
+        self.rows_exchanged(key, reads)
+        self.owned(key, trace.rows)
+    }
+
+    /// The graph has heard what `key` answers: what stands under it is back where it was worked out here, for each
+    /// question it asked was asked here, and owed where it was found.
+    fn rows_learned(key: EngineHash, found: bool) {
+        let place = self.graph.get().placed_at(key)
+        if found {
+            self.rows_back.drop(place)
+            self.rows_owed(key)
+        } else {
+            let _ = self.rows_back.put(place)
+        }
+    }
+
+    /// Each place written at under a question that `key` read before and reads no more among the places `reads`, or
+    /// reads for the first time, told: a relation read there answers with other rows, though every question `key` reads
+    /// may answer as it did.
+    fn rows_exchanged(key: EngineHash, reads: List<int>) {
+        let graph = self.graph.get()
+        let place? = graph.place_of(key) else { return }
+        if !graph.answered(place) { return }
+        let was = graph.reads_of(place).filter(self.bears)
+        let now = reads.filter(self.bears)
+        if was == now { return }
+        let under: Cell<List<EngineRowsAt>> = Cell.new([])
+        let passed = EnginePlaces {}
+        for r in was.filter((r) -> !now.contains(r)).concat(now.filter((r) -> !was.contains(r))) {
+            self
+                .under_borne(graph, r, passed, (at) -> { under.extend(places_of(self.rows_kept(graph, at))) })
+        }
+        self.places_told(under.get())
+    }
+
+    /// The rows under the question known as `key`, which answers what this process did not work out, owed: brought back as
+    /// a relation is next looked at.
+    fn rows_owed(key: EngineHash) { if !self.rows_owing.get().has(key) { self.rows_owing.put(key, true) } }
+
+    /// Every row owed brought back. One in doubt is owed until it stands. An answer held from the last run moved nothing, so
+    /// nobody is told.
+    fn rows_brought() {
+        if self.rows_owing.get().is_empty() { return }
+        let owing = self.rows_owing.get().keys()
+        self.rows_owing.set({})
+        let graph = self.graph.get()
+        for key in owing {
+            let place? = graph.place_of(key) else { continue }
+            if !graph.stands(place) {
+                self.rows_owed(key)
+                continue
+            }
+            if self.bears(place) { self.under_borne(graph, place, self.rows_back, (at) -> { self.rows_own(graph, at) }) }
+        }
+    }
+
+    /// `met` told each question at or under `root` that wrote a row or rests on one that did, once each, none in `passed`: a
+    /// walk down the reads the graph keeps, along those alone.
+    fn under_borne(graph: EngineGraph, root: int, passed: EnginePlaces, met: fn(int)) {
+        if !passed.put(root) { return }
+        let open = Cell.new([root])
+        while !open.get().is_empty() {
+            let at = popped(open)
+            met(at)
+            for i in 0..graph.read_count(at) {
+                let read = graph.read_at(at, i)
+                if self.rows_borne.has(read) &&
+                    !is_place_key(graph.key_at(read)) &&
+                    passed.put(read) { open.push(read) }
+            }
+        }
+    }
+
+    /// The rows the question at `at` wrote brought back, where this process does not have them.
+    fn rows_own(graph: EngineGraph, at: int) {
+        let key = graph.key_at(at)
+        if !self.owners.get().has(key) {
+            let rows = self.rows_kept(graph, at)
+            if !rows.is_empty() { let _ = self.rows_put(key, rows) }
+        }
+    }
+
+    /// The rows the question at `at` wrote as it answered what is held of it: its trace's that read what its reads answer now,
+    /// for two may answer alike and write otherwise.
+    fn rows_kept(graph: EngineGraph, at: int) -> List<EngineFact> {
+        let wrote? = graph.place_of(WROTE) else { return [] }
+        if !graph.reads(at, wrote) { return [] }
+        let answer = graph.answered_at(at)
+        let made = self.traces_of(graph.key_at(at)).filter(it.answer == answer)
+        let mine = made
+            .find((t) -> t.reads.all((r) -> graph.answer_held(r.question) ?? r.saw == r.saw))
+        (mine ?? made.first())?.rows ?? []
+    }
+
+    /// What `owner`'s rows count for at each of `places`, each once.
+    fn shares_at(owner: EngineHash, places: List<EngineRowsAt>) -> Map<EngineRowsAt, EngineHash> {
+        mut by: Map<EngineRowsAt, EngineHash> = {}
+        for p in places { if !by.has(p) { by.set(p, self.share_at(owner, p)) } }
+        by
+    }
+
+    /// What `owner`'s rows at `place` count for.
+    fn share_at(owner: EngineHash, place: EngineRowsAt) -> EngineHash {
+        let held? = self.filed.get().get(place) else { return EMPTY_PLACE }
+        share(owner, held.get().get(owner) ?? [])
+    }
+
+    /// The version of `place` moved by `by`: whether it is another.
+    fn version_moved(place: EngineRowsAt, by: EngineHash) -> bool {
+        if by == EMPTY_PLACE { return false }
+        let key = place.key()
+        self.place_versions.put(key, xored(self.place_version(key), by))
+        true
+    }
+
+    /// The rows at each of `places` told to be others: what read one is in doubt, and looks again at what the place answers
+    /// once every row owed is back.
+    fn places_told(places: List<EngineRowsAt>) { if !places.is_empty() { self.let_go(places.distinct().map(it.key())) } }
+
+    /// The fold of every owner's rows filed in this process at the place known as `key`.
+    fn place_version(key: EngineHash) -> EngineHash { self.place_versions.get().get(key) ?? EMPTY_PLACE }
+
+    /// What the place known as `key` answers now, every row owed back, and the graph told it.
+    fn place_answer(key: EngineHash) -> EngineHash {
+        if key == WROTE { return EMPTY_PLACE }
+        self.rows_brought()
+        let version = self.place_version(key)
+        let graph = self.graph.get()
+        if graph.answer_of(key) != version { graph.answer_learned(key, version, [], true, self.revision.get()) }
+        version
+    }
+
+    /// A read of `place` by the question being worked out, recorded as a read of a question is: one whose rows move
+    /// after tells it, and its trace holds only while the place answers what it saw.
+    fn place_read(place: EngineRowsAt) {
+        let frames = [self.making(), self.frames.get().last()].filter(it != null)
+        if frames.is_empty() { return self.rows_brought() }
+        let key = place.key()
+        let version = self.place_answer(key)
+        for f in frames { f!.read(key, version) }
+    }
+
+    /// The owners' rows filed at `place`, made where none stood.
+    fn filed_at(place: EngineRowsAt) -> Cell<Map<EngineHash, List<Bytes>>> {
+        let known? = self.filed.get().get(place) else {
+            let made: Cell<Map<EngineHash, List<Bytes>>> = Cell.new({})
+            self.filed.put(place, made)
+            return made
+        }
+        known
+    }
+
+    /// Every row filed at `place`, owner by owner.
+    fn rows_at(place: EngineRowsAt) -> List<Bytes> {
+        let held? = self.filed.get().get(place) else { return [] }
+        held.get().values().flatten()
+    }
+
+    /// Every row of `relation`.
+    fn rows_of(relation: string) -> List<Bytes> { self.read_at(EngineRowsAt.Whole(relation)) }
+
+    /// Every row found under `key`.
+    fn rows_where(key: EngineHash) -> List<Bytes> { self.read_at(EngineRowsAt.Keyed(key)) }
+
+    /// Every row filed at `place`, read by the question being worked out.
+    fn read_at(place: EngineRowsAt) -> List<Bytes> {
+        let was = ran_aside()
+        defer ran_again(was)
+        self.place_read(place)
+        in_order(self.rows_at(place))
+    }
+
+    /// The term `t` filed in its index (`by` 1) or taken out (`by` -1): each branch it passes counts it, and a branch
+    /// no term passes any more is cut from its parent.
+    fn branched(t: EngineTerm, by: int) {
+        mut at = self.root(t.index)
+        at.passing.set(at.passing.get() + by)
+        for i, s in t.symbols {
+            let next = at.kid(s, () -> branch_key(t.index, t.symbols.take(i + 1)))
+            let left = next.passing.get() + by
+            if left <= 0 {
+                at.cut(s)
+                return
+            }
+            next.passing.set(left)
+            at = next
+        }
+    }
+
+    /// The root of the term index `index`, made where none stands.
+    fn root(index: string) -> EngineBranch {
+        let known? = self.branches.get().get(index) else {
+            let made = branch(branch_key(index, []))
+            self.branches.put(index, made)
+            return made
+        }
+        known
+    }
+
+    /// How many branches every term index holds below its root.
+    fn term_branches() -> int { self.branches.get().values().map(it.below()).sum() }
+
+    /// Every row of the term index `index` whose term could unify with `query`: the walk follows a symbol both terms
+    /// take and a variable either takes, never a branch neither could. A variable repeated in a term is read as two, so
+    /// the rows are candidates.
+    fn unifying(index: string, query: List<EngineSymbol>) -> List<Bytes> {
+        let was = ran_aside()
+        defer ran_again(was)
+        self.place_read(EngineRowsAt.Keyed(branch_key(index, [])))
+        let root? = self.branches.get().get(index) else { return [] }
+        in_order(
+            [r for b in root.walked(query, 0) for r in self.rows_at(EngineRowsAt.Keyed(b.key))],
+        )
+    }
+}
+
+/// A branch of a term index: the key of the terms that end there, how many filed terms pass it, and the branch each
+/// next symbol leads to.
+export type EngineBranch = { key: EngineHash, passing: Cell<int>, kids: Cell<Map<EngineSymbol, EngineBranch>> }
+
+/// A branch keyed `key` no term passes yet.
+fn branch(key: EngineHash) -> EngineBranch { EngineBranch { key: key, passing: Cell.new(0), kids: Cell.new({}) } }
+
+impl EngineBranch {
+    /// The branch `s` leads to, made keyed by `key()` where none stands.
+    fn kid(s: EngineSymbol, key: fn() -> EngineHash) -> EngineBranch {
+        let known? = self.kids.get().get(s) else {
+            let made = branch(key())
+            self.kids.put(s, made)
+            return made
+        }
+        known
+    }
+
+    /// The branch `s` leads to, cut with all below it.
+    fn cut(s: EngineSymbol) {
+        mut left = self.kids.get()
+        let _ = left.remove(s)
+        self.kids.set(left)
+    }
+
+    /// How many branches stand below this one.
+    fn below() -> int { self.kids.get().values().map(1 + it.below()).sum() }
+
+    /// The branches below this one whose terms could unify with `query` from its `i`th symbol on.
+    fn walked(query: List<EngineSymbol>, i: int) -> List<EngineBranch> {
+        if i == query.length { return [self] }
+        let s = query[i]
+        if s == .Var { return [w for t in self.subterms(1) for w in t.walked(query, i + 1)] }
+        let kids = self.kids.get()
+        let same = kids.get(s)?.walked(query, i + 1) ?? []
+        let open = kids.get(.Var)?.walked(query, skipped(query, i)) ?? []
+        same.concat(open)
+    }
+
+    /// The branches `owed` whole filed subterms below this one end at.
+    fn subterms(owed: int) -> List<EngineBranch> {
+        if owed == 0 { return [self] }
+        [t for s, b in self.kids.get() for t in b.subterms(owed - 1 + s.arity())]
+    }
+}
+
+/// A symbol of a term in preorder: a made term's head and how many subterms it heads, or a variable.
+@Encoded
+export enum EngineSymbol {
+    Made(head: string, arity: int)
+    Var
+}
+
+impl EngineSymbol {
+    /// How many subterms it heads: none for a variable.
+    fn arity() -> int {
+        match self { .Made(_, n) -> n, .Var -> 0 }
+    }
+}
+
+/// The key of the branch `at` of the term index `index`: the place the rows whose terms end there stand. A term in
+/// preorder is no prefix of another, so a branch a term ends at is no branch another passes.
+fn branch_key(index: string, at: List<EngineSymbol>) -> EngineHash {
+    let w = writer()
+    w.text(index)
+    for s in at { s.written(w) }
+    w.record(at.length + 1)
+    hash(w.finished())
+}
+
+/// Where the subterm of `query` at `i` ends.
+fn skipped(query: List<EngineSymbol>, i: int) -> int {
+    mut owed = 1
+    mut j = i
+    while owed > 0 {
+        owed = owed - 1 + query[j].arity()
+        j = j + 1
+    }
+    j
+}
+
+/// Every place the rows `facts` are found, each once.
+fn places_of(facts: List<EngineFact>) -> List<EngineRowsAt> { [p for f in facts for p in f.places()].distinct() }
+
+/// `facts`' rows by each place they are found, in the order written.
+fn rows_by_place(facts: List<EngineFact>) -> Map<EngineRowsAt, Cell<List<Bytes>>> {
+    mut by: Map<EngineRowsAt, Cell<List<Bytes>>> = {}
+    for f in facts {
+        for place in f.places() {
+            let known? = by.get(place) else {
+                by.set(place, Cell.new([f.row]))
+                continue
+            }
+            known.push(f.row)
+        }
+    }
+    by
+}
+
+fn unrecorded(type_name: string) -> Diagnostic { refuse("`${type_name}` is a relation, so it is a record: its values are rows") }

@@ -1,0 +1,84 @@
+//! WHAT A PROGRAM LINKS WITH: the packages it reaches, and the objects and flags their manifests
+//! name, read through whatever holds those manifests.
+use core.{distinct, flatten}
+use compiler.host.{Manifest, read_manifest}
+use diagnostics.{Diag, SourceFile}
+use @std.c.{BuildTarget, CRefusal}
+use @std.program.address.{SourceFileAddress}
+use @std.program.query_engine.{QueryEngine}
+use @std.text.{text_before}
+
+/// How a link line reads what its packages stand on: a package's manifest, and the world its words' holes are filled in.
+export type LinkRead = { manifest_of: fn(string) -> Manifest?, world: LinkWorld }
+
+/// The packages the program rooted at `package` reaches, in name order.
+export fn program_packages(engine: QueryEngine, package: string) -> List<string> {
+    package_reach(engine, package).packages.sorted_by((a, b) -> text_before(a, b))
+}
+
+/// THE PACKAGES A LINK CARRIES: a package's objects define the externs it declares, so its row rides
+/// only a program that calls one of them — the root package's own always, and every package the
+/// program reaches where no `entry` is named or its program isn't made. The packages are read off the
+/// calls, never off the imports: a module's files reach each other with no import between them, so a
+/// package reached only through a sibling's import is one the import walk never names.
+export fn linked_packages(engine: QueryEngine, package: string, entry: SourceFileAddress?) -> List<
+    string,
+> {
+    let reached = program_packages(engine, package)
+    let e? = entry else { return reached }
+    let called? = externs_called(engine, e) else { return reached }
+    distinct([package].concat([c.file.package_name for c in called if c.external]))
+        .sorted_by((a, b) -> text_before(a, b))
+}
+
+/// Every hole inside a longer `[link]` word of the manifests the program rooted at `package`
+/// stands on that nothing in `world` fills, refused by name — the root's own `[link.raw]` among
+/// its words; `source_of` reads a package's manifest, and a package with none has no holes.
+export fn program_unset_holes(
+    engine: QueryEngine,
+    package: string,
+    source_of: fn(string) -> SourceFile?,
+    world: LinkWorld,
+) -> List<Diag> {
+    flatten(
+        [unset_link_holes_of(() -> s!, read_manifest(s!), p == package, world) for p in program_packages(engine, package) for s in [source_of(p)] if s != null],
+    )
+}
+
+/// The objects and flags the packages the program rooted at `package` links with, read off their
+/// manifests, the packages in name order (`linked_packages`): for a wasm `target`, the objects alone.
+export fn program_link_words(
+    engine: QueryEngine,
+    package: string,
+    read: LinkRead,
+    shared: bool = false,
+    target: BuildTarget = BuildTarget.Host,
+    entry: SourceFileAddress? = null,
+) -> List<string> {
+    let reached = linked_packages(engine, package, entry)
+    if target.wasm() { return flatten([c_object_words(engine, p) for p in reached]) }
+    flatten(
+        [manifest_link_words((read.manifest_of)(p), p == package, read.world, shared)
+            .concat(c_object_words(engine, p)) for p in reached],
+    )
+}
+
+/// THE C A PROGRAM CARRIES, as archives: one for each package it links that has C — what a link in memory searches
+/// after the process linking it, so C that process already carries is never a second copy.
+export fn program_c_archives(engine: QueryEngine, package: string, entry: SourceFileAddress? = null) -> Result<
+    List<string>,
+    CRefusal,
+> {
+    c_archives_of(engine, linked_packages(engine, package, entry))
+}
+
+/// The archive of each of `packages` that has C, in their order; what was refused, where one was.
+export fn c_archives_of(engine: QueryEngine, packages: List<string>) -> Result<
+    List<string>,
+    CRefusal,
+> {
+    .Ok([linked_library(engine, p)? for p in packages if !c_object_words(engine, p).is_empty()])
+}
+
+/// The objects of `package`'s own C.
+fn c_object_words(engine: QueryEngine, package: string) -> List<string> { c_objects(engine, c_package(engine, package)).filter_map(made_path) }

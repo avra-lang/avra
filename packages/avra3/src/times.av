@@ -1,0 +1,440 @@
+//! WHERE A BUILD'S PROCESSOR TIME GOES: every question and every step, summed over the build and every process it
+//! folded in — its forked cores, the child builds of its tools — beside what the children no engine counts took and what
+//! no row names. Each row is the engine's own count, told by the processor's clock; a question is named by the engine, where it was worked out more than once.
+use @std.engine.work.{
+    EngineAlike,
+    EngineCpuMicros,
+    EngineKeyed,
+    EngineShared,
+    EngineSpread,
+    EngineWork,
+    EngineWorkDone,
+    WORKED_IN_CHILD,
+    WORKED_IN_CORE,
+    WORKED_IN_PARENT,
+}
+use @std.engine.moved.{EngineMoved, FIRST_WORKED, came_to}
+use @std.engine.samples.{EngineSampled}
+use @std.engine.graph.{WALKED_NOTED}
+use @std.engine.walked.{EngineWalked}
+use @std.engine.wall.{EngineBuilt, EngineWaited, EngineWallState}
+use @std.engine.wrote.{EngineWrote}
+use @std.path.{file_name}
+use @std.text.{pad_left}
+
+/// The word that asks a command to tell what its steps took.
+export const TIME: string = "--time"
+
+/// What a timed build did, once it ended.
+export type BuildTimes = { done: Cell<EngineWorkDone?> }
+
+/// One row of the table: a query's questions, a step, or a question worked out more than once.
+enum BuildRow {
+    Query(work: EngineWork)
+    Step(work: EngineWork)
+    Reworked(keyed: EngineKeyed)
+    Shared(shared: EngineShared)
+    Moved(moved: EngineMoved)
+    Alike(alike: EngineAlike)
+    Sampled(sampled: EngineSampled)
+    Walked(walked: EngineWalked)
+    Unfolded(micros: EngineCpuMicros)
+    Heaviest(keyed: EngineKeyed)
+    Spread(spread: EngineSpread)
+    Wrote(work: EngineWork)
+}
+
+impl BuildRow {
+    /// The row as the table shows it, its share of `whole`.
+    fn told(whole: EngineCpuMicros) -> string {
+        match self {
+            .Query(w) -> "${seconds(w.micros)} ${share(w.micros, whole)} ${count(w.computed)} ${count(w.found)} ${count(w.recomputed)}  ${w.family()}",
+            .Step(s) -> "${seconds(s.micros)} ${share(s.micros, whole)} ${count(s.computed)}  ${s.of}",
+            .Reworked(k) -> "${seconds(k.wasted())} ${share(k.wasted(), whole)} ${count(k.computed)}  ${shortened(k.named ?? k.of)}",
+            .Shared(s) -> "${seconds(s.micros)} ${share(s.micros, whole)} ${count(s.inputs)} ${count(s.computed)}  ${shortened(s.named ?? s.of)}",
+            .Moved(m) -> "${seconds(m.micros)} ${share(m.micros, whole)} ${pad_left(tenths(m.same_micros, 1000000), 8)}  ${heavy_named(m.told())}",
+            .Alike(a) -> "${seconds(a.wasted())} ${share(a.wasted(), whole)} ${count(a.asked)}  ${shortened(a.first.named ?? a.of)} | ${shortened(a.second?.named ?? a.of)}",
+            .Sampled(s) -> "${seconds(s.micros)} ${share(s.micros, whole)}  ${s.by}  under ${s.family()}",
+            .Walked(w) -> "${thousands(w.told)} ${thousands(w.stood)} ${thousands(w.fell)} ${thousands(w.edges)} ${count(w.moved)} ${count(w.readers)}  ${w.family()}",
+            .Unfolded(m) -> "${seconds(m)} ${share(m, whole)} ${count(1)}  child processes that ran no engine: tools, the C compiler, the linker",
+            .Heaviest(k) -> "${seconds(k.micros)} ${share(k.micros, whole)} ${count(k.computed)} ${pad_left(workers_told(k.by), WORKERS_WIDTH)}  ${heavy_named(k.named ?? k.of)}",
+            .Spread(s) -> "${seconds(s.micros)} ${count(s.count)} ${millis(s.median)} ${millis(s.p90)} ${millis(s.p99)} ${millis(s.most)} ${share(s.top, s.micros)}  ${s.family()}",
+            .Wrote(w) -> "${megabytes(w.wrote.all.octets)} ${share(w.wrote.all.octets, whole)} ${count(w.wrote.all.records)} ${megabytes(w.wrote.answers)} ${megabytes(w.wrote.traces)} ${megabytes(w.wrote.questions)} ${megabytes(w.wrote.beside())}  ${w.family()}",
+        }
+    }
+}
+
+impl BuildTimes {
+    /// No build ended yet.
+    static fn none() -> BuildTimes { BuildTimes { done: Cell.new(null) } }
+
+    /// The build ended, having done `done`.
+    fn ended(done: EngineWorkDone) { self.done.set(done) }
+
+    /// The queries by processor time, then the steps, the questions worked out again, and what was measured against
+    /// what the rows name.
+    fn told() -> string {
+        let done? = self.done.get() else { return "no build ended to time" }
+        let whole = done.cpu
+        let queries = done.work.sorted_by((a, b) -> a.micros > b.micros)
+        let steps = done
+            .steps
+            .filter(it.micros >= LEAST_SHOWN)
+            .sorted_by((a, b) -> a.micros > b.micros)
+        let reworked = done.reworked(REWORK_SHOWN)
+        let shared = done.shared(REWORK_SHOWN)
+        let alike = done.alike(REWORK_SHOWN)
+        let plain = done
+            .sampled
+            .filter(it.micros >= FN_SHOWN)
+            .take(FNS_SHOWN)
+        let wall = done.micros
+        let moved = done
+            .moved
+            .filter(it.by != FIRST_WORKED && it.micros >= MOVED_SHOWN)
+            .sorted_by((a, b) -> a.micros > b.micros)
+            .take(MOVES_SHOWN)
+        [heading("CPU s", "share", ["worked", "found", "again"], "query")]
+            .concat(queries.take(QUERIES_SHOWN).map((w) -> BuildRow.Query(w).told(whole)))
+            .concat(rest(queries.drop(QUERIES_SHOWN), whole))
+            .concat(
+                [
+                    "",
+                    heading(
+                        "CPU s",
+                        "share",
+                        ["same s"],
+                        "why: a query's questions worked out again <- the first read that moved them, and what those answering as they had took",
+                    ),
+                ],
+            )
+            .concat(
+                if moved.is_empty() { ["   none"] } else { moved.map((m) -> BuildRow.Moved(m).told(whole)) },
+            )
+            .concat(["", heading("CPU s", "share", ["runs"], "step")])
+            .concat(steps.map((s) -> BuildRow.Step(s).told(whole)))
+            .concat([BuildRow.Unfolded(done.unfolded).told(whole)])
+            .concat(
+                [
+                    "",
+                    heading(
+                        "wasted",
+                        "share",
+                        ["times"],
+                        "question worked out again over the same reads",
+                    ),
+                ],
+            )
+            .concat(
+                if reworked.is_empty() { ["   none"] } else { reworked.map((k) -> BuildRow.Reworked(k).told(whole)) },
+            )
+            .concat(
+                [
+                    "",
+                    heading(
+                        "CPU s",
+                        "share",
+                        ["reads", "times"],
+                        "one question worked out over different reads: different work under one key",
+                    ),
+                ],
+            )
+            .concat(
+                if shared.is_empty() { ["   none"] } else { shared.map((s) -> BuildRow.Shared(s).told(whole)) },
+            )
+            .concat(
+                [
+                    "",
+                    heading(
+                        "wasted",
+                        "share",
+                        ["ways"],
+                        "one answer worked out from the same reads, asked several ways: a seat the answer never reads",
+                    ),
+                ],
+            )
+            .concat(
+                if alike.is_empty() { ["   none"] } else { alike.map((a) -> BuildRow.Alike(a).told(whole)) },
+            )
+            .concat(
+                [
+                    "",
+                    heading(
+                        "CPU s",
+                        "share",
+                        [],
+                        "a fn's own time, never what it called, under the question worked then: by where the build stood at each hundredth of a second",
+                    ),
+                ],
+            )
+            .concat(
+                if plain.is_empty() { ["   none"] } else { plain.map((s) -> BuildRow.Sampled(s).told(whole)) },
+            )
+            .concat(
+                [
+                    "",
+                    heading(
+                        "CPU s",
+                        "share",
+                        ["times"],
+                        "${pad_left("worked in", WORKERS_WIDTH - 1)}  the heaviest questions, over one set of reads each",
+                    ),
+                ],
+            )
+            .concat(done.heaviest(HEAVIEST_SHOWN).map((k) -> BuildRow.Heaviest(k).told(whole)))
+            .concat(
+                [
+                    "",
+                    "${pad_left("CPU s", 9)} ${["questions", "median ms", "p90 ms", "p99 ms", "most ms"].map(pad_left(it, 8)).join(" ")} ${pad_left("top 1%", 6)}  query: each question's own time",
+                ],
+            )
+            .concat(done.spreads().take(SPREADS_SHOWN).map((s) -> BuildRow.Spread(s).told(whole)))
+            .concat(
+                [
+                    "",
+                    "named ${seconds(done.named())} s of ${seconds(whole)} s measured (${share(done.named(), whole)}); outside every row ${seconds(done.outside)} s, ${seconds(done.outside_folded)} s of it in the cores and child builds",
+                    "wall ${seconds(wall)} s, ${tenths(whole, wall)} cores busy on average; ${done.walked_places} places, ${done.walked_edges} read edges walked",
+                    moved_told(done),
+                ],
+            )
+            .concat(
+                [
+                    "",
+                    "${["told", "stood", "fell", "reads"].map(pad_left(it, 9)).join(" ")} ${["moved", "read by"].map(pad_left(it, 8)).join(" ")}  whose the places walked were, in thousands, from one in ${WALKED_NOTED}: told that something under them may have moved; settled and standing, nothing moved; fallen, an answer they read being another. Counted one by one: its answers that moved, and the places that read one of them and none before",
+                ],
+            )
+            .concat(walked_shown(done.walked).map((w) -> BuildRow.Walked(w).told(whole)))
+            .concat(written_told(done))
+            .concat(walled(done))
+            .join("\n")
+    }
+}
+
+/// What was written to the store, by query and step, the most octets first, and how much of all that was written the rows
+/// name: a build that found everything kept writes nothing.
+fn written_told(done: EngineWorkDone) -> List<string> {
+    let writers = done.writers()
+    let whole = done.wrote.octets
+    let named = writers.fold(EngineWrote {}, (sum, w) -> sum.plus(w.wrote.all))
+    let left = writers.drop(WRITERS_SHOWN).fold(EngineWrote {}, (sum, w) -> sum.plus(w.wrote.all))
+    [
+        "",
+        "${["MB", "share", "records", "answers", "traces", "asked", "beside"].map((h) -> pad_left(h, if h == "share" { 6 } else if h == "records" { 8 } else { 9 })).join(" ")}  written to the store: a query's answers, their traces, the questions as they were asked, and what was kept beside them",
+    ]
+        .concat(writers.take(WRITERS_SHOWN).map((w) -> BuildRow.Wrote(w).told(whole)))
+        .concat(
+            if left.octets == 0 { [] } else { ["${megabytes(left.octets)} ${share(left.octets, whole)} ${count(left.records)}  ${writers.length - WRITERS_SHOWN} more, together"] },
+        )
+        .concat(
+            [
+                "${megabytes(named.octets).trim()} MB named of ${megabytes(whole).trim()} MB written in ${done.wrote.records} records",
+            ],
+        )
+}
+
+/// How many queries and steps that wrote to the store are shown.
+const WRITERS_SHOWN: int = 24
+
+/// `octets` in megabytes, to one decimal.
+fn megabytes(octets: int) -> string { pad_left(tenths(octets, 1048576), 9) }
+
+/// Where the wall went, the builds folded in, and the cores busy over the wall.
+fn walled(done: EngineWorkDone) -> List<string> {
+    [
+        "",
+        "${pad_left("wall s", 9)} ${pad_left("share", 6)} ${pad_left("cores", 8)}  where the wall went: what the first process was doing",
+    ]
+        .concat(
+            done
+                .wall_shares()
+                .map(
+                    (s) -> "${seconds(s.wall)} ${share(s.wall, done.micros)} ${busy(s.busy, s.wall)}  ${state_told(s.state)}",
+                ),
+        )
+        .concat(alone_told(done))
+        .concat(stretches_told(done))
+        .concat(["", "${pad_left("wall s", 9)} ${pad_left("CPU s", 9)} ${pad_left("cores", 8)}  build"])
+        .concat([built_told(EngineBuilt { named: "this build", wall: done.micros, cpu: done.cpu })])
+        .concat(done.builds.map(built_told))
+        .concat(at_once(done))
+        .concat(
+            [
+                "",
+                "cores busy per ${TIMELINE_SECS} s: ${done.busy_by(TIMELINE_SECS * 1000000).map((b) -> tenths(b, TIMELINE_SECS * 1000000)).join(" ")}",
+            ],
+        )
+}
+
+/// How many child builds ran at once while the first process waited for them.
+fn at_once(done: EngineWorkDone) -> List<string> {
+    if done.builds.is_empty() { return [] }
+    let waited = done.waited_on(EngineWaited.ChildBuilds).wall
+    let summed = done.builds.fold(0, (n, b) -> n + b.wall)
+    [
+        "child builds: ${done.builds.length}, their walls summed ${seconds(summed).trim()} s over ${seconds(waited).trim()} s waited for them: ${tenths(summed, [waited, 1].max()!)} at once",
+    ]
+}
+
+/// How often the timeline counts the cores busy, in seconds.
+const TIMELINE_SECS: int = 10
+
+/// A build's row: its wall, its processor time, the cores it kept busy.
+fn built_told(b: EngineBuilt) -> string { "${seconds(b.wall)} ${seconds(b.cpu)} ${busy(b.cpu, b.wall)}  ${file_name(b.named)}" }
+
+/// `cpu` over `wall`, as cores busy.
+fn busy(cpu: EngineCpuMicros, wall: int) -> string { pad_left(tenths(cpu, [wall, 1].max()!), 8) }
+
+/// What a share of the wall was spent doing.
+fn state_told(state: EngineWallState) -> string {
+    match state {
+        .Alone -> "working alone",
+        .Waited(.Cores) -> "waiting on the cores working ahead",
+        .Waited(.ChildBuilds) -> "waiting on child builds",
+        .Waited(.Tools) -> "waiting on tools, the C compiler, the linker",
+        .Unaccounted -> "unaccounted: neither working nor waiting on what it started",
+    }
+}
+
+/// The queries past the shown ones, as one row.
+fn rest(left: List<EngineWork>, whole: EngineCpuMicros) -> List<string> {
+    if left.is_empty() { return [] }
+    let micros = left.fold(0, (n, w) -> n + w.micros)
+    ["${seconds(micros)} ${share(micros, whole)} ${count(left.length)}  queries, the rest together"]
+}
+
+/// How many queries take a row of their own.
+const QUERIES_SHOWN: int = 30
+
+/// How many questions worked out again are shown.
+const REWORK_SHOWN: int = 20
+
+/// The least processor time a fn under a question takes a row for, in microseconds, and how many rows are shown.
+const FN_SHOWN: int = 50000
+const FNS_SHOWN: int = 40
+
+/// How many queries of the walk are shown, and how many of those whose moved answers were read.
+const WALKED_SHOWN: int = 24
+const MOVERS_SHOWN: int = 16
+
+/// How many questions were worked out and what came of them, and how many places read an answer that moved: each of those is
+/// all that telling a moved answer's readers alone would visit.
+fn moved_told(done: EngineWorkDone) -> string {
+    let came = came_to(done.moved)
+    "${came.first + came.same + came.other} questions worked out: ${came.first} for the first time, ${came.same} to the answer they had, ${came.other} to another; ${done.walked.map(it.moved).sum()} answers moved, those of inputs and those found kept among them, and ${done.walked.map(it.readers).sum()} places read one of them directly"
+}
+
+/// The most walked of `rows`, those whose moved answers the most places read, and every other as one row, so the rows shown
+/// add up to the walk.
+fn walked_shown(rows: List<EngineWalked>) -> List<EngineWalked> {
+    let most_read = rows.map(it.readers).filter(it > 0).sorted_by((a, b) -> a > b).take(MOVERS_SHOWN)
+    let least = most_read.last() ?? 0
+    let shown = (i, r) -> i < WALKED_SHOWN || least > 0 && r.readers >= least
+    let rest = [r for i, r in rows if !shown(i, r)]
+    if rest.is_empty() { return rows }
+    let none = EngineWalked { of: "${rest.length} more queries" }
+    [r for i, r in rows if shown(i, r)].concat([rest.fold(none, (sum, r) -> sum.plus(r))])
+}
+
+/// The least processor time a row of why takes, in microseconds, and how many rows are shown.
+const MOVED_SHOWN: int = 50000
+const MOVES_SHOWN: int = 20
+
+/// How many of the heaviest questions are shown.
+const HEAVIEST_SHOWN: int = 25
+
+/// How many queries' spreads are shown.
+const SPREADS_SHOWN: int = 12
+
+/// The width of the kinds of process a question was worked out in.
+const WORKERS_WIDTH: int = 18
+
+/// A kind of process a question is worked out in, and its word.
+type Worker = { bit: int, word: string }
+
+/// Every kind of process a question is worked out in.
+fn workers() -> List<Worker> {
+    [
+        Worker { bit: WORKED_IN_PARENT, word: "parent" },
+        Worker { bit: WORKED_IN_CORE, word: "core" },
+        Worker { bit: WORKED_IN_CHILD, word: "child build" },
+    ]
+}
+
+/// The kinds of process `by` names, joined.
+fn workers_told(by: int) -> string { workers().filter(by & it.bit != 0).map(it.word).join("+") }
+
+/// `micros` in milliseconds, to one decimal.
+fn millis(micros: EngineCpuMicros) -> string { pad_left(tenths(micros, 1000), 8) }
+
+/// The least processor time a step takes a row for, in microseconds.
+const LEAST_SHOWN: int = 100000
+
+/// The widest a question is shown.
+const SHOWN_WIDTH: int = 90
+
+/// A heading over the time, the share, the counts and the name.
+fn heading(time: string, part: string, counts: List<string>, name: string) -> string {
+    "${pad_left(time, 9)} ${pad_left(part, 6)} ${counts.map(pad_left(it, 8)).join(" ")}  ${name}"
+}
+
+fn seconds(micros: EngineCpuMicros) -> string { pad_left(tenths(micros, 1000000), 9) }
+
+fn share(micros: EngineCpuMicros, whole: EngineCpuMicros) -> string { pad_left("${tenths(micros * 100, [whole, 1].max()!)}%", 6) }
+
+/// `n` in thousands, to one decimal.
+fn thousands(n: int) -> string { pad_left(tenths(n, 1000), 9) }
+
+fn count(n: int) -> string { pad_left("${n}", 8) }
+
+/// `shown` cut to the table's width.
+fn shortened(shown: string) -> string { if shown.length <= SHOWN_WIDTH { shown } else { shown.substring(0, SHOWN_WIDTH - 1) + "…" } }
+
+/// `n` in units of `unit`, to one decimal.
+fn tenths(n: int, unit: int) -> string {
+    let whole = if n < 0 { 0 - n } else { n }
+    let t = (whole * 10 + unit / 2) / unit
+    "${if n < 0 && t > 0 { "-" } else { "" }}${t / 10}.${t % 10}"
+}
+
+/// How wide a heaviest question is shown: its name carries what it was asked of.
+const HEAVIEST_WIDTH: int = 240
+
+/// `shown` on one line, cut to `HEAVIEST_WIDTH`.
+fn heavy_named(shown: string) -> string {
+    let flat = shown.replace("\n", " ")
+    if flat.length <= HEAVIEST_WIDTH { flat } else { flat.substring(0, HEAVIEST_WIDTH - 1) + "…" }
+}
+
+/// How many of the first process's own questions and steps the table shows.
+const ALONE_SHOWN: int = 12
+
+/// The least wall a stretch between waits takes to be named, in microseconds.
+const STRETCH_SHOWN: int = 10000000
+
+/// The first process working alone, by query and step: the most wall first.
+fn alone_told(done: EngineWorkDone) -> List<string> {
+    [
+        "",
+        "${pad_left("wall s", 9)} ${pad_left("CPU s", 9)} ${pad_left("runs", 8)}  working alone: the first process's own questions and steps",
+    ]
+        .concat(done.alone.sorted_by((a, b) -> a.wall > b.wall).take(ALONE_SHOWN).map(alone_row))
+}
+
+/// One query's or step's own work: its wall, its processor time, how many ran.
+fn alone_row(w: EngineWork) -> string { "${seconds(w.wall)} ${seconds(w.micros)} ${count(w.computed)}  ${w.family()}" }
+
+/// Each stretch the first process waited on nothing for long, and what it was in.
+fn stretches_told(done: EngineWorkDone) -> List<string> {
+    [
+        "",
+        "stretches of ${STRETCH_SHOWN / 1000000} s or more waiting on nothing, and the most wall in each:",
+    ]
+        .concat(
+            done
+                .gaps
+                .filter(it.to - it.from >= STRETCH_SHOWN)
+                .map(
+                    (g) -> "  ${tenths(g.from, 1000000)}-${tenths(g.to, 1000000)} s: ${g.rows.map((w) -> "${w.family()} ${tenths(w.wall, 1000000)} s (${w.computed})").join("; ")}",
+                ),
+        )
+}

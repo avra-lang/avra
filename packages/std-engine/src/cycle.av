@@ -1,0 +1,328 @@
+//! A CYCLE: questions that ask themselves, solved from the bottom up. A question asked again while it is worked out answers
+//! what it declares a cycle answers, and the outermost one runs again until every question on the cycle agrees: a climb,
+//! its climbers grouped by the frame each rests on. Closed, the cycle is one record of every read any turn made, which
+//! stands or falls whole.
+use @std.engine.encoding.{Encoded}
+use @std.engine.graph.{EngineLearned}
+use @std.engine.hash.{EngineHash}
+
+/// A CYCLE AS ONE VALUE: the questions on it, each with what it answered and every read it made, in order, while the
+/// cycle was solved. Solved again from its bottom it goes the same way exactly while each read outside it answers the
+/// same, so it stands or falls whole: the trace of a question on it reads this and nothing else, and no trace comes
+/// round to itself.
+@Encoded
+@root_form
+type EngineCycle = { members: List<EngineMember> }
+
+/// A question on a cycle, its trace but for what it read — none where only an earlier turn of the climb met it — and its
+/// reads, one on the cycle `ON_CYCLE`.
+@Encoded
+type EngineMember = { question: EngineHash, made: EngineTrace?, reads: List<EngineRead> }
+
+/// What a read of a question on the same cycle saw: nothing final.
+const ON_CYCLE: EngineHash = EngineHash { high: 0, low: 0 }
+
+/// What the key of a cycle is turned by from its blob's hash: one no question's hash meets but by chance.
+const CYCLE_HIGH: int = 5160178934820913367
+const CYCLE_LOW: int = 2407516893345120981
+
+impl EngineHash {
+    /// The key the cycle kept as this blob is known by; and back.
+    fn turned() -> EngineHash { EngineHash { high: self.high ^ CYCLE_HIGH, low: self.low ^ CYCLE_LOW } }
+
+    /// The read of the cycle kept as this blob, which the trace of each question on it makes.
+    fn cycle_read() -> EngineRead { EngineRead { question: self.turned(), saw: self } }
+}
+
+/// A question on a cycle that is not closed: what it answers while the outermost question it rests on climbs, the
+/// group it is of, and what it keeps once the cycle closes.
+type EngineClimber = { question: EngineAsk, answer: EngineHash, group: int, run: EngineRun, micros: int }
+
+/// Climbers that rest on one frame, `rests`: the climb of the first began at the `since`th run; part of the group `into`
+/// once one whose climb held theirs rested further out.
+type EngineGroup = { since: int, rests: int, into: int? = null }
+
+/// The reads one run of a question on an open cycle made, in order, and whether it answered otherwise than it did when met.
+type EngineClimbed = { key: EngineHash, reads: List<EngineRead>, moved: bool }
+
+impl Engine {
+    /// The group of a question done with, its climb begun at the `since`th run, which rests on the frame `rests`: with it
+    /// every climber of that climb resting further in, for what those rest on rests there too.
+    fn grouped(since: int, rests: int) -> int {
+        let group = self.groups.get().length
+        self.groups.push(EngineGroup { since: since, rests: rests })
+        let beneath = self.live_since(since)
+        for g in beneath { if self.groups.get()[g].rests > rests { self.parted(g, group) } }
+        self.live.extend(beneath.filter((g) -> self.groups.get()[g].into == null))
+        self.live.push(group)
+        group
+    }
+
+    /// The live groups whose climb began at the `since`th run or after, live no more.
+    fn live_since(since: int) -> List<int> {
+        let live = self.live.get()
+        mut at = live.length
+        while at > 0 && self.groups.get()[live[at - 1]].since >= since { at = at - 1 }
+        self.live.set(live.slice(0, at))
+        live.slice(at, live.length)
+    }
+
+    /// The runs of the climb from the `since`th on.
+    fn climbed_since(since: int) -> List<EngineClimbed> { self.climbed.get().slice(since, self.climbed.get().length) }
+
+    /// Each question the climb ran from the `since`th run on, a climber no more.
+    fn climbers_gone(since: int) {
+        let _ = self.live_since(since)
+        without(self.climbers, self.climbed_since(since).map(it.key))
+    }
+
+    /// Whether what `run` worked out rests on no frame further out than `at`.
+    fn climbed_at(run: EngineClimbed, at: int) -> bool { self.climber_rests(run.key) ?? at >= at }
+
+    /// The climb whose runs began at `since` ended with the question worked out at the frame `at`: what it worked out that
+    /// rests on no frame further out answers so far no more.
+    fn climb_ended(since: int, at: int) {
+        let beneath = self.climbed_since(since)
+        let keys = [run.key for run in beneath if self.climbed_at(run, at)]
+        let beyond = beneath.filter((run) -> !self.climbed_at(run, at))
+        without(self.climbers, keys)
+        without(self.heads, keys)
+        without(self.carried, keys)
+        self.climbed.set(self.climbed.get().slice(0, since).concat(beyond))
+        for g in self.live_since(since) {
+            let group = self.groups.get()[g]
+            if group.rests >= at { continue }
+            self.groups.set_at(g, group with { since: since })
+            self.live.push(g)
+        }
+    }
+
+    /// The cycle whose runs began at `since` closed, its outermost question, worked out at the frame `at`, answered: kept
+    /// as one record of every read any turn of its climb made, which the trace of each question on it reads and nothing
+    /// else. A question only an earlier turn met is in the record, and answers nothing. One worked out meanwhile that rests
+    /// further out is on another cycle, still open.
+    fn cycle_closed(since: int, at: int) {
+        let runs = self.climbed_since(since).filter((run) -> self.climbed_at(run, at))
+        mut reads: Map<EngineHash, EngineFrame> = {}
+        for run in runs {
+            if !reads.has(run.key) { reads.set(run.key, EngineFrame { asking: null }) }
+            for r in run.reads { reads.get(run.key)!.read(r.question, r.saw) }
+        }
+        let closing = [c! for k in reads.keys() for c in [self.climbers.get().get(k)] if c != null]
+        self.climb_ended(since, at)
+        mut made: Map<EngineHash, EngineTrace> = {}
+        for c in closing { made.set(c.question.key, c.run.trace(c.answer, [], c.micros)) }
+        let cycle = EngineCycle {
+            members: [EngineMember { question: k, made: made.get(k), reads: f.reads.get() } for k, f in reads],
+        }
+        let blob = self.store.kept(cycle.saved())
+        self.store.name(blob.turned(), blob)
+        for c in closing {
+            let _ = self
+                .work_traced(c.question, made.get(c.question.key)! with { reads: [blob.cycle_read()] })
+        }
+        self.cycle_held(cycle, blob)
+    }
+
+    /// `cycle`, kept as `blob`, held as standing, and each question on it answered by it. A CYCLE STANDS WHOLE OR IS SOLVED
+    /// AGAIN WHOLE, as what stands reads only what stands (graph.av): the cycle is known to read what any of its questions read
+    /// outside it, and each of them, as each is known to read the cycle. One only an earlier turn met answers nothing: what it
+    /// read is the cycle's, and nothing stands on it.
+    fn cycle_held(cycle: EngineCycle, blob: EngineHash) {
+        let outside = [r for m in cycle.members for r in m.reads if r.saw != ON_CYCLE]
+        let record = EngineLearned {
+            key: blob.turned(),
+            answer: blob,
+            reads: outside
+                .concat(
+                    [EngineRead { question: m.question, saw: ON_CYCLE } for m in cycle.members if m.made != null],
+                ),
+        }
+        self.fleeting_told(blob.turned(), cycle.members.any((m) -> self.rests_on_run(m.reads)))
+        let graph = self.graph.get()
+        for m in cycle.members { if m.made != null { self.rows_taken_up(m.question, m.made!, graph.places_known(m.reads)) } }
+        let answered = [EngineLearned { key: m.question, answer: m.made!.answer, reads: [blob.cycle_read()] } for m in cycle.members if m.made != null]
+        graph.cycle_learned([record].concat(answered), self.revision.get())
+        self.borne_learned(record.key, graph.places_known(record.reads))
+        for l in answered {
+            self.borne_learned(l.key, graph.places_known(l.reads))
+            self.rows_learned(l.key, true)
+        }
+        for m in cycle.members {
+            let made? = m.made else { continue }
+            let q = self.question_known(m.question)!
+            self.written_up(q, self.defining(q)!, made with { reads: [blob.cycle_read()] })
+        }
+    }
+
+    /// The cycle kept as `blob`.
+    fn cycle_kept(blob: EngineHash) -> EngineCycle? { EngineCycle.from_saved(self.store.blob(blob)?) }
+
+    /// The cycle kept as `blob`, where it stands: every read of every question on it outside it still answers what it
+    /// saw, looked at in the order the question being checked comes to each. One with a question being worked out does
+    /// not: what lies between is on a cycle with it now. Nor does one that look found resting on itself.
+    fn cycle_stood(blob: EngineHash) -> EngineHash? {
+        if self.moved(self.felled.get().get(blob)) { return null }
+        let cycle? = self.cycle_kept(blob) else { return null }
+        mut members: Map<EngineHash, EngineMember> = {}
+        for m in cycle.members { members.set(m.question, m) }
+        let asker = self.checking.get().last()
+        let first = if asker != null && members.has(asker!) { asker! } else { cycle.members.last()!.question }
+        if members.keys().any((k) -> self.open_at(k) != null) { return null }
+        if !self
+            .while_checked(blob.turned(), () -> self.member_stands(first, blob, members, Cell.new({}))) { return null }
+        if !self.apart(cycle) { return null }
+        self.cycle_held(cycle, blob)
+        for m in cycle.members { if m.made != null { self.told(EngineEvent.Found(self.question_known(m.question)!)) } }
+        blob
+    }
+
+    /// Whether `cycle` rests on nothing that rests on it: all it read outside stands, and none of its questions does.
+    fn apart(cycle: EngineCycle) -> bool {
+        let graph = self.graph.get()
+        cycle
+            .members
+            .all(
+                (m) -> (m.made == null || self.held_answer(m.question) == null) &&
+                    m
+                        .reads
+                        .all(
+                            (r) -> r.saw == ON_CYCLE ||
+                                graph.stood_at(graph.placed_at(r.question), r.saw),
+                        ),
+            )
+    }
+
+    /// Whether the question of `members`, those of the cycle kept as `blob`, known as `key` would read what it read, and
+    /// so each it read on the cycle, none in `met` looked at again.
+    fn member_stands(
+        key: EngineHash,
+        blob: EngineHash,
+        members: Map<EngineHash, EngineMember>,
+        met: Cell<Map<EngineHash, bool>>,
+    ) -> bool {
+        if met.get().has(key) { return true }
+        met.put(key, true)
+        let member? = members.get(key) else { return false }
+        if !self.defines(key) { return false }
+        for r in member.reads {
+            let stands = if r.saw == ON_CYCLE { self.member_stands(r.question, blob, members, met) } else { self.holds(r) }
+            if !stands {
+                if r.saw != ON_CYCLE && self.moved(r) { self.felled.put(blob, r) }
+                return false
+            }
+        }
+        true
+    }
+
+    /// Whether the question of `r` is known now, with nothing asked, to answer otherwise than `r` saw.
+    fn moved(r: EngineRead?) -> bool {
+        let read? = r else { return false }
+        if is_place_key(read.question) { return self.place_answer(read.question) != read.saw }
+        let now = self.held_answer(read.question) ?? self.set_inputs.get().get(read.question)
+        now != null && now! != read.saw
+    }
+
+    /// What the question known as `key` itself read where `trace` answered it: on a cycle, its own reads of the record
+    /// the trace names, each of the cycle with what that answered.
+    fn own_reads(key: EngineHash, trace: EngineTrace) -> List<EngineRead> {
+        let cycle? = trace.cycle() else { return trace.reads }
+        let members = self.cycle_kept(cycle)?.members ?? []
+        let reads = members.find(it.question == key)?.reads ?? []
+        [if r.saw != ON_CYCLE { r } else { r with { saw: members.find((m) -> m.question == r.question)?.made?.answer ?? ON_CYCLE } } for r in reads]
+    }
+
+    /// `q` asked again while it is worked out at the frame `at`: a cycle of it and every question worked out since, each
+    /// declaring what it answers there, or the cycle is a defect. It answers what it answers so far.
+    fn met_again(q: EngineAsk, at: int) -> EngineHash {
+        self.declared_from(at)
+        let so_far = self.heads.get().get(q.key)
+        if so_far == null && self.defining(q)?.fixpoint == true { self.heads.put(q.key, self.cycle_value(q)!) }
+        self.store.kept(so_far ?? self.cycle_value(q)!)
+    }
+
+    /// Every question open from the frame `at` in declares what it answers on a cycle, or the cycle is a defect. One
+    /// found to, with all between it and a frame further out, is not asked again as far as that.
+    fn declared_from(at: int) {
+        let frames = self.frames.get()
+        mut i = frames.length - 1
+        while i >= at {
+            let f = frames[i]
+            if f.asking != null && f.declared.get() > i && self.cycle_value(f.asking!) == null {
+                cycle_defect([self.named(m.asking!) for m in frames.drop(at) if m.asking != null])
+            }
+            let next = least_of(f.declared.get(), i) - 1
+            f.declared.set(least_of(f.declared.get(), at))
+            i = next
+        }
+    }
+
+    /// `q` run under `definition`, its first run on a cycle the `since`th. The outermost question of a cycle runs again
+    /// while a question the cycle met answered otherwise than it did when met: from the cycle values up, to the least
+    /// answers every question on it agrees with. One further in is not run again for its own sake, which would climb
+    /// beneath every turn of those around it. Each turn starts over what the last one worked out, knowing what each
+    /// question met answered last; the reads of all turns are kept, for the climb goes the same way only while they all
+    /// answer the same.
+    fn solved(q: EngineAsk, definition: EngineDefinition, since: int) -> EngineRun {
+        let at = self.frames.get().length
+        mut run = self.climbed_by(q, definition, at)
+        mut turns = 0
+        mut from = since
+        while run.rests == at && self.climb_moved(from, at) {
+            turns = turns + 1
+            if turns > LEAST_TURNS { unsettled_defect(q) }
+            for c in self.climbed_since(from) { if c.key != q.key { self.carried.put(c.key, q.key) } }
+            self.climbers_gone(from)
+            from = self.climbed.get().length
+            let again = self.climbed_by(q, definition, UNRESTED)
+            run = again with { rests: least_of(run.rests, again.rests) }
+        }
+        run
+    }
+
+    /// `q` run once. Resting on the frame `outermost` or one further out, its reads are among the climb's, and what it answers
+    /// is what it answers met again.
+    fn climbed_by(q: EngineAsk, definition: EngineDefinition, outermost: int) -> EngineRun {
+        let key = q.key
+        let run = self.recorded(q, () -> (definition.run)(self, q.question.arguments))
+        if run.rests > outermost { return run }
+        let met = self.heads.get().get(key)
+        let moved = met != null && met! != run.bytes
+        if moved { self.heads.put(key, run.bytes) }
+        self.climbed.push(EngineClimbed { key: key, reads: run.reads, moved: moved })
+        run
+    }
+
+    /// Whether a question the climb ran from the `from`th run on, on the cycle of the frame `at`, answered otherwise than
+    /// it did when met.
+    fn climb_moved(from: int, at: int) -> bool {
+        self.climbed_since(from).any((run) -> run.moved && self.climber_rests(run.key) ?? at >= at)
+    }
+
+    /// What `q` answers on a cycle: none where its query declares no cycle value.
+    fn cycle_value(q: EngineAsk) -> Bytes? {
+        let d? = self.definitions.get().get(q.question.query) else { return null }
+        (d.cycle)(self, q.question.arguments)
+    }
+}
+
+/// How many times a least question's cycle is run again before its answer is called unsettled: an answer that only
+/// grows settles within the height of its type's order, and one that does not is a definition's defect.
+const LEAST_TURNS: int = 10000
+
+/// A question asked while it is being worked out, the questions on `route` (each as `named` says it) from it to the asker, where one of them
+/// declares no cycle value: a defect of the asker — a build solves a cycle above the engine (a component's members to a
+/// fixed point in one question), or each question on it declares what a cycle answers.
+fn cycle_defect(route: List<string>) {
+    let through = route.drop(1).join(", ")
+    let way = if through == "" { "while it was being worked out" } else { "through ${through}" }
+    avra_trap(
+        "${route[0]} asked itself ${way}: a question's reads never cycle, unless each question on the cycle declares what a cycle answers",
+    )
+}
+
+fn unsettled_defect(q: EngineAsk) {
+    avra_trap(
+        "`${q.question.query}` is solved least and its answer never settled: a least question's answer only grows as what it reads grows",
+    )
+}

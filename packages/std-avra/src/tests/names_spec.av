@@ -1,0 +1,289 @@
+// Whether every name a file reads is defined: each binding form seen through its own scope and nowhere else, a name
+// nothing defines said where it stands, and a template's names left to the program it makes.
+use @std.test.{same}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use names.{AvraNamed, astray_in, floored_in, repeated_in, undefined_in}
+
+/// The names `text` reads that nothing defines, with where each starts; `outside` answers `print` alone.
+fn missing(text: string) -> string {
+    let found = undefined_in(text, (n) -> n == "print")
+        .map((n: AvraNamed) -> "${n.name}@${n.span.from}")
+        .join(" ")
+    if found == "" { "none" } else { found }
+}
+
+spec "names — each binding form, inside its scope" {
+    then "a parameter, a let, a for, a lambda, an arrow, a comprehension, a trail and a catch" {
+        same(
+            missing(
+                [
+                    "fn f(a: int) -> int {",
+                    "    let b = a",
+                    "    for c in [b] { print(c) }",
+                    "    let g = fn(d: int) { print(d) }",
+                    "    let h = (e) -> e + b",
+                    "    let xs = [x * 2 for x in [1] if x > 0]",
+                    "    xs.map { y -> print(y) }",
+                    "    let r = parse(b) catch z -> z",
+                    "    a",
+                    "}",
+                    "fn parse(v: int) -> int { v }",
+                ]
+                    .join("\n"),
+            ),
+            "none",
+        )
+    }
+    then "a match arm's binder, a select's, and a type's parameters" {
+        same(
+            missing(
+                [
+                    "type Box<T> = { held: T }",
+                    "fn f<U>(o: int?, u: U) -> U {",
+                    "    match o { v? -> print(v), null -> print(0) }",
+                    "    u",
+                    "}",
+                    "impl Box<T> { fn held_of() -> T { self.held } }",
+                ]
+                    .join("\n"),
+            ),
+            "none",
+        )
+    }
+}
+
+spec "names — what an `if` asks" {
+    then "the names a pattern its condition asks `is` binds are seen in its `then`" {
+        same(missing("fn f(o: int?) -> int {\n    if o is v? { return v }\n    0\n}"), "none")
+    }
+    then "and nowhere past the `if`" {
+        same(missing("fn f(o: int?) {\n    if o is v? { print(v) }\n    print(v)\n}"), "v@54")
+    }
+    then "the `else` reads the name it read before, never the binding" {
+        same(missing("fn f(o: int?, v: int) -> int {\n    if o is v? { v } else { v }\n}"), "none")
+    }
+    then "the `else` reads no binding where the name was not defined before" {
+        same(missing("fn f(o: int?) {\n    if o is v? { print(v) } else { print(v) }\n}"), "v@57")
+    }
+    then "a `while` asks `is` and binds in its body, not past the loop" {
+        same(missing("fn f(o: int?) {\n    while o is v? { print(v) }\n    print(v)\n}"), "v@57")
+    }
+    then "an `is` outside an `if` or `while` binds nothing" {
+        same(missing("fn f(o: int?) {\n    let b = o is v?\n    print(v)\n}"), "v@46")
+    }
+    then "a catch's pattern binds in the catch alone" {
+        same(
+            missing(
+                "fn f() {\n    let r = parse(1) catch z -> z\n    print(z)\n}\nfn parse(v: int) -> int { v }",
+            ),
+            "z@53",
+        )
+    }
+}
+
+spec "names — and nowhere else" {
+    then "a for's name after its loop, a lambda's parameter after the lambda, and a let in a block after the block" {
+        same(
+            missing(
+                "fn f() {\n    for c in [1] { print(c) }\n    print(c)\n    let g = fn(d: int) { print(d) }\n    print(d)\n    if true { let k = 1 }\n    print(k)\n}",
+            ),
+            "c@49 d@98 k@137",
+        )
+    }
+    then "a name nothing defines, as a value, a callee, a type, and a record" {
+        same(
+            missing("fn f() -> Nope { let a = gone\n    vanish(1)\n    Rec { x: 1 } }"),
+            "Nope@10 gone@25 vanish@34 Rec@48",
+        )
+    }
+}
+
+spec "names — what is left alone" {
+    then "a field, a method, a named argument, a variant and a record literal's field names are no references" {
+        same(
+            missing(
+                "fn f(p: P) { print(p.x)\n    p.m()\n    print(at: 1)\n    let v = .Some\n    P { x: 1 } }\ntype P = { x: int }",
+            ),
+            "none",
+        )
+    }
+    then "a template's names are the program it makes, and a table's header names its fields" {
+        same(
+            missing(
+                "fn f() { quote { made(unknown) } }\nfn g() { table<R> {\n    a | b\n    1 | 2\n} }\ntype R = { a: int, b: int }",
+            ),
+            "none",
+        )
+    }
+    then "an empty file, and the types the language owns" {
+        same(
+            "${missing("")} ${missing("fn f(a: List<int>, b: Map<string, Bytes>) -> Result<i32, Self> { a }")}",
+            "none none",
+        )
+    }
+}
+
+spec "names — a template's holes" {
+    then "a hole reads the program's names; in a matched template it binds them, seen in the arm" {
+        same(
+            missing(
+                [
+                    "fn f(t: int, s: int) {",
+                    "    let q = quote { g(\${t}, \${u}) }",
+                    "    match s { quote { let \${x} = \${v} } if print(x) -> print(v), _ -> print(y) }",
+                    "}",
+                ]
+                    .join("\n"),
+            ),
+            "u@53 y@135",
+        )
+    }
+}
+
+spec "names — given twice" {
+    then "a field, a parameter, a variant and a field filled, each said at its second; apart in two nodes" {
+        same(
+            repeated_in(
+                "type P = { x: int, x: bool }\nfn f(a: int, a: int) {}\nenum S { a, b, a }\nlet p = P { x: 1, x: 2 }\ntype Q = { x: int }\ncomponent c {\n    within: int = 0\n    within: int = 1\n}",
+            )
+                .map(it.name)
+                .join(" "),
+            "x a a x within",
+        )
+    }
+}
+
+spec "names — standing where it cannot answer" {
+    then "a `return` or `fail` outside every fn, lambda, arrow and trail is said" {
+        same(
+            astray_in("return 1\nfn f() -> int { return 1 }\nlet g = (x) -> { return x }\nfail 2")
+                .map(it.voice.said)
+                .join(" / "),
+            "a `return` or a `fail` stands in a body that answers — a fn, a lambda, a block word's / a `return` or a `fail` stands in a body that answers — a fn, a lambda, a block word's",
+        )
+    }
+}
+
+spec "names — a fn body sees declarations, never the top level's run-time bindings" {
+    then "a top-level `let` read in a fn body is refused where it is read" {
+        same(floored("let x = 1\n\nfn f() -> int { x }\n"), "x@27")
+    }
+    then "a hole in a quoted fn reads the local around the quote" {
+        same(
+            floored(
+                "fn derive(t: Type) -> Code {\n    let shown = \"x\"\n    quote { impl \${t} { fn crossed() -> string { \${literal(shown)} } } }\n}\n",
+            ),
+            "none",
+        )
+    }
+    then "a floored read resolves past the floor to a name from outside" {
+        same(floored("let print = 1\n\nfn f() -> int { print(2) }\n"), "none")
+    }
+    then "a `const` read in a fn body stands" { same(floored("const x = 1\n\nfn f() -> int { x }\n"), "none") }
+    then "a top-level `state` read in a fn body stands, a `let` beside it floored" {
+        same(
+            [
+                floored("state x = 1\n\nfn f() -> int { x }\n"),
+                floored("state x = 1\nlet y = 2\n\nfn f() -> int { x + y }\n"),
+            ]
+                .join(" | "),
+            "none | y@43",
+        )
+    }
+    then "a torn sibling's state is not seen by a valid file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = listed_from(
+            ["src/torn.av", "state secret = 1\nfn (", "src/main.av", "fn f() -> int { secret }\n"],
+        )
+        same(
+            "${P.states_seen_at(source_at("src/torn.av"), "secret") != null} ${P.states_seen_at(source_at("src/main.av"), "secret") != null}",
+            "true false",
+        )
+    }
+    then "a fn's own `let` and a top-level read of a `let` stand" {
+        same(floored("let x = 1\nlet y = x\n\nfn f() -> int {\n    let x = 2\n    x\n}\n"), "none")
+    }
+    then "a named fn nested in a fn captures nothing: its parent's `let` is floored" {
+        same(
+            floored("fn f() -> int {\n    let x = 2\n    fn g() -> int { x }\n    g()\n}\n"),
+            "x@50",
+        )
+    }
+    then "a lambda in a fn captures its parent's `let`" {
+        same(floored("fn f() -> int {\n    let x = 2\n    let g = () -> x\n    g()\n}\n"), "none")
+    }
+    then "`it` captured inside a nested lambda reads the outer call's argument" {
+        same(
+            [
+                missing(
+                    "fn f(xs: List<int>, ys: List<int>) -> bool { xs.any(it > 0 && ys.any((y) -> y == it)) }",
+                ),
+                missing(
+                    "fn f(xs: List<int>, ys: List<int>) -> bool { xs.any(it > 0 && ys.find((y) -> y == it) != null) }",
+                ),
+            ]
+                .join(" | "),
+            "none | none",
+        )
+    }
+    then "a lambda handed as a call's own argument is its own scope, not that call's `it`" {
+        same(
+            "${missing("fn f(xs: List<int>) -> int { xs.any((x) -> it > x) }").starts_with("it@") && missing("fn f(xs: List<int>, ys: List<int>) -> bool { xs.any((a) -> ys.any((b) -> it == a)) }").starts_with("it@")}",
+            "true",
+        )
+    }
+}
+
+/// Each top-level run-time binding `text` reads in a fn body, with where each starts.
+fn floored(text: string) -> string {
+    let found = floored_in(text, (n) -> n == "print")
+        .map((n: AvraNamed) -> "${n.name}@${n.span.from}")
+        .join(" ")
+    if found == "" { "none" } else { found }
+}
+
+spec "names — a for's source" {
+    then "reads the name around the loop, never the loop's own binder" {
+        same(missing("fn f() {\n    for q in q { print(q) }\n}"), "q@22")
+    }
+}
+
+spec "names — a mark's bare word" {
+    then "a bare name among the arguments of a mark nothing declares is the mark's word, not a read" {
+        same(missing("enum Z {\n    @word(w) B\n}"), "none")
+    }
+    then "a keyword among the arguments of a mark reads no name" {
+        same(missing("enum Z {\n    @word(type) T\n}"), "none")
+    }
+    then "a bare name among the arguments of a declared fn mark is a read" {
+        same(missing("fn over(_f: int) {}\n@over(icn_dirs)\nfn f() {}"), "icn_dirs@26")
+    }
+    then "a name in a rule argument on a record field is a read of its sibling field" {
+        same(
+            missing(
+                "fn matches(_a: string, _b: string) {}\ntype User = {\n    password: string,\n    @matches(password, \"password\") confirm: string,\n}",
+            ),
+            "none",
+        )
+    }
+    then "a name in a rule argument on a record field that is no field is still a read" {
+        same(
+            "${missing(
+                "fn matches(_a: string, _b: string) {}\ntype User = {\n    password: string,\n    @matches(secret, \"password\") confirm: string,\n}",
+            )
+                .starts_with("secret@")}",
+            "true",
+        )
+    }
+    then "a name in a declared mark on a record type is a read of that record's field" {
+        same(missing("fn index(_a: int, _b: int) {}\n@index(lane, due)\ntype Job = { lane: int, due: int }"), "none")
+    }
+    then "a name in a declared mark on a record type that is no field of it is still a read" {
+        same(
+            "${missing("fn index(_a: int, _b: int) {}\n@index(lane, later)\ntype Job = { lane: int, due: int }").starts_with("later@")}",
+            "true",
+        )
+    }
+}

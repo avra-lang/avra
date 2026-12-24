@@ -1,0 +1,81 @@
+// The redundancy profile's probes: a call bracketed, and every register still defined in the order it was minted.
+use @std.ir.{BoxKind, Ins, Layout, Reg, dst_of}
+use @std.native.{Body, SeatMark, probed, still_of}
+
+/// A body that makes one word and calls `f` with it, answering what `f` answers.
+fn calling() -> Body {
+    Body {
+        name: "g",
+        gives: Reg { index: 1 },
+        ins: [
+            Ins.ConstInt(Reg { index: 0 }, 5),
+            Ins.Call(Reg { index: 1 }, "f", [Reg { index: 0 }]),
+            Ins.RetVal(Reg { index: 1 }),
+        ],
+        layouts: [Layout.Word, Layout.Word],
+    }
+}
+
+/// `f` named as writing no cell.
+fn f_still() -> Map<string, bool> { still_of([Body { name: "f", gives: null, ins: [], answer: Layout.Word, writes_no_cell: true }]) }
+
+/// The rows a body calls, in order.
+fn rows_of(b: Body) -> List<string> { [n for i in b.ins for n in [match i { .CallRtVoid(callee, _args) -> callee, rest -> "" }] if n != ""] }
+
+/// Whether every register of `b` is defined in the order of its number, and laid out.
+fn in_order(b: Body) -> bool {
+    let defined = [d!.index for i in b.ins for d in [dst_of(i)] if d != null]
+    defined == [i for i in 0..defined.length] && b.layouts.length == defined.length
+}
+
+spec "a call probed for redundancy" {
+    then "is bracketed: entered, and after it its word, its answer and its end handed over" {
+        rows_of(probed(calling(), f_still())) == [
+            "avra_redund_enter_still",
+            "avra_redund_ended",
+            "avra_redund_word",
+            "avra_redund_answered",
+            "avra_redund_word",
+            "avra_redund_leave",
+        ]
+    }
+    then "its site is named by the callee, the body and which call it is" {
+        probed(calling(), f_still())
+            .ins
+            .any((i) -> match i { .ConstStr(_r, s) -> s == "f called by g, call 1", rest -> false })
+    }
+    then "every register is defined in the order of its number" {
+        in_order(probed(calling(), f_still())) &&
+            match probed(calling(), f_still()).layouts[1] { .Boxed(.Text) -> true, rest -> false }
+    }
+    then "the answer leaves by the register the call now defines" { probed(calling(), f_still()).gives?.index == 2 }
+    then "a body with no call is as it was" {
+        let none = calling() with { ins: [Ins.ConstInt(Reg { index: 0 }, 5)] }
+        probed(none, f_still()).ins.length == 1 && rows_of(probed(none, f_still())).is_empty()
+    }
+}
+
+spec "how a call is judged" {
+    then "a call of a fn no table names still is entered as one judged by what it took" { rows_of(probed(calling(), {}))[0] == "avra_redund_enter" }
+    then "a call that answers nothing is left as it was" {
+        let silent = calling() with { layouts: [Layout.Word, Layout.Void] }
+        probed(silent, {}).ins.length == 3
+    }
+    then "a value carried in several registers is handed over a part at a time" {
+        let wide = calling() with { layouts: [Layout.Word, Layout.Maybe(Layout.Fields([Layout.Real, Layout.Boxed(BoxKind.Text)]))] }
+        rows_of(probed(wide, {})).drop(4) == ["avra_redund_word", "avra_redund_real", "avra_redund_box", "avra_redund_leave"] &&
+            in_order(probed(wide, {}))
+    }
+    then "a fn that writes a cell or takes a seat it may write is not still" {
+        let writes = Body { name: "w", gives: null, ins: [], answer: Layout.Word }
+        let seat = Body {
+            name: "s",
+            gives: null,
+            ins: [],
+            answer: Layout.Word,
+            writes_no_cell: true,
+            marks: [SeatMark { mutable: true, settled: false }],
+        }
+        still_of([writes, seat]).is_empty() && f_still().has("f")
+    }
+}

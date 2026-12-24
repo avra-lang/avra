@@ -1,0 +1,1055 @@
+// A file stopped for infrastructure is told by cause, retried, and its runner left out where the runner is the cause.
+use remote.asked.{RemoteQuiet, end_on, insisted, quiet_watched, without_report}
+use remote.github.{RemoteName}
+use remote.job.{UnheardFault, last_word, unbegun_told, unheard_fault}
+use remote.hand.{wanted_room}
+use remote.infra.{INFRA_TRIES, InfraFault, InfraKind, infra_fault, retries_word, tree_lost}
+use remote.lane.{RemoteLane}
+use remote.pull.{own_asks, queue_known}
+use @std.process.{Exit, Outcome, Output}
+use @std.test.{same}
+use @std.time.{ms, secs, sleep}
+use remote.runner.{cached_ticket, valid_ticket}
+use commands.steps.{refusal_of, stage_cause}
+use remote.pool.{
+    BUSY_WAIT_MS,
+    busy_wait,
+    left_for_one_more,
+    maker_disk_mb,
+    left_to_whole,
+    left_runners,
+    line_of,
+    next_in_line,
+    RemotePassed,
+    passed_over,
+    lately,
+    waits_told,
+    dial_slot_hold,
+    dial_slots_used,
+    ENDS_EVERY_MS,
+    HELPER_DISK_MB,
+    LANE_GONE_SECS,
+    WHOLE_DISK_MB,
+    CLEARED_SECS,
+    CLEARS_SECS,
+    end_taken,
+    full_next,
+    spent_disk,
+    SHARE_LEFT_SECS,
+    WHOLE_LEFT_SECS,
+    not_placeable,
+    refusal_fatal,
+    runner_free,
+    start_choice,
+    want_slice,
+    Want,
+    RemoteTried,
+    GONE_AFTER,
+    REAP_AGAIN_MS,
+    RemoteAnswer,
+    RemoteDial,
+    RemoteSeeker,
+    RemoteSilence,
+    free_dials,
+    swift_first,
+    full_wait,
+    HOST_PROTOCOL_MIN,
+    first_home,
+    home_answered,
+    home_offered,
+    own_home_of,
+    keeps_home,
+    missing_runners,
+    protocol_ok,
+    stale_release,
+    waits_home,
+    reap_due,
+    reap_names,
+    reaped,
+    reaped_at,
+    silenced,
+    whole_wait_for,
+    seekers_in,
+}
+use remote.room.{RemoteRoom}
+use remote.wire.{
+    interrupted_by,
+    signal_word,
+    RemoteExit,
+    RemoteHolds,
+    RemoteLaneId,
+    RemoteStatus,
+    RemoteToken,
+}
+use @std.task.{Sig}
+
+/// What `why` is classified as, as `<cause> <runner>`; `none` where it is not infrastructure.
+fn told(why: string, on: RemoteName? = null) -> string {
+    let fault? = infra_fault(why, on) else { return "none" }
+    "${fault.kind.word()} ${fault.runner ?? ""}".trim()
+}
+
+/// A run that is begun with each of `ends` in turn, and how it ended after how many tries, `replaced` that many times.
+fn begun_with(ends: List<Result<RemoteExit?, string>>) -> string {
+    let tries: Cell<int> = Cell.new(0)
+    let replaced: Cell<int> = Cell.new(0)
+    let end = insisted(
+        () -> {
+            tries.set(tries.get() + 1)
+            ends[tries.get() - 1]
+        },
+        (_fault, _why) -> { replaced.set(replaced.get() + 1) },
+    )
+    let said = match end { .Ok(e) -> "status ${e.of}", .Err(why) -> why }
+    "${said}, ${tries.get()} begun, ${replaced.get()} replaced"
+}
+
+/// What is said of a run watched by `rule` that says one more octet at each of the first `words` looks, begun again before or not, and
+/// whether it is to be begun again; `goes on` where it is let be.
+fn quiet_told(rule: RemoteQuiet, words: int, again: bool = false) -> string {
+    let told: Cell<List<string>> = Cell.new([])
+    let looks: Cell<int> = Cell.new(0)
+    let watching = spawn quiet_watched(
+        rule,
+        RemoteName("p5"),
+        () -> {
+            looks.set(looks.get() + 1)
+            [looks.get(), words].min()!
+        },
+        again,
+        (said) -> { told.push(said) },
+        ms(20),
+    )
+    let ended = within secs(4) { watching.await }
+    watching.cancel()
+    let how = match ended {
+        .Ok(yes) -> if yes { "begun again" } else { "ended" },
+        .Err(_) -> "goes on",
+    }
+    told.get().concat([how]).join("; ")
+}
+
+/// What a command that ended by `exit` with `err` on its error stream is said to have refused with.
+fn refused_by(exit: Exit, err: string) -> string {
+    refusal_of(
+        "git ls-remote",
+        Outcome {
+            exit: exit,
+            out: Output { stdout: "", stderr: err, truncated: false },
+            took_ms: 1,
+        },
+    )
+}
+
+spec "a run of a landing" {
+    given "one that stands still" {
+        let rule = RemoteQuiet { called: "the half", told_s: 1, again_s: 2 }
+        then "is named with its runner, then ended there and begun again on another" {
+            same(
+                quiet_told(rule, 5),
+                "the half on p5 has said nothing for 1 s; the half on p5 has said nothing for 2 s: it is ended there and begun again on another runner; begun again",
+            )
+        }
+        then "is let be where it was begun again before" { same(quiet_told(rule, 5, true), "the half on p5 has said nothing for 1 s; goes on") }
+        then "is not one that goes on saying something" { same(quiet_told(rule, 10000), "goes on") }
+    }
+    let silent = refused_by(Exit.Code(255), "")
+    then "a command that ended without a word is named, with how it ended" { silent == "git ls-remote ended with code 255 and said nothing" }
+    then "is begun again where its runner says nothing, and its own status is the answer" {
+        begun_with([.Err(silent), .Ok(RemoteExit(0))]) == "status 0, 2 begun, 1 replaced"
+    }
+    then "and where its runner had no room left on its disk, on another" {
+        let full = end_on(
+            RemoteName("p48"),
+            RemoteExit(1),
+            "printf: write error: No space left on device",
+        )
+        begun_with([full, .Ok(RemoteExit(0))]) == "status 0, 2 begun, 1 replaced" &&
+            told(match full { .Ok(_) -> "", .Err(why) -> why }) == "runner's disk was full p48" &&
+            begun_with([end_on(RemoteName("p48"), RemoteExit(1), "red")]) == "status 1, 1 begun, 0 replaced"
+    }
+    then "and where its runner is gone" { begun_with([.Ok(null), .Ok(RemoteExit(3))]) == "status 3, 2 begun, 0 replaced" }
+    then "is refused at once by what is its own" {
+        begun_with([.Err("nothing to run"), .Ok(RemoteExit(0))]) == "nothing to run, 1 begun, 0 replaced"
+    }
+    then "is begun no more than thrice, and says what the last said" {
+        let said = begun_with([.Err(silent), .Err(silent), .Err(silent)])
+        said.contains("begun 3 times") &&
+            said.contains("git ls-remote ended with code 255") &&
+            said.ends_with("3 begun, 3 replaced")
+    }
+}
+
+spec "a file stopped for infrastructure" {
+    then "a GitHub connection that failed is retried and names no runner" {
+        told(
+            "fatal: unable to access 'https://github.com/avra-lang/avra.git/': Failed to connect to github.com port 443 after 225 ms: Couldn't connect to server",
+        ) == "GitHub transport"
+    }
+    then "a GitHub HTTP2 framing error is retried and names no runner" {
+        told(
+            "fatal: unable to access 'https://github.com/avra-lang/avra.git/': Error in the HTTP2 framing layer",
+        ) == "GitHub transport"
+    }
+    then "a ref listing cut short is retried and names no runner" {
+        told(
+            "error: RPC failed; curl 18 Transferred a partial file\nfatal: expected flush after ref listing",
+        ) == "GitHub transport"
+    }
+    then "a runner that did not answer is retried on another runner it names" {
+        told("CONNECTION: the runner p47 was asked for and did not answer in 240 s") == "runner did not answer p47"
+    }
+    then "a warm ref already locked is retried on another runner it names" {
+        told(
+            "refused\n\n ! [remote rejected]       refs/warm/start -> warm/p56 (cannot lock ref 'refs/heads/warm/p56': reference already exists)\nerror: failed to push some refs to 'https://github.com/avra-lang/avra.git'\n",
+        ) == "runner ref already taken p56"
+    }
+    then "a run that wrote no compiler identity is retried on another runner than the one it ran on" {
+        told("the run wrote no compiler identity", RemoteName("p52")) == "no compiler identity p52"
+    }
+    then "a compiler that did not come whole is asked for on another runner than the one it was for" {
+        told(
+            "the compiler did not go from p6 to p4: stage 3 ended with code 1 with nothing on its error stream, and stopped what fed it",
+            RemoteName("p4"),
+        ) == "runner did not answer p4"
+    }
+    then "is not a test's own failure nor a compiler error" {
+        told("error[type.mismatch]: wants `int`") == "none" &&
+            told("no count, ended by 2") == "none" &&
+            told("this tree's own avra3 did not build on p2, ending by status 1") == "none" &&
+            told("remote: stopped for passing the memory a lane may hold") == "none"
+    }
+}
+
+spec "a place respects a runner's remaining life and disk" {
+    then "a runner near its end or short of disk is refused with why, and a fresh one is free" {
+        let soon = RemoteStatus {
+            lanes: [],
+            free_mb: 8000,
+            disk_mb: 20000,
+            load: "0",
+            left_s: SHARE_LEFT_SECS - 1,
+            leaving: false,
+        }
+        let short = RemoteStatus {
+            lanes: [],
+            free_mb: 8000,
+            disk_mb: FLOOR - 1,
+            floor_mb: FLOOR,
+            load: "0",
+            left_s: WHOLE_LEFT_SECS + 1,
+            leaving: false,
+        }
+        let fresh = RemoteStatus {
+            lanes: [],
+            free_mb: 8000,
+            disk_mb: WHOLE_DISK_MB,
+            load: "0",
+            left_s: WHOLE_LEFT_SECS,
+            leaving: false,
+        }
+        !not_placeable(soon, RemoteRoom.Share).is_empty() &&
+            not_placeable(short, RemoteRoom.Whole).contains("disk full") &&
+            !runner_free(soon, RemoteRoom.Share) &&
+            !runner_free(short, RemoteRoom.Whole) &&
+            runner_free(fresh, RemoteRoom.Whole) &&
+            not_placeable(fresh, RemoteRoom.Whole).is_empty()
+    }
+    then "a runner whose life is not yet written is still starting, never a negative life refused" {
+        let starting = RemoteStatus {
+            lanes: [],
+            free_mb: 8000,
+            disk_mb: 20000,
+            load: "0",
+            left_s: null,
+            leaving: false,
+        }
+        let read = RemoteStatus
+            .from_json_text(
+                "{\"lanes\":[],\"free_mb\":1,\"disk_mb\":20000,\"load\":\"0\",\"left_s\":null,\"leaving\":false}",
+            ) catch null
+        not_placeable(starting, RemoteRoom.Whole).is_empty() && read != null && read!.left_s == null
+    }
+}
+
+spec "a placed run that does not start within its bound is an infrastructure retry" {
+    then "names the runner that did not start" {
+        told("the run on p47 did not start within 60 s: no pid appeared", RemoteName("p47")) == "runner did not answer p47"
+    }
+}
+
+spec "a proof's retry tally is said in words" {
+    then "names none, one, and many" {
+        retries_word(0) == "0 runner retries" &&
+            retries_word(1) == "1 runner retry" &&
+            retries_word(124) == "124 runner retries"
+    }
+}
+
+spec "a linked home full by another lane does not hold the direct wave" {
+    then "another whole lane's home is not free, a free standing runner is, and a Full answer is never waited out by the wave" {
+        let other_whole = RemoteStatus {
+            lanes: [RemoteHolds { lane: "other", room: "whole", run: "r" }],
+            free_mb: 14000,
+            disk_mb: 20000,
+            load: "0",
+            left_s: 3600,
+            leaving: false,
+        }
+        let free = RemoteStatus {
+            lanes: [],
+            free_mb: 14000,
+            disk_mb: 20000,
+            load: "0",
+            left_s: 3600,
+            leaving: false,
+        }
+        !runner_free(other_whole, RemoteRoom.Share) &&
+            runner_free(free, RemoteRoom.Share) &&
+            full_wait(RemoteRoom.Whole, true, true, 0) &&
+            !full_wait(RemoteRoom.Whole, false, true, 0) &&
+            !full_wait(RemoteRoom.Share, true, true, 0) &&
+            !full_wait(RemoteRoom.Whole, true, true, 120000)
+    }
+}
+
+spec "a standing free runner is dialled directly before the queue" {
+    then "only an answer with no lane on it and not leaving is free" {
+        let free = RemoteStatus {
+            lanes: [],
+            free_mb: 8000,
+            disk_mb: 12000,
+            load: "0",
+            left_s: 3600,
+            leaving: false,
+        }
+        let held = RemoteStatus {
+            lanes: [RemoteHolds { lane: "l", room: "share", run: "r" }],
+            free_mb: 8000,
+            disk_mb: 12000,
+            load: "0",
+            left_s: 3600,
+            leaving: false,
+        }
+        let going = RemoteStatus {
+            lanes: [],
+            free_mb: 8000,
+            disk_mb: 12000,
+            load: "0",
+            left_s: 10,
+            leaving: true,
+        }
+        let soon = RemoteStatus {
+            lanes: [],
+            free_mb: 8000,
+            disk_mb: 12000,
+            load: "0",
+            left_s: 120,
+            leaving: false,
+        }
+        let short = RemoteStatus {
+            lanes: [],
+            free_mb: 8000,
+            disk_mb: 200,
+            floor_mb: FLOOR,
+            load: "0",
+            left_s: 3600,
+            leaving: false,
+        }
+        runner_free(free, RemoteRoom.Share) &&
+            !runner_free(soon, RemoteRoom.Share) &&
+            !runner_free(held, RemoteRoom.Share) &&
+            !runner_free(going, RemoteRoom.Share) &&
+            !runner_free(short, RemoteRoom.Share) &&
+            !runner_free(null, RemoteRoom.Share)
+    }
+    then "the first free answer is taken, ties in the order asked, taken or silent ones left out" {
+        let dials = [
+            RemoteDial { name: RemoteName("p2"), free: true, at_ms: 20 },
+            RemoteDial { name: RemoteName("p1"), free: true, at_ms: 10 },
+            RemoteDial { name: RemoteName("p3"), free: false, at_ms: 1 },
+            RemoteDial { name: RemoteName("p4"), free: true, at_ms: 10 },
+        ]
+        free_dials(dials) == [RemoteName("p1"), RemoteName("p4"), RemoteName("p2")]
+    }
+    then "a landing takes one whose processor builds soonest first and one whose store is cleaned up last, those alike in the order they had" {
+        let dial = (name: string, pace: int) -> RemoteDial {
+            name: RemoteName(name),
+            free: true,
+            at_ms: 1,
+            pace: pace,
+        }
+        let dials = [dial("p1", 1), dial("p2", 0), dial("p5", 2), dial("p3", 1), dial("p4", 0)]
+        swift_first(dials.map(it.name), dials).map(it.of).join(" ") == "p2 p4 p1 p3 p5"
+    }
+}
+
+spec "a failed stage says why, never nothing" {
+    then "reads its error stream first, then what it said on output, then its exit status" {
+        let quiet = [
+            Outcome {
+                exit: Exit.Code(255),
+                out: Output { stdout: "", stderr: "", truncated: false },
+                took_ms: 1,
+            },
+        ]
+        let spoke = [
+            Outcome {
+                exit: Exit.Code(1),
+                out: Output { stdout: "", stderr: "tar: no such file", truncated: false },
+                took_ms: 1,
+            },
+        ]
+        let out = [
+            Outcome {
+                exit: Exit.Code(1),
+                out: Output { stdout: "partial", stderr: "", truncated: false },
+                took_ms: 1,
+            },
+        ]
+        stage_cause(0, Exit.Code(255), quiet).contains("stage 1 ended with code 255") &&
+            stage_cause(0, Exit.Code(1), spoke) == "tar: no such file" &&
+            stage_cause(0, Exit.Code(1), out).contains("partial")
+    }
+    then "and one stopped since nothing read on names the stage that stopped reading" {
+        let ended = (exit: Exit) -> Outcome {
+            exit: exit,
+            out: Output { stdout: "", stderr: "", truncated: false },
+            took_ms: 1,
+        }
+        let unread = Exit.Signal(13, false)
+        stage_cause(1, unread, [ended(unread), ended(unread), ended(Exit.Code(1))])
+                .contains("stage 3 ended with code 1") &&
+            stage_cause(1, unread, [ended(unread), ended(unread)])
+                .contains("stage 2 ended by signal 13")
+    }
+}
+
+spec "a retry leaves out the runner that was the cause" {
+    then "seeks no runner avoided, and still another" {
+        let seeker = RemoteSeeker {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Share,
+            avoid: Cell.new([RemoteName("p56")]),
+        }
+        !seeker.may(RemoteName("p56")) && seeker.may(RemoteName("p57"))
+    }
+    then "a seeker told one runner never takes another that claims its request" {
+        let seeker = RemoteSeeker {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Share,
+            only: RemoteName("p22"),
+        }
+        seeker.may(RemoteName("p22")) && !seeker.may(RemoteName("p39"))
+    }
+}
+
+spec "a seeker goes on where a runner cannot take it now" {
+    then "its lane's own run on a runner is waited out for a while, and for ever only where that runner was named" {
+        let p2 = RemoteName("p2")
+        busy_wait(null, p2, 0) &&
+            !busy_wait(null, p2, BUSY_WAIT_MS) &&
+            busy_wait(p2, p2, BUSY_WAIT_MS) &&
+            !busy_wait(RemoteName("p3"), p2, BUSY_WAIT_MS)
+    }
+    then "one that was too full is passed over for a minute, then may be asked again" {
+        let seeker = RemoteSeeker {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Whole,
+        }
+        seeker.passes(RemoteName("p27"))
+        let passed = seeker.passed.get()
+        let until = passed[0].until_ms
+        !seeker.may(RemoteName("p27")) &&
+            seeker.may(RemoteName("p53")) &&
+            passed_over(passed, RemoteName("p27"), until - 1) &&
+            !passed_over(passed, RemoteName("p27"), until)
+    }
+    then "one is left to a run that waits for a whole one, but by another such run or a run told to be there" {
+        let p2 = RemoteName("p2")
+        left_to_whole(p2, RemoteRoom.Helper, null, 1, [], 0) &&
+            !left_to_whole(p2, RemoteRoom.Helper, null, 0, [], 0) &&
+            !left_to_whole(p2, RemoteRoom.Whole, null, 1, [], 0) &&
+            !left_to_whole(p2, RemoteRoom.Helper, p2, 1, [], 0)
+    }
+    then "no more are left than runs wait for a whole one, and one no such run asks at in time is left no longer" {
+        let p2 = RemoteName("p2")
+        let p3 = RemoteName("p3")
+        let left = [RemotePassed { name: p2, until_ms: 100 }]
+        left_to_whole(p2, RemoteRoom.Helper, null, 1, left, 99) &&
+            !left_to_whole(p3, RemoteRoom.Helper, null, 1, left, 99) &&
+            left_to_whole(p3, RemoteRoom.Helper, null, 2, left, 99) &&
+            !left_to_whole(p2, RemoteRoom.Helper, null, 2, left, 100)
+    }
+    then "of five asked again and again, as many are left as runs wait for a whole one, and none that a lane is on" {
+        let seeker = RemoteSeeker {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Helper,
+        }
+        let names = ["p1", "p2", "p3", "p4", "p5"].map((n) -> RemoteName(n))
+        let taken = (waiting: int) -> {
+            seekers_in(.Whole).set(waiting)
+            left_runners().set([])
+            let _ = names.filter((n) -> !seeker.leaves(n, n.of != "p1"))
+            let kept = names.filter((n) -> !seeker.leaves(n, n.of != "p1")).map(it.of).join(" ")
+            "${kept}, left ${left_runners().get().map(it.name.of).join(" ")}"
+        }
+        let said = [taken(0), taken(1), taken(2)].join("; ")
+        seekers_in(.Whole).set(0)
+        left_runners().set([])
+        same(said, "p1 p2 p3 p4 p5, left ; p1 p3 p4 p5, left p2; p1 p4 p5, left p2 p3")
+    }
+}
+
+spec "a run told its runner" {
+    then "asks no other for a place, where one told none asks them all" {
+        let seeker = RemoteSeeker {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Share,
+        }
+        let queue = queue_known().get()
+        let standing = own_asks().standing.get()
+        queue_known().set("build/no-queue")
+        own_asks().standing.set([])
+        let told = (seeker with { only: RemoteName("p2") }).asks() is .Ok
+        let by_told = own_asks().standing.get().length
+        let _ = seeker.asks()
+        let by_other = own_asks().standing.get().length
+        own_asks().standing.set(standing)
+        queue_known().set(queue)
+        told && by_told == 0 && by_other == 2
+    }
+}
+
+spec "a landing of two runners at the most" {
+    then "looks for no third, those it looks for now counted with those it holds" {
+        let seeker = RemoteSeeker {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Helper,
+            taken: Cell.new([RemoteName("p1")]),
+            most: 2,
+        }
+        let one = seeker.one_more()
+        seekers_in(.Whole).set(1)
+        let two = seeker.one_more()
+        seekers_in(.Whole).set(0)
+        seeker.taken.push(RemoteName("p2"))
+        one && !two && !seeker.one_more() && (seeker with { at_once: true }).found() is .Err
+    }
+}
+
+/// A seeker of a landing that may have one runner at the most and has it, whose round has `left` to do.
+fn in_line(token: string, left: int, held: Cell<List<RemoteName>>) -> RemoteSeeker {
+    RemoteSeeker {
+        lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+        room: RemoteRoom.Share,
+        taken: held,
+        most: 1,
+        token: RemoteToken(token),
+        left: () -> left,
+    }
+}
+
+spec "the line for a place" {
+    then "is headed by the one with the most left, the first come of two alike" {
+        next_in_line([3, 9, 9, 1]) == 1 && next_in_line([4]) == 0
+    }
+    then "counts what a round has left for one more beside those it has" {
+        left_for_one_more(90, 0) == 90 &&
+            left_for_one_more(90, 2) == 30 &&
+            left_for_one_more(1, 5) == 1 &&
+            left_for_one_more(0, 0) == 0
+    }
+    then "gives each its turn by what its round has left, whoever came first" {
+        let held = Cell.new([RemoteName("p1")])
+        let turns: Cell<List<string>> = Cell.new([])
+        let waiting = [spawn turn_of(in_line(name, left, held), turns) for name, left in {"a": 10, "b": 30, "c": 20}]
+        sleep(ms(300))
+        let before = turns.get().length
+        held.set([])
+        for w in waiting { let _ = w.await catch _c -> 0 }
+        same(
+            "${before} ${turns.get().join(" ")}, ${line_of(.Share).get().length} left",
+            "0 b c a, 0 left",
+        )
+    }
+    then "is left by one that looks for a place already, as soon as the others did what was left" {
+        let left = Cell.new(5)
+        let seeker = in_line("a", 0, Cell.new([])) with { left: () -> left.get(), only: RemoteName("p2") }
+        let looks = spawn why_not(seeker)
+        sleep(ms(300))
+        left.set(0)
+        let why = within secs(5) { looks.await }
+        same(why catch _late -> "looks still", "nothing is left to do on one more runner")
+    }
+    then "goes past one with more left, whose own run holds as many runners as it may" {
+        let turns: Cell<List<string>> = Cell.new([])
+        let held = Cell.new([RemoteName("p1")])
+        let first = spawn turn_of(in_line("a", 30, held), turns)
+        let behind = spawn turn_of(in_line("b", 10, Cell.new([])), turns)
+        // the first is never let through meanwhile, so the wait ends as the second is, on a machine however slow
+        for _t in 0..300 { if turns.get().is_empty() { sleep(ms(100)) } }
+        let before = turns.get().join(" ")
+        held.set([])
+        for w in [first, behind] { let _ = w.await catch _c -> 0 }
+        same("${before}; ${turns.get().join(" ")}", "b; b a")
+    }
+    then "is left, with no place, by one whose round has nothing more to do" {
+        let held = Cell.new([RemoteName("p1")])
+        in_line("a", 0, held).found() is .Err && line_of(.Share).get().is_empty()
+    }
+}
+
+/// The turn of `seeker` waited for, then its name put after those that had theirs.
+fn turn_of(seeker: RemoteSeeker, turns: Cell<List<string>>) -> int {
+    let _ = seeker.waits_in_line(seekers_in(.Share))
+    turns.push(seeker.token.of)
+    0
+}
+
+/// Why `seeker` came to no place.
+fn why_not(seeker: RemoteSeeker) -> string { match seeker.waited() { .Ok(_) -> "a place", .Err(why) -> why } }
+
+spec "the pool reaps standing runners that never answer" {
+    then "free but unlinked runners are reaped and offered, and taken, avoided or linked ones left alone" {
+        let names = [RemoteName("main"), RemoteName("p1"), RemoteName("p2"), RemoteName("p3")]
+        let dialled = reap_names(
+            names,
+            names,
+            [RemoteName("p1")],
+            [RemoteName("p3")],
+            [RemoteName("main")],
+        )
+        dialled == [RemoteName("p2")]
+    }
+    then "re-asks on a bounded interval, never once" {
+        let last = 1000
+        !reap_due(last, last) &&
+            !reap_due(last, last + REAP_AGAIN_MS - 1) &&
+            reap_due(last, last + REAP_AGAIN_MS) &&
+            reap_due(last, last + REAP_AGAIN_MS + 1)
+    }
+    then "keeps a silent name till GONE_AFTER since first seen, forgets it past that, and an answer clears it" {
+        let stood = [RemoteName("p2")]
+        let first = reaped(
+            [],
+            stood,
+            [RemoteAnswer { name: RemoteName("p2"), answered: false }],
+            1000,
+        )
+        let still = reaped(
+            first.kept,
+            stood,
+            [RemoteAnswer { name: RemoteName("p2"), answered: false }],
+            1000 + secs(GONE_AFTER).ms(),
+        )
+        let past = reaped(
+            still.kept,
+            stood,
+            [RemoteAnswer { name: RemoteName("p2"), answered: false }],
+            1001 + secs(GONE_AFTER).ms(),
+        )
+        let cleared = reaped(
+            first.kept,
+            stood,
+            [RemoteAnswer { name: RemoteName("p2"), answered: true }],
+            2000,
+        )
+        first.kept.length == 1 &&
+            first.kept[0].since_ms == 1000 &&
+            still.kept.length == 1 &&
+            still.forget.is_empty() &&
+            past.forget == [RemoteName("p2")] &&
+            past.kept.is_empty() &&
+            cleared.kept.is_empty()
+    }
+    then "a name forgotten elsewhere and re-pushed by grown() starts fresh, not killed by its old silence" {
+        let old = [RemoteSilence { name: RemoteName("p2"), since_ms: 1000 }]
+        let at = 1000 + secs(GONE_AFTER).ms() + 1
+        let fresh = reaped(old, [], [RemoteAnswer { name: RemoteName("p2"), answered: false }], at)
+        fresh.kept.length == 1 && fresh.kept[0].since_ms == at && fresh.forget.is_empty()
+    }
+    then "two seekers share one driver-wide silence and reap turn" {
+        let _ = silenced().set([RemoteSilence { name: RemoteName("p9"), since_ms: 5 }])
+        let _ = reaped_at().set(123)
+        let shared = silenced().get().length == 1 &&
+            silenced().get()[0].name == RemoteName("p9") &&
+            reaped_at().get() == 123
+        let _ = silenced().set([])
+        let _ = reaped_at().set(0)
+        shared
+    }
+}
+
+spec "the pool grows every runner that does not stand" {
+    then "missing names are the pool's own, in order, and none of another kind" {
+        let some = [RemoteName("main"), RemoteName("p3"), RemoteName("validate-a")]
+        let missing = missing_runners(some)
+        missing.length == 58 &&
+            missing[0] == RemoteName("p1") &&
+            missing[1] == RemoteName("p2") &&
+            !missing.contains(RemoteName("p3")) &&
+            missing[missing.length - 1] == RemoteName("p59")
+    }
+    then "a full pool has none missing" {
+        missing_runners([RemoteName("main")].concat([RemoteName("p${i}") for i in 1..60]))
+            .is_empty()
+    }
+}
+
+spec "a whole-runner request waits for its warm runner" {
+    then "waits up to two minutes only when the runner is its warm one" {
+        whole_wait_for(true, 0) &&
+            whole_wait_for(true, 119999) &&
+            !whole_wait_for(true, 120000) &&
+            !whole_wait_for(false, 0)
+    }
+}
+
+spec "a run whose made-report is lost" {
+    then "keeps a failure's own status, and is no success: it is begun again, on another runner" {
+        let on = RemoteName("p6")
+        let untold = match without_report(on, RemoteExit(0)) {
+            .Ok(_) -> "a success",
+            .Err(why) -> why,
+        }
+        let kept = match without_report(on, RemoteExit(7)) { .Ok(end) -> end.of, .Err(_) -> -1 }
+        same(
+            "${kept}; ${told(untold)}; ${begun_with([.Err(untold), .Ok(RemoteExit(3))])}",
+            "7; runner lost the tree it was sent p6; status 3, 2 begun, 1 replaced",
+        )
+    }
+}
+
+spec "a run that did not stand in the tree it was sent" {
+    let unsent = "a word of its own\nremote: this runner's tree is not what was sent: nothing of it stands here\n"
+    then "is its runner's fault, by what the runner says last, whatever the line ended by" {
+        same(
+            told(tree_lost(RemoteName("p6"), 2, unsent) ?? "its own"),
+            "runner lost the tree it was sent p6",
+        )
+    }
+    then "and one that says those words before its own end, or ends by another status, ends by its own" {
+        tree_lost(RemoteName("p6"), 2, "${unsent}and more\n") == null &&
+            tree_lost(RemoteName("p6"), 1, unsent) == null
+    }
+}
+
+spec "a whole-runner claim keeps the worker's warm home" {
+    then "lets another runner's claim go while the home stands, and keeps the home's own" {
+        let home = RemoteName("p41")
+        let other = RemoteName("p1")
+        keeps_home(RemoteRoom.Whole, home, other) &&
+            !keeps_home(RemoteRoom.Whole, home, home) &&
+            !keeps_home(RemoteRoom.Share, home, other) &&
+            !keeps_home(RemoteRoom.Whole, null, other)
+    }
+    then "waits for a home only when it is linked, never for a standing ref that does not answer" {
+        let home = RemoteName("p41")
+        waits_home(RemoteRoom.Whole, home, RemoteName("p1"), true) &&
+            !waits_home(RemoteRoom.Whole, home, RemoteName("p1"), false) &&
+            !waits_home(RemoteRoom.Whole, home, home, true)
+    }
+}
+
+spec "a runner speaking an older host protocol" {
+    then "takes no place, and is let go only when no lane is on it" {
+        let held = [RemoteHolds { lane: "l", room: "share", run: "r" }]
+        protocol_ok(1, 1) &&
+            protocol_ok(2, 1) &&
+            !protocol_ok(0, 1) &&
+            stale_release(0, 1, []) &&
+            !stale_release(0, 1, held) &&
+            !stale_release(1, 1, [])
+    }
+    then "keeps a runner usable across a publish that moves only the host commit" {
+        let old_host = "32af904b9e"
+        let new_host = "df628f2829"
+        old_host != new_host &&
+            protocol_ok(HOST_PROTOCOL_MIN, HOST_PROTOCOL_MIN) &&
+            !stale_release(HOST_PROTOCOL_MIN, HOST_PROTOCOL_MIN, [])
+    }
+    then "bumps only with the runner's protocol, moving the minimum in the same commit" {
+        !protocol_ok(HOST_PROTOCOL_MIN - 1, HOST_PROTOCOL_MIN) &&
+            stale_release(HOST_PROTOCOL_MIN - 1, HOST_PROTOCOL_MIN, [])
+    }
+}
+
+spec "an only runner is never released by the whole-home rule" {
+    then "the effective home is the explicit runner, else the worker home, else the lane last" {
+        let p1 = RemoteName("p1")
+        let p6 = RemoteName("p6")
+        let h1 = first_home(p1, p6, p6)
+        let h2 = first_home(null, null, p6)
+        h1 != null &&
+            h2 != null &&
+            h1!.of == p1.of &&
+            !keeps_home(RemoteRoom.Whole, h1, p1) &&
+            h2!.of == p6.of &&
+            keeps_home(RemoteRoom.Whole, h2, p1)
+    }
+}
+
+spec "a lane's warm home is offered before any queue request" {
+    then "is dialled when it stands though this driver holds no connection yet, and skipped when it neither stands nor is linked" {
+        home_offered(true, false) &&
+            home_offered(false, true) &&
+            home_offered(true, true) &&
+            !home_offered(false, false)
+    }
+    then "treats a dial error as no answer, so the queue still serves the run" {
+        home_answered(.Ok(true)) && !home_answered(.Ok(false)) && !home_answered(.Err("no answer"))
+    }
+    then "takes this worker's own home or an explicit runner, never another worker's or a missing home" {
+        let p1 = RemoteName("p1")
+        let p6 = RemoteName("p6")
+        let a = own_home_of(p1, p6)
+        let b = own_home_of(null, p6)
+        a != null &&
+            a!.of == p1.of &&
+            b != null &&
+            b!.of == p6.of &&
+            own_home_of(null, null) == null
+    }
+}
+
+spec "a cancelled dial returns its gate slot" {
+    then "a cancelled dial slot hold leaves no slot held" {
+        let held = spawn dial_slot_hold(5000)
+        let _ = sleep(ms(50))
+        held.cancel()
+        let _ = sleep(ms(50))
+        dial_slots_used() == 0
+    }
+}
+
+spec "a ticket cache is bound to its key and shape" {
+    then "a wrong key or truncated ticket is dropped, a matching shaped one is kept" {
+        let good = "endpointaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        cached_ticket("abc", "abc\n${good}") == good &&
+            cached_ticket("def", "abc\n${good}") == null &&
+            cached_ticket("abc", "abc\nendpoint-short") == null &&
+            !valid_ticket("endpoint") &&
+            valid_ticket(good)
+    }
+}
+
+spec "a runner refusal skips a pool candidate and fails only an explicit --on" {
+    then "only the asked runner makes a refusal fatal, and a lost-before-start says the runner" {
+        !refusal_fatal(null, RemoteName("p1")) &&
+            refusal_fatal(RemoteName("p1"), RemoteName("p1")) &&
+            !refusal_fatal(RemoteName("p1"), RemoteName("p2")) &&
+            told("the run on p13 was lost before it started: 9", RemoteName("p13")) == "runner did not answer p13"
+    }
+}
+
+spec "an interruption says which signal stopped it" {
+    then "SIGINT and SIGTERM are named, and the driver line says interrupted by it" {
+        signal_word(Sig.Int) == "SIGINT" &&
+            signal_word(Sig.Term) == "SIGTERM" &&
+            interrupted_by(Sig.Int) == "interrupted by SIGINT" &&
+            interrupted_by(Sig.Term) == "interrupted by SIGTERM"
+    }
+}
+
+spec "a waiting driver starts at most one runner a minute" {
+    then "ten drivers with no runner answering make at most ten start choices a minute, once per name" {
+        let missing = [RemoteName("p1"), RemoteName("p2"), RemoteName("p3")]
+        let ten = [start_choice(missing, [], 0, 60000, k) for k in 0..10].filter(it != null).length
+        let first = start_choice(missing, [], 0, 60000, 7)
+        let same_minute = start_choice(
+            missing,
+            [RemoteTried { name: first!, at_ms: 60000 }],
+            60000,
+            90000,
+            7,
+        )
+        let next_minute = start_choice(
+            missing,
+            [RemoteTried { name: first!, at_ms: 90000 }],
+            60000,
+            120000,
+            7,
+        )
+        ten == 10 &&
+            first != null &&
+            same_minute == null &&
+            next_minute != null &&
+            next_minute! != first!
+    }
+    then "a name tried and still missing is tried again after the window, never starved" {
+        let missing = [RemoteName("p1"), RemoteName("p2"), RemoteName("p3")]
+        let all = [
+            RemoteTried { name: RemoteName("p1"), at_ms: 60000 },
+            RemoteTried { name: RemoteName("p2"), at_ms: 60000 },
+            RemoteTried { name: RemoteName("p3"), at_ms: 60000 },
+        ]
+        let recovered = start_choice(missing, all, 60000, 120000, 1)
+        recovered != null && missing.contains(recovered!)
+    }
+}
+
+spec "a round's live drivers share its runner ask without overlap" {
+    then "one driver asking 48 fills the pool to 60 with headroom; twelve asking 4 each cover 60 disjoint; ten asking 1 each push 10" {
+        let pool = [RemoteName("p${i}") for i in 1..61]
+        let one = want_slice([Want { pid: "10", count: 48 }], "10", pool)
+        let many = [Want { pid: "${100 + i}", count: 4 } for i in 1..13]
+        let twelve = [want_slice(many, "${100 + i}", pool) for i in 1..13]
+        let covered = [n for part in twelve for n in part]
+        let ten = [Want { pid: "${200 + i}", count: 1 } for i in 1..11]
+        let tiny = [want_slice(ten, "${200 + i}", pool) for i in 1..11]
+        one.length == 60 &&
+            one.distinct().length == 60 &&
+            covered.length == 60 &&
+            covered.distinct().length == 60 &&
+            tiny.length == 10 &&
+            tiny.all(it.length == 1)
+    }
+}
+
+/// The disk under which the runners of these cases give no place, in MB.
+const FLOOR = 5120
+
+spec "a runner's disk" {
+    let with_mb = (mb: int, lanes: List<RemoteHolds>) -> RemoteStatus {
+        lanes: lanes,
+        free_mb: 8000,
+        disk_mb: mb,
+        load: "0",
+        left_s: WHOLE_LEFT_SECS,
+        leaving: false,
+        idle_s: LANE_GONE_SECS,
+        floor_mb: FLOOR,
+    }
+    then "holds a run of its own only with the room one fills, and a shared one with the least" {
+        let at = (mb: int) -> "${not_placeable(with_mb(mb, []), RemoteRoom.Whole).is_empty()} ${not_placeable(with_mb(mb, []), RemoteRoom.Share).is_empty()}"
+        same(
+            "${at(WHOLE_DISK_MB)}, ${at(WHOLE_DISK_MB - 1)}, ${at(FLOOR - 1)}",
+            "true true, false true, false false",
+        )
+    }
+    then "that keeps its place for the one who asks is free to it, and to no other" {
+        let kept = with_mb(WHOLE_DISK_MB, [RemoteHolds { lane: "l", room: "whole", run: "7-1" }])
+        runner_free(kept, RemoteRoom.Whole, RemoteToken("7-1")) &&
+            !runner_free(kept, RemoteRoom.Whole, RemoteToken("7-2")) &&
+            !runner_free(kept, RemoteRoom.Whole)
+    }
+    then "whose next place is a landing's is free to that landing, and to no lane" {
+        let kept = with_mb(WHOLE_DISK_MB, []) with { promised: "l" }
+        let free = (lane: RemoteLaneId?) -> runner_free(kept, RemoteRoom.Whole, null, lane)
+        same(
+            "${free(RemoteLaneId("l"))} ${free(RemoteLaneId("m"))} ${free(null)} ${runner_free(kept with { promised: "" }, RemoteRoom.Whole)}",
+            "true false false true",
+        )
+    }
+    then "is asked, to build a compiler for others, for what the last such build took and the floor, and no less than judging takes" {
+        same(
+            "${maker_disk_mb(null, FLOOR)} ${maker_disk_mb(9000, 1000)} ${maker_disk_mb(14000, 1000)}",
+            "${HELPER_DISK_MB} ${HELPER_DISK_MB} 15000",
+        )
+    }
+    then "that says no floor is asked, and answers for itself" {
+        not_placeable(with_mb(1, []) with { floor_mb: null }, RemoteRoom.Share).is_empty()
+    }
+    then "too small to build a compiler on still judges by one handed to it, a runner of its own to the host" {
+        let at = (mb: int) -> not_placeable(with_mb(mb, []), RemoteRoom.Helper).is_empty()
+        same(
+            "${at(13098)} ${at(HELPER_DISK_MB)} ${at(HELPER_DISK_MB - 1)}, ${RemoteRoom.Helper.word()} ${RemoteRoom.Helper.is_own()}",
+            "true true false, whole true",
+        )
+    }
+    then "ends it where that is too little for what is asked of it, but never under a lane" {
+        let lane = [RemoteHolds { lane: "l", room: "share", run: "r" }]
+        let ends = (mb: int, room: RemoteRoom) -> spent_disk(with_mb(mb, []), room)
+        same(
+            "${ends(FLOOR - 1, .Share)} ${ends(FLOOR, .Share)}, ${ends(HELPER_DISK_MB - 1, .Helper)} ${ends(HELPER_DISK_MB, .Helper)}, ${ends(WHOLE_DISK_MB - 1, .Whole)} ${ends(WHOLE_DISK_MB, .Whole)}, ${spent_disk(with_mb(0, lane), .Whole)} ${spent_disk(null, .Whole)}",
+            "true false, true false, true false, false false",
+        )
+    }
+    then "ends one at a time, since a run that looks at many wants one" {
+        let last: Cell<int> = Cell.new(0)
+        [
+            end_taken(last, ENDS_EVERY_MS),
+            end_taken(last, ENDS_EVERY_MS + 1),
+            end_taken(last, 2 * ENDS_EVERY_MS),
+        ] == [true, false, true]
+    }
+    then "asks it to clear first, waits for that, and ends it only where it is too full still" {
+        let next = (asked: int?) -> match full_next(asked, 10000) {
+            .Clears -> "clears",
+            .Waits -> "waits",
+            .Ends -> "ends",
+        }
+        same(
+            "${next(null)} ${next(10000)} ${next(10001 - CLEARS_SECS)} ${next(10000 - CLEARS_SECS)} ${next(10000 - CLEARED_SECS)}",
+            "clears waits waits ends clears",
+        )
+    }
+    then "never ends it within ten minutes of a lane's last run, nor where it does not say when that was" {
+        let spent = with_mb(0, [])
+        same(
+            "${spent_disk(spent, .Whole)} ${spent_disk(spent with { idle_s: LANE_GONE_SECS - 1 }, .Whole)} ${spent_disk(spent with { idle_s: null }, .Whole)}",
+            "true false false",
+        )
+    }
+    then "is what stopped a run that says so by the C library's words" {
+        wanted_room("ld: write failed: No space left on device") &&
+            !wanted_room("no space between `a` and `b`")
+    }
+}
+
+spec "a run that never began" {
+    then "is told with ssh's own last word, and begun again once" {
+        same(
+            "${unbegun_told("r1", last_word("a warning\nmux_client_request_session: session request failed\n\n"), true)} | ${unbegun_told("r1", last_word(" \n"), false)}",
+            "the run r1 never began (ssh said: mux_client_request_session: session request failed); begun again on a new connection | the run r1 never began (ssh said nothing)",
+        )
+    }
+}
+
+spec "a run that waits" {
+    let dial = (name: string, roomy: bool, free: bool) -> RemoteDial {
+        name: RemoteName(name),
+        free: free,
+        at_ms: 0,
+        roomy: roomy,
+    }
+    then "says for what, how many have it and how long it has waited" {
+        let dials = [dial("p1", true, false), dial("p2", true, false), dial("p3", false, false)]
+        same(
+            [
+                waits_told(RemoteRoom.Whole, null, dials, 60, 11),
+                waits_told(RemoteRoom.Share, null, [dial("p1", true, true)], 4, 1),
+                waits_told(RemoteRoom.Share, RemoteName("p18"), [], 1, 3),
+            ]
+                .join("; "),
+            "waits for a runner of its own with 18 GB free: 2 of 60 have it, all taken, 11 min; waits for a place on a runner: 1 of 4 have it, 1 not taken, 1 min; waits for p18, which is taken, 3 min",
+        )
+    }
+    then "and one found standing after its asking was lost says so" {
+        unbegun_told("r1", "", true, true) == "the run r1 was not heard to begin, but stands: it is heard on a new connection"
+    }
+}
+
+spec "a runner of the lane's last round" {
+    then "is one sent to within the half hour, and none that never was" {
+        same(
+            "${lately(10000, 11800) ?? 0} ${lately(10000, 11801) ?? 0} ${lately(null, 5) ?? 0}",
+            "10000 0 0",
+        )
+    }
+}
+
+spec "a runner that is not heard" {
+    then "is gone where others are heard, and no more than unheard where nothing is" {
+        let word = (s: UnheardFault) -> match s {
+            .Theirs -> "theirs",
+            .Ours -> "ours",
+            .Broken -> "broken",
+        }
+        same(
+            "${word(unheard_fault(false, false))} ${word(unheard_fault(true, false))} ${word(unheard_fault(null, false))} ${word(unheard_fault(null, true))} ${word(unheard_fault(true, true))}",
+            "theirs theirs ours broken broken",
+        )
+    }
+}

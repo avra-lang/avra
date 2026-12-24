@@ -1,0 +1,156 @@
+//! PATTERNS' TYPING CHECKS: what each pattern of a typed file binds, and what it asks of the value it meets, held to the
+//! pattern's laws. The names a pattern binds are those its rules define (`AVRA_SCOPING`), so a new pattern is held with no
+//! line here.
+//!
+//! COST: each pattern's subtree is read once for each pattern around it.
+use @std.syntax.{NULLABLE, SyntaxNamed, SyntaxType, UNION}
+use avra.{
+    AvraArm,
+    AvraEither,
+    AvraList_pattern,
+    AvraPattern,
+    parse_avra_rule_id_arm,
+    parse_avra_rule_id_either,
+    parse_avra_rule_id_list_pattern,
+    parse_avra_rule_id_pattern,
+    parse_avra_rule_id_record_pattern,
+}
+use features.patterns.voices.{
+    alternative_names,
+    alternative_types,
+    bound_twice,
+    literal_unmet,
+    parts_miscounted,
+    rest_twice,
+}
+use items.{AvraVoice, avra_shown}
+use laws.{AvraFault, AvraTelling, law}
+use layouts.{avra_payloads}
+use lowers.{enclosing}
+use names.{AVRA_SCOPING}
+use types.{AvraTypedFile}
+
+/// The rules a pattern is written by.
+const PATTERNS: List<int> = [parse_avra_rule_id_pattern, parse_avra_rule_id_record_pattern, parse_avra_rule_id_list_pattern]
+
+/// A fault of a pattern, told in place of what met there.
+fn fault(at: int, voice: AvraVoice) -> AvraFault { AvraFault { at: at, voice: voice, told: AvraTelling.Instead } }
+
+/// The pattern at `e` of `t`, which binds a name twice.
+@law(parse_avra_rule_id_pattern, parse_avra_rule_id_record_pattern, parse_avra_rule_id_list_pattern)
+fn binds_twice(t: AvraTypedFile, e: int) -> List<AvraFault> { t.repeats(e) }
+
+/// The pattern at `e` of `t`, a literal its value is never, or a variant taking other parts than it carries.
+@law(parse_avra_rule_id_pattern)
+fn never_met(t: AvraTypedFile, e: int) -> List<AvraFault> { t.pattern_misfits(AvraPattern { tree: t.meant.tree, at: e }) }
+
+/// The list pattern at `e` of `t`, written with more than one `..`.
+@law(parse_avra_rule_id_list_pattern)
+fn rests_twice(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let p = AvraList_pattern { tree: t.meant.tree, at: e }
+    if p.spread().length < 2 { [] } else { [fault(e, rest_twice())] }
+}
+
+/// The alternatives at `e` of `t`, an arm's or a payload's, one binding other names than the first, or one at another type.
+@law(parse_avra_rule_id_arm, parse_avra_rule_id_either)
+fn alternatives_unlike(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    t.alternatives_apart(if tree.rule_of(e) == parse_avra_rule_id_arm { AvraArm { tree: tree, at: e }.pattern() } else { AvraEither { tree: tree, at: e }.pattern() })
+}
+
+impl AvraTypedFile {
+    /// The names the pattern `e` binds; where it holds alternatives, the first stands for them all.
+    fn names_bound(e: int) -> List<SyntaxNamed> {
+        let tree = self.meant.tree
+        let held = tree.nodes_in(e)
+        let inner = if tree.rule_of(e) == parse_avra_rule_id_either { held.take(1) } else { held }
+        tree.named(e, AVRA_SCOPING.defines).concat(inner.flat_map(self.names_bound))
+    }
+
+    /// Each name the pattern `e` binds after it bound it once.
+    fn repeated(e: int) -> List<SyntaxNamed> {
+        let bound = self.names_bound(e)
+        [b for i, b in bound if bound.take(i).any(it.name == b.name)]
+    }
+
+    /// Each repeat the pattern `e` holds that no pattern around it holds too: one is said once, by the outermost.
+    fn repeats(e: int) -> List<AvraFault> {
+        let found = self.repeated(e)
+        if found.is_empty() { return [] }
+        let tree = self.meant.tree
+        let around = enclosing(tree, e).filter((n) -> PATTERNS.contains(tree.rule_of(n) ?? -1)).flat_map(self.repeated).map(it.at)
+        [fault(b.at, bound_twice(b.name)) for b in found if !around.contains(b.at)]
+    }
+
+    /// Each of the alternatives `ps` that binds other names than the first, or a name at another type.
+    fn alternatives_apart(ps: List<AvraPattern>) -> List<AvraFault> {
+        if ps.length < 2 { return [] }
+        let first = self.names_bound(ps[0].at)
+        [f! for i, p in ps if i > 0 for f in [self.alternative_apart(first, p, i + 1)] if f != null]
+    }
+
+    /// Why the `nth` alternative `p` of a pattern whose first binds `first` is refused; none where it binds the same.
+    fn alternative_apart(first: List<SyntaxNamed>, p: AvraPattern, nth: int) -> AvraFault? {
+        let own = self.names_bound(p.at)
+        let names = first.map(it.name).distinct()
+        let theirs = own.map(it.name).distinct()
+        if names.any((n) -> !theirs.contains(n)) || theirs.any((n) -> !names.contains(n)) {
+            return fault(p.at, alternative_names(names, nth, theirs))
+        }
+        for b in own {
+            let was = self.typed.type_at(first.find(it.name == b.name)!.at)
+            let now = self.typed.type_at(b.at)
+            if known(was) && known(now) && was != now {
+                return fault(b.at, alternative_types(b.name, was, nth, now))
+            }
+        }
+        null
+    }
+
+    /// Why the pattern `p` never meets a value of its type, or takes other parts than it carries.
+    fn pattern_misfits(p: AvraPattern) -> List<AvraFault> {
+        let met = self.typed.type_at(p.at)
+        if !known(met) { return [] }
+        if !self.meets(p, met) {
+            return [fault(p.at, literal_unmet(p.written(), met))]
+        }
+        let word? = p.variant()?.written() else { return [] }
+        let written = p.either().length
+        let carries? = self.parts_carried(met, word) else { return [] }
+        if written == 0 || written == carries { return [] }
+        [fault(p.at, parts_miscounted("${avra_shown(met)}.${word}", carries, written))]
+    }
+
+    /// Whether a value of the type `met` may be the literal the pattern `p` spells; any other pattern may meet it.
+    fn meets(p: AvraPattern, met: SyntaxType) -> bool {
+        let read = self.seen.laying()
+        let shape = read.seen(met)
+        if p.none() != null { return shape.nullable() }
+        let wanted = when {
+            p.number() != null -> ["int"]
+            p.text() != null -> ["string", "Bytes"]
+            p.yes() != null || p.no() != null -> ["bool"]
+            _ -> []
+        }
+        if wanted.is_empty() { return true }
+        let held = if shape.nullable() { read.seen(shape.args()[0]) } else { shape }
+        !known(held) || held.head() == UNION || wanted.contains(held.head()!.plain())
+    }
+
+    /// How many parts the variant `name` of the type `met` carries; none where no layer lays the type out so.
+    fn parts_carried(met: SyntaxType, name: string) -> int? {
+        let shape = self.seen.laying().seen(met)
+        let head? = if shape.head() == NULLABLE { shape.args()[0] } else { shape }.head() else { return null }
+        let laid? = self.seen.laid(head) else { return null }
+        match laid {
+            .Enum(_, variants, names) -> {
+                let i = names.index_of(name)
+                if i < 0 { null } else { avra_payloads(variants[i]).length }
+            },
+            .Record(_, _, _, _) -> null,
+        }
+    }
+}
+
+/// Whether the type `t` is one typing learned, and refused nothing of.
+fn known(t: SyntaxType) -> bool { !t.is_param() && !t.refused() }

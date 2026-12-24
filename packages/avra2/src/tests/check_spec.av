@@ -1,0 +1,78 @@
+// `check --syntax` judges every package below a directory over one store kept there: a clean tree says nothing, a
+// refused file is said where it stands, and a check after an edit works out only what the edit reaches.
+use @std.avrac.compiler.place.{Place}
+use @std.io.{make_dirs, read_text, write_text}
+use @std.test.{all_of, same}
+use @std.time.{now_ms}
+use commands.{CheckReport, checked_at}
+
+/// The witness of two packages, one reaching the other, beside this package.
+fn witness() -> string { "${Place.here().package()!.root}/../std-avra/witness/across" }
+
+/// The witness copied into a directory of its own under a name of its own, so its edits are this run's alone and nothing the
+/// machine's store holds answers for it.
+fn copied() -> string {
+    let run = now_ms()
+    let dir = "${Place.here().package()!.root}/build/check_spec/${run}"
+    for d in ["src", "lib/src"] { let _ = make_dirs("${dir}/${d}") }
+    for f in ["avra.toml", "src/main.av", "lib/avra.toml", "lib/src/lib.av"] {
+        let _ = write_text("${dir}/${f}", read_text("${witness()}/${f}") catch "")
+    }
+    edited(dir, "avra.toml", "name = \"across\"", "name = \"across${run}\"")
+    dir
+}
+
+/// The file at `path` below `dir` with `from` written as `to`.
+fn edited(dir: string, path: string, from: string, to: string) {
+    let at = "${dir}/${path}"
+    let _ = write_text(at, (read_text(at) catch "").replace(from, to))
+}
+
+/// A report's counts: packages, files, those unbroken, refusals.
+fn counted(r: CheckReport) -> string { "${r.packages} ${r.files} ${r.unbroken} ${r.said.length}" }
+
+spec "check --syntax — one store for the tree" {
+    let dir = copied()
+    let cold = checked_at(dir)
+    let again = checked_at(dir)
+    edited(dir, "src/main.av", "-> Meters { m }", "-> Meters { meters(length(m)) }")
+    let body = checked_at(dir)
+    edited(dir, "src/main.av", "-> Meters { meters(length(m)) }", "-> Meters { 1 }")
+    let refused = checked_at(dir)
+    edited(dir, "src/main.av", "-> Meters { 1 }", "-> Meters { ) }")
+    let unread = checked_at(dir)
+
+    given "two packages, one reaching the other" {
+        then "a clean tree is judged whole and says nothing" {
+            same(counted(cold), "2 2 2 0")
+        }
+        then "a check over nothing new works nothing out" {
+            same("${again.worked}", "0")
+        }
+        then "a body edit works out some questions, fewer than a cold check" {
+            same("${body.worked > 0 && body.worked < cold.worked}", "true")
+        }
+        then "a mistyped file is refused once and still reads" {
+            all_of(
+                [
+                    same(counted(refused), "2 2 2 1"),
+                    same("${refused.said.all(it.contains("src/main.av"))}", "true"),
+                ],
+            )
+        }
+        then "a file that does not read is refused, and counted out alone" {
+            all_of(
+                [
+                    same("${unread.files} ${unread.unbroken}", "2 1"),
+                    same(
+                        "${!unread.said.is_empty() && unread.said.all(it.contains("src/main.av"))}",
+                        "true",
+                    ),
+                ],
+            )
+        }
+        then "each check's kept answers hold when worked again" {
+            same("${[cold, again, body, refused, unread].all(it.held)}", "true")
+        }
+    }
+}

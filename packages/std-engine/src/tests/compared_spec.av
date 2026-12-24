@@ -1,0 +1,140 @@
+// Two stores that answer of one program: what stands in both and answers otherwise is told, and where that began.
+use @std.engine.compared.{EngineCompared}
+use @std.engine.encoding.{Encoded}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{removed_tree, this_process}
+use @std.test.{same}
+use @std.text.{text_before}
+
+@Encoded
+type Words = { words: string }
+
+fn asked(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+fn words_of(e: Engine, query: string) -> string { Words.from_saved(e.asked(asked(query)))!.words }
+
+/// `query` worked out by `run`, its code printed alike whatever it does.
+fn defined(query: string, run: fn(Engine) -> string, input: bool = false) -> EngineDefinition {
+    EngineDefinition { query: query, body_print: code_print("1"), input: input, run: (e, _a) -> Words { words: run(e) }.saved() }
+}
+
+/// `top` reads `middle` and `beside`, `middle` reads `low`, and `low` and `beside` the source: `low` answers `says`.
+fn definitions(says: string, source: string) -> List<EngineDefinition> {
+    [
+        defined("source", (_e) -> source, input: true),
+        defined("low", (e) -> "${says} ${words_of(e, "source").length}"),
+        defined("middle", (e) -> "middle of ${words_of(e, "low")}"),
+        defined("beside", (e) -> "beside ${words_of(e, "source")}"),
+        defined("top", (e) -> "${words_of(e, "middle")}, ${words_of(e, "beside")}"),
+    ]
+}
+
+/// A build over the store at `dir` that asks `wanted`.
+fn built(dir: EnginePath, says: string, source: string, wanted: string = "top") {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions(says, source))
+    e.resumed("w")
+    let _ = words_of(e, wanted)
+    e.kept_frontier("w")
+    store.closed()
+}
+
+/// What `kept` and `fresh`, each a build over a store of its own, are told to differ in.
+fn told(name: string, kept: fn(EnginePath), fresh: fn(EnginePath), handed: bool = false) -> string {
+    let base = "/tmp/avra-engine-compared-${this_process()}-${name}"
+    let mine = EnginePath("${base}/kept")
+    let other = EnginePath("${base}/fresh")
+    kept(mine)
+    fresh(other)
+    let a = disk_store(if handed { handed_over(mine, EnginePath("${base}/handed")) } else { mine })
+    let b = disk_store(other)
+    let c = Engine
+        .opened(a, definitions("", ""))
+        .compared(Engine.opened(b, definitions("", "")), "w")
+    a.closed()
+    b.closed()
+    let _ = removed_tree(base)
+    if c == null { "nothing kept" } else { spelled(c!) }
+}
+
+/// The store at `to`, handed the graph alone of the build the one at `from` keeps.
+fn handed_over(from: EnginePath, to: EnginePath) -> EnginePath {
+    let a = disk_store(from)
+    let b = disk_store(to)
+    let _ = Engine
+        .opened(a, definitions("", ""))
+        .graph_handed(Engine.opened(b, definitions("", "")), "w")
+    a.closed()
+    b.closed()
+    to
+}
+
+fn spelled(c: EngineCompared) -> string {
+    let began = c
+        .began()
+        .map((d) -> if d.input { "${d.query}, an input" } else { d.query })
+        .join(" ")
+    let verdict = if c.alike() { "alike" } else { "NOT ALIKE" }
+    "${verdict}: ${c.both} both, ${c.kept_alone} and ${c.fresh_alone} alone; ${c.differing.map(it.query).sorted_by(text_before).join(" ")}; began at ${began}"
+}
+
+spec "two stores of one program" {
+    then "that answer alike differ in nothing" {
+        same(
+            told("alike", (d) -> built(d, "low", "s"), (d) -> built(d, "low", "s")),
+            "alike: 5 both, 0 and 0 alone; ; began at ",
+        )
+    }
+    then "an answer kept that its question answers no more is told, and what rests on it, begun where it is" {
+        // the code of `low` moved and its print did not: the kept store answers what it answered
+        same(
+            told(
+                "wrong",
+                (d) -> {
+                    built(d, "old", "s")
+                    built(d, "low", "s")
+                },
+                (d) -> built(d, "low", "s"),
+            ),
+            "NOT ALIKE: 5 both, 0 and 0 alone; low middle top; began at low",
+        )
+    }
+    then "an input read otherwise is told as one" {
+        same(
+            told("input", (d) -> built(d, "low", "s"), (d) -> built(d, "low", "t")),
+            "NOT ALIKE: 5 both, 0 and 0 alone; beside source top; began at source, an input",
+        )
+    }
+    then "a question one of them never asked is counted and held to nothing" {
+        same(
+            told("less", (d) -> built(d, "low", "s"), (d) -> built(d, "low", "s", wanted: "middle")),
+            "alike: 3 both, 2 and 0 alone; ; began at ",
+        )
+    }
+    then "a graph handed over alone is held to the other as the store it came from is" {
+        same(
+            told(
+                "handed",
+                (d) -> {
+                    built(d, "old", "s")
+                    built(d, "low", "s")
+                },
+                (d) -> built(d, "low", "s"),
+                handed: true,
+            ),
+            "NOT ALIKE: 5 both, 0 and 0 alone; low middle top; began at low",
+        )
+    }
+    then "none is handed over of a program that was never built" {
+        same(
+            told("unhanded", (_d) -> {}, (d) -> built(d, "low", "s"), handed: true),
+            "nothing kept",
+        )
+    }
+    then "a program one of them never built is held to nothing" {
+        same(told("none", (d) -> built(d, "low", "s"), (_d) -> {}), "nothing kept")
+    }
+}

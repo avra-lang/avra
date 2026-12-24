@@ -1,0 +1,73 @@
+//! A JOB THAT MAY RUN LONG says where it stands every 30 s: one ticker and one line, for remote test and land.
+use @std.time.{duration_text, ms, now_ms, sleep}
+use runs.verdict.{SpecRun}
+
+/// How often a job still running says where it stands, in milliseconds.
+export const PROGRESS_MS = 30 * 1000
+
+/// How often a round looks which of its files ended, in milliseconds.
+export const ENDED_MS = 2 * 1000
+
+/// The line of one file that ended: its mark, what it took to compile and to run, and how many of the round's are left.
+export fn ended_line(file: string, held: bool, compile_ms: int, run_ms: int, left: int) -> string {
+    "${if held { "✓" } else { "✗" }} ${file}  ${duration_text(compile_ms)} to compile, ${duration_text(run_ms)} to run; ${left} left"
+}
+
+/// The line of a file of `package` that ended and is not green: what it came to and the first of its cases that failed. Whether
+/// the trunk's is red the same way is told after.
+export fn red_line(package: string, run: SpecRun) -> string {
+    let more = run.failures.length - 1
+    let named = when {
+        run.failures.is_empty() -> ""
+        more == 0 -> "; ${run.failures[0].of}"
+        _ -> "; ${run.failures[0].of}, and ${more} more"
+    }
+    "✗ ${package} ${run.file}  ${run.verdict.told()}${named}; the trunk's own is looked at next"
+}
+
+/// The progress line: elapsed time, work done of the total, and the names still at it.
+export fn progress_line(
+    done: int,
+    total: int,
+    unit: string,
+    label: string,
+    names: List<string>,
+    elapsed_ms: int,
+) -> string {
+    let listed = if names.is_empty() { "none yet" } else { names.join(", ") }
+    "… ${duration_text(elapsed_ms)}: ${done}/${total} ${unit} done; ${label}: ${listed}"
+}
+
+/// Says where a job stands every `every_ms`, 30 s unless told, until `stopped`, or once at `until_ms` after `began` where that is positive and
+/// then ends. A tick answers whether the watch goes on. At that deadline every task in `stop` is cancelled, so a proof
+/// still running is stopped with its suites.
+export fn watch_progress(
+    began: int,
+    stopped: Cell<bool>,
+    until_ms: int,
+    tick: fn(int) -> bool,
+    stop: List<Task<int>>,
+    every_ms: int = PROGRESS_MS,
+) -> bool {
+    mut next_say = began + every_ms
+    while !stopped.get() {
+        let now = now_ms()
+        let deadline = if until_ms > 0 { began + until_ms } else { next_say }
+        let wake = if deadline < next_say { deadline } else { next_say }
+        let wait = wake - now
+        if wait > 0 { sleep(ms(wait)) }
+        if stopped.get() { return true }
+        let after = now_ms()
+        let elapsed = after - began
+        if until_ms > 0 && elapsed >= until_ms {
+            let keep = tick(elapsed)
+            for t in stop { t.cancel() }
+            return keep
+        }
+        if after >= next_say {
+            if !tick(elapsed) { return false }
+            next_say = after + every_ms
+        }
+    }
+    true
+}

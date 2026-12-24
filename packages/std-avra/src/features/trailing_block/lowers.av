@@ -1,0 +1,157 @@
+//! TRAILING_BLOCK'S LOWERING: the closure a trailing block makes and the call that takes it as its last seat, plus
+//! the argument and seat helpers the call sites share.
+use @std.ir.{Layout, Reg}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use avra.{AvraArgument}
+use calls.{AvraCallSite}
+use layouts.{avra_layout, avra_seats}
+use lowers.{
+    AvraLowering,
+    AvraSiting,
+    AvraStepAt,
+    AvraSubject,
+    arguments,
+    lowering,
+    not_one,
+    resolving,
+    rows,
+}
+
+/// Whether `n` is a written argument, not a trailing block.
+export fn trailing_is_argument(cx: AvraLowering, n: int) -> bool {
+    let t = cx.file.meant.tree
+    let r? = t.rule_of(n) else { return false }
+    cx.lowering.names[r] == "argument"
+}
+
+/// The name the argument `n` passes itself by; none where it stands bare or is a trailing block.
+export fn trailing_argument_name(cx: AvraLowering, n: int) -> string? {
+    if !trailing_is_argument(cx, n) { return null }
+    let a = AvraArgument { tree: cx.file.meant.tree, at: n }
+    a.label()?.written()
+}
+
+/// The node holding the value the argument `n` hands: what follows the name of the seat it names, where it names one;
+/// `n` itself where it is no written argument.
+export fn trailing_argument_value(cx: AvraLowering, n: int) -> int {
+    if !trailing_is_argument(cx, n) { return n }
+    AvraArgument { tree: cx.file.meant.tree, at: n }.expr()?.at ?? n
+}
+
+/// The trailing blocks the call step `e` writes, in order.
+export fn trailing_nodes(cx: AvraLowering, e: int) -> List<int> {
+    let t = cx.file.meant.tree
+    [c for c in t.children(e) for r in [t.rule_of(c)] if r != null for n in [cx.lowering.names[r!]] if n == "trail" || n == "block"]
+}
+
+/// The arguments the call step `e` passes: those written in its parentheses, then each trailing block it writes.
+export fn trailing_given(cx: AvraLowering, e: int, argument: SyntaxLowered) -> List<int> {
+    cx.nodes(argument).concat(trailing_nodes(cx, e))
+}
+
+/// The registers the nodes `a` holds answer in, in order; none where one does not lower.
+export fn trailing_lowered_all(cx: AvraLowering, a: SyntaxLowered) -> List<Reg>? {
+    trailing_lowered_nodes(cx, cx.nodes(a))
+}
+
+/// The registers the nodes `given` answer in, in order; none where one does not lower.
+export fn trailing_lowered_nodes(cx: AvraLowering, given: List<int>) -> List<Reg>? {
+    let made = given.map(cx.lowered)
+    if made.any(it == null) { null } else { made.map(it!) }
+}
+
+/// A seat of a closure: a node's own seat lowered, or a written binding's name bound to its seat.
+export fn seat_bound(cx: AvraLowering, p: int) -> Reg? {
+    if cx.file.meant.tree.rule_of(p) != null { cx.lowered(p) } else { seat_name_bound(cx, p) }
+}
+
+/// A named seat a written binding names: its layout from its type, the next register, bound to the name.
+export fn seat_name_bound(cx: AvraLowering, d: int) -> Reg? {
+    cx.attempting(SyntaxLowered.Nodes([d]))
+    let l? = cx.layout_of(d) else { return cx.unlaid_at(d, cx.type_of(d)) }
+    let r = cx.seated(l)
+    cx.bound.put(d, r)
+    r
+}
+
+/// The one seat a trailing block's arms match: a register of the first seat of its fn type, bound to `it` where read.
+export fn arms_seat_of(cx: AvraLowering, e: int) -> Reg? {
+    let seat? = avra_seats(cx.type_of(e)).first() else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let l? = avra_layout(seat, cx.laying) else { return cx.unlaid_at(e, seat) }
+    let r = cx.seated(l)
+    if cx.pronouns.has(e) { cx.bound.put(e, r) }
+    r
+}
+
+/// The body of a unit: arms matching `subject`, statements answering the last of them, or a carried closure's value.
+export fn filed_body(
+    cx: AvraLowering,
+    e: int,
+    value: SyntaxLowered,
+    answer: SyntaxType?,
+    arms: List<int>,
+    stmts: List<int>?,
+    subject: Reg?,
+    closure: Reg?,
+    carries: bool,
+) -> Reg? {
+    if !arms.is_empty() {
+        let l = if answer == null { Layout.Void } else { avra_layout(answer!, cx.laying) ?? Layout.Void }
+        cx.tailed_arms(e, subject!, arms, l, answer)
+    } else if stmts != null && carries {
+        cx.framed(false, () -> cx.entered_under(e, closure!, (c) -> stmts!.fold(null, (_last: Reg?, s) -> c.lowered(s))), stmts!.last())
+    } else if stmts != null {
+        cx.framed(false, () -> stmts!.fold(null, (_last: Reg?, s) -> cx.lowered(s)), stmts!.last())
+    } else if carries {
+        cx.framed(false, () -> cx.entered_under(e, closure!, (c) -> c.operand(e, value)))
+    } else if cx.nodes(value).length == 1 {
+        cx.operand(e, value)
+    } else {
+        let inside = cx with { answering: e }
+        inside.framed(false, () -> inside.nodes(value).fold(null, (_last: Reg?, s) -> inside.lowered(s)), e)
+    }
+}
+
+/// A trailing block: the closure it stands for, its seats bound and its statements answering the seat it fills.
+@lowering
+fn trail_closure(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let arms = cx.nodes(args[2])
+    if !arms.is_empty() { return cx.closed(e, [], SyntaxLowered.Nodes([]), arms: arms) }
+    let stmts = cx.nodes(args[1])
+    let value: List<int>? = if stmts.is_empty() { null } else { stmts }
+    let params = cx.nodes(args[0])
+    if cx.pronouns.has(e) { cx.closed(e, params, SyntaxLowered.Nodes([]), pronoun: true, stmts: value) } else { cx.closed(e, params, SyntaxLowered.Nodes([]), stmts: value) }
+}
+
+/// A trailing block after a value with no parentheses: the value called with the block as its last argument. The value
+/// is the step's subject, or the name this rule writes where no step leads to it.
+@lowering
+fn trail_call(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    if args.is_empty() { return arguments(cx, e, [SyntaxLowered.Nodes([])]) }
+    let first? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let none: Map<int, Reg> = {}
+    let walk = cx with { path_reads: Cell.new(none) }
+    let at = AvraSubject { node: cx.referred(first), held: null }
+    arguments(walk with { subject: at }, e, [SyntaxLowered.Nodes([])])
+}
+
+/// A trailing block's sites: under the closure it makes.
+@resolving("trail_closure")
+fn trail_closure_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    cx.sites_within(e, cx.closed_over(e, at))
+}
+
+/// A trailing block with no parentheses: the call of the value before it, or of the name the rule writes where no step
+/// leads to it.
+@resolving("trail_call")
+fn trail_call_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    let step? = at.step ?? (if args.is_empty() { null } else {
+        let first? = cx.nodes(args[0]).first() else { return cx.sites_within(e, at) }
+        AvraStepAt { node: cx.referred(first), held: false }
+    }) else { return cx.sites_within(e, at) }
+    cx.site(e, cx.fn_callee(step), at)
+}

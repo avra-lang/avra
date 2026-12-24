@@ -1,0 +1,159 @@
+// The avra3 compile check land makes on packages judged by avra2: a file that compiled on the trunk and does not compile
+// with the composed tree's own avra3 now is named with its first error.
+use @std.io.{env, make_dirs, removed_tree, text_at, write_text}
+use @std.path.{joined_path}
+use @std.test.{HostKind, same}
+use remote.lane.{RemoteLane}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.round.{
+    RemoteRound,
+    RemoteTest,
+    SpecJudge,
+    compile_regressions,
+    compile_run,
+    first_compile_error,
+}
+use remote.wire.{RemoteLaneId}
+use runs.verdict.{SpecLog, SpecRun, SpecVerdict, joined, runs_in}
+
+/// A `SpecRun` with `verdict` on `host`.
+fn ran(file: string, verdict: SpecVerdict, host: HostKind = HostKind.Elf) -> SpecRun {
+    SpecRun { file: file, verdict: verdict, failures: [], log: "log", host: host }
+}
+
+/// The line a compile-only round writes, with the tree's own `own` avra3 and no run.
+fn compile_line(own: string) -> string {
+    let round = RemoteRound {
+        lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+        room: RemoteRoom.Share,
+        store: RemoteStore.Shared,
+        package: "p",
+        judge: SpecJudge.Avra2,
+        files: [],
+        own: own,
+        compile_only: true,
+    }
+    let test = round
+        .test_of(RemoteTest { file: "src/tests/a_spec.av", home: "packages/p", proofs: [] })
+    "${test.by}\n${test.line}"
+}
+
+spec "a compile that fails where the trunk's ran is a regression" {
+    let before = [
+        ran("a.av", SpecVerdict.Ran(0, 5)),
+        ran("b.av", SpecVerdict.Broke("no count, ended by 2")),
+        ran("c.av", SpecVerdict.Ran(0, 2), HostKind.MachO),
+        ran("d.av", SpecVerdict.NotHost),
+    ]
+    then "names the file and its first error" {
+        let bad = compile_regressions(
+            before,
+            [ran("a.av", SpecVerdict.Broke("error[type.mismatch]: wants `int`"))],
+        )
+        bad == ["a.av: error[type.mismatch]: wants `int`"]
+    }
+    then "ignores a file the trunk did not run, did not have, or ran on another host" {
+        let now = [
+            ran("b.av", SpecVerdict.Broke("error[type.unknown]: no")),
+            ran("c.av", SpecVerdict.Broke("error[type.unknown]: no"), HostKind.Elf),
+            ran("d.av", SpecVerdict.Broke("error[type.unknown]: no")),
+            ran("new.av", SpecVerdict.Broke("error[type.unknown]: no")),
+        ]
+        compile_regressions(before, now).is_empty()
+    }
+    then "passes what compiled now" {
+        compile_regressions(before, [ran("a.av", SpecVerdict.Ran(0, 1))]).is_empty()
+    }
+    then "does not count an absent trunk record as compiled" {
+        compile_regressions(
+                before,
+                [ran("absent.av", SpecVerdict.Broke("error[type.unknown]: no"))],
+            )
+                .is_empty() &&
+            compile_regressions(
+                [],
+                [ran("absent.av", SpecVerdict.Broke("error[type.unknown]: no"))],
+            )
+                .is_empty()
+    }
+    then "does not count an empty or failed trunk record as compiled" {
+        compile_regressions(
+            [ran("empty.av", SpecVerdict.Ran(0, 0)), ran("failed.av", SpecVerdict.Ran(1, 0))],
+            [
+                ran("empty.av", SpecVerdict.Broke("error[type.unknown]: no")),
+                ran("failed.av", SpecVerdict.Broke("error[type.unknown]: no")),
+            ],
+        )
+            .is_empty()
+    }
+}
+
+spec "the first error word of a failed compile" {
+    then "picks the error line, not a warning before it" {
+        first_compile_error(
+            "a development image, not optimized\nerror[type.mismatch]: wants `int`\n  more\n",
+            "",
+            1,
+        ) == "error[type.mismatch]: wants `int`"
+    }
+    then "takes an avra refusal or an internal compiler error" {
+        first_compile_error("avra: a string holds a NUL\n", "", 1) == "avra: a string holds a NUL" &&
+            first_compile_error("", "internal compiler error: trap", 1) == "internal compiler error: trap"
+    }
+    then "falls back to the first line, then the status" {
+        first_compile_error("\n\nfirst line\nsecond\n", "", 2) == "first line" &&
+            first_compile_error("", "", 124) == "ended by 124"
+    }
+}
+
+spec "the compile-only line builds with the tree's own avra3 and never runs it" {
+    then "runs the own avra3 on the file and writes its own compiler identity" {
+        let line = compile_line("build/own/7")
+        same(
+            "${line.starts_with("\$PWD/packages/../build/own/7/avra3\n")} ${line.contains("\$PWD/../../build/own/7/avra3 \$PWD/src/tests/a_spec.av")} ${line.contains("avra2 test")} ${line.contains("exec ./build")}",
+            "true true false false",
+        )
+    }
+}
+
+spec "a compile run's kept log reads back as the same run" {
+    then "a compile that stood reads back as passed and one that failed as not compiled" {
+        let root = "${env("PWD") ?? "."}/build/compile-run-spec"
+        let _ = removed_tree(root)
+        let _ = make_dirs(joined_path(root, "a"))
+        let _ = make_dirs(joined_path(root, "b"))
+        let _ = write_text(
+            joined_path(joined_path(root, "b"), "err"),
+            "error[type.mismatch]: wants `int`\n",
+        )
+        let stood = compile_run(
+            RemoteTest { file: "src/tests/a_spec.av", home: "packages/p", proofs: [] },
+            root,
+            "a",
+            0,
+        )
+        let failed = compile_run(
+            RemoteTest { file: "src/tests/b_spec.av", home: "packages/p", proofs: [] },
+            root,
+            "b",
+            1,
+        )
+        let kept = text_at(joined_path(joined_path(root, "a"), "judged")) ?? ""
+        let log = joined(
+            [stood, failed],
+            (r) -> SpecLog(text_at(joined_path(joined_path(root, r.log), "judged")) ?? ""),
+        )
+        let back = runs_in(log, "kept.log")
+        let bad = compile_regressions(
+            back,
+            [
+                ran("src/tests/a_spec.av", SpecVerdict.Broke("now broken")),
+                ran("src/tests/b_spec.av", SpecVerdict.Broke("now broken")),
+            ],
+        )
+        let _ = removed_tree(root)
+        kept == "0 failed, 1 passed\n" &&
+            back.length == 2 &&
+            bad == ["src/tests/a_spec.av: now broken"]
+    }
+}

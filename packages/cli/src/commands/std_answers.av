@@ -1,0 +1,225 @@
+//! THE TOOLCHAIN'S STD ANSWERS: an installed toolchain ships, beside its std, the packs its own
+//! binary kept over that std (`make install`), so a program's first build works out none of std.
+//! They are laid into the machine's store once per binary with the kept files naming every question
+//! in them (layered_store's shared save writes one), each file published whole, so a reader sees a
+//! pack or none and the store's compaction keeps them whenever it runs; a binary whose queries print otherwise never reads them, and every answer is held to the
+//! inputs it read wherever it was kept. A machine store that can't take them, or can't stand at
+//! all, is said once, and the build works without it.
+//! BESIDE THEM, THE INSTALL'S VERDICT: each std file its own check found nothing refusing, by its
+//! digest. A file's refusals read what it uses, so the verdict stands only whole: while every file it
+//! names stands on the toolchain's std with its digest, unpinned, and its packages hold no other
+//! file, those files are asked no law; one edited, added or pinned, and every std file is judged as
+//! any dependency is.
+//! AND THE VOUCH: beside the packs, the key of every (question, answer) pair they hold
+//! (`vouch-<print>`, @std/program's vouch.av). While the verdict holds, a record whose pair it holds
+//! stands with none of its reads asked; the moment the verdict doesn't, the vouch is let go and every
+//! record stands read by read again.
+//! A CHECKOUT IS A TOOLCHAIN TOO: `tools/std_answers.sh` makes its binary's answers over the checkout's own std
+//! with the same writer, beside the binary in `build/answers`.
+use settings.{cli_settings}
+use @std.avrac.compiler.{
+    ProgramFile,
+    dependent_worked,
+    program_files,
+    spelled_file,
+    package_vouched,
+}
+use @std.avrac.compiler.backend.{disk_free_at}
+use @std.avrac.core.{digest_of, distinct}
+use @std.io.{IoError, append_bytes, drafted, env, exists, link, make_dirs, read_bytes, remove}
+use @std.path.{joined_path}
+use @std.program.address.{SourceFileAddress, source_file}
+use @std.program.disk_store.{packs_answering, vouch_keys_in}
+use @std.program.layered_store.{program_store_at}
+use @std.program.query_engine.{QueryEngine, query_engine}
+use @std.program.source_facts.{source_text, toolchain_verdict}
+use @std.program.vouch.{vouch_at, vouch_from, vouch_let_go, vouch_written}
+
+/// What names a binary's mark in the machine's store: its std answers were laid in.
+const MARK: string = "std-answers-"
+
+/// Where the toolchain keeps its std answers, beside the std this binary reads: a checkout's in
+/// `build/answers` over its `packages`, an install's in `<prefix>/lib/avra/answers` over its
+/// `lib/avra/std`; none for a std found further above.
+fn shipped_answers() -> string? {
+    let std? = std_root() else { return null }
+    let roots = std_roots()
+    let beside = toolchain_files(["answers", "../lib/avra/answers"])
+    when {
+        std == roots[0] -> beside[0]
+        std == roots[1] -> beside[1]
+        _ -> null
+    }
+}
+
+/// Whether the machine's store at `directory` stands for this process: made where it isn't, said
+/// once where it can't be.
+fn machine_store_stands(directory: string) -> bool {
+    match make_dirs(directory) {
+        .Ok(_) -> true,
+        .Err(e) -> {
+            said_once(store_unusable(directory, e))
+            false
+        },
+    }
+}
+
+/// The toolchain's std answers for the queries printed `print`, laid into the machine's store at
+/// `directory` once: each pack it ships that the store lacks, then the mark that they were.
+fn std_answers_laid(directory: string, print: string) {
+    let mark = joined_path(directory, "${MARK}${print}")
+    // a mark stands for packs the store still holds: once its eviction took them, they're laid in again
+    // LICENSED input.store_io: the std answers laid into the machine's store, the store's own files
+    if exists(mark) && !packs_answering(directory, print).is_empty() { return }
+    marks_swept(directory)
+    let shipped? = shipped_answers() else { return }
+    let packs = packs_answering(shipped, print)
+    if packs.is_empty() { return }
+    // the kept files naming every question in them, so the store's compaction keeps what they answer
+    let kept = [n for n in names_at(shipped) ?? [] if n.starts_with("kept-${print}.")]
+    for name in packs.concat(kept) {
+        match pack_laid(joined_path(shipped, name), joined_path(directory, name)) {
+            .Ok(_) -> {},
+            .Err(e) -> {
+                said_once(answers_unlaid(directory, e))
+                return
+            },
+        }
+    }
+    let _ = file_laid(mark, "".bytes())
+}
+
+/// Each mark in the machine's store at `directory` whose binary's packs the store no longer holds,
+/// removed: the store keeps the packs of a bounded few binaries, and their marks with them.
+fn marks_swept(directory: string) {
+    for name in names_at(directory) ?? [] {
+        if !name.starts_with(MARK) { continue }
+        if packs_answering(directory, name.substring(MARK.length, name.length)).is_empty() {
+            let _ = remove(joined_path(directory, name))
+        }
+    }
+}
+
+/// The pack at `from` laid at `to`, unless one stands there: by a second name where it can be.
+fn pack_laid(from: string, to: string) -> Result<string, IoError> {
+    // LICENSED input.store_io: the std answers laid into the machine's store, the store's own files
+    if exists(to) { return .Ok(to) }
+    // a pack is named by its octets and never written again, so a second name for it is exact and
+    // costs no copy; across volumes, or where another process laid it first, the bytes are copied
+    match link(from, to) {
+        .Ok(_) -> .Ok(to),
+        // LICENSED input.store_io: the std answers laid into the machine's store, the store's own files
+        .Err(_) -> if exists(to) { .Ok(to) } else { file_laid(to, read_bytes(from)?) },
+    }
+}
+
+/// `bytes` published whole at `to`: a reader sees the file or none.
+fn file_laid(to: string, bytes: Bytes) -> Result<string, IoError> {
+    let draft = drafted(to)?
+    match draft.write(bytes) {
+        .Ok(_) -> draft.published(to),
+        .Err(e) -> {
+            draft.dropped()
+            .Err(e)
+        },
+    }
+}
+
+/// Whether this process has said why it works without the machine's store.
+once fn said_store() -> Cell<bool> { Cell.new(false) }
+
+/// `words` on stderr, the first time this process says why the machine's store doesn't serve it.
+fn said_once(words: string) {
+    if said_store().get() { return }
+    said_store().set(true)
+    eprintln("avra: ${words}")
+}
+
+fn store_unusable(directory: string, e: IoError) -> string {
+    "the machine's store at ${directory} can't stand (${e.describe().message}), so this build shares nothing across packages"
+}
+
+/// Why the toolchain's std answers couldn't be laid in the machine's store at `directory`: the file and
+/// the cause `e` says, and what the disk holding the store had free, as the store's own save says it.
+fn answers_unlaid(directory: string, e: IoError) -> string {
+    let free = disk_free_at(directory)
+    let room = if free == null { "" } else { ", ${free!} bytes free there" }
+    "the toolchain's std answers couldn't be laid in ${directory} (${e.describe().message}${room}), so this build works std out itself"
+}
+
+/// Where the toolchain keeps its verdict on its std, for the queries printed `print`.
+fn verdict_at(dir: string, print: string) -> string { joined_path(dir, "verdict-${print}") }
+
+/// The std files of the program on `disk` the toolchain's verdict vouches for, each as `spelled_file`
+/// names it: every file it names of a package the program reads, where each of those packages holds
+/// its verdict (`package_vouched`: unpinned, its files standing with the text it judged, none the
+/// verdict doesn't name); else none. A package the program reads nothing of is never judged, so a
+/// small program reads none of the std it doesn't reach. The vouch holds each package the program
+/// reads whose verdict holds, whatever the others do, so a run where no std file moved takes them as
+/// they stand and an edit to one std package lets the vouch go for what read it alone.
+fn vouched_files(engine: QueryEngine, disk: Disk) -> List<string> {
+    vouch_let_go()
+    let shipped? = shipped_answers() else { return [] }
+    let print = queries_print()
+    let at = verdict_at(shipped, print)
+    let pinned = [d for d in disk.deps.keys() if d.starts_with("@std/")]
+    let lines = [l.split("\t") for l in toolchain_verdict(engine, at).split("\n") if !l.is_empty()]
+    let read = distinct([f.package_name for f in program_files(engine, disk.name)])
+    let packages = [p for p in distinct([parts[0] for parts in lines]) if read.contains(p)]
+    let holding = [p for p in packages if package_vouched(engine, at, disk.name, pinned, p)]
+    vouch_from(vouch_at(joined_path(shipped, vouch_name(print))), holding)
+    if packages.is_empty() || holding.length != packages.length { return [] }
+    [spelled_file(source_file(parts[0], parts[1])) for parts in lines if packages.contains(parts[0])]
+}
+
+/// `avra cache vouch <dir>`: THE VOUCH BESIDE THE ANSWERS this binary made at `dir` — the key of every
+/// (question, answer) pair a record of its packs holds, written as `vouch-<print>` (@std/program's
+/// vouch.av): 0, or 1 where it couldn't be written.
+fn vouch_kept(dir: string) -> int {
+    let print = queries_print()
+    let held = vouch_written(joined_path(dir, vouch_name(print)), vouch_keys_in(dir, print))
+    if held < 0 { return 1 }
+    println("avra cache vouch: ${held} pairs vouched at ${dir}")
+    0
+}
+
+/// The name of the vouch for the queries printed `print`.
+fn vouch_name(print: string) -> string { "vouch-${print}" }
+
+/// THE INSTALL'S VERDICT, written where `AVRA_VERDICT_DIR` asks: each of `own`, the files of a std
+/// package its check found nothing refusing in, by its digest.
+fn verdict_kept(engine: QueryEngine, own: List<ProgramFile>) {
+    let dir? = cli_settings().debug.verdict_dir else { return }
+    let lines = [line! for h in own for line in [verdict_line(engine, h.file)] if line != null]
+    let _ = append_bytes(verdict_at(dir, queries_print()), lines.join("").bytes())
+}
+
+/// The verdict's line for `file`: its package, its path, its text's digest.
+fn verdict_line(engine: QueryEngine, file: SourceFileAddress) -> string? {
+    let text? = source_text(engine, file) else { return null }
+    "${file.package_name}\t${file.path_in_package}\t${digest_of(text)}\n"
+}
+
+/// `avra cache dependents <dir>`: WHAT A PROGRAM OVER THE PACKAGE AT `dir` READS OF IT, worked out and
+/// kept: every body of its own files lowered and every name they declare, its laws asked of none — so
+/// a store filled so holds what a dependent asks and nothing only the package's own check does.
+fn dependents_worked(dir: string) -> int {
+    let disk? = disk_at(dir, "") else { return std_unfound() }
+    disk.entered()
+    let store = program_store_at(joined_path(disk.root, ".avra-cache/tapes"))
+    let engine = query_engine(store, build_definitions())
+    let lowered = [dependent_worked(engine, f) for f in program_files(engine, disk.name) if f.package_name == disk.name]
+    engine.frontier_kept()
+    match store.saved() {
+        .Ok(_) -> {
+            println(
+                "avra cache dependents: ${lowered.length} files, ${lowered.fold(0, (sum, n) -> sum + n)} bodies lowered",
+            )
+            0
+        },
+        .Err(e) -> {
+            eprintln("avra cache dependents: not kept: ${e.describe().message}")
+            1
+        },
+    }
+}

@@ -1,0 +1,87 @@
+// What stands in a program's tree as its writer wrote it is told from what a sugar or a component's template made there:
+// a word said of the second would blame a writer for code they never wrote.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.syntax.{SyntaxMeant}
+use @std.test.{same}
+use avra.{meant_of, parsed}
+use items.{AvraSourceFile}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+
+/// The operators whose nodes are asked after.
+const ASKED: List<string> = ["??", "==", "!", "?"]
+
+/// `@std/c`: `kept`, whose template falls back with `??` around its block, and `outer`, whose template compares a `kept` of its own.
+const TEMPLATES: string = "use @std.meta.{Code}\n\nexport fn maybe(f: fn() -> int) -> int? { f() }\n\nexport component kept(label: string) {\n    body: Code\n    fn expand() -> Code { quote { maybe(() -> { \${self.body} }) ?? 77 } }\n}\n\nexport component outer(label: string) {\n    body: Code\n    fn expand() -> Code { quote { (kept \"in\" { \${self.body} }) == 88 } }\n}\n"
+
+/// Each node of `m` one of the asked operators stands in, outermost last: the operator, and whether it is the writer's.
+fn asked(m: SyntaxMeant) -> string {
+    let t = m.tree
+    [w for e in 0..t.count() if t.rule_of(e) != null for c in t.children(e) if t.rule_of(c) == null for op in [t.text_of(c).trim()] if ASKED.contains(op) for w in ["${op} ${if m.as_written(e) { "written" } else { "made" }}"]]
+        .join(", ")
+}
+
+/// The same of the program `main`, beside `TEMPLATES` as `@std/c`.
+fn asked_beside(main: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    for name, text in {"@std.meta": "export type Code = { n: int }\n", "@std.c": TEMPLATES} {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), main)
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    asked(p.meant(AvraSourceFile.Written("src/main.av")))
+}
+
+spec "as written — what the writer wrote" {
+    then "each operator of plain code" {
+        same(
+            asked(meant_of(parsed("let a = null ?? 1\nlet b = a! == 2\nlet c = g()?\n"))),
+            "?? written, ! written, == written, ? written",
+        )
+    }
+    then "what stands under a sugar, and not what the sugar made" {
+        same(
+            asked(
+                meant_of(
+                    parsed(
+                        "let a = (null ?? 1) |> f\nfn g() -> Result<int, string> { fail (null ?? \"x\") }\n",
+                    ),
+                ),
+            ),
+            "?? written, ?? written",
+        )
+    }
+}
+
+spec "as written — a template's copy" {
+    then "the block an instance holds is the writer's, the fallback around it the template's" {
+        same(
+            asked_beside("use @std.c.{kept}\n\nlet n = kept \"a\" { null ?? 1 }\n"),
+            "?? written, ?? made",
+        )
+    }
+    then "and so of an instance in another's block" {
+        same(
+            asked_beside("use @std.c.{kept}\n\nlet n = kept \"a\" { kept \"b\" { null ?? 1 } }\n"),
+            "?? written, ?? made, ?? made",
+        )
+    }
+    then "and so of a copy a copy brings out: the block is the writer's still, each template's own its own" {
+        same(
+            asked_beside("use @std.c.{outer}\n\nlet n = outer \"a\" { null ?? 1 }\n"),
+            "?? written, ?? made, == made",
+        )
+    }
+    then "beside an instance, the writer's" {
+        same(
+            asked_beside("use @std.c.{kept}\n\nlet n = (kept \"a\" { 1 }) ?? 2\n"),
+            "?? made, ?? written",
+        )
+    }
+}

@@ -1,0 +1,236 @@
+// WORK IS PROPORTIONAL TO THE CHANGE: random edits of a small package, every file typed and judged after each. A question
+// worked out again to the answer it had read more than it needs; one worked more often in a package of twice the files reads
+// the whole package to answer of one file. How many are, and which, is held here, and both only go down.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.moved.{EngineMoved, moved_since}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraSources}
+
+/// An edit of one file, and how many questions one may work out again to the answer they had in a package of eight files.
+type WorldEdit = { named: string, at_most: int, made: fn(string, int) -> string }
+
+const EDITS: List<WorldEdit> = [
+    WorldEdit { named: "a body", at_most: 14, made: (text, n) -> text.replace("{ 1", "{ ${n} + 1") },
+    WorldEdit { named: "a line", at_most: 13, made: (text, _n) -> "\n${text}" },
+    WorldEdit {
+        named: "a private fn",
+        at_most: 47,
+        made: (text, n) -> "${text}fn added${n}() -> int { ${n} }\n",
+    },
+    WorldEdit {
+        named: "an exported fn",
+        at_most: 47,
+        made: (text, n) -> "${text}export fn shown${n}() -> int { ${n} }\n",
+    },
+    WorldEdit {
+        named: "a module's state",
+        at_most: 46,
+        made: (text, n) -> "${text}state held${n}: int = ${n}\n",
+    },
+    WorldEdit {
+        named: "a method",
+        at_most: 62,
+        made: (text, n) -> text.replace("fn twice()", "fn more${n}() -> int { ${n} }\n    fn twice()"),
+    },
+]
+
+/// The questions an edit of one file works out again for each file of the package, to the answer they had: each is owed a
+/// question that reads one file. None is added here.
+const GROWS: List<string> = []
+
+/// The questions an edit makes read more in a larger package to come to the answer they had, however few of them are
+/// worked, each under its edit: each is owed a question that reads what the edit touched. None is added here.
+const READS_GROW: List<string> = [
+    "a private fn: module_apart<-names_told",
+    "an exported fn: module_apart<-names_told",
+    "a module's state: module_apart<-names_told",
+    "a method: law_said<-members_declared",
+]
+
+/// The file `i`: a type, its method and two fns, one of them calling the file before.
+fn chained_file(i: int) -> string {
+    let before = if i == 0 { "" } else { "use m${i - 1}.{T${i - 1}, f${i - 1}}\n" }
+    let calls = if i == 0 { "x" } else { "T${i - 1} { n: x }.twice() + f${i - 1}(x)" }
+    "${before}export type T${i} = { n: int }\nimpl T${i} {\n    fn twice() -> int { self.n * 2 }\n}\nexport fn f${i}(x: int) -> int { ${calls} }\nfn own${i}() -> int { 1 }\n"
+}
+
+/// A package of some files in an engine of its own, and the text each holds.
+type World = { engine: Engine, texts: Cell<List<string>> }
+
+impl World {
+    static fn of(files: int) -> World {
+        let w = World {
+            engine: Engine.opened(memory_store(), definitions()),
+            texts: Cell.new([chained_file(i) for i in 0..files]),
+        }
+        w.engine.timed_by_cpu()
+        for i, t in w.texts.get() { w.engine.buffered(EnginePlace.Package(P.name).at(path_of(i)), t) }
+        w
+    }
+
+    /// The paths of its files.
+    fn paths() -> List<string> { [path_of(i) for i, _t in self.texts.get()] }
+
+    /// Every file typed and the package judged: what is refused of it.
+    fn judged() -> int {
+        ctx engine = self.engine
+        P.list(AvraSources { root: "src", paths: self.paths() })
+        P.refused().length + self.paths().map((p) -> P.mistyped(source_at(p)).length).sum()
+    }
+
+    /// What the program whose entry is the last file is refused for.
+    fn last_refused() -> string {
+        ctx engine = self.engine
+        P.list(AvraSources { root: "src", paths: self.paths() })
+        P.program_refused(self.paths().last()!).join("; ")
+    }
+
+    /// Whether the last file sees the state it declares, and how many contexts the package declares with no default.
+    fn gathered() -> string {
+        ctx engine = self.engine
+        P.list(AvraSources { root: "src", paths: self.paths() })
+        "${P.states_seen_at(source_at(self.paths().last()!), "held0") != null} ${P.contexts_undefaulted().length}"
+    }
+
+    /// The prelude listed with the verb files `verbs`, each by its path.
+    fn floored(verbs: Map<string, string>) {
+        ctx engine = self.engine
+        prelude_listed("", verbs)
+    }
+
+    /// The text of the file `at` edited by `e`.
+    fn typed_in(at: int, e: WorldEdit, n: int) {
+        self.texts.set_at(at, (e.made)(self.texts.get()[at], n))
+        self.engine.buffered(EnginePlace.Package(P.name).at(path_of(at)), self.texts.get()[at])
+    }
+
+    /// How many questions of each query were worked out so far to the answer they had, by the query whose answer moved them.
+    fn same_again() -> Map<string, int> {
+        mut out: Map<string, int> = {}
+        for m in self.engine.work_here(0).moved { if m.same > 0 { out.set("${query_word(m.of)}<-${query_word(m.by)}", m.same) } }
+        out
+    }
+
+    /// The file `at` edited by `e`, and what `count` says of each query's work since, once all is judged anew.
+    fn edited(at: int, e: WorldEdit, n: int, count: fn(EngineMoved) -> int) -> Map<string, int> {
+        let before = self.engine.work_here(0).moved
+        self.typed_in(at, e, n)
+        if self.judged() > 0 { return {"the world was refused": 1} }
+        counted(moved_since(self.engine.work_here(0).moved, before), count)
+    }
+}
+
+/// How many questions a row worked out to the answer they had, and how many reads those made.
+fn again_of(m: EngineMoved) -> int { m.same }
+fn reads_of_again(m: EngineMoved) -> int { m.same_reads }
+
+/// What `count` says of `rows`, by the query worked and the query whose answer moved it.
+fn counted(rows: List<EngineMoved>, count: fn(EngineMoved) -> int) -> Map<string, int> {
+    mut out: Map<string, int> = {}
+    for m in rows {
+        let q = "${query_word(m.of)}<-${query_word(m.by)}"
+        if count(m) > 0 { out.set(q, (out.get(q) ?? 0) + count(m)) }
+    }
+    out
+}
+
+/// What `grew` holds and `owed` does not, and what is owed and grows no more.
+fn past_owed(grew: List<string>, owed: List<string>) -> string {
+    [q for q in grew if !owed.contains(q)]
+        .concat(["${q} grows no more: strike it" for q in owed if !grew.contains(q)])
+        .join("; ")
+}
+
+/// A query without the file and the type it is written under.
+fn query_word(of: string) -> string { of.split(":").last()!.split(".").last()! }
+
+fn path_of(i: int) -> string { "src/m${i}.av" }
+
+/// `n` numbers no edit is chosen by hand by: a linear congruential run (Knuth, TAOCP 3.2.1) from `seed`.
+fn drawn(seed: int, n: int) -> List<int> {
+    mut x = seed
+    mut out: List<int> = []
+    for _i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push(x / 65536)
+    }
+    out
+}
+
+/// The edits drawn from `seed` made one after another to a world of `files` files, each with what it worked for nothing.
+fn walked(files: int, seed: int) -> List<Map<string, int>> {
+    let w = World.of(files)
+    let _ = w.judged()
+    [w.edited(d / 7 % 4, EDITS[d % EDITS.length], n, again_of) for n, d in drawn(seed, 8)]
+}
+
+/// What the edit `e` of one file of a package of `files` reads, by query, to come to the answers it had.
+fn reads_again(files: int, e: WorldEdit) -> Map<string, int> {
+    let w = World.of(files)
+    let _ = w.judged()
+    w.edited(1, e, 7, reads_of_again)
+}
+
+/// The queries one of `large` worked more of for nothing than the same edit of `small`.
+fn grown(small: List<Map<string, int>>, large: List<Map<string, int>>) -> List<string> { [q for i, l in large for q, n in l if n > small[i].get(q) ?? 0].distinct() }
+
+fn told(m: Map<string, int>) -> string { [if n == 1 { q } else { "${q} x${n}" } for q, n in m].join(" ") }
+
+spec "work is proportional to the change" {
+    then "an edit works out no more to the answer it had than its ceiling" {
+        mut over: List<string> = []
+        for e in EDITS {
+            let w = World.of(8)
+            let _ = w.judged()
+            let again = w.edited(1, e, 7, again_of)
+            let n = again.values().sum()
+            if n > e.at_most { over.push("${e.named}: ${n}, past its ceiling of ${e.at_most}: ${told(again)}") }
+            if n < e.at_most { over.push("${e.named}: ${n} now, so its ceiling comes down from ${e.at_most}") }
+        }
+        same(over.join("\n"), "")
+    }
+    then "a program is not judged again for a body or a line of a file it reaches" {
+        let w = World.of(4)
+        let first = w.last_refused()
+        for i, e in EDITS.take(2) { w.typed_in(1, e, i) }
+        let after = w.last_refused()
+        let again = w.same_again().keys().filter(it.starts_with("program_refused"))
+        same("${first}|${after}|${again.join(" ")}", "||")
+    }
+    then "an edit of a file that declares no context and no state gathers neither again to the answer it had" {
+        let w = World.of(4)
+        w.typed_in(3, EDITS.find(it.named == "a module's state")!, 0)
+        let first = w.gathered()
+        for i, e in EDITS {
+            w.typed_in(1, e, i + 1)
+            let _ = w.gathered()
+        }
+        let again = w
+            .same_again()
+            .keys()
+            .filter((q) -> ["contexts_undefaulted", "states_homed"].any((g) -> q.starts_with(g)))
+        same("${first}|${again.join(" ")}", "true 0|")
+    }
+    then "the first verb of a type the language owns types nothing again that asks no such member" {
+        let w = World.of(4)
+        let text = "fn twice(s: string) -> string { s + s }\n"
+        w.floored({"verbs/string.av": text})
+        let first = w.judged()
+        w.floored({"verbs/string.av": text, "verbs/int.av": "fn twice(n: int) -> int { n + n }\n"})
+        let after = w.judged()
+        let again = w.same_again().keys().filter(it.starts_with("typed_file"))
+        same("${first}|${after}|${again.join(" ")}", "0|0|")
+    }
+    then "random edits work out for each file of the package only what is owed" {
+        let grew = [q for seed in [1, 2, 3] for q in grown(walked(6, seed), walked(12, seed))]
+            .distinct()
+        same(past_owed(grew, GROWS), "")
+    }
+    then "a question worked out to the answer it had reads no more in a package of three times the files, but what is owed" {
+        let grew = [("${e.named}: ${q}") for e in EDITS for q in grown([reads_again(4, e)], [reads_again(12, e)])]
+        same(past_owed(grew, READS_GROW), "")
+    }
+}

@@ -1,0 +1,125 @@
+// The unwraps feature: `v!` tests the presence of `v` where it stands and traps in an arm of its own, its words said in
+// the code and its place beside it.
+use @std.engine.engine.{engine}
+use @std.engine.files.{EngineLocation, EnginePlace}
+use @std.ir.{Ins}
+use @std.test.{same}
+use features.unwraps.placed.{AvraForcedIn, place_lines}
+use items.{AvraPackageFile, AvraSourceFile, AvraSpan}
+use lowers.{avra_lowered}
+
+/// Each forced read `l` holds: the text it is written as in `text`, and the words its trap says.
+fn forced_said(text: string) -> string {
+    let l = avra_lowered(text)
+    let says = [w for i in l.ins for w in match i { .ConstStr(_, w) -> if w.contains("absent value") { [w] } else { [] }, rest -> [] }]
+    ["${text.substring(f.at.from, f.at.to)} — ${says[i]}" for i, f in l.forced].join(" | ")
+}
+
+/// The runtime rows `text` calls, in order.
+fn rows_of(text: string) -> string {
+    [f for i in avra_lowered(text).ins for f in match i { .CallRt(_, f, _) or .CallRtVoid(f, _) -> [f], rest -> [] }]
+        .join(" ")
+}
+
+/// What `text`, below a record whose method writes it, is refused with.
+fn refusals(text: string) -> string {
+    let l = avra_lowered(
+        "type R = { n: int }\nimpl R { mut fn bump() { self.n = self.n + 1 } }\ntype H = { r: R? }\n${text}",
+    )
+    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join(" | ")
+}
+
+spec "`v!`" {
+    then "calls nothing but the trap, in the arm where nothing is held: a pair's, a box's and a tag's alike" {
+        same(
+            [
+                rows_of("let x: int? = 3\nlet y = x!"),
+                rows_of("let s: string? = \"a\"\nlet t = s!"),
+                rows_of("enum K { A, B }\nlet k: K? = K.A\nlet j = k!"),
+            ]
+                .join(" | "),
+            "avra_trap_at | avra_trap_at | avra_trap_at",
+        )
+    }
+    then "says the expression as it is written, and holds the place of each beside the code" {
+        same(
+            forced_said("type P = { a: int? }\nlet p: P? = P { a: 1 }\nlet y = p!.a! + p!.a!"),
+            "p! — `p!`: unwrapped an absent value | p!.a! — `p!.a!`: unwrapped an absent value | p! — `p!`: unwrapped an absent value | p!.a! — `p!.a!`: unwrapped an absent value",
+        )
+    }
+    then "says the end of an expression longer than a line of words" {
+        let name = "a_name_that_goes_on_for_far_longer_than_any_reader_of_a_trap_wants"
+        same(
+            "${forced_said("let ${name}: int? = 1\nlet y = ${name}!").contains("`…that_goes_on_for_far_longer_than_any_reader_of_a_trap_wants!`")}",
+            "true",
+        )
+    }
+}
+
+spec "a write through `?.` or `!`" {
+    then "is refused where the path starts at no `mut` binding" {
+        let fixed = "is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may"
+        same(
+            [
+                refusals("let a: R? = R { n: 0 }\na?.bump()"),
+                refusals("let a: R? = R { n: 0 }\na!.bump()"),
+                refusals("let h = H { r: null }\nh.r?.bump()"),
+                refusals("fn on(a: R?) { a?.bump() }"),
+            ]
+                .join("\n"),
+            ["a", "a", "h", "a"].map((name) -> "`${name}` ${fixed}").join("\n"),
+        )
+    }
+    then "is refused in a method that writes no receiver" {
+        same(
+            refusals("impl H { fn turn() { self.r?.bump() } }"),
+            "`turn` writes `self`, and only a `mut fn` writes its receiver",
+        )
+    }
+    then "is refused of a binding a lambda caught" {
+        same(
+            refusals("mut a: R? = R { n: 0 }\nlet f = () -> { a?.bump() }"),
+            "`a` is written, and `a` is a binding the lambda caught — a lambda writes no binding it caught",
+        )
+    }
+    then "assigns through `!`, and never through a `?.`, which may lead to no place" {
+        let nowhere = "is written, and a `?.` on its way may lead to no place"
+        same(
+            [
+                refusals("mut a: R? = R { n: 0 }\na!.n = 2"),
+                refusals("mut a: R? = R { n: 0 }\na?.n = 2"),
+                refusals("mut h: H? = H { r: null }\nh?.r!.n = 2"),
+            ]
+                .join("\n"),
+            "\n`a?.n` ${nowhere}\n`h?.r!.n` ${nowhere}",
+        )
+    }
+    then "is refused where it replaces a seat whole, or a value no binding holds" {
+        same(
+            [
+                refusals("fn on(mut r: R?) { r! = R { n: 1 } }"),
+                refusals("fn on(mut xs: List<int>?) { xs! = [1] }"),
+                refusals("fn some() -> List<int>? { [1] }\nsome()! = [2]"),
+            ]
+                .join("\n"),
+            "`r` is a seat, and a seat is written along a path from it, never replaced whole\n`xs` is a seat, and a seat is written along a path from it, never replaced whole\n`some()!` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may",
+        )
+    }
+}
+
+spec "the table of places" {
+    then "is a line a unit, each read by its line and column in the file" {
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/a.av"), "// a\nlet y = x!\n")
+        let file = AvraPackageFile { package: "p", file: AvraSourceFile.Written("src/a.av") }
+        let l = AvraForcedIn {
+            unit: "f",
+            at: [AvraSpan { from: 13, to: 15 }, AvraSpan { from: 5, to: 6 }],
+        }
+        same(
+            place_lines(file, [l, null, AvraForcedIn { unit: "g", at: [] }])
+                .map(it ?? "none")
+                .join("|"),
+            "f\tp/src/a.av\t2:9 2:1\n|none|",
+        )
+    }
+}

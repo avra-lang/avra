@@ -1,0 +1,407 @@
+// Several test files in one run: each a process of its own, a few at once, told as it ends.
+use @std.io.{env, make_dirs, removed_tree, text_at, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.process.{cmd, tool_at}
+use @std.test.{AWAITED, HostKind, same}
+use @std.text.{from_base64}
+use @std.time.{now_ms, now_ns}
+use remote.hand.{
+    HandTest,
+    HAND_BUILDS,
+    HAND_END,
+    HAND_RUNS,
+    HandTold,
+    built_told,
+    hand_entry,
+    hand_line,
+    hand_told,
+    made_mark,
+    runners_paid,
+    wall_expected,
+    whole_lines,
+}
+
+/// `test` as every hand here gives it.
+fn by_avra3(at: string, test: HandTest) -> HandTest { test with { by: "${at}/avra3", asks_root: true } }
+
+/// What a hand says that is given `tests` and no more, run `width` at once in a directory `at` of its own, none for longer
+/// than `secs`: a bound for what never ends, past all a busy machine makes of a slow one.
+fn ran(at: string, tests: List<HandTest>, width: int, secs: int = 100) -> string {
+    said_over(
+        at,
+        [hand_entry(i, by_avra3(at, t)) for i, t in tests].join("") + HAND_END,
+        width,
+        secs,
+    )
+}
+
+/// What a hand says that reads `words`, where a compile may take `build_secs`, or as long as a run where that is not said.
+fn said_over(at: string, words: string, width: int, secs: int = 100, build_secs: int? = null) -> string {
+    match (cmd(
+        tool_at("bash", "/bin/bash"),
+        [
+            "-c",
+            hand_line(width, secs, "echo before; export NOBODYS_SETTING=1; ", build_secs ?? secs),
+        ],
+    ) with { cwd: at, stdin: .Text(words) })
+        .outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
+}
+
+/// A tree with one package and a compiler that opens the store root `noted-9`.
+fn tree(name: string) -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/hand-spec/${name}-${now_ns()}")
+    let _ = make_dirs("${at}/packages/p")
+    let _ = write_text("${at}/packages/p/here", "of p")
+    let _ = write_text(
+        "${at}/avra3",
+        "#!/bin/sh\nmkdir -p \"\$AVRA_MACHINE_STORE_DIR/engine3/noted-9\"\n",
+    )
+    let _ = cmd(tool_at("chmod", "/bin/chmod"), ["+x", "${at}/avra3"]).outcome()
+    at
+}
+
+/// The one told as the `at`th.
+fn told_at(all: List<HandTold>, at: int) -> HandTold {
+    all.find(it.at == at) ?? HandTold {
+        at: -1,
+        status: -1,
+        compile_ms: -1,
+        run_ms: -1,
+        compiler: "",
+        root: "",
+        out: "",
+        err: "",
+    }
+}
+
+fn text(coded: string) -> string { (from_base64(coded) ?? "".bytes()).text() ?? "not text" }
+
+spec "a hand run" {
+    let at = tree("told")
+    let said = ran(
+        at,
+        [
+            HandTest {
+                dir: "packages/p",
+                line: "cat here; echo oops >&2; exit 3",
+                file: "src/tests/red.av",
+            },
+            HandTest {
+                dir: ".",
+                line: "sleep 0.2; ${made_mark()} && sleep 0.4; echo \"two \\\"lines\\\"\"; echo more",
+            },
+            HandTest { dir: ".", line: "sleep 30" },
+        ],
+        3,
+        6,
+    )
+    let all = hand_told(said)
+    let _ = removed_tree(at)
+    then "tells each test where it ran, by its status and both its streams" {
+        let first = told_at(all, 0)
+        first.status == 3 && text(first.out) == "of p" && text(first.err) == "oops\n"
+    }
+    then "names the file of each" { told_at(all, 0).file == "src/tests/red.av" && told_at(all, 1).file.is_empty() }
+    then "tells its compile and its run apart, and its words as they were" {
+        let two = told_at(all, 1)
+        same(
+            "${two.status} ${two.compile_ms >= 200} ${two.run_ms >= 400} ${text(two.out)}",
+            "0 true true two \"lines\"\nmore\n",
+        )
+    }
+    then "stops one that takes too long, and the others are told" { told_at(all, 2).status == 124 && all.length == 3 }
+    then "names the compiler and the store root it opens" { all.all(it.root == "noted-9" && it.compiler.length == 12) }
+}
+
+/// What a hand tells of `lines`, a run held to `secs` and a compile to `build_secs`.
+fn held(name: string, lines: List<string>, secs: int, build_secs: int) -> List<HandTold> {
+    let at = tree(name)
+    let words = [hand_entry(i, by_avra3(at, HandTest { dir: ".", line: line })) for i, line in lines]
+        .join("")
+    let all = hand_told(said_over(at, words + HAND_END, 2, secs, build_secs))
+    let _ = removed_tree(at)
+    all
+}
+
+spec "a test's compile and its run" {
+    then "have a limit each: one that compiles longer than it may run runs whole, and one that runs too long is stopped" {
+        let compiled = "img=\$(\$${HAND_BUILDS} sleep 4) && ${made_mark()} && exec \$${HAND_RUNS}"
+        let all = held("limits", ["${compiled} echo ran", "${compiled} sleep 90"], 3, 100)
+        let whole = told_at(all, 0)
+        let stopped = told_at(all, 1)
+        same(
+            "${whole.status} ${text(whole.out).trim()} ${whole.compile_ms >= 4000}, ${stopped.status} ${text(stopped.err)}",
+            "0 ran true, 124 ",
+        )
+    }
+    then "are told apart where the compile is what took too long" {
+        let line = "img=\$(\$${HAND_BUILDS} sleep 90) && ${made_mark()} && echo ran"
+        let told = told_at(held("compile-limit", [line], 100, 1), 0)
+        let why = text(told.err)
+        same(
+            "${told.status} ${why.starts_with("the compile took ")} ${why.trim().ends_with(" s, and may take 1")} ${text(told.out)}",
+            "124 true true ",
+        )
+    }
+}
+
+spec "a test that reads past what its verdict is kept by" {
+    let at = tree("apart")
+    for path in [
+        "packages/p/src/tests/own",
+        "packages/q/src/tests/words",
+        "packages/q/src/q.av",
+        "packages/s/src/there.sh",
+        "tools/t.sh",
+        "build/own/words",
+    ] {
+        let _ = make_dirs(dir_of("${at}/${path}"))
+        let _ = write_text("${at}/${path}", path)
+    }
+    let reads = (path: string, found: string) -> HandTest {
+        dir: "packages/p",
+        line: "cat '../../${path}'",
+        found: found,
+    }
+    let paths = [
+        "packages/q/src/tests/words",
+        "packages/s/src/there.sh",
+        "tools/t.sh",
+        "build/own/words",
+        "packages/p/src/tests/own",
+        "packages/q/src/q.av",
+    ]
+    let of = (found: string) -> [reads(p, found) for p in paths]
+    // who it runs as, where, and all it is told but what each process has for itself
+    let says = (found: string) -> HandTest {
+        dir: "packages/p",
+        line: "id -u; pwd; env | grep -v '^_=\|^SHLVL=\|^OLDPWD=\|^WISP_MADE=' | sort; echo \${#WISP_MADE}",
+        found: found,
+    }
+    let all = hand_told(
+        ran(
+            at,
+            of("packages/p packages/q")
+                .concat(of(""))
+                .concat([says("packages/p packages/q"), says("")]),
+            3,
+        ),
+    )
+    let _ = removed_tree(at)
+    let said = (from: int) -> ["${told_at(all, i).status}" for i in from..(from + 6)].join(" ")
+    // a mount space is a runner's: nothing is hidden where the host has none
+    let apart = HostKind.here() is .Elf
+    then "is judged again with nothing hidden, and said to have been; one that reads its own tests and the sources it reaches is not" {
+        same(
+            ["${told_at(all, i).apart}" for i in 0..12].join(" "),
+            if apart { "2 2 2 2 1 1 0 0 0 0 0 0" } else { "0 0 0 0 0 0 0 0 0 0 0 0" },
+        )
+    }
+    then "is told with how its words began while it missed something, and one that missed nothing with none" {
+        !apart ||
+            told_at(all, 0).missing().contains("No such file") &&
+                told_at(all, 4).missing().is_empty()
+    }
+    then "has its verdict as it stands for whoever hides nothing" { same(said(0), "0 0 0 0 0 0") }
+    then "has the network of itself alone, so one that reaches another host is judged again too" {
+        let reach = (found: string) -> HandTest {
+            dir: "packages/p",
+            line: "[ \$(ip -o link | grep -vc ' lo') != 0 ]",
+            found: found,
+        }
+        let there = tree("net")
+        let told = hand_told(ran(there, [reach("packages/p"), reach("")], 2))
+        let _ = removed_tree(there)
+        !apart ||
+            told_at(told, 0).apart == 2 &&
+                told_at(told, 0).status == 0 &&
+                told_at(told, 1).apart == 0
+    }
+    then "says what its runner is, the same for each" {
+        !apart ||
+            told_at(all, 0).image.length == 12 &&
+                told_at(all, 0).image == told_at(all, 11).image &&
+                told_at(all, 0).llvm.contains("clang_version_") &&
+                told_at(all, 0).llvm == told_at(all, 11).llvm
+    }
+    then "reads them where its run is kept by nothing" { same(said(6), "0 0 0 0 0 0") }
+    then "is told the settings its key names and no other, and runs as the same user in the same place" {
+        let words = [text(told_at(all, i).out) for i in [12, 13]]
+        same(
+            "${told_at(all, 12).status} ${text(told_at(all, 12).err)}${words[0].contains("TMPDIR=")} ${words[0].contains("NOBODYS_SETTING")} ${words[1].contains("NOBODYS_SETTING")} ${words[0].split("\n").filter((l) -> !words[1].split("\n").contains(l)).join("|")}",
+            "0 true ${!apart} true ",
+        )
+    }
+}
+
+spec "a test the machine had no memory for" {
+    let at = tree("short-of-memory")
+    let _ = make_dirs("${at}/runs")
+    // refused while any other runs, as the pool refuses the one that holds the least: the others run until it was
+    let _ = write_text(
+        "${at}/big",
+        "#!/bin/sh\nuntil [ -e '${at}/began' ]; do sleep 0.02; done; [ \"\$(ls '${at}/runs' | wc -l)\" = 0 ] || { : > '${at}/refused'; echo \"this run needs more than the machine's whole memory pool: 9 MB in use\" >&2; exit 2; }; echo built\n",
+    )
+    let _ = write_text(
+        "${at}/other",
+        "#!/bin/sh\n: > '${at}/runs/'\$1; : > '${at}/began'; until [ -e '${at}/refused' ]; do sleep 0.02; done; find '${at}/runs/'\$1 -delete; exit \$2\n",
+    )
+    let _ = write_text(
+        "${at}/never",
+        "#!/bin/sh\necho \"the machine's memory pool is held wholly by runs waiting for more\" >&2; echo x >> '${at}/tries'; exit 2\n",
+    )
+    let _ = write_text(
+        "${at}/cold",
+        "#!/bin/sh\n[ \"\${AVRA_MEM_CEILING_MB:-6000}\" -gt 7769 ] || { echo 'memory ceiling exceeded: 6000 MB (AVRA_MEM_CEILING_MB)' >&2; exit 2; }; echo built cold\n",
+    )
+    let _ = cmd(
+        tool_at("chmod", "/bin/chmod"),
+        ["+x", "${at}/big", "${at}/other", "${at}/never", "${at}/cold"],
+    )
+        .outcome()
+    let lines = ["./other a 0", "./other b 3", "./big", "./never", "./other c 0", "./cold"]
+    let all = hand_told(ran(at, [HandTest { dir: ".", line: l } for l in lines], 3))
+    let tries = (text_at("${at}/tries") ?? "").length / 2
+    let known = hand_told(ran(at, [HandTest { dir: ".", line: "./cold", alone: true }], 1))
+    let _ = removed_tree(at)
+    then "is built again once the others ended, and is no red" {
+        same(
+            "${told_at(all, 2).status} ${text(told_at(all, 2).out)}${told_at(all, 2).again}",
+            "0 built\n1",
+        )
+    }
+    then "one past the ceiling a build among others is given has the whole room alone" {
+        same(
+            "${told_at(all, 5).status} ${text(told_at(all, 5).out)}${told_at(all, 5).again}",
+            "0 built cold\n1",
+        )
+    }
+    then "one known to want the whole room has it at its first try, and is not told as put back" {
+        same(
+            "${told_at(known, 0).status} ${text(told_at(known, 0).out)}${told_at(known, 0).again}",
+            "0 built cold\n0",
+        )
+    }
+    then "one that is red of itself is run once" { same("${told_at(all, 1).status} ${told_at(all, 1).again}", "3 0") }
+    then "one refused even alone says so, and is tried no third time" {
+        same("${told_at(all, 3).status} ${told_at(all, 3).again} ${tries}", "2 1 2")
+    }
+    then "and every other is told as it was" { all.length == 6 && told_at(all, 4).status == 0 }
+}
+
+spec "a hand's tests" {
+    let at = tree("at-once")
+    // each ends once all three are there
+    let line = "mktemp here.XXXXXX; until [ \$(ls here.* | wc -l) = 3 ]; do sleep 0.02; done"
+    let all = hand_told(ran(at, [HandTest { dir: ".", line: line } for _i in 0..3], 3))
+    let _ = removed_tree(at)
+    then "run at once, as many as its width" { same(all.map("${it.status}").join(" "), "0 0 0") }
+}
+
+spec "a hand given its tests as it runs" {
+    let at = tree("fed")
+    let _ = write_text(
+        "${at}/in",
+        hand_entry(
+            0,
+            by_avra3(
+                at,
+                HandTest {
+                    dir: ".",
+                    line: "${made_mark()}; until grep -q '\"at\":1' '${at}/out'; do sleep 0.02; done; echo first",
+                },
+            ),
+            true,
+        ),
+    )
+    // the first is built before the other comes, and runs until that one is told: a file that grows, one part of a line and
+    // then its rest, and one line that comes twice
+    let late = hand_entry(1, by_avra3(at, HandTest { dir: ".", line: "echo late" }))
+    let _ = write_text("${at}/line", hand_line(2, 100, "", 100))
+    let _ = write_text("${at}/head", late.substring(0, 20))
+    let _ = write_text("${at}/rest", late.substring(20, late.length) + late + HAND_END)
+    let began = now_ms()
+    let said = match (cmd(
+        tool_at("bash", "/bin/bash"),
+        [
+            "-c",
+            "${AWAITED}: > out; bash line < in >> out & awaited 'the first built' \"grep -q '^built 0' out\"; cat head >> in; sleep 0.4; cat rest >> in; wait; cat out",
+        ],
+    ) with { cwd: at })
+        .outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
+    let took = now_ms() - began
+    let all = hand_told(said)
+    let _ = removed_tree(at)
+    then "runs one that comes later beside those it has, once however often it comes" {
+        same("${all.map((t) -> "${t.at} ${text(t.out).trim()}").join(", ")}", "1 late, 0 first")
+    }
+    then "tells the first is built before its run ends" { built_told(said) == [0] && said.starts_with("built 0") }
+    then "and ends as it is given no more" { took < 90000 }
+}
+
+/// What a hand tells of `lines`, run one by one in a tree `name`, where every disk has as many MB free as its file `free` says: `mb`
+/// at first. What asks that where 10 are free leaves a line in `seen`.
+fn told_of_disk(name: string, mb: int, lines: List<string>) -> List<HandTold> {
+    let at = tree(name)
+    let _ = make_dirs("${at}/bin")
+    let _ = write_text("${at}/free", "${mb}\n")
+    let _ = write_text(
+        "${at}/bin/df",
+        "#!/bin/sh\nn=\$(cat '${at}/free'); echo disk; echo \"/dev/x 1 1 \$n 1% /\"; [ \"\$n\" != 10 ] || echo x >> '${at}/seen'\n",
+    )
+    let _ = cmd(tool_at("chmod", "/bin/chmod"), ["+x", "${at}/bin/df"]).outcome()
+    let words = [hand_entry(i, by_avra3(at, HandTest { dir: ".", line: l })) for i, l in lines].join("") +
+        HAND_END
+    let said = match (cmd(
+        tool_at("bash", "/bin/bash"),
+        ["-c", hand_line(1, 100, "PATH='${at}/bin':\$PATH; ", 100)],
+    ) with { cwd: at, stdin: .Text(words) })
+        .outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
+    let _ = removed_tree(at)
+    hand_told(said)
+}
+
+spec "a hand whose runner's disk is full" {
+    let word = (all: List<HandTold>) -> all
+        .map((t) -> "${t.at} ${t.status} ${if t.had_no_room() { "no room" } else { "judged" }}")
+        .join(", ")
+    then "tells so of what ended badly, though that said nothing, and what ended well is judged" {
+        same(word(told_of_disk("full", 10, ["exit 1", "true"])), "0 1 no room, 1 0 judged")
+    }
+    then "and of what ended badly after the room came back" {
+        let line = "echo 10 > free; until [ -e seen ] && [ \$(grep -c x seen) -ge 2 ]; do sleep 0.02; done; echo 9000 > free; exit 1"
+        same(word(told_of_disk("was-full", 9000, [line])), "0 1 no room")
+    }
+    then "while one with room is judged by what it did" { same(word(told_of_disk("roomy", 9000, ["exit 1"])), "0 1 judged") }
+}
+
+spec "a hand cut short" {
+    let whole = "{\"at\":0,\"status\":0,\"compile_ms\":1,\"run_ms\":2,\"compiler\":\"c\",\"root\":\"r\",\"out\":\"\",\"err\":\"\",\"again\":0,\"file\":\"a.av\",\"full\":0,\"apart\":0,\"missed\":\"\",\"image\":\"i\",\"llvm\":\"l\"}"
+    then "tells what came whole and nothing of the rest" {
+        hand_told("before\n${whole}\n${whole.substring(0, 40)}").length == 1 &&
+            hand_told("").is_empty()
+    }
+    then "and how far what came whole goes" {
+        whole_lines("") == 0 &&
+            whole_lines("a\n") == 2 &&
+            whole_lines("a\nbc") == 2 &&
+            whole_lines("abc") == 0
+    }
+}
+
+spec "how files are shared out" {
+    then "the fewest runners that end within a tenth of what the most would" {
+        // 186 files: one of 160 s and the rest of 20 s, three at once
+        runners_paid([160000].concat([20000 for _i in 0..185]), 3, 60) == 8 &&
+            runners_paid([160000, 1000, 1000], 3, 60) == 1 &&
+            runners_paid([], 3, 60) == 1 &&
+            runners_paid([25000, 25000].concat([5000 for _i in 0..212]), 3, 60) == 13
+        // the suite of 214: one more runner than these ends it no sooner to speak of
+    }
+    then "and never more than were asked for" { runners_paid([10000 for _i in 0..100], 1, 4) == 4 }
+    then "the wall is the longest file, or the work where that is more" {
+        wall_expected([160, 20, 20], 3, 2) == 160 &&
+            wall_expected([30 for _i in 0..60], 3, 2) == 300
+    }
+
+}

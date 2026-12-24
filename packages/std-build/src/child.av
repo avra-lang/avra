@@ -1,0 +1,68 @@
+//! THE CHILD: the one way a build's code runs — the program in dev, its specs. A program run is its objects linked in
+//! memory by LLVM's JIT in a process of its own, over the runtime of the process that made it, so no binary is written.
+//! A child kept HOT has a slot for every function outside group 0: a group made again is linked beside the old one and
+//! its slots rewritten while it runs, and calls already running finish on the old code.
+use @std.process.{Exit, exit}
+use @std.test.{Child, End}
+
+/// What a program run came to: how it ended, what its cases told, and what it printed — and what it wrote to its
+/// standard error, where that was kept apart; `said` holds both otherwise.
+export type BuildRan = { end: End, told: string, said: string, errs: string = "" }
+
+impl BuildRan {
+    /// The status a run ended with.
+    fn status() -> int { self.end.status() }
+}
+
+/// The program `objects` make run once with `words`, linked beside `archives`; what its cases tell is told back. Where
+/// `apart`, its standard error is kept apart from what it prints.
+export fn ran(
+    objects: List<string>,
+    archives: List<string>,
+    words: List<string>,
+    apart: bool = false,
+) -> BuildRan {
+    let work = () -> exit(
+        Exit
+            .Code(
+                std_build_told(
+                    objects.join("\n"),
+                    archives.join("\n"),
+                    words.join("\n"),
+                    Child.told_to(),
+                ),
+            ),
+    )
+    let ended = if apart { Child.apart(work) } else { Child.forked(work) }.ended()
+    BuildRan { end: ended.end, told: ended.told, said: ended.said, errs: ended.errs }
+}
+
+/// A program kept running in a process of its own, a group at a time swappable.
+export type BuildChild = { pid: int }
+
+impl BuildChild {
+    /// The program `objects` make, group 0 first, started hot beside `archives`.
+    static fn started(objects: List<string>, archives: List<string>) -> BuildChild {
+        BuildChild {
+            pid: std_build_hot_started(objects[0], objects.drop(1).join("\n"), archives.join("\n")),
+        }
+    }
+
+    /// The group whose object is at `object` swapped in: its slots rewritten.
+    fn swapped(object: string) { std_build_hot_swapped(object) }
+
+    /// Whether the program still runs.
+    fn running() -> bool { std_build_hot_running(self.pid) == 1 }
+
+    /// The status the program ended with, once it has.
+    fn status() -> int { -1 - std_build_hot_running(self.pid) }
+
+    /// The program ended.
+    fn stopped() { std_build_hot_stopped(self.pid) }
+}
+
+extern fn std_build_told(objects: string, archives: string, words: string, tells: int) -> int
+extern fn std_build_hot_started(root: string, groups: string, archives: string) -> int
+extern fn std_build_hot_swapped(path: string)
+extern fn std_build_hot_running(pid: int) -> int
+extern fn std_build_hot_stopped(pid: int)

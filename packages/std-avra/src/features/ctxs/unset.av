@@ -1,0 +1,346 @@
+//! A REQUIRED CONTEXT, READ WITH NOTHING SETTING IT: one declared with no default is set before the program reads it, and
+//! a file that runs, or a fn the host calls from no frame, that reaches a read of it with no set in force is refused where
+//! it starts, saying how the read is reached.
+//!
+//! What a body does with contexts is one fact, kept: those it reads, each fn it calls and the sets in force there, and
+//! each type it boxes. A program is walked from its start over those facts, one step a fn and the sets it is called
+//! under. A call through a `dyn` box runs the method of each type a body so reached boxes for that trait, and of no other:
+//! under the sets around the call, or, where the trait is `@placed`, those around the boxing, which such a box carries.
+//! A FN VALUE IS NOT FOLLOWED: what runs it is not known where it is made, nor what it holds where it is called, so a read
+//! reached only through one is not said here — the read traps as the program runs.
+//!
+//! COST: one question a package where no package it reads declares a required context, and for a test one a directory its
+//! imports reach where this package's tests declare one; else one a fn reached.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxHead, SyntaxType}
+use avra.{parse_avra_rule_id_collected}
+use calls.{AvraCallSite, AvraCallee}
+use declarations.{AvraRefusal}
+use features.ctxs.lowers.{context_named}
+use features.ctxs.mod.{CONTEXT_SET_ROLE}
+use features.ctxs.parks.{AvraReach}
+use features.ctxs.voices.{context_required}
+use imports.{ITSELF, in_tests, refusal_at}
+use items.{
+    AvraItemKind,
+    AvraSourceFile,
+    AvraSymbol,
+    AvraVoice,
+    avra_home_of,
+    avra_lowering,
+    statements,
+}
+use layouts.{DYN_HEAD, LIST}
+use lowers.{played}
+use names.{AVRA_SCOPING}
+use homes.{PRELUDE}
+use package.{AvraPackage, AvraPart, defining}
+use package_laws.{file_law}
+use types.{AvraFileRead, PLACED_MARK, module_dir}
+use walks.{walked}
+
+/// What a body calls: a fn a declaration names, or a method of a trait through a `dyn` box.
+@Encoded
+export enum AvraContextCallee {
+    Fn(symbol: AvraSymbol)
+    Boxed(trait_head: SyntaxHead, method: string)
+}
+
+/// A call a body makes, and the contexts set around it there.
+@Encoded
+export type AvraContextCall = { callee: AvraContextCallee, set: List<SyntaxHead> }
+
+/// A type a body boxes, and the trait it is boxed for; the contexts set around the boxing where the trait is `@placed`.
+@Encoded
+export type AvraContextBox = { trait_head: SyntaxHead, of: SyntaxHead, carried: List<SyntaxHead>? = null }
+
+/// What a body does with contexts, its closures' own reads and calls aside: the contexts it reads with no set of its own
+/// in force, what it calls, what it boxes, and the package its names are read in.
+@Encoded
+export type AvraContextUse = {
+    package: string,
+    reads: List<SyntaxHead> = [],
+    calls: List<AvraContextCall> = [],
+    boxed: List<AvraContextBox> = [],
+}
+
+/// The value a node answers, of type `value`, filling a place of type `seat`.
+type AvraContextFill = { at: int, value: SyntaxType, seat: SyntaxType }
+
+/// A body reached: what it does, the contexts set around the calls that reach it, those calls by name, and the box the
+/// last `dyn` one of them was made through.
+type AvraContextAt = { use: AvraContextUse, set: List<SyntaxHead>, route: List<string>, through: AvraContextBox? = null }
+
+/// A context a test declares, and the directory it stands in.
+@Encoded
+export type AvraContextHomed = { dir: string, context: SyntaxHead }
+
+/// A context read with nothing setting it: how it is reached, and the box it is reached through, where it is by one.
+export type AvraContextUnset = { context: SyntaxHead, route: List<string>, through: AvraContextBox? }
+
+/// One walk of a program: what it reads unset, and each type a body it reached boxes.
+type AvraContextWalk = { unset: List<AvraContextUnset>, boxed: List<AvraContextBox> }
+
+/// The program the file runs, and each fn of it the host calls, that reads a required context nothing sets.
+@file_law
+fn required_unset(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
+    let faces = p.surface(file).faces
+    let runs = faces.any(it.declared.kind == AvraItemKind.Statement)
+    let hosted = p.host_bodies(file)
+    if !runs && hosted.is_empty() { return [] }
+    let owed = p.contexts_owed_at(file)
+    if owed.is_empty() { return [] }
+    let first = faces
+        .find_index(
+            (it) -> it.declared.kind == AvraItemKind.Statement ||
+                it.declared.kind == AvraItemKind.Instance,
+        )
+    let program = if runs && first != null {
+        unset_from(p.statements_use(file), owed)
+            .map((u) -> refusal_at(ITSELF, first!, u.voice("program")))
+    } else {
+        []
+    }
+    program
+        .concat(
+            [refusal_at(ITSELF, i, u.voice("host fn")) for i, face in faces for name in [face.declared.name ?? ""] if hosted.contains(name) for u in unset_from(
+                p.context_use(AvraSymbol { head: p.head_in(file, name), package: p.name }),
+                owed,
+            )],
+        )
+}
+
+impl AvraContextBox {
+    /// It as boxed by a body reached with `set` set around it.
+    fn under(set: List<SyntaxHead>) -> AvraContextBox { if self.carried == null { self } else { self with { carried: set.concat(self.carried!).distinct() } } }
+}
+
+impl AvraContextUnset {
+    /// Why a program, or a fn the host calls, whose start is `starts`, is refused for it.
+    fn voice(starts: string) -> AvraVoice {
+        let boxed = if self.through == null {
+            ""
+        } else {
+            ": `${self.through!.of.name()}` reads it, and a `dyn ${self.through!.trait_head.name()}` called there may be it"
+        }
+        let by = if self.route.is_empty() { "where it starts" } else { self.route.map("`${it}`").join(" → ") }
+        context_required(self.context.name(), starts, "${by}${boxed}")
+    }
+}
+
+export impl AvraPackage {
+    /// Each context declared with no default that the program the file `file` runs may read: those of the libraries it reads,
+    /// and of its own package's tests those standing in a directory it reaches.
+    fn contexts_owed_at(file: AvraSourceFile) -> List<SyntaxHead> {
+        let tests = if in_tests(file.path()) { self.contexts_of_tests() } else { [] }
+        if tests.is_empty() { return self.contexts_owed() }
+        let reached = self.test_dirs_reached(module_dir(file.path(), self.source_root()))
+        self.contexts_owed().concat([c.context for c in tests if reached.contains(c.dir)])
+    }
+
+    /// Each context declared with no default in the library of a package this one reads, itself among them.
+    @question
+    fn contexts_owed() -> List<SyntaxHead> { self.contexts_beside().flat_map((p) -> p.contexts_undefaulted()) }
+
+    /// Each context declared with no default in this package's tests, and the directory it stands in.
+    @question
+    fn contexts_of_tests() -> List<AvraContextHomed> {
+        let root = self.source_root()
+        [AvraContextHomed { dir: module_dir(f.path(), root), context: c } for f in self.files_in([AvraPart.Tests]) for c in self.undefaulted_in(f)]
+    }
+
+    /// The directories of this package's tests a test standing in `dir` may read a name of: its own, and each one a test in
+    /// one of them imports from.
+    @question
+    fn test_dirs_reached(dir: string) -> List<string> { walked([dir], self.test_dirs_imported).keys() }
+
+    /// The directories of this package's tests the tests standing in `dir` import from.
+    fn test_dirs_imported(dir: string) -> List<string> {
+        let root = self.source_root()
+        [d for f in self.written_in(AvraPart.Tests) if module_dir(f.path(), root) == dir for face in self.head(f) for i in [face.import] if i != null && (i!.package ?? self.name) == self.name for d in self.module_dirs(i!.path) if in_tests(d)]
+            .distinct()
+    }
+
+    /// Each package a program of this one reads, itself among them, and the prelude.
+    fn contexts_beside() -> List<AvraPackage> {
+        walked([self.name, PRELUDE], (p) -> self.packages_beside(p))
+            .keys()
+            .map((p) -> AvraPackage { name: p })
+    }
+
+    /// Each package the package `p` imports, as a program of this one reads it.
+    fn packages_beside(p: string) -> List<string> {
+        let at = AvraPackage { name: p }
+        at
+            .packages_imported(if p == self.name { self.listed() } else { at.written_in(AvraPart.Package) })
+    }
+
+    /// Each context this package's library, written and made, declares with no default.
+    @question
+    fn contexts_undefaulted() -> List<SyntaxHead> { self.files_in([AvraPart.Package]).flat_map(self.undefaulted_in) }
+
+    /// Each context the file `f`, written or made, declares with no default.
+    @question
+    fn undefaulted_in(f: AvraSourceFile) -> List<SyntaxHead> {
+        if !self.faces(f).any(it.declared.kind == AvraItemKind.Context) { return [] }
+        [self.head_in(f, n!) for t in self.item_trees(f) for s in statements(t) for c in [s.decl()?.ctx_()] if c != null && c!.expr() == null for n in [c!.bound()?.written()] if n != null]
+    }
+
+    /// What the body of the fn `symbol` names, as this package reads it, does with contexts: nothing for a fn no package
+    /// defines.
+    @question
+    fn context_use(symbol: AvraSymbol) -> AvraContextUse {
+        let d? = defining(symbol, self.name).first() else { return AvraContextUse { package: self.name } }
+        let owner = AvraPackage { name: d.package }
+        let texts = owner.definition_texts(d)
+        owner.context_used(d.file, texts, (s) -> s.caller?.spelled() == symbol.spelled())
+    }
+
+    /// What the statements the file `file` runs do with contexts.
+    @question
+    fn statements_use(file: AvraSourceFile) -> AvraContextUse { self.context_used(file, self.statements(file).texts, (s) -> s.caller == null) }
+
+    /// What the call sites `own` holds of, in the definition made of the item texts `texts` of the file `file`, do with
+    /// contexts: a set is in force from where it stands to the end of its block.
+    fn context_used(file: AvraSourceFile, texts: List<string>, own: fn(AvraCallSite) -> bool) -> AvraContextUse {
+        let read = self.typed_file(file, texts)
+        let t = read.meant.tree
+        let l = avra_lowering()
+        let blocks = t.enclosing(AVRA_SCOPING.rules.scope)
+        let sets = [e for e in 0..t.count() if played(t, l, e, CONTEXT_SET_ROLE)]
+        let in_force = (n: int) -> [self.head_in(file, context_named(t, l, e)) for e in sets if e < n && (blocks[e] < 0 || n <= blocks[e])]
+            .distinct()
+        let sites = self
+            .resolution(file, texts, null)
+            .sites
+            .filter((s) -> s.closures.is_empty() && own(s))
+        AvraContextUse {
+            package: self.name,
+            reads: [c!.head! for s in sites for c in [context_read_by(s.resolved.reaches())] if c != null && c!.head != null && !in_force(s.node).contains(c!.head!)]
+                .distinct(),
+            calls: [AvraContextCall { callee: c, set: in_force(s.node) } for s in sites for c in self.context_callees(file, s.resolved.reaches())]
+                .distinct(),
+            boxed: self.boxes_made(file, read, in_force),
+        }
+    }
+
+    /// Each type a value of `read`, of the file `file`, is boxed as a `dyn` of a trait by the seat it fills, or the
+    /// `collect { … }` that gathers it; `in_force` says the contexts set around a node.
+    fn boxes_made(file: AvraSourceFile, read: AvraFileRead, in_force: fn(int) -> List<SyntaxHead>) -> List<
+        AvraContextBox,
+    > {
+        let layers = self.file_layers(file)
+        let filled = [AvraContextFill { at: e, value: read.types.at[e], seat: s! } for e, s in read.types.seats if s != null]
+        [AvraContextBox {
+            trait_head: trait_head!,
+            of: of!,
+            carried: if layers.any(trait_head!, it.type_marks.has(PLACED_MARK)) { in_force(e) } else { null },
+        } for b in filled.concat(self.gathered_fills(read)) for e in [b.at] for seat in [carried(b.seat)] if seat.head() == DYN_HEAD for trait_head in [seat.args().first()?.head()] if trait_head != null for of in [carried(b.value).head()] if of != null && of! != DYN_HEAD]
+            .distinct()
+    }
+
+    /// Each value a `collect { … }` of `read` gathers, or each element of one that is a list, filling the gathered list's element.
+    fn gathered_fills(read: AvraFileRead) -> List<AvraContextFill> {
+        let t = read.meant.tree
+        [AvraContextFill {
+            at: e,
+            value: if v.head() == LIST { v.args()[0] } else { v },
+            seat: wanted!,
+        } for g in 0..t.count() if t.rule_of(g) == parse_avra_rule_id_collected for wanted in [read.types.at[g].args().first()] if wanted != null for e in self.gathered_leaves(t, g) for v in [read.types.at[e]]]
+    }
+
+    /// What a call of `c` in the file `file` runs, as far as a declaration names it.
+    fn context_callees(file: AvraSourceFile, c: AvraCallee?) -> List<AvraContextCallee> {
+        let callee? = c else { return [] }
+        match callee {
+            .Defined(_) or .Chosen(_) -> callee.bodies().map((s) -> AvraContextCallee.Fn(s)),
+            .Dispatched(trait_head, at) -> {
+                let method? = self.file_layers(file).trait_methods(trait_head).get(at) else { return [] }
+                [AvraContextCallee.Boxed(trait_head, method)]
+            },
+            .Row(_) or .Closure or .Verb(_, _) or .Context(_) -> [],
+        }
+    }
+}
+
+/// The context `c` reads; none for any other callee.
+fn context_read_by(c: AvraCallee?) -> AvraSymbol? {
+    let callee? = c else { return null }
+    match callee { .Context(s) -> s, rest -> null }
+}
+
+/// What a nullable `t` carries; any other type itself.
+fn carried(t: SyntaxType) -> SyntaxType { if t.nullable() { t.args()[0] } else { t } }
+
+/// Each of the contexts `owed` the body `start` reaches with nothing setting it, over the types the bodies it reaches box:
+/// walked again until a walk boxes no type the one before did not.
+export fn unset_from(start: AvraContextUse, owed: List<SyntaxHead>) -> List<AvraContextUnset> {
+    mut boxed: List<AvraContextBox> = []
+    while true {
+        let found = walked_unset(start, owed, boxed)
+        if found.boxed.length == boxed.length { return found.unset }
+        boxed = found.boxed
+    }
+    []
+}
+
+/// One walk from `start`, nearest first, where each `dyn` call may hold what `boxed` names.
+fn walked_unset(start: AvraContextUse, owed: List<SyntaxHead>, boxed: List<AvraContextBox>) -> AvraContextWalk {
+    mut queue = [AvraContextAt { use: start, set: [], route: [] }]
+    mut seen: Map<string, bool> = {}
+    mut unset: List<AvraContextUnset> = []
+    mut made: Map<AvraContextBox, bool> = {}
+    mut at = 0
+    while at < queue.length {
+        let here = queue[at]
+        at = at + 1
+        for b in here.use.boxed { made.set(b.under(here.set), true) }
+        for c in here.use.reads {
+            if owed.contains(c) && !here.set.contains(c) && !unset.any(it.context == c) {
+                unset
+                    .push(AvraContextUnset { context: c, route: here.route, through: here.through })
+            }
+        }
+        for call in here.use.calls {
+            let set = owed.filter((c) -> here.set.contains(c) || call.set.contains(c))
+            for step in steps_of(call.callee, here.use.package, boxed) {
+                let under = step.box?.carried ?? set
+                let key = "${step.to.key()} ${under.map(it.placed()).join(" ")}"
+                if seen.has(key) { continue }
+                seen.set(key, true)
+                queue
+                    .push(
+                        AvraContextAt {
+                            use: AvraPackage { name: step.to.package }.context_use(step.to.symbol),
+                            set: under,
+                            route: here
+                                .route
+                                .concat([step.to.symbol.member ?? step.to.symbol.head?.name() ?? ""]),
+                            through: step.box ?? here.through,
+                        },
+                    )
+            }
+        }
+    }
+    AvraContextWalk { unset: unset, boxed: made.keys() }
+}
+
+/// A fn a call may run, and the box it is reached through, where it is by one.
+type AvraContextStep = { to: AvraReach, box: AvraContextBox? = null }
+
+/// Each fn the call of `callee`, made in the package `package`, may run where the bodies reached box `boxed`.
+fn steps_of(callee: AvraContextCallee, package: string, boxed: List<AvraContextBox>) -> List<
+    AvraContextStep,
+> {
+    match callee {
+        .Fn(s) -> [AvraContextStep { to: AvraReach { symbol: s, package: package } }],
+        .Boxed(trait_head, method) -> [AvraContextStep {
+            to: AvraReach {
+                symbol: AvraSymbol { head: b.of, member: method, package: avra_home_of(b.of)?.package },
+                package: package,
+            },
+            box: b,
+        } for b in boxed if b.trait_head == trait_head],
+    }
+}

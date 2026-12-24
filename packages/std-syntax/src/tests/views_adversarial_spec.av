@@ -1,0 +1,82 @@
+// Attacks on a language's views: every way a shape can place a name, read back from a parse.
+use @std.test.{same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{quoted, run, whitespace}
+use shape.{fold, left, ref, shape}
+use syntax.{rule, syntax, token}
+
+/// One language holding each placement under attack, a rule a placement.
+syntax Atk {
+    start: top
+    token space { pattern: whitespace(), trivia: true }
+    token num { pattern: run("0123456789", "0123456789") }
+    token word { pattern: quoted("'") }
+    rule top {
+        shape: shape {
+            "pair" pair | "opt" opt | "twice" twice | "either" either | "clash" clash | "op" op | "lone" lone | "sum" sum | "mixed" mixed
+        }
+    }
+    rule pair { shape: shape { left:num "," right:num } }
+    rule opt { shape: shape { first:num? ";" second:num } }
+    rule twice { shape: shape { num num } }
+    rule either { shape: shape { num | "(" num ")" } }
+    rule clash { shape: shape { tree:num at:num } }
+    rule op { shape: shape { num sign:"+" num } }
+    rule lone { shape: shape { "x" } }
+    rule sum { shape: fold(ref(num), [left(["+"])]) }
+    rule mixed { shape: shape { v:num | v:word } }
+}
+
+const ATK: SyntaxParser = Atk.compiled()
+
+/// `source` parsed, read from its root.
+fn atk(source: string) -> AtkTop {
+    let t = ATK.parsed(source)
+    AtkTop { tree: t, at: t.root() }
+}
+
+spec "syntax views — attacks" {
+    given "the nth of a kind" {
+        then "labels read their own child" {
+            let p = atk("pair 1, 2").pair()!
+            same("${p.left() ?? "?"} ${p.right() ?? "?"}", "1 2")
+        }
+        then "an absent optional leaves the next of its kind its own" {
+            same(atk("opt ; 7").opt()!.second() ?? "?", "7")
+        }
+        then "a present optional is read" {
+            let o = atk("opt 3 ; 7").opt()!
+            same("${o.first() ?? "?"} ${o.second() ?? "?"}", "3 7")
+        }
+        then "a name read twice reads both" {
+            same(atk("twice 4 5").twice()!.num().join(","), "4,5")
+        }
+        then "a choice's branches read one name" {
+            same(
+                "${atk("either 8").either()!.num() ?? "?"} ${atk("either (9)").either()!.num() ?? "?"}",
+                "8 9",
+            )
+        }
+    }
+    given "degenerate shapes" {
+        then "a rule of literals alone has a view" {
+            atk("lone x").lone() != null
+        }
+        then "a labelled literal reads its text" {
+            same(atk("op 1 + 2").op()!.sign() ?? "?", "+")
+        }
+    }
+    given "names against names" {
+        then "labels named as a view's own fields read their children" {
+            let c = atk("clash 1 2").clash()!
+            same("${c.tree() ?? "?"} ${c.at() ?? "?"}", "1 2")
+        }
+        then "one label over two tokens reads whichever stood" {
+            same(
+                "${atk("mixed 1").mixed()!.v() ?? "?"} ${atk("mixed 'w'").mixed()!.v() ?? "?"}",
+                "1 'w'",
+            )
+        }
+    }
+}

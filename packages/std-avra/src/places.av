@@ -1,0 +1,104 @@
+//! PLACES: which fields are places — cells a write lands in, whatever binding reaches them. A field written `state` is
+//! one; a stateful component's prop is one where its type compares by value, which only the whole stack of layers can
+//! say, since an alias may stand in any of them. The compiler's layers and the generator's `Type` both ask here.
+use @std.syntax.{FN, NULLABLE, SyntaxHead, SyntaxType, made_type}
+use avra.{AvraComponent_, AvraParam}
+use items.{AvraLaid, AvraTypeMember, STATE_HEAD}
+use layouts.{AvraLaidReads, AvraLaying, LANGUAGE_TYPES}
+use types.{AvraLaidOut, AvraLayers, AvraTypeEntry, unaliased}
+
+/// A head as one layer of a stack declares it: the key a stack's settled layouts are kept by.
+export type AvraLayerAt = { layer: int, head: SyntaxHead }
+
+/// Whether the component `c` holds a `state` of its own.
+export fn stateful(c: AvraComponent_) -> bool { c.cmember().any((m) -> m.shared() != null) }
+
+/// Whether the head seat `p` is a prop: a seat of a stateful component its parent names by no mark, told at each paint.
+export fn seat_prop(p: AvraParam, stateful: bool) -> bool { stateful && p.shared() == null && p.annotation().is_empty() }
+
+/// Whether two values of `t`, each alias in it read through, compare by value: a number, a truth or text, or a nullable
+/// of one. A named type is its own type and none of them.
+export fn valued(t: SyntaxType) -> bool {
+    let head? = t.head() else { return false }
+    if head == NULLABLE { return !t.args()[0].nullable() && valued(t.args()[0]) }
+    let k? = LANGUAGE_TYPES.get(head.name())?.kind else { return false }
+    match k {
+        .Int or .Float or .Bool or .Str -> true,
+        rest -> false,
+    }
+}
+
+/// The field type `t` as a layout holds a place: its answer is the box it stands in.
+export fn held_in_state(t: SyntaxType) -> SyntaxType {
+    let args = t.args()
+    if args.is_empty() { return t }
+    made_type(FN, args.take(args.length - 1).concat([made_type(STATE_HEAD, [args.last()!])]))
+}
+
+export impl AvraLayers {
+    /// What layer `i` declares of `h`: the one door to what a layer writes.
+    fn entry(i: int, h: SyntaxHead) -> AvraTypeEntry { self.walked_to(h, i + 1)[i] }
+
+    /// What at least the first `n` layers declare of `h`, nearest first: each layer read once a stack, whatever asks, and none
+    /// beyond the furthest asked for, so who asks rests on the layers it read and no more.
+    fn walked_to(h: SyntaxHead, n: int) -> List<AvraTypeEntry> {
+        let known = self.walked.get().get(h) ?? []
+        if known.length >= n { return known }
+        // LICENSED compiler.layer_entry_raw: the door
+        let read = known.concat([(self.written)(i, h) for i in known.length..n])
+        self.walked.put(h, read)
+        read
+    }
+
+    /// How layer `i` lays `h` out, each prop of a component a place where its type compares by value as these layers read
+    /// it: the one door to a layout, worked out once a stack. None where it lays out no `h`.
+    fn laid_in(i: int, h: SyntaxHead) -> AvraLaid? {
+        let at = AvraLayerAt { layer: i, head: h }
+        let known = self.settled.get().get(at)
+        if known != null { return known!.laid }
+        let written = (self.layout)(i, h)
+        let made = if written.laid == null { null } else { self.placed(written.laid!, written.properties) }
+        self.settled.put(at, AvraLaidOut { laid: made })
+        made
+    }
+
+    /// The layout of `h` as the nearest layer that lays it out has it, none past a layer that hides it.
+    fn laid(h: SyntaxHead) -> AvraLaid? { self.laid_among(h, [i for i, _e in self.entries(h)]) }
+
+    /// The layout of `h` as the nearest layer that lays it out has it, whatever hides it.
+    fn laid_beneath(h: SyntaxHead) -> AvraLaid? { self.laid_among(h, [i for i in 0..self.count]) }
+
+    fn laid_among(h: SyntaxHead, layers: List<int>) -> AvraLaid? {
+        let i? = layers.find((k) -> self.entry(k, h).lays) else { return null }
+        self.laid_in(i, h)
+    }
+
+    /// How a value of each type these layers declare is laid out, as they read it: `reads` what is answered of a
+    /// type one part at a time.
+    fn laying(reads: AvraLaidReads = AvraLaidReads {}) -> AvraLaying {
+        AvraLaying { laid: self.laid, shape: self.stands_over, reads: reads }
+    }
+
+    /// THE LAYER WALK: what each layer declares of `h`, nearest first, down to the first that hides it — every entry of a
+    /// fact several layers each hold a part of, as a type's members are.
+    fn entries(h: SyntaxHead) -> List<AvraTypeEntry> { self.walked_to(h, self.count).take_while(!it.hidden) }
+
+    /// The nearest layer's entry for `h` that `test` holds of: none where none does.
+    fn first(h: SyntaxHead, test: fn(AvraTypeEntry) -> bool) -> AvraTypeEntry? { self.walked_to(h, self.count).find(test) }
+
+    /// The layout `laid`, each field `members` names a prop held in a place where its type compares by value.
+    fn placed(laid: AvraLaid, members: Map<string, List<AvraTypeMember>>) -> AvraLaid {
+        match laid {
+            .Record(params, fields, names, defaulted) -> AvraLaid
+                .Record(params, [self.field_placed(fields[k], members.get(names[k]) ?? []) for k in 0..fields.length], names, defaulted),
+            .Enum(_p, _v, _n) -> laid,
+        }
+    }
+
+    /// The field type `f`, held in a place where one of `ms` is a prop whose answer compares by value.
+    fn field_placed(f: SyntaxType, ms: List<AvraTypeMember>) -> SyntaxType {
+        if !ms.any(it.prop) { return f }
+        let t? = f.args().last() else { return f }
+        if valued(unaliased(t, self)) { held_in_state(f) } else { f }
+    }
+}

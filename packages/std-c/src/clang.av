@@ -1,0 +1,170 @@
+//! THE ONE CLANG: found once a run, and run from here alone. Sealed, so nothing outside this file can
+//! name a C compiler to run.
+use @std.meta.{sealed}
+use @std.path.{dir_of, joined_path}
+use @std.process.{
+    minimal,
+    Command,
+    Exit,
+    Outcome,
+    ProcessError,
+    Stdin,
+    Tool,
+    cmd,
+    parallel,
+    tool,
+    tool_at,
+    tool_from_env,
+}
+use @std.engine.engine.{engine, in_force, not_kept}
+use @std.engine.wall.{EngineWaited}
+use @std.engine.marks.{input, question}
+use @std.process.at_once.{processes_at_once}
+use @std.io.{exists, stamp}
+use refusal.{CRefusal, refused}
+use way.{BuildTarget, CWay}
+
+/// A C compiler of this machine, what it says it is, and whether the code asked of it is for Apple's systems:
+/// a fact of the machine, whoever made the compiler.
+@sealed
+export type Clang = { tool: Tool, version: string, apple: bool }
+
+/// One thing clang is asked to do: the words, where it runs, and what it reads on its stdin.
+export type Ask = { words: List<string>, cwd: string = "", text: string? = null }
+
+/// What clang said of one thing it was asked, whatever it left with.
+export type Said = { out: string, err: string, clean: bool }
+
+impl Clang {
+    /// The clang that compiles `way`: its own, else the one `CC` names, else the PATH's. Held by the
+    /// stamps of the binary it is and of the one it runs: macOS's is a shim that never moves.
+    static fn found(way: CWay = CWay {}) -> Result<Clang, CRefusal> {
+        let path? = way.clang ?? clang_path() else { fail CRefusal.NoClang }
+        let shim? = clang_said(path, path) else { fail CRefusal.Stopped(path, VERSION_UNSAID) }
+        let installed = said_after(shim, INSTALLED)
+        let by = if installed == null { path } else { joined_path(installed!, "clang") }
+        let version? = clang_said(path, by) else { fail CRefusal.Stopped(path, VERSION_UNSAID) }
+        Clang {
+            tool: tool_at("clang", path),
+            version: version,
+            apple: machine(way.target, version)?.contains("apple") ?? false,
+        }
+    }
+
+    /// What clang says of each ask, in order, as many at once as may run (`processes_at_once`); `of` is the file
+    /// an ask is about, named where clang does not finish.
+    fn says(asks: List<Ask>, of: fn(int) -> string) -> List<Result<Said, CRefusal>> {
+        match in_force()
+            .waited(
+                EngineWaited.Tools,
+                () -> parallel([self.command(a) for a in asks], processes_at_once()),
+            ) {
+            .Ok(outcomes) -> [finished(o, of(i)) for i, o in outcomes],
+            .Err(e) -> [.Err(CRefusal.Stopped(of(i), unfinished(e))) for i, _a in asks],
+        }
+    }
+
+    /// What clang says of one ask about `file`.
+    fn answer(ask: Ask, file: string) -> Result<Said, CRefusal> { self.says([ask], (_i: int) -> file).first()! }
+
+    /// One ask, made clean: why it was not.
+    fn refuses(ask: Ask, file: string) -> CRefusal? {
+        match self.answer(ask, file) {
+            .Ok(said) -> if said.clean { null } else { refused(file, said.err) },
+            .Err(e) -> e,
+        }
+    }
+
+    /// The objects at `paths` archived at `to` by the archiver that knows this clang's objects — the one
+    /// beside it, else the PATH's — and no hour in what it writes: why they were not.
+    fn archived(paths: List<string>, to: string) -> CRefusal? {
+        let beside = joined_path(dir_of(self.tool.path), "llvm-ar")
+        let ar = match tool(if beside_stands(beside) { beside } else { "ar" }) {
+            .Ok(t) -> t,
+            .Err(e) -> { return CRefusal.Stopped(to, unfinished(e)) },
+        }
+        match (cmd(ar, ["rcs", to].concat(paths)) with { env: minimal().with_var("ZERO_AR_DATE", "1") })
+            .outcome() {
+            .Ok(o) -> if o.exit is .Clean { null } else { refused(to, o.out.stderr) },
+            .Err(e) -> CRefusal.Stopped(to, unfinished(e)),
+        }
+    }
+
+    /// The command an ask is.
+    fn command(ask: Ask) -> Command {
+        cmd(self.tool, ask.words) with { max_capture: CAPTURE, cwd: if ask.cwd.is_empty() { null } else { ask.cwd }, stdin: if ask.text == null { Stdin.Closed } else { Stdin.Text(ask.text!) } }
+    }
+}
+
+/// The most of clang's words a run holds: a dump grows with every header a unit includes, and one past
+/// this is refused whole, never read in part.
+const CAPTURE = 268435456
+
+/// What a finished run said, or that a signal ended it.
+fn finished(o: Outcome, file: string) -> Result<Said, CRefusal> {
+    match o.exit {
+        .Clean -> .Ok(Said { out: o.out.stdout, err: o.out.stderr, clean: true }),
+        .Code(_) -> .Ok(Said { out: o.out.stdout, err: o.out.stderr, clean: false }),
+        .Signal(n, _) -> .Err(CRefusal.Stopped(file, "signal ${n} ended it")),
+    }
+}
+
+/// Why a run answered nothing: one past the cap is refused whole, never read in part.
+export fn unfinished(e: ProcessError) -> string {
+    match e {
+        .TooMuch(_, cap, _) -> "its declarations pass the ${cap} bytes a header's read holds, and a part of them is no answer",
+        _ -> e.describe().message,
+    }
+}
+
+/// The machine code for `target` runs on, as clang spells it; absent where clang does not say.
+fn machine(target: BuildTarget, version: string) -> string? {
+    target.triple() ?? said_after(version, TARGET)
+}
+
+/// What the line of `clang --version` that begins with `head` goes on to say; absent where no line does.
+fn said_after(version: string, head: string) -> string? {
+    let line? = version.split("\n").find(it.starts_with(head)) else { return null }
+    line.substring(head.length, line.length).trim()
+}
+
+/// What the lines begin with that say where clang runs from, and what it makes code for.
+const INSTALLED = "InstalledDir: "
+const TARGET = "Target: "
+
+/// Why a clang that stands answers nothing: it did not say what it is.
+const VERSION_UNSAID = "`clang --version` did not run"
+
+/// Where the C compiler stands; absent where none does.
+@input
+fn clang_path() -> string? {
+    // LICENSED input.tool_run: where the C compiler stands, found as a link finds its own
+    match tool_from_env("CC", "clang") { .Ok(t) -> t.path, .Err(_) -> null }
+}
+
+/// What the clang at `path` says it is, run once a binary: kept by the stamp of the binary `by`, so a process that
+/// finds it unmoved runs none, and one with no stamp to tell by runs again each run; absent where it did not run, asked
+/// again next run.
+@question
+fn clang_said(path: string, by: string) -> string? {
+    if binary_stamp(by) == null { not_kept() }
+    // LICENSED input.tool_run: clang's own version, kept by the stamp of the binary it reads
+    match cmd(tool_at("clang", path), ["--version"]).outcome() {
+        .Ok(o) -> o.out.stdout,
+        .Err(_) -> {
+            not_kept()
+            null
+        },
+    }
+}
+
+/// The stamp of the binary at `path`: none where there is no telling.
+@input
+fn binary_stamp(path: string) -> int? { stamp(path) }
+
+/// Whether a file stands at `path`.
+fn beside_stands(path: string) -> bool {
+    // LICENSED input.tool_run: the archiver beside a clang, run where it stands
+    exists(path)
+}
+

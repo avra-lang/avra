@@ -1,0 +1,292 @@
+// A type a declaring annotation makes, read by a generic fn's instance: laid out where the instance stands, as a
+// written type is.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.moved.{moved_since}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{AvraGenerated, AvraMade, AvraTemplateRun, generating, per_ask}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+use homes.{PRELUDE}
+
+/// `@std.meta` as a generator reads it: a directive declares.
+const MADE_META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
+
+/// `@q.gen`: one generator, answering a directive.
+const MADE_GEN: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// The annotated type, in a module of its own.
+const MADE_T: string = "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int }\n"
+
+/// What the generator makes of the annotated type: a record a reader must lay out.
+const MADE_V: string = "export type V = { a: string, at: int }\n"
+
+/// What `@q.gen`'s generator made of a site: `text`, every octet its template's own, written in `gen.av`.
+fn gen_made(text: string) -> AvraGenerated {
+    AvraGenerated.Made([AvraMade { text: text, runs: [AvraTemplateRun { from: 0, to: text.length, home: "@q.gen/src/gen.av" }] }])
+}
+
+/// What the program of package `p`, whose files are `files`, refuses over the real prelude, `@q.gen`'s files being
+/// `gen`: each voice, `/` between.
+fn made_refused(files: Map<string, string>, gen: Map<string, string> = {"src/gen.av": MADE_GEN}) -> string { made_said(files, gen, (p) -> p.program("src/main.av").refused.map(it.voice.said)) }
+
+/// What `said` answers of the package `p`, whose files are `files`, over the real prelude, `@q.gen`'s files being `gen`:
+/// each voice, `/` between.
+fn made_said(
+    files: Map<string, string>,
+    gen: Map<string, string>,
+    said: fn(AvraPackage) -> List<string>,
+) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    said(sites_listed(files, gen)).join(" / ")
+}
+
+/// The package `p`, whose files are `files`, listed over the real prelude, `@q.gen`'s files being `gen`.
+fn sites_listed(files: Map<string, string>, gen: Map<string, string>) -> AvraPackage {
+    real_prelude_listed()
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), MADE_META)
+    for path, text in gen { ctx.engine.buffered(EnginePlace.Package("@q.gen").at(path), text) }
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: gen.keys() })
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("p").at(path), text) }
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: files.keys() })
+    p
+}
+
+spec "companion — a made type read by an instance" {
+    then "a list of it mapped lowers" {
+        ctx generating = per_ask((_a) -> AvraGenerated.Made([AvraMade { text: MADE_V }]))
+        same(
+            made_refused(
+                {
+                    "src/main.av": "use t.{V}\nfn mk(xs: List<int>) -> List<V> { [V { a: \"x\", at: e } for e in xs] }\nlet n = mk([1]).map((m) -> m.at)\n",
+                    "src/t.av": MADE_T,
+                },
+            ),
+            "",
+        )
+    }
+}
+
+spec "companion — names its generator's package writes" {
+    then "a fn of a module of the generator's own package, which the generator's module imports from, is read where made code calls it" {
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "impl T {\n    fn n() -> int { helped() }\n}\n" }]),
+        )
+        same(
+            made_refused(
+                {"src/main.av": "use t.{T}\n\nlet v = T { k: 1 }.n()\n", "src/t.av": MADE_T},
+                {
+                    "src/gen.av": "use @std.meta.{Directive, Type}\nuse helpers.{wrap}\n\nexport fn gen(t: Type) -> Directive { Directive { name: wrap(t.name) } }\n",
+                    "src/helpers/helpers.av": "export fn wrap(n: string) -> string { n }\n\nexport fn helped() -> int { 7 }\n",
+                },
+            ),
+            "",
+        )
+    }
+}
+
+spec "companion — names its module declares" {
+    then "a name the site's module declares is the site's, never one of the same name its generator's module keeps" {
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "impl T {\n    fn s() -> Slot { Slot.A(1) }\n}\n" }]),
+        )
+        same(
+            made_refused(
+                {
+                    "src/main.av": "use t.{T, Slot}\n\nlet v = match T { k: 1 }.s() { .A(n) -> n }\n",
+                    "src/t.av": "${MADE_T}\nexport enum Slot {\n    A(v: int)\n}\n",
+                },
+                {
+                    "src/gen.av": "use @std.meta.{Directive, Type}\n\nenum Slot<R> {\n    Held(r: R)\n}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n",
+                },
+            ),
+            "",
+        )
+    }
+}
+
+spec "companion — a made method named as a field's" {
+    then "reads the field where a property is read and the method where it is called" {
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "impl T {\n    fn value() -> int { self.value + 1 }\n}\n" }]),
+        )
+        same(
+            made_refused(
+                {
+                    "src/main.av": "use t.{T}\n\nlet t = T { value: 3 }\nlet n = t.value + t.value()\n",
+                    "src/t.av": "use @q.gen.{gen}\n\n@gen\nexport type T = { value: int }\n",
+                },
+            ),
+            "",
+        )
+    }
+}
+
+spec "companion — a written file is never taken for one" {
+    then "a file whose name holds what a companion's might is read as written" {
+        same(
+            made_refused(
+                {"src/main.av": "let n = f()\n", "src/odd~made~x.av": "fn f() -> int { 1 }\n"},
+            ),
+            "",
+        )
+    }
+}
+
+spec "companion — a type its directory declares and its written file never writes" {
+    then "is the directory's type to what calls the made method from another module" {
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated
+                .Made([AvraMade { text: "impl T {\n    fn held() -> Held { Held { n: self.k } }\n}\n" }]),
+        )
+        same(
+            made_refused(
+                {
+                    "src/main.av": "use t.{T}\n\nlet v = T { k: 1 }.held().n\n",
+                    "src/t/t.av": MADE_T,
+                    "src/t/held.av": "export type Held = { n: int }\n",
+                },
+            ),
+            "",
+        )
+    }
+}
+
+spec "companion — a generator's own import is not hidden by a name its site's module declares" {
+    then "a name the generator's module imports reads that import, never a sibling site file's declaration of the same name" {
+        ctx generating = per_ask(
+            (_a) -> gen_made("impl T {\n    fn n() -> int { sql() }\n}\n"),
+        )
+        same(
+            made_refused(
+                {
+                    "src/main.av": "use t.{T}\n\nlet v = T { k: 1 }.n()\n",
+                    "src/t/t.av": MADE_T,
+                    "src/t/other.av": "fn sql() -> string { \"no\" }\n",
+                },
+                {
+                    "src/gen.av": "use @std.meta.{Directive, Type}\nuse helpers.{sql}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n",
+                    "src/helpers/helpers.av": "export fn sql() -> int { 7 }\n",
+                },
+            ),
+            "",
+        )
+    }
+}
+
+spec "companion — a generator's own import is not hidden by a declaration in its site's file" {
+    then "a name the generator's module imports reads that import, never the site file's own declaration of the same name" {
+        ctx generating = per_ask(
+            (_a) -> gen_made("impl T {\n    fn n() -> int { sql() }\n}\n"),
+        )
+        same(
+            made_refused(
+                {
+                    "src/main.av": "use t.{T}\n\nlet v = T { k: 1 }.n()\n",
+                    "src/t/t.av": "${MADE_T}\nfn sql() -> string { \"no\" }\n",
+                },
+                {
+                    "src/gen.av": "use @std.meta.{Directive, Type}\nuse helpers.{sql}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n",
+                    "src/helpers/helpers.av": "export fn sql() -> int { 7 }\n",
+                },
+            ),
+            "",
+        )
+    }
+}
+
+spec "companion — one name its site file and its generator's module each import from another module" {
+    then "each reads its own import, and neither is refused" {
+        ctx generating = per_ask(
+            (_a) -> gen_made("impl T {\n    fn n() -> int { sql() }\n}\n"),
+        )
+        same(
+            made_refused(
+                {
+                    "src/main.av": "use t.{T}\n\nlet v = T { k: 1 }.n()\n",
+                    "src/t/t.av": "use other.{sql}\n${MADE_T}\nexport fn w() -> string { sql() }\n",
+                    "src/other.av": "export fn sql() -> string { \"no\" }\n",
+                },
+                {
+                    "src/gen.av": "use @std.meta.{Directive, Type}\nuse helpers.{sql}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n",
+                    "src/helpers/helpers.av": "export fn sql() -> int { 7 }\n",
+                },
+            ),
+            "",
+        )
+    }
+}
+
+/// What `@q.gen`'s generator makes of `T` is refused for a name two modules it borrows from each keep, `made` what it made.
+fn made_clashed(made: string) -> string {
+    ctx generating = per_ask((_a) -> gen_made(made))
+    made_said(
+        {
+            "src/t.av": "${MADE_T}\nexport type Kept = { whole: bool }\n\nexport fn kept(whole: bool) -> Kept { Kept { whole: whole } }\n",
+        },
+        {
+            "src/gen.av": "use @std.meta.{Directive, Type}\nuse helpers.{wrap}\n\nfn whole() -> int { 1 }\n\nexport fn gen(t: Type) -> Directive { Directive { name: wrap(t.name) } }\n",
+            "src/helpers/helpers.av": "export fn wrap(n: string) -> string { n }\n\nfn whole() -> int { 2 }\n",
+        },
+        (p) -> [r.voice.said for f in p.sources() for r in p.clashes_in(f)],
+    )
+}
+
+spec "companion — a word two modules it borrows from each declare" {
+    then "written as a record's field, as a member and as an argument's name it reads neither" {
+        same(
+            made_clashed(
+                "impl T {\n    fn a() -> bool { Kept { whole: true }.whole }\n    fn b() -> Kept { kept(whole: true) }\n}\n",
+            ),
+            "",
+        )
+    }
+    then "written as a name its own fn binds it reads neither" {
+        same(
+            made_clashed(
+                "impl T {\n    fn a() -> int {\n        let whole = 1\n        whole\n    }\n}\n",
+            ),
+            "",
+        )
+    }
+    then "read as a name it is refused, naming both" {
+        let said = made_clashed("impl T {\n    fn a() -> int { whole() }\n}\n")
+        same("${said.contains("`whole` names two declarations")}", "true")
+    }
+}
+
+/// The generator's module as its two files write it: one whose private fn the made text reads, and one beside it.
+const HELPED_GEN: string = "${MADE_GEN}\nfn helped() -> int { 7 }\n"
+const BESIDE_GEN: string = "fn beside() -> int { 1 }\n"
+
+/// How many companions reading `helped` where its template was written are worked again to the answer they had, once the
+/// generator's package holds `text` at `path`; said so where either reading of the program is refused, or the edit moved nothing.
+fn companions_again(path: string, text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.timed_by_cpu()
+    ctx generating = per_ask((_a) -> gen_made("impl T {\n    fn n() -> int { helped() }\n}\n"))
+    let gen = {"src/gen.av": HELPED_GEN, "src/beside.av": BESIDE_GEN}
+    let p = sites_listed({"src/main.av": "use t.{T}\n\nlet v = T { k: 1 }.n()\n", "src/t.av": MADE_T}, gen)
+    let first = p.program("src/main.av").refused.length
+    let before = ctx.engine.work_here(0).moved
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at(path), text)
+    AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: gen.keys().concat([path]).distinct() })
+    if first + p.program("src/main.av").refused.length > 0 { return "the program is refused" }
+    let moved = moved_since(ctx.engine.work_here(0).moved, before)
+    if moved.is_empty() { return "nothing was worked again" }
+    "${[m.same for m in moved if m.of.ends_with("AvraPackage.companion")].fold(0, (n, more) -> n + more)}"
+}
+
+spec "companion — a name of its generator's module it does not read" {
+    then "a private fn added to the file its template is written in works it no more" { same(companions_again("src/gen.av", "${HELPED_GEN}\nfn other() -> int { 3 }\n"), "0") }
+
+    then "a private fn added to a file beside that one works it no more" { same(companions_again("src/beside.av", "${BESIDE_GEN}\nfn other() -> int { 3 }\n"), "0") }
+
+    then "an import added to that file works it no more" { same(companions_again("src/gen.av", "use @std.meta.{Declares}\n${HELPED_GEN}"), "0") }
+
+    then "a file added to that module works it no more" { same(companions_again("src/more.av", "fn more() -> int { 2 }\n"), "0") }
+}

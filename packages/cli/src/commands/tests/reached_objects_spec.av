@@ -1,0 +1,55 @@
+//! A PROGRAM'S BUILD KEY COVERS ITS PACKAGES' C, not only their `.av` sources: an edit of a C file alone
+//! moves no source's digest, so without this a kept binary linked against the older object stays kept.
+//! A real build in a process of its own proves the binary follows the C. `avra_ran_in` and
+//! `scratch_dir` are the neighbouring tests' own: this module shares one namespace.
+use @std.io.{make_dirs, write_text}
+use @std.process.{tool, cmd}
+use @std.time.{stamp}
+
+/// A package of one program calling `avra_robj_value`, whose C answers `value`: its root.
+fn object_package(name: string, value: int) -> string {
+    let root = "${scratch_dir()}/reached_objects/${name}-${stamp()}"
+    let _ = make_dirs("${root}/src/c")
+    let _ = write_text("${root}/avra.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")
+    let _ = write_text(
+        "${root}/src/main.av",
+        "extern fn avra_robj_value() -> int\nprintln(\"\${avra_robj_value()}\")\n",
+    )
+    let _ = object_answering(root, value)
+    root
+}
+
+/// The package's C under `root` written again to answer `value`, whether it was.
+fn object_answering(root: string, value: int) -> bool {
+    match write_text("${root}/src/c/o.c", "long avra_robj_value(void) { return ${value}; }\n") {
+        .Ok(_) -> true,
+        .Err(_) -> false,
+    }
+}
+
+/// What the program under `root` prints, built by `avra build` and run.
+fn built_says(root: string) -> string? {
+    let built = match avra_ran_in(root, ["build", "src/main.av"]) {
+        .Ok(o) -> if exit_is_zero(o.exit) { o.out.stdout.trim() } else { return null },
+        .Err(_) -> { return null },
+    }
+    let t = match tool(built) { .Ok(t) -> t, .Err(_) -> { return null } }
+    match (cmd(t, []) with { timeout: hang_bound() }).outcome() {
+        .Ok(o) -> o.out.stdout.trim(),
+        .Err(_) -> null,
+    }
+}
+
+spec "avra build — a program's key covers its reached C" {
+    then "unedited C builds the same program again" {
+        let root = object_package("rebuilt", 1)
+        let first = built_says(root)
+        first == "1" && built_says(root) == "1"
+    }
+    then "C edited under a kept binary is compiled again: the program answers the new C" {
+        let root = object_package("relinked", 1)
+        let before = built_says(root)
+        let _ = object_answering(root, 2)
+        before == "1" && built_says(root) == "2"
+    }
+}

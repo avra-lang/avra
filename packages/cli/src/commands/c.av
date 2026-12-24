@@ -1,0 +1,148 @@
+//! `avra c` — the C a program carries: each package it reaches that holds any, the externs it calls that
+//! C for, and each file compiled or refused. Nothing here is declared anywhere; it is read off the
+//! program's own calls. `--json` says how each file is compiled.
+use @std.avrac.compiler.{
+    asks_hot_leaves,
+    HOT_LEAVES_FILE,
+    hot_leaves_c,
+    avra_fact_definitions,
+    c_carried,
+    c_diagnostics,
+    c_files,
+    c_objects,
+    c_package,
+    c_root,
+    linked_packages,
+    package_extern_names,
+    program_packages,
+}
+use @std.avrac.core.{counted}
+use @std.avrac.diagnostics.{rendered_among}
+use @std.c.{CUnit}
+use @std.cli.{CliResult, Runnable, arg, command, flag}
+use @std.json.{Json, field, to_text}
+use @std.path.{file_name, joined_path}
+use @std.program.address.{SourceFileAddress}
+use @std.program.layered_store.{program_store_at}
+use @std.program.query_engine.{QueryEngine, query_engine}
+use @std.text.{pad_right}
+use @std.time.{now_ns}
+
+type CCmd = {}
+
+impl Runnable for CCmd {
+    fn run(args: CliResult) -> int {
+        let root = rooted(args.arg("package"))
+        let disk? = disk_at(root, "") else {
+            eprintln("avra: no std stands beside this compiler")
+            return 2
+        }
+        let store = program_store_at(joined_path(root, ".avra-cache/tapes"))
+        let engine = query_engine(store, avra_fact_definitions(), disk.name)
+        let written = entry_written(root)
+        let entry = if written == null { null } else { disk.file_at(written!) }
+        let held = if args.has_flag("json") { said_as_json(engine, disk, entry) } else { shown(engine, disk.name, entry) }
+        store_kept(engine, store)
+        if held { 0 } else { 1 }
+    }
+}
+
+// ── For a reader ────────────────────────────────────────────────
+
+/// How wide a package's name, its files and its externs are shown, and how many files are named.
+const NAME = 22
+const FILES = 10
+const EXTERNS = 12
+const NAMED = 8
+
+/// Every package of the program rooted at `package`, its C shown; whether all of it compiles.
+fn shown(engine: QueryEngine, package: string, entry: SourceFileAddress?) -> bool {
+    let carried = linked_packages(engine, package, entry)
+    let holding = [p for p in program_packages(engine, package) if !c_files(engine, c_package(engine, p)).is_empty()]
+    println("")
+    if holding.is_empty() { println("  no package this program reaches holds C\n") }
+    for p in holding {
+        println(
+            if carried.contains(p) { package_shown(engine, p) } else { "  ${pad_right(p, NAME)} not reached\n" },
+        )
+    }
+    let said = [s for p in holding if carried.contains(p) for s in [c_diagnostics(engine, c_package(engine, p))] if !s.diags.is_empty()]
+    for s in said { println(rendered_among(s.diags, s.sources)) }
+    said.is_empty()
+}
+
+/// One package: its name, its files and externs counted, how long they took, and the files themselves,
+/// the refused first.
+fn package_shown(engine: QueryEngine, package: string) -> string {
+    let began = now_ns()
+    let c = c_package(engine, package)
+    let objects = c_objects(engine, c)
+    let files = [FileShown { name: file_name(f), made: objects[i] is .Ok } for i, f in c_files(engine, c)]
+    let externs = package_extern_names(engine, package).names.length
+    let head = "  ${pad_right(package, NAME)} ${pad_right(counted(files.length, "file"), FILES)} ${pad_right(counted(externs, "extern"), EXTERNS)} ${tenths(now_ns() - began)}"
+    let first = files.filter(!it.made).concat(files.filter(it.made)).take(NAMED)
+    let rest = files.length - first.length
+    [head]
+            .concat(first.map("    ${if it.made { "✓" } else { "✗" }} ${it.name}"))
+            .concat(if rest > 0 { ["    … ${rest} more"] } else { [] })
+            .join("\n") +
+        "\n"
+}
+
+/// A file, and whether it compiled.
+type FileShown = { name: string, made: bool }
+
+/// A span of nanoseconds, in seconds and tenths.
+fn tenths(ns: int) -> string { "${ns / 1000000000}.${ns % 1000000000 / 100000000}s" }
+
+// ── For a program ───────────────────────────────────────────────
+
+/// Each file of C the program carries, as one array, one that another embeds before it: what it makes, the package it is of, where that package stands, the
+/// file from there, and the words it is compiled under.
+fn said_as_json(engine: QueryEngine, disk: Disk, entry: SourceFileAddress?) -> bool {
+    let carried = c_carried(engine, disk.name, entry, manifest_at(disk.root)?.instruments == true)
+    let units = [CarriedUnit { unit: c.unit(f), at: at! } for c in carried for at in [c_root(engine, c)] if at != null for f in c_files(engine, c)]
+    let leaves = if carried.any(asks_hot_leaves) { hot_leaves(engine) } else { [] }
+    println(to_text(Json.Arr(leaves.concat(units).map(unit_json(it)))))
+    true
+}
+
+/// The runtime's hot leaves, as the file a program carries; none where this compiler's LLVM has no clang to make them.
+fn hot_leaves(engine: QueryEngine) -> List<CarriedUnit> {
+    let h? = hot_leaves_c(engine) else { return [] }
+    let at? = c_root(engine, h) else { return [] }
+    [CarriedUnit { unit: h.unit(HOT_LEAVES_FILE), at: at }]
+}
+
+/// A file a program carries, and where its package stands: none where it stands on no disk.
+type CarriedUnit = { unit: CUnit, at: string? }
+
+/// One file, and how it is compiled on every machine.
+fn unit_json(carried: CarriedUnit) -> Json {
+    let u = carried.unit
+    Json
+        .Obj(
+            [
+                field("makes", Json.Str(if u.way.bitcode { "bitcode" } else { "object" })),
+                field("package", package_json(u)),
+                field("at", if carried.at == null { Json.Null } else { Json.Str(carried.at!) }),
+                field("file", Json.Str(u.path())),
+                field("words", Json.Arr([Json.Str(w) for w in u.way.words(apple: true)])),
+            ],
+        )
+}
+
+/// The package a file is of; null for the machine's.
+fn package_json(u: CUnit) -> Json {
+    match u.file.place.package() {
+        name? -> Json.Str(name)
+        null -> Json.Null
+    }
+}
+
+export command c {
+    description: "The C a program carries: each package that holds any, the externs it is carried for, and each file"
+    flag json { description: "one JSON array of {makes, package, at, file, words}" }
+    arg package { description: "the package's directory — the one the command stands in when absent" }
+    run: CCmd {}
+}

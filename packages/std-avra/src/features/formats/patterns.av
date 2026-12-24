@@ -1,0 +1,51 @@
+//! FORMATS IN PATTERNS: a text pattern that spells a format — `"{method} {path}" -> …` — is that format's record taken
+//! apart: the meaning stage reads it as the text followed by a record pattern over the record its text mints, each hole
+//! that binds a field bound by its own name, so the holes are binders the rest of the compiler reads as any other.
+use @std.syntax.{SyntaxFill, SyntaxMeant, SyntaxTree}
+use avra.{AVRA, parse_avra_rule_id_format_pattern, parse_avra_rule_id_pattern, parse_avra_token_id_text}
+use features.formats.declared.{reads_text}
+use features.formats.format.{binds, format_read, literal_of}
+use names.{AVRA_SCOPING}
+
+/// `m` with each text pattern that spells a format read as its record taken apart, the record named by `minted`; a text
+/// whose format is faulted keeps no record, for its lowering to say why. A template's patterns stand as written.
+export fn formats_patterned(m: SyntaxMeant, minted: fn(string) -> string) -> SyntaxMeant {
+    let t = m.tree
+    let quoted = t.quoted(AVRA_SCOPING)
+    mut fills: Map<int, SyntaxFill> = {}
+    for at in pattern_texts(t) {
+        if quoted[at] { continue }
+        let text = literal_of(t, at)
+        let read = format_read(text)
+        let taken = if read.fault == null { " ${minted(text)} { ${read.shape.holes.filter(binds).map(it.name).join(", ")} } ${kind_hole(read.shape)}" } else { "" }
+        fills.set(at, SyntaxFill { tree: AVRA.parsed_as(t.text_of(at) + taken, parse_avra_rule_id_format_pattern) })
+    }
+    m.replaced(fills)
+}
+
+/// The hole whose field is the record's text kind, naming it for the pattern to read the subject's kind through: the
+/// first that binds and reads text; none where no hole does.
+fn kind_hole(f: FormatShape) -> string { f.holes.find((h) -> binds(h) && reads_text(h))?.name ?? "" }
+
+/// The text of each format a pattern of `t` spells — a text read otherwise than as itself — once each.
+export fn patterns_formatted(trees: List<SyntaxTree>) -> List<string> {
+    [p for t in trees for at in pattern_texts(t) for p in [literal_of(t, at)] for read in [format_read(p)] if read.fault == null].distinct()
+}
+
+/// The text token of each pattern of `t` that spells a format: one holding a hole or a brace.
+fn pattern_texts(t: SyntaxTree) -> List<int> {
+    let patterns = parse_avra_rule_id_pattern
+    [x! for e in 0..t.count() if t.rule_of(e) == patterns for x in [text_token(t, e)] if x != null && spells_format(literal_of(t, x!))]
+}
+
+/// Whether the text `text` reads otherwise than as itself: a hole, or a brace a format reads.
+fn spells_format(text: string) -> bool {
+    let read = format_read(text)
+    read.fault != null || !read.shape.holes.is_empty() || read.shape.head != text
+}
+
+/// The text token the node `e` of `t` holds directly; none where it holds none.
+export fn text_token(t: SyntaxTree, e: int) -> int? {
+    let text = parse_avra_token_id_text
+    t.children(e).find((c) -> t.kind(c) == text)
+}

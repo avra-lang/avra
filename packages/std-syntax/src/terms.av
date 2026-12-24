@@ -1,0 +1,856 @@
+//! TYPE TERMS, UNIFIED: a type is a variable, or a constructor over arguments (`List<'a>`, `bool`). Terms live in one
+//! table of slots; unifying two links their classes (union by size, path halving), so a run of unifications is nearly
+//! linear, and a class that disagrees says so once. The language's own types are only names here — `List`, `bool` —
+//! so one solver serves every language.
+
+/// A slot's content: open (a variable, none yet), or a constructor over the slots of its arguments.
+type SyntaxSlotTerm = { name: SyntaxHead?, args: List<int> }
+
+/// Terms being unified: each slot's class parent and class size, what each slot holds — tables written in place, an
+/// identity every reader shares — and what is known of the types
+/// they are written in.
+export type SyntaxTerms = {
+    parents: Cell<List<int>>,
+    sizes: Cell<List<int>>,
+    held: Cell<List<SyntaxSlotTerm>>,
+    /// For each slot, whether its class holds a type it was only ASSUMED to be — an open slot a fill gave its first type,
+    /// read at the root: such a type widens to its nullable where a nullable later fills it, as a declared one never does.
+    assumed: Cell<List<bool>> = Cell.new([]),
+    /// For each slot, whether its class stands for a type the program left unwritten (`_`), read at the root: only such a
+    /// class widens to a union where values of several types meet it.
+    unwritten: Cell<List<bool>> = Cell.new([]),
+    /// For each slot, whether its class is the type of a value a constraint refused, read at the root: nothing that meets
+    /// it is said again.
+    refused: Cell<List<bool>> = Cell.new([]),
+    /// For each slot, the node whose value gave its class its type by FILLING it — a value flowing into an open seat —
+    /// read at the root; -1 where a reading gave it, or nothing has: at a clash the filled side is the value judged, the
+    /// other the type wanted.
+    filled: Cell<List<int>> = Cell.new([]),
+    /// Who waits for a class to change.
+    waits: SyntaxWaits,
+    facts: SyntaxTypeFacts = SyntaxTypeFacts {},
+}
+
+/// What is known of a program's types, asked by name so nothing is copied per file: an alias the type it is, everywhere; a named type the shape it has where it is
+/// read — a call, an index; how the file being typed names each type it writes (`use m.{A as B}`: `B` is `A`) — its own writing only, never another file's; the marks that leave
+/// the term they mark open (`dyn View`: whatever type has that trait); each type's members, by name; and the
+/// lifts — a type that fills a seat of another's, a value lifted into it.
+export type SyntaxTypeFacts = {
+    aliases: fn(SyntaxHead) -> SyntaxShapeOf? = (_head) -> null,
+    shapes: fn(SyntaxHead) -> SyntaxShapeOf? = (_head) -> null,
+    /// Each type function's rows, by its name: what a type of a row's shape gives (`element`: `List<'t>` gives `'t`).
+    functions: fn(string) -> List<SyntaxRow> = (_name) -> [],
+    /// Each parameter's default type, by place, of the type named so: an argument left off is that type.
+    given: fn(SyntaxHead) -> List<SyntaxType?> = (_head) -> [],
+    /// The head each name the file being typed writes is declared by, asked one name at a time; none where it stands for
+    /// itself.
+    placed: fn(string) -> SyntaxHead? = (_name) -> null,
+    /// The head a name written at a node reads as where a binder over that node binds it — a type parameter is its
+    /// binder's, never its name's; none where none does, and `placed` answers.
+    placed_at: fn(int, string) -> SyntaxHead? = (_at, _name) -> null,
+    /// Each parameter's name as a type head, of the type named so: what a spelling taking its arguments from the
+    /// declaration writes where none is written (`impl Table` over `Table<T>` is `Table<T>`).
+    parameters: fn(SyntaxHead) -> List<SyntaxHead> = (_head) -> [],
+    /// The marks that make a type of their own over what they mark (`dyn View` is `dyn<View>`); any other mark is read
+    /// through.
+    marking: List<string> = [],
+    lifts: List<SyntaxLift> = [],
+    /// The relation the facts must find between a value and the seat it fills where both are of one constructor and what
+    /// they hold is not one type; empty where any such value stands in the seat.
+    holding: string = "",
+    /// Whether relation `relation` holds of two types, each part still open a parameter: none where the facts cannot tell.
+    related: fn(string, SyntaxType, SyntaxType) -> bool? = (_relation, _type, _of) -> null,
+    members: fn(SyntaxHead, string) -> List<SyntaxMember> = (_type, _name) -> [],
+    /// The names of the members a value of the type named so is read by, never called: its fields and its properties.
+    member_names: fn(SyntaxHead) -> List<string> = (_type) -> [],
+    /// Whether the facts know every member of the type named so — a read of one it lacks is said, never left open.
+    complete: fn(SyntaxHead) -> bool = (_type) -> false,
+    /// Whether the type named so is made by its own declaration — a record, an enum — so a union tells it from another.
+    nominal: fn(SyntaxHead) -> bool = (_type) -> false,
+    /// Whether the type named so is a record: a value of it is read by the fields its declaration names.
+    record: fn(SyntaxHead) -> bool = (_type) -> false,
+    /// Whether the facts know what the type named so is — a type parameter is itself alone — so a literal of another type
+    /// that meets it is said.
+    known: fn(SyntaxHead) -> bool = (_type) -> false,
+    /// Whether the type's members are open — more stand than the facts hold, so a use reads only the kind it asks for.
+    open: fn(SyntaxHead) -> bool = (_type) -> false,
+    /// Whether a fn in scope is a member of every type known whole its first seat takes — `xs.value_at(i)` calling
+    /// `value_at(xs, i)`; a type not known whole may hold a method of that name where no reader sees it. A fn taking no seat
+    /// is no member: what it answers is never a receiver. A type's own member of the name is read before any fn in scope.
+    free_members: bool = false,
+    /// Whether a type of the head bears its one argument's members — `dyn View` reads `View`'s.
+    bears: fn(SyntaxHead) -> bool = (_type) -> false,
+    /// Whether a name from outside is declared by a definition that could not be read: each read of it is a refused value,
+    /// so nothing that meets it is said.
+    refused: fn(string) -> bool = (_name) -> false,
+    /// Whether no declaration the program reads names the type named so: a type written with it is refused where it is
+    /// named, so nothing that meets a value of it is said beyond that.
+    unseen: fn(SyntaxHead) -> bool = (_head) -> false,
+    /// The head a rule writes standing where it is declared (`@std.time.TimedOut`), as the program reads it; any other
+    /// head itself.
+    homed: fn(SyntaxHead) -> SyntaxHead = (head) -> head,
+    /// The constructor a defaulted seat of a fn type wears — a seat a call may leave off; none where nothing is defaulted.
+    defaulted: SyntaxHead? = null,
+    /// The constructor a seat of a fn type wears that may write through what it is handed: a call fills it as what it
+    /// marks, and a value of it fills what it marks — a fn that writes nothing fills a seat that may, never the reverse;
+    /// none where no seat writes.
+    writing: SyntaxHead? = null,
+    /// The constructor a seat of a fn type wears that is a `state` place the caller owns: the caller hands the box
+    /// the place stands in, and the callee writes it back there; none where no seat is `state`.
+    stated: SyntaxHead? = null,
+    /// The constructor a gathering seat wears: a value of its one argument fills it, and so does a run of them, a value of
+    /// `many` over it — a block's child, one or a list of them; none where nothing gathers.
+    gathered: SyntaxGathered? = null,
+    /// The constructor a named argument wears over its seat's name and its value (`:<step, int>`); none where no
+    /// argument is named.
+    seat: SyntaxHead? = null,
+    /// The name of each seat of the fn the declaration `name` declares, in order; none where it declares no fn.
+    seats: fn(string) -> List<string> = (_name) -> [],
+    /// What each type parameter of the declaration `name` written with a default takes where nothing says it, by its place.
+    given_params: fn(string) -> Map<int, SyntaxType> = (_name) -> {},
+
+    /// How a voice says a type: as the language writes it, each head by the name the writer wrote — or, told `apart` from
+    /// another type of that name, by the name that says where it is declared.
+    said: fn(SyntaxType, bool) -> string = (t, _apart) -> t.spelled(),
+}
+
+/// A gathering seat's constructor, `seat`, the constructor of a run of what it gathers, `many`, and that of a value it
+/// gathers nothing of, `none`.
+export type SyntaxGathered = { seat: SyntaxHead, many: SyntaxHead, none: SyntaxHead }
+
+/// A member of a type: a fn whose first seat is the receiver (`fn<List<'t>, fn<'t, 'u>, List<'u>>`), read as its
+/// answer where it is a property — a field, `length` — else as a fn of the seats after the receiver — each seat named
+/// by `seats`, the receiver first. `params` are the positions of the member's own type parameters in its type; `on_type`
+/// marks a member read off the type's own name, never off a value of it.
+export type SyntaxMember = {
+    ty: SyntaxType,
+    property: bool = false,
+    seats: List<string> = [],
+    params: List<int> = [],
+    on_type: bool = false,
+    /// What each parameter of its type written with a default takes where nothing says it, by its place.
+    given: Map<int, SyntaxType> = {},
+}
+
+/// A lift: a value of `from` fills a seat of `into`, lifted — `'t` into `Result<'t, 'e>`, its variables shared.
+export type SyntaxLift = {
+    from: SyntaxType,
+    into: SyntaxType,
+    /// Whether a value not yet known that fills a seat of `into` is a value of `into` itself — a lambda in a fn's seat —
+    /// rather than one that may be lifted, which stays unknown. A literal is known to be of a type of its own, so where the
+    /// lift asks a relation of the value's type it is lifted as that type, never made the seat.
+    direct: bool = false,
+    /// The relation the facts must find between the value's type and what `into` holds — `into` itself where it holds
+    /// nothing — a trait's impl, for a `dyn` seat; empty where any value lifts.
+    holds: string = "",
+}
+
+/// The lift of `from` into `into`, both read once, their variables shared.
+export fn lift(from: string, into: string, direct: bool = false, holds: string = "") -> SyntaxLift {
+    let sides = shared_types([from, into])
+    SyntaxLift { from: sides[0], into: sides[1], direct: direct, holds: holds }
+}
+
+/// What a named type is the shape of, seen where it is read: a scheme whose parameter at each place is the named type's
+/// argument there.
+export type SyntaxShapeOf = { ty: SyntaxType }
+
+/// Why the arguments of a call that names a seat, or spreads a record into seats, do not each fill one of what it calls.
+export enum SyntaxMisplaced {
+    /// The call names the seat `name`, and what it calls names none.
+    Nameless(name: string)
+    /// No seat is named `name`.
+    Stray(name: string)
+    /// Two arguments fill the seat `name`.
+    Twice(name: string)
+    /// The call hands over `given`, one of them past the last of `takes` seats.
+    Past(given: int, takes: int)
+    /// Nothing fills the seat at `at` of those named `names`, of the type `type`, and it has no default.
+    Unfilled(names: List<string>, at: int, type: SyntaxType)
+}
+
+/// Two terms that could not be one: what each was, the member read where one was — and the node whose value was judged, where a fill gave it.
+export type SyntaxMismatch = {
+    left: string,
+    right: string,
+    member: string = "",
+    at: int? = null,
+    /// Whether the two met only where a fn that writes through a seat stood for a seat that promised not to.
+    writes: bool = false,
+    /// Where the two are fns, the seat of the one that could not take what the other hands it; none where another part is why.
+    unseated: SyntaxUnseated? = null,
+    /// Whether the value may be absent where what is wanted may not.
+    absent: bool = false,
+    /// What the value was as a voice speaks it, and what was wanted: never a part still open, which a spelling says `…`.
+    left_said: string = "",
+    right_said: string = "",
+    /// Why a call's arguments go to no seats of what it calls, where that is what kept the two apart.
+    misplaced: SyntaxMisplaced? = null,
+    /// The union members a literal would fill alike, where nothing says which.
+    members: List<string> = [],
+}
+
+/// A value a fn's seat cannot take: its place among those handed over, the seat's among the fn's, what the value is and
+/// what the seat takes, as a voice speaks each, and whether the value may be absent where the seat's may not.
+export type SyntaxUnseated = { given: int, seat: int, value: string, takes: string, absent: bool }
+
+impl SyntaxMismatch {
+    /// This, said of a value handed over in the place `given` and the seat `seat` of a fn that it was to fill.
+    fn unseating(given: int, seat: int) -> SyntaxUnseated {
+        SyntaxUnseated {
+            given: given,
+            seat: seat,
+            value: self.left_said,
+            takes: self.right_said,
+            absent: self.absent,
+        }
+    }
+}
+
+/// No terms yet.
+export fn terms() -> SyntaxTerms {
+    SyntaxTerms {
+        parents: Cell.new([]),
+        sizes: Cell.new([]),
+        held: Cell.new([]),
+        assumed: Cell.new([]),
+        unwritten: Cell.new([]),
+        refused: Cell.new([]),
+        filled: Cell.new([]),
+        waits: no_waits(),
+    }
+}
+
+impl SyntaxTerms {
+    /// A new variable.
+    fn open() -> int { self.made(null, []) }
+
+    /// A new constructor `name` over `args`.
+    fn made(name: SyntaxHead?, args: List<int>) -> int {
+        let s = self.parents.get().length
+        self.parents.push(s)
+        self.sizes.push(1)
+        self.held.push(SyntaxSlotTerm { name: name, args: args })
+        self.assumed.push(false)
+        self.unwritten.push(false)
+        self.refused.push(false)
+        self.filled.push(-1)
+        s
+    }
+
+    /// Whether the class of `s` holds a type it was only assumed to be.
+    fn is_assumed(s: int) -> bool { self.assumed.get()[self.root(s)] }
+
+    /// The class of `s` marked as holding a type it was only assumed to be.
+    fn assume(s: int) {
+        let r = self.root(s)
+        if self.assumed.get()[r] { return }
+        self.assumed.set_at(r, true)
+        self.waits.changed(r)
+    }
+
+    /// The class of `s` marked as given its type by the value at the node `e` filling it.
+    fn filled_by(s: int, e: int) { self.filled.set_at(self.root(s), e) }
+
+    /// The class of `s` marked as the type of a refused value, and each of its arguments: what is made of a refused value
+    /// is refused too.
+    fn refuse(s: int) {
+        let r = self.root(s)
+        if self.refused.get()[r] { return }
+        self.refused.set_at(r, true)
+        self.waits.changed(r)
+        for a in self.held.get()[r].args { self.refuse(a) }
+    }
+
+    /// Whether the class of `s` is the type of a refused value.
+    fn is_refused(s: int) -> bool { self.refused.get()[self.root(s)] }
+
+    /// Whether the class of `s` stands for a type the program left unwritten.
+    fn is_unwritten(s: int) -> bool { self.unwritten.get()[self.root(s)] }
+
+    /// The class of `s` widened to its nullable: what it held moved to a slot of its own, the class now `?` over it.
+    fn widened(s: int) { self.rehoused(s, self.made(NULLABLE, [self.moved_out(s)])) }
+
+    /// A new slot holding what the class of `s` holds.
+    fn moved_out(s: int) -> int {
+        let was = self.held.get()[self.root(s)]
+        self.made(was.name, was.args)
+    }
+
+    /// The class of `s` now holding what the class of `t` holds.
+    fn rehoused(s: int, t: int) {
+        let r = self.root(s)
+        self.held.set_at(r, self.held.get()[self.root(t)])
+        self.waits.changed(r)
+    }
+
+    /// The class `s` stands in: its root, halving the path walked.
+    fn root(s: int) -> int {
+        mut at = s
+        while self.parents.get()[at] != at {
+            let up = self.parents.get()[self.parents.get()[at]]
+            self.parents.set_at(at, up)
+            at = up
+        }
+        self.waits.read(at)
+        at
+    }
+
+    /// The one of `x` and `y`, classes apart, the other stands inside while still open: one term of both would hold itself,
+    /// and no type does. None where neither does.
+    fn holder(x: int, y: int) -> int? {
+        let hx = self.held.get()[x]
+        let hy = self.held.get()[y]
+        when {
+            hx.name == null && self.stands_in(x, hy.args) -> y
+            hy.name == null && self.stands_in(y, hx.args) -> x
+            _ -> null
+        }
+    }
+
+    /// Whether the class `r` stands anywhere in the terms `args`. Nothing waits for what this walk meets, so it notes no read.
+    fn stands_in(r: int, args: List<int>) -> bool {
+        args
+            .any(
+                (a) -> {
+                    mut at = a
+                    while self.parents.get()[at] != at { at = self.parents.get()[at] }
+                    at == r || self.stands_in(r, self.held.get()[at].args)
+                },
+            )
+    }
+
+    /// The classes `x` and `y`, one inside the other's term `over`: the two terms that met, but for a value not known yet
+    /// and its own nullable, which any value fills — that teaches nothing — and where either is the type of a refused
+    /// value, which refuses both.
+    fn nested(x: int, y: int, over: int) -> SyntaxMismatch? {
+        if self.refused.get()[x] || self.refused.get()[y] {
+            self.refuse(x)
+            self.refuse(y)
+            return null
+        }
+        let held = self.held.get()[over]
+        if held.name == NULLABLE && self.root(held.args[0]) == (if over == x { y } else { x }) { null } else { self.met(x, y) }
+    }
+
+    /// `a` and `b` made one term; where they cannot be — a constructor against another, the same name over a different
+    /// number of arguments, one standing inside the other, or arguments that cannot be one — the two whole terms that met;
+    /// none where either is the type of a refused value, which is one with every type.
+    fn unified(a: int, b: int) -> SyntaxMismatch? {
+        let x = self.root(a)
+        let y = self.root(b)
+        if x == y { return null }
+        let hx = self.held.get()[x]
+        let hy = self.held.get()[y]
+        let refused = self.refused.get()[x] || self.refused.get()[y]
+        if hx.name != null &&
+            hy.name != null &&
+            (hx.name != hy.name || hx.args.length != hy.args.length) {
+            return if refused { null } else { self.met(x, y) }
+        }
+        let over = self.holder(x, y)
+        if over != null { return self.nested(x, y, over!) }
+        let whole = if !refused && hx.name != null && !hx.args.is_empty() { self.met(x, y) } else { null }
+        let big = if self.sizes.get()[x] >= self.sizes.get()[y] { x } else { y }
+        let small = if big == x { y } else { x }
+        let was_assumed = self.assumed.get()[big]
+        let was_unwritten = self.unwritten.get()[big]
+        self.parents.set_at(small, big)
+        self.sizes.set_at(big, self.sizes.get()[x] + self.sizes.get()[y])
+        let kept = if hx.name == null { y } else { x }
+        self
+            .assumed
+            .set_at(
+                big,
+                if hx.name == null || hy.name == null { self.assumed.get()[kept] } else { self.assumed.get()[x] && self.assumed.get()[y] },
+            )
+        self.unwritten.set_at(big, self.unwritten.get()[x] || self.unwritten.get()[y])
+        let other = if kept == x { y } else { x }
+        self
+            .filled
+            .set_at(
+                big,
+                if self.filled.get()[kept] >= 0 { self.filled.get()[kept] } else { self.filled.get()[other] },
+            )
+        self.refused.set_at(big, false)
+        self.waits.changed(small)
+        if refused ||
+            if big == x { hx.name == null } else { hy.name == null } ||
+            self.assumed.get()[big] != was_assumed ||
+            self.unwritten.get()[big] != was_unwritten { self.waits.changed(big) }
+        if hx.name == null || hy.name == null {
+            self.held.set_at(big, if hx.name == null { hy } else { hx })
+            if refused { self.refuse(big) }
+            return null
+        }
+        if refused { self.refuse(big) }
+        for i, arg in hx.args {
+            if self.unified(arg, hy.args[i]) != null { return whole }
+        }
+        null
+    }
+
+    /// The arguments of the constructor `s` holds; none while it is open.
+    fn arguments(s: int) -> List<int> { self.held.get()[self.root(s)].args }
+
+    /// The constructor `s` holds; none while it is open.
+    fn head(s: int) -> SyntaxHead? { self.held.get()[self.root(s)].name }
+
+    /// Whether `s` holds a type its own declaration makes; an open slot holds none.
+    fn nominal(s: int) -> bool {
+        let head? = self.head(s) else { return false }
+        self.facts.nominal(head)
+    }
+
+    /// The term `s` holds, where it is read: a named type with a shape its shape, its parameters its own arguments — unless
+    /// the term it meets is named `meets`, the name itself.
+    fn shaped(s: int, meets: SyntaxHead?) -> int {
+        let name? = self.head(s) else { return s }
+        if name == meets { return s }
+        let shape? = self.facts.shapes(name) else { return s }
+        self.instantiated(shape, self.arguments(s), [])
+    }
+
+    /// `s` as a READ that meets `meets` sees it: `shaped` name by name, down to `meets` or a type no name stands over; one
+    /// standing over itself is seen as itself.
+    fn seen(s: int, meets: SyntaxHead?, through: List<SyntaxHead> = []) -> int {
+        let name? = self.head(s) else { return s }
+        let shape = self.shaped(s, meets)
+        if shape == s || through.contains(name) { s } else { self.seen(shape, meets, through.concat([name])) }
+    }
+
+    /// A parameter a written type leaves off: its default where it has one, else open.
+    fn left_off(d: SyntaxType?) -> int { if d == null { self.open() } else { self.instance_of(d!) } }
+
+    /// The type `name` over `args`: what it stands for where it is an alias, else the name itself — and itself where it is
+    /// one of the aliases `expanding` is reading, so an alias that reaches itself ends.
+    /// A name written bare over a parameter with no default stands for every argument still to be learned; an argument
+    /// left off is its default, or open where it has none; one written past its parameters is none of its.
+    fn named(name: SyntaxHead, written: List<int>, expanding: List<SyntaxHead>) -> int {
+        let given = self.facts.given(name)
+        let unlearned = written.is_empty() && given.any(it == null)
+        let args = if given.is_empty() { written } else { written.take(given.length) }
+            .concat(
+                [if unlearned { self.open() } else { self.left_off(d) } for d in given.drop(written.length)],
+            )
+        let same? = self.facts.aliases(name) else { return self.made(name, args) }
+        if expanding.contains(name) { return self.made(name, args) }
+        self.instantiated(same, args, expanding.concat([name]))
+    }
+
+    /// `shape` over `args`: its scheme read with each parameter the argument in its place.
+    fn instantiated(shape: SyntaxShapeOf, args: List<int>, expanding: List<SyntaxHead>) -> int {
+        mut bound: Map<int, List<int>> = {}
+        for i, a in args { bound.set(i, [a]) }
+        self.instance_of(shape.ty, Cell.new([]), bound, expanding)
+    }
+
+    /// Whether `a` and `b` could be one term — each constructor met agreeing in name and arguments, an open one agreeing
+    /// with anything — asked without making them one, so a choice tried and refused leaves both as they were.
+    fn agrees(a: int, b: int) -> bool {
+        let x = self.head(a)
+        let y = self.head(b)
+        if x == null || y == null { return true }
+        let xs = self.arguments(a)
+        let ys = self.arguments(b)
+        x == y &&
+            xs.length == ys.length &&
+            [i for i in 0..xs.length].all((i) -> self.agrees(xs[i], ys[i]))
+    }
+
+    /// Whether `a` and `b` are one type whatever is learned next: one class, or one constructor over parts that are — a
+    /// part only assumed may widen yet, so it is one with its own class alone.
+    fn settled_as(a: int, b: int) -> bool {
+        if self.root(a) == self.root(b) { return true }
+        if self.is_assumed(a) || self.is_assumed(b) { return false }
+        let head? = self.head(a) else { return false }
+        let xs = self.arguments(a)
+        let ys = self.arguments(b)
+        self.head(b) == head && xs.length == ys.length && (0..xs.length).all((i) -> self.settled_as(xs[i], ys[i]))
+    }
+
+    /// The terms `x` and `y`, met and not one: the side a value FILLED is the one judged, said where that value stands,
+    /// the other the type wanted — as given where neither or both were filled.
+    fn met(x: int, y: int) -> SyntaxMismatch {
+        let by_x = self.filled.get()[self.root(x)]
+        let by_y = self.filled.get()[self.root(y)]
+        if by_y >= 0 && by_x < 0 { return self.said(y, x) with { at: by_y } }
+        self.said(x, y) with { at: if by_x >= 0 { by_x } else { null } }
+    }
+
+    /// The terms `have` and `want`, said apart: told apart by where their types are declared when they spell alike.
+    fn said(have: int, want: int) -> SyntaxMismatch {
+        let absent = self.head(have) == NULLABLE &&
+            self.head(want) != null &&
+            self.head(want) != NULLABLE
+        let shown = SyntaxMismatch {
+            absent: absent,
+            left: self.voiced(have),
+            right: self.voiced(want),
+            left_said: self.spoken(have),
+            right_said: self.spoken(want),
+        }
+        if shown.left != shown.right { return shown }
+        SyntaxMismatch {
+            absent: absent,
+            left: self.voiced(have, true),
+            right: self.voiced(want, true),
+            left_said: self.spoken(have, true),
+            right_said: self.spoken(want, true),
+        }
+    }
+
+    /// Whether every part of the term `s` is known, none still open.
+    fn settled(s: int) -> bool {
+        let h = self.held.get()[self.root(s)]
+        h.name != null && h.args.all(self.settled)
+    }
+
+    /// The term `s` as a voice speaks it: its spelling, quoted, where every part is known; else in words naming the parts
+    /// that are known and saying the rest are not — a voice never shows a part still open.
+    fn spoken(s: int, apart: bool = false) -> string {
+        if self.settled(s) { return "`${self.voiced(s, apart)}`" }
+        let h = self.held.get()[self.root(s)]
+        let name? = h.name else { return "a value of a type not known yet" }
+        if name == NULLABLE { return "a nullable ${self.unsettled(h.args[0], apart)}" }
+        "a ${self.unsettled(s, apart)}"
+    }
+
+    /// The term `s`, still open, spoken with no article: its head, and those of its parts that are known.
+    fn unsettled(s: int, apart: bool) -> string {
+        let h = self.held.get()[self.root(s)]
+        let name? = h.name else { return "value" }
+        let head = "`${self.facts.said(made_type(name), apart)}`"
+        let known = [self.spoken(a, apart) for a in h.args if self.settled(a)]
+        if known.is_empty() { return "${head} whose parts are not known yet" }
+        "${head} with ${known.join(", ")}, its other parts not known yet"
+    }
+
+    /// The term `s` as a voice says it: as written, each part still open said `…` — a voice names what is known.
+    fn voiced(s: int, apart: bool = false) -> string { self.facts.said(self.known(s), apart) }
+
+    /// The fn from `seats`, its answer last, as a voice says it.
+    fn voiced_fn(seats: List<int>) -> string { self.facts.said(made_type(FN, seats.map(self.known)), false) }
+
+    /// The type the term `s` stands for as far as it is known, each part still open the word `…`.
+    fn known(s: int) -> SyntaxType {
+        let h = self.held.get()[self.root(s)]
+        let name? = h.name else { return made_type(head_named("…")) }
+        made_type(name, h.args.map(self.known))
+    }
+
+    /// The term `s` stands for, written, one still open `'_`.
+    fn spelled(s: int) -> string {
+        let h = self.held.get()[self.root(s)]
+        let name? = h.name else { return UNWRITTEN }
+        when {
+            h.args.is_empty() -> name.name()
+            name == NULLABLE -> "${self.spelled(h.args[0])}?"
+            name == UNION -> h.args.map(self.spelled).join(" ${name.name()} ")
+            _ -> "${name.name()}<${h.args.map(self.spelled).join(", ")}>"
+        }
+    }
+
+    /// The term `t` describes, as `read` reads it.
+    fn instance(
+        t: SyntaxTermWritten,
+        vars: Cell<Map<string, int>>,
+        scope: string = "",
+        bound: Map<string, List<int>> = {},
+        expanding: List<SyntaxHead> = [],
+    ) -> int {
+        self.instances(t, vars, scope, bound, expanding).first() ?? self.open()
+    }
+
+    /// The terms `t` describes: one, or every slot a bound name spreads (`argument...`) — a bound name standing for the
+    /// slots `bound` gives it, a variable for the one `vars` keeps under `scope`, a name for the type it names.
+    fn instances(
+        t: SyntaxTermWritten,
+        vars: Cell<Map<string, int>>,
+        scope: string,
+        bound: Map<string, List<int>>,
+        expanding: List<SyntaxHead>,
+    ) -> List<int> {
+        match t {
+            .Spread(name) -> bound.get(name) ?? [],
+            .Var(name) -> bound.get(name) ?? [
+                vars.get().get(scope + name) ?? self
+                    .named_open(scope + name, name == UNWRITTEN, vars),
+            ],
+            .Nullable(inner) -> [self.made(NULLABLE, [s]) for s in self.instances(inner, vars, scope, bound, expanding)],
+            .Marked(mark, inner) -> if self.facts.marking.contains(mark) {
+                [self.marked(mark, inner, vars, scope, bound, expanding)]
+            } else {
+                self.instances(inner, vars, scope, bound, expanding)
+            },
+            .Made(name, args) -> if args.is_empty() && bound.has(name.plain() ?? "") {
+                bound.get(name.plain()!)!
+            } else {
+                [
+                    self
+                        .named(
+                            self.facts.homed(name),
+                            args.flat_map((a) -> self.instances(a, vars, scope, bound, expanding)),
+                            expanding,
+                        ),
+                ]
+            },
+        }
+    }
+
+    /// What `mark` over `inner` reads as: a type named by the mark over what it marks, a nullable kept outside it.
+    fn marked(
+        mark: string,
+        inner: SyntaxTermWritten,
+        vars: Cell<Map<string, int>>,
+        scope: string,
+        bound: Map<string, List<int>>,
+        expanding: List<SyntaxHead>,
+    ) -> int {
+        match inner {
+            .Nullable(of) -> self.made(NULLABLE, [self.marked(mark, of, vars, scope, bound, expanding)]),
+            _ -> self
+                .made(SyntaxHead.Named(mark, []), self.instances(inner, vars, scope, bound, expanding)),
+        }
+    }
+
+    fn named_open(word: string, unwritten: bool, vars: Cell<Map<string, int>>) -> int {
+        let v = self.open()
+        self.unwritten.set_at(v, unwritten)
+        vars.put(word, v)
+        v
+    }
+}
+
+/// A type term as written, before it is a term of any table: a constructor over arguments (`fn` over its seats and its
+/// answer), a variable, a bound name spread (`argument...`), a nullable, or a term a mark precedes (`dyn View`, `mut C`).
+export enum SyntaxTermWritten {
+    Made(head: SyntaxHead, args: List<SyntaxTermWritten>)
+    Var(name: string)
+    Spread(name: string)
+    Nullable(inner: SyntaxTermWritten)
+    Marked(mark: string, inner: SyntaxTermWritten)
+}
+
+impl SyntaxTermWritten {
+    /// It with `more` after its arguments, where it is a constructor.
+    fn over(more: List<SyntaxTermWritten>) -> SyntaxTermWritten {
+        match self {
+            .Made(head, args) -> SyntaxTermWritten.Made(head, args.concat(more)),
+            rest -> self,
+        }
+    }
+
+    /// It written as `parsed_term` reads it.
+    fn written() -> string {
+        match self {
+            .Made(head, args) -> if args.is_empty() { head.name() } else { "${head.name()}<${args.map(it.written()).join(", ")}>" },
+            .Var(name) -> name,
+            .Spread(name) -> "${name}...",
+            .Nullable(inner) -> "${inner.written()}?",
+            .Marked(mark, inner) -> "${mark} ${inner.written()}",
+        }
+    }
+
+    /// What each of its variables stands for where it is read as `t`: the part of `t` at the variable's place, the
+    /// first place each stands at — a place `t` does not have binds nothing.
+    fn matched(t: SyntaxTermWritten) -> Map<string, string> {
+        mut into: Map<string, string> = {}
+        self.matched_into(t, into)
+        into
+    }
+
+    /// `matched`, each binding written into `into`.
+    fn matched_into(t: SyntaxTermWritten, mut into: Map<string, string>) {
+        match self {
+            .Var(name) -> {
+                if !into.has(name) { into.set(name, t.written()) }
+            },
+            .Made(name, args) -> match t {
+                .Made(other, given) -> {
+                    if name != other || args.length != given.length { return }
+                    for i, a in args { a.matched_into(given[i], into) }
+                },
+                rest -> { return },
+            },
+            .Nullable(inner) -> match t {
+                .Nullable(held) -> inner.matched_into(held, into),
+                rest -> inner.matched_into(t, into),
+            },
+            .Marked(_, inner) -> match t { .Marked(_, held) -> inner.matched_into(held, into), rest -> { return } },
+            .Spread(_) -> { return },
+        }
+    }
+
+    /// It as the file that wrote it names each type: each name read as the head `placed` gives it, else as itself.
+    fn respelled(placed: fn(string) -> SyntaxHead?) -> SyntaxTermWritten {
+        match self {
+            .Made(head, args) -> .Made(head.placed_by(placed), args.map(it.respelled(placed))),
+            .Nullable(inner) -> .Nullable(inner.respelled(placed)),
+            .Marked(mark, inner) -> .Marked(mark, inner.respelled(placed)),
+            .Var(_) or .Spread(_) -> self,
+        }
+    }
+
+    /// The names it is written in: each constructor's, variable's and spread's.
+    fn names() -> List<string> {
+        match self {
+            .Made(head, args) -> [head.name()].concat(args.flat_map(it.names())),
+            .Var(name) or .Spread(name) -> [name],
+            .Nullable(inner) or .Marked(_, inner) -> inner.names(),
+        }
+    }
+
+    /// The constructors it is written in, each as often as it is written — no variable, no mark.
+    fn made() -> List<SyntaxHead> {
+        match self {
+            .Made(head, args) -> [head].concat(args.flat_map(it.made())),
+            .Var(_) or .Spread(_) -> [],
+            .Nullable(inner) or .Marked(_, inner) -> inner.made(),
+        }
+    }
+
+    /// The constructors it is written in over no arguments, each as often as it is written: where a name may stand for a
+    /// parameter, since one over arguments never does.
+    fn lone() -> List<SyntaxHead> {
+        match self {
+            .Made(head, args) -> if args.is_empty() { [head] } else { args.flat_map(it.lone()) },
+            .Var(_) or .Spread(_) -> [],
+            .Nullable(inner) or .Marked(_, inner) -> inner.lone(),
+        }
+    }
+
+    /// The constructor it begins with — `Result` of `Result<'t, 'e>`, `fn` of `fn(A) -> R`; none for a variable.
+    fn head() -> SyntaxHead? {
+        match self {
+            .Made(head, _) -> head,
+            .Var(_) or .Spread(_) -> null,
+            .Nullable(_) -> NULLABLE,
+            .Marked(_, inner) -> inner.head(),
+        }
+    }
+
+    /// Whether it is a variable alone, which only links what it meets.
+    fn variable() -> bool {
+        match self { .Var(_) -> true, _ -> false }
+    }
+
+    /// Whether a variable stands anywhere in it.
+    fn has_variable() -> bool {
+        match self {
+            .Var(_) -> true,
+            .Made(_, args) -> args.any(it.has_variable()),
+            .Nullable(inner) or .Marked(_, inner) -> inner.has_variable(),
+            .Spread(_) -> false,
+        }
+    }
+
+    /// The name it is where it is a constructor alone, over nothing; none for any other term.
+    fn word() -> string? { self.bare()?.plain() }
+
+    /// The constructor it is where it is one alone, over nothing; none for any other term.
+    fn bare() -> SyntaxHead? {
+        match self { .Made(head, args) -> if args.is_empty() { head } else { null }, _ -> null }
+    }
+}
+
+/// The term `text` writes, parsed.
+export fn parsed_term(text: string) -> SyntaxTermWritten {
+    mut r = SyntaxTermReader { text: text, at: 0 }
+    r.term()
+}
+
+/// A term's text being read: where the reading stands.
+type SyntaxTermReader = { text: string, at: int }
+
+impl SyntaxTermReader {
+    /// The term here: marks before a name (`dyn View`), the name, its arguments or `fn` seats, and a trailing `?`.
+    mut fn term() -> SyntaxTermWritten {
+        let word = self.word()
+        if self.names_next() { return .Marked(word, self.term()) }
+        let base = self.after(word)
+        if self.taken("?") { .Nullable(base) } else { base }
+    }
+
+    /// The term `word` begins, what follows it read: a variable (`'a`), a spread (`argument...`), a constructor over
+    /// arguments, `fn` over seats and an answer, or a name alone.
+    mut fn after(word: string) -> SyntaxTermWritten {
+        if word.starts_with("'") { return .Var(word) }
+        let spread = word.strip_suffix("...")
+        if spread != null { return .Spread(spread!) }
+        if self.taken("<") { return .Made(head_named(word), self.listed(">")) }
+        if !self.taken("(") { return .Made(head_named(word), []) }
+        let seats = if self.taken(")") { [] } else { self.listed(")") }
+        .Made(
+            head_named(word),
+            seats
+                .concat(
+                    [
+                        if self.taken("->") { self.term() } else { SyntaxTermWritten.Made(head_named(VOID), []) },
+                    ],
+                ),
+        )
+    }
+
+    /// Terms separated by commas, perhaps one after the last, then `close`.
+    mut fn listed(close: string) -> List<SyntaxTermWritten> {
+        mut args = [self.term()]
+        while self.taken(",") {
+            if self.taken(close) { return args }
+            args.push(self.term())
+        }
+        let _ = self.taken(close)
+        args
+    }
+
+    /// The run of name characters here, spaces before it passed.
+    mut fn word() -> string {
+        self.spaced()
+        let from = self.at
+        while self.at < self.text.length &&
+            !TERM_STOPS.contains(self.text.substring(self.at, self.at + 1)) { self.at = self.at + 1 }
+        self.text.substring(from, self.at)
+    }
+
+    /// Whether a name stands next, spaces passed: the word before it only marked it.
+    mut fn names_next() -> bool {
+        self.spaced()
+        self.at < self.text.length &&
+            !TERM_STOPS.contains(self.text.substring(self.at, self.at + 1))
+    }
+
+    /// Whether `mark` stands here, spaces before it passed — and if so, past it.
+    mut fn taken(mark: string) -> bool {
+        self.spaced()
+        if !self.text.substring(self.at, self.text.length).starts_with(mark) { return false }
+        self.at = self.at + mark.length
+        true
+    }
+
+    /// Past any space here: blanks, tabs and line breaks — a term written across lines reads as one.
+    mut fn spaced() {
+        while self.at < self.text.length &&
+            SPACES.contains(self.text.substring(self.at, self.at + 1)) { self.at = self.at + 1 }
+    }
+}
+
+/// What a term reads as space.
+const SPACES: string = " \t\n\r"
+
+/// What ends a name in a term: its marks, and space — a `-` only ever opens `->`, which space or `)` precedes.
+export const TERM_STOPS: string = "<>,?() \t\n\r"
+
+/// One row of a type function: a type of the shape `from` gives `to`, the two sharing their variables.
+export type SyntaxRow = { from: SyntaxType, to: SyntaxType }
+
+/// The row giving `to` of a type of the shape `from`, both read once, their variables shared.
+export fn row(from: string, to: string) -> SyntaxRow {
+    let sides = shared_types([from, to])
+    SyntaxRow { from: sides[0], to: sides[1] }
+}
+
+/// What a fn answers where it names nothing.
+export const VOID: string = "void"
+
+/// A type nobody wrote: a variable every such seat of one term shares.
+export const UNWRITTEN: string = "'_"

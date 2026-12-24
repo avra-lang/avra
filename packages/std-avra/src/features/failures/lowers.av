@@ -1,0 +1,122 @@
+//! WHAT A FAILURE LOWERS TO: `x catch …`, `x?` and `x!` — the ok side taken, else the failure given to an arm, handed up, or trapped on.
+use @std.ir.{Ins, Layout, Reg}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use items.{AvraVoice}
+use layouts.{RESULT_HEAD, avra_layout}
+use lowers.{AvraCatching, AvraFailure, AvraLowering, AvraScrutinee, lowering, not_one, unstepped}
+
+/// What a `catch` answers where its value failed: its fallback, else what its arms or its pattern answer of the failure.
+@lowering
+fn caught_by(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let c? = cx.catching else { return cx.refuse(e, uncaught()) }
+    let arms = cx.arms_in(args[0])
+    let patterns = cx.nodes(args[1])
+    let l = c.answer
+    if arms.is_empty() && patterns.is_empty() {
+        let fallback? = cx.operand(e, args[3]) else { return null }
+        let held? = cx.filled_unseated(cx.nodes(args[3]).first() ?? e, fallback, c.type) else { return null }
+        return cx.laid_as(e, held, l)
+    }
+    let fl? = cx.held_at(e, c.of, 1) else { return null }
+    let err? = cx.result_value(e, c.value, fl) else { return null }
+    let of = cx.read_type(c.of)
+    let rest = cx.caught_rest(e, arms, patterns, c.value, of)
+    if !arms.is_empty() { return cx.arm_after(err, arms, l, c.type, of.args().get(1), rest) }
+    let s = cx with { scrutinee: AvraScrutinee {
+        value: err,
+        binds: false,
+        after: [],
+        answer: l,
+        subject: of.args().get(1),
+        otherwise: rest,
+    } }
+    let took = s.alternatives(patterns)
+    s
+        .chosen(
+            l,
+            took,
+            (x) -> {
+                x.bind_taken(patterns)
+                x.arm(args[2], l, c.type)
+            },
+            (x) -> x.unmatched(rest, l),
+        )
+}
+
+/// `x catch …`: `x`'s ok value where its tag is `Ok`, else what the catch answers of the failure.
+@lowering
+fn recovered(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let v? = cx.lowered(at) else { return null }
+    let l? = cx.laid(e) else { return null }
+    let ok? = cx.ok_tagged(e, v) else { return null }
+    let ol? = cx.held_at(e, at, 0) else { return null }
+    let handler? = cx.nodes(args[1]).first() else { return cx.refuse(e, not_one(0)) }
+    cx
+        .chosen(
+            l,
+            ok,
+            (x) -> {
+                let kept? = x.result_value(e, v, ol) else { return null }
+                x.filled(e, kept, x.type_of(e), x.read_type(at).args()[0])
+            },
+            (x) -> (x with { catching: AvraCatching { value: v, of: at, answer: l, type: x.type_of(e) } })
+                .lowered(handler),
+        )
+}
+
+/// A `catch`'s handler stands after the value it catches.
+fn uncaught() -> AvraVoice { AvraVoice { said: "a `catch` handler is read only after the value it catches" } }
+
+/// `v?`: what `v` carries on, else the fn leaves with it — a nullable's value where present, else the fn answers its
+/// absence; a `Result`'s ok value where its tag is `Ok`, else the fn answers the failure as it is.
+@lowering
+fn tried(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+    let v? = cx.subject_value(at) else { return null }
+    let l? = cx.laid(e) else { return null }
+    let answered? = cx.answer else { return cx.refuse(e, untried()) }
+    let answering = cx.shape_seen(answered)
+    let of = cx.read_type(at.node)
+    let answer? = avra_layout(answering, cx.laying) else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let failing = of.head() == RESULT_HEAD
+    let carries? = (if failing { cx.ok_tagged(e, v) } else { cx.present(v, cx.asks_for(at.node, cx.type_of(e))) }) else { return null }
+    cx
+        .chosen(
+            l,
+            carries,
+            (x) -> if failing { x.result_value(e, v, l) } else { x.read_for(at.node, x.type_of(e), e, v, l) },
+            (x) -> {
+                let gone = if failing { x.failure_as(e, v, of, answering, answer) } else { x.absent(answer) }
+                x.leaving(if failing { AvraFailure.Always } else { AvraFailure.Never })
+                x.ins.push(Ins.FnExit(x.answered_back(gone ?? x.zero(answer))))
+                null
+            },
+        )
+}
+
+fn untried() -> AvraVoice {
+    AvraVoice {
+        said: "`?` leaves the fn it stands in, and this value stands in none",
+        help: "answer a `Result` from the fn, or `match` the value here",
+    }
+}
+
+export impl AvraLowering {
+    /// The layout of the `i`th type the `Result` node `at` holds: its ok value's, then its failure's.
+    fn held_at(e: int, at: int, i: int) -> Layout? {
+        let t? = self.read_type(at).args().get(i) else {
+            let _ = self.unlaid_at(e, self.type_of(at))
+            return null
+        }
+        let l = avra_layout(t, self.laying)
+        if l == null { let _ = self.unlaid_at(e, t) }
+        l
+    }
+
+    /// The failure the `Result` `v` of the type `t` carries, as the fn's answer of the type `answering`, laid out
+    /// `answer`: `v` itself where the two lay out alike, else its error made again as the answer's own `Err`.
+    fn failure_as(e: int, v: Reg, t: SyntaxType, answering: SyntaxType, answer: Layout) -> Reg? {
+        self.union_failure_as(e, v, t, answering, answer)
+    }
+}

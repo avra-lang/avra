@@ -1,0 +1,99 @@
+// What leaves: a node leaves where every path through it does, so nothing after it in its body is reached past it. The one
+// rule a test's region, and a part that must leave, are judged by. A node no rule says this of is one that may be passed.
+use green.{SyntaxTree}
+use syntax.{rule}
+use views.{SyntaxKinds, SyntaxPath}
+
+/// How a node of a rule leaves: by standing, where one of the parts it runs does, or where each part it chooses among
+/// does — the parts as paths — and the part of it that must.
+export type SyntaxLeaving = {
+    exits: bool = false,
+    runs: List<SyntaxPath> = [],
+    among: List<SyntaxPath> = [],
+    /// The parts one of which must stand for one among `among` to run, each a run of hops; none where one always does.
+    needs: List<List<List<SyntaxPath>>> = [],
+    must: List<SyntaxPath> = [],
+    /// The parts one of which standing, its node ends only where a jump inside it ends it.
+    endless: List<SyntaxPath> = [],
+    /// Whether its node ends the node it jumps to, and the parts one of which standing, it starts that one again instead.
+    ends: bool = false,
+    again: List<SyntaxPath> = [],
+    /// Whether no jump inside its node reaches past it: the node a jump ends, or one no jump leaves.
+    stops: bool = false,
+    /// The parts of its node no jump that ends it may stand in.
+    jumpless: List<SyntaxPath> = [],
+}
+
+impl SyntaxKinds {
+    /// How a node of `r` leaves.
+    fn leaving(r: rule, rules: List<rule>) -> SyntaxLeaving {
+        SyntaxLeaving {
+            exits: r.exits,
+            runs: self.paths(r, r.runs),
+            among: self.paths(r, r.chooses?.among ?? []),
+            needs: (r.chooses?.needs ?? []).map((w) -> self.hops(r, w.split("."), rules)),
+            must: self.paths(r, r.leaving),
+            endless: self.paths(r, [r.endless]),
+            ends: r.ends != null,
+            again: self.paths(r, [r.ends?.unless ?? ""]),
+            stops: rules
+                .any(
+                    (x) -> x.ends != null &&
+                        (r.stands_for(x.ends!.nearest) || r.stands_for(x.ends!.past)),
+                ),
+            jumpless: self.paths(r, r.jumpless),
+        }
+    }
+}
+
+impl SyntaxTree {
+    /// Whether the node `o` leaves, each rule's way said by `ways`: every path through it does. A node of one node
+    /// and no token of its own leaves as that one does: `fn`, `spawn`, `defer` and `quote` each hold a word beside it.
+    fn leaves(ways: List<SyntaxLeaving>, o: int) -> bool {
+        let r? = self.rule_of(o) else { return false }
+        let w? = ways.get(r) else { return false }
+        if w.exits || self.along_any(o, w.runs).any((c) -> self.leaves(ways, c)) { return true }
+        if w.endless.any((p) -> self.reaches(o, p)) { return !self.ended(ways, o) }
+        let among = self.along_any(o, w.among)
+        if !among.is_empty() {
+            return (w.needs.is_empty() || w.needs.any((h) -> !self.hopped(o, h).is_empty())) &&
+                among.all((c) -> self.leaves(ways, c))
+        }
+        let held = self.significant(o)
+        held.length == 1 && self.leaves(ways, held[0])
+    }
+
+    /// Whether a jump inside the node `o` ends it: one that stands within no nearer node a jump stops at.
+    fn ended(ways: List<SyntaxLeaving>, o: int) -> bool {
+        self
+            .jumps_in(ways, o)
+            .any((j) -> !ways[self.rule_of(j)!].again.any((p) -> self.reaches(j, p)))
+    }
+
+    /// Each jump inside the node `o` that a node nearer than `o`'s own does not stop.
+    fn jumps_in(ways: List<SyntaxLeaving>, o: int) -> List<int> { self.children(o).flat_map((c) -> self.jumps_at(ways, c)) }
+
+    /// The node `c` where it is a jump, else each jump inside it; none past a node a jump stops at.
+    fn jumps_at(ways: List<SyntaxLeaving>, c: int) -> List<int> {
+        let r? = self.rule_of(c) else { return [] }
+        let w? = ways.get(r) else { return [] }
+        when {
+            w.stops -> []
+            w.ends -> [c]
+            _ -> self.jumps_in(ways, c)
+        }
+    }
+
+    /// Each jump standing in a part of the node it ends where no jump may: a loop's condition.
+    fn misjumped(ways: List<SyntaxLeaving>) -> List<int> {
+        [j for o in 0..self.count() for r in [self.rule_of(o)] if r != null for p in self.along_any(o, ways[r!].jumpless) for j in self.jumps_at(ways, p)]
+    }
+
+    /// Each part that must leave and may not, outside every template: what a template makes is judged where it lands.
+    fn unleft(ways: List<SyntaxLeaving>, opaque: List<bool>) -> List<int> {
+        let passed = [p for e in 0..self.count() for r in [self.rule_of(e)] if r != null && !ways[r!].must.is_empty() for p in self.along_any(e, ways[r!].must) if !self.leaves(ways, p)]
+        if passed.is_empty() { return [] }
+        let template = self.enclosing(opaque)
+        passed.filter((p) -> template[p] < 0)
+    }
+}

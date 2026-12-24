@@ -1,0 +1,79 @@
+// A `within` over a body that itself may fail is a `Result` over a `Result`: whatever seat it fills, what the body answered
+// comes through as it was, and a deadline passed comes through as itself.
+use @std.time.{Duration, TimedOut, ms, secs, sleep}
+
+type Lost = { why: string }
+
+enum Way { Near, Far(n: int) }
+
+fn text(k: int) -> Result<string?, Lost> {
+    if k == 0 { fail Lost { why: "lost" } }
+    if k == 1 { null } else { "t${k}" }
+}
+
+fn count(k: int) -> Result<int, Lost> { if k == 0 { .Err(Lost { why: "lost" }) } else { .Ok(k) } }
+
+fn many(k: int) -> Result<List<int>, Lost> { if k == 0 { .Err(Lost { why: "lost" }) } else { .Ok([k, k]) } }
+
+fn way(k: int) -> Result<Way, Lost> { if k == 0 { .Err(Lost { why: "lost" }) } else { .Ok(.Far(k)) } }
+
+fn maybe(k: int) -> string? { if k == 1 { null } else { "m${k}" } }
+
+/// A nested `Result` as the body's own, a deadline passed as the word `late`.
+fn timely<T>(r: Result<Result<T, Lost>, TimedOut>) -> Result<T, Lost> {
+    match r { .Ok(inner) -> inner, .Err(_) -> .Err(Lost { why: "late" }) }
+}
+
+fn worded(r: Result<Result<string?, Lost>, TimedOut>) -> string {
+    match r { .Ok(inner) -> told(inner), .Err(_) -> "late" }
+}
+
+fn told(r: Result<string?, Lost>) -> string { match r { .Ok(v) -> v ?? "none", .Err(e) -> e.why } }
+
+fn argument(d: Duration, k: int) -> Result<string?, Lost> { timely(within d { text(k) }) }
+
+fn argument_int(d: Duration, k: int) -> Result<int, Lost> { timely(within d { count(k) }) }
+
+fn argument_list(d: Duration, k: int) -> Result<List<int>, Lost> { timely(within d { many(k) }) }
+
+fn argument_enum(d: Duration, k: int) -> Result<Way, Lost> { timely(within d { way(k) }) }
+
+fn answered(d: Duration, k: int) -> Result<Result<string?, Lost>, TimedOut> { within d { text(k) } }
+
+fn plain(d: Duration, k: int) -> Result<string?, TimedOut> { within d { maybe(k) } }
+
+fn tried(d: Duration, k: int) -> Result<string, TimedOut> {
+    let inner = (within d { text(k) })?
+    told(inner)
+}
+
+fn slow() -> Result<string?, Lost> {
+    sleep(secs(60))
+    "never"
+}
+
+fn int_told(r: Result<int, Lost>) -> string { match r { .Ok(v) -> "${v}", .Err(e) -> e.why } }
+
+fn list_told(r: Result<List<int>, Lost>) -> string { match r { .Ok(v) -> "${v.length}", .Err(e) -> e.why } }
+
+fn way_told(r: Result<Way, Lost>) -> string {
+    match r {
+        .Ok(.Near) -> "near"
+        .Ok(.Far(n)) -> "far ${n}"
+        .Err(e) -> e.why
+    }
+}
+
+let d = secs(5)
+println("argument: ${told(argument(d, 0))} ${told(argument(d, 1))} ${told(argument(d, 2))}")
+println("int: ${int_told(argument_int(d, 0))} ${int_told(argument_int(d, 3))}")
+println("list: ${list_told(argument_list(d, 0))} ${list_told(argument_list(d, 3))}")
+println("enum: ${way_told(argument_enum(d, 0))} ${way_told(argument_enum(d, 3))}")
+println("plainly: ${worded(within d { text(0) })} ${worded(within d { text(2) })}")
+println("answered: ${worded(answered(d, 0))} ${worded(answered(d, 1))} ${worded(answered(d, 2))}")
+let held: Result<Result<string?, Lost>, TimedOut> = within d { text(2) }
+let open = within d { text(0) }
+println("let: ${worded(held)} ${worded(open)}")
+println("plain: ${(plain(d, 1) catch "late") ?? "none"} ${(plain(d, 2) catch "late") ?? "none"}")
+println("tried: ${tried(d, 0) catch "late"} ${tried(d, 2) catch "late"}")
+println("late: ${told(timely(within ms(2) { slow() }))} ${worded(within ms(2) { slow() })}")

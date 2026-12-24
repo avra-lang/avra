@@ -1,0 +1,168 @@
+// A small fn called in a loop is laid into it: its instructions stand where the call stood, its parameters are the
+// caller's registers, and what it answers is read by its own.
+use @std.ir.{Ins, Layout, Reg, dst_of}
+use @std.test.{same}
+use laid_in.{loops_laid_in}
+use native.{Body, Lowered}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const WORDS: List<Layout> = [Layout.Word, Layout.Word, Layout.Word, Layout.Word]
+
+/// A fn of one word and what it runs.
+fn small(name: string, ins: List<Ins>) -> Body {
+    Body { name: name, gives: null, ins: ins, layouts: WORDS, seats: [Layout.Word], answer: Layout.Word }
+}
+
+/// It answers its word, negated.
+const NEGATED: List<Ins> = [
+    Ins.Un(Reg { index: 1 }, .Not, Reg { index: 0 }),
+    Ins.RetVal(Reg { index: 1 }),
+]
+
+fn call(d: int, name: string, of: int) -> Ins { Ins.Call(r(d), name, [r(of)]) }
+
+/// A cell of a list written in place.
+const WRITTEN: Ins = Ins
+    .CallRtVoid("avra_slot_put", [Reg { index: 0 }, Reg { index: 0 }, Reg { index: 0 }])
+
+/// A fn of one word that turns `turn` over, `beside` after it, and answers its word.
+fn turned(turn: List<Ins>, beside: List<Ins> = [WRITTEN]) -> Body {
+    small(
+        "f",
+        [Ins.ConstBool(r(1), true), Ins.LoopStart, Ins.LoopCond(r(1))]
+            .concat(turn)
+            .concat(beside)
+            .concat([Ins.LoopEnd, Ins.RetVal(r(0))]),
+    )
+}
+
+fn laid(b: Body, bodies: List<Body>) -> Body {
+    loops_laid_in(
+        Lowered {
+            fns: [b],
+            entry: Body { name: "main", gives: null, ins: [] },
+            externs: [],
+            statics: [],
+        },
+        bodies,
+    )
+        .fns[0]
+}
+
+/// The calls left in `b`, and the operators it holds with what each reads.
+fn told(b: Body) -> string {
+    [w for i in b.ins for w in match i {
+        .Call(_, name, args) -> ["${name}(${args[0].index})"],
+        .Un(d, _, a) -> ["${d.index} = !${a.index}"],
+        rest -> [],
+    }]
+        .join(", ")
+}
+
+spec "a small fn called in a loop" {
+    let g = small("g", NEGATED)
+    then "stands where its call stood, and what read the call reads its answer" {
+        same(told(laid(turned([call(2, "g", 0), call(3, "h", 2)]), [g])), "2 = !0, h(2)")
+    }
+    then "stands at each of its calls, by registers of its own" {
+        same(told(laid(turned([call(2, "g", 0), call(3, "g", 2)]), [g])), "2 = !0, 3 = !2")
+    }
+    then "answers the caller's own register where it answers its parameter" {
+        same(
+            told(laid(turned([call(2, "g", 0), call(3, "h", 2)]), [small("g", [Ins.RetVal(r(0))])])),
+            "h(0)",
+        )
+    }
+    then "takes in the small fns it calls" {
+        let h = small("h", [call(1, "g", 0), Ins.RetVal(r(1))])
+        same(told(laid(turned([call(2, "h", 0)]), [g, h])), "2 = !0")
+    }
+    then "is laid in where the write is its own, or one it calls does it" {
+        let puts = small("p", [WRITTEN, Ins.RetVal(r(0))])
+        let calls = small("c", [call(1, "p", 0), Ins.RetVal(r(1))])
+        same(
+            "${told(laid(turned([call(2, "p", 0)], []), [puts]))}/${told(laid(turned([call(2, "c", 0)], []), [puts, calls]))}",
+            "/",
+        )
+    }
+    then "makes each register in its turn" {
+        let made = [d!.index for i in laid(turned([call(2, "g", 0), call(3, "g", 2)]), [g]).ins for d in [dst_of(i)] if d != null]
+        same("${made == [1 + k for k in 0..made.length]}", "true")
+    }
+}
+
+/// It answers its word where that is true, from a loop of its own, and its word negated past it.
+const EARLY: List<Ins> = [
+    Ins.LoopStart,
+    Ins.LoopCond(Reg { index: 0 }),
+    Ins.FnExit(Reg { index: 0 }),
+    Ins.LoopEnd,
+    Ins.Un(Reg { index: 1 }, .Not, Reg { index: 0 }),
+    Ins.RetVal(Reg { index: 1 }),
+]
+
+/// The loops, their early ends and the cells of `b`, by the registers they name.
+fn left(b: Body) -> string {
+    [w for i in b.ins for w in match i {
+        .LoopStart -> ["loop"],
+        .LoopEnd -> ["end"],
+        .LoopJump(outward, again) -> ["${if again { "again" } else { "out" }} ${outward}"],
+        .Alloca(c) -> ["cell ${c.index}"],
+        .Store(c, v) -> ["${c.index} <- ${v.index}"],
+        .Load(d, c) -> ["${d.index} <- cell ${c.index}"],
+        .FnExit(_) -> ["exit"],
+        rest -> [],
+    }]
+        .join(", ")
+}
+
+spec "a small fn that may leave before its end" {
+    then "stands in a loop of one turn that each of its ends leaves, its answer in a cell" {
+        same(
+            left(laid(turned([call(2, "g", 0), call(3, "h", 2)]), [small("g", EARLY)])),
+            "loop, cell 2, loop, loop, 2 <- 0, out 1, end, 2 <- 4, out 0, end, 5 <- cell 2, end",
+        )
+    }
+    then "keeps no cell where it answers nothing" {
+        let none = small("g", EARLY) with { layouts: [Layout.Void, Layout.Void] }
+        same(
+            left(laid(turned([call(2, "g", 0)]), [none])),
+            "loop, loop, loop, out 1, end, out 0, end, end",
+        )
+    }
+    then "leaves the ends of the fn it stands in as they are" {
+        same(
+            left(laid(turned([call(2, "g", 0), Ins.FnExit(r(2))]), [small("g", NEGATED)])),
+            "loop, exit, end",
+        )
+    }
+}
+
+spec "a call is left as written" {
+    let g = small("g", NEGATED)
+    then "in a loop that writes no list, whatever another loop writes" {
+        let b = turned([call(2, "g", 0)], [Ins.LoopEnd, Ins.LoopStart, Ins.LoopCond(r(1)), WRITTEN])
+        same(told(laid(b, [g])), "g(0)")
+    }
+    then "outside every loop" { same(told(laid(small("f", [call(1, "g", 0), Ins.RetVal(r(1))]), [g])), "g(0)") }
+    then "of a fn whose ends answer in two layouts" {
+        let two = small("g", EARLY) with { layouts: [Layout.Word, Layout.Truth, Layout.Word, Layout.Word] }
+        same(told(laid(turned([call(2, "g", 0)]), [two])), "g(0)")
+    }
+    then "of a fn that cleans up as it leaves" {
+        same(
+            told(
+                laid(
+                    turned([call(2, "g", 0)]),
+                    [small("g", [Ins.Cleanup(0), Ins.ScopeExit(null), Ins.RetVal(r(0))])],
+                ),
+            ),
+            "g(0)",
+        )
+    }
+    then "of a fn inside itself" {
+        let round = small("g", [call(1, "g", 0), Ins.RetVal(r(1))])
+        same(told(laid(turned([call(2, "g", 0)]), [round])), "g(0)")
+    }
+}

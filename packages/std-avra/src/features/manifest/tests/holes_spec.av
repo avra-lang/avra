@@ -1,0 +1,59 @@
+// A hole inside a link word that nothing fills leaves the word naming another thing: said at its line, by the build that
+// needs it and by a check, which warns. A word that is one hole and no more may go unset, and a build makes the runtime's.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.manifest.holes.{HOT_LEAVES, hole_owed}
+use features.manifest.package.{AvraPackage as ManifestPackage}
+use features.manifest.shape.{AvraManifestRead, MANIFEST}
+use package.{AvraPackage}
+
+/// A variable no machine sets.
+const NEVER: string = "AVRA_NEVER_SET"
+
+/// The hole naming `name`.
+fn hole(name: string) -> string { "\$" + "{${name}}" }
+
+/// The package whose `[link]` section says `rows`.
+fn linking(rows: string) -> AvraPackage {
+    let p = AvraPackage { name: "p" }
+    ctx.engine
+        .buffered(p.file(MANIFEST), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[link]\n${rows}\n")
+    p
+}
+
+spec "manifest — a hole nothing fills" {
+    then "is owed inside a word alone, and never where the build fills it" {
+        all_of(
+            [
+                same(hole_owed("${hole(NEVER)}/lib") ?? "-", NEVER),
+                same(hole_owed("${hole(HOT_LEAVES)}/${hole(NEVER)}") ?? "-", NEVER),
+                same(hole_owed(hole(NEVER)) ?? "-", "-"),
+                same(hole_owed("X=${hole(HOT_LEAVES)}") ?? "-", "-"),
+                same(hole_owed("lib") ?? "-", "-"),
+            ],
+        )
+    }
+    then "is said of the row a build reads, and warned of in every link row by a check" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let p = linking(
+            "search = [\"${hole(NEVER)}/a\", \"b\"]\nlibs = [\"${hole(NEVER)}\", \"c\"]\ndefines = [\"D=${hole(NEVER)}\"]",
+        )
+        let told = (s: string) -> s.split("\n").first() ?? ""
+        all_of(
+            [
+                same(
+                    p.words_unset(AvraManifestRead.LinkSearch).map(told(it.told())).join("; "),
+                    "p/avra.toml:6:1: error[manifest.unset]: `${hole(NEVER)}/a` in `search` needs `${NEVER}`, which is not set, and without it names another thing",
+                ),
+                same(p.words_unset(AvraManifestRead.LinkLibs).map(it.told()).join("; "), ""),
+                same(
+                    p.links_warned().map(told(it.told()).split(": `").first() ?? "").join("; "),
+                    "p/avra.toml:6:1: warning[manifest.unset]; p/avra.toml:8:1: warning[manifest.unset]",
+                ),
+            ],
+        )
+    }
+}

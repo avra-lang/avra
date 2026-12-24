@@ -1,0 +1,127 @@
+//! A GROUP'S OBJECT, kept by what its code is. A group's code is asked of the front end each process and kept by its
+//! hash; its object is a question that reads it, so an object whose group's code didn't move is read back, never emitted.
+use @std.avrac.compiler.backend.{Owned, emit_index, emit_object, objects_made}
+use @std.avrac.compiler.lower.{Lowered}
+use @std.engine.engine.{engine}
+use @std.engine.drafts.{draft_of}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{input, question}
+use @std.io.{make_dirs, write_text}
+
+impl Build {
+    /// How many groups the program's bodies fall in: asked of the front end each process.
+    @input
+    fn group_total() -> int { group_count(entry_outline(self).sizes) }
+
+    /// The group each body falls in, by its place among the program's bodies: worked out once a process, so no group
+    /// hashes every name to find its own.
+    @input
+    fn grouped() -> List<BuildGroup> {
+        let o = entry_outline(self)
+        let count = group_count(o.sizes)
+        o.names.map(group_of(it, count))
+    }
+
+    /// The names of the bodies group `g` holds, in the program's order.
+    @input
+    fn group_names(g: BuildGroup) -> List<string> {
+        let names = entry_outline(self).names
+        [names[i] for i, x in self.grouped() if x == g]
+    }
+
+    /// Every body's signature, hashed: what a file of cases is kept by beside the bodies it reaches.
+    @input
+    fn signatures() -> string { signatures_key(entry_lowered(self)) }
+
+    /// Group `g`'s code, hashed: its bodies, the signatures they compile against and, for group 0, the entry and the data —
+    /// as the front answers the group alone. The text is written beside the group's object, so why a group was made again
+    /// is a diff.
+    @input
+    fn group_code(g: BuildGroup) -> string {
+        let code = entry_group(self, g)
+        let bodies = [code.lowered.fns[i] for i in code.at]
+        let _ = write_text("${build_dir(self)}/group-${g}.prints", prints_text(bodies))
+        code_key(code.lowered, bodies, g == BuildGroup(0), signatures_key(code.lowered))
+    }
+
+    /// Group `g`'s object, a blob of the engine's store: it reads the group's code first, so the object is kept by it,
+    /// and emits the group as the front answers it alone — never the program.
+    @question
+    fn object(g: BuildGroup) -> Result<EngineHash, BuildRefusal> {
+        let _ = self.group_code(g)
+        // LICENSED input.keyed_front: the front in force is read after the input `group_code`, which hashes this same code
+        let code = entry_group(self, g)
+        let path = draft_of("group-${g}.o")
+        let refused = emit_object(
+            code.lowered,
+            emit_index(code.lowered),
+            path,
+            Owned.At(code.at, g == BuildGroup(0)),
+            self.profile.opt(),
+            self.target,
+        ) ?? objects_made()
+        if refused != null { fail this_run_only(BuildRefusal.Unemitted("group ${g}'s object", refused!)) }
+        let kept? = ctx.engine.kept_draft(path) else { fail this_run_only(BuildRefusal.Unread("group ${g}'s object", path)) }
+        .Ok(kept)
+    }
+}
+
+/// How many groups' objects this process made, rather than read back.
+export fn groups_compiled() -> int { ctx.engine.ran_count(Build_object_definition()) }
+
+/// What the program `b` builds links beside its objects: its first entry's. The build's first check (`refused`) heard the
+/// front first, so a refusal here is the front answering otherwise, and the build stops.
+fn entry_planned(b: Build) -> BuildLinkPlan {
+    match link_plan(b.entries[0], b.target, b.profile) {
+        .Ok(p) -> p,
+        .Err(r) -> {
+            avra_trap(r.words())
+            entry_planned(b)
+        },
+    }
+}
+
+/// The program `b` builds, lowered whole: its first entry's. The build's first check (`refused`) heard the front first, so a
+/// refusal here is the front answering otherwise, and the build stops.
+fn entry_lowered(b: Build) -> Lowered {
+    match lowered_program(b.entries[0]) {
+        .Ok(l) -> l,
+        .Err(why) -> {
+            avra_trap(why)
+            entry_lowered(b)
+        },
+    }
+}
+
+/// The bodies of the program `b` builds, named and sized, as its front groups them; a refusal here stops the build, as
+/// `entry_lowered`'s does.
+fn entry_outline(b: Build) -> BuildOutline {
+    match ctx.front.outline(b.entries[0]) {
+        .Ok(o) -> o,
+        .Err(why) -> {
+            avra_trap(why)
+            entry_outline(b)
+        },
+    }
+}
+
+/// Group `g`'s code in the program `b` builds, as its front answers the group alone; a refusal here stops the build, as
+/// `entry_lowered`'s does.
+fn entry_group(b: Build, g: BuildGroup) -> BuildGroupCode {
+    match ctx.front.group(b.entries[0], b.group_names(g), g == BuildGroup(0)) {
+        .Ok(code) -> code,
+        .Err(why) -> {
+            avra_trap(why)
+            entry_group(b, g)
+        },
+    }
+}
+
+/// Where a build writes what it makes on the way.
+fn build_dir(b: Build) -> string {
+    let dir = "${ctx.engine.on_disk(b.entries[0].place.at("")) ?? "."}/.avra-cache/std-build"
+    let _ = make_dirs(dir)
+    dir
+}
+
+extern fn avra_trap(message: string)

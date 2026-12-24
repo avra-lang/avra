@@ -1,0 +1,72 @@
+// What a word names, from where a command stands: packages on disk, none of them opened.
+use @std.avrac.compiler.place.{Place}
+use @std.io.{make_dirs, removed_tree, write_text}
+use @std.path.{dir_of, relative_path}
+use @std.test.{same}
+use targets.{Target}
+
+/// The packages this process puts on disk: one with tests and one inside it, one with none.
+fn tree() -> string { "${run_base()}-tree" }
+
+fn wrote(path: string, text: string) {
+    let _ = make_dirs(dir_of("${tree()}/${path}"))
+    let _ = write_text("${tree()}/${path}", text)
+}
+
+/// What `word` names from `from`: each package by where it stands, and which of its tests.
+fn named(from: string, word: string) -> string {
+    let here = Place { dir: if from.is_empty() { tree() } else { "${tree()}/${from}" } }
+    Target.of(here, word).map("${relative_path(tree(), it.package.root)}[${it.word}]").join(" ")
+}
+
+spec "avra2 test — what a word names" {
+    wrote("a/avra.toml", "[package]\nname = \"a\"\n")
+    wrote("a/src/x_spec.av", "")
+    wrote("a/src/deep/y_spec.av", "")
+    wrote("a/src/none/z.av", "")
+    wrote("a/in/avra.toml", "[package]\nname = \"in\"\n")
+    wrote("a/in/src/w_spec.av", "")
+    wrote("b/avra.toml", "[package]\nname = \"b\"\n")
+    wrote("b/src/b.av", "")
+    wrote("b/src/v_spec.av", "")
+    let found = [named(at[0], at[1]) for at in [
+        ["", ""],
+        ["a", ""],
+        ["a/src/deep", ""],
+        ["b", ""],
+        ["", "a"],
+        ["", "a/src"],
+        ["", "a/src/deep/"],
+        ["", "a/src/none"],
+        ["", "a/src/x_spec.av"],
+        ["", "a/src/x_spec.av:3"],
+        ["a/src", "deep/y_spec.av"],
+        ["", "x_spec"],
+        ["", "b"],
+        ["b", "../a/in"],
+    ]]
+    let _ = removed_tree(tree())
+
+    given "nothing" {
+        then "from above, every package with tests below" { same(found[0], "a[] a/in[]") }
+        then "in a package, its own and each inside it" { same(found[1], "a[] a/in[]") }
+        then "in a directory of one, the whole of it" { same(found[2], "a[]") }
+        then "in one with none, nothing" { same(found[3], "") }
+    }
+    given "a directory" {
+        then "that is a package, its own and each inside it" { same(found[4], "a[] a/in[]") }
+        then "of a package, what is under it" { same(found[5], "a[src/]") }
+        then "however it is written" { same(found[6], "a[src/deep/]") }
+        then "with no tests, nothing" { same(found[7], "") }
+        then "that is a package with none, nothing" { same(found[12], "") }
+        then "reached by going up" { same(found[13], "a/in[]") }
+    }
+    given "a file" {
+        then "is it alone" { same(found[8], "a[src/x_spec.av]") }
+        then "with a line, that of it" { same(found[9], "a[src/x_spec.av:3]") }
+        then "from a directory of its package" { same(found[10], "a[src/deep/y_spec.av]") }
+    }
+    given "a name" {
+        then "is asked of every package here and below" { same(found[11], "a[x_spec] a/in[x_spec]") }
+    }
+}

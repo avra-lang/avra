@@ -1,0 +1,172 @@
+// An answer is filed under the code that ran: a program rebuilt with one fn edited reworks only the questions that
+// entered that fn, over one store, and an answer that did not move is found by what read it.
+use tested.{standing}
+use tests.support.asking.{asking, told_by}
+use tests.support.rebuilt.{Rebuilt, rebuilt}
+use @std.test.{same}
+
+let _ = standing()
+
+/// What the program answers before anything of it is edited.
+const WAS: string = "10 8 8 15 18 45 28 75"
+
+/// The questions that read a value the process keeps, in the order they are asked.
+const KEEPERS: string = "first second third fourth fifth sixth"
+
+/// The program, run over the store its first word names, its answers written where the second does. `both` asks two
+/// questions, each calling a helper of its own, and two more read each value the process keeps: a `once fn`'s, a const's
+/// and a named instance's of the entry.
+fn source(helper: string, other: string, seed: string) -> string {
+    asking(
+        [
+            "fn helper(n: int) -> int { ${helper} }",
+            "fn other(n: int) -> int { ${other} }",
+            "@question",
+            "fn doubled(n: int) -> int { helper(n) }",
+            "@question",
+            "fn bumped(n: int) -> int { other(n) }",
+            "@question",
+            "fn both(n: int) -> int { doubled(n) + bumped(n) }",
+            "fn seed() -> int { ${seed} }",
+            "once fn seeds() -> List<int> { [seed()] }",
+            "@question",
+            "fn first(n: int) -> int { n + seeds()[0] }",
+            "@question",
+            "fn second(n: int) -> int { n * seeds()[0] }",
+            "const KEPT: List<int> = [seed() + 10]",
+            "@question",
+            "fn third(n: int) -> int { n + KEPT[0] }",
+            "@question",
+            "fn fourth(n: int) -> int { n * KEPT[0] }",
+            "component kit { n: int = 0 }",
+            "kit tools { n: seed() + 20 }",
+            "@question",
+            "fn fifth(n: int) -> int { n + tools.n }",
+            "@question",
+            "fn sixth(n: int) -> int { n * tools.n }",
+        ],
+        "\${both(3)} \${bumped(7)} \${first(3)} \${second(3)} \${third(3)} \${fourth(3)} \${fifth(3)} \${sixth(3)}",
+    )
+}
+
+/// What the program told, and how many codes its questions name between them, at each of six builds over one store: new, run
+/// again, a helper edited to the same answer, one edited to another, what every kept value is made of edited, and nothing
+/// edited but how the back end writes a call. Asked before the first case, whose own time is a case's.
+once fn built() -> List<List<string>> {
+    let first = source("n * 2", "n + 1", "5")
+    let last = source("n + n", "n + 2", "6")
+    let edited = [first, first, source("n + n", "n + 1", "5"), source("n + n", "n + 2", "5"), last]
+    rebuilt(
+        [
+            ..[Rebuilt { main: main } for main in edited],
+            Rebuilt { main: last, profile: "redundancy" },
+        ],
+    )
+        .map(it.split("|"))
+}
+
+/// What the program told at each of `built`.
+fn runs() -> List<string> { built().map(it[0]) }
+
+/// What the program told, its engine told of no units: new, run again, and what every kept value is made of edited.
+once fn untold_runs() -> List<string> {
+    let first = source("n * 2", "n + 1", "5")
+    told_by(
+        [Rebuilt { main: main, told: false } for main in [first, first, source("n * 2", "n + 1", "6")]],
+    )
+}
+
+let _ = built()
+let _ = untold_runs()
+
+spec "an answer is filed under the code that ran" {
+    then "a program's first run works out every question asked, one of two arguments twice" { same(runs()[0], "${WAS} true: both doubled bumped bumped ${KEEPERS}") }
+    then "built and run again, it works out none" { same(runs()[1], "${WAS} true: ") }
+    then "an edited helper reworks the one question that ran it, and none that read an answer it left as it was" { same(runs()[2], "${WAS} true: doubled") }
+    then "a moved answer reworks the question that read it" { same(runs()[3], "11 9 8 15 18 45 28 75 true: bumped both bumped") }
+    then "an edit beneath what the process keeps reworks every question that read a kept value, and no other" { same(runs()[4], "11 9 9 18 19 48 29 78 true: ${KEEPERS}") }
+    then "no question's code is hashed alone: they all name the image's" { same(built()[0][1], "1") }
+    then "a build whose back end writes every call otherwise, for the same source, reworks every question: each one's run calls what writes its answer" { same(runs()[5], "11 9 9 18 19 48 29 78 true: both doubled bumped bumped ${KEEPERS}") }
+}
+
+spec "an answer of an image that lists no units is filed under the image, whole" {
+    then "run again, it works out none" { same(untold_runs()[1], "${WAS} false: ") }
+    then "an edit beneath what the process keeps is seen: every question is worked again" { same(untold_runs()[2], "10 8 9 18 19 48 29 78 false: both doubled bumped bumped ${KEEPERS}") }
+}
+
+/// A program of two files that both read one table, whose first word is `word`, the other file at `at`, run as `source` is: a
+/// question of each, one that reads neither, and in an image of one file how often the table's last word stands there.
+fn tabled(word: string, at: string, words: List<string>) -> Rebuilt {
+    Rebuilt {
+        beside: "export const WORDS: List<string> = [\"${word}\", \"zq-last\"]\nexport fn told(n: int) -> string { WORDS[${at}] }\n",
+        words: words,
+        main: asking(
+            [
+                "use @std.io.{read_bytes}",
+                "use beside.{WORDS, told}",
+                "@question",
+                "fn read_here(n: int) -> string { WORDS[n] }",
+                "@question",
+                "fn read_there(n: int) -> string { told(n) }",
+                "@question",
+                "fn apart(n: int) -> int { n + 1 }",
+                "fn copies() -> int {",
+                "    let image = read_bytes(\"\${argv()[0]}/../build/p\") catch { return -1 }",
+                "    image.text_lossy().split([\"zq\", \"last\"].join(\"-\")).length - 1",
+                "}",
+            ],
+            "\${read_here(0)} \${read_there(0)} \${apart(1)}${if words.is_empty() { "" } else { " \${copies()}" }}",
+        ),
+    }
+}
+
+/// What that program told at each of three builds over one store, `words` following each: new, its table's first word edited,
+/// and then one of the fns that read it.
+fn table_edited(words: List<string>) -> string {
+    told_by(
+        [tabled("one", "n", words), tabled("other", "n", words), tabled("other", "0 + n", words)],
+    )
+        .join("; ")
+}
+
+/// It in an image run between edits, and in an optimized one.
+once fn table_between() -> string { table_edited([]) }
+once fn table_laid() -> string { table_edited(["link=whole"]) }
+
+/// A program whose table holds fns, the first of which answers `first`: what a question calling it out of the table told.
+fn stepping(first: string) -> Rebuilt {
+    Rebuilt {
+        main: asking(
+            [
+                "fn half(n: int) -> int { ${first} }",
+                "fn twice(n: int) -> int { n * 2 }",
+                "const STEPS: List<fn(int) -> int> = [half, twice]",
+                "@question",
+                "fn stepped(n: int) -> int { STEPS[0](n) }",
+                "@question",
+                "fn apart(n: int) -> int { n + 1 }",
+            ],
+            "\${stepped(8)} \${apart(1)}",
+        ),
+    }
+}
+
+/// It built twice over one store, the first fn of its table edited between.
+once fn steps_edited() -> string { told_by([stepping("n / 2"), stepping("n / 4")]).join("; ") }
+
+let _ = table_between()
+let _ = table_laid()
+let _ = steps_edited()
+
+/// That, `counted` following what each run answers.
+fn table_told(counted: string) -> string {
+    "one one 2${counted} true: read_here read_there apart; other other 2${counted} true: read_here read_there; other other 2${counted} true: read_there"
+}
+
+spec "the data of a const read by many" {
+    then "its value edited, each question that read it is worked again, answers by the new one, and no other is, in an image run between edits; a fn that reads it edited, that one's alone" {
+        same(table_between(), table_told(""))
+    }
+    then "and so in an optimized one, where it stands once" { same(table_laid(), table_told(" 1")) }
+    then "a fn edited that a table holds works again the question that called it out of the table" { same(steps_edited(), "4 2 true: stepped apart; 2 2 true: stepped") }
+}

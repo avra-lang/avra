@@ -1,0 +1,52 @@
+// Where each case of a file of specs is written.
+use @std.avrac.testing.{vendored_task}
+use @std.avrac.testing.held.{held_at}
+use @std.program.address.{source_file}
+use compiler.{SpecPlace, spec_places}
+
+const PART: string = "use @std.meta.{Code}\nexport enum Part { Case(name: string, run: fn() -> bool) Group(name: string, parts: fn() -> List<Part>) }\nexport component parts { all: List<Part> = [] }\nexport component then(name: string) {\n body: Code\n fn expand() -> Code { quote { Part.Case(\${self.name}, () -> { \${self.body} }) } }\n}\nexport component given(name: string) {\n body: Code\n fn expand() -> Code { quote { Part.Group(\${self.name}, () -> (parts { \${self.body} }).all) } }\n}\nexport component spec(name: string) {\n body: Code\n fn expand() -> Code { quote { Part.Group(\${self.name}, () -> (parts { \${self.body} }).all) } }\n}\n"
+
+fn places(text: string) -> List<SpecPlace> {
+    let held = held_at(
+        vendored_task(
+            {
+                "/w/avra.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[bin]\npath = \"src/main.av\"\n",
+                "/w/src/main.av": "1\n",
+                "/w/src/tests/a_spec.av": text,
+                "/std/std-test/avra.toml": "[package]\nname = \"@std/test\"\nversion = \"0.0.1\"\n",
+                "/std/std-test/src/test.av": "export use part.{Part, given, parts, spec, then}\nexport fn ran(files: List<Part>) -> int { files.length }\nuse part.{Part}\n",
+                "/std/std-test/src/part.av": PART,
+            },
+        ),
+        "/w",
+    )
+    spec_places(held.judged_at("/w/src/main.av").engine, source_file("app", "src/tests/a_spec.av"))
+}
+
+/// Each place as `line-last name > name`.
+fn told(text: string) -> string {
+    ["${p.line}-${p.last} ${[if n.made { "*" } else { n.text } for n in p.names].join(" > ")}" for p in places(text)]
+        .join("|")
+}
+
+spec "compiler/spec_places" {
+    then "one on a line" { told("spec \"a\" { then \"b\" { true } }\n") == "1-1 a|1-1 a > b" }
+    then "over several, below a declaration and a comment" {
+        told(
+            "fn f() -> int { 1 }\n// c\nspec \"a\" {\n    given \"g\" {\n        then \"b\" {\n            f() == 1\n        }\n    }\n}\n",
+        ) == "3-9 a|4-8 a > g|5-7 a > g > b"
+    }
+    then "two specs" { told("spec \"a\" { then \"b\" { true } }\nspec \"c\" { then \"d\" { true } }\n") == "1-1 a|1-1 a > b|2-2 c|2-2 c > d" }
+    then "a name made as it runs" { told("spec \"a\" { for k in [1, 2] { then \"\${k}\" { true } } }\n") == "1-1 a|1-1 a > *" }
+    then "what a case's own words say is no place" { told("spec \"a\" { then \"b\" { \"then\".length == 4 } }\n") == "1-1 a|1-1 a > b" }
+    then "the line it is written on" { places("\nspec \"a\" {\n    then \"b\" { true }\n}\n")[1].source == "    then \"b\" { true }" }
+    then "found by its path" {
+        let p = places("spec \"a\" { for k in [1, 2] { then \"\${k}\" { true } } }\n")[1]
+        p.is_at(["a", "1"]) &&
+            p.is_at(["a", "2"]) &&
+            !p.is_at(["b", "1"]) &&
+            !p.is_at(["a"]) &&
+            p.path() == ["a"]
+    }
+    then "a file of none has none" { places("fn f() -> int { 1 }\n").is_empty() }
+}

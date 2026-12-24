@@ -1,0 +1,92 @@
+// A task stays in the block that spawned it, wherever a declaration would carry it out — reached or not.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+use items.{AvraSaid}
+
+/// The kinds of what typing says of `text`, each at its place.
+fn said(text: string) -> string {
+    mistyped_in(text)
+        .map(
+            (s: AvraSaid) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.kind?.word ?? "none"}",
+        )
+        .join(" / ")
+}
+
+/// The kinds the program `entry` refuses, over the real prelude.
+fn refused(entry: string) -> string { prelude_built(entry).refused.map(it.voice.kind?.word ?? "none").join(" / ") }
+
+spec "a task escaping in a declared type" {
+    then "a field, a nullable field, a payload and an answer each carry one out" {
+        all_of(
+            [
+                same(said("type Held = { t: Task<int> }"), "Task<int>: tasks.outlives"),
+                same(said("type Held = { t: Task<int>? }"), "Task<int>?: tasks.outlives"),
+                same(
+                    said("enum Held {\n    Running(Task<int>)\n    Idle\n}"),
+                    "Task<int>: tasks.outlives",
+                ),
+                same(said("fn start() -> Task<int> { spawn 1 }"), "Task<int>: tasks.outlives"),
+                same(
+                    said(
+                        "type T = { n: int }\nimpl T {\n    fn go() -> List<Task<int>> { [spawn 1] }\n}",
+                    ),
+                    "List<Task<int>>: tasks.outlives",
+                ),
+            ],
+        )
+    }
+    then "one marked `@owns` holds one, a fn field answers one only when called, and `Tasks` holds its own" {
+        all_of(
+            [
+                same(said("@owns\ntype Held = { t: Task<int> }"), ""),
+                same(said("type Held = { made: fn() -> Task<int> }"), ""),
+                same(said("fn all(ts: Tasks) -> Tasks { ts }"), ""),
+            ],
+        )
+    }
+    then "a binding holding one in a value nothing joins, in a fn nothing calls" {
+        all_of(
+            [
+                same(
+                    said(
+                        "type B<T> = { v: T }\nfn g(t: Task<int>) -> int {\n    let b = B { v: t }\n    1\n}",
+                    ),
+                    "b: tasks.unheld",
+                ),
+                same(
+                    said(
+                        "fn g(t: Task<int>) {\n    let a = t\n    let xs = [t]\n    let m: Task<int>? = t\n}",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "a list's `set` over one leaves it unjoined, a `push` does not" {
+        all_of(
+            [
+                same(
+                    refused(
+                        "fn one() -> int { 1 }\nfn f() -> int {\n    mut ts = [spawn one()]\n    ts.push(spawn one())\n    ts.length\n}\nlet a = f()\n",
+                    ),
+                    "",
+                ),
+                same(
+                    refused(
+                        "fn one() -> int { 1 }\nfn f() -> int {\n    mut ts = [spawn one()]\n    ts.set(0, spawn one())\n    ts.length\n}\nlet a = f()\n",
+                    ),
+                    "tasks.overwritten",
+                ),
+            ],
+        )
+    }
+    then "a declaration refused is said once, whatever makes a value of it" {
+        same(
+            refused(
+                "type Job = { t: Task<int> }\nfn f() -> int {\n    let j = Job { t: spawn 1 }\n    1\n}\nlet a = f()\n",
+            ),
+            "tasks.outlives",
+        )
+    }
+}

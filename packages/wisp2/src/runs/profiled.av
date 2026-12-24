@@ -1,0 +1,194 @@
+//! A LANDING'S PROFILE ROWS: what each build of the landing table left of its own work, held to the build before it after
+//! the same edit, on the same runner in the same run. Read off the record the build already leaves, never a build or a walk
+//! of their own. A count is held exactly where what it is past by took time the clock can tell (`MeasureCost`); a processor
+//! time by the landing's margin; a share by a goal no machine moves.
+use @std.engine.hash.{EngineHash}
+use @std.engine.work.{EngineKeyed, EngineWorkDone}
+use measure.limit.{CLOCK_SPREAD, MeasureCost, MeasureJudged, MeasureLimit}
+use measure.reading.{MeasureAmount, MeasureOf, MeasureReading, MeasureSeat, MeasureSubject, tenths}
+use runs.edit.{WispEdit}
+
+/// How many rows of what was worked again to the answer it had a refusal names, the most time first.
+const SAME_TOLD: int = 3
+
+/// How many families a landing holds, the most processor time first.
+const PROFILE_FAMILIES: int = 10
+
+/// One row kind of a build's profile: what it reads, what it is held to, and what the before stands at where it has no
+/// such row: nothing for a question worked out again, so a new one is past; none for a family, which is then shown.
+type LandingHold = { of: MeasureOf, limit: MeasureLimit, absent: MeasureAmount? }
+
+/// Every row kind of a build's profile the landing holds.
+export const LANDING_HOLDS: List<LandingHold> = [
+    LandingHold { of: .Rework, limit: .Beside(100, 0), absent: 0 },
+    LandingHold { of: .Shared, limit: .Beside(100, 0), absent: 0 },
+    LandingHold { of: .SameAgain, limit: .Beside(100, 0), absent: 0 },
+    LandingHold { of: .ReworkCpu, limit: .Beside(112, CLOCK_SPREAD), absent: 0 },
+    LandingHold { of: .FamilyCpu, limit: .Beside(112, CLOCK_SPREAD), absent: null },
+    LandingHold { of: .Unnamed, limit: .AtMost(500), absent: null },
+    LandingHold { of: .Serial, limit: .Beside(112, 0), absent: null },
+]
+
+/// One amount of a profile: the identity it is set beside the before's by, its name, which every build of it bears, what it
+/// is called on the screen, and the processor time it stands for where it is a count.
+type LandingAmount = {
+    key: LandingKey,
+    name: MeasureSubject = "",
+    what: MeasureSubject,
+    amount: MeasureAmount,
+    time: MeasureAmount? = null,
+}
+
+/// What an amount is set beside: a question, a family, or the build whole.
+enum LandingKey {
+    Question(key: EngineHash)
+    Family(name: string)
+    Whole
+}
+
+impl LandingHold {
+    /// Its rows for one edit: the after's amounts, each held to the before's of the same key. None where the before's
+    /// record carries no profile, which an older compiler leaves: there is nothing to hold it to.
+    fn judged(edit: WispEdit, before: EngineWorkDone, after: EngineWorkDone) -> List<MeasureJudged> {
+        if !profiled(before) || !profiled(after) { return [] }
+        mut was: Map<LandingKey, LandingAmount> = {}
+        for a in self.amounts(before) { was.set(a.key, a) }
+        [self.beside(edit, a, was.get(a.key), after.cpu) for a in self.amounts(after) if a.amount > 0 || self.absent == null]
+    }
+
+    /// The amount `a` of a build of `whole` processor time held to what the before had of it.
+    fn beside(edit: WispEdit, a: LandingAmount, was: LandingAmount?, whole: MeasureAmount) -> MeasureJudged {
+        MeasureJudged {
+            reading: MeasureReading {
+                seat: MeasureSeat {
+                    of: self.of,
+                    program: "the compiler",
+                    edit: edit,
+                    what: "${self.of.word()} ${a.what}".trim(),
+                    name: a.name,
+                },
+                amount: a.amount,
+                idle: true,
+            },
+            limit: self.limit,
+            by: was?.amount ?? self.absent,
+            cost: if a.time == null { null } else { MeasureCost { beyond: a.time! - (was?.time ?? 0), whole: whole } },
+        }
+    }
+
+    /// Its amounts in the build `d`.
+    fn amounts(d: EngineWorkDone) -> List<LandingAmount> {
+        match self.of {
+            .Rework -> [LandingAmount {
+                key: .Question(q.key),
+                name: q.told(),
+                what: "${q.told()}, ${tenths(q.wasted, 1000)} ms wasted",
+                amount: q.computed - q.reads,
+                time: q.wasted,
+            } for q in questions_of(d)],
+            .Shared -> [LandingAmount {
+                key: .Question(q.key),
+                name: q.told(),
+                what: "${q.told()}, ${q.reads} reads, ${tenths(q.micros, 1000)} ms",
+                amount: q.reads - 1,
+                time: q.micros,
+            } for q in questions_of(d)],
+            .SameAgain -> [
+                LandingAmount {
+                    key: .Whole,
+                    what: "questions; ${d.same_again(SAME_TOLD).map(it.told()).join("\n        ")}",
+                    amount: d.moved.fold(0, (n, m) -> n + m.same),
+                    time: d.moved.fold(0, (n, m) -> n + m.same_micros),
+                },
+            ],
+            .ReworkCpu -> [whole(d.keyed.filter(it.computed > 1).fold(0, (n, k) -> n + k.wasted()))],
+            .FamilyCpu -> d
+                .work
+                .sorted_by((a, b) -> a.micros > b.micros)
+                .take(PROFILE_FAMILIES)
+                .map(
+                    LandingAmount {
+                        key: .Family(it.family()),
+                        name: it.family(),
+                        what: it.family(),
+                        amount: it.micros,
+                    },
+                ),
+            .Unnamed -> [whole([d.cpu - d.named(), 0].max()! * 10000 / d.cpu)],
+            .Serial -> [whole(d.micros * 10000 / d.cpu)],
+            rest -> [],
+        }
+    }
+}
+
+/// The profile rows of one edit's two builds, every row kind's.
+export fn profile_judged(edit: WispEdit, before: EngineWorkDone?, after: EngineWorkDone?) -> List<
+    MeasureJudged,
+> {
+    let b? = before else { return [] }
+    let a? = after else { return [] }
+    LANDING_HOLDS.flat_map(it.judged(edit, b, a))
+}
+
+/// Whether a build's record carries a profile: the processor time of a timed build.
+fn profiled(d: EngineWorkDone) -> bool { d.cpu > 0 && d.micros > 0 }
+
+/// The build's one amount.
+fn whole(amount: MeasureAmount) -> LandingAmount { LandingAmount { key: .Whole, what: "", amount: amount } }
+
+/// One question of a build, every process's work on it together: how many times it was worked out, over how many different
+/// reads, and the processor time that took, `wasted` what was worked out again over the same reads. What it read is no part
+/// of its identity: a read tells the code that ran too, which two compilers never share.
+type LandingQuestion = {
+    key: EngineHash,
+    of: string,
+    named: string?,
+    computed: int,
+    reads: int,
+    micros: MeasureAmount,
+    wasted: MeasureAmount,
+}
+
+impl LandingQuestion {
+    /// It as a refusal names it: its family and its name.
+    fn told() -> MeasureSubject { "${family_of(self.of)} ${question_told(self.named, self.key)}" }
+
+    /// This and `k`, the same question over another read.
+    fn plus(k: EngineKeyed) -> LandingQuestion {
+        self with { named: self.named ?? k.named, computed: self.computed + k.computed, reads: self.reads + 1, micros: self.micros + k.micros, wasted: self.wasted + k.wasted() }
+    }
+}
+
+/// Every question of the build `d`.
+fn questions_of(d: EngineWorkDone) -> List<LandingQuestion> {
+    mut by: Map<EngineHash, LandingQuestion> = {}
+    for k in d.keyed {
+        let known = by.get(k.key) ?? LandingQuestion {
+            key: k.key,
+            of: k.of,
+            named: null,
+            computed: 0,
+            reads: 0,
+            micros: 0,
+            wasted: 0,
+        }
+        by.set(k.key, known.plus(k))
+    }
+    by.values()
+}
+
+/// A question by the name its record carries; by its key where it carries none, said so.
+fn question_told(named: string?, key: EngineHash) -> string { named ?? "${key.spelled()} (no name kept)" }
+
+/// A query as a person reads it: what follows the file it is written in.
+fn family_of(of: string) -> string { of.split(":").last() ?? of }
+
+/// The line a landing's table says where a side's record kept no profile, so its profile rows judged nothing; none where
+/// every build kept one.
+export fn unprofiled_told(before: List<EngineWorkDone?>, after: List<EngineWorkDone?>) -> List<
+    string,
+> {
+    let missing = (all: List<EngineWorkDone?>) -> all.any(it == null || !profiled(it!))
+    let sides = [s for s in [if missing(before) { "the before" } else { "" }, if missing(after) { "the after" } else { "" }] if !s.is_empty()]
+    if sides.is_empty() { [] } else { ["      profile rows: none judged — ${sides.join(" and ")} kept no profile in its record"] }
+}

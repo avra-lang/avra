@@ -1,0 +1,81 @@
+// Which consts read a declaration of the program, and which are asked no more than their words: one that names nothing that
+// comes to one is never resolved to learn it.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.consts.lookups.{AvraPackage as LookupPackage}
+use items.{AvraItemKind, AvraSourceFile}
+use package.{AvraDefiner, AvraPackage, AvraPart, AvraSources}
+use settle.{AvraPackage as SettlingPackage}
+
+/// A module whose fn `looked` reads a declaration.
+const LOOK: string = "export extern fn avra_type_named(name: string) -> ptr\n\nexport fn looked(n: int) -> int {\n    let _ = avra_type_named(\"P\")\n    n\n}\n"
+
+/// A dependency that reads none.
+const LIB: string = "export fn far(n: int) -> int { n }\n"
+
+/// Which consts of a file `text` beside the module `look`, over the dependency `@q.lib` that is `lib`, read a declaration;
+/// then how many definitions were resolved to learn it, and whether the words alone could not tell.
+fn looking(text: string, lib: string = LIB) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/look/look.av"), LOOK)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/c.av"), "use look.{looked, looked as seen}\nuse @q.lib.{far}\n\n" + text)
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), lib)
+    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/look/look.av", "src/c.av"] })
+    let file = AvraSourceFile.Written("src/c.av")
+    let consts = [AvraDefiner { package: "app", file: file, item: n } for n in app.item_names(file) if n.declared.kind == AvraItemKind.Const]
+    let found = consts.filter((d) -> app.looks_up(d)).map(it.item.declared.name ?? "").join(" ")
+    let resolved = ctx.engine.worked().filter(it.ends_with("AvraPackage.mentions")).length
+    "${found} | ${resolved} | ${app.lookup_words(AvraPart.Package).contains("*")}"
+}
+
+spec "a const whose words name nothing that reads a declaration is never resolved to learn that it reads none" {
+    then "arithmetic, text, lists, records, and calls of fns, methods and a dependency's fn that read none" {
+        same(
+            looking(
+                "type P = { x: int }\n\nimpl P {\n    fn twice() -> int { self.x * 2 }\n}\n\nfn three(n: int) -> int { n + 3 }\n\nconst A: int = 40 + 2\n\nconst B: string = \"a\" + \"b\"\n\nconst C: List<int> = [1, 2]\n\nconst D: P = P { x: 4 }\n\nconst E: int = three(4)\n\nconst F: int = D.twice()\n\nconst G: int = far(1)\n",
+            ),
+            " | 0 | false",
+        )
+    }
+    then "a comment that names what reads one says nothing, on a const, a fn or a type" {
+        same(
+            looking(
+                "/// As `looked` has it.\ntype P = { x: int }\n\n/// Not `looked`.\nfn three(n: int) -> int { n + 3 }\n\nconst A: int = three(4)\n\nconst B: P = P { x: 1 }\n",
+            ),
+            " | 0 | false",
+        )
+    }
+    then "but a row itself called under another name is told from the row" {
+        same(
+            looking("use look.{avra_type_named as kind_of}\n\nconst A: ptr = kind_of(\"P\")\n").split(" | ")[0],
+            "A",
+        )
+    }
+    then "beside consts that read one, by a fn, another const, another name and a dependency" {
+        same(
+            looking(
+                "fn through(n: int) -> int { looked(n) }\n\nconst A: int = through(1)\n\nconst B: int = A + 1\n\nconst C: int = seen(1)\n\nconst D: int = 7\n\nconst E: int = far(1)\n",
+                "extern fn avra_type_named(name: string) -> ptr\n\nexport fn far(n: int) -> int {\n    let _ = avra_type_named(\"P\")\n    n\n}\n",
+            ).split(" | ")[0],
+            "A B C E",
+        )
+    }
+}
+
+spec "code reached with no word of its caller is resolved, and a const that comes to it reads a declaration" {
+    given "what stands in the package reads one" {
+        then "by a method" {
+            let said = looking("type P = { x: int }\n\nimpl P {\n    fn m() -> int { looked(self.x) }\n}\n\nfn made() -> P { P { x: 1 } }\n\nconst C: int = made().m()\n").split(" | ")
+            same("${said[0]} ${said[2]}", "C true")
+        }
+        then "by a field's default" {
+            let said = looking("type P = { x: int = looked(1) }\n\nconst C: P = P {}\n").split(" | ")
+            same("${said[0]} ${said[2]}", "C true")
+        }
+    }
+}

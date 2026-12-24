@@ -1,0 +1,75 @@
+// A sealed type's values are its module's to make: every way to make or rewrite one is refused elsewhere, every read open.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+
+/// The module declaring the sealed types each case reads.
+const LIB: string = "@sealed\nexport type Url = string\n@sealed\nexport type Pt = { x: int, y: int }\n@sealed\nexport enum Scheme {\n    Http\n    Other(string)\n}\nexport type Mine = { at: Pt }\nexport fn url_of(s: string) -> Url { Url(s) }\nexport fn origin() -> Pt { Pt { x: 0, y: 0 } }\nexport fn east(p: Pt) -> Pt { p with { x: p.x + 1 } }\nexport fn http() -> Scheme { .Http }\nexport fn mine() -> Mine { Mine { at: origin() } }\n"
+
+/// What the program `main`, reading that module, refuses.
+fn refused(main: string) -> string {
+    prelude_built(
+        "use @m.urls.{Url, Pt, Scheme, Mine, url_of, origin, east, http, mine}\n${main}\n",
+        {"@m.urls": LIB},
+    )
+        .refused
+        .map(it.voice.said.split(", and this ").last() ?? "")
+        .join(" / ")
+}
+
+spec "a sealed type, outside its module" {
+    then "takes no literal: in a binding, a seat, a list, past a `??`" {
+        all_of(
+            [
+                same(refused("let u: Url = \"x\""), "fills it with a literal"),
+                same(refused("fn f(u: Url) { }\nfn g() { f(\"x\") }"), "fills it with a literal"),
+                same(refused("let us: List<Url> = [\"x\"]"), "fills it with a literal"),
+                same(
+                    refused("let gone: Url? = null\nlet u: Url = gone ?? \"x\""),
+                    "fills it with a literal",
+                ),
+            ],
+        )
+    }
+    then "is no conversion, record, variant, `with` or field write" {
+        all_of(
+            [
+                same(refused("let u = Url(\"x\")"), "converts a value into one"),
+                same(refused("let p = Pt { x: 1, y: 2 }"), "builds one"),
+                same(refused("let s: Scheme = .Other(\"x\")"), "builds one"),
+                same(refused("let s = Scheme.Http"), "builds one"),
+                same(refused("let p = origin() with { x: 2 }"), "copies one with other fields"),
+                same(
+                    refused("fn f() {\n    mut p = origin()\n    p.x = 3\n}"),
+                    "writes a field of one",
+                ),
+                same(
+                    refused("fn f() {\n    mut m = mine()\n    m.at.x = 3\n}"),
+                    "writes a field of one",
+                ),
+            ],
+        )
+    }
+    then "is read: a field, equality with a literal and a variant, a pattern, its shape" {
+        same(
+            refused(
+                "let p = east(origin())\nlet n = p.x + p.y\nlet u = url_of(\"a\")\nlet same_ = u == \"a\"\nlet s = http()\nlet w = match s {\n    .Http -> 1\n    .Other(_) -> 2\n}\nlet t: string = u.of\nmut q = origin()\nq = p",
+            ),
+            "",
+        )
+    }
+    then "a record holding one is not sealed" {
+        same(refused("let m = Mine { at: origin() }"), "")
+    }
+    then "is sealed by `@std/meta`'s mark, never by another package's fn of that name" {
+        same(
+            prelude_built(
+                "use @m.own.{Tag}\nlet t: Tag = \"x\"\n",
+                {"@m.own": "fn sealed() {}\n@sealed\nexport type Tag = string\n"},
+            )
+                .refused
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+}

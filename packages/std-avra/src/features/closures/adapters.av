@@ -1,0 +1,110 @@
+//! ADAPTERS: a fn of one type handed to a seat of another. What a fn type says is what its fns do: what each seat takes, what
+//! they answer, and which seats come back beside the answer. A fn that does otherwise is called through a closure that makes
+//! the difference up — each seat filling the one it meets, the answer filling the answer wanted — or refused.
+//!
+//! COST: none where the two are called and answer alike. Else one closure a crossing, its code one unit for each pair of types.
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.syntax.{FN, SyntaxType}
+use converted.{AvraLowering as ConvertedLowering}
+use features.closures.lowers.{AvraLowering as ClosureLowering}
+use held_as.{AvraLaying as HeldLaying}
+use items.{AvraSymbol, AvraVoice, avra_shown}
+use layouts.{
+    avra_answer,
+    avra_defaulted,
+    avra_layout,
+    avra_seat_writes,
+    avra_seats,
+    avra_unmarked,
+    rest_listed,
+}
+use lowers.{AvraLowering, hands_back}
+
+/// What crosses a fn of type `t`, in order: each seat as a value handed in fills it, then its answer.
+fn crossing(t: SyntaxType) -> List<SyntaxType> {
+    avra_seats(t)
+        .map((s) -> avra_unmarked(avra_defaulted(s) ?? rest_listed(s)))
+        .concat([avra_answer(t)].filter(it != null).map(it!))
+}
+
+/// How a fn of type `t`, its seats then its answer laid out `laid`, is called and answers: each layout, and the seats it
+/// hands back beside its answer.
+fn crossed(t: SyntaxType, laid: List<Layout>) -> List<string> {
+    let writes = avra_seat_writes(t)
+    [if hands_back(l, writes.get(i) ?? false) { "mut ${l.spelled()}" } else { l.spelled() } for i, l in laid]
+}
+
+/// A fn that writes through a seat fills a fn seat only of its own type there: the write lands in the caller's place, and
+/// an adapter between them has no place of its own to land it in.
+fn unadapted(own: string, want: string) -> AvraVoice {
+    AvraVoice {
+        said: "a `${own}` stands where a `${want}` is wanted, and a fn that writes through a seat fills a fn seat only laid out as it is",
+        help: "declare it as the seat's own fn type",
+    }
+}
+
+export impl AvraLowering {
+    /// Whether a fn of type `own` is called and answers as one of type `t` — or one of the two is laid out nowhere.
+    fn called_alike(own: SyntaxType, t: SyntaxType) -> bool {
+        let theirs? = self.fn_layouts(t) else { return true }
+        let mine? = self.fn_layouts(own) else { return true }
+        theirs.length != mine.length || crossed(t, theirs) == crossed(own, mine)
+    }
+
+    /// `f`, a fn of type `own`, as the fn type `t` its seat wants: a closure of its own catching `f` — refused where a seat
+    /// `own` writes through is of another type in `t`.
+    fn adapted(e: int, f: Reg, own: SyntaxType, t: SyntaxType) -> Reg? {
+        let theirs? = self.fn_layouts(t) else { return f }
+        let mine? = self.fn_layouts(own) else { return f }
+        if theirs.length != mine.length { return f }
+        let have = crossing(own)
+        let want = crossing(t)
+        for i, writes in avra_seat_writes(own) {
+            if writes && !self.laying.one_type(have[i], want[i]) { return self.refuse(e, unadapted(avra_shown(own), avra_shown(t))) }
+        }
+        let code = AvraSymbol { head: FN, args: own.args(), into: t }
+        if self.first_filed(code) { self.adapter_filed(e, code, own, t, theirs) }
+        let addr = self.minted(Layout.Word, (r) -> Ins.FnAddr(r, code.spelled()))
+        self.boxed_record(e, Layout.Boxed(BoxKind.Closure), [addr, f])
+    }
+
+    /// The layout of each seat of the fn type `t`, then of its answer; none where one has none.
+    fn fn_layouts(t: SyntaxType) -> List<Layout>? {
+        let laid = crossing(t).map((s) -> avra_layout(s, self.laying))
+        if laid.any(it == null) { null } else { laid.map(it!) }
+    }
+
+    /// The unit `code` of an adapter from the fn type `own` to `t`: the closure, then a seat of each layout `theirs` holds
+    /// before its answer — each filling the seat of `own` in its place, the fn the closure caught called with them — and its
+    /// answer filling what `t` answers, beside each seat `t` hands back: as the call left it, or as it was handed where `own`
+    /// writes none.
+    fn adapter_filed(e: int, code: AvraSymbol, own: SyntaxType, t: SyntaxType, theirs: List<Layout>) {
+        let mine = crossing(own)
+        let wants = crossing(t)
+        let last = theirs.length - 1
+        let body = self.fresh() with { me: null, answer: wants[last] }
+        let seats = [Layout.Boxed(BoxKind.Closure)].concat(theirs.take(last))
+        let handed = body.converter_opened(seats)
+        let places = body.seats_stood(handed.drop(1), t)
+        let given = [body.fill(e, x, mine[i], wants[i]) for i, x in handed.drop(1)]
+        let caught = body.slot(e, handed[0], 1, Layout.Boxed(BoxKind.Closure))
+        let answers = avra_layout(mine[last], self.laying)
+        let v = if caught == null || answers == null || given.any(it == null) {
+            null
+        } else {
+            body
+                .handing(
+                    e,
+                    given.map(it!),
+                    avra_seat_writes(own),
+                    answers!,
+                    (l) -> body.applied(e, caught!, given.map(it!), l),
+                    (i) -> places[i],
+                )
+        }
+        let filled = if v == null { null } else { body.fill(e, v!, wants[last], mine[last]) }
+        let back = (body with { seats_kept: [p!.cell! for p in places if p != null] })
+            .answered_back(filled ?? body.zero(theirs[last]))
+        body.converter_ended(code, seats, back, self)
+    }
+}

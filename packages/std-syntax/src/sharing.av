@@ -1,0 +1,98 @@
+//! WHAT TWO TYPES SHARE: a constraint `left ..= right` makes each member the left's type holds the right's member of that
+//! name, so a value placed among another's parts says what is still open in it. The left tells and the right learns: what
+//! the left holds is heard once all of it is known, or once nothing more can be learned — and a member another value fills
+//! is that value's to say, where the two are of no one type.
+//!
+//! COST: nothing where all of both types is known, as a type over no arguments is; else one read of each side's member, for
+//! each name both hold, and one walk of the fills still waiting for each member still open.
+use notation.{SyntaxMark}
+use types.{FN, NULLABLE, UNION, SyntaxHead}
+
+/// A literal: the term its default types, the constructor that default names, and whether its default was given yet.
+export type SyntaxLiteral = { slot: int, head: SyntaxHead?, given: Cell<bool> = Cell.new(false) }
+
+/// A constraint at a node that shares its members, until the value it is spread into ends.
+export type SyntaxSpread = { at: int, constraint: SyntaxConstraint }
+
+impl SyntaxSolving {
+    /// What each node of `order` is wanted as, a part spread into a value heard where that value ends: after all that fills
+    /// it beside the part, before whatever reads the value.
+    mut fn wanted_in(order: List<int>, defaults: List<SyntaxHead>) {
+        for e in order {
+            self.spread_before(e, defaults)
+            self.each(e, .Checks, defaults)
+        }
+        self.spread_before(self.tree.count(), defaults)
+    }
+
+    /// Each part spread into a value that ends before the node `e` heard, or left waiting where it is not known.
+    mut fn spread_before(e: int, defaults: List<SyntaxHead>) {
+        if self.spreading.is_empty() { return }
+        let over = [!self.spread_around(p, e) for p in self.spreading]
+        let heard = [p for i, p in self.spreading if over[i]]
+        self.spreading = [p for i, p in self.spreading if !over[i]]
+        for p in heard { self.heard(p.at, p.constraint, defaults) }
+    }
+
+    /// Whether the value the part `p` is spread into holds the node `e`: every node a node holds stands just before it.
+    fn spread_around(p: SyntaxSpread, e: int) -> bool {
+        let into = match p.constraint.right {
+            .Outer(of) -> self.enclosing_of(p.at, of),
+            rest -> p.at,
+        }
+        e <= into && e > into - self.tree.size(into)
+    }
+
+    /// Each member the type `l` holds, made one with the member of its name the type `r` holds, both read at node `e`. A
+    /// name one of them lacks, a member whose two types cannot be one, and one a value of another type still fills are left
+    /// as they are: which of the two is wrong is the language's to say.
+    mut fn shared(e: int, l: int, r: int, defaults: List<SyntaxHead>) {
+        if !self.holds_unknown(l) && !self.holds_unknown(r) { return }
+        let from? = self.terms.head(l) else { return }
+        let into? = self.terms.head(r) else { return }
+        for n in self.terms.facts.member_names(from) {
+            if !self.holds_field(from, n) || !self.holds_field(into, n) { continue }
+            let held = self.member_of(e, l, n, false)
+            let wanted = self.member_of(e, r, n, false)
+            if self.terms.agrees(held, wanted) && !self.filled_otherwise(wanted, held, defaults) { let _ = self.terms.unified(held, wanted) }
+        }
+    }
+
+    /// Whether each type side `s` reads at `e` is known to its last argument.
+    mut fn known_whole(e: int, s: SyntaxSide) -> bool { self.sided(e, s).all((t) -> self.told(t) && !self.holds_unknown(t)) }
+
+    /// Whether the type `h` holds a member named `n` that is read, never called.
+    fn holds_field(h: SyntaxHead, n: string) -> bool { self.terms.facts.members(h, n).any(it.property) }
+
+    /// Whether the value that fills the open seat `seat` could never fill it as `held`: the literal the seat is made one with,
+    /// or one still waiting to.
+    mut fn filled_otherwise(seat: int, held: int, defaults: List<SyntaxHead>) -> bool {
+        if self.terms.head(seat) != null { return false }
+        if self.never_fills(seat, held, defaults) { return true }
+        let root = self.terms.root(seat)
+        for p in self.pending {
+            if p.constraint.mark != SyntaxMark.Fills { continue }
+            if !self.sided(p.at, p.constraint.right).any((s) -> self.terms.root(s) == root) { continue }
+            if self.sided(p.at, p.constraint.left).any((v) -> self.never_fills(v, held, defaults)) { return true }
+        }
+        false
+    }
+
+    /// Whether the value `v` is of a constructor that never fills `held`: one known, or a literal's, that is not `held`'s,
+    /// where `held` takes no value of another type — as a nullable, a union and a type a lift reaches do.
+    fn never_fills(v: int, held: int, defaults: List<SyntaxHead>) -> bool {
+        let wanted? = self.terms.head(held) else { return false }
+        if wanted == NULLABLE ||
+            wanted == UNION ||
+            self.lift_into(wanted) != null ||
+            self.terms.is_refused(v) { return false }
+        let known = self.terms.head(v)
+        if known != null { return known != wanted }
+        let l? = self.literals.find((l) -> self.terms.root(l.slot) == self.terms.root(v)) else { return false }
+        let own? = l.head else { return false }
+        let shape? = self.terms.head(self.terms.shaped(held, null)) else { return false }
+        own != NULLABLE &&
+            own != shape &&
+            (defaults.contains(shape) || shape == FN || self.terms.facts.known(shape))
+    }
+}

@@ -1,0 +1,66 @@
+//! FORMATS' LOWERING: a text pattern that spells a format — the subject's octets read by its record's `parse_octets`, the
+//! arm taken where they read as one, then that record taken apart by the record pattern that binds its holes.
+use @std.ir.{BoxKind, Layout, Reg}
+use @std.syntax.{NULLABLE, SyntaxHead, SyntaxLowered, SyntaxType, made_type}
+use features.formats.format.{format_read, literal_of}
+use features.formats.patterns.{text_token}
+use features.formats.voices.{format_pattern_subject}
+use items.{avra_shown}
+use layouts.{avra_layout}
+use lowers.{AvraLowering, lowering, unarmed}
+
+/// A text with holes as a pattern: taken where the subject's octets read as the record its text mints — read again to
+/// bind, so what it binds is the record a region that took it holds. A subject that is no text or octets is refused,
+/// and a text that is no format says why.
+@lowering
+fn format_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    let t = cx.file.meant.tree
+    let at? = cx.nodes(args[0]).first() else { return cx.refuse(e, format_read(literal_of(t, text_token(t, e)!)).fault!) }
+    let record = cx.type_of(at)
+    let parsed? = cx.format_parsed(e, s.value, cx.type_of(e), record) else { return null }
+    if !s.binds { return cx.present(parsed, true) }
+    let l? = avra_layout(record, cx.laying) else { return cx.unlaid_at(e, record) }
+    let v? = cx.present_as(e, parsed, l) else { return null }
+    (cx with { scrutinee: s with { value: v, subject: record } }).lowered(at)
+}
+
+impl AvraLowering {
+    /// What the record type `record`'s `parse_octets` answers for the octets of `v`, a value of `of`: the reader of
+    /// `record`'s own instance — its text kind the value's — or, where it is over none, its one reader; none where `v` is
+    /// absent.
+    fn format_parsed(e: int, v: Reg, of: SyntaxType, record: SyntaxType) -> Reg? {
+        let read = self.shape_seen(of)
+        if read.nullable() {
+            let whole? = avra_layout(made_type(NULLABLE, [record]), self.laying) else { return self.unlaid_at(e, record) }
+            return self
+                .chosen(
+                    whole,
+                    self.present(v, true),
+                    (c) -> c.format_parsed(e, c.held_in(v), read.args()[0], record),
+                    (c) -> c.absent(whole),
+                )
+        }
+        let head? = record.head() else { return self.unlaid_at(e, record) }
+        let octets? = self.octets_read(e, v, read) else { return null }
+        let m? = self.members_named(head, PARSE_OCTETS).find((r) -> r.on_type && r.instance() == record.args()) else { return self.unlaid_at(e, record) }
+        let l? = avra_layout(made_type(NULLABLE, [record]), self.laying) else { return self.unlaid_at(e, record) }
+        self.called(e, self.member_symbol(head, PARSE_OCTETS, m.package) with { on: m.instance(), filled: m.filled }, [octets], l)
+    }
+
+    /// The octets of `v`, a value read as `read`: a text's, or the octets themselves; refused at `e` where it is neither.
+    fn octets_read(e: int, v: Reg, read: SyntaxType) -> Reg? {
+        if read.head() == BYTES_HEAD { return v }
+        if read.head() != TEXT_HEAD { return self.refuse(e, format_pattern_subject(avra_shown(read))) }
+        self.row_called("avra_bytes_of_str", [v], Layout.Boxed(BoxKind.Bytes))
+    }
+}
+
+/// The static a format's record reads octets by.
+const PARSE_OCTETS: string = "parse_octets"
+
+/// The type a text is.
+const TEXT_HEAD: SyntaxHead = SyntaxHead.Named("string", [])
+
+/// The type octets are.
+const BYTES_HEAD: SyntaxHead = SyntaxHead.Named("Bytes", [])

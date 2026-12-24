@@ -1,0 +1,151 @@
+// A question keeps the traces last used: a world gone back to after each of many others is found every time, and one left
+// alone while as many others came as a question keeps is worked out again.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, traces_key}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+
+@Encoded
+type Said = { said: string }
+
+fn asking(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "w".bytes() }.keyed() }
+
+/// The world, a word, and a question that says it aloud, counted in `runs`.
+fn definitions(word: string, runs: Cell<int>) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "word",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Said { said: word }.saved(),
+        },
+        EngineDefinition {
+            query: "aloud",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> {
+                runs.set(runs.get() + 1)
+                Said { said: "${Said.from_saved(e.asked(asking("word")))!.said}!" }.saved()
+            },
+        },
+    ]
+}
+
+/// How many times the word was said aloud by one process over `store` whose world is `word`.
+fn runs_in(store: EngineMemoryStore, word: string) -> int {
+    let runs: Cell<int> = Cell.new(0)
+    let e = Engine.opened(store, definitions(word, runs))
+    if Said.from_saved(e.asked(asking("aloud")))!.said != "${word}!" { return -1 }
+    runs.get()
+}
+
+/// How many parts a question asks: more than may have traces the store does not name.
+const PARTS: int = 100
+
+/// Fewer parts than are named together.
+const FEW: int = 10
+
+fn part(n: int) -> EngineAsk { EngineQuestion { query: "part", arguments: "${n}".bytes() }.keyed() }
+
+/// How many of the parts have traces the store of `e` names.
+fn parts_named(e: Engine) -> int { [n for n in 0..PARTS if e.store.named(traces_key(part(n).key)) != null].length }
+
+/// How many parts have traces the store names as the question that asks them all ends, and once it is answered.
+fn named_by_then() -> List<int> {
+    let midway = Cell.new(0)
+    let whole = EngineDefinition {
+        query: "whole",
+        body_print: code_print("1"),
+        input: false,
+        run: (e, _a) -> {
+            for n in 0..PARTS { let _ = e.asked(part(n)) }
+            midway.set(parts_named(e))
+            Said { said: "whole" }.saved()
+        },
+    }
+    let each = EngineDefinition { query: "part", body_print: code_print("1"), input: false, run: (_e, a) -> a }
+    let e = Engine.opened(memory_store(), [whole, each])
+    let _ = e.asked(asking("whole"))
+    [midway.get(), parts_named(e)]
+}
+
+/// How many parts have traces the store names once a run no question asked for has ended, its engine still open: fewer than are
+/// named together, each asked by none but that run.
+fn named_past_vouched() -> int {
+    let each = EngineDefinition { query: "part", body_print: code_print("1"), input: false, run: (_e, a) -> a }
+    let e = Engine.opened(memory_store(), [each])
+    e.vouched(() -> { for n in 0..FEW { let _ = e.asked(part(n)) } })
+    parts_named(e)
+}
+
+/// How many of the parts another engine over a store works out again, once the one that asked for them was left to its process
+/// inside the run that did, which has not ended: a process may end there.
+fn worked_after_left() -> int {
+    let ran = Cell.new(0)
+    let each = EngineDefinition {
+        query: "part",
+        body_print: code_print("1"),
+        input: false,
+        run: (_e, a) -> {
+            ran.set(ran.get() + 1)
+            a
+        },
+    }
+    let store = memory_store()
+    let first = Engine.opened(store, [each])
+    let next = Engine.opened(store, [each])
+    first.vouched(
+        () -> {
+            for n in 0..FEW { let _ = first.asked(part(n)) }
+            first.left_to_process(false)
+            ran.set(0)
+            for n in 0..FEW { let _ = next.asked(part(n)) }
+        },
+    )
+    ran.get()
+}
+
+/// How many of the parts are named once a question that kept a trace of each keeps, last of all, the one it had already.
+fn named_by_the_same_again() -> int {
+    let e = Engine.opened(memory_store(), [])
+    let whole = asking("whole").key
+    let kept = e.store.kept("a trace".bytes())
+    let _ = e.trace_first(whole, kept, 0)
+    let _ = e.recorded(
+        asking("whole"),
+        () -> {
+            for n in 0..FEW { let _ = e.trace_first(part(n).key, kept, 0) }
+            "".bytes()
+        },
+    )
+    let _ = e.trace_first(whole, kept, 0)
+    parts_named(e)
+}
+
+spec "the traces a question keeps" {
+    then "those of an engine left to its process inside such a run are found by another over its store" { same("${worked_after_left()}", "0") }
+    then "those kept under a question are named with its own, one it had already though it be" { same("${named_by_the_same_again()}", "${FEW}") }
+    then "those worked out in a run no question asked for are every one named as it ends" { same("${named_past_vouched()}", "${FEW}") }
+    then "those of its parts are named many at once, and every one by the time it is answered" {
+        let named = named_by_then()
+        same("${named[0] > 0 && named[0] < PARTS} ${named[1]}", "true ${PARTS}")
+    }
+    then "a world gone back to after each of twenty others is found each time" {
+        let store = memory_store()
+        let first = runs_in(store, "home")
+        let away = [[runs_in(store, "try ${i}"), runs_in(store, "home")] for i in 0..20]
+        same(
+            "${first}; each other ${away.map("${it[0]}").distinct().join(",")}; home ${away.map("${it[1]}").distinct().join(",")}",
+            "1; each other 1; home 0",
+        )
+    }
+    then "a world left alone while eight others came is worked out again, and one that seven came after is found" {
+        let store = memory_store()
+        let _ = ["home", "a", "b", "c", "d", "e", "f", "g"].map(runs_in(store, it))
+        let found = runs_in(store, "home")
+        let _ = ["h", "i", "j", "k", "l", "m", "n", "o"].map(runs_in(store, it))
+        same("${found} ${runs_in(store, "home")}", "0 1")
+    }
+}

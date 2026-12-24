@@ -1,0 +1,268 @@
+// What this tool lets go of among its own built copies, over temporary folders only: a day unused, by the mark of its last use
+// or by every touch of its files, and never one that runs, is being built, is the newest, or is not of its making.
+use @std.io.{env, exists, make_dirs, removed_tree, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.test.{same}
+use @std.time.{wall_secs}
+use remote.copies.{
+    CopyEntry,
+    CopyKind,
+    StaleCopy,
+    copies_cleared,
+    copies_removed,
+    copy_entries,
+    copy_used,
+    entry_of,
+    stale_copies,
+    stale_now,
+    unmarked_copies,
+}
+
+const NOW = 1000000
+const DAY = 86400
+
+/// A digest of forty letters, all `letter`.
+fn digest(letter: string) -> string { [letter for _i in 0..40].join("") }
+
+fn entry(path: string, kind: CopyKind, at: int) -> CopyEntry { CopyEntry { path: path, kind: kind, read_at: at, wrote_at: at, changed_at: at, size: 1000 } }
+
+/// A copy named `name` holding `files`, all last touched at `at`.
+fn copy(name: string, at: int, files: List<string> = ["wisp2"]) -> List<CopyEntry> {
+    [entry(name, CopyKind.Folder, at), ..[entry("${name}/${f}", CopyKind.File, at) for f in files]]
+}
+
+/// The first letters of the copies let go of, `running` the command lines of the machine.
+fn going(copies: List<List<CopyEntry>>, running: string = "") -> string {
+    stale_copies([e for c in copies for e in c], running, NOW)
+        .map(it.digest.substring(0, 1))
+        .join(" ")
+}
+
+spec "a built copy nothing uses" {
+    let new = copy(digest("f"), NOW)
+    let old = copy(digest("a"), NOW - 3 * DAY)
+    then "goes after a day, the longest idle first, and not before" {
+        same(
+            going([new, copy(digest("b"), NOW - DAY - 1), old, copy(digest("c"), NOW - DAY)]),
+            "a b",
+        )
+    }
+    then "stands where its mark is old and a start that wrote none touched it an hour ago, or where only its mark is new" {
+        let touched = [
+            entry(digest("b"), CopyKind.Folder, NOW - 9 * DAY),
+            entry("${digest("b")}/wisp2", CopyKind.File, NOW - 9 * DAY) with { read_at: NOW - 3600 },
+            entry("${digest("b")}/used", CopyKind.File, NOW - 2 * DAY),
+        ]
+        let marked = copy(digest("c"), NOW - 9 * DAY)
+            .concat([entry("${digest("c")}/used", CopyKind.File, NOW - 10)])
+        let idle = copy(digest("d"), NOW - 9 * DAY)
+            .concat([entry("${digest("d")}/used", CopyKind.File, NOW - 2 * DAY)])
+        same(going([new, touched, marked, idle]), "d")
+    }
+    then "is as old as its mark alone where it is an avra3" {
+        let own = (l: string, touch: int, mark: int) -> copy(
+            digest(l).substring(0, 16),
+            touch,
+            ["avra3"],
+        )
+            .concat(
+                [
+                    entry("${digest(l).substring(0, 16)}/used", CopyKind.File, NOW) with { wrote_at: mark },
+                ],
+            )
+        same(
+            going(
+                [
+                    own("a", NOW, NOW),
+                    own("b", NOW - 60, NOW - 2 * DAY),
+                    own("c", NOW - 9 * DAY, NOW - 60),
+                ],
+            ),
+            "b",
+        )
+    }
+    then "without a mark is as old as the newest touch of any file in it, by reading or writing" {
+        let read = [
+            entry(digest("b"), CopyKind.Folder, NOW - 9 * DAY),
+            entry("${digest("b")}/wisp2", CopyKind.File, NOW - 9 * DAY) with { read_at: NOW - 60 },
+        ]
+        let dylib = copy(digest("c"), NOW - 9 * DAY)
+            .concat([entry("${digest("c")}/wisp2-1.dylib", CopyKind.File, NOW - 60)])
+        same(going([new, read, dylib, old]), "a")
+    }
+    then "stands without a mark where it is an avra3, which no read touches, and goes by its mark" {
+        let bare = copy(digest("b").substring(0, 16), NOW - 9 * DAY, ["avra3"])
+        let marked = copy(digest("c").substring(0, 16), NOW - 8 * DAY, ["avra3", "used"])
+        let newest = copy(digest("d").substring(0, 16), NOW, ["avra3", "used"])
+        same(going([new, bare, marked, newest]), "c")
+    }
+    then "stands while a process runs it, or while it is being built" {
+        let running = "/x/wisp2-build/${digest("a")}/wisp2 remote list"
+        let building = copy(digest("b"), NOW - 3 * DAY)
+            .concat([entry("${digest("b")}.lock", CopyKind.Folder, NOW - 3 * DAY)])
+        same(going([new, old, building], running), "")
+    }
+    then "stands where it is the newest of its kind, however old" {
+        let own = (l: string, at: int) -> copy(digest(l).substring(0, 16), at, ["avra3", "used"])
+        same(
+            going(
+                [
+                    old,
+                    copy(digest("b"), NOW - 5 * DAY),
+                    own("c", NOW - 8 * DAY),
+                    own("d", NOW - 9 * DAY),
+                ],
+            ),
+            "d b",
+        )
+    }
+    then "stands where this tool did not make it so: another name, another file, a link, a folder in it" {
+        same(
+            going(
+                [
+                    new,
+                    copy("notes", NOW - 9 * DAY),
+                    copy(digest("g"), NOW - 9 * DAY),
+                    copy(digest("a").substring(0, 39), NOW - 9 * DAY),
+                    copy(digest("b"), NOW - 9 * DAY, ["wisp2", "mine.txt"]),
+                    copy(digest("c"), NOW - 9 * DAY, []),
+                    copy(digest("d"), NOW - 9 * DAY)
+                        .concat([entry("${digest("d")}/wisp2-x.so", CopyKind.Other, NOW - 9 * DAY)]),
+                    copy(digest("e"), NOW - 9 * DAY)
+                        .concat([entry("${digest("e")}/wisp2-y.so", CopyKind.Folder, NOW - 9 * DAY)]),
+                    [
+                        entry(digest("1"), CopyKind.Other, NOW - 9 * DAY),
+                        entry("${digest("1")}/wisp2", CopyKind.File, NOW - 9 * DAY),
+                    ],
+                ],
+            ),
+            "",
+        )
+    }
+}
+
+/// What `line` prints in a shell.
+fn sh(line: string) -> string {
+    match cmd(tool_at("sh", "/bin/sh"), ["-c", line]).outcome() {
+        .Ok(o) -> o.out.stdout.trim(),
+        .Err(_) -> "not run",
+    }
+}
+
+/// A key of sixteen letters, all `letter`, as an avra3's copy is named.
+fn own(letter: string) -> string { digest(letter).substring(0, 16) }
+
+/// A folder of copies of its own for the case `name`: an avra3 named by `letter`, no other case's, since a
+/// copy that any command line of the machine names is in use and cases run at once, used two years ago by its mark; one named `e`, used now; `b`, a wisp2 made now with no mark; and `c`, a
+/// link to a folder beside it.
+fn bench(name: string, letter: string) -> string {
+    let home = joined_path(env("PWD") ?? ".", "build/copies-spec/${name}")
+    let _ = removed_tree(home)
+    let root = "${home}/wisp2-build"
+    for c in [
+        "${own(letter)}/avra3",
+        "${own(letter)}/used",
+        "${own("e")}/avra3",
+        "${digest("b")}/wisp2",
+    ] {
+        let _ = make_dirs("${root}/${c.split("/")[0]}")
+        let _ = write_text("${root}/${c}", "a program")
+    }
+    let _ = make_dirs("${home}/elsewhere")
+    let _ = write_text("${home}/elsewhere/wisp2", "not ours")
+    let _ = sh(
+        "ln -s '${home}/elsewhere' '${root}/${digest("c")}'; find '${home}' -type f ! -path '*/${digest("b")}/*' -exec touch -t 202401010000 {} +",
+    )
+    copy_used(root, own("e"))
+    root
+}
+
+spec "copies let go of on a disk" {
+    then "are read as they lie, and a file's change is a touch nobody can set back" {
+        let root = bench("read", "3")
+        let all = copy_entries(root) catch _ -> []
+        let link = all.find(it.path == digest("c"))
+        let old = all.find(it.path == "${own("3")}/avra3")
+        let named = (stale_now(root) catch _ -> []).map(it.digest.substring(0, 1)).join(" ")
+        let _ = removed_tree(root)
+        same(
+            "${link?.kind is .Other} ${old?.kind is .File} ${old?.wrote_at ?? 0 < wall_secs() - 300 * DAY} ${old?.changed_at ?? 0 > wall_secs() - 600} ${named}",
+            "true true true true 3",
+        )
+    }
+    then "go whole, and nothing else does" {
+        let root = bench("go", "7")
+        let gone = copies_removed(
+            root,
+            [StaleCopy { digest: own("7"), idle: 9 * DAY, marked: false, size: 9, what: "avra3" }],
+        )
+        let left = sh("ls '${root}' | cut -c1 | tr '\\n' ' '; ls '${root}/../elsewhere'")
+        let _ = removed_tree(root)
+        same("${gone.count} ${gone.size}; ${left}", "1 9; b c e wisp2")
+    }
+    then "stand where one was started since the list was made" {
+        let root = bench("started", "6")
+        copy_used(root, own("6"))
+        let gone = copies_removed(
+            root,
+            [StaleCopy { digest: own("6"), idle: 9 * DAY, marked: false, size: 9, what: "avra3" }],
+        )
+        let stands = exists("${root}/${own("6")}/avra3")
+        let _ = removed_tree(root)
+        same("${gone.count} ${stands}", "0 true")
+    }
+    then "stand where one runs, started since the list was made by a tool that marks nothing" {
+        let root = bench("runs", "9")
+        let at = "${root}/${own("9")}/avra3"
+        let _ = write_text(at, "#!/bin/sh\nsleep 20\n")
+        let pid = sh(
+            "chmod +x '${at}'; touch -t 202401010000 '${at}'; '${at}' >/dev/null 2>&1 & echo \$!; touch -a -t 202401010000 '${at}'",
+        )
+        let gone = copies_removed(
+            root,
+            [StaleCopy { digest: own("9"), idle: 9 * DAY, marked: false, size: 9, what: "avra3" }],
+        )
+        let stands = exists(at)
+        let _ = sh("kill ${pid}")
+        let _ = removed_tree(root)
+        same("${pid.length > 0} ${gone.count} ${stands}", "true 0 true")
+    }
+    then "stand where one was marked just now, or holds what this tool did not make" {
+        let root = bench("touched", "5")
+        let _ = write_text("${root}/${own("5")}/notes", "a person's")
+        let gone = copies_removed(
+            root,
+            [StaleCopy { digest: own(l), idle: 9 * DAY, marked: false, size: 9, what: "avra3" } for l in ["5", "e"]],
+        )
+        let stand = exists("${root}/${own("5")}/notes") && exists("${root}/${own("e")}/avra3")
+        let _ = removed_tree(root)
+        same("${gone.count} ${stand}", "0 true")
+    }
+    then "are cleared in one line, and nothing is said where there is none" {
+        let root = bench("clear", "8")
+        let first = copies_cleared(root)
+        let second = copies_cleared(root)
+        let left = sh("ls '${root}' | cut -c1 | tr '\\n' ' '")
+        let _ = removed_tree(root)
+        same(
+            "${(first ?? "").starts_with("1 of this tool's own built copies")} ${second == null} ${left}",
+            "true true b c e",
+        )
+    }
+    then "are marked where an avra3 wears no mark, go no sooner for it, and go once that mark is a day old" {
+        let root = bench("unmarked", "4")
+        let old = "${root}/${own("d")}"
+        let _ = make_dirs(old)
+        let _ = write_text("${old}/avra3", "a program")
+        let seen = unmarked_copies(copy_entries(root) catch [])
+        let _ = copies_cleared(root)
+        let stood = exists("${old}/used")
+        let _ = sh("touch -t 202401010000 '${old}/used'")
+        let _ = copies_cleared(root)
+        let gone = !exists(old)
+        let _ = removed_tree(root)
+        same("${seen == [own("d")]} ${stood} ${gone}", "true true true")
+    }
+    then "are no lines a tool did not print" { entry_of("sh: stat: not found") == null && entry_of("Regular File|1|2|x|4|./a") == null }
+}

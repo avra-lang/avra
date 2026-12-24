@@ -1,0 +1,2836 @@
+//! TYPES, DECLARED ON RULES AND SOLVED ONCE: a rule says what its node's type is as constraints between its parts, the
+//! node itself and type terms — `expr = List<'a>`, `bound = 'a`, `it = primary unless step` — and one solver serves
+//! every language. Nodes are solved in source order, each before what it holds, so a binder is typed before its uses
+//! and a clash is said where a use disagrees. Each node holds one term; a rule's constraints unify its node's term with its parts' (each one where
+//! a part repeats, none where it is absent), a reference's term is its definition's, and a type written in the source
+//! is read as the term it spells (`written`). Unification is union-find, so the whole tree types in near-linear time,
+//! and each clash is said at the node whose constraint could not hold.
+use @std.meta.{source}
+use green.{SyntaxTree}
+use leaving.{SyntaxLeaving}
+use scoping.{SyntaxResolved, SyntaxScoping}
+use shape.{SyntaxShape, SyntaxTier}
+use sharing.{SyntaxLiteral, SyntaxSpread}
+use syntax.{rule, syntax}
+use notation.{SPREAD, SyntaxMark, SyntaxNameWritten, SyntaxSideWritten, SyntaxWritten}
+use terms.{
+    SyntaxGathered,
+    SyntaxLift,
+    SyntaxMismatch,
+    SyntaxMisplaced,
+    SyntaxUnseated,
+    SyntaxTermWritten,
+    SyntaxTerms,
+    SyntaxTypeFacts,
+    UNWRITTEN,
+    VOID,
+    terms,
+}
+use types.{FN, NULLABLE, UNION, SyntaxHead, SyntaxType, head_named, made_type}
+use views.{SyntaxKinds, SyntaxPath, path_over, slots_of}
+
+/// One side of a constraint: a part of the rule, the node itself, the node's own text read as a type, or a type term.
+export enum SyntaxSide {
+    Part(paths: List<SyntaxPath>)
+    Itself
+    Written
+    Term(term: SyntaxTermWritten)
+    /// A node's operands — its children that are rules' nodes: all of them, the first, or the last (a fold's right, a
+    /// sequence's last).
+    Operands
+    Left
+    Right
+    Preceding
+    Formed(term: SyntaxTermWritten, names: List<string>, paths: List<List<SyntaxPath>>)
+    /// A part of each node of rule `of` this node owns (`return_.expr`): those whose nearest owning holder it is — a node
+    /// of a rule some constraint of which reads an inner part, so a fn owns its returns and not a nested fn's.
+    Inner(of: int, paths: List<SyntaxPath>)
+    /// A part's own text read as a type (`written.name`) — a record literal's type is its written name.
+    WrittenPart(paths: List<SyntaxPath>)
+    /// The node holding this one, where it is of one of the rules `of` — those standing for the word written: what an
+    /// init builds, a record literal or a `with`, for each field it fills directly.
+    Outer(of: List<int>)
+    /// The type of the name a node binds implicitly (`it` in an argument) — none where nothing reads it.
+    Binder
+    /// The member a part names of what another side is: its type's, over its arguments — waited for until that side's type
+    /// is known. `member(before, word)` reads a field first, `method(before, word)` a method — a type may have both.
+    Member(receiver: SyntaxSide, name: SyntaxMemberName, called: bool)
+    /// What the language's type function `function` gives of each type `arg` is — waited for until that type is known.
+    Applied(function: string, arg: SyntaxSide)
+    /// The value `value` is, wearing the name of the seat it fills — the word the parts `name` reach.
+    Seat(value: SyntaxSide, name: SyntaxMemberName)
+}
+
+impl SyntaxSide {
+    /// Whether a node filled from this side takes a part's value — a join — never the node itself, nor a member of it,
+    /// which asks what the node is.
+    fn joins() -> bool {
+        match self {
+            .Itself or .Member(_, _, _) -> false,
+            .Part(_) or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder or .Applied(_, _) or .Seat(_, _) -> true,
+        }
+    }
+
+    /// The heads a side writes: a term's, one over parts', those of the sides a member or a type function reads.
+    fn made() -> List<SyntaxHead> {
+        match self {
+            .Term(t) -> t.made(),
+            .Formed(t, _, _) -> t.made(),
+            .Member(receiver, _, _) -> receiver.made(),
+            .Applied(_, arg) -> arg.made(),
+            .Seat(value, _) -> value.made(),
+            .Part(_) or .Itself or .Written or .Operands or .Left or .Right or .Preceding or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder -> [],
+        }
+    }
+}
+
+/// The member a side names: the words the nodes a path reaches hold, or a word the notation writes.
+export enum SyntaxMemberName {
+    Part(paths: List<SyntaxPath>)
+    Word(text: string)
+}
+
+impl SyntaxTyping {
+    /// Each head its rules write standing where it is declared (`@std.time.TimedOut`): what a program reads from there,
+    /// whatever its files import.
+    fn standing() -> List<SyntaxHead> {
+        [h for cs in self.rules for c in cs for s in [c.left, c.right] for h in s.made() if !h.home().is_empty()]
+    }
+}
+
+/// A constraint: two sides made one type, unless a part one of `unless` reaches stands (`unless ty, present`). It CHECKS
+/// where it asks a rule's part for a type (`expr = bool`) — what the context wants, held once every node has said what
+/// it is, so a clash is said at the check; every other constraint says what a node is.
+export type SyntaxConstraint = {
+    left: SyntaxSide,
+    right: SyntaxSide,
+    unless: List<SyntaxPath>,
+    when: List<SyntaxPath> = [],
+    pass: SyntaxPass,
+    /// How its left meets its right — is, fills, fills where it reads (`<~`: a named type its shape), defaults to.
+    mark: SyntaxMark,
+    /// Whether it holds only where its node's implicit name is read (`when binder`), or only where it is not (`unless binder`).
+    if_bound: bool = false,
+    unless_bound: bool = false,
+    /// Whether it holds only where its node leaves (`when leaves`), or only where it does not (`unless leaves`).
+    if_leaves: bool = false,
+    unless_leaves: bool = false,
+    /// Whether its left is a value a seat judges: a type a fill of it gives is the value's, so a clash is said there.
+    judged: bool = false,
+    /// Whether it declares a member of its node (`declares_member`): known when it is made, read at every node it holds at.
+    declares: bool = false,
+}
+
+/// When a constraint is held. SAYS: what a node is, bottom-up. A seat that names `it` on its wanted side (`before <:
+/// fn<argument..., it>`) says what its node is too. CHECKS: what a context wants of a rule's part (`expr = bool`), after
+/// every node has said what it is, in source order. DEFAULTS: a literal's type where nothing it meets decided (`number ?= int`).
+export enum SyntaxPass {
+    Says
+    Checks
+    Defaults
+}
+
+/// What a language's rules say about types: each rule's constraints, the types its literals default to, and each
+/// operator's — keyed by its fold's rule and its tokens' kinds, a join's every one in turn, so a token another rule
+/// reads (a table row's `|`) is never its operator.
+export type SyntaxTyping = {
+    rules: List<List<SyntaxConstraint>>,
+    defaults: List<SyntaxHead>,
+    operators: Map<SyntaxOperatorKey, List<SyntaxConstraint>>,
+    /// For each rule, the rules whose nodes' parts its constraints read as inner parts of its own: what its node owns of
+    /// the nodes below it.
+    owns: List<List<int>> = [],
+    /// For each rule, whether a constraint reads its nodes' parts as inner parts of another's.
+    held: List<bool> = [],
+    /// The rules a constraint reads the nearest holding node of.
+    outer: List<int> = [],
+    /// For each rule, the rules it stands within — at any depth — by index.
+    within: List<List<int>> = [],
+    /// For each rule, whether its node is a template — never what it holds.
+    opaque: List<bool> = [],
+    /// For each rule, whether its node stands in a template yet is no part of it: a hole.
+    unquoted: List<bool> = [],
+    /// For each rule, what a test it holds narrows; none where it narrows nothing.
+    narrowing: List<SyntaxNarrowing?> = [],
+    /// For each rule, the parts that are the language's absence.
+    absence: List<List<SyntaxPath>> = [],
+    /// For each rule, how its node leaves the body around it.
+    leaving: List<SyntaxLeaving> = [],
+    /// For each rule, where its node reads a place; none where it never does.
+    places: List<SyntaxPlacing?> = [],
+    /// For each rule, the place its node writes; none where it writes none.
+    writes: List<SyntaxWriting?> = [],
+    /// For each rule, how its node spells a type; none where it spells none.
+    spelling: List<SyntaxSpelling?> = [],
+    /// For each rule, the hops reaching the type arguments its reference is read with; none where it pins none.
+    pinning: List<List<List<SyntaxPath>>> = [],
+    /// Each operator that tests presence, and how.
+    tests: Map<SyntaxOperatorKey, SyntaxPresence> = {},
+    /// Each operator of the folds, by its key: how it is spelled, its tokens' texts joined.
+    spellings: Map<SyntaxOperatorKey, string> = {},
+    /// For each rule, whether its node holding nothing takes its type from what reads it.
+    vacant: List<bool> = [],
+    /// For each rule, the hops reaching the binders a function literal of it may take a record's members by; none where
+    /// it takes none so.
+    offers: List<List<List<SyntaxPath>>> = [],
+}
+
+/// What a rule's test narrows, as paths: the test, and the parts reached where it held and where it did not.
+type SyntaxNarrowing = { test: List<SyntaxPath>, yes: List<SyntaxPath>, no: List<SyntaxPath> }
+
+/// How a node spells a type: its rule's [`SyntaxSpells`], and each part it names as a run of hops, each hop's paths
+/// read from the nodes the hop before reached.
+export type SyntaxSpelling = { spells: SyntaxSpells, hops: Map<string, List<List<SyntaxPath>>> }
+
+/// Where a node reads a place, as paths: the parts that must stand, and those that must not.
+type SyntaxPlacing = { when: List<SyntaxPath>, unless: List<SyntaxPath> }
+
+/// The place a node writes, as paths, and the parts that must stand for it to write.
+type SyntaxWriting = { place: List<SyntaxPath>, when: List<SyntaxPath> }
+
+/// How an operator tests presence: it holds where a place compared with the absence is present, or absent; or it
+/// holds only where each operand does, or fails only where each does.
+enum SyntaxPresence { Present, Absent, Both, Either }
+
+/// A tree typed: the terms, each node's term, the seat each value fills, and where a constraint could not hold.
+export type SyntaxTyped = {
+    terms: SyntaxTerms,
+    slots: List<int>,
+    misses: List<SyntaxMiss>,
+    absent: List<SyntaxAbsent> = [],
+    unfit: List<SyntaxUnfit> = [],
+    seats: Map<int, int> = {},
+    unrelated: List<SyntaxUnrelated> = [],
+    ambiguous: List<SyntaxAmbiguous> = [],
+    /// Each node of a vacant rule holding nothing that is read where nothing says its type.
+    vacant: List<int> = [],
+    /// Each function literal that takes its one seat's members by name.
+    offered: List<int> = [],
+}
+
+/// A member read whose receiver, known, fits more than one member of its name: where, the name, the receiver's type, and
+/// the receiver each member takes — the receiver's type as a voice speaks it, never a part still open — and each member as a
+/// fn from its seats after its receiver.
+export type SyntaxAmbiguous = {
+    at: int,
+    name: string,
+    type: string,
+    receivers: List<string>,
+    members: List<string> = [],
+}
+
+/// A member read left undecided: where, the receiver's slot, the name, the receiver each fitting member takes, and each
+/// one's seats after its receiver.
+type SyntaxUndecided = { at: int, receiver: int, name: string, fits: List<int>, seats: List<List<int>> = [] }
+
+/// A value filling a seat whose relation the facts refuse: where, the relation, the value's type, what the seat holds, and
+/// the value's place among the arguments of the call `at` where it is one.
+export type SyntaxUnrelated = { at: int, relation: string, type: string, of: string, given: int? = null }
+
+/// A relation a lift asks at the node `at`: of what fills its seat, and of what the seat holds — the seat itself where it
+/// holds nothing.
+type SyntaxRelating = { at: int, relation: string, have: int, of: int, given: int? = null }
+
+/// A function literal whose binders may take a record's members by name: where it stands, and its binders' names.
+type SyntaxOffer = { at: int, binders: List<int>, names: List<string> }
+
+/// A member read of a type known whole that has no member of that name: where, the type as a voice says it and as it is,
+/// and the name.
+export type SyntaxAbsent = { at: int, type: string, of: SyntaxType, name: string }
+
+/// A member read found lacking while types are still being learned: where, the receiver's slot, and the name.
+type SyntaxLacked = { at: int, slot: int, name: string }
+
+/// A type no row of a type function takes: where, the function, and the type.
+export type SyntaxUnfit = { at: int, function: string, type: string }
+
+/// A constraint that could not hold: at the node of its rule, the two types that would not be one.
+export type SyntaxMiss = { at: int, mismatch: SyntaxMismatch }
+
+impl syntax {
+    /// What this language's rules say about types.
+    fn typing() -> SyntaxTyping {
+        let k = self.kinds_named()
+        let rules = self.rules.map((r) -> r.types.map((w) -> k.constraint(r, w, self.rules)))
+        let inner = rules.map(it.flat_map(it.inner_rules()))
+        SyntaxTyping {
+            rules: rules,
+            defaults: [d! for cs in rules for c in cs for d in [c.defaulted()] if d != null],
+            operators: k.operator_typing(self.rules),
+            owns: inner,
+            held: [inner.any(it.contains(i)) for i in 0..rules.length],
+            outer: [o for cs in rules for c in cs for side in [c.left, c.right] for o in side.outer_of()],
+            within: [[i for i, x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
+            opaque: self.rules.map(it.opaque),
+            unquoted: self.rules.map(it.unquoted),
+            narrowing: self.rules.map(k.narrowing),
+            absence: self.rules.map((r) -> k.part(r, r.absence) ?? []),
+            leaving: self.rules.map((r) -> k.leaving(r, self.rules)),
+            places: self.rules.map(k.placing),
+            writes: self.rules.map(k.writing),
+            spelling: self.rules.map((r) -> k.spelling(r, self.rules)),
+            pinning: self
+                .rules
+                .map(
+                    (r) -> if r.pins.is_empty() { [] } else { k.hops(r, r.pins.split("."), self.rules) },
+                ),
+            tests: k.presence_tests(self.rules),
+            spellings: k.operator_spellings(self.rules),
+            vacant: self.rules.map(it.vacant),
+            offers: self
+                .rules
+                .map(
+                    (r) -> if r.offers.is_empty() { [] } else { k.hops(r, r.offers.split("."), self.rules) },
+                ),
+        }
+    }
+
+    /// Why a rule's types are not read.
+    fn type_refusals() -> List<string> {
+        types_refused(self.rules.map(it.name), self.rules.map(it.shape), self.rules.map(it.types))
+            .concat(unspelled(self.rules))
+    }
+
+}
+
+impl SyntaxKinds {
+    /// Each operator of `rules`' folds, keyed by its rule and its tokens' kinds, and its tier's constraints.
+    fn operator_typing(rules: List<rule>) -> Map<SyntaxOperatorKey, List<SyntaxConstraint>> {
+        self.by_operator(rules, (r, t) -> t.types.map((w) -> self.constraint(r, w, rules)))
+    }
+
+    /// What `r`'s test narrows, its parts as paths; none where it names none.
+    fn narrowing(r: rule) -> SyntaxNarrowing? {
+        let n? = r.narrows else { return null }
+        SyntaxNarrowing {
+            test: self.part(r, n.test) ?? [],
+            yes: self.part(r, n.yes) ?? [],
+            no: self.part(r, n.no) ?? [],
+        }
+    }
+
+    /// Each operator of `rules`' folds that tests presence, keyed as its typing is, and how it tests.
+    fn presence_tests(rules: List<rule>) -> Map<SyntaxOperatorKey, SyntaxPresence> {
+        mut out: Map<SyntaxOperatorKey, SyntaxPresence> = {}
+        for i, r in rules {
+            for t in r.shape.tiers() {
+                let key = (op: string) -> self.operator_keyed(i, [op])
+                for op in t.present { out.set(key(op), .Present) }
+                for op in t.absent { out.set(key(op), .Absent) }
+                for op in t.both { out.set(key(op), .Both) }
+                for op in t.either { out.set(key(op), .Either) }
+            }
+        }
+        out
+    }
+
+    /// The key the operator spelled by the tokens `op` is filed under in the fold of rule `fold`.
+    fn operator_keyed(fold: int, op: List<string>) -> SyntaxOperatorKey { SyntaxOperatorKey { fold: fold, kinds: self.of(op.map("\"${it}\"")) } }
+
+    /// Each operator of `rules`' folds, keyed as its typing is, and its spelling.
+    fn operator_spellings(rules: List<rule>) -> Map<SyntaxOperatorKey, string> {
+        mut out: Map<SyntaxOperatorKey, string> = {}
+        for i, r in rules {
+            for t in r.shape.tiers() {
+                for op in t.tokens() { out.set(self.operator_keyed(i, op), op.join("")) }
+            }
+        }
+        out
+    }
+
+    /// Where `r`'s node reads a place, its parts as paths; none where it never does.
+    fn placing(r: rule) -> SyntaxPlacing? {
+        let p? = r.place else { return null }
+        SyntaxPlacing { when: self.part(r, p.when) ?? [], unless: self.part(r, p.unless) ?? [] }
+    }
+
+    /// How `r`'s node spells a type, its parts as hops; none where it spells none.
+    fn spelling(r: rule, rules: List<rule>) -> SyntaxSpelling? {
+        let s? = r.spells else { return null }
+        SyntaxSpelling {
+            spells: s,
+            hops: s.parts().grouped_by(it).map_values((w) -> self.hops(r, w[0].split("."), rules)),
+        }
+    }
+
+    /// The paths each of `words` reaches, the first in `r` and each after in a rule the one before names.
+    fn hops(r: rule, words: List<string>, rules: List<rule>) -> List<List<SyntaxPath>> {
+        let word? = words.first() else { return [] }
+        let here = self.part(r, word) ?? []
+        let next? = rules
+            .find((x) -> self.rule_slots(r).any(it.name == word && it.targets.contains(x.name))) else { return [here] }
+        [here].concat(self.hops(next, words.drop(1), rules))
+    }
+
+    /// The place `r`'s node writes, its parts as paths; none where it writes none.
+    fn writing(r: rule) -> SyntaxWriting? {
+        let w? = r.writes else { return null }
+        SyntaxWriting { place: self.part(r, w.place) ?? [], when: self.part(r, w.when) ?? [] }
+    }
+
+    /// What `read` makes of each operator's tier in `rules`' folds, keyed by its fold's rule and its tokens' kinds.
+    fn by_operator<T>(rules: List<rule>, read: fn(rule, SyntaxTier) -> T) -> Map<
+        SyntaxOperatorKey,
+        T,
+    > {
+        mut out: Map<SyntaxOperatorKey, T> = {}
+        for i, r in rules {
+            for t in r.shape.tiers() {
+                let made = read(r, t)
+                for op in t.tokens() {
+                    out.set(self.operator_keyed(i, op), made)
+                }
+            }
+        }
+        out
+    }
+
+    /// The constraint `w` reads, in rule `r`.
+    fn constraint(r: rule, w: SyntaxWritten, rules: List<rule>) -> SyntaxConstraint {
+        let c = SyntaxConstraint {
+            left: self.side(r, w.left, rules),
+            right: self.side(r, w.right, rules),
+            unless: [p for u in w.unless for p in self.part_beside(r, u)],
+            when: [p for u in w.when for p in self.part_beside(r, u)],
+            if_bound: w.when.contains(BINDER),
+            unless_bound: w.unless.contains(BINDER),
+            if_leaves: w.when.contains(LEAVES),
+            unless_leaves: w.unless.contains(LEAVES),
+            pass: w.pass(self.ruled(r, w.left) && self.wants(r, w.right, rules)),
+            mark: w.mark,
+            judged: w.judged,
+        }
+        c with { declares: c.declares_member() }
+    }
+
+    /// The member `name` names for a node of `r`: the parts a path reaches, or a word as written.
+    fn named(r: rule, name: SyntaxNameWritten) -> SyntaxMemberName {
+        match name {
+            .Part(p) -> SyntaxMemberName.Part(self.part(r, p) ?? []),
+            .Word(w) -> SyntaxMemberName.Word(w),
+        }
+    }
+
+    /// How a node of `r` reaches its part `word`: a part its shape reads by that name, or — in a fold — `operator`, its
+    /// operator tokens; none for any other word.
+    fn part(r: rule, word: string) -> List<SyntaxPath>? {
+        if word == OPERATOR && !r.shape.operators().is_empty() {
+            return r.shape.operators().map((op) -> path_over(self.of([op]).concat([-1]), []))
+        }
+        if self.rule_slots(r).any(it.name == word) { self.paths(r, [word]) } else { null }
+    }
+
+    /// How a node of `r` reaches the part `word` names: its own, or — `before.named`, `after.called` — that part of the
+    /// node beside it; none for a word naming no part.
+    fn part_beside(r: rule, word: string) -> List<SyntaxPath> {
+        let beside = beside_of(word)
+        (self.part(r, beside_part(word)) ?? []).map(it with { beside: beside })
+    }
+
+    /// Whether the side `word` of a constraint in `r` wants a type: a term naming one — never a bare variable, which only
+    /// links, nor a part.
+    fn wants(r: rule, s: SyntaxSideWritten, rules: List<rule>) -> bool { !s.variable() && self.side(r, s, rules) is .Term }
+
+    /// Whether `word` names a part of `r` that is a rule's node — whose type its context may want — and not a token,
+    /// whose type is its own.
+    fn ruled(r: rule, s: SyntaxSideWritten) -> bool {
+        let word? = s.word() else { return false }
+        if FOLD_SIDES.has(word) && !r.shape.operators().is_empty() { return true }
+        self
+            .rule_slots(r)
+            .any(it.name == word && it.targets.any((t) -> self.kinds.index_of(t) >= self.rules_from))
+    }
+
+    /// The side `s` is in rule `r`: an inner part, a member, or a term — `it`, `written`, `before`, `last`, a part where the
+    /// rule's shape reads one by that name, a term naming parts, or a type.
+    fn side(r: rule, s: SyntaxSideWritten, rules: List<rule> = []) -> SyntaxSide {
+        match s {
+            .Inner(owner, part) -> if owner == WRITTEN {
+                .WrittenPart(self.part(r, part) ?? [])
+            } else {
+                .Inner(
+                    [i for i, x in rules if x.name == owner].first() ?? -1,
+                    self.part(rules.find(it.name == owner) ?? r, part) ?? [],
+                )
+            },
+            .Member(receiver, name, method) -> .Member(self.side(r, receiver, rules), self.named(r, name), method),
+            .Applied(function, arg) -> .Applied(function, self.side(r, arg, rules)),
+            .Seat(value, name) -> .Seat(self.side(r, value, rules), self.named(r, name)),
+            .Term(t) -> self.term_side(r, t, rules),
+        }
+    }
+
+    /// The side the term `t` is in rule `r`.
+    fn term_side(r: rule, t: SyntaxTermWritten, rules: List<rule> = []) -> SyntaxSide {
+        let word = t.word()
+        let fixed = SIDE_WORDS.get(word ?? "")
+        if fixed != null { return fixed! }
+        let fold = FOLD_SIDES.get(word ?? "")
+        if fold != null && !r.shape.operators().is_empty() { return fold! }
+        let paths = if word == null { null } else { self.part(r, word!) }
+        if paths != null { return .Part(paths!) }
+        let outer = [i for i, x in rules if x.stands_for(word ?? "")]
+        if !outer.is_empty() { return .Outer(outer) }
+        let named = t.names().filter((w) -> SIDE_WORDS.has(w) || self.part(r, w) != null)
+        if named.is_empty() { .Term(t) } else { .Formed(t, named, named.map((w) -> self.part(r, w) ?? [])) }
+    }
+}
+
+impl SyntaxConstraint {
+    /// Whether its left fills its right — as a value fills a seat, read or not.
+    fn fills() -> bool { self.mark.fills() }
+
+    /// Whether it declares a member of the name its node binds implicitly (`member(binder, "name") = string`): what a
+    /// read of that member is, whatever the name's own type.
+    fn declares_member() -> bool {
+        self.pass == SyntaxPass.Says &&
+            self.mark == SyntaxMark.Is &&
+            match self.left {
+                .Member(receiver, name, called) -> receiver is .Binder && name is .Word && !called,
+                rest -> false,
+            }
+    }
+
+    /// The constructor a default names, over arguments or none (`Map` of `Map<K, V>`); none for any other constraint.
+    fn default_head() -> SyntaxHead? {
+        if self.pass != SyntaxPass.Defaults { return null }
+        match self.right { .Term(t) -> t.head(), _ -> null }
+    }
+
+    /// The sides whose terms this constraint reads, each a node's: its left where it reads or matches, and each receiver a
+    /// member read of it reads.
+    fn read_sides() -> List<SyntaxSide> {
+        if self.mark.reads() { [self.left] } else { [] }
+            .concat(self.left.receivers())
+            .concat(self.right.receivers())
+            .filter(it.of_node())
+    }
+
+    /// The type a default gives where it takes no arguments (`int`, `string`) — the types a literal clashes with; none for
+    /// a default over arguments (`List<'a>`, `'a?`), which fills whatever it meets, and for any other constraint.
+    fn defaulted() -> SyntaxHead? {
+        if self.pass != SyntaxPass.Defaults { return null }
+        match self.right { .Term(t) -> t.bare(), _ -> null }
+    }
+
+    /// The rules whose nodes' parts this constraint reads as inner parts.
+    fn inner_rules() -> List<int> { [i! for side in [self.left, self.right] for i in [side.inner_of()] if i != null] }
+}
+
+impl SyntaxTree {
+    /// The type entry `e` spells by its rule's `spelling`, each of `vars` a variable: a token's text names a constructor;
+    /// a node of a rule that spells none is a defect, which the grammar's assembly refuses.
+    fn spelled(
+        e: int,
+        spelling: List<SyntaxSpelling?>,
+        vars: List<string> = [],
+        parameters: fn(SyntaxHead) -> List<SyntaxHead> = (_head) -> [],
+    ) -> SyntaxTermWritten {
+        let r? = self.rule_of(e) else { return term_named(self.text_of(e), [], vars) }
+        let sp = spelling[r]!
+        let s = sp.spells
+        let at = (part: string) -> self.hopped(e, sp.hops.get(part) ?? [])
+        let spell = (n: int) -> self.spelled(n, spelling, vars, parameters)
+        let base = if !s.of.is_empty() {
+            let of = at(s.of)
+            when {
+                of.length == 1 -> spell(of[0])
+                of.is_empty() -> SyntaxTermWritten.Var(UNWRITTEN)
+                _ -> SyntaxTermWritten.Made(UNION, of.map(spell))
+            }
+        } else if !at(s.fn).is_empty() {
+            SyntaxTermWritten
+                .Made(
+                    FN,
+                    at(s.seats)
+                        .map(spell)
+                        .concat(
+                            [
+                                at(s.answer).map(spell).first() ?? SyntaxTermWritten
+                                    .Made(head_named(VOID), []),
+                            ],
+                        ),
+                )
+        } else {
+            let n? = at(s.name).first() else { return .Var(UNWRITTEN) }
+            let written = at(s.args).map(spell)
+            let args = if written.is_empty() && s.parameters {
+                parameters(head_named(self.text_of(n))).map((p) -> SyntaxTermWritten.Made(p, []))
+            } else {
+                written
+            }
+            term_named(self.text_of(n), args, vars)
+        }
+        let held = if at(s.nullable).is_empty() { base } else { SyntaxTermWritten.Nullable(base) }
+        at(s.mark).fold(held, (w, m) -> SyntaxTermWritten.Marked(self.text_of(m), w))
+    }
+
+    /// The entries `hops` reach from `e`, each hop read from those the one before reached; none for no hops.
+    fn hopped(e: int, hops: List<List<SyntaxPath>>) -> List<int> {
+        if hops.is_empty() { return [] }
+        hops.fold([e], (from, hop) -> [c for n in from for p in hop for c in self.along(n, p)])
+    }
+
+    /// Whether a part `p` reaches stands at node `e`, read where `read_from` says.
+    fn stands_near(e: int, p: SyntaxPath, near: SyntaxNear?) -> bool { if p.beside == 0 { self.reaches(e, p, near) } else { self.read_from(e, p, near).any((n) -> self.reaches(n, p, near)) } }
+
+    /// Whether each of `standing` stands at `e` and none of `refused` does, each read where `read_from` says.
+    fn guards_stand(
+        e: int,
+        standing: List<SyntaxPath>,
+        refused: List<SyntaxPath>,
+        near: SyntaxNear?,
+    ) -> bool {
+        standing.all((p) -> self.stands_near(e, p, near)) &&
+            !refused.any((p) -> self.stands_near(e, p, near))
+    }
+
+    /// The node a path `p` is read in from `e`: `e` itself, or — where `p` reads beside it — the node there, where it is
+    /// one of `e`'s own rule; none beside it where `near` is not given.
+    fn read_from(e: int, p: SyntaxPath, near: SyntaxNear?) -> List<int> {
+        if p.beside == 0 { return [e] }
+        let n? = near else { return [] }
+        if p.beside < 0 { n.before_of(e) } else { n.after_of(e) }
+            .filter((x) -> self.rule_of(x) == self.rule_of(e))
+    }
+
+    /// The reads a test finds present where they stand: in the part its test reaches holding them so, and — where the
+    /// other part leaves — in what follows the test in its scope; in an operation's right operand, as its left holds
+    /// them where the operation reads it; never where that part writes what was tested.
+    fn narrowed(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
+        int,
+    > { self.found_present(typing, scoping, found).flat_map(it.reads) }
+
+    /// The reads each test finds present, with the first node of the region it holds over.
+    fn found_present(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
+        SyntaxFound,
+    > {
+        if typing.tests.is_empty() { return [] }
+        mut defs: Map<int, int> = {}
+        for r in found { if r.definition >= 0 && !r.implicit { defs.set(r.reference.at, r.definition) } }
+        let scopes = self.enclosing(scoping.rules.scope)
+        [SyntaxFound { from: g.region.first() ?? n, reads: reads } for n in 0..self.count() for g in self.guards_at(n, typing, scopes, defs) for reads in [self.read_in(g, typing, defs)] if !reads.is_empty()]
+    }
+
+    /// Each test node `n` holds over a region: a test its rule narrows by, or its left operand where it is an
+    /// operation that reads its right only where the left holds, or only where it fails.
+    fn guards_at(n: int, typing: SyntaxTyping, scopes: List<int>, defs: Map<int, int>) -> List<
+        SyntaxHeld,
+    > {
+        let w = self.narrowing_at(typing, n)
+        if w != null {
+            return [SyntaxHeld { test: test, region: self.region(n, w!, test.present, typing, scopes) } for p in w!.test for t in self.along(n, p) for test in self.tested(t, typing, defs)]
+        }
+        let key? = self.operator_key(n) else { return [] }
+        let role? = typing.tests.get(key) else { return [] }
+        let ops = self.nodes_in(n)
+        let holds? = match role { .Both -> true, .Either -> false, .Present or .Absent -> null } else {
+            return []
+        }
+        if ops.length != 2 { return [] }
+        [SyntaxHeld { test: t, region: self.subtree(ops[1]) } for t in self.tested(ops[0], typing, defs) if t.present == holds]
+    }
+
+    /// The nodes a test at `n`, narrowing by `w`, holds over where it holds as `present` says: the part it reaches so,
+    /// and what follows `n` in its scope where the other part leaves.
+    fn region(n: int, w: SyntaxNarrowing, present: bool, typing: SyntaxTyping, scopes: List<int>) -> List<
+        int,
+    > {
+        let held = [c for p in if present { w.yes } else { w.no } for c in self.along(n, p)]
+        let other = [c for p in if present { w.no } else { w.yes } for c in self.along(n, p)]
+        let follows = !other.is_empty() && other.all((o) -> self.leaves(typing.leaving, o))
+        [e for h in held for e in self.subtree(h)]
+            .concat([e for e in n + 1..self.rest_of(n, scopes) if follows])
+    }
+
+    /// Node `h` and every node it holds.
+    fn subtree(h: int) -> List<int> { [e for e in h - self.size(h) + 1..h + 1] }
+
+    /// The reads of guard `g`'s place in its region — a name's references, or a path's outermost reads — each before any
+    /// write there of that place or of one holding it, and never the one a test compares with the absence.
+    fn read_in(g: SyntaxHeld, typing: SyntaxTyping, defs: Map<int, int>) -> List<int> {
+        let named = g.test.place.parts.is_empty()
+        let reads = g.region.filter((e) -> if named { defs.get(e) == g.test.place.definition } else { self.place_of(e, typing, defs) == g.test.place })
+        let asked = reads.filter((e) -> (named || !reads.any((o) -> o - self.size(o) < e && e < o)) && !self.tested_there(e, typing))
+        self.before_writes(asked, g.region, g.test.place, typing, defs)
+    }
+
+    /// Whether the operation at `n` holds only where each of its operands does — a conjunction, as its tier declares.
+    fn conjoins(n: int, typing: SyntaxTyping) -> bool {
+        let key? = self.operator_key(n) else { return false }
+        let role? = typing.tests.get(key) else { return false }
+        match role { .Both -> true, .Present or .Absent or .Either -> false }
+    }
+
+    /// Whether the read at `e` is what a presence test compares with the absence, through nodes each its one operand: a
+    /// test asks the place itself, whatever an earlier one found.
+    fn tested_there(e: int, typing: SyntaxTyping) -> bool {
+        let p? = self.around(e) else { return false }
+        let ops = self.nodes_in(p)
+        let key = self.operator_key(p)
+        let role = if key == null { null } else { typing.tests.get(key!) }
+        if role != null {
+            return (role! is .Present || role! is .Absent) &&
+                ops.length == 2 &&
+                ops.any((o) -> self.absence_through(o, typing))
+        }
+        self.significant(p).length == 1 && self.tested_there(p, typing)
+    }
+
+    /// Where the scope that holds what follows `n` ends: the nearest scope around it holding more than what holds `n`;
+    /// none past `n` where none does.
+    fn rest_of(n: int, scopes: List<int>) -> int {
+        mut s = scopes[n]
+        while s >= 0 && (n + 1..s).all((e) -> e - self.size(e) < n) { s = scopes[s] }
+        if s < 0 { n + 1 } else { s }
+    }
+
+    /// What node `n`'s rule says a test it holds narrows; none where it says nothing.
+    fn narrowing_at(typing: SyntaxTyping, n: int) -> SyntaxNarrowing? {
+        let r? = self.rule_of(n) else { return null }
+        if r >= typing.narrowing.length { return null }
+        typing.narrowing[r]
+    }
+
+    /// The places test node `t` compares with the absence, and whether each holds where present: through a node that
+    /// is its one operand, to an operation of a presence test — an operation that holds only where each operand does
+    /// holding each one's present places, one that fails only where each does each one's absent places.
+    fn tested(t: int, typing: SyntaxTyping, defs: Map<int, int>) -> List<SyntaxTest> {
+        let key? = self.operator_key(t) else { return [] }
+        let ops = self.nodes_in(t)
+        let role? = typing.tests.get(key) else {
+            return if ops.length == 1 { self.tested(ops[0], typing, defs) } else { [] }
+        }
+        if ops.length != 2 { return [] }
+        match role {
+            .Both -> [x for o in ops for x in self.tested(o, typing, defs) if x.present],
+            .Either -> [x for o in ops for x in self.tested(o, typing, defs) if !x.present],
+            .Present -> self.compared(ops, true, typing, defs),
+            .Absent -> self.compared(ops, false, typing, defs),
+        }
+    }
+
+    /// The place one of `ops` reads, where the other is the absence, holding where present as `present` says.
+    fn compared(ops: List<int>, present: bool, typing: SyntaxTyping, defs: Map<int, int>) -> List<
+        SyntaxTest,
+    > {
+        let i? = [0, 1].find((k) -> self.absence_through(ops[1 - k], typing)) else { return [] }
+        let place? = self.place_of(ops[i], typing, defs) else { return [] }
+        [SyntaxTest { place: place, present: present }]
+    }
+
+    /// The place `o` reads: a name, by its definition; a node its rule says reads a place, that name's place then each
+    /// part after it, as written; through a node that is the one thing standing in the last. None where it reads none.
+    fn place_of(o: int, typing: SyntaxTyping, defs: Map<int, int>) -> SyntaxValuePlace? {
+        let d = self.named_through(o, defs)
+        if d != null { return SyntaxValuePlace { definition: d!, parts: [] } }
+        let held = self.significant(o)
+        if self.placed(o, typing) != true { return if held.length == 1 { self.place_of(held[0], typing, defs) } else { null } }
+        let root? = self.place_of(held.first() ?? o, typing, defs) else { return null }
+        let rest = held.drop(1)
+        if rest.any((c) -> self.placed(c, typing) == false) { return null }
+        root with { parts: root.parts.concat(rest.map(self.text_of)) }
+    }
+
+    /// Whether node `c`'s rule says it reads a place here; none where its rule says nothing.
+    fn placed(c: int, typing: SyntaxTyping) -> bool? {
+        let r? = self.rule_of(c) else { return null }
+        if r >= typing.places.length { return null }
+        let p? = typing.places[r] else { return null }
+        (p.when.is_empty() || p.when.any((w) -> self.reaches(c, w))) &&
+            !p.unless.any((u) -> self.reaches(c, u))
+    }
+
+    /// The definition entry `o` reads, through entries each the one thing standing in the last; none where it is no
+    /// reference.
+    fn named_through(o: int, defs: Map<int, int>) -> int? {
+        let d = defs.get(o)
+        if d != null || self.kind(o) < self.rules_from { return d }
+        let held = self.significant(o)
+        if held.length == 1 { self.named_through(held[0], defs) } else { null }
+    }
+
+    /// What `o` holds that is no trivia: its nodes and its other tokens.
+    fn significant(o: int) -> List<int> {
+        [c for c in self.children(o) if self.kind(c) >= self.rules_from || !self.trivia[self.kind(c)]]
+    }
+
+    /// Whether `o` is the language's absence, through nodes each its one operand.
+    fn absence_through(o: int, typing: SyntaxTyping) -> bool {
+        let r? = self.rule_of(o) else { return false }
+        if (typing.absence.get(r) ?? []).any((p) -> self.reaches(o, p)) { return true }
+        let ops = self.nodes_in(o)
+        ops.length == 1 && self.absence_through(ops[0], typing)
+    }
+
+    /// This tree typed by `typing`, each reference read as its definition by `scoping`.
+    fn typed(scoping: SyntaxScoping, typing: SyntaxTyping) -> SyntaxTyped { self.typed_with(scoping, typing, (_name) -> null) }
+
+    /// This tree typed, each reference no scope defines read as the term `outside` gives its name — a declaration of
+    /// another item or file — fresh at each use, so a generic one's variables are each use's own — and each type name
+    /// read as `names` says it stands.
+    fn typed_with(
+        scoping: SyntaxScoping,
+        typing: SyntaxTyping,
+        outside: fn(string) -> SyntaxType?,
+        facts: SyntaxTypeFacts = SyntaxTypeFacts {},
+        resolved: List<SyntaxResolved>? = null,
+    ) -> SyntaxTyped {
+        mut solving = SyntaxSolving {
+            tree: self,
+            terms: terms() with { facts: facts },
+            slots: [],
+            misses: [],
+            vars: Cell.new({}),
+            near: self.near(),
+            outside: outside,
+            owned: self.owned(typing),
+            holders: self.holders(typing),
+            within: typing.within,
+            opaque: typing.opaque,
+            leaving: typing.leaving,
+            unquoted: typing.unquoted,
+            spelling: typing.spelling,
+            pinning: typing.pinning,
+        }
+        solving.slots = [solving.terms.open() for _e in 0..self.count()]
+        for e in 0..self.count() { solving.offer_at(e, typing) }
+        for e in self.errors() { solving.recovered(e) }
+        let found = resolved ?? self.resolved(scoping)
+        let narrowed = self.narrowed(typing, scoping, found)
+        let pinning = typing.pinning.map(!it.is_empty())
+        let pinners = if pinning.any(it) { self.enclosing(pinning) } else { [] }
+        let ruled = if pinning.any(it) { self.enclosing([true for _p in pinning]) } else { [] }
+        for r in found {
+            let at = r.reference.at
+            if r.implicit {
+                solving.joined(at, solving.slots[at], solving.binder(r.definition))
+            } else if r.definition >= 0 && !r.declared && narrowed.contains(at) {
+                solving.declared.set(solving.slots[at], solving.slots[r.definition])
+                solving.narrowings = solving
+                    .narrowings
+                    .concat(
+                        [
+                            SyntaxLater {
+                                at: at,
+                                have: solving.slots[at],
+                                want: solving.slots[r.definition],
+                            },
+                        ],
+                    )
+            } else if r.definition >= 0 && !r.declared {
+                solving.joined(at, solving.slots[at], solving.slots[r.definition])
+            } else {
+                if solving.terms.facts.refused(r.reference.name) {
+                    solving.terms.refuse(solving.slots[at])
+                    continue
+                }
+                let declared? = outside(r.reference.name) else {
+                    solving.unresolved.push(solving.slots[at])
+                    continue
+                }
+                let params: Cell<List<int>> = Cell.new([])
+                let whole = solving.terms.instance_of(declared, params)
+                let holder = pinners.get(at) ?? -1
+                let pinned = holder >= 0 && ruled[at] == holder
+                let read_at = if pinned { holder } else { at }
+                let call = solving.call_of(read_at, typing)
+                let read = if call != null { whole } else { solving.held_whole(whole) }
+                solving.giving(params.get(), facts.given_params(r.reference.name))
+                let named = facts.placed(r.reference.name) ?? head_named(r.reference.name)
+                // a type's name read bare is the type over arguments still open: those are what is written past it
+                let places = if params.get().is_empty() && solving.terms.head(read) == named { solving.terms.arguments(read) } else { params.get() }
+                if pinned { solving.pinned(at, holder, places, typing) }
+                if call != null { solving.seat_names.set(call!, facts.seats(r.reference.name)) }
+                if solving.terms.head(read) == named {
+                    solving.named_reads.push(read)
+                    if facts.shapes(named) != null { solving.type_names.set(read_at, read) }
+                }
+                solving.joined(at, solving.slots[at], read)
+            }
+        }
+        let named = found.map(it.reference.at)
+        for e in narrowed.filter((e) -> !named.contains(e)) {
+            let view = solving.terms.open()
+            solving.views.set(e, view)
+            solving.declared.set(view, solving.slots[e])
+            solving.narrowings = solving
+                .narrowings
+                .concat([SyntaxLater { at: e, have: view, want: solving.slots[e] }])
+        }
+        let written = self.preorder()
+        solving.holding = [solving.constraints_at(e, typing).filter((c) -> solving.applies(e, c)) for e in 0..self.count()]
+        solving.read = solving.reads(written, typing)
+        solving.literals = solving.literals_of()
+        let templated = self.templated(typing)
+        for e in 0..self.count() { if !templated[e] { solving.each(e, .Says, typing.defaults) } }
+        solving.settled(typing.defaults)
+        let order = written.filter(!templated[it])
+        solving.wanted_in(order, typing.defaults)
+        solving.settled(typing.defaults)
+        // A default over arguments settles before a literal's, so a literal meets the seat its container learned.
+        for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> c.defaulted() == null) }
+        solving.settled(typing.defaults)
+        for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> c.defaulted() != null) }
+        solving.settled(typing.defaults)
+        solving.forcing = true
+        solving.settled(typing.defaults)
+        let ambiguous = solving.undecided()
+        let vacant = solving.vacated(typing)
+        solving.refused_waiting()
+        SyntaxTyped {
+            terms: solving.terms,
+            slots: [solving.views.get(e) ?? s for e, s in solving.slots],
+            misses: solving.misses,
+            absent: [SyntaxAbsent {
+                at: a.at,
+                type: solving.terms.voiced(a.slot),
+                of: solving.terms.grounded(a.slot),
+                name: a.name,
+            } for a in solving.absent],
+            unfit: solving.unfit,
+            unrelated: solving.unrelated(),
+            seats: solving.seats,
+            ambiguous: ambiguous,
+            vacant: vacant,
+            offered: solving.offered,
+        }
+    }
+
+    /// For each node, whether it stands inside a template and is no hole's: its text is what the template makes, never a
+    /// value this tree computes, so no constraint holds there — the template's own node and what each hole holds are typed.
+    fn templated(typing: SyntaxTyping) -> List<bool> {
+        let near = self.enclosing([o || typing.unquoted.get(r) ?? false for r, o in typing.opaque])
+        [!self.flagged(e, typing.unquoted) && near[e] >= 0 && self.flagged(near[e], typing.opaque) for e in 0..self.count()]
+    }
+
+    /// Each node's parent among the nodes of rules — one sweep, and none where no constraint reads a holding node.
+    fn holders(typing: SyntaxTyping) -> List<int> {
+        if typing.outer.is_empty() { return [] }
+        self.enclosing([true for _r in typing.rules])
+    }
+
+    /// Each node owning inner parts, and the nodes below it it owns: a held node is the nearest holder's that reads its
+    /// rule's parts, past one that reads others' alone — a fn owns the `return` a `match`'s arms hold. One sweep, and none
+    /// where no rule reads inner parts.
+    fn owned(typing: SyntaxTyping) -> Map<int, List<int>> {
+        if typing.owns.all(it.is_empty()) { return {} }
+        let hole = [typing.unquoted.get(i) ?? false for i in 0..typing.owns.length]
+        let owning = [hole[i] || !o.is_empty() for i, o in typing.owns]
+        let around = SyntaxHolders {
+            owns: typing.owns,
+            hole: hole,
+            near: self.enclosing([o || typing.opaque.get(i) ?? false for i, o in owning]),
+            past: self.enclosing(owning),
+        }
+        let owners = [if self.flagged(n, typing.held) { self.owner_of(n, around) } else { -1 } for n in 0..self.count()]
+        [n for n, o in owners if o >= 0].grouped_by(owners[it])
+    }
+
+    /// The node owning `n`, or -1 for none. A template owns nothing and bounds its owner: what it holds is never its
+    /// holder's, but for what a hole in it holds, whose owner is the hole's.
+    fn owner_of(n: int, around: SyntaxHolders) -> int {
+        let wanted = self.rule_of(n)!
+        mut at = around.near[n]
+        while at >= 0 {
+            let owns = around.owns[self.rule_of(at)!]
+            let hole = self.flagged(at, around.hole)
+            if !hole && owns.contains(wanted) { return at }
+            if !hole && owns.is_empty() { return -1 }
+            at = if hole { around.past[at] } else { around.near[at] }
+        }
+        -1
+    }
+}
+
+/// What climbs from a node to its owner: the rules each rule's node owns, whether a rule's node is a hole, and each node's
+/// nearest holder — an owner, a hole or a template — and its nearest past every template.
+type SyntaxHolders = { owns: List<List<int>>, hole: List<bool>, near: List<int>, past: List<int> }
+
+/// The words a part word names the node beside its own by, and where each stands from it.
+@source
+const BESIDE: Map<string, int> = {"before": -1, "after": 1}
+
+/// Where the node a part word reads stands from its own: beside it where the word is `before.part` or `after.part`.
+/// `seats` with the receiver's — the first — read by `read`, as the value a member is called on fills it.
+fn received(seats: List<int>, read: fn(int) -> int) -> List<int> {
+    if seats.is_empty() { seats } else { [read(seats[0])].concat(seats.drop(1)) }
+}
+
+fn beside_of(word: string) -> int {
+    let words = word.split(".")
+    if words.length == 2 { BESIDE.get(words[0]) ?? 0 } else { 0 }
+}
+
+/// The part a part word names, whichever node it reads.
+fn beside_part(word: string) -> string { if beside_of(word) == 0 { word } else { word.split(".")[1] } }
+
+/// Types being solved over a tree.
+type SyntaxSolving = {
+    tree: SyntaxTree,
+    terms: SyntaxTerms,
+    slots: List<int>,
+    misses: List<SyntaxMiss>,
+    vars: Cell<Map<string, int>>,
+    near: SyntaxNear,
+    /// The term each name no scope defines reads as.
+    outside: fn(string) -> SyntaxType? = (_name) -> null,
+    /// Each slot of a reference no definition and no `outside` answers, left open rather than taught a seat's type.
+    unresolved: List<int> = [],
+    /// The name of each seat of the fn a call calls, by the call's node, where it calls a declaration by its own name: a fn
+    /// value names no seat.
+    seat_names: Map<int, List<string>> = {},
+    /// Each name node that reads a named type's own name, to the term read there: what a call of it converts into.
+    type_names: Map<int, int> = {},
+    /// The term each name node reading a type's own name reads: the receiver a member read off the type, never off a
+    /// value of it, takes.
+    named_reads: List<int> = [],
+    /// Each node owning inner parts, and the nodes of the rules read as inner below it whose nearest owner it is.
+    owned: Map<int, List<int>> = {},
+    /// Each node's parent among the nodes of rules, where a constraint reads one.
+    holders: List<int> = [],
+    /// For each rule, the rules it stands within, by index.
+    within: List<List<int>> = [],
+    /// For each rule, whether its node is a template.
+    opaque: List<bool> = [],
+    /// For each rule, how its node leaves the body around it.
+    leaving: List<SyntaxLeaving> = [],
+    /// For each rule, whether its node is a hole: what it holds stands outside the template around it.
+    unquoted: List<bool> = [],
+    /// For each rule, how its node spells a type.
+    spelling: List<SyntaxSpelling?> = [],
+    /// For each rule, the hops reaching the type arguments its node pins its member read with.
+    pinning: List<List<List<SyntaxPath>>> = [],
+    /// Constraints waiting for a type a member is looked up in.
+    pending: List<SyntaxPending> = [],
+    /// The members the constraint being asked has read, each made an instance once: weighing it, learning whether what it
+    /// reads is known, and holding it all read the same one.
+    instances: Cell<List<SyntaxInstances>> = Cell.new([]),
+    /// Whether the constraint being judged asked what else still waits.
+    asked_others: bool = false,
+    /// Parts spread into a value not yet read to its end.
+    spreading: List<SyntaxSpread> = [],
+    /// Fits whose value is not yet known, each retried once its value is.
+    later: List<SyntaxLater> = [],
+    /// References a test found present, each read as what its definition holds once that is known.
+    narrowings: List<SyntaxLater> = [],
+    /// Each node a test finds present that is no bare name, and the term what holds it reads it as.
+    views: Map<int, int> = {},
+    /// Each term a test finds present, and the term its definition declares: what a question about the value as written,
+    /// never as narrowed, reads.
+    declared: Map<int, int> = {},
+    /// Values not yet known that fill a declared seat, each with that seat: what a fill into the value is checked against.
+    expected: List<SyntaxLater> = [],
+    /// Fills of a value not yet known into a seat not yet known, or only assumed: each an edge its value flows along once
+    /// the value is known, or the seat is for certain — an assumed seat is a sibling's guess and never teaches a value.
+    flows: List<SyntaxLater> = [],
+    /// Fills of a seat not yet known by a value only assumed: each seat follows its value, widened where the value widens.
+    followers: List<SyntaxLater> = [],
+    /// Each type parameter a read left open that its declaration gives a default.
+    givens: List<SyntaxGiven> = [],
+    /// Each literal its rule gives a default: a value of a type of its own, whatever seat it fills.
+    literals: List<SyntaxLiteral> = [],
+    /// Values not yet known that fill a seat a lift reaches: each fitted once known, or made the seat itself where a member
+    /// of it waits and nothing else can tell it.
+    lifting: List<SyntaxLater> = [],
+    /// Each node's constraints that apply there; empty until every name is read, since a guard asks which names are.
+    holding: List<List<SyntaxConstraint>> = [],
+    /// Whether each node's value is read; empty until the solving reads them, every node then read.
+    read: List<bool> = [],
+    /// Whether every constraint still waiting is held as it stands: once nothing more can be learned.
+    forcing: bool = false,
+    /// Whether a side being read speaks what it finds wrong: so while a constraint is held, never while one is only weighed.
+    saying: bool = false,
+    /// What reads the member read being weighed or held: the fn type its call is read as, which chooses among overloads
+    /// a receiver alone cannot (`From<int>` and `From<bool>` for one type); none outside such a read.
+    against: List<int> = [],
+    /// Whether the fill being held judges a value: the type it gives an open seat is blamed on that value.
+    judging: bool = false,
+    /// Whether the last seat a fn type failed to fill failed only by writing where the wanted seat promised not to.
+    unwritable: bool = false,
+    /// Why the last call met placed its arguments at no seats, where it did not.
+    misplaced: SyntaxMisplaced? = null,
+    /// What the last fn type that failed to fill failed by: the seat that took no value handed it.
+    unseated: SyntaxUnseated? = null,
+    /// Seats a forced fill gave a value still unknown: a type learned through an unknown is not judged by a match.
+    unsure: List<SyntaxUnsure> = [],
+    /// Each member read of a type known whole that lacks the member: where, the receiver's slot — spelled once settled —
+    /// and the name.
+    absent: List<SyntaxLacked> = [],
+    /// Each node binding a name implicitly that something reads, and the slot that name's type is.
+    binders: Map<int, int> = {},
+    /// Each member a rule declares of the name its node binds implicitly (`member(binder, "name") = string`).
+    binder_members: List<SyntaxBinderMember> = [],
+    /// Each type a type function was asked of that none of its rows takes.
+    unfit: List<SyntaxUnfit> = [],
+    /// Each relation a lift asks of what fills its seat, judged once solving is done.
+    relating: List<SyntaxRelating> = [],
+    /// Whether the fit being met is of a part a value holds, never of the value itself.
+    beneath: bool = false,
+    /// The place among those handed over of the argument being met; none outside a call.
+    handing: int? = null,
+    /// Each node that fills a seat, and the seat's term: the type a lowering lifts its value into.
+    seats: Map<int, int> = {},
+    /// Each function literal whose binders may take a record's members by name, by its slot's term.
+    offering: Map<int, SyntaxOffer> = {},
+    /// Each function literal that took its one seat's members by name.
+    offered: List<int> = [],
+}
+
+/// A member a rule declares of the name its node binds implicitly: the name's type slot, the member's name and type.
+type SyntaxBinderMember = { binder: int, name: string, ty: int }
+
+/// A fit of the value `have` into the seat `want` at node `at`, waiting for the value to be known: an `answer` fit is a
+/// fn's answer filling the answer wanted, held as `answer_fitted` holds one once the value is known.
+type SyntaxLater = { at: int, have: int, want: int, answer: bool = false }
+
+/// A seat filled while its value was unknown: the unknown values it was filled from, and whether one borrowed the
+/// seat's type.
+type SyntaxUnsure = { seat: int, values: List<int>, borrowed: bool }
+
+/// What node `e` waits on: `have` to meet `want` once it is known.
+fn waiting(e: int, have: int, want: int) -> SyntaxLater { SyntaxLater { at: e, have: have, want: want } }
+
+/// A test of presence: the place it compares with the absence, and whether it holds where present.
+type SyntaxTest = { place: SyntaxValuePlace, present: bool }
+
+/// A place a value stands in: the definition its name reads, then each part read after it, as written.
+type SyntaxValuePlace = { definition: int, parts: List<string> }
+
+impl SyntaxValuePlace {
+    /// Whether it is `other` or holds it: one definition, its parts the first of `other`'s.
+    fn holds(other: SyntaxValuePlace) -> bool {
+        self.definition == other.definition && other.parts.take(self.parts.length) == self.parts
+    }
+}
+
+/// The reads a test finds present, and the first node of the region it holds over.
+export type SyntaxFound = { from: int, reads: List<int> }
+
+/// A test found to hold over a region: what it tests, and the nodes it holds over.
+type SyntaxHeld = { test: SyntaxTest, region: List<int> }
+
+impl SyntaxSolving {
+    /// The node a parse's recovery built around its failure at entry `e` — the nearest rule's node holding it — made the
+    /// type of a refused value: what recovery guessed is no writer's, so nothing that meets it is said; the parse said it.
+    fn recovered(e: int) {
+        mut at = self.tree.around(e)
+        while at != null && self.tree.rule_of(at!) == null { at = self.tree.around(at!) }
+        if at != null { self.terms.refuse(self.slots[at!]) }
+    }
+
+    /// The node of one of the rules `of` that holds `e`: where `e`'s rule stands within rules, the nearest around it of any
+    /// of them, when that is one of `of` — a nearer one shields it; else its parent where that is one; -1 where none is. A
+    /// hole is read where its template stands, so from a hole the walk passes everything up to the template holding it.
+    fn enclosing_of(e: int, of: List<int>) -> int {
+        let around = self.within.get(self.tree.rule_of(e) ?? -1) ?? []
+        let deep = of.any((o) -> around.contains(o))
+        mut h = self.holders.get(e) ?? -1
+        mut holed = false
+        while deep && h >= 0 {
+            let r = self.tree.rule_of(h) ?? -1
+            if holed {
+                holed = !(self.opaque.get(r) ?? false)
+            } else {
+                if around.contains(r) { break }
+                holed = self.unquoted.get(r) ?? false
+            }
+            h = self.holders.get(h) ?? -1
+        }
+        if h >= 0 && of.contains(self.tree.rule_of(h) ?? -1) { h } else { -1 }
+    }
+
+    /// Node `e`'s constraints of pass `pass` that `among` keeps.
+    mut fn each(
+        e: int,
+        pass: SyntaxPass,
+        defaults: List<SyntaxHead>,
+        among: fn(SyntaxConstraint) -> bool = (_c) -> true,
+    ) {
+        let all = self.holding[e]
+        for c in all {
+            if c.pass != pass || !among(c) { continue }
+            if c.declares {
+                self.member_declared(e, c)
+                continue
+            }
+            if c.mark == SyntaxMark.Shares { self.spreading.push(SyntaxSpread { at: e, constraint: c }) } else { self.heard(e, c, defaults) }
+        }
+        if pass == SyntaxPass.Says && !all.any((c) -> self.says_itself(e, c)) { self.passed_through(e) }
+    }
+
+    /// Node `e`, which says nothing of its own type, as its one operand's type — as it lowers as that operand; nothing
+    /// where it holds none or several, or is a template.
+    mut fn passed_through(e: int) {
+        if self.opaque.get(self.tree.rule_of(e) ?? -1) ?? false { return }
+        let ops = self.sided(e, SyntaxSide.Operands)
+        if ops.length != 1 { return }
+        for l in self.sided(e, SyntaxSide.Itself) { self.joined(e, l, ops[0]) }
+    }
+
+    /// The operands of node `e`: the nodes it holds.
+    fn operands(e: int) -> List<int> { self.tree.nodes_in(e) }
+
+    /// Constraint `c` held at node `e`: every term of its left made one with every term of its right, a right that applies a
+    /// type function applied anew for each. A left that stands for no term holds nothing, and its right is never asked.
+    mut fn held(e: int, c: SyntaxConstraint, defaults: List<SyntaxHead>) {
+        if self.joins_unread(e, c) { return }
+        self.against = []
+        self.saying = true
+        let lefts = self.sided(e, c.left)
+        if lefts.is_empty() {
+            self.against = []
+            self.saying = false
+            return
+        }
+        if c.right is .Member { self.against = lefts }
+        let rights = self.sided(e, c.right)
+        self.against = []
+        self.saying = false
+        let placed = self.placed(e, c.left)
+        for i, l in lefts {
+            let anew = i > 0 && c.right is .Applied
+            if anew { self.instances.set([]) }
+            let met = if anew { self.sided(e, c.right) } else { rights }
+            for r in met {
+                when {
+                    c.pass == SyntaxPass.Defaults -> self.default_given(e, l, r, defaults)
+                    c.mark == SyntaxMark.Shares -> self.shared(e, l, r, defaults)
+                    c.mark == SyntaxMark.Matches -> self
+                        .joined(e, self.read_as(self.as_declared(l), r, true), r)
+                    c.fills() -> {
+                        let at = placed.get(i)
+                        let calls = c.mark == SyntaxMark.Reads &&
+                            at != null &&
+                            self.terms.head(r) == FN
+                        self.judging = c.judged
+                        self
+                            .filled(
+                                if c.mark == SyntaxMark.Reads { e } else { at ?? e },
+                                if calls { self.taught(e, self.converting(at!, l), r) } else { l },
+                                r,
+                                c.mark == SyntaxMark.Reads,
+                                c.right.seats(),
+                                self.member_word(e, c.left),
+                            )
+                        self.judging = false
+                    }
+                    c.right.calls_member() && self.terms.head(l) == FN && self.terms.head(r) == FN -> self.member_met(e, l, r, self.member_word(e, c.right))
+                    _ -> self.joined(e, l, r)
+                }
+            }
+        }
+    }
+
+    /// The fn `member`, named `word`, the call of the node `e` reads, met with what the call's own arguments made of it, `call`: it
+    /// fills it, as any fn called fills its call, and `call` is that member after.
+    mut fn member_met(e: int, call: int, member: int, word: string) {
+        self.filled(self.member_call(e) ?? e, member, call, true, true, word)
+        self.terms.rehoused(call, member)
+    }
+
+    /// `have` filling the seat `want`, a clash said at `e` — read as `want` reads it where `reads` — with the
+    /// name `member` of the member `have` is, where it is one.
+    mut fn filled(
+        e: int,
+        have: int,
+        want: int,
+        reads: bool = false,
+        seats: bool = false,
+        member: string = "",
+    ) {
+        if seats && !reads && !self.seats.has(e) { self.seats.set(e, want) }
+        let m = self.fitted(e, if reads { self.read_as(have, want) } else { have }, want, seats)
+        self.missed(e, if m == null { m } else { m! with { member: member } })
+    }
+
+    /// The member a side reads, by name: none where it reads no member.
+    fn member_word(e: int, s: SyntaxSide) -> string {
+        match s { .Member(_receiver, name, _called) -> self.words(e, name).first() ?? "", _ -> "" }
+    }
+
+    /// Whether `s` is an absence and nothing more: a nullable whose value is still to be learned — what `null` is.
+    fn is_absence(s: int) -> bool { self.terms.head(s) == NULLABLE && self.terms.head(self.terms.arguments(s)[0]) == null }
+
+    /// The term `t` as written: what its definition declares where a test found it present, else itself.
+    fn as_declared(t: int) -> int {
+        let at = self.terms.root(t)
+        [d for k, d in self.declared if self.terms.root(k) == at].first() ?? t
+    }
+
+    /// What `have` is where it is read as `want`: a named type as what it stands over, unless `want` is that name. A
+    /// nullable is what it holds only where `asked`: a pattern asks whether its value is there, and a read of one that may be
+    /// absent has nothing to read.
+    fn read_as(have: int, want: int, asked: bool = false) -> int {
+        let w = self.terms.head(want)
+        let seen = self.terms.seen(have, w)
+        let held = asked && self.terms.head(seen) == NULLABLE && w != NULLABLE
+        let shaped = if held { self.terms.seen(self.terms.arguments(seen)[0], w) } else { seen }
+        if w == FN { self.seats_read(shaped) } else { shaped }
+    }
+
+    /// What the node `at`, its term `have`, is where a call reads it as a fn: a named type's own name, a fn from its shape
+    /// to it; `have` itself at any other node, a value of that type among them.
+    fn converting(at: int, have: int) -> int {
+        if self.type_names.is_empty() { return have }
+        let t? = self.tree.named_through(at, self.type_names) else { return have }
+        self.terms.made(FN, [self.terms.shaped(t, null), t])
+    }
+
+    /// The fn `f` as a call fills it: each seat that may write read as what it marks; `f` itself where none is marked.
+    fn seats_read(f: int) -> int {
+        if self.terms.head(f) != FN { return f }
+        let args = self.terms.arguments(f)
+        let seats = args.take(args.length - 1)
+        if seats.all((s) -> self.unwritten(s) == s) { return f }
+        self.terms.made(FN, seats.map(self.unwritten).concat(args.drop(args.length - 1)))
+    }
+
+    /// The seat `s` as an argument fills it: what it marks where it may write — through a nullable, whose mark stands on
+    /// what it holds (`mut T?` is `(mut T)?`) — else itself.
+    /// What `v` holds where its head is one of `marks`, else `v` itself.
+    fn unmarked_one(v: int, marks: List<SyntaxHead>) -> int {
+        let h? = self.terms.head(v) else { return v }
+        if marks.contains(h) { self.terms.arguments(v)[0] } else { v }
+    }
+
+    fn unwritten(s: int) -> int {
+        let marks = [m! for m in [self.terms.facts.writing, self.terms.facts.stated] if m != null]
+        if marks.is_empty() { return s }
+        let unmarked = (v: int) -> self.unmarked_one(v, marks)
+        let held = unmarked(s)
+        if held != s { return held }
+        if self.terms.head(s) != NULLABLE { return s }
+        let inner = self.terms.arguments(s)[0]
+        let opened = unmarked(inner)
+        if opened == inner { return s }
+        self.terms.made(NULLABLE, [opened])
+    }
+
+    /// `have` fitted into `want`. A seat a fill gave its first type was only ASSUMED to be it, so a nullable filling it
+    /// later widens it (`[x, null]` and `[null, x]` alike are `T?`) — the join on the nullable lattice, whatever the order.
+    /// The seat takes a copy of the value's constructor, never the value's own slot, so widening the seat leaves the value
+    /// as it is; a value of a type every value fills makes the join that type. An absence fills the nearest nullable — `null`
+    /// in a `T??` seat is a `T?`, in a nullable still to be learned it says nothing of it — and a named type whose shape is
+    /// nullable.
+    /// What is not yet known fills a nullable seat, or one a lift reaches, as it is — the seat
+    /// says nothing of whether it is lifted; a nullable seat holds what is not nullable by what it holds when present, a
+    /// lift's seat what the lift lifts, and one constructor fills another of its name argument by argument; every other
+    /// pair is one type. The two whole types, where they do not fit.
+    /// Only a seat the source declares (`declared`) checks a value learned later against itself; a rule's own type
+    /// takes the value as it is. A value assumed stays so: a seat checks it, never settles it.
+    /// A value not yet known waits to fill a seat only assumed, as one not yet known: that seat never teaches the value.
+    /// A seat a value only assumed fills follows it (`follows`), filled again where the value widens — the nullable seat
+    /// itself, never what it holds, where the value fills it by what it holds when present.
+    mut fn fitted(e: int, have: int, want: int, declared: bool = true, follows: bool = true) -> SyntaxMismatch? {
+        let open = self.terms.is_assumed(have)
+        let m = self.fit(e, have, want, declared, follows)
+        if open { self.terms.assume(have) }
+        if open && follows { self.follow(e, have, want) }
+        m
+    }
+
+    /// The seat `want` following `have`, a value only assumed that fills it: filled again wherever `have` widens, whatever
+    /// the fill found them to be — so a join hears an arm that turns nullable after the join first met it, in any order.
+    mut fn follow(e: int, have: int, want: int) {
+        let w = waiting(e, have, want)
+        if !self.followers.contains(w) { self.followers = self.followers.concat([w]) }
+    }
+
+    /// What `fitted` does, the value's assumption aside.
+    mut fn fit(e: int, have: int, want: int, declared: bool, follows: bool) -> SyntaxMismatch? {
+        if self.terms.is_refused(have) || self.terms.is_refused(want) { return self.terms.unified(have, want) }
+        if self.empty_union(have) { return null }
+        let h = self.terms.head(have)
+        let w = self.terms.head(want)
+        let writing = self.terms.facts.writing
+        if writing != null && h == writing && w != writing { return self.fit(e, self.terms.arguments(have)[0], want, declared, follows) }
+        if writing != null && w == writing && h != null && h != writing {
+            return self.fit(e, have, self.terms.arguments(want)[0], declared, follows) ?? self.terms.met(have, want) with { writes: true }
+        }
+        let stated = self.terms.facts.stated
+        if stated != null && h == stated && w != stated { return self.fit(e, self.terms.arguments(have)[0], want, declared, follows) }
+        if stated != null && w == stated && h != null && h != stated {
+            return self.fit(e, have, self.terms.arguments(want)[0], declared, follows)
+        }
+        let gathered = self.terms.facts.gathered
+        if gathered != null && w == gathered!.seat { return self.gathered_fit(e, have, want, gathered!, declared, follows) }
+        if w == null {
+            let seat = self.expected.find((x) -> self.terms.root(x.have) == self.terms.root(want))
+            if seat != null { return self.checked(e, have, want, seat!) }
+        }
+        if h == NULLABLE && w != null && w != NULLABLE && self.terms.is_assumed(want) {
+            self.terms.widened(want)
+            self.followed(want)
+            return self.fitted(e, have, want, declared)
+        }
+        if h != null &&
+            w != null &&
+            h != w &&
+            w != NULLABLE &&
+            self.terms.is_assumed(want) &&
+            self.joined_through(h!, want) {
+            return self.fitted(e, have, want, declared)
+        }
+        if h != null && w != null && (h == UNION || w == UNION || h != w) && self.joins(have, want) {
+            let added = self.members_of(have).filter((a) -> !self.member_named(want, a))
+            let held = if self.terms.head(want) == UNION { self.terms.arguments(want) } else { [self.terms.moved_out(want)] }
+            self.terms.rehoused(want, self.terms.made(UNION, held.concat(added)))
+            return null
+        }
+        if w == UNION && h != null { return self.united(e, have, want, declared) }
+        if h == NULLABLE && w == NULLABLE && self.is_absence(have) {
+            let inner = self.terms.arguments(want)[0]
+            if self.terms.head(inner) == NULLABLE { return self.fitted(e, have, inner, declared) }
+            if self.terms.head(inner) == null { return self.deferred(e, have, want) }
+        }
+        if h == NULLABLE &&
+            w != null &&
+            w != NULLABLE &&
+            self.is_absence(have) &&
+            self.terms.facts.shapes(w!) != null {
+            return self.fitted(e, have, self.terms.shaped(want, null), declared)
+        }
+        if self.waits(have, want) { return self.waited(e, have, want, declared, false) }
+        if w == NULLABLE && h != NULLABLE {
+            return self.fitted(e, have, self.terms.arguments(want)[0], declared, false)
+        }
+        let lift = if w != null && h != w { self.lift_into(w!) } else { null }
+        if lift != null && h == null && (!lift!.direct || lift!.holds != "" && self.is_literal(have)) {
+            self.lifting = self.lifting.concat([waiting(e, have, want)])
+            return null
+        }
+        if lift != null && h == null { return self.terms.unified(have, want) }
+        if lift != null { return self.lifted(e, have, want, lift!) }
+        if w == null && h != null {
+            let m = self.terms.unified(self.terms.made(h, self.terms.arguments(have)), want)
+            self.terms.assume(want)
+            if self.judging { self.terms.filled_by(want, e) }
+            return m
+        }
+        if h == null &&
+            !self.forcing &&
+            (w == null && self.terms.root(have) != self.terms.root(want) ||
+                w != null && self.terms.is_assumed(want)) {
+            self.flows = self.flows.concat([waiting(e, have, want)])
+            return null
+        }
+        if h == w &&
+            self.terms.arguments(have).is_empty() &&
+            (self.terms.is_assumed(want) || self.terms.is_assumed(have)) { return null }
+        if h != w || self.terms.arguments(have).is_empty() { return self.terms.unified(have, want) }
+        let inner = self.terms.arguments(want)[0]
+        if h == NULLABLE && self.terms.head(inner) == null { return self.fitted(e, self.terms.arguments(have)[0], inner, declared) }
+        let into = self.lift_into(w!)
+        if into != null && !into!.direct && self.lifts_whole(have, want, into!) { return self.lifted(e, have, want, into!) }
+        if into != null && !into!.direct && !self.forcing && self.lift_open(have, want, into!) {
+            self.lifting = self.lifting.concat([waiting(e, have, want)])
+            return null
+        }
+        if h == FN {
+            let haves = self.terms.arguments(have)
+            let wants = self.terms.arguments(want)
+            self.unwritable = false
+            self.misplaced = null
+            self.unseated = null
+            return if self.fn_fitted(e, have, haves, wants) { null } else { self.terms.met(have, want) with { writes: self.unwritable, unseated: self.unseated, misplaced: self.misplaced } }
+        }
+        self.parts_fitted(e, have, want, h!, declared)
+    }
+
+    /// Each seat the value `s` filled while only assumed, filled again by what it is now: widened as it was.
+    mut fn followed(s: int) {
+        let root = self.terms.root(s)
+        for f in self.followers.filter((f) -> self.terms.root(f.have) == root) { self.missed(f.at, self.fitted(f.at, f.have, f.want)) }
+    }
+
+    /// `have` filling `want`, a value whose declared seat is the one `x` waits on: checked against the seat, never its
+    /// siblings, and `want` then, where the seat is known, what fills it while that is unknown or is what the seat holds —
+    /// assumed, so a later arm may widen it, and widened at once where `want` is a fn's answer, as `answer_fitted` widens
+    /// one — else the seat's type.
+    mut fn checked(e: int, have: int, want: int, x: SyntaxLater) -> SyntaxMismatch? {
+        let seat = x.want
+        let held = self.lone_head(seat)
+        let m = self.fitted(e, have, seat)
+        let h = self.terms.head(have)
+        if m == null && held != null && h == null {
+            let _ = self.terms.unified(want, have)
+            return null
+        }
+        if m == null && held != null && h == held {
+            let _ = self.terms.unified(self.terms.made(h!, self.terms.arguments(have)), want)
+            self.terms.assume(want)
+            if x.answer {
+                self.terms.widened(want)
+                self.followed(want)
+            }
+            return null
+        }
+        let _ = self.terms.unified(want, seat)
+        m
+    }
+
+    /// Where a lift reaches the constructor `head` from any type, the assumed seat `want` re-housed as what the lift lifts
+    /// into, what it held the lifted value — the join through the lift: `string` and then a `Result<string, E>` join as
+    /// the `Result`. Whether it was.
+    fn joined_through(head: SyntaxHead, want: int) -> bool {
+        let l? = self.lift_into(head) else { return false }
+        let from? = match l.from.term() { .Var(name) -> name, _ -> null } else { return false }
+        let vars: Cell<Map<string, int>> = Cell.new({from: self.terms.moved_out(want)})
+        self.terms.rehoused(want, self.terms.instance(l.into.term(), vars))
+        true
+    }
+
+    /// The first lift into the constructor `head`; none where nothing lifts into it.
+    fn lift_into(head: SyntaxHead) -> SyntaxLift? { self.terms.facts.lifts.find(it.into.head() == head) }
+
+    /// `have` filling the gathering seat `want`: as one of what it gathers, as a run of them, or as nothing at all.
+    mut fn gathered_fit(e: int, have: int, want: int, g: SyntaxGathered, declared: bool, follows: bool) -> SyntaxMismatch? {
+        let one = self.terms.arguments(want)[0]
+        if self.terms.head(have) != g.many || self.terms.head(one) == g.many { return if self.terms.head(have) == g.none { null } else { self.fit(e, have, one, declared, follows) } }
+        let run = self.terms.made(g.many, [one])
+        if self.terms.agrees(have, run) || self.fit(e, self.terms.arguments(have)[0], one, declared, follows) != null { self.fit(e, have, run, declared, follows) } else { null }
+    }
+
+    /// Whether `have`, of `want`'s own constructor with parts still to be learned, may fill `want` as it is or lifted
+    /// through `l` into it, what `l` lifts from being of that constructor too — a `Result` filling a `Result` whose ok side
+    /// is a `Result` — so which it does waits until those parts are known.
+    fn lift_open(have: int, want: int, l: SyntaxLift) -> bool {
+        let at = l.into.args().index_of(l.from)
+        if at < 0 || !self.holds_unknown(have) || !self.terms.agrees(have, want) { return false }
+        let from = self.terms.arguments(want)[at]
+        self.terms.head(from) != null && self.terms.agrees(have, from)
+    }
+
+    /// Whether the fit `l`, waiting on a lift, can be decided now: its value is known, past every part that leaves the
+    /// lift open.
+    fn lift_ripe(l: SyntaxLater) -> bool {
+        if !self.told(l.have) { return false }
+        let w? = self.terms.head(l.want) else { return true }
+        let into? = self.lift_into(w) else { return true }
+        into.direct || !self.lift_open(l.have, l.want, into)
+    }
+
+    /// How `have` fills `want` through the lift `l` into its constructor: `want` made what `l` lifts into — a clash where
+    /// its arguments cannot be — and `have` filling what `l` lifts from.
+    mut fn lifted(e: int, have: int, want: int, l: SyntaxLift) -> SyntaxMismatch? {
+        let vars: Cell<Map<string, int>> = Cell.new({})
+        if self.terms.unified(self.terms.instance(l.into.term(), vars), want) != null { return self.terms.met(have, want) }
+        if l.holds != "" { self.relating.push(SyntaxRelating { at: e, relation: l.holds, have: have, of: self.terms.arguments(want).first() ?? want }) }
+        self.fitted(e, have, self.terms.instance(l.from.term(), vars))
+    }
+
+    /// Each relation a lift asked that the facts refuse, by the types solving gave both sides.
+    fn unrelated() -> List<SyntaxUnrelated> {
+        [SyntaxUnrelated {
+            at: r.at,
+            relation: r.relation,
+            type: self.terms.voiced(r.have),
+            of: self.terms.voiced(r.of),
+            given: r.given,
+        } for r in self.relating if self.terms.facts.related(r.relation, self.terms.grounded(r.have), self.terms.grounded(r.of)) == false]
+    }
+
+    /// A fn's answer `have` filling the answer wanted `want`: an answer only assumed — learned from a body, as a lambda's
+    /// is — widened first where `want` is a nullable, so the body fills the nullable and the fn answers as its seat wants.
+    mut fn answer_fitted(e: int, have: int, want: int) -> SyntaxMismatch? {
+        if self.waits(have, want) { return self.waited(e, have, want, true, true) }
+        let h = self.terms.head(have)
+        if self.terms.is_assumed(have) &&
+            h != null &&
+            h != NULLABLE &&
+            self.terms.head(want) == NULLABLE {
+            self.terms.widened(have)
+            self.followed(have)
+        }
+        self.fitted(e, have, want)
+    }
+
+    /// Whether a fn of seats and answer `haves` fills one of `wants`: each seat wanted fills the seat it meets — a seat
+    /// takes, so it is filled the other way — and the answer fills the answer wanted; a fn with seats past those wanted
+    /// fills it only where each of them is defaulted.
+    mut fn fn_fitted(e: int, have: int, haves: List<int>, wants: List<int>) -> bool {
+        let offer = self.offer_of(have)
+        if offer != null && self.offers_into(offer!, haves, wants) { return self.offer_fitted(e, offer!, haves, wants) }
+        if wants.any((w) -> self.named_seat(w) != null) || self.spreads_fixed(haves, wants) { return self.named_fitted(e, haves, wants) }
+        let seats = haves.length - 1
+        let given = wants.length - 1
+        let rest = (0..seats).find((i) -> self.terms.head(haves[i]) == SPREAD)
+        let fixed = rest ?? seats
+        let spread = if rest == null { (0..given).find((i) -> self.terms.head(wants[i]) == SPREAD) } else { null }
+        if spread != null { return self.spread_fitted(e, haves, wants, spread!) }
+        if rest == null && given > seats { return false }
+        if !haves
+            .take(fixed)
+            .drop(given)
+            .all((s) -> self.terms.head(s) == self.terms.facts.defaulted) { return false }
+        for i in 0..if given < fixed { given } else { fixed } {
+            if !self.seated(e, wants[i], haves[i], i, i) { return false }
+        }
+        for i in fixed..given {
+            if !self.rest_fitted(e, wants[i], haves[rest!], i, rest!) { return false }
+        }
+        self.answered(e, haves, wants)
+    }
+
+    /// Whether the answer of a fn of `haves` fills that of `wants`, no seat to blame where it does not.
+    mut fn answered(e: int, haves: List<int>, wants: List<int>) -> bool {
+        let fits = self.answer_fitted(e, haves.last()!, wants.last()!) == null
+        if !fits { self.unseated = null }
+        fits
+    }
+
+    /// The function literal `e`, where its rule names binders it may take a record's members by: filed by its slot's term,
+    /// with each binder's name, so a fill of it can ask.
+    mut fn offer_at(e: int, typing: SyntaxTyping) {
+        let hops = typing.offers.get(self.tree.rule_of(e) ?? -1) ?? []
+        if hops.is_empty() { return }
+        let binders = hops
+            .fold([e], (nodes: List<int>, paths) -> [c for n in nodes for c in self.reached(n, paths)])
+        self
+            .offering
+            .set(
+                self.slots[e],
+                SyntaxOffer {
+                    at: e,
+                    binders: binders,
+                    names: binders.map((b) -> self.tree.text_of(b)),
+                },
+            )
+    }
+
+    /// The literal whose type `have` is, where its binders may take a record's members by name.
+    fn offer_of(have: int) -> SyntaxOffer? {
+        let root = self.terms.root(have)
+        [o for k, o in self.offering if self.terms.root(k) == root].first()
+    }
+
+    /// Whether the literal `o`, of seats and answer `haves`, takes the members of the one seat of `wants` by name: no
+    /// binder a type written, and each binder naming a member of that seat's type — or, of two binders or more where the
+    /// type is known whole, one at least, the rest then absent members. A literal naming nothing takes no member of a record.
+    fn offers_into(o: SyntaxOffer, haves: List<int>, wants: List<int>) -> bool {
+        if wants.length != 2 || haves.length - 1 != o.names.length { return false }
+        if haves.take(o.names.length).any((s) -> self.terms.head(s) != null) { return false }
+        let head? = self.terms.head(wants[0]) else { return false }
+        if o.names.is_empty() { return self.terms.facts.record(head) }
+        let named = o.names.filter((n) -> self.terms.facts.members(head, n).any(it.property)).length
+        named == o.names.length ||
+            o.names.length > 1 && named > 0 && self.terms.facts.complete(head)
+    }
+
+    /// The literal `o`, of seats and answer `haves`, filling the one seat of `wants` by its members: each binder the
+    /// member it names, and its answer the answer wanted. The literal is a function of that one seat after.
+    mut fn offer_fitted(e: int, o: SyntaxOffer, haves: List<int>, wants: List<int>) -> bool {
+        let head = self.terms.head(wants[0])!
+        for i, n in o.names {
+            if self.terms.facts.members(head, n).any(it.property) {
+                if self.fitted(e, self.member_of(e, wants[0], n, false), haves[i]) != null { return false }
+            } else if !self.absent.any(it.at == o.binders[i]) {
+                self.absent.push(SyntaxLacked { at: o.binders[i], slot: wants[0], name: n })
+            }
+        }
+        if self.answer_fitted(e, haves.last()!, wants.last()!) != null { return false }
+        if !self.offered.contains(o.at) { self.offered.push(o.at) }
+        self.terms.rehoused(self.slots[o.at], self.terms.made(FN, [wants[0], haves.last()!]))
+        true
+    }
+
+    /// The parameters `params` of one read, each `given` a default kept with the type it is given.
+    mut fn giving(params: List<int>, given: Map<int, SyntaxType>) {
+        for at, t in given { if at < params.length { self.givens.push(SyntaxGiven { slot: params[at], params: params, type: t }) } }
+    }
+
+    /// Each parameter still open once every value has said its type taking the type it is given, once each; whether any did.
+    mut fn given_taken() -> bool {
+        let open = self.givens.filter((g) -> self.terms.head(g.slot) == null)
+        self.givens = []
+        for g in open { let _ = self.terms.unified(g.slot, self.terms.instance_of(g.type, Cell.new(g.params))) }
+        !open.is_empty()
+    }
+
+    /// Each literal, the term its default types: the left of each default that holds, a list's over what it lists as a number's.
+    mut fn literals_of() -> List<SyntaxLiteral> {
+        [SyntaxLiteral { slot: s, head: c.default_head() } for e in 0..self.tree.count() for c in self.holding[e] if c.pass == SyntaxPass.Defaults for s in self.sided(e, c.left)]
+    }
+
+    /// Whether `s` stands for a literal, its type still to be taken.
+    fn is_literal(s: int) -> bool { self.literals.any((l) -> self.terms.root(l.slot) == self.terms.root(s)) }
+
+    /// The fn the term `f` holds as a value holds it: a seat taking the rest of a call's arguments (`*<List<T>>`) takes that
+    /// list itself, since only a call of the fn by its own name gathers one; any other term itself.
+    fn held_whole(f: int) -> int {
+        if self.terms.head(f) != FN ||
+            !self.terms.arguments(f).any((s) -> self.terms.head(s) == SPREAD) { return f }
+        self
+            .terms
+            .made(
+                FN,
+                self
+                    .terms
+                    .arguments(f)
+                    .map(
+                        (s) -> if self.terms.head(s) == SPREAD { self.terms.arguments(s)[0] } else { s },
+                    ),
+            )
+    }
+
+    /// The call that calls the name read at `at`, or pinned there: the node after it, or after a node of no other token,
+    /// that reads the one before it as a fn it calls; none where the name is read as a value, as in parentheses.
+    fn call_of(at: int, typing: SyntaxTyping) -> int? {
+        mut n = at
+        while true {
+            let next = self.near.after_of(n).first()
+            if next != null {
+                let of? = self.tree.rule_of(next!) else { return null }
+                let calls = typing.rules[of]
+                    .any(
+                        (c) -> c.left is .Preceding &&
+                            c.mark == SyntaxMark.Reads &&
+                            self.applies(next!, c),
+                    )
+                return if calls && self.tree.span_of(n) == self.tree.span_of(at) { next } else { null }
+            }
+            if !self.near.before_of(n).is_empty() { return null }
+            n = self.tree.around(n) ?? -1
+            if n < 0 { return null }
+        }
+        null
+    }
+
+    /// The call that calls the member read at `e`: `e` itself where its own rule reads the member as a fn, else the node
+    /// after it.
+    fn member_call(e: int) -> int? {
+        if self.holding[e].any((c) -> c.left is .Member && c.mark == SyntaxMark.Reads) { return e }
+        self.near.after_of(e).first()
+    }
+
+    /// Whether the argument `have`, in the place `given`, fills the rest seat `seat` (`*<List<T>>`), in the place `at`: a spread (`*<…>`) whole, else one element.
+    mut fn rest_fitted(e: int, have: int, seat: int, given: int, at: int) -> bool {
+        if self.terms.head(have) == SPREAD { return self.seated(e, have, seat, given, at) }
+        let element = self.terms.arguments(self.terms.arguments(seat)[0]).first() ?? self
+            .terms
+            .open()
+        self.seated(e, have, element, given, at)
+    }
+
+    /// A literal's slot `slot` given its default `given`: taken where nothing decided it, filled where what decided it is
+    /// that type, a named type the literal fills as its shape, a union holding it or a name for it, a nullable whose held
+    /// type takes it, or one a lift reaches; said at `e` where it is any other type the facts know — a type parameter among
+    /// them, which no one literal is; a named type not known here is not said, a literal filling one. A nullable default (`null`) meeting a type that is
+    /// not nullable WIDENS it — `[1, null]` holds `int?` — which a union of types cannot state, so it is never said.
+    /// A literal still unknown where it fills a rule's own nullable first meets what that holds, as the other side is; one
+    /// a declared nullable of a named type waits for, itself or through the join it fills, is of that name, which it fills
+    /// as its shape.
+    mut fn defaulted(e: int, slot: int, given: int, defaults: List<SyntaxHead>) {
+        let head? = self.terms.head(slot) else {
+            let root = self.terms.root(slot)
+            let met? = self
+                .later
+                .find((l) -> self.terms.root(l.have) == root && self.told(self.present(l.want))) else {
+                let named = self.named_awaited(root, given)
+                if named.length > 1 { return self.undivided(e, slot, given, named) }
+                self.joined(e, slot, named.first() ?? given)
+                return if !named.is_empty() { self.defaulted(e, slot, given, defaults) }
+            }
+            self.later = self.later.filter(it != met)
+            self.joined(e, slot, self.present(met.want))
+            return self.defaulted(e, slot, given, defaults)
+        }
+        if head == self.terms.head(given) {
+            let offer = self.offer_of(slot)
+            if offer != null &&
+                self.offers_into(offer!, self.terms.arguments(given), self.terms.arguments(slot)) {
+                let _ = self
+                    .offer_fitted(e, offer!, self.terms.arguments(given), self.terms.arguments(slot))
+                return
+            }
+            self.checked_by(given, slot)
+            return self.filled(e, given, slot)
+        }
+        if self.terms.head(given) == NULLABLE { return }
+        let shape = self.terms.shaped(slot, null)
+        if shape != slot { return self.defaulted(e, shape, given, defaults) }
+        if self.lift_into(head) != null { return self.filled(e, given, slot) }
+        if self.terms.is_refused(slot) { return }
+        if head == NULLABLE {
+            let held = self.terms.arguments(slot)[0]
+            return if self.terms.head(held) != null { self.defaulted(e, held, given, defaults) }
+        }
+        if head == UNION {
+            let named = self.terms.arguments(slot).any((m) -> self.terms.seen(m, null) != m && self.terms.head(self.terms.seen(m, null)) == self.terms.head(given))
+            if self.member_named(slot, given) || !named { self.filled(e, given, slot) }
+            return
+        }
+        if defaults.contains(head) || head == FN || self.terms.facts.known(head) { self.missed(e, self.terms.met(given, slot)) }
+    }
+
+    /// Each value the value `root` fills by a fill still waiting.
+    mut fn joins_filled(root: int) -> List<int> {
+        let fills = self.pending.filter((p) -> p.constraint.mark == SyntaxMark.Fills)
+        [self.terms.root(w) for p in fills if self.sided(p.at, p.constraint.left).any((s) -> self.terms.root(s) == root) for w in self.sided(p.at, p.constraint.right)]
+            .concat([self.terms.root(l.want) for l in self.later if self.terms.root(l.have) == root])
+    }
+
+    /// The default `given` checked against the seat `slot` it meets, of its own constructor: each argument it leaves open
+    /// made the seat's in its place, so what the seat names is never inferred — the rest of it still fills the seat. A fn's
+    /// seat left open holds what the wanted seat marks, never the mark: a seat that may write takes a value that does not.
+    fn checked_by(given: int, slot: int) {
+        let seat = self.terms.arguments(self.seats_read(slot))
+        for i, a in self.terms.arguments(given) { if self.terms.head(a) == null && i < seat.length { let _ = self.terms.unified(a, seat[i]) } }
+    }
+
+    /// The terms `nodes` hold, each as what holds it reads it.
+    fn held_by(nodes: List<int>) -> List<int> { [self.views.get(c) ?? self.slots[c] for c in nodes] }
+
+    /// The node each term of side `s` at `e` is the type of, where the side names nodes — a part, an operand — so a value
+    /// that does not fill its seat is said where it stands; none for any other side. A read is said where it reads.
+    fn placed(e: int, s: SyntaxSide) -> List<int> {
+        match s {
+            .Part(paths) -> self.reached(e, paths),
+            .Operands -> self.operands(e),
+            .Left -> self.operands(e).take(1),
+            .Right -> self.operands(e).drop(self.operands(e).length - 1),
+            .Preceding -> self.near.before_of(e),
+            .Inner(of, paths) -> self.inner(e, of, paths),
+            .Seat(value, _name) -> self.placed(e, value),
+            .Itself or .Written or .WrittenPart(_) or .Binder or .Outer(_) or .Term(_) or .Formed(_, _, _) or .Member(_, _, _) or .Applied(_, _) -> [],
+        }
+    }
+
+    /// The nodes `paths` reaches in each node of the rule `of` that node `e` owns.
+    fn inner(e: int, of: int, paths: List<SyntaxPath>) -> List<int> {
+        [c for n in self.owned.get(e) ?? [] if self.tree.rule_of(n) == of for c in self.reached(n, paths)]
+    }
+
+    /// The terms side `s` stands for at node `e`: each of a part's nodes, none where the part is absent.
+    mut fn sided(e: int, s: SyntaxSide) -> List<int> {
+        match s {
+            .Part(paths) -> self.held_by(self.reached(e, paths)),
+            .Itself -> [self.slots[e]],
+            .Written -> [self.written(e)],
+            .WrittenPart(paths) -> [self.written(n) for n in self.reached(e, paths)],
+            .Binder -> [b for b in [self.binders.get(e)] if b != null].map(it!),
+            .Outer(of) -> [self.slots[h] for h in [self.enclosing_of(e, of)] if h >= 0],
+            .Term(t) -> [self.terms.instance(t, self.vars, "${e}")],
+            .Operands -> self.held_by(self.operands(e)),
+            .Left -> self.held_by(self.operands(e).take(1)),
+            .Right -> self.held_by(self.operands(e).drop(self.operands(e).length - 1)),
+            .Preceding -> self.held_by(self.near.before_of(e)),
+            .Formed(t, names, paths) -> [self.terms.instance(t, self.vars, "${e}", self.binding(e, names, paths))],
+            .Member(receiver, name, called) -> self.members_named(e, receiver, name, called),
+            .Applied(function, arg) -> self.applied_over(e, function, arg),
+            .Seat(value, name) -> self.seat_worn(e, value, name),
+            .Inner(of, paths) -> self.held_by(self.inner(e, of, paths)),
+        }
+    }
+
+    /// The type the text of node `e` writes, as its file names each type — a parameter as the binder over `e` binds it:
+    /// refused where it names one no declaration the program reads names, so what meets it is said nowhere — the name
+    /// is said where it is written. A value's head that leaves an argument off with a default learns it from the value, and
+    /// takes the default where nothing says it.
+    mut fn written(e: int) -> int {
+        let facts = self.terms.facts
+        let t = self
+            .tree
+            .spelled(e, self.spelling, [], facts.parameters)
+            .respelled((n) -> facts.placed_at(e, n) ?? facts.placed(n))
+        let left = self.left_off(e, t)
+        let s = self.terms.instance(t.over(left.keys().map((i) -> SyntaxTermWritten.Var("left off ${i}"))), self.vars, "${e}")
+        if !left.is_empty() { self.giving(self.terms.arguments(s), left) }
+        if t.made().any(self.terms.facts.unseen) { self.terms.refuse(s) }
+        s
+    }
+
+    /// Each argument the head `e`, spelled `t`, leaves off to be learned, by its place, with its default: none where `e` is
+    /// no value's head, where it is an alias, or where one of them has no default, which leaves every one open already.
+    fn left_off(e: int, t: SyntaxTermWritten) -> Map<int, SyntaxType> {
+        let none: Map<int, SyntaxType> = {}
+        if !(self.spelling[self.tree.rule_of(e) ?? 0]?.spells?.learned ?? false) { return none }
+        match t {
+            .Made(name, args) -> {
+                let head = self.terms.facts.homed(name)
+                let given = self.terms.facts.given(head).drop(args.length)
+                if self.terms.facts.aliases(head) != null || given.any(it == null) { return none }
+                mut out: Map<int, SyntaxType> = {}
+                for i, d in given { out.set(args.length + i, d!) }
+                out
+            },
+            rest -> none,
+        }
+    }
+
+    /// What each of `names` stands for at node `e`, as the slots its nodes hold.
+    mut fn binding(e: int, names: List<string>, paths: List<List<SyntaxPath>>) -> Map<
+        string,
+        List<int>,
+    > {
+        mut out: Map<string, List<int>> = {}
+        for i, n in names { out.set(n, self.named_slots(e, n, paths[i])) }
+        out
+    }
+
+    /// The slots `name` stands for at node `e`: a side word's side (`it`, `before`), a part its nodes by `paths`.
+    mut fn named_slots(e: int, name: string, paths: List<SyntaxPath>) -> List<int> {
+        let side? = SIDE_WORDS.get(name) else { return self.held_by(self.reached(e, paths)) }
+        self.sided(e, side)
+    }
+
+    /// The nodes the parts `paths` reach at node `e`.
+    fn reached(e: int, paths: List<SyntaxPath>) -> List<int> { [c for p in paths for c in self.tree.along(e, p, self.near)] }
+
+    /// The scheme a reference at `at` was read with, its parameters `params` by place, each made one with the type
+    /// argument written at that place where the rule node `holder` that holds the reference pins them — one written
+    /// past the scheme's parameters pins nothing.
+    mut fn pinned(at: int, holder: int, params: List<int>, typing: SyntaxTyping) {
+        let hops = typing.pinning.get(self.tree.rule_of(holder) ?? -1) ?? []
+        if hops.is_empty() { return }
+        let written = hops
+            .fold(
+                [holder],
+                (nodes: List<int>, paths) -> [c for n in nodes for c in self.reached(n, paths)],
+            )
+        for i, t in written { if i < params.length { self.joined(t, params[i], self.written(t)) } }
+    }
+
+    /// The words `name` names at `e`.
+    fn words(e: int, name: SyntaxMemberName) -> List<string> {
+        match name {
+            .Part(paths) -> self.reached(e, paths).map((n) -> self.tree.text_of(n)),
+            .Word(w) -> [w],
+        }
+    }
+
+    /// `a` and `b` made one, a clash noted at `e`.
+    mut fn joined(e: int, a: int, b: int) { self.missed(e, self.terms.unified(a, b)) }
+
+    /// Each member read still waiting once nothing more can be learned whose receiver, known, fits more than one member of
+    /// its name: the read and its receiver refused, so nothing guesses which member runs.
+    mut fn undecided() -> List<SyntaxAmbiguous> {
+        let found = [u for p in self.pending for side in [p.constraint.left, p.constraint.right] for m in side.member_reads() for u in self.overloaded(p.at, m)]
+            .distinct_by(it.at)
+        let said = [SyntaxAmbiguous {
+            at: u.at,
+            name: u.name,
+            type: self.terms.spoken(u.receiver),
+            receivers: u.fits.map((f) -> self.terms.voiced(f)),
+            members: u.seats.map(self.terms.voiced_fn),
+        } for u in found]
+        for u in found {
+            self.terms.refuse(self.slots[u.at])
+            self.terms.refuse(u.receiver)
+        }
+        said
+    }
+
+    /// The reads the member side `m` at `e` leaves undecided: each receiver it reads, known, that more than one member of a
+    /// name it names fits.
+    mut fn overloaded(e: int, m: SyntaxSide) -> List<SyntaxUndecided> {
+        match m {
+            .Member(receiver, name, called) -> [SyntaxUndecided {
+                at: e,
+                receiver: r,
+                name: n,
+                fits: fits.map(it.seats[0]),
+                seats: fits.map(it.seats.drop(1)),
+            } for r in self.sided(e, receiver) if self.terms.head(r) != null for n in self.words(e, name) for fits in [self.candidates(r, n, called)] if fits.length > 1],
+            _ -> [],
+        }
+    }
+
+    /// Each node of a vacant rule holding nothing, settled once nothing more can be learned: where no seat taught it more
+    /// than its rule's default and no constraint reads it, it is void — an empty block; where one reads it, it is said
+    /// and refused.
+    mut fn vacated(typing: SyntaxTyping) -> List<int> {
+        let empty = [e for e in 0..self.tree.count() if typing.vacant.get(self.tree.rule_of(e) ?? -1) ?? false &&
+            self.operands(e).is_empty() &&
+            self.unlearned(e, typing)]
+        if empty.is_empty() { return [] }
+        let readers = self.reader_roots()
+        let void = self.terms.made(head_named(VOID), [])
+        let read = empty.filter((e) -> readers.contains(self.terms.root(self.slots[e])))
+        for e in empty.filter((e) -> !read.contains(e)) { self.terms.rehoused(self.slots[e], void) }
+        for e in read { self.terms.refuse(self.slots[e]) }
+        read
+    }
+
+    /// Whether node `e` holds no more than its rule's default teaches: unknown, or the default's constructor over nothing
+    /// known.
+    fn unlearned(e: int, typing: SyntaxTyping) -> bool {
+        let s = self.slots[e]
+        let h? = self.terms.head(s) else { return true }
+        h == self.default_head(e, typing) &&
+            self.terms.arguments(s).all((a) -> self.terms.head(a) == null)
+    }
+
+    /// The constructor the default of node `e`'s rule names; none where it has none.
+    fn default_head(e: int, typing: SyntaxTyping) -> SyntaxHead? {
+        let r? = self.tree.rule_of(e) else { return null }
+        [h! for c in typing.rules[r] for h in [c.default_head()] if h != null].first()
+    }
+
+    /// The root of every term a constraint reads: a reading or matching constraint's left, and each receiver a member read
+    /// reads — what a value's type is asked by.
+    mut fn reader_roots() -> List<int> {
+        [self.terms.root(t) for e in 0..self.tree.count() for c in self.holding[e] for side in c.read_sides() for t in self.sided(e, side)]
+    }
+
+    /// Each constraint still waiting once nothing more can be learned that reads a refused value: every term it names is
+    /// refused too, until no more is — what would have been made of a refused value is one.
+    mut fn refused_waiting() {
+        let waiting = [self.sided(p.at, p.constraint.left).concat(self.sided(p.at, p.constraint.right)) for p in self.pending]
+        mut more = true
+        while more {
+            more = false
+            for terms in waiting {
+                if !terms.any((t) -> self.terms.is_refused(t)) ||
+                    terms.all((t) -> self.terms.is_refused(t)) { continue }
+                for t in terms { self.terms.refuse(t) }
+                more = true
+            }
+        }
+    }
+
+    /// A clash `m` said at `e`, where there is one.
+    /// Whether the nullable seat `want` still learns what it holds: a type variable, which the value it is filled with
+    /// teaches once that value is known.
+    fn learning(want: int) -> bool { self.terms.head(self.terms.arguments(want)[0]) == null }
+
+    /// What `t` is where it is present: what the nullable it is, or a named type stands over, holds; any other type itself.
+    fn present(t: int) -> int {
+        let read = self.terms.seen(t, null)
+        if self.terms.head(read) == NULLABLE { self.terms.arguments(read)[0] } else { t }
+    }
+
+    /// The fit of `have` into `want` at `e`, filed until `have` is known: no clash yet.
+    mut fn deferred(e: int, have: int, want: int) -> SyntaxMismatch? {
+        self.later = self.later.concat([waiting(e, have, want)])
+        null
+    }
+
+    /// The fit of the unknown `have` into the nullable or union `want` at `e` filed until `have` is known, an `answer` fit as
+    /// one: waiting for its value where the nullable `want` still learns what it holds or is only a rule's own seat, not
+    /// `declared`, else expected by the seat it fills — a union always, which never says which of its members a value is.
+    mut fn waited(e: int, have: int, want: int, declared: bool, answer: bool) -> SyntaxMismatch? {
+        let w = waiting(e, have, want) with { answer: answer }
+        if self.terms.head(self.present(want)) != UNION && (!declared || self.learning(want)) {
+            self.later = self.later.concat([w])
+        } else {
+            self.expected = self.expected.concat([w])
+        }
+        null
+    }
+
+    /// The waiting fit `l` held now its value is known: as an answer where it is one.
+    mut fn refitted(l: SyntaxLater) -> SyntaxMismatch? {
+        if l.answer { self.answer_fitted(l.at, l.have, l.want) } else { self.fitted(l.at, l.have, l.want) }
+    }
+
+    /// Whether the waiting fit `l` can be held: its value is known, or it is an absence and its seat says what it holds.
+    fn ripe(l: SyntaxLater) -> bool { self.told(l.have) || self.is_absence(l.have) && !self.learning(l.want) }
+
+    /// Whether `t` says what it holds: its head is known, and a nullable's is too.
+    fn told(t: int) -> bool {
+        let h? = self.terms.head(t) else { return false }
+        h != NULLABLE || self.told(self.terms.arguments(t)[0])
+    }
+
+    /// Whether a part of `t` is still to be learned: an argument, at any depth, whose head is unknown.
+    fn holds_unknown(t: int) -> bool {
+        self.terms.arguments(t).any((a) -> self.terms.head(a) == null || self.holds_unknown(a))
+    }
+
+    /// Every narrowing whose seat is known, and every waiting fit whose value is, held — a value a declared seat waits on
+    /// among them, once known but for parts only the seat can tell, fitted to it: whether any was. And every flow with an
+    /// end known fitted along its edge.
+    mut fn ripened() -> bool {
+        let known = self.narrowings.filter((n) -> self.forcing || self.terms.head(n.want) != null)
+        if !known.is_empty() {
+            self.narrowings = self.narrowings.filter((n) -> !known.contains(n))
+            for n in known { self.joined(n.at, n.have, self.present(n.want)) }
+            return true
+        }
+        let ripe = self.later.filter(self.ripe)
+        if !ripe.is_empty() {
+            self.later = self.later.filter((l) -> !self.ripe(l))
+            for l in ripe { self.missed(l.at, self.refitted(l)) }
+            return true
+        }
+        let seated = self.expected.filter((x) -> self.told(x.have) && self.holds_unknown(x.have))
+        if !seated.is_empty() {
+            self.expected = self.expected.filter((x) -> !seated.contains(x))
+            for x in seated { self.missed(x.at, self.refitted(x)) }
+            return true
+        }
+        let lifted = self.lifting.filter(self.lift_ripe)
+        if !lifted.is_empty() {
+            self.lifting = self.lifting.filter((l) -> !lifted.contains(l))
+            for l in lifted { self.missed(l.at, self.fitted(l.at, l.have, l.want)) }
+            return true
+        }
+        let flowing = self
+            .flows
+            .filter(
+                (f) -> self.terms.head(f.have) != null ||
+                    self.terms.head(f.want) != null && !self.terms.is_assumed(f.want),
+            )
+        if flowing.is_empty() { return false }
+        self.flows = self.flows.filter((f) -> !flowing.contains(f))
+        for f in flowing { self.missed(f.at, self.fitted(f.at, f.have, f.want)) }
+        true
+    }
+
+    /// Whether a constraint still waiting reads a member of `t`: a value whose type only its seat can tell.
+    mut fn asked_of(t: int) -> bool {
+        let at = self.terms.root(t)
+        for p in self.pending {
+            for side in [p.constraint.left, p.constraint.right] {
+                for r in side.receivers() {
+                    if self.sided(p.at, r).any((s) -> self.terms.root(s) == at) { return true }
+                }
+            }
+        }
+        false
+    }
+
+    /// Every flow still open once nothing else can be held, its ends made one.
+    mut fn flowed() {
+        let open = self.flows
+        self.flows = []
+        for f in open { self.missed(f.at, self.fitted(f.at, f.have, f.want)) }
+    }
+
+    /// A clash `m` said at `e`, and `e`'s own type refused: nothing that meets it is said again.
+    mut fn missed(e: int, m: SyntaxMismatch?) {
+        if m == null { return }
+        self.misses.push(SyntaxMiss { at: m!.at ?? e, mismatch: m! })
+        self.terms.refuse(self.slots[e])
+    }
+
+    /// Whether the value a fill at `e` brings is known — a nullable, what it holds too.
+    mut fn value_known(e: int, c: SyntaxConstraint) -> bool { self.sided(e, c.left).any((s) -> self.told(s)) }
+
+    /// Whether a fill at `e` brings only absences: `null` teaches a join that it is nullable and nothing a later arm could
+    /// unsay, so the seat it fills is no guess.
+    mut fn absent_only(e: int, c: SyntaxConstraint) -> bool { self.sided(e, c.left).all((s) -> self.is_absence(s)) }
+
+    /// The members named by the node `n` that the type slot `s` may receive, read: of those whose receiver agrees with
+    /// `s`, the kind `called` asks for — a method where called, a field else — or the other where none is, save a call of a
+    /// type whose members are open, which never stands a field in for a method it cannot see: a read uncalled takes a
+    /// declared method as a value. A union called by one of its member types' names reads that member whole
+    /// (`.IoError(e)` takes an `IoError`); by any other name, what its members name so.
+    fn candidates(s: int, name: string, called: bool) -> List<SyntaxRead> {
+        if self.terms.head(s) == UNION {
+            let whole = [m for m in self.terms.arguments(s) if called && self.terms.head(m)?.name() == name]
+            if !whole.is_empty() { return whole.map((m) -> self.member_whole(m)) }
+            return [c for m in self.terms.arguments(s) for c in self.candidates(m, name, called)]
+        }
+        let head? = self.terms.head(s) else { return [] }
+        let borne = self.terms.arguments(s)
+        if self.terms.facts.bears(head) && borne.length == 1 { return self.candidates(borne[0], name, called) }
+        let fitting = self
+            .read_off(
+                s,
+                self
+                    .instances_of(s, head, name)
+                    .filter((r) -> !r.seats.is_empty() && self.terms.agrees(r.seats[0], s)),
+            )
+        let asked = fitting.filter(it.member.property != called)
+        self
+            .taking(
+                if asked.is_empty() && (!called || !self.terms.facts.open(head)) { fitting } else { asked },
+            )
+    }
+
+    /// Every member named `name` that the type `head`, which the slot `s` holds, declares, an instance of each: the one the
+    /// constraint being asked made before, where it read that member of `s` already.
+    fn instances_of(s: int, head: SyntaxHead, name: string) -> List<SyntaxRead> {
+        let made = self
+            .instances
+            .get()
+            .find((i) -> i.receiver == s && i.name == name && i.head == head)
+        if made != null { return made!.reads }
+        let free = if self.terms.facts.free_members && self.terms.facts.complete(head) { self.outside(name) } else { null }
+        let declared = self.terms.facts.members(head, name)
+        let reads = declared
+            .concat(
+                if free == null || !declared.is_empty() || free!.args().length < 2 { [] } else { [SyntaxMember { ty: free! }] },
+            )
+            .map(
+                (m) -> {
+                    let params: Cell<List<int>> = Cell.new([])
+                    let ty = self.terms.instance_of(m.ty, params)
+                    SyntaxRead {
+                        member: m,
+                        seats: received(self.terms.arguments(ty), self.unwritten),
+                        receiver: s,
+                        params: params.get(),
+                    }
+                },
+            )
+        self.instances.push(SyntaxInstances { receiver: s, head: head, name: name, reads: reads })
+        reads
+    }
+
+    /// Of the members `fitting` the receiver `s` reads, where they hold both kinds, those of its kind: read off the type's
+    /// own name, those of the type; read off a value, those of a value.
+    fn read_off(s: int, fitting: List<SyntaxRead>) -> List<SyntaxRead> {
+        if fitting.all(it.member.on_type) || !fitting.any(it.member.on_type) { return fitting }
+        let named = self.named_reads.any((t) -> self.terms.root(t) == self.terms.root(s))
+        fitting.filter(it.member.on_type == named)
+    }
+
+    /// The member `m` of a union read whole by its type's name: a constructor of the union taking that member as it is.
+    fn member_whole(m: int) -> SyntaxRead {
+        let t = self.terms.grounded(m)
+        SyntaxRead {
+            member: SyntaxMember { ty: made_type(FN, [t, t, t]) },
+            seats: [m, m, m],
+            receiver: m,
+        }
+    }
+
+    /// Whether the left of constraint `c` at `e` is known, a member read weighed against what reads it.
+    mut fn weighed(e: int, c: SyntaxConstraint) -> bool {
+        let before = self.saying
+        self.saying = false
+        self.against = if c.right is .Member { self.sided(e, c.left) } else { [] }
+        self.saying = before
+        let known = self.known(e, c.left) && self.known(e, c.right)
+        self.against = []
+        self.saying = before
+        known
+    }
+
+    /// Whether side `s` at `e` reads no member still undecided: of a receiver not yet known, or among overloads it does
+    /// not yet choose between.
+    mut fn known(e: int, s: SyntaxSide) -> bool {
+        match s {
+            .Member(receiver, name, called) -> self.decided(e, receiver, name, called),
+            .Applied(_function, arg) -> self.known(e, arg) && self.sided(e, arg).all((s) -> self.terms.head(s) != null),
+            .Seat(value, _name) -> self.known(e, value),
+            _ -> true,
+        }
+    }
+
+    /// Whether the member the parts `name` reach at `e` names of each type `receiver` is there is decided: the receiver
+    /// known, and at most one member it may receive — overloads by receiver wait for it to say which.
+    mut fn decided(e: int, receiver: SyntaxSide, name: SyntaxMemberName, called: bool) -> bool {
+        let names = self.words(e, name)
+        for r in self.sided(e, receiver) {
+            if !names.is_empty() && names.all((n) -> self.binder_member(r, n) != null) { continue }
+            if self.terms.head(self.placed_receiver(e, r, receiver)) == null { return false }
+            if names.any((n) -> self.candidates(r, n, called).length > 1) { return false }
+        }
+        true
+    }
+
+    /// The receiver slot `s`, its open type read through the binder over `e`: the bound head the receiver writes,
+    /// made its type, so a type parameter's member reads the bounds its binder gives it.
+    mut fn placed_receiver(e: int, s: int, receiver: SyntaxSide) -> int {
+        if self.terms.head(s) != null { return s }
+        mut found: SyntaxHead? = null
+        for n in self.side_nodes(e, receiver) {
+            if found != null { continue }
+            let t = self.tree.text_of(n)
+            if !t.is_empty() { found = self.terms.facts.placed_at(n, t) }
+        }
+        let head? = found else { return s }
+        let placed = self.terms.made(head, [])
+        let _ = self.terms.unified(s, placed)
+        s
+    }
+
+    /// Every waiting constraint held once it can be, again while one more could: a worklist to its fixed point. Once
+    /// forcing, where nothing waiting can be held, the fills still waiting for a seat are held as they stand — those whose
+    /// value is known first, so a seat learns from a value before a parameter still open takes the default its declaration
+    /// gives it, then two unknowns are made one, and a join's unknown arm last — and the rest asked again. A value a lift
+    /// left open fills its seat as it stands. An unknown no value ever reached, bounded only by a seat — a declared one or
+    /// a rule's own — is that seat's type. What a declared nullable expected is held to it last, once every value has said
+    /// its own type.
+    mut fn settled(defaults: List<SyntaxHead>) {
+        while true {
+            let waiting = self.pending
+            let now = [self.judged(p) for p in waiting]
+            if self.ripened() { continue }
+            if now.any(it) {
+                self.pending = [p for i, p in waiting if !now[i]]
+                for i, p in waiting {
+                    if !now[i] { continue }
+                    self.instances.set([])
+                    self.held(p.at, p.constraint, defaults)
+                }
+                continue
+            }
+            if !self.forcing { return }
+            let able = [i for i, p in waiting if self.forceable(p)]
+            let valued = [i for i in able if self.value_known(waiting[i].at, waiting[i].constraint)]
+            if valued.is_empty() && self.given_taken() { continue }
+            let patient = [i for i in able if !self.awaits_arm(waiting[i].at, waiting[i].constraint)]
+            let forced = when {
+                !valued.is_empty() -> valued
+                !patient.is_empty() -> patient
+                _ -> able
+            }
+            if forced.is_empty() {
+                let asked = [l for l in self.lifting if self.asked_of(l.have)]
+                if !asked.is_empty() {
+                    self.lifting = self.lifting.filter((l) -> !asked.contains(l))
+                    for l in asked { self.missed(l.at, self.terms.unified(l.have, l.want)) }
+                    continue
+                }
+                let seated = self.expected.filter((x) -> self.terms.head(x.have) == null)
+                if !seated.is_empty() {
+                    self.expected = self.expected.filter((x) -> !seated.contains(x))
+                    for x in seated { self.missed(x.at, self.terms.unified(x.have, x.want)) }
+                    continue
+                }
+                let open = self.lifting.filter((l) -> self.told(l.have))
+                if !open.is_empty() {
+                    self.lifting = self.lifting.filter((l) -> !open.contains(l))
+                    for l in open { self.missed(l.at, self.fitted(l.at, l.have, l.want)) }
+                    continue
+                }
+                if !self.flows.is_empty() {
+                    self.flowed()
+                    continue
+                }
+                let standing = self
+                    .lifting
+                    .filter(
+                        (l) -> self.terms.head(l.have) == null &&
+                            !self
+                                .unresolved
+                                .any((u) -> self.terms.root(u) == self.terms.root(l.have)),
+                    )
+                if !standing.is_empty() {
+                    self.lifting = self.lifting.filter((l) -> !standing.contains(l))
+                    for l in standing { self.missed(l.at, self.terms.unified(l.have, l.want)) }
+                    continue
+                }
+                let met = self.expected.filter((x) -> self.told(x.have))
+                if !met.is_empty() {
+                    self.expected = self.expected.filter((x) -> !met.contains(x))
+                    for x in met { self.missed(x.at, self.refitted(x)) }
+                    continue
+                }
+                let unlearned = self.later.filter((l) -> self.terms.head(l.have) == null)
+                if unlearned.is_empty() { return }
+                self.later = self.later.filter((l) -> !unlearned.contains(l))
+                for l in unlearned { self.missed(l.at, self.terms.unified(l.have, l.want)) }
+                continue
+            }
+            self.pending = [p for i, p in waiting if !forced.contains(i)]
+            for i in forced {
+                let p = waiting[i]
+                self.instances.set([])
+                let unknown = !self.value_known(p.at, p.constraint) &&
+                    !self.absent_only(p.at, p.constraint)
+                let values = if unknown {
+                    self
+                        .sided(p.at, p.constraint.left)
+                        .filter(
+                            (v) -> !self.is_absence(v) &&
+                                (self.terms.is_refused(v) || !self.told(v) || self.holds_unknown(v)),
+                        )
+                } else {
+                    []
+                }
+                let seats = if unknown { self.sided(p.at, p.constraint.right) } else { [] }
+                let seat_known = seats.any((s) -> self.told(s))
+                self.held(p.at, p.constraint, defaults)
+                if unknown {
+                    let borrowed = seat_known &&
+                        values
+                            .any(
+                                (v) -> self.told(v) &&
+                                    !self.holds_unknown(v) &&
+                                    !self.terms.is_refused(v),
+                            )
+                    self.unsure = self
+                        .unsure
+                        .concat(
+                            [SyntaxUnsure { seat: s, values: values, borrowed: borrowed } for s in seats],
+                        )
+                }
+            }
+        }
+    }
+
+    /// The members the parts `name` reaches at `e` name, of each type `receiver` is there — methods first where `called`.
+    mut fn members_named(e: int, receiver: SyntaxSide, name: SyntaxMemberName, called: bool) -> List<
+        int,
+    > {
+        [self.member_of(e, self.placed_receiver(e, s, receiver), n, called) for s in self.sided(e, receiver) for n in self.words(e, name)]
+    }
+
+    /// The slot of the name node `e` binds implicitly, made the first time it is read.
+    mut fn binder(e: int) -> int {
+        let held? = self.binders.get(e) else {
+            let fresh = self.terms.open()
+            self.binders.set(e, fresh)
+            return fresh
+        }
+        held
+    }
+
+    /// The member `c` declares of the name node `e` binds implicitly, as its right side is — nothing where nothing
+    /// reads the name.
+    mut fn member_declared(e: int, c: SyntaxConstraint) {
+        let b? = self.binders.get(e) else { return }
+        let named = match c.left {
+            .Member(_receiver, name, _called) -> self.words(e, name),
+            rest -> [],
+        }
+        for n in named {
+            for t in self.sided(e, c.right) { self.binder_members.push(SyntaxBinderMember { binder: b, name: n, ty: t }) }
+            self.terms.waits.changed(self.terms.root(b))
+        }
+    }
+
+    /// The type of the member `name` a rule declares of the implicit name whose type the slot `s` is; none where no rule
+    /// declares one.
+    fn binder_member(s: int, name: string) -> int? {
+        let at = self.terms.root(s)
+        self.binder_members.find((m) -> m.name == name && self.terms.root(m.binder) == at)?.ty
+    }
+
+    /// Where a read of the type slot `s` at `e` finds no member named by the node `n`: an absence said where the facts
+    /// know the type whole and it has no member of that name; the read open either way.
+    mut fn absence(e: int, s: int, name: string) -> int {
+        if self.saying && self.lacked(s, name) { self.absent.push(SyntaxLacked { at: e, slot: s, name: name }) }
+        self.terms.open()
+    }
+
+    /// Whether the type slot `s` is of a type the facts know whole, with no member named `name` — never a refused value's.
+    fn lacked(s: int, name: string) -> bool {
+        let head? = self.terms.head(s) else { return false }
+        !self.terms.is_refused(s) &&
+            self.terms.facts.complete(head) &&
+            self.terms.facts.members(head, name).is_empty()
+    }
+
+    /// Where no member named `name` that the type slot `s` at `e` may receive agrees with it: where the type declares one,
+    /// the first it declares, read as if `s` were its receiver, and `s` met with that receiver said where the read `says`;
+    /// else an absence, the read open.
+    mut fn misfit(e: int, s: int, name: string) -> int {
+        let head? = self.terms.head(s) else { return self.absence(e, s, name) }
+        let declared? = self.terms.facts.members(head, name).first() else { return self.absence(e, s, name) }
+        let seats = self.terms.arguments(self.terms.instance_of(declared.ty))
+        if seats.is_empty() || self.terms.facts.open(head) { return self.absence(e, s, name) }
+        if self.saying && !self.terms.is_refused(s) { self.missed(e, self.terms.met(s, seats[0])) }
+        if declared.property { seats.last()! } else { self.called_as(e, seats, declared) }
+    }
+
+    /// The fn the member `m` read at `e` is called as, `seats` its seats from the receiver on: those after the receiver,
+    /// the call of it naming each as `m` does.
+    mut fn called_as(e: int, seats: List<int>, m: SyntaxMember) -> int {
+        let call = self.member_call(e)
+        if call != null { self.seat_names.set(call!, m.seats.drop(1)) }
+        self.terms.made(FN, seats.drop(1))
+    }
+
+    /// Each type the side `value` stands for at `e`, wearing the name of the seat it fills: the word the parts `name`
+    /// reach. Where the language names no seat's constructor, the value alone.
+    mut fn seat_worn(e: int, value: SyntaxSide, name: SyntaxMemberName) -> List<int> {
+        let values = self.sided(e, value)
+        let seat? = self.terms.facts.seat else { return values }
+        [self.terms.made(seat, [self.terms.made(SyntaxHead.Named(w, []), []), v]) for v in values for w in self.words(e, name)]
+
+    }
+
+    /// What the type function `function` gives of each type the side `arg` stands for at node `e`, each said at the node
+    /// that holds it where the side names nodes, else at `e`.
+    mut fn applied_over(e: int, function: string, arg: SyntaxSide) -> List<int> {
+        let sides = self.sided(e, arg)
+        let at = self.placed(e, arg)
+        [self.applied(if at.length == sides.length { at[i] } else { e }, function, s) for i, s in sides]
+    }
+
+    /// What the type function `function` gives of the type slot `s` at `e`: the first row whose shape agrees with it, or
+    /// with the shape a named type stands for — made one with it, its other side read over the same variables; where
+    /// none does, open — and said where the facts know the type whole, or where it is a nullable no row takes, whose
+    /// shape is the terms' own. A value not yet known that several rows would take is chosen by none: a row is picked
+    /// by the value, never the value by the rows' order.
+    mut fn applied(e: int, function: string, s: int) -> int {
+        let rows = self.terms.facts.functions(function)
+        if self.terms.head(s) == null && rows.length > 1 { return self.terms.open() }
+        for t in [s, self.terms.seen(s, null)] {
+            for row in rows {
+                let vars: Cell<Map<string, int>> = Cell.new({})
+                let from = self.terms.instance(row.from.term(), vars)
+                if !self.terms.agrees(from, t) { continue }
+                let _ = self.terms.unified(from, t)
+                return self.terms.instance(row.to.term(), vars)
+            }
+        }
+        let head = self.terms.head(s)
+        if self.saying &&
+            head != null &&
+            !self.terms.is_refused(s) &&
+            (self.terms.facts.complete(head!) ||
+                head == NULLABLE && !rows.any(it.from.head() == NULLABLE)) { self.unfit.push(SyntaxUnfit { at: e, function: function, type: self.terms.voiced(s) }) }
+        self.terms.open()
+    }
+
+    /// The member named by the node `n` of the type slot `s` holds, its receiver seat made `s`: a property's answer, a
+    /// method's fn of its other seats — of those whose receiver agrees with `s` — overloads by receiver — a
+    /// method first where `called`, a field first otherwise, since a type may have both; open where none agrees, and where the
+    /// receiver is still to be learned.
+    mut fn member_of(e: int, s: int, name: string, called: bool) -> int {
+        let declared = self.binder_member(s, name)
+        if declared != null { return declared! }
+        let found = self.candidates(s, name, called)
+        if self.terms.head(s) == null { return self.terms.open() }
+        let chosen? = found.first() else {
+            return self.shaped_member(e, s, name, called) ?? self.lifted_member(e, s, name, called) ?? self
+                .misfit(e, s, name)
+        }
+        let m = chosen.member
+        let seats = chosen.seats
+        let _ = self.terms.unified(seats[0], chosen.receiver)
+        self.giving(chosen.params, m.given)
+        let hops = self.pinning.get(self.tree.rule_of(e) ?? -1) ?? []
+        if !hops.is_empty() && !m.params.is_empty() {
+            let written = hops
+                .fold(
+                    [e],
+                    (nodes: List<int>, paths) -> [c for n in nodes for c in self.reached(n, paths)],
+                )
+            for i, at in written {
+                if i < m.params.length {
+                    let slot = chosen.params.get(m.params[i]) ?? -1
+                    if slot >= 0 { self.joined(at, slot, self.written(at)) }
+                }
+            }
+        }
+        if m.property { return seats.last()! }
+        let f = self.called_as(e, seats, m)
+        if called { f } else { self.held_whole(f) }
+    }
+
+    /// The member named `name` of the type slot `s` at `e` read from the shape its type declares, where its own members
+    /// name none of that word: a type with a declared shape answers a read its own members lack from its shape, and a
+    /// member neither has is said absent of the type itself. None where it declares no shape, or a member of that name.
+    mut fn shaped_member(e: int, s: int, name: string, called: bool) -> int? {
+        let head? = self.terms.head(s) else { return null }
+        if !self.terms.facts.members(head, name).is_empty() { return null }
+        let shape = self.terms.shaped(s, null)
+        if shape == s { return null }
+        let read = self.member_of(e, shape, name, called)
+        self.absent = [if a.at == e && a.slot == shape { a with { slot: s } } else { a } for a in self.absent]
+        read
+    }
+
+    /// The member named `name` of the type slot `s` at `e`, where `s` was only assumed from what filled it first and a
+    /// lift's type declares the member: `s` widened through that lift — a join still hearing its arms, as a nullable
+    /// widens one. None where `s` is known for certain or no lift's type declares it.
+    mut fn lifted_member(e: int, s: int, name: string, called: bool) -> int? {
+        if !self.terms.is_assumed(s) { return null }
+        let into? = self
+            .terms
+            .facts
+            .lifts
+            .map(it.into.head())
+            .filter(it != null)
+            .map(it!)
+            .find((h) -> !self.terms.facts.members(h, name).is_empty()) else {
+            return null
+        }
+        if !self.joined_through(into, s) { return null }
+        self.member_of(e, s, name, called)
+    }
+}
+
+impl SyntaxTyped {
+    /// The type node `e` holds, written.
+    fn type_of(e: int) -> string { self.terms.spelled(self.slots[e]) }
+
+    /// The constructor node `e` holds; none while it is open.
+    fn head_of(e: int) -> SyntaxHead? { self.terms.head(self.slots[e]) }
+
+    /// Whether node `e` holds a refused value: one a constraint refused, or made of one — said once, never again.
+    fn refused(e: int) -> bool { self.terms.is_refused(self.slots[e]) }
+
+    /// The type of the seat node `e` fills, written; none where it fills none.
+    fn seat_of(e: int) -> string? {
+        let s? = self.seats.get(e) else { return null }
+        self.terms.spelled(s)
+    }
+
+    /// The type node `e` holds, each class still open a parameter.
+    fn type_at(e: int) -> SyntaxType { self.terms.grounded(self.slots[e]) }
+
+    /// The type of the seat node `e` fills; none where it fills none.
+    fn seat_at(e: int) -> SyntaxType? {
+        let s? = self.seats.get(e) else { return null }
+        self.terms.grounded(s)
+    }
+}
+
+// ── voices ──
+
+fn unless_nothing(r: string, part: string) -> string { "in `${r}`, `unless ${part}` names no part of its shape" }
+
+fn inner_no_rule(r: string, owner: string, part: string) -> string { "in `${r}`, `${owner}.${part}` names no rule" }
+
+fn spells_nothing(r: string) -> string { "rule `${r}` is read as a written type, so it spells one: give it `spells`" }
+
+fn no_spelled_part(r: string, field: string, part: string, word: string) -> string {
+    if part == word { "in rule `${r}`, `spells.${field}` names `${part}`, which is no part of it" } else { "in rule `${r}`, `spells.${field}` names `${part}`, whose `${word}` is no part of the rule it reaches" }
+}
+
+fn no_rule_past(r: string, field: string, part: string, word: string) -> string {
+    "in rule `${r}`, `spells.${field}` names `${part}`, but no rule stands at `${word}` to reach through"
+}
+
+fn inner_no_part(r: string, owner: string, part: string) -> string { "in `${r}`, `${owner}.${part}` names no part of `${owner}`" }
+
+fn member_nothing(r: string, name: string) -> string { "in `${r}`, `member(…, ${name})` names no part of its shape" }
+
+/// Each constraint of a rule — `types`, rule by rule — that is not `left = right`, or whose `unless` names no part of
+/// the rule's shape.
+export fn types_refused(
+    names: List<string>,
+    shapes: List<SyntaxShape>,
+    types: List<List<SyntaxWritten>>,
+) -> List<string> {
+    let parts = shapes.map(typed_parts)
+    [why for r in 0..names.length for c in types[r] for why in constraint_faults(names[r], c, parts[r], names, parts)]
+}
+
+/// The words a guard of a rule of `shape` may name: the parts it reads, `operator` where it folds, `binder`, `leaves`.
+fn typed_parts(shape: SyntaxShape) -> List<string> {
+    slots_of(shape)
+        .map(it.name)
+        .concat(if shape.operators().is_empty() { [] } else { [OPERATOR] })
+        .concat([BINDER, LEAVES])
+}
+
+/// What is wrong with the constraint `w` of rule `r`, its parts `own`, among the rules `names` of parts `parts`: a guard
+/// naming no part, and each side naming what is not there; none where it reads.
+fn constraint_faults(
+    r: string,
+    w: SyntaxWritten,
+    own: List<string>,
+    names: List<string>,
+    parts: List<List<string>>,
+) -> List<string> {
+    [unless_nothing(r, u) for u in w.unless.concat(w.when) if !own.contains(beside_part(u))]
+        .take(1)
+        .concat(side_faults(r, w.left, own, names, parts))
+        .concat(side_faults(r, w.right, own, names, parts))
+}
+
+/// What the member name `name` of a constraint of rule `r` names that is not there: a part of no part of `r`; none for
+/// a word, which names itself.
+fn named_faults(r: string, name: SyntaxNameWritten, own: List<string>) -> List<string> {
+    match name {
+        .Part(p) -> if own.contains(p) { [] } else { [member_nothing(r, p)] },
+        .Word(_) -> [],
+    }
+}
+
+/// What the side `s` of a constraint of rule `r` names that is not there: an inner part of no rule or one its rule lacks,
+/// a member read by no part of `r`; none for a term, which names a type.
+fn side_faults(
+    r: string,
+    s: SyntaxSideWritten,
+    own: List<string>,
+    names: List<string>,
+    parts: List<List<string>>,
+) -> List<string> {
+    match s {
+        .Inner(owner, part) -> {
+            if owner == WRITTEN { return if own.contains(part) { [] } else { [inner_no_part(r, owner, part)] } }
+            let i? = names.find_index(it == owner) else { return [inner_no_rule(r, owner, part)] }
+            if parts[i].contains(part) { [] } else { [inner_no_part(r, owner, part)] }
+        },
+        .Member(receiver, name, _method) -> named_faults(r, name, own).concat(side_faults(r, receiver, own, names, parts)),
+        .Applied(_function, arg) -> side_faults(r, arg, own, names, parts),
+        .Seat(value, name) -> named_faults(r, name, own).concat(side_faults(r, value, own, names, parts)),
+        .Term(_) -> [],
+    }
+}
+
+/// The word a side reads a part's own text as a type by: `written.name`.
+const WRITTEN: string = "written"
+
+/// The part a fold's node reads its operator tokens by.
+const OPERATOR: string = "operator"
+
+/// What an operator is keyed by: the rule its fold is, and the kinds of its tokens.
+export type SyntaxOperatorKey = { fold: int, kinds: List<int> }
+
+impl SyntaxSide {
+    /// The rules whose nearest holding node this side reads, itself or as a member's receiver; none for any other side.
+    fn outer_of() -> List<int> {
+        match self {
+            .Outer(of) -> of,
+            .Member(receiver, _name, _called) -> receiver.outer_of(),
+            _ -> [],
+        }
+    }
+
+    /// The rule whose nodes' parts this side reads as inner parts; none for any other side.
+    fn inner_of() -> int? {
+        match self { .Inner(of, _paths) -> of, _ -> null }
+    }
+
+    /// Whether this side is a node's own type — a part, the node, a neighbour, a holder, a binder — never a term written,
+    /// nor what a member or a type function answers.
+    fn of_node() -> bool {
+        match self {
+            .Part(_) or .Itself or .Operands or .Left or .Right or .Preceding or .Inner(_, _) or .Outer(_) or .Binder -> true,
+            .Written or .Term(_) or .Formed(_, _, _) or .WrittenPart(_) or .Member(_, _, _) or .Applied(_, _) or .Seat(_, _) -> false,
+        }
+    }
+
+    /// The member reads this side makes: itself where it reads one, and those of what it reads through.
+    fn member_reads() -> List<SyntaxSide> {
+        match self {
+            .Member(receiver, _name, _called) -> [self].concat(receiver.member_reads()),
+            .Applied(_function, arg) -> arg.member_reads(),
+            .Seat(value, _name) -> value.member_reads(),
+            .Part(_) or .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder -> [],
+        }
+    }
+
+    /// The sides whose members this side reads, nearest first.
+    fn receivers() -> List<SyntaxSide> {
+        match self {
+            .Member(receiver, _name, _called) -> [receiver].concat(receiver.receivers()),
+            .Applied(_function, arg) -> arg.receivers(),
+            .Seat(value, _name) -> value.receivers(),
+            .Part(_) or .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder -> [],
+        }
+    }
+}
+
+impl SyntaxWritten {
+    /// The pass this constraint is held in, `checks` whether its sides ask a part for a type the context names: a default
+    /// last; a fill CHECKS unless it fills `it` or a variable — inference, which says what a node is; an equation checks
+    /// where `checks` says, and says otherwise.
+    fn pass(checks: bool) -> SyntaxPass {
+        when {
+            self.mark == SyntaxMark.Defaults -> .Defaults
+            self.mark.fills() -> if self.right.infers() { .Says } else { .Checks }
+            checks || self.mark == SyntaxMark.Shares -> .Checks
+            _ -> .Says
+        }
+    }
+}
+
+/// A type parameter of a read, `params` that read's own, and the type its declaration gives it.
+type SyntaxGiven = { slot: int, params: List<int>, type: SyntaxType }
+
+/// A member read for a choice: the member, the seats of the fn it is, its receiver's first, and the type it is read of — the
+/// receiver itself, or the member of a union that declares it.
+type SyntaxRead = { member: SyntaxMember, seats: List<int>, receiver: int, params: List<int> = [] }
+
+/// An instance of each member named `name` of the type `head`, which the slot `receiver` holds.
+type SyntaxInstances = { receiver: int, head: SyntaxHead, name: string, reads: List<SyntaxRead> }
+
+/// The words a side names the node by, whatever its rule: itself, its own text read as a type, what stands before it, its
+/// last operand.
+@source
+const SIDE_WORDS: Map<string, SyntaxSide> = {
+    IT: SyntaxSide.Itself,
+    "written": SyntaxSide.Written,
+    "before": SyntaxSide.Preceding,
+    "last": SyntaxSide.Right,
+    BINDER: SyntaxSide.Binder,
+}
+
+/// The word a constraint names its node's implicit binding by, as a side and as a guard.
+const BINDER: string = "binder"
+
+/// The word a guard names its node's leaving by: whether every path through it leaves the body around it.
+const LEAVES: string = "leaves"
+
+/// What a fold's words name of an operation: its operands, the first, the last.
+@source
+const FOLD_SIDES: Map<string, SyntaxSide> = {
+    "operand": SyntaxSide.Operands,
+    "left": SyntaxSide.Left,
+    "right": SyntaxSide.Right,
+}
+
+impl SyntaxSide {
+    /// Whether it names its node's own type, wherever it stands — as itself, inside a term, or as what a member or a
+    /// type function reads.
+    fn names_itself() -> bool {
+        match self {
+            .Itself -> true,
+            .Formed(_, names, _) -> names.contains(IT),
+            .Member(receiver, _, _) -> receiver.names_itself(),
+            .Applied(_, arg) -> arg.names_itself(),
+            .Seat(value, _) -> value.names_itself(),
+            .Part(_) or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder -> false,
+        }
+    }
+
+    /// Whether a value filling it stands in a seat a lowering lays it out for: a node's type, never a type the rule
+    /// writes itself — `left <: A?` joins the two sides of an operation, and stores nothing.
+    fn seats() -> bool {
+        match self { .Term(_) -> false, _ -> true }
+    }
+
+    /// Whether it reads a member a call calls.
+    fn calls_member() -> bool {
+        match self { .Member(_receiver, _name, called) -> called, _ -> false }
+    }
+}
+
+/// The word a constraint names its own node by.
+const IT: string = "it"
+
+/// The constructor `name` over `args`; a variable where `vars` holds it.
+fn term_named(name: string, args: List<SyntaxTermWritten>, vars: List<string>) -> SyntaxTermWritten {
+    if vars.contains(name) { .Var("'${name}") } else { .Made(head_named(name), args) }
+}
+
+/// What is wrong with how `rules` spell types: a rule a constraint reads as a written type, or one a rule that spells
+/// holds as a type of its own, that spells none; and a part a `spells` names that is no part of its rule, or that
+/// reaches through a part no rule stands at.
+export fn unspelled(rules: List<rule>) -> List<string> {
+    let read = [n for r in rules for w in r.types for s in [w.left, w.right] for n in written_rules(r, s)]
+    let held = [n for r in rules if r.spells != null for p in r.spells!.holding() for n in landed(r, p.split("."), rules)]
+    let wanted = read.concat(held).grouped_by(it)
+    [spells_nothing(r.name) for r in rules if r.spells == null && wanted.has(r.name)]
+        .concat(
+            [why for r in rules if r.spells != null for f, p in r.spells!.named() if !p.is_empty() for why in hop_faults(r, f, p, p.split("."), rules)],
+        )
+}
+
+/// The rules the side `s` of a constraint of `r` reads as written types: `r` for `written`, a part's for `written.part`.
+fn written_rules(r: rule, s: SyntaxSideWritten) -> List<string> {
+    match s {
+        .Term(t) -> if t.word() == WRITTEN { [r.name] } else { [] },
+        .Inner(owner, part) -> if owner == WRITTEN { targets(r, part) } else { [] },
+        .Member(receiver, _name, _method) -> written_rules(r, receiver),
+        .Applied(_function, arg) -> written_rules(r, arg),
+        .Seat(value, _name) -> written_rules(r, value),
+    }
+}
+
+/// What the part `word` of `r` may be: the names its slots target.
+fn targets(r: rule, word: string) -> List<string> { [t for slot in slots_of(r.shape) if slot.name == word for t in slot.targets] }
+
+/// The rules `words` land on, the first a part of `r` and each after a part of a rule the one before stands at.
+fn landed(r: rule, words: List<string>, rules: List<rule>) -> List<string> {
+    let word? = words.first() else { return [] }
+    let at = rules.filter((x) -> targets(r, word).contains(x.name))
+    if words.length == 1 { at.map(it.name) } else { [n for x in at for n in landed(x, words.drop(1), rules)] }
+}
+
+/// What is wrong with `words`, the part `field` of `r`'s `spells` names as `part`: a word no part of the rule it is
+/// read in, or one past a part no rule stands at.
+fn hop_faults(r: rule, field: string, part: string, words: List<string>, rules: List<rule>) -> List<
+    string,
+> {
+    let word? = words.first() else { return [] }
+    if targets(r, word).is_empty() { return [no_spelled_part(r.name, field, part, word)] }
+    if words.length == 1 { return [] }
+    let next? = rules.find((x) -> targets(r, word).contains(x.name)) else { return [no_rule_past(r.name, field, part, word)] }
+    hop_faults(next, field, part, words.drop(1), rules)
+}

@@ -1,0 +1,49 @@
+// A package whose generators make what it prints, and which names another package by a path, is the same program asked for by
+// its path from where one stands and by its whole path: made by the compiler this test was made by.
+use generators.{STD_ROOT}
+use image.{STANDS_ALONE}
+use tested.{TestStand, standing}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+/// The package `p` under a fresh directory, its generator `@derive(Show)` and its dependency `@o/lib` at `../lib`.
+fn laid() -> string {
+    let root = "/tmp/avra3-asked-twice-${this_process()}-${now_ms()}"
+    for d in ["lib", "p"] { let _ = make_dirs("${root}/${d}/src") }
+    let files = {
+        "lib/avra.toml": "[package]\nname = \"@o/lib\"\nversion = \"0.0.1\"\n",
+        "lib/src/lib.av": "export fn next(n: int) -> int { n + 1 }\n",
+        "p/avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@o/lib\" = { path = \"../lib\" }\n",
+        "p/src/main.av": "use @o.lib.{next}\nuse @std.derive.{Show}\nuse @std.meta.{derive}\n\n@derive(Show)\ntype Point = { x: int, y: int }\n\nprintln(Point { x: 1, y: next(1) }.show())\n",
+    }
+    for path, text in files { let _ = write_text("${root}/${path}", text) }
+    root
+}
+
+/// What `program` said of `args`, run in `root`, and on its errors where it did not end clean.
+fn ran(at: TestStand, root: string, program: string, args: List<string>) -> string {
+    let t = tool(program) catch e -> { return e.describe().message }
+    let o = (cmd(t, args) with { cwd: root, env: inherited().with_var("PWD", root).with_var(STD_ROOT, at.std) })
+        .outcome() catch e -> { return e.describe().message }
+    if o.exit is .Clean { o.out.stdout.trim() } else { "stopped: ${o.out.stderr.trim()}" }
+}
+
+/// What `p` prints once built whole as `spelled`, from a directory of its own.
+fn printed(spelled: fn(string) -> string) -> string {
+    let root = laid()
+    let image = ran(standing(), root, standing().compiler, ["build", spelled(root), STANDS_ALONE])
+    let said = if image == "${root}/p/build/p" { ran(standing(), root, image, []) } else { "not built: ${image}" }
+    let _ = removed_tree(root)
+    said
+}
+
+spec "a package with a generator and a dependency named by a path" {
+    then "is one program by its path from here and by its whole path" {
+        same(
+            "${printed((_root) -> "p")} | ${printed((root) -> "${root}/p")}",
+            "Point { x: 1, y: 2 } | Point { x: 1, y: 2 }",
+        )
+    }
+}

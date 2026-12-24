@@ -1,0 +1,74 @@
+//! SPREAD INTO SEATS: `area(..o, h: 2)` — a record a call's `..` holds fills each seat named as one of its fields, the
+//! arguments bound in written order and a later one winning a seat, its operand lowered once where it stands, each field
+//! that wins a seat one read of it. A list's `..` is a rest seat's (features/rest_seats).
+//!
+//! COST: one pass over the arguments and one name lookup a field; a field read for each seat a field wins, and none for
+//! one a later argument takes — what writing the named arguments out costs. Keyword binding as CPython binds a frame
+//! (`_PyEval_MakeFrameVector`; `f(**m)`, PEP 448), done once at compile time since a record's fields are known, with
+//! object spread's later-wins order (ECMA-262, CopyDataProperties).
+use @std.ir.{Reg}
+use @std.syntax.{SPREAD, SyntaxType}
+use features.spread.voices.{spread_fieldless, spread_nullable, spread_place_seat, spread_unseated}
+use items.{AvraCause, AvraVoice, avra_shown}
+use field_reads.{AvraLowering as FieldsLowering}
+use layouts.{LIST, avra_layout, avra_seat_stated, avra_seat_writes_through}
+use lowers.{AvraLowering}
+
+/// What fills a seat: the argument at `arg` among a call's, or the field `field` of the record it spreads.
+type AvraSeatSource = { arg: int, field: string? }
+
+/// A call's arguments as its seats take them: each value, and the seat it fills.
+export type AvraSpreadSeated = { xs: List<Reg>, at: List<int> }
+
+export impl AvraLowering {
+    /// The record the argument `a` spreads into named seats; none for any other argument, and for a `..` of a list.
+    fn record_spread(a: int) -> SyntaxType? {
+        let t = self.type_of(a)
+        if t.head() != SPREAD { return null }
+        let r = t.args()[0]
+        if r.head() == LIST { null } else { r }
+    }
+
+    /// The values `xs` of the arguments `given`, placed `at` among seats `seats` named `names`, with each record spread's
+    /// fields placed at the seats named as they are — in written order, a later argument winning a seat. Refused where a
+    /// spread holds no record, or one that may be absent, or a field no seat is named as, or one whose seat takes a place.
+    fn spreads_seated(names: List<string>, seats: List<SyntaxType>, given: List<int>, xs: List<Reg>, at: List<int>) -> AvraSpreadSeated? {
+        if !given.any((a) -> self.record_spread(a) != null) { return AvraSpreadSeated { xs: xs, at: at } }
+        mut won: Map<int, AvraSeatSource> = {}
+        for i, a in given {
+            let r? = self.record_spread(a) else {
+                if at[i] >= 0 { won.set(at[i], AvraSeatSource { arg: i, field: null }) }
+                continue
+            }
+            if self.shape_seen(r).nullable() { return self.unseated(a, spread_nullable(avra_shown(r))) }
+            let fields? = self.fields(r) else { return self.unseated(a, spread_fieldless(avra_shown(r))) }
+            for name in fields.names {
+                let j = names.index_of(name)
+                if j < 0 { return self.unseated(a, spread_unseated(name)) }
+                if avra_seat_writes_through(seats[j]) || avra_seat_stated(seats[j]) { return self.unseated(a, spread_place_seat(name)) }
+                won.set(j, AvraSeatSource { arg: i, field: name })
+            }
+        }
+        let placed = won.keys()
+        let values = [self.seat_source(given, xs, seats, j, won.get(j)!) for j in placed]
+        if values.any(it == null) { null } else { AvraSpreadSeated { xs: values.map(it!), at: placed } }
+    }
+
+    /// No placing: `v` said at the argument `a`, as its typing says it.
+    fn unseated(a: int, v: AvraVoice) -> AvraSpreadSeated? {
+        let _ = self.refuse(a, v with { cause: AvraCause.Follows })
+        null
+    }
+
+    /// The value the source `s` gives the seat `j` of `seats`: the argument as it was handed, or its record's field read.
+    fn seat_source(given: List<int>, xs: List<Reg>, seats: List<SyntaxType>, j: int, s: AvraSeatSource) -> Reg? {
+        let name? = s.field else { return xs[s.arg] }
+        let a = given[s.arg]
+        let r = self.record_spread(a)!
+        let fields? = self.fields(r) else { return self.refuse(a, spread_fieldless(avra_shown(r))) }
+        let t? = fields.type_at(fields.names.index_of(name)) else { return self.unlaid_at(a, r) }
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(a, t) }
+        let v? = self.field_read(a, xs[s.arg], r, name, l) else { return null }
+        self.filled(a, v, seats[j], t)
+    }
+}

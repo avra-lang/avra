@@ -1,0 +1,153 @@
+//! `wisp2 work gate` — one fn body edited in a large package must walk read edges that depend on what the command asked,
+//! not on how large the package is. The package is std-avra's manifest with N and 2N generated declarations that all
+//! read the edited fn; a whole build warms them into the kept frontier, one body edits the fn, and a narrow build counts
+//! the places and edges the engine walked. Edges that grow with the generated declarations mean propagation walks
+//! suspects or old traces instead of the asked path back.
+use @std.cli.{CliResult, Runnable, arg, command, option}
+use @std.engine.work.{EngineWorkDone}
+use @std.io.{make_dirs, read_text, removed_tree, stamp, write_text}
+use @std.path.{joined_path}
+use @std.time.{ms, sleep}
+use commands.steps.{step, told}
+use runs.way.{WispKind, WispWay, compiler, standing_compiler}
+
+/// How many generated declarations the smaller package holds; the other holds twice as many.
+const GATE_N: int = 32
+
+/// Where the gate lays its copies and stores, from the tree's root.
+const WORK: string = "build/work-gate"
+
+export command work {
+    description: "Does a command's work stay with what it asked?"
+    options: [compiler]
+    args: [asks]
+    run: WorkCmd {}
+}
+
+export arg asks {
+    description: "what to do: gate"
+    variadic: true
+}
+
+type WorkCmd = {}
+
+impl Runnable for WorkCmd {
+    fn run(args: CliResult) -> int {
+        let asks = args.args_of("asks")
+        let action = asks.get(0) ?? "gate"
+        if action != "gate" {
+            eprintln("wisp2 work: unknown `${action}`; try gate")
+            return 2
+        }
+        let by = match WispWay.named(args, WispKind.Development) {
+            .Ok(w) -> w,
+            .Err(why) -> {
+                eprintln("wisp2 work: ${why}")
+                return 2
+            },
+        }
+        let by = match standing_compiler(by.tree, by.compiler) {
+            .Ok(chosen) -> by with { compiler: chosen },
+            .Err(why) -> {
+                eprintln("wisp2 work: ${why}")
+                return 2
+            },
+        }
+        told(
+            "work gate",
+            "one body edit walks the asked path, not the package's size",
+            () -> gated(by),
+        )
+    }
+}
+
+/// What one side of the gate counted.
+export type GateSide = { size: int, places: int, edges: int }
+
+/// The gate over both sizes: `GATE_N` generated declarations and twice that.
+fn gated(by: WispWay) -> Result<string, string> {
+    let base = joined_path(by.tree, WORK)
+    let _ = removed_tree(base)
+    let _ = make_dirs(base) catch { fail "${base} could not be made" }
+    let one = step("at ${GATE_N}", () -> side_ran(by, GATE_N))?
+    let two = step("at ${GATE_N * 2}", () -> side_ran(by, GATE_N * 2))?
+    let _ = removed_tree(base)
+    judged_sides(one, two)
+}
+
+/// Whether `one` and `two` show no growth in the read edges walked by the edited build.
+export fn judged_sides(one: GateSide, two: GateSide) -> Result<string, string> {
+    let said = "${one.size} declarations: ${one.places} places, ${one.edges} read edges; ${two.size} declarations: ${two.places} places, ${two.edges} read edges"
+    if one.edges <= 0 || two.edges <= 0 { fail "the gate walked no read edge: ${said}" }
+    if two.edges > one.edges { fail "the edit's verify walk grew with the package: ${said}" }
+    .Ok("work gate: an edit's walk stays flat — ${said}")
+}
+
+/// One side laid, warmed with all generated declarations asked, one fn body edited, then the narrow entry built.
+fn side_ran(by: WispWay, size: int) -> Result<GateSide, string> {
+    let root = "${WORK}/n${size}"
+    let package = "${root}/std-avra"
+    let probe = "${root}/probe"
+    let store = "${root}/store"
+    laid_side(by, package, probe, size)?
+    let way = by with { kind: WispKind.Whole }
+    let target = joined_path(by.tree, "${package}/src/work_probe_target.av")
+    // a young file carries no stamp, so the warm build would hold it by nothing: wait for its stamp to settle
+    mut waited = 0
+    while stamp(target) == null && waited < 100 {
+        sleep(ms(50))
+        waited = waited + 1
+    }
+    let _ = way.gate_built(probe, "src/tests/all.av", store)?
+    let text = read_text(target) catch { fail "${target} could not be read" }
+    let _ = write_text(target, text.replace("n + 1", "n + 2")) catch { fail "${target} could not be written" }
+    let done = way.gate_built(probe, "src/tests/one.av", store)? ?? EngineWorkDone {
+        work: [],
+        instructions: null,
+        peak_octets: 0,
+    }
+    by.gate_rested(store)
+    .Ok(GateSide { size: size, places: done.walked_places, edges: done.walked_edges })
+}
+
+/// The copy of std-avra's manifest, the edited target and generated declarations, and the probe package with its two
+/// entries.
+fn laid_side(by: WispWay, package: string, probe: string, size: int) -> Result<bool, string> {
+    let pkg = joined_path(by.tree, package)
+    let src = joined_path(pkg, "src")
+    let _ = make_dirs(src) catch { fail "${src} could not be made" }
+    let manifest = read_text(joined_path(by.tree, "packages/std-avra/avra.toml")) catch {
+        fail "packages/std-avra/avra.toml could not be read"
+    }
+    let _ = write_text(
+        joined_path(pkg, "avra.toml"),
+        manifest.replace("@std/avra", "@x/avra").replace("src/avra.av", "src/work_probe_target.av"),
+    ) catch { fail "${package}/avra.toml could not be written" }
+    let _ = write_text(
+        joined_path(src, "work_probe_target.av"),
+        "export fn work_probe_target(n: int) -> int { n + 1 }\n",
+    ) catch { fail "the gate's target could not be written" }
+    let calls = (0..size).map((i) -> "work_probe_gen_${i}()").join(" + ")
+    let gens = (0..size)
+        .map((i) -> "export fn work_probe_gen_${i}() -> int { work_probe_target(${i}) }\n")
+        .join("")
+    let _ = write_text(
+        joined_path(src, "work_probe_gen.av"),
+        "use work_probe_target.{work_probe_target}\n\n${gens}\nexport fn work_probe_all() -> int { ${calls} }\n",
+    ) catch { fail "the gate's generated declarations could not be written" }
+    let tests = joined_path(probe, "src/tests")
+    let _ = make_dirs(tests) catch { fail "${tests} could not be made" }
+    let _ = write_text(
+        joined_path(probe, "avra.toml"),
+        "[package]\nname = \"work-probe\"\nversion = \"0.0.1\"\ndescription = \"the work gate's program\"\n\n[bin]\nname = \"work-probe\"\npath = \"src/tests/one.av\"\n\n[dependencies]\n\"@x/avra\" = { path = \"../std-avra\" }\n",
+    ) catch { fail "the probe manifest could not be written" }
+    let _ = write_text(
+        joined_path(tests, "all.av"),
+        "use @x.avra.work_probe_gen.{work_probe_all}\nprintln(\"\${work_probe_all()}\")\n",
+    ) catch { fail "the gate's whole entry could not be written" }
+    let _ = write_text(
+        joined_path(tests, "one.av"),
+        "use @x.avra.work_probe_target.{work_probe_target}\nprintln(\"\${work_probe_target(1)}\")\n",
+    ) catch { fail "the gate's narrow entry could not be written" }
+    .Ok(true)
+}

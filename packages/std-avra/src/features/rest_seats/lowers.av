@@ -1,0 +1,45 @@
+//! REST SEATS' LOWERING: a `..rest: List<T>` seat takes the rest of a call's arguments as one list, in order — each
+//! argument written there an element, each `..xs` its elements joined in, none at all an empty list. The list is made
+//! once with room for the elements written, and a spread grows it by the runtime's amortized doubling.
+//!
+//! COST: one list per call reaching a rest seat; O(arguments) instructions, O(elements) at run time.
+use @std.ir.{Reg}
+use @std.syntax.{SPREAD, SyntaxType}
+use converted.{AvraLowering as ConvertedLowering}
+use layouts.{avra_element, avra_element_type, avra_layout, avra_unmarked}
+use lowers.{AvraLowering}
+
+export impl AvraLowering {
+    /// The seat of `seats` that takes the rest of a call's arguments; none where none does.
+    fn rest_seat(seats: List<SyntaxType>) -> int? { (0..seats.length).find((j) -> avra_unmarked(seats[j]).head() == SPREAD) }
+
+    /// The seat an argument placed at `j` of `seats` is lowered for: none at or past a rest seat, whose list is packed
+    /// from what each argument there answers.
+    fn seat_lowered_for(seats: List<SyntaxType>, j: int) -> SyntaxType? {
+        let rest = self.rest_seat(seats)
+        if rest != null && j >= rest! { null } else { seats.get(j) }
+    }
+
+    /// The list the rest seat `seat` takes at the call `e`: each of the arguments `given`, valued `xs`, placed by `at` at
+    /// the rest seat `rest` or past it, in order — an element, or a `..` whose list is joined in.
+    fn rest_packed(e: int, seat: SyntaxType, rest: int, given: List<int>, xs: List<Reg>, at: List<int>) -> Reg? {
+        let list = avra_unmarked(seat).args()[0]
+        let l? = avra_layout(list, self.laying) else { return self.unlaid_at(e, list) }
+        let elem? = avra_element(list, self.laying) else { return self.unlaid_at(e, list) }
+        let taken = [i for i, j in at if j >= rest]
+        let joined = taken.filter((i) -> self.type_of(given[i]).head() == SPREAD)
+        let made = self.list_made(l, elem, self.word(taken.length - joined.length))
+        let wanted = avra_element_type(list, self.laying)
+        for i in taken {
+            if joined.contains(i) {
+                let own = avra_element_type(self.type_of(given[i]).args()[0], self.laying)
+                if !self.items_joined(given[i], xs[i], own, wanted, made) { return null }
+            } else {
+                let held? = (if wanted == null { xs[i] } else { self.filled(given[i], xs[i], wanted!) }) else { return null }
+                let v? = self.laid_as(given[i], held, elem) else { return null }
+                self.laid_in(e, made, v)
+            }
+        }
+        made
+    }
+}

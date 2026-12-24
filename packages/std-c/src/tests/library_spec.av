@@ -1,0 +1,263 @@
+// What a package's objects make: an archive a link pulls from, a library a run opens, the names they define.
+use @std.engine.engine.{engine}
+use library.{CLinkage, library_of}
+use package.{defined_twice}
+use @std.io.{text_at}
+use @std.test.{facts, same}
+use symbols.{strong_on}
+use tests.support.{Place, ran, real}
+
+/// A place of two files, `f` calling `g`.
+fn two(name: string) -> Place {
+    let p = real(name)
+    p
+        .c(
+            "src/c/a.c",
+            "int g(int);\nint f(int x) { return g(x); }\nstatic int hidden(int x) { return x; }\nint uses(void) { return hidden(1); }\n",
+        )
+    p.c("src/c/b.c", "int g(int x) { return x * 2; }\nint data = 3;\n")
+    p
+}
+
+/// Where the package's library stands, asked by one process with the package standing at `root`; "" where none was
+/// made.
+fn library(p: Place, linkage: CLinkage, root: string = "") -> string {
+    ctx engine = p.engine(root)
+    match p.package(p.way()).library(linkage) { .Ok(l) -> l.path, .Err(_) -> "" }
+}
+
+/// The names the package defines, asked by one process; absent where nothing read an object.
+fn defines(p: Place) -> List<string>? {
+    ctx engine = p.engine()
+    p.package(p.way()).defines()
+}
+
+/// What the package is refused for of the names its files define, asked by one process; "" where nothing.
+fn twins(p: Place) -> string {
+    ctx engine = p.engine()
+    let said? = defined_twice([p.package(p.way())]) else { return "" }
+    said.describe().message
+}
+
+/// A C file whose object holds `octets` of its own under `name`.
+fn wide(name: string, octets: int) -> string { "char ${name}[${octets}] = { 1 };\n" }
+
+/// Every file beside the one at `path` gone, and it: what the store keeps in files of their own is lost.
+fn files_gone(path: string) { let _ = ran("find", [path.substring(0, path.length - 33), "-type", "f", "-delete"]) }
+
+/// A file's octets, as a digest.
+fn sum(path: string) -> string { (ran("shasum", [path]) ?? path).split(" ").first() ?? "" }
+
+spec "c/library" {
+    given "an archive" {
+        then "a program links by it" {
+            let p = two("archive")
+            p
+                .writes(
+                    "main.c",
+                    "#include <stdio.h>\nint f(int);\nint main(void) { printf(\"%d\", f(21)); return 0; }\n",
+                )
+            let _ = ran(
+                "clang",
+                ["${p.at}/main.c", library(p, CLinkage.Linked), "-w", "-o", "${p.at}/main"],
+            )
+            ran("${p.at}/main", []) == "42"
+        }
+        then "a package holding no C file is refused, naming itself, and no archive is made" {
+            let p = real("hollow")
+            ctx engine = p.engine()
+            match p.package(p.way()).library(CLinkage.Linked) {
+                .Err(.Empty(name, _, _)) -> name == "p" && library(p, CLinkage.Linked) == "",
+                _ -> false,
+            }
+        }
+        then "a name two packages define is refused, naming both; one C keeps for its compiler is not, nor a static one" {
+            let p = two("twice")
+            p
+                .writes(
+                    "q/src/c/a.c",
+                    "int __of_both(void) { return 1; }\nstatic int g(int x) { return x; }\nint h(void) { return g(1); }\n",
+                )
+            p.c("src/c/d.c", "int __of_both(void) { return 2; }\n")
+            ctx engine = p.engine()
+            ctx.engine.place("q", "${p.at}/q")
+            let q = p.package(p.way()) with { name: "q" }
+            let before = defined_twice([p.package(p.way()), q])
+            p.writes("r/src/c/a.c", "int f(int x) { return x; }\n")
+            ctx.engine.place("r", "${p.at}/r")
+            let after = defined_twice([p.package(p.way()), q, q with { name: "r" }])
+            before == null &&
+                after != null &&
+                after!.describe().message.starts_with("`p` and `r` each define `f` in C")
+        }
+        then "a name two files of one package define is refused, naming both; a weak one, or one of a file alone, is not" {
+            let p = two("twin")
+            p
+                .c(
+                    "src/c/c.c",
+                    "__attribute__((weak)) int g(int x) { return x; }\nstatic int f(int x) { return x; }\nint c(void) { return f(1); }\n",
+                )
+            let before = twins(p)
+            p.c("src/c/d.c", "int g(int x) { return x + 1; }\n")
+            facts(
+                {
+                    "a weak one gives way": before == "",
+                    "the two are named": twins(p).starts_with("`src/c/b.c` and `src/c/d.c` of `p` each define `g` in C"),
+                },
+            )
+        }
+        then "a file that defines `main` is refused, named; a static one of its own is not" {
+            let p = two("main_own")
+            p
+                .c(
+                    "src/c/c.c",
+                    "static int main(void) { return 0; }\nint c(void) { return main(); }\n",
+                )
+            let before = twins(p)
+            p.c("src/c/d.c", "int main(void) { return 0; }\n")
+            facts(
+                {
+                    "a static one is its file's": before == "",
+                    "the file is named": twins(p).starts_with("`src/c/d.c` of `p` defines `main` in C"),
+                },
+            )
+        }
+        then "the file that defines a name is told from the one that asks for it" {
+            let p = two("who")
+            ctx engine = p.engine()
+            let c = p.package(p.way())
+            same(
+                [c.defining("g"), c.asking("g"), c.asking("f")].map(it ?? "none").join(" "),
+                "src/c/b.c src/c/a.c none",
+            )
+        }
+        then "it is found standing" {
+            let p = two("archive_again")
+            library(p, CLinkage.Linked) == library(p, CLinkage.Linked)
+        }
+        then "the same objects in another checkout over the store are the same archive, and nothing is compiled" {
+            let p = two("checkout")
+            let here = library(p, CLinkage.Linked)
+            p.writes("there/src/c/a.c", text_at("${p.at}/p/src/c/a.c") ?? "")
+            p.writes("there/src/c/b.c", text_at("${p.at}/p/src/c/b.c") ?? "")
+            let before = p.compiles()
+            here != "" &&
+                library(p, CLinkage.Linked, "${p.at}/there") == here &&
+                p.compiles() == before
+        }
+        then "the same C under another store is the same bytes, whatever the hour" {
+            let p = two("hour_a")
+            let a = sum(library(p, CLinkage.Linked))
+            let _ = ran("sleep", ["1.1"])
+            let q = two("hour_b")
+            a == sum(library(q, CLinkage.Linked)) && a.length == 40
+        }
+        then "other C is another archive" {
+            let p = two("other")
+            let a = library(p, CLinkage.Linked)
+            p.c("src/c/b.c", "int g(int x) { return x * 3; }\n")
+            a != library(p, CLinkage.Linked)
+        }
+        then "its blob and its objects' lost, one process asked again makes them all again" {
+            let p = two("lost")
+            p.c("src/c/wide.c", wide("wide", 100000))
+            ctx engine = p.engine()
+            let asked = () -> match p.package(p.way()).library(CLinkage.Linked) {
+                .Ok(l) -> l.path,
+                .Err(e) -> e.describe().message,
+            }
+            let first = asked()
+            let was = sum(first)
+            files_gone(first)
+            let again = asked()
+            facts(
+                {
+                    "the same file stands": again == first,
+                    "of the same bytes": sum(again) == was && was.length == 40,
+                },
+            )
+        }
+        then "its blob lost, it is made again of objects whose files went too" {
+            let p = two("lost_after")
+            p.c("src/c/a_half.c", wide("a_half", 40000))
+            p.c("src/c/b_half.c", wide("b_half", 40000))
+            ctx engine = p.engine()
+            let objects = p.package(p.way()).made()
+            let asked = () -> match library_of(objects, CLinkage.Linked, p.way()) {
+                .Ok(l) -> l.path,
+                .Err(e) -> e.describe().message,
+            }
+            let first = asked()
+            let was = sum(first)
+            files_gone(first)
+            let again = asked()
+            facts(
+                {
+                    "the same file stands": again == first,
+                    "of the same bytes": sum(again) == was && was.length == 40,
+                },
+            )
+        }
+        then "of C that does not compile, there is none" {
+            let p = two("none")
+            p.c("src/c/b.c", "int g(int x) { return x * ; }\n")
+            library(p, CLinkage.Linked) == ""
+        }
+    }
+    given "a library a run opens" {
+        then "it stands, and is not the archive" {
+            let p = two("opened")
+            let opened = library(p, CLinkage.Opened([]))
+            opened != "" && opened != library(p, CLinkage.Linked)
+        }
+        then "it carries what nothing calls" { (ran("nm", ["-g", library(two("whole"), CLinkage.Opened([]))]) ?? "").contains("uses") }
+        then "a library is named by what it holds: words that change nothing make the same one" {
+            let p = two("words")
+            library(p, CLinkage.Opened([])) == library(p, CLinkage.Opened(["-w"]))
+        }
+        then "one its linker refuses is none" { library(two("unlinked"), CLinkage.Opened(["-lavra_nowhere"])) == "" }
+        then "a name left open is the opener's to answer" {
+            let p = real("open")
+            p.c("src/c/a.c", "int nowhere(int);\nint f(int x) { return nowhere(x); }\n")
+            library(p, CLinkage.Opened([])) != ""
+        }
+    }
+    given "the names a package defines" {
+        then "are its functions and its data, as C spells them" {
+            let names = defines(two("names")) ?? []
+            ["f", "g", "uses", "data"].all((n) -> names.contains(n))
+        }
+        then "are held for good by a line of `nm`'s of a section, never by a weak, a common or an undefined one" {
+            let elf = (s: string) -> strong_on(s, false).join("")
+            let mach = (s: string) -> strong_on(s, true).join("")
+            facts(
+                {
+                    "ELF text": elf("0000000000000000 T f") == "f",
+                    "ELF data": elf("0000000000000000 D n") == "n",
+                    "ELF weak": elf("0000000000000000 W f") == "",
+                    "ELF common": elf("0000000000000004 C n") == "",
+                    "ELF undefined": elf("                 U f") == "",
+                    "Mach-O text": mach("0000000000000000 (__TEXT,__text) external _f") == "f",
+                    "Mach-O weak": mach("0000000000000000 (__TEXT,__text) weak external _f") == "",
+                    "Mach-O undefined": mach("                 (undefined) external _f") == "",
+                },
+            )
+        }
+        then "a static's and an undefined's are none of them" {
+            let p = real("hidden")
+            p
+                .c(
+                    "src/c/a.c",
+                    "int other(int);\nstatic int hidden(int x) { return x; }\nint f(int x) { return hidden(other(x)); }\n",
+                )
+            let names = defines(p) ?? ["hidden"]
+            names == ["f"]
+        }
+        then "C that defines nothing defines none, which is not to be unreadable" {
+            let p = real("nothing")
+            p.c("src/c/a.c", "static int x;\n")
+            defines(p) != null
+        }
+        then "a package of no C defines none" { (defines(real("empty")) ?? ["x"]).is_empty() }
+    }
+}

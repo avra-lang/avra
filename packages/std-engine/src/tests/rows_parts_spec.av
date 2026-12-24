@@ -1,0 +1,70 @@
+// A row written under a map a question answers stands under whoever read one key of it: in a process that took the last run
+// up, a relation read by a question that asked a key alone holds the rows of the map's question and of what that rests on.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{by_key, definitions, input, question}
+use @std.engine.rows.{Relation, fact}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+
+@Relation
+type Spoken = { @indexed by: string, word: string }
+
+/// What each speaker says, a word after a word.
+once fn speeches() -> Cell<Map<string, string>> { Cell.new({}) }
+
+@input
+fn speakers() -> List<string> { speeches().get().keys() }
+
+@input
+fn speech(by: string) -> string { speeches().get().get(by) ?? "" }
+
+/// How many words `by` says, a row each.
+@question
+fn spoken(by: string) -> int {
+    let words = speech(by).split(" ")
+    for w in words { fact(Spoken { by: by, word: w }) }
+    words.length
+}
+
+/// How many words each speaker says.
+@question
+@by_key
+fn tallied() -> Map<string, int> {
+    mut out: Map<string, int> = {}
+    for by in speakers() { out.set(by, spoken(by)) }
+    out
+}
+
+/// What `by` says, read from the rows, once its count is asked and no other.
+@question
+fn heard(by: string) -> string { "${tallied_at(by) ?? 0}: ${Spoken.where_by(by).map(it.word).join("+")}" }
+
+/// What a process over `store` hears of a, then of every row, the speeches being `said`; and how much it worked.
+fn ran(store: EngineMemoryStore, said: Map<string, string>) -> string {
+    speeches().set(said)
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.resumed("w")
+    let a = heard("a")
+    let all = Spoken.rows().map("${it.by} ${it.word}").join(", ")
+    let worked = ctx.engine.worked().filter(it.ends_with(":heard")).length
+    ctx.engine.kept_frontier("w")
+    "${a} | ${all} | ${worked}"
+}
+
+spec "rows under a map read by one key" {
+    then "held from the last run, another speaker edited, the words changed and their count not" {
+        let store = memory_store()
+        same(
+            [ran(store, said) for said in [
+                {"a": "x y", "b": "z"},
+                {"a": "x y", "b": "z"},
+                {"a": "x y", "b": "w"},
+                {"a": "x v", "b": "w"},
+                {"a": "x v"},
+            ]]
+                .join("\n"),
+            "2: x+y | a x, a y, b z | 1\n2: x+y | a x, a y, b z | 0\n2: x+y | a x, a y, b w | 0\n2: v+x | a v, a x, b w | 1\n2: v+x | a v, a x | 0",
+        )
+    }
+}

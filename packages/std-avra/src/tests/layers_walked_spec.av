@@ -1,0 +1,87 @@
+// A stack of layers reads what each layer declares of a head once, whatever asks, and no layer beyond the furthest asked.
+use @std.syntax.{SyntaxHead, made_type}
+use @std.test.{all_of, same}
+use items.{AvraScheme}
+use layouts.{LIST}
+use types.{AvraLayers, AvraTypeEntry, layered}
+
+/// A stack of `n` layers, the last of which alone declares a trait by any head, writing down in `read` each layer it reads.
+fn stack(n: int, read: Cell<List<string>>) -> AvraLayers {
+    layered([]) with { count: n, written: (i: int, h: SyntaxHead) -> {
+        read.push("${h.name()}${i}")
+        AvraTypeEntry { trait: i == n - 1, params: ["t${i}"] }
+    } }
+}
+
+/// Each layer `ask` reads of a stack of three, in turn.
+fn read_by(ask: fn(AvraLayers)) -> string {
+    let read: Cell<List<string>> = Cell.new([])
+    ask(stack(3, read))
+    read.get().join(" ")
+}
+
+spec "layers — each read once a stack" {
+    then "whatever asks, and however often" {
+        same(
+            read_by(
+                (l) -> {
+                    let _ = l.any(LIST, it.trait)
+                    let _ = l.params_of(LIST)
+                    let _ = l.entries(LIST)
+                    let _ = l.entry(1, LIST)
+                },
+            ),
+            "List0 List1 List2",
+        )
+    }
+    then "none beyond the furthest asked for, the rest read by who asks further" {
+        all_of(
+            [
+                same(read_by((l) -> { let _ = l.entry(0, LIST) }), "List0"),
+                same(
+                    read_by(
+                        (l) -> {
+                            let _ = l.entry(0, LIST)
+                            let _ = l.entry(2, LIST)
+                        },
+                    ),
+                    "List0 List1 List2",
+                ),
+            ],
+        )
+    }
+    then "a stack laid over it, and one signing fewer heads, read what it read" {
+        same(
+            read_by(
+                (l) -> {
+                    let _ = l.entries(LIST)
+                    let _ = layered([]).over(l).entries(LIST)
+                    let _ = l.signing((_h) -> false).entries(LIST)
+                },
+            ),
+            "List0 List1 List2",
+        )
+    }
+}
+
+spec "layers — what a stack remembers is its own" {
+    then "one signing no head answers no signature and the stack beneath it does, whichever is asked first" {
+        let scheme = AvraScheme { ty: made_type(LIST, []), names: [] }
+        let whole = () -> layered([]) with { count: 1, written: (_i: int, _h: SyntaxHead) -> AvraTypeEntry { signature: scheme } }
+        let none = (l: AvraLayers) -> l.signing((_h) -> false).signature(LIST) == null
+        let one = whole()
+        let other = whole()
+        all_of(
+            [
+                same("${none(one)} ${one.signature(LIST) != null}", "true true"),
+                same("${other.signature(LIST) != null} ${none(other)}", "true true"),
+            ],
+        )
+    }
+    then "a second stack over the same layers reads them again" {
+        let read: Cell<List<string>> = Cell.new([])
+        let _ = stack(1, read).entries(LIST)
+        let _ = stack(1, read).entries(LIST)
+        same(read.get().join(" "), "List0 List0")
+    }
+}

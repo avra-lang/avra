@@ -1,0 +1,344 @@
+//! ONE LINE RUN for this lane, on whichever runner has it: begun again where that one is gone, stopped where this is.
+use @std.io.{env, text_at}
+use @std.path.{joined_path}
+use @std.process.{Exit, exit}
+use @std.task.{Signals, signals}
+use @std.time.{Duration, ms, now_ns, secs, sleep}
+use commands.steps.{tenths}
+use remote.back.{RemoteBack}
+use remote.github.{RemoteName, RemoteStanding}
+use remote.hand.{wanted_room}
+use remote.infra.{InfraFault, infra_fault, no_room_on, tree_lost_on}
+use remote.job.{RemoteEars, RemoteJob}
+use remote.lane.{RemoteLane}
+use remote.net.{ClientsEnded, clients_ended}
+use remote.pool.{RemoteSeeker}
+use remote.queue_sweep.{lane_asks_let_go, own_asks_let_go}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.dealing.{BEGUN}
+use remote.runner.{Runner}
+use remote.tree.{RemoteTree}
+use remote.trunk.{TrunkFollow}
+use remote.unsent.{unsent_refusal}
+use remote.wait.{given_at}
+use remote.wire.{RemoteExit, RemoteMade, RemoteStatus, RemoteToken, interrupted_by}
+use runs.commit.{WispCommit}
+
+/// The end of a run on `runner` that ended by `finished`, where what it changed there could not be told: a failure's own status, and a
+/// refusal of a success, which nothing then says was read off the tree that was sent.
+export fn without_report(runner: RemoteName, finished: RemoteExit) -> Result<RemoteExit, string> {
+    if finished.of == 0 { fail tree_lost_on(runner, UNTOLD) }
+    .Ok(finished)
+}
+
+/// What is said of such a run.
+const UNTOLD = "what the run changed there could not be told"
+
+/// The status of a run no runner could be found for, apart from any a command answers by; and of one stopped from here.
+const UNREACHED: RemoteExit = 74
+const STOPPED: RemoteExit = 130
+
+/// What `remote run` was asked: the runner it must be, if one is named, the room and the store, the line, whether it reads,
+/// and the commit whose sources go along, if any.
+export type RemoteAsked = {
+    on: RemoteName?,
+    room: RemoteRoom,
+    store: RemoteStore,
+    line: string,
+    reads: bool,
+    with_commit: string = "",
+    verbose: bool = false,
+    follow: TrunkFollow = TrunkFollow {},
+    now: Cell<RemoteJob?> = Cell.new(null),
+    stopped: Cell<bool> = Cell.new(false),
+    done: Cell<bool> = Cell.new(false),
+    error: Cell<string> = Cell.new(""),
+    // the runner it is on, and those left out of its next try
+    at: Cell<RemoteName?> = Cell.new(null),
+    // the token its place there is held by
+    held: Cell<RemoteToken> = Cell.new(RemoteToken("")),
+    avoid: Cell<List<RemoteName>> = Cell.new([]),
+    // what is done where it says nothing, and the runner it was ended on for that
+    quiet: RemoteQuiet? = null,
+    stilled: Cell<RemoteName?> = Cell.new(null),
+    // what has to stand on a runner before the line runs there, asked of each this gets, its place held by the token: false where
+    // that runner is gone
+    readied: fn(Runner, RemoteToken) -> Result<bool, string> = (_runner, _token) -> .Ok(true),
+    // what is done on its runner once what it changed is here, however it ended: its run, what that changed and how many minutes it took
+    after: fn(RemoteJob, RemoteMade, int) -> void = (_job, _made, _minutes) -> {},
+}
+
+/// A run begun until it ends by a status of its own, `BEGUN` times at the most: again where its runner is gone, and where what
+/// stopped it is infrastructure's by the one judgement of it, `replaced` told of that first. Whatever else stops it is its end.
+export fn insisted(
+    begun: fn() -> Result<RemoteExit?, string>,
+    replaced: fn(InfraFault, string) -> void,
+) -> Result<RemoteExit, string> {
+    mut last = "its runner ended beneath it"
+    for turn in 0..BEGUN {
+        match begun() {
+            .Ok(null) -> {},
+            .Ok(end) -> { return .Ok(end!) },
+            .Err(why) -> {
+                let fault? = infra_fault(why) else { fail why }
+                last = why.trim()
+                replaced(fault, why)
+                sleep(secs(turn + 1))
+            },
+        }
+    }
+    fail "CONNECTION: it was begun ${BEGUN} times and no runner held; the last: ${last}"
+}
+
+/// The end of a run on `runner` that ended by `finished` with `err` on its error stream: none of its own where that runner had no
+/// room left on its disk, which is the runner's fault.
+export fn end_on(runner: RemoteName, finished: RemoteExit, err: string) -> Result<
+    RemoteExit?,
+    string,
+> {
+    if finished.of != 0 && wanted_room(err) { fail no_room_on(runner) }
+    .Ok(finished)
+}
+
+/// What is done of a run that says nothing: `called` so in the words, and told after `told_s` seconds; stopped after `again_s`, once, and
+/// begun again on another runner.
+export type RemoteQuiet = { called: string, told_s: int = 300, again_s: int = 480 }
+
+export enum QuietNext { Nothing, Told, Again }
+
+/// What is due of one quiet for `quiet_s` seconds, `told` already or not, `again` where it was begun again before.
+export fn quiet_next(rule: RemoteQuiet, quiet_s: int, told: bool, again: bool) -> QuietNext {
+    if quiet_s >= rule.again_s && !again { return .Again }
+    if quiet_s >= rule.told_s && !told { .Told } else { .Nothing }
+}
+
+/// How often a run is looked at for a word.
+const QUIET_LOOKED = ms(1000)
+
+/// The run on `runner` watched by `rule`, `said` how much it said so far, until it is cancelled: true once it is to be begun again.
+export fn quiet_watched(
+    rule: RemoteQuiet,
+    runner: RemoteName,
+    said: fn() -> int,
+    again: bool,
+    tell: fn(string) -> void,
+    looked: Duration = QUIET_LOOKED,
+) -> bool {
+    mut heard = said()
+    mut since = now_ns()
+    mut told = false
+    while true {
+        sleep(looked)
+        let now = said()
+        if now != heard {
+            heard = now
+            since = now_ns()
+            told = false
+        }
+        let quiet_s = (now_ns() - since) / 1000000000
+        match quiet_next(rule, quiet_s, told, again) {
+            .Nothing -> {},
+            .Told -> {
+                told = true
+                tell("${rule.called} on ${runner.of} has said nothing for ${quiet_s} s")
+            },
+            .Again -> {
+                tell(
+                    "${rule.called} on ${runner.of} has said nothing for ${quiet_s} s: it is ended there and begun again on another runner",
+                )
+                return true
+            },
+        }
+    }
+    false
+}
+
+impl RemoteAsked {
+    /// The run `job` ended where it stands still for as long as `quiet` allows, once: whether it was.
+    fn unstilled(job: RemoteJob) -> bool {
+        let rule? = self.quiet else { return false }
+        let said = () -> [(text_at(joined_path(job.log, f)) ?? "").length for f in ["out", "err"]]
+            .sum() ?? 0
+        if !quiet_watched(
+            rule,
+            job.runner.name,
+            said,
+            self.stilled.get() != null,
+            (words) -> println("    ${words}"),
+        ) { return false }
+        self.stilled.set(job.runner.name)
+        self.avoid.push(job.runner.name)
+        job.cancelled()
+        true
+    }
+
+    /// The line run, its words here as it says them: its own status.
+    fn ran() -> RemoteExit {
+        let listening = spawn self.interrupted()
+        let end = self.ended() catch why -> {
+            self.error.set(why)
+            if self.verbose { eprintln("remote: ${why}") }
+            UNREACHED
+        }
+        self.done.set(true)
+        listening.cancel()
+        if self.stopped.get() { STOPPED } else { end }
+    }
+
+    /// The run under way stopped when this is, then this process ended, so a stopped driver never re-places its run.
+    fn interrupted() {
+        let asked: Signals = signals([.Int, .Term])
+        let got = asked.next()
+        if self.done.get() || got == null { return }
+        let cause = interrupted_by(got!)
+        self.error.set(cause)
+        eprintln("remote: ${cause}")
+        self.stop()
+        let _ = own_asks_let_go()
+        exit(Exit.Code(STOPPED.of))
+    }
+
+    /// It ended from here: its run stopped where one stands, and none begun after.
+    fn stop() {
+        self.stopped.set(true)
+        let job? = self.now.get() else { return }
+        job.cancelled()
+        job.runner.left(job.lane.id, self.held.get())
+    }
+
+    fn ended() -> Result<RemoteExit, string> {
+        if self.line.is_empty() { fail "nothing to run: wisp2 remote run \"<line>\"" }
+        let lane = RemoteLane.here()?
+        let given? = (if self.reads { text_at(given_at()) } else { "" }) else { fail "--stdin, and what this is given does not read" }
+        let unsent = unsent_refusal(lane.root, self.line, given)?
+        if !unsent.is_empty() { fail unsent }
+        let commit = if self.with_commit.is_empty() { null } else { WispCommit.called(self.with_commit)? }
+        insisted(
+            () -> self.begun(lane, given, commit),
+            (fault, why) -> {
+                let on = fault.runner ?? self.at.get()
+                if on != null && self.on == null { self.avoid.push(on!) }
+                if !self.stopped.get() {
+                    eprintln(
+                        "remote: ${on?.of ?? "no runner yet"}: ${fault.kind.word()} (${why.trim().split("\n")[0]}); the run begins again",
+                    )
+                }
+            },
+        )
+    }
+
+    /// The line run once, on a runner sought for it: its own status, or none where that runner is gone.
+    fn begun(lane: RemoteLane, given: string, commit: WispCommit?) -> Result<RemoteExit?, string> {
+        if self.stopped.get() { return .Ok(STOPPED) }
+        self.at.set(null)
+        let seeker = RemoteSeeker {
+            lane: lane,
+            room: self.room,
+            only: self.on,
+            avoid: self.avoid,
+            follow: self.follow,
+            left: () -> if self.stopped.get() { 0 } else { 1 },
+        }
+        let runner = RemoteTree { lane: lane }.placed(seeker)?
+        self.at.set(runner.name)
+        self.held.set(seeker.token)
+        if self.stopped.get() {
+            runner.left(lane.id, seeker.token)
+            return .Ok(STOPPED)
+        }
+        if self.on == null { lane.had(runner.name) }
+        if commit != null &&
+            !(RemoteJob.on(runner, lane)? with { token: seeker.token }).sent(commit!, self.room)? { return .Ok(null) }
+        let stands = self.readied(runner, seeker.token) catch why -> {
+            runner.left(lane.id, seeker.token)
+            fail why
+        }
+        if !stands { return .Ok(null) }
+        if self.stopped.get() { return .Ok(STOPPED) }
+        let job = RemoteJob.on(runner, lane)? with { given: given, store: self.store }
+        self.now.set(job)
+        let making = spawn job.made()
+        let ears = if self.verbose { RemoteEars.Here } else { RemoteEars.Log }
+        let started = now_ns()
+        let was = self.stilled.get()
+        let watching = spawn self.unstilled(job)
+        let ran = job.ran(".", self.line, self.room, ears)
+        watching.cancel()
+        let _ = watching.await catch _c -> false
+        if self.stilled.get() != was {
+            making.cancel()
+            runner.left(lane.id, seeker.token)
+            return .Ok(null)
+        }
+        let end = ran?
+        if self.verbose { runner.said("start ${tenths(now_ns() - started)}") }
+        if self.stopped.get() {
+            making.cancel()
+            return .Ok(STOPPED)
+        }
+        let made = making.await
+        let finished? = end else {
+            if self.verbose { runner.said("is gone; the run begins again on another") }
+            return .Ok(null)
+        }
+        let known? = made ?? job.made() else {
+            runner.unsent(lane.id)
+            let own = without_report(runner.name, finished)?
+            self.error.set("it ended by ${own.of}, and ${UNTOLD}")
+            return .Ok(own)
+        }
+        match end_on(runner.name, finished, text_at(joined_path(job.log, "err")) ?? "") {
+            .Ok(_) -> {},
+            .Err(why) -> {
+                // what it made of the tree is half of what another makes whole
+                if self.on == null { fail why }
+                self.error.set(why)
+            },
+        }
+        let _ = job.brought(known, !finished.was_stopped())?
+        if !finished.was_stopped() { (self.after)(job, known, (now_ns() - started) / 60000000000 + 1) }
+        .Ok(finished)
+    }
+
+}
+
+/// How many seconds `list` gives a runner to answer: one that does not answer is skipped without holding up the rest.
+export const LISTED_WITHIN = 4
+
+/// How the runner `name` stands; none where it does not answer within LISTED_WITHIN, in one bounded ask.
+export fn status_of(name: RemoteName) -> RemoteStatus? {
+    let runner = Runner.named(name) catch { return null }
+    runner.status_within(secs(LISTED_WITHIN))
+}
+
+/// How many of the names of the clients it ended a cancel says.
+const NAMES_SAID = 4
+
+/// What a cancel did: the clients it ended here, the places `asked` for that it took back, and the runs it `stopped`.
+export fn cancel_told(ended: ClientsEnded, asked: int, stopped: List<string>) -> string {
+    let called = if ended.names.is_empty() { "" } else { " (${ended.names.take(NAMES_SAID).join(", ")}${if ended.names.length > NAMES_SAID { ", …" } else { "" }})" }
+    let clients = if ended.count == 0 { [] } else { ["ended ${ended.count} client(s) here${called}"] }
+    let runs = if stopped.is_empty() { [] } else { ["stopped ${stopped.join(", ")}"] }
+    let asks = if asked == 0 { [] } else { ["took back ${asked} ask(s) for a place"] }
+    let did = clients.concat(asks).concat(runs)
+    if did.is_empty() { "nothing of this lane runs" } else { did.join("; ") }
+}
+
+/// The runs of `lane` ended, on whichever runners hold one, or the one called `name` alone where it names any; and what was: its
+/// clients on this machine first, since a client that stood would ask and begin its run again, then what they asked for. A client
+/// that is ended takes its own asks back, so those of the lane are taken back only as all of it ends.
+export fn lane_ended(lane: RemoteLane, name: string = "") -> Result<string, string> {
+    let ended = clients_ended(lane.id.of, name)
+    let asked = if name.is_empty() { lane_asks_let_go(lane.id) } else { 0 }
+    let names = if name.is_empty() { [] } else { [name].concat(ended.names).distinct() }
+    let on = [n for n in (RemoteStanding.now()?).names if (status_of(n)?.lanes ?? []).any(it.lane == lane.id.of)]
+    mut stopped: List<string> = []
+    for n in on {
+        stopped = stopped
+            .concat((Runner.named(n)?).cancelled(lane.id, names).map("${it} on ${n.of}"))
+    }
+    if !name.is_empty() && ended.count == 0 && stopped.is_empty() {
+        fail "no run of this tree is called `${name}`; `wisp2 remote cancel` alone ends every one of them"
+    }
+    .Ok(cancel_told(ended, asked, stopped))
+}

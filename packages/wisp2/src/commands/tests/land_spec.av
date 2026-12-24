@@ -1,0 +1,1220 @@
+// Composing a READY list in a scratch tree: labels, conflicts, and commits that apply.
+use @std.io.{env, exists, make_dirs, removed_tree, write_text}
+use @std.path.{dir_of}
+use @std.time.{now_ns, wall_secs}
+use @std.process.{inherited}
+use @std.test.{same}
+use commands.land_apart.{discard_scratch}
+use commands.land_put.{
+    COMPILERS_SHARED,
+    LandPut,
+    answers_proven,
+    claimed_of,
+    owed_said,
+    proof_before,
+    proven_line,
+    put_anew_line,
+    put_line,
+    put_tried,
+    soon_line,
+}
+use commands.land_debt.{
+    LandDebt,
+    LandLast,
+    causes_with,
+    debt_by,
+    landings_in,
+    last_judged,
+    lock_let_go,
+    lock_taken,
+}
+use commands.land_kept.{
+    LandRows,
+    LandStore,
+    compiler_said,
+    kept_as,
+    makes_other_code,
+    proof_key,
+    rows_said,
+    table_by,
+    table_wanted,
+}
+use runs.cost.{WispRow}
+use commands.land.{
+    beside_line,
+    begun_again,
+    held_line,
+    judged_line,
+    kept_line,
+    proof_line,
+    fullness_kept,
+    run_refused,
+    seated_told,
+    table_line,
+    table_refusal,
+    locks_since,
+    Compose,
+    ComposedTables,
+    LOWERING_TABLES,
+    LandHalf,
+    ReadyRef,
+    cap_ms,
+    compose_one,
+    conflict_words,
+    driver_base_error,
+    every_refusal,
+    growth_words,
+    land_clash,
+    line_count,
+    moving_words,
+    ready_ref,
+    shell_quoted,
+    table_growth,
+    tables_at,
+    unmoved_told,
+}
+use commands.steps.{run_of}
+use measure.limit.{MeasureJudged}
+use runs.edit.{WispEdit}
+use runs.commit.{WispCommit, WispTree}
+use runs.cost.{cost_lines}
+use runs.landing.{NEW_TEST, landing_judged, WispLanded, WispSide}
+use remote.github.{RemoteName}
+use remote.spec_key.{KeptBy, LLVM_SAID, VERDICTS}
+use remote.trunk.{TRUNK}
+use runs.peak.{BUILD_CEILING}
+
+/// `script` run in `at`, its trimmed output or the error it refused with.
+fn sh_at(at: string, script: string) -> Result<string, string> {
+    let c = run_of("sh", ["-c", script])? with { cwd: at, env: inherited() }
+    let o = match c.outcome() { .Ok(o) -> o, .Err(e) -> { fail e.describe().message } }
+    if o.exit is .Clean { .Ok(o.out.stdout.trim()) } else { .Err(o.out.stderr.trim()) }
+}
+
+/// What `cap_ms` said, or -1 where it refused.
+fn cap_of(asked: string) -> int {
+    match cap_ms(asked) { .Ok(n) -> n, .Err(_) -> -1 }
+}
+
+/// What `script` printed in `at`, or empty where it refused.
+fn said_at(at: string, script: string) -> string {
+    match sh_at(at, script) { .Ok(s) -> s, .Err(_) -> "" }
+}
+
+/// A tree at `mark` with a trunk commit, a conflicting branch `b`, and a clean branch `c`; `work` its verdict.
+fn with_repo(mark: string, work: fn(string) -> bool) -> bool {
+    let at = "${env("PWD") ?? "."}/build/land-spec/${mark}"
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    let setup = [
+        "git init -q --initial-branch=trunk",
+        "git config user.email s@example.com",
+        "git config user.name S",
+        "echo a > a.txt",
+        "git add .",
+        "git commit -q -m base",
+        "git branch b",
+        "git checkout -q b",
+        "echo b > a.txt",
+        "git commit -q -am b",
+        "git checkout -q trunk",
+        "echo t > a.txt",
+        "git commit -q -am t",
+        "git branch c",
+        "git checkout -q c",
+        "echo c > c.txt",
+        "git add .",
+        "git commit -q -m c",
+        "git checkout -q trunk",
+    ]
+        .join("\n")
+    let ok = match sh_at(at, setup) { .Ok(_) -> work(at), .Err(_) -> false }
+    let _ = removed_tree(at)
+    ok
+}
+
+/// A tree at `mark` with the std-avra lowering tables on its trunk and a branch `grow` that adds two lines to
+/// lowers.av and `shrink` that removes one.
+fn with_table_repo(mark: string, work: fn(string) -> bool) -> bool {
+    let at = "${env("PWD") ?? "."}/build/land-spec/${mark}"
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    let setup = [
+        "git init -q --initial-branch=trunk",
+        "git config user.email s@example.com",
+        "git config user.name S",
+        "mkdir -p packages/std-avra/src",
+        "printf 'a\\nb\\nc\\n' > packages/std-avra/src/lowers.av",
+        "printf 'a\\nb\\n' > packages/std-avra/src/avra.av",
+        "printf 'a\\nb\\nc\\nd\\n' > packages/std-avra/src/types.av",
+        "printf 'a\\n' > packages/std-avra/src/items.av",
+        "git add .",
+        "git commit -q -m base",
+        "git checkout -q -b grow",
+        "printf 'a\\nb\\nc\\nd\\ne\\n' > packages/std-avra/src/lowers.av",
+        "git commit -q -am grow",
+        "git checkout -q trunk",
+        "git checkout -q -b shrink",
+        "printf 'a\\nb\\n' > packages/std-avra/src/lowers.av",
+        "git commit -q -am shrink",
+        "git checkout -q trunk",
+    ]
+        .join("\n")
+    let ok = match sh_at(at, setup) { .Ok(_) -> work(at), .Err(_) -> false }
+    let _ = removed_tree(at)
+    ok
+}
+
+spec "wisp2/land" {
+    given "the landing table gate" {
+        then "quotes a branch's `Cost:` lines as one shell word" {
+            let cause = "it's a 'cost' \"cause\""
+            said_at(env("PWD") ?? ".", "printf '%s' ${shell_quoted(cause)}") == cause
+        }
+    }
+    given "the lowering tables a batch may not grow" {
+        then "counts newline-terminated lines and a final unterminated line" {
+            line_count("") == 0 &&
+                line_count("a\n") == 1 &&
+                line_count("a\nb\n") == 2 &&
+                line_count("a\nb") == 2 &&
+                line_count("\n") == 1
+        }
+        then "names every branch that raised a table and ignores tables equal or lower on the composed tree" {
+            let before = [10, 4, 3, 2]
+            let steps = [
+                ComposedTables { label: "a", counts: [12, 4, 3, 2] },
+                ComposedTables { label: "b", counts: [12, 4, 2, 2] },
+                ComposedTables { label: "c", counts: [15, 4, 2, 2] },
+                ComposedTables { label: "d", counts: [15, 5, 2, 2] },
+            ]
+            let growth = table_growth(before, steps)
+            growth.length == 2 &&
+                growth[0].file == LOWERING_TABLES[0] &&
+                growth[0].before == 10 &&
+                growth[0].after == 15 &&
+                growth[0].grew.length == 2 &&
+                growth[0].grew[0].label == "a" &&
+                growth[0].grew[0].count == 12 &&
+                growth[0].grew[1].label == "c" &&
+                growth[0].grew[1].count == 15 &&
+                growth[1].file == LOWERING_TABLES[1] &&
+                growth[1].before == 4 &&
+                growth[1].after == 5 &&
+                growth[1].grew.length == 1 &&
+                growth[1].grew[0].label == "d" &&
+                growth_words(growth[0])
+                    .contains("${LOWERING_TABLES[0]}: 10 lines on the trunk, 15 on the composed tree") &&
+                growth_words(growth[0]).contains("a (12 lines), c (15 lines)")
+        }
+        then "allows a table that returns to or falls below the trunk's count" {
+            table_growth(
+                    [10, 4],
+                    [
+                        ComposedTables { label: "a", counts: [12, 4] },
+                        ComposedTables { label: "b", counts: [10, 4] },
+                    ],
+                )
+                    .is_empty() &&
+                table_growth([10, 4], [ComposedTables { label: "a", counts: [9, 4] }]).is_empty()
+        }
+        then "counts the trunk and composed tree and names the READY branch that grew the table" {
+            with_table_repo(
+                "growth",
+                (at) -> {
+                    let base = said_at(at, "git rev-parse trunk")
+                    let grow = said_at(at, "git rev-parse grow")
+                    let before = match tables_at(at, base) { .Ok(c) -> c, .Err(_) -> [] }
+                    let composed = compose_one(at, base, ReadyRef { label: "grow", tip: grow })
+                    let after = match tables_at(at, "HEAD") { .Ok(c) -> c, .Err(_) -> [] }
+                    let growth = table_growth(
+                        before,
+                        [ComposedTables { label: "grow", counts: after }],
+                    )
+                    before == [3, 2, 4, 1, 0, 0, 0] &&
+                        after == [5, 2, 4, 1, 0, 0, 0] &&
+                        match composed { .Ok(.Applied(1)) -> true, _ -> false } &&
+                        growth.length == 1 &&
+                        growth[0].file == LOWERING_TABLES[0] &&
+                        growth[0].before == 3 &&
+                        growth[0].after == 5 &&
+                        growth[0].grew.length == 1 &&
+                        growth[0].grew[0].label == "grow" &&
+                        growth[0].grew[0].count == 5 &&
+                        growth_words(growth[0]).contains("grow (5 lines)")
+                },
+            )
+        }
+        then "a branch that stands on the trunk lands under its own commits, so what was built on it still stands there" {
+            with_table_repo(
+                "kept-commits",
+                (at) -> {
+                    let grow = said_at(at, "git rev-parse grow")
+                    let _ = compose_one(
+                        at,
+                        said_at(at, "git rev-parse trunk"),
+                        ReadyRef { label: "grow", tip: grow },
+                    )
+                    said_at(at, "git rev-parse HEAD") == grow
+                },
+            )
+        }
+        then "sees a table that shrinks as no growth" {
+            with_table_repo(
+                "shrink",
+                (at) -> {
+                    let base = said_at(at, "git rev-parse trunk")
+                    let shrink = said_at(at, "git rev-parse shrink")
+                    let before = match tables_at(at, base) { .Ok(c) -> c, .Err(_) -> [] }
+                    let _ = compose_one(at, base, ReadyRef { label: "shrink", tip: shrink })
+                    let after = match tables_at(at, "HEAD") { .Ok(c) -> c, .Err(_) -> [] }
+                    table_growth(before, [ComposedTables { label: "shrink", counts: after }])
+                            .is_empty() &&
+                        after == [2, 2, 4, 1, 0, 0, 0]
+                },
+            )
+        }
+    }
+
+    given "a READY name" {
+        then "branch@sha keeps the branch as its label and the sha as its tip" {
+            let r = ready_ref("lane/x@abc123")
+            r.label == "lane/x" && r.tip == "abc123"
+        }
+        then "a bare branch is both its label and its tip" {
+            let r = ready_ref("lane/x")
+            r.label == "lane/x" && r.tip == "lane/x"
+        }
+    }
+    given "a proof cap in minutes" {
+        then "an hour when unset and the given whole minutes otherwise" {
+            cap_of("") == 60 * 60 * 1000 && cap_of("7") == 7 * 60 * 1000
+        }
+        then "refuses a cap that is not a whole minute from one" {
+            match cap_ms("0") { .Err(_) -> true, .Ok(_) -> false } &&
+                match cap_ms("two") { .Err(_) -> true, .Ok(_) -> false }
+        }
+    }
+    given "a branch that conflicts with the composed tree" {
+        then "names the branch and its files, and leaves the tree where it stood" {
+            with_repo(
+                "conflict",
+                (at) -> {
+                    let base = said_at(at, "git rev-parse trunk")
+                    let b = said_at(at, "git rev-parse b")
+                    let before = said_at(at, "git rev-parse HEAD")
+                    match compose_one(at, base, ReadyRef { label: "b", tip: b }) {
+                        .Ok(.Conflict(files, why)) -> files == ["a.txt"] &&
+                            conflict_words(ReadyRef { label: "b", tip: b }, files, why) == "b: conflict in a.txt" &&
+                            said_at(at, "git rev-parse HEAD") == before,
+                        _ -> false,
+                    }
+                },
+            )
+        }
+    }
+    given "a branch that does not conflict" {
+        then "keeps its very shas where it stands on the trunk's head, and makes new ones where the trunk moved past it" {
+            with_repo(
+                "kept-shas",
+                (at) -> {
+                    let base = said_at(at, "git rev-parse trunk")
+                    let c = said_at(at, "git rev-parse c")
+                    let on_head = compose_one(at, base, ReadyRef { label: "c", tip: c }) is .Ok
+                    let kept = said_at(at, "git rev-parse HEAD")
+                    let past = said_at(
+                        at,
+                        "git reset -q --hard trunk && echo d > d.txt && git add d.txt && git commit -q -m d && git rev-parse HEAD",
+                    )
+                    let moved = compose_one(at, past, ReadyRef { label: "c", tip: c }) is .Ok
+                    on_head &&
+                        kept == c &&
+                        moved &&
+                        said_at(at, "git rev-parse HEAD") != c &&
+                        said_at(at, "cat c.txt") == "c"
+                },
+            )
+        }
+        then "applies its commits and leaves its files" {
+            with_repo(
+                "applied",
+                (at) -> {
+                    let base = said_at(at, "git rev-parse trunk")
+                    let c = said_at(at, "git rev-parse c")
+                    match compose_one(at, base, ReadyRef { label: "c", tip: c }) {
+                        .Ok(.Applied(n)) -> n == 1 && said_at(at, "cat c.txt") == "c",
+                        _ -> false,
+                    }
+                },
+            )
+        }
+    }
+    given "the wisp2 that drives a landing" {
+        then "refuses a binary built from a tree that does not contain the trunk base" {
+            with_repo(
+                "driver-stale",
+                (at) -> {
+                    let base = said_at(at, "git rev-parse trunk")
+                    let _ = said_at(at, "git checkout -q b")
+                    match driver_base_error(at, base) {
+                        .Err(why) -> why.contains("does not contain the trunk base") &&
+                            why.contains("old rules") &&
+                            why.contains("avra2 trunk baseline"),
+                        .Ok(_) -> false,
+                    }
+                },
+            )
+        }
+        then "allows a binary built from the trunk or a branch standing on it" {
+            with_repo(
+                "driver-fresh",
+                (at) -> {
+                    let base = said_at(at, "git rev-parse trunk")
+                    let on_trunk = match driver_base_error(at, base) { .Ok("") -> true, _ -> false }
+                    let _ = said_at(at, "git checkout -q c")
+                    let on_branch = match driver_base_error(at, base) {
+                        .Ok("") -> true,
+                        _ -> false,
+                    }
+                    on_trunk && on_branch
+                },
+            )
+        }
+    }
+    given "a scratch worktree left by a refused landing" {
+        then "is deleted and pruned from the repository's worktree metadata" {
+            with_repo(
+                "scratch-cleanup",
+                (at) -> {
+                    let scratch = "${at}/scratch"
+                    let made = sh_at(
+                        at,
+                        "git worktree add -q --detach '${scratch}' HEAD && echo left > '${scratch}/left.txt'",
+                    )
+                    let listed = said_at(at, "git worktree list --porcelain")
+                    discard_scratch(at, scratch)
+                    match made {
+                        .Ok(_) -> listed.contains(scratch) &&
+                            !exists(scratch) &&
+                            !said_at(at, "git worktree list --porcelain").contains(scratch),
+                        .Err(_) -> false,
+                    }
+                },
+            )
+        }
+    }
+    given "a trunk checkout with lead-only work" {
+        then "sees no clash from a tracked file the landing leaves or from untracked files" {
+            with_repo(
+                "clash-none",
+                (at) -> {
+                    let base = said_at(at, "git rev-parse trunk")
+                    let c = said_at(at, "git rev-parse c")
+                    said_at(
+                        at,
+                        "echo lead > a.txt; echo scratch > untracked.txt; echo untracked > c.txt",
+                    )
+                    match land_clash(at, at, base, c) {
+                        .Ok(files) -> files.length == 0,
+                        .Err(_) -> false,
+                    }
+                },
+            )
+        }
+        then "names a tracked change to a file the landing touches" {
+            with_repo(
+                "clash-tracked",
+                (at) -> {
+                    let base = said_at(at, "git rev-parse trunk")
+                    let c = said_at(at, "git rev-parse c")
+                    said_at(at, "echo lead > c.txt; git add c.txt")
+                    match land_clash(at, at, base, c) {
+                        .Ok(files) -> files.length == 1 && files[0] == "c.txt",
+                        .Err(_) -> false,
+                    }
+                },
+            )
+        }
+    }
+}
+
+spec "a landing that cannot land" {
+    then "says all that refuses it together, each part on lines of its own" {
+        same(
+            every_refusal(["a row is past its limit", "", "1 of 9 refused:\n    std-avra: 1 worse"]),
+            "a row is past its limit\n  and 1 of 9 refused:\n    std-avra: 1 worse",
+        )
+    }
+    then "says nothing where all hold" { every_refusal(["", "", ""]).is_empty() }
+}
+
+spec "a trunk that git did not move" {
+    let stood = "1111111111aaaa"
+    then "is told by git's own words where it stands as it did" {
+        same(
+            unmoved_told(stood, stood, "fatal: cannot lock ref: No space left on device\n"),
+            "git did not move the trunk, which stays at 1111111111: fatal: cannot lock ref: No space left on device; nothing landed, and what was proven is kept",
+        )
+    }
+    then "is said to have moved only where another commit stands there" {
+        unmoved_told(stood, "2222222222bbbb", "")
+            .starts_with("the trunk moved while proving: it stands at 2222222222 ")
+    }
+}
+
+/// What `script` says in a folder of its own whose store is `h`, and the status it ended by.
+fn proof_at(script: string) -> string {
+    let at = "${env("PWD") ?? "."}/build/land-proof/${now_ns()}"
+    let _ = make_dirs(at)
+    let said = said_at(
+        at,
+        "export AVRA_MACHINE_STORE_DIR=\"\$PWD/h\" TMPDIR=\"\$PWD/tmp\"; mkdir -p h tmp; (${script}) 2>&1; echo \"ended \$?\"",
+    )
+    let _ = removed_tree(at)
+    said
+}
+
+spec "the compiler's proof in a landing" {
+    then "leaves the store its build from nothing answered into where the put takes it from, and the compiler last" {
+        let line = proof_line("abc")
+        line.contains("prove empty --compiler build/own/abc/avra3 --leaves \"\$s\" && {") &&
+            line
+                .contains(
+                    "--compare \"\$s\" \"\$PWD/build/runs/program\"; } && echo \"    the comparison with ",
+                ) &&
+            line.contains("p=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/put-abc\"; s=\"\$p/store\"") &&
+            line
+                .contains("mv \"\$p/avra3.next\" \"\$p/avra3\" && { ${soon_line("abc", "abc")} || echo ") &&
+            !line.contains("trunk-put") &&
+            line.starts_with("export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; ") &&
+            !line.contains("WARM_POOL")
+    }
+    then "holds what is made over nothing to what comes from the other runner: the same file, each question answered alike" {
+        let at = "${env("PWD") ?? "."}/build/land-held/${now_ns()}"
+        let held = (kept: string, made: string) -> said_at(
+            at,
+            "mkdir -p h/wisp2-build/proof-abc build/proved && printf '${kept}' > h/wisp2-build/proof-abc/avra3 && printf '${made}' > build/proved/avra3-empty && chmod +x h/wisp2-build/proof-abc/avra3 build/proved/avra3-empty && (export AVRA_MACHINE_STORE_DIR=\"\$PWD/h\"; s=fresh; ${held_line("abc")}) 2>&1; echo \"ended \$?\"",
+        )
+        let _ = make_dirs(at)
+        let alike = held("#!/bin/sh\\nexit 0\\n", "#!/bin/sh\\nexit 0\\n")
+        let answers = held("#!/bin/sh\\nexit 1\\n", "#!/bin/sh\\nexit 1\\n")
+        let other = held("#!/bin/sh\\nexit 0\\n", "#!/bin/sh\\nexit 1\\n")
+        let _ = removed_tree(at)
+        same(
+            "${alike.contains("waited for 0 s, took ") && alike.contains("ended 0")} ${answers.contains("ended 1")} ${other.contains("comes to another file")} ${other.contains("ended 1")}",
+            "true true true true",
+        )
+    }
+    then "says in its last words which half stood still, on which runner, and where it was begun again" {
+        let half = (called: string, stilled: RemoteName?) -> LandHalf {
+            called: called,
+            stilled: stilled,
+            on: RemoteName("p31"),
+        }
+        let told = [
+            begun_again([half("one half", RemoteName("p5")), half("the other", null)]),
+            begun_again([half("one half", RemoteName("p31"))]),
+            begun_again([half("one half", null), half("the other", null)]),
+        ]
+        same(
+            told.join("|"),
+            "\n  one half STOOD STILL on p5 and was begun again on p31|\n  one half STOOD STILL on p31 and no other runner took it|",
+        )
+    }
+    then "has the last compiler judge a spec of three packages, over that store" {
+        let judged = proof_line("abc")
+            .split("; else { t=\$(date +%s); { (export AVRA_MACHINE_STORE_DIR=\"\$s\"; ")
+            .last()!
+        ["std-avra", "std-engine", "std-http"]
+                .all(
+                    (p) -> judged
+                        .contains(
+                            "(cd packages/${p} && img=\$(\$WISP_BUILDS \$PWD/../../build/proved/avra3-empty \$PWD/src/tests/",
+                        ),
+                ) &&
+            judged.split("exec \$WISP_RUNS \"\$img\"").length == 4
+    }
+    then "hands on the compiler that makes itself over what is kept and the graph of its build, in one pack" {
+        let line = kept_line("abc")
+        line.starts_with("export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; ") &&
+            line.contains("prove kept --compiler build/own/abc/avra3 --hands \"\$d\" && {") &&
+            line.contains("cp -Rp \"\$d/engine3\" \"\$n/\" && tar cf - -C \"\$n\" avra3 engine3 |")
+    }
+    then "hands on the first compiler it makes over what is kept while it still builds, never one left from before" {
+        let made = "sh -c 'mkdir -p build/proved; echo new > build/proved/x; chmod +x build/proved/x; mv build/proved/x build/proved/avra3-1; i=0; until [ -x h/wisp2-build/proof-made-abc/avra3 ] || [ \$i -gt 20 ]; do i=\$((i + 1)); sleep 1; done; echo still building, handed \$(cat h/wisp2-build/proof-made-abc/avra3)' && mkdir -p \"\$d/engine3\" && cp build/proved/avra3-1 \"\$d/avra3\""
+        let line = kept_line("abc").split("|| exit 1; ")[1]
+            .replace("./wisp2 prove kept --compiler build/own/abc/avra3 --hands \"\$d\"", made)
+        let said = proof_at(
+            "mkdir -p build/proved && echo old > build/proved/avra3-1 && chmod +x build/proved/avra3-1; (${line})",
+        )
+        same(said, "still building, handed new\nended 0")
+    }
+    then "has no specs judged again where the very compiler it came to judged them beside its builds" {
+        let after = (beside: string) -> proof_at(
+            "for p in std-avra std-engine std-http; do mkdir -p packages/\$p; done; mkdir -p build/proved h/wisp2-build/proof-judged-abc; echo last > build/proved/avra3-empty; ${beside}; s=fresh; export WISP_BUILDS=echo WISP_RUNS='echo ran'; ${judged_line("abc")}",
+        )
+        let judged = (beside: string) -> after(beside).split("ran /").length - 1
+        same(
+            "${after("echo last > h/wisp2-build/proof-judged-abc/avra3")}; ${judged("echo first > h/wisp2-build/proof-judged-abc/avra3")}; ${judged("true")}",
+            "the specs were judged beside the builds, by the very compiler they came to\nended 0; 3; 3",
+        )
+    }
+    then "judges those beside its builds by the first compiler it makes, over the runner's own store, and keeps it as their judge" {
+        let line = beside_line("abc")
+        line.contains("s=\"\$AVRA_MACHINE_STORE_DIR\"; ") &&
+            line.contains("wisp2-build/proof-made-abc/avra3\" build/judged/avra3.next") &&
+            line.split("\$PWD/../../build/judged/avra3 ").length == 4 &&
+            line.contains("; } && echo \"    the specs judged beside the builds took ") &&
+            line.contains(" && { k=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/proof-judged-abc\"; ")
+    }
+    then "tells a tree that changes the code a compiler makes by the first two compilers made of it" {
+        makes_other_code("a\nb\nb\n") &&
+            !makes_other_code("a\na\n") &&
+            !makes_other_code("a\n") &&
+            !makes_other_code("")
+    }
+    then "and where nothing is to land it is put apart from the real pool, by the same words" {
+        let dry = proof_line("abc", true)
+        dry.starts_with("export WARM_POOL=\"\$TMPDIR/pool\"") &&
+            !dry.contains("trunk-soon") &&
+            dry.ends_with(put_line("abc", "abc"))
+    }
+}
+
+/// A row of the table past its limit, or within it: a count, or a clock.
+fn row(name: string, held: bool, count: bool) -> WispRow { WispRow { row: name, amount: 3, held: held, count: count, told: "      ${name}" } }
+
+/// What a landing with the lines `cause` is told by a table of `rows`, kept as text and read back.
+fn told_by(rows: List<WispRow>, cause: string) -> string {
+    match table_by(rows_said(LandRows { rows: rows }.json_text()), cause) {
+        .Holds(said) -> "holds${if said.is_empty() { "" } else { ", lines read" }}",
+        .Refused(_) -> "refused",
+        .Asked -> "asked",
+    }
+}
+
+spec "a landing's table made before of the same two trees" {
+    let count = row("rework typed, body changed", false, true)
+    let clock = row("rework-cpu, body changed", false, false)
+    let line = "Cost: ${count.row} | 3 | for now"
+    then "lands where each row holds, and by a line the branch has only now" {
+        same(
+            "${told_by([row("shared typed", true, true)], "")}; ${told_by([count], line)}",
+            "holds; holds, lines read",
+        )
+    }
+    then "refuses at once for a count no line lets past, and for a line of no row" {
+        same("${told_by([count], "")}; ${told_by([], line)}", "refused; refused")
+    }
+    then "is made again where a clock is past its limit, or none was kept" {
+        same(
+            "${told_by([clock], "")}; ${told_by([clock, count], "")}; ${match table_by(rows_said("no table"), "") { .Asked -> "asked", _ -> "answered" }}",
+            "asked; asked; asked",
+        )
+    }
+}
+
+/// A row of a table, past its limit where not `held`.
+fn owed_row(name: string, amount: int, held: bool) -> WispRow { WispRow { row: name, amount: amount, held: held, count: true, told: "${name} ${amount}" } }
+
+/// `debt` in a word, and the first line of what it says.
+fn debt_word(debt: LandDebt) -> string {
+    match debt {
+        .Paid(said) -> "paid: ${said.split("\n")[0]}",
+        .Owed(why) -> "owed: ${why.split("\n").get(1)?.trim() ?? why}",
+        .Unmade -> "unmade",
+    }
+}
+
+spec "what the last landing cost" {
+    let past = [owed_row("typed, a field", 12, false), owed_row("read, a body", 3, true)]
+    then "refuses the next one by its row past the limit, and lets one with a line of its own land" {
+        same(
+            "${debt_word(debt_by(past, null, "", "a..b"))}; ${debt_word(debt_by(past, null, "Cost: typed, a field | 12 | why", "a..b"))}; ${debt_word(debt_by(past, null, "Cost: typed, a field | 11 | why", "a..b"))}",
+            "owed: typed, a field 12; paid: the table of the last landing, a..b, asks nothing more; owed: typed, a field 12",
+        )
+    }
+    then "is paid by what lands now where its own table beside the same trunk has the row back under" {
+        let under = [owed_row("typed, a field", 4, true), owed_row("read, a body", 3, true)]
+        let beside = [owed_row("typed, a field", 4, true), owed_row("read, a body", 9, false)]
+        same(
+            "${debt_word(debt_by(past, under, "", "a..b"))}; ${debt_word(debt_by(past, past, "", "a..b"))}; ${debt_word(debt_by(past, beside, "", "a..b"))}",
+            "paid: the table of the last landing, a..b, was past a limit, and what lands now is back under it: typed, a field; owed: typed, a field 12; owed: read, a body 9",
+        )
+    }
+    then "is not known where no table is, and no empty one is taken for a green one" {
+        same(
+            "${debt_word(debt_by(null, null, "", "a..b"))}; ${debt_word(debt_by([], null, "", "a..b"))}; ${debt_word(debt_by(past, [], "", "a..b"))}",
+            "unmade; unmade; owed: typed, a field 12",
+        )
+    }
+    then "is the newest move of the trunk that was a landing, from where the trunk stood before it" {
+        let told = (log: string) -> {
+            let l = landings_in(log).first()
+            if l == null { "none" } else { "${l!.before.of}..${l!.after.of}" }
+        }
+        same(
+            "${told("c3 commit: by hand\nc2 land avra-1\nc1 land avra-0\nc0 branch: Created")}; ${told("c1 commit: land\nc0 x")}; ${told("c1 land avra-0")}; ${told("")}",
+            "c1..c2; none; none; none",
+        )
+    }
+    then "is answered for by the lines of both landings, each read as its own" {
+        with_repo(
+            "lines",
+            (at) -> both_lines(at) == "Cost: typed, a field | 12 | one Cost: read, a body | 9 | two; Cost: read, a body | 9 | two",
+        )
+    }
+    then "is what git keeps of the landing that moved the trunk, and is owed until its table is kept" {
+        with_repo(
+            "debt",
+            (at) -> debt_after(at) == "a..b as moved; unmade; owed: typed, a field 12; paid: the table of the last landing, a..b, asks nothing more",
+        )
+    }
+}
+
+/// The trunk of the repository at `at` moved by a landing, and what that asks of the next: with no table, with one past its limit,
+/// and with a line for it.
+fn debt_after(at: string) -> string {
+    let from = said_at(at, "git branch -f ${TRUNK} b && git rev-parse b")
+    let to = said_at(at, "git rev-parse c")
+    let moved = run_of("git", ["-C", at].concat(moving_words("avra-1", to, from))) catch why -> { return why }
+    if moved.outcome() is .Err { return "git did not run" }
+    let last? = last_judged(at) else { return "no landing" }
+    let named = if last.before.of == from && last.after.of == to { "a..b as moved" } else { last.told() }
+    let asked = (lines: string) -> match last.debt(at, last.after, lines) {
+        .Ok(d) -> debt_word(d),
+        .Err(why) -> why,
+    }
+    let none = asked("")
+    let kept = last.kept(at) catch why -> { return why }
+    let _ = make_dirs(kept.at)
+    let _ = write_text(
+        "${kept.at}/table.rows",
+        LandRows { rows: [owed_row("typed, a field", 12, false)] }.json_text(),
+    )
+    "${named}; ${none}; ${asked("")}; ${asked("Cost: typed, a field | 12 | why")}"
+        .replace(last.told(), "a..b")
+}
+
+const LIBRARY = "packages/std-prelude/src/lib.av"
+const TOOL = "packages/wisp2/src/commands/land.av"
+
+/// The repository at `at` with a compiler, the library it uses, one it does not and this tool on its trunk.
+fn trunk_begun(at: string) -> string {
+    let here = env("PWD") ?? "."
+    let files = [
+        LIBRARY,
+        TOOL,
+        NEW_TEST,
+        "packages/avra3/src/main.av",
+        "packages/std-other/src/lib.av",
+        "runtime/avra_runtime.c",
+    ]
+    let wrote = [said_at(at, "mkdir -p ${dir_of(f)} && echo 0 > ${f}") for f in files]
+    said_at(
+        at,
+        "mkdir -p tools && cp '${here}/../../tools/compiler-sources.sh' tools/ && git add -A && git commit -q -m 'of ${wrote.length} files' && git branch -f ${TRUNK} HEAD && git rev-parse HEAD",
+    )
+}
+
+/// `path` changed at `at` and landed on its trunk by a commit whose words are `words`; its hash.
+fn landed(at: string, path: string, words: string) -> string {
+    let from = said_at(at, "git rev-parse ${TRUNK}")
+    let to = said_at(
+        at,
+        "echo more >> ${path} && git add -A && git commit -q -m '${words}' && git rev-parse HEAD",
+    )
+    match sh_at(at, "git ${moving_words("avra-1", to, from).map(shell_quoted(it)).join(" ")}") {
+        .Ok(_) -> to,
+        .Err(why) -> why,
+    }
+}
+
+/// Which of the landings of `paths` at `at`, one after another and counted from one, a table judges, and up to which it stands.
+fn judged_of(at: string, paths: List<string>) -> string {
+    let first = trunk_begun(at)
+    let shas = [first].concat([landed(at, p, "one") for p in paths])
+    let last? = last_judged(at) else { return "none" }
+    "${shas.index_of(last.before.of)}..${shas.index_of(last.after.of)} to ${shas.index_of(last.stands.of)}"
+}
+
+/// What a library's landing past its limit asks at `at`: as it lands, after one of this tool alone, after a second, and after a
+/// third that has a line for it.
+fn owed_through(at: string) -> string {
+    let _ = trunk_begun(at)
+    let _ = landed(at, LIBRARY, "one")
+    let library? = last_judged(at) else { return "no landing" }
+    let kept = library.kept(at) catch why -> { return why }
+    let _ = make_dirs(kept.at)
+    let _ = write_text(
+        "${kept.at}/table.rows",
+        LandRows { rows: [owed_row("typed, a field", 12, false)] }.json_text(),
+    )
+    let asked = () -> {
+        let last? = last_judged(at) else { return "no landing" }
+        let lines = causes_with(at, last, last.stands.of, last.stands.of) catch why -> { return why }
+        debt_word(last.debt(at, last.stands, lines) catch why -> { return why }).split(":")[0]
+    }
+    let said = [asked()]
+        .concat(
+            [asked() for w in ["one", "two", "Cost: typed, a field | 12 | why"] if !landed(at, TOOL, w).is_empty()],
+        )
+    said.join("; ")
+}
+
+/// How many tables are made at `at` by a library's landing and two of this tool alone after it, each with a clock past its limit, then
+/// once one is asked for again.
+fn tables_made(at: string) -> string {
+    let _ = trunk_begun(at)
+    let made: Cell<int> = Cell.new(0)
+    let reads = (again: bool) -> {
+        let last? = last_judged(at) else { return }
+        let kept = last.kept(at) catch { return }
+        let lines = last.causes(at) catch { return }
+        if !table_wanted(kept.rows(), lines, again) { return }
+        made.set(made.get() + 1)
+        let _ = make_dirs(kept.at)
+        let _ = write_text(
+            "${kept.at}/table.rows",
+            LandRows { rows: [row("reading ${made.get()}", false, false)] }.json_text(),
+        )
+    }
+    for path in [LIBRARY, TOOL, TOOL] {
+        let _ = landed(at, path, "one")
+        reads(false)
+    }
+    let landings = made.get()
+    reads(true)
+    "${landings}, ${made.get()}"
+}
+
+/// What a library's landing asks at `at` of one of this tool, then of one of the library, the tool's landed between them: with no table
+/// of it, with one past its limit, and of the tool's where nothing says what a table measures.
+fn asked_by_both(at: string) -> string {
+    let _ = trunk_begun(at)
+    let from = landed(at, LIBRARY, "one")
+    let library? = last_judged(at) else { return "no landing" }
+    let asked = (next: LandLast) -> {
+        let last? = last_judged(at) else { return "no landing" }
+        if last.after != library.after { return "another is asked" }
+        debt_word(last.asks(at, next, "") catch why -> { return why })
+            .replace(last.told(), "a..b")
+            .split(":")[0]
+    }
+    let next = (before: string, after: string) -> LandLast {
+        before: WispCommit(before),
+        after: WispCommit(after),
+        stands: WispCommit(after),
+    }
+    let tool = landed(at, TOOL, "two")
+    let two = landed(at, TOOL, "three")
+    // the library's own next landing is composed and not landed
+    let compiler = said_at(
+        at,
+        "echo more >> ${LIBRARY} && git add -A && git commit -q -m four && git rev-parse HEAD",
+    )
+    let both = () -> "${asked(next(from, tool))}, ${asked(next(tool, two))}, ${asked(next(two, compiler))}"
+    let unmade = both()
+    let kept = library.kept(at) catch why -> { return why }
+    let _ = make_dirs(kept.at)
+    let _ = write_text(
+        "${kept.at}/table.rows",
+        LandRows { rows: [owed_row("typed, a field", 12, false)] }.json_text(),
+    )
+    let owed = both()
+    let _ = said_at(at, "mv tools/compiler-sources.sh tools/gone")
+    let unknown = debt_word(library.asks(at, next(from, tool), "") catch why -> { return why })
+    "${unmade}; ${owed}; ${unknown.split(":")[0]}"
+}
+
+spec "a landing that moved nothing a table measures" {
+    then "waits for no table and is held by none, and what is owed holds the next one measured past every such landing, or one nobody can tell of" {
+        with_repo(
+            "judged-small",
+            (at) -> asked_by_both(at) == "paid, paid, unmade; paid, paid, owed; owed",
+        )
+    }
+    then "hears what it goes past, and of a table that asks nothing what that says" {
+        same(
+            [d.passed("a..b") for d in [LandDebt.Paid("fine"), LandDebt.Unmade, LandDebt.Owed("why")]]
+                .join("; "),
+            "fine; the last landing, a..b, has no table yet: this one moves nothing a table measures and goes on, and the next that does is held by it; !! THE LAST LANDING, a..b, IS PAST ITS LIMIT: this one moves nothing a table measures and goes on, and the next that does is held by it",
+        )
+    }
+    then "has none, the last that moved the compiler's library standing for it, one or two in a row" {
+        with_repo("judged-tool", (at) -> judged_of(at, [LIBRARY, TOOL]) == "0..1 to 2") &&
+            with_repo("judged-tools", (at) -> judged_of(at, [LIBRARY, TOOL, TOOL]) == "0..1 to 3")
+    }
+    then "is no landing of a library alone, of the runtime alone, or of the test the table builds: each has a table" {
+        [LIBRARY, "runtime/avra_runtime.c", NEW_TEST]
+            .all((p) -> with_repo("judged-moved", (at) -> judged_of(at, [TOOL, p]) == "1..2 to 2"))
+    }
+    then "may be one of a library no compiler uses" {
+        with_repo(
+            "judged-other",
+            (at) -> judged_of(at, [LIBRARY, "packages/std-other/src/lib.av"]) == "0..1 to 2",
+        )
+    }
+    then "reads the one table that is kept, though a clock of it is past its limit, and another is made only where one is asked for" {
+        with_repo("judged-once", (at) -> tables_made(at) == "1, 2")
+    }
+    then "loses no refusal: what the table before it asks is asked until a line answers" {
+        with_repo("judged-owed", (at) -> owed_through(at) == "owed; owed; owed; paid")
+    }
+    then "and where none before it is known to have one, none is asked for" {
+        with_repo("judged-none", (at) -> judged_of(at, [TOOL]) == "none")
+    }
+}
+
+/// The `Cost:` lines of a landing at `at` and the one after it, each with one, and of the later alone.
+fn both_lines(at: string) -> string {
+    let sha = (line: string) -> said_at(
+        at,
+        "git commit -q --allow-empty -m '${line}' && git rev-parse HEAD",
+    )
+    let from = said_at(at, "git rev-parse HEAD")
+    let base = sha("Cost: typed, a field | 12 | one")
+    let tip = sha("Cost: read, a body | 9 | two")
+    let last = LandLast {
+        before: WispCommit(from),
+        after: WispCommit(base),
+        stands: WispCommit(base),
+    }
+    "${causes_with(at, last, base, tip) catch why -> why}; ${causes_with(at, null, base, tip) catch why -> why}"
+}
+
+spec "the proof of a compiler made before" {
+    then "is found beside any trunk, and is no other tree's" {
+        let at = "${env("PWD") ?? "."}/build/land-proven/${now_ns()}"
+        let kept = (tree: string, beside: string) -> kept_as(at, WispTree(tree), WispTree(beside))
+        kept("a", "t1").proves(WispCommit("c1"))
+        let said = [k.proven()?.of ?? "none" for k in [kept("a", "t1"), kept("a", "t2"), kept("b", "t1")]]
+        let _ = removed_tree(at)
+        said == ["c1", "c1", "none"]
+    }
+    then "is found by a tree whose compiler is built from the same sources, and beside a trunk its peaks are read by them" {
+        let at = "${env("PWD") ?? "."}/build/land-sources/${now_ns()}"
+        for t, key in {"a": "k1", "specs-moved": "k1", "sources-moved": "k2"} { compiler_said(at, WispTree(t), key) }
+        let kept = (tree: string, beside: string) -> kept_as(at, WispTree(tree), WispTree(beside))
+        kept("a", "t").proves(WispCommit("c1"))
+        let said = [k.proven()?.of ?? "none" for k in [kept("specs-moved", "t"), kept("sources-moved", "t")]]
+        let beside = kept("sources-moved", "specs-moved").base == kept("a", "t").own
+        let rows = kept("a", "t").at == kept("specs-moved", "t").at
+        let _ = removed_tree(at)
+        same("${said.join(" ")} ${beside} ${rows}", "c1 none true false")
+    }
+}
+
+/// What a table's line asks of a tool that says `knows` of its options.
+fn table_asked(knows: string) -> string {
+    let at = "${env("PWD") ?? "."}/build/land-table-line/${now_ns()}"
+    let _ = make_dirs(at)
+    let _ = write_text(
+        "${at}/wisp2",
+        "#!/bin/sh\n[ \"\$2\" != --help ] || { echo 'usage: ${knows}'; exit 0; }\necho \"\$@\"\n",
+    )
+    let said = sh_at(at, "chmod +x wisp2; ${table_line("b1", "", "c1")}") catch why -> "no: ${why}"
+    let _ = removed_tree(at)
+    said
+}
+
+spec "the line that makes a landing's table" {
+    then "names the commit its compiler was proven as only to a tool that knows the word" {
+        same(
+            "${table_asked("--before --proven")}; ${table_asked("--before")}",
+            "measure landing --before b1 --proven c1; measure landing --before b1",
+        )
+    }
+}
+
+spec "what a landing proved, put once the trunk stands there" {
+    given "a proof that left what it came to on a runner" {
+        let at = "${env("PWD") ?? "."}/build/land-put/${now_ns()}"
+        let kept = kept_as(at, WispTree("a"), WispTree("t"))
+        let before = kept.stored()
+        kept.stores(LandStore { tip: WispCommit("c1"), on: RemoteName("p7"), sum: "", llvm: "L1" })
+        let unsummed = kept.stored()
+        kept
+            .stores(LandStore { tip: WispCommit("c1"), on: RemoteName("p7"), sum: "5a", llvm: "L1" })
+        let summed = kept.stored()
+        let owes = (tip: string) -> match kept.put_of(WispCommit(tip)) {
+            .Done -> "done",
+            .Going -> "going",
+            .Owed(held) -> "owed, ${held.tip.of} on ${held.on.of}",
+        }
+        let owed = owes("c2")
+        let _ = make_dirs(kept.own)
+        let _ = lock_taken(kept.put_lock(), 60)
+        let mine = owes("c2")
+        lock_let_go(kept.put_lock())
+        kept.proves(WispCommit("c2"))
+        let done = owes("c2")
+        let again = owes("c3")
+        let _ = removed_tree(at)
+        then "is kept with the sha256 of the compiler where the runner said it, and with the LLVM it was made by" {
+            same(
+                "${unsummed?.sum ?? "none"}|${unsummed?.llvm ?? "none"}|${summed?.sum ?? "none"}|${summed?.on?.of ?? "none"}",
+                "|L1|5a|p7",
+            )
+        }
+        then "is no proof by a key alone where its sha256 was never heard, and is held to that sha256 where it was" {
+            !answers_proven(unsummed!, "k1") &&
+                proven_line("k1", "5a").ends_with("there.sh own-is k1 5a")
+        }
+        then "is owed until the pool holds it as the commit that landed, and by another landing of the same files again" {
+            same(
+                "${before == null}; ${owed}; ${done}; ${again}",
+                "true; owed, c1 on p7; done; owed, c1 on p7",
+            )
+        }
+        then "is nobody's to begin while another process puts it" { mine == "going" }
+    }
+    given "two landings in a row whose compiler is built from the same sources" {
+        let at = "${env("PWD") ?? "."}/build/land-twice/${now_ns()}"
+        for tree in ["one", "two"] { compiler_said(at, WispTree(tree), "k1") }
+        // the LLVM a runner said last that it builds by
+        let runs = (llvm: string) -> KeptBy {
+            dir: "${at}/${VERDICTS}/p",
+            found: [],
+            files: [],
+            by: [],
+        }
+            .says(LLVM_SAID, llvm)
+        runs("L1")
+        let kept = (tree: string, beside: string) -> kept_as(at, WispTree(tree), WispTree(beside))
+        let proofs: Cell<int> = Cell.new(0)
+        // the landing of `tree` at `tip`, whose proof is made on p7 where none stands
+        let lands = (tree: string, beside: string, tip: string, runner: bool, pool: bool) -> {
+            let before = proof_before(
+                kept(tree, beside).stored(),
+                kept(tree, beside).llvm,
+                (_held) -> runner,
+                (held) -> pool && held.sum == "5a",
+            )
+            if !before.stands() {
+                proofs.set(proofs.get() + 1)
+                kept(tree, beside)
+                    .stores(
+                        LandStore {
+                            tip: WispCommit(tip),
+                            on: RemoteName("p7"),
+                            sum: "5a",
+                            llvm: kept(tree, beside).llvm,
+                        },
+                    )
+            }
+            "${before.said().split(",").take(2).join(",")} [${proofs.get()}]"
+        }
+        let first = lands("one", "trunk", "c1", true, true)
+        kept("one", "trunk").proves(WispCommit("c1"))
+        let second = lands("two", "one", "c2", true, true)
+        let owed = match kept("two", "one").put_of(WispCommit("c2")) {
+            .Owed(held) -> put_line(held.tip.of, "c2") == put_line("c1", "c2"),
+            .Done or .Going -> false,
+        }
+        let gone = lands("two", "one", "c2", false, true)
+        let lost = lands("two", "one", "c2", false, false)
+        runs("L2")
+        let older = lands("two", "one", "c2", true, true)
+        let after = lands("two", "one", "c2", true, true)
+        let _ = removed_tree(at)
+        then "make one proof, the first's, whether its runner stands or the pool alone has that compiler" {
+            same(
+                "${first}; ${second}; ${gone}",
+                " [1]; held before over these very sources, as c1 [1]; held before over these very sources, as c1 [1]",
+            )
+        }
+        then "and the second's own name is owed that same compiler, though the pool holds it as the first's" { owed }
+        then "make another only where neither answers, and then say so" {
+            same(
+                lost,
+                "!! MADE AGAIN though it held over these very sources as c1: p7 does not answer for what it kept, and the pool does not answer that compiler [2]",
+            )
+        }
+        then "make another once the runners build by another LLVM, and one alone" {
+            same(
+                "${older}; ${after}",
+                "made again though it held over these very sources as c2: that was by the LLVM L1, and the runners build by L2 [3]; held before over these very sources, as c2 [3]",
+            )
+        }
+    }
+    given "a landing after one whose compiler was not put" {
+        let begun: Cell<int> = Cell.new(0)
+        let said = (put: LandPut) -> owed_said(
+            put,
+            WispCommit("c1"),
+            () -> {
+                begun.set(begun.get() + 1)
+                "begun again"
+            },
+        )
+        let owed = said(.Owed(LandStore { tip: WispCommit("c0"), on: RemoteName("p7"), sum: "" }))
+        let once = begun.get()
+        let others = [said(.Done), said(.Going)]
+        then "says so, has it put again apart, and goes on" {
+            owed.starts_with("!! THE COMPILER OF THE LAST LANDING, c1, WAS NOT PUT") &&
+                owed.ends_with("begun again") &&
+                once == 1
+        }
+        then "begins nothing where it is put, or another puts it" { others[0].is_empty() && others[1].contains("goes on beside it") && begun.get() == 1 }
+    }
+    given "the runner that keeps it, asked for no place" {
+        // what it says at each asking, the last for good, and whether it claims: what comes of it, and how often it was asked
+        let asked = (says: List<bool?>, claims: bool) -> {
+            let n: Cell<int> = Cell.new(0)
+            let stands = claimed_of(
+                () -> {
+                    n.set(n.get() + 1)
+                    says[[n.get(), says.length].min()! - 1]
+                },
+                () -> claims,
+            )
+            "${stands} ${n.get()}"
+        }
+        then "it holds where that says it stands and claims it" { asked([true], true) == "true 1" }
+        then "it does not where that says it is gone, asked once" { asked([false], true) == "false 1" }
+        then "one that says nothing is asked again" { asked([null, true], true) == "true 2" }
+        then "and given up for the pool where it never answers, or never claims it" {
+            asked([null], true) == "false 3" && asked([true], false) == "false 3"
+        }
+    }
+    then "is made on another runner where it failed, by the very compiler the pool answers, and says why where both failed" {
+        let tries: Cell<int> = Cell.new(0)
+        let failing = (times: int, on: string) -> () -> {
+            tries.set(tries.get() + 1)
+            if tries.get() <= times { "part 0 did not go up from ${on}" } else { "" }
+        }
+        let asked = (times: int) -> {
+            tries.set(0)
+            let came = put_tried([failing(times, "p1"), failing(times, "p2")])
+            "[${came}] ${tries.get()}"
+        }
+        same([asked(n) for n in 0..3].join("; "), "[] 1; [] 2; [part 0 did not go up from p2] 2")
+    }
+    then "is refused by another runner where the pool answers other octets, before anything is built there" {
+        let line = put_anew_line("k1", "5e1f", "c2")
+        let there = "bash packages/wisp2/src/remote/host/there.sh"
+        line.contains("; ${there} own-is k1 5e1f && ${there} own-down k1 && p=") &&
+            line
+                .contains(
+                    "\"\$p/store\" ${there} trunk-put c2 \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/k1/avra3\"",
+                ) &&
+            line.ends_with("s=\$?; find \"\$p\" -delete; exit \$s; }")
+    }
+    then "is the very compiler and store of the proof, whatever commit it was proven as" {
+        soon_line("c1", "c2")
+                .ends_with("there.sh trunk-soon c2 \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/put-c1/avra3\"") &&
+            put_line("c1", "c2")
+                .ends_with(
+                    "p=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/put-c1\"; AVRA_MACHINE_STORE_DIR=\"\$p/store\" bash packages/wisp2/src/remote/host/there.sh trunk-put c2 \"\$p/avra3\"",
+                )
+    }
+}
+
+spec "what a proof is kept by" {
+    let here = env("PWD") ?? "."
+    let at = "${here}/build/land-proof-key/${now_ns()}"
+    let wrote = (path: string, text: string) -> {
+        let _ = said_at(here, "mkdir -p '${at}/${dir_of(path)}'")
+        let _ = write_text("${at}/${path}", text)
+    }
+    let key = () -> proof_key(at) catch why -> "no: ${why}"
+    wrote("packages/avra3/src/main.av", "use @std.text.{t}\nfn main() -> int { 1 }\n")
+    let tool = [
+        "avra.toml",
+        "src/main.av",
+        "src/commands/land.av",
+        "src/commands/land_kept.av",
+        "src/remote/own_pool.av",
+        "src/remote/round.av",
+        "src/runs/peak.av",
+        "src/remote/host/boot.sh",
+        "src/remote/host/there.sh",
+        "src/commands/tests/prove_spec.av",
+    ]
+    for f in tool { wrote("packages/wisp2/${f}", "one\n") }
+    wrote("packages/wisp2/src/commands/prove.av", "fn proved() -> int { 1 }\n")
+    wrote("packages/std-text/src/text.av", "export fn t() -> int { 1 }\n")
+    wrote("runtime/avra_runtime.c", "int one;\n")
+    wrote("tools/none", "")
+    let _ = said_at(
+        at,
+        "cp '${here}/../../tools/compiler-sources.sh' tools/ && git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -q -m init",
+    )
+    let first = key()
+    mut others: List<string> = []
+    for f in tool.concat(["src/commands/prove.av"]) {
+        wrote("packages/wisp2/${f}", "two\n")
+        if key() != first { others.push(f) }
+    }
+    wrote("packages/std-text/README.md", "one\n")
+    let read_me = key()
+    let another_claim = proof_key(at, "another") catch why -> "no: ${why}"
+    wrote("packages/std-text/src/text.av", "export fn t() -> int { 2 }\n")
+    let package_moved = key()
+    wrote("packages/std-text/src/text.av", "const N: string = embed(\"../README.md\")\n")
+    let named = key()
+    wrote("packages/std-text/README.md", "two\n")
+    let noted = key()
+    wrote("runtime/avra_runtime.c", "int two;\n")
+    let runtime_moved = key()
+    wrote("packages/avra3/src/main.av", "use @std.text.{t}\nfn main() -> int { 2 }\n")
+    let compiler_moved = key()
+    let _ = removed_tree(at)
+    then "a change in any one file of this tool, a spec or a runner script among them, asks for no other" { same("${first.starts_with("no:")} ${others.join(" ")}", "false ") }
+    then "a note no source names asks for none, and one that an embed names does" { same("${read_me == first} ${noted == named}", "true false") }
+    then "another claim asks for another" { another_claim != first }
+    then "and so does a change in a package the compiler is built from, in the runtime, and in the compiler" { package_moved != first && runtime_moved != package_moved && compiler_moved != runtime_moved }
+}
+
+spec "the locks a landing leaves" {
+    then "are named where they were made since it began, and no other is" {
+        let at = "${env("PWD") ?? "."}/build/land-locks/${now_ns()}"
+        let _ = make_dirs("${at}/refs/heads")
+        let _ = write_text("${at}/refs/heads/x.lock", "")
+        let now = wall_secs()
+        let seen = locks_since(at, now - 60) catch []
+        let later = locks_since(at, now + 60) catch ["?"]
+        let _ = removed_tree(at)
+        seen == ["${at}/refs/heads/x.lock"] && later.is_empty()
+    }
+}
+
+spec "the record a landing leaves" {
+    then "says how long its proof waited for a runner, and that none came, but nothing of one that asked for none" {
+        same(
+            "${seated_told(236900, false)}|${seated_told(null, false)}|${seated_told(null, true)}",
+            "; its proof waited 236 s for a runner|; its proof had no runner yet|",
+        )
+    }
+    then "is said beside the landing's before" {
+        let at = "build/land-record/landings.tsv"
+        let _ = make_dirs(dir_of(at))
+        let _ = write_text(at, "")
+        let first = fullness_kept(at, "aaa", "one")
+        same(
+            "${first}|${fullness_kept(at, "bbb", "two")}",
+            "one|two\n    the landing before, aaa: one",
+        )
+    }
+}
+
+spec "what one of a landing's runs says" {
+    then "refuses by its own status, and by what kept it from one, never where it ended by 0" {
+        [
+            run_refused("the proof", 1, "", "it does not hold"),
+            run_refused("the proof", 74, "no runner held", "it does not hold"),
+            run_refused(
+                "the proof",
+                0,
+                "what it changed there could not be told",
+                "it does not hold",
+            ),
+        ] == ["it does not hold", "the proof could not run: no runner held", ""]
+    }
+    then "a table refused by a row asks for its cause, and one never made says that, and never that a row is past its limit" {
+        table_refusal(1).contains("`Cost:`") &&
+            !table_refusal(2).contains("Cost") &&
+            table_refusal(2).starts_with("no landing table was made")
+    }
+}

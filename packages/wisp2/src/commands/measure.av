@@ -1,0 +1,517 @@
+//! `wisp2 measure` — WHAT THE NEW COMPILER COSTS, AND WHETHER THAT IS WITHIN ITS LIMITS.
+//!
+//! TO ADD A CHECK, ADD A ROW TO `MEASURES`: the programs built (`runs/workload.av`), the edits each is built after
+//! (`runs/edit.av`), what is read off every build (`measure/reading.av`) and the limit it is held to (`measure/limit.av`).
+//! Where the limit is `.Kept`, `wisp2 measure accept <the measure>` then keeps its first numbers.
+//! TO MEASURE ANOTHER PROGRAM, add its directory under `benchmarks/programs`: its name is then a word of `measure` too.
+use @std.cli.{CliResult, Runnable, arg, command, option}
+use @std.io.{exists, write_text}
+use @std.path.{joined_path}
+use @std.process.{tool}
+use @std.text.{pad_right}
+use commands.land_kept.{TABLE_ROWS, LandRows}
+use commands.steps.{step, told, tree_root}
+use measure.fit.{fitted}
+use measure.kept.{MeasureBook, MeasureReason}
+use measure.ranked.{RankedBuild, fix_first}
+use measure.limit.{LANDING_LIMIT, MeasureJudged, MeasureLimit, RATIO_FLOOR, ratiod}
+use measure.reading.{MeasureAmount, MeasureOf, MeasureReading, MeasureSeat, MeasureSubject}
+use remote.round.{trunk_stored_path}
+use runs.commit.{WispCommit, compiler_kept}
+use runs.cost.{landing_gate}
+use runs.landing.{
+    LANDING_EDITS,
+    WispLanding,
+    WispProven,
+    before,
+    landing_let_go,
+    landing_table,
+    proven,
+}
+use runs.way.{WispKind, WispWay, WispRun, compiler, standing_compiler}
+use runs.edit.{WispEdit}
+use runs.workload.{WRITTEN, WispPath, WispProgram, WispWorkload}
+
+/// One check.
+type MeasureRow = { programs: WispWorkload, edits: List<WispEdit>, of: MeasureOf, limit: MeasureLimit }
+
+const FIRST: List<WispEdit> = [WispEdit.First]
+const FIRST_AND_AGAIN: List<WispEdit> = [WispEdit.First, WispEdit.Nothing]
+const WARM: List<WispEdit> = [WispEdit.Nothing, WispEdit.Body]
+const EVERY_EDIT: List<WispEdit> = WispEdit.every().drop(1)
+const BODY: List<WispEdit> = [WispEdit.Body]
+/// The first build, and one after a body changed: the compiler cold and after the edit a person makes most.
+const COLD_AND_BODY: List<WispEdit> = [WispEdit.First, WispEdit.Body]
+/// What a scaling row builds each size after: the first build and the edits a person makes most that a made program takes.
+const SCALED_EDITS: List<WispEdit> = [
+    WispEdit.First,
+    WispEdit.Nothing,
+    WispEdit.Body,
+    WispEdit.CalledBody,
+    WispEdit.FnCalled,
+    WispEdit.Signature,
+]
+
+/// Every check. The growth rows read each family of questions at a program and at twice it: a family whose work is linear
+/// in the program reads 2.00×, and one whose cost is the program's square reads 4.00×, whatever the machine was doing.
+const MEASURES: List<MeasureRow> = table<MeasureRow> {
+    programs         | edits           | of            | limit
+    .Written         | FIRST_AND_AGAIN | .Time         | .Shown
+    .Written         | WARM            | .Warm         | .AtMost(100)
+    .Written         | WARM            | .Outside      | .AtMost(500)
+    .Written         | WARM            | .FixFirst     | .Shown
+    .Compiler        | FIRST           | .Cold         | .AtMost(45000)
+    .Compiler        | BODY            | .Outside      | .AtMost(500)
+    .Compiler        | LANDING_EDITS   | .Landing      | LANDING_LIMIT
+    .Scaled(100, 4)  | SCALED_EDITS    | .Scaling      | .AtMost(115)
+    .Written         | WARM            | .Redundancy   | .Shown
+    .Compiler        | COLD_AND_BODY   | .Redundancy   | .Shown
+    .Written         | FIRST_AND_AGAIN | .Instructions | .Kept(103, 0)
+    .Written         | FIRST_AND_AGAIN | .Memory       | .Kept(120, 16000000)
+    .Written         | FIRST_AND_AGAIN | .Disk         | .Kept(120, 256000)
+    .Written         | FIRST_AND_AGAIN | .CleanUp      | .Shown
+    .Written         | FIRST_AND_AGAIN | .Freed        | .Kept(120, 256000)
+    .OnCores("text") | FIRST           | .Asked        | .Beside(120, 10)
+    .Scaled(200, 2)  | FIRST           | .Asked        | .Beside(220, 10)
+    .Scaled(200, 2)  | EVERY_EDIT      | .Asked        | .Beside(100, 0)
+    .Scaled(200, 2)  | FIRST           | .Waste        | .Beside(220, 10)
+    .Scaled(200, 2)  | EVERY_EDIT      | .Waste        | .Beside(100, 0)
+    .Scaled(200, 2)  | FIRST           | .FamilyTime   | .Beside(260, 20000)
+    .Scaled(200, 2)  | FIRST           | .FamilyMemory | .Beside(260, 1000000)
+    .Scaled(200, 2)  | FIRST           | .Growth       | .Ratio(250)
+    .Scaled(200, 2)  | BODY            | .Growth       | .Ratio(250)
+    .Longer(400)     | FIRST           | .Growth       | .Ratio(250)
+}
+
+/// What every program measured is linked to be: the one a person waits for.
+const MEASURED: WispKind = WispKind.Development
+const LINKED: string = "every program linked ${MEASURED.word()}"
+
+/// How many times a written program is built after nothing or after a body: their time is what a person waits for, so the
+/// best of a few is taken.
+const TURNS: int = 5
+
+/// The word that keeps what was measured instead of judging it.
+const ACCEPT: string = "accept"
+
+export command measure {
+    description: "What does the compiler cost, and is that within its limits?"
+    options: [compiler, because, before, proven]
+    args: [words]
+    run: MeasureCmd {}
+}
+
+export option because { description: "with accept: why a kept number may rise, or is what it is; with landing: the branch's `Cost: <row> | <the most it may reach> | <why>` lines, each accepting that row past its limit" }
+
+export arg words {
+    description: "measures and programs, by name; all where none is. `accept` before them keeps the numbers"
+    variadic: true
+}
+
+/// How this ends where nothing was measured, so nothing was judged either.
+export const UNMEASURED: int = 2
+
+type MeasureCmd = {}
+
+impl Runnable for MeasureCmd {
+    fn run(args: CliResult) -> int {
+        let words = args.args_of("words")
+        let accepts = words.get(0) == ACCEPT
+        let asked = match asked_by(if accepts { words.drop(1) } else { words }) {
+            .Ok(a) -> a,
+            .Err(why) -> {
+                eprintln("wisp2 measure: ${why}")
+                return 2
+            },
+        }
+        let by = match WispWay.named(args, MEASURED) {
+            .Ok(w) -> w,
+            .Err(why) -> {
+                eprintln("wisp2 measure: ${why}")
+                return 2
+            },
+        }
+        let by = match standing_compiler(by.tree, by.compiler) {
+            .Ok(chosen) -> by with { compiler: chosen },
+            .Err(why) -> {
+                eprintln("wisp2 measure: ${why}")
+                return 2
+            },
+        }
+        if accepts {
+            told(
+                "measure accept",
+                "what the compiler costs, ${LINKED}, kept",
+                () -> accepted(asked, by, args.option("because")),
+            )
+        } else {
+            let measured: Cell<bool> = Cell.new(false)
+            let ended = told(
+                "measure",
+                "what the compiler costs, ${LINKED}, and whether that is within its limits",
+                () -> judged(asked, by, args.option("because"), measured),
+            )
+            if measured.get() { ended } else { UNMEASURED }
+        }
+    }
+}
+
+/// What `words` ask for.
+fn asked_by(words: List<string>) -> Result<MeasureAsked, string> { MeasureAsked.read(words, WispWorkload.Written.programs(tree_root()?)?) }
+
+/// What is asked for: the measures and the programs named. Where none is named, all.
+export type MeasureAsked = { measures: List<MeasureOf> = [], programs: List<WispProgram> = [] }
+
+impl MeasureAsked {
+    /// What `words` name, where the programs are `programs`.
+    static fn read(words: List<string>, programs: List<WispProgram>) -> Result<MeasureAsked, string> {
+        let both = programs.filter((p) -> MeasureOf.worded(p) != null)
+        if !both.is_empty() { fail "`${both[0]}` is a program and a measure: name its directory under ${WRITTEN} otherwise" }
+        let strangers = words.filter((w) -> MeasureOf.worded(w) == null && !programs.contains(w))
+        if !strangers.is_empty() {
+            fail "nothing is named ${strangers.map("`${it}`").join(", ")}\n  measures: ${MeasureOf.every().map(it.word()).join(", ")}\n  programs: ${programs.join(", ")}"
+        }
+        .Ok(
+            MeasureAsked {
+                measures: [m! for w in words for m in [MeasureOf.worded(w)] if m != null],
+                programs: words.filter((w) -> programs.contains(w)),
+            },
+        )
+    }
+
+    /// The checks of it: of every measure where none is named, but those run only by name; where a program is, the checks
+    /// of the written programs alone.
+    fn rows() -> List<MeasureRow> {
+        MEASURES
+            .filter((r) -> self.measures.contains(r.of) || self.measures.is_empty() && !r.of.by_name())
+            .filter((r) -> self.programs.is_empty() || r.programs == .Written)
+    }
+}
+
+/// A check run: what it read, each judged.
+type MeasureRan = { row: MeasureRow, readings: List<MeasureJudged>, built: List<RankedBuild> = [], table: string = "", log: WispPath? = null }
+
+impl MeasureRow {
+    /// Each family's questions worked out, and the whole build's instructions, after each edit, fitted over the sizes `runs`
+    /// were built at: only what fits a line well and is large enough at the largest size to mean anything.
+    fn scaled(runs: List<WispRun>) -> List<MeasureJudged> {
+        [j for e in self.edits for j in self.curves(e, runs.filter(it.edit == e))]
+    }
+
+    /// The fitted curves of the builds `at`, all after `edit`, the smallest program first.
+    fn curves(edit: WispEdit, at: List<WispRun>) -> List<MeasureJudged> {
+        let families = [w.family() for r in at for w in r.done?.work ?? []].distinct()
+        let costs = [ScaledCost {
+            what: f,
+            costs: at.map((r) -> (r.done?.work ?? []).find(it.family() == f)?.computed ?? 0),
+        } for f in families]
+            .concat([ScaledCost { what: WHOLE_BUILD, costs: at.map(it.done?.instructions ?? 0) }])
+        [MeasureJudged {
+            reading: MeasureReading {
+                seat: MeasureSeat {
+                    of: .Scaling,
+                    program: self.programs.word(),
+                    edit: edit,
+                    what: c.what,
+                },
+                amount: curve!.exponent,
+                idle: true,
+            },
+            limit: self.limit,
+        } for c in costs if c.costs.last() ?? 0 >= SCALING_FLOOR for curve in [fitted(c.costs)] if curve != null && curve!.fit >= FIT_FLOOR]
+    }
+
+    /// What is said of it on the screen: a growth row is each family's time at two sizes, whatever measure reads it.
+    fn word() -> string { if self.limit.divides() { "growth" } else { self.of.word() } }
+
+    /// It read off `runs`, each reading judged: by the number `book` keeps for it, or by the program it is set beside.
+    fn ran(runs: List<WispRun>, book: MeasureBook) -> Result<MeasureRan, string> {
+        if self.of == .Scaling { return .Ok(MeasureRan { row: self, readings: self.scaled(runs) }) }
+        if self.of == .Growth && !self.limit.divides() {
+            fail "growth is each family's own time at twice the program over its time at it: hold it to a ratio"
+        }
+        if self.of != .Growth && self.limit.divides() {
+            fail "a ratio is of growth alone: ${self.of.word()} is one amount, not one over another"
+        }
+        let all = [m for r in runs if self.edits.contains(r.edit) for m in self.of.read(r)?]
+        let judged = match self.limit {
+            .AtMost(_) or .Shown -> [MeasureJudged { reading: m, limit: self.limit } for m in all],
+            .Kept(_, _) -> [MeasureJudged { reading: m, limit: self.limit, by: book.of(m) } for m in all],
+            .Beside(_, _) -> {
+                mut amounts: Map<MeasureSeat, MeasureAmount> = {}
+                for m in all { amounts.set(m.seat, m.amount) }
+                [MeasureJudged {
+                    reading: m,
+                    limit: self.limit,
+                    by: amounts.get(m.seat with { program: like! }) ?? 0,
+                } for m in all for like in [self.programs.beside(m.seat.program)] if like != null]
+            },
+            .Ratio(hundredths) -> {
+                mut amounts: Map<MeasureSeat, MeasureAmount> = {}
+                mut idles: Map<MeasureSeat, bool> = {}
+                for m in all {
+                    amounts.set(m.seat, m.amount)
+                    idles.set(m.seat, m.idle)
+                }
+                [MeasureJudged {
+                    reading: m with { idle: m.idle && idles.get(m.seat with { program: like! }) ?? false },
+                    limit: self.limit,
+                    by: amounts.get(m.seat with { program: like! }),
+                    twin: like!,
+                    ratio: ratiod(amounts.get(m.seat with { program: like! }), m.amount),
+                } for m in all for like in [self.programs.beside(m.seat.program)] if like != null]
+            },
+        }
+        .Ok(
+            MeasureRan {
+                row: self,
+                readings: judged,
+                built: [RankedBuild { edit: r.edit, done: r.done } for r in runs if self.edits.contains(r.edit)],
+            },
+        )
+    }
+}
+
+impl MeasureRan {
+    /// Why some of its readings are not held: too little time at a program to divide by, or in what a count is past by.
+    fn little_word() -> string {
+        if self.row.limit is .Ratio(_) { "timed under ${self.row.of.told(RATIO_FLOOR)} at the larger program" } else { "a count past what it is set beside by too little time to judge" }
+    }
+
+    /// What is said of it: its readings judged, a landing's table beside them, and what to fix first where it lists that.
+    fn told() -> string {
+        match self.row.of {
+            .FixFirst -> "  · fix first, by waste and by time\n${fix_first(self.built)}",
+            .Landing -> "${self.verdict()}\n${self.table}\n${fix_first(self.built)}",
+            rest -> self.verdict(),
+        }
+    }
+
+    /// The reading nearest its limit where every one is held, else each past its own; each as it is where no number is kept.
+    fn verdict() -> string {
+        let over = self.readings.filter(!it.held())
+        let unread = self.readings.filter(it.unread())
+        let unkept = self.readings.filter(it.unkept())
+        let unjudged = self.readings.filter(it.unjudged())
+        let small = self.readings.filter(it.too_little())
+        let head = pad_right(self.row.word(), 12)
+        if !over.is_empty() {
+            let beside = if small.is_empty() { "" } else { "; ${small.length} more by too little time to judge" }
+            return listed(
+                "✗",
+                "${head} ${over.length} of ${self.readings.length} past their limits${beside}",
+                worst(over),
+            )
+        }
+        if !unread.is_empty() {
+            return listed(
+                "·",
+                "${head} ${unread.length} of ${self.readings.length} have no ratio",
+                unread,
+            )
+        }
+        if !unkept.is_empty() {
+            return listed(
+                "·",
+                "${head} ${unkept.length} of ${self.readings.length} have no number kept",
+                unkept,
+            )
+        }
+        if self.row.limit is .Shown { return listed("·", "${head} shown, held to nothing", self.readings) }
+        if !small.is_empty() {
+            return listed(
+                "✓",
+                "${head} ${small.length} of ${self.readings.length} not held: ${self.little_word()}",
+                worst(self.readings.filter(!it.too_little())),
+            )
+        }
+        if !unjudged.is_empty() {
+            return listed(
+                "·",
+                "${head} ${unjudged.length} of ${self.readings.length} not judged",
+                self.readings,
+            )
+        }
+        listed(
+            "✓",
+            "${head} ${self.readings.length} within their limits, nearest:",
+            worst(self.readings).take(1),
+        )
+    }
+}
+
+/// `readings`, the one that takes most of its limit first.
+fn worst(readings: List<MeasureJudged>) -> List<MeasureJudged> { readings.sorted_by_key((j) -> 0 - j.taken()) }
+
+/// As many readings as are said of one check.
+const TOLD: int = 20
+
+/// `readings` under `head`, a line each, and how many more there are.
+fn listed(mark: string, head: string, readings: List<MeasureJudged>) -> string {
+    let more = if readings.length > TOLD { ["      and ${readings.length - TOLD} more"] } else { [] }
+    ["  ${mark} ${head}"]
+        .concat(readings.take(TOLD).map("      ${it.told()}"))
+        .concat(more)
+        .join("\n")
+}
+
+/// `rows` run over the programs of `asked`: each set of programs is built once for all the rows that read it.
+fn ran(
+    asked: MeasureAsked,
+    rows: List<MeasureRow>,
+    by: WispWay,
+    book: MeasureBook,
+    because: MeasureReason,
+) -> Result<List<MeasureRan>, string> {
+    if rows.is_empty() { fail "${asked.measures.map(it.word()).join(", ")}: not measured of ${asked.programs.join(", ")}" }
+    let built = rows.filter(it.of != .Landing)
+    .Ok(
+        [row.ran(runs, book)? for over in built.map(it.programs).distinct() for mine in [built.filter(it.programs == over)] for runs in [
+            step(
+                over.word(),
+                () -> (by with { turns: if over == .Written { TURNS } else { 1 }, profiled: mine.any(it.of == .Redundancy) })
+                    .runs(over, edits_of(mine), asked.programs),
+            )?,
+        ] for row in mine]
+            .concat([landing_ran(row, by, because)? for row in rows if row.of == .Landing]),
+    )
+}
+
+/// The landing row run: the compiler built by the before and the after, each over its own tree and store, each edit of the table,
+/// the after's time held to the before's.
+fn landing_ran(row: MeasureRow, by: WispWay, because: MeasureReason) -> Result<MeasureRan, string> {
+    let before? = by.before else { fail "landing sets two compilers beside each other: name the commit before the change, --before <commit>" }
+    let landing = (landing_planned(by.tree, before, by.proven)?) with { because: because }
+    let made = step("the compiler, by the before and the after", () -> landing.landed())?
+    let built = made.built
+    let afters = built.filter(it.side == .After)
+    let ran = MeasureRan {
+        row: row,
+        readings: made.rows,
+        built: afters.map(RankedBuild { edit: it.edit, done: it.done }),
+        table: "${made.told()}\n${landing_table(built)}",
+    }
+    let log = landing.kept(by.tree, made.after, ran.told())?
+    let rows = joined_path(by.tree, TABLE_ROWS)
+    let _ = write_text(rows, LandRows { rows: made.rows.map(it.gated()) }.json_text()) catch { fail "${rows} could not be written" }
+    .Ok(ran with { log: log })
+}
+
+/// How the landing's before compiler is had: the before commit's own avra3 where one already stands (a runner's stored
+/// trunk compiler of that commit, or one built there before), else the seeded compiler on PATH builds the commit's
+/// sources; never this tree's own candidate, which a change to what the compiler writes may not be able to build older
+/// sources with.
+/// Where the tree here was proven as the commit `proven`, both compilers are asked of the pool first.
+fn landing_planned(tree: WispPath, before: string, proven: string?) -> Result<WispLanding, string> {
+    let named = if exists(joined_path(tree, ".git")) { WispCommit.called(before) } else { WispCommit.standing(tree, before) }
+    let sha = match named { .Ok(c) -> c.of, .Err(_) -> before }
+    let pooled = if proven == null { null } else { WispProven { before: WispCommit(sha), after: WispCommit(proven!) } }
+    let stood = compiler_kept(tree, WispCommit(sha))
+    if stood != null { return .Ok(WispLanding { before: before, before_at: stood!, proven: pooled }) }
+    let stored = trunk_stored_path(WispCommit(sha))
+    let cached = joined_path(tree, "build/commits/.kept/${sha}/avra3")
+    let seeded = tool("avra3") catch {
+        fail "the landing table has no before compiler for commit ${before}: no stored avra3 at ${stored} or ${cached}, and no seeded avra3 on PATH; it is never built by this tree's own"
+    }
+    .Ok(WispLanding { before: before, before_builder: seeded.path, proven: pooled })
+}
+
+/// The edits `rows` read, each once, in the order they are made, after the first build every other follows.
+fn edits_of(rows: List<MeasureRow>) -> List<WispEdit> { WispEdit.every().filter((e) -> e == .First || rows.any(it.edits.contains(e))) }
+
+/// Every check run by the compiler at `compiler`.
+export fn costs_judged(compiler: WispPath) -> Result<string, string> { judged(MeasureAsked {}, WispWay { compiler: compiler, kind: MEASURED, tree: tree_root()? }, "") }
+
+/// The copies of a landing's table let go of where `asked` made one: one that stays is said, and refuses nothing.
+fn copies_let_go(asked: MeasureAsked, tree: WispPath) {
+    if !asked.rows().any(it.of == .Landing) { return }
+    let left = landing_let_go(tree)
+    if !left.is_empty() { println("  ${left}: the next table clears it before it begins") }
+}
+
+/// `asked` measured and judged: what is said of it, held or not, then where a check kept all it read.
+fn judged(
+    asked: MeasureAsked,
+    by: WispWay,
+    because: MeasureReason,
+    measured: Cell<bool> = Cell.new(false),
+) -> Result<string, string> {
+    // its rows are said and kept before the copies are let go of, and however it ended they are
+    let ended = judged_there(asked, by, because, measured)
+    copies_let_go(asked, by.tree)
+    ended
+}
+
+/// `asked` measured, said and kept, its copies standing after; `measured` once there are rows to judge.
+fn judged_there(asked: MeasureAsked, by: WispWay, because: MeasureReason, measured: Cell<bool>) -> Result<
+    string,
+    string,
+> {
+    let checks = ran(asked, asked.rows(), by, MeasureBook.read(by.tree)?, because)?
+    measured.set(true)
+    for c in checks { println(c.told()) }
+    let logs = [log! for c in checks for log in [c.log] if log != null]
+        .map("\n  all of it: ${it}")
+        .join("")
+    match verdict(checks, because) {
+        .Ok(held) -> .Ok("${held}${logs}"),
+        .Err(why) -> .Err("${why}${logs}"),
+    }
+}
+
+/// What `checks` read against their limits: what held, or what did not and how to look closer.
+fn verdict(checks: List<MeasureRan>, because: MeasureReason) -> Result<string, string> {
+    let all = checks.flat_map(it.readings)
+    let over = all.filter(!it.held())
+    let landing = all.filter(it.reading.seat.of.landed())
+    let past = over.filter(!it.reading.seat.of.landed())
+    let unread = all.filter(it.unread())
+    let unkept = all.filter(it.unkept())
+    let judged = all.filter(it.most() != null && !it.unjudged() && !it.too_little() && !it.unread())
+    match landing_gate(landing.map(it.gated()), because) {
+        .Ok(said) -> { if !said.is_empty() { println(said) } },
+        .Err(why) -> { fail why },
+    }
+    if !past.is_empty() {
+        let s = worst(past)[0].reading.seat
+        fail "${past.length} of ${all.length} past their limits. Look closer: ${s.of.closer(s.program)}"
+    }
+    if !unread.is_empty() {
+        fail "${unread.length} of ${all.length} have no ratio, which is not a pass: a family timed at one size and not at the other. ${worst(unread)[0].told()}"
+    }
+    if !unkept.is_empty() { fail "${unkept.length} of ${all.length} have no number kept for this machine. Keep them: wisp2 measure accept" }
+    if judged.is_empty() { return .Ok("${all.length} read, none of them judged") }
+    .Ok(
+        "${judged.length} within their limits${if judged.length == all.length { "" } else { ", ${all.length - judged.length} held to none or not judged" }}",
+    )
+}
+
+/// `asked` measured and kept: a number that fell by itself, a first one with `because` beside it where it is given, and
+/// one past its limit only where `because` says why; one that rose within its limit stays as it was.
+fn accepted(asked: MeasureAsked, by: WispWay, because: MeasureReason) -> Result<string, string> {
+    let book = MeasureBook.read(by.tree)?
+    let rows = asked.rows().filter(it.limit.keeps())
+    let checks = ran(asked, rows, by, book, because)?
+    let all = checks.flat_map(it.readings)
+    let rose = all.filter(!it.held())
+    if !rose.is_empty() { println(listed(if because == "" { "✗" } else { "↑" }, "past their limits", worst(rose))) }
+    if !rose.is_empty() && because == "" { fail "nothing is kept: say why they may rise, wisp2 measure accept --because \"…\"" }
+    let kept = all.fold(book, (b, j) -> j.kept_in(b, because))
+    // where only some programs are measured, one that is not is not gone
+    let at = if asked.programs.is_empty() { kept.without_gone(rows.map(it.of), all.map(it.reading)) } else { kept }
+        .written(by.tree)?
+    .Ok("${all.length} measured, kept in ${at}")
+}
+
+/// One cost of a scaling row at each size, the smallest program first, and what it is the cost of.
+type ScaledCost = { what: MeasureSubject, costs: List<MeasureAmount> }
+
+/// What the whole build's instructions are called among the families.
+const WHOLE_BUILD: MeasureSubject = "the whole build, instructions"
+
+/// The least a cost may be at the largest size for its curve to be judged: a family that worked out a handful of questions
+/// fits any exponent at all.
+const SCALING_FLOOR: MeasureAmount = 20
+
+/// How well, in hundredths, the points must lie on the fitted line for its exponent to be judged.
+const FIT_FLOOR: int = 90

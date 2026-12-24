@@ -1,0 +1,57 @@
+// A required context a generator declares is held as a written one is: set before a program reads it.
+use @std.test.{all_of, same}
+use features.annotations.generated.{AvraGenerated, AvraMade, generating, per_ask}
+use features.ctxs.voices.{context_required}
+use tests.prelude_support.{prelude_built}
+
+/// What generators are written with, and a generator that marks a type.
+const GENERATORS: Map<string, string> = {
+    "@std.meta": "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n",
+    "@q.gen": "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n",
+}
+
+/// A type the generator marks, and what its companion declares: a required context, and a fn reading it.
+const MARKED: string = "use @q.gen.{gen}\n\n@gen\nexport type Kept = { n: int }\n"
+
+/// What the program `text` is refused for, beside the packages `beside`, where the generator declares a required context
+/// and `kept_depth`, which reads it.
+fn generated_refused(text: string, beside: Map<string, string> = {}) -> string {
+    ctx generating = per_ask(
+        (_a) -> AvraGenerated
+            .Made(
+                [
+                    AvraMade { text: "export ctx depth: int\n" },
+                    AvraMade { text: "export fn kept_depth() -> int { ctx.depth }\n" },
+                ],
+            ),
+    )
+    prelude_built(text, {..GENERATORS, ..beside}).refused.map(it.voice.said).join(" / ")
+}
+
+/// What a program that reaches the read through `kept_depth` is refused for.
+const UNSET: string = context_required("depth", "program", "`kept_depth`").said
+
+spec "a required context — one a generator declares" {
+    then "is refused where the program reads it with nothing setting it" {
+        all_of(
+            [
+                same(generated_refused("${MARKED}let r = kept_depth()\n"), UNSET),
+                same(
+                    generated_refused(
+                        "use @q.shop.{kept_depth}\nlet r = kept_depth()\n",
+                        {"@q.shop": MARKED},
+                    ),
+                    UNSET,
+                ),
+            ],
+        )
+    }
+    then "is lawful under a set of it" {
+        same(
+            generated_refused(
+                "${MARKED}fn go() -> int {\n    ctx depth = 1\n    kept_depth()\n}\nlet r = go()\n",
+            ),
+            "",
+        )
+    }
+}

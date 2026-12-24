@@ -1,0 +1,166 @@
+// LLVM is loaded by the first call into it: what that call carries arrives, however many make it at once, and an LLVM that
+// cannot be used is refused in words.
+use @std.io.{env, env_or, make_dirs, read_text, this_process, write_text}
+use @std.path.{joined_path}
+use @std.process.{Command, Exit, Outcome, Output, cmd, tool_at}
+use @std.test.{same}
+
+const FIXTURES: string = "src/tests/llvm_load"
+
+const LOADER: string = "src/c/llvm_load.c"
+
+/// The LLVM whose headers and clang the fixtures are made with.
+fn prefix() -> string { env("LLVM_PREFIX") ?? "/opt/homebrew/opt/llvm" }
+
+/// `c` run out; one that did not start is a failure in its own words.
+fn finished(c: Command) -> Outcome {
+    match c.outcome() {
+        .Ok(o) -> o,
+        .Err(e) -> Outcome {
+            exit: Exit.Code(127),
+            out: Output { stdout: "", stderr: e.describe().message, truncated: false },
+            took_ms: 0,
+        },
+    }
+}
+
+fn clang(args: List<string>) -> Outcome {
+    finished(
+        cmd(
+            tool_at("clang", joined_path(prefix(), "bin/clang")),
+            ["-w", "-I${prefix()}/include"].concat(args),
+        ),
+    )
+}
+
+/// Where the files of `name` stand, made.
+fn scratch(name: string) -> string {
+    let at = joined_path(env_or("TMPDIR", "/tmp"), "avra-llvm-load-${this_process()}/${name}")
+    let _ = make_dirs(joined_path(at, "lib"))
+    at
+}
+
+/// What `calls.c` says of its first call made `way`, its prefix holding what `library` makes there: its words, or its
+/// status and its complaint.
+fn called(name: string, way: string, library: fn(string) -> bool) -> string {
+    let at = scratch(name)
+    if !library(at) { return "the library did not build" }
+    let program = joined_path(at, "calls")
+    let built = clang(
+        [
+            "-O2",
+            "-DAVRA_LLVM_PREFIX=\"${at}\"",
+            LOADER,
+            joined_path(FIXTURES, "calls.c"),
+            "-lpthread",
+            "-ldl",
+            "-o",
+            program,
+        ],
+    )
+    if !(built.exit is .Clean) { return built.out.stderr }
+    let ran = finished(cmd(tool_at("calls", program), [way]))
+    match ran.exit {
+        .Clean -> ran.out.stdout.trim(),
+        .Code(n) -> "${n}: ${ran.out.stderr.replace(at, "PREFIX").trim()}",
+        .Signal(n, _) -> "signal ${n}",
+    }
+}
+
+/// A library at the prefix `at` whose version begins with `major` and goes on as the headers' does, under each name a
+/// system looks for.
+fn library_of(at: string, major: string) -> bool {
+    let names = [n for n in listed() if n != "LLVMAddGlobal" && n != "LLVMAddFunction"]
+    let _ = write_text(joined_path(at, "names.h"), ["NAMED(${n})\n" for n in names].join("")) catch { return false }
+    ["dylib", "so"]
+        .all((kind: string) -> library_made(at, major, joined_path(at, "lib/libLLVM.${kind}")))
+}
+
+fn library_made(at: string, major: string, out: string) -> bool {
+    clang(
+        [
+            "-shared",
+            "-fPIC",
+            "-I${at}",
+            "-include",
+            "llvm/Config/llvm-config.h",
+            "-DMAJOR=${major}",
+            "-DMINOR=LLVM_VERSION_MINOR",
+            "-DPATCH=LLVM_VERSION_PATCH",
+            joined_path(FIXTURES, "library.c"),
+            "-o",
+            out,
+        ],
+    )
+        .exit is .Clean
+}
+
+fn same_version(at: string) -> bool { library_of(at, "LLVM_VERSION_MAJOR") }
+
+fn no_library(_at: string) -> bool { true }
+
+/// What stands before a fn's name in the name of its place in the loader.
+const PLACE: string = "at_"
+
+/// The names the loader lists, as its object holds a place for each: a name this machine's LLVM gives is spelled by a macro.
+fn listed() -> List<string> {
+    [n.substring(PLACE.length, n.length) for n in symbols(LOADER, "-g") if n.starts_with(PLACE)]
+}
+
+/// The names of LLVM's that writing objects asks for, by its C and by its Avra, but the version, which the loader answers.
+fn asked() -> List<string> {
+    let by_c = [n for n in symbols("src/c/llvm_wrapper.c", "-u") if n.starts_with("LLVM") && n != "LLVMGetVersion"]
+    by_c.concat(declared())
+}
+
+/// The names of LLVM's the package's Avra asks for with no C between.
+fn declared() -> List<string> {
+    [line.split("(")[0].replace("extern fn ", "") for line in (read_text("src/llvm_api.av") catch "").split("\n") if line.starts_with("extern fn LLVM")]
+}
+
+/// The names `nm` says under `which` of the object of `source` — unoptimized, so what only another platform reaches is among
+/// them; what clang said where it made none.
+fn symbols(source: string, which: string) -> List<string> {
+    let object = joined_path(scratch("symbols"), "made.o")
+    let made = clang(
+        ["-O0", "-c", source, "-I../../runtime", "-DAVRA_HOT_LEAVES=\"none\"", "-o", object],
+    )
+    if !(made.exit is .Clean) { return [made.out.stderr] }
+    [unmarked(l.split(" ").last() ?? "") for l in finished(cmd(tool_at("nm", "/usr/bin/nm"), [which, object])).out.stdout.split("\n")]
+}
+
+/// `name` as C spells it: Mach-O writes a `_` before each.
+fn unmarked(name: string) -> string { if name.starts_with("_") { name.substring(1, name.length) } else { name } }
+
+/// What the places a call fills come to, as `library.c` weighs them.
+const SUM: string = "1242.5"
+
+spec "llvm_load — the first call into LLVM loads it" {
+    then "arguments past every register arrive, whole and fractions, at the call that loads and at the next" {
+        same(called("filled", "filled", same_version), "${SUM} ${SUM}")
+    }
+    then "an answer wider than the registers comes back" { same(called("wide", "wide", same_version), "9 4 13 5 36 7") }
+    then "eight threads making the first call at once each hear it answered" {
+        same(called("threads", "threads", same_version), [SUM for _i in 0..8].join(" "))
+    }
+    then "a process that calls nothing of it loads nothing" { same(called("unused", "none", no_library), "") }
+    then "no library at the prefix is refused, naming where it was looked for" {
+        let said = called("missing", "filled", no_library)
+        said.starts_with("2: LLVM cannot be loaded: ") && said.contains("PREFIX/lib/libLLVM.")
+    }
+    then "an LLVM of another version is refused, naming both" {
+        let said = called("another", "filled", (at: string) -> library_of(at, "3"))
+        said.starts_with("2: LLVM cannot be loaded: PREFIX/lib/libLLVM.") &&
+            said.contains(" is 3.") &&
+            said.contains("this compiler was built against ") &&
+            said.ends_with(" — build it again")
+    }
+    then "every name of LLVM's asked for is listed" {
+        let names = listed()
+        same([n for n in asked() if !names.contains(n)].join(" "), "")
+    }
+    then "every name listed is asked for" {
+        let names = asked()
+        same([n for n in listed() if !names.contains(n)].join(" "), "")
+    }
+}

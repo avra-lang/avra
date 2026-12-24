@@ -1,0 +1,72 @@
+// The task law: a task is joined by the block that spawned it, so only an owner holds one — a task, a nullable task,
+// a list of tasks — and nothing carries one past that block: no answer, no field, no capture, no write over it.
+use @std.test.{same}
+
+/// A fn a task runs, before each program.
+const ONE: string = "fn one() -> int { 1 }\n"
+
+/// What the program `entry`, after `ONE`, refuses, `/` between.
+fn law_refused(entry: string) -> string { prelude_refused("${ONE}${entry}") }
+
+/// What is said of a task carried past the block that spawned it.
+const ESCAPES: string = "a task cannot outlive the block that spawned it"
+
+/// What is said of a write over a task.
+const OVERWRITTEN: string = "this write leaves the task it replaces unjoined"
+
+spec "the task law" {
+    then "a fn answering a task lets it outlive its block" {
+        same(
+            law_refused("fn start() -> Task<int> {\n    spawn one()\n}\nlet a = start().await\n"),
+            ESCAPES,
+        )
+    }
+    then "a write over a binding holding a task leaves it unjoined" {
+        same(
+            law_refused(
+                "fn f() -> int {\n    mut t = spawn one()\n    t = spawn one()\n    t.await\n}\nlet a = f()\n",
+            ),
+            OVERWRITTEN,
+        )
+    }
+    then "a map cannot own a task" {
+        same(
+            law_refused(
+                "fn f() -> int {\n    let m = {\"a\": spawn one()}\n    m.length\n}\nlet a = f()\n",
+            ),
+            "a `Map<string, Task<int>>` cannot own a task — nothing joins it where the block ends",
+        )
+    }
+    then "a lambda capturing a task carries it out" {
+        same(
+            law_refused(
+                "fn f() -> int {\n    let t = spawn one()\n    let g = () -> t.await\n    g()\n}\nlet a = f()\n",
+            ),
+            ESCAPES,
+        )
+    }
+    then "a lambda answering a task carries it out, a spawn's own body does not" {
+        same(
+            law_refused(
+                "fn f() -> int {\n    let g = () -> spawn one()\n    g().await\n}\nlet a = f()\n",
+            ),
+            ESCAPES,
+        )
+    }
+    then "a record with a field holding a task carries it out" {
+        same(
+            law_refused(
+                "type Job = { t: Task<int> }\nfn f() -> int {\n    let j = Job { t: spawn one() }\n    j.t.await\n}\nlet a = f()\n",
+            ),
+            ESCAPES,
+        )
+    }
+    then "a task, a list of tasks and a nullable task are owners, refused nothing" {
+        same(
+            law_refused(
+                "fn f() -> int {\n    let t = spawn one()\n    let ts = [spawn one()]\n    let n: Task<int>? = spawn one()\n    t.await + ts[0].await\n}\nlet a = f()\n",
+            ),
+            "",
+        )
+    }
+}

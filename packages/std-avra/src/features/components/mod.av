@@ -1,0 +1,131 @@
+//! COMPONENTS: a component's instance, its settings, the child instances its list fields hold, and a block written as a fn, which fills its one fn field. One with a head written after its word fills its first head seat, and the block is the
+//! rest. Its expression form: a head is a text, a path starting at a name with a step, or any expression that reads no
+//! block, and a block after any head is its settings; where a call, member, index or record reads the same tokens, that
+//! reading stands.
+use @std.syntax.{SyntaxSpells, constraint, lower, rule, shape}
+use feature.{language_feature}
+
+/// What an instance or a literal is: the type its name names over the arguments written after it — `tray<int> { … }` is a
+/// `tray<int>`, and an argument left off is learned from what it holds before it is its default.
+export const TYPED_NAME: SyntaxSpells = SyntaxSpells {
+    name: "name",
+    args: "targs.targ",
+    learned: true,
+}
+
+/// A component's instance: its head written after the word, its settings and child instances in the block after it, and the
+/// lists they fill — or, where its component answers a template, that template copied in its place.
+export language_feature components_feature {
+    name: "components"
+    /// A child an instance's block gives, one value or a list written there (`run`): its statement wants the element of its
+    /// record's one list, `slot`, or a run of them. Made by the meaning stage alone (`children_wanted`), never by the parser.
+    rule wanted {
+        exported: true
+        shape: shape { slot:word run:":"? stmt }
+        within: ["initialized"]
+        types: [
+            constraint { stmt <: gathered(member(initialized, slot)) unless run },
+            constraint { stmt <: gathered_run(member(initialized, slot)) when run },
+            constraint { it = stmt },
+        ]
+        lowers: [lower { passed(stmt) }]
+    }
+    /// A handler an instance's block writes — `on change { v -> … }`, `on change: f`: its event's field filled with the
+    /// closure the block writes, or the fn the value is.
+    rule handler {
+        exported: true
+        shape: shape { "on" event:word (":" expr | trail) }
+        within: ["initialized"]
+        types: [
+            constraint { expr <: member(initialized, event) when expr },
+            constraint { trail = carried(member(initialized, event)) when trail },
+        ]
+        lowers: [lower { given(event, expr) when expr }, lower { given(event, trail) when trail }]
+    }
+    /// A map or block in a primary: one rule so an expression that forbids a leading brace cuts one branch.
+    rule braced { exported: true, shape: shape { map / block } }
+    /// A parenthesized expression in a primary: one rule so an expression that forbids a leading `(` cuts one branch.
+    rule grouped {
+        exported: true
+        shape: shape { "(" inner:expr ")" }
+        runs: ["inner"]
+        types: [constraint { it = inner }]
+        lowers: [lower { passed(inner) }]
+    }
+    /// A dotted variant in a primary: one rule so an expression that forbids a leading `.` cuts one branch.
+    rule dotted {
+        exported: true
+        shape: shape { "." word (payload:"(" argument % ","? ")")? }
+        types: [
+            constraint { method(it, word) <~ fn<argument..., it> when payload },
+            constraint { member(it, word) <~ V unless payload },
+        ]
+        lowers: [lower { variant(word, argument) }]
+    }
+    /// A keyed instance — `list rows by it.id { r -> item { … } }`: each row its body makes wears the key the element's
+    /// field names.
+    rule keyed {
+        shape: shape { (name targs? source:(expr - trail) "by" "it" "." field:name) "{" (bound:ident "->" stmt % newline?) "}" }
+        refers: ["name"]
+        scope: true
+        defines: ["bound"]
+        spells: TYPED_NAME
+        types: [constraint { it = written }, constraint { bound = element(source) }]
+        lowers: [lower { keyed(source, bound, field, stmt) }]
+    }
+    /// A head that carries a block: text, or a path that takes at least one step from its name or from `self`.
+    rule led_head_written {
+        exported: true
+        shape: shape { str / base:seated_head first:(step - trail) rest:(step - trail)* / bare:seated_head / selfbase:self_ first:(step - trail) rest:(step - trail)* / (expr - trail - led - led_headed - typed_headed - braced - grouped - dotted) }
+        types: [constraint { it = last }, constraint { str ?= string }]
+        lowers: [
+            lower { bare_head(bare) when bare },
+            lower { led_path(base, first, rest) when base },
+            lower { led_path(selfbase, first, rest) when selfbase },
+        ]
+    }
+    /// A headed instance in an expression, its block the settings after any head. The broad head reads no block, group,
+    /// dotted variant or map, so the block after it is the instance's: `tapper i + 1000 { key: k }`. Where a bare name
+    /// before a block is a record or a named instance too, the earlier reading stands and heads_read settles it. A list
+    /// head stands here only where no index reads it — `flags ["a", "b"]`; a list of one is an index first, read again as
+    /// a head.
+    rule led_headed {
+        inline: ["{"]
+        exported: true
+        shape: shape { name targs? head:led_head_written settings? ("with" "{" init % ("," | newline)? "}")? }
+        refers: ["name"]
+        after: true
+        plays: ["answers", "initialized"]
+        spells: TYPED_NAME,
+        types: [constraint { it = written }, constraint { head <: member(it, "=head") judged }]
+        lowers: [lower { headed_written(head, settings, init) }]
+    }
+    /// An instance whose head is a text and whose block follows it — `card "a" { 3 }`: no other form starts so, so it is a value
+    /// like any, and what is read of it follows its block: `card "a" { 3 }.items`.
+    rule titled {
+        inline: ["{"]
+        exported: true
+        shape: shape { name targs? head:str settings }
+        refers: ["name"]
+        plays: ["answers", "initialized"]
+        spells: TYPED_NAME,
+        types: [
+            constraint { it = written },
+            constraint { head ?= string },
+            constraint { head <: member(it, "=head") judged },
+        ]
+        lowers: [lower { headed_written(head, settings) }]
+    }
+    /// A typed component instance with a head — `model_table<Order> rows`: the written type arguments stop `<` from
+    /// reading as a comparison, so its head is the head and never the right side of an operation.
+    rule typed_headed {
+        inline: ["{"]
+        exported: true
+        shape: shape { name targs head:led_head_written settings? ("with" "{" init % ("," | newline)? "}")? }
+        refers: ["name"]
+        plays: ["answers", "initialized"]
+        spells: TYPED_NAME,
+        types: [constraint { it = written }, constraint { head <: member(it, "=head") judged }]
+        lowers: [lower { headed_written(head, settings, init) }]
+    }
+}

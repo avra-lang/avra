@@ -1,0 +1,335 @@
+// A record literal's `..` gives it each field the record it spreads holds, in written order, later wins.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+
+/// What the program `main` refuses, each refusal's words.
+fn refused_in(main: string) -> string { prelude_built(main).refused.map(it.voice.said).join(" / ") }
+
+/// The records every case spreads.
+const P: string = "type P = { x: int, y: int, z: int }\n\ntype Xy = { x: int, y: int }\n\n"
+
+spec "spread — a record literal places a record's fields" {
+    then "a record of its own type, an init after it written over it" {
+        same(refused_in(P + "let a = P { x: 1, y: 2, z: 3 }\nlet b = P { ..a, x: 9 }\n"), "")
+    }
+    then "a record of another type whose fields it declares" {
+        same(refused_in(P + "let e = P { z: 5, ..Xy { x: 4, y: 6 } }\n"), "")
+    }
+    then "a record a fn's seat holds, in its body" {
+        same(
+            refused_in(
+                P +
+                    "fn moved(p: P, dx: int) -> P { P { ..p, x: p.x + dx } }\n\nlet m = moved(P { x: 1, y: 2, z: 3 }, 4)\n",
+            ),
+            "",
+        )
+    }
+    then "a value that is no record is refused" {
+        same(
+            refused_in(P + "let p = P { ..5, x: 1, y: 2, z: 3 }\n"),
+            "`..` in a record literal places a record's fields, and this is `int`",
+        )
+    }
+    then "a record holding a field the literal's type does not declare is refused" {
+        same(
+            refused_in(
+                "type Xy = { x: int, y: int }\n\ntype X = { x: int }\n\nlet p = X { ..Xy { x: 1, y: 2 } }\n",
+            ),
+            "`X` declares no field `y`",
+        )
+    }
+}
+
+/// A generic record, one of it over text, and one over a number.
+const G: string = "type G<T> = { v: T, n: int }\n\nlet g = G { v: \"a\", n: 1 }\nlet m = G { v: 7, n: 1 }\n"
+
+spec "spread — a generic record's literal takes its type arguments from the record it spreads" {
+    then "each field is what the record spread holds" {
+        same(
+            refused_in(G + "let h = G { ..g, n: 2 }\nlet s: string = h.v\nlet i: int = h.v\n"),
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a record of another type says them too" {
+        same(
+            refused_in(
+                G +
+                    "type V = { v: string }\n\nlet h = G { ..V { v: \"a\" }, n: 2 }\nlet i: int = h.v\n",
+            ),
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "what reads the made record after it hears the record spread, never the other way about" {
+        same(refused_in(G + "let h = G { ..m, n: 2 }\nlet i: int? = h.v\nlet j: int = h.v\n"), "")
+    }
+    then "a record whose type is learned after the literal says them once it is" {
+        same(
+            refused_in(G + "let f = (x) -> G { ..x, n: 2 }\nlet h = f(g)\nlet s: string = h.v\n"),
+            "",
+        )
+    }
+    then "a member written after the spread, of another type than the record's, is refused at the spread" {
+        same(
+            refused_in(G + "let h = G { ..g, v: 3 }\n"),
+            "this spread is a `G<string>`, whose `v` is `string`, and the literal makes a `G<int>`, whose `v` is `int`",
+        )
+    }
+    then "a member written of another type is told the same, a value's or a literal's, before the spread or after it" {
+        all_of(
+            [
+                same(
+                    refused_in(G + "let i = m.v\nlet h = G { ..g, v: i }\n"),
+                    "this spread is a `G<string>`, whose `v` is `string`, and the literal makes a `G<int>`, whose `v` is `int`",
+                ),
+                same(
+                    refused_in(G + "let h = G { v: 3, ..g }\n"),
+                    "this spread is a `G<string>`, whose `v` is `string`, and the literal makes a `G<int>`, whose `v` is `int`",
+                ),
+            ],
+        )
+    }
+    then "a member written after the spread, of a type the record's takes, fills it" {
+        all_of(
+            [
+                same(
+                    refused_in(
+                        G +
+                            "let o: G<string?> = G { v: \"a\", n: 1 }\nlet h = G { ..o, v: \"b\" }\nlet s: string? = h.v\n",
+                    ),
+                    "",
+                ),
+                same(
+                    refused_in(
+                        G +
+                            "type Id = int\nlet o: G<Id> = G { v: 4, n: 1 }\nlet h = G { ..o, v: 5 }\nlet i: Id = h.v\n",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "what a literal's member is wanted as never says what the record spread is" {
+        same(
+            refused_in(G + "fn f(g: G<string>) -> G<string> { G { ..g, v: 3 } }\n"),
+            "this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "a record over another type than the literal's is refused at the spread" {
+        all_of(
+            [
+                same(
+                    refused_in(G + "let h: G<int> = G { ..g, n: 2 }\n"),
+                    "this spread is a `G<string>`, whose `v` is `string`, and the literal makes a `G<int>`, whose `v` is `int`",
+                ),
+                same(
+                    refused_in(G + "let h = G { ..g, ..m }\n"),
+                    "this spread is a `G<int>`, whose `v` is `int`, and the literal makes a `G<string>`, whose `v` is `string`",
+                ),
+            ],
+        )
+    }
+}
+
+spec "spread — a type declares the fields of the record it spreads" {
+    then "a generic record's, each field over the arguments the spread names" {
+        same(
+            refused_in(
+                "type Page<T> = { items: List<T>, next: string? = null }\n\ntype Orders = { ..Page<int>, total: int }\n\nfn first(o: Orders) -> int { o.items[0] + o.total }\n\nlet n = first(Orders { items: [1, 2], total: 3 })\n",
+            ),
+            "",
+        )
+    }
+    then "a generic record's spread by a generic record, its argument passed through" {
+        same(
+            refused_in(
+                "type Page<T> = { items: List<T> }\n\ntype Named<T> = { ..Page<T>, name: string }\n\nfn first(o: Named<string>) -> string { o.items[0] + o.name }\n\nlet n = first(Named { items: [\"a\"], name: \"b\" })\n",
+            ),
+            "",
+        )
+    }
+    then "a field the spread's argument types is held to it" {
+        same(
+            refused_in(
+                "type Page<T> = { items: List<T> }\n\ntype Orders = { ..Page<int>, total: int }\n\nlet o = Orders { items: [\"a\"], total: 3 }\n",
+            ),
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+/// The fn every seat case calls, and the records it spreads.
+const SEATS: string = "type O = { w: int, h: int }\n\ntype W = { w: int }\n\nfn area(w: int, h: int = 1) -> int { w * h }\n\n"
+
+/// A generic fn that spreads what a record holds of its parameter.
+const HELD: string = SEATS +
+    "type Held<P> = { of: P }\n\nfn answer<P>(q: Held<P>) -> int { area(..q.of) }\n\n"
+
+spec "spread — a call's `..` fills each seat named as one of its record's fields" {
+    then "a field fills the seat of its name, a seat no field names its default" {
+        same(
+            refused_in(SEATS + "let a = area(..O { w: 3, h: 4 })\nlet b = area(..W { w: 4 })\n"),
+            "",
+        )
+    }
+    then "a later argument wins a seat, and a later spread" {
+        same(
+            refused_in(
+                SEATS +
+                    "let a = area(..O { w: 3, h: 4 }, h: 5)\nlet b = area(..O { w: 3, h: 4 }, ..O { w: 1, h: 2 })\n",
+            ),
+            "",
+        )
+    }
+    then "an argument where it stands, then a spread" {
+        same(
+            refused_in(
+                SEATS +
+                    "fn label(name: string, w: int, h: int) -> string { name }\n\nlet o = O { w: 5, h: 6 }\nlet l = label(\"x\", ..o)\n",
+            ),
+            "",
+        )
+    }
+    then "a field pins a type parameter as an argument does" {
+        same(
+            refused_in(
+                "type K = { x: string }\n\nfn ident<T>(x: T) -> T { x }\n\nlet p = ident(..K { x: \"pin\" })\n",
+            ),
+            "",
+        )
+    }
+    then "a type parameter's fields are those of the type it is made over" {
+        same(refused_in("${HELD}let n = answer(Held { of: O { w: 3, h: 4 } })\n"), "")
+    }
+    then "a type parameter made over a type with no fields is refused" {
+        same(
+            refused_in("${HELD}let n = answer(Held { of: 5 })\n"),
+            "`..` into a call's seats spreads a record's fields, and `int` has none",
+        )
+    }
+    then "a type parameter made over a record with a field no seat takes is refused" {
+        same(
+            refused_in(
+                "${HELD}type Z = { w: int, z: int }\n\nlet n = answer(Held { of: Z { w: 1, z: 2 } })\n",
+            ),
+            "this spread carries `z`, and no seat of the call is named so",
+        )
+    }
+    then "a method's seats fill beside its receiver" {
+        same(
+            refused_in(
+                "type A = { n: int }\n\ntype G = { by: int }\n\nimpl A {\n    fn add(by: int) -> int { self.n + by }\n}\n\nlet g = A { n: 1 }.add(..G { by: 2 })\n",
+            ),
+            "",
+        )
+    }
+    then "a field no seat is named as is refused" {
+        same(
+            refused_in(
+                "type Z = { w: int, z: int }\n\nfn f(w: int) -> int { w }\n\nlet x = f(..Z { w: 1, z: 2 })\n",
+            ),
+            "this spread carries `z`, and no seat of the call is named so",
+        )
+    }
+    then "a seat no field names, with no default, is refused, though its value is only read inside another" {
+        let wide = "fn wide(w: int, h: int) -> int { w * h }\n\n"
+        let unfilled = "the seat `h: int` has no default, and the call fills it neither where an argument stands nor by name"
+        all_of(
+            [
+                same(refused_in("${SEATS}${wide}let a = wide(..W { w: 3 })\n"), unfilled),
+                same(refused_in("${SEATS}${wide}println(\"\${wide(..W { w: 3 })}\")\n"), unfilled),
+                same(
+                    refused_in(
+                        "${SEATS}${wide}fn paid(n: int) -> int { wide(..W { w: n }) + 1 }\nlet p = paid(2)\n",
+                    ),
+                    unfilled,
+                ),
+            ],
+        )
+    }
+    then "a value that is no record is refused" {
+        same(
+            refused_in(SEATS + "let x = area(..5)\n"),
+            "`..` into a call's seats spreads a record's fields, and `int` has none",
+        )
+    }
+    then "a record that may be absent is refused" {
+        same(
+            refused_in(SEATS + "fn g(o: O?) -> int { area(..o) }\n\nlet x = g(null)\n"),
+            "`..` spreads `O?`, which may be absent, and a seat takes a field of a record that is there",
+        )
+    }
+}
+
+spec "spread — a list among a call's arguments" {
+    then "is taken by a seat of the rest alone, on every call path" {
+        let refused = [
+            "fn g(a: int) -> int { a }\nlet n = g(..[1])",
+            "fn g(a: int, b: int) -> int { a }\nlet n = g(1, ..[2])",
+            "type M = { n: int }\nimpl M {\n    fn m(a: int) -> int { a }\n}\nlet n = M { n: 1 }.m(..[1])",
+            "type M = { n: int }\nimpl M {\n    static fn m(a: int) -> int { a }\n}\nlet n = M.m(..[1])",
+            "let g = (a: int) -> a\nlet n = g(..[1])",
+            "enum E { P(int, int) }\nlet e: E = .P(..[1, 2])",
+        ]
+        same(
+            refused
+                .map(refused_in)
+                .map(it.contains("no seat that takes the rest"))
+                .map((b) -> "${b}")
+                .join(" "),
+            "true true true true true true",
+        )
+    }
+    then "is taken where one is, a fn's and a method's" {
+        same(
+            refused_in(
+                "fn g(..xs: List<int>) -> int { xs.length }\ntype M = { n: int }\nimpl M {\n    fn m(a: int, ..xs: List<int>) -> int { a }\n}\nlet n = g(..[1]) + M { n: 1 }.m(1, ..[2])",
+            ),
+            "",
+        )
+    }
+}
+
+/// What typing alone says of `text`: what a check says of it.
+fn typed_said(text: string) -> string { mistyped_in(SEATS + text).map(it.voice.said.split(",").first() ?? "").join(" / ") }
+
+spec "spread — typing says what no seat of a call takes" {
+    then "a value with no fields, one that may be absent, a field no seat is named as, and one whose seat takes a place" {
+        all_of(
+            [
+                same(
+                    typed_said("let x = area(..5)"),
+                    "`..` into a call's seats spreads a record's fields",
+                ),
+                same(typed_said("fn g(o: O?) -> int { area(..o) }"), "`..` spreads `O?`"),
+                same(
+                    typed_said(
+                        "type Z = { w: int, z: int }\nfn f(w: int) -> int { w }\nlet x = f(..Z { w: 1, z: 2 })",
+                    ),
+                    "this spread carries `z`",
+                ),
+                same(
+                    typed_said(
+                        "type L = { xs: List<int> }\nfn f(mut xs: List<int>) { xs[0] = 1 }\nfn g(l: L) { f(..l) }",
+                    ),
+                    "the seat `xs` takes a place",
+                ),
+            ],
+        )
+    }
+    then "a variant's payload is written, however the variant is named" {
+        let said = "`..` spreads a record into the seats of a call"
+        all_of(
+            [
+                same(typed_said("enum S { Area(w: int) }\nlet s = S.Area(..W { w: 3 })"), said),
+                same(typed_said("enum S { Area(w: int) }\nlet s: S = .Area(..W { w: 3 })"), said),
+            ],
+        )
+    }
+    then "a record whose every field a seat takes is said nothing of" {
+        same(typed_said("let a = area(..O { w: 3, h: 4 }) + area(..W { w: 4 })"), "")
+    }
+    then "a value whose own mistake is said is said nothing more of" {
+        same(typed_said("let x = area(..nope)"), "")
+    }
+}

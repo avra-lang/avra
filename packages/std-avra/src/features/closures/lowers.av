@@ -1,0 +1,217 @@
+//! CLOSURES' LOWERING: the closure unit and its box, what a lambda catches and reads back from the box, calls through a
+//! closure value, and where a call site inside a closure stands under the site of the closure itself.
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.syntax.{SyntaxLowered}
+use avra.{AvraParam, AvraSeat, parse_avra_rule_id_ident}
+use calls.{AvraCallSite}
+use items.{AvraSymbol}
+use layouts.{SHARED, avra_layout, avra_seat_writes}
+use lowers.{
+    AvraLowering,
+    AvraSiting,
+    AvraSubject,
+    RESTORE,
+    enclosing,
+    hands_back,
+    lowering,
+    played,
+    resolving,
+    rows,
+    slot_after,
+    unbound,
+}
+use feature.{CLOSES_ROLE, NUMBERS_ROLE, RECEIVER_ROLE}
+use unwinds.{tested_value}
+
+/// A lambda: a unit of its own, its first seat the closure that carries what it caught — made here, its code's address
+/// in the first slot and each caught value after.
+@lowering
+fn closure(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    cx.closed(e, cx.nodes(args[0]), args[1])
+}
+
+/// An argument: its value — or, where a pronoun inside it reads it, a closure whose one seat is `it`, answering it.
+@lowering
+fn pronounced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    if cx.pronouns.has(e) { cx.closed(e, [], args[0], pronoun: true) } else { cx.operand(e, args[0]) }
+}
+
+export impl AvraLowering {
+    /// The binders the closure `e` over `params` takes its one seat's members by, as typing found it offered them; none
+    /// where it takes its seats as written.
+    fn offering_of(e: int, params: List<int>) -> List<int>? {
+        if self.file.types.offered.get(e) ?? false { params } else { null }
+    }
+
+    /// The cells of the seats of the closure `e`, over `params`, that its fn type writes through and that ride in registers, in
+    /// seat order: a caller reads each back beside the answer, whether the closure writes it or not.
+    fn seats_answered(e: int, params: List<int>) -> List<Reg> {
+        [self.seat_answered(Reg { index: i + 1 }, params.get(i)) for i, writes in avra_seat_writes(self.type_of(e)) if writes && hands_back(self.held_layout(Reg { index: i + 1 }), writes)]
+    }
+
+    /// The cell the seat `v` is handed back from: the one its writes land in where `p` marks it `mut`, else one holding it as
+    /// it came.
+    fn seat_answered(v: Reg, p: int?) -> Reg {
+        let d? = self.seat_named(p) else { return self.stood(v) }
+        if self.written_seats.get().has(d) { self.seat_kept(d, v) } else { self.stood(v) }
+    }
+
+    /// The definition the closure's seat `p` names; none where the closure names no such seat.
+    fn seat_named(p: int?) -> int? {
+        let at? = p else { return null }
+        let t = self.file.meant.tree
+        (AvraSeat { tree: t, at: at }.bound() ?? AvraParam { tree: t, at: at }.bound())?.at ?? at
+    }
+
+    /// The one seat of the closure `e`, where it takes that seat's members by name — whichever of them it names, none
+    /// among them: the record, seated; none where it is `offering` nothing.
+    fn offer_seated(e: int, offering: List<int>?) -> Reg? {
+        if offering == null { return null }
+        let s? = self.type_of(e).args().first() else { return null }
+        let l? = avra_layout(s, self.laying) else { return null }
+        self.seated(l)
+    }
+
+    /// Each binder of `offering` bound to the member of the record `taken`, the one seat of the closure `e`, it names: one
+    /// field read a binder, at the binder's own layout.
+    fn offer_bound(e: int, offering: List<int>, taken: Reg?) {
+        let r? = taken else { return }
+        let s = self.type_of(e).args()[0]
+        let t = self.file.meant.tree
+        for p in offering {
+            let b? = t.nodes_in(p).find((c) -> t.rule_of(c) == parse_avra_rule_id_ident) else { continue }
+            let l? = self.layout_of(b) else { continue }
+            let v? = self.member_read(b, r, s, t.text_of(b), l) else { continue }
+            self.bound.put(b, v)
+        }
+    }
+
+    /// The symbol of the closure `e` makes inside the body `definer` names — inside a file's own run, under no head.
+    fn lambda_at(definer: AvraSymbol?, e: int) -> AvraSymbol {
+        let outer = definer ?? AvraSymbol { head: null }
+        outer with { lambdas: outer.lambdas.concat([self.named_within(e)]) }
+    }
+
+    /// What node `e` is called inside the fn written around it, or the definition outside every fn: its rule, and how many
+    /// of that rule stand before it there. So an edit renames nothing in another fn, and below it in its own only what
+    /// follows a node of the same rule it added or took.
+    fn named_within(e: int) -> string {
+        let t = self.file.meant.tree
+        let f = [e].concat(enclosing(t, e)).find((n) -> played(t, self.lowering, n, NUMBERS_ROLE))
+        let first = if f == null { 0 } else { f! - t.size(f!) + 1 }
+        "${self.rule_name(e)}_${[n for n in first..e if t.kind(n) == t.kind(e)].length}"
+    }
+
+    /// Whether the node `root` reads the receiver a closure around it caught.
+    fn reads_caught_receiver(root: int) -> bool { self.reads_receiver(root) && self.caught_here.any(self.receives) }
+
+    /// The bindings of this body the lambda `e` reads, each once, in the order first read: what its closure carries.
+    fn caught(e: int) -> List<int> {
+        let from = e - self.file.meant.tree.size(e) + 1
+        [d! for n in from..e + 1 for d in [self.reads.get(n)] if d != null && (d! < from || d! > e) && self.met(d!)]
+            .distinct()
+            .concat(self.receiver_read(from, e))
+    }
+
+    /// The first node from `from` through `e` reading the receiver, bound to it — what a lambda there catches of `self`;
+    /// none outside a method, or where nothing there reads it.
+    fn receiver_read(from: int, e: int) -> List<int> {
+        let n? = (from..e + 1).find(self.receives) else { return [] }
+        let me? = self.receiver_now() else { return [] }
+        self.bound.put(n, me)
+        [n]
+    }
+
+    /// The receiver as it stands here: its cell's value where this body keeps it in one, or its seat; none outside a
+    /// method.
+    fn receiver_now() -> Reg? {
+        let cell? = self.receiver_cell else { return self.me }
+        self.minted(self.held_layout(cell), (r) -> Ins.Load(r, cell))
+    }
+
+    /// This body, its receiver the `self` among `caught` it read, where it caught one.
+    fn received(caught: List<int>) -> AvraLowering {
+        let n? = caught.find(self.receives) else { return self }
+        self with { me: self.bound.get().get(n), receiver_cell: null }
+    }
+
+    /// Whether node `n` reads the receiver.
+    fn receives(n: int) -> bool {
+        let r? = self.file.meant.tree.rule_of(n) else { return false }
+        self.lowering.plays[r].contains(RECEIVER_ROLE)
+    }
+
+    /// What a lambda that reads the binding `d` carries of it: the box a `state` one stands in, any other's value as it
+    /// stands now.
+    fn carried(d: int) -> Reg? { self.shared.get().get(d) ?? self.current(d) }
+
+    /// How what a lambda carries of the binding `d` lies: a shared box's, a pronoun's element seat, else its type's.
+    fn carried_layout(d: int) -> Layout? {
+        if self.shared.get().has(d) { return SHARED }
+        if self.pronouns.has(d) { return self.pronoun_layout(d) }
+        self.layout_of(d)
+    }
+
+    /// Inside a lambda, the binding `d` it caught, read from its `closure` past the code and the bindings `before` it, and
+    /// held under `d` as the body `outer` it was caught in holds it — met even where it has no layout, so a read of it says
+    /// nothing more.
+    fn caught_read(d: int, closure: Reg, before: List<int>, first: int, outer: AvraLowering) {
+        self.attempted.put(d, true)
+        let l? = outer.carried_layout(d) else { return }
+        let at? = slot_after(before.map(outer.carried_layout)) else { return }
+        let v? = self.gathered(d, closure, first + at, l) else { return }
+        if outer.shared.get().has(d) { self.shared.put(d, v) } else { self.bound.put(d, v) }
+    }
+
+    /// A call through the closure the binding `d` holds, with `xs`, answering in layout `l`: its code from the first slot,
+    /// handed the closure before the arguments.
+    fn through(e: int, d: int, xs: List<Reg>, l: Layout) -> Reg? {
+        let f? = self.current(d) else { return null }
+        self.applied(e, f, xs, l)
+    }
+
+    /// The closure `f` called with `xs`, answering in layout `l`: its code, from its box's first slot, handed the box first.
+    fn applied(e: int, f: Reg, xs: List<Reg>, l: Layout) -> Reg? {
+        let code? = self.slot(e, f, 0, Layout.Word) else { return null }
+        let v = self.minted(l, (r) -> Ins.CallPtr(r, code, [f].concat(xs)))
+        tested_value(self, e, v)
+    }
+
+    /// The closure the subject `at` holds, called with `xs`: an earlier step's value, the value its node computes — a const's
+    /// among them — or the binding it names.
+    fn closure_called(e: int, at: AvraSubject, xs: List<Reg>, l: Layout) -> Reg? {
+        if at.step().held || !self.binds(at.node) {
+            let f? = self.subject_value(at) else { return null }
+            return self.applied(e, f, xs, l)
+        }
+        let d = self.read_in(at.node)!
+        if self.state_of.has(d) {
+            let box = self.state_shared(e, d)
+            if box == null { return null }
+        }
+        if !self.met(d) { return self.refuse(e, unbound(self.text_of(at.node))) }
+        self.through(e, d, xs, l)
+    }
+
+    /// Where the walk stands inside the closure node `e` makes.
+    fn closed_over(e: int, at: AvraSiting) -> AvraSiting {
+        at with { definer: self.lambda_at(at.definer, e), closures: at.closures.concat([e]) }
+    }
+}
+
+/// A lambda's sites, filed under the closure it makes.
+@resolving("closure")
+fn closure_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    cx.sites_within(e, cx.closed_over(e, at))
+}
+
+/// An argument's sites: under the closure it makes where a pronoun inside reads it.
+@resolving("pronounced")
+fn pronounced_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    if !cx.pronouns.has(e) { return cx.sites_within(e, at) }
+    cx.sites_within(e, cx.closed_over(e, at))
+}

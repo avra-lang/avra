@@ -1,0 +1,183 @@
+//! WHAT THE LAST LANDING COST, WHICH THE NEXT ONE THAT A TABLE MEASURES ANSWERS FOR. A landing is judged by its suites and its
+//! compiler's proof; the table of what it brought beside the trunk before it is made once it stands, and kept as every table is
+//! (`commands/land_kept.av`). That next landing goes by that table first: a row past its limit needs a `Cost:` line in what landed
+//! or in what lands now, or a tree that lands now whose own table beside that same trunk has the row back under. A table that is not
+//! there says nothing, so that landing does not move before it is made. Which one was the last is git's to say: each moves the trunk
+//! in words of its own.
+//!
+//! A LANDING THAT MOVED NOTHING A TABLE MEASURES HAS NONE. Its table would set one compiler beside itself. The last one that did
+//! move it is asked instead, whatever landed since, so what it owes is owed until a line or a tree answers for it. Nor does such
+//! a landing answer for any: it waits for no table and is held by none, and what is owed stands for the next that is measured.
+use commands.children.{bounded}
+use commands.land_kept.{LandKept, kept_as, measured_of}
+use commands.steps.{run_of}
+use remote.net.{lock_drop_script, lock_take_script}
+use remote.round.{main_checkout}
+use remote.trunk.{TRUNK}
+use runs.commit.{WispCommit, WispTree}
+use runs.cost.{WispRow, cost_lines, costs_in, refusal, refused_rows}
+
+/// The first word git keeps of a move of the trunk that is a landing.
+export const LANDS: string = "land"
+
+/// A landing: the trunk before it, what it made of that, and where the trunk stands by the landings since that left what a table
+/// measures as it was; its own commit where there are none.
+export type LandLast = { before: WispCommit, after: WispCommit, stands: WispCommit }
+
+/// What the last landing's table asks of the one that lands now.
+export enum LandDebt {
+    /// Nothing more, and what is said of that.
+    Paid(said: string)
+    /// Rows past their limits, which nothing answers for.
+    Owed(why: string)
+    /// There is no table yet, which is no table within its limits.
+    Unmade
+}
+
+/// The last landing that moved the trunk of the repository at `tree`; none where git knows none.
+export fn last_landing(tree: string) -> LandLast? { landings_of(tree).first() }
+
+/// The last landing there that a table judges, which stands for those after it; none where git knows none. One git or the tree
+/// cannot be asked about is taken for one, so that its table is made.
+export fn last_judged(tree: string) -> LandLast? {
+    let all = landings_of(tree)
+    let judged? = all.find((l) -> l.measured(tree) catch true) else { return null }
+    judged with { stands: all[0].after }
+}
+
+/// The landings on the trunk of the repository at `tree`, newest first.
+fn landings_of(tree: string) -> List<LandLast> {
+    landings_in(
+        said_at(tree, ["log", "-g", "--format=%H %gs", "refs/heads/${TRUNK}", "--"]) catch "",
+    )
+}
+
+/// The landings among the moves `log` tells, newest first, each the commit moved to and why.
+export fn landings_in(log: string) -> List<LandLast> {
+    let moves = log.split("\n").filter(!it.is_empty()).map(it.split(" "))
+    [LandLast {
+        before: WispCommit(moves[i + 1][0]),
+        after: WispCommit(m[0]),
+        stands: WispCommit(m[0]),
+    } for i, m in moves if m.get(1) == LANDS && i + 1 < moves.length]
+}
+
+/// The `Cost:` lines of the commits past `from` that `to` holds, in the repository at `tree`; refused where one is written wrong.
+export fn causes_between(tree: string, from: string, to: string) -> Result<string, string> {
+    let lines = cost_lines(said_at(tree, ["log", "--format=%B", "${from}..${to}"])?)
+    let _ = costs_in(lines)?
+    .Ok(lines)
+}
+
+/// The `Cost:` lines of the landing `last`, where there was one, and of the one from `base` to `tip`.
+export fn causes_with(tree: string, last: LandLast?, base: string, tip: string) -> Result<
+    string,
+    string,
+> {
+    let next = causes_between(tree, base, tip)?
+    let landed? = last else { return .Ok(next) }
+    .Ok("${landed.causes(tree)?} ${next}")
+}
+
+impl LandLast {
+    /// It in words.
+    fn told() -> string { "${self.before.short()}..${self.after.short()}" }
+
+    /// The `Cost:` lines it brought, and those of the landings since that its table stands for.
+    fn causes(tree: string) -> Result<string, string> { causes_between(tree, self.before.of, self.stands.of) }
+
+    /// Whether it moved what a table measures, by the repository at `tree`.
+    fn measured(tree: string) -> Result<bool, string> {
+        let moved = said_at(
+            tree,
+            ["diff", "--no-renames", "--name-only", self.before.of, self.after.of, "--"],
+        )?
+        .Ok(!(measured_of(tree, moved)?).is_empty())
+    }
+
+    /// What is said where its table stands for landings since; nothing where there are none.
+    fn stands_told() -> string {
+        if self.stands == self.after { return "" }
+        "    ${self.after.short()}..${self.stands.short()}: THE COMPILER IS THE ONE THE LAST TABLE JUDGED, that of ${self.told()}, which stands for it"
+    }
+
+    /// What is kept of it in the repository at `tree`.
+    fn kept(tree: string) -> Result<LandKept, string> { self.kept_of(tree, self.after) }
+
+    /// What is kept of the commit `tip` beside the trunk before it.
+    fn kept_of(tree: string, tip: WispCommit) -> Result<LandKept, string> {
+        let files = (c: WispCommit) -> said_at(tree, ["rev-parse", "--verify", "${c.of}^{tree}"])
+        .Ok(kept_as(main_checkout(tree)?, WispTree(files(tip)?), WispTree(files(self.before)?)))
+    }
+
+    /// What it asks of the landing `next` with the `Cost:` lines `lines`, both landings' own: nothing of one that moves nothing a
+    /// table measures. One that cannot be asked what it moves is taken for one that does.
+    fn asks(tree: string, next: LandLast, lines: string) -> Result<LandDebt, string> {
+        let debt = self.debt(tree, next.after, lines)?
+        .Ok(if next.measured(tree) catch true { debt } else { .Paid(debt.passed(self.told())) })
+    }
+
+    /// What its table asks of a landing of the commit `tip` with the `Cost:` lines `lines`, both landings' own.
+    fn debt(tree: string, tip: WispCommit, lines: string) -> Result<LandDebt, string> {
+        .Ok(
+            debt_by(
+                (self.kept(tree)?).rows(),
+                (self.kept_of(tree, tip)?).rows(),
+                lines,
+                self.told(),
+            ),
+        )
+    }
+}
+
+impl LandDebt {
+    /// What is said of it, owed by the landing `last`, to one that lands without answering for it.
+    fn passed(last: string) -> string {
+        let held = "this one moves nothing a table measures and goes on, and the next that does is held by it"
+        match self {
+            .Paid(said) -> said,
+            .Owed(_) -> "!! THE LAST LANDING, ${last}, IS PAST ITS LIMIT: ${held}",
+            .Unmade -> "the last landing, ${last}, has no table yet: ${held}",
+        }
+    }
+}
+
+/// What the `rows` of the landing `last` ask of the next with the `Cost:` lines `lines`, `mended` being the rows of what lands now
+/// beside the same trunk, where a table of that was made.
+export fn debt_by(rows: List<WispRow>?, mended: List<WispRow>?, lines: string, last: string) -> LandDebt {
+    let known = rows ?? []
+    if known.is_empty() { return .Unmade }
+    let costs = costs_in(lines) catch why -> { return .Owed(why) }
+    let past = refused_rows(known, costs)
+    if past.is_empty() { return .Paid("the table of the last landing, ${last}, asks nothing more") }
+    let now = mended ?? []
+    let still = if now.is_empty() { past } else { refused_rows(now, costs) }
+    if still.is_empty() {
+        return .Paid(
+            "the table of the last landing, ${last}, was past a limit, and what lands now is back under it: ${past.map(it.row).join("; ")}",
+        )
+    }
+    .Owed(
+        "THE LAST LANDING, ${last}, IS PAST ITS LIMIT IN ${still.length} ROW(S), SO NOTHING LANDS ON IT:\n${still.map(refusal(it)).join("\n")}\n        or by a tree that has it back under, once `wisp2 land <task> --table --base ${last.split(".")[0]}` was made in it; a clock is read again by `wisp2 land <task> --table` on the trunk checkout",
+    )
+}
+
+/// Whether the lock at `lock` is this process's now: one whose process is gone, or that is older than `most` seconds, is taken.
+export fn lock_taken(lock: string, most: int) -> bool { script_said(lock_take_script(lock, most)) == "yes" }
+
+/// The lock at `lock` let go, where it is this process's.
+export fn lock_let_go(lock: string) { let _ = script_said(lock_drop_script(lock)) }
+
+fn script_said(script: string) -> string {
+    let asked = run_of("sh", ["-c", script]) catch { return "" }
+    match bounded(asked) { .Ok(o) -> o.out.stdout.trim(), .Err(_) -> "" }
+}
+
+fn said_at(tree: string, words: List<string>) -> Result<string, string> {
+    let o = match bounded(run_of("git", ["-C", tree].concat(words))?) {
+        .Ok(o) -> o,
+        .Err(e) -> { fail e.describe().message },
+    }
+    if !(o.exit is .Clean) { fail "git ${words.join(" ")}: ${o.out.stderr.trim()}" }
+    .Ok(o.out.stdout.trim())
+}

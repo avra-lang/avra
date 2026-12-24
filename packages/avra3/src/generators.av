@@ -1,0 +1,614 @@
+//! A GENERATOR RUN FOR REAL: what each annotation's fn makes of the item it marks, worked out by a tool — a program of
+//! one package's generators, built by this compiler in a child — that reads its asks as data as it runs and writes what
+//! each made, apart. The program holds every call the build makes of those generators, so an item edited asks the same
+//! program again. A tool that stops part way is run again from the ask after the one it stopped at; one whose source the
+//! compiler refuses is built again a call at a time, so a refusal is only ever said of the asks making the call at fault.
+//! A build stopped by anything else is no ask's fault: every ask it held stops alike. A tool stands in its maker's
+//! process group, so what stops a build's group stops the tools it started.
+use @std.avra.features.annotations.generated.{
+    AvraGeneratorAsk,
+    AvraAnswered,
+    AvraGenerated,
+    AvraRunner,
+    AvraToolAnswer,
+    AvraToolCall,
+    AvraToolCode,
+    REFUSAL_FILE,
+    TOOL_ASKS,
+    TOOL_CODES,
+    asks_text,
+    asks_worded,
+    call_shown,
+    calls_made,
+    calls_program,
+    printable,
+    refusal_cleared,
+    site_readable,
+    tool_answer,
+    unasking,
+    unbuilt,
+}
+use @std.avra.features.manifest.names.{spelled_by_manifest}
+use @std.avra.features.annotations.tool_reach.{
+    AvraToolReached,
+    REACHED_FILE,
+    reached_at,
+    reached_cleared,
+}
+use @std.avra.features.manifest.shape.{MANIFEST}
+use @std.avra.package.{tool_rows, tool_site_name}
+use @std.avra.settle.{SETTLING}
+use @std.meta.{code_hash}
+use @std.native.{emitter}
+use @std.io.{
+    AppendFile,
+    env,
+    make_dirs,
+    opened_for_append,
+    read_bytes,
+    read_text,
+    removed_tree,
+    this_process,
+    write_text,
+}
+use @std.path.{joined_path}
+use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH, in_force}
+use @std.engine.work.{WORK_AS}
+use @std.engine.wall.{EngineWaited}
+use @std.engine.hash.{hash}
+use @std.engine.print.{own_print}
+use @std.process.{
+    Command,
+    Env,
+    Outcome,
+    Output,
+    ProcessError,
+    cmd,
+    inherited,
+    parallel,
+    this_program,
+    tool_at,
+}
+use @std.process.at_once.{jobs_given, jobs_taken, processes_at_once}
+use @std.text.{text_before}
+use @std.time.{ms, secs, sleep}
+use named.{named_at}
+
+/// The runner the package at `root` answers its generators by, over the std root `std`: a tool for each package whose
+/// generators are asked — none inside a tool, whose own build uses what is written alone, so no tool asks for one.
+export fn runner(root: string, std: string) -> AvraRunner? {
+    if in_tool() { return null }
+    let here? = own_print() else { return null }
+    let maker = ToolMaker { root: root, own: named_at(root) ?? "", std: std }
+    AvraRunner {
+        told: answering(here),
+        run: (asks, known) -> maker.made(asks, known),
+        codes: (calls) -> maker.codes(calls),
+        maker: own_print,
+        program: if maker.own.is_empty() { null } else { maker.own },
+    }
+}
+
+/// What an answer rests on beside its ask and the code its tool says: what emits that code here, and what words its asks,
+/// starts it on them and reads what it answered, by their own code; the compiler's print `here` where that cannot be told.
+fn answering(here: string) -> string { "${emitter()} ${code_hash(asks_answered) ?? here} ${code_hash(asks_worded) ?? here}" }
+
+/// Where the tools made for a package lie, beneath it.
+const TOOLS: string = "/.avra-cache/tool/"
+
+/// The package the tool lying at `dir` is made for; none where no tool lies there.
+export fn tool_package(dir: string) -> string? {
+    let at = dir.index_of(TOOLS)
+    if at < 0 { null } else { dir.substring(0, at) }
+}
+
+/// The directory the tool `program` over `manifest` is written in, whichever compiler builds it: its build takes up the last
+/// one there, so another compiler works out again what its own code answers otherwise and no more. Two builds over one tree
+/// have it in turn (`ToolTurn`), so a tool that runs is one its own maker built.
+fn tool_dir(root: string, manifest: string, program: string) -> string { "${root}${TOOLS}${hash("${manifest}\n${program}".bytes()).spelled()}" }
+
+/// The directory the tool of a program's consts stands in, whatever consts it holds: a const added builds the tool the
+/// program had, over all that build kept. `name` is the tool's own (`tool_name`), which says whose consts they are, so two
+/// programs beneath one root have two.
+fn consts_dir(root: string, name: string) -> string { "${root}${TOOLS}${name}" }
+
+/// The package a tool that runs `runs` is: tools of other generators are programs of their own to what keeps their answers,
+/// and a tool an edit adds a call to is the program it was.
+fn tool_name(runs: List<string>) -> string { "tool-${hash(runs.distinct().sorted_by(text_before).join("\n").bytes()).spelled()}" }
+
+/// The generators the calls `calls` are of, each as its module and its name.
+fn generators_of(calls: List<AvraToolCall>) -> List<string> { calls.map(it.generator.shown()) }
+
+/// A TURN AT A TOOL: held from before its program is written until it has run, so the program that runs is the one this
+/// compiler built, whoever else builds it over the same tree. It ends with its process, however that ends.
+type ToolTurn = { lock: AppendFile }
+
+/// The turn at the tool in `dir`, waited for while another process has it; what stood in its way where none is had.
+fn turn_at(dir: string) -> Result<ToolTurn, string> {
+    let _ = make_dirs(dir) catch { fail unwritable(dir) }
+    let lock = opened_for_append("${dir}/turn") catch { fail unwritable(dir) }
+    while !(lock.locked() catch { fail unwritable(dir) }) { sleep(ms(TURN_MS)) }
+    .Ok(ToolTurn { lock: lock })
+}
+
+impl ToolTurn {
+    fn ended() { let _ = self.lock.closed() }
+}
+
+/// How long between two asks for a turn another process has.
+const TURN_MS: int = 20
+
+/// Set in a tool's own build: it runs no generator.
+const IN_TOOL: string = "AVRA_IN_TOOL"
+
+/// Whether this build makes a tool for another.
+export fn in_tool() -> bool { env(IN_TOOL) != null }
+
+/// The std root a build reads its std packages under, and hands to each tool it builds.
+export const STD_ROOT: string = "AVRA_STD"
+
+/// A build that makes tools: the package at `root`, named `own`, reading its std packages under `std`.
+type ToolMaker = {
+    root: string,
+    own: string,
+    std: string,
+    /// Each generator that spent its budget in this run, by its module and its name: none is waited for again.
+    spent: Cell<Map<string, bool>> = Cell.new({}),
+}
+
+impl ToolMaker {
+    /// What each of `asks` makes, in order: each package's generators asked of a tool of their own, which holds every
+    /// call the asks `known` make of them; an ask no tool can print fails with the others its annotation names.
+    fn made(asks: List<AvraGeneratorAsk>, known: List<AvraGeneratorAsk>) -> List<AvraAnswered> {
+        grouped(
+            asks,
+            (a) -> if printable(a) { a.tool() } else { a.called() },
+            (groups) -> self
+                .answered(
+                    groups
+                        .map(
+                            (own) -> ToolAsks {
+                                asks: own,
+                                known: own
+                                    .concat(
+                                        known
+                                            .filter(
+                                                (a) -> a.tool() == own[0].tool() &&
+                                                    printable(a) &&
+                                                    printable(own[0]),
+                                            ),
+                                    ),
+                            },
+                        ),
+                ),
+        )
+    }
+
+    /// What each ask of each of `groups` makes, its tools built at once: where a tool's source is refused, a generator's calls
+    /// are each asked of a tool of their own; the tool of a program's consts that does not stand is built once more without the
+    /// consts nobody asked; and one no fewer calls would mend fails in the build's words.
+    fn answered(groups: List<ToolAsks>) -> List<List<AvraAnswered>> {
+        let owed = groups.map((g) -> self.planned(g))
+        let first = self
+            .in_turn(
+                owed,
+                (builds) -> [match build {
+                    .Standing(binary) -> self.ran(binary, groups[i]),
+                    .Stopped(why) -> if !groups[i].settling() || groups[i].least() { unmade(groups[i], owed[i], AvraGenerated.Stopped(why)) } else { null },
+                    .Refused(why) -> if groups[i].least() { unmade(groups[i], owed[i], AvraGenerated.Failed(why)) } else { null },
+                } for i, build in builds],
+            )
+        // asked once those turns ended: none is waited for while another is held
+        [made ?? if groups[i].settling() { self.answered([groups[i].alone()])[0] } else { self.apart(groups[i].asks) } for i, made in first]
+    }
+
+    /// What each of `asks` makes, each call they make asked of a tool of its own.
+    fn apart(asks: List<AvraGeneratorAsk>) -> List<AvraAnswered> {
+        grouped(
+            asks,
+            call_shown,
+            (groups) -> self.answered(groups.map((own) -> ToolAsks { asks: own, known: own })),
+        )
+    }
+
+    /// What `run` answers of how the build of each of `tools` ended, in order, every one of them this process's until it has:
+    /// their turns are taken in one order whoever takes them, so two builds never wait for each other.
+    fn in_turn<T>(tools: List<Result<ToolOwed, ToolBuild>>, run: fn(List<ToolBuild>) -> T) -> T {
+        let dirs = tools.flat_map(owed).map(it.dir).distinct().sorted_by(text_before)
+        let turns = in_force().waited(EngineWaited.ChildBuilds, () -> dirs.map(turn_at))
+        let plans = [match tool {
+            .Ok(o) -> match turns[dirs.index_of(o.dir)] {
+                .Ok(_) -> self.written(o),
+                .Err(why) -> ToolPlan.Ended(ToolBuild.Stopped(why)),
+            },
+            .Err(build) -> ToolPlan.Ended(build),
+        } for tool in tools]
+        let answer = run(self.built_as(plans))
+        for turn in turns {
+            match turn { .Ok(t) -> t.ended(), .Err(_) -> {} }
+        }
+        answer
+    }
+
+    /// How each build of `plans` ended, in order, as many run at once as the machine's budget lends.
+    fn built_as(plans: List<ToolPlan>) -> List<ToolBuild> {
+        let ready = [i for i, p in plans if p.command() != null]
+        let lent = jobs_taken([processes_at_once(), ready.length].min()! - 1)
+        let ran = in_force()
+            .waited(
+                EngineWaited.ChildBuilds,
+                () -> parallel(ready.map((i) -> plans[i].command()!), lent + 1),
+            )
+        jobs_given(lent)
+        if in_force().cpu_timing() { in_force().children_joined([p.dir()! for p in plans if p.dir() != null]) }
+        [match p {
+            .Ended(build) -> build,
+            .Ready(_command, refusal, named, _dir) -> match ran {
+                .Ok(outs) -> build_ended(outs[ready.index_of(i)], refusal, named),
+                .Err(e) -> ToolBuild.Stopped(unrun(named, e.describe().message)),
+            },
+        } for i, p in plans]
+    }
+
+    /// The tool answering `g`, in a directory named by what it holds; how it ended, where none can be printed.
+    fn planned(g: ToolAsks) -> Result<ToolOwed, ToolBuild> {
+        let named = g.asks.map(it.blamed()).distinct().join(", ")
+        if !g.asks.all(printable) { return .Err(ToolBuild.Refused(no_site(g.asks, named))) }
+        let calls = calls_made(g.known)
+        let program = calls_program(calls)
+        let sited = g.known.flat_map(it.sited()).distinct()
+        if !g.settling() || self.own.is_empty() { return .Ok(self.owed_as(program, sited, named, generators_of(calls), g.settling())) }
+        let runs = ["${g.asks[0].tool()} of ${self.own}"]
+        .Ok(
+            self.owed_as(program, sited, named, runs, true) with { dir: consts_dir(self.root, tool_name(runs)) },
+        )
+    }
+
+    /// The tool `program` is, over what the packages `generating` declare, its refusals naming `named`, a package of its own by
+    /// what it runs, `runs`; `settling` where it reads consts.
+    fn owed_as(
+        program: string,
+        generating: List<string>,
+        named: string,
+        runs: List<string>,
+        settling: bool = false,
+    ) -> ToolOwed {
+        let manifest = self.manifest(generating, runs)
+        ToolOwed { dir: tool_dir(self.root, manifest, program), manifest: manifest, program: program, named: named, settling: settling }
+    }
+
+    /// The build of `tool`, its program written where it stands, its turn this process's; how it ended, where none can be
+    /// started. A development image: optimizing one takes longer than all it is run for.
+    fn written(tool: ToolOwed) -> ToolPlan {
+        let dir = tool.dir
+        let _ = make_dirs("${dir}/src") catch { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
+        if !stands_as("${dir}/avra.toml", tool.manifest) ||
+            !stands_as("${dir}/src/main.av", tool.program) { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
+        let refusal = refusal_cleared(dir)
+        let environment = tool_env(dir, self.std, tool.settling)
+            .with_var(REFUSAL_FILE, refusal)
+            .with_var(REACHED_FILE, reached_cleared(dir))
+        let with_work = if in_force().cpu_timing() { environment.with_var(WORK_AS, dir) } else { environment }
+        ToolPlan
+            .Ready(
+                cmd(this_program(), ["build", dir]) with { env: with_work, own_group: false },
+                refusal,
+                tool.named,
+                dir,
+            )
+    }
+
+    /// The code each of `calls` reaches, in order, each package's calls said by a tool of their own: none where that tool
+    /// does not stand.
+    fn codes(calls: List<AvraToolCall>) -> List<AvraToolCode?> {
+        let package = (c: AvraToolCall) -> c.generator.module.package
+        let packages = calls.map(package).distinct()
+        let held = packages.map((p) -> calls.filter((c) -> package(c) == p))
+        let tools = [self
+            .owed_as(
+                calls_program(own),
+                [packages[i]],
+                own.map((c) -> "@${c.generator.name}").distinct().join(", "),
+                generators_of(own),
+            ) for i, own in held]
+        let said = self
+            .in_turn(
+                tools.map((t) -> .Ok(t)),
+                (builds) -> [ToolSaid { codes: self.codes_said(build), reached: tools[i].reached() } for i, build in builds],
+            )
+        calls
+            .map(
+                (c) -> {
+                    let at = packages.index_of(package(c))
+                    let code? = said[at].codes.get(held[at].index_of(c)) else { return null }
+                    if code.is_empty() { return null }
+                    AvraToolCode { code: code, reached: said[at].reached }
+                },
+            )
+    }
+
+    /// The code each call of the tool `build` made reaches, as it says them: none where it does not stand or says none.
+    fn codes_said(build: ToolBuild) -> List<string> {
+        let binary = match build {
+            .Standing(binary) -> binary,
+            .Refused(_) or .Stopped(_) -> { return [] },
+        }
+        let dir = "${self.root}/.avra-cache/tool/run-${this_process()}"
+        let _ = make_dirs(dir) catch { return [] }
+        let at = "${dir}/codes"
+        let ran = tool_run(binary, TOOL_CODES, at)
+        let said = if in_force().waited(EngineWaited.Tools, () -> ran.run()) is .Ok { read_text(at) catch "" } else { "" }
+        let _ = removed_tree(dir)
+        said.split("\n")
+    }
+
+    /// What the tool `binary` makes of each ask of `g`, in order: its asks and its answers in a directory of this process's
+    /// own.
+    fn ran(binary: string, g: ToolAsks) -> List<AvraAnswered> {
+        let dir = "${self.root}/.avra-cache/tool/run-${this_process()}"
+        asks_answered(
+            g.asks,
+            ToolRun {
+                binary: binary,
+                dir: dir,
+                spent: self.spent,
+                worded: (left) -> asks_text(left, g.known, dir),
+                waited: (run) -> in_force().waited(EngineWaited.Tools, run),
+            },
+        )
+    }
+
+    /// The manifest of the tool that runs `runs`: its program; the packages whose sites it runs generators for, which it reads
+    /// as those sites do; and the package here where it is one that generates, and each it names by a path.
+    fn manifest(generating: List<string>, runs: List<string>) -> string {
+        let row = tool_rows(
+            read_text(joined_path(self.root, MANIFEST)) catch "",
+            self.root,
+            self.own,
+            generating,
+        )
+        let sites = generating
+            .map((g) -> spelled_by_manifest(tool_site_name(g)))
+            .distinct()
+            .map("\"${it}\"")
+            .join(", ")
+        "[package]\nname = \"${tool_name(runs)}\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"tool\"\npath = \"src/main.av\"\n\n[tool]\nsites = [${sites}]\n${row}"
+    }
+}
+
+/// Asks one tool answers, and every ask whose call its program holds, `asks` among them.
+type ToolAsks = { asks: List<AvraGeneratorAsk>, known: List<AvraGeneratorAsk> }
+
+impl ToolAsks {
+    /// How many calls its program holds.
+    fn calls() -> int { self.known.map(call_shown).distinct().length }
+
+    /// Whether its program works consts out.
+    fn settling() -> bool { self.asks.any(it.lift != null) }
+
+    /// They over a program that holds their own calls and no other.
+    fn alone() -> ToolAsks { ToolAsks { asks: self.asks, known: self.asks } }
+
+    /// Whether no program of fewer calls is left to ask them of: one call, or consts whose program holds nothing beside them.
+    fn least() -> bool { self.calls() == 1 || self.settling() && self.calls() == self.alone().calls() }
+}
+
+/// A tool a build owes: the directory it stands in, its manifest and program, what it is named by, and whether it reads consts.
+type ToolOwed = { dir: string, manifest: string, program: string, named: string, settling: bool }
+
+impl ToolOwed {
+    /// What its program reached, where its build said it.
+    fn reached() -> AvraToolReached? { AvraToolReached.from_saved(read_bytes(reached_at(self.dir)) catch { return null }) }
+}
+
+/// The tool `t` is, where it is one.
+fn owed(t: Result<ToolOwed, ToolBuild>) -> List<ToolOwed> { match t { .Ok(o) -> [o], .Err(_) -> [] } }
+
+/// What a tool said of its calls: the code each reaches, and what its program did.
+type ToolSaid = { codes: List<string>, reached: AvraToolReached? }
+
+/// A tool's build, before it runs: the command, the file it tells a refusal to and what it is named by; or how it ended.
+enum ToolPlan {
+    Ready(command: Command, refusal: string, named: string, dir: string)
+    Ended(build: ToolBuild)
+}
+
+impl ToolPlan {
+    /// The command that builds it; none where it ended before one.
+    fn command() -> Command? {
+        match self { .Ready(command, _, _, _) -> command, .Ended(_) -> null }
+    }
+
+    /// The directory its build stands in, where one is started.
+    fn dir() -> string? { match self { .Ready(_, _, _, dir) -> dir, .Ended(_) -> null } }
+}
+
+/// How a tool's build ended: the program it made, the compiler's refusal of its source, or what stood in its way.
+enum ToolBuild {
+    Standing(binary: string)
+    Refused(why: string)
+    Stopped(why: string)
+}
+
+/// How the build that ended as `o` ended, a refusal told to `refusal`, its generators named by `named`.
+fn build_ended(o: Outcome, refusal: string, named: string) -> ToolBuild {
+    if o.exit is .Clean { return ToolBuild.Standing(o.out.stdout.trim()) }
+    let why = unbuilt(refusal, o.out.stderr, (w) -> unrun(named, w))
+    if why.stopped() { ToolBuild.Stopped(why.failure()!) } else { ToolBuild.Refused(why.failure()!) }
+}
+
+/// What each of `asks` makes, in order, the asks `key` names alike one group, every group handed to `answered` at once.
+fn grouped(
+    asks: List<AvraGeneratorAsk>,
+    key: fn(AvraGeneratorAsk) -> string,
+    answered: fn(List<List<AvraGeneratorAsk>>) -> List<List<AvraAnswered>>,
+) -> List<AvraAnswered> {
+    let keys = asks.map(key)
+    let groups = keys.distinct().map((k) -> [i for i, own in keys if own == k])
+    let out = Cell.new(asks.map((_a) -> unasking(AvraGenerated.Unrun)))
+    for g, answers in answered(groups.map((places) -> places.map((i) -> asks[i]))) { for j, made in answers { out.set_at(groups[g][j], made) } }
+    out.get()
+}
+
+/// Whether the file at `path` holds `text`, written there only where it held another: a program asked again is the file
+/// it was, so its build reads nothing as moved.
+fn stands_as(path: string, text: string) -> bool {
+    if (read_text(path) catch "") == text { return true }
+    write_text(path, text) is .Ok
+}
+
+/// What the tool made of `asks`, run as `ran`, one answer an ask from the first: each ask it answered in its files
+/// `files` — all of them where it ran to its end — and where it stopped short, the one it stopped at stopped in the
+/// tool's own words. An ask answers only once its answer is written whole. One its host stopped for the processor time it
+/// spent is over its budget there; one still waiting at the end of its wait is asked again from where it was, but where it
+/// had answered nothing.
+fn tool_ran(
+    asks: List<AvraGeneratorAsk>,
+    ran: Result<Output, ProcessError>,
+    files: List<AvraToolAnswer>,
+) -> List<AvraAnswered> {
+    let out = match ran {
+        .Ok(o) -> o,
+        .Err(.Failed(_, o)) -> o,
+        .Err(e) -> Output { stdout: "", stderr: e.describe().message, truncated: false },
+    }
+    let made = files.map(it.answered()).take_while(it != null).map(it!)
+    if made.length == asks.length { return made }
+    if spent(ran) { return made.concat([unasking(AvraGenerated.Overran(asks[made.length].name))]) }
+    if !made.is_empty() && ran is .Err(.TimedOut(_, _)) { return made }
+    made
+        .concat(
+            [
+                unasking(
+                    AvraGenerated
+                        .Stopped(
+                            unrun(
+                                asks[made.length].blamed(),
+                                stopped(made.length, asks.length, out.stderr),
+                            ),
+                        ),
+                ),
+            ],
+        )
+}
+
+/// A tool as it is run: the program `binary`, the directory its asks and answers stand in, the generators that spent their
+/// budget in this run, how the asks handed to it are worded, and what times a wait for it.
+type ToolRun = {
+    binary: string,
+    dir: string,
+    spent: Cell<Map<string, bool>>,
+    worded: fn(List<AvraGeneratorAsk>) -> string,
+    waited: fn(fn() -> Result<Output, ProcessError>) -> Result<Output, ProcessError>,
+}
+
+/// WHAT A TOOL ANSWERS: each of `asks`, in order, its asks written, the tool started on them and what it wrote read. All it
+/// takes of the build around it is in `tool`, so its code is all of how a tool is asked (`answering`).
+fn asks_answered(asks: List<AvraGeneratorAsk>, tool: ToolRun) -> List<AvraAnswered> {
+    let written = "${tool.dir}/asks"
+    let out = asked_through(
+        asks,
+        (a) -> tool.spent.get().has(generator_told(a)),
+        (left) -> {
+            let files = (0..left.length).map((i) -> tool_answer(tool.dir, i))
+            for f in files { f.cleared() }
+            let handed = make_dirs(tool.dir) is .Ok &&
+                write_text(written, (tool.worded)(left)) is .Ok
+            if !handed { return left.map((_a) -> unasking(AvraGenerated.Stopped(unwritable(tool.dir)))) }
+            let run = tool_run(tool.binary, TOOL_ASKS, written)
+            let made = tool_ran(left, (tool.waited)(() -> run.run()), files)
+            for i, m in made { if m.made.overrun() != null { tool.spent.put(generator_told(left[i]), true) } }
+            made
+        },
+    )
+    let _ = removed_tree(tool.dir)
+    out
+}
+
+/// What each of `asks` is answered, in order, `run` answering the first of those handed to it and as many after as it came
+/// to: asked again from the ask after the last it answered, one whose generator is `spent` never handed over.
+fn asked_through(
+    asks: List<AvraGeneratorAsk>,
+    spent: fn(AvraGeneratorAsk) -> bool,
+    run: fn(List<AvraGeneratorAsk>) -> List<AvraAnswered>,
+) -> List<AvraAnswered> {
+    mut out: List<AvraAnswered> = []
+    while out.length < asks.length {
+        let next = asks[out.length]
+        out = out
+            .concat(
+                if spent(next) { [unasking(AvraGenerated.Overran(next.name))] } else { run(asks.drop(out.length).take_while((a) -> !spent(a))) },
+            )
+    }
+    out
+}
+
+/// What tells the generator `a` asks from another: its package, its module there and its name.
+fn generator_told(a: AvraGeneratorAsk) -> string { [a.package].concat(a.module).concat([a.name]).join(".") }
+
+/// The signal a host stops a process by for the processor time it spent (SIGXCPU), one number on every host.
+const SPENT: int = 24
+
+/// Whether the host stopped the run `ran` for the processor time it spent.
+fn spent(ran: Result<Output, ProcessError>) -> bool { match ran { .Err(.Failed(.Signal(sig, _), _)) -> sig == SPENT, _ -> false } }
+
+/// How long a tool is waited for, in seconds, far past what a loaded machine takes over the processor time one ask may
+/// spend: a generator that waits spends none.
+const WAIT_SECS: int = 600
+
+/// The tool `binary` as it is run, the file at `path` named to it by the variable `named`, stopped at the end of its wait.
+fn tool_run(binary: string, named: string, path: string) -> Command {
+    cmd(tool_at("tool", binary), []) with { env: untraced().with_var(named, path), own_group: false, timeout: secs(WAIT_SECS) }
+}
+
+/// The environment a tool is built and run in: the invoker's, the engine's trace held off — what a tool answers is kept,
+/// and it never depends on whether its maker was traced.
+fn untraced() -> Env { inherited().with_var(TRACE_SWITCH, TRACE_OFF) }
+
+/// The environment the tool at `dir` is built in: its maker's own std root handed over, so a tool never guesses one from
+/// where it stands. A generator's tool runs no generator; one `settling` consts runs them, since what a const reads may be
+/// made by one, and settles none.
+fn tool_env(dir: string, std: string, settling: bool = false) -> Env {
+    untraced()
+        .with_var("AVRA_CWD", dir)
+        .with_var(STD_ROOT, std)
+        .with_var(if settling { SETTLING } else { IN_TOOL }, "1")
+}
+
+/// What is said of the ask a tool stopped at, its ask `at` of `of`: what the tool said — how far it came said once on
+/// stderr, never in the answer, which is the ask's alone whatever stood beside it.
+fn stopped(at: int, of: int, said: string) -> string {
+    eprintln("a generator tool stopped at its ask ${at + 1} of ${of}, having made ${at}")
+    if said.trim().is_empty() { "it said nothing" } else { said.trim() }
+}
+
+/// Each ask of `g` answered `why`, none made: said where the tool `owed` was to be built, since a program that reads nothing
+/// its generators make hears of it nowhere else.
+fn unmade(g: ToolAsks, owed: Result<ToolOwed, ToolBuild>, why: AvraGenerated) -> List<AvraAnswered> {
+    if owed is .Ok { eprintln(tool_unbuilt(why.failure()!)) }
+    g.asks.map((_a) -> unasking(why))
+}
+
+/// What is said of a tool that was not built, for `why`: the first line, which names it and its first refusal.
+fn tool_unbuilt(why: string) -> string { "a generator tool was not built: ${why.split("\n").first() ?? ""}" }
+
+/// What is said of annotations whose tool cannot be written.
+fn no_site(asks: List<AvraGeneratorAsk>, named: string) -> string {
+    let a? = asks.find((x) -> !printable(x)) else { return "`${named}` makes nothing a tool can print" }
+    if !a.generator_read {
+        if !a.package_stands { return "`${named}` names no generator: no package `${a.package}` stands here" }
+        return "`${named}` names no generator: `${a.package}` declares no `${a.name}`"
+    }
+    if !site_readable(a) { return "`${named}` makes nothing a tool can print: its item is no record, enum or fn" }
+    "`${named}` makes nothing a tool can print: its fn answers no `@std.meta` declaration"
+}
+
+/// What is said of a tool whose directory cannot be written.
+fn unwritable(dir: string) -> string { "the tool directory `${dir}` cannot be written" }
+
+/// What is said of a generator whose tool did not run to its end: the whole of what the tool said, so a kept refusal
+/// still holds every line it was made of when read again. Named by nothing, those words alone.
+fn unrun(named: string, why: string) -> string {
+    let said = if why.trim().is_empty() { "it said nothing" } else { why.trim() }
+    if named.is_empty() { said } else { "`${named}` did not run: ${said}" }
+}

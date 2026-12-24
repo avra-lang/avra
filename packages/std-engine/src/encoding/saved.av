@@ -1,0 +1,402 @@
+//! `@Encoded`: a record or an enum written to bytes and read back where it lies, generated from its declaration. A
+//! value's shape decides its layout: a scalar is a word in its slot; text, octets, a list, a map, a record or an enum
+//! is a node the slot points at; absence is a zero slot, and a present word where absence could stand is boxed.
+use @std.meta.{
+    Arms,
+    Code,
+    Declared,
+    Decls,
+    Diagnostic,
+    Field,
+    Kind,
+    Stmts,
+    Type as MetaType,
+    Variant,
+    as_stmts,
+    beside,
+    int_node,
+    name,
+    nothing_made,
+    refuse,
+    type_named,
+}
+
+/// A value with a byte form: `saved()`, `written(w)`, `viewed_as(v)`, `from_saved(bytes)`, `<field>_in(v)`, and
+/// `<field>_node(v)`, the node a field that is no word points at, read where it lies.
+export trait Encoded {
+    /// Generates the type's write and read methods, or says which field has no byte form.
+    static fn derive(t: MetaType) -> Declared {
+        let unsaved = [unsavable(t.name, f) for f in t.fields.concat(t.variants.flat_map(it.fields)) if shape(f.kind) == null]
+        if !unsaved.is_empty() { return nothing_made(unsaved) }
+        Declared { made: [beside(t, quote { impl ${spelled(t, t.params)} { ${methods(t)} } })] }
+    }
+}
+
+/// How a value is laid out.
+export enum SavedShape {
+    /// A scalar the writer and the view both call `verb`: a word in its slot where `word`, else a node of octets. A list
+    /// of one that `packs` is packed: each item a word at the narrowest width every item fits.
+    Plain(verb: string, word: bool, packs: bool)
+    List(of: SavedShape)
+    Option(of: SavedShape)
+    Map(key: SavedShape, value: SavedShape)
+    /// A `Result`: a variant, the ok side tagged 0 and the failure 1, each its one field.
+    Result(ok: SavedShape, err: SavedShape)
+    /// A saved record or enum, at its parameters' shapes.
+    Declared(type_name: string, args: List<SavedShape>)
+    /// A value of the saved type's own parameter, written and read by what the instance hands in.
+    Param(name: string)
+    /// A named type over a shape: written as its shape, read back under its name.
+    Named(type_name: string, over: SavedShape)
+}
+
+/// The shape a value of `kind` is saved in; none where it has no byte form.
+export fn shape(kind: Kind) -> SavedShape? {
+    match kind {
+        .Int -> SavedShape.Plain("int", true, true),
+        .Float -> SavedShape.Plain("float", true, false),
+        .Bool -> SavedShape.Plain("bool", true, true),
+        .Str -> SavedShape.Plain("text", false, false),
+        .Bytes -> SavedShape.Plain("octets", false, false),
+        .List(of) -> SavedShape.List(shape(of)?),
+        .Opt(of) -> SavedShape.Option(shape(of)?),
+        .Map(key, value) -> SavedShape.Map(shape(key)?, shape(value)?),
+        .Result(ok, err) -> SavedShape.Result(shape(ok)?, shape(err)?),
+        .Named(type_name, args) -> named_shape(type_name, args),
+        .Var(param) -> SavedShape.Param(param),
+        .Ptr or .Void or .Cell(_) or .Fn(_, _) or .Dyn(_) or .Unspelled(_) -> null,
+    }
+}
+
+/// A declared type's shape at `args`: its own, or the shape a named type stands over. A generic one takes a shape per
+/// parameter it writes.
+fn named_shape(type_name: string, args: List<Kind>) -> SavedShape? {
+    let t = type_named(type_name)
+    let over? = t?.shape_over() else { return declared_shape(type_name, t, args) }
+    if !args.is_empty() { return null }
+    SavedShape.Named(type_name, shape(over)?)
+}
+
+fn declared_shape(type_name: string, t: MetaType?, args: List<Kind>) -> SavedShape? {
+    if args.is_empty() { return SavedShape.Declared(type_name, []) }
+    let params = t?.params ?? []
+    if params.is_empty() { return SavedShape.Declared(type_name, []) }
+    if params.length != args.length { return null }
+    SavedShape.Declared(type_name, [shape(a)? for a in args])
+}
+
+/// The name of the lambda a generic type's `written` takes for parameter `p`.
+fn writer_name(p: string) -> string { "write_${p}" }
+
+/// The name of the lambda a generic type's `viewed_as` takes for parameter `p`.
+fn reader_name(p: string) -> string { "read_${p}" }
+
+/// The name of the flag a generic type's `viewed_as` takes for whether `p` is a word.
+fn word_name(p: string) -> string { "word_${p}" }
+
+impl SavedShape {
+    /// Code writing `value` with the writer `w`; `depth` names a nested lambda's binder.
+    fn written(value: Code, w: Code, depth: int) -> Code {
+        match self {
+            .Plain(verb, _word, _packs) -> quote { ${w}.${verb}(${value}) },
+            .List(of) -> {
+                if !of.packs() { return quote { written_list(${w}, ${value}, ${of.writer_of(w, depth)}) } }
+                quote { written_packed(${w}, ${value}, ${of.writer_of(w, depth)}) }
+            },
+            .Option(of) -> quote { written_option(${w}, ${value}, ${of.writer_of(w, depth)}) },
+            .Map(key, of) -> quote { written_map(${w}, ${value}, ${key.writer_of(w, depth)}, ${of.writer_of(w, depth)}) },
+            .Result(ok, err) -> quote { written_result(${w}, ${value}, ${ok.writer_of(w, depth)}, ${err.writer_of(w, depth)}) },
+            .Declared(_type_name, args) -> quote { ${value}.written(${w}, ..${[a.writer_of(w, depth) for a in args]}) },
+            .Param(p) -> quote { ${writer_name(p)}(${value}) },
+            .Named(_type_name, over) -> over.written(quote { ${value}.of }, w, depth),
+        }
+    }
+
+    /// Code reading a value from slot `slot` of the view `node`, a broken slot failing the read.
+    fn read(node: Code, slot: Code, depth: int) -> Code {
+        match self {
+            .Named(type_name, over) -> quote { ${type_name}(${over.read(node, slot, depth)}) },
+            rest -> quote { ${self.read_whole(node, slot, depth)}? },
+        }
+    }
+
+    /// Code reading a value from slot `slot` of the view `node` as a `Result` of it, failing as the read: what a lambda
+    /// answering the read returns, with no `?` for its answer's type to be inferred around.
+    fn read_whole(node: Code, slot: Code, depth: int) -> Code {
+        match self {
+            .Plain(verb, _word, _packs) -> quote { ${node}.${verb}(${slot}) },
+            .List(of) -> {
+                let each? = of.packed_reader(node, depth) else { return quote { read_list(${node}, ${slot}, ${of.reader(depth)}) } }
+                quote { read_packed(${node}, ${slot}, ${each}) }
+            },
+            .Option(of) -> quote { read_option(${node}, ${slot}, ${of.word_code()}, ${of.reader(depth)}) },
+            .Map(key, of) -> quote { read_map(${node}, ${slot}, ${key.reader(depth)}, ${of.reader(depth)}) },
+            .Result(ok, err) -> quote { read_result(${node}, ${slot}, ${ok.reader(depth)}, ${err.reader(depth)}) },
+            .Declared(type_name, args) -> quote {
+                ${name(type_name)}.viewed_as(${node}.child(${slot})?, ..${args.flat_map([it.reader(depth), it.word_code()])})
+            },
+            .Param(p) -> quote { ${reader_name(p)}(${node}, ${slot}) },
+            .Named(_type_name, _over) -> self.read(node, slot, depth),
+        }
+    }
+
+    /// Whether a list of this shape is packed.
+    fn packs() -> bool {
+        match self { .Plain(_verb, _word, packs) -> packs, rest -> false }
+    }
+
+    /// A lambda reading one item of a packed list of this shape from its word, through the view `node`: none where a
+    /// list of it is not packed.
+    fn packed_reader(node: Code, depth: int) -> Code? {
+        let word = "word${depth}"
+        match self {
+            .Plain(verb, _word, packs) -> if packs { quote { (${word}) -> ${node}.${"${verb}_word"}(${name(word)}) } } else { null },
+            rest -> null,
+        }
+    }
+
+    /// A lambda writing one value of this shape.
+    fn writer_of(w: Code, depth: int) -> Code {
+        let item = "item${depth}"
+        quote { (${item}) -> ${self.written(name(item), w, depth + 1)} }
+    }
+
+    /// A lambda reading one value of this shape from a view and a slot.
+    fn reader(depth: int) -> Code {
+        let node = "node${depth}"
+        let slot = "slot${depth}"
+        quote { (${node}, ${slot}) -> ${self.read_whole(name(node), name(slot), depth + 1)} }
+    }
+
+    /// Code answering whether a value of this shape is a word in its slot, so a present one where absence could stand
+    /// is boxed: a parameter's answer is the instance's.
+    fn word_code() -> Code {
+        match self {
+            .Plain(_verb, word, _packs) -> if word { quote { true } } else { quote { false } },
+            .Named(_type_name, over) -> over.word_code(),
+            .Param(p) -> name(word_name(p)),
+            .List(_) or .Option(_) or .Map(_, _) or .Result(_, _) or .Declared(_, _) -> quote { false },
+        }
+    }
+}
+
+// ── The methods ──
+
+/// A type's write and read, taking what writes and reads each parameter; a type over none is also saved and read
+/// whole, and each field read alone.
+fn methods(t: MetaType) -> Decls {
+    let params = t.params
+    let kept = quote {
+        fn written(w: EngineWriter, ..${params.map(writer_seat)}) { ${written_body(t)} }
+
+        static fn viewed_as(v: EngineView, ..${params.flat_map(reader_seats)}) -> Result<${spelled(t, params)}, EngineBroken> {
+            ${read_body(t, params)}
+        }
+    }
+    if !params.is_empty() { return kept }
+    let readers = [quote {
+        static fn ${"${f.name}_in"}(v: EngineView) -> Result<${f.ty}, EngineBroken> { ${field_read(f, at)} }
+
+        static fn ${"${f.name}_node"}(v: EngineView) -> Result<EngineView, EngineBroken> { v.child(${at}) }
+    } for at, f in t.fields]
+    quote {
+        ${kept}
+
+        fn saved() -> Bytes {
+            let w = writer()
+            self.written(w)
+            w.finished()
+        }
+
+        static fn from_saved(bytes: Bytes) -> ${t}? { saved_from(bytes, (v) -> ${name(t.name)}.viewed_as(v)) }
+
+        ${readers}
+    }
+}
+
+/// The type as its own impl names it, at its parameters.
+fn spelled(t: MetaType, params: List<string>) -> string {
+    if params.is_empty() { t.name } else { "${t.name}<${params.join(", ")}>" }
+}
+
+/// The seat a generic type's `written` takes for parameter `p`: what writes one value of it.
+fn writer_seat(p: string) -> Decls { quote { fn _(${writer_name(p)}: fn(${p})) {} } }
+
+/// The seats a generic type's `viewed_as` takes for parameter `p`: what reads one value of it, and whether it is a word.
+fn reader_seats(p: string) -> List<Decls> {
+    [
+        quote { fn _(${reader_name(p)}: fn(EngineView, int) -> Result<${p}, EngineBroken>) {} },
+        quote { fn _(${word_name(p)}: bool) {} },
+    ]
+}
+
+/// A record writes its fields, then itself; an enum writes its variant's payload, then the variant tagged by its place.
+fn written_body(t: MetaType) -> Stmts {
+    if t.variants.is_empty() {
+        return quote {
+            ${fields_written(t.fields, (f) -> quote { self.${f.name} })}
+            w.record(${t.fields.length})
+        }
+    }
+    let arms: List<Arms> = [variant_written(v, tag) for tag, v in t.variants]
+    quote { match self { ${arms} } }
+}
+
+fn variant_written(v: Variant, tag: int) -> Arms {
+    if v.fields.is_empty() { return quote { .${v} -> w.variant(${tag}, 0) } }
+    quote {
+        .${v}(${[f.name for f in v.fields]}) -> {
+            ${fields_written(v.fields, (f) -> name(f.name))}
+            w.variant(${tag}, ${v.fields.length})
+        }
+    }
+}
+
+/// A record reads each field from its slot; an enum reads its tag, then its variant's payload from the slots after.
+fn read_body(t: MetaType, params: List<string>) -> Stmts {
+    if t.variants.is_empty() {
+        let inits = [quote { R { ${f.name}: ${field_read(f, at)} } } for at, f in t.fields]
+        return statement(quote { ${t} { ..${inits} } })
+    }
+    let arms: List<Arms> = [variant_read(t, v, tag) for tag, v in t.variants]
+    quote {
+        let read: ${spelled(t, params)} = match v.header()? {
+            ${arms}
+            rest -> { fail EngineBroken { at: v.at } }
+        }
+        read
+    }
+}
+
+fn variant_read(t: MetaType, v: Variant, tag: int) -> Arms {
+    if v.fields.is_empty() { return quote { ${tag} -> ${name(t.name)}.${v.name} } }
+    quote { ${tag} -> ${name(t.name)}.${v.name}(..${[field_read(f, at + 1) for at, f in v.fields]}) }
+}
+
+/// Statements writing each field, its value spelled by `value`.
+fn fields_written(fields: List<Field>, value: fn(Field) -> Code) -> List<Stmts> {
+    [as_stmts(shape(f.kind)!.written(value(f), quote { w }, 0).node) for f in fields]
+}
+
+/// Code reading field `f` from slot `at` of the view `v`.
+fn field_read(f: Field, at: int) -> Code { shape(f.kind)!.read(quote { v }, Code { node: int_node(at) }, 0) }
+
+fn unsavable(type_name: string, f: Field) -> Diagnostic { refuse("`${type_name}.${f.name}` holds a `${f.kind.spelled()}`, which has no byte form") }
+
+// ── What generated code calls ──
+
+/// A list: each item, then the node of them.
+export fn written_list<T>(w: EngineWriter, xs: List<T>, each: fn(T)) {
+    for x in xs { each(x) }
+    w.list(xs.length)
+}
+
+/// A list of words, packed: each item, then the node of them at the narrowest width every item fits.
+export fn written_packed<T>(w: EngineWriter, xs: List<T>, each: fn(T)) {
+    for x in xs { each(x) }
+    w.packed(xs.length)
+}
+
+/// An option: absence, or the value, boxed where it would be a word.
+export fn written_option<T>(w: EngineWriter, x: T?, each: fn(T)) {
+    if x == null {
+        w.absent()
+        return
+    }
+    each(x!)
+    w.present()
+}
+
+/// A `Result`: its side's value, then the variant tagged by the side.
+export fn written_result<T, E>(w: EngineWriter, r: Result<T, E>, ok: fn(T), err: fn(E)) {
+    match r { .Ok(value) -> ok(value), .Err(why) -> err(why) }
+    w.variant(if r is .Ok { 0 } else { 1 }, 1)
+}
+
+/// A map: its entries in order, each a record of its key and its value.
+export fn written_map<K, V>(w: EngineWriter, m: Map<K, V>, key: fn(K), value: fn(V)) {
+    for k, v in m {
+        key(k)
+        value(v)
+        w.record(2)
+    }
+    w.list(m.length)
+}
+
+/// The list slot `slot` of `node` points at, each item read by `each`.
+export fn read_list<T>(
+    node: EngineView,
+    slot: int,
+    each: fn(EngineView, int) -> Result<T, EngineBroken>,
+) -> Result<List<T>, EngineBroken> {
+    let items = node.child(slot)?
+    [each(items, i + 1)? for i in 0..items.header()?]
+}
+
+/// The list of words slot `slot` of `node` points at, packed or a word each, each item read from its word by `each`.
+export fn read_packed<T>(node: EngineView, slot: int, each: fn(int) -> Result<T, EngineBroken>) -> Result<
+    List<T>,
+    EngineBroken,
+> {
+    [each(x)? for x in node.words(slot)?]
+}
+
+/// The option in slot `slot` of `node`: absent, or read by `each` from the slot or, for a word, from its box.
+export fn read_option<T>(
+    node: EngineView,
+    slot: int,
+    inline: bool,
+    each: fn(EngineView, int) -> Result<T, EngineBroken>,
+) -> Result<T?, EngineBroken> {
+    if node.absent(slot)? { return null }
+    if inline { return each(node.child(slot)?, 0)? }
+    each(node, slot)?
+}
+
+/// The `Result` slot `slot` of `node` points at: its tag says the side, its one field the value.
+export fn read_result<T, E>(
+    node: EngineView,
+    slot: int,
+    ok: fn(EngineView, int) -> Result<T, EngineBroken>,
+    err: fn(EngineView, int) -> Result<E, EngineBroken>,
+) -> Result<Result<T, E>, EngineBroken> {
+    let v = node.child(slot)?
+    match v.header()? {
+        0 -> {
+            let held: Result<T, E> = Result.Ok(ok(v, 1)?)
+            held
+        },
+        1 -> {
+            let failed: Result<T, E> = Result.Err(err(v, 1)?)
+            failed
+        },
+        rest -> { fail EngineBroken { at: v.at } },
+    }
+}
+
+/// The map slot `slot` of `node` points at.
+export fn read_map<K, V>(
+    node: EngineView,
+    slot: int,
+    key: fn(EngineView, int) -> Result<K, EngineBroken>,
+    value: fn(EngineView, int) -> Result<V, EngineBroken>,
+) -> Result<Map<K, V>, EngineBroken> {
+    let entries = node.child(slot)?
+    mut out: Map<K, V> = {}
+    for i in 0..entries.header()? {
+        let entry = entries.child(i + 1)?
+        out.set(key(entry, 0)?, value(entry, 1)?)
+    }
+    out
+}
+
+/// The value `bytes` hold, read by `read`; none where they're broken.
+export fn saved_from<T>(bytes: Bytes, read: fn(EngineView) -> Result<T, EngineBroken>) -> T? {
+    match viewed(bytes) { .Ok(v) -> read(v) catch null, .Err(_) -> null }
+}
+
+/// An expression, as a statement.
+export fn statement(c: Code) -> Stmts { as_stmts(c.node) }
+
+/// A slot's number, as code.
+export fn slot_code(at: int) -> Code { Code { node: int_node(at) } }

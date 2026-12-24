@@ -1,0 +1,126 @@
+// A grammar in the notation is read as a language: a body of it parses, and means its actions called over what each
+// alternative captured.
+use @std.test.{facts, same}
+use notated.{SyntaxNotated, notated}
+
+/// The constraint notation's grammar, as `notation.av` writes it.
+const CONSTRAINT: string = [
+    "written = l:left m:mark r:right ( g:guard )* ( j:judged )? -> constraint_of(l, m, r, g, j)",
+    "judged = \"judged\" -> judged_mark()",
+    "mark = \"<\" k:fill -> k",
+    "    | \"?\" \"=\" -> defaults_mark()",
+    "    | \"~\" \"=\" -> matches_mark()",
+    "    | \"=\" -> is_mark()",
+    "fill = \"~\" -> reads_mark()",
+    "    | \":\" -> fills_mark()",
+    "guard = \"when\" p:NAME ( \",\" p:NAME )* -> when_guard(p)",
+    "    | \"unless\" p:NAME ( \",\" p:NAME )* -> unless_guard(p)",
+    "left = n:NAME ( t:reach )? -> left_of(n, t)",
+    "right = n:NAME ( t:tail )? ( q:nullable )? -> right_of(n, t, q)",
+    "    | k:PKG ( \".\" p:NAME )+ ( a:args )? ( q:nullable )? -> standing_of(k, p, a, q)",
+    "    | \"*\" \"<\" a:right \">\" -> spread_of(a)",
+    "reach = \"(\" r:left ( \",\" p:named )? \")\" -> called_tail(r, p)",
+    "    | \".\" p:NAME -> part_tail(p)",
+    "    | \"..\" \".\" -> spread_tail()",
+    "named = p:NAME -> part_named(p)",
+    "    | w:STRING -> word_named(w)",
+    "tail = r:reach -> r",
+    "    | a:args -> a",
+    "args = \"<\" a:right ( \",\" a:right )* \">\" -> args_tail(a)",
+    "nullable = \"?\" -> nullable_mark()",
+]
+    .join("\n")
+
+/// The lowering notation's grammar, as `notation.av` writes it.
+const LOWER: string = [
+    "lowered = v:NAME \"(\" ( a:arg ( \",\" a:arg )* \",\"? )? \")\" ( g:guard )* -> lowered_of(v, a, g)",
+    "arg = n:NAME -> arg_of(n)",
+    "guard = \"when\" p:NAME ( \",\" p:NAME )* -> when_guard(p)",
+    "    | \"unless\" p:NAME ( \",\" p:NAME )* -> unless_guard(p)",
+]
+    .join("\n")
+
+/// The shape notation's grammar, as `shape.av` writes it.
+const SHAPE: string = [
+    "alts = b:seq ( \"/\" b:seq )+ -> ordered(b)",
+    "    | b:seq ( \"|\" b:seq )* -> choice_of(b)",
+    "seq = i:labelled ( i:labelled )* -> seq_of(i)",
+    "labelled = l:NAME \":\" i:item -> label(l, i)",
+    "    | i:item -> i",
+    "item = a:atom \"*\" -> many(a)",
+    "    | a:atom \"?\" -> maybe(a)",
+    "    | a:atom \"%\" s:atom \"?\" -> sep_ended(a, s)",
+    "    | a:atom \"%\" s:atom -> sep(a, s)",
+    "    | a:atom ( \"-\" c:NAME )+ -> without(a, c)",
+    "    | a:atom ( \"-\" c:STRING )+ -> without_literals(a, c)",
+    "    | a:atom -> a",
+    "atom = n:NAME \".\" p:NAME -> part(n, p)",
+    "    | n:NAME -> ref(n)",
+    "    | t:STRING -> lit(t)",
+    "    | \"(\" g:alts \")\" -> g",
+]
+    .join("\n")
+
+/// What the body `text` of the grammar `name` written `notation` means, written out; why not, where it does not read.
+fn meant(name: string, notation: string, text: string) -> string {
+    match notated(name, notation) { .Ok(g) -> shown(g, text), .Err(e) -> "refused: ${e}" }
+}
+
+/// What the body `text` of the grammar `g` means, written out; why not, where it does not read.
+fn shown(g: SyntaxNotated, text: string) -> string {
+    match g.expanded(text) { .Ok(x) -> x.shown(), .Err(e) -> "refused: ${e}" }
+}
+
+spec "notated — a grammar in the notation, read as a language" {
+    then "a body means its actions called over what each alternative captured" {
+        same(
+            meant("constraint", CONSTRAINT, "operand = bool"),
+            "constraint_of(left_of(operand, _), is_mark(), right_of(bool, _, _), [], _)",
+        )
+    }
+    then "a part named alone hands on what it captured, and a repeated part is a list" {
+        same(
+            meant(
+                "constraint",
+                CONSTRAINT,
+                "method(it, variant) <~ fn<either..., it> when variant, either unless soft",
+            ),
+            "constraint_of(left_of(method, called_tail(left_of(it, _), part_named(variant))), reads_mark(), right_of(fn, args_tail([right_of(either, spread_tail(), _), right_of(it, _, _)]), _), [when_guard([variant, either]), unless_guard([soft])], _)",
+        )
+    }
+    then "a package's type, a quoted word and a nullable read by their own alternatives" {
+        facts(
+            {
+                "a package's type": meant("constraint", CONSTRAINT, "it = @std.time.TimedOut?") == "constraint_of(left_of(it, _), is_mark(), standing_of(@std, [time, TimedOut], _, nullable_mark()), [], _)",
+                "a quoted word": meant("constraint", CONSTRAINT, "it = method(before, \"interned\")") == "constraint_of(left_of(it, _), is_mark(), right_of(method, called_tail(left_of(before, _), word_named(\"interned\")), _), [], _)",
+                "judged": meant("constraint", CONSTRAINT, "expr <: member(settings, word) when word judged") == "constraint_of(left_of(expr, _), fills_mark(), right_of(member, called_tail(left_of(settings, _), part_named(word)), _), [when_guard([word])], judged_mark())",
+            },
+        )
+    }
+    then "a second grammar reads its own bodies" {
+        same(
+            meant("lower", LOWER, "variant_taken(variant, either) when variant"),
+            "lowered_of(variant_taken, [arg_of(variant), arg_of(either)], [when_guard([variant])])",
+        )
+    }
+    then "a grammar whose alternatives begin alike reads each by what follows, and a group is its own alternatives" {
+        facts(
+            {
+                "ordered, labelled, grouped": meant("shape", SHAPE, "exported:\"export\"? (fn_ | type_) / plain") == "ordered([seq_of([label(exported, maybe(lit(\"export\"))), choice_of([seq_of([ref(fn_)]), seq_of([ref(type_)])])]), seq_of([ref(plain)])])",
+                "a list ended": meant("shape", SHAPE, "stmt % newline?") == "choice_of([seq_of([sep_ended(ref(stmt), ref(newline))])])",
+                "cut and dotted": meant("shape", SHAPE, "expr - trail name.keywords") == "choice_of([seq_of([without(ref(expr), [trail]), part(name, keywords)])])",
+            },
+        )
+    }
+    then "a body its grammar does not read is refused, and so is a notation that does not read" {
+        facts(
+            {
+                "the body": meant("constraint", CONSTRAINT, "operand = = bool")
+                    .starts_with("refused: `constraint` does not read"),
+                "the notation": meant("bad", "written = -> f()", "x")
+                    .starts_with("refused: the grammar `bad` does not read"),
+                "a name nothing declares": meant("bad", "written = nothing -> f()", "x") == "refused: `nothing` names no token or rule",
+            },
+        )
+    }
+}

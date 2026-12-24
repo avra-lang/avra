@@ -1,0 +1,221 @@
+//! WHERE A BUILD'S WALL TIME WENT: the process a build began with either works, or stands still waiting on what it
+//! started — its forked cores, the child builds of its tools, the tools themselves. Each wait is stamped by the wall clock
+//! and the processor as it ends; what lies between waits is the process's own work, and the wall neither names is told
+//! as unaccounted. A timed build's alone: untimed, a wait is only its work.
+use @std.engine.encoding.{Encoded}
+use @std.process.spent.{spent_by_now}
+use @std.time.{now_ns}
+
+/// What the process a build began with waits on.
+@Encoded
+export enum EngineWaited {
+    /// Its forked cores, working ahead.
+    Cores
+    /// The child builds its tools are.
+    ChildBuilds
+    /// Programs that run no engine: the C compiler, the linker, a tool's program.
+    Tools
+}
+
+/// One wait: its start and end in microseconds of the process's age, the process's own processor time by each, and the
+/// processor time the processes it waited on spent in it.
+@Encoded
+export type EngineWait = {
+    on: EngineWaited,
+    from: int,
+    to: int,
+    own_from: EngineCpuMicros,
+    own_to: EngineCpuMicros,
+    others: EngineCpuMicros,
+}
+
+impl EngineWait {
+    /// The processor time spent while it lasted: the waiting process's and every one it waited on.
+    fn busy() -> EngineCpuMicros { self.others + self.own_to - self.own_from }
+}
+
+/// A child build folded in: where it ran, its wall, and the processor time it and its own children spent.
+@Encoded
+export type EngineBuilt = { named: string, wall: int, cpu: EngineCpuMicros }
+
+/// What the process a build began with was doing.
+export enum EngineWallState {
+    /// Its own work, nothing it started running.
+    Alone
+    Waited(on: EngineWaited)
+    /// Neither working nor waiting on what it started: the system's, a read of the disk, a page brought in.
+    Unaccounted
+}
+
+/// A share of a build's wall: what its first process was doing, for how long, and the processor time spent meanwhile.
+export type EngineWallShare = { state: EngineWallState, wall: int, busy: EngineCpuMicros }
+
+/// A stretch of a build's wall and the processor time spent in it.
+type EngineWallSpan = { from: int, to: int, busy: EngineCpuMicros }
+
+impl EngineWorkDone {
+    /// Where the wall went: the first process alone, each kind of wait, and what neither names, summing to `micros`.
+    /// Alone is the wall its own questions and steps took outside every wait, on the processor or off it.
+    fn wall_shares() -> List<EngineWallShare> {
+        let waits = [EngineWaited.Cores, EngineWaited.ChildBuilds, EngineWaited.Tools]
+            .map((on) -> self.waited_on(on))
+        let waited = waits.fold(0, (n, s) -> n + s.wall)
+        let alone = [[self.alone.fold(0, (n, w) -> n + w.wall), self.micros - waited].min()!, 0]
+            .max()!
+        [
+            EngineWallShare {
+                state: EngineWallState.Alone,
+                wall: alone,
+                busy: self.alone.fold(0, (n, w) -> n + w.micros),
+            },
+        ]
+            .concat(waits)
+            .concat(
+                [
+                    EngineWallShare {
+                        state: EngineWallState.Unaccounted,
+                        wall: self.micros - waited - alone,
+                        busy: 0,
+                    },
+                ],
+            )
+    }
+
+    /// The waits on `on`, as one share.
+    fn waited_on(on: EngineWaited) -> EngineWallShare {
+        let mine = self.waits.filter(it.on == on)
+        EngineWallShare {
+            state: EngineWallState.Waited(on),
+            wall: mine.fold(0, (n, w) -> n + w.to - w.from),
+            busy: mine.fold(0, (n, w) -> n + w.busy()),
+        }
+    }
+
+    /// The processor time spent in each `bucket` of the wall, in order: each wait's spread evenly over its wall, and the
+    /// first process's own between two waits over the time between them.
+    fn busy_by(bucket: int) -> List<EngineCpuMicros> {
+        let n = (self.micros + bucket - 1) / bucket
+        mut busy = [0 for _b in 0..n]
+        for s in self.spans() {
+            if s.to <= s.from { continue }
+            for b in s.from / bucket..[(s.to - 1) / bucket + 1, n].min()! {
+                let overlap = [s.to, (b + 1) * bucket].min()! - [s.from, b * bucket].max()!
+                busy.set(b, busy[b] + s.busy * overlap / (s.to - s.from))
+            }
+        }
+        busy
+    }
+
+    /// The wall cut at every wait's start and end, in order.
+    fn spans() -> List<EngineWallSpan> {
+        mut at = 0
+        mut own = 0
+        mut out: List<EngineWallSpan> = []
+        for w in self.waits.sorted_by((a, b) -> a.from < b.from) {
+            out.push(EngineWallSpan { from: at, to: w.from, busy: w.own_from - own })
+            out.push(EngineWallSpan { from: w.from, to: w.to, busy: w.busy() })
+            at = w.to
+            own = w.own_to
+        }
+        out.concat([EngineWallSpan { from: at, to: self.micros, busy: self.own_cpu - own }])
+    }
+}
+
+impl Engine {
+    /// What `work` answers, the time it takes stood still waiting on `on`: under a timed build, a wait stamped by the wall
+    /// and the processor, its wall none of the question's or step's around it. One inside another is the outer one's.
+    fn waited<T>(on: EngineWaited, work: fn() -> T) -> T {
+        if !self.cpu_timed.get() || self.waiting.get() { return work() }
+        self.waiting.set(true)
+        let from = spent_by_now().micros
+        self.gap_ended(from)
+        self.wall_opened()
+        let own_from = self.cpu_own()
+        let reaped_from = self.cpu_reaped()
+        let made = work()
+        self.wall_closed()
+        let to = spent_by_now().micros
+        self
+            .waits
+            .push(
+                EngineWait {
+                    on: on,
+                    from: from,
+                    to: to,
+                    own_from: own_from,
+                    own_to: self.cpu_own(),
+                    others: self.cpu_reaped() - reaped_from,
+                },
+            )
+        self.gap_from.set(to)
+        self.waiting.set(false)
+        made
+    }
+
+    /// A question's, a step's or a wait's wall begun, under a timed build.
+    fn wall_opened() {
+        if !self.cpu_timed.get() { return }
+        self.wall_frames.push(EngineWallFrame { began: now_ns() / 1000, inside: 0 })
+    }
+
+    /// The innermost wall ended: what it took but what was inside it is its own, and all it took the frame's around it.
+    fn wall_closed() {
+        if !self.cpu_timed.get() { return }
+        let f = popped(self.wall_frames)
+        let spent = now_ns() / 1000 - f.began
+        let around = self.wall_frames.get().length - 1
+        if around >= 0 {
+            self
+                .wall_frames
+                .set_at(
+                    around,
+                    self.wall_frames.get()[around] with { inside: self.wall_frames.get()[around].inside + spent },
+                )
+        }
+        self.wall_own.set(spent - f.inside)
+    }
+
+    /// The question or step `of` just ended, `cpu` of its own, counted with its own wall as the first process's own work:
+    /// none in a wait, a core or a child build.
+    fn alone_counted(of: string, cpu: EngineCpuMicros) {
+        if !self.cpu_timed.get() || self.waiting.get() || self.worked_by.get() != WORKED_IN_PARENT { return }
+        let more = EngineWork { of: of, computed: 1, micros: cpu, wall: self.wall_own.get() }
+        let known? = self.alone.get().get(of) else { return self.alone.put(of, Cell.new(more)) }
+        known.set(known.get().plus(more))
+    }
+
+    /// The first process's own work since the last wait, kept as the stretch ending at `to`: the mark moves on.
+    fn gap_ended(to: int) {
+        self.gaps.push(self.gap_now(to))
+        mut marked: Map<string, EngineWork> = {}
+        for w in self.alone.get().values() { marked.set(w.get().of, w.get()) }
+        self.gap_mark.set(marked)
+    }
+
+    /// The stretch since the last wait, up to `to`, and the questions and steps whose own wall in it was the most.
+    fn gap_now(to: int) -> EngineGap {
+        let mark = self.gap_mark.get()
+        let rows = [w with { wall: w.wall - (mark.get(w.of)?.wall ?? 0), micros: w.micros - (mark.get(w.of)?.micros ?? 0), computed: w.computed - (mark.get(w.of)?.computed ?? 0) } for w in self.alone.get().values().map(it.get())]
+        EngineGap {
+            from: self.gap_from.get(),
+            to: to,
+            rows: rows.filter(it.wall > 0).sorted_by((a, b) -> a.wall > b.wall).take(GAP_ROWS),
+        }
+    }
+
+    /// The child build that ran in `dir` and did `done`, kept beside the builds it folded in.
+    fn built_beside(dir: string, done: EngineWorkDone) {
+        self.builds.push(EngineBuilt { named: dir, wall: done.micros, cpu: done.cpu })
+        for b in done.builds { self.builds.push(b) }
+    }
+}
+
+/// A wall under way: when it began and what was inside it, in microseconds.
+type EngineWallFrame = { began: int, inside: int }
+
+/// A stretch the first process waited on nothing, and the questions and steps whose own wall in it was the most.
+@Encoded
+export type EngineGap = { from: int, to: int, rows: List<EngineWork> }
+
+/// How many questions and steps a stretch names.
+const GAP_ROWS: int = 5

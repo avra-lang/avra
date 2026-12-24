@@ -1,0 +1,40 @@
+//! WHAT AN ABSENCE LOWERS TO: a written `null`, and `a ?? b`, whose second side runs only where the first is absent.
+use @std.ir.{Ins, Layout, Reg}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use layouts.{avra_layout}
+use lowers.{AvraLowering, lowering}
+
+/// `null`: an absence of no type yet, a bare word — the seat it fills lays it out.
+@lowering
+fn absence(cx: AvraLowering, _e: int, _args: List<SyntaxLowered>) -> Reg? { cx.minted(Layout.Bare, (r) -> Ins.ConstInt(r, 0)) }
+
+/// `a ?? b`: what `a` holds where it is present, else `b` — asked only then.
+@lowering
+fn coalesce(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let a? = cx.operand(e, args[0]) else { return null }
+    let l? = cx.laid(e) else { return null }
+    let left = cx.nodes(args[0]).first() ?? e
+    let right = cx.nodes(args[1]).first() ?? e
+    cx
+        .chosen(
+            l,
+            cx.there(left, a),
+            (c) -> c.held_filled(left, a, c.type_of(e), l) ?? c.nothing(),
+            (c) -> {
+                let b? = c.operand(e, args[1]) else { return c.nothing() }
+                c.filled(right, b, c.type_of(e)) ?? c.nothing()
+            },
+        )
+}
+
+impl AvraLowering {
+    /// What the nullable `v`, node `at`'s value, holds where it is present, as the answer `t` laid out `l` holds it.
+    fn held_filled(at: int, v: Reg, t: SyntaxType, l: Layout) -> Reg? {
+        let own = self.read_type(at)
+        if !own.nullable() { return self.present_as(at, v, l) }
+        let held = own.args()[0]
+        let laid? = avra_layout(held, self.laying) else { return self.unlaid_at(at, held) }
+        let one? = self.present_as(at, v, laid) else { return null }
+        self.filled(at, one, t, held)
+    }
+}

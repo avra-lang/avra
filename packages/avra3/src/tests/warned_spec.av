@@ -1,0 +1,62 @@
+// A warning refuses nothing and is never lost: a check and a build say it and end by 0, a build says it again where its
+// image is held from the last one, the image runs, and `run` leaves the terminal to the program. By the compiler this test
+// is judged by.
+use generators.{STD_ROOT}
+use tested.{TestStand, standing}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+/// A program that asks `??` of what is always absent, over a library that does so too.
+const MAIN: string = "use @o.lib.{far}\n\nfn near() -> int { null ?? 1 }\n\nprintln(\"\${near() + far()}\")\n"
+
+const LIB: string = "export fn far() -> int { null ?? 40 }\n"
+
+/// The kind said, as a reader sees it.
+const SAID: string = "warning[absence.coalesced]"
+
+/// What a command came to: whether it ended clean, what it printed, and how many warnings it said on its errors and on its
+/// output.
+type Came = { clean: bool, out: string, warned: int }
+
+fn laid(root: string) {
+    for p in ["lib", "p"] { let _ = make_dirs("${root}/${p}/src") }
+    let _ = write_text(
+        "${root}/lib/avra.toml",
+        "[package]\nname = \"@o/lib\"\nversion = \"0.0.1\"\n",
+    )
+    let _ = write_text("${root}/lib/src/lib.av", LIB)
+    let _ = write_text(
+        "${root}/p/avra.toml",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@o/lib\" = { path = \"../lib\" }\n",
+    )
+    let _ = write_text("${root}/p/src/main.av", MAIN)
+}
+
+/// `program` run with `args`.
+fn came(at: TestStand, program: string, args: List<string>) -> Came {
+    let t = tool(program) catch e -> { return Came { clean: false, out: e.describe().message, warned: 0 } }
+    let o = (cmd(t, args) with { env: inherited().with_var(STD_ROOT, at.std) }).outcome() catch e -> { return Came { clean: false, out: e.describe().message, warned: 0 } }
+    let said = "${o.out.stdout}\n${o.out.stderr}"
+    Came { clean: o.exit is .Clean, out: o.out.stdout.trim(), warned: said.split(SAID).length - 1 }
+}
+
+spec "a warning, by the commands that say it" {
+    then "a build says its own package's each time, held or not; a check says them; run says none; and each ends by 0" {
+        let root = "/tmp/avra3-warned-${this_process()}-${now_ms()}"
+        let at = standing()
+        laid(root)
+        let dir = "${root}/p"
+        let first = came(at, at.compiler, ["build", dir])
+        let again = came(at, at.compiler, ["build", dir])
+        let image = came(at, "${dir}/build/p", [])
+        let checked = came(at, at.compiler, ["check", dir])
+        let ran = came(at, at.compiler, ["run", dir])
+        let _ = removed_tree(root)
+        same(
+            "built ${first.clean} ${first.warned}, again ${again.clean} ${again.warned}, prints ${image.out}, checked ${checked.clean} ${checked.warned}, ran ${ran.clean} ${ran.warned} ${ran.out}",
+            "built true 1, again true 1, prints 41, checked true 1, ran true 0 41",
+        )
+    }
+}

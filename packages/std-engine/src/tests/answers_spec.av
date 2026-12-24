@@ -1,0 +1,70 @@
+// A value read where it lies: a list an item at a time, a map a key at a time, and a whole value only where it is owned.
+use @std.engine.encoding.{
+    EngineBroken,
+    octets_owned,
+    read_list,
+    saved_at,
+    saved_list,
+    saved_map,
+    values_owned,
+    viewed,
+    writer,
+}
+use @std.test.{same}
+
+/// A record of a list of three texts and a map of two entries.
+fn sample() -> Bytes {
+    let w = writer()
+    w.text("fig")
+    w.text("pear")
+    w.text("plum")
+    w.list(3)
+    w.text("a")
+    w.int(1)
+    w.record(2)
+    w.text("b")
+    w.int(2)
+    w.record(2)
+    w.list(2)
+    w.record(2)
+    w.finished()
+}
+
+/// What `read` answers, or where the octets broke.
+fn shown(read: Result<string, EngineBroken>) -> string {
+    match read { .Ok(text) -> text, .Err(b) -> "broken at ${b.at}" }
+}
+
+fn list_read() -> Result<string, EngineBroken> {
+    let before = values_owned()
+    let xs = saved_list("fruit", viewed(sample())?, 0, (v, i) -> v.text(i))?
+    let alone = "${xs.length()} ${xs.at(1)} ${values_owned() - before}"
+    "${alone} ${xs.owned().join(",")} ${values_owned() - before}"
+}
+
+fn map_read() -> Result<string, EngineBroken> {
+    let m = saved_map(
+        "letters",
+        viewed(sample())?,
+        1,
+        (v, i) -> v.text(i),
+        (v, i) -> v.int(i),
+        (a, b) -> a == b,
+    )?
+    "${m.length()} ${m.get("b") ?? 0} ${m.get("a") ?? 0} ${m.get("c") ?? 0}"
+}
+
+fn owned_read() -> Result<string, EngineBroken> {
+    let bytes = sample()
+    let before = values_owned()
+    let octets = octets_owned()
+    let texts = saved_at("sample", viewed(bytes)?, (v) -> read_list(v, 0, (n, i) -> n.text(i)))
+    let counted = values_owned() - before
+    "${counted} ${texts.owned().join(",")} ${values_owned() - before} ${octets_owned() - octets == bytes.length}"
+}
+
+spec "answers — read where they lie" {
+    then "a list's length and one item are read alone; its items owned are one decode, counted" { same(shown(list_read()), "3 pear 0 fig,pear,plum 1") }
+    then "a map's value is read by its key, each key alone" { same(shown(map_read()), "2 2 1 0") }
+    then "a value is decoded whole only where it is owned, counted once with its octets" { same(shown(owned_read()), "0 fig,pear,plum 1 true") }
+}

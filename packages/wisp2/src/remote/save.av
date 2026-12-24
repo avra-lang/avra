@@ -1,0 +1,80 @@
+//! SAVING THE LANE'S TREE FOR EVERY LATER START: on the save runner, or on a fresh one where the standing one's disk holds
+//! more than a start may lay and no other lane holds it.
+use @std.time.{secs, sleep}
+use commands.steps.{printed}
+use remote.avra2.{publish_identity}
+use remote.github.{RemoteName, RemoteStanding}
+use remote.lane.{RemoteLane}
+use remote.pool.{POOL, RemoteSeeker}
+use remote.room.{RemoteRoom}
+use remote.runner.{Runner}
+use remote.tree.{RemoteTree}
+use remote.trunk.{TrunkFollow}
+
+/// This tree made the one a new lane starts as: a save refused because the runner's disk is too full is tried once on a
+/// fresh runner of that name, where no other lane holds it.
+export fn saved(lane: RemoteLane, follow: TrunkFollow = TrunkFollow {}) -> Result<string, string> {
+    match saved_on(lane, follow) {
+        .Ok(said) -> {
+            publish_identity()
+            .Ok(said)
+        },
+        .Err(first) -> {
+            if !full_disk_refusal(first) { return .Err(first) }
+            let fresh = save_fresh(lane)
+            match fresh {
+                .Err(why) -> .Err("${first}\n  restarting the save runner: ${why}"),
+                .Ok(_) -> match saved_on(lane, follow) {
+                    .Ok(said) -> {
+                        publish_identity()
+                        .Ok(said)
+                    },
+                    .Err(second) -> .Err("${first}\n  after restarting the save runner: ${second}"),
+                },
+            }
+        },
+    }
+}
+
+/// Whether a save's refusal is the runner holding more than a start may lay.
+export fn full_disk_refusal(why: string) -> bool {
+    why.contains("the disk holds") && why.contains("a start may lay")
+}
+
+/// This tree saved on the save runner the lane takes.
+fn saved_on(lane: RemoteLane, follow: TrunkFollow) -> Result<string, string> {
+    let seeker = RemoteSeeker { lane: lane, room: RemoteRoom.Share, only: POOL[0], follow: follow }
+    let runner = RemoteTree { lane: lane }.placed(seeker)?
+    let asked = runner.there(["save", lane.id.of]) catch why -> {
+        runner.left(lane.id, seeker.token)
+        return .Err(why)
+    }
+    let said = printed(asked)
+    runner.left(lane.id, seeker.token)
+    match said {
+        .Ok(words) -> {
+            println(words.trim().split("\n").map("    ${it}").join("\n"))
+            .Ok("every later start begins from this tree")
+        },
+        .Err(why) -> .Err(why),
+    }
+}
+
+/// The save runner ended and a fresh one of its name started, where no lane holds it; refused where one does.
+fn save_fresh(lane: RemoteLane) -> Result<string, string> {
+    let name = POOL[0]
+    let old = Runner.named(name)?
+    let lanes = old.status()?.lanes ?? []
+    if !lanes.is_empty() {
+        return .Err("${name.of} is held by ${lanes.map(it.lane).join(", ")}")
+    }
+    let stop = old.there(["stop"]) catch null
+    if stop != null { let _ = printed(stop!) }
+    let _ = old.unlinked()
+    RemoteName(name.of).forgotten()
+    sleep(secs(2))
+    let starts = (RemoteStanding.fresh()?).starts
+    RemoteName(name.of).started(starts)?
+    if !old.reached(secs(120))? { fail "the fresh ${name.of} did not answer" }
+    .Ok("a fresh ${name.of} stands")
+}

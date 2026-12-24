@@ -1,0 +1,196 @@
+//! WHAT RIDES WHAT. A value that holds no reference of its own is good only while what it was read out of stands: a view
+//! of a box, and a raw pointer a row answers into one. Whatever is made from such a pointer carries it, so it rides the
+//! same owners — a pack, a field read out of one, a box it is stored in, a cell, a closure's captures, a region's answer.
+//! Said once here, an instruction at a time; the memory pass keeps every owner until its last rider is read.
+use @std.ir.{Ins, Layout, Reg, rt_aliased_seats, rt_owns, rt_writes, same_reg, viewed_dst}
+
+/// What one instruction makes ride what: each of `riders` is good only while every one of `of` stands.
+export type Ride = { riders: List<Reg>, of: List<Reg> }
+
+/// The raw rides of one body: by instruction, what it makes ride what; and by register, whether it may carry a raw
+/// pointer into a box this body counts.
+export type Rides = { at: List<Ride?>, raw: List<bool>, any: bool }
+
+impl Rides {
+    /// The registers the instruction at `j` makes ride one of `family`.
+    fn riders(j: int, family: List<Reg>) -> List<Reg> {
+        if !self.any { return [] }
+        let ride? = self.at[j] else { return [] }
+        if ride.of.any((r) -> family.contains(r)) { ride.riders } else { [] }
+    }
+}
+
+/// A body none of whose registers is laid a raw pointer has none to follow, so it's read no further.
+export fn rides_of(layouts: List<Layout>, ins: List<Ins>, defs: List<int>, immortal: List<bool>) -> Rides {
+    if !layouts.any(lays_raw(it)) { return Rides { at: [], raw: [], any: false } }
+    let yields = region_yields(ins)
+    let links = [linked(layouts, ins, defs, yields, i, j) for j, i in ins]
+    let owners = [l.counted() && !immortal[j] for j, l in layouts]
+    mut raw = [false for _l in layouts]
+    // a loop's turn reads what the turn before it stored, so it's asked until nothing more carries one
+    mut moved = true
+    while moved {
+        moved = false
+        for j, l in links {
+            let link? = l else { continue }
+            for r in link.riders {
+                if !raw[r.index] && carries(layouts, owners, raw, ins[j], link, r) {
+                    raw.set(r.index, true)
+                    moved = true
+                }
+            }
+        }
+    }
+    Rides { at: [kept(owners, raw, layouts, l) for l in links], raw: raw, any: raw.any(it) }
+}
+
+/// Whether `r`, a rider of `link`, carries a raw pointer: one a call answers into a box it was handed, or one that what
+/// it was made of carries.
+fn carries(layouts: List<Layout>, owners: List<bool>, raw: List<bool>, i: Ins, link: Ride, r: Reg) -> bool {
+    let l = layouts[r.index]
+    may_hold(l) && link.of.any(raw[it.index]) ||
+        lays_raw(l) && answers(i) && link.of.any(owners[it.index])
+}
+
+/// `link` as it stands once every register that carries a raw pointer is known: what carries one, riding what it may point
+/// into.
+fn kept(owners: List<bool>, raw: List<bool>, layouts: List<Layout>, link: Ride?) -> Ride? {
+    let l? = link else { return null }
+    let riders = l.riders.filter(raw[it.index])
+    if riders.is_empty() { return null }
+    let lent = riders.any(lays_raw(layouts[it.index]))
+    Ride { riders: riders, of: l.of.filter((r) -> raw[r.index] || lent && owners[r.index]) }
+}
+
+/// What `i` may make ride what, whether or not a raw pointer is among them.
+fn linked(
+    layouts: List<Layout>,
+    ins: List<Ins>,
+    defs: List<int>,
+    yields: List<List<Reg>>,
+    i: Ins,
+    at: int,
+) -> Ride? {
+    match i {
+        .CallRt(d, callee, args) -> Ride { riders: [d].concat(written(defs, ins, callee, args)), of: args },
+        .CallRtVoid(callee, args) -> Ride { riders: written(defs, ins, callee, args), of: args.drop(1) },
+        // a callee may keep a pointer it's handed in any box it's handed
+        .Call(d, _, args) or .CallPtr(d, _, args) -> Ride { riders: [d].concat(args.filter(boxes(layouts[it.index]))), of: args },
+        .Pack(d, elems) -> Ride { riders: [d], of: elems },
+        .Extract(d, src, _) -> Ride { riders: [d], of: [src] },
+        .Load(d, slot) -> Ride { riders: [d], of: [slot] },
+        .Store(slot, src) -> Ride { riders: [slot], of: [src] },
+        .RegionEnd(d, _) -> Ride { riders: [d], of: yields[at] },
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .FlagRead(_, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) -> null,
+    }
+}
+
+/// Whether `i` answers what something else made: a runtime row, a C fn or a body.
+fn answers(i: Ins) -> bool { i is .CallRt || i is .Call || i is .CallPtr }
+
+/// The box a row writes, and every box it may be a part of.
+fn written(defs: List<int>, ins: List<Ins>, callee: string, args: List<Reg>) -> List<Reg> {
+    let box? = args.first() else { return [] }
+    if rt_writes(callee, 0) { [box].concat(holders(defs, ins, box)) } else { [] }
+}
+
+/// The registers `r` was read out of, each step back to a param, a cell or what a call made.
+fn holders(defs: List<int>, ins: List<Ins>, r: Reg) -> List<Reg> {
+    let d = defs[r.index]
+    if d < 0 { return [] }
+    let from = if loaded_slot(ins[d]) == null { view_sources(ins[d]) } else { [loaded_slot(ins[d])!] }
+    from.concat([h for s in from for h in holders(defs, ins, s)])
+}
+
+/// What the arms of the region closing at each position yield.
+fn region_yields(ins: List<Ins>) -> List<List<Reg>> {
+    mut open: List<List<Reg>> = []
+    mut out: List<List<Reg>> = []
+    for i in ins {
+        match i {
+            .IfStart(_) or .SwitchStart(_, _) -> {
+                open.push([])
+                out.push([])
+            },
+            .ArmEnd(gives) -> {
+                let arms = open.pop()
+                open.push(arms.concat([gives]))
+                out.push([])
+            },
+            .RegionEnd(_, gives) -> out.push(open.pop().concat([gives])),
+            rest -> out.push([]),
+        }
+    }
+    out
+}
+
+/// Whether a value laid `l` is, or has among its registers, a pointer the runtime doesn't count.
+fn lays_raw(l: Layout) -> bool {
+    match l {
+        .Bare -> true,
+        .Fields(fields) -> fields.any(lays_raw(it)),
+        .Maybe(value) -> lays_raw(value),
+        .Void or .Word or .Truth or .Real or .Boxed(_) or .Tagged(_) -> false,
+    }
+}
+
+/// Whether a value laid `l` may hold a raw pointer, in its registers or in its box.
+fn may_hold(l: Layout) -> bool {
+    match l {
+        .Bare or .Tagged(_) -> true,
+        .Boxed(_) -> boxes(l),
+        .Fields(fields) -> fields.any(may_hold(it)),
+        .Maybe(value) -> may_hold(value),
+        .Void or .Word or .Truth or .Real -> false,
+    }
+}
+
+/// Whether `l` is a box other values are held in.
+fn boxes(l: Layout) -> bool {
+    match l {
+        .Boxed(box) -> match box {
+            .List or .Map or .Record or .Enum or .Closure or .Cell or .Task or .Dyn or .Union or .Slot -> true,
+            .Text or .Bytes or .Handle or .Range -> false,
+        },
+        .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+    }
+}
+
+/// A NON-OWNING read makes ANOTHER borrow of the same box — the
+/// child rides the parent's reference, so its uses are the
+/// parent's. Only a MANAGED child does: a scalar pulled out of a
+/// box is a copied word and holds nothing.
+///
+/// The IR's `@view` role names the declared views; a LENDING runtime
+/// row's answer is the one registry-shaped view (the row still
+/// holds the box it answered), so it stays an arm here. A call's
+/// answer is the caller's own reference, never a view.
+export fn view_of(i: Ins) -> Reg? {
+    match i {
+        .CallRt(d, callee, _) -> if rt_owns(callee) { null } else { d },
+        rest -> viewed_dst(i),
+    }
+}
+
+/// THE INVERSE OF `view_of`: every register a view may have been taken
+/// FROM — Extract's subject, a lending row's first seat, or each seat an
+/// ALIASING owned row's answer may be (`avra_box_thawed`: owned, yet its
+/// answer may be the same box `writes` compares `slot` against; a concat
+/// with one side empty, either side) — the subjects `read_outlives` judges
+/// by. None for a register that is no view.
+export fn view_sources(i: Ins) -> List<Reg> {
+    match i {
+        .Extract(_, src, _) -> [src],
+        .CallRt(_, callee, args) -> if rt_owns(callee) {
+            [args[j] for j in rt_aliased_seats(callee) if j < args.length]
+        } else {
+            args.slice(0, 1)
+        },
+        rest -> [],
+    }
+}
+
+/// The cell a load reads.
+export fn loaded_slot(i: Ins) -> Reg? {
+    match i { .Load(_, slot) -> slot, _ -> null }
+}

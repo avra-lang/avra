@@ -1,0 +1,121 @@
+//! STATEMENTS: bindings, conditions, loops, jumps and writes. Their order here is branch order.
+use @std.syntax.{
+    SyntaxChooses,
+    SyntaxEnds,
+    SyntaxNarrows,
+    SyntaxSpells,
+    SyntaxWrites,
+    SyntaxWritten,
+    constraint,
+    lower,
+    rule,
+    shape,
+}
+use feature.{CLOSES_ROLE, RECEIVER_ROLE, language_feature}
+use features.block.mod.{EXITS}
+
+/// The role a node that runs what it holds again and again plays.
+export const LOOP_ROLE: string = "loop"
+
+/// A `for`'s binders: what its source walks — one binder an element of what one binder walks, two a key and an element.
+const WALKED_BY_EXPR: List<SyntaxWritten> = [
+    constraint { it = void },
+    constraint { bound = alone(expr) unless also },
+    constraint { bound = key(expr) when also },
+    constraint { also = element(expr) when also },
+]
+
+/// What is said of a `return` or a `fail` that stands in no body that answers.
+const OWNED_EXIT: string = "a `return` or a `fail` stands in a body that answers — a fn, a lambda, a block word's"
+
+/// Statements: bindings, conditions, loops, jumps and writes.
+export language_feature core_stated {
+    name: "stated"
+    rule named_type { shape: shape { ident params:targs? }, spells: SyntaxSpells { name: "ident", args: "params.targ", parameters: true }, defines: ["params"], types: [constraint { it = written }] }
+    rule self_ {
+        exported: true
+        plays: [RECEIVER_ROLE]
+        shape: shape { "self" }
+        within: ["impl_", "trait_", "component_", "quote_"]
+        strays: "`self` is read only inside a method — an `impl`'s fn"
+        types: [constraint { it = impl_ }, constraint { it = trait_ }, constraint { it = component_ }]
+        lowers: [lower { selfish() }]
+    }
+    rule let_ {
+        exported: true
+        shape: shape { ("let" | mutable:"mut") (bound:ident present:"?" (":" ty)? "=" expr "else" block | (bound:ident | "_") (":" ty)? ("=" expr)? | (record_pattern | list_pattern) "=" expr ("else" (trail / block))?) }
+        leaving: ["block", "trail"]
+        defines: ["bound"]
+        runtime: true
+        lowers: [
+            lower { bind_present(bound, expr, block) when present },
+            lower { destructured(record_pattern, expr, trail, block) when record_pattern },
+            lower { destructured(list_pattern, expr, trail, block) when list_pattern },
+            lower { cell(bound, expr) when mutable, expr },
+            lower { bind(bound, expr) when expr },
+        ]
+        after: true
+        types: [
+            constraint { it = void },
+            constraint { bound = expr unless ty, present },
+            constraint { bound = ty },
+            constraint { expr <: ty unless present judged },
+            constraint { expr ~= B? when present },
+            constraint { bound = B when present },
+            constraint { list_pattern = expr },
+            constraint { record_pattern = expr },
+        ]
+    }
+    rule control {
+        exported: true
+        shape: shape { for_ | while_ | return_ | jump | fail_ | yield_ | ("defer" | failing:"errdefer") (body:block / later:expr) }
+        types: [constraint { it = D when later }, constraint { it = D when body }]
+        lowers: [lower { deferred(later, failing) when later }, lower { deferred(body, failing) when body }]
+    }
+    /// An `if`: the names a pattern its condition asks binds are seen through it, and bound in its `then`.
+    rule if_ {
+        exported: true
+        shape: shape { "if" (expr - trail - led - led_headed - typed_headed) then:block ("else" (otherwise:block / elif:if_))? }
+        scope: true
+        narrows: SyntaxNarrows { test: "expr", yes: "then", no: "otherwise" }
+        chooses: SyntaxChooses { among: ["then", "otherwise", "elif"], needs: ["otherwise", "elif"] }
+        types: [
+            constraint { expr = bool },
+            constraint { then <: it when otherwise },
+            constraint { then <: it when elif },
+            constraint { otherwise <: it },
+            constraint { elif <: it },
+            constraint { it = void unless otherwise, elif },
+        ]
+        lowers: [lower { branch(expr, then, otherwise, elif) }]
+    }
+    rule for_ { exported: true, plays: [LOOP_ROLE], shape: shape { "for" bound:ident ("," also:ident)? "in" (expr - trail - led - led_headed - typed_headed) block }, scope: true, defines: ["bound", "also"], apart: ["bound", "also"], seen_past: ["expr"], types: WALKED_BY_EXPR, lowers: [lower { walk(bound, also, expr, block) }] }
+    rule jump { shape: shape { ("break" | again:"continue") name? }, refers: ["name"], exits: true, within: [LOOP_ROLE], ends: SyntaxEnds { nearest: "loop", past: "answers", unless: "again" }, strays: "a `break` or a `continue` stands in a loop", lowers: [lower { jump(again, name) }] }
+    /// A loop answers nothing; a `while true` that no `break` ends leaves, and stands where any value does.
+    rule while_ {
+        exported: true
+        plays: [LOOP_ROLE]
+        shape: shape { "while" (endless:"true" block / (expr - trail - led - led_headed - typed_headed) block) }
+        scope: true
+        narrows: SyntaxNarrows { test: "expr", yes: "block" }
+        endless: "endless"
+        jumpless: ["expr"]
+        types: [constraint { expr = bool }, constraint { it = X }, constraint { it = void unless leaves }]
+        lowers: [lower { loop(expr, block) }]
+    }
+    /// `spawn x`: a task of the whole expression after it.
+    rule spawn_ { exported: true, plays: [CLOSES_ROLE], shape: shape { "spawn" expr }, types: [constraint { it = Task<expr> }], lowers: [lower { spawned(expr) }] }
+    rule return_ { exported: true, shape: shape { "return" expr? }, exits: true, within: ["answers"], strays: OWNED_EXIT, types: EXITS, lowers: [lower { leave(expr) }] }
+    rule fail_ { shape: shape { "fail" expr }, exits: true, within: ["answers"], strays: OWNED_EXIT, types: EXITS }
+    rule assign {
+        exported: true
+        shape: shape { expr (set:"=" value:expr)? }
+        writes: SyntaxWrites { place: "expr", when: "set" }
+        types: [
+            constraint { it = expr unless set },
+            constraint { it = void when set },
+            constraint { value <: expr when set judged },
+        ]
+        lowers: [lower { store(expr, value) when set }]
+    }
+}

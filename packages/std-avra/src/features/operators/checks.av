@@ -1,0 +1,76 @@
+//! OPERATORS' TYPING LAWS: each operation held to what its operator takes, read from one table.
+//!
+//! COST: one read of its operator and of its two operands' types an operation.
+use @std.syntax.{NULLABLE, SyntaxTree}
+use avra.{parse_avra_rule_id_binary, parse_avra_rule_id_coalesced}
+use features.operators.voices.{operand_unfit, operators_mixed, shift_unfit}
+use items.{avra_shown}
+use laws.{AvraFault, law}
+use literals.{whole_of}
+use types.{AvraTypedFile}
+
+/// What an ordering, and an arithmetic operator, takes.
+const NUMBERS: List<string> = ["int", "float"]
+
+/// What each operator takes on either side, by what the language calls it: none for one any value stands beside.
+const TAKES: Map<string, List<string>> = {
+    "+": ["int", "float", "string"],
+    "-": NUMBERS,
+    "*": NUMBERS,
+    "/": NUMBERS,
+    "%": NUMBERS,
+    "<": NUMBERS,
+    "<=": NUMBERS,
+    ">": NUMBERS,
+    ">=": NUMBERS,
+}
+
+/// The operators over bits, none before another to every reader.
+const BITS: List<string> = ["|", "^", "&"]
+
+/// The bits a word shifts by, at most.
+const LAST_BIT: int = 63
+
+/// The operation at `e` of `t`: the first operand its operator does not take, one of another bitwise operator with no
+/// parentheses around it, and a shift past a word's bits.
+@law(parse_avra_rule_id_binary, parse_avra_rule_id_coalesced)
+fn operation_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let sides = tree.nodes_in(e)
+    if sides.length != 2 { return [] }
+    let op = tree.operator_text(e)
+    let takes = TAKES.get(op) ?? []
+    if !takes.is_empty() {
+        let n? = sides.find((n) -> t.untaken(n, takes)) else { return [] }
+        return [
+            AvraFault { at: n, voice: operand_unfit(op, takes, avra_shown(t.typed.type_at(n))) },
+        ]
+    }
+    if BITS.contains(op) {
+        let other = sides.find_map((n) -> bitwise_other(tree, n, op))
+        return if other == null { [] } else { [AvraFault { at: e, voice: operators_mixed(op, other!) }] }
+    }
+    if op != "<<" && op != ">>" { return [] }
+    let by? = whole_of(tree.text_of(sides[1])) else { return [] }
+    if by >= 0 && by <= LAST_BIT { [] } else { [AvraFault { at: sides[1], voice: shift_unfit(by) }] }
+}
+
+impl AvraTypedFile {
+    /// Whether the value of the node `n` is of a type known to be none of `takes`: a parameter's, a nullable's and a
+    /// value no path leaves are not judged here.
+    fn untaken(n: int, takes: List<string>) -> bool {
+        let own = self.seen.laying().seen(self.typed.type_at(n))
+        let head? = own.head() else { return false }
+        let word = head.plain() ?? ""
+        !own.is_param() && head != NULLABLE && word != "never" && !takes.contains(word)
+    }
+}
+
+/// The bitwise operator, other than `op`, the operand `n` of `t` is an operation of; none for any other operand.
+fn bitwise_other(t: SyntaxTree, n: int, op: string) -> string? {
+    if t.rule_of(n) != parse_avra_rule_id_coalesced { return null }
+    let sides = t.nodes_in(n)
+    if sides.length != 2 { return null }
+    let own = t.operator_text(n)
+    if own != op && BITS.contains(own) { own } else { null }
+}

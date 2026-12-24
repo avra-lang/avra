@@ -1,0 +1,279 @@
+// Groups move as the jump hash promises; an action's observation is pinned, versioned and read by what comes after.
+use @std.c.{BuildTarget}
+use @std.avrac.compiler.lower.{Body, Lowered}
+use @std.avrac.core.{new_type_registry}
+use @std.ir.{Ins, Layout, Reg}
+use @std.build.front.{BuildFront, BuildGroupCode, BuildOutline, front}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineLocation, EnginePlace, file_text}
+use @std.engine.hash.{hash}
+use @std.engine.store.{memory_store}
+use @std.test.{facts, same}
+use actions.{BuildAction, BuildObservation, observation}
+use build.{Build, BuildProfile}
+use group.{group_of}
+use link.{build_definitions, placed_at}
+use object.{groups_compiled}
+use @std.text.{parse_int}
+use plan.{BuildLinking, link_plan, package_link}
+use refusal.{BuildRefusal}
+
+/// A deploy that observes how many times it has run, by the count it is handed.
+type Counted = { runs: Cell<int> }
+
+impl BuildAction for Counted {
+    fn name() -> string { "count" }
+
+    fn performed(_build: Build) -> Result<Bytes, string> {
+        self.runs.set(self.runs.get() + 1)
+        "ran ${self.runs.get()}".bytes()
+    }
+}
+
+/// An action that fails.
+type Refusing = {}
+
+impl BuildAction for Refusing {
+    fn name() -> string { "refusing" }
+
+    fn performed(_build: Build) -> Result<Bytes, string> { fail "the world said no" }
+}
+
+fn a_build() -> Build { Build { entries: [], target: BuildTarget.Host, profile: BuildProfile.Dev } }
+
+/// The observation the action named `name` has pinned, as the engine in force reads it.
+fn observed(name: string) -> BuildObservation { observation(name) }
+
+spec "groups — a body's group is the jump hash of its name" {
+    then "one group more moves about one body in that many, and only into the new group" {
+        let names = ["body${i}" for i in 0..2000]
+        let moved = [n for n in names if group_of(n, 8) != group_of(n, 9)]
+        facts(
+            {
+                "about one in nine moved": moved.length > 160 && moved.length < 290,
+                "each into the new group": moved.all(group_of(it, 9) == 8),
+            },
+        )
+    }
+    then "a name's group is the same in every process" {
+        same(
+            "${group_of("main", 8)} ${group_of("f251", 8)}",
+            "${group_of("main", 8)} ${group_of("f251", 8)}",
+        )
+    }
+}
+
+spec "actions — what changes the world, its observation pinned" {
+    then "each act pins a snapshot a version past the last, and the next build reads it" {
+        let store = memory_store()
+        ctx engine = Engine.opened(store, build_definitions())
+        let deploy = Counted { runs: Cell.new(0) }
+        let before = observed("count").version
+        let _ = a_build().acted(deploy)
+        let second = match a_build().acted(deploy) { .Ok(o) -> o.version, .Err(_) -> -1 }
+        ctx engine = Engine.opened(store, build_definitions())
+        same(
+            "${before} ${second} ${observed("count").version} ${observed("count").observed.text() ?? ""}",
+            "0 2 2 ran 2",
+        )
+    }
+    then "a failed act pins nothing" {
+        ctx engine = Engine.opened(memory_store(), build_definitions())
+        let failed = match a_build().acted(Refusing {}) { .Ok(_) -> "", .Err(why) -> why }
+        same("${failed}; version ${observed("refusing").version}", "the world said no; version 0")
+    }
+}
+
+spec "refusals — a build the front refuses says so, and makes nothing" {
+    then "a program the front refuses is the build's refusal, in the front's words" {
+        let b = a_build() with { entries: [EnginePlace.Package("@w/app").at("src/main.av")] }
+        facts(
+            {
+                "refused as a program": b.refused() == BuildRefusal.Program("no front end was opened for this build"),
+            },
+        )
+    }
+}
+
+spec "refusals — a blob the store does not hold is refused, never trapped" {
+    given "a store that holds no such blob" {
+        ctx engine = Engine.opened(memory_store(), build_definitions())
+        then "placing it is refused, naming what it is" {
+            match placed_at(hash("pear".bytes()), "group 0's object") {
+                .Ok(_) -> false,
+                .Err(r) -> r == BuildRefusal.Unheld("group 0's object"),
+            }
+        }
+    }
+}
+
+/// A front whose program links the packages `@w/app` and `@w/lib`, saying nothing of its link but that.
+type Linking = {}
+
+impl BuildFront for Linking {
+    fn lowered(_entry: EngineLocation) -> Result<Lowered, string> { fail "lowers nothing" }
+
+    fn linking(_entry: EngineLocation) -> Result<BuildLinking, string> {
+        .Ok(BuildLinking { root: "@w/app", packages: ["@w/app", "@w/lib"], linker: "cc", ld: null })
+    }
+
+    fn case_files(_entry: EngineLocation) -> List<EngineLocation> { [] }
+}
+
+/// The manifest of the package `name`, linking `libs`.
+fn linked_manifest(name: string, libs: string) -> string {
+    "[package]\nname = \"${name}\"\nversion = \"0.1.0\"\n\n[link]\nlibs = [${libs}]\n"
+}
+
+/// The program `@w/app`'s entry.
+fn app_entry() -> EngineLocation { EnginePlace.Package("@w/app").at("src/main.av") }
+
+/// The words `@w/lib` links, and which of the plan's questions were worked out for its plan — asked after `edit`.
+fn replanned(edit: fn() -> void) -> string {
+    let _ = link_plan(app_entry(), BuildTarget.Host, BuildProfile.Release)
+    edit()
+    let before = ctx.engine.worked().length
+    let _ = link_plan(app_entry(), BuildTarget.Host, BuildProfile.Release)
+    let words = package_link("@w/lib", false, BuildTarget.Host).words.join(" ")
+    let asked = ctx.engine
+        .worked()
+        .drop(before)
+        .map((w) -> w.split(":").last()!)
+        .filter(it == "link_plan" || it == "package_link")
+    "${words} | ${asked.join(" ")}"
+}
+
+spec "link plan — a question of the build, each package's words off its own manifest" {
+    given "a program linking two packages, each manifest naming a library" {
+        ctx engine = Engine.opened(memory_store(), build_definitions())
+        let linking: dyn BuildFront = Linking {}
+        ctx front = linking
+        ctx.engine
+            .buffered(EnginePlace.Package("@w/app").at("avra.toml"), linked_manifest("@w/app", "\"a\""))
+        ctx.engine
+            .buffered(EnginePlace.Package("@w/lib").at("avra.toml"), linked_manifest("@w/lib", "\"b\""))
+        then "an edit to one package's `[link]` row asks that package's link again, and the plan" {
+            same(
+                replanned(
+                    () -> ctx.engine
+                        .buffered(
+                            EnginePlace.Package("@w/lib").at("avra.toml"),
+                            linked_manifest("@w/lib", "\"c\""),
+                        ),
+                ),
+                "-lc | package_link link_plan",
+            )
+        }
+        then "an edit to no manifest asks nothing again" {
+            same(replanned(() -> ctx.engine.buffered(app_entry(), "let x = 2\n")), "-lb | ")
+        }
+    }
+}
+
+/// A front lowering two bodies that fall in different groups, each long enough that the program is two groups, and the
+/// first answering the number its file holds — read through the engine each time it lowers, as a front reads its sources.
+type TwoGroups = {}
+
+impl BuildFront for TwoGroups {
+    fn lowered(_entry: EngineLocation) -> Result<Lowered, string> { .Ok(two_bodies(number_read())) }
+
+    /// Each body named and sized, read without the file: a body's size doesn't move with its number.
+    fn outline(_entry: EngineLocation) -> Result<BuildOutline, string> {
+        .Ok(BuildOutline { names: apart_names(), sizes: [LONG + 2, LONG + 2] })
+    }
+
+    /// The group of the bodies `names` names, the file read only where the group holds the body whose number it holds.
+    fn group(_entry: EngineLocation, names: List<string>, _entry_too: bool) -> Result<
+        BuildGroupCode,
+        string,
+    > {
+        let l = two_bodies(if names.contains(apart_names()[0]) { number_read() } else { 0 })
+        .Ok(BuildGroupCode { lowered: l, at: [i for i, b in l.fns if names.contains(b.name)] })
+    }
+
+    fn linking(_entry: EngineLocation) -> Result<BuildLinking, string> {
+        .Ok(BuildLinking { root: "@w/app", packages: ["@w/app"], linker: "cc", ld: null })
+    }
+
+    fn case_files(_entry: EngineLocation) -> List<EngineLocation> { [] }
+}
+
+/// The number the app's entry file holds, through the engine; 0 where it holds none.
+fn number_read() -> int { parse_int((file_text(app_entry()) ?? "0").trim()) ?? 0 }
+
+/// The program of two long bodies in different groups, the first answering `n`.
+fn two_bodies(n: int) -> Lowered {
+    let names = apart_names()
+    Lowered {
+        fns: [long_body(names[0], n), long_body(names[1], 7)],
+        entry: long_body("main", 0) with { ins: [Ins.Ret(0)], layouts: [] },
+        types: new_type_registry(),
+        diagnostics: [],
+        externs: [],
+        statics: [],
+    }
+}
+
+/// Two names the jump hash places in different groups of two.
+fn apart_names() -> List<string> {
+    let first = "body_a"
+    let other? = ["body_b", "body_c", "body_d", "body_e", "body_f", "body_g"]
+        .find(group_of(it, 2) != group_of(first, 2)) else { return [first, first] }
+    [first, other]
+}
+
+/// A body named `name` of more than half a group's instructions, answering `n`.
+fn long_body(name: string, n: int) -> Body {
+    let words = [Ins.ConstInt(Reg { index: i }, i) for i in 0..LONG]
+        .concat([Ins.ConstInt(Reg { index: LONG }, n)])
+    Body {
+        name: name,
+        params: [],
+        ret: new_type_registry().type(int),
+        gives: null,
+        ins: words.concat([Ins.RetVal(Reg { index: LONG })]),
+        reg_types: [],
+        layouts: [Layout.Word for _i in 0..LONG + 1],
+        seats: [],
+        answer: Layout.Word,
+    }
+}
+
+/// How many instructions a long body holds before its answer: more than half of what a group holds.
+const LONG: int = 2100
+
+spec "objects — a group's object reads its own code" {
+    given "a program of two groups, one body's number in a file" {
+        ctx engine = Engine.opened(memory_store(), build_definitions())
+        ctx front = TwoGroups {}
+        ctx.engine.buffered(app_entry(), "1")
+        let b = Build {
+            entries: [app_entry()],
+            target: BuildTarget.Host,
+            profile: BuildProfile.Dev,
+        }
+        then "one body edited makes one group's object again" {
+            let _ = b.objects()
+            ctx.engine.buffered(app_entry(), "2")
+            let before = groups_compiled()
+            let _ = b.objects()
+            same(
+                "${b.group_total()} groups, ${groups_compiled() - before} made again",
+                "2 groups, 1 made again",
+            )
+        }
+        then "nothing edited makes no group again" {
+            let _ = b.objects()
+            let before = groups_compiled()
+            let _ = b.objects()
+            same("${groups_compiled() - before} made again", "0 made again")
+        }
+        then "a file written again with its own text makes no group again" {
+            let _ = b.objects()
+            ctx.engine.buffered(app_entry(), "1")
+            let before = groups_compiled()
+            let _ = b.objects()
+            same("${groups_compiled() - before} made again", "0 made again")
+        }
+    }
+}

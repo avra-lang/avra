@@ -1,0 +1,421 @@
+//! FILES AND DIRECTORIES, AS INPUTS. A file (its text, or its octets) or a directory is a PLACE joined to a path. A package is a place, named by
+//! its name and never by where a checkout stands — where each lies is the process's to say — so one file asked from two
+//! checkouts is one question. The machine is a place too, for what no package holds (a system header), named by its
+//! absolute path. A file's text and a directory's listing are each read once, and held by their stamp: a process that
+//! finds the stamp unmoved reads nothing.
+use @std.engine.encoding.{Encoded}
+use @std.engine.hash.{hash}
+use @std.io.{
+    Entry,
+    IoError,
+    exists,
+    identity,
+    is_dir,
+    link_kind,
+    list_dir,
+    read_bytes,
+    read_text,
+    real_path,
+    stamp,
+}
+use @std.meta.{code_hash}
+use @std.path.{normalized}
+
+/// Where files lie: a package, wherever this machine places it, or the machine's own file system.
+@Encoded
+export enum EnginePlace {
+    Package(name: string)
+    /// The directory `up` above where a package stands: what it reads beyond itself by a path of its own.
+    Above(name: string, up: int)
+    Machine
+}
+
+impl EnginePlace {
+    /// `path` in this place: from the package's root, empty for the root itself; on the machine, absolute.
+    fn at(path: string) -> EngineLocation { EngineLocation { place: self, path: path } }
+
+    /// The package this place is, or is told from; none for the machine.
+    fn package() -> string? {
+        match self { .Package(name) or .Above(name, _) -> name, .Machine -> null }
+    }
+}
+
+/// A file or a directory: its place, and its path there.
+@Encoded
+export type EngineLocation = { place: EnginePlace, path: string }
+
+impl EngineLocation {
+    /// The location as a reader reads it: a package's path after its name, the machine's path as it stands.
+    fn spelled() -> string {
+        match self.place {
+            .Package(name) -> "${name}/${self.path}",
+            .Above(name, up) -> "${name}/${[".." for _q in 0..up].join("/")}/${self.path}",
+            .Machine -> self.path,
+        }
+    }
+}
+
+/// What a directory holds by one name: a file, or a directory.
+@Encoded
+export type EngineEntry = { name: string, dir: bool }
+
+/// What a read of a file found: its text, or none where no file stands.
+@Encoded
+type EngineFileText = { text: string? }
+
+/// What a read of a file's octets found: its octets, or none where no file stands.
+@Encoded
+type EngineFileOctets = { octets: Bytes? }
+
+/// Which file a question found standing: its identity, or none where no file stands.
+@Encoded
+type EngineFileStanding = { identity: int? }
+
+/// Why a file gives no text.
+@Encoded
+export enum EngineFileFault {
+    /// Nothing stands at its path.
+    Missing
+    /// Its path is a link, and nothing stands where that leads.
+    Dangling
+    /// Its octets are no text, from the byte `at` on.
+    NotText(at: int)
+    /// The machine does not give it, for the reason `why`.
+    Refused(why: string)
+}
+
+/// How a file stands: why it gives no text, where it gives none, and whether a link stands on the way to it below its
+/// package's root, or at its own path.
+@Encoded
+export type EngineFileState = { fault: EngineFileFault? = null, linked: bool = false }
+
+/// What a listing of a directory found: its entries in byte order, or none where no directory stands.
+@Encoded
+type EngineListing = { entries: List<EngineEntry>? }
+
+/// The stamp of a path nothing stands at: as telling as any, since a path that comes to hold something is stamped anew.
+const ABSENT: int = 1
+
+/// The query a file's text is asked by.
+const FILE_TEXT: string = "@std/engine file text"
+
+/// The query a file's octets are asked by.
+const FILE_OCTETS: string = "@std/engine file octets"
+
+/// The query which file stands at a path is asked by.
+const FILE_STANDING: string = "@std/engine file standing"
+
+/// The query how a file stands is asked by.
+const FILE_STATE: string = "@std/engine file state"
+
+/// The query a directory's listing is asked by.
+const DIR_LISTING: string = "@std/engine directory listing"
+
+/// The inputs every engine answers.
+export fn file_inputs() -> List<EngineDefinition> {
+    [
+        located_input(FILE_TEXT, (path) -> EngineFileText { text: text_at(path) }.saved()),
+        located_input(FILE_OCTETS, (path) -> EngineFileOctets { octets: octets_at(path) }.saved()),
+        located_input(DIR_LISTING, (path) -> EngineListing { entries: listing_at(path) }.saved()),
+        standing_input(),
+        state_input(),
+    ]
+}
+
+/// The input `query`: what `read` answers of where its location stands on disk — none where nothing is placed — held
+/// by that location's stamp and pin.
+fn located_input(query: string, read: fn(string?) -> Bytes) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        laid: laid_of(files_code()),
+        body_print: code_print(files_code()),
+        input: true,
+        run: (e, arguments) -> read(of_located(arguments, (at) -> e.on_disk(at))),
+        stamp: (e, arguments) -> of_located(arguments, (at) -> e.stamp_of(at)),
+        pin: (e, arguments) -> of_located(arguments, (at) -> e.pin_of(at)),
+    }
+}
+
+/// The input `FILE_STANDING`: which file stands at a location, told by its identity however young it is, and never by a
+/// pin: what a build left is no part of what a release holds.
+fn standing_input() -> EngineDefinition {
+    EngineDefinition {
+        query: FILE_STANDING,
+        laid: laid_of(code_hash(standing_coded)),
+        body_print: code_print(code_hash(standing_coded)),
+        input: true,
+        run: (e, arguments) -> EngineFileStanding {
+            identity: of_located(arguments, (at) -> e.identity_of(at)),
+        }
+            .saved(),
+        stamp: (e, arguments) -> of_located(arguments, (at) -> e.identity_of(at) ?? ABSENT),
+    }
+}
+
+/// What `FILE_STANDING` reads back, apart from what the other inputs do: a location from its arguments, and its answer.
+fn standing_coded(arguments: Bytes, answer: Bytes) -> bool { located(arguments) != null && EngineFileStanding.from_saved(answer) != null }
+
+/// The input `FILE_STATE`: how a file stands, held by the stamp of what stands there and by whether a link leads to it.
+fn state_input() -> EngineDefinition {
+    EngineDefinition {
+        query: FILE_STATE,
+        laid: laid_of(code_hash(state_coded)),
+        body_print: code_print(code_hash(state_coded)),
+        input: true,
+        run: (e, arguments) -> (of_located(arguments, (at) -> e.state_of(at)) ?? EngineFileState {})
+            .saved(),
+        stamp: (e, arguments) -> of_located(arguments, (at) -> e.state_stamp(at)),
+        pin: (e, arguments) -> of_located(arguments, (at) -> e.pin_of(at)),
+    }
+}
+
+/// What `FILE_STATE` reads back: a location from its arguments, and its answer.
+fn state_coded(arguments: Bytes, answer: Bytes) -> bool { located(arguments) != null && EngineFileState.from_saved(answer) != null }
+
+/// The location an input's arguments name: none where they read back as none.
+fn located(arguments: Bytes) -> EngineLocation? { EngineLocation.from_saved(arguments) }
+
+/// What `read` answers of the location an input's arguments name: none where they name none.
+fn of_located<T>(arguments: Bytes, read: fn(EngineLocation) -> T?) -> T? {
+    let at? = located(arguments) else { return null }
+    read(at)
+}
+
+/// The code the file inputs and their questions wear: how a location and each answer is laid out, so a question kept
+/// under another layout is never decoded as one of this.
+fn files_code() -> string? { code_hash(files_coded) }
+
+/// What the file inputs read back: a location from their arguments, and each answer they make.
+fn files_coded(arguments: Bytes, answer: Bytes) -> bool {
+    located(arguments) != null &&
+        EngineFileText.from_saved(answer) != null &&
+        EngineFileOctets.from_saved(answer) != null &&
+        EngineListing.from_saved(answer) != null
+}
+
+/// The text at `path`, or none where no file stands or nothing is placed.
+fn text_at(path: string?) -> string? {
+    let at? = path else { return null }
+    read_text(at) catch null
+}
+
+/// The octets at `path`, or none where no file stands or nothing is placed.
+fn octets_at(path: string?) -> Bytes? {
+    let at? = path else { return null }
+    read_bytes(at) catch null
+}
+
+/// Why the file at `path` gives no text; none where it gives one.
+fn fault_at(path: string) -> EngineFileFault? {
+    if !exists(path) && links(path) { return EngineFileFault.Dangling }
+    match read_text(path) { .Ok(_) -> null, .Err(e) -> fault_of(e) }
+}
+
+/// The fault a machine's refusal to give a file is, said without the machine's path to it.
+fn fault_of(e: IoError) -> EngineFileFault {
+    match e {
+        .NotFound(_) or .NotDirectory(_) -> EngineFileFault.Missing,
+        .NotText(_, at) -> EngineFileFault.NotText(at),
+        .Denied(_) -> EngineFileFault.Refused("permission denied"),
+        .IsDirectory(_) -> EngineFileFault.Refused("it is a directory"),
+        .Holed(_, _) -> EngineFileFault.Refused("its path holds a NUL"),
+        .Failed(_, errno) -> EngineFileFault.Refused("the machine answers error ${errno}"),
+    }
+}
+
+/// Whether what stands at `path` itself is a link.
+fn links(path: string) -> bool {
+    let stands = link_kind(path) catch Entry.Missing
+    stands is .Other
+}
+
+/// The entries of the directory at `path` in byte order, or none where no directory stands or nothing is placed.
+fn listing_at(path: string?) -> List<EngineEntry>? {
+    let at? = path else { return null }
+    match list_dir(at) {
+        .Ok(names) -> names.map((n) -> EngineEntry { name: n, dir: is_dir("${at}/${n}") }),
+        .Err(_) -> null,
+    }
+}
+
+/// The text of the file at `at` in the engine in force; none where no file stands.
+export fn file_text(at: EngineLocation) -> string? { asked_read(located_question(FILE_TEXT, at), (b) -> EngineFileText.from_saved(b)).text }
+
+/// The octets of the file at `at` in the engine in force, text or not; none where no file stands.
+export fn file_octets(at: EngineLocation) -> Bytes? { asked_read(located_question(FILE_OCTETS, at), (b) -> EngineFileOctets.from_saved(b)).octets }
+
+/// How the file at `at` stands in the engine in force: why it gives no text, and whether a link leads to it. Asked of a
+/// file that gave none, or of one no link may lead to: a file read well is asked for its text alone.
+export fn file_state(at: EngineLocation) -> EngineFileState { asked_read(state_question(at), (b) -> EngineFileState.from_saved(b)) }
+
+/// The question of how the file at `at` stands.
+fn state_question(at: EngineLocation) -> EngineAsk {
+    EngineQuestion {
+        query: FILE_STATE,
+        laid: laid_of(code_hash(state_coded)),
+        arguments: at.saved(),
+    }
+        .keyed()
+}
+
+/// The entries of the directory at `at` in the engine in force, in byte order; none where no directory stands.
+export fn dir_entries(at: EngineLocation) -> List<EngineEntry>? { asked_read(located_question(DIR_LISTING, at), (b) -> EngineListing.from_saved(b)).entries }
+
+/// WHICH FILE STANDS at `at` in the engine in force, as a number no other file or version of it wears; none where none
+/// does: what a question reads of a file a tool opens for it, or of one it leaves behind (`left`).
+export fn file_standing(at: EngineLocation) -> int? { asked_read(standing_question(at), (b) -> EngineFileStanding.from_saved(b)).identity }
+
+fn standing_question(at: EngineLocation) -> EngineAsk {
+    EngineQuestion {
+        query: FILE_STANDING,
+        laid: laid_of(code_hash(standing_coded)),
+        arguments: at.saved(),
+    }
+        .keyed()
+}
+
+/// The question the input `query` is asked by of `at`.
+fn located_question(query: string, at: EngineLocation) -> EngineAsk { EngineQuestion { query: query, laid: laid_of(files_code()), arguments: at.saved() }.keyed() }
+
+impl Engine {
+    /// THE FILE AT `at` LEFT BY THE QUESTION ASKING, which wrote it whole just now: that question's answer holds while
+    /// that very file stands, and is worked out again where it is gone, replaced or written over.
+    fn left(at: EngineLocation) {
+        let standing = standing_question(at)
+        self.changed([standing.key])
+        let _ = self.asked(standing)
+    }
+
+    /// The file at `at` holds `text`, as an editor's buffer says, whatever the disk holds: what read it is let go.
+    fn buffered(at: EngineLocation, text: string) {
+        self.set(located_question(FILE_TEXT, at), EngineFileText { text: text }.saved())
+        self
+            .set(located_question(FILE_OCTETS, at), EngineFileOctets { octets: text.bytes() }.saved())
+    }
+
+    /// The file at `at` stands as `state` says, as a test says, whatever the disk holds: what read it is let go.
+    fn standing_as(at: EngineLocation, state: EngineFileState) { self.set(state_question(at), state.saved()) }
+
+    /// The file at `at` read from the disk again.
+    fn unbuffered(at: EngineLocation) {
+        self.unset(located_question(FILE_TEXT, at))
+        self.unset(located_question(FILE_OCTETS, at))
+    }
+
+    /// The directory at `at` holds `entries`, as an editor or a test says, whatever the disk holds: what read it is let
+    /// go.
+    fn listed(at: EngineLocation, entries: List<EngineEntry>) { self.set(located_question(DIR_LISTING, at), EngineListing { entries: entries }.saved()) }
+
+    /// The directory at `at` listed from the disk again.
+    fn unlisted(at: EngineLocation) { self.unset(located_question(DIR_LISTING, at)) }
+
+    /// `package` lies in the directory `at` names on this machine, however it is spelled or linked to: where it lay
+    /// elsewhere, every input read from it is moved; where it lay nowhere, each input read while it did — which found
+    /// nothing, and was stamped by nothing — is.
+    fn place(package: string, at: string) {
+        let dir = real_path(at) ?? normalized(at)
+        let was = self.places.get().get(package)
+        self.places.put(package, dir)
+        if was == dir { return }
+        self
+            .changed(
+                [k for k, s in self.stamped.get() if (was != null || s.stamp == null) && self.input_in(k, package)],
+            )
+    }
+
+    /// `package` lies nowhere on this machine: every input read from where it lay is moved.
+    fn unplaced(package: string) {
+        if !self.places.get().has(package) { return }
+        mut left = self.places.get()
+        let _ = left.remove(package)
+        self.places.set(left)
+        self.changed([k for k, _s in self.stamped.get() if self.input_in(k, package)])
+    }
+
+    /// Whether the input known as `key` reads a file or a directory of `package`.
+    fn input_in(key: EngineHash, package: string) -> bool {
+        let bytes? = self.store.blob(key) else { return false }
+        let at? = located(EngineQuestion.from_saved(bytes)?.arguments ?? "".bytes()) else { return false }
+        at.place.package() == package
+    }
+
+    /// `package` is RESOLVED BY CONTENT, as `by` names it — a released std, a dependency at its digest: DURABLE. Its files
+    /// are stamped by `by` alone, so a process resuming asks the disk nothing about them, and only `by` moving moves them.
+    /// A package being edited is never pinned: its files are stamped by the disk, as every file is by default, and so is
+    /// every file of the machine.
+    fn pinned(package: string, by: string) { self.pins.put(package, by) }
+
+    /// The identity of the file standing at `at`; none where none does.
+    fn identity_of(at: EngineLocation) -> int? { identity(self.on_disk(at)?) }
+
+    /// The stamp of what stands at `at`: its package's pin where it is pinned, else the disk's, `ABSENT` where nothing
+    /// stands; none where its package is not placed.
+    fn stamp_of(at: EngineLocation) -> int? {
+        let pin = self.pin_of(at)
+        if pin != null { return hash(pin!.bytes()).low }
+        let path? = self.on_disk(at) else { return null }
+        // a file that stands is looked at once
+        let s = stamp(path)
+        if s != null || exists(path) { s } else { ABSENT }
+    }
+
+    /// How the file at `at` stands on this machine: with no fault where its package is placed nowhere.
+    fn state_of(at: EngineLocation) -> EngineFileState {
+        let path? = self.on_disk(at) else { return EngineFileState {} }
+        EngineFileState { fault: fault_at(path), linked: self.led_to(at) }
+    }
+
+    /// Whether a link stands at `at`, or at a directory between it and the root of its place.
+    fn led_to(at: EngineLocation) -> bool {
+        let names = at.path.split("/")
+        (0..names.length)
+            .any(
+                (i) -> {
+                    let path = self.on_disk(at.place.at(names.take(i + 1).join("/")))
+                    path != null && links(path!)
+                },
+            )
+    }
+
+    /// The stamp of how the file at `at` stands: of what stands there, told apart where a link leads to it.
+    fn state_stamp(at: EngineLocation) -> int? {
+        let s? = self.stamp_of(at) else { return null }
+        if self.led_to(at) { hash("linked ${s}".bytes()).low } else { s }
+    }
+
+    /// The pin what stands at `at` rests on, spelled with its package; none unpinned, and none beyond a package.
+    fn pin_of(at: EngineLocation) -> string? {
+        match at.place {
+            .Package(name) -> {
+                let by? = self.pins.get().get(name) else { return null }
+                self.pin_spelled(name, by)
+            },
+            .Above(_, _) or .Machine -> null,
+        }
+    }
+
+    /// A pin as an input remembers it: the package and what resolves it.
+    fn pin_spelled(package: string, by: string) -> string { "${package} ${by}" }
+
+    /// Where `at` stands on this machine; none where its package is placed nowhere, where its path climbs out of the
+    /// package, or where a path on the machine is not absolute.
+    fn on_disk(at: EngineLocation) -> string? {
+        match at.place {
+            .Package(name) -> {
+                let dir? = self.places.get().get(name) else { return null }
+                if climbs(at.path) { return null }
+                if at.path.is_empty() { dir } else { "${dir}/${at.path}" }
+            },
+            .Above(name, up) -> {
+                let dir? = self.places.get().get(name) else { return null }
+                if climbs(at.path) { return null }
+                let segments = dir.split("/")
+                if up >= segments.length { null } else { "${segments.take(segments.length - up).join("/")}/${at.path}" }
+            },
+            .Machine -> if at.path.starts_with("/") { at.path } else { null },
+        }
+    }
+}
+
+/// Whether `path` steps above where it starts.
+fn climbs(path: string) -> bool { path.contains("..") && path.split("/").contains("..") }

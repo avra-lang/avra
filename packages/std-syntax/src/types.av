@@ -1,0 +1,458 @@
+//! TYPES ARE VALUES. A type is interned once — a constructor's name over its arguments' types, or a parameter of the
+//! scheme it stands in — and is its id from then on: two equal types are one id, comparing them is `==`, and a type is
+//! read by its structure, never by parsing its text. Text is how a type is SHOWN, at a voice; how it is SAVED is its
+//! structure (`SyntaxTermWritten`), interned again where it is read.
+use @std.engine.encoding.{EngineBroken, EngineView, EngineWriter, Encoded}
+use @std.derive.{Show}
+use @std.meta.{derive}
+use @std.text.{from_codepoint}
+
+/// A type: its id in the process's table. Saved as what it is, never as its id: a reader interns it again.
+export type SyntaxType = { of: int }
+
+/// A type's constructor: one the notation owns — a nullable, a union, a fn, a refused value's — or a name a declaration
+/// gives, with where it stands, outermost first: two of one name declared apart are two heads that show alike.
+@Encoded
+@derive(Show)
+export enum SyntaxHead {
+    Nullable
+    Union
+    Fn
+    Refused
+    Named(name: string, home: List<string>)
+    /// A type parameter inside the definition it is read in: the name it is written by, and the binder that binds it
+    /// there — two of one name bound apart are two heads that show alike.
+    Bound(name: string, binder: SyntaxBinder)
+}
+
+/// Where a type parameter is bound inside the definition it is read in: its binder's node in that definition's tree.
+@Encoded
+@derive(Show)
+export type SyntaxBinder = { at: int }
+
+impl SyntaxHead {
+    /// How it is shown and written: a notation head by its mark, a named one by its name.
+    fn name() -> string {
+        match self {
+            .Nullable -> "?",
+            .Union -> "|",
+            .Fn -> "fn",
+            .Refused -> "!",
+            .Named(name, _) or .Bound(name, _) -> name,
+        }
+    }
+
+    /// It with where it stands, `name@outer/inner`: two of one name declared apart spell apart.
+    fn placed() -> string {
+        match self {
+            .Named(name, home) -> if home.is_empty() { name } else { "${name}@${home.join("/")}" },
+            _ -> self.name(),
+        }
+    }
+
+    /// Where it stands, outermost first; nowhere for a head the notation owns.
+    fn home() -> List<string> {
+        match self { .Named(_, home) -> home, _ -> [] }
+    }
+
+    /// The name it is where it is a name standing nowhere — a word the notation writes; none for any other head.
+    fn plain() -> string? {
+        match self { .Named(name, home) -> if home.is_empty() { name } else { null }, _ -> null }
+    }
+
+    /// The name a body's parameters may know it by: a bound parameter's, or a name standing nowhere; none for any other.
+    fn param_word() -> string? {
+        match self { .Bound(name, _) -> name, _ -> self.plain() }
+    }
+
+    /// The head `placed` gives it where it is a name standing nowhere and one is given; any other head is itself.
+    fn placed_by(placed: fn(string) -> SyntaxHead?) -> SyntaxHead {
+        let name? = self.plain() else { return self }
+        placed(name) ?? self
+    }
+}
+
+/// The head a written word names: the notation's own mark, else the word standing nowhere.
+export fn head_named(word: string) -> SyntaxHead { marks_by_word().get(word) ?? SyntaxHead.Named(word, []) }
+
+/// The notation's own marks, by the word each is written as: spelled once a process.
+once fn marks_by_word() -> Map<string, SyntaxHead> {
+    mut by: Map<string, SyntaxHead> = {}
+    for m in [NULLABLE, UNION, FN, REFUSED] { by.set(m.name(), m) }
+    by
+}
+
+/// What a type is: a constructor over its arguments' types (`List<int>`, `?` over one, `fn` over its seats and
+/// its answer), or the parameter at a place of the scheme it stands in.
+@Encoded
+export enum SyntaxTypeNode {
+    Made(head: SyntaxHead, args: List<SyntaxType>)
+    Param(at: int)
+    /// The run of arguments a variadic shape's spread stands for, bound where the shape is read over its arguments.
+    Spread(at: int)
+}
+
+/// Every type the process has made, by id, and each one's id by what it is.
+type SyntaxTypeTable = { nodes: Cell<List<SyntaxTypeNode>>, ids: Cell<Map<SyntaxTypeNode, int>> }
+
+once fn type_table() -> SyntaxTypeTable { SyntaxTypeTable { nodes: Cell.new([]), ids: Cell.new({}) } }
+
+/// The type `n` is: the one made before where there was one.
+export fn interned(n: SyntaxTypeNode) -> SyntaxType {
+    let types = type_table()
+    let known? = types.ids.get().get(n) else {
+        let id = types.nodes.get().length
+        types.nodes.push(n)
+        types.ids.put(n, id)
+        return SyntaxType { of: id }
+    }
+    SyntaxType { of: known }
+}
+
+/// The constructor a nullable is: `?` over what it holds.
+export const NULLABLE: SyntaxHead = SyntaxHead.Nullable
+
+/// The constructor a union is: a value of any one of its arguments, the order they are written in aside.
+export const UNION: SyntaxHead = SyntaxHead.Union
+
+/// The constructor a refused value's type grounds to where nothing was learned of it: said once, where it was refused.
+export const REFUSED: SyntaxHead = SyntaxHead.Refused
+
+/// The constructor a fn's type is: over its seats' types, then its answer's.
+export const FN: SyntaxHead = SyntaxHead.Fn
+
+/// The type `head` over `args`.
+export fn made_type(head: SyntaxHead, args: List<SyntaxType> = []) -> SyntaxType { interned(SyntaxTypeNode.Made(head, args)) }
+
+/// The parameter at `at` of a scheme.
+export fn param_type(at: int) -> SyntaxType { interned(SyntaxTypeNode.Param(at)) }
+
+impl SyntaxType {
+    /// Writes what this type is, never its id.
+    fn written(w: EngineWriter) { self.node().written(w) }
+
+    /// The type a writer saved, interned in this process.
+    static fn viewed_as(v: EngineView) -> Result<SyntaxType, EngineBroken> { interned(SyntaxTypeNode.viewed_as(v)?) }
+
+    /// What the type is.
+    fn node() -> SyntaxTypeNode { type_table().nodes.get()[self.of] }
+
+    /// Its constructor; none for a parameter.
+    fn head() -> SyntaxHead? {
+        match self.node() { .Made(head, _) -> head, .Param(_) or .Spread(_) -> null }
+    }
+
+    /// Whether it is a parameter of its scheme, no type yet.
+    fn is_param() -> bool {
+        match self.node() { .Param(_) or .Spread(_) -> true, .Made(_, _) -> false }
+    }
+
+    /// Whether it is a nullable: `?` over what it holds.
+    fn nullable() -> bool { self.head() == NULLABLE }
+
+    /// Its arguments' types; none for a parameter.
+    fn args() -> List<SyntaxType> {
+        match self.node() { .Made(_, args) -> args, .Param(_) or .Spread(_) -> [] }
+    }
+
+    /// Whether it is, or holds, the type of a refused value.
+    fn refused() -> bool { self.head() == REFUSED || self.args().any(it.refused()) }
+
+    /// Its structure, as a written term: what is saved, and what a reader interns again.
+    fn term() -> SyntaxTermWritten {
+        match self.node() {
+            .Made(head, args) -> if head == NULLABLE { SyntaxTermWritten.Nullable(args[0].term()) } else { SyntaxTermWritten.Made(head, args.map(it.term())) },
+            .Param(at) -> SyntaxTermWritten.Var(param_name(at)),
+            .Spread(at) -> SyntaxTermWritten.Spread(param_name(at)),
+        }
+    }
+
+    /// It shown, each head as `shown` shows it.
+    fn spelled(shown: fn(SyntaxHead) -> string = (head) -> head.name()) -> string {
+        match self.node() {
+            .Made(head, args) -> when {
+                args.is_empty() -> shown(head)
+                head == NULLABLE -> "${args[0].spelled(shown)}?"
+                head == UNION -> args.map(it.spelled(shown)).join(" ${shown(head)} ")
+                _ -> "${shown(head)}<${args.map(it.spelled(shown)).join(", ")}>"
+            },
+            .Param(at) -> param_name(at),
+            .Spread(at) -> "${param_name(at)}...",
+        }
+    }
+
+    /// It with each constructor over nothing whose parameter word `positions` holds read as that parameter — filled by
+    /// `fill` where it gives the place, the parameter itself where it does not. A parameter it already holds is no
+    /// name its body writes: it stands as it is, unknown.
+    fn paramed(positions: Map<string, int>, fill: List<SyntaxType>) -> SyntaxType {
+        if positions.is_empty() { return self }
+        match self.node() {
+            .Made(head, args) -> if args.is_empty() {
+                let name? = head.param_word() else { return self }
+                let at? = positions.get(name) else { return self }
+                fill.get(at) ?? param_type(at)
+            } else {
+                made_type(head, args.map(it.paramed(positions, fill)))
+            },
+            .Param(_) or .Spread(_) -> self,
+        }
+    }
+
+    /// Each parameter it holds, by place.
+    fn params() -> List<int> {
+        match self.node() {
+            .Param(at) or .Spread(at) -> [at],
+            .Made(_, args) -> args.flat_map(it.params()).distinct(),
+        }
+    }
+
+    /// It with each parameter at `from` on moved by `by`.
+    fn shifted(from: int, by: int) -> SyntaxType {
+        if by == 0 { return self }
+        match self.node() {
+            .Param(at) -> if at >= from { param_type(at + by) } else { self },
+            .Spread(at) -> if at >= from { interned(SyntaxTypeNode.Spread(at + by)) } else { self },
+            .Made(head, args) -> if args.is_empty() { self } else { made_type(head, args.map(it.shifted(from, by))) },
+        }
+    }
+
+    /// It with each parameter at its place named `names`, unmarked, for a message about an instance of its scheme.
+    fn with_param_names(names: List<string>) -> SyntaxType {
+        match self.node() {
+            .Param(at) -> if at < names.length { made_type(head_named(param_word(names[at]))) } else { self },
+            .Spread(at) -> self,
+            .Made(head, args) -> if args.is_empty() { self } else { made_type(head, args.map(it.with_param_names(names))) },
+        }
+    }
+
+    /// It with the placeholder constructor `head` over nothing read as `t`.
+    fn at_head(head: SyntaxHead, t: SyntaxType) -> SyntaxType {
+        match self.node() {
+            .Made(h, args) -> if h == head && args.is_empty() { t } else if args.is_empty() { self } else { made_type(h, args.map(it.at_head(head, t))) },
+            .Param(_) or .Spread(_) -> self,
+        }
+    }
+
+    /// It with each parameter at `at` read as `give` gives it; itself where none is given.
+    fn mapped_params(give: fn(int) -> SyntaxType?) -> SyntaxType {
+        match self.node() {
+            .Param(at) -> give(at) ?? self,
+            .Spread(at) -> self,
+            .Made(head, args) -> if args.is_empty() { self } else { made_type(head, args.map(it.mapped_params(give))) },
+        }
+    }
+
+    /// What `actual` fills each of its parameters with, matched against it: the first fill of each kept, a nullable
+    /// matching what it holds where `actual` is no nullable.
+    fn matched(actual: SyntaxType) -> Map<int, SyntaxType> {
+        let into: Cell<Map<int, SyntaxType>> = Cell.new({})
+        self.matched_into(actual, into)
+        into.get()
+    }
+
+    /// Whether `actual` is an instance of it: it, each of its parameters read as one type wherever it stands.
+    fn stands_for(actual: SyntaxType) -> bool {
+        let fills = self.matched(actual)
+        self.mapped_params((at) -> fills.get(at)) == actual
+    }
+
+    /// Whether some type may be an instance of both it and `other`, their parameters apart: told by the constructors that
+    /// stand at one place in both, so one that repeats a parameter counts as met where only the repeat tells them apart.
+    fn meets(other: SyntaxType) -> bool {
+        let mine? = self.head() else { return true }
+        let theirs? = other.head() else { return true }
+        let a = self.args()
+        let b = other.args()
+        mine == theirs && a.length == b.length && (0..a.length).all((i) -> a[i].meets(b[i]))
+    }
+
+    fn matched_into(actual: SyntaxType, into: Cell<Map<int, SyntaxType>>) {
+        match self.node() {
+            .Param(at) or .Spread(at) -> {
+                if !into.get().has(at) { into.put(at, actual) }
+            },
+            .Made(head, args) -> {
+                if head == NULLABLE && !actual.nullable() { return args[0].matched_into(actual, into) }
+                if actual.head() != head || actual.args().length != args.length { return }
+                for i, a in args { a.matched_into(actual.args()[i], into) }
+            },
+        }
+    }
+
+    /// It as the file that wrote it names each type: a name it takes by another name read as that one.
+    fn respelled(renamed: Map<string, SyntaxHead>) -> SyntaxType {
+        if renamed.is_empty() { return self }
+        match self.node() {
+            .Made(head, args) -> made_type(renamed.get(head.plain() ?? "") ?? head, args.map(it.respelled(renamed))),
+            .Param(_) or .Spread(_) -> self,
+        }
+    }
+
+    /// Each constructor it is made of, outermost first; none for a parameter.
+    fn heads() -> List<SyntaxHead> {
+        match self.node() {
+            .Made(head, args) -> [head].concat(args.flat_map(it.heads())),
+            .Param(_) or .Spread(_) -> [],
+        }
+    }
+
+    /// How many constructors it is made of.
+    fn width() -> int {
+        match self.node() {
+            .Made(_, args) -> 1 + args.map(it.width()).sum(),
+            .Param(_) or .Spread(_) -> 0,
+        }
+    }
+
+    /// Whether a parameter stands anywhere in it.
+    fn open() -> bool {
+        match self.node() { .Param(_) or .Spread(_) -> true, .Made(_, args) -> args.any(it.open()) }
+    }
+
+    /// It with each parameter the type `fill` gives its place.
+    fn filled(fill: List<SyntaxType>) -> SyntaxType {
+        match self.node() {
+            .Made(head, args) -> if args.is_empty() { self } else { made_type(head, args.map(it.filled(fill))) },
+            .Param(at) -> fill.get(at) ?? self,
+            .Spread(_) -> self,
+        }
+    }
+}
+
+impl SyntaxTerms {
+    /// The type the slot `s` holds, each class still open a parameter numbered in the order `open` first meets it: the
+    /// scheme it is — the type of a refused value, still open, `REFUSED`.
+    fn grounded(s: int, open: Cell<Map<int, int>> = Cell.new({})) -> SyntaxType {
+        let root = self.root(s)
+        let name? = self.held.get()[root].name else {
+            if self.is_refused(root) { return made_type(REFUSED) }
+            let at? = open.get().get(root) else {
+                let next = open.get().length
+                open.put(root, next)
+                return param_type(next)
+            }
+            return param_type(at)
+        }
+        made_type(name, self.held.get()[root].args.map((a) -> self.grounded(a, open)))
+    }
+
+    /// A slot holding `t`, each parameter the slot `params` holds at its place, an open one made where there is none yet.
+    fn slotted(t: SyntaxType, params: Cell<List<int>>) -> int {
+        match t.node() {
+            .Made(head, args) -> self.made(head, args.map((a) -> self.slotted(a, params))),
+            .Param(at) or .Spread(at) -> self.param_slot(at, params),
+        }
+    }
+
+    /// The scheme `t` read into fresh slots: each parameter the slot `params` holds at its place (an open one made where
+    /// there is none yet), one `bound` gives standing for what it gives, each name an alias expanded as `named` does.
+    fn instance_of(
+        t: SyntaxType,
+        params: Cell<List<int>> = Cell.new([]),
+        bound: Map<int, List<int>> = {},
+        expanding: List<SyntaxHead> = [],
+    ) -> int {
+        self.instances_of(t, params, bound, expanding).first() ?? self.open()
+    }
+
+    /// The slots `t` stands for: one, or the run a bound spread stands for.
+    fn instances_of(
+        t: SyntaxType,
+        params: Cell<List<int>>,
+        bound: Map<int, List<int>>,
+        expanding: List<SyntaxHead>,
+    ) -> List<int> {
+        match t.node() {
+            .Param(at) -> bound.get(at) ?? [self.param_slot(at, params)],
+            .Spread(at) -> bound.get(at) ?? [],
+            .Made(head, args) -> if head == NULLABLE {
+                [self.made(NULLABLE, [s]) for s in self.instances_of(args[0], params, bound, expanding)]
+            } else {
+                [
+                    self
+                        .named(
+                            head,
+                            args.flat_map((a) -> self.instances_of(a, params, bound, expanding)),
+                            expanding,
+                        ),
+                ]
+            },
+        }
+    }
+
+    fn param_slot(at: int, params: Cell<List<int>>) -> int {
+        while params.get().length <= at { params.push(self.open()) }
+        params.get()[at]
+    }
+}
+
+/// THE TEXT BOUNDARY: the type the written term `w` describes, a mark `marking` names a constructor over what it marks and
+/// any other read through, each variable a parameter numbered as `names` first meets it. Text crosses into a type here
+/// and nowhere else.
+export fn written_type(
+    w: SyntaxTermWritten,
+    marking: List<string>,
+    names: Cell<List<string>> = Cell.new([]),
+) -> SyntaxType {
+    match w {
+        .Made(head, args) -> made_type(head, args.map((a) -> written_type(a, marking, names))),
+        .Nullable(inner) -> made_type(NULLABLE, [written_type(inner, marking, names)]),
+        .Marked(mark, inner) -> if marking.contains(mark) { marked_type(mark, inner, marking, names) } else { written_type(inner, marking, names) },
+        .Var(name) -> param_type(named_at(name, names)),
+        .Spread(name) -> interned(SyntaxTypeNode.Spread(named_at(name, names))),
+    }
+}
+
+/// `mark` over `inner`, a nullable kept outside it.
+fn marked_type(
+    mark: string,
+    inner: SyntaxTermWritten,
+    marking: List<string>,
+    names: Cell<List<string>>,
+) -> SyntaxType {
+    match inner {
+        .Nullable(of) -> made_type(NULLABLE, [marked_type(mark, of, marking, names)]),
+        _ -> made_type(SyntaxHead.Named(mark, []), [written_type(inner, marking, names)]),
+    }
+}
+
+/// The place of `name` among `names`, added where it is new.
+fn named_at(name: string, names: Cell<List<string>>) -> int {
+    let at = names.get().index_of(name)
+    if at >= 0 { return at }
+    names.push(name)
+    names.get().length - 1
+}
+
+/// The scheme written `text`, its parameters `params` numbered in their order and every other variable after them.
+export fn scheme_type(text: string, params: List<string>, marking: List<string> = []) -> SyntaxType {
+    written_type(parsed_term(text), marking, Cell.new(params))
+}
+
+/// The type written `text`, through `written_type`.
+export fn text_type(text: string, marking: List<string>) -> SyntaxType { written_type(parsed_term(text), marking) }
+
+/// How the parameter at `at` is shown: `'a` to `'z`, then `'a1` on.
+fn param_name(at: int) -> string {
+    let letter = from_codepoint(97 + at % 26)
+    if at < 26 { "'${letter}" } else { "'${letter}${at / 26}" }
+}
+
+/// The word a parameter name is written by, its `'` mark aside.
+export fn param_word(name: string) -> string {
+    if name.starts_with("'") { name.substring(1, name.length) } else { name }
+}
+
+/// The types `texts` write, their variables shared: one row's sides, read once.
+export fn shared_types(texts: List<string>) -> List<SyntaxType> {
+    let names: Cell<List<string>> = Cell.new([])
+    texts.map(written_type(parsed_term(it), [], names))
+}
+
+/// What a fn answers where it names nothing.
+export fn void_type() -> SyntaxType { made_type(head_named(VOID)) }
+
+/// An interned type shows as it is spelled, never as the slot it holds.
+impl Show for SyntaxType {
+    fn show() -> string { self.spelled((h) -> h.placed()) }
+}

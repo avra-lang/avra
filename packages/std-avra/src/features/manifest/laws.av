@@ -1,0 +1,101 @@
+//! THE LAWS A MANIFEST'S OWN TEXT IS HELD TO: it reads, it says only what a row of its shape declares, each value is of
+//! its key's kind, and each key owed is given. Every one is a query over the rows of `shape.av`, so a key declared there
+//! is held to all of them and named by none.
+use @std.toml.{TomlEntry, TomlValue}
+use features.manifest.kinds.{written}
+use features.manifest.read.{
+    AvraManifest,
+    AvraManifestGiven,
+    AvraManifestHolder,
+    entry_span,
+    rows_in,
+}
+use features.manifest.shape.{
+    AvraManifestOwed,
+    AvraManifestRow,
+    AvraManifestSection,
+    MANIFEST_SECTIONS,
+}
+use features.manifest.voices.{
+    unfit,
+    unfit_name,
+    unfit_row,
+    ungiven,
+    unread,
+    unread_line,
+    unread_section,
+    unsectioned,
+}
+use items.{AvraSaid, AvraSpan, AvraVoice}
+
+impl AvraManifest {
+    /// Every law its own text breaks, each said at the line that breaks it.
+    fn refused() -> List<AvraSaid> {
+        let holders = self.holders()
+        self
+            .unread_lines()
+            .concat(self.unread_sections())
+            .concat(holders.flat_map(it.unread_keys()))
+            .concat(self.unfit_rows())
+            .concat(holders.flat_map(it.unfit_values(self.name())))
+            .concat(if self.doc.errors.is_empty() { holders.flat_map(it.ungiven_keys()) } else { [] })
+    }
+
+    /// Each line that does not read. What it would have given is not known, so nothing is owed while one stands.
+    fn unread_lines() -> List<AvraSaid> { [AvraSaid { span: AvraSpan { from: e.lo, to: e.hi }, voice: unread_line(e.message) } for e in self.doc.errors] }
+
+    /// Each section no row declares, and each key standing before every section.
+    fn unread_sections() -> List<AvraSaid> {
+        [AvraSaid { span: AvraSpan { from: h.lo, to: h.hi }, voice: unread_section(h.name) } for h in self.doc.headers if !MANIFEST_SECTIONS.any(it.name == h.name)]
+            .concat(
+                [AvraSaid { span: entry_span(e), voice: unsectioned(e.key) } for e in self.doc.entries_of("")],
+            )
+    }
+
+    /// Each line of a section of rows whose name is of another kind than its rows', or which is no row at all. A row
+    /// naming this very package is the cycle law's.
+    fn unfit_rows() -> List<AvraSaid> {
+        [AvraSaid { span: entry_span(e), voice: v! } for s in MANIFEST_SECTIONS if s.rows != null for e in self.doc.entries_of(s.name) for v in [self.row_unfit(s, e)] if v != null]
+    }
+
+    /// Why the line of `s` `e` is no row of it; none where it is one.
+    fn row_unfit(s: AvraManifestSection, e: TomlEntry) -> AvraVoice? {
+        if !(e.value is .Table) { return unfit_row(s, e.key, written(e.value)) }
+        if e.key == self.name() || s.rows!.holds(TomlValue.Str(e.key), null) { null } else { unfit_name(s, e.key) }
+    }
+}
+
+impl AvraManifestHolder {
+    /// The keys it may give.
+    fn rows() -> List<AvraManifestRow> { rows_in(self.section.name) }
+
+    /// Each key it gives that no row declares.
+    fn unread_keys() -> List<AvraSaid> { [AvraSaid { span: g.span, voice: unread(self, g.key) } for g in self.strays()] }
+
+    /// What it gives by a key no row declares.
+    fn strays() -> List<AvraManifestGiven> {
+        let rows = self.rows()
+        self.given.filter((g) -> !rows.any(it.key == g.key))
+    }
+
+    /// Each value it gives that is not of its key's kind, in the manifest of the package named `own`.
+    fn unfit_values(own: string?) -> List<AvraSaid> {
+        [AvraSaid { span: g.span, voice: unfit(self, r, broken!, own) } for g in self.given for r in self.rows() if r.key == g.key for broken in [r.kind.breaks(g.value, own)] if broken != null]
+    }
+
+    /// The keys it owes and does not give, said once: none where it gives a stray, which may be one of them misspelled.
+    fn ungiven_keys() -> List<AvraSaid> {
+        let owed = self.rows().filter((r) -> self.owes(r) && !self.given.any(it.key == r.key))
+        if owed.is_empty() || !self.strays().is_empty() { return [] }
+        [AvraSaid { span: self.span, voice: ungiven(self, owed) }]
+    }
+
+    /// Whether it owes the key `r` declares.
+    fn owes(r: AvraManifestRow) -> bool {
+        match r.owed {
+            .Never -> false,
+            .Always -> true,
+            .Where(key, says) -> self.text(key) == says,
+        }
+    }
+}

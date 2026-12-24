@@ -1,0 +1,190 @@
+//! A FILE OF SPECS: a file named `*_spec.av` stands for `export const <file> = Part.Group(…)`, the group's parts the
+//! statements it runs, gathered when they are asked for. The instance is made of those statements' own nodes, each
+//! where it is written, and is an item of the file beside what its annotations make. Its declarations are the
+//! module's, as any file's are. The statements are judged where they are written; the instance is only made.
+use core.{
+    Span,
+    template_home,
+    Expr,
+    Plain,
+    STD_TEST,
+    CalledFn,
+    ExprId,
+    flatten,
+    some_list,
+    SignedType,
+    SyntaxArena,
+    Stmt,
+    named_ref,
+    owned_type,
+    new_node_store,
+    scoped,
+}
+use @std.path.{stem_of}
+use @std.program.address.{SourceFileAddress, source_file}
+use compiler.backend.{APART, symbol_bucket}
+use @std.program.query_engine.{QueryEngine}
+
+/// How the name of a file that is a block ends.
+const SPEC_ENDING: string = "_spec.av"
+
+/// Whether `file` is a block: it runs nothing of itself.
+fn is_spec_file(file: SourceFileAddress) -> bool { is_spec_path(file.path_in_package) }
+
+/// Whether the file at `path` is one by its name.
+export fn is_spec_path(path: string) -> bool { path.ends_with(SPEC_ENDING) }
+
+/// The instance `file` stands for, where it is a block.
+fn spec_file_generated(engine: QueryEngine, file: SourceFileAddress) -> List<GeneratedItems> {
+    if !is_spec_file(file) { return [] }
+    let name = stem_of(file.path_in_package)
+    let taken = file_declares_named(engine, file, name).names.first()
+    if taken != null {
+        return [
+            GeneratedItems {
+                items: [],
+                said: [],
+                problems: [name_taken(name) with { item: taken!.item, owner: name }],
+            },
+        ]
+    }
+    let store = new_node_store()
+    let held = [s for at in item_ids(engine, file) for s in read_into(engine, file, store, at, item_start(engine, file, at)) if !store.is_declaration(s)]
+    let at = held.first()
+    let parts = store
+        .alloc_expr(
+            Expr.Lambda([], store.alloc_expr(Expr.Collect(held))),
+            if at == null { Span { lo: 0, hi: 0 } } else { store.stmt_span(at!) },
+        )
+    let since = store.marks()
+    let group = store
+        .alloc_expr(
+            Expr
+                .MethodCall(
+                    store.alloc_expr(Expr.Ident(scoped(PART))),
+                    Plain(GROUP),
+                    [store.alloc_expr(Expr.StrLit(file.path_in_package)), parts],
+                ),
+        )
+    let instance = store.alloc_stmt(Stmt.ConstDecl(scoped(name), null, group))
+    store.note_written_in(since, STD_TEST.dotted())
+    store.mark_component_inst(instance, PART)
+    store.mark_exported(instance)
+    [
+        GeneratedItems {
+            items: [GeneratedItem { tape: tape_of_item(store, [instance]), gathers: true }],
+            said: [],
+        },
+    ]
+}
+
+/// What the statements of `file` are gathered into, where it is a block: a list of `@std/test`'s parts.
+fn spec_parts_type(engine: QueryEngine, file: SourceFileAddress) -> SignedType? {
+    if !is_spec_file(file) { return null }
+    let home? = dotted_file(engine, STD_TEST.dotted().split(".")) else { return null }
+    let part? = resolved(engine, home, Space.Type, PART).named() else { return null }
+    owned_type("List") with { args: [signing_in(engine, part.file, []).signed(named_ref(part.name))] }
+}
+
+/// What a file of specs holds, as `@std/test` declares it.
+const PART: string = "Part"
+
+/// The part that holds others, as `@std/test` declares it.
+const GROUP: string = "Group"
+
+/// The words a file of specs is written in, as `@std/test` declares them.
+const SPEC_WORDS: List<string> = ["spec", "given", "then"]
+
+/// The fns a case answers by, as `@std/test` declares them.
+const SPEC_ANSWERS: List<string> = ["same", "facts", "all_of", "crash"]
+
+/// The `use` line a file that is a block has without writing it: each word of specs and each fn a case answers by,
+/// but one the file binds itself.
+fn spec_words_used(file: SourceFileAddress, abouts: List<ItemAbout>) -> List<UseLine> {
+    if !is_spec_file(file) { return [] }
+    let bound = [n.name for a in abouts for n in a.worn]
+        .concat([u.bound_as(j) for a in abouts for u in a.uses for j in 0..u.items.length])
+    let lent = [w for w in SPEC_WORDS.concat(SPEC_ANSWERS) if !bound.contains(w)]
+    [UseLine { path: STD_TEST.dotted().split("."), items: lent, aliases: ["" for _w in lent] }]
+}
+
+/// The fn a file of specs runs, as `@std/test` declares it.
+const FILE_RUN: string = "ran"
+
+/// THE PROGRAM OF A PACKAGE'S SPECS: a file no disk holds, whose entry runs every file of specs the package has.
+const SPECS_PROGRAM: string = "src/_spec.av"
+
+export fn specs_program(package: string) -> SourceFileAddress { source_file(package, SPECS_PROGRAM) }
+
+/// Whether `file` is its package's program of specs.
+fn is_specs_program(file: SourceFileAddress) -> bool { file.path_in_package == SPECS_PROGRAM }
+
+/// The files of specs `package` has, in listing order.
+export fn spec_files(engine: QueryEngine, package: string) -> List<SourceFileAddress> {
+    [f for path in package_sources(engine, package, "src") for f in [source_file(package, path)] if is_spec_file(f)]
+}
+
+/// What `file` runs as a program, where it is a block: a read of its instance, which reaches what its cases do and no
+/// more; or where it is its package's program of them, the one call that runs each.
+fn spec_entry(engine: QueryEngine, file: SourceFileAddress) -> EntryRead? {
+    if !is_spec_file(file) { return null }
+    let store = new_node_store()
+    let run = if is_specs_program(file) { run_of(store, spec_files(engine, file.package_name)) } else { instance_read(store, file) }
+    let stmts = [
+        store
+            .alloc_stmt(if is_specs_program(file) { Stmt.ExprStmt(run) } else { Stmt.Discard(run) }),
+    ]
+    EntryRead { store: store, stmts: stmts, items: [], body: store.block_over(stmts, null) }
+}
+
+/// The call that runs the instance each of `files` stands for.
+fn run_of(store: SyntaxArena, files: List<SourceFileAddress>) -> ExprId {
+    let instances = [instance_read(store, f) for f in files]
+    let since = store.marks()
+    let call = store
+        .alloc_expr(Expr.Call(scoped(FILE_RUN), [], [store.alloc_expr(Expr.ListLit(instances))]))
+    store.note_written_in(since, STD_TEST.dotted())
+    call
+}
+
+/// A read of the instance the file of specs `file` stands for.
+fn instance_read(store: SyntaxArena, file: SourceFileAddress) -> ExprId {
+    let since = store.marks()
+    let read = store.alloc_expr(Expr.Ident(scoped(stem_of(file.path_in_package))))
+    store.note_foreign(since, template_home(file))
+    read
+}
+
+/// The bucket past a program's own that the code of `file` falls in, where it is a block: its file's, so an edit of
+/// one remakes that one's object and no other. The first is the program's own.
+fn spec_chunk(file: SourceFileAddress) -> int? {
+    when {
+        is_specs_program(file) -> 0
+        is_spec_file(file) -> 1 + symbol_bucket(spelled_file(file), APART)
+        _ -> null
+    }
+}
+
+/// Every place a node of `store` starts at, as its turn among them: what a lambda of a file of specs is named by,
+/// so text that moves and says nothing new, a comment or a blank line, names none of them anew.
+fn places_in_turn(store: SyntaxArena) -> Map<string, int> {
+    let starts = [s!.lo for e in 0..store.expr_count() for s in [store.expr_span(ExprId { index: e })] if s != null && !store.spanned_elsewhere(ExprId { index: e })]
+    mut turns: Map<string, int> = {}
+    for lo in starts.sorted_by((a, b) -> a < b) { if !turns.has("${lo}") { turns.set("${lo}", turns.length) } }
+    turns
+}
+
+/// `f`, a body of `file`, where it is a block: each lambda it lifts placed by its turn, so text that moves and says
+/// nothing new leaves what it lowers to as it was.
+fn unplaced_lifts(file: SourceFileAddress, f: LoweredFn) -> LoweredFn {
+    if !is_spec_file(file) { return f }
+    f with { lifts: [l with { lo: k, hi: k } for k, l in f.lifts] }
+}
+
+/// The bucket past a program's own that the body `c` names falls in: its file's where that is a block, else that of
+/// the block declaring a type its symbol is filled by, or the one it is of, whose code it calls. A fill its symbol does
+/// not spell is no home: one unit stands for every fill of that layout, the program's own among them.
+fn called_chunk(c: CalledFn) -> int? {
+    let filled = flatten([p.fill?.declared_in() ?? [] for p in c.parameters])
+    [c.file].concat(some_list(c.of)).concat(filled).find_map(spec_chunk)
+}

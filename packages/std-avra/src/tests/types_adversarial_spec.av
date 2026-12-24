@@ -1,0 +1,259 @@
+// The surface's types attacked where they cross: a renamed generic, a trait's `Self` in a wrapped seat, an impl's head
+// over the wrong count, a default naming another file's type, a receiver that fits once widened.
+use @std.test.{all_of, same}
+use types.{mistyped_in}
+use items.{AvraSaid}
+
+/// What is said of `text`, each refusal at its span; "none" when clean.
+fn attacked(text: string) -> string {
+    let found = mistyped_in(text)
+        .map((s: AvraSaid) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+        .join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+/// A package `@m.box` exporting `Box<T>`, and `@app`'s `main.av` reading it.
+fn boxed(main: string) -> string {
+    said_among(
+        {"@m.box": {"box.av": "export type Box<T> = { v: T }"}, "@app": {"main.av": main}},
+        "@app",
+        "main.av",
+    )
+}
+
+spec "red team — a generic type renamed by `use … as`" {
+    then "in a signature, its argument read through" {
+        same(
+            boxed(
+                "use @m.box.{Box as B}\nfn f(b: B<List<int>>) {\n    let n: int = b.v[0]\n    let s: string = b.v[0]\n}",
+            ),
+            "b.v[0]: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "nested in itself" {
+        same(
+            boxed(
+                "use @m.box.{Box as B}\nfn f(b: B<B<int>>) {\n    let n: int = b.v.v\n    let s: string = b.v.v\n}",
+            ),
+            "b.v.v: this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+    then "in a default" {
+        same(
+            boxed(
+                "use @m.box.{Box as B}\nfn g(b: B<int> = B { v: 1 }) -> int { b.v }\nfn f() {\n    let n: int = g()\n    let s: string = g()\n}",
+            ),
+            "g(): this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "red team — a trait's `Self` in a wrapped seat" {
+    given "a trait reading `Self` nullable, in a list and in a fn" {
+        let decl = "trait Peer {\n    fn near(o: Self?) -> bool\n    fn all(xs: List<Self>) -> int\n    fn by(f: fn(Self) -> int) -> int\n}\ntype P = { x: int }\nimpl Peer for P {\n    fn near(o: P?) -> bool { true }\n    fn all(xs: List<P>) -> int { 1 }\n    fn by(f: fn(P) -> int) -> int { f(self) }\n}\n"
+        then "each seat is the implementing type" {
+            same(
+                attacked(
+                    decl +
+                        "fn f(p: P) {\n    let a: bool = p.near(null)\n    let b: bool = p.near(p)\n    let c: int = p.all([p])\n    let d: int = p.by((q) -> q.x)\n}",
+                ),
+                "none",
+            )
+        }
+        then "and refuses what the type is not" {
+            same(
+                attacked(decl + "fn f(p: P) {\n    let c: int = p.all([1])\n}"),
+                "1: this is `int`, and `P` is wanted here — the two cannot be one",
+            )
+        }
+    }
+    then "a generic trait's argument is the impl's" {
+        same(
+            attacked(
+                "trait Conv<T> { fn to() -> T }\ntype P = { x: int }\nimpl Conv<string> for P { fn to() -> string { \"p\" } }\nfn f(p: P) {\n    let s: string = p.to()\n    let n: int = p.to()\n}",
+            ),
+            "p.to(): this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "red team — an impl over a type with another count of parameters" {
+    then "fewer: its members still answer" {
+        same(
+            attacked(
+                "type Box<T> = { v: T }\nimpl Box { fn tag() -> int { 1 } }\nfn f(b: Box<string>) {\n    let n: int = b.tag()\n}",
+            ),
+            "none",
+        )
+    }
+    then "more: its members still answer" {
+        same(
+            attacked(
+                "type Box<T> = { v: T }\nimpl Box<A, C> { fn tag() -> int { 1 } }\nfn f(b: Box<string>) {\n    let n: int = b.tag()\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "red team — a default naming another file's type" {
+    then "is read as that type" {
+        let packages = {
+            "@app": {
+                "cfg.av": "export type Cfg = { n: int }\nexport fn mk(c: Cfg = Cfg { n: 1 }) -> int { c.n }",
+                "main.av": "use cfg.{mk}\nfn f() {\n    let k: int = mk()\n    let s: string = mk()\n}",
+            },
+        }
+        same(
+            said_among(packages, "@app", "main.av"),
+            "mk(): this is `int`, and `string` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "red team — a receiver that fits once widened" {
+    then "a value into a nullable receiver" {
+        same(
+            attacked(
+                "trait Ds { fn d() -> int }\nimpl Ds for int? { fn d() -> int { 1 } }\nfn f() {\n    let n: int = 5.d()\n}",
+            ),
+            "none",
+        )
+    }
+    then "a named type over its shape" {
+        same(
+            attacked(
+                "trait Sh { fn s() -> int }\nimpl Sh for int { fn s() -> int { 1 } }\ntype Id = int\nfn f(i: Id) {\n    let n: int = i.s()\n}",
+            ),
+            "none",
+        )
+    }
+    then "a member two receivers declare, the second fitting" {
+        same(
+            attacked(
+                "type A = { a: int }\ntype C = { c: int }\nimpl A { fn m() -> int { 1 } }\nimpl C { fn m() -> string { \"c\" } }\nfn f(c: C) {\n    let s: string = c.m()\n    let n: int = c.m()\n}",
+            ),
+            "c.m(): this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "red team — a literal filling a declared type" {
+    then "a record is no literal's" {
+        same(
+            attacked("type P = { x: int }\nfn f() {\n    let p: P = 1\n}"),
+            "1: this is `int`, and `P` is wanted here — the two cannot be one",
+        )
+    }
+    then "an enum is no literal's" {
+        same(
+            attacked("enum E { a }\nfn f() {\n    let e: E = \"a\"\n}"),
+            "\"a\": this is `string`, and `E` is wanted here — the two cannot be one",
+        )
+    }
+    then "a record's seat refuses a literal" {
+        same(
+            attacked(
+                "type P = { x: int }\nfn one(p: P) -> int { 1 }\nfn f() {\n    let n: int = one(1)\n}",
+            ),
+            "1: `one` takes `P` for `p`, and this is `int`",
+        )
+    }
+    then "a named type over a literal's shape takes it, and over a list's" {
+        same(
+            attacked(
+                "type Id = int\ntype Rows = List<int>\nfn f() {\n    let i: Id = 5\n    let r: Rows = [1, 2]\n}",
+            ),
+            "none",
+        )
+    }
+}
+
+spec "red team — a literal where a type parameter is wanted" {
+    then "fills none: whatever the caller gives it, `T` is itself alone" {
+        all_of(
+            [
+                same(
+                    attacked("fn f<T>(x: T) -> List<T> {\n    let xs: List<T> = [x, 1]\n    xs\n}"),
+                    "1: this is `int`, and `T` is wanted here — the two cannot be one",
+                ),
+                same(
+                    attacked("type B<T> = { v: T = 1 }"),
+                    "1: this is `int`, and `T` is wanted here — the two cannot be one",
+                ),
+                same(
+                    attacked("fn f<T>(x: T) -> T { \"a\" }"),
+                    "\"a\": this is `string`, and `T` is wanted here — the two cannot be one",
+                ),
+            ],
+        )
+    }
+    then "a type the language owns takes none either, but one a literal is" {
+        all_of(
+            [
+                same(
+                    attacked("fn f() {\n    let t: Task<int> = 1\n}"),
+                    "1: this is `int`, and `Task<int>` is wanted here — the two cannot be one",
+                ),
+                same(attacked("fn f() {\n    let t: int or string = 1\n}"), "none"),
+                same(
+                    attacked(
+                        "type N = int?\ntype U = int\ntype M = U?\nfn f() {\n    let a: N = 4\n    let b: M = 5\n    let c: N = null\n}",
+                    ),
+                    "none",
+                ),
+                same(
+                    attacked("type N = int?\nfn f() {\n    let a: N = \"x\"\n}"),
+                    "\"x\": this is `string`, and `int` is wanted here — the two cannot be one",
+                ),
+            ],
+        )
+    }
+}
+
+spec "red team — a value that may be absent, read" {
+    then "no index reads one, and no call calls one" {
+        all_of(
+            [
+                same(
+                    attacked("fn first(xs: List<int>?) -> int { xs[0] }"),
+                    "[0]: this is `List<int>?`, and a `List` whose parts are not known yet is wanted here — the two cannot be one",
+                ),
+                same(
+                    attacked("type F = fn() -> int\nfn run(g: F?) -> int { g() }"),
+                    "(): this is `F?`, and a `fn` whose parts are not known yet is wanted here — the two cannot be one",
+                ),
+            ],
+        )
+    }
+    then "a pattern asks it: a number, a list and a text with holes each take what is there" {
+        all_of(
+            [
+                same(
+                    attacked(
+                        "fn f(n: int?) -> int {\n    match n {\n        null -> 0\n        1 -> 1\n        _ -> 2\n    }\n}",
+                    ),
+                    "none",
+                ),
+                same(
+                    attacked(
+                        "fn f(xs: List<int>?) -> int {\n    match xs {\n        [a] -> a\n        _ -> 2\n    }\n}",
+                    ),
+                    "none",
+                ),
+                same(
+                    attacked(
+                        "type N = int?\nfn f(n: N) -> int {\n    match n {\n        1 -> 1\n        _ -> 2\n    }\n}",
+                    ),
+                    "none",
+                ),
+            ],
+        )
+    }
+    then "once found present, it is read" {
+        same(
+            attacked("fn first(xs: List<int>?) -> int { if xs == null { 0 } else { xs[0] } }"),
+            "none",
+        )
+    }
+}

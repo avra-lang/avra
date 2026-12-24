@@ -1,0 +1,634 @@
+// A program as a worklist over pieces, attacked across files: two fns of one name in two modules, a const across files
+// and of a generic call, mutual recursion across files, a method of a type the caller never imports, a host fn twice,
+// a renamed import, and a name the prelude and the package both declare.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.files.{EnginePlace}
+use @std.engine.store.{memory_store}
+use package.{AvraPackage, AvraSources}
+use @std.test.{all_of, same}
+
+spec "program — across files" {
+    then "a trait's `static fn` called on the trait from another file lowers under the trait's name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/t.av",
+                    "export trait T {\n    static fn d(n: int) -> int { n + 1 }\n}\n",
+                    "src/main.av",
+                    "use t.{T}\n\nlet v = T.d(2)\n",
+                ],
+            ),
+            "T@p/::d — ",
+        )
+    }
+    then "two modules each with `fn parse`, both called from one entry" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x/x.av",
+                    "export fn parse() -> int { 1 }\n",
+                    "src/y/y.av",
+                    "export fn parse() -> int { 2 }\n",
+                    "src/main.av",
+                    "use x.{parse}\nuse y.{parse as other}\n\nlet v = parse() + other()\n",
+                ],
+            ),
+            "parse@p/x parse@p/y — ",
+        )
+    }
+    then "a const read across files folds to its constant" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                ["src/x.av", "export const N: int = 3\n", "src/main.av", "use x.{N}\n\nlet v = N\n"],
+            ),
+            " — ",
+        )
+    }
+    then "a const of a generic call" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x.av",
+                    "fn id<T>(x: T) -> T { x }\n\nexport const N: int = id(4)\n",
+                    "src/main.av",
+                    "use x.{N}\n\nlet v = N\n",
+                ],
+            ),
+            "N@p/ id@p/<int> — ",
+        )
+    }
+    then "mutual recursion across two files" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x.av",
+                    "use y.{odd}\n\nexport fn even(n: int) -> bool { if n == 0 { true } else { odd(n - 1) } }\n",
+                    "src/y.av",
+                    "use x.{even}\n\nexport fn odd(n: int) -> bool { if n == 0 { false } else { even(n - 1) } }\n",
+                    "src/main.av",
+                    "use x.{even}\n\nlet v = even(4)\n",
+                ],
+            ),
+            "even@p/ odd@p/ — ",
+        )
+    }
+    then "a method of a type from a third file the caller never imports" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/t/t.av",
+                    "export type T = { n: int }\n\nimpl T {\n    fn m() -> int { self.n }\n}\n",
+                    "src/b/b.av",
+                    "use t.{T}\n\nexport fn mk() -> T { T { n: 2 } }\n",
+                    "src/main.av",
+                    "use b.{mk}\n\nlet v = mk().m()\n",
+                ],
+            ),
+            "mk@p/b T@p/t::m — ",
+        )
+    }
+    then "a host fn two files of one module export is the declaration law's one voice" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let built = same(
+            units_built(
+                [
+                    "src/x.av",
+                    "export fn host_word(x: int) -> int\n",
+                    "src/y.av",
+                    "export fn host_word(x: int) -> int\n",
+                    "src/main.av",
+                    "use x.{host_word}\n\nlet v = host_word(1)\n",
+                ],
+            ),
+            " — `host_word` is exported by two files of this module — `src/x.av` exports it already; an exported name is the module's one declaration",
+        )
+        let b = P.program("src/main.av")
+        all_of(
+            [built, same(b.refused.map((s) -> b.homes[s.home!].file.shown()).join(" "), "src/y.av")],
+        )
+    }
+    then "two files of one module exporting one name is the declaration law's one voice, never a compiler defect" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x.av",
+                    "export fn twice() -> int { 1 }\n",
+                    "src/y.av",
+                    "export fn twice() -> int { 2 }\n",
+                    "src/main.av",
+                    "use x.{twice}\n\nlet v = twice()\n",
+                ],
+            ),
+            "twice@p/ — `twice` is exported by two files of this module — `src/x.av` exports it already; an exported name is the module's one declaration",
+        )
+    }
+    then "a host fn two modules each name with one signature names one symbol" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x/x.av",
+                    "export fn host_word(x: int) -> int\n",
+                    "src/y/y.av",
+                    "export fn host_word(n: int) -> int\n",
+                    "src/main.av",
+                    "use x.{host_word}\n\nlet v = host_word(1)\n",
+                ],
+            ),
+            " — ",
+        )
+    }
+    then "a host fn two modules name with two signatures is said at both" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x/x.av",
+                    "export fn host_word(x: int) -> int\n",
+                    "src/y/y.av",
+                    "export fn host_word(x: string) -> int\n",
+                    "src/main.av",
+                    "use x.{host_word}\n\nlet v = host_word(1)\n",
+                ],
+            ),
+            " — `host_word` is left to the host here as `fn(int) -> int`, and in `src/y/y.av` as `fn(string) -> int` — a symbol names one fn / `host_word` is left to the host here as `fn(string) -> int`, and in `src/x/x.av` as `fn(int) -> int` — a symbol names one fn",
+        )
+    }
+    then "a host fn two modules name over two types of one name is said at both" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x/x.av",
+                    "type P = int\nexport fn host_word(x: P) -> int\n",
+                    "src/y/y.av",
+                    "type P = string\nexport fn host_word(x: P) -> int\n",
+                    "src/main.av",
+                    "use x.{host_word}\n\nlet v = host_word(1)\n",
+                ],
+            ),
+            " — `host_word` is left to the host here as `fn(p.x.P) -> int`, and in `src/y/y.av` as `fn(p.y.P) -> int` — a symbol names one fn / `host_word` is left to the host here as `fn(p.y.P) -> int`, and in `src/x/x.av` as `fn(p.x.P) -> int` — a symbol names one fn",
+        )
+    }
+    then "a renamed import" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x.av",
+                    "export fn f() -> int { 1 }\n",
+                    "src/main.av",
+                    "use x.{f as g}\n\nlet v = g()\n",
+                ],
+            ),
+            "f@p/ — ",
+        )
+    }
+    then "a name the prelude and the package both declare, imported, is the package's" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x.av",
+                    "export fn println(s: string) {}\n",
+                    "src/main.av",
+                    "use x.{println}\n\nprintln(\"a\")\n",
+                ],
+            ),
+            "println@p/ — ",
+        )
+    }
+    then "a private fn of a file of the same module is its siblings', read before the prelude's" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                ["src/x.av", "fn println(s: string) {}\n", "src/main.av", "println(\"a\")\n"],
+            ),
+            "println@p/ — ",
+        )
+    }
+}
+
+/// What the program whose entry is the last of `pairs` refuses, over the real prelude as a real program stands, and how
+/// many units it lowers.
+fn refused(pairs: List<string>) -> string {
+    real_prelude_listed()
+    let b = built_from(pairs)
+    "${b.units.length} ${b.refused.map(it.voice.said).join(" / ")}"
+}
+
+spec "program — a definition that refuses" {
+    then "says its own refusal, and a call of it says nothing more" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(["src/main.av", "fn f() -> int { y }\n\nlet v = f()\n"]),
+            "0 `y` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+    then "says it where the read stands in its file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            at_refused(["src/main.av", "fn f() -> int { y }\n\nlet v = f()\n"]),
+            "src/main.av 16-17",
+        )
+    }
+    then "says it where the read stands, the definition not first in its file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            at_refused(["src/main.av", "let a = 1\n\nfn f() -> int { y }\n\nlet v = f()\n"]),
+            "src/main.av 27-28",
+        )
+    }
+    then "a generic that refuses says it once, however many instances are asked" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(
+                [
+                    "src/main.av",
+                    "fn bad<T>(v: T) -> int { nope }\n\nlet a = bad(1)\nlet b = bad(\"s\")\n",
+                ],
+            ),
+            "0 `nope` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+}
+
+/// Where each refusal of the program whose entry is the last of `pairs` stands: its file and its bytes.
+fn at_refused(pairs: List<string>) -> string {
+    let entry = listed_from(pairs).last()!
+    let b = P.program(entry)
+    b
+        .refused
+        .map(
+            (s) -> "${if s.home == null { entry } else { b.homes[s.home!].file.shown() }} ${s.span.from}-${s.span.to}",
+        )
+        .join(" / ")
+}
+
+spec "program — recursion through generics" {
+    then "a generic calling itself at a wider type is refused at the call" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(
+                [
+                    "src/main.av",
+                    "fn wrap<T>(x: T, n: int) -> int { if n == 0 { 0 } else { wrap([x], n - 1) } }\n\nlet v = wrap(1, 3)\n",
+                ],
+            ),
+            "1 `wrap` calls itself at `List<T>`, wider than its own type argument — each instance would want a wider one, without end",
+        )
+    }
+    then "a cycle through two generics, the wider call on the way back, is refused at that call" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(
+                [
+                    "src/main.av",
+                    "fn a<T>(x: T, n: int) -> int { if n == 0 { 0 } else { b(x, n - 1) } }\n\nfn b<T>(x: T, n: int) -> int { a([x], n) }\n\nlet v = a(1, 3)\n",
+                ],
+            ),
+            "2 `a` is called by `b`, which it reaches, at `List<T>`, wider than its own type argument — each instance would want a wider one, without end",
+        )
+    }
+    then "a cycle through two generics, the wider call on the way out, is refused at that call" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(
+                [
+                    "src/main.av",
+                    "fn a<T>(x: T, n: int) -> int { if n == 0 { 0 } else { b([x], n - 1) } }\n\nfn b<T>(x: T, n: int) -> int { a(x, n) }\n\nlet v = a(1, 3)\n",
+                ],
+            ),
+            "3 `b` is called by `a`, which it reaches, at `List<T>`, wider than its own type argument — each instance would want a wider one, without end",
+        )
+    }
+    then "a cycle through two generics at their own types is no recursion to refuse" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(
+                [
+                    "src/main.av",
+                    "fn a<T>(x: T, n: int) -> int { if n == 0 { 0 } else { b(x, n - 1) } }\n\nfn b<T>(x: T, n: int) -> int { a(x, n) }\n\nlet v = a([1], 3)\n",
+                ],
+            ),
+            "2 ",
+        )
+    }
+    then "a generic called at a wider type outside any cycle is no recursion to refuse" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(
+                [
+                    "src/main.av",
+                    "fn one<T>(x: T) -> int { 1 }\n\nfn a<T>(x: T) -> int { one([x]) }\n\nlet v = a(1)\n",
+                ],
+            ),
+            "2 ",
+        )
+    }
+}
+
+spec "program — a field's default" {
+    then "a record literal that leaves a field off lowers its default, declared in another file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/x.av",
+                    "export type D = { a: int = 1, b: int }\n",
+                    "src/main.av",
+                    "use x.{D}\n\nlet v = D { b: 2 }.a\n",
+                ],
+            ),
+            "D@p/~default_a — ",
+        )
+    }
+}
+
+spec "program — a trait's default" {
+    then "is instanced for the type that takes it, called directly and through a `dyn` table" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/main.av",
+                    "trait Sized {\n    fn size() -> int\n    fn twice() -> int { self.size() * 2 }\n}\ntype B = { m: int }\nimpl Sized for B {\n    fn size() -> int { self.m }\n}\nfn t(x: dyn Sized) -> int { x.twice() }\n\nlet n = B { m: 3 }.twice() + t(B { m: 2 })\n",
+                ],
+            ),
+            "Sized@p/::twice<B@p/> t@p/ B@p/::size~dyn<Sized@p/> B@p/::twice~dyn<Sized@p/> B@p/::size — ",
+        )
+    }
+}
+
+spec "program — a payload of a named type another file declares" {
+    then "is laid out as the text the name stands over" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                [
+                    "src/store/store.av",
+                    "export enum Placed {\n    At(path: Path)\n    Unheld\n}\nexport type Path = string\n",
+                    "src/store/disk.av",
+                    "export fn placed(h: string) -> Placed { Placed.At(Path(\"blobs/\${h}\")) }\n",
+                    "src/main.av",
+                    "use store.{placed}\n\nlet p = placed(\"x\")\n",
+                ],
+            ),
+            "placed@p/store — ",
+        )
+    }
+}
+
+/// A trait a module below declares, held as a `dyn` field of a type its module imports it for, and an `impl` of that type
+/// in a sibling file of the type's, which imports nothing: the trait reaches it only through the type's field.
+const DYN_FIELD: List<string> = [
+    "src/store/store.av",
+    "/// What keeps.\nexport trait Store {\n    /// Whether it is aside.\n    fn aside(h: int) -> bool\n\n    /// What it names.\n    fn named(k: int) -> int?\n\n    /// What it holds.\n    fn blob(h: int) -> int?\n}\n\nexport type Mem = { n: int }\n\nimpl Store for Mem {\n    fn aside(h: int) -> bool { h > self.n }\n    fn named(k: int) -> int? { k }\n    fn blob(h: int) -> int? { h }\n}\n",
+    "src/engine.av",
+    "use store.{Store}\n\nexport type Engine = { store: dyn Store, n: int }\n",
+    "src/frontier.av",
+    "impl Engine {\n    fn kept() -> List<int> { [k for k in [1, 2] if !self.store.aside(k)] }\n    fn found(key: int) -> int? { self.store.blob(self.store.named(key)?) }\n}\n",
+]
+
+/// What a program over `DYN_FIELD` lowers, its package spelled `at`: each method through the `dyn` table, nothing refused.
+fn dyn_field_units(at: string) -> string {
+    "Engine@${at}/::kept Engine@${at}/::found Mem@${at}/store::aside~dyn<Store@${at}/store> Mem@${at}/store::named~dyn<Store@${at}/store> Mem@${at}/store::blob~dyn<Store@${at}/store> Mem@${at}/store::aside Mem@${at}/store::named Mem@${at}/store::blob — "
+}
+
+/// The package `name` listed as the files `pairs` writes, each buffered where it stands.
+fn beside_listed(name: string, pairs: List<string>) {
+    let written = files(pairs)
+    for f in written { ctx.engine.buffered(EnginePlace.Package(name).at(f.path), f.text) }
+    AvraPackage { name: name }.list(AvraSources { root: "src", paths: written.map(it.path) })
+}
+
+spec "program — a `dyn` field's trait, declared a module below" {
+    then "a sibling file's `impl` of the holding type reads every method the trait declares" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            units_built(
+                DYN_FIELD
+                    .concat(
+                        [
+                            "src/main.av",
+                            "use engine.{Engine}\nuse store.{Mem}\n\nlet e = Engine { store: Mem { n: 1 }, n: 2 }\nlet a = e.kept()\nlet b = e.found(3)\n",
+                        ],
+                    ),
+            ),
+            dyn_field_units("p"),
+        )
+    }
+    then "so does it where the trait's package is the program's dependency" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        beside_listed("@q.eng", DYN_FIELD)
+        same(
+            units_built(
+                [
+                    "src/main.av",
+                    "use @q.eng.engine.{Engine}\nuse @q.eng.store.{Mem}\n\nlet e = Engine { store: Mem { n: 1 }, n: 2 }\nlet a = e.kept()\nlet b = e.found(3)\n",
+                ],
+            ),
+            dyn_field_units("@q.eng"),
+        )
+    }
+    then "so does it where the dependency names its own module by its package" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        beside_listed("@q.eng", DYN_FIELD.map(it.replace("use store.", "use @q.eng.store.")))
+        same(
+            units_built(
+                [
+                    "src/main.av",
+                    "use @q.eng.engine.{Engine}\nuse @q.eng.store.{Mem}\n\nlet e = Engine { store: Mem { n: 1 }, n: 2 }\nlet a = e.kept()\nlet b = e.found(3)\n",
+                ],
+            ),
+            dyn_field_units("@q.eng"),
+        )
+    }
+}
+
+/// A file of the package the program below never reaches: a name declared twice, and a read nothing defines.
+const UNREACHED: List<string> = [
+    "src/broken.av",
+    "fn g() -> int { 1 }\n\nfn g() -> int { 2 }\n\nfn h() -> int { nope }\n",
+]
+
+spec "program — its own source, reached or not" {
+    then "a file of its package it never reaches refuses it, once for each mistake" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(UNREACHED.concat(["src/main.av", "fn f() -> int { 1 }\n\nlet v = f()\n"])),
+            "1 `g` is declared twice in this file — a name is one declaration / `nope` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+    then "a file of a package it depends on, never reached, refuses it nothing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        beside_listed("@q.dep", UNREACHED.concat(["src/lib.av", "export fn f() -> int { 1 }\n"]))
+        same(refused(["src/main.av", "use @q.dep.lib.{f}\n\nlet v = f()\n"]), "1 ")
+    }
+    then "a check of the package still refuses that file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = built_from(
+            UNREACHED.concat(["src/main.av", "fn f() -> int { 1 }\n\nlet v = f()\n"]),
+        )
+        same(
+            P.checked().map(it.voice.said).join(" / "),
+            "`g` is declared twice in this file — a name is one declaration / `nope` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+    then "an item of a file it reaches, which it never asks, refuses it all the same" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(
+                [
+                    "src/lib.av",
+                    "export fn f() -> int { 1 }\n\nfn g() -> int { 1 }\n\nfn g() -> int { 2 }\n",
+                    "src/main.av",
+                    "use lib.{f}\n\nlet v = f()\n",
+                ],
+            ),
+            "1 `g` is declared twice in this file — a name is one declaration",
+        )
+    }
+    then "a name it asks, declared twice, still refuses it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            refused(
+                [
+                    "src/lib.av",
+                    "export fn g() -> int { 1 }\n\nexport fn g() -> int { 2 }\n",
+                    "src/main.av",
+                    "use lib.{g}\n\nlet v = g()\n",
+                ],
+            ),
+            "1 `g` is declared twice in this file — a name is one declaration",
+        )
+    }
+}
+
+/// What the program is refused for whose entry takes `num` of the file `lib` of the package `home` and gives it to a name.
+fn refused_for(home: string, lib: string) -> List<string> {
+    real_prelude_listed()
+    let entry = [
+        "src/main.av",
+        "use ${if home == P.name { "" } else { "${home}." }}lib.{num}\n\nlet v = num()\n",
+    ]
+    let written = ["src/lib.av", lib]
+    let beside = home != P.name
+    if beside { beside_listed(home, written) }
+    P.program_refused(listed_from(if beside { entry } else { written.concat(entry) }).last()!)
+}
+
+/// What each stage refuses of a file declaring `num`, and what is then said: a name kept by the language, one nothing
+/// closes, a name nothing defines, one a body never sees, and two types that cannot be one.
+const REFUSED_FILES: Map<string, string> = {
+    "cannot stand as a name": "export fn num() -> int {\n    let table = 3\n    table\n}\n",
+    "expected": "export fn num() -> int { 3 }\n}\n",
+    "`nope` is not defined": "export fn num() -> int { nope }\n",
+    "a fn body sees declarations": "let top = 3\n\nexport fn num() -> int { top }\n",
+    "cannot be one": "export fn num() -> int { \"a\" }\n",
+}
+
+spec "program — a file it reaches that is refused" {
+    then "says so at every stage, whichever package the file is of" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            [r for home in [P.name, "@q.dep", "@std.dep"] for words, lib in REFUSED_FILES for said in [refused_for(home, lib)] for r in ["${home}, ${words}: ${said.join(" / ")}"] if !said.any(it.contains(words))]
+                .join("\n"),
+            "",
+        )
+    }
+    then "so does a file of a package it reaches whose items cannot be told apart, though nothing reaches that file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        beside_listed(
+            "@q.dep",
+            [
+                "src/lib.av",
+                "export fn f() -> int { 1 }\n",
+                "src/torn.av",
+                "fn g() -> int { 1 }\n}\n",
+            ],
+        )
+        let entry = listed_from(["src/main.av", "use @q.dep.lib.{f}\n\nlet v = f()\n"]).last()!
+        same("${P.program_refused(entry).filter(it.contains("src/torn.av")).length}", "1")
+    }
+    then "a body that does not read, in a file it reaches and an item it never asks, refuses it nothing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        beside_listed(
+            "@q.dep",
+            [
+                "src/lib.av",
+                "export fn f() -> int { 1 }\n\nfn g() -> int {\n    let table = 3\n    table\n}\n",
+            ],
+        )
+        let entry = listed_from(["src/main.av", "use @q.dep.lib.{f}\n\nlet v = f()\n"]).last()!
+        same(P.program_refused(entry).join(" / "), "")
+    }
+    then "what is said beside a program and is not its own never has it worked out whole: it stands, and only `program` files its calls" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        beside_listed("@q.dep", ["src/lib.av", "export fn f() -> int { 1 }\n\nfn g() -> int {\n    let table = 3\n    table\n}\n"])
+        let entry = listed_from(["src/main.av", "use @q.dep.lib.{f}\n\nlet v = f()\n"]).last()!
+        let whole = () -> ctx.engine.worked().filter(it.ends_with("AvraPackage.resolved")).length
+        let said = P.program_refused(entry).length
+        let asked = whole()
+        let _ = P.program(entry)
+        same("${said} ${asked} ${whole() > 0}", "0 0 true")
+    }
+    then "no code is made around a value whose type is not known, whatever is said elsewhere" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = listed_from(
+            [
+                "src/lib.av",
+                "export fn num() -> int { 3 }\n}\n",
+                "src/main.av",
+                "use lib.{num}\n\nlet v = num()\n",
+            ],
+        )
+            .last()!
+        same("${P.entry_piece(entry).lowered.refused.length}", "1")
+    }
+}
+
+spec "program — a record read through a module it never imports" {
+    then "a field after one of a record of no fields reads where the fields before it end" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            built_from(
+                [
+                    "src/settings/settings.av",
+                    "export type U = {}\n\nexport type D = { a: bool, b: int?, c: int }\n\nexport type S = { user: U, debug: D }\n\nexport fn s() -> S { S { user: U {}, debug: D { a: true, b: null, c: 3 } } }\n",
+                    "src/main.av",
+                    "use settings.{s}\n\nfn read() -> int {\n    let x = s().debug\n    x.c\n}\n\nlet v = read()\n",
+                ],
+            )
+                .refused
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+    then "two same-named statics in another file each read their own body" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        let b = built_from(
+            [
+            "src/q.av",
+            "export type A<T> = { v: T }\n\nexport type B<T> = { v: T }\n\nimpl A<T> {\n    static fn zero() -> int {\n        let xs: List<T> = []\n        xs.length\n    }\n}\n\nimpl B<T> {\n    static fn zero() -> int { 0 }\n}\n",
+            "src/main.av",
+            "let a = A<int>.zero()\nlet b = B.zero()\na + b\n",
+            ],
+        )
+        let zeros = b.units.filter(it.symbol.member == "zero").length
+        same("${b.refused.length} ${zeros}", "0 2")
+    }
+}

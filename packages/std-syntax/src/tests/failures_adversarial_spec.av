@@ -1,0 +1,75 @@
+// Attacks on failures(): degenerate grammars, an operator fold, examples held to their exact place, and words that
+// name a place no rule has.
+use @std.test.{facts, same}
+use failures.{SyntaxFailure}
+use parser.{SyntaxParser}
+use pattern.{run, whitespace}
+use shape.{fold, left, ref, shape}
+use syntax.{rule, say, syntax, token}
+
+/// One rule of one literal.
+syntax Fa {
+    start: top
+    rule top { shape: shape { "x" } }
+}
+
+/// A start that may be empty.
+syntax Fb {
+    start: top
+    token space { pattern: whitespace(), trivia: true }
+    rule top { shape: shape { "x"* } }
+}
+
+/// An operator fold.
+syntax Fc {
+    start: sum
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule sum { shape: fold(ref(atom), [left(["+"])]) }
+    rule atom { shape: shape { number | "(" sum ")" } }
+}
+
+const FA: SyntaxParser = Fa.compiled()
+const FB: SyntaxParser = Fb.compiled()
+const FC: SyntaxParser = Fc.compiled()
+
+/// A failure as one line: its rule, what it expected, and whether an input fails there.
+fn line(f: SyntaxFailure) -> string { "${f.rule}: ${f.expected.join(" ")}${if f.example == null { " — no example" } else { "" }}" }
+
+/// Whether each failure's example fails at that failure's own place.
+fn exact(p: SyntaxParser, failures: List<SyntaxFailure>) -> bool {
+    failures
+        .all(
+            (f) -> f.example != null &&
+                p
+                    .met(f.example!)
+                    .any(
+                        (m) -> p.names[m.rule] == f.rule &&
+                            m.expected.map(p.lexicon.names[it]) == f.expected,
+                    ),
+        )
+}
+
+spec "syntax failures() — attacks" {
+    given "degenerate grammars" {
+        then "one literal: it, and the end" {
+            same(FA.failures(Fa).map(line).join(" | "), "top: \"x\" | top: end")
+        }
+        then "a start that may be empty fails only past its end" {
+            same(FB.failures(Fb).map(line).join(" | "), "top: end")
+        }
+    }
+    given "an operator fold" {
+        then "an operand after an operator, inside a group, and the group's close" {
+            same(
+                FC.failures(Fc).map(line).join(" | "),
+                "atom: \"(\" number | atom: \")\" | sum: end",
+            )
+        }
+    }
+    given "examples" {
+        then "each fails at its own place, not merely somewhere" {
+            facts({"one literal": exact(FA, FA.failures(Fa)), "a fold": exact(FC, FC.failures(Fc))})
+        }
+    }
+}

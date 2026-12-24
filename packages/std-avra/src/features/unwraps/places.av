@@ -1,0 +1,103 @@
+//! WHAT A NULLABLE HOLDS, AS A PLACE: `!` and `?.` are steps on the path a write goes along, so a write through one lands
+//! in the place itself, never in a value taken out of it.
+use @std.ir.{Layout}
+use @std.syntax.{SyntaxType}
+use avra.{AvraStep}
+use features.unwraps.lowers.{AvraLowering as UnwrapsLowering}
+use layouts.{avra_layout}
+use lowers.{AvraLowering, AvraPlace, AvraPrefix, AvraStepTaken}
+use type_reads.{AvraLowering as TypeReadsLowering, held_type}
+
+/// Where a pair keeps what it holds, past its flag.
+const PAIR_HELD: int = 1
+
+/// Whether the step `s` reaches into what a nullable holds: a `!`, or a `?.` before the member it names.
+export fn reaches_held(s: AvraStep) -> bool { s.forced() != null || s.asked() != null }
+
+export impl AvraLowering {
+    /// The type of the place the step `s` is taken on, which stands as a `t`: what `t` holds where the step reaches into it.
+    fn stepped_from(t: SyntaxType, s: AvraStep) -> SyntaxType { if reaches_held(s) { held_type(self.shape_seen(t)) } else { t } }
+
+    /// The place of what the nullable at `at` holds, its box opened there already where it rides one: asked for once more as
+    /// the write reaches it, trapping at `e` where it is gone; opened as a box of its own where `opening` and it is one. `at`
+    /// itself, where it is no nullable.
+    fn held_place(e: int, at: AvraPlace, opening: bool) -> AvraPlace? {
+        let seen = self.shape_seen(at.t)
+        if !seen.nullable() { return at }
+        let held = held_type(seen)
+        let l? = avra_layout(at.t, self.laying) else {
+            let _ = self.unlaid_at(e, at.t)
+            return null
+        }
+        let v = if l.pointer() { at.box } else { self.place_value(e, at, l) }
+        if v == null { return null }
+        self.void_unless(self.present(v!, true), (cx) -> cx.trapped_at(e))
+        if l.pointer() { return AvraPlace { box: at.box, t: held } }
+        let inside = self.inside(at, l) with { t: held, stated: false }
+        let own? = avra_layout(held, self.laying) else {
+            let _ = self.unlaid_at(e, held)
+            return null
+        }
+        if opening && own.pointer() { self.box_opened(inside, own) } else { inside }
+    }
+
+    /// The place the prefix `p` names, as `place_along` walks it.
+    fn prefix_place(p: AvraPrefix, opening: bool) -> AvraPlace? {
+        let at? = self.place_along(p.root, p.steps, opening || p.held) else { return null }
+        if p.held { self.held_place(p.steps.last() ?? p.root, at, opening) } else { at }
+    }
+
+    /// How many `!` the path of the steps `taken` ends with, what they lead to written whole.
+    fn unwraps_last(taken: List<AvraStepTaken>) -> int {
+        taken.fold(0, (n, t) -> if self.unwraps(t) { n + 1 } else { 0 })
+    }
+
+    /// Whether `at`, where the path from the node `root` starts, is the very box its reader was handed: no cell keeps it, and
+    /// no `state` does, so no other box can stand for it.
+    fn handed_box(root: int, at: AvraPlace) -> bool {
+        at.cell == null && (!self.names_only(root) || self.shared_named(root) == null)
+    }
+
+    /// The place a value written whole past the unwrap `e` lands in, the nullable standing at `at`, no box opened yet: where
+    /// the nullable stands, where what it holds rides a box; in the cells of its own box, opened, where that keeps it flat —
+    /// `at` itself where the box is `lent`. It traps at `e` where the nullable is absent.
+    fn held_whole(e: int, at: AvraPlace, lent: bool) -> AvraPlace? {
+        let seen = self.shape_seen(at.t)
+        let held = if seen.nullable() { held_type(seen) } else { at.t }
+        let l? = avra_layout(at.t, self.laying) else {
+            let _ = self.unlaid_at(e, at.t)
+            return null
+        }
+        let own? = avra_layout(held, self.laying) else {
+            let _ = self.unlaid_at(e, held)
+            return null
+        }
+        if lent && own.pointer() { return self.unplaced(e) }
+        if !seen.nullable() { return at }
+        let v? = if lent { at.box } else { self.place_value(e, at, l) } else { return null }
+        self.void_unless(self.present(v, true), (cx) -> cx.trapped_at(e))
+        when {
+            !l.pointer() || own.pointer() -> self.inside(at, l) with { t: held, stated: false }
+            lent -> AvraPlace { box: at.box, t: held }
+            _ -> AvraPlace { box: self.box_opened(at, l).box, t: held }
+        }
+    }
+}
+
+impl AvraLowering {
+    /// Whether the step `t` is a `!`.
+    fn unwraps(t: AvraStepTaken) -> bool { AvraStep { tree: self.file.meant.tree, at: t.node }.forced() != null }
+
+    /// Where the nullable at `at`, laid out `l` and riding no box, keeps what it holds: past a pair's flag, or in the one cell
+    /// that says both.
+    fn inside(at: AvraPlace, l: Layout) -> AvraPlace {
+        match l {
+            .Maybe(_) -> when {
+                at.cell != null -> at with { parts: at.parts.concat([PAIR_HELD]) }
+                l.one_cell() -> at with { within: l }
+                _ -> at with { at: at.at + Layout.Truth.cells(), within: null }
+            },
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> at,
+        }
+    }
+}

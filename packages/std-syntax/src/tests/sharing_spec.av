@@ -1,0 +1,60 @@
+// A constraint's left shares its members with its right: a part spread into a made value says what is open in it, by the
+// members both hold.
+use @std.test.{all_of, same}
+use notation.{constraint}
+use pattern.{run, whitespace}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+use terms.{SyntaxMember, SyntaxTypeFacts}
+use types.{SyntaxHead, SyntaxType, text_type}
+
+syntax Boxed {
+    start: made
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule made {
+        shape: shape { "{" part* "}" }
+        plays: ["made"]
+        types: [constraint { it = Pair<A, B> }]
+    }
+    rule part { shape: shape { ".." spread:value }, types: [constraint { spread ..= made }] }
+    rule value { shape: shape { name:word }, refers: ["name"], types: [constraint { it = name }] }
+}
+
+/// The members a value of the type `t` is read by, each its type: of a pair, of a record of one of its members, and of a
+/// record of a member no pair holds.
+fn members_of(t: string) -> Map<string, string> {
+    match t {
+        "Pair" -> {"left": "fn<Pair<'a, 'b>, 'a>", "right": "fn<Pair<'a, 'b>, 'b>"},
+        "Half" -> {"left": "fn<Half, bool>"},
+        "Other" -> {"far": "fn<Other, bool>"},
+        _ -> {},
+    }
+}
+
+/// The pair `text` makes, the names it spreads typed as `outside` says, and how many clashes it is refused for.
+fn made(text: string, outside: Map<string, string>) -> string {
+    let facts = SyntaxTypeFacts {
+        members: (t: SyntaxHead, n: string) -> [SyntaxMember { ty: text_type(m!, []), property: true } for m in [members_of(t.name()).get(n)] if m != null],
+        member_names: (t: SyntaxHead) -> members_of(t.name()).keys(),
+    }
+    let t = Boxed.compiled().parsed(text)
+    let named = (n: string) -> if outside.has(n) { text_type(outside.get(n)!, []) } else { null }
+    let s = t.typed_with(Boxed.scoping(), Boxed.typing(), named, facts)
+    "${s.type_of(t.root())} ${s.misses.length}"
+}
+
+spec "sharing — a part's members are the made value's, by name" {
+    then "a value of its own type says all of it" { same(made("{ ..p }", {"p": "Pair<int, bool>"}), "Pair<int, bool> 0") }
+    then "a value of another type says the members both hold, and the rest stays open" {
+        all_of(
+            [
+                same(made("{ ..h }", {"h": "Half"}), "Pair<bool, '_> 0"),
+                same(made("{ ..o }", {"o": "Other"}), "Pair<'_, '_> 0"),
+            ],
+        )
+    }
+    then "a member that cannot be one is left as it was, and the others are shared" {
+        same(made("{ ..h ..p }", {"h": "Half", "p": "Pair<int, string>"}), "Pair<bool, string> 0")
+    }
+}

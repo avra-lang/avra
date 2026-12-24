@@ -1,0 +1,71 @@
+//! WHAT MAY READ A DECLARATION OF THE PROGRAM, told by words before anything is resolved. A row of the runtime reads one, and
+//! code comes to it by naming the row, or a fn that comes to it, so a definition holding none of those words reads none and
+//! is asked no more. Each package's words stand on those of the packages it imports.
+use @std.engine.marks.{least, question, whole}
+use @std.ir.{Reach, rt_sigs}
+use @std.syntax.{SyntaxTree}
+use items.{AvraFace, AvraItemKind, AvraSourceFile}
+use names.{names_in}
+use package.{AvraDefiner, AvraPackage, AvraPart, part_of}
+
+/// The word of code its caller need not name: a method, a type's default, what a mark gathers. No name is spelled so.
+const UNNAMED: string = "*"
+
+/// The rows of the runtime that read a declaration.
+@question
+fn lookup_rows() -> List<string> { [r.name for r in rt_sigs() if r.reach == Reach.Lookup] }
+
+export impl AvraPackage {
+    /// Whether the words of the definition `d` of this package let it come to a row that reads a declaration.
+    fn may_look_up(d: AvraDefiner) -> bool {
+        let by = self.lookup_words(part_of(d.file.path()))
+        by.contains(UNNAMED) || self.definition_texts(d).any((x) -> self.text_names(x).any(by.contains))
+    }
+
+    /// The words by which code of the part `part` of this package, or what it imports, comes to a row that reads a
+    /// declaration: `UNNAMED` alone where some of it is reached with no word said.
+    @least
+    fn lookup_words(part: AvraPart) -> List<string> {
+        let files = self.written_in(part)
+        let own = if part == AvraPart.Tests { self.lookup_words(AvraPart.Package) } else { [] }
+        let beneath = self
+            .packages_imported(files)
+            .filter(it != self.name)
+            .flat_map((p) -> AvraPackage { name: p }.lookup_words(AvraPart.Package))
+        mut fresh = lookup_rows().concat(own).concat(beneath).distinct()
+        mut said: Map<string, bool> = {}
+        while !fresh.is_empty() {
+            if fresh.contains(UNNAMED) { return [UNNAMED] }
+            for n in fresh { said.set(n, true) }
+            let now = fresh
+            fresh = files.flat_map((f) -> self.words_saying(f, now)).distinct().filter((n) -> !said.has(n))
+        }
+        said.keys()
+    }
+
+    /// The words by which code is reached that says one of `words` in the file `file`.
+    @question
+    @whole("a file's text is searched once for all of them")
+    fn words_saying(file: AvraSourceFile, words: List<string>) -> List<string> {
+        let text = self.text(file)
+        if !words.any(text.contains) { return [] }
+        let faces = self.item_faces(file)
+        [n for at, p in self.pieces(file) if says(p.tree, words) for f in faces[at] for n in reached_by(f, words)].distinct()
+    }
+}
+
+/// Whether the code of `t` holds one of `words`, its comments apart.
+fn says(t: SyntaxTree, words: List<string>) -> bool {
+    t.written_in(0, t.count()).any((e) -> names_in(t.token_text(t.place(e))).any(words.contains))
+}
+
+/// The words by which what the face `f` declares is reached, saying one of `words`: its name, where nothing else reaches it.
+fn reached_by(f: AvraFace, words: List<string>) -> List<string> {
+    if f.annotated { return [UNNAMED] }
+    match f.declared.kind {
+        .Fn or .Const -> [f.declared.name ?? UNNAMED],
+        .Use -> f.brings.filter((n) -> words.contains(f.import?.original(n) ?? n)),
+        .Statement -> [],
+        .Type or .Enum or .Trait or .Impl or .Component or .Collect or .Instance or .Context or .Grammar or .State -> [UNNAMED],
+    }
+}

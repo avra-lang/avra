@@ -1,0 +1,224 @@
+//! THE RULES AS ONE MACHINE: an augmented transition network, derived from the resolved steps — states joined by token
+//! edges, empty edges and rule calls (a call goes to the rule's start and returns to the state after it). Prediction
+//! simulates it on the real tokens (ALL(*), FRONT_END §21), so a choice reads exactly as far as its branches differ.
+use lexicon.{SyntaxTokenId}
+use set.{SyntaxSet}
+use steps.{SyntaxRuleId, SyntaxStep}
+
+/// An edge: what it reads — a token kind, `EMPTY`, or a rule call (`CALL` less the rule) — and where it goes; for a
+/// call, `to` is the state the call returns to.
+export type SyntaxEdge = { reads: int, to: int }
+
+/// The network: each state's edges; whether each reads a token; the rule each rule's stop state ends, -1 for another;
+/// each rule's start and the states its callers return to; and each decision's branches, as the state each begins at.
+export type SyntaxAtn = {
+    edges: List<List<SyntaxEdge>>,
+    reading: List<bool>,
+    stop_of: List<int>,
+    starts: List<int>,
+    returns: List<List<int>>,
+    decisions: List<List<int>>,
+    /// Whether each decision is an ordered choice, by the decision's number.
+    orders: List<bool>,
+    /// The state each call returns to, by the call's number.
+    backs: List<int>,
+    /// How many token kinds the network reads: a step table's row.
+    kinds: int,
+    /// The rule each state is part of.
+    owners: List<int>,
+}
+
+/// An edge that reads nothing.
+export const EMPTY: int = -1
+
+/// Where a call edge's rule is coded: `CALL - rule`.
+export const CALL: int = -2
+
+/// A network under construction.
+type SyntaxWiring = { edges: List<List<SyntaxEdge>>, decisions: List<List<int>>, orders: List<bool>, returns: List<List<int>>, backs: List<int>, owners: List<int>, owner: int }
+
+/// The network of `rules`, `start` the rule a parse begins at, whose stop reads `end` — the end of the input, which goes
+/// on reading it, so a configuration that ended the input stays alive.
+export fn atn_of(rules: List<SyntaxStep>, start: SyntaxRuleId, end: SyntaxTokenId) -> SyntaxAtn {
+    mut w = SyntaxWiring {
+        edges: [],
+        decisions: [],
+        orders: [],
+        returns: [[] for _r in rules],
+        backs: [],
+        owners: [],
+        owner: -1,
+    }
+    let starts = [w.state() for _r in rules]
+    let stops = [w.state() for _r in rules]
+    for r, rule in rules.enumerate() {
+        w.owner = r
+        w.owners[starts[r]] = r
+        w.owners[stops[r]] = r
+        w.edge(w.wired(rule, starts[r]), EMPTY, stops[r])
+    }
+    if start < stops.length {
+        let done = w.reading(stops[start], end)
+        w.edge(done, end, done)
+    }
+    mut stop_of = [-1 for _s in w.edges]
+    for r, s in stops.enumerate() { stop_of[s] = r }
+    SyntaxAtn {
+        edges: w.edges,
+        reading: w.edges.map((es) -> es.any(it.reads >= 0)),
+        stop_of: stop_of,
+        starts: starts,
+        returns: w.returns,
+        decisions: w.decisions,
+        orders: w.orders,
+        backs: w.backs,
+        kinds: end + 1,
+        owners: w.owners,
+    }
+}
+
+impl SyntaxWiring {
+    /// A new state; its place.
+    mut fn state() -> int {
+        self.edges.push([])
+        self.owners.push(self.owner)
+        self.edges.length - 1
+    }
+
+    /// An edge from `from` reading `reads` to `to`.
+    mut fn edge(from: int, reads: int, to: int) { self.edges[from].push(SyntaxEdge { reads: reads, to: to }) }
+
+    /// The states `step` makes from `from`, each part wired once; where it ends. A decision's branch begins are filed
+    /// at its number.
+    mut fn wired(step: SyntaxStep, from: int) -> int {
+        match step {
+            .Token(id) -> self.reading(from, id),
+            .Rule(id, call) -> {
+                let back = self.state()
+                self.edge(from, CALL - id, back)
+                self.returns[id].push(back)
+                while self.backs.length <= call { self.backs.push(-1) }
+                self.backs[call] = back
+                back
+            },
+            .Seq(items, _follows) -> {
+                mut at = from
+                for item in items { at = self.wired(item, at) }
+                at
+            },
+            .Choice(branches, _firsts, _empty, ordered, decision) -> {
+                let end = self.state()
+                mut begins: List<int> = []
+                for b in branches {
+                    let begin = self.state()
+                    self.edge(from, EMPTY, begin)
+                    begins.push(begin)
+                    self.edge(self.wired(b, begin), EMPTY, end)
+                }
+                if decision >= 0 { self.filed(decision, begins, ordered) }
+                end
+            },
+            .Many(item, _first) -> {
+                let turn = self.state()
+                let exit = self.state()
+                self.edge(from, EMPTY, turn)
+                self.edge(turn, EMPTY, exit)
+                self.repeated(item, turn, exit)
+                exit
+            },
+            .Label(_id, item) -> self.wired(item, from),
+            .Maybe(item, _first) -> {
+                let end = self.state()
+                self.edge(from, EMPTY, end)
+                self.edge(self.wired(item, from), EMPTY, end)
+                end
+            },
+            .Sep(item, _first, between, ended) -> {
+                let begin = self.state()
+                let end = self.state()
+                self.edge(from, EMPTY, begin)
+                self.edge(from, EMPTY, end)
+                let one = self.wired(item, begin)
+                self.edge(one, EMPTY, end)
+                let parted = self.reading_any(one, between)
+                self.edge(parted, EMPTY, begin)
+                if ended { self.edge(parted, EMPTY, end) }
+                end
+            },
+            .Fold(operand, _rule, tiers, _right, joins) -> {
+                let begin = self.state()
+                self.edge(from, EMPTY, begin)
+                let one = self.wired(operand, begin)
+                for k, tier in tiers.enumerate() {
+                    if tier >= 0 { self.edge(one, k, begin) }
+                }
+                for j in joins {
+                    self
+                        .edge(
+                            self.read_all(one, j.kinds.take(j.kinds.length - 1)),
+                            j.kinds.last()!,
+                            begin,
+                        )
+                }
+                one
+            },
+        }
+    }
+
+    /// `item` repeated from `turn`, leaving at `exit`: a pass that matches nothing ends the loop, as a parse ends it, so
+    /// the empty branch of an optional item goes to `exit` — never round again, which would read as the item itself.
+    mut fn repeated(item: SyntaxStep, turn: int, exit: int) {
+        if !item.optional() { return self.edge(self.wired(item, turn), EMPTY, turn) }
+        mut begins: List<int> = []
+        for b in item.parts() {
+            let begin = self.state()
+            self.edge(turn, EMPTY, begin)
+            begins.push(begin)
+            self.edge(self.wired(b, begin), EMPTY, if b.nothing() { exit } else { turn })
+        }
+        if item.decision() >= 0 { self.filed(item.decision(), begins, item.ordered_choice()) }
+    }
+
+    /// Decision `d`'s branch begins, filed at its place; whether the choice is ordered.
+    mut fn filed(d: int, begins: List<int>, ordered: bool) {
+        while self.decisions.length <= d { self.decisions.push([]) }
+        while self.orders.length <= d { self.orders.push(false) }
+        self.decisions[d] = begins
+        self.orders[d] = ordered
+    }
+
+    /// A new state `from` reaches by reading the token `kind`.
+    mut fn reading(from: int, kind: int) -> int {
+        let to = self.state()
+        self.edge(from, kind, to)
+        to
+    }
+
+    /// A new state `from` reaches by reading any token of `kinds`.
+    mut fn reading_any(from: int, kinds: SyntaxSet) -> int {
+        let to = self.state()
+        for k in kinds.members() { self.edge(from, k, to) }
+        to
+    }
+
+    /// A new state `from` reaches by reading each token of `kinds` in turn.
+    mut fn read_all(from: int, kinds: List<int>) -> int {
+        mut at = from
+        for k in kinds { at = self.reading(at, k) }
+        at
+    }
+
+}
+
+impl SyntaxAtn {
+    /// A print of the network: every edge folded in order, so two grammars share one only where their networks are one.
+    fn print() -> int {
+        mut h = self.edges.length
+        for s, es in self.edges.enumerate() {
+            for e in es { h = (h * 1000003 + s * 7919 + (e.reads + 3) * 31 + e.to) % 1099511627689 }
+        }
+        for ordered in self.orders { h = (h * 1000003 + if ordered { 1 } else { 2 }) % 1099511627689 }
+        h
+    }
+}
+

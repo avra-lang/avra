@@ -1,0 +1,131 @@
+// A spill lets go of the reads of every answer a process learned, where the store keeps their
+// record apart, and reads them back from that record when the frontier is kept. Separate stores
+// over one directory stand in for separate processes.
+use @std.io.{list_dir}
+use @std.text.{parse_int}
+use @std.time.{stamp}
+use answer_record.{question}
+use disk_store.{disk_store_at}
+use query_engine.{QueryDefinition, QueryEngine, query_engine}
+
+/// What `name` answers about `argument`, asked as this binary asks it.
+fn asked(e: QueryEngine, name: string, argument: string) -> string {
+    e
+        .answer_to(question(name, e.definitions.get().get(name)!.code_hash, argument.bytes()))
+        .copied()
+        .text() ?? ""
+}
+
+/// `text` reads a path's text out of the world; `length` counts it, each run counted in `runs`;
+/// `both` adds two paths' lengths; `spilling` asks for a spill while it is open, saying in `inside`
+/// how many answers had spilled then.
+fn binary(world: Map<string, string>, runs: Cell<int>, inside: Cell<int>) -> List<QueryDefinition> {
+    [
+        QueryDefinition {
+            query_name: "text",
+            code_hash: "c1",
+            is_input: true,
+            compute: (_e, a) -> (world.get(a.text() ?? "") ?? "").bytes(),
+        },
+        QueryDefinition {
+            query_name: "length",
+            code_hash: "c1",
+            is_input: false,
+            compute: (e, a) -> {
+                runs.set(runs.get() + 1)
+                "${asked(e, "text", a.text() ?? "").length}".bytes()
+            },
+        },
+        QueryDefinition { query_name: "both", code_hash: "c1", is_input: false, compute: both_of },
+        QueryDefinition {
+            query_name: "spilling",
+            code_hash: "c1",
+            is_input: false,
+            compute: (e, a) -> {
+                let first = asked(e, "length", a.text() ?? "")
+                e.spilled()
+                inside.set(e.spilled_count())
+                first.bytes()
+            },
+        },
+    ]
+}
+
+fn both_of(e: QueryEngine, a: Bytes) -> Bytes {
+    let paths = (a.text() ?? "").split(",")
+    "${(parse_int(asked(e, "length", paths[0])) ?? 0) + (parse_int(asked(e, "length", paths[1])) ?? 0)}"
+        .bytes()
+}
+
+fn world() -> Map<string, string> {
+    let w: Map<string, string> = {"a": "abc", "b": "wxyz"}
+    w
+}
+
+fn fresh(label: string) -> string { "/tmp/avra-spill/${stamp()}-${label}" }
+
+/// A process and what it answered and counted.
+type Ran = { engine: QueryEngine, answer: string, runs: int, inside: int }
+
+/// One process over the store at `directory`: asks `name` of `argument`, spills when `spill` says,
+/// asks it again, leaves its frontier and publishes.
+fn ran(directory: string, name: string, argument: string, spill: bool) -> Ran {
+    let runs = Cell.new(0)
+    let inside = Cell.new(-1)
+    let store = disk_store_at(directory)
+    let engine = query_engine(store, binary(world(), runs, inside))
+    let first = asked(engine, name, argument)
+    if spill { engine.spilled() }
+    let again = asked(engine, name, argument)
+    engine.frontier_kept()
+    let _ = store.saved()
+    Ran {
+        engine: engine,
+        answer: if first == again { again } else { "${first} then ${again}" },
+        runs: runs.get(),
+        inside: inside.get(),
+    }
+}
+
+/// The frontier files the process left in `directory`, by name: a name is the hash of its octets.
+fn frontier_names(directory: string, e: QueryEngine) -> List<string> {
+    [name for name in list_dir(directory) catch [] if name.starts_with("frontier-${e.print()}.")]
+}
+
+spec "query engine — spilled answers" {
+    given "a spill between two asks of one question" {
+        then "both answers under the root spill, the root keeps its reads, and no answer runs twice" {
+            let r = ran(fresh("once"), "both", "a,b", true)
+            "${r.answer} ${r.runs} ${r.engine.spilled_count()}" == "7 2 2"
+        }
+    }
+    given "two processes alike but for a spill" {
+        then "they leave frontier files of the same names, each name the hash of its octets" {
+            let kept = fresh("kept")
+            let spilt = fresh("spilt")
+            let plain = ran(kept, "both", "a,b", false)
+            let spilling = ran(spilt, "both", "a,b", true)
+            let a = frontier_names(kept, plain.engine)
+            let b = frontier_names(spilt, spilling.engine)
+            !a.is_empty() && a.join(",") == b.join(",")
+        }
+        then "the process after the spilling one works nothing out" {
+            let directory = fresh("warm")
+            let _ = ran(directory, "both", "a,b", true)
+            let warm = ran(directory, "both", "a,b", false)
+            warm.answer == "7" && warm.engine.worked_count() == 0
+        }
+    }
+    given "a spill asked while a question is open" {
+        then "nothing spills until the question closes, and then it is paid" {
+            let r = ran(fresh("open"), "spilling", "a", false)
+            r.answer == "3" && r.inside == 0 && r.engine.spilled_count() > 0
+        }
+    }
+    given "a store that cannot write" {
+        then "nothing spills, and every answer stands" {
+            let r = ran("/dev/null/none", "both", "a,b", true)
+            r.answer == "7" && r.runs == 2 && r.engine.spilled_count() == 0
+        }
+    }
+}

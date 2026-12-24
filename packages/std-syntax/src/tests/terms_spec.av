@@ -1,0 +1,144 @@
+// Type terms unified: variables bound through constructors, classes merged, a clash said once with both sides.
+use @std.test.{same}
+use terms.{SyntaxTerms, SyntaxTypeFacts, parsed_term, terms}
+use types.{NULLABLE}
+
+/// `a` and `b` read and unified, then `shown` spelled: the clash, where there is one.
+fn unified(a: string, b: string, shown: string) -> string {
+    let t = terms()
+    let vars: Cell<Map<string, int>> = Cell.new({})
+    let x = t.instance(parsed_term(a), vars)
+    let y = t.instance(parsed_term(b), vars)
+    let clash = t.unified(x, y)
+    if clash != null { return "${clash!.left} vs ${clash!.right}" }
+    t.spelled(t.instance(parsed_term(shown), vars))
+}
+
+spec "terms — unified" {
+    then "a variable takes what it meets, through a constructor" {
+        same(unified("List<'a>", "List<int>", "'a"), "int")
+    }
+    then "two variables made one, then bound, bind both" {
+        let t = terms()
+        let a = t.open()
+        let b = t.open()
+        let _ = t.unified(a, b)
+        let _ = t.unified(b, t.instance(parsed_term("bool"), Cell.new({})))
+        same(t.spelled(a), "bool")
+    }
+    then "a variable is no term it stands inside, however deep, and stays as it was" {
+        same(
+            "${unified("'a", "List<'a>", "'a")} / ${unified("Map<string, 'a?>", "'a", "'a")}",
+            "… vs List<…> / Map<string, …?> vs …",
+        )
+    }
+    then "a variable and its own nullable teach each other nothing" {
+        same("${unified("'a", "'a?", "'a")} ${unified("'a?", "'a", "'a")} ${unified("'a", "List<'a>?", "'a")}", "'_ '_ … vs List<…>?")
+    }
+    then "a variable standing inside the type of a refused value is refused, and holds nothing" {
+        let t = terms()
+        let a = t.open()
+        let over = t.made(NULLABLE, [a])
+        t.refuse(over)
+        let said = t.unified(a, over)
+        same("${said == null} ${t.is_refused(a)} ${t.spelled(a)} ${t.spelled(over)}", "true true '_ '_?")
+    }
+    then "a nullable is a constructor of its own" {
+        same(unified("'a?", "string?", "'a"), "string")
+    }
+    then "a clash says both whole terms, where an argument disagrees" {
+        same(
+            unified("Map<string, 'v>", "Map<int, bool>", "'v"),
+            "Map<string, …> vs Map<int, bool>",
+        )
+    }
+    then "different names, and the same name over a different number of arguments" {
+        same(
+            "${unified("int", "bool", "")} / ${unified("List<int>", "List", "")}",
+            "int vs bool / List<int> vs List",
+        )
+    }
+    then "an open term is spelled as open" {
+        same(unified("'a", "'b", "'a"), "'_")
+    }
+}
+
+spec "terms — a fn's spelling" {
+    then "`fn(A, B) -> R` is `fn<A, B, R>`, and an answer not written is `void`" {
+        same(
+            "${unified("fn(int, bool) -> 'r", "fn<int, bool, string>", "'r")} / ${unified("List<fn(int)>", "List<fn<int, void>>", "List<fn(int)>")} / ${unified("fn() -> 'r", "fn<int>", "'r")}",
+            "string / List<fn<int, void>> / int",
+        )
+    }
+}
+
+spec "terms — as source writes them" {
+    then "across lines, with a comma after the last argument" {
+        same(unified("List<\n    List<string>,\n>", "List<List<'a>>", "'a"), "string")
+    }
+}
+
+spec "terms — marks" {
+    then "a word before a term only marks it: `fn(mut C) -> int` is `fn<C, int>`" {
+        same(unified("fn(mut C) -> 'r", "fn<C, int>", "'r"), "int")
+    }
+}
+
+spec "terms — a bound name's own marks" {
+    then "a part or parameter bound to a term takes the `?` written after it" {
+        let t = terms()
+        let a = t.open()
+        same(
+            t
+                .spelled(
+                    t
+                        .instance(
+                            parsed_term("fn<'T?>"),
+                            Cell.new({}),
+                            "",
+                            {"'T": [t.instance(parsed_term("int"), Cell.new({}))]},
+                        ),
+                ),
+            "fn<int?>",
+        )
+    }
+}
+
+spec "terms — a mark that makes a type" {
+    then "a mark the names say makes a type is that type over what it marks, its `?` kept outside" {
+        let t = terms() with { facts: SyntaxTypeFacts { marking: ["dyn"] } }
+        same(
+            t.spelled(t.instance(parsed_term("List<dyn View?>"), Cell.new({}))),
+            "List<dyn<View>?>",
+        )
+    }
+}
+spec "a term written back" {
+    then "reads as it was read" {
+        same(
+            ["List<'t>", "fn<int, Map<string, 'v?>>", "dyn View", "argument...", "int?"]
+                .map(parsed_term(it).written())
+                .join(" | "),
+            "List<'t> | fn<int, Map<string, 'v?>> | dyn View | argument... | int?",
+        )
+    }
+}
+
+spec "a term matched against another" {
+    then "binds each variable to the part at its place, the first place it stands" {
+        same(
+            parsed_term("fn<List<'t>, 'u?, 't>")
+                .matched(parsed_term("fn<List<int>, string?, bool>"))
+                .entries()
+                .map("${it.key}=${it.value}")
+                .join(" "),
+            "'t=int 'u=string",
+        )
+    }
+    then "a nullable variable reads a value that is not nullable as itself" {
+        same(parsed_term("'t?").matched(parsed_term("int")).get("'t") ?? "none", "int")
+    }
+    then "a place the other term lacks binds nothing" {
+        same("${parsed_term("List<'t>").matched(parsed_term("Map<int, int>")).length}", "0")
+    }
+}

@@ -1,0 +1,341 @@
+//! A REMOTE COMMAND'S WAIT, owned here instead of by a worker's shell: run by a claude-sock worker (`CLAUDE_SOCK_NAME`
+//! set), it leaves the terminal at once, runs its work apart with its words kept in one log, and wakes the worker once,
+//! when it ends, with one compact verdict: status, counts, failing files and the log's path. A run by hand stays in the
+//! foreground; either way the output is the verdict alone unless `--verbose` asks for the per-file lines.
+//! `remote wait <run-id|log>` blocks on a run that left the terminal, within one call's bound, and prints only its
+//! compact verdict; `remote test --wait` starts the run apart and waits on it here, chunk by chunk under a ten-minute call.
+use @std.io.{env, is_dir, is_file, list_dir, make_dirs, stamp, text_at, write_text}
+use @std.path.{dir_of, file_name, joined_path, stem_of}
+use @std.process.{Tool, cmd, inherited, tool, tool_at}
+use commands.children.{bounded}
+use @std.text.{parse_int}
+use @std.time.{ms, now_ms, now_ns, secs, sleep}
+use runs.verdict.{SpecLog, counted, red_files, runs_in}
+
+/// The environment mark of the detached half of a worker's remote command.
+export const DETACHED: string = "WISP2_REMOTE_DETACHED"
+
+/// The file the detached half's output is kept in.
+export const KEPT_LOG: string = "WISP2_REMOTE_LOG"
+
+/// The file a detached command's `--stdin` was kept in before it left the terminal.
+export const KEPT_GIVEN: string = "WISP2_REMOTE_GIVEN"
+
+/// The worker that started this command, naming its claude-sock session.
+const WORKER: string = "CLAUDE_SOCK_NAME"
+
+/// How long a wake may take before it is dropped.
+const WAKE_SECS: int = 15
+
+/// A detached command's log path, kept before its worker named nothing.
+const NO_LOG: string = "-"
+
+/// How long one wait blocks before it says the run still goes on: under a ten-minute call, with room to print.
+export const WAIT_CAP_MS: int = 540 * 1000
+
+/// How often a wait looks whether the run has ended.
+const WAIT_LOOK_MS: int = 150
+
+/// The status a wait that reached its bound answers: the run still goes on, and is waited on again.
+export const STILL_RUNNING: int = 124
+
+/// The worker that started this command, if one did.
+export fn worker() -> string? {
+    let name = env(WORKER) ?? ""
+    if name.is_empty() { null } else { name }
+}
+
+/// Whether this process is the detached half of a worker's remote command.
+export fn detached() -> bool { env(DETACHED) ?? "" == "1" }
+
+/// The log file of a detached command, or "-" where none was made.
+export fn wake_log() -> string {
+    let log = env(KEPT_LOG) ?? ""
+    if log.is_empty() { NO_LOG } else { log }
+}
+
+/// Where a detached command's `--stdin` was kept, or `/dev/stdin` in the foreground.
+export fn given_at() -> string {
+    let at = env(KEPT_GIVEN) ?? ""
+    if at.is_empty() { "/dev/stdin" } else { at }
+}
+
+/// `program` with `words` started again apart from this terminal, its output kept in one log under `root`; the log's path,
+/// or why it could not start. A `given` input is kept beside the log for the detached half to read.
+export fn detach(program: Tool, words: List<string>, root: string, given: string?) -> Result<
+    string,
+    string,
+> {
+    let log = joined_path(root, "build/remote/wakes/${now_ns()}.log")
+    let dir = dir_of(log)
+    if make_dirs(dir) is .Err(_) { fail "${dir} could not be made" }
+    mut envs = inherited().with_var(DETACHED, "1").with_var(KEPT_LOG, log)
+    if given != null {
+        let at = "${log}.in"
+        let _ = write_text(at, given!) catch { fail "${at} could not be written" }
+        envs = envs.with_var(KEPT_GIVEN, at)
+    }
+    // The detached half gets a session of its own: a signal to the group that launched it, from a commit's hook or any
+    // other tool a worker runs beside it, must never end a run.
+    let inner = "L=\"\$1\"; P=\"\$2\"; shift 2; \"\$P\" \"\$@\"; echo \$? > \"\$L.exit\""
+    let script = "L=\"\$1\"; shift; if command -v setsid >/dev/null 2>&1; then setsid nohup sh -c '${inner}' sh \"\$L\" \"\$0\" \"\$@\" >\"\$L\" 2>&1 </dev/null & else perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' nohup sh -c '${inner}' sh \"\$L\" \"\$0\" \"\$@\" >\"\$L\" 2>&1 </dev/null & fi"
+    let c = cmd(tool_at("sh", "/bin/sh"), ["-c", script, program.path, log].concat(words)) with { env: envs }
+    match bounded(c) {
+        .Ok(_) -> .Ok(log),
+        .Err(e) -> .Err("the detached run did not start: ${e.describe().message}"),
+    }
+}
+
+/// The claude-sock program: the one named by `at`, the environment's `CLAUDE_SOCK_BIN`, or the PATH's own.
+fn sock_program(at: string) -> Result<Tool, string> {
+    if !at.is_empty() { return .Ok(tool_at("claude-sock", at)) }
+    let from = env("CLAUDE_SOCK_BIN") ?? ""
+    if !from.is_empty() { return .Ok(tool_at("claude-sock", from)) }
+    match tool("claude-sock") { .Ok(t) -> .Ok(t), .Err(e) -> .Err(e.describe().message) }
+}
+
+/// One compact message `content` sent to the claude-sock `worker`, once, through `at` where given.
+export fn wake_to(worker: string, content: string, at: string = "") -> Result<string, string> {
+    if worker.is_empty() { fail "no worker to wake" }
+    let program = sock_program(at)?
+    let c = cmd(program, ["send", worker, content, "--name", "wisp2"]) with { env: inherited(), timeout: secs(WAKE_SECS) }
+    match bounded(c) {
+        .Ok(o) -> if o.exit is .Clean {
+            .Ok("sent")
+        } else {
+            .Err("claude-sock refused: ${o.out.stderr.trim()}")
+        },
+        .Err(e) -> .Err("claude-sock could not be run: ${e.describe().message}"),
+    }
+}
+
+/// `text`'s first non-empty line, trimmed, or empty where it has none.
+export fn one_line(text: string) -> string {
+    text.trim().split("\n").find(!it.trim().is_empty()) ?? ""
+}
+
+/// What a test run's error says of why files never ran, or empty where it ended well.
+export fn failure_note(verdict: Result<string, string>) -> string {
+    match verdict { .Ok(_) -> "", .Err(why) -> why }
+}
+
+/// A test's one-line verdict: its status, counts, failing files and log path.
+export fn test_report(
+    package: string,
+    status: int,
+    counts: string,
+    failing: List<string>,
+    log: string,
+    note: string = "",
+) -> string {
+    let files = if failing.is_empty() { "none" } else { failing.join(", ") }
+    let why = if note.trim().is_empty() { "" } else { " · ${one_line(note)}" }
+    "wisp2 remote test ${package}: status ${status} · ${counts} · failing: ${files}${why} · log ${log}"
+}
+
+/// A line's one-line verdict: its status, what stopped it where anything did, and its log path.
+export fn run_report(task: string, status: int, log: string, note: string = "") -> string {
+    let why = if note.trim().is_empty() { "" } else { " · ${one_line(note)}" }
+    "wisp2 remote run ${task}: status ${status}${why} · log ${log}"
+}
+
+/// What a run ended with: its status, and the one compact line it says.
+export type RunSaid = { status: int, message: string }
+
+/// What a wait found when its chunk ended: the run's verdict, or the log still going.
+export enum Awaited {
+    Done(said: RunSaid)
+    Going(log: string)
+}
+
+/// A wake log's run id: its file's name without `.log`.
+export fn run_id(log: string) -> string { stem_of(log) }
+
+/// Write the compact verdict `message` beside the detached half's log, so a wait reads it however verbose its own output.
+export fn keep_verdict(message: string) {
+    let log = wake_log()
+    if log != NO_LOG { let _ = write_text("${log}.verdict", message) }
+}
+
+/// The one line a started run says at once, naming the id and log a later wait takes.
+export fn started_line(verb: string, log: string) -> string {
+    "wisp2 remote ${verb} started: run ${run_id(log)} · log ${log}"
+}
+
+/// The one line a wait that reached its bound says: the run goes on, and this is what to wait on again.
+export fn still_going(log: string) -> string {
+    "wisp2 remote wait ${run_id(log)}: still running · log ${log}"
+}
+
+/// Wait on the run `target` names (a run id, a wake log, a test log or a remote run's log) until it ends or `within_ms`
+/// passes; the run's compact verdict where it ended, else the log it goes on in.
+export fn wait_at(target: string, root: string, within_ms: int = WAIT_CAP_MS) -> Result<
+    Awaited,
+    string,
+> {
+    let log = wait_log(target, root)?
+    let began = now_ms()
+    while true {
+        let said = settled(log)
+        if said != null { return .Ok(Awaited.Done(said!)) }
+        if now_ms() - began >= within_ms { return .Ok(Awaited.Going(log)) }
+        sleep(ms(WAIT_LOOK_MS))
+    }
+    .Ok(Awaited.Going(log))
+}
+
+/// The log of the run `target` names, as a path here: an existing file, a wake log's run id, a test or run log's name or
+/// a relative path under this tree, or the run directory under `build/remote/runs`.
+fn wait_log(target: string, root: string) -> Result<string, string> {
+    if target.is_empty() { fail "name a run id or a log" }
+    let direct = if is_file(target) { target } else if is_file(joined_path(root, target)) { joined_path(root, target) } else { "" }
+    if !direct.is_empty() &&
+        !target.contains("build/remote/tests/") &&
+        !target.contains("build/remote/runs/") { return .Ok(direct) }
+    if target.contains("build/remote/tests/") || target.contains("build/remote/runs/") {
+        let wake = wake_of_run(root, target)
+        if wake != null { return .Ok(wake!) }
+    }
+    if !direct.is_empty() { return .Ok(direct) }
+    let under = joined_path(root, target)
+    let wakes = joined_path(root, "build/remote/wakes")
+    for candidate in [joined_path(wakes, target), joined_path(wakes, "${target}.log")] {
+        if is_file(candidate) { return .Ok(candidate) }
+    }
+    let tests = joined_path(root, "build/remote/tests")
+    for candidate in [joined_path(tests, target), joined_path(tests, "${target}.log")] {
+        if is_file(candidate) { return .Ok(candidate) }
+    }
+    let runs = joined_path(root, "build/remote/runs")
+    let run_dir = joined_path(runs, target)
+    if is_dir(run_dir) {
+        let wake = wake_of_run(root, target)
+        if wake != null { return .Ok(wake!) }
+        return .Ok(joined_path(run_dir, "out"))
+    }
+    if target.starts_with("build/remote/tests/") || target.contains("/build/remote/tests/") {
+        return .Ok(under)
+    }
+    if target.starts_with("build/remote/wakes/") || target.contains("/build/remote/wakes/") {
+        return .Ok(under)
+    }
+    let wake = wake_of_run(root, target)
+    if wake != null { return .Ok(wake!) }
+    fail "no run or log `${target}` stands here"
+}
+
+/// The newest wake log that mentions `id`: the run's own, where one left the terminal here.
+fn wake_of_run(root: string, id: string) -> string? {
+    let wakes = joined_path(root, "build/remote/wakes")
+    let names = list_dir(wakes) catch { return null }
+    mut best = ""
+    mut top = 0 - 1
+    for n in names {
+        if !n.ends_with(".log") { continue }
+        let at = joined_path(wakes, n)
+        let text = text_at(at) ?? ""
+        if !text.contains(id) { continue }
+        let at_ms = stamp(at) ?? 0
+        if at_ms > top {
+            top = at_ms
+            best = at
+        }
+    }
+    if best.is_empty() { null } else { best }
+}
+
+/// What the run whose log is `log` ended with, or null where it still goes on.
+fn settled(log: string) -> RunSaid? {
+    let verdict_at = "${log}.verdict"
+    let verdict = if is_file(verdict_at) { (text_at(verdict_at) ?? "").trim() } else { "" }
+    let exit_at = "${log}.exit"
+    let ended = if is_file(exit_at) { parse_int((text_at(exit_at) ?? "").trim()) } else { null }
+    if !verdict.is_empty() {
+        let status = status_in(verdict) ?? ended ?? 0
+        return RunSaid { status: status, message: verdict }
+    }
+    if ended != null { return RunSaid { status: ended!, message: said_at_log(log, ended!) } }
+    let text = text_at(log) ?? ""
+    let report = compact_line(text)
+    if report != null { return RunSaid { status: status_in(report!) ?? 0, message: report! } }
+    let summary = test_summary(log, text)
+    if summary != null { return summary! }
+    if file_name(log) == "out" {
+        let status = parse_int((text_at(joined_path(dir_of(log), "status")) ?? "").trim())
+        if status != null { return RunSaid { status: status!, message: generic_report(log, status!, text) } }
+    }
+    null
+}
+
+/// What the log `log` says a run that ended by `status` came to: its kept compact verdict, the line it printed, its test
+/// summary, or a line from the failures it printed.
+fn said_at_log(log: string, status: int) -> string {
+    let text = text_at(log) ?? ""
+    let report = compact_line(text)
+    if report != null { return report! }
+    let summary = test_summary(log, text)
+    if summary != null { return summary!.message }
+    generic_report(log, status, text)
+}
+
+/// The last compact verdict line `text` holds, if any.
+fn compact_line(text: string) -> string? {
+    let lines = text
+        .split("\n")
+        .map(it.trim())
+        .filter(it.starts_with("wisp2 remote ") && it.contains(": status "))
+    lines.last()
+}
+
+/// The status a compact verdict line carries, if it names one.
+fn status_in(report: string) -> int? {
+    let after = report.split(": status ").drop(1).first() ?? ""
+    parse_int(after.split(" ").first() ?? after)
+}
+
+/// A package test log's compact verdict, where `text` is one whose summary stands complete.
+fn test_summary(log: string, text: string) -> RunSaid? {
+    let lines = text.trim().split("\n")
+    let last = lines.last() ?? ""
+    if !(last.contains(" failed, ") &&
+        last.contains(" passed in ") &&
+        last.ends_with("not this host")) { return null }
+    let runs = runs_in(SpecLog(text), log)
+    if runs.is_empty() { return null }
+    let failing = red_files(runs)
+    let status = if failing.is_empty() { 0 } else { 1 }
+    RunSaid {
+        status: status,
+        message: test_report(package_of(log), status, counted(runs), failing, log),
+    }
+}
+
+/// The package a test log's name names: everything before its trailing `-<token>`.
+fn package_of(log: string) -> string {
+    let parts = stem_of(log).split("-")
+    if parts.length > 1 && parse_int(parts.last() ?? "") != null { return parts.take(parts.length - 1).join("-") }
+    stem_of(log)
+}
+
+/// A compact line from a log that carries none of its own: its status and the files its `FAIL` lines name.
+fn generic_report(log: string, status: int, text: string) -> string {
+    let interrupted = text
+        .split("\n")
+        .map(it.trim())
+        .find(it.starts_with("remote: interrupted by ")) ?? ""
+    if !interrupted.is_empty() {
+        let cause = interrupted.strip_prefix("remote: ") ?? interrupted
+        return "wisp2 remote wait ${run_id(log)}: status ${status} · ${cause} · log ${log}"
+    }
+    let failed = [failed_file(line) for line in text.split("\n") if line.starts_with("FAIL ")]
+        .filter(!it.is_empty())
+        .distinct()
+    let files = if failed.is_empty() { "none" } else { failed.join(", ") }
+    "wisp2 remote wait ${run_id(log)}: status ${status} · failing: ${files} · log ${log}"
+}
+
+/// The file a `FAIL <file>:<line> ...` line names.
+fn failed_file(line: string) -> string {
+    let head = line.split(":").first() ?? ""
+    head.strip_prefix("FAIL ") ?? ""
+}

@@ -1,0 +1,153 @@
+//! A VALUE READ WHERE IT LIES: a view is a node's place in a value's octets — a box it holds, or a store's map,
+//! which stands while the process does or while a view holds its box — and each read is a load or two. Octets
+//! another process wrote may lie, so every slot that points at a child is checked to point back inside the value, and
+//! a read that finds one that doesn't is broken, never followed.
+use @std.meta.{sealed}
+
+/// A node of a value: where the value's octets start, how many there are, the box that holds them where one does — so a
+/// view keeps them alive — and where the node starts.
+@sealed
+export type EngineView = { held: Bytes?, base: ptr, length: int, at: int }
+
+/// A list of ints read where it lies: an item is a load, the list never made. What made it says it lies inside its value.
+@sealed
+export type EngineInts = { held: Bytes?, base: ptr, from: int, width: int, length: int }
+
+impl EngineInts {
+    fn at(i: int) -> int { avra_engine_packed_at(self.base, self.from + i * self.width, self.width) }
+
+    /// Where its last item ends.
+    fn ends() -> int { self.from + self.length * self.width }
+
+    /// Where `word` stands among its items, which are held least first; none where it stands nowhere.
+    fn place(word: int) -> int? {
+        mut low = 0
+        mut high = self.length
+        while low < high {
+            let mid = (low + high) / 2
+            if self.at(mid) < word { low = mid + 1 } else { high = mid }
+        }
+        if low < self.length && self.at(low) == word { low } else { null }
+    }
+}
+
+/// Where a value's bytes lie: the slot a read found pointing outside, or holding what its type can't.
+export type EngineBroken = { at: int }
+
+/// The root of the value `bytes`.
+export fn viewed(bytes: Bytes) -> Result<EngineView, EngineBroken> {
+    rooted(EngineView { held: bytes, base: avra_engine_base(bytes), length: bytes.length, at: 0 })
+}
+
+/// The root of the value whose `length` octets lie at `base`, in a map that stands while `held` does or, where there is none,
+/// while the process does.
+export fn viewed_at(base: ptr, length: int, held: Bytes?) -> Result<EngineView, EngineBroken> {
+    rooted(EngineView { held: held, base: base, length: length, at: 0 })
+}
+
+/// The value's root, which its last slot points at.
+fn rooted(v: EngineView) -> Result<EngineView, EngineBroken> {
+    if v.length < WORD || v.length % WORD != 0 { fail EngineBroken { at: v.length } }
+    v.pointed(v.length - WORD)
+}
+
+impl EngineView {
+    /// The word in slot `i`: a record's field `i`, a list's item `i - 1`, a variant's payload `i - 1`.
+    fn word(i: int) -> Result<int, EngineBroken> { avra_engine_word_of(self.base, self.slot_at(i)?) }
+
+    /// An int in slot `i`.
+    fn int(i: int) -> Result<int, EngineBroken> { self.word(i)? }
+
+    /// A float in slot `i`.
+    fn float(i: int) -> Result<float, EngineBroken> { avra_engine_float_of(self.word(i)?) }
+
+    /// A bool in slot `i`: only 0 and 1 are one, so one value has one byte form.
+    fn bool(i: int) -> Result<bool, EngineBroken> {
+        match self.word(i)? { 0 -> false, 1 -> true, rest -> { fail self.broken(i) } }
+    }
+
+    /// An int, from its word in a packed list.
+    fn int_word(x: int) -> Result<int, EngineBroken> { x }
+
+    /// A bool, from its word in a packed list: only 0 and 1 are one.
+    fn bool_word(x: int) -> Result<bool, EngineBroken> {
+        match x { 0 -> false, 1 -> true, rest -> { fail self.broken(0) } }
+    }
+
+    /// Whether slot `i` holds absence.
+    fn absent(i: int) -> Result<bool, EngineBroken> { self.word(i)? == 0 }
+
+    /// The node slot `i` points at.
+    fn child(i: int) -> Result<EngineView, EngineBroken> { self.pointed(self.slot_at(i)?) }
+
+    /// The octets of the node slot `i` points at.
+    fn octets(i: int) -> Result<Bytes, EngineBroken> {
+        let node = self.child(i)?
+        let length = node.word(0)?
+        let from = node.at + WORD
+        if length < 0 || from + length > self.slot_at(i)? { fail node.broken(0) }
+        avra_bytes_adopted(avra_engine_past(self.base, from), length)
+    }
+
+    /// The text of the node slot `i` points at.
+    fn text(i: int) -> Result<string, EngineBroken> {
+        let octets = self.octets(i)?
+        let text? = octets.text() else { fail self.broken(i) }
+        text
+    }
+
+    /// The items of the list slot `i` points at, each a word. A packed list lies wholly before the slot that points at it.
+    fn words(i: int) -> Result<List<int>, EngineBroken> {
+        let items = (self.child(i)?).ints()?
+        if items.ends() > self.slot_at(i)? { fail (self.child(i)?).broken(0) }
+        [items.at(at) for at in 0..items.length]
+    }
+
+    /// This node, a list of words, read where it lies: packed, its header the length and the octets each item takes, as
+    /// the writer lays it (std_engine.c's `PACKED_AT`), or one word each.
+    fn ints() -> Result<EngineInts, EngineBroken> {
+        let head = self.header()?
+        let width = avra_engine_packed_width(head)
+        let items = EngineInts {
+            held: self.held,
+            base: self.base,
+            from: self.at + WORD,
+            width: if width == 0 { WORD } else { width },
+            length: if width == 0 { head } else { avra_engine_packed_count(head) },
+        }
+        if width < 0 || items.length < 0 || items.ends() > self.length - WORD { fail self.broken(0) }
+        items
+    }
+
+    /// A list's length, or a variant's tag: the node's header word.
+    fn header() -> Result<int, EngineBroken> { self.word(0)? }
+
+    /// Slot `i` found lying.
+    fn broken(i: int) -> EngineBroken { EngineBroken { at: self.at + WORD * i } }
+
+    /// Where slot `i` stands, inside the value and before its root slot.
+    fn slot_at(i: int) -> Result<int, EngineBroken> {
+        let at = self.at + WORD * i
+        if i < 0 || at + WORD > self.length - WORD { fail self.broken(i) }
+        at
+    }
+
+    /// The node the slot at `at` points at: strictly behind it and word-aligned.
+    fn pointed(at: int) -> Result<EngineView, EngineBroken> {
+        let back = avra_engine_word_of(self.base, at)
+        if back <= 0 || back % WORD != 0 || back > at { fail EngineBroken { at: at } }
+        self with { at: at - back }
+    }
+}
+
+/// A word's octets.
+const WORD: int = 8
+
+extern fn avra_engine_base(b: Bytes) -> ptr
+extern fn avra_engine_packed_width(head: int) -> int
+extern fn avra_engine_packed_count(head: int) -> int
+extern fn avra_engine_past(base: ptr, at: int) -> ptr
+extern fn avra_engine_word_of(base: ptr, at: int) -> int
+extern fn avra_engine_float_of(bits: int) -> float
+extern fn avra_engine_packed_at(base: ptr, at: int, width: int) -> int
+extern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes

@@ -1,0 +1,108 @@
+//! KEYS' LOWERING: a value filling a `Key` seat is made the key — its type's kind, the word that carries it, the text a
+//! text key is (`@std/meta`'s `Key`). A number, a truth and an enum's tag ride the word, so a key of one makes no text;
+//! a nullable's key is made where it is present, and absent where it is not.
+use @std.engine.hash.{hash}
+use @std.ir.{Layout, Reg}
+use @std.syntax.{NULLABLE, SyntaxType, made_type}
+use features.keys.types.{AvraKeyCarrier, AvraLayers as KeysLayers, KEY_HEAD}
+use features.keys.voices.{unkeyed}
+use items.{avra_shown}
+use field_reads.{AvraLowering as FieldsLowering}
+use layouts.{avra_layout}
+use lowers.{AvraLowering}
+
+/// The value a key is made from at last — `v` itself, or what its one field holds — and how the key carries it.
+type AvraKeyLeaf = { value: Reg, carrier: AvraKeyCarrier }
+
+/// Whether `t` is `Key`, or a nullable of one.
+fn key_seat(t: SyntaxType) -> bool { t.head() == KEY_HEAD || t.head() == NULLABLE && t.args().first()?.head() == KEY_HEAD }
+
+/// Whether a value of `own` fills the seat `t` as the key made from it: `t` is `Key`, or a nullable of one, and `own` is
+/// a known type and no key.
+export fn keys_made(own: SyntaxType, t: SyntaxType) -> bool { key_seat(t) && !key_seat(own) && unwrapped(own).head() != null }
+
+/// `t`, or what it holds where it is a nullable.
+fn unwrapped(t: SyntaxType) -> SyntaxType { if t.head() == NULLABLE { t.args().first() ?? t } else { t } }
+
+/// The kind a key of `t` wears where it is no text: a number of where its type stands, never 0, so two keys of two
+/// types are two keys, the same in every build.
+fn key_kind(t: SyntaxType) -> int {
+    let mixed = hash((t.head()?.placed() ?? t.spelled()).bytes()).low % 1000000007
+    if mixed < 0 { mixed + 1000000008 } else { mixed + 1 }
+}
+
+export impl AvraLowering {
+    /// `v`, a value of `own` at `e`, laid out as the seat `t` holds it: the key made from it where `t` is a `Key` seat it
+    /// fills so, else `v` widened to the seat; `v` itself where there is no seat.
+    fn key_worn(e: int, v: Reg, own: SyntaxType, t: SyntaxType?) -> Reg? {
+        let seat? = t else { return v }
+        if keys_made(own, seat) { return self.key_seated(e, v, own, seat) }
+        let l? = avra_layout(seat, self.laying) else { return self.unlaid_at(e, seat) }
+        self.laid_as(e, v, l)
+    }
+
+    /// Whether a value of `own` fills the `Key` seat `t`: a key itself, or a value a key is made from.
+    fn key_takes(own: SyntaxType, t: SyntaxType) -> bool {
+        if !key_seat(t) { return false }
+        let h? = unwrapped(own).head() else { return false }
+        key_seat(own) || self.declared.key_part(h, []) != null
+    }
+
+    /// `v`, a value of `own` at `e`, as the key the `Key` seat `t` holds: made where it is present, absent where it is
+    /// not.
+    fn key_seated(e: int, v: Reg, own: SyntaxType, t: SyntaxType) -> Reg? {
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        let read = self.shape_seen(own)
+        if !read.nullable() {
+            let key? = self.key_made(e, v, own) else { return null }
+            return self.laid_as(e, key, l)
+        }
+        let held = unwrapped(read)
+        self.chosen(l, self.present(v, true), (cx) -> cx.key_laid(e, cx.held_in(v), held, l), (cx) -> cx.absent(l))
+    }
+
+    /// `v`, a present value of `own`, as the key laid out `l`.
+    fn key_laid(e: int, v: Reg, own: SyntaxType, l: Layout) -> Reg? {
+        let key? = self.key_made(e, v, own) else { return null }
+        self.laid_as(e, key, l)
+    }
+
+    /// `v`, a value of `own`, as `@std/meta`'s `Key`: its type's kind — 0 for text, whatever names it — the word that
+    /// carries it, 0 for text, and its text, empty for any other.
+    fn key_made(e: int, v: Reg, own: SyntaxType) -> Reg? {
+        let leaf? = self.key_leaf(e, v, own) else { return null }
+        let key = made_type(KEY_HEAD)
+        let l? = avra_layout(key, self.laying) else { return self.unlaid_at(e, key) }
+        let kind = self.word(match leaf.carrier { .Text -> 0, .Word or .Truth -> key_kind(own) })
+        let word = match leaf.carrier {
+            .Word -> leaf.value,
+            .Truth -> self.chosen(Layout.Word, leaf.value, (cx) -> cx.word(1), (cx) -> cx.word(0)),
+            .Text -> self.word(0),
+        }
+        let text = match leaf.carrier { .Text -> leaf.value, .Word or .Truth -> self.spelled_const("") }
+        self.made_record(e, l, [kind, word, text], key)
+    }
+
+    /// The value a key of `v`, of `own`, is made from at last: `v` itself where its type carries it, what its one field
+    /// holds, or `v` read as the shape its name stands over; refused at `e` where no key is made from `own`.
+    fn key_leaf(e: int, v: Reg, own: SyntaxType) -> AvraKeyLeaf? {
+        let h = own.head()
+        let part = if h == null { null } else { self.declared.key_part(h!, []) }
+        if part == null {
+            let _ = self.refuse(e, unkeyed(avra_shown(own), KEY_HEAD.name()))
+            return null
+        }
+        match part! {
+            .Carried(carrier) -> AvraKeyLeaf { value: v, carrier: carrier },
+            .Over(shape) -> self.key_leaf(e, v, shape),
+            .Field(name, ty) -> {
+                let fl? = avra_layout(ty, self.laying) else {
+                    let _ = self.unlaid_at(e, ty)
+                    return null
+                }
+                let held? = self.field_read(e, v, own, name, fl) else { return null }
+                self.key_leaf(e, held, ty)
+            },
+        }
+    }
+}

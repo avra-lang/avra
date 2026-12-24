@@ -1,0 +1,143 @@
+// A warm build works out no question a build from nothing would not, whatever moved between them. A small world of
+// questions, each choosing what it reads by what it read before, is edited at random — an input, a question's code, the
+// code every question runs, which questions are asked, all of it back to what it was — and after each edit it is built
+// over what the builds before kept, and from nothing.
+use @std.engine.encoding.{Encoded}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.ran.{C_UNIT, EngineImage, code_print, engine_image, unit_ran}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+
+@Encoded
+type Num = { n: int }
+
+/// How many questions and inputs a world has, and how many reads a question makes.
+const QUESTIONS: int = 24
+const INPUTS: int = 6
+const READS: int = 3
+
+/// What stands at one build: what each input holds, each question's code, the code all of them run, and which are asked.
+type World = { inputs: List<int>, codes: List<int>, every: int, tops: List<int> }
+
+const FIRST: World = World {
+    inputs: [0, 1, 2, 0, 1, 2],
+    codes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    every: 0,
+    tops: [23, 20],
+}
+
+/// A number made of both, never below nothing.
+fn mixed(a: int, b: int) -> int { ((a * 31 + b) % 1000003 * 48271 + 11) % 2147483647 }
+
+fn plain(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+fn number(query: string) -> int { Num.from_saved(asked(plain(query)))?.n ?? -1 }
+
+/// What the question `i` answers in `w`: each of its reads chosen by its code and by what those before it answered.
+fn answer(w: World, i: int) -> int {
+    unit_ran("q${i}")
+    let read = (acc: int) -> {
+        let at = acc % (i + INPUTS)
+        if at < INPUTS { "in${at}" } else { "q${at - INPUTS}" }
+    }
+    (0..READS).fold(mixed(i, w.codes[i]), (acc, _k) -> mixed(acc, number(read(acc)))) % 3
+}
+
+fn definitions(w: World) -> List<EngineDefinition> {
+    let inputs = [EngineDefinition {
+        query: "in${i}",
+        body_print: code_print("in"),
+        input: true,
+        run: (_e, _a) -> Num { n: v }.saved(),
+        stamp: (_e, _a) -> v + 1,
+    } for i, v in w.inputs]
+    inputs
+        .concat(
+            [EngineDefinition {
+                query: "q${i}",
+                body_print: code_print("q${i}"),
+                input: false,
+                run: (_e, _a) -> Num { n: answer(w, i) }.saved(),
+            } for i in 0..QUESTIONS],
+        )
+}
+
+fn image(w: World) -> EngineImage {
+    mut print_of: Map<string, int> = {}
+    for i, c in w.codes { print_of.set("q${i}", 1000 * (i + 1) + c) }
+    print_of.set(C_UNIT, 1000000 + w.every)
+    engine_image(print_of, false)
+}
+
+/// What one build of a world answered, the questions it worked out, and the places and reads it walked to tell what stands.
+type Built = { answers: string, worked: List<string>, walked: int }
+
+/// How often a build may walk each place a world can hold and each read of it: told, settled, and looked at once more.
+const WALKS: int = 4
+
+/// The places a world can hold and the reads they make, what each ran among them.
+const HELD: int = (QUESTIONS + INPUTS) * (READS + 2)
+
+/// `w` built over `store`, the last build's frontier taken up where `resume`.
+fn built(store: EngineMemoryStore, w: World, resume: bool) -> Built {
+    ctx engine = Engine.opened(store, definitions(w))
+    ctx.engine.image_played(image(w))
+    if resume { ctx.engine.resumed("world") }
+    let answers = w.tops.map((i) -> "${number("q${i}")}").join(" ")
+    if resume { ctx.engine.kept_frontier("world") }
+    Built {
+        answers: answers,
+        worked: ctx.engine.worked().filter(it.starts_with("q")),
+        walked: ctx.engine.walked_places() + ctx.engine.walked_edges(),
+    }
+}
+
+/// `xs` with the item at `at` replaced by `x`.
+fn put(xs: List<int>, at: int, x: int) -> List<int> { [if i == at { x } else { v } for i, v in xs] }
+
+/// The world after `were`, the edit `r` makes to the last of them.
+fn edited(were: List<World>, r: int) -> World {
+    let w = were.last()!
+    let at = r / 7
+    match r % 7 {
+        0 or 1 -> w with { inputs: put(w.inputs, at % INPUTS, at % 5) },
+        2 -> w with { codes: put(w.codes, at % QUESTIONS, at % 4) },
+        3 -> w with { codes: put(put(w.codes, at % QUESTIONS, at % 3), at / 5 % QUESTIONS, at % 5) },
+        4 -> w with { every: w.every + 1 },
+        5 -> w with { tops: [at % QUESTIONS, at / 3 % QUESTIONS] },
+        rest -> were[at % were.length],
+    }
+}
+
+/// What the first of `edits` edits to go wrong did, each world built over what those before kept and from nothing: a
+/// question worked out that a build from nothing asks nobody, one worked twice, more walked than a few times what a world
+/// holds, or another answer; none where none does.
+fn beyond(seed: int, edits: int, resume: bool) -> string {
+    let store = memory_store()
+    mut were = [FIRST]
+    mut r = seed
+    let _ = built(store, FIRST, resume)
+    for e in 0..edits {
+        r = mixed(r, e)
+        let w = edited(were, r)
+        were.push(w)
+        let warm = built(store, w, resume)
+        let fresh = built(memory_store(), w, false)
+        let more = warm.worked.filter((q) -> !fresh.worked.contains(q))
+        let twice = warm.worked.length - warm.worked.distinct().length
+        if warm.answers != fresh.answers { return "seed ${seed}, edit ${e}, kind ${r % 7}: ${warm.answers} for ${fresh.answers}" }
+        if warm.walked > WALKS * HELD { return "seed ${seed}, edit ${e}, kind ${r % 7}: ${warm.walked} walked of ${HELD} held" }
+        if !more.is_empty() || twice > 0 { return "seed ${seed}, edit ${e}, kind ${r % 7}: beyond the ${fresh.worked.length} of a fresh build ${more.join(" ")}, ${twice} twice" }
+    }
+    "none"
+}
+
+spec "a warm build works out nothing a build from nothing would not" {
+    then "over random edits, the last build's frontier taken up" {
+        same([beyond(seed, 60, true) for seed in 1..9].distinct().join(" | "), "none")
+    }
+    then "over random edits, by what the store keeps alone" {
+        same([beyond(seed, 60, false) for seed in 1..9].distinct().join(" | "), "none")
+    }
+}

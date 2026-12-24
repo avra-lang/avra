@@ -1,0 +1,96 @@
+// The type arguments a reader writes fill the parameters of what it names, by place: one past the last fills nothing.
+use @std.test.{all_of, same}
+use types.{mistyped_in}
+
+/// The kinds of what typing says of `text`, each at its place.
+fn said(text: string) -> string {
+    mistyped_in(text)
+        .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.kind?.word ?? s.voice.said}")
+        .join(" / ")
+}
+
+/// A generic type with a method of its own parameter, and one that takes none.
+const BOX: string = "type Box<T> = { v: T }\nimpl Box<T> {\n    fn paired<U>(x: U) -> List<U> { [x] }\n    fn held() -> T { self.v }\n}\n"
+
+/// A generic type with statics: over its own parameter, over none, and one with a parameter of its own.
+const BX: string = "type Bx<T> = { v: T }\nimpl Bx<T> {\n    static fn of(v: T) -> Bx<T> { Bx { v: v } }\n    static fn none() -> List<T> { [] }\n    static fn two<U>(u: U) -> List<U> { [u] }\n}\n"
+
+/// A generic type whose two instances each answer a trait's static.
+const ONE: string = "type Bx<T> = { v: T }\ntrait One { static fn one() -> Self }\nimpl One for Bx<int> { static fn one() -> Bx<int> { Bx { v: 1 } } }\nimpl One for Bx<string> { static fn one() -> Bx<string> { Bx { v: \"a\" } } }\n"
+
+spec "more type arguments than parameters" {
+    then "is refused of a fn at the first past them, and not of as many or fewer" {
+        let same_ = "fn both<A, B>(a: A, b: B) -> A { a }\n"
+        all_of(
+            [
+                same(said(same_ + "let n = both<int, bool, string>(1, true)"), "string: generics.past"),
+                same(said(same_ + "let n = both<int, bool>(1, true)\nlet m = both<int>(1, true)"), ""),
+            ],
+        )
+    }
+    then "is not said of a fn called over the type parameters of the one it stands in" {
+        let none = "fn none<T>(w: string) -> List<T> { [] }\n"
+        all_of(
+            [
+                same(said(none + "fn g<T>(w: string) -> List<T> { none<T>(w) }"), ""),
+                same(said(none + "fn g<T>(w: string) -> List<T> { none<T, int>(w) }"), "int: generics.past"),
+            ],
+        )
+    }
+    then "is counted of a type by its own parameters, whether it has statics or not, and of its static by the static's" {
+        all_of(
+            [
+                same(said(BX + "let b = Bx<int>.of(1)\nlet n = Bx<string>.none()\nlet u = Bx<int>.two<bool>(true)"), ""),
+                same(said(BX + "let b = Bx<int, bool>.of(1)"), "bool: generics.past"),
+                same(said(BX + "let u = Bx<int>.two<bool, string>(true)"), "string: generics.past"),
+                same(said(ONE + "let a = Bx<int>.one()\nlet b = Bx<string>.one()"), ""),
+                same(said("enum Opt<T> { Some(T), None }\nlet a = Opt<int>.Some(1)\nlet b = Opt<int, int>.Some(1)"), "int: generics.past"),
+            ],
+        )
+    }
+    then "is refused of a method over its own parameters, never its receiver's" {
+        all_of(
+            [
+                same(said(BOX + "let xs = Box { v: 1 }.paired<string, int>(\"a\")"), "int: generics.past"),
+                same(said(BOX + "let xs = Box { v: 1 }.paired<string>(\"a\")"), ""),
+                same(said(BOX + "let x = Box { v: 1 }.held<int>()"), "int: generics.past"),
+            ],
+        )
+    }
+    then "is refused of a fn that is a value, which takes none" {
+        all_of(
+            [
+                same(said("let f = (x: int) -> x\nlet n = f<int>(1)"), "int: generics.past"),
+                same(said("fn g(f: fn(int) -> int) -> int { f<int>(1) }"), "int: generics.past"),
+            ],
+        )
+    }
+}
+
+spec "a bound where the call writes its type arguments" {
+    let traits = "trait Tr { fn n() -> int }\ntype P = { a: int }\nimpl Tr for P { fn n() -> int { self.a } }\nfn f<T: Tr>(x: T) -> int { x.n() }\n"
+    then "is asked of what is written, as of what is left off" {
+        all_of(
+            [
+                same(said(traits + "let a = f<P>(P { a: 1 })"), ""),
+                same(said(traits + "let a = f(3)"), "(3): generics.bound_unmet"),
+                same(said(traits + "let a = f<int>(3)"), "(3): generics.bound_unmet"),
+            ],
+        )
+    }
+}
+
+spec "a bound handed on over other arguments" {
+    let traits = "trait Draws<T> {\n    fn draw(t: T) -> string\n}\ntype Text = { s: string }\ntype Button = { s: string }\nfn f<T, R: Draws<T>>(r: R, t: T) -> string { r.draw(t) }\n"
+    then "is met by the bound of its own arguments alone" {
+        all_of(
+            [
+                same(said(traits + "fn g<Q: Draws<Text>>(q: Q) -> string { f(q, Text { s: \"b\" }) }"), ""),
+                same(
+                    said(traits + "fn g<Q: Draws<Text>>(q: Q) -> string { f(q, Button { s: \"b\" }) }"),
+                    "(q, Button { s: \"b\" }): generics.bound_unmet",
+                ),
+            ],
+        )
+    }
+}

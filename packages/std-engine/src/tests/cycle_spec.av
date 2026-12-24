@@ -1,0 +1,174 @@
+// A question that meets itself, where each question on the cycle declares what a cycle answers: every question on it
+// answers that value, whichever was asked first; a question asking into the cycle from outside answers from those
+// values; an edit that breaks the cycle answers again; and a cycle that holds is reused by a new engine over its store.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.store.{EngineStore, memory_store}
+use @std.test.{same}
+
+@Encoded
+type Spot = { path: string }
+
+@Encoded
+type Word = { text: string }
+
+@Encoded
+type Count = { n: int }
+
+/// The question `query` asks of `path`.
+fn asking(query: string, path: string) -> EngineAsk { EngineQuestion { query: query, arguments: Spot { path: path }.saved() }.keyed() }
+
+/// `next` is an input each case sets: the path a path leads to, none where it is empty; `mark` an input `follow` reads
+/// of each path and never counts. `follow` counts the steps from
+/// a path to one that leads nowhere, and a cycle answers -1.
+fn questions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "next",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _args) -> Word { text: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "mark",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _args) -> Word { text: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "follow",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, args) -> {
+                let _ = e.asked(asking("mark", Spot.from_saved(args)!.path))
+                let next = Word.from_saved(e.asked(asking("next", Spot.from_saved(args)!.path)))!
+                    .text
+                Count {
+                    n: if next == "" { 0 } else { Count.from_saved(e.asked(asking("follow", next)))!.n + 1 },
+                }
+                    .saved()
+            },
+            cycle: (_e, _args) -> Count { n: -1 }.saved(),
+        },
+    ]
+}
+
+/// An engine over `store` whose paths lead as `leads` says.
+fn led(
+    leads: Map<string, string>,
+    store: dyn EngineStore = memory_store(),
+    defined: List<EngineDefinition> = questions(),
+) -> Engine {
+    let e = Engine.opened(store, defined)
+    for from, to in leads { e.set(asking("next", from), Word { text: to }.saved()) }
+    e
+}
+
+/// What `follow` counts from `path`, asked of `e`.
+fn followed(e: Engine, path: string) -> int { Count.from_saved(e.asked(asking("follow", path)))!.n }
+
+spec "engine — a cycle" {
+    then "a question that asks itself answers its cycle value" {
+        same("${followed(led({"a": "a"}), "a")}", "-1")
+    }
+    then "every question on a cycle answers its cycle value" {
+        let e = led({"a": "b", "b": "a"})
+        same("${followed(e, "a")} ${followed(e, "b")}", "-1 -1")
+    }
+    then "a cycle answers alike whichever of its questions is asked first" {
+        let e = led({"a": "b", "b": "a"})
+        same("${followed(e, "b")} ${followed(e, "a")}", "-1 -1")
+    }
+    then "each question on a cycle is worked out once" {
+        let e = led({"a": "b", "b": "c", "c": "a"})
+        let _ = followed(e, "a")
+        let _ = followed(e, "c")
+        same("${e.worked().filter(it == "follow").length}", "3")
+    }
+    then "a question asking into a cycle from outside it answers from the cycle's values" {
+        same("${followed(led({"c": "a", "a": "b", "b": "a"}), "c")}", "0")
+    }
+    then "an edit that breaks a cycle answers each of its questions again" {
+        let e = led({"a": "b", "b": "a"})
+        let _ = followed(e, "a")
+        e.set(asking("next", "b"), Word { text: "" }.saved())
+        same("${followed(e, "a")} ${followed(e, "b")}", "1 0")
+    }
+    then "an edit that makes a cycle answers its cycle value" {
+        let e = led({"a": "b", "b": ""})
+        let _ = followed(e, "a")
+        e.set(asking("next", "b"), Word { text: "a" }.saved())
+        same("${followed(e, "a")} ${followed(e, "b")}", "-1 -1")
+    }
+    then "an edit that keeps a cycle answers its cycle value, whichever of its questions is asked first" {
+        same(
+            [
+                kept_cycle("a", "a", "b"),
+                kept_cycle("b", "a", "b"),
+                kept_cycle("a", "b", "b"),
+                kept_cycle("b", "b", "a"),
+                kept_cycle("a", "a", "a"),
+            ]
+                .join(", "),
+            "-1 -1, -1 -1, -1 -1, -1 -1, -1 -1",
+        )
+    }
+    then "an edit that keeps a longer cycle answers its cycle value, asked from inside it" {
+        let e = led({"a": "b", "b": "c", "c": "a"})
+        let _ = followed(e, "a")
+        e.set(asking("mark", "a"), Word { text: "moved" }.saved())
+        same("${followed(e, "b")} ${followed(e, "a")} ${followed(e, "c")}", "-1 -1 -1")
+    }
+    then "a question worked out again is on the cycle it was on, where that alone remembers it" {
+        let e = led({"a": "b", "b": "a"})
+        let _ = followed(e, "a")
+        // as many other answers as push the cycle out of what `a` keeps, and leave it what `b` answered last
+        for i in 0..9 {
+            e.set(asking("next", "a"), Word { text: "x${i}" }.saved())
+            let _ = followed(e, "a")
+        }
+        e.set(asking("next", "a"), Word { text: "b" }.saved())
+        same("${followed(e, "a")} ${followed(e, "b")}", "-1 -1")
+    }
+    then "a cycle that read what moved before it closed does not stand" {
+        let moved = Cell.new(false)
+        let e = led(
+            {"a": "b", "b": "a"},
+            defined: questions()
+                .map(
+                    (d) -> if d.query == "mark" { d with { run: (e, args) -> cut_once(e, args, moved) } } else { d },
+                ),
+        )
+        let _ = followed(e, "a")
+        same("${followed(e, "a")} ${followed(e, "b")}", "0 1")
+    }
+    then "a cycle that holds is reused by a new engine over its store" {
+        let store = memory_store()
+        let _ = followed(led({"a": "b", "b": "a"}, store), "a")
+        let e = led({"a": "b", "b": "a"}, store)
+        same(
+            "${followed(e, "a")} ${followed(e, "b")} [${e.worked().filter(it == "follow").join(" ")}]",
+            "-1 -1 []",
+        )
+    }
+}
+
+/// The mark of a path; the first asked of `b` has `a` lead nowhere, which `cut` says is done.
+fn cut_once(e: Engine, args: Bytes, cut: Cell<bool>) -> Bytes {
+    if !cut.get() && Spot.from_saved(args)!.path == "b" {
+        cut.set(true)
+        e.set(asking("next", "a"), Word { text: "" }.saved())
+    }
+    Word { text: "" }.saved()
+}
+
+/// What `follow` answers of `asked`, then of the other path, over the cycle between `a` and `b` once `first` was asked
+/// and `edited`'s mark moved.
+fn kept_cycle(first: string, edited: string, asked: string) -> string {
+    let e = led({"a": "b", "b": "a"})
+    let _ = followed(e, first)
+    e.set(asking("mark", edited), Word { text: "moved" }.saved())
+    "${followed(e, asked)} ${followed(e, if asked == "a" { "b" } else { "a" })}"
+}

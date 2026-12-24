@@ -1,0 +1,73 @@
+// The revisions of a resumed graph are read where the columns lie: a resume copies none of them, an edit holds only its
+// own place, and a new place keeps its own run.
+use @std.engine.encoding.{viewed}
+use @std.engine.graph.{EngineGraph, EngineOver, graph_over, laid_columns}
+use @std.engine.hash.{hash, hash_of_words}
+use @std.process.spent.{memory_live}
+use @std.test.{same}
+
+/// How many places the laid columns hold.
+const PLACES: int = 4096
+
+/// A laid graph of `places` places, all changed at 7 and verified at 7 but places 5 and 4000.
+fn laid_places(places: int) -> EngineGraph {
+    let graph = EngineGraph {}
+    for i in 0..places { graph.answer_learned(hash_of_words(i, 0), hash_of_words(i, 1), [], true, 7) }
+    graph.revisions_set(5, 9, 11)
+    graph.revisions_set(4000, 3, 4)
+    graph
+}
+
+/// Whether every place of `graph`, 0 up to `places`, reads the revision laid at it.
+fn reads_every(graph: EngineGraph, places: int) -> bool {
+    (0..places).all((i) ->
+        graph.changed_of(i) == (if i == 5 { 9 } else if i == 4000 { 3 } else { 7 }) &&
+        graph.verified_of(i) == (if i == 5 { 11 } else if i == 4000 { 4 } else { 7 }))
+}
+
+/// The columns of `graph` laid and resumed.
+fn resumed_to(graph: EngineGraph) -> EngineGraph {
+    let bytes = graph.folded((_key, _answer) -> true).columns.saved()
+    let columns = laid_columns(hash(bytes), viewed(bytes).ok()!).ok()!
+    graph_over(columns, EngineOver {})
+}
+
+spec "revisions read where they lie" {
+    then "a resume over the columns holds none of them itself, reads every one, and its size does not grow with the places" {
+        let first = laid_places(PLACES)
+        let bytes = first.folded((_key, _answer) -> true).columns.saved()
+        let laid1 = laid_columns(hash(bytes), viewed(bytes).ok()!).ok()!
+        let before = memory_live()
+        let resumed = graph_over(laid1, EngineOver {})
+        let small = memory_live() - before
+        let none = resumed.revisions.get().keys().length == 0 &&
+            resumed.fresh_changed.get().length == 0 &&
+            resumed.fresh_verified.get().length == 0
+        let twice = laid_places(PLACES * 2)
+        let bytes2 = twice.folded((_key, _answer) -> true).columns.saved()
+        let laid2 = laid_columns(hash(bytes2), viewed(bytes2).ok()!).ok()!
+        let before2 = memory_live()
+        let resumed2 = graph_over(laid2, EngineOver {})
+        let large = memory_live() - before2
+        let none2 = resumed2.revisions.get().keys().length == 0 &&
+            resumed2.fresh_changed.get().length == 0 &&
+            resumed2.fresh_verified.get().length == 0
+        let read = reads_every(resumed, PLACES) && reads_every(resumed2, PLACES * 2)
+        let bounded = large <= small + 1024 && large < 65536
+        same(
+            "${none} ${none2} ${read} ${bounded} | ${resumed.changed_of(5)} ${resumed.verified_of(4000)} ${resumed2.changed_of(4000)} ${resumed2.verified_of(0)}",
+            "true true true true | 9 4 3 7",
+        )
+    }
+    then "an edit after a resume holds one place, and a new place grows its own run alone" {
+        let graph = laid_places(PLACES)
+        let resumed = resumed_to(graph)
+        resumed.revisions_set(7, 21, 22)
+        resumed.answer_learned(hash_of_words(PLACES, 0), hash_of_words(PLACES, 1), [], true, 5)
+        let held = resumed.revisions.get().keys().length == 1 &&
+            resumed.fresh_changed.get().length == 1 &&
+            resumed.fresh_verified.get().length == 1
+        let read = "${resumed.changed_of(7)} ${resumed.verified_of(7)} ${resumed.changed_of(8)} ${resumed.changed_of(PLACES)} ${resumed.verified_of(PLACES)}"
+        same("${held} | ${read}", "true | 21 22 7 5 5")
+    }
+}

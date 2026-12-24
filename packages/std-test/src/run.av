@@ -1,0 +1,102 @@
+//! A RUN: each part in a process of its own, and what every case came to, in the order written.
+use @std.text.{from_codepoint}
+use @std.process.at_once.{processes_at_once}
+use answer.{Verdict}
+use child.{Child, End, Ended}
+use outcome.{Outcome}
+use part.{Part}
+
+/// How long one case may run, in microseconds: a bound for what never ends, past all a busy machine makes of a slow one.
+const LIMIT: int = 120000000
+
+/// How long a group may take to say what its parts are, in microseconds: what it sets up, every one of them reads.
+const SETUP: int = 4 * LIMIT
+
+/// A run: the paths it takes, every one where none is named, and how long one case and one group's setup may run, in
+/// microseconds.
+export type Run = { only: List<List<string>> = [], limit: int = LIMIT, setup: int = SETUP }
+
+/// A part under way: its path, and the child that runs it.
+type Running = { path: List<string>, child: Child }
+
+impl Run {
+    /// What every case under `parts` came to; `at`, the path to them.
+    fn all(parts: List<Part>, at: List<string> = []) -> List<Outcome> {
+        Child.seats(processes_at_once())
+        let running = [self.started(p, at) for p in parts if self.takes(at.concat([p.name()]))]
+        let ended = [e! for _r in running for e in [Child.next()] if e != null]
+        [o for r in running for o in outcomes_of(r.path, ended.find(it.child.id == r.child.id)!)]
+    }
+
+    /// Whether the run takes what stands at `path`: what it names, what leads there and what is under it.
+    fn takes(path: List<string>) -> bool {
+        self.only.is_empty() || self.only.any((o) -> all_along(o, path))
+    }
+
+    /// What a group's own process does: its parts are told to be known, then each is run and told.
+    fn group(parts: fn() -> List<Part>, at: List<string>) {
+        let known = parts()
+        Child.tell(Outcome.none())
+        Child.tell([o.told() for o in self.all(known, at)].join(""))
+    }
+
+    fn started(part: Part, at: List<string>) -> Running {
+        let path = at.concat([part.name()])
+        Running {
+            path: path,
+            child: match part {
+                .Case(_name, run) -> Child.case(self.limit, () -> Child.tell(told_of(run()))),
+                .Group(_name, parts) -> Child.forked(() -> self.group(parts, path), self.setup),
+            },
+        }
+    }
+}
+
+/// Whether one of two paths leads to the other.
+fn all_along(a: List<string>, b: List<string>) -> bool {
+    let n = if a.length < b.length { a.length } else { b.length }
+    a.take(n) == b.take(n)
+}
+
+/// A case's verdict as its process tells it: an outcome with no path.
+fn told_of(v: Verdict) -> string { Outcome { path: [], verdict: v, said: "", micros: 0 }.told() }
+
+/// What the part at `path` came to, its process ended: a case's one outcome, a group's every one.
+fn outcomes_of(path: List<string>, e: Ended) -> List<Outcome> {
+    if !(e.end is .Done) {
+        return [
+            Outcome {
+                path: path,
+                verdict: Verdict.Failed([broke(e)]),
+                said: e.said,
+                micros: e.micros,
+            },
+        ]
+    }
+    [if o.path.is_empty() { explained(o, e.said) with { path: path, micros: e.micros } } else { o } for o in Outcome.read(e.told)]
+}
+
+/// `o`, a case's outcome, with what its process `said`: each line that explains among why, and the rest as printed.
+fn explained(o: Outcome, said: string) -> Outcome {
+    let lines = said.split("\n")
+    let why = [line.substring(EXPLAINS.length, line.length) for line in lines if line.starts_with(EXPLAINS)]
+    o with { verdict: match o.verdict {
+        .Held -> Verdict.Held,
+        .Failed(told) -> Verdict.Failed(told.concat(why)),
+        .Elsewhere -> Verdict.Elsewhere,
+    }, said: if why.is_empty() { said } else { lines.filter(!it.starts_with(EXPLAINS)).join("\n") } }
+}
+
+/// What opens a line that explains why a case doesn't hold, as the compiler writes it.
+const EXPLAINS: string = from_codepoint(31)
+
+/// Why a process that never answered didn't.
+fn broke(e: Ended) -> string {
+    match e.end {
+        .Done -> "it answered nothing",
+        .Ended(status) -> if status == 2 { "it crashed" } else { "it ended its own process, with ${status}" },
+        .Stopped(signal) -> "signal ${signal} ended it",
+        .Leaked -> "it left a process running",
+        .Slow -> "it ran for ${e.micros / 1000000} s and was stopped",
+    }
+}

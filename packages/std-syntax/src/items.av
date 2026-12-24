@@ -1,0 +1,127 @@
+//! A SOURCE CUT INTO ITS ITEMS: each line its layout keeps at bracket depth zero ends one, so an item is parsed, kept
+//! and asked again apart from every other, and the source's tree is its items' trees joined. A language with no line
+//! law is one item.
+use @std.engine.encoding.{Encoded}
+use green.{SyntaxTree, cell}
+use lexicon.{SyntaxLexed, SyntaxTokenId}
+use parser.{SyntaxParser}
+use sparse.{SyntaxSparse}
+
+/// An item of a source: the bytes from `from` to `to`, its leading trivia among them, and the kind of the break that
+/// ends it (-1 for the last), which stands between it and the next.
+@Encoded
+export type SyntaxItem = { from: int, to: int, ended_by: SyntaxTokenId }
+
+/// An item of a source and its tree, read from the item's bytes alone.
+export type SyntaxPiece = { item: SyntaxItem, tree: SyntaxTree }
+
+impl SyntaxParser {
+    /// `text` cut into its items, `words` the block words its context declares: the bytes between each two lines its
+    /// layout keeps where no bracket is open and a token stands on each side; none where no token that ends no line
+    /// stands.
+    fn items(text: string, words: List<string> = []) -> List<SyntaxItem> {
+        let laid = self.laid_out(text, self.lexicon.lexed(text, words))
+        let tokens = laid.significant.filter(!self.lexicon.breaks[laid.lexed.kinds[it]])
+        let last? = tokens.last() else { return [] }
+        let cuts = laid.ends.filter(it > tokens[0] && it < last)
+        let starts = [0].concat(cuts.map(laid.lexed.ends[it]))
+        [SyntaxItem {
+            from: s,
+            to: if i < cuts.length { start_of(laid.lexed, cuts[i]) } else { text.length },
+            ended_by: if i < cuts.length { laid.lexed.kinds[cuts[i]] } else { -1 },
+        } for i, s in starts]
+    }
+
+    /// `text`'s tree read item by item, each item's text read by `read`.
+    fn read_by_items(text: string, words: List<string>, read: fn(string) -> SyntaxTree) -> SyntaxTree {
+        let pieces = self.read_items(text, words, read)
+        if pieces.is_empty() { return read(text) }
+        self.joined(text, pieces.map(it.item), pieces.map(it.tree))
+    }
+
+    /// `text`'s items, each read by `read`: one that ends wanting more is read with those after it as one, as an annotation
+    /// on its own line reads with what it annotates; none where `text` cuts into none.
+    fn read_items(text: string, words: List<string>, read: fn(string) -> SyntaxTree) -> List<
+        SyntaxPiece,
+    > {
+        let cut = self.items(text, words)
+        let over = (from: int, to: int) -> read(text.substring(cut[from].from, cut[to].to))
+        mut pieces: List<SyntaxPiece> = []
+        mut i = 0
+        while i < cut.length {
+            let r = reached(cut, i, over)
+            pieces.push(SyntaxPiece { item: cut[r.to] with { from: cut[i].from }, tree: r.tree })
+            i = r.to + 1
+        }
+        pieces
+    }
+
+    /// The tree of `texts` read one after another, a line apart, `trees[i]` the start parsed over `texts[i]` alone: no text
+    /// is read again. There is one at least, and each but the last ends where its last line does, as an item does.
+    fn lines_joined(texts: List<string>, trees: List<SyntaxTree>) -> SyntaxTree {
+        if trees.length == 1 { return trees[0] }
+        let line = (0..self.lexicon.breaks.length).find(self.lexicon.breaks[it]) ?? -1
+        mut items: List<SyntaxItem> = []
+        mut at = 0
+        for i, t in texts {
+            let to = at + t.length
+            let ended_by = if i + 1 < texts.length { line } else { -1 }
+            items.push(SyntaxItem { from: at, to: to, ended_by: ended_by })
+            at = to + 1
+        }
+        self.joined(texts.join("\n"), items, trees)
+    }
+
+    /// The tree of `text` made of its items' trees, `trees[i]` the start parsed over `items[i]`'s bytes: each item's
+    /// entries under one start node, the break that ends an item a token of its own between it and the next.
+    fn joined(text: string, items: List<SyntaxItem>, trees: List<SyntaxTree>) -> SyntaxTree {
+        mut kinds: List<SyntaxTokenId> = []
+        mut ends: List<int> = []
+        mut cells: List<int> = []
+        mut notes: SyntaxSparse<List<int>> = sparse()
+        mut labels: SyntaxSparse<int> = sparse()
+        mut bound: SyntaxSparse<List<string>> = sparse()
+        for i, t in trees {
+            let at = items[i].from
+            let place = kinds.length
+            let entry = cells.length
+            kinds.extend(t.lexed.kinds)
+            ends.extend(t.lexed.ends.map(it + at))
+            cells
+                .extend(
+                    [if t.kind(e) < t.rules_from { cell(t.kind(e), t.place(e) + place) } else { t.cells[e] } for e in 0..t.count() - 1],
+                )
+            notes.extend(entry, t.notes)
+            labels.extend(entry, t.labels)
+            bound.extend(entry, t.bound)
+            if items[i].ended_by >= 0 {
+                cells.push(cell(items[i].ended_by, kinds.length))
+                kinds.push(items[i].ended_by)
+                ends.push(items[i + 1].from)
+            }
+        }
+        cells.push(cell(self.start + trees[0].rules_from, cells.length + 1))
+        trees[0] with { text: text, lexed: SyntaxLexed { kinds: kinds, ends: ends }, cells: cells, notes: notes, labels: labels, bound: bound }
+    }
+}
+
+/// The last of some items that read as one, and the tree they read as.
+type SyntaxReach = { to: int, tree: SyntaxTree }
+
+/// How far the items `cut` read as one with item `i`, `over` reading those from one to another: the item alone where it
+/// wants nothing more; else as many as are wanted, and where those fail, as far as they read before — so a broken item
+/// never takes the items after it. Each step reads twice the items of the one before, so a run of any length is read a
+/// few times over and no more.
+fn reached(cut: List<SyntaxItem>, i: int, over: fn(int, int) -> SyntaxTree) -> SyntaxReach {
+    mut r = SyntaxReach { to: i, tree: over(i, i) }
+    while r.tree.wants_more() && r.to + 1 < cut.length {
+        let twice = 2 * r.to - i + 1
+        let far = if twice < cut.length { twice } else { cut.length - 1 }
+        let to = (r.to + 1..far).find((k) -> !over(k, k).wants_more()) ?? far
+        r = SyntaxReach { to: to, tree: over(i, to) }
+    }
+    if r.to == i || !r.tree.broken() || r.tree.wants_more() { return r }
+    let ends = cut[i].from + r.tree.read_to()
+    let past? = (i + 1..r.to + 1).find(cut[it].from >= ends) else { return r }
+    SyntaxReach { to: past - 1, tree: over(i, past - 1) }
+}

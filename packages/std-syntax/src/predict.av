@@ -1,0 +1,641 @@
+//! LOOKAHEAD AS FAR AS IT MUST GO: a decision is made by running every branch through the rules' network together on the
+//! real tokens until one branch is left (ALL(*), Parr, Harwell and Fisher, 2014; FRONT_END §21). Each set of
+//! configurations reached is a state of a lookahead automaton and each step from it on a token is remembered, so a
+//! decision met again is a walk through a table. A state is named by its KERNEL: the configurations a token moved into.
+//! Where a place of the network leads reading nothing is worked out ONCE A PLACE, on the empty stack (`SyntaxReach`), and
+//! never written out on a stack: a configuration is read as its place's reach over its own stack (`places`), and a stack
+//! is made only for what the token read leads to. So what is learned is the steps taken, and little else.
+//! A STATE OF ONE BRANCH HAS ONE STACK, however many ways led to it: a stack is every way back at once, a graph whose
+//! shared parts stand once (§3 of the paper; Tomita, 1987). Nested input that reads two ways at each level has two to the
+//! depth ways back and a graph as long as the nesting.
+use @std.bits.{BitSet, bits_of}
+use @std.meta.{code_hash}
+use atn.{CALL, EMPTY, SyntaxAtn}
+
+/// How many new lookahead states and return stacks one decision's walk may make before it names the grammar's defect
+/// instead of growing its tables without bound.
+export const LOOKAHEAD_WORK: int = 1048576
+
+/// What the parses of one network have learned: lookahead states by their kernels, whether each depends on the caller,
+/// and each step taken; return stacks; what each place of the network reaches; and what can follow each rule's end.
+export type SyntaxLearned = {
+    kernels: Cell<List<List<int>>>,
+    ids: Cell<Map<List<int>, int>>,
+    /// Whether each state depends on the caller: a branch has ended the decision's rule, so the tokens past it are
+    /// the caller's, which only the parse knows.
+    ends: Cell<List<bool>>,
+    /// Each step taken, keyed `state * kinds + kind`: to a state, or to a branch as `settled` or below `MET`.
+    steps: Cell<Map<int, int>>,
+    /// The stacks: the top, the stack below and the depth of each. Stack 0 is the empty one; one that is several ways
+    /// back has the top `FORK`.
+    tops: Cell<List<int>>,
+    belows: Cell<List<int>>,
+    depths: Cell<List<int>>,
+    /// Each stack of one top by what it is made of, keyed `below * STACKS + top`.
+    stacks: Cell<Map<int, int>>,
+    /// The ways back a fork is: stacks of one top each, in order, no two alike in their top and in standing on nothing.
+    forks: Cell<Map<int, List<int>>>,
+    /// The stack each set of stacks joined is, by the set in order.
+    joins: Cell<Map<List<int>, int>>,
+    reaches: Cell<Map<int, SyntaxReach>>,
+    /// Where each kind read past a rule's end leads with nothing known of its caller, by the rule.
+    afters: Cell<Map<int, Map<int, List<int>>>>,
+    /// The token kinds read from each state with nothing below it: what a call returning there can go on with.
+    afterwards: Cell<Map<int, BitSet>>,
+    /// Each decision's first state on a stack, keyed `stack * 65536 + decision`; how many calls each decision last needed.
+    opened: Cell<Map<int, int>>,
+    contexts: Cell<Map<int, int>>,
+    /// Each decision's first state on the nearest calls under way, keyed by the decision and those calls' returns.
+    contexted: Cell<Map<List<int>, int>>,
+    /// How much new work the walk under way may do, -1 where none is walking; whether it has run out; and the branches
+    /// alive when it did.
+    work: Cell<int>,
+    exhausted: Cell<bool>,
+    over_branches: Cell<List<int>>,
+    /// Whether a parse took a branch where it had looked as far ahead as it may and more than one was left: the next
+    /// error of that parse says so.
+    guessed: Cell<bool>,
+}
+
+/// Where a state of the network leads reading nothing, with nothing known below it: each configuration that reads a
+/// token, as branch 0; what reading each kind from them leads to; and the state that ends its rule where it can get
+/// there, else -1.
+type SyntaxReach = { kept: List<int>, onto: Map<int, List<int>>, stop: int }
+
+/// Nothing learned: an identity, its every table a cell, so each copy learns into the one.
+export fn learning() -> SyntaxLearned {
+    SyntaxLearned {
+        kernels: Cell.new([]),
+        ids: Cell.new({}),
+        ends: Cell.new([]),
+        steps: Cell.new({}),
+        tops: Cell.new([0]),
+        belows: Cell.new([0]),
+        depths: Cell.new([0]),
+        stacks: Cell.new({}),
+        forks: Cell.new({}),
+        joins: Cell.new({}),
+        reaches: Cell.new({}),
+        afters: Cell.new({}),
+        afterwards: Cell.new({}),
+        opened: Cell.new({}),
+        contexts: Cell.new({}),
+        contexted: Cell.new({}),
+        work: Cell.new(-1),
+        exhausted: Cell.new(false),
+        over_branches: Cell.new([]),
+        guessed: Cell.new(false),
+    }
+}
+
+/// What the parses of each network have learned in this process, by the network's print.
+once fn learnings() -> Cell<Map<int, SyntaxLearned>> { Cell.new({}) }
+
+/// What the parses of the network printed `print` have learned: every parse by one grammar learns into one table, so a
+/// decision is worked out once a process. A step may have been learned for another parse, so
+/// whoever takes the table up reads the code that learns.
+export fn learned_for(print: int) -> SyntaxLearned {
+    let _ = code_hash(learned_coded)
+    let known = learnings().get().get(print)
+    if known != null { return known! }
+    let made = learning()
+    learnings().put(print, made)
+    made
+}
+
+/// All a parse learns by, for its code to be told by. Never run.
+fn learned_coded(l: SyntaxLearned, atn: SyntaxAtn) -> int {
+    let s = l.started(atn, 0, l.stacked(0, 0))
+    l.stepped(atn, s, 0) + l.reads_after(atn, s).members().length
+}
+
+/// A step not taken yet.
+const UNKNOWN: int = -1
+
+/// How deep a return stack may grow while one decision is simulated: past it a call is not followed.
+const DEEPEST: int = 24
+
+/// How many tokens a decision may read before it takes the branch its next token starts.
+export const FARTHEST: int = 4096
+
+/// How many of the calls under way a decision asks first, where the rule's end leaves it guessing.
+const NEAREST: int = 2
+
+/// How deep a language's decisions are walked when it is compiled.
+export const WARM: int = 4
+
+/// How many states of one decision are left when it is compiled: past them, the input it meets walks the rest.
+const WARM_STATES: int = 8
+
+/// The top of a stack that is several ways back.
+const FORK: int = -1
+
+/// What a configuration's stack is multiplied by, above its state and branch.
+const STACKS: int = 4294967296
+
+/// A configuration: a state, the branch it began in, and the stack it would return by — one int.
+fn config(state: int, branch: int, stack: int) -> int { stack * STACKS + state * BRANCHES + branch }
+
+fn state_of(c: int) -> int { c / BRANCHES % 4194304 }
+
+fn branch_of(c: int) -> int { c % BRANCHES }
+
+/// How many branches a decision may have: a configuration's low bits.
+export const BRANCHES: int = 1024
+
+fn stack_of(c: int) -> int { c / STACKS }
+
+/// The branch a step settles on where one branch is left, as a step encodes it.
+fn settled(branch: int) -> int { -branch - 2 }
+
+/// Where a step settles because branches MET — their configurations stand alike, so the least is taken: below every
+/// `settled`, so a walk can tell a guess from an answer.
+const MET: int = -1026
+
+/// The branch a step settled on, met or left alone.
+export fn branch_settled(step: int) -> int { if step <= MET { MET - step } else { -step - 2 } }
+
+/// Whether a step settled because branches met.
+export fn met(step: int) -> bool { step <= MET }
+
+/// What can be read from a place: the configuration `at`, as branch 0, its stack standing on the stack `on`.
+type SyntaxStand = { at: int, on: int }
+
+/// Each ambiguity a language's decisions meet walked `depth` tokens and `WARM_STATES` states deep: the decision, the two
+/// branches, and the tokens that reach it.
+export fn clashes_within(atn: SyntaxAtn, depth: int) -> List<List<int>> {
+    let learned = learning()
+    [c for d in 0..atn.decisions.length for c in learned.clashes_of(atn, d, depth)]
+}
+
+/// Each ambiguity the decisions `decisions` meet walked `depth` tokens and `WARM_STATES` states deep, one learning shared.
+export fn clashes_for(atn: SyntaxAtn, decisions: List<int>, depth: int) -> List<List<int>> {
+    let learned = learning()
+    decisions.flat_map((d) -> learned.clashes_of(atn, d, depth))
+}
+
+impl SyntaxLearned {
+    /// Decision `d`'s automaton left breadth first, state by state, to `depth` tokens and `WARM_STATES` states: each
+    /// ambiguity met, with the tokens that reach it.
+    fn clashes_of(atn: SyntaxAtn, d: int, depth: int) -> List<List<int>> {
+        let begun = seeds(atn, d, 0)
+        mut out = self.clash(atn, d, begun, [])
+        let first = self.first(atn, d)
+        mut queue = if first >= 0 { [first] } else { [] }
+        mut paths: List<List<int>> = [[]]
+        mut queued: Map<int, bool> = {first: true}
+        mut at = 0
+        while at < queue.length && at < WARM_STATES {
+            let s = queue[at]
+            let path = paths[at]
+            at = at + 1
+            if path.length >= depth { continue }
+            for kind, read in self.left(atn, s) {
+                if self.steps.get().has(s * atn.kinds + kind) { continue }
+                let kernel = each_once(self.merged(read))
+                let next = self.taken(atn, s, kind, kernel)
+                let reached = path.concat([kind])
+                if met(next) { out.extend(self.clash(atn, d, kernel, reached)) }
+                if next >= 0 && !queued.has(next) {
+                    queued.set(next, true)
+                    queue.push(next)
+                    paths.push(reached)
+                }
+            }
+        }
+        out
+    }
+
+    /// The ambiguity decision `d` meets where `kernel` is never to be parted, reached on `path`: none where it is.
+    fn clash(atn: SyntaxAtn, d: int, kernel: List<int>, path: List<int>) -> List<List<int>> {
+        let branches = bits_of(kernel.map(branch_of), BRANCHES).members()
+        if branches.length < 2 || !self.inseparable(atn, kernel) { return [] }
+        [[d, branches[0], branches[1]].concat(path)]
+    }
+
+    /// The state or branch the next step from `s` on `kind` reaches: one load where it was taken before, else worked out
+    /// and kept.
+    fn stepped(atn: SyntaxAtn, s: int, kind: int) -> int {
+        let at = s * atn.kinds + kind
+        let known = self.steps.get().get(at)
+        if known != null { return known! }
+        self.taken(atn, s, kind, self.onto(atn, self.kernel(s), kind))
+    }
+
+    /// The step from `s` on `kind`, which reaches `kernel`, judged and kept; one the walk ran out of work in is no
+    /// step, and is not kept.
+    fn taken(atn: SyntaxAtn, s: int, kind: int, kernel: List<int>) -> int {
+        let next = self.judged(atn, kernel, self.least(s))
+        if self.exhausted.get() { return next }
+        self.steps.put(s * atn.kinds + kind, next)
+        next
+    }
+
+    /// What the kernel `kernel` decides, `least` the branch to take where it holds nothing: the branch where one is
+    /// left, or where every configuration it reaches shares its state and stack with another branch's — they can never
+    /// part, so the least is taken; else the state it is.
+    fn judged(atn: SyntaxAtn, kernel: List<int>, least: int) -> int {
+        if kernel.is_empty() { return settled(least) }
+        let one = branch_of(kernel[0])
+        if kernel.all(branch_of(it) == one) { return settled(one) }
+        let known = self.ids.get().get(kernel)
+        if known != null { return known! }
+        let alike = self.inseparable(atn, kernel)
+        if self.exhausted.get() || !alike && !self.spending() {
+            self.stopped_at(kernel)
+            return settled(least)
+        }
+        if alike { return MET - (kernel.map(branch_of).min() ?? 0) }
+        let made = self.kernels.get().length
+        self.kernels.push(kernel)
+        self.ids.put(kernel, made)
+        self.ends.push(kernel.any((c) -> self.places(atn, c).any((p) -> self.grounded(atn, p))))
+        made
+    }
+
+    /// The kernel that reading `kind` from `kernel` reaches: from each configuration's places, what the place's reach
+    /// leads to over its stack, and past a rule's end where the caller is not known, whatever can follow the rule.
+    fn onto(atn: SyntaxAtn, kernel: List<int>, kind: int) -> List<int> {
+        mut out: List<int> = []
+        for c in kernel {
+            if self.exhausted.get() { break }
+            let b = branch_of(c)
+            for place in self.places(atn, c) {
+                let reach = self.reach(atn, state_of(place))
+                let stack = stack_of(place)
+                for to in reach.onto.get(kind) ?? [] { out.push(self.over(to, stack) + b) }
+                if stack == 0 && reach.stop >= 0 {
+                    for to in self.past(atn, reach.stop).get(kind) ?? [] { out.push(to + b) }
+                }
+            }
+        }
+        let kernel_read = each_once(self.merged(out))
+        if self.exhausted.get() { self.stopped_at(kernel) }
+        kernel_read
+    }
+
+    /// The configurations `cs`, those of one state and branch as one over every way back they have; one that returns
+    /// nowhere stays apart.
+    fn merged(cs: List<int>) -> List<int> {
+        mut stacks: Map<int, List<int>> = {}
+        for c in cs {
+            let stack = stack_of(c)
+            let place = if stack == 0 { -1 - c } else { c % STACKS }
+            stacks.set(place, (stacks.get(place) ?? []).concat([stack]))
+        }
+        if stacks.length == cs.length { return cs }
+        [if place < 0 { -1 - place } else { place + self.joined(each_once(ways)) * STACKS } for place, ways in stacks]
+    }
+
+    /// Where the configuration `c` stands reading nothing, as branch 0: its own state over its stack, and, from each
+    /// that can end its rule, each state that rule returns to over the stack below.
+    fn places(atn: SyntaxAtn, c: int) -> List<int> {
+        mut out = [c - branch_of(c)]
+        mut at = 0
+        mut forked = false
+        while at < out.length {
+            let place = out[at]
+            let stack = stack_of(place)
+            at = at + 1
+            if stack == 0 || self.reach(atn, state_of(place)).stop < 0 { continue }
+            forked = forked || self.tops.get()[stack] == FORK
+            for way in self.ways(stack) {
+                let back = config(self.tops.get()[way], 0, self.belows.get()[way])
+                if !forked || !out.contains(back) { out.push(back) }
+            }
+        }
+        out
+    }
+
+    /// Whether a configuration's place can end its rule with nothing known of the caller.
+    fn grounded(atn: SyntaxAtn, place: int) -> bool { stack_of(place) == 0 && self.reach(atn, state_of(place)).stop >= 0 }
+
+    /// Every token kind the state `s` can read, in the order its kernel's places read them, and the kernel reading it
+    /// reaches, as it was read: `onto` of them all, in one walk.
+    fn left(atn: SyntaxAtn, s: int) -> Map<int, List<int>> {
+        mut out: Map<int, List<int>> = {}
+        for c in self.kernel(s) {
+            let b = branch_of(c)
+            for place in self.places(atn, c) {
+                let reach = self.reach(atn, state_of(place))
+                let stack = stack_of(place)
+                for kind, tos in reach.onto {
+                    out
+                        .set(
+                            kind,
+                            (out.get(kind) ?? []).concat([self.over(to, stack) + b for to in tos]),
+                        )
+                }
+                if stack != 0 || reach.stop < 0 { continue }
+                for kind, tos in self.past(atn, reach.stop) { out.set(kind, (out.get(kind) ?? []).concat([to + b for to in tos])) }
+            }
+        }
+        out
+    }
+
+    /// Whether no configuration `kernel` reaches stands alone at its state with a way back: every way back of every one
+    /// is one of another branch there, so no token can ever part the branches. Where one way of one branch is no other's
+    /// it is not, and that is told with no stack made; else what each branch reaches is written out and compared.
+    fn inseparable(atn: SyntaxAtn, kernel: List<int>) -> bool {
+        let b = branch_of(kernel[0])
+        let one? = self.standing(atn, kernel[0]).first() else { return false }
+        if !kernel
+            .any((c) -> branch_of(c) != b && self.standing(atn, c).any((s) -> self.stands_in(one, s))) { return false }
+        mut reached: Map<int, Map<int, List<int>>> = {}
+        for c in kernel {
+            for s in self.standing(atn, c) {
+                let at = self.over(s.at, s.on)
+                let place = state_of(at) * 2 + if stack_of(at) == 0 { 0 } else { 1 }
+                mut stacks = reached.get(place) ?? {}
+                stacks.set(branch_of(c), (stacks.get(branch_of(c)) ?? []).concat([stack_of(at)]))
+                reached.set(place, stacks)
+            }
+        }
+        reached.values().all((stacks) -> self.all_shared(stacks.values()))
+    }
+
+    /// Whether every way back of each branch is another's too, `branches` the stacks each has at one state: all empty,
+    /// or none.
+    fn all_shared(branches: List<List<int>>) -> bool {
+        if branches.length < 2 { return false }
+        if branches[0][0] == 0 { return true }
+        let stacks = branches.map((ways) -> self.joined(each_once(ways)))
+        stacks.all((s) -> s == stacks[0]) ||
+            (0..stacks.length)
+                .all((i) -> self.holds([stacks[j] for j in 0..stacks.length if j != i], stacks[i]))
+    }
+
+    /// Whether every way back `one` is, one of `stacks` is too.
+    fn holds(stacks: List<int>, one: int) -> bool {
+        let all = self.joined(each_once(stacks))
+        self.joined(each_once([all, one])) == all
+    }
+
+    /// Everything the configuration `c` can read from: what each place's reach kept, and the end of its rule where the
+    /// caller is not known.
+    fn standing(atn: SyntaxAtn, c: int) -> List<SyntaxStand> {
+        [SyntaxStand { at: to, on: stack_of(place) } for place in self.places(atn, c) for to in self.stands(atn, place)]
+    }
+
+    /// What can be read from the place `place`, each over its stack as branch 0.
+    fn stands(atn: SyntaxAtn, place: int) -> List<int> {
+        let reach = self.reach(atn, state_of(place))
+        if stack_of(place) != 0 || reach.stop < 0 { return reach.kept }
+        reach.kept.concat([reach.stop * BRANCHES])
+    }
+
+    /// Whether the first way back of `one` is a way back of `other`, at one state.
+    fn stands_in(one: SyntaxStand, other: SyntaxStand) -> bool {
+        state_of(one.at) == state_of(other.at) &&
+            self.leads(stack_of(one.at), one.on, stack_of(other.at), other.on)
+    }
+
+    /// Whether the first way back of the stack `a` standing on `under_a` is one of the stack `b` standing on `under_b`.
+    fn leads(a: int, under_a: int, b: int, under_b: int) -> bool {
+        if a == 0 && under_a != 0 { return self.leads(under_a, 0, b, under_b) }
+        if b == 0 && under_b != 0 { return self.leads(a, under_a, under_b, 0) }
+        if a == b && under_a == under_b { return true }
+        if a == 0 || b == 0 { return false }
+        let way = self.ways(a)[0]
+        self
+            .ways(b)
+            .any(
+                (w) -> self.tops.get()[w] == self.tops.get()[way] &&
+                    self.leads(self.belows.get()[way], under_a, self.belows.get()[w], under_b),
+            )
+    }
+
+    /// The configuration `c`, of branch 0, its stack set on `stack`.
+    fn over(c: int, stack: int) -> int {
+        let rel = stack_of(c)
+        if stack == 0 || rel == 0 { return c + stack * STACKS }
+        config(state_of(c), 0, self.stacked(rel, stack))
+    }
+
+    /// The stack `rel` set on `stack`: the returns of each way it is pushed onto it, the innermost last.
+    fn stacked(rel: int, stack: int) -> int {
+        if rel == 0 { return stack }
+        if self.tops.get()[rel] == FORK { return self.joined(each_once(self.ways(rel).map((w) -> self.stacked(w, stack)))) }
+        self.pushed(self.tops.get()[rel], self.stacked(self.belows.get()[rel], stack))
+    }
+
+    /// The stack `top` on `below`, made where it is new.
+    fn pushed(top: int, below: int) -> int {
+        let key = below * STACKS + top
+        let known = self.stacks.get().get(key)
+        if known != null { return known! }
+        if !self.spending() { return 0 }
+        let made = self.tops.get().length
+        self.tops.push(top)
+        self.belows.push(below)
+        self.depths.push(self.depths.get()[below] + 1)
+        self.stacks.put(key, made)
+        made
+    }
+
+    /// The ways back the stack `stack` is: itself where it has one top.
+    fn ways(stack: int) -> List<int> { if self.tops.get()[stack] == FORK { self.forks.get().get(stack)! } else { [stack] } }
+
+    /// The stack that is every way back the stacks `stacks` are and no other: none of them empty, in order, each once.
+    /// Those of one top are one push onto what is below them joined, so a set of ways back has one spelling and is one
+    /// stack.
+    fn joined(stacks: List<int>) -> int {
+        if stacks.length == 1 { return stacks[0] }
+        let known = self.joins.get().get(stacks)
+        if known != null { return known! }
+        mut unders: Map<int, List<int>> = {}
+        for s in stacks {
+            for way in self.ways(s) {
+                let under = self.belows.get()[way]
+                let top = self.tops.get()[way] * 2 + if under == 0 { 0 } else { 1 }
+                unders.set(top, (unders.get(top) ?? []).concat([under]))
+            }
+        }
+        let ways = [self.pushed(top / 2, if top % 2 == 0 { 0 } else { self.joined(each_once(under)) }) for top, under in unders]
+            .sorted()
+        let made = if ways.length == 1 { ways[0] } else { self.forked(ways) }
+        if !self.exhausted.get() { self.joins.put(stacks, made) }
+        made
+    }
+
+    /// The stack that is the ways back `ways`, made where it is new.
+    fn forked(ways: List<int>) -> int {
+        let known = self.joins.get().get(ways)
+        if known != null { return known! }
+        if self.exhausted.get() || !self.spending() { return 0 }
+        let made = self.tops.get().length
+        self.tops.push(FORK)
+        self.belows.push(0)
+        self.depths.push(ways.map((w) -> self.depths.get()[w]).max()!)
+        self.forks.put(made, ways)
+        self.joins.put(ways, made)
+        made
+    }
+
+    /// Where the state `s` leads reading nothing, the network walked once — through empty edges, into rules called and
+    /// out of those again. A rule's own end is not read through: what follows is its caller's.
+    fn reach(atn: SyntaxAtn, s: int) -> SyntaxReach {
+        let known = self.reaches.get().get(s)
+        if known != null { return known! }
+        mut seen: Map<int, bool> = {}
+        mut work = [config(s, 0, 0)]
+        mut kept: List<int> = []
+        mut stop = -1
+        while !work.is_empty() {
+            let c = work.pop()
+            if seen.has(c) { continue }
+            seen.set(c, true)
+            let at = state_of(c)
+            let stack = stack_of(c)
+            if atn.stop_of[at] >= 0 {
+                if stack == 0 { stop = at } else { work.push(config(self.tops.get()[stack], 0, self.belows.get()[stack])) }
+            } else if atn.reading[at] {
+                kept.push(c)
+            }
+            for e in atn.edges[at] {
+                if e.reads == EMPTY {
+                    work.push(config(e.to, 0, stack))
+                } else if e.reads <= CALL && self.depths.get()[stack] < DEEPEST {
+                    work.push(config(atn.starts[CALL - e.reads], 0, self.pushed(e.to, stack)))
+                }
+            }
+        }
+        let ways = self.merged(kept)
+        let made = SyntaxReach { kept: ways, onto: self.by_kind(atn, ways), stop: stop }
+        if !self.exhausted.get() { self.reaches.put(s, made) }
+        made
+    }
+
+    /// Where each token kind read past the end `stop` of a rule leads with nothing known of its caller, as branch 0:
+    /// whatever can follow the rule, and what the end itself reads, as the last rule's reads the input's.
+    fn past(atn: SyntaxAtn, stop: int) -> Map<int, List<int>> {
+        let r = atn.stop_of[stop]
+        let known = self.afters.get().get(r)
+        if known != null { return known! }
+        let made = self.by_kind(atn, [stop * BRANCHES].concat(self.beyond(atn, r)))
+        if !self.exhausted.get() { self.afters.put(r, made) }
+        made
+    }
+
+    /// Every configuration, as branch 0, that reads a token after rule `r` ends with nothing known of its caller: what
+    /// every return to it reaches, and on past the end of each rule that reaches, each rule once.
+    fn beyond(atn: SyntaxAtn, r: int) -> List<int> {
+        mut seen: Map<int, bool> = {r: true}
+        mut ends = [r]
+        mut made: List<int> = []
+        while !ends.is_empty() {
+            let ended = ends.pop()
+            for back in atn.returns[ended] {
+                let reach = self.reach(atn, back)
+                made.extend(reach.kept)
+                if reach.stop < 0 || seen.has(atn.stop_of[reach.stop]) { continue }
+                seen.set(atn.stop_of[reach.stop], true)
+                ends.push(atn.stop_of[reach.stop])
+                made.push(reach.stop * BRANCHES)
+            }
+        }
+        made
+    }
+
+    /// What reading each token kind leads to from the configurations `cs`, each over its own stack, as branch 0.
+    fn by_kind(atn: SyntaxAtn, cs: List<int>) -> Map<int, List<int>> {
+        mut place: Map<int, int> = {}
+        mut rows: List<List<int>> = []
+        for c in cs {
+            let stack = stack_of(c)
+            for e in atn.edges[state_of(c)] {
+                if e.reads < 0 { continue }
+                let i = place.get(e.reads) ?? rows.length
+                if i == rows.length {
+                    place.set(e.reads, i)
+                    rows.push([])
+                }
+                rows[i].push(config(e.to, 0, stack))
+            }
+        }
+        mut out: Map<int, List<int>> = {}
+        for kind, i in place { out.set(kind, self.merged(rows[i])) }
+        out
+    }
+
+    /// Decision `d`'s first state, or its branch, knowing nothing of the calls under way.
+    fn first(atn: SyntaxAtn, d: int) -> int { self.started(atn, d, 0) }
+
+    /// Decision `d`'s first state on `stack`, or its branch.
+    fn started(atn: SyntaxAtn, d: int, stack: int) -> int {
+        let key = stack * 65536 + d
+        let known = self.opened.get().get(key)
+        if known != null { return known! }
+        let made = self.judged(atn, seeds(atn, d, stack), 0)
+        if self.exhausted.get() { return made }
+        self.opened.put(key, made)
+        made
+    }
+
+    /// How many of the calls under way decision `d` asks first: as many as it last needed, else `NEAREST`.
+    fn context_for(d: int) -> int { self.contexts.get().get(d) ?? NEAREST }
+
+    /// Whether state `s` depends on the caller.
+    fn ending(s: int) -> bool { self.ends.get()[s] }
+
+    /// The token kinds state `back` reads, reading nothing first and returning nowhere: what a call returning there can
+    /// go on with — a recovery's anchor. Remembered.
+    fn reads_after(atn: SyntaxAtn, back: int) -> BitSet {
+        let known = self.afterwards.get().get(back)
+        if known != null { return known! }
+        let reach = self.reach(atn, back)
+        let own = if reach.stop < 0 { [] } else { [e.reads for e in atn.edges[reach.stop] if e.reads >= 0] }
+        let made = bits_of(reach.onto.keys().concat(own), atn.kinds)
+        self.afterwards.put(back, made)
+        made
+    }
+
+    fn kernel(s: int) -> List<int> { self.kernels.get()[s] }
+
+    /// The least branch alive at state `s`.
+    fn least(s: int) -> int { self.kernel(s).map(branch_of).min() ?? 0 }
+
+    /// The branches alive at state `s`.
+    fn alive_branches(s: int) -> List<int> { bits_of(self.kernel(s).map(branch_of), BRANCHES).members() }
+
+    /// Starts a walk with the work it may spend on new states and return stacks.
+    fn begin() {
+        self.work.set(LOOKAHEAD_WORK)
+        self.exhausted.set(false)
+        self.over_branches.set([])
+    }
+
+    /// Stops charging work: the walk has ended, and what it ran out on is its own, so the next decision starts unspent.
+    fn idle() {
+        self.work.set(-1)
+        self.exhausted.set(false)
+        self.over_branches.set([])
+    }
+
+    /// Whether the walk under way may make one more state or stack, charging it.
+    fn spending() -> bool {
+        let left = self.work.get()
+        if left == 0 {
+            self.exhausted.set(true)
+            return false
+        }
+        if left > 0 { self.work.set(left - 1) }
+        true
+    }
+
+    /// Notes the branches alive in `kernel` where the walk ran out of work, once.
+    fn stopped_at(kernel: List<int>) {
+        self.exhausted.set(true)
+        if self.over_branches.get().is_empty() { self.over_branches.set(bits_of(kernel.map(branch_of), BRANCHES).members()) }
+    }
+}
+
+/// The configurations `cs` sorted, each once: a kernel's one spelling.
+fn each_once(cs: List<int>) -> List<int> {
+    let sorted = cs.sorted()
+    [sorted[i] for i in 0..sorted.length if i == 0 || sorted[i - 1] != sorted[i]]
+}
+
+/// Each of decision `d`'s branches at the state it begins at, on `stack`, sorted.
+fn seeds(atn: SyntaxAtn, d: int, stack: int) -> List<int> { [config(begin, b, stack) for b, begin in atn.decisions[d]].sorted() }
+

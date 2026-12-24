@@ -1,0 +1,529 @@
+// A program of C units linked over and over where it stands: how each image was made, then what it says.
+use @std.cli.{argv}
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{
+    env,
+    list_dir,
+    make_dirs,
+    read_bytes,
+    remove,
+    removed_tree,
+    renamed,
+    this_process,
+    write_text,
+}
+use @std.link.{LINK_PACKAGE, LinkAsk, LinkKind, image_laid_again, image_outgrown, linked_image}
+use @std.link.flags.{LinkFlags}
+use @std.link.units.{LinkUnit}
+use @std.test.{HostKind}
+use @std.path.{joined_path}
+use @std.process.{Env, Exit, cmd, parallel, this_program, tool_at}
+
+/// A unit's C: its name, its text, its language, how hard it is compiled, and the fns it defines where they are not the one
+/// of its name.
+type Unit = {
+    name: string,
+    text: string,
+    language: string = "c",
+    effort: string = "-O2",
+    fns: List<string>? = null,
+}
+
+/// A link of a case: its units but the entry, the library beside them, its kind, and what befalls the image first.
+type Step = {
+    units: List<Unit>,
+    library: string = "",
+    kind: LinkKind = LinkKind.Development,
+    before: fn(string) = (_out) -> {},
+    after: fn(LinkAsk) -> string = (_ask) -> "",
+}
+
+/// A run of links over one image, and what it is of.
+type Case = { said: string, steps: List<Step> }
+
+/// Where the case's files stand: said by the process that started this one, where one did.
+once fn base() -> string { argv().get(1) ?? "/tmp/avra-linked-${this_process()}" }
+
+/// Where the image stands.
+fn image() -> string { joined_path(base(), "out") }
+
+/// What `program` says of `args`, run in the directory `at` where one is named: its output, or how it stopped.
+fn ran(program: string, args: List<string>, at: string? = null) -> string {
+    match (cmd(tool_at("tool", program), args) with { cwd: at }).run() {
+        .Ok(o) -> o.stdout.trim(),
+        .Err(.Failed(_, o)) -> "stopped: ${o.stderr.trim().replace(base(), "")}",
+        .Err(e) -> "stopped: ${e.describe().message}",
+    }
+}
+
+/// `u` compiled beside units of the names `names`, each written as the backend would, its object kept: in a directory of
+/// this process's own, by the unit's name alone, which ELF's objects keep.
+fn compiled(u: Unit, names: List<string>) -> LinkUnit {
+    let at = joined_path(base(), "${this_process()}")
+    let _ = make_dirs(at)
+    let c = "${u.name}.c"
+    let _ = write_text(joined_path(at, c), u.text)
+    let said = ran(
+        "/usr/bin/clang",
+        [u.effort, "-w", "-fPIC", "-fexceptions", "-x", u.language, "-c", c, "-o", "${c}.o"]
+            .concat(names.map("-D${it}=av_${it}")),
+        at: at,
+    )
+    if said != "" { println(said) }
+    LinkUnit {
+        name: u.name,
+        fns: u.fns,
+        object: in_force().kept(read_bytes(joined_path(at, "${c}.o")) catch { "".bytes() }),
+    }
+}
+
+/// The library whose `helper` is `body`, as an archive a link takes from what it needs.
+fn library(body: string) -> List<string> {
+    if body == "" { return [] }
+    let at = joined_path(base(), "helper${body.length}")
+    let _ = write_text("${at}.c", "int helper(int n) { ${body} }")
+    let _ = ran("/usr/bin/clang", ["-O2", "-c", "${at}.c", "-o", "${at}.o"])
+    let _ = ran("/usr/bin/ar", ["-rcs", "${at}.a", "${at}.o"])
+    ["${at}.a"]
+}
+
+/// What `s` asks to be linked.
+fn asked(s: Step) -> LinkAsk {
+    let words = library(s.library)
+    let units = s.units.concat(if s.units.any(it.name == "main") { [] } else { [MAIN] })
+    let names = [n for u in units for n in u.fns ?? [u.name] if n != "main"]
+    LinkAsk {
+        kind: s.kind,
+        at: EnginePlace.Package("program").at("out"),
+        units: units.map((u) -> compiled(u, names)),
+        words: words,
+        libraries: [match HostKind.here() { .MachO -> "-lc++", .Elf -> "-lstdc++" }],
+        alone: [LinkFlags.unreached(HostKind.here())],
+        around: words.join(" "),
+    }
+}
+
+/// The image `s` asks for, linked: how it was made, then what it says.
+fn stood(s: Step) -> string {
+    let ask = asked(s)
+    match linked_image(ask) {
+        .Ok(.Laid(.Unlinked(_))) -> "laid: what moved does not link against it\n    ${ran(image(), [])}",
+        .Ok(m) -> "${m.told()}\n    ${ran(image(), [])}${(s.after)(ask)}",
+        .Err(why) -> "failed: ${unresolved(why) ?? why}",
+    }
+}
+
+/// The names a linker said stand nowhere, as C spells them; none where it failed otherwise.
+fn unresolved(why: string) -> string? {
+    let named = match HostKind.here() {
+        .MachO -> [l.split("\"")[1].strip_prefix("_") ?? "" for l in why.split("\n") if l.contains("referenced from")],
+        .Elf -> [l.split(": ").last()! for l in why.split("\n") if l.contains("undefined symbol: ")],
+    }
+    if named.is_empty() { null } else { "${named.join(", ")} stands nowhere" }
+}
+
+/// The engine a case is linked by.
+fn opened(store: string = "store") -> Engine {
+    let e = Engine.opened(disk_store(EnginePath(joined_path(base(), store))), definitions())
+    e.place("program", base())
+    // LICENSED compiler.setting_read_by_hand: where a test finds the packages it stands in
+    e.place(LINK_PACKAGE, joined_path(env("AVRA_STD")!, "std-link"))
+    e
+}
+
+fn linked(c: Case) {
+    println(c.said)
+    let _ = make_dirs(base())
+    let _ = opened()
+        .answering(
+            () -> {
+                for s in c.steps {
+                    (s.before)(image())
+                    println("  ${stood(s)}")
+                }
+                true
+            },
+        )
+    let _ = removed_tree(base())
+}
+
+/// The entry, calling `answer`.
+const MAIN: Unit = Unit {
+    name: "main",
+    text: "#include <stdio.h>\nint answer(int); int main(void) { printf(\"%d\\n\", answer(1)); return 0; }",
+}
+
+/// The unit `name`, an `int` of an `int`, whose body is `body`, after what it `needs`.
+fn unit(name: string, body: string, needs: string = "") -> Unit { Unit { name: name, text: "${needs}\nint ${name}(int n) { ${body} }" } }
+
+fn answer(body: string, needs: string = "") -> Unit { unit("answer", body, needs) }
+
+/// Units linked as they are.
+fn step(units: List<Unit>) -> Step { Step { units: units } }
+
+const ONE: string = "int one(int);"
+
+const BOTH: string = "int one(int); int two(int);"
+
+/// A unit in C++, whose `name` is C's.
+fn thrower(name: string, body: string, needs: string = "") -> Unit {
+    Unit {
+        name: name,
+        text: "extern \"C\" { int one(int); int two(int); }\n${needs}\nextern \"C\" int ${name}(int n) { ${body} }",
+        language: "c++",
+    }
+}
+
+/// A value with something to do as it goes, so an unwind has a frame to stop at.
+const HELD: string = "#include <stdio.h>\nstruct Held { int n; ~Held() { printf(\"let go %d, \", n); } };"
+
+/// One object of many fns, each answering its number: as a program's code hashes stand.
+fn hashes(rows: Map<string, int>) -> Unit {
+    Unit {
+        name: "code hashes",
+        text: ["int ${k}(int n) { return ${v}; }" for k, v in rows].join("\n"),
+        fns: rows.keys(),
+    }
+}
+
+/// `u` as a compiler that writes it otherwise would.
+fn written_otherwise(u: Unit) -> Unit { u with { effort: "-O0" } }
+
+/// The image linked by a compiler over a store of its own, which knows nothing of the one that stands.
+fn by_another(_out: string) {
+    println(
+        "  by another: ${opened("another").answering(() -> stood(step([answer("return one(n) + 5;", ONE), unit("one", "return 10;")])))}",
+    )
+}
+
+/// What befalls the image before a link.
+fn deleted(out: string) { let _ = remove(out) }
+
+fn copied(out: string) {
+    let _ = ran("/bin/cp", [out, "${out}.copy"])
+    let _ = renamed("${out}.copy", out)
+}
+
+/// What a library's file ends in here.
+fn library_end() -> string { LinkFlags.library(HostKind.here()) }
+
+/// Each file beside the image whose name ends in `end`.
+fn beside(end: string) -> List<string> { [joined_path(base(), f) for f in list_dir(base()) catch [] if f.ends_with(end)] }
+
+fn standing_deleted(_out: string) { for f in beside(".standing${library_end()}") { let _ = remove(f) } }
+
+/// The image started, and left running.
+fn started(out: string) { let _ = ran("/bin/sh", ["-c", "${out} > ${out}.said 2>&1 &"]) }
+
+fn then_said(_ask: LinkAsk) -> string {
+    let _ = ran("/bin/sleep", ["1.1"])
+    "\n    and the one that ran said ${ran("/bin/cat", ["${image()}.said"])}"
+}
+
+/// An entry that calls `answer`, and again a second later.
+const SLOW: Unit = Unit {
+    name: "main",
+    text: "#include <stdio.h>\n#include <unistd.h>\nint answer(int); int main(void) { int a = answer(1); sleep(1); printf(\"%d %d\\n\", a, answer(1)); return 0; }",
+}
+
+/// The image linked whole by two other processes, one after the other: whether they are the same octets.
+fn by_two(_out: string) {
+    let first = whole_by_another()
+    println(
+        "  by two: ${if first.length > 0 && first == whole_by_another() { "the same octets" } else { "they differ" }}",
+    )
+}
+
+/// The octets of the image another process links whole, nothing standing before it.
+fn whole_by_another() -> Bytes {
+    let _ = remove(image())
+    let _ = parallel([cmd(this_program(), [WHOLE, base()]) with { env: Env.Inherit([]) }], 1)
+    read_bytes(image()) catch { "".bytes() }
+}
+
+/// The image run from elsewhere, and where it was built.
+fn elsewhere(out: string) {
+    let _ = make_dirs("${out}.d")
+    let _ = ran("/bin/cp", [out, "${out}.d/out"])
+    println("  elsewhere: ${ran("${out}.d/out", [])}")
+}
+
+/// Seventy units and what adds them, each `by` more.
+fn many(by: int) -> List<Unit> {
+    let names = (0..70).map("u${it}")
+    [
+        answer(
+            "return ${names.map("${it}(n)").join(" + ")};",
+            names.map("int ${it}(int);").join(" "),
+        ),
+    ]
+        .concat(names.map((n) -> unit(n, "return n + ${by};")))
+}
+
+/// The image laid again, where it is owed: what it says then.
+fn laid_again(ask: LinkAsk) -> string {
+    let owed = image_outgrown(ask.at)
+    let laid = image_laid_again(ask) catch why -> { return "\n    not laid: ${why}" }
+    "\n    owed: ${owed}, laid again: ${laid}, owed: ${image_outgrown(ask.at)}, says ${ran(image(), [])}"
+}
+
+/// The image laid again for a program written since: nothing moves.
+fn laid_late(_ask: LinkAsk) -> string {
+    let laid = image_laid_again(asked(step([answer("return 9;")]))) catch why -> { return "\n    not laid: ${why}" }
+    "\n    laid again: ${laid}, says ${ran(image(), [])}"
+}
+
+/// Four processes at one image: three link it, each another body, and one lays it again.
+fn at_once(_out: string) {
+    let me = this_program()
+    let said = parallel(
+        [cmd(me, [k, base()]) with { env: Env.Inherit([]) } for k in ["3", LAYS, "4", "5"]],
+        4,
+    ) catch []
+    println(
+        "  at once: ${[o for o in said if o.exit == Exit.Clean].length} done, ${beside(library_end()).length} files beside",
+    )
+}
+
+const LAYS: string = "lays"
+
+const WHOLE: string = "whole"
+
+/// The image linked by a process of its own: with the body `word` names, whole, or laid again.
+fn one_of_many(word: string) {
+    let _ = opened().answering(() -> done(word, asked(step_of(word))))
+}
+
+fn step_of(word: string) -> Step {
+    if word == WHOLE { return Step { units: [answer("return 1;")], kind: LinkKind.Release } }
+    step([answer("return ${if word == LAYS { "2" } else { word }};")])
+}
+
+/// Whether `ask` was linked, or laid again where `word` says so.
+fn done(word: string, ask: LinkAsk) -> bool {
+    if word == LAYS { return image_laid_again(ask) catch false }
+    match linked_image(ask) { .Ok(_) -> true, .Err(_) -> false }
+}
+
+if argv().length == 2 { one_of_many(argv()[0]) } else { for c in cases() { linked(c) } }
+
+fn cases() -> List<Case> {
+    [
+        Case {
+            said: "nothing moved",
+            steps: [step([answer("return n + 1;")]), step([answer("return n + 1;")])],
+        },
+        Case {
+            said: "a body moved, again and back",
+            steps: [step([answer("return n + ${k};")]) for k in [1, 2, 3, 4, 1]],
+        },
+        Case {
+            said: "the entry moved",
+            steps: [
+                step([answer("return n;")]),
+                step(
+                    [
+                        answer("return n;"),
+                        Unit {
+                            name: "main",
+                            text: "#include <stdio.h>\nint answer(int); int main(int c, char** v) { printf(\"main %d of %d\\n\", answer(2), c); return 0; }",
+                        },
+                    ],
+                ),
+            ],
+        },
+        Case {
+            said: "a fn the program never had, then gone",
+            steps: [
+                step([answer("return 1;")]),
+                step([answer("return late(n);", "int late(int);"), unit("late", "return 70;")]),
+                step([answer("return 2;")]),
+            ],
+        },
+        Case {
+            said: "a fn nothing called until now",
+            steps: [
+                step([answer("return 1;"), unit("one", "return 10;")]),
+                step([answer("return one(n);", ONE), unit("one", "return 10;")]),
+            ],
+        },
+        Case {
+            said: "one body, many callers that stay",
+            steps: [step(
+                [
+                    answer("return one(n) + two(n);", BOTH),
+                    unit("two", "return one(n) * 10;", ONE),
+                    unit("one", "return ${k};"),
+                ],
+            ) for k in [1, 2, 3]],
+        },
+        Case {
+            said: "only a hash moved, in an object of many",
+            steps: [step([answer("return one(n) * 10 + two(n);", BOTH), hashes(rows)]) for rows in [{"one": 5, "two": 7}, {"one": 5, "two": 8}, {"two": 8, "one": 6, "three": 9}]]
+                .concat(
+                    [
+                        step(
+                            [
+                                answer(
+                                    "return three(n) * 10 + two(n);",
+                                    "int three(int); int two(int);",
+                                ),
+                                hashes({"two": 4, "three": 9}),
+                            ],
+                        ),
+                    ],
+                ),
+        },
+        Case {
+            said: "a library another compiler laid",
+            steps: [
+                step([answer("return one(n) + 2;", ONE), unit("one", "return 10;")]),
+                step(
+                    [
+                        answer("return one(n) + 2;", ONE),
+                        written_otherwise(unit("one", "return 10;")),
+                    ],
+                ),
+                Step {
+                    units: [answer("return one(n) + 3;", ONE), unit("one", "return 10;")],
+                    before: by_another,
+                },
+                step([answer("return one(n) + 4;", ONE), unit("one", "return 10;")]),
+            ],
+        },
+        Case {
+            said: "a fn value taken by a unit that stays and by one that moved is one",
+            steps: [step(
+                [
+                    answer(
+                        "return (late(n) == (int)(long)one) * 100 + two(n);",
+                        "${BOTH} int late(int);",
+                    ),
+                    unit("late", "return (int)(long)one;", ONE),
+                    unit("one", "return ++count;", "static int count;"),
+                    unit("two", body, BOTH),
+                ],
+            ) for body in ["return one(n);", "return one(n) + one(n);"]],
+        },
+        Case {
+            said: "what a moved body keeps is kept once",
+            steps: [step(
+                [
+                    answer("one(n); two(n); return one(n);", BOTH),
+                    unit("two", "return one(n);", ONE),
+                    unit("one", "static int kept = ${k}; return ++kept;"),
+                ],
+            ) for k in [0, 10]],
+        },
+        Case {
+            said: "an address in data that stays",
+            steps: [step(
+                [
+                    answer("return held[n](n);", "${BOTH} static int (*held[])(int) = {one, two};"),
+                    unit("one", "return 1;"),
+                    unit("two", "return ${k};"),
+                ],
+            ) for k in [5, 6]],
+        },
+        Case {
+            said: "an unwind from a moved body through one that stays, to a moved one",
+            steps: [step(
+                [
+                    thrower("answer", "try { return two(n); } catch (int e) { return e + ${k}; }"),
+                    thrower("two", "Held h{n}; return one(n) + 1;", HELD),
+                    thrower("one", "throw n + ${k};"),
+                ],
+            ) for k in [10, 20]],
+        },
+        Case {
+            said: "what the library holds and the program never called",
+            steps: [
+                Step { units: [answer("return 1;")], library: "return n + 40;" },
+                Step {
+                    units: [answer("return helper(n);", "int helper(int);")],
+                    library: "return n + 40;",
+                },
+                Step {
+                    units: [answer("return helper(n) + 1;", "int helper(int);")],
+                    library: "return n + 40;",
+                },
+            ],
+        },
+        Case {
+            said: "the library moved",
+            steps: [Step { units: [answer("return helper(n);", "int helper(int);")], library: body } for body in ["return n;", "return n + 2;"]],
+        },
+        Case {
+            said: "a name nothing defines, in a whole image and beside a standing one, then mended",
+            steps: [
+                step([answer("return helpr(n);", "int helpr(int);")]) with { library: "return n;" },
+                step([answer("return helper(n);", "int helper(int);")]) with { library: "return n;" },
+                step([answer("return helpr(n);", "int helpr(int);")]) with { library: "return n;" },
+                step([answer("return helper(n) + 1;", "int helper(int);")]) with { library: "return n;" },
+            ],
+        },
+        Case {
+            said: "a release between two",
+            steps: [
+                step([answer("return 1;")]),
+                Step { units: [answer("return 2;")], kind: LinkKind.Release },
+                Step {
+                    units: [answer("return 2;")],
+                    kind: LinkKind.Release,
+                    before: (_out) -> println("  beside it: ${beside(library_end()).length}"),
+                },
+                step([answer("return 3;")]),
+            ],
+        },
+        Case {
+            said: "one program linked whole by two processes",
+            steps: [Step { units: [answer("return 1;")], kind: LinkKind.Release, before: by_two }],
+        },
+        Case {
+            said: "a file of the image gone or replaced",
+            steps: [
+                step([answer("return 1;")]),
+                Step { units: [answer("return 2;")], before: deleted },
+                Step { units: [answer("return 3;")], before: copied },
+                Step { units: [answer("return 4;")], before: standing_deleted },
+                step([answer("return 5;")]),
+            ],
+        },
+        Case {
+            said: "a copy that stands alone",
+            steps: [step([answer("return 1;")]), Step { units: [answer("return 2;")], before: elsewhere }],
+        },
+        Case {
+            said: "linked while the program runs",
+            steps: [
+                step([answer("return 1;"), SLOW]),
+                step([answer("return 2;"), SLOW]),
+                Step { units: [answer("return 3;"), SLOW], before: started, after: then_said },
+            ],
+        },
+        Case {
+            said: "much moved, and laid again aside",
+            steps: [
+                step(many(0)),
+                Step { units: many(1), after: laid_again },
+                step(many(1)),
+                step(many(1).map(if it.name == "u7" { unit("u7", "return 100;") } else { it })),
+            ],
+        },
+        Case {
+            said: "laid again for a program written since",
+            steps: [step([answer("return 1;")]), Step { units: [answer("return 2;")], after: laid_late }],
+        },
+        Case {
+            said: "many at one image",
+            steps: [
+                step([answer("return 1;")]),
+                step([answer("return 2;")]),
+                Step { units: [answer("return 6;")], before: at_once },
+            ],
+        },
+    ]
+}

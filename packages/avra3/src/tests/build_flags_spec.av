@@ -1,0 +1,84 @@
+// The build's words: the flags avra3 answers, and the old CLI's flags it refuses by name.
+use commands.build.{BuildAsk, build_asked_of, build_declared}
+use @std.cli.{CliResult, Runnable, cli, parse}
+use @std.link.{LinkKind}
+use @std.test.{same}
+
+/// The build command's words with a behavior that does nothing: the spec asks flags, not a build.
+type Quiet = {}
+
+impl Runnable for Quiet {
+    fn run(args: CliResult) -> int { 0 }
+}
+
+fn build_app() -> cli {
+    cli {
+        name: "avra3"
+        version: "0"
+        commands: [build_declared(Quiet {})]
+    }
+}
+
+fn kind_name(words: List<string>) -> string {
+    let p = parse(build_app(), ["build"].concat(words)) catch e -> { return "refused:${e.describe().message}" }
+    match build_asked_of(p) {
+        .Ok(a) -> match a.kind { .Release -> "release", .Development -> "development" }
+        .Err(why) -> "refused:${why}"
+    }
+}
+
+fn refused_flag(words: List<string>) -> string? {
+    let p = parse(build_app(), ["build"].concat(words)) catch e -> { return e.describe().message }
+    match build_asked_of(p) {
+        .Ok(_) -> null
+        .Err(why) -> why
+    }
+}
+
+spec "avra3 build flags" {
+    then "--release asks for the optimized image that stands alone" {
+        same("${kind_name(["--release"])} ${kind_name(["pkg", "--release"])}", "release release")
+    }
+    then "link=whole remains an alias for --release, and no flag asks for development" {
+        same("${kind_name(["link=whole"])} ${kind_name(["pkg"])}", "release development")
+    }
+    then "an old target or wasm flag is refused by name, never taken for a package" {
+        let target = refused_flag(["--target", "wasm", "pkg"]) ?? "none"
+        let wasm = refused_flag(["pkg", "--wasm_reactor"]) ?? "none"
+        let named = refused_flag(["--target=wasm"]) ?? "none"
+        same(
+            "${target} | ${wasm} | ${named}",
+            "`--target` is not carried yet: wasm is avra-35ol.58.3 (docs/2026_11_25_TARGETS.md) | `--wasm_reactor` is not carried yet: wasm is avra-35ol.58.3 (docs/2026_11_25_TARGETS.md) | `--target` is not carried yet: wasm is avra-35ol.58.3 (docs/2026_11_25_TARGETS.md)",
+        )
+    }
+    then "an old pass or saved-reads flag says what avra3 offers instead" {
+        let passes = refused_flag(["--passes_shown"]) ?? "none"
+        let saved = refused_flag(["--reads_saved"]) ?? "none"
+        same(
+            "${passes} | ${saved}",
+            "`--passes_shown` is refused: avra3 has no pass ledger; `--time` says where the build's time and memory went | `--reads_saved` is refused: avra3 keeps what a build reads in its engine store",
+        )
+    }
+    then "every alias spelling of the pass and saved-reads flags names the same replacement" {
+        let row = "`--passes_shown` is refused: avra3 has no pass ledger; `--time` says where the build's time and memory went"
+        let rows = "`--passes_rows` is refused: avra3 has no pass ledger; `--time` says where the build's time and memory went"
+        let saved = "`--reads_saved` is refused: avra3 keeps what a build reads in its engine store"
+        let got = [
+            refused_flag(["--passes"]) ?? "none",
+            refused_flag(["--passes-shown"]) ?? "none",
+            refused_flag(["--passes-rows"]) ?? "none",
+            refused_flag(["--passes_rows"]) ?? "none",
+            refused_flag(["--reads-saved"]) ?? "none",
+        ].join(" | ")
+        same("${got}", "${row} | ${row} | ${rows} | ${rows} | ${saved}")
+    }
+    then "an unknown flag is refused by the CLI, never taken for a package" {
+        same(
+            refused_flag(["--nope", "pkg"]) ?? "none",
+            "`build` takes no `--nope`",
+        )
+    }
+    then "a package, a file, --time, --release and --made are not refused" {
+        same(refused_flag(["pkg", "--time", "--release", "--made", "p/one.av"]) ?? "none", "none")
+    }
+}

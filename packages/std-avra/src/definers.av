@@ -1,0 +1,92 @@
+//! WHERE A SYMBOL IS DECLARED, ONE HEAD AT A TIME: a head's symbols are read from the files that declare any under it, so a
+//! method added to a type gathers that type's again and no other's. Which files those are rests on the heads each file
+//! declares under, which no edit to a member moves.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{by_key, question}
+use @std.syntax.{SyntaxHead}
+use items.{AvraItemKind, AvraSourceFile, AvraSymbol}
+use package.{AvraDefiner, AvraItemName, AvraPackage, AvraPart, AvraFacedItem, declared_symbols, part_of}
+
+/// A symbol the item `item` of a file declares.
+@Encoded
+type AvraDeclaredSymbol = { item: AvraItemName, symbol: AvraSymbol }
+
+export impl AvraPackage {
+    /// The definitions of the parts `parts` of this package that declare `symbol`: one answer a symbol, none as much as
+    /// some, so a fn added or taken away moves what asks that fn alone.
+    fn declaring(parts: List<AvraPart>, symbol: AvraSymbol) -> List<AvraDefiner> {
+        let h? = symbol.head else { return [] }
+        parts.flat_map((part) -> self.definers_at(part, h, symbol) ?? [])
+    }
+
+    /// Each symbol a definition of the part `part` of this package declares under the head `h`, by the definitions that
+    /// declare it: a fn's and a const's by their heads, an impl's methods, a trait's statics and defaults, and a file of
+    /// verbs' fns after their type's.
+    @question
+    @by_key
+    fn definers(part: AvraPart, h: SyntaxHead) -> Map<AvraSymbol, List<AvraDefiner>> {
+        mut out: Map<AvraSymbol, List<AvraDefiner>> = {}
+        for file in self.files_declaring_at(part, h) ?? [] {
+            let lazy = self.owner(file) != null
+            for d in self.symbols_under_at(file, h) ?? [] {
+                out
+                    .set(
+                        d.symbol,
+                        (out.get(d.symbol) ?? [])
+                            .concat(
+                                [
+                                    AvraDefiner {
+                                        package: self.name,
+                                        file: file,
+                                        item: d.item,
+                                        lazy: lazy,
+                                    },
+                                ],
+                            ),
+                    )
+            }
+        }
+        out
+    }
+
+    /// The files of the part `part` of this package that declare a symbol under each head, its files of verbs among them.
+    @question
+    @by_key
+    fn files_declaring(part: AvraPart) -> Map<SyntaxHead, List<AvraSourceFile>> {
+        let verbs = [AvraSourceFile.Written(p) for p in self.verbs_listed() if part_of(p) == part]
+        mut by: Map<SyntaxHead, List<AvraSourceFile>> = {}
+        for f in self.files_in([part]).concat(verbs) { for h in self.heads_declaring(f) { by.set(h, (by.get(h) ?? []).concat([f])) } }
+        by
+    }
+
+    /// Each head the file `file` declares a symbol under.
+    @question
+    fn heads_declaring(file: AvraSourceFile) -> List<SyntaxHead> { [d.symbol.head! for d in self.symbols_declared(file)].distinct() }
+
+    /// The symbols the file `file` declares under each head.
+    @question
+    @by_key
+    fn symbols_under(file: AvraSourceFile) -> Map<SyntaxHead, List<AvraDeclaredSymbol>> { self.symbols_declared(file).grouped_by(it.symbol.head!) }
+
+    /// The symbols the items of the file `file` declare, in order: no signature is part of one, so one that moves asks
+    /// nothing what it declares again.
+    fn symbols_declared(file: AvraSourceFile) -> List<AvraDeclaredSymbol> {
+        let placed = self.placed(file)
+        let owner = self.owner(file)
+        let names = self.item_names(file)
+        mut out: List<AvraDeclaredSymbol> = []
+        for at, faces in self.item_faces(file) {
+            let symbols = faces
+                .flat_map((f) -> declared_symbols(self.moved_face(file, f), placed, owner, self.name))
+            if faces.length == 1 && faces[0].declared.kind == AvraItemKind.Impl {
+                let methods = AvraFacedItem { item: names[at], face: faces[0] }.methods()
+                for i, k in symbols {
+                    out.push(AvraDeclaredSymbol { item: methods[i], symbol: k })
+                }
+                continue
+            }
+            for k in symbols { out.push(AvraDeclaredSymbol { item: names[at], symbol: k }) }
+        }
+        out
+    }
+}

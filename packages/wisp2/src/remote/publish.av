@@ -1,0 +1,88 @@
+//! WHAT A RUNNER STARTS WITH: `host/`, put on a branch of its own where GitHub reads it. Anyone may read that branch, so it
+//! holds these files, the saved disk's name and nothing else.
+use @std.io.{make_dirs, removed_tree}
+use @std.path.{joined_path}
+use @std.process.{Command, inherited}
+use commands.steps.{git_told, printed, run_of, tree_root}
+use remote.github.{HOST_BRANCH}
+use remote.pool.{POOL}
+use remote.round.{RemotePackage, RemoteRound}
+use remote.room.{RemoteRoom}
+use remote.trunk.{tree_store}
+
+/// Where the files stand here, and the workflow's place there.
+const HOST = "packages/wisp2/src/remote/host"
+const WORKFLOW = ".github/workflows/warm.yml"
+const SCRIPTS: List<string> = ["boot.sh", "there.sh", "disk.sh"]
+
+/// The specs of these files.
+const HOST_SPEC = "src/remote/tests/remote_spec.av"
+
+/// What names the saved disk, which the runners themselves write.
+const PACK = "PACK"
+
+/// The branch as it stands, fetched here.
+const HEAD = "refs/warm/head"
+
+/// An index of git's own for it, the tree's left as it is.
+export type RemoteHost = { root: string, index: string }
+
+impl RemoteHost {
+    static fn here() -> Result<RemoteHost, string> {
+        let root = tree_root()?
+        let build = joined_path(root, "build")
+        if make_dirs(build) is .Err(_) { fail "${build} could not be made" }
+        .Ok(RemoteHost { root: root, index: joined_path(build, "remote.index") })
+    }
+
+    /// The branch made these files, once their specs hold over runners, or `here` where none can be had.
+    fn published(here: bool) -> Result<string, string> {
+        for s in SCRIPTS { let _ = printed(run_of("bash", ["-n", joined_path(self.root, "${HOST}/${s}")])?)? }
+        let _ = self.proven(here)?
+        let _ = git_told(["fetch", "-q", "origin", "+refs/heads/${HOST_BRANCH}:${HEAD}"])?
+        let tree = self
+            .tree(
+                [
+                    self.row("warm.yml", WORKFLOW)?,
+                    "100644 ${git_told(["rev-parse", "${HEAD}:${PACK}"])?}\t${PACK}",
+                    ..[self.row(s, s)? for s in SCRIPTS],
+                ],
+            )?
+        if tree == git_told(["rev-parse", "${HEAD}^{tree}"])? { return .Ok("${HOST_BRANCH} says this already") }
+        let about = "warm: what a runner starts with, from wisp2 (avra-p5xo)"
+        let commit = git_told(["commit-tree", tree, "-p", HEAD, "-m", about])?
+        let _ = git_told(["push", "-q", "origin", "${commit}:refs/heads/${HOST_BRANCH}"])?
+        .Ok("${HOST_BRANCH} is ${commit.substring(0, 10)}")
+    }
+
+    /// What `remote_spec.av` says of these files holds: a runner that starts with a broken one cannot be told so. It is
+    /// judged as any round of the package is.
+    fn proven(here: bool) -> Result<string, string> {
+        let round = RemoteRound.of(RemotePackage("wisp2"), RemoteRoom.Share, tree_store())?
+        let files = round.files.filter(it.file.of.ends_with(HOST_SPEC))
+        if files.is_empty() { fail "no ${HOST_SPEC} stands here, which a publish rests on" }
+        let round = round with { files: files }
+        if here { round.ran_here() } else { round.ran(POOL.length) }
+    }
+
+    /// The file `name` as a row of git's index, at `path`.
+    fn row(name: string, path: string) -> Result<string, string> {
+        .Ok("100644 ${git_told(["hash-object", "-w", "${HOST}/${name}"])?}\t${path}")
+    }
+
+    /// git's name for the tree of `rows` alone.
+    fn tree(rows: List<string>) -> Result<string, string> {
+        if removed_tree(self.index) is .Err(_) { fail "${self.index} could not be cleared" }
+        let _ = printed(
+            self.indexed(["update-index", "--add", "--index-info"])? with { stdin: .Lines(rows) },
+        )?
+        .Ok((printed(self.indexed(["write-tree"])?)?).trim())
+    }
+
+    /// git over this index.
+    fn indexed(words: List<string>) -> Result<Command, string> {
+        .Ok(
+            run_of("git", ["-C", self.root].concat(words))? with { env: inherited().with_var("GIT_INDEX_FILE", self.index) },
+        )
+    }
+}

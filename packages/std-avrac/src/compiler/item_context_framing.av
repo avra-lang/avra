@@ -1,0 +1,108 @@
+//! WHICH LAMBDAS CARRY THEIR FRAME OF CONTEXTS: each a body lifts that may read a context — directly,
+//! through a call whose callee may, by calling a fn value or a `dyn` box (either may run anything), or
+//! by making a lambda that may. It is the lambda's own fact, read off the body lowered with nothing
+//! framed, so a body frames alike in every program that runs it, and one whose lambdas never reach a
+//! read frames nothing. A body that boxes, calls through, places or rehomes a box of a placed trait
+//! frames those boxes too.
+use @std.program.query_engine.{QueryDefinition, QueryEngine}
+use @std.program.saved_query.{ListedQuery, definitions_of, query, query_definition}
+use core.{CalledFn, ContextMarks, Ins, PLACED_FRAMES, STATIC_FN}
+
+/// The lambdas the body `asked` names frames, by the symbol each lifts under.
+@query("lower")
+fn body_framing(engine: QueryEngine, asked: BodyAsked) -> List<string> {
+    let plain? = plain_body(engine, asked) else { return [] }
+    framing_of(engine, plain)
+}
+
+/// The lambdas the body `f`, lowered with nothing framed, frames: each it lifts that may read a
+/// context, and its placed boxes where it boxes, calls through or places one.
+fn framing_of(engine: QueryEngine, f: LoweredFn) -> List<string> {
+    let placing = [f.marks].concat([l.marks for l in f.lifts]).any((m) -> places(m))
+    [l.symbol for l in f.lifts if reaches_read(engine, reached(f, l.ins, [l.symbol]))]
+        .concat(if placing { [PLACED_FRAMES] } else { [] })
+}
+
+/// Whether a body marked `m` boxes, calls through, places or rehomes a box of a placed trait.
+fn places(m: ContextMarks) -> bool {
+    m.boxes.any(it.placed) ||
+        m.dyns.any(it.placed) ||
+        !m.placings.is_empty() ||
+        !m.rehomes.is_empty()
+}
+
+/// What instructions of a body reach: whether one reads a context or calls what may run anything,
+/// and the declared fns they call.
+type LambdaReach = { reads: bool, callees: List<CalledFn> }
+
+/// What `ins` of the body `owner` reach, a lambda they make walked as their own; `made` the lambdas
+/// walked already.
+fn reached(owner: LoweredFn, ins: List<Ins>, made: List<string>) -> LambdaReach {
+    mut callees: List<CalledFn> = []
+    for x in ins {
+        let r? = reach_of(owner, x, made) else { continue }
+        if r.reads { return READS }
+        callees = callees.concat(r.callees)
+    }
+    LambdaReach { reads: false, callees: callees }
+}
+
+/// What the instruction `x` of the body `owner` reaches, absent where it reaches nothing.
+fn reach_of(owner: LoweredFn, x: Ins, made: List<string>) -> LambdaReach? {
+    match x {
+        .CallRt(_, row, _) if row == READ_ROW -> READS,
+        .CallPtr(_, _, _) -> READS,
+        .Call(_, callee, _) -> {
+            let c? = callee_named(owner, callee) else { return null }
+            LambdaReach { reads: false, callees: [c] }
+        },
+        .FnAddr(_, sym) -> made_reached(owner, sym, made),
+        .StaticAddr(_, sym) if sym.starts_with(STATIC_FN) -> made_reached(owner, sym.substring(STATIC_FN.length, sym.length), made),
+        rest -> null,
+    }
+}
+
+/// What the lambda `owner` lifts as `symbol` reaches, made where `made` are being walked: nothing
+/// where it is one of them.
+fn made_reached(owner: LoweredFn, symbol: string, made: List<string>) -> LambdaReach {
+    if made.contains(symbol) { return REACHES_NOTHING }
+    let l? = owner.lifts.find(it.symbol == symbol) else { return REACHES_NOTHING }
+    reached(owner, l.ins, made.concat([symbol]))
+}
+
+/// What reaches a read.
+const READS: LambdaReach = LambdaReach { reads: true, callees: [] }
+
+/// What reaches neither a read nor a call.
+const REACHES_NOTHING: LambdaReach = LambdaReach { reads: false, callees: [] }
+
+/// Whether what `r` reaches may read a context: it reads one, or a fn it calls may.
+fn reaches_read(engine: QueryEngine, r: LambdaReach) -> bool { r.reads || r.callees.any(reads_context(engine, body_asked(engine, it))) }
+
+/// Whether running the body `asked` names may read a context: it, or a body it calls, reads one,
+/// calls a fn value or a `dyn` box, or makes a lambda that does. Each body is walked once, so a cycle
+/// of calls ends.
+@query("lower")
+fn reads_context(engine: QueryEngine, asked: BodyAsked) -> bool {
+    let first? = plain_body(engine, asked) else { return false }
+    mut seen: Map<string, bool> = {}
+    mut owed = [first]
+    while !owed.is_empty() {
+        let f = owed.last()!
+        owed = owed.take(owed.length - 1)
+        let r = reached(f, f.ins, [])
+        if r.reads { return true }
+        for c in r.callees {
+            if seen.has(c.symbol) { continue }
+            seen.set(c.symbol, true)
+            let b? = plain_body(engine, body_asked(engine, c)) else { continue }
+            owed.push(b)
+        }
+    }
+    false
+}
+
+collect listed_framing_facts: List<ListedQuery> = @query_definition in self as ListedQuery { definition: it } by it.name
+
+/// The queries which lambdas a body frames is read through, for a process to hand its engine.
+export fn framing_fact_definitions() -> List<QueryDefinition> { definitions_of(listed_framing_facts) }

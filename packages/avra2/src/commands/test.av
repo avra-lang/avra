@@ -1,0 +1,97 @@
+//! `test` — the tests here and below, run.
+use @std.avrac.compiler.place.{Place}
+use @std.cli.{CliResult, Reader, Runnable, arg, command, flag}
+use @std.build.build.{Build}
+use @std.build.link.{build_definitions}
+use @std.build.test.{BuildTestReport, tested}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineLocation}
+use @std.engine.store.{memory_store}
+use @std.test.{Child, Outcome, Plain, Terminal, View}
+use packages_run.{packages_run}
+use targets.{Target}
+
+type Test = {}
+
+impl Runnable for Test {
+    fn run(args: CliResult) -> int {
+        if args.has_flag("built") { return built_tested(args) }
+        let view: dyn View = match Reader.here() {
+            .Person -> Terminal { slow: Cell.new([]) },
+            .Agent(_) or .Program -> Plain {},
+        }
+        view.doing("reading")
+        let here = Place.here()
+        let found = Target.of(here, args.arg("only"))
+        if found.is_empty() {
+            view.refused(none_found(here, args.arg("only")), no_tests_help(here))
+            return 1
+        }
+        packages_run(found, args.arg("only"), args.has_flag("prove"), here, view, programs_tested)
+    }
+}
+
+/// What was looked in where no test was found.
+fn none_found(here: Place, word: string) -> string {
+    let named = here.package()?.name?.of
+    when {
+        !word.is_empty() -> "no tests in `${word}`"
+        named != null -> "no tests in ${named!}"
+        _ -> "no tests here, and no package"
+    }
+}
+
+/// What may help who asked for tests where there are none: what a file of them is named, and where there are some.
+fn no_tests_help(here: Place) -> List<string> {
+    let below = here.tested_below()
+    let more = if below.length > 5 { ["and ${below.length - 5} more"] } else { [] }
+    let there = if below.is_empty() { [] } else { ["there are some in:"].concat(below.take(5).map("  cd ${it}")).concat(more) }
+    ["a file of tests is named `*_spec.av`, under `src/`"].concat(there)
+}
+
+export command test {
+    description: "Run the tests here, and in every package below"
+    arg only { description: "a directory, a file, `file:line`, or a name" }
+    flag prove { description: "run every one, and hold what was kept to what they come to" }
+    flag built { description: "make them by @std/build, each group kept by what its code is" }
+    run: Test {}
+}
+
+/// The package's specs, made by `@std/build` and run in memory: each group's object kept by what its code is.
+fn built_tested(args: CliResult) -> int {
+    building_specs(
+        (here) -> {
+            let named = args.arg("only")
+            let wanted = (f: EngineLocation) -> f.path.contains(named)
+            let report = tested(here.build, wanted)
+            let failed = report.outcomes.filter(!it.held())
+            println(
+                "${report.outcomes.length - failed.length} passed, ${failed.length} failed (${groups_made()}; ${report.ran.length} of ${report.files} files run${if report.ran.is_empty() { "" } else { ": " + report.ran.join(", ") }})",
+            )
+            for f in failed { println("  ${f.path.join(" > ")}${why_failed(f)}") }
+            if report.outcomes.is_empty() { println(report.said) }
+            let proved = if args.has_flag("prove") { proven(here.build, wanted, report) } else { 0 }
+            if failed.is_empty() && !report.outcomes.is_empty() && proved == 0 { 0 } else { 1 }
+        },
+    )
+}
+
+/// Every case run again over an empty store and held to what was kept: 1 where a kept result was wrong.
+fn proven(b: Build, wanted: fn(EngineLocation) -> bool, kept: BuildTestReport) -> int {
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(memory_store(), build_definitions())
+    let fresh = tested(b, wanted)
+    let wrong = [o for o in fresh.outcomes if !kept.outcomes.any(it.path == o.path && it.verdict == o.verdict)]
+    println(
+        "proved: ${fresh.ran.length} files run again over an empty store, ${wrong.length} kept results wrong",
+    )
+    for o in wrong { println("  kept wrong: ${o.path.join(" > ")}") }
+    if wrong.is_empty() && fresh.outcomes.length == kept.outcomes.length { 0 } else { 1 }
+}
+
+/// What a failed case said: each line of why it failed, and what it printed, indented under it.
+fn why_failed(f: Outcome) -> string {
+    let why = match f.verdict { .Failed(lines) -> lines, .Held or .Elsewhere -> [] }
+    let said = if f.said.is_empty() { [] } else { [f.said] }
+    why.concat(said).map("\n    ${it}").join("")
+}

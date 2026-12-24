@@ -1,0 +1,124 @@
+//! WHERE A COMMAND STANDS, and what Avra knows of the package it stands in.
+use compiler.host.{Manifest, read_manifest}
+use compiler.{is_spec_path, program_markers, spec_files}
+use core.{flatten}
+use diagnostics.{new_source_file}
+use @std.io.{env, is_dir, is_file, list_dir, read_text}
+use @std.path.{dir_of, file_name, is_absolute, joined_path, normalized}
+use @std.program.address.{SourceFileAddress}
+use @std.program.package.{Package, package_name}
+use @std.program.query_engine.{QueryEngine}
+use @std.text.{text_before}
+
+/// A directory, whatever stands in it.
+export type Place = { dir: string }
+
+impl Place {
+    /// The directory a command was asked in: the caller's, where a script moved before it ran this.
+    static fn here() -> Place {
+        // LICENSED input.debug_flag: where a command stands is no input of what it makes
+        // LICENSED compiler.setting_read_by_hand: where the caller stands, as the script that moved says it: no setting
+        Place { dir: env("AVRA_CWD") ?? env("PWD") ?? "." }
+    }
+
+    /// The package this stands in: the nearest directory that holds a manifest, this one or one above it.
+    fn package() -> Package? {
+        // LICENSED input.saved_read: a manifest's name, to name the package an engine is opened for
+        let text = match read_text(joined_path(self.dir, "avra.toml")) {
+            .Ok(t) -> t,
+            .Err(_) -> { return self.above()?.package() },
+        }
+        let named = read_manifest(new_source_file("avra.toml", text)).name
+        Package {
+            name: package_name(if named.is_empty() { file_name(self.dir) } else { named }),
+            root: self.dir,
+        }
+    }
+
+    /// Each directory under this one that is a package with tests, by the path to it from here.
+    fn tested_below() -> List<string> { packages_below(self.dir, "", 3) }
+
+    /// What `path` names from here: a directory, or the one a file stands in; absent where neither does.
+    fn at(path: string) -> Place? {
+        let whole = normalized(if is_absolute(path) { path } else { joined_path(self.dir, path) })
+        // LICENSED input.saved_read: what a path a command is given names
+        when {
+            is_dir(whole) -> Place { dir: whole }
+            is_file(whole) -> Place { dir: dir_of(whole) }
+            _ -> null
+        }
+    }
+
+    /// Whether a test — a file of specs or a program test — stands in it or under it, in no package of its own.
+    fn holds_tests() -> bool {
+        entries(self.dir).any((n) -> is_proof_path(n)) ||
+            entries(self.dir)
+                .any((n) -> !n.contains(".") && holding(joined_path(self.dir, n), is_proof_path))
+    }
+
+    /// The directory this is in; absent for the root.
+    fn above() -> Place? {
+        let up = dir_of(self.dir)
+        if up == self.dir || up.is_empty() { null } else { Place { dir: up } }
+    }
+}
+
+/// What Avra knows of a package.
+export trait AvraPackage {
+    /// What its manifest says.
+    fn manifest() -> Manifest
+    /// Whether it holds a test — a file of specs or a program test — as the disk says: what is asked before anything
+    /// is opened.
+    fn has_tests() -> bool
+    /// Whether it holds a file of specs, as the disk says.
+    fn has_specs() -> bool
+    /// Its files of specs, in listing order.
+    fn tests(engine: QueryEngine) -> List<SourceFileAddress>
+}
+
+impl AvraPackage for Package {
+    fn manifest() -> Manifest {
+        // LICENSED compiler.read_emptied: a package stands where its manifest was found (`package`), so the read finds what placed it
+        // LICENSED input.saved_read: a package's manifest, read for what a command says of it
+        let text = read_text(joined_path(self.root, "avra.toml")) catch ""
+        read_manifest(new_source_file("avra.toml", text))
+    }
+
+    fn has_tests() -> bool { holding(joined_path(self.root, "src"), is_proof_path) }
+
+    fn has_specs() -> bool { holding(joined_path(self.root, "src"), is_spec_path) }
+
+    fn tests(engine: QueryEngine) -> List<SourceFileAddress> { spec_files(engine, self.name.of) }
+}
+
+/// Whether a file `wanted` names stands in `dir` or under it, in no package of its own.
+fn holding(dir: string, wanted: fn(string) -> bool) -> bool {
+    let names = entries(dir)
+    if names.contains("avra.toml") { return false }
+    names.any(wanted) || names.any((n) -> !n.contains(".") && holding(joined_path(dir, n), wanted))
+}
+
+/// Whether `name` is a test's: a file of specs, or a proof beside a program test.
+fn is_proof_path(name: string) -> bool { is_spec_path(name) || program_markers().any((m) -> name.ends_with(".${m}")) }
+
+/// The packages with tests under `dir`, which is `path` from where they are named, no more than `deep` below it.
+fn packages_below(dir: string, path: string, deep: int) -> List<string> {
+    flatten(
+        [named_below(joined_path(dir, n), if path.is_empty() { n } else { "${path}/${n}" }, deep) for n in entries(dir) if may_hold_packages(n)],
+    )
+}
+
+/// The package at `at`, where it is one with tests, and those under it.
+fn named_below(at: string, path: string, deep: int) -> List<string> {
+    let own = if entries(at).contains("avra.toml") && holding(joined_path(at, "src"), is_proof_path) { [path] } else { [] }
+    own.concat(if deep > 1 { packages_below(at, path, deep - 1) } else { [] })
+}
+
+/// Whether a directory named `name` may hold packages: one a person made, and no package's own sources.
+fn may_hold_packages(name: string) -> bool { !name.contains(".") && !["src", "build"].contains(name) }
+
+/// The names `dir` holds, in order; none where it is no directory.
+fn entries(dir: string) -> List<string> {
+    // LICENSED input.saved_read: which directories hold tests, said to who asked where there are none
+    (list_dir(dir) catch []).sorted_by(text_before)
+}

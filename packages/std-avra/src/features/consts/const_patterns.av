@@ -1,0 +1,69 @@
+//! A CONST'S BARE NAME IN A PATTERN IS THE CONST, read and compared: a bare name is a const's or a binder's by its
+//! binding, never by its spelling. Which it is is settled here alone, where a tree is meant, for every place a pattern
+//! stands — so scoping, typing, lowering and coverage each read the one answer off the tree.
+use @std.syntax.{SyntaxFill, SyntaxMeant, SyntaxTree}
+use avra.{
+    AVRA,
+    AvraConst_,
+    AvraPattern,
+    parse_avra_rule_id_const_,
+    parse_avra_rule_id_const_read,
+    parse_avra_rule_id_pattern,
+}
+use names.{AVRA_SCOPING, avra_resolved}
+
+/// `m` with each pattern that is a const's bare name reading that const: a name whose nearest definition round the
+/// pattern is a `const`, or that nothing in `m` defines and `known` says is one. A template's patterns are the
+/// program's it makes, and stand as written.
+export fn const_patterns(m: SyntaxMeant, known: fn(string) -> bool) -> SyntaxMeant {
+    let t = m.tree
+    let consts = consts_written(t)
+    let found = bare_names(t).filter((n) -> consts.has(t.text_of(n)) || known(t.text_of(n)))
+    if found.is_empty() { return m }
+    let quoted = t.quoted(AVRA_SCOPING)
+    let names = found.filter((n) -> !quoted[n])
+    let read = m.replaced(reading(t, names)).tree
+    let reads = parse_avra_rule_id_const_read
+    let resolved = avra_resolved(read)
+        .filter((r) -> read.rule_of(read.around(r.reference.at)!) == reads)
+    let meant = [names[i] for i, r in resolved if if r.definition < 0 { known(r.reference.name) } else { is_const(read, r.definition) }]
+    m.replaced(reading(t, meant))
+}
+
+/// Each of the names `names` of `t` filled with a read of the const it names.
+fn reading(t: SyntaxTree, names: List<int>) -> Map<int, SyntaxFill> {
+    mut out: Map<int, SyntaxFill> = {}
+    for n in names { out.set(n, SyntaxFill { tree: AVRA.parsed_as(t.text_of(n), parse_avra_rule_id_const_read) }) }
+    out
+}
+
+/// The name of each pattern of `t` that is a bare name, in the order they stand: `x?` binds, whatever `x` names.
+fn bare_names(t: SyntaxTree) -> List<int> {
+    let patterns = parse_avra_rule_id_pattern
+    [c! for e in 0..t.count() if t.rule_of(e) == patterns for c in [bare_name(t, e)] if c != null]
+}
+
+/// The name the pattern `e` of `t` is, where it is a bare name.
+fn bare_name(t: SyntaxTree, e: int) -> int? {
+    let p = AvraPattern { tree: t, at: e }
+    let name? = p.bound()?.written() else { return null }
+    if p.present() == null { t.children(e).find((c) -> t.text_of(c) == name) } else { null }
+}
+
+/// Each name a `const` of `t` declares, in whatever scope.
+fn consts_written(t: SyntaxTree) -> Map<string, bool> {
+    let consts = parse_avra_rule_id_const_
+    mut out: Map<string, bool> = {}
+    for e in 0..t.count() {
+        if t.rule_of(e) != consts { continue }
+        let n = AvraConst_ { tree: t, at: e }.ident()
+        if n != null { out.set(n!.written(), true) }
+    }
+    out
+}
+
+/// Whether the definition `d` of `t` is the name a `const` declares.
+fn is_const(t: SyntaxTree, d: int) -> bool {
+    let by? = t.around(d) else { return false }
+    t.rule_of(by) == parse_avra_rule_id_const_
+}

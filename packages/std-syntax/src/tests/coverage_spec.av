@@ -1,0 +1,144 @@
+// Coverage over pattern matrices: a missing value is named by a witness, and an arm no value reaches is named.
+use @std.test.{same}
+use coverage.{CoverArm, CoverCtor, CoverPat, CoverSpace, CoverType, coverage, shown}
+
+/// 0 int (open), 1 Result { Ok(int), Err(int) }, 2 Bool { False, True }, 3 Pair { P(Bool, Bool) },
+/// 4 Opt { None, Some(Result) }, 5 a 64-variant enum, 6 List { Nil, Cons(int, List) }, 7 a 64-variant enum each over a Result.
+fn space() -> CoverSpace {
+    CoverSpace {
+        types: [
+            CoverType.Open,
+            CoverType
+                .Closed([CoverCtor { name: "Ok", fields: [0] }, CoverCtor { name: "Err", fields: [0] }]),
+            CoverType
+                .Closed(
+                    [
+                        CoverCtor { name: "False", fields: [] },
+                        CoverCtor { name: "True", fields: [] },
+                    ],
+                ),
+            CoverType.Closed([CoverCtor { name: "P", fields: [2, 2] }]),
+            CoverType
+                .Closed(
+                    [
+                        CoverCtor { name: "None", fields: [] },
+                        CoverCtor { name: "Some", fields: [1] },
+                    ],
+                ),
+            CoverType.Closed([CoverCtor { name: "V${i}", fields: [] } for i in 0..64]),
+            CoverType
+                .Closed(
+                    [
+                        CoverCtor { name: "Nil", fields: [] },
+                        CoverCtor { name: "Cons", fields: [0, 6] },
+                    ],
+                ),
+            CoverType.Closed([CoverCtor { name: "W${i}", fields: [1] } for i in 0..64]),
+        ],
+    }
+}
+
+fn arm(p: CoverPat) -> CoverArm { CoverArm { pat: p, guarded: false } }
+
+fn c(i: int, ps: List<CoverPat>) -> CoverPat { CoverPat.Ctor(i, ps) }
+
+fn any() -> CoverPat { CoverPat.Any }
+
+/// The missing value of `pats` over `ty`, written, or "all".
+fn missing(ty: int, pats: List<CoverPat>) -> string {
+    let m? = coverage(space(), ty, pats.map(arm(it))).missing else { return "all" }
+    shown(space(), ty, m, ".")
+}
+
+/// The unreachable arms of `arms` over `ty`, by index.
+fn dead(ty: int, arms: List<CoverArm>) -> string { coverage(space(), ty, arms).unreachable.map("${it}").join(",") }
+
+spec "a match's missing value" {
+    then "zero arms miss anything" { same(missing(1, []), "_") }
+    then "a wildcard misses nothing" { same(missing(1, [any()]), "all") }
+    then "Ok alone misses Err(_)" { same(missing(1, [c(0, [any()])]), ".Err(_)") }
+    then "both constructors miss nothing" { same(missing(1, [c(0, [any()]), c(1, [any()])]), "all") }
+    then "a literal field misses the rest of its open type" { same(missing(1, [c(0, [CoverPat.Lit("1")]), c(1, [any()])]), ".Ok(_)") }
+    then "a pair misses its one uncovered corner" {
+        same(
+            missing(
+                3,
+                [c(0, [c(0, []), any()]), c(0, [any(), c(0, [])]), c(0, [c(1, []), c(0, [])])],
+            ),
+            ".P(.True, .True)",
+        )
+    }
+    then "a nested constructor is found under its parent" { same(missing(4, [c(0, []), c(1, [c(0, [any()])])]), ".Some(.Err(_))") }
+    then "an or-pattern covers each choice" { same(missing(2, [CoverPat.Or([c(0, []), c(1, [])])]), "all") }
+    then "a nested or-pattern covers its choices" {
+        same(
+            missing(
+                4,
+                [c(0, []), c(1, [CoverPat.Or([c(0, [any()]), CoverPat.Or([c(1, [any()])])])])],
+            ),
+            "all",
+        )
+    }
+    then "a wide enum misses its last variant" { same(missing(5, [c(i, []) for i in 0..63]), ".V63") }
+    then "a wide enum covered whole misses nothing" { same(missing(5, [c(i, []) for i in 0..64]), "all") }
+    then "an open type with literals misses another value" { same(missing(0, [CoverPat.Lit("1"), CoverPat.Lit("2")]), "_") }
+    then "a recursive type misses a deeper list" {
+        same(missing(6, [c(0, []), c(1, [any(), c(0, [])])]), ".Cons(_, .Cons(_, _))")
+    }
+    then "a guarded arm covers nothing" {
+        same(
+            shown(
+                space(),
+                2,
+                coverage(space(), 2, [CoverArm { pat: any(), guarded: true }]).missing ?? any(),
+                ".",
+            ),
+            "_",
+        )
+    }
+}
+
+spec "a match's unreachable arms" {
+    then "an arm after a wildcard is unreachable" { same(dead(1, [arm(any()), arm(c(0, [any()]))]), "1") }
+    then "a repeated constructor is unreachable" { same(dead(1, [arm(c(0, [any()])), arm(c(0, [any()])), arm(c(1, [any()]))]), "1") }
+    then "an arm covered by two before it is unreachable" { same(dead(2, [arm(c(0, [])), arm(c(1, [])), arm(any())]), "2") }
+    then "a repeated literal is unreachable" {
+        same(dead(0, [arm(CoverPat.Lit("1")), arm(CoverPat.Lit("2")), arm(CoverPat.Lit("1"))]), "2")
+    }
+    then "an arm after a guarded wildcard is reachable" { same(dead(2, [CoverArm { pat: any(), guarded: true }, arm(any())]), "") }
+    then "an or-pattern covered by its choices before it is unreachable" {
+        same(dead(2, [arm(c(0, [])), arm(c(1, [])), arm(CoverPat.Or([c(1, []), c(0, [])]))]), "2")
+    }
+    then "a wide enum's arms are each reachable" { same(dead(5, [arm(c(i, [])) for i in 0..64]), "") }
+    then "zero arms have none unreachable" { same(dead(1, []), "") }
+}
+
+/// `n` items and any tail.
+fn open_list(n: int) -> CoverPat { if n == 0 { any() } else { c(1, [any(), open_list(n - 1)]) } }
+
+/// A list of exactly `n` items, its items any.
+fn list_of(n: int) -> CoverPat { if n == 0 { c(0, []) } else { c(1, [any(), list_of(n - 1)]) } }
+
+/// Both Results under each of 64 variants, but `Err` under variant `hole`.
+fn wide_arms(hole: int) -> List<CoverPat> {
+    [[c(i, [c(k, [any()])]) for k in 0..2 if i != hole || k == 0] for i in 0..64].flatten()
+}
+
+spec "coverage, attacked" {
+    then "one constructor with zero arms misses anything" { same(missing(3, []), "_") }
+    then "one constructor with a half-covered field misses the other" {
+        same(missing(3, [c(0, [c(0, []), any()])]), ".P(.True, _)")
+    }
+    then "deep nesting finds the first length no arm takes" {
+        same(missing(6, [list_of(n) for n in 0..20]), shown(space(), 6, open_list(20), "."))
+    }
+    then "a wide enum over Results misses the one hole" { same(missing(7, wide_arms(40)), ".W40(.Err(_))") }
+    then "a wide enum over Results covered whole misses nothing" { same(missing(7, wide_arms(64)), "all") }
+    then "an or-pattern inside an or-pattern covers both sides" {
+        same(missing(3, [c(0, [CoverPat.Or([CoverPat.Or([c(0, [])]), c(1, [])]), any()])]), "all")
+    }
+    then "a wildcard after a wide enum covered whole is unreachable" {
+        same(dead(5, [c(i, []) for i in 0..64].concat([any()]).map(arm(it))), "64")
+    }
+    then "a wide enum over Results has every arm reachable" { same(dead(7, wide_arms(64).map(arm(it))), "") }
+}

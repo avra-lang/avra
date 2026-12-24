@@ -1,0 +1,312 @@
+// Lookahead decided at parse time, attacked: depth past the compiled warm, a caller that decides, learning that
+// carries across parses and must not cross grammars, holes inside a lookahead.
+use @std.test.{facts, same}
+use parser.{SyntaxParser, rules_of}
+use pattern.{run, whitespace}
+use predict.{LOOKAHEAD_WORK, SyntaxLearned, config, learned_for, learning}
+use shape.{SyntaxShape, choice, lit, ordered, seq, shape}
+use syntax.{rule, syntax, token}
+
+syntax Deep {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { comma | close } }
+    rule comma { shape: shape { "(" word* "," } }
+    rule close { shape: shape { "(" word* ")" } }
+}
+
+/// Two branches alike for as many words as a source writes, parted only at its end.
+const DEEP: SyntaxParser = Deep.compiled()
+
+syntax Ctx {
+    start: s
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule s { shape: shape { "x" p "end" | "y" p } }
+    rule p { shape: shape { "a" "end"? } }
+}
+
+/// An optional `end` whose right reading depends on the caller: after `x` the `end` is the caller's, after `y` it is
+/// the optional's.
+const CTX: SyntaxParser = Ctx.compiled()
+
+syntax Mirror {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { close | comma } }
+    rule comma { shape: shape { "(" word* "," } }
+    rule close { shape: shape { "(" word* ")" } }
+}
+
+/// Deep with its branches swapped: a network as alike as two can be, which must learn apart.
+const MIRROR: SyntaxParser = Mirror.compiled()
+
+/// `n` words.
+fn words(n: int) -> string { ["w" for _i in 0..n].join(" ") }
+
+spec "prediction — reads as far as the branches differ" {
+    then "forty alike words, far past the compiled warm, then the token that parts them" {
+        facts(
+            {
+                "comma": DEEP.shown(DEEP.parsed("( ${words(40)} ,")).starts_with("(items (item (comma"),
+                "close": DEEP.shown(DEEP.parsed("( ${words(40)} )")).starts_with("(items (item (close"),
+                "whole": !DEEP.parsed("( ${words(40)} ,").broken() &&
+                    !DEEP.parsed("( ${words(40)} )").broken(),
+            },
+        )
+    }
+    then "the same source read again after others reads the same: what was learned is the same answer" {
+        let first = DEEP.shown(DEEP.parsed("( a b , ( c )"))
+        let _other = DEEP.parsed("( ${words(9)} ) ( ${words(3)} ,")
+        same(DEEP.shown(DEEP.parsed("( a b , ( c )")), first)
+    }
+}
+
+spec "prediction — the caller decides where the rule ends" {
+    then "after `x`, `end` is the caller's, and the optional takes nothing" {
+        same(CTX.shown(CTX.parsed("x a end")), "(s x (p a) end)")
+    }
+    then "after `y`, `end` is the optional's" {
+        same(CTX.shown(CTX.parsed("y a end")), "(s y (p a end))")
+    }
+    then "both read whole" {
+        facts(
+            {
+                "x": !CTX.parsed("x a end").broken(),
+                "y": !CTX.parsed("y a end").broken(),
+                "y bare": !CTX.parsed("y a").broken(),
+            },
+        )
+    }
+}
+
+spec "prediction — two grammars alike in shape learn apart" {
+    then "each keeps its own answers, parsed in turn" {
+        let source = "( a , ( b )"
+        let deep = DEEP.shown(DEEP.parsed(source))
+        let mirror = MIRROR.shown(MIRROR.parsed(source))
+        same(
+            "${deep} | ${mirror} | ${DEEP.shown(DEEP.parsed(source))}",
+            "${deep} | ${mirror} | ${deep}",
+        )
+    }
+}
+
+spec "prediction — a hole inside the lookahead" {
+    then "a template's hole stands where the parting token would, and the source still prints back" {
+        let t = DEEP.template("( a \$x b ,")
+        same(t.printed(), "( a \$x b ,")
+    }
+}
+
+syntax Nest {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { comma | close } }
+    rule comma { shape: shape { e "," } }
+    rule close { shape: shape { e ";" } }
+    rule e { shape: shape { "(" e ")" | word } }
+}
+
+/// Two branches alike through an expression nested as deep as a source writes it, parted after it.
+const NEST: SyntaxParser = Nest.compiled()
+
+/// `w` inside `n` pairs of parentheses.
+fn nested(n: int) -> string { "${["(" for _i in 0..n].join("")}w${[")" for _i in 0..n].join("")}" }
+
+spec "prediction — nesting deeper than a lookahead's own stack" {
+    then "forty levels, then the token that parts the branches" {
+        facts(
+            {
+                "comma": NEST.shown(NEST.parsed("${nested(40)} ,")).starts_with("(items (item (comma"),
+                "close": NEST.shown(NEST.parsed("${nested(40)} ;")).starts_with("(items (item (close"),
+                "whole": !NEST.parsed("${nested(40)} ;").broken(),
+            },
+        )
+    }
+    then "a source that ends inside the lookahead prints back" {
+        same(NEST.parsed("((( w ))").printed(), "((( w ))")
+    }
+}
+
+syntax Meet {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item {
+        shape: ordered([SyntaxShape.Ref("plain"), SyntaxShape.Ref("loud"), SyntaxShape.Ref("again")])
+    }
+    rule plain { shape: shape { "(" e ")" } }
+    rule loud { shape: shape { "(" e ")" "!"? } }
+    rule again { shape: shape { "(" e ")" } }
+    rule e { shape: shape { "[" e "]" | word } }
+}
+
+/// Branches whose stacks meet once the parenthesis closes, but for the one way of `loud` that reads a `!`.
+const MEET: SyntaxParser = Meet.compiled()
+
+spec "prediction — branches meet at one place over one stack" {
+    then "the first written is read, however deep they met" {
+        same(
+            MEET.shown(MEET.parsed("( [ [ [ a ] ] ] ) ( b )")),
+            "(items (item (plain ( (e [ (e [ (e [ (e a) ]) ]) ]) ))) (item (plain ( (e b) ))))",
+        )
+    }
+    then "a branch with one way that met no other is still told apart by it" {
+        same(
+            MEET.shown(MEET.parsed("( [ [ [ a ] ] ] ) ! ( b )")),
+            "(items (item (loud ( (e [ (e [ (e [ (e a) ]) ]) ]) ) !)) (item (plain ( (e b) ))))",
+        )
+    }
+}
+
+/// 2048 returns pushed onto nothing in `learned`, all alike but the first, which is `bottom`.
+fn piled(learned: SyntaxLearned, bottom: int) -> int { (0..2048).fold(learned.pushed(bottom, 0), (stack, _i) -> learned.pushed(7, stack)) }
+
+spec "prediction — two stacks alike but at their bottom" {
+    let learned = learning()
+    let one = piled(learned, 0)
+    let other = piled(learned, 1)
+    let begin = DEEP.atn.decisions[0][0]
+    then "never meet, and one stack on two branches does" {
+        facts(
+            {
+                "the stacks are two": one != other,
+                "they can be parted": !learned.inseparable(DEEP.atn, [config(begin, 0, one), config(begin, 1, other)]),
+                "one stack cannot": learned.inseparable(DEEP.atn, [config(begin, 0, one), config(begin, 1, one)]),
+            },
+        )
+    }
+    then "joined they are one stack that is both, however they are joined, and a branch on it is parted by neither alone" {
+        let both = learned.joined([one, other].sorted())
+        facts(
+            {
+                "one spelling": learned.joined([one, both].sorted()) == both &&
+                    learned.joined([other, both].sorted()) == both,
+                "neither of the two": both != one && both != other,
+                "one of them on the other branch parts them": !learned.inseparable(DEEP.atn, [config(begin, 0, both), config(begin, 1, one)]),
+                "the other too, whichever branch is first": !learned.inseparable(DEEP.atn, [config(begin, 0, other), config(begin, 1, both)]),
+                "both of them, on two branches, do not": learned
+                    .inseparable(
+                        DEEP.atn,
+                        [config(begin, 0, both), config(begin, 1, one), config(begin, 2, other)],
+                    ),
+            },
+        )
+    }
+}
+
+syntax Forked {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { e ";" } }
+    rule e { shape: shape { keyed / called / word } }
+    rule keyed { shape: shape { word "(" e ")" "=" word } }
+    rule called { shape: shape { word "(" e "," word ")" } }
+}
+
+/// Two branches that both hold what they start, so every level of a nesting is read two ways until its parenthesis ends.
+const FORKED: SyntaxParser = Forked.compiled()
+
+/// `n` calls, each the first argument of the one around it.
+fn calls(n: int) -> string { "${["w (" for _i in 0..n].join(" ")} w ${[", w )" for _i in 0..n].join(" ")} ;" }
+
+/// How many stacks reading `n` calls nested adds to what `FORKED` has learned; none where they are not read whole, each a
+/// call.
+fn stacks_for(n: int) -> int? {
+    let learned = learned_for(FORKED.print)
+    let before = learned.tops.get().length
+    let tree = FORKED.parsed(calls(n))
+    if tree.broken() || FORKED.shown(tree).split("(called").length != n + 1 { return null }
+    learned.tops.get().length - before
+}
+
+spec "prediction — nesting that reads two ways at every level" {
+    then "is read whole however deep, and each level adds as many stacks as the last" {
+        let first = stacks_for(23)
+        let second = stacks_for(46)
+        let third = stacks_for(92)
+        facts(
+            {
+                "twenty-three deep": first != null,
+                "as many again for as many levels": second != null && third == 2 * second!,
+                "a few a level": (first ?? 0) + (second ?? 0) + (third ?? 0) <= 92 * 40,
+                "two hundred deep": stacks_for(200) != null,
+            },
+        )
+    }
+}
+
+syntax Far {
+    start: s
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule s { shape: shape { "x" one "end" | "y" one } }
+    rule one { shape: shape { two } }
+    rule two { shape: shape { three } }
+    rule three { shape: shape { four } }
+    rule four { shape: shape { "a" "end"? } }
+}
+
+/// An optional `end` only the fifth caller up can give to one reading or the other.
+const FAR: SyntaxParser = Far.compiled()
+
+spec "prediction — a caller further up than is asked first decides" {
+    then "after `x`, `end` is the farthest caller's; after `y`, the optional's" {
+        same(
+            "${FAR.shown(FAR.parsed("x a end"))} ${FAR.shown(FAR.parsed("y a end"))}",
+            "(s x (one (two (three (four a)))) end) (s y (one (two (three (four a end)))))",
+        )
+    }
+}
+
+spec "prediction — a decision wider than a configuration can name" {
+    then "is refused, naming its rule" {
+        let names = ["pair"].concat(["r${i}" for i in 0..1025])
+        let shapes = [choice(["r${i}" for i in 0..1025].map((n) -> SyntaxShape.Ref(n)))]
+            .concat([seq([lit("true"), lit(",")]) for _i in 0..1025])
+        let g = (rules_of(JSON.lexicon.names, names, shapes, "pair") catch null)!
+        same(
+            g.too_wide().join(" / "),
+            "in `pair`, a choice that looks past its first token holds more than 1024 branches — a decision tells apart no more",
+        )
+    }
+}
+
+spec "prediction — a walk that runs out of work names the grammar's defect" {
+    then "the work bound stops new stacks and says it did" {
+        let learned = learning()
+        learned.begin()
+        for i in 0..LOOKAHEAD_WORK { learned.pushed(i + 1, 0) }
+        let over = learned.pushed(LOOKAHEAD_WORK + 1, 0)
+        same("${learned.exhausted.get()} ${over}", "true 0")
+    }
+    then "what a walk ran out on ends with it, so the next decision starts unspent" {
+        let learned = learning()
+        learned.begin()
+        for i in 0..LOOKAHEAD_WORK { learned.pushed(i + 1, 0) }
+        let _over = learned.pushed(LOOKAHEAD_WORK + 1, 0)
+        learned.stopped_at([3, 5])
+        let ran_out = "${learned.exhausted.get()} ${learned.over_branches.get().length}"
+        learned.idle()
+        same(
+            "${ran_out} / ${learned.exhausted.get()} ${learned.over_branches.get().length}",
+            "true 2 / false 0",
+        )
+    }
+    then "a decision that never settles names its rule and overlapping branches" {
+        same(
+            DEEP.decision_said(0, [0, 1]),
+            "grammar defect: in `item`, decision 0 never settles — branches 1 and 2 read the same tokens past the lookahead bound; narrow the rule so they part",
+        )
+    }
+}

@@ -1,0 +1,128 @@
+//! WHAT A RUN MADE COMES BACK: each file it made or changed takes its place here, unless that file was changed here too
+//! meanwhile, or the run was stopped before its end and may have left it half done. Then this tree's stays, and the runner's
+//! is kept beside what the run said. Nothing here is ever deleted.
+use @std.io.{is_file, make_dirs, renamed}
+use @std.path.{dir_of, joined_path, relative_path}
+use remote.job.{RemoteJob}
+use remote.runner.{RemoteSent}
+use remote.tree.{RemoteFile, RemoteTree, sent_at_all}
+use remote.wire.{RemoteMade, RemoteTreeId}
+
+/// How many files are named where many came.
+const NAMED = 5
+
+/// From how many octets on it is said that they are coming, since they take a while.
+const SAID_FROM = 10000000
+
+/// What became of the files a run changed, by their paths here.
+export type RemoteBack = {
+    // new here
+    made: List<string>,
+    // the runner's in the place of what stood here
+    changed: List<string>,
+    // changed there, and left as they are here
+    apart: List<string>,
+    // deleted there, and still here
+    stayed: List<string>,
+}
+
+impl RemoteMade {
+    fn is_empty() -> bool { self.gone.is_empty() && self.came.is_empty() }
+
+    /// The files that came which a tree holds at all.
+    fn files() -> List<RemoteFile> { [RemoteFile(l) for l in self.came].filter(sent_at_all(it.path())) }
+
+    /// The files of `tree` made these, each out of `from`, where they were laid as the runner had them; one that stands here
+    /// is let be where the run did not come to its end.
+    fn laid(tree: RemoteTree, from: string, whole: bool) -> Result<RemoteBack, string> {
+        let came = self.files()
+        let paths = [f.path() for f in came]
+        let here = by_path(
+            tree.hashed([p for p in paths if is_file(joined_path(tree.lane.root, p))])?,
+        )
+        let before = by_path([RemoteFile(l) for l in self.gone])
+        let others = came.filter((f) -> here.get(f.path()) != f.of)
+        let moving = others
+            .filter(
+                (f) -> here.get(f.path()) == before.get(f.path()) &&
+                    (whole || here.get(f.path()) == null),
+            )
+        let moved = [f.path() for f in moving]
+        for f in moving {
+            let to = joined_path(tree.lane.root, f.path())
+            let _ = make_dirs(dir_of(to))
+            if renamed(joined_path(from, f.path()), to) is .Err(_) { fail "${f.path()} could not be put in its place: it is ${from}/${f.path()}" }
+        }
+        .Ok(
+            RemoteBack {
+                made: moved.filter((p) -> here.get(p) == null),
+                changed: moved.filter((p) -> here.get(p) != null),
+                apart: [f.path() for f in others].filter((p) -> !moved.contains(p)),
+                stayed: [RemoteFile(l).path() for l in self.gone]
+                    .filter((p) -> !paths.contains(p) && is_file(joined_path(tree.lane.root, p))),
+            },
+        )
+    }
+
+    /// What the runner holds now, of what it was `sent`.
+    fn since(sent: RemoteSent) -> RemoteSent {
+        let gone = by_path([RemoteFile(l) for l in self.gone])
+        RemoteSent {
+            tree: RemoteTreeId(self.tree),
+            files: [f for f in sent.files if !gone.has(RemoteFile(f).path())].concat(self.came),
+        }
+    }
+}
+
+/// `files`, each by its path.
+fn by_path(files: List<RemoteFile>) -> Map<string, string> {
+    mut all: Map<string, string> = {}
+    for f in files { all.set(f.path(), f.of) }
+    all
+}
+
+impl RemoteBack {
+    /// What is said of it, a line each; nothing where nothing changed.
+    fn lines(from: string) -> List<string> {
+        [
+            ..if self.changed.is_empty() {
+                []
+            } else {
+                [
+                    "${counted(self.changed)} of yours changed there, and so here: ${named(self.changed)}",
+                ]
+            },
+            ..if self.made.is_empty() { [] } else { ["${counted(self.made)} made there came back: ${named(self.made)}"] },
+            ..if self.apart.is_empty() {
+                []
+            } else {
+                [
+                    "${counted(self.apart)} changed there, yours kept: ${named(self.apart)} (the runner's: ${from})",
+                ]
+            },
+            ..if self.stayed.is_empty() { [] } else { ["${counted(self.stayed)} deleted there, kept here: ${named(self.stayed)}"] },
+        ]
+    }
+}
+
+fn counted(paths: List<string>) -> string { if paths.length == 1 { "1 file" } else { "${paths.length} files" } }
+
+fn named(paths: List<string>) -> string {
+    let more = if paths.length > NAMED { " and ${paths.length - NAMED} more" } else { "" }
+    "${paths.take(NAMED).join(", ")}${more}"
+}
+
+impl RemoteJob {
+    /// What the run `made` brought into this tree, and said: all of it only where the run was `whole`.
+    fn brought(made: RemoteMade, whole: bool) -> Result<bool, string> {
+        if made.is_empty() { return .Ok(false) }
+        let from = joined_path(self.log, "files")
+        if made.octets > SAID_FROM { self.runner.said("${made.octets / 1000000} MB are coming back") }
+        if !made.files().is_empty() { self.unpacked(from)? }
+        let back = made.laid(RemoteTree { lane: self.lane }, from, whole)?
+        let sent = self.runner.sent(self.lane.id)
+        if sent != null { self.runner.keeps(self.lane.id, made.since(sent!))? }
+        for l in back.lines(relative_path(self.lane.root, from)) { self.runner.said(l) }
+        .Ok(true)
+    }
+}

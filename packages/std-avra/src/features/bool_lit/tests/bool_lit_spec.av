@@ -1,0 +1,70 @@
+// The bool_lit feature: `true`/`false` literals lower to a truth, `!` turns a truth, `&&`/`||` are lazy regions, and
+// their operands are booleans.
+use @std.test.{same}
+use @std.ir.{Ins}
+use lowers.{avra_lowered}
+
+/// The instructions `text` lowers to, spelled by kind.
+fn spelled(ins: List<Ins>) -> string {
+    ins
+        .map(
+            match it {
+                .ConstBool(d, v) -> "r${d.index} = ${v}",
+                .Un(d, _op, s) -> "r${d.index} = !r${s.index}",
+                .IfStart(c) -> "if r${c.index}",
+                .ArmEnd(g) -> "arm r${g.index}",
+                .RegionEnd(d, g) -> "r${d.index} = end r${g.index}",
+                rest -> "?",
+            },
+        )
+        .join("; ")
+}
+
+/// The instructions `text` lowers to.
+fn shown(text: string) -> string { spelled(avra_lowered(text).ins) }
+
+/// What `text` refuses, `/` between.
+fn refused(text: string) -> string {
+    let l = avra_lowered(text)
+    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join(" / ")
+}
+
+spec "bool_lit — literals and operators" {
+    then "`true` and `false` lower to their truths" {
+        same("${shown("true")} | ${shown("false")}", "r0 = true; ?; ? | r0 = false; ?; ?")
+    }
+    then "`!` turns a truth" { same(shown("!true"), "r0 = true; r1 = !r0; ?; ?") }
+    then "`&&` asks its right side only where its left holds" {
+        same(
+            shown("true && false"),
+            "r0 = true; if r0; r1 = false; arm r1; r2 = false; r3 = end r2; ?; ?",
+        )
+    }
+    then "`||` answers true where its left holds, its right where not" {
+        same(shown("true || false"), "r0 = true; if r0; r1 = true; arm r1; r2 = false; r3 = end r2; ?; ?")
+    }
+    then "a truth matched against a literal needs no guard" {
+        same(refused("let x = match true {\n    true -> 1,\n    false -> 2,\n}"), "")
+    }
+}
+
+spec "bool_lit — typing" {
+    then "a `!` over a number is refused, wanting a bool" {
+        same(refused("!1"), "this is `int`, and `bool` is wanted here — the two cannot be one")
+    }
+    then "`&&` over a number is refused, wanting a bool" {
+        same(
+            refused("1 && true"),
+            "this is `int`, and `bool` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "bool_lit — static data" {
+    then "a list of bool constants settles its slots as static data" {
+        same(
+            "${avra_lowered("let xs = [true, false]\nlet y = xs[1]").ins.filter(it is .StaticAddr).length}",
+            "1",
+        )
+    }
+}

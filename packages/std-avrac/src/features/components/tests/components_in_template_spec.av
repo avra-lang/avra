@@ -1,0 +1,102 @@
+// A component's instance inside a template's `quote` means, in each copy of the template, what it means where
+// it is written: its word is the library's file's, its block may be what the template was given, and a
+// template in a template is copied in its turn.
+use @std.avrac.testing.{Module, provided}
+
+/// Records a template may hold, and a fn that says what one holds.
+const RECORDS: string = "export component held {\n    items: List<int> = []\n}\nexport component named(title: string) {\n    items: List<int> = []\n}\nexport fn sum(h: held) -> int { h.items.fold(0, (n, i) -> n + i) }\n"
+
+/// A template of one head whose `quote` is `quoted`, beside the records.
+fn with_template(quoted: string) -> string {
+    RECORDS +
+        "export component later(name: string) {\n    body: Code\n    fn expand() -> Code {\n        quote { " +
+        quoted +
+        " }\n    }\n}\n"
+}
+
+/// What `main` shows, the template `later` holding `quoted`.
+fn shows(quoted: string, main: string, modules: List<Module> = []) -> string {
+    provided("use @x.c.{later}\n" + main, with_template(quoted), modules).ran() ?? "<refused>"
+}
+
+/// What an instance of `later` holding its block as a record's children adds up to, the block `block`.
+fn summed(block: string) -> string { shows("sum(held { \${self.body} })", "let n = 5\nlater \"x\" {\n" + block + "\n}\n") }
+
+spec "features/components/template — an instance in its quote" {
+    given "a record's" {
+        then "by a setting" { shows("sum(held { items: [1, 2] })", "later \"x\" { 0 }") == "3" }
+        then "by its children" { shows("sum(held { 7 })", "later \"x\" { 0 }") == "7" }
+        then "by its head" { shows("(named \"t\" { 1 }).title", "later \"x\" { 0 }") == "t" }
+        then "under a lambda, made each time it is called" {
+            shows(
+                "() -> sum(held { \${self.body} })",
+                "let f = later \"x\" { 4 }\n\"\${f()} \${f()}\"",
+            ) == "4 4"
+        }
+        then "bound to a name in the quote" {
+            shows("let h = held { 2\n 3 }\nsum(h)", "later \"x\" { 0 }") == "5"
+        }
+        then "two of them" { shows("sum(held { 1 }) + sum(held { 2 })", "later \"x\" { 0 }") == "3" }
+        then "one in another's block" { shows("(named \"a\" { (held { 6 }).items[0] }).items[0]", "later \"x\" { 0 }") == "6" }
+    }
+    given "the block a template was given, as its children" {
+        then "values" { summed("    1\n    2") == "3" }
+        then "what the caller holds" { summed("    n\n    n + 1") == "11" }
+        then "a let" { summed("    let m = n * 2\n    m\n    m + 1") == "21" }
+        then "an if" { summed("    if n > 1 { 7 }\n    8") == "15" }
+        then "a for, then a value" { summed("    for k in [1, 2] { k }\n    4") == "7" }
+        then "a for at its end" { summed("    4\n    for k in [1, 2] { k * n }") == "19" }
+        then "a for alone" { summed("    for k in [1, 2, 3] { k }") == "6" }
+        then "a let, then a for at its end" { summed("    let m = 2\n    for k in [1, 2] { k + m }") == "7" }
+        then "an if at its end" { summed("    4\n    if n > 1 { 7 }") == "11" }
+        then "an if that does not hold, at its end" { summed("    4\n    if n > 9 { 7 }") == "4" }
+        then "a for in a for" { summed("    for a in [1, 2] { for b in [10, 20] { a * b } }") == "90" }
+        then "nothing" { summed("") == "0" }
+    }
+    given "a template's" {
+        then "its block the outer's" {
+            let both = "export component inner(name: string) {\n    body: Code\n    fn expand() -> Code {\n        quote { [\${self.name}, \"in\"].length + { \${self.body} } }\n    }\n}\n"
+            provided(
+                "use @x.c.{later}\nlater \"x\" { 40 }",
+                both + with_template("inner \"y\" { \${self.body} }"),
+            )
+                .ran() == "42"
+        }
+    }
+    given "its word" {
+        then "is the library's file's, whatever the caller's is" {
+            shows(
+                "sum(held { 3 })",
+                "use mine.{held}\nlater \"x\" { 0 }",
+                [
+                    Module {
+                        name: "mine",
+                        text: "export component held {\n    other: List<string> = []\n}\n",
+                    },
+                ],
+            ) == "3"
+        }
+        then "needs no import of the caller's" { shows("sum(held { 9 })", "later \"x\" { 0 }") == "9" }
+        then "in a fn of another module" {
+            shows(
+                "sum(held { 5 })",
+                "use part.{made}\nmade()",
+                [
+                    Module {
+                        name: "part",
+                        text: "use @x.c.{later}\nexport fn made() -> int { later \"x\" { 0 } }\n",
+                    },
+                ],
+            ) == "5"
+        }
+    }
+    given "an instance that is wrong" {
+        then "is refused in the library's words, and built as nothing" {
+            let j = provided(
+                "use @x.c.{later}\nlater \"x\" { 0 }",
+                with_template("sum(held { nothing: 1 })"),
+            )
+            j.ran() == null && j.report().contains("`nothing`")
+        }
+    }
+}

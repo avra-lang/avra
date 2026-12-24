@@ -1,0 +1,225 @@
+// A value boxed as a trait: the box holds its type's method table for the trait — one static per type and trait, the
+// code of each method in the trait's declared order — then the value laid in place; a call reads the table and calls
+// the code at its method's place, handed the box.
+use @std.test.{same}
+use lowers.{avra_lowered, avra_program}
+use types.{prelude_layer}
+use @std.ir.{Ins, Reg, Slot, StaticBox}
+
+/// Registers spelled, `, ` between.
+fn regs(xs: List<Reg>) -> string { xs.map("r${it.index}").join(", ") }
+
+/// The instructions that call, compute or take an address, spelled; `;` between.
+fn spelled(ins: List<Ins>) -> string {
+    ins
+        .map(
+            match it {
+                .ConstInt(d, v) -> "r${d.index} = ${v}",
+                .Bin(d, op, a, b) -> "r${d.index} = r${a.index} ${op.symbol()} r${b.index}",
+                .CallRtVoid(f, xs) -> "rt ${f}(${regs(xs)})",
+                .CallRt(d, f, xs) -> "r${d.index} = rt ${f}(${regs(xs)})",
+                .Call(d, f, xs) -> "r${d.index} = ${f}(${regs(xs)})",
+                .CallPtr(d, f, xs) -> "r${d.index} = r${f.index}(${regs(xs)})",
+                .StaticAddr(d, s) -> "r${d.index} = &${s}",
+                .Pack(d, xs) -> "r${d.index} = pack(${regs(xs)})",
+                .Extract(d, s, at) -> "r${d.index} = extract(r${s.index}, ${at})",
+                rest -> "-",
+            },
+        )
+        .filter(it != "-")
+        .join("; ")
+}
+
+/// A static's slots spelled.
+fn slots(b: StaticBox) -> string {
+    match b {
+        .Slots(cells) -> cells.map(match it { .Code(s) -> s, .Int(_) -> "tag", rest -> "?" }).join(", "),
+        .Table(_, _) or .Octets(_) -> "?",
+    }
+}
+
+/// The program `text` builds: each unit it reaches, its entry, each static a unit lays out, then what it refused —
+/// `|` between.
+fn built(text: string) -> string {
+    let l = avra_lowered(text)
+    let p = avra_program(l, l.units)
+    [p.entry]
+        .concat(p.units)
+        .map((u) -> "${u.symbol.spelled()}: ${spelled(u.ins)}")
+        .concat(
+            [s for u in [p.entry].concat(p.units) for s in u.statics]
+                .map((s) -> "${s.name} = [${s.boxes.map(slots).join("; ")}]"),
+        )
+        .concat(p.refused.map(it.voice.said))
+        .join(" | ")
+}
+
+const SHAPE: string = "trait Shape {\n    fn area() -> int\n    fn sides() -> int\n}\ntype Sq = { s: int }\nimpl Shape for Sq {\n    fn sides() -> int { 4 }\n    fn area() -> int { self.s * self.s }\n}\n"
+
+spec "a `dyn` value" {
+    then "filling a `dyn` seat boxes the value beside its type's table, and a call reads the table" {
+        same(
+            built(
+                "${SHAPE}fn total(x: dyn Shape) -> int { x.area() + x.sides() }\nlet n = total(Sq { s: 3 })",
+            ),
+            ": r0 = 3; r1 = &Sq~dyn<Shape>; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = total(r3) | total: r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 0; r4 = rt avra_slot_get(r2, r3); r5 = r4(r0); r6 = 0; r7 = rt avra_slot_get(r0, r6); r8 = 1; r9 = rt avra_slot_get(r7, r8); r10 = r9(r0); r11 = r5 + r10 | Sq::area~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::area(r2) | Sq::sides~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::sides(r2) | Sq::area: r1 = r0 * r0 | Sq::sides: r1 = 4 | Sq~dyn<Shape> = [Sq::area~dyn<Shape>, Sq::sides~dyn<Shape>, tag]",
+        )
+    }
+    then "a field named as a trait method is read as no closure where the method is called through `dyn`" {
+        same(
+            "${built(
+                "trait Counted {\n    fn count() -> int\n}\ntype C = { count: int, n: int }\nimpl Counted for C {\n    fn count() -> int { self.n }\n}\nfn read(x: dyn Counted) -> int { x.count() }\nlet n = read(C { count: 9, n: 4 })",
+            ).contains("C::count~dyn<Counted>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = 2; r4 = rt avra_slot_get(r0, r3); r5 = pack(r2, r4); r6 = C::count(r5)")}",
+            "true",
+        )
+    }
+    then "a value of two words is laid in its box" {
+        same(
+            built(
+                "trait Shape {\n    fn area() -> int\n}\ntype R = { w: int, h: int }\nimpl Shape for R {\n    fn area() -> int { self.w * self.h }\n}\nfn area_of(x: dyn Shape) -> int { x.area() }\nlet n = area_of(R { w: 2, h: 5 })",
+            ),
+            ": r0 = 2; r1 = 5; r2 = pack(r0, r1); r3 = &R~dyn<Shape>; r4 = 3; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = extract(r2, 0); r7 = extract(r2, 1); rt avra_array_push(r5, r6); rt avra_array_push(r5, r7); r8 = area_of(r5) | area_of: r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 0; r4 = rt avra_slot_get(r2, r3); r5 = r4(r0) | R::area~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = 2; r4 = rt avra_slot_get(r0, r3); r5 = pack(r2, r4); r6 = R::area(r5) | R::area: r1 = extract(r0, 0); r2 = extract(r0, 1); r3 = r1 * r2 | R~dyn<Shape> = [R::area~dyn<Shape>, tag]",
+        )
+    }
+}
+
+spec "a `dyn` seat filled on every path" {
+    then "a list of `dyn` values boxes each element beside its table" {
+        same(
+            built("${SHAPE}let xs: List<dyn Shape> = [Sq { s: 2 }]"),
+            ": r0 = 1; r1 = rt avra_array_sized(r0); r2 = 2; r3 = &Sq~dyn<Shape>; r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r2); rt avra_array_push(r1, r5) | Sq::area~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::area(r2) | Sq::sides~dyn<Shape>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sq::sides(r2) | Sq::area: r1 = r0 * r0 | Sq::sides: r1 = 4 | Sq~dyn<Shape> = [Sq::area~dyn<Shape>, Sq::sides~dyn<Shape>, tag]",
+        )
+    }
+    then "a method that writes its receiver writes the value where the box holds it, one behind a pointer opened there first" {
+        same(
+            built(
+                "${GROWS}type L = { n: string, m: int }\nimpl Grows for L {\n    mut fn grow() { self.m = 3 }\n}\nmut g: dyn Grows = L { n: \"a\", m: 2 }\ng.grow()",
+            ),
+            ": r1 = 2; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r0); rt avra_array_push(r3, r1); r4 = &L~dyn<Grows>; r5 = 2; r6 = rt avra_array_sized(r5); rt avra_array_push(r6, r4); rt avra_array_push(r6, r3); r8 = rt avra_cell_unique(r7); r9 = 0; r10 = rt avra_slot_get(r8, r9); r11 = 0; r12 = rt avra_slot_get(r10, r11); r13 = r12(r8) | L::grow~dyn<Grows>: r1 = 1; r2 = rt avra_slot_unique(r0, r1); r3 = L::grow(r2) | L::grow: r1 = 3; r2 = 1; rt avra_slot_put(r0, r2, r1); r3 = 0 | L~dyn<Grows> = [L::grow~dyn<Grows>, tag]",
+        )
+    }
+    then "a method that writes its receiver is called where the box is a place to write, as on any value" {
+        same(
+            "${built("${GROWS}type G = { n: int }\nimpl Grows for G {\n    mut fn grow() { self.n = 1 }\n}\nfn bump(g: dyn Grows) { g.grow() }\nbump(G { n: 1 })").contains("and the binding it starts at is no `mut` one")}",
+            "true",
+        )
+    }
+    then "a literal fills the seat as the value of its own type it is" {
+        same(
+            built(
+                "trait Show {\n    fn show() -> int\n}\nimpl Show for int {\n    fn show() -> int { self }\n}\nlet s: dyn Show = 5\nlet xs: List<dyn Show> = [3]\nlet n = s.show()",
+            ),
+            ": r0 = 5; r1 = &int~dyn<Show>; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 1; r5 = rt avra_array_sized(r4); r6 = 3; r7 = &int~dyn<Show>; r8 = 2; r9 = rt avra_array_sized(r8); rt avra_array_push(r9, r7); rt avra_array_push(r9, r6); rt avra_array_push(r5, r9); r10 = 0; r11 = rt avra_slot_get(r3, r10); r12 = 0; r13 = rt avra_slot_get(r11, r12); r14 = r13(r3) | int::show~dyn<Show>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = int::show(r2) | int::show:  | int~dyn<Show> = [int::show~dyn<Show>, tag]",
+        )
+    }
+}
+
+/// A trait whose one method writes its receiver.
+const GROWS: string = "trait Grows {\n    mut fn grow()\n}\n"
+
+/// A trait two types have, and one type drawing each by a member of its own.
+const DRAWN: string = "trait View {\n    fn id() -> int\n}\ntype T = { a: int }\ntype B = { b: int, c: int }\nimpl View for T {\n    fn id() -> int { 1 }\n}\nimpl View for B {\n    fn id() -> int { 2 }\n}\ntype H = { h: int }\ntrait Draws<X> {\n    fn draw(x: X) -> int\n}\nimpl Draws<T> for H {\n    fn draw(x: T) -> int { x.a }\n}\nimpl Draws<B> for H {\n    fn draw(x: B) -> int { x.c }\n}\n"
+
+spec "a `dyn` argument" {
+    then "chooses among one trait's members by its own type, one arm a member, and a type no member takes stops the program" {
+        let made = built("${DRAWN}fn drawn(h: H, v: dyn View) -> int { h.draw(v) }\nlet n = drawn(H { h: 1 }, B { b: 1, c: 2 })")
+        same(
+            ["H::draw~filled<T>(", "H::draw~filled<B>(", "rt avra_trap("].map((s) -> "${made.split(s).length - 1}").join(" "),
+            "1 1 1",
+        )
+    }
+    then "chooses among none where one member takes the box itself" {
+        let made = built("${DRAWN}impl Draws<dyn View> for H {\n    fn draw(x: dyn View) -> int { x.id() }\n}\nfn drawn(h: H, v: dyn View) -> int { h.draw(v) }\nlet n = drawn(H { h: 1 }, T { a: 2 })")
+        same("${made.contains("H::draw~filled<")} ${made.contains("rt avra_trap(")}", "true false")
+    }
+}
+
+/// A trait with a required method and two defaults, one calling the required one; `A` writes one default of its own.
+const SIZED: string = "trait Sized {\n    fn size() -> int\n    fn twice() -> int { self.size() * 2 }\n    fn one() -> int { 1 }\n}\ntype A = { n: int }\ntype B = { m: int }\nimpl Sized for A {\n    fn size() -> int { self.n }\n    fn one() -> int { 11 }\n}\nimpl Sized for B {\n    fn size() -> int { self.m }\n}\n"
+
+spec "a trait's default method" {
+    then "is called on a type that writes none of its own" {
+        same(
+            built("${SIZED}let n = B { m: 3 }.one()"),
+            ": r0 = 3; r1 = Sized::one<B>(r0) | Sized::one<B>: r1 = 1",
+        )
+    }
+    then "calls the trait's required method on the type it is instanced for" {
+        same(
+            built("${SIZED}let n = B { m: 3 }.twice()"),
+            ": r0 = 3; r1 = Sized::twice<B>(r0) | Sized::twice<B>: r1 = B::size(r0); r2 = 2; r3 = r1 * r2 | B::size: ",
+        )
+    }
+    then "is the type's own where its impl writes one, and the trait's where another's does not" {
+        same(
+            built("${SIZED}let n = A { n: 2 }.one() + B { m: 3 }.one()"),
+            ": r0 = 2; r1 = A::one(r0); r2 = 3; r3 = Sized::one<B>(r2); r4 = r1 + r3 | A::one: r1 = 11 | Sized::one<B>: r1 = 1",
+        )
+    }
+    then "stands in a `dyn` box's table" {
+        same(
+            built(
+                "${SIZED}fn t(x: dyn Sized) -> int { x.twice() + x.one() }\nlet n = t(B { m: 3 }) + t(A { n: 2 })",
+            ),
+            ": r0 = 3; r1 = &B~dyn<Sized>; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = t(r3); r5 = 2; r6 = &A~dyn<Sized>; r7 = 2; r8 = rt avra_array_sized(r7); rt avra_array_push(r8, r6); rt avra_array_push(r8, r5); r9 = t(r8); r10 = r4 + r9 | t: r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 1; r4 = rt avra_slot_get(r2, r3); r5 = r4(r0); r6 = 0; r7 = rt avra_slot_get(r0, r6); r8 = 2; r9 = rt avra_slot_get(r7, r8); r10 = r9(r0); r11 = r5 + r10 | B::size~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = B::size(r2) | B::twice~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sized::twice<B>(r2) | B::one~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sized::one<B>(r2) | A::size~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = A::size(r2) | A::twice~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = Sized::twice<A>(r2) | A::one~dyn<Sized>: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = A::one(r2) | B::size:  | Sized::twice<B>: r1 = B::size(r0); r2 = 2; r3 = r1 * r2 | Sized::one<B>: r1 = 1 | A::size:  | Sized::twice<A>: r1 = A::size(r0); r2 = 2; r3 = r1 * r2 | A::one: r1 = 11 | B~dyn<Sized> = [B::size~dyn<Sized>, B::twice~dyn<Sized>, B::one~dyn<Sized>, tag] | A~dyn<Sized> = [A::size~dyn<Sized>, A::twice~dyn<Sized>, A::one~dyn<Sized>, tag]",
+        )
+    }
+}
+
+/// The prelude's verbs the storing cases call.
+fn storing_verbs() -> Map<string, string> {
+    {
+        "verbs/List.av": "@row(\"avra_array_push\")\nfn push<T>(mut xs: List<T>, x: T) {}",
+        "verbs/Map.av": "fn get<K, V>(m: Map<K, V>, key: K) -> V? {}\nfn set<K, V>(mut m: Map<K, V>, key: K, value: V) {}",
+        "verbs/statics/Cell.av": "fn new<T>(value: T) -> Cell<T> {}",
+        "verbs/Cell.av": "fn get<T>(c: Cell<T>) -> T {}\nfn set<T>(c: Cell<T>, value: T) {}",
+        "verbs/Result.av": "@variant\nfn Ok<T, E>(r: Result<T, E>, value: T) -> Result<T, E> {}\n@variant\nfn Err<T, E>(r: Result<T, E>, error: E) -> Result<T, E> {}",
+    }
+}
+
+/// What lowering `text` over the storing verbs refuses, and whether each `dyn` box it makes stands beside a table:
+/// the tables it lays out, then the refusals — `|` between.
+fn stored(text: string) -> string {
+    let l = avra_lowered("${SHAPE}${text}", [], [prelude_layer(prelude_verbs(storing_verbs()))])
+    [s.name for u in [l].map((x) -> x.statics).flatten().concat(l.units.flat_map(it.statics)) for s in [u]]
+        .distinct()
+        .concat(l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said))
+        .join(" | ")
+}
+
+spec "a value stored into a `dyn` slot" {
+    then "a push boxes it beside its table" { same(stored("mut xs: List<dyn Shape> = []\nxs.push(Sq { s: 2 })"), "Sq~dyn<Shape>") }
+    then "a map's `set` boxes it beside its table" {
+        same(
+            stored(
+                "mut m: Map<string, dyn Shape> = {}\nm.set(\"a\", Sq { s: 3 })\nlet n = m.get(\"a\")!.area()",
+            ),
+            "Sq~dyn<Shape>",
+        )
+    }
+    then "a map literal's value is boxed beside its table" {
+        same(stored("let m: Map<string, dyn Shape> = {\"a\": Sq { s: 3 }}"), "Sq~dyn<Shape>")
+    }
+    then "a cell's `set` boxes it beside its table" {
+        same(
+            stored("let s: dyn Shape = Sq { s: 1 }\nlet c: Cell<dyn Shape> = Cell.new(s)\nc.set(Sq { s: 2 })"),
+            "Sq~dyn<Shape>",
+        )
+    }
+    then "an assignment to a `dyn` binding boxes it beside its table" {
+        same(stored("mut x: dyn Shape = Sq { s: 1 }\nx = Sq { s: 2 }"), "Sq~dyn<Shape>")
+    }
+    then "a variant's payload boxes it beside its table" {
+        same(stored("enum E { V(dyn Shape) }\nlet e: E = .V(Sq { s: 1 })"), "Sq~dyn<Shape>")
+    }
+    then "a record field boxes it beside its table" {
+        same(stored("type R = { v: dyn Shape }\nlet r: R = R { v: Sq { s: 1 } }"), "Sq~dyn<Shape>")
+    }
+    then "lifting a value into a `Result`'s `dyn` side boxes it beside its table" {
+        same(stored("fn f() -> Result<dyn Shape, string> { Sq { s: 1 } }"), "Sq~dyn<Shape>")
+    }
+    then "a nullable `dyn` seat boxes it beside its table" {
+        same(stored("fn f() -> dyn Shape? { Sq { s: 1 } }"), "Sq~dyn<Shape>")
+    }
+}
+

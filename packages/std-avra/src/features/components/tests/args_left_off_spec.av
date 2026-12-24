@@ -1,0 +1,56 @@
+// An instance that leaves off a type argument is read, by everyone, as what its own value taught: never as the default
+// beside it. A right read alone would not show which it is, so each case here is a WRONG read, and is refused at the reader.
+use @std.test.{same}
+use tests.prelude_support.{prelude_built}
+
+/// `queue`, whose second argument is `never` where nothing says it, and `jobs`, whose value says it is text.
+const JOBS: string = "component queue<T, E = never> {\n    capacity: int = 3\n    dead: List<E> = []\n}\nqueue<int> jobs { dead: [\"late\"] }\n"
+
+/// `@std/c`: the same, exported, with a component whose template reads `jobs`.
+const SHARED: string = "use @std.meta.{Code}\n\nexport component queue<T, E = never> {\n    capacity: int = 3\n    dead: List<E> = []\n}\nexport queue<int> jobs { dead: [\"late\"] }\nexport component first(label: string) {\n    fn expand() -> Code { quote { jobs.dead[0] } }\n}\n"
+
+/// What the program `main` after `JOBS` is refused for.
+fn said(main: string) -> string { prelude_built("${JOBS}${main}\n", {}).refused.map(it.voice.said).join(" / ") }
+
+/// The same of `main` alone, beside `SHARED` as `@std/c`.
+fn said_beside(main: string) -> string {
+    prelude_built("${main}\n", {"@std.meta": "export type Code = { n: int }\n", "@std.c": SHARED}).refused.map(it.voice.said).join(" / ")
+}
+
+const TEXT_FOR_NUMBER: string = "this is `string`, and `int` is wanted here — the two cannot be one"
+
+spec "an instance that leaves off an argument — a wrong read of it is refused" {
+    then "at a binding" { same(said("let late: int = jobs.dead[0]"), TEXT_FOR_NUMBER) }
+    then "at a call" { same(said("fn doubled(n: int) -> int { n * 2 }\nlet late = doubled(jobs.dead[0])"), TEXT_FOR_NUMBER) }
+    then "in a fn's body" { same(said("fn late() -> int { jobs.dead[0] }"), TEXT_FOR_NUMBER) }
+    then "through a field of a record that holds it" {
+        same(said("type Held = { q: queue<int, string> }\nlet h = Held { q: jobs }\nlet late: int = h.q.dead[0]"), TEXT_FOR_NUMBER)
+    }
+    // The statements of an entry are solved as one, so the wrong seat teaches the instance and its own value is refused.
+    then "as a value of another instance of its component, beside it" {
+        same(said("type Held = { q: queue<int, int> }\nlet h = Held { q: jobs }"), TEXT_FOR_NUMBER)
+    }
+    then "as a value of another instance of its component, from another package" {
+        same(said_beside("use @std.c.{jobs, queue}\n\nfn sized(q: queue<int, int>) -> int { q.capacity }\nlet n = sized(jobs)"), "`sized` takes `queue<int, int>` for `q`, and this is `queue<int, string>`")
+    }
+    then "from another package" { same(said_beside("use @std.c.{jobs}\n\nlet late: int = jobs.dead[0]"), TEXT_FOR_NUMBER) }
+    then "copied by a template" { same(said_beside("use @std.c.{first}\n\nlet late: int = first \"a\" {}"), TEXT_FOR_NUMBER) }
+    then "in a fn's body beside an exported one" {
+        same(prelude_built(JOBS.replace("queue<int> jobs", "export queue<int> jobs") + "fn late() -> int { jobs.dead[0] }\n", {}).refused.map(it.voice.said).join(" / "), TEXT_FOR_NUMBER)
+    }
+}
+
+spec "an instance that leaves off an argument — a right read" {
+    then "is taken in each of those places" {
+        same(
+            [
+                said("type Held = { q: queue<int, string> }\nfn size(s: string) -> int { s.length }\nfn late() -> string { jobs.dead[0] }\nlet h = Held { q: jobs }\nlet a = size(h.q.dead[0]) + size(jobs.dead[0]) + jobs.dead[0].length"),
+                said_beside("use @std.c.{first, jobs}\n\nlet a: string = first \"a\" {}\nlet b: int = jobs.dead[0].length"),
+            ].join("|"),
+            "|",
+        )
+    }
+    then "of one whose value says nothing is of the default" {
+        same(said("queue<int> plain { capacity: 5 }\nfn none(q: queue<int, never>) -> int { q.capacity }\nlet n = none(plain)"), "")
+    }
+}

@@ -1,0 +1,111 @@
+//! WHAT A CALL CALLS, AS TYPING READS IT: the fn a step names, its scheme, and what the call fills the scheme's parameters
+//! with — for every law that holds a call to what its fn declares.
+//!
+//! COST: one probe of the called name's signature, or of its receiver's member; one match of the scheme.
+use @std.syntax.{FN, SPREAD, SyntaxType, made_type}
+use avra.{AvraArgument, AvraPrimary, AvraStep, parse_avra_rule_id_step}
+use items.{AvraScheme}
+use layouts.{avra_seats}
+use type_names.{declares_type, owned_here}
+use types.{AvraTypedFile}
+
+/// A fn called: its name and its scheme, the place of the seat its first argument fills, the node it is read at, and the
+/// type it is a member of, where it is one.
+export type AvraCalled = { name: string, scheme: AvraScheme, from: int, at: int, receiver: SyntaxType? = null }
+
+export impl AvraTypedFile {
+    /// The node of what the step `e` calls, which stands before it; none where it calls nothing.
+    fn callee_of(e: int) -> int? {
+        let tree = self.meant.tree
+        if tree.rule_of(e) != parse_avra_rule_id_step { return null }
+        let step = AvraStep { tree: tree, at: e }
+        if step.called() == null && step.trail().is_empty() { return null }
+        let path? = tree.around(e) else { return null }
+        let run = tree.nodes_in(path)
+        run.get(run.index_of(e) - 1)
+    }
+
+    /// The argument the call `e` hands over in the place `given`; none where it hands over none there.
+    fn argument_at(e: int, given: int?) -> int? {
+        let step = AvraStep { tree: self.meant.tree, at: e }
+        if given == null || self.callee_of(e) == null { return null }
+        step.argument().map(it.at).concat(step.trail().map(it.at)).get(given!)
+    }
+
+    /// The seat of what is called at `callee` the argument standing in the place `given` fills: its own, or the one taking
+    /// the rest.
+    fn seat_filled(callee: int, given: int) -> int {
+        let rest? = avra_seats(self.typed.type_at(callee)).find_index((s) -> s.head() == SPREAD) else { return given }
+        if given < rest { given } else { rest }
+    }
+
+    /// The seat the argument `a`, in the place `given` of the call `e` of `callee`, fills: the one it names, else by its place.
+    fn seat_given(e: int, callee: int, a: AvraArgument, given: int) -> int {
+        let label? = a.label()?.written() else { return self.seat_filled(callee, given) }
+        self.seat_names(e).index_of(label)
+    }
+
+    /// What is called at `callee`, as a voice names it: `.m` by its name alone.
+    fn callee_word(callee: int) -> string {
+        let text = self.meant.tree.text_of(callee)
+        if text.starts_with(".") { text.substring(1, text.length) } else { text }
+    }
+
+    /// The name read at `callee`, its type arguments written or left off; none where it is no name.
+    fn callee_name(callee: int) -> string? {
+        let read = AvraPrimary { tree: self.meant.tree, at: callee }
+        read.name() ?? read.generic()?.name()
+    }
+
+    /// Whether `callee` names a type, whose call makes a value of that type of its shape.
+    fn converts(callee: int) -> bool {
+        let name? = self.callee_name(callee) else { return false }
+        !self.defines(callee) && self.seen.first(self.head(name), declares_type) != null
+    }
+
+    /// The fn the step `e` calls, by the name before it: a fn no scope of this file defines, or the member of its receiver's
+    /// type that is for that type; none where it calls none.
+    fn called_at(e: int) -> AvraCalled? {
+        let before? = self.callee_of(e) else { return null }
+        let tree = self.meant.tree
+        let run = tree.nodes_in(tree.around(e)!)
+        let i = run.index_of(e)
+        if i == 1 {
+            let name? = self.callee_name(before) else { return null }
+            if self.defines(before) { return null }
+            let s? = self.seen.signature(self.head(name)) else { return null }
+            return AvraCalled { name: name, scheme: s, from: 0, at: before }
+        }
+        let named? = AvraStep { tree: tree, at: before }.named()?.written() else { return null }
+        let owner = self.typed.type_at(run[i - 2])
+        let head? = owner.head() else { return null }
+        let m? = self.seen.members_of(head, named).find(it.serves(owner)) else { return null }
+        AvraCalled { name: named, scheme: m.scheme, from: 1, at: before, receiver: owner }
+    }
+
+    /// The names of the seats the arguments of the call `e` fill, in order; none where no declared fn is called.
+    fn seat_names(e: int) -> List<string> {
+        let c? = self.called_at(e) else { return [] }
+        c.scheme.seats.drop(c.from)
+    }
+
+    /// How many type arguments what the name `name`, read at the node `e`, resolves to takes: a value or a type parameter a
+    /// scope here binds none, a type or a component its own parameters, a fn its own. None where nothing says it.
+    fn taken_by(e: int, name: string) -> int? {
+        let first = e - self.meant.tree.size(e)
+        let read? = self.resolved.find((r) -> first < r.reference.at && r.reference.at <= e && r.reference.name == name) else { return null }
+        if !read.signed() { return 0 }
+        let h = self.head(name)
+        if owned_here(self.seen, name, h) { return null }
+        let declared = self.seen.first(h, declares_type)
+        if declared != null { return (declared!.params ?? []).length }
+        self.seen.signature(h)?.names?.length
+    }
+
+    /// What the call of `c` fills each parameter of its scheme with, by place, as solving settled it.
+    fn call_fills(c: AvraCalled) -> Map<int, SyntaxType> {
+        let read = self.typed.type_at(c.at)
+        if read.head() != FN { return {} }
+        c.scheme.ty.matched(made_type(FN, (if c.receiver == null { [] } else { [c.receiver!] }).concat(read.args())))
+    }
+}

@@ -1,0 +1,76 @@
+//! A TABLE IS THE LIST OF RECORDS IT MEANS: its header names the fields, and each row below it is a literal of the
+//! record its type argument names, its cells the header's fields in the header's order. The list stands in the table's
+//! place, so a table is typed and lowered as the list and the records it spells, and nothing else — each record standing
+//! where its row stands, and each value where its cell does.
+use @std.syntax.{SyntaxFill, SyntaxTree}
+use avra.{
+    AVRA,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_row,
+    parse_avra_rule_id_table_,
+    parse_avra_rule_id_ty,
+}
+
+/// A row of a table that holds other than one cell for each field its header names: the row, its cells and the header's.
+export type AvraUnevenRow = { row: int, cells: int, fields: int }
+
+/// A run of the text a table is read as, and the entry of the table it stands for.
+type AvraStanding = { from: int, to: int, at: int }
+
+/// The list the table `e` of `t` means — `rule` the rule a table is, `parse_avra_rule_id_table_` — parsed where the table
+/// stands, each entry of it standing for the row or the cell it was written from; none where `e` is no table, holds no
+/// row below its header — it stands as the empty list of what it names — or a row holds other than one cell for each
+/// field its header names.
+export fn tabled_at(t: SyntaxTree, e: int, rule: int) -> SyntaxFill? {
+    let rows? = table_rows(t, e, rule) else { return null }
+    if rows.length < 2 || !uneven_in(t, rows).is_empty() { return null }
+    let named? = t.nodes_in(e).find((c) -> t.rule_of(c) == parse_avra_rule_id_ty) else { return null }
+    let header = t.nodes_in(rows[0])
+    let record = t.text_of(named)
+    mut text = "(["
+    mut standing: List<AvraStanding> = []
+    for k, r in rows.drop(1) {
+        if k > 0 { text = text + ", " }
+        let from = text.length
+        text = text + "${record} { "
+        for i, c in t.nodes_in(r) {
+            if i > 0 { text = text + ", " }
+            text = text + standing_at(text.length, t.text_of(header[i]), header[i], standing) + ": "
+            text = text + standing_at(text.length, t.text_of(c), c, standing)
+        }
+        text = text + " }"
+        standing.push(AvraStanding { from: from, to: text.length, at: r })
+    }
+    let tree = AVRA.parsed_as(text + "])", parse_avra_rule_id_primary)
+    SyntaxFill { tree: tree, stands_for: [stood_for(tree, i, standing) for i in 0..tree.count()] }
+}
+
+/// `text`, written at `from` of the text a table is read as, filed in `standing` as standing for the entry `at`.
+fn standing_at(from: int, text: string, at: int, mut standing: List<AvraStanding>) -> string {
+    standing.push(AvraStanding { from: from, to: from + text.length, at: at })
+    text
+}
+
+/// The entry of a table the entry `i` of `tree`, the text the table is read as, stands for: the innermost run of
+/// `standing` holding it; -1 for the table itself.
+fn stood_for(tree: SyntaxTree, i: int, standing: List<AvraStanding>) -> int {
+    let s? = tree.span_of(i) else { return -1 }
+    standing.filter((x) -> x.from <= s.from && s.to <= x.to).min_by((x) -> x.to - x.from)?.at ?? -1
+}
+
+/// Each row of a table of `t` that holds other than one cell for each field its header names.
+export fn uneven_rows(t: SyntaxTree) -> List<AvraUnevenRow> {
+    [u for e in 0..t.count() for rows in [table_rows(t, e, parse_avra_rule_id_table_)] if rows != null for u in uneven_in(t, rows!)]
+}
+
+/// The rows of the table `e` of `t`, its header first; none where `e` is no `rule`.
+fn table_rows(t: SyntaxTree, e: int, rule: int) -> List<int>? {
+    if t.rule_of(e) != rule { return null }
+    [r for r in t.nodes_in(e) if t.rule_of(r) == parse_avra_rule_id_row]
+}
+
+/// Each of `rows`, its header first, that holds other than one cell for each field the header names.
+fn uneven_in(t: SyntaxTree, rows: List<int>) -> List<AvraUnevenRow> {
+    let fields = if rows.is_empty() { 0 } else { t.nodes_in(rows[0]).length }
+    [u for r in rows.drop(1) for u in [AvraUnevenRow { row: r, cells: t.nodes_in(r).length, fields: fields }] if u.cells != fields]
+}

@@ -1,0 +1,166 @@
+//! A MANIFEST READ: what the compiler takes of one, each value by the row that declares it (`shape.av`) — a value of
+//! another kind is none, and the laws refuse it — and the lines of it the laws judge, each a holder of the keys it gives.
+//!
+//! COST: one pass over the text, then one over its lines a question asked; a manifest is a few dozen lines.
+use @std.toml.{TomlDoc, TomlEntry, TomlValue, parse_toml, toml_field, toml_text}
+use features.manifest.kinds.{AvraManifestKind}
+use features.manifest.shape.{
+    AvraManifestKey,
+    AvraManifestRead,
+    AvraManifestRow,
+    AvraManifestSection,
+    AvraManifestSectionName,
+    MANIFEST_ROWS,
+    MANIFEST_SECTIONS,
+}
+use items.{AvraSpan}
+
+/// A manifest, read from its text.
+export type AvraManifest = { doc: TomlDoc }
+
+/// A package a manifest names: as it writes the name, the directory it gives — none where it gives none — and where.
+export type AvraManifestDependency = { name: string, path: string?, span: AvraSpan }
+
+/// A key given, its value, and where its line stands.
+export type AvraManifestGiven = { key: AvraManifestKey, value: TomlValue, span: AvraSpan }
+
+/// What gives keys: a section, or a row of one whose lines are rows — as a reader is told it, where it stands, and
+/// the keys it gives.
+export type AvraManifestHolder = {
+    section: AvraManifestSection,
+    shown: string,
+    span: AvraSpan,
+    given: List<AvraManifestGiven>,
+}
+
+/// The manifest `text` says.
+export fn manifest_read(text: string) -> AvraManifest { AvraManifest { doc: parse_toml(text) } }
+
+/// The row that declares what `read` reads.
+export fn row_of(read: AvraManifestRead) -> AvraManifestRow { MANIFEST_ROWS.find(it.read == read)! }
+
+/// The keys the section `name`, or each row of it, may give.
+export fn rows_in(name: AvraManifestSectionName) -> List<AvraManifestRow> { MANIFEST_ROWS.filter(it.section == name) }
+
+impl AvraManifest {
+    /// The value given for what `read` reads: none where none is, or where it is not of its key's kind.
+    fn value(read: AvraManifestRead) -> TomlValue? {
+        let row = row_of(read)
+        let v? = self.doc.get(row.section, row.key) else { return null }
+        if row.kind.holds(v, self.name()) { v } else { null }
+    }
+
+    /// The text given for what `read` reads.
+    fn text(read: AvraManifestRead) -> string? {
+        let v? = self.value(read) else { return null }
+        toml_text(v)
+    }
+
+    /// The words given for what `read` reads: none where none are.
+    fn words(read: AvraManifestRead) -> List<string> {
+        let v? = self.value(read) else { return [] }
+        match v { .Strs(words) -> words, rest -> [] }
+    }
+
+    /// Where the line giving what `read` reads stands: none where none does.
+    fn line(read: AvraManifestRead) -> AvraSpan? {
+        let row = row_of(read)
+        let e? = self.doc.entries_of(row.section).find(it.key == row.key) else { return null }
+        entry_span(e)
+    }
+
+    /// Whether what `read` reads is given as `false`.
+    fn denies(read: AvraManifestRead) -> bool {
+        let v? = self.value(read) else { return false }
+        match v { .Bool(b) -> !b, rest -> false }
+    }
+
+    /// The name it gives its package, as it writes it, lawful or not: none where it gives none.
+    fn name() -> string? {
+        let row = row_of(AvraManifestRead.PackageName)
+        let v? = self.doc.get(row.section, row.key) else { return null }
+        toml_text(v)
+    }
+
+    /// The packages it names, in its order.
+    fn dependencies() -> List<AvraManifestDependency> {
+        let row = row_of(AvraManifestRead.DependencyPath)
+        self
+            .doc
+            .entries_of(row.section)
+            .map(
+                (e) -> AvraManifestDependency {
+                    name: e.key,
+                    path: field_text(e, row.key),
+                    span: entry_span(e),
+                },
+            )
+    }
+
+    /// Everything that gives keys in it: each section it holds or owes, and each row of one whose lines are rows.
+    fn holders() -> List<AvraManifestHolder> {
+        MANIFEST_SECTIONS
+            .flat_map((s) -> if s.rows == null { self.section_held(s) } else { self.rows_held(s) })
+    }
+
+    /// The section `s` as what gives its keys: none where it neither stands nor is owed.
+    fn section_held(s: AvraManifestSection) -> List<AvraManifestHolder> {
+        if !s.owed && !self.doc.has_section(s.name) { return [] }
+        let head = self.doc.headers.find(it.name == s.name)
+        [
+            AvraManifestHolder {
+                section: s,
+                shown: "`[${s.name}]`",
+                span: if head == null { AvraSpan { from: 0, to: 0 } } else { AvraSpan { from: head!.lo, to: head!.hi } },
+                given: self
+                    .doc
+                    .entries_of(s.name)
+                    .map((e) -> AvraManifestGiven { key: e.key, value: e.value, span: entry_span(e) }),
+            },
+        ]
+    }
+
+    /// Each row of the section `s` that is a table, as what gives its fields.
+    fn rows_held(s: AvraManifestSection) -> List<AvraManifestHolder> {
+        self
+            .doc
+            .entries_of(s.name)
+            .flat_map(
+                (e) -> match e.value {
+                    .Table(pairs) -> [
+                        AvraManifestHolder {
+                            section: s,
+                            shown: "`${e.key}` under `[${s.name}]`",
+                            span: entry_span(e),
+                            given: pairs
+                                .map(
+                                    (p) -> AvraManifestGiven {
+                                        key: p.key,
+                                        value: p.value,
+                                        span: entry_span(e),
+                                    },
+                                ),
+                        },
+                    ],
+                    rest -> [],
+                },
+            )
+    }
+}
+
+impl AvraManifestHolder {
+    /// The text it gives `key`: none where it gives none.
+    fn text(key: AvraManifestKey) -> string? {
+        let g? = self.given.find(it.key == key) else { return null }
+        toml_text(g.value)
+    }
+}
+
+/// Where the line `e` stands.
+export fn entry_span(e: TomlEntry) -> AvraSpan { AvraSpan { from: e.lo, to: e.hi } }
+
+/// The text the row `e` gives its field `key`: none where it gives none.
+fn field_text(e: TomlEntry, key: AvraManifestKey) -> string? {
+    let v? = toml_field(e.value, key) else { return null }
+    toml_text(v)
+}

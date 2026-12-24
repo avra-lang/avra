@@ -1,0 +1,595 @@
+//! QUASI-QUOTES: a language's source with holes, `$name`, parsed once as a template (`parser.template(text)`). Filled,
+//! each hole becomes a tree of what it stands for — its fill parsed as exactly that rule or token, the template never
+//! printed and parsed again — spliced into the postorder table. Matched, a tree is read against the template and each
+//! hole bound to the entry standing where it stands.
+use @std.engine.encoding.{Encoded}
+use @std.meta.{sealed}
+use green.{SyntaxKind, SyntaxTree, cell}
+use lexicon.{SyntaxLexed, SyntaxTokenId, hole_read, named_from}
+use syntax.{syntax}
+use parser.{SyntaxParser}
+
+/// A tree being spliced: its tokens, each a text and a kind, and its entries in postorder with their notes.
+type SyntaxSplice = {
+    texts: List<string>,
+    tokens: List<SyntaxTokenId>,
+    ends: List<int>,
+    cells: List<int>,
+    notes: SyntaxSparse<List<int>>,
+    labels: SyntaxSparse<int>,
+    /// Where each entry came from, where the splice rewrites a tree: an entry of it.
+    origins: List<int> = [],
+    /// Each node of the splice that binds names implicitly, and the names.
+    bound: SyntaxSparse<List<string>> = SyntaxSparse { at: [], of: [] },
+}
+
+impl SyntaxParser {
+    /// `template` with each hole filled by the text `fills` names, parsed as what the hole stands for; why not, where a
+    /// hole has no fill or a fill is not one whole thing of what its hole stands for.
+    fn filled(template: SyntaxTree, fills: Map<string, string>) -> Result<SyntaxTree, string> {
+        mut s = splice()
+        mut begins: List<int> = []
+        for e in 0..template.count() {
+            begins.push(s.cells.length)
+            let kind = template.kind(e)
+            match template.entry(e) {
+                .Token(k, place) -> s.token(k, template.token_text(place)),
+                .Hole(stands, _run) -> {
+                    let name = template.hole_name(e)
+                    let text? = fills.get(name) else { return .Err(unfilled(name)) }
+                    s.unholed()
+                    let fill = self.fill(name, text, stands)?
+                    let whole = stands == template.kind(template.root()) &&
+                        self.significant(template, template.root()) == [e]
+                    s.copied(fill, 0, if whole { fill.root() } else { fill.count() })
+                },
+                .Missing(expected) -> s.noting(kind, 1, expected),
+                .Error -> s.noting(kind, s.spanned(begins, e, template), template.note(e)),
+                .Node(_) -> s.cells.push(cell(kind, s.spanned(begins, e, template))),
+            }
+            s.labelled_as(template, e)
+        }
+        .Ok(s.tree(template))
+    }
+
+    /// `text` as one whole thing of the kind `stands`: a tree of that rule, or that one token; why not, where it is not.
+    fn fill(name: string, text: string, stands: SyntaxKind) -> Result<SyntaxTree, string> {
+        let rules_from = self.lexicon.width()
+        if stands >= rules_from {
+            let tree = self.parsed_as(text, stands - rules_from)
+            if tree.broken() { return .Err(misfilled(name, self.names[stands - rules_from], text)) }
+            return .Ok(tree)
+        }
+        let lexed = self.lexicon.lexed(text)
+        let significant = [k for k in lexed.kinds if !self.lexicon.trivia[k]]
+        if significant != [stands] { return .Err(misfilled(name, self.lexicon.names[stands], text)) }
+        .Ok(
+            SyntaxTree {
+                text: text,
+                lexed: lexed,
+                rules_from: rules_from,
+                error: self.error(),
+                trivia: self.lexicon.trivia,
+                cells: [cell(lexed.kinds[i], i) for i in 0..lexed.kinds.length],
+                notes: sparse(),
+                labels: sparse(),
+            },
+        )
+    }
+
+    /// The entries of `tree` standing where `template`'s holes stand, by name — a run hole the entries of the rest of its
+    /// list, separators with them; none where `tree` is not of its shape. A name holed twice binds entries alike but for
+    /// their trivia.
+    fn matched(template: SyntaxTree, tree: SyntaxTree) -> Map<string, List<int>>? {
+        mut bound: Map<string, List<int>> = {}
+        if self.matches(template, template.root(), tree, tree.root(), bound) { bound } else { null }
+    }
+
+    /// Whether the entry `te` of `tree` is of the shape of `pe` of `template`, each hole met bound in `bound`.
+    fn matches(
+        template: SyntaxTree,
+        pe: int,
+        tree: SyntaxTree,
+        te: int,
+        mut bound: Map<string, List<int>>,
+    ) -> bool {
+        match template.entry(pe) {
+            .Hole(stands, _run) -> {
+                if !self.derives(stands, tree.kind(te)) && !self.derives(tree.kind(te), stands) { return false }
+                let name = template.hole_name(pe)
+                let was = bound.get(name)
+                if was != null {
+                    return was!.length == 1 &&
+                        self.shown_at(tree, was![0]) == self.shown_at(tree, te)
+                }
+                bound.set(name, [te])
+                true
+            },
+            .Token(kind, place) -> tree.kind(te) == kind && tree.token_text(tree.place(te)) == template.token_text(place),
+            .Node(_) -> {
+                if tree.kind(te) != template.kind(pe) { return false }
+                let ps = self.significant(template, pe)
+                let ts = self.significant(tree, te)
+                let at = ps.find_index((p) -> template.ran(p)) ?? ps.length
+                let after = if at == ps.length { 0 } else { ps.length - at - 1 }
+                if at == ps.length && ts.length != ps.length || ts.length < at + after { return false }
+                for i in 0..at {
+                    if !self.matches(template, ps[i], tree, ts[i], bound) { return false }
+                }
+                for i in 0..after {
+                    if !self
+                        .matches(template, ps[at + 1 + i], tree, ts[ts.length - after + i], bound) { return false }
+                }
+                if at < ps.length { bound.set(template.hole_name(ps[at]), ts.slice(at, ts.length - after)) }
+                true
+            },
+            .Missing(_) or .Error -> false,
+        }
+    }
+
+    /// The children of `e` in `t` that are not trivia.
+    fn significant(t: SyntaxTree, e: int) -> List<int> {
+        [c for c in t.children(e) if t.kind(c) >= t.rules_from || !self.lexicon.trivia[t.kind(c)]]
+    }
+}
+
+impl SyntaxSplice {
+    /// Appends an entry of `kind` spanning `size` entries, its `note` beside it.
+    mut fn noting(kind: SyntaxKind, size: int, note: List<int>) {
+        self.notes.put(self.cells.length, note)
+        self.cells.push(cell(kind, size))
+    }
+
+    /// Appends the token `text` of `kind`, and its entry.
+    mut fn token(kind: SyntaxTokenId, text: string) {
+        self.ends.push((self.ends.last() ?? 0) + text.length)
+        self.tokens.push(kind)
+        self.texts.push(text)
+        self.cells.push(cell(kind, self.tokens.length - 1))
+    }
+
+    /// The label `t` files its entry `e` under, filed under the entry last appended — unless one is filed there already.
+    mut fn labelled_as(t: SyntaxTree, e: int) {
+        let id? = t.labels.get(e) else { return }
+        let last = self.cells.length - 1
+        if self.labels.at.last() != last { self.labels.put(last, id) }
+    }
+
+    /// Drops the hole's own token, the last appended.
+    mut fn unholed() {
+        let _ = self.ends.pop()
+        let _ = self.tokens.pop()
+        let _ = self.texts.pop()
+        let _ = self.cells.pop()
+        while self.origins.length > self.cells.length { let _ = self.origins.pop() }
+    }
+
+    /// Appends the entries of `t` from `from` up to `upto`, its tokens placed after this splice's and its notes carried.
+    mut fn copied(t: SyntaxTree, from: int, upto: int) {
+        for e in from..upto {
+            let kind = t.kind(e)
+            when {
+                kind < t.rules_from -> self.token(kind, t.token_text(t.place(e)))
+                kind >= t.error -> self.noting(kind, t.size(e), t.note(e))
+                _ -> self.cells.push(t.cells[e])
+            }
+            self.labelled_as(t, e)
+        }
+    }
+
+    /// How many entries the template entry `e` spans now: from where its first entry begins to the end.
+    fn spanned(begins: List<int>, e: int, template: SyntaxTree) -> int { self.cells.length - begins[e - template.size(e) + 1] + 1 }
+
+    /// The tree spliced, over `template`'s numbering.
+    fn tree(template: SyntaxTree) -> SyntaxTree {
+        template with { text: self.texts.join(""), lexed: SyntaxLexed { kinds: self.tokens, ends: self.ends }, cells: self.cells, notes: self.notes, labels: self.labels, bound: self.bound }
+    }
+}
+
+/// Each hole `filled` — a meaning's — that `bound` — its pattern's — binds nowhere, or binds as a run where the meaning
+/// takes one entry, or one entry where it takes a run: by name, whether each is a run.
+fn hole_faults(bound: Map<string, bool>, filled: Map<string, bool>) -> List<string> {
+    [if bound.has(name) { hole_run_differs(name, bound.get(name)!) } else { hole_unbound(name) } for name, run in filled if bound.get(name) != run]
+}
+
+/// The holes the template text `text` writes, by name: whether each is a run — read from its bytes alone.
+fn holes_written(text: string) -> Map<string, bool> {
+    let b = text.bytes()
+    mut out: Map<string, bool> = {}
+    for i in 0..b.length {
+        if b.at(i) != 36 { continue }
+        let h? = hole_read(text, b, i).hole else { continue }
+        out.set(text.substring(i + 1, named_from(b, i + 1)), h.run)
+    }
+    out
+}
+
+impl syntax {
+    /// Why a sugar this language declares cannot stand in it, read from the declaration alone: a rule it names that
+    /// none is, a pattern over a whole source where a source is read by items, and a hole its meaning fills that its
+    /// pattern binds otherwise or nowhere.
+    fn sugar_refusals() -> List<string> {
+        let rules = self.rules.map(it.name)
+        let itemized = self.tokens.any(it.breaks)
+        [f for g in self.sugars for f in sugar_declared(g.of, g.pattern, g.means, rules, self.start.name, itemized)]
+    }
+
+    /// This language's sugars, each as `p` reads its templates, held by `p`'s grammar.
+    fn sugared(p: SyntaxParser) -> SyntaxSugars {
+        let scoping = self.scoping()
+        p
+            .sugars(
+                [SyntaxSugar {
+                    pattern: pattern,
+                    means: p.template(g.means, g.of),
+                    bound: pattern.holes_bound(scoping),
+                } for g in self.sugars for pattern in [p.template(g.pattern, g.of)]],
+            )
+    }
+}
+
+/// What a sugar of the rule `of` writing `pattern` for `means` breaks: `rules` its language's rule names, `start` its
+/// start, `itemized` whether a source of it is read by items.
+export fn sugar_declared(
+    of: string,
+    pattern: string,
+    means: string,
+    rules: List<string>,
+    start: string,
+    itemized: bool,
+) -> List<string> {
+    let named = if rules.contains(of) { [] } else { [sugar_of_nothing(of)] }
+    let whole = if itemized && of == start { [sugar_whole()] } else { [] }
+    named.concat(whole).concat(hole_faults(holes_written(pattern), holes_written(means)))
+}
+
+// ── voices ──
+
+fn unfilled(name: string) -> string { "`\$${name}` has no fill" }
+
+fn misfilled(name: string, stands: string, text: string) -> string { "`\$${name}` stands for `${stands}`, and `${text}` is not one" }
+
+fn sugar_of_nothing(of: string) -> string { "a sugar rewrites a `${of}`, and no rule is named so" }
+
+fn sugar_whole() -> string { "a sugar rewrites within one item, and this pattern matches a whole source" }
+
+fn hole_unbound(name: string) -> string { "the meaning fills `\$${name}`, which the pattern binds nowhere" }
+
+fn hole_run_differs(name: string, run: bool) -> string {
+    if run {
+        "the pattern binds `\$${name}...` as a run, and the meaning fills one entry with it"
+    } else {
+        "the pattern binds `\$${name}` as one entry, and the meaning fills a run with it"
+    }
+}
+
+/// A tree with its sugars rewritten, and where each of its entries came from in the tree read: an entry copied its own,
+/// an entry a sugar's meaning made the sugar's.
+@Encoded
+export type SyntaxMeant = { tree: SyntaxTree, origins: List<int> }
+
+/// A tree standing in place of an entry, and — entry by entry — the entry of the tree it replaces that each of its own
+/// stands for: -1, or none listed, the replaced entry itself.
+export type SyntaxFill = { tree: SyntaxTree, stands_for: List<int> = [] }
+
+/// A sugar: the shape it matches, and the tree it stands for — templates over the same holes, `$name` one thing and
+/// `$name...` the rest of a list.
+export type SyntaxSugar = {
+    pattern: SyntaxTree,
+    means: SyntaxTree,
+    /// The names each fill of a hole binds in the meaning, by the hole's name: what binds them where the pattern holds it.
+    bound: Map<string, List<string>> = {},
+}
+
+impl SyntaxSugar {
+    /// Why this sugar cannot mean what it writes: each hole its meaning fills that its pattern binds nowhere, or binds as
+    /// a run where the meaning takes one entry — or one entry where it takes a run.
+    fn faults() -> List<string> { hole_faults(self.pattern.holes(), self.means.holes()) }
+}
+
+/// A sugar where it may start: `core`, the entry of its pattern a node is read against there.
+export type SyntaxSugarStart = { sugar: SyntaxSugar, core: int }
+
+/// A language's sugars as its grammar holds them: made by `SyntaxParser.sugars` alone, so a tree is rewritten only by
+/// sugars that stand in it, and each refused is said in its own words and rewrites nothing.
+@sealed
+export type SyntaxSugars = {
+    /// The sugars a node of a kind may be, by the kind, in the order they are declared.
+    starts: Map<SyntaxKind, List<SyntaxSugarStart>>,
+    /// The tokens each sugar writes itself: a tree that lacks one of them holds no such sugar.
+    written: List<List<SyntaxTokenId>>,
+    refused: List<string>,
+}
+
+impl SyntaxParser {
+    /// `given` held as this language's sugars: each that stands in its grammar, and each fault of one that does not.
+    fn sugars(given: List<SyntaxSugar>) -> SyntaxSugars {
+        let held = given.filter((g) -> self.sugar_faults(g).is_empty())
+        mut starts: Map<SyntaxKind, List<SyntaxSugarStart>> = {}
+        for g in held {
+            for core in self.narrowed(g.pattern) {
+                let kind = g.pattern.kind(core)
+                if self.core(g.pattern, kind) != core { continue }
+                starts
+                    .set(
+                        kind,
+                        (starts.get(kind) ?? []).concat([SyntaxSugarStart { sugar: g, core: core }]),
+                    )
+            }
+        }
+        SyntaxSugars {
+            starts: starts,
+            written: held.map((g) -> g.pattern.token_kinds().filter(it != self.lexicon.unknown())),
+            refused: given.flat_map((g) -> self.sugar_faults(g)),
+        }
+    }
+
+    /// `tree` with each node a sugar matches replaced by what it stands for, the sugars inside it first: each hole filled
+    /// by the entries it matched, copied as they stand — never printed and parsed again — and wrapped in the rules that
+    /// derive them where the hole stands for an outer rule. A tree that holds every token of no sugar is
+    /// itself, at no cost.
+    fn meant(tree: SyntaxTree, held: SyntaxSugars) -> SyntaxMeant {
+        let kinds = tree.lexed.kinds
+        if !held.written.any((own) -> own.all((k) -> kinds.contains(k))) { return SyntaxMeant { tree: tree, origins: [e for e in 0..tree.count()] } }
+        mut s = splice()
+        self.emitted(tree, tree.root(), held, s)
+        SyntaxMeant { tree: s.tree(tree), origins: s.origins }
+    }
+
+    /// `tree` with each node `at` names made a hole of that name, standing for the node's own kind: a template written
+    /// and parsed as plain source, each placeholder a hole — so no hole stands where the grammar tries another reading
+    /// first.
+    fn holed(tree: SyntaxTree, at: Map<int, string>) -> SyntaxTree {
+        mut starts: Map<int, int> = {}
+        for n, _name in at { starts.set(n - tree.size(n) + 1, n) }
+        mut s = splice()
+        mut begins: List<int> = []
+        mut e = 0
+        while e < tree.count() {
+            begins.push(s.cells.length)
+            let n = starts.get(e)
+            if n != null {
+                for _k in e + 1..n! + 1 { begins.push(s.cells.length) }
+                s.token(self.lexicon.unknown(), "\$${at.get(n!)!}")
+                s.noting(tree.hole(), 2, [tree.kind(n!), 0])
+                s.labelled_as(tree, n!)
+                e = n! + 1
+                continue
+            }
+            match tree.entry(e) {
+                .Token(kind, place) -> s.token(kind, tree.token_text(place)),
+                .Node(_) -> s.cells.push(cell(tree.kind(e), s.spanned(begins, e, tree))),
+                .Missing(expected) -> s.noting(tree.kind(e), 1, expected),
+                .Error -> s.noting(tree.kind(e), s.spanned(begins, e, tree), tree.note(e)),
+                .Hole(_, _) -> s.copied(tree, e, e + 1),
+            }
+            s.labelled_as(tree, e)
+            e = e + 1
+        }
+        s.tree(tree)
+    }
+
+    /// `means` standing for the entry `e` of `tree`, each hole filled by the entries `bound` names — copied as they stand,
+    /// never printed and parsed again, and wrapped in the rules from what the hole stands for down to their kind — and,
+    /// entry by entry, the entry of `tree` each came from: `e` for the template's own.
+    fn instantiated(means: SyntaxTree, tree: SyntaxTree, e: int, bound: Map<string, List<int>>) -> SyntaxFill {
+        mut s = splice()
+        self
+            .meaning(SyntaxSugar { pattern: means, means: means }, tree, e, bound, self.sugars([]), s)
+        SyntaxFill { tree: s.tree(means), stands_for: s.origins }
+    }
+
+    /// The entry `e` of `tree` appended to `s`, rewritten.
+    fn emitted(tree: SyntaxTree, e: int, sugars: SyntaxSugars, mut s: SyntaxSplice) {
+        for start in sugars.starts.get(tree.kind(e)) ?? [] {
+            let g = start.sugar
+            mut bound: Map<string, List<int>> = {}
+            if self.matches(g.pattern, start.core, tree, e, bound) { return self.meaning(g, tree, e, bound, sugars, s) }
+        }
+        match tree.entry(e) {
+            .Token(kind, place) -> s.token(kind, tree.token_text(place)),
+            .Node(_) -> {
+                let begin = s.cells.length
+                for c in tree.children(e) { self.emitted(tree, c, sugars, s) }
+                s.cells.push(cell(tree.kind(e), s.cells.length - begin + 1))
+            },
+            .Missing(_) or .Error or .Hole(_, _) -> s.copied(tree, e - tree.size(e) + 1, e + 1),
+        }
+        s.labelled_as(tree, e)
+        s.from(e)
+    }
+
+    /// The meaning of the sugar `g` at `e`, appended to `s`: its own entries the sugar's, each hole the entries `bound`
+    /// gives it, rewritten in turn, wrapped in the rules from what the hole stands for down to their kind, and binding the
+    /// names the sugar says its fills bind.
+    fn meaning(
+        g: SyntaxSugar,
+        tree: SyntaxTree,
+        e: int,
+        bound: Map<string, List<int>>,
+        sugars: SyntaxSugars,
+        mut s: SyntaxSplice,
+    ) {
+        let means = g.means
+        let core = self.core(means, tree.kind(e)) ?? means.root()
+        mut begins: List<int> = []
+        for m in core - means.size(core) + 1..core + 1 {
+            begins.push(s.cells.length)
+            let kind = means.kind(m)
+            match means.entry(m) {
+                .Token(k, place) -> s.token(k, means.token_text(place)),
+                .Hole(stands, _run) -> {
+                    s.unholed()
+                    for b in bound.get(means.hole_name(m)) ?? [] {
+                        let begin = s.cells.length
+                        self.emitted(tree, b, sugars, s)
+                        for wrapper in self.chain(stands, tree.kind(b)) ?? [] {
+                            s.cells.push(cell(wrapper, s.cells.length - begin + 1))
+                            s.from(e)
+                        }
+                        let names = g.bound.get(means.hole_name(m)) ?? []
+                        if !names.is_empty() && tree.rule_of(b) != null { s.bound.put(s.cells.length - 1, names) }
+                    }
+                },
+                .Missing(expected) -> s.noting(kind, 1, expected),
+                .Error -> s.noting(kind, s.spanned(begins, m, means), means.note(m)),
+                .Node(_) -> s.cells.push(cell(kind, s.spanned(begins, m, means))),
+            }
+            s.labelled_as(means, m)
+            s.from(e)
+        }
+        s.labelled_as(tree, e)
+    }
+
+    /// Why the sugar `g` cannot stand in this language: what it cannot mean, and — where a source is read item by item,
+    /// its tree its items' trees joined — a pattern that matches a whole source, since no rewrite may take more than one
+    /// item.
+    fn sugar_faults(g: SyntaxSugar) -> List<string> {
+        let itemized = self.lexicon.breaks.any(it)
+        g
+            .faults()
+            .concat(
+                if itemized && self.core(g.pattern, self.start + self.lexicon.width()) != null { [sugar_whole()] } else { [] },
+            )
+    }
+
+    /// The entry of `t` a sugar of the kind `kind` is: from its root down through each node of one child, the first of
+    /// that kind; none where there is none.
+    fn core(t: SyntaxTree, kind: SyntaxKind) -> int? { self.narrowed(t).find((e) -> t.kind(e) == kind) }
+
+    /// The root of `t`, then each node that is all the one before it holds.
+    fn narrowed(t: SyntaxTree) -> List<int> {
+        mut out = [t.root()]
+        mut held = self.significant(t, t.root())
+        while held.length == 1 && t.kind(held[0]) >= t.rules_from {
+            out.push(held[0])
+            held = self.significant(t, held[0])
+        }
+        out
+    }
+
+    /// Whether a hole standing for `outer` takes a node of `inner`: the same kind, or one `outer` derives through rules of
+    /// one child each.
+    fn derives(outer: SyntaxKind, inner: SyntaxKind) -> bool { outer == inner || self.chain(outer, inner) != null }
+
+    /// The kinds of the rules from `outer` down to `inner` where `outer` derives `inner` through rules of one child each,
+    /// innermost first — the order a fill is wrapped in — and `inner` left out — empty where they are one kind; none where `outer` does not derive it. One breadth-first walk over the rules' single children.
+    fn chain(outer: SyntaxKind, inner: SyntaxKind) -> List<SyntaxKind>? {
+        if outer == inner { return [] }
+        let width = self.lexicon.width()
+        mut queue: List<List<SyntaxKind>> = [[outer]]
+        mut seen: Map<SyntaxKind, bool> = {}
+        mut at = 0
+        while at < queue.length {
+            let path = queue[at]
+            at = at + 1
+            let kind = path.last()!
+            if seen.has(kind) { continue }
+            seen.set(kind, true)
+            for r, step in self.rules {
+                if width + self.origins[r] != kind { continue }
+                for u in step.units() {
+                    let next = width + self.origins[u]
+                    if next == inner { return [path[path.length - 1 - i] for i in 0..path.length] }
+                    queue.push(path.concat([next]))
+                }
+            }
+        }
+        null
+    }
+}
+
+impl SyntaxMeant {
+    /// Whether the node `e` stands where it came from, as it was written there, and no sugar or template made it: one made
+    /// comes from the very entry its own words do, where one copied holds what came from places of their own.
+    fn as_written(e: int) -> bool { !self.tree.children(e).any(self.origins[it] == self.origins[e]) }
+
+    /// This tree with each entry `fills` names replaced by the whole tree it gives, all at once — one another fill copies
+    /// is replaced in the copy — after the trivia the entry led with —
+    /// each fill's entry coming from where the entry it stands for came from, every other entry from where it did.
+    fn replaced(fills: Map<int, SyntaxFill>) -> SyntaxMeant {
+        if fills.is_empty() { return self }
+        mut s = splice()
+        self.refilled(self.tree.root(), fills, s)
+        SyntaxMeant { tree: s.tree(self.tree), origins: s.origins }
+    }
+
+    /// The entry `e` appended to `s`, each entry under it that `fills` names replaced.
+    fn refilled(e: int, fills: Map<int, SyntaxFill>, mut s: SyntaxSplice) {
+        let t = self.tree
+        let fill = fills.get(e)
+        if fill != null {
+            self.filled_in(e, fill!, fills, s)
+        } else {
+            match t.entry(e) {
+                .Token(kind, place) -> s.token(kind, t.token_text(place)),
+                .Node(_) -> {
+                    let begin = s.cells.length
+                    for c in t.children(e) { self.refilled(c, fills, s) }
+                    s.cells.push(cell(t.kind(e), s.cells.length - begin + 1))
+                    let names = t.bound.get(e)
+                    if names != null { s.bound.put(s.cells.length - 1, names!) }
+                },
+                .Missing(_) or .Error or .Hole(_, _) -> s.copied(t, e - t.size(e) + 1, e + 1),
+            }
+        }
+        s.labelled_as(t, e)
+        s.from(self.origins[e])
+    }
+
+    /// The fill `f` of the entry `e` appended to `s`, after the trivia `e` led with: each entry of it from where the entry
+    /// it stands for came from, and each it copied of an entry `fills` names replaced in turn.
+    fn filled_in(e: int, f: SyntaxFill, fills: Map<int, SyntaxFill>, mut s: SyntaxSplice) {
+        let t = self.tree
+        let from = e - t.size(e) + 1
+        let lead = (from..e).find((x) -> !(t.kind(x) < t.rules_from && t.trivia[t.kind(x)])) ?? e
+        s.copied(t, from, lead)
+        s.from(self.origins[e])
+        let inner = self.named_within(e, f, fills)
+        mut begins: List<int> = []
+        mut i = 0
+        while i < f.tree.count() {
+            begins.push(s.cells.length)
+            let n = inner.get(i)
+            if n != null {
+                for _k in i + 1..n! + 1 { begins.push(s.cells.length) }
+                self.refilled(f.stands_for[n!], fills, s)
+                i = n! + 1
+                continue
+            }
+            let kind = f.tree.kind(i)
+            match f.tree.entry(i) {
+                .Token(_, _) or .Missing(_) or .Hole(_, _) -> s.copied(f.tree, i, i + 1),
+                .Error -> s.noting(kind, s.spanned(begins, i, f.tree), f.tree.note(i)),
+                .Node(_) -> s.cells.push(cell(kind, s.spanned(begins, i, f.tree))),
+            }
+            s.labelled_as(f.tree, i)
+            let at = f.stands_for.get(i) ?? -1
+            s.from(self.origins[if at < 0 { e } else { at }])
+            i = i + 1
+        }
+    }
+
+    /// The outermost entries of the fill `f` of `e` that copy an entry `fills` names — of its kind, and never `e` itself —
+    /// each by the entry of `f` it begins at.
+    fn named_within(e: int, f: SyntaxFill, fills: Map<int, SyntaxFill>) -> Map<int, int> {
+        mut out: Map<int, int> = {}
+        for i, at in f.stands_for {
+            if at < 0 || at == e || !fills.has(at) || f.tree.kind(i) != self.tree.kind(at) { continue }
+            out.set(i - f.tree.size(i) + 1, i)
+        }
+        out
+    }
+}
+
+impl SyntaxSplice {
+    /// Every entry appended since the last whose origin is known came from `origin`.
+    mut fn from(origin: int) {
+        while self.origins.length < self.cells.length { self.origins.push(origin) }
+    }
+}
+
+/// A splice holding nothing yet.
+fn splice() -> SyntaxSplice {
+    SyntaxSplice { texts: [], tokens: [], ends: [], cells: [], notes: sparse(), labels: sparse() }
+}

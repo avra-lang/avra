@@ -1,0 +1,1064 @@
+// A package's tests are its files of specs and every program a proof stands beside, each run from the package it stands in.
+use @std.io.{env, exists, make_dirs, read_text, removed_tree, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.process.{cmd, tool_at}
+use @std.text.{base64}
+use @std.time.{now_ns}
+use remote.github.{RemoteName}
+use remote.hand.{HandTold, made_mark}
+use remote.lane.{RemoteLane}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.round.{
+    OWN_SECS,
+    RemotePackage,
+    RemoteRound,
+    RemoteSpecFile,
+    RemoteTest,
+    SpecJudge,
+    capped_runners,
+    compiler_key_at,
+    compiler_key_warm,
+    compiler_sources_at,
+    election_step,
+    seat_step,
+    short_line,
+    fewer_told,
+    live_judges,
+    timed_order,
+    memory_stopped,
+    own_build,
+    own_words,
+    ahead_line,
+    Holder,
+    builds_alone,
+    handing_order,
+    holder_among,
+    holders_at,
+    kept_laid,
+    kept_packed,
+    kept_put,
+    landing_own,
+    over_runners,
+    unstarted,
+    tree_build,
+    packages_from,
+    replaced_run,
+    spec_run,
+    told_green,
+    stop_note_cleared,
+    worker_token,
+}
+use remote.own_pool.{
+    OwnStep,
+    answers_put_told,
+    built_again,
+    own_laid_told,
+    own_put_told,
+    own_step,
+    pool_holds,
+}
+use remote.runner.{KEPT_PACK}
+use remote.timings.{first_learnt, parsed_timings, timing_key}
+use remote.trunk.{TrunkFollow}
+use remote.wire.{RemoteLaneId}
+use commands.children.{room_for, width}
+use runs.peak.{PEAKED}
+use runs.verdict.{SpecRun, SpecVerdict}
+use @std.test.{HostKind, Proof, ProofKind, same}
+
+/// A package, in a tree of the bench's own.
+const PACKAGE: RemotePackage = "p"
+
+const FILES: List<string> = [
+    "src/tests/b_spec.av",
+    "src/tests/a/a.av",
+    "src/tests/a/a.expected",
+    "src/tests/a/a.verdict",
+    "src/tests/gone/gone.refuses",
+    "src/tests/inner/src/main.av",
+    "src/tests/inner/src/main.expected",
+]
+
+/// The tests of `PACKAGE` by `FILES`, as git lists those that are specs or proofs, and one deleted but listed yet.
+fn listed(from: string = "") -> List<RemoteTest> {
+    let root = joined_path(env("PWD") ?? ".", "build/round-spec-${now_ns()}")
+    let at = joined_path(joined_path(root, from), PACKAGE.dir())
+    let _ = removed_tree(root)
+    for f in FILES.concat(["avra.toml", "src/tests/inner/avra.toml"]) {
+        let _ = make_dirs(dir_of("${at}/${f}"))
+        let _ = write_text("${at}/${f}", "x")
+    }
+    let named = FILES
+        .filter(!it.ends_with("a.av") && !it.ends_with("main.av"))
+        .concat(["src/tests/deleted_spec.av"])
+    let tests = PACKAGE.tests_among(named.map("${PACKAGE.dir()}/${it}"), root, from) catch []
+    let _ = removed_tree(root)
+    tests
+}
+
+/// The test of `file` among `all`, as `<home> <entry> <proofs>`.
+fn told(all: List<RemoteTest>, file: string) -> string {
+    let t? = all.find(it.file.of == file) else { return "not listed" }
+    "${t.home.substring(PACKAGE.dir().length, t.home.length)} ${t.entry(PACKAGE)} ${t.proofs.length}"
+}
+
+/// Whether a round with `judge`, `own` and `by` builds the tree's own avra3 in place.
+fn in_place(judge: SpecJudge, own: string, by: string) -> bool {
+    RemoteRound {
+        lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+        room: RemoteRoom.Share,
+        store: RemoteStore.Shared,
+        package: "p",
+        judge: judge,
+        files: [],
+        own: own,
+        by: by,
+    }
+        .builds_in_place()
+}
+
+spec "the tests a package holds" {
+    let all = listed()
+
+    then "a file of specs, with no proof" { told(all, "src/tests/b_spec.av") == " src/tests/b_spec.av 0" }
+    then "a program once, with every proof beside it" {
+        told(all, "src/tests/a/a.av") == " src/tests/a/a.av 2" && all.length == 4
+    }
+    then "a program of a nested package, run from that package" {
+        told(all, "src/tests/inner/src/main.av") == "/src/tests/inner src/main.av 1"
+    }
+    then "a proof whose program is gone, so that it is told" { told(all, "src/tests/gone/gone.av") == " src/tests/gone/gone.av 1" }
+    then "no file that is gone" { told(all, "src/tests/deleted_spec.av") == "not listed" }
+}
+
+spec "the line that runs a test" {
+    then "is avra2's own for either kind" {
+        SpecJudge.Avra2.line("src/a.av", true).ends_with("avra2 test src/a.av") &&
+            SpecJudge.Avra2.line("src/a_spec.av", false).ends_with("avra2 test src/a_spec.av")
+    }
+    then "has avra3 run the image the build prints, never a path guessed from the file" {
+        SpecJudge.Avra3.line("src/a/a.av", true) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a/a.av) && ${made_mark()} && echo made: && export AVRA_COMPILER=\$(realpath ../avra3/build/avra3) && exec \$WISP_RUNS \"\$img\"" &&
+            SpecJudge.Avra3.line("src/a_spec.av", false) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a_spec.av) && ${made_mark()} && export AVRA_COMPILER=\$(realpath ../avra3/build/avra3) && exec \$WISP_RUNS \"\$img\"" &&
+            !SpecJudge.Avra3.line("src/a/a.av", true).contains("./build/")
+    }
+    then "has the tree's own avra3, where given, build the file without building itself" {
+        SpecJudge.Avra3.line("src/a_spec.av", false, "avra2", "..", "/t/own/avra3") == "img=\$(\$WISP_BUILDS /t/own/avra3 \$PWD/src/a_spec.av) && ${made_mark()} && export AVRA_COMPILER=\$(realpath /t/own/avra3) && exec \$WISP_RUNS \"\$img\""
+    }
+    then "builds the file with the one built in place, never building itself per file" {
+        SpecJudge.Avra3.line("src/a_spec.av", false) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a_spec.av) && ${made_mark()} && export AVRA_COMPILER=\$(realpath ../avra3/build/avra3) && exec \$WISP_RUNS \"\$img\"" &&
+            !SpecJudge.Avra3.line("src/a_spec.av", false).contains("avra3 \$PWD/../avra3")
+    }
+    then "builds in place only where avra3 judges with neither an own nor a stored compiler" {
+        in_place(SpecJudge.Avra3, "", "") &&
+            !in_place(SpecJudge.Avra3, "build/own/7", "") &&
+            !in_place(SpecJudge.Avra3, "", "/w/trunk/c1/avra3") &&
+            !in_place(SpecJudge.Avra2, "", "")
+    }
+    then "builds the tree's own avra3 twice, the second by the first" {
+        own_build("build/own/1", true)
+                .contains("avra3 \$PWD/packages/avra3 link=whole > build/own/1/first.log") &&
+            own_build("build/own/1", true)
+                .contains("build/own/1/first \$PWD/packages/avra3 link=whole > build/own/1/second.log") &&
+            own_build("build/own/1", true)
+                .contains(
+                    "mv packages/avra3/build/avra3 build/own/1/avra3 && sha256sum build/own/1/first | cut -c1-12 > build/own/1/avra3.by && find build/own/1/first -delete ||",
+                ) &&
+            own_build("build/own/1", true)
+                .contains(
+                    "echo \"own_build first-stage avra3 \$(sha256sum build/own/1/first | cut -c1-12)\"",
+                ) &&
+            own_build("build/own/1", true)
+                .contains("echo \"own_build stands on avra3 \$(cat build/own/1/avra3.by)\"") &&
+            own_build("build/own/1", true)
+                .starts_with(
+                    "find build/own -mindepth 1 -maxdepth 1 ! -name 1 -exec find {} -delete \\; 2>/dev/null; ",
+                ) &&
+            !own_build("build/own/1", true).contains("'")
+    }
+    then "builds the tree's own avra3 once where no fixed point is asked, and keeps the first" {
+        own_build("build/own/1", false)
+                .contains("mv build/own/1/first build/own/1/avra3 && echo \"own_build one generation\"") &&
+            !own_build("build/own/1", false).contains("second.log 2>&1") &&
+            !own_build("build/own/1", false).contains("'") &&
+            own_words(false) != own_words(true)
+    }
+}
+
+spec "the tests of a commit's sources, laid in the tree" {
+    let all = listed("build/commits/c")
+    then "are named as the tree's own are" { all.map(it.file.of) == listed().map(it.file.of) }
+    then "run where the commit's sources stand, reading its @std" {
+        let t = all.find(it.file.of == "src/tests/inner/src/main.av") ?? all[0]
+        t.cwd() == "build/commits/c/packages/p/src/tests/inner" &&
+            t.reads() == "export AVRA_STD=\$PWD/../../../../../packages; "
+    }
+    then "and the tree's own run where they stand, reading the lane's" {
+        let t = listed().find(it.file.of == "src/tests/b_spec.av") ?? all[0]
+        t.cwd() == "packages/p" && t.reads().is_empty()
+    }
+}
+
+/// What a program run comes to, where it ended by `status`, printed `out` and said `err`, held to a proof of `kind`.
+fn judged(kind: ProofKind, text: string, status: int, out: string, err: string) -> SpecVerdict {
+    let root = joined_path(env("PWD") ?? ".", "build/round-judged-${now_ns()}")
+    let _ = make_dirs(joined_path(root, "log"))
+    let _ = write_text(joined_path(root, "log/out"), out)
+    let _ = write_text(joined_path(root, "log/err"), err)
+    let run = spec_run(
+        RemoteTest { file: "a.av", home: "", proofs: [Proof { kind: kind, text: text }] },
+        root,
+        "log",
+        status,
+    )
+    let _ = removed_tree(root)
+    run.verdict
+}
+
+spec "a program run held to its proof" {
+    then "passes a trap its `.refuses` names" { judged(.Refuses, "boom", 2, "made:\n", "avra: boom\n") == SpecVerdict.Ran(0, 1) }
+    then "fails a trap its `.refuses` does not name" { judged(.Refuses, "boom", 2, "made:\n", "avra: other\n") == SpecVerdict.Ran(1, 0) }
+    then "fails a clean end where a `.refuses` owes a trap" { judged(.Refuses, "boom", 0, "made:\n", "") == SpecVerdict.Ran(1, 0) }
+    then "what its hand told of it is a run only where it is not green, and never one that is run again for memory" {
+        let told = (says: string, status: int) -> RemoteTest {
+            file: "a.av",
+            home: "",
+            proofs: [Proof { kind: .Refuses, text: "boom" }],
+        }
+            .told_run(
+                HandTold {
+                    at: 0,
+                    status: status,
+                    compile_ms: 1,
+                    run_ms: 1,
+                    compiler: "",
+                    root: "",
+                    out: base64("made:\n".bytes()),
+                    err: base64(says.bytes()),
+                },
+                false,
+            )
+        told("avra: boom\n", 2) == null &&
+            told("", 137) == null &&
+            told("avra: other\n", 2)?.verdict == SpecVerdict.Ran(1, 0)
+    }
+    then "the line of a file as it ends says what the count does" {
+        let line = (says: string, status: int) -> told_green(
+            RemoteTest { file: "a.av", home: "", proofs: [Proof { kind: .Refuses, text: "boom" }] },
+            HandTold {
+                at: 0,
+                status: status,
+                compile_ms: 1,
+                run_ms: 1,
+                compiler: "",
+                root: "",
+                out: base64("made:\n".bytes()),
+                err: base64(says.bytes()),
+            },
+            false,
+        )
+        same(
+            "${line("avra: boom\n", 2)} ${line("avra: other\n", 2)} ${line("", 0)}",
+            "true false false",
+        )
+    }
+}
+
+spec "the way back to the packages" {
+    then "is one step from a package" { packages_from("packages/p") == ".." }
+    then "is a step for each directory a nested package stands under" { packages_from("packages/p/src/tests/inner") == "../../../.." }
+}
+
+spec "a file stopped for a lane's memory" {
+    then "is told by the runner's marker line or the exit status signal 9 leaves" {
+        memory_stopped(
+                SpecRun {
+                    file: "a.av",
+                    verdict: SpecVerdict.Broke("no count, ended by 137"),
+                    failures: [],
+                    log: "log",
+                    status: 137,
+                },
+                "",
+            ) &&
+            memory_stopped(
+                SpecRun {
+                    file: "a.av",
+                    verdict: SpecVerdict.Broke("remote: stopped for passing the memory a lane may hold"),
+                    failures: [],
+                    log: "log",
+                },
+                "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own\n",
+            )
+    }
+    then "is not a file that ran, belongs elsewhere, a mention in output, or another failure" {
+        !memory_stopped(
+                SpecRun { file: "a.av", verdict: SpecVerdict.Ran(1, 5), failures: [], log: "log" },
+                "",
+            ) &&
+            !memory_stopped(
+                SpecRun { file: "a.av", verdict: SpecVerdict.NotHost, failures: [], log: "log" },
+                "",
+            ) &&
+            !memory_stopped(
+                SpecRun {
+                    file: "a.av",
+                    verdict: SpecVerdict.Broke("no count, ended by 2"),
+                    failures: [],
+                    log: "log",
+                    status: 2,
+                },
+                "a test said remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own\n",
+            ) &&
+            !memory_stopped(
+                SpecRun {
+                    file: "a.av",
+                    verdict: SpecVerdict
+                        .Broke("error[type.return]: a `return` answers a fn, and there is none enclosing"),
+                    failures: [],
+                    log: "log",
+                },
+                "",
+            )
+    }
+}
+
+spec "a whole re-run replaces the round's done entry" {
+    then "swaps only the stopped file's entry for the whole run" {
+        let before = [
+            SpecRun {
+                file: "a.av",
+                verdict: SpecVerdict.Broke("no count, ended by 137"),
+                failures: [],
+                log: "a",
+                on: "p19",
+                status: 137,
+            },
+            SpecRun {
+                file: "b.av",
+                verdict: SpecVerdict.Ran(0, 5),
+                failures: [],
+                log: "b",
+                on: "p19",
+                status: 0,
+            },
+        ]
+        let ran = SpecRun {
+            file: "a.av",
+            verdict: SpecVerdict.Ran(0, 7),
+            failures: [],
+            log: "whole",
+            on: "p28",
+            status: 0,
+        }
+        let after = replaced_run(before, ran)
+        after.length == 2 &&
+            after[0].file == "a.av" &&
+            after[0].verdict == SpecVerdict.Ran(0, 7) &&
+            after[0].log == "whole" &&
+            after[0].on == "p28" &&
+            after[1].file == "b.av" &&
+            after[1].verdict == SpecVerdict.Ran(0, 5) &&
+            after[1].log == "b"
+    }
+    then "drops the old runner's judge where no surviving run stands on it" {
+        let before = [
+            SpecRun {
+                file: "a.av",
+                verdict: SpecVerdict.Broke("no count, ended by 137"),
+                failures: [],
+                log: "a",
+                on: "p19",
+                status: 137,
+            },
+        ]
+        let ran = SpecRun {
+            file: "a.av",
+            verdict: SpecVerdict.Ran(0, 7),
+            failures: [],
+            log: "whole",
+            on: "p28",
+            status: 0,
+        }
+        mut judges: Map<string, string> = {}
+        judges.set("p19", "aaaa")
+        judges.set("p28", "bbbb")
+        let live = live_judges(replaced_run(before, ran), judges)
+        !live.has("p19") && live.get("p28") == "bbbb" && live.length == 1
+    }
+    then "keeps a runner's judge while another run on it still counts" {
+        let before = [
+            SpecRun {
+                file: "a.av",
+                verdict: SpecVerdict.Broke("no count, ended by 137"),
+                failures: [],
+                log: "a",
+                on: "p19",
+                status: 137,
+            },
+            SpecRun {
+                file: "b.av",
+                verdict: SpecVerdict.Ran(0, 5),
+                failures: [],
+                log: "b",
+                on: "p19",
+                status: 0,
+            },
+        ]
+        let ran = SpecRun {
+            file: "a.av",
+            verdict: SpecVerdict.Ran(0, 7),
+            failures: [],
+            log: "whole",
+            on: "p28",
+            status: 0,
+        }
+        mut judges: Map<string, string> = {}
+        judges.set("p19", "aaaa")
+        judges.set("p28", "bbbb")
+        let live = live_judges(replaced_run(before, ran), judges)
+        live.has("p19") && live.has("p28") && live.length == 2
+    }
+}
+
+/// What a waiter does at the election, by whether the avra3 stands, the lock stands, and the seconds waited.
+fn election(has_local: bool, has_lock: bool, waited: int) -> string {
+    match election_step(has_local, has_lock, waited) {
+        .Built -> "built",
+        .Wait -> "wait",
+        .TimedOut -> "timed out",
+        .Lost -> "lost",
+    }
+}
+
+/// What a worker looks for a place as, by whether the avra3 is built, it is elected, the elected one has its runner, and it is
+/// kept to one runner.
+fn seat(built: bool, elected: bool, seated: bool, kept_to: bool) -> string {
+    match seat_step(built, elected, seated, kept_to) {
+        .Builds -> "builds",
+        .Helps -> "helps",
+        .Waits -> "waits",
+    }
+}
+
+spec "who has a runner first" {
+    then "the one elected to build, and until it has one no other looks for any" {
+        [
+            seat(false, true, false, false),
+            seat(false, false, false, false),
+            seat(false, false, true, false),
+        ] == ["builds", "waits", "helps"]
+    }
+    then "a compiler that was built meanwhile is built by nobody, elected or not" {
+        [seat(true, true, false, false), seat(true, false, false, false)] == ["helps", "helps"]
+    }
+    then "one kept to a runner takes no other's, so it waits for nobody" { seat(false, false, false, true) == "helps" }
+}
+
+spec "a round on fewer runners than it wants" {
+    then "says so by the numbers, and nothing where it has them all" {
+        short_line(1, 8, 8192) == "!! ONLY 1 OF 8 RUNNERS: the others wait for one of their own with 8 GB free" &&
+            short_line(8, 8, 8192) == ""
+    }
+    then "and one laid out over fewer than were asked for says that before it begins" {
+        fewer_told(8, 2, 271).contains("of the 8 ASKED FOR") &&
+            [fewer_told(8, 8, 271), fewer_told(8, 2, 2), fewer_told(60, 13, 271)].all(it.is_empty())
+    }
+}
+
+spec "a stale builder stopped note" {
+    let note = joined_path(env("PWD") ?? ".", "build/round-stopped-${now_ns()}.note")
+    let _ = removed_tree(note)
+    then "is cleared through @std.io, and none there is already clear" {
+        let clear_missing = stop_note_cleared(note)
+        let _ = write_text(note, "old failure\n")
+        let cleared = stop_note_cleared(note)
+        clear_missing && cleared && !exists(note) && stop_note_cleared(note)
+    }
+}
+
+spec "a waiter for the tree's own avra3" {
+    let at = joined_path(env("PWD") ?? ".", "build/round-election-${now_ns()}")
+    let local = joined_path(at, "avra3")
+    let lock = "${at}.lock"
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    let _ = make_dirs(lock)
+    then "waits while the elected builder holds its lock, and times out if it never builds" {
+        election(false, true, 0) == "wait" &&
+            election(false, true, OWN_SECS - 1) == "wait" &&
+            election(false, true, OWN_SECS) == "timed out"
+    }
+    then "a builder cancelled mid-build drops its lock with no avra3, so the waiter elects itself on the same runner" {
+        let _ = removed_tree(lock)
+        election(exists(local), exists(lock), 5) == "lost"
+    }
+    then "and its own build stands there in place, with no other runner taken" {
+        let chosen = joined_path(at, "built")
+        let _ = make_dirs(lock)
+        let _ = write_text(chosen, "built")
+        election(exists(chosen), exists(lock), 5) == "built" && exists(chosen)
+    }
+}
+
+spec "a round's workers" {
+    then "hold distinct tokens, so none claims another's runner" {
+        let base = worker_token("round", 0)
+        let tokens = [worker_token(base, k) for k in 0..11]
+        tokens.distinct().length == 11
+    }
+    then "take no more files once a runner refused the round for the trunk's compiler" {
+        let follow = TrunkFollow {}
+        let round = RemoteRound {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Share,
+            store: RemoteStore.Shared,
+            package: "p",
+            judge: SpecJudge.Avra3,
+            files: listed(),
+            follow: follow,
+        }
+        let mine = round with { line: round.own_line() }
+        let _ = mine.in_line()
+        let before = mine.line.waiting().length
+        follow.refused.set("the end of the log")
+        before == 1 && mine.line.waiting().is_empty()
+    }
+    then "ask for no runner once every file is dealt, and one that builds for the others still does" {
+        let round = RemoteRound {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Share,
+            store: RemoteStore.Shared,
+            package: "p",
+            judge: SpecJudge.Avra2,
+            files: listed(),
+        }
+        let package = round.in_line()
+        let before = round.left_ms()
+        package.left.set([])
+        let after = round.left_ms()
+        let ended = round.worked()
+        round.elected.set(true)
+        before > 0 && after == 0 && ended is .Ok && round.left_ms() > before
+    }
+    then "seek another where the runner one keeps to gives no place or is lost, as long as there is one to be had" {
+        let worked = (keeps: bool, answers: List<string>, lost: List<string>) -> {
+            let asked: Cell<List<string>> = Cell.new([])
+            let ended = over_runners(
+                keeps,
+                (kept) -> {
+                    let at = asked.get().length
+                    asked.push(if kept { "its own" } else { "any" })
+                    .Ok(
+                        if at < answers.length && !answers[at].is_empty() { answers[at] } else { null },
+                    )
+                },
+                (runner) -> {
+                    asked.push(runner)
+                    .Ok(!lost.contains(runner))
+                },
+            )
+            "${asked.get().join(", ")}${if ended is .Ok { "" } else { ", refused" }}"
+        }
+        same(
+            [
+                worked(true, ["p2"], []),
+                worked(true, ["p27", "", "p1"], ["p27"]),
+                worked(true, [""], []),
+                worked(false, ["p3"], []),
+            ]
+                .join("; "),
+            "its own, p2; its own, p27, any, p1; its own, any; any, p3",
+        )
+    }
+    then "are capped at the pool's sixty runners" {
+        capped_runners(4) == 4 &&
+            capped_runners(40) == 40 &&
+            capped_runners(60) == 60 &&
+            capped_runners(100) == 60
+    }
+    then "ask the child pool for room for all their long pipes" {
+        let before = width()
+        room_for(before + 1)
+        width() > before && width() >= before + 1
+    }
+}
+
+spec "a round orders its files longest first" {
+    let measured = parsed_timings(
+        "p|b.av|avra3-held\t900\np|b.av|avra3\t90000\np|c.av|avra3-held\t842810\nnonsense\n",
+    )
+    let files = ["a.av", "b.av", "c.av"]
+        .map((f) -> RemoteTest { file: RemoteSpecFile(f), home: "packages/p", proofs: [] })
+    then "by what each took last, one never timed before any" {
+        timed_order(files, {"a.av": 10, "b.av": 900}).map(it.file.of) == ["c.av", "b.av", "a.av"]
+    }
+    then "one built with no other beside it before them all" {
+        timed_order(files, {"a.av": 10, "b.av": 900}, ["a.av"]).map(it.file.of) == ["a.av", "c.av", "b.av"]
+    }
+    then "no time so long, on a runner that held the trunk's answers, that a round would wait for it alone" {
+        measured.get(timing_key("p", "c.av", "avra3", true)) == 60000
+    }
+    then "what a package's first file takes risen at once, and fallen by no more than a quarter a round" {
+        first_learnt(null, [9, 100, 300]) == 100 &&
+            first_learnt(200, [377]) == 377 &&
+            first_learnt(200, [4]) == 150 &&
+            first_learnt(200, []) == 200 &&
+            first_learnt(null, []) == null
+    }
+    then "a time on a runner that held the trunk's answers apart from one from nothing" {
+        measured.get(timing_key("p", "b.av", "avra3", true)) == 900 &&
+            measured.get(timing_key("p", "b.av", "avra3")) == 90000 &&
+            measured.length == 3
+    }
+}
+
+spec "a compiler source reached by a re-export" {
+    let at = joined_path(env("PWD") ?? ".", "build/round-sources-${now_ns()}")
+    let _ = removed_tree(at)
+    let _ = make_dirs("${at}/packages/avra3/src")
+    let _ = make_dirs("${at}/packages/std-reached/src")
+    let _ = make_dirs("${at}/tools")
+    let _ = write_text("${at}/packages/avra3/src/main.av", "export use @std.reached.{f}\n")
+    let _ = write_text("${at}/packages/std-reached/src/a.av", "fn f() -> int { 1 }\n")
+    let _ = cmd(
+        tool_at("sh", "/bin/sh"),
+        ["-c", "cp ../../tools/compiler-sources.sh '${at}/tools/'"],
+    )
+        .outcome()
+    let sources = compiler_sources_at(at) catch _why -> []
+    then "is in the compiler's source set" { sources.contains("packages/std-reached/src/a.av") }
+}
+
+spec "a draft under packages is in the compiler's source set" {
+    let at = joined_path(env("PWD") ?? ".", "build/round-draft-${now_ns()}")
+    let _ = removed_tree(at)
+    let _ = make_dirs("${at}/packages/avra3/src")
+    let _ = make_dirs("${at}/tools")
+    let _ = write_text("${at}/packages/avra3/src/main.av", "fn main() -> int { 1 }\n")
+    let _ = cmd(
+        tool_at("sh", "/bin/sh"),
+        [
+            "-c",
+            "cp ../../tools/compiler-sources.sh '${at}/tools/' && cd '${at}' && git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -q -m init",
+        ],
+    )
+        .outcome()
+    let _ = make_dirs("${at}/packages/std-draft/src")
+    let _ = write_text("${at}/packages/avra3/src/draft.av", "use @std.draft.{f}\n")
+    let _ = write_text("${at}/packages/std-draft/src/a.av", "fn f() -> int { 1 }\n")
+    let sources = compiler_sources_at(at) catch _why -> []
+    then "an untracked draft importing an untracked std package reaches both in the source set" {
+        sources.contains("packages/avra3/src/draft.av") &&
+            sources.contains("packages/std-draft/src/a.av")
+    }
+}
+
+spec "the key of a tree's own avra3" {
+    let at = joined_path(env("PWD") ?? ".", "build/round-key-${now_ns()}")
+    let _ = removed_tree(at)
+    let _ = make_dirs("${at}/packages/avra3/src")
+    let _ = make_dirs("${at}/packages/std-avra/src")
+    let _ = make_dirs("${at}/tools")
+    let _ = write_text(
+        "${at}/packages/avra3/src/main.av",
+        "use @std.avra.{f}\nfn main() -> int { 1 }\n",
+    )
+    let _ = write_text("${at}/packages/std-avra/src/a.av", "fn f() -> int { 1 }\n")
+    let _ = write_text("${at}/Makefile", "all:\n")
+    let _ = cmd(
+        tool_at("sh", "/bin/sh"),
+        [
+            "-c",
+            "cp ../../tools/compiler-sources.sh '${at}/tools/' && cd '${at}' && git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -q -m init",
+        ],
+    )
+        .outcome()
+    let base = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+    // a tree of its own: the cases of a spec run at once, and one of them writes in the other
+    let listed = "${at}-listed"
+    let _ = cmd(tool_at("cp", "/bin/cp"), ["-R", at, listed]).outcome()
+    let _ = write_text("${at}/.bisect_sha", "a1b2\n")
+    let _ = write_text("${at}/wisp-judge-w-123", "sha\n")
+    let _ = make_dirs("${at}/packages/avra3/src/tests")
+    let _ = write_text("${at}/packages/avra3/src/tests/x_spec.av", "x\n")
+    for f in ["avra3/notes.md", "std-avra/src/words.txt"] { let _ = write_text("${at}/packages/${f}", "x\n") }
+    let with_scratch = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+    then "ignores a lane's scratch, tests, and a note or another file no source names, so every lane of a commit shares one build" {
+        base == with_scratch && !base.starts_with("no:")
+    }
+    then "moves with a source file, a reached package's source, a file one embeds, the judge and the build mode" {
+        let _ = write_text(
+            "${at}/packages/std-avra/src/a.av",
+            "const N: string = embed(\"words.txt\")\nfn f() -> int { 1 }\n",
+        )
+        let named = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        let _ = write_text("${at}/packages/std-avra/src/words.txt", "y\n")
+        let noted = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        let _ = write_text("${at}/packages/std-avra/src/a.av", "fn f() -> int { 2 }\n")
+        let linked = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        let _ = write_text(
+            "${at}/packages/avra3/src/main.av",
+            "use @std.avra.{f}\nfn main() -> int { 2 }\n",
+        )
+        let changed = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        let in_place = compiler_key_at(at, SpecJudge.Avra3, "in-place") catch why -> "no: ${why}"
+        let by = compiler_key_at(at, SpecJudge.Avra2, "own") catch why -> "no: ${why}"
+        named != base &&
+            noted != named &&
+            linked != noted &&
+            changed != linked &&
+            in_place != changed &&
+            by != changed
+    }
+    then "fold the runner's warm list to the key git folds" {
+        let _ = cmd(
+            tool_at("sh", "/bin/sh"),
+            [
+                "-c",
+                "cd '${listed}' && for f in \$(git ls-files); do h=\$(git hash-object --no-filters -- \"\$f\"); printf '%s %s\\n' \"\$h\" \"\$f\"; done | LC_ALL=C sort > .warm-list",
+            ],
+        )
+            .outcome()
+        let warm = compiler_key_warm(listed, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        let git = compiler_key_at(listed, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        warm == git && !warm.starts_with("no:")
+    }
+}
+
+/// What `line` ends by in a shell run in the lane of `at`, over the store there, then what it said on its way.
+fn laid_said(at: string, line: string) -> string {
+    match cmd(
+        tool_at("sh", "/bin/sh"),
+        ["-c", "cd '${at}/lane' && AVRA_MACHINE_STORE_DIR='${at}/store' && ${line}"],
+    )
+        .outcome() {
+        .Ok(o) -> "${match o.exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 255 }} ${o.out.stderr.trim()}"
+            .trim(),
+        .Err(_) -> "not run",
+    }
+}
+
+/// A folder for the case `name`: a store that keeps `k1`, a compiler that is the script `body`, and a lane where an older
+/// run's compiler and stamp stand. It lies in the case's own TMPDIR, where no case that runs beside it writes.
+fn kept_bench(name: string, body: string) -> string {
+    let at = joined_path(env("TMPDIR") ?? "/tmp", "kept/${name}")
+    for d in ["store/wisp2-build/k1", "lane/build"] { let _ = make_dirs("${at}/${d}") }
+    let _ = write_text("${at}/store/wisp2-build/k1/avra3", "#!/bin/sh\n${body}\n")
+    let _ = write_text("${at}/lane/build/avra3", "an older one")
+    let _ = write_text("${at}/lane/build/avra3.stamp", "an older run")
+    let _ = cmd(tool_at("chmod", "/bin/chmod"), ["+x", "${at}/store/wisp2-build/k1/avra3"])
+        .outcome()
+    at
+}
+
+spec "a compiler kept for other runners" {
+    then "is laid in place of an older one and its stamp, and started there" {
+        let at = kept_bench("starts", "exit 0")
+        let status = laid_said(at, kept_laid("k1", "build/avra3"))
+        let new = (read_text("${at}/lane/build/avra3") catch "").contains("exit 0")
+        let stamped = exists("${at}/lane/build/avra3.stamp")
+        let _ = removed_tree(at)
+        same("${status} ${new} ${stamped}", "0 true false")
+    }
+    then "is refused where it does not start there, or where none is kept" {
+        let at = kept_bench("stops", "echo 'it runs only where it was built' >&2; exit 2")
+        let stops = laid_said(at, kept_laid("k1", "build/avra3"))
+        let none = laid_said(at, kept_laid("k2", "build/avra3"))
+        let _ = removed_tree(at)
+        same("${stops}; ${none.starts_with("0")}", "2 it runs only where it was built; false")
+    }
+    then "that does not start is told as the round's fault, with its own last word and no spec's name" {
+        same(
+            unstarted("k1", RemoteName("p8"), "a first line\nit runs only where it was built\n\n"),
+            "this round is at fault, and no spec: the tree's own avra3 kept as k1 does not start on p8, so no spec was given to it: it runs only where it was built",
+        )
+    }
+    then "is built as one file that stands alone, and as any other where it is judged by where it is built" {
+        tree_build("t", "link=whole").contains("avra3 packages/avra3 link=whole || ") &&
+            tree_build("t").contains("avra3 packages/avra3 || ")
+    }
+}
+
+/// What stands under `at`, below its lane and its store, a path a word.
+fn standing(at: string) -> string {
+    match cmd(
+        tool_at("sh", "/bin/sh"),
+        ["-c", "cd '${at}/store/wisp2-build' && find . -type f | LC_ALL=C sort | tr '\\n' ' '"],
+    )
+        .outcome() { .Ok(o) -> o.out.stdout.trim(), .Err(_) -> "not run" }
+}
+
+spec "a compiler kept on the runner that built it" {
+    then "goes to another as its pack, whole, and starts there" {
+        let at = kept_bench("holder", "exit 0")
+        let other = kept_bench("other", "exit 3")
+        let _ = write_text("${at}/lane/build/avra3", "#!/bin/sh\nexit 0\n")
+        let put = laid_said(at, "chmod +x build/avra3 && ${kept_put("k9", "build/avra3")}")
+        let kept = standing(at)
+        let went = laid_said(
+            other,
+            "mkdir \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/k9\" && gzip -dc '${at}/store/wisp2-build/k9/${KEPT_PACK}' | tar xf - -C \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/k9\" && ${kept_laid("k9", "build/avra3")}",
+        )
+        let _ = removed_tree(at)
+        let _ = removed_tree(other)
+        same("${put}; ${kept}; ${went}", "0; ./k1/avra3 ./k9/avra3 ./k9/avra3.tgz; 0")
+    }
+    then "takes the place of an older one of its key, and leaves it where there is none to keep" {
+        let at = kept_bench("again", "exit 3")
+        let _ = write_text("${at}/lane/build/avra3", "#!/bin/sh\nexit 0\n")
+        let none = laid_said(at, kept_put("k1", "build/gone")).starts_with("0")
+        let old = (read_text("${at}/store/wisp2-build/k1/avra3") catch "").contains("exit 3")
+        let put = laid_said(at, kept_put("k1", "build/avra3"))
+        let new = (read_text("${at}/store/wisp2-build/k1/avra3") catch "").contains("exit 0")
+        let _ = removed_tree(at)
+        same("${none} ${old} ${put} ${new}", "false true 0 true")
+    }
+    then "is known here by the names of those that hold it alone, each once, and by none where nothing says it" {
+        let at = kept_bench("note", "exit 0")
+        let _ = write_text("${at}/k1.on", "p13\np4\np13\n")
+        let told = "${names_of(holders_at("${at}/k1.on"))}; ${names_of(holders_at("${at}/k2.on"))}"
+        let _ = removed_tree(at)
+        same(told, "p13 p4; ")
+    }
+    then "is packed there where it was only laid, so that one that was handed it hands it on" {
+        let at = kept_bench("packed", "exit 0")
+        let before = standing(at)
+        let said = "${laid_said(at, kept_packed("k1"))} ${laid_said(at, kept_packed("k1"))} ${laid_said(at, kept_packed("k2")).starts_with("0")}"
+        let after = standing(at)
+        let _ = removed_tree(at)
+        same("${before}; ${said}; ${after}", "./k1/avra3; 0 0 false; ./k1/avra3 ./k1/avra3.tgz")
+    }
+}
+
+fn names_of(names: List<RemoteName>) -> string { names.map(it.of).join(" ") }
+
+/// What `names` answer when asked for a compiler, each by its `told`: yes, no, or nothing.
+fn asked_of(names: List<string>, told: Map<string, bool>) -> string {
+    match holder_among(names.map(RemoteName(it)), (n) -> told.get(n.of)) {
+        .Holds(n) -> "${n.of} hands it over",
+        .Silent(n) -> "${n.of} is asked again",
+        .Gone -> "built again",
+    }
+}
+
+spec "those that hold a compiler, asked for it" {
+    then "is one that says it holds it, though one before it gave no answer" {
+        same(asked_of(["p1", "p2", "p3"], {"p2": false, "p3": true}), "p3 hands it over")
+    }
+    then "is asked again where one gave no answer, and never read as one that holds it no more" {
+        same(
+            "${asked_of(["p1"], {})}; ${asked_of(["p1", "p2"], {"p1": false})}",
+            "p1 is asked again; p2 is asked again",
+        )
+    }
+    then "is built again only where each says that it holds it no more" {
+        same(asked_of(["p1", "p2"], {"p1": false, "p2": false}), "built again")
+    }
+    then "is another for each that asks, and the next one at its next turn" {
+        let names = ["p1", "p2", "p3"].map(RemoteName(it))
+        let order = (asker: string, turn: int) -> names_of(
+            handing_order(names, RemoteName(asker), turn),
+        )
+        same(
+            "${order("p30", 0)}; ${order("p31", 0)}; ${order("p32", 0)}; ${order("p30", 1)}; ${order("main", 0)}; ${names_of(handing_order([], RemoteName("p1"), 0))}",
+            "p1 p2 p3; p2 p3 p1; p3 p1 p2; p2 p3 p1; p1 p2 p3; ",
+        )
+    }
+}
+
+/// Who builds, where the lock is `free` or not and, as it is taken, the build before it has `ended` or not; and whether the lock
+/// was let go.
+fn built_under(free: bool, ended: bool) -> string {
+    let at = kept_bench("alone-${free}-${ended}", "exit 0")
+    let let_go: Cell<bool> = Cell.new(false)
+    let note = "${at}/k1.on"
+    let builds = builds_alone(
+        note,
+        () -> {
+            if ended { let _ = write_text(note, "p9\n") }
+            free
+        },
+        () -> let_go.set(true),
+    )
+    let _ = removed_tree(at)
+    "${if builds { "builds" } else { "waits" }}${if let_go.get() { ", the lock let go" } else { "" }}"
+}
+
+/// What a runner that has no compiler of a key does for it, step after step, where the runner that built it is gone and the
+/// pool holds it or not.
+fn steps(pooled: bool) -> string {
+    mut said: List<string> = []
+    mut stands = false
+    mut unpooled = false
+    while said.length < 5 {
+        match own_step(stands, false, unpooled) {
+            .Lays -> { return said.concat(["laid"]).join(", ") },
+            .Handed -> said.push("handed"),
+            .Pooled -> {
+                said.push("the pool asked")
+                stands = pooled
+                unpooled = !pooled
+            },
+            .Builds -> { return said.concat(["built"]).join(", ") },
+        }
+    }
+    said.join(", ")
+}
+
+spec "a compiler of a known key" {
+    then "comes from the pool where the runner that built it is gone, and is built where the pool has none" {
+        same("${steps(true)}; ${steps(false)}", "the pool asked, laid; the pool asked, built")
+    }
+    then "that is built again is said to be a fault, and why, and the first build of one is none" {
+        let note = "${kept_bench("again", "exit 0")}/k1.built"
+        let first = built_again(note, "k1", false)
+        let _ = write_text(note, "p8\n")
+        same(
+            "[${first}] [${built_again(note, "k1", false)}] [${built_again("${note}.none", "k1", true)}]",
+            "[] [!! A FAULT: avra3 of k1 is BUILT AGAIN: it was built on p8, and no runner that answers and no pool holds it] [!! A FAULT: avra3 of k1 is BUILT AGAIN: the pool holds it, and it did not come whole]",
+        )
+    }
+    then "is asked after once, by the name it has once it stands there whole" {
+        let asked: Cell<List<string>> = Cell.new([])
+        let has = (n: string) -> {
+            asked.push(n)
+            n == "own-spec1.whole"
+        }
+        let first = pool_holds("spec1", has)
+        let again = pool_holds("spec1", has)
+        same("${first} ${again}: ${asked.get().join(" ")}", "true true: own-spec1.whole")
+    }
+    then "is told as it is laid by which compiler of its tree it is and what built it" {
+        same(
+            [own_laid_told("k1", said) ?? "none" for said in ["laid first 605e2310ab6e\n", "laid", ""]]
+                .join("; "),
+            "lays avra3 of k1 from the pool: the first compiler of its tree, built by the avra3 605e2310ab6e; has avra3 of k1 already; none",
+        )
+    }
+    then "is said not to stand in the pool, or to be another file there, by the runner's own answer" {
+        let told = (said: string) -> {
+            let put = own_put_told("k1", "p8", said)
+            "${put.sum}|${put.wrong}"
+        }
+        same(
+            [
+                told("stands ab"),
+                told("stands ab\nnothing was let go of\n"),
+                told("other ab"),
+                told(""),
+            ]
+                .join("; "),
+            "ab|; ab|p8: nothing was let go of; ab|!! THE POOL HOLDS ANOTHER FILE as avra3 of k1 than p8 has, so one of the two is not what that key says; |!! avra3 of k1 DID NOT GO INTO THE POOL from p8, so another may have to build it again",
+        )
+    }
+    then "and answers a runner did not put are told of loudly where its scripts do not know how" {
+        let told = (said: Result<string, string>) -> {
+            let put = answers_put_told("p8", said)
+            "${put.put?.name ?? "none"}|${put.wrong.split(":").first() ?? ""}"
+        }
+        same(
+            [told(.Ok("{\"name\":\"n\",\"root\":\"r\",\"mb\":3}\n")), told(.Ok(""))].join("; "),
+            "n|; none|!! NO RUNNER IS HANDED WHAT ANOTHER WORKED OUT",
+        )
+    }
+    then "and one its script refused is told with that script's own words" {
+        same(
+            answers_put_told("p8", .Err("answers-up k1: 900 MB did not go up")).wrong,
+            "p8 could not hand on what it worked out, so another that has it is asked: answers-up k1: 900 MB did not go up",
+        )
+    }
+    then "keeps what built it, noted before it is built, beside it on its runner" {
+        let at = kept_bench("by", "exit 0")
+        let _ = write_text("${at}/lane/build/avra3.by", "605e2310ab6e\n")
+        let put = laid_said(at, kept_put("k1", "build/avra3"))
+        let by = (read_text("${at}/store/wisp2-build/k1/by") catch "none").trim()
+        let _ = removed_tree(at)
+        "${put} ${by}" == "0 605e2310ab6e" &&
+            tree_build("t")
+                .contains(
+                    "sha256sum \"\$(command -v avra3)\" | cut -c1-12 > packages/avra3/build/avra3.by; st=0; peaked",
+                ) &&
+            own_build("build/own/1", true)
+                .contains("sha256sum build/own/1/first | cut -c1-12 > build/own/1/avra3.by")
+    }
+    then "is one key for a lane's round and for a landing, and another for the one that it makes" {
+        let round = RemoteRound {
+            lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+            room: RemoteRoom.Share,
+            store: RemoteStore.Shared,
+            package: "p",
+            judge: SpecJudge.Avra3,
+            files: [],
+        }
+        let landing = round with { own: landing_own("abc") }
+        same(
+            ["${r.compiler_mode()} ${r.own_made().word()}" for r in [round, landing, landing with { fixed_point: true }]]
+                .join(", "),
+            "in-place first, in-place first, own second",
+        )
+    }
+}
+
+spec "one compiler built once" {
+    then "is built by the one that takes its lock, and by no other" {
+        same("${built_under(true, false)}; ${built_under(false, false)}", "builds; waits")
+    }
+    then "is not built a second time by one that takes the lock as the first build ends" {
+        same(built_under(true, true), "waits, the lock let go")
+    }
+}
+
+spec "a file worked ahead" {
+    then "is built by the compiler on the path, for a while, and its end is nobody's" {
+        let at = kept_bench("ahead", "exit 3")
+        let _ = write_text("${at}/lane/build/avra3", "#!/bin/sh\necho \"\$1\" > told\nexit 3\n")
+        let ended = laid_said(
+            at,
+            "chmod +x build/avra3 && PATH=\"\$PWD/build:\$PATH\" && mkdir -p pkg && ${ahead_line("k9", "pkg", "src/a_spec.av")}",
+        )
+        let told = (read_text("${at}/lane/pkg/told") catch "").trim()
+        let _ = removed_tree(at)
+        same("${ended} ${told.ends_with("/lane/pkg/src/a_spec.av")}", "0 true")
+    }
+    then "is let go of as the tree's own compiler stands in the store" {
+        let at = kept_bench("ahead_ended", "exit 0")
+        let _ = write_text("${at}/lane/build/avra3", "#!/bin/sh\nsleep 1000\n")
+        let ended = laid_said(
+            at,
+            "chmod +x build/avra3 && PATH=\"\$PWD/build:\$PATH\" && mkdir -p pkg && ${ahead_line("k1", "pkg", "src/a_spec.av")}",
+        )
+        let _ = removed_tree(at)
+        same(ended, "0")
+    }
+}
+
+spec "the tree's own avra3 build leaves no older compiler behind" {
+    then "removes the old product and stamp first, stamps the run on success and removes both on failure" {
+        tree_build("run1")
+                .starts_with("${PEAKED}rm -f packages/avra3/build/avra3 packages/avra3/build/avra3.stamp; ") &&
+            tree_build("run1").contains("printf '%s\\n' 'run1' > packages/avra3/build/avra3.stamp") &&
+            tree_build("run1")
+                .contains("else rm -f packages/avra3/build/avra3 packages/avra3/build/avra3.stamp")
+    }
+}
+
+spec "a spec line reads the in-place avra3 only under this run's stamp" {
+    let round = RemoteRound {
+        lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+        room: RemoteRoom.Share,
+        store: RemoteStore.Shared,
+        package: "packages/p",
+        judge: SpecJudge.Avra3,
+        files: [],
+    }
+    let test = round.test_of(RemoteTest { file: "src/a_spec.av", home: "packages/p", proofs: [] })
+    let line = test.line
+    then "refuses a missing binary or another run's stamp before running anything" {
+        line.contains("this run built no avra3") &&
+            line.contains("this tree avra3 was built by another run") &&
+            line.contains("avra3/build/avra3.stamp") &&
+            line.starts_with("if [ ! -x \"../avra3/build/avra3\" ]") &&
+            test.dir == "packages/p" &&
+            !line.contains("cat '")
+    }
+}

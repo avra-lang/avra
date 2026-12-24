@@ -1,0 +1,107 @@
+// A directory's types read one head at a time: each head answers all that is asked of it as the directory's files read together
+// do, and an edit inside one declaration works out no other head.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.hash.{hash}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.syntax.{SyntaxHead, head_named}
+use @std.test.{same}
+use items.{AvraSurface, SELF_TYPE}
+use tests.package_support.{P, listed_from}
+use types.{AvraDeclaredTypes, declared_types}
+
+/// A directory declaring something of every kind a layer holds, over two files, a collected enum's members among them.
+const FILES: List<string> = [
+    "src/a.av",
+    "export trait Named { fn name() -> string }\n\nexport type Size = int\n\nalias Sizes = List<Size>\n\nexport type Box<T: Named, U = int> = { of: T, @default more: List<U>, spare: U }\n\nexport enum Shape {\n    Round(r: int)\n    Flat\n}\n\nenum Day { Mon, Tue }\n\nexport type Marked = { name: string }\n\nexport fn node(_n: Marked) {}\n\nexport collect enum Node = @node in self by it.name\n",
+    "src/b.av",
+    "use a.{Box, Named, Shape, Size, node}\n\nimpl Named for Shape {\n    fn name() -> string { \"shape\" }\n}\n\nimpl Shape {\n    static fn unit() -> Shape { .Round(1) }\n    fn wide() -> Size { 2 }\n}\n\nexport const LIMIT: int = 3\n\ntype Own = { shape: Shape, day: int }\n\n@node\nexport type Leaf = { size: Size }\n\n@node\nexport type Twig = { of: Shape }\n\nfn grown<T: Named>(b: Box<T, int>) -> int { b.spare }\n\nlet x = LIMIT\n",
+]
+
+/// A file whose own fns are named as marks the language reads, worn by a type, its field and its methods.
+const OWN_MARKS: List<string> = [
+    "src/a.av",
+    "fn plans_all(_f: int) {}\n\nfn plans(_f: int, _field: string) {}\n\nfn sealed(_t: int) {}\n\nfn default(_t: int) {}\n\n@sealed\ntype Item = { @default tag: string }\n\nimpl Item {\n    @plans_all\n    static fn all(db: int) -> List<Item> { [] }\n    @plans(\"tag\")\n    static fn by_tag(db: int, v: string) -> List<Item> { [] }\n}\n",
+]
+
+/// The directory `FILES` stand in.
+const DIR: string = "src"
+
+/// All that is asked of the head `h` of `l`, in one text.
+fn asked_of(l: AvraDeclaredTypes, h: SyntaxHead) -> string {
+    [
+        hash(l.entry(h).saved()).spelled(),
+        hash(l.layout(h).saved()).spelled(),
+        l.membership(h).entries().map((e) -> "${e.key} ${e.value.map(hash(it.saved()).spelled()).join(",")}").join(";"),
+        l.filled(h).map(it.name()).join(","),
+        "${l.declares(h)} ${l.consts.get(h) ?? false} ${l.slots_named(h).join(",")} ${l.one_slot(h) ?? "-"} ${l.one_fn(h) ?? "-"}",
+    ].join(" | ")
+}
+
+/// What the files of `DIR` read together declare of types.
+fn together() -> AvraDeclaredTypes { declared_types(read_there()) }
+
+/// The files of `DIR`, each as its package reads it.
+fn read_there() -> List<AvraSurface> { P.standing_in(DIR).map((f) -> P.placed(f)) }
+
+/// Each head the files of `DIR` declare, and `Self`.
+fn heads_there() -> List<SyntaxHead> {
+    [s.head(n!) for s in read_there() for f in s.faces for n in [f.declared.name] if n != null]
+        .concat([SELF_TYPE])
+        .distinct()
+}
+
+/// The heads of `DIR`, holding `files`, that answer otherwise apart than as the files read together do.
+fn told_otherwise(files: List<string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(files)
+    let whole = together()
+    let heads = heads_there()
+    let apart = [h.name() for h in heads if asked_of(P.types_standing(DIR, h), h) != asked_of(whole, h)]
+    "${heads.length} heads; apart: ${apart.join(" ")}"
+}
+
+/// The text of `b.av` once a method is added to `Shape` there.
+fn with_a_method() -> string {
+    FILES[3]
+        .replace(
+            "    fn wide() -> Size { 2 }\n",
+            "    fn wide() -> Size { 2 }\n    fn tall() -> Size { 3 }\n",
+        )
+}
+
+/// The heads of `DIR` worked out again once `Shape` has a method more, each told by whether it answers otherwise.
+fn worked_after_a_method() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(FILES)
+    let heads = heads_there()
+    let was = heads.map((h) -> asked_of(P.types_standing(DIR, h), h))
+    let worked = () -> ctx.engine
+        .worked()
+        .filter((w) -> w.ends_with("AvraPackage.types_standing"))
+        .length
+    let before = worked()
+    ctx.engine.buffered(EnginePlace.Package(P.name).at("src/b.av"), with_a_method())
+    let moved = [h.name() for i, h in heads if asked_of(P.types_standing(DIR, h), h) != was[i]]
+    "${worked() - before} worked, ${moved.join(" ")} moved"
+}
+
+spec "a directory's types, one head at a time" {
+    then "each head answers as the files read together do" { same(told_otherwise(FILES), "15 heads; apart: ") }
+    then "a method, a field and a type wearing the file's own mark wear no mark of the language" {
+        same(told_otherwise(OWN_MARKS), "6 heads; apart: ")
+    }
+    then "a head answers nothing of another, and one nobody declares answers nothing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = listed_from(FILES)
+        let heads = heads_there()
+        let more = [h.name() for h in heads for l in [P.types_standing(DIR, h)] for other in heads if other != h && l.declares(other)]
+        let nobody = head_named("Nobody")
+        same(
+            "more ${more.join(" ")}; ${P.types_standing(DIR, nobody) == AvraDeclaredTypes {}}",
+            "more ; true",
+        )
+    }
+    then "a method added to a type works out that type alone" { same(worked_after_a_method(), "1 worked, Shape moved") }
+}

@@ -1,0 +1,64 @@
+//! INTS' LOWERING: a whole-number literal read once, by `whole_of`, as its constant and as a settled slot; and a word
+//! C wrote through an extern's `mut` seat at a width narrower than an `int` reads back extended by that width — an
+//! `i32` by its sign, a `u32` by zeros — so the cell holds what C meant, whatever it held before.
+use @std.ir.{Ins, Layout, Operation, Reg, RtKind, Slot, StaticBox}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use items.{AvraVoice}
+use layouts.{WIDTHS, avra_seats, avra_unmarked, avra_valued}
+use literals.{whole_of}
+use lowers.{AvraLowering, lowering, settling}
+
+/// An integer literal: its text, read.
+@lowering
+fn const_int(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let v? = whole_of(cx.text(args[0])) else { return cx.refuse(e, not_int(cx.text(args[0]))) }
+    cx.minted(Layout.Word, (r) -> Ins.ConstInt(r, v))
+}
+
+/// An integer constant settled while lowering: its text read as the number.
+@settling("const_int")
+fn int_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    _boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    if !cx.typed_as(e, want) { return null }
+    let v? = whole_of(cx.text(args[0])) else { return null }
+    Slot.Int(v)
+}
+
+fn not_int(t: string) -> AvraVoice { AvraVoice { said: "`${t}` does not read as an integer" } }
+
+/// How many bits a word holds past an `i32`'s.
+const PAST_I32: int = 32
+
+/// The bits a `u32` keeps.
+const U32_BITS: int = 4294967295
+
+export impl AvraLowering {
+    /// `v`, a word C wrote through a seat of the width `k`, its low bits C's alone, extended to an `int` by that width.
+    fn widened(v: Reg, k: RtKind?) -> Reg {
+        let kind? = k else { return v }
+        match kind {
+            .I32 -> {
+                let past = self.word(PAST_I32)
+                let up = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Shl, v, past))
+                self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Shr, up, past))
+            },
+            .U32 -> {
+                let kept = self.word(U32_BITS)
+                self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.BitAnd, v, kept))
+            },
+            .I64 or .Ptr or .Void or .F64 -> v,
+        }
+    }
+
+    /// The width the seat `i` of the fn `name` names; none where it names none.
+    fn seat_width(name: string, i: int) -> RtKind? {
+        let t? = self.signature(name)?.ty else { return null }
+        let s? = avra_seats(t).get(i) else { return null }
+        WIDTHS.get(avra_valued(avra_unmarked(s)).head()?.plain() ?? "")?.kind
+    }
+}

@@ -1,0 +1,213 @@
+//! WHAT A COMPANION BORROWS: the names its own text writes, each read where its generator's quotes were written, asked of
+//! each module by name: a name is asked once of its package, which tells the directories declaring it, and then of the
+//! modules standing there alone, so a companion borrowing whole from many modules asks each only what it holds. And what a quote further down its generator's calls reads: a generator calls a fn of another
+//! module, whose quote calls one of a third, and each quote's names are read where it is written — so a companion borrows,
+//! past the imports of the modules its generator calls, the imports of every module those reach in turn, each the nearer
+//! one's names never hidden.
+use @std.engine.marks.{by_key, question}
+use declarations.{declared_name}
+use items.{AvraFace, AvraImport, AvraModulePath, AvraSourceFile, AvraSurface}
+use package.{AvraPackage, besides, each_once, without}
+
+/// An import, by what makes it one: the package it names, the module and the names it takes.
+type AvraImportKey = { package: string?, path: List<string>, names: List<string> }
+
+/// The names a companion wants of one package: by each directory of it whose written files declare them, and the block
+/// words, which have no home and are asked of every module.
+type AvraWanted = { of: AvraPackage, homed: Map<string, List<string>>, words: List<string> }
+
+impl AvraWanted {
+    /// The import `f`, hygienic, taking each name its module declares, kept private or not.
+    fn whole(f: AvraFace) -> AvraFace {
+        let i = f.import!
+        let module = i.path.join(".")
+        let names = self
+            .of
+            .module_dirs(i.path)
+            .distinct()
+            .flat_map((d) -> self.homed.get(d) ?? [])
+            .concat(self.words)
+            .distinct()
+            .filter((n) -> self.of.declarers_at(module, n) != null)
+        f with { import: i with { hygienic: true, names: names }, brings: names }
+    }
+}
+
+export impl AvraPackage {
+    /// What the companion `file`, made by the generators of the module `from`, borrows of the names its own text may write:
+    /// a name come or gone in a module it borrows whole moves it only where it writes that name.
+    @question
+    fn borrowed_written(file: AvraSourceFile, from: AvraModulePath) -> List<AvraFace> {
+        let names = self.names_written(file).concat(self.formats_minted(file)).distinct()
+        mut writes: Map<string, bool> = {}
+        for n in names { writes.set(n, true) }
+        [b! for f in self.borrowed(file, from, names) for b in [besides(f, (n) -> !writes.has(n))] if b != null]
+    }
+
+    /// What the companion `file` reads besides its own items: the module each of its generators is
+    /// taken from, whole, with what that module imports, each module of its own package it imports from whole, and what
+    /// its directory declares — a quote's names read where it was written, and a generator's quotes are written across
+    /// its package — then the file's own imports, less any name a generator's own already brings. Every borrow skips
+    /// what the site's module declares (`site_declares`): a name a template's own text reads is respelled to its key and
+    /// taken where the template reads it (hygiene.av), so a name the site's module declares reads the site's wherever
+    /// a hole's fill or the companion spells it.
+    fn borrowed(file: AvraSourceFile, source: AvraModulePath, writes: List<string>) -> List<AvraFace> {
+        let origin = file.origin()
+        let kept = (n: string) -> self.site_declares(origin, n)
+        let wanted = writes.filter((n) -> !kept(n))
+        let words = self.words(file).filter((w) -> wanted.contains(w))
+        let s = self.composing(origin, self.surface(origin))
+        let imports = s.faces.filter(it.import != null)
+        let generating = self.generating_words(origin, s)
+        let quotes = imports.filter((f) -> self.quotes_generator(f, generating, source))
+        let from_quote = quotes
+            .flat_map(
+                (f) -> {
+                    let deeper = each_once(
+                        self.imported_by(f.import!).flat_map((x) -> self.imports_of_declaring(x)),
+                        kept,
+                    )
+                    let claimed = deeper.flat_map(it.brings).distinct()
+                    let of = AvraPackage { name: f.import!.package ?? self.name }.wanted_among(wanted, words)
+                    let pieces = [of.whole(f)]
+                        .concat(self.imported_by(f.import!).map((x) -> without(x, kept)))
+                        .concat(self.package_whole(f.import!, of))
+                        .concat(self.directory_whole(f, of))
+                        .map((p) -> without(p, (n) -> claimed.contains(n)))
+                    let near = pieces.concat(deeper)
+                    let brought = near.flat_map(it.brings)
+                    near
+                        .concat(self.farther_borrowed(deeper, (n) -> kept(n) || brought.contains(n)))
+                },
+            )
+        let quoted = from_quote.flat_map(it.brings).distinct()
+        let from_site = [b! for f in imports if !self.quotes_generator(f, generating, source) for b in [besides(f, (n) -> quoted.contains(n))] if b != null]
+        from_quote
+            .concat(from_site)
+            .map((f) -> f with { import: f.import! with { borrowed: true } })
+    }
+
+    /// The words the written file `file`, read as `s`, asks a generator by: each annotation and each trait marked `@composes`
+    /// that names one, and each instance's component.
+    fn generating_words(file: AvraSourceFile, s: AvraSurface) -> List<string> {
+        let faces = self.faces(file)
+        let composed = if faces.any(it.bodied) { self.composed_names(file, s) } else { [] }
+        faces
+            .filter(it.annotates())
+            .flat_map(it.generator_names())
+            .concat(composed)
+            .distinct()
+            .filter((n) -> self.generator(file, s, n))
+            .concat([c! for f in faces for c in [f.instance] if c != null])
+    }
+
+    /// The imports of the files declaring the names the import `x` takes: a quote written in the module a generator
+    /// calls there reads its own module's imports.
+    fn imports_of_declaring(x: AvraFace) -> List<AvraFace> {
+        let i? = x.import else { return [] }
+        let p = AvraPackage { name: i.package ?? self.name }
+        let module = i.path.join(".")
+        let declaring = x
+            .brings
+            .map((n) -> i.original(n))
+            .distinct()
+            .flat_map((n) -> p.declarers_at(module, n) ?? [])
+        if declaring.is_empty() { return [] }
+        p.module_files(module).filter((m) -> declaring.contains(m)).flat_map(p.imports_lent)
+    }
+
+    /// Whether the import `f` is the one the companion of `source` borrows the generator module through: it brings a
+    /// generating annotation of the site and names `source`.
+    fn quotes_generator(f: AvraFace, generating: List<string>, source: AvraModulePath) -> bool {
+        f.import != null &&
+            f.import!.names.any((n) -> generating.contains(n)) &&
+            self.home_of(f.import!) == source
+    }
+
+    /// The directory the module the import `f` names stands in, hygienic, each name `wanted` it declares taken, where that
+    /// module is narrower than it — a file's own module: what a quote written in the module sees beside it, unimported.
+    fn directory_whole(f: AvraFace, wanted: AvraWanted) -> List<AvraFace> {
+        let i = f.import!
+        let p = AvraPackage { name: i.package ?? self.name }
+        let file? = p.module_files(i.path.join(".")).first() else { return [] }
+        let dir = p.module_home(file)
+        if dir == i.path { return [] }
+        [wanted.whole(f with { import: i with { path: dir } })]
+    }
+
+    /// Which of `names` this package's written files declare, and where, the block words `words` beside them.
+    fn wanted_among(names: List<string>, words: List<string>) -> AvraWanted {
+        mut homed: Map<string, List<string>> = {}
+        for n in names {
+            for d in (self.written_homes_at(n) ?? []).map(it.dir).distinct() { homed.set(d, (homed.get(d) ?? []).concat([n])) }
+        }
+        AvraWanted { of: self, homed: homed, words: words }
+    }
+
+    /// Each module of its own package the module the import `i` names imports from, each name `wanted` it declares taken.
+    fn package_whole(i: AvraImport, wanted: AvraWanted) -> List<AvraFace> {
+        let own = i.package ?? self.name
+        [wanted.whole(f) for f in self.imported_by(i) if f.import!.package == own]
+    }
+
+    /// The imports of the files of the module the import `i` names, each read from that module's package, hygienic.
+    fn imported_by(i: AvraImport) -> List<AvraFace> {
+        let p = AvraPackage { name: i.package ?? self.name }
+        p.module_files(i.path.join(".")).flat_map(p.imports_lent)
+    }
+
+    /// The imports of the file `file` as a companion borrows them, each read from this package, hygienic: no other item of
+    /// the file moves them.
+    @question
+    fn imports_lent(file: AvraSourceFile) -> List<AvraFace> {
+        [f with { import: f.import! with { package: f.import!.package ?? self.name, hygienic: true } } for f in self.surface(file).faces if f.import != null]
+    }
+
+    /// The files of the module `module` declaring each name, kept private or not: read by one name at a time.
+    @question
+    @by_key
+    fn declarers(module: string) -> Map<string, List<AvraSourceFile>> {
+        mut out: Map<string, List<AvraSourceFile>> = {}
+        for m in self.module_files(module) {
+            let names = [n! for f in self.surface(m).faces for n in [declared_name(f)] if n != null]
+                .distinct()
+            for n in names { out.set(n, (out.get(n) ?? []).concat([m])) }
+        }
+        out
+    }
+
+    /// The imports reached past `near`, each a module's imports reached through the names an import before it takes,
+    /// each import once and no name `taken` brought again: the nearest import bringing a name keeps it.
+    fn farther_borrowed(near: List<AvraFace>, taken: fn(string) -> bool) -> List<AvraFace> {
+        mut seen: Map<AvraImportKey, bool> = {}
+        for f in near {
+            let k? = import_key(f) else { continue }
+            seen.set(k, true)
+        }
+        mut frontier = near
+        mut brought: List<string> = []
+        mut out: List<AvraFace> = []
+        while !frontier.is_empty() {
+            mut next: List<AvraFace> = []
+            for d in frontier.flat_map((x) -> self.imports_of_declaring(x)) {
+                let k? = import_key(d) else { continue }
+                if !seen.has(k) {
+                    seen.set(k, true)
+                    next.push(d)
+                }
+            }
+            let before = brought
+            let fresh = each_once(next, (n) -> before.contains(n) || taken(n))
+            brought = brought.concat(fresh.flat_map(it.brings))
+            out = out.concat(fresh)
+            frontier = next
+        }
+        out
+    }
+}
+
+/// The import the face `f` is; none where it imports nothing.
+fn import_key(f: AvraFace) -> AvraImportKey? {
+    let i? = f.import else { return null }
+    AvraImportKey { package: i.package, path: i.path, names: i.names }
+}

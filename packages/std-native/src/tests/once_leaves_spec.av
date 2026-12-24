@@ -1,0 +1,43 @@
+// The runtime's hot leaves are inlined where a body may run again, and stay calls in one whose instructions run once.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_bytes, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.path.{joined_path}
+use @std.test.{same}
+use llvm.{Owned, emit_bitcode, emit_index, inlines_runtime, object_of_bitcode}
+use native.{Body, Lowered}
+
+/// Whether the optimized object of a body that asks a list its length still calls the leaf that answers it.
+fn calls_leaf(once: bool) -> string {
+    let list = Layout.Boxed(BoxKind.List)
+    let asks = Body {
+        name: "asks",
+        gives: null,
+        ins: [
+            Ins.CallRt(Reg { index: 1 }, "avra_array_len", [Reg { index: 0 }]),
+            Ins.RetVal(Reg { index: 1 }),
+        ],
+        layouts: [list, Layout.Word],
+        seats: [list],
+        answer: Layout.Word,
+        once: once,
+    }
+    let l = Lowered {
+        fns: [asks],
+        entry: Body { name: "main", gives: null, ins: [] },
+        externs: [],
+        statics: [],
+    }
+    let at = joined_path(env_or("TMPDIR", "/tmp"), "avra-once-${this_process()}-${once}")
+    let octets = emit_bitcode(l, emit_index(l), Owned.At([0], false), BuildTarget.Host) catch why -> { return "FAILED: ${why}" }
+    let failure = object_of_bitcode(octets, "${at}.o", 2, BuildTarget.Host)
+    if failure != null { return "FAILED: ${failure!}" }
+    let object = read_bytes("${at}.o") catch { return "no object" }
+    let _ = remove("${at}.o")
+    if object.text_lossy().contains("avra_array_len") { "called" } else { "inlined" }
+}
+
+spec "llvm — the runtime's hot leaves" {
+    then "are inlined into a body that may run again" { same(calls_leaf(false), if inlines_runtime() { "inlined" } else { "called" }) }
+    then "stay calls in a body whose instructions run once" { same(calls_leaf(true), "called") }
+}

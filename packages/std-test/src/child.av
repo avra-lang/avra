@@ -1,0 +1,124 @@
+//! A copy of this process, running one thing: how it ends, what it says, and what it tells.
+extern fn avra_test_seats(n: int)
+extern fn avra_test_forked(leaf: int, limit: int, apart: int) -> int
+extern fn avra_test_ended() -> int
+extern fn avra_test_tell(text: string)
+extern fn avra_test_told_to() -> int
+extern fn avra_test_leaves(status: int)
+extern fn avra_test_status(id: int) -> int
+extern fn avra_test_micros(id: int) -> int
+extern fn avra_test_length(id: int, which: int) -> int
+extern fn avra_test_text(id: int, which: int) -> ptr
+extern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes
+extern fn avra_test_done(id: int)
+
+/// How a process ended.
+export enum End {
+    /// It did what it was made to.
+    Done
+    /// It ended itself with a status.
+    Ended(status: int)
+    /// A signal ended it.
+    Stopped(signal: int)
+    /// It left a process behind.
+    Leaked
+    /// It ran out of time.
+    Slow
+}
+
+impl End {
+    /// How it ended, in words: a signal named as a signal, never folded into a status.
+    fn how() -> string {
+        match self {
+            .Done -> "finishing",
+            .Ended(s) -> "status ${s}",
+            .Stopped(s) -> "signal ${s}",
+            .Leaked -> "leaving a process behind",
+            .Slow -> "running out of time",
+        }
+    }
+
+    /// The status whoever ran it is left with: 0 where it finished, its own where it ended itself, 1 where it was cut off.
+    fn status() -> int {
+        match self { .Done -> 0, .Ended(status) -> status, .Stopped(_) or .Leaked or .Slow -> 1 }
+    }
+}
+
+/// A copy of this process, running one thing.
+export type Child = { id: int }
+
+/// A child that ended: how, what it printed, what it told, and how long it took — and what it wrote to its standard
+/// error, where that was kept apart (`Child.apart`); `said` holds both otherwise.
+export type Ended = { child: Child, end: End, said: string, told: string, micros: int, errs: string = "" }
+
+/// The status a child that did its work leaves with: one no program ends itself with by habit.
+const DONE: int = 89
+
+impl Child {
+    /// `work` in a copy of this process, which ends with it, and is stopped where it has told nothing in `limit`
+    /// microseconds; with none, never.
+    static fn forked(work: fn() -> void, limit: int = 0) -> Child { made(avra_test_forked(0, limit, 0), work) }
+
+    /// `work` in a copy of this process, which ends with it, its standard error kept apart from what it prints.
+    static fn apart(work: fn() -> void) -> Child { made(avra_test_forked(0, 0, 1), work) }
+
+    /// `work` in a copy of this process that is one case: one of those that run at once, in a group of its own and
+    /// with a scratch directory of its own as its TMPDIR, stopped once it has run `limit` microseconds.
+    static fn case(limit: int, work: fn() -> void) -> Child { made(avra_test_forked(1, limit, 0), work) }
+
+    /// The next child of this process to end; absent where none is left.
+    static fn next() -> Ended? {
+        let id = avra_test_ended()
+        if id == 0 { return null }
+        let ended = Ended {
+            child: Child { id: id },
+            end: ended_as(avra_test_status(id)),
+            said: text_of(id, 0),
+            told: text_of(id, 1),
+            errs: text_of(id, 2),
+            micros: avra_test_micros(id),
+        }
+        avra_test_done(id)
+        ended
+    }
+
+    /// How many cases run at once, of this process and of every copy of it.
+    static fn seats(n: int) { avra_test_seats(n) }
+
+    /// Whether this process is told to: someone made it, and reads what it tells.
+    static fn telling() -> bool { avra_test_told_to() >= 0 }
+
+    /// The descriptor this process tells by.
+    static fn told_to() -> int { avra_test_told_to() }
+
+    /// Tells `text` to whoever made this process.
+    static fn tell(text: string) { avra_test_tell(text) }
+
+    /// Waits for this one, the only child there is.
+    fn ended() -> Ended { Child.next()! }
+}
+
+/// What the child `id` printed (0), told (1), or wrote to its standard error where kept apart (2).
+fn text_of(id: int, which: int) -> string {
+    let n = avra_test_length(id, which)
+    if n == 0 { "" } else { avra_bytes_adopted(avra_test_text(id, which), n).text_lossy() }
+}
+
+/// The child made as `id`, or, where this is the copy, its work done and its end.
+fn made(id: int, work: fn() -> void) -> Child {
+    if id == 0 {
+        work()
+        avra_test_leaves(DONE)
+    }
+    Child { id: id }
+}
+
+fn ended_as(status: int) -> End {
+    when {
+        status == DONE -> End.Done
+        status == 1000 -> End.Leaked
+        status == 1001 -> End.Slow
+        status > 128 && status < 1000 -> End.Stopped(status - 128)
+        _ -> End.Ended(status)
+    }
+}

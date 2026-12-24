@@ -1,0 +1,73 @@
+// A map keyed by a word, met in line: which rows of the runtime the optimized object of each meeting still calls.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_bytes, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.path.{joined_path}
+use @std.test.{same}
+use @std.text.{from_codepoint}
+use llvm.{Owned, emit_bitcode, emit_index, object_of_bitcode}
+use native.{Body, Lowered}
+
+/// The rows of a map that a meeting may call.
+const ROWS: List<string> = [
+    "avra_map_w_slot",
+    "avra_map_slot",
+    "avra_map_w_has",
+    "avra_map_value_at",
+    "avra_map_w_set_at",
+    "avra_map_w_set",
+]
+
+fn at(index: int) -> Reg { Reg { index: index } }
+
+/// Those rows the optimized object names of a body that does `ins` with the map, the key and the word it is seated with,
+/// its maps met in line where `in_line`.
+fn called(name: string, ins: List<Ins>, in_line: bool = true, key: Layout = Layout.Word) -> string {
+    let word = Layout.Word
+    let body = Body {
+        name: name,
+        gives: null,
+        ins: ins,
+        layouts: [Layout.Boxed(BoxKind.Map), key, word, word, word],
+        seats: [Layout.Boxed(BoxKind.Map), key, word],
+        answer: word,
+    }
+    let l = Lowered {
+        fns: [body],
+        entry: Body { name: "main", gives: null, ins: [] },
+        externs: [],
+        statics: [],
+        in_line: in_line,
+    }
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-mapped-${this_process()}-${name}")
+    let octets = emit_bitcode(l, emit_index(l), Owned.At([0], false), BuildTarget.Host) catch why -> { return "FAILED: ${why}" }
+    let failure = object_of_bitcode(octets, "${path}.o", 2, BuildTarget.Host)
+    if failure != null { return "FAILED: ${failure!}" }
+    let object = read_bytes("${path}.o") catch { return "no object" }
+    let _ = remove("${path}.o")
+    // a name stands in an object between two octets of nothing, a letter before it where the system writes one
+    let names = object.text_lossy().split(from_codepoint(0))
+    ROWS.filter((row) -> names.any(it == row || it == "_${row}")).join(" ")
+}
+
+/// What a read of the key's value asks: the slot, then its value.
+const READ: List<Ins> = [
+    Ins.CallRt(Reg { index: 3 }, "avra_map_w_slot", [Reg { index: 0 }, Reg { index: 1 }]),
+    Ins.CallRt(Reg { index: 4 }, "avra_map_value_at", [Reg { index: 0 }, Reg { index: 3 }]),
+]
+
+fn written(row: string, args: List<Reg>) -> Ins { Ins.CallRtVoid(row, args) }
+
+spec "llvm — a map keyed by a word" {
+    let over = [written("avra_map_w_set_at", [at(0), at(1), at(3), at(2)]), Ins.RetVal(at(4))]
+    let has = [Ins.CallRt(at(3), "avra_map_w_has", [at(0), at(1)]), Ins.RetVal(at(3))]
+    let text = [Ins.CallRt(at(3), "avra_map_slot", [at(0), at(1)]), Ins.RetVal(at(3))]
+    then "a read calls the probe alone, for a map its own compares do not settle" { same(called("read", READ.concat([Ins.RetVal(at(4))])), "avra_map_w_slot") }
+    then "whether it holds a key is asked by the same" { same(called("has", has), "avra_map_w_slot") }
+    then "a write over what a read found calls the row that files a key, for one that is not there" { same(called("over", READ.concat(over)), "avra_map_w_slot avra_map_w_set_at") }
+    then "a write no read stands before is the runtime's" {
+        same(called("set", [written("avra_map_w_set", [at(0), at(1), at(2)]), Ins.RetVal(at(1))]), "avra_map_w_set")
+    }
+    then "a map keyed by text is the runtime's to probe" { same(called("text", text, true, Layout.Boxed(BoxKind.Text)), "avra_map_slot") }
+    then "each is a call where the module is not optimized" { same(called("plain", READ.concat(over), false), "avra_map_w_slot avra_map_value_at avra_map_w_set_at") }
+}

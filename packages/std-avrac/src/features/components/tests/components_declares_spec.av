@@ -1,0 +1,49 @@
+// Attacks on a component's `declares`: two instances declaring one name are refused at the second, once.
+use @std.avrac.testing.held.{Judged, held_at}
+use @std.avrac.testing.{refused_n, vendored_meta}
+
+/// A program whose instances each declare `counted`.
+fn clashing() -> Judged {
+    let files = vendored_meta(
+        {
+            "/w/avra.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@std/meta\" = { path = \"vendor/meta\" }\n",
+            "/w/src/main.av": "use @std.meta.{Directive, Named}\n\ncomponent counter {\n    name: string\n    fn declares(site: Named) -> List<Directive> {\n        [Directive { twin: \"\", name: site.name, at: site.at, source: quote { fn counted() -> int { 1 } } }]\n    }\n}\n\ncounter a {}\ncounter b {}\n\ncounted()\n",
+        },
+    )
+    held_at(files, "/w").judged_at("/w/src/main.av")
+}
+
+/// A program whose component's `declares` names a generated fn through `name(…)`, where a name hole takes the text.
+fn named_hole() -> Judged {
+    let files = vendored_meta(
+        {
+            "/w/avra.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@std/meta\" = { path = \"vendor/meta\" }\n",
+            "/w/src/main.av": "use @std.meta.{Directive, Named, name}\n\ncomponent counter {\n    name: string\n    fn declares(site: Named) -> List<Directive> {\n        [Directive { twin: \"\", name: site.name, at: site.at, source: quote { fn \${name(\"c\")}() -> int { 1 } } }]\n    }\n}\n\ncounter a {}\n\n1\n",
+        },
+    )
+    held_at(files, "/w").judged_at("/w/src/main.av")
+}
+
+/// A program whose component writes a fn breaking a law in its body.
+fn lawless() -> Judged {
+    held_at(
+        {
+            "/w/avra.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            "/w/src/main.av": "component counter {\n    name: string\n    fn bump() -> int {\n        let x: int = \"oops\"\n        1\n    }\n}\n\ncounter a {}\n\na.bump()\n",
+        },
+        "/w",
+    )
+        .judged_at("/w/src/main.av")
+}
+
+spec "features/components — a component declares code" {
+    then "a law inside a component's fn is said there, once" {
+        refused_n(lawless(), "`x` declares `int`, this is `string`", 1)
+    }
+    then "a name hole filled with `Code` inside `declares` is said there, once" {
+        refused_n(named_hole(), "a hole in name position takes a `string`", 1)
+    }
+    then "two instances declaring one name are refused at the second, once" {
+        refused_n(clashing(), "generates `counted`, which this file already declares", 1)
+    }
+}

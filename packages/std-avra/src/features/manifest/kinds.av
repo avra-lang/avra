@@ -1,0 +1,180 @@
+//! WHAT A VALUE OF A MANIFEST IS: each kind's words, how one is written, and which values are one. A key's kind stands
+//! in its row (`shape.av`); a kind says the same wherever it stands.
+use @std.toml.{TomlValue}
+
+/// The kinds a manifest's values and names are of.
+export enum AvraManifestKind {
+    /// Text, never empty.
+    Text
+    /// A list of words.
+    Words
+    /// A package's own name: with its scope, or one word for a program nothing imports.
+    Name
+    /// The name a package is read by.
+    Scoped
+    Version
+    /// The stem a library is named by: its package's name.
+    Stem
+    Flag
+    Count
+    /// A list of names and paths a link or a compile is told, its option letters the compiler's own. A word may hold
+    /// `${NAME}`, which the environment fills; one that is a hole and no more (`whole_hole`) may go unset.
+    LinkWords
+    Headers
+    /// Where a tool is found.
+    Provenance
+    /// The word that ends a tool's options, or `false` for a tool that has none.
+    Terminator
+}
+
+/// A kind in words, and how one of it is written.
+export type AvraManifestKindWords = { said: string, like: string }
+
+/// Where a tool may be found.
+const PROVENANCES: List<string> = ["path", "env", "abs"]
+
+impl AvraManifestKind {
+    /// It in words, in the manifest of the package named `own`.
+    fn words(own: string?) -> AvraManifestKindWords {
+        match self {
+            .Text -> AvraManifestKindWords { said: "text", like: "\"…\"" },
+            .Words -> AvraManifestKindWords { said: "a list of words", like: "[\"…\"]" },
+            .Name -> AvraManifestKindWords {
+                said: "a package's name — `@scope/name`, or one word for a program, of `a-z`, `0-9` and `_`",
+                like: "\"@scope/name\"",
+            },
+            .Scoped -> AvraManifestKindWords {
+                said: "the name of the package it reads, `@scope/name`",
+                like: "\"@scope/name\"",
+            },
+            .Version -> AvraManifestKindWords { said: "three numbers, `MAJOR.MINOR.PATCH`", like: "\"0.1.0\"" },
+            .Stem -> AvraManifestKindWords {
+                said: "its package's name as a file's",
+                like: "\"${library_stem(own ?? "name")}\"",
+            },
+            .Flag -> AvraManifestKindWords { said: "`true` or `false`", like: "true" },
+            .Count -> AvraManifestKindWords { said: "a count of at least 1", like: "256" },
+            .LinkWords -> AvraManifestKindWords {
+                said: "a list of names or paths, the option letter the compiler's to write",
+                like: "[\"m\"]",
+            },
+            .Headers -> AvraManifestKindWords {
+                said: "a list of headers, each a path from the package's root or `<name.h>`",
+                like: "[\"vendor/x.h\", \"<math.h>\"]",
+            },
+            .Provenance -> AvraManifestKindWords {
+                said: "where a tool is found: `path`, `env` or `abs`",
+                like: "\"path\"",
+            },
+            .Terminator -> AvraManifestKindWords {
+                said: "a word, or `false` for a tool that has none",
+                like: "\"--\"",
+            },
+        }
+    }
+
+    /// Whether `v` is one, in the manifest of the package named `own`.
+    fn holds(v: TomlValue, own: string?) -> bool { self.breaks(v, own) == null }
+
+    /// What of `v` keeps it from being one, as the manifest writes it: a list's first word that is none, else all of
+    /// it; none where it is one.
+    fn breaks(v: TomlValue, own: string?) -> string? {
+        let lawful = match v {
+            .Str(s) -> self.holds_text(s, own),
+            .Int(n) -> self == AvraManifestKind.Count && n >= 1,
+            .Bool(b) -> self == AvraManifestKind.Flag || self == AvraManifestKind.Terminator && !b,
+            .Strs(words) -> {
+                let unfit = words.find((w) -> !self.holds_word(w))
+                if unfit != null { return "\"${unfit!}\"" }
+                self.listed()
+            },
+            .Float(_) or .Table(_) -> false,
+        }
+        if lawful { null } else { written(v) }
+    }
+
+    /// Whether the text `s` is one.
+    fn holds_text(s: string, own: string?) -> bool {
+        match self {
+            .Text or .Terminator -> !s.is_empty(),
+            .Name -> scoped(s) || plain(s),
+            .Scoped -> scoped(s),
+            .Version -> versioned(s),
+            .Stem -> own == null || s == library_stem(own!),
+            .Provenance -> PROVENANCES.contains(s),
+            .Words or .Flag or .Count or .LinkWords or .Headers -> false,
+        }
+    }
+
+    /// Whether it is a list.
+    fn listed() -> bool {
+        match self {
+            .Words or .LinkWords or .Headers -> true,
+            .Text or .Name or .Scoped or .Version or .Stem or .Flag or .Count or .Provenance or .Terminator -> false,
+        }
+    }
+
+    /// Whether `w` may stand in a list that is one: any word may in what is no list, which no list is.
+    fn holds_word(w: string) -> bool {
+        match self {
+            .LinkWords -> !w.is_empty() && !w.starts_with("-"),
+            .Headers -> header(w),
+            .Words -> !w.is_empty(),
+            .Text or .Name or .Scoped or .Version or .Stem or .Flag or .Count or .Provenance or .Terminator -> true,
+        }
+    }
+}
+
+/// `v` as a manifest writes it, a list or a table by what it is.
+export fn written(v: TomlValue) -> string {
+    match v {
+        .Str(s) -> "\"${s}\"",
+        .Int(n) -> "${n}",
+        .Float(x) -> "${x}",
+        .Bool(b) -> "${b}",
+        .Strs(_) -> "[…]",
+        .Table(_) -> "{ … }",
+    }
+}
+
+/// The variable the link word `w` names where it is one `${NAME}` and no more: what the environment may give, and where
+/// it gives none the list goes without it. None for any other word, whose holes are owed.
+export fn whole_hole(w: string) -> string? {
+    let name? = w.strip_prefix("\${")?.strip_suffix("}") else { return null }
+    if name.contains("}") { null } else { name }
+}
+
+/// A package's name as its library's file is named: `@std/text` as `std-text`.
+export fn library_stem(name: string) -> string { (name.strip_prefix("@") ?? name).replace("/", "-") }
+
+/// Whether `s` is `@scope/name`, each a word a `use` spells.
+fn scoped(s: string) -> bool {
+    let rest? = s.strip_prefix("@") else { return false }
+    let cut = rest.index_of("/")
+    cut > 0 && spelled(rest.substring(0, cut)) && spelled(rest.substring(cut + 1, rest.length))
+}
+
+/// Whether `s` is a program's one word, which no `use` spells: a `-` may stand in it.
+fn plain(s: string) -> bool { spelled(s.replace("-", "_")) }
+
+/// Whether `s` is a word of lowercase letters, digits and `_`.
+fn spelled(s: string) -> bool { every(s, (c) -> c >= 97 && c <= 122 || digit(c) || c == 95) }
+
+/// Whether `s` is `MAJOR.MINOR.PATCH`, then `-` and a pre-release's name where it is one.
+fn versioned(s: string) -> bool {
+    let cut = s.index_of("-")
+    let numbers = if cut < 0 { s } else { s.substring(0, cut) }.split(".")
+    numbers.length == 3 && numbers.all(every(it, digit)) && !s.ends_with("-") && !s.ends_with(".")
+}
+
+/// Whether `w` is a header's path, or a system header `<name.h>`.
+fn header(w: string) -> bool {
+    let inner? = w.strip_prefix("<") else { return !w.is_empty() && !w.contains("<") && !w.contains(">") && !w.starts_with("-") }
+    let name? = inner.strip_suffix(">") else { return false }
+    !name.is_empty() && !name.contains("<") && !name.contains(">")
+}
+
+/// Whether `s` holds a character, and `keeps` says yes to each.
+fn every(s: string, keeps: fn(int) -> bool) -> bool { !s.is_empty() && (0..s.length).all((i) -> keeps(s.char_code(i))) }
+
+fn digit(c: int) -> bool { c >= 48 && c <= 57 }

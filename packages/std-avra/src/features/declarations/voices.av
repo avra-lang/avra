@@ -1,0 +1,417 @@
+//! DECLARATIONS' VOICES: what a declaration may be named, where it stands, and what an `impl` answers.
+use items.{AvraCause, AvraModulePath, AvraSourceFile, AvraVoice, voice_kind}
+use voices.{AvraVoiceEdit, AvraVoiceFix, AvraVoiceRow, voice}
+
+/// An exported name is its module's one declaration.
+@voice
+export const EXPORTED_TWICE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.exported_twice"),
+    law: "`\${name}` is exported by two files of this module — \${first} exports it already; an exported name is the module's one declaration",
+    help: "an exported name is its module's one declaration — rename one, or drop an `export`",
+    witness: "export fn f() {}\n",
+    golden: "p/src/b.av:1:1: error[declarations.exported_twice]: `f` is exported by two files of this module — `src/a.av` exports it already; an exported name is the module's one declaration\n   |\n 1 | export fn f() {}\n   | ^^^^^^^^^^^^^^^^\n  = help: an exported name is its module's one declaration — rename one, or drop an `export`",
+    witness_entry: "src/b.av",
+    witness_files: {"src/a.av": "export fn f() {}\n"},
+}
+
+/// A name another file of the module exports is the module's one declaration, so no file declares it privately beside it.
+@voice
+export const PRIVATE_BESIDE_EXPORT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.private_beside_export"),
+    law: "`\${name}` is exported by \${first}, so it is this module's one declaration — this private `\${name}` would be a second",
+    help: "rename this one, or drop it and read the module's `\${name}`",
+    witness: "fn f() {}\n",
+    golden: "p/src/b.av:1:1: error[declarations.private_beside_export]: `f` is exported by `src/a.av`, so it is this module's one declaration — this private `f` would be a second\n   |\n 1 | fn f() {}\n   | ^^^^^^^^^\n  = help: rename this one, or drop it and read the module's `f`",
+    witness_entry: "src/b.av",
+    witness_files: {"src/a.av": "export fn f() {}\n"},
+}
+
+/// A name a generator makes is a declaration like any other: its file's and, exported, its module's one.
+@voice
+export const MADE_TWICE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.made_twice"),
+    law: "`\${from}` makes `\${name}` here, and \${first} declares it too — a name a generator makes is a declaration, and a module holds one of a name",
+    help: "rename the one written, or have the generator name what it makes after what it marks",
+    witness: "use @w.gen.{gen}\n\n@gen\nexport type T = { k: int }\n",
+    golden: "p/src/b.av:3:1: error[declarations.made_twice]: `@w.gen` makes `V` here, and `src/a.av` declares it too — a name a generator makes is a declaration, and a module holds one of a name\n   |\n 3 | @gen\n   | ^^^^\n   |\n 4 | export type T = { k: int }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: rename the one written, or have the generator name what it makes after what it marks",
+    witness_entry: "src/b.av",
+    witness_files: {"src/a.av": "export type V = { b: int }\n"},
+    witness_beside: {
+        "@std.meta": "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n",
+        "@w.gen": "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n",
+    },
+    witness_made: "export type V = { a: int, b: int }\n",
+}
+
+/// A type's member is one fn for each instance it reaches, wherever its impls stand.
+@voice
+export const MEMBER_TWICE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.member_twice"),
+    law: "`\${owner}.\${name}` is declared twice — \${first} declares it already; a type's member is one fn for each instance it reaches",
+    help: "declare `\${name}` once among `\${owner}`'s impls, or rename one of them",
+    witness: "impl X { fn m() -> int { 2 } }\n",
+    golden: "p/src/b.av:1:1: error[declarations.member_twice]: `X.m` is declared twice — `src/a.av` declares it already; a type's member is one fn for each instance it reaches\n   |\n 1 | impl X { fn m() -> int { 2 } }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: declare `m` once among `X`'s impls, or rename one of them",
+    witness_entry: "src/b.av",
+    witness_files: {"src/a.av": "export type X = { v: int }\n\nimpl X {\n    fn m() -> int { 1 }\n}\n"},
+}
+
+/// A name stands once among its siblings: two of one name in one list say which of neither.
+@voice
+export const NAME_TWICE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.name_twice"),
+    law: "`\${name}` is given twice — a name stands once among its siblings",
+    help: "rename one of the two",
+    witness: "let f = (a: int, a: int) -> a\n",
+    golden: "witness.av:1:18: error[declarations.name_twice]: `a` is given twice — a name stands once among its siblings\n   |\n 1 | let f = (a: int, a: int) -> a\n   |                  ^\n  = help: rename one of the two",
+}
+
+/// A type parameter takes no name the language owns.
+@voice
+export const NAME_OWNED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.name_owned"),
+    law: "`\${name}` is the language's own type, and no type parameter takes its name",
+    help: "name the parameter otherwise — `T`",
+    witness: "fn f<int>(x: int) -> int { x }\n",
+    golden: "witness.av:1:6: error[declarations.name_owned]: `int` is the language's own type, and no type parameter takes its name\n   |\n 1 | fn f<int>(x: int) -> int { x }\n   |      ^^^\n  = help: name the parameter otherwise — `T`",
+}
+
+/// An enum is one of its variants.
+@voice
+export const ENUM_EMPTY: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.enum_empty"),
+    law: "`\${name}` declares no variant, so no value of it is ever made",
+    help: "declare a variant — `enum \${name} { First }`",
+    witness: "enum E {}\n",
+    golden: "p/src/b.av:1:1: error[declarations.enum_empty]: `E` declares no variant, so no value of it is ever made\n   |\n 1 | enum E {}\n   | ^^^^^^^^^\n  = help: declare a variant — `enum E { First }`",
+    witness_entry: "src/b.av",
+}
+
+/// A variant is read on its enum's name, where a `static fn` would be.
+@voice
+export const VARIANT_TAKEN: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.variant_taken"),
+    law: "`\${owner}.\${name}` is a variant of `\${owner}`, so a `static fn` of that name is never called",
+    help: "rename the `static fn`",
+    witness: "impl E { static fn a() -> int { 1 } }\n",
+    golden: "p/src/b.av:1:1: error[declarations.variant_taken]: `E.a` is a variant of `E`, so a `static fn` of that name is never called\n   |\n 1 | impl E { static fn a() -> int { 1 } }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: rename the `static fn`",
+    witness_entry: "src/b.av",
+    witness_files: {"src/a.av": "export enum E { a }\n"},
+}
+
+/// A test reads a private name its module declares once.
+@voice
+export const PRIVATE_APART: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.private_apart"),
+    law: "`\${name}` is private to each of \${files} in `\${module}`, so it names no one declaration",
+    help: "rename one of them, or `export` the one the module offers",
+    witness: "use util.{h}\n",
+    golden: "p/src/util/tests/c.av:1:1: error[declarations.private_apart]: `h` is private to each of `src/util/a.av` and `src/util/b.av` in `util`, so it names no one declaration\n   |\n 1 | use util.{h}\n   | ^^^^^^^^^^^^\n  = help: rename one of them, or `export` the one the module offers",
+    witness_entry: "src/util/tests/c.av",
+    witness_files: {"src/util/a.av": "fn h() -> int { 1 }\n", "src/util/b.av": "fn h() -> int { 2 }\n"},
+}
+
+/// A module is a file, or a directory of files.
+@voice
+export const MODULE_TWICE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.module_twice"),
+    law: "`\${module}` is both a file and a directory of files, so it names two modules",
+    help: "move the file into the directory, or rename one of the two",
+    witness: "use util.{f}\n",
+    golden: "p/src/b.av:1:1: error[declarations.module_twice]: `util` is both a file and a directory of files, so it names two modules\n   |\n 1 | use util.{f}\n   | ^^^^^^^^^^^^\n  = help: move the file into the directory, or rename one of the two",
+    witness_entry: "src/b.av",
+    witness_files: {"src/util.av": "export fn f() {}\n", "src/util/c.av": "export fn g() {}\n"},
+}
+
+/// A declaration stands at its file's top level.
+@voice
+export const NESTED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.nested"),
+    law: "a declaration stands at its file's top level, and this `\${kind}` stands in a body",
+    help: "move the `\${kind}` out to the top level",
+    witness: "fn f() -> int {\n    type P = { n: int }\n    1\n}\n",
+    golden: "witness.av:2:5: error[declarations.nested]: a declaration stands at its file's top level, and this `type` stands in a body\n   |\n 2 |     type P = { n: int }\n   |     ^^^^^^^^^^^^^^^^^^^\n  = help: move the `type` out to the top level",
+}
+
+/// An `impl` and a `trait` hold members alone.
+@voice
+export const MEMBER_NOT_FN: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.member_not_fn"),
+    law: "an `impl` or a `trait` holds `fn` declarations alone",
+    help: "declare a `fn`, or move this out of the block",
+    witness: "type C = { n: int }\nimpl C {\n    mut x = 1\n}\n",
+    golden: "witness.av:3:5: error[declarations.member_not_fn]: an `impl` or a `trait` holds `fn` declarations alone\n   |\n 3 |     mut x = 1\n   |     ^^^^^^^^^\n  = help: declare a `fn`, or move this out of the block",
+}
+
+/// `mut` and `static` say what a method is to its receiver.
+@voice
+export const RECEIVERLESS: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.receiverless"),
+    law: "`\${mark} fn` marks a method, and `\${name}` stands on no type",
+    help: "drop `\${mark}`, or declare `\${name}` in an `impl`",
+    fix: AvraVoiceFix {
+        description: "drop `static`",
+        edits: [AvraVoiceEdit { from: 0, to: 7, text: "" }],
+    },
+    witness: "static fn f() -> int { 1 }\n",
+    golden: "witness.av:1:1: error[declarations.receiverless]: `static fn` marks a method, and `f` stands on no type\n   |\n 1 | static fn f() -> int { 1 }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: drop `static`, or declare `f` in an `impl`",
+}
+
+/// A module file is read by others and run by none.
+@voice
+export const STATEMENT_APART: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.statement_apart"),
+    law: "a module file holds declarations, and only \${entry} runs statements",
+    help: "move it into a `fn`, or into the entry",
+    witness: "let loose = 1\n",
+    golden: "p/src/b.av:1:1: error[declarations.statement_apart]: a module file holds declarations, and only the entry `src/main.av` runs statements\n   |\n 1 | let loose = 1\n   | ^^^^^^^^^^^^^\n  = help: move it into a `fn`, or into the entry",
+    witness_entry: "src/b.av",
+    witness_files: {"src/main.av": "let x = 1\n"},
+    witness_manifests: {"p": "[package]\nname = \"p\"\nversion = \"0.1.0\"\n"},
+}
+
+/// An impl stands where its type or its trait is declared.
+@voice
+export const ORPHANED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.orphaned"),
+    law: "`impl \${what}` stands in the package that declares its type or its trait, and this one declares neither",
+    help: "declare a trait here and fill it for `\${type}`, or move the `impl` to that package",
+    witness: "impl int { fn double() -> int { 2 } }\n",
+    golden: "p/src/b.av:1:1: error[declarations.orphaned]: `impl int` stands in the package that declares its type or its trait, and this one declares neither\n   |\n 1 | impl int { fn double() -> int { 2 } }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: declare a trait here and fill it for `int`, or move the `impl` to that package",
+    witness_entry: "src/b.av",
+}
+
+/// An impl is for a type.
+@voice
+export const IMPL_UNSERVED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.impl_unserved"),
+    law: "`\${name}` names no type, so an `impl` for it serves nothing",
+    help: "declare `\${name}`, or `use` the module that exports it",
+    witness: "impl Nope { fn f() -> int { 1 } }\n",
+    golden: "witness.av:1:6: error[declarations.impl_unserved]: `Nope` names no type, so an `impl` for it serves nothing\n   |\n 1 | impl Nope { fn f() -> int { 1 } }\n   |      ^^^^\n  = help: declare `Nope`, or `use` the module that exports it",
+}
+
+/// An alias is another name of its type, never a type an impl is for.
+@voice
+export const IMPL_ALIASED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.impl_aliased"),
+    law: "`\${name}` is another name of `\${of}`, and an `impl` is written for the type itself",
+    help: "write the `impl` for `\${of}`",
+    fix: AvraVoiceFix {
+        description: "write `impl P`",
+        edits: [AvraVoiceEdit { from: 37, to: 38, text: "P" }],
+    },
+    witness: "type P = { x: int }\nalias Q = P\nimpl Q { fn m() -> int { 1 } }\n",
+    golden: "witness.av:3:6: error[declarations.impl_aliased]: `Q` is another name of `P`, and an `impl` is written for the type itself\n   |\n 3 | impl Q { fn m() -> int { 1 } }\n   |      ^\n  = help: write the `impl` for `P`",
+}
+
+/// An impl answers every member its trait leaves open.
+@voice
+export const IMPL_UNANSWERED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.impl_unanswered"),
+    law: "`impl \${trait} for \${type}` answers every member `\${trait}` leaves open, and writes no \${names}",
+    help: "write \${names} as `\${trait}` signs it",
+    witness: "trait T { fn make() -> int }\ntype P = { x: int }\nimpl T for P {}\n",
+    golden: "p/src/b.av:3:1: error[declarations.impl_unanswered]: `impl T for P` answers every member `T` leaves open, and writes no `make`\n   |\n 3 | impl T for P {}\n   | ^^^^^^^^^^^^^^^\n  = help: write `make` as `T` signs it",
+    witness_entry: "src/b.av",
+}
+
+/// An impl says a type for each parameter of its trait.
+@voice
+export const IMPL_ARITY: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.impl_arity"),
+    law: "`\${trait}` takes \${takes} type arguments, and this `impl` fills it with \${given}",
+    help: "fill it as it is declared, a type for each parameter: `impl \${whole} for \${type}`",
+    witness: "trait T<A> { fn m() -> int }\ntype P = { x: int }\nimpl T for P { fn m() -> int { 1 } }\n",
+    golden: "witness.av:3:6: error[declarations.impl_arity]: `T` takes 1 type arguments, and this `impl` fills it with 0\n   |\n 3 | impl T for P { fn m() -> int { 1 } }\n   |      ^\n  = help: fill it as it is declared, a type for each parameter: `impl T<A> for P`",
+}
+
+/// An impl of a trait holds that trait's members alone.
+@voice
+export const IMPL_EXTRA: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.impl_extra"),
+    law: "`\${name}` is no member of `\${trait}`, and an `impl … for` holds its trait's members alone",
+    help: "move `\${name}` to an `impl \${type}` of its own",
+    witness: "trait T { fn m() -> int }\ntype P = { x: int }\nimpl T for P {\n    fn m() -> int { 1 }\n    fn extra() -> int { 2 }\n}\n",
+    golden: "witness.av:5:5: error[declarations.impl_extra]: `extra` is no member of `T`, and an `impl … for` holds its trait's members alone\n   |\n 5 |     fn extra() -> int { 2 }\n   |     ^^^^^^^^^^^^^^^^^^^^^^^\n  = help: move `extra` to an `impl P` of its own",
+}
+
+/// A seat's default is written once: by the trait for every impl, or by the impl where its trait writes none.
+@voice
+export const IMPL_DEFAULTS: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.impl_defaults"),
+    law: "`\${seat}`'s default is `\${trait}.\${name}`'s to write — an impl's method takes its trait's",
+    help: "drop this default: `\${trait}.\${name}` writes the seat's for every impl",
+    witness: "trait T { fn a(n: int = 1) -> int }\ntype P = { x: int }\nimpl T for P { fn a(n: int = 2) -> int { n } }\n",
+    golden: "witness.av:3:30: error[declarations.impl_defaults]: `n`'s default is `T.a`'s to write — an impl's method takes its trait's\n   |\n 3 | impl T for P { fn a(n: int = 2) -> int { n } }\n   |                              ^\n  = help: drop this default: `T.a` writes the seat's for every impl",
+}
+
+/// What a trait promises of a receiver its impls keep.
+@voice
+export const IMPL_WRITES: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.impl_writes"),
+    law: "`\${name}` writes its receiver, and `\${trait}.\${name}` promises not to",
+    help: "declare `mut fn \${name}` in `\${trait}`, or write nothing here",
+    fix: AvraVoiceFix {
+        description: "drop `mut`",
+        edits: [AvraVoiceEdit { from: 61, to: 65, text: "" }],
+    },
+    witness: "trait T { fn a() -> int }\ntype P = { x: int }\nimpl T for P { mut fn a() -> int { 1 } }\n",
+    golden: "witness.av:3:16: error[declarations.impl_writes]: `a` writes its receiver, and `T.a` promises not to\n   |\n 3 | impl T for P { mut fn a() -> int { 1 } }\n   |                ^^^^^^^^^^^^^^^^^^^^^^^\n  = help: declare `mut fn a` in `T`, or write nothing here",
+}
+
+/// An impl's fn is signed as its trait signs it.
+@voice
+export const IMPL_UNWORN: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.impl_unworn"),
+    law: "`\${type}.\${name}` is not signed as its trait signs it — `\${trait}.\${name}` is `\${wants}` here",
+    help: "sign it `\${wants}`",
+    witness: "trait Show { fn show() -> int }\ntype P = { x: int }\nimpl Show for P { fn show() -> bool { true } }\n",
+    golden: "witness.av:3:19: error[declarations.impl_unworn]: `P.show` is not signed as its trait signs it — `Show.show` is `fn show() -> int` here\n   |\n 3 | impl Show for P { fn show() -> bool { true } }\n   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: sign it `fn show() -> int`",
+}
+
+/// A type the language owns keeps every method it answers: a fn beside a property of its name is another member.
+@voice
+export const IMPL_BUILTIN_MEMBER: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.impl_builtin_member"),
+    law: "`\${type}` answers `\${name}` already — an `impl` adds names to the language's own type and never changes one",
+    help: "give `\${name}` another name in the trait",
+    witness: "trait Of { static fn of() -> int }\nimpl Of for ptr { static fn of() -> int { 0 } }\n",
+    golden: "witness.av:2:19: error[declarations.impl_builtin_member]: `ptr` answers `of` already — an `impl` adds names to the language's own type and never changes one\n   |\n 2 | impl Of for ptr { static fn of() -> int { 0 } }\n   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: give `of` another name in the trait",
+}
+
+/// The refusal of a second export of `name`, which the file `first` exports already.
+export fn exported_twice(name: string, first: AvraSourceFile) -> AvraVoice { EXPORTED_TWICE.said({"name": name, "first": file_words(first)}) }
+
+/// The refusal of reading `name`, a type each of the files `files` of one module declares: it follows from the second's, which
+/// the module's own check says, and is said alone where a program over that module is built.
+export fn read_of_two(name: string, files: List<AvraSourceFile>) -> AvraVoice {
+    EXPORTED_TWICE.said({"name": name, "first": files.map(file_words).join(" and ")}) with { said: "`${name}` is declared by ${files.map(file_words).join(" and by ")} — an exported name is its module's one declaration, and which is read here cannot be told", cause: AvraCause.Follows }
+}
+
+/// The refusal of a `name` the generators of the module `from` make, which the file `first` declares already — the very
+/// file asking for it, `here`.
+export fn made_twice(from: AvraModulePath, name: string, first: AvraSourceFile, here: bool) -> AvraVoice {
+    MADE_TWICE
+        .said(
+            {
+                "from": from.shown(),
+                "name": name,
+                "first": if here { "this file" } else { file_words(first) },
+            },
+        )
+}
+
+/// The refusal of a private `name` beside the file `first`'s export of it.
+export fn private_beside_export(name: string, first: AvraSourceFile) -> AvraVoice {
+    PRIVATE_BESIDE_EXPORT.said({"name": name, "first": file_words(first)})
+}
+
+/// The refusal of `owner`'s member `name` declared again, which the file `first` declares already — this file, `here`.
+export fn member_twice(owner: string, name: string, first: AvraSourceFile, here: bool) -> AvraVoice {
+    MEMBER_TWICE
+        .said(
+            {
+                "owner": owner,
+                "name": name,
+                "first": if here { "this file" } else { file_words(first) },
+            },
+        )
+}
+
+/// The refusal of the member `name` an impl gives `owner`, a type of the package `package`, whose file `first` declares it.
+export fn member_taken(owner: string, name: string, package: string, first: AvraSourceFile?) -> AvraVoice {
+    MEMBER_TWICE.said({"owner": owner, "name": name, "first": if first == null { "`${package}`" } else { "${file_words(first!)} of `${package}`" }})
+}
+
+/// The file `f` as a refusal names it: a written file by its path, a companion by its file's and its generators' module.
+fn file_words(f: AvraSourceFile) -> string {
+    match f {
+        .Written(path) -> "`${path}`",
+        .Made(origin, from) -> "what `${from.shown()}` makes of `${origin}`",
+    }
+}
+
+/// The refusal of a test's read of `name`, which each of `files` keeps private in the module `module`.
+export fn private_apart(name: string, module: string, files: List<string>) -> AvraVoice {
+    PRIVATE_APART
+        .said({"name": name, "module": module, "files": files.map("`${it}`").join(" and ")})
+}
+
+/// The refusal of a `use` of `module`, a file and a directory both.
+export fn module_twice(module: string) -> AvraVoice { MODULE_TWICE.said({"module": module}) }
+
+/// The refusal of a run-time statement in a module file of a package whose program begins at `entry`; none for a library.
+export fn statement_apart(entry: string?) -> AvraVoice {
+    let words = if entry == null { "a program's entry" } else { "the entry `${entry!}`" }
+    STATEMENT_APART.said({"entry": words})
+}
+
+/// The refusal of an `impl` of the trait `t`, where it fills one, for the type `ty`, both another's.
+export fn orphaned(t: string?, ty: string) -> AvraVoice {
+    ORPHANED.said({"what": if t == null { ty } else { "${t!} for ${ty}" }, "type": ty})
+}
+
+/// A `once` answer is kept for the whole run, so it is of no call's arguments.
+@voice
+export const DECLARATIONS_ONCE_SEATED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.once_seated"),
+    law: "`once fn \${name}` answers one value for the whole run, and a seat would have each call ask for its own",
+    help: "drop its seats, or drop `once`",
+    witness: "once fn seed(n: int) -> string { \"s\" }\n",
+    golden: "witness.av:1:14: error[declarations.once_seated]: `once fn seed` answers one value for the whole run, and a seat would have each call ask for its own\n   |\n 1 | once fn seed(n: int) -> string { \"s\" }\n   |              ^^^^^^\n  = help: drop its seats, or drop `once`",
+}
+
+/// Why the `once fn` `name` takes a seat for nothing.
+export fn once_seated(name: string) -> AvraVoice { DECLARATIONS_ONCE_SEATED.said({"name": name}) }
+
+/// The compiler's laws of where a language feature stands.
+@voice
+export const PIECE_AWAY: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.piece_away"),
+    law: "`\${name}` is a language feature's `\${purpose}` in a file that is no feature's — each piece of a feature stands in the feature's own directory",
+    help: "move it into `src/features/\${home}/`",
+    witness: "use core.{lowering}\n\n@lowering\nfn bind() {}\n",
+    golden: "@std.avra/src/lowers.av:4:4: error[declarations.piece_away]: `bind` is a language feature's `lowering` in a file that is no feature's — each piece of a feature stands in the feature's own directory\n   |\n 4 | fn bind() {}\n   |    ^^^^\n  = help: move it into `src/features/<its feature>/`",
+    witness_entry: "src/lowers.av",
+    witness_package: "@std.avra",
+    witness_files: {"src/core.av": "export fn feature_rule() {}\n\n@feature_rule\nexport fn lowering() {}\n"},
+}
+
+@voice
+export const PIECE_HOME: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.piece_home"),
+    law: "`\${name}` stands in `\${stage}.av` no more — a piece named here is one still waiting there",
+    help: "take it out of `in_\${stage}` here",
+    witness: "use core.{owed, piece}\n\nowed in_lowers {\n    piece bind {}\n}\n",
+    golden: "@std.avra/src/placement_owed.av:4:11: error[declarations.piece_home]: `bind` stands in `lowers.av` no more — a piece named here is one still waiting there\n   |\n 4 |     piece bind {}\n   |           ^^^^\n  = help: take it out of `in_lowers` here",
+    witness_entry: "src/placement_owed.av",
+    witness_package: "@std.avra",
+    witness_files: {"src/core.av": "export component piece { name: string }\n\nexport component owed {\n    name: string\n    pieces: List<piece>\n}\n"},
+}
+
+@voice
+export const PIECE_CROSSED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("declarations.piece_crossed"),
+    law: "the feature `\${home}` reads the feature `\${other}`, and a feature reads only the core",
+    help: "move what both read into the core",
+    witness: "use features.b.mod.{x}\n\nfn y() -> int { x() }\n",
+    golden: "@std.avra/src/features/a/mod.av:1:1: error[declarations.piece_crossed]: the feature `a` reads the feature `b`, and a feature reads only the core\n   |\n 1 | use features.b.mod.{x}\n   | ^^^^^^^^^^^^^^^^^^^^^^\n  = help: move what both read into the core",
+    witness_entry: "src/features/a/mod.av",
+    witness_package: "@std.avra",
+    witness_files: {"src/features/b/mod.av": "export fn x() -> int { 1 }\n"},
+}
+
+/// What is owed is what still breaks a law, so the list of it only shrinks.
+@voice
+export const OWED_NOTHING: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("owed.nothing"),
+    law: "`owed.toml` lists `\${name}` under `\${law}`, and nothing of that name in this package breaks it",
+    help: "take `\${name}` off the list: it only shrinks",
+    witness: "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    golden: "p/avra.toml:1:1: error[owed.nothing]: `owed.toml` lists `homes` under `annotations.map_whole`, and nothing of that name in this package breaks it\n   |\n 1 | [package]\n   | ^\n  = help: take `homes` off the list: it only shrinks",
+    witness_entry: "avra.toml",
+    witness_files: {"src/main.av": "let x = 1\n", "owed.toml": "[annotations]\nmap_whole = [\"homes\"]\n"},
+}
+
+/// Why `name`, listed as owed under the law `law`, is refused.
+export fn owed_nothing(name: string, law: string) -> AvraVoice { OWED_NOTHING.said({"name": name, "law": law}) }

@@ -1,0 +1,253 @@
+//! THE EXTERN LAWS, READ: each `extern fn` a file declares, by the types it is written with, held to what C reads — or to
+//! the runtime's own row where it names one. What a value crosses as is the kind lowering emits it by (`crossing_kind`), what
+//! box it is its layout's, and whether C reads or makes one its type's own column (`AvraInC`): nothing is told here again.
+//!
+//! COST: one read and one layout of each written type of each `extern fn`, one probe of the runtime's index, and one probe
+//! of the width words a written type.
+use @std.ir.{Box, Layout, RtKind, RtSig, rt_index}
+use @std.syntax.{FN, NULLABLE, SyntaxType}
+use avra.{
+    AvraFn_,
+    AvraParam,
+    AvraPrimary,
+    AvraTy,
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_ty,
+}
+use feature.{AvraInC}
+use features.externs.voices.{
+    extern_answer,
+    extern_cell,
+    extern_row,
+    extern_seat,
+    extern_taken,
+    extern_unclosed,
+    extern_value,
+    extern_width,
+}
+use features.externs.resources.{handled}
+use features.externs.reserved.{link_owner}
+use items.{AvraVoice, avra_shown, avra_spelled}
+use laws.{AvraFault, in_mark, law, read_alone}
+use layouts.{WIDTHS, avra_layout, avra_seats, language_in_c}
+use lowers.{crossing_kind, enclosing}
+use types.{AvraTypedFile}
+
+/// The `extern fn` at `e` of `t`: each seat and answer C, or the runtime's own row, does not carry.
+@law(parse_avra_rule_id_fn_)
+fn extern_uncrossed(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let f = AvraFn_ { tree: t.meant.tree, at: e }
+    if f.external() == null { [] } else { t.extern_refused(f) }
+}
+
+/// The host fn at `e` of `t`, an `extern fn` with a body, whose name a link has already: said at the name.
+@law(parse_avra_rule_id_fn_)
+fn host_fn_taken(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let f = AvraFn_ { tree: t.meant.tree, at: e }
+    if f.external() == null || f.block() == null { return [] }
+    let name? = f.word() else { return [] }
+    let owner? = link_owner(name.written()) else { return [] }
+    [AvraFault { at: name.at, voice: extern_taken(name.written(), owner) }]
+}
+
+/// The name at `e` of `t`, an `extern fn`'s read as a value: C defines what it names, so no fn of this program stands there.
+@law(parse_avra_rule_id_primary)
+fn extern_valued(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let name? = AvraPrimary { tree: tree, at: e }.name() else { return [] }
+    if t.defines(e) || !read_alone(tree, e) { return [] }
+    let scheme? = t.seen.signature((t.head)(name)) else { return [] }
+    if !scheme.foreign || in_mark(tree, e) { return [] }
+    [AvraFault { at: e, voice: extern_value(name, avra_seats(scheme.ty).map(avra_shown)) }]
+}
+
+/// The type written at `e` of `t`, a width where C reads nothing.
+@law(parse_avra_rule_id_ty)
+fn width_astray(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let w? = width_of(AvraTy { tree: t.meant.tree, at: e }) else { return [] }
+    if t.crosses_at(e) { [] } else { [AvraFault { at: e, voice: extern_width(w, WIDTHS.get(w)!.carries) }] }
+}
+
+impl AvraTypedFile {
+    /// What the `extern fn` `f` breaks.
+    fn extern_refused(f: AvraFn_) -> List<AvraFault> {
+        let name = f.word()?.written() ?? ""
+        let row = if f.block() == null { rt_index().get(name) } else { null }
+        if row != null { return self.row_refused(f, name, row!) }
+        let seats = [r! for p in f.param() for r in [self.seat_refused(p, name)] if r != null]
+        let written? = f.ty() else { return seats }
+        let t = self.typed.type_at(written.at)
+        let open = self.unclosed(t)
+        if open != null { return seats.concat([AvraFault { at: written.at, voice: open! }]) }
+        if self.answers(t, f.block() != null) { seats } else { seats.concat([AvraFault { at: written.at, voice: extern_answer(name, avra_shown(t)) }]) }
+    }
+
+    /// Why the seat `p` of the `extern fn` `name` crosses to C in no way; none where it crosses.
+    fn seat_refused(p: AvraParam, name: string) -> AvraFault? {
+        let written? = p.ty() else { return null }
+        let t = self.typed.type_at(written.at)
+        let seat = p.bound()?.written() ?? ""
+        let open = self.unclosed(t)
+        if open != null { return AvraFault { at: written.at, voice: open! } }
+        if handled(t) != null && t.head() == NULLABLE || !self.crosses(t) { return AvraFault { at: written.at, voice: extern_seat(seat, name, avra_shown(t)) } }
+        let sized = width_of(written) != null || self.addressed(present(t))
+        if p.writes() == null || sized { null } else { AvraFault { at: written.at, voice: extern_cell(seat, name, avra_shown(t)) } }
+    }
+
+    /// Why a `Handle<R>` of type `t` is closed by nothing: `R` names no closer. None for any other type.
+    fn unclosed(t: SyntaxType) -> AvraVoice? {
+        let of? = handled(t) else { return null }
+        let head = of.head()
+        if head != null && self.seen.any(head!, it.type_marks.resource != null) { null } else { extern_unclosed(avra_shown(of)) }
+    }
+
+    /// What `f`, declaring the runtime's own fn `row`, says of it that the runtime does not. Text it answers is octets too: one
+    /// box, read by its header.
+    fn row_refused(f: AvraFn_, name: string, row: RtSig) -> List<AvraFault> {
+        let seats = f.param()
+        if seats.length != row.params.length {
+            return [
+                AvraFault {
+                    at: f.word()?.at ?? f.at,
+                    voice: extern_row(name, "takes ${counted(row.params.length)}", counted(seats.length)),
+                },
+            ]
+        }
+        let wrong = [AvraFault {
+            at: w!.at,
+            voice: extern_row(
+                name,
+                "its seat `${p.bound()?.written() ?? ""}` takes ${boxed(row.params[i], row.boxes.get(i) ?? Box.Any)}",
+                "`${avra_shown(t)}`",
+            ),
+        } for i, p in seats for w in [p.ty()] if w != null for t in [self.typed.type_at(w!.at)] if p.writes() == null && !self.rides(t, row.params[i], row.boxes.get(i) ?? Box.Any)]
+        let written? = f.ty() else { return wrong }
+        let t = self.typed.type_at(written.at)
+        if self.row_answers(present(t), row) {
+            wrong
+        } else {
+            wrong
+                .concat(
+                    [
+                        AvraFault {
+                            at: written.at,
+                            voice: extern_row(
+                                name,
+                                "answers ${boxed(row.ret, row.answer)}",
+                                "`${avra_shown(t)}`",
+                            ),
+                        },
+                    ],
+                )
+        }
+    }
+
+    /// Whether `t`, or nothing, is what the runtime's `row` answers.
+    fn row_answers(t: SyntaxType, row: RtSig) -> bool {
+        self.nothing(t) ||
+            self.rides(t, row.ret, row.answer) ||
+            row.answer is .Text && self.rides(t, row.ret, Box.Bytes)
+    }
+
+    /// Whether a value of `t`, which none may be absent, rides the runtime's `kind` holding a `box`: a bare address may be
+    /// any box's, and a box only of the kind it is.
+    fn rides(t: SyntaxType, kind: RtKind, box: Box) -> bool {
+        let l? = self.layout_in(t) else { return t.is_param() }
+        if self.seen_through(t).head() == NULLABLE { return false }
+        let own = l.rt_kind()
+        match kind {
+            .I64 or .I32 or .U32 -> own == RtKind.I64,
+            .F64 or .Void -> own == kind,
+            .Ptr -> l is .Bare || holds(l, box),
+        }
+    }
+
+    /// `t` through each name it wears.
+    fn seen_through(t: SyntaxType) -> SyntaxType { self.seen.laying().seen(t) }
+
+    /// How a value of `t` lies.
+    fn layout_in(t: SyntaxType) -> Layout? { avra_layout(t, self.seen.laying()) }
+
+    /// Whether `t` is the type nothing answers.
+    fn nothing(t: SyntaxType) -> bool { self.layout_in(t)?.rt_kind() == RtKind.Void }
+
+    /// Whether a value of `t` is a bare address.
+    fn addressed(t: SyntaxType) -> bool {
+        let l? = self.layout_in(t) else { return false }
+        l is .Bare
+    }
+
+    /// What C does with a value of `t`: what its type says, a tag alone being a word it reads and makes.
+    fn in_c(t: SyntaxType) -> AvraInC {
+        let h? = present(self.seen_through(t)).head() else { return AvraInC.Unread }
+        if self.seen.listed(h) { AvraInC.Made } else { language_in_c(h) }
+    }
+
+    /// Whether C reads a value of `t`: one that crosses as one word, of a type C reads — or a fn of nothing else, answering
+    /// no address, since a task cancelled inside one answers zero.
+    fn crosses(t: SyntaxType) -> bool {
+        if t.is_param() { return true }
+        let s = self.seen_through(t)
+        if s.head() == FN {
+            return s.args().all((a) -> self.nothing(a) || self.crosses(a)) &&
+                !self.addressed(s.args().last()!)
+        }
+        !(self.in_c(t) is .Unread) && crossing_kind(t, self.seen.laying()) != null
+    }
+
+    /// Whether C, or where `hosted` this program for its host, makes a value of `t`, or answers nothing.
+    fn answers(t: SyntaxType, hosted: bool) -> bool { t.is_param() || self.nothing(t) || self.crosses(t) && (hosted || self.in_c(t) is .Made) }
+
+    /// Whether the written type at `e` stands in an `extern fn`'s head, whose seats and answer are held whole.
+    fn crosses_at(e: int) -> bool {
+        let tree = self.meant.tree
+        let around = enclosing(tree, e)
+        let f? = around.find_index((h) -> tree.rule_of(h) == parse_avra_rule_id_fn_) else { return false }
+        !around.take(f).any((h) -> tree.rule_of(h) == parse_avra_rule_id_block) &&
+            AvraFn_ { tree: tree, at: around[f] }.external() != null
+    }
+}
+
+/// `t` where it is present: what a nullable holds, else itself.
+fn present(t: SyntaxType) -> SyntaxType { if t.head() == NULLABLE { t.args()[0] } else { t } }
+
+/// Whether what lies as `l` is the runtime's `box`.
+fn holds(l: Layout, box: Box) -> bool {
+    match l {
+        .Boxed(kind) -> match box {
+            .Any -> true,
+            .Text -> kind is .Text,
+            .Bytes -> kind is .Bytes,
+            .List -> kind is .List,
+            .Map -> kind is .Map,
+        },
+        .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+    }
+}
+
+/// The width `t` is written as; none where it writes none.
+fn width_of(t: AvraTy) -> string? {
+    let word? = avra_spelled(t.tree, t.at).word() else { return null }
+    if WIDTHS.has(word) { word } else { null }
+}
+
+/// `n` seats, in words.
+export fn counted(n: int) -> string { if n == 1 { "1 seat" } else { "${n} seats" } }
+
+/// What a value of `kind` holding a `box` is, in words.
+fn boxed(kind: RtKind, box: Box) -> string {
+    match kind {
+        .I64 or .I32 or .U32 -> "a word",
+        .F64 -> "a `float`",
+        .Void -> "nothing",
+        .Ptr -> match box {
+            .Any -> "an address",
+            .Text -> "text",
+            .Bytes -> "octets",
+            .List -> "a list",
+            .Map -> "a map",
+        },
+    }
+}

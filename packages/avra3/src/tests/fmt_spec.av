@@ -1,0 +1,198 @@
+// avra3 fmt: the words of its line, and what it does to files — tells one that differs, writes it, and never touches one
+// that does not parse.
+use commands.fmt.{fmt, fmt_asked_of}
+use fmt_voices.{FMT_NO_SOURCE, FMT_ONE_OF_TWO, FMT_VOICES, fmt_told}
+use formatted.{FmtMode, FmtReport, formatted_at}
+use @std.cli.{cli, parse}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{make_dirs, read_text, removed_tree, this_process, write_text}
+use @std.process.{exit}
+use @std.avra.voices.{AvraVoiceRow}
+use @std.test.{same}
+
+fn fmt_app() -> cli {
+    cli {
+        name: "avra3"
+        version: "0"
+        commands: [fmt]
+    }
+}
+
+fn mode_name(m: FmtMode) -> string { match m { .Say -> "say", .Check -> "check", .Write -> "write" } }
+
+fn answer(words: List<string>) -> string {
+    let p = parse(fmt_app(), ["fmt"].concat(words)) catch e -> { return "refused ${e.describe().message}" }
+    match fmt_asked_of(p) {
+        .Ok(a) -> "${mode_name(a.mode)} ${a.paths.map(it.of()).join(",")}",
+        .Err(why) -> "refused ${why}",
+    }
+}
+
+const RAGGED: string = "fn  twice( n:int )->int { n*2 }\n"
+
+const CANONICAL: string = "fn twice(n: int) -> int { n * 2 }\n"
+
+const BROKEN: string = "fn twice(n: int -> int { n * 2 }\n"
+
+/// `text` as the one source of a directory of its own, `seen` over it, and the directory gone after.
+fn over(text: string, seen: fn(string) -> string) -> string {
+    let dir = "/tmp/avra3-fmt-spec-${this_process()}"
+    let _ = make_dirs(dir) catch ""
+    let _ = write_text("${dir}/one.av", text) catch ""
+    let answer = seen(dir)
+    let _ = removed_tree(dir)
+    answer
+}
+
+fn told(dir: string, mode: FmtMode) -> FmtReport { formatted_in(dir, dir, mode) }
+
+/// What a format of `path`, seen from `dir`, reports; the refusal of its line alone where it is refused.
+fn formatted_in(dir: string, path: string, mode: FmtMode) -> FmtReport {
+    formatted_at([path], dir, mode, "/none", () -> memory_store(), definitions()) catch why -> FmtReport {
+        files: 0,
+        texts: [],
+        differs: [],
+        refused: [why],
+    }
+}
+
+/// `seen` over a directory of two packages of one name, a ragged source in each, and the directory gone after.
+fn over_twins(seen: fn(string) -> string) -> string {
+    let dir = "/tmp/avra3-fmt-twins-${this_process()}"
+    for w in ["one", "two"] {
+        let _ = make_dirs("${dir}/${w}") catch ""
+        let _ = write_text(
+            "${dir}/${w}/avra.toml",
+            "[package]\nname = \"twin\"\nversion = \"0.0.1\"\n",
+        ) catch ""
+        let _ = write_text("${dir}/${w}/a.av", "fn  ${w}( )->int { 1 }\n") catch ""
+    }
+    let answer = seen(dir)
+    let _ = removed_tree(dir)
+    answer
+}
+
+/// More rounds than any format here is dealt: one that comes to them would not end.
+const ENDLESS: int = 8
+
+/// How many rounds a format of `path`, seen from `dir`, works: each opens the store and keeps there what it held, under a
+/// name of its own. A format that would not end stops the run, red, where it comes to `ENDLESS`.
+fn rounds(dir: string, path: string) -> int {
+    let opened = Cell.new(0)
+    let _ = formatted_at(
+        [path],
+        dir,
+        .Check,
+        "/none",
+        () -> {
+            opened.set(opened.get() + 1)
+            if opened.get() == ENDLESS { exit(.Code(1)) }
+            memory_store()
+        },
+        definitions(),
+    )
+    opened.get()
+}
+
+/// What the witness of the row `r` draws: its line, over a directory holding `one.av` alone.
+fn drawn(r: AvraVoiceRow) -> string {
+    let p = parse(fmt_app(), ["fmt"].concat(r.witness.split(" "))) catch e -> { return e.describe().message }
+    let ask = fmt_asked_of(p) catch why -> { return why }
+    over(
+        RAGGED,
+        (dir) -> formatted_in(dir, "${dir}/${ask.paths[0].of()}", ask.mode)
+            .refused
+            .join("; ")
+            .replace("${dir}/", ""),
+    )
+}
+
+spec "avra3 fmt words" {
+    then "paths, and one of what to do with them" {
+        same(
+            [answer(["a", "b.av"]), answer(["a", "--check"]), answer(["--write", "a"])].join(" | "),
+            "say a,b.av | check a | write a",
+        )
+    }
+    then "telling and writing at once is refused" {
+        same(answer(["a", "--check", "--write"]), "refused ${fmt_told(FMT_ONE_OF_TWO, "")}")
+    }
+}
+
+spec "avra3 fmt over files" {
+    then "a check tells a file that differs and leaves it" {
+        same(
+            over(
+                RAGGED,
+                (dir) -> "${told(dir, .Check).differs.join(",")} ${told(dir, .Check).status(.Check)} ${(read_text("${dir}/one.av") catch "") == RAGGED}",
+            ),
+            "one.av 1 true",
+        )
+    }
+    then "a write writes it, and then nothing differs" {
+        same(
+            over(
+                RAGGED,
+                (dir) -> "${told(dir, .Write).status(.Write)} ${(read_text("${dir}/one.av") catch "") == CANONICAL} ${told(dir, .Check).status(.Check)}",
+            ),
+            "0 true 0",
+        )
+    }
+    then "a path written with a slash too many is the file it names, read once" {
+        same(
+            over(
+                RAGGED,
+                (dir) -> "${formatted_in(dir, "${dir}//one.av", .Check).differs.join(",")} ${formatted_in(dir, "${dir}/../${dir.split("/").last()!}/one.av", .Check).files}",
+            ),
+            "one.av 1",
+        )
+    }
+    then "one that does not parse is told where, once, and never written" {
+        same(
+            over(
+                BROKEN,
+                (dir) -> {
+                    let r = told(dir, .Write)
+                    "${r.refused.length} ${r.refused[0].contains("one.av:1:")} ${r.status(.Write)} ${(read_text("${dir}/one.av") catch "") == BROKEN}"
+                },
+            ),
+            "1 true 1 true",
+        )
+    }
+    then "two packages of one name are each read and written where they stand" {
+        same(
+            over_twins(
+                (dir) -> {
+                    let r = told(dir, .Write)
+                    let texts = [read_text("${dir}/${w}/a.av") catch "" for w in ["one", "two"]]
+                    "${r.differs.length} ${r.refused.length} ${texts.join("")}"
+                },
+            ),
+            "2 0 fn one() -> int { 1 }\nfn two() -> int { 1 }\n",
+        )
+    }
+    then "it ends, whatever its path: a store is opened, and written, once for each package of the name the most share" {
+        same(
+            over_twins(
+                (dir) -> [rounds(dir, p) for p in [dir, "${dir}//", "${dir}//one/a.av", "${dir}/two/../one//a.av"]]
+                    .map("${it}")
+                    .join(" "),
+            ),
+            "2 2 1 1",
+        )
+    }
+    then "each refusal of its own is a row, told as its golden says" {
+        same(
+            [r.kind.word for r in FMT_VOICES if fmt_told(r, r.witness.split(" ")[0]) != r.golden]
+                .join(", "),
+            "",
+        )
+    }
+    then "the witness of a line's refusal draws it, and nothing else" {
+        same(
+            [drawn(r) for r in [FMT_ONE_OF_TWO, FMT_NO_SOURCE]].join("\n"),
+            [FMT_ONE_OF_TWO.golden, FMT_NO_SOURCE.golden].join("\n"),
+        )
+    }
+}

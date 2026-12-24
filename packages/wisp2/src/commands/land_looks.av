@@ -1,0 +1,175 @@
+//! WHAT A LANDING LOOKS AT AGAIN, WHICH THE NEXT ONE ANSWERS FOR. A file that was green over all its run finds is told and not run
+//! (`remote/spec_key.av`), and one in so many is run all the same, so that a verdict which turns on what no key holds is found.
+//! No landing waits for those: its row tells them green, and they are run once the trunk has moved, beside the put and the table.
+//!
+//! WHAT THEY CAME TO is a line a file in the main checkout, the last one of a file standing. A red one refuses the next landing by
+//! its name, until it is green over the trunk or over the tree that lands, or a line says why:
+//! `Look: <package> <file> | <why>`. One that was never run is said as that, is no green, and is owed until it has run,
+//! whatever lands meanwhile.
+use @std.io.{text_at}
+use @std.path.{joined_path}
+use remote.round.{is_verdict}
+use remote.spec_key.{SpecLook, look_told}
+use runs.commit.{WispTree}
+use runs.unkept.{added_or_told, kept_or_told}
+use runs.verdict.{SpecRun}
+use runs.workload.{WispPath}
+
+/// Where a row leaves the files it put off, from its tree's root, a line each.
+const PUT_OFF: WispPath = "build/remote/looks.off"
+
+/// Where what the looks came to stands, from the main checkout's root.
+const LOOKS: WispPath = "build/remote/looks"
+
+/// What a line says of a file.
+export enum LookWord {
+    /// It is still to be run.
+    Owed
+    /// It was green over the trunk.
+    Green
+    /// It was red over the trunk, or over the trunk before.
+    Red
+    /// It was green over a tree that is not the trunk's yet.
+    Mended
+    /// Nothing more is asked of it: a landing said why it was red, or the trunk has no such file.
+    Passed
+}
+
+const WORDS: List<LookWord> = [.Owed, .Green, .Red, .Mended, .Passed]
+
+impl LookWord {
+    fn told() -> string {
+        match self {
+            .Owed -> "owed",
+            .Green -> "green",
+            .Red -> "red",
+            .Mended -> "mended",
+            .Passed -> "passed",
+        }
+    }
+}
+
+/// What came of one file over the files `tree`.
+export type LandLook = { word: LookWord, tree: WispTree, of: SpecLook }
+
+impl LandLook {
+    fn line() -> string { "${self.word.told()} ${self.tree.of} ${self.of.told()}\n" }
+}
+
+/// The look that `line` says; none where it says none.
+fn look_in(line: string) -> LandLook? {
+    let words = line.split(" ")
+    if words.length < 4 { return null }
+    let word? = WORDS.find(it.told() == words[0]) else { return null }
+    let of? = look_told(words.drop(2).join(" ")) else { return null }
+    LandLook { word: word, tree: WispTree(words[1]), of: of }
+}
+
+/// All that was said of the files looked at again, the last one last.
+export type LandLooks = { said: List<LandLook> }
+
+/// What `text` says.
+export fn looks_in(text: string) -> LandLooks {
+    LandLooks { said: [l! for l in text.split("\n").map(look_in(it)) if l != null] }
+}
+
+impl LandLooks {
+    /// The files whose last word over the trunk is `word`, in the order they were first told of.
+    fn standing(word: LookWord) -> List<SpecLook> {
+        mut last: Map<string, LandLook> = {}
+        for l in self.said { if !(l.word is .Mended) { last.set(l.of.told(), l) } }
+        last.values().filter(it.word == word).map(it.of)
+    }
+
+    /// The red files that neither the files `tip` have green nor a line of `messages` says why of.
+    fn refused(tip: WispTree, messages: string) -> List<SpecLook> {
+        let why = explained(messages)
+        self.standing(.Red).filter((f) -> !self.is_mended(f, tip) && !why.contains(f.told()))
+    }
+
+    /// Those of `came`, what a run came to that began when `begun` lines were said, that still tell of the trunk: a file owed anew
+    /// since then is owed by a later one, whose own run is still to come.
+    fn still(begun: int, came: List<LandLook>) -> List<LandLook> {
+        let anew = self.said.drop(begun).filter(it.word is .Owed).map(it.of)
+        came.filter((l) -> l.word is .Red || !anew.contains(l.of))
+    }
+
+    fn is_mended(file: SpecLook, tip: WispTree) -> bool { self.said.any((l) -> l.word is .Mended && l.of == file && l.tree == tip) }
+
+    /// What is said as the files `tip`, landed with the words `messages`, become the trunk's, whose row put `off` some: each of those is
+    /// owed, and so is each red one they mended. One that `messages` say why of is let past, and any other stays red.
+    fn landed(tip: WispTree, messages: string, off: List<SpecLook>) -> List<LandLook> {
+        let red = self.standing(.Red)
+        let mended = red.filter((f) -> self.is_mended(f, tip))
+        let why = explained(messages)
+        [LandLook { word: .Passed, tree: tip, of: f } for f in red if !mended.contains(f) && why.contains(f.told())]
+            .concat([LandLook { word: .Owed, tree: tip, of: f } for f in mended.concat(off).distinct()])
+    }
+}
+
+/// How a line of a commit's message begins that says why a file looked at again was red.
+const LOOK = "Look:"
+
+/// The files that the `Look:` lines among `messages` say why of, each as it is told.
+fn explained(messages: string) -> List<string> {
+    let parts = [l.trim().substring(LOOK.length, l.trim().length).split(" | ").map(it.trim()) for l in messages.split("\n") if l.trim().starts_with(LOOK)]
+    [p[0] for p in parts if p.length > 1 && !p[1].is_empty()]
+}
+
+/// Why nothing lands on a trunk whose files `red` were; empty where none was.
+export fn looks_refusal(red: List<SpecLook>) -> string {
+    if red.is_empty() { return "" }
+    let each = ["    ${f.told()}: green over all it reads, and red as it was looked at again\n        ${LOOK} ${f.told()} | <why>" for f in red]
+    "${red.length} FILE(S) OF THE TRUNK ANSWER BOTH WAYS OVER ONE TREE, SO NOTHING LANDS ON IT:\n${each.join("\n")}\n    each is paid by that line in what lands, or by `wisp2 land <task> --looks` where it comes out green: on the trunk checkout, or in the tree that mends it"
+}
+
+/// What is said of the files `owed`, which `begins` has run apart from this; nothing where there are none.
+export fn unlooked_told(owed: List<SpecLook>, begins: fn() -> string) -> string {
+    if owed.is_empty() { return "" }
+    "!! ${owed.length} FILE(S) WERE NOT LOOKED AT AGAIN YET, so nobody knows that they are green still: ${owed.map(it.told()).join(", ")}; ${begins()}"
+}
+
+/// What the runs `runs` of `package` over the files `tree` came to, where those are the `trunk`'s or a tree's that would mend it, `err`
+/// being what each said on its error stream. One that is no verdict of its file, as where the runner had no memory for it, says
+/// nothing, and so its file is owed as before.
+export fn looked(
+    package: string,
+    runs: List<SpecRun>,
+    tree: WispTree,
+    trunk: bool,
+    err: fn(SpecRun) -> string,
+) -> List<LandLook> {
+    let green = if trunk { LookWord.Green } else { LookWord.Mended }
+    [LandLook {
+        word: if r.verdict.is_green() { green } else { .Red },
+        tree: tree,
+        of: SpecLook { package: package, file: r.file },
+    } for r in runs if is_verdict(r, err(r)) && (trunk || r.verdict.is_green())]
+}
+
+/// The files `asked`, by their package.
+export fn by_package(asked: List<SpecLook>) -> Map<string, List<string>> {
+    mut all: Map<string, List<string>> = {}
+    for f in asked { all.set(f.package, (all.get(f.package) ?? []).concat([f.file])) }
+    all
+}
+
+/// The files `off` left in the tree at `root` by its row.
+export fn put_off_at(root: WispPath, off: List<SpecLook>) { let _ = kept_or_told(joined_path(root, PUT_OFF), off.map("${it.told()}\n").join("")) }
+
+/// Those the row of the tree at `root` left.
+export fn put_off_in(root: WispPath) -> List<SpecLook> {
+    let lines = (text_at(joined_path(root, PUT_OFF)) ?? "").split("\n")
+    [f! for f in lines.map(look_told(it)) if f != null]
+}
+
+/// All that was said in the main checkout `main`.
+export fn looks_at(main: WispPath) -> LandLooks { looks_in(text_at(joined_path(main, LOOKS)) ?? "") }
+
+/// `looks` said there.
+export fn looks_said(main: WispPath, looks: List<LandLook>) {
+    if !looks.is_empty() { let _ = added_or_told(joined_path(main, LOOKS), looks.map(it.line()).join("")) }
+}
+
+/// The lock of whoever looks, from there.
+export fn looks_lock(main: WispPath) -> WispPath { joined_path(main, "${LOOKS}.lock") }

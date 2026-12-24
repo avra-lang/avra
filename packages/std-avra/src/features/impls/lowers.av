@@ -1,0 +1,91 @@
+//! WHAT AN IMPL LOWERS TO: whose methods and statics its type answers, and the units each is lowered as.
+use @std.ir.{Reg}
+use @std.syntax.{SyntaxHead, SyntaxLowered}
+use avra.{AvraBlock, AvraFn_}
+use calls.{AvraCallSite}
+use items.{AvraVoice, avra_spelled}
+use lowers.{AvraLowering, AvraSiting, lowering, resolving}
+
+/// An `impl`'s sites, its methods' under its type's name.
+@resolving("methods")
+fn methods_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    cx.owned_by(e, args).sites_within(e, at)
+}
+
+/// A trait's sites: its `static fn`s', under its name.
+@resolving("statics")
+fn statics_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    let inner = cx.owned_by(e, args)
+    [c for s in cx.statics_in(args[0]).concat(cx.defaults_in(args[0])) for c in inner.sites_within(s, at)]
+}
+
+/// Every member of a type the language owns that is one runtime row.
+/// `self`: the seat the method's subject stands in.
+@lowering
+fn selfish(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
+    cx.receiver_now() ?? cx.refuse(e, selfless())
+}
+
+/// An `impl`: each fn in its block lowered as a method of the type it is for.
+@lowering
+fn methods(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let inner = cx.owned_by(e, args)
+    for n in cx.nodes(args[0]) { let _ = inner.lowered(n) }
+    null
+}
+
+/// A trait: each `static fn` it declares, lowered under the trait's name; each default it writes, filed as a generic over
+/// the `Self` of each type that takes it; and every fn's seat defaults, filed under the trait's name, for a call to run.
+@lowering
+fn statics(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let inner = cx.owned_by(e, args)
+    for s in cx.statics_in(args[0]).concat(cx.defaults_in(args[0])) { let _ = inner.lowered(s) }
+    for f in inner.unfiled_in(args[0]) { inner.defaults_filed(inner.filing(f.word()!.written()), f.param().map(it.at)) }
+    null
+}
+
+/// `self` stands inside a method.
+fn selfless() -> AvraVoice {
+    AvraVoice {
+        said: "`self` is read only inside a method — an `impl`'s fn",
+        help: "move the fn into an `impl`, or pass the value in as a parameter",
+    }
+}
+
+export impl AvraLowering {
+    /// The head an `impl` whose type is written first at `named` is for, the name read as this file reads it; none where
+    /// it names none.
+    fn impl_owner(named: List<int>) -> SyntaxHead? {
+        let at? = named.first() else { return null }
+        let written? = avra_spelled(self.file.meant.tree, at).head() else { return null }
+        self.head(written.name())
+    }
+
+    /// Whether a node under `e` stands outside the quote's text: a hole.
+    /// This context inside the impl or trait `e`, whose lowering's `args` are its body, then the names its owner
+    /// may be written by — the first standing for it.
+    fn owned_by(e: int, args: List<SyntaxLowered>) -> AvraLowering {
+        self with { impl_at: e, impl_head: self.impl_owner([n for a in args.drop(1) for n in self.nodes(a)]) }
+    }
+
+    /// The `static fn` statements of the block `body` stands for.
+    fn statics_in(body: SyntaxLowered) -> List<int> {
+        [s.at for b in self.nodes(body) for s in AvraBlock { tree: self.file.meant.tree, at: b }.stmt() if s.decl()?.fn_()?.statically() != null]
+    }
+
+    /// The fns of the block `body` stands for that are no unit of their own: a trait's, whose seats' defaults are the
+    /// trait's, whatever type a call reaches.
+    fn unfiled_in(body: SyntaxLowered) -> List<AvraFn_> {
+        [f! for b in self.nodes(body) for s in AvraBlock { tree: self.file.meant.tree, at: b }.stmt() for f in [s.decl()?.fn_()] if f?.word() != null && (f!.block() == null || self.generic_member(f!.word()!.written()))]
+    }
+
+    /// The statements of the block `body` stands for that write a fn with a body that is no `static fn`: a trait's
+    /// defaults.
+    fn defaults_in(body: SyntaxLowered) -> List<int> {
+        [s.at for b in self.nodes(body) for s in AvraBlock { tree: self.file.meant.tree, at: b }.stmt() for f in [s.decl()?.fn_()] if f != null && f!.statically() == null && f!.block() != null]
+    }
+}

@@ -1,0 +1,451 @@
+//! ANNOTATIONS' LAWS: `@tag(3)` over a fn is the call `tag(f, 3)` — so it is held as one. Its fn's first seat takes the
+//! kind of declaration it stands on, its arguments fill the seats after it as the call's own typing says, and what it
+//! answers is an effect the compiler has a use for. Each is said at the annotation.
+use @std.engine.marks.{question}
+use @std.syntax.{SPREAD, SyntaxHead, SyntaxPiece, SyntaxSpan, SyntaxType, void_type}
+use avra.{AvraAnnotation, AvraMark_argument, AvraStmt}
+use declarations.{AvraRefusal}
+use features.annotations.marks.{AvraMarkArg, DERIVE, mark_arg}
+use features.annotations.meta_literal.{annotation_word}
+use features.annotations.voices.{
+    ANNOTATIONS_ANSWER,
+    ANNOTATIONS_FIELDLESS,
+    ANNOTATIONS_MISNAMED,
+    ANNOTATIONS_RECEIVER,
+    ANNOTATIONS_SEATS,
+    ANNOTATIONS_UNIMPORTED,
+    ANNOTATIONS_UNNAMED,
+    ANNOTATIONS_UNREAD,
+}
+use imports.{ITSELF, in_tests, modules_of}
+use items.{
+    AvraFace,
+    AvraHome,
+    AvraItemKind,
+    AvraModulePath,
+    AvraSaid,
+    AvraScheme,
+    AvraSourceFile,
+    AvraSpan,
+    AvraSurface,
+    AvraVoice,
+    DEFAULT,
+    META,
+    avra_shown,
+    statements,
+}
+use layouts.{LIST, avra_defaulted, avra_unmarked}
+use marked.{member_marks}
+use package.{AvraPackage}
+use package_laws.{file_law}
+use voices.{GENERICS_UNDECIDED, UNLEARNED}
+
+/// What an annotation's first seat takes whole: the declaration of `@std/meta`'s `Fn`, `Type`, `Trait` or `Named`.
+export enum AvraTaken {
+    Fn
+    Type
+    Trait
+    Named
+}
+
+impl AvraTaken {
+    /// Whether a declaration of the kind `k` is one this seat takes.
+    fn holds(k: AvraItemKind) -> bool {
+        match self {
+            .Fn -> k == AvraItemKind.Fn,
+            .Trait -> k == AvraItemKind.Trait,
+            .Named -> true,
+            .Type -> k == AvraItemKind.Type || k == AvraItemKind.Enum || k == AvraItemKind.Component,
+        }
+    }
+
+    /// What it takes, in words.
+    fn said() -> string {
+        match self {
+            .Fn -> "a fn",
+            .Type -> "a type, an enum or a component",
+            .Trait -> "a trait",
+            .Named -> "any declaration",
+        }
+    }
+}
+
+/// What each `@std/meta` type a first seat is written with takes, by its name there.
+export const TAKEN: Map<string, AvraTaken> = {
+    "Fn": AvraTaken.Fn,
+    "Type": AvraTaken.Type,
+    "Trait": AvraTaken.Trait,
+    "Named": AvraTaken.Named,
+}
+
+/// `@std/meta`'s record a seat takes a field of what it marks by, and the ones it takes a template by.
+const FIELD: SyntaxHead = SyntaxHead.Named("Field", [META, ""])
+const CODE: SyntaxHead = SyntaxHead.Named("Code", [META, ""])
+
+/// The answers an annotation's fn has an effect by beside a declaration: nothing, a list of diagnostics, a marker.
+export const DIAGNOSTIC: SyntaxHead = SyntaxHead.Named("Diagnostic", [META, ""])
+const MARKER: SyntaxHead = SyntaxHead.Named("Marker", [META, ""])
+
+/// An annotation's fn as its wearer calls it: its name there, the surface its seats are read in, their types and names —
+/// the declaration it marks first — its answer, and the callee a call of it writes.
+export type AvraWornFn = { word: string, owner: AvraPackage, placed: AvraSurface, seats: List<SyntaxType>, names: List<string>, answer: SyntaxType, callee: string }
+
+/// An annotation where it stands: itself, the kind of declaration it marks, and where its item begins in the file.
+export type AvraWearing = { mark: AvraAnnotation, kind: AvraItemKind, from: int, method: bool = false }
+
+impl AvraWearing {
+    /// The declaration it marks, as written with every annotation on it, and where that begins in the file.
+    fn site() -> string { self.mark.tree.text.substring(self.marked()?.from ?? 0, self.marked()?.to ?? 0) }
+
+    /// Where the declaration it marks begins in the file.
+    fn site_from() -> int { self.from + (self.marked()?.from ?? 0) }
+
+    /// Whether what it marks is the fn named `name`.
+    fn marks_fn(name: string) -> bool {
+        let at = self.mark.tree.around(self.mark.at) ?? self.mark.at
+        AvraStmt { tree: self.mark.tree, at: at }.decl()?.fn_()?.word()?.written() == name
+    }
+
+    /// Where the declaration it marks stands in its item.
+    fn marked() -> SyntaxSpan? { self.mark.tree.span_of(self.mark.tree.around(self.mark.at) ?? self.mark.at) }
+}
+
+impl AvraWornFn {
+    /// What its first seat takes of the declaration it marks; none where it takes a value, or nothing.
+    fn taken() -> AvraTaken? {
+        let first? = self.seats.first() else { return null }
+        self.owner.declaration_taken(self.placed, first, [])
+    }
+
+    /// Whether its first seat is written with a type its own file reads: one it does not is that file's names to refuse.
+    fn known() -> bool {
+        let first? = self.seats.first() else { return true }
+        let head? = self.held(first) else { return true }
+        let file? = self.placed.home?.file else { return true }
+        self.owner.file_layers(file).names_type(head)
+    }
+
+    /// The head of the type the seat `s` holds — each one, for a rest seat — as its own file reads it.
+    fn held(s: SyntaxType) -> SyntaxHead? {
+        let own = avra_unmarked(avra_defaulted(s) ?? s)
+        let one = if own.head() == SPREAD { own.args()[0].args().first() ?? own } else { own }
+        let head? = one.head() else { return null }
+        self.placed.renamed.get(head.name()) ?? head
+    }
+
+    /// The seat past the declaration the `i`th argument fills, named `label` where it is written so: a rest seat takes
+    /// every argument from its place on; none where no seat is left for it.
+    fn seat_filled(i: int, label: string?) -> int? {
+        if label != null { return self.names.find_index(it == label!) }
+        let at = i + 1
+        let rest = self.seats.find_index((s) -> avra_unmarked(s).head() == SPREAD)
+        if rest != null && at >= rest! { return rest }
+        if at < self.seats.length { at } else { null }
+    }
+
+    /// Its seats from the one at `past` on, as a reader is shown them.
+    fn shown_seats(past: int) -> string {
+        let after = [i for i in past..self.seats.length]
+        if after.is_empty() { return "nothing" }
+        after
+            .map(
+                (i) -> "`${self.names.get(i) ?? "_"}: ${avra_shown(avra_defaulted(self.seats[i]) ?? self.seats[i])}`",
+            )
+            .join(", ")
+    }
+}
+
+/// Each annotation a file writes that is no call its fn takes, said at the annotation.
+@file_law
+fn annotations_miscalled(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
+    if file.made_by() != null || !p.surface(file).faces.any(may_wear) { return [] }
+    p.annotations_refused(file).map((s) -> p.refused_within(ITSELF, file, s))
+}
+
+/// Whether the item `f` writes an annotation the laws read, or a seat that takes a field, by what its face tells.
+fn may_wear(f: AvraFace) -> bool {
+    f.annotated || f.marked || names_field(f) || f.members.any(!it.marks.is_empty())
+}
+
+export impl AvraPackage {
+    /// Each annotation of the written file `file` that is no call its fn takes, and each annotation's fn it declares that
+    /// no declaration can fill.
+    @question
+    fn annotations_refused(file: AvraSourceFile) -> List<AvraSaid> {
+        let s = self.surface(file)
+        if s.torn { return [] }
+        let worn = [w for p in self.pieces(file) for w in self.worn_in(file, p)]
+        [said_on(w, v) for w in worn for v in self.annotation_said(file, s, w)]
+            .concat([m for p in self.pieces(file) for m in self.unread_marks(file, s, p)])
+            .concat(
+                [AvraSaid { span: i.span, voice: v! } for i in self.read(file).items for v in [self.fieldless(file, i.face)] if v != null],
+            )
+    }
+
+    /// Each annotation the item `p` of the file `file` wears, on itself and on each method its impl declares.
+    fn worn_in(file: AvraSourceFile, p: SyntaxPiece) -> List<AvraWearing> {
+        let items = self.read(file).items
+        [w for s in statements(p.tree) for at in [p.tree.span_of(s.at)] if at != null for kind in [
+            items[self
+                .item_at(file, AvraSpan { from: p.item.from + at!.from, to: p.item.from + at!.to })]
+                .face
+                .declared
+                .kind,
+        ] if kind != AvraItemKind.Instance for w in worn_by(s, kind, p.item.from)
+            .concat(
+                [m for x in s.decl()?.impl_()?.block()?.stmt() ?? [] if x.decl()?.fn_() != null for m in worn_by(x, AvraItemKind.Fn, p.item.from).map((n) -> n with { method: true })],
+            )]
+    }
+
+    /// Each mark on a member the item `p` of the file `file` declares that names no fn the file reads and is refused.
+    fn unread_marks(file: AvraSourceFile, s: AvraSurface, p: SyntaxPiece) -> List<AvraSaid> {
+        [said_on(AvraWearing { mark: m, kind: AvraItemKind.Statement, from: p.item.from }, v!) for d in statements(p.tree) for m in member_marks(d) for word in [annotation_word(m)] if word != null && word! != "" && word! != DEFAULT && self.worn_fn(file, s, word!) == null for v in [self.unbound_said(file, word!, !d.annotation().is_empty())] if v != null]
+    }
+
+    /// Why the mark `word`, which names no fn the file `file` reads, is refused: a marker a module exports is left
+    /// unimported, else nothing reads it — but where `claimable`, an annotation on its declaration may claim its word.
+    fn unbound_said(file: AvraSourceFile, word: string, claimable: bool) -> AvraVoice? {
+        let home = self.marker_home(file, word)
+        if home != null { return ANNOTATIONS_UNIMPORTED.said({"name": word, "home": home!}) }
+        if claimable { null } else { ANNOTATIONS_UNREAD.said({"name": word}) }
+    }
+
+    /// The module that exports a marker `word`, as a `use` of the file `file` names it: one of its own package, else of a
+    /// package it imports; none where none does.
+    fn marker_home(file: AvraSourceFile, word: string) -> string? {
+        [m! for name in [self.name].concat(self.packages_named(file)) for p in [AvraPackage { name: name }] for h in p.written_homes_at(word) ?? [] if !in_tests(h.dir) for m in [p.marker_module(h, word, name == self.name)] if m != null]
+            .first()
+    }
+
+    /// The module whose file, standing in this package's directory `h`, exports the marker `word`, as a `use` names it:
+    /// from this package itself where `own`; none where no file there does.
+    fn marker_module(h: AvraHome, word: string, own: bool) -> string? {
+        let f? = self.homed_in(h.module()).find((f) -> self.exports_marker(f, word)) else { return null }
+        let named = modules_of(f.path(), self.source_root())
+        if own { return named.filter(it != "").last() }
+        AvraModulePath { package: self.name, path: named.last()!.split(".").filter(it != "") }
+            .shown()
+    }
+
+    /// Whether the file `file` of this package exports a fn `word` answering `@std/meta`'s `Marker`.
+    fn exports_marker(file: AvraSourceFile, word: string) -> bool {
+        let placed = self.written_placed(file)
+        placed
+            .faces
+            .any(
+                (x) -> x.exported &&
+                    x.declared.name == word &&
+                    (worn_fn_of(word, self, placed, x)?.marks() ?? false),
+            )
+    }
+
+    /// What the annotation `w`, read in the file `file` whose surface is `s`, breaks as a call: one mistake, the first of
+    /// its receiver, its answer and its arguments. An annotation no fn is read for is its generator's to refuse, and
+    /// `@std/meta`'s own that take no declaration are the compiler's to read.
+    fn annotation_said(file: AvraSourceFile, s: AvraSurface, w: AvraWearing) -> List<AvraVoice> {
+        let word? = annotation_word(w.mark) else { return [] }
+        if word == DERIVE {
+            return [v! for a in w.mark.mark_argument() ?? [] for f in [self.worn_fn(file, s, mark_arg(a).word())] if f != null for v in [f!.receiver_said(w.kind)] if v != null]
+        }
+        let f? = self.worn_fn(file, s, word) else { return [] }
+        if f.taken() == null && (f.owner.name == META || !f.known()) { return [] }
+        let v? = f.receiver_said(w.kind) ?? f.answer_said() ?? f.unnamed_said(w.mark) ?? self
+            .misnamed_said(file, f, w.mark) ?? self.unfilled_said(file, f, w) else { return [] }
+        [v]
+    }
+
+    /// The fn the annotation `word` calls, read in the file `file` whose surface is `s`: the fn of that name, or the
+    /// `derive` of the trait of that name; none where neither is read.
+    fn worn_fn(file: AvraSourceFile, s: AvraSurface, word: string) -> AvraWornFn? {
+        let a = self.annotation(file, s, word)
+        [w! for p in a.files() for placed in [a.owner.written_placed(p)] for f in placed.faces if f.declared.name == a.name for w in [worn_fn_of(word, a.owner, placed, f)] if w != null]
+            .first()
+    }
+
+    /// What the arguments of the annotation `w`, whose fn is `f`, are refused for: they fill no call it may be. One whose
+    /// first seat takes a declaration is called over what it marks; one whose seats, if any, take values is a mark, called
+    /// over its arguments alone — and on a type it may be a rule too, called over a value of that type.
+    fn unfilled_said(file: AvraSourceFile, f: AvraWornFn, w: AvraWearing) -> AvraVoice? {
+        let over = f.taken() != null
+        let typed = AvraTaken.Type.holds(w.kind)
+        if (over || typed) && self.fills(file, f, w.mark, true) ||
+            !over && self.fills(file, f, w.mark, false) { return null }
+        if !over && !typed && (w.mark.mark_argument() ?? []).is_empty() { return f.misworn(w.kind) }
+        ANNOTATIONS_SEATS
+            .said({"name": f.word, "seats": f.shown_seats(if over || typed { 1 } else { 0 })})
+    }
+
+    /// Whether the arguments of the annotation `mark` fill the fn `f` it calls, as typing says of that call in the file
+    /// `file` that writes it — `over` what it marks, or over its arguments alone. What it marks, and each argument naming a
+    /// declaration, is an absent value forced, which any seat takes — and says no type, so what the call leaves undecided is no
+    /// mistake of its arguments: `length(v, min: 3)` over any `T` learns `T` from the value it is handed.
+    fn fills(file: AvraSourceFile, f: AvraWornFn, mark: AvraAnnotation, over: bool) -> bool {
+        let written = mark.mark_argument() ?? []
+        let first = if over { 1 } else { 0 }
+        if written.is_empty() {
+            return f
+                .seats
+                .drop(first)
+                .all((s) -> avra_defaulted(s) != null || avra_unmarked(s).head() == SPREAD)
+        }
+        let args = [if over && f.names_declaration(i, a) { labelled(a, ANY_VALUE) } else { a.written() } for i, a in written]
+        let handed = if over { [ANY_VALUE].concat(args) } else { args }
+        self
+            .typed_items(file, ["let ${WORN} = ${f.callee}(${handed.join(", ")})"])
+            .said
+            .all((s) -> [GENERICS_UNDECIDED.kind, UNLEARNED.kind].any((k) -> s.voice.kind == k))
+    }
+
+    /// Why an argument of the annotation `mark`, whose fn is `f`, names a declaration of the file `file` its seat does not
+    /// take: a fn where a type is asked for.
+    fn misnamed_said(file: AvraSourceFile, f: AvraWornFn, mark: AvraAnnotation) -> AvraVoice? {
+        let items = self.read(file).items
+        [ANNOTATIONS_MISNAMED
+            .said(
+                {
+                    "name": f.word,
+                    "takes": taken!.said(),
+                    "named": n!,
+                    "kind": i!.face.declared.kind.said(),
+                },
+            ) for j, a in mark.mark_argument() ?? [] if f.names_declaration(j, a) for taken in [TAKEN.get(f.filled(j, a)?.name() ?? "")] if taken != null for n in [mark_arg(a).named()] if n != null for i in [items.find(it.face.declared.name == n!)] if i != null && !taken!.holds(i!.face.declared.kind)]
+            .first()
+    }
+
+    /// Why no declaration fills the annotation's fn the face `face` of the file `file` declares: a seat takes a field of
+    /// what it marks, and its first seat takes a declaration that has none.
+    fn fieldless(file: AvraSourceFile, face: AvraFace) -> AvraVoice? {
+        if face.declared.kind != AvraItemKind.Fn || !names_field(face) { return null }
+        let f? = worn_fn_of(face.declared.name ?? "", self, self.written_placed(file), face) else { return null }
+        let taken? = f.taken() else { return null }
+        if taken == AvraTaken.Type || !f.seats.drop(1).any((x) -> f.held(x) == FIELD) { return null }
+        ANNOTATIONS_FIELDLESS.said({"name": f.word, "takes": taken.said()})
+    }
+}
+
+impl AvraWornFn {
+    /// Why it is worn on no declaration of the kind `kind`: none where its first seat takes one, or takes no declaration.
+    fn receiver_said(kind: AvraItemKind) -> AvraVoice? {
+        let taken? = self.taken() else { return null }
+        if taken.holds(kind) { null } else { self.misworn(kind) }
+    }
+
+    /// What is said of it worn on a declaration of the kind `kind`, which its first seat does not take.
+    fn misworn(kind: AvraItemKind) -> AvraVoice {
+        let takes = self.taken()?.said() ?? "a `${avra_shown(self.seats.first() ?? void_type())}` that is no declaration of `@std/meta`'s"
+        ANNOTATIONS_RECEIVER.said({"name": self.word, "takes": takes, "kind": kind.said()})
+    }
+
+    /// Whether it judges what it marks: it answers diagnostics, and is no mark of `@std/meta`'s own.
+    fn judges() -> bool { self.owner.name != META && self.taken() != null && self.answers_diagnostics() }
+
+    /// Whether it answers a marker, whose reader claims what it marks.
+    fn marks() -> bool { self.held(self.answer) == MARKER }
+
+    /// Whether it answers a list of diagnostics.
+    fn answers_diagnostics() -> bool { self.answer.head() == LIST && self.held(self.answer.args()[0]) == DIAGNOSTIC }
+
+    /// Why what it answers has no effect: none for a rule, whose answer is its value's reader's.
+    fn answer_said() -> AvraVoice? {
+        if self.taken() == null { return null }
+        let head = self.held(self.answer)
+        let effect = head == null ||
+            self.answer == void_type() ||
+            head! == MARKER ||
+            self.owner.declares(self.placed, self.answer) ||
+            self.answers_diagnostics()
+        if effect { return null }
+        ANNOTATIONS_ANSWER.said({"name": self.word, "answer": avra_shown(self.answer)})
+    }
+
+    /// Why an argument of the annotation `mark` names no declaration its seat takes: a value is written where a name is.
+    fn unnamed_said(mark: AvraAnnotation) -> AvraVoice? {
+        [ANNOTATIONS_UNNAMED.said({"name": self.word, "written": a.written()}) for i, a in mark.mark_argument() ?? [] if self.names_declaration(i, a) && self.filled(i, a) != CODE && valued(mark_arg(a))]
+            .first()
+    }
+
+    /// Whether the `i`th argument, `a`, fills a seat a declaration, a field or a template does, by its name or as written
+    /// — never a value the call's typing reads.
+    fn names_declaration(i: int, a: AvraMark_argument) -> bool {
+        let j? = self.seat_filled(i, label_of(a)) else { return false }
+        let head? = self.held(self.seats[j]) else { return false }
+        head == FIELD || head == CODE || head.home().first() == META && TAKEN.has(head.name())
+    }
+
+    /// The head the seat the `i`th argument, `a`, fills holds.
+    fn filled(i: int, a: AvraMark_argument) -> SyntaxHead? {
+        let j? = self.seat_filled(i, label_of(a)) else { return null }
+        self.held(self.seats[j])
+    }
+}
+
+/// The annotation's fn the face `f`, read in the surface `placed` of the package `owner`, is worn as under the name
+/// `word`: a fn itself, a trait its `derive`; none for any other.
+fn worn_fn_of(word: string, owner: AvraPackage, placed: AvraSurface, f: AvraFace) -> AvraWornFn? {
+    match f.declared.kind {
+        .Fn -> {
+            let given? = f.signature else { return null }
+            worn_scheme(word, owner, placed, given, 0, word)
+        },
+        .Trait -> {
+            let d? = f.members.find((m) -> m.name == DERIVE && m.on_type) else { return null }
+            worn_scheme(word, owner, placed, d.scheme, 1, "${word}.${DERIVE}")
+        },
+        .Type or .Enum or .Impl or .Const or .Component or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> null,
+    }
+}
+
+/// The fn of the scheme `given`, its first `past` seats its receiver's, called as `callee`.
+fn worn_scheme(
+    word: string,
+    owner: AvraPackage,
+    placed: AvraSurface,
+    given: AvraScheme,
+    past: int,
+    callee: string,
+) -> AvraWornFn? {
+    let all = given.ty.args()
+    let answer? = all.last() else { return null }
+    let seats = all.take(all.length - 1).drop(past)
+    AvraWornFn {
+        word: word,
+        owner: owner,
+        placed: placed,
+        seats: seats,
+        names: given.seats.drop(given.seats.length - seats.length),
+        answer: answer,
+        callee: callee,
+    }
+}
+
+/// Each annotation the statement `s`, a declaration of the kind `kind`, wears, its item beginning at `from`.
+fn worn_by(s: AvraStmt, kind: AvraItemKind, from: int) -> List<AvraWearing> { s.annotation().map((a) -> AvraWearing { mark: a, kind: kind, from: from }) }
+
+/// `v` said at the annotation `w`.
+export fn said_on(w: AvraWearing, v: AvraVoice) -> AvraSaid {
+    let at = w.mark.tree.span_of(w.mark.at)
+    AvraSaid { span: AvraSpan { from: w.from + (at?.from ?? 0), to: w.from + (at?.to ?? 0) }, voice: v }
+}
+
+/// The name the argument `a` is written under; none where it is written by place.
+fn label_of(a: AvraMark_argument) -> string? { a.argument()?.label()?.written() }
+
+/// The argument `a` with the value `value` in place of its own, under the name it is written by.
+fn labelled(a: AvraMark_argument, value: string) -> string {
+    let l? = label_of(a) else { return value }
+    "${l}: ${value}"
+}
+
+/// Whether the mark argument `a` is a value, which names nothing.
+fn valued(a: AvraMarkArg) -> bool {
+    match a { .Said(_) or .Int(_) -> true, .Named(_) or .Written(_) -> false }
+}
+
+/// Whether a seat of the fn the face `f` declares is written with a type named `Field`, itself or as a list's.
+fn names_field(f: AvraFace) -> bool { f.signature?.ty?.heads()?.any(it.name() == FIELD.name()) ?? false }
+
+/// A value of every type, as a call writes one.
+const ANY_VALUE: string = "null!"
+
+/// The name the call an annotation is stands under while it is typed.
+const WORN: string = "worn_annotation"

@@ -1,0 +1,130 @@
+//! A COLLECTED ENUM, EXPANDED: the records its mark names, gathered in the order of their names, are its variants, each
+//! carrying its record's fields as its payload — laid out as the record is, so a variant is its member at no cost.
+//!
+//! This is the open side of the expression problem (Wadler 1998): new variants arrive without editing the sum, as open
+//! data types (Löh & Hinze 2006) and data types à la carte (Swierstra 2008) allow. We close the sum at compile time
+//! instead of leaving it open: gathered once per package and ordered by name, its variants are one fixed set, so every
+//! match over it is checked exhaustive, every variant has a static tag and a flat payload, and adding a member is an
+//! edit to one file that every reader sees whole — no injection, no dictionary, no runtime registry.
+use @std.syntax.{FN, SyntaxHead, SyntaxType, made_type}
+use ordering.{AvraOrderedMember, ordered}
+use features.collected.gathers.{AvraGathers}
+use items.{AvraFace, AvraItemKind, AvraLaid, AvraScheme, AvraSurface, AvraTypeMember}
+use layouts.{SPREAD_FIELDS}
+use types.{AvraDeclaredTypes, AvraGatheredType, AvraReading, declared_types_of, directory_of}
+
+/// A record a collected enum gathers: the file it stands in, and its face there.
+export type AvraGatheredMember = { surface: AvraSurface, face: AvraFace }
+
+impl AvraGatheredMember {
+    /// The name it declares, which names its variant.
+    fn name() -> string { self.face.declared.name ?? "" }
+
+    /// It as an order reads it, gathered by the mark `mark`: its name, its module and its mark's arguments.
+    fn ordered_as(mark: string) -> AvraOrderedMember {
+        AvraOrderedMember { name: self.name(), module: self.surface.home?.module() ?? "", mark: mark, args: self.face.marks.get(mark) ?? [] }
+    }
+
+    /// The type of each field it writes, spelled as its own file reads it: none where it declares no record.
+    fn payload() -> List<SyntaxType>? {
+        let l? = self.face.laid((t) -> t.respelled(self.surface.renamed)) else { return null }
+        match l {
+            .Record(_params, fields, _names, _defaulted) -> [f.args().last()! for f in fields],
+            .Enum(_params, _variants, _names) -> null,
+        }
+    }
+}
+
+/// The members the collected enum `g`, written in `home`, gathers among `files`: each declaration of a record, an enum or
+/// a component wearing its mark in its module or its package, in the order its `by` says.
+export fn gathered_members(g: AvraGathers, home: AvraSurface, files: List<AvraSurface>) -> List<AvraGatheredMember> {
+    let scoped = match g.scope {
+        .Module -> files.filter(it.home?.dir == home.home?.dir),
+        .Package -> files,
+        .Unnamed(_) -> [],
+    }
+    let found = [AvraGatheredMember { surface: s, face: f } for s in scoped for f in s.faces if f.declared.name != null && variant_bearing(f.declared.kind) && f.marks.has(g.mark)]
+    [found[i] for i in ordered(found.map(it.ordered_as(g.mark)), g.order, g.dense, true).places]
+}
+
+/// Whether a declaration of the kind `k` may be gathered as a variant.
+fn variant_bearing(k: AvraItemKind) -> bool {
+    match k {
+        .Type or .Enum or .Component -> true,
+        .Fn or .Trait or .Impl or .Const or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> false,
+    }
+}
+
+/// The variants of the collected enum `owner` over its members `members`, as members of its type: each named by its
+/// record and holding its head, carrying the record's fields — one carrying none a property of it.
+export fn gathered_variants(owner: SyntaxHead, members: List<AvraGatheredMember>) -> List<AvraTypeMember> {
+    let t = made_type(owner)
+    [AvraTypeMember {
+        name: m.name(),
+        scheme: AvraScheme { ty: made_type(FN, [t].concat(p).concat([t])), names: [] },
+        property: p.is_empty(),
+        gathered: m.surface.head(m.name()),
+    } for m in members for p in [m.payload() ?? []]]
+}
+
+/// The collected enum `owner` over its members `members` as its layout reads it: an enum of their variants, in order.
+export fn gathered_laid(owner: SyntaxHead, members: List<AvraGatheredMember>) -> AvraLaid {
+    let variants = gathered_variants(owner, members)
+    AvraLaid.Enum(0, variants.map(it.scheme.ty), variants.map(it.name))
+}
+
+/// Why the member `m` cannot be a variant: none where it can — a record with no type parameters and no spread fields.
+export fn unfit_member(m: AvraGatheredMember) -> string? {
+    if !m.face.params.is_empty() { return TAKES_PARAMS }
+    let p? = m.payload() else { return NO_RECORD }
+    if p.any(it.head() == SPREAD_FIELDS) { SPREADS } else { null }
+}
+
+/// What is said of a member that takes type parameters.
+const TAKES_PARAMS: string = "takes type parameters"
+
+/// What is said of a member that declares no record.
+const NO_RECORD: string = "declares no record"
+
+/// What is said of a member that spreads another record's fields.
+const SPREADS: string = "spreads another record's fields"
+
+/// What the files read as `surfaces` declare of types — `own` keeping a torn file's faces — each collected enum among
+/// them read as its declaring directory reads it, in its own package: a declaration read apart from its directory
+/// gathers nothing.
+export fn gathered_types(surfaces: List<AvraSurface>, r: AvraReading, own: bool = false) -> AvraDeclaredTypes {
+    with_gathered(
+        declared_types_of(surfaces, own, homed_apart: true),
+        [Entry {
+            key: h,
+            value: (r.gathered)(home!.package, directory_of(at!.path()), h) ?? AvraGatheredType {},
+        } for s in surfaces for f in s.faces if f.gathers != null for home in [s.home] if home != null for at in [home!.file] if at != null for h in [s.head(f.declared.name!)]],
+    )
+}
+
+/// `t` with each collected enum `from` names read as its declaring directory reads it: the variants it gathers there,
+/// which its declaration read alone cannot gather.
+fn with_gathered(t: AvraDeclaredTypes, from: List<Entry<SyntaxHead, AvraGatheredType>>) -> AvraDeclaredTypes {
+    mut laid = t.laid
+    mut members = t.members
+    for e in from {
+        let l = e.value.laid
+        if l != null { laid.set(e.key, l!) }
+        if !e.value.members.is_empty() { members.set(e.key, e.value.members) }
+    }
+    t with { laid: laid, members: members }
+}
+
+/// The type names the variants of each collected enum among `names` carry, as `taken` lays it out: what a reader of the
+/// enum reaches through it, since its declaration names none of its members.
+export fn payload_words(taken: AvraDeclaredTypes, names: List<SyntaxHead>) -> List<string> {
+    [w.name() for n in names for l in [taken.laid.get(n)] if l != null for t in carried_types(l!) for w in t.heads()]
+}
+
+/// The types the layout `l` carries: an enum's variants, a record's fields.
+fn carried_types(l: AvraLaid) -> List<SyntaxType> {
+    match l {
+        .Enum(_p, vs, _n) -> vs,
+        .Record(_p, fs, _n, _d) -> fs,
+    }
+}

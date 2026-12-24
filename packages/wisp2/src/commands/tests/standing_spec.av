@@ -1,0 +1,75 @@
+// A compiler named by the command stands as it is; the tree's own standing compiler is built when its tip has none.
+use @std.hash.{blake3_hex}
+use @std.io.{env, make_dirs, removed_tree, write_text}
+use @std.path.{joined_path}
+use @std.test.{same}
+use commands.steps.{printed, run_of}
+use runs.way.{STANDING, standing_compiler, standing_kept, tip_at}
+
+fn named_other() -> string {
+    match standing_compiler(".", "other/avra3") { .Ok(c) -> c, .Err(_) -> "" }
+}
+
+fn missing_tree_refused() -> bool {
+    match standing_compiler("build/no-tree-here", STANDING) {
+        .Err(why) -> why.contains("no compiler stands at") && why.contains("builds one"),
+        .Ok(_) -> false,
+    }
+}
+
+/// What the tip key names for a clean git tree, an untracked file and an edit.
+fn git_tips() -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/standing-tip-spec")
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    let _ = write_text(joined_path(at, "a.av"), "1")
+    let init = run_of(
+        "sh",
+        [
+            "-c",
+            "git -C \"\$0\" init -q && git -C \"\$0\" add a.av && git -C \"\$0\" -c user.name=t -c user.email=t@t commit -qm one",
+            at,
+        ],
+    ) catch { return "no git" }
+    if printed(init) is .Err(_) { return "no git" }
+    let clean = tip_at(at)
+    let _ = write_text(joined_path(at, "new.av"), "2")
+    let untracked = tip_at(at)
+    let _ = removed_tree(joined_path(at, "new.av"))
+    let _ = write_text(joined_path(at, "a.av"), "3")
+    let dirty = tip_at(at)
+    let _ = removed_tree(at)
+    "${clean.length > 0} ${untracked.is_empty()} ${dirty.is_empty()}"
+}
+
+/// The digest of .warm-list names the tip where no git keeps the tree; a stale .warm-id does not, and a missing list is dry.
+fn warm_tip() -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/standing-warm-spec")
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    let _ = write_text(joined_path(at, ".warm-list"), "h a\n")
+    let _ = write_text(joined_path(at, ".warm-id"), "tree-id\n")
+    let tip = tip_at(at)
+    let _ = write_text(joined_path(at, ".warm-list"), "h b\n")
+    let moved = tip_at(at)
+    let _ = removed_tree(joined_path(at, ".warm-list"))
+    let missing = tip_at(at)
+    let _ = removed_tree(at)
+    "${tip == blake3_hex("h a\n".bytes())} ${moved != tip} ${missing.is_empty()}"
+}
+
+fn kept_cases() -> string {
+    "${standing_kept(true, "abc", "abc")} ${standing_kept(true, "abc", "def")} ${standing_kept(true, "abc", "")} ${standing_kept(false, "abc", "abc")}"
+}
+
+spec "the standing compiler is built only where the tree's own does not stand" {
+    then "a compiler named by the command is taken as named" { same(named_other(), "other/avra3") }
+    then "a tree with no avra3 package refuses to build one" { same("${missing_tree_refused()}", "true") }
+    then "a clean matching tip reuses the standing compiler; another or an absent build does not" {
+        same(kept_cases(), "true false false false")
+    }
+    then "a dirty tree and an untracked new file each force a rebuild" {
+        same(git_tips(), "true true true")
+    }
+    then "a runner tree names its tip by the digest of .warm-list, never .warm-id" { same(warm_tip(), "true true true") }
+}

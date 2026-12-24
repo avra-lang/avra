@@ -1,0 +1,76 @@
+// A build warns of all its package's own source, reached or not, and types nothing to: what it reads is what refusing a
+// mistake typed already. A check says the same.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use tests.package_support.{P, listed_from}
+
+/// The entry, a test: it reaches two of the twelve files, and is warned of in its own statements.
+const ENTRY: string = "use a.{near}\nuse b.{far}\nlet n = near() + far() + (null ?? 3)\n"
+
+const NEAR: string = "export fn near() -> int { null ?? 1 }\n"
+
+const FAR: string = "export fn far() -> int { 2 }\n"
+
+/// A file nothing reaches, warned of in the second of its impl's two methods.
+const UNREACHED: string = "export type Box = { n: int }\n\nimpl Box {\n    fn plain() -> int { self.n }\n    fn odd() -> int { null ?? self.n }\n}\n"
+
+/// Twelve files beside the entry, the last nine nothing reaches and nothing is wrong with; the entry last.
+fn twelve() -> string {
+    let plain = [["src/f${i}.av", "export fn f${i}() -> int { ${i} }\n"] for i in 0..9].flatten()
+    let pairs = ["src/a.av", NEAR, "src/b.av", FAR, "src/c.av", UNREACHED].concat(plain)
+    listed_from(pairs.concat(["src/tests/t.av", ENTRY])).last()!
+}
+
+/// How many times this process's engine worked the question `q` of a package.
+fn times(q: string) -> int { ctx.engine.worked().filter((w) -> w.ends_with("AvraPackage.${q}")).length }
+
+/// Where each of `said` stands, and its kind.
+fn heads(said: List<string>) -> string { said.map((s) -> s.split("]").first()! + "]").join(" ") }
+
+const ALL: string = "p/src/a.av:1:27: warning[absence.coalesced] p/src/c.av:5:23: warning[absence.coalesced] p/src/tests/t.av:3:27: warning[absence.coalesced]"
+
+spec "what a build warns of" {
+    then "is each warning of its own source once, reached or not, in a method and in its statements" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(heads(P.program_warned(twelve())), ALL)
+    }
+    then "is what a check says" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = twelve()
+        same(
+            P.program_warned(entry).join("\n"),
+            P.warned_placed(P.listed()).map(it.told()).join("\n"),
+        )
+    }
+    then "types nothing the build did not type to refuse it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = twelve()
+        let refused = P.program_refused(entry)
+        let before = times("typed_file")
+        let warned = P.program_warned(entry)
+        same(
+            "${refused.length} ${before > 0} ${warned.length} ${times("typed_file") - before}",
+            "0 true 3 0",
+        )
+    }
+    then "after an edit of one method, types that method alone" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = twelve()
+        let _ = P.program_refused(entry)
+        let _ = P.program_warned(entry)
+        let before = times("typed_file")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("p").at("src/c.av"),
+                UNREACHED.replace("null ?? self.n", "self.n + 1"),
+            )
+        let refused = P.program_refused(entry)
+        same(
+            "${refused.length} ${P.program_warned(entry).length} ${times("typed_file") - before}",
+            "0 2 1",
+        )
+    }
+}

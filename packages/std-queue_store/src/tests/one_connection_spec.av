@@ -1,0 +1,68 @@
+// Tasks that send over one connection: what one is told it sent stands, whatever becomes of another's send. Each home's
+// clock gives way once inside its send, where any task may be turned away from.
+use @std.queue.{HomeError, queue}
+use @std.sqlite.{Db}
+use @std.test.{same}
+use @std.time.{Time, ms, now_ns, sleep}
+use durable.{db, stored_with}
+use fault.{homed}
+use tests.support.wires.{int_wire}
+use tx.{transaction}
+
+/// A clock whose reader gives way to every other task first.
+fn giving_way() -> Time {
+    sleep(ms(1))
+    Time { ns: now_ns() }
+}
+
+/// What a send was told: its item stands, was turned away, or failed.
+fn told(r: Result<string?, HomeError>) -> string {
+    match r {
+        .Ok(id) -> if id == null { "turned away" } else { "sent" },
+        .Err(.Refused(why)) -> why,
+        .Err(_) -> "failed",
+    }
+}
+
+/// Two tasks that send at once, by `names` where each has one, over one database's connection.
+fn sent_at_once(names: List<string>) -> Result<string, HomeError> {
+    ctx db = homed(Db.memory())?
+    queue<int> jobs {
+        name: "jobs"
+        durable: stored_with(int_wire(), clock: giving_way)
+    }
+    let _ = jobs.home().depth()?
+    let a = spawn jobs.send(1, id: names[0])
+    let b = spawn jobs.send(2, id: names[1])
+    let first = told(a.await)
+    let second = told(b.await)
+    "${first} | ${second} | items ${jobs.home().depth()?} | open ${ctx.db.in_transaction()}"
+}
+
+/// What a task is told of its send while another task stands in a transaction of its own that it then throws away.
+fn sent_beside_a_rollback() -> Result<string, HomeError> {
+    ctx db = homed(Db.memory())?
+    queue<int> jobs {
+        name: "jobs"
+        durable: stored_with(int_wire())
+    }
+    let _ = jobs.home().depth()?
+    let tx = transaction(ctx.db)?
+    let other = spawn jobs.send(1, id: "one")
+    sleep(ms(5))
+    let _ = tx.rollback()
+    let said = told(other.await)
+    "${said} | items ${jobs.home().depth()?} | open ${ctx.db.in_transaction()}"
+}
+
+spec "std/queue_store — two tasks over one connection" {
+    then "that send under one name are each told of the one item, and it stands" {
+        same(sent_at_once(["tick", "tick"]) catch "failed", "sent | sent | items 1 | open false")
+    }
+    then "keep an item one of them sent while the other threw its own transaction away" {
+        same(sent_beside_a_rollback() catch "failed", "sent | items 1 | open false")
+    }
+    then "that send under two names are each told of an item of their own, and both stand" {
+        same(sent_at_once(["one", "two"]) catch "failed", "sent | sent | items 2 | open false")
+    }
+}

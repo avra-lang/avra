@@ -1,0 +1,73 @@
+// What the last build did not ask is never trusted after an edit: asked later, it is checked against its reads and sees
+// the edit, through a question between them that no build since asked either.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.engine.hash.{hash}
+use @std.test.{same}
+
+@Encoded
+type Line = { line: string }
+
+fn asked_of(query: string, name: string) -> EngineAsk { EngineQuestion { query: query, arguments: name.bytes() }.keyed() }
+
+fn line_of(e: Engine, query: string, name: string) -> string { Line.from_saved(e.asked(asked_of(query, name)))!.line }
+
+/// A question answering what `of` answers, `mark` after it.
+fn marked(query: string, of: string, mark: string) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, a) -> Line { line: "${line_of(e, of, a.text_lossy())}${mark}" }.saved(),
+    }
+}
+
+fn definitions(words: string) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "sheet",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Line { line: words }.saved(),
+            stamp: (_e, _a) -> hash(words.bytes()).low,
+        },
+        marked("aloud", "sheet", "!"),
+        marked("doubled", "sheet", "+"),
+        marked("shout", "doubled", "?"),
+    ]
+}
+
+/// One build over `store` with the sheet's words `words`, asking each of `queries` of the sheet `s`: what each said.
+fn built(store: EngineMemoryStore, words: string, queries: List<string>) -> string {
+    let e = Engine.opened(store, definitions(words))
+    e.resumed("w")
+    let said = queries.map(line_of(e, it, "s")).join(" ")
+    e.kept_frontier("w")
+    said
+}
+
+spec "a question the last build did not ask" {
+    then "asked after an edit, it and what it reads see the edit" {
+        let store = memory_store()
+        let first = built(store, "a", ["aloud", "shout"])
+        let second = built(store, "a", ["aloud"])
+        let third = built(store, "b", ["aloud"])
+        same(
+            "${first} | ${second} | ${third} | ${built(store, "b", ["shout"])}",
+            "a! a+? | a! | b! | b+?",
+        )
+    }
+
+    then "asked in the build that sees the edit, it sees it" {
+        let store = memory_store()
+        let first = built(store, "a", ["aloud", "shout"])
+        let second = built(store, "a", ["aloud"])
+        same(
+            "${first} | ${second} | ${built(store, "b", ["aloud", "shout"])}",
+            "a! a+? | a! | b! b+?",
+        )
+    }
+}

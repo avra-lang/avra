@@ -1,0 +1,92 @@
+//! WITHIN'S LOWERING: the one region fn, `bounded`, and what it reads of its limit and its failure.
+use @std.ir.{BoxKind, Ins, Layout, Level, Operation, Reg}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use items.{AvraVoice, avra_shown}
+use layouts.{avra_layout}
+use lowers.{AvraLanding, AvraLowering, AvraReceived, WITHIN_END, lowering, not_one, rows}
+use features.within.voices.{WITHIN_DEADLINE_UNREAD, WITHIN_UNMEASURED}
+
+/// The row a `within` arms its deadline's scope by; `WITHIN_END` ends it.
+const WITHIN: string = "avra_fiber_within"
+
+/// `within d { body }`: the body run in a one-turn loop under the deadline `d`'s scope, an unwind inside it leaving the
+/// turn; after it, `Err` of the `TimedOut` where the deadline landed, else `Ok` of what the body answered — and where a
+/// cancel from outside still stands, the unwind goes on.
+/// The one region fn of `within`, and why: its body lowers inside a frame of its own under a landing an unwind leaves,
+/// which no flat pattern can say.
+@lowering
+fn bounded(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let limit_node? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let whole = cx.type_of(e)
+    let l? = avra_layout(whole, cx.laying) else { return cx.unlaid_at(e, whole) }
+    let carried? = whole.args().first() else { return cx.unlaid_at(e, whole) }
+    let kept? = avra_layout(carried, cx.laying) else { return cx.unlaid_at(e, carried) }
+    let limit? = cx.lowered(limit_node) else { return null }
+    let millis? = millis(cx, e, limit, cx.type_of(limit_node)) else { return null }
+    let answer = if kept is .Void { null } else { cx.minted(kept, (r) -> Ins.Alloca(r)) }
+    if answer != null { cx.ins.push(Ins.Store(answer!, cx.zero(kept))) }
+    let landed = cx.minted(Layout.Word, (r) -> Ins.Alloca(r))
+    cx.ins.push(Ins.Store(landed, cx.word(0)))
+    cx.loop_start()
+    cx.ins.push(Ins.LoopCond(cx.truth(true)))
+    cx.ins.push(Ins.ScopeEnter(Level.Application))
+    let scope = cx.minted(Layout.Word, (r) -> Ins.CallRt(r, WITHIN, [millis]))
+    let landing = AvraLanding { scope: scope, landed: landed, depth: cx.loops.get() }
+    let inside = cx with { cleaning: null }
+    let body = cx.nodes(args[1])
+    let v = inside
+        .framed(false, () -> body.fold(null, (_last: Reg?, n) -> inside.lowered(n)), landing: landing)
+    if v != null && answer != null { cx.ins.push(Ins.Store(answer!, v!)) }
+    cx.ins.push(Ins.LoopJump(0, false))
+    cx.ins.push(Ins.ScopeExit(null))
+    cx.loop_end()
+    if cx.cleaning == null { let _ = cx.tested_after(e, true, "runs a `within`", null) }
+    let ran = cx.minted(Layout.Word, (r) -> Ins.Load(r, landed))
+    let none = cx.word(0)
+    let late = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, ran, none))
+    let failed? = whole.args().get(1) else { return cx.unlaid_at(e, whole) }
+    if avra_layout(failed, cx.laying) == null { return cx.refuse(e, deadline_unread()) }
+    cx
+        .chosen(
+            l,
+            late,
+            (out) -> timed_out(out, e, whole, limit) ?? out.zero(l),
+            (done) -> done.lifted(e, done.answered_by(kept, answer), whole, carried) ?? done.zero(l),
+        )
+}
+
+/// The milliseconds of the span `limit`, a value of `t`: its own `ms`, called.
+fn millis(cx: AvraLowering, e: int, limit: Reg, t: SyntaxType) -> Reg? {
+    let head? = t.head() else { return cx.refuse(e, unmeasured(t)) }
+    if cx.members_named(head, "ms").is_empty() { return cx.refuse(e, unmeasured(t)) }
+    match cx.member_callee(t, "ms").callee {
+        .Ok(callee) -> cx
+            .method_on(
+                e,
+                AvraReceived { me: limit, type: t, seats: t.args(), given: null },
+                callee,
+                "ms",
+                [],
+                Layout.Word,
+            ),
+        .Err(_) -> cx.refuse(e, unmeasured(t)),
+    }
+}
+
+/// The `TimedOut` of the `Result` `whole` a deadline of `limit` answers, as its failure: the span, and no frames.
+fn timed_out(cx: AvraLowering, e: int, whole: SyntaxType, limit: Reg) -> Reg? {
+    let late? = whole.args().get(1) else { return cx.unlaid_at(e, whole) }
+    let l? = avra_layout(late, cx.laying) else { return cx.refuse(e, deadline_unread()) }
+    let frames? = cx.boxed_record(e, Layout.Boxed(BoxKind.List), []) else { return null }
+    let made? = cx.made_record(e, l, [limit, frames], late) else { return null }
+    cx.variant_of(e, whole, "Err", [made])
+}
+
+/// A `within`'s limit is a span: it answers its milliseconds.
+fn unmeasured(t: SyntaxType) -> AvraVoice { WITHIN_UNMEASURED.said({"t": avra_shown(t)}) }
+
+/// A `within` fails with `@std/time`'s `TimedOut`, laid out where that package declares it.
+fn deadline_unread() -> AvraVoice {
+    let none: Map<string, string> = {}
+    WITHIN_DEADLINE_UNREAD.said(none)
+}

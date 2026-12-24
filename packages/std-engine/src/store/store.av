@@ -1,0 +1,376 @@
+//! A STORE: blobs by the hash of their octets, each kept once. On disk for the machine, in memory for a process;
+//! nothing else.
+use @std.engine.encoding.{EngineBroken, EngineView, viewed}
+use @std.engine.hash.{EngineHash, EngineHashes, hash}
+use @std.engine.form.{kept_form}
+use @std.engine.print.{own_print, unnamed_print}
+use @std.engine.wrote.{EngineWrote}
+use @std.io.{env, exists, make_dirs, remove, this_process, write_bytes, write_text}
+use @std.path.{joined_path}
+
+/// What keeps blobs by their hash.
+export trait EngineStore {
+    /// The octets kept under `h`, or none.
+    fn blob(h: EngineHash) -> Bytes?
+
+    /// The value kept under `h`, viewed where it lies, nothing copied: none where nothing is kept under `h`.
+    fn laid(h: EngineHash) -> Result<EngineView, EngineBroken>? {
+        let bytes? = self.blob(h) else { return null }
+        viewed(bytes)
+    }
+
+    /// Whether `h`'s octets are kept here, never read to say so.
+    fn contains(h: EngineHash) -> bool
+
+    /// Whether `h`'s octets, kept here, are held for this process alone: a write the disk refused. Asked of what this
+    /// store keeps, it is answered from memory, never by reading the store.
+    fn held_aside(h: EngineHash) -> bool
+
+    /// Whether `h`'s octets lie here and hash as they are named: every one of them read.
+    fn reads_back(h: EngineHash) -> bool {
+        let octets? = self.blob(h) else { return false }
+        hash(octets) == h
+    }
+
+    /// The octets kept under `h`, which do not read back, answered no more by this process: what is kept under `h` next is
+    /// written anew.
+    fn let_go(h: EngineHash)
+
+    /// Keeps `bytes`, answering their hash.
+    fn kept(bytes: Bytes) -> EngineHash
+
+    /// The hash `key` names, or none: the newest naming.
+    fn named(key: EngineHash) -> EngineHash?
+
+    /// `key` names `value`, from now on.
+    fn name(key: EngineHash, value: EngineHash)
+
+    /// `body` run while no other store runs one here, what every other named before taken in: how a name is read and named
+    /// anew with nobody's naming lost between. Never inside another turn: the inner one's end lets go of both.
+    fn in_turn(body: fn())
+
+    /// This process was forked: what it writes from now on is its own.
+    fn forked()
+
+    /// What other processes wrote since this store opened, taken in.
+    fn refreshed()
+
+    /// The file the blob `h` lies in, named by its hash, so placing it twice is one file, leased to this store's reader
+    /// until it is released; or why it lies in none.
+    fn placed(h: EngineHash) -> EnginePlaced
+
+    /// Whether what it keeps outlives this process, so another process, its code moved, may read it.
+    fn lasting() -> bool { false }
+
+    /// Whether what sweeps before listed to leave waits for no store that stands open. Never of a store held in memory,
+    /// which goes with its process.
+    fn drained() -> bool
+
+    /// A sweep begun, which leaves `spare` octets of the disk free: all that stands here now is to go, but what
+    /// `kept_through` keeps. A step writes again `copy_most` octets at most, or one segment where that holds more.
+    fn sweeping(spare: int, copy_most: int)
+
+    /// The octets free where the store lies.
+    fn room() -> int
+
+    /// What `keep` names kept through the sweep, and what every live lease holds.
+    fn kept_through(keep: EngineHashes)
+
+    /// How many of those no record stands of.
+    fn absent() -> int
+
+    /// Whether they were told with the index just read again: what no record was found of then lies nowhere.
+    fn looked() -> bool
+
+    /// Whether a record of `h` stands here.
+    fn recorded(h: EngineHash) -> bool
+
+    /// Whether `h` is known to lie nowhere: no record of it was found with the index just read again, now or earlier in
+    /// this sweep.
+    fn gone(h: EngineHash) -> bool
+
+    /// One step of the sweep, taken beside every other store and waiting for none.
+    fn swept() -> EngineSwept
+
+    /// `h` held for this store's reader, whoever collects, until it is released: taken before the blob is read by its
+    /// file, so a reader handing that file to a tool never loses it mid-read; whether the hold was written.
+    fn leased(h: EngineHash) -> bool
+
+    /// `h`, which this store begins from, held until it closes: whether the hold was written.
+    fn begun_from(h: EngineHash) -> bool
+
+    /// What every live lease holds, whoever's it is, what others wrote taken in after it is read.
+    fn leases() -> List<EngineHash>
+
+    /// Everything this store's reader leased let go; a reader that dies lets go of it too.
+    fn released()
+
+    /// The store let go: what it holds and every file it placed. Closed twice, it is closed once; a closed store is
+    /// asked nothing.
+    fn closed()
+
+    /// What the store held let go when the last engine over it closed: a closed store keeps no blob or name.
+    fn forgotten() {}
+
+    /// The octets this store holds.
+    fn octets() -> int
+
+    /// What this process wrote to it by now: nothing, for one that goes with its process.
+    fn wrote() -> EngineWrote { EngineWrote {} }
+
+    /// How many segments this store keeps its records in: one for a store in memory.
+    fn segments() -> int { 1 }
+
+    /// A hold taken on the store by an engine over it.
+    fn held()
+
+    /// A hold let go: the last one closes the store.
+    fn unheld()
+
+    /// What names this store across processes: its directory; none for one that goes with its process.
+    fn identity() -> string?
+
+    /// How many writes this store could not make, its disk refusing them: what they kept is held by this process alone,
+    /// so it is answered here and asked again by the next.
+    fn unkept() -> int
+}
+
+/// What a step of a sweep came to.
+export enum EngineSwept {
+    /// All that was to go has gone: how many files.
+    Done(gone: int)
+    /// There is more to do.
+    More
+    /// What is to go waits for a store that stood open before it was listed to leave.
+    Stands
+    /// What is kept is to be told again, as it stands now, before the next step.
+    Moved
+    /// The disk has fewer than `wants` octets free, so what is kept is not written again and what holds it stays.
+    Short(wants: int)
+    /// Something it was told to keep is not to be read, and nothing goes.
+    Unkept
+}
+
+/// Where a blob lies as a file of its own.
+export enum EnginePlaced {
+    /// The blob's file.
+    At(path: EnginePath)
+    /// The store holds no such blob.
+    Unheld
+    /// The file could not be written: the disk refused it.
+    Unwritten
+    /// The hold on it for this store's reader could not be written, so no file of it is handed out: `why`, as the system
+    /// said it.
+    Unleased(why: string)
+}
+
+/// A path on this machine.
+export type EnginePath = string
+
+/// How many octets one step of a sweep writes again: 256 MB, the most of the disk a compaction takes before it gives any
+/// back.
+export const COPY_MOST: int = 268435456
+
+/// THE MACHINE'S STORE named `name`: one root every image that tells what each question ran shares, else the compiler's own print, whose
+/// binary reads only the answers it wrote, while the trunk's compiler and a lane's unchanged compiler stay warm across runs. It lies under
+/// `$AVRA_MACHINE_STORE_DIR/<name>/<print>`, and nowhere else: a run without one is refused, so no run fills a default
+/// cache nobody chose.
+export fn machine_store(name: string) -> EnginePath {
+    // LICENSED input.asked: where the store lies, never what an answer holds
+    let placed? = env("AVRA_MACHINE_STORE_DIR") else {
+        avra_trap(no_machine_store())
+        return EnginePath("")
+    }
+    let at = store_under(placed, name)
+    marked_used(at.of)
+    at
+}
+
+/// The store named `name` under the directory `placed`, as this image keeps one there.
+export fn store_under(placed: string, name: string) -> EnginePath {
+    machine_root(
+        placed,
+        name,
+        if avra_engine_unit_chunk(0) != null { noted_root() } else { own_print() },
+    )
+}
+
+/// The root every image that tells the code each question ran shares: an answer is filed under that code, never under the
+/// binary that wrote it, so all an image must be to read what another kept is of the same form (`kept_form`).
+export fn noted_root() -> string { "noted-${kept_form().spelled()}" }
+
+extern fn avra_engine_unit_chunk(at: int) -> ptr?
+
+/// The root of machine store `name` under `placed` for compiler print `own`: the binary's own digest, or where this
+/// process can read no binary, a name this process alone mints — never one root shared by every unreadable compiler.
+export fn machine_root(placed: string, name: string, own: string?) -> EnginePath {
+    EnginePath(joined_path(joined_path(placed, name), own ?? unnamed_root()))
+}
+
+/// The unnamed name a store root gets where no compiler print was read: one per process, so every machine store
+/// call in the process reads the answers it wrote.
+once fn unnamed_root() -> string { unnamed_print() }
+
+/// The file in a root marking it used now, as the runner's reaper reads a root's age.
+const USED: string = "used"
+
+/// The least time between two stamps of one root: far inside the reaper's window, far above a publish's.
+const RESTAMP_NS: int = 60000000000
+
+extern fn avra_now_ns() -> int
+
+/// Each root this process opened, by when its stamp was last written.
+once fn used_roots() -> Cell<Map<string, int>> { Cell.new({}) }
+
+/// Writes `root`'s used stamp and files when.
+fn stamped(root: string) {
+    used_roots().put(root, avra_now_ns())
+    let _ = make_dirs(root)
+    let _ = write_text(joined_path(root, USED), "")
+}
+
+/// Marks `root` used now, once per open, so a root kept warm by a compiler is not taken for an old one.
+fn marked_used(root: string) { stamped(root) }
+
+/// Refreshes `root`'s used stamp on a publish, at most once per `RESTAMP_NS`, so a store open past the reaper's window
+/// is not taken for an old one.
+export fn refreshed_used(root: string) {
+    let last? = used_roots().get().get(root) else { return }
+    if avra_now_ns() - last < RESTAMP_NS { return }
+    stamped(root)
+}
+
+/// What is said where a run names no machine store: the one setting every run carries, the shared store or its own.
+fn no_machine_store() -> string {
+    let shared = joined_path(env("HOME") ?? ".", ".avra/shared-store")
+    "no machine store is set: name AVRA_MACHINE_STORE_DIR as the shared store (${shared}) or this job's own — the compiler no longer fills ~/.avra/cache"
+}
+
+extern fn avra_trap(message: string)
+
+/// A store held in this process alone, by each hash's spelling: a blob it places is a file of this process's own, in a
+/// directory under `scratch` — the machine's temporary directory where absent — beside which it collects the directories
+/// of stores whose process is gone.
+export type EngineMemoryStore = {
+    blobs: Cell<Map<string, Bytes>> = Cell.new({}),
+    names: Cell<Map<string, EngineHash>> = Cell.new({}),
+    dir: Cell<string?> = Cell.new(null),
+    scratch: string? = null,
+    /// How many engines over it are open.
+    holds: Cell<int> = Cell.new(0),
+}
+
+/// A store with nothing in it, held in memory.
+export fn memory_store() -> EngineMemoryStore { EngineMemoryStore {} }
+
+impl EngineStore for EngineMemoryStore {
+    fn held() { self.holds.set(self.holds.get() + 1) }
+
+    fn unheld() {
+        self.holds.set(self.holds.get() - 1)
+        if self.holds.get() <= 0 {
+            self.closed()
+            self.forgotten()
+        }
+    }
+
+    fn identity() -> string? { null }
+
+    fn blob(h: EngineHash) -> Bytes? { self.blobs.get().get(h.spelled()) }
+
+    fn contains(h: EngineHash) -> bool { self.blobs.get().has(h.spelled()) }
+
+    fn held_aside(_h: EngineHash) -> bool { false }
+
+    fn let_go(h: EngineHash) { self.blobs.set(self.blobs.get().filter((b) -> b.key != h.spelled())) }
+
+    fn kept(bytes: Bytes) -> EngineHash {
+        let h = hash(bytes)
+        self.blobs.put(h.spelled(), bytes)
+        h
+    }
+
+    fn named(key: EngineHash) -> EngineHash? { self.names.get().get(key.spelled()) }
+
+    fn name(key: EngineHash, value: EngineHash) { self.names.put(key.spelled(), value) }
+
+    fn in_turn(body: fn()) { body() }
+
+    fn forked() {}
+
+    fn refreshed() {}
+
+    fn placed(h: EngineHash) -> EnginePlaced {
+        let octets? = self.blob(h) else { return EnginePlaced.Unheld }
+        let dir? = self.opened_dir() else { return EnginePlaced.Unwritten }
+        let at = "${dir}/${h.spelled()}"
+        if !exists(at) && write_bytes(at, octets) is .Err {
+            let _ = remove(at)
+            return EnginePlaced.Unwritten
+        }
+        EnginePlaced.At(EnginePath(at))
+    }
+
+    fn closed() {
+        let dir? = self.dir.get() else { return }
+        avra_engine_scratch_closed(dir)
+        self.dir.set(null)
+    }
+
+    fn forgotten() {
+        self.blobs.set({})
+        self.names.set({})
+    }
+
+    fn drained() -> bool { false }
+
+    fn sweeping(_spare: int, _copy_most: int) {}
+
+    fn room() -> int { 0 }
+
+    fn kept_through(_keep: EngineHashes) {}
+
+    fn absent() -> int { 0 }
+
+    fn looked() -> bool { true }
+
+    fn recorded(h: EngineHash) -> bool { self.contains(h) }
+
+    fn gone(h: EngineHash) -> bool { !self.contains(h) }
+
+    fn swept() -> EngineSwept { EngineSwept.Stands }
+
+    fn octets() -> int { self.blobs.get().values().fold(0, (n, b) -> n + b.length) }
+
+    fn leased(_h: EngineHash) -> bool { true }
+
+    fn begun_from(_h: EngineHash) -> bool { true }
+
+    fn leases() -> List<EngineHash> { [] }
+
+    fn released() {}
+
+    fn unkept() -> int { 0 }
+}
+
+impl EngineMemoryStore {
+    /// The directory this store places its blobs in, made at its first placing; none where it cannot be made.
+    fn opened_dir() -> string? {
+        let standing = self.dir.get()
+        if standing != null { return standing }
+        // LICENSED input.asked: where this process lays its own blobs, never what a blob holds
+        let tmp = self.scratch ?? env("TMPDIR") ?? "/tmp"
+        let n = opened_dirs().get()
+        opened_dirs().set(n + 1)
+        let dir = "${tmp}/avra-engine-${this_process()}-${n}"
+        if avra_engine_scratch_opened(tmp, dir) < 0 { return null }
+        self.dir.set(dir)
+        dir
+    }
+}
+
+/// How many directories this process's memory stores have opened.
+once fn opened_dirs() -> Cell<int> { Cell.new(0) }
+
+extern fn avra_engine_scratch_opened(tmp: string, dir: string) -> int
+extern fn avra_engine_scratch_closed(dir: string)

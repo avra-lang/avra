@@ -1,0 +1,133 @@
+// A file a program takes in as it is built is judged where it is named, by a check, read by the program or not.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineFileFault, EngineFileState, EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraPackage, AvraSources}
+use tests.package_support.{P, listed_from}
+
+/// `@std/meta`'s two fns that take a file in.
+const TAKING: string = "export fn embed(path: string) -> string { path }\n\nexport fn provided<T>(path: string) -> T { provided<T>(path) }\n"
+
+/// A kind that reads any file.
+const KIND: string = "type K = { n: int }\n\nimpl K {\n    static fn provide(_path: string, octets: Bytes, _digest: string) -> K? { K { n: octets.length } }\n}\n\n"
+
+/// What a check says of the package whose one source is `text`, beside a file of text at `src/x.txt` and one a link leads
+/// to at `src/led.txt`.
+fn said_of_source(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let meta = AvraPackage { name: "@std.meta" }
+    ctx.engine.buffered(EnginePlace.Package(meta.name).at("src/meta.av"), TAKING)
+    meta.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    ctx.engine.buffered(EnginePlace.Package(P.name).at("src/x.txt"), "words")
+    ctx.engine.buffered(EnginePlace.Package(P.name).at("src/led.txt"), "words")
+    ctx.engine
+        .standing_as(EnginePlace.Package(P.name).at("src/led.txt"), EngineFileState { linked: true })
+    ctx.engine
+        .standing_as(
+            EnginePlace.Package(P.name).at("src/kept.txt"),
+            EngineFileState { fault: EngineFileFault.Refused("permission denied") },
+        )
+    let _ = listed_from(["src/main.av", text])
+    P.checked().map((s) -> s.voice.kind?.word ?? s.voice.said).join(", ")
+}
+
+spec "a file taken in" {
+    given "an `embed` nothing reads" {
+        then "of a file of text is quiet" {
+            same(
+                said_of_source("use @std.meta.{embed}\n\nconst T: string = embed(\"x.txt\")\n"),
+                "",
+            )
+        }
+        then "of a file that does not stand is refused" {
+            same(
+                said_of_source("use @std.meta.{embed}\n\nconst T: string = embed(\"none.txt\")\n"),
+                "asset.embed_missing",
+            )
+        }
+        then "of a file outside the package is refused" {
+            same(
+                said_of_source(
+                    "use @std.meta.{embed}\n\nconst T: string = embed(\"../../x.txt\")\n",
+                ),
+                "asset.embed_outside",
+            )
+        }
+        then "of a file a link leads to is refused" {
+            same(
+                said_of_source("use @std.meta.{embed}\n\nconst T: string = embed(\"led.txt\")\n"),
+                "asset.linked",
+            )
+        }
+        then "of a file the machine keeps back is refused" {
+            same(
+                said_of_source("use @std.meta.{embed}\n\nconst T: string = embed(\"kept.txt\")\n"),
+                "asset.refused",
+            )
+        }
+        then "in the body of a fn is judged as in a const" {
+            same(
+                said_of_source(
+                    "use @std.meta.{embed}\n\nfn f() -> string { embed(\"none.txt\") }\n",
+                ),
+                "asset.embed_missing",
+            )
+        }
+        then "taken under another name is the same fn" {
+            same(
+                said_of_source(
+                    "use @std.meta.{embed as taken}\n\nconst T: string = taken(\"none.txt\")\n",
+                ),
+                "asset.embed_missing",
+            )
+        }
+    }
+    given "a path that is no literal" {
+        then "a const's name is refused, though its value is known" {
+            same(
+                said_of_source(
+                    "use @std.meta.{embed}\n\nconst P: string = \"x.txt\"\n\nconst T: string = embed(P)\n",
+                ),
+                "asset.computed",
+            )
+        }
+        then "a literal with a hole is refused as computed" {
+            same(
+                said_of_source(
+                    "use @std.meta.{embed}\n\nfn f(n: string) -> string { embed(\"\${n}.txt\") }\n",
+                ),
+                "asset.computed",
+            )
+        }
+    }
+    given "a kind" {
+        then "`provided` of a file at the package's root that does not stand is refused" {
+            same(
+                said_of_source(
+                    "use @std.meta.{provided}\n\n${KIND}fn f() -> int { provided<K>(\"none.txt\").n }\n",
+                ),
+                "asset.missing",
+            )
+        }
+        then "`provided` of a file that stands is quiet" {
+            same(
+                said_of_source(
+                    "use @std.meta.{provided}\n\n${KIND}fn f() -> int { provided<K>(\"src/x.txt\").n }\n",
+                ),
+                "",
+            )
+        }
+        then "an `asset` nothing reads, of a file that does not stand, is refused" { same(said_of_source("${KIND}asset logo: K = \"none.svg\"\n"), "asset.missing") }
+        then "an `asset` a link leads to is refused" { same(said_of_source("${KIND}asset logo: K = \"src/led.txt\"\n"), "asset.linked") }
+    }
+    then "a program's own fn named `embed` takes no file in" {
+        same(
+            said_of_source(
+                "fn embed(path: string) -> string { path }\n\nlet t = embed(\"none.txt\")\n",
+            ),
+            "",
+        )
+    }
+}

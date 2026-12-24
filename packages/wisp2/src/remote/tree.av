@@ -1,0 +1,267 @@
+//! THIS TREE, THERE TOO: each file by its content, so what goes up is what differs and what went here goes there. The
+//! runner calls the tree by the name its last change gave it, and one it calls the same needs no list to be read.
+use @std.io.{is_file, make_dirs, open_beneath}
+use @std.path.{joined_path}
+use @std.process.{Command, inherited}
+use @std.text.{from_codepoint}
+use @std.time.{ms, now_ns, sleep}
+use commands.children.{bounded_many, bounded_pipeline_run}
+use commands.steps.{portable_tar, printed, run_of, stage_cause, tenths}
+use remote.lane.{RemoteLane}
+use remote.pool.{NOTHING_LEFT, RemoteSeat, RemoteSeeker, while_left}
+use remote.runner.{RemoteSent, Runner, kept}
+use remote.wire.{RemoteTreeId}
+
+/// A file as it stands: the hash of its content, a space, its path.
+export type RemoteFile = string
+
+/// What leads from one tree to another: what stands no more as it did, and what stands now.
+export type RemoteChange = { gone: List<RemoteFile>, came: List<RemoteFile> }
+
+/// Never sent: what runs said, the lead's notes, the tasks, what the tools keep, and any database.
+const ASIDE_DIRS: List<string> = ["build/remote/", ".lead/", ".tasks/", ".claude/", ".avra/"]
+
+/// Where a run leaves what it measured, from the tree's root. Git does not ignore it, so it comes back from a runner; it is
+/// no source, so a tree stands the same with it and none of it is sent.
+export const RUN_LOGS: string = "remote-logs"
+const ASIDE_ENDS: List<string> = [".db", ".db-shm", ".db-wal"]
+
+impl RemoteFile {
+    /// Its path, past its hash.
+    fn path() -> string { self.of.substring(self.of.index_of(" ") + 1, self.of.length) }
+}
+
+/// Whether a path is sent at all.
+export fn sent_at_all(path: string) -> bool {
+    !path.is_empty() &&
+        !path.contains("\n") &&
+        !ASIDE_DIRS.any((d) -> path.starts_with(d)) &&
+        !ASIDE_ENDS.any((e) -> path.ends_with(e))
+}
+
+/// Whether a path git does not track is sent: what runs left is not.
+export fn untracked_sent(path: string) -> bool { sent_at_all(path) && !path.starts_with("${RUN_LOGS}/") }
+
+/// How many octets the files git does not track may hold together, since every runner of a run is sent them.
+export const UNTRACKED_MOST = 8000000
+
+/// How many of them a refusal names.
+const HEAVY_NAMED = 5
+
+/// A file git does not track, and its size in octets.
+export type RemoteLoose = { path: string, octets: int }
+
+/// Why a tree with the files `loose` is sent to nobody, the heaviest named; empty where they are light.
+export fn heavy_refusal(loose: List<RemoteLoose>) -> string {
+    let all = [f.octets for f in loose].sum() ?? 0
+    if all <= UNTRACKED_MOST { return "" }
+    let named = loose
+        .sorted_by_key((f) -> -f.octets)
+        .take(HEAVY_NAMED)
+        .map((f) -> "${f.path} (${f.octets / 1000000} MB)")
+    "${loose.length} file(s) here that git does not track hold ${all / 1000000} MB, and every runner would be sent them: ${named.join(", ")}. Move them out of the tree, or have git ignore them; nothing was run"
+}
+
+/// What each tree weighed so far came to, by its root, and whether one is weighed now.
+once fn weighed() -> Cell<Map<string, string>> { Cell.new({}) }
+once fn weighing() -> Cell<bool> { Cell.new(false) }
+
+/// What leads from `there` to `here`.
+export fn change_between(there: List<RemoteFile>, here: List<RemoteFile>) -> RemoteChange {
+    let stood = marked([f.of for f in there])
+    let stands = marked([f.of for f in here])
+    RemoteChange {
+        gone: [f for f in there if !stands.has(f.of)],
+        came: [f for f in here if !stood.has(f.of)],
+    }
+}
+
+/// Each of `words`, to be asked for by itself.
+fn marked(words: List<string>) -> Map<string, bool> {
+    mut all: Map<string, bool> = {}
+    for w in words { all.set(w, true) }
+    all
+}
+
+impl RemoteChange {
+    fn is_empty() -> bool { self.gone.is_empty() && self.came.is_empty() }
+
+    /// As the runner reads it: a line a file, `-` one that stood and `+` one that stands.
+    fn lines() -> string { [..["-${f.of}" for f in self.gone], ..["+${f.of}" for f in self.came], ""].join("\n") }
+}
+
+/// What a seeker found, and how long it waited for that.
+type FoundSeat = { seat: Result<RemoteSeat, string>, took_ns: int }
+
+fn found_timed(seeker: RemoteSeeker) -> FoundSeat {
+    let began = now_ns()
+    let seat = seeker.found()
+    FoundSeat { seat: seat, took_ns: now_ns() - began }
+}
+
+/// A tree here, and where it stands on a runner.
+export type RemoteTree = { lane: RemoteLane }
+
+impl RemoteTree {
+    fn git(words: List<string>) -> Result<Command, string> { run_of("git", ["-C", self.lane.root].concat(words)) }
+
+    /// Why this tree is sent to nobody, empty where it is light: weighed once a process, whoever asks beside it waiting for that.
+    fn heavy() -> Result<string, string> {
+        while weighing().get() { sleep(ms(10)) }
+        let known = weighed().get().get(self.lane.root)
+        if known != null { return .Ok(known!) }
+        weighing().set(true)
+        defer weighing().set(false)
+        let why = self.weighs()?
+        weighed().put(self.lane.root, why)
+        .Ok(why)
+    }
+
+    /// That, weighed now.
+    fn weighs() -> Result<string, string> {
+        let loose = (printed(self.git(["ls-files", "-o", "--exclude-standard", "-z"])?)?)
+            .split(NUL())
+            .filter(untracked_sent)
+        .Ok(
+            heavy_refusal(
+                [RemoteLoose { path: p, octets: octets_of(self.lane.root, p) } for p in loose],
+            ),
+        )
+    }
+
+    /// Every file git tracks or would, as it stands, but for what runs left.
+    fn files() -> Result<List<RemoteFile>, string> {
+        let asked = [
+            self.git(["ls-files", "-s", "-z"])?,
+            self.git(["ls-files", "-m", "-z"])?,
+            self.git(["ls-files", "-o", "--exclude-standard", "-z"])?,
+        ]
+        let said = match bounded_many(asked, asked.length) {
+            .Ok(os) -> os,
+            .Err(e) -> { fail e.describe().message },
+        }
+        if said.any(!(it.exit is .Clean)) { fail "git does not list ${self.lane.root}: ${said[0].out.stderr}" }
+        let moved = said[1]
+            .out
+            .stdout
+            .split(NUL())
+            .filter(sent_at_all)
+            .concat(said[2].out.stdout.split(NUL()).filter(untracked_sent))
+        let apart = marked(moved)
+        let tracked = [t! for t in said[0].out.stdout.split(NUL()).map(tracked_file) if t != null]
+        let still = [f for f in tracked if !apart.has(f.path()) && sent_at_all(f.path())]
+        let all = still
+            .concat(self.hashed([p for p in moved if is_file(joined_path(self.lane.root, p))])?)
+        if all.is_empty() { return .Ok([]) }
+        let sorted = printed(
+            run_of("sh", ["-c", "LC_ALL=C sort -k2"])? with { stdin: .Lines(all.map((f) -> f.of)) },
+        )?
+        .Ok(sorted.split("\n").filter((l) -> !l.is_empty()).map((l) -> RemoteFile(l)))
+    }
+
+    /// Each of `paths` by the content it has now, as git hashes it.
+    fn hashed(paths: List<string>) -> Result<List<RemoteFile>, string> {
+        if paths.is_empty() { return .Ok([]) }
+        let asked = self.git(["hash-object", "--no-filters", "--stdin-paths"])? with { stdin: .Lines(paths) }
+        let hashes = (printed(asked)?).trim().split("\n")
+        if hashes.length != paths.length { fail "git hashed ${hashes.length} of ${paths.length} files" }
+        .Ok([RemoteFile("${hashes[i]} ${p}") for i, p in paths])
+    }
+
+    /// A place found by `seeker`, and the tree there made this one; the files are read while the place is found. Where
+    /// verbose, each phase's time is said: the wait for a runner, the files listed, what was sent. A runner that has not the compiler
+    /// for it is sent nothing, and another found.
+    fn placed(seeker: RemoteSeeker) -> Result<Runner, string> {
+        let heavy = self.heavy()?
+        if !heavy.is_empty() { fail heavy }
+        let finding = spawn found_timed(seeker)
+        let listing_began = now_ns()
+        let mine = self.files()?
+        let listing_ns = now_ns() - listing_began
+        mut found = finding.await
+        mut seat = found.seat?
+        while !self.readied(seeker, seat.runner, () -> seeker.follows(seat.runner))? {
+            found = found_timed(seeker)
+            seat = found.seat?
+        }
+        let runner = seat.runner
+        let there = match seat.place { .Differs(files) -> files, rest -> [] }
+        let here = [RemoteFile(l) for l in there if !l.is_empty()]
+        let change = change_between(here, mine)
+        let send_began = now_ns()
+        let _ = self
+            .readied(
+                seeker,
+                runner,
+                () -> self.sent_to(runner, change, mine) catch why -> {
+                    seeker.gives_back(runner)
+                    fail why
+                },
+            )?
+        runner
+            .said(
+                "waited ${tenths(found.took_ns)} for a runner, listed the files in ${tenths(listing_ns)}, sent ${change.came.length} of ${mine.length} in ${tenths(now_ns() - send_began)}",
+            )
+        .Ok(runner)
+    }
+
+    /// `step` done to make `runner` ready while the round of `seeker` has something left for it; let go of, and its place given back,
+    /// once it has not.
+    fn readied<T>(seeker: RemoteSeeker, runner: Runner, step: fn() -> Result<T, string>) -> Result<
+        T,
+        string,
+    > {
+        let done = while_left(seeker.left, step)
+        if done is .Err(why) {
+            if why == NOTHING_LEFT { seeker.gives_back(runner) }
+        }
+        done
+    }
+
+    /// `change` sent to `runner`, whose tree is then `mine`; nothing where it stands so already.
+    fn sent_to(runner: Runner, change: RemoteChange, mine: List<RemoteFile>) -> Result<
+        string,
+        string,
+    > {
+        if change.is_empty() { return .Ok("") }
+        let id = RemoteTreeId("${now_ns()}")
+        self.taken(runner, id, change)?
+        runner.keeps(self.lane.id, RemoteSent { tree: id, files: [f.of for f in mine] })
+    }
+
+    /// `change` sent, and the tree there called `id`: the list first, then each file that came, as one archive.
+    fn taken(runner: Runner, id: RemoteTreeId, change: RemoteChange) -> Result<string, string> {
+        let aside = "${runner.sent_at(self.lane.id)}.change"
+        if make_dirs(aside) is .Err(_) { fail "${aside} could not be made" }
+        kept(joined_path(aside, ".warm-change"), change.lines())?
+        let names = ["-C", aside, ".warm-change", "-C", self.lane.root]
+            .concat([f.path() for f in change.came])
+        let packed = portable_tar(["-cf", "-", "-T", "-"])? with { stdin: .Lines(names) }
+        let pipe = packed.pipe(runner.there(["take", self.lane.id.of, id.of])?)
+        match bounded_pipeline_run(pipe) {
+            .Ok(o) -> .Ok(o.stdout),
+            .Err(.StageFailed(stage, exit, outs)) -> .Err("the files did not go to ${runner.name.of}: ${stage_cause(stage, exit, outs)}"),
+            .Err(e) -> .Err("the files did not go to ${runner.name.of}: ${e.describe().message}"),
+        }
+    }
+}
+
+/// The size of the file `path` under `root`; none of one that is a link or is gone.
+fn octets_of(root: string, path: string) -> int {
+    let file = open_beneath(root, path) catch { return 0 }
+    let _ = file.close()
+    file.size
+}
+
+/// A line of `git ls-files -s`, `<mode> <hash> <stage>`, a tab, the path; none for a submodule.
+fn tracked_file(line: string) -> RemoteFile? {
+    let words = line.split("\t")
+    if words.length != 2 { return null }
+    let facts = words[0].split(" ")
+    if facts[0] == SUBMODULE { null } else { RemoteFile("${facts[1]} ${words[1]}") }
+}
+
+const SUBMODULE = "160000"
+
+/// What parts two paths in git's answer.
+fn NUL() -> string { from_codepoint(0) }

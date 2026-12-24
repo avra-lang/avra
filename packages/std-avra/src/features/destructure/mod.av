@@ -1,0 +1,41 @@
+//! DESTRUCTURE: a pattern that takes a value apart — a record pattern `P { x, y: 0, .. }`, each field it names bound or
+//! met by a pattern of its own, and a list pattern `[a, ..rest]` — in a `match` arm, under `is`, inside another pattern,
+//! and after a `let`, where a value it may not take leaves by the `else`.
+//!
+//! COST: a record pattern reads each field it names once, a load per field; a list pattern reads its length, then each
+//! element it names — `..rest` the one slice of what it skips. A `let` lowers its value once and asks its pattern once.
+use @std.syntax.{constraint, lower, rule, shape}
+use feature.{language_feature}
+
+/// A record or a list pattern takes a value apart — in an arm, under `is`, inside another pattern, and after a `let`,
+/// whose `else` leaves where the pattern does not take the value.
+export language_feature destructure_feature {
+    name: "destructure"
+    /// A list pattern is a list: each element pattern one of its elements, a `..rest` the list of those it skips.
+    rule list_pattern {
+        exported: true
+        shape: shape { "[" ((pattern | spread:".." rest:name?) % ","?)? "]" }
+        defines: ["rest"]
+        lowers: [lower { list_taken(pattern, spread, rest) }]
+        types: [constraint { it ~= List<E> }, constraint { pattern = E }, constraint { rest = List<E> }]
+    }
+    /// A record pattern is the record it names: each field it names binds, or meets its own pattern, at the field's type.
+    rule record_pattern {
+        exported: true
+        shape: shape { name "{" (field_pattern % ","?)? "}" }
+        refers: ["name"]
+        types: [constraint { it = written.name }]
+        lowers: [lower { record_taken(field_pattern) }]
+    }
+    /// A field a record pattern names: met by a pattern, bound by its own name, or `..` for every field it leaves off.
+    rule field_pattern {
+        exported: true
+        shape: shape { word ":" pattern | bound:name | rest:".." }
+        defines: ["bound"]
+        types: [
+            constraint { pattern = member(record_pattern, word) },
+            constraint { bound = member(record_pattern, bound) },
+        ]
+        lowers: [lower { field_taken(word, pattern, bound) unless rest }, lower { any_taken() when rest }]
+    }
+}

@@ -1,0 +1,1162 @@
+//! THE GRAPH OF READS. Each question an engine knows stands at a PLACE, a small int, and what it read and who read it
+//! are runs of places: so what a move touches is told by walking ints, and no answer, no trace and no question is read
+//! back to say that one still stands. The graph a process resumed lies in columns, read where they lie; what it learned
+//! since stands over them, by place.
+//! A place is in one of three states: it STANDS, its answer as good as held; it is SUSPECT, something it rests on having
+//! moved, and stands again once each of its reads does, answering as it did; or it is GONE, what it read having moved
+//! itself, so only its traces or its body answer it now.
+//! WHAT STANDS READ ONLY WHAT STANDS: one that moved tells all that rests on it, and one learned over a read that does not
+//! stand is gone as it is learned, its answer good for who asked and held for no other. So nothing stands on itself by way of
+//! others, a cycle but as one, all its questions at once; and telling stops at a suspect, every reader of which is told
+//! already. A question whose reads did not all stand, answering what it saw, when it was learned — one on a cycle, one
+//! that read through another engine — is UNSURE: touched, it is gone, for its reads alone cannot say it stands.
+use @std.engine.encoding.{EngineBroken, EngineInts, EngineView, Encoded}
+use @std.engine.hash.{EngineHash, hash_of_words}
+
+/// A graph laid in columns, an item a place: each question's key and answer, what it read, who read it, and how it was
+/// left. `by_key` is every place, ascending by its key's high word.
+@Encoded
+export type EngineColumns = {
+    key_highs: List<int>,
+    key_lows: List<int>,
+    answer_highs: List<int>,
+    answer_lows: List<int>,
+    marks: List<int>,
+    read_starts: List<int>,
+    reads: List<int>,
+    reader_starts: List<int>,
+    readers: List<int>,
+    by_key: List<int>,
+    /// Which place asked each first, as they were laid; -1 where none did.
+    askers: List<int>,
+    /// Each place whose reads alone do not say it stands, ascending: one on a cycle is read by what it read.
+    unsure: List<int>,
+    /// The revision each place's answer hash last changed at.
+    changed_at: List<int>,
+    /// The revision each place's reads were last verified at.
+    verified_at: List<int>,
+}
+
+/// How a column says a place was left: standing sure, standing unsure, or holding no answer.
+const SURE: int = 0
+
+const UNSURE: int = 1
+
+const UNHELD: int = 2
+
+/// What a process learned of one place: what it answers, the places it read where the columns do not say so already, and
+/// whether its reads alone say it stands.
+@Encoded
+export type EngineNode = { place: int, answer: EngineHash, reads: List<int>?, sure: bool, changed_at: int = 0, verified_at: int = 0 }
+
+/// What a process knows over the columns it resumed: the questions new to them, in place order from where they end, each
+/// place it learned, and the places it left suspect and gone.
+@Encoded
+export type EngineOver = {
+    fresh: List<EngineHash> = [],
+    learned: List<EngineNode> = [],
+    suspects: List<int> = [],
+    gone: List<int> = [],
+}
+
+impl EngineOver {
+    /// How much it holds.
+    fn size() -> int { self.fresh.length + self.learned.length + self.suspects.length + self.gone.length }
+
+    /// How many places runs up to the revision `now` played back of it: each learned, once a run since it was last verified.
+    fn played(now: int) -> int { self.learned.map((n) -> now - n.verified_at).sum() }
+
+    /// What this changed since `was`: what it adds, and what left; none where its fresh questions do not extend `was`'s.
+    fn since(was: EngineOver) -> EngineOverMoved? {
+        if self.fresh.length < was.fresh.length || self.fresh.take(was.fresh.length) != was.fresh { return null }
+        mut before: Map<int, EngineNode> = {}
+        for n in was.learned { before.set(n.place, n) }
+        let learned = placed(self.learned.map(it.place))
+        let was_suspects = placed(was.suspects)
+        let suspects = placed(self.suspects)
+        let was_gone = placed(was.gone)
+        let gone = placed(self.gone)
+        EngineOverMoved {
+            added: EngineOver {
+                fresh: self.fresh.drop(was.fresh.length),
+                learned: [n for n in self.learned if before.get(n.place) == null || !same_node(before.get(n.place)!, n)],
+                suspects: [p for p in self.suspects if !was_suspects.has(p)],
+                gone: [p for p in self.gone if !was_gone.has(p)],
+            },
+            left: EngineLeft {
+                learned: [n.place for n in was.learned if !learned.has(n.place)],
+                suspects: [p for p in was.suspects if !suspects.has(p)],
+                gone: [p for p in was.gone if !gone.has(p)],
+            },
+        }
+    }
+
+    /// This, then `moved`: what it adds over what of this did not leave.
+    fn then(moved: EngineOverMoved) -> EngineOver {
+        let relearned = placed(moved.left.learned.concat(moved.added.learned.map(it.place)))
+        let unsuspected = placed(moved.left.suspects)
+        let back = placed(moved.left.gone)
+        EngineOver {
+            fresh: self.fresh.concat(moved.added.fresh),
+            learned: [n for n in self.learned if !relearned.has(n.place)].concat(moved.added.learned),
+            suspects: [p for p in self.suspects if !unsuspected.has(p)].concat(moved.added.suspects),
+            gone: [p for p in self.gone if !back.has(p)].concat(moved.added.gone),
+        }
+    }
+}
+
+/// The places learned, suspect and gone over the columns that left since an over before.
+@Encoded
+export type EngineLeft = { learned: List<int> = [], suspects: List<int> = [], gone: List<int> = [] }
+
+impl EngineLeft {
+    fn is_empty() -> bool { self.learned.is_empty() && self.suspects.is_empty() && self.gone.is_empty() }
+
+    /// What left by this or by `next`.
+    fn and(next: EngineLeft) -> EngineLeft {
+        EngineLeft {
+            learned: self.learned.concat(next.learned).distinct(),
+            suspects: self.suspects.concat(next.suspects).distinct(),
+            gone: self.gone.concat(next.gone).distinct(),
+        }
+    }
+}
+
+/// What an over changed since one before: what it adds, and what left.
+@Encoded
+export type EngineOverMoved = { added: EngineOver, left: EngineLeft }
+
+/// Whether two nodes say the same of a place, their revisions apart.
+fn same_node(a: EngineNode, b: EngineNode) -> bool {
+    a.place == b.place && a.answer == b.answer && a.reads == b.reads && a.sure == b.sure
+}
+
+/// Each of `places` put in a set.
+fn placed(places: List<int>) -> EnginePlaces {
+    mut words = [0 for _w in 0..(places.fold(-1, (top, p) -> if p > top { p } else { top }) >> 6) + 1]
+    for p in places { words.set(p >> 6, words[p >> 6] | (1 << (p & 63))) }
+    EnginePlaces { words: Cell.new(words) }
+}
+
+/// Columns read where they lie, and the blob they were kept as.
+export type EngineLaid = {
+    blob: EngineHash,
+    count: int,
+    key_highs: EngineInts,
+    key_lows: EngineInts,
+    answer_highs: EngineInts,
+    answer_lows: EngineInts,
+    marks: EngineInts,
+    read_starts: EngineInts,
+    reads: EngineInts,
+    reader_starts: EngineInts,
+    readers: EngineInts,
+    by_key: EngineInts,
+    askers: EngineInts,
+    unsure: EngineInts,
+    changed_at: EngineInts,
+    verified_at: EngineInts,
+}
+
+/// How many looks for a key go by how far off its word says it is, before halves.
+const NEAR_LOOKS: int = 8
+
+/// The least high word a key has, and how many of a word's low bits say too little of where it lies to count.
+const LEAST_WORD: int = 1 << 63
+const SPREAD_SHIFT: int = 33
+const SPREAD_BITS: int = 31
+
+/// The ints of the column at `node`.
+fn column(node: Result<EngineView, EngineBroken>) -> Result<EngineInts, EngineBroken> { (node?).ints()? }
+
+/// The columns kept as `blob`, rooted at `root`, read where they lie: broken where a column is not as long as the rest
+/// make it. What a column names is as whoever laid it said, for a blob is named by its octets.
+export fn laid_columns(blob: EngineHash, root: EngineView) -> Result<EngineLaid, EngineBroken> {
+    let laid = EngineLaid {
+        blob: blob,
+        count: (column(EngineColumns.marks_node(root))?).length,
+        key_highs: column(EngineColumns.key_highs_node(root))?,
+        key_lows: column(EngineColumns.key_lows_node(root))?,
+        answer_highs: column(EngineColumns.answer_highs_node(root))?,
+        answer_lows: column(EngineColumns.answer_lows_node(root))?,
+        marks: column(EngineColumns.marks_node(root))?,
+        read_starts: column(EngineColumns.read_starts_node(root))?,
+        reads: column(EngineColumns.reads_node(root))?,
+        reader_starts: column(EngineColumns.reader_starts_node(root))?,
+        readers: column(EngineColumns.readers_node(root))?,
+        by_key: column(EngineColumns.by_key_node(root))?,
+        askers: column(EngineColumns.askers_node(root))?,
+        unsure: column(EngineColumns.unsure_node(root))?,
+        changed_at: column(EngineColumns.changed_at_node(root))?,
+        verified_at: column(EngineColumns.verified_at_node(root))?,
+    }
+    if !laid.fits() { fail EngineBroken { at: root.at } }
+    laid
+}
+
+impl EngineLaid {
+    /// Whether every column is as long as `count` makes it.
+    fn fits() -> bool {
+        let n = self.count
+        [
+                self.key_highs,
+                self.key_lows,
+                self.answer_highs,
+                self.answer_lows,
+                self.by_key,
+                self.askers,
+                self.changed_at,
+                self.verified_at,
+            ]
+                .all(it.length == n) &&
+            [self.read_starts, self.reader_starts].all(it.length == n + 1) &&
+            self.read_starts.at(n) == self.reads.length &&
+            self.reader_starts.at(n) == self.readers.length
+    }
+
+    fn key_at(place: int) -> EngineHash { hash_of_words(self.key_highs.at(place), self.key_lows.at(place)) }
+
+    /// How many keys lie from the high word `from` to `to`, below none where `to` is the less, as many as evenly spread ones would.
+    fn keys_between(to: int, from: int) -> int { (((to >> SPREAD_SHIFT) - (from >> SPREAD_SHIFT)) * self.count) >> SPREAD_BITS }
+
+    /// What `place` answered; none where it held no answer.
+    fn answer_at(place: int) -> EngineHash? {
+        if self.marks.at(place) == UNHELD { null } else { hash_of_words(self.answer_highs.at(place), self.answer_lows.at(place)) }
+    }
+
+    /// Where the question known as `key` stands. A key is a hash, so its high word says near enough how far along every key it
+    /// lies: it is looked for from there, each look saying how far off the next is, and by halves what is left where a few of
+    /// those did not find it. Else the first place in key order whose high word is not below its own, then onward while it
+    /// matches.
+    fn place_of(key: EngineHash) -> int? {
+        mut low = 0
+        mut high = self.count
+        mut near = self.keys_between(key.high, LEAST_WORD)
+        mut looks = 0
+        while low < high {
+            let mid = if looks >= NEAR_LOOKS { (low + high) / 2 } else if near < low { low } else if near >= high { high - 1 } else { near }
+            let place = self.by_key.at(mid)
+            let at = self.key_highs.at(place)
+            if at == key.high && self.key_lows.at(place) == key.low { return place }
+            if at < key.high { low = mid + 1 } else { high = mid }
+            let off = self.keys_between(key.high, at)
+            near = mid + if off == 0 { 1 } else { off }
+            looks = looks + 1
+        }
+        while low < self.count {
+            let place = self.by_key.at(low)
+            if self.key_highs.at(place) != key.high { return null }
+            if self.key_lows.at(place) == key.low { return place }
+            low = low + 1
+        }
+        null
+    }
+}
+
+/// A set of places, a bit each, written in place.
+type EnginePlaces = { words: Cell<List<int>> = Cell.new([]) }
+
+impl EnginePlaces {
+    fn has(place: int) -> bool {
+        place >> 6 < self.words.get().length &&
+            (self.words.get()[place >> 6] >> (place & 63)) & 1 == 1
+    }
+
+    /// `place` put in: whether it was out.
+    fn put(place: int) -> bool {
+        while self.words.get().length <= place >> 6 { self.words.push(0) }
+        let word = self.words.get()[place >> 6]
+        if (word >> (place & 63)) & 1 == 1 { return false }
+        self.words.set_at(place >> 6, word | (1 << (place & 63)))
+        true
+    }
+
+    /// Each of `places` put in at once: one word written for each the places reach.
+    fn put_all(places: List<int>) {
+        let more = placed(places).words.get()
+        mut words = self.words.get()
+        while words.length < more.length { words.push(0) }
+        for i, w in more { if w != 0 { words.set(i, words[i] | w) } }
+        self.words.set(words)
+    }
+
+    /// `place` taken out.
+    fn drop(place: int) { if self.has(place) { self.words.set_at(place >> 6, self.words.get()[place >> 6] ^ (1 << (place & 63))) } }
+
+    /// Every place in, ascending.
+    fn listed() -> List<int> { [i * 64 + b for i, word in self.words.get() if word != 0 for b in 0..64 if (word >> b) & 1 == 1] }
+}
+
+/// Numbers below 2^32, two to a word.
+type EngineHalves = { words: Cell<List<int>> = Cell.new([]), count: Cell<int> = Cell.new(0) }
+
+/// The bits a number takes.
+const HALF: int = 4294967295
+
+impl EngineHalves {
+    fn at(i: int) -> int { (self.words.get()[i >> 1] >> ((i & 1) << 5)) & HALF }
+
+    fn push(n: int) {
+        let i = self.count.get()
+        if i & 1 == 0 { self.words.push(n) } else { self.words.set_at(i >> 1, self.words.get()[i >> 1] | (n << 32)) }
+        self.count.set(i + 1)
+    }
+
+    /// The `i`th made `n`.
+    fn set_at(i: int, n: int) {
+        let shift = (i & 1) << 5
+        self.words.set_at(i >> 1, (self.words.get()[i >> 1] & (HALF << 32 - shift)) | (n << shift))
+    }
+}
+
+/// What places learned they read, in one run of STRETCHES: each a place, how many it read, and each of those in order. A
+/// place that reads otherwise has a new stretch at the end, and the one before it is dead.
+type EngineStretches = { run: EngineHalves = EngineHalves {}, dead: Cell<int> = Cell.new(0) }
+
+/// The shortest run laid again for what is dead in it.
+const LEAST_LAID_AGAIN: int = 64
+
+impl EngineStretches {
+    /// `reads` of `place` put at the end: where its stretch begins.
+    fn put(place: int, reads: List<int>) -> int {
+        let at = self.run.count.get()
+        self.run.push(place)
+        self.run.push(reads.length)
+        for r in reads { self.run.push(r) }
+        at
+    }
+
+    fn place(at: int) -> int { self.run.at(at) }
+
+    fn count(at: int) -> int { self.run.at(at + 1) }
+
+    fn read(at: int, i: int) -> int { self.run.at(at + 2 + i) }
+
+    fn reads(at: int) -> List<int> { [self.read(at, i) for i in 0..self.count(at)] }
+
+    /// Where the stretch after the one at `at` begins, or the run ends.
+    fn after(at: int) -> int { at + 2 + self.count(at) }
+
+    /// The stretch at `at` is dead.
+    fn left(at: int) { self.dead.set(self.dead.get() + self.after(at) - at) }
+
+    /// Whether more of it is dead than not.
+    fn owed() -> bool { self.run.count.get() >= LEAST_LAID_AGAIN && self.dead.get() * 2 > self.run.count.get() }
+}
+
+/// Who read each place, linked from the stretches when it is first asked and not before: a link is a reader and the link
+/// made before it of the same read, its number counted from 1.
+type EngineLinks = { last: EngineByPlace, links: Cell<List<int>> = Cell.new([]), linked: Cell<int> = Cell.new(0) }
+
+impl EngineLinks {
+    /// The link made last of `read`; 0 where nothing read it.
+    fn last_of(read: int) -> int { self.last.at(read) }
+
+    fn stretch(link: int) -> int { self.links.get()[link - 1] >> 32 }
+
+    /// The link made before `link` of the same read; 0 where it is the first.
+    fn before(link: int) -> int { self.links.get()[link - 1] & HALF }
+
+    fn put(read: int, stretch: int) {
+        self.links.push((stretch << 32) | self.last_of(read))
+        self.last.put(read, self.links.get().length)
+    }
+}
+
+/// A number a place, 0 where it has none: in a run for the places from `from` on, given out in order, and by key for those
+/// below, few of which one process learns anything of.
+type EngineByPlace = { from: int, below: Cell<Map<int, int>> = Cell.new({}), above: EngineHalves = EngineHalves {} }
+
+/// Every place with none, the run beginning at `from`.
+fn by_place(from: int) -> EngineByPlace { EngineByPlace { from: from } }
+
+impl EngineByPlace {
+    fn at(place: int) -> int {
+        if place < self.from { return self.below.get().get(place) ?? 0 }
+        if place - self.from < self.above.count.get() { self.above.at(place - self.from) } else { 0 }
+    }
+
+    fn put(place: int, n: int) {
+        if place < self.from { return self.below.put(place, n) }
+        while self.above.count.get() <= place - self.from { self.above.push(0) }
+        self.above.set_at(place - self.from, n)
+    }
+}
+
+/// What the question known as `key` answered, and what it read to.
+export type EngineLearned = { key: EngineHash, answer: EngineHash, reads: List<EngineRead> }
+
+/// A place, and what it answered.
+type EngineAnswered = { place: int, answer: EngineHash }
+
+/// None of the readers told stands: each read the whole of an answer that moved.
+fn none_apart(_was: EngineHash, _readers: List<int>) -> EnginePlaces { EnginePlaces {} }
+
+/// What a process learned of one place: `stretch` is where what it read stands, none where the columns say it already.
+type EngineKnown = { place: int, answer: EngineHash, stretch: int?, sure: bool }
+
+/// The questions new to the columns, each key's words: the `i`th is known by `slots`, where it stands as `i + 1` at the first
+/// free slot from its low word on. At most half the slots are taken.
+type EngineFresh = {
+    highs: Cell<List<int>> = Cell.new([]),
+    lows: Cell<List<int>> = Cell.new([]),
+    slots: Cell<EngineHalves> = Cell.new(free_slots(64)),
+}
+
+/// `count` slots, a power of two, every one free.
+fn free_slots(count: int) -> EngineHalves { EngineHalves { words: Cell.new([0 for _i in 0..count / 2]), count: Cell.new(count) } }
+
+impl EngineFresh {
+    fn count() -> int { self.highs.get().length }
+
+    fn key(i: int) -> EngineHash { hash_of_words(self.highs.get()[i], self.lows.get()[i]) }
+
+    /// Which is `key`; none where none is.
+    fn index_of(key: EngineHash) -> int? {
+        let i = self.slots.get().at(self.slot_of(key)) - 1
+        if i < 0 { null } else { i }
+    }
+
+    /// The slot that says which is `key`, or the free one that would.
+    fn slot_of(key: EngineHash) -> int {
+        let slots = self.slots.get()
+        let last = slots.count.get() - 1
+        mut at = key.low & last
+        while true {
+            let i = slots.at(at) - 1
+            if i < 0 || self.lows.get()[i] == key.low && self.highs.get()[i] == key.high { return at }
+            at = at + 1 & last
+        }
+        at
+    }
+
+    /// `key`, which none is yet, put last.
+    fn put(key: EngineHash) {
+        if (self.count() + 1) * 2 > self.slots.get().count.get() {
+            self.slots.set(free_slots(self.slots.get().count.get() * 2))
+            for i in 0..self.count() { self.slots.get().set_at(self.slot_of(self.key(i)), i + 1) }
+        }
+        let at = self.slot_of(key)
+        self.highs.push(key.high)
+        self.lows.push(key.low)
+        self.slots.get().set_at(at, self.count())
+    }
+}
+
+/// What a process learned of places, a column for each thing, in the order it learned them: which is a place's, counted from 1,
+/// `rows` says.
+type EngineKnowns = {
+    rows: EngineByPlace,
+    places: EngineHalves = EngineHalves {},
+    highs: Cell<List<int>> = Cell.new([]),
+    lows: Cell<List<int>> = Cell.new([]),
+    /// Where each place's stretch begins, counted from 1, over a bit that says its reads alone say it stands.
+    rests: Cell<List<int>> = Cell.new([]),
+}
+
+impl EngineKnowns {
+    fn answer(row: int) -> EngineHash { hash_of_words(self.highs.get()[row - 1], self.lows.get()[row - 1]) }
+
+    fn answers(row: int, answer: EngineHash) -> bool { self.lows.get()[row - 1] == answer.low && self.highs.get()[row - 1] == answer.high }
+
+    fn sure(row: int) -> bool { self.rests.get()[row - 1] & 1 == 1 }
+
+    /// Where the stretch of the place in `row` begins; none where it has none.
+    fn stretch(row: int) -> int? {
+        let begins = self.rests.get()[row - 1] >> 1
+        if begins == 0 { null } else { begins - 1 }
+    }
+
+    fn stretch_moved(row: int, to: int) { self.rests.set_at(row - 1, (to + 1 << 1) | (self.rests.get()[row - 1] & 1)) }
+
+    fn put(known: EngineKnown) {
+        let rests = ((known.stretch ?? -1) + 1 << 1) | if known.sure { 1 } else { 0 }
+        let row = self.rows.at(known.place)
+        if row == 0 {
+            self.places.push(known.place)
+            self.highs.push(known.answer.high)
+            self.lows.push(known.answer.low)
+            self.rests.push(rests)
+            self.rows.put(known.place, self.places.count.get())
+            return
+        }
+        self.highs.set_at(row - 1, known.answer.high)
+        self.lows.set_at(row - 1, known.answer.low)
+        self.rests.set_at(row - 1, rests)
+    }
+
+    fn all() -> List<EngineKnown> {
+        [EngineKnown {
+            place: self.places.at(row - 1),
+            answer: self.answer(row),
+            stretch: self.stretch(row),
+            sure: self.sure(row),
+        } for row in 1..self.places.count.get() + 1]
+    }
+}
+
+/// The revisions a place was learned and verified at: the few over the columns that were edited since they were laid.
+type EngineRevs = { changed_at: int, verified_at: int }
+
+/// The graph as a process knows it: the columns it resumed, and over them the questions new to them, what it learned of
+/// each place, and the places suspect, gone, and being settled.
+export type EngineGraph = {
+    laid: EngineLaid? = null,
+    fresh: EngineFresh = EngineFresh {},
+    learned: EngineKnowns = EngineKnowns { rows: by_place(0) },
+    stretches: Cell<EngineStretches> = Cell.new(EngineStretches {}),
+    links: Cell<EngineLinks> = Cell.new(EngineLinks { last: by_place(0) }),
+    suspects: EnginePlaces = EnginePlaces {},
+    gone: EnginePlaces = EnginePlaces {},
+    settling: EnginePlaces = EnginePlaces {},
+    /// What is owed a look, and where each place stands in the order that says when: a number for one learned out of the
+    /// columns' own (order.av). `around` rests on itself, and has none.
+    owed: EnginePending = EnginePending {},
+    turns: EngineByPlace = by_place(0),
+    around: EnginePlaces = EnginePlaces {},
+    /// The revisions of the places over the columns that were edited since they were laid, by place: every other
+    /// place reads the columns where they lie.
+    revisions: Cell<Map<int, EngineRevs>> = Cell.new({}),
+    /// The revision each fresh place's answer hash last changed at, by place after the columns' end.
+    fresh_changed: Cell<List<int>> = Cell.new([]),
+    /// The revision each fresh place's reads were last verified at, by place after the columns' end.
+    fresh_verified: Cell<List<int>> = Cell.new([]),
+    /// How much of what stands over the columns was resumed with them: never news to whoever keeps them again.
+    resumed: int = 0,
+    /// Places and read edges walked by propagation and settling in this process.
+    walked_places: Cell<int> = Cell.new(0),
+    walked_edges: Cell<int> = Cell.new(0),
+    /// How many times a place that stood was put in doubt or let go: while it is as it was, what was found to stand stands.
+    unstood: Cell<int> = Cell.new(0),
+    /// One of each `WALKED_NOTED` places walked.
+    walked_noted: Cell<List<EngineWalkedAt>> = Cell.new([]),
+    /// Each answer that came to be another, and the places that read one so far.
+    answers_moved: Cell<List<EngineAnswerMoved>> = Cell.new([]),
+    movers_read: EnginePlaces = EnginePlaces {},
+}
+
+/// The place `place` answered otherwise than it had, and `readers` places read it that had read no answer moved before it: so
+/// over every row each place is counted once, and their sum is what telling a moved answer's readers alone would visit.
+export type EngineAnswerMoved = { place: int, readers: int }
+
+/// Why a place was walked: told that something it rests on may have moved; settled, and it stands with nothing moved under
+/// it; or fallen — told that an answer it read is another, which leaves nothing to settle, or settled and found not to stand.
+export enum EngineWalkedAs {
+    Told
+    Stood
+    Fell
+}
+
+/// A place walked, and why.
+export type EngineWalkedAt = { place: int, as_it: EngineWalkedAs }
+
+/// How many places are walked for each one noted.
+export const WALKED_NOTED: int = 64
+
+/// The graph `laid` as `over` stands on it.
+export fn graph_over(laid: EngineLaid, over: EngineOver) -> EngineGraph {
+    let graph = EngineGraph {
+        laid: laid,
+        resumed: over.size(),
+        learned: EngineKnowns { rows: by_place(laid.count) },
+        turns: by_place(laid.count),
+        links: Cell.new(EngineLinks { last: by_place(laid.count) }),
+    }
+    for key in over.fresh { let _ = graph.placed_at(key) }
+    for node in over.learned {
+        let reads = node.reads ?? graph.reads_of(node.place)
+        graph.node_learned(node.place, node.answer, reads, node.sure)
+        graph.revisions_set(node.place, node.changed_at, node.verified_at)
+    }
+    graph.suspects.put_all(over.suspects)
+    // whoever kept them may have told nothing above one it could not keep
+    let decides = graph.owed.decides.get()
+    graph.owed.decides.set(false)
+    let _ = graph.moved(over.gone)
+    graph.owed.decides.set(decides)
+    // told of before this process began: each is looked at where it is asked
+    graph.owed.doubted.put_all(graph.suspects.listed().concat(graph.gone.listed()))
+    graph
+}
+
+impl EngineGraph {
+    /// `place` walked `as` it was, once, however many of its reads were: counted, and one in `WALKED_NOTED` noted, so whose the walk is can
+    /// be told without a name read for each.
+    fn place_walked(place: int, as_it: EngineWalkedAs) {
+        let n = self.walked_places.get() + 1
+        self.walked_places.set(n)
+        if n % WALKED_NOTED == 0 { self.walked_noted.push(EngineWalkedAt { place: place, as_it: as_it }) }
+    }
+
+    /// `count` read edges walked.
+    fn edges_walked(count: int) { self.walked_edges.set(self.walked_edges.get() + count) }
+
+    /// How many places the columns hold.
+    fn laid_count() -> int { self.laid?.count ?? 0 }
+
+    /// How many places there are.
+    fn count() -> int { self.laid_count() + self.fresh.count() }
+
+    /// Where the question known as `key` stands; none where nothing here knows it.
+    fn place_of(key: EngineHash) -> int? {
+        let fresh = self.fresh.index_of(key)
+        if fresh != null { return self.laid_count() + fresh! }
+        self.laid?.place_of(key)
+    }
+
+    /// Where the question known as `key` stands, given the next place where it has none.
+    fn placed_at(key: EngineHash) -> int {
+        let known = self.place_of(key)
+        if known != null { return known! }
+        let place = self.count()
+        self.fresh.put(key)
+        self.fresh_changed.push(0)
+        self.fresh_verified.push(0)
+        place
+    }
+
+    /// Where the question of each of `reads` stands, one nothing here knew given the next place.
+    fn places_at(reads: List<EngineRead>) -> List<int> { [self.placed_at(r.question) for r in reads] }
+
+    /// Where the question of each of `reads` stands, but for those nothing here knows.
+    fn places_known(reads: List<EngineRead>) -> List<int> { [p! for r in reads for p in [self.place_of(r.question)] if p != null] }
+
+    /// The revision `place`'s answer hash last changed at: its overlay where edited, the columns where it resumed, its
+    /// fresh run where it is new.
+    fn changed_of(place: int) -> int {
+        if place < self.laid_count() {
+            let over = self.revisions.get()
+            if over.has(place) {
+                let revs = over.get(place)!
+                return revs.changed_at
+            }
+            return self.laid!.changed_at.at(place)
+        }
+        let held = self.fresh_changed.get()
+        let at = place - self.laid_count()
+        if at < held.length { held[at] } else { 0 }
+    }
+
+    /// The revision `place`'s reads were last verified at: its overlay where edited, the columns where it resumed, its
+    /// fresh run where it is new.
+    fn verified_of(place: int) -> int {
+        if place < self.laid_count() {
+            let over = self.revisions.get()
+            if over.has(place) {
+                let revs = over.get(place)!
+                return revs.verified_at
+            }
+            return self.laid!.verified_at.at(place)
+        }
+        let held = self.fresh_verified.get()
+        let at = place - self.laid_count()
+        if at < held.length { held[at] } else { 0 }
+    }
+
+    /// `place`'s two revisions written together: over the columns into the sparse overlay, or into the fresh run.
+    fn revisions_set(place: int, changed: int, verified: int) {
+        let laid = self.laid_count()
+        if place < laid {
+            self.revisions.put(place, EngineRevs { changed_at: changed, verified_at: verified })
+            return
+        }
+        let at = place - laid
+        while self.fresh_changed.get().length <= at {
+            self.fresh_changed.push(0)
+            self.fresh_verified.push(0)
+        }
+        self.fresh_changed.set_at(at, changed)
+        self.fresh_verified.set_at(at, verified)
+    }
+
+    /// `place`'s reads verified at `revision`, its answer hash as it stood.
+    fn verified_rev(place: int, revision: int) { self.revisions_set(place, self.changed_of(place), revision) }
+
+    fn key_at(place: int) -> EngineHash {
+        let laid = self.laid_count()
+        if place < laid { self.laid!.key_at(place) } else { self.fresh.key(place - laid) }
+    }
+
+    /// What `place` answered last, whatever its state; none where it never answered.
+    fn answered_at(place: int) -> EngineHash? {
+        let row = self.learned.rows.at(place)
+        if row != 0 { return self.learned.answer(row) }
+        if place < self.laid_count() { self.laid!.answer_at(place) } else { null }
+    }
+
+    /// Whether the reads of `place` alone say it stands.
+    fn sure_at(place: int) -> bool {
+        let row = self.learned.rows.at(place)
+        if row != 0 { return self.learned.sure(row) }
+        place < self.laid_count() && self.laid!.marks.at(place) == SURE
+    }
+
+    /// Whether `place` ever answered: the columns' word first, a load where what was learned is a probe.
+    fn answered(place: int) -> bool {
+        place < self.laid_count() && self.laid!.marks.at(place) != UNHELD ||
+            self.learned.rows.at(place) != 0
+    }
+
+    /// Whether what `place` answered last, whatever its state, is `answer`.
+    fn answers(place: int, answer: EngineHash) -> bool {
+        let row = self.learned.rows.at(place)
+        if row != 0 { self.learned.answers(row, answer) } else { self.answered_at(place) == answer }
+    }
+
+    /// Whether `place` holds an answer, standing or suspect.
+    fn holds(place: int) -> bool { !self.gone.has(place) && self.answered(place) }
+
+    fn stands(place: int) -> bool { !self.suspects.has(place) && self.holds(place) }
+
+    /// `place` put in doubt: whether it was out of it.
+    fn suspected(place: int) -> bool {
+        if !self.suspects.put(place) { return false }
+        if !self.gone.has(place) { self.unstood.set(self.unstood.get() + 1) }
+        true
+    }
+
+    /// `place` gone.
+    fn lost(place: int) { if self.gone.put(place) && !self.suspects.has(place) { self.unstood.set(self.unstood.get() + 1) } }
+
+    /// A place that stands on one that does not, the law broken; none where it holds. It walks every place.
+    fn unlawful() -> int? {
+        (0..self.count())
+            .find(
+                (p) -> self.stands_now(p) &&
+                    self.reads_of(p).any((r) -> self.answered(r) && !self.stands(r)),
+            )
+    }
+
+    /// What the question known as `key` answers, where it stands.
+    fn answer_of(key: EngineHash) -> EngineHash? {
+        let place? = self.place_of(key) else { return null }
+        if self.stands_now(place) { self.answered_at(place) } else { null }
+    }
+
+    /// What is held of the question known as `key`, standing or suspect.
+    fn answer_held(key: EngineHash) -> EngineHash? {
+        let place? = self.place_of(key) else { return null }
+        if self.holds(place) { self.answered_at(place) } else { null }
+    }
+
+    /// Whether the question known as `key` moved and all that rests on it was told: what it is now tells them nothing more.
+    fn told(key: EngineHash) -> bool {
+        let place? = self.place_of(key) else { return false }
+        self.gone.has(place) && self.suspects.has(place)
+    }
+
+    /// Where what `place` read stands among the stretches.
+    fn stretch_of(place: int) -> int? {
+        let row = self.learned.rows.at(place)
+        if row == 0 { null } else { self.learned.stretch(row) }
+    }
+
+    /// The reads of `place`, in the order it made them.
+    fn reads_of(place: int) -> List<int> {
+        let own = self.stretch_of(place)
+        if own != null { return self.stretches.get().reads(own!) }
+        if place >= self.laid_count() { [] } else { self.laid_reads(place) }
+    }
+
+    /// The places the columns say `place`, one of theirs, read.
+    fn laid_reads(place: int) -> List<int> {
+        let laid = self.laid!
+        [laid.reads.at(i) for i in laid.read_starts.at(place)..laid.read_starts.at(place + 1)]
+    }
+
+    /// How many reads `place` made, and its `i`th: what a walk asks, no list made.
+    fn read_count(place: int) -> int {
+        let own = self.stretch_of(place)
+        if own != null { return self.stretches.get().count(own!) }
+        if place >= self.laid_count() { return 0 }
+        self.laid!.read_starts.at(place + 1) - self.laid!.read_starts.at(place)
+    }
+
+    fn read_at(place: int, i: int) -> int {
+        let own = self.stretch_of(place)
+        if own != null { self.stretches.get().read(own!, i) } else { self.laid!.reads.at(self.laid!.read_starts.at(place) + i) }
+    }
+
+    /// The first read of `place` from its `from`th on that does not stand; how many it made where each of them does, or none
+    /// is left. Where its reads lie is found once.
+    fn first_unstanding(place: int, from: int) -> int {
+        let own = self.stretch_of(place)
+        if own != null {
+            let stretches = self.stretches.get()
+            let count = stretches.count(own!)
+            return (from..count).find((i) -> !self.stands(stretches.read(own!, i))) ?? count
+        }
+        if place >= self.laid_count() { return 0 }
+        let laid = self.laid!
+        let starts = laid.read_starts.at(place)
+        let count = laid.read_starts.at(place + 1) - starts
+        (from..count).find((i) -> !self.stands(laid.reads.at(starts + i))) ?? count
+    }
+
+    /// Whether `place` read `read` the last time it was answered.
+    fn reads(place: int, read: int) -> bool { (0..self.read_count(place)).any((i) -> self.read_at(place, i) == read) }
+
+    /// Who read `place` the last time each was answered.
+    fn readers_of(place: int) -> List<int> {
+        let out: Cell<List<int>> = Cell.new([])
+        self.each_reader(self.links_now(), place, EnginePlaces {}, (r) -> { out.push(r) })
+        out.get()
+    }
+
+    /// `met` told each place that read `place` the last time it was answered: one the columns name where nothing was learned
+    /// of what it read since, one a link does where that stretch is what it read last. Those in `passed` are passed over first,
+    /// at a bit each.
+    fn each_reader(links: EngineLinks, place: int, passed: EnginePlaces, met: fn(int)) {
+        if place < self.laid_count() {
+            let laid = self.laid!
+            for i in laid.reader_starts.at(place)..laid.reader_starts.at(place + 1) {
+                let reader = laid.readers.at(i)
+                if !passed.has(reader) && self.stretch_of(reader) == null { met(reader) }
+            }
+        }
+        let stretches = self.stretches.get()
+        mut link = links.last_of(place)
+        while link != 0 {
+            let reader = stretches.place(links.stretch(link))
+            if !passed.has(reader) && self.stretch_of(reader) == links.stretch(link) { met(reader) }
+            link = links.before(link)
+        }
+    }
+
+    /// Who read each place, every stretch linked.
+    fn links_now() -> EngineLinks {
+        let links = self.links.get()
+        let stretches = self.stretches.get()
+        mut at = links.linked.get()
+        while at < stretches.run.count.get() {
+            let reader = stretches.place(at)
+            if self.stretch_of(reader) == at { for i in 0..stretches.count(at) { links.put(stretches.read(at, i), at) } }
+            at = stretches.after(at)
+        }
+        links.linked.set(at)
+        links
+    }
+
+    /// The question known as `key` answered `answer`, having read `reads`: it stands where each of them does, and where it
+    /// answered otherwise before, what read it is gone, but for those of them `apart`, handed what it answered
+    /// and them all, says stand. Its reads alone say it stands where `sure`; where each stands is `places`, found here
+    /// where whoever learns it has not.
+    fn answer_learned(
+        key: EngineHash,
+        answer: EngineHash,
+        reads: List<EngineRead>,
+        sure: bool = true,
+        revision: int = 1,
+        apart: fn(EngineHash, List<int>) -> EnginePlaces = none_apart,
+        places: List<int>? = null,
+    ) {
+        let stood = places ?? self.places_at(reads)
+        let was? = self.learned_at(key, answer, reads, stood, sure, EnginePlaces {}, revision) else { return }
+        let readers = self.readers_of(was.place)
+        self.answer_moved(was.place, readers, apart(was.answer, readers))
+    }
+
+    /// Each of `all` learned as `answer_learned` learns one, all at once, for they stand on each other: none of them is
+    /// told that another moved, and the reads of none alone say it stands. Where one read what does not stand, none does.
+    fn cycle_learned(all: List<EngineLearned>, revision: int) {
+        let among = EnginePlaces {}
+        for l in all { let _ = among.put(self.placed_at(l.key)) }
+        let learned = (l: EngineLearned) -> self
+            .learned_at(l.key, l.answer, l.reads, self.places_at(l.reads), false, among, revision)
+        let moved = [w!.place for l in all for w in [learned(l)] if w != null]
+        self.ordered_alike(among.listed())
+        if among.listed().any((p) -> !self.stands(p)) {
+            let _ = self.moved(among.listed())
+            for p in among.listed() { self.fallen_as_learned(p) }
+        }
+        for place in moved { self.answer_moved(place, self.readers_of(place), among) }
+    }
+
+    /// The question known as `key` standing on `answer`, having read `reads`, each at its place of `places`: where
+    /// it stands and what it answered before, where that was otherwise. Its reads alone say it stands where `sure`, and
+    /// where each is of a question answered here. Its answer moved at `revision` where the hash differs, and its reads
+    /// are verified there.
+    fn learned_at(
+        key: EngineHash,
+        answer: EngineHash,
+        reads: List<EngineRead>,
+        places: List<int>,
+        sure: bool,
+        among: EnginePlaces,
+        revision: int,
+    ) -> EngineAnswered? {
+        let standing = (0..reads.length)
+            .all((i) -> among.has(places[i]) || self.stood_at(places[i], reads[i].saw))
+        let place = self.placed_at(key)
+        let before = self.answered_at(place)
+        let was_sure = self.sure_at(place)
+        self
+            .node_learned(place, answer, places, sure && standing && places.all((p) -> self.answered(p)))
+        let changed = if before == null || before != answer { revision } else { self.changed_of(place) }
+        // trusted, and what it read answers it otherwise: one that read nothing moves from outside
+        if before != null &&
+            before != answer &&
+            was_sure &&
+            self.sure_at(place) &&
+            !reads.is_empty() &&
+            self.owed.trusted.has(place) { self.owed.late.push(EngineLate { place: place, by: place }) }
+        self.ordered(place, places, among)
+        self.revisions_set(place, changed, revision)
+        if standing {
+            self.gone.drop(place)
+            self.suspects.drop(place)
+            self.answered_for(place)
+            if self.owed.deciding() { let _ = self.owed.trusted.put(place) }
+        } else {
+            let _ = self.moved([place])
+            self.fallen_as_learned(place)
+        }
+        if before != null && before != answer { EngineAnswered { place: place, answer: before! } } else { null }
+    }
+
+    /// Whether `place`, read answering `saw`, stands and answers it still. One nothing here answered, a question of another
+    /// engine, does until what moves it says so.
+    fn stood_at(place: int, saw: EngineHash) -> bool { !self.answered(place) || self.stands_now(place) && self.answers(place, saw) }
+
+    /// `place` answers `answer`, having read `reads`.
+    fn node_learned(place: int, answer: EngineHash, reads: List<int>, sure: bool) {
+        let own = self.stretch_of(place)
+        mut stretch = own
+        if self.reads_of(place) != reads {
+            if own != null { self.stretches.get().left(own!) }
+            // read again as the columns say, it stands on them
+            stretch = if place < self.laid_count() && self.laid_reads(place) == reads { null } else { self.stretches.get().put(place, reads) }
+        }
+        self.learned.put(EngineKnown { place: place, answer: answer, stretch: stretch, sure: sure })
+        if self.stretches.get().owed() { self.stretches_laid() }
+    }
+
+    /// The stretches laid again without the dead.
+    fn stretches_laid() {
+        let before = self.stretches.get()
+        let anew = EngineStretches {}
+        mut at = 0
+        while at < before.run.count.get() {
+            let place = before.place(at)
+            if self.stretch_of(place) == at {
+                self
+                    .learned
+                    .stretch_moved(self.learned.rows.at(place), anew.put(place, before.reads(at)))
+            }
+            at = before.after(at)
+        }
+        self.stretches.set(anew)
+        self.links.set(EngineLinks { last: by_place(self.laid_count()) })
+    }
+
+    /// `place`, which `readers` read, answers otherwise than it did: each of them, none of `apart`, is gone, and what read that
+    /// is told.
+    fn answer_moved(place: int, readers: List<int>, apart: EnginePlaces) {
+        mut first = 0
+        self.readers_owed(place, readers, apart)
+        for reader in readers {
+            self.edges_walked(1)
+            if reader == place || apart.has(reader) { continue }
+            if self.movers_read.put(reader) { first = first + 1 }
+            self.place_walked(reader, .Fell)
+            self.lost(reader)
+            if self.suspected(reader) { let _ = self.told_above([reader]) }
+        }
+        self.answers_moved.push(EngineAnswerMoved { place: place, readers: first })
+    }
+
+    /// What was walked and what moved forgotten: a forked process counts its own alone.
+    fn walk_forgotten() {
+        self.walked_places.set(0)
+        self.walked_edges.set(0)
+        self.walked_noted.set([])
+        self.answers_moved.set([])
+        self.movers_read.words.set([])
+    }
+
+    /// Each of `places` moved from outside: gone, and all that rests on it suspect. Answers every place told, those first.
+    fn moved(places: List<int>) -> List<int> {
+        for place in places {
+            self.lost(place)
+            let _ = self.suspected(place)
+        }
+        self.told_above(places)
+    }
+
+    /// Everything that rests on `told` made suspect, each place once, a place told before passed over with what rests on
+    /// it: every place told, `told` first.
+    fn told_above(told: List<int>) -> List<int> {
+        // each told in its turn, where the order decides
+        if self.owed.deciding() { return told }
+        let links = self.links_now()
+        let open = Cell.new(told)
+        mut at = 0
+        while at < open.get().length {
+            self.place_walked(open.get()[at], .Told)
+            self
+                .each_reader(
+                    links,
+                    open.get()[at],
+                    self.suspects,
+                    (r) -> {
+                        self.edges_walked(1)
+                        if self.suspected(r) { open.push(r) }
+                    },
+                )
+            at = at + 1
+        }
+        open.get()
+    }
+
+    /// Every place that holds an answer, standing or suspect.
+    fn held() -> List<int> { [p for p in 0..self.count() if self.holds(p)] }
+
+    /// What stands over the columns, `kept` saying which answers may be kept: a place whose answer may not is gone. One
+    /// gone says what it answered last: what read it stands on that, and is told by it where the next answer is another.
+    fn over(kept: fn(EngineHash, EngineHash) -> bool) -> EngineOver {
+        let learned = self.learned.all()
+        let unkept = [n.place for n in learned if !kept(self.key_at(n.place), n.answer)]
+        EngineOver {
+            fresh: [self.fresh.key(i) for i in 0..self.fresh.count()],
+            learned: [self.node_of(n) for n in learned if self.differs(n)],
+            suspects: self.suspects.listed(),
+            gone: self.gone.listed().concat(unkept),
+        }
+    }
+
+    /// `known` as it is kept.
+    fn node_of(known: EngineKnown) -> EngineNode {
+        EngineNode {
+            place: known.place,
+            answer: known.answer,
+            reads: if known.stretch == null { null } else { self.reads_of(known.place) },
+            sure: known.sure,
+            changed_at: self.changed_of(known.place),
+            verified_at: self.verified_of(known.place),
+        }
+    }
+
+    /// Whether `node` is other than what the columns say of its place.
+    fn differs(node: EngineKnown) -> bool {
+        if node.stretch != null || node.place >= self.laid_count() { return true }
+        let laid = self.laid!
+        laid.answer_at(node.place) != node.answer ||
+            node.sure != (laid.marks.at(node.place) == SURE)
+    }
+
+    /// The graph laid in columns anew, `kept` saying which answers may be kept: each place that holds one, and all it
+    /// rests on, numbered in DEMAND ORDER — the order each finished in when what nobody reads was asked — so a place stands
+    /// after all it read. What was suspect is suspect still, and one gone, where what rests on it is held, says what it
+    /// answered last and what it read: a move beneath it tells what rests on it. One in doubt that nothing kept rests on is let
+    /// go where nobody asked it from outside: a question no build comes to any more, its traces the store's to answer by. Where
+    /// the order decides, such a one is in doubt no longer than any other, and goes whether it stands or not.
+    fn folded(kept: fn(EngineHash, EngineHash) -> bool, revision: int = 0) -> EngineFolded {
+        let held = EnginePlaces {}
+        for place in self.held() { if kept(self.key_at(place), self.answered_at(place)!) { let _ = held.put(place) } }
+        let first = self.from_outside(held, revision)
+        let rooted = self.owed.decides.get() && !first.is_empty()
+        let asked = EnginePlaces {}
+        asked.put_all(first)
+        let come_to = EnginePlaces {}
+        for place in held.listed() { if asked.has(place) || !rooted && !self.suspects.has(place) { let _ = come_to.put(place) } }
+        let demand = self.demand_order(come_to, first)
+        let order = demand.order
+        mut at = [-1 for _p in 0..self.count()]
+        for i, place in order { at.set(place, i) }
+        let key_highs = [self.key_at(p).high for p in order]
+        let down = EngineRuns {
+            starts: self.read_starts(order),
+            items: [at[self.read_at(p, i)] for p in order for i in 0..self.read_count(p)],
+        }
+        let up = runs_turned(down)
+        EngineFolded {
+            columns: EngineColumns {
+                key_highs: key_highs,
+                key_lows: [self.key_at(p).low for p in order],
+                answer_highs: [self.answered_at(p)?.high ?? 0 for p in order],
+                answer_lows: [self.answered_at(p)?.low ?? 0 for p in order],
+                marks: [if !self.answered(p) { UNHELD } else if self.sure_at(p) { SURE } else { UNSURE } for p in order],
+                read_starts: down.starts,
+                reads: down.items,
+                reader_starts: up.starts,
+                readers: up.items,
+                by_key: [i for i in 0..order.length].sorted_by_key(key_highs[it]),
+                askers: [if a < 0 { -1 } else { at[a] } for a in demand.askers],
+                unsure: [i for i, p in order if self.answered(p) && !self.sure_at(p)],
+                changed_at: [self.changed_of(p) for p in order],
+                verified_at: [self.verified_of(p) for p in order],
+            },
+            suspects: [i for i, p in order if self.suspects.has(p)],
+            gone: [i for i, p in order if !held.has(p) && self.answered(p)],
+        }
+    }
+
+    /// Where the reads of each of `order` begin, laid end to end, and where the last's end.
+    fn read_starts(order: List<int>) -> List<int> {
+        mut starts = [0]
+        for i, p in order { starts.push(starts[i] + self.read_count(p)) }
+        starts
+    }
+
+    /// Where each question asked from outside stands, among `held`, in the order they were asked.
+    fn from_outside(held: EnginePlaces, revision: int) -> List<int> { [p! for k in self.roots(revision).keys() for p in [self.place_of(k)] if p != null && held.has(p!)] }
+
+    /// Each of `held` and all it rests on, in the order they finish when `first` is asked, then what no other of them read, in
+    /// place order, then whatever a cycle keeps from being met so.
+    fn demand_order(held: EnginePlaces, first: List<int>) -> EngineDemand {
+        let all = held.listed()
+        let read = EnginePlaces {}
+        for p in all { for r in self.reads_of(p) { if r != p { let _ = read.put(r) } } }
+        let met = EnginePlaces {}
+        mut order: List<int> = []
+        mut askers: List<int> = []
+        for start in first.concat([p for p in all if !read.has(p)]).concat(all) {
+            if !met.put(start) { continue }
+            mut asking = [start]
+            mut taken = [0]
+            while !asking.is_empty() {
+                let top = asking.length - 1
+                let i = taken[top]
+                if i == self.read_count(asking[top]) {
+                    order.push(asking.pop())
+                    let _ = taken.pop()
+                    askers.push(asking.last() ?? -1)
+                    continue
+                }
+                taken.set(top, i + 1)
+                let r = self.read_at(asking[top], i)
+                if !met.put(r) { continue }
+                asking.push(r)
+                taken.push(0)
+            }
+        }
+        EngineDemand { order: order, askers: askers }
+    }
+}
+
+/// Places in demand order, and beside each the place that asked it first; -1 where none did.
+type EngineDemand = { order: List<int>, askers: List<int> }
+
+/// A graph laid anew, and the places suspect and gone in it.
+export type EngineFolded = { columns: EngineColumns, suspects: List<int>, gone: List<int> }
+
+/// Runs laid end to end: where each starts, the last's end after them, and every item.
+type EngineRuns = { starts: List<int>, items: List<int> }
+
+/// `runs` turned round: the run of `x` is each run that holds `x`, in order.
+fn runs_turned(runs: EngineRuns) -> EngineRuns {
+    let count = runs.starts.length - 1
+    mut starts = [0 for _i in 0..count + 1]
+    for x in runs.items { starts.set(x + 1, starts[x + 1] + 1) }
+    for i in 0..count { starts.set(i + 1, starts[i + 1] + starts[i]) }
+    mut filled = starts
+    mut items = [0 for _x in runs.items]
+    for run in 0..count {
+        for i in runs.starts[run]..runs.starts[run + 1] {
+            let x = runs.items[i]
+            items.set(filled[x], run)
+            filled.set(x, filled[x] + 1)
+        }
+    }
+    EngineRuns { starts: starts, items: items }
+}

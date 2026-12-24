@@ -1,0 +1,132 @@
+// A run: every case in a process of its own, so what one does to its process is its own and no other's.
+use @std.process.{Exit, cmd, exit, tool}
+use answer.{Verdict}
+use outcome.{Outcome}
+use part.{Part, given as given_, parts, spec as spec_, then as then_}
+use run.{Run}
+
+/// What each case of `all` came to, its path before it.
+fn run(all: List<Part>, only: List<List<string>> = []) -> List<string> { [outcome_line(o) for o in Run { only: only }.all(all)] }
+
+fn outcome_line(o: Outcome) -> string {
+    "${o.path.join(">")} ${match o.verdict { .Held -> "held", .Failed(why) -> why.join("|"), .Elsewhere -> "elsewhere" }}${if o.said.is_empty() { "" } else { " [${o.said.trim()}]" }}"
+}
+
+spec "std/test/run" {
+    given "cases" {
+        then "are told in the order written, whichever ends first" {
+            run(
+                parts {
+                    for k in [60, 1, 30] { then_ "${k}" { slept(k) } }
+                }
+                    .all,
+            )
+                .join(" ") == "60 held 1 held 30 held"
+        }
+        then "say why" { run([Part.Case("a", () -> Verdict.Failed(["x: 1", "y"]))]) == ["a x: 1|y"] }
+        then "keep what they print" {
+            run(
+                parts {
+                    then_ "a" {
+                        println("hello")
+                        false
+                    }
+                }
+                    .all,
+            ) == ["a  [hello]"]
+        }
+        then "print what a frame's marks are made of" {
+            run(
+                parts {
+                    then_ "3:a — b" {
+                        println("2:x1:y — z")
+                        false
+                    }
+                }
+                    .all,
+            ) == ["3:a — b  [2:x1:y — z]"]
+        }
+        then "a thousand of them" { run(parts { for k in 0..1000 { then_ "${k}" { true } } }.all).length == 1000 }
+        then "more than a pipe holds is kept whole" {
+            let out = Run {}
+                .all(
+                    parts {
+                        then_ "a" {
+                            for _k in 0..20000 { println("0123456789") }
+                            false
+                        }
+                    }
+                        .all,
+                )
+            out[0].said.length == 220000
+        }
+    }
+    given "a group" {
+        then "holds its cases by its path" { run(parts { spec_ "s" { given_ "g" { then_ "t" { true } } } }.all) == ["s>g>t held"] }
+        then "its setup is its own" {
+            run(
+                parts {
+                    spec_ "s" {
+                        let n = Cell.new(1)
+                        then_ "a" {
+                            n.set(5)
+                            true
+                        }
+                        then_ "b" { n.get() == 1 }
+                    }
+                }
+                    .all,
+            ) == ["s>a held", "s>b held"]
+        }
+        then "a setup that crashes is one failure, and no other's" {
+            run(
+                parts {
+                    spec_ "s" {
+                        let n = nth([], 3)
+                        then_ "a" { n == 1 }
+                    }
+                    spec_ "t" { then_ "b" { true } }
+                }
+                    .all,
+            )
+                .map(it.split(" [")[0]) == ["s it crashed", "t>b held"]
+        }
+        then "with nothing in it comes to nothing" { run([Part.Group("s", () -> [])]).is_empty() }
+    }
+    given "a run of some" {
+        then "by a group" { run(two(), [["s"]]) == ["s>a held", "s>b held"] }
+        then "by a case" { run(two(), [["t", "b"]]) == ["t>b held"] }
+        then "by two" { run(two(), [["t", "b"], ["s", "a"]]) == ["s>a held", "t>b held"] }
+        then "sets up nothing else" {
+            run(
+                [Part.Group("x", () -> [Part.Case("${nth([], 1)}", () -> Verdict.Held)])]
+                    .concat(two()),
+                [["s", "a"]],
+            ) == ["s>a held"]
+        }
+        then "of none is none" { run(two(), [["nothing"]]).is_empty() }
+    }
+}
+
+fn two() -> List<Part> {
+    parts {
+        spec_ "s" {
+            then_ "a" { true }
+            then_ "b" { true }
+        }
+        spec_ "t" {
+            then_ "a" { true }
+            then_ "b" { true }
+        }
+    }
+        .all
+}
+
+fn slept(ms: int) -> bool { ran("sleep", ["0.0${ms}"]) }
+
+fn ran(name: string, words: List<string>) -> bool {
+    match tool(name) {
+        .Ok(t) -> match cmd(t, words).run() { .Ok(_) -> true, .Err(_) -> false },
+        .Err(_) -> false,
+    }
+}

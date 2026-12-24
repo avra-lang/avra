@@ -1,0 +1,151 @@
+// A loop that writes a list in place opens it once, and a loop that may move it, share it or hand it away is left as
+// written: each shape by its own instructions.
+use @std.ir.{BoxKind, Ins, Layout, Reg, dst_of, view_word}
+use @std.test.{same}
+use native.{Body, Lowered}
+use viewed.{loops_viewed}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+const WORD: Layout = Layout.Word
+
+/// The registers every shape reads: a list seat, an index, another list seat, a cell that holds a list, and a truth.
+const SEAT: int = 0
+const AT: int = 1
+const OTHER: int = 2
+const CELL: int = 3
+const YES: int = 4
+/// The first register a turn makes.
+const FIRST: int = 5
+
+/// A fn of a list, an index and a list, its cell holding a list of its own, that turns `turn` over; `made` is what the
+/// turn's registers are laid out as.
+fn turned(turn: List<Ins>, made: List<Layout>, after: List<Ins> = []) -> Body {
+    Body {
+        name: "f",
+        gives: null,
+        ins: [Ins.Alloca(r(CELL)), Ins.ConstBool(r(YES), true), Ins.LoopStart, Ins.LoopCond(r(YES))]
+            .concat(turn)
+            .concat([Ins.LoopEnd])
+            .concat(after)
+            .concat([Ins.RetVal(r(AT))]),
+        layouts: [LIST, WORD, LIST, LIST, Layout.Truth].concat(made),
+        seats: [LIST, WORD, LIST],
+    }
+}
+
+fn viewed(b: Body) -> List<Ins> {
+    loops_viewed(
+        Lowered {
+            fns: [b],
+            entry: Body { name: "main", gives: null, ins: [] },
+            externs: [],
+            statics: [],
+        },
+    )
+        .fns[0]
+        .ins
+}
+
+/// What each list `b`'s loop opens is met for; `as written` where it opens none.
+fn told(b: Body) -> string {
+    let opened = [w for i in viewed(b) for w in match i { .Viewed(_, _, need) -> [view_word(need)], rest -> [] }]
+    if opened.is_empty() { "as written" } else { opened.join(" ") }
+}
+
+fn open_cell(d: int) -> Ins { Ins.CallRt(r(d), "avra_cell_unique", [r(CELL)]) }
+fn put(list: int, v: int) -> Ins { Ins.CallRtVoid("avra_slot_put", [r(list), r(AT), r(v)]) }
+fn read(d: int, list: int) -> Ins { Ins.CallRt(r(d), "avra_slot_get", [r(list), r(AT)]) }
+
+const WRITE_CELL: List<Ins> = [open_cell(FIRST), put(FIRST, AT)]
+
+spec "a loop that writes a list in place" {
+    then "opens once the list its cell alone holds" { same(told(turned(WRITE_CELL, [LIST])), "own") }
+    then "opens a seat's list to write it, and the other it reads" {
+        same(
+            "${told(turned([put(SEAT, AT)], []))}, ${told(turned([read(FIRST, OTHER), put(SEAT, FIRST)], [WORD]))}",
+            "set, read set",
+        )
+    }
+    then "opens its cell's list past a call that is not handed it, and a seat's never" {
+        let call = Ins.Call(r(FIRST), "g", [r(AT)])
+        same(
+            "${told(turned([call, open_cell(FIRST + 1), put(FIRST + 1, FIRST)], [WORD, LIST]))}, ${told(turned([call, put(SEAT, FIRST)], [WORD]))}",
+            "own, as written",
+        )
+    }
+    then "is left as written where its first turn is its last" {
+        same(told(turned([put(SEAT, AT), Ins.LoopJump(0, false)], [])), "as written")
+    }
+    then "that only reads is left as written" { same(told(turned([read(FIRST, SEAT)], [WORD])), "as written") }
+}
+
+spec "a list a turn may move or share is met as written" {
+    then "where the turn pushes to it" {
+        same(
+            told(
+                turned(
+                    WRITE_CELL.concat([Ins.CallRtVoid("avra_array_push", [r(FIRST), r(AT)])]),
+                    [LIST],
+                ),
+            ),
+            "as written",
+        )
+    }
+    then "where a call is handed it" {
+        same(
+            told(turned(WRITE_CELL.concat([Ins.Call(r(FIRST + 1), "g", [r(FIRST)])]), [LIST, WORD])),
+            "as written",
+        )
+    }
+    then "where a second name counts it" { same(told(turned(WRITE_CELL.concat([Ins.Retain(r(FIRST))]), [LIST])), "as written") }
+    then "where its cell is given another" { same(told(turned(WRITE_CELL.concat([Ins.Store(r(CELL), r(OTHER))]), [LIST])), "as written") }
+    then "where what it read is met past the loop" {
+        same(told(turned(WRITE_CELL, [LIST], [put(FIRST, AT)])), "as written")
+    }
+    then "where another seat's list is pushed to" {
+        same(
+            told(turned([put(SEAT, AT), Ins.CallRtVoid("avra_array_push", [r(OTHER), r(AT)])], [])),
+            "as written",
+        )
+    }
+}
+
+/// What `b` does to its lists, in order: each loop's brackets, a list opened once, a cell's list opened, and a cell written.
+fn shape(b: Body) -> string {
+    [w for i in viewed(b) for w in match i {
+        .LoopStart -> ["loop"],
+        .LoopEnd -> ["end"],
+        .Viewed(_, _, _) -> ["once"],
+        .CallRt(_, "avra_cell_unique", _) -> ["open"],
+        .CallRtVoid("avra_slot_put", _) -> ["put"],
+        rest -> [],
+    }]
+        .join(" ")
+}
+
+spec "a loop laid twice" {
+    then "opens its list at the head, writes it unasked in the turns, and holds one turn as written" {
+        same(shape(turned(WRITE_CELL, [LIST])), "loop once loop put end open put end")
+    }
+    then "makes each register in its turn" {
+        let made = [d!.index for i in viewed(turned([read(FIRST, OTHER), put(SEAT, FIRST)], [WORD])) for d in [dst_of(i)] if d != null]
+        same("${made == [3 + k for k in 0..made.length]}", "true")
+    }
+    then "ends the loop around it from inside by passing one loop more" {
+        let inner = [
+            Ins.LoopStart,
+            Ins.LoopCond(r(YES)),
+            put(SEAT, AT),
+            Ins.LoopJump(1, false),
+            Ins.LoopEnd,
+        ]
+        same(
+            [n for i in viewed(turned(inner, [])) for n in match i { .LoopJump(n, _) -> [n], rest -> [] }]
+                .map("${it}")
+                .join(" "),
+            "1 0 0 2 0 0 1",
+        )
+    }
+}

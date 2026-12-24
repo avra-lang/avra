@@ -1,0 +1,645 @@
+// The work a process does is counted, by query: what was worked out, and what of it for nothing. Each process is a fresh
+// engine over one store.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.store.disk.{EngineDiskStore, disk_store}
+use @std.engine.store.{EnginePath, EngineStore, memory_store}
+use @std.engine.moved.{EngineMoved, FIRST_WORKED, came_to}
+use @std.engine.work.{
+    EngineKeyed,
+    EngineWork,
+    EngineWorkDone,
+    HEAVIEST_NAMED,
+    WORKED_IN_CORE,
+    WORKED_IN_PARENT,
+}
+use @std.engine.hash.{hash}
+use @std.engine.wall.{EngineWait, EngineWaited, EngineWallShare}
+use @std.engine.wrote.{EngineWrote, EngineWritten}
+use @std.io.{env}
+use @std.process.spent.{ProcessSpent, spent_by_now}
+use @std.test.{Same, same}
+use @std.text.{parse_int}
+use @std.time.{Clock, ms, now_ns, sleep}
+
+@Encoded
+type Words = { words: string }
+
+fn asking(query: string, i: int) -> EngineAsk { EngineQuestion { query: query, arguments: "${i}".bytes() }.keyed() }
+
+fn defined(query: string, run: fn(Engine, string) -> string) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: query == "source",
+        run: (e, a) -> Words { words: run(e, a.text() ?? "") }.saved(),
+    }
+}
+
+fn read(e: Engine, q: EngineAsk) -> string { Words.from_saved(e.asked(q))!.words }
+
+/// A source, its first letter, and cells that each read the letter.
+fn definitions() -> List<EngineDefinition> {
+    [
+        defined("source", (_e, _a) -> ""),
+        defined("letter", (e, _a) -> read(e, asking("source", 0)).substring(0, 1)),
+        defined("cell", (e, a) -> "${a}${read(e, asking("letter", 0))}"),
+    ]
+}
+
+/// How many cells a process asks.
+const CELLS: int = 10
+
+/// What a process over `store` did of `query` that asked every cell after the source read as each of `sources`: how many it
+/// worked out, how many again, and how many that answered as before.
+fn worked(store: dyn EngineStore, query: string, sources: List<string>) -> string {
+    let e = Engine.opened(store, definitions())
+    for words in sources {
+        e.set(asking("source", 0), Words { words: words }.saved())
+        for i in 0..CELLS { let _ = e.asked(asking("cell", i)) }
+    }
+    let w = e.work_done().find(it.of == query) ?? EngineWork { of: query }
+    "${w.computed} ${w.recomputed} ${w.computed_same}"
+}
+
+/// The letters a process worked out, and how many answered as it held them: another over the same store reads the source
+/// otherwise between its two.
+fn letters_beside_another() -> string {
+    let store = memory_store()
+    let here = Engine.opened(store, definitions())
+    here.set(asking("source", 0), Words { words: "apple" }.saved())
+    let _ = here.asked(asking("letter", 0))
+    let other = Engine.opened(store, definitions())
+    other.set(asking("source", 0), Words { words: "bear" }.saved())
+    let _ = other.asked(asking("letter", 0))
+    here.set(asking("source", 0), Words { words: "ant" }.saved())
+    let _ = here.asked(asking("letter", 0))
+    let w = here.work_done().find(it.of == "letter")!
+    "${w.computed} ${w.computed_same}"
+}
+
+spec "the engine counts its work by query" {
+    then "an answer as this process held it is the same, though another process answered otherwise since" { same(letters_beside_another(), "2 1") }
+    then "a first run works each question out once" {
+        worked(memory_store(), "letter", ["apple"]) == "1 0 0" &&
+            worked(memory_store(), "cell", ["apple"]) == "10 0 0"
+    }
+    then "a process that finds every answer standing works out none" {
+        let store = memory_store()
+        let _ = worked(store, "cell", ["apple"])
+        worked(store, "cell", ["apple"]) == "0 0 0"
+    }
+    then "a source read otherwise whose letter is the same works out the letter for nothing, and no cell" {
+        let store = memory_store()
+        let _ = worked(store, "cell", ["apple"])
+        worked(store, "letter", ["ant"]) == "1 0 1" && worked(store, "cell", ["axe"]) == "0 0 0"
+    }
+    then "a letter that moved works out every cell, none for nothing" {
+        let store = memory_store()
+        let _ = worked(store, "cell", ["apple"])
+        worked(store, "cell", ["bee"]) == "10 0 0"
+    }
+    then "a question worked out twice by one process is counted again" { worked(memory_store(), "cell", ["apple", "bee"]) == "20 10 0" }
+    then "what two processes did for one query adds up" {
+        let one = EngineWork { of: "q", computed: 1, computed_same: 1, micros: 4 }
+        let both = one.plus(EngineWork { of: "q", computed: 2, recomputed: 1, micros: 3 })
+        "${both.of} ${both.computed} ${both.recomputed} ${both.computed_same} ${both.micros}" == "q 3 1 1 7"
+    }
+}
+
+/// What a process that asked every cell inside the step `step`, then once outside any step, said of its time: the steps it
+/// counted, and whether the time covered and outside add to the whole.
+fn timed(step: string) -> string {
+    let e = Engine.opened(memory_store(), definitions())
+    e.set(asking("source", 0), Words { words: "apple" }.saved())
+    let began = now_ns() / 1000
+    e.step(step, () -> { for i in 0..CELLS { let _ = e.asked(asking("cell", i)) } })
+    let _ = e.asked(asking("letter", 1))
+    e.step_timed("opened", ProcessSpent { micros: 7, octets: 0 })
+    let whole = now_ns() / 1000 - began + 7
+    let outside = e.outside_of(whole)
+    "${e.steps_done().map("${it.of} ${it.computed}").join(", ")}; ${outside >= 0 && outside < whole}"
+}
+
+spec "the engine counts what lies between its steps" {
+    then "each step is counted by its name, a step timed elsewhere among them" { timed("cells") == "cells 1, opened 1; true" }
+    then "a step and the questions outside it are covered, and nothing else" {
+        let e = Engine.opened(memory_store(), definitions())
+        e.step_timed("opened", ProcessSpent { micros: 300, octets: 0 })
+        e.outside_of(1000) == 700
+    }
+}
+
+spec "the engine counts the places and read edges its verification walks" {
+    then "a walk opens every place it reaches and inspects every read; asking again walks none" {
+        let e = Engine.opened(memory_store(), definitions())
+        e.set(asking("source", 0), Words { words: "apple" }.saved())
+        let _ = e.asked(asking("cell", 3))
+        e.set(asking("source", 0), Words { words: "apple pie" }.saved())
+        let _ = e.asked(asking("cell", 3))
+        let places = e.walked_places()
+        let edges = e.walked_edges()
+        let _ = e.asked(asking("cell", 3))
+        places > 0 && edges > 0 && e.walked_places() == places && e.walked_edges() == edges
+    }
+}
+
+/// What question `i` of the graph `reads` is: one that reads nothing is a source, every other a node.
+fn graphed(reads: List<List<int>>, i: int) -> EngineAsk { asking(if reads[i].is_empty() { "source" } else { "node" }, i) }
+
+/// An engine over `store` whose node `i` reads each of `reads[i]` in order and answers the first letter of each; on a cycle,
+/// "o".
+fn graph_opened(store: dyn EngineStore, reads: List<List<int>>) -> Engine {
+    let node = defined(
+        "node",
+        (e, a) -> reads[parse_int(a)!]
+            .map((r) -> read(e, graphed(reads, r)).substring(0, 1))
+            .join(""),
+    )
+    let e = Engine
+        .opened(
+            store,
+            [
+                defined("source", (_e, _a) -> ""),
+                node with { cycle: (_e, _a) -> Words { words: "o" }.saved() },
+            ],
+        )
+    // what is counted is the walk
+    e.by_the_walk()
+    e
+}
+
+/// The read edges walked by each turn over the graph `reads`, and what its last question then answers: a turn
+/// says each source, in order, as `turns` does, and asks the last question. Where `taken_up`, each turn is a process
+/// over the frontier the one before kept.
+fn walks(reads: List<List<int>>, turns: List<List<string>>, taken_up: bool = false) -> string {
+    let store = memory_store()
+    let sources = [i for i in 0..reads.length if reads[i].is_empty()]
+    mut e = graph_opened(store, reads)
+    mut said: List<string> = []
+    for at, turn in turns {
+        if taken_up && at > 0 {
+            e.kept_frontier("w")
+            e = graph_opened(store, reads)
+            e.resumed("w")
+        }
+        let edges = e.walked_edges()
+        for i, words in turn { e.set(graphed(reads, sources[i]), Words { words: words }.saved()) }
+        let answer = read(e, graphed(reads, reads.length - 1))
+        said.push("${answer} ${e.walked_edges() - edges}")
+    }
+    said.join(", ")
+}
+
+/// A chain: a source, and four questions over it, each reading the one before.
+const CHAIN: List<List<int>> = [[], [0], [1], [2], [3]]
+
+/// A wide reader: a question over the first source, between two reads that stand.
+const READER: List<List<int>> = [[], [], [], [0], [1, 3, 2]]
+
+/// Two questions that read each other, one the source too, and one that asks into them.
+const CYCLE: List<List<int>> = [[], [0, 2], [1], [0, 2, 0]]
+
+/// The source's first letter as it was, then moved, then as it is.
+const TURNS: List<List<string>> = [["ape"], ["ant"], ["bee"], ["bat"]]
+
+/// The same of the first of three sources.
+const READER_TURNS: List<List<string>> = [
+    ["ape", "x", "y"],
+    ["ant", "x", "y"],
+    ["bee", "x", "y"],
+    ["bat", "x", "y"],
+]
+
+spec "the read edges a walk counts are what it inspects, each time it does" {
+    then "a chain is walked down and back" { same(walks(CHAIN, TURNS), "a 0, a 15, b 15, b 15") }
+    then "a wide reader's standing reads are each counted, up to one in doubt and on from it" { same(walks(READER, READER_TURNS), "xay 0, xay 9, xby 8, xby 9") }
+    then "a cycle, never settled by its reads alone, is walked to where it is met" { same(walks(CYCLE, TURNS), "aoa 0, aoa 7, bob 8, bob 9") }
+    then "places taken up from their columns are walked alike" {
+        same(
+            "${walks(CHAIN, TURNS, true)} | ${walks(READER, READER_TURNS, true)} | ${walks(CYCLE, TURNS, true)}",
+            "a 0, a 9, b 9, b 9 | xay 0, xay 3, xby 4, xby 3 | aoa 0, aoa 2, bob 2, bob 2",
+        )
+    }
+}
+
+spec "the engine counts the memory each query's work left held" {
+    then "what two processes left held for one query adds up, given back below zero" {
+        let both = EngineWork { of: "q", octets: 4096 }
+            .plus(EngineWork { of: "q", octets: 0 - 1024 })
+        both.octets == 3072
+    }
+}
+
+/// A question `name` worked out `computed` times, taking `micros` in all, reading what `read` names.
+fn keyed(name: string, computed: int, micros: int, read: string = "") -> EngineKeyed {
+    EngineKeyed {
+        key: hash(name.bytes()),
+        read: hash(read.bytes()),
+        of: name,
+        computed: computed,
+        micros: micros,
+    }
+}
+
+/// A process's work, of questions alone.
+fn done_of(keyed: List<EngineKeyed>) -> EngineWorkDone { EngineWorkDone { work: [], instructions: null, peak_octets: 0, keyed: keyed } }
+
+/// Why a timed engine worked each query's questions out, the source read as `was` and then as `now`: a row a query and what
+/// moved it, its workings and those to the answer they had.
+fn whys(was: string, now: string) -> List<string> {
+    let e = Engine.opened(memory_store(), definitions())
+    e.timed_by_cpu()
+    for words in [was, now] {
+        e.set(asking("source", 0), Words { words: words }.saved())
+        for i in 0..CELLS { let _ = e.asked(asking("cell", i)) }
+    }
+    e.work_here(0).moved.map("${it.of} <- ${it.by}: ${it.worked} ${it.same}")
+}
+
+spec "a timed engine says why it worked a question out again" {
+    then "one whose read moved is under the query read, and counted the same where its answer stood" {
+        all_in(
+            whys("apple", "avocado"),
+            [
+                "cell <- ${FIRST_WORKED}: 10 0",
+                "letter <- ${FIRST_WORKED}: 1 0",
+                "letter <- source: 1 1",
+            ],
+        )
+    }
+    then "each reader of an answer that moved is one more under it" {
+        all_in(
+            whys("apple", "banana"),
+            [
+                "cell <- letter: 10 0",
+                "cell <- ${FIRST_WORKED}: 10 0",
+                "letter <- source: 1 0",
+                "letter <- ${FIRST_WORKED}: 1 0",
+            ],
+        )
+    }
+    then "a record read back names the dearest question of a row and what moved it" {
+        let e = Engine.opened(memory_store(), definitions())
+        e.timed_by_cpu()
+        for words in ["apple", "avocado"] {
+            e.set(asking("source", 0), Words { words: words }.saved())
+            let _ = e.asked(asking("cell", 1))
+        }
+        let row = EngineWorkDone.from_saved(e.work_here(0).saved())!.moved.find(it.same > 0)!
+        row.asker_named == e.question_named(asking("letter", 0).key, "letter") &&
+            row.read_named == e.question_named(asking("source", 0).key, "source")
+    }
+    then "an untimed engine keeps none" {
+        let e = Engine.opened(memory_store(), definitions())
+        e.set(asking("source", 0), Words { words: "apple" }.saved())
+        let _ = e.asked(asking("cell", 1))
+        e.whys.get().is_empty()
+    }
+}
+
+/// Whether `rows` are `wanted`, in any order.
+fn all_in(rows: List<string>, wanted: List<string>) -> Same {
+    same(
+        [w for w in wanted if !rows.contains(w)]
+            .concat(["not wanted: ${r}" for r in rows if !wanted.contains(r)])
+            .join("; "),
+        "",
+    )
+}
+
+/// A timed engine that asked `cells` cells, the source then read otherwise with the letter it had, and asked them again:
+/// everything told, then everything settled.
+fn walked_over(cells: int, words_read: List<string> = ["apple", "avocado"]) -> Engine {
+    let e = Engine.opened(memory_store(), definitions())
+    e.by_the_walk()
+    e.timed_by_cpu()
+    for words in words_read {
+        e.set(asking("source", 0), Words { words: words }.saved())
+        for i in 0..cells { let _ = e.asked(asking("cell", i)) }
+    }
+    e
+}
+
+/// A row of `worked` workings by `by`, `same` of them to the answer kept.
+fn workings(by: string, worked: int, same: int) -> EngineMoved {
+    EngineMoved { of: "cell", by: by, worked: worked, same: same, micros: 0, same_micros: 0, asker: hash("a".bytes()), asker_micros: 0, read: null }
+}
+
+spec "what came of the questions worked out adds up to all of them" {
+    then "one worked for the first time is that, though another process kept the same answer" {
+        let came = came_to([workings(FIRST_WORKED, 10, 7), workings("letter", 5, 3)])
+        same("${came.first} ${came.same} ${came.other}", "10 3 2")
+    }
+}
+
+spec "a timed engine says whose the places it walked are" {
+    then "a place is counted once told and once settled, however many reads it holds" {
+        let e = walked_over(200)
+        // a turn for each read of a cell would be past three times its cells
+        e.walked_places() >= 2 * 200 && e.walked_places() < 3 * 200
+    }
+    then "what stands with nothing moved under it is told apart from what falls, the most walked query first" {
+        let e = walked_over(400)
+        let rows = e.work_here(0).walked
+        rows[0].of == "cell" &&
+            rows[0].told > 0 &&
+            rows[0].stood > 0 &&
+            rows[0].fell == 0 &&
+            rows.map(it.places()).sum() <= e.walked_places()
+    }
+    then "an answer that came out the same moves nothing: one that did not is counted with each place that reads it, once" {
+        let moved = walked_over(200)
+            .work_here(0)
+            .walked
+            .filter(it.moved > 0)
+            .map("${it.of} ${it.moved} ${it.readers}")
+        all_in(moved, ["source 1 1"])
+    }
+    then "a place whose read answered otherwise falls, though it is never settled" {
+        let cells = walked_over(640, ["apple", "banana"]).work_here(0).walked.find(it.of == "cell")!
+        // one in 64 is noted
+        cells.fell > 640 - 2 * 64 && cells.fell < 640 + 2 * 64
+    }
+    then "where the letter moves, every cell is told by it" {
+        let moved = walked_over(200, ["apple", "banana"])
+            .work_here(0)
+            .walked
+            .filter(it.moved > 0)
+            .map("${it.of} ${it.moved} ${it.readers}")
+        all_in(moved, ["source 1 1", "letter 1 200", "cell 200 0"])
+    }
+    then "a record read back holds the rows" {
+        let done = EngineWorkDone.from_saved(walked_over(400).work_here(0).saved())!
+        done.walked.any(it.of == "cell")
+    }
+}
+
+spec "a timed engine keeps each question apart, and names what was worked out again" {
+    then "the time worked out again is every time but one" { keyed("a", 2, 60).wasted() == 30 }
+    then "what two processes did for one question adds up" {
+        let both = keyed("a", 1, 40).plus(keyed("a", 2, 20))
+        both.computed == 3 && both.micros == 60
+    }
+    then "only what was worked out more than once is reworked, the most wasted first" {
+        done_of([keyed("once", 1, 900), keyed("small", 2, 20), keyed("big", 3, 300)])
+            .reworked(5)
+            .map(it.of)
+            .join(" ") == "big small"
+    }
+    then "one question worked out twice over the same reads is reworked, and no key shared" {
+        let done = done_of([keyed("a", 2, 20, "x"), keyed("b", 1, 5, "y")])
+        done.reworked(5).map(it.of).join(" ") == "a" && done.shared(5).is_empty()
+    }
+    then "one question worked out over two different reads is a key shared, never rework" {
+        let done = done_of([keyed("a", 1, 10, "x"), keyed("a", 2, 30, "y"), keyed("b", 1, 5, "z")])
+        let shared = done.shared(5)
+        shared.length == 1 &&
+            shared[0].of == "a" &&
+            shared[0].inputs == 2 &&
+            shared[0].computed == 3 &&
+            shared[0].micros == 40
+    }
+    then "workings of one question fold into one row over the same reads, and stand apart over different ones" {
+        let e = Engine.opened(memory_store(), definitions())
+        e.timed_by_cpu()
+        e.keyed_counted(keyed("a", 1, 10, "x"))
+        e.keyed_counted(keyed("a", 1, 10, "x"))
+        e.keyed_counted(keyed("a", 1, 10, "y"))
+        let done = e.work_here(0)
+        done.keyed.length == 2 && done.reworked(5).length == 1 && done.shared(5)[0].inputs == 2
+    }
+    then "a record read back names its reworked and shared questions, and no other" {
+        let e = Engine.opened(memory_store(), definitions())
+        e.timed_by_cpu()
+        e.set(asking("source", 0), Words { words: "apple" }.saved())
+        let _ = e.asked(asking("cell", 2))
+        let cell = asking("cell", 2).key
+        let once = hash("once".bytes())
+        for read in ["x", "x", "y"] { e.keyed_counted(keyed("cell", 1, 10, read) with { key: cell }) }
+        e.keyed_counted(keyed("once", 1, 10) with { key: once })
+        for i in 0..HEAVIEST_NAMED { e.keyed_counted(keyed("heavy ${i}", 1, 100000)) }
+        let back = EngineWorkDone.from_saved(e.work_here(0).saved())!
+        let named = e.question_named(cell, "cell")
+        back.reworked(5)[0].named == named &&
+            back.shared(5)[0].named == named &&
+            back.keyed.find(it.key == once)!.named == null
+    }
+    then "keys shared are shown the most time first, at most the number asked" {
+        let done = done_of(
+            [
+                keyed("a", 1, 1, "x"),
+                keyed("a", 1, 1, "y"),
+                keyed("b", 1, 50, "x"),
+                keyed("b", 1, 50, "y"),
+            ],
+        )
+        done.shared(1).map(it.of).join(" ") == "b"
+    }
+    then "one query asked several ways, told the same and answering the same, is one question asked by a seat it never reads" {
+        let told = (name: string, saw: string, said: string) -> keyed(name, 1, 30, name) with { of: "q", seen: hash(saw.bytes()), answer: hash(said.bytes()) }
+        let alike = done_of(
+            [
+                told("a", "s", "x"),
+                told("b", "s", "x"),
+                told("c", "s", "x"),
+                told("d", "s", "y"),
+                told("e", "t", "x"),
+            ],
+        )
+            .alike(5)
+        alike.length == 1 && alike[0].asked == 3 && alike[0].wasted() == 60
+    }
+    then "a question that read nothing is never one asked several ways" {
+        done_of(
+            [keyed("a", 1, 30), keyed("b", 1, 30)]
+                .map(it with { of: "q", answer: hash("x".bytes()) }),
+        )
+            .alike(5)
+            .is_empty()
+    }
+    then "reworked shows at most the number asked" { done_of([keyed("x", 2, 2), keyed("y", 2, 4)]).reworked(1).length == 1 }
+    then "a process's named time is every query and every step" {
+        let done = EngineWorkDone {
+            work: [EngineWork { of: "q", micros: 5 }],
+            instructions: null,
+            peak_octets: 0,
+            steps: [EngineWork { of: "s", micros: 7 }],
+        }
+        done.named() == 12
+    }
+    then "a timed engine keeps the questions it worked out, an untimed one none" {
+        let timed = Engine.opened(memory_store(), definitions())
+        timed.timed_by_cpu()
+        timed.set(asking("source", 0), Words { words: "apple" }.saved())
+        let _ = timed.asked(asking("cell", 2))
+        let untimed = Engine.opened(memory_store(), definitions())
+        untimed.set(asking("source", 0), Words { words: "apple" }.saved())
+        let _ = untimed.asked(asking("cell", 2))
+        timed.work_here(0).keyed.length > 0 && untimed.work_here(0).keyed.is_empty()
+    }
+}
+
+spec "a timed build names its heaviest questions and spreads each query's time" {
+    then "the heaviest are the most time first, at most the number asked" {
+        done_of([keyed("a", 1, 5), keyed("b", 1, 50), keyed("c", 2, 20)])
+            .heaviest(2)
+            .map(it.of)
+            .join(" ") == "b c"
+    }
+    then "one question worked out in a parent and a core is worked in both" {
+        let both = (keyed("a", 1, 1) with { by: WORKED_IN_PARENT })
+            .plus(keyed("a", 1, 1) with { by: WORKED_IN_CORE })
+        both.by == WORKED_IN_PARENT | WORKED_IN_CORE
+    }
+    then "a record read back keeps who worked each question" {
+        let back = EngineWorkDone
+            .from_saved(done_of([keyed("a", 1, 1) with { by: WORKED_IN_CORE }]).saved())!
+        back.keyed[0].by == WORKED_IN_CORE
+    }
+    then "a process names its heaviest questions and no lighter one worked once" {
+        let e = Engine.opened(memory_store(), definitions())
+        e.timed_by_cpu()
+        e.set(asking("source", 0), Words { words: "apple" }.saved())
+        let _ = e.asked(asking("cell", 2))
+        let cell = asking("cell", 2).key
+        e.keyed_counted(keyed("cell", 1, 1000000000) with { key: cell })
+        for i in 0..HEAVIEST_NAMED { e.keyed_counted(keyed("heavy ${i}", 1, 1000)) }
+        e.keyed_counted(keyed("light", 1, 0))
+        let done = e.work_here(0)
+        done.heaviest(1)[0].named == e.question_named(cell, "cell") &&
+            done.keyed.find(it.of == "light")!.named == null
+    }
+    then "a query's spread counts its questions and orders their times" {
+        let s = done_of([keyed("q", 1, i, "${i}") for i in 1..101]).spreads()[0]
+        s.count == 100 &&
+            s.median == 51 &&
+            s.p90 == 91 &&
+            s.p99 == 100 &&
+            s.most == 100 &&
+            s.micros == 5050 &&
+            s.top == 100
+    }
+    then "the query with the most time is spread first, and a lone question is its own heaviest hundredth" {
+        let s = done_of([keyed("small", 1, 3), keyed("big", 1, 9)]).spreads()
+        s.map(it.of).join(" ") == "big small" && s[1].top == 3 && s[1].median == 3
+    }
+}
+
+/// A build of 1000 µs: its first process spent 500 of the processor, 490 of it in its own questions,, and waited on cores from 100 to 300 and on a tool from
+/// 400 to 500.
+fn waited_done() -> EngineWorkDone {
+    EngineWorkDone {
+        work: [],
+        instructions: null,
+        peak_octets: 0,
+        micros: 1000,
+        own_cpu: 500,
+        alone: [EngineWork { of: "q", computed: 2, micros: 490, wall: 490 }],
+        waits: [
+            EngineWait {
+                on: EngineWaited.Cores,
+                from: 100,
+                to: 300,
+                own_from: 50,
+                own_to: 60,
+                others: 600,
+            },
+            EngineWait {
+                on: EngineWaited.Tools,
+                from: 400,
+                to: 500,
+                own_from: 70,
+                own_to: 70,
+                others: 50,
+            },
+        ],
+    }
+}
+
+/// The walls of `shares`, in order, and their sum.
+fn walls_told(shares: List<EngineWallShare>) -> string { "${shares.map((s) -> "${s.wall}").join(" ")} = ${shares.fold(0, (n, s) -> n + s.wall)}" }
+
+spec "a timed build says where its wall went" {
+    then "the first process alone, each wait and what neither names sum to the wall" { walls_told(waited_done().wall_shares()) == "490 200 0 100 210 = 1000" }
+    then "a wait keeps the processor time spent in it, its own process's among it" {
+        let shares = waited_done().wall_shares()
+        shares[1].busy == 610 && shares[3].busy == 50 && shares[0].busy == 490
+    }
+    then "the processor time over the wall spreads every wait and every stretch between them" { waited_done().busy_by(500).map((b) -> "${b}").join(" ") == "720 430" }
+    then "a wait of a timed engine is stamped, one inside it is the outer one's, and the shares sum to the wall" {
+        let e = Engine.opened(memory_store(), definitions())
+        e.timed_by_cpu()
+        e
+            .waited(
+                EngineWaited.Tools,
+                () -> e.waited(EngineWaited.Cores, () -> sleep(ms(50), Clock.Host)),
+            )
+        let done = e.work_here(spent_by_now().micros)
+        let shares = done.wall_shares()
+        let tools = shares[3].wall
+        done.waits.length == 1 &&
+            tools >= 45000 &&
+            shares.fold(0, (n, s) -> n + s.wall) == done.micros &&
+            shares.all(it.wall >= 0)
+    }
+    then "an untimed engine stamps no wait" {
+        let e = Engine.opened(memory_store(), definitions())
+        e.waited(EngineWaited.Tools, () -> {})
+        e.waits.get().is_empty()
+    }
+}
+
+/// A store on disk at `dir` of the case's scratch.
+fn scratch_store(dir: string) -> EngineDiskStore { disk_store(EnginePath("${env("TMPDIR") ?? "/tmp"}/${dir}")) }
+
+/// What a timed process that asks the cells `cells` over the store in `dir` of its scratch says it did.
+fn asked_on_disk(dir: string, cells: List<int>) -> EngineWorkDone {
+    let e = Engine.opened(scratch_store(dir), definitions())
+    e.timed_by_cpu()
+    e.set(asking("source", 0), Words { words: "apple" }.saved())
+    e.step("cells", () -> { for i in cells { let _ = e.asked(asking("cell", i)) } })
+    e.work_here(0)
+}
+
+/// What `done` says the query or step `of` wrote.
+fn wrote_of(done: EngineWorkDone, of: string) -> EngineWritten { done.writers().find(it.of == of)?.wrote ?? EngineWritten {} }
+
+spec "a timed build says what it wrote to its store" {
+    then "each query's answers, traces and questions are its own, and nothing else is in them" {
+        let cell = wrote_of(asked_on_disk("own", [2]), "cell")
+        cell.answers > 0 && cell.traces > 0 && cell.questions > 0 && cell.beside() == 0
+    }
+    then "the sets of code its questions ran are a row of their own, whichever question met them first" { wrote_of(asked_on_disk("sets", [2]), "the sets of code that questions ran").all.records > 0 }
+    then "a step that only asks wrote nothing of its own" { wrote_of(asked_on_disk("step", [2]), "cells").all.octets == 0 }
+    then "the rows and what was set outside them are all that was written" {
+        let done = asked_on_disk("all", [1, 2, 3])
+        let named = done.writers().fold(EngineWrote {}, (sum, w) -> sum.plus(w.wrote.all))
+        let outside = asked_on_disk("none", []).wrote
+        same("${named.octets + outside.octets} in ${named.records + outside.records}", "${done.wrote.octets} in ${done.wrote.records}")
+    }
+    then "what stands in the store already is written by nobody" {
+        let _first = asked_on_disk("twice", [1, 2])
+        same("${asked_on_disk("twice", [1, 2]).writers().length} wrote", "0 wrote")
+    }
+    then "a store that goes with its process is written nothing, and an untimed build counts none" {
+        let held = Engine.opened(memory_store(), definitions())
+        held.timed_by_cpu()
+        let untimed = Engine.opened(scratch_store("untimed"), definitions())
+        for e in [held, untimed] {
+            e.set(asking("source", 0), Words { words: "apple" }.saved())
+            let _ = e.asked(asking("cell", 2))
+        }
+        held.work_here(0).wrote.octets == 0 && untimed.work_here(0).writers().is_empty()
+    }
+    then "what two processes wrote adds up, each kind apart" {
+        let one = EngineWritten { all: EngineWrote { octets: 10, records: 2 }, answers: 4, traces: 3, questions: 1 }
+        let both = EngineWork { of: "q", wrote: one }.plus(EngineWork { of: "q", wrote: one }).wrote
+        same(
+            "${both.all.octets} ${both.all.records} ${both.answers} ${both.traces} ${both.questions} ${both.beside()}",
+            "20 4 8 6 2 4",
+        )
+    }
+}

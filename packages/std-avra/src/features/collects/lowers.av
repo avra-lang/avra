@@ -1,0 +1,275 @@
+//! COLLECTS' LOWERING: a collect gathers the fns its mark names, each made as its settings project it, and wears its
+//! name and its mark.
+use @std.engine.encoding.{Encoded}
+use @std.ir.{BoxKind, Layout, Reg}
+use @std.syntax.{FN, SyntaxLowered, SyntaxType, made_type}
+use ordering.{order_key}
+use calls.{AvraCallSite}
+use items.{AvraItemKind, META, avra_head, avra_shown}
+use layouts.{avra_field_layout, avra_field_type, avra_layout, avra_seat_writes, avra_valued}
+use lowers.{
+    AvraCollecting,
+    AvraFields,
+    AvraLowering,
+    AvraMarked,
+    AvraSiting,
+    lowering,
+    not_one,
+    resolving,
+    rows,
+    ungiven,
+}
+use features.collects.laws.{collect_ordered}
+use features.collects.voices.{
+    COLLECTS_UNFIT_MEMBER,
+    COLLECTS_UNREAD_MARK_ARG,
+    COLLECTS_UNWORN,
+    COLLECTS_UNWRITTEN_FACE,
+    collects_unread,
+}
+
+/// A collect: at a file's top a body of its own with no seats, answering the list of the fns its mark names in its own
+/// module, its package, or in every package the program links (`in closure`), by their names, each made as its settings
+/// project it — read by calling it, as a const is.
+@lowering
+fn collected(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let mark = cx.text(args[1])
+    let found = cx.members_marked(cx.text(args[2]), cx.text(args[3]), mark.substring(1, mark.length))
+    let shaped? = cx.nodes(args[4]).first() else { return cx.refuse(e, not_one(0)) }
+    let t = cx.file.meant.tree
+    let l? = cx.laid(at) else { return null }
+    let read = found.filter(it.gathered.read())
+    if read.is_empty() && !found.is_empty() { return cx.unread(e, found[0]) }
+    let order = collect_ordered(read, cx.nodes(args[5]).map((k) -> order_key(t, k)), cx.text(args[6]) != "")
+    if !order.said.is_empty() { return cx.refuse(e, order.said[0]) }
+    cx.unit_filed(cx.filing(cx.text(args[0])), l, (body) -> body.collection(e, shaped, l, order.places.map(read[it])), once: true)
+}
+
+/// A collect's sites: its settings', filed under it.
+@resolving("collected")
+fn collected_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> {
+    cx.sites_of_body(e, cx.text(args[0]), at)
+}
+
+export impl AvraLowering {
+    /// The fns marked `@mark` a collect gathers: those of its own module where it gathers `here` (`in self`), those of its
+    /// package where its `scope` is `package`, those of every package the program links in the closure.
+    fn members_marked(here: string, scope: string, mark: string) -> List<AvraMarked> {
+        when {
+            here != "" -> (self.module_fns)(mark)
+            scope == PACKAGE -> (self.package_fns)(mark)
+            _ -> (self.linked_fns)(mark)
+        }
+    }
+
+    /// The list laid out `l` of each of `members`, made as the settings `shaped` of the collect `e` project it.
+    fn collection(e: int, shaped: int, l: Layout, members: List<AvraMarked>) -> Reg? {
+        let t = self.type_of(shaped)
+        let elem? = avra_layout(t, self.laying) else { return self.unlaid_at(shaped, t) }
+        let seat = self.member_seat(e)
+        let made = self.list_made(l, elem, self.word(members.length))
+        for m in members {
+            let v? = self.member_made(e, shaped, seat, m) else { return null }
+            self.laid_in(e, made, v)
+        }
+        made
+    }
+
+    /// The fn type the collect `e`'s `it` is read as, where a read makes it one.
+    fn member_seat(e: int) -> SyntaxType? {
+        [t for n, d in self.reads if d == e for t in [self.type_of(n)] if t.head() == FN].first()
+    }
+
+    /// The member `m` of the collect `e`, made as its settings `shaped` project it: `it` the fn itself, as a value of
+    /// `seat` where a read wants one, or the const's value, wearing `m`'s name and mark.
+    fn member_made(e: int, shaped: int, seat: SyntaxType?, m: AvraMarked) -> Reg? {
+        let bound = match m.gathered {
+            .Fn -> seat == null || self.fn_bound(e, seat!, m),
+            .Const -> self.const_bound(e, m),
+            .Type -> self.type_bound(e, m),
+            .Unread -> {
+                let _ = self.unread(e, m)
+                false
+            },
+        }
+        if !bound { return null }
+        (self with { collecting: AvraCollecting { binder: e, member: m } })
+            .record_given(shaped, self.type_of(shaped), SyntaxLowered.Nodes([shaped]))
+    }
+
+    /// The member `m` of the collect `e`, of a kind no collect makes: refused there.
+    fn unread(e: int, m: AvraMarked) -> Reg? { self.refuse(e, collects_unread(m.mark, m.name, m.kind.said())) }
+
+    /// `it` of the collect `e` bound to the fn `m` as a value of `seat`; false where `m` is no fn of that type.
+    fn fn_bound(e: int, seat: SyntaxType, m: AvraMarked) -> bool {
+        let own = if m.ty == null { seat } else { avra_valued(m.ty!) }
+        if own != seat { return self.unfit_member(e, m, seat, own) }
+        let v? = self.symbol_value(e, m.symbol, seat, avra_seat_writes(own)) else { return false }
+        self.bound.put(e, v)
+        true
+    }
+
+    /// `it` of the collect `e` bound to the value of the const `m`, where a read of `it` wants one of its type; false where
+    /// it is of another or has no layout.
+    fn const_bound(e: int, m: AvraMarked) -> bool {
+        let want = self.member_wanted(e)
+        let own? = (if m.ty == null { want } else { avra_valued(m.ty!) }) else { return true }
+        if want != null && want! != own { return self.unfit_member(e, m, want!, own) }
+        let l? = avra_layout(own, self.laying) else {
+            let _ = self.unlaid_at(e, own)
+            return false
+        }
+        let v? = self.symbol_read(e, m.symbol, l) else { return false }
+        self.bound.put(e, v)
+        true
+    }
+
+    /// `it` of the collect `e` bound to the type `m`'s `@std.meta` value, laid as the binary's own data — one address, read
+    /// by every evaluation — where a read of `it` wants one; false where it wants another, or the value cannot fill the
+    /// `@std.meta` shape the program reads.
+    fn type_bound(e: int, m: AvraMarked) -> bool {
+        let want? = self.member_wanted(e) else { return true }
+        let have = made_type(avra_head(META_TYPE, META, ""), [])
+        if want != have { return self.unfit_member(e, m, want, have) }
+        let face? = m.face else { return self.unwritten_face(e, m, []) }
+        let l? = avra_layout(want, self.laying) else {
+            let _ = self.unlaid_at(e, want)
+            return false
+        }
+        match self.meta_laid("${self.definer?.spelled() ?? ""}~face_${m.symbol.spelled()}", face, want, l) {
+            .Ok(r) -> {
+                self.bound.put(e, r)
+                true
+            },
+            .Err(g) -> self.unwritten_face(e, m, g.at),
+        }
+    }
+
+    /// The type `m` refused as a value its compiler cannot write as the `@std.meta` `Type` this program reads — at the
+    /// path `at` beneath it: false, the refusal said at `e`.
+    fn unwritten_face(e: int, m: AvraMarked, at: List<string>) -> bool {
+        let _ = self
+            .refuse(
+                e,
+                COLLECTS_UNWRITTEN_FACE
+                    .said({"name": m.name, "part": [META_TYPE].concat(at).join(".")}),
+            )
+        false
+    }
+
+    /// The type a read of the collect `e`'s `it` wants of it: none where nothing reads it as a value.
+    fn member_wanted(e: int) -> SyntaxType? { [self.type_of(n) for n, d in self.reads if d == e].first() }
+
+    /// The member `m` refused as no `want`, being `have`: false, the refusal said at `e`.
+    fn unfit_member(e: int, m: AvraMarked, want: SyntaxType, have: SyntaxType) -> bool {
+        let _ = self.refuse(e, COLLECTS_UNFIT_MEMBER.said({"name": m.name, "mark": m.mark, "want": avra_shown(want), "have": avra_shown(have)}))
+        false
+    }
+
+    /// The member `name` the collect's `it`, the fn `m`, wears, read at `e`: its name, or its mark.
+    fn worn(e: int, m: AvraMarked, name: string) -> Reg? {
+        when {
+            name == NAME_WORN -> self.spelled_const(m.name)
+            name == MARK_WORN -> self.mark_made(e, m)
+            _ -> self.refuse(e, COLLECTS_UNWORN.said({"name": name}))
+        }
+    }
+
+    /// The mark of the fn `m` as the `Annotation` node `e` is: its name and its words, each other field its default
+    /// or absent.
+    fn mark_made(e: int, m: AvraMarked) -> Reg? {
+        let t = self.type_of(e)
+        let fields? = self.fields(t) else { return self.unlaid_at(e, t) }
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        let values = [self.mark_field(e, fields, i, m) for i, _f in fields.names]
+        if values.any(it == null) { return null }
+        self.made_record(e, l, values.map(it!), t)
+    }
+
+    /// The field `i` of an `Annotation` made for the mark of the fn `m`.
+    fn mark_field(e: int, fields: AvraFields, i: int, m: AvraMarked) -> Reg? {
+        let l? = avra_field_layout(fields.members[i], fields.owner, self.laying) else { return self.unlaid_at(e, fields.members[i]) }
+        when {
+            fields.names[i] == NAME_WORN -> self.spelled_const(m.mark)
+            fields.names[i] == ARGS_WORN -> self.args_made(e, l, m)
+            fields.defaulted[i] -> self.field_default(e, fields, i)
+            avra_field_type(fields.members[i], fields.owner)?.nullable() ?? false -> self.absent(l)
+            _ -> self.refuse(e, ungiven(fields.names[i]))
+        }
+    }
+
+    /// The arguments of the mark of the fn `m`, each as the value it reads, a list laid out `l` made at `e`; refused where
+    /// one is a name of no const.
+    fn args_made(e: int, l: Layout, m: AvraMarked) -> Reg? {
+        let unread = m.args.find_map(it.named())
+        if unread != null { return self.refuse(e, COLLECTS_UNREAD_MARK_ARG.said({"f": m.name, "mark": m.mark, "word": unread!})) }
+        self.texts_made(e, l, m.args.map(it.word()))
+    }
+
+    /// The list laid out `l` of `texts`, each a constant, made at `e`.
+    fn texts_made(e: int, l: Layout, texts: List<string>) -> Reg {
+        let made = self.list_made(l, Layout.Boxed(BoxKind.Text), self.word(texts.length))
+        for t in texts { self.laid_in(e, made, self.spelled_const(t)) }
+        made
+    }
+}
+
+/// The member a collect's `it` reads for the fn's name, and an `Annotation`'s field for the mark's.
+export const NAME_WORN: string = "name"
+
+/// The member a collect's `it` reads for the fn's mark.
+export const MARK_WORN: string = "mark"
+
+/// An `Annotation`'s field for the mark's words.
+const ARGS_WORN: string = "args"
+
+/// The `@std.meta` record a type is read as.
+const META_TYPE: string = "Type"
+
+
+/// The scope a collect gathers every file of its own package in.
+export const PACKAGE: string = "package"
+
+/// The scope a collect gathers every package the program links in.
+export const CLOSURE: string = "closure"
+
+/// How a collect gathers a declaration: a fn as a value of the type its reads want, a const as its value, a type as its
+/// `@std.meta` value laid as the binary's own data; a declaration of any other kind its mark wears is unread, and a
+/// collect that finds only those says so.
+@Encoded
+export enum AvraGathered {
+    Fn
+    Const
+    Type
+    Unread
+}
+
+impl AvraGathered {
+    /// Whether a member gathered so is read as its `@std.meta` value.
+    fn faced() -> bool {
+        match self { .Type -> true, .Fn or .Const or .Unread -> false }
+    }
+
+    /// Whether a member gathered so is one a collect makes.
+    fn read() -> bool {
+        match self { .Fn or .Const or .Type -> true, .Unread -> false }
+    }
+
+    /// Whether a member gathered so is named by its declaration's own head, once.
+    fn by_head() -> bool {
+        match self { .Type or .Unread -> true, .Fn or .Const -> false }
+    }
+}
+
+/// How a collect gathers a declaration of the kind `k`.
+export fn gathered_of(k: AvraItemKind) -> AvraGathered {
+    match k {
+        .Fn -> AvraGathered.Fn,
+        .Const -> AvraGathered.Const,
+        .Type or .Enum or .Component -> AvraGathered.Type,
+        .Trait or .Impl or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> AvraGathered.Unread,
+    }
+}

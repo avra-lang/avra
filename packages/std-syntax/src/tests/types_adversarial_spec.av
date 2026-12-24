@@ -1,0 +1,167 @@
+// Types crossing into the solver, attacked: aliases that reach themselves, spreads with nothing bound, schemes read
+// over the wrong count of arguments, members over their owner's parameters, nullables of parameters, defaults.
+use @std.test.{same}
+use terms.{SyntaxShapeOf, SyntaxTerms, SyntaxTypeFacts, terms}
+use types.{
+    NULLABLE,
+    SyntaxType,
+    SyntaxTypeNode,
+    head_named,
+    interned,
+    made_type,
+    param_type,
+    text_type,
+}
+
+fn int_type() -> SyntaxType { made_type(head_named("int")) }
+
+/// Terms whose facts hold the aliases `aliases` and the defaults `defaults`.
+fn facts_terms(aliases: Map<string, SyntaxType>, defaults: Map<string, List<SyntaxType?>> = {}) -> SyntaxTerms {
+    terms() with { facts: SyntaxTypeFacts {
+        aliases: (n) -> if aliases.has(n.name()) { SyntaxShapeOf { ty: aliases.get(n.name())! } } else { null },
+        given: (n) -> defaults.get(n.name()) ?? [],
+    } }
+}
+
+/// `t` read into slots by `terms`, spelled.
+fn read(terms: SyntaxTerms, t: SyntaxType) -> string { terms.spelled(terms.instance_of(t)) }
+
+spec "types attacked — an alias that reaches itself" {
+    then "an alias of itself ends at its own name" {
+        same(read(facts_terms({"A": made_type(head_named("A"))}), made_type(head_named("A"))), "A")
+    }
+    then "an alias reaching itself through another ends at the first name met again" {
+        same(
+            read(
+                facts_terms({"A": made_type(head_named("B")), "B": made_type(head_named("A"))}),
+                made_type(head_named("A")),
+            ),
+            "A",
+        )
+    }
+    then "an alias of itself under a constructor ends inside it" {
+        same(
+            read(
+                facts_terms({"A": made_type(head_named("List"), [made_type(head_named("A"))])}),
+                made_type(head_named("A")),
+            ),
+            "List<A>",
+        )
+    }
+}
+
+spec "types attacked — a spread with nothing bound" {
+    then "an unbound spread inside a fn's seats stands for no seat, the seats around it kept" {
+        let t = terms()
+        let f = made_type(
+            head_named("fn"),
+            [int_type(), interned(SyntaxTypeNode.Spread(0)), made_type(head_named("bool"))],
+        )
+        same(read(t, f), "fn<int, bool>")
+    }
+}
+
+spec "types attacked — a scheme over the wrong count of arguments" {
+    then "an alias read over fewer arguments than its parameters leaves the rest open" {
+        let pair = made_type(head_named("Map"), [param_type(0), param_type(1)])
+        same(
+            read(facts_terms({"Pair": pair}), made_type(head_named("Pair"), [int_type()])),
+            "Map<int, '_>",
+        )
+    }
+    then "an alias read over more arguments than its parameters keeps its own" {
+        let pair = made_type(head_named("Map"), [param_type(0), param_type(1)])
+        same(
+            read(
+                facts_terms({"Pair": pair}),
+                made_type(
+                    head_named("Pair"),
+                    [int_type(), made_type(head_named("bool")), made_type(head_named("string"))],
+                ),
+            ),
+            "Map<int, bool>",
+        )
+    }
+    then "a type read over more arguments than its parameters keeps its own" {
+        same(
+            read(
+                facts_terms({}, {"Box": [null]}),
+                made_type(head_named("Box"), [int_type(), made_type(head_named("bool"))]),
+            ),
+            "Box<int>",
+        )
+    }
+    then "a type read over fewer arguments than its parameters, none defaulted, keeps its arity" {
+        same(
+            read(facts_terms({}, {"Box": [null, null]}), made_type(head_named("Box"), [int_type()])),
+            "Box<int, '_>",
+        )
+    }
+    then "a type read over fewer arguments, the rest defaulted, takes each default" {
+        same(
+            read(
+                facts_terms({}, {"Box": [null, made_type(head_named("bool"))]}),
+                made_type(head_named("Box"), [int_type()]),
+            ),
+            "Box<int, bool>",
+        )
+    }
+    then "a type written bare over a parameter with no default stands for every argument still to learn" {
+        same(
+            read(
+                facts_terms({}, {"Box": [null, made_type(head_named("bool"))]}),
+                made_type(head_named("Box")),
+            ),
+            "Box<'_, '_>",
+        )
+    }
+}
+
+spec "types attacked — parameters" {
+    then "a member over its owner's parameters, swapped, reads each argument in its place" {
+        let t = terms()
+        let member = made_type(
+            head_named("fn"),
+            [
+                made_type(head_named("Box"), [param_type(0), param_type(1)]),
+                param_type(1),
+                param_type(0),
+            ],
+        )
+        let m = t.instance_of(member)
+        let _ = t
+            .unified(
+                t.arguments(m)[0],
+                t
+                    .made(
+                        head_named("Box"),
+                        [t.made(head_named("int"), []), t.made(head_named("bool"), [])],
+                    ),
+            )
+        same(t.spelled(m), "fn<Box<int, bool>, bool, int>")
+    }
+    then "a nullable of a parameter bound to a nullable is a nullable of it" {
+        let t = terms()
+        let f = made_type(NULLABLE, [param_type(0)])
+        same(
+            t
+                .spelled(
+                    t
+                        .instance_of(f, bound: {0: [t.made(NULLABLE, [t.made(head_named("int"), [])])]}),
+                ),
+            "int??",
+        )
+    }
+    then "a parameter shared across seats is one slot" {
+        let t = terms()
+        let f = t.instance_of(made_type(head_named("fn"), [param_type(0), param_type(0)]))
+        let _ = t.unified(t.arguments(f)[0], t.made(head_named("int"), []))
+        same(t.spelled(f), "fn<int, int>")
+    }
+    then "a parameter shared through an alias is one slot" {
+        let t = facts_terms({"Twin": made_type(head_named("fn"), [param_type(0), param_type(0)])})
+        let f = t.instance_of(made_type(head_named("Twin"), [text_type("'a", [])]))
+        let _ = t.unified(t.arguments(f)[0], t.made(head_named("int"), []))
+        same(t.spelled(f), "fn<int, int>")
+    }
+}

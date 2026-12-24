@@ -1,0 +1,522 @@
+//! THE LEXICON: a language's literals and tokens as one table, cut into tokens by the longest match — every byte of the
+//! source lands in exactly one token, trivia and unknown bytes included, so nothing the writer wrote is dropped.
+use @std.engine.encoding.{Encoded}
+use automaton.{SyntaxDfa, automaton}
+use pattern.{SyntaxPattern, exact}
+use syntax.{syntax, token}
+
+extern fn avra_syntax_scan(text: Bytes, at: int, state: int, dfa: Bytes, states: int, width: int) -> int
+
+/// A kind of token, by its place in the lexicon.
+export alias SyntaxTokenId = int
+
+/// Every kind of token a language has: its literals first, so a literal wins a tie with a pattern (`true` is no name),
+/// then its declared tokens' kinds; past those, the unknown byte and the end of the source.
+export type SyntaxLexicon = {
+    names: List<string>,
+    patterns: List<SyntaxPattern>,
+    trivia: List<bool>,
+    /// Which kinds end a line, read only where a line can end.
+    breaks: List<bool>,
+    /// What each kind does to the holes of an interpolated text.
+    roles: List<SyntaxRole>,
+    /// Every pattern as one automaton: state 1 starts a token of any kind but a text's middle and end; where a hole a
+    /// text opened may close, the state `resumes` names for that text starts any kind but another text's middle and end.
+    dfa: SyntaxDfa,
+    /// Each kind's resuming start: for a text's beginning, the state its hole goes on from; 1 for any other kind.
+    resumes: List<int>,
+    /// Each `balanced` token: its kind, the literals it opens after and the one that closes it, and its `after` words.
+    raws: List<SyntaxRaw>,
+    /// The literals that open and close a bracket inside a text's hole, which the hole counts: -1 where none is.
+    nest: SyntaxTokenId,
+    close: SyntaxTokenId,
+    /// Which kinds do anything to the holes of an interpolated text — open, end, or count as their brackets.
+    touches_holes: List<bool>,
+}
+
+/// What a kind does to the holes of an interpolated text: nothing, opens one, goes on with its text after one and opens
+/// the next, or ends its text.
+export enum SyntaxRole {
+    Plain
+    Opens
+    Resumes
+    Ends
+}
+
+impl SyntaxRole {
+    /// Whether a token of this role starts only where a hole closes.
+    fn after_hole() -> bool {
+        match self { .Resumes or .Ends -> true, .Plain or .Opens -> false }
+    }
+
+    /// Whether a token of this role ends where a hole opens.
+    fn before_hole() -> bool { match self { .Opens or .Resumes -> true, .Plain or .Ends -> false } }
+
+    /// Whether a token of this role does nothing to holes.
+    fn plain() -> bool { match self { .Plain -> true, .Opens or .Resumes or .Ends -> false } }
+
+    /// Whether a token of this role opens a hole.
+    fn opens() -> bool { match self { .Opens -> true, .Plain or .Resumes or .Ends -> false } }
+}
+
+/// One kind of token: its name, its pattern, whether it is trivia or a line's end, and what it does to holes.
+type SyntaxKindRow = { name: string, pattern: SyntaxPattern, trivia: bool, breaks: bool, role: SyntaxRole, after: List<string> }
+
+/// A source cut into tokens: each token's kind, and where it ends; each starts where the one before it ends.
+@Encoded
+export type SyntaxLexed = { kinds: List<SyntaxTokenId>, ends: List<int> }
+
+/// The lexicon of `lang`.
+export fn lexicon(lang: syntax) -> SyntaxLexicon {
+    let literals = lang.literals()
+    let rows = lang.kind_rows()
+    let patterns = rows.map(it.pattern)
+    let marks = lang.tokens.flat_map((t) -> hole_marks(t.pattern))
+    let nest = literals.index_of(marks.first() ?? "")
+    let close = literals.index_of(marks.last() ?? "")
+    let openers = [k for k in 0..rows.length if rows[k].role.opens()]
+    let opener = (j: int) -> openers.filter(it <= j).last() ?? -1
+    SyntaxLexicon {
+        names: names_of(rows),
+        patterns: patterns,
+        trivia: rows.map(it.trivia).concat([false, false]),
+        breaks: rows.map(it.breaks).concat([false, false]),
+        roles: rows.map(it.role),
+        dfa: automaton(
+            patterns,
+            [rows.map(!it.role.after_hole())]
+                .concat(
+                    [[!rows[j].role.after_hole() || opener(j) == o for j in 0..rows.length] for o in openers],
+                ),
+        ),
+        resumes: [2 + (openers.find_index(it == k) ?? -1) for k in 0..rows.length],
+        raws: [r! for k in 0..rows.length for r in [raw_of(k, rows[k], literals)] if r != null],
+        nest: nest,
+        close: close,
+        touches_holes: [!rows[k].role.plain() || k == nest || k == close for k in 0..rows.length],
+    }
+}
+
+impl syntax {
+    /// Every literal its rules name, once each, in the order they are first named.
+    fn literals() -> List<string> {
+        let all = self.rules.flat_map(it.shape.literals())
+        [all[i] for i in 0..all.length if all.index_of(all[i]) == i]
+    }
+
+    /// Each kind a token can be, by its kind: the literals, then each token's kinds.
+    fn kind_rows() -> List<SyntaxKindRow> {
+        self.literals().map(literal_row).concat(self.tokens.flat_map(it.rows()))
+    }
+
+    /// Each kind of token's name, by its kind: the literals quoted, then the tokens', the unknown byte and the end.
+    fn kind_names() -> List<string> { names_of(self.kind_rows()) }
+}
+
+impl token {
+    /// The kinds this token is: itself, or an interpolated text's four — whole, begun, middle and end.
+    fn rows() -> List<SyntaxKindRow> {
+        let row = SyntaxKindRow {
+            name: self.name,
+            pattern: self.pattern,
+            trivia: self.trivia,
+            breaks: self.breaks,
+            role: SyntaxRole.Plain,
+            after: self.after,
+        }
+        let parts? = texts(self.pattern) else { return [row] }
+        [
+            row with { pattern: parts[0] },
+            row with { name: "${self.name}_begin", pattern: parts[1], role: SyntaxRole.Opens },
+            row with { name: "${self.name}_middle", pattern: parts[2], role: SyntaxRole.Resumes },
+            row with { name: "${self.name}_end", pattern: parts[3], role: SyntaxRole.Ends },
+        ]
+    }
+}
+
+/// An interpolated pattern's four texts — whole, begun, middle, end; none for any other pattern.
+fn texts(p: SyntaxPattern) -> List<SyntaxPattern>? {
+    match p {
+        .Interpolated(mark, escape, open, close) -> [
+            SyntaxPattern.Texted(mark, mark, escape.bytes().at(0), open, false),
+            SyntaxPattern.Texted(mark, mark, escape.bytes().at(0), open, true),
+            SyntaxPattern.Texted(close, mark, escape.bytes().at(0), open, true),
+            SyntaxPattern.Texted(close, mark, escape.bytes().at(0), open, false),
+        ],
+        _ -> null,
+    }
+}
+
+/// A `balanced` token by its kind: the literal opening it, the one closing it, and the words it stands after.
+export type SyntaxRaw = { kind: SyntaxTokenId, open: SyntaxTokenId, close: SyntaxTokenId, after: List<SyntaxTokenId> }
+
+/// The `balanced` token kind `k`'s row is, its literals found among `literals`; none for any other row.
+fn raw_of(k: SyntaxTokenId, row: SyntaxKindRow, literals: List<string>) -> SyntaxRaw? {
+    match row.pattern {
+        .Balanced(open, close) -> SyntaxRaw {
+            kind: k,
+            open: literals.index_of(open),
+            close: literals.index_of(close),
+            after: row.after.map((w) -> literals.index_of(w)),
+        },
+        _ -> null,
+    }
+}
+
+/// What an interpolated pattern's holes count as their own brackets: the last byte of the opener, and the closer.
+fn hole_marks(p: SyntaxPattern) -> List<string> {
+    match p {
+        .Interpolated(_mark, _escape, open, close) -> [open.substring(open.length - 1, open.length), close],
+        _ -> [],
+    }
+}
+
+/// Each kind's name: the rows', then the unknown byte's and the end's.
+fn names_of(rows: List<SyntaxKindRow>) -> List<string> { rows.map(it.name).concat(["unknown", "end"]) }
+
+/// A literal's kind: exactly its text.
+fn literal_row(text: string) -> SyntaxKindRow {
+    SyntaxKindRow {
+        name: "\"${text}\"",
+        pattern: exact(text),
+        trivia: false,
+        breaks: false,
+        role: SyntaxRole.Plain,
+        after: [],
+    }
+}
+
+impl SyntaxLexicon {
+    /// Whether what a token is depends on what came before it: a break the line law reads, a text's holes, a body.
+    fn stateful() -> bool { self.breaks.any(it) || self.roles.any(it.after_hole()) || !self.raws.is_empty() }
+
+    /// The kind of a byte no token starts with.
+    fn unknown() -> SyntaxTokenId { self.patterns.length }
+
+    /// Whether the kind `k` is a literal: exact bytes, never a run that could go on.
+    fn literal(k: SyntaxTokenId) -> bool { k < self.patterns.length && match self.patterns[k] { .Exact(_) -> true, _ -> false } }
+
+    /// The bytes of the literal kind `k`; none for any other.
+    fn glyph(k: SyntaxTokenId) -> string { if self.literal(k) { self.names[k].substring(1, self.names[k].length - 1) } else { "" } }
+
+    /// The kind of the literal whose bytes are `glyph`; none where no rule writes it.
+    fn literal_named(glyph: string) -> SyntaxTokenId? { self.names.find_index((n) -> n == "\"${glyph}\"") }
+
+    /// The kind past the last token.
+    fn end() -> SyntaxTokenId { self.patterns.length + 1 }
+
+    /// How many kinds there are, the unknown byte and the end among them.
+    fn width() -> int { self.patterns.length + 2 }
+
+    /// `text` cut into tokens, the longest match at each place: one step of an automaton a byte — a run its state keeps
+    /// skipped to the next byte that leaves it — the last place it accepted where the token ends, one unknown byte where
+    /// it accepted none. Inside an interpolated text's hole, at the hole's own depth, a token starts at state 2, where
+    /// every kind may start — so the longest match goes on with the text where it can and reads the closer alone where
+    /// the text never ends; everywhere else at state 1. A stack holds each
+    /// open hole's depth of brackets, counted by the hole's own opener and closer.
+    /// A balanced token opens after one of its `after` words, or after any of `words` — a block word the text's context
+    /// declares (a grammar a file imports), read by its text where it is a name.
+    fn lexed(text: string, words: List<string> = []) -> SyntaxLexed {
+        let b = text.bytes()
+        let modal = self.roles.any(it.after_hole())
+        let touches = self.touches_holes
+        let dfa = self.dfa
+        mut kinds: List<SyntaxTokenId> = []
+        mut ends: List<int> = []
+        let unknown = self.unknown()
+        mut failed: Map<int, bool> = {}
+        mut marked = false
+        mut holes: List<SyntaxOpenHole> = []
+        mut at = 0
+        let raws = self.raws
+        let has_raws = !raws.is_empty()
+        let opens_raw = [raws.find_index(it.open == k) ?? -1 for k in 0..self.patterns.length + 2]
+        mut inside = -1
+        mut body_from = 0
+        mut nesting = 0
+        mut last = -1
+        mut before_last = -1
+        mut last_at = 0
+        mut before_last_at = 0
+        while at < b.length {
+            let start = if modal { self.resumed(holes) } else { 1 }
+            let scan = if marked { self.remembered(b, at, start, failed) } else { avra_syntax_scan(b, at, start, dfa.packed, dfa.kinds.length, dfa.width) }
+            let end = scan % SCANNED
+            let kind = if scan / SCANNED % 65536 == 0 { unknown } else { scan / SCANNED % 65536 - 1 }
+            if scan >= PAST_END {
+                self.failing(b, at, end, start, failed)
+                marked = true
+            }
+            if modal && kind < touches.length && touches[kind] { holes = self.holes_after(holes, kind) }
+            if !has_raws {
+                kinds.push(kind)
+                ends.push(end)
+            } else {
+                let closes = inside >= 0 && kind == raws[inside].close && nesting == 0
+                if closes && body_from < at {
+                    kinds.push(raws[inside].kind)
+                    ends.push(at)
+                }
+                if inside >= 0 && !closes {
+                    nesting = nesting +
+                        when {
+                            kind == raws[inside].open -> 1
+                            kind == raws[inside].close -> -1
+                            _ -> 0
+                        }
+                } else {
+                    kinds.push(kind)
+                    ends.push(end)
+                    inside = -1
+                    if !self.trivia[kind] {
+                        before_last = last
+                        before_last_at = last_at
+                        last = kind
+                        last_at = at
+                        let worded = !words.is_empty() &&
+                            words.contains(text.substring(before_last_at, at).trim())
+                        inside = if opens_raw[kind] < 0 ||
+                            !raws[opens_raw[kind]].after.contains(before_last) && !worded { -1 } else { opens_raw[kind] }
+                        body_from = end
+                        nesting = 0
+                    }
+                }
+            }
+            at = end
+        }
+        if inside >= 0 && body_from < b.length {
+            kinds.push(raws[inside].kind)
+            ends.push(b.length)
+        }
+        SyntaxLexed { kinds: kinds, ends: ends }
+    }
+
+    /// The holes open after a token of `kind`: a text's beginning opens one, its end closes it, and inside one its
+    /// opener and closer count.
+    fn holes_after(holes: List<SyntaxOpenHole>, kind: SyntaxTokenId) -> List<SyntaxOpenHole> {
+        if kind < self.roles.length {
+            match self.roles[kind] {
+                .Opens -> { return holes.concat([SyntaxOpenHole { by: kind, depth: 0 }]) },
+                .Ends -> { return holes.take(holes.length - 1) },
+                .Resumes or .Plain -> {},
+            }
+        }
+        let open? = holes.last() else { return holes }
+        let inside = holes.take(holes.length - 1)
+        if kind == self.nest { return inside.concat([open with { depth: open.depth + 1 }]) }
+        if kind != self.close { return holes }
+        if open.depth == 0 { inside } else { inside.concat([open with { depth: open.depth - 1 }]) }
+    }
+
+    /// Where the next token starts, `holes` open: where the innermost may close, its own text's resuming state.
+    fn resumed(holes: List<SyntaxOpenHole>) -> int {
+        let open? = holes.last() else { return 1 }
+        if open.depth == 0 { self.resumes[open.by] } else { 1 }
+    }
+
+    /// The scan `avra_syntax_scan` makes, walked here so that `failed` can stop it: past `MEMO_AFTER` bytes, a place
+    /// and state a failing scan already passed is a dead end. Answered packed as the kernel answers.
+    fn remembered(b: Bytes, at: int, start: int, failed: Map<int, bool>) -> int {
+        let dfa = self.dfa
+        mut kind = 0
+        mut end = at + 1
+        mut state = start
+        mut i = at
+        while i < b.length {
+            if i - at > MEMO_AFTER && failed.has(state * (b.length + 1) + i) { break }
+            state = dfa.next[state * dfa.width + dfa.classes[b.at(i)]]
+            if state == 0 { break }
+            i = i + 1
+            if dfa.accepting[state] {
+                kind = dfa.kinds[state] + 1
+                end = i
+            }
+            if dfa.keeps[state].length > 0 {
+                i = b.run(i, dfa.keeps[state])
+                if dfa.accepting[state] { end = i }
+            }
+        }
+        end + kind * SCANNED + if i > end { PAST_END } else { 0 }
+    }
+
+    /// Marks in `failed` each place, and the state there, that the scan of `b` from `at`, begun at state `start`, passed after
+    /// its last accepting place `end`: from none of them is a token reached, so no later scan walks on from one (Reps:
+    /// maximal munch in linear time). The scan is walked again to name them, so a failing scan costs twice what it
+    /// walked, and nothing else does.
+    fn failing(b: Bytes, at: int, end: int, start: int, mut failed: Map<int, bool>) {
+        let dfa = self.dfa
+        mut state = start
+        mut i = at
+        while i < b.length {
+            state = dfa.next[state * dfa.width + dfa.classes[b.at(i)]]
+            if state == 0 { return }
+            i = i + 1
+            if !self.unmarked(state, i, end, b.length, failed) { return }
+            if dfa.keeps[state].length > 0 {
+                let from = i
+                i = b.run(i, dfa.keeps[state])
+                if i != from && !self.unmarked(state, i, end, b.length, failed) { return }
+            }
+        }
+    }
+
+    /// Whether no scan before this one marked `state` at `i` failing — marking it now where it is past `end`.
+    fn unmarked(state: int, i: int, end: int, n: int, mut failed: Map<int, bool>) -> bool {
+        let key = state * (n + 1) + i
+        if failed.has(key) { return false }
+        if i >= end { failed.set(key, true) }
+        true
+    }
+}
+
+/// Where a packed scan holds its kind plus one: past its end, under 2^32.
+const SCANNED: int = 4294967296
+
+/// The bit a packed scan sets where it read past its end.
+const PAST_END: int = 4611686018427387904
+
+/// A source cut into tokens with its template holes found: each `$name` one token of the unknown kind, and which tokens
+/// are holes.
+export type SyntaxHoled = { lexed: SyntaxLexed, holes: List<SyntaxHole?> }
+
+/// A template's hole: whether it is a RUN, standing for the rest of the list it stands in (`$args...`), and the rule it
+/// stands for where it names one (`$f:atom`) — else whatever the grammar wants where it stands.
+export type SyntaxHole = { run: bool, stands: string? }
+
+impl SyntaxLexicon {
+    /// `text` cut into tokens, each `$` no token starts and the name after it — letters, digits and `_`, then perhaps `:` and
+    /// the rule it stands for, then perhaps `...` — one hole.
+    fn holed(text: string) -> SyntaxHoled {
+        let lexed = self.lexed(text)
+        let b = text.bytes()
+        mut kinds: List<SyntaxTokenId> = []
+        mut ends: List<int> = []
+        mut holes: List<SyntaxHole?> = []
+        mut i = 0
+        while i < lexed.kinds.length {
+            let start = if i == 0 { 0 } else { lexed.ends[i - 1] }
+            let opens = lexed.kinds[i] == self.unknown() && b.at(start) == 36
+            let read = if opens { hole_read(text, b, start) } else { SyntaxHoleRead { end: lexed.ends[i] } }
+            while opens && i + 1 < lexed.kinds.length && lexed.ends[i + 1] <= read.end { i = i + 1 }
+            kinds.push(if opens { self.unknown() } else { lexed.kinds[i] })
+            ends.push(read.end)
+            holes.push(read.hole)
+            i = i + 1
+        }
+        SyntaxHoled { lexed: lexed with { kinds: kinds, ends: ends }, holes: holes }
+    }
+}
+
+/// Where the run of name bytes in `b` from `at` ends.
+export fn named_from(b: Bytes, at: int) -> int {
+    mut end = at
+    while end < b.length && named(b.at(end)) { end = end + 1 }
+    end
+}
+
+/// Whether the bytes `b` hold `...` from `at`: a hole's name ending there is a run.
+fn runs_on(b: Bytes, at: int) -> bool { at >= 0 && at + 3 <= b.length && [0, 1, 2].all((k) -> b.at(at + k) == 46) }
+
+/// Whether the byte `c` may stand in a hole's name.
+fn named(c: int) -> bool { c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 }
+
+impl SyntaxLexicon {
+    /// A byte no token starts with, under 128 so it is one character: a stray, which every parse must recover from.
+    fn stray() -> int? { (1..128).find(self.dfa.next[self.dfa.width + self.dfa.classes[it]] == 0) }
+}
+
+impl syntax {
+    /// Why a token's modes can never be read as written: a body's word or mark no rule names, words on a token that is no
+    /// body, or texts whose holes count different brackets — one language's holes share theirs.
+    fn mode_refusals() -> List<string> {
+        let literals = self.literals()
+        let marks = self.tokens.map((t) -> hole_marks(t.pattern)).filter(!it.is_empty())
+        [unnamed_mark(t.name, m) for t in self.tokens for m in t.after.concat(balanced_marks(t.pattern)) if !literals.contains(m)]
+            .concat(
+                [words_unread(t.name) for t in self.tokens if !t.after.is_empty() && balanced_marks(t.pattern).is_empty()],
+            )
+            .concat(if marks.any(it != marks[0]) { [holes_apart()] } else { [] })
+    }
+}
+
+/// A `balanced` pattern's opener and closer; none for any other pattern.
+fn balanced_marks(p: SyntaxPattern) -> List<string> {
+    match p { .Balanced(open, close) -> [open, close], _ -> [] }
+}
+
+// ── voices ──
+
+fn unnamed_mark(name: string, mark: string) -> string {
+    "`${name}` reads `${mark}`, and no rule names it — a body is lexed only after literals its language's rules use"
+}
+
+fn words_unread(name: string) -> string { "`${name}` stands `after` words, and only a `balanced` token reads them" }
+
+fn holes_apart() -> string { "one language's texts open and close their holes alike — two of its texts count different brackets" }
+
+/// How far a scan goes before it asks the failure memo: the memo keeps maximal munch linear (each failing place is
+/// walked once), and a scan this short is walked again at most a constant more — so short scans, nearly all, touch no
+/// map, and the bound stays linear.
+const MEMO_AFTER: int = 32
+
+impl syntax {
+    /// Each run token's keywords, by the token's name: the literals whose text the run would also read — the first byte in
+    /// its first class, every byte after in its class.
+    fn keyword_runs() -> Map<string, List<SyntaxTokenId>> {
+        let literals = self.literals()
+        mut runs: Map<string, List<SyntaxTokenId>> = {}
+        for t in self.tokens {
+            let classes = run_classes(t.pattern)
+            if !classes.is_empty() {
+                runs
+                    .set(
+                        t.name,
+                        [k for k in 0..literals.length if runs_over(literals[k].bytes(), classes[0], classes[1])],
+                    )
+            }
+        }
+        runs
+    }
+
+    /// Each run token's keywords as the group a shape names as `token.keywords`: `<token>_keywords`.
+    fn keyword_groups() -> Map<string, List<SyntaxTokenId>> {
+        mut groups: Map<string, List<SyntaxTokenId>> = {}
+        for run, words in self.keyword_runs() { groups.set("${run}_keywords", words) }
+        groups
+    }
+}
+
+/// Whether a run of `first` then `more` reads all of `b`.
+fn runs_over(b: Bytes, first: Bytes, more: Bytes) -> bool {
+    b.length > 0 && first.at(b.at(0)) == 1 && (1..b.length).all((i) -> more.at(b.at(i)) == 1)
+}
+
+/// The first and continuing classes of the run a pattern reads alone: a run's own; a chain's first part's, where every
+/// part after it may read nothing; none for any other pattern.
+fn run_classes(p: SyntaxPattern) -> List<Bytes> {
+    match p {
+        .Run(first, more) -> [first, more],
+        .Then(parts) -> if parts.drop(1).all(it.may_be_empty()) { [c for part in parts.take(1) for c in run_classes(part)] } else { [] },
+        .Exact(_) or .Quoted(_, _) or .Line(_) or .Interpolated(_, _, _, _) or .Texted(_, _, _, _, _) or .Maybe(_) or .Balanced(_, _) -> [],
+    }
+}
+
+/// A hole read: where its token ends, and the hole — none where a `$` names nothing.
+export type SyntaxHoleRead = { end: int, hole: SyntaxHole? = null }
+
+/// The hole whose `$` stands at `start` of `text`, its bytes `b`: its name, perhaps `:` and the rule it stands for, then
+/// perhaps `...`.
+export fn hole_read(text: string, b: Bytes, start: int) -> SyntaxHoleRead {
+    let named = named_from(b, start + 1)
+    let stands = if named < b.length && b.at(named) == 58 { text.substring(named + 1, named_from(b, named + 1)) } else { null }
+    let after = if stands == null { named } else { named + 1 + stands!.length }
+    let run = runs_on(b, after)
+    let end = if run { after + 3 } else { after }
+    SyntaxHoleRead {
+        end: end,
+        hole: if named > start + 1 { SyntaxHole { run: run, stands: stands } } else { null },
+    }
+}
+
+/// A hole open in an interpolated text: the beginning that opened it, and how many of its brackets are open inside.
+type SyntaxOpenHole = { by: SyntaxTokenId, depth: int }

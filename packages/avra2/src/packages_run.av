@@ -1,0 +1,144 @@
+//! PACKAGES' TESTS, RUN: each in a process of its own, beside the rest, and what they tell said as one run.
+use @avra.cli.commands.{Specs}
+use @std.avrac.compiler.place.{AvraPackage, Place}
+use @std.path.{joined_path, normalized, relative_path}
+use @std.test.{Child, End, Ended, Heard, Outcome, Tells, Total, View}
+use targets.{Target}
+use tests_run.{InMemory, Ran, programs_alone, tested}
+
+extern fn avra_now_ns() -> int
+
+/// A package's tests under way, or over: whose they are, the process that runs them, and how it ended.
+type Running = { target: Target, child: Child }
+
+/// The statuses a run leaves with: every case held, one didn't, and the run itself broke.
+const WELL: int = 0
+const BADLY: int = 1
+const BROKEN: int = 2
+
+/// Runs the tests `targets` name, told to `view` as from `here`; proved where `prove`. `word` is what named them;
+/// `programs` runs a package's program tests, by its root and that word.
+export fn packages_run(
+    targets: List<Target>,
+    word: string,
+    prove: bool,
+    here: Place,
+    view: dyn View,
+    programs: fn(string, string) -> List<Outcome>,
+) -> int {
+    let began = avra_now_ns()
+    let running = [Running { target: t, child: Child.forked(() -> run_here(t, prove, programs)) } for t in targets]
+    let ended: Cell<Map<int, Ended>> = Cell.new({})
+    mut total = NOTHING
+    mut status = WELL
+    for r in running {
+        let e = awaited(r.child, ended)
+        let heard = said(r.target, e, here, view)
+        let came = status_of(e)
+        let alone = running.length == 1
+        let of = heard.total ?? if heard.refused.is_empty() { unbuilt(r.target) } else { NOTHING }
+        if alone && heard.total != null { view.ended(of with { built: (avra_now_ns() - began) / 1000 - of.tested, again: word }) }
+        if !alone && heard.refused.is_empty() { view.package(of) }
+        total = total.with_total(of)
+        if alone && !heard.refused.is_empty() { view.refused(heard.refused[0], heard.refused.drop(1)) }
+        if alone || heard.refused.is_empty() { status = if came > status { came } else { status } }
+    }
+    if running.length > 1 {
+        return ended_of(
+            total with { tested: (avra_now_ns() - began) / 1000, again: word },
+            status,
+            word,
+            view,
+        )
+    }
+    status
+}
+
+/// A run of no case.
+const NOTHING: Total = Total { ran: 0, failed: 0 }
+
+/// What the tests of a package that didn't build came to.
+fn unbuilt(t: Target) -> Total { Total { ran: 0, failed: 0, package: t.package.name.of, unbuilt: 1 } }
+
+/// The end of a run of several packages.
+fn ended_of(total: Total, status: int, word: string, view: dyn View) -> int {
+    if total.ran + total.stood == 0 && status == WELL {
+        view
+            .refused(
+                "nothing here goes by `${word}`",
+                ["ask for a directory, a file, `file:line`, or a name"],
+            )
+        return BADLY
+    }
+    view.ended(total)
+    status
+}
+
+/// `child`, over: each that ends before it is put by.
+fn awaited(child: Child, ended: Cell<Map<int, Ended>>) -> Ended {
+    while !ended.get().has(child.id) {
+        let e = Child.next()!
+        ended.put(e.child.id, e)
+    }
+    ended.get().get(child.id)!
+}
+
+/// What the process that ran `t` printed, then what it told, said to `view` as from `here`.
+fn said(t: Target, e: Ended, here: Place, view: dyn View) -> Heard {
+    if !e.said.trim().is_empty() { println(e.said.trim()) }
+    if !(e.end is .Done) { println(broke(t.package.name.of, e.end)) }
+    Tells
+        .heard(
+            e.told,
+            view,
+            (file: string) -> relative_path(
+                normalized(here.dir),
+                normalized(joined_path(t.package.root, file)),
+            ),
+        )
+}
+
+/// The status a process that ran a package's tests says its run came to.
+fn status_of(e: Ended) -> int {
+    if !(e.end is .Done) { return BROKEN }
+    when {
+        e.told.ends_with(framed_status(WELL)) -> WELL
+        e.told.ends_with(framed_status(BADLY)) -> BADLY
+        _ -> BROKEN
+    }
+}
+
+/// The status a run that ended so leaves with.
+fn status_alone(r: Ran) -> int { match r { .Well -> WELL, .Badly -> BADLY, .Broken -> BROKEN } }
+
+/// What a process that ran a package's tests tells last.
+fn framed_status(status: int) -> string { Tells.mark("status ${status}") }
+
+/// Runs the tests `t` names in this process — its program tests by `programs`, then its specs — and tells what they
+/// came to.
+fn run_here(t: Target, prove: bool, programs: fn(string, string) -> List<Outcome>) {
+    let ran = programs(t.package.root, t.word)
+    if !t.package.has_specs() {
+        return Child
+            .tell(
+                framed_status(
+                    status_alone(programs_alone(ran, t.package.name.of, t.word, Tells {})),
+                ),
+            )
+    }
+    let how? = InMemory.waiting(t.package.root) else {
+        Tells {}.refused("no process can be made to run the tests in", [])
+        return Child.tell(framed_status(BROKEN))
+    }
+    let status = match Specs.opened(t.package) {
+        .Ok(specs) -> status_alone(tested(specs, t.word, prove, how, Tells {}, ran)),
+        .Err(status) -> status,
+    }
+    how.over()
+    Child.tell(framed_status(status))
+}
+
+// ── voices ──
+
+/// The process that ran `package`'s tests ended otherwise than by finishing them: how it ended.
+fn broke(package: string, end: End) -> string { "avra2: the process that ran ${package}'s tests broke, ending by ${end.how()}" }

@@ -1,0 +1,102 @@
+//! TESTS, KEPT BY WHAT THEY REACH. A file of cases is a question: its result is kept by every body its cases reach, as
+//! IR, so a file whose reach didn't move is read back and its cases never run, and an edit runs the files it reaches.
+//! The reach is read off the IR's own calls, never off the imports.
+use @std.avrac.compiler.lower.{Body, Lowered}
+use @std.avrac.core.{symbols_of}
+use @std.build.front.{front}
+use @std.engine.encoding.{Encoded, writer}
+use @std.engine.engine.{engine}
+use @std.engine.files.{EngineLocation}
+use @std.engine.hash.{hash}
+use @std.engine.marks.{input, question}
+use @std.graph.{reach}
+use @std.io.{write_text}
+use @std.test.{Outcome, Verdict}
+
+/// A file of cases of a build's program of them.
+@Encoded
+export type BuildCaseFile = { build: Build, file: EngineLocation }
+
+/// What a file's cases told, and what they printed.
+@Encoded
+export type BuildCaseResult = { told: string, said: string }
+
+/// What a run of a build's cases came to: every outcome, in order, and how many files ran rather than were read back.
+export type BuildTestReport = { outcomes: List<Outcome>, files: int, ran: List<string>, said: string }
+
+/// Every case of `b`'s program whose file `wanted` takes, a file at a time: each file read back where what it reaches
+/// didn't move, and run where it did.
+export fn tested(b: Build, wanted: fn(EngineLocation) -> bool) -> BuildTestReport {
+    let files = [BuildCaseFile { build: b, file: f } for f in ctx.front.case_files(b.entries[0]) if wanted(f)]
+    let results = [c.result() for c in files]
+    BuildTestReport {
+        outcomes: [o for r in results for o in Outcome.read(r.told)],
+        files: results.length,
+        ran: [c.file.path for c in files if ctx.engine.ran(BuildCaseFile_result_question(c))],
+        said: results.map(it.said).join(""),
+    }
+}
+
+impl BuildCaseFile {
+    /// Every body the file's cases reach, as IR, and the C the program carries, each object named by its content, hashed:
+    /// asked of the front end each process. The text is written beside the objects, so why a file ran again is a diff.
+    @input
+    fn reach() -> string {
+        let l = entry_lowered(self.build)
+        let c = entry_planned(self.build).c_archives
+        let bodies = reached(l, self.owned_by())
+        let _ = write_text(
+            "${build_dir(self.build)}/reach-${self.file.path.replace("/", "-")}.prints",
+            prints_text(bodies),
+        )
+        let w = writer()
+        w.text(code_key(l, bodies, false, self.build.signatures()))
+        for a in c { w.text(a) }
+        w.list(c.length)
+        w.record(2)
+        hash(w.finished()).spelled()
+    }
+
+    /// What the file's cases came to: kept by what they reach, so the objects it runs over are vouched for by it. Where
+    /// the store could not hold them the file fails in the refusal's words, asked again next run.
+    @question
+    fn result() -> BuildCaseResult {
+        let _ = self.reach()
+        let r = match ctx.engine
+            .vouched_answer(.Read(BuildCaseFile_reach_question(self)), () -> self.build.objects()) {
+            .Ok(os) -> { return self.run_over(os) },
+            .Err(r) -> r,
+        }
+        let failed = Outcome {
+            path: [self.file.path],
+            verdict: Verdict.Failed([this_run_only(r).words()]),
+            said: "",
+            micros: 0,
+        }
+        BuildCaseResult { told: failed.told(), said: "" }
+    }
+
+    /// What the file's cases came to, run over `objects`.
+    fn run_over(objects: List<string>) -> BuildCaseResult {
+        let r = ran(objects, self.build.archives(), [Outcome.path_word([self.file.path])])
+        BuildCaseResult { told: Outcome.read(r.told).map(untimed).join(""), said: r.said }
+    }
+
+    /// Whether the body named `name` is the file's own: its module's path, then a name within it.
+    fn owned_by() -> fn(string) -> bool {
+        let at = self.file.spelled()
+        (name) -> name.starts_with("${at}.") || name.starts_with("${at}\$")
+    }
+}
+
+/// An outcome as a kept result tells it: without how long it took, which is the run's and not the code's, so the same
+/// code answers the same.
+fn untimed(o: Outcome) -> string { (o with { micros: 0 }).told() }
+
+/// Every body of `l` the bodies `own` names reach, through the symbols their instructions name.
+fn reached(l: Lowered, own: fn(string) -> bool) -> List<Body> {
+    mut named: Map<string, Body> = {}
+    for b in l.fns { named.set(b.name, b) }
+    let callees = (n: string) -> [s for ins in named.get(n)?.ins ?? [] for s in symbols_of(ins) if named.has(s)]
+    [named.get(n)! for n in reach([b.name for b in l.fns if own(b.name)], callees).keys()]
+}

@@ -1,0 +1,168 @@
+// A file named `*_spec.av` is the block of a `tests` component named by the file: whatever is said of one is said
+// of the same file with the braces written.
+use @std.avrac.testing.{refused_n, vendored_task}
+use @std.avrac.testing.held.{Held, Judged, empty_store, held_at}
+use @std.meta.{embed}
+use @std.text.{from_codepoint}
+
+const PATHS: string = "use @std.test.{Part}\nuse tests.{cart_spec}\nfn paths(all: List<Part>, at: string) -> List<string> {\n    all.flat_map(match it {\n        .Case(name, run) -> [\"\${at}\${name} \${match run() { .Held -> \"held\", .Failed(_) -> \"failed\" }}\"],\n        .Group(name, inner) -> paths(inner(), \"\${at}\${name} > \"),\n    })\n}\n"
+
+/// A program that says every path of its test file: the block of it, then of one whose braces are written.
+const MAIN: string = PATHS +
+    "(match cart_spec { .Group(_, inner) -> paths(inner(), \"\"), .Case(_, _) -> [] }).join(\"|\")\n"
+
+const WRITTEN_OUT: string = PATHS + "paths(cart_spec.all, \"\").join(\"|\")\n"
+
+/// `@std/test`: what a test is, as it stands, and in place of its runner one that says how many parts it is handed.
+// LICENSED input.compile_embed: the package's own files, read when the test is built
+const STD_TEST_FILES: Map<string, string> = {
+    "test": "export use answer.{Answer, Verdict, judged}\nexport use part.{Part, given, parts, spec, then}\nexport use ran.{ran}\n",
+    "answer": embed("@std/test/src/answer.av"),
+    "part": embed("@std/test/src/part.av"),
+    "ran": "use part.{Part}\nexport fn ran(files: List<Part>) -> string { \"ran \${files.length}\" }\n",
+}
+
+/// A package whose program says every path of its one test file, which is `file` under the name `named`.
+fn specs_package(named: string, file: string, main: string = MAIN, beside: string = "") -> Held {
+    mut files = vendored_task(
+        {
+            "/w/avra.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[bin]\npath = \"src/main.av\"\n",
+            "/w/src/main.av": main,
+            "/w/src/tests/${named}.av": file,
+            "/std/std-test/avra.toml": "[package]\nname = \"@std/test\"\nversion = \"0.0.1\"\n",
+        },
+    )
+    for name, text in STD_TEST_FILES { files.set("/std/std-test/src/${name}.av", text) }
+    if !beside.is_empty() { files.set("/w/src/tests/beside.av", beside) }
+    held_at(files, "/w")
+}
+
+/// That program, judged.
+fn program(named: string, file: string, main: string = MAIN, beside: string = "") -> Judged {
+    specs_package(named, file, main, beside).judged_at("/w/src/main.av")
+}
+
+/// What opens a line that explains why a case doesn't hold.
+const EXPLAINS: string = from_codepoint(31)
+
+/// A file of specs as it is written: `declared` at its top, then `block`.
+fn plain(block: string, declared: string = "") -> Judged { program("cart_spec", declared + block) }
+
+/// The same file, its braces written.
+fn braced(block: string, declared: string = "") -> Judged {
+    program(
+        "cart",
+        "use @std.test.{parts, spec, given, then}\n" +
+            declared +
+            "export parts cart_spec {\n" +
+            block +
+            "}\n",
+        WRITTEN_OUT,
+    )
+}
+
+/// What a program shows, the lines that explain a case aside, or what it refuses.
+fn spec_said(p: Judged) -> string {
+    match p.run() {
+        .Ok(v) -> v.split("\n").filter(!it.starts_with(EXPLAINS)).join("\n"),
+        .Err(why) -> "refused: ${why}${p.report()}",
+    }
+}
+
+/// What a file means, which is what it means with its braces written; both, where they differ.
+fn means(block: string, declared: string = "") -> string {
+    let wrapped = spec_said(braced(block, declared))
+    let plainly = spec_said(plain(block, declared))
+    if wrapped == plainly { wrapped } else { "braces: ${wrapped} / none: ${plainly}" }
+}
+
+spec "compiler/spec_file — a file of specs is a group" {
+    given "its words" {
+        then "are there with no import" { spec_said(plain("spec \"a\" { given \"b\" { then \"c\" { true } } }\n")) == "a > b > c held" }
+        then "imported all the same, they are one" {
+            spec_said(plain("spec \"a\" { then \"c\" { true } }\n", "use @std.test.{spec, then}\n")) == "a > c held"
+        }
+        then "one under another name, the rest stand" {
+            spec_said(
+                plain(
+                    "spec \"a\" { check \"c\" { true } then \"d\" { true } }\n"
+                        .replace(" then", "\n then"),
+                    "use @std.test.{then as check}\n",
+                ),
+            ) == "a > c held|a > d held"
+        }
+        then "the file's own fn takes a word" {
+            spec_said(
+                plain("spec \"a\" { then \"b\" { given() == 3 } }\n", "fn given() -> int { 3 }\n"),
+            ) == "a > b held"
+        }
+        then "a local of the rest takes any name" {
+            spec_said(
+                plain(
+                    "spec \"a\" { then \"b\" {\n let parts = 1\n let tests = 2\n parts + tests == 3 } }\n",
+                ),
+            ) == "a > b held"
+        }
+        then "a kind of case the file declares" {
+            spec_said(
+                plain(
+                    "spec \"a\" { holds \"b\" { 0 } }\n",
+                    "use @std.meta.{Code}\nuse @std.test.{Part}\ncomponent holds(name: string) {\n    body: Code\n    fn expand() -> Code { quote { then \${self.name} { true } } }\n}\n",
+                ),
+            ) == "a > b held"
+        }
+        then "none but a file of specs has them" {
+            !program("cart", "export fn f() -> int { spec \"a\" { } }\n", "use tests.{f}\n1\n")
+                .clean()
+        }
+        then "nothing is said of an unused one" {
+            specs_package("cart_spec", "spec \"a\" { then \"b\" { true } }\n", "1\n")
+                .checked_over(empty_store())
+                .trim() == ""
+        }
+    }
+    given "what it holds" {
+        then "one spec" { means("spec \"a\" { then \"b\" { 1 == 1 } }\n") == "a > b held" }
+        then "a name that is any text" { means("spec \"a — b\" { then \"c d\" { true } }\n") == "a — b > c d held" }
+        then "two, in the order written" {
+            means("spec \"z\" { then \"b\" { true } }\nspec \"a\" { then \"b\" { false } }\n") == "z > b held|a > b failed"
+        }
+        then "a group in a group" {
+            means("spec \"a\" { given \"b\" { given \"c\" { then \"d\" { true } } } }\n") == "a > b > c > d held"
+        }
+        then "cases a loop makes" {
+            means("spec \"a\" { for k in [1, 2] { then \"\${k}\" { k < 2 } } }\n") == "a > 1 held|a > 2 failed"
+        }
+        then "specs a loop makes" {
+            means("for k in [1, 2] { spec \"\${k}\" { then \"b\" { k < 2 } } }\n") == "1 > b held|2 > b failed"
+        }
+    }
+    given "its setup" {
+        then "a file's `let` is its specs'" {
+            means("let n = 3\nspec \"a\" { then \"b\" { n == 3 } }\n") == "a > b held"
+        }
+        then "one between two specs is the later's" {
+            means(
+                "spec \"a\" { then \"b\" { true } }\nlet n = 3\nspec \"c\" { then \"d\" { n == 3 } }\n",
+            ) == "a > b held|c > d held"
+        }
+        then "a text, held by two closures" {
+            means(
+                "let n = \"x\" + \"y\"\nspec \"a\" { then \"b\" { n == \"xy\" }\n then \"c\" { n.length == 2 } }\n",
+            ) == "a > b held|a > c held"
+        }
+        then "a `mut` a spec fills" {
+            means(
+                "mut n: List<int> = []\nn.push(4)\nlet m = n\nspec \"a\" { then \"b\" { m.length == 1 } }\n",
+            ) == "a > b held"
+        }
+    }
+    given "a call for its effect" {
+        then "runs, and holds nothing" { means("println(\"hi\")\nspec \"a\" { then \"b\" { true } }\n") == "hi\na > b held" }
+        then "fills what a spec reads" {
+            means(
+                "let n: Cell<List<int>> = Cell.new([])\nn.push(4)\nspec \"a\" { then \"b\" { n.get().length == 1 } }\n",
+            ) == "a > b held"
+        }
+    }
+}

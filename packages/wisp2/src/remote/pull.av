@@ -1,0 +1,193 @@
+//! THE QUEUE A HELD RUNNER PULLS FROM: a lane writes a request under `warmq/` on origin with git's own protocol, the
+//! runner's boot loop reads it, reserves a place and writes its name under `warmc/`. No GitHub API call is made here.
+use @std.io.{env, exists, make_dirs, removed_tree, renamed}
+use @std.path.{dir_of, joined_path}
+use @std.time.{ms, now_ms, now_ns, sleep}
+use commands.children.{bounded}
+use commands.steps.{git_said_over, git_told_over, printed, run_of, tree_root}
+use remote.room.{RemoteRoom}
+use remote.wire.{RemoteLaneId, RemoteToken}
+
+/// Where a lane asks for a place, and where a runner says it took it.
+const REQUEST = "warmq"
+const CLAIM = "warmc"
+
+/// The repository the queue is asked through, `at`, made where it does not stand: it has only the origin of the tree at `root` and
+/// how that is signed in to, so what the queue asks writes and locks no ref of the repository every lane's tree shares.
+export fn queue_at(at: string, root: string) -> Result<string, string> {
+    let url = git_told_over(root, ["remote", "get-url", "origin"])?
+    if exists(joined_path(at, "HEAD")) &&
+        (git_said_over(at, ["config", "remote.origin.url"]) ?? "") == url { return .Ok(at) }
+    let helper = git_said_over(root, ["config", "--get", "credential.helper"]) ?? ""
+    let made = "${at}.${now_ns()}"
+    let _ = make_dirs(dir_of(at)) catch { fail "${dir_of(at)} could not be made" }
+    let _ = printed(run_of("git", ["init", "-q", "--bare", made])?)?
+    let _ = git_told_over(made, ["config", "remote.origin.url", url])?
+    if !helper.is_empty() { let _ = git_told_over(made, ["config", "credential.helper", helper])? }
+    // the one before is of another origin; one that another made meanwhile is as good
+    if exists(at) && (git_said_over(at, ["config", "remote.origin.url"]) ?? "") != url { let _ = removed_tree(at) }
+    if renamed(made, at) is .Err { let _ = removed_tree(made) }
+    .Ok(at)
+}
+
+/// The queue's repository on this machine, looked at once for this process.
+export fn queue_root() -> Result<string, string> {
+    let known = queue_known()
+    if !known.get().is_empty() { return .Ok(known.get()) }
+    let home? = env("HOME") else { fail "no HOME to keep the queue's repository in" }
+    let at = queue_at(joined_path(home, ".avra/warm/queue.git"), tree_root()?)?
+    known.set(at)
+    .Ok(at)
+}
+
+once fn queue_known() -> Cell<string> { Cell.new("") }
+
+/// `words` of git at `root` run and their outcome dropped.
+fn quietly(root: string, words: List<string>) {
+    match run_of("git", ["-C", root].concat(words)) {
+        .Ok(c) -> { let _ = bounded(c) },
+        .Err(_) -> { let _ = 0 },
+    }
+}
+
+/// The ref a lane's request `ask` stands at.
+export fn request_ref(lane: RemoteLaneId, room: RemoteRoom, token: RemoteToken, ask: string) -> string {
+    "refs/heads/${REQUEST}/${lane.of}/${room.word()}/${token.of}/${ask}"
+}
+
+/// The ref the runner that took it writes its name to.
+export fn claim_ref(lane: RemoteLaneId, room: RemoteRoom, token: RemoteToken, ask: string) -> string {
+    "refs/heads/${CLAIM}/${lane.of}/${room.word()}/${token.of}/${ask}"
+}
+
+/// The tree of nothing, made in the tree's git so a commit can stand on it.
+fn empty_tree(root: string) -> Result<string, string> {
+    let c = run_of("git", ["-C", root, "mktree"])? with { stdin: .Text("") }
+    .Ok((printed(c)?).trim())
+}
+
+/// A commit that says `message` and holds nothing, on the tree's git.
+fn tiny_commit(root: string, message: string) -> Result<string, string> {
+    let tree = empty_tree(root)?
+    let c = run_of(
+        "git",
+        [
+            "-C",
+            root,
+            "-c",
+            "user.name=warm",
+            "-c",
+            "user.email=warm@localhost",
+            "commit-tree",
+            tree,
+            "-m",
+            message,
+        ],
+    )?
+    .Ok((printed(c)?).trim())
+}
+
+/// How many times a push GitHub refuses with a 5xx is tried, and how long the first wait is before it is tried again,
+/// in milliseconds, doubled each time after.
+export const PUSH_TRIES: int = 5
+export const PUSH_WAIT_MS: int = 1000
+
+/// How many milliseconds between share requests pushed from one process, so a landing's many packages do not start
+/// their share requests together.
+export const SHARE_PUSH_GAP_MS: int = 200
+
+/// The next moment, in milliseconds, this process may push a share request.
+once fn next_share_push() -> Cell<int> { Cell.new(0) }
+
+/// Wait this share push's turn in the process-wide stagger, then reserve the next.
+fn staggered_share_push() {
+    let slot = next_share_push()
+    let now = now_ms()
+    let at = if now > slot.get() { now } else { slot.get() }
+    slot.set(at + SHARE_PUSH_GAP_MS)
+    if at > now { sleep(ms(at - now)) }
+}
+
+/// Whether GitHub refused the push with a 5xx, by what git said: GitHub's 5xx words, or an HTTP status from 500 to 599.
+export fn push_refused_with_5xx(said: string) -> bool {
+    if ["Internal Server Error", "Service Unavailable", "Bad Gateway", "Gateway Timeout"]
+        .any((phrase) -> said.contains(phrase)) { return true }
+    for line in said.split("\n") {
+        if line.contains("HTTP") {
+            for code in 500..600 {
+                if line.contains(" ${code}") || line.contains("/${code}") { return true }
+            }
+        }
+    }
+    false
+}
+
+/// `ref` stood on origin at an empty commit saying `message`; a ref already standing is not fast-forwarded by it.
+/// A share push waits its turn so one landing's packages do not all push at once, and a push GitHub refuses with a 5xx
+/// is tried again, bounded and backing off, each retry told.
+fn pushed(root: string, ref: string, message: string, stagger: bool) -> Result<string, string> {
+    let commit = tiny_commit(root, message)?
+    if stagger { staggered_share_push() }
+    for turn in 0..PUSH_TRIES {
+        match printed(run_of("git", ["-C", root, "push", "-q", "origin", "${commit}:${ref}"])?) {
+            .Ok(_) -> { return .Ok(commit) },
+            .Err(why) -> {
+                if !push_refused_with_5xx(why) { fail "pushing ${ref}: ${why}" }
+                if turn + 1 >= PUSH_TRIES {
+                    fail "pushing ${ref}: GitHub refused with a 5xx ${PUSH_TRIES} times: ${why}"
+                }
+                let wait = PUSH_WAIT_MS * (1 << turn)
+                eprintln(
+                    "remote: GitHub refused the push of ${ref} with a 5xx; trying again in ${wait} ms (attempt ${turn + 2} of ${PUSH_TRIES})",
+                )
+                sleep(ms(wait + now_ns() % (wait / 2 + 1)))
+            },
+        }
+    }
+    fail "pushing ${ref}: no attempt ran"
+}
+
+/// What this process has asked the queue for and not taken back, by the refs each stands at, and whether it has ended and
+/// asks no more.
+export type RemoteAsks = { standing: Cell<List<string>>, ended: Cell<bool> }
+
+export once fn own_asks() -> RemoteAsks { RemoteAsks { standing: Cell.new([]), ended: Cell.new(false) } }
+
+/// A place asked for, on origin, by git's protocol alone.
+export fn submit(lane: RemoteLaneId, room: RemoteRoom, token: RemoteToken, ask: string) -> Result<
+    string,
+    string,
+> {
+    let root = queue_root()?
+    if own_asks().ended.get() { fail "this client has ended, so it asks for no place" }
+    // told before it is pushed, so an end that comes meanwhile takes it back
+    own_asks().standing.push(request_ref(lane, room, token, ask))
+    own_asks().standing.push(claim_ref(lane, room, token, ask))
+    pushed(root, request_ref(lane, room, token, ask), "request", room is .Share)
+}
+
+/// The name of the runner that took the request, or none while none has.
+export fn claim_of(lane: RemoteLaneId, room: RemoteRoom, token: RemoteToken, ask: string) -> Result<
+    string?,
+    string,
+> {
+    let root = queue_root()?
+    let ref = claim_ref(lane, room, token, ask)
+    let seen = (printed(run_of("git", ["-C", root, "ls-remote", "origin", ref])?)?).trim()
+    if seen.is_empty() { return .Ok(null) }
+    let local = "refs/warm/claims/${ask}"
+    let _ = printed(run_of("git", ["-C", root, "fetch", "-q", "origin", "+${ref}:${local}"])?)?
+    let said = (printed(run_of("git", ["-C", root, "log", "-1", "--format=%s", local])?)?).trim()
+    quietly(root, ["update-ref", "-d", local])
+    if said.is_empty() { fail "the claim ${ref} names no runner" }
+    .Ok(said)
+}
+
+/// The request and its claim let go of, by git's protocol alone; a ref that is gone already is no fault.
+export fn release(lane: RemoteLaneId, room: RemoteRoom, token: RemoteToken, ask: string) {
+    let root = match queue_root() { .Ok(r) -> r, .Err(_) -> "" }
+    if root.is_empty() { return }
+    let refs = [request_ref(lane, room, token, ask), claim_ref(lane, room, token, ask)]
+    for ref in refs { quietly(root, ["push", "-q", "origin", ":${ref}"]) }
+    own_asks().standing.set(own_asks().standing.get().filter((r) -> !refs.contains(r)))
+}

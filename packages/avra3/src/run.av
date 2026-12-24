@@ -1,0 +1,62 @@
+//! `avra3 run <package or file> [args...]` — the program built by avra3 run at the terminal: what it prints is its
+//! own, its exit the run's (a trap or a signal 2), its arguments the words after the path, and the invoker's
+//! environment and terminal (its standard input too) handed to it.
+use @std.process.{Exit, ProcessError, Stdin, Streams, cmd, inherited, tool}
+use @std.io.{env}
+use @std.path.{joined_path}
+use @std.link.{LinkKind}
+use generators.{STD_ROOT}
+use work.{BUILT, COLLECT_ASIDE, LAY_ASIDE, absolute, build_asked, built, image_owed, over_store, times_for, work_kept}
+
+/// The program the command named by `path` built and run at the terminal: its exit the run's, or the refusal said.
+export fn running(path: string, args: List<string>, timed: bool) -> int {
+    let builds = build_asked(path)
+    let dir = builds.dir
+    let std = env(STD_ROOT) ?? joined_path(dir, "..")
+    let times = times_for(timed)
+    let answer = over_store(
+        dir,
+        std,
+        BUILT,
+        times,
+        () -> built(dir, builds.file, std, null, LinkKind.Development, (_w) -> {}),
+        () -> if image_owed(dir) { [LAY_ASIDE, absolute(dir)] } else { [COLLECT_ASIDE] },
+        () -> work_kept(dir),
+    )
+    if times != null { eprintln(times!.told()) }
+    match answer {
+        .Ok(binary) -> binary_ran(binary, args),
+        .Err(why) -> {
+            eprintln(why)
+            1
+        },
+    }
+}
+
+/// The binary `binary` run with `args` at the terminal — the invoker's environment, standard input and streams, no
+/// process group of its own so a Ctrl-C reaches it: its exit mapped clean 0, code n, a signal 2.
+export fn binary_ran(binary: string, args: List<string>) -> int {
+    let t = match tool(binary) { .Ok(t) -> t, .Err(e) -> { return refused_by_host(e) } }
+    let child = cmd(t, args) with {
+        env: inherited(),
+        stdin: Stdin.Inherit,
+        streams: Streams.Inherited,
+        own_group: false,
+    }
+    match child.outcome() {
+        .Ok(o) -> status_of_exit(o.exit),
+        .Err(e) -> refused_by_host(e),
+    }
+}
+
+/// A child's exit as the run's: a signal is a trap, never a code the verdict could share.
+export fn status_of_exit(e: Exit) -> int {
+    match e { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 }
+}
+
+/// What the host said where it would not run the program.
+fn refused_by_host(e: ProcessError) -> int {
+    eprintln("avra3: ${e.describe().message}")
+    1
+}
+

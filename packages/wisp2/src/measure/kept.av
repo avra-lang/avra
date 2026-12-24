@@ -1,0 +1,88 @@
+//! THE NUMBERS KEPT FOR A MACHINE: `packages/wisp2/kept/<machine>.json`, a line each, for a person to read and review. What a
+//! build costs differs by machine, so each has its own. A number falls by itself and rises only with a reason beside it.
+use @std.io.{make_dirs, text_at, write_text}
+use @std.json.codec.{json}
+use @std.path.{dir_of, joined_path}
+use commands.steps.{printed, run_of}
+use measure.reading.{MeasureAmount, MeasureOf, MeasureReading}
+use runs.workload.{WispPath}
+
+/// Why a number was let rise; "" where it never was.
+export alias MeasureReason = string
+
+/// One kept number: the measure, the program and the edit it is of, each by its word.
+@json
+export type MeasureKept = { measure: string, program: string, after: string, amount: MeasureAmount, why: MeasureReason = "" }
+
+/// All of a machine's.
+@json
+export type MeasureBook = { kept: List<MeasureKept> }
+
+/// Where every machine's book stands.
+const BOOKS: WispPath = "packages/wisp2/kept"
+
+impl MeasureKept {
+    /// `r` as it would be kept.
+    static fn of(r: MeasureReading, why: MeasureReason) -> MeasureKept {
+        MeasureKept {
+            measure: r.seat.of.word(),
+            program: r.seat.program,
+            after: r.seat.edit.word(),
+            amount: r.amount,
+            why: why,
+        }
+    }
+
+    /// Whether it is the number `r` is held to.
+    fn holds(r: MeasureReading) -> bool {
+        self.measure == r.seat.of.word() &&
+            self.program == r.seat.program &&
+            self.after == r.seat.edit.word()
+    }
+}
+
+impl MeasureBook {
+    /// Where this machine's stands in the tree at `tree`.
+    static fn at(tree: WispPath) -> Result<WispPath, string> {
+        let machine = (printed(run_of("uname", ["-s", "-m"])?)?).trim().replace(" ", "-")
+        .Ok(joined_path(joined_path(tree, BOOKS), "${machine}.json"))
+    }
+
+    /// This machine's in the tree at `tree`; empty where none stands yet.
+    static fn read(tree: WispPath) -> Result<MeasureBook, string> {
+        let at = MeasureBook.at(tree)?
+        let text? = text_at(at) else { return .Ok(MeasureBook { kept: [] }) }
+        match MeasureBook.from_json_text(text) {
+            .Ok(b) -> .Ok(b),
+            .Err(e) -> .Err("${at} does not read: ${e.describe().message}"),
+        }
+    }
+
+    /// The number kept for `r`.
+    fn of(r: MeasureReading) -> MeasureAmount? { self.kept.find(it.holds(r))?.amount }
+
+    /// This with `r` in it: in the place of the number kept for it, else last.
+    fn keeping(r: MeasureReading, why: MeasureReason) -> MeasureBook {
+        let new = MeasureKept.of(r, why)
+        if self.of(r) == null { return MeasureBook { kept: self.kept.concat([new]) } }
+        MeasureBook { kept: [if k.holds(r) { new } else { k } for k in self.kept] }
+    }
+
+    /// This without the numbers of `of` that no reading of `now` is held to: its program is gone.
+    fn without_gone(of: List<MeasureOf>, now: List<MeasureReading>) -> MeasureBook {
+        MeasureBook {
+            kept: self.kept.filter((k) -> !of.any(it.word() == k.measure) || now.any((r) -> k.holds(r))),
+        }
+    }
+
+    /// It written for this machine in the tree at `tree`: where it stands.
+    fn written(tree: WispPath) -> Result<WispPath, string> {
+        let at = MeasureBook.at(tree)?
+        let _ = make_dirs(dir_of(at)) catch { fail "${dir_of(at)} could not be made" }
+        let _ = write_text(at, self.text()) catch { fail "${at} could not be written" }
+        .Ok(at)
+    }
+
+    /// Its text, a number a line.
+    fn text() -> string { "{\"kept\": [\n${self.kept.map("  ${it.json_text()}").join(",\n")}\n]}\n" }
+}

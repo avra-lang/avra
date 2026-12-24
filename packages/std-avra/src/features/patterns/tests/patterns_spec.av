@@ -1,0 +1,138 @@
+// A pattern's laws: a name bound once, the alternatives of an `or` alike, a literal its type may be, and as many parts as
+// a variant carries — each said once, at what breaks it.
+use @std.test.{all_of, same}
+use types.{mistyped_in}
+
+/// What typing says of `text`, each at the text it stands at.
+fn said(text: string) -> string {
+    let found = mistyped_in(text)
+        .map(
+            (s) -> "${text.substring(s.span.from, s.span.to).split("\n")[0]}: ${s.voice.kind?.word ?? s.voice.said}",
+        )
+        .join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+const E: string = "enum E {\n    A(n: int, m: int)\n    B(n: int)\n    C\n    S(s: string)\n    N(v: int?)\n}\n"
+
+/// `arms` over an `E`.
+fn over(arms: string) -> string { said("${E}fn f(e: E) -> int {\n    match e {\n${arms}\n        _ -> 0\n    }\n}") }
+
+spec "patterns — a name is bound once" {
+    then "a variant's parts" { same(over("        .A(n, n) -> n"), "n: patterns.bound_twice") }
+    then "a record's fields and a list's, nested" {
+        all_of(
+            [
+                same(
+                    said(
+                        "type P = { x: int, y: int }\nfn f(p: P) -> int { match p { P { x, y: x } -> x } }",
+                    ),
+                    "x: patterns.bound_twice",
+                ),
+                same(
+                    said(
+                        "fn f(xs: List<int>) -> int {\n    match xs {\n        [a, ..a] -> 1\n        _ -> 0\n    }\n}",
+                    ),
+                    "a: patterns.bound_twice",
+                ),
+            ],
+        )
+    }
+    then "under `is`, and after a `let`" {
+        all_of(
+            [
+                same(
+                    said("${E}fn f(e: E) -> int { if e is .A(w, w) { 1 } else { 0 } }"),
+                    "w: patterns.bound_twice",
+                ),
+                same(
+                    said(
+                        "type P = { x: int, y: int }\nfn f(p: P) -> int {\n    let P { x, y: x } = p\n    x\n}",
+                    ),
+                    "x: patterns.bound_twice",
+                ),
+            ],
+        )
+    }
+    then "`_` twice, and one name in two arms, hold" { same(over("        .A(_, _) -> 1\n        .B(n) -> n"), "none") }
+}
+
+spec "patterns — the alternatives of an `or`" {
+    then "each binds what the first does" {
+        all_of(
+            [
+                same(over("        .B(n) or .C -> n"), ".C: patterns.alternative_names"),
+                same(over("        .C or .B(n) -> 1"), ".B(n): patterns.alternative_names"),
+                same(over("        .B(n) or .A(n, m) -> n"), ".A(n, m): patterns.alternative_names"),
+            ],
+        )
+    }
+    then "at the same types" {
+        all_of(
+            [
+                same(over("        .B(v) or .S(v) -> 1"), "v: patterns.alternative_types"),
+                same(over("        .N(v) or .B(v) -> 1"), "v: patterns.alternative_types"),
+            ],
+        )
+    }
+    then "inside another's parts too" {
+        same(
+            said(
+                "${E}enum O { W(e: E) }\nfn f(o: O) -> int { match o { .W(.B(n) or .C) -> 1, _ -> 0 } }",
+            ),
+            ".C: patterns.alternative_names",
+        )
+    }
+    then "alike in any order they hold" { same(over("        .A(n, m) or .A(m, n) -> n\n        .B(1 or 2) -> 1"), "none") }
+}
+
+spec "patterns — what a pattern asks may be so" {
+    then "a literal of another type, and `null` of what is never absent" {
+        all_of(
+            [
+                same(over("        .B(\"x\") -> 1"), "\"x\": patterns.literal"),
+                same(over("        .S(1) -> 1"), "1: patterns.literal"),
+                same(over("        null -> 1"), "null: patterns.literal"),
+                same(over("        .B(true) -> 1"), "true: patterns.literal"),
+            ],
+        )
+    }
+    then "a literal of its type holds: through a nullable, a name and octets" {
+        all_of(
+            [
+                same(
+                    over(
+                        "        .B(1) -> 1\n        .S(\"x\") -> 2\n        .N(4) -> 3\n        .N(null) -> 4",
+                    ),
+                    "none",
+                ),
+                same(
+                    said("type Id = int\nfn f(i: Id) -> int { match i { 5 -> 1, _ -> 0 } }"),
+                    "none",
+                ),
+                same(said("fn f(b: Bytes) -> int { match b { \"x\" -> 1, _ -> 0 } }"), "none"),
+            ],
+        )
+    }
+    then "parts a variant does not carry" {
+        all_of(
+            [
+                same(over("        .C(y) -> 1"), ".C(y): patterns.parts"),
+                same(over("        .A(y) -> 1"), ".A(y): patterns.parts"),
+            ],
+        )
+    }
+    then "a variant's name alone leaves its parts" { same(over("        .A -> 1"), "none") }
+    then "a list pattern's second `..`" {
+        same(
+            said(
+                "fn f(xs: List<int>) -> int {\n    match xs {\n        [x, ..a, ..b] -> 1\n        _ -> 0\n    }\n}",
+            ),
+            "[x, ..a, ..b]: patterns.rest_twice",
+        )
+    }
+}
+
+spec "a variant named alone, `.C`" {
+    then "is one of its enum's" { same(said("enum T { A, B }\nfn g() -> T { .C }\nfn h() -> T { .B }"), ".C: member.absent") }
+}

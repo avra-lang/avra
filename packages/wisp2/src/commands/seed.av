@@ -1,0 +1,153 @@
+//! `wisp2 seed` — the seed refreshed: one file that makes both compilers where none stands. Each part holds the
+//! compiler's own code, a copy of the C that code links, and how each file of it is compiled, read off a compiler
+//! that stands, so an edit of today's C never breaks a clone. The old compiler's part is kept at the kit's root
+//! while it is still judged; the new compiler's part lives under `avra3/`.
+use @std.cli.{CliResult, Runnable, command}
+use @std.io.{env, exists, make_dirs, removed_tree, renamed, write_text}
+use @std.path.{joined_path}
+use @std.process.{Command, cmd, inherited, tool_at}
+use @std.time.{secs}
+use commands.recipe.{Compiled, CompiledFile, Hole, directories_of, recipe_of}
+use commands.steps.{portable_tar, printed, run_of, step, told, tree_root}
+
+type SeedCmd = {}
+
+impl Runnable for SeedCmd {
+    fn run(_args: CliResult) -> int { told("seed", "a compiler, put by", seeded) }
+}
+
+/// Where the kit is laid out before it is packed, and where it stands packed.
+const KIT = "build/seed-kit"
+const SEED = "bootstrap/seed.tar.gz"
+
+/// What the two parts are of: the old compiler's own program, and avra3's.
+const OF_OLD = "packages/cli"
+const OF_AVRA3 = "packages/avra3"
+
+/// Where each compiler's part stands inside the kit, each with its own C, so two seeds never overwrite each other.
+const CLI = "cli"
+const AVRA3 = "avra3"
+const KIT_CLI = "${KIT}/${CLI}"
+const KIT_AVRA3 = "${KIT}/${AVRA3}"
+
+/// The seed made and put where the tree keeps it.
+fn seeded() -> Result<string, string> {
+    let _ = removed_tree(KIT)
+    let _ = make_dirs(KIT)
+    let _ = make_dirs(KIT_CLI)
+    let _ = make_dirs(KIT_AVRA3)
+    let tree = tree_root()?
+    if exists("build/avra") {
+        let files = step("recipe cli", () -> recipe_kept(tree, "avra", "build/avra", OF_OLD, CLI))?
+        let _ = step("code cli", code_kept)?
+        let _ = step("c cli", () -> c_packed(files, CLI, "c.tar"))?
+    } else {
+        let _ = step("cli carried", carried_old)?
+    }
+    let files = step(
+        "recipe avra3",
+        () -> recipe_kept(tree, "avra3", "packages/avra3/build/avra3", OF_AVRA3, AVRA3),
+    )?
+    let _ = step("code avra3", code_avra3_kept)?
+    let _ = step("c avra3", () -> c_packed(files, AVRA3, "c.tar"))?
+    let _ = step("pack", packed)?
+    "${SEED} is ready"
+}
+
+/// The recipe kept in the kit: the directories of C it names.
+fn recipe_kept(tree: string, tool: string, path: string, package: string, into: string) -> Result<
+    List<string>,
+    string,
+> {
+    let said = printed(compiler(tool, path, ["c", "--json", package]))?
+    let files = match Compiled.from_json_text("{\"files\":${said}}") {
+        .Ok(c) -> c.files,
+        .Err(e) -> { fail "the compiler's answer does not read: ${e.describe().message}" },
+    }
+    if files.is_empty() { fail "the compiler names no C of its own, so this would be a seed with none" }
+    let holes = [
+        Hole { path: told_of(files, "AVRA_HOT_LEAVES"), name: "hot" },
+        Hole { path: told_of(files, "AVRA_LLVM_PREFIX"), name: "llvm" },
+    ]
+    let name = if into.is_empty() { "recipe" } else { "${into}/recipe" }
+    kept(name, recipe_of(files, tree, holes) + "\n")?
+    directories_of(files, tree)
+}
+
+/// What a file is told the definition `name` is, its quotes off; "" where none is told it.
+fn told_of(files: List<CompiledFile>, name: string) -> string {
+    let head = "-D${name}=\""
+    let word? = files.find_map((f) -> f.words.find(it.starts_with(head))) else { return "" }
+    word.substring(head.length, word.length - 1)
+}
+
+/// The old compiler's own code kept in the kit.
+fn code_kept() -> Result<string, string> {
+    let code = printed(avra(["emit", OF_OLD]))?
+    if !code.contains("define ") { fail "the compiler wrote no code" }
+    kept("${CLI}/seed.ll", code)
+}
+
+/// avra3's own code kept in the kit: its whole program as LLVM text buckets, written by avra3 itself.
+fn code_avra3_kept() -> Result<string, string> {
+    let _ = printed(compiler("avra3", "packages/avra3/build/avra3", ["emit", OF_AVRA3, KIT_AVRA3]))?
+    if !exists(joined_path(KIT_AVRA3, "seed-0.ll")) { fail "the compiler wrote no code" }
+    .Ok(KIT_AVRA3)
+}
+
+/// The old compiler's part carried from the standing seed, where no old compiler stands to read it off again.
+fn carried_old() -> Result<string, string> {
+    if !exists(SEED) { fail "no build/avra stands here and no ${SEED} holds the old compiler's part" }
+    let carry = joined_path(KIT, "carry")
+    let _ = make_dirs(carry)
+    let _ = printed(run_of("tar", ["xzf", SEED, "-C", carry])?)?
+    let old = if exists(joined_path(joined_path(carry, CLI), "recipe")) { joined_path(carry, CLI) } else { carry }
+    for name in ["recipe", "seed.ll", "c.tar"] {
+        let from = joined_path(old, name)
+        if !exists(from) { fail "${SEED} holds no `${name}` to carry the old compiler's part" }
+        let _ = renamed(from, joined_path(KIT_CLI, name)) catch { fail "`${from}` could not be carried" }
+    }
+    let _ = removed_tree(carry)
+    .Ok("the old compiler's part, carried")
+}
+
+/// The C directories packed into a part's `c.tar`.
+fn c_packed(files: List<string>, into: string, name: string) -> Result<string, string> {
+    let dest = if into.is_empty() { "${KIT}/${name}" } else { "${KIT}/${into}/${name}" }
+    let _ = printed(
+        portable_tar(["cf", dest, "--exclude", "tests", "--exclude", "*.json"].concat(files))?,
+    )?
+    .Ok(dest)
+}
+
+/// The kit packed where the tree keeps it, whole or not at all.
+fn packed() -> Result<string, string> {
+    let _ = printed(portable_tar(["czf", "${SEED}.next", "-C", KIT, CLI, AVRA3])?)?
+    match renamed("${SEED}.next", SEED) {
+        .Ok(at) -> .Ok(at),
+        .Err(_) -> .Err("${SEED} could not be written"),
+    }
+}
+
+/// `text` kept in the kit as `name`.
+fn kept(name: string, text: string) -> Result<string, string> {
+    let at = joined_path(KIT, name)
+    match write_text(at, text) { .Ok(_) -> .Ok(at), .Err(_) -> .Err("${at} could not be written") }
+}
+
+/// A run of a compiler read at the tree's root, never the caller's environment's tree: cwd and std are this one's.
+fn compiler_at(name: string, path: string, words: List<string>) -> Command {
+    let root = env("PWD") ?? "."
+    cmd(tool_at(name, path), words) with { env: inherited().with_var("AVRA_CWD", root).with_var("AVRA_STD", joined_path(root, "packages")), timeout: secs(600), max_capture: 1073741824 }
+}
+
+/// A run of the old compiler, at the tree's root.
+fn avra(words: List<string>) -> Command { compiler_at("avra", "build/avra", words) }
+
+/// A run of one of a compiler's words, at the tree's root.
+fn compiler(name: string, path: string, words: List<string>) -> Command { compiler_at(name, path, words) }
+
+export command seed {
+    description: "Refresh the seed: both compilers' code, the C each links, and how each file of it is compiled"
+    run: SeedCmd {}
+}

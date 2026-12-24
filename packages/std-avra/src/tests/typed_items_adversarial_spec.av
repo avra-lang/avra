@@ -1,0 +1,267 @@
+// A file typed definition by definition, attacked: every shape a cut into items can mistake, each held to the file
+// typed whole — every type, every seat, every law at its place, an impl's by its methods.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EngineLocation, EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use items.{AvraSaid, AvraSpan, avra_span}
+use package.{AvraSources}
+use types.{AvraFileRead, typed_in}
+
+const A: EngineLocation = EnginePlace.Package("p").at("src/a.av")
+
+/// Each law, as where it stands in `text` and what it says.
+fn laws(text: string, said: List<AvraSaid>) -> string {
+    said
+        .map((s) -> "${text.substring(s.span.from, s.span.to)}@${s.span.from}: ${s.voice.said}")
+        .join(" / ")
+}
+
+/// Each node of `read` but its root that `at` places: its rule, its place, its type and its seat.
+fn types_at(read: AvraFileRead, at: fn(AvraSpan) -> AvraSpan?) -> List<string> {
+    let tree = read.meant.tree
+    ["${r!}@${p!.from}-${p!.to}: ${read.types.at[e].spelled()} ${read.types.seats[e]?.spelled() ?? "-"}" for e in 0..tree.root() for r in [tree.rule_of(e)] if r != null for s in [read.source.span_of(read.meant.origins[e])] if s != null for p in [at(avra_span(s!))] if p != null]
+}
+
+/// How the file `text` of the package here, typed by its definitions, differs from it typed whole: "same" where each node a
+/// run of a definition holds has the whole's type and seat, and the laws are the whole's, run by run of the file and in a run
+/// as typing tells them.
+fn against_whole(text: string) -> string {
+    let a = source_at("src/a.av")
+    let whole = typed_in(text, [], P.placed(a)).file_read()
+    let definitions = P.definitions(a)
+    let apart = [n for d in definitions for n in types_at(
+        P.typed_file(a, d.texts),
+        (s) -> if d.segments.any((g) -> g.text_at <= s.from && s.to <= g.text_at + g.length) { d.placed(s) } else { null },
+    )]
+    let together = types_at(whole, (s) -> if definitions.any(it.holds(s)) { s } else { null })
+    let differs = apart
+        .filter((n) -> !together.contains(n))
+        .concat(together.filter((n) -> !apart.contains(n)))
+    let runs = definitions.flat_map((d) -> d.segments.map(it.file_at))
+    let told = whole
+        .types
+        .said
+        .sorted_by_key((s) -> runs.filter((r) -> r <= s.span.from).fold(0, (m, r) -> if r > m { r } else { m }))
+    let said = laws(text, P.mistyped(a))
+    if differs.is_empty() && said == laws(text, told) { return "same" }
+    "types ${differs.join(", ")}, laws [${said}] vs [${laws(text, told)}]"
+}
+
+/// The file `text`, typed by its definitions, against it typed whole.
+fn typed_alike(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(A, text)
+    P.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    against_whole(text)
+}
+
+/// The file `first` typed, then edited to `edit` and typed again, against `edit` typed whole.
+fn edited_alike(first: string, edit: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(A, first)
+    P.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    let _ = P.mistyped(source_at("src/a.av"))
+    ctx.engine.buffered(A, edit)
+    against_whole(edit)
+}
+
+spec "typed by definition — the cut's edges" {
+    then "an empty file" { same(typed_alike(""), "same") }
+    then "a file of one item" { same(typed_alike("fn f() -> int { \"no\" }"), "same") }
+    then "a file of statements alone" { same(typed_alike("let a = 1\nlet b: string = a\n"), "same") }
+    then "a fn that reads a top-level `let`" { same(typed_alike("let x = 1\n\nfn f() -> string { x }\n"), "same") }
+    then "a file whose last item declares answers that declaration" {
+        same(typed_alike("let a = 1\n\nfn f() -> int { 1 }\n"), "same")
+    }
+    then "a law in the first item and in the last" {
+        same(
+            typed_alike("fn f() -> int { \"a\" }\n\nfn g() {}\n\nfn h() -> int { \"b\" }\n"),
+            "same",
+        )
+    }
+    then "CRLF line breaks and a trailing comment" {
+        same(
+            typed_alike("fn f() -> int { \"a\" }\r\n\r\nfn g() -> int { \"b\" }\r\n// end\r\n"),
+            "same",
+        )
+    }
+    then "statements sharing a scope around declarations, a sugar among them" {
+        same(
+            typed_alike(
+                "let x = 1\n\nfn f(a: int) -> int { a }\n\nlet y = x |> f()\n\nfn g() -> int { \"no\" }\n",
+            ),
+            "same",
+        )
+    }
+    then "a trailing comment item" { same(typed_alike("fn f() -> int { \"a\" }\n\n// end\n"), "same") }
+}
+
+spec "typed by definition — reads across items" {
+    then "a statement that reads a fn declared after it" { same(typed_alike("let y: string = f()\n\nfn f() -> int { 1 }\n"), "same") }
+    then "an annotation on its own line, read with what it annotates" {
+        same(
+            typed_alike("@deprecated\nfn f() -> int { \"no\" }\n\nfn g() -> int { \"b\" }\n"),
+            "same",
+        )
+    }
+    then "a pipe written across a line break" {
+        same(typed_alike("fn f(a: int) -> string { a }\n\nlet y = 1 |>\n    f()\n"), "same")
+    }
+}
+
+/// A type of one field, and an impl of it written `body`.
+fn with_impl(body: string) -> string { "type A = { n: int }\n\nimpl A {\n${body}}\n" }
+
+spec "typed by definition — an impl by its methods" {
+    then "a mistake in two of its methods, each said where it stands" {
+        same(
+            typed_alike(
+                with_impl(
+                    "    fn a() -> int { \"x\" }\n\n    fn b() -> int { self.n }\n\n    fn c() -> string { self.b() }\n",
+                ),
+            ),
+            "same",
+        )
+    }
+    then "a mistake of its head, said once however many methods it holds" {
+        same(
+            typed_alike(
+                "impl Gone {\n    fn a() -> int { 1 }\n\n    /// Longer.\n    fn b() -> int { 2 + 2 + 2 }\n\n    fn c() -> int { 33 }\n}\n",
+            ),
+            "same",
+        )
+    }
+    then "a generic impl's methods, each reading the type parameter its head binds" {
+        same(
+            typed_alike(
+                "type Box<T> = { v: T }\n\nimpl Box<T> {\n    fn get() -> T { self.v }\n\n    fn all() -> List<T> { [self.get()] }\n\n    fn wrong() -> int { self.v }\n}\n",
+            ),
+            "same",
+        )
+    }
+    then "a trait's impl whose methods each break it, and one that leaves a member open" {
+        same(
+            typed_alike(
+                "trait Two {\n    fn a() -> int\n\n    fn b() -> int\n\n    fn c() -> int\n}\n\ntype A = { n: int }\n\nimpl Two for A {\n    fn a() -> string { \"x\" }\n\n    fn b() -> int { 1 }\n\n    fn d() -> int { 2 }\n}\n",
+            ),
+            "same",
+        )
+    }
+    then "an impl that holds no method" { same(typed_alike(with_impl("")), "same") }
+    then "a member that is no method, its mistake said beside a method's" {
+        same(
+            typed_alike(with_impl("    fn a() -> int { \"x\" }\n\n    let stray: int = \"no\"\n")),
+            "same",
+        )
+    }
+    then "two methods of one name" {
+        same(
+            typed_alike(with_impl("    fn a() -> int { \"x\" }\n\n    fn a() -> int { \"y\" }\n")),
+            "same",
+        )
+    }
+}
+
+spec "typed by definition — one text, two places" {
+    then "two items of one text, each law said where it stands" {
+        same(typed_alike("let x: string = 1\n\nfn f() {}\n\nlet x: string = 1\n"), "same")
+    }
+    then "two identical impls, each law said where it stands" {
+        same(
+            typed_alike(
+                "type A = { a: int }\n\nimpl A {\n    fn n() -> int { \"no\" }\n}\n\nimpl A {\n    fn n() -> int { \"no\" }\n}\n",
+            ),
+            "same",
+        )
+    }
+    then "an item moved without its text changing keeps its types and laws where it now stands" {
+        same(
+            edited_alike(
+                "fn f() -> int { \"no\" }\n\nfn g() -> int { 1 }\n",
+                "fn g() -> int { 1 }\n\n\n\nfn f() -> int { \"no\" }\n",
+            ),
+            "same",
+        )
+    }
+}
+/// A fn and a const `g` and `n` of other types than any local of those names wears.
+const BESIDE: string = "\n\nfn g(x: int = 1) -> int { x }\n\nconst n: string = \"\"\n"
+
+/// The names the first item `text` of a file reads through a signature, and whether it is typed as the whole file is.
+fn looked_up(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(A, "${text}${BESIDE}")
+    P.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    "${P.names_read(source_at("src/a.av"), [text]).join(" ")}: ${typed_alike("${text}${BESIDE}")}"
+}
+
+spec "the names a definition reads through a signature" {
+    then "a parameter, a `let` and a pronoun are no name to look up" {
+        same(
+            looked_up("fn f(n: int) -> List<int> {\n    let out = [n]\n    out.map(it + n)\n}"),
+            "int List f: same",
+        )
+    }
+    then "a name one block binds and another reads free" {
+        same(
+            looked_up(
+                "fn f(b: bool) -> int {\n    if b {\n        let g = 2\n        g\n    } else {\n        g()\n    }\n}",
+            ),
+            "bool int g f: same",
+        )
+    }
+    then "a name read before its `let`" {
+        same(
+            looked_up("fn f() -> int {\n    let a = g()\n    let g = a\n    g\n}"),
+            "int g f: same",
+        )
+    }
+    then "a name read by the `let` that binds it" {
+        same(looked_up("fn f() -> int {\n    let g = g()\n    g\n}"), "int g f: same")
+    }
+    then "a name a lambda binds, read free beside it" {
+        same(
+            looked_up(
+                "fn f(xs: List<int>) -> int {\n    let ys = xs.map((g) -> g + 1)\n    g(ys.length)\n}",
+            ),
+            "int List g f: same",
+        )
+    }
+    then "a name a match arm binds, read free in the next" {
+        same(
+            looked_up(
+                "fn f(v: int?) -> int {\n    match v {\n        null -> g()\n        g -> g\n    }\n}",
+            ),
+            "int g f: same",
+        )
+    }
+    then "a name a lambda binds over a const of another type" {
+        same(
+            looked_up("fn f(xs: List<int>) -> int { xs.fold(0, (n, x) -> n + x) }"),
+            "int List f: same",
+        )
+    }
+    then "a const read free beside a lambda that binds its name" {
+        same(
+            looked_up("fn f(xs: List<int>) -> int { xs.fold(n.length, (n, x) -> n + x) }"),
+            "int List n f: same",
+        )
+    }
+    then "a fn's own type parameter is none" {
+        same(
+            looked_up(
+                "fn f<T>(x: T, y: List<T>) -> List<T> {\n    let out: List<T> = y\n    out.concat([x])\n}",
+            ),
+            "List f: same",
+        )
+    }
+    then "a fn that calls itself" { same(looked_up("fn f(n: int) -> int { if n < 1 { 0 } else { f(n - 1) } }"), "int f: same") }
+    then "a member named as a fn it calls" {
+        same(
+            looked_up("type B = { n: int }\n\nimpl B {\n    fn g() -> int { g(self.n) }\n}"),
+            "int g B: same",
+        )
+    }
+}

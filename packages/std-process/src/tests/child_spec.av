@@ -1,0 +1,290 @@
+// A running child: started and READY by the sign asked for, fed through
+// an open stdin, read a line at a time, waited out or stopped with its
+// tree — and the bracket that does all of it around a body.
+use @std.process.{
+    Tool,
+    tool,
+    cmd,
+    Command,
+    Child,
+    Exit,
+    Stdin,
+    Ready,
+    ProcessError,
+    serving,
+    exit_text,
+}
+use @std.time.{ms, secs}
+
+fn b_sh() -> Result<Tool, ProcessError> {
+    tool("sh")
+}
+
+fn b_line(line: string) -> Result<Command, ProcessError> {
+    let s = b_sh()?
+    cmd(s, ["-c", line])
+}
+
+fn b_kind(e: ProcessError) -> string {
+    match e {
+        .NotReady(_, o) -> "not_ready:${o.stdout.trim()}",
+        .TimedOut(after, _) -> "timeout:${after}",
+        .Failed(x, _) -> "failed:${exit_text(x)}",
+        .TooMuch(_, bound, o) -> "too much:${bound}:${o.truncated}",
+        rest -> "other",
+    }
+}
+
+fn b_shown(r: Result<string, ProcessError>) -> string {
+    match r { .Ok(s) -> s, .Err(e) -> b_kind(e) }
+}
+
+/// A sleeper started on its pid alone, then stopped: the exit is the
+/// TERM it met, and it met it quickly.
+fn started_then_stopped() -> Result<string, ProcessError> {
+    let c = b_line("sleep 5")?
+    mut child = c.start(Ready.Started, secs(1))?
+    let alive = child.is_alive()
+    let x = child.stop()
+    "${alive}/${exit_text(x)}"
+}
+
+/// A server that says it is ready; the line it said is kept.
+fn ready_by_line() -> Result<string, ProcessError> {
+    let c = b_line("echo warming; echo ready; sleep 5")?
+    mut child = c.start(Ready.Line("ready"), secs(2))?
+    let first = child.read_line(ms(500)) ?? "-"
+    let x = child.stop()
+    "${first}/${exit_text(x)}"
+}
+
+/// A sign that never comes closes the window with what was said.
+fn never_ready() -> Result<string, ProcessError> {
+    let c = b_line("echo nope; sleep 5")?
+    let child = c.start(Ready.Line("ready"), ms(300))?
+    "${child.pid() > 0}"
+}
+
+/// A child that dies before its sign refuses at once, not at the window.
+fn dies_first() -> Result<string, ProcessError> {
+    let began_c = b_line("echo failing; exit 7")?
+    let child = began_c.start(Ready.Line("ready"), secs(5))?
+    "${child.pid()}"
+}
+
+/// `Exit` as the sign: a one-shot is ready when it is done.
+fn ready_by_exit() -> Result<string, ProcessError> {
+    let c = b_line("echo done")?
+    mut child = c.start(Ready.Exit, secs(2))?
+    let o = child.wait(secs(1))?
+    "${o.out.stdout.trim()}/${exit_text(o.exit)}"
+}
+
+/// A probe command as the sign.
+fn ready_by_probe() -> Result<string, ProcessError> {
+    let t = tool("true")?
+    let c = b_line("sleep 5")?
+    mut child = c.start(Ready.Exec(cmd(t, [])), secs(2))?
+    exit_text(child.stop())
+}
+
+/// An open stdin fed after the start, then closed; the echo comes back.
+fn fed_after_start() -> Result<string, ProcessError> {
+    let cat = tool("cat")?
+    mut child = (cmd(cat, []) with { stdin: Stdin.Open }).start(Ready.Started, secs(1))?
+    child.write("first\nsecond\n")?
+    let a = child.read_line(secs(1)) ?? "-"
+    child.write("third")?
+    child.close_stdin()
+    let b = child.read_line(secs(1)) ?? "-"
+    let c = child.read_line(secs(1)) ?? "-"
+    let none = child.read_line(ms(200)) ?? "-"
+    let o = child.wait(secs(1))?
+    "${a},${b},${c},${none}/${exit_text(o.exit)}"
+}
+
+/// Waiting past the deadline stops the child and keeps its words.
+fn waited_out() -> Result<string, ProcessError> {
+    let c = b_line("echo partial; sleep 5")?
+    mut child = c.start(Ready.Started, secs(1))?
+    match child.wait(ms(300)) {
+        .Ok(_) -> "finished",
+        .Err(e) -> match e { .TimedOut(after, o) -> "timeout:${after}:${o.stdout.trim()}", rest -> "other" },
+    }
+}
+
+/// A child that says half of a character on both streams, and says the rest once it is told to: ready is after the
+/// first halves landed, so each character comes in two turns.
+fn halved() -> Result<Child, ProcessError> {
+    let c = b_line(
+        "printf 'half\\303'; printf 'err\\303' >&2; read go; printf '\\251\\nmore\\n'; printf '\\251\\nlast\\n' >&2",
+    )?
+    mut child = (c with { stdin: Stdin.Open }).start(Ready.Line("err"), secs(10))?
+    child.write("go\n")?
+    child
+}
+
+fn halves_waited() -> Result<string, ProcessError> {
+    mut child = halved()?
+    let o = child.wait(secs(10))?
+    "${o.out.stdout}|${o.out.stderr}"
+}
+
+fn halves_by_line() -> Result<string, ProcessError> {
+    mut child = halved()?
+    let a = child.read_line(secs(10)) ?? "-"
+    let b = child.read_line(secs(10)) ?? "-"
+    let c = child.read_line(secs(10)) ?? "-"
+    let o = child.wait(secs(10))?
+    "${a}|${b}|${c}|${o.out.stdout}|${o.out.stderr}"
+}
+
+const NO_TEXT: string = "printf 'a\\377b\\nc\\n'; printf '\\303' >&2"
+
+/// Octets that are no text, said by a running child, by line, and by one run to its end.
+fn no_text() -> Result<string, ProcessError> {
+    mut waited = (b_line(NO_TEXT)?).start(Ready.Started, secs(10))?
+    let w = (waited.wait(secs(10))?).out
+    mut lined = (b_line(NO_TEXT)?).start(Ready.Started, secs(10))?
+    let first = lined.read_line(secs(10)) ?? "-"
+    let _ = lined.wait(secs(10))?
+    let r = (b_line(NO_TEXT)?).run()?
+    "${w.stdout}|${w.stderr}|${first}|${w.stdout == r.stdout && w.stderr == r.stderr}"
+}
+
+/// A sign cut in two by the turns it comes in, after a line that was read.
+fn sign_in_halves() -> Result<string, ProcessError> {
+    let c = b_line("echo one; read go; printf 'rea'; read go; printf 'dy now'; read go")?
+    mut child = (c with { stdin: Stdin.Open }).start(Ready.Line("one"), secs(10))?
+    let first = child.read_line(secs(10)) ?? "-"
+    child.write("go\n")?
+    let _ = child.until_ready(Ready.Line("rea"), secs(10))?
+    child.write("go\n")?
+    let _ = child.until_ready(Ready.Line("ready"), secs(10))?
+    let said = child.said().stdout.starts_with("ready")
+    child.stop()
+    "${first}/${said}"
+}
+
+/// Many lines said at once: each is its own, and none is lost.
+fn many_lines() -> Result<string, ProcessError> {
+    let c = b_line("i=0; while [ \$i -lt 5000 ]; do echo line\$i; i=\$((i+1)); done; printf end")?
+    mut child = c.start(Ready.Started, secs(10))?
+    mut at = 0
+    mut line = child.read_line(secs(20))
+    while line == "line${at}" {
+        at = at + 1
+        line = child.read_line(secs(20))
+    }
+    "${at}/${line ?? "-"}/${child.read_line(secs(1)) ?? "-"}/${exit_text((child.wait(secs(10))?).exit)}"
+}
+
+/// `line` run as a child that may hold `cap` octets unread, up at once.
+fn capped_at(cap: int, line: string) -> Result<Child, ProcessError> {
+    (b_line(line)? with { max_capture: cap }).start(Ready.Started, secs(10))?
+}
+
+fn waited_past_bound() -> Result<string, ProcessError> {
+    mut child = capped_at(1000, "yes")?
+    "${exit_text((child.wait(secs(60))?).exit)}"
+}
+
+/// Many times the bound, each line read as it comes.
+fn lines_past_bound() -> Result<string, ProcessError> {
+    mut child = capped_at(100, "yes | head -c 4000")?
+    mut n = 0
+    while child.read_line(secs(10)) != null { n = n + 1 }
+    "${n}/${exit_text((child.wait(secs(10))?).exit)}"
+}
+
+/// One line longer than the bound: no line, and the wait says why.
+fn line_past_bound() -> Result<string, ProcessError> {
+    mut child = capped_at(1000, "yes | tr -d '\\n'")?
+    if child.read_line(secs(60)) != null { return "a line" }
+    exit_text((child.wait(secs(60))?).exit)
+}
+
+fn sign_past_bound() -> Result<string, ProcessError> {
+    let child = (b_line("yes")? with { max_capture: 1000 }).start(Ready.Line("ready"), secs(60))?
+    "${child.pid() > 0}"
+}
+
+/// The bracket: the body's answer comes back and the child is gone.
+fn bracketed() -> Result<string, ProcessError> {
+    let c = b_line("echo \$\$; sleep 5")?
+    mut seen_pid = ""
+    mut child = c.start(Ready.Started, secs(1))?
+    seen_pid = child.read_line(secs(1)) ?? ""
+    let x = child.stop()
+    let probe = b_line("kill -0 ${seen_pid} 2>/dev/null && echo alive || echo dead")?
+    let after = (probe.run()?).stdout.trim()
+    let answer = serving(b_line("sleep 5")?, Ready.Started, secs(1), () -> 42)?
+    "${exit_text(x)}/${after}/${answer}"
+}
+
+spec "std/process child" {
+    given "starting and stopping" {
+        then "a child started on its pid alone is alive, and stop is the TERM it meets" {
+            b_shown(started_then_stopped()) == "true/by signal 15"
+        }
+        then "ready by a line keeps what the child said before it" {
+            b_shown(ready_by_line()) == "warming/by signal 15"
+        }
+        then "a sign that never comes closes the window with the words so far" {
+            b_shown(never_ready()) == "not_ready:nope"
+        }
+        then "a child that dies before its sign refuses at once" {
+            b_shown(dies_first()) == "not_ready:failing"
+        }
+        then "ready by exit is a one-shot seen out" {
+            b_shown(ready_by_exit()) == "done/clean"
+        }
+        then "ready by a probe command" {
+            b_shown(ready_by_probe()) == "by signal 15"
+        }
+    }
+    given "stdin, lines and waiting" {
+        then "an open stdin is fed after the start and read a line at a time" {
+            b_shown(fed_after_start()) == "first,second,third,-/clean"
+        }
+        then "a wait past its deadline stops the child and keeps its words" {
+            b_shown(waited_out()) == "timeout:300:partial"
+        }
+    }
+    given "octets that land in pieces" {
+        then "a character cut by two turns is waited out whole, on both streams" {
+            b_shown(halves_waited()) == "halfé\nmore\n|erré\nlast\n"
+        }
+        then "a character cut by two turns is read by line whole, and nothing said is said twice" {
+            b_shown(halves_by_line()) == "halfé|more|-||erré\nlast\n"
+        }
+        then "a sign cut by two turns is seen, and only in what no line took" {
+            b_shown(sign_in_halves()) == "one/true"
+        }
+        then "lines that land together are read one at a time, the last without its end" {
+            b_shown(many_lines()) == "5000/end/-/clean"
+        }
+        then "octets that are no text are told, by a running child as by a run" {
+            b_shown(no_text()) == "a�b\nc\n|�|a�b|true"
+        }
+    }
+    given "a bound on what is held unread" {
+        then "a wait refuses a child that says more, by name and not at its deadline" {
+            b_shown(waited_past_bound()) == "too much:1000:true"
+        }
+        then "a child read by line may say many times the bound" {
+            b_shown(lines_past_bound()) == "2000/clean"
+        }
+        then "a line past the bound is no line, and the wait refuses" {
+            b_shown(line_past_bound()) == "too much:1000:true"
+        }
+        then "a sign that never comes within the bound refuses the start" {
+            b_shown(sign_past_bound()) == "too much:1000:true"
+        }
+    }
+    given "the bracket" {
+        then "stop leaves nothing behind, and the bracket answers the body" {
+            b_shown(bracketed()) == "by signal 15/dead/42"
+        }
+    }
+}

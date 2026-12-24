@@ -1,0 +1,212 @@
+// A value the process keeps — a `once fn`'s, a const's, a context's default — is made inside the question that reads it
+// first, and what it asked is read by every question that reads it: each kind has two readers, and after an edit of what it
+// asks each answers as an engine over an empty store does, whichever read it first, then or before. An entry's named
+// instance, which only a program has, is `ran_spec`'s in avra3.
+use @std.engine.encoding.{Encoded}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine, in_force}
+use @std.engine.hash.{hash}
+use @std.engine.kept.{kept_values}
+use @std.engine.ran.{code_print}
+use @std.engine.rows.{EngineFact}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{all_of, same}
+use @std.text.{parse_int}
+
+@Encoded
+type Word = { word: string }
+
+fn plain(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+fn told(query: string) -> string { Word.from_saved(asked(plain(query)))!.word }
+
+fn word() -> string { told("word") }
+
+once fn kept_once() -> List<string> { [word()] }
+
+const KEPT: List<string> = [word()]
+
+ctx kept_default: List<string> = [word()]
+
+/// One made of another, which was made before it or is made within it.
+once fn kept_over() -> List<string> { ["over ${kept_once()[0]}"] }
+
+/// One that writes a row and keeps a blob of what it asked.
+once fn kept_rows() -> List<string> {
+    let said = word()
+    in_force().noted(EngineFact { relation: "R", row: said.bytes(), keys: [hash("r".bytes())] })
+    let _ = in_force().kept("blob ${said}".bytes())
+    [said]
+}
+
+/// One that asks the question it is read by, which climbs to 3 from 0, a step a turn.
+once fn kept_climbing() -> List<string> { [told("climb")] }
+
+once fn kept_plain() -> List<string> { ["plain"] }
+
+/// Every query that reads a kept value, by the value it reads.
+const READERS: List<string> = ["once", "const", "ctx", "over", "rows", "plain"]
+
+fn read(kind: string) -> string {
+    match kind {
+        "once" -> kept_once()[0],
+        "const" -> KEPT[0],
+        "ctx" -> ctx.kept_default[0],
+        "over" -> kept_over()[0],
+        "rows" -> kept_rows()[0],
+        _ -> kept_plain()[0],
+    }
+}
+
+/// `word`, the input, answering `said`; and of each kind of kept value two questions that answer it.
+fn definitions(said: string) -> List<EngineDefinition> {
+    let input = EngineDefinition {
+        query: "word",
+        body_print: code_print("1"),
+        input: true,
+        run: (_e, _a) -> Word { word: said }.saved(),
+        stamp: (_e, _a) -> hash(said.bytes()).low,
+    }
+    let climb = EngineDefinition {
+        query: "climb",
+        body_print: code_print("1"),
+        input: false,
+        run: (_e, _a) -> {
+            let below = parse_int(kept_climbing()[0]) ?? 0
+            Word { word: "${if below < 3 { below + 1 } else { 3 }}" }.saved()
+        },
+        cycle: (_e, _a) -> Word { word: "0" }.saved(),
+        fixpoint: true,
+    }
+    [input, climb]
+        .concat(
+            [EngineDefinition {
+                query: "${kind} ${n}",
+                body_print: code_print("1"),
+                input: false,
+                run: (_e, _a) -> Word { word: read(kind) }.saved(),
+            } for kind in READERS for n in 1..3],
+        )
+}
+
+/// What the readers `asked` of the kept value of `kind` answer, in order, and which of them were worked out, in one engine over `store` where the input says
+/// `said`.
+fn ran(store: EngineMemoryStore, kind: string, said: string, asked: List<int>) -> string {
+    ctx engine = Engine.opened(store, definitions(said))
+    let answers = asked.map((n) -> told("${kind} ${n}")).join(" ")
+    let worked = ctx.engine
+        .worked()
+        .filter(it.starts_with(kind))
+        .map(it.split(" ").last() ?? "")
+        .join("")
+    ctx.engine.closed()
+    "${answers} (${worked})"
+}
+
+/// Four runs of `kind` over one store: the two readers asked, both again as nothing moved, then after an edit in the other
+/// order, and after another in the first.
+fn over_edits(kind: string) -> string {
+    let store = memory_store()
+    // the store stands while an engine holds it
+    let holding = Engine.opened(store, [])
+    let runs = [
+        ran(store, kind, "a", [1, 2]),
+        ran(store, kind, "a", [2, 1]),
+        ran(store, kind, "b", [2, 1]),
+        ran(store, kind, "c", [1, 2]),
+    ]
+        .join(" | ")
+    holding.closed()
+    runs
+}
+
+/// What both readers of `kind` say in one engine as the input is set, and set again.
+fn as_set(kind: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions("a"))
+    let both = () -> "${told("${kind} 1")} ${told("${kind} 2")}"
+    let first = both()
+    ctx.engine.set(plain("word"), Word { word: "b" }.saved())
+    let second = both()
+    ctx.engine.set(plain("word"), Word { word: "c" }.saved())
+    let third = "${told("${kind} 2")} ${told("${kind} 1")}"
+    ctx.engine.closed()
+    "${first} | ${second} | ${third}"
+}
+
+/// What a reader of `kind` says in each of two engines that stand open at once, asked in turn.
+fn in_turn(kind: string) -> string {
+    let a = Engine.opened(memory_store(), definitions("a"))
+    let b = Engine.opened(memory_store(), definitions("b"))
+    let of = (e: Engine, n: int) -> e.answering(() -> told("${kind} ${n}"))
+    let said = "${of(a, 1)} ${of(b, 1)} ${of(a, 2)} ${of(b, 2)}"
+    a.closed()
+    b.closed()
+    said
+}
+
+/// The rows a run holds and the blobs the second reader's trace keeps, where the second alone is asked over the store both
+/// were asked over.
+fn beside() -> string {
+    let store = memory_store()
+    let holding = Engine.opened(store, [])
+    let _ = ran(store, "rows", "a", [1, 2])
+    let e = Engine.opened(store, definitions("a"))
+    let _ = e.asked(plain("rows 2"))
+    let rows = e.rows_where(hash("r".bytes())).map(it.text_lossy()).join(" ")
+    let blobs = e
+        .traces_of(plain("rows 2").key)
+        .flat_map(it.kept)
+        .map((h) -> e.store.blob(h)?.text_lossy() ?? "lost")
+        .join(" ")
+    e.closed()
+    holding.closed()
+    "rows ${rows}, blobs ${blobs}"
+}
+
+/// What the question that reads a kept value which asks it answers.
+fn climbed() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions("a"))
+    let said = told("climb")
+    ctx.engine.closed()
+    said
+}
+
+/// How many kept values are held with what they read, once a reader of each of `kinds` was asked.
+fn held(kinds: List<string>) -> int {
+    ctx engine = Engine.opened(memory_store(), definitions("a"))
+    for k in kinds { let _ = told("${k} 1") }
+    let n = kept_values().get().length
+    ctx.engine.closed()
+    n
+}
+
+spec "what a kept value asked is asked by every question that reads it" {
+    let right = "a a (12) | a a () | b b (21) | c c (12)"
+    then "over one store, a run each: a once fn's, a const's, a context's default" {
+        all_of(
+            [
+                same(over_edits("once"), right),
+                same(over_edits("const"), right),
+                same(over_edits("ctx"), right),
+            ],
+        )
+    }
+    then "and one made of another" {
+        same(
+            over_edits("over"),
+            "over a over a (12) | over a over a () | over b over b (21) | over c over c (12)",
+        )
+    }
+    then "in one engine as the input is set, the value is made anew" {
+        all_of([same(as_set(kind), "a a | b b | c c") for kind in ["once", "const", "ctx", "rows"]])
+    }
+    then "and one made of another" { same(as_set("over"), "over a over a | over b over b | over c over c") }
+    then "in two engines open at once, each is answered by its own" {
+        all_of([same(in_turn(kind), "a b a b") for kind in ["once", "const", "ctx"]])
+    }
+    then "the row it wrote and the blob it kept are every reader's" {
+        all_of([same(over_edits("rows"), right), same(beside(), "rows a, blobs blob a")])
+    }
+    then "one made of a cycle not closed is not kept: each turn makes its own" { same(climbed(), "3") }
+    then "one that asked nothing is not held beside anything" { same("${held(["plain"])} ${held(["plain", "once"])}", "0 1") }
+}

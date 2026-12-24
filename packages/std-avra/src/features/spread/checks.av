@@ -1,0 +1,104 @@
+//! SPREAD'S TYPING LAW: a list's `..` among a call's arguments is as many as the list holds, so only a seat that takes the
+//! rest of them takes it; a record's fills the seats its fields name (seats.av). A list spread in a list hands over
+//! each item, which fills the list as a value of its own does.
+//!
+//! COST: one read of the type of each spread argument, and of what is called; where it is a record, one name lookup a field;
+//! two types read a spread element.
+use @std.syntax.{FN, NULLABLE, SPREAD, SyntaxType}
+use avra.{AvraArgument, AvraElement, parse_avra_rule_id_argument, parse_avra_rule_id_dotted, parse_avra_rule_id_element}
+use called.{AvraTypedFile as CalledFile}
+use features.spread.voices.{
+    spread_fieldless,
+    spread_nullable,
+    spread_place_seat,
+    spread_uncounted,
+    spread_unseated,
+    spread_variant,
+}
+use held_as.{AvraLayers}
+use items.{AvraVoice, avra_shown}
+use laws.{AvraFault, law}
+use layouts.{LIST, avra_seat_stated, avra_seat_writes_through, avra_seats}
+use types.{AvraTypedFile}
+
+/// The element at `e` of `t`, a list spread into one whose items take none of its own.
+@law(parse_avra_rule_id_element)
+fn items_apart(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let spread? = AvraElement { tree: tree, at: e }.spread() else { return [] }
+    let list? = tree.around(e) else { return [] }
+    let laying = t.seen.laying()
+    let voice? = t.seen.held_apart(laying.seen(t.typed.type_at(spread.at)), laying.seen(t.typed.type_at(list))) else { return [] }
+    [AvraFault { at: spread.at, voice: voice }]
+}
+
+/// The argument at `e` of `t`, a list spread where no seat takes the rest.
+@law(parse_avra_rule_id_argument)
+fn list_uncounted(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let spread? = AvraArgument { tree: tree, at: e }.spread() else { return [] }
+    if t.seen.laying().seen(t.typed.type_at(spread.at)).head() != LIST { return [] }
+    let call? = tree.around(e) else { return [] }
+    if tree.rule_of(call) == parse_avra_rule_id_dotted {
+        return [
+            AvraFault { at: spread.at, voice: spread_uncounted(variant_word(tree.text_of(call))) },
+        ]
+    }
+    let callee? = t.callee_of(call) else { return [] }
+    let f = t.seen.laying().seen(t.typed.type_at(callee))
+    if f.head() != FN || f.args().any(it.head() == SPREAD) { return [] }
+    [AvraFault { at: spread.at, voice: spread_uncounted(t.callee_word(callee)) }]
+}
+
+/// The argument at `e` of `t`, a value spread into named seats that is no record, or a record with a field no seat takes. One
+/// of a type parameter is judged where the fn is made over a type, which is where its fields are known.
+@law(parse_avra_rule_id_argument)
+fn record_unseated(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let spread? = AvraArgument { tree: tree, at: e }.spread() else { return [] }
+    let own = t.typed.type_at(spread.at)
+    let held = t.seen.laying().seen(own)
+    let head? = held.head() else { return [] }
+    if head == LIST || own.refused() || t.seen.any(head, (d) -> d.parameter) { return [] }
+    let call? = tree.around(e) else { return [] }
+    let variant = t.variant_called(call)
+    if variant != null { return [AvraFault { at: e, voice: spread_variant(variant!) }] }
+    if head == NULLABLE { return [AvraFault { at: e, voice: spread_nullable(avra_shown(own)) }] }
+    let fields? = t.seen.laying().fields_of(head) else { return [AvraFault { at: e, voice: spread_fieldless(avra_shown(own)) }] }
+    let c? = t.called_at(call) else { return [] }
+    let said? = field_unseated(
+        fields.map(it.name),
+        c.scheme.seats.drop(c.from),
+        avra_seats(c.scheme.ty).drop(c.from),
+    ) else { return [] }
+    [AvraFault { at: e, voice: said }]
+}
+
+impl AvraTypedFile {
+    /// The variant the call at `call` makes, by its name: `.Area(…)`, or `S.Area(…)` of the enum `S`; none for any other call.
+    fn variant_called(call: int) -> string? {
+        let tree = self.meant.tree
+        if tree.rule_of(call) == parse_avra_rule_id_dotted { return variant_word(tree.text_of(call)).split(".").last() }
+        let c? = self.called_at(call) else { return null }
+        let owner? = c.receiver?.head() else { return null }
+        let laid? = self.seen.laying().laid(owner) else { return null }
+        match laid {
+            .Enum(_, _, names) -> if names.contains(c.name) { c.name } else { null },
+            .Record(_, _, _, _) -> null,
+        }
+    }
+}
+
+/// Why the first of the fields `fields` goes to none of the seats `seats`, named `names`: none is named so, or the one that
+/// is takes a place.
+fn field_unseated(fields: List<string>, names: List<string>, seats: List<SyntaxType>) -> AvraVoice? {
+    for name in fields {
+        let j = names.index_of(name)
+        if j < 0 { return spread_unseated(name) }
+        if avra_seat_writes_through(seats[j]) || avra_seat_stated(seats[j]) { return spread_place_seat(name) }
+    }
+    null
+}
+
+/// The variant the literal `text` makes, as a refusal names it.
+fn variant_word(text: string) -> string { text.split("(").first() ?? text }

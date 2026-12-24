@@ -1,0 +1,98 @@
+//! The lowering — ONE mechanism: THE SCAN CHOOSES, THE PARK ONLY WAKES.
+//! Each guard, then its head, is read once, in written order — a false
+//! guard reads no head. Then one loop: a scan
+//! begins (where a cancel or a passed limit is heard), the arms are
+//! asked top to bottom, and the first that is ready is taken — its
+//! answer bound, its body run, the loop left. With none ready an `else`
+//! lets the world run and answers; without one each arm is filed and
+//! the task rests, and the claim that wakes it is only a hint: the next
+//! turn scans again.
+use core.{ExprId, Reg, Type, TypeId, BinOp, WaitProbe, flatten, some_list}
+
+use diagnostics.{Voice, refusal}
+
+/// What an arm's head is, as the scan reads it — the shapes a lowering
+/// stands for.
+enum WaitKind {
+    Task
+    Tasks
+    Source
+    Ended
+    Timer
+}
+
+impl WaitKind {
+    /// Whether the wait is over a list of tasks — the one kind whose
+    /// scan leaves a pick in a cell.
+    fn listed() -> bool {
+        match self { .Tasks -> true, .Task or .Source or .Ended or .Timer -> false }
+    }
+
+    /// Whether the head is a task, or a list of them.
+    fn holds_tasks() -> bool {
+        match self { .Task or .Tasks -> true, .Source or .Ended or .Timer -> false }
+    }
+}
+
+/// Whether a head's tasks are made where it is written, and so owned by no
+/// binding: only a head whose node says it makes one — a call, a method, a
+/// spawn, a record, a select. A node that says nothing (`.None`, a plain name
+/// among them) is a read of something a binding owns. Such tasks are joined as
+/// the frame closes, and cancelled first when that frame is leaving because its
+/// task was cancelled — as a bound `spawn` is.
+fn made_here(probe: WaitProbe) -> bool {
+    match probe {
+        .Call or .Method or .Value or .Spawn or .Record or .Select -> true,
+        .None or .Read or .Chain -> false,
+    }
+}
+
+/// One waiting arm as the scan reads it: its place among the arms; its
+/// head — the expression, its register, and the type the head wears
+/// (a task's, a list's, a supply's, or an `.ended` supply's); what it
+/// hands over; its guard's answer when one is written, a false one
+/// leaving the arm dead for the whole `select`; for a list, the cell
+/// the scan leaves its pick in; which names it binds; its body.
+type Wait = {
+    at: int,
+    source: ExprId,
+    head: Reg,
+    head_ty: TypeId,
+    task: TypeId,
+    live: Reg?,
+    pick: Reg?,
+    indexed: bool,
+    bound: bool,
+    value: ExprId,
+    kind: WaitKind,
+}
+
+/// A `select` laid out for its loop: the waiting arms in written order,
+/// the `else` body when one stands, the cell its answer is kept in —
+/// none for a `select` answering nothing — and the loop it runs in.
+type Scan = { waits: List<Wait>, other: ExprId?, answer: Reg?, turn: int }
+
+/// Whether a written name binds: `_` and an unwritten one bind nothing.
+fn named(name: string) -> bool {
+    name != "" && name != "_"
+}
+
+/// One of a supply's fn fields, read as its box — a supply's verbs are
+/// values on the record, so the lowering calls them, never a row.
+type FnSeat = { box: Reg, type: TypeId }
+
+/// A register, when a name takes it.
+fn kept(named: bool, r: Reg) -> List<Reg> {
+    if named { [r] } else { [] }
+}
+
+// ── The voices ──
+
+/// What a `select` shape no lowering stands for says, `what` naming it.
+export fn select_unlowered_voice(what: string) -> Voice {
+    Voice {
+        message: "`select` type-checks but lowers to nothing",
+        label: "${what} stands here",
+        help: "wait on one task with `t.await`",
+    }
+}

@@ -1,0 +1,213 @@
+// An unwind test after a call: the running task's unwinding flag read, and the fn left where it is set — after a call
+// whose callee can park, and after no other.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineStore, memory_store}
+use @std.ir.{Ins, Reg, retires}
+use @std.test.{same}
+use lowers.{AvraBuilt, AvraUnit}
+use package.{AvraPackage, AvraSources}
+
+/// The calls the unit `u` makes, each followed by `?` where an unwind test reads the flag after it, `, ` between — one a
+/// trap's landing makes, inside a cleanup region, in braces.
+export fn tested(u: AvraUnit) -> string {
+    let landing = landings(u.ins)
+    [if landing[i] { "{${shown(u.ins, i)}}" } else { shown(u.ins, i) } for i in 0..u.ins.length if called(u.ins[i]) != null]
+        .join(", ")
+}
+
+/// For each of `ins`, whether it stands inside a cleanup region — what a trap's unwind runs, never the run itself: the
+/// brackets `cleanups_open` reads, each opener pushing whether it opens a region, each closer popping.
+fn landings(ins: List<Ins>) -> List<bool> {
+    mut open: List<bool> = []
+    mut inside: List<bool> = []
+    for at, i in ins {
+        inside.push(open.any(it))
+        match i {
+            .ScopeEnter(_) or .IfStart(_) or .SwitchStart(_, _) or .LoopStart -> open.push(false),
+            .Cleanup(_) -> open.push(!retires(ins, at)),
+            .ScopeExit(_) or .RegionEnd(_, _) or .LoopEnd -> { let _ = open.pop() },
+            rest -> {},
+        }
+    }
+    inside
+}
+
+/// The call at `i` of `ins`, `?` after it where the next instruction reads the unwinding flag.
+fn shown(ins: List<Ins>, i: int) -> string {
+    let test = if i + 1 < ins.length && ins[i + 1] is .FlagRead { "?" } else { "" }
+    "${called(ins[i])!}${test}"
+}
+
+/// The fn or row the instruction calls; none for an instruction that calls nothing.
+fn called(i: Ins) -> string? {
+    match i {
+        .Call(_, f, _) -> written_name(f),
+        .CallRt(_, f, _) -> f,
+        .CallRtVoid(f, _) -> f,
+        rest -> null,
+    }
+}
+
+/// The program `entry` lowers to, its entry's calls tested.
+fn entry_tested(entry: string) -> string { tested(prelude_built(entry).entry) }
+
+/// The unit `name` heads in the program `entry` lowers to, its calls tested.
+export fn unit_tested(entry: string, name: string) -> string {
+    let u? = prelude_built(entry).units.find((u) -> u.symbol.head?.name() == name) else { return "no unit `${name}`" }
+    tested(u)
+}
+
+const PARKS: string = "fn leaf(x: int) -> int { x + 1 }\nfn waits() -> int {\n    let t = spawn leaf(1)\n    t.await\n}\nfn chain() -> int { waits() }\nfn calm() -> int { leaf(2) }\n"
+
+spec "unwind — a test after a call that can park" {
+    then "a call of a fn that awaits is tested, a leaf's is not" {
+        same(entry_tested("${PARKS}let a = leaf(1)\nlet b = waits()\n"), "leaf, waits?")
+    }
+    then "parking reaches through a caller, and a fn calling only leaves parks nowhere" {
+        same(entry_tested("${PARKS}let a = chain()\nlet b = calm()\n"), "chain?, calm")
+    }
+    then "a recursion with no wait in it parks nowhere, one that awaits does" {
+        same(
+            entry_tested(
+                "${PARKS}fn down(n: int) -> int { if n == 0 { 0 } else { down(n - 1) } }\nfn wait_down(n: int) -> int { if n == 0 { waits() } else { wait_down(n - 1) } }\nlet a = down(3)\nlet b = wait_down(3)\n",
+            ),
+            "down, wait_down?",
+        )
+    }
+    then "inside a body, an await is tested after its join, before its answer is read — the exit joining the task the frame holds — and a spawn is not" {
+        same(
+            unit_tested("${PARKS}let b = waits()\n", "waits"),
+            "avra_array_sized, avra_array_push, avra_task_spawn, {avra_task_settle}, avra_task_join?, avra_task_settle, avra_slot_get, avra_task_settle",
+        )
+    }
+}
+
+/// Each exit of a unit of the program `entry` lowers to that answers a layout other than the unit's own, as `unit: layout`.
+fn exits_astray(entry: string) -> string {
+    let built = prelude_built(entry)
+    ["${written_name(u.symbol.spelled())}: ${u.layouts[r!.index].spelled()}" for u in [built.entry].concat(built.units) for i in u.ins for r in [exited(i)] if r != null && u.answer != null && u.layouts[r!.index].spelled() != u.answer!.spelled()]
+        .join(", ")
+}
+
+/// The register an exit answers; none for any other instruction.
+fn exited(i: Ins) -> Reg? {
+    match i { .FnExit(r) or .RetVal(r) -> r, rest -> null }
+}
+
+const SLEEPS: string = "fn nap() -> int {\n    let t = spawn 1\n    t.await\n}\n"
+
+spec "unwind — an exit answers its unit's own layout" {
+    then "a spawned body left by an unwind answers its task's cell, a loop's deferred body run" {
+        same(
+            exits_astray(
+                "${SLEEPS}let looping = spawn {\n    let seen = Cell.new(0)\n    mut i = 0\n    while i < 3 {\n        defer seen.set(1)\n        i = i + nap()\n    }\n    i\n}\nlet v = looping.await catch c -> -1\n",
+            ),
+            "",
+        )
+    }
+    then "so does one answering a `Result` through `?`" {
+        same(
+            exits_astray(
+                "${SLEEPS}fn step(x: int) -> Result<string, string> {\n    let _ = nap()\n    .Ok(\"s\${x}\")\n}\nfn steps() -> Result<string, string> {\n    let a = step(1)?\n    .Ok(a)\n}\nlet t = spawn steps()\nlet r = t.await catch c -> .Err(\"cancelled\")\n",
+            ),
+            "",
+        )
+    }
+    then "so does a const's own body, which answers a record in registers" {
+        same(exits_astray("${SLEEPS}${NAPPED}const HELD: Pair = napped()\nprintln(\"\${HELD.a}\")\n"), "")
+    }
+    then "so does the body that makes a `state` its first value" {
+        same(exits_astray("${SLEEPS}${NAPPED}state held: Pair = napped()\nprintln(\"\${held.a}\")\n"), "")
+    }
+}
+
+const NAPPED: string = "type Pair = { a: int, b: bool }\nfn napped() -> Pair {\n    let n = nap()\n    Pair { a: n, b: true }\n}\n"
+
+const WAITS: string = "export fn leaf(x: int) -> int { x + 1 }\nexport fn waits() -> int {\n    let t = spawn leaf(1)\n    t.await\n}\n"
+const PING: string = "use pong.{pong}\nexport fn ping(n: int) -> int { if n == 0 { 0 } else { pong(n - 1) } }\n"
+const PONG: string = "use ping.{ping}\nuse waits.{leaf, waits}\nexport fn pong(n: int) -> int { if n == 0 { waits() } else { ping(n - 1) } }\n"
+const MAIN: string = "use ping.{ping}\nuse pong.{pong}\nlet a = ping(3)\nlet b = pong(3)\n"
+
+/// The same two, `pong` reaching the wait after it calls `ping`, and asked about first.
+const PONG_LAST: string = "use ping.{ping}\nuse waits.{leaf, waits}\nexport fn pong(n: int) -> int { if n > 0 { ping(n - 1) } else { waits() } }\n"
+const PONG_FIRST: string = "use ping.{ping}\nuse pong.{pong}\nlet b = pong(3)\nlet a = ping(3)\n"
+
+const PATHS: List<string> = ["src/waits.av", "src/ping.av", "src/pong.av", "src/main.av"]
+
+/// The program of the four files, its calls tested in the entry and in `ping` and `pong`, then what it refuses.
+fn calls_tested(texts: List<string>) -> string {
+    for i, path in PATHS { ctx.engine.buffered(EnginePlace.Package(APP.name).at(path), texts[i]) }
+    let built = APP.program("src/main.av")
+    let units = built
+        .units
+        .filter((u) -> u.symbol.head?.name() == "ping" || u.symbol.head?.name() == "pong")
+    "${[tested(u) for u in [built.entry].concat(units)].join(" | ")} — ${built.refused.map(it.voice.said).join(" / ")}"
+}
+
+/// An engine over `store` with the real prelude and the program's files listed.
+fn app_engine(store: dyn EngineStore = memory_store()) -> Engine {
+    ctx engine = Engine.opened(store, definitions())
+    real_prelude_listed()
+    APP.list(AvraSources { root: "src", paths: PATHS })
+    ctx.engine
+}
+
+/// What each of `turns` answers where it differs from what an engine that saw no other turn does: on one engine, and by
+/// one process after another over one store.
+fn astray(turns: List<List<string>>) -> string {
+    ctx engine = app_engine()
+    let store = memory_store()
+    let warm = [calls_tested(t) for t in turns]
+    let next = [by_process(t, store) for t in turns]
+    let want = turns.map(afresh)
+    ["turn ${i}, ${how}: ${got[i]}, not ${want[i]}" for how, got in {"one engine": warm, "a process each": next} for i in 0..turns.length if got[i] != want[i]]
+        .join("\n")
+}
+
+/// What `texts` answers on an engine of its own over `store`.
+fn by_process(texts: List<string>, store: dyn EngineStore) -> string {
+    ctx engine = app_engine(store)
+    calls_tested(texts)
+}
+
+/// What `texts` answers on an engine that saw nothing before.
+fn afresh(texts: List<string>) -> string { by_process(texts, memory_store()) }
+
+spec "unwind — fns of two files that call each other, edited" {
+    then "both park while one reaches a wait" { same(afresh([WAITS, PING, PONG, MAIN]).split(" | ")[0], "ping?, pong?") }
+    then "neither parks once the wait is taken from the body, and both do once it is back" {
+        let calm = PONG.replace("waits()", "leaf(n)")
+        same(
+            astray(
+                [[WAITS, PING, PONG, MAIN], [WAITS, PING, calm, MAIN], [WAITS, PING, PONG, MAIN]],
+            ),
+            "",
+        )
+    }
+    then "an export taken away and given back answers as afresh each time" {
+        let hidden = WAITS.replace("export fn waits", "fn waits")
+        same(
+            astray(
+                [[WAITS, PING, PONG, MAIN], [hidden, PING, PONG, MAIN], [WAITS, PING, PONG, MAIN]],
+            ),
+            "",
+        )
+    }
+    then "a wait that comes to one of two fns that call each other comes to both" {
+        let calm = PONG.replace("waits()", "leaf(n)")
+        same(astray([[WAITS, PING, calm, MAIN], [WAITS, PING, PONG, MAIN]]), "")
+    }
+    then "a wait taken from the fn asked first, which called the other before it waited, is gone from both" {
+        let calm = PONG_LAST.replace("waits()", "leaf(n)")
+        same(astray([[WAITS, PING, PONG_LAST, PONG_FIRST], [WAITS, PING, calm, PONG_FIRST]]), "")
+    }
+    then "a fn edited to call back the one that waits parks too" {
+        let alone = "export fn ping(n: int) -> int { n }\n"
+        same(
+            astray([[WAITS, alone, PONG_LAST, PONG_FIRST], [WAITS, PING, PONG_LAST, PONG_FIRST]]),
+            "",
+        )
+    }
+}

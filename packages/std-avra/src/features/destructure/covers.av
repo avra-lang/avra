@@ -1,0 +1,103 @@
+//! DESTRUCTURE'S COVERAGE: what a list or a record is made by, so a `match` over one takes every value or is refused. A
+//! record has one constructor, its fields. A list has one for each length its patterns tell apart, and one for any
+//! length past those: it holds the elements the patterns read from each end, so no two longer lists differ to an arm.
+//!
+//! COST: `n` constructors of at most `n` fields for patterns reading `n` elements; a type is opened only where a pattern
+//! of the match takes it apart, so an ordinary match reads no field's type. Constructor splitting of variable-length
+//! slices as rustc does it (`rustc_pattern_analysis`, `Slice::split`), over Maranget's matrices (JFP 2007).
+use @std.syntax.{CoverForm, CoverPat, SyntaxHead, SyntaxTermWritten, SyntaxTree}
+use avra.{
+    AvraField_pattern,
+    AvraList_pattern,
+    AvraPattern,
+    AvraRecord_pattern,
+    parse_avra_rule_id_list_pattern,
+    parse_avra_rule_id_record_pattern,
+}
+use coverage.{AvraCovering, AvraCtor}
+
+/// How far a match's list patterns read from each end of a list; none where it holds no list pattern.
+export type AvraListReach = { front: int, back: int }
+
+/// A list pattern apart: its elements, how many stand before its `..`, and whether one stands.
+type AvraListParts = { elements: List<AvraPattern>, lead: int, open: bool }
+
+/// The list pattern `p`, apart.
+fn list_parts(p: AvraList_pattern) -> AvraListParts {
+    let elements = p.pattern()
+    let mark? = p.tree.children(p.at).find((c) -> p.tree.text_of(c) == "..") else { return AvraListParts { elements: elements, lead: elements.length, open: false } }
+    AvraListParts { elements: elements, lead: elements.filter(it.at < mark).length, open: true }
+}
+
+/// How far the list patterns the node `at` of `t` holds read: from the front as far as the longest closed one and one
+/// past it, so a list longer than every closed pattern is told from each.
+export fn list_reach(t: SyntaxTree, at: int) -> AvraListReach? {
+    let ps = [list_parts(AvraList_pattern { tree: t, at: e }) for e in held_nodes(t, at, parse_avra_rule_id_list_pattern)]
+    if ps.is_empty() { return null }
+    let back = ps.map(if it.open { it.elements.length - it.lead } else { 0 }).fold(0, larger)
+    let front = ps.map(it.lead).fold(0, larger)
+    let closed = ps.map(if it.open { 0 } else { it.elements.length + 1 }).fold(0, larger)
+    AvraListReach { front: larger(front, closed - back), back: back }
+}
+
+/// The nodes of the record patterns the node `at` of `t` holds.
+export fn record_patterns(t: SyntaxTree, at: int) -> List<int> { held_nodes(t, at, parse_avra_rule_id_record_pattern) }
+
+/// The nodes of the rule `rule` the node `at` of `t` holds.
+fn held_nodes(t: SyntaxTree, at: int, rule: int) -> List<int> { [e for e in at - t.size(at) + 1..at if t.rule_of(e) == rule] }
+
+fn larger(a: int, b: int) -> int { if a > b { a } else { b } }
+
+/// The constructors of a list of `element`: each length `r` tells apart, then every longer one.
+export fn list_ctors(element: SyntaxTermWritten, r: AvraListReach) -> List<AvraCtor> {
+    let most = r.front + r.back
+    [AvraCtor {
+        name: "[${n}]",
+        fields: [element for _i in 0..n],
+        form: CoverForm.Listed(if n == most { r.front } else { null }),
+    } for n in 0..most + 1]
+}
+
+export impl AvraCovering {
+    /// The list pattern `p` over the list type at `ty`: each length it takes, its elements at their ends and anything
+    /// between.
+    fn list_pat(p: AvraList_pattern, ty: int) -> CoverPat? {
+        let r? = self.lists else { return null }
+        if self.made_by(ty, it.form is .Listed) == null { return null }
+        let l = list_parts(p)
+        let most = r.front + r.back
+        let element? = self.fields(ty, most).first() else { return CoverPat.Ctor(0, []) }
+        let ps = [self.pat_of(e, element)? for e in l.elements]
+        let lengths = if l.open { [n for n in ps.length..most + 1] } else { [ps.length] }
+        let read = [CoverPat
+            .Ctor(
+                n,
+                ps
+                    .take(l.lead)
+                    .concat([CoverPat.Any for _i in 0..n - ps.length])
+                    .concat(ps.drop(l.lead)),
+            ) for n in lengths]
+        if read.length == 1 { read[0] } else { CoverPat.Or(read) }
+    }
+
+    /// The record pattern `p` over the record type at `ty`: each field it names by its pattern, every other anything — null
+    /// where the value is of another record.
+    fn record_pat(p: AvraRecord_pattern, ty: int) -> CoverPat? {
+        if self.made_by(ty, it.name == p.name() ?? "") == null { return null }
+        let given = p.field_pattern()
+        let names = self.field_names(ty)
+        let fields = self.fields(ty, 0)
+        if names.length != fields.length { return null }
+        CoverPat
+            .Ctor(
+                0,
+                [self.field_pat(given.find(it.word()?.written() == n), fields[i])? for i, n in names],
+            )
+    }
+
+    /// What the field pattern `f` takes of a field of the type at `ty`: anything where none names it or it binds.
+    fn field_pat(f: AvraField_pattern?, ty: int) -> CoverPat? {
+        let p? = f?.pattern() else { return CoverPat.Any }
+        self.pat_of(p, ty)
+    }
+}

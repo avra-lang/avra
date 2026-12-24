@@ -1,0 +1,65 @@
+//! `compiler.read_emptied`: a text read whose absence is papered with `?? ""` is refused in each of
+//! its spellings, and so is `catch ""` after `read_text`; absence said, another default, or a map
+//! read is not.
+use @std.avrac.testing.held.{held_at}
+use compiler.{Finding}
+
+fn emptied_hits(main: string) -> int {
+    let ws = held_at({"/w/src/main.av": main}, "/w")
+    [f for f in ws.judged_at("/w/src/main.av").findings() if f.rule == "compiler.read_emptied"]
+        .length
+}
+
+const READS: string = "fn text_at(p: string) -> string? { if p == \"\" { null } else { p } }\nfn disk_text(p: string) -> string? { text_at(p) }\nfn source_text(e: int, f: string) -> string? { if e == 0 { null } else { f } }\ntype Held = { files: Map<string, string>, text_at: fn(string) -> string? }\nfn read_text(p: string) -> Result<string, string> { if p == \"\" { .Err(p) } else { .Ok(p) } }\n"
+
+spec "compiler/idioms (read_emptied)" {
+    given "a text read defaulted to empty text" {
+        then "`text_at(p) ?? \"\"` fires" {
+            emptied_hits(
+                "${READS}fn read(p: string) -> int { (text_at(p) ?? \"\").length }\nread(\"a\")\n",
+            ) == 1
+        }
+        then "`source_text(e, f) ?? \"\"` fires" {
+            emptied_hits(
+                "${READS}fn read(f: string) -> int { (source_text(1, f) ?? \"\").length }\nread(\"a\")\n",
+            ) == 1
+        }
+        then "`disk_text(p) ?? \"\"` fires" {
+            emptied_hits(
+                "${READS}fn read(p: string) -> int { (disk_text(p) ?? \"\").length }\nread(\"a\")\n",
+            ) == 1
+        }
+        then "a held fn's `(h.text_at)(p) ?? \"\"` fires" {
+            emptied_hits(
+                "${READS}fn read(h: Held, p: string) -> int { ((h.text_at)(p) ?? \"\").length }\nread(Held { files: {}, text_at: text_at }, \"a\")\n",
+            ) == 1
+        }
+        then "`read_text(p) catch \"\"` fires" {
+            emptied_hits(
+                "${READS}fn read(p: string) -> int { (read_text(p) catch \"\").length }\nread(\"a\")\n",
+            ) == 1
+        }
+    }
+    given "absence said where it means something" {
+        then "an early answer does not fire" {
+            emptied_hits(
+                "${READS}fn read(p: string) -> int {\n    let t? = text_at(p) else { return -1 }\n    t.length\n}\nread(\"a\")\n",
+            ) == 0
+        }
+        then "another default is not empty text" {
+            emptied_hits(
+                "${READS}fn read(p: string) -> int { (text_at(p) ?? \"-\").length }\nread(\"a\")\n",
+            ) == 0
+        }
+        then "a map read defaulted to empty text does not fire" {
+            emptied_hits(
+                "fn read(labels: Map<string, string>, p: string) -> int { (labels.get(p) ?? \"\").length }\nread({}, \"a\")\n",
+            ) == 0
+        }
+        then "a record's `files` map does not fire" {
+            emptied_hits(
+                "type Shelf = { files: Map<string, string> }\nfn read(s: Shelf, p: string) -> int { (s.files.get(p) ?? \"\").length }\nread(Shelf { files: {} }, \"a\")\n",
+            ) == 0
+        }
+    }
+}

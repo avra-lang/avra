@@ -1,0 +1,153 @@
+//! WHAT CLANG SAID NO TO, AND WHERE: its words read once, into places and sentences. A refusal is never kept past
+//! its run.
+use @std.derive.{Words}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{engine}
+use @std.errors.{Error, ErrorInfo, info}
+use @std.meta.{derive}
+use @std.program.saved_derive.{Saved}
+use @std.text.{parse_int}
+
+/// A place in a C file, counted from one, and what clang says of it.
+@Encoded
+@Saved
+export type CNote = { file: string, line: int, column: int, message: string }
+
+/// One thing clang refused, and what it notes beside it.
+@Encoded
+@Saved
+export type CFault = { at: CNote, notes: List<CNote> }
+
+/// Why C gave no answer.
+@Encoded
+@Saved
+export enum CRefusal {
+    /// No C compiler stands on this machine.
+    NoClang
+    /// clang refused `file`: each fault it found, in order, and its words where none names a place.
+    Refused(file: string, faults: List<CFault>, said: string)
+    /// clang did not finish over `file`.
+    Stopped(file: string, how: string)
+    /// What clang made could not be placed at `path`.
+    Unplaced(path: string)
+    /// The store holds no `blob`, though an answer kept names it.
+    Unheld(blob: string)
+    /// The store holds `blob` but could not lease it to the reader that asked: `why`, as the system said it.
+    Unleased(blob: string, why: string)
+    /// `file` is of a place nothing placed, so it stands nowhere to compile.
+    Nowhere(file: string)
+    /// The package `package`, standing at `at`, holds no C file under any of its `directories`: nothing to make a library of.
+    Empty(package: string, at: string, directories: List<string>)
+    /// The packages `first` and `second` each define `name`, and a link takes one of the two and says nothing.
+    Twice(name: string, first: string, second: string)
+    /// The files `first` and `second` of `package` each define `name`, and a link takes one of the two and says nothing.
+    TwiceIn(package: string, name: string, first: string, second: string)
+    /// The file `file` of `package` defines `main`, which is where a program Avra makes begins.
+    Main(package: string, file: string)
+    /// The file `file` of `package` asks for `name`, and nothing its program links defines it.
+    Undefined(package: string, file: string, name: string)
+}
+
+impl Error for CRefusal {
+    fn describe() -> ErrorInfo {
+        match self {
+            .NoClang -> info(
+                "c.no_clang",
+                "no C compiler stands here: neither `CC` nor `clang` on the PATH names one",
+            ),
+            .Refused(file, faults, said) -> info("c.refused", "`${file}` does not compile: ${first_message(faults) ?? said}"),
+            .Stopped(file, how) -> info("c.stopped", "clang did not finish over `${file}`: ${how}"),
+            .Unplaced(path) -> info("c.unplaced", "what clang made could not be written at ${path}"),
+            .Unheld(blob) -> info("c.unheld", "the store holds no blob `${blob}`, though a kept answer names it"),
+            .Unleased(blob, why) -> info(
+                "c.unleased",
+                "the store holds blob `${blob}`, and the hold that hands its file to clang could not be written: ${why}",
+            ),
+            .Nowhere(file) -> info(
+                "c.nowhere",
+                "`${file}` stands nowhere: its place is placed nowhere on this machine",
+            ),
+            .Empty(package, at, directories) -> info(
+                "c.empty",
+                "`${package}` holds no C file to make a library of: none under ${directories.map(dir_shown).join(", ")} at `${at}`",
+            ),
+            .Twice(name, first, second) -> info(
+                "c.twice",
+                "`${first}` and `${second}` each define `${name}` in C, and a program holds one of a name: name it otherwise in one",
+            ),
+            .TwiceIn(package, name, first, second) -> info(
+                "c.twice",
+                "`${first}` and `${second}` of `${package}` each define `${name}` in C, and a program holds one of a name: name it otherwise in one, or write `static` where only its own file calls it",
+            ),
+            .Main(package, file) -> info(
+                "c.main",
+                "`${file}` of `${package}` defines `main` in C, and a program's `main` is Avra's: name it otherwise, and call it as an `extern fn` where it is to run",
+            ),
+            .Undefined(package, file, name) -> info(
+                "c.undefined",
+                "`${file}` of `${package}` asks for `${name}`, and nothing this program links defines it: define it in C, or name the library that does under `[link] libs`",
+            ),
+        }
+    }
+}
+
+/// clang's words over `file`, read.
+export fn refused(file: string, said: string) -> CRefusal { CRefusal.Refused(file, faults(said), said.trim()) }
+
+/// The faults of clang's words: an error begins one, and the notes after it are its own.
+export fn faults(said: string) -> List<CFault> {
+    mut found: List<CFault> = []
+    for line in said.split("\n") {
+        let s? = sentence(line) else { continue }
+        let at = CNote { file: s.file, line: s.line, column: s.column, message: s.message }
+        if s.severity.begins() { found.push(CFault { at: at, notes: [] }) }
+        let last? = found.last() else { continue }
+        if !s.severity.begins() { found.set(found.length - 1, last with { notes: last.notes.concat([at]) }) }
+    }
+    found
+}
+
+/// One line of clang's that says something of a place.
+type Sentence = { file: string, line: int, column: int, severity: Severity, message: string }
+
+/// How much a line of clang's weighs.
+@Words
+enum Severity {
+    @word("fatal error") Fatal
+    @word("error") Error
+    @word("note") Note
+}
+
+impl Severity {
+    /// Whether a line of it begins a fault, rather than noting one.
+    fn begins() -> bool {
+        match self { .Fatal or .Error -> true, .Note -> false }
+    }
+}
+
+/// `<file>:<line>:<column>: <word>: <message>`, the file's own colons kept; absent for any other line.
+fn sentence(text: string) -> Sentence? {
+    for severity in Severity.every() {
+        let word = severity.word()
+        let cut = text.index_of(": ${word}: ")
+        if cut < 0 { continue }
+        let place = text.substring(0, cut).split(":")
+        if place.length < 3 { continue }
+        let column? = parse_int(place.last()!) else { continue }
+        let line? = parse_int(place[place.length - 2]) else { continue }
+        return Sentence {
+            file: place.take(place.length - 2).join(":"),
+            line: line,
+            column: column,
+            severity: severity,
+            message: text.substring(cut + word.length + 4, text.length),
+        }
+    }
+    null
+}
+
+/// What the first fault says; absent where there is none.
+fn first_message(faults: List<CFault>) -> string? { faults.first()?.at?.message }
+
+/// A package's directory as a refusal names it: its root is `./`.
+fn dir_shown(d: string) -> string { if d.is_empty() { "`./`" } else { "`${d}/`" } }

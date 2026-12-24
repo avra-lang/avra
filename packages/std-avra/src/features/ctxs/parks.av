@@ -1,0 +1,76 @@
+//! WHAT A BODY REACHES: a definition reaches a row of a kind — one that waits, a context read — where its own body
+//! calls one, or a value of fn type whose callee no graph names, or calls a definition that reaches one. Asked of each
+//! definition alone, solved least through a cycle (`@least`), so an edit asks again only the definitions whose answer
+//! it moves.
+use @std.ir.{rt_waits}
+use calls.{AvraCallee}
+use @std.syntax.{SyntaxHead}
+use items.{AvraSymbol}
+use lowers.{avra_member_table, member_key, settle_rows}
+
+/// Whether the body calling `body` reaches what `hit` holds of its own calls, where `callee_reaches` says whether a
+/// definition it reaches does: its own calls, a callee no definition names, or a definition that reaches one.
+export fn body_reaches(
+    body: AvraBodyCalls,
+    hit: fn(AvraBodyCalls) -> bool,
+    callee_reaches: fn(AvraReach) -> bool,
+) -> bool {
+    body.closure || hit(body) || body.defined.any(callee_reaches)
+}
+
+/// Whether a body's own calls park the running task: a row it calls waits.
+export fn parks_here(b: AvraBodyCalls) -> bool { b.rows.any(rt_waits) }
+
+/// Whether a body's own calls read a context.
+export fn reads_here(b: AvraBodyCalls) -> bool { !b.contexts.is_empty() }
+
+/// Whether a body's own calls read the context `c`.
+export fn reads_it_here(b: AvraBodyCalls, c: SyntaxHead) -> bool { b.contexts.any(it.head == c) }
+
+/// The runtime rows reaching `c` calls itself: a row, or those a verb waits in, by its mark.
+export fn rows_called(c: AvraCallee) -> List<string> {
+    match c {
+        .Row(r) -> [r],
+        .Verb(owner, name) -> avra_member_table().get(member_key(owner, name))?.waits() ?? [],
+        .Defined(_) or .Closure or .Dispatched(_, _) or .Chosen(_) or .Context(_) -> [],
+    }
+}
+
+/// A fn reached, as the package that reached it reads its name: a name no package places is that package's or the
+/// prelude's.
+export type AvraReach = { symbol: AvraSymbol, package: string }
+
+impl AvraReach {
+    /// It as one key: the reading package, then the name.
+    fn key() -> string { "${self.package} ${self.symbol.spelled()}" }
+}
+
+/// What one fn's body calls, read from its definition: each fn it reaches, the rows it calls itself — the joins of the
+/// tasks it holds among them — the contexts it reads, and whether it calls a value of fn type.
+export type AvraBodyCalls = { defined: List<AvraReach>, rows: List<string>, contexts: List<AvraSymbol> = [], closure: bool }
+
+/// What the call sites `reached` reach, of a definition of `package` whose body holds a task where `holds` says.
+export fn body_calls(reached: List<AvraCallee?>, package: string, holds: bool) -> AvraBodyCalls {
+    AvraBodyCalls {
+        defined: [AvraReach { symbol: s, package: package } for c in reached for s in c?.bodies() ?? []],
+        rows: [r for c in reached if c != null for r in rows_called(c!)]
+            .concat(if holds { settle_rows() } else { [] }),
+        contexts: [s! for c in reached for s in [read_in(c)] if s != null],
+        closure: reached.any((c) -> c == null || unknown_callee(c!)),
+    }
+}
+
+/// The context `c` reads; none for any other callee.
+fn read_in(c: AvraCallee?) -> AvraSymbol? {
+    let callee? = c else { return null }
+    match callee { .Context(s) -> s, rest -> null }
+}
+
+/// Whether what `c` reaches is decided only as the program runs: a closure a value holds, or a method a `dyn` box's
+/// table names.
+fn unknown_callee(c: AvraCallee) -> bool {
+    match c {
+        .Closure or .Dispatched(_, _) -> true,
+        .Defined(_) or .Chosen(_) or .Row(_) or .Verb(_, _) or .Context(_) -> false,
+    }
+}

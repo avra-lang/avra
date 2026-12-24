@@ -1,0 +1,58 @@
+// What the seed's recipe says of each file of C, on any machine.
+use commands.recipe.{CompiledFile, Hole, directories_of, recipe_of}
+
+const HOLES: List<Hole> = [
+    Hole { path: "/cache/ab.o", name: "hot" },
+    Hole { path: "/opt/llvm", name: "llvm" },
+]
+
+/// A file of a package, compiled under `words`.
+fn file(at: string, path: string, words: List<string>) -> CompiledFile { CompiledFile { makes: "object", package: "p", at: at, file: path, words: words } }
+
+/// The line a recipe says of one file.
+fn line(f: CompiledFile) -> string { recipe_of([f], "/tree", HOLES).split("\n").last() ?? "" }
+
+spec "wisp2/recipe" {
+    given "one file of a package" {
+        then "its path is from the tree's root, and its own directory is searched first" {
+            line(file("/tree/packages/a", "src/c/x.c", ["-O2"])) == "object\tpackages/a/src/c/x.c\t-Ipackages/a/src/c\t-O2"
+        }
+        then "a directory of the package's is from the root too" {
+            line(file("/tree/packages/a", "src/c/x.c", ["-I../../runtime"]))
+                .ends_with("\t-Iruntime")
+        }
+        then "this machine's own paths are holes" {
+            line(
+                file(
+                    "/tree/packages/a",
+                    "src/c/x.c",
+                    ["-I/opt/llvm/include", "-DH=\"/cache/ab.o\""],
+                ),
+            )
+                .ends_with("\t-I{llvm}/include\t-DH=\"{hot}\"")
+        }
+        then "a hole for a path this machine has none of changes nothing" {
+            recipe_of([file("/tree/a", "x.c", ["-DQ"])], "/tree", [Hole { path: "", name: "llvm" }])
+                .ends_with("\t-DQ")
+        }
+    }
+    given "the recipe" {
+        then "what a file makes is its line's first word, in the order given" {
+            let leaves = file("/tree/runtime", "hot.c", ["-emit-llvm"]) with { makes: "bitcode" }
+            recipe_of([leaves, file("/tree/a", "x.c", [])], "/tree", HOLES) == "bitcode\truntime/hot.c\t-Iruntime\t-emit-llvm\nobject\ta/x.c\t-Ia"
+        }
+    }
+    given "the directories copied whole" {
+        then "each once, a vendored file's the whole of what is vendored" {
+            directories_of(
+                [
+                    file("/tree/packages/a", "src/c/x.c", []),
+                    file("/tree/packages/a", "src/c/y.c", []),
+                    file("/tree/packages/a", "vendor/z.c", []),
+                    file("/tree/runtime", "host/t.c", []),
+                ],
+                "/tree",
+            ) == ["packages/a/src/c", "packages/a/vendor", "runtime"]
+        }
+    }
+}

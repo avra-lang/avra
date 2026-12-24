@@ -1,0 +1,180 @@
+//! A COLLECTED ENUM'S TRAITS, DISPATCHED: `collect enum Node: Sized = @node in package` implements `Sized` over its
+//! members — each method a body of the enum's own that reads its tag, jumps to the arm of the variant held, and calls
+//! the member's method on the member that variant carries.
+//!
+//! The sum is closed, so dispatch is a switch over the tag and never a table of code pointers: the closed-world
+//! dispatch of SmallEiffel (Zendra, Colnet & Collin, OOPSLA 1997) that class hierarchy analysis allows (Dean, Grove &
+//! Chambers, ECOOP 1995) — one jump, then a direct call LLVM may inline. A call costs the tag's read, the jump, the
+//! member's read and the call. The member's read is free where the enum rides registers, its fields' loads where the
+//! member does, and one box of its fields where both are boxed: the cost docs/ZERO_COST.md's row "a gathered variant
+//! rides its member's box" removes.
+//!
+//! A method's seats are its trait's, its receiver the enum, so the member's method takes what the enum's took: what a
+//! `mut` seat riding registers hands back passes through the arm untouched.
+//!
+//! `switched` is this feature's own verb: it belongs to the lowering's core once a second rule lowers to one jump.
+use @std.ir.{Ins, Layout, Level, Reg}
+use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxType, made_type, param_type}
+use features.collected.expand.{gathered_members}
+use features.collected.gathers.{AvraDispatch, AvraGathers}
+use items.{AvraFace, AvraFill, AvraSurface, AvraTypeMember, SELF_TYPE}
+use layouts.{avra_answer, avra_layout, avra_payloads, avra_seat_writes, avra_seats}
+use lowers.{AvraLowering, handed_layout, hands_back, lowering, slot_after}
+use contracts.{AvraContract}
+
+export impl AvraGathers {
+    /// It with each trait it implements read through `contracts`, the traits its file reads by name.
+    fn contracted(contracts: Map<string, AvraContract>) -> AvraGathers {
+        self with { dispatch: self.traits.map((t) -> AvraDispatch { trait_name: t, contract: contracts.get(t) }) }
+    }
+
+    /// The contract of each trait it implements that takes no type parameters: what its methods are read from.
+    fn dispatching() -> List<AvraContract> {
+        [k! for d in self.dispatch for k in [d.contract] if k != null && k!.params.is_empty()]
+    }
+}
+
+/// Whether the collected enum gathering as `g` names a trait it implements: false for any other declaration.
+export fn implements_traits(g: AvraGathers?) -> bool { !(g?.traits ?? []).is_empty() }
+
+/// The members the collected enum `owner`, gathering as `g`, takes from its traits: each method a trait declares on a
+/// value, `Self` read as the enum, wearing the trait's seats; none for a declaration that gathers nothing.
+export fn dispatched_members(owner: SyntaxHead, g: AvraGathers?) -> List<AvraTypeMember> {
+    [m with {
+        scheme: m.scheme with { ty: m.scheme.ty.at_head(SELF_TYPE, made_type(owner)) },
+        seats_of: k.head,
+        impl_fn: true,
+        bodied: false,
+    } for k in g?.dispatching() ?? [] for _n, m in k.members if !m.on_type]
+}
+
+/// The impls the declaration `f` of the file read as `s` is, each by its head: the trait over the type it is for, then the
+/// arguments it fills the trait with, a parameter of its own standing for any type. An impl of a type named with no
+/// arguments is for every instance of it, as each a collected enum has over its members.
+export fn impls_headed(f: AvraFace, s: AvraSurface) -> List<SyntaxType> {
+    let own = [made_type(s.head(t!.trait_name), [receiver_of(t!)].concat(t!.args).map(it.respelled(s.renamed))) for t in [f.fills] if t != null]
+    own.concat((f.gathers?.dispatching() ?? []).map((d) -> made_type(d.head, [param_type(0)])))
+}
+
+/// The type the impl filling `t` is for: any, where it names its type with no arguments — which type is known already.
+fn receiver_of(t: AvraFill) -> SyntaxType { if t.receiver.args().is_empty() { param_type(t.params.length) } else { t.receiver } }
+
+/// The methods the collected enum `name` of the file read as `s` dispatches, by name.
+export fn dispatched_names(s: AvraSurface, name: string) -> List<string> {
+    [m for f in s.faces if f.declared.name == name for g in [f.gathers] if g != null for k in g!.dispatching() for m, c in k.members if !c.on_type]
+}
+
+/// Whether the method `m` of a trait takes `Self` beside its receiver, or answers it.
+export fn takes_self(m: AvraTypeMember) -> bool { m.scheme.ty.args().drop(1).any(it.heads().contains(SELF_TYPE)) }
+
+/// A variant of a collected enum as dispatch reads it: the record it gathers, and the fields it carries.
+type AvraGatheredVariant = { record: SyntaxHead, fields: List<SyntaxType> }
+
+/// A collected enum with traits: each method it takes from them, a body of its own switching over the variant held.
+@lowering
+fn dispatched(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let owner = cx.head(cx.text(args[0]))
+    let variants? = cx.dispatch_variants(owner) else { return null }
+    for m in cx.dispatched_of(owner) { cx.dispatcher_filed(e, owner, variants, m) }
+    null
+}
+
+export impl AvraLowering {
+    /// The variants of the collected enum `owner`, in tag order: none where one gathers no record.
+    fn dispatch_variants(owner: SyntaxHead) -> List<AvraGatheredVariant>? {
+        let laid? = self.declared.laid(owner) else { return null }
+        match laid { .Enum(_p, ts, ns) -> variants_gathered(ts, ns, (n) -> self.declared.nearest_named(owner, n)), .Record(_p, _f, _n, _d) -> null }
+    }
+
+    /// The methods the collected enum `owner` takes from its traits.
+    fn dispatched_of(owner: SyntaxHead) -> List<AvraTypeMember> {
+        [m for _n, ms in self.declared.memberships(owner).first() ?? {} for m in ms if m.seats_of != null && m.impl_fn]
+    }
+
+    /// The method `m` of the collected enum `owner`, filed as a body of its own: its seats its trait's, its receiver the
+    /// enum — each of `variants` an arm calling the member's own.
+    fn dispatcher_filed(e: int, owner: SyntaxHead, variants: List<AvraGatheredVariant>, m: AvraTypeMember) {
+        let seats = avra_seats(m.scheme.ty)
+        let laid = seats.map((s) -> avra_layout(s, self.laying))
+        let answer? = avra_answer(m.scheme.ty) else { return }
+        let l? = avra_layout(answer, self.laying) else {
+            let _ = self.unlaid_at(e, answer)
+            return
+        }
+        let unlaid = laid.find_index(it == null)
+        if unlaid != null {
+            let _ = self.unlaid_at(e, seats[unlaid!])
+            return
+        }
+        let writes = avra_seat_writes(m.scheme.ty)
+        let handed = handed_layout(l, [x! for i, x in laid if i > 0 && hands_back(x!, writes[i])])
+        let named = self.member_symbol(owner, m.name, null)
+        let body = self.fresh() with { definer: named }
+        let regs = laid.map((x) -> body.seated(x!))
+        body.ins.push(Ins.ScopeEnter(Level.Application))
+        let tag = body.tag_of(e, regs[0])
+        let given = if tag == null {
+            body.zero(handed)
+        } else {
+            body
+                .switched(
+                    tag!,
+                    [t for t in 0..variants.length - 1],
+                    handed,
+                    (arm, t) -> arm
+                        .member_called(e, regs[0], variants[t], m.name, regs.drop(1), handed),
+                )
+        }
+        body.ins.push(Ins.ScopeExit(given))
+        body.ins.push(Ins.RetVal(given))
+        self.units.push(body.unit(named, laid.map(it!), handed))
+    }
+
+    /// What the method `name` of the member the variant `v` of the enum value `me` carries answers, handed `xs`, in
+    /// layout `l`: the member's own method, or its trait's default instanced on it. None where the member has none,
+    /// which the enum's law has said.
+    fn member_called(e: int, me: Reg, v: AvraGatheredVariant, name: string, xs: List<Reg>, l: Layout) -> Reg? {
+        let r = made_type(v.record)
+        let declared? = self.member_on(r, name) else { return null }
+        let held? = self.member_held(e, me, v.fields, r) else { return null }
+        let symbol = if declared.default_of == null {
+            self.member_symbol(v.record, name, declared.package) with { filled: declared.filled }
+        } else {
+            self.default_instanced(r, declared.default_of!, name, declared, declared.scheme.ty.args())
+        }
+        self.called(e, symbol, [held].concat(xs), l)
+    }
+
+    /// The member of type `r` the enum value `me` carries as its fields `fields`: read from its registers or its box,
+    /// made as the record is laid out.
+    fn member_held(e: int, me: Reg, fields: List<SyntaxType>, r: SyntaxType) -> Reg? {
+        let l? = avra_layout(r, self.laying) else { return self.unlaid_at(e, r) }
+        let parts = fields.map((f) -> avra_layout(f, self.laying))
+        if parts.any(it == null) { return self.unlaid_at(e, r) }
+        let values = [self.member_part(e, me, parts, i) for i, _p in parts]
+        if values.any(it == null) { return null }
+        self.made_record(e, l, values.map(it!), r)
+    }
+
+    /// Field `i` of the member the enum value `me` carries, its fields laid out `parts`: the word beside its tag where it
+    /// rides registers, the cells after its tag and the fields before it where it is boxed.
+    fn member_part(e: int, me: Reg, parts: List<Layout?>, i: int) -> Reg? {
+        match self.held_layout(me) {
+            .Tagged(_) -> self.minted(parts[i]!, (x) -> Ins.Extract(x, me, 1)),
+            .Boxed(_) -> self.gathered(e, me, 1 + slot_after(parts.take(i))!, parts[i]!),
+            .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Maybe(_) -> null,
+        }
+    }
+}
+
+/// The variants named `names`, typed `types`, as dispatch reads them by the members `named` answers of a name: none where one
+/// gathers no record.
+fn variants_gathered(
+    types: List<SyntaxType>,
+    names: List<string>,
+    named: fn(string) -> List<AvraTypeMember>,
+) -> List<AvraGatheredVariant>? {
+    let found = [AvraGatheredVariant { record: r!, fields: avra_payloads(types[i]) } for i, n in names for r in [named(n).find_map(it.gathered)] if r != null]
+    if found.length != names.length || found.is_empty() { null } else { found }
+}
+

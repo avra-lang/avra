@@ -1,0 +1,215 @@
+// The line law, derived: a break ends a line only where one can — in no quiet bracket, never after a token that goes
+// on, once — and every byte still prints back.
+use @std.test.{facts, same}
+use parser.{SyntaxParser}
+use reparse.{SyntaxEdit}
+use pattern.{run}
+use shape.{fold, left, ref, shape}
+use syntax.{rule, syntax, token}
+
+syntax Lines {
+    start: program
+    token space { pattern: run(" \t", " \t"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { word "=" sum | block } }
+    rule sum { shape: fold(ref(atom), [left(["+"])]) }
+    rule atom { shape: shape { word | "(" sum ")" | "[" word % "," "]" } }
+    rule block { shape: shape { "{" stmt % newline? "}" } }
+}
+
+/// A line language whose statements end at a break, made at compile time.
+const LINES: SyntaxParser = Lines.compiled()
+
+fn lines(source: string) -> string { LINES.shown(LINES.parsed(source)) }
+
+spec "syntax — a break ends a line only where a line can end" {
+    then "two lines are two statements" {
+        same(
+            lines("a = b\nc = d"),
+            "(program (stmt a = (sum (atom b))) \n (stmt c = (sum (atom d))))",
+        )
+    }
+    then "a line ending in an operator goes on" { same(lines("a = b +\nc"), "(program (stmt a = (sum (atom b) + (atom c))))") }
+    then "inside a quiet bracket a break is nothing" {
+        same(
+            lines("a = (b\n+ c)\nd = [e,\nf]"),
+            "(program (stmt a = (sum (atom ( (sum (atom b) + (atom c)) )))) \n (stmt d = (sum (atom [ e , f ]))))",
+        )
+    }
+    then "inside a block a break ends a line, and one after its brace or before its close is no line" {
+        same(
+            lines("{\na = b\nc = d\n}"),
+            "(program (stmt (block { (stmt a = (sum (atom b))) \n (stmt c = (sum (atom d))) })))",
+        )
+    }
+    then "blank lines and leading and trailing breaks are one break, or none" {
+        same(
+            lines("\n\na = b\n\n\nc = d\n"),
+            "(program (stmt a = (sum (atom b))) \n\n\n (stmt c = (sum (atom d))) \n)",
+        )
+    }
+    then "every source prints back, and none is broken" {
+        let sources = ["a = b\nc = d", "a = b +\nc", "{\na = b\n}\n", "\n\n", "a = (\nb\n)"]
+        facts(
+            {
+                "prints back": sources.all((s) -> LINES.parsed(s).printed() == s),
+                "unbroken": sources.all((s) -> !LINES.parsed(s).broken()),
+            },
+        )
+    }
+    then "a statement split where no operator carries it is an error" { facts({"broken": LINES.parsed("a =\n= b").broken()}) }
+}
+
+syntax Labelled {
+    start: program
+    token space { pattern: run(" \t", " \t"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { word "=" atom | "do" word } }
+    rule atom { shape: shape { word | open:"(" word* ")" } }
+}
+
+/// A line language whose bracket's opener is labelled, made at compile time.
+const LABELLED: SyntaxParser = Labelled.compiled()
+
+spec "syntax — a labelled opener is a bracket" {
+    then "a break inside it is nothing, though the line before could end and the line after begin" {
+        same(LABELLED.shown(LABELLED.parsed("a = (b\nc)")), "(program (stmt a = (atom ( b c ))))")
+    }
+    then "a keyword beginning a line no deeper than its opener's leaves the bracket unclosed, and the line its own" {
+        same(
+            LABELLED.shown(LABELLED.parsed("a = (b\ndo c")),
+            "(program (stmt a = (atom ( b (missing \")\"))) \n (stmt do c))",
+        )
+    }
+}
+
+spec "syntax — the line law, fuzzed and edited" {
+    then "every source the rules make parses whole under the law" {
+        let found = LINES.fuzzed(300)
+        same(
+            "${found.failures.length} failed${found.failures.map(" | ${it.source}").join("")}",
+            "0 failed",
+        )
+    }
+    then "an edit that opens a bracket above a break is the whole parse of its result" {
+        let old = LINES.parsed("a = b\nc = d")
+        let edit = SyntaxEdit { from: 4, to: 5, text: "(b" }
+        same(LINES.shown(LINES.reparsed(old, edit)), LINES.shown(LINES.parsed("a = (b\nc = d")))
+    }
+}
+
+syntax Chains {
+    start: program
+    token space { pattern: run(" \t", " \t"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { "if" word block ("else" block)? | expr } }
+    rule block { shape: shape { "{" stmt % newline? "}" } }
+    rule expr { shape: shape { atom ("." word)* } }
+    rule atom { shape: shape { word | "." word } }
+}
+
+/// A line language whose expressions chain `.word` steps, made at compile time.
+const CHAINS: SyntaxParser = Chains.compiled()
+
+fn statements(source: string) -> int {
+    let t = CHAINS.parsed(source)
+    if t.broken() { return -1 }
+    t.children(t.root()).filter((c) -> t.kind(c) >= t.rules_from).length
+}
+
+spec "syntax — the offside rule: a deeper line that can go on, goes on" {
+    then "a chain step on a deeper line goes on with the line before" { same("${statements("a\n    .b\n    .c")}", "1") }
+    then "a chain step at the same depth begins a line of its own" { same("${statements("a\n.b")}", "2") }
+    then "a line that cannot begin goes on: `else`" { same("${statements("if a {\n    b\n}\nelse {\n    c\n}")}", "1") }
+    then "lines inside a brace are measured against its first line, not the line that opened it" {
+        same(
+            CHAINS.shown(CHAINS.parsed("if a {\n    .x\n    .y\n}")),
+            "(program (stmt if a (block { (stmt (expr (atom . x))) \n (stmt (expr (atom . y))) })))",
+        )
+    }
+    then "a chain after a closing brace is measured against the line the brace opened on" {
+        same("${statements("if a {\n    b\n}\nc\n    .d")}", "2")
+    }
+}
+
+syntax Guards {
+    start: program
+    token space { pattern: run(" \t", " \t"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { "if" word block | word "=" expr | expr } }
+    rule block { shape: shape { "{" stmt % newline? "}" } }
+    rule expr { shape: shape { atom ("." word)* } }
+    rule atom { shape: shape { word | "." word | "[" expr ("if" expr)* "]" | "{" field % ("," | newline)? "}" } }
+    rule field { shape: shape { word ":" expr } }
+}
+
+/// A line language whose `if` also repeats inside a bracket that holds no break, made at compile time.
+const GUARDS: SyntaxParser = Guards.compiled()
+
+fn guarded(source: string) -> bool { !GUARDS.parsed(source).broken() }
+
+spec "syntax — a repetition inside a bracket that holds no break never goes on with a line" {
+    then "a deeper `if` after a statement on its brace's line begins a statement" { guarded("if a { b\n    if c { d }\n}") }
+    then "a deeper chain step inside a brace begun on its own line goes on" { guarded("x = { a: s\n    .f }") }
+    then "a deeper field after a comma goes on" { guarded("x = { a: b,\n    c: d }") }
+    then "an `if` inside the bracket still repeats" { guarded("x = [a if b if c]") }
+}
+
+syntax Angles {
+    start: program
+    token space { pattern: run(" \t", " \t"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { "type" word "=" word targs? | word "=" sum } }
+    rule targs { shape: shape { "<" word % "," ">" } }
+    rule sum { shape: fold(ref(atom), [left(["<", ">"])]) }
+    rule atom { shape: shape { word } }
+}
+
+/// A language whose `>` both compares and closes a type's arguments, made at compile time.
+const ANGLES: SyntaxParser = Angles.compiled()
+
+spec "syntax — a closer never goes on, though it joins too" {
+    then "a line ending in a type's closing `>` ends" {
+        let t = ANGLES.parsed("type a = b<c>\nd = e")
+        same(
+            "${t.broken()} ${t.children(t.root()).filter((c) -> t.kind(c) >= t.rules_from).length}",
+            "false 2",
+        )
+    }
+    then "a line ending in a comparison's `>` ends too — a closer never carries a line" {
+        same("${ANGLES.parsed("d = e >\nf").broken()}", "true")
+    }
+}
+
+syntax Kw {
+    start: program
+    token space { pattern: run(" \t", " \t"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true }
+    token name { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule program { shape: shape { stmt % newline? } }
+    rule stmt { shape: shape { "grammar" "{" name* "}" | name ("." word)* } }
+    rule word { shape: shape { name | "grammar" } }
+}
+
+/// A language whose `grammar` opens a rule's braces and is also a word alone, made at compile time.
+const KW: SyntaxParser = Kw.compiled()
+
+spec "syntax — a bracket is a pair whose halves the rules always write together" {
+    then "a keyword before a rule's braces opens nothing where it stands alone" {
+        let t = KW.parsed("x.grammar\ny\ngrammar { a b }\nz")
+        same(
+            "${t.broken()} ${t.children(t.root()).filter((c) -> t.kind(c) >= t.rules_from).length}",
+            "false 4",
+        )
+    }
+}

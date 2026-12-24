@@ -1,0 +1,98 @@
+// An engine left to the end of its process: what it learned stands on disk, what it had of the store is given back, and
+// nothing it held is emptied — but where memory is counted, when it is closed whole.
+use @std.engine.apart.{apart}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine, in_force}
+use @std.engine.leaving.{EngineEnd}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{is_dir, list_dir, removed_tree, this_process}
+use @std.path.{joined_path}
+use @std.test.{same}
+use @std.text.{text_before}
+use @std.time.{now_ns}
+
+@Encoded
+type Said = { word: string }
+
+fn shouted() -> EngineAsk { EngineQuestion { query: "shouted", arguments: Said { word: "bee" }.saved() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "shouted",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, a) -> Said { word: "${Said.from_saved(a)!.word}!" }.saved(),
+        },
+    ]
+}
+
+/// A directory no other case uses.
+fn fresh(name: string) -> string { "/tmp/avra-leaving-${name}-${this_process()}-${now_ns()}" }
+
+/// The engine that shouted over the store at `at` and kept it, ended by `ending`.
+fn ended_by(at: string, ending: fn(Engine)) -> Engine {
+    ctx engine = Engine.opened(disk_store(EnginePath(at)), definitions())
+    ctx.engine.resumed("left")
+    let _ = asked(shouted())
+    ctx.engine.kept_frontier("left")
+    let e = ctx.engine
+    ending(e)
+    e
+}
+
+/// How many files stand in each directory at or below `at`, which is `named`.
+fn standing(at: string, named: string = ".") -> List<string> {
+    let here = (list_dir(at) catch []).sorted_by(text_before)
+    let files = here.filter(!is_dir(joined_path(at, it))).length
+    ["${named} ${files}"]
+        .concat(
+            [s for n in here if is_dir(joined_path(at, n)) for s in standing(joined_path(at, n), "${named}/${n}")],
+        )
+}
+
+spec "an engine left to its process" {
+    then "keeps what it learned, and holds it still" {
+        let at = fresh("kept")
+        let first = ended_by(at, (e) -> e.left_to_process(false))
+        let next = ended_by(at, (e) -> e.left_to_process(false))
+        let _ = removed_tree(at)
+        same("${first.worked().length} ${next.worked().length}", "1 0")
+    }
+    then "is closed whole where memory is counted" {
+        let at = fresh("counted")
+        let e = ended_by(at, (e) -> e.left_to_process(true))
+        let _ = removed_tree(at)
+        same("${e.worked().length}", "0")
+    }
+    then "leaves the store's directory as one closed does" {
+        let closed = fresh("closed")
+        let left = fresh("left")
+        let _ = ended_by(closed, (e) -> e.closed())
+        let _ = ended_by(left, (e) -> e.left_to_process(false))
+        let said = [closed, left].map(standing(it))
+        let _ = removed_tree(closed)
+        let _ = removed_tree(left)
+        same(said[1].join(", "), said[0].join(", "))
+    }
+    then "is the last of a run over roots alone" {
+        let at = fresh("roots")
+        let held = apart(
+            () -> disk_store(EnginePath(at)),
+            definitions(),
+            "left",
+            ["one", "two"],
+            (_root, run) -> run(),
+            (_root) -> {
+                let _ = asked(shouted())
+                in_force()
+            },
+            EngineEnd.WithProcess,
+        )
+            .map(!it.definitions.get().is_empty())
+        let _ = removed_tree(at)
+        same("${held[0]} ${held[1]}", "false true")
+    }
+}

@@ -1,0 +1,73 @@
+//! IMPORTS AND DECLARATIONS: components, fns, types, traits and impls. Their order here is branch order.
+use @std.syntax.{SyntaxSpells, constraint, lower, rule, shape}
+use feature.{NUMBERS_ROLE, language_feature}
+use features.block.mod.{DECLARED}
+
+/// Imports and declarations: components, fns, types, traits and impls.
+export language_feature core_declared {
+    name: "declared"
+    rule str { exported: true, shape: shape { text | spliced | long_text | long_spliced }, lowers: [lower { const_str(text) when text }, lower { const_raw(long_text) when long_text }] }
+    rule use_ { shape: shape { "use" (at_name | word) ("." (word | "{" use_item % ","? "}"))* }, lowers: DECLARED }
+    rule path { shape: shape { (at_name | name) ("." name)* } }
+    rule use_item { shape: shape { word ("as" name)? } }
+    rule decl { shape: shape { exported:"export"? (fn_ | type_ | enum_ | trait_ | impl_ | const_ | ctx_ | asset_ | component_ | collect_ | collected_enum | grammar_d) | exported:"export" (instance | use_) } }
+    rule cmember { exported: true, shape: shape { ((annotation newline?)* (decl | shared:"state"? word ":" ty ("=" expr)? | event))  / ".." name / headed / plain }, distinct: ["word"], types: [constraint { expr <: ty judged }] }
+    rule component_ { exported: true, shape: shape { "component" word tparams? ("(" param % ","? ")")? "{" cmember % newline? "}" }, scope: true, spells: SyntaxSpells { name: "word", parameters: true }, types: [constraint { it = written }], lowers: [lower { component_body(word, cmember, tparams, param) }] }
+    rule headed { shape: shape { name list }, refers: ["name"] }
+    rule fn_ {
+        exported: true
+        shape: shape { (writes:"mut" | statically:"static" | kept:"once" | external:"extern")? inlined:"inline"? "fn" word tparams? "(" param % ","? ")" ("->" ty)? block? }
+        plays: ["answers", NUMBERS_ROLE]
+        scope: true
+        names: ["word"]
+        floors: true
+        types: [
+            constraint { block <: ty judged },
+            constraint { return_.expr <: ty judged },
+            constraint { step.tried <~ handed(ty) },
+        ]
+        lowers: [
+            lower { unit(word, param, block, ty, statically, tparams, kept) when block },
+            lower { declared() unless block },
+        ]
+    }
+    rule tparams { shape: shape { "<" tparam % ","? ">" } }
+    rule tparam { exported: true, shape: shape { bound:name (":" ty)? ("=" given:ty)? }, defines: ["bound"], distinct: ["bound"], types: [constraint { bound = written.bound }] }
+    rule param {
+        exported: true
+        plays: ["HoleSeat.Members"]
+        shape: shape { annotation* (shared:"state" | held:"const")? writes:"mut"? solo:"isolated"? bound:ident (":" lazily:"lazy"? ty)? ("=" expr)? | rest:rest_seat (hole | bound:ident ":" ty) }
+        defines: ["bound"]
+        distinct: ["bound"]
+        types: [
+            constraint { bound = ty },
+            constraint { expr <: ty judged },
+            constraint { it = bound unless writes },
+            constraint { it = mut<bound> when writes },
+        ]
+        lowers: [lower { seat(bound) }]
+    }
+    rule type_ {
+        exported: true
+        shape: shape { ("type" | aliased:"alias") (ident | "_") tparams? "=" (record_type | ty) }
+        scope: true
+        lowers: [
+            lower { fields_defaulted(ident, record_type, tparams) when record_type },
+            lower { declared() unless record_type },
+        ]
+    }
+    rule record_type { shape: shape { "{" field % ("," | newline)? "}" }, written: true }
+    rule field { exported: true, plays: ["HoleSeat.Members"], alone: true, shape: shape { annotation* shared:"state"? word ":" ty ("=" expr)? | ".." (hole | name targs?) }, distinct: ["word"], types: [constraint { expr <: ty judged }] }
+    rule enum_ { exported: true, shape: shape { "enum" ident tparams? "{" variant % ("," | newline)? "}" }, scope: true, written: true, lowers: DECLARED }
+    rule variant { shape: shape { annotation* word ("(" payload % ","? ")")? }, distinct: ["word"] }
+    rule payload { exported: true, shape: shape { annotation* (word ":" ty | ty) }, distinct: ["word"] }
+    rule trait_ { exported: true, shape: shape { "trait" name tparams? block }, scope: true, members: true, types: [constraint { it = Self }], lowers: [lower { statics(block, name) }] }
+    rule impl_ {
+        exported: true
+        shape: shape { "impl" head:named_type ("for" target:named_type)? block }
+        scope: true
+        members: true
+        types: [constraint { it = target when target }, constraint { it = head unless target }]
+        lowers: [lower { methods(block, target, head) }]
+    }
+}

@@ -1,0 +1,754 @@
+// A resumed frontier is read where it lies: a held answer is found by halving its keys' order, and a reader it
+// knew lets go of what read an input that moved. Each "process" is a fresh engine over one store.
+use @std.engine.encoding.{Encoded, viewed}
+use @std.engine.ran.{code_print}
+use @std.engine.frontier.{EngineHeld}
+use @std.engine.graph.{EngineGraph, EngineLaid, laid_columns}
+use @std.engine.hash.{hash, hash_of_words}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, engine}
+use @std.engine.files.{EnginePlace, file_text}
+use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
+use @std.io.{make_dirs, read_text, removed_tree, this_process, write_text}
+use @std.process.{cmd, tool_at}
+use @std.test.{same}
+use @std.text.{parse_int}
+use @std.time.{now_ms}
+
+@Encoded
+type Words = { words: string }
+
+/// The input every tenth cell reads.
+fn source() -> EngineAsk { EngineQuestion { query: "source", arguments: "".bytes() }.keyed() }
+
+/// Cell `i`: its number, and the source's words where it is a tenth.
+fn cell(i: int) -> EngineAsk { EngineQuestion { query: "cell", arguments: "${i}".bytes() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "source",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Words { words: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "cell",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> Words { words: cell_words(e, a.text() ?? "") }.saved(),
+        },
+    ]
+}
+
+/// What cell `n` answers.
+fn cell_words(e: Engine, n: string) -> string {
+    if n.ends_with("0") { "${n}:${Words.from_saved(e.asked(source()))!.words}" } else { n }
+}
+
+/// How many cells a process asks: past the few a short sort handles alone.
+const CELLS: int = 100
+
+/// One process over the store in `dir`: it resumes, sets the source to `words`, asks every cell, keeps the frontier,
+/// and says how many cells it worked out and what the cells answered.
+fn ran(dir: EnginePath, words: string) -> string {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.resumed("w")
+    e.set(source(), Words { words: words }.saved())
+    let answers = [Words.from_saved(e.asked(cell(i)))!.words for i in 0..CELLS]
+    let worked = [i for i in 0..CELLS if e.ran(cell(i))].length
+    e.kept_frontier("w")
+    store.closed()
+    "${worked} worked; ${answers[0]} ${answers[7]} ${answers[90]}"
+}
+
+/// This run's own directory.
+once fn run_base() -> string { "/tmp/avra-engine-laid-${this_process()}-${now_ms()}" }
+
+spec "a resumed frontier — read where it lies" {
+    then "a process after one that kept its frontier works out nothing its inputs did not move" {
+        let dir = EnginePath("${run_base()}/still")
+        let first = ran(dir, "a")
+        let second = ran(dir, "a")
+        let _ = removed_tree(run_base())
+        same("${first} | ${second}", "100 worked; 0:a 7 90:a | 0 worked; 0:a 7 90:a")
+    }
+    then "an input that moved lets go of exactly what read it, through the frontier's own readers" {
+        let dir = EnginePath("${run_base()}/moved")
+        let _ = ran(dir, "a")
+        let moved = ran(dir, "b")
+        let after = ran(dir, "b")
+        let _ = removed_tree(run_base())
+        same("${moved} | ${after}", "10 worked; 0:b 7 90:b | 0 worked; 0:b 7 90:b")
+    }
+}
+
+spec "the prelude's sorted_by_key and ok" {
+    then "sorted_by_key orders by its key, equal keys in the order they came, negative keys first" {
+        let xs = [[3, 0], [-5, 1], [3, 2], [9, 3], [-5, 4]]
+            .concat([[i % 7 - 3, 5 + i] for i in 0..40])
+        let sorted = xs.sorted_by_key(it[0])
+        same(
+            "${sorted.take(4).map("${it[0]}/${it[1]}").join(" ")} ${[i for i in 1..sorted.length if sorted[i - 1][0] > sorted[i][0]].is_empty()} ${sorted.length}",
+            "-5/1 -5/4 -3/5 -3/12 true 45",
+        )
+    }
+    then "sorted_by_key over none and one answers what it was given" {
+        let none: List<int> = []
+        same("${none.sorted_by_key(it).length} ${[4].sorted_by_key(it)[0]}", "0 4")
+    }
+    then "ok answers a success's value and none for a failure" {
+        let good: Result<int, string> = .Ok(4)
+        let bad: Result<int, string> = .Err("no")
+        same("${good.ok() ?? -1} ${bad.ok() ?? -1}", "4 -1")
+    }
+}
+
+/// The columns of `held` alone, `cut` octets short, read where they lie; none where they do not read.
+fn laid_held(held: List<EngineHeld>, cut: int = 0) -> EngineLaid? {
+    let graph = EngineGraph {}
+    for h in held { graph.answer_learned(h.key, h.answer, []) }
+    let bytes = graph.folded((_key, _answer) -> true).columns.saved()
+    laid_columns(hash(bytes), viewed(bytes.slice(0, bytes.length - cut)).ok()?).ok()
+}
+
+/// The answer `laid` holds for the key (high, low), spelled; "none" where it holds none.
+fn found(laid: EngineLaid, high: int, low: int) -> string {
+    let place? = laid.place_of(hash_of_words(high, low)) else { return "none" }
+    "${laid.answer_at(place)?.high ?? -1}"
+}
+
+spec "a laid frontier under attack" {
+    then "keys sharing a high word are told apart by their low word, and a key between them is none" {
+        let held = [[5, 1], [5, 2], [5, 3], [9, 0]]
+            .map(
+                EngineHeld {
+                    key: hash_of_words(it[0], it[1]),
+                    answer: hash_of_words(it[0] * 10 + it[1], 0),
+                },
+            )
+        let laid = laid_held(held)!
+        same(
+            [
+                found(laid, 5, 1),
+                found(laid, 5, 2),
+                found(laid, 5, 3),
+                found(laid, 5, 4),
+                found(laid, 4, 0),
+                found(laid, 9, 0),
+                found(laid, 10, 0),
+            ]
+                .join(" "),
+            "51 52 53 none none 90 none",
+        )
+    }
+    then "an empty frontier holds nothing and reads no reader" {
+        let laid = laid_held([])!
+        same("${found(laid, 1, 1)} ${laid.readers.length}", "none 0")
+    }
+    then "a frontier cut short reads as none or as answers, never a trap" {
+        let held = [EngineHeld { key: hash_of_words(1, 1), answer: hash_of_words(7, 0) }]
+        let read = [8, 16, 24, 40].map((c) -> laid_held(held, c)).filter(it != null)
+        same("${read.map(found(it!, 1, 1)).all(it == "none" || it == "7")}", "true")
+    }
+    then "a process that asked nothing keeps a frontier the next resumes" {
+        let dir = EnginePath("${run_base()}/empty")
+        let store = disk_store(dir)
+        let e = Engine.opened(store, definitions())
+        e.kept_frontier("w")
+        store.closed()
+        let next = ran(dir, "a")
+        let _ = removed_tree(run_base())
+        same(next, "100 worked; 0:a 7 90:a")
+    }
+}
+
+/// The text of `@w/app`'s `f.txt`, read through the engine in force.
+fn app_text() -> EngineAsk { EngineQuestion { query: "app text", arguments: "".bytes() }.keyed() }
+
+fn app_definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "app text",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _a) -> Words {
+                words: file_text(EnginePlace.Package("@w/app").at("f.txt")) ?? "none",
+            }
+                .saved(),
+        },
+    ]
+}
+
+/// One process over the store in `dir`: it resumes, places `@w/app` at `app` where one is given, asks the app's text,
+/// keeps the frontier, and says what it read and whether it worked it out, and, where `counted`, how many times it read the file — a file written within a stamp's two seconds is read again by right, so only a missing one is counted.
+fn read_app(dir: EnginePath, app: string?, counted: bool = false) -> string {
+    let store = disk_store(dir)
+    ctx engine = Engine.opened(store, app_definitions())
+    ctx.engine.resumed("w")
+    if app != null { ctx.engine.place("@w/app", app!) }
+    let text = Words.from_saved(ctx.engine.asked(app_text()))!.words
+    let worked = ctx.engine.ran(app_text())
+    let reads = ctx.engine.worked().filter(it == "@std/engine file text").length
+    ctx.engine.kept_frontier("w")
+    store.closed()
+    let said = "${text} ${if worked { "worked" } else { "kept" }}"
+    if counted { "${said} ${reads}" } else { said }
+}
+
+spec "a resumed frontier keeps where each package lay" {
+    then "a process that places nothing reads a package where the last one placed it, and one that moves it reads anew" {
+        let base = "${run_base()}/placed"
+        let _ = make_dirs("${base}/one")
+        let _ = make_dirs("${base}/two")
+        let _ = write_text("${base}/one/f.txt", "first")
+        let _ = write_text("${base}/two/f.txt", "second")
+        let dir = EnginePath("${base}/store")
+        let placed = read_app(dir, "${base}/one")
+        let resumed = read_app(dir, null)
+        let moved = read_app(dir, "${base}/two")
+        let _ = removed_tree(run_base())
+        same("${placed} | ${resumed} | ${moved}", "first worked | first kept | second worked")
+    }
+}
+
+spec "a path nothing stands at is stamped as absent" {
+    then "a missing file read again by the next process is kept, and the process after it was written reads it" {
+        let base = "${run_base()}/absent"
+        let _ = make_dirs("${base}/app")
+        let dir = EnginePath("${base}/store")
+        let missing = read_app(dir, "${base}/app", counted: true)
+        let still = read_app(dir, "${base}/app", counted: true)
+        let _ = write_text("${base}/app/f.txt", "now")
+        let written = read_app(dir, "${base}/app", counted: true)
+        let _ = removed_tree(run_base())
+        same("${missing} | ${still} | ${written}", "none worked 1 | none kept 0 | now worked 1")
+    }
+}
+
+/// What the input nothing stamps reads: the text at the path its arguments name, read past the engine.
+fn unstamped_definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "outside",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, a) -> Words { words: read_text(a.text() ?? "") catch "" }.saved(),
+        },
+        EngineDefinition {
+            query: "seen",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> Words {
+                words: "seen ${Words.from_saved(e.asked(outside(a.text() ?? "")))!.words}",
+            }
+                .saved(),
+        },
+    ]
+}
+
+fn outside(path: string) -> EngineAsk { EngineQuestion { query: "outside", arguments: path.bytes() }.keyed() }
+
+fn seen(path: string) -> EngineAsk { EngineQuestion { query: "seen", arguments: path.bytes() }.keyed() }
+
+/// One process over the store in `dir`: it resumes, asks what reads the input at `path`, keeps the frontier, and says
+/// what it saw and whether it worked the reader out, and how many times it checked a kept reader by its reads.
+fn saw(dir: EnginePath, path: string) -> string {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, unstamped_definitions())
+    e.resumed("w")
+    let text = Words.from_saved(e.asked(seen(path)))!.words
+    let worked = e.ran(seen(path))
+    let checked = [p for p in e.stood.get() if e.graph.get().key_at(p) == seen(path).key].length
+    e.kept_frontier("w")
+    store.closed()
+    "${text} ${if worked { "worked" } else { "kept" }} ${checked}"
+}
+
+/// The file or directory `at` given the mode `mode`, by the tool: C's own takes a mode as wide as its system has it.
+fn moded(at: string, mode: string) { let _ = cmd(tool_at("chmod", "/bin/chmod"), [mode, at]).outcome() }
+
+/// The words in the file at `path`, stamped by them.
+fn stamped_words(path: string) -> EngineAsk { EngineQuestion { query: "stamped", arguments: path.bytes() }.keyed() }
+
+/// The words at `path` over and over, past what a segment holds, so its answer is a file of its own.
+fn long_words(path: string) -> EngineAsk { EngineQuestion { query: "long_words", arguments: path.bytes() }.keyed() }
+
+/// The words at `path`, and the same over and over kept beside them, a file of its own.
+fn long_beside(path: string) -> EngineAsk { EngineQuestion { query: "long_beside", arguments: path.bytes() }.keyed() }
+
+fn over_and_over(words: string) -> string { [words for _i in 0..70000].join("") }
+
+fn long_definitions() -> List<EngineDefinition> {
+    alike_definitions()
+        .concat(
+            [
+                EngineDefinition {
+                    query: "stamped",
+                    body_print: code_print("1"),
+                    input: true,
+                    run: (_e, a) -> Words { words: read_text(a.text()!) catch "" }.saved(),
+                    stamp: (_e, a) -> hash((read_text(a.text()!) catch "").bytes()).low,
+                },
+                EngineDefinition {
+                    query: "long_words",
+                    body_print: code_print("1"),
+                    input: false,
+                    run: (e, a) -> Words {
+                        words: over_and_over(Words.from_saved(e.asked(stamped_words(a.text()!)))!.words),
+                    }
+                        .saved(),
+                },
+                EngineDefinition {
+                    query: "long_beside",
+                    body_print: code_print("1"),
+                    input: false,
+                    run: (e, a) -> {
+                        let words = Words.from_saved(e.asked(stamped_words(a.text()!)))!.words
+                        let _ = e.kept(over_and_over(words).bytes())
+                        Words { words: words }.saved()
+                    },
+                },
+            ],
+        )
+}
+
+/// One process over the store in `dir` asking what `asks` asks of a file holding `words`, and every alike cell, no file
+/// kept where `refuses`: the first letter it answered, whether that was worked out, and whether what it keeps rests on what it resumed.
+fn ran_long(dir: EnginePath, asks: fn(string) -> EngineAsk, words: string, refuses: bool) -> string {
+    let path = "${dir.of}.txt"
+    let _ = make_dirs("${dir.of}/blobs")
+    let _ = write_text(path, words)
+    let store = disk_store(dir)
+    let e = Engine.opened(store, long_definitions())
+    e.resumed("w")
+    if refuses { moded("${dir.of}/blobs", "555") }
+    let said = Words.from_saved(e.asked(asks(path)))!.words.substring(0, 1)
+    for i in 0..CELLS { let _ = e.asked(alike(i)) }
+    let delta = e.over_resumed() != null
+    e.kept_frontier("w")
+    moded("${dir.of}/blobs", "755")
+    store.closed()
+    "${said} ${if e.ran(asks(path)) { "worked" } else { "kept" }}${if delta { " delta" } else { "" }}"
+}
+
+/// What `asks` asks in a process for each of `runs`: the letter its file holds, and after it whether files are refused.
+fn ran_each(named: string, asks: fn(string) -> EngineAsk, runs: List<string>) -> string {
+    let dir = EnginePath("${run_base()}/${named}")
+    let said = [ran_long(dir, asks, r.substring(0, 1), r.length > 1) for r in runs]
+    let _ = removed_tree(run_base())
+    said.join(" | ")
+}
+
+spec "a frontier kept where the disk refused an answer" {
+    then "says the answer it could not keep is gone, so the next works it out and never reads the one before" {
+        same(
+            ran_each("refused", long_words, ["a", "b refused", "b", "b"]),
+            "a worked | b worked delta | b worked delta | b kept delta",
+        )
+    }
+    then "says an answer is gone whose blob kept beside it was refused" {
+        same(
+            ran_each("refused-beside", long_beside, ["a", "b refused", "b", "b"]),
+            "a worked | b worked delta | b worked delta | b kept delta",
+        )
+    }
+    then "standing alone says no answer it could not keep" {
+        same(
+            ran_each("refused-first", long_words, ["a refused", "a", "a"]),
+            "a worked | a worked delta | a kept delta",
+        )
+    }
+    then "standing alone says no answer whose blob kept beside it was refused" {
+        same(
+            ran_each("refused-first-beside", long_beside, ["a refused", "a", "a"]),
+            "a worked | a worked delta | a kept delta",
+        )
+    }
+}
+
+spec "an input nothing stamps, resumed" {
+    then "is asked again, and what read it is kept where its answer did not move and worked out where it did" {
+        let base = "${run_base()}/unstamped"
+        let _ = make_dirs(base)
+        let path = "${base}/v.txt"
+        let _ = write_text(path, "1")
+        let dir = EnginePath("${base}/store")
+        let first = saw(dir, path)
+        let same_answer = saw(dir, path)
+        let _ = write_text(path, "2")
+        let moved = saw(dir, path)
+        let _ = removed_tree(run_base())
+        same(
+            "${first} | ${same_answer} | ${moved}",
+            "seen 1 worked 0 | seen 1 kept 0 | seen 2 worked 0",
+        )
+    }
+}
+
+/// Whether the frontier `w` kept in the store at `dir` holds anything over its columns, and how many answers.
+fn kept_shape(dir: EnginePath) -> string {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    let f = e.frontier("w")!
+    store.closed()
+    "${if f.over.size() > 0 { "over" } else { "anew" }} ${f.over.learned.filter(!it.answer.of_ran()).length}"
+}
+
+spec "a frontier keeps what a process changed over the one it resumed" {
+    then "a process that moved a tenth keeps what it moved over the columns it resumed, the next resumes both, and a process that moved most lays it anew" {
+        let dir = EnginePath("${run_base()}/delta")
+        let _ = ran(dir, "a")
+        let first = kept_shape(dir)
+        let moved = ran(dir, "b")
+        let after_move = kept_shape(dir)
+        let resumed = ran(dir, "b")
+        let again = ran(dir, "c")
+        let _ = removed_tree(run_base())
+        same(
+            "${first} | ${moved} | ${after_move} | ${resumed} | ${again}",
+            "anew 0 | 10 worked; 0:b 7 90:b | over 11 | 0 worked; 0:b 7 90:b | 10 worked; 0:c 7 90:c",
+        )
+    }
+}
+
+/// One process over the store in `dir` that sets the source to `words` and asks nothing, then keeps the frontier.
+fn set_only(dir: EnginePath, words: string) -> string {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.resumed("w")
+    e.set(source(), Words { words: words }.saved())
+    let whole = held_spelled(e)
+    e.kept_frontier("w")
+    store.closed()
+    whole
+}
+
+/// How many answers `e` holds, laid or its own, and a sum over their keys and answers.
+fn held_spelled(e: Engine) -> string {
+    let held = e.every_held()
+    "${held.length} ${[h.key.high % 1000003 + h.answer.high % 1000003 for h in held].sum()}"
+}
+
+/// Every answer a process resuming the store at `dir` holds before it asks anything, spelled as `held_spelled` does.
+fn resumed_held(dir: EnginePath) -> string {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.resumed("w")
+    let held = held_spelled(e)
+    store.closed()
+    held
+}
+
+/// One process over the store in `dir` that compacts it and keeps the frontier it resumed.
+fn compacted_in(dir: EnginePath) -> int {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.resumed("w")
+    let went = e.compacted() ?? -1
+    store.closed()
+    went
+}
+
+spec "a frontier over the columns it resumed, under attack" {
+    then "what a process let go of and never asked again is not answered from the base by the next" {
+        let dir = EnginePath("${run_base()}/gone")
+        let _ = ran(dir, "a")
+        let kept = set_only(dir, "b")
+        let resumed = resumed_held(dir)
+        let next = ran(dir, "b")
+        let _ = removed_tree(run_base())
+        same("${resumed == kept} ${next}", "true 10 worked; 0:b 7 90:b")
+    }
+    then "a store compacted keeps the columns a frontier rests on though no name reaches them, and the next process works out nothing" {
+        let dir = EnginePath("${run_base()}/compacted")
+        let _ = ran(dir, "a")
+        let _ = ran(dir, "b")
+        let _ = ran(dir, "c")
+        let shape = kept_shape(dir)
+        let went = compacted_in(dir)
+        let next = ran(dir, "c")
+        let _ = removed_tree(run_base())
+        same("${shape.split(" ")[0]} ${went > 0} | ${next}", "over true | 0 worked; 0:c 7 90:c")
+    }
+    then "a frontier read back over its columns answers each moved key from what moved and the rest from the columns" {
+        let dir = EnginePath("${run_base()}/layered")
+        let _ = ran(dir, "a")
+        let _ = ran(dir, "b")
+        let _ = ran(dir, "b")
+        let shape = kept_shape(dir)
+        let next = ran(dir, "b")
+        let _ = removed_tree(run_base())
+        same("${shape.split(" ")[0]} | ${next}", "over | 0 worked; 0:b 7 90:b")
+    }
+}
+
+/// How long the source's words are: what every alike cell reads, so words as long move none of them.
+fn long() -> EngineAsk { EngineQuestion { query: "long", arguments: "".bytes() }.keyed() }
+
+fn alike(i: int) -> EngineAsk { EngineQuestion { query: "alike", arguments: "${i}".bytes() }.keyed() }
+
+fn alike_definitions() -> List<EngineDefinition> {
+    definitions()
+        .concat(
+            [
+                EngineDefinition {
+                    query: "long",
+                    body_print: code_print("1"),
+                    input: false,
+                    run: (e, _a) -> Words {
+                        words: "${Words.from_saved(e.asked(source()))!.words.length}",
+                    }
+                        .saved(),
+                },
+                EngineDefinition {
+                    query: "alike",
+                    body_print: code_print("1"),
+                    input: false,
+                    run: (e, a) -> {
+                        let _ = e.kept("beside ${a.text() ?? ""}".bytes())
+                        Words {
+                            words: "${a.text() ?? ""}:${Words.from_saved(e.asked(long()))!.words}",
+                        }
+                            .saved()
+                    },
+                },
+            ],
+        )
+}
+
+/// One process asking every alike cell with the source at `words`: how many it worked out, and how many questions its
+/// frontier learned and left unsettled over the columns it resumed; "anew" where it lays its own.
+fn ran_alike(dir: EnginePath, words: string) -> string {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, alike_definitions())
+    e.resumed("w")
+    e.set(source(), Words { words: words }.saved())
+    let said = [Words.from_saved(e.asked(alike(i)))!.words for i in 0..CELLS]
+    let worked = [i for i in 0..CELLS if e.ran(alike(i))].length
+    let moved = e.over_resumed()?.over
+    e.kept_frontier("w")
+    store.closed()
+    "${worked} worked ${said[7]} ${if moved == null { "anew" } else { "${moved!.learned.filter(!it.answer.of_ran()).length} learned ${moved!.suspects.length + moved!.gone.length} left" }}"
+}
+
+spec "a frontier over the one it resumed" {
+    then "an answer let go and found again as it was moves nothing, however many there are" {
+        let dir = EnginePath("${run_base()}/alike")
+        let runs = [ran_alike(dir, w) for w in ["aa", "bb", "cc", "cc", "ddd", "ddd"]]
+        let _ = removed_tree(run_base())
+        same(
+            runs.join(" | "),
+            "100 worked 7:2 anew | 0 worked 7:2 1 learned 0 left | 0 worked 7:2 1 learned 0 left | 0 worked 7:2 1 learned 0 left | 100 worked 7:3 anew | 0 worked 7:3 0 learned 0 left",
+        )
+    }
+}
+
+/// What `told` answers beside what it read, which it never says it reads.
+once fn unsaid() -> Cell<string> { Cell.new("") }
+
+spec "an audit of what stood by what it read" {
+    then "an answer put in doubt and found as it was is worked out again, and one that reads what it never declared is named" {
+        let dir = EnginePath("${run_base()}/audit")
+        let count = EngineQuestion { query: "count", arguments: "".bytes() }.keyed()
+        let told = EngineQuestion { query: "told", arguments: "".bytes() }.keyed()
+        let asked = definitions()
+            .concat(
+                [
+                    EngineDefinition {
+                        query: "count",
+                        body_print: code_print("1"),
+                        input: false,
+                        run: (e, _a) -> Words {
+                            words: "${Words.from_saved(e.asked(source()))!.words.length}",
+                        }
+                            .saved(),
+                    },
+                    EngineDefinition {
+                        query: "told",
+                        body_print: code_print("1"),
+                        input: false,
+                        run: (e, _a) -> Words {
+                            words: Words.from_saved(e.asked(count))!.words + unsaid().get(),
+                        }
+                            .saved(),
+                    },
+                ],
+            )
+        let store = disk_store(dir)
+        let e = Engine.opened(store, asked)
+        let _ = [{
+            e.set(source(), Words { words: words }.saved())
+            e.asked(told)
+        } for words in ["a", "b"]]
+        let honest = e.audited(10, 1000).filter(it.question.question.query == "told")
+        unsaid().set("!")
+        let wrong = e.audited(10, 1000).filter(!it.held()).map(it.question.question.query)
+        store.closed()
+        let _ = removed_tree(run_base())
+        same(
+            "${honest.map("${it.held()}").join(" ")}; wrong: ${wrong.join(" ")}",
+            "true; wrong: told",
+        )
+    }
+}
+
+/// Question `i` of those that read nothing, so no run puts one in doubt.
+fn alone(i: int) -> EngineAsk { EngineQuestion { query: "alone", arguments: "${i}".bytes() }.keyed() }
+
+/// An engine over `store` that asks only those.
+fn alone_engine(store: EngineDiskStore) -> Engine {
+    Engine
+        .opened(
+            store,
+            [
+                EngineDefinition {
+                    query: "alone",
+                    body_print: code_print("1"),
+                    input: false,
+                    run: (_e, a) -> Words { words: a.text() ?? "" }.saved(),
+                },
+            ],
+        )
+}
+
+/// One process asking those from `from` up to `to`: whether it lays its graph anew, or says laying it is owed, and how
+/// many it worked out.
+fn grown(dir: EnginePath, from: int, to: int) -> string {
+    let store = disk_store(dir)
+    let e = alone_engine(store)
+    e.resumed("w")
+    for i in from..to { let _ = e.asked(alone(i)) }
+    let worked = [i for i in from..to if e.ran(alone(i))].length
+    let anew = e.over_resumed() == null
+    e.kept_frontier("w")
+    store.closed()
+    "${if anew { "anew" } else if e.laying_owed.get() { "owed" } else { "played" }} ${worked}"
+}
+
+/// The run `k`: the first asks a hundred, each after it the next one. The run `k` plays back the k - 1 learned since the
+/// hundred were laid, each once a run, k (k - 1) / 2 in all: 5 for each, against 3 for each of the hundred.
+fn grown_run(dir: EnginePath, k: int) -> string { grown(dir, if k == 0 { 0 } else { 99 + k }, 100 + k) }
+
+/// The frontier laid aside in a process of its own, `meanwhile` done before it is named: whether it was laid, and named.
+fn aside(dir: EnginePath, meanwhile: fn() -> bool) -> string {
+    let store = disk_store(dir)
+    let e = alone_engine(store)
+    let laid = e.laid_aside("w")
+    let _ = meanwhile()
+    let named = laid != null && e.aside_named(laid!)
+    store.closed()
+    "${laid != null} ${named}"
+}
+
+fn runs_told(runs: List<string>, word: string) -> string {
+    [k for k, said in runs if said.starts_with(word)].map("${it}").join(" ")
+}
+
+spec "a frontier whose graph is played back run after run" {
+    then "is owed laying once that has cost what laying it does, and laid by the run that keeps it at twice that" {
+        let dir = EnginePath("${run_base()}/grown")
+        let runs = [grown_run(dir, k) for k in 0..19]
+        let _ = removed_tree(run_base())
+        same(
+            "anew ${runs_told(runs, "anew")}, owed ${runs_told(runs, "owed")}",
+            "anew 0 17, owed 12 13 14 15 16",
+        )
+    }
+    then "is laid aside only once owed, and what it held stands in the next run, played back no more" {
+        let dir = EnginePath("${run_base()}/aside")
+        let early = [grown_run(dir, k) for k in 0..11]
+        let before = aside(dir, () -> true)
+        let owed = [grown_run(dir, k) for k in 11..13]
+        let laid = aside(dir, () -> true)
+        let again = aside(dir, () -> true)
+        let after = grown(dir, 0, 112)
+        let _ = removed_tree(run_base())
+        same(
+            "${runs_told(early, "owed")}| ${before} | ${owed.join(", ")} | ${laid} | ${again} | ${after}",
+            "| false false | played 1, owed 1 | true true | false false | played 0",
+        )
+    }
+    then "is not named where a run kept its own meanwhile, and what that run learned stands" {
+        let dir = EnginePath("${run_base()}/outrun")
+        let _ = [grown_run(dir, k) for k in 0..13]
+        let outrun = aside(dir, () -> grown_run(dir, 13) == "owed 1")
+        let after = grown(dir, 0, 113)
+        let _ = removed_tree(run_base())
+        same("${outrun} | ${after}", "true false | owed 0")
+    }
+}
+
+/// How many questions read each the one before it.
+const DEEP: int = 20000
+
+/// Link `i` of a chain: one more than the link before it, the first only how many words the source has.
+fn link(i: int) -> EngineAsk { EngineQuestion { query: "link", arguments: "${i}".bytes() }.keyed() }
+
+fn link_answered(e: Engine, i: int) -> int { parse_int(Words.from_saved(e.asked(link(i)))!.words)! }
+
+fn links() -> List<EngineDefinition> {
+    definitions()
+        .concat(
+            [
+                EngineDefinition {
+                    query: "link",
+                    body_print: code_print("1"),
+                    input: false,
+                    run: (e, a) -> {
+                        let i = parse_int(a.text() ?? "")!
+                        let before = if i == 0 { Words.from_saved(e.asked(source()))!.words.length } else { link_answered(e, i - 1) }
+                        Words { words: "${before + 1}" }.saved()
+                    },
+                },
+            ],
+        )
+}
+
+/// One process over the store in `dir`, the source `words`: the links from `from` on asked in turn, how many it worked out
+/// among all and what the last answers.
+fn chained(dir: EnginePath, words: string, from: int) -> string {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, links())
+    e.resumed("chain")
+    e.set(source(), Words { words: words }.saved())
+    let last = [link_answered(e, i) for i in from..DEEP][DEEP - from - 1]
+    let worked = [i for i in 0..DEEP if e.ran(link(i))].length
+    e.kept_frontier("chain")
+    store.closed()
+    "${worked} worked, ${last}"
+}
+
+spec "a long chain of reads" {
+    then "its last, asked by the next process after its input moved, stands by them all, the first alone worked out" {
+        let dir = EnginePath("${run_base()}/chain")
+        let first = chained(dir, "a", 0)
+        let next = chained(dir, "b", DEEP - 1)
+        let moved = chained(dir, "ab", DEEP - 1)
+        let _ = removed_tree(run_base())
+        same(
+            "${first} | ${next} | ${moved}",
+            "20000 worked, 20001 | 1 worked, 20001 | 20000 worked, 20002",
+        )
+    }
+}
+
+spec "who read a question, asked before all have read it" {
+    then "one that reads it after is told of with those before it" {
+        let dir = EnginePath("${run_base()}/after")
+        let store = disk_store(dir)
+        let e = Engine.opened(store, definitions())
+        let told = (words: string) -> e.set(source(), Words { words: words }.saved())
+        let answer = (i: int) -> Words.from_saved(e.asked(cell(i)))!.words
+        told("a")
+        let first = answer(0)
+        let before = e.readers_known(source().key).length
+        let after = answer(10)
+        told("b")
+        let now = "${answer(0)} ${answer(10)}"
+        store.closed()
+        let _ = removed_tree(run_base())
+        same("${first} ${before} ${after}; ${now}", "0:a 1 10:a; 0:b 10:b")
+    }
+}

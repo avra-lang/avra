@@ -1,0 +1,122 @@
+//! FORMATS' DOORS: what a format's record answers, made as source its file's companion holds — `pattern` the text it
+//! was written as, `parse` and `parse_octets` the record a text or its octets read as, through the prelude's one scan
+//! (`format_spans`), `parts` the shape it reads by, as a value, and, where every hole binds, `print` the text a record
+//! reads back from: none where a value would move a split the parse of that text makes, so a printed text always parses
+//! back to the record it printed.
+use @std.meta.{quoted}
+use features.formats.format.{binds}
+
+/// The doors of the format of shape `f`, written as `pattern`, whose record is named `name`.
+export fn format_doors(name: string, pattern: string, f: FormatShape) -> string {
+    [
+        "impl ${name} {",
+        "    static fn pattern() -> string { ${quoted(pattern)} }",
+        "",
+        "    static fn parse(text: string) -> ${name}? { ${name}.parse_octets(text.bytes()) }",
+        "",
+        "    static fn parts() -> FormatShape { ${shape_written(f)} }",
+        "",
+    ]
+        .concat(octets_read(name, name, f, false))
+        .concat(if f.holes.all(binds) { print_door(name, f) } else { [] })
+        .concat(["}"])
+        .join("\n")
+}
+
+/// The shape `f` as the value that writes it.
+fn shape_written(f: FormatShape) -> string {
+    "FormatShape { head: ${quoted(f.head)}, holes: [${f.holes.map(hole_written).join(", ")}] }"
+}
+
+/// The hole `h` as the value that writes it.
+fn hole_written(h: FormatHole) -> string {
+    let reads = match h.reads {
+        .Text -> "Text",
+        .Int -> "Int",
+        .Form -> "Form",
+    }
+    "FormatHole { name: ${quoted(h.name)}, ty: ${quoted(h.ty)}, reads: HoleRead.${reads}, greedy: ${h.greedy}, piece: ${quoted(h.piece)} }"
+}
+
+/// `print`: each field woven between the format's literals, guarded so that a value that would move a split answers none.
+fn print_door(name: string, f: FormatShape) -> List<string> {
+    let kept = [survives(f.holes, j) for j in 0..f.holes.length - 1]
+    let guard = if kept.is_empty() { [] } else { ["        if !(${kept.join(" && ")}) { return null }"] }
+    ["", "    static fn print(r: ${name}) -> string? {"].concat(guard).concat(["        ${woven(quoted(f.head), f.holes)}", "    }"])
+}
+
+/// Whether the `j`th hole's value survives a parse of the woven text: a lazy hole's piece first stands where its value
+/// ends; a greedy hole's piece stands nowhere in what is printed after its own.
+fn survives(holes: List<FormatHole>, j: int) -> string {
+    let h = holes[j]
+    let piece = quoted(h.piece)
+    if !h.greedy { return "(${printed(h)} + ${piece}).bytes().index_of(${piece}.bytes(), 0) == (${printed(h)}).length" }
+    "(${woven(piece, holes.drop(j + 1))}).bytes().index_of(${piece}.bytes(), 1) < 0"
+}
+
+/// The text `lead`, then each of `holes` printed with the piece after it.
+fn woven(lead: string, holes: List<FormatHole>) -> string { [lead].concat([p for h in holes for p in [printed(h), quoted(h.piece)]]).join(" + ") }
+
+/// The hole `h`, the `k`th, as its record's field reads it from the spans of `octets` — a text hole its octets as they
+/// stand where `raw`, and one of a type that crosses text (`@std/text`'s `TextForm`) through that type's own reader.
+fn hole_read(h: FormatHole, k: int, raw: bool) -> string {
+    let cut = "octets.slice(spans[${2 * k}], spans[${2 * k + 1}])"
+    let span = "${cut}.text()?"
+    match h.reads {
+        .Text -> "${h.name}: ${if raw { cut } else { span }}",
+        .Int -> "${h.name}: format_int(${span})?",
+        .Form -> "${h.name}: ${h.ty}.from_text_form(${span})?",
+    }
+}
+
+/// The hole `h` as the record `r` prints it: the text its field reads back as.
+fn printed(h: FormatHole) -> string {
+    match h.reads {
+        .Text -> "r.${h.name}",
+        .Int -> "\"\${r.${h.name}}\"",
+        .Form -> "r.${h.name}.text_form()",
+    }
+}
+
+/// The record a text pattern's format `f` mints, named `name`, with what reads it: over its text kind `S` — each text hole
+/// a field of `S`, read as text over a `string` and as octets over `Bytes`, so a hole binds what its subject is made of —
+/// or, where no hole reads text, one record and one reader.
+export fn pattern_record(name: string, f: FormatShape) -> string {
+    let generic = f.holes.any((h) -> binds(h) && reads_text(h))
+    let fields = [h.name + ": " + field_type(h) for h in f.holes if binds(h)]
+    ["type ${name}${if generic { "<S>" } else { "" }} = { ${fields.join(", ")} }"]
+        .concat(if generic { [read_impl("${name}<string>", name, f, false), read_impl("${name}<Bytes>", name, f, true)] } else { [read_impl(name, name, f, false)] })
+        .join("\n\n")
+}
+
+/// An `impl` of `of` holding the reader of `name`'s records from octets, its text holes read as octets where `octets`.
+fn read_impl(of: string, name: string, f: FormatShape, octets: bool) -> string { ["impl ${of} {"].concat(octets_read(of, name, f, octets)).concat(["}"]).join("\n") }
+
+/// `parse_octets`, answering `of`: the prelude's one scan over `octets`, then the record `name` of each binding hole's span.
+fn octets_read(of: string, name: string, f: FormatShape, octets: bool) -> List<string> {
+    let pieces = f.holes.map((h) -> "${quoted(h.piece)}.bytes()").join(", ")
+    let greed = f.holes.map((h) -> if h.greedy { "true" } else { "false" }).join(", ")
+    [
+        "    static fn parse_octets(octets: Bytes) -> ${of}? {",
+        "        let spans? = format_spans(octets, ${quoted(f.head)}.bytes(), [${pieces}], [${greed}]) else { return null }",
+        "        ${name} { ${[hole_read(h, k, octets) for k, h in f.holes if binds(h)].join(", ")} }",
+        "    }",
+    ]
+}
+
+/// Whether the hole `h` reads its span as text: a field of its record's text kind.
+export fn reads_text(h: FormatHole) -> bool {
+    match h.reads {
+        .Text -> true,
+        .Int or .Form -> false,
+    }
+}
+
+/// The type of the field a pattern's hole `h` binds: its record's text kind `S`, an `int`, or the type it names.
+fn field_type(h: FormatHole) -> string {
+    match h.reads {
+        .Text -> "S",
+        .Int -> "int",
+        .Form -> h.ty,
+    }
+}

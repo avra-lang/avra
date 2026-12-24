@@ -1,0 +1,266 @@
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.ran.{units_entered}
+use @std.engine.store.{memory_store}
+use @std.io.{is_dir}
+use @std.syntax.{SyntaxTree}
+use @std.relation.engine.{list_cell}
+use @std.test.{all_of, same}
+use avra.{AVRA, parsed, parsed_with}
+use package.{AvraPackage, AvraSources, definition_of}
+use reached.{entry_at}
+use tests.package_files.{package_names, package_text}
+use tests.package_support.{source_at}
+
+fn cut(text: string) -> List<string> { AVRA.items(text).map((i) -> text.substring(i.from, i.to)) }
+
+/// `text`'s tree made of its items' trees.
+fn joined(text: string) -> string {
+    let tree = AVRA.read_by_items(text, [], parsed)
+    let whole = parsed(text)
+    "${tree.cells == whole.cells} ${tree.lexed.kinds == whole.lexed.kinds} ${tree.lexed.ends == whole.lexed.ends} ${tree.labels.at == whole.labels.at && tree.labels.of == whole.labels.of}"
+}
+
+spec "a source cut into its items" {
+    then "each item ends at a line kept at bracket depth zero, its doc comment its own" {
+        same(
+            cut(
+                "/// one\nfn a() {\n    1\n}\n\nfn b(x: int) -> bool {\n    x > 1 &&\n        x < 9\n}\nconst C = [\n    1,\n    2,\n]\n",
+            )
+                .join("|")
+                .replace("\n", "~"),
+            "/// one~fn a() {~    1~}|fn b(x: int) -> bool {~    x > 1 &&~        x < 9~}|const C = [~    1,~    2,~]~",
+        )
+    }
+    then "a source of trivia alone has no item, and one with no break is one item" {
+        same(
+            "${cut("// a\n\n").length} ${cut("fn a() { 1 }").length} ${cut(SAMPLE).length}",
+            "0 1 5",
+        )
+    }
+    then "every item parses whole on its own" { same("${cut(SAMPLE).filter(parsed(it).broken()).length}", "0") }
+}
+
+spec "a source's tree is its items' trees joined" {
+    then "entry for entry, token for token, the tree a whole parse makes — an annotation on its own line read with what it marks" {
+        all_of(
+            [
+                same(joined(SAMPLE), "true true true true"),
+                same(
+                    joined(
+                        "/// one\nfn a() {\n    1\n}\n\n// two\nfn b() -> bool {\n    true &&\n        false\n}\n",
+                    ),
+                    "true true true true",
+                ),
+            ],
+        )
+    }
+}
+
+const SAMPLE = "use a.{b}\n\nexport type P = { x: int, y: int }\n\nimpl P {\n    fn sum() -> int { self.x + self.y }\n}\n\nenum E { A, B(int) }\n\nfn f(e: E) -> int {\n    match e {\n        .A -> 0,\n        .B(n) -> n,\n    }\n}\n"
+
+/// `text` cut and read item by item: the item count, whether the tree reads broken, and whether it is the whole parse's.
+fn attacked(text: string) -> string {
+    let tree = AVRA.read_by_items(text, [], parsed)
+    let whole = parsed(text)
+    "${AVRA.items(text).length} ${tree.broken()} ${tree.cells == whole.cells && tree.lexed.kinds == whole.lexed.kinds}"
+}
+
+spec "items — attacked" {
+    then "degenerate, broken, multi-line and raw-bodied sources read as a whole parse does, each item where the cut says" {
+        same(
+            [
+                attacked(""),
+                attacked("\n\n\n"),
+                attacked("fn a() {\n    1\n"),
+                attacked("fn a() { 1 }\nfn b( { 2 }\nfn c() { 3 }\n"),
+                attacked("let s = \"a\n" + "\$" + "{x}\nb\"\nfn c() { 3 }\n"),
+                attacked("let g = grammar {\n  a = b\n}\nfn c() { 3 }\n"),
+                attacked("let q = quote {\n    f()\n}\nfn c() { 3 }\n"),
+                attacked("@a\n@b(1)\n\ntype T = { x: int }\n"),
+                attacked("fn a() -> bool {\n    true &&\n        false\n}\n"),
+                attacked("// only\n// comments\n"),
+            ]
+                .join(" | "),
+            "0 false true | 0 false true | 1 true true | 3 true true | 2 false true | 2 false true | 2 false true | 3 false true | 1 false true | 0 false true",
+        )
+    }
+}
+
+/// The texts the items of `text` are read by, in order, each time one is read.
+fn texts_read(text: string) -> List<string> {
+    let read: Cell<List<string>> = list_cell()
+    let _ = AVRA
+        .read_items(
+            text,
+            [],
+            (t) -> {
+                read.push(t)
+                parsed(t)
+            },
+        )
+    read.get()
+}
+
+/// A fn that fails before its end, and one that does not.
+const BROKEN_FN: string = "fn b(v: int) -> int {\n    match v { 1 2 -> 1, _ -> 0 }\n}\n"
+
+const WHOLE_FN: string = "fn g(v: int) -> int {\n    match v { 1 -> 1, _ -> 0 }\n}\n"
+
+fn times(text: string, n: int) -> string { [text for _n in 0..n].join("") }
+
+spec "items — what one that does not parse costs" {
+    then "each broken item is read once, by its own text alone" {
+        same([4, 8, 60].map((n) -> "${texts_read(times(BROKEN_FN, n)).length}").join(" "), "4 8 60")
+    }
+    then "one among sixty is read as a whole one there is: every other by the text it had" {
+        let before = texts_read(times(WHOLE_FN, 60))
+        let after = texts_read(times(WHOLE_FN, 30) + BROKEN_FN + times(WHOLE_FN, 29))
+        same("${after.length} ${after.filter((t) -> !before.contains(t)).length}", "60 1")
+    }
+    then "one that breaks last in the file is read once, as any other" {
+        same("${texts_read(times(WHOLE_FN, 3) + BROKEN_FN).length}", "4")
+    }
+    then "an annotation is read with what it marks, and alone where the text ends" {
+        same(
+            [texts_read(t).map(it.replace("\n", "~")).join("|") for t in ["@a\ntype T = { x: int }\n", "@a\n@b(1)\n\ntype T = { x: int }\n", "@a\n"]]
+                .join(" and "),
+            "@a|@a~type T = { x: int }~ and @a|@a~@b(1)|@a~@b(1)~~type T = { x: int }~ and @a~",
+        )
+    }
+    then "two hundred that each want more are read a few times over, whether what follows them reads on or fails" {
+        let over = (text: string) -> texts_read(text).map(it.length).sum() / text.length
+        same(
+            [over(times(t, 200)) <= 8 for t in ["@a\n", "type T\n", "@a\ntype T\n"]]
+                .map((b) -> "${b}")
+                .join(" "),
+            "true true true",
+        )
+    }
+}
+
+/// Whether the items of `text` read one by one say what the whole says read at once.
+fn as_whole(text: string) -> bool {
+    let tree = AVRA.read_by_items(text, [], parsed)
+    let whole = parsed(text)
+    tree.cells == whole.cells && tree.notes.of == whole.notes.of
+}
+
+spec "items — what one that does not parse says" {
+    then "the items' errors are the whole's: broken last, broken under its annotation, and an annotation of nothing" {
+        same(
+            [as_whole(WHOLE_FN + t) for t in [BROKEN_FN, "@a\n" + BROKEN_FN, "@a\n", "@a\n@b(1)\n", "type T\n"]]
+                .map((b) -> "${b}")
+                .join(" "),
+            "true true true true true",
+        )
+    }
+}
+
+/// What the trees of `texts` joined a line apart say other than the whole of them read at once.
+fn lines_apart(texts: List<string>) -> string { told_apart(AVRA.lines_joined(texts, texts.map(parsed(it))), parsed(texts.join("\n"))) }
+
+/// What `tree` says other than `whole`: each part that differs, and where the tokens first do.
+fn told_apart(tree: SyntaxTree, whole: SyntaxTree) -> string {
+    let token = (0..whole.lexed.kinds.length)
+        .find((i) -> i >= tree.lexed.kinds.length || tree.lexed.kinds[i] != whole.lexed.kinds[i])
+    let parts = [
+        if tree.text == whole.text { "" } else { "text" },
+        if tree.cells == whole.cells { "" } else { "cells" },
+        if token == null { "" } else { "token ${token!} `${whole.token_text(token!)}`" },
+        if tree.lexed.ends == whole.lexed.ends { "" } else { "ends" },
+        if tree.notes.at == whole.notes.at && tree.notes.of == whole.notes.of { "" } else { "notes" },
+        if tree.labels.at == whole.labels.at && tree.labels.of == whole.labels.of { "" } else { "labels" },
+        if tree.bound.at == whole.bound.at && tree.bound.of == whole.bound.of { "" } else { "bound" },
+    ]
+    parts.filter(!it.is_empty()).join(", ")
+}
+
+/// Whether `act` runs the lexer.
+fn lexes(act: fn()) -> bool { units_entered(act).any(it.starts_with("SyntaxLexicon@@std.syntax/::lexed")) }
+
+spec "texts read alone, joined a line apart" {
+    then "say what the whole of them says: several, one, one of trivia, one that fails, one last that wants more" {
+        same(
+            [
+                lines_apart(cut(SAMPLE)),
+                lines_apart([SAMPLE]),
+                lines_apart(cut(SAMPLE + SAMPLE)),
+                lines_apart(["// only\n"]),
+                lines_apart(cut("let a = 1 // one\n\n// two\nlet b = 2")),
+                lines_apart(cut(WHOLE_FN + BROKEN_FN + WHOLE_FN)),
+                lines_apart(cut(WHOLE_FN + "@a")),
+            ]
+                .join("|"),
+            "||||||",
+        )
+    }
+    then "and nothing is lexed for it" {
+        let texts = cut(SAMPLE)
+        let trees = texts.map(parsed(it))
+        same(
+            "${lexes(() -> { let _ = AVRA.lines_joined(texts, trees) })} ${lexes(() -> { let _ = AVRA.read_by_items(SAMPLE, [], (t) -> trees[0]) })}",
+            "false true",
+        )
+    }
+}
+
+/// Every source file under the directory `at` of this package.
+fn sources_under(at: string) -> List<string> {
+    package_names(at)
+        .flat_map(
+            (n) -> {
+                let path = "${at}/${n}"
+                if is_dir(path) { sources_under(path) } else if n.ends_with(".av") { [path] } else { [] }
+            },
+        )
+}
+
+spec "each definition of this package" {
+    then "joined of its texts' trees is what its text says read at once: spans, trivia, errors and names" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let paths = sources_under("src")
+        let own = AvraPackage { name: "p" }
+        for p in paths { ctx.engine.buffered(EnginePlace.Package("p").at(p), package_text(p)) }
+        own.list(AvraSources { root: "src", paths: paths })
+        mut several = 0
+        mut apart: List<string> = []
+        for p in paths {
+            let file = source_at(p)
+            let words = own.words(file)
+            for d in own.item_definitions(file).values().concat([own.statements(file)]) {
+                if d.texts.length > 1 { several = several + 1 }
+                let said = told_apart(own.reading_tree(file, d.texts), parsed_with(d.texts.join("\n"), words))
+                if said != "" { apart.push("${p}: ${said}") }
+            }
+        }
+        same("${several > 100} ${apart.join(" / ")}", "true ")
+    }
+}
+
+/// Whether `act` lays pieces of a file end to end as one definition.
+fn lays(act: fn()) -> bool { units_entered(act).any(it.starts_with("definition_of@@std.avra/")) }
+
+/// A file whose top level lowers to three units: its own code, and that of each fn it reads as a value.
+const VALUED = "fn one() -> int { 1 }\nfn two() -> int { 2 }\nlet all: List<fn() -> int> = [one, two]\n"
+
+spec "the top level of a file" {
+    then "is cut once, however many of its units are read" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let own = AvraPackage { name: "p" }
+        ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), VALUED)
+        own.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        let read = (place: int) -> own
+            .unit_read("src/main.av", entry_at(place))
+            .unit
+            .symbol
+            .spelled()
+        let first = read(0)
+        let again = lays(() -> { let _ = read(1) })
+        same(
+            "${lays(() -> { let _ = definition_of("", []) })} ${again} ${first != read(1)}",
+            "true false true",
+        )
+    }
+}

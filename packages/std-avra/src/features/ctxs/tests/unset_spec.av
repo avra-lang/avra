@@ -1,0 +1,166 @@
+// A required context is set before a program reads it: refused where the program starts, by how the read is reached.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use tests.package_support.{P, listed_from}
+use tests.prelude_support.{prelude_built}
+use tests.verbs_spec.{prelude_refused}
+
+/// A `@placed` trait whose box carries the contexts set where it is made, and what fills it, reading a required one.
+const PLACED: string = "use @std.meta.{placed}\nctx tone: string\n@placed\ntrait Drawn { fn show() -> string }\ntype Said = { t: string }\nimpl Drawn for Said { fn show() -> string { ctx.tone } }\n"
+
+/// A trait two types fill, one of whose methods reads a required context.
+const SHOWS: string = "ctx db: string\ntrait Shows { fn show() -> string }\ntype Plain = { n: int }\ntype Report = { n: int }\nimpl Shows for Plain { fn show() -> string { \"plain\" } }\nimpl Shows for Report { fn show() -> string { ctx.db } }\nfn drawn(s: dyn Shows) -> string { s.show() }\n"
+
+/// What the program `text` over `PLACED`, beside the package that declares the mark, is refused for.
+fn placed_refused(text: string) -> string {
+    let meta = "export type Trait = { name: string }\nexport fn placed(_t: Trait) {}\n"
+    prelude_built("${PLACED}${text}", {"@std.meta": meta}).refused.map(it.voice.said).join(" / ")
+}
+
+/// What the test `text` of its package's `tests/near` is refused for, `tests/far` declaring a required context and a fn that
+/// reads it, which `tests/between` hands on.
+fn test_refused(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(
+        [
+            "src/lib.av",
+            "export fn one() -> int { 1 }\n",
+            "src/tests/far/reads.av",
+            "export ctx db: int\n\nexport fn read() -> int { ctx.db }\n",
+            "src/tests/between/hands.av",
+            "use tests.far.{read}\n\nexport fn handed() -> int { read() }\n",
+            "src/tests/near/near.av",
+            text,
+        ],
+    )
+    P.checked().map(it.voice.said).join(" / ")
+}
+
+fn unset(name: string, starts: string, route: string) -> string { "`${name}` is required, and this ${starts} reaches `ctx.${name}` with nothing setting it (${route})" }
+
+spec "a required context — read with nothing setting it" {
+    then "is refused where the program starts, by the shortest way it is reached" {
+        all_of(
+            [
+                same(
+                    prelude_refused(
+                        "ctx depth: int\nfn deep() -> int { ctx.depth }\nfn middle() -> int { deep() + 1 }\nlet r = middle()\n",
+                    ),
+                    unset("depth", "program", "`middle` → `deep`"),
+                ),
+                same(
+                    prelude_refused("ctx depth: int\nlet r = ctx.depth\n"),
+                    unset("depth", "program", "where it starts"),
+                ),
+            ],
+        )
+    }
+    then "is refused at a fn the host calls, which no frame stands around" {
+        same(
+            prelude_refused(
+                "ctx db: string\nfn named() -> string { ctx.db }\nextern fn hosted_named(n: int) -> int { named().length + n }\nlet r = 1\n",
+            ),
+            unset("db", "host fn", "`named`"),
+        )
+    }
+    then "is refused through a `dyn` box that may hold a type whose method reads it" {
+        same(
+            prelude_refused(
+                "${SHOWS}fn pick(b: bool) -> dyn Shows { if b { Report { n: 2 } } else { Plain { n: 1 } } }\nlet r = drawn(pick(false))\n",
+            ),
+            unset(
+                "db",
+                "program",
+                "`drawn` → `show`: `Report` reads it, and a `dyn Shows` called there may be it",
+            ),
+        )
+    }
+    then "is refused where a `@placed` box is made with nothing set, though it is called under a set" {
+        same(
+            placed_refused(
+                "fn made() -> dyn Drawn { Said { t: \"a\" } }\nfn f(d: dyn Drawn) -> string {\n    ctx tone = \"loud\"\n    d.show()\n}\nlet r = f(made())\n",
+            ),
+            unset(
+                "tone",
+                "program",
+                "`f` → `show`: `Said` reads it, and a `dyn Drawn` called there may be it",
+            ),
+        )
+    }
+    then "is refused where a `@placed` box a `collect { … }` makes stands before the set beside it" {
+        same(
+            placed_refused(
+                "fn made() -> List<dyn Drawn> {\n    collect {\n        Said { t: \"a\" }\n        ctx tone = \"loud\"\n        Said { t: \"b\" }\n    }\n}\nlet r = [s.show() for s in made()].length\n",
+            ),
+            unset(
+                "tone",
+                "program",
+                "`show`: `Said` reads it, and a `dyn Drawn` called there may be it",
+            ),
+        )
+    }
+    then "is refused past a set that ended with its block" {
+        same(
+            prelude_refused(
+                "ctx db: int\nfn read() -> int { ctx.db }\nfn f(b: bool) -> int {\n    if b {\n        ctx db = 1\n        let _ = read()\n    }\n    read()\n}\nlet r = f(true)\n",
+            ),
+            unset("db", "program", "`f` → `read`"),
+        )
+    }
+    then "is refused where a test reaches one another test directory declares, through a third" {
+        same(
+            test_refused("use tests.between.{handed}\n\nlet r = handed()\n"),
+            unset("db", "program", "`handed` → `read`"),
+        )
+    }
+}
+
+spec "a required context — a program that sets it" {
+    then "is lawful, whatever calls under the set reach" {
+        all_of(
+            [
+                same(
+                    prelude_refused(
+                        "ctx depth: int\nfn deep() -> int { ctx.depth }\nfn middle() -> int { deep() + 1 }\nfn run() -> int {\n    ctx depth = 3\n    middle()\n}\nlet r = run()\n",
+                    ),
+                    "",
+                ),
+                same(
+                    prelude_refused(
+                        "ctx db: int\ntype Store = { n: int }\nimpl Store { fn run() -> int { ctx.db + self.n } }\nfn go() -> int {\n    ctx db = 1\n    let s = Store { n: 1 }\n    let t = spawn s.run()\n    t.await\n}\nlet r = go()\n",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "is lawful where a `@placed` box is made under a set and called past it" {
+        same(
+            placed_refused(
+                "fn made() -> dyn Drawn {\n    ctx tone = \"loud\"\n    Said { t: \"b\" }\n}\nlet r = made().show()\n",
+            ),
+            "",
+        )
+    }
+    then "is lawful where a `collect { … }` makes each `@placed` box under a set" {
+        same(
+            placed_refused(
+                "fn made() -> List<dyn Drawn> {\n    collect {\n        ctx tone = \"loud\"\n        Said { t: \"b\" }\n    }\n}\nlet r = [s.show() for s in made()].length\n",
+            ),
+            "",
+        )
+    }
+    then "is lawful where no box holds the type whose method reads it" { same(prelude_refused("${SHOWS}let r = drawn(Plain { n: 1 })\n"), "") }
+    then "is lawful where a fn made with nothing set is called under a set" {
+        same(
+            prelude_refused(
+                "ctx db: int\nfn made() -> fn() -> int { () -> ctx.db }\nfn go(read: fn() -> int) -> int {\n    ctx db = 1\n    read()\n}\nlet r = go(made())\n",
+            ),
+            "",
+        )
+    }
+    then "is lawful where a test stands beside a directory that declares one, and reaches none of it" { same(test_refused("use lib.{one}\n\nlet r = one()\n"), "") }
+    then "is lawful where nothing the program reaches reads it" { same(prelude_refused("ctx db: int\nfn read() -> int { ctx.db }\nlet r = 1\n"), "") }
+}

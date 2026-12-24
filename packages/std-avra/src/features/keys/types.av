@@ -1,0 +1,86 @@
+//! KEYS' TYPING: a value of any type a key is made from fills a seat of `@std/meta`'s `Key`, lifted into the key made
+//! from it — the lift's relation, KEYED, holds of text, a number, a truth, an enum whose variants carry nothing, and a
+//! record of one such field or a named type over one; nothing nullable, nothing holding a fraction.
+use @std.ir.{BoxKind, Layout}
+use @std.syntax.{SyntaxHead, SyntaxLift, SyntaxType, made_type, param_type}
+use features.keys.voices.{unkeyed}
+use items.{META}
+use layouts.{avra_answer, avra_payloads, language_layout}
+use types.{AvraLayers, AvraRelation}
+
+/// `@std/meta`'s `Key`: what tells a keyed node from its siblings.
+export const KEY_HEAD: SyntaxHead = SyntaxHead.Named("Key", [META, ""])
+
+/// The relation a `Key` seat asks of the type of what fills it: a key is made from a value of it.
+export const KEYED: string = "keyed"
+
+/// A value of any type filling a `Key` seat: lifted into the key made from it, where KEYED holds of its type.
+export fn key_lift() -> SyntaxLift { SyntaxLift { from: param_type(0), into: made_type(KEY_HEAD), holds: KEYED } }
+
+/// KEYED: whether a key is made from a value of a type, and what is said where none is.
+export fn key_relation() -> AvraRelation { AvraRelation { holds: (l, t, _of) -> if t.head() == null { null } else { l.keyed(t.head()!) }, voice: unkeyed } }
+
+/// How a key carries a value the language owns: in its word — a number, an enum's tag — as a truth, or as its text.
+export enum AvraKeyCarrier {
+    Word
+    Truth
+    Text
+}
+
+/// What a key is made from in a value: the value itself, carried so; the one field of its record; the shape its name
+/// stands over.
+export enum AvraKeyPart {
+    Carried(carrier: AvraKeyCarrier)
+    Field(name: string, ty: SyntaxType)
+    Over(shape: SyntaxType)
+}
+
+/// How a key carries a value laid out `l`, a type the language owns: a word, a truth, a text; none for any other — a
+/// fraction, octets, an address, a box of many.
+fn carried_by(l: Layout) -> AvraKeyPart? {
+    match l {
+        .Word -> AvraKeyPart.Carried(AvraKeyCarrier.Word),
+        .Truth -> AvraKeyPart.Carried(AvraKeyCarrier.Truth),
+        .Boxed(box) -> if box == BoxKind.Text { AvraKeyPart.Carried(AvraKeyCarrier.Text) } else { null },
+        .Void or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> null,
+    }
+}
+
+export impl AvraLayers {
+    /// Whether a key is made from a value of `t`: none where `t` is a type parameter or a type no layer can read, which
+    /// its instances decide.
+    fn keyed(t: SyntaxHead) -> bool? {
+        if self.any(t, (e) -> e.hidden || e.parameter || e.bounded != null) { return null }
+        self.key_part(t, []) != null
+    }
+
+    /// What a key is made from in a value of `t`, read inside the types `beneath`: none where no key is — a nullable, a
+    /// type of many fields or of parameters, an enum whose variants carry something, a fraction.
+    fn key_part(t: SyntaxHead, beneath: List<SyntaxHead>) -> AvraKeyPart? {
+        if beneath.contains(t) { return null }
+        let inside = beneath.concat([t])
+        let shape = self.stands_over(t)
+        if shape != null { return if self.carries_key(shape!, inside) { AvraKeyPart.Over(shape!) } else { null } }
+        let own = language_layout(t)
+        if own != null { return carried_by(own!) }
+        let laid? = self.laid_beneath(t) else { return null }
+        match laid {
+            .Record(params, fields, names, _defaulted) -> if params == 0 && fields.length == 1 { self.field_part(names[0], fields[0], inside) } else { null },
+            .Enum(params, variants, _names) -> if params == 0 && variants.all(avra_payloads(it).is_empty()) { AvraKeyPart.Carried(AvraKeyCarrier.Word) } else { null },
+        }
+    }
+
+    /// What a key is made from in a record of the one field `name`, its member `member` (`fn<Owner, T>`), read inside the
+    /// types `beneath`: that field, where a key is made from a `T`.
+    fn field_part(name: string, member: SyntaxType, beneath: List<SyntaxHead>) -> AvraKeyPart? {
+        let held? = avra_answer(member) else { return null }
+        if self.carries_key(held, beneath) { AvraKeyPart.Field(name, held) } else { null }
+    }
+
+    /// Whether a key is made from a value of `t`, read inside the types `beneath`: a type over no arguments whose part
+    /// is known.
+    fn carries_key(t: SyntaxType, beneath: List<SyntaxHead>) -> bool {
+        let h? = t.head() else { return false }
+        t.args().is_empty() && self.key_part(h, beneath) != null
+    }
+}

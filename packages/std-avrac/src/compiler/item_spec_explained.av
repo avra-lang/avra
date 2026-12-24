@@ -1,0 +1,65 @@
+//! WHY A CASE DOESN'T HOLD: each comparison its answer is made of says its sides where it is false, in the words it
+//! is written in. A case that holds says nothing and pays one branch a comparison.
+use @std.text.{from_codepoint}
+use core.{BinOp, BoxKind, Compared, ExprId, Explains, Layout, Lowering, Reg, SyntaxArena, rt_sig_of}
+use @std.program.address.{SourceFileAddress}
+use @std.program.query_engine.{QueryEngine}
+use @std.program.source_facts.{source_text}
+
+/// What opens a line that explains: what a runner tells from what a case prints.
+const EXPLAINS: string = from_codepoint(31)
+
+/// What the comparisons of `file`'s cases say, read from `store`; absent for a file of none.
+fn spec_explains(engine: QueryEngine, file: SourceFileAddress, store: SyntaxArena) -> Explains? {
+    if !is_spec_file(file) || is_specs_program(file) { return null }
+    let answers = answers_compared(store)
+    let text? = source_text(engine, file) else { return null }
+    Explains {
+        says: (mut cx: Lowering, c: Compared) -> {
+            let span = cx.store.expr_span(c.at)
+            if span == null || cx.store.spanned_elsewhere(c.at) || !answers.has("${span!.lo}") { return }
+            cx
+                .void_region(cx.not(c.held)) { cx ->
+                    for s in c.sides { side_said(cx, text, s.at, s.value) }
+                }
+        },
+    }
+}
+
+/// Where each comparison the answer of a case of `store` is made of starts.
+fn answers_compared(store: SyntaxArena) -> Map<string, bool> {
+    mut places: Map<string, bool> = {}
+    for at in 0..store.expr_count() {
+        let parts? = store.instance_parts(ExprId { index: at }) else { continue }
+        let body? = parts.body else { continue }
+        if parts.word != CASE_WORD { continue }
+        for e in compared_in(store, store.tail_of(body) ?? body) { places.set("${store.expr_span(e)?.lo ?? -1}", true) }
+    }
+    places
+}
+
+/// The word a case is written with.
+const CASE_WORD: string = "then"
+
+/// The comparisons the truth `e` is made of.
+fn compared_in(store: SyntaxArena, e: ExprId) -> List<ExprId> {
+    match store.expr(e) {
+        .Binary(op, l, r) -> if op == BinOp.And || op == BinOp.Or { compared_in(store, l).concat(compared_in(store, r)) } else { [e] },
+        rest -> [],
+    }
+}
+
+/// Says the side at `e` of a comparison, which holds `v`, unless it is written as what it is.
+fn side_said(mut cx: Lowering, text: string, e: ExprId, v: Reg) {
+    let span? = cx.store.expr_span(e) else { return }
+    let ty? = cx.type_at(e) else { return }
+    if cx.store.expr(e).literal_form() || !spellable(cx, ty, []) { return }
+    let head = cx.const_str("${EXPLAINS}${text.substring(span.lo, span.hi)} = ")
+    let line = cx
+        .call_row(
+            Layout.Boxed(BoxKind.Text),
+            rt_sig_of("avra_str_concat")!,
+            [head, value_spelled(cx, ty, v)],
+        )
+    cx.run_row(rt_sig_of("avra_puts")!, [line])
+}

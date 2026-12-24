@@ -1,0 +1,157 @@
+//! WHAT A HEADER DECLARES, asked of clang for the names asked about and nothing else of what the header
+//! includes: the read grows with what is asked, never with the include closure.
+//!
+//! The header's text is handed over on stdin, so a package in a world that lies on no disk is read the
+//! same way as one that does; a system header (`<math.h>`) is clang's to find, read by a unit that
+//! includes it and nothing else. Each header the unit includes is an input of its own, and so is each place searched before it was
+//! found.
+//!
+//! THE DATA MODEL IS THE TARGET'S, AS CLANG SAYS IT (`-dM -E`), never a table's: wasm32's `long` is 32
+//! bits and aarch64 Linux's `char` is unsigned.
+use @std.engine.engine.{engine, not_kept}
+use @std.engine.files.{file_text}
+use @std.engine.marks.{question}
+use @std.text.{parse_int}
+use clang.{Ask, Clang}
+use declared.{CDecl, DataModel, PROBE_MARK, c_decls, lp64, probes}
+use package.{CPackage}
+use named.{named_read}
+use refusal.{CRefusal, faults}
+use way.{CWay}
+
+impl CPackage {
+    /// What the header `word` declares of `names`: a path in the package, or a system header `<name.h>`.
+    fn declared(word: string, names: List<string>) -> Result<List<CDecl>, CRefusal> {
+        header_declared(self, word, names)
+    }
+}
+
+/// What clang is handed of a header, and how many of its lines are the header's own: a system header is
+/// a line that includes it, and any other is its text. And the directories its includes are looked for in.
+type Handed = { text: string, own_lines: int, dirs: List<string> }
+
+/// A REFUSAL IS NEVER KEPT: what would lift it is nothing the refusal read.
+@question
+fn header_declared(package: CPackage, word: string, names: List<string>) -> Result<
+    List<CDecl>,
+    CRefusal,
+> {
+    let read = header_read(package, word, names)
+    if read is .Err { not_kept() }
+    read
+}
+
+/// The header `word` read, clang run.
+fn header_read(package: CPackage, word: string, names: List<string>) -> Result<
+    List<CDecl>,
+    CRefusal,
+> {
+    let clang = Clang.found(package.way)?
+    let way = package.way
+    let root = package.root() ?? ""
+    let handed = handed_over(package, root, word, probes(names))?
+    let said = clang
+        .answer(
+            Ask {
+                words: DUMPING
+                    .concat(way.target.words())
+                    .concat(way.defined())
+                    .concat([w for d in handed.dirs for w in ["-I", d]])
+                    .concat(STDIN),
+                cwd: root,
+                text: handed.text,
+            },
+            word,
+        )?
+    named_read(package.place(), root, way, handed.dirs, included(said.err))
+    let error = own_error(said.err, handed.own_lines)?.replace("<stdin>", word)
+    if error != null { fail CRefusal.Refused(word, faults(error!), error!) }
+    .Ok(c_decls(said.out, data_model(CWay { target: way.target, clang: way.clang })))
+}
+
+/// The header `word` as clang is handed it, the probes after it, its package standing at `root`.
+fn handed_over(package: CPackage, root: string, word: string, probes: string) -> Result<
+    Handed,
+    CRefusal,
+> {
+    let way = package.way
+    if word.starts_with("<") {
+        return .Ok(
+            Handed {
+                text: "#include ${word}\n${probes}",
+                own_lines: 1,
+                dirs: way.directories(root),
+            },
+        )
+    }
+    let text? = file_text(package.place().at(word)) else { fail CRefusal.Refused(word, [], "no file stands there") }
+    Handed {
+        text: "${text}\n${probes}",
+        own_lines: text.split("\n").length,
+        dirs: way.searched(root, word),
+    }
+}
+
+/// The words that have clang read C on its stdin.
+const STDIN = ["-x", "c", "-"]
+
+/// The words that have clang read a unit's declarations and say the probes' types alone.
+const DUMPING = [
+    "-H",
+    "-fsyntax-only",
+    "-ferror-limit=0",
+    "-fno-spell-checking",
+    "-Xclang",
+    "-skip-function-bodies",
+    "-Xclang",
+    "-ast-dump",
+    "-Xclang",
+    "-ast-dump-decl-types",
+    "-Xclang",
+    "-ast-dump-filter=${PROBE_MARK}",
+]
+
+/// The first error clang says of the header and not of a probe: a probe's name the header does not
+/// declare is an error on a line past the header's own, and says only that.
+fn own_error(said: string, own_lines: int) -> string? {
+    said.split("\n").find((l) -> l.contains("error:") && !on_probe(l, own_lines))?.trim()
+}
+
+/// Whether clang's line points into the probes.
+fn on_probe(line: string, own_lines: int) -> bool {
+    if !line.starts_with("<stdin>:") { return false }
+    parse_int(line.substring(8, line.length).split(":").first() ?? "") ?? 0 > own_lines
+}
+
+/// The headers `-H` names on stderr: a line of dots, a space, then the path.
+fn included(said: string) -> List<string> {
+    [line.substring(line.index_of(" ") + 1, line.length) for line in said.split("\n") if line.starts_with(".") && line.contains(" ")]
+}
+
+/// The data model of `way`'s machine as clang defines it; LP64 where clang says nothing.
+@question
+fn data_model(way: CWay) -> DataModel {
+    let clang = Clang.found(way) catch _e -> { return lp64() }
+    match clang
+        .answer(Ask { words: way.target.words().concat(["-dM", "-E"]).concat(STDIN), text: "" }, "") {
+        .Ok(said) -> modelled(said.out),
+        .Err(_) -> lp64(),
+    }
+}
+
+/// A data model from clang's definitions: `__SIZEOF_LONG__` in octets, `__CHAR_UNSIGNED__` where a
+/// plain `char` has no sign.
+fn modelled(defined: string) -> DataModel {
+    let lines = defined.split("\n")
+    DataModel {
+        long_bits: long_octets(lines) * 8,
+        char_signed: !lines.any(it.starts_with("#define __CHAR_UNSIGNED__")),
+    }
+}
+
+/// The octets clang says a `long` holds, eight where it says none.
+fn long_octets(lines: List<string>) -> int {
+    let line? = lines.find(it.starts_with("#define __SIZEOF_LONG__ ")) else { return 8 }
+    parse_int(line.substring(24, line.length).trim()) ?? 8
+}
+

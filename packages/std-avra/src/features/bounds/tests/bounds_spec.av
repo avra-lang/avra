@@ -1,0 +1,58 @@
+// The bounds feature: an index is tested where it is written, before the row that reads there, and its trap stands in an arm of
+// its own with its words; a read a walk or a pattern has made sure of is tested nowhere. Octets, text and slices are held by
+// the program avra3's tests/bounds_place.
+use @std.ir.{Ins}
+use @std.test.{same}
+use lowers.{avra_lowered}
+
+/// The runtime rows that hold, trap or read an element.
+const TOLD: List<string> = [
+    "avra_array_holds",
+    "avra_stride_holds",
+    "avra_index_within",
+    "avra_trap_index_at",
+    "avra_array_get",
+    "avra_stride_at",
+    "avra_slot_get",
+]
+
+/// Those of them `text` calls, in order.
+fn rows_of(text: string) -> string {
+    [f for i in avra_lowered(text).ins for f in match i { .CallRt(_, f, _) or .CallRtVoid(f, _) -> [f], rest -> [] } if TOLD.contains(f)]
+        .join(" ")
+}
+
+/// What each index of `text` says where it traps, and where it is written.
+fn said(text: string) -> string {
+    let l = avra_lowered(text)
+    let says = [w for i in l.ins for w in match i { .ConstStr(_, w) -> if w.starts_with("`") { [w] } else { [] }, rest -> [] }]
+    ["${text.substring(f.at.from, f.at.to)} — ${says[i]}" for i, f in l.forced].join(" | ")
+}
+
+const LISTS: string = "type P = { x: int, y: int }\nlet i = 1\nlet ns = [1, 2]\nlet ps = [P { x: 1, y: 2 }]\n"
+
+spec "an index" {
+    then "is held to its list's length before the read, which asks nothing" { same(rows_of("${LISTS}let n = ns[i]"), "avra_array_holds avra_trap_index_at avra_slot_get") }
+    then "of an element laid across cells reads them past the test with no call more" {
+        same(
+            rows_of("${LISTS}let p = ps[i]"),
+            "avra_stride_holds avra_trap_index_at avra_slot_get avra_slot_get",
+        )
+    }
+    then "says the expression as it is written" {
+        same(
+            said("${LISTS}let n = ns[i + 1] + ps[i].x"),
+            "ns[i + 1] — `ns[i + 1]` | ps[i] — `ps[i]`",
+        )
+    }
+}
+
+spec "a read made sure of" {
+    then "is tested nowhere: a walk's and a list pattern's" {
+        let tests = (text: string) -> rows_of("${LISTS}${text}").contains("trap")
+        same(
+            "${tests("for n in ns { println(\"\${n}\") }")} ${tests("let f = match ns { [a, c] -> a + c, _ -> 0 }")}",
+            "false false",
+        )
+    }
+}

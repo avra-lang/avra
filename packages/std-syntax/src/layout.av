@@ -1,0 +1,305 @@
+//! THE LINE LAW, DERIVED: a token a language marks as a line's end (`breaks`) is significant only where a line can end
+//! — inside no bracket whose contents never hold one, and after a token the line can end on, once. Every part of the
+//! law is read off the rules: a bracket is a sequence opened and closed by literals; it is quiet where no break stands
+//! at its own depth; a token goes on where no sequence can end right after it, or where it joins two parts — never
+//! where it closes a bracket, though it joins too (`>` both compares and closes `List<int>`).
+use lexicon.{SyntaxLexed, SyntaxLexicon, SyntaxTokenId}
+use parser.{SyntaxParser}
+use set.{SyntaxSet}
+use steps.{SyntaxFirsts, SyntaxStep, firsts}
+
+/// Per token kind: the closer an opener pairs with (-1 for none), whether an opener's contents hold no break at their
+/// own depth, whether a line cannot end on the kind, whether a line can begin with it, and whether a deeper line
+/// beginning with it goes on with the line before (the offside rule).
+export type SyntaxLayout = { closers: List<int>, quiet: List<bool>, goes_on: List<bool>, begins: List<bool>, deepens: List<bool> }
+
+/// The layout `rules` over `lex` say: brackets, their quiet, and the tokens a line goes on after — none where the
+/// language marks no break, which has no line law to read.
+export fn layout_of(lex: SyntaxLexicon, rules: List<SyntaxStep>) -> SyntaxLayout {
+    if !lex.breaks.any(it) { return SyntaxLayout { closers: [], quiet: [], goes_on: [], begins: [], deepens: [] } }
+    let steps = rules.flat_map(it.within())
+    let depth = SyntaxDepth { lex: lex, rules: rules }
+    let candidates = steps.flat_map(depth.bracket)
+    let joiners = steps.flat_map(it.joiners())
+    let named = steps.map(it.token_id())
+    let written = counts([k! for k in named if k != null])
+    let opening = counts(candidates.map(it.open))
+    let shutting = counts(candidates.map(it.close))
+    let pairs = candidates
+        .filter((p) -> !joiners.contains(p.open) && written.get(p.open) == opening.get(p.open))
+    let closing = candidates.filter((p) -> written.get(p.close) == shutting.get(p.close))
+    let known = firsts(rules, lex.names.length)
+    let ends = rules.flat_map((r) -> known.ending(r, true))
+    let lines = steps.flat_map(it.lines(lex.breaks))
+    let hushed = pairs.filter((p) -> !depth.breaks_in(p.inner))
+    let after = rules.flat_map((r) -> depth.repeats_met(r, hushed))
+    SyntaxLayout {
+        closers: [pairs.find(it.open == k)?.close ?? -1 for k in 0..lex.names.length],
+        quiet: [pairs.filter(it.open == k).all((p) -> !depth.breaks_in(p.inner)) for k in 0..lex.names.length],
+        goes_on: [!closing.any(it.close == k) &&
+            (joiners.contains(k) || named.contains(k) && !ends.contains(k)) for k in 0..lex.names.length],
+        begins: [lines.is_empty() || lines.any(it.has(k)) for k in 0..lex.names.length],
+        deepens: [after.any(it.has(k)) for k in 0..lex.names.length],
+    }
+}
+
+/// A bracket: the literal that opens it, the one that closes it, and what stands between.
+type SyntaxBracket = { open: SyntaxTokenId, close: SyntaxTokenId, inner: List<SyntaxStep> }
+
+impl SyntaxFirsts {
+    /// The tokens a line can end on within `step`, `last` where nothing in its rule must follow `step`.
+    fn ending(step: SyntaxStep, last: bool) -> List<SyntaxTokenId> {
+        match step {
+            .Token(id) -> if last { [id] } else { [] },
+            .Rule(_, _) -> [],
+            .Seq(items, _follows) -> [k for i in 0..items.length for k in self.ending(items[i], last && items.drop(i + 1).all(self.can_be_empty))],
+            .Choice(branches, _firsts, _empty, _ordered, _decision) -> branches.flat_map((b) -> self.ending(b, last)),
+            .Label(_id, item) -> self.ending(item, last),
+            .Many(item, _first) or .Maybe(item, _first) -> self.ending(item, last),
+            .Sep(item, _first, _anchor, _ended) -> self.ending(item, last),
+            .Fold(operand, _rule, _tiers, _right, _joins) -> self.ending(operand, last),
+        }
+    }
+}
+
+/// A language's rules, read for brackets and for what stands at one depth: a bracket's own tokens, never its insides.
+type SyntaxDepth = { lex: SyntaxLexicon, rules: List<SyntaxStep> }
+
+impl SyntaxDepth {
+    /// The brackets `step` writes, if it is a sequence: each literal and the nearest literal before it, nothing between
+    /// them but steps that are no literal — `"(" args ")"` wherever it stands, `"{" … "}"` after `"grammar"`. Whether a
+    /// pair is a bracket the language keeps is the count of where its literals are written (`layout_of`).
+    fn bracket(step: SyntaxStep) -> List<SyntaxBracket> {
+        let items = match step.bare() { .Seq(items, _follows) -> items, _ -> [] }
+        let at = [i for i in 0..items.length if self.literal_at(items[i]) != null]
+        [SyntaxBracket {
+            open: items[at[n - 1]].token_id()!,
+            close: items[at[n]].token_id()!,
+            inner: items.drop(at[n - 1] + 1).take(at[n] - at[n - 1] - 1),
+        } for n in 1..at.length if items[at[n - 1]].token_id() != items[at[n]].token_id()]
+    }
+
+    /// The parts of `step` that stand at its own depth: a sequence's items outside every bracket it writes, any other
+    /// step's parts.
+    fn outside(step: SyntaxStep) -> List<SyntaxStep> {
+        let items = match step.bare() { .Seq(items, _follows) -> items, _ -> [] }
+        if items.is_empty() { return step.parts() }
+        let at = [i for i in 0..items.length if self.literal_at(items[i]) != null]
+        let inside = [i for n in 1..at.length if items[at[n - 1]].token_id() != items[at[n]].token_id() for i in at[n - 1] + 1..at[n]]
+        [items[i] for i in 0..items.length if !inside.contains(i)]
+    }
+
+    /// The first sets of the repetitions within `step` that stand right after a rule they go on from (`primary
+    /// postfix*`), where a line can meet them: never inside a bracket of `hushed`, whose contents hold no break — what
+    /// a deeper line may begin with and still be the line before.
+    fn repeats_met(step: SyntaxStep, hushed: List<SyntaxBracket>) -> List<SyntaxSet> {
+        let items = match step.bare() { .Seq(items, _follows) -> items, _ -> [] }
+        if items.is_empty() { return step.parts().flat_map((p) -> self.repeats_met(p, hushed)) }
+        let at = [i for i in 0..items.length if self.literal_at(items[i]) != null]
+        let inside = [i for n in 1..at.length if hushed.any(
+            (p) -> p.open == items[at[n - 1]].token_id() && p.close == items[at[n]].token_id(),
+        ) for i in at[n - 1] + 1..at[n]]
+        let met = [i for i in 0..items.length if !inside.contains(i)]
+        [f! for i in met if i > 0 for f in [items[i].repeat_first()] if f != null && items[i - 1].rule_id() != null]
+            .concat(met.flat_map((i) -> self.repeats_met(items[i], hushed)))
+    }
+
+    /// The literal `step` is; none for any other step.
+    fn literal_at(step: SyntaxStep) -> SyntaxTokenId? {
+        let k? = step.token_id() else { return null }
+        if self.lex.literal(k) { k } else { null }
+    }
+
+    /// Whether a break can stand among `items` at their own depth: through rules, never into a bracket.
+    fn breaks_in(items: List<SyntaxStep>) -> bool {
+        mut seen: List<int> = []
+        mut todo = items
+        while !todo.is_empty() {
+            let step = todo[0]
+            todo = todo.drop(1)
+            match step {
+                .Token(id) -> {
+                    if self.lex.breaks[id] { return true }
+                },
+                .Rule(id, _call) -> {
+                    if !seen.contains(id) {
+                        seen.push(id)
+                        todo = todo.concat([self.rules[id]])
+                    }
+                },
+                rest -> {
+                    if step.joiners().any(self.lex.breaks[it]) { return true }
+                    todo = todo.concat(self.outside(step))
+                },
+            }
+        }
+        false
+    }
+}
+
+impl SyntaxStep {
+    /// The first set of the list this step is where a break may separate it — the tokens a line can begin with there;
+    /// none for any other step.
+    fn lines(breaks: List<bool>) -> List<SyntaxSet> {
+        match self.bare() {
+            .Sep(_item, first, between, _ended) -> if between.members().any(breaks[it]) { [first] } else { [] },
+            _ -> [],
+        }
+    }
+
+    /// The first set of the repetition this step is; none for any other step.
+    fn repeat_first() -> SyntaxSet? {
+        match self.bare() { .Many(_item, first) -> first, _ -> null }
+    }
+}
+
+impl SyntaxParser {
+    /// `lexed`'s tokens of `text` as a parse reads them: each break the line law drops re-kinded as the language's first
+    /// trivia, its bytes kept, so the tree reads it as trivia and still prints every byte. A break ends a line where
+    /// the line can end there, and where the next line begins anew: its first token can begin a line, and it is no
+    /// deeper line going on with this one. Each line's indentation is its first token's column — the first line inside an
+    /// opener's too, though a header (`{ cx ->`) goes on past its break — and a closer returns to the line its opener
+    /// stood on.
+    fn laid_out(text: string, lexed: SyntaxLexed) -> SyntaxLaid {
+        let lex = self.lexicon
+        let quiet? = (0..lex.trivia.length).find(lex.trivia[it]) else { return self.signified(lexed) }
+        if !lex.breaks.any(it) { return self.signified(lexed) }
+        mut significant: List<int> = []
+        mut sig_kinds: List<SyntaxTokenId> = []
+        mut ends: List<int> = []
+        let b = text.bytes()
+        mut kinds: List<SyntaxTokenId> = []
+        mut open: List<SyntaxTokenId> = []
+        mut opened_at: List<int> = []
+        // LICENSED nullable.nullable_flag_local: a running fold, not a scan — the find_last per break it replaced measured slower
+        mut last: SyntaxTokenId? = null
+        mut fresh = false
+        mut line_indent = column(b, start_of(lexed, self.significant_after(lexed, -1) ?? 0))
+        for x, k in lexed.kinds.enumerate() {
+            let next = if lex.breaks[k] { self.significant_after(lexed, x) } else { null }
+            if next != null {
+                let at = column(b, start_of(lexed, next!))
+                while self.left_open(open, opened_at, at, last, lexed.kinds[next!]) {
+                    let _ = open.pop()
+                    line_indent = opened_at.pop()
+                }
+            }
+            let kept = !lex.trivia[k] &&
+                (!lex.breaks[k] ||
+                    self.ends_line(last, open) && self.begins_anew(lexed, next, b, line_indent))
+            if next != null && (kept || fresh && self.heads_line(last)) { line_indent = column(b, start_of(lexed, next!)) }
+            if lex.breaks[k] { fresh = false }
+            if kept && !open.is_empty() && self.layout.closers[open.last()!] == k {
+                let _ = open.pop()
+                line_indent = opened_at.pop()
+                fresh = false
+            }
+            if kept && self.layout.closers[k] >= 0 {
+                open.push(k)
+                opened_at.push(line_indent)
+                fresh = true
+            }
+            let laid = if lex.breaks[k] && !kept { quiet } else { k }
+            kinds.push(laid)
+            if !lex.trivia[laid] {
+                significant.push(x)
+                sig_kinds.push(laid)
+            }
+            if kept && lex.breaks[k] && open.is_empty() { ends.push(x) }
+            if kept { last = k }
+        }
+        SyntaxLaid {
+            lexed: lexed with { kinds: kinds },
+            significant: significant,
+            kinds: sig_kinds,
+            ends: ends,
+        }
+    }
+
+    /// `lexed` as it lies where no line law re-reads it: its significant tokens, and their kinds.
+    fn signified(lexed: SyntaxLexed) -> SyntaxLaid {
+        let significant = [i for i in 0..lexed.kinds.length if !self.lexicon.trivia[lexed.kinds[i]]]
+        SyntaxLaid {
+            lexed: lexed,
+            significant: significant,
+            kinds: significant.map(lexed.kinds[it]),
+        }
+    }
+
+    /// Whether a break ends a line after `last`, the last token that is not trivia: no quiet bracket is open, and `last`
+    /// is one a line ends on.
+    fn ends_line(last: SyntaxTokenId?, open: List<SyntaxTokenId>) -> bool {
+        let kind? = last else { return false }
+        let quiet = open.last() != null && self.layout.quiet[open.last()!]
+        !quiet && !self.lexicon.breaks[kind] && !self.layout.goes_on[kind]
+    }
+
+    /// Whether the quiet bracket innermost in `open` is left unclosed by the line beginning at column `at` with a `k`: a
+    /// keyword that begins a line, at or left of the line the bracket opened on, after a token a line can end on — so a
+    /// missing closer holds no line past the declaration after it.
+    fn left_open(
+        open: List<SyntaxTokenId>,
+        opened_at: List<int>,
+        at: int,
+        last: SyntaxTokenId?,
+        k: SyntaxTokenId,
+    ) -> bool {
+        let o? = open.last() else { return false }
+        let ended? = last else { return false }
+        self.layout.quiet[o] &&
+            at <= opened_at.last()! &&
+            self.lexicon.literal(k) &&
+            self.layout.begins[k] &&
+            !self.lexicon.breaks[ended] &&
+            !self.layout.goes_on[ended]
+    }
+
+    /// Whether `last`, the last token that is not trivia, ends a header of the first line inside an opener: the opener
+    /// itself, or a token the line goes on after (`{ cx ->`) — the line after it sets the indentation.
+    fn heads_line(last: SyntaxTokenId?) -> bool {
+        let kind? = last else { return false }
+        self.layout.closers[kind] >= 0 || self.layout.goes_on[kind]
+    }
+
+    /// Whether the line beginning at token `next` begins anew: nothing follows, or its first token can begin a line and
+    /// it is no deeper line going on with the one at `line_indent`.
+    fn begins_anew(lexed: SyntaxLexed, next: int?, b: Bytes, line_indent: int) -> bool {
+        let n? = next else { return true }
+        let k = lexed.kinds[n]
+        self.layout.begins[k] &&
+            !(self.layout.deepens[k] && column(b, start_of(lexed, n)) > line_indent)
+    }
+
+    /// The first token after `x` that is neither trivia nor a break; none where none is.
+    fn significant_after(lexed: SyntaxLexed, x: int) -> int? {
+        (x + 1..lexed.kinds.length)
+            .find(!self.lexicon.trivia[lexed.kinds[it]] && !self.lexicon.breaks[lexed.kinds[it]])
+    }
+}
+
+/// Where token `x` of `lexed` starts.
+fn start_of(lexed: SyntaxLexed, x: int) -> int { if x == 0 { 0 } else { lexed.ends[x - 1] } }
+
+/// The column of byte `at` in `b`: how many bytes stand between it and the line end before it.
+fn column(b: Bytes, at: int) -> int {
+    mut i = at
+    while i > 0 && b.at(i - 1) != 10 { i = i - 1 }
+    at - i
+}
+
+/// How many times each of `kinds` is in it.
+fn counts(kinds: List<SyntaxTokenId>) -> Map<SyntaxTokenId, int> {
+    mut n: Map<SyntaxTokenId, int> = {}
+    for k in kinds { n.set(k, (n.get(k) ?? 0) + 1) }
+    n
+}
+
+/// Tokens as the line law lays them: re-kinded where a break is quiet, with the place of each significant one — every
+/// token not trivia — and its kind, the run a parse reads.
+export type SyntaxLaid = {
+    lexed: SyntaxLexed,
+    significant: List<int>,
+    kinds: List<SyntaxTokenId>,
+    /// The place of each break the line law keeps where no bracket stands open: where one item ends and the next begins.
+    ends: List<int> = [],
+}

@@ -1,0 +1,349 @@
+// A package's file is named by its package and its path, never by where a checkout stands, so two checkouts ask one
+// question; the machine's file is named by its absolute path and stamped by the disk, so an edit is read again and only
+// what read it is worked out again.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.files.{EngineLocation, EnginePlace, dir_entries, file_octets, file_text}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.io.{
+    append_bytes,
+    link,
+    make_dirs,
+    removed_tree,
+    renamed,
+    this_process,
+    write_bytes,
+    write_text,
+}
+use @std.process.{cmd, tool}
+use @std.test.{same}
+use @std.time.{Clock, ms, now_ms, sleep}
+
+@Encoded
+type Text = { text: string }
+
+/// A file as an earlier binary named it: by its package and its path.
+@Encoded
+type FileBefore = { package: string, path: string }
+
+/// What an earlier binary asked a file question of, in a shape no location reads back as.
+@Encoded
+type Unreadable = { count: int }
+
+/// The query a file's text is asked by, as a store keeps it.
+const FILE_TEXT: string = "@std/engine file text"
+
+/// The question of the text at `at`, shouted.
+fn shout(at: EngineLocation) -> EngineAsk { EngineQuestion { query: "shout", arguments: at.saved() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "shout",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, arguments) -> Text {
+                text: "${file_text(EngineLocation.from_saved(arguments)!) ?? ""}!",
+            }
+                .saved(),
+        },
+    ]
+}
+
+/// This run's own directory, removed after each case.
+once fn run_base() -> string { "/tmp/avra-places-${this_process()}-${now_ms()}" }
+
+/// `text` written at `path`, in the directory `dir` made first.
+fn written(dir: string, path: string, text: string) {
+    let _ = make_dirs(dir)
+    let _ = write_text("${dir}/${path}", text)
+}
+
+/// Waits out the stamp's two seconds on the host's clock, the disk's, so a file just written is held by its stamp.
+fn settled() { sleep(ms(2100), Clock.Host) }
+
+/// What the engine in force worked out, said.
+fn worked() -> string { if ctx.engine.worked().is_empty() { "nothing" } else { ctx.engine.worked().join(", ") } }
+
+/// The file `src/x.txt` of the package `p` shouted by a new engine over `store`, `p` lying at `root` and pinned.
+fn checkout(store: EngineMemoryStore, root: string) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.place("p", root)
+    ctx.engine.pinned("p", "1.0")
+    "${Text.from_saved(asked(shout(EnginePlace.Package("p").at("src/x.txt"))))!.text}: ${worked()}"
+}
+
+/// The machine's files `h1.h` and `h2.h` in `dir` shouted by a new engine over `store`.
+fn headers(store: EngineMemoryStore, dir: string) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    let said = [Text.from_saved(asked(shout(EnginePlace.Machine.at("${dir}/${n}"))))!.text for n in ["h1.h", "h2.h"]]
+    "${said.join(" ")}: ${worked()}"
+}
+
+/// The file `src/x.txt` of the package `p` shouted by an earlier binary over `store`: its shout read the file through a
+/// question of the arguments `before`, under the file input's code then.
+fn shouted_before(store: EngineMemoryStore, before: Bytes) {
+    let earlier = Engine.opened(store, [])
+    earlier
+        .definitions
+        .put(
+            FILE_TEXT,
+            EngineDefinition {
+                query: FILE_TEXT,
+                body_print: code_print("1"),
+                input: true,
+                run: (_e, _arguments) -> Text { text: "apple" }.saved(),
+                stamp: (_e, _arguments) -> 1,
+            },
+        )
+    earlier
+        .definitions
+        .put(
+            "shout",
+            EngineDefinition {
+                query: "shout",
+                body_print: code_print("1"),
+                input: false,
+                run: (_e, _arguments) -> Text {
+                    text: "${Text.from_saved(asked(EngineQuestion { query: FILE_TEXT, arguments: before }.keyed()))!.text}!",
+                }
+                    .saved(),
+            },
+        )
+    ctx engine = earlier
+    let _ = asked(shout(EnginePlace.Package("p").at("src/x.txt")))
+}
+
+/// The same file shouted again by this binary over the store an earlier one kept, the package lying at `root`.
+fn shouted_now(store: EngineMemoryStore, root: string) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.place("p", root)
+    "${Text.from_saved(asked(shout(EnginePlace.Package("p").at("src/x.txt"))))!.text}: ${worked()}"
+}
+
+/// `verdict`, once every case's directory is gone.
+fn cleared(verdict: string) -> string {
+    let _ = removed_tree(run_base())
+    verdict
+}
+
+spec "files — places" {
+    then "a file read before its package is placed is read again once it is: placing it moves what read it" {
+        written("${run_base()}/late/src", "x.txt", "apple")
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let at = EnginePlace.Package("p").at("src/x.txt")
+        let before = Text.from_saved(asked(shout(at)))!.text
+        ctx.engine.place("p", "${run_base()}/late")
+        same(cleared("${before} ${Text.from_saved(asked(shout(at)))!.text}"), "! apple!")
+    }
+    then "a pinned package's file asked from two checkouts is one question: the second works out nothing" {
+        written("${run_base()}/one/src", "x.txt", "apple")
+        written("${run_base()}/two/src", "x.txt", "berry")
+        let store = memory_store()
+        let first = checkout(store, "${run_base()}/one")
+        same(
+            cleared("${first} | ${checkout(store, "${run_base()}/two")}"),
+            "apple!: shout, @std/engine file text | apple!: nothing",
+        )
+    }
+    then "a machine file edited is read again, and only what read it is worked out again" {
+        let dir = "${run_base()}/machine"
+        written(dir, "h1.h", "apple")
+        written(dir, "h2.h", "berry")
+        settled()
+        let store = memory_store()
+        let first = headers(store, dir)
+        written(dir, "h1.h", "apricot")
+        settled()
+        same(
+            cleared("${first} | ${headers(store, dir)}"),
+            "apple! berry!: shout, @std/engine file text, shout, @std/engine file text | apricot! berry!: @std/engine file text, shout",
+        )
+    }
+}
+
+spec "files — a store an earlier binary kept" {
+    then "a file question whose arguments no longer read back is asked fresh, never decoded" {
+        written("${run_base()}/unread/src", "x.txt", "berry")
+        let store = memory_store()
+        shouted_before(store, Unreadable { count: 3 }.saved())
+        same(
+            cleared(shouted_now(store, "${run_base()}/unread")),
+            "berry!: shout, @std/engine file text",
+        )
+    }
+    then "a file question of another shape is never read as one of this shape" {
+        written("${run_base()}/misread/src", "x.txt", "berry")
+        let store = memory_store()
+        shouted_before(store, FileBefore { package: "p", path: "src/x.txt" }.saved())
+        same(
+            cleared(shouted_now(store, "${run_base()}/misread")),
+            "berry!: shout, @std/engine file text",
+        )
+    }
+}
+
+/// The text of `src/x.txt` in the package `name` lying at `root`, read by a new engine over `store`, and what it worked.
+fn read_in(store: EngineMemoryStore, name: string, root: string) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.place(name, root)
+    "${file_text(EnginePlace.Package(name).at("src/x.txt")) ?? "none"}: ${worked()}"
+}
+
+/// The text at `path` in the package `p` lying at `root`, read by a new engine.
+fn package_text(root: string, path: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.place("p", root)
+    file_text(EnginePlace.Package("p").at(path)) ?? "none"
+}
+
+spec "places — attacks" {
+    then "a package's file and the machine's file at the same path are two questions, each read" {
+        let root = "${run_base()}/both"
+        written("${root}/src", "x.txt", "apple")
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.place("p", root)
+        let package = file_text(EnginePlace.Package("p").at("src/x.txt")) ?? "none"
+        let machine = file_text(EnginePlace.Machine.at("${root}/src/x.txt")) ?? "none"
+        same(
+            cleared("${package} ${machine}: ${worked()}"),
+            "apple apple: @std/engine file text, @std/engine file text",
+        )
+    }
+    then "a package renamed is another package: its file is asked again under the new name" {
+        let root = "${run_base()}/renamed"
+        written("${root}/src", "x.txt", "apple")
+        let store = memory_store()
+        let first = read_in(store, "p", root)
+        same(
+            cleared("${first} | ${read_in(store, "q", root)}"),
+            "apple: @std/engine file text | apple: @std/engine file text",
+        )
+    }
+    then "an unpinned checkout moved to where another text lies is read there, never served from where it stood" {
+        written("${run_base()}/one/src", "x.txt", "apple")
+        written("${run_base()}/two/src", "x.txt", "berry")
+        let store = memory_store()
+        let first = read_in(store, "p", "${run_base()}/one")
+        same(
+            cleared("${first} | ${read_in(store, "p", "${run_base()}/two")}"),
+            "apple: @std/engine file text | berry: @std/engine file text",
+        )
+    }
+    then "a file known by two names is one file: an edit in place through one name is read through the other" {
+        let root = "${run_base()}/linked"
+        written("${root}/src", "x.txt", "apple")
+        let _ = link("${root}/src/x.txt", "${root}/src/y.txt")
+        settled()
+        let store = memory_store()
+        let first = read_in(store, "p", root)
+        let _ = append_bytes("${root}/src/y.txt", "cot".bytes())
+        settled()
+        same(
+            cleared("${first} | ${read_in(store, "p", root)}"),
+            "apple: @std/engine file text | applecot: @std/engine file text",
+        )
+    }
+    then "a checkout renamed where it stands is read where it moved to" {
+        written("${run_base()}/before/src", "x.txt", "apple")
+        settled()
+        let store = memory_store()
+        let first = read_in(store, "p", "${run_base()}/before")
+        let _ = renamed("${run_base()}/before", "${run_base()}/after")
+        written("${run_base()}/after/src", "x.txt", "berry")
+        settled()
+        same(
+            cleared("${first} | ${read_in(store, "p", "${run_base()}/after")}"),
+            "apple: @std/engine file text | berry: @std/engine file text",
+        )
+    }
+    then "a package's path never climbs out of its root" {
+        written(run_base(), "outside.txt", "secret")
+        written("${run_base()}/climb/src", "x.txt", "apple")
+        same(cleared(package_text("${run_base()}/climb", "../outside.txt")), "none")
+    }
+    then "a package stands in one directory, however it is spelled or linked to" {
+        written("${run_base()}/spelled/src", "x.txt", "apple")
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let made = linked("${run_base()}/spelled", "${run_base()}/linked")
+        let lies = (at: string) -> {
+            ctx.engine.place("p", "${run_base()}/${at}")
+            ctx.engine.on_disk(EnginePlace.Package("p").at("src/x.txt")) ?? "none"
+        }
+        let plain = lies("spelled")
+        made &&
+            plain.ends_with("/spelled/src/x.txt") &&
+            lies("spelled/src/..") == plain &&
+            lies("linked") == plain
+    }
+    then "a directory above a package is told from where the package stands, and nothing climbs from it" {
+        written("${run_base()}/one/shared", "x.txt", "apple")
+        written("${run_base()}/two/shared", "x.txt", "berry")
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let above = EnginePlace.Above("p", 1)
+        ctx.engine.place("p", "${run_base()}/one/lib")
+        let first = file_text(above.at("shared/x.txt")) ?? "none"
+        ctx.engine.place("p", "${run_base()}/two/lib")
+        let second = file_text(above.at("shared/x.txt")) ?? "none"
+        let beyond = file_text(above.at("../two/shared/x.txt")) ?? "none"
+        let past = file_text(EnginePlace.Above("p", 90).at("x.txt")) ?? "none"
+        same("${first} ${second} ${beyond} ${past}", "apple berry none none")
+    }
+    then "an empty path names the package's root: no text, its entries listed" {
+        let root = "${run_base()}/rooted"
+        written("${root}/src", "x.txt", "apple")
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.place("p", root)
+        let text = file_text(EnginePlace.Package("p").at("")) ?? "none"
+        let names = (dir_entries(EnginePlace.Package("p").at("")) ?? []).map(it.name).join(",")
+        same(cleared("${text} ${names}"), "none src")
+    }
+    then "the machine's empty path and a relative one name no file" {
+        let empty = file_text(EnginePlace.Machine.at("")) ?? "none"
+        let relative = file_text(EnginePlace.Machine.at("avra.toml")) ?? "none"
+        same("${empty} ${relative}", "none none")
+    }
+    then "a file deleted after it was read is read as gone, never served from what was kept" {
+        let root = "${run_base()}/deleted"
+        written("${root}/src", "x.txt", "apple")
+        settled()
+        let store = memory_store()
+        let first = read_in(store, "p", root)
+        let _ = removed_tree("${root}/src/x.txt")
+        same(
+            cleared("${first} | ${read_in(store, "p", root)}"),
+            "apple: @std/engine file text | none: @std/engine file text",
+        )
+    }
+}
+
+/// The octets of the machine's file `bin` in `dir`, as a new engine over `store` reads them.
+fn octets_read(store: EngineMemoryStore, dir: string) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    let at = EnginePlace.Machine.at("${dir}/bin")
+    "${file_octets(at)?.length ?? -1} ${file_text(at) ?? "none"}: ${worked()}"
+}
+
+spec "files — octets" {
+    then "a file that is no text is read whole, its text none, and an edit of it is read again" {
+        let dir = "${run_base()}/octets"
+        let _ = make_dirs(dir)
+        let _ = write_bytes("${dir}/bin", [104, 255, 105].bytes()!)
+        settled()
+        let store = memory_store()
+        let first = octets_read(store, dir)
+        let _ = write_bytes("${dir}/bin", [104, 254, 105, 33].bytes()!)
+        settled()
+        same(
+            cleared("${first} | ${octets_read(store, dir)}"),
+            "3 none: @std/engine file octets, @std/engine file text | 4 none: @std/engine file octets, @std/engine file text",
+        )
+    }
+}
+
+/// Whether a link to the directory `to` was made at `at`.
+fn linked(to: string, at: string) -> bool {
+    match tool("ln") { .Ok(ln) -> cmd(ln, ["-s", to, at]).outcome() is .Ok, .Err(_) -> false }
+}

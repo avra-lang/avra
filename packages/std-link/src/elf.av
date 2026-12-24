@@ -1,0 +1,78 @@
+//! THE SYMBOLS OF AN ELF FILE, read from its symbol table: ELF's loader gives every name to the first library that defines
+//! it, so what moved needs no table of its own to stand in place of what stood, only to be loaded first.
+use octets.{begins, c_string, read_little}
+use symbols.{ObjectSymbols}
+
+/// Whether `object` is a 64-bit ELF file, its least octet first.
+export fn is_elf(object: Bytes) -> bool { begins(object, MAGIC, HEADER) }
+
+const MAGIC: List<int> = [127, 69, 76, 70, 2, 1]
+
+/// The external symbols of the 64-bit ELF `file`: those it gives a loader where it is a library, else those of its symbol
+/// table; none where it holds neither or is no such file.
+export fn elf_symbols(file: Bytes) -> ObjectSymbols? {
+    if !is_elf(file) { return null }
+    let held? = section_of(file, SYMBOLS_LOADED) ?? section_of(file, SYMBOLS) else { return null }
+    let strings = read_little(file, section_at(file, read_little(file, held + LINK, 4)) + OFFSET, 8)
+    let from = read_little(file, held + OFFSET, 8)
+    let count = read_little(file, held + SIZE, 8) / SYMBOL
+    if from + count * SYMBOL > file.length { return null }
+    mut defined: List<string> = []
+    mut needed: List<string> = []
+    for i in 1..count {
+        let entry = from + i * SYMBOL
+        let binding = file.at(entry + 4) >> 4
+        if binding == LOCAL { continue }
+        let here = read_little(file, entry + 6, 2) != UNDEFINED
+        // a weak name nothing defines is no name wanted
+        if !here && binding == WEAK { continue }
+        let name = c_string(file, strings + read_little(file, entry, 4))
+        if here { defined.push(name) } else { needed.push(name) }
+    }
+    ObjectSymbols { defined: defined, needed: needed }
+}
+
+/// Where the header of `file`'s first section of the kind `kind` lies; none where it has none.
+fn section_of(file: Bytes, kind: int) -> int? {
+    let count = read_little(file, SECTIONS_COUNTED, 2)
+    // a file of more sections than that says how many in its first one's size
+    let all = if count == 0 { read_little(file, section_at(file, 0) + SIZE, 8) } else { count }
+    if section_at(file, all) > file.length { return null }
+    let at? = (0..all).find((i) -> read_little(file, section_at(file, i) + KIND, 4) == kind) else { return null }
+    section_at(file, at)
+}
+
+/// Where the header of `file`'s section `i` lies.
+fn section_at(file: Bytes, i: int) -> int { read_little(file, SECTIONS, 8) + i * SECTION }
+
+/// How long each part is, in octets.
+const HEADER: int = 64
+
+const SECTION: int = 64
+
+const SYMBOL: int = 24
+
+/// Where the file's header says its sections' headers lie, and how many there are.
+const SECTIONS: int = 40
+
+const SECTIONS_COUNTED: int = 60
+
+/// Where a section's header says its kind, where it lies, how long it is, and which section holds its names.
+const KIND: int = 4
+
+const OFFSET: int = 24
+
+const SIZE: int = 32
+
+const LINK: int = 40
+
+// What the format calls each part.
+const SYMBOLS: int = 2
+
+const SYMBOLS_LOADED: int = 11
+
+const LOCAL: int = 0
+
+const WEAK: int = 2
+
+const UNDEFINED: int = 0

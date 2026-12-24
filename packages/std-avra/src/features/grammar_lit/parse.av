@@ -1,0 +1,817 @@
+//! The grammar literal's DSL body read into a `@std.grammar.Grammar` while the compiler runs.
+//! This is the compiler's own reader for the notation, kept free of the grammar engine's generic
+//! builders so the new compiler can lower it. Tokenization, layout and builders mirror
+//! `@std/grammar`'s engine: a newline separates rules only at `NAME =`, never inside `(` or `[`,
+//! and never after an operator that wants a right side.
+use @std.grammar.{
+    Alt,
+    Assoc,
+    Build,
+    Expect,
+    Fixed,
+    Grammar,
+    Item,
+    Operators,
+    Prim,
+    Recover,
+    Rep,
+    Rule,
+    Seq,
+    Suffix,
+    Term,
+    Tier,
+    operators_of,
+}
+
+enum GlKind { Name, Num, Text, Op, Mark, Break, End, Bad }
+
+type GlToken = { kind: GlKind, text: string, lo: int, hi: int }
+
+type GlCursor = { tokens: List<GlToken>, at: Cell<int> }
+
+enum GlAnnot {
+    Expect(string, string)
+    Recover(string)
+    Head(string)
+    Trailer(string)
+    Fold(string)
+    Alias
+    Operators(List<Tier>)
+}
+
+type GlArg = { name: string, term: Term? }
+
+fn gl_is_alpha(code: int) -> bool {
+    code >= 65 && code <= 90 || code >= 97 && code <= 122 || code == 95
+}
+
+fn gl_is_digit(code: int) -> bool {
+    code >= 48 && code <= 57
+}
+
+fn gl_name_cont(code: int) -> bool { gl_is_alpha(code) || gl_is_digit(code) }
+
+fn gl_space(code: int) -> bool {
+    code == 32 || code == 9 || code == 13
+}
+
+/// The string an escape names; null where the escape is not one and keeps its backslash.
+fn gl_unescaped(c: string) -> string? {
+    match c {
+        "n" -> "\n",
+        "r" -> "\r",
+        "t" -> "\t",
+        "\"" -> "\"",
+        "\\" -> "\\",
+        "$" -> "$",
+        _ -> null,
+    }
+}
+
+/// The two-character operator at a pair of character codes, before either single-character op.
+fn gl_two_char(a: int, b: int) -> string? {
+    if a == 45 && b == 62 { return "->" }
+    if a == 61 && b == 61 { return "==" }
+    if a == 46 && b == 46 { return ".." }
+    if a == 33 && b == 61 { return "!=" }
+    if a == 60 && b == 61 { return "<=" }
+    if a == 62 && b == 61 { return ">=" }
+    if a == 38 && b == 38 { return "&&" }
+    if a == 60 && b == 60 { return "<<" }
+    if a == 124 && b == 124 { return "||" }
+    if a == 124 && b == 62 { return "|>" }
+    if a == 63 && b == 63 { return "??" }
+    if a == 63 && b == 46 { return "?." }
+    null
+}
+
+/// One single-character operator by its character code.
+fn gl_single_op(c: int) -> string? {
+    match c {
+        61 -> "=",
+        124 -> "|",
+        40 -> "(",
+        41 -> ")",
+        42 -> "*",
+        43 -> "+",
+        63 -> "?",
+        58 -> ":",
+        44 -> ",",
+        45 -> "-",
+        60 -> "<",
+        62 -> ">",
+        123 -> "{",
+        125 -> "}",
+        47 -> "/",
+        37 -> "%",
+        33 -> "!",
+        91 -> "[",
+        93 -> "]",
+        46 -> ".",
+        38 -> "&",
+        94 -> "^",
+        126 -> "~",
+        _ -> null,
+    }
+}
+
+/// Every token of the grammar DSL, with a Break at every newline before layout is settled.
+fn gl_scan(source: string) -> List<GlToken> {
+    mut out: List<GlToken> = []
+    let n = source.length
+    mut i = 0
+    while i < n {
+        let c = source.char_code(i)
+        if c == 10 {
+            out.push(GlToken { kind: .Break, text: "", lo: i, hi: i + 1 })
+            i = i + 1
+            continue
+        }
+        if gl_space(c) {
+            i = i + 1
+            continue
+        }
+        if c == 47 && i + 1 < n && source.char_code(i + 1) == 47 {
+            while i < n && source.char_code(i) != 10 { i = i + 1 }
+            continue
+        }
+        if c == 34 {
+            let start = i
+            i = i + 1
+            mut text = ""
+            mut closed = false
+            while i < n {
+                let d = source.char_code(i)
+                if d == 10 { break }
+                if d == 34 {
+                    i = i + 1
+                    closed = true
+                    break
+                }
+                if d == 92 && i + 1 < n {
+                    let e = source.substring(i + 1, i + 2)
+                    let u = gl_unescaped(e)
+                    text = text + (if u == null { "\\" + e } else { u! })
+                    i = i + 2
+                } else {
+                    text = text + source.substring(i, i + 1)
+                    i = i + 1
+                }
+            }
+            if !closed {
+                out.push(GlToken { kind: .Bad, text: "unterminated string", lo: start, hi: i })
+                return out
+            }
+            out.push(GlToken { kind: .Text, text: text, lo: start, hi: i })
+            continue
+        }
+        if c == 64 {
+            let start = i
+            mut j = i + 1
+            while j < n && gl_name_cont(source.char_code(j)) { j = j + 1 }
+            if j == i + 1 {
+                out.push(GlToken { kind: .Bad, text: "@", lo: i, hi: j })
+                return out
+            }
+            out.push(GlToken { kind: .Mark, text: source.substring(i, j), lo: i, hi: j })
+            i = j
+            continue
+        }
+        if gl_is_alpha(c) {
+            let start = i
+            mut j = i + 1
+            while j < n && gl_name_cont(source.char_code(j)) { j = j + 1 }
+            out.push(GlToken { kind: .Name, text: source.substring(i, j), lo: i, hi: j })
+            i = j
+            continue
+        }
+        if gl_is_digit(c) {
+            let start = i
+            mut j = i + 1
+            while j < n && gl_is_digit(source.char_code(j)) { j = j + 1 }
+            if j + 1 < n && source.char_code(j) == 46 && gl_is_digit(source.char_code(j + 1)) {
+                j = j + 1
+                while j < n && gl_is_digit(source.char_code(j)) { j = j + 1 }
+            }
+            out.push(GlToken { kind: .Num, text: source.substring(i, j), lo: i, hi: j })
+            i = j
+            continue
+        }
+        if i + 1 < n {
+            let pair = gl_two_char(c, source.char_code(i + 1))
+            if pair != null {
+                out.push(GlToken { kind: .Op, text: pair!, lo: i, hi: i + 2 })
+                i = i + 2
+                continue
+            }
+        }
+        let single = gl_single_op(c)
+        if single == null {
+            out.push(GlToken { kind: .Bad, text: source.substring(i, i + 1), lo: i, hi: i + 1 })
+            return out
+        }
+        out.push(GlToken { kind: .Op, text: single!, lo: i, hi: i + 1 })
+        i = i + 1
+    }
+    out
+}
+
+/// Whether the token at `j` opens a rule: `NAME =`.
+fn gl_rule_boundary(tokens: List<GlToken>, j: int) -> bool {
+    if j >= tokens.length { return true }
+    if tokens[j].kind != .Name { return false }
+    if j + 1 >= tokens.length { return false }
+    tokens[j + 1].kind == .Op && tokens[j + 1].text == "="
+}
+
+/// What an operator does to the brackets open around it: 1 opens, -1 closes, 0 neither.
+fn gl_bracket_of(t: GlToken) -> int {
+    if t.kind != .Op || t.text.length != 1 { return 0 }
+    match t.text {
+        "(" or "[" or OPEN_BRACE -> 1,
+        ")" or "]" or CLOSE_BRACE -> 0 - 1,
+        _ -> 0,
+    }
+}
+
+/// `{`: a text pattern of it alone would spell a format's unclosed hole.
+const OPEN_BRACE: string = "{"
+
+/// `}`: a text pattern of it alone would spell a format's stray brace.
+const CLOSE_BRACE: string = "}"
+
+/// Whether a line break separates here: outside every bracket, or directly inside a brace.
+fn gl_separates(open: List<bool>) -> bool {
+    if open.is_empty() { return true }
+    open.last()!
+}
+
+/// Whether a token leaves its line waiting for a right side.
+fn gl_continues(t: GlToken) -> bool {
+    if t.kind == .Name { return t.text == "or" }
+    if t.kind != .Op { return false }
+    match t.text {
+        "+" or "-" or "*" or "/" or "%" or "==" or "!=" or "<" or "<=" or ">=" or "&&" or "||" or "??" or "|>" or "=" or "->" or "," -> true,
+        _ -> false,
+    }
+}
+
+/// Whether the next line continues this one by how it begins.
+fn gl_continued_by(
+    tokens: List<GlToken>,
+    j: int,
+    deeper: bool,
+    last: GlToken,
+) -> bool {
+    if j >= tokens.length { return false }
+    let next = tokens[j]
+    if next.kind == .Name && (next.text == "else" || next.text == "or" || next.text == "with") {
+        return true
+    }
+    let chain = next.kind == .Op && next.text == "." && j + 1 < tokens.length &&
+        tokens[j + 1].kind == .Name
+    chain && deeper && !(last.kind == .Op && (last.text == "{" || last.text == ","))
+}
+
+/// The token stream with breaks only where a rule ends.
+fn gl_tokens(source: string) -> List<GlToken> {
+    let raw = gl_scan(source)
+    mut out: List<GlToken> = []
+    mut open: List<bool> = []
+    mut opened_at: List<int> = []
+    mut line_indent = 0
+    mut i = 0
+    while i < raw.length {
+        let t = raw[i]
+        if t.kind == .Break {
+            mut j = i + 1
+            while j < raw.length && raw[j].kind == .Break { j = j + 1 }
+            let next_indent = if j < raw.length { raw[j].lo - raw[j - 1].hi } else { 0 }
+            if gl_rule_boundary(raw, j) && !out.is_empty() && gl_separates(open) &&
+                !gl_continues(out.last()!) &&
+                !gl_continued_by(raw, j, next_indent > line_indent, out.last()!) {
+                out.push(t)
+                line_indent = next_indent
+            }
+            i = j
+        } else {
+            let bracket = gl_bracket_of(t)
+            if bracket > 0 {
+                opened_at.push(line_indent)
+                open.push(t.text == "{")
+            }
+            if bracket < 0 && !opened_at.is_empty() {
+                line_indent = opened_at.last()!
+                opened_at = opened_at.slice(0, opened_at.length - 1)
+            }
+            if bracket < 0 && !open.is_empty() { let _ = open.pop() }
+            out.push(t)
+            i = i + 1
+        }
+    }
+    out.push(GlToken { kind: .End, text: "", lo: 0, hi: 0 })
+    out
+}
+
+fn gl_peek(c: GlCursor) -> GlToken { c.tokens[c.at.get()] }
+fn gl_next(c: GlCursor) -> GlToken {
+    let at = c.at.get()
+    if at + 1 < c.tokens.length { c.tokens[at + 1] } else { c.tokens[at] }
+}
+fn gl_bump(c: GlCursor) -> GlToken {
+    let t = gl_peek(c)
+    if c.at.get() + 1 < c.tokens.length { c.at.set(c.at.get() + 1) }
+    t
+}
+fn gl_ends_text(c: GlCursor, text: string) -> bool {
+    let t = gl_peek(c)
+    (t.kind == .Op || t.kind == .Name) && t.text == text
+}
+fn gl_eat(c: GlCursor, text: string) -> bool {
+    if gl_ends_text(c, text) {
+        let _ = gl_bump(c)
+        return true
+    }
+    false
+}
+fn gl_op_is(c: GlCursor, text: string) -> bool {
+    let t = gl_peek(c)
+    t.kind == .Op && t.text == text
+}
+
+fn gl_terminal_name(s: string) -> bool {
+    if s.is_empty() || s.char_code(0) == 95 { return false }
+    for i in 0..s.length {
+        let code = s.char_code(i)
+        if !(code >= 65 && code <= 90 || code == 95 || gl_is_digit(code)) { return false }
+    }
+    true
+}
+
+fn gl_primary(c: GlCursor) -> Prim? {
+    let t = gl_peek(c)
+    match t.kind {
+        .Text -> {
+            let _ = gl_bump(c)
+            Prim.Lit(t.text)
+        },
+        .Name -> {
+            if t.text == "not" && gl_next(c).kind == .Op && gl_next(c).text == "(" {
+                let _ = gl_bump(c)
+                let _ = gl_bump(c)
+                let inner? = gl_primary(c) else { return null }
+                if !gl_eat(c, ")") { return null }
+                Prim.NotChar(inner)
+            } else {
+                let _ = gl_bump(c)
+                if gl_terminal_name(t.text) { Prim.Named(t.text) } else { Prim.Ref(t.text) }
+            }
+        },
+        .Op -> {
+            if t.text != "(" { return null }
+            let _ = gl_bump(c)
+            let inner? = gl_alt(c) else { return null }
+            if !gl_eat(c, ")") { return null }
+            Prim.Group(inner)
+        },
+        .Num or .Mark or .Break or .End or .Bad -> null,
+    }
+}
+
+fn gl_rep(c: GlCursor) -> Rep {
+    if gl_eat(c, "*") { return Rep.Star }
+    if gl_eat(c, "+") { return Rep.Plus }
+    if gl_eat(c, "?") { return Rep.Opt }
+    Rep.One
+}
+
+fn gl_item(c: GlCursor) -> Item? {
+    mut label: string? = null
+    if gl_peek(c).kind == .Name && gl_next(c).kind == .Op && gl_next(c).text == ":" {
+        label = gl_bump(c).text
+        let _ = gl_bump(c)
+    }
+    let prim? = gl_primary(c) else { return null }
+    let rep = gl_rep(c)
+    Item {
+        label: label,
+        prim: prim,
+        rep: rep,
+        expect: null,
+        head: false,
+        trailer: false,
+        listed: false,
+        slot: 0 - 1,
+        label_slot: 0 - 1,
+    }
+}
+
+fn gl_is_item_start(t: GlToken) -> bool {
+    match t.kind {
+        .Name or .Text -> true,
+        .Op -> t.text == "(",
+        .Num or .Mark or .Break or .End or .Bad -> false,
+    }
+}
+
+fn gl_start_annot(c: GlCursor) -> bool { gl_peek(c).kind == .Mark }
+
+/// Builds a term written for a payload: a node in place, or the words a branch states.
+fn gl_term(c: GlCursor) -> Term? {
+    let t = gl_peek(c)
+    if t.kind == .Text || t.kind == .Num {
+        let _ = gl_bump(c)
+        return Term.Text(t.text)
+    }
+    if t.kind == .Op && t.text == "[" {
+        let _ = gl_bump(c)
+        mut items: List<Term> = []
+        if !(gl_peek(c).kind == .Op && gl_peek(c).text == "]") {
+            let first? = gl_term(c) else { return null }
+            items.push(first)
+            while gl_eat(c, ",") {
+                if gl_peek(c).kind == .Op && gl_peek(c).text == "]" { break }
+                let next? = gl_term(c) else { return null }
+                items.push(next)
+            }
+        }
+        if !gl_eat(c, "]") { return null }
+        return Term.List(items)
+    }
+    let b? = gl_build(c) else { return null }
+    return match b {
+        .Var(name) -> Term.Text(name),
+        .Node(_, _, _, _) -> Term.Node(b),
+        .Call(_, _) or .Computed(_, _, _, _) -> null,
+    }
+}
+
+fn gl_build_arg(c: GlCursor) -> GlArg? {
+    let n = gl_peek(c)
+    if n.kind != .Name { return null }
+    let _ = gl_bump(c)
+    mut term: Term? = null
+    if gl_eat(c, "=") {
+        let t? = gl_term(c) else { return null }
+        term = t
+    }
+    GlArg { name: n.text, term: term }
+}
+
+fn gl_fixed_args(args: List<GlArg>) -> List<Fixed>? {
+    mut out: List<Fixed> = []
+    for a in args {
+        let t? = a.term else { return null }
+        match t {
+            .Text(text) -> out.push(Fixed { name: a.name, text: text, term: null }),
+            .Node(b) -> out.push(Fixed { name: a.name, text: "", term: Term.Node(b) }),
+            .List(xs) -> out.push(Fixed { name: a.name, text: "", term: Term.List(xs) }),
+        }
+    }
+    out
+}
+
+fn gl_label_args(args: List<GlArg>) -> List<string>? {
+    mut out: List<string> = []
+    for a in args {
+        if a.term != null { return null }
+        out.push(a.name)
+    }
+    out
+}
+
+/// `NAME ( "." NAME )? ( "(" args ")" )? ( "by" NAME )?`
+fn gl_build(c: GlCursor) -> Build? {
+    let n = gl_peek(c)
+    if n.kind != .Name { return null }
+    let _ = gl_bump(c)
+    let name = n.text
+    mut variant: string? = null
+    if gl_eat(c, ".") {
+        let v = gl_peek(c)
+        if v.kind != .Name { return null }
+        let _ = gl_bump(c)
+        variant = v.text
+    }
+    let has_lp = gl_eat(c, "(")
+    mut args: List<GlArg> = []
+    if has_lp {
+        if !(gl_peek(c).kind == .Op && gl_peek(c).text == ")") {
+            let first? = gl_build_arg(c) else { return null }
+            args.push(first)
+            while gl_eat(c, ",") {
+                if gl_peek(c).kind == .Op && gl_peek(c).text == ")" { break }
+                let next? = gl_build_arg(c) else { return null }
+                args.push(next)
+            }
+        }
+        if !gl_eat(c, ")") { return null }
+    }
+    mut by: string? = null
+    if gl_eat(c, "by") {
+        let b = gl_peek(c)
+        if b.kind != .Name { return null }
+        let _ = gl_bump(c)
+        by = b.text
+    }
+    if by != null {
+        if variant == null || !args.is_empty() { return null }
+        return Build.Computed(name, variant!, by!, null)
+    }
+    if variant != null {
+        let fixed? = gl_fixed_args(args) else { return null }
+        return Build.Node(name, variant!, fixed, null)
+    }
+    if !has_lp { return Build.Var(name) }
+    let labels? = gl_label_args(args) else { return null }
+    Build.Call(name, labels)
+}
+
+fn gl_word_start(c: GlCursor) -> bool {
+    let t = gl_peek(c)
+    t.kind == .Text || t.kind == .Op && t.text == "("
+}
+
+/// `STRING | "(" STRING+ ")"` — one operator's adjacent tokens.
+fn gl_word(c: GlCursor) -> List<string>? {
+    let t = gl_peek(c)
+    if t.kind == .Text {
+        let _ = gl_bump(c)
+        return [t.text]
+    }
+    if t.kind != .Op || t.text != "(" { return null }
+    let _ = gl_bump(c)
+    mut out: List<string> = []
+    while gl_peek(c).kind == .Text {
+        out.push(gl_bump(c).text)
+    }
+    if out.is_empty() || !gl_eat(c, ")") { return null }
+    out
+}
+
+fn gl_tier(c: GlCursor) -> Tier? {
+    let at = gl_peek(c)
+    if at.kind != .Name { return null }
+    let assoc = if at.text == "left" { Assoc.Left } else if at.text == "none" { Assoc.Single } else { return null }
+    let _ = gl_bump(c)
+    mut words: List<List<string>> = []
+    while gl_word_start(c) {
+        let w? = gl_word(c) else { return null }
+        words.push(w)
+    }
+    if words.is_empty() { return null }
+    mut build: Build? = null
+    if gl_eat(c, "->") {
+        let b? = gl_build(c) else { return null }
+        build = b
+    }
+    mut suffixes: List<Suffix> = []
+    while true {
+        let s = gl_peek(c)
+        if !(s.kind == .Name && s.text == "suffix") { break }
+        let _ = gl_bump(c)
+        let w = gl_peek(c)
+        if w.kind != .Text { return null }
+        let _ = gl_bump(c)
+        let r = gl_peek(c)
+        if r.kind != .Name { return null }
+        let _ = gl_bump(c)
+        mut sb: Build? = null
+        if gl_eat(c, "->") {
+            let b? = gl_build(c) else { return null }
+            sb = b
+        }
+        suffixes.push(Suffix { word: w.text, rule: r.text, build: sb })
+    }
+    Tier { assoc: assoc, words: words, suffixes: suffixes, build: build }
+}
+
+fn gl_annot(c: GlCursor) -> GlAnnot? {
+    let m = gl_bump(c)
+    if m.kind != .Mark { return null }
+    if m.text == "@expect" {
+        if !gl_eat(c, "(") { return null }
+        let tok = gl_peek(c)
+        if tok.kind != .Text { return null }
+        let _ = gl_bump(c)
+        if !gl_eat(c, ",") { return null }
+        let msg = gl_peek(c)
+        if msg.kind != .Text { return null }
+        let _ = gl_bump(c)
+        if !gl_eat(c, ")") { return null }
+        return GlAnnot.Expect(tok.text, msg.text)
+    }
+    if m.text == "@recover" {
+        if !gl_eat(c, "(") || !gl_eat(c, "sync_to") || !gl_eat(c, ":") { return null }
+        let target = gl_peek(c)
+        if target.kind != .Text { return null }
+        let _ = gl_bump(c)
+        if !gl_eat(c, ")") { return null }
+        return GlAnnot.Recover(target.text)
+    }
+    if m.text == "@head" || m.text == "@trailer" || m.text == "@fold" {
+        if !gl_eat(c, "(") { return null }
+        let label = gl_peek(c)
+        if label.kind != .Name { return null }
+        let _ = gl_bump(c)
+        if !gl_eat(c, ")") { return null }
+        if m.text == "@head" { return GlAnnot.Head(label.text) }
+        if m.text == "@trailer" { return GlAnnot.Trailer(label.text) }
+        return GlAnnot.Fold(label.text)
+    }
+    if m.text == "@alias" { return GlAnnot.Alias }
+    if m.text == "@operators" {
+        if !gl_eat(c, "{") { return null }
+        mut tiers: List<Tier> = []
+        while !(gl_peek(c).kind == .Op && gl_peek(c).text == "}") {
+            if gl_peek(c).kind == .End { return null }
+            let t? = gl_tier(c) else { return null }
+            tiers.push(t)
+        }
+        if tiers.is_empty() || !gl_eat(c, "}") { return null }
+        return GlAnnot.Operators(tiers)
+    }
+    null
+}
+
+fn gl_annots(c: GlCursor) -> List<GlAnnot>? {
+    mut out: List<GlAnnot> = []
+    while gl_start_annot(c) {
+        let a? = gl_annot(c) else { return null }
+        out.push(a)
+    }
+    out
+}
+
+fn gl_token_name(p: Prim) -> string? {
+    match p {
+        .Lit(text) -> text,
+        .Named(text) -> text,
+        .Ref(name) -> null,
+        .Group(inner) -> null,
+        .NotChar(inner) -> null,
+    }
+}
+
+fn gl_answers_to(p: Prim, token: string) -> bool {
+    let tn = gl_token_name(p)
+    if tn == null { return false }
+    tn! == token
+}
+
+fn gl_has_label(items: List<Item>, label: string) -> bool {
+    for m in items {
+        if m.label == label { return true }
+        let g = match m.prim { .Group(inner) -> inner, _ -> null }
+        if g != null {
+            for b in g!.branches {
+                if gl_has_label(b.items, label) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn gl_mark_item(m: Item, label: string, as_head: bool) -> Item {
+    if m.label == label {
+        if as_head { return m with { head: true } }
+        return m with { trailer: true }
+    }
+    let g = match m.prim { .Group(inner) -> inner, _ -> null }
+    if g == null { return m }
+    let inner = m.prim
+    let marked = match inner {
+        .Group(alt) -> Prim.Group(
+            Alt {
+                branches: [b with { items: [gl_mark_item(x, label, as_head) for x in b.items] } for b in alt.branches],
+            },
+        ),
+        .Ref(s) -> inner,
+        .Lit(s) -> inner,
+        .Named(s) -> inner,
+        .NotChar(p) -> inner,
+    }
+    m with { prim: marked }
+}
+
+fn gl_seeded_prim(p: Prim, label: string) -> Prim {
+    match p {
+        .Group(inner) -> Prim.Group(
+            Alt { branches: [t with { seed: label } for t in inner.branches] },
+        ),
+        .Ref(s) -> p,
+        .Lit(s) -> p,
+        .Named(s) -> p,
+        .NotChar(inner) -> p,
+    }
+}
+
+fn gl_seeded(items: List<Item>, folded: string?) -> List<Item> {
+    let label? = folded else { return items }
+    [if i == 1 { m with { prim: gl_seeded_prim(m.prim, label) } } else { m } for i, m in items]
+}
+
+/// Attach each annotation to its item or branch; the surface conventions settle here.
+fn gl_attach(items: List<Item>, annots: List<GlAnnot>) -> Seq? {
+    mut out = items
+    mut rec: Recover? = null
+    mut blocks: List<List<Tier>> = []
+    mut folds: List<string> = []
+    mut aliased = false
+    for an in annots {
+        match an {
+            .Expect(token, message) -> {
+                mut idx = 0 - 1
+                for i, m in out {
+                    if idx < 0 && m.expect == null && gl_answers_to(m.prim, token) { idx = i }
+                }
+                if idx < 0 { return null }
+                out = [if i == idx { m with { expect: Expect { message: message } } } else { m } for i, m in out]
+            },
+            .Recover(target) -> {
+                if rec != null { return null }
+                rec = Recover { sync_to: target }
+            },
+            .Head(label) -> {
+                if !gl_has_label(out, label) { return null }
+                out = [gl_mark_item(m, label, true) for m in out]
+            },
+            .Trailer(label) -> {
+                if !gl_has_label(out, label) { return null }
+                out = [gl_mark_item(m, label, false) for m in out]
+            },
+            .Fold(label) -> { folds.push(label) },
+            .Alias -> { aliased = true },
+            .Operators(tiers) -> { blocks.push(tiers) },
+        }
+    }
+    if blocks.length > 1 || folds.length > 1 { return null }
+    let folded: string? = if folds.is_empty() { null } else { folds[0] }
+    let operators: Operators? = if blocks.is_empty() { null } else { operators_of(blocks[0]) }
+    Seq {
+        items: gl_seeded(out, folded),
+        build: null,
+        recover: rec,
+        start: null,
+        shared: 0,
+        lends: 0,
+        operators: operators,
+        fold: folded,
+        seed: null,
+        aliased: aliased,
+    }
+}
+
+fn gl_seq(c: GlCursor) -> Seq? {
+    mut items: List<Item> = []
+    while gl_is_item_start(gl_peek(c)) {
+        let m? = gl_item(c) else { return null }
+        items.push(m)
+    }
+    if items.is_empty() { return null }
+    let before? = gl_annots(c) else { return null }
+    mut build: Build? = null
+    if gl_eat(c, "->") {
+        let b? = gl_build(c) else { return null }
+        build = b
+    }
+    let after? = gl_annots(c) else { return null }
+    let sq? = gl_attach(items, before.concat(after)) else { return null }
+    sq with { build: build }
+}
+
+fn gl_alt(c: GlCursor) -> Alt? {
+    let first? = gl_seq(c) else { return null }
+    mut branches: List<Seq> = [first]
+    while gl_eat(c, "|") {
+        let next? = gl_seq(c) else { return null }
+        branches.push(next)
+    }
+    Alt { branches: branches }
+}
+
+fn gl_rule(c: GlCursor) -> Rule? {
+    let name_t = gl_peek(c)
+    if name_t.kind != .Name { return null }
+    let _ = gl_bump(c)
+    if !gl_eat(c, "=") { return null }
+    let body? = gl_alt(c) else { return null }
+    let after = gl_peek(c)
+    if !(after.kind == .Break || after.kind == .End) { return null }
+    Rule { name: name_t.text, body: body }
+}
+
+/// Read every `name = body` rule of a grammar literal body. Null where the text is not a grammar.
+export fn parse_grammar_dsl(source: string) -> Grammar? {
+    let c = GlCursor { tokens: gl_tokens(source), at: Cell.new(0) }
+    mut rules: List<Rule> = []
+    while true {
+        while gl_peek(c).kind == .Break { let _ = gl_bump(c) }
+        if gl_peek(c).kind == .End { break }
+        let r? = gl_rule(c) else { return null }
+        rules.push(r)
+    }
+    if rules.is_empty() { return null }
+    let start = rules[0].name
+    Grammar { name: start, start: start, rules: rules }
+}

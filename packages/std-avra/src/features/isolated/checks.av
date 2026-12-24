@@ -1,0 +1,111 @@
+//! THE ISOLATED LAW, READ: each argument filling a seat marked `isolated`, by what the fn written there captures.
+//!
+//! COST: one probe of each called name's signature; the captures and the types they reach only of an argument filling an
+//! `isolated` seat. What a type shares is found part by part, each declared type once: a reachability walk of its fields.
+use @std.syntax.{FN, SyntaxHead, SyntaxType, head_named}
+use avra.{
+    AvraParam,
+    AvraStep,
+    parse_avra_rule_id_param,
+    parse_avra_rule_id_state_,
+    parse_avra_rule_id_step,
+}
+use called.{AvraCalled, AvraTypedFile as CalledFile}
+use feature.{CLOSES_ROLE}
+use features.isolated.voices.{isolated_capture, isolated_unknown}
+use items.{AvraVoice, avra_lowering, avra_shown, lone_primary}
+use laws.{AvraFault, law}
+use layouts.{avra_answer, avra_payloads}
+use lowers.{played}
+use tasks_held.{TASK}
+use types.{AvraTypedFile, IDENTITY}
+
+/// The types the language owns whose every copy is one place, and a fn, which may hold one unseen.
+const PLACES: List<SyntaxHead> = [FN, TASK, head_named("Cell"), head_named("Handle")]
+
+/// The call at `e` of `t`: each fn it hands an `isolated` seat that may share what its caller has.
+@law(parse_avra_rule_id_step)
+fn isolated_shared(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let c? = t.called_at(e) else { return [] }
+    if c.scheme.solo.is_empty() { [] } else { t.call_isolated(e, c) }
+}
+
+impl AvraTypedFile {
+    /// What the call `e` of `c` hands an `isolated` seat that may share.
+    fn call_isolated(e: int, c: AvraCalled) -> List<AvraFault> {
+        let step = AvraStep { tree: self.meant.tree, at: e }
+        let written = step.argument()
+        let given = [a.expr()?.at ?? a.at for a in written].concat(step.trail().map(it.at))
+        [AvraFault { at: v, voice: said! } for i, v in given for seat in [written.get(i)?.label()?.written() ?? c.scheme.seats.get(i + c.from) ?? ""] if c.scheme.solo.contains(seat) for said in [self.shares_what(v, seat, c.name)] if said != null]
+    }
+
+    /// Why the value at `v` may not fill the `isolated` seat `seat` of `callee`; none where it shares nothing.
+    fn shares_what(v: int, seat: string, callee: string) -> AvraVoice? {
+        let tree = self.meant.tree
+        let closure = self.closure_at(v)
+        if closure == null {
+            let name = lone_primary(tree, v)
+            let passed = name?.name() != null &&
+                (!self.defines(name!.at) || self.isolated_seat(name!.at))
+            return if passed { null } else { isolated_unknown(seat, callee) }
+        }
+        let from = closure! - tree.size(closure!) + 1
+        let caught = [r for r in self.resolved if from <= r.reference.at && r.reference.at < closure! && !r.signed() && r.definition < from]
+        for r in caught {
+            let held = self.held_place(r.definition)
+            if held != null { return isolated_capture(seat, callee, r.reference.name, held!) }
+        }
+        null
+    }
+
+    /// The closure the value at `v` is: down its lone nodes to one that closes over what it reads; none where it is none.
+    fn closure_at(v: int) -> int? {
+        let tree = self.meant.tree
+        if played(tree, avra_lowering(), v, CLOSES_ROLE) { return v }
+        let held = tree.nodes_in(v)
+        if held.length == 1 { self.closure_at(held[0]) } else { null }
+    }
+
+    /// Whether the name at `e` reads a seat its own fn marks `isolated`.
+    fn isolated_seat(e: int) -> bool {
+        let tree = self.meant.tree
+        let d? = self
+            .resolved
+            .find((r) -> !r.signed() && e - tree.size(e) < r.reference.at && r.reference.at <= e)?.definition else { return false }
+        let p? = tree.around(d) else { return false }
+        tree.rule_of(p) == parse_avra_rule_id_param &&
+            AvraParam { tree: tree, at: p }.solo() != null
+    }
+
+    /// What of the binding at `d` both a fn capturing it and its caller reach, as the law says it; none where neither does.
+    fn held_place(d: int) -> string? {
+        let tree = self.meant.tree
+        if tree.around(d) != null && tree.rule_of(tree.around(d)!) == parse_avra_rule_id_state_ { return "a `state`, which every reader shares" }
+        let t = self.typed.type_at(d)
+        let place? = self.place_in(t, []) else { return null }
+        if place == t { "which is `${avra_shown(t)}`" } else { "which holds `${avra_shown(place)}`" }
+    }
+
+    /// The first type `t` reaches, itself first, whose every copy is one place, or that may hold one unseen — a fn: part by
+    /// part, each declared type once, those of `met` already.
+    fn place_in(t: SyntaxType, met: List<SyntaxHead>) -> SyntaxType? {
+        let h? = t.head() else { return null }
+        if PLACES.contains(h) || self.seen.any(h, it.type_marks.has(IDENTITY)) { return t }
+        if met.contains(h) { return null }
+        let next = met.concat([h])
+        t.args().find_map((a) -> self.place_in(a, met)) ?? self
+            .parts_of(h, t.args())
+            .find_map((p) -> self.place_in(p, next))
+    }
+
+    /// The types the declaration of `h`, over `args`, holds: what it stands for, its fields, or its payloads.
+    fn parts_of(h: SyntaxHead, args: List<SyntaxType>) -> List<SyntaxType> {
+        let stands = self.seen.stands_over(h)
+        if stands != null { return [stands!.filled(args)] }
+        let laid? = self.seen.laid(h) else { return [] }
+        match laid {
+            .Record(_, fields, _, _) -> fields.map((f) -> (avra_answer(f) ?? f).filled(args)),
+            .Enum(_, variants, _) -> variants.flat_map(avra_payloads(it)).map(it.filled(args)),
+        }
+    }
+}

@@ -1,0 +1,77 @@
+//! DEFERS' LOWERING: `defer` and `errdefer` — a body run at its block's end and at every exit before it, an `errdefer`'s
+//! only where the fn fails, over what each binding it reads holds at the `defer`. A trap unwinding through the frame
+//! runs it too: at the `defer` it opens a cleanup the unwind's landing runs (`trap_cleanup`), a trap a failure so an
+//! `errdefer` runs there as well; an exit that runs the body itself retires the cleanup first (`ran`), so each runs once.
+//! Table-driven unwinding (Itanium C++ ABI, Exception Handling §1; LLVM's `invoke`/`landingpad cleanup`): a path that
+//! does not trap pays no instruction, only unwind-table bytes.
+use @std.ir.{Ins, Reg}
+use @std.syntax.{SyntaxLowered}
+use lowers.{AvraEnding, AvraFailure, AvraLowering, lowering, not_one}
+
+/// `defer` and `errdefer`: a body run at its block's end and at every exit before it — an `errdefer`'s only where the fn
+/// fails — over what each binding it reads holds at the `defer`.
+@lowering
+fn deferred(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let later? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    cx.deferring(later, !cx.nodes(args[1]).is_empty())
+    null
+}
+
+export impl AvraLowering {
+    /// The body `later` deferred to the end of the innermost frame, `failing` where it runs only where the fn fails: what
+    /// each binding it reads holds is read here, as a lambda standing here would catch it, and its calls are made there —
+    /// and where a trap unwinds past, failing.
+    fn deferring(later: int, failing: bool) {
+        mut held: Map<int, Reg> = {}
+        for d in self.caught(later) {
+            let v? = self.current(d) else { continue }
+            held.set(d, self.unshared(d, v))
+        }
+        let cleanup = self
+            .trap_cleanup((cx) -> cx.standing(held, failing).ran_body(later, failing, AvraFailure.Always))
+        self.ending(AvraEnding.Deferred(later, failing, held, cleanup))
+    }
+
+    /// The value `v` the binding `d` holds here, as no later write changes it: a box its fn writes in place — a `mut`
+    /// seat's, the receiver's — copied, any other as it is.
+    fn unshared(d: int, v: Reg) -> Reg {
+        let in_place = self.written_seats.get().has(d) || self.receives(d) && self.method_writes()
+        if in_place { self.its_own(v) } else { v }
+    }
+
+    /// The value `v` as one a write lands in alone: where it rides a box, its own copy where anything else holds it or it
+    /// is the binary's own data.
+    fn its_own(v: Reg) -> Reg {
+        if !self.held_layout(v).pointer() { return v }
+        let cell = self.stood(v)
+        self.minted(self.held_layout(v), (r) -> Ins.CallRt(r, "avra_cell_unique", [cell]))
+    }
+
+    /// This body where a deferred one runs — an `errdefer`'s where `failing` — each binding among `held` read as it
+    /// stood, and written nowhere.
+    fn standing(held: Map<int, Reg>, failing: bool) -> AvraLowering {
+        let at = held.keys()
+        let cells = self.cells.get().filter((c) -> !held.has(c.key))
+        mut bound = self.bound.get()
+        for d in at {
+            let r? = held.get(d) else { continue }
+            bound.set(d, r)
+        }
+        let body = self with { cleaning: if failing { "errdefer" } else { "defer" }, caught_here: self.caught_here.concat(at), cells: Cell.new(cells), bound: Cell.new(bound) }
+        body.received(at)
+    }
+
+    /// The deferred body `node` run at an exit that fails as `failure` says: a plain one always, one waiting on failure
+    /// — `failing` — where the exit fails.
+    fn ran_body(node: int, failing: bool, failure: AvraFailure) {
+        if !failing {
+            let _ = self.lowered(node)
+            return
+        }
+        match failure {
+            .Never -> { return },
+            .Always -> { let _ = self.lowered(node) },
+            .Unless(ok) -> self.void_unless(ok, (inner) -> { let _ = inner.lowered(node) }),
+        }
+    }
+}

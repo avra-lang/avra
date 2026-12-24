@@ -1,0 +1,62 @@
+//! UNWRAPS' LOWERING: the presence test stands in line, and an arm of its own says the trap: the unit by its name, which
+//! of the unit's reads it is, and its words. Where each read is written is no part of the code (`AvraForcedRead`): the
+//! program holds it in a table of its own (avra3's objects), which the runtime reads as it traps.
+use @std.ir.{Ins, Layout, Reg}
+use @std.syntax.{SyntaxLowered}
+use items.{AvraVoice}
+use lowers.{AvraLowering, AvraUnit, lowering, unstepped}
+use traps.{AvraLowering as TrapsLowering, TRAP_AT}
+
+/// What a forced read says where what it reads is absent.
+const UNWRAPPED: string = "unwrapped an absent value"
+
+/// `v!`: what the nullable `v` holds, its absence refused where it is written — `v` itself where that is its own type, a
+/// test having found it present: the name it then wears may stand over a nullable, whose absence is the name's to answer.
+@lowering
+fn forced(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+    let v? = cx.subject_value(at) else { return null }
+    let l? = cx.laid(e) else { return null }
+    if cx.asks_for(at.node, cx.type_of(e)) { cx.insisted(e, v, l) } else { cx.laid_as(e, v, l) }
+}
+
+export impl AvraLowering {
+    /// What the nullable `v` holds, in layout `l`, its absence refused as what `e` writes.
+    fn insisted(e: int, v: Reg, l: Layout) -> Reg? {
+        let held = self.held_layout(v)
+        match held {
+            .Void or .Truth or .Real or .Fields(_) -> self.refuse(e, unforced(held.spelled())),
+            .Maybe(_) or .Boxed(_) or .Word or .Tagged(_) or .Bare -> {
+                self.void_unless(self.present(v, true), (cx) -> cx.trapped_at(e))
+                self.laid_as(e, self.held_in(v), l)
+            },
+        }
+    }
+
+    /// The trap of the forced read `e`.
+    fn trapped_at(e: int) { self.trapped(TRAP_AT, e, ": ${UNWRAPPED}", []) }
+}
+
+export impl AvraUnit {
+    /// It with each trap it holds naming it, its places gone: the code a program runs.
+    fn traps_named() -> AvraUnit {
+        if self.forced.is_empty() { return self }
+        let named = self.forced.map(it.unit)
+        self with { ins: self.ins.map((i) -> trap_named(i, named, self.symbol.spelled())), forced: [] }
+    }
+}
+
+/// `i`, the constant of one of `named` made the unit's name `unit`.
+fn trap_named(i: Ins, named: List<Reg>, unit: string) -> Ins {
+    match i {
+        .ConstStr(dst, _) -> if named.contains(dst) { Ins.ConstStr(dst, unit) } else { i },
+        rest -> i,
+    }
+}
+
+fn unforced(l: string) -> AvraVoice {
+    AvraVoice {
+        said: "`!` reads what a nullable holds, and this value is laid out `${l}`",
+        help: "drop the `!` — only a nullable is read through one",
+    }
+}

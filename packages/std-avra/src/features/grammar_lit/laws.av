@@ -1,0 +1,89 @@
+//! GRAMMAR_LIT'S LAW: a `grammar` a file declares reads as its notation, makes a parser, and every action it names is a fn
+//! of its module over parts its alternative captures. Said at its name, whether any file writes its word or not.
+//!
+//! COST: one look at a file's head; a grammar is read once a process, by its word and its notation.
+use @std.engine.marks.{question}
+use @std.syntax.{SPREAD, SyntaxAction, SyntaxAlternative, SyntaxPiece, SyntaxType, slots_of}
+use avra.{AvraGrammar_d}
+use declarations.{AvraRefusal}
+use features.grammar_lit.voices.{GRAMMAR_ACTION, GRAMMAR_PART, GRAMMAR_SEATS, GRAMMAR_UNREAD}
+use imports.{ITSELF}
+use items.{AvraFace, AvraItemKind, AvraSaid, AvraSourceFile, AvraSpan, AvraVoice, statements}
+use layouts.{avra_defaulted, avra_seats, avra_unmarked}
+use package.{AvraPackage, parts_at}
+use package_laws.{file_law}
+use types.{module_dir}
+use worded.{grammar_read}
+
+/// Each grammar the file `file` of `p` declares that no block can be read by.
+@file_law
+fn grammars_wanting(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
+    if !p.head(file).any(it.declared.kind == AvraItemKind.Grammar) { return [] }
+    p.grammars_refused(file).map((s) -> p.refused_within(ITSELF, file, s))
+}
+
+export impl AvraPackage {
+    /// What each grammar the file `file` declares is refused for, said at its name.
+    @question
+    fn grammars_refused(file: AvraSourceFile) -> List<AvraSaid> {
+        [said_at(piece, g!, v) for piece in self.pieces(file) for d in statements(piece.tree) for g in [d.decl()?.grammar_d()] if g != null && g!.str() == null for v in self.grammar_said(file, g!)]
+    }
+
+    /// What the grammar `g` of the file `file` is refused for: a notation that makes no parser, or each action wanting.
+    fn grammar_said(file: AvraSourceFile, g: AvraGrammar_d) -> List<AvraVoice> {
+        let word? = g.ident()?.written() else { return [] }
+        match grammar_read(word, g.body() ?? "") {
+            .Ok(n) -> n.alternatives.flat_map((a) -> self.action_said(file, word, a)),
+            .Err(why) -> [GRAMMAR_UNREAD.said({"why": why})],
+        }
+    }
+
+    /// What the action of the alternative `a` of the grammar `word` is refused for: a part it hands on that `a` captures
+    /// nowhere, a fn its module does not declare, or another number of parts than that fn takes.
+    fn action_said(file: AvraSourceFile, word: string, a: SyntaxAlternative) -> List<AvraVoice> {
+        let captured = slots_of(a.whole).filter(it.labelled).map(it.name)
+        let lost = handed_by(a.action)
+            .filter((p) -> !captured.contains(p))
+            .map((p) -> GRAMMAR_PART.said({"word": word, "part": p}))
+        if !lost.is_empty() { return lost }
+        let verb? = a.action.called() else { return [] }
+        let seats? = self.action_seats(file, verb) else { return [GRAMMAR_ACTION.said({"word": word, "verb": verb})] }
+        let handed = handed_by(a.action).length
+        if takes(seats, handed) { return [] }
+        [
+            GRAMMAR_SEATS
+                .said({"verb": verb, "handed": counted(handed, "part"), "takes": "${seats.length}"}),
+        ]
+    }
+
+    /// The seats of the fn `verb` the module of the file `file` declares; none where it declares none.
+    fn action_seats(file: AvraSourceFile, verb: string) -> List<SyntaxType>? {
+        let root = self.source_root()
+        let dir = module_dir(file.path(), root)
+        let faces = [self.placed(a.file).faces[a.at] for a in self.faces_named(verb, parts_at(file.path())) if module_dir(a.file.path(), root) == dir]
+        let f? = faces.find(it.declared.kind == AvraItemKind.Fn) else { return null }
+        avra_seats(f.signature!.ty)
+    }
+}
+
+/// The parts the action `a` hands on, in order.
+fn handed_by(a: SyntaxAction) -> List<string> { match a { .Call(_verb, parts) -> parts, .Passed(part) -> [part] } }
+
+/// Whether a call over `n` values by place fills `seats`: each without a default, and none past the last where no seat takes
+/// the rest.
+fn takes(seats: List<SyntaxType>, n: int) -> bool {
+    let rest = seats.any(avra_unmarked(it).head() == SPREAD)
+    let owed = seats
+        .filter((s) -> avra_defaulted(s) == null && avra_unmarked(s).head() != SPREAD)
+        .length
+    n >= owed && (rest || n <= seats.length)
+}
+
+/// `n` of what `one` names.
+fn counted(n: int, one: string) -> string { if n == 1 { "1 ${one}" } else { "${n} ${one}s" } }
+
+/// `v` said at the name of the grammar `g` of the item `piece`.
+fn said_at(piece: SyntaxPiece, g: AvraGrammar_d, v: AvraVoice) -> AvraSaid {
+    let at = g.tree.span_of(g.ident()?.at ?? g.at)
+    AvraSaid { span: AvraSpan { from: piece.item.from + (at?.from ?? 0), to: piece.item.from + (at?.to ?? 0) }, voice: v }
+}

@@ -1,0 +1,77 @@
+//! WHAT AN INSTANCE RESTS ON: a generic's definition is read under the layers of its own file, and under them the homes of
+//! what it is filled with, down to the last type those are laid out by. The walk asks each type for the types it is laid out
+//! by and nothing more of it, so a field of a type met before moves no instance that only holds it.
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxHead}
+use homes.{PRELUDE}
+use items.{AvraHome, avra_home_of}
+use lowers.{AvraInstanced}
+use package.{AvraPackage}
+use types.{AvraLayerKey, AvraLayers, AvraTypeEntry}
+
+export impl AvraPackage {
+    /// The layers `seen` a generic's definition reads, and under them what its instance is filled with: each type they do
+    /// not declare read where it is at home, and each type its fields, payloads or shape name in turn — what laying it out
+    /// reads — one head at a time, so an instance rests on the types it reaches alone.
+    fn over_homes(seen: AvraLayers, instance: AvraInstanced?) -> AvraLayers {
+        let types = (instance?.filling ?? [])
+            .concat(
+                if instance == null || instance!.self_type == null { [] } else { [instance!.self_type!] },
+            )
+        mut layers = seen
+        mut met: List<SyntaxHead> = []
+        mut next = types.flat_map(it.heads())
+        while !next.is_empty() {
+            let h = next[0]
+            next = next.drop(1)
+            if met.contains(h) { continue }
+            met.push(h)
+            let home = avra_home_of(h)
+            if !layers.any(h, declares_layout) {
+                let at? = home else { continue }
+                layers = layers.over(home_layer(at))
+            }
+            next = next
+                .concat(
+                    if home == null || home!.package == PRELUDE { laid_heads(layers, h) } else { AvraPackage { name: home!.package }.laid_by(home!.dir, h) },
+                )
+        }
+        layers
+    }
+
+    /// The types the declaration of `h`, at home in the directory `dir`, lays its value out by, each once: those that have a
+    /// home, since the language's own are read nowhere.
+    @question
+    fn laid_by(dir: string, h: SyntaxHead) -> List<SyntaxHead> {
+        laid_heads(home_layer(AvraHome { package: self.name, dir: dir }), h)
+            .filter(avra_home_of(it) != null)
+            .distinct()
+    }
+}
+
+/// Whether a type entry says how its value is laid out: its own layout or its shape, never its members alone — an
+/// impl elsewhere adds members without laying the type out.
+fn declares_layout(e: AvraTypeEntry) -> bool { e.lays || e.shape != null }
+
+/// The heads the declaration of `h` among `layers` lays its value out by: its shape's, its fields' and its payloads'.
+fn laid_heads(layers: AvraLayers, h: SyntaxHead) -> List<SyntaxHead> {
+    let shape = layers.answered(h, (e) -> e.shape)
+    let shaped = if shape == null { [] } else { shape!.ty.heads() }
+    let laid? = layers.laid(h) else { return shaped }
+    let members = match laid {
+        .Record(_p, fields, _n, _d) -> fields,
+        .Enum(_p, variants, _n) -> variants,
+    }
+    shaped.concat(members.flat_map(it.heads()))
+}
+
+/// What the package `home` names declares in the directory it names, read one head at a time.
+export fn home_layer(home: AvraHome) -> AvraLayers {
+    AvraPackage { name: home.package }.keyed([AvraLayerKey.Directory(home_directory(home))])
+}
+
+/// The directory `home` names, from its package's root.
+export fn home_directory(home: AvraHome) -> string {
+    let root = AvraPackage { name: home.package }.source_root()
+    if home.dir == "" { root } else { "${root}/${home.dir}" }
+}

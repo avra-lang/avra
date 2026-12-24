@@ -1,0 +1,160 @@
+//! THE TABLE THAT PUTS A MOVED UNIT IN PLACE OF THE ONE STANDING, as a Mach-O object: a section of address pairs, the new
+//! body's and the old one's, by which the system's loader points every reader of the old at the new before the program
+//! starts.
+use @std.text.{BytesBuilder, bytes_builder}
+use octets.{begins, c_string, read_little}
+use symbols.{ObjectSymbols}
+
+/// A body and the one it stands in place of, each by its symbol.
+export type Replacement = { by: string, of: string }
+
+/// Whether `object` is a 64-bit Mach-O object.
+export fn is_macho(object: Bytes) -> bool { begins(object, MAGIC, HEADER) }
+
+const MAGIC: List<int> = [207, 250, 237, 254]
+
+/// The object holding the table of `rows`, for the machine `like` is for, and defining `marker`.
+export fn replacing_object(rows: List<Replacement>, marker: string, like: Bytes) -> Bytes {
+    let pairs = PAIR * rows.length
+    let data = HEADER + COMMANDS
+    let relocations = data + pairs + MARK
+    let symbols = relocations + RELOCATION * 2 * rows.length
+    let names = [n for r in rows for n in [r.by, r.of]]
+    let strings = symbols + SYMBOL * (names.length + 1)
+    let w = ObjectWriter { out: bytes_builder(strings) }
+    w.out.run(like.slice(0, CPU_END))
+    for n in [KIND_OBJECT, 2, COMMANDS, 0, 0] { w.little(n, 4) }
+    // one segment of two sections: the pairs, then the marker's octets
+    for n in [COMMAND_SEGMENT, SEGMENT + 2 * SECTION] { w.little(n, 4) }
+    w.padded("", 16)
+    for n in [0, pairs + MARK, data, pairs + MARK] { w.little(n, 8) }
+    for n in [PROTECTION, PROTECTION, 2, 0] { w.little(n, 4) }
+    w.section("__interpose", 0, pairs, data, relocations, 2 * rows.length)
+    w.section("__avra_moved", pairs, MARK, data + pairs, 0, 0)
+    let length = names.fold(1, (n, s) -> n + s.length + 1) + marker.length + 1
+    for n in [COMMAND_SYMBOLS, SYMBOLS_COMMAND, symbols, names.length + 1, strings, length] { w.little(n, 4) }
+    for _i in 0..(pairs + MARK) / 8 { w.little(0, 8) }
+    for i in 0..names.length {
+        w.little(8 * i, 4)
+        w.little(i | RELOCATION_ADDRESS, 4)
+    }
+    mut at = 1
+    for n in names {
+        w.symbol(at, UNDEFINED, 0, 0)
+        at = at + n.length + 1
+    }
+    w.symbol(at, DEFINED, 2, pairs)
+    w.out.octet(0)
+    for n in names.concat([marker]) { w.padded(n, n.length + 1) }
+    w.out.built(0)
+}
+
+/// An object being written.
+type ObjectWriter = { out: BytesBuilder }
+
+impl ObjectWriter {
+    /// `n` in `width` octets, the least first.
+    fn little(n: int, width: int) { for i in 0..width { self.out.octet((n >> 8 * i) & 255) } }
+
+    /// `text`, zeroes after it to `width`.
+    fn padded(text: string, width: int) {
+        self.out.run(text.bytes())
+        for _i in text.length..width { self.out.octet(0) }
+    }
+
+    /// A section of `__DATA` at the address and for the length given, where its octets stand, and its relocations.
+    fn section(name: string, address: int, length: int, at: int, relocations: int, count: int) {
+        self.padded(name, 16)
+        self.padded("__DATA", 16)
+        self.little(address, 8)
+        self.little(length, 8)
+        for n in [at, ALIGNED, relocations, count, 0, 0, 0, 0] { self.little(n, 4) }
+    }
+
+    /// A symbol whose name stands at `name`, of the kind, section and value given.
+    fn symbol(name: int, kind: int, section: int, value: int) {
+        self.little(name, 4)
+        self.out.octet(kind)
+        self.out.octet(section)
+        self.little(0, 2)
+        self.little(value, 8)
+    }
+}
+
+/// How long each part is, in octets.
+const HEADER: int = 32
+
+const CPU_END: int = 12
+
+const SEGMENT: int = 72
+
+const SECTION: int = 80
+
+const SYMBOLS_COMMAND: int = 24
+
+const COMMANDS: int = SEGMENT + 2 * SECTION + SYMBOLS_COMMAND
+
+const PAIR: int = 16
+
+const RELOCATION: int = 8
+
+const SYMBOL: int = 16
+
+const MARK: int = 8
+
+// What the format calls each part.
+const KIND_OBJECT: int = 1
+
+const COMMAND_SEGMENT: int = 25
+
+const COMMAND_SYMBOLS: int = 2
+
+const PROTECTION: int = 7
+
+/// Eight octets, as a power of two.
+const ALIGNED: int = 3
+
+/// A relocation of eight octets to a symbol's address: kind 0 on every machine the format serves.
+const RELOCATION_ADDRESS: int = (3 << 25) | (1 << 27)
+
+const UNDEFINED: int = 1
+
+const DEFINED: int = 15
+
+/// The external symbols of the 64-bit Mach-O `file`, read from its symbol table; none where it holds none or is no such file.
+export fn macho_symbols(file: Bytes) -> ObjectSymbols? {
+    if !is_macho(file) { return null }
+    let commands = read_little(file, 16, 4)
+    mut at = HEADER
+    for _i in 0..commands {
+        if at + 8 > file.length { return null }
+        if read_little(file, at, 4) == COMMAND_SYMBOLS { return symbols_listed(file, at) }
+        at = at + read_little(file, at + 4, 4)
+    }
+    null
+}
+
+/// The external symbols the symbol table command at `at` of `file` lists.
+fn symbols_listed(file: Bytes, at: int) -> ObjectSymbols? {
+    let symbol_table = read_little(file, at + 8, 4)
+    let count = read_little(file, at + 12, 4)
+    let strings = read_little(file, at + 16, 4)
+    if symbol_table + count * SYMBOL > file.length { return null }
+    mut defined: List<string> = []
+    mut needed: List<string> = []
+    for i in 0..count {
+        let entry = symbol_table + i * SYMBOL
+        let kind = file.at(entry + 4)
+        if kind & EXTERNAL == 0 || kind & STAB != 0 { continue }
+        let name = c_string(file, strings + read_little(file, entry, 4))
+        if kind & KIND_BITS == UNDEFINED_KIND { needed.push(name) } else { defined.push(name) }
+    }
+    ObjectSymbols { defined: defined, needed: needed }
+}
+
+/// A symbol table entry's kind: whether another file may see it, whether it is a debugger's note, and which of its bits
+/// say where it is defined (none: nowhere here).
+const EXTERNAL: int = 1
+const STAB: int = 224
+const KIND_BITS: int = 14
+const UNDEFINED_KIND: int = 0

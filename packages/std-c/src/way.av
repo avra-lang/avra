@@ -1,0 +1,134 @@
+//! HOW C IS COMPILED: the machine it is for, and every word clang is told. A unit and a package are
+//! compiled one way, so the way is one value both hold.
+use @std.path.{dir_of, is_absolute, joined_path, normalized}
+use @std.engine.encoding.{Encoded}
+use @std.program.saved_derive.{Saved}
+
+/// The machine a build's code runs on.
+@Encoded
+@Saved
+export enum BuildTarget {
+    /// The machine building it, which clang names itself.
+    Host
+    /// A WebAssembly module, by its triple.
+    Wasm(triple: string)
+    /// Another machine, by its triple, and where its system stands: clang's own to say where absent.
+    Machine(triple: string, sysroot: string?)
+}
+
+/// One way of compiling C. A directory of `include` is the package's own unless it is absolute, so a way
+/// says the same on every checkout. `clang` is the compiler that makes its code: the machine's own where absent.
+@Encoded
+@Saved
+export type CWay = {
+    include: List<string> = [],
+    defines: List<string> = [],
+    target: BuildTarget = BuildTarget.Host,
+    size: bool = false,
+    bitcode: bool = false,
+    clang: string? = null,
+}
+
+/// Which ways a word is said of.
+enum COn {
+    Every
+    Native
+    Linux
+    Wasm
+    Speed
+    Size
+    Bitcode
+}
+
+/// One word clang is told, and of which ways.
+type COption = { word: string, on: COn }
+
+/// Every function and datum stands in a section of its own, so a link drops what nothing reaches. A
+/// frame never skips a guard page: Apple's systems probe unasked, and any other is told to. WebAssembly's
+/// setjmp is its exceptions, and what its system lacks is emulated.
+const OPTIONS: List<COption> = table<COption> {
+    word                       | on
+    "-O2"                      | COn.Speed
+    "-Oz"                      | COn.Size
+    "-fPIC"                    | COn.Native
+    "-ffunction-sections"      | COn.Every
+    "-fdata-sections"          | COn.Every
+    "-fstack-clash-protection" | COn.Linux
+    "-emit-llvm"               | COn.Bitcode
+    "-fexceptions"             | COn.Bitcode
+    "-D_WASI_EMULATED_MMAN"    | COn.Wasm
+    "-D_WASI_EMULATED_SIGNAL"  | COn.Wasm
+    "-D_WASI_EMULATED_GETPID"  | COn.Wasm
+    "-mllvm"                   | COn.Wasm
+    "-wasm-enable-sjlj"        | COn.Wasm
+    "-mexception-handling"     | COn.Wasm
+}
+
+impl CWay {
+    /// The words this way is, its directories as it names them: the same on every checkout.
+    fn words(apple: bool) -> List<string> { self.options(apple).concat(["-I${d}" for d in self.include]) }
+
+    /// The words clang is given for the file `path` of the package at `root`, its own directory searched
+    /// first and no path of this disk left in what it makes.
+    fn flags(root: string, path: string, apple: bool) -> List<string> {
+        self
+            .options(apple)
+            .concat(["-I${d}" for d in self.searched(root, path)])
+            .concat(["-ffile-prefix-map=${root}=."])
+    }
+
+    /// The options, the machine and the definitions.
+    fn options(apple: bool) -> List<string> {
+        [o.word for o in OPTIONS if self.says(o.on, apple)]
+            .concat(self.target.words())
+            .concat(self.defined())
+    }
+
+    /// The definitions, as clang is told them.
+    fn defined() -> List<string> { ["-D${d}" for d in self.defines] }
+
+    /// The directories the includes of the file `path` are looked for in, its own first.
+    fn searched(root: string, path: string) -> List<string> {
+        if root.is_empty() { [] } else { [dir_of(joined_path(root, path))] }
+            .concat(self.directories(root))
+    }
+
+    /// The include directories, where they stand: of a package on no disk, the ones that are nobody's own.
+    fn directories(root: string) -> List<string> {
+        [if is_absolute(d) { d } else { normalized(joined_path(root, d)) } for d in self.include if is_absolute(d) || !root.is_empty()]
+    }
+
+    /// Whether a word said of `on` is this way's.
+    fn says(on: COn, apple: bool) -> bool {
+        match on {
+            .Every -> true,
+            .Linux -> self.target == BuildTarget.Host && !apple && !self.bitcode,
+            .Native -> !self.target.wasm(),
+            .Wasm -> self.target.wasm(),
+            .Bitcode -> self.bitcode,
+            .Speed -> !self.size,
+            .Size -> self.size,
+        }
+    }
+}
+
+impl BuildTarget {
+    /// Whether it is WebAssembly.
+    fn wasm() -> bool { match self { .Host or .Machine(_, _) -> false, .Wasm(_) -> true } }
+
+    /// Its triple; absent for the host, which clang names itself.
+    fn triple() -> string? { match self { .Host -> null, .Wasm(triple) -> triple, .Machine(triple, _) -> triple } }
+
+    /// The target as one word: its triple, or `host`.
+    fn named() -> string { self.triple() ?? "host" }
+
+    /// How clang is told of the machine.
+    fn words() -> List<string> {
+        match self {
+            .Host -> [],
+            .Wasm(triple) -> ["--target=${triple}"],
+            .Machine(triple, sysroot) -> ["--target=${triple}"]
+                .concat(if sysroot == null { [] } else { ["-isysroot", sysroot!] }),
+        }
+    }
+}

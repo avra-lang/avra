@@ -1,0 +1,94 @@
+// What the packages owe may not grow: how the lists are read of a commit, and which of them is refused.
+use @std.io.{env, make_dirs, removed_tree}
+use @std.test.{same}
+use commands.owed_lists.{OwedRow, owed_at, owed_growth, owed_rows}
+use commands.steps.{printed, run_of}
+
+/// The names `names` owed under the law `law` by the package `package`.
+fn owing(package: string, law: string, names: List<string>) -> List<OwedRow> { [OwedRow { list: "packages/${package}/owed.toml", law: law, names: names }] }
+
+/// A repository of its own at a place `mark` names, whose first commit owes `a`, and whose second `a` and `b`.
+fn with_lists(mark: string, work: fn(string) -> string) -> string {
+    let at = "${env("PWD") ?? "."}/build/owed-spec/${mark}"
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    let script = [
+        "cd '${at}'",
+        "git init -q --initial-branch=trunk",
+        "git config user.email s@example.com",
+        "git config user.name S",
+        "mkdir -p packages/p packages/q",
+        "printf '[l]\\nwide = [\"a\"]\\n' > packages/p/owed.toml",
+        "printf 'x\\n' > packages/q/notes.toml",
+        "git add -A && git commit -q -m one && git tag one",
+        "printf '[l]\\nwide = [\\n    \"b\",\\n]\\n' > packages/q/owed.toml",
+        "git add -A && git commit -q -m two",
+    ]
+        .join(" && ")
+    let said = match run_of("sh", ["-c", script]) {
+        .Ok(c) -> match printed(c) { .Ok(_) -> work(at), .Err(why) -> why },
+        .Err(why) -> why,
+    }
+    let _ = removed_tree(at)
+    said
+}
+
+/// What a landing of `after` onto `before` is refused for, in the tree at `at`.
+fn grown(at: string, before: string, after: string) -> string {
+    let was = match owed_at(at, before) { .Ok(ns) -> ns, .Err(why) -> { return why } }
+    let now = match owed_at(at, after) { .Ok(ns) -> ns, .Err(why) -> { return why } }
+    owed_growth(was, now).join(" / ")
+}
+
+spec "wisp2/owed lists" {
+    then "a list is read a law at a time, its section and key the law's name" {
+        same(
+            owed_rows("l", "# why\n[annotations]\nmap_whole = [\"q\", \"T.m\"]\nkey_whole = []\n")
+                .map((r) -> "${r.law}: ${r.names.join(" ")}")
+                .join(" / "),
+            "annotations.map_whole: q T.m / annotations.key_whole: ",
+        )
+    }
+    then "a law owed more is refused with its counts and the names that are new" {
+        same(
+            owed_growth(owing("p", "l.wide", ["a"]), owing("p", "l.wide", ["a", "b"])).join(" / "),
+            "l.wide: 1 owed on the trunk, 2 here; new: b (packages/p/owed.toml)",
+        )
+    }
+    then "one law owed less makes no room under another" {
+        same(
+            owed_growth(
+                owing("p", "l.wide", ["a", "b"]).concat(owing("p", "l.deep", [])),
+                owing("p", "l.wide", ["a"]).concat(owing("p", "l.deep", ["c"])),
+            )
+                .join(" / "),
+            "l.deep: 0 owed on the trunk, 1 here; new: c (packages/p/owed.toml)",
+        )
+    }
+    then "a name struck, renamed or moved to another package is no growth" {
+        let was = owing("p", "l.wide", ["a", "b"])
+        [
+            owing("p", "l.wide", ["a"]),
+            owing("p", "l.wide", ["a", "c"]),
+            owing("p", "l.wide", ["a"]).concat(owing("q", "l.wide", ["b"])),
+        ]
+            .all((now) -> owed_growth(was, now).is_empty())
+    }
+    then "a law the trunk names nowhere begins its list" {
+        owed_growth([], owing("p", "l.wide", ["a"])).is_empty() &&
+            owed_growth(
+                owing("p", "l.wide", ["a"]),
+                owing("p", "l.wide", ["a"]).concat(owing("p", "l.deep", ["c"])),
+            )
+                .is_empty()
+    }
+    then "the lists are read of the commits themselves, in every package" {
+        same(
+            with_lists("commits", (at) -> grown(at, "one", "trunk")),
+            "l.wide: 1 owed on the trunk, 2 here; new: b (packages/q/owed.toml)",
+        )
+    }
+    then "a landing that strikes one is taken" {
+        same(with_lists("struck", (at) -> grown(at, "trunk", "one")), "")
+    }
+}

@@ -1,0 +1,381 @@
+// The graph of reads under attack: random questions over random inputs, each reading what its last read told it to, so
+// an edit makes reads vanish and others appear. After each edit, in one process or the next, its store compacted or
+// not, every answer is held to what plain code makes it, a fresh engine's and a trace-only one's too. Where no question
+// is on a cycle, nothing is worked out that the fresh engine was not asked, nor more than by one that knows only the
+// traces; a cycle is checked as one climb of it went, where a fresh engine may start from another of its questions.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print, engine_image, unit_ran}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.graph.{EnginePlaces}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{facts, same}
+
+@Encoded
+type Place = { i: int }
+
+@Encoded
+type Answer = { n: int }
+
+/// How a question reads: only those below it, so nothing meets itself; or any, a cycle solved least, or each question on
+/// it answering what it declares.
+enum Shape {
+    Below
+    Least
+    Declared
+}
+
+/// What a question on a cycle declares.
+const DECLARED: int = 2
+
+/// The unit only an even question runs.
+const EVEN: string = "even"
+
+/// A world of `inputs` inputs and the questions over them up to `count`: what each input holds, and how often it was
+/// edited.
+type World = {
+    seed: int,
+    shape: Shape,
+    inputs: int,
+    count: int,
+    holds: Cell<List<int>>,
+    edits: Cell<List<int>>,
+    rolls: Cell<int> = Cell.new(0),
+    /// Whether the next question of some that runs edits an input first.
+    restless: Cell<bool> = Cell.new(false),
+    /// The print of the unit an even question runs, flipped between two compilers sharing the store; it moves what an
+    /// even question answers below, and no other.
+    print: Cell<int> = Cell.new(0),
+}
+
+/// A number below `most`, made of `xs` alone.
+fn mixed(xs: List<int>, most: int) -> int {
+    let h = xs.fold(88172645463325252, (h, x) -> (h ^ x).wrapping_mul(1099511628211) ^ (h >> 29))
+    ((h ^ (h >> 32)) & 1073741823) % most
+}
+
+fn question(i: int, input: bool) -> EngineAsk {
+    EngineQuestion {
+        query: if input { "input" } else { "node" },
+        arguments: Place { i: i }.saved(),
+    }
+        .keyed()
+}
+
+impl World {
+    /// The next of this world's rolls, below `most`.
+    fn roll(most: int) -> int {
+        self.rolls.set(self.rolls.get() + 1)
+        mixed([self.seed, self.rolls.get(), 7], most)
+    }
+
+    fn asking(i: int) -> EngineAsk { question(i, i < self.inputs) }
+
+    fn asked(e: Engine, i: int) -> int { Answer.from_saved(e.asked(self.asking(i)))!.n }
+
+    /// What question `i` answers, reading among the first `among`: each read chosen by what the one before answered.
+    fn chosen(e: Engine, i: int, among: int) -> int {
+        mut so_far = i
+        for s in 0..1 + mixed([self.seed, i], 4) { so_far = (so_far * 31 + self.asked(e, mixed([self.seed, i, s, so_far % 3], among)) + 1) % 1000003 }
+        so_far % 3
+    }
+
+    /// What question `i` answers where any reads any: whether one it reaches holds 1.
+    fn least(e: Engine, i: int) -> int {
+        if (0..1 + mixed([self.seed, i], 3))
+            .any((k) -> self.asked(e, mixed([self.seed, i, k], self.count)) == 1) { 1 } else { 0 }
+    }
+
+    /// What the unit `node` runs for question `i` adds to its answer: only an even question runs it, and notes so.
+    fn printed(i: int) -> int {
+        if i % 2 != 0 { return 0 }
+        unit_ran(EVEN)
+        self.print.get()
+    }
+
+    /// What the unit an even question runs adds to what question `i` answers.
+    fn print_moves(i: int) -> int { if i % 2 == 0 { self.print.get() } else { 0 } }
+
+    /// An engine over `store` running the code of the compiler this world has now: the unit an even question runs, printed.
+    fn opened(store: EngineMemoryStore) -> Engine {
+        let e = Engine.opened(store, self.definitions())
+        mut print_of: Map<string, int> = {}
+        print_of.set(EVEN, 1 + self.print.get())
+        e.image_played(engine_image(print_of, false))
+        e
+    }
+
+    /// An input edited while question `i` runs, `e` told so: what asked for `i` may have read what rests on it already.
+    fn stirred(e: Engine, i: int) {
+        if !self.restless.get() || mixed([self.seed, i, self.rolls.get()], 3) == 0 { return }
+        self.restless.set(false)
+        let moved = self.roll(self.inputs)
+        self.edited(moved)
+        e.changed([self.asking(moved).key])
+    }
+
+    /// What question `i` answers.
+    fn ran(e: Engine, i: int) -> int {
+        self.stirred(e, i)
+        match self.shape {
+            .Below -> (self.chosen(e, i, i) + self.printed(i)) % 3,
+            .Least -> self.least(e, i),
+            .Declared -> self.chosen(e, i, self.count),
+        }
+    }
+
+    /// What a question answers on a cycle; none where nothing is on one.
+    fn declared() -> int? { match self.shape { .Below -> null, .Least -> 0, .Declared -> DECLARED } }
+
+    fn definitions() -> List<EngineDefinition> {
+        let declared = self.declared()
+        [
+            EngineDefinition {
+                query: "input",
+                body_print: code_print("1"),
+                input: true,
+                run: (_e, a) -> Answer { n: self.holds.get()[Place.from_saved(a)!.i] }.saved(),
+                stamp: (_e, a) -> {
+                    let i = Place.from_saved(a)!.i
+                    if i % 3 == 0 { null } else { self.edits.get()[i] }
+                },
+            },
+            EngineDefinition {
+                query: "node",
+                body_print: code_print("1"),
+                input: false,
+                run: (e, a) -> Answer { n: self.ran(e, Place.from_saved(a)!.i) }.saved(),
+                cycle: (_e, _a) -> if declared == null { null } else { Answer { n: declared! }.saved() },
+                fixpoint: self.shape is .Least,
+            },
+        ]
+    }
+
+    /// What every question answers, worked out with no engine: each below from those under it; on cycles, from all 0
+    /// until nothing grows. None where a cycle answers what it declares, which only its reads tell.
+    fn truths() -> List<int>? {
+        if self.shape is .Declared { return null }
+        mut out = [if i < self.inputs { self.holds.get()[i] } else { 0 } for i in 0..self.count]
+        if self.shape is .Below {
+            for i in self.inputs..self.count {
+                mut so_far = i
+                for s in 0..1 + mixed([self.seed, i], 4) { so_far = (so_far * 31 + out[mixed([self.seed, i, s, so_far % 3], i)] + 1) % 1000003 }
+                out.set(i, (so_far % 3 + self.print_moves(i)) % 3)
+            }
+            return out
+        }
+        for _turn in 0..self.count {
+            for i in self.inputs..self.count {
+                if (0..1 + mixed([self.seed, i], 3))
+                    .any((k) -> out[mixed([self.seed, i, k], self.count)] == 1) { out.set(i, 1) }
+            }
+        }
+        out
+    }
+
+    /// Input `i` edited, to what it held or otherwise.
+    fn edited(i: int) {
+        self.holds.set_at(i, self.roll(if self.shape is .Least { 2 } else { 3 }))
+        self.edits.set_at(i, self.edits.get()[i] + 1)
+    }
+}
+
+/// `s`'s blobs and names, apart from it.
+fn copied(s: EngineMemoryStore) -> EngineMemoryStore { EngineMemoryStore { blobs: Cell.new(s.blobs.get()), names: Cell.new(s.names.get()) } }
+
+/// The questions `e` worked out since `from`, inputs apart, each spelled.
+fn worked_since(e: Engine, from: int) -> List<string> { ["${Place.from_saved(r.question.arguments)!.i}" for r in e.done.get().drop(from) if r.question.query == "node"] }
+
+/// The world `seed` makes, small where `few`.
+fn world(seed: int, shape: Shape, few: bool) -> World {
+    let inputs = 2 + seed % 5
+    World {
+        seed: seed,
+        shape: shape,
+        inputs: inputs,
+        count: if few { inputs + 3 + seed % 12 } else { inputs + 5 + seed % 40 },
+        holds: Cell.new([0 for _i in 0..inputs]),
+        edits: Cell.new([0 for _i in 0..inputs]),
+    }
+}
+
+/// What goes wrong over `turns` edits of the world `seed` makes: the first fault, spelled; none where nothing does.
+/// Where `few`, the world is small, most edits are in one process and one question is asked after each: what a question
+/// rests on then moves with nothing else asked to set it right.
+fn fault(seed: int, shape: Shape, turns: int, few: bool = false) -> string? {
+    let w = world(seed, shape, few)
+    let inputs = w.inputs
+    let store = memory_store()
+    mut e = w.opened(store)
+    for turn in 0..turns {
+        let edited = [w.roll(inputs) for _k in 0..w.roll(3)]
+        for i in edited { w.edited(i) }
+        let next = w.roll(if few { 3 } else { 2 }) == 0
+        if next {
+            e.kept_frontier("w")
+            if w.roll(3) == 0 { w.print.set(1 - w.print.get()) }
+            if w.roll(3) == 0 { let _ = e.compacted() }
+            e = w.opened(store)
+            e.resumed("w")
+        } else {
+            e.changed([w.asking(i).key for i in edited])
+        }
+        let fresh = w.opened(memory_store())
+        let traced = w.opened(copied(store))
+        let from = e.done.get().length
+        let truths = w.truths()
+        for _k in 0..if few { 1 } else { 1 + w.roll(3) } {
+            let i = inputs + w.roll(w.count - inputs)
+            let told = [w.asked(x, i) for x in [e, fresh, traced]]
+            let truth = truths?.get(i) ?? told[1]
+            if told.any(it != truth) { return "seed ${seed} turn ${turn}: ${i} is ${truth}, answered ${told[0]}, afresh ${told[1]}, by traces ${told[2]}" }
+        }
+        let broken = e.graph.get().unlawful()
+        if broken != null { return "seed ${seed} turn ${turn}: place ${broken!} stands on one that does not" }
+        let mine = worked_since(e, from)
+        let asked = worked_since(fresh, 0)
+        let extra = [q for q in mine if !asked.contains(q)]
+        if shape is .Below && !extra.is_empty() { return "seed ${seed} turn ${turn}: ${extra.join(" ")} worked out, never asked" }
+        let by_traces = worked_since(traced, 0)
+        if shape is .Below && mine.length > by_traces.length { return "seed ${seed} turn ${turn}: worked ${mine.join(" ")}, by traces ${by_traces.join(" ")}" }
+    }
+    null
+}
+
+/// What goes wrong over `turns` edits of a small world of `shape` whose questions edit an input as they run: the first fault,
+/// spelled; none where nothing does. Asked so, a question may answer what it read before; then nothing stands on one that
+/// does not, and asked once more it answers as plain code does.
+fn stirred_fault(seed: int, shape: Shape, turns: int) -> string? {
+    let w = world(seed, shape, true)
+    let e = w.opened(memory_store())
+    for turn in 0..turns {
+        let first = w.roll(w.inputs)
+        w.edited(first)
+        e.changed([w.asking(first).key])
+        let i = w.inputs + w.roll(w.count - w.inputs)
+        w.restless.set(true)
+        let _ = w.asked(e, i)
+        w.restless.set(false)
+        let broken = e.graph.get().unlawful()
+        if broken != null { return "seed ${seed} turn ${turn}: place ${broken!} stands on one that does not" }
+        let told = w.asked(e, i)
+        let truth = w.truths()![i]
+        if told != truth { return "seed ${seed} turn ${turn}: ${i} is ${truth}, answered ${told}" }
+    }
+    null
+}
+
+/// The first three faults of `count` worlds of `shape`.
+fn faults(shape: Shape, count: int) -> string { [f! for seed in 0..count for f in [fault(seed, shape, 12)] if f != null].take(3).join("; ") }
+
+/// How long the run of what was read is after `turns` edits in one process, none of them kept, and how long at its
+/// longest: one question reading eight others, or the last first, as the input says.
+fn run_lengths(turns: int) -> List<int> {
+    let holds = Cell.new(0)
+    let e = Engine
+        .opened(
+            memory_store(),
+            [
+                EngineDefinition {
+                    query: "input",
+                    body_print: code_print("1"),
+                    input: true,
+                    run: (_e, _a) -> Answer { n: holds.get() }.saved(),
+                },
+                EngineDefinition {
+                    query: "node",
+                    body_print: code_print("1"),
+                    input: false,
+                    run: (e, a) -> {
+                        let i = Place.from_saved(a)!.i
+                        if i > 0 { return Answer { n: i }.saved() }
+                        let turned = Answer.from_saved(e.asked(question(0, true)))!.n % 2
+                        Answer {
+                            n: [Answer
+                                .from_saved(e.asked(question(if turned == 0 { k } else { 9 - k }, false)))!
+                                .n for k in 1..9]
+                                .fold(0, (n, x) -> n * 10 + x),
+                        }
+                            .saved()
+                    },
+                },
+            ],
+        )
+    mut longest = 0
+    for turn in 0..turns {
+        holds.set(turn)
+        e.changed([question(0, true).key])
+        let n = Answer.from_saved(e.asked(question(0, false)))!.n
+        if n != if turn % 2 == 0 { 12345678 } else { 87654321 } { return [-1, turn] }
+        longest = [longest, e.graph.get().stretches.get().run.count.get()]
+            .fold(0, (a, b) -> if a > b { a } else { b })
+    }
+    [e.graph.get().stretches.get().run.count.get(), longest]
+}
+
+spec "the graph of reads, under random edits" {
+    then "a question that reads otherwise at every edit of a process that keeps nothing leaves no more than its run's shortest" {
+        let lengths = run_lengths(500)
+        facts({"answered": lengths[0] > 0, "let go of": lengths[1] < 100})
+    }
+    then "questions whose reads appear and vanish answer as afresh, none worked out unasked, none worked out twice over" { same(faults(Shape.Below, 40), "") }
+    then "questions on cycles, solved least, answer as plain code does" { same(faults(Shape.Least, 40), "") }
+    then "questions on cycles that answer what they declare answer as afresh" { same(faults(Shape.Declared, 40), "") }
+    then "questions on cycles, one asked an edit, answer as plain code does" {
+        same(
+            [f! for seed in 0..100 for f in [fault(seed, Shape.Least, 12, few: true)] if f != null]
+                .join("; "),
+            "",
+        )
+    }
+    then "questions that edit an input as they run leave nothing standing on what they moved, their reads vanishing or on cycles" {
+        same(
+            [f! for shape in [Shape.Below, Shape.Least] for seed in 0..200 for f in [stirred_fault(seed, shape, 12)] if f != null]
+                .join("; "),
+            "",
+        )
+    }
+    then "a question worked out while another of its cycle is checked, and read by none yet, is on that cycle still" {
+        same(
+            [f! for seed in [428, 494] for f in [fault(seed, Shape.Declared, 12)] if f != null]
+                .join("; "),
+            "",
+        )
+    }
+    then "an input no question asks any more, read by one that stands still, is told of by the next process" { same(fault(653, Shape.Below, 12) ?? "", "") }
+    then "a cycle solved least that moved is solved again whole, none of it kept standing on what it was" {
+        same(
+            [f! for seed in [1613, 1692, 12105, 41072, 41712, 43037, 44135] for f in [fault(seed, Shape.Least, 12)] if f != null]
+                .join("; "),
+            "",
+        )
+    }
+    then "a record of a cycle does not stand where what it read outside rests on the cycle" { same(fault(1687, Shape.Declared, 12) ?? "", "") }
+    then "a cycle is learned at once, and found again by a check that worked it out" {
+        same(
+            [f! for seed in [52, 107, 530, 779] for f in [fault(seed, Shape.Declared, 12)] if f != null]
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a set of places put in at once" {
+    then "holds what putting each in holds, over what it held before" {
+        let places = [(i * 7919 + 13) % 5000 for i in 0..2000].concat([0, 63, 64, 4999])
+        let one = EnginePlaces {}
+        let all = EnginePlaces {}
+        for p in [3, 70, 9000] {
+            let _ = one.put(p)
+            let _ = all.put(p)
+        }
+        for p in places { let _ = one.put(p) }
+        all.put_all(places)
+        let empty = EnginePlaces {}
+        empty.put_all([])
+        same(
+            "${all.listed() == one.listed()} ${all.listed().length} ${empty.listed().length}",
+            "true 2005 0",
+        )
+    }
+}

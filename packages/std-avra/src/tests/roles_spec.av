@@ -1,0 +1,70 @@
+// A record literal's self-filling fields: the roles `@std/meta` names, filled where a literal leaves the field off.
+use @std.test.{all_of, same}
+use @std.ir.{Ins}
+use lowers.{AvraBuilt}
+
+/// `@std/meta`'s role types, as a package beside the program the specs build.
+const ROLE_META: string = "export type Site = int\nexport type Words = fn() -> string\nexport type Cells = List<ptr>\nexport type Structural = List<ptr>\nexport type Opaque = bool\n"
+
+/// The program whose entry is `entry`, over the real prelude and `@std/meta`'s role types.
+fn built_roles(entry: string) -> AvraBuilt { prelude_built(entry, {"@std.meta": ROLE_META}) }
+
+/// What the program `b` refuses, each by the words it said.
+fn role_refused(b: AvraBuilt) -> string {
+    b.refused.map(it.voice.said).concat(b.units.flat_map(it.refused).map(it.voice.said)).join(" / ")
+}
+
+/// Each site the program `b` lays, in order: a whole number that is no list's room, a field's written default aside.
+fn role_sites(b: AvraBuilt) -> List<int> {
+    let units = [b.entry].concat(b.units.filter(!it.symbol.spelled().contains("~default")))
+    [v for u in units for rooms in [rooms_read(u.ins)] for i in u.ins for v in site_laid(i, rooms)]
+}
+
+/// The registers the instructions `ins` read a list's room from.
+fn rooms_read(ins: List<Ins>) -> List<int> {
+    ins.flat_map((i) -> match i { .CallRt(_, f, xs) -> if f == "avra_array_sized" { xs.map(it.index) } else { [] }, _ -> [] })
+}
+
+/// The whole number `i` lays, where no list's room is read from it.
+fn site_laid(i: Ins, rooms: List<int>) -> List<int> {
+    match i { .ConstInt(r, v) -> if rooms.contains(r.index) { [] } else { [v] }, _ -> [] }
+}
+
+/// The sites of `outer` and the `Mark` under it, whose name is `name`.
+fn nested_sites(name: string) -> List<int> {
+    role_sites(
+        built_roles(
+            "use @std.meta.{Site}\ntype Mark = { name: string = \"a\", kid: Mark? = null, at: Site }\nlet outer = Mark { kid: Mark { name: \"${name}\" } }\n",
+        ),
+    )
+}
+
+spec "roles — a Site field left off" {
+    then "is filled with the literal's own site, never refused ungiven" {
+        let b = built_roles("use @std.meta.{Site}\ntype Mark = { at: Site }\nlet m = Mark {}\n")
+        same(role_refused(b), "")
+    }
+    then "two literals of one shape stand at sites apart" {
+        let b = built_roles("use @std.meta.{Site}\ntype Mark = { at: Site }\nlet a = Mark {}\nlet b = Mark {}\n")
+        same("${role_sites(b).distinct().length}", "2")
+    }
+    then "two literals of one shape in two definitions stand at sites apart" {
+        let b = built_roles("use @std.meta.{Site}\ntype Mark = { at: Site }\nfn a() -> Mark { Mark {} }\nfn b() -> Mark { Mark {} }\nlet x = a()\nlet y = b()\n")
+        same("${role_sites(b).distinct().length}", "2")
+    }
+    then "an edit below a literal moves the literal it edits and nothing above it" {
+        let first = nested_sites("x")
+        let second = nested_sites("y")
+        all_of(
+            [
+                same("${first.length}", "2"),
+                same("${first[0] != second[0]}", "true"),
+                same("${second[1]}", "${first[1]}"),
+            ],
+        )
+    }
+    then "a type of one's own named Site is no role, and its field is still ungiven" {
+        let b = built_roles("type Site = int\ntype Mark = { at: Site }\nlet m = Mark {}\n")
+        same(role_refused(b), "the field `at` is given no value, and it has no default")
+    }
+}

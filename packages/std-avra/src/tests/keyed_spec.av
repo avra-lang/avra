@@ -1,0 +1,108 @@
+// A keyed component instance: `list rows by it.id { r -> row r }` states the key once on the source's field and makes each
+// row the body builds wear it; a repeated row that keeps state is refused without one.
+use @std.test.{same}
+use lowers.{avra_lowered}
+
+/// What `text`, a file alone, refuses, each voice's words.
+fn keyed_refused(text: string) -> string {
+    let l = avra_lowered(text)
+    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join(" / ")
+}
+
+const KEYED_COMPONENTS: string = "component row(label: string) {\n    key: string? = null\n}\n\ncomponent box(items: List<row> = []) {}\n\ntype Src = { id: string, label: string }\n\n"
+
+const STATEFUL: string = "component tick(label: string) {\n    key: string? = null\n    state n: int = 0\n}\n\ncomponent panel(items: List<tick> = []) {}\n\ntype Src = { id: string, label: string }\n\n"
+
+spec "keyed instances — a keyed list" {
+    then "lowers each element's body as a row wearing the source field's key" {
+        same(
+            keyed_refused(
+                "${KEYED_COMPONENTS}fn f() -> box {\n    let src = [Src { id: \"a\", label: \"x\" }]\n    box src by it.id { s -> row s.label {} }\n}\n\nf()\n",
+            ),
+            "",
+        )
+    }
+    then "takes a source that is a call" {
+        same(
+            keyed_refused(
+                "${KEYED_COMPONENTS}fn listed() -> List<Src> { [Src { id: \"a\", label: \"x\" }] }\n\nfn f() -> box {\n    box listed() by it.id { s -> row s.label {} }\n}\n\nf()\n",
+            ),
+            "",
+        )
+    }
+    then "lets the body bind before its row" {
+        same(
+            keyed_refused(
+                "${KEYED_COMPONENTS}fn f() -> box {\n    let src = [Src { id: \"a\", label: \"x\" }]\n    box src by it.id { s ->\n        let tag = s.label\n        row tag {}\n    }\n}\n\nf()\n",
+            ),
+            "",
+        )
+    }
+    then "refuses a source field of another type than the rows' key" {
+        same(
+            keyed_refused(
+                "component row(label: string) {\n    key: string? = null\n}\n\ncomponent box(items: List<row> = []) {}\n\ntype Num = { id: int, label: string }\n\nfn f() -> box {\n    let src = [Num { id: 1, label: \"x\" }]\n    box src by it.id { s -> row s.label {} }\n}\n\nf()\n",
+            ),
+            "a keyed list keys each row by `id`, which is `int`, and a `row` row's key is `string`",
+        )
+    }
+    then "keys a stateful row instead of refusing it repeatedly" {
+        same(
+            keyed_refused(
+                "${STATEFUL}fn f() -> panel {\n    let src = [Src { id: \"a\", label: \"x\" }]\n    panel src by it.id { s -> tick s.label {} }\n}\n\nf()\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "repeated rows — a stateful row wears a key" {
+    then "refuses an unkeyed row a comprehension makes" {
+        same(
+            keyed_refused(
+                "${STATEFUL}fn f() -> List<tick> {\n    let rs = [\"a\", \"b\"]\n    [tick r for r in rs]\n}\n\nf()\n",
+            ),
+            "a repeated `tick` keeps state and wears no key, so its state stays with its place and lands on whichever row holds that place next",
+        )
+    }
+    then "refuses an unkeyed row a loop makes" {
+        same(
+            keyed_refused(
+                "${STATEFUL}fn f() -> List<tick> {\n    let rs = [\"a\", \"b\"]\n    mut out: List<tick> = []\n    for r in rs {\n        out.push(tick r)\n    }\n    out\n}\n\nf()\n",
+            ),
+            "a repeated `tick` keeps state and wears no key, so its state stays with its place and lands on whichever row holds that place next",
+        )
+    }
+    then "lets a row wear its key explicitly" {
+        same(
+            keyed_refused(
+                "${STATEFUL}fn f() -> List<tick> {\n    let rs = [\"a\", \"b\"]\n    [tick r { key: r } for r in rs]\n}\n\nf()\n",
+            ),
+            "",
+        )
+    }
+    then "lets a component that keeps no state repeat unkeyed" {
+        same(
+            keyed_refused(
+                "component plain(label: string) {\n    key: string? = null\n}\n\nfn f() -> List<plain> {\n    let rs = [\"a\", \"b\"]\n    [plain r for r in rs]\n}\n\nf()\n",
+            ),
+            "",
+        )
+    }
+    then "gives a row key to the keyed body's first instance alone" {
+        same(
+            keyed_refused(
+                "${STATEFUL}fn f() -> panel {\n    let src = [Src { id: \"a\", label: \"x\" }]\n    panel src by it.id { s ->\n        let first = tick s.label {}\n        tick s.label {}\n    }\n}\n\nf()\n",
+            ),
+            "a repeated `tick` keeps state and wears no key, so its state stays with its place and lands on whichever row holds that place next",
+        )
+    }
+    then "does not count a component inside a lambda as repeated" {
+        same(
+            keyed_refused(
+                "${STATEFUL}fn f() -> List<fn() -> tick> {\n    let rs = [\"a\", \"b\"]\n    [fn() { tick r {} } for r in rs]\n}\n\nf()\n",
+            ),
+            "",
+        )
+    }
+}

@@ -1,0 +1,112 @@
+//! WHAT FOLLOWS A COMPONENT'S WORD IS ITS INSTANCE'S, settled where a tree is meant so every later pass reads the one
+//! answer off the tree. A name after the word of a component with a head seat is that head — `counter id { key: id }`
+//! reads `id` and binds nothing — and after a headless one's word the name its instance binds, `command run { … }`. A
+//! block after the word alone is the instance's block, never a trailing block handed to a call: `group { item "a" }`.
+use @std.syntax.{SyntaxFill, SyntaxMeant, SyntaxTree}
+use avra.{
+    AvraComponent_,
+    AvraInstance,
+    AvraMade,
+    AvraPostfix,
+    AvraStep,
+    parse_avra_rule_id_component_,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_led,
+    parse_avra_rule_id_made,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_trail,
+}
+use worded.{keyed_reading}
+
+/// What a tree's instances are read by: whether a name is a component with a head seat, and whether it is one at all.
+export type AvraComponentNames = { headed: fn(string) -> bool, instanced: fn(string) -> bool }
+
+/// `m` with each instance led by a name after the word of a component with a head seat, and each block written after a
+/// component's word alone, read as an instance led by its head or its block — `names` saying which names those are,
+/// beside the components `m` declares.
+export fn heads_read(m: SyntaxMeant, names: AvraComponentNames) -> SyntaxMeant {
+    let t = m.tree
+    let own = components_written(t)
+    let headed = (n: string) -> own.any((c) -> c.word == n && c.headed) || names.headed(n)
+    let instanced = (n: string) -> own.any(it.word == n) || names.instanced(n)
+    let found = [
+        e for e in 0..t.count() if named_head(t, e).any(headed) || blocked(t, e).any(instanced) || headed_postfix(t, e).any(headed) || headed_call(t, e).any(headed)
+    ]
+    if found.is_empty() { m } else { heads_read(led_again(m, found), names) }
+}
+
+/// `m` with each node `found` names read again as an instance led by its head or its block — the outer alone where one
+/// stands in another, for the inner is found again in what the outer reads as.
+export fn led_again(m: SyntaxMeant, found: List<int>) -> SyntaxMeant {
+    let t = m.tree
+    let outer = found.filter((e) -> !found.any((p) -> p > e && p - t.size(p) < e))
+    mut fills: Map<int, SyntaxFill> = {}
+    for e in outer { fills.set(e, SyntaxFill { tree: keyed_reading(t, e, parse_avra_rule_id_led) }) }
+    m.replaced(fills)
+}
+
+/// The component word of the node `e` of `t`, where it is an instance written with a name after that word.
+fn named_head(t: SyntaxTree, e: int) -> List<string> {
+    when {
+        t.rule_of(e) == parse_avra_rule_id_instance -> {
+            let i = AvraInstance { tree: t, at: e }
+            if i.bound() == null { [] } else { [i.name()].filter(it != null).map(it!) }
+        }
+        t.rule_of(e) == parse_avra_rule_id_made -> {
+            let i = AvraMade { tree: t, at: e }
+            if i.ident() == null { [] } else { [i.name()].filter(it != null).map(it!) }
+        }
+        _ -> []
+    }
+}
+
+/// The name of the node `e` of `t`, where it is a bare name followed by a block alone.
+fn blocked(t: SyntaxTree, e: int) -> List<string> {
+    postfix_head(t, e, (steps) -> steps.length == 1 && t.children(steps[0].at).take(1).any((c) -> t.rule_of(c) == parse_avra_rule_id_trail))
+}
+
+/// The name the node `e` of `t` calls, where it is written with one bare value in parentheses and a block — `tally (n) { … }`:
+/// a headed component's head and block, which the postfix reading makes a call. Any other call is left to the grammar:
+/// asking every call's name would tie every file's reading to the package's whole layer.
+fn headed_call(t: SyntaxTree, e: int) -> List<string> {
+    postfix_head(
+        t,
+        e,
+        (steps) -> {
+            if steps.length != 1 || steps[0].called() == null { return false }
+            let given = steps[0].argument()
+            given.length == 1 && given[0].label() == null && given[0].spread() == null && t.children(steps[0].at).any((c) -> t.rule_of(c) == parse_avra_rule_id_trail)
+        },
+    )
+}
+
+/// The name of the node `e` of `t`, where it is a headed component's word made a postfix head — `flags ["--a"]`: a
+/// head that starts with a bracket, which the postfix reading keeps. An instance written inside what the postfix starts
+/// at, `[tag r for r in rs].length`, is that part's own and never the postfix's head. A called head is left to the grammar:
+/// asking every call's name would tie every file's reading to the package's whole layer.
+fn headed_postfix(t: SyntaxTree, e: int) -> List<string> {
+    let word = postfix_head(t, e, (steps) -> !steps.is_empty() && steps[0].expr() != null)
+    if !word.is_empty() { return word }
+    if t.rule_of(e) != parse_avra_rule_id_postfix { return [] }
+    let p = AvraPostfix { tree: t, at: e }
+    if p.step().is_empty() { return [] }
+    let m? = p.primary()?.made() else { return [] }
+    if m.ident() == null || m.settings() != null || m.call() != null { return [] }
+    [m.name()].filter(it != null).map(it!)
+}
+
+/// The name a postfix node `e` of `t` starts at, where its steps are as `fits` asks; none for any other node.
+fn postfix_head(t: SyntaxTree, e: int, fits: fn(List<AvraStep>) -> bool) -> List<string> {
+    if t.rule_of(e) != parse_avra_rule_id_postfix { return [] }
+    let p = AvraPostfix { tree: t, at: e }
+    if !fits(p.step()) { return [] }
+    [p.primary()?.name()].filter(it != null).map(it!)
+}
+
+/// A component a tree declares: its word, and whether it has a head seat.
+type AvraWrittenComponent = { word: string, headed: bool }
+
+/// Each component `t` declares.
+fn components_written(t: SyntaxTree) -> List<AvraWrittenComponent> {
+    [AvraWrittenComponent { word: w!.written(), headed: !c.param().is_empty() } for e in 0..t.count() if t.rule_of(e) == parse_avra_rule_id_component_ for c in [AvraComponent_ { tree: t, at: e }] for w in [c.word()] if w != null]
+}

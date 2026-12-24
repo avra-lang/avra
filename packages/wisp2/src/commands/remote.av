@@ -1,0 +1,502 @@
+//! `wisp2 remote` — WHERE DOES IT RUN? On one of GitHub's runners, held warm. Nobody names one: this worktree is a lane,
+//! which keeps to the runner it had, shares it with another lane or two, and is given another where its own is gone. The
+//! files go as they stand, with no commit, and those a run makes or changes come back, but for what git ignores. A run is
+//! the runner's own, so a connection lost loses nothing of it.
+//!
+//!     wisp2 remote run <task> "<line>"           the line, in this tree, there; its words and its status
+//!     wisp2 remote test <task> <package> [--runners n] [--here] [--beside <log>] [--wait]
+//!                                                a package's specs and program tests, dealt to the runners that hold the trunk's
+//!                                                answers, as many as pay for themselves and no more than n, or run by this machine;
+//!                                                a file that counts no case did not run, and is never green
+//!     wisp2 remote wait <run-id|log>             block on a run that left the terminal, and print only its verdict
+//!     wisp2 remote cancel [<run-id|log>]         that run stopped, or all this lane runs where none is named, and which they were
+//!     wisp2 remote list                          the runners that stand, who runs on each and what is free
+//!     wisp2 remote save                          this tree made the one a new lane starts as, for every later start
+//!     wisp2 remote stop --on <name>              a runner ended, unless another lane runs on it
+//!     wisp2 remote publish [--here]              `src/remote/host`, what a runner starts with, put where one reads it
+//!
+//! `<task>` is the one the run serves, `avra-xxxx`: a run that names none is refused.
+//! `--whole` is a runner no other lane shares, for what needs its memory. `--on <name>` is one runner and no other.
+//! `--with-commit <commit>` sends a commit's sources along, which git is not there to give: what `measure landing --before` is
+//! made of.
+//! `test` ends with one log of it all; `--beside` such a log says only the failures that one has not, and nothing where a
+//! file of either did not run.
+//! A tree whose engine is not the trunk's takes a store beside the shared one by itself: it begins as links to what that one
+//! holds, no other lane reads what it writes, nor loses what the shared one keeps. `--own-store` asks for an empty one, gone
+//! with the run.
+//! Run by a claude-sock worker (`CLAUDE_SOCK_NAME` set), `run` and `test` detach and wake the worker once with their compact
+//! verdict; `--verbose` asks for the per-file lines and the line's own output, and the verdict is the only output by default.
+//! A run is refused where the compiler of the trunk's head did not build on its runner: `--behind` goes on with the one that
+//! stands there, for the lane that mends the trunk. A run given any compiler but the head's names it in its verdict.
+//! `--wait` starts the run apart itself and waits here for its verdict, under one ten-minute call; where it goes on past
+//! that, the line names the run id to wait on again with `remote wait`.
+use @std.cli.{CliResult, Runnable, arg, argv, command, flag, option}
+use @std.io.{text_at}
+use @std.process.{this_program}
+use @std.text.{pad_right, parse_int}
+use @std.time.{now_ns, secs}
+use commands.children.{room_for}
+use commands.steps.{printed, tenths, told, tree_root}
+use remote.asked.{LISTED_WITHIN, RemoteAsked, lane_ended, status_of}
+use remote.github.{RemoteName, RemoteStanding}
+use remote.copies.{copies_root, copies_told, stale_now}
+use remote.publish.{RemoteHost}
+use remote.quiet.{hush}
+use remote.near.{near_put}
+use remote.lane.{RemoteLane}
+use remote.pool.{POOL, RemoteSeeker, ending_said, has_disk}
+use remote.net.{run_called}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.round.{RemotePackage, RemoteRound}
+use remote.runner.{Runner}
+use remote.save.{saved as saved_tree}
+use remote.task.{RemoteErrand}
+use remote.tree.{RemoteTree}
+use remote.trunk.{TRUNK, TrunkFollow, tree_store}
+use remote.wait.{
+    STILL_RUNNING,
+    WAIT_CAP_MS,
+    detach,
+    detached,
+    failure_note,
+    keep_verdict,
+    run_report,
+    started_line,
+    still_going,
+    test_report,
+    wait_at,
+    wake_log,
+    wake_to,
+    worker,
+}
+use remote.wire.{RemoteStatus}
+use runs.commit.{WispCommit}
+use runs.verdict.{counted, red_files, test_status}
+
+type RemoteCmd = {}
+
+impl Runnable for RemoteCmd {
+    fn run(args: CliResult) -> int {
+        let on = if args.option("on").is_empty() { null } else { RemoteName(args.option("on")) }
+        let room = if args.has_flag("whole") { RemoteRoom.Whole } else { RemoteRoom.Share }
+        let verb = args.arg("verb")
+        if verb == "wait" {
+            return waited(args.args_of("line"))
+        }
+        if verb == "test" && on != null {
+            return told(
+                "remote test",
+                "a package's tests, over runners",
+                () -> .Err("a test takes the runners that are free: --on is for run"),
+            )
+        }
+        if verb == "run" || verb == "test" {
+            let store = if args.has_flag("own_store") { RemoteStore.Own } else { tree_store() }
+            return ended_by_remote(args, verb, on, room, store, args.has_flag("verbose"))
+        }
+        match verb {
+            "cancel" -> told(
+                "remote cancel",
+                "what this lane runs, stopped",
+                () -> cancelled(args.args_of("line")),
+            ),
+            "list" -> if args.has_flag("copies") {
+                told(
+                    "remote list",
+                    "the copies of this tool nothing uses, none of them removed",
+                    unused_copies,
+                )
+            } else {
+                told("remote list", "the runners that stand", listed)
+            },
+            "save" -> told(
+                "remote save",
+                "this tree, for every later start",
+                () -> saved(
+                    TrunkFollow { behind: args.has_flag("behind"), saved: args.has_flag("behind") },
+                ),
+            ),
+            "stop" -> told("remote stop", "a runner ended", () -> stopped(on)),
+            "publish" -> told(
+                "remote publish",
+                "what a runner starts with",
+                () -> published(args.has_flag("here")),
+            ),
+            other -> told(
+                "remote",
+                "where does it run?",
+                () -> .Err(
+                    "`${other}` is none of run, test, wait, cancel, list, save, stop, publish",
+                ),
+            ),
+        }
+    }
+}
+
+export command remote {
+    description: "Run on a warm GitHub runner, with this tree's files as they stand: run <task> \"<line>\", test <task> <package>, wait <run-id|log>, cancel [<run-id|log>], list, save, stop, publish"
+    flags: [whole, own_store, stdin, here, own_compiler, fixed_point, verbose, wait, behind, copies]
+    options: [on, with_commit, runners, beside]
+    args: [verb, line]
+    run: RemoteCmd {}
+}
+
+export arg verb {
+    description: "run, test, wait, cancel, list, save, stop or publish"
+    required: true
+}
+
+export arg line {
+    description: "the task it serves, then the line to run, quoted, or the package to test"
+    variadic: true
+}
+
+export flag whole {
+    description: "a runner no other lane shares, for what needs its memory"
+}
+
+export flag own_store {
+    description: "an empty store made for this run and gone with it, for what a kept one may have misled"
+}
+
+export flag stdin {
+    description: "the line reads what this is given to read, taken whole before it begins; without it, nothing"
+}
+
+export flag own_compiler {
+    description: "with test: judged by this tree's own avra3, built on each runner first, by the trunk's, one generation"
+}
+
+export flag fixed_point {
+    description: "with --own-compiler: the own avra3 built again by itself, and that one judges"
+}
+
+export flag copies {
+    description: "with list: this tool's own built copies here that nothing used for a day, which its clean-up lets go of; none is removed"
+}
+
+export flag here {
+    description: "with test: on this machine, a file at a time; with publish: its specs run so, where no runner can be had"
+}
+
+export flag verbose {
+    description: "with run or test: the per-file lines and the line's own output, as well as the verdict"
+}
+
+export flag wait {
+    description: "with run or test: start apart and wait here for the verdict, under one ten-minute call; where it goes on, wait <run-id> again"
+}
+
+export flag behind {
+    description: "with run, test or save: go on with the compiler that stands on the runner where the trunk head's did not build, the saved one too where it has no other, as the lane that mends the trunk must"
+}
+
+export option beside {
+    description: "with test: the log of an earlier one, whose failures are not this one's"
+}
+
+export option with_commit {
+    description: "with run: a commit whose packages and runtime are put at build/commits/<sha> there, as `measure landing --before` reads them"
+}
+
+export option on {
+    description: "one runner by its name, and no other"
+}
+
+export option runners {
+    description: "the most runners that share a package's tests; as many as pay for themselves when unset"
+}
+
+/// A run that names no task, apart from any status a line ends by.
+const REFUSED = 2
+
+/// What a remote command came to: its own status, and the one compact verdict it says (and wakes its worker with).
+type CmdEnd = { status: int, message: string }
+
+/// The counts of a round that made no run at all.
+const NO_RUNS: string = "0 files: 0 passed, 0 failed, 0 did not run, 0 not this host"
+
+/// `wait` on the run `words` name: its compact verdict where it ended, or the line to wait on again where its chunk ran
+/// out. Only that one line is printed, and the run's own status is the answer.
+fn waited(words: List<string>) -> int {
+    let target = words.first() ?? ""
+    if target.is_empty() {
+        eprintln("remote wait: name a run id or a log")
+        return REFUSED
+    }
+    waited_on(target)
+}
+
+/// `run` or `test` from a claude-sock worker: leave the terminal in a detached half, which wakes the worker once with the
+/// verdict; run here, in the foreground, otherwise. `--verbose` gives the per-file lines and the line's own output.
+/// `--wait` starts the detached half whatever launched it and waits here for its compact verdict.
+fn ended_by_remote(
+    args: CliResult,
+    verb: string,
+    on: RemoteName?,
+    room: RemoteRoom,
+    store: RemoteStore,
+    verbose: bool,
+) -> int {
+    let waiting = args.has_flag("wait")
+    let reads = args.has_flag("stdin")
+    if (waiting || worker() != null) && !detached() {
+        let given = if reads { text_at("/dev/stdin") } else { null }
+        return match detach(this_program(), argv(), tree_root() catch ".", given) {
+            .Ok(log) -> if waiting {
+                waited_on(log)
+            } else {
+                println(started_line(verb, log))
+                0
+            },
+            .Err(why) -> {
+                eprintln("remote: ${why}")
+                REFUSED
+            },
+        }
+    }
+    hush(!verbose)
+    Runner.swept_here()
+    let words = args.args_of("line")
+    let follow = TrunkFollow { behind: args.has_flag("behind"), saved: args.has_flag("behind") }
+    let end = if verb == "run" {
+        ran(words, on, room, store, reads, args.option("with_commit"), verbose, follow)
+    } else {
+        tested(
+            words,
+            room,
+            store,
+            if args.has_flag("here") { null } else { most_runners(args.option("runners")) },
+            args.option("beside"),
+            args.has_flag("own_compiler"),
+            args.has_flag("fixed_point"),
+            verbose,
+            follow,
+        )
+    }
+    let said = if verbose { follow.closed(follow.note()) } else { end.message }
+    if !said.is_empty() { println(said) }
+    if detached() {
+        keep_verdict(end.message)
+        let name = if waiting { "" } else { worker() ?? "" }
+        if !name.is_empty() {
+            let failed = match wake_to(name, end.message) {
+                .Ok(_) -> "",
+                .Err(why) -> "remote: wake not sent: ${why}",
+            }
+            if !failed.is_empty() { eprintln(failed) }
+        }
+    }
+    end.status
+}
+
+/// Wait on the run `target` names, printing its compact verdict and answering its status, or the line to wait on again
+/// where this call's bound passed.
+fn waited_on(target: string) -> int {
+    let root = tree_root() catch why -> {
+        eprintln("remote wait: ${why}")
+        return REFUSED
+    }
+    match wait_at(target, root, WAIT_CAP_MS) {
+        .Ok(.Done(said)) -> {
+            println(said.message)
+            said.status
+        },
+        .Ok(.Going(log)) -> {
+            println(still_going(log))
+            STILL_RUNNING
+        },
+        .Err(why) -> {
+            eprintln("remote wait: ${why}")
+            REFUSED
+        },
+    }
+}
+
+/// The line of `words`, and its own status, verbose where asked.
+fn ran(
+    words: List<string>,
+    on: RemoteName?,
+    room: RemoteRoom,
+    store: RemoteStore,
+    reads: bool,
+    commit: string,
+    verbose: bool,
+    follow: TrunkFollow,
+) -> CmdEnd {
+    let task = words.first() ?? ""
+    let errand = RemoteErrand.read(words) catch why -> {
+        if verbose { eprintln("remote run: ${why}") }
+        return CmdEnd { status: REFUSED, message: run_report(task, REFUSED, wake_log(), why) }
+    }
+    let asked = RemoteAsked {
+        on: on,
+        room: room,
+        store: store,
+        line: errand.words.join(" "),
+        reads: reads,
+        with_commit: commit,
+        verbose: verbose,
+        follow: follow,
+        after: (job, made, minutes) -> {
+            let said = near_put(job, room, made, minutes)
+            if !said.is_empty() { job.runner.said(said) }
+        },
+    }
+    let status = asked.ran().of
+    let job = asked.now.get()
+    let log = if job == null { wake_log() } else { "${job!.log}/out" }
+    CmdEnd {
+        status: status,
+        message: follow.closed(run_report("${errand.task}", status, log, follow.noted(asked.error.get()))),
+    }
+}
+
+/// The most runners `asked` names: every one of the pool where it is empty, and none a number of them where it is no number.
+fn most_runners(asked: string) -> int { if asked.is_empty() { POOL.length } else { parse_int(asked) ?? 0 } }
+
+/// The tests of the package `words` name, over `count` runners at the most, or here where that is none; verbose where asked.
+fn tested(
+    words: List<string>,
+    room: RemoteRoom,
+    store: RemoteStore,
+    count: int?,
+    beside: string,
+    own: bool,
+    fixed_point: bool,
+    verbose: bool,
+    follow: TrunkFollow,
+) -> CmdEnd {
+    if verbose { println("\n  ✦ remote test  a package's tests, over runners\n") }
+    let began = now_ns()
+    let errand = RemoteErrand.read(words) catch why -> {
+        if verbose { println("  ✗ ${why}\n") }
+        return CmdEnd {
+            status: 1,
+            message: test_report(words.first() ?? "", 1, NO_RUNS, [], wake_log(), why),
+        }
+    }
+    let package = errand.words.first() ?? ""
+    let round = RemoteRound.of(RemotePackage(package), room, store) catch why -> {
+        if verbose { println("  ✗ ${why}\n") }
+        return CmdEnd { status: 1, message: test_report(package, 1, NO_RUNS, [], wake_log(), why) }
+    }
+    let round = round with { beside: beside, verbose: verbose, fixed_point: fixed_point, follow: follow }
+    let verdict = rounds_ran(round, count, own)
+    let done = round.done.get()
+    let status = test_status(verdict, done)
+    if verbose {
+        match verdict {
+            .Ok(said) -> println("\n  ${said}  ${tenths(now_ns() - began)}\n"),
+            .Err(why) -> println("  ✗ ${why}\n"),
+        }
+    }
+    let counts = if done.is_empty() { NO_RUNS } else { counted(done) }
+    CmdEnd {
+        status: status,
+        message: follow
+            .closed(
+                test_report(
+                    package,
+                    status,
+                    counts,
+                    red_files(done),
+                    round.log_path(),
+                    follow
+                        .noted(
+                            [
+                                failure_note(verdict),
+                                if done.is_empty() { "" } else { round.spent() },
+                            ]
+                                .filter(!it.is_empty())
+                                .join(" · "),
+                        ),
+                ),
+            ),
+    }
+}
+
+/// `round` run over `count` runners, or here where that is none, by this tree's own avra3 where `own`.
+fn rounds_ran(round: RemoteRound, count: int?, own: bool) -> Result<string, string> {
+    let runners? = count else {
+        if own { fail "--own-compiler builds on runners; this machine builds with its own already" }
+        return round.ran_here()
+    }
+    if !own { return round.ran(runners) }
+    if round.judge is .Avra2 { fail "${round.package.of} is judged by avra2, so this tree's avra3 judges none of it: --own-compiler is for one judged by avra3" }
+    (round with { own: "build/own/${round.token.of}" }).ran(runners)
+}
+
+/// What a runner starts with, put where one reads it.
+fn published(here: bool) -> Result<string, string> { (RemoteHost.here()?).published(here) }
+
+/// How a runner stands, and the trunk's compiler there where git here knows a trunk.
+type ListedRunner = { status: RemoteStatus, trunk: string }
+
+/// The runner `name` as `list` shows it beside the trunk's `head`; none where it does not answer.
+fn listed_runner(name: RemoteName, head: WispCommit?) -> ListedRunner? {
+    let status? = status_of(name) else { return null }
+    if head == null { return ListedRunner { status: status, trunk: "" } }
+    let runner = Runner.named(name) catch { return null }
+    let standing = runner.trunk_asked(head!, secs(LISTED_WITHIN)) catch { return null }
+    ListedRunner { status: status, trunk: standing.listed(head!) }
+}
+
+/// The runners that stand, each with who runs there, what is free and the trunk's compiler there.
+/// The built copies its own clean-up would let go of on this machine. Nothing is removed.
+fn unused_copies() -> Result<string, string> { .Ok(copies_told(stale_now(copies_root())?)) }
+
+fn listed() -> Result<string, string> {
+    let mine = RemoteLane.here()?
+    let names = (RemoteStanding.now()?).names
+    let head = WispCommit.called(TRUNK) catch null
+    room_for(names.length + 8)
+    let asked = [spawn listed_runner(n, head) for n in names]
+    let said = [a.await for a in asked]
+    for i, s in said {
+        println(
+            "    ${pad_right(names[i].of, 6)}${if s == null { "does not answer yet" } else { "${pad_right(described(s!.status, mine), 80)}${s!.trunk}" }}",
+        )
+    }
+    .Ok(
+        "${names.length} of ${POOL.length} runners up; this lane is ${mine.id.of}${if head == null { "" } else { "; the trunk's head is ${head!.short()}" }}",
+    )
+}
+
+fn described(s: RemoteStatus, mine: RemoteLane) -> string {
+    let who = [if l.lane == mine.id.of { "${l.lane} (this one)" } else { l.lane } for l in s.lanes]
+    let held = if !who.is_empty() {
+        who.join(", ")
+    } else if has_disk(s, RemoteRoom.Whole) {
+        "free"
+    } else {
+        "free, no room for a whole build"
+    }
+    let disk = if s.disk_mb == null { "" } else { "${s.disk_mb! / 1024} GB disk" }
+    let rest = if s.leaving { "takes no more" } else { life_said(s.left_s) }
+    "${pad_right("${s.free_mb / 1024} GB memory", 14)}${pad_right(disk, 12)}load ${pad_right(s.load, 7)}${pad_right(rest, 14)}${held}"
+}
+
+/// The run the first of `words` names stopped, or every run of this lane where there is none, on whichever runners hold one.
+fn cancelled(words: List<string>) -> Result<string, string> { lane_ended(RemoteLane.here()?, run_called(words.first() ?? "")) }
+
+/// This tree made the one a new lane starts as, and what stands on the runner put by.
+fn saved(follow: TrunkFollow) -> Result<string, string> { saved_tree(RemoteLane.here()?, follow) }
+
+/// The runner `on` ended, unless another lane runs there.
+fn stopped(on: RemoteName?) -> Result<string, string> {
+    let name? = on else { fail "which one? --on <name>; `wisp2 remote list` names them" }
+    if !(RemoteStanding.now()?).has(name) { return .Ok("no runner ${name.of} stands") }
+    let mine = RemoteLane.here()?
+    let others = [l.lane for l in status_of(name)?.lanes ?? [] if l.lane != mine.id.of]
+    if !others.is_empty() { fail "${others.join(", ")} runs there" }
+    let runner = Runner.named(name)?
+    runner.stop()
+    .Ok(ending_said(name))
+}
+
+/// A runner's remaining life in words: hours and minutes, or that it is still starting.
+fn life_said(left_s: int?) -> string {
+    let s? = left_s else { return "still starting" }
+    "${s / 3600}h${s % 3600 / 60}m left"
+}

@@ -1,0 +1,44 @@
+//! `wisp cost calib` — THE RUNNER'S OWN SPEED, measured: a fixed CPU workload, run three times, its
+//! least user+sys time appended to speed.log as `speed calib-ms-blake3-<cpu> <milliseconds>`. The speed
+//! note reads the growth of this row against main's as the runner's factor, so a step that grew only
+//! as much as the machine slowed gates nothing, even in a job with too few CPU rows for a median of
+//! its own (tools/speed_note.sh). The workload names itself in the row, so a baseline measured under
+//! another workload is never its yardstick.
+use @std.hash.{blake3}
+use @std.io.{append_bytes}
+use @std.process.{this_spent}
+use commands.runner.{cpu_tag}
+
+/// How many times the workload runs; the least is the row.
+const ROUNDS: int = 3
+
+/// The workload's length: a chain of this many blake3 digests, each of the one before.
+const LINKS: int = 18000000
+
+/// The workload: `links` digests chained from `avra`, the last one answered.
+export fn calib_workload(links: int) -> Bytes { (0..links).fold("avra".bytes(), (h, _i) -> blake3(h)) }
+
+/// This process's CPU over one run of the workload, in milliseconds.
+fn cpu_ms(links: int) -> int {
+    let before = this_spent()
+    let _ = calib_workload(links)
+    let after = this_spent()
+    after.user_ms + after.system_ms - before.user_ms - before.system_ms
+}
+
+/// The row's metric, its CPU's name riding it.
+export fn calib_metric(tag: string) -> string { if tag == "" { "calib-ms-blake3" } else { "calib-ms-blake3-${tag}" } }
+
+/// Measure, say and append the row.
+export fn calibrated() -> int {
+    let rounds = [cpu_ms(LINKS) for _r in 0..ROUNDS]
+    let least = rounds.fold(rounds[0], (m: int, ms: int) -> if ms < m { ms } else { m })
+    println("calib: ${least} ms (least of ${ROUNDS} rounds)")
+    match append_bytes("speed.log", "speed ${calib_metric(cpu_tag())} ${least}\n".bytes()) {
+        .Ok(_) -> 0,
+        .Err(_) -> {
+            eprintln("calib: speed.log could not be written")
+            1
+        },
+    }
+}

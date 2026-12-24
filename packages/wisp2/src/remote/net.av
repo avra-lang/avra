@@ -1,0 +1,281 @@
+//! HOW THIS MACHINE REACHES A RUNNER: one connection to each, held under `~/.avra/warm/masters/` and shared by every driver,
+//! so the processes it takes are counted by the runners that stand and never by the drivers that ask. Whichever driver
+//! asks first opens it; it outlives that driver, however it ends, and ends by itself once nobody has asked for `IDLE_SECS`.
+//! Nothing here closes one that another may be using: one that answers no more is told to take no new asks.
+//! What is a driver's own, its ssh configs, lies under `~/.avra/warm/drivers/<driver>/`, named by its clock and its process
+//! id, and its reaper removes it once the driver ends, and what a driver that is gone left beside it.
+//! A record names a process by its pid, its start time and its command; the reaper signals one only while all three still
+//! match, so a pid reused after the proxy ended is never killed. Each proxy removes its own records when it ends.
+use @std.hash.{blake3_hex}
+use @std.io.{env, is_dir, is_file, make_dirs, renamed, text_at, this_process, write_text}
+use @std.path.{joined_path}
+use @std.process.{Child, Ready, Stdin, Streams, cmd, inherited, tool_at}
+use @std.text.{parse_int}
+use @std.time.{ms, now_ns}
+use remote.wait.{detached, wake_log}
+
+/// The shell functions that record a process by its pid, start time and command, and say whether a recorded process
+/// still has all three: the one identity rule the reaper, the proxy and the build lock read.
+export fn identity_script() -> string {
+    [
+        "record_identity() {",
+        "  p=\"\$2\"",
+        "  s=\$(ps -ww -o lstart= -p \"\$p\" 2>/dev/null) || return 0",
+        "  c=\$(ps -ww -o command= -p \"\$p\" 2>/dev/null) || return 0",
+        "  printf '%s\\n%s\\n%s\\n' \"\$p\" \"\$s\" \"\$c\" > \"\$1.next\" && mv \"\$1.next\" \"\$1\"",
+        "}",
+        "still_identity() {",
+        "  p=\$(sed -n 1p \"\$1\" 2>/dev/null)",
+        "  s=\$(sed -n 2p \"\$1\" 2>/dev/null)",
+        "  c=\$(sed -n 3p \"\$1\" 2>/dev/null)",
+        "  [ -n \"\$p\" ] || return 1",
+        "  ns=\$(ps -ww -o lstart= -p \"\$p\" 2>/dev/null) || return 1",
+        "  nc=\$(ps -ww -o command= -p \"\$p\" 2>/dev/null) || return 1",
+        "  [ \"\$s\" = \"\$ns\" ] && [ \"\$c\" = \"\$nc\" ]",
+        "}",
+        "",
+    ]
+        .join("\n")
+}
+
+/// The lines that hold the build lock `l` for one asker at a time until its shell ends: a lock is made and given its owner in two
+/// steps, and one seen between them wears no owner and would be taken for a dead one's.
+fn lock_guard(lock: string) -> List<string> {
+    [
+        identity_script(),
+        "l='${lock}'",
+        "me=\"\$PPID\"",
+        "exec 9>> \"\$l.guard\" || exit 1",
+        "perl -e 'use Fcntl qw(:flock); open my \$f, \">&=\", 9 or exit 1; flock(\$f, LOCK_EX) or exit 1' || exit 1",
+    ]
+}
+
+/// The script that says `yes` to the one asker the build lock at `lock` is taken for, and `no` to every other. One whose recorded
+/// process is gone, or that is older than `most` seconds, is taken from it.
+export fn lock_take_script(lock: string, most: int) -> string {
+    lock_guard(lock)
+        .concat(
+            [
+                "if mkdir \"\$l\" 2>/dev/null; then record_identity \"\$l/owner\" \"\$me\"; echo yes; exit 0; fi",
+                "t=\$(perl -e 'print int((stat(shift))[9] // 0)' \"\$l\" 2>/dev/null)",
+                "n=\$(date +%s)",
+                "if ! still_identity \"\$l/owner\" || [ \$((n - \${t:-0})) -gt ${most} ]; then rm -rf \"\$l\"; if mkdir \"\$l\" 2>/dev/null; then record_identity \"\$l/owner\" \"\$me\"; echo yes; exit 0; fi; fi",
+                "echo no",
+            ],
+        )
+        .join("\n")
+}
+
+/// The script that lets the build lock at `lock` go where the process that runs it is its owner.
+export fn lock_drop_script(lock: string) -> string {
+    lock_guard(lock)
+        .concat(
+            [
+                "o=\$(sed -n 1p \"\$l/owner\" 2>/dev/null)",
+                "if [ -n \"\$o\" ] && [ \"\$o\" = \"\$me\" ] && still_identity \"\$l/owner\"; then rm -rf \"\$l\"; fi",
+            ],
+        )
+        .join("\n")
+}
+
+/// The script ssh runs as ProxyCommand, its records under `dir`: it records its own pid and dumbpipe's with their start
+/// times and commands, and a watcher kills dumbpipe when the ssh that owns it dies, so no connect outlives its master.
+export fn pipe_script(dir: string) -> string {
+    let body = [
+        "D='${dir}'",
+        "P=\"\$D/proxies\"",
+        "mkdir -p \"\$P\"",
+        "record_identity \"\$P/\$\$.pipe\" \"\$\$\"",
+        "sshpid=\$PPID",
+        "sock=\$2",
+        "exec 3<&0",
+        "dumbpipe connect \"\$1\" <&3 &",
+        "pipepid=\$!",
+        "record_identity \"\$P/\$pipepid.dumb\" \"\$pipepid\"",
+        "pfifo=\"\$D/pause.\$\$\"",
+        "mkfifo \"\$pfifo\" 2>/dev/null",
+        "exec 9<>\"\$pfifo\"",
+        "rm -f \"\$pfifo\"",
+        "( miss=0; master=0; grace=0; while :; do if kill -0 \"\$sshpid\" 2>/dev/null; then miss=0; else if [ \"\$master\" = 0 ]; then master=\$(ps -ww -ax -o pid=,command= | awk -v s=\"ssh: \$sock [mux]\" 'index(\$0,s){print \$1; exit}'); [ -n \"\$master\" ] || master=0; fi; if [ \"\$master\" != 0 ] && kill -0 \"\$master\" 2>/dev/null; then miss=0; else miss=\$((miss + 1)); if [ \"\$miss\" -ge 2 ]; then if [ \"\$master\" = 0 ] && [ \"\$grace\" = 0 ] && [ -S \"\$sock\" ]; then grace=1; miss=0; else break; fi; fi; fi; fi; read -t 1 -u 9 _tick; done; kill \"\$pipepid\" 2>/dev/null ) &",
+        "watchpid=\$!",
+        "trap 'kill \"\$pipepid\" \"\$watchpid\" 2>/dev/null; rm -f \"\$P/\$\$.pipe\" \"\$P/\$pipepid.dumb\" \"\$pfifo\"' HUP INT TERM EXIT",
+        "wait \"\$pipepid\"",
+        "rm -f \"\$P/\$pipepid.dumb\"",
+        "kill \"\$watchpid\" 2>/dev/null",
+        "",
+    ]
+        .join("\n")
+    "#!/bin/bash\n${identity_script()}${body}"
+}
+
+/// The reaper: while the driver `driver` lives it waits, then ends this driver's masters and pipes and its directory.
+/// Every new reaper also sweeps sibling driver directories whose driver is gone (by identity when recorded, else by the
+/// driver's start preceding its directory), so no dead driver's pipes or watchdogs outlive it. A process is signalled
+/// only while the start time and command recorded for it are still its own.
+export fn reaper_script(dir: string, driver: int) -> string {
+    let body = [
+        "D='${dir}'",
+        "ROOT=\$(dirname \"\$D\")",
+        "P='${driver}'",
+        "exec >/dev/null 2>&1",
+        "trap '' HUP INT TERM",
+        "record_identity \"\$D/driver\" \"\$P\"",
+        "elapsed() { ps -ww -o etime= -p \"\$1\" 2>/dev/null | awk -F'[-:]' 'NF==4{s=\$1*86400+\$2*3600+\$3*60+\$4} NF==3{s=\$1*3600+\$2*60+\$3} NF==2{s=\$1*60+\$2} {print s+0}'; }",
+        "mt() { perl -MTime::HiRes=stat -e 'print int((stat shift)[9])' \"\$1\" 2>/dev/null; }",
+        "alive() { d=\"\$1\"; n=\${d##*/}; p=\${n##*-}; if [ -f \"\$d/driver\" ]; then still_identity \"\$d/driver\"; return \$?; fi; [ \"\$p\" != \"\$n\" ] || return 1; kill -0 \"\$p\" 2>/dev/null || return 1; a=\$(elapsed \"\$p\"); [ -n \"\$a\" ] || return 1; m=\$(mt \"\$d\"); t=\$(date +%s); [ -n \"\$m\" ] || return 1; [ \"\$a\" -ge \$((t - m - 3)) ]; }",
+        "end() { d=\"\$1\"; sig=\"\$2\"; [ -d \"\$d/ending\" ] || return 0; ps -ww -ax -o pid= -o lstart= -o command= > \"\$d/ps.snap\" 2>/dev/null; perl -e 'open my \$s,\"<\",shift; my %p; while(<\$s>){chomp; s/^\\s+|\\s+\$//g; if(/^(\\d+)\\s+(.{24})\\s(.*)\$/){my \$pid=\$1; my \$ls=\$2; my \$c=\$3; \$ls=~s/^\\s+|\\s+\$//g; \$c=~s/^\\s+|\\s+\$//g; \$p{\$pid}=[\$ls,\$c];}} close \$s; for my \$f (glob(shift.\"/*\")){ next unless -f \$f; open my \$r,\"<\",\$f or next; my \$id=<\$r>; my \$st=<\$r>; my \$cmd=<\$r>; next unless defined \$cmd; chomp(\$id,\$st,\$cmd); \$id=~s/^\\s+|\\s+\$//g; \$st=~s/^\\s+|\\s+\$//g; \$cmd=~s/^\\s+|\\s+\$//g; next unless \$p{\$id} && \$p{\$id}[0] eq \$st && \$p{\$id}[1] eq \$cmd; print \"\$id\\n\"; }' \"\$d/ps.snap\" \"\$d/ending\" > \"\$d/kill.pids\"; while read -r p; do [ -n \"\$p\" ] && kill -s \"\$sig\" \"\$p\" 2>/dev/null || true; done < \"\$d/kill.pids\"; }",
+        "reap() { d=\"\$1\"; for s in \"\$d\"/*.sock; do [ -e \"\$s\" ] || continue; n=\$(basename \"\$s\" .sock); ssh -F \"\$d/\$n.conf\" -o ControlPath=\"\$s\" -O exit w >/dev/null 2>&1 || true; done; rm -rf \"\$d/ending\"; if [ -d \"\$d/proxies\" ]; then cp -R \"\$d/proxies\" \"\$d/ending\"; elif [ -f \"\$d/proxies\" ]; then mkdir -p \"\$d/ending\"; eps=''; for c in \"\$d\"/*.conf; do [ -f \"\$c\" ] || continue; ep=\$(sed -n \"s/.*pipe.sh' //p\" \"\$c\"); eps=\"\$eps \$ep\"; done; while read -r p; do [ -n \"\$p\" ] || continue; c=\$(ps -ww -o command= -p \"\$p\" 2>/dev/null) || continue; case \"\$c\" in *\"\$d/pipe.sh\"*) ;; *) hit=0; for ep in \$eps; do case \"\$c\" in *\"dumbpipe connect \$ep\"*) hit=1;; esac; done; [ \"\$hit\" = 1 ] || continue ;; esac; kill \"\$p\" 2>/dev/null || true; done < \"\$d/proxies\"; fi; end \"\$d\" TERM; sleep 0.2; end \"\$d\" KILL; rm -rf \"\$d\"; }",
+        "sweep() { case \"\$ROOT\" in */.avra/warm/drivers) ;; *) return 0 ;; esac; if [ -d \"\$ROOT/.sweeping\" ]; then o=\$(mt \"\$ROOT/.sweeping\"); t=\$(date +%s); [ -n \"\$o\" ] && [ \$((t - o)) -gt 120 ] && rm -rf \"\$ROOT/.sweeping\"; fi; mkdir \"\$ROOT/.sweeping\" 2>/dev/null || return 0; for d in \"\$ROOT\"/*; do [ -d \"\$d\" ] || continue; [ \"\$d\" = \"\$D\" ] && continue; if ! alive \"\$d\"; then reap \"\$d\"; fi; done; rmdir \"\$ROOT/.sweeping\" 2>/dev/null || true; }",
+        "( sweep ) &",
+        "i=0; while kill -0 \"\$P\" 2>/dev/null && still_identity \"\$D/driver\"; do i=\$((i + 1)); [ \$((i % 60)) -eq 0 ] && { ( sweep ) & }; sleep 1; done",
+        "reap \"\$D\"",
+        "",
+    ]
+        .join("\n")
+    "#!/bin/bash\n${identity_script()}${body}"
+}
+
+/// This driver's own directory's scripts, written there (the directory made again where it was removed).
+fn scripts(dir: string, driver: int) {
+    let _ = make_dirs(dir)
+    let _ = write_text(joined_path(dir, "pipe.sh"), pipe_script(dir))
+    let _ = write_text(joined_path(dir, "reaper.sh"), reaper_script(dir, driver))
+}
+
+/// This driver's own directory, made once with its pipe and reaper scripts.
+once fn where() -> Cell<string> {
+    let home = env("HOME") ?? "/tmp"
+    let root = joined_path(home, ".avra/warm/drivers")
+    let _ = make_dirs(root)
+    let dir = joined_path(root, "${now_ns()}-${this_process()}")
+    scripts(dir, this_process())
+    Cell.new(dir)
+}
+
+/// This driver's directory.
+export fn directory() -> string { where().get() }
+
+/// The reaper, which ends when the driver's process does.
+fn spawned() -> Child? {
+    let script = joined_path(directory(), "reaper.sh")
+    let c = cmd(tool_at("bash", "/bin/bash"), [script]) with { env: inherited(), stdin: .Closed, streams: .Inherited, drain_grace: ms(0) }
+    c.start(.Started, ms(500)) catch null
+}
+
+/// The reaper's value, kept for the driver's life.
+once fn watcher() -> Cell<Child?> { Cell.new(spawned()) }
+
+/// This driver's directory, its scripts and its reaper standing: made again where anything removed them.
+export fn ready() -> string {
+    let dir = directory()
+    if !is_dir(dir) ||
+        !is_file(joined_path(dir, "pipe.sh")) ||
+        !is_file(joined_path(dir, "reaper.sh")) {
+        scripts(dir, this_process())
+        watcher().set(spawned())
+    } else if watcher().get() == null {
+        watcher().set(spawned())
+    }
+    dir
+}
+
+/// Make sure this driver's reaper is standing before the first ssh it cleans up after.
+export fn ensure() { let _ = ready() }
+
+/// This driver's word that it asks for `lane`, by which a cancel of the lane finds it, and the log it is waited on by.
+export fn asks_for(lane: string) {
+    let _ = write_text(joined_path(ready(), "lane"), lane)
+    if detached() { called(run_called(wake_log())) }
+}
+
+/// What a run of this driver is called, by which a cancel of that run finds it.
+export fn called(name: string) {
+    let names = joined_path(ready(), "names")
+    let known = text_at(names) ?? ""
+    if !known.split("\n").contains(name) { let _ = write_text(names, "${known}${name}\n") }
+}
+
+/// The name of the run `target` tells of: itself, or where its log or its directory stands.
+export fn run_called(target: string) -> string {
+    let parts = target.split("/")
+    let runs = parts.index_of("runs")
+    if runs >= 0 && runs + 1 < parts.length { return parts[runs + 1] }
+    let last = parts.last() ?? ""
+    if last.ends_with(".log") { last.substring(0, last.length - 4) } else { last }
+}
+
+/// The script that ends every driver under `root` that asks for the lane $1 and is still the process it recorded, one of those
+/// called $3 alone where that is given, and says how many and what they are called: all but the one whose directory is $2, which
+/// asks.
+export fn clients_ended_script(root: string) -> string {
+    let body = [
+        "n=0; all=",
+        "for d in '${root}'/*/; do",
+        "  [ -f \"\$d/lane\" ] && [ -f \"\$d/driver\" ] && [ \"\$(cat \"\$d/lane\")\" = \"\$1\" ] || continue",
+        "  [ -z \"\${3:-}\" ] || grep -qxF -e \"\$3\" \"\$d/names\" 2>/dev/null || continue",
+        "  [ \"\$d\" != \"\$2/\" ] && still_identity \"\$d/driver\" || continue",
+        "  kill -s TERM \"\$p\" 2>/dev/null && n=\$((n + 1)) && all=\"\$all \$(cat \"\$d/names\" 2>/dev/null)\"",
+        "done",
+        "echo \$n \$all",
+        "",
+    ]
+        .join("\n")
+    "#!/bin/bash\n${identity_script()}${body}"
+}
+
+/// The clients a cancel ended: how many, and what each is called.
+export type ClientsEnded = { count: int = 0, names: List<string> = [] }
+
+/// The clients of `lane` on this machine ended, the one called `name` alone where it names any, this one left to go on.
+export fn clients_ended(lane: string, name: string = "") -> ClientsEnded {
+    let root = joined_path(env("HOME") ?? "/tmp", ".avra/warm/drivers")
+    let asked = cmd(
+        tool_at("bash", "/bin/bash"),
+        ["-c", clients_ended_script(root), "ended", lane, directory(), name],
+    )
+    let words = match asked.outcome() { .Ok(o) -> o.out.stdout.trim().split(" "), .Err(_) -> [] }
+    ClientsEnded { count: parse_int(words.first() ?? "") ?? 0, names: words.drop(1) }
+}
+
+/// How many seconds a connection nobody asks through stands.
+const IDLE_SECS = 120
+
+/// Where every driver's connections lie, and the script that carries them: the same for all, so whichever writes it last
+/// changes nothing.
+once fn masters() -> string {
+    let dir = joined_path(env("HOME") ?? "/tmp", ".avra/warm/masters")
+    let _ = make_dirs(dir)
+    let pipe = joined_path(dir, "pipe.sh")
+    let script = pipe_script(dir)
+    if text_at(pipe) != script {
+        let next = "${pipe}.${now_ns()}"
+        let _ = write_text(next, script)
+        let _ = renamed(next, pipe)
+    }
+    dir
+}
+
+/// The one connection's socket for the runner `name` at `address`.
+export fn socket(name: string, address: string) -> string { joined_path(masters(), socket_named(name, address)) }
+
+/// What a connection's socket is called: by the name and the address both, so whoever asks one address is never answered
+/// through a connection to another. ssh takes no path past 104 octets, so the address is told by a short digest.
+export fn socket_named(name: string, address: string) -> string { "${name}-${blake3_hex(address.bytes()).substring(0, 10)}.sock" }
+
+/// What ssh reads of how a connection is shared: whoever asks first opens it at `socket`, reaching `address` by `pipe`,
+/// and the rest ask through it. The pipe leads a session of its own, so the driver that opened it may be killed with all
+/// it started and take it from nobody.
+export fn shared_config(pipe: string, address: string, socket: string) -> List<string> {
+    [
+        "  ProxyCommand perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' bash '${pipe}' ${address} '${socket}'",
+        "  ControlMaster auto",
+        "  ControlPath ${socket}",
+        "  ControlPersist ${IDLE_SECS}",
+    ]
+}
+
+/// That for the runner `name` at `address`.
+export fn shared(name: string, address: string) -> List<string> { shared_config(joined_path(masters(), "pipe.sh"), address, socket(name, address)) }
+
+/// This driver's ssh config for the runner `name`.
+export fn config(name: string) -> string { joined_path(ready(), "${name}.conf") }

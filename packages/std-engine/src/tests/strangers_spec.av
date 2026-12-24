@@ -1,0 +1,109 @@
+// Two programs over one store and one frontier name, whose input reads by different code: what read it is answered from
+// the frontier where the input answers as it did for the other, and worked out where it does not. Each "process" is a fresh engine over one store.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{removed_tree, this_process}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+@Encoded
+type Seen = { words: string }
+
+/// What the sky is while a process runs, and the sky as a program whose reader of it is `reader` reads it.
+type Sky = { words: string, reader: string }
+
+impl Sky {
+    fn asked() -> EngineAsk { EngineQuestion { query: "sky", arguments: "".bytes() }.keyed() }
+
+    /// The sky, stamped by what it is, and a report of it, whose code both programs share.
+    fn definitions() -> List<EngineDefinition> {
+        let sky = self
+        [
+            EngineDefinition {
+                query: "sky",
+                body_print: code_print(self.reader),
+                input: true,
+                run: (_e, _a) -> Seen { words: sky.words }.saved(),
+                stamp: (_e, _a) -> sky.words.length,
+            },
+            EngineDefinition {
+                query: "report",
+                body_print: code_print("1"),
+                input: false,
+                run: (e, _a) -> Seen { words: "it is ${Seen.from_saved(e.asked(sky.asked()))!.words}" }
+                    .saved(),
+            },
+        ]
+    }
+
+    /// One process over the store in `dir`: what it reports, and whether it worked that out.
+    fn reported(dir: EnginePath) -> string {
+        let store = disk_store(dir)
+        let e = Engine.opened(store, self.definitions())
+        e.resumed("w")
+        let report = EngineQuestion { query: "report", arguments: "".bytes() }.keyed()
+        let said = Seen.from_saved(e.asked(report))!.words
+        let worked = if e.ran(report) { "worked" } else { "kept" }
+        e.kept_frontier("w")
+        store.closed()
+        "${said}, ${worked}"
+    }
+}
+
+/// What each of `skies`, a process each in turn over one store, reports.
+fn reports(name: string, skies: List<Sky>) -> string {
+    let dir = EnginePath("/tmp/avra-engine-strangers-${this_process()}-${now_ms()}-${name}")
+    let said = skies.map(it.reported(dir)).join(" | ")
+    let _ = removed_tree(dir.of)
+    said
+}
+
+spec "a frontier another program kept" {
+    then "an input only the other program reads lets go of what read it" {
+        same(
+            reports(
+                "moved",
+                [Sky { words: "clear", reader: "a" }, Sky { words: "dark", reader: "b" }],
+            ),
+            "it is clear, worked | it is dark, worked",
+        )
+    }
+    then "a program back after the other hears what moved while it was away" {
+        same(
+            reports(
+                "back",
+                [
+                    Sky { words: "clear", reader: "a" },
+                    Sky { words: "clear", reader: "b" },
+                    Sky { words: "dark", reader: "a" },
+                ],
+            ),
+            "it is clear, worked | it is clear, kept | it is dark, worked",
+        )
+    }
+    then "a program back to what it left finds what it made" {
+        same(
+            reports(
+                "kept",
+                [
+                    Sky { words: "clear", reader: "a" },
+                    Sky { words: "dark", reader: "b" },
+                    Sky { words: "clear", reader: "a" },
+                ],
+            ),
+            "it is clear, worked | it is dark, worked | it is clear, kept",
+        )
+    }
+    then "one program alone keeps what nothing moved" {
+        same(
+            reports(
+                "alone",
+                [Sky { words: "clear", reader: "a" }, Sky { words: "clear", reader: "a" }],
+            ),
+            "it is clear, worked | it is clear, kept",
+        )
+    }
+}

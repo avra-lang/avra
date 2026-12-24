@@ -1,0 +1,93 @@
+// The words of avra3 check: one target, --counts, --deal listed/reversed, and the baseline refusal until rule findings.
+use commands.check.{CheckAsk, check, check_asked_of}
+use check.{checked_target}
+use tested.{standing}
+use @std.cli.{cli, parse}
+use @std.engine.deal.{EngineDeal}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+let _ = standing()
+
+fn check_app() -> cli {
+    cli {
+        name: "avra3"
+        version: "0"
+        commands: [check]
+    }
+}
+
+fn deal_name(d: EngineDeal) -> string { match d { .Listed -> "listed", .Reversed -> "reversed" } }
+
+fn answer(words: List<string>) -> string {
+    let p = parse(check_app(), ["check"].concat(words)) catch e -> { return "refused ${e.describe().message}" }
+    match check_asked_of(p) {
+        .Ok(w) -> "ok ${w.target?.of() ?? "none"} ${w.counts} ${deal_name(w.deal)}"
+        .Err(why) -> "refused ${why}"
+    }
+}
+
+spec "avra3 check words" {
+    then "a directory or file target with --counts and --deal listed/reversed" {
+        same(
+            "${answer(["pkg"])} | ${answer(["src/main.av", "--counts"])} | ${answer(["pkg", "--deal", "reversed"])} | ${answer(["--deal=reversed", "pkg"])}",
+            "ok pkg false listed | ok src/main.av true listed | ok pkg false reversed | ok pkg false reversed",
+        )
+    }
+    then "--deal names only listed or reversed" {
+        same(
+            answer(["pkg", "--deal", "sideways"]),
+            "refused `--deal` is `listed` or `reversed`, not `sideways`",
+        )
+    }
+    then "--baseline and --baseline_accept refuse as not yet, naming avra-9nv2.6" {
+        let a = answer(["pkg", "--baseline", "debt.txt"]).starts_with("refused `--baseline` is not carried yet: avra3 has no rule findings to ratchet; avra-9nv2.6")
+        let b = answer(["pkg", "--baseline_accept"]).starts_with("refused `--baseline_accept` is not carried yet: avra3 has no rule findings to ratchet; avra-9nv2.6")
+        same("${a} ${b}", "true true")
+    }
+    then "an unknown flag or a second target is refused, not ignored" {
+        let a = answer(["pkg", "--nope"])
+        let b = answer(["one", "two"])
+        same(
+            "${a} | ${b}",
+            "refused `check` takes no `--nope` | refused `check` does not take `two`",
+        )
+    }
+    then "a directory with no package at or below it is refused, never passed as checked" {
+        let root = "/tmp/avra3-check-none-${this_process()}-${now_ms()}"
+        let _ = make_dirs("${root}/src") catch ""
+        let none = checked_target(root, standing().std, () -> memory_store(), definitions())
+        let _ = removed_tree(root)
+        same(
+            match none { .Ok(r) -> "passed: ${r.summary()}", .Err(why) -> why.replace(root, "<dir>") },
+            "no package stands at or below `<dir>`, so nothing was checked: name a package, or a file in one",
+        )
+    }
+    then "a file target judges the package above it, and a file in no package is judged alone" {
+        let root = "/tmp/avra3-check-target-${this_process()}-${now_ms()}"
+        let _ = make_dirs("${root}/pkg/src") catch ""
+        let _ = write_text("${root}/pkg/avra.toml", "[package]\nname = \"@t/pkg\"\nversion = \"0.0.1\"\n\n[lib]\npath = \"src/lib.av\"\n") catch ""
+        let _ = write_text("${root}/pkg/src/lib.av", "/// One.\nexport fn one() -> int { \"x\" }\n") catch ""
+        let _ = make_dirs("${root}/lonely") catch ""
+        let _ = write_text("${root}/lonely/a.av", "/// Two.\nexport fn two() -> int { \"y\" }\n") catch ""
+        let in_pkg = checked_target(
+            "${root}/pkg/src/lib.av",
+            standing().std,
+            () -> memory_store(),
+            definitions(),
+        )
+        let lone = checked_target(
+            "${root}/lonely/a.av",
+            standing().std,
+            () -> memory_store(),
+            definitions(),
+        )
+        let _ = removed_tree(root)
+        let p = match in_pkg { .Ok(r) -> "${r.packages} ${r.said.length}", .Err(why) -> why }
+        let l = match lone { .Ok(r) -> "${r.packages} ${r.said.length}", .Err(why) -> why }
+        same("${p} | ${l}", "1 1 | 1 1")
+    }
+}

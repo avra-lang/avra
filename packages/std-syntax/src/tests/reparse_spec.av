@@ -1,0 +1,45 @@
+// An edit reparsed is the tree a whole parse of the edited source makes, entry for entry: deletions, insertions and
+// replacements at every place a seeded walk picks, over every source the language makes and every broken twin.
+use @std.test.{same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{quoted, run, whitespace}
+use reparse.{SyntaxEdit}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+
+syntax Rj {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token string { pattern: quoted("\"") }
+    token number { pattern: run("-0123456789", "0123456789.eE+-") }
+    rule value { shape: shape { object | array | string | number | "true" | "false" | "null" } }
+    rule object { shape: shape { "{" field % "," "}" } }
+    rule field { shape: shape { string ":" value } }
+    rule array { shape: shape { "[" value % "," "]" } }
+}
+
+const RJ: SyntaxParser = Rj.compiled()
+
+/// The edits tried on `source`: at each of a few places, a byte deleted, a byte of `bytes` inserted, and a span replaced.
+fn edits(source: string, seed: int) -> List<SyntaxEdit> {
+    let n = source.length
+    let places = [(seed * 7 + k * 13) % (n + 1) for k in 0..4]
+    let bytes = ["1", ",", "]", "}", "\"", " ", "[", "{"]
+    [SyntaxEdit { from: p, to: if p < n { p + 1 } else { p }, text: "" } for p in places]
+        .concat([SyntaxEdit { from: p, to: p, text: bytes[(p + seed) % bytes.length] } for p in places])
+        .concat([SyntaxEdit { from: p / 2, to: p, text: "[2, {\"k\": 3}]" } for p in places])
+        .concat([SyntaxEdit { from: n, to: n, text: " " }])
+}
+
+spec "syntax — an edit reparsed" {
+    then "every edit to every made and broken source is the whole parse of its result" {
+        let sources = RJ.sources(40)
+        let tried = [e for i, s in sources for e in edits(s, i) for t in [RJ.parsed(s)] if !alike(
+            RJ.reparsed(t, e),
+            RJ.parsed(t.text.substring(0, e.from) + e.text + t.text.substring(e.to, t.text.length)),
+        )]
+        same("${tried.length} edits differ", "0 edits differ")
+    }
+}
+

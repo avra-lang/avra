@@ -1,0 +1,107 @@
+// Attacks on templates: every place a hole can stand, every fill that is wrong, every malformed hole.
+use @std.test.{facts, same}
+use green.{SyntaxTree}
+use parser.{SyntaxParser}
+use pattern.{quoted, run, whitespace}
+use shape.{fold, left, ref, right, shape}
+use syntax.{rule, syntax, token}
+
+syntax Ta {
+    start: value
+    token space { pattern: whitespace(), trivia: true }
+    token string { pattern: quoted("\"") }
+    token number { pattern: run("-0123456789", "0123456789.eE+-") }
+    rule value { shape: shape { object | array | string | number | "true" | "false" | "null" } }
+    rule object { shape: shape { "{" field % "," "}" } }
+    rule field { shape: shape { string ":" value } }
+    rule array { shape: shape { "[" value % "," "]" } }
+}
+
+syntax Tc {
+    start: sum
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule sum { shape: fold(ref(atom), [left(["+", "-"]), right(["^"])]) }
+    rule atom { shape: shape { number | "(" sum ")" } }
+}
+
+const TA: SyntaxParser = Ta.compiled()
+const TC: SyntaxParser = Tc.compiled()
+
+/// `template` of `p` filled from `fills`, as `p` shows a tree; the refusal where it is one.
+fn shown_filled(p: SyntaxParser, template: string, fills: Map<string, string>) -> string {
+    match p.filled(p.template(template), fills) { .Ok(t) -> p.shown(t), .Err(e) -> e }
+}
+
+/// Whether `template` of `p`, filled from `fills`, shows as the parse of the text it prints.
+fn spliced_right(p: SyntaxParser, template: string, fills: Map<string, string>) -> bool {
+    let t? = p.filled(p.template(template), fills) catch null else { return false }
+    p.shown(t) == p.shown(p.parsed(t.printed())) && t.printed() == p.parsed(t.printed()).printed()
+}
+
+spec "syntax templates — attacks" {
+    given "degenerate templates" {
+        then "a template with no hole fills to itself" {
+            spliced_right(TA, "[1, 2]", {})
+        }
+        then "a template that is one hole is its fill" {
+            same(shown_filled(TA, "\$v", {"v": "[1]"}), TA.shown(TA.parsed("[1]")))
+        }
+        then "an empty template is the empty parse" {
+            same(shown_filled(TA, "", {}), TA.shown(TA.parsed("")))
+        }
+    }
+    given "every place a hole stands" {
+        then "every item of a list" {
+            spliced_right(TA, "[\$a, \$b, \$c]", {"a": "1", "b": "{}", "c": "[true]"})
+        }
+        then "each side of an operator, and inside a group" {
+            facts(
+                {
+                    "left": spliced_right(TC, "\$a + 1", {"a": "(2 ^ 3)"}),
+                    "right": spliced_right(TC, "1 - \$b", {"b": "2"}),
+                    "grouped": spliced_right(TC, "(\$a) ^ \$b", {"a": "1 + 2", "b": "3"}),
+                },
+            )
+        }
+        then "a hole fills with its own trivia kept" {
+            same((TA.filled(TA.template("[ \$a ]"), {"a": " 1 "}) catch null)!.printed(), "[  1  ]")
+        }
+    }
+    given "fills that are wrong" {
+        then "a broken fill, a fill of trivia alone, and a fill of two things are each refused" {
+            facts(
+                {
+                    "broken": shown_filled(TA, "[\$v]", {"v": "[1,"}) == "`\$v` stands for `value`, and `[1,` is not one",
+                    "trivia": shown_filled(TA, "[\$v]", {"v": "  "}) == "`\$v` stands for `value`, and `  ` is not one",
+                    "two": shown_filled(TA, "[\$v]", {"v": "1 2"}) == "`\$v` stands for `value`, and `1 2` is not one",
+                },
+            )
+        }
+    }
+    given "malformed holes" {
+        then "a `\$` with no name is no hole: the template says so where it stands" {
+            same(TA.shown(TA.template("[\$]")), TA.shown(TA.parsed("[\$]")))
+        }
+        then "a `\$` inside a string is the string's" {
+            same(shown_filled(TA, "[\"\$v\"]", {}), TA.shown(TA.parsed("[\"\$v\"]")))
+        }
+        then "two holes back to back are two holes" {
+            same(TC.shown(TC.template("\$a\$b")), "(sum \$a (error \$b))")
+        }
+    }
+    given "matched" {
+        then "trivia never decides a match" {
+            TA.matched(TA.template("{\"a\":\$v}"), TA.parsed("{ \"a\" :  1 }")) != null
+        }
+        then "a filled template matches its own template, binding what filled it" {
+            let template = TA.template("{\"a\": \$v}")
+            let made = (TA.filled(template, {"v": "[2]"}) catch null)!
+            let found = TA.matched(template, made)!
+            same(made.text_of(found.get("v")![0]).trim(), "[2]")
+        }
+        then "a hole for a token binds only that token's kind" {
+            TA.matched(TA.template("[\$v]"), TA.parsed("[\"s\"]")) != null
+        }
+    }
+}

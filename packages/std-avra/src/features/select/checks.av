@@ -1,0 +1,147 @@
+//! SELECT'S TYPING CHECKS: the laws its arms hold, read off the types their heads have — said of every `select` a file
+//! writes, reached or not.
+use @std.syntax.{SyntaxTree, void_type}
+use avra.{
+    AvraLet_,
+    AvraPostfix,
+    AvraSel_arm,
+    AvraSelect_,
+    parse_avra_rule_id_let_,
+    parse_avra_rule_id_select_,
+}
+use grammar.stated.{LOOP_ROLE}
+use feature.{CLOSES_ROLE}
+use features.select.voices.{binds_nothing, catchall_last, counts_nothing, spent_list, unended}
+use items.{AvraVoice, avra_lowering}
+use laws.{AvraFault, AvraTelling, law}
+use layouts.{LIST}
+use lowers.{enclosing, played}
+use types.{AvraTypedFile, OWNS, SUPPLY}
+
+/// The verb a supply says it ended by.
+const ENDED: string = "ended"
+
+/// The place a head reads: the node of the name it starts at, and the names it steps through, the first name first.
+type AvraHeadRead = { root: int, names: List<string> }
+
+/// A fault of a `select`, told in place of what met there.
+fn fault(at: int, voice: AvraVoice) -> AvraFault { AvraFault { at: at, voice: voice, told: AvraTelling.Instead } }
+
+/// The arms the `select` at `e` of `t` chooses among.
+fn arms(t: AvraTypedFile, e: int) -> List<AvraSel_arm> { AvraSelect_ { tree: t.meant.tree, at: e }.sel_arm() }
+
+/// Those of them that wait.
+fn waiting(t: AvraTypedFile, e: int) -> List<AvraSel_arm> { arms(t, e).filter(!catches_all(it)) }
+
+/// The `select` at `e` of `t`, whose one catch-all has an arm after it that nothing reaches.
+@law(parse_avra_rule_id_select_)
+fn caught_early(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let all = arms(t, e)
+    let others = [i for i, a in all if catches_all(a)]
+    if others.length == 1 && others[0] < all.length - 1 { [fault(all[others[0]].at, catchall_last())] } else { [] }
+}
+
+/// The `select` at `e` of `t`, an arm of which binds what is not handed over, or counts what is no list.
+@law(parse_avra_rule_id_select_)
+fn binds_unhanded(t: AvraTypedFile, e: int) -> List<AvraFault> { waiting(t, e).flat_map((a) -> t.binder_faults(a)) }
+
+/// The `select` at `e` of `t`, waiting each turn of a loop on a list nothing writes: a task taken once is taken.
+@law(parse_avra_rule_id_select_)
+fn waits_spent(t: AvraTypedFile, e: int) -> List<AvraFault> { [f! for a in waiting(t, e) for f in [t.spent_fault(e, a)] if f != null] }
+
+/// The `select` at `e` of `t`, with no catch-all, that does not say what it answers once a supply it waits on has ended.
+@law(parse_avra_rule_id_select_)
+fn waits_past_end(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let waits = waiting(t, e)
+    if waits.length < arms(t, e).length { [] } else { t.end_faults(waits) }
+}
+
+impl AvraTypedFile {
+    /// Each binder of the arm `a` its head hands nothing over for: a value of a task that answers nothing, an index of
+    /// what is no list.
+    fn binder_faults(a: AvraSel_arm) -> List<AvraFault> {
+        let head? = a.head() else { return [] }
+        let waited = self.typed.type_at(head.at)
+        let bound = a.bound()
+        let index = a.index()
+        when {
+            waited.head() == null || waited.refused() -> []
+            index != null && waited.head() != LIST -> [
+                fault(index!.at, counts_nothing(head.written(), index!.written())),
+            ]
+            bound != null && self.typed.type_at(bound!.at) == void_type() -> [
+                fault(bound!.at, binds_nothing(head.written(), bound!.written())),
+            ]
+            _ -> []
+        }
+    }
+
+    /// Why the arm `a` of the `select` at `e` waits on a list every turn of the loop around it reads the same: one a
+    /// binding outside the loop holds, that nothing can write.
+    fn spent_fault(e: int, a: AvraSel_arm) -> AvraFault? {
+        let tree = self.meant.tree
+        let head? = a.head() else { return null }
+        if self.typed.type_at(head.at).head() != LIST { return null }
+        let loop? = loop_around(tree, e) else { return null }
+        let read? = head_read(tree, head.at) else { return null }
+        let r? = self
+            .resolved
+            .find(
+                (r) -> read.root - tree.size(read.root) < r.reference.at &&
+                    r.reference.at <= read.root,
+            ) else { return null }
+        if r.definition < 0 ||
+            stands_in(tree, r.definition, loop) ||
+            written_later(tree, r.definition) { return null }
+        fault(a.at, spent_list(head.written()))
+    }
+
+    /// Each supply that ends the arms `waits` wait on, and no arm of theirs answers for.
+    fn end_faults(waits: List<AvraSel_arm>) -> List<AvraFault> {
+        let tree = self.meant.tree
+        let heads = [h!.at for a in waits for h in [a.head()] if h != null]
+        let ended = [r!.names.take(r!.names.length - 1) for a in waits if a.guard() == null for h in [a.head()] if h != null for r in [head_read(tree, h!.at)] if r != null && r!.names.last() == ENDED]
+        [fault(h, unended(tree.text_of(h))) for h in heads if self.ends(h) for r in [head_read(tree, h)] if r == null || !ended.contains(r!.names)]
+    }
+
+    /// Whether the node `e` is a supply that ends: one owning the work that feeds it. One a program makes of its own fns
+    /// says by them alone whether it ever does.
+    fn ends(e: int) -> bool {
+        let head? = self.typed.type_at(e).head() else { return false }
+        self.seen.any(head, it.type_marks.has(SUPPLY) && it.type_marks.has(OWNS))
+    }
+}
+
+/// Whether the arm `a` answers where no arm is ready.
+fn catches_all(a: AvraSel_arm) -> bool { a.otherwise() != null || a.always() != null }
+
+/// The loop the node `e` of `t` runs in, no closure between.
+fn loop_around(t: SyntaxTree, e: int) -> int? {
+    let l = avra_lowering()
+    let near? = enclosing(t, e)
+        .find((n) -> played(t, l, n, LOOP_ROLE) || played(t, l, n, CLOSES_ROLE)) else { return null }
+    if played(t, l, near, LOOP_ROLE) { near } else { null }
+}
+
+/// Whether the node `e` of `t` stands in the node `holder`.
+fn stands_in(t: SyntaxTree, e: int, holder: int) -> bool { holder - t.size(holder) < e && e <= holder }
+
+/// Whether the binding `d` of `t` may be written after it is bound: one a `mut` holds.
+fn written_later(t: SyntaxTree, d: int) -> bool {
+    let holder? = t.around(d) else { return false }
+    t.rule_of(holder) == parse_avra_rule_id_let_ &&
+        AvraLet_ { tree: t, at: holder }.mutable() != null
+}
+
+/// The place the head `e` of `t` reads, through the nodes that hold one alone; none where it is no name with fields.
+fn head_read(t: SyntaxTree, e: int) -> AvraHeadRead? {
+    let path = AvraPostfix { tree: t, at: e }
+    let root? = path.primary() else {
+        let held = t.nodes_in(e)
+        return if held.length == 1 { head_read(t, held[0]) } else { null }
+    }
+    let first = root.name() ?? root.self_()?.written() ?? root.soft()?.written()
+    let steps = path.step()
+    if first == null || steps.any((s) -> s.dot() == null || s.named() == null || s.params() != null) { return null }
+    AvraHeadRead { root: root.at, names: [first!].concat(steps.map((s) -> s.named()!.written())) }
+}

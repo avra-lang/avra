@@ -1,0 +1,67 @@
+//! WHICH BODIES A MODULE CARRIES NOTE NOTHING. A body notes that it ran (std-native's ran.av), and a copy laid into its
+//! caller would note it again at every call. A carried copy is quiet where whoever carries it is noted by every question the
+//! copy can run for: the carrier's print then holds the copy's. It is loud, and notes itself, where it can run for a question
+//! its carrier never entered: called where a question's level was opened, or where a value the process keeps is worked out or
+//! read; or its address taken, so whoever is handed it calls it; or where it calls a package's C, since whose
+//! that is only its own package says. What a loud one calls is loud.
+use @std.avra.lowers.{AvraUnit}
+use @std.avra.walks.{walked}
+use @std.engine.ran.{LEVEL_OPENED}
+use @std.ir.{Ins, static_code_syms}
+
+/// Whether `u` opens a question's level, which may stand open in what calls it.
+export fn opens_level(u: AvraUnit) -> bool { u.calls_c().contains(LEVEL_OPENED) }
+
+/// The rows a value the process keeps is read and filed by.
+const KEPT_ROWS: List<string> = ["avra_once_get", "avra_once_set"]
+
+/// Whether `u` reads or works out a value the process keeps.
+fn keeps_value(u: AvraUnit) -> bool {
+    u
+        .ins
+        .any(
+            (i) -> match i {
+                .OnceRead(_, _) or .OnceCommit(_, _) -> true,
+                .CallRt(_, row, _) or .CallRtVoid(row, _) -> KEPT_ROWS.contains(row),
+                rest -> false,
+            },
+        )
+}
+
+/// The bodies `u` calls by name.
+export fn called_in(u: AvraUnit) -> List<string> { u.ins.flat_map((i) -> match i { .Call(_, callee, _) -> [callee], rest -> [] }) }
+
+/// The bodies whose addresses `u` takes, in its code or in the data laid out for it.
+fn pointed_in(u: AvraUnit) -> List<string> {
+    u
+        .ins
+        .flat_map((i) -> match i { .FnAddr(_, name) -> [name], rest -> [] })
+        .concat(static_code_syms(u.statics.flat_map(it.boxes)))
+}
+
+/// Those of `carried`, by name, that `names` and the calls of the ones among them reach, themselves among them.
+export fn carried_from(names: List<string>, carried: Map<string, AvraUnit>) -> List<string> {
+    let held = (of: List<string>) -> of.filter((n) -> carried.has(n))
+    walked(held(names), (n) -> held(called_in(carried.get(n)!))).keys()
+}
+
+/// Those of `carried` that note themselves in a module of the bodies `codes`, `carried` among them; `opens` says of a name
+/// whether it opens a level.
+export fn loud_among(
+    codes: List<AvraUnit>,
+    carried: Map<string, AvraUnit>,
+    opens: fn(string) -> bool,
+) -> List<string> {
+    let roots = codes
+        .flat_map(
+            (u) -> {
+                let calls = called_in(u)
+                let keeps = keeps_value(u)
+                let own = if keeps || !u.calls_c().is_empty() { [u.symbol.spelled()] } else { [] }
+                pointed_in(u)
+                    .concat(own)
+                    .concat(if keeps || opens_level(u) || calls.any((n) -> opens(n)) { calls } else { [] })
+            },
+        )
+    carried_from(roots, carried)
+}

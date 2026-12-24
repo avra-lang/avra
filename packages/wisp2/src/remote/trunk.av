@@ -1,0 +1,343 @@
+//! THE TRUNK'S COMPILER ON EVERY RUNNER: the `avra3` a line finds is the one the trunk's head makes of itself, built once a
+//! runner and a head, so no lane builds with a compiler older than the trunk. A lane's own build stands before it.
+use @std.hash.{blake3_hex}
+use @std.io.{read_bytes}
+use @std.path.{joined_path}
+use @std.text.{parse_int}
+use @std.time.{Duration, ms, now_ns, secs}
+use commands.steps.{git_said_over, printed, tenths, tree_root}
+use remote.github.{RemoteName}
+use remote.room.{RemoteStore}
+use remote.runner.{Runner}
+use remote.wait.{one_line}
+use remote.wire.{RemoteLaneId}
+use runs.commit.{WispCommit}
+
+/// The branch the trunk is.
+export const TRUNK: string = "pipeline-rebuild"
+
+/// Where the engine stands, which alone writes a store and reads one.
+const ENGINE: string = "packages/std-engine/src"
+
+/// Whether the engine of the tree at `root` is not the trunk's, or git cannot say: its runs keep to a store apart, so nothing
+/// it lays out anew is read by another compiler, nor does it let go of an answer others keep.
+export fn engine_apart_at(root: string) -> bool {
+    let changed? = git_said_over(root, ["diff", "--name-only", TRUNK, "--", ENGINE]) else { return true }
+    !sources_in(changed).is_empty()
+}
+
+/// The files of the lines `said` that are no tests, which move nothing.
+fn sources_in(said: string) -> List<string> {
+    said.split("\n").filter(!it.is_empty() && !it.contains("/tests/"))
+}
+
+/// One file as the digest names it: its path and content hash, or that it is missing.
+fn file_part(root: string, file: string) -> string {
+    match read_bytes(joined_path(root, file)) {
+        .Ok(octets) -> "${file}\n${blake3_hex(octets)}\n",
+        .Err(_) -> "${file}\nmissing\n",
+    }
+}
+
+/// What an edit moves every answer by: the engine names the shared store root and works each answer out, and the back end and
+/// the runtime are in every image.
+const ENGINE_SOURCES: List<string> = [
+    ENGINE,
+    "packages/std-native/src",
+    "packages/std-ir/src",
+    "runtime",
+]
+
+/// The files under `root` edited since the trunk that move every answer, so nothing the trunk's compiler kept fits: tests
+/// move none.
+export fn engine_edits(root: string) -> List<string> {
+    let from = git_said_over(root, ["merge-base", "HEAD", TRUNK]) ?? TRUNK
+    sources_in(
+        git_said_over(root, ["diff", "--name-only", from, "--"].concat(ENGINE_SOURCES)) ?? "",
+    )
+}
+
+/// The engine at `root` as one digest, each of its files by its path and what it holds; none where git cannot say which.
+export fn engine_digest_at(root: string) -> string? {
+    let files? = git_said_over(
+        root,
+        ["ls-files", "--cached", "--others", "--exclude-standard", "--deduplicate", "--", ENGINE],
+    ) else { return null }
+    blake3_hex([file_part(root, f) for f in sources_in(files)].join("").bytes())
+}
+
+/// The store the runs of the tree at `root` keep to: the shared one where its engine is the trunk's, else the one every tree
+/// of its very engine shares.
+export fn store_at(root: string) -> RemoteStore {
+    if !engine_apart_at(root) { return .Shared }
+    let engine? = engine_digest_at(root) else { return .Own }
+    .Beside(engine)
+}
+
+/// The store this tree's runs keep to.
+export fn tree_store() -> RemoteStore {
+    match tree_root() { .Ok(root) -> store_at(root), .Err(_) -> RemoteStore.Shared }
+}
+
+/// How the trunk's compiler of a commit stands on a runner, as `there.sh trunk` says it: `Unknown` where the runner
+/// predates the verb and says nothing.
+export enum TrunkState { Stands, Building, Put, Failed(log: string), Missing, Unknown }
+
+/// The avra3 a line on a runner is given, and how many seconds ago it was made: `Unknown` where the runner's script
+/// predates telling it.
+export enum TrunkGiven {
+    Built(commit: WispCommit, age_s: int)
+    Saved(age_s: int)
+    Unknown
+}
+
+/// What a runner answers of the trunk's head: how the head's compiler stands there, what its lines are given, whether
+/// the store root that one opens holds what the pool does, and whether the pool had no compiler of the trunk to give it.
+export type TrunkStanding = {
+    head: TrunkState,
+    given: TrunkGiven,
+    pooled: bool = false,
+    none: bool = false,
+}
+
+/// The word that follows a compiler whose store root holds what the pool does, and the one where the pool has none to lay.
+const POOLED = "pooled"
+const NONE = "none"
+
+/// What `there.sh trunk` says, read: how the head stands, then what a line is given, which an older script leaves out.
+export fn trunk_standing_of(said: string) -> TrunkStanding {
+    let words = said.trim().split(" ")
+    let state = match words.first() ?? "" {
+        "Stands" -> TrunkState.Stands,
+        "Building" -> TrunkState.Building,
+        "Put" -> TrunkState.Put,
+        "Failed" -> TrunkState.Failed(words.drop(1).first() ?? ""),
+        "Missing" -> TrunkState.Missing,
+        rest -> TrunkState.Unknown,
+    }
+    let rest = words.drop(if state is .Failed { 2 } else { 1 })
+    TrunkStanding {
+        head: state,
+        given: given_of(rest),
+        pooled: rest.length > 2 && rest[2] == POOLED,
+        none: rest.length > 2 && rest[2] == NONE,
+    }
+}
+
+/// The compiler `words` name, `<commit> <seconds>` or `saved <seconds>`.
+fn given_of(words: List<string>) -> TrunkGiven {
+    if words.length < 2 { return .Unknown }
+    let age? = parse_int(words[1]) else { return .Unknown }
+    if words[0] == "saved" { .Saved(age) } else { .Built(WispCommit(words[0]), age) }
+}
+
+/// An age in its largest whole unit: minutes under an hour, hours under two days, else days.
+fn age_word(age_s: int) -> string {
+    if age_s < 3600 { "${age_s / 60}m" } else if age_s < 48 * 3600 { "${age_s / 3600}h" } else { "${age_s / 86400}d" }
+}
+
+impl TrunkGiven {
+    /// It in a sentence.
+    fn words() -> string {
+        match self {
+            .Built(commit, age_s) -> "the trunk's compiler of ${commit.short()}, ${age_word(age_s)} old",
+            .Saved(age_s) -> "the saved compiler, ${age_word(age_s)} old",
+            .Unknown -> "an older compiler, which it does not name",
+        }
+    }
+
+    /// It in a column.
+    fn short() -> string {
+        match self {
+            .Built(commit, age_s) -> "${commit.short()} ${age_word(age_s)}",
+            .Saved(age_s) -> "saved ${age_word(age_s)}",
+            .Unknown -> "unnamed",
+        }
+    }
+}
+
+impl TrunkStanding {
+    /// Whether a line here is given the compiler of `head` itself; one whose script does not name what it gives is
+    /// taken at the head's word.
+    fn gives(head: WispCommit) -> bool {
+        match self.given {
+            .Built(commit, _) -> commit == head,
+            .Saved(_) -> false,
+            .Unknown -> self.head is .Stands,
+        }
+    }
+
+    /// Whether the compiler of `head` is on its way here, and a line would be given another meanwhile.
+    fn awaits(head: WispCommit) -> bool {
+        match self.head {
+            .Missing or .Building or .Put -> !self.gives(head),
+            .Stands or .Failed(_) or .Unknown -> false,
+        }
+    }
+
+    /// This, or `before` where the runner said nothing of it.
+    fn over(before: TrunkStanding) -> TrunkStanding { if self.head is .Unknown { before } else { self } }
+
+    /// What a run here is told where it is not given the compiler of `head`; none where it is.
+    fn behind(head: WispCommit) -> string? {
+        if self.gives(head) { return null }
+        let why = match self.head {
+            .Stands -> "stands unused",
+            .Building or .Missing -> "is being built",
+            .Put -> "is being put",
+            .Failed(_) -> "did not build",
+            .Unknown -> "is unknown there",
+        }
+        "gave ${self.given.words()}: the head ${head.short()} ${why}"
+    }
+
+    /// The compiler that stands here as `remote list` shows it, marked where it is not the one of `head`.
+    fn listed(head: WispCommit) -> string {
+        if self.gives(head) {
+            return "trunk ${if self.given is .Unknown { head.short() } else { self.given.short() }}"
+        }
+        let why = match self.head {
+            .Stands -> "stands unused",
+            .Building -> "building",
+            .Put -> "being put",
+            .Failed(_) -> "failed",
+            .Missing -> "not begun",
+            .Unknown -> "unknown",
+        }
+        "trunk ${self.given.short()}, not the head: ${why}"
+    }
+}
+
+/// What a run does where the head's compiler did not build, and what it met on its runners: every worker of one run
+/// shares it.
+export type TrunkFollow = {
+    // goes on with the compiler that stands, for the run that mends the trunk
+    behind: bool = false,
+    // goes on where a runner has the saved compiler alone, which may be too old to read a source of today
+    saved: bool = false,
+    // what each runner gave where it was not the head's, by the runner's name
+    given: Cell<Map<string, string>> = Cell.new({}),
+    // the end of the build's log where a runner refused this run, or why it was ended for every runner
+    refused: Cell<string> = Cell.new(""),
+}
+
+/// Why a runner is left out of a run, and whether the pool had no compiler of the trunk to give it.
+export type TrunkLack = { why: string, none: bool }
+
+impl TrunkFollow {
+    /// What `on`, answering `standing` for `head`, lacks where it has the saved compiler alone and this run is not for that one, noted
+    /// for the verdict; none where the run may go on there.
+    fn lacks(standing: TrunkStanding, head: WispCommit, on: RemoteName) -> TrunkLack? {
+        if self.saved || !(standing.given is .Saved) { return null }
+        let why = if standing.none {
+            "the pool has neither the trunk's compiler of ${head.short()} nor that of a head before it"
+        } else {
+            standing.behind(head) ?? "the head ${head.short()} is not what it gives"
+        }
+        self.given.put(on.of, "given no work for having the saved compiler alone")
+        TrunkLack { why: "${on.of} is given no work, having the saved compiler alone: ${why}", none: standing.none }
+    }
+
+    /// The run ended for `why`: no more of it is begun on any runner.
+    fn ends(why: string) { self.refused.set(why) }
+
+    /// `standing` as the runner `on` answered it for `head`: what the run is told, none where it is given the head's, or
+    /// the refusal where the head's did not build. `log_end` is asked only then.
+    fn met(standing: TrunkStanding, head: WispCommit, on: RemoteName, log_end: fn(string) -> string) -> Result<
+        string?,
+        string,
+    > {
+        if !self.behind {
+            if standing.head is .Failed(log) {
+                self.refused.set("the end of ${log}/build.log on ${on.of}:\n${log_end(log)}")
+                fail "the trunk's compiler of ${head.short()} did not build on ${on.of}: mend the trunk, or name --behind to go on with ${standing.given.words()}"
+            }
+        }
+        let words = standing.behind(head)
+        if words != null { self.given.put(on.of, words!) }
+        .Ok(words)
+    }
+
+    /// Whether a runner refused this run for the trunk's compiler.
+    fn is_refused() -> bool { !self.refused.get().is_empty() }
+
+    /// What the verdict says of the compilers the runners gave, those given alike named together; empty where every one
+    /// gave the head's.
+    fn note() -> string {
+        let given = self.given.get()
+        ["${[name for name, w in given if w == words].join(", ")} ${words}" for words in given.values().distinct()]
+            .join("; ")
+    }
+
+    /// The verdict's note: `why` it ended so, if anything, then what the runners gave.
+    fn noted(why: string) -> string { [one_line(why), self.note()].filter(!it.is_empty()).join(" · ") }
+
+    /// `verdict`, why this run was refused under it where it was and that is not said there.
+    fn closed(verdict: string) -> string {
+        if self.is_refused() && !verdict.contains(self.refused.get()) { "${verdict}\n${self.refused.get()}" } else { verdict }
+    }
+}
+
+/// How long a runner is given to say how the trunk stands there, how long to wait there for one the pool lays, past the
+/// time its script takes for it, and how many lines of a failed build's log are shown.
+const ASKED_WITHIN = 20
+const AWAITED_WITHIN = 135
+const LOG_LINES = 8
+
+impl Runner {
+    /// The trunk head's compiler asked after for `lane`, and begun beside the run where it is missing: waited for where the
+    /// pool holds it, since it is laid in seconds, and never where it has to be built, its lines given the one built before
+    /// until the head's stands. Refused where it did not build, unless `follow` goes on behind. What this runner lacks for a run
+    /// to go on here, if anything; nothing where git here knows no trunk.
+    fn trunk_followed(lane: RemoteLaneId, follow: TrunkFollow) -> Result<TrunkLack?, string> {
+        let head = WispCommit.called(TRUNK) catch _e -> { return .Ok(null) }
+        let met = self.trunk_asked(head)?
+        if met.head is .Missing { let _ = self.trunk_begun(head)? }
+        let standing = if met.awaits(head) { (self.trunk_awaited(head, lane)?).over(met) } else { met }
+        let lack = follow.lacks(standing, head, self.name)
+        let words = if lack == null { follow.met(standing, head, self.name, (log) -> self.log_end(log))? } else { lack!.why }
+        if words != null { self.said(words!) }
+        .Ok(lack)
+    }
+
+    /// The compiler of `head`, which does not stand here, begun: laid from the pool, or once another put it there; its sources, some
+    /// 18 MB, are sent only where nobody builds it or puts it, so where this runner does.
+    fn trunk_begun(head: WispCommit) -> Result<string, string> {
+        let met = trunk_standing_of(
+            printed(
+                self.there(["trunk-met", head.of])? with { timeout: secs(ASKED_WITHIN), drain_grace: ms(0) },
+            ) catch "",
+        )
+        if !(met.head is .Missing) && !(met.head is .Unknown) { return .Ok("") }
+        let sources = head.archived()?
+        printed(
+            self.there(["trunk-make", head.of, "${sources.length}"])? with { stdin: .Text(sources) },
+        )
+    }
+
+    /// How `head`'s compiler stands once it is laid from the pool, the place of `lane` held meanwhile, and how long that
+    /// took said; at once where the pool has none, and unknown where the runner's script predates waiting.
+    fn trunk_awaited(head: WispCommit, lane: RemoteLaneId) -> Result<TrunkStanding, string> {
+        let began = now_ns()
+        let asked = self.there(["trunk-await", head.of, lane.of])? with { timeout: secs(AWAITED_WITHIN), drain_grace: ms(0) }
+        let standing = trunk_standing_of(printed(asked) catch "")
+        if standing.gives(head) { self.said("waited ${tenths(now_ns() - began)} for the trunk's compiler") }
+        .Ok(standing)
+    }
+
+    /// How the trunk's compiler of `head` stands here, and what a line is given; a host that refuses the ask predates it,
+    /// so its words are unknown rather than a refusal of the run.
+    fn trunk_asked(head: WispCommit, limit: Duration = secs(ASKED_WITHIN)) -> Result<
+        TrunkStanding,
+        string,
+    > {
+        let asked = self.there(["trunk", head.of])? with { timeout: limit, drain_grace: ms(0) }
+        .Ok(trunk_standing_of(printed(asked) catch ""))
+    }
+
+    /// The last lines of the build's log kept in `dir` here.
+    fn log_end(dir: string) -> string {
+        let asked = self.ssh([], "tail -n ${LOG_LINES} ${dir}/build.log") catch why -> { return why }
+        printed(asked with { timeout: secs(ASKED_WITHIN), drain_grace: ms(0) }) catch why -> why
+    }
+}

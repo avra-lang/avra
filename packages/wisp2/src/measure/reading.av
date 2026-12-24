@@ -1,0 +1,240 @@
+//! WHAT IS READ OFF A BUILD. A new measure is a variant, what it reads, and how its amount is told.
+use @std.derive.{Words}
+use @std.engine.work.{EngineWork, EngineWorkDone}
+use @std.path.{joined_path}
+use runs.way.{WispCleaned, WispOctets, WispRun}
+use runs.edit.{WispEdit}
+use runs.workload.{WRITTEN, WispProgram}
+
+/// An amount of a measure, in the unit its variant says.
+export alias MeasureAmount = int
+
+/// What an amount is of, where a build has many: a question's family and what was counted of it. "" where it has one.
+export alias MeasureSubject = string
+
+/// What is measured.
+@Words
+export enum MeasureOf {
+    /// How long the build took, in milliseconds: shown, since a busy machine moves it by half and more.
+    @word("time") Time
+    /// The same, held to the goal of an edit a person waits for.
+    @word("warm") Warm
+    /// The same, held to the goal of the compiler built over an empty store.
+    @word("cold") Cold
+    /// The instructions the build ran, and every process it waited for: what it costs, whatever else the machine does.
+    @word("instructions") Instructions
+    /// The most memory the build or a process it ran held, in octets.
+    @word("memory") Memory
+    /// What the program and the store hold on disk once its clean-up has ended, in octets.
+    @word("disk") Disk
+    /// How long the clean-up a build starts went on after it, in milliseconds.
+    @word("clean-up") CleanUp
+    /// What that clean-up freed: what a build leaves on disk for a while and nobody reads, in octets.
+    @word("freed") Freed
+    /// How many questions of each family were worked out, the same one twice counted twice.
+    @word("asked") Asked
+    /// How many of those were worked out for nothing, and how many the same one twice.
+    @word("waste") Waste
+    /// The time each family of questions took of its own, in microseconds.
+    @word("family-time") FamilyTime
+    /// The time each family of questions took of its own at twice the program over its own time at the program: linear work
+    /// reads 200, work whose cost is the program's square 400. Read with `MeasureLimit.Ratio`, which is what holds it.
+    @word("growth") Growth
+    /// What of the build was spent inside no question and no step, in hundredths of a percent of the whole: time no table
+    /// of families or steps names.
+    @word("outside") Outside
+    /// The memory each family of questions left held of its own, in octets, as the runtime counts every box alive.
+    @word("family-memory") FamilyMemory
+    /// For each edit, the families that wasted most and took most time: what to fix first. Read off the builds whole.
+    @word("fix-first") FixFirst
+    /// The compiler built by one compiler and by another over one copy of the machine's store, after each edit of a
+    /// landing's table, in milliseconds: the after held to the before.
+    @word("landing") Landing
+    /// The exponent of how each family's cost grows with its program, in hundredths, fitted over sizes that each double the one
+    /// before: 100 is linear, 200 the square. Read whole off the builds of a row, never off one.
+    @word("scaling") Scaling
+    /// What a compiler built profiled for redundancy worked out again at each call site, in microseconds with all it called,
+    /// the most wasteful first: a site a reading.
+    @word("redundancy") Redundancy
+    /// How many times more than once a landing build worked out one question: a count, held exactly.
+    @word("rework") Rework
+    /// How many reads more than one a landing build worked one question out over: a count, held exactly.
+    @word("shared") Shared
+    /// How many questions a landing build worked out again to the answer they had: what they read moved and their answer did not.
+    /// A count, held exactly to the build before's after the same edit, so work never grows past what changed.
+    @word("same-again") SameAgain
+    /// The processor time a landing build spent working questions out again, in microseconds.
+    @word("rework-cpu") ReworkCpu
+    /// The processor time each of a landing build's costliest families took of its own, every process's, in microseconds.
+    @word("family-cpu") FamilyCpu
+    /// What of a landing build's processor time no row names, in hundredths of a percent.
+    @word("unnamed") Unnamed
+    /// A landing build's whole time over its processor time, in hundredths of a percent: it rises as the cores busy fall.
+    @word("serial") Serial
+}
+
+/// What an amount was read off: the measure, the program, the edit before the build, and what of it as the screen says it.
+/// `name` is what every build calls that, where `what` says this build's figures too.
+export type MeasureSeat = {
+    of: MeasureOf,
+    program: WispProgram,
+    edit: WispEdit,
+    what: MeasureSubject = "",
+    name: MeasureSubject = "",
+}
+
+/// One amount read off one build, and whether the machine was idle beside it.
+export type MeasureReading = { seat: MeasureSeat, amount: MeasureAmount, idle: bool = false }
+
+impl MeasureOf {
+    /// Every amount of it in the build `r`.
+    fn read(r: WispRun) -> Result<List<MeasureReading>, string> {
+        match self {
+            .Time or .Warm or .Cold -> .Ok([self.one(r, r.took)]),
+            .CleanUp -> .Ok([self.one(r, (cleaned(r)?).took)]),
+            .Freed -> .Ok([self.one(r, (cleaned(r)?).freed)]),
+            .Disk -> .Ok([self.one(r, (cleaned(r)?).left)]),
+            .Instructions -> {
+                let d = done(r)?
+                let ran? = d.instructions else { fail "${r.program}, ${r.edit.word()}: this system counts no instructions" }
+                .Ok([self.one(r, ran)])
+            },
+            .Memory -> {
+                let peak? = (done(r)?).peak() else {
+                    fail "${r.program}, ${r.edit.word()}: the compiler's record names no peak memory"
+                }
+                .Ok([self.one(r, peak)])
+            },
+            .Asked -> {
+                let d = done(r)?
+                .Ok([self.one(r, w.computed, w.family()) for w in d.work])
+            },
+            .Waste -> {
+                let d = done(r)?
+                .Ok(
+                    [self.one(r, c.amount, "${w.family()} ${c.what}") for w in d.work for c in counts_of(w) if c.amount > 0],
+                )
+            },
+            .FamilyTime or .Growth -> self.families(r),
+            .FixFirst or .Landing or .Scaling or .Rework or .Shared or .SameAgain or .ReworkCpu or .FamilyCpu or .Unnamed or .Serial -> .Ok([]),
+            .Redundancy -> .Ok([self.one(r, s.wasted_us, s.site) for s in r.redundant.sites.take(REDUNDANT_TOLD)]),
+            .FamilyMemory -> {
+                let d = done(r)?
+                .Ok([self.one(r, w.octets, w.family()) for w in d.work])
+            },
+            .Outside -> {
+                let d = done(r)?
+                if d.micros <= 0 { fail "${r.program}, ${r.edit.word()}: the compiler's record names no whole time" }
+                .Ok(
+                    [
+                        self
+                            .one(
+                                r,
+                                outside_part(d),
+                                "${tenths(d.outside, 1000)} ms of ${tenths(d.micros, 1000)} ms",
+                            ),
+                    ],
+                )
+            },
+        }
+    }
+
+    /// What each family of questions took of its own in `r`, in microseconds: one amount a family, under its own name.
+    fn families(r: WispRun) -> Result<List<MeasureReading>, string> {
+        let d = done(r)?
+        .Ok([self.one(r, w.micros, w.family()) for w in d.work])
+    }
+
+    /// An amount of it in the build `r`.
+    fn one(r: WispRun, amount: MeasureAmount, what: MeasureSubject = "") -> MeasureReading {
+        MeasureReading {
+            seat: MeasureSeat { of: self, program: r.program, edit: r.edit, what: what },
+            amount: amount,
+            idle: r.idle,
+        }
+    }
+
+    /// `amount` as a person reads it.
+    fn told(amount: MeasureAmount) -> string {
+        match self {
+            .Time or .Warm or .Cold or .CleanUp or .Landing -> if amount < 1000 { "${amount} ms" } else { "${tenths(amount, 1000)} s" },
+            .Scaling -> "n^${amount / 100}.${if amount % 100 < 10 { "0" } else { "" }}${amount % 100}",
+            .Memory or .Disk or .Freed or .FamilyMemory -> octets_told(amount),
+            .Instructions -> "${tenths(amount, 1000000)} M",
+            .Asked or .Waste or .FixFirst or .Rework or .Shared or .SameAgain -> "${amount}",
+            .FamilyTime or .Growth or .Redundancy or .ReworkCpu or .FamilyCpu -> "${tenths(amount, 1000)} ms",
+            .Serial -> if amount <= 0 { "-" } else { "${hundredths_told(1000000 / amount)} cores busy" },
+            .Outside or .Unnamed -> "${hundredths_told(amount)} %",
+        }
+    }
+
+    /// Whether a busy machine leaves it as it is, so a goal holds it there too: a share of one build, whose parts slow together,
+    /// or how a count grows.
+    fn steady() -> bool { self == .Outside || self == .Scaling || self == .Unnamed }
+
+    /// Whether it is measured only where it is named: one that takes the machine for minutes.
+    fn by_name() -> bool { self == .Cold || self == .Landing || self == .Scaling || self == .Redundancy }
+
+    /// Whether the landing gate holds it: a landing's own rows, let through by a committed `Cost:` cause.
+    fn landed() -> bool {
+        match self {
+            .Landing or .Rework or .Shared or .SameAgain or .ReworkCpu or .FamilyCpu or .Unnamed or .Serial -> true,
+            .Time or .Warm or .Cold or .Instructions or .Memory or .Disk or .CleanUp or .Freed or .Asked or .Waste or .FamilyTime or .Growth or .Outside or .FamilyMemory or .FixFirst or .Scaling or .Redundancy -> false,
+        }
+    }
+
+    /// The command that says where a program's went.
+    fn closer(program: WispProgram) -> string {
+        let at = joined_path(WRITTEN, program)
+        match self {
+            .Time or .Warm or .Cold or .Instructions or .Memory or .Asked or .Waste or .FamilyTime or .Growth or .Outside or .FamilyMemory or .FixFirst -> "avra3 ${at} --time",
+            .CleanUp or .Freed -> "avra3 ${at} && avra3 --collect",
+            .Landing or .Rework or .Shared or .SameAgain or .ReworkCpu or .FamilyCpu or .Unnamed or .Serial -> "avra3 packages/avra3 --time, by each compiler",
+            .Redundancy -> "AVRA_PROFILE=redundancy avra3 packages/avra3, then measure redundancy --compiler that one",
+            .Scaling -> "wisp2 measure scaling, and avra3 at each size --time",
+            .Disk -> "avra3 ${at} && du -ak ${at}/build | sort -n",
+        }
+    }
+}
+
+/// The record of the work of `r`. A compiler that leaves none fails the run: no amount is read as nothing.
+fn done(r: WispRun) -> Result<EngineWorkDone, string> {
+    let done? = r.done else { fail "${r.program}, ${r.edit.word()}: the compiler left no record of its work that reads here" }
+    .Ok(done)
+}
+
+/// What the clean-up after `r` came to.
+fn cleaned(r: WispRun) -> Result<WispCleaned, string> {
+    let cleaned? = r.cleaned else { fail "${r.program}, ${r.edit.word()}: the machine's own store is not cleaned up from here" }
+    .Ok(cleaned)
+}
+
+/// One thing counted of a family of questions.
+type MeasureCount = { what: MeasureSubject, amount: MeasureAmount }
+
+/// What is counted of a family's work that nothing needed.
+fn counts_of(w: EngineWork) -> List<MeasureCount> {
+    table<MeasureCount> {
+        what                     | amount
+        "worked out again"       | w.recomputed
+        "worked out for nothing" | w.computed_same
+    }
+}
+
+/// `n` octets as a person reads them; memory given back is below zero.
+fn octets_told(n: WispOctets) -> string {
+    if n < 0 { return "-${octets_told(0 - n)}" }
+    if n < 1000000 { "${n / 1000} KB" } else { "${tenths(n, 1000000)} MB" }
+}
+
+/// `n` hundredths as a person reads them: `294` is 2.94.
+fn hundredths_told(n: int) -> string { "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}" }
+
+/// `n` in units of `unit`, to one place.
+export fn tenths(n: int, unit: int) -> string { "${n / unit}.${n % unit * 10 / unit}" }
+
+/// What of the build `d` was spent inside no question and no step, in hundredths of a percent of its whole time.
+export fn outside_part(d: EngineWorkDone) -> MeasureAmount { [d.outside, 0].max()! * 10000 / d.micros }
+
+/// How many call sites a build's redundancy reading names.
+const REDUNDANT_TOLD: int = 10

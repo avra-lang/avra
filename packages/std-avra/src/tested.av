@@ -1,0 +1,88 @@
+//! THE TESTS A PACKAGE HOLDS, listed by asking: each file of specs, and each program a proof stands beside — of the
+//! package itself, and of every package nested below its sources, a test of its own. Read off the directory listings, so
+//! an edit inside a file lists nothing again, but for a file under `tests/` that is neither: one that holds a statement is
+//! listed too, a test nobody runs.
+use @std.engine.engine.{in_force}
+use @std.engine.files.{EngineLocation, dir_entries, file_text}
+use @std.path.{dir_of, joined_path, stem_of}
+use @std.test.{PROOF_KINDS, Proof}
+use features.manifest.package.{manifest_named}
+use features.manifest.shape.{MANIFEST}
+use imports.{in_tests}
+use package.{AvraPackage, SOURCES, is_spec}
+use items.{AvraSourceFile}
+
+/// What a test is: a file of specs, whose cases tell what they come to; a program held to the proof beside it; or a file that
+/// holds a statement and is neither, so nothing runs it.
+export enum AvraTestKind {
+    Specs
+    Program(proof: Proof)
+    Unrun
+}
+
+/// A test: the package that holds it, the path of its entry there, and what it is.
+export type AvraHeldTest = { package: AvraPackage, path: string, kind: AvraTestKind }
+
+impl AvraHeldTest {
+    /// Where its entry stands.
+    fn entry() -> EngineLocation { self.package.file(self.path) }
+
+    /// Whether it goes by `word`: any where the word is empty; else its path or the end of it, a directory it stands
+    /// under, or its file's name.
+    fn goes_by(word: string) -> bool {
+        when {
+            word.is_empty() -> true
+            word.ends_with("/") -> self.path.starts_with(word)
+            _ -> "/${self.path}".ends_with("/${word}") ||
+                [stem_of(self.path), stem_of(self.path).strip_suffix("_spec") ?? ""].contains(word)
+        }
+    }
+}
+
+impl AvraPackage {
+    /// Every test of this package and of each package nested below its sources, this one's first, each package's in its
+    /// listing's order; each nested package is placed where it lies.
+    fn tests() -> List<AvraHeldTest> { [self].concat(self.nested()).flat_map(it.own_tests()) }
+
+    /// This package's own tests, in its listing's order.
+    fn own_tests() -> List<AvraHeldTest> {
+        [AvraHeldTest { package: self, path: p, kind: k } for dir, paths in self.listing().paths.grouped_by(dir_of(it)) for names in [self.files_at(dir)] for p in paths for k in self.test_kinds(p, names)]
+    }
+
+    /// What the source at `path` is as a test, `names` the files of its directory: a file of specs, and a program once
+    /// for each proof beside it; where it is neither, a test nobody runs if it holds a statement, else nothing.
+    fn test_kinds(path: string, names: List<string>) -> List<AvraTestKind> {
+        let specs: List<AvraTestKind> = if is_spec(AvraSourceFile.Written(path)) { [.Specs] } else { [] }
+        let proofs = [AvraTestKind
+            .Program(
+                Proof {
+                    kind: k,
+                    text: file_text(self.file(joined_path(dir_of(path), beside))) ?? "",
+                },
+            ) for k in PROOF_KINDS for beside in [stem_of(path) + k.ending()] if names.contains(beside)]
+        let held = specs.concat(proofs)
+        if held.is_empty() && self.unrun(path) { [.Unrun] } else { held }
+    }
+
+    /// Whether the source at `path`, no spec and no proven program, stands under `tests/` and holds a statement: what tests
+    /// import declares, and this package's own entry is run as a program.
+    fn unrun(path: string) -> bool {
+        in_tests(path) && path != self.entry_path() &&
+            self.faces(AvraSourceFile.Written(path)).any(it.declared.kind == .Statement)
+    }
+
+    /// The names of the files directly in the directory `dir` of this package.
+    fn files_at(dir: string) -> List<string> { [e.name for e in dir_entries(self.file(dir)) ?? [] if !e.dir] }
+
+    /// Each package nested below this one's sources, placed where it lies: a directory holding a manifest that names it,
+    /// none inside another.
+    fn nested() -> List<AvraPackage> {
+        let root? = in_force().on_disk(self.file("")) else { return [] }
+        [AvraPackage.lying_at(name!, dir) for at in self.nested_under(SOURCES) for dir in [joined_path(root, at)] for name in [manifest_named(file_text(self.file(joined_path(at, MANIFEST))) ?? "")] if name != null]
+    }
+
+    /// The directories below `dir` of this package that hold a manifest, the nearest of each path alone.
+    fn nested_under(dir: string) -> List<string> {
+        [found for e in dir_entries(self.file(dir)) ?? [] if e.dir for at in [joined_path(dir, e.name)] for found in if self.files_at(at).contains(MANIFEST) { [at] } else { self.nested_under(at) }]
+    }
+}

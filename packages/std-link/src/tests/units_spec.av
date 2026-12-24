@@ -1,0 +1,79 @@
+//! A program linked by its parts: two programs are compared by the hashes of their parts, and only what differs is read.
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.link.units.{LinkUnit, LinkedProgram, LinkedUnits, MovedUnit}
+use @std.test.{same}
+
+/// The unit `name` whose object is of the text `code`.
+fn unit(name: string, code: string) -> LinkUnit { LinkUnit { name: name, object: hash(code.bytes()) } }
+
+/// A part of `units`, kept.
+fn part(units: List<LinkUnit>) -> EngineHash { in_force().kept(LinkedUnits { units: units }.saved()) }
+
+/// A part no store holds: reading it is told by a null.
+fn lost() -> EngineHash { hash("a part no store holds".bytes()) }
+
+/// A program of `parts`, its entry of the text `entry`.
+fn program(parts: List<EngineHash>, entry: string = "e") -> LinkedProgram {
+    LinkedProgram { parts: parts, own: [unit("entry", entry)] }
+}
+
+/// What moved, each unit with those of its fns that stood.
+fn told(rows: List<MovedUnit>?) -> string {
+    let moved? = rows else { return "lost" }
+    moved.map("${it.unit.name}(${it.stood.join(" ")})").join(", ")
+}
+
+/// `act` under an engine of its own over an empty store.
+fn kept_by<T>(act: fn() -> T) -> T {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    act()
+}
+
+spec "link — a program by its parts" {
+    then "a part both programs hold is never read, and one only the older holds is" {
+        same(
+            kept_by(
+                () -> {
+                    let was = program([lost(), part([unit("a", "1"), unit("b", "1")])])
+                    let now = program([lost(), part([unit("a", "2"), unit("b", "1")])])
+                    "${told(was.moved(now))}; ${told(program([lost()]).moved(program([part([unit("a", "1")])])))}; ${told(was.moved(was))}"
+                },
+            ),
+            "a(a); lost; ",
+        )
+    }
+    then "a unit that goes to another part has not moved, one that comes stood nowhere, and the entry is compared" {
+        same(
+            kept_by(
+                () -> {
+                    let was = program(
+                        [part([unit("a", "1"), unit("b", "1")]), part([unit("c", "1")])],
+                    )
+                    let now = program(
+                        [
+                            part([unit("a", "1")]),
+                            part([unit("c", "1"), unit("b", "1"), unit("d", "1")]),
+                        ],
+                        "f",
+                    )
+                    told(was.moved(now))
+                },
+            ),
+            "d(), entry(entry)",
+        )
+    }
+    then "its units are read in the order of its parts, its own last" {
+        same(
+            kept_by(
+                () -> {
+                    let p = program([part([unit("b", "1")]), part([]), part([unit("a", "1")])])
+                    "${(p.units() ?? []).map(it.name).join(" ")}; ${program([lost()]).units() == null}"
+                },
+            ),
+            "b a entry; true",
+        )
+    }
+}

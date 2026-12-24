@@ -1,0 +1,89 @@
+// What of a package is a test: its files of specs, the programs a proof stands beside, and those of each package nested
+// below its sources — read off the disk by asking.
+use @std.test.{same}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.path.{dir_of}
+use @std.time.{now_ms}
+use package.{AvraPackage}
+use tested.{AvraHeldTest}
+
+/// The package `p` holding `files`, each a path and its text, its tests as listed: each by its package, its path and
+/// what it is held to.
+fn listed(files: Map<string, string>) -> string {
+    let root = "/tmp/avra-tested-${this_process()}-${now_ms()}"
+    for path, text in files {
+        let _ = make_dirs("${root}/${dir_of(path)}")
+        let _ = write_text("${root}/${path}", text)
+    }
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let found = AvraPackage.lying_at("p", root).tests().map(spelled).join(" ")
+    let _ = removed_tree(root)
+    found
+}
+
+/// The test `t`, spelled.
+fn spelled(t: AvraHeldTest) -> string {
+    let held = match t.kind {
+        .Specs -> "specs",
+        .Program(proof) -> "${proof.kind.ending()}=${proof.text}",
+        .Unrun -> "unrun",
+    }
+    "${t.package.name}:${t.path}:${held}"
+}
+
+spec "tested — what a package's tests are" {
+    then "a file of specs, and a program once for each proof beside it; a source with neither is none" {
+        same(
+            listed(
+                {
+                    "src/a.av": "",
+                    "src/tests/a_spec.av": "",
+                    "src/tests/run/run.av": "",
+                    "src/tests/run/run.expected": "1",
+                    "src/tests/trap/trap.av": "",
+                    "src/tests/trap/trap.refuses": "absent",
+                    "src/tests/trap/helper.av": "",
+                },
+            ),
+            "p:src/tests/a_spec.av:specs p:src/tests/run/run.av:.expected=1 p:src/tests/trap/trap.av:.refuses=absent",
+        )
+    }
+    then "a file under `tests/` that holds a statement and is neither is a test nobody runs; one that only declares is none" {
+        same(
+            listed(
+                {
+                    "avra.toml": "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+                    "src/a.av": "let outside = 1\n",
+                    "src/tests/clock/clock.av": "spec \"s\" {\n    then \"t\" { true }\n}\n",
+                    "src/tests/loose/loose.av": "let x = 1\n",
+                    "src/tests/support/seats.av": "export fn seat() -> int { 1 }\n",
+                    "src/tests/held/held.av": "let x = 1\nx\n",
+                    "src/tests/held/held.expected": "1",
+                },
+            ),
+            "p:src/tests/clock/clock.av:unrun p:src/tests/held/held.av:.expected=1 p:src/tests/loose/loose.av:unrun",
+        )
+    }
+    then "a nested package's are its own, and one nested inside it is none of them" {
+        same(
+            listed(
+                {
+                    "src/a.av": "",
+                    "src/tests/inner/avra.toml": "[package]\nname = \"inner\"\n",
+                    "src/tests/inner/src/main.av": "",
+                    "src/tests/inner/src/main.expected": "2",
+                    "src/tests/inner/other/avra.toml": "[package]\nname = \"other\"\n",
+                    "src/tests/inner/other/src/b.av": "",
+                    "src/tests/inner/other/src/b.expected": "3",
+                },
+            ),
+            "inner:src/main.av:.expected=2",
+        )
+    }
+    then "a proof with no program beside it is no test" {
+        same(listed({"src/a.av": "", "src/gone.expected": "1"}), "")
+    }
+}

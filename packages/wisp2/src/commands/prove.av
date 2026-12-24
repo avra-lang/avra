@@ -1,0 +1,494 @@
+//! `wisp2 prove` — IS IT RIGHT? Each check is one program built two ways, which must come to the same file, octet for octet;
+//! nothing a build says is compared.
+//!
+//! TO ADD A CHECK, ADD A ROW TO `AGREEMENTS`: its name, the programs built (`runs/workload.av`), the edits each is built after
+//! (`runs/edit.av`), and the two ways (`runs/way.av`). Of several edits one is picked by the tree's commit and built both ways,
+//! the rest over what was kept alone; with each undone, the program must come out as it first did. The rows run as they
+//! stand, the cheapest first, and one that fails stops the rest.
+//!
+//! A compiler builds itself to the same octets. The first one made was written by the one before it, so where the second is
+//! another program, the third is held to the second. What it answered over nothing is then held to what the machine's store
+//! answers, question by question: a wrong answer kept is found there though the program made of it came out alike. The two halves
+//! run on two machines at once too: `kept`, which hands out the compiler that makes itself and the graph of its build, and
+//! `empty`, which begins from nothing at once.
+use @std.cli.{CliResult, Runnable, arg, command, option}
+use @std.io.{exists, make_dirs, removed_tree, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.text.{pad_right, parse_int}
+use commands.land_kept.{COMPILERS_MADE}
+use commands.steps.{git_said, printed, run_of, step, told, tree_root}
+use runs.edit.{WispEdit}
+use runs.handed.{handed_out}
+use runs.peak.{PEAKS, from_nothing}
+use runs.way.{
+    PACKAGE,
+    WispKind,
+    WispMadeProgram,
+    WispRun,
+    WispStore,
+    WispWay,
+    compiler,
+    program_at,
+    standing_compiler,
+    words_of,
+}
+use runs.workload.{WispCores, WispPath, WispProgram, WispSize, WispWorkload}
+
+/// A check's name, which is its word on the command line. Rows of one name are asked for together.
+export alias ProveName = string
+
+/// Who builds.
+export enum ProveBuilder {
+    /// The compiler the command line names.
+    Given
+    /// The `nth` compiler made of this tree, over the machine's store or over nothing: the first by the given one, each by the one
+    /// before.
+    Made(nth: int)
+    /// The one that made the last.
+    Settled
+}
+
+/// One way to an answer.
+export type ProveWay = { by: ProveBuilder = ProveBuilder.Given, cores: WispCores? = null, store: WispStore = WispStore.Kept }
+
+/// One check: `programs` built after each of `edits` the `one` way and the `other`; where one edit is `picked`, it is the only
+/// one that changes a file the `other` way too.
+export type ProveRow = { name: ProveName, programs: WispWorkload, edits: List<WispEdit>, one: ProveWay, other: ProveWay, picked: WispEdit? = null, large: bool = false }
+
+const FIRST: List<WispEdit> = [WispEdit.First]
+const ONE_EDIT: List<WispEdit> = [WispEdit.First, WispEdit.Body]
+const EVERY_EDIT: List<WispEdit> = WispEdit.every()
+
+const KEPT: ProveWay = ProveWay {}
+const AGED: ProveWay = ProveWay { store: WispStore.Aged }
+const FRESH: ProveWay = ProveWay { store: WispStore.Fresh }
+const ONE_CORE: ProveWay = ProveWay { cores: 1, store: WispStore.Fresh }
+const FOUR_CORES: ProveWay = ProveWay { cores: 4, store: WispStore.Fresh }
+const ELSEWHERE: ProveWay = ProveWay { store: WispStore.Elsewhere }
+const STOPPED_EARLY: ProveWay = ProveWay { store: WispStore.Stopped(25) }
+const STOPPED_HALFWAY: ProveWay = ProveWay { store: WispStore.Stopped(50) }
+const STOPPED_LATE: ProveWay = ProveWay { store: WispStore.Stopped(90) }
+const IN_PLACE: ProveWay = ProveWay { store: WispStore.Machine }
+const BY_THE_MADE: ProveWay = ProveWay { by: ProveBuilder.Made(1), store: WispStore.Machine }
+const SETTLED: ProveWay = ProveWay { by: ProveBuilder.Settled, store: WispStore.Machine }
+const SETTLED_FRESH: ProveWay = ProveWay { by: ProveBuilder.Settled, store: WispStore.Fresh }
+const MADE_FRESH: ProveWay = ProveWay { by: ProveBuilder.Made(1), store: WispStore.Fresh }
+
+/// What every program compared is linked to be: one beside a file that stands differs by what was built before it.
+const JUDGED: WispKind = WispKind.Whole
+
+/// Every check.
+export const AGREEMENTS: List<ProveRow> = table<ProveRow> {
+    name       | programs       | edits      | one             | other
+    "cores"    | .Scaled(40, 2) | FIRST      | ONE_CORE        | FOUR_CORES
+    "warm"     | .Scaled(40, 2) | EVERY_EDIT | KEPT            | FRESH
+    "aged"     | .Scaled(40, 2) | ONE_EDIT   | AGED            | FRESH
+    "stopped"  | .Scaled(40, 2) | FIRST      | STOPPED_EARLY   | FRESH
+    "stopped"  | .Scaled(40, 2) | FIRST      | STOPPED_HALFWAY | FRESH
+    "stopped"  | .Scaled(40, 2) | FIRST      | STOPPED_LATE    | FRESH
+    "cores"    | .Generated     | FIRST      | ONE_CORE        | FOUR_CORES
+    "warm"     | .Generated     | EVERY_EDIT | KEPT            | FRESH
+    "warm"     | .Written       | EVERY_EDIT | KEPT            | FRESH
+    "places"   | .Generated     | FIRST      | ELSEWHERE       | FRESH
+    "compiler" | .Compiler      | FIRST      | IN_PLACE        | BY_THE_MADE
+    "compiler" | .Compiler      | FIRST      | SETTLED         | SETTLED_FRESH
+    "kept"     | .Compiler      | FIRST      | IN_PLACE        | BY_THE_MADE
+    "empty"    | .Compiler      | FIRST      | FRESH           | MADE_FRESH
+}
+
+export command prove {
+    description: "Is the compiler right: does every way of building a program come to the same one?"
+    options: [compiler, leaves, hands]
+    args: [checks]
+    run: ProveCmd {}
+}
+
+export option leaves {
+    description: "with the check `compiler` or `empty`: a directory that does not stand yet, where the store its last build began empty is left"
+    default: ""
+}
+
+export option hands {
+    description: "with the check `kept`: a directory that does not stand yet, where the compiler that makes itself is left, and the graph of its build, for another machine to hold its own to"
+    default: ""
+}
+
+export arg checks {
+    description: "checks, by name; where none is, all but those of the compiler itself, which take minutes and gigabytes. An edit, by its words, runs what is built after it alone. `large` builds every edit both ways, and made programs five times as large"
+    variadic: true
+}
+
+/// The word that makes the made programs large, for before a landing.
+export const LARGE: ProveName = "large"
+
+/// How many definitions the smaller of the made programs holds where it stands.
+const LARGE_SIZE: WispSize = 200
+
+type ProveCmd = {}
+
+impl Runnable for ProveCmd {
+    fn run(args: CliResult) -> int {
+        let rows = asked_for(args.args_of("checks"), commits_made()) catch why -> {
+            eprintln("wisp2 prove: ${why}")
+            return 2
+        }
+        let tree = tree_root() catch why -> {
+            eprintln("wisp2 prove: ${why}")
+            return 2
+        }
+        let given = standing_compiler(tree, args.option("compiler")) catch why -> {
+            eprintln("wisp2 prove: ${why}")
+            return 2
+        }
+        told(
+            "prove",
+            "every way of building a program comes to the same one",
+            () -> proven_here(rows, given, args.option("leaves"), args.option("hands")),
+        )
+    }
+}
+
+/// How many commits the tree stands on, by which an edit is picked: one tree picks the same every time, the next commit the
+/// next.
+export fn commits_made() -> int { parse_int(git_said(["rev-list", "--count", "HEAD"]) ?? "") ?? 0 }
+
+/// The rows `words` ask for: every one but those run only by name where none is named, after the edits named or the one the
+/// tree's `commits` pick, and after every one where they are to be large.
+export fn asked_for(words: List<ProveName>, commits: int) -> Result<List<ProveRow>, string> {
+    let known = AGREEMENTS.map(it.name).distinct()
+    let edits = WispEdit.every().filter((e) -> e.changes() && words.contains(e.word()))
+    let named = words.filter((n) -> n != LARGE && !edits.any((e) -> e.word() == n))
+    let strangers = named.filter((n) -> !known.contains(n))
+    if !strangers.is_empty() { fail "no check is named ${strangers.map("`${it}`").join(", ")}\n  checks: ${known.join(", ")}\n  edits: ${WispEdit.every().filter(it.changes()).map(it.word()).join("; ")}\n  and ${LARGE}, for every edit both ways and made programs of ${LARGE_SIZE} definitions and twice that" }
+    let rows = [if words.contains(LARGE) { r.enlarged() } else { r } for r in AGREEMENTS if named.is_empty() && !r.by_name() || named.contains(r.name)]
+    if edits.is_empty() { return .Ok(rows.map(it.picking(commits))) }
+    let after = [r.after(e) for r in rows for e in edits if r.edits.contains(e) && r.programs.changed_by(e)]
+    if after.is_empty() { fail "${named.join(", ")} builds nothing after ${edits.map("`${it.word()}`").join(", ")}" }
+    .Ok(after)
+}
+
+/// `rows` proven in the tree this command stands in.
+fn proven_here(rows: List<ProveRow>, given: WispPath, leaves: WispPath, hands: WispPath) -> Result<
+    string,
+    string,
+> {
+    if !leaves.is_empty() && exists(leaves) { fail "${leaves} stands already: a store that began empty is left there" }
+    if !hands.is_empty() && exists(hands) { fail "${hands} stands already: what is handed out is left there" }
+    proven(rows, given, tree_root()?, named_or_none(leaves), named_or_none(hands))
+}
+
+/// `path`, none where it is empty.
+fn named_or_none(path: WispPath) -> WispPath? { if path.is_empty() { null } else { path } }
+
+/// `rows` run in their order in the tree at `tree` by the compiler at `given`, from that tree's root, until one fails: what
+/// they came to, the last line naming the tree, the compiler that built and the last it made.
+export fn proven(
+    rows: List<ProveRow>,
+    given: WispPath,
+    tree: WispPath,
+    leaves: WispPath? = null,
+    hands: WispPath? = null,
+) -> Result<string, string> {
+    let makes = rows.any(it.by_name())
+    if makes && given.contains("${PROVED}/") { fail "${given} stands where the compilers made are left: copy it elsewhere first" }
+    let who = judged_of(given, tree)?
+    if makes { let _ = removed_tree(joined_path(tree, PROVED)) }
+    let bench = ProveBench { given: given, tree: tree, leaves: leaves }
+    let said = bench.proven(rows, who)?
+    if makes {
+        bench.peaks_left()
+        bench.made_left()
+    }
+    if hands != null { let _ = handed_out(joined_path(tree, bench.settled()?), joined_path(tree, PACKAGE), hands!)? }
+    .Ok(said)
+}
+
+/// What was `left`, where there is some.
+fn not_run(left: List<string>) -> string { if left.is_empty() { "" } else { "\n    Not run: ${left.join("; ")}" } }
+
+impl ProveRow {
+    /// It over the large made programs, where it builds made ones.
+    fn enlarged() -> ProveRow {
+        match self.programs {
+            .Scaled(_, steps) -> self with { programs: WispWorkload.Scaled(LARGE_SIZE, steps), large: true },
+            rest -> self with { large: true },
+        }
+    }
+
+    /// It with one of its edits picked by `commits`; itself where it is large, or has fewer than two.
+    fn picking(commits: int) -> ProveRow {
+        if self.large { return self }
+        let changes = [e for e in self.programs.changes() if self.edits.contains(e)]
+        if changes.length < 2 { self } else { self with { picked: changes[commits % changes.length] } }
+    }
+
+    /// It built after `edit` alone.
+    fn after(edit: WispEdit) -> ProveRow { self with { edits: [WispEdit.First, edit], picked: edit } }
+
+    /// Whether the first build `one` way, over a store with nothing in it yet, is read as the one over nothing the `other` way:
+    /// what a build made twice comes to is asked by `cores`, and here only where it is large.
+    fn shares_first(one: ProveWay, other: ProveWay) -> bool { !self.large && one == KEPT && other == FRESH }
+
+    /// The edits whose builds are made the other way too.
+    fn both_ways() -> List<WispEdit> { self.edits.filter((e) -> !e.changes() || self.picked == null || self.picked == e) }
+
+    /// The words that ask for it.
+    fn word() -> string {
+        let alone = self.picked != null && self == self.after(self.picked!)
+        let edit = if alone { " \"${self.picked!.word()}\"" } else { "" }
+        "${self.name}${if self.large { " ${LARGE}" } else { "" }}${edit}"
+    }
+
+    /// Whether it runs only where it is named.
+    fn by_name() -> bool { self.programs == .Compiler }
+
+    /// What it is called on the screen.
+    fn told() -> string {
+        let edit = if self.picked == null { "" } else { " (after `${self.picked!.word()}`; alone: wisp2 prove ${self.after(self.picked!).word()})" }
+        "${pad_right(self.name, 9)} ${self.programs.word()}: ${self.one.told()} / ${self.other.told()}${edit}"
+    }
+
+    /// How many builds it compared, every one the same program both ways; else each that is not. Where the first compiler
+    /// made is not the second, it is judged once more, of the second and the third.
+    fn judged(bench: ProveBench) -> Result<int, string> {
+        let one = bench.runs(self, self.one, self.edits)?
+        let other = bench.runs(self, self.other, self.both_ways())?
+        let pairs = [p for a in one for p in self.pairs_of(a, other)?]
+        if pairs.is_empty() { fail "nothing was built" }
+        let apart = [self.told_apart(p) for p in pairs if p.one != p.other]
+        if apart.is_empty() { return .Ok(pairs.length) }
+        if self.one.by == .Given && self.other.by == .Made(1) {
+            let after = self with { one: self.other, other: self.other with { by: ProveBuilder.Made(2) } }
+            return after.judged(bench)
+        }
+        .Err("${apart.length} of ${pairs.length} are not the same program\n${apart.join("\n")}")
+    }
+
+    /// The builds of the `other` way that `run` is held to: the one after its edit, where that was made, and with the edit
+    /// undone the first.
+    fn pairs_of(run: WispRun, other: List<WispRun>) -> Result<List<ProvePair>, string> {
+        let after = if self.both_ways().contains(run.edit) &&
+            !(run.edit == .First && self.shares_first(self.one, self.other)) {
+            [
+                ProvePair {
+                    what: run.edit.word(),
+                    program: run.program,
+                    one: run.made,
+                    other: made_after(other, run, self.other.edit_of(run.edit))?,
+                },
+            ]
+        } else {
+            []
+        }
+        let undone = if run.undone == null {
+            []
+        } else {
+            [
+                ProvePair {
+                    what: "${run.edit.word()} and undone",
+                    program: run.program,
+                    one: run.undone!,
+                    other: made_after(other, run, WispEdit.First)?,
+                },
+            ]
+        }
+        .Ok(after.concat(undone))
+    }
+
+    /// What is said of one build that came to two programs.
+    fn told_apart(p: ProvePair) -> string {
+        "      ${p.program}, ${p.what}: ${self.one.told()} ${p.one.told()}, ${self.other.told()} ${p.other.told()}"
+    }
+}
+
+/// One build of `program` made both ways, and `what` it was made after.
+type ProvePair = { what: string, program: WispProgram, one: WispMadeProgram, other: WispMadeProgram }
+
+/// What `runs` made of the program `run` built, after `edit`.
+fn made_after(runs: List<WispRun>, run: WispRun, edit: WispEdit) -> Result<WispMadeProgram, string> {
+    let found? = runs.find((r) -> r.program == run.program && r.edit == edit) else { fail "${run.program}, ${edit.word()}: it was built one way only" }
+    .Ok(found.made)
+}
+
+impl ProveWay {
+    /// The edit whose build this way is the build after `edit`: over nothing, one with nothing changed is the first again.
+    fn edit_of(edit: WispEdit) -> WispEdit { if self.store == .Fresh && edit == .Nothing { WispEdit.First } else { edit } }
+
+    /// What it is called on the screen.
+    fn told() -> string {
+        let by = match self.by {
+            .Given -> "",
+            .Made(n) -> ", by compiler ${n} made of it",
+            .Settled -> ", by the compiler that makes itself",
+        }
+        let cores = if self.cores == null { "" } else { ", cores ${self.cores!}" }
+        "${self.store.told()}${cores}${by}"
+    }
+}
+
+/// The builds of a run of the command, each made once however many rows read it.
+type ProveBench = { given: WispPath, tree: WispPath, leaves: WispPath? = null, ran: Cell<List<ProveRan>> = Cell.new([]) }
+
+/// The builds of `programs` made one way by the `nth` compiler made, 0 the given one.
+type ProveRan = { programs: WispWorkload, nth: int, way: ProveWay, edits: List<WispEdit>, runs: List<WispRun> }
+
+/// Where the compilers made are left, what the build of each said beside it: each by its number, and the one made over nothing.
+const PROVED: WispPath = "build/proved"
+const MADE_OVER_NOTHING: WispPath = "${PROVED}/avra3-empty"
+
+fn made_path(nth: int) -> WispPath { "${PROVED}/avra3-${nth}" }
+
+impl ProveBench {
+    /// `rows` run until one fails, what they came to said of `who`.
+    fn proven(rows: List<ProveRow>, who: string) -> Result<string, string> {
+        for i, row in rows {
+            match step(row.told(), () -> row.judged(self)) {
+                .Ok(_) -> {},
+                .Err(why) -> {
+                    fail "${why}\n\n    Look closer: wisp2 prove ${row.word()}${not_run(rows.drop(i + 1).map(it.told()))}\n\n  ${who}${self.made_told(false)}"
+                },
+            }
+        }
+        let ran = rows.map(it.name)
+        let left = AGREEMENTS.map(it.name).distinct().filter((n) -> !ran.contains(n))
+        .Ok("${rows.length} checks hold${not_run(left)}\n\n  ${who}${self.made_told(true)}")
+    }
+
+    /// The builds of `row`'s programs after `asked`, made one `way` where no row before it made them.
+    fn runs(row: ProveRow, way: ProveWay, asked: List<WispEdit>) -> Result<List<WispRun>, string> {
+        let edits = asked.map((e) -> way.edit_of(e)).distinct()
+        let nth = self.builder(way)
+        // who builds is told by the number, so one compiler is one builder whatever a row calls it
+        let alike = way with { by: ProveBuilder.Given }
+        let left = edits.filter((e) -> self.held(row, alike, nth, e) == null)
+        // over what was kept a build is the build after the one before it, so there all are made or none
+        let owed = if way.store == .Fresh || left.is_empty() { left } else { edits }
+        if !owed.is_empty() {
+            let made = self.built(row, self.building(row, way, nth), owed)?
+            self
+                .ran
+                .push(
+                    ProveRan {
+                        programs: row.programs,
+                        nth: nth,
+                        way: alike,
+                        edits: owed,
+                        runs: made,
+                    },
+                )
+        }
+        .Ok([r for e in edits for r in self.held(row, alike, nth, e)?.runs ?? [] if r.edit == e])
+    }
+
+    /// The builds made that hold the one `row` reads after `edit`, made one `way` by the `nth` compiler.
+    fn held(row: ProveRow, way: ProveWay, nth: int, edit: WispEdit) -> ProveRan? {
+        self
+            .ran
+            .get()
+            .find(
+                (r) -> r.programs == row.programs &&
+                    r.nth == nth &&
+                    r.edits.contains(edit) &&
+                    (r.way == way || edit == .First && row.shares_first(r.way, way)),
+            )
+    }
+
+    /// `row`'s programs built one `way` after `edits`: a compiler made is a step of its own, for minutes pass.
+    fn built(row: ProveRow, way: WispWay, edits: List<WispEdit>) -> Result<List<WispRun>, string> {
+        if way.keeps == null { return way.runs(row.programs, edits) }
+        step(
+            "  ${way.keeps!}, what its build said in ${words_of(way.keeps!)}",
+            () -> way.runs(row.programs, edits),
+        )
+    }
+
+    /// `way` as a way to build `row`'s programs by the `nth` compiler: a compiler made is put by, the next by its number
+    /// where it is made over the machine's store.
+    fn building(row: ProveRow, way: ProveWay, nth: int) -> WispWay {
+        WispWay {
+            kind: JUDGED,
+            compiler: if nth == 0 { self.given } else if way.store == .Fresh && way.by is .Made { MADE_OVER_NOTHING } else { made_path(nth) },
+            cores: way.cores,
+            store: way.store,
+            keeps: if !row.by_name() { null } else if way.store == .Machine { made_path(nth + 1) } else { MADE_OVER_NOTHING },
+            answers: way.by == .Settled,
+            leaves: if row.by_name() && way.store == .Fresh { self.leaves } else { null },
+            tree: self.tree,
+        }
+    }
+
+    /// Which compiler builds `way`: 0 the given one, else the nth made.
+    fn builder(way: ProveWay) -> int {
+        match way.by {
+            .Given -> 0,
+            .Made(n) -> if n == 1 && way.store == .Fresh && self.makes_itself() { 0 } else { n },
+            .Settled -> self.made() - 1,
+        }
+    }
+
+    /// Whether the compiler given came out of its own build over nothing as it stands: what it would make next is made.
+    fn makes_itself() -> bool {
+        let given? = program_at(joined_path(self.tree, self.given)) catch null else { return false }
+        self
+            .ran
+            .get()
+            .any(
+                (r) -> r.programs == .Compiler &&
+                    r.nth == 0 &&
+                    r.way.store == .Fresh &&
+                    r.runs.any(it.made == given),
+            )
+    }
+
+    /// The last compiler made over the machine's store.
+    fn settled() -> Result<WispPath, string> {
+        if self.made() == 0 { fail "only the check `kept` makes a compiler to hand out" }
+        .Ok(made_path(self.made()))
+    }
+
+    /// What each compiler made held as it built the next from nothing, left for whoever asked for the proof, where one was asked
+    /// to: of a proof on two machines both leave it in one tree.
+    fn peaks_left() {
+        if !self.ran.get().any((r) -> r.programs == .Compiler && r.way.store == .Fresh) { return }
+        let done = [r.done! for ran in self.ran.get() if (ran.nth > 0 || ran.way.store == .Fresh) && ran.programs == .Compiler for r in ran.runs if r.done != null]
+        let at = joined_path(self.tree, PEAKS)
+        let _ = make_dirs(dir_of(at))
+        let _ = write_text(at, from_nothing(done).map("${it}\n").join(""))
+    }
+
+    /// The compiler given and each made over the machine's store, left for whoever asked for the proof.
+    fn made_left() {
+        let made = self.ran.get().filter((r) -> r.way.store == .Machine).sorted_by_key(it.nth)
+        if made.is_empty() { return }
+        let first? = program_at(joined_path(self.tree, self.given)) catch null else { return }
+        let digests = [first.digest].concat([r.made.digest for ran in made for r in ran.runs])
+        let _ = write_text(joined_path(self.tree, COMPILERS_MADE), digests.map("${it}\n").join(""))
+    }
+
+    /// How many compilers were made.
+    fn made() -> int { self.ran.get().filter((r) -> r.way.store == .Machine).length }
+
+    /// The last compiler made, named, and where every check held, the one it is the same as; nothing where none was made.
+    fn made_told(held: bool) -> string {
+        let n = self.made()
+        if n == 0 { return "" }
+        let same = if held { ", the same as compiler ${n - 1}" } else { "" }
+        ", made compiler ${n}${same}: ${hash_of(joined_path(self.tree, made_path(n)))} at ${made_path(n)}"
+    }
+}
+
+/// The tree judged, by its path and its commit, and the compiler at `given`.
+fn judged_of(given: WispPath, tree: WispPath) -> Result<string, string> {
+    let _ = program_at(joined_path(tree, given)) catch { fail "no compiler stands at ${given}\n  --compiler names another" }
+    let commit = git_said(["-C", tree, "rev-parse", "--short=10", "HEAD"]) ?? "no commit"
+    let moved = git_said(["-C", tree, "status", "--porcelain", "--untracked-files=no"]) ?? ""
+    .Ok(
+        "tree ${tree} ${commit}${if moved.is_empty() { "" } else { " changed" }}, built by ${hash_of(joined_path(tree, given))}, every program linked ${JUDGED.word()}",
+    )
+}
+
+/// The file at `path` by the first twelve letters of what `shasum` says of it.
+fn hash_of(path: WispPath) -> string {
+    let gone = "a compiler that is not there"
+    (printed(run_of("shasum", [path]) catch { return gone }) catch { return gone }).substring(0, 12)
+}

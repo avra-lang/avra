@@ -1,0 +1,190 @@
+// A place's reads scanned in one pass: the first that does not stand, from any read on, held to a plain loop over the reads
+// one at a time — of places the columns say, places learned over them and places new to them, whatever of it is suspect,
+// gone or unheld.
+use @std.engine.encoding.{Encoded, viewed}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, EngineRead}
+use @std.engine.graph.{EngineGraph, EngineOver, graph_over, laid_columns}
+use @std.engine.hash.{EngineHash, hash, hash_of_words}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+
+/// How many questions read nothing, the first of the columns.
+const LEAVES: int = 10
+
+/// Questions the columns say, each reading more than one: every leaf, a leaf over again, two nobody answered among leaves.
+const WIDE: int = 20
+
+const TWICE: int = 21
+
+const UNHELD_AMONG: int = 22
+
+/// One the columns say, learned to read otherwise since; and one new to them.
+const RELEARNED: int = 23
+
+const FRESH: int = 24
+
+/// Questions nobody answered.
+const NOBODY: int = 40
+
+fn key(i: int) -> EngineHash { hash_of_words(i, 0) }
+
+fn saw(i: int) -> EngineHash { hash_of_words(i, 1) }
+
+/// Question `i` answered in `graph`, having read `reads`.
+fn learned(graph: EngineGraph, i: int, reads: List<int>) {
+    graph
+        .answer_learned(key(i), saw(i), [EngineRead { question: key(r), saw: saw(r) } for r in reads])
+}
+
+/// A graph resumed from its columns, one place of them learned to read otherwise and one new to them.
+fn resumed() -> EngineGraph {
+    let first = EngineGraph {}
+    for i in 0..LEAVES { learned(first, i, []) }
+    learned(first, WIDE, [i for i in 0..LEAVES])
+    learned(first, TWICE, [4, 4, 7, 4])
+    learned(first, UNHELD_AMONG, [1, NOBODY, 2, NOBODY + 1])
+    learned(first, RELEARNED, [0, 1])
+    let bytes = first.folded((_key, _answer) -> true).columns.saved()
+    let graph = graph_over(laid_columns(hash(bytes), viewed(bytes).ok()!).ok()!, EngineOver {})
+    learned(graph, RELEARNED, [9, 3, WIDE, 5])
+    learned(graph, FRESH, [RELEARNED, 2, 8, TWICE, 6])
+    graph
+}
+
+/// What the scan answers, read by read.
+fn plainly(graph: EngineGraph, place: int, from: int) -> int {
+    let count = graph.read_count(place)
+    mut i = from
+    while i < count && graph.stands(graph.read_at(place, i)) { i = i + 1 }
+    if i < count { i } else { count }
+}
+
+/// The first place of `graph`, and the read begun from, where the scan and the plain loop part; none where they never do.
+fn parted(graph: EngineGraph) -> string? {
+    for place in 0..graph.count() {
+        for from in 0..graph.read_count(place) + 3 {
+            let mine = graph.first_unstanding(place, from)
+            let plain = plainly(graph, place, from)
+            if mine != plain { return "place ${place} from ${from}: ${mine} for ${plain}" }
+        }
+    }
+    null
+}
+
+/// Each question of `graph` left as `marks` says, two bits a question: standing, suspect, gone, or both.
+fn marked(graph: EngineGraph, marks: int) {
+    for i in 0..LEAVES {
+        let place = graph.place_of(key(i))!
+        let mark = (marks >> i * 2) & 3
+        if mark & 1 == 1 { let _ = graph.suspects.put(place) } else { graph.suspects.drop(place) }
+        if mark & 2 == 2 { let _ = graph.gone.put(place) } else { graph.gone.drop(place) }
+    }
+}
+
+/// What the scan of question `i` answers from each of `froms`.
+fn scanned(graph: EngineGraph, i: int, froms: List<int>) -> string { froms.map((from) -> "${graph.first_unstanding(graph.place_of(key(i))!, from)}").join(" ") }
+
+spec "a place's reads scanned in one pass" {
+    then "every read standing, a scan answers how many there are, begun at any of them, at the end or past it" {
+        let graph = resumed()
+        let said = [WIDE, TWICE, RELEARNED, FRESH, 0].map(scanned(graph, it, [0, 1, 4, 10, 99]))
+        same(said.join(" | "), "10 10 10 10 10 | 4 4 4 4 4 | 4 4 4 4 4 | 5 5 5 5 5 | 0 0 0 0 0")
+    }
+    then "a suspect, a gone and an unheld read each end a scan, and one begun past it goes on to the next" {
+        let graph = resumed()
+        let _ = graph.suspects.put(graph.place_of(key(3))!)
+        let _ = graph.gone.put(graph.place_of(key(8))!)
+        let said = [WIDE, RELEARNED, FRESH].map(scanned(graph, it, [0, 1, 2, 3, 4, 9]))
+        same(
+            "${said.join(" | ")} | ${scanned(graph, UNHELD_AMONG, [0, 1, 2, 3, 4, 5])}",
+            "3 3 3 3 8 10 | 1 1 4 4 4 4 | 2 2 2 5 5 5 | 1 1 3 3 4 4",
+        )
+    }
+    then "of every place, from every read and past the last, it answers as a loop over the reads does, however the leaves are left" {
+        let graph = resumed()
+        let marks = [0, 1048575].concat([(n * 7919 + 13) * 104729 & 1048575 for n in 0..200])
+        same(
+            marks
+                .find_map(
+                    (m) -> {
+                        marked(graph, m)
+                        parted(graph)
+                    },
+                ) ?? "never parted",
+            "never parted",
+        )
+    }
+}
+
+@Encoded
+type Word = { text: string }
+
+fn asking(query: string, i: int) -> EngineAsk { EngineQuestion { query: query, arguments: "${i}".bytes() }.keyed() }
+
+fn read(e: Engine, q: EngineAsk) -> string { Word.from_saved(e.asked(q))!.text }
+
+fn defined(query: string, run: fn(Engine) -> string) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: query == "source",
+        run: (e, _a) -> Word { text: run(e) }.saved(),
+    }
+}
+
+/// `wide` learned again by `e`, as if it read the first source alone, which then moves: in doubt, and fewer reads than it had.
+fn learned_shorter(e: Engine) {
+    let first = asking("source", 0).key
+    let wide = asking("wide", 0).key
+    let graph = e.graph.get()
+    graph
+        .answer_learned(
+            wide,
+            graph.answered_at(graph.place_of(wide)!)!,
+            [EngineRead { question: first, saw: graph.answer_of(first)! }],
+        )
+    e.set(asking("source", 0), Word { text: "x" }.saved())
+}
+
+/// What `wide`, reading three sources and the last by way of `middle`, answers, and answers once `last` is the last source's
+/// text and `middle`, asked again for it, does `during`.
+fn answered_around(last: string, during: fn(Engine)) -> string {
+    let edited = Cell.new(false)
+    let e = Engine
+        .opened(
+            memory_store(),
+            [
+                defined("source", (_e) -> ""),
+                defined(
+                    "middle",
+                    (e) -> {
+                        let said = read(e, asking("source", 2)).substring(0, 1)
+                        if edited.get() { during(e) }
+                        said
+                    },
+                ),
+                defined(
+                    "wide",
+                    (e) -> "${read(e, asking("source", 0))}${read(e, asking("source", 1))}${read(e, asking("middle", 0))}",
+                ),
+            ],
+        )
+    for i, text in ["a", "b", "c"] { e.set(asking("source", i), Word { text: text }.saved()) }
+    let before = read(e, asking("wide", 0))
+    edited.set(true)
+    e.set(asking("source", 2), Word { text: last }.saved())
+    "${before} ${read(e, asking("wide", 0))}"
+}
+
+spec "a read asked while a place is settled moves what the place was passed over" {
+    then "learned again over fewer reads than were taken of it, and in doubt, it is closed and answers afresh" { same(answered_around("d", (e) -> learned_shorter(e)), "abc xbd") }
+    then "a read that stood as it was passed and stands no more is found, the one asked answering as it did" {
+        same(
+            answered_around("cc", (e) -> e.set(asking("source", 0), Word { text: "x" }.saved())),
+            "abc xbc",
+        )
+    }
+    then "where nothing it moved was read, the place stands" { same(answered_around("cc", (_e) -> {}), "abc abc") }
+}

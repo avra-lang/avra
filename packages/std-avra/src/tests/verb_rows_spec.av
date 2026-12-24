@@ -1,0 +1,189 @@
+// Whether a fn may park the running task is asked before any of it is lowered, so each rule that waits in a runtime row
+// says so in its `@rows`. The compiler holds a rule to its mark as it lowers (`ruled`): one waiting in a row its mark
+// does not name refuses the program as the compiler's own defect, so a program over a rule that refuses nothing is that
+// rule held. A row that waits in nothing is no mark's to name, nor is the join of the tasks a frame holds, which the body that
+// holds them says.
+use @std.ir.{Ins, Reg, hosted_symbol, rt_sigs, rt_waits}
+use @std.test.{all_of, same}
+use lowers.{AvraRuled, own_rows, row_marks, stray_row, waits_in}
+
+/// A call of the runtime row `row` answering nothing.
+fn row_call(row: string) -> Ins { Ins.CallRtVoid(row, []) }
+
+spec "rule rows — the check" {
+    then "a rule's own rows are those outside the rules it runs in turn" {
+        let ins = [
+            row_call("avra_a"),
+            row_call("avra_b"),
+            row_call("avra_c"),
+            Ins.ConstInt(Reg { index: 0 }, 1),
+            row_call("avra_d"),
+        ]
+        all_of(
+            [
+                same(
+                    own_rows(ins, AvraRuled { from: 0, to: 5 }, [AvraRuled { from: 1, to: 3 }])
+                        .join(", "),
+                    "avra_a, avra_d",
+                ),
+                same(own_rows(ins, AvraRuled { from: 1, to: 3 }, []).join(", "), "avra_b, avra_c"),
+                same(own_rows(ins, AvraRuled { from: 2, to: 2 }, []).join(", "), ""),
+            ],
+        )
+    }
+    then "a row that waits is its rule's to name; any other row, and a frame's join of what it holds, no rule's" {
+        let called = ["avra_slot_put", "avra_task_join"]
+        all_of(
+            [
+                same(stray_row(called, []) ?? "none", "avra_task_join"),
+                same(stray_row(called, ["avra_task_join"]) ?? "none", "none"),
+                same(stray_row(["avra_slot_put", "avra_task_settle", "avra_task_settle_all"], []) ?? "none", "none"),
+            ],
+        )
+    }
+    then "every row a mark names waits" { same([r for m in row_marks for r in m.mark.args if !waits_in(r)].join(", "), "") }
+    then "each row that waits is a rule's, or one no rule here calls: a library's, or the runtime's own" {
+        same(
+            [s.name for s in rt_sigs() if waits_in(s.name) && !row_marks.any(it.mark.args.contains(s.name))]
+                .join(", "),
+            "avra_task_release, avra_tasks_release, avra_fiber_sleep, avra_fiber_sleep_host, avra_fiber_park_fd, avra_wait_park",
+        )
+    }
+}
+
+/// What the program `entry`, over the real prelude, refuses, then each row that waits it is lowered to call.
+fn waited(entry: string) -> string {
+    let built = prelude_built(entry)
+    let called = [r for u in [built.entry].concat(built.units) for i in u.ins for r in [hosted_symbol(i)]]
+    "${built.refused.map(it.voice.said).join(" / ")} | ${[s.name for s in rt_sigs() if s.waits && called.contains(s.name)].join(" ")}"
+}
+
+const ONE: string = "fn one() -> int { 1 }\n"
+
+spec "rule rows — the rules that wait" {
+    then "an await, and one whose cancel is caught" {
+        all_of(
+            [
+                same(waited("${ONE}let t = spawn one()\nlet v = t.await\n"), " | avra_task_settle avra_task_join"),
+                same(waited("${ONE}let t = spawn one()\nlet v = t.await catch _c -> 0\n"), " | avra_task_settle avra_task_join avra_task_join_caught"),
+            ],
+        )
+    }
+    then "a `select`, as it is written and `@fair`, and one with an `else`" {
+        all_of(
+            [
+                same(waited("${ONE}let t = spawn one()\nlet v = select {\n    r in t -> r\n}\n"), " | avra_task_settle avra_task_join avra_wait_enter avra_wait_rest"),
+                same(waited("${ONE}let t = spawn one()\nlet v = @fair select {\n    r in t -> r\n}\n"), " | avra_task_settle avra_task_join avra_wait_enter avra_wait_rest"),
+                same(waited("${ONE}let t = spawn one()\nlet v = select {\n    r in t -> r\n    else -> 0\n}\n"), " | avra_task_settle avra_task_join avra_fiber_yield avra_wait_enter"),
+            ],
+        )
+    }
+    then "a `while`'s turn, and no turn of a walk over a range" {
+        all_of(
+            [
+                same(waited("${ONE}let t = spawn one()\nmut n = 0\nwhile n < 3 { n = n + 1 }\n"), " | avra_task_settle avra_tick_cold"),
+                same(waited("${ONE}let t = spawn one()\nmut n = 0\nfor i in 0..3 { n = n + i }\n"), " | avra_task_settle"),
+                same(waited("${ONE}let t = spawn one()\nlet xs = [i + 1 for i in 0..3]\n"), " | avra_task_settle"),
+            ],
+        )
+    }
+    then "a frame that ends holding a task: by its last line, a `return`, a `break`, a `?` and a `catch`" {
+        all_of(
+            [
+                same(waited("${ONE}fn f() -> int {\n    let t = spawn one()\n    2\n}\nlet v = f()\n"), " | avra_task_settle"),
+                same(waited("${ONE}fn f(b: bool) -> int {\n    let t = spawn one()\n    if b { return 3 }\n    2\n}\nlet v = f(true)\n"), " | avra_task_settle"),
+                same(waited("${ONE}fn f() -> int {\n    mut n = 0\n    while n < 3 {\n        let t = spawn one()\n        break\n    }\n    n\n}\nlet v = f()\n"), " | avra_task_settle avra_tick_cold"),
+                same(
+                    waited(
+                        "${ONE}fn g() -> Result<int, string> { 1 }\nfn f() -> Result<int, string> {\n    let t = spawn one()\n    let n = g()?\n    n\n}\nlet v = f() catch 0\n",
+                    ),
+                    " | avra_task_settle",
+                ),
+                same(
+                    waited(
+                        "${ONE}fn g() -> Result<int, string> { 1 }\nfn f() -> int {\n    g() catch _e -> {\n        let t = spawn one()\n        4\n    }\n}\nlet v = f()\n",
+                    ),
+                    " | avra_task_settle",
+                ),
+            ],
+        )
+    }
+}
+
+spec "rule rows — a cell and a task, whose programs refuse nothing" {
+    then "`Cell.new` of a word and of a list, `get` and `set`" {
+        all_of(
+            [
+                same(prelude_refused("let c = Cell.new(1)\nlet v = c.get()\nc.set(2)\n"), ""),
+                same(prelude_refused("let xs = [1]\nlet c = Cell.new(xs)\n"), ""),
+            ],
+        )
+    }
+    then "`.await` and `Tasks.new`" {
+        same(
+            prelude_refused(
+                "fn one() -> int { 1 }\n\nlet t = spawn one()\nlet v = t.await\nlet o = Tasks.new()\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "rule rows — a map's verbs" {
+    then "`get`, `has`, `set` and `remove` over text keys" {
+        same(
+            prelude_refused(
+                "mut m: Map<string, int> = {\"a\": 1}\nlet v = m.get(\"a\")\nlet h = m.has(\"a\")\nm.set(\"b\", 2)\nlet r = m.remove(\"a\")\n",
+            ),
+            "",
+        )
+    }
+    then "and over word keys, through the twins their marks stand for" {
+        same(
+            prelude_refused(
+                "mut m: Map<int, int> = {1: 2}\nlet v = m.get(1)\nlet h = m.has(1)\nm.set(3, 4)\nlet r = m.remove(1)\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "rule rows — a list's and a range's verbs" {
+    then "`pop`, `index_of` and `contains` of words and of text" {
+        all_of(
+            [
+                same(
+                    prelude_refused(
+                        "mut xs = [1, 2]\nlet v = xs.pop()\nlet i = xs.index_of(1)\nlet c = xs.contains(2)\n",
+                    ),
+                    "",
+                ),
+                same(
+                    prelude_refused(
+                        "mut ts = [\"a\", \"b\"]\nlet v = ts.pop()\nlet i = ts.index_of(\"a\")\nlet c = ts.contains(\"a\")\n",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "a range's verbs call no row" {
+        same(
+            prelude_refused(
+                "let r = 2..6\nlet a = r.count()\nlet b = r.contains(3)\nlet c = r.index_of(3)\nlet d = r.min()\nlet e = r.max()\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "rule rows — the grammar's lowerings" {
+    then "a program over the lowerings that call rows refuses nothing" {
+        same(
+            prelude_refused(
+                "fn one() -> int { 1 }\n\nfn f(xs: List<int>, m: Map<string, int>) -> string {\n    mut out = [0]\n    for x in xs { out.push(x) }\n    for _k, held in m { out.push(held) }\n    let t = spawn one()\n    let v = t.await catch c -> c.by\n    let n = m.get(\"a\") ?? 0\n    let more = [..xs, 2]\n    let w = more[0]\n    let p = m.get(\"b\")!\n    let made = {\"a\": n}\n    \"\${v} \${n} \${true} \${1.5} \${w} \${p} \${made.length} \${out.length}\"\n}\n\nlet r = f([1], {\"a\": 1, \"b\": 2})\n",
+            ),
+            "",
+        )
+    }
+}

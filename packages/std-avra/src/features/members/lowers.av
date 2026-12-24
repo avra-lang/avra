@@ -1,0 +1,86 @@
+//! A MEMBER, AS LOWERING READS IT: which member a call reaches — the nearest instance, the overload its arguments take,
+//! and the trait a bound or a `dyn` asks — and a member a record lacks, said where it is read. Typing says that where
+//! the record's members are known whole there; lowering, which sees every member, says it of the rest — never that no
+//! type was learned, and never that typing let it through.
+use @std.syntax.{SyntaxHead, SyntaxType}
+use items.{AvraTypeMember, AvraVoice, avra_shown}
+use layouts.{avra_defaulted, avra_seats, avra_unmarked}
+use lowers.{AvraLowering}
+use member_reach.{avra_reached}
+use placing.{AvraLowering as PlacingLowering}
+use features.members.voices.{member_absent}
+
+export impl AvraLowering {
+    /// Whether the record `owner` lacks the member `name` read at `e` — no field, and no member any impl declares —
+    /// said there where it does.
+    fn lacked(e: int, owner: SyntaxType, name: string) -> bool {
+        let head? = owner.head() else { return false }
+        if !self.members_named(head, name).is_empty() || self.field_named(owner, name) { return false }
+        if self.fields(owner) == null { return false }
+        let _ = self.refuse(e, member_absent(head.name(), name, self.declared.open_names(owner)))
+        true
+    }
+
+    /// A call of the member `name` of a value of the type `t`, which has none.
+    fn uncallable(t: SyntaxType, name: string) -> AvraVoice { member_absent(avra_shown(t), name, self.declared.open_names(t, called: true)) }
+
+    /// The member `name` a value of the type `t` reaches: one an impl declares for a type `t` is an instance of — the nearest,
+    /// and among overloads one whose seats take the arguments the nodes `given` write; a method before a field of its own
+    /// name, since a call is no field read. None where no impl is for `t`.
+    fn member_on(t: SyntaxType, name: string, given: List<int> = [], asked: SyntaxType? = null) -> AvraTypeMember? { self.pick_given(self.members_on(t, name, asked), given) }
+
+    /// The members `name` a value of the type `t` may reach, as `member_on` chooses among them by what a call gives.
+    fn members_on(t: SyntaxType, name: string, asked: SyntaxType? = null) -> List<AvraTypeMember> {
+        let head? = self.member_head(t) else { return [] }
+        let listed = avra_reached(self.members_named(head, name), asked)
+        let methods = listed.filter(it.method())
+        let all = if methods.is_empty() { listed } else { methods }
+        all.filter(it.serves(t))
+    }
+
+    /// Whether a seat of the type `seat`, its marks aside, takes a value of the type `got`: an instance of it, one not known,
+    /// or, where it `lifts`, of what the seat holds when present.
+    fn seat_takes(seat: SyntaxType, got: SyntaxType, lifts: bool) -> bool {
+        let t = avra_defaulted(seat) ?? avra_unmarked(seat)
+        got.head() == null || t.stands_for(got) || (lifts && t.nullable() && self.seat_takes(t.args()[0], got, lifts))
+    }
+
+    /// Whether the seats `m` takes after its receiver, past those of `shared`, take the arguments the nodes `given` write, each
+    /// the one it goes to.
+    fn takes_given(m: AvraTypeMember, given: List<int>, shared: List<int>, lifts: bool) -> bool {
+        let seats = avra_seats(m.scheme.ty)
+        if seats.is_empty() { return false }
+        let params = seats.drop(1)
+        let at = self.seats_of_args(given, m.scheme.seats.drop(1))
+        (0..given.length).all((i) -> self.takes_placed(params, at[i], given[i], shared, lifts))
+    }
+
+    /// Of the overloads `all`, the first whose seats take the arguments `given` as they are, else past what may be absent, a seat
+    /// they all write alike choosing nothing, as the solver chooses; none where none takes them.
+    fn taking(all: List<AvraTypeMember>, given: List<int>) -> AvraTypeMember? {
+        let seats = all.map((m) -> avra_seats(m.scheme.ty).drop(1))
+        let shared = [j for j, s in seats[0] if s.params().is_empty() && seats.all((o) -> o.get(j) == s)]
+        all.find((m) -> self.takes_given(m, given, shared, false)) ?? all.find((m) -> self.takes_given(m, given, shared, true))
+    }
+
+    /// Of the overloads `all`, the first whose seats take the arguments `given`, the one there is, or the first where nothing is
+    /// given to choose by; none where none takes them.
+    fn pick_given(all: List<AvraTypeMember>, given: List<int>) -> AvraTypeMember? { if all.length <= 1 || given.is_empty() { all.first() } else { self.taking(all, given) } }
+
+    /// The static member `name` of the type `t` whose seats take the arguments `given`: one an impl declares for a type `t` is
+    /// an instance of — of any, where `t` is named with no arguments and one impl alone declares it.
+    fn static_member(t: SyntaxType, name: string, given: List<int>, asked: SyntaxType? = null) -> AvraTypeMember? {
+        let head? = t.head() else { return null }
+        let all = avra_reached(self.members_named(head, name).filter(it.on_type), asked)
+        if !t.args().is_empty() { return self.pick_given(all.filter(it.serves(t)), given) }
+        if all.map(it.instance()).distinct().length > 1 { null } else { self.pick_given(all, given) }
+    }
+
+    /// The trait a bound of the type parameter `param` names that declares `name`, over the bound's arguments as this body's
+    /// instance fills them: what a call of `name` on a value of it asks; none where `param` is no bounded parameter.
+    fn bound_trait(param: SyntaxHead?, name: string) -> SyntaxType? {
+        let p? = param else { return null }
+        let bounds = self.declared.first(p, it.bounded != null)?.bounded ?? []
+        bounds.find_map((b) -> if b.head() != null && !self.members_named(b.head()!, name).is_empty() { self.instance_type(b) } else { null })
+    }
+}

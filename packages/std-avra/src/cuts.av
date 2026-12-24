@@ -1,0 +1,90 @@
+//! WHERE A FILE'S ITEMS LIE: cutting a source into its items reads every token of it, and what it answers is a few
+//! numbers an item. So the cut is a question a file, and every reader of the file's items takes each by its own text.
+use @std.engine.marks.{by_key, question}
+use @std.syntax.{SyntaxItem, SyntaxPiece, SyntaxTree}
+use avra.{AVRA}
+use items.{AvraSourceFile}
+use package.{
+    AvraDefiner,
+    AvraDefinition,
+    AvraItemName,
+    AvraPackage,
+    definition_of,
+    is_spec,
+    laid_end_to_end,
+    loose_instance_piece,
+    stands_alone_piece,
+}
+
+/// What a file of specs ends by: the fn the package of tests passes on that runs every part the file kept.
+const SPECS_END: string = "specs_ended()"
+
+impl AvraPackage {
+    /// Where each item of the file `file` lies, read with the block words `words`: none where it cuts into none. The one
+    /// place a whole file is lexed, so a file nobody edited is lexed by nobody.
+    @question
+    fn item_cuts(file: AvraSourceFile, words: List<string>) -> List<SyntaxItem> {
+        AVRA.read_items(self.text(file), words, (t) -> self.item_tree(t, words)).map(it.item)
+    }
+
+    /// The items `cuts` of `text`, each read by its own text with the block words `words`.
+    fn cut_pieces(text: string, cuts: List<SyntaxItem>, words: List<string>) -> List<SyntaxPiece> {
+        cuts
+            .map(
+                (c) -> SyntaxPiece {
+                    item: c,
+                    tree: self.item_tree(text.substring(c.from, c.to), words),
+                },
+            )
+    }
+
+    /// The tree of `text`, its items `cuts` each read by its own text with the block words `words`: `text` read whole
+    /// where it cuts into none.
+    fn cut_joined(text: string, cuts: List<SyntaxItem>, words: List<string>) -> SyntaxTree {
+        if cuts.is_empty() { return self.item_tree(text, words) }
+        AVRA.joined(text, cuts, self.cut_pieces(text, cuts, words).map(it.tree))
+    }
+
+    /// The top level of the file `file`, cut once a file, however many units it lowers to.
+    @question
+    fn statements(file: AvraSourceFile) -> AvraDefinition { self.top_level(file) }
+
+    /// The top level of the file `file`: its statements, one definition — a file of specs ends by running what they kept.
+    fn top_level(file: AvraSourceFile) -> AvraDefinition {
+        let text = self.text(file)
+        let d = definition_of(
+            text,
+            self.pieces(file).filter((it) -> !stands_alone_piece(it) || loose_instance_piece(it)),
+        )
+        if !is_spec(file) { return d }
+        laid_end_to_end(
+            self.line_ended(d.texts, self.words(file)).concat([SPECS_END]),
+            d.segments.map(it.file_at).concat([text.length]),
+        )
+    }
+
+    /// The texts of the top level of the file `file`: kept apart from where they begin, so an edit above a statement moves
+    /// nothing that reads its code.
+    @question
+    fn statement_texts(file: AvraSourceFile) -> List<string> { self.statements(file).texts }
+
+    /// `texts` as they are read with a line laid after them, by the block words `words`: the last ends where its own last
+    /// line does, as an item does that another follows.
+    fn line_ended(texts: List<string>, words: List<string>) -> List<string> {
+        let last? = texts.last() else { return [] }
+        let t = self.item_tree(last, words)
+        let kinds = t.lexed.kinds
+        let written = [i for i, k in kinds if !t.trivia[k] && !AVRA.lexicon.breaks[k]].last() ?? -1
+        let line? = (written + 1..kinds.length).find((i) -> t.token_text(i).starts_with("\n")) else { return texts }
+        texts.take(texts.length - 1).concat([last.substring(0, t.start_of(line))])
+    }
+
+    /// The texts of the definition `d` names: kept apart from where they begin, so an edit above it moves nothing that
+    /// reads its code.
+    fn definition_texts(d: AvraDefiner) -> List<string> { self.texts_apart_at(d.file, d.item)! }
+
+    /// The texts of each definition of the file `file`, read by one definition.
+    @question
+    @by_key
+    fn texts_apart(file: AvraSourceFile) -> Map<AvraItemName, List<string>> { self.item_definitions(file).map_values(it.texts) }
+}

@@ -1,0 +1,108 @@
+// A relation's indexes: a field alone, and fields together under one key.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.hash.{hash}
+use @std.engine.rows.{EngineSymbol, Relation, fact_of, keyed}
+use @std.text.{parse_int}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+
+/// Who calls whom, from which package: found by its callee, and by its package and callee together.
+@Relation
+@keyed("package", "callee")
+type Call = { package: string, caller: string, @indexed callee: string }
+
+/// The calls `calls` filed under one owner, in a fresh engine.
+fn filed(calls: List<Call>) -> Engine {
+    let e = Engine.opened(memory_store(), [])
+    e.owned(hash("o".bytes()), [fact_of(c) for c in calls])
+    e
+}
+
+fn callers(calls: List<Call>) -> string { calls.map("${it.package}.${it.caller}").join(" ") }
+
+spec "relations — a key over two fields" {
+    then "a probe names both fields, and finds only rows holding both" {
+        ctx engine = filed(
+            [
+                Call { package: "p", caller: "f", callee: "print" },
+                Call { package: "q", caller: "g", callee: "print" },
+                Call { package: "p", caller: "h", callee: "parse" },
+            ],
+        )
+        same(
+            "${callers(Call.where_callee("print"))} / ${callers(Call.where_package_callee("p", "print"))} / ${callers(Call.where_package_callee("q", "parse"))}",
+            "p.f q.g / p.f / ",
+        )
+    }
+}
+
+/// A term in preorder, each symbol `<arity>/<head>`, a variable `*`.
+@Relation
+type Seat = { fn_name: string, @unifying("preorder") term: List<string> }
+
+/// The symbols a term is indexed by: each word `<arity>/<head>` a made one, `*` a variable.
+fn preorder(term: List<string>) -> List<EngineSymbol> { term.map(symbol) }
+
+fn symbol(word: string) -> EngineSymbol {
+    if word == "*" { return .Var }
+    let at = word.index_of("/")
+    EngineSymbol.Made(word.substring(at + 1, word.length), parse_int(word.substring(0, at))!)
+}
+
+/// A term written as words, each `<arity>/<head>` or `*`.
+fn term(words: string) -> List<string> { words.split(" ") }
+
+fn seats_filed(terms: List<string>) -> Engine {
+    let e = Engine.opened(memory_store(), [])
+    e
+        .owned(hash("o".bytes()), [fact_of(Seat { fn_name: "f${i}", term: term(t) }) for i, t in terms])
+    e
+}
+
+fn unifying(t: string) -> string { Seat.unifying_term(term(t)).map(it.fn_name).join(" ") }
+
+spec "relations — a term index" {
+    then "a probe finds each row whose term could unify: a variable either side matches a whole subterm" {
+        ctx engine = seats_filed(
+            ["1/List 0/int", "1/List *", "*", "0/int", "1/List 0/string", "2/Map 0/int *"],
+        )
+        same(
+            "${unifying("1/List 0/int")} / ${unifying("*")} / ${unifying("1/List *")} / ${unifying("2/Map 0/int 0/bool")} / ${unifying("0/bool")}",
+            "f0 f1 f2 / f0 f1 f2 f3 f4 f5 / f0 f1 f2 f4 / f2 f5 / f2",
+        )
+    }
+    then "an owner's rows retracted leave the index as if never filed" {
+        ctx engine = seats_filed(["1/List 0/int", "*"])
+        ctx.engine.owned(hash("o".bytes()), [fact_of(Seat { fn_name: "g", term: term("0/int") })])
+        same("${unifying("1/List *")} / ${unifying("0/int")}", " / g")
+    }
+}
+
+spec "relations — a term index at scale" {
+    then "among ten thousand terms a probe finds the one that agrees and every variable, as a scan does" {
+        ctx engine = seats_filed(
+            [if i % 1000 == 0 { "*" } else { "1/List 0/T${i}" } for i in 0..10000],
+        )
+        let probed = unifying("1/List 0/T4321")
+        let scanned = Seat
+            .rows()
+            .filter(it.term == term("1/List 0/T4321") || it.term == ["*"])
+            .map(it.fn_name)
+            .join(" ")
+        same(
+            "${probed} / ${scanned}",
+            "f0 f1000 f2000 f3000 f4000 f4321 f5000 f6000 f7000 f8000 f9000 / f0 f1000 f2000 f3000 f4000 f4321 f5000 f6000 f7000 f8000 f9000",
+        )
+    }
+}
+
+spec "relations — a term index holds only what is filed" {
+    then "every term retracted leaves no branch behind, and filing again grows it anew" {
+        ctx engine = seats_filed(["1/List 0/int", "2/Map 0/int *", "*"])
+        let full = ctx.engine.term_branches()
+        ctx.engine.owned(hash("o".bytes()), [])
+        let emptied = ctx.engine.term_branches()
+        ctx.engine.owned(hash("o".bytes()), [fact_of(Seat { fn_name: "g", term: term("0/int") })])
+        same("${full} ${emptied} ${ctx.engine.term_branches()}", "6 0 1")
+    }
+}

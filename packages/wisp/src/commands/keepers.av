@@ -1,0 +1,268 @@
+//! `wisp keepers [<name>…] [--set <set>] [--sets]` — THE KEEPERS, ONE REGISTRY. Every check the
+//! train holds a landing to is a row: its name (the Make target that runs it), the CI leg that runs
+//! it, and whether a pull request's own check runs it too — with no compiler (`free`, the `static`
+//! set) or once its compiler is built (`pr`). A set is a question asked of the rows, never a list of
+//! its own, so a keeper cannot sit in a set and be missing from the train. Each keeper runs, each
+//! refusal is said as it happens, and the LAST line names every refusal. Exit 0 all held, 1 one
+//! refused, 2 usage.
+use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.process.{Exit, Outcome, ProcessError, Tool, cmd, tool, tool_at, inherited}
+use @std.time.{now_ms}
+
+/// Which CI leg runs a keeper. `Alone` keepers are held to a clock, so nothing shares their
+/// runner; `A1`/`A2` and `B` are balanced by measured seconds; `Wasm` is the wasm target's proof;
+/// `Train` runs only in the whole list.
+export enum Leg {
+    Train
+    Alone
+    A1
+    A2
+    B
+    Wasm
+}
+
+/// How a keeper runs: its Make target of its name, or a command of this wisp.
+export enum KeeperRuns {
+    Make
+    Wisp(string)
+}
+
+export type Keeper = { name: string, leg: Leg, free: bool, pr: bool, runs: KeeperRuns }
+
+/// Every keeper, by the leg that runs it.
+export const KEEPERS: List<Keeper> = table<Keeper> {
+    name                   | leg    | free  | pr    | runs
+    "clock-holds"          | .Train | false | false | .Make
+    "runtime-tests"        | .Train | false | false | .Make
+    "runtime-mutations"    | .Alone | false | false | .Make
+    "determinism"          | .Train | false | false | .Make
+    "speed-ratchet"        | .A1    | false | true  | .Make
+    "cost"                 | .A1    | false | false | .Make
+    "fmt-lossless"         | .A1    | false | false | .Make
+    "item-parse"           | .B     | false | false | .Wisp("item_parse")
+    "hash-door"            | .A1    | false | false | .Make
+    "stems"                | .A1    | false | false | .Make
+    "read-cost"            | .A2    | false | false | .Make
+    "warm-edit"            | .A2    | false | true  | .Make
+    "codecs-static"        | .A2    | true  | false | .Make
+    "traps"                | .A2    | false | false | .Make
+    "compile-slots"        | .A2    | false | false | .Make
+    "witness"              | .A2    | false | false | .Make
+    "flow-trace"           | .A2    | false | false | .Make
+    "cost-snapshot"        | .A2    | false | false | .Make
+    "libscope"             | .B     | false | false | .Make
+    "h2spec"               | .B     | false | false | .Make
+    "pool-check"           | .B     | false | false | .Make
+    "fingerprints"         | .B     | true  | false | .Make
+    "vocab"                | .B     | true  | false | .Make
+    "layers"               | .B     | true  | false | .Make
+    "libs-self-test"       | .B     | true  | false | .Make
+    "pre-commit-hook"      | .B     | true  | false | .Make
+    "inputs"               | .B     | false | false | .Make
+    "externs"              | .B     | false | false | .Make
+    "trap-marks"           | .B     | false | false | .Make
+    "suites"               | .B     | true  | false | .Make
+    "rt-header"            | .B     | false | true  | .Make
+    "parser"               | .B     | false | true  | .Make
+    "witnesses"            | .B     | false | true  | .Make
+    "dogfooding-rules"     | .B     | false | true  | .Make
+    "rule-examples"        | .B     | false | false | .Make
+    "attack"               | .B     | false | true  | .Make
+    "voices"               | .B     | false | false | .Make
+    "defects"              | .B     | false | false | .Make
+    "bench-build"          | .B     | false | false | .Make
+    "ui-host"              | .B     | false | false | .Make
+    "host-events"          | .B     | true  | false | .Make
+    "ui-host-test"         | .B     | false | false | .Make
+    "ui-board"             | .B     | false | false | .Make
+    "exact-patches"        | .B     | false | false | .Make
+    "dev-server"           | .B     | false | false | .Make
+    "ui-browser"           | .B     | false | false | .Make
+    "ui-browser-skip"      | .B     | true  | false | .Make
+    "tool-witnesses"       | .B     | false | false | .Make
+    "footprint"            | .B     | false | true  | .Make
+    "tick-object"          | .B     | false | false | .Make
+    "no-threads"           | .B     | false | false | .Make
+    "ci-invariants"        | .B     | true  | false | .Make
+    "pkgs-witness"         | .B     | false | false | .Make
+    "seed-check"           | .B     | false | false | .Make
+    "bash-parse"           | .B     | true  | false | .Make
+    "vendored-fixture"     | .B     | true  | false | .Make
+    "scratch-law"          | .B     | true  | false | .Make
+    "units-kept"           | .B     | false | false | .Wisp("units_kept")
+    "wasm-host-check"      | .Wasm  | false | false | .Make
+    "wasm-check"           | .Wasm  | false | false | .Make
+    "wasm-seam"            | .Wasm  | false | false | .Make
+    "wasm-refuses"         | .Wasm  | false | false | .Make
+    "wasm-tasks-mutations" | .Wasm  | false | false | .Make
+    "wasm-cache"           | .Wasm  | false | false | .Make
+    "wasm-archive"         | .Wasm  | false | false | .Make
+    "wasm-size-guard"      | .Wasm  | false | false | .Make
+    "wasm-routes-size"     | .Wasm  | false | false | .Make
+}
+
+/// A set the keepers are asked by.
+export enum KeeperSet {
+    All
+    Alone
+    A
+    A1
+    A2
+    B
+    Wasm
+    Static
+    Pr
+}
+
+/// Whether keeper `k` belongs to set `s`.
+export fn in_set(k: Keeper, s: KeeperSet) -> bool {
+    match s {
+        .All -> true,
+        .Alone -> k.leg == .Alone,
+        .A -> k.leg == .A1 || k.leg == .A2,
+        .A1 -> k.leg == .A1,
+        .A2 -> k.leg == .A2,
+        .B -> k.leg == .B,
+        .Wasm -> k.leg == .Wasm,
+        .Static -> k.free,
+        .Pr -> k.pr,
+    }
+}
+
+/// Each set's word on the command line and its name in `--sets`.
+type SetName = { set: KeeperSet, word: string, variable: string }
+
+const SETS: List<SetName> = table<SetName> {
+    set     | word     | variable
+    .All    | "all"    | "KEEPERS"
+    .Alone  | "alone"  | "KEEPERS_ALONE"
+    .A      | "a"      | "KEEPERS_A"
+    .A1     | "a1"     | "KEEPERS_A1"
+    .A2     | "a2"     | "KEEPERS_A2"
+    .B      | "b"      | "KEEPERS_B"
+    .Wasm   | "wasm"   | "KEEPERS_WASM"
+    .Static | "static" | "KEEPERS_STATIC"
+    .Pr     | "pr"     | "KEEPERS_PR"
+}
+
+/// The set a word names, if any.
+export fn set_named(word: string) -> KeeperSet? {
+    SETS.find(it.word == word)?.set
+}
+
+/// Every set as a `KEEPERS_<SET> = <names>` line.
+export fn sets_text() -> string {
+    SETS.map((s) -> "${s.variable} = ${members(s.set).join(" ")}").join("\n")
+}
+
+/// The names of the keepers in set `s`, in registry order.
+export fn members(s: KeeperSet) -> List<string> {
+    KEEPERS.filter((k) -> in_set(k, s)).map(it.name)
+}
+
+export command keepers {
+    description: "Run the keepers: every one named, or every one in a set, the refusals named last"
+    arg names {
+        description: "the keepers to run; none runs the whole set"
+        variadic: true
+    }
+    option set {
+        description: "all, alone, a, a1, a2, b, wasm, static or pr"
+        default: "all"
+    }
+    flag sets { description: "print each set as a `KEEPERS_<SET> = …` line and run nothing" }
+    run: KeepersCmd {}
+}
+
+type KeepersCmd = {}
+
+impl Runnable for KeepersCmd {
+    fn run(args: CliResult) -> int {
+        if args.has_flag("sets") {
+            println(sets_text())
+            return 0
+        }
+        let word = args.option("set")
+        let s? = set_named(word) else {
+            eprintln(no_set(word))
+            return 2
+        }
+        let named = args.args_of("names")
+        let unknown = named.filter((n) -> !KEEPERS.any(it.name == n))
+        if !unknown.is_empty() {
+            eprintln(no_keeper(unknown))
+            return 2
+        }
+        let refused = refusals(members(s).filter((n) -> named.is_empty() || named.contains(n)), ran)
+        if refused.is_empty() {
+            0
+        } else {
+            eprintln(refused_all(refused))
+            1
+        }
+    }
+}
+
+/// Runs each keeper in order through `held`; the names of those that refused.
+export fn refusals(names: List<string>, held: fn(string) -> bool) -> List<string> {
+    names.filter((n) -> !timed(n, held))
+}
+
+fn timed(name: string, held: fn(string) -> bool) -> bool {
+    eprintln(running(name))
+    let t0 = now_ms()
+    let ok = held(name)
+    if !ok { eprintln(refused_one(name)) }
+    println(took(name, (now_ms() - t0) / 1000))
+    ok
+}
+
+/// One keeper, run as its row says with the invoker's environment: its Make target, whose recipe owns
+/// what it reads, or this tree's wisp's own command.
+fn ran(name: string) -> bool {
+    let runs = KEEPERS.find(it.name == name)?.runs ?? KeeperRuns.Make
+    match runs {
+        .Make -> match tool("make") {
+            .Ok(make) -> streamed(make, ["-s", "-o", "avra", name]),
+            .Err(_) -> false,
+        },
+        .Wisp(wisp_command) -> streamed(tool_at("wisp", "./wisp"), [wisp_command]),
+    }
+}
+
+/// Whether `t` ran `words` to a clean exit, its streams the invoker's.
+fn streamed(t: Tool, words: List<string>) -> bool { clean((cmd(t, words) with { env: inherited(), streams: .Inherited }).outcome()) }
+
+fn clean(o: Result<Outcome, ProcessError>) -> bool {
+    match o { .Ok(done) -> exited_clean(done.exit), .Err(_) -> false }
+}
+
+fn exited_clean(e: Exit) -> bool {
+    match e { .Clean -> true, .Code(_) or .Signal(_, _) -> false }
+}
+
+// ── voices ──
+
+fn running(name: string) -> string {
+    "keepers: running ${name}"
+}
+
+fn refused_one(name: string) -> string {
+    "keepers: ${name} refused"
+}
+
+fn took(name: string, seconds: int) -> string {
+    "keepers: ${name} ${seconds}s"
+}
+
+fn refused_all(names: List<string>) -> string {
+    "keepers: REFUSED: ${names.join(" ")}"
+}
+
+fn no_set(word: string) -> string {
+    "keepers: no set `${word}`; the sets are ${SETS.map(it.word).join(", ")}"
+}
+
+fn no_keeper(names: List<string>) -> string {
+    "keepers: no keeper named ${names.map("`${it}`").join(", ")}"
+}

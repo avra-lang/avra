@@ -1,0 +1,124 @@
+// What a test's verdict is kept by: every file but those its run may not read.
+use @std.process.{cmd, tool_at}
+use @std.io.{env, make_dirs, removed_tree, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.test.{same}
+use @std.text.{text_before}
+use @std.time.{now_ns}
+use remote.spec_key.{
+    KeptBy,
+    HIDDEN_LISTED,
+    NAMES_LISTED,
+    found_by,
+    green_line,
+    greens_of,
+    is_found,
+    places_of,
+    verdicts_key,
+}
+use remote.tree.{RemoteFile}
+
+/// A tree of packages, each file by its path and what it says: `p` uses `std-q`, which uses `std-r`; nobody uses `std-s`.
+const TREE: Map<string, string> = {
+    "avra.toml": "",
+    "cost/table": "1",
+    "docs/deep/a.md": "@std.s",
+    "packages/p/avra.toml": "name = \"p\"",
+    "packages/p/src/p.av": "use @std.q.{one}\n// beside @std.s\nlet at = \"../../cost\"",
+    "packages/p/src/tests/a_spec.av": "use p.{two}",
+    "packages/p/src/tests/b_spec.av": "use p.{two}",
+    "packages/std-q/src/q.av": "export use @std.r.{three}\nlet not = \"@std.s\"",
+    "packages/std-q/src/tests/a_spec.av": "use @std.s.{four}",
+    "packages/std-q/src/tests/fixtures/words": "1",
+    "packages/std-r/src/r.av": "1",
+    "packages/std-link/src/link.av": "use @std.s.{five}",
+    "packages/std-s/src/s.av": "1",
+    "packages/std-s/src/there.sh": "1",
+    "packages/std-prelude/src/prelude.av": "1",
+    "packages/wisp2/src/remote/host/warm.yml": "1",
+    "runtime/tests/r.c": "1",
+    "tools/t.sh": "1",
+}
+
+/// Its files where the one at `edited` says another thing, the hash of a file standing for its words.
+fn files(edited: string = "") -> List<RemoteFile> { [RemoteFile("${if p == edited { "2" } else { "1" }} ${p}") for p in TREE.keys()] }
+
+/// The tree laid in a folder of its own, and what the line `listed` says there, a line each.
+fn listed_in(listed: string) -> List<string> {
+    let at = joined_path(env("PWD") ?? ".", "build/spec-key-spec/${now_ns()}")
+    for path, text in TREE {
+        let _ = make_dirs(dir_of("${at}/${path}"))
+        let _ = write_text("${at}/${path}", "${text}\n")
+    }
+    let said = (cmd(tool_at("sh", "/bin/sh"), ["-c", "git init -q; ${listed}"]) with { cwd: at })
+        .outcome()
+    let _ = removed_tree(at)
+    match said {
+        .Ok(o) -> o.out.stdout.replace("${at}/", "").trim().split("\n").sorted_by(text_before),
+        .Err(e) -> [e.describe().message],
+    }
+}
+
+spec "wisp2/remote, what a test's verdict is kept by" {
+    let named = listed_in(NAMES_LISTED)
+    let found = found_by("packages/p", places_of(files()), named)
+    let key = (edited: string, by: string) -> verdicts_key(found, files(edited), [by])
+    let asleep = TREE.keys().filter((p) -> key(p, "one") == key("", "one"))
+    then "a package finds itself, what it names, what that uses, and what every program is linked by, without what this uses" {
+        same(
+            found.join(" "),
+            "packages/p runtime avra.toml packages/std-prelude cost packages/std-q packages/std-r packages/std-link",
+        )
+    }
+    then "an edit of a package it does not reach wakes no file, nor of a script, of the docs, or of the tests of one it does" {
+        same(
+            asleep.join(" "),
+            "docs/deep/a.md packages/std-q/src/tests/a_spec.av packages/std-q/src/tests/fixtures/words packages/std-s/src/s.av packages/std-s/src/there.sh tools/t.sh",
+        )
+    }
+    then "an edit of the runtime, of what a spec reads beside it, of a source it reaches, and of what a runner is does" {
+        [
+            "runtime/tests/r.c",
+            "packages/p/src/tests/b_spec.av",
+            "packages/std-r/src/r.av",
+            "packages/std-link/src/link.av",
+            "cost/table",
+            "packages/wisp2/src/remote/host/warm.yml",
+        ]
+            .all((p) -> !asleep.contains(p))
+    }
+    then "another compiler does" { key("", "one") != key("", "two") }
+    then "all it is kept without, and no more, lies under what a hand lays an empty place over" {
+        let hidden = listed_in("set -- '${found.join(" ")}'; K=/elsewhere/avra3; ${HIDDEN_LISTED}")
+        let under = (p: string) -> hidden.any((d) -> p == d || p.starts_with("${d}/"))
+        same(
+            TREE.keys().filter(under).join(" "),
+            TREE.keys().filter((p) -> !is_found(p, found)).join(" "),
+        )
+    }
+    then "but the compiler that judges, wherever it stands" {
+        let hidden = listed_in(
+            "mkdir packages/std-s/build; K=packages/std-s/build/avra3; set -- packages/p; ${HIDDEN_LISTED}",
+        )
+        same(hidden.filter((d) -> d.starts_with("packages/std-s")).join(" "), "packages/std-s/src")
+    }
+    then "and the store its run opens, but no other beside it" {
+        let hidden = listed_in(
+            "mkdir -p build/a/store build/b; AVRA_MACHINE_STORE_DIR=\$PWD/build/a/store; K=/elsewhere/avra3; set -- packages/p; ${HIDDEN_LISTED}",
+        )
+        same(hidden.filter((d) -> d.starts_with("build")).join(" "), "build/b")
+    }
+    then "one file in some fifty is run all the same, and others over another tree" {
+        let by = (edited: string) -> KeptBy { dir: "d", found: found, files: files(edited), by: [] }
+        let again = (edited: string) -> [i for i in 0..2000 if by(edited).looks_again("src/${i}_spec.av", 50)]
+        let once = again("")
+        once.length > 15 && once.length < 80 && once != again("tools/t.sh")
+    }
+    then "a line cut short as its writer ended tells nothing" {
+        let kept = "${green_line("src/a b_spec.av", 3)}${green_line("src/c_spec.av", 0)}4 src/d_sp"
+        same(
+            "${greens_of(kept).keys().join("|")} ${greens_of(kept).get("src/a b_spec.av") ?? -1}",
+            "src/a b_spec.av|src/c_spec.av 3",
+        )
+    }
+}

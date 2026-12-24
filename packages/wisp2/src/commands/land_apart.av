@@ -1,0 +1,52 @@
+//! A STEP OF A LANDING IN A TREE OF ITS OWN: a run on a runner is of the tree its process stands in, so what is asked of a commit
+//! nobody has checked out is asked by this program again, from a worktree that goes with it.
+use @std.io.{env, removed_tree}
+use @std.path.{joined_path}
+use @std.process.{Streams, cmd, inherited, this_program}
+use @std.time.{now_ns}
+use commands.children.{bounded}
+use commands.steps.{git_said_over, git_told_over}
+use remote.asked.{lane_ended}
+use remote.lane.{RemoteLane}
+use runs.commit.{WispCommit}
+
+/// This program run with `words` in a tree of its own, called for `name`, of the commit `at` of the repository at `tree`, and that
+/// tree gone after: how it ended where it did not end well, empty where it did.
+export fn ran_apart(tree: string, name: string, at: WispCommit, words: List<string>) -> Result<
+    string,
+    string,
+> {
+    let place = joined_path(env("HOME") ?? ".", ".avra/land/${name}-${now_ns()}")
+    let _ = git_told_over(tree, ["worktree", "add", "-q", "--detach", place, at.of])?
+    let ended = ended_there(place, words)
+    discard_scratch(tree, place)
+    ended
+}
+
+fn ended_there(place: string, words: List<string>) -> Result<string, string> {
+    let lane = RemoteLane.at(place)?
+    let child = cmd(this_program(), words) with { cwd: place, env: inherited().with_var("PWD", place), streams: Streams.Inherited }
+    let ended = bounded(child)
+    if !(ended is .Ok) { println("    ${runs_ended(lane)}") }
+    lane.forgotten()
+    match ended {
+        .Ok(o) -> .Ok(
+            match o.exit {
+                .Clean -> "",
+                .Code(n) -> "it ended by status ${n}",
+                .Signal(_, _) -> "it was stopped",
+            },
+        ),
+        .Err(e) -> .Err(e.describe().message),
+    }
+}
+
+/// What `lane` runs stopped on every runner that has it, and what is said of that: a run whose client is gone goes on there until
+/// it is told.
+export fn runs_ended(lane: RemoteLane) -> string { lane_ended(lane) catch why -> why }
+
+/// The scratch worktree at `at` deleted, and its metadata pruned from the repository at `tree`.
+export fn discard_scratch(tree: string, at: string) {
+    let _ = removed_tree(at)
+    let _ = git_said_over(tree, ["worktree", "prune"])
+}

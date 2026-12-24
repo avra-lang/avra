@@ -1,0 +1,203 @@
+// What each call site reaches, decided once and read by lowering: a declared fn, a host's row, a closure, a verb the
+// compiler lowers, a method a type declares.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.syntax.{head_named, made_type}
+use @std.test.{all_of, same}
+use calls.{AvraCallSite, AvraResolution, Calls}
+use homes.{PRELUDE}
+use items.{AvraSymbol}
+use lowers.{AvraInstanced, AvraPieceSeen, avra_piece, avra_resolution}
+use package.{AvraPackage, AvraSources}
+use types.{layered, prelude_layer, typed_in}
+
+/// Each call `text` makes over the prelude's members, as its resolution decides them, in the order written — a call before
+/// those its arguments make: its caller and what it reaches.
+fn reached(text: string) -> string {
+    let layers = [prelude_layer(prelude_verbs(verb_files()))]
+    avra_resolution(
+        typed_in(text, layers).as_read(),
+        AvraPieceSeen { layers: layered(layers), hosts: [] },
+        null,
+    )
+        .sites
+        .map(told)
+        .join(", ")
+}
+
+/// A call site's caller, what it reaches, and `<-` where its subject is handed first.
+fn told(s: AvraCallSite) -> string {
+    let caller = s.caller?.spelled() ?? "top"
+    let handed = if s.resolved.on.received() { " <-" } else { "" }
+    let callee = match s.resolved.callee {
+        .Err(v) -> "refused: ${v.said}",
+        .Ok(c) -> match c {
+            .Defined(d) -> "fn ${d.spelled()}",
+            .Row(r) -> "row ${r}",
+            .Closure -> "closure",
+            .Verb(owner, name) -> "verb ${owner.name()}.${name}",
+            .Dispatched(t, at) -> "dyn ${t.name()} #${at}",
+            .Chosen(members) -> "one of ${members.map(it.spelled()).join(" | ")}",
+            .Context(s) -> "context ${s.spelled()}",
+        },
+    }
+    "${caller}: ${callee}${handed}"
+}
+
+spec "calls — what each site reaches" {
+    then "a fn by its name, a host's row, a closure a binding holds" {
+        same(
+            reached(
+                "extern fn avra_note(n: int)\nfn one() -> int { 1 }\nlet f = (x: int) -> x\navra_note(one())\nlet y = f(2)",
+            ),
+            "top: row avra_note, top: fn one, top: closure",
+        )
+    }
+    then "a method a type declares, its receiver handed first; a static on the type's name" {
+        same(
+            reached(
+                "type P = { n: int }\nimpl P {\n    fn twice() -> int { self.n * 2 }\n    static fn made() -> P { P { n: 1 } }\n}\nlet p = P.made()\nlet t = p.twice()",
+            ),
+            "top: fn P::made, top: fn P::twice <-",
+        )
+    }
+    then "a verb the compiler lowers, on a value and on the type's name; a row the prelude marks" {
+        same(
+            reached("let c = Cell.new(1)\nlet g = c.get()\nmut xs = [1]\nxs.push(2)"),
+            "top: verb Cell.new, top: verb Cell.get <-, top: verb List.push <-",
+        )
+    }
+    then "a field holding a closure, called" {
+        same(
+            reached(
+                "type H = { run: fn(int) -> int }\nlet h = H { run: (x: int) -> x }\nlet r = h.run(1)",
+            ),
+            "top: closure",
+        )
+    }
+    then "a call inside a fn is that fn's" {
+        same(
+            reached("fn one() -> int { 1 }\nfn two() -> int { one() + one() }\nlet t = two()"),
+            "two: fn one, two: fn one, top: fn two",
+        )
+    }
+}
+
+/// The calls a program makes, filed as it is built: its package `t`'s one file saying `entry`, over an empty prelude.
+fn filed(entry: string) -> List<Calls> {
+    ctx.engine.buffered(EnginePlace.Package(PRELUDE).at("src/prelude.av"), "")
+    AvraPackage { name: PRELUDE }.list(AvraSources { root: "src", paths: ["src/prelude.av"] })
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), entry)
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let _ = t.program("src/main.av")
+    Calls.rows()
+}
+
+spec "calls — filed as rows, asked both ways" {
+    then "who calls a fn, what a fn calls, the file's run by none, each site where it stands in the file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = "fn one() -> int { 1 }\nfn two() -> int { one() + one() }\nlet t = two()\n"
+        let one = filed(entry).find(it.caller != null)!
+        let callers = Calls.where_callee(one.callee)
+        let at = one.site!.from
+        same(
+            "${callers.length} ${callers.all(it.caller == one.caller)} / ${Calls.where_caller(one.caller).length} / ${Calls.where_caller(null).length} / ${entry.substring(at - 3, at)}",
+            "2 true / 2 / 1 / one",
+        )
+    }
+}
+
+/// What the resolution of `text`, whose file knows no name but its own, holds: its sites, and what it is refused for.
+fn gated(text: string, instance: AvraInstanced? = null, own: AvraResolution? = null) -> AvraResolution {
+    avra_resolution(
+        typed_in(text, []).as_read(),
+        AvraPieceSeen { layers: layered([]), hosts: [], known: (_n) -> false },
+        instance,
+        own,
+    )
+}
+
+spec "calls — the gate a definition passes" {
+    then "a definition reading a name nothing defines decides no site, and says why" {
+        let r = gated("fn one() -> int { two() }")
+        same(
+            "${r.sites.length} ${r.refused.map(it.voice.said).join(" / ")}",
+            "0 `two` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+    then "a filling is held to what the gate said of its definition, and passes none of its own" {
+        let filled = AvraInstanced {
+            name: AvraSymbol { head: head_named("one") },
+            symbol: AvraSymbol { head: head_named("one"), args: [made_type(head_named("int"))] },
+            filling: [],
+        }
+        let refusing = gated("fn one() -> int { two() }")
+        let passing = AvraResolution { sites: [] }
+        all_of(
+            [
+                same(
+                    "${gated("fn one() -> int { 1 }", filled, refusing).refused == refusing.refused}",
+                    "true",
+                ),
+                same("${gated("fn one() -> int { two() }", filled, passing).refused.length}", "0"),
+            ],
+        )
+    }
+}
+
+spec "an instance no definition declares — said where the definition stands" {
+    then "the refusal spans the definition, never nothing" {
+        let text = "fn one() -> int { 1 }"
+        let none = AvraResolution { sites: [] }
+        let wanted = AvraInstanced {
+            name: AvraSymbol { head: head_named("two") },
+            symbol: AvraSymbol { head: head_named("two"), args: [made_type(head_named("int"))] },
+            filling: [],
+        }
+        let said = avra_piece(
+            typed_in(text, []).as_read(),
+            AvraPieceSeen { layers: layered([]), hosts: [] },
+            wanted,
+            none,
+            none,
+            [],
+            (_e) -> false,
+            [],
+            [],
+        )
+            .lowered
+            .refused
+        same(said.map((s) -> "${s.span.from}..${s.span.to}").join(" "), "0..${text.length}")
+    }
+}
+
+spec "a definition lowered is typed once" {
+    then "the program's statements and each fn it reaches are one typing each, read by its resolution and its piece alike" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = filed("fn one() -> int { 1 }\nfn two() -> int { one() + one() }\nlet t = two()\n")
+        same("${ctx.engine.worked().filter(it.ends_with(".typed_file")).length}", "3")
+    }
+}
+
+/// How many fns are asked whether they wait as the program `text` is made.
+fn waits_asked(text: string) -> int {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = filed(text)
+    ctx.engine.worked().filter(it.ends_with("AvraPackage.waits")).length
+}
+
+spec "whether a fn waits is asked where a deferred body calls it" {
+    then "of no fn where nothing is deferred" {
+        same(
+            "${waits_asked("fn one() -> int { 1 }\nfn two() -> int { one() + one() }\nlet t = two()\n")}",
+            "0",
+        )
+    }
+    then "of the one fn a deferred body calls, and not of the fn called beside it" {
+        let text = "fn one() -> int { 1 }\nfn three() -> int { 3 }\nfn two() -> int {\n    defer { let _ = one() }\n    three()\n}\nlet t = two()\n"
+        same("${waits_asked(text)}", "1")
+    }
+}

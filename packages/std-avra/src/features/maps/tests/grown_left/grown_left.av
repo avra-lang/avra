@@ -1,0 +1,59 @@
+// proves: a list grown in its map's place leaves nothing standing where the body ends, though another holds the map as it
+// was; and a trap caught between the read and the write back leaves no more than one caught just after the write; told by
+// the runtime's account of this very program's runs
+use @std.io.{env}
+use @std.meta.{contained}
+use @std.process.{cmd, inherited, this_program}
+use @std.text.{parse_int}
+
+fn grouped(n: int) -> Map<string, List<int>> {
+    mut m: Map<string, List<int>> = {}
+    for i in 0..n {
+        let k = "k${i % 3}"
+        m.set(k, (m.get(k) ?? []).concat([i]))
+    }
+    m
+}
+
+fn told(m: Map<string, List<int>>) -> string { [("${k}: ${v.map("${it}").join(" ")}") for k, v in m].join(", ") }
+
+/// An append under a key of a map a deferred call holds as it was, stopped where `stop` says.
+fn appended(stop: string) -> string {
+    let seen: Cell<string> = Cell.new("")
+    let ended = contained(
+        () -> {
+            mut m = grouped(6)
+            defer seen.set(told(m))
+            mut xs = m.get("k0") ?? []
+            xs.push(6)
+            if stop == "between" { xs[9] = 1 }
+            m.set("k0", xs)
+            if stop == "after" { xs[9] = 1 }
+            told(m)
+        },
+    )
+    "${match ended { .Ok(s) -> s, .Err(_) -> "stopped" }} / ${seen.get()}"
+}
+
+/// The bytes a run stopped where `stop` says leaves standing.
+fn left(stop: string) -> int {
+    let asked = inherited().with_var("GROWN_STOP", stop).with_var("AVRA_MEM_STATS", "1")
+    match (cmd(this_program(), []) with { env: asked }).outcome() {
+        .Ok(o) -> {
+            let line = o.out.stderr.split("\n").find(it.contains(" bytes at exit")) ?? "live -1 bytes"
+            parse_int(line.split("live ")[1].split(" bytes")[0]) ?? -1
+        },
+        .Err(e) -> -1,
+    }
+}
+
+match env("GROWN_STOP") {
+    stop? -> println(appended(stop))
+    null -> {
+        for stop in ["nowhere", "between", "after"] { println(appended(stop)) }
+        let between = left("between")
+        println(
+            "left: ${left("nowhere")}, by a trap between no more than after: ${between > 0 && between <= left("after")}",
+        )
+    }
+}

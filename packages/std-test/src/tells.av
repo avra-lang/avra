@@ -1,0 +1,74 @@
+//! A reader in another process: what a run says, told to whoever made this one, who says it as a person or a program
+//! is told it.
+use child.{Child}
+use outcome.{Outcome, framed, rows_of}
+use report.{Place, Total, View}
+use @std.text.{parse_int}
+
+/// Tells each thing a run says.
+export type Tells = {}
+
+/// What a run told, heard: its total where it came to one, and why it ran nothing where it didn't.
+export type Heard = { total: Total?, refused: List<string> }
+
+impl View for Tells {
+    fn doing(_what: string) {}
+
+    fn refused(why: string, help: List<string>) { Child.tell(framed(["refused", why].concat(help))) }
+
+    fn saw(o: Outcome, place: Place?) {
+        let at = if place == null { [] } else { [place!.file, "${place!.line}", place!.source, place!.package] }
+        Child.tell(framed(["saw", o.told()].concat(at)))
+    }
+
+    fn package(_t: Total) {}
+
+    fn ended(t: Total) {
+        Child
+            .tell(
+                framed(
+                    [
+                        "ended",
+                        t.package,
+                        "${t.ran}",
+                        "${t.failed}",
+                        "${t.stood}",
+                        "${t.built}",
+                        "${t.tested}",
+                    ],
+                ),
+            )
+    }
+}
+
+impl Tells {
+    /// A word told among the rest, for who reads them to find.
+    static fn mark(word: string) -> string { framed(["mark", word]) }
+
+    /// Says to `view` what `told` tells, each file as `named` names it; its end is answered, for who says it.
+    static fn heard(told: string, view: dyn View, named: fn(string) -> string) -> Heard {
+        let rows = rows_of(told).filter(!it.is_empty())
+        for r in rows {
+            if r[0] == "saw" {
+                let place: Place? = if r.length < 6 { null } else { Place { file: named(r[2]), line: number(r[3]), source: r[4], package: r[5] } }
+                for o in Outcome.read(r[1]) { view.saw(o, place) }
+            }
+        }
+        Heard { total: total_of(rows), refused: (rows.find(it[0] == "refused") ?? []).drop(1) }
+    }
+}
+
+/// The total among what was told.
+fn total_of(rows: List<List<string>>) -> Total? {
+    let r? = rows.find(it[0] == "ended") else { return null }
+    Total {
+        package: r[1],
+        ran: number(r[2]),
+        failed: number(r[3]),
+        stood: number(r[4]),
+        built: number(r[5]),
+        tested: number(r[6]),
+    }
+}
+
+fn number(text: string) -> int { parse_int(text) ?? 0 }

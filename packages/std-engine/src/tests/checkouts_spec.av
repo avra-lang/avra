@@ -1,0 +1,225 @@
+// One program built in many checkouts over one store: a checkout nothing was built in starts from the program's last run in
+// any other, and works out nothing the two hold alike. The program `p` reads a file of its own and one of the library
+// `q` beside it, each through `line`, both through `page`.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.files.{EngineLocation, EnginePlace, file_text}
+use @std.engine.frontier.{EngineLaidAside, frontier_key}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{make_dirs, real_path, removed_tree, this_process, write_text}
+use @std.test.{all_of, same}
+use @std.time.{Clock, ms, now_ms, sleep}
+
+@Encoded
+type Line = { text: string }
+
+const FILES: List<string> = ["p", "q"]
+
+fn line(package: string) -> EngineAsk { EngineQuestion { query: "line", arguments: Line { text: package }.saved() }.keyed() }
+
+fn page() -> EngineAsk { EngineQuestion { query: "page", arguments: "".bytes() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "line",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, arguments) -> {
+                let at = EnginePlace.Package(Line.from_saved(arguments)!.text).at("src/x.txt")
+                Line { text: file_text(at) ?? "no file" }.saved()
+            },
+        },
+        EngineDefinition {
+            query: "page",
+            body_print: code_print("1"),
+            input: false,
+            run: (_e, _a) -> Line {
+                text: FILES.map((p) -> Line.from_saved(asked(line(p)))!.text).join(" "),
+            }
+                .saved(),
+        },
+    ]
+}
+
+/// A directory of one case's own, its store and its checkouts in it.
+type Checkouts = { base: string }
+
+impl Checkouts {
+    /// The checkout `name` written, its files holding `words`, and left until their stamps tell.
+    fn laid(name: string, words: List<string>) {
+        for i, p in FILES {
+            let _ = make_dirs("${self.base}/${name}/${p}/src")
+            let _ = write_text("${self.base}/${name}/${p}/src/x.txt", words[i])
+        }
+        // LICENSED waits_law: a stamp tells of a write only once it has aged, so what is waited for is the clock
+        sleep(ms(2100), Clock.Host)
+    }
+
+    fn gone(name: string) { let _ = removed_tree("${self.base}/${name}") }
+
+    fn opened() -> Engine { Engine.opened(disk_store(EnginePath("${self.base}/store")), definitions()) }
+
+    /// The program's last run taken up in the checkout `name`.
+    fn begun(name: string) -> Engine {
+        let e = self.opened()
+        e.resumed("w", root: "${self.base}/${name}/p", program: "p")
+        e
+    }
+
+    /// A build of the checkout `name` ended: what it says, whether it started from a run, and what it worked out, files apart.
+    /// `well` where it was not refused. Its library is the one of the checkout `library`, its own where none is named.
+    fn ended(e: Engine, name: string, well: bool = true, library: string? = null) -> string {
+        ctx engine = e
+        let from = if e.chain_taken.get() == null { "from nothing" } else { "taken up" }
+        e.place("p", "${self.base}/${name}/p")
+        e.place("q", "${self.base}/${library ?? name}/q")
+        let said = Line.from_saved(asked(page()))!.text
+        e.kept_frontier("w", root: "${self.base}/${name}/p", program: if well { "p" } else { null })
+        [said, from].concat(e.worked().filter(it == "line" || it == "page")).join(", ")
+    }
+
+    fn built(name: string, well: bool = true, library: string? = null) -> string {
+        let e = self.begun(name)
+        let said = self.ended(e, name, well, library)
+        e.store.closed()
+        said
+    }
+}
+
+/// What `body` says over checkouts of its own, left behind by none.
+fn over(body: fn(Checkouts) -> string) -> string {
+    let c = Checkouts { base: "/tmp/avra-checkouts-${this_process()}-${now_ms()}" }
+    let said = body(c)
+    let _ = removed_tree(c.base)
+    said
+}
+
+/// What a build says that found every answer.
+const FOUND: string = "one two, taken up"
+
+spec "one program, many checkouts" {
+    then "the same tree at another path works no question out" {
+        same(
+            over(
+                (c) -> {
+                    c.laid("a", ["one", "two"])
+                    c.laid("b", ["one", "two"])
+                    "${c.built("a")} | ${c.built("b")} | ${c.built("b")}"
+                },
+            ),
+            "one two, from nothing, page, line, line | ${FOUND} | ${FOUND}",
+        )
+    }
+    then "a tree that differs works out what read the difference alone" {
+        same(
+            over(
+                (c) -> {
+                    c.laid("a", ["one", "two"])
+                    c.laid("b", ["one", "three"])
+                    let _ = c.built("a")
+                    "${c.built("b")} | ${c.built("a")}"
+                },
+            ),
+            "one three, taken up, line, page | ${FOUND}",
+        )
+    }
+    then "each package is told from the program, so what a run says of the disk is the checkout's own" {
+        same(
+            over(
+                (c) -> {
+                    c.laid("a", ["one", "two"])
+                    c.laid("b", ["one", "two"])
+                    let _ = c.built("a")
+                    let e = c.begun("b")
+                    let stood = [d.replace(real_path(c.base) ?? c.base, "") for _p, d in e.places.get()]
+                    e.store.closed()
+                    stood.join(" ")
+                },
+            ),
+            "/b/p /b/q",
+        )
+    }
+    then "a library that lies elsewhere than beside the program is read where it lies, whatever stands beside it" {
+        let read = (beside: bool) -> over(
+            (c) -> {
+                c.laid("a", ["one", "two"])
+                c.laid("b", ["one", "two"])
+                c.laid("far", ["one", "three"])
+                if !beside { c.gone("b/q") }
+                let _ = c.built("a")
+                "${c.built("b", library: "far")} | ${c.built("b", library: "far").replace(", taken up", "")}"
+            },
+        )
+        let told = "one three, taken up, line, page | one three"
+        all_of([same(read(true), told), same(read(false), told)])
+    }
+    then "a checkout gone from the disk serves the next, a compaction between them too" {
+        same(
+            over(
+                (c) -> {
+                    c.laid("a", ["one", "two"])
+                    let _ = c.built("a")
+                    c.gone("a")
+                    let job = c.opened()
+                    let _ = job.compacted()
+                    job.store.closed()
+                    c.laid("b", ["one", "two"])
+                    c.built("b")
+                },
+            ),
+            FOUND,
+        )
+    }
+    then "of two builds at once the last to end is the program's last run, whole" {
+        let raced = (first: string, second: string) -> over(
+            (c) -> {
+                c.laid("a", ["one", "two"])
+                c.laid("b", ["one", "three"])
+                c.laid("c", ["one", if second == "b" { "three" } else { "two" }])
+                let begun = {"a": c.begun("a"), "b": c.begun("b")}
+                for name in [first, second] {
+                    let e = begun.get(name)!
+                    let _ = c.ended(e, name)
+                }
+                for _n, e in begun { e.store.closed() }
+                c.built("c")
+            },
+        )
+        all_of([same(raced("a", "b"), "one three, taken up"), same(raced("b", "a"), FOUND)])
+    }
+    then "a build that was refused is its own checkout's last run and no other's" {
+        same(
+            over(
+                (c) -> {
+                    c.laid("a", ["one", "two"])
+                    c.laid("b", ["one", "two"])
+                    let refused = c.built("a", well: false)
+                    "${refused} | ${c.built("a", well: false)} | ${c.begun("b").chain_taken.get() == null}"
+                },
+            ),
+            "one two, from nothing, page, line, line | ${FOUND} | true",
+        )
+    }
+    then "a graph laid anew aside is the program's last run where the one it was laid from is" {
+        same(
+            over(
+                (c) -> {
+                    c.laid("a", ["one", "two"])
+                    let _ = c.built("a")
+                    let e = c.opened()
+                    let names = ["w ${c.base}/a/p", "w of p"].map(frontier_key(it))
+                    let laid = e.store.kept("laid anew".bytes())
+                    let named = e
+                        .aside_named(EngineLaidAside { from: e.store.named(names[0])!, now: laid })
+                    let both = names.all((n) -> e.store.named(n) == laid)
+                    e.store.closed()
+                    "${named} ${both}"
+                },
+            ),
+            "true true",
+        )
+    }
+}

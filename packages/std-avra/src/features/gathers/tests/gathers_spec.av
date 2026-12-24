@@ -1,0 +1,77 @@
+// `collect { … }` is the list of what its statements leave, in the order they run; an instance's block gathers into its
+// one list the same way.
+use @std.test.{all_of, same}
+use avra.{parsed}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+
+/// What the program `main` refuses.
+fn refused_in(main: string) -> string { prelude_built(main).refused.map(it.voice.said).join(" / ") }
+
+spec "gathers — `collect` is the list its statements leave" {
+    then "each value, through a loop, never a binding" {
+        same(refused_in("fn f() -> List<int> {\n    collect {\n        let x = 2\n        x\n        for k in [3, 4] { k }\n    }\n}\n\nlet n = f().length\n"), "")
+    }
+    then "a branch's value, from the block it takes" {
+        same(refused_in("fn f(b: bool) -> List<int> {\n    collect {\n        if b { 1 } else { 2 }\n    }\n}\n\nlet n = f(true).length\n"), "")
+    }
+}
+
+spec "gathers — both spellings" {
+    then "`collect` before a value, and before a block, each parses whole" {
+        same(
+            ["let n = collect xs.map(it.a)", "let n = collect { 1 }", "let n = collect -x"].filter((s) -> parsed(s).broken()).join(" / "),
+            "",
+        )
+    }
+}
+
+spec "gathers — an instance's one list" {
+    then "gathers what a loop in its block leaves, after the children written alone" {
+        same(refused_in("component rows {\n    all: List<int> = []\n}\n\nfn f() -> int {\n    let r = rows {\n        for k in [1, 2] { k }\n    }\n    r.all.length\n}\n\nlet n = f()\n"), "")
+    }
+}
+
+/// What typing says of a `collect` of `body` into a list of `P`, after the declarations `P`, `N` and `Named`.
+fn gathered(body: string, list: string = "List<P>") -> string {
+    mistyped_in("type P = { x: int }\ntype N = P?\ntype Few = List<P>\nfn f(b: bool, p: P, n: N, ps: Few) -> ${list} {\n    collect {\n${body}\n    }\n}")
+        .map(it.voice.said)
+        .join(" / ")
+}
+
+spec "gathers — what a list of `P` holds" {
+    then "no value of another type, alone, in a list, a branch or a loop" {
+        all_of(
+            [
+                same(gathered("1"), "this `collect` makes a list of `P`, and this value is `int`"),
+                same(gathered("p\n[1, 2]"), "this `collect` makes a list of `P`, and this value is `List<int>`"),
+                same(gathered("if b { \"a\" } else { p }"), "this `collect` makes a list of `P`, and this value is `string`"),
+                same(gathered("for k in [1, 2] { k }"), "this `collect` makes a list of `P`, and this value is `int`"),
+            ],
+        )
+    }
+    then "each of its own, through a name, a nullable and a list; nothing a statement names" {
+        same(gathered("let k = 1\np\nps\n[p, p]\nif b { P { x: k } }\nfor q in ps { q }"), "")
+    }
+    then "a literal of what a named element stands over, and any value where the element is a parameter's, a union's or nullable" {
+        all_of(
+            [
+                same(mistyped_in("type Id = int\nfn f() -> List<Id> { collect { 7 } }").map(it.voice.said).join(" / "), ""),
+                same(mistyped_in("fn f<T>(x: T) -> List<T> { collect { x } }").map(it.voice.said).join(" / "), ""),
+                same(mistyped_in("fn f() -> List<int or string> {\n    collect {\n        1\n        \"a\"\n    }\n}").map(it.voice.said).join(" / "), ""),
+                same(gathered("n\np", "List<P?>"), ""),
+            ],
+        )
+    }
+}
+
+spec "gathers — a value collected with no block" {
+    then "is a list, and no other value is" {
+        same(
+            ["let a = collect [1, 2]", "let a = collect 1", "let a = collect \"a\""]
+                .map((t) -> "${mistyped_in(t).length}")
+                .join(" "),
+            "0 1 1",
+        )
+    }
+}

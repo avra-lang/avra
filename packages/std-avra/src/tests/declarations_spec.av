@@ -1,0 +1,277 @@
+// What a package declares, and the laws over it: a name declared twice in a file, and a name two files of one module
+// export — each said where it breaks; a private name two files each declare stays each file's own.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use declarations.{
+    AvraAsker,
+    AvraFile,
+    AvraRefusal,
+    declared_name,
+    members_apart,
+    members_from,
+    surfaces_of,
+}
+use declared_apart.{AvraPackage as ApartPackage}
+use features.declarations.voices.{MEMBER_TWICE}
+use items.{AvraModulePath, AvraSourceFile}
+
+/// What the package whose file `src/a.av` holds a type `X`, two generators making `one` and `two` of it, is refused.
+fn made_both(one: string, two: string) -> string {
+    let made = ["@x.one", "@x.two"]
+        .map((p) -> AvraSourceFile.Made("src/a.av", AvraModulePath { package: p, path: [] }))
+    let surfaces = surfaces_of([one, two].map((t) -> AvraFile { path: "src/a.av", text: t }))
+    let members = [m for i, f in made for m in members_from(f, surfaces[i], surfaces[i])]
+    members_apart(members, (_f, _at) -> AvraAsker {})
+        .map((r) -> "${r.file.path()}#${r.refused.item}: ${r.refused.voice.said}")
+        .join(" / ")
+}
+
+/// What the declarations of the package `pairs` lists, each a path then its text, break of one another.
+fn said(pairs: List<string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(pairs)
+    P.declared_refused().map((r: AvraRefusal) -> "${r.file}#${r.item}: ${r.voice.said}").join(" / ")
+}
+
+/// How many of the package's laws that read it whole, and of its modules' names, are asked again once `src/a.av`, a
+/// type and an `impl` of it, reads as `edited` makes of it.
+fn asked_again(edited: fn(string) -> string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let text = "export type X = { v: int }\n\nimpl X {\n    fn m() -> int { 1 }\n}\n"
+    let _ = listed_from(["src/a.av", text, "src/m/b.av", "export fn g() {}\n"])
+    let _ = P.package_said()
+    let before = ctx.engine.worked().length
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/a.av"), edited(text))
+    let _ = P.package_said()
+    let worked = ctx.engine.worked().drop(before)
+    "${worked.filter(it.ends_with("law_said")).length} ${worked.filter(it.ends_with("module_apart")).length}"
+}
+
+spec "declarations — asked by the module and the members" {
+    then "a fn more asks its own module's names again, and no law of the package" { same(asked_again((text) -> "${text}\nfn h() {}\n"), "0 1") }
+    then "a method more asks whether it is a member twice, and no module its names" { same(asked_again((text) -> text.replace("{ 1 }", "{ 1 }\n    fn n() -> int { 2 }")), "1 0") }
+    then "an `impl` more asks both, since a law is said at an item's place" { same(asked_again((text) -> "${text}\nimpl X {\n    fn n() -> int { 2 }\n}\n"), "1 1") }
+}
+
+spec "declarations — every name an item declares" {
+    then "a fn's and a type's; an impl and a statement declare none" {
+        let names = surfaces_of(
+            [AvraFile { path: "a.av", text: "fn f() {}\nimpl T {}\nlet x = 1\ntype T = int" }],
+        )[0]
+            .faces
+            .map(declared_name)
+        same(names.map(it ?? "-").join(" "), "f - - T")
+    }
+}
+
+spec "declarations — the laws" {
+    then "a name declared twice in one file" {
+        same(
+            said(["a.av", "fn f() {}\nconst f = 1"]),
+            "0#1: `f` is declared twice in this file — a name is one declaration",
+        )
+    }
+    then "a name two files of one module export" {
+        same(
+            said(["m/a.av", "export fn f() {}", "m/b.av", "export fn f() {}"]),
+            "1#0: `f` is exported by two files of this module — `m/a.av` exports it already; an exported name is the module's one declaration",
+        )
+    }
+    then "two files in the sources' root export into one module, as two in a directory do" {
+        same(
+            said(["src/a.av", "export fn f() {}", "src/b.av", "export fn f() {}"]),
+            "1#0: `f` is exported by two files of this module — `src/a.av` exports it already; an exported name is the module's one declaration",
+        )
+    }
+    then "a private name beside another file of its module exporting it, said at the private one in either order, and only in its own namespace" {
+        all_of(
+            [
+                same(
+                    said(
+                        [
+                            "m/a.av",
+                            "export fn f() {}",
+                            "m/b.av",
+                            "const f = 1",
+                            "m/c.av",
+                            "component f() {}",
+                        ],
+                    ),
+                    "1#0: `f` is exported by `m/a.av`, so it is this module's one declaration — this private `f` would be a second",
+                ),
+                same(
+                    said(["m/b.av", "fn f() {}", "m/a.av", "export fn f() {}"]),
+                    "0#0: `f` is exported by `m/a.av`, so it is this module's one declaration — this private `f` would be a second",
+                ),
+            ],
+        )
+    }
+    then "but not a private name in another module, nor beside an export of its own file" {
+        all_of(
+            [
+                same(said(["m/a.av", "export fn f() {}", "n/b.av", "fn f() {}"]), ""),
+                same(
+                    said(["m/a.av", "fn f() {}\nexport fn f() {}"]),
+                    "0#1: `f` is declared twice in this file — a name is one declaration",
+                ),
+            ],
+        )
+    }
+    then "but not two modules, nor two private declarations in two files" {
+        same(
+            said(
+                [
+                    "m/a.av",
+                    "export fn f() {}",
+                    "n/b.av",
+                    "export fn f() {}",
+                    "m/c.av",
+                    "fn g() {}",
+                    "m/d.av",
+                    "fn g() {}",
+                ],
+            ),
+            "",
+        )
+    }
+}
+
+spec "declarations — a member two generators make of one type" {
+    then "is refused at the asking item where nothing tells the two apart" {
+        same(
+            made_both("impl X {\n    static fn v_in(n: int) -> int { 1 }\n}\n", "impl X {\n    static fn v_in(n: int) -> bool { true }\n}\n"),
+            "src/a.av#0: `X.v_in` is declared twice — what `@x.one` makes of `src/a.av` declares it already; a type's member is one fn for each instance it reaches",
+        )
+    }
+    then "stands where their seats tell a call which it means" {
+        same(made_both("impl X {\n    static fn v_in(n: int) -> int { 1 }\n}\n", "impl X {\n    static fn v_in(s: string, n: int) -> int { 1 }\n}\n"), "")
+    }
+}
+
+spec "declarations — namespaces" {
+    then "a component and a fn of one name stand apart, as the compiler keeps them" {
+        same(said(["src/a.av", "export fn get() {}", "src/b.av", "export component get {}"]), "")
+    }
+}
+
+/// How many times a package of the files `pairs` (path, text, path, text…) is refused a member two impls declare.
+fn members_twice(pairs: List<string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from(pairs)
+    "${P.checked().filter((s) -> s.voice.kind == MEMBER_TWICE.kind).length}"
+}
+
+spec "declarations — a type's member, across files" {
+    then "two files that each keep `X` private hold two types: each impl's `m` is its own" {
+        same(
+            members_twice(
+                [
+                    "src/a.av",
+                    "type X = { v: int }\n\nimpl X {\n    fn m() -> int { 1 }\n}\n",
+                    "src/b.av",
+                    "type X = { w: int }\n\nimpl X {\n    fn m() -> int { 2 }\n}\n",
+                ],
+            ),
+            "0",
+        )
+    }
+    then "two files' impls of one type declaring one member are refused once" {
+        same(
+            members_twice(
+                [
+                    "src/a.av",
+                    "export type X = { v: int }\n\nimpl X {\n    fn m() -> int { 1 }\n}\n",
+                    "src/b.av",
+                    "impl X {\n    fn m() -> int { 2 }\n}\n",
+                ],
+            ),
+            "1",
+        )
+    }
+}
+
+spec "declarations — a type's member, in one file" {
+    then "two impls of one type in one file declaring one member are refused once" {
+        same(members_twice(["src/a.av", "type X = { v: int }\n\nimpl X {\n    fn m() -> int { 1 }\n}\n\nimpl X {\n    fn m() -> int { 2 }\n}\n"]), "1")
+    }
+    then "one impl declaring a name twice, a static fn and a method alike, is refused once" {
+        same(members_twice(["src/a.av", "type X = { v: int }\n\nimpl X {\n    static fn m() -> int { 1 }\n    fn m() -> int { 2 }\n}\n"]), "1")
+    }
+    then "two traits' impls on one type declaring one method are refused once" {
+        same(
+            members_twice(
+                ["src/a.av", "type X = { v: int }\n\ntrait A {\n    fn m() -> int\n}\n\ntrait B {\n    fn m() -> int\n}\n\nimpl A for X {\n    fn m() -> int { 1 }\n}\n\nimpl B for X {\n    fn m() -> int { 2 }\n}\n"],
+            ),
+            "1",
+        )
+    }
+    then "two traits' impls on one type declaring one static are refused once" {
+        same(
+            members_twice(
+                ["src/a.av", "type X = { v: int }\n\ntrait C {\n    static fn m() -> int\n}\n\ntrait D {\n    static fn m() -> int\n}\n\nimpl C for X {\n    static fn m() -> int { 1 }\n}\n\nimpl D for X {\n    static fn m() -> int { 2 }\n}\n"],
+            ),
+            "1",
+        )
+    }
+    then "a type's own impl and a trait's impl declaring one method are refused once" {
+        same(
+            members_twice(["src/a.av", "type X = { v: int }\n\ntrait A {\n    fn m() -> int\n}\n\nimpl X {\n    fn m() -> int { 1 }\n}\n\nimpl A for X {\n    fn m() -> int { 2 }\n}\n"]),
+            "1",
+        )
+    }
+    then "but not one generic trait's impls over two arguments" {
+        same(
+            members_twice(["src/a.av", "type X = { v: int }\n\ntrait G<T> {\n    fn m() -> int\n}\n\nimpl G<int> for X {\n    fn m() -> int { 1 }\n}\n\nimpl G<bool> for X {\n    fn m() -> int { 2 }\n}\n"]),
+            "0",
+        )
+    }
+    then "two generic traits' impls over other arguments are refused once" {
+        same(
+            members_twice(["src/a.av", "type X = { v: int }\n\ntrait G<T> {\n    fn m() -> int\n}\n\ntrait H<T> {\n    fn m() -> int\n}\n\nimpl G<int> for X {\n    fn m() -> int { 1 }\n}\n\nimpl H<bool> for X {\n    fn m() -> int { 2 }\n}\n"]),
+            "1",
+        )
+    }
+    then "two generic traits' impls over one argument are refused once" {
+        same(
+            members_twice(["src/a.av", "type X = { v: int }\n\ntrait G<T> {\n    fn m() -> int\n}\n\ntrait H<T> {\n    fn m() -> int\n}\n\nimpl G<int> for X {\n    fn m() -> int { 1 }\n}\n\nimpl H<int> for X {\n    fn m() -> int { 2 }\n}\n"]),
+            "1",
+        )
+    }
+    then "a generic trait's member beside a type's own method of its name is refused once" {
+        same(
+            members_twice(["src/a.av", "type X = { v: int }\n\ntrait G<T> {\n    fn m() -> int\n}\n\nimpl G<int> for X {\n    fn m() -> int { 1 }\n}\n\nimpl X {\n    fn m() -> int { 2 }\n}\n"]),
+            "1",
+        )
+    }
+    then "but not a type's own method beside an impl that takes a trait's default of its name" {
+        same(
+            members_twice(["src/a.av", "type X = { v: int }\n\ntrait A {\n    fn d() -> int { 2 }\n}\n\nimpl X {\n    fn d() -> int { 1 }\n}\n\nimpl A for X {}\n"]),
+            "0",
+        )
+    }
+    then "but not two impls each for an instance of its own" {
+        same(
+            members_twice(["src/a.av", "type X<T> = { v: T }\n\nimpl X<string> {\n    fn m() -> int { 1 }\n}\n\nimpl X<bool> {\n    fn m() -> int { 2 }\n}\n"]),
+            "0",
+        )
+    }
+}
+
+spec "declarations — a type's member, across modules" {
+    then "an impl in another module of the type a module exports is refused where it declares the member again" {
+        same(
+            members_twice(
+                [
+                    "src/a.av",
+                    "export type X = { v: int }\n\nimpl X {\n    fn m() -> int { 1 }\n}\n",
+                    "src/sub/b.av",
+                    "use a.{X}\n\nimpl X {\n    fn m() -> int { 2 }\n}\n",
+                ],
+            ),
+            "1",
+        )
+    }
+}

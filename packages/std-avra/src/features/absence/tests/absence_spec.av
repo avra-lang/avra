@@ -1,0 +1,131 @@
+// What is asked of a value that is always absent, or never is, is warned of and refuses nothing; a value that only may be
+// absent is not named.
+use @std.test.{same}
+use items.{AvraVoice}
+use laws.{AvraTypedFile as JudgedFile, avra_warnings}
+use tests.prelude_support.{prelude_built}
+use types.{typed_in}
+
+/// What `text` is refused for, then what it is warned of: each its kind at the text it stands at.
+fn told(text: string) -> string {
+    let t = typed_in(text)
+    let shown = (from: int, to: int, v: AvraVoice) -> "${v.kind?.word ?? v.said} ${text.substring(from, to)}"
+    "${t.mistyped().map(shown(it.span.from, it.span.to, it.voice)).join(", ")}|${t.warned(avra_warnings()).map(shown(it.span.from, it.span.to, it.voice)).join(", ")}"
+}
+
+spec "absence — the nine the old compiler refused" {
+    then "a `??`, whatever stands to its right" { same(told("fn f() -> int { null ?? 1 }"), "|absence.coalesced null") }
+    then "a `!` over a name" { same(told("fn h() -> int {\n    let n = null\n    n!\n}"), "|absence.forced n") }
+    then "a `?` over a name" { same(told("fn f() -> int? {\n    let n = null\n    n?\n}"), "|absence.tried n") }
+    then "both sides of an `==`" { same(told("fn f() -> bool { null == null }"), "|absence.compared null") }
+    then "a value of a type that is never absent" { same(told("fn f(n: int) -> bool { n == null }"), "|absence.never n") }
+    then "a `let v?`" {
+        same(
+            told("fn f() -> int {\n    let v? = null else { return 0 }\n    v\n}"),
+            "|absence.bound null",
+        )
+    }
+    then "a `match` one of whose arms binds" {
+        same(
+            told("fn f() -> int {\n    match null {\n        v? -> 1\n        null -> 2\n    }\n}"),
+            "|absence.bound null",
+        )
+    }
+}
+
+spec "absence — a `??` over a value of no known type" {
+    then "one name on both its sides" {
+        same(told("fn f(a: int) -> int {\n    let b = nowhere(a)\n    let c = b ?? b\n    1\n}"), "|")
+    }
+    then "a call of its right side on its left" {
+        same(told("fn f(a: int) -> int {\n    let b = nowhere(a)\n    let c = nowhere(b) ?? b\n    1\n}"), "|")
+    }
+    then "a lambda's binder on both its sides, whose type nothing says" {
+        same(told("fn f() -> int {\n    let g = (x) -> x ?? x\n    1\n}"), "types.unlearned (x) -> x ?? x|")
+    }
+    then "a part of its right side on its left" {
+        same(told("fn f(a: int) -> int {\n    let b = nowhere(a)\n    let c = b.args().first() ?? b.args()[0]\n    1\n}"), "|")
+    }
+}
+
+spec "absence — what is always absent" {
+    then "through parentheses, and one name after another" {
+        same(
+            told("fn f() -> int {\n    let a = (null)\n    let b = a\n    b ?? 1\n}"),
+            "|absence.coalesced b",
+        )
+    }
+    then "a name over a type that is never absent, never is" { same(told("type Count = int\nfn f(n: Count) -> bool { n == null }"), "|absence.never n") }
+    then "on either side of a `!=`" { same(told("fn f(n: string) -> bool { null != n }"), "|absence.never n") }
+}
+
+spec "absence — what only may be absent is not named" {
+    then "a nullable a parameter gives" { same(told("fn f(n: int?) -> int { if n == null { 0 } else { n! + (n ?? 1) } }"), "|") }
+    then "a `mut` that starts absent" { same(told("fn f() -> int {\n    mut n: int? = null\n    n = 2\n    n!\n}"), "|") }
+    then "a type parameter, which a nullable may fill" { same(told("fn f<T>(x: T) -> bool { x == null }"), "|") }
+    then "a name over a nullable, through one name or several" {
+        same(
+            told(
+                "type Maybe = string?\ntype Named = Maybe\nfn f(m: Maybe, n: Named) -> bool { m == null || n != null }",
+            ),
+            "|",
+        )
+    }
+    then "a name over a type parameter's nullable" { same(told("type Of<T> = T?\nfn f(m: Of<int>) -> bool { m == null }"), "|") }
+    then "a value beside one that is absent" { same(told("fn f(n: int?) -> int { n ?? null ?? 1 }"), "|") }
+    then "a name of its own in an inner block" {
+        same(
+            told(
+                "fn f(m: int?) -> int {\n    let n: int? = null\n    let k = () -> {\n        let n = m\n        n ?? 1\n    }\n    k()\n}",
+            ),
+            "|",
+        )
+    }
+    then "a `match` that binds nothing" {
+        same(
+            told("fn f() -> int {\n    match null {\n        null -> 2\n        _ -> 1\n    }\n}"),
+            "|",
+        )
+    }
+}
+
+/// What the lowering of `body`, a fn's over the `state` `n` its lambda `clear` empties, is refused for.
+fn stale(body: string) -> string {
+    let text = "type Kept = { state n: int? }\nimpl Kept { fn clear() { self.n = null } }\nfn f(a: Kept, b: Kept) -> int {\n    state n: int? = 4\n    let clear = () -> { n = null }\n    ${body}\n}\nf(Kept { n: 1 }, Kept { n: 2 })"
+    prelude_built(text)
+        .refused
+        .map((r) -> "${r.voice.kind?.word ?? r.voice.said} ${text.substring(r.span.from, r.span.to)}")
+        .join(", ")
+}
+
+spec "absence — what a test found present in a `state` holds until other code runs" {
+    then "read at once, it is there" { same(stale("if n != null { n + 1 } else { 0 }"), "") }
+    then "a call run between ends it" {
+        same(
+            stale("if n != null {\n        clear()\n        n + 1\n    } else { 0 }"),
+            "nullable.written n",
+        )
+    }
+    then "in the operand before it too" {
+        same(
+            stale("if n != null { [1].map((i) -> i).length + n } else { 0 }"),
+            "nullable.written n",
+        )
+    }
+    then "a field its record shares, written through another name" {
+        same(
+            stale("if a.n != null {\n        b.clear()\n        a.n + 1\n    } else { 0 }"),
+            "nullable.written a.n",
+        )
+    }
+    then "a lambda's body, which runs whenever it is called, holds none of it" {
+        same(
+            stale(
+                "if n != null {\n        let later = () -> n + 1\n        later()\n    } else { 0 }",
+            ),
+            "nullable.written n",
+        )
+    }
+    then "held under a name first, it stays" { same(stale("let held? = n else { return 0 }\n    clear()\n    held + 1"), "") }
+    then "tested again after, it is there again" { same(stale("if n == null { return 0 }\n    clear()\n    if n != null { n } else { 1 }"), "") }
+}

@@ -1,0 +1,73 @@
+//! THE FILES MAPPED: each blob's own file this process reads where it lies, mapped once however often it is read, and let go
+//! once nothing reads it. Every view into one holds the box kept beside it here, as a view of octets in memory holds
+//! theirs, so who reads a file is who holds its box.
+//!
+//! HOW MANY HOLD A BOX IS COMPARED, NEVER KNOWN: a look counts the table's own hold, and whatever it takes to look. So a box
+//! nobody reads is put in the table for each look and counted as the others are, and a file whose box counts no more than
+//! that one's is read by nobody. A look is taken as twice as many stand as were read when last looked, or `LEAST_MAPPED`: what
+//! stands is bounded by what is read, and each file mapped pays for a look at two.
+use @std.engine.hash.{EngineHash, hash_of_words}
+
+/// A blob's own file: the directory of the store it lies in, and the blob.
+type EngineMappedAt = { dir: string, of: EngineHash }
+
+/// Where a file is mapped, how long it is, and the box each view into it holds.
+type EngineMapped = { at: ptr, length: int, box: Bytes }
+
+/// How many files stand mapped before those nobody reads are looked for.
+const LEAST_MAPPED: int = 64
+
+/// Where the box nobody reads stands: no store lies in no directory.
+fn nobody() -> EngineMappedAt { EngineMappedAt { dir: "", of: hash_of_words(0, 0) } }
+
+once fn files_mapped() -> Cell<Map<EngineMappedAt, EngineMapped>> { Cell.new({}) }
+
+/// How many may stand before the next look.
+once fn files_most() -> Cell<List<int>> { Cell.new([LEAST_MAPPED]) }
+
+/// How many files this process has mapped, each read by something or not yet let go.
+fn mapped_count() -> int { files_mapped().get().length }
+
+/// The file `at`, `length` octets long, mapped by `opened` where it does not stand; none where it cannot be.
+fn file_mapped(at: EngineMappedAt, length: int, opened: fn() -> ptr?) -> EngineMapped? {
+    let standing = files_mapped().get().get(at)
+    if standing != null { return standing }
+    if mapped_count() >= files_most().get()[0] { unread_let_go() }
+    let laid? = opened() else { return null }
+    let made = EngineMapped { at: laid, length: length, box: avra_bytes_with_room(0) }
+    files_mapped().put(at, made)
+    made
+}
+
+/// The file `at` looked for anew by who reads it next. Its mapping stands: a view may lie in it.
+fn file_unread(at: EngineMappedAt) { files_mapped().set(files_mapped().get().filter((e) -> e.key != at)) }
+
+/// Each file nobody reads let go.
+fn unread_let_go() {
+    let nobody = nobody()
+    nobody_put(nobody)
+    let holds = held_by()
+    let least = holds.get(nobody)!
+    let gone = files_mapped().get().filter((e) -> holds.get(e.key)! <= least)
+    files_mapped().set(files_mapped().get().filter((e) -> !gone.has(e.key)))
+    for at, m in gone { if at != nobody { avra_engine_file_let_go(m.at, m.length) } }
+    files_most().set([[mapped_count() * 2, LEAST_MAPPED].max()!])
+}
+
+/// A box nobody reads put among them, as `at`.
+fn nobody_put(at: EngineMappedAt) {
+    let box = avra_bytes_with_room(0)
+    files_mapped().put(at, EngineMapped { at: avra_engine_base(box), length: 0, box: box })
+}
+
+/// How many hold the box of each file, one look at each, all alike.
+fn held_by() -> Map<EngineMappedAt, int> {
+    mut out: Map<EngineMappedAt, int> = {}
+    for at, m in files_mapped().get() { out.set(at, avra_engine_box_held(m.box)) }
+    out
+}
+
+extern fn avra_bytes_with_room(n: int) -> Bytes
+extern fn avra_engine_base(b: Bytes) -> ptr
+extern fn avra_engine_box_held(b: Bytes) -> int
+extern fn avra_engine_file_let_go(at: ptr, n: int)

@@ -1,0 +1,467 @@
+//! `select`: THE SCAN CHOOSES, THE PARK ONLY WAKES. Each arm's guard, then its head, is read once, in written order — a
+//! false guard reads no head. Then one loop: a scan begins, the arms are asked top to bottom, and the first that is ready
+//! is taken — its names bound, its body run, the loop left. With none ready an `else` lets the world run and answers;
+//! without one every live arm is filed and the task rests, and what wakes it is only a hint: the next turn scans again.
+use @std.ir.{BoxKind, Ins, Layout, Operation, Reg}
+use @std.syntax.{NULLABLE, SyntaxLowered, SyntaxType, made_type}
+use avra.{AvraPostfix, AvraSel_arm, AvraStep}
+use items.{AvraVoice, avra_shown}
+use field_reads.{AvraLowering as FieldsLowering}
+use layouts.{LIST, avra_layout}
+use tasks_held.{AvraLaying as TasksLaying}
+use lowers.{AvraLowering, AvraSubject, lowering, rows}
+use types.{INSTANT, INTERVAL, SUPPLY, TAKEN, unwaited}
+use features.select.voices.{SELECT_ONLY_CATCHALL, SELECT_TWO_CATCHALLS, SELECT_UNWAITABLE}
+
+/// What an arm waits on, as the scan reads it.
+enum Waits {
+    /// A task: ready once it ended.
+    Task
+    /// A list of tasks: ready once a member answered, the first to answer taken.
+    Tasks
+    /// A `Source`: ready once it holds an item.
+    Source
+    /// A `Source`'s `.ended`: ready once it can hand over no more.
+    Ended
+    /// A `Deadline`: ready once the clock passed it.
+    Timer
+}
+
+/// One waiting arm, read for the scan: its place, what it waits on and its type, its guard's answer where one is
+/// written, the cell a list arm leaves its pick in, its binder nodes and its body.
+type Waiting = {
+    at: int,
+    node: int,
+    head: Reg,
+    ty: SyntaxType,
+    live: Reg?,
+    pick: Reg?,
+    index: int?,
+    bound: int?,
+    body: int,
+    kind: Waits,
+}
+
+/// A `select` laid out for its loop: its waiting arms in written order, the `else` body where one stands, and the cell
+/// its answer is kept in, none where it answers nothing.
+type Scanning = { e: int, waits: List<Waiting>, other: int?, answer: Reg?, l: Layout, t: SyntaxType, fair: bool }
+
+/// An `.ended` head: its postfix path, and the node whose value is the supply the path reads.
+type EndedHead = { path: AvraPostfix, subject: int }
+
+/// The heads, then the loop, then the answer the taken arm left.
+@lowering
+@rows("avra_wait_enter", "avra_wait_rest", "avra_fiber_yield", "avra_task_join")
+fn selected(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let fair = !cx.nodes(args[0]).is_empty()
+    let arms = cx.nodes(args[1])
+    let tree = cx.file.meant.tree
+    let views = arms.map((a) -> AvraSel_arm { tree: tree, at: a })
+    let others = [v.body()!.at for v in views if v.otherwise() != null || v.always() != null]
+    if others.length > 1 { return cx.refuse(e, two_catchalls()) }
+    let waits = [j for j, v in views if v.otherwise() == null && v.always() == null]
+        .filter_map((j) -> cx.waiting(e, views[j], j))
+    if waits.length + others.length != arms.length { return null }
+    if waits.is_empty() && others.length > 0 { return cx.refuse(e, only_catchall()) }
+    let l = cx.answered_in(e)
+    let answer = if l is .Void { null } else { cx.minted(l, (r) -> Ins.Alloca(r)) }
+    if answer != null { cx.ins.push(Ins.Store(answer!, cx.zero(l))) }
+    let s = Scanning {
+        e: e,
+        waits: waits,
+        other: others.first(),
+        answer: answer,
+        l: l,
+        t: cx.type_of(e),
+        fair: fair,
+    }
+    cx.loop_start()
+    cx.ins.push(Ins.LoopCond(cx.truth(true)))
+    let site = cx.spelled_const(SITE)
+    cx.parked(e, cx.row_called("avra_wait_enter", [site], Layout.Word))
+    if fair { cx.scanned_fair(s) } else { cx.scanned_from(s, 0) }
+    cx.loop_end()
+    cx.answered_by(l, answer)
+}
+
+impl AvraLowering {
+    /// The arm `v`, the `j`th, read for the scan: its guard, then its head, lowered here once; none, refused, for a head
+    /// that is none of what an arm waits on.
+    fn waiting(e: int, v: AvraSel_arm, j: int) -> Waiting? {
+        let head? = v.head() else { return null }
+        let body? = v.body() else { return null }
+        let ended = self.ended_head(head.at)
+        let node = ended?.subject ?? head.at
+        let ty = self.type_of(node)
+        let kind? = (if ended != null { if self.type_marked(ty, SUPPLY) { Waits.Ended } else { null } } else { self.waits_of(ty) }) else {
+            return self.unwaiting(head.at, unwaitable(ty))
+        }
+        let hands_over = match kind {
+            .Task or .Tasks or .Source -> true,
+            .Ended or .Timer -> false,
+        }
+        if !hands_over && v.bound() != null { return self.unwaiting(head.at, unwaited(self.text_of(head.at))) }
+        let guard = v.guard()
+        let live = match guard {
+            g? -> self.lowered(g.at)
+            null -> null
+        }
+        if guard != null && live == null { return null }
+        let read? = (if ended != null { self.guarded_prefix(ended!, ty, live) } else { self.guarded_read(node, ty, live) }) else {
+            return null
+        }
+        let instant = if kind is .Timer { self.instant_of(node, read, ty) } else { read }
+        if instant == null { return null }
+        Waiting {
+            at: j,
+            node: node,
+            head: instant!,
+            ty: ty,
+            live: live,
+            pick: if kind is .Tasks { self.cell_of(Layout.Word, self.word(0 - 1)) } else { null },
+            index: v.index()?.at,
+            bound: v.bound()?.at,
+            body: body.at,
+            kind: kind,
+        }
+    }
+
+    /// The `Source` an `.ended` head reads, where the head is written so — however many steps lead to `.ended`.
+    fn ended_head(head: int) -> EndedHead? {
+        let path? = self.postfix_under(head) else { return null }
+        let root? = path.primary() else { return null }
+        let steps = path.step()
+        if steps.is_empty() { return null }
+        let last = AvraStep { tree: self.file.meant.tree, at: steps[steps.length - 1].at }
+        let named? = last.named() else { return null }
+        if last.dot() == null || named.written() != ENDED { return null }
+        let subject = if steps.length == 1 { root.at } else { steps[steps.length - 2].at }
+        EndedHead { path: path, subject: subject }
+    }
+
+    /// The supply an `.ended` head reads, lowered under the guard `live`: a false guard reads none.
+    fn guarded_prefix(ended: EndedHead, ty: SyntaxType, live: Reg?) -> Reg? {
+        let l? = avra_layout(ty, self.laying) else { return self.unlaid_at(ended.subject, ty) }
+        let open? = live else { return self.prefix_read(ended.path) }
+        self.chosen(l, open, (x) -> x.prefix_read(ended.path), (x) -> x.zero(l))
+    }
+
+    /// The value a path's steps read, stopping before its last: each step lowered on the value before it.
+    fn prefix_read(path: AvraPostfix) -> Reg? {
+        let root? = path.primary() else { return null }
+        let steps = path.step().map(it.at)
+        let first? = self.lowered(root.at) else { return null }
+        mut at = AvraSubject { node: self.referred(root.at), held: first }
+        for s in steps.take(steps.length - 1) {
+            let v? = (self with { subject: at }).lowered(s) else { return null }
+            at = AvraSubject { node: s, held: v }
+        }
+        at.held
+    }
+
+    /// What an arm of type `ty` waits on, by its declaration: none where it waits on nothing an arm reads.
+    fn waits_of(ty: SyntaxType) -> Waits? {
+        let read = self.shape_seen(ty)
+        let many = self.laying.tasks_held(ty)
+        if many == false && !read.nullable() { return Waits.Task }
+        if many == true && read.head() == LIST { return Waits.Tasks }
+        if self.type_marked(ty, SUPPLY) { return Waits.Source }
+        if self.type_marked(ty, INSTANT) || self.type_marked(ty, INTERVAL) { return Waits.Timer }
+        null
+    }
+
+    /// The instant a timer arm waits for: an `@instant`'s `at`, or an `@interval`'s `span` from now, the `select`
+    /// being entered.
+    fn instant_of(node: int, read: Reg, ty: SyntaxType) -> Reg? {
+        if !self.type_marked(ty, INTERVAL) { return self.field_read(node, read, ty, AT, Layout.Word) }
+        let ns? = self.field_read(node, read, ty, SPAN, Layout.Word) else { return null }
+        let now? = self.row_called("avra_now_ns", [], Layout.Word) else { return null }
+        self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Add, now, ns))
+    }
+
+    /// The chain `n` stands for, through the nodes that hold one child alone.
+    fn postfix_under(n: int) -> AvraPostfix? {
+        let tree = self.file.meant.tree
+        let path = AvraPostfix { tree: tree, at: n }
+        if path.primary() != null { return path }
+        let kids = tree.children(n)
+        if kids.length != 1 { return null }
+        self.postfix_under(kids[0])
+    }
+
+    /// The head `node`, of `ty`, read under the guard `live`: a false guard reads none.
+    fn guarded_read(node: int, ty: SyntaxType, live: Reg?) -> Reg? {
+        let l? = avra_layout(ty, self.laying) else { return self.unlaid_at(node, ty) }
+        let open? = live else { return self.lowered(node) }
+        self.chosen(l, open, (x) -> x.lowered(node), (x) -> x.zero(l))
+    }
+
+    /// No arm: `voice` said at `at`.
+    fn unwaiting(at: int, voice: AvraVoice) -> Waiting? {
+        let _ = self.refuse(at, voice)
+        null
+    }
+
+    /// After a row that parks, the unwind it may have heard is tested.
+    fn parked(e: int, r: Reg?) { let _ = self.tested_after(e, true, WAITS, r) }
+
+    /// A cell of layout `l` seeded with `v`.
+    fn cell_of(l: Layout, v: Reg) -> Reg {
+        let c = self.minted(l, (r) -> Ins.Alloca(r))
+        self.ins.push(Ins.Store(c, v))
+        c
+    }
+
+    /// A fair turn: its scan starts at a fresh stamp's place among the arms, wraps to the first arms, and the next
+    /// turn starts one place further on.
+    fn scanned_fair(s: Scanning) {
+        let stamp = self.row_called("avra_stamp_next", [], Layout.Word) ?? self.word(0)
+        let count = self.word(s.waits.length)
+        let start = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Mod, stamp, count))
+        self.scanned_fair_pass(s, start, 0, true)
+    }
+
+    /// The fair scan's first pass takes the arms at or after `start`, the second those before it: together the
+    /// written order from `start` around.
+    fn scanned_fair_pass(s: Scanning, start: Reg, j: int, first: bool) {
+        if j >= s.waits.length {
+            if first { self.scanned_fair_pass(s, start, 0, false) } else { self.none_ready(s) }
+            return
+        }
+        let w = s.waits[j]
+        let mine = self.word(j)
+        let in_pass = self
+            .minted(
+                Layout.Truth,
+                (r) -> Ins.Bin(r, if first { Operation.Ge } else { Operation.Lt }, mine, start),
+            )
+        let here = self.chosen(Layout.Truth, in_pass, (x) -> x.arm_ready(w), (x) -> x.truth(false))
+        self
+            .void_region(here, (x) -> x.arm_taken(s, w), (x) -> x.scanned_fair_pass(s, start, j + 1, first))
+    }
+
+    /// THE SCAN, from arm `j` down: the first ready arm taken; past the last, nothing was.
+    fn scanned_from(s: Scanning, j: int) {
+        if j >= s.waits.length {
+            self.none_ready(s)
+            return
+        }
+        let w = s.waits[j]
+        self
+            .void_region(self.arm_ready(w), (x) -> x.arm_taken(s, w), (x) -> x.scanned_from(s, j + 1))
+    }
+
+    /// Whether the arm `w` may be taken: it is live, and what it waits on is ready.
+    fn arm_ready(w: Waiting) -> Reg {
+        let open? = w.live else { return self.fired(w) }
+        self.chosen(Layout.Truth, open, (x) -> x.fired(w), (x) -> x.truth(false))
+    }
+
+    /// A task is ready once it ended, a list once a member answered, a supply once it holds an item, an `.ended` arm once
+    /// its supply ended, an instant once the clock passed it.
+    fn fired(w: Waiting) -> Reg {
+        match w.kind {
+            .Task -> self.nonzero(self.row_called("avra_task_done", [w.head], Layout.Word)!),
+            .Tasks -> self.first_answered(w),
+            .Source -> self.supplied(w, READY, [], Layout.Truth) ?? self.truth(false),
+            .Ended -> self.supplied(w, ENDED, [], Layout.Truth) ?? self.truth(false),
+            .Timer -> self.nonzero(self.row_called("avra_time_since", [w.head], Layout.Word)!),
+        }
+    }
+
+    /// Whether `r` is no zero word.
+    fn nonzero(r: Reg) -> Reg {
+        let none = self.word(0)
+        self.minted(Layout.Truth, (t) -> Ins.Bin(t, Operation.Ne, r, none))
+    }
+
+    /// A LIST ARM FIRES FOR THE MEMBER THAT ANSWERED FIRST — the least stamp, never the lowest index; a member still
+    /// running, or cancelled, reads no stamp. The pick is left in its cell: the member's index, or -1.
+    fn first_answered(w: Waiting) -> Reg {
+        let pick = w.pick!
+        self.ins.push(Ins.Store(pick, self.word(0 - 1)))
+        let least = self.cell_of(Layout.Word, self.word(0))
+        let el? = avra_layout(w.ty.args().first() ?? w.ty, self.laying) else { return self.truth(false) }
+        self
+            .counted(
+                self.word(0),
+                self.elements_in(w.head, el),
+                (cx, at, _end) -> {
+                    let member = cx.element_within(w.node, w.head, at, el, unwaitable(w.ty)) ?? cx
+                        .word(0)
+                    let since = cx.row_called("avra_task_since", [member], Layout.Word)!
+                    let seen = cx.minted(Layout.Word, (r) -> Ins.Load(r, least))
+                    cx
+                        .void_when(
+                            cx.earlier(since, seen),
+                            (inner) -> {
+                                inner.ins.push(Ins.Store(least, since))
+                                inner.ins.push(Ins.Store(pick, at))
+                            },
+                        )
+                },
+            )
+        let picked = self.minted(Layout.Word, (r) -> Ins.Load(r, pick))
+        let floor = self.word(0)
+        self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, picked, floor))
+    }
+
+    /// Whether the stamp `since` is an answer's, and before `least`, the least seen so far — zero where none is.
+    fn earlier(since: Reg, least: Reg) -> Reg {
+        self
+            .chosen(
+                Layout.Truth,
+                self.nonzero(since),
+                (x) -> {
+                    let none = x.word(0)
+                    let first = x.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, least, none))
+                    x
+                        .chosen(
+                            Layout.Truth,
+                            first,
+                            (y) -> y.truth(true),
+                            (y) -> y
+                                .minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Lt, since, least)),
+                        )
+                },
+                (x) -> x.truth(false),
+            )
+    }
+
+    /// The verb `name` of the supply `w` reads, called with `xs`: a supply's verbs are values on its record.
+    fn supplied(w: Waiting, name: string, xs: List<Reg>, l: Layout) -> Reg? {
+        let f? = self.field_read(w.node, w.head, w.ty, name, Layout.Boxed(BoxKind.Closure)) else { return null }
+        self.applied(w.node, f, xs, l)
+    }
+
+    /// The ready arm `w` taken: its names bound — its task joined, for a list the member the scan picked, for a supply
+    /// what `taken` hands over — its body run as the answer, and the loop left.
+    fn arm_taken(s: Scanning, w: Waiting) {
+        match w.kind {
+            .Task -> self.bound_to(w.bound, self.awaited(w.node, w.head, self.binder_layout(w.bound))),
+            .Tasks -> {
+                let at = self.minted(Layout.Word, (r) -> Ins.Load(r, w.pick!))
+                let el? = avra_layout(w.ty.args().first() ?? w.ty, self.laying) else { return }
+                let member = self.element_within(w.node, w.head, at, el, unwaitable(w.ty))
+                self.bound_to(w.index, at)
+                if member != null {
+                    self
+                        .bound_to(w.bound, self.awaited(w.node, member!, self.binder_layout(w.bound)))
+                }
+            },
+            .Source -> {
+                let l = self.binder_layout(w.bound)
+                let item_ty = match w.bound {
+                    b? -> self.type_of(b)
+                    null -> w.ty.args().first() ?? w.ty
+                }
+                let held? = avra_layout(made_type(NULLABLE, [item_ty]), self.laying) else { return }
+                let item = self.supplied(w, TAKEN, [], held)
+                if item != null && w.bound != null { self.bound_to(w.bound, self.insisted(w.node, item!, l)) }
+            },
+            .Ended or .Timer -> self.bound_to(w.bound, null),
+        }
+        self.left(s, w.body)
+    }
+
+    /// The layout the binder `d` is read in; nothing where none is written.
+    fn binder_layout(d: int?) -> Layout {
+        let at? = d else { return Layout.Void }
+        avra_layout(self.type_of(at), self.laying) ?? Layout.Void
+    }
+
+    /// The binder `d`, where one is written, bound to `r`.
+    fn bound_to(d: int?, r: Reg?) {
+        let at? = d else { return }
+        let v? = r else { return }
+        self.bound.put(at, v)
+    }
+
+    /// Nothing ready: an `else` lets the world run, then answers; with none, every live arm is filed and the task rests
+    /// until one may be.
+    fn none_ready(s: Scanning) {
+        let other? = s.other else { return self.all_filed(s) }
+        self.parked(s.e, self.row_called("avra_fiber_yield", [], Layout.Void))
+        self.left(s, other)
+    }
+
+    /// Every live arm filed, then the task at rest.
+    fn all_filed(s: Scanning) {
+        for w in s.waits {
+            let open = w.live
+            if open == null { self.arm_filed(w) } else { self.void_when(open!, (x) -> x.arm_filed(w)) }
+        }
+        self.parked(s.e, self.row_called("avra_wait_rest", [], Layout.Word))
+    }
+
+    /// What the arm `w` waits on, filed under its place: its task, each member still running, a supply's OWN wake
+    /// through `arm`, or its instant.
+    fn arm_filed(w: Waiting) {
+        let place = self.word(w.at)
+        match w.kind {
+            .Task -> {
+                let _ = self
+                    .row_called("avra_wait_task", [w.head, place, self.word(0)], Layout.Void)
+            },
+            .Source or .Ended -> { let _ = self.supplied(w, ARM, [place], Layout.Void) },
+            .Timer -> {
+                let _ = self
+                    .row_called("avra_wait_until", [w.head, place, self.word(0)], Layout.Void)
+            },
+            .Tasks -> {
+                let el? = avra_layout(w.ty.args().first() ?? w.ty, self.laying) else { return }
+                self
+                    .counted(
+                        self.word(0),
+                        self.elements_in(w.head, el),
+                        (cx, at, _end) -> {
+                            let member = cx.element_within(w.node, w.head, at, el, unwaitable(w.ty)) ?? cx
+                                .word(0)
+                            let done = cx.row_called("avra_task_done", [member], Layout.Word)!
+                            let zero = cx.word(0)
+                            let runs = cx
+                                .minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, done, zero))
+                            cx
+                                .void_when(
+                                    runs,
+                                    (inner) -> {
+                                        let _ = inner
+                                            .row_called("avra_wait_task", [member, place, at], Layout.Void)
+                                    },
+                                )
+                        },
+                    )
+            },
+        }
+    }
+
+    /// The body `body` run as the `select`'s answer, and the loop left.
+    fn left(s: Scanning, body: int) {
+        let v = self.arm(SyntaxLowered.Nodes([body]), s.l, s.t)
+        if s.answer != null && !(s.l is .Void) { self.ins.push(Ins.Store(s.answer!, v)) }
+        self.ins.push(Ins.LoopJump(0, false))
+    }
+}
+
+/// A supply's verbs, by the names its record gives them.
+const READY: string = "ready"
+const ARM: string = "arm"
+const ENDED: string = "ended"
+
+/// A timer's fields, by the names its record gives them.
+const AT: string = "at"
+const SPAN: string = "span"
+
+/// What a `select` does where it parks.
+const WAITS: string = "waits in a `select`"
+
+/// What a task resting in a `select` says it waits on.
+const SITE: string = "select"
+
+// ── Voices ──────────────────────────────────────────────────────
+
+fn two_catchalls() -> AvraVoice { SELECT_TWO_CATCHALLS.said({}) }
+
+fn only_catchall() -> AvraVoice { SELECT_ONLY_CATCHALL.said({}) }
+
+fn unwaitable(t: SyntaxType) -> AvraVoice { SELECT_UNWAITABLE.said({"t": avra_shown(t)}) }

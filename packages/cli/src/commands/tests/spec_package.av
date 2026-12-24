@@ -1,0 +1,139 @@
+// A package of specs on disk, and the processes that run it one after another: what each run cost, counted. No time is
+// judged here; a count says what a time hides.
+use @std.avrac.compiler.place.{Place}
+use @std.io.{make_dirs, removed_tree, text_at, this_process, write_text}
+use @std.path.{dir_of}
+use @std.test.{Child}
+use commands.{Cost, Runner, SpecProgram, Specs, SpecsRan}
+
+extern fn chmod(path: string, mode: int) -> int
+extern fn setenv(name: string, value: string, over: i32) -> i32
+
+/// What this process makes, kept apart from all the machine has: what it counts is its own.
+fn apart() { let _ = setenv("AVRA_CACHE_DIR", "${run_base()}-cache", 1) }
+
+/// No room for anything kept: what a run doesn't use is let go.
+fn room_for_none() { let _ = setenv("AVRA_OBJ_MAX_BYTES", "1", 1) }
+
+/// What every package this process puts on disk stands under.
+fn run_base() -> string { "/tmp/avra-spec-run/${this_process()}" }
+
+/// A package in a directory of its own.
+type Package = { root: string, seed: int }
+
+/// A runner that runs nothing: each file tells what it was asked for, and a word of the run's own; a file of `hushed`
+/// tells nothing, as a run that ended before its cases did.
+type Asked = { word: string, hushed: List<string> = [] }
+
+impl Runner for Asked {
+    fn run(_program: SpecProgram, paths: List<List<string>>) -> Map<string, string>? {
+        mut told: Map<string, string> = {}
+        for p in paths { if !self.hushed.contains(p[0]) { told.set(p[0], "${self.word} ${p.join(">")}") } }
+        told
+    }
+
+    fn same(a: string, b: string) -> bool { a == b }
+}
+
+impl Package {
+    /// A package of `n` files of specs, each over a module of its own, and one that reads the clock; what it says is
+    /// this process's and `seed`'s alone, so nothing another made answers for it.
+    static fn made(name: string, n: int, seed: int = 0) -> Package {
+        apart()
+        let p = Package { root: "${run_base()}-${name}", seed: seed }
+        p.writes("avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n")
+        for k in 0..n {
+            p
+                .writes(
+                    "src/m${k}/m${k}.av",
+                    "export fn f${k}() -> int { ${k} + (${this_process()} - ${this_process()}) * ${seed} }\n",
+                )
+            p
+                .writes(
+                    "src/tests/a${k}_spec.av",
+                    "use m${k}.{f${k}}\n\nspec \"a${k}\" {\n    then \"one\" { f${k}() == ${k} }\n}\n",
+                )
+        }
+        p
+            .writes(
+                "src/tests/clock_spec.av",
+                "extern fn avra_now_ns() -> int\nspec \"clock\" { then \"ticks\" { avra_now_ns() > 0 } }\n",
+            )
+        p
+    }
+
+    fn writes(path: string, text: string) {
+        let at = "${self.root}/${path}"
+        let _ = make_dirs(dir_of(at))
+        let _ = write_text(at, text)
+    }
+
+    /// `path` with `from` replaced by `to`, where it stands.
+    fn edits(path: string, from: string, to: string) {
+        let text? = text_at("${self.root}/${path}") else { return }
+        self.writes(path, text.replace(from, to))
+    }
+
+    /// The C compiler a run asks, from here on one that says it was run.
+    fn listens() {
+        self
+            .writes("cc", "#!/bin/sh\necho ran >> ${self.root}/cc.log\nexec /usr/bin/clang \"\$@\"\n")
+        let _ = setenv("CC", "${self.root}/cc", 1)
+        let _ = chmod("${self.root}/cc", 493)
+    }
+
+    /// How often it was run since it was last asked.
+    fn heard() -> int {
+        let said? = text_at("${self.root}/cc.log") else { return 0 }
+        self.writes("cc.log", "")
+        said.split("\n").length
+    }
+
+    /// One case, edited to say what it said: what no other process has made.
+    fn edits_a_case() { self.edits("src/tests/a1_spec.av", "== 1", "== 1 + 0 * ${this_process() * 10 + self.seed}") }
+
+    /// What one process's run came to, its files those that answer `takes`.
+    fn run(
+        word: string = "run",
+        prove: bool = false,
+        files: List<string> = [],
+        paths: List<List<string>> = [],
+        hushed: List<string> = [],
+    ) -> SpecsRan {
+        let specs = match Specs.opened(Place { dir: self.root }.package()!) {
+            .Ok(s) -> s,
+            .Err(_) -> { return broken() },
+        }
+        let ran = match specs
+            .run(
+                if files.is_empty() { specs.files() } else { files },
+                paths,
+                prove,
+                Asked { word: word, hushed: hushed },
+            ) { .Ok(r) -> r, .Err(_) -> broken() }
+        specs.closed()
+        ran
+    }
+
+    /// A run in a process of its own, as a command is.
+    fn run_apart() { let _ = Child.forked(() -> Child.tell(cost_line(self.cost()))).ended() }
+
+    fn cost() -> Cost { self.run().cost }
+
+    fn gone() {
+        let _ = removed_tree(self.root)
+        let _ = removed_tree("${run_base()}-cache")
+    }
+}
+
+fn broken() -> SpecsRan {
+    SpecsRan {
+        runs: [],
+        unproved: [],
+        cost: Cost { worked: -1, compiled: -1, linked: -1, ran: -1 },
+    }
+}
+
+/// A cost in a line, the answers it worked out apart.
+fn cost_line(c: Cost) -> string { "compiled ${c.compiled}, linked ${c.linked}, ran ${c.ran}" }
+

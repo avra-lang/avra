@@ -1,0 +1,68 @@
+// A type that says little of itself — a record of no fields, an enum of one bare variant, a trait of no members — is
+// still declared: another package that imports it reads it, as it reads one with fields.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraPackage, AvraSources}
+
+/// `@x.bare`: each kind of type that may stand with no fields, members or parameters, and one of one field beside them.
+const BARE_LIB: string = "export type Empty = {}\n\nexport type One = { n: int }\n\nexport enum Lone {\n    Only\n}\n\nexport trait Marker {}\n\nexport type Held<P> = { n: int, held: P }\n"
+
+/// What the program `main` of `app` lowers and refuses where it imports `@x.bare`.
+fn over_bare(main: string) -> string {
+    ctx.engine.buffered(EnginePlace.Package("@x.bare").at("src/bare.av"), BARE_LIB)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), main)
+    AvraPackage { name: "@x.bare" }.list(AvraSources { root: "src", paths: ["src/bare.av"] })
+    APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    units_shown(APP.program("src/main.av"))
+}
+
+spec "program — a type of another package that declares little" {
+    then "a record of no fields is made, alone and where a generic record holds it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            over_bare(
+                "use @x.bare.{Empty, Held}\n\nfn alone() -> Empty { Empty {} }\n\nfn made() -> Held<Empty> { Held { n: 2, held: Empty {} } }\n\nlet a = alone()\nlet v = made().n\n",
+            ),
+            "alone@app/ made@app/ — ",
+        )
+    }
+    then "a record that holds one is made again by `with`" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            over_bare(
+                "use @x.bare.{Empty, Held}\n\nfn cut<P>(h: Held<P>) -> Held<P> { h }\n\nfn moved(h: Held<Empty>) -> Held<Empty> { cut(cut(h)) with { n: 7 } }\n\nlet v = moved(Held { n: 1, held: Empty {} }).n\n",
+            ),
+            "moved@app/ cut@app/<Empty@@x.bare/> — ",
+        )
+    }
+    then "a record of one field is made" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            over_bare(
+                "use @x.bare.{One}\n\nfn made() -> One { One { n: 1 } }\n\nlet v = made().n\n",
+            ),
+            "made@app/ — ",
+        )
+    }
+    then "an enum of one bare variant is made and matched" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            over_bare(
+                "use @x.bare.{Lone}\n\nfn told(l: Lone) -> int { match l { .Only -> 1 } }\n\nlet v = told(Lone.Only)\n",
+            ),
+            "told@app/ — ",
+        )
+    }
+    then "a trait of no members is filled, and bounds a parameter" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            over_bare(
+                "use @x.bare.{Marker}\n\ntype Mine = { n: int }\n\nimpl Marker for Mine {}\n\nfn read<T: Marker>(t: T, n: int) -> int { n }\n\nlet v = read(Mine { n: 1 }, 3)\n",
+            ),
+            "read@app/<Mine@app/> — ",
+        )
+    }
+}

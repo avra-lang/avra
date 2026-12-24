@@ -1,0 +1,283 @@
+//! VIEWS: a tree read by its language's own names. Each rule is a view type over `(tree, at)`, and each name its shape
+//! reads — a token, a rule, or a label (`key:string`) — an accessor: one entry where the shape holds at most one, every
+//! one where it repeats. Declared from the language's value, at compile time, beside the `syntax` that states it.
+use @std.meta.{Code, Decls, Directive, Named, declares}
+use @std.text.{from_codepoint}
+use shape.{SyntaxShape, labels_of}
+use syntax.{syntax}
+
+/// A name a rule's view reads by: the kinds it reads (tokens' or a rule's names), the hops to where they stand — each
+/// the kinds of an item that must stand before — and whether it reads every one, up to a child of `until`'s kinds.
+export type SyntaxSlot = { name: string, targets: List<string>, hops: List<List<string>>, many: bool, until: List<string> = [], open: bool = false, labelled: bool = false }
+
+/// A shape walked so far: the slots met, and the hops to where the walk stands.
+type SyntaxWalk = { slots: List<SyntaxSlot>, hops: List<List<string>> }
+
+/// One language's views, being declared: the kinds a child can be — the lexicon's, then the rules' past them — each
+/// rule's view type, and where the language is declared.
+type SyntaxViewing = { lang: syntax, named: SyntaxKinds, views: List<string>, site: Named }
+
+/// A language's kinds by name — the lexicon's, then the rules' past them — each keyword group's kinds, and the names
+/// each rule's shape reads, by the rule's name.
+export type SyntaxKinds = {
+    kinds: List<string>,
+    groups: Map<string, List<int>>,
+    rules_from: int,
+    labels: List<string> = [],
+    slots: Map<string, List<SyntaxSlot>> = {},
+}
+
+/// How a view reaches some children: hops then targets, each a run of kinds ended by -1, read up to a child of `until` —
+/// the first alone where it reads `one`. One read `beside` its node reads the node before it (-1) or after it (1) among
+/// its holder's, where that node is of its own rule. `sets` and `stop` are its hops and `until` as kind sets, as a read
+/// tests them.
+export type SyntaxPath = {
+    path: List<int>,
+    until: List<int>,
+    sets: List<List<int>>,
+    stop: List<int>,
+    one: bool = false,
+    label: int = -1,
+    beside: int = 0,
+}
+
+/// The path over the runs of kinds `path`, each ended by -1, read up to a child of `until`'s kinds.
+export fn path_over(path: List<int>, until: List<int>) -> SyntaxPath {
+    SyntaxPath { path: path, until: until, sets: hop_sets(path), stop: kind_set(until) }
+}
+
+impl syntax {
+    /// One view type per rule, and an accessor for each name its shape reads that names one kind of thing.
+    fn views(site: Named) -> List<Directive> {
+        let viewing = SyntaxViewing {
+            lang: self,
+            named: self.kinds_named(),
+            views: self.rules.map((r) -> "${self.name}${capitalized(r.name)}"),
+            site: site,
+        }
+        [d for r in 0..self.rules.length for d in viewing.rule_views(r)]
+    }
+
+    /// Why a view cannot read its rule by its names: a name reading a rule and anything else, which no one type answers;
+    /// or a name `written`, which every view already answers with its source.
+    fn view_refusals() -> List<string> { views_refused(self.rules.map(it.name), self.rules.map(it.shape)) }
+
+    /// Whether `slot` reads tokens alone, or one rule alone.
+    fn reads_one_kind(slot: SyntaxSlot) -> bool { reads_one(slot, self.rules.map(it.name)) }
+}
+
+impl SyntaxViewing {
+    /// The rule `r`'s view type, the source it was `written` as, and an accessor for each name its shape reads that names
+    /// one kind of thing.
+    fn rule_views(r: int) -> List<Directive> {
+        let view = self.views[r]
+        [
+            declares(
+                view,
+                self.site.at,
+                quote { export type ${view} = { tree: SyntaxTree, at: int } },
+            ),
+            declares(
+                "${view}.written",
+                self.site.at,
+                quote { impl ${view} { fn written() -> string { self.tree.text_of(self.at) } } },
+            ),
+        ]
+            .concat(
+                [self.accessor(view, s) for s in slots_of(self.lang.rules[r].shape) if self.lang.reads_one_kind(s)],
+            )
+    }
+
+    /// `slot`'s accessor on `view`: a token's text, or a rule's view; one, or every one.
+    fn accessor(view: string, slot: SyntaxSlot) -> Directive {
+        let p = self.named.path_of(slot)
+        let sets = [quote { [..${codes(s)}] } for s in p.sets]
+        let stop = codes(p.stop)
+        let read = self.lang.rules.find_index(it.name == slot.targets[0])
+        let source = match read {
+            null -> token_source(view, slot, sets, stop, p.label),
+            _ -> rule_source(view, self.views[read!], slot, sets, stop, p.label),
+        }
+        declares("${view}.${slot.name}", self.site.at, source)
+    }
+
+}
+
+impl syntax {
+    /// This language's kinds by name.
+    fn kinds_named() -> SyntaxKinds {
+        let tokens = self.kind_names()
+        SyntaxKinds {
+            kinds: tokens.concat(self.rules.map(it.name)),
+            groups: self.keyword_groups(),
+            rules_from: tokens.length,
+            labels: labels_of(self.rules.map(it.shape)),
+            slots: self.rules.grouped_by(it.name).map_values((rs) -> slots_of(rs[0].shape)),
+        }
+    }
+}
+
+impl SyntaxKinds {
+    /// The names the shape of `r` reads, in order.
+    fn rule_slots(r: rule) -> List<SyntaxSlot> { self.slots.get(r.name) ?? slots_of(r.shape) }
+
+    /// The kinds `names` name, by their place among the kinds — a group's name every kind of it.
+    fn of(names: List<string>) -> List<int> { names.flat_map((n) -> self.groups.get(n) ?? [self.kinds.index_of(n)]) }
+
+    /// How a view reaches what `slot` reads.
+    fn path_of(slot: SyntaxSlot) -> SyntaxPath {
+        path_over(
+            [self.of(hop).concat([-1]) for hop in slot.hops.concat([slot.targets])].flatten(),
+            self.of(slot.until),
+        ) with { one: !slot.many, label: if slot.labelled { self.labels.index_of(slot.name) } else { -1 } }
+    }
+}
+
+/// Each of `ints` as code.
+export fn codes(ints: List<int>) -> List<Code> { [quote { ${i} } for i in ints] }
+/// The accessor reading `slot`'s token text on `view`: one, or every one.
+fn token_source(view: string, slot: SyntaxSlot, sets: List<Code>, stop: List<Code>, label: int) -> Decls {
+    if slot.many {
+        return quote {
+            impl ${view} {
+                fn ${slot.name}() -> List<string> { self.tree.read_along(self.at, [..${sets}], [..${stop}], ${label}, null).map(self.tree.text_of) }
+            }
+        }
+    }
+    quote {
+        impl ${view} {
+            fn ${slot.name}() -> string? {
+                let e? = self.tree.read_along(self.at, [..${sets}], [..${stop}], ${label}, null).first() else { return null }
+                self.tree.text_of(e)
+            }
+        }
+    }
+}
+
+/// The accessor reading `slot`'s rule as its view `of` on `view`: one, or every one.
+fn rule_source(
+    view: string,
+    of: string,
+    slot: SyntaxSlot,
+    sets: List<Code>,
+    stop: List<Code>,
+    label: int,
+) -> Decls {
+    if slot.many {
+        return quote {
+            impl ${view} {
+                fn ${slot.name}() -> List<${of}> {
+                    [${of} { tree: self.tree, at: e } for e in self.tree.read_along(self.at, [..${sets}], [..${stop}], ${label}, null)]
+                }
+            }
+        }
+    }
+    quote {
+        impl ${view} {
+            fn ${slot.name}() -> ${of}? {
+                let e? = self.tree.read_along(self.at, [..${sets}], [..${stop}], ${label}, null).first() else { return null }
+                ${of} { tree: self.tree, at: e }
+            }
+        }
+    }
+}
+
+/// The names `shape` reads, in order.
+export fn slots_of(shape: SyntaxShape) -> List<SyntaxSlot> { walked(shape, SyntaxWalk { slots: [], hops: [] }, false, true, null).slots }
+
+/// `shape` walked from `walk`: `many` where an enclosing repeat reads it more than once, `required` where it must stand
+/// for its rule to have parsed (so the items after it hop past it), `label` the name it is read by.
+fn walked(shape: SyntaxShape, walk: SyntaxWalk, many: bool, required: bool, label: string?) -> SyntaxWalk {
+    match shape {
+        .Lit(text) -> walk.met("\"${text}\"", label, many, required, label != null),
+        .Ref(target) -> walk.met(target, label ?? target, many, required, label != null),
+        .Label(l, item) -> walked(item, walk, many, required, l),
+        .Without(item, _cut) -> walked(item, walk, many, required, label),
+        .Seq(items) -> items.fold(walk, (w, s) -> walked(s, w, many, required, label)),
+        .Choice(branches, _ordered) -> branches.fold(walk, (w, b) -> w.joined(walked(b, walk, many, required, label))),
+        .Many(item) -> walked(item, walk, true, false, label),
+        .Sep(item, _between, _ended) -> walked(item, walk, true, false, label),
+        .Maybe(item) -> walked(item, walk, many, false, label),
+        .Fold(operand, _tiers) -> walked(operand, walk, true, false, null),
+    }
+}
+
+impl SyntaxWalk {
+    /// This walk past a child of `target`: read as `name` where it has one, and hopped past where it is `required` — every
+    /// slot open before it closing at it.
+    fn met(target: string, name: string?, many: bool, required: bool, labelled: bool) -> SyntaxWalk {
+        let slot = SyntaxSlot {
+            labelled: labelled,
+            name: name ?? "",
+            targets: [target],
+            hops: self.hops,
+            many: many,
+            open: many || !required,
+        }
+        let slots = if name == null { self.slots } else { self.placed(slot, true) }
+        if !required || many { return self with { slots: slots } }
+        SyntaxWalk {
+            slots: [if s.open && s.name != slot.name { s with { until: [target], open: false } } else { s } for s in slots],
+            hops: self.hops.concat([[target]]),
+        }
+    }
+
+    /// The slots with `slot` among them. A name already read is one slot, reading any of the kinds either reads from where
+    /// both stand: read `again` along one way through the shape, it reads every one; met on another way, it is that one.
+    fn placed(slot: SyntaxSlot, again: bool) -> List<SyntaxSlot> {
+        let at = self.slots.find_index(it.name == slot.name) ?? -1
+        if at < 0 { return self.slots.concat([slot]) }
+        let was = self.slots[at]
+        if was == slot { return self.slots }
+        let now = was with { targets: was.targets.concat([t for t in slot.targets if !was.targets.contains(t)]), hops: common(was.hops, slot.hops), many: was.many || slot.many || again, open: was.open || slot.open || again }
+        [if i == at { now } else { self.slots[i] } for i in 0..self.slots.length]
+    }
+
+    /// Two ways a choice could have gone, as one: every slot either met, the walk standing where it stood before them.
+    fn joined(other: SyntaxWalk) -> SyntaxWalk {
+        self with { slots: other.slots.fold(self.slots, (slots, s) -> (self with { slots: slots }).placed(s, false)) }
+    }
+}
+
+/// The hops two paths share, from the first.
+fn common(a: List<List<string>>, b: List<List<string>>) -> List<List<string>> {
+    a.take((0..a.length).find(it >= b.length || a[it] != b[it]) ?? a.length)
+}
+
+/// `word` with its first letter made upper case.
+fn capitalized(word: string) -> string {
+    let b = word.bytes()
+    if b.length == 0 || b.at(0) < 97 || b.at(0) > 122 { return word }
+    "${from_codepoint(b.at(0) - 32)}${word.substring(1, word.length)}"
+}
+
+// ── voices ──
+
+fn mixed_slot(rule: string, slot: SyntaxSlot) -> string {
+    "`${rule}` reads `${slot.name}` as ${slot.targets.map("`${it}`").join(" and ")}, and one name reads one rule — label each its own"
+}
+
+fn written_slot(rule: string) -> string { "in `${rule}`, a part is named `written`, which every view answers with its own source — name it otherwise" }
+
+fn unread_label(rule: string, name: string) -> string {
+    "in `${rule}`, `${name}` labels no part a view reads — a label names one part a view reads"
+}
+
+/// Why the label `name` of `shape` no view reads: the shape names it, but no slot has its name.
+fn unread_labels(rule: string, shape: SyntaxShape) -> List<string> {
+    let slots = slots_of(shape)
+    [unread_label(rule, l) for l in labels_of([shape]) if !slots.any(it.name == l)]
+}
+
+/// Why the views of the rules `names` names, each of the shape at its place in `shapes`, cannot read them by their names:
+/// a name reading a rule and anything else, a part named `written`, or a label that names no part a view reads.
+export fn views_refused(names: List<string>, shapes: List<SyntaxShape>) -> List<string> {
+    [mixed_slot(names[r], s) for r in 0..names.length for s in slots_of(shapes[r]) if !reads_one(s, names)]
+        .concat(
+            [written_slot(names[r]) for r in 0..names.length if slots_of(shapes[r]).any(it.name == "written")],
+        )
+        .concat([w for r in 0..names.length for w in unread_labels(names[r], shapes[r])])
+}
+
+/// Whether `slot` reads tokens alone, or one rule alone, `rules` the rules' names.
+fn reads_one(slot: SyntaxSlot, rules: List<string>) -> bool { slot.targets.length == 1 || !slot.targets.any((t) -> rules.contains(t)) }

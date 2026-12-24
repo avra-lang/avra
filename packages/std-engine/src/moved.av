@@ -1,0 +1,148 @@
+//! WHY A QUESTION WAS WORKED OUT AGAIN, SUMMED: under a timed build, each working is counted under the first read of its
+//! newest kept trace that answers otherwise now, by query, and whether it answered as it did before. A row whose workings
+//! mostly answered the same names a read that is wider than its reader needs: the answer moved and the part read did not.
+//! `why.av` says this of one question; here is the whole build. Each working is under one row, so the rows add up.
+use @std.engine.encoding.{Encoded}
+use @std.engine.hash.{EngineHash}
+
+/// The workings of the questions of the query `of` whose first moved read was of the query `by`: how many, how many of them
+/// answered as they had, and the processor time of their own that all, and those, took. `asker` is the dearest of them, one
+/// that answered the same where any did, and `read` what moved it; named only in a record handed over.
+@Encoded
+export type EngineMoved = {
+    of: string,
+    by: string,
+    worked: int,
+    same: int,
+    micros: EngineCpuMicros,
+    same_micros: EngineCpuMicros,
+    asker: EngineHash,
+    asker_micros: EngineCpuMicros,
+    read: EngineHash?,
+    asker_named: string? = null,
+    read_named: string? = null,
+    /// How many reads those answering as they had made: a question asked of a whole package is one, and reads all of it.
+    same_reads: int = 0,
+}
+
+/// What sets a row apart.
+type EngineMovedAt = { of: string, by: string }
+
+/// A question worked out for the first time: nothing it read moved, for it had read nothing.
+export const FIRST_WORKED: string = "worked for the first time"
+
+/// A question no read of whose newest trace is known to answer otherwise: the code it ran moved, or the store let go of what
+/// it answered.
+export const CODE_MOVED: string = "its code, or an answer let go"
+
+/// What came of the questions worked out: how many were for the first time, whatever another process keeps of them; and of the
+/// rest, how many answered as they had and how many did not. The three add up to every one.
+export type EngineCameTo = { first: int, same: int, other: int }
+
+/// What came of the workings `rows` count.
+export fn came_to(rows: List<EngineMoved>) -> EngineCameTo {
+    let again = rows.filter(it.by != FIRST_WORKED)
+    let same = again.map(it.same).sum()
+    EngineCameTo {
+        first: rows.filter(it.by == FIRST_WORKED).map(it.worked).sum(),
+        same: same,
+        other: again.map(it.worked).sum() - same,
+    }
+}
+
+/// What `rows` counts past `before`, the same process's rows of an earlier moment.
+export fn moved_since(rows: List<EngineMoved>, before: List<EngineMoved>) -> List<EngineMoved> {
+    let had = before.grouped_by(it.at())
+    [m.past(had.get(m.at())?.first()) for m in rows].filter(it.worked > 0)
+}
+
+/// How many rows a process names the asker and the read of, the most time first.
+const MOVED_NAMED: int = 60
+
+impl EngineMoved {
+    fn at() -> EngineMovedAt { EngineMovedAt { of: self.of, by: self.by } }
+
+    /// This and `other`, counted under the same row: the dearer asker of the two, one that answered the same before any.
+    fn plus(other: EngineMoved) -> EngineMoved {
+        let dearer = if (self.same > 0) == (other.same > 0) { if other.asker_micros > self.asker_micros { other } else { self } } else { if other.same > 0 { other } else { self } }
+        dearer with { worked: self.worked + other.worked, same: self.same + other.same, micros: self.micros + other.micros, same_micros: self.same_micros + other.same_micros, same_reads: self.same_reads + other.same_reads }
+    }
+
+    /// What this counts past `was`, the same row of an earlier moment.
+    fn past(was: EngineMoved?) -> EngineMoved {
+        let w? = was else { return self }
+        self with { worked: self.worked - w.worked, same: self.same - w.same, micros: self.micros - w.micros, same_micros: self.same_micros - w.same_micros, same_reads: self.same_reads - w.same_reads }
+    }
+
+    /// It in one line: whose questions, how many of them to the answer they had, what moved them, and the dearest one.
+    fn told() -> string {
+        let asker = if self.asker_named == null { "" } else { "; one: ${self.asker_named!}" }
+        let read = if self.read_named == null { "" } else { ", by ${self.read_named!}" }
+        "${query_word(self.of)} <- ${query_word(self.by)}, ${self.same} of ${self.worked} to the answer they had${asker}${read}"
+    }
+}
+
+/// A query as a person reads it: what follows the file it is written in.
+fn query_word(of: string) -> string { of.split(":").last() ?? of }
+
+impl Engine {
+    /// The first read of `before`, a question's newest trace, that answers otherwise now, its run just ended having read
+    /// `reads`: a part by the question of its map, as the program asked it; none known where none does. Nothing is asked: a
+    /// read not made again is what is held of it.
+    fn why_worked(before: EngineTrace?, reads: List<EngineRead>) -> EngineHash? {
+        let was? = before else { return null }
+        mut now: Map<EngineHash, EngineHash> = {}
+        for r in reads { now.set(r.question, r.saw) }
+        let moved? = was
+            .reads
+            .find((r) -> {
+                let saw = now.get(r.question) ?? self.held_answer(r.question)
+                saw != null && saw! != r.saw
+            })?.question else { return null }
+        self.asked_through(moved)
+    }
+
+    /// A working of the question known as `key`, of the query `of`, counted: `before` is its newest trace, none where it was
+    /// never answered, `reads` what it read now, `same` whether it answered as it had, `micros` its own time. What a question
+    /// ran is the engine's own reading, and under none.
+    fn moved_counted(
+        key: EngineHash,
+        of: string,
+        before: EngineTrace?,
+        reads: List<EngineRead>,
+        same: bool,
+        micros: EngineCpuMicros,
+    ) {
+        if of == RAN { return }
+        let read = self.why_worked(before, reads)
+        let by = if before == null { FIRST_WORKED } else if read == null { CODE_MOVED } else { self.question_known(read!)?.question?.query ?? CODE_MOVED }
+        self
+            .moved_joined(
+                EngineMoved {
+                    of: of,
+                    by: by,
+                    worked: 1,
+                    same: if same { 1 } else { 0 },
+                    micros: micros,
+                    same_micros: if same { micros } else { 0 },
+                    asker: key,
+                    asker_micros: micros,
+                    read: read,
+                    same_reads: if same { reads.length } else { 0 },
+                },
+            )
+    }
+
+    /// `more` counted under its row.
+    fn moved_joined(more: EngineMoved) {
+        let known? = self.whys.get().get(more.at()) else { return self.whys.put(more.at(), Cell.new(more)) }
+        known.set(known.get().plus(more))
+    }
+
+    /// The rows so far, the most time worked to the same answer first, then the most time; the first `MOVED_NAMED` naming
+    /// their dearest question and what moved it.
+    fn moved_named() -> List<EngineMoved> {
+        let rows = self.whys.get().values().map(it.get()).sorted_by((a, b) -> a.same_micros > b.same_micros || a.same_micros == b.same_micros && a.micros > b.micros)
+        [if i < MOVED_NAMED && m.asker_named == null && m.by != FIRST_WORKED { m with { asker_named: self.question_named(m.asker, m.of), read_named: if m.read == null { null } else { self.question_named(m.read!, m.by) } } } else { m } for i, m in rows]
+    }
+}

@@ -1,0 +1,69 @@
+// What a settled const reads of an annotation's fn is the fn as declared, wherever it is: worn by a type or a field, one
+// or several, of this package or another, and one that fn wears in turn. It is absent only where the annotation names none.
+// `marks` tells an annotation by what it names, a trait as a fn.
+use @std.meta.{Annotation, Fn, Named, Type, decl, marks, sealed, type_named}
+use @std.test.{same}
+use syntax_tape.{TapeReader, TapeWriter}
+use tests.support.tiny_taped.{Taped}
+use tests.support.tiny_tree.{TinyTree}
+
+fn outer(_f: Fn) {}
+
+@outer
+fn tag(_t: Named, _n: int) {}
+
+fn second(_t: Named) {}
+
+fn field_tag(_t: Named, _a: int, _b: int) {}
+
+@tag(3)
+@second
+type Marked = {
+    @field_tag(1, 2) x: int,
+    y: int,
+}
+
+@sealed
+type Foreign = string
+
+@Taped
+type OfTrait = { x: int }
+
+/// The fn the annotation `a` names, its seats counted, and those its own annotations name.
+fn told(a: Annotation) -> string {
+    let f? = decl(a) else { return "${a.name} absent" }
+    "${f.name}/${f.params.length}[${f.annotations.map(told).join(" ")}]"
+}
+
+fn read(name: string) -> string {
+    let t? = type_named(name) else { return "no type" }
+    t.annotations.concat(t.fields.flat_map((f) -> f.annotations)).map(told).join(" ")
+}
+
+const MARKED: string = read("Marked")
+const FOREIGN: string = read("Foreign")
+const OF_TRAIT: string = read("OfTrait")
+const UNKEYED: string = read("Marked") + told(Annotation { name: "nobody", args: [], at: null })
+const PRELUDE_TYPE: int = type_named("Entry")?.fields?.length ?? -1
+const BY_TRAIT: string = type_named("OfTrait")!
+    .annotations
+    .map("${marks(it, Taped)} ${marks(it, second)}")
+    .join(" ")
+const BY_FN: string = type_named("Marked")!
+    .annotations
+    .map("${marks(it, Taped)} ${marks(it, second)}")
+    .join(" ")
+
+spec "a settled const that reads an annotation's fn" {
+    then "reads each as declared: a type's, a field's, and one that fn wears" {
+        same(MARKED, "tag/2[outer/1[]] second/1[] field_tag/3[]")
+    }
+    then "reads one another package declares" { same(FOREIGN.split("[")[0], "sealed/1") }
+    then "reads none where the annotation names a trait, or nothing" {
+        same("${OF_TRAIT} | ${UNKEYED.ends_with("nobody absent")}", "Taped absent | true")
+    }
+    then "tells an annotation by the trait it names, or by the fn" {
+        same("${BY_TRAIT} | ${BY_FN}", "true false | false false false true")
+    }
+    then "reads a type the prelude declares" { same("${PRELUDE_TYPE}", "2") }
+}

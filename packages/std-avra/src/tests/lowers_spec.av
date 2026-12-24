@@ -1,0 +1,2506 @@
+// Lowering through the new front end: what a source's value lowers to, as `@std/ir`'s instructions spelled.
+use @std.test.{all_of, same}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use lowers.{AvraBuilt, avra_lowered, avra_program, avra_verbs}
+use package.{AvraPackage, AvraSources}
+use avra.{Avra}
+use homes.{PRELUDE}
+use types.{prelude_layer}
+use names.{astray_in}
+use @std.ir.{Ins, Layout, Reg}
+
+/// The instructions `text` lowers to at its top level, spelled.
+fn shown(text: string) -> string { spelled(avra_lowered(text).ins) }
+
+/// Registers spelled, `, ` between.
+fn regs(xs: List<Reg>) -> string { xs.map("r${it.index}").join(", ") }
+
+/// Instructions spelled by kind, `;` between.
+fn spelled(ins: List<Ins>) -> string {
+    ins
+        .map(
+            match it {
+                .ConstInt(d, v) -> "r${d.index} = ${v}",
+                .ConstFloat(d, bits) -> "r${d.index} = float ${bits}",
+                .ConstBool(d, v) -> "r${d.index} = ${v}",
+                .FnExit(g) -> "leave r${g.index}",
+                .Un(d, _op, s) -> "r${d.index} = !r${s.index}",
+                .IfStart(c) -> "if r${c.index}",
+                .LoopStart -> "loop",
+                .LoopCond(c) -> "while r${c.index}",
+                .LoopEnd -> "again",
+                .Alloca(d) -> "r${d.index} = cell",
+                .Load(d, c) -> "r${d.index} = *r${c.index}",
+                .Store(c, v) -> "*r${c.index} = r${v.index}",
+                .ArmEnd(g) -> "arm r${g.index}",
+                .RegionEnd(d, g) -> "r${d.index} = end r${g.index}",
+                .Bin(d, op, a, b) -> "r${d.index} = r${a.index} ${op.symbol()} r${b.index}",
+                .Call(d, f, xs) -> "r${d.index} = ${f}(${regs(xs)})",
+                .CallPtr(d, f, xs) -> "r${d.index} = r${f.index}(${regs(xs)})",
+                .FnAddr(d, f) -> "r${d.index} = &${f}",
+                .StaticAddr(d, _name) -> "r${d.index} = data",
+                .RetVal(r) -> "ret r${r.index}",
+                .ScopeEnter(_) -> "{",
+                .ScopeExit(g) -> if g == null { "}" } else { "} r${g!.index}" },
+                .Ret(c) -> "exit ${c}",
+                .ConstStr(d, s) -> "r${d.index} = \"${s}\"",
+                .CallRtVoid(f, xs) -> "rt ${f}(${regs(xs)})",
+                .CallRt(d, f, xs) -> "r${d.index} = rt ${f}(${regs(xs)})",
+                .Pack(d, xs) -> "r${d.index} = pack(${regs(xs)})",
+                .Extract(d, s, at) -> "r${d.index} = extract(r${s.index}, ${at})",
+                .FrameBox(d, room) -> "r${d.index} = framed ${room}",
+                rest -> "?",
+            },
+        )
+        .join("; ")
+}
+
+spec "lowers — the first verbs" {
+    then "a sum: two constants and the machine's add" {
+        same(
+            shown("1 + 2"),
+            "r0 = 1; r1 = 2; r2 = r0 + r1; r3 = rt avra_int_text(r2); rt avra_puts(r3)",
+        )
+    }
+    then "precedence and a parenthesis, operands before their operation" {
+        same(
+            shown("(1 + 2) * 3"),
+            "r0 = 1; r1 = 2; r2 = r0 + r1; r3 = 3; r4 = r2 * r3; r5 = rt avra_int_text(r4); rt avra_puts(r5)",
+        )
+    }
+}
+
+spec "lowers — bindings" {
+    then "a let files its value under its name, and a read finds it" {
+        same(
+            shown("let x = 1 + 2\nx * 2"),
+            "r0 = 1; r1 = 2; r2 = r0 + r1; r3 = 2; r4 = r2 * r3; r5 = rt avra_int_text(r4); rt avra_puts(r5)",
+        )
+    }
+    then "a later let of one name shadows the first from its line on" {
+        same(
+            shown("let x = 1\nlet x = x + 1\nx"),
+            "r0 = 1; r1 = 1; r2 = r0 + r1; r3 = rt avra_int_text(r2); rt avra_puts(r3)",
+        )
+    }
+}
+
+spec "lowers — text" {
+    then "a string is its text, unquoted" { same(shown("\"hi\""), "r0 = \"hi\"; rt avra_puts(r0)") }
+    then "each escape reads as what it spells, any other backslash as written" {
+        same(shown("\"a\\\"b\\\\c\\qd\""), "r0 = \"a\"b\\c\\qd\"; rt avra_puts(r0)")
+    }
+}
+
+/// Each fn `text` declares, then its top level: each body's instructions spelled, `|` between.
+fn program(text: string) -> string {
+    let l = avra_lowered(text)
+    let said = l.refused.concat(l.units.map(it.refused).flatten()).map(it.voice.said)
+    l
+        .units
+        .map((u) -> "${u.symbol.spelled()}: ${spelled(u.ins)}")
+        .concat([spelled(l.ins)])
+        .concat(said)
+        .join(" | ")
+}
+
+spec "lowers — fns" {
+    then "a fn is a body of its own, its block's value its answer, and a call names it" {
+        same(
+            program("fn two() -> int { 2 }\ntwo()"),
+            "two: {; r0 = 2; } r0; ret r0 | r0 = two(); r1 = rt avra_int_text(r0); rt avra_puts(r1)",
+        )
+    }
+    then "its seats are its first registers, the caller's arguments lowered in order" {
+        same(
+            program("fn add(a: int, b: int) -> int { a + b }\nadd(1, 2)"),
+            "add: {; r2 = r0 + r1; } r2; ret r2 | r0 = 1; r1 = 2; r2 = add(r0, r1); r3 = rt avra_int_text(r2); rt avra_puts(r3)",
+        )
+    }
+}
+
+spec "lowers — an argument passed by a name" {
+    then "the arguments run in the order written, a skipped seat's default after them, each handed at its seat" {
+        same(
+            shown("fn w(n: int, pace: int = 1, step: int = 3) -> int { n }\nw(step: 5, n: 2)"),
+            "r0 = 5; r1 = 2; r2 = w~default1(); r3 = w(r1, r2, r0); r4 = rt avra_int_text(r3); rt avra_puts(r4)",
+        )
+    }
+}
+
+spec "lowers — a soft keyword is a name" {
+    then "a seat named `by` is read as itself where no keyword reading stands" {
+        same(
+            program("fn add(a: int, by: int) -> int { a + by }\nadd(1, 2)"),
+            "add: {; r2 = r0 + r1; } r2; ret r2 | r0 = 1; r1 = 2; r2 = add(r0, r1); r3 = rt avra_int_text(r2); rt avra_puts(r3)",
+        )
+    }
+    then "so is a `let` named `state`" { same(program("let state = 2\nstate + 1"), program("let s = 2\ns + 1")) }
+}
+
+spec "lowers — refusals speak" {
+    then "a record literal whose init is refused says that init's refusal alone, never its field ungiven" {
+        same(
+            avra_lowered(
+                "type H = { a: int, b: int }\nlet g = (x: int) -> x\nlet h = H { a: g(x: 1), b: 1 }",
+            )
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "`x` names a seat, and a fn value's seats have no names — only a declared fn's do",
+        )
+    }
+    then "a member read of a value that may be absent is refused: such a value has no member" {
+        same(
+            lowering_refused("type S = { of: List<int> }\nfn f(b: S?) -> int { b?.of.length ?? 0 }"),
+            "`List<int>?` may be absent, and a value that may be absent has no member `length`",
+        )
+    }
+    then "a method of a value that may be absent is refused where it is called: such a value has no member" {
+        same(
+            lowering_refused(
+                "type S = { of: List<int> }\nfn f(b: S?) -> bool { b?.of.contains(1) ?? false }",
+            ),
+            "`List<int>?` may be absent, and a value that may be absent has no member `contains`",
+        )
+    }
+}
+
+spec "lowers — the registry" {
+    then "every verb the grammar names has a body" {
+        same([v for v in Avra.lowering().verbs() if !avra_verbs().has(v)].join(", "), "")
+    }
+    then "every lowering marked is one the grammar names" {
+        same(
+            [n for n in avra_verbs().keys() if !Avra.lowering().verbs().contains(n)].join(", "),
+            "",
+        )
+    }
+}
+
+spec "lowers — fns, attacked" {
+    then "a fn with no answer emits no `ret`, and its call still lowers" { same(program("fn none() { }\nnone()"), "none: {; r0 = 0; } r0; ret r0 | r0 = none()") }
+    then "calls nest, innermost first" {
+        same(
+            program("fn f(a: int) -> int { a }\nf(f(1))"),
+            "f: {; } r0; ret r0 | r0 = 1; r1 = f(r0); r2 = f(r1); r3 = rt avra_int_text(r2); rt avra_puts(r3)",
+        )
+    }
+    then "a call of what is no fn is refused by its typing, before it lowers" {
+        same(
+            avra_lowered("fn f() -> int { 1 }\nf()()").refused.map(it.voice.said).join("; "),
+            "this is called, and it is `int` — only a fn is called",
+        )
+    }
+}
+
+spec "lowers — a hole's value" {
+    then "nothing types is refused, never shown as the first type a hole could show" {
+        let l = avra_lowered("let g = (x) -> \"\${x}!\"\n")
+        same(
+            l
+                .refused
+                .concat(l.units.flat_map(it.refused))
+                .map("${it.voice.kind?.word ?? ""} ${it.voice.said}")
+                .join("; "),
+            "types.unlearned a value's type is learned from what it is, what it fills or what reads it, and nothing here says this one's",
+        )
+    }
+    then "a call types is shown as what the call gave it" {
+        let l = avra_lowered("let g = (x) -> \"\${x}!\"\nlet s = g(\"a\")\n")
+        let rows = [r for u in l.units for i in u.ins for r in [match i { .CallRtVoid(row, _) -> row, rest -> "" }] if r.starts_with("avra_text_add")]
+        same(
+            "${l.refused.concat(l.units.flat_map(it.refused)).length} ${rows.join(",")}",
+            "0 avra_text_add,avra_text_add",
+        )
+    }
+}
+
+spec "lowers — steps" {
+    then "a method its type was not seen to declare answers no layout, and says so rather than guess one" {
+        same(
+            avra_lowered("let x = 1\nx.m()").refused.map(it.voice.said).join("; "),
+            "a value's type is learned from what it is, what it fills or what reads it, and nothing here says this one's",
+        )
+    }
+}
+
+spec "lowers — the host" {
+    then "a fn declared with no body is the host's, called as a runtime row" {
+        same(
+            program(
+                "extern fn avra_puts(line: string)\nfn println(line: string) { avra_puts(line) }\nprintln(\"hi\")",
+            ),
+            "println: {; rt avra_puts(r0); r1 = 0; } r1; ret r1 | r0 = \"hi\"; r1 = println(r0)",
+        )
+    }
+    then "and one answering a value answers it in a register" {
+        same(
+            program("extern fn avra_len(s: string) -> int\navra_len(\"hi\")"),
+            "r0 = \"hi\"; r1 = rt avra_len(r0); r2 = rt avra_int_text(r1); rt avra_puts(r2)",
+        )
+    }
+}
+
+spec "lowers — the host, attacked" {
+    then "a fn that declares no answer is refused the value its block ends in" { same(program("fn f() { 1 }\nf()"), " | a fn that declares no answer answers nothing, and this `int` would be dropped: `f` declares none") }
+    then "a host fn's answer stands in a register the caller reads" {
+        same(
+            program(
+                "extern fn avra_len(s: string) -> int\nfn g() -> int { avra_len(\"a\") + 1 }\ng()",
+            ),
+            "g: {; r0 = \"a\"; r1 = rt avra_len(r0); r2 = 1; r3 = r1 + r2; } r3; ret r3 | r0 = g(); r1 = rt avra_int_text(r0); rt avra_puts(r1)",
+        )
+    }
+    then "a host call as a statement leaves nothing behind" {
+        same(
+            program("extern fn avra_puts(s: string)\navra_puts(\"a\")\n1"),
+            "r0 = \"a\"; rt avra_puts(r0); r1 = 1; r2 = rt avra_int_text(r1); rt avra_puts(r2)",
+        )
+    }
+}
+
+/// The program `text` alone builds: each unit its entry reaches, and what it refused.
+fn alone(text: string) -> AvraBuilt {
+    let l = avra_lowered(text)
+    avra_program(l, l.units)
+}
+
+/// The program whose entry is `entry`, a package's one file, the prelude's file `prelude`: each unit it reaches, then
+/// its entry, spelled; and what it refused.
+fn lowered_beside(entry: string, prelude: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package(PRELUDE).at("src/prelude.av"), prelude)
+    AvraPackage { name: PRELUDE }.list(AvraSources { root: "src", paths: ["src/prelude.av"] })
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), entry)
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let b = t.program("src/main.av")
+    b
+        .units
+        .map((u) -> "${u.symbol.spelled()}: ${spelled(u.ins)}")
+        .concat([spelled(b.entry.ins)])
+        .concat(b.refused.map(it.voice.said))
+        .join(" | ")
+}
+
+/// A prelude in miniature: the host's row, the fn over it, and a fn nothing calls that does not lower.
+const PRELUDE_TEXT: string = "extern fn avra_puts(line: string)\nfn println(line: string) { avra_puts(line) }\nfn unused() -> Map<string, int> { {..{\"a\": 1}} }"
+
+spec "lowers — a program" {
+    then "hello world: the entry, the prelude fn it calls, and the host row under it" {
+        same(
+            lowered_beside("println(\"hello\")", PRELUDE_TEXT),
+            "println: {; rt avra_puts(r0); r1 = 0; } r1; ret r1 | {; r0 = \"hello\"; r1 = println(r0); }; exit 0",
+        )
+    }
+    then "a fn the entry never reaches is not built, nor refused" {
+        same(
+            lowered_beside("1", PRELUDE_TEXT),
+            "{; r0 = 1; r1 = rt avra_int_text(r0); rt avra_puts(r1); }; exit 0",
+        )
+    }
+    then "a fn reached twice is built once" {
+        same(
+            lowered_beside("println(\"a\")\nprintln(\"b\")", PRELUDE_TEXT),
+            "println: {; rt avra_puts(r0); r1 = 0; } r1; ret r1 | {; r0 = \"a\"; r1 = println(r0); r2 = \"b\"; r3 = println(r2); }; exit 0",
+        )
+    }
+    then "a reached fn's map spread lowers" {
+        same(
+            lowered_beside("unused()", PRELUDE_TEXT),
+            "unused: {; r0 = 1; r1 = rt avra_map_sized(r0); r2 = 1; r3 = rt avra_map_sized(r2); r4 = \"a\"; r5 = 1; rt avra_map_set(r3, r4, r5); r6 = 0; r7 = rt avra_map_walk_keys(r3); r8 = rt avra_map_walk_vals(r3); r9 = rt avra_array_len(r7); r10 = cell; *r10 = r6; loop; r11 = *r10; r12 = r11 < r9; while r12; r13 = 1; r14 = r11 + r13; *r10 = r14; {; r15 = rt avra_slot_get(r7, r11); r16 = rt avra_slot_get(r8, r11); rt avra_map_set(r1, r15, r16); }; again; } r1; ret r1 | {; r0 = unused(); }; exit 0",
+        )
+    }
+    then "an entry calling the host directly reads the library's row" {
+        same(
+            lowered_beside("avra_puts(\"x\")", PRELUDE_TEXT),
+            "{; r0 = \"x\"; rt avra_puts(r0); }; exit 0",
+        )
+    }
+}
+
+spec "lowers — a program, attacked" {
+    then "a mistyped program is refused by its typing, never lowered" {
+        same(
+            lowered_beside("println(1)", PRELUDE_TEXT),
+            "{; }; exit 0 | `println` takes `string` for `line`, and this is `int`",
+        )
+    }
+    then "a mistyped answer read by a call is refused, said over the fns it met" {
+        same(
+            lowered_beside("fn f() -> int { 1 }\nprintln(f())", PRELUDE_TEXT),
+            "{; }; exit 0 | `println` takes `string` for `line`, and this is `int`",
+        )
+    }
+}
+
+spec "lowers — names" {
+    then "a name nothing declares is refused by name, before any layout is asked" {
+        same(
+            lowered_beside("nope(\"x\")", PRELUDE_TEXT),
+            "{; }; exit 0 | `nope` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+    then "a name the library declares is no stranger" { same("${lowered_beside("println(\"x\")", PRELUDE_TEXT).contains("not defined")}", "false") }
+}
+
+spec "lowers — branches" {
+    then "an `if` with an `else` is a region answering either arm's value" {
+        same(
+            shown("if true { 1 } else { 2 }"),
+            "r0 = true; if r0; r1 = 1; arm r1; r2 = 2; r3 = end r2; r4 = rt avra_int_text(r3); rt avra_puts(r4)",
+        )
+    }
+    then "an `if` whose arms bind and answer nothing answers nothing, with no arm widened" {
+        let b = alone(
+            "fn f<T>(a: bool, x: T) {\n    if a { let _ = x } else { let _ = x }\n}\nlet v = f(true, 1)\nlet w = f(false, \"s\")",
+        )
+        same("${b.refused.is_empty() && b.units.all((u) -> u.refused.is_empty())}", "true")
+    }
+    then "a generic statement `if` whose arm ends in an `if` answering nothing stays void" {
+        let b = alone(
+            "type P = { x: int }\nfn f<T>(a: bool, x: T, p: P?) -> P? {\n    mut z = p\n    if a {\n        z = P { x: 1 }\n        if a { z = P { x: 2 } }\n    } else {\n        z = null\n    }\n    z\n}\nlet v = f(true, 1, null)\nlet w = f(false, \"s\", null)",
+        )
+        same("${b.refused.is_empty() && b.units.all((u) -> u.refused.is_empty())}", "true")
+    }
+    then "an `if` with no `else` answers nothing from either arm" {
+        same(
+            shown("if true { 1 }"),
+            "r0 = true; if r0; r1 = 1; r2 = 0; arm r2; r3 = 0; r4 = end r3",
+        )
+    }
+    then "`else if` is the `if` in the other arm" {
+        same(
+            shown("if false { 1 } else if true { 2 } else { 3 }"),
+            "r0 = false; if r0; r1 = 1; arm r1; r2 = true; if r2; r3 = 2; arm r3; r4 = 3; r5 = end r4; r6 = end r5; r7 = rt avra_int_text(r6); rt avra_puts(r7)",
+        )
+    }
+}
+
+spec "lowers — cells and loops" {
+    then "a `mut` binding is a cell: stored at its birth, loaded at each read" {
+        same(
+            shown("mut x = 1\nx + 1"),
+            "r0 = 1; r1 = cell; *r1 = r0; r2 = *r1; r3 = 1; r4 = r2 + r3; r5 = rt avra_int_text(r4); rt avra_puts(r5)",
+        )
+    }
+    then "an assignment stores into the cell its target names" {
+        same(
+            shown("mut x = 1\nx = 2\nx"),
+            "r0 = 1; r1 = cell; *r1 = r0; r2 = 2; *r1 = r2; r3 = *r1; r4 = rt avra_int_text(r3); rt avra_puts(r4)",
+        )
+    }
+    then "a `while` asks its condition each turn, its body in a scope of its own" {
+        same(
+            shown("mut i = 0\nwhile i < 3 { i = i + 1 }"),
+            "r0 = 0; r1 = cell; *r1 = r0; loop; r2 = *r1; r3 = 3; r4 = r2 < r3; while r4; {; r5 = *r1; r6 = 1; r7 = r5 + r6; *r1 = r7; }; ?; if r8; rt avra_tick_cold(); ?; if r9; r10 = 0; leave r10; r11 = 0; arm r11; r12 = 0; r13 = end r12; r14 = 0; arm r14; r15 = 0; r16 = end r15; again",
+        )
+    }
+    then "a `while`'s back edge hears the scheduler tick, and a walk's does not" {
+        same(
+            "${shown("while false { } ").contains("rt avra_tick_cold()")} ${shown("for i in 0..2 { let x = i }").contains("rt avra_tick_cold()")}",
+            "true false",
+        )
+    }
+    then "an `@unbroken` fn's `while` carries no tick check" {
+        let built = prelude_built(
+            "use @std.meta.{unbroken}\n@unbroken\nfn spin() -> int {\n    mut i = 0\n    while i < 3 { i = i + 1 }\n    i\n}\nspin()",
+            {"@std.meta": "export fn unbroken() {}\n"},
+        )
+        let ticks = built.units.any((u) -> spelled(u.ins).contains("avra_tick_cold"))
+        same("${built.refused.length} ${ticks}", "0 false")
+    }
+    then "an `@unbroken` method's `while` carries no tick, its sibling's does" {
+        let built = prelude_built(
+            "use @std.meta.{unbroken}\ntype Marker = { n: int }\nimpl Marker {\n    @unbroken\n    fn quiet() -> int {\n        mut i = 0\n        while i < 3 { i = i + 1 }\n        i\n    }\n    fn loud() -> int {\n        mut i = 0\n        while i < 3 { i = i + 1 }\n        i\n    }\n}\nlet m = Marker { n: 1 }\nlet a = m.quiet()\nlet b = m.loud()\n",
+            {"@std.meta": "export fn unbroken() {}\n"},
+        )
+        same(
+            "${built.refused.length} ${member_ticks(built, "quiet")} ${member_ticks(built, "loud")}",
+            "0 no yes",
+        )
+    }
+    then "a write to a name no `mut` binds is refused" {
+        same(
+            avra_lowered("let x = 1\nx = 2").refused.map(it.voice.said).join("; "),
+            "a write lands in a `mut` binding's cell, and this target names none",
+        )
+    }
+}
+
+/// What lowering `text` refused, its lambdas' bodies included.
+fn refused_of(text: string) -> string {
+    let l = avra_lowered(text)
+    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join("; ")
+}
+
+spec "lowers — a `state` binding" {
+    then "stands in a box, never in a cell of the fn's own" {
+        same("${avra_lowered("state x = 1\nx = 2\nx").ins.filter(it is .Alloca).length}", "0")
+    }
+    then "is written by a lambda that reads it, and by one inside that" {
+        same(
+            refused_of(
+                "state n = 0\nlet f = () -> {\n    let g = () -> { n = n + 1 }\n    g()\n}\nf()\nn",
+            ),
+            "",
+        )
+    }
+    then "holding a fn is called through" {
+        same(
+            "${avra_lowered("state f = (n: int) -> n\nlet x = f(3)\nx").ins.filter(it is .CallPtr).length}",
+            "1",
+        )
+    }
+    then "handed to a seat that writes through it is reached by no lambda of the same call" {
+        let bump = "type R = { n: int }\nfn bump(mut r: R, f: fn() -> void) { r.n = 1 }\nstate a = R { n: 0 }\nstate b = R { n: 0 }\n"
+        all_of(
+            [
+                same(
+                    refused_of("${bump}bump(a, () -> { a.n = 2 })"),
+                    "the seat `r` writes through `a`, and the seat `f` of the same call reaches it through `a` — a place a seat writes through is handed to no other seat of its call",
+                ),
+                same(refused_of("${bump}bump(a, () -> { b.n = 2 })"), ""),
+            ],
+        )
+    }
+    then "is marked lent around a call that lends it, and tested, only where a lambda carries it too" {
+        let bump = "type R = { n: int }\ntype Act = { run: fn() -> void }\nfn bump(mut r: R, act: Act) { r.n = 1 }\nfn quiet() {}\nfn go() {\n    state a = R { n: 0 }\n"
+        let traps = (body: string) -> {
+            let l = avra_lowered("${bump}${body}\n}")
+            "${refused_of("${bump}${body}\n}")}${l.units.flat_map(it.ins).filter((i) -> spelled([i]).contains("avra_trap")).length}"
+        }
+        same(
+            [
+                "    let act = Act { run: () -> { a.n = 2 } }\n    bump(a, act)",
+                "    let act = Act { run: () -> { a.n = 2 } }\n    act.run()",
+                "    bump(a, Act { run: quiet })",
+            ]
+                .map(traps)
+                .join(" "),
+            "1 0 0",
+        )
+    }
+    then "a `mut` one a lambda read is its own copy, written nowhere there" {
+        same(
+            refused_of("type R = { n: int }\nmut r = R { n: 1 }\nlet f = () -> { r.n = 2 }"),
+            "`r.n` is written, and `r` is a binding the lambda caught — a lambda writes no binding it caught",
+        )
+    }
+    then "a fn reads and writes the file's one box through the unit that keeps it" {
+        let l = avra_lowered(
+            "state n: int = 1\nfn bump() { n = n + 1 }\nfn get() -> int { n }\nbump()\nget()",
+        )
+        same(
+            "${l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join("; ")}|${l.units.length}",
+            "|3",
+        )
+    }
+}
+
+spec "lowers — comparisons" {
+    then "a comparison of scalars is the machine's" {
+        same(
+            shown("1 < 2"),
+            "r0 = 1; r1 = 2; r2 = r0 < r1; r3 = rt avra_bool_text(r2); rt avra_puts(r3)",
+        )
+    }
+    then "`==` over text asks the runtime, never compares addresses" {
+        same(
+            shown("\"a\" == \"b\""),
+            "r0 = \"a\"; r1 = \"b\"; r2 = rt avra_streq(r0, r1); r3 = 0; r4 = r2 != r3; r5 = rt avra_bool_text(r4); rt avra_puts(r5)",
+        )
+    }
+    then "`<` over text says what it takes" {
+        same(
+            avra_lowered("\"a\" < \"b\"").refused.map(it.voice.said).join("; "),
+            "`<` takes `int` or `float`, and this is `string`",
+        )
+    }
+}
+
+spec "lowers — negation" {
+    then "`-` takes from zero" {
+        same(
+            shown("-3"),
+            "r0 = 3; r1 = 0; r2 = r1 - r0; r3 = rt avra_int_text(r2); rt avra_puts(r3)",
+        )
+    }
+}
+
+spec "lowers — return" {
+    then "a `return` leaves the fn with its value, its scopes settled at the exit" {
+        same(
+            program("fn f(n: int) -> int {\n    if n < 0 { return 0 }\n    n\n}\nf(1)"),
+            "f: {; r1 = 0; r2 = r0 < r1; if r2; r3 = 0; leave r3; r4 = 0; arm r4; r5 = 0; r6 = end r5; } r0; ret r0 | r0 = 1; r1 = f(r0); r2 = rt avra_int_text(r1); rt avra_puts(r2)",
+        )
+    }
+}
+
+/// A host row that says which call ran, beside `text`.
+const NOTED: string = "extern fn avra_note(n: int)\n"
+
+spec "lowers — defer" {
+    then "a deferred call runs at its block's end, after the block's value" {
+        same(
+            program(
+                "${NOTED}fn f() -> int {\n    defer avra_note(1)\n    avra_note(2)\n    3\n}\nf()",
+            ),
+            "f: {; ?; r0 = 1; rt avra_note(r0); }; r1 = 2; rt avra_note(r1); r2 = 3; ?; }; r3 = 1; rt avra_note(r3); } r2; ret r2 | r0 = f(); r1 = rt avra_int_text(r0); rt avra_puts(r1)",
+        )
+    }
+    then "an empty deferred body is an empty block, never a map" {
+        same(
+            program("fn f() {\n    defer {}\n}\nf()"),
+            "f: {; ?; }; ?; }; r0 = 0; } r0; ret r0 | r0 = f()",
+        )
+    }
+    then "two run last first" {
+        same(
+            program("${NOTED}fn f() {\n    defer avra_note(1)\n    defer avra_note(2)\n}\nf()"),
+            "f: {; ?; r0 = 1; rt avra_note(r0); }; ?; r1 = 2; rt avra_note(r1); }; ?; }; r2 = 2; rt avra_note(r2); ?; }; r3 = 1; rt avra_note(r3); r4 = 0; } r4; ret r4 | r0 = f()",
+        )
+    }
+    then "a `return` runs it before it leaves, and the block's end runs it again" {
+        same(
+            program(
+                "${NOTED}fn f(b: bool) -> int {\n    defer avra_note(1)\n    if b { return 2 }\n    3\n}\nf(true)",
+            ),
+            "f: {; ?; r1 = 1; rt avra_note(r1); }; if r0; r2 = 2; ?; }; r3 = 1; rt avra_note(r3); leave r2; r4 = 0; arm r4; r5 = 0; r6 = end r5; r7 = 3; ?; }; r8 = 1; rt avra_note(r8); } r7; ret r7 | r0 = true; r1 = f(r0); r2 = rt avra_int_text(r1); rt avra_puts(r2)",
+        )
+    }
+    then "an inner block's deferred call runs at the inner block's end, before the outer's" {
+        same(
+            program(
+                "${NOTED}fn f(b: bool) {\n    defer avra_note(1)\n    if b {\n        defer avra_note(2)\n        avra_note(3)\n    }\n}\nf(true)",
+            ),
+            "f: {; ?; r1 = 1; rt avra_note(r1); }; if r0; ?; r2 = 2; rt avra_note(r2); }; r3 = 3; rt avra_note(r3); ?; }; r4 = 2; rt avra_note(r4); r5 = 0; arm r5; r6 = 0; r7 = end r6; ?; }; r8 = 1; rt avra_note(r8); r9 = 0; } r9; ret r9 | r0 = true; r1 = f(r0)",
+        )
+    }
+    then "a `break` runs what the loop's body deferred, and nothing outside the loop" {
+        same(
+            program(
+                "${NOTED}fn f() {\n    defer avra_note(1)\n    while true {\n        defer avra_note(2)\n        break\n    }\n}\nf()",
+            ),
+            "f: {; ?; r0 = 1; rt avra_note(r0); }; loop; r1 = true; while r1; {; ?; r2 = 2; rt avra_note(r2); }; ?; }; r3 = 2; rt avra_note(r3); ?; ?; }; r4 = 2; rt avra_note(r4); }; ?; if r5; rt avra_tick_cold(); ?; if r6; rt avra_fiber_shield_enter(); ?; }; r7 = 1; rt avra_note(r7); rt avra_fiber_shield_leave(); r8 = 0; leave r8; r9 = 0; arm r9; r10 = 0; r11 = end r10; r12 = 0; arm r12; r13 = 0; r14 = end r13; again; ?; }; r15 = 1; rt avra_note(r15); r16 = 0; } r16; ret r16 | r0 = f()",
+        )
+    }
+    then "a lambda a deferred body holds is one unit, however many exits run the body" {
+        let l = avra_lowered(
+            "fn g(h: fn(int) -> int) {}\nfn f(b: bool) {\n    defer g((x: int) -> x)\n    if b { return }\n}\nf(true)",
+        )
+        same(
+            l
+                .units
+                .map(it.symbol.spelled())
+                .concat(l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said))
+                .join(", "),
+            "g, f~lambda_arrow_0, f",
+        )
+    }
+    then "a deferred call reads a binding where the `defer` stands, whatever is written after" {
+        same(
+            program("${NOTED}fn f() {\n    mut i = 1\n    defer avra_note(i)\n    i = 2\n}\nf()"),
+            "f: {; r0 = 1; r1 = cell; *r1 = r0; r2 = *r1; ?; rt avra_note(r2); }; r3 = 2; *r1 = r3; ?; }; rt avra_note(r2); r4 = 0; } r4; ret r4 | r0 = f()",
+        )
+    }
+    then "a deferred block reads its bindings there too, and a name of its own where it runs" {
+        same(
+            program(
+                "${NOTED}fn f() {\n    mut i = 1\n    defer { let n = i + i\n        avra_note(n) }\n    i = 2\n}\nf()",
+            ),
+            "f: {; r0 = 1; r1 = cell; *r1 = r0; r2 = *r1; ?; r3 = r2 + r2; rt avra_note(r3); }; r4 = 2; *r1 = r4; ?; }; r5 = r2 + r2; rt avra_note(r5); r6 = 0; } r6; ret r6 | r0 = f()",
+        )
+    }
+    then "a write of a binding a deferred body reads is refused, for it would be lost" {
+        same(
+            lowering_refused("fn f() {\n    mut i = 1\n    defer { i = 3 }\n    avra_note(i)\n}"),
+            "`i` is written by the body of a `defer`, which reads `i` as it stood at the `defer` — the write would be lost",
+        )
+    }
+    then "a deferred body writes a binding of its own" {
+        same(
+            lowering_refused(
+                "fn f() {\n    defer {\n        mut i = 1\n        i = 3\n        avra_note(i)\n    }\n}",
+            ),
+            "",
+        )
+    }
+    then "an `errdefer` reads a binding where it stands" {
+        same(
+            failing(
+                "fn f() -> Result<int, string> {\n    mut i = 1\n    errdefer avra_note(i)\n    i = 2\n    fail \"no\"\n}",
+            ),
+            "f: {; r0 = 1; r1 = cell; *r1 = r0; r2 = *r1; ?; rt avra_note(r2); }; r3 = 2; *r1 = r3; r4 = \"no\"; r5 = 1; r6 = pack(r5, r4); r7 = extract(r6, 0); r8 = 0; r9 = r7 == r8; ?; }; if r9; r10 = 0; arm r10; rt avra_note(r2); r11 = 0; r12 = end r11; leave r6; ?; }; r13 = 0; r14 = -1; r15 = 0; r16 = pack(r14, r15); } r16; ret r16",
+        )
+    }
+}
+
+/// Each fn of `text` lowered over the prelude's members, as `program` shows them.
+fn failing(text: string) -> string {
+    let l = avra_lowered("${NOTED}${text}", [], [prelude_layer(prelude_verbs(verb_files()))])
+    let said = l.refused.concat(l.units.map(it.refused).flatten()).map(it.voice.said)
+    l.units.map((u) -> "${u.symbol.spelled()}: ${spelled(u.ins)}").concat(said).join(" | ")
+}
+
+/// What lowering `text` over the prelude's members refuses, said.
+fn lowering_refused(text: string) -> string {
+    let l = avra_lowered("${NOTED}${text}", [], [prelude_layer(prelude_verbs(verb_files()))])
+    l.refused.concat(l.units.map(it.refused).flatten()).map(it.voice.said).join("; ")
+}
+
+spec "lowers — what an `if` asks" {
+    then "binds the payload a variant pattern its condition asks `is` takes, in its `then`" {
+        same(
+            lowering_refused(
+                "enum S {\n    Here(int)\n    Gone\n}\nfn f(x: S) -> int {\n    if x is .Here(v) { return v }\n    0\n}",
+            ),
+            "",
+        )
+    }
+    then "binds it in a `then` that answers a value" {
+        same(
+            lowering_refused(
+                "enum S {\n    Here(int)\n    Gone\n}\nfn f(x: S) -> int { if x is .Here(v) { v } else { 0 } }",
+            ),
+            "",
+        )
+    }
+    then "a variant pattern over a coalesced nullable enum is lowered" {
+        same(
+            lowering_refused(
+                "enum A {\n    Start\n    Stretch\n}\nfn f(a: A?) -> bool { a ?? .Stretch is .Stretch }",
+            ),
+            "",
+        )
+    }
+    then "a variant pattern over a nullable boxed enum asks presence, then the tag" {
+        same(
+            lowering_refused(
+                "enum S {\n    Here(n: int, m: int)\n    Gone\n}\nfn f(x: S?) -> bool { x is .Gone }",
+            ),
+            "",
+        )
+    }
+    then "the `else` reads the name it read before, never the binding" {
+        same(
+            lowering_refused(
+                "enum S {\n    Here(int)\n    Gone\n}\nfn f(x: S, v: int) -> int { if x is .Here(v) { v } else { v } }",
+            ),
+            "",
+        )
+    }
+    then "a `while` binds what its condition asks `is` in its body" {
+        same(
+            lowering_refused(
+                "enum S {\n    Here(int)\n    Gone\n}\nfn f(x: S) -> int {\n    while x is .Here(v) { return v }\n    0\n}",
+            ),
+            "",
+        )
+    }
+    then "a refused `while` condition is refused once, never lowered again" {
+        same(
+            lowering_refused(
+                "type S = { of: List<int> }\nfn f(b: S?) -> int {\n    while b?.of.length is 4 { return 1 }\n    0\n}",
+            ),
+            "`List<int>?` may be absent, and a value that may be absent has no member `length`",
+        )
+    }
+}
+
+spec "lowers — a variant written with a leading dot" {
+    then "fills a seat written with a default as the enum the seat takes" {
+        same(
+            lowering_refused(
+                "enum A {\n    Any\n    Some\n}\nfn f(a: A = .Any) -> bool { a == .Some }\nlet x = f(.Some)",
+            ),
+            "",
+        )
+    }
+    then "and as a boxed enum the seat takes" {
+        same(
+            lowering_refused(
+                "enum A {\n    Any\n    Some\n    Where(admits: fn(int) -> bool)\n}\nfn f(a: A = .Any) -> bool { a is .Some }\nlet x = f(.Some)",
+            ),
+            "",
+        )
+    }
+    then "nests on the payload seat its variant declares, never the enum around it" {
+        same(
+            lowering_refused(
+                "enum W {\n    Reset\n}\nenum A {\n    Cut\n}\nfn taken(a: A) -> Result<int, W> {\n    match a {\n        .Cut -> .Err(.Reset),\n    }\n}",
+            ),
+            "",
+        )
+    }
+    then "and a type-named outer variant seats a shorthand payload the same" {
+        same(
+            lowering_refused(
+                "enum W {\n    Reset(int)\n}\nenum A {\n    Cut\n}\nfn taken(a: A) -> Result<int, W> {\n    match a {\n        .Cut -> Result.Err(.Reset(1)),\n    }\n}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lowers — a part after one of a type nothing lays out" {
+    then "a field read, a field written and a payload read of another package's are refused for that type, and what follows, never for their own width" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let dep = AvraPackage { name: "@q.dep" }
+        ctx.engine.buffered(EnginePlace.Package(dep.name).at("src/lib.av"), "export type R = { a: Nowhere, b: int?, c: string }\nexport enum E { V(Nowhere, int), W }\nexport fn held() -> R { held() }\nexport fn some() -> E { .W }\n")
+        dep.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        let app = AvraPackage { name: "app" }
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), "use @q.dep.lib.{E, R, held, some}\nfn read(r: R) -> string { r.c }\nfn write(mut r: R) { r.c = \"x\" }\nfn payload(e: E) -> int { match e { .V(_, n) -> n, .W -> 0 } }\nmut r = held()\nwrite(r)\nlet s = read(r)\nlet n = payload(some())\n")
+        app.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        same(
+            app.program("src/main.av").refused.map(it.voice.said).distinct().join(" | "),
+            "`Nowhere` names no type — no declaration this program reads declares it | `n` is read before any binding of it was lowered",
+        )
+    }
+}
+
+spec "lowers — a record type spreading another's fields" {
+    then "holds them in its place: a literal fills them, leaves a defaulted one off, and reads each" {
+        same(
+            lowering_refused(
+                "type S = { key: int = 0, site: int }\ntype B = { style: int = 1, ..S }\nlet b = B { site: 2 }\nlet k = b.key + b.site + b.style",
+            ),
+            "",
+        )
+    }
+    then "through a spread that spreads another" {
+        same(
+            lowering_refused(
+                "type R = { deep: int = 3 }\ntype S = { site: int, ..R }\ntype B = { ..S }\nlet b = B { site: 2 }\nlet k = b.deep + b.site",
+            ),
+            "",
+        )
+    }
+    then "a spread of an enum is said: it brings no fields" {
+        same(
+            lowering_refused("enum E {\n    a\n}\ntype B = { n: int = 1, ..E }"),
+            "`..E` spreads a record's fields in place, and `E` is no record",
+        )
+    }
+    then "a spread naming no record is said" {
+        same(
+            lowering_refused("type B = { n: int = 1, ..Nope }"),
+            "`..Nope` spreads a record's fields in place, and `Nope` is no record",
+        )
+    }
+    then "two records spreading each other are said, each cycle and duplicate field in order" {
+        same(
+            lowering_refused("type A = { a: int = 1, ..B }\ntype B = { b: int = 2, ..A }"),
+            "`A`'s fields spread `B`, and the spreads come back to `A` — its fields would never end; `A` gives the field `a` twice — a record's fields stand once; `B`'s fields spread `A`, and the spreads come back to `B` — its fields would never end; `B` gives the field `b` twice — a record's fields stand once",
+        )
+    }
+    then "a spread past a cycle never reached is lawful" {
+        same(
+            lowering_refused(
+                "type B = { b: int = 2, ..C }\ntype C = { c: int = 3, ..B }\ntype A = { ..B }",
+            ),
+            "`B`'s fields spread `C`, and the spreads come back to `B` — its fields would never end; `B` gives the field `b` twice — a record's fields stand once; `C`'s fields spread `B`, and the spreads come back to `C` — its fields would never end; `C` gives the field `c` twice — a record's fields stand once",
+        )
+    }
+    then "a field a spread brings twice is said" {
+        same(
+            lowering_refused("type C = { x: int = 1 }\ntype B = { x: int, ..C }"),
+            "`B` gives the field `x` twice — a record's fields stand once",
+        )
+    }
+    then "two spreads bringing one field are said" {
+        same(
+            lowering_refused("type C = { x: int = 1 }\ntype B = { ..C, ..C }"),
+            "`B` gives the field `x` twice — a record's fields stand once",
+        )
+    }
+    then "an own field a spread before it brings again is said" {
+        same(
+            lowering_refused("type C = { x: int = 1 }\ntype B = { ..C, x: int }"),
+            "`B` gives the field `x` twice — a record's fields stand once",
+        )
+    }
+    then "a nested default from a spread and a default written after it both run" {
+        same(
+            lowering_refused(
+                "type R = { deep: int = 3 }\ntype S = { site: int = 4, ..R }\ntype B = { width: int = 5, ..S }\nlet b = B {}\nlet v = b.width + b.site + b.deep",
+            ),
+            "",
+        )
+    }
+    then "a component spreads a record's fields too" {
+        same(
+            lowering_refused(
+                "type S = { x: int = 1 }\ncomponent C {\n    ..S\n    y: int = 2\n}\nC k { y: 3 }\nlet v = k.x + k.y",
+            ),
+            "",
+        )
+    }
+    then "`with` writes a field a spread brings and keeps the rest" {
+        same(
+            intrinsics_of(
+                "type S = { x: int = 1 }\ntype B = { ..S, y: int = 2 }\nlet b = B { x: 3, y: 4 }\nlet c = b with { x: 5 }\nlet v = c.x",
+            ),
+            "r0 = 3; r1 = 4; r2 = pack(r0, r1); r3 = 5; r4 = extract(r2, 1); r5 = pack(r3, r4); r6 = extract(r5, 0)",
+        )
+    }
+    then "a method reads a field a spread brings" {
+        same(
+            program(
+                "type S = { x: int = 1 }\ntype B = { ..S, y: int = 2 }\nimpl B {\n    fn sum() -> int { self.x + self.y }\n}\nlet b = B { x: 3, y: 4 }\nlet v = b.sum()",
+            ),
+            "S~default_x: {; r0 = 1; } r0; ret r0 | B~default_y: {; r0 = 2; } r0; ret r0 | B::sum: {; r1 = extract(r0, 0); r2 = extract(r0, 1); r3 = r1 + r2; } r3; ret r3 | r0 = 3; r1 = 4; r2 = pack(r0, r1); r3 = B::sum(r2)",
+        )
+    }
+}
+
+spec "lowers — a record literal's spread" {
+    then "lowers, refusing nothing" {
+        same(lowering_refused("type P = { x: int = 1 }\nlet p = P { x: 1 }\nlet q = P { ..p }"), "")
+    }
+}
+
+spec "lowers — a map literal's spread" {
+    then "writes each pair of the spread map into the new one" {
+        same(lowering_refused("let a = {\"x\": 1}\nlet m = {..a, \"y\": 2}"), "")
+    }
+    then "walks the spread map's keys and values" {
+        let text = "let a = {\"x\": 1}\nlet m = {..a, \"y\": 2}"
+        let walked = intrinsics_of(text).contains("avra_map_walk_keys")
+        same("${walked}", "true")
+    }
+}
+
+spec "lowers — an empty `{}` nothing reads" {
+    then "is the empty block, as an arm of a match no one reads and as a lambda answering nothing" {
+        same(
+            lowering_refused(
+                "enum K { A, B }\nfn run(body: fn(int)) { body(1) }\nfn f(k: K) -> int {\n    match k {\n        .A -> { return 1 },\n        .B -> {},\n    }\n    run((_x) -> {})\n    0\n}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lowers — the failure channel" {
+    then "a `fail` answers its failure as an `Err`" {
+        same(
+            failing(
+                "fn f(b: bool) -> Result<int, string> {\n    if b { fail \"no\" }\n    .Ok(1)\n}\nlet r = f(true)",
+            ),
+            "f: {; if r0; r1 = \"no\"; r2 = 1; r3 = pack(r2, r1); leave r3; r4 = 0; arm r4; r5 = 0; r6 = end r5; r7 = 1; r8 = 0; r9 = pack(r8, r7); } r9; ret r9",
+        )
+    }
+    then "an `errdefer` runs where `?` fails, and at the block's end only behind the answer's tag" {
+        same(
+            failing(
+                "fn f(r: Result<int, string>) -> Result<int, string> {\n    errdefer avra_note(1)\n    let v = r?\n    .Ok(v)\n}\nlet r = f(.Ok(1))",
+            ),
+            "f: {; ?; r1 = 1; rt avra_note(r1); }; r2 = extract(r0, 0); r3 = 0; r4 = r2 == r3; if r4; r5 = extract(r0, 1); arm r5; ?; }; r6 = 1; rt avra_note(r6); leave r0; r7 = 0; r8 = end r7; r9 = 0; r10 = pack(r9, r8); r11 = extract(r10, 0); r12 = 0; r13 = r11 == r12; ?; }; if r13; r14 = 0; arm r14; r15 = 1; rt avra_note(r15); r16 = 0; r17 = end r16; } r10; ret r10",
+        )
+    }
+    then "an `errdefer` runs at a `return` only where its answer fails, its tag tested" {
+        same(
+            failing(
+                "fn f(r: Result<int, string>) -> Result<int, string> {\n    errdefer avra_note(1)\n    return r\n}\nlet r = f(.Ok(1))",
+            ),
+            "f: {; ?; r1 = 1; rt avra_note(r1); }; r2 = extract(r0, 0); r3 = 0; r4 = r2 == r3; ?; }; if r4; r5 = 0; arm r5; r6 = 1; rt avra_note(r6); r7 = 0; r8 = end r7; leave r0; ?; }; r9 = 0; r10 = -1; r11 = 0; r12 = pack(r10, r11); } r12; ret r12",
+        )
+    }
+    then "a fn its `return` leaves answers its declared `Result`, as a tag and its word, whatever its block's end holds" {
+        let l = avra_lowered(
+            "${NOTED}fn f(r: Result<int, string>) -> Result<int, string> {\n    errdefer avra_note(1)\n    return r\n}\nlet r = f(.Ok(1))",
+            [],
+            [prelude_layer(prelude_verbs(verb_files()))],
+        )
+        same(
+            "${l.units.any(it.symbol.spelled() == "f" && it.answer != null && it.answer! is .Tagged)}",
+            "true",
+        )
+    }
+    then "a `fail` runs the defers and the errdefers, last first" {
+        same(
+            failing(
+                "fn f() -> Result<int, string> {\n    defer avra_note(1)\n    errdefer avra_note(2)\n    fail \"no\"\n}\nlet r = f()",
+            ),
+            "f: {; ?; r0 = 1; rt avra_note(r0); }; ?; r1 = 2; rt avra_note(r1); }; r2 = \"no\"; r3 = 1; r4 = pack(r3, r2); r5 = extract(r4, 0); r6 = 0; r7 = r5 == r6; ?; }; if r7; r8 = 0; arm r8; r9 = 2; rt avra_note(r9); r10 = 0; r11 = end r10; ?; }; r12 = 1; rt avra_note(r12); leave r4; ?; }; ?; }; r13 = 1; rt avra_note(r13); r14 = 0; r15 = -1; r16 = 0; r17 = pack(r15, r16); } r17; ret r17",
+        )
+    }
+    then "a fn's last value that fails runs its errdefers" {
+        same(
+            failing(
+                "fn f(r: Result<int, string>) -> Result<int, string> {\n    errdefer avra_note(1)\n    r\n}\nlet r = f(.Ok(1))",
+            ),
+            "f: {; ?; r1 = 1; rt avra_note(r1); }; r2 = extract(r0, 0); r3 = 0; r4 = r2 == r3; ?; }; if r4; r5 = 0; arm r5; r6 = 1; rt avra_note(r6); r7 = 0; r8 = end r7; } r0; ret r0",
+        )
+    }
+}
+
+spec "lowers — interpolation" {
+    then "each piece and each hole appended in order to one text, an int by its row" {
+        same(
+            shown("let n = 2\n\"a\${n}b\""),
+            "r0 = 2; rt avra_text_begin(); r1 = \"a\"; rt avra_text_add(r1); rt avra_text_add_int(r0); r2 = \"b\"; rt avra_text_add(r2); r3 = rt avra_text_end(); rt avra_puts(r3)",
+        )
+    }
+    then "an empty piece joins to nothing, and text is shown as itself" { same(shown("let s = \"x\"\n\"\${s}\""), "r0 = \"x\"; rt avra_puts(r0)") }
+    then "a truth by its row, escapes read in the pieces" {
+        same(
+            shown("\"\\t\${true}\""),
+            "r0 = true; rt avra_text_begin(); r1 = \"\t\"; rt avra_text_add(r1); rt avra_text_add_bool(r0); r2 = rt avra_text_end(); rt avra_puts(r2)",
+        )
+    }
+}
+
+spec "lowers — branches, attacked" {
+    then "a value `if` whose arms are of two types is refused by its typing, never lowered" {
+        same(
+            avra_lowered("if true { 1 } else { \"a\" }").refused.map(it.voice.said).join("; "),
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "a binding wider than its value lifts it: present, beside the value" {
+        same(shown("let x: int? = 1"), "r0 = 1; r1 = true; r2 = pack(r1, r0)")
+    }
+}
+
+spec "lowers — fns, scoped" {
+    then "a fn body reading a top-level `let` is refused by its scope, before any register" {
+        same(
+            alone("let x = 1\nfn f() -> int { x }\nf()").refused.map(it.voice.said).join("; "),
+            "`x` is a run-time binding of the top level — a fn body sees declarations, not the values around it",
+        )
+    }
+    then "and says how to read it instead" {
+        same(
+            alone("let x = 1\nfn f() -> int { x }\nf()").refused.map(it.shown()).join("; "),
+            "`x` is a run-time binding of the top level — a fn body sees declarations, not the values around it\n  = help: pass `x` in as a parameter, or make it a `const`",
+        )
+    }
+}
+
+spec "lowers — declarations" {
+    then "a type, an enum, a trait and a use lower no code" {
+        same(
+            shown("type P = { x: int }\nenum E { a, b }\ntrait T { fn f() -> int }\n1"),
+            "r0 = 1; r1 = rt avra_int_text(r0); rt avra_puts(r1)",
+        )
+    }
+    then "a program whose last statement is no expression shows nothing" {
+        same(shown("let a = 1\nlet b = a + 1"), "r0 = 1; r1 = 1; r2 = r0 + r1")
+    }
+}
+
+spec "lowers — methods" {
+    then "a method is a unit named by its type, `self` its first seat, called with its subject first" {
+        same(
+            program(
+                "type P = { x: int }\nimpl P {\n    fn twice(n: int) -> int { n + n }\n}\nfn f(p: P) -> int { p.twice(2) }",
+            ),
+            "P::twice: {; r2 = r1 + r1; } r2; ret r2 | f: {; r1 = 2; r2 = P::twice(r0, r1); } r2; ret r2 | ",
+        )
+    }
+    then "a call no fn answers refuses where it is written" {
+        same(
+            alone("fn f(s: string) -> int { s.size() }\nf(\"a\")")
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "`string` has no member `size`",
+        )
+    }
+}
+
+spec "lowers — self" {
+    then "`self` wears its impl's type, so a method called on it is its type's" {
+        same(
+            program(
+                "type Id = int\nimpl Id {\n    fn same() -> Id { self }\n    fn again() -> Id { self.same() }\n}\nfn f(i: Id) -> Id { i.again() }",
+            ),
+            "Id::same: {; } r0; ret r0 | Id::again: {; r1 = Id::same(r0); } r1; ret r1 | f: {; r1 = Id::again(r0); } r1; ret r1 | ",
+        )
+    }
+    then "`self` outside a method refuses" {
+        same(
+            avra_lowered("self").refused.map(it.voice.said).join("; "),
+            "`self` is read only inside a method — an `impl`'s fn",
+        )
+    }
+    then "`self` wears its impl's type where nothing else pins it" {
+        same(
+            avra_lowered("type Id = int\nimpl Id {\n    fn g() -> bool { self }\n}")
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "this is `Id`, and `bool` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "lowers — self, placed" {
+    then "`self` stands in an impl, a trait or a component, a template, and nowhere else" {
+        same(
+            astray_in(
+                "trait T {\n    fn f() -> int { self.g() }\n}\ncomponent c {\n    fn f() -> int { self.n }\n}\nfn q() -> Code { quote { self.n } }\nfn h() -> int { self.n }",
+            )
+                .map(it.voice.said)
+                .join(","),
+            "`self` is read only inside a method — an `impl`'s fn",
+        )
+    }
+}
+
+spec "lowers — a jump, placed" {
+    then "a `break` stands in a loop of its own body, and in no lambda in it" {
+        let astray = (body: string) -> astray_in("fn f() {\n    ${body}\n}").length
+        same(
+            [
+                "while true { break }",
+                "while true { let g = () -> { break } }",
+                "while true { let g = () -> { for _i in 0..2 { continue } } }",
+                "break",
+            ]
+                .map(astray)
+                .map("${it}")
+                .join(" "),
+            "0 1 0 1",
+        )
+    }
+    then "a `break` or a `continue` in a `while`'s condition is refused" {
+        let said = (body: string) -> astray_in("fn f() {\n    ${body}\n}")
+            .map(it.voice.said)
+            .join("; ")
+        same(
+            [
+                "while true { while if true { break } else { false } { } }",
+                "while if true { continue } else { false } { }",
+            ]
+                .map(said)
+                .join(" | "),
+            "a jump in a loop's condition reads two ways — move it into the body | a jump in a loop's condition reads two ways — move it into the body",
+        )
+    }
+}
+
+spec "lowers — lists" {
+    then "a list written out whole is the binary's own data, read where it lies" {
+        same(
+            shown("[1, 2]"),
+            "r0 = data; r1 = rt avra_array_len(r0); r2 = rt avra_array_sized(r1); r3 = 0; r4 = cell; *r4 = r3; loop; r5 = *r4; r6 = r5 < r1; while r6; r7 = 1; r8 = r5 + r7; *r4 = r8; {; r9 = rt avra_slot_get(r0, r5); r10 = rt avra_int_text(r9); rt avra_array_push(r2, r10); }; again; r11 = rt avra_strs_text(r2); rt avra_puts(r11)",
+        )
+    }
+    then "a list of words is packed, each element pushed in order" {
+        same(
+            shown("let n = 1\n[n, 2]"),
+            "r0 = 1; r1 = 2; r2 = rt avra_array_sized_words(r1); rt avra_array_push(r2, r0); r3 = 2; rt avra_array_push(r2, r3); r4 = rt avra_array_len(r2); r5 = rt avra_array_sized(r4); r6 = 0; r7 = cell; *r7 = r6; loop; r8 = *r7; r9 = r8 < r4; while r9; r10 = 1; r11 = r8 + r10; *r7 = r11; {; r12 = rt avra_slot_get(r2, r8); r13 = rt avra_int_text(r12); rt avra_array_push(r5, r13); }; again; r14 = rt avra_strs_text(r5); rt avra_puts(r14)",
+        )
+    }
+    then "a list of text is a list of boxes, and a spread extends it" {
+        same(
+            shown("let a = [\"x\"]\n[..a, \"y\"]"),
+            "r0 = data; r1 = 2; r2 = rt avra_array_sized(r1); rt avra_array_extend(r2, r0); r3 = \"y\"; rt avra_array_push(r2, r3); r4 = rt avra_array_len(r2); r5 = rt avra_array_sized(r4); r6 = 0; r7 = cell; *r7 = r6; loop; r8 = *r7; r9 = r8 < r4; while r9; r10 = 1; r11 = r8 + r10; *r7 = r11; {; r12 = rt avra_slot_get(r2, r8); rt avra_array_push(r5, r12); }; again; r13 = rt avra_strs_text(r5); rt avra_puts(r13)",
+        )
+    }
+    then "an empty list takes its element from its seat" {
+        same(
+            shown("let a: List<bool> = []\na"),
+            "r0 = 0; r1 = rt avra_array_sized_words(r0); r2 = rt avra_array_len(r1); r3 = rt avra_array_sized(r2); r4 = 0; r5 = cell; *r5 = r4; loop; r6 = *r5; r7 = r6 < r2; while r7; r8 = 1; r9 = r6 + r8; *r5 = r9; {; r10 = rt avra_slot_get(r1, r6); r11 = rt avra_bool_text(r10); rt avra_array_push(r3, r11); }; again; r12 = rt avra_strs_text(r3); rt avra_puts(r12)",
+        )
+    }
+}
+
+spec "lowers — members the language owns" {
+    then "a property that is one row is that row, handed its subject" {
+        same(
+            intrinsics_of("let s = \"ab\"\nlet n = s.length"),
+            "r0 = \"ab\"; r1 = rt avra_str_len(r0)",
+        )
+    }
+    then "a verb that is one row is that row, handed its subject then its arguments" {
+        same(
+            intrinsics_of("let s = [\"a\"].join(\",\")"),
+            "r0 = data; r1 = \",\"; r2 = rt avra_str_join(r0, r1)",
+        )
+    }
+    then "an index reads a word or a box" {
+        same(
+            intrinsics_of("let xs = [7]\nlet x = xs[0]"),
+            "r0 = data; r1 = 0; r2 = rt avra_array_holds(r0, r1); r3 = 0; r4 = r2 != r3; if r4; r5 = 0; arm r5; r6 = rt avra_array_len(r0); r7 = \"\"; r8 = 0; r9 = \"`xs[0]`\"; rt avra_trap_index_at(r7, r8, r9, r1, r6); r10 = 0; r11 = end r10; r12 = rt avra_slot_get(r0, r1)",
+        )
+    }
+}
+
+/// `text` lowered as a program over the members the language's own types declare, as its entry's instructions and
+/// what it refused.
+fn intrinsics_of(text: string) -> string {
+    let l = avra_lowered(text, [], [prelude_layer(prelude_verbs(verb_files()))])
+    [spelled(l.ins)]
+        .concat(l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said))
+        .join(" | ")
+}
+
+/// The members the specs' language declares on its own types, as the prelude's `verbs/` files would.
+fn verb_files() -> Map<string, string> {
+    {
+        "verbs/Map.av": "fn get<K, V>(m: Map<K, V>, key: K) -> V? {}\nfn set<K, V>(mut m: Map<K, V>, key: K, value: V) {}",
+        "verbs/List.av": "@row(\"avra_str_join\")\nfn join(xs: List<string>, by: string) -> string {}\n@row(\"avra_array_push\")\nfn push<T>(mut xs: List<T>, x: T) {}",
+        "verbs/Result.av": "@variant\nfn Ok<T, E>(r: Result<T, E>, value: T) -> Result<T, E> {}\n@variant\nfn Err<T, E>(r: Result<T, E>, error: E) -> Result<T, E> {}",
+        "verbs/statics/Cell.av": "fn new<T>(value: T) -> Cell<T> {}",
+        "verbs/Cell.av": "fn get<T>(c: Cell<T>) -> T {}\nfn set<T>(c: Cell<T>, value: T) {}",
+        "verbs/statics/Listed.av": "fn all() -> List<Listed> {}",
+        "verbs/statics/ptr.av": "fn of<T>(value: T) -> ptr {}",
+        "verbs/props/Listed.av": "fn ordinal(x: Listed) -> int {}\nfn name(x: Listed) -> string {}",
+    }
+}
+
+spec "lowers — catch" {
+    then "a fallback of `null` widens the ok value to the nullable the catch answers" {
+        same(
+            intrinsics_of("let r: Result<int, string> = .Ok(2)\nlet n = r catch null"),
+            "r0 = 2; r1 = 0; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = extract(r2, 1); r7 = true; r8 = pack(r7, r6); arm r8; r9 = 0; r10 = false; r11 = 0; r12 = pack(r10, r11); r13 = end r12",
+        )
+    }
+    then "a `Result` caught answers its ok value, else the fallback" {
+        same(
+            intrinsics_of("let r: Result<int, string> = .Err(\"x\")\nlet n = r catch 7"),
+            "r0 = \"x\"; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = extract(r2, 1); arm r6; r7 = 7; r8 = end r7",
+        )
+    }
+    then "a fallback in a block is the fallback itself, whatever its value reads as a pattern" {
+        same(
+            intrinsics_of("let r: Result<int, string> = .Err(\"x\")\nlet n = r catch { 7 }"),
+            intrinsics_of("let r: Result<int, string> = .Err(\"x\")\nlet n = r catch 7"),
+        )
+    }
+    then "its arms are matched against the failure" {
+        same(
+            intrinsics_of(
+                "enum E {\n    lost\n    gone\n}\nlet r: Result<int, E> = .Err(E.gone)\nlet n = r catch {\n    .lost -> 1\n    .gone -> 2\n}",
+            ),
+            "r0 = 1; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = extract(r2, 1); arm r6; r7 = extract(r2, 1); r8 = 0; r9 = r7 == r8; if r9; r10 = true; r11 = 1; arm r11; r12 = 1; r13 = r7 == r12; if r13; r14 = true; r15 = 2; arm r15; r16 = \"\"; r17 = 0; r18 = \"no arm of this `match` takes its value\"; rt avra_trap_at(r16, r17, r18); r19 = 0; r20 = end r19; r21 = end r20; r22 = end r21",
+        )
+    }
+    then "a pattern takes the failure, binding what it names" {
+        same(
+            intrinsics_of("let r: Result<int, string> = .Err(\"x\")\nlet n = r catch e -> e.length"),
+            "r0 = \"x\"; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = extract(r2, 1); arm r6; r7 = extract(r2, 1); r8 = true; if r8; r9 = true; r10 = rt avra_str_len(r7); arm r10; r11 = \"\"; r12 = 0; r13 = \"no arm of this `match` takes its value\"; rt avra_trap_at(r11, r12, r13); r14 = 0; r15 = end r14; r16 = end r15",
+        )
+    }
+}
+
+spec "lowers — index, typed" {
+    then "an index reads a list" {
+        same(
+            avra_lowered("let n: int = 3\nlet x = n[0]").refused.map(it.voice.said).join("; "),
+            "this is `int`, and a `List` whose parts are not known yet is wanted here — the two cannot be one",
+        )
+    }
+    then "a number literal read as a list is refused, once it settles as an int" {
+        same(
+            avra_lowered("let n = 3\nlet x = n[0]").refused.map(it.voice.said).join("; "),
+            "this is `int`, and a `List` whose parts are not known yet is wanted here — the two cannot be one",
+        )
+    }
+    then "an index is an int" {
+        same(
+            avra_lowered("let xs = [1]\nlet x = xs[\"a\"]").refused.map(it.voice.said).join("; "),
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+spec "lowers — index, read through a name" {
+    then "a named list is indexed as its shape" {
+        same(
+            avra_lowered("type Rows = List<int>\nlet r: Rows = [1]\nlet x = r[0]")
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+    then "a named int indexes as its shape" {
+        same(
+            avra_lowered("type At = int\nlet i: At = 0\nlet x = [1][i]")
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "lowers — records" {
+    then "a flat record packs its fields in their declared order, whatever order they are given in" {
+        same(
+            intrinsics_of("type P = { x: int, y: bool }\nlet p = P { y: true, x: 3 }\nlet v = p.x"),
+            "r0 = true; r1 = 3; r2 = pack(r1, r0); r3 = extract(r2, 0)",
+        )
+    }
+    then "a record holding text is a box of one slot a field, read at its slot" {
+        same(
+            intrinsics_of(
+                "type N = { a: int, s: string }\nlet n = N { a: 1, s: \"z\" }\nlet v = n.s",
+            ),
+            "r0 = 1; r1 = \"z\"; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r0); rt avra_array_push(r3, r1); r4 = 1; r5 = rt avra_slot_get(r3, r4)",
+        )
+    }
+    then "a field a literal leaves off takes its default, run where the literal stands" {
+        same(
+            program("type D = { a: int = 1, b: int }\nlet d = D { b: 2 }"),
+            "D~default_a: {; r0 = 1; } r0; ret r0 | r0 = 2; r1 = D~default_a(); r2 = pack(r1, r0)",
+        )
+    }
+    then "a field with no default a literal leaves off is refused" {
+        same(
+            avra_lowered("type D = { a: int = 1, b: int }\nlet d = D {}")
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "the field `b` is given no value, and it has no default",
+        )
+    }
+    then "an init naming a field its record does not declare is refused once, naming it" {
+        same(
+            avra_lowered("type D = { a: int, b: int }\nlet d = D { a: 1, bb: 2 }")
+                .refused
+                .map((s) -> "${s.voice.said} — ${s.voice.help ?? ""}")
+                .join("; "),
+            "`D` declares no field `bb` — write a field `D` declares: `a`, `b`",
+        )
+    }
+    then "a `with` naming a field its record does not declare is refused, naming it" {
+        same(
+            avra_lowered(
+                "type D = { a: int, b: int }\nlet d = D { a: 1, b: 2 }\nlet e = d with { bb: 3 }",
+            )
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "`D` declares no field `bb`",
+        )
+    }
+}
+
+spec "a const lowers" {
+    then "a const read in a fn is a call of the unit that answers it" {
+        let l = avra_lowered("const LIMIT = 41\nfn f() -> int { LIMIT + 1 }\nf()")
+        all_of(
+            [
+                same(
+                    [s.voice.said for u in l.units for s in u.refused]
+                        .concat(l.refused.map(it.voice.said))
+                        .join("; "),
+                    "",
+                ),
+                same(l.units.map(it.symbol.spelled()).join(", "), "LIMIT, f"),
+            ],
+        )
+    }
+}
+
+spec "a const read at the top level" {
+    then "a const read in an interpolation at the top level is a call of its unit" {
+        let l = avra_lowered(
+            "const NAME = \"avra\"\nextern fn shown(s: string)\nshown(\"\${NAME}\")",
+        )
+        same(
+            [s.voice.said for u in l.units for s in u.refused]
+                .concat(l.refused.map(it.voice.said))
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a `for` lowers" {
+    then "a `for` over a range and over a list lowers whole" {
+        let l = avra_lowered(
+            "extern fn shown(n: int)\nfor i in 0..3 { shown(i) }\nfor i, x in [5, 6] { shown(i + x) }",
+        )
+        same(
+            [s.voice.said for u in l.units for s in u.refused]
+                .concat(l.refused.map(it.voice.said))
+                .join("; "),
+            "",
+        )
+    }
+    then "a `for` over what no walk reads is refused at its source" {
+        let l = avra_lowered("extern fn shown(n: int)\nfor c in \"ab\" { shown(1) }")
+        same(
+            l.refused.map(it.voice.said).join("; "),
+            "a `for` walks a list, a map, a set, a range or bytes, and this is `string`",
+        )
+    }
+}
+
+spec "a jump lowers" {
+    then "a `break` and a `continue` end the innermost loop's turn" {
+        let l = avra_lowered(
+            "extern fn shown(n: int)\nfor i in 0..5 {\n    if i == 1 { continue }\n    if i == 3 { break }\n    shown(i)\n}",
+        )
+        all_of(
+            [
+                same(l.refused.map(it.voice.said).join("; "), ""),
+                same("${l.ins.filter(it is .LoopJump).length}", "2"),
+            ],
+        )
+    }
+    then "a jump naming no loop open where it stands is refused: a value, or a loop around the lambda it stands in" {
+        let refused = (text: string) -> avra_lowered(text)
+            .units
+            .flat_map(it.refused)
+            .concat(avra_lowered(text).refused)
+            .map(it.voice.said)
+            .join("; ")
+        same(
+            "${refused("let y = 1\nfor i in 0..5 { continue y }")} / ${refused("for x in 0..5 {\n    let f = () -> { for y in 0..2 { break x } }\n    f()\n}")}",
+            "`continue` names a loop by its `for`'s binder, and `y` is no enclosing `for`'s here / `break` names a loop by its `for`'s binder, and `x` is no enclosing `for`'s here",
+        )
+    }
+    then "a jump naming a `for`'s binder leaves each loop inside it" {
+        let l = avra_lowered(
+            "for x in 0..5 {\n    for y in 0..5 {\n        if y == 2 { break x }\n        if y == 1 { continue }\n    }\n}",
+        )
+        same(
+            l
+                .ins
+                .map(match it { .LoopJump(outward, again) -> "${outward} ${again}", rest -> "" })
+                .filter(it != "")
+                .join(", "),
+            "1 false, 0 true",
+        )
+    }
+}
+
+spec "a program that does not parse" {
+    then "is refused at the error, never lowered from what was read" {
+        let l = avra_lowered("mut n = 0\nwhile true { n = n + 1 if n == 4 { break } }\nn")
+        same("${l.refused.length > 0} ${l.units.length} ${l.ins.length}", "true 0 0")
+    }
+    then "is none where the second statement of a body begun on its brace's line has a line of its own" {
+        same(
+            avra_lowered("mut n = 0\nwhile true { n = n + 1\n if n == 4 { break } }\nn")
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a jump outside a loop" {
+    then "is refused, never lowered" {
+        same(
+            avra_lowered("break").refused.map(it.voice.said).join("; "),
+            "a `break` or a `continue` stands in a loop",
+        )
+    }
+}
+
+spec "a nullable" {
+    then "`null` fills a nullable seat as its absence, and a value fills it lifted" {
+        same(
+            shown("let a: int? = null\nlet b: int? = 3\nlet c: string? = null"),
+            "r0 = 0; r1 = false; r2 = 0; r3 = pack(r1, r2); r4 = 3; r5 = true; r6 = pack(r5, r4); r7 = 0; r8 = 0",
+        )
+    }
+}
+
+spec "a nullable seat of a call" {
+    then "an argument is laid out as the seat it fills: `null` absent, a value present" {
+        same(
+            lowered_beside("fn f(x: int?) -> int { 7 }\nf(null)\nf(3)", ""),
+            "f@t/: {; r1 = 7; } r1; ret r1 | {; r0 = 0; r1 = false; r2 = 0; r3 = pack(r1, r2); r4 = f@t/(r3); r5 = 3; r6 = true; r7 = pack(r6, r5); r8 = f@t/(r7); r9 = rt avra_int_text(r8); rt avra_puts(r9); }; exit 0",
+        )
+    }
+}
+
+spec "a comparison with `null`" {
+    then "asks a nullable whether it is present, and a value of no nullable type is" {
+        same(
+            shown("let a: int? = null\nlet x = a == null\nlet y = 3 != null"),
+            "r0 = 0; r1 = false; r2 = 0; r3 = pack(r1, r2); r4 = 0; r5 = extract(r3, 0); r6 = !r5; r7 = 3; r8 = 0; r9 = true",
+        )
+    }
+    then "no other operation reads an absence" {
+        same(
+            avra_lowered("let a: int? = null\nlet x = a < null")
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "`<` reads no absence — only `==` and `!=` compare with `null`",
+        )
+    }
+}
+
+spec "`??`" {
+    then "answers what its left holds where it is present, else its right, asked only then" {
+        same(
+            shown("let a: int? = 5\nlet x = a ?? 0"),
+            "r0 = 5; r1 = true; r2 = pack(r1, r0); r3 = extract(r2, 0); if r3; r4 = extract(r2, 1); arm r4; r5 = 0; r6 = end r5",
+        )
+    }
+}
+
+spec "a store into a nullable cell" {
+    then "lays the value out as the cell" {
+        same(
+            shown("mut x: int? = null\nx = 3"),
+            "r0 = 0; r1 = false; r2 = 0; r3 = pack(r1, r2); r4 = cell; *r4 = r3; r5 = 3; r6 = true; r7 = pack(r6, r5); *r4 = r7",
+        )
+    }
+}
+
+spec "a lambda" {
+    then "is a unit of its own whose closure carries what it caught, and a call through a value calls its code" {
+        same(
+            lowered_beside("let k = 10\nlet f = (x: int) -> x + k\nf(2)", ""),
+            "~lambda_arrow_0: {; r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = r1 + r3; } r4; ret r4 | {; r0 = 10; r1 = &~lambda_arrow_0; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 2; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4); r8 = rt avra_int_text(r7); rt avra_puts(r8); }; exit 0",
+        )
+    }
+}
+
+spec "lowers — a `state` seat" {
+    then "takes the box of a `state` place and refuses a value" {
+        same(
+            [
+                refused_of(
+                    "fn bump(state n: int) {\n    n = n + 1\n}\nfn act() {\n    state c: int = 0\n    bump(c)\n}\nact()",
+                ),
+                "${refused_of("fn bump(state n: int) {\n    n = n + 1\n}\nbump(1)").contains("`state` seat")}",
+            ]
+                .join(" "),
+            " true",
+        )
+    }
+    then "passes a module `state` and a `state` field to a `state` seat, forwarding a seat" {
+        all_of(
+            [
+                same(
+                    refused_of(
+                        "state total: int = 0\nfn bump(state n: int) {\n    n = n + 1\n}\nfn twice(state n: int) {\n    bump(n)\n    bump(n)\n}\ntwice(total)",
+                    ),
+                    "",
+                ),
+                same(
+                    refused_of(
+                        "type R = { state n: int }\nfn bump(state n: int) {\n    n = n + 1\n}\nlet r = R { n: 0 }\nbump(r.n)",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "lowers — a `state` field" {
+    then "stands in one box of its own, read through it and handed on whole by a `with`" {
+        same(
+            shown(
+                "type R = { state n: int, k: int }\nlet r = R { n: 1, k: 2 }\nlet v = r.n\nlet w = r with { k: 3 }",
+            ),
+            "r0 = 1; r1 = 2; r2 = 1; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r0); r4 = 2; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); rt avra_array_push(r5, r1); r6 = 0; r7 = rt avra_slot_get(r5, r6); r8 = 0; r9 = rt avra_slot_get(r7, r8); r10 = 3; r11 = 0; r12 = rt avra_slot_get(r5, r11); r13 = 2; r14 = rt avra_array_sized(r13); rt avra_array_push(r14, r12); rt avra_array_push(r14, r10)",
+        )
+    }
+}
+
+spec "a variant" {
+    then "is its tag where its enum carries nothing" {
+        same(shown("enum C {\n    a\n    b\n}\nlet x = C.b\nlet y: C = .a"), "r0 = 1; r1 = 0")
+    }
+    then "is made by its own name alone — a static fn of its enum is called, never made" {
+        same(
+            program(
+                "enum C {\n    a\n    b\n}\nimpl C {\n    static fn none() -> C { C.a }\n}\nlet x = C.none()\nlet y = C.b",
+            ),
+            "C::none: {; r0 = 0; } r0; ret r0 | r0 = C::none(); r1 = 1",
+        )
+    }
+    then "is its tag beside its payload where each fits a word" {
+        same(
+            shown("enum V {\n    n\n    s(string)\n}\nlet x = V.s(\"q\")"),
+            "r0 = \"q\"; r1 = 1; r2 = pack(r1, r0)",
+        )
+    }
+    then "of `Result` is tagged in the order the prelude declares its variants" {
+        same(
+            intrinsics_of(
+                "let r: Result<int, string> = .Ok(6)\nlet f: Result<int, string> = .Err(\"x\")",
+            ),
+            "r0 = 6; r1 = 0; r2 = pack(r1, r0); r3 = \"x\"; r4 = 1; r5 = pack(r4, r3)",
+        )
+    }
+    then "of `Result` carries an absence as its seat holds one" {
+        same(
+            intrinsics_of("let r: Result<int?, string> = .Ok(null)"),
+            intrinsics_of("let n: int? = null\nlet r: Result<int?, string> = .Ok(n)"),
+        )
+    }
+    then "of `Result` names no variant where no prelude declares them" {
+        same(
+            avra_lowered("let r: Result<int, string> = .Ok(6)")
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "`Result.Ok` is read, and only a member that is one runtime row lowers yet",
+        )
+    }
+    then "is a box of its tag and its payloads where they do not fit a word" {
+        same(
+            shown("enum B {\n    n\n    p(int, int)\n}\nlet x = B.p(1, 2)"),
+            "r0 = 1; r1 = 2; r2 = 1; r3 = 3; r4 = rt avra_array_sized(r3); rt avra_array_push(r4, r2); rt avra_array_push(r4, r0); rt avra_array_push(r4, r1)",
+        )
+    }
+}
+
+spec "a match" {
+    then "takes the first arm whose pattern takes its value, binding what the pattern names" {
+        same(
+            shown(
+                "enum V {\n    n\n    s(int)\n}\nlet x = V.s(4)\nlet y = match x {\n    .n -> 0\n    .s(k) -> k\n}",
+            ),
+            "r0 = 4; r1 = 1; r2 = pack(r1, r0); r3 = extract(r2, 0); r4 = 0; r5 = r3 == r4; if r5; r6 = true; r7 = 0; arm r7; r8 = extract(r2, 0); r9 = 1; r10 = r8 == r9; if r10; r11 = extract(r2, 1); r12 = true; arm r12; r13 = false; r14 = end r13; if r14; r15 = extract(r2, 1); r16 = true; r17 = true; arm r15; r18 = \"\"; r19 = 0; r20 = \"no arm of this `match` takes its value\"; rt avra_trap_at(r18, r19, r20); r21 = 0; r22 = end r21; r23 = end r22",
+        )
+    }
+    then "a payload binder whose value is a `Result` itself fills the seat and lowers" {
+        same(
+            lowering_refused(
+                "fn take(r: Result<int, int>) -> int {\n    match r {\n        .Ok(v) -> v,\n        .Err(_) -> 0,\n    }\n}\nfn f(r: Result<Result<int, int>, int>) -> int {\n    match r {\n        .Ok(inner) -> take(inner),\n        .Err(_) -> 0,\n    }\n}\nf(.Ok(.Ok(3)))",
+            ),
+            "",
+        )
+    }
+}
+spec "a literal pattern" {
+    then "over text asks the runtime whether the texts are equal" {
+        same(
+            shown("let s = \"q\"\nlet n = match s {\n    \"a\" -> 1\n    _ -> 0\n}"),
+            "r0 = \"q\"; r1 = \"a\"; r2 = rt avra_streq(r0, r1); r3 = 0; r4 = r2 != r3; if r4; r5 = true; r6 = 1; arm r6; r7 = true; if r7; r8 = true; r9 = 0; arm r9; r10 = \"\"; r11 = 0; r12 = \"no arm of this `match` takes its value\"; rt avra_trap_at(r10, r11, r12); r13 = 0; r14 = end r13; r15 = end r14",
+        )
+    }
+}
+
+spec "a cell" {
+    then "is a one-slot box, read and written at its slot" {
+        same(
+            intrinsics_of("let c = Cell.new(1)\nc.set(2)\nlet x = c.get()"),
+            "r0 = 1; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = 2; r4 = 0; rt avra_slot_put(r2, r4, r3); r5 = 0; r6 = 0; r7 = rt avra_slot_get(r2, r6)",
+        )
+    }
+}
+
+spec "a cell of a nullable" {
+    then "holds its presence beside its value" {
+        same(
+            intrinsics_of("let c: Cell<int?> = Cell.new(null)\nc.set(3)"),
+            "r0 = 0; r1 = false; r2 = 0; r3 = pack(r1, r2); r4 = 1; r5 = rt avra_array_sized(r4); r6 = extract(r3, 0); r7 = extract(r3, 1); rt avra_array_push_maybe(r5, r6, r7); r8 = 3; r9 = true; r10 = pack(r9, r8); r11 = 0; r12 = extract(r10, 0); r13 = extract(r10, 1); rt avra_slot_set_maybe(r5, r11, r12, r13); r14 = 0",
+        )
+    }
+}
+
+spec "a fraction" {
+    then "is the double its text names" { same(shown("let x = 1.5"), "r0 = float 4609434218613702656") }
+    then "with a negative power of ten, is the double its decimal spelling names" {
+        same(shown("let x = 2.5E-3"), shown("let x = 0.0025"))
+    }
+    then "with a power of ten past every digit, is the double its decimal spelling names" {
+        same(
+            shown("let x = 1.0e100"),
+            shown(
+                "let x = 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0",
+            ),
+        )
+    }
+}
+
+spec "a fraction negated" {
+    then "is multiplied by -1.0, which flips a zero's sign too" {
+        same(
+            shown("let x = 2.5\nlet y = -x"),
+            "r0 = float 4612811918334230528; r1 = float -4616189618054758400; r2 = r0 * r1",
+        )
+    }
+}
+
+spec "a list comprehension" {
+    then "walks its source, pushing each element its `if` keeps" {
+        same(
+            shown("let xs = [x * 2 for x in 0..3 if x > 0]"),
+            "r0 = 0; r1 = 3; r2 = pack(r0, r1); r3 = extract(r2, 0); r4 = extract(r2, 1); r5 = 0; r6 = rt avra_array_sized_words(r5); r7 = cell; *r7 = r3; loop; r8 = *r7; r9 = r8 < r4; while r9; r10 = 1; r11 = r8 + r10; *r7 = r11; {; r12 = 0; r13 = r8 > r12; if r13; r14 = 2; r15 = r8 * r14; rt avra_array_push(r6, r15); r16 = 0; arm r16; r17 = 0; r18 = end r17; }; again",
+        )
+    }
+    then "binds the one item of a list literal it walks, with no list and no loop" {
+        same(
+            shown("let xs = [x + 1 for x in [41]]"),
+            "r0 = 41; r1 = 1; r2 = rt avra_array_sized_words(r1); {; r3 = 1; r4 = r0 + r3; rt avra_array_push(r2, r4); }",
+        )
+    }
+}
+
+spec "a forced read" {
+    then "asks the runtime to refuse an absent value" {
+        same(
+            shown("let x: int? = 3\nlet y = x!"),
+            "r0 = 3; r1 = true; r2 = pack(r1, r0); r3 = extract(r2, 0); if r3; r4 = 0; arm r4; r5 = \"\"; r6 = 0; r7 = \"`x!`: unwrapped an absent value\"; rt avra_trap_at(r5, r6, r7); r8 = 0; r9 = end r8; r10 = extract(r2, 1)",
+        )
+    }
+}
+
+spec "a tried read" {
+    then "carries a present value on, and leaves the fn with an absence" {
+        same(
+            shown("fn f(x: int?) -> int? {\n    let y = x?\n    y + 1\n}\nlet z = f(2)"),
+            "r0 = 2; r1 = true; r2 = pack(r1, r0); r3 = f(r2)",
+        )
+    }
+}
+
+spec "a value in a failing seat" {
+    then "is lifted into its ok variant" {
+        same(
+            shown("fn half(n: int) -> Result<int, string> { n / 2 }\nlet r = half(4)"),
+            "r0 = 4; r1 = half(r0)",
+        )
+    }
+}
+
+spec "text joined" {
+    then "by `+` asks the runtime to concatenate" {
+        same(
+            shown("let a = \"x\"\nlet b = a + \"y\""),
+            "r0 = \"x\"; r1 = \"y\"; r2 = rt avra_str_concat(r0, r1)",
+        )
+    }
+}
+
+spec "a writing method" {
+    then "opens a `mut` binding's box before writing through it" {
+        same(
+            intrinsics_of("mut xs = [1]\nxs.push(2)"),
+            "r0 = data; r1 = cell; *r1 = r0; r2 = 2; r3 = rt avra_cell_unique(r1); rt avra_array_push(r3, r2)",
+        )
+    }
+}
+
+spec "a map" {
+    then "is sized for its pairs, each written in order" {
+        same(
+            shown("let m = {\"a\": 1, \"b\": 2}"),
+            "r0 = 2; r1 = rt avra_map_sized(r0); r2 = \"a\"; r3 = 1; rt avra_map_set(r1, r2, r3); r4 = \"b\"; r5 = 2; rt avra_map_set(r1, r4, r5)",
+        )
+    }
+    then "keyed by words files them as words" {
+        same(
+            shown("let m = {1: \"a\"}"),
+            "r0 = 1; r1 = rt avra_map_w_sized(r0); r2 = 1; r3 = \"a\"; rt avra_map_w_set(r1, r2, r3)",
+        )
+    }
+    then "reads a key back by one probe" {
+        same(
+            intrinsics_of("let m = {\"a\": 1}\nlet v = m.get(\"a\")"),
+            "r0 = 1; r1 = rt avra_map_sized(r0); r2 = \"a\"; r3 = 1; rt avra_map_set(r1, r2, r3); r4 = \"a\"; r5 = rt avra_map_slot(r1, r4); r6 = 0; r7 = r5 >= r6; if r7; r8 = rt avra_map_value_at(r1, r5); r9 = true; r10 = pack(r9, r8); arm r10; r11 = false; r12 = 0; r13 = pack(r11, r12); r14 = end r13",
+        )
+    }
+}
+
+spec "an empty map" {
+    then "is a map where a value stands, never a block" { same(shown("let m: Map<int, int> = {}\nlet n = m"), "r0 = 0; r1 = rt avra_map_w_sized(r0)") }
+}
+
+spec "a map walked" {
+    then "reads snapshots of its keys and values by one index" {
+        same(
+            shown("let m = {\"a\": 1}\nfor k, v in m { let x = v }"),
+            "r0 = 1; r1 = rt avra_map_sized(r0); r2 = \"a\"; r3 = 1; rt avra_map_set(r1, r2, r3); r4 = 0; r5 = rt avra_map_walk_keys(r1); r6 = rt avra_map_walk_vals(r1); r7 = rt avra_array_len(r5); r8 = cell; *r8 = r4; loop; r9 = *r8; r10 = r9 < r7; while r10; r11 = 1; r12 = r9 + r11; *r8 = r12; {; r13 = rt avra_slot_get(r5, r9); r14 = rt avra_slot_get(r6, r9); }; again",
+        )
+    }
+}
+
+spec "a value written into a box" {
+    then "into a list of nullables, carries each element's presence" {
+        same(
+            shown("let xs: List<int?> = [1, null]"),
+            "r0 = 2; r1 = rt avra_array_sized(r0); r2 = 1; r3 = true; r4 = pack(r3, r2); r5 = extract(r4, 0); r6 = extract(r4, 1); rt avra_array_push_maybe(r1, r5, r6); r7 = 0; r8 = false; r9 = 0; r10 = pack(r8, r9); r11 = extract(r10, 0); r12 = extract(r10, 1); rt avra_array_push_maybe(r1, r11, r12)",
+        )
+    }
+    then "into a list of two-word records, lays each across its cells and refuses nothing" {
+        same(
+            avra_lowered("type P = { a: int, b: int }\nlet xs = [P { a: 1, b: 2 }]")
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "a type the program declares" {
+    then "takes none of the members the language gives its own type of that name" {
+        same(
+            intrinsics_of(
+                "type Cell = { v: int }\nimpl Cell {\n    fn get() -> int { self.v }\n}\nlet n = Cell { v: 1 }.get()",
+            ),
+            "r0 = 1; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = Cell::get(r2)",
+        )
+    }
+}
+
+spec "a record of one scalar field" {
+    then "is its field: made as it, and read as it" {
+        same(intrinsics_of("type Pt = { x: int }\nlet q = Pt { x: 4 }.x"), "r0 = 4")
+    }
+}
+
+spec "a static fn" {
+    then "is called on its type's name" {
+        same(
+            intrinsics_of(
+                "type Pt = { x: int, y: int }\nimpl Pt {\n    static fn at(x: int) -> Pt { Pt { x: x, y: 0 } }\n}\nlet p = Pt.at(3)",
+            ),
+            "r0 = 3; r1 = Pt::at(r0)",
+        )
+    }
+    then "is not read off a binding that shadows its type's name" {
+        same(
+            intrinsics_of(
+                "type Pt = { x: int, y: int }\nimpl Pt {\n    static fn at(x: int) -> Pt { Pt { x: x, y: 0 } }\n    fn at2() -> int { 1 }\n}\nlet Pt = 1\nlet p = Pt",
+            ),
+            "r0 = 1",
+        )
+    }
+}
+
+spec "a static fn, misused" {
+    then "a method that is no static is refused on its type's name" {
+        same(
+            intrinsics_of(
+                "type Pt = { x: int, y: int }\nimpl Pt {\n    fn get() -> int { self.x }\n}\nlet a = Pt.get()",
+            ),
+            " | `get` is called on a value of `Pt`, and this is `Pt`'s name — only a `static fn` is called on it",
+        )
+    }
+    then "a static is refused on a value" {
+        same(
+            intrinsics_of(
+                "type Pt = { x: int, y: int }\nimpl Pt {\n    static fn at(x: int) -> Pt { Pt { x: x, y: 0 } }\n}\nlet p = Pt.at(1)\nlet q = p.at(2)",
+            ),
+            "r0 = 1; r1 = Pt::at(r0); r2 = 2 | `at` is a `static fn` of `Pt`, called on its name — `Pt.at(…)` — never on a value",
+        )
+    }
+}
+
+spec "a generic fn" {
+    then "is called as its instance over the types the call fills it with, once per instance" {
+        same(
+            intrinsics_of("fn g<T>(x: T) -> T { x }\nlet a = g(3)\nlet b = g(4)\nlet c = g(\"s\")"),
+            "r0 = 3; r1 = g<int>(r0); r2 = 4; r3 = g<int>(r2); r4 = \"s\"; r5 = g<string>(r4)",
+        )
+    }
+}
+
+spec "a method of a generic impl" {
+    then "is lowered once per instance its calls fill, its receiver among them" {
+        same(
+            intrinsics_of(
+                "type Box<T> = { v: T, n: int }\nimpl Box<T> {\n    fn get() -> T { self.v }\n}\nlet n = Box { v: 4, n: 2 }.get()",
+            ),
+            "r0 = 4; r1 = 2; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r0); rt avra_array_push(r3, r1); r4 = Box::get<int>(r3)",
+        )
+    }
+}
+
+spec "a generic method's default seat" {
+    then "is lowered once per instance, under the caller's filling, never over the open declaration" {
+        let b = alone(
+            "type Limits = { n: int }\nfn limit() -> Limits { Limits { n: 2 } }\ntype Request<P> = { p: P }\nimpl Request<P> {\n    fn send(bounds: Limits = limit()) -> int { bounds.n }\n}\nlet r = Request { p: 1 }\nlet x = r.send()",
+        )
+        all_of(
+            [
+                same(
+                    b
+                        .refused
+                        .map(it.voice.said)
+                        .concat(b.units.flat_map(it.refused).map(it.voice.said))
+                        .join("; "),
+                    "",
+                ),
+                same("${b.units.any((u) -> u.symbol.spelled() == "Request::send<int>~default0")}", "true"),
+                same("${spelled(b.entry.ins).contains("Request::send<int>~default0()")}", "true"),
+            ],
+        )
+    }
+}
+
+spec "a generic record and component's field default" {
+    then "a call in a record's field default is lowered over the instance that leaves the field off" {
+        same(
+            refused_of(
+                "fn seven() -> int { 7 }\ntype Box<T> = { v: T, n: int = seven() }\nlet b = Box<int> { v: 1 }\nlet c = b.n",
+            ),
+            "",
+        )
+    }
+    then "a call in a component's field default is lowered over the instance" {
+        same(
+            refused_of(
+                "fn seven() -> int { 7 }\ncomponent C<T> { n: int = seven() }\nC<int> c {}\nlet x = c.n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lowers — a generic fn's instance" {
+    then "a seat that names a type parameter reads it as the instance fills it" {
+        let b = alone("fn h<T>(x: T) -> T? { x }\nlet m = h(3)")
+        same(
+            [u.symbol.spelled() + " " + (u.answer?.spelled() ?? "none") for u in b.units].join("; "),
+            "h<int> maybe word",
+        )
+    }
+    then "over a nullable, its nullable names the second absence: the value packed present, and `!` takes one level off" {
+        let b = alone(
+            "fn maybe<T>(x: T) -> T? { x }\nfn back<T>(x: T) -> T { maybe(x)! }\nlet a: int? = null\nlet r = back(a)",
+        )
+        same(
+            [u.symbol.spelled() + " " + (u.answer?.spelled() ?? "none") + ": " + spelled(u.ins) for u in b.units]
+                    .join(" | ") +
+                b.refused.map(it.voice.said).join("; "),
+            "back<int?> maybe word: {; r1 = maybe<int?>(r0); r2 = extract(r1, 0); if r2; r3 = 0; arm r3; r4 = \"\"; r5 = 0; r6 = \"`maybe(x)!`: unwrapped an absent value\"; rt avra_trap_at(r4, r5, r6); r7 = 0; r8 = end r7; r9 = extract(r1, 1); } r9; ret r9 | maybe<int?> maybe maybe word: {; r1 = true; r2 = pack(r1, r0); } r2; ret r2",
+        )
+    }
+}
+
+spec "lowers — a present binding" {
+    then "`let v? = e else { … }` leaves where `e` is absent and binds what it holds" {
+        let b = alone(
+            "fn f(n: int) -> int? { if n > 0 { n } else { null } }\nfn g(n: int) -> int {\n    let v? = f(n) else { return 0 }\n    v\n}\nlet r = g(3)",
+        )
+        same(
+            [u.symbol.spelled() + ": " + spelled(u.ins) for u in b.units if u.symbol.spelled() == "g"]
+                    .join("") +
+                b.refused.map(it.voice.said).join("; "),
+            "g: {; r1 = f(r0); r2 = extract(r1, 0); if r2; r3 = 0; arm r3; r4 = 0; leave r4; r5 = 0; r6 = end r5; r7 = extract(r1, 1); } r7; ret r7",
+        )
+    }
+    then "a match answering a nullable beside null, its present binding, lowers clean" {
+        same(
+            avra_lowered(
+                "type P = { d: int }\nfn f(r: Result<P?, string>) -> int? {\n    let h? = match r {\n        .Ok(p) -> p,\n        .Err(_) -> null,\n    } else {\n        return null\n    }\n    h.d\n}\n",
+                [],
+                [prelude_layer(prelude_verbs(verb_files()))],
+            )
+                .refused
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+spec "lowers — a pipe stage's pronoun" {
+    then "an argument of a stage reading the stage's `it` is a closure over it; the piped value is not" {
+        same(
+            program("fn ap(x: int, f: fn(int) -> int) -> int { f(x) }\nlet y = 2\ny |> ap(it + 1)"),
+            "ap: {; r2 = 0; r3 = rt avra_slot_get(r1, r2); r4 = r3(r1, r0); } r4; ret r4 | ~lambda_argument_2: {; r2 = 1; r3 = r1 + r2; } r3; ret r3 | r0 = 2; r1 = &~lambda_argument_2; r2 = 1; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); r4 = ap(r0, r3); r5 = rt avra_int_text(r4); rt avra_puts(r5)",
+        )
+    }
+    then "a nested lambda catches the call's `it` laid out as the element, never as the closure" {
+        let l = avra_lowered(
+            "impl List<T> {\n    fn inner(f: fn(T) -> bool) -> bool { true }\n}\nfn g(xs: List<int>) -> bool {\n    xs.inner(it == 1 && xs.inner((l) -> l == it))\n}",
+        )
+        same(l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join(" | "), "")
+    }
+}
+
+spec "lowers — a declared fn read as a value" {
+    then "is a closure catching nothing, its code one unit that calls the fn, filed once" {
+        let l = avra_lowered(
+            "fn twice(x: int) -> int { x * 2 }\nlet f = twice\nlet g = twice\nlet n = f(3) + g(4)",
+        )
+        same(
+            "${l.refused.length} ${l.units.filter(it.symbol.value).length} ${l.units.filter(it.symbol.value).map("${it.seats.length}").join(",")}",
+            "0 1 2",
+        )
+    }
+}
+
+spec "lowers — a declared fn read as a value, attacked" {
+    then "a generic fn read as a value is refused in the law's words, once" {
+        let l = avra_lowered("fn id<T>(x: T) -> T { x }\nlet f = id")
+        same(
+            l.refused.map(it.voice.said).join(" | "),
+            "a generic fn is not a value — `id` has no single signature to wear",
+        )
+    }
+}
+
+spec "lowers — a call of a fn-typed field" {
+    then "reads the field's closure and calls it, refusing nothing" {
+        let l = avra_lowered(
+            "fn twice(x: int) -> int { x * 2 }\ntype H = { f: fn(int) -> int }\nlet h = H { f: twice }\nlet n = h.f(5)",
+        )
+        same(l.refused.map(it.voice.said).join(" | "), "")
+    }
+}
+
+spec "lowers — a fn's name is a definition a read resolves to" {
+    then "a local binding of the name shadows the fn, and the fn read below a scope is the fn" {
+        let l = avra_lowered(
+            "fn twice(x: int) -> int { x * 2 }\nfn go() -> int {\n    let twice = (x: int) -> x * 3\n    twice(1)\n}\nlet f = twice\nlet n = go() + f(1)",
+        )
+        same("${l.refused.length} ${l.units.filter(it.symbol.value).length}", "0 1")
+    }
+}
+
+spec "lowers — a value enum in a box" {
+    then "its tag is one slot and its word another, the word kept as its variant counts it" {
+        same(
+            program(
+                "enum F { w(string) }\nenum R { err(F) }\nfn q() -> R { R.err(F.w(\"a\")) }\nq()",
+            ),
+            "q: {; r0 = \"a\"; r1 = 0; r2 = pack(r1, r0); r3 = 0; r4 = 3; r5 = rt avra_array_sized(r4); rt avra_array_push(r5, r3); r6 = extract(r2, 0); rt avra_array_push(r5, r6); r7 = 1; r8 = extract(r2, 1); rt avra_array_push_tagged(r5, r8, r6, r7); } r5; ret r5 | r0 = q()",
+        )
+    }
+}
+
+spec "lowers — a `return` in a lambda" {
+    then "leaves the lambda, answering its value" {
+        same(
+            program("let f = (n: int) -> {\n    if n < 0 { return 0 }\n    n * 2\n}\nf(-1)"),
+            "~lambda_arrow_0: {; r2 = 0; r3 = r1 < r2; if r3; r4 = 0; leave r4; r5 = 0; arm r5; r6 = 0; r7 = end r6; r8 = 2; r9 = r1 * r8; } r9; ret r9 | r0 = &~lambda_arrow_0; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = 1; r4 = 0; r5 = r4 - r3; r6 = 0; r7 = rt avra_slot_get(r2, r6); r8 = r7(r2, r5); r9 = rt avra_int_text(r8); rt avra_puts(r9)",
+        )
+    }
+    then "leaves a lambda a fn answers, its `Result` lifted" {
+        same(
+            failing(
+                "fn maker(k: int) -> fn(int) -> Result<int, int> {\n    (n: int) -> {\n        if n < 0 { return .Err(k) }\n        .Ok(n)\n    }\n}\nlet m = maker(1)\nm(2) catch 0",
+            ),
+            "maker~lambda_arrow_0: {; r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = 0; r5 = r1 < r4; if r5; r6 = 1; r7 = pack(r6, r3); leave r7; r8 = 0; arm r8; r9 = 0; r10 = end r9; r11 = 0; r12 = pack(r11, r1); } r12; ret r12 | maker: {; r1 = &maker~lambda_arrow_0; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); } r3; ret r3",
+        )
+    }
+}
+
+spec "lowers — a call's answer called" {
+    then "a fn a call answers is called with the next arguments" {
+        same(
+            program("fn adder(k: int) -> fn(int) -> int {\n    (n: int) -> n + k\n}\nadder(1)(2)"),
+            "adder~lambda_arrow_0: {; r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = r1 + r3; } r4; ret r4 | adder: {; r1 = &adder~lambda_arrow_0; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); } r3; ret r3 | r0 = 1; r1 = adder(r0); r2 = 2; r3 = 0; r4 = rt avra_slot_get(r1, r3); r5 = r4(r1, r2); r6 = rt avra_int_text(r5); rt avra_puts(r6)",
+        )
+    }
+}
+
+spec "a named type" {
+    then "a value crosses into a named type as itself" {
+        same(
+            program("type P = string\nfn f(p: P) -> P { p }\nlet q = f(P(\"a\"))"),
+            "f: {; } r0; ret r0 | r0 = \"a\"; r1 = f(r0)",
+        )
+    }
+    then "`.of` reads a named type's value as its shape, itself" {
+        same(
+            program("type P = string\nfn f(p: P) -> string { p.of }\nlet s = f(P(\"a\"))"),
+            "f: {; } r0; ret r0 | r0 = \"a\"; r1 = f(r0)",
+        )
+    }
+    then "`.of` is typed as the shape where no seat names it — a string's hole" {
+        same(
+            prelude_built(
+                "type P = string\n\nfn f(p: P) -> string { \"\${p.of}/b\" }\n\nlet s = f(P(\"a\"))\n",
+            )
+                .refused
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+}
+
+/// Each unit `text` lowers to over a prelude declaring `verbs` beside the specs' own, then its top level, then every
+/// refusal: `|` between.
+fn over_verbs(text: string, verbs: Map<string, string>) -> string {
+    mut files = verb_files()
+    for path, v in verbs { files.set(path, v) }
+    let l = avra_lowered(text, [], [prelude_layer(prelude_verbs(files))])
+    l
+        .units
+        .map((u) -> "${u.symbol.spelled()}: ${spelled(u.ins)}")
+        .concat([spelled(l.ins)])
+        .concat(l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said))
+        .join(" | ")
+}
+
+spec "lowers — a method read uncalled is the lambda calling it, its receiver read once where the value is made" {
+    then "a verb that is one row" {
+        same(
+            over_verbs(
+                "let s = \"abc\"\nlet f = s.starts_with\nf(\"a\")",
+                {
+                    "verbs/string.av": "@row(\"avra_str_starts_with\")\nfn starts_with(s: string, part: string) -> bool {}",
+                },
+            ),
+            "~lambda_step_0: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_str_starts_with(r3, r1); ret r4 | r0 = \"abc\"; r1 = &~lambda_step_0; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = \"a\"; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4); r8 = rt avra_bool_text(r7); rt avra_puts(r8)",
+        )
+    }
+    then "a verb the prelude writes a body for" {
+        same(
+            over_verbs(
+                "let n = 3\nlet f = n.twice\nf()",
+                {"verbs/int.av": "fn twice(n: int) -> int { n + n }"},
+            ),
+            "~lambda_step_0: r1 = 1; r2 = rt avra_slot_get(r0, r1); r3 = int::twice(r2); ret r3 | r0 = 3; r1 = &~lambda_step_0; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 0; r5 = rt avra_slot_get(r3, r4); r6 = r5(r3); r7 = rt avra_int_text(r6); rt avra_puts(r7)",
+        )
+    }
+    then "a verb that is a shape of rows" {
+        same(
+            over_verbs("let m: Map<string, int> = {\"a\": 1}\nlet f = m.get\nf(\"a\")", {}),
+            "~lambda_step_0: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = rt avra_map_slot(r3, r1); r5 = 0; r6 = r4 >= r5; if r6; r7 = rt avra_map_value_at(r3, r4); r8 = true; r9 = pack(r8, r7); arm r9; r10 = false; r11 = 0; r12 = pack(r10, r11); r13 = end r12; ret r13 | r0 = 1; r1 = rt avra_map_sized(r0); r2 = \"a\"; r3 = 1; rt avra_map_set(r1, r2, r3); r4 = &~lambda_step_0; r5 = 2; r6 = rt avra_array_sized(r5); rt avra_array_push(r6, r4); rt avra_array_push(r6, r1); r7 = \"a\"; r8 = 0; r9 = rt avra_slot_get(r6, r8); r10 = r9(r6, r7)",
+        )
+    }
+    then "a verb the compiler walks" {
+        same(
+            over_verbs(
+                "let xs = [1, 2]\nlet f = xs.contains\nf(2)",
+                {"verbs/List.av": "fn contains<T>(xs: List<T>, x: T) -> bool {}"},
+            ),
+            "~lambda_step_0: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = 0; r5 = rt avra_array_len(r3); r6 = cell; r7 = -1; *r6 = r7; r8 = cell; *r8 = r4; loop; r9 = *r8; r10 = r9 < r5; while r10; r11 = 1; r12 = r9 + r11; *r8 = r12; {; r13 = rt avra_slot_get(r3, r9); r14 = r13 == r1; if r14; *r6 = r9; *r8 = r5; r15 = 0; arm r15; r16 = 0; r17 = end r16; }; again; r18 = *r6; r19 = 0; r20 = r18 >= r19; ret r20 | r0 = data; r1 = &~lambda_step_0; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 2; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4); r8 = rt avra_bool_text(r7); rt avra_puts(r8)",
+        )
+    }
+    then "a method the program declares" {
+        same(
+            program(
+                "type S = { by: int }\nimpl S {\n    fn scaled(x: int) -> int { x * self.by }\n}\nlet s = S { by: 3 }\nlet f = s.scaled\nf(2)",
+            ),
+            "S::scaled: {; r2 = r1 * r0; } r2; ret r2 | ~lambda_step_1: r2 = 1; r3 = rt avra_slot_get(r0, r2); r4 = S::scaled(r3, r1); ret r4 | r0 = 3; r1 = &~lambda_step_1; r2 = 2; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); rt avra_array_push(r3, r0); r4 = 2; r5 = 0; r6 = rt avra_slot_get(r3, r5); r7 = r6(r3, r4); r8 = rt avra_int_text(r7); rt avra_puts(r8)",
+        )
+    }
+    then "a method that writes its receiver is refused" {
+        same(
+            program(
+                "type S = { by: int }\nimpl S {\n    mut fn grow() { self.by = self.by + 1 }\n}\nlet s = S { by: 3 }\nlet f = s.grow",
+            ),
+            "S::grow: {; r1 = cell; *r1 = r0; r2 = *r1; r3 = 1; r4 = r2 + r3; r5 = *r1; *r1 = r4; r6 = 0; r7 = *r1; } r7; ret r7 | r0 = 3 | a method that writes its receiver is not a value — `grow` would write a copy nobody reads",
+        )
+    }
+}
+
+spec "a failure passed on by `?`" {
+    then "a failure is made again as the answer's own `Err` where the two lay out apart" {
+        same(
+            failing(
+                "fn d(b: bool) -> Result<string, string> {\n    if b { fail \"no\" }\n    .Ok(\"ok\")\n}\nfn f(b: bool) -> Result<int, string> {\n    let s = d(b)?\n    .Ok(s.length)\n}\nlet v = f(true)",
+            ),
+            "d: {; if r0; r1 = \"no\"; r2 = 1; r3 = pack(r2, r1); leave r3; r4 = 0; arm r4; r5 = 0; r6 = end r5; r7 = \"ok\"; r8 = 0; r9 = pack(r8, r7); } r9; ret r9 | f: {; r1 = d(r0); r2 = extract(r1, 0); r3 = 0; r4 = r2 == r3; if r4; r5 = extract(r1, 1); arm r5; r6 = extract(r1, 1); r7 = 1; r8 = pack(r7, r6); leave r8; r9 = 0; r10 = end r9; r11 = rt avra_str_len(r10); r12 = 0; r13 = pack(r12, r11); } r13; ret r13",
+        )
+    }
+}
+
+/// What lowering the program `text` over the prelude's members refuses.
+fn refused_over_prelude(text: string) -> string {
+    let l = avra_lowered(text, [], [prelude_layer(prelude_verbs(verb_files()))])
+    l.refused.concat(l.units.map(it.refused).flatten()).map(it.voice.said).join(" | ")
+}
+
+spec "a value read through a trait or a ctx has its declared type's layout" {
+    then "a method of a `dyn` field answers its declared type" {
+        same(
+            refused_over_prelude(
+                "trait S { fn blob(h: int) -> string? }\ntype E = { store: dyn S }\nfn asked(e: E, h: int) -> string { e.store.blob(h)! }\n",
+            ),
+            "",
+        )
+    }
+    then "a method of a `dyn` seat answers its declared type" {
+        same(
+            refused_over_prelude(
+                "trait S { fn blob(h: int) -> string? }\nfn asked(s: dyn S, h: int) -> string { s.blob(h)! }\n",
+            ),
+            "",
+        )
+    }
+    then "a method of a `dyn` seat answers its declared type, unforced" {
+        same(
+            refused_over_prelude(
+                "trait S { fn blob(h: int) -> string? }\nfn asked(s: dyn S, h: int) -> string? { s.blob(h) }\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lowers — one-word scalars in slots, and `is`" {
+    then "a bool payload of a boxed variant is read from its slot" {
+        same(
+            program(
+                "enum N {\n    Bool(value: bool)\n    Name(text: string)\n}\nfn t(n: N) -> bool {\n    match n { .Bool(b) -> b, .Name(_) -> false }\n}",
+            ),
+            "t: {; r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 0; r4 = r2 == r3; if r4; r5 = 1; r6 = rt avra_slot_get(r0, r5); r7 = true; arm r7; r8 = false; r9 = end r8; if r9; r10 = 1; r11 = rt avra_slot_get(r0, r10); r12 = true; r13 = true; arm r11; r14 = 0; r15 = rt avra_slot_get(r0, r14); r16 = 1; r17 = r15 == r16; if r17; r18 = 1; r19 = rt avra_slot_get(r0, r18); r20 = true; arm r20; r21 = false; r22 = end r21; if r22; r23 = 1; r24 = rt avra_slot_get(r0, r23); r25 = true; r26 = true; r27 = false; arm r27; r28 = \"\"; r29 = 0; r30 = \"no arm of this `match` takes its value\"; rt avra_trap_at(r28, r29, r30); r31 = false; r32 = end r31; r33 = end r32; } r33; ret r33 | ",
+        )
+    }
+    then "a list of bools is read by index" {
+        same(
+            program("let xs = [true, false]\nlet y = xs[1]"),
+            "r0 = data; r1 = 1; r2 = rt avra_array_holds(r0, r1); r3 = 0; r4 = r2 != r3; if r4; r5 = 0; arm r5; r6 = rt avra_array_len(r0); r7 = \"\"; r8 = 0; r9 = \"`xs[1]`\"; rt avra_trap_index_at(r7, r8, r9, r1, r6); r10 = 0; r11 = end r10; r12 = rt avra_slot_get(r0, r1)",
+        )
+    }
+    then "a value asked `is` a variant answers whether the pattern takes it" {
+        same(
+            program("enum K {\n    Void\n    Int\n}\nfn v(k: K) -> bool { k is .Void }"),
+            "v: {; r1 = 0; r2 = r0 == r1; } r2; ret r2 | ",
+        )
+    }
+}
+
+spec "lowers — a variant named bare is of the type where it stands" {
+    then "an operand's, from its peer — never the seat the operation fills" {
+        same(
+            refused_over_prelude(
+                "enum K {\n    A\n    B\n}\ntype D = { kind: K }\nfn f(d: D) -> bool { d.kind == .A }\nfn g(d: D) -> int {\n    if d.kind != .B { return 0 }\n    1\n}\n",
+            ),
+            "",
+        )
+    }
+    then "a `fail`'s, from the fn's answer — never the seat its arm fills" {
+        same(
+            refused_over_prelude(
+                "enum K {\n    A\n    B\n}\nfn f(n: int) -> Result<K, string> {\n    let k: K = match n {\n        0 -> K.A\n        rest -> { fail \"no\" }\n    }\n    .Ok(k)\n}\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lowers — a binding refused where it is bound says nothing more where it is read" {
+    then "a lambda's parameter" {
+        let l = avra_lowered("let x = 1\nlet g = (m) -> {\n    let k = m\n    2\n}\nlet v = g(x.m())")
+        same(
+            l.refused
+                .concat(l.units.flat_map(it.refused))
+                .map(it.voice.said)
+                .join("; "),
+            "a value's type is learned from what it is, what it fills or what reads it, and nothing here says this one's",
+        )
+    }
+    then "a lambda's catch, however deep" {
+        same(
+            avra_lowered(
+                "let x = 1\nlet y = x.m()\nlet g = () -> {\n    let h = () -> {\n        let k = y\n        2\n    }\n    h()\n}\nlet v = g()",
+            )
+                .units
+                .flat_map(it.refused)
+                .map(it.voice.said)
+                .join("; "),
+            "",
+        )
+    }
+}
+
+/// The regions of each unit the program `text` builds whose arms do not all answer in the region's layout: each by its
+/// unit and its register; none where every arm wears it.
+fn regions_apart(text: string) -> string {
+    [r for u in alone(text).units for r in apart_in(u.ins, u.layouts).map("${u.symbol.spelled()} r${it}")]
+        .join(", ")
+}
+
+/// The registers of the regions in `ins` an arm of which answers in another layout than the region's, `layouts` each
+/// register's.
+fn apart_in(ins: List<Ins>, layouts: List<Layout>) -> List<int> {
+    mut open: List<List<Reg>> = []
+    mut apart: List<int> = []
+    for i in ins {
+        match i {
+            .IfStart(_) or .SwitchStart(_, _) -> open.push([]),
+            .ArmEnd(g) -> armed(open, g),
+            .RegionEnd(d, g) -> merged(open, apart, d, g, layouts),
+            rest -> idle(),
+        }
+    }
+    apart
+}
+
+/// The open region's arms with `g` among them.
+fn armed(mut open: List<List<Reg>>, g: Reg) {
+    let arms = open.pop() ?? []
+    open.push(arms.concat([g]))
+}
+
+/// The open region closed into `d`, its last arm `g`: `d` noted in `apart` where an arm wears another layout.
+fn merged(mut open: List<List<Reg>>, mut apart: List<int>, d: Reg, g: Reg, layouts: List<Layout>) {
+    let arms = (open.pop() ?? []).concat([g])
+    if arms.any((a) -> !layouts[a.index].same(layouts[d.index])) { apart.push(d.index) }
+}
+
+/// Nothing done.
+fn idle() {}
+
+spec "lowers — a region's arms" {
+    then "an arm that leaves answers in the region's layout, so the merge holds one type" {
+        same(
+            regions_apart(
+                "type Broken = { at: int }\n\nenum Place {\n    Package(name: string)\n    Machine\n}\n\nfn text_at(i: int) -> Result<string, Broken> {\n    if i > 5 { return .Err(Broken { at: i }) }\n    .Ok(\"x\")\n}\n\nfn viewed(h: int) -> Result<Place, Broken> {\n    let read: Place = match h {\n        0 -> Place.Package(text_at(1)?)\n        1 -> Place.Machine\n        rest -> { fail Broken { at: h } }\n    }\n    read\n}\n\nlet v = viewed(0)\n",
+            ),
+            "",
+        )
+    }
+    then "a trait default's read of its own member answers the trait's parameter, so its arms merge as one" {
+        same(
+            regions_apart(
+                "trait Slots<V> {\n    fn slot_value(at: int) -> V\n\n    fn got(at: int) -> V? {\n        if at < 0 { null } else { self.slot_value(at) }\n    }\n}\n\ntype Ints<T> = { v: T }\n\nimpl Slots<T> for Ints<T> {\n    fn slot_value(at: int) -> T { self.v }\n}\n\nlet a = Ints { v: 7 }.got(0)\n",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lowers — `.f(…)` is the member `f` named, then called" {
+    then "a method, chained: each call taken on the answer before it" {
+        same(
+            program(
+                "type P = { x: int }\nimpl P {\n    fn add(n: int) -> P { P { x: self.x + n } }\n    fn get(n: int) -> int { self.x + n }\n}\nfn f(p: P) -> int { p.add(1).get(2) }",
+            ),
+            "P::add: {; r2 = r0 + r1; } r2; ret r2 | P::get: {; r2 = r0 + r1; } r2; ret r2 | f: {; r1 = 1; r2 = P::add(r0, r1); r3 = 2; r4 = P::get(r2, r3); } r4; ret r4 | ",
+        )
+    }
+    then "a field holding a fn: its value called" {
+        same(
+            program("type H = { f: fn(int) -> int }\nfn g(h: H) -> int { h.f(5) }"),
+            "g: {; r1 = 5; r2 = 0; r3 = rt avra_slot_get(r0, r2); r4 = 0; r5 = rt avra_slot_get(r3, r4); r6 = r5(r3, r1); } r6; ret r6 | ",
+        )
+    }
+    then "a field and a method of one name: the call is refused, and the field read first is called" {
+        same(
+            program(
+                "type H = { f: fn(int) -> int }\nimpl H {\n    fn f(x: int) -> int { x }\n}\nfn g(h: H) -> int { h.f(1) }\nfn k(h: H) -> int { (h.f)(1) }",
+            ),
+            "H::f: {; } r1; ret r1 | g: {; r1 = 1; r2 = 0; r3 = 0; } r3; ret r3 | k: {; r1 = 0; r2 = rt avra_slot_get(r0, r1); r3 = 1; r4 = 0; r5 = rt avra_slot_get(r2, r4); r6 = r5(r2, r3); } r6; ret r6 |  | `H` has a field holding a fn and a method both named `f`, and a call of `.f(…)` names neither",
+        )
+    }
+    then "a field holding no fn and a method of one name: the call calls the method" {
+        same(
+            if program(
+                "type D = { home: int }\nimpl D {\n    fn home() -> int { self.home + 1 }\n}\nfn g(d: D) -> int { d.home() }",
+            )
+                .contains("D::home(") { "the method" } else { "not the method" },
+            "the method",
+        )
+    }
+    then "a lambda in a seat that answers nothing answers nothing, whatever its value is laid out as" {
+        let text = "type E = { n: int, m: int }\nimpl E {\n    fn went(x: int) -> int? { x }\n}\nfn late(f: fn(E)) { f(E { n: 1, m: 2 }) }\nlate((e) -> e.went(1))"
+        same(
+            program(text),
+            "E::went: {; r2 = true; r3 = pack(r2, r1); } r3; ret r3 | late: {; r1 = 1; r2 = 2; r3 = pack(r1, r2); r4 = 0; r5 = rt avra_slot_get(r0, r4); r6 = r5(r0, r3); r7 = 0; } r7; ret r7 | ~lambda_arrow_0: {; r2 = 1; r3 = E::went(r1, r2); r4 = 0; } r4; ret r4 | r0 = &~lambda_arrow_0; r1 = 1; r2 = rt avra_array_sized(r1); rt avra_array_push(r2, r0); r3 = late(r2)",
+        )
+    }
+    then "`?.f(…)`: the method called on what is present, read out of the box that carries it" {
+        same(
+            program(
+                "type P = { x: int }\nimpl P {\n    fn get(n: int) -> int { self.x + n }\n}\nfn f(p: P?) -> int? { p?.get(2) }",
+            ),
+            "P::get: {; r2 = r0 + r1; } r2; ret r2 | f: {; r1 = 0; r2 = r0 != r1; if r2; r3 = 2; r4 = 0; r5 = rt avra_slot_get(r0, r4); r6 = P::get(r5, r3); r7 = true; r8 = pack(r7, r6); arm r8; r9 = false; r10 = 0; r11 = pack(r9, r10); r12 = end r11; } r12; ret r12 | ",
+        )
+    }
+    then "`it` in an argument of a member call is that argument's; in a fn's call, the member call's around it" {
+        same(
+            over_verbs(
+                "fn big(x: int) -> bool { x > 1 }\nlet xs = [1, 2]\nlet a = xs.any(it > 1)\nlet b = xs.any(big(it))",
+                {
+                    "verbs/List.av": "fn any<T>(xs: List<T>, f: fn(T) -> bool) -> bool {\n    for x in xs { if f(x) { return true } }\n    false\n}",
+                },
+            ),
+            "big: {; r1 = 1; r2 = r0 > r1; } r2; ret r2 | ~lambda_argument_0: {; r2 = 1; r3 = r1 > r2; } r3; ret r3 | ~lambda_argument_2: {; r2 = big(r1); } r2; ret r2 | r0 = data; r1 = &~lambda_argument_0; r2 = 1; r3 = rt avra_array_sized(r2); rt avra_array_push(r3, r1); r4 = List::any<int>(r0, r3); r5 = &~lambda_argument_2; r6 = 1; r7 = rt avra_array_sized(r6); rt avra_array_push(r7, r5); r8 = List::any<int>(r0, r7)",
+        )
+    }
+}
+
+spec "a whole number with a power of ten" {
+    then "is a float" { same(shown("let x = 1e10"), shown("let x = 10000000000.0")) }
+    then "its exponent signed" { same(shown("let x = 1e-3"), shown("let x = 0.001")) }
+    then "its `e` either case, its sign either way" { same(shown("let x = 3E+2"), shown("let x = 300.0")) }
+}
+
+/// Fns over a fn value, each keeping the seat as it says: one that only calls it, one answering it, one storing it, one
+/// catching it in a lambda, and one handing it on.
+const KEEPING_TEXT: string = "fn calls(n: int, f: fn(int) -> bool) -> bool { f(n) }\nfn answers(f: fn(int) -> bool) -> fn(int) -> bool { f }\nfn stores(f: fn(int) -> bool) -> int { [f].length }\nfn catches(f: fn(int) -> bool) -> fn(int) -> bool { (x) -> f(x) }\nfn hands(n: int, f: fn(int) -> bool) -> bool { calls(n, f) }\n"
+
+/// How the closures the entry `entry` makes over `KEEPING_TEXT` are laid: `framed` for each in the frame, `boxed` for each
+/// allocated — the entry's own instructions alone.
+fn closures_laid(entry: string) -> string {
+    let own = lowered_beside(KEEPING_TEXT + entry, PRELUDE_TEXT)
+        .split(" | ")
+        .find(it.starts_with("{")) ?? ""
+    own
+        .split("; ")
+        .filter((i) -> i.contains(" = framed ") || i.contains("rt avra_array_sized"))
+        .map((i) -> if i.contains("framed") { "framed" } else { "boxed" })
+        .join(" ")
+}
+
+spec "lowers — a closure lives as long as its seat keeps it" {
+    then "a lambda handed to a seat its callee only calls is laid in the frame" { same(closures_laid("calls(2, (x) -> x > 1)"), "framed") }
+    then "and so is an argument its `it` makes one, handed to a method that only calls it" {
+        same(
+            closures_laid(
+                "type B = { n: int }\nimpl B { fn calls(f: fn(int) -> bool) -> bool { f(self.n) } }\nB { n: 2 }.calls(it > 1)",
+            ),
+            "framed",
+        )
+    }
+    then "a seat its callee answers, stores, catches in a lambda, or hands on allocates the closure" {
+        all_of(
+            [
+                same(closures_laid("answers((x) -> x > 1)"), "boxed"),
+                same(closures_laid("stores((x) -> x > 1)"), "boxed"),
+                same(closures_laid("catches((x) -> x > 1)"), "boxed"),
+                same(closures_laid("hands(2, (x) -> x > 1)"), "boxed"),
+            ],
+        )
+    }
+}
+
+spec "lowers — a static a trait gives" {
+    then "a static an impl of a trait declares is called on the type's name" {
+        same(
+            lowering_refused(
+                "trait Tr {\n    static fn s() -> int\n}\ntype T = { k: int }\nimpl Tr for T {\n    static fn s() -> int { 1 }\n}\nlet v = T.s()",
+            ),
+            "",
+        )
+    }
+    then "a static an impl declares takes the default its trait's seat gives" {
+        same(
+            lowering_refused(
+                "trait Tr {\n    static fn s(a: int, b: int = 2) -> int\n}\ntype T = { k: int }\nimpl Tr for T {\n    static fn s(a: int, b: int) -> int { a + b }\n}\nlet v = T.s(1)",
+            ),
+            "",
+        )
+    }
+    then "a static a trait's body gives every impl is called on the type's name" {
+        same(
+            lowering_refused(
+                "trait Tr {\n    static fn d() -> int { 2 }\n}\ntype T = { k: int }\nimpl Tr for T {}\nlet v = T.d()",
+            ),
+            "",
+        )
+    }
+    then "a static a trait gives fills a bounded type parameter's call with its instance's" {
+        same(
+            lowering_refused(
+                "trait Tr {\n    static fn fields() -> List<int>\n}\ntype K = { a: int }\nimpl Tr for K {\n    static fn fields() -> List<int> { [1] }\n}\nfn g<T: Tr>(x: T) -> List<int> { T.fields() }\nlet xs = g(K { a: 1 })",
+            ),
+            "",
+        )
+    }
+    then "a bounded type parameter's static call reads its binder's bound in a generic component" {
+        same(
+            lowering_refused(
+                "trait Tr {\n    static fn fields() -> List<int>\n}\ntype K = { a: int }\nimpl Tr for K {\n    static fn fields() -> List<int> { [1] }\n}\ncomponent form<T: Tr>(v: T) {\n    n: int = T.fields().length\n}\nlet k = K { a: 1 }\nlet f = form<K> k {}",
+            ),
+            "",
+        )
+    }
+    then "a boxed record field after a type parameter is read at its instance's layout" {
+        same(
+            lowering_refused(
+                "type Inner = { a: int, b: int }\ntype Boxed<T> = { head: T, n: int }\nimpl Boxed<T> {\n    fn n_of() -> int { self.n }\n}\nlet inner = Inner { a: 1, b: 2 }\nlet b = Boxed<Inner> { head: inner, n: 3 }\nlet y = b.n_of()",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lowers — an enum whose variants carry nothing" {
+    then "lists its variants and reads each one's place and name, with nothing written" {
+        same(
+            lowering_refused(
+                "enum K {\n    A\n    B\n}\nlet n = K.all().length + K.B.ordinal\nlet s = K.A.name",
+            ),
+            "",
+        )
+    }
+    then "a method called `name` stands beside the property" {
+        let out = over_verbs(
+            "enum E {\n    A\n    B\n}\nimpl E {\n    fn name() -> string { \"mine\" }\n}\nlet a = E.B.name()\nlet b = E.B.name",
+            {},
+        )
+        same("${out.contains("E::name(")} ${out.contains("avra_array_get")}", "true false")
+    }
+    then "a method called `length` on string or list stands beside the property" {
+        let out = over_verbs(
+            "impl string {\n    fn length() -> int { 99 }\n}\nimpl List<int> {\n    fn length() -> int { 77 }\n}\nlet xs: List<int> = [1, 2]\nlet a = \"abc\".length\nlet b = \"abc\".length()\nlet c = xs.length\nlet d = xs.length()",
+            {},
+        )
+        same(
+            "${out.contains("avra_str_len")} ${out.contains("string::length")} ${out.contains("avra_array_len")} ${out.contains("List::length")}",
+            "true true true true",
+        )
+    }
+}
+
+/// Whether the program `text`, lowered with the prelude, calls the row `row`, said as text.
+fn calls_row(text: string, row: string) -> string { "${lowered_beside(text, PRELUDE_TEXT).contains(row)}" }
+
+spec "lowers — a program's last value shown" {
+    then "a list of numbers is each number spelled, the texts joined" { same(calls_row("[1, 2]", "avra_strs_text"), "true") }
+    then "a record is the list of its fields' texts, joined" {
+        same(
+            calls_row(
+                "type P = { x: int, s: string }\nlet p = P { x: 1, s: \"a\" }\np",
+                "avra_strs_text",
+            ),
+            "true",
+        )
+    }
+    then "a binding is shown nothing" { same(calls_row("let x = 1", "avra_puts"), "false") }
+}
+
+spec "lowers — a triple-quoted text" {
+    then "is its text as written, its lines and quotes kept and no escape read" {
+        same(shown("let s = \"\"\"a \"b\" \\n\nc\"\"\""), "r0 = \"a \"b\" \\n\nc\"")
+    }
+    then "takes holes, its pieces as written" {
+        same(
+            shown("let n = 2\nlet s = \"\"\"x\\n\${n}y\"\"\""),
+            "r0 = 2; rt avra_text_begin(); r1 = \"x\\n\"; rt avra_text_add(r1); rt avra_text_add_int(r0); r2 = \"y\"; rt avra_text_add(r2); r3 = rt avra_text_end()",
+        )
+    }
+}
+
+spec "lowers — a method's name inside its impl" {
+    then "is no bare name there: a bare read finds the free fn of that name" {
+        same(
+            lowering_refused(
+                "fn quiet(n: int) -> int { n }\ntype K = { f: Cell<fn(int) -> int> }\nimpl K {\n    fn quiet() -> int { 1 }\n    fn hushed() { self.f.set(quiet) }\n}\nlet k = K { f: Cell.new(quiet) }\nk.hushed()",
+            ),
+            "",
+        )
+    }
+}
+
+spec "lowers — the address of a box" {
+    then "is the box itself, handed to a C seat that takes one for the call" {
+        same(
+            lowering_refused(
+                "extern fn avra_box_key(cell: ptr) -> int\ntype N = { a: int, b: string }\nlet n = N { a: 1, b: \"x\" }\nlet k = avra_box_key(ptr.of(n))",
+            ),
+            "",
+        )
+    }
+    then "of a value held in no box is refused: only a box has an address" {
+        same(
+            lowering_refused(
+                "extern fn avra_box_key(cell: ptr) -> int\nlet k = avra_box_key(ptr.of(3))",
+            ),
+            "`ptr.of` answers the address of a value held in a box, and this value is held in none",
+        )
+    }
+}
+/// Whether the method `name` of `built` reads the scheduler's tick: `yes`, `no`, or `none` where it is no unit.
+fn member_ticks(built: AvraBuilt, name: string) -> string {
+    let u? = built.units.find((u) -> u.symbol.member == name) else { return "none" }
+    if spelled(u.ins).contains("avra_tick_cold") { "yes" } else { "no" }
+}

@@ -1,0 +1,288 @@
+// A check asked again with nothing edited: the same text, and nothing worked out, whatever its packages hold — clean,
+// refused, unread, no `src`, a package under another, what generators make, refuse or are misread for — and the same
+// again once an edit is taken back.
+use check.{CHECKED, CheckReport, checked_at, checked_target}
+use @std.avra.code_hash.{runtime_c}
+use @std.avra.features.annotations.generated.{
+    AvraGeneratorAsk,
+    AvraGenerated,
+    AvraMade,
+    AvraRunner,
+    per_ask,
+}
+use @std.engine.engine.{Engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.test.{same}
+use @std.time.{now_ns}
+
+/// A file of a world: where it stands under the world's packages, and its text.
+type WorldFile = { path: string, text: string }
+
+/// The manifest of the library `name`, reading the generators' package where `generated`.
+fn manifest(name: string, generated: bool = false) -> string {
+    let reads = if generated { "\n[dependencies]\n\"@t/gen\" = { path = \"../gen\" }\n" } else { "" }
+    "[package]\nname = \"@t/${name}\"\nversion = \"0.0.1\"\n\n[lib]\npath = \"src/lib.av\"\n${reads}"
+}
+
+/// The package `one`, its library the text `lib`.
+fn library(lib: string) -> List<WorldFile> {
+    [
+        WorldFile { path: "one/avra.toml", text: manifest("one") },
+        WorldFile { path: "one/src/lib.av", text: lib },
+    ]
+}
+
+/// The package `one`, its library `lib` after a type a generator of the package `gen` beside it is asked of.
+fn annotated(lib: string) -> List<WorldFile> {
+    [
+        WorldFile { path: "gen/avra.toml", text: manifest("gen") },
+        WorldFile {
+            path: "gen/src/lib.av",
+            text: "use @std.meta.{Directive, Named}\n\n/// One method of the type it marks.\nexport fn gen(t: Named) -> Directive { Directive { name: t.name } }\n",
+        },
+        WorldFile { path: "one/avra.toml", text: manifest("one", generated: true) },
+        WorldFile {
+            path: "one/src/lib.av",
+            text: "use @t.gen.{gen}\n\n@gen\nexport type T = { k: int }\n\n${lib}",
+        },
+    ]
+}
+
+/// A generator answering one method of the type `T`.
+fn making(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made([AvraMade { text: "impl T {\n    fn n() -> int { self.k + 1 }\n}\n" }]) }
+
+/// A generator refusing whatever it is asked of.
+fn refusing(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Failed("no such shape") }
+
+/// A generator saying whether the runtime's C, which its tool would link, is there to be read.
+fn telling_runtime(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Failed("runtime read: ${!runtime_c().units().is_empty()}") }
+
+/// What reads the method `making` answers.
+const READS_MADE: string = "/// Its method.\nexport fn read(t: T) -> int { t.n() }\n"
+
+const CLEAN: string = "/// One.\nexport fn one() -> int { 1 }\n"
+
+/// What one check is asked over: its files, the edited one last, and what its generators answer.
+type Kind = { files: List<WorldFile>, one: fn(AvraGeneratorAsk) -> AvraGenerated = making }
+
+/// A world judged over the store `store`: its packages under `at`, its generators run by `runner`.
+type World = { at: string, store: EnginePath, runner: AvraRunner }
+
+impl World {
+    fn write(file: WorldFile) {
+        let path = joined_path(self.at, file.path)
+        let _ = make_dirs(dir_of(path)) catch ""
+        let _ = write_text(path, file.text) catch ""
+    }
+
+    /// How many refusals a check of the lone file `path` says, and whether it worked nothing out.
+    fn lone_told(path: string) -> string {
+        match checked_target(
+            joined_path(self.at, path),
+            "..",
+            () -> disk_store(self.store),
+            definitions(),
+        ) {
+            .Ok(r) -> "${r.said.length} refused${if r.worked == 0 { ", nothing worked" } else { "" }}",
+            .Err(why) -> why,
+        }
+    }
+
+    /// Every package of this world checked, as a process of its own checks it.
+    fn checked() -> CheckReport {
+        checked_at(
+            self.at,
+            "..",
+            () -> disk_store(self.store),
+            definitions(),
+            generators: (_root, _std) -> self.runner,
+        )
+    }
+
+    /// How many refusals a check says, and each way the ones after it part from it: asked twice more with nothing edited,
+    /// and again once an edit of `last`, which must lose none of them, is checked and taken back.
+    fn checked_again(last: WorldFile) -> string {
+        let first = self.checked()
+        let same_twice = parted("second", first, self.checked()) +
+            parted("third", first, self.checked())
+        self
+            .write(last with { text: "${last.text}\n/// More.\nexport fn more() -> int { \"x\" }\n" })
+        let edited = self.checked().said
+        let heard = if edited == first.said { " the edit is not heard" } else { "" }
+        let lost = [" the edit loses `${s}`" for s in first.said if !edited.contains(s)].join("")
+        self.write(last)
+        let back = self.checked().said
+        let returned = if back == first.said { "" } else { " taken back says `${back.join("|")}`" }
+        "${first.said.length}${same_twice}${heard}${lost}${returned}${parted("after", first, self.checked())}"
+    }
+}
+
+/// How `again` parts from `first`: nothing where it says the same and worked nothing out.
+fn parted(asked: string, first: CheckReport, again: CheckReport) -> string {
+    let said = if again.said == first.said { "" } else { " ${asked} says `${again.said.join("|")}`, not `${first.said.join("|")}`" }
+    let worked = if again.worked == 0 { "" } else { " ${asked} works ${again.worked}" }
+    said + worked
+}
+
+/// What `act` says of the world of each of `kinds`, all judged over one store, so what no world writes is worked out
+/// once; nothing left of them after.
+fn told(kinds: List<Kind>, act: fn(World, Kind) -> string) -> string {
+    let root = "/tmp/avra3-twice-${this_process()}-${now_ns()}"
+    let said = [act(world_of(root, i, k), k) for i, k in kinds]
+    let _ = removed_tree(root)
+    said.join(", ")
+}
+
+/// The `i`th world under `root`, holding the files of `k`. Its generators are another compiler's than any other world's: one
+/// ask alike in two worlds is answered by each world's own.
+fn world_of(root: string, i: int, k: Kind) -> World {
+    let answering = per_ask(k.one)
+    let world = World {
+        at: "${root}/${i}",
+        store: EnginePath("${root}/store"),
+        runner: answering with { maker: () -> answering.told },
+    }
+    for f in k.files { world.write(f) }
+    world
+}
+
+/// How a check of each of `kinds` goes, asked again.
+fn again(kinds: List<Kind>) -> string { told(kinds, (w, k) -> w.checked_again(k.files.last()!)) }
+
+/// Whether a check of the library `lib` is where a check of it in another checkout starts.
+fn starts_others(lib: string) -> string {
+    told(
+        [Kind { files: library(lib) }],
+        (w, _k) -> {
+            let _ = w.checked()
+            let e = Engine.opened(disk_store(w.store), definitions())
+            let names = e.frontiers_told().map((f) -> f.name)
+            e.store.closed()
+            "${names.contains("${CHECKED} of @t.one")}"
+        },
+    )
+}
+
+/// A type mistake in a fn of its own.
+const MISTAKEN: string = "/// Two.\nexport fn two() -> int { \"x\" }\n"
+
+/// A component, and a name filling it.
+fn filled(name: string) -> string { "/// A name.\nexport component bare { name: string = \"\" }\n\n/// It.\nexport fn it() -> string { (bare { name: ${name} }).name }\n" }
+
+spec "avra3 check, asked again" {
+    then "a clean library, a body refused, a name twice and a file that does not read" {
+        same(
+            again(
+                [
+                    Kind { files: library(CLEAN) },
+                    Kind { files: library(MISTAKEN) },
+                    Kind { files: library("${CLEAN}\n${CLEAN}") },
+                    Kind { files: library("/// One.\nexport fn one( -> int { 1 }\n") },
+                ],
+            ),
+            "0, 1, 1, 1",
+        )
+    }
+    then "a package nothing is refused of is where another checkout of it starts, a refused one its own alone" {
+        same("${starts_others(CLEAN)} ${starts_others(MISTAKEN)}", "true false")
+    }
+    then "a component, written and written wrongly" {
+        same(
+            again([Kind { files: library(filled("\"x\"")) }, Kind { files: library(filled("1")) }]),
+            "0, 1",
+        )
+    }
+    then "a package with its files at its root, and one under another" {
+        let bare = [
+            WorldFile {
+                path: "bare/avra.toml",
+                text: "[package]\nname = \"bare\"\nversion = \"0.0.1\"\n",
+            },
+            WorldFile { path: "bare/main.av", text: CLEAN },
+        ]
+        let under = [
+            WorldFile { path: "one/under/avra.toml", text: manifest("under") },
+            WorldFile { path: "one/under/src/lib.av", text: MISTAKEN },
+        ]
+        same(again([Kind { files: bare }, Kind { files: library(CLEAN).concat(under) }]), "0, 1")
+    }
+    then "a feature of the compiler that reads another: a law read from the rows its files wrote" {
+        let files = [
+            WorldFile {
+                path: "avra/avra.toml",
+                text: "[package]\nname = \"@std/avra\"\nversion = \"0.0.1\"\n\n[lib]\npath = \"src/lib.av\"\n",
+            },
+            WorldFile {
+                path: "avra/src/features/a/mod.av",
+                text: "use features.b.mod.{one}\n\n/// Two.\nexport fn two() -> int { one() + 1 }\n",
+            },
+            WorldFile { path: "avra/src/features/b/mod.av", text: CLEAN },
+            WorldFile {
+                path: "avra/src/lib.av",
+                text: "/// Three.\nexport fn three() -> int { 3 }\n",
+            },
+        ]
+        same(again([Kind { files: files }]), "1")
+    }
+    then "what a generator makes, read and misread, and what one refuses" {
+        same(
+            again(
+                [
+                    Kind { files: annotated(READS_MADE) },
+                    Kind {
+                        files: annotated("/// Misread.\nexport fn read(t: T) -> string { t.n() }\n"),
+                    },
+                    Kind { files: annotated(CLEAN), one: refusing },
+                ],
+            ),
+            "0, 1, 1",
+        )
+    }
+    then "a package whose generator is named by nothing, its generators run as a check runs them itself" {
+        let gone = WorldFile {
+            path: "one/src/lib.av",
+            text: "use @t.gone.{gen}\n\n/// Three.\n@gen\nexport type T = { k: int }\n",
+        }
+        same(
+            told(
+                [
+                    Kind {
+                        files: [WorldFile { path: "one/avra.toml", text: manifest("one") }, gone],
+                    },
+                ],
+                (w, _k) -> {
+                    let judged = () -> checked_at(
+                        w.at,
+                        "..",
+                        () -> disk_store(w.store),
+                        definitions(),
+                    )
+                    let first = judged()
+                    "${first.said.any(it.contains("names no generator"))}${parted("second", first, judged())}"
+                },
+            ),
+            "true",
+        )
+    }
+    then "a check reads the runtime its generators' tools link, as a build does" {
+        same(
+            told(
+                [Kind { files: annotated(CLEAN), one: telling_runtime }],
+                (w, _k) -> "${w.checked().said.any(it.contains("runtime read: true"))}",
+            ),
+            "true",
+        )
+    }
+    then "a lone file" {
+        same(
+            told(
+                [Kind { files: [WorldFile { path: "lone.av", text: MISTAKEN }] }],
+                (w, _k) -> "${w.lone_told("lone.av")}, then ${w.lone_told("lone.av")}",
+            ),
+            "1 refused, then 1 refused, nothing worked",
+        )
+    }
+}

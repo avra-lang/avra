@@ -1,0 +1,150 @@
+//! A VALUE WRITTEN AS THE SOURCE OF A LITERAL OF IT, by a program that holds it: the expression that writes a value of each
+//! type, built from the type's own declaration. A record, an enum or a list is written part by part; a declared type by a fn
+//! of its own, named by the type's hash, so a type that holds itself ends and two of one name never meet. `meta_read` reads
+//! what it writes.
+use @std.engine.hash.{hash}
+use @std.syntax.{SyntaxHead, SyntaxType}
+use features.annotations.meta_literal.{kind_of}
+use lifts.{AvraLiftUse}
+use items.{AvraModulePath, META, avra_home_of}
+use layouts.{AvraLaying, avra_answer, avra_payloads, avra_valued}
+use meta_value.{AvraMetaGap, gap_beneath, gap_of}
+use package.{AvraPackage}
+
+/// A writing in progress: the fns made, by name, and the names they take of a module, by the name they take each as.
+export type AvraWriting = {
+    laying: AvraLaying,
+    fns: Cell<Map<string, string>> = Cell.new({}),
+    uses: Cell<Map<string, AvraLiftUse>> = Cell.new({}),
+}
+
+export impl AvraWriting {
+    /// The expression that writes `v`, a name or a path of type `t`, inside `depth` walks; the part of it that is no data,
+    /// where one is not.
+    fn written(t: SyntaxType, v: string, depth: int = 0) -> Result<string, AvraMetaGap> {
+        let seen = self.laying.seen(t)
+        let one = "e${depth}"
+        match kind_of(seen, []) {
+            .Int or .Float or .Bool -> .Ok("\"\${${v}}\""),
+            .Str -> .Ok(self.quoted(v)),
+            .Bytes -> .Ok(listed("(0..${v}.length)", one, "\"\${${v}.at(${one})}\"", "[", "].bytes()")),
+            .List(_) -> .Ok(listed(v, one, self.written(seen.args()[0], one, depth + 1)?, "[", "]")),
+            .Map(_, _) -> {
+                if !(kind_of(self.laying.seen(seen.args()[0]), []) is .Str) { fail gap_of(t) }
+                let value = self.written(seen.args()[1], "${one}.value", depth + 1)?
+                .Ok(
+                    listed(
+                        "${v}.entries()",
+                        one,
+                        "${self.quoted("${one}.key")} + \": \" + ${value}",
+                        "{",
+                        "}",
+                    ),
+                )
+            },
+            .Opt(_) -> {
+                let held = seen.args()[0]
+                // an absence held present reads as the absence around it
+                if self.laying.seen(held).nullable() { fail gap_of(t) }
+                .Ok(
+                    "(if ${v} == null { \"null\" } else { ${self.written(held, "(${v})!", depth)?} })",
+                )
+            },
+            .Named(_, _) -> self.declared(seen, v),
+            .Result(_, _) or .Void or .Ptr or .Cell(_) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> .Err(gap_of(t)),
+        }
+    }
+
+    /// The call that writes `v`, a value of the declared type `t`: of the fn made for it, once.
+    fn declared(t: SyntaxType, v: string) -> Result<string, AvraMetaGap> {
+        let head? = t.head() else { fail gap_of(t) }
+        let laid? = self.laying.laid(head) else { fail gap_of(t) }
+        let name = "written_${print_of(t)}"
+        if !self.fns.get().has(name) {
+            self.fns.put(name, "")
+            let body = match laid {
+                .Record(_, _, _, _) -> self.record_body(t, head)?,
+                .Enum(_, variants, names) -> self.enum_body(t, head, variants, names)?,
+            }
+            self
+                .fns
+                .put(
+                    name,
+                    "fn ${name}(v: ${t.spelled((h) -> self.taken(h))}) -> string {\n    ${body}\n}",
+                )
+        }
+        .Ok("${name}(${v})")
+    }
+
+    /// The body that writes a record of the type `t`, declared as `head`: each field by its name.
+    fn record_body(t: SyntaxType, head: SyntaxHead) -> Result<string, AvraMetaGap> {
+        let fields? = self.laying.fields_of(head) else { fail gap_of(t) }
+        let parts = ["\"${f.name}: \" + ${gap_beneath(self.written((avra_answer(f.member) ?? f.member).filled(t.args()), "v.${f.name}"), f.name)?}" for f in fields]
+        .Ok("\"${head.name()} {\" + [${parts.join(", ")}].join(\", \") + \"}\"")
+    }
+
+    /// The body that writes an enum of the type `t`, declared as `head`: its variant by its name, over each payload.
+    fn enum_body(t: SyntaxType, head: SyntaxHead, variants: List<SyntaxType>, names: List<string>) -> Result<
+        string,
+        AvraMetaGap,
+    > {
+        let arms = [self.arm(head, n, avra_payloads(variants[i]).map((p) -> avra_valued(p).filled(t.args())))? for i, n in names]
+        .Ok("match v {\n        ${arms.join("\n        ")}\n    }")
+    }
+
+    /// The arm that writes the variant `name` of `head`, carrying `payloads`.
+    fn arm(head: SyntaxHead, name: string, payloads: List<SyntaxType>) -> Result<
+        string,
+        AvraMetaGap,
+    > {
+        let called = "${head.name()}.${name}"
+        if payloads.is_empty() { return .Ok(".${name} -> \"${called}\"") }
+        let parts = [gap_beneath(self.written(p, "p${j}"), name)? for j, p in payloads]
+        let held = ["p${j}" for j in 0..payloads.length].join(", ")
+        .Ok(".${name}(${held}) -> \"${called}(\" + [${parts.join(", ")}].join(\", \") + \")\"")
+    }
+
+    /// The expression that writes the text `v` as a literal.
+    fn quoted(v: string) -> string {
+        self
+            .uses
+            .put(
+                QUOTED,
+                AvraLiftUse {
+                    module: AvraModulePath { package: META, path: [] },
+                    name: QUOTED,
+                    local: QUOTED,
+                },
+            )
+        "${QUOTED}(\"\${${v}}\")"
+    }
+
+    /// The name the type declared as `head` is taken by: its own beside its print, so two of one name stand apart; one the
+    /// language owns by its own.
+    fn taken(head: SyntaxHead) -> string {
+        let home? = avra_home_of(head) else { return head.name() }
+        let local = "${head.name()}_${hash(head.placed().bytes()).spelled()}"
+        self
+            .uses
+            .put(
+                local,
+                AvraLiftUse {
+                    module: AvraPackage { name: home.package }.taken_from(home),
+                    name: head.name(),
+                    local: local,
+                },
+            )
+        local
+    }
+}
+
+/// `@std.meta`'s fn that writes a text as a literal.
+const QUOTED: string = "quoted"
+
+/// The expression that writes each of `over`, named `one`, as `each` writes it, between `opens` and `closes`.
+fn listed(over: string, one: string, each: string, opens: string, closes: string) -> string {
+    "\"${opens}\" + ${over}.map((${one}) -> ${each}).join(\", \") + \"${closes}\""
+}
+
+/// What tells the type `t` from every other, as a word.
+fn print_of(t: SyntaxType) -> string { hash(t.spelled((h) -> h.placed()).bytes()).spelled() }

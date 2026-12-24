@@ -1,0 +1,357 @@
+// A landing's table: the after held to the before, an edit a row, and a regression past noise seen failing.
+use @std.engine.hash.{hash_of_words}
+use @std.engine.work.{EngineKeyed, EngineWork, EngineWorkDone}
+use @std.io.{env, exists, list_dir, make_dirs, removed_tree, text_at, write_bytes, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.process.{inherited}
+use @std.test.{same}
+use commands.steps.{printed, run_of}
+use measure.limit.{MeasureJudged, MeasureLimit}
+use measure.reading.{MeasureReading, MeasureSeat}
+use runs.commit.{WispCommit}
+use runs.cost.{costs_in, landing_gate, refused_rows}
+use runs.edit.{WispEdit}
+use runs.way.{WispMadeProgram}
+use runs.landing.{
+    LANDING_EDITS,
+    LANDING_PLACES,
+    WispLanded,
+    WispLanding,
+    WispLandingMade,
+    WispLandingRun,
+    WispLandingSide,
+    WispSide,
+    landing_table,
+    peak_in,
+}
+
+/// The after's time after `edit` held to the before's, as the landing row holds it.
+fn held(before: int, after: int) -> bool {
+    MeasureJudged {
+        reading: MeasureReading {
+            seat: MeasureSeat { of: .Landing, program: "the compiler", edit: .Body },
+            amount: after,
+            idle: true,
+        },
+        limit: .Beside(110, 300),
+        by: before,
+    }
+        .held()
+}
+
+fn built(side: WispSide, edit: WispEdit, took: int, peak: int?) -> WispLanded { WispLanded { side: side, edit: edit, took: took, peak: peak, done: null } }
+
+spec "a landing's table" {
+    then "holds the edits a person makes most, nothing first, and a test never built before last" {
+        LANDING_EDITS.map(it.word()).join(", ") == "nothing changed, built in a new folder, body changed, fn added and called, library changed, generator module changed, method added, test never built before"
+    }
+    then "an after within noise of the before is held" { held(10000, 10000) && held(10000, 11300) && held(400, 700) }
+    then "a planted after 1.5 s slower over a 10 s build fails" { !held(10000, 11500) }
+    then "reads the build record's exact peak, never a sample, and a dash where no record or unmeasured peak stands" {
+        let exact = WispLanded {
+            side: .Before,
+            edit: .Body,
+            took: 6400,
+            peak: peak_in(EngineWorkDone { work: [], instructions: null, peak_octets: 123400000 }),
+            done: null,
+        }
+        let none = WispLanded {
+            side: .After,
+            edit: .Body,
+            took: 6100,
+            peak: peak_in(null),
+            done: null,
+        }
+        let unmeasured = peak_in(EngineWorkDone { work: [], instructions: null, peak_octets: 0 })
+        let negative = peak_in(EngineWorkDone { work: [], instructions: null, peak_octets: -1 })
+        let t = landing_table([exact, none])
+        t.contains("123 MB") && t.contains(" -") && unmeasured == null && negative == null
+    }
+    then "says each side's time and peak, a dash where it was not told" {
+        let t = landing_table(
+            [built(.Before, .Body, 6400, 2000000000), built(.After, .Body, 6100, null)],
+        )
+        t.contains("body changed") &&
+            t.contains("6.4 s") &&
+            t.contains("6.1 s") &&
+            t.contains("2000 MB") &&
+            t.contains(" -")
+    }
+    then "names where each edit but nothing was made, so tables of other edits are not set beside it" {
+        let t = landing_table([])
+        t.contains("library changed            packages/std-text/src/text.av: `while i + 8`") &&
+            LANDING_EDITS.drop(1).all((e) -> t.contains(e.word()))
+    }
+    then "is kept whole in a file, named by the commit before and the compiler after, whatever is cut on the screen" {
+        let root = bench("kept")
+        let said = LANDING_EDITS.map(it.word()).join("\n")
+        let log = WispLanding { before: "origin/a-long-branch" }
+            .kept(root, WispMadeProgram { octets: 1, digest: "0123456789abcdef" }, said) catch why -> { why }
+        log == "remote-logs/landing-origin-a-l-0123456789.txt" &&
+            text_at(joined_path(root, log)) == "${said}\n"
+    }
+}
+
+/// A stand-in for a compiler. It keeps in its store what it made of the sources it was given, and by whom, and says in
+/// `worked` beside its tree whether this source was new to the store, and that its store was asked to rest, and in `met` whoever else it found there.
+const STAND_IN: string = "#!/bin/sh\n[ \"\$1\" = --collect ] && { echo rest >>\$AVRA_STD/../worked; exit 0; }\nroot=\${1%/packages/avra3*}; root=\${root%/packages/std-avra*}; store=\$AVRA_MACHINE_STORE_DIR; key=\$(find \$root/packages \$root/runtime -name '*.av' | LC_ALL=C sort | xargs cat | cksum | tr ' ' -)\n[ -f \$store/\$key ] && echo kept >>\$root/worked || echo made >>\$root/worked\ngrep -v \"^\$0\\\$\" \$store/* >>\$root/met 2>/dev/null\necho \"\$0\" >\$store/\$key; mkdir -p \$1/build; echo \$key >\$1/build/avra3; [ ! -f \$0.work ] || cp \$0.work \$1/build/last-build.work; echo \$1/build/avra3\n"
+
+/// A tree that holds what the edits of the table are made in, a compiler, and a store, for a landing of its own.
+fn bench(name: string) -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/landing-spec/${name}")
+    let _ = removed_tree(at)
+    for d in ["packages/avra3", "runtime", "store", "at"] { let _ = make_dirs(joined_path(at, d)) }
+    for p in LANDING_PLACES {
+        let _ = make_dirs(dir_of(joined_path(at, p.file)))
+        let _ = write_text(joined_path(at, p.file), "${p.after}\n")
+    }
+    let _ = write_text(joined_path(at, "by"), STAND_IN)
+    let _ = printed(run_of("chmod", ["+x", joined_path(at, "by")]) catch { return "no chmod" })
+    at
+}
+
+/// Every edit of the table made and built by one compiler on both sides, at a bench called `name`, the sides first put as `put`
+/// says: what each side's compiler had to work out, build by build, and whom it met.
+fn sides(name: string, put: fn(WispLandingRun) -> WispLandingRun) -> List<string> {
+    let at = bench(name)
+    let of = WispLanding { before: "" }
+    let before = of.laid(at, "by", joined_path(at, "at/before")) catch why -> { return [why] }
+    let after = of.laid(at, "by", joined_path(at, "at/after")) catch why -> { return [why] }
+    let run = put(WispLandingRun { before: before, after: after })
+    let first = run.both(.First)
+    if first is .Err(why) { return [why] }
+    for e in LANDING_EDITS { if run.edited(e) is .Err(why) { return [why] } }
+    ["${(text_at(joined_path(s.at, "worked")) ?? "").replace("\n", " ")}${if (text_at(joined_path(s.at, "met")) ?? "").is_empty() { "" } else { "met another" }}" for s in [run.before, run.after]]
+}
+
+/// What the stand-in did in the folder beside each side's own, the tree built in its own folder first.
+fn near_built() -> List<string> {
+    let _ = sides("near", (r) -> r)
+    let at = joined_path(env("PWD") ?? ".", "build/landing-spec/near/at")
+    [(text_at(joined_path(at, "${s}.near/worked")) ?? "nothing").trim().replace("\n", " ") for s in ["before", "after"]]
+}
+
+/// A body edit where the after's compiler takes a second more, `always` or the one time: how many builds each side made, and
+/// whether the row of it holds.
+fn slowed(always: bool) -> string {
+    let at = bench(if always { "slow-always" } else { "slow-once" })
+    let of = WispLanding { before: "" }
+    let late = if always { "sleep 1" } else { "[ -f \$0.late ] || { : >\$0.late; sleep 1; }" }
+    let _ = write_text(
+        joined_path(at, "late"),
+        STAND_IN.replace("root=\${1%", "${late}\nroot=\${1%"),
+    )
+    let _ = printed(run_of("chmod", ["+x", joined_path(at, "late")]) catch { return "no chmod" })
+    let before = of.laid(at, "by", joined_path(at, "at/before")) catch why -> { return why }
+    let after = of.laid(at, "late", joined_path(at, "at/after")) catch why -> { return why }
+    let made = WispLandingRun { before: before, after: after }.edited(.Body) catch why -> { return why }
+    "${made.built.length} rows of ${builds_of(after)} builds, ${if made.rows.all(it.held()) { "held" } else { "past" }}"
+}
+
+/// How many times `side`'s compiler built.
+fn builds_of(side: WispLandingSide) -> int {
+    (text_at(joined_path(side.at, "worked")) ?? "")
+        .split("\n")
+        .filter(it == "made" || it == "kept")
+        .length
+}
+
+/// The record of a build of 4 s, every microsecond named, whose one question was worked out `times` times, 200 ms each.
+fn asked(times: int) -> EngineWorkDone {
+    EngineWorkDone {
+        work: [
+            EngineWork { of: "a.av:parse", computed: 10, micros: 2200000 - 200000 * times },
+            EngineWork { of: "a.av:typed", computed: 10, micros: 1800000 + 200000 * times },
+        ],
+        instructions: null,
+        peak_octets: 0,
+        micros: 1000000,
+        keyed: [
+            EngineKeyed {
+                key: hash_of_words(7, 1),
+                read: hash_of_words(9, 0),
+                named: "typed(main.av)",
+                of: "a.av:typed",
+                computed: times,
+                micros: 200000 * times,
+            },
+        ],
+        cpu: 4000000,
+    }
+}
+
+/// A body edit after which the after works one question out once more than the before, for 200 ms, with the lines `because`: how
+/// many builds each side made, and the rows refused.
+fn reworked(name: string, because: string) -> string {
+    let at = bench(name)
+    let of = WispLanding { before: "" }
+    let before = of.laid(at, "by", joined_path(at, "at/before")) catch why -> { return why }
+    let after = of.laid(at, "by", joined_path(at, "at/after")) catch why -> { return why }
+    let _ = write_bytes("${before.compiler}.work", asked(1).saved())
+    let _ = write_bytes("${after.compiler}.work", asked(2).saved())
+    let costs = costs_in(because) catch why -> { return why }
+    let made = WispLandingRun { before: before, after: after }.edited(.Body, costs) catch why -> { return why }
+    "${builds_of(after)} builds, refused: ${refused_rows(made.rows.map(it.gated()), costs).map(it.row).join("; ")}"
+}
+
+/// What the store of a side just laid holds.
+fn first_held() -> List<string> {
+    let at = bench("empty")
+    let of = WispLanding { before: "" }
+    let side = of.laid(at, "by", joined_path(at, "at/before")) catch why -> { return [why] }
+    list_dir(joined_path(side.at, "store")) catch ["no store"]
+}
+
+/// Who made the after of a tree that stands at a bench, where the builder is another: each stand-in says who ran.
+fn after_made() -> string {
+    let at = bench("made")
+    let _ = write_text(joined_path(at, "by"), MAKER)
+    let _ = printed(run_of("chmod", ["+x", joined_path(at, "by")]) catch { return "no chmod" })
+    let made = WispLanding { before: "" }.of_tree(at, joined_path(at, "by"), joined_path(at, "at")) catch why -> { return why }
+    if exists(joined_path(at, "packages/avra3/build")) { return "the tree was built in" }
+    if exists(joined_path(at, "at/made")) { return "a copy was left" }
+    let ran = (text_at(joined_path(at, "at/ran")) ?? "")
+        .trim()
+        .split("\n")
+        .map(it.split("/").last() ?? "")
+    if ran == ["by", "avra3.after.first"] && made == joined_path(at, "at/avra3.after") { "by its own first" } else { ran.join(", ") }
+}
+
+/// A stand-in for a compiler that makes another like itself, and says in `ran` who it was.
+const MAKER: string = "#!/bin/sh\necho \"\$0\" >>\${1%/made/packages/avra3}/ran; mkdir -p \$1/build; cp \"\$0\" \$1/build/avra3; echo \$1/build/avra3\n"
+
+/// A body edit whose tree the compiler of `side` refuses, with the lines `because`: how many builds the after made, what is
+/// refused, whether no second build is asked for, and what the gate says of the rows; or why there is no table.
+fn refusing(name: string, side: WispSide, because: string = "") -> string {
+    let at = bench(name)
+    let no = "[ ! -f \$0.refuses ] || ! grep -q '1200[1]' \$1/src/objects.av || { printf 'said first\\na.av:3:1: error[a.b]: no such thing\\n' >&2; exit 1; }"
+    let _ = write_text(joined_path(at, "by"), STAND_IN.replace("root=\${1%", "${no}\nroot=\${1%"))
+    let _ = printed(run_of("chmod", ["+x", joined_path(at, "by")]) catch { return "no chmod" })
+    let of = WispLanding { before: "" }
+    let before = of.laid(at, "by", joined_path(at, "at/before")) catch why -> { return why }
+    let after = of.laid(at, "by", joined_path(at, "at/after")) catch why -> { return why }
+    let compiler = match side { .Before -> before.compiler, .After -> after.compiler }
+    let _ = write_text("${compiler}.refuses", "")
+    let costs = costs_in(because) catch why -> { return why }
+    let made = WispLandingRun { before: before, after: after }.edited(.Body, costs) catch why -> { return "no table: ${why.split("\n")[0]}" }
+    let rows = made.rows.map(it.gated())
+    let gate = landing_gate(rows, because) catch why -> why
+    "${builds_of(after)} builds, refused: ${refused_rows(rows, costs).map(it.row).join("; ")}, ${rows.all(it.count)}, ${gate.contains("beside nothing, so past its limit: the before built nothing: a.av:3:1: error[a.b]: no such thing")}, ${gate.contains("accepted: Cost: it reads what the before could not")}"
+}
+
+spec "an edit the before cannot build" {
+    then "is refused with no line for it, saying what the before refused, and is built no second time" {
+        same(
+            refusing("unbuilt", .Before),
+            "2 builds, refused: landing, body changed, true, true, false",
+        )
+    }
+    then "lands by a line of its own" {
+        same(
+            refusing(
+                "unbuilt-line",
+                .Before,
+                "Cost: landing, body changed | 60000 | it reads what the before could not",
+            ),
+            "2 builds, refused: , true, true, true",
+        )
+    }
+    then "ends the table where it is the after that builds nothing" {
+        same(
+            refusing("unbuilt-after", .After),
+            "no table: the compiler, body changed, by the after: it did not build",
+        )
+    }
+}
+
+spec "an edit past its limit" {
+    then "is built once more by both, and one slow sample is no verdict" { slowed(false) == "2 rows of 4 builds, held" }
+    then "slow both times is past" { slowed(true) == "2 rows of 4 builds, past" }
+    given "a question worked out once more, and the time that took" {
+        let row = "rework typed typed(main.av), body changed"
+        let time = "Cost: rework-cpu, body changed | 200000 | the same work"
+        then "is refused by its count from the first builds, where a line lets its time past" { same(reworked("count", time), "2 builds, refused: ${row}") }
+        then "lands by a line of each, and builds nothing more for them" { same(reworked("lines", "${time} Cost: ${row} | 1 | for now"), "2 builds, refused: ") }
+        then "is built once more for its time alone, and both stay refused" { same(reworked("clock", ""), "4 builds, refused: rework-cpu, body changed; ${row}") }
+    }
+    then "a `Cost:` line written wrong refuses a table before anything is built" {
+        match WispLanding { before: "", because: "Cost: twice for now" }.landed() {
+            .Err(why) -> why.contains("is no cost of a row"),
+            .Ok(_) -> false,
+        }
+    }
+    then "is made anew the second time, in a text no build before it saw" {
+        LANDING_PLACES.map((p) -> p.edited("${p.after};", 2)).join("\n") == "{ 120011;\n{ 1200 + landing_added0() + landing_added1();\nfn landing_added0() -> int { 0 }\n\nfn landing_added1() -> int { 0 }\n\nwhile i + 8 + 8 + 8;\nwhich has no byte form here here;\nimpl AvraTypeEntry {\n    fn landing_added0() -> int { 0 }\n\n    fn landing_added1() -> int { 0 }\n;"
+    }
+}
+
+spec "a landing's two sides" {
+    then "are told by what each is, and one compiler on both as one" {
+        let a = WispMadeProgram { octets: 7, digest: "aaaaaaaaaaaaaaaa" }
+        let b = WispMadeProgram { octets: 8, digest: "bbbbbbbbbbbbbbbb" }
+        let two = WispLandingMade { before: a, after: b, built: [] }.told()
+        two.contains("7 octets, aaaaaaaaaaaa; after made 8 octets, bbbbbbbbbbbb") &&
+            !two.contains("noise") &&
+            WispLandingMade { before: a, after: a, built: [] }
+                .told()
+                .contains("one compiler, so every row is noise")
+    }
+    then "have an after the tree makes of itself, whoever builds it, and leave the tree as it stood" { after_made() == "by its own first" }
+    then "of one compiler work out the same, build by build, and neither meets what the other kept" {
+        let s = sides("apart", (r) -> r)
+        s.length == 2 &&
+            s[0] == s[1] &&
+            s[0].starts_with("made rest kept rest kept rest kept rest made rest kept rest") &&
+            !s[0].contains("met another")
+    }
+    then "begin from a store that holds nothing" { first_held().is_empty() }
+    then "each build the tree in a new folder once, over the store that holds a build of it" { same(near_built().join("; "), "kept rest; kept rest") }
+    then "over one store do not: the second is given the first's, which this is here to see" {
+        let s = sides(
+            "shared",
+            (r) -> r with { after: r.before with { compiler: r.after.compiler } },
+        )
+        s.any(it.contains("met another"))
+    }
+}
+
+/// A pool that stands in for the real one at `pool`, holding of each commit named in `commits` a compiler and the root it opens,
+/// whose one blob says whose it is.
+fn pool_of(pool: string, commits: List<string>) -> string {
+    let one = "w=\$(mktemp -d); mkdir -p \"\$w/engine3/noted-1/blobs\" \"\$w/engine3/noted-1/segments\"; echo \"answers of \$c\" > \"\$w/engine3/noted-1/blobs/\$c\"; printf \"#!/bin/sh\\nexit 0\\n# \$c\\n\" > \"\$w/avra3\"; chmod +x \"\$w/avra3\"; ( cd \"\$w\" && tar cf - engine3/noted-1/blobs engine3/noted-1/segments avra3 | zstd -q | WARM_PACK_KEY=bench openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY ) > \"${pool}/trunk-\$c.7.0\"; echo \"7 1 noted-1 1 \$(sha256sum \"\$w/avra3\" | cut -d\" \" -f1)\" > \"${pool}/trunk-\$c\"; "
+    let made = run_of(
+        "bash",
+        ["-c", "set -e; mkdir -p ${pool}; for c in ${commits.join(" ")}; do ${one}done"],
+    ) catch why -> { return why }
+    match printed(made) { .Ok(_) -> "", .Err(why) -> why }
+}
+
+/// What each side holds of a landing whose trunk is `c1` and whose tree was proven as `c2`, where the pool holds `commits`: the
+/// blobs of its store, or that the pool did not hold it.
+fn laid_of(name: string, commits: List<string>) -> List<string> {
+    let at = bench(name)
+    let _ = make_dirs(joined_path(at, "packages/wisp2/src/remote/host"))
+    let there = "packages/wisp2/src/remote/host/there.sh"
+    let _ = write_text(
+        joined_path(at, there),
+        text_at(joined_path(env("PWD") ?? ".", "src/remote/host/there.sh")) ?? "",
+    )
+    let refused = pool_of(joined_path(at, "pool"), commits)
+    if !refused.is_empty() { return [refused] }
+    let of = WispLanding { before: "c1" }
+    let apart = inherited().with_var("WARM_POOL", joined_path(at, "pool"))
+    [match of.pooled(at, WispCommit(c), joined_path(at, "at/${c}"), apart) {
+        .Ok(null) -> "not held",
+        .Ok(side) -> (list_dir(joined_path(side!.store, "engine3/noted-1/blobs")) catch ["no store"]).join(" "),
+        .Err(why) -> why,
+    } for c in ["c1", "c2"]]
+}
+
+spec "a landing over what the pool holds" {
+    given "both compilers in it, opening one root" {
+        then "gives each side what its own answered, and nothing of the other's" { same(laid_of("pooled", ["c1", "c2"]).join("; "), "c1; c2") }
+    }
+    given "the trunk's alone" {
+        then "has no side for the tree, so neither begins ahead" { same(laid_of("half-pooled", ["c1"]).join("; "), "c1; not held") }
+    }
+}

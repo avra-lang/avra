@@ -1,0 +1,369 @@
+//! A RUN IS THE RUNNER'S: it goes on whoever listens. Here is its name, and what it said as far as it was heard, so a
+//! connection lost is taken up again at the octet it broke off at.
+use @std.io.{list_dir, make_dirs, read_bytes, removed_tree, text_at, write_text}
+use @std.path.{joined_path}
+use @std.process.{Command, Streams}
+use @std.text.{base64, parse_int}
+use @std.time.{ms, now_ms, now_ns, secs, sleep}
+use commands.children.{bounded_pipeline_run}
+use commands.steps.{run_of}
+use remote.github.{RemoteStanding}
+use remote.infra.{tree_lost}
+use remote.lane.{RemoteLane}
+use remote.net.{called}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.runner.{LOST, Runner, status}
+use remote.wire.{RemoteExit, RemoteMade, RemoteRunId, RemoteStood, RemoteToken}
+use runs.commit.{WispCommit}
+use runs.unkept.{sunk}
+
+/// What is heard of a run goes to this terminal and its log, or to the log alone.
+export enum RemoteEars {
+    Here
+    Log
+}
+
+/// A run: where, whose, the directory here that keeps what it said, the token its place is held by once it ends, what it
+/// reads, and the store its compilers write.
+export type RemoteJob = { id: RemoteRunId, runner: Runner, lane: RemoteLane, log: string, token: RemoteToken = GIVEN_UP, given: string = "", store: RemoteStore = RemoteStore.Shared, words: Cell<string> = Cell.new("") }
+
+/// The token of a place given up when its run ends.
+const GIVEN_UP: RemoteToken = "-"
+
+/// Where the runs' logs stand in a tree, and how many are kept: more than any package has tests, whose logs are read once all
+/// have run.
+export const RUNS = "build/remote/runs"
+const RUNS_KEPT = 2000
+
+/// How long a runner that fell silent is dialled before its runs are taken to be gone.
+const SILENT_FOR = 25
+
+/// How many seconds a run that was not heard to begin is asked after before it is begun again: two of one run in one tree
+/// would write over each other.
+const LATE_ASKED = 10
+
+/// How often a run that never began is begun on one runner.
+const BEGUN_TIMES = 2
+
+/// How one beginning of a run came out: heard to its end, which is none where its runner is gone, or never begun there.
+enum RemoteBegun {
+    Ended(end: RemoteExit?)
+    Unbegun
+}
+
+/// What is said of the run `id` that was not heard to begin, by ssh's own last `words`: whether it is begun `again`, or was
+/// `found` standing.
+export fn unbegun_told(id: string, words: string, again: bool, found: bool = false) -> string {
+    if found { return "the run ${id} was not heard to begin, but stands: it is heard on a new connection" }
+    let why = if words.is_empty() { "ssh said nothing" } else { "ssh said: ${words}" }
+    "the run ${id} never began (${why})${if again { "; begun again on a new connection" } else { "" }}"
+}
+
+/// The last line of `said` that says anything.
+export fn last_word(said: string) -> string { said.split("\n").map(it.trim()).filter(!it.is_empty()).last() ?? "" }
+
+/// How often the rest of what an ended run said is asked for where the connection is lost.
+const REST_ASKED = 5
+
+/// How long a placed run may take to begin before its place is given up and another runner is asked.
+const STARTS_WITHIN_S = 60
+
+impl RemoteEars {
+    /// Where `what` goes, as a shell hears it: the log named first.
+    fn sink(what: RemoteVoice) -> string {
+        match self {
+            .Log -> "cat >> \"\$0\"",
+            .Here -> match what { .Out -> "tee -a \"\$0\"", .Err -> "tee -a \"\$0\" >&2" },
+        }
+    }
+
+    /// Whether what the sink says goes to this terminal, or is heard of the sink alone.
+    fn streams() -> Streams { match self { .Log -> .Captured, .Here -> .Inherited } }
+}
+
+/// The two a run says things on.
+enum RemoteVoice {
+    Out
+    Err
+}
+
+impl RemoteVoice {
+    /// As the runner names it, and the file here.
+    fn word() -> string { match self { .Out -> "out", .Err -> "err" } }
+}
+
+impl RemoteJob {
+    /// `commit`'s sources laid in the lane where it runs, sent only where they do not stand; false where the runner is gone.
+    fn sent(commit: WispCommit, room: RemoteRoom) -> Result<bool, string> {
+        let stands? = self.ran(".", commit.asking(), room, RemoteEars.Log)? else { return .Ok(false) }
+        if stands.of == 0 { return .Ok(true) }
+        let laying = RemoteJob.on(self.runner, self.lane)? with { token: self.token, given: commit.archived()? }
+        let laid? = laying.ran(".", commit.laying(), room, RemoteEars.Log)? else { return .Ok(false) }
+        if laid.of != 0 {
+            let why = [
+                (text_at(joined_path(laying.log, "out")) ?? "").trim(),
+                (text_at(joined_path(laying.log, "err")) ?? "").trim(),
+            ]
+                .filter(!it.is_empty())
+                .join("; ")
+            let said = if why.is_empty() { laying.log } else { why }
+            fail "commit ${commit.short()} could not be laid there: ${said}"
+        }
+        self.runner.said("commit ${commit.short()} sent, at ${commit.dir()}")
+        .Ok(true)
+    }
+
+    /// A run of `lane`'s on `runner`, not yet begun.
+    static fn on(runner: Runner, lane: RemoteLane) -> Result<RemoteJob, string> {
+        let runs = joined_path(lane.root, RUNS)
+        let old = list_dir(runs) catch []
+        let excess = [old.length - RUNS_KEPT, 0].max()!
+        if excess > 0 {
+            let oldest = old.sorted_by_key((name) -> parse_int(name.split("-").last() ?? "") ?? 0)
+            for o in oldest.take(excess) { let _ = removed_tree(joined_path(runs, o)) }
+        }
+        let id = RemoteRunId("${lane.id.of}-${now_ns()}")
+        let log = joined_path(runs, id.of)
+        if make_dirs(log) is .Err(_) { fail "${log} could not be made" }
+        called(id.of)
+        .Ok(RemoteJob { id: id, runner: runner, lane: lane, log: log })
+    }
+
+    /// `line` begun in `dir` of the tree, and heard to its end: its status, or none where its runner was gone or never reached,
+    /// so it may be begun again elsewhere. One that was not heard to begin where its runner stands is asked after for a
+    /// while on a new connection and heard where it stands by then, else begun once more, with what ssh said of the first said.
+    fn ran(dir: string, line: string, room: RemoteRoom, ears: RemoteEars) -> Result<
+        RemoteExit?,
+        string,
+    > {
+        mut begun = false
+        for turn in 0..BEGUN_TIMES {
+            match self.ran_once(dir, line, room, ears, begun)? {
+                .Ended(end) -> {
+                    let lost = self.tree_lost(end)
+                    if lost != null { fail lost! }
+                    return .Ok(end)
+                },
+                .Unbegun -> {
+                    let again = turn + 1 < BEGUN_TIMES
+                    if again { self.runner.unlinked() }
+                    begun = again && self.stood_late()
+                    self.runner.said(unbegun_told(self.id.of, self.words.get(), again, begun))
+                },
+            }
+        }
+        fail "the run on ${self.runner.name.of} was lost before it started, ${BEGUN_TIMES} times: ${self.id.of}: ${self.words.get()}"
+    }
+
+    /// Why its `end` is none of its line's, where the tree it was sent did not stand there: the next to come here is sent all of it.
+    fn tree_lost(end: RemoteExit?) -> string? {
+        let ended? = end else { return null }
+        let why? = tree_lost(self.runner.name, ended.of, text_at(self.file(.Err)) ?? "") else { return null }
+        self.runner.unsent(self.lane.id)
+        why
+    }
+
+    /// Whether the runner says within a while that the run stands, or ended: the asking that began it was lost, not the run.
+    fn stood_late() -> bool {
+        for _turn in 0..LATE_ASKED {
+            let stood = self.told_stands()
+            if stood != null && !(stood! is .Never) { return true }
+            sleep(secs(1))
+        }
+        false
+    }
+
+    /// `line` begun once, unless it is `begun` already, and heard to its end, or found never to have begun.
+    fn ran_once(dir: string, line: string, room: RemoteRoom, ears: RemoteEars, begun: bool) -> Result<
+        RemoteBegun,
+        string,
+    > {
+        let go = self
+            .runner
+            .there(
+                [
+                    "go",
+                    self.lane.id.of,
+                    self.id.of,
+                    dir,
+                    room.word(),
+                    base64(line.bytes()),
+                    self.token.of,
+                    self.store.word(),
+                ],
+            )? with { stdin: .Text(self.given) }
+        let finished: Cell<bool> = Cell.new(false)
+        let aside = spawn self.heard(RemoteVoice.Err, null, ears)
+        let hearing = spawn self
+            .heard_marked(RemoteVoice.Out, if begun { null } else { go }, ears, finished)
+        let until = now_ms() + STARTS_WITHIN_S * 1000
+        mut started = false
+        while now_ms() < until && !finished.get() {
+            let stood = self.told_stands()
+            if stood != null {
+                match stood! {
+                    .Running or .Ended(_) -> {
+                        started = true
+                        break
+                    },
+                    .Never -> {},
+                }
+            }
+            sleep(ms(500))
+        }
+        if !started && !finished.get() {
+            self.cancelled()
+            let _ = self.runner.left(self.lane.id, self.token)
+            hearing.cancel()
+            aside.cancel()
+            fail "the run on ${self.runner.name.of} did not start within ${STARTS_WITHIN_S} s: no pid appeared for ${self.id.of}"
+        }
+        let end = hearing.await?
+        if !started && end == null {
+            let _ = aside.await
+            return .Ok(.Unbegun)
+        }
+        let _ = aside.await?
+        let status = if end == null { "lost" } else { "${end!.of}" }
+        let _ = write_text(joined_path(self.log, "status"), status)
+        .Ok(.Ended(end))
+    }
+
+    /// The file what it says on `what` is kept in.
+    fn file(what: RemoteVoice) -> string { joined_path(self.log, what.word()) }
+
+    /// What it says on `what` from where this left off.
+    fn onward(what: RemoteVoice) -> Result<Command, string> {
+        let had = (read_bytes(self.file(what)) catch "".bytes()).length
+        self.runner.there(["follow", self.id.of, what.word(), "${had}"])
+    }
+
+    /// `what` heard to its end, by `first` and then, each time the connection is lost, from where it broke off.
+    /// `heard` with a mark set as soon as it returns, so a start poll sees a go that already failed.
+    fn heard_marked(what: RemoteVoice, first: Command?, ears: RemoteEars, finished: Cell<bool>) -> Result<
+        RemoteExit?,
+        string,
+    > {
+        let got = self.heard(what, first, ears)
+        finished.set(true)
+        got
+    }
+
+    fn heard(what: RemoteVoice, first: Command?, ears: RemoteEars) -> Result<RemoteExit?, string> {
+        mut next = first ?? self.onward(what)?
+        while true {
+            let said = self.through(next, what, ears)?
+            if said != LOST { return .Ok(said) }
+            match self.stands() {
+                .Ended(n) -> {
+                    // it ended while nobody heard: the rest of what it said, asked again where that is lost too, then how
+                    for _again in 0..REST_ASKED {
+                        if self.through(self.onward(what)?, what, ears)? != LOST { return .Ok(RemoteExit(n)) }
+                    }
+                    fail "the end of what ${self.id.of} said on ${self.runner.name.of} was lost ${REST_ASKED} times"
+                },
+                .Never -> { return .Ok(null) },
+                .Running -> { next = self.onward(what)? },
+            }
+        }
+        .Ok(null)
+    }
+
+    /// `c` run, what it says put where `ears` would have it: ssh's status, which is the run's own unless it was lost.
+    fn through(c: Command, what: RemoteVoice, ears: RemoteEars) -> Result<RemoteExit, string> {
+        let sink = run_of("sh", ["-c", ears.sink(what), self.file(what)])? with { streams: ears.streams() }
+        let heard = sunk(c, sink, self.file(what))?
+        let first = heard.stages[0]
+        let ended = status(first.exit)
+        if ended == LOST { self.words.set(last_word(first.out.stderr)) }
+        .Ok(ended)
+    }
+
+    /// How it stands, the runner dialled again where the connection is gone and GitHub still says it stands.
+    fn stands() -> RemoteStood {
+        let began = now_ms()
+        while true {
+            let first = self.told_stands()
+            if first != null { return first! }
+            self.runner.unlinked()
+            let named = match RemoteStanding.fresh() {
+                .Ok(now) -> now.has(self.runner.name),
+                .Err(_) -> null,
+            }
+            let answers = named != false && self.runner.answered(secs(SILENT_FOR))
+            match unheard_fault(named, answers) {
+                .Broken -> { return self.told_stands() ?? RemoteStood.Never },
+                .Theirs -> { return RemoteStood.Never },
+                .Ours -> {
+                    if now_ms() - began > OURS_WITHIN_MS { return RemoteStood.Never }
+                    self
+                        .runner
+                        .said(
+                            "is not heard, and neither is GitHub: this machine reaches nothing; asked again",
+                        )
+                    sleep(secs(5))
+                },
+            }
+        }
+        RemoteStood.Never
+    }
+
+    /// How the runner says it stands, where it answers.
+    fn told_stands() -> RemoteStood? {
+        let said? = self.runner.answer(["ended", self.id.of]) else { return null }
+        RemoteStood.from_json_text(said) catch null
+    }
+
+    /// The file `name` the run left at its tree root, by the sidecar channel: what the run wrote, none where nothing
+    /// came or it wrote none.
+    fn sidecar(name: string) -> string? {
+        let dir = joined_path(self.log, "sidecar")
+        let _ = removed_tree(dir)
+        if self.unpacked(dir) is .Err(_) {
+            let _ = removed_tree(dir)
+            return null
+        }
+        let text = text_at(joined_path(dir, name))
+        let _ = removed_tree(dir)
+        text
+    }
+
+    /// What it changed of the tree, told as it ends; none where the runner does not say.
+    fn made() -> RemoteMade? {
+        let said? = self.runner.answer(["made", self.id.of]) else { return null }
+        RemoteMade.from_json_text(said) catch null
+    }
+
+    /// The files it made or changed, laid in `dir` as they were when it ended.
+    fn unpacked(dir: string) -> Result<string, string> {
+        if make_dirs(dir) is .Err(_) { fail "${dir} could not be made" }
+        let pipe = (self.runner.there(["files", self.id.of])?)
+            .pipe(run_of("tar", ["-xf", "-", "-C", dir])?)
+        match bounded_pipeline_run(pipe) {
+            .Ok(_) -> .Ok(dir),
+            .Err(e) -> .Err("the files it made did not come: ${e.describe().message}"),
+        }
+    }
+
+    /// It and all it started stopped, and no other run of its lane.
+    fn cancelled() { let _ = self.runner.cancelled(self.lane.id, [self.id.of]) }
+}
+
+/// How long this machine may reach nothing before a run is given up, in milliseconds: what runs there goes on meanwhile.
+const OURS_WITHIN_MS = 600000
+
+/// Whose silence it is where a runner was not heard.
+export enum UnheardFault {
+    /// The runner is gone, or silent while others are heard.
+    Theirs
+    /// Nothing at all is heard here, so nothing is known of the runner.
+    Ours
+    /// It answers again: only the connection was lost.
+    Broken
+}
+
+/// Whose, by whether GitHub names the runner still, null where it could not be asked, and whether the runner answers now.
+export fn unheard_fault(named: bool?, answers: bool) -> UnheardFault {
+    if answers { return UnheardFault.Broken }
+    if named == null { UnheardFault.Ours } else { UnheardFault.Theirs }
+}

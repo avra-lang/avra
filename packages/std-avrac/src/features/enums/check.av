@@ -1,0 +1,313 @@
+//! The enum laws: a declaration names at least one variant; a
+//! `match` chooses by patterns that fit the subject, COVERS it —
+//! every variant whole, or a catch-all — and its arms agree on one
+//! type. Coverage is the point: adding a variant breaks every match
+//! that spelled them, and a hole under two or more ANSWERING arms
+//! is warned — under one it is a projection, and `rest` is quiet.
+use core.{
+    ExprId,
+    StmtId,
+    Type,
+    TypeId,
+    Arm,
+    PatId,
+    Variant,
+    SyntaxArena,
+    joined,
+    filled,
+    flatten,
+    same_type,
+    some_list,
+    Decision,
+}
+use features.{EnumSig, NameFacts, this_is, nothing, duplicate_names, variant_meant}
+use features.enums.{all_irrefutable, hole_of, binders, catches}
+use diagnostics.{Severity, Voice, refusal, said_as, warning, defect_at, Diag}
+use @std.errors.{Loc}
+
+/// A real's shortest text, from its bits.
+extern fn avra_float_text_bits(bits: int) -> string
+
+/// A list pattern's lengths: exactly `n`, or `n` and more when `open`.
+type Lengths = { n: int, open: bool }
+
+/// A row of patterns against a row of types — one pattern per
+/// column, absence standing for `_` (a payload an arm left unread).
+type Row = { pats: List<PatId?> }
+
+fn held(p: PatId) -> PatId? {
+    p
+}
+
+/// The written payload patterns, ONE PER PAYLOAD: a bare `.V` reads
+/// none, and a miscounted pattern (the arm law refused it) is padded
+/// with holes or cut — a row always has one pattern per column.
+fn padded(args: List<PatId>, arity: int) -> List<PatId?> {
+    let read = if args.length < arity { args.length } else { arity }
+    [held(a) for a in args.slice(0, read)].concat(blanks(arity - read))
+}
+
+fn blanks(n: int) -> List<PatId?> {
+    filled<PatId?>(n, null)
+}
+
+fn rest_of(r: Row) -> Row {
+    Row { pats: r.pats.slice(1, r.pats.length) }
+}
+
+/// Whether any of the arm's alternatives is a variant test —
+/// structural, no type asked.
+fn tests_variant(store: SyntaxArena, a: Arm) -> bool {
+    a.pats.any(variant_test(store, it))
+}
+
+/// Whether a pattern tests a variant.
+fn variant_test(store: SyntaxArena, p: PatId) -> bool {
+    match store.pat(p) {
+        .Variant(_, _) or .Member(_, _) -> true,
+        .Wild or .Rest or .Bind(_) or .Lit(_) or .Format(_, _) or .Quote(_) or .Typed(_, _) or .Seq(_, _, _) or .Fields(_, _, _) -> false,
+    }
+}
+
+/// How many of a `match`'s arms test one variant each, up to (not
+/// including) the first UNCONDITIONED hole — the count a hidden-arm
+/// warning reads, and F2040's own: ONE answering arm is a
+/// PROJECTION, TWO OR MORE a REGISTRY.
+export fn answering_arms(store: SyntaxArena, names: NameFacts, arms: List<Arm>) -> int {
+    mut n = 0
+    for a in arms {
+        let hole: PatId? = hole_of(store, names, a.pats)
+        if hole != null && a.guard == null { return n }
+        if tests_variant(store, a) { n = n + 1 }
+    }
+    n
+}
+
+// ── The voices ──
+
+/// An enum `name` written with no variant.
+export fn declares_no_variants(name: string) -> Voice {
+    Voice {
+        message: "`${name}` declares no variants",
+        label: "this enum is empty",
+        help: "an enum names at least one variant",
+    }
+}
+
+/// A payload `is` binding outside an `if` condition.
+export fn payload_is_outside() -> Voice {
+    Voice {
+        message: "a payload `is` binds only in an `if` condition",
+        label: "this `is`",
+        help: "write the `match`, or test the variant bare and extract under it — `if a is .V(r) { … }`",
+    }
+}
+
+/// An `is` asking a value of `found`, no enum, for a variant.
+export fn variant_asked_of(found: string) -> Voice {
+    Voice {
+        message: "`is` asks an enum for its variant, found `${found}`",
+        label: this_is(found),
+        help: "`is` asks an enum for its variant — a nullable is asked with `!= null`, any other value with `==` or a `match`",
+    }
+}
+
+/// A pattern naming the variant `variant` of the enum `owner`, which declares only `variants`: `asked`
+/// where an `is` names it, else a `match`'s arm.
+export fn unknown_variant(owner: string, variant: string, variants: List<string>, asked: bool) -> Voice {
+    Voice {
+        message: "`${owner}` has no variant `${variant}`",
+        label: if asked { "asked here" } else { "matched here" },
+        help: variant_meant(variant, variants),
+    }
+}
+
+/// A `match` testing variants of a value of `found`, which is no enum.
+export fn unenumerated_match(found: string) -> Voice {
+    Voice {
+        message: "`match` chooses over an enum, found `${found}`",
+        label: this_is(found),
+        help: "match literals (`5 -> …`), bind the value (`n -> …`), or declare an `enum` for variant patterns (`.a`)",
+    }
+}
+
+/// A bare `.name` where nothing says which enum it builds.
+export fn variant_unenumed(name: string) -> Voice {
+    Voice {
+        message: "`.${name}` needs a known enum — nothing here says which",
+        label: "built here",
+        help: "annotate the binding, return it from a fn that declares the type, or write `Type.${name}`",
+    }
+}
+
+/// A bare `.name` in a seat of `want`, which is no enum.
+export fn variant_unwanted(name: string, want: string) -> Voice {
+    Voice {
+        message: "`.${name}` builds a variant, and `${want}` has none",
+        label: this_is(want),
+        help: "a bare `.${name}` takes the enum its seat names — qualify it (`Enum.${name}`), or declare the variant on an enum",
+    }
+}
+
+/// A bare `.name` in a seat of the enum `owner`, whose `variants` hold no such name.
+export fn variant_unbuilt(owner: string, name: string, variants: List<string>) -> Voice {
+    Voice {
+        message: "`${owner}` has no variant `${name}`",
+        label: "built here",
+        help: variant_meant(name, variants),
+    }
+}
+
+/// The last arm of a `match`, the bare name `name`, which is a const and so compares.
+export fn last_arm_compares_said(name: string) -> Voice {
+    Voice {
+        message: "`${name}` is a const here, so this arm compares",
+        label: "compares to the const",
+        help: "add `_ -> …` after it, or rename the binder",
+    }
+}
+
+/// An arm after one whose bare name `name` binds, and so takes every value.
+export fn unreached_after_binder_said(name: string) -> Voice {
+    Voice {
+        message: "this arm is never reached — `${name}` above binds, and takes every value",
+        label: "never reached",
+        help: "a bare name compares only where a `const` of that name is in scope — declare it, or move this arm up",
+    }
+}
+
+/// An arm after a hole, which takes every value.
+export fn unreached_after_hole_said() -> Voice {
+    Voice {
+        message: "this arm is never reached — the arm above takes every value",
+        label: "never reached",
+        help: "move it above the catch-all, or remove it",
+    }
+}
+
+/// An arm taking whole the variant `variant` an arm before it took.
+export fn variant_repeated(variant: string) -> Voice {
+    Voice {
+        message: "variant `${variant}` is matched more than once",
+        label: "matched again here",
+        help: "each variant is chosen once — drop this arm, or join patterns with `or` (`.A or .B -> …`)",
+    }
+}
+
+/// A pattern binding payloads of the variant `variant` of `owner`, which carries none.
+export fn nothing_carried(owner: string, variant: string) -> Voice {
+    Voice {
+        message: "`${owner}.${variant}` carries nothing to bind",
+        label: "bound here",
+        help: "write `.${variant} ->` — only a carrying variant binds",
+    }
+}
+
+/// A pattern naming `named` payloads of the variant `variant`, which carries `carried`.
+export fn payloads_named(variant: string, carried: int, named: int) -> Voice {
+    Voice {
+        message: "`.${variant}` carries ${carried}, the pattern names ${named}",
+        label: "here",
+        help: "one pattern per payload, in order — `_` for one you do not need",
+    }
+}
+
+/// A variant pattern `.name` over a value of `found`, which is no enum.
+export fn variant_unshaped(name: string, found: string) -> Voice {
+    Voice {
+        message: "`.${name}` tests a variant, but this is `${found}`",
+        label: this_is(found),
+        help: "a variant pattern tests an enum — match a pattern of the subject's own type",
+    }
+}
+
+/// An `as` pattern over the variant `name` of `found`, which is written, not gathered.
+export fn member_unrecorded(name: string, found: string) -> Voice {
+    Voice {
+        message: "`as` takes a gathered variant whole, as its member's record",
+        label: "`.${name}` of `${found}` is written, so it has no record",
+        help: "match its payloads instead: `.${name}(…)`",
+    }
+}
+
+fn fraction_pattern(at: Loc?, written: string) -> Diag { said_as("type.fraction_pattern", at, fraction_unmatched(written)) }
+
+/// A number pattern written as the fraction `written`.
+export fn fraction_unmatched(written: string) -> Voice {
+    Voice {
+        message: "`${written}` is no integer — a number pattern matches an `int`",
+        label: "a fraction",
+        help: "compare a `float` with `==` in a guard — `x if x == ${written} -> …`",
+    }
+}
+
+/// A pattern comparing a value of `found` with a subject of `subject`, another type.
+export fn pattern_unmatched(found: string, subject: string) -> Voice {
+    Voice {
+        message: "a `${found}` never matches `${subject}`",
+        label: this_is(found),
+        help: "a pattern is of the subject's type — write a `${subject}` pattern",
+    }
+}
+
+/// An `or` arm whose alternative `k` binds `name` at `own` where its first binds it at `first`.
+export fn alternatives_typed_apart(name: string, first: string, k: int, own: string) -> Voice {
+    Voice {
+        message: "`${name}` is `${first}` in the first alternative of this `or` arm and `${own}` in alternative ${k + 1} — a name binds at one type",
+        label: "this arm",
+        help: "split the arm, so each alternative binds its own name",
+    }
+}
+
+/// An `or` arm whose alternative `k` binds `own` where its first binds `names`.
+export fn alternatives_bind_apart(names: List<string>, k: int, own: List<string>) -> Voice {
+    Voice {
+        message: "every alternative of an `or` arm binds the same names — the first binds ${names_said(names)}, alternative ${k + 1} binds ${names_said(own)}",
+        label: "this arm",
+        help: "bind the same names in every alternative, write `_` where one is not wanted, or split the arm",
+    }
+}
+
+/// A pattern binding the name `name` twice.
+export fn name_bound_twice(name: string) -> Voice {
+    Voice {
+        message: "this pattern binds `${name}` twice — a name binds one value",
+        label: "this pattern",
+        help: "name the second one differently, or write `_` where its value is not wanted",
+    }
+}
+
+fn names_said(names: List<string>) -> string {
+    if names.is_empty() { return "nothing" }
+    joined(["`${n}`" for n in names], ", ")
+}
+
+/// A `match` over a value of `owner`, no enum, that no arm takes every value of.
+export fn catchless_match(owner: string) -> Voice {
+    Voice {
+        message: "a `match` over `${owner}` needs a catch-all arm",
+        label: "this match",
+        help: "end with `_ -> …` or `rest -> …`",
+    }
+}
+
+/// A `let` taking a value of `owner` apart by a pattern that can refuse it, with no `else`.
+export fn refutable_pattern(owner: string) -> Voice {
+    Voice {
+        message: "this `let` takes a `${owner}` apart by a pattern that can refuse it, and says nothing for the values it refuses",
+        label: "this `let`",
+        help: "add an `else` that leaves — `let [first, ..] = xs else { return … }`",
+    }
+}
+
+/// A `match` on a value of the enum `owner` that handles none of its arms the variant `variant`.
+export fn variant_unhandled(owner: string, variant: string) -> Voice {
+    Voice {
+        message: "`match` on `${owner}` must handle `.${variant}`",
+        label: "this match",
+        help: "every variant exactly once — adding a variant breaks every match, on purpose",
+    }
+}
+
+/// The fraction whose bits are `bits`, as a pattern writes it back.
+export fn fraction_written(bits: int) -> string { avra_float_text_bits(bits) }

@@ -1,0 +1,85 @@
+//! WHICH TRACES OF A QUESTION ARE KEPT: the `KEPT_TRACES` last used, kept or found. A world gone back to between one try
+//! and the next is found by the same traces each time, so they stay whatever was tried since. One found in the first half
+//! of its list stays where it lies, so a question pays a write at most once in half a list of answers it did not keep.
+use @std.engine.hash.{EngineHash}
+
+/// How many traces a question keeps.
+const KEPT_TRACES: int = 8
+
+/// How many questions may have traces kept here and not named in the store yet.
+const UNTOLD_MOST: int = 64
+
+/// How long a question takes, in microseconds, all it asked among it, before another process is told of its trace at once.
+const TOLD_AT_ONCE: int = 20000
+
+impl Engine {
+    /// The first trace kept for the question known as `key` that `taken` takes and whose every read still answers what it
+    /// saw, WHAT IT RAN BEFORE ALL ELSE: while its code stands, each read it is asked for in turn is one its body would ask
+    /// for now, those before it answering as they did. Once its code moved it may read nothing of the kind, and asking one
+    /// could come back to the question looked at, so none of them is asked, and none read out of the store.
+    fn trace_holding(key: EngineHash, taken: fn(EngineTrace) -> bool) -> EngineTrace? {
+        for i, h in self.traces_named(key) {
+            if !self.code_stands(h) { continue }
+            let t? = self.trace_at(h) else { continue }
+            if taken(t) && self.reads_hold(t) {
+                if i >= KEPT_TRACES / 2 { let _ = self.trace_first(key, h, 0) }
+                return t
+            }
+        }
+        null
+    }
+
+    /// The blobs of the traces kept for the question known as `key`, newest first, those kept here and not named yet among them.
+    fn traces_named(key: EngineHash) -> List<EngineHash> {
+        let named = self.kept_traces(key)?.newest ?? []
+        let here? = self.untold.get().get(key) else { return named }
+        beside_first(here, named)
+    }
+
+    fn kept_traces(key: EngineHash) -> EngineTraces? { EngineTraces.from_saved(self.store.blob(self.store.named(traces_key(key))?)?) }
+
+    /// `trace` kept first of the traces of the question known as `key`, and whether the one last used answered the same.
+    fn trace_kept(key: EngineHash, trace: EngineTrace) -> bool {
+        let before = self.trace_first(key, self.store.kept(trace.saved()), trace.micros)
+        before != null && self.answered_in(before!) == trace.answer
+    }
+
+    /// The trace kept as `h` put first of those of the question known as `key`, and the one that stood first, or none. It
+    /// is found here from now on and named in the store with others, in one turn: at once where nothing is being worked out
+    /// any more, or it took `micros` worth telling another process of.
+    fn trace_first(key: EngineHash, h: EngineHash, micros: int) -> EngineHash? {
+        let before = self.traces_named(key).first()
+        if before != h { self.untold.put(key, beside_first([h], self.untold.get().get(key) ?? [])) }
+        if self.frames.get().is_empty() || micros >= TOLD_AT_ONCE || self.untold.get().length >= UNTOLD_MOST {
+            self.traces_told()
+        }
+        before
+    }
+
+    /// Every trace kept here and not named yet named in the store, first of its question's and beside every one another
+    /// process named since: the lists are read and named in one turn, so of two that work one question out at once each
+    /// finds its own again. What the store lost is named no more. Owed before a frontier is named, whose rows are read from
+    /// the traces; where nothing is being worked out any more; before this process forks; and before its engine is closed
+    /// or left to its process.
+    fn traces_told() {
+        let untold = self.untold.get()
+        if untold.is_empty() { return }
+        self.untold.set({})
+        self
+            .store
+            .in_turn(
+                () -> {
+                    for key, here in untold {
+                        let others = self.traces_named(key).filter((h) -> self.store.contains(h))
+                        let all = EngineTraces { newest: beside_first(here, others) }
+                        self.store.name(traces_key(key), self.store.kept(all.saved()))
+                    }
+                },
+            )
+    }
+}
+
+/// The traces `first`, then those of `others` that are none of them, as many as a question keeps.
+fn beside_first(first: List<EngineHash>, others: List<EngineHash>) -> List<EngineHash> {
+    first.concat(others.filter((h) -> !first.contains(h))).take(KEPT_TRACES)
+}

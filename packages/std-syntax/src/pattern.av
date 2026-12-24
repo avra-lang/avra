@@ -1,0 +1,81 @@
+//! A TOKEN'S PATTERN: what bytes make one token, as a value the lexer reads — never an expression to re-parse.
+
+/// What bytes make one token.
+export enum SyntaxPattern {
+    /// Exactly these bytes.
+    Exact(text: string)
+    /// A byte `first` admits, then every byte `more` admits.
+    Run(first: Bytes, more: Bytes)
+    /// From `mark` to the next `mark` that `escape` does not precede; no token where none does.
+    Quoted(mark: int, escape: int)
+    /// From `opener` to the end of its line.
+    Line(opener: string)
+    /// Text from `mark` to `mark` with holes of code in it, each opened by `open` and closed by `close` — the lexicon
+    /// reads it as four kinds: the whole text, its beginning to a hole, a middle between two, its end after the last.
+    Interpolated(mark: string, escape: string, open: string, close: string)
+    /// One of those four: from `from` to `mark`, or where `holed` to `open`, `escape` stepping over the byte after it.
+    Texted(from: string, mark: string, escape: int, open: string, holed: bool)
+    /// Each of `parts` in turn.
+    Then(parts: List<SyntaxPattern>)
+    /// `item`, or nothing.
+    Maybe(item: SyntaxPattern)
+    /// Everything after an `open` literal to the `close` that balances it, read through the language's own tokens — a
+    /// body another language parses, lexed only where its token's `after` words stand before the `open`.
+    Balanced(open: string, close: string)
+}
+
+impl SyntaxPattern {
+    /// Whether this pattern may read nothing.
+    fn may_be_empty() -> bool {
+        match self {
+            .Maybe(_) -> true,
+            .Then(parts) -> parts.all(it.may_be_empty()),
+            .Exact(_) or .Run(_, _) or .Quoted(_, _) or .Line(_) or .Interpolated(_, _, _, _) or .Texted(_, _, _, _, _) or .Balanced(_, _) -> false,
+        }
+    }
+}
+
+/// A pattern of exactly `text`.
+export fn exact(text: string) -> SyntaxPattern { SyntaxPattern.Exact(text) }
+
+/// A pattern of one byte of `first`, then any run of bytes of `more`.
+export fn run(first: string, more: string) -> SyntaxPattern { SyntaxPattern.Run(class_of(first), class_of(more)) }
+
+/// A pattern of a text between two `mark`s, `escape` stepping over the byte after it.
+export fn quoted(mark: string, escape: string = "\\") -> SyntaxPattern {
+    SyntaxPattern.Quoted(mark.bytes().at(0), escape.bytes().at(0))
+}
+
+/// A pattern of text between two `mark`s holding code between `open` and `close`: `"a ${b} c"`.
+export fn interpolated(
+    mark: string,
+    open: string = "\${",
+    close: string = "}",
+    escape: string = "\\",
+) -> SyntaxPattern {
+    SyntaxPattern.Interpolated(mark, escape, open, close)
+}
+
+/// A pattern of each of `parts` in turn: `chain([run(DIGITS, DIGITS), optional(chain([exact("."), run(DIGITS, DIGITS)]))])`.
+export fn chain(parts: List<SyntaxPattern>) -> SyntaxPattern { SyntaxPattern.Then(parts) }
+
+/// A pattern of `item`, or of nothing.
+export fn optional(item: SyntaxPattern) -> SyntaxPattern { SyntaxPattern.Maybe(item) }
+
+/// A pattern of a body: what stands between `open` and the `close` that balances it, one token.
+export fn balanced(open: string, close: string) -> SyntaxPattern { SyntaxPattern.Balanced(open, close) }
+
+/// A pattern of `opener` and the more of its line.
+export fn line(opener: string) -> SyntaxPattern { SyntaxPattern.Line(opener) }
+
+/// A pattern of spaces, tabs and line breaks.
+export fn whitespace() -> SyntaxPattern { run(" \t\r\n", " \t\r\n") }
+
+/// The byte class holding exactly the bytes of `chars`: one octet a byte, 1 where it is admitted.
+fn class_of(chars: string) -> Bytes {
+    let b = chars.bytes()
+    mut bits = [0 for _c in 0..256]
+    for i in 0..b.length { bits[b.at(i)] = 1 }
+    bits.bytes()!
+}
+

@@ -1,0 +1,138 @@
+//! What one process owns, attacked from another: a build killed mid-way leaves nothing the next build
+//! reads, a store's sweep spares a live owner's files, every scratch directory a program made is gone
+//! when it exits, and a build whose compiler asks C runs clean under the counting guard.
+//! `program_of`, `built_said`, `c_library` and `answering` are link_adversarial_test's own.
+use @std.io.{list_dir, make_dirs}
+use @std.process.{Ready, cmd, inherited, tool}
+use @std.time.{ms, secs, sleep, stamp}
+
+/// A directory of this case's own for stores to make their scratch directories in.
+fn scratch_root(name: string) -> string {
+    let root = "${scratch_dir()}/owned_${name}_${stamp()}"
+    let _ = make_dirs(root)
+    root
+}
+
+/// A program that places a blob in a store under `root`, says `PLACED`, waits, then says whether the
+/// file it placed still stands.
+fn owner_program(root: string) -> string {
+    "use @std.engine.store.{EngineMemoryStore, EnginePlaced}\nuse @std.io.{exists}\nuse @std.time.{secs, sleep}\nlet s = EngineMemoryStore { scratch: \"${root}\" }\nlet at = match s.placed(s.kept(\"held\".bytes())) { .At(p) -> p.of, .Unheld or .Unwritten or .Unleased(_) -> \"\" }\nprintln(\"PLACED\")\nsleep(secs(3))\nprintln(if at != \"\" && exists(at) { \"held\" } else { \"lost\" })\n"
+}
+
+/// A program that places a blob in a store under `root`, which sweeps every directory there whose owner
+/// is gone, and closes it.
+fn sweeper_program(root: string) -> string {
+    "use @std.engine.store.{EngineMemoryStore}\nlet s = EngineMemoryStore { scratch: \"${root}\" }\nlet _ = s.placed(s.kept(\"other\".bytes()))\ns.closed()\nprintln(\"swept\")\n"
+}
+
+/// A program that places a blob in each of `n` stores under `root` and closes none.
+fn many_program(root: string, n: int) -> string {
+    "use @std.engine.store.{EngineMemoryStore}\nfor i in 0..${n} {\n    let s = EngineMemoryStore { scratch: \"${root}\" }\n    let _ = s.placed(s.kept(\"\${i}\".bytes()))\n}\nprintln(\"made\")\n"
+}
+
+/// The scratch directories a store left under `root`.
+fn scratch_left(root: string) -> List<string> { (list_dir(root) catch []).filter(it.starts_with("avra-engine-")) }
+
+/// Whether `avra build` of a fresh program, killed after `delay` ms, leaves the next build answering.
+fn killed_then_built(delay: int) -> bool {
+    let root = program_of("killed_${delay}", "println(\"after\")\n", [])
+    let t = match tool(avra_bin()) { .Ok(t) -> t, .Err(_) -> { return false } }
+    mut child = match (cmd(t, ["build", root]) with { env: inherited() })
+        .start(Ready.Started, ms(5000)) { .Ok(c) -> c, .Err(_) -> { return false } }
+    sleep(ms(delay))
+    let killer = match tool("kill") { .Ok(k) -> k, .Err(_) -> { return false } }
+    let _ = cmd(killer, ["-9", "${child.pid()}"]).outcome()
+    let _ = child.wait(secs(10))
+    built_said(root) == "after\n"
+}
+
+/// What the owner said after a sweeper ran beside it, both under one scratch root.
+fn owner_beside_sweeper() -> string? {
+    let root = scratch_root("swept")
+    let owner = program_of("owner", owner_program(root), [])
+    let sweeper = program_of("sweeper", sweeper_program(root), [])
+    if built_said(sweeper) != "swept\n" { return null }
+    if clean_stdout(avra_ran(["build", owner])) == null { return null }
+    let t = match tool("${owner}/src/main") { .Ok(t) -> t, .Err(_) -> { return null } }
+    mut child = match cmd(t, []).start(Ready.Line("PLACED"), secs(20)) {
+        .Ok(c) -> c,
+        .Err(_) -> { return null },
+    }
+    let swept = clean_stdout(binary_ran("${sweeper}/src/main"))
+    let ended = match child.wait(secs(20)) { .Ok(o) -> o.out.stdout, .Err(_) -> { return null } }
+    if swept != "swept\n" { return null }
+    ended
+}
+
+/// What a build of a program calling a library's C said and answered under `AVRA_RC_GUARD`: its exit
+/// clean and its answer, absent where the guarded compiler did not finish clean.
+fn guarded_build(lib: string, symbol: string) -> string? {
+    let root = program_of(
+        "guarded_${symbol}",
+        "use @zz.${symbol}.{answer}\nprintln(\"\${answer()}\")\n",
+        [["@zz/${symbol}", lib]],
+    )
+    let t = match tool(avra_bin()) { .Ok(t) -> t, .Err(_) -> { return null } }
+    let env = inherited().with_var("AVRA_RC_GUARD", "1").with_var("AVRA_GUARDED_PACKAGE", "1")
+    if clean_stdout((cmd(t, ["build", root]) with { env: env, timeout: secs(600) }).outcome()) == null { return null }
+    clean_stdout(binary_ran("${root}/src/main"))
+}
+
+spec "a process's own — a build killed mid-way" {
+    given "`avra build` killed at several points of its run" {
+        then "the next build of the same program answers" {
+            [200, 600, 1500, 3000].all(killed_then_built(it))
+        }
+    }
+}
+
+spec "a process's own — a store's sweep beside a live owner" {
+    given "a store placing while another process's store holds a placed file under the same root" {
+        then "the owner's file stands" { owner_beside_sweeper() == "PLACED\nheld\n" }
+    }
+}
+
+spec "a process's own — many scratch directories at exit" {
+    given "a program placing in a thousand stores and closing none" {
+        then "it runs, and leaves no scratch directory" {
+            let root = scratch_root("many")
+            built_said(program_of("many", many_program(root, 1000), [])) == "made\n" &&
+                scratch_left(root).is_empty()
+        }
+    }
+}
+
+spec "a process's own — the compiler asking C under the counting guard" {
+    given "a library whose C compiles" {
+        then "the guarded build finishes clean, and the program answers" {
+            guarded_build(
+                c_library("@zz/zzguard", "zzguard", "guard.c", answering("zzguard", 3)),
+                "zzguard",
+            ) == "3\n"
+        }
+    }
+    given "a library whose C is refused" {
+        then "the guarded build refuses, and never traps" {
+            let lib = c_library(
+                "@zz/zzguardb",
+                "zzguardb",
+                "broke.c",
+                "int64_t zzguardb_answer(void) { return }\n",
+            )
+            let root = program_of(
+                "guarded_broken",
+                "use @zz.zzguardb.{answer}\nprintln(\"\${answer()}\")\n",
+                [["@zz/zzguardb", lib]],
+            )
+            let t = match tool(avra_bin()) { .Ok(t) -> t, .Err(_) -> { return false } }
+            let env = inherited()
+                .with_var("AVRA_RC_GUARD", "1")
+                .with_var("AVRA_GUARDED_PACKAGE", "1")
+            match (cmd(t, ["build", root]) with { env: env, timeout: secs(600), ok_exits: [0, 1, 2] })
+                .outcome() {
+                .Ok(o) -> match o.exit { .Code(n) -> n == 1, .Clean or .Signal(_, _) -> false },
+                .Err(_) -> false,
+            }
+        }
+    }
+}

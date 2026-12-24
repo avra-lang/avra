@@ -1,0 +1,152 @@
+// A value written by hand, read back where it lies; a lying slot refused; one value, one byte form.
+use @std.engine.hash.{hash}
+use @std.engine.encoding.{EngineBroken, viewed, writer}
+use @std.test.{all_of, same}
+
+/// A record of an int, a text, a list of three ints, an absent slot, a float and a bool.
+fn sample() -> Bytes {
+    let w = writer()
+    w.int(42)
+    w.text("héllo")
+    w.int(1)
+    w.int(2)
+    w.int(3)
+    w.list(3)
+    w.absent()
+    w.float(2.5)
+    w.bool(true)
+    w.record(6)
+    w.finished()
+}
+
+/// Every field of `sample()`, read back and spelled.
+fn shown(bytes: Bytes) -> string {
+    match fields_of(bytes) { .Ok(text) -> text, .Err(b) -> "broken at ${b.at}" }
+}
+
+fn fields_of(bytes: Bytes) -> Result<string, EngineBroken> {
+    let v = viewed(bytes)?
+    let items = v.child(2)?
+    "${v.int(0)?} ${v.text(1)?} ${items.header()?} ${items.int(1)?} ${items.int(3)?} ${v.absent(3)?} ${v.float(4)?} ${v.bool(5)?}"
+}
+
+/// Whether `bytes` are refused as a value.
+fn refused(bytes: Bytes) -> bool {
+    match viewed(bytes) { .Ok(_) -> false, .Err(_) -> true }
+}
+
+spec "encoding — a value written and read where it lies" {
+    then "every field reads back" { same(shown(sample()), "42 héllo 3 1 3 true 2.5 true") }
+    then "one value has one byte form" { same(hash(sample()).spelled(), hash(sample()).spelled()) }
+    then "a root slot pointing outside is refused" {
+        let bytes = sample()
+        same(
+            "${refused(bytes.slice(0, bytes.length - 8).concat([255, 255, 0, 0, 0, 0, 0, 0].bytes()!))}",
+            "true",
+        )
+    }
+    then "a value that isn't whole words is refused" { same("${refused(sample().slice(0, 12))}", "true") }
+}
+
+/// A record of two texts.
+fn texts(a: string, b: string) -> Bytes {
+    let w = writer()
+    w.text(a)
+    w.text(b)
+    w.record(2)
+    w.finished()
+}
+
+/// Both texts of `bytes`, spelled.
+fn texts_shown(bytes: Bytes) -> string {
+    match texts_of(bytes) { .Ok(text) -> text, .Err(b) -> "broken at ${b.at}" }
+}
+
+fn texts_of(bytes: Bytes) -> Result<string, EngineBroken> {
+    let v = viewed(bytes)?
+    "${v.text(0)?} ${v.text(1)?}"
+}
+
+/// A record of one list of `xs`, packed where `packed`.
+fn ints(xs: List<int>, packed: bool) -> Bytes {
+    let w = writer()
+    for x in xs { w.int(x) }
+    if packed { w.packed(xs.length) } else { w.list(xs.length) }
+    w.record(1)
+    w.finished()
+}
+
+/// How many octets a record of the lists `xs` and `ys` takes, each packed where `packed`.
+fn both(xs: List<int>, ys: List<int>, packed: bool) -> int {
+    let w = writer()
+    for list in [xs, ys] {
+        for x in list { w.int(x) }
+        if packed { w.packed(list.length) } else { w.list(list.length) }
+    }
+    w.record(2)
+    w.finished().length
+}
+
+/// How many octets a record of two lists takes: one of an empty text, one of the word that slot is written as.
+fn slot_alike() -> int {
+    let w = writer()
+    w.text("")
+    w.list(1)
+    w.int(16)
+    w.list(1)
+    w.record(2)
+    w.finished().length
+}
+
+/// The words of the list in slot 0 of `bytes`, spelled.
+fn words_shown(bytes: Bytes) -> string {
+    match words_of(bytes) { .Ok(xs) -> xs.map("${it}").join(" "), .Err(b) -> "broken at ${b.at}" }
+}
+
+fn words_of(bytes: Bytes) -> Result<List<int>, EngineBroken> { (viewed(bytes)?).words(0)? }
+
+/// `bytes`, a packed list of three items of one octet each, its header made to claim `width` octets an item.
+fn rewidthed(bytes: Bytes, width: int) -> Bytes {
+    let os = [bytes.at(i) for i in 0..bytes.length]
+    let at = (0..os.length - 7)
+        .find((i) -> os[i] == 3 && (1..7).all((k) -> os[i + k] == 0) && os[i + 7] == 1)!
+    [if i == at + 7 { width } else { o } for i, o in os].bytes()!
+}
+
+spec "encoding — a node is written once, a list of words packed" {
+    then "a repeated text is one node, both slots reading it" {
+        let twice = texts("abc", "abc")
+        same("${texts_shown(twice)} ${twice.length < texts("abc", "abd").length}", "abc abc true")
+    }
+    then "a repeated list of words is one node, packed or a word each, and one other in its last word is not" {
+        all_of(
+            [
+                same("${both([1, 2, 3], [1, 2, 3], true)}", "40"),
+                same("${both([1, 2, 3], [1, 2, 4], true)}", "56"),
+                same("${both([1, 2, 3], [1, 2, 3], false)}", "56"),
+                same("${both([1, 2, 3], [1, 2, 4], false)}", "88"),
+            ],
+        )
+    }
+    then "a word that reads as a slot does is no node" { same("${slot_alike()}", "64") }
+    then "a packed list reads back at each width" {
+        all_of(
+            [
+                same(words_shown(ints([1, -2, 3], true)), "1 -2 3"),
+                same(words_shown(ints([1, 300, -70000], true)), "1 300 -70000"),
+                same(words_shown(ints([5, 4611686018427387904], true)), "5 4611686018427387904"),
+            ],
+        )
+    }
+    then "a packed list is smaller than a word each" {
+        same(
+            "${ints([1, 2, 3, 4, 5, 6, 7, 8], true).length < ints([1, 2, 3, 4, 5, 6, 7, 8], false).length}",
+            "true",
+        )
+    }
+    then "a list of a word each still reads as words" { same(words_shown(ints([7, 8], false)), "7 8") }
+    then "an empty packed list reads as none" { same(words_shown(ints([], true)), "") }
+    then "a packed header naming a width no list is written at is refused" {
+        same("${words_shown(rewidthed(ints([1, 2, 3], true), 3)).starts_with("broken at")}", "true")
+    }
+}

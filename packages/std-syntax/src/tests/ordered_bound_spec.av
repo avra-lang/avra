@@ -1,0 +1,106 @@
+// An ordered choice whose branches never part over a block longer than FARTHEST keeps its priority; the same
+// unordered choice still names its defect.
+use @std.test.{facts, same}
+use lexicon.{SyntaxLexicon, lexicon}
+use parser.{SyntaxParser, parser_of}
+use pattern.{whitespace}
+use predict.{learned_for}
+use shape.{SyntaxShape, choice, lit, ordered, seq}
+use syntax.{rule, syntax, token}
+
+/// A language whose literals are the three `tied` reads and whose rules only supply them to the lexicon.
+fn tie_language() -> syntax {
+    token space {
+        name: "SPACE"
+        pattern: whitespace()
+        trivia: true
+    }
+    rule start_rule {
+        name: "s"
+        shape: seq([lit("true"), lit(","), lit("]")])
+    }
+    syntax lang {
+        name: "tie"
+        start: Ref<rule> { name: "s" }
+        tokens: [space]
+        rules: [start_rule]
+    }
+    lang
+}
+
+/// The parser whose start `s` chooses `branches` before a block of `,` and `]` tokens.
+fn tied(lexicon: SyntaxLexicon, branches: SyntaxShape) -> SyntaxParser {
+    (parser_of(
+        lexicon,
+        ["s", "block", "expr"],
+        [branches, seq([lit(","), SyntaxShape.Many(lit("]"))]), choice([lit("true"), lit("]")])],
+        "s",
+    ) catch null)!
+}
+
+spec "prediction — an ordered choice at its bound keeps its priority" {
+    then "reads the earlier live branch and records orders, while the same unordered choice keeps its branches" {
+        let lex = lexicon(tie_language())
+        let branches = [
+            seq([lit("true"), SyntaxShape.Ref("block")]),
+            seq([SyntaxShape.Ref("expr"), SyntaxShape.Ref("block")]),
+        ]
+        let tie = tied(lex, ordered(branches))
+        let plain = tied(lex, choice(branches))
+        let body = ["]" for _i in 0..4100].join(" ")
+        let picked = tie.shown(tie.parsed("true , ${body}")).starts_with("(s true (block ,")
+        same(
+            "${picked} ${plain.atn.orders[0]} ${plain.decision_said(0, [0, 1])}",
+            "true false grammar defect: in `s`, decision 0 never settles — branches 1 and 2 read the same tokens past the lookahead bound; narrow the rule so they part",
+        )
+    }
+}
+
+spec "prediction — a branch taken where the look-ahead gave up is told" {
+    let lang = tie_language()
+    let tie = tied(
+        lexicon(lang),
+        ordered(
+            [
+                seq([lit("true"), SyntaxShape.Ref("block"), lit("true")]),
+                seq([SyntaxShape.Ref("expr"), SyntaxShape.Ref("block"), lit(",")]),
+            ],
+        ),
+    )
+    /// What the first error of `true ,`, `n` brackets and `,` says; "reads whole" where nothing failed.
+    let said = (n: int) -> {
+        let t = tie.parsed("true , ${["]" for _i in 0..n].join(" ")} ,")
+        let e = t.errors().first()
+        if e == null { "reads whole" } else { tie.said(lang, t, e!) }
+    }
+    then "the error it leads to says the look-ahead gave up; where the branches part in time there is none" {
+        facts(
+            {
+                "in time": said(40) == "reads whole",
+                "past it, told": said(4100)
+                    .contains("can be read in more than one way for longer than is looked ahead"),
+                "past it, what was wanted": said(4100).starts_with("expected "),
+            },
+        )
+    }
+}
+
+spec "prediction — a walk that ran out of work leaves the next decision unspent" {
+    then "an ordered choice after an exhausted walk, in this parse or an earlier one, reads its earlier branch" {
+        let tie = tied(
+            lexicon(tie_language()),
+            ordered(
+                [
+                    seq([lit("true"), SyntaxShape.Ref("block")]),
+                    seq([SyntaxShape.Ref("expr"), SyntaxShape.Ref("block")]),
+                ],
+            ),
+        )
+        let learned = learned_for(tie.print)
+        learned.stopped_at([1])
+        let first = tie.shown(tie.parsed("true , ]"))
+        learned.stopped_at([1])
+        let again = tie.shown(tie.parsed("true , ] ]"))
+        same("${first} / ${again}", "(s true (block , ])) / (s true (block , ] ]))")
+    }
+}

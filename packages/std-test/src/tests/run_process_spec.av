@@ -1,0 +1,117 @@
+// What a case does to its process is its own and no other's: each runs in one, and what it breaks is it.
+// What it is run and told by is `run_spec.av`'s.
+use @std.process.{Exit, cmd, exit, tool}
+use answer.{Verdict}
+use child.{Child}
+use part.{Part, parts, then as then_}
+use run.{Run}
+use says.{same}
+
+extern fn raise(signal: i32) -> i32
+
+fn nth(xs: List<int>, at: int) -> int { xs[at] }
+
+/// Cases beside two that hold, the one between them `middle`.
+fn between(middle: Part) -> List<string> { run([then_ "a" { true }, middle, then_ "z" { true }]) }
+
+spec "std/test/run_process" {
+    given "what one does to its process" {
+        then "a crash" { between(then_ "b" { nth([1], 5) == 1 }).join(",").contains("a held,b it crashed [") }
+        then "an exit" { between(then_ "b" { left(0) }) == ["a held", "b it ended its own process, with 0", "z held"] }
+        then "an exit that says it failed" { between(then_ "b" { left(3) })[1] == "b it ended its own process, with 3" }
+        then "a signal" { between(then_ "b" { raise(9) == 1 }) == ["a held", "b signal 9 ended it", "z held"] }
+        then "a process it leaves" {
+            between(then_ "b" { left_behind() }) == ["a held", "b it left a process running", "z held"]
+        }
+        then "a wait that never ends" {
+            let cases = [
+                Part.Case("a", () -> Verdict.Held),
+                Part
+                    .Case(
+                        "b",
+                        () -> if slept(99) && ran("sleep", ["30"]) { Verdict.Held } else { Verdict.Held },
+                    ),
+            ]
+            same(told(Run { limit: SHORT }, cases), "a held; b stopped")
+        }
+        then "a loop that never ends" {
+            let cases = [
+                Part
+                    .Case("a", () -> if forever(1) == 0 { Verdict.Held } else { Verdict.Failed([]) }),
+                Part.Case("z", () -> Verdict.Held),
+            ]
+            same(told(Run { limit: SHORT }, cases), "a stopped; z held")
+        }
+        then "a group whose setup never ends, and what stands beside it" {
+            let files = [
+                Part.Group("f", () -> [Part.Case("${forever(1)}", () -> Verdict.Held)]),
+                Part.Group("g", () -> [Part.Case("a", () -> Verdict.Held)]),
+            ]
+            same(told(Run { setup: SHORT }, files), "f stopped; g>a held")
+        }
+        then "a group stopped with a case in every seat, whose seats others then take" {
+            let held = () -> [
+                Part
+                    .Case(
+                        "${[Child.case(0, () -> Child.tell("${forever(1)}")) for _k in 0..32].length}",
+                        () -> Verdict.Held,
+                    ),
+            ]
+            let files = [
+                Part.Group("f", held),
+                Part.Group("g", () -> [Part.Case("a", () -> Verdict.Held)]),
+            ]
+            same(told(Run { setup: SHORT }, files), "f stopped; g>a held")
+        }
+        then "a group whose cases take longer than its setup may" {
+            let nap = Part
+                .Case("a", () -> if ran("sleep", ["1.2"]) { Verdict.Held } else { Verdict.Failed([]) })
+            same(told(Run { setup: SHORT }, [Part.Group("f", () -> [nap])]), "f>a held")
+        }
+        then "a write to what they share" {
+            let shared = Cell.new(1)
+            run(
+                parts {
+                    then_ "a" {
+                        shared.set(2)
+                        shared.get() == 2
+                    }
+                    then_ "b" { shared.get() == 1 }
+                }
+                    .all,
+            ) == ["a held", "b held"]
+        }
+    }
+}
+
+/// How long what never ends is let run, in microseconds: many times what stands beside it takes.
+const SHORT: int = 1000000
+
+/// What each of `parts` came to in `run`; one that was stopped, whenever that was.
+fn told(run: Run, parts: List<Part>) -> string {
+    [if outcome_line(o).ends_with("and was stopped") { "${o.path.join(">")} stopped" } else { outcome_line(o) } for o in run.all(parts)]
+        .join("; ")
+}
+
+/// This process ended, with `status`.
+fn left(status: int) -> bool {
+    exit(Exit.Code(status))
+    true
+}
+
+fn forever(n: int) -> int {
+    mut k = n
+    while k != 0 { k = k + 2 }
+    k
+}
+
+/// A process started and never waited for.
+fn left_behind() -> bool {
+    match tool("sh") {
+        .Ok(t) -> match (cmd(t, ["-c", "sleep 20 >/dev/null 2>&1 &"]) with { own_group: false }).run() {
+            .Ok(_) -> true,
+            .Err(_) -> false,
+        },
+        .Err(_) -> false,
+    }
+}

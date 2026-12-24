@@ -1,0 +1,121 @@
+//! ARMS A VALUE FALLS PAST, LOWERED: what arms do with a value none of them takes, by what they stand in. A `match`'s
+//! typing held it whole, so a value none of its arms takes is a defect, and it traps; a `catch`'s arms take some
+//! failures and its fn leaves with the rest, as `?` leaves — its answer holds what the arms left, which typing checked;
+//! an arms block's seat gives what its arms leave a meaning — absence under a nullable answer, `false` under a `bool` —
+//! so a walk's arms name only what they take.
+use @std.ir.{Ins, Layout, Reg}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use avra.{AvraArm, AvraPattern}
+use layouts.{RESULT_HEAD, avra_layout}
+use lowers.{AvraFailure, AvraLowering, lowering, unarmed}
+use traps.{AvraLowering as TrapsLowering, AvraUnmatched, TRAP_AT}
+
+/// What an arms block answering `answer` does with a value none of its arms takes: absence under a nullable answer,
+/// `false` under a `bool`; else it traps.
+fn arms_tail(e: int, answer: SyntaxType?, l: Layout) -> AvraUnmatched {
+    if answer?.nullable() ?? false { return AvraUnmatched.Absent }
+    if l is .Truth { AvraUnmatched.Refuted } else { AvraUnmatched.Traps(e) }
+}
+
+/// What a value no arm takes is said as where it traps.
+const UNMATCHED: string = "no arm of this `match` takes its value"
+
+export impl AvraLowering {
+    /// The arms block `arms` of the call `e` over `v`, answering `answer` laid out `l`: a value none of them takes answers its tail.
+    fn tailed_arms(e: int, v: Reg, arms: List<int>, l: Layout, answer: SyntaxType?) -> Reg? {
+        self
+            .arm_after(
+                v,
+                arms,
+                l,
+                answer,
+                null,
+                arms_tail(e, if answer == null { null } else { self.shape_seen(answer!) }, l),
+            )
+    }
+
+    /// What arms answering in `l` do with a value none of them takes, as `otherwise` says.
+    fn unmatched(otherwise: AvraUnmatched, l: Layout) -> Reg? {
+        match otherwise {
+            .Traps(at) -> {
+                self.trapped_in(TRAP_AT, self.spanned(at), UNMATCHED, [])
+                self.zero(l)
+            },
+            .Fails(at, v, t) -> if self.answer != null && self.shape_seen(self.answer!).head() == RESULT_HEAD { self.failed_out(at, v, t) } else { self.unmatched(AvraUnmatched.Traps(at), l) },
+            .Absent -> self.absent(l),
+            .Refuted -> self.truth(false),
+        }
+    }
+
+    /// The fn left with the failure the `Result` `v` of the type `t` carries that no arm took, as `?` leaves it.
+    fn failed_out(at: int, v: Reg, t: SyntaxType) -> Reg? {
+        let answered? = self.answer else { return null }
+        let answering = self.shape_seen(answered)
+        let answer? = avra_layout(answering, self.laying) else { return self.unlaid_at(at, answering) }
+        let gone = self.union_left_as(at, v, t, answering, answer)
+        self.leaving(AvraFailure.Always)
+        self.ins.push(Ins.FnExit(self.answered_back(gone ?? self.zero(answer))))
+        null
+    }
+}
+
+export impl AvraLowering {
+    /// What a `catch`'s `arms`, or its `patterns`, do with a failure none of them takes — the failure the `Result` `failed`
+    /// of the type `of` carries, caught at `e`: nothing is left where one takes every failure, an unguarded bare name or
+    /// `_`, so none reaches past them; else the fn leaves with it, as `?` leaves.
+    fn caught_rest(e: int, arms: List<int>, patterns: List<int>, failed: Reg, of: SyntaxType) -> AvraUnmatched {
+        let t = self.file.meant.tree
+        let armed = arms.map((a) -> AvraArm { tree: t, at: a })
+        let whole = armed.any((a) -> a.guard() == null && a.pattern().any(takes_all)) ||
+            patterns.any((p) -> takes_all(AvraPattern { tree: t, at: p }))
+        if whole { AvraUnmatched.Traps(e) } else { AvraUnmatched.Fails(e, failed, of) }
+    }
+}
+
+/// Whether the pattern `p` takes every value: `_`, or a bare name binding it whole.
+fn takes_all(p: AvraPattern) -> bool { p.any() != null || p.bound() != null && p.present() == null }
+
+/// A `match`: its subject lowered once, then its arms in order — each a region taken where its patterns take the value.
+@lowering
+fn matched(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let v? = cx.operand(e, args[0]) else { return null }
+    let arms = cx.arms_in(args[1])
+    let on = cx.operand_type(args[0])
+    cx.arm_after(v, arms, cx.answered_in(e), cx.type_of(e), on, AvraUnmatched.Traps(e))
+}
+
+/// An arm: where one of its patterns takes the value and its guard holds, its names bound and its body answered;
+/// else the arms after it.
+@lowering
+fn armed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    let patterns = cx.nodes(args[0])
+    let took = cx.alternatives(patterns)
+    let held = if cx.nodes(args[1]).is_empty() { took } else { cx.guarded(e, took, patterns, args[1]) }
+    cx
+        .chosen(
+            s.answer,
+            held,
+            (x) -> {
+                x.bind_taken(patterns)
+                x.arm(args[2], s.answer, s.type)
+            },
+            (x) -> x.arm_after(s.value, s.after, s.answer, s.type, s.subject, s.otherwise),
+        )
+}
+
+export impl AvraLowering {
+    /// Where `took`, the arm's names bound and its guard asked; false where not.
+    fn guarded(e: int, took: Reg, patterns: List<int>, guard: SyntaxLowered) -> Reg {
+        self
+            .chosen(
+                Layout.Truth,
+                took,
+                (c) -> {
+                    c.bind_taken(patterns)
+                    c.operand(e, guard)
+                },
+                (c) -> c.truth(false),
+            )
+    }
+}

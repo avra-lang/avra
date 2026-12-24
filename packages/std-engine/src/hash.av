@@ -1,0 +1,107 @@
+//! A HASH: 128 bits of a BLAKE3 digest, the name of every blob, question and answer.
+use @std.engine.encoding.{Encoded}
+use @std.hash.{blake3}
+use @std.io.{word_hex}
+use @std.meta.{sealed}
+
+/// The first 128 bits of a BLAKE3 digest, as two words.
+@sealed
+@Encoded
+export type EngineHash = { high: int, low: int }
+
+/// The hash of `bytes`.
+export fn hash(bytes: Bytes) -> EngineHash {
+    let digest = blake3(bytes)
+    EngineHash { high: avra_engine_word_at(digest, 0), low: avra_engine_word_at(digest, 8) }
+}
+
+impl EngineHash {
+    /// The hash as 32 lowercase hex digits, the high word first.
+    fn spelled() -> string { "${word_hex(self.high)}${word_hex(self.low)}" }
+}
+
+extern fn avra_engine_word_at(b: Bytes, at: int) -> int
+
+/// The hash of two words, as a store's name record holds it.
+export fn hash_of_words(high: int, low: int) -> EngineHash { EngineHash { high: high, low: low } }
+
+/// A set of hashes held in C at sixteen octets each: what a walk over the whole store marks, never a decoded row.
+/// Made by `hashes` and let go by `freed`, once.
+@sealed
+export type EngineHashes = { at: ptr }
+
+/// An empty set of hashes.
+export fn hashes() -> EngineHashes { EngineHashes { at: avra_engine_hashes_new() } }
+
+impl EngineHashes {
+    /// `h` marked.
+    fn mark(h: EngineHash) { let _ = avra_engine_hashes_add(self.at, h.high, h.low) }
+
+    /// Whether `h` is marked.
+    fn has(h: EngineHash) -> bool { avra_engine_hashes_has(self.at, h.high, h.low) == 1 }
+
+    /// The pair (`a`, `b`) marked, as one hash of the two.
+    fn mark_pair(a: EngineHash, b: EngineHash) { let _ = avra_engine_hashes_add_pair(self.at, a.high, a.low, b.high, b.low) }
+
+    /// Whether the pair (`a`, `b`) is marked.
+    fn has_pair(a: EngineHash, b: EngineHash) -> bool { avra_engine_hashes_has_pair(self.at, a.high, a.low, b.high, b.low) == 1 }
+
+    /// How many hashes are marked.
+    fn count() -> int { avra_engine_hashes_count(self.at) }
+
+    /// `f` asked of each marked hash, in no order.
+    fn each(f: fn(EngineHash)) {
+        mut i = avra_engine_hashes_next(self.at, 0)
+        while i >= 0 {
+            f(
+                EngineHash {
+                    high: avra_engine_hashes_high(self.at, i),
+                    low: avra_engine_hashes_low(self.at, i),
+                },
+            )
+            i = avra_engine_hashes_next(self.at, i + 1)
+        }
+    }
+
+    /// Every marked hash, as a list: for a set small enough to hold decoded.
+    fn listed() -> List<EngineHash> {
+        let all: Cell<List<EngineHash>> = Cell.new([])
+        self.each((h) -> all.push(h))
+        all.get()
+    }
+
+    /// Every mark let go of: the set is empty.
+    fn cleared() { avra_engine_hashes_cleared(self.at) }
+
+    /// The set let go.
+    fn freed() { avra_engine_hashes_freed(self.at) }
+}
+
+extern fn avra_engine_hashes_new() -> ptr
+
+extern fn avra_engine_hashes_add(set: ptr, high: int, low: int) -> int
+
+extern fn avra_engine_hashes_cleared(set: ptr)
+
+extern fn avra_engine_hashes_has(set: ptr, high: int, low: int) -> int
+
+extern fn avra_engine_hashes_add_pair(set: ptr, ah: int, al: int, bh: int, bl: int) -> int
+
+extern fn avra_engine_hashes_has_pair(set: ptr, ah: int, al: int, bh: int, bl: int) -> int
+
+extern fn avra_engine_hashes_count(set: ptr) -> int
+
+extern fn avra_engine_hashes_next(set: ptr, at: int) -> int
+
+extern fn avra_engine_hashes_high(set: ptr, at: int) -> int
+
+extern fn avra_engine_hashes_low(set: ptr, at: int) -> int
+
+extern fn avra_engine_hashes_freed(set: ptr)
+
+/// A set of hashes marking each of `xs`.
+export fn hashes_of(xs: List<EngineHash>) -> EngineHashes {
+    let set = hashes()
+    for h in xs { set.mark(h) }
+    set
+}

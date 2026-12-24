@@ -1,0 +1,284 @@
+// Builds and a compaction interleaved, a step of one at a time, each a store of its own over one directory, the steps drawn
+// from a seed or told: what a build reads is there, and so is every blob the last two frontiers name.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.frontier.{held_in, frontier_key, previous_key, EngineCompaction}
+use @std.engine.hash.{EngineHash}
+use @std.engine.store.{EngineDiskStore, EnginePath, EngineSwept, disk_store}
+use @std.io.{removed_tree, this_process}
+use @std.test.{same}
+use @std.text.{parse_int, repeat}
+use @std.time.{now_ms}
+
+@Encoded
+type Words = { words: string }
+
+/// What an item kept: its words, in a blob of their own.
+@Encoded
+type Item = { blob: EngineHash }
+
+const ITEMS: int = 24
+
+const BUILDS: int = 3
+
+/// The word items are made from: set from outside.
+fn word() -> EngineAsk { EngineQuestion { query: "word", arguments: "".bytes() }.keyed() }
+
+fn item(i: int) -> EngineAsk { EngineQuestion { query: "item", arguments: "${i}".bytes() }.keyed() }
+
+/// Item `i` under `word`: every seventh past what a segment holds. A third of them read no word.
+fn item_octets(i: int, word: string) -> Bytes {
+    repeat("${i} ${if i % 3 == 0 { "" } else { word }} ", if i % 7 == 1 { 30000 } else { 300 })
+        .bytes()
+}
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "word",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Words { words: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "item",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> {
+                let i = parse_int(a.text()!)!
+                let words = if i % 3 == 0 { "" } else { Words.from_saved(e.asked(word()))!.words }
+                Item { blob: e.kept(item_octets(i, words)) }.saved()
+            },
+        },
+    ]
+}
+
+/// Numbers drawn from a seed.
+type Draws = { state: Cell<int> }
+
+impl Draws {
+    fn below(n: int) -> int {
+        self.state.set((self.state.get() * 1103515245 + 12345) % 2147483648)
+        self.state.get() / 65536 % n
+    }
+}
+
+/// A build: its engine, the word it was set to, and the items it asked.
+type Build = { e: Engine, word: string, asked: Cell<Map<int, bool>> }
+
+fn begun(dir: EnginePath, word_set: string) -> Build {
+    let e = Engine.opened(disk_store(dir), definitions())
+    e.resumed("w")
+    e.set(word(), Words { words: word_set }.saved())
+    Build { e: e, word: word_set, asked: Cell.new({}) }
+}
+
+impl Build {
+    /// Item `i` asked: whether what it names is there, as it should be.
+    fn reads(i: int) -> bool {
+        self.asked.put(i, true)
+        let blob = Item.from_saved(self.e.asked(item(i)))!.blob
+        self.e.store.blob(blob) == item_octets(i, self.word)
+    }
+
+    /// Closed, its frontier kept where `keeps`, once each item it asked has been read again.
+    fn ended(keeps: bool) -> bool {
+        let whole = self.asked.get().keys().all((i) -> self.reads(i))
+        if keeps { self.e.kept_frontier("w") }
+        self.e.store.closed()
+        whole
+    }
+}
+
+/// How many answers of items the frontier `name` holds, alone or over its base, that the store in `dir` does not, or whose blob it
+/// does not.
+fn lost(dir: EnginePath) -> int {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    let f = e.frontier("w")
+    let graph = if f == null { null } else { e.graph_of(f!) }
+    let held = if graph == null { [] } else { held_in(graph!) }
+    let items = [item(i).key for i in 0..ITEMS]
+    let gone = [h for h in held if items.contains(h.key) && blob_lost(store, h.answer)].length
+    store.closed()
+    gone
+}
+
+fn blob_lost(store: EngineDiskStore, answer: EngineHash) -> bool {
+    let saved? = store.blob(answer) else { return true }
+    let i? = Item.from_saved(saved) else { return true }
+    !store.contains(i.blob)
+}
+
+/// A step of a world: of the build `who`, of its one compaction, or a look at what the last frontier holds.
+enum Step {
+    Begin(who: int, word: int)
+    Read(who: int, item: int)
+    End(who: int, keeps: bool)
+    Sweep
+    Look
+}
+
+/// Builds and a compaction over one directory, and what went wrong among them: how many times what a build read was not
+/// there, and how many times something kept was lost, or told to be kept and lay nowhere.
+type World = {
+    dir: EnginePath,
+    builds: Cell<Map<int, Build>> = Cell.new({}),
+    job: Cell<EngineCompaction?> = Cell.new(null),
+    misread: Cell<int> = Cell.new(0),
+    missing: Cell<int> = Cell.new(0),
+    done: Cell<int> = Cell.new(0),
+    waited: Cell<int> = Cell.new(0),
+}
+
+impl World {
+    fn stepped(step: Step) {
+        match step {
+            .Begin(who, w) -> { self.builds.put(who, begun(self.dir, "word ${w}")) },
+            .Read(who, i) -> { self.found(self.builds.get().get(who)!.reads(i)) },
+            .End(who, keeps) -> {
+                self.found(self.builds.get().get(who)!.ended(keeps))
+                self.builds.set(self.builds.get().filter((b) -> b.key != who))
+            },
+            .Sweep -> { let _ = self.swept() },
+            .Look -> { self.missed(lost(self.dir)) },
+        }
+    }
+
+    fn found(whole: bool) { if !whole { self.misread.set(self.misread.get() + 1) } }
+
+    fn missed(n: int) { self.missing.set(self.missing.get() + n) }
+
+    /// One step of the compaction, begun where none is and let go of where it ended.
+    fn swept() -> EngineSwept {
+        if self.job.get() == null { self.job.set(Engine.opened(disk_store(self.dir), definitions()).compacting(spare: 0)) }
+        let job = self.job.get()!
+        let step = job.stepped()
+        self.missed(job.engine.store.absent() + job.lost.get().length)
+        if step is .Stands { self.waited.set(self.waited.get() + 1) }
+        if step is .Done(_) {
+            self.done.set(self.done.get() + 1)
+            self.job_left()
+        }
+        step
+    }
+
+    fn job_left() {
+        let job? = self.job.get() else { return }
+        job.engine.store.closed()
+        self.job.set(null)
+    }
+
+    /// Every build ended, and the compaction with them once it has ended once: how many reads went wrong, how much was
+    /// lost, and whether a compaction ended and one had to wait.
+    fn ended() -> string {
+        for who in self.builds.get().keys() { self.stepped(Step.End(who, true)) }
+        self.job_left()
+        for _step in 0..SWEEPS_MOST { if self.done.get() == 0 { let _ = self.swept() } }
+        self.job_left()
+        self.stepped(Step.Look)
+        "${self.misread.get()} ${self.missing.get()} ${self.done.get() > 0} ${self.waited.get() > 0}"
+    }
+}
+
+/// How many steps a compaction beside no build is given to end.
+const SWEEPS_MOST: int = 400
+
+/// `steps` steps drawn from `seed`, and what they came to.
+fn run(dir: EnginePath, seed: int, steps: int) -> string {
+    let draws = Draws { state: Cell.new(seed) }
+    let world = World { dir: dir }
+    for _step in 0..steps {
+        let who = draws.below(BUILDS + 2)
+        if who == BUILDS + 1 {
+            if draws.below(6) == 0 { world.stepped(Step.Look) }
+        } else if who == BUILDS {
+            let stands = world.swept() is .Stands
+            if stands && draws.below(4) == 0 { world.job_left() }
+        } else if !world.builds.get().has(who) {
+            world.stepped(Step.Begin(who, draws.below(4)))
+        } else if draws.below(7) == 0 {
+            world.stepped(Step.End(who, draws.below(5) > 0))
+        } else {
+            world.stepped(Step.Read(who, draws.below(ITEMS)))
+        }
+    }
+    world.ended()
+}
+
+/// What `body` comes to over a directory of its own, named `name`, gone after.
+fn over_dir<T>(name: string, body: fn(EnginePath) -> T) -> T {
+    let dir = "/tmp/avra-engine-beside-${this_process()}-${name}"
+    let came = body(EnginePath(dir))
+    let _ = removed_tree(dir)
+    came
+}
+
+/// Each of `n` seeds from one told by the clock, 400 steps of each: those that went wrong, told with what they came to.
+fn runs(n: int) -> string {
+    let first = now_ms() % 1000000
+    let said = ["seed ${s}: ${over_dir("${s}", (dir) -> run(dir, s, 400))}" for s in first..first + n]
+    said.filter(!it.ends_with(": 0 0 true true")).join(", ")
+}
+
+/// Four builds of one program: 1 keeps a frontier of the word 0 kept, which lies in what the compaction lists to leave; 2, which
+/// began before that, keeps its own over it; 3, which looked between the two, keeps its own last, once what 1 held was let go.
+const REPLACED_TWICE: List<Step> = [
+    Step.Begin(0, 3),
+    Step.End(0, false),
+    Step.Begin(1, 3),
+    Step.Begin(2, 0),
+    Step.Sweep,
+    Step.Sweep,
+    Step.Begin(3, 0),
+    Step.Read(1, 4),
+    Step.End(1, true),
+    Step.Read(3, 16),
+    Step.End(2, true),
+    Step.Sweep,
+    Step.End(3, true),
+    Step.Sweep,
+    Step.Sweep,
+    Step.Sweep,
+]
+
+fn told(steps: List<Step>) -> string {
+    over_dir(
+        "told",
+        (dir) -> {
+            let world = World { dir: dir }
+            for s in steps { world.stepped(s) }
+            world.ended()
+        },
+    )
+}
+
+/// Whether the one before is the one a build kept while another stood that began before it, once that one keeps its own.
+fn before_is_replaced(dir: EnginePath) -> bool {
+    let first = begun(dir, "word 0")
+    let second = begun(dir, "word 1")
+    let _ = [first.reads(1), second.reads(1)]
+    let _ = second.ended(true)
+    let store = disk_store(dir)
+    let replaced = store.named(frontier_key("w"))
+    store.closed()
+    let _ = first.ended(true)
+    let after = disk_store(dir)
+    let before = after.named(previous_key("w"))
+    after.closed()
+    replaced != null && before == replaced
+}
+
+spec "builds beside a compaction" {
+    then "drawn from a seed, every build reads what it asked for, and every answer the last frontier holds is there" {
+        same(runs(12), "")
+    }
+    then "a frontier replaced by a build that began before it is one before no other: what it held was let go" {
+        same(told(REPLACED_TWICE), "0 0 true true")
+    }
+    then "the frontier a build replaces is kept as the one before, whoever kept it since the build began" {
+        over_dir("before", before_is_replaced)
+    }
+}

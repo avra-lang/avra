@@ -1,0 +1,168 @@
+//! A SMALL FN CALLED IN A LOOP THAT WRITES A LIST IN PLACE IS LAID INTO IT, so what follows sees what a turn does and not
+//! a name: the loop's lists are opened once (viewed.av) past a call that only reads or writes a cell of one. The write may
+//! be the called fn's own. In any other loop the call stands, for LLVM to inline or not. It is a law of the instructions, after the
+//! memory pass has said every count: a parameter is borrowed, so the caller's register stands for it, and the answer is
+//! the register it left by. A body that may leave before its end stands in a loop of one turn: each end stores its answer
+//! in one cell and leaves that loop.
+//!
+//! The bodies laid in are those the module carries to inline and whose copies need note nothing that they ran, as whoever
+//! compiles the module says (avra3's quiet.av). One with a region to clean up or a box in its frame is called as written.
+use @std.ir.{Ins, Layout, Meets, Reg, dst_of, reads_of, remapped}
+use viewed.{row_meets}
+
+/// `l`, each call of a body of `small` in a loop that writes a list in place laid in where it stands.
+export fn loops_laid_in(l: Lowered, small: List<Body>) -> Lowered {
+    mut by_name: Map<string, Body> = {}
+    for b in small { if may_stand_in(b) { by_name.set(b.name, b) } }
+    if by_name.is_empty() { return l }
+    let writers = writing(by_name)
+    l with { fns: l.fns.map((b) -> calls_laid(b, by_name, writers)), entry: calls_laid(l.entry, by_name, writers) }
+}
+
+/// The bodies of `small` that write a list in place, themselves or by one they call, as deep as one is laid in.
+fn writing(small: Map<string, Body>) -> Map<string, bool> {
+    mut out: Map<string, bool> = {}
+    for _deep in 0..LAID_DEPTH {
+        let found = [name for name, b in small if !out.has(name) && b.ins.any((i) -> writes_list(i, out))]
+        for name in found { out.set(name, true) }
+    }
+    out
+}
+
+/// Whether `i` writes a cell of a list in place, or calls one of `writers`.
+fn writes_list(i: Ins, writers: Map<string, bool>) -> bool {
+    match i { .Call(_, callee, _) -> writers.has(callee), rest -> row_meets(i) == Meets.Writes }
+}
+
+/// How many calls deep a body is laid into another, and how many instructions one body takes in.
+const LAID_DEPTH: int = 3
+const LAID_MOST: int = 600
+
+/// Whether `b` can stand in another: it leaves by its last instruction, with answers of one layout, and holds nothing
+/// that is its own frame's.
+fn may_stand_in(b: Body) -> bool {
+    let last? = b.ins.last() else { return false }
+    let answer? = answered(last) else { return false }
+    !b.ins.any(keeps_frame(it)) &&
+        answers(b.ins).all((r) -> b.layouts[r.index] == b.layouts[answer.index])
+}
+
+/// Whether `b` leaves at its last instruction alone.
+fn ends_once(b: Body) -> bool { answers(b.ins).length == 1 }
+
+/// The register a fn leaves by at `i`, answering it; none where it does not leave.
+fn answered(i: Ins) -> Reg? { match i { .RetVal(r) or .FnExit(r) -> r, rest -> null } }
+
+/// The registers `ins` leave by.
+fn answers(ins: List<Ins>) -> List<Reg> { [r! for i in ins for r in [answered(i)] if r != null] }
+
+fn keeps_frame(i: Ins) -> bool { i is .Cleanup || i is .FrameBox || i is .OnceRead || i is .OnceCommit || i is .Ret }
+
+/// The body `i` calls by name, where `small` holds it.
+fn small_called(i: Ins, small: Map<string, Body>) -> Body? {
+    match i { .Call(_, callee, _) -> small.get(callee), rest -> null }
+}
+
+fn calls_laid(b: Body, small: Map<string, Body>, writers: Map<string, bool>) -> Body {
+    if !b.ins.any(it is .LoopStart) || !b.ins.any((i) -> small_called(i, small) != null) { return b }
+    if !b.ins.any((i) -> writes_list(i, writers)) { return b }
+    mut into = LaidIn { small: small, writers: writers, layouts: b.layouts.take(b.seats.length) }
+    let gives = b.gives
+    let now = into.passed(b, [Reg { index: r } for r in 0..b.seats.length], [b.name], null)
+    b with { ins: into.ins, layouts: into.layouts, gives: if gives == null { null } else { now[gives!.index] } }
+}
+
+/// `i` by the registers `now`.
+fn read_by(i: Ins, now: List<Reg>) -> Ins { remapped(i, (r) -> now[r.index]) }
+
+/// A body with others laid into it so far, and how many instructions those are.
+type LaidIn = { small: Map<string, Body>, writers: Map<string, bool>, layouts: List<Layout>, ins: List<Ins> = [], taken: int = 0 }
+
+impl LaidIn {
+    /// `b` laid, its parameters read by `seats`: the new register of each of its own. `around` names what it is laid into and it,
+    /// the first the body that takes all in; one laid into another leaves its last instruction out, and at any other end
+    /// leaves the loop around it with its answer in `cell`.
+    mut fn passed(b: Body, seats: List<Reg>, around: List<string>, cell: Reg?) -> List<Reg> {
+        let inner = around.length > 1
+        mut now = seats.concat([Reg { index: 0 } for _r in b.seats.length..b.layouts.length])
+        mut loops = 0
+        mut writes = false
+        for at, i in b.ins {
+            if i is .LoopStart {
+                if loops == 0 { writes = !inner && self.loop_writes(b.ins, at) }
+                loops = loops + 1
+            }
+            if i is .LoopEnd { loops = loops - 1 }
+            if inner && at == b.ins.length - 1 { break }
+            let answer = answered(i)
+            if inner && answer != null {
+                self.left(loops, cell, now[answer!.index])
+                continue
+            }
+            let f = if inner || loops > 0 && writes { self.taken_in(i, around) } else { null }
+            if f != null {
+                now[dst_of(i)!.index] = self
+                    .stood(f!, [now[r.index] for r in reads_of(i)], around.concat([f!.name]))
+                continue
+            }
+            let d = dst_of(i)
+            if d != null {
+                now[d!.index] = Reg { index: self.layouts.length }
+                self.layouts.push(b.layouts[d!.index])
+            }
+            self.ins.push(read_by(i, now))
+        }
+        now
+    }
+
+    /// Whether the loop that starts at `from` of `ins` writes a list in place.
+    fn loop_writes(ins: List<Ins>, from: int) -> bool {
+        mut open = 0
+        for at in from..ins.length {
+            if ins[at] is .LoopStart { open = open + 1 }
+            if ins[at] is .LoopEnd { open = open - 1 }
+            if open == 0 { return false }
+            if writes_list(ins[at], self.writers) { return true }
+        }
+        false
+    }
+
+    /// `f` laid where it is called with `args`: the register its answer is read by.
+    mut fn stood(f: Body, args: List<Reg>, around: List<string>) -> Reg {
+        let answer = answered(f.ins.last()!)!
+        if ends_once(f) { return self.passed(f, args, around, null)[answer.index] }
+        let l = f.layouts[answer.index]
+        let cell = if l is .Void { null } else { self.made(l, (r) -> Ins.Alloca(r)) }
+        self.ins.push(Ins.LoopStart)
+        let yes = self.made(Layout.Truth, (r) -> Ins.ConstBool(r, true))
+        self.ins.push(Ins.LoopCond(yes))
+        let now = self.passed(f, args, around, cell)
+        self.left(0, cell, now[answer.index])
+        self.ins.push(Ins.LoopEnd)
+        self.made(l, (r) -> if cell == null { Ins.ConstInt(r, 0) } else { Ins.Load(r, cell!) })
+    }
+
+    /// The loop `outward` brackets out left, with `answer` in `cell` where the body answers anything.
+    mut fn left(outward: int, cell: Reg?, answer: Reg) {
+        if cell != null { self.ins.push(Ins.Store(cell!, answer)) }
+        self.ins.push(Ins.LoopJump(outward, false))
+    }
+
+    /// The register `i` makes, laid `l`.
+    mut fn made(l: Layout, i: fn(Reg) -> Ins) -> Reg {
+        let r = Reg { index: self.layouts.length }
+        self.layouts.push(l)
+        self.ins.push(i(r))
+        r
+    }
+
+    /// The body `i` calls, where it is laid in here: none past the depth and the size one takes in, nor one in itself.
+    mut fn taken_in(i: Ins, around: List<string>) -> Body? {
+        let f? = small_called(i, self.small) else { return null }
+        if around.length > LAID_DEPTH ||
+            around.contains(f.name) ||
+            self.taken + f.ins.length > LAID_MOST { return null }
+        self.taken = self.taken + f.ins.length
+        f
+    }
+}

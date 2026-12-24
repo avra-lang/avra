@@ -1,0 +1,109 @@
+// The program made at two sizes, and the edits made in it.
+use runs.edit.{WispEdit}
+use @std.io.{list_dir, make_dirs, removed_tree, text_at, write_text}
+use @std.path.{joined_path}
+use commands.steps.{printed, run_of}
+use runs.workload.{EDITED, PLACES, WispPlace, WispWorkload, files_of, table_files}
+
+/// How many generic fns the program of `n` definitions declares.
+fn generic_fns(n: int) -> int { [l for f in files_of(n) for l in f.text.split("\n") if l.starts_with("fn f")].length }
+
+/// The file of it that is edited.
+fn edited_file() -> string { files_of(200).find(it.path == EDITED)?.text ?? "" }
+
+/// The edits that change a file.
+fn changing() -> List<WispEdit> { WispEdit.every().drop(2).filter((e) -> WispWorkload.Scaled(200, 2).takes("200 definitions", e)) }
+
+/// How many times the text an edit is made after stands in its file, where the program is one of `w`.
+fn found(w: WispWorkload, p: WispPlace) -> int {
+    let at = joined_path(joined_path(joined_path("../..", w.stands() ?? ""), p.program), p.file)
+    (text_at(at) ?? "").split(p.after).length - 1
+}
+
+/// What stands in the copy of a compiler whose package holds a manifest, the list of what it owes, its source and a build.
+fn compiler_laid() -> string {
+    let made = run_of("mktemp", ["-d"]) catch { return "no mktemp" }
+    let tree = (printed(made) catch { return "no scratch tree" }).trim()
+    let package = joined_path(tree, "packages/avra3")
+    for d in ["src", "build"] { let _ = make_dirs(joined_path(package, d)) }
+    for f in ["avra.toml", "owed.toml", "src/main.av", "build/avra3"] { let _ = write_text(joined_path(package, f), f) }
+    let at = joined_path(tree, "copy")
+    let laid = WispWorkload.Compiler.laid("avra3", at, tree) catch why -> "not laid: ${why}"
+    let stands = (list_dir(at) catch ["nothing at ${laid}"])
+        .concat(list_dir(joined_path(at, "src")) catch [])
+    let _ = removed_tree(tree)
+    stands.join(" ")
+}
+
+spec "the compiler laid to be built" {
+    then "all its package holds stands in the copy, what it owes among it, and nothing a build left" { compiler_laid() == "avra.toml owed.toml src main.av" }
+}
+
+spec "the program made twice" {
+    then "each is named by its size" {
+        match WispWorkload.Scaled(200, 2).programs("../..") {
+            .Ok(ps) -> ps == ["200 definitions", "400 definitions"],
+            .Err(_) -> false,
+        }
+    }
+    then "only the larger is set beside the other" {
+        WispWorkload.Scaled(200, 2).beside("400 definitions") == "200 definitions" &&
+            WispWorkload.Scaled(200, 2).beside("200 definitions") == null
+    }
+    then "twice the size is twice the definitions and twice the files" {
+        generic_fns(400) == 2 * generic_fns(200) &&
+            files_of(400).length - 2 == 2 * (files_of(200).length - 2)
+    }
+}
+
+spec "the program that is a long const" {
+    then "each of its numbers stands on a line of its own, by the one rule" {
+        let lines = (table_files(10000).get(1)?.text ?? "").split("\n")
+        [l for l in lines if l.starts_with("    ")].length == 10000 &&
+            lines.get(2) == "    7919," &&
+            lines.get(10000) == "    14593,"
+    }
+}
+
+spec "an edit of a written program" {
+    then "every place named for one is in its file, once" {
+        PLACES
+            .all(
+                (p) -> [WispWorkload.Written, WispWorkload.Generated, WispWorkload.Compiler]
+                    .any((w) -> found(w, p) == 1),
+            )
+    }
+    then "each turn of it makes a text of its own" {
+        let at = joined_path(joined_path("../..", WispWorkload.Written.stands()!), "lines-3")
+        let text = (turn: int) -> match WispWorkload.Written.changed("lines-3", at, .Body, turn) {
+            .Ok(m) -> m.text,
+            .Err(_) -> "",
+        }
+        text(1) != text(2) && text(1) != ""
+    }
+    then "it takes no edit but its body's" {
+        WispWorkload.Written.takes("text", .Body) &&
+            !WispWorkload.Written.takes("text", .Field) &&
+            !WispWorkload.Written.takes("table10k", .Body)
+    }
+}
+
+spec "a program built on one core and on every one" {
+    let both = WispWorkload.OnCores("text")
+    then "the build on one core is made first" {
+        match both.programs("../..") {
+            .Ok(ps) -> ps == ["text, one core", "text"],
+            .Err(_) -> false,
+        }
+    }
+    then "only the other is set beside it" { both.beside("text") == "text, one core" && both.beside("text, one core") == null }
+    then "each has its cores" { both.cores("text, one core") == 1 && both.cores("text") == null }
+}
+
+spec "an edit of a made program" {
+    then "each changes the file it is made in" { changing().all((e) -> e.made_of(edited_file()) != edited_file()) }
+    then "no two make the same text" { changing().map((e) -> e.made_of(edited_file())).distinct().length == changing().length }
+    then "the first build and the one after it edit nothing" {
+        WispEdit.every().take(2).all((e) -> e.made_of(edited_file()) == edited_file())
+    }
+}

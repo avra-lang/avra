@@ -1,0 +1,157 @@
+// A development image after an edit is the program a whole link makes: a small program edited in turn where it stands, each
+// image of it run beside one linked whole of the same sources, by the compiler this test was made by.
+use generators.{STD_ROOT}
+use image.{STANDS_ALONE}
+use tested.{TestStand, standing}
+use @std.engine.hash.{hash}
+use @std.io.{
+    list_dir,
+    make_dirs,
+    read_bytes,
+    read_text,
+    removed_tree,
+    this_process,
+    write_text,
+}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{Same, all_of, same}
+use @std.time.{Clock, ms, now_ms, sleep}
+
+/// The library both programs read.
+const LIB: string = "export type Pair = { a: int, b: int }\n\nexport fn paired(n: int) -> Pair { Pair { a: n, b: n + 1 } }\n\nexport fn summed(p: Pair) -> int { p.a + p.b }\n\nexport fn at(xs: List<int>, i: int) -> int { xs[i] }\n"
+
+/// What `p` and `q` print, over the library: a call, a fn as a value, a value kept, and the place its words count to.
+const MAIN: string = "use @o.lib.{at, paired, summed}\nuse @std.cli.{argv}\n\nonce fn kept() -> List<int> { [summed(paired(1)), 20, 30] }\n\nfn twice(f: fn(int) -> int, n: int) -> int { f(f(n)) }\n\nfn step(n: int) -> int { n + summed(paired(n)) }\n\nprintln(\"\${step(1)} \${twice(step, 2)} \${kept().map(\"\${it}\").join(\",\")} \${at(kept(), argv().length)}\")\n"
+
+/// It with a fn of its own more, and called.
+const MAIN_MORE: string = MAIN
+    .replace("println(\"", "fn more(n: int) -> int { step(n) * 100 }\n\nprintln(\"\${more(1)} ")
+
+const LIB_AT: string = "lib/src/lib.av"
+const MAIN_AT: string = "p/src/main.av"
+
+/// The programs `p` and `q` over one library, written twice alike: edited where their development images stand, under `at`,
+/// and linked whole under `whole`.
+type Edited = { root: string, at: TestStand }
+
+impl Edited {
+    static fn laid() -> Edited {
+        let e = Edited {
+            root: "/tmp/avra3-moved-${this_process()}-${now_ms()}",
+            at: standing(),
+        }
+        for tree in ["at", "whole"] { for d in ["lib", "p", "q"] { let _ = make_dirs("${e.root}/${tree}/${d}/src") } }
+        e.write("lib/avra.toml", "[package]\nname = \"@o/lib\"\nversion = \"0.0.1\"\n")
+        e.write(LIB_AT, LIB)
+        for p in ["p", "q"] {
+            e
+                .write(
+                    "${p}/avra.toml",
+                    "[package]\nname = \"${p}\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@o/lib\" = { path = \"../lib\" }\n",
+                )
+            e.write("${p}/src/main.av", MAIN)
+        }
+        e
+    }
+
+    fn write(path: string, text: string) { for tree in ["at", "whole"] { let _ = write_text("${self.root}/${tree}/${path}", text) } }
+
+    /// What `program` said of `args`, and on its errors where it did not end clean.
+    fn ran(program: string, args: List<string>) -> string {
+        let t = tool(program) catch e -> { return e.describe().message }
+        let o = (cmd(t, args) with { env: inherited().with_var(STD_ROOT, self.at.std) }).outcome() catch e -> { return e.describe().message }
+        if o.exit is .Clean { o.out.stdout.trim() } else { "stopped: ${o.out.stderr.trim()}" }
+    }
+
+    /// What the image of `p` in `tree` says once built with `words` besides: of no word, then of four, which count past the
+    /// end of its list.
+    fn said(tree: string, p: string, words: List<string>) -> string {
+        let dir = "${self.root}/${tree}/${p}"
+        let image = self.ran(self.at.compiler, ["build", dir].concat(words))
+        if image != "${dir}/build/${p}" { return "not built: ${image}" }
+        "${self.ran(image, [])}; ${self.ran(image, ["a", "b", "c", "d"])}"
+    }
+
+    /// What the development image of `p` says once it is built as its sources now stand, and what one linked whole says
+    /// where that is anything else.
+    fn stood(p: string) -> string {
+        let moved = self.said("at", p, [])
+        let whole = self.said("whole", p, [STANDS_ALONE])
+        if moved == whole { moved } else { "${moved} WHERE WHOLE SAYS ${whole}" }
+    }
+
+    /// `path` written as `text`, the stamp's two seconds waited out so the edit is seen, and what `p` says then.
+    fn after(path: string, text: string) -> string {
+        sleep(ms(2100), Clock.Host)
+        self.write(path, text)
+        self.stood("p")
+    }
+
+    /// Each file the development image of `p` is, by its octets.
+    fn files() -> string {
+        let dir = "${self.root}/at/p/build"
+        [f for f in list_dir(dir) catch [] if f == "p" || f.starts_with("p-")]
+            .map((f) -> "${f} ${hash(read_bytes("${dir}/${f}") catch { "".bytes() }).spelled()}")
+            .join("\n")
+    }
+
+    /// The units the last build of `p` linked.
+    fn units() -> string { read_text("${self.root}/at/p/build/p.units") catch "none" }
+}
+
+/// What a trap past the end of the list says.
+const PAST: string = "index 4 is out of bounds (length 3)"
+
+/// Whether `said` holds what the program prints, `printed`, and the trap at the place that asked.
+fn says(said: string, printed: string) -> Same { same("${said.split(";").first() ?? ""}, past its end ${said.contains(PAST)}, otherwise whole ${said.contains("WHERE WHOLE")}", "${printed}, past its end true, otherwise whole false") }
+
+spec "a development image after an edit is the program linked whole" {
+    then "a body, its revert, a fn more, a fn gone, a fn renamed, a layout, and a second program over the same store" {
+        let e = Edited.laid()
+        let first = e.stood("p")
+        let as_laid = e.files()
+        let product = e.after(LIB_AT, LIB.replace("p.a + p.b", "p.a * p.b"))
+        let as_product = e.files()
+        let back = e.after(LIB_AT, LIB)
+        let as_back = e.files()
+        let more = e.after(MAIN_AT, MAIN_MORE)
+        let gone = e.after(MAIN_AT, MAIN)
+        let renamed = e.after(MAIN_AT, MAIN.replace("step", "stride"))
+        let laid_wider = e
+            .after(
+                LIB_AT,
+                LIB
+                    .replace("a: int, b: int }", "a: int, name: string, b: int }")
+                    .replace("a: n, b:", "a: n, name: \"n\", b:"),
+            )
+        let second = e.stood("q")
+        let after_second = e.after(MAIN_AT, MAIN)
+        let _ = e.after(LIB_AT, LIB)
+        let product_again = e.after(LIB_AT, LIB.replace("p.a + p.b", "p.a * p.b"))
+        let as_product_again = e.files()
+        let units = e.units()
+        let _ = removed_tree("${e.root}/at/p/build")
+        let anew = e.stood("p")
+        let units_anew = e.units()
+        let _ = removed_tree(e.root)
+        all_of(
+            [
+                says(first, "4 22 3,20,30 3"),
+                says(product, "3 80 2,20,30 2"),
+                says(back, "4 22 3,20,30 3"),
+                says(more, "400 4 22 3,20,30 3"),
+                says(gone, "4 22 3,20,30 3"),
+                says(renamed, "4 22 3,20,30 3"),
+                says(laid_wider, "4 22 3,20,30 3"),
+                says(second, "4 22 3,20,30 3"),
+                says(after_second, "4 22 3,20,30 3"),
+                same(product_again, product),
+                same(anew, product),
+                // over one standing file a program is the same octets whatever stood between; its units are those of one laid anew
+                same(as_back, as_laid),
+                same(as_product_again, as_product),
+                same("${as_product == as_laid} ${units == units_anew}", "false true"),
+            ],
+        )
+    }
+}

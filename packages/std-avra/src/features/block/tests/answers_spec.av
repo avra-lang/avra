@@ -1,0 +1,182 @@
+// A value stands where something answers it: never at the end of a fn that answers nothing, nor in arms that do not; and a
+// `catch` answers what the value before it does.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_verbs}
+use types.{AvraDeclaredTypes, mistyped_in, prelude_layer}
+
+/// What typing says of `text`, read under `layers`, each at the text it stands at.
+fn said(text: string, layers: List<AvraDeclaredTypes> = []) -> string {
+    let found = mistyped_in(text, layers)
+        .map(
+            (s) -> "${text.substring(s.span.from, s.span.to).split("\n")[0]}: ${s.voice.kind?.word ?? s.voice.said}",
+        )
+        .join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+/// A program of `body` after a fn answering a type whose values are read, and one answering a type whose are not.
+fn read_or_not(body: string) -> string {
+    "use @std.meta.{must_use}\n\n@must_use\ntype Told = { n: int }\n\nfn told() -> Told { Told { n: 1 } }\n\nfn plain() -> int { 1 }\n\n${body}"
+}
+
+const G: string = "fn g() -> int { 1 }\nfn note(n: int) {}\n"
+
+spec "block — a value nothing answers" {
+    then "the end of a fn that answers nothing" {
+        all_of(
+            [
+                same(said("${G}fn f() { g() }"), "g(): block.value_unanswered"),
+                same(
+                    said("${G}fn f() -> void {\n    note(1)\n    g()\n}"),
+                    "g(): block.value_unanswered",
+                ),
+                same(
+                    said("${G}type T = { n: int }\nimpl T {\n    fn m() { self.n }\n}"),
+                    "self.n: block.value_unanswered",
+                ),
+                same(
+                    said(
+                        "${G}fn f() { note(1) }\nfn h() { let _ = g() }\nfn k() {}\nfn m() -> int { g() }",
+                    ),
+                    "none",
+                ),
+            ],
+        )
+    }
+    then "a `return`'s value in one, never a lambda's inside it" {
+        all_of(
+            [
+                same(said("fn f() { return 1 }"), "1: block.value_unanswered"),
+                same(said("fn f() {\n    let h = fn () { return 1 }\n    return\n}"), "none"),
+            ],
+        )
+    }
+    then "an arm's, where the arms answer nothing" {
+        all_of(
+            [
+                same(
+                    said(
+                        "${G}fn f(b: bool) {\n    match b {\n        true -> note(1)\n        false -> 1\n    }\n}",
+                    ),
+                    "1: block.arm_unanswered",
+                ),
+                same(
+                    said(
+                        "${G}fn f(b: bool) -> int {\n    match b {\n        true -> 1\n        false -> note(1)\n    }\n    2\n}",
+                    ),
+                    "1: block.arm_unanswered",
+                ),
+                same(
+                    said(
+                        "${G}fn f() {\n    when {\n        true -> 1\n        _ -> \"x\"\n    }\n}",
+                    ),
+                    "1: block.value_unanswered",
+                ),
+                same(said("fn f(b: bool) {\n    match b {\n        true -> {}\n        false -> {}\n    }\n}"), "none"),
+                same(
+                    said(
+                        "${G}fn f(b: bool) {\n    match b {\n        true -> note(1)\n        false -> {}\n    }\n}",
+                    ),
+                    "none",
+                ),
+                same(
+                    said(
+                        "${G}fn f(b: bool) -> int {\n    match b {\n        true -> 1\n        false -> 2\n    }\n    2\n}",
+                    ),
+                    "none",
+                ),
+            ],
+        )
+    }
+    then "what answers nothing is nothing, under a `?`, a `catch` or an arm too" {
+        let at = "type P = { x: int, q: P? }\nimpl P {\n    fn noted() {}\n    fn read() -> int { self.x }\n}\nfn tried() -> Result<void, int> { .Err(1) }\n"
+        all_of(
+            [
+                same(said("${at}fn f(p: P?) { p?.noted() }"), "none"),
+                same(said("${at}fn f(p: P?) { p?.q?.noted() }"), "none"),
+                same(said("${at}fn f() { tried() catch _ -> {} }"), "none"),
+                same(said("${at}fn f(p: P?, b: bool) { if b { p?.noted() } }"), "none"),
+                same(said("${at}fn f(p: P?, b: bool) { if b { p?.noted() } else { p?.q?.noted() } }"), "none"),
+                same(said("${at}fn f(p: P?, b: bool) {\n    match b {\n        true -> p?.noted()\n        false -> p?.q?.noted()\n    }\n}"), "none"),
+                same(said("${at}fn f(p: P?, b: bool) {\n    match b {\n        true -> p?.noted()\n        false -> {}\n    }\n}"), "none"),
+                same(said("${at}fn f(p: P?) { return p?.noted() }"), "none"),
+                same(said("${at}fn f(p: P?) { p?.read() }"), "p?.read(): block.value_unanswered"),
+                same(said("${at}fn f(p: P?) { p?.x }"), "p?.x: block.value_unanswered"),
+            ],
+        )
+    }
+    then "a value of a type wearing `@must_use` is read, wherever a statement would drop it" {
+        all_of(
+            [
+                same(said(read_or_not("told()\nlet n = 1\n")), "told(): block.unread"),
+                same(said(read_or_not("fn f() -> int {\n    told()\n    2\n}\n")), "told(): block.unread"),
+                same(said(read_or_not("for i in 0..2 { told() }\n")), "told(): block.unread"),
+                same(said(read_or_not("let _ = told()\nlet n = 1\n")), "none"),
+                same(said(read_or_not("let t = told()\nlet n = t.n\n")), "none"),
+                same(said(read_or_not("fn f() -> Told { told() }\n")), "none"),
+                same(said(read_or_not("plain()\nlet n = 1\n")), "none"),
+            ],
+        )
+    }
+    then "in a block a call is given, one of several is refused, and the one it ends in where the seat answers nothing" {
+        let cased = (body: string) -> said(
+            read_or_not("fn case(name: string, body: fn() -> Told) {}\n\ncase(\"c\") {\n${body}}\n"),
+        )
+        all_of(
+            [
+                same(cased("    told()\n    told()\n"), "told(): block.unread"),
+                same(cased("    told()\n"), "none"),
+                same(
+                    said(read_or_not("fn each(body: fn()) {}\n\neach {\n    told()\n}\n")),
+                    "told(): block.unread",
+                ),
+            ],
+        )
+    }
+    then "a `catch`'s, held to what the value before it answers, whoever reads the two" {
+        let at = "type P = { x: int }\nfn made<T>() -> Result<T, int> { .Err(1) }\nfn note(n: int) {}\n"
+        let asked = (ok: string, arm: string, reader: string) -> said("${at}fn f() {\n    let ${reader} = made<${ok}>() catch ${arm}\n}")
+        all_of(
+            [same(asked(ok, "why -> note(why)", r), "note(why): block.catch_silent") for ok in ["string", "int", "P"] for r in ["_", "x"]]
+                .concat([same(asked(ok, "why -> { note(why) }", r), "{ note(why) }: block.catch_silent") for ok in ["string", "int", "P"] for r in ["_", "x"]])
+                .concat([same(asked(ok, "note(2)", "_"), "note(2): block.catch_silent") for ok in ["string", "int", "P"]])
+                .concat([same(asked("void", a, "_"), "none") for a in ["why -> note(why)", "why -> { note(why) }", "_ -> {}", "_ -> null", "{ return }"]])
+                .concat([same(asked("void", "_ -> 7", r), "7: block.catch_unanswered") for r in ["_", "x"]])
+                .concat([same(asked("int", a, "_"), "none") for a in ["0", "_ -> 0", "null", "{ return }", "_ -> {\n        note(1)\n        2\n    }"]])
+                .concat(
+                    [
+                        same(asked("string", "{\n        1 -> note(1)\n        _ -> \"y\"\n    }", "_"), "note(1): block.catch_silent"),
+                        same(asked("string", "{\n        1 -> { return }\n        _ -> \"y\"\n    }", "_"), "none"),
+                        same(said("${at}fn f() { made<string>() catch note(2) }"), "note(2): block.catch_silent"),
+                        same(said("${at}fn f() { if made<string>() is .Err(why) { note(why) } }"), "none"),
+                    ],
+                ),
+        )
+    }
+    then "a caught `await`'s, held to what its task answers" {
+        let layer = prelude_layer(prelude_verbs({"verbs/Task.av": "fn await<T>(t: Task<T>) -> T {}"}))
+        let spawned = (arm: string) -> said(
+            "fn note() {}\nfn seven() -> int { 7 }\nfn f() {\n    let t = spawn seven()\n    let _ = t.await catch _c -> ${arm}\n}",
+            [layer],
+        )
+        let asked = (ok: string, arm: string) -> said("fn note() {}\nfn f(t: Task<${ok}>) {\n    let _ = t.await catch _c -> ${arm}\n}", [layer])
+        all_of(
+            [
+                same(asked("int", "note()"), "note(): block.catch_silent"),
+                same(asked("string", "{ note() }"), "{ note() }: block.catch_silent"),
+                same(asked("void", "null"), "none"),
+                same(asked("void", "0"), "0: block.catch_unanswered"),
+                same(asked("void", "{}"), "none"),
+                same(asked("void", "note()"), "none"),
+                same(asked("int", "0"), "none"),
+                same(asked("int", "null"), "none"),
+                same(asked("int?", "null"), "none"),
+                same(spawned("note()"), "note(): block.catch_silent"),
+                same(spawned("null"), "none"),
+                same(spawned("8"), "none"),
+                same(asked("int", "{ return }"), "none"),
+                same(asked("int", "\"x\""), "catch _c -> \"x\": this is `string`, and `int` is wanted here — the two cannot be one"),
+            ],
+        )
+    }
+}

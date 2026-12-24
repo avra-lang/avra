@@ -1,0 +1,54 @@
+// An edit inside a fn written `-> Result<T, _>`: its callers read what it fails with, never its body, so an edit that
+// leaves that set as it was types none of them again.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+
+const APP: AvraPackage = AvraPackage { name: "app" }
+
+/// A module whose fn `g` is written `Result<int, _>` with the body `body`, and `n` callers in a file beside it, each
+/// catching what `g` fails with.
+fn callers_text(n: int) -> string {
+    let callers = (0..n).map((i) -> "fn c${i}() -> int { g(${i}) catch e -> 0 }\n")
+    "use failing.{g}\n\n${callers.join("\n")}\nlet v = ${(0..n).map((i) -> "c${i}()").join(" + ")}\n"
+}
+
+/// The fn `g`, failing with `Lost` where `k` is negative, answering `body` otherwise.
+fn failing_text(body: string) -> string {
+    "export enum Lost { Lost }\n\nexport enum Zero { Zero }\n\nexport fn g(k: int) -> Result<int, _> {\n    if k < 0 { fail Lost.Lost }\n    ${body}\n}\n"
+}
+
+/// How many definitions are typed again, and how many asked again what `g` fails with, as `g`'s body goes from `was`
+/// to `now` beside `n` callers; then what each build refuses.
+fn typed_again(n: int, was: string, now: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    let at = (path: string) -> EnginePlace.Package("app").at(path)
+    ctx.engine.buffered(at("src/main.av"), callers_text(n))
+    APP.list(AvraSources { root: "src", paths: ["src/failing.av", "src/main.av"] })
+    let build = (body: string) -> {
+        ctx.engine.buffered(at("src/failing.av"), failing_text(body))
+        APP.program("src/main.av").refused.map(it.voice.said).join(" / ")
+    }
+    let before = build(was)
+    let standing = ctx.engine.worked().length
+    let after = build(now)
+    let again = ctx.engine.worked().drop(standing).map(it.split(".").last()!)
+    "${again.filter(it == "typed_file").length} typed, ${again.filter(it == "failure_of").length} failure${before}${after}"
+}
+
+spec "an edit inside a fn whose failure is inferred" {
+    then "that leaves what it fails with types again itself alone, never a caller" {
+        same("${typed_again(2, "k", "k + 1")}, ${typed_again(6, "k", "k + 1")}", "1 typed, 1 failure, 1 typed, 1 failure")
+    }
+    then "that moves what it fails with types again each caller" {
+        same(
+            typed_again(2, "k", "if k == 0 { fail Zero.Zero }\n    k"),
+            "3 typed, 1 failure",
+        )
+    }
+}

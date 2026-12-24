@@ -1,0 +1,83 @@
+//! `build` — the program of the package here, made by `@std/build`: grouped, each group's object kept by what its code
+//! is, and linked. Asked again over code that didn't move it makes nothing; after an edit it remakes what moved.
+//! `--time` says where the time went, by the engine's own events.
+use @std.cli.{CliResult, Runnable, command, flag}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{engine}
+use @std.engine.events.{EngineEvent}
+use @std.time.{now_ms}
+
+type Building = {}
+
+impl Runnable for Building {
+    fn run(args: CliResult) -> int {
+        let started = now_ms()
+        let spent: Map<string, int> = {}
+        let timed = Cell.new(spent)
+        let again: Cell<List<EngineAsk>> = Cell.new([])
+        building(
+            (here) -> {
+                let refused = here.build.binary("${here.root}/program")
+                if refused != null { return refused_said(refused!) }
+                for q in again.get() { said_why(q) }
+                built_said(here.root, now_ms() - started, timed.get())
+            },
+            args.has_flag("syntax"),
+            listeners(args, timed, again),
+        )
+    }
+}
+
+/// A program built at `root` in `ms`, said, each kind of question's time after it; the exit a built program ends with.
+fn built_said(root: string, ms: int, timed: Map<string, int>) -> int {
+    println("built ${root}/program in ${ms} ms: ${groups_made()}")
+    for query, micros in timed { println("  ${query}: ${micros / 1000} ms") }
+    0
+}
+
+/// What a build hears of its engine: each question's time where `--time`, each question worked out again where `--why`.
+fn listeners(args: CliResult, timed: Cell<Map<string, int>>, again: Cell<List<EngineAsk>>) -> List<
+    fn(EngineEvent),
+> {
+    let timing = if args.has_flag("time") { [(e: EngineEvent) -> spent_on(timed, e)] } else { [] }
+    timing
+        .concat(if args.has_flag("why") { [(e: EngineEvent) -> worked_again(again, e)] } else { [] })
+}
+
+/// The question `e` worked out, kept.
+fn worked_again(again: Cell<List<EngineAsk>>, e: EngineEvent) {
+    let q? = worked_of(e) else { return }
+    again.push(q)
+}
+
+/// The question `e` says was worked out; none where it was found standing.
+fn worked_of(e: EngineEvent) -> EngineAsk? {
+    match e {
+        .Worked(q, _spent, _own) -> q,
+        .Found(_q) -> null,
+        .Passed(_step, _spent, _own) -> null,
+    }
+}
+
+/// Why `q` was worked out again: each read of its answer before that answers otherwise now.
+fn said_why(q: EngineAsk) {
+    let moved = ctx.engine.moved_reads(q)
+    if !moved.is_empty() { println("  ${q.question.query} <- ${moved.map(it.question.query).join(", ")}") }
+}
+
+/// The time `e` says a query took, added to its query's.
+fn spent_on(timed: Cell<Map<string, int>>, e: EngineEvent) {
+    match e {
+        .Worked(q, spent, _own) -> timed.put(q.question.query, (timed.get().get(q.question.query) ?? 0) + spent.micros),
+        .Passed(step, spent, _own) -> timed.put(step, (timed.get().get(step) ?? 0) + spent.micros),
+        .Found(_q) -> { return },
+    }
+}
+
+export command build {
+    description: "Make the program of the package here"
+    flag time { description: "say how long each kind of question took, its own reads among it" }
+    flag why { description: "say, for each question worked out again, which of its reads moved" }
+    flag syntax { description: "read and lower the program by the new front end, @std/avra" }
+    run: Building {}
+}

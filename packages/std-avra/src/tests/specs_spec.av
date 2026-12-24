@@ -1,0 +1,86 @@
+// What a file of specs means: each test word before a text and a block calls what the file reads as that word, handed
+// the block as a closure; the words and all the package of tests passes on are read unwritten, after the file's own
+// names.
+use @std.test.{same}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use items.{TEST}
+use package.{AvraPackage, AvraSources}
+
+/// The package of tests, cut down: a word over an answer of any type that judges itself, a word over nothing, and two
+/// fns it passes on, one to each module.
+const TEST_FILES: Map<string, string> = {
+    "src/test.av": "export use part.{then, spec, specs_ended}\nexport use answer.{Answer, same}\n",
+    "src/part.av": "use answer.{Answer, judged}\n\nexport component then(name: string) {}\n\nimpl then {\n    static fn block<T: Answer>(name: string, run: fn() -> T) { let _ = judged(run()) }\n}\n\nexport component spec(name: string) {}\n\nimpl spec {\n    static fn block(name: string, run: fn() -> void) { run() }\n}\n\nexport fn specs_ended() {}\n",
+    "src/answer.av": "export trait Answer {\n    fn held() -> int\n}\n\nimpl Answer for bool {\n    fn held() -> int { 1 }\n}\n\nexport fn judged<T: Answer>(a: T) -> int { a.held() }\n\nexport fn same(a: int, b: int) -> bool { true }\n",
+}
+
+/// The fns the program whose entry is the file of specs `path`, saying `text`, lowers, and what it refuses, beside a module `own`
+/// of its package declaring `same`.
+fn specs_built(text: string, path: string = "src/a_spec.av") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    for at, t in TEST_FILES { ctx.engine.buffered(EnginePlace.Package(TEST).at(at), t) }
+    AvraPackage { name: TEST }.list(AvraSources { root: "src", paths: TEST_FILES.keys() })
+    let b = built_from(
+        ["src/own/own.av", "export fn same(a: int, b: int) -> bool { false }\n", path, text],
+    )
+    units_shown(b with { units: b.units.filter(it.symbol.lambdas.is_empty()) })
+}
+
+spec "specs — a word before a text and a block" {
+    then "a group runs its block, and a case in it answers what its block does — a truth, judged by the impl its trait's package declares" {
+        same(
+            specs_built("spec \"g\" {\n    then \"c\" { true }\n}\n"),
+            "spec@@std.test/::block specs_ended@@std.test/ then@@std.test/::block<bool> judged@@std.test/<bool> bool::held~in<@std.test> — ",
+        )
+    }
+    then "the word in a file that is none of specs is a name that must be brought" {
+        same(
+            specs_built("then \"c\" { true }\n", "src/a.av"),
+            " — `then` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+}
+
+spec "specs — names read unwritten" {
+    then "what the package of tests passes on is read with no `use`" {
+        same(specs_built("let held = same(1, 1)\n"), "same@@std.test/ specs_ended@@std.test/ — ")
+    }
+    then "a name the file brings from a module of its own is that module's" {
+        same(
+            specs_built("use own.{same}\n\nlet held = same(1, 1)\n"),
+            "same@p/own specs_ended@@std.test/ — ",
+        )
+    }
+    then "a name the file declares is its own" {
+        same(
+            specs_built("fn same(a: int, b: int) -> bool { a == b }\n\nlet held = same(1, 1)\n"),
+            "same@p/ specs_ended@@std.test/ — ",
+        )
+    }
+    then "a name it writes the `use` of is read once" {
+        same(
+            specs_built("use @std.test.{same}\n\nlet held = same(1, 1)\n"),
+            "same@@std.test/ specs_ended@@std.test/ — ",
+        )
+    }
+}
+
+spec "specs — a binding named as a type is" {
+    then "a member read or called on it is the binding's value's, never the type's" {
+        same(
+            units_lowered(
+                "type parts = { n: int }\nfn f(parts: parts) -> int { parts.n }\nlet a = f(parts { n: 1 })\n",
+            ),
+            "f@p/ — ",
+        )
+    }
+}
+
+/// What the program of one file saying `text` lowers and refuses.
+fn units_lowered(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    units_built(["src/main.av", text])
+}

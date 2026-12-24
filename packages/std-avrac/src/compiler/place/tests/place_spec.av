@@ -1,0 +1,48 @@
+// Where a command stands, and the package it stands in: directories on disk.
+use compiler.place.{AvraPackage, Place}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.test.{facts, same}
+
+/// What every directory this process makes stands under.
+fn run_base() -> string { "/tmp/avra-place/${this_process()}" }
+
+/// What a place on disk is named, and where, the package it stands in; or that it stands in none.
+fn stands(dir: string) -> string {
+    let p? = Place { dir: dir }.package() else { return "none" }
+    "${p.name.of} ${p.root}"
+}
+
+spec "compiler/place" {
+    let base = run_base()
+    let _ = make_dirs("${base}/a/src/deep")
+    let _ = make_dirs("${base}/a/in/src")
+    let _ = make_dirs("${base}/bare/src")
+    let _ = write_text("${base}/a/src/deep/x_spec.av", "")
+    let _ = write_text("${base}/a/in/src/y.av", "")
+    let _ = write_text("${base}/a/avra.toml", "[package]\nname = \"@x/a\"\nversion = \"1.2.3\"\n")
+    let _ = write_text("${base}/a/in/avra.toml", "[package]\nname = \"in\"\nversion = \"0.0.1\"\n")
+    let _ = write_text("${base}/bare/avra.toml", "")
+    let own = stands("${base}/a")
+    let deep = stands("${base}/a/src/deep")
+    let nested = stands("${base}/a/in/src")
+    let unnamed = stands("${base}/bare/src")
+    let outside = stands(base)
+    let absent = stands("${base}/no/such")
+    let said = Place { dir: "${base}/a" }.package()?.manifest()?.version ?? ""
+    let file = Place { dir: "${base}/a" }.package()?.file("src/m.av")
+    let tested = [Place { dir: "${base}/${p}" }.package()?.has_tests() ?? false for p in ["a", "a/in", "bare"]]
+    let below = Place { dir: base }.tested_below()
+    let under = Place { dir: "${base}/a" }.tested_below()
+    let _ = removed_tree(base)
+
+    then "a package with a file of tests, however deep, has some; one with none has none" { same("${tested[0]} ${tested[1]} ${tested[2]}", "true false false") }
+    then "below it, the packages with tests are named by the path to each" { same(below.join(" "), "a") }
+    then "and not itself" { under.is_empty() }
+    then "where its manifest is" { same(own, "@x/a ${base}/a") }
+    then "under it" { same(deep, "@x/a ${base}/a") }
+    then "in one inside another, the nearest" { same(nested, "in ${base}/a/in") }
+    then "with no name in its manifest, its directory's" { same(unnamed, "bare ${base}/bare") }
+    then "in none" { facts({"outside": outside == "none", "nowhere": absent == "none"}) }
+    then "what its manifest says" { same(said, "1.2.3") }
+    then "its files are addressed by its name" { file?.package_name == "@x/a" && file?.path_in_package == "src/m.av" }
+}

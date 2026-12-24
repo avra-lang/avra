@@ -1,0 +1,703 @@
+//! `@question` AND `@input`: a fn, or a method, remembered by the engine. The fn keeps its name and its callers; its
+//! written body moves aside, and the fn becomes one that saves what it was asked, asks the engine, and reads the answer
+//! back. Beside it stands its definition, which `collect` gathers from the whole program, so a program declares
+//! nothing else: the engine knows every question before it is asked one.
+use @std.derive.{show_bool, show_bytes, show_float, show_int, show_text, shown_of}
+use @std.engine.encoding.{SavedShape, shape, writer}
+use @std.meta.{
+    Code,
+    Declared,
+    code_hash,
+    Decls,
+    Diagnostic,
+    Directive,
+    Fn,
+    Kind,
+    Named,
+    Stmts,
+    Type,
+    as_stmts,
+    declares,
+    int_node,
+    literal,
+    name,
+    nothing_made,
+    refuse,
+    refuse_as_at,
+    sealed,
+    type_named,
+}
+
+/// `@question`: remembered by what it reads.
+export fn question(f: Fn) -> Declared { Remembered { f: f, input: false }.declared() }
+
+/// `@least`: a question a cycle may reach, solved as the least answer every question on the cycle agrees with — from
+/// its answer type's empty value, run again until two runs agree.
+export fn least(f: Fn) -> Declared {
+    if least_value(f.answers) == null { return nothing_made([unordered(f)]) }
+    Remembered { f: f, input: false, least: true }.declared()
+}
+
+/// `@by_key`, beside `@question`: the map it answers is asked a key at a time, by `<name>_at(…, key)`, and no other way: the
+/// written name asks nothing, so nobody reads the whole for a part of it. Its answer carries an index for it. What works
+/// over all of it asks `<name>_whole(…)`, made where the question wears `@whole("why")` too.
+export fn by_key(_f: Fn) {}
+
+/// `@whole("why")`, beside `@question`: the map it answers is read whole, or the list it is asked by is one key, because
+/// the work is over all of it. Without it a question answers a map by `@by_key` and is asked by no list: the compiler
+/// refuses one that does otherwise.
+export fn whole(_f: Fn, _why: string) {}
+
+const WHOLE: string = "whole"
+
+const BY_KEY: string = "by_key"
+
+/// What the written name of a question asked by its key alone is handed: nothing makes one, so nothing calls it, and the
+/// refusal of a call names it: ask by `<name>_at`, or mark the question `@whole`.
+@sealed
+export type EngineAskedByKeyOrMarkedWhole = { name: string }
+
+/// `@together`, beside `@question`: what an edit moved of it is worked out in one go, never one after another — it runs a tool,
+/// or is worth a core. Where it is asked of one value, the fn `<name>_together` works out a list of them; else the cores do.
+export fn together(_f: Fn) {}
+
+const TOGETHER: string = "together"
+
+/// `@input`: reads the world, so it runs once in each process, and each process's readers check what it answered.
+export fn input(f: Fn) -> Declared { Remembered { f: f, input: true }.declared() }
+
+/// The mark on a question's definition, which `collect` gathers.
+export fn question_definition(_f: Named) {}
+
+/// Every question the program declares, wherever it stands.
+collect questions: List<EngineListed> = @question_definition in closure as EngineListed { definition: it } by it.name
+
+/// `@root_form`: a record the engine keeps under its store's root. How it is laid out, every type it reaches included, is
+/// part of the root's name (`kept_form`), so an engine that lays it out otherwise has a root of its own and never reads or
+/// writes over this one's.
+export fn root_form(t: Type) -> Declared {
+    let told = "${t.name}_root_form"
+    let telling = quote {
+        @root_form_told
+        fn ${told}() -> EngineFormLaid { EngineFormLaid { name: ${literal(t.name)}, laid: ${laid_word([Kind.Named(t.name, [])])} } }
+    }
+    Declared { made: [declares(told, t.at, telling)] }
+}
+
+/// The mark on what tells a record's form, which `collect` gathers.
+export fn root_form_told(_f: Named) {}
+
+/// A record the engine keeps, and how it is laid out, as one word.
+export type EngineFormLaid = { name: string, laid: int }
+
+type EngineFormTold = { laid: fn() -> EngineFormLaid }
+
+collect root_forms: List<EngineFormTold> = @root_form_told in closure as EngineFormTold { laid: it } by it.name
+
+/// Every record the engine keeps under its root, by its name.
+export fn forms_laid() -> List<EngineFormLaid> { [(f.laid)() for f in root_forms] }
+
+/// A question's definition, as `collect` lists it.
+export type EngineListed = { definition: fn() -> EngineDefinition }
+
+/// Every question's definition the program declares, in any package it links: `collect` gathers a marked member wherever
+/// it stands, read for the program, so a question is known before it is first asked.
+export fn definitions() -> List<EngineDefinition> { listed(questions) }
+
+/// The definitions `collect` gathered as `xs`.
+export fn listed(xs: List<EngineListed>) -> List<EngineDefinition> { [(q.definition)() for q in xs] }
+
+/// A fn being made a question: what it asks with, in order (what a method is called on first), and what it answers.
+type Remembered = { f: Fn, input: bool, least: bool = false }
+
+impl Remembered {
+    fn declared() -> Declared {
+        if self.by_key() && map_shape(self.f.answers) == null { return nothing_made([keyless(self.f)]) }
+        let unsaved = [unsavable(self.f, s.label, s.kind) for s in self.seats(quote { self }).concat([self.answer()]) if shape(s.kind) == null]
+        if !unsaved.is_empty() { return nothing_made(unsaved) }
+        Declared {
+            made: [
+                Directive {
+                    twin: "",
+                    name: self.f.name,
+                    at: self.f.at,
+                    wraps: true,
+                    source: if self.by_key() { self.asked_by_key() } else { self.asking(self.f.name) },
+                },
+                declares(self.definition_name(), self.f.at, self.defining()),
+                declares(self.arguments_name(), self.f.at, self.arguing()),
+                declares(self.question_name(), self.f.at, self.questioning()),
+                declares(self.answer_name(), self.f.at, self.answering()),
+                declares(self.set_name(), self.f.at, self.setting()),
+                declares(self.laid_name(), self.f.at, self.laying()),
+                declares(self.shaped_name(), self.f.at, self.shaping()),
+            ]
+                .concat(
+                    [declares(self.at_name(), self.f.at, self.parting(m)) for m in some(self.parted())],
+                )
+                .concat(self.told_whole()),
+        }
+    }
+
+    /// The written body called on what the question was asked, read from its arguments.
+    fn called() -> Code {
+        let read = self.read_seats()
+        if self.f.owner == null { quote { ${self.body()}(..${read}) } } else { quote { ${read[0]}.${self.body()}(..${read.drop(1)}) } }
+    }
+
+    /// Each seat the question was asked, read from its arguments.
+    fn read_seats() -> List<Code> {
+        [argued(shape(s.kind)!.read_whole(name(VIEW), Code { node: int_node(at) }, 0)) for at, s in self.seats(quote { self })]
+    }
+
+    /// Code answering each seat the question was asked as text, read from its arguments.
+    fn seats_shown() -> List<Code> {
+        [seat_shown(
+            s.kind,
+            argued(shape(s.kind)!.read_whole(name(VIEW), Code { node: int_node(at) }, 0)),
+        ) for at, s in self.seats(quote { self })]
+    }
+
+    /// A lambda reading the answer from its view.
+    fn answer_read() -> Code { argued_by(shape(self.f.answers)!.read_whole(name(VIEW), Code { node: int_node(0) }, 0)) }
+
+    /// The written name of a question asked by its key alone: beside its own seats it wants what nothing makes, whose type
+    /// says how to ask.
+    fn asked_by_key() -> Decls {
+        let seats = [quote { fn _(${p.name}: ${p.ty}) {} } for p in self.f.params]
+            .concat([quote { fn _(${ALONE}: EngineAskedByKeyOrMarkedWhole) {} }])
+        quote { fn ${self.f.name}(..${seats}) {} }
+    }
+
+    /// What asks for its whole answer, where one may: the table of those held live, and beside `@by_key` the fn that asks.
+    fn told_whole() -> List<Directive> {
+        if !self.whole() { return [] }
+        let living = [declares(self.live_name(), self.f.at, self.living())]
+        if !self.by_key() { return living }
+        let asking = self.owned(self.asking(self.f.name + "_whole"))
+        living.concat([declares(self.whole_name(), self.f.at, asking)])
+    }
+
+    /// Whether its whole answer is asked for: every question's is but one asked by its key, whose is where a reason says why.
+    fn whole() -> bool {
+        !self.by_key() ||
+            self
+                .f
+                .annotations
+                .any((a) -> a.name == WHOLE && !["", "\"\""].contains(a.args.first() ?? ""))
+    }
+
+    /// The fn `verb`, a method of the question's owner where it has one.
+    fn owned(verb: Decls) -> Decls {
+        let owner? = self.f.owner else { return verb }
+        quote { impl ${owner} { ${verb} } }
+    }
+
+    /// The fn callers call, `named`: the question asked of the engine, and its answer — the value its own run returned where
+    /// the engine worked it out just now, else its saved answer, owned.
+    fn asking(named: string) -> Decls {
+        let seats = [quote { fn _(${p.name}: ${p.ty}) {} } for p in self.f.params]
+        let handed = [quote { self } for _owner in some(self.f.owner)]
+            .concat([name(p.name) for p in self.f.params])
+        let held = name(HELD)
+        quote {
+            fn ${named}(..${seats}) -> ${self.f.answer} {
+                let ${ASIDE} = ran_aside()
+                defer ran_again(${name(ASIDE)})
+                let ${LIVE_KEY} = ${self.live_key(handed)}
+                let ${HELD} = ${self.live_name()}().get().get(${name(LIVE_KEY)})
+                if ${held} != null && live_found(${held}!.engine, ${held}!.key, ${held}!.answer) { return ${held}!.value }
+                let ${ASKED} = ${self.question(quote { ${self.arguments_name()}(..${handed}) })}
+                let ${ANSWER_HASH} = answered_defined(${name(ASKED)}, ${self.definition_name()}())
+                let ${KEY} = ${name(ASKED)}.key
+                let ${MADE} = ${self.made_name()}().get()
+                ${self.made_name()}().set([])
+                let ${ANSWER} = if !${name(MADE)}.is_empty() && made_here(${name(KEY)}, ${name(ANSWER_HASH)}) { ${name(MADE)}[0] } else { answer_owned(${name(ASKED)}, ${name(ANSWER_HASH)}, ${self.answer_read()}) }
+                ${self.live_name()}().put(${name(LIVE_KEY)}, EngineLive { engine: engine_in_force(), key: ${name(KEY)}, answer: ${name(ANSWER_HASH)}, value: ${name(ANSWER)} })
+                ${name(ANSWER)}
+            }
+        }
+    }
+
+    /// How the keys and the values of the map the question answers are laid out, where it is marked `@by_key`.
+    fn parted() -> MapShape? { if self.by_key() { map_shape(self.f.answers) } else { null } }
+
+    fn by_key() -> bool { self.f.annotations.any(it.name == BY_KEY) }
+
+    fn together() -> bool { self.f.annotations.any(it.name == TOGETHER) }
+
+    /// The fn that works out all of a list of what the question was asked: the writer's, where each is one value.
+    fn handing() -> Code {
+        let seats = self.seats(quote { self })
+        if !self.together() || seats.length != 1 { return quote { asked_each } }
+        let read = argued(
+            shape(seats[0].kind)!.read_whole(name(VIEW), Code { node: int_node(0) }, 0),
+        )
+        quote { (_engine, ${ASKED}) -> ${self.together_name()}(${name(ASKED)}.map(it.question.arguments).map((${ARGUMENTS}) -> ${read})) }
+    }
+
+    /// `<name>_at(…, key)`: what the map the question answers, laid out as `m`, holds for one key, none where it holds none.
+    /// WHO ASKS READS THAT KEY ALONE, there or not: the map worked out otherwise works it again only where that key moved.
+    /// What it answered is kept live, as an answer is, by what it was asked, where that can key a map.
+    fn parting(m: MapShape) -> Decls {
+        let holds = "${m.holds.spelled()}?"
+        let seats = [quote { fn _(${p.name}: ${p.ty}) {} } for p in self.f.params]
+            .concat([quote { fn _(${NAMED}: ${m.named.spelled()}) {} }])
+        let asked = quote {
+            part_asked(
+                ${self.question_name()}(..${self.handed(quote { self })}),
+                ${self.definition_name()}(),
+                (${WRITER}) -> ${m.key.written(name(NAMED), name(WRITER), 0)},
+                ${m.value.reader(0)},
+            )
+        }
+        let verb = quote {
+            fn ${self.f.name + "_at"}(..${seats}) -> ${holds} {
+                let ${ASIDE} = ran_aside()
+                defer ran_again(${name(ASIDE)})
+                ${self.part_found(asked, name(NAMED))}
+            }
+        }
+        let held = if self.parts_live() {
+            self
+                .live_table(
+                    self.at_name(),
+                    self.typed_seats().concat([TypedSeat { ty: m.named.spelled() }]),
+                    holds,
+                )
+        } else {
+            quote {}
+        }
+        quote {
+            ${self.owned(verb)}
+            ${held}
+        }
+    }
+
+    /// The part a verb answers, found live by what it was asked, `key` last, or as `asked` asks for it, live from then on.
+    fn part_found(asked: Code, key: Code) -> Stmts {
+        if !self.parts_live() { return quote { ${asked}.value } }
+        let inits = [quote { R { ${"s${i}"}: ${h} } } for i, h in self.handed(quote { self }).concat([key])]
+        let held = name(HELD)
+        quote {
+            let ${LIVE_KEY} = ${"${self.at_name()}_asked"} { ..${inits} }
+            let ${HELD} = ${"${self.at_name()}_live"}().get().get(${name(LIVE_KEY)})
+            if ${held} != null && live_found(${held}!.engine, ${held}!.key, ${held}!.answer) { return ${held}!.value }
+            let ${ANSWER} = ${asked}
+            ${"${self.at_name()}_live"}().put(${name(LIVE_KEY)}, ${name(ANSWER)})
+            ${name(ANSWER)}.value
+        }
+    }
+
+    /// Whether what a part is asked by can key a map: a map's own key can.
+    fn parts_live() -> bool { self.seats(quote { self }).all(keys_map(it.kind, [])) }
+
+    /// The table of what this process holds live for what was asked with `seats`, a record of them, each answer a `holds`:
+    /// the record and the fn answering the table, each named after `named`.
+    fn live_table(named: string, seats: List<TypedSeat>, holds: string) -> Decls {
+        let fields = [quote { type _ = { ${"s${i}"}: ${s.ty} } } for i, s in seats]
+        quote {
+            type ${"${named}_asked"} = { ..${fields} }
+            ${self.live_fn("${named}_live", "${named}_asked", holds)}
+        }
+    }
+
+    /// The fn `named` answering the table of what this process holds live by an `asked`, each a `holds`, those an engine
+    /// found forgotten as it closes.
+    fn live_fn(named: string, asked: string, holds: string) -> Decls {
+        quote {
+            once fn ${named}() -> Cell<Map<${asked}, EngineLive<${holds}>>> {
+                let kept: Cell<Map<${asked}, EngineLive<${holds}>>> = Cell.new({})
+                live_table_kept((engine) -> kept.set(kept.get().filter(it.value.engine != engine)))
+                kept
+            }
+        }
+    }
+
+    /// What the question is asked with, spelled: what a method is called on, `receiver`, then each parameter.
+    fn handed(receiver: Code) -> List<Code> { [receiver for _owner in some(self.f.owner)].concat([name(p.name) for p in self.f.params]) }
+
+    /// The table of the answers this process holds live, by what each was asked: the arguments themselves where every one
+    /// can key a map, as a record of them; else the bytes they are written as. Beside it, the value the last run of the
+    /// question returned, in a one-cell list, until its asker takes it.
+    fn living() -> Decls {
+        let live = if self.keyed() { self.live_table(self.base_name(), self.typed_seats(), self.f.answer) } else { self.live_fn(self.live_name(), "Bytes", self.f.answer) }
+        quote {
+            ${live}
+            once fn ${self.made_name()}() -> Cell<List<${self.f.answer}>> {
+                let made: Cell<List<${self.f.answer}>> = Cell.new([])
+                live_table_kept((_q) -> made.set([]))
+                made
+            }
+        }
+    }
+
+    /// What the live table is asked by, of the seats `handed` spells: a record of the arguments, or their bytes.
+    fn live_key(handed: List<Code>) -> Code {
+        if !self.keyed() { return quote { ${self.arguments_name()}(..${handed}) } }
+        let inits = [quote { R { ${"s${i}"}: ${h} } } for i, h in handed]
+        quote { ${self.asked_name()} { ..${inits} } }
+    }
+
+    /// Whether there are arguments and every one can key a map, so the live table is keyed by them rather than their
+    /// bytes: a record of none makes no key.
+    fn keyed() -> bool {
+        let seats = self.seats(quote { self })
+        !seats.is_empty() && seats.all(keys_map(it.kind, []))
+    }
+
+    /// Each argument's type as written: what a method is called on, then each parameter's.
+    fn typed_seats() -> List<TypedSeat> {
+        [TypedSeat { ty: owner } for owner in some(self.f.owner)]
+            .concat([TypedSeat { ty: p.ty } for p in self.f.params])
+    }
+
+    /// What it was asked, written: the bytes a question carries and its live table is keyed by.
+    fn arguing() -> Decls {
+        let seats = [quote { fn _(${p.name}: ${p.ty}) {} } for p in self.f.params]
+        let writes = [as_stmts(shape(s.kind)!.written(s.value, name(WRITER), 0).node) for s in self.seats(name(RECEIVER))]
+        let body = quote {
+            let ${WRITER} = writer()
+            ${writes}
+            ${name(WRITER)}.record(${writes.length})
+            ${name(WRITER)}.finished()
+        }
+        let owner? = self.f.owner else { return quote { fn ${self.arguments_name()}(..${seats}) -> Bytes { ${body} } } }
+        quote { fn ${self.arguments_name()}(${RECEIVER}: ${owner}, ..${seats}) -> Bytes { ${body} } }
+    }
+
+    /// The question as a value: what it was asked written, beside its query and its code. What `set`, `ran` and a
+    /// question asked among others take.
+    fn questioning() -> Decls {
+        let seats = [quote { fn _(${p.name}: ${p.ty}) {} } for p in self.f.params]
+        let handed = [name(RECEIVER) for _owner in some(self.f.owner)]
+            .concat([name(p.name) for p in self.f.params])
+        let body = quote { ${self.question(quote { ${self.arguments_name()}(..${handed}) })} }
+        let owner? = self.f.owner else { return quote { fn ${self.question_name()}(..${seats}) -> EngineAsk { ${body} } } }
+        quote { fn ${self.question_name()}(${RECEIVER}: ${owner}, ..${seats}) -> EngineAsk { ${body} } }
+    }
+
+    /// An answer written in the question's own form: what its definition answers and what `set` pins.
+    fn answering() -> Decls {
+        let map = self.parted()
+        if map != null {
+            let item = name(ITEM)
+            let writes = [quote { (${WRITER}, ${ITEM}) -> ${s.written(item, name(WRITER), 0)} } for s in [map!.key, map!.value]]
+            return quote { fn ${self.answer_name()}(${ANSWER}: ${self.f.answer}) -> Bytes { answer_in_parts(${name(ANSWER)}, ..${writes}) } }
+        }
+        quote {
+            fn ${self.answer_name()}(${ANSWER}: ${self.f.answer}) -> Bytes {
+                let ${WRITER} = writer()
+                ${as_stmts(shape(self.f.answers)!.written(name(ANSWER), name(WRITER), 0).node)}
+                ${name(WRITER)}.record(1)
+                ${name(WRITER)}.finished()
+            }
+        }
+    }
+
+    /// The question's answer pinned: the engine in force answers `value` until it is unset, and what read it is told.
+    fn setting() -> Decls {
+        let seats = [quote { fn _(${p.name}: ${p.ty}) {} } for p in self.f.params]
+            .concat([quote { fn _(${ANSWER}: ${self.f.answer}) {} }])
+        let handed = [name(RECEIVER) for _owner in some(self.f.owner)]
+            .concat([name(p.name) for p in self.f.params])
+        let body = quote { answer_set(${self.question_name()}(..${handed}), ${self.answer_name()}(${name(ANSWER)})) }
+        let owner? = self.f.owner else { return quote { fn ${self.set_name()}(..${seats}) { ${body} } } }
+        quote { fn ${self.set_name()}(${RECEIVER}: ${owner}, ..${seats}) { ${body} } }
+    }
+
+    /// The definition `collect` gathers: the written body run on what the question was asked, its answer written.
+    fn defining() -> Decls {
+        quote {
+            @question_definition
+            fn ${self.definition_name()}() -> EngineDefinition {
+                EngineDefinition {
+                    query: ${literal(self.query_name())},
+                    laid: ${self.laid_name()}(),
+                    body_print: image_code(),
+                    input: ${self.input},
+                    run: (_engine, ${ARGUMENTS}) -> {
+                        let ${MADE} = ${self.called()}
+                        ${self.made_kept()}
+                        ${self.answer_name()}(${name(MADE)})
+                    },
+                    cycle: ${self.cycled_by()},
+                    shown: (${ARGUMENTS}) -> [..${self.seats_shown()}].join(", "),
+                    fixpoint: ${self.solved_least()},
+                    together: ${self.together()},
+                    hand_out: ${self.handing()},
+                }
+            }
+        }
+    }
+
+    /// The value its run returned left for its asker to take, where one asks for all of it.
+    fn made_kept() -> Stmts { if self.whole() { quote { ${self.made_name()}().set([${name(MADE)}]) } } else { quote {} } }
+
+    /// What the question answers on a cycle: its answer type's empty value where it is solved least, else nothing.
+    fn cycled_by() -> Code {
+        let least? = least_value(self.f.answers) else { return quote { (_engine, _arguments) -> null } }
+        if !self.least { return quote { (_engine, _arguments) -> null } }
+        quote { (_engine, _arguments) -> ${self.answer_name()}(${least}) }
+    }
+
+    /// Whether the question is solved least, written.
+    fn solved_least() -> Code { if self.least { quote { true } } else { quote { false } } }
+
+    /// The question asked of the arguments `arguments` spells.
+    fn question(arguments: Code) -> Code {
+        quote { EngineQuestion { query: ${literal(self.query_name())}, laid: ${self.laid_name()}(), arguments: ${arguments} }.keyed() }
+    }
+
+    /// What it asks with: what a method is called on, spelled `receiver`, then each parameter.
+    fn seats(receiver: Code) -> List<Seat> {
+        let receiver_seat = [Seat { label: "what it is called on", kind: Kind.Named(owner, []), value: receiver } for owner in some(self.f.owner)]
+        receiver_seat
+            .concat(
+                [Seat { label: "`${p.name}`", kind: p.kind, value: name(p.name) } for p in self.f.params],
+            )
+    }
+
+    fn answer() -> Seat { Seat { label: "its answer", kind: self.f.answers, value: name("answer") } }
+
+    /// The written body, moved aside.
+    fn body() -> string { self.f.name + BODY_ASIDE }
+
+    /// What a question is known by: where it is written, the type it is a method of, and its name.
+    fn query_name() -> string { "${self.f.at?.file ?? ""}:${self.owner_prefix(".")}${self.f.name}" }
+
+    /// The fn answering how what it is asked and what it answers are laid out, as one word: the hash of the code that writes
+    /// and reads them back. WHAT IS WRITTEN HERE NAMES NO TYPE THEY REACH, so a field one of those grows moves the word and
+    /// writes no fn again.
+    fn laying() -> Decls { quote { fn ${self.laid_name()}() -> int { laid_of(code_hash(${name(self.shaped_name())})) } } }
+
+    /// The fn that code is of: what it was asked read back and written, and its answer.
+    fn shaping() -> Decls {
+        quote {
+            fn ${self.shaped_name()}(${ARGUMENTS}: Bytes, ${ANSWER}: ${self.f.answer}) -> ${self.f.answer} {
+                let ${KEY} = ${self.arguments_name()}(..${self.read_seats()})
+                read_back(if ${name(KEY)}.length == 0 { ${name(KEY)} } else { ${self.answer_name()}(${name(ANSWER)}) }, ${self.answer_read()})
+            }
+        }
+    }
+
+    fn shaped_name() -> string { "${self.base_name()}_shaped" }
+
+    fn laid_name() -> string { "${self.base_name()}_laid" }
+
+    fn definition_name() -> string { "${self.base_name()}_definition" }
+
+    fn question_name() -> string { "${self.base_name()}_question" }
+
+    fn arguments_name() -> string { "${self.base_name()}_arguments" }
+
+    fn live_name() -> string { "${self.base_name()}_live" }
+
+    fn made_name() -> string { "${self.base_name()}_made" }
+
+    fn asked_name() -> string { "${self.base_name()}_asked" }
+
+    fn answer_name() -> string { "${self.base_name()}_answer" }
+
+    /// What every name the question declares begins with.
+    fn base_name() -> string { "${self.owner_prefix("_")}${self.f.name}" }
+
+    fn at_name() -> string { "${self.base_name()}_at" }
+
+    fn whole_name() -> string { "${self.base_name()}_whole" }
+
+    fn together_name() -> string { "${self.f.name}_together" }
+
+    fn set_name() -> string { "${self.base_name()}_set" }
+
+    fn owner_prefix(joint: string) -> string { [owner + joint for owner in some(self.f.owner)].join("") }
+}
+
+/// An argument's type, as its declaration spells it.
+type TypedSeat = { ty: string }
+
+/// Whether a value of `kind` can key a map — text, octets, a word, or an optional, a record, an enum or a list whose parts can —
+/// read off declarations as far as they go; `seen` holds the declared types being asked already, a cycle answering no.
+fn keys_map(kind: Kind, seen: List<string>) -> bool {
+    match kind {
+        .Int or .Bool or .Str or .Bytes -> true,
+        .List(of) or .Opt(of) -> keys_map(of, seen),
+        .Named(type_name, args) -> args.is_empty() &&
+            !seen.contains(type_name) &&
+            declared_keys(type_name, seen.concat([type_name])),
+        .Float or .Ptr or .Void or .Cell(_) or .Map(_, _) or .Result(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> false,
+    }
+}
+
+/// Whether the declared type `type_name` can key a map: the shape it stands over, or every field of it and of each variant.
+fn declared_keys(type_name: string, seen: List<string>) -> bool {
+    let t? = type_named(type_name) else { return false }
+    let over = t.shape_over()
+    if over != null { return keys_map(over!, seen) }
+    t.fields.all(keys_map(it.kind, seen)) &&
+        t.variants.all((v) -> v.fields.all(keys_map(it.kind, seen)))
+}
+
+/// How a map is laid out: its key and its value, and the kind of each.
+type MapShape = { key: SavedShape, value: SavedShape, named: Kind, holds: Kind }
+
+/// How a map of the kind `kind` is laid out; none where it is no map.
+fn map_shape(kind: Kind) -> MapShape? {
+    match kind {
+        .Map(key, value) -> MapShape { key: shape(key)?, value: shape(value)?, named: key, holds: value },
+        .Int or .Float or .Bool or .Str or .Bytes or .Ptr or .Void or .List(_) or .Cell(_) or .Opt(_) or .Result(_, _) or .Named(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> null,
+    }
+}
+
+/// One value a question is asked with or answers: how a refusal names it, its kind, and how generated code spells it.
+type Seat = { label: string, kind: Kind, value: Code }
+
+/// `value` read from the question's arguments through their view.
+/// Code answering a seat's value of the kind `kind` as text: a scalar or text by `@std/derive`'s `shown_of`, a declared
+/// type by its `show` where it derives `Show`, anything else by its spelling.
+fn seat_shown(kind: Kind, value: Code) -> Code {
+    match kind {
+        .Int or .Float or .Bool or .Str or .Bytes -> shown_of(kind, value, 0),
+        .Named(n, _args) -> if shows(n) { quote { ${value}.show() } } else { literal(n) },
+        .Ptr or .Void or .List(_) or .Cell(_) or .Map(_, _) or .Opt(_) or .Result(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> literal(kind.spelled()),
+    }
+}
+
+/// Whether the type `n` implements `Show`.
+fn shows(n: string) -> bool {
+    let t? = type_named(n) else { return false }
+    t.impls.contains(SHOW)
+}
+
+/// The trait whose `show` a seat is shown by.
+const SHOW: string = "Show"
+
+fn argued(value: Code) -> Code { quote { read_back(${name(ARGUMENTS)}, ${argued_by(value)}) } }
+
+/// A lambda from a view to `value`, which reads through it.
+fn argued_by(value: Code) -> Code { quote { (${VIEW}) -> ${value} } }
+
+fn some<T>(x: T?) -> List<T> { if x == null { [] } else { [x!] } }
+
+/// The names generated code binds: the bytes of what a question was asked, and a view of a value.
+const ARGUMENTS: string = "question_arguments"
+
+const VIEW: string = "question_view"
+
+/// The value a question answers, as the fns that write and pin it name it.
+const ANSWER: string = "question_answer"
+
+/// The names the asking fn binds: the live value it found, the question it asked, and the hash of the answer.
+const HELD: string = "question_held"
+
+const ASKED: string = "question_asked"
+
+const ANSWER_HASH: string = "question_answer_hash"
+
+const LIVE_KEY: string = "question_live_key"
+
+const ASIDE: string = "question_aside"
+
+/// The value a run returned, and the key of the question asked.
+const MADE: string = "question_made"
+
+const KEY: string = "question_key"
+
+/// The key a part is asked by, and an item its writer is handed.
+const NAMED: string = "question_named"
+
+const ITEM: string = "question_item"
+
+/// The seat no call of a question asked by its key alone can fill.
+const ALONE: string = "asked_by_key_alone"
+
+/// The writer generated code writes a question's arguments and its answer with.
+const WRITER: string = "question_writer"
+
+/// What a method's question is called on, as the fn that reaches it names it.
+const RECEIVER: string = "question_receiver"
+
+fn unsavable(f: Fn, what: string, kind: Kind) -> Diagnostic {
+    refuse(
+        "`${f.name}` is remembered by what it is asked and what it answers, and ${what} holds a `${kind.spelled()}`, which has no byte form",
+    )
+}
+
+/// The empty value of `kind`, written: where a least answer starts; none for a type with no least value.
+fn least_value(kind: Kind) -> Code? {
+    match kind {
+        .Bool -> quote { false },
+        .Int -> quote { 0 },
+        .Str -> quote { "" },
+        .List(_) -> quote { [] },
+        .Map(_, _) -> quote { {} },
+        .Opt(_) -> quote { null },
+        .Float or .Ptr or .Void or .Cell(_) or .Result(_, _) or .Named(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) or .Bytes -> null,
+    }
+}
+
+fn keyless(f: Fn) -> Diagnostic {
+    refuse_as_at(
+        "by_key",
+        f.at,
+        "`@by_key` asks a map one key at a time, and `${f.name}` answers `${f.answers.spelled()}`",
+        "answer a `Map` whose keys and values have a byte form, or take the mark away",
+    )
+}
+
+fn unordered(f: Fn) -> Diagnostic {
+    refuse(
+        "`@least` solves `${f.name}` from its answer's empty value, and `${f.answers.spelled()}` has none — a least answer is a `bool`, a number, text, a list, a map or a nullable",
+    )
+}
+
+/// How values of `kinds` are laid out, as one word: each as it is spelled, then every declared type they reach, once,
+/// by its name and each part's kind.
+fn laid_word(kinds: List<Kind>) -> int {
+    mut seen: Map<string, bool> = {}
+    mut lines = kinds.map(it.spelled())
+    mut todo = kinds.flat_map(types_named)
+    mut at = 0
+    while at < todo.length {
+        let n = todo[at]
+        at = at + 1
+        if seen.has(n) { continue }
+        seen.set(n, true)
+        let t? = type_named(n) else { continue }
+        let parts = [Part { label: "over", kind: o! } for o in [t.shape_over()] if o != null]
+            .concat([Part { label: f.name, kind: f.kind } for f in t.fields])
+            .concat(
+                [Part { label: "${v.name}.${f.name}", kind: f.kind } for v in t.variants for f in v.fields],
+            )
+        lines
+            .push(
+                "${n} ${t.variants.map(it.name).join(" ")}: ${["${p.label} ${p.kind.spelled()}" for p in parts].join(", ")}",
+            )
+        todo.extend(parts.flat_map((p) -> types_named(p.kind)))
+    }
+    folded(lines.join("\n").bytes())
+}
+
+/// The octets of `b` folded to one word.
+fn folded(b: Bytes) -> int {
+    mut h = FOLD_START
+    for i in 0..b.length { h = (h ^ b.at(i)).wrapping_mul(FOLD_TURN) }
+    h
+}
+
+/// A part of a declared type: a field, a payload, or the shape it stands over.
+type Part = { label: string, kind: Kind }
+
+/// Each declared type `kind` names, in order.
+fn types_named(kind: Kind) -> List<string> {
+    match kind {
+        .Named(n, args) -> [n].concat(args.flat_map(types_named)),
+        .List(of) or .Opt(of) or .Cell(of) -> types_named(of),
+        .Map(a, b) or .Result(a, b) -> types_named(a).concat(types_named(b)),
+        .Int or .Float or .Bool or .Str or .Bytes or .Ptr or .Void or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> [],
+    }
+}
+
+const FOLD_START: int = 88172645463325252
+
+const FOLD_TURN: int = 1099511628211

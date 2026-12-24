@@ -1,0 +1,346 @@
+// One line of test files for every package: who takes which next, and what becomes of one nobody told of.
+use @std.test.{HostKind, same}
+use @std.time.{now_ms}
+use remote.dealing.{
+    BEGUN,
+    LineFile,
+    LineLeft,
+    LineHanding,
+    LinePackage,
+    LinePut,
+    LineSeat,
+    LineStand,
+    LineTaken,
+    LineTold,
+    RemoteLine,
+    fullness,
+    twice_told,
+    is_owed,
+    next_of,
+}
+use remote.github.{RemoteName}
+use remote.hand.{HandTest, HandTold}
+use remote.runner.{Runner}
+
+/// A package with files of these times, and what it has where.
+fn left(ms: List<int>, first_ms: int, stands: List<int> = [], here: int? = null) -> LineLeft {
+    LineLeft { ms: ms, first_ms: first_ms, stands: stands, here: here }
+}
+
+/// Files of these times, as a package `name` has them, each told of in `said`.
+fn package(name: string, ms: List<int>, said: Cell<List<string>>, holds: bool = true) -> LinePackage {
+    LinePackage {
+        name: name,
+        files: ms.length,
+        first_ms: 100000,
+        left: Cell
+            .new([LineFile { at: i, ms: m, test: HandTest { dir: ".", line: "true" } } for i, m in ms]),
+        hears: (at, _t) -> {
+            said.push("${name}${at} heard")
+            .Ok(holds)
+        },
+        lost: (at, runner) -> { said.push("${name}${at} lost on ${runner.name.of}") },
+        elsewhere: (at, _h) -> { said.push("${name}${at} elsewhere") },
+    }
+}
+
+fn seat(name: string) -> LineSeat { LineSeat { runner: Runner { name: RemoteName(name), home: "." }, host: HostKind.Elf, log: "" } }
+
+/// The place of the file taken, and whether it is its package's first there.
+fn taken_word(taken: LineTaken?) -> string {
+    let t? = taken else { return "none" }
+    "${t.file.at}${if t.first { " first" } else { "" }}"
+}
+
+fn heard(at: int) -> LineTold {
+    LineTold {
+        told: HandTold {
+            at: at,
+            status: 0,
+            compile_ms: 1,
+            run_ms: 1,
+            compiler: "c",
+            root: "r",
+            out: "",
+            err: "",
+        },
+        seat: seat("p1"),
+        first: false,
+    }
+}
+
+spec "the next file for a free place" {
+    then "is of a package nobody has begun, the one that lasts longest first" {
+        next_of([left([5], 10), left([90, 5], 10), left([5, 5], 0, [0], 0)], 3) == 1
+    }
+    then "is of the package that would end last without it, where its answers stand here" {
+        next_of([left([5, 5], 9, [0], 0), left([60, 5], 9, [0], 0)], 3) == 1
+    }
+    then "waits for a package's first file while that runs on this runner" {
+        next_of([left([50, 50], 100, [40], 40)], 3) == null
+    }
+    then "begins a package on one more runner only where that ends it sooner" {
+        next_of([left([30, 30, 30], 260, [0])], 3) == null &&
+            next_of([left([30 for _i in 0..60], 260, [0])], 3) == 0
+    }
+    then "and counts the wait for the first file that still runs" {
+        next_of([left([30], 260, [250])], 3) == null && next_of([left([30], 20, [250])], 3) == 0
+    }
+    then "counts what else the package's runners are owed" {
+        let alone = left([30, 30, 30], 260, [0])
+        next_of([alone], 3) == null && next_of([alone with { beside_ms: 900 }], 3) == 0
+    }
+    then "is none where nothing is left" { next_of([], 3) == null && next_of([left([], 5)], 3) == null }
+}
+
+spec "what a runner is owed" {
+    then "a file for each place, and one behind each where they are short" {
+        is_owed([], 3) &&
+            is_owed([90000, 90000], 3) &&
+            !is_owed([90000, 90000, 90000], 3) &&
+            is_owed([100, 100, 100], 3) &&
+            !is_owed([100 for _i in 0..6], 3)
+    }
+}
+
+spec "files taken from the line" {
+    let said: Cell<List<string>> = Cell.new([])
+    let line = RemoteLine { coming: Cell.new(["a", "b"]) }
+    let a = package("a", [9000, 5000], said)
+    line.enters(a)
+    then "come in the order of its package's, and the next waits until the first is built" {
+        let first = line.taken(seat("p1"), 3)
+        let held = line.taken(seat("p1"), 3)
+        a.stood("p1")
+        let next = line.taken(seat("p1"), 3)
+        same(
+            "${taken_word(first)}, ${taken_word(held)}, ${taken_word(next)}; ${line.is_empty()} ${line.coming.get().join(" ")}",
+            "0 first, none, 1; false b",
+        )
+    }
+    then "are of no package alike one whose first is being built there, but of that on another runner, or of any other" {
+        let packages = [
+            package("a", [9000, 5000], said),
+            package("b", [8000], said),
+            package("c", [10], said),
+        ]
+        let mine = RemoteLine { alike: {"a": ["b"], "b": ["a"]} }
+        for p in packages { mine.enters(p) }
+        let on = (name: string) -> {
+            let t? = mine.taken(seat(name), 3) else { return "none" }
+            t.package.name
+        }
+        let begun = [on("p1"), on("p1"), on("p1"), on("p2")].join(" ")
+        packages[0].stood("p1")
+        same("${begun}; ${on("p1")}", "a c none b; a")
+    }
+    then "are given again where a runner told nothing of them, and told as lost at the last try" {
+        let one = package("one", [7], said)
+        let mine = RemoteLine {}
+        mine.enters(one)
+        for k in 0..BEGUN {
+            let t? = mine.taken(seat("p${k}"), 3) else { continue }
+            mine.left_by("p${k}", 3)
+            one.untold(t.file, seat("p${k}").runner)
+        }
+        same(
+            "${said.get().filter(it.starts_with("one")).join(", ")} ${one.is_ended()}",
+            "one0 lost on p${BEGUN - 1} true",
+        )
+    }
+    then "are nobody's verdict where the runner had no room, and wait for another" {
+        let full = package("full", [7], said, false)
+        let mine = RemoteLine {}
+        mine.enters(full)
+        let t = mine.taken(seat("p1"), 3)
+        let held = full.heard(t!.file, heard(0)) catch _why -> true
+        !held && !full.is_ended() && full.left.get().length == 1
+    }
+    then "and are told as lost once that many runners had none" {
+        let full = package("roomless", [7], said, false)
+        let mine = RemoteLine {}
+        mine.enters(full)
+        for k in 0..BEGUN {
+            let t? = mine.taken(seat("p${k}"), 3) else { continue }
+            let _ = full.heard(t.file, heard(0) with { seat: seat("p${k}") }) catch _why -> true
+            mine.left_by("p${k}", 3)
+        }
+        same(
+            "${said.get().filter(it.starts_with("roomless0 lost")).join(", ")} ${full.is_ended()}",
+            "roomless0 lost on p${BEGUN - 1} true",
+        )
+    }
+    then "come no more to a runner that has one to build alone, until that is told" {
+        let mine = RemoteLine {}
+        let p = package("p", [9000, 8000, 7000, 6000], said)
+        p.stood("p1")
+        p
+            .left
+            .set(
+                [if f.at == 1 { f with { test: f.test with { alone: true } } } else { f } for f in p.left.get()],
+            )
+        mine.enters(p)
+        let given = mine.owed([], seat("p1"), 3).map(it.file)
+        let more = mine.owed(given, seat("p1"), 3)
+        let told = mine.owed([], seat("p1"), 3)
+        same(
+            "${given.map((f) -> "${f.at}").join(" ")}; ${more.length}; ${told.map((t) -> "${t.file.at}").join(" ")}",
+            "0 1; 0; 2 3",
+        )
+    }
+    then "are taken by nobody once the round is refused" {
+        let mine = RemoteLine { refused: () -> true }
+        mine.enters(package("no", [7], said))
+        mine.taken(seat("p1"), 3) == null && mine.left_ms(3) == 0
+    }
+}
+
+/// What a second runner takes of `a`, begun on `p1`, and `b` alike it: before `a`'s answers are handed on, then twice
+/// after, and once `b` is built there; `comes` whether they reach it, and `puts` whether they were put.
+fn handed_word(comes: bool, puts: bool = true) -> string {
+    let said: Cell<List<string>> = Cell.new([])
+    let line = RemoteLine { alike: {"a": ["b"], "b": ["a"]}, hands: true }
+    let a = package("a", [900000 for _k in 0..20], said)
+    let b = package("b", [8000], said)
+    for p in [a, b] { line.enters(p) }
+    for name in ["p1", "p2"] { line.seated(seat(name).runner) }
+    let first = line.taken(seat("p1"), 3)
+    a.stands.put("p1", LineStand { stands: false, due_ms: now_ms() + 1000 })
+    let before = "${taken_word(first)}, ${taken_word(line.taken(seat("p2"), 3))} ${line.may_come("p2")}"
+    a.begun_ms.set(now_ms() - 61000)
+    a.stood("p1")
+    let ended = line.ended
+    line
+        .handed_over(
+            LineHanding {
+                puts: (_r) -> {
+                    if !puts { ended.set("") }
+                    if puts { LinePut { name: "n", root: "r", mb: 1 } } else { null }
+                },
+                lays: (_r, _p) -> {
+                    ended.set("")
+                    comes
+                },
+            },
+        )
+    let on = () -> {
+        let t? = line.taken(seat("p2"), 3) else { return "none" }
+        "${t.package.name}${taken_word(t)}"
+    }
+    let after = [on(), on()].join(", ")
+    b.stood("p2")
+    "${before}; ${after}; ${on()}"
+}
+
+/// What a second runner takes, twice, of a package whose first file, not built on another yet, is expected in `due` ms and takes 1000 s
+/// alone, and of one of another kind.
+fn waited_word(due: int) -> string {
+    let line = RemoteLine { alike: {"a": ["b"], "b": ["a"]}, hands: true }
+    let a = package("a", [900000 for _k in 0..20], Cell.new([]))
+    line.enters(a)
+    let _ = line.taken(seat("p1"), 3)
+    a.stands.put("p1", LineStand { stands: false, due_ms: now_ms() + due })
+    line.enters(package("c", [5000], Cell.new([])))
+    let on = () -> {
+        let t? = line.taken(seat("p2"), 3) else { return "none" }
+        "${t.package.name}${taken_word(t)}"
+    }
+    [on(), on()].join(", ")
+}
+
+/// Who puts the answers two runners have, where the first cannot, and what the line says of it.
+fn other_word() -> string {
+    let line = RemoteLine { alike: {"a": ["b"], "b": ["a"]}, hands: true }
+    let a = package("a", [900000 for _k in 0..20], Cell.new([]))
+    line.enters(a)
+    for name in ["p1", "p2"] {
+        line.seated(seat(name).runner)
+        a.stood(name)
+    }
+    a.begun_ms.set(now_ms() - 61000)
+    let asked: Cell<List<string>> = Cell.new([])
+    line
+        .handed_over(
+            LineHanding {
+                puts: (r) -> {
+                    asked.push(r.name.of)
+                    if asked.get().length < 2 { return null }
+                    line.ended.set("")
+                    LinePut { name: "n", root: "r", mb: 1 }
+                },
+                lays: (_r, _p) -> true,
+            },
+        )
+    "${asked.get().join(", ")}: ${a.put.get()?.name ?? "none"}${line.refusals()}"
+}
+
+spec "a line whose every package needs nobody" {
+    then "asks for no runner, where one no package was ever to come into leaves that to its round" {
+        let line = RemoteLine { coming: Cell.new(["a", "b"]) }
+        let before = line.is_unused()
+        for name in ["a", "b"] { line.comes_no_more(name) }
+        same(
+            "${before} ${line.is_unused()} ${line.left_ms(3)} ${line.is_empty()}; ${RemoteLine {}.is_unused()}",
+            "false false 0 true; true",
+        )
+    }
+}
+
+spec "answers handed on" {
+    then "are waited for on another runner, by its package and one alike, and make no file there its first" { same(handed_word(true), "0 first, none true; b0 first, a1; a2") }
+    then "are worked out there where they do not come" { same(handed_word(false), "0 first, none true; b0 first, none; a1 first") }
+    then "or where they were not put" { same(handed_word(true, false), "0 first, none true; b0 first, none; a1 first") }
+    then "are waited for behind every other file, while they are expected sooner than a file ends without them, and as long past that" {
+        same(
+            "${waited_word(930000)}; ${waited_word(941000)}; ${waited_word(-1050000)}; ${waited_word(-1061000)}",
+            "c0 first, none; c0 first, a1 first; c0 first, none; c0 first, a1 first",
+        )
+    }
+    then "are put by another that has them where one cannot, which the line's words count" { same(other_word(), "p1, p2: n; answers not handed on 1 times, by p1") }
+}
+
+spec "how full the places were" {
+    then "is told by the files' time in the places' own, and the wait of a package" {
+        same(
+            fullness(90000, 120000, [3000, 1000, 60000]),
+            "75% of the places' time was at work: 90 s of files in 120 s held; a package waited 3 s at the median, 60 s at most",
+        )
+    }
+    then "a line at its end whose packages are not says each and what was told of it, the second time it is asked" {
+        let line = RemoteLine {}
+        let idle: Cell<bool> = Cell.new(false)
+        let going = line.stuck(["p", "q"], 0, idle)
+        line.ended.set("")
+        let held = line.stuck(["p", "q"], 1, idle)
+        let first = line.stuck(["p", "q"], 0, idle)
+        same(
+            "${going}|${held}|${first}|${line.stuck(["p", "q"], 0, idle)}|${line.stuck([], 0, idle)}",
+            "|||2 package(s) wait for nothing, with no runner held and none looked for: p, which never came into the line; q, which never came into the line|",
+        )
+    }
+    then "files green only with what their key leaves out are said loudly past a tenth of all, and not before" {
+        same(
+            "${twice_told(1250, 1361).starts_with("!! 1250 OF 1361 FILES")} ${twice_told(136, 1361)}|${twice_told(0, 0)}",
+            "true |",
+        )
+    }
+    then "and of none that worked, no more than that" { fullness(0, 0, []).starts_with("0% ") }
+}
+
+/// Where the next file on a runner p2 is of, once p1 has worked out the answers of packages with files of these times.
+fn second_runner(all: List<List<int>>) -> string {
+    let said: Cell<List<string>> = Cell.new([])
+    let packages = [package("a${i}", ms, said) for i, ms in all]
+    let line = RemoteLine { coming: Cell.new(packages.map(it.name)) }
+    for p in packages {
+        line.enters(p)
+        p.stood("p1")
+    }
+    taken_word(line.taken(seat("p2"), 3))
+}
+
+spec "a free runner while others are at work" {
+    let files = [30000 for _i in 0..12]
+    then "leaves a package to the runner that has it and nothing else" { same(second_runner([files]), "none") }
+    then "takes a file of one whose runner has another package's to run too" { same(second_runner([files, files]), "0 first") }
+}

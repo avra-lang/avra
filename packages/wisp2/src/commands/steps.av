@@ -1,0 +1,137 @@
+//! WHAT A COMMAND SAYS AS IT WORKS: its name and what it is for, a line a step with how long it took, and
+//! how it ended.
+use @std.io.{env, exists}
+use @std.path.{dir_of, joined_path}
+use @std.process.{Command, Exit, Outcome, Output, Tool, cmd, exit_text, inherited, tool}
+use @std.text.{pad_right}
+use @std.time.{now_ns}
+use commands.children.{bounded}
+
+/// How wide a step's name is shown.
+const STEP = 12
+
+/// `work` run under its name and what it is for, and how it ended said: exit 0, or 1 with why.
+export fn told(name: string, about: string, work: fn() -> Result<string, string>) -> int {
+    let began = now_ns()
+    println("\n  ✦ ${name}  ${about}\n")
+    match work() {
+        .Ok(done) -> {
+            println("\n  ${done}  ${tenths(now_ns() - began)}\n")
+            0
+        },
+        .Err(why) -> {
+            println("  ✗ ${why}\n")
+            1
+        },
+    }
+}
+
+/// A step made by `work`, its line said once it is done: how long it took.
+export fn step<T>(name: string, work: fn() -> Result<T, string>) -> Result<T, string> {
+    let began = now_ns()
+    match work() {
+        .Ok(v) -> {
+            println("  ✓ ${pad_right(name, STEP)} ${tenths(now_ns() - began)}")
+            .Ok(v)
+        },
+        .Err(why) -> .Err("${name}: ${why}"),
+    }
+}
+
+/// Why the command `name` refused, by how it ended: its own words, or that it had none.
+export fn refusal_of(name: string, o: Outcome) -> string {
+    let words = "${o.out.stderr}${o.out.stdout}"
+    if words.trim().is_empty() { "${name} ended ${exit_text(o.exit)} ${SAID_NOTHING}" } else { "${name} refused\n\n${words}" }
+}
+
+/// Why a pipeline stage failed, never empty: its error stream, else what it said on its output, else its exit status, or that of
+/// the first after it that failed of itself where it was stopped since nothing read it.
+export fn stage_cause(stage: int, exit: Exit, outs: List<Outcome>) -> string {
+    let err = outs.map(it.out.stderr.trim()).filter(!it.is_empty()).join("; ")
+    if !err.is_empty() { return err }
+    let out = outs
+        .map(it.out.stdout.trim())
+        .filter(!it.is_empty())
+        .map((s) -> if s.length > 200 { s.substring(0, 200) } else { s })
+        .join("; ")
+    if !out.is_empty() { return "stage ${stage + 1} said on its output: ${out}" }
+    // one stopped since nothing read on is no cause: the first after it that failed of itself is
+    let cause = if is_unread(exit) { [i for i, o in outs if i > stage && !(o.exit is .Clean) && !is_unread(o.exit)].first() } else { null }
+    if cause != null { return "stage ${cause! + 1} ended ${exit_text(outs[cause!].exit)} with nothing on its error stream, and stopped what fed it" }
+    "stage ${stage + 1} ended ${exit_text(exit)} with nothing on its error stream"
+}
+
+/// Whether a stage was stopped since nothing read what it wrote.
+fn is_unread(exit: Exit) -> bool { match exit { .Signal(sig, _) -> sig == 13, .Clean or .Code(_) -> false } }
+
+/// `c` as a refusal names it: its tool, and the first word it was given that is neither a flag, a path nor hidden.
+fn called(c: Command) -> string {
+    let shown = c
+        .args
+        .filter(
+            (a) -> !a.starts_with("-") &&
+                !a.contains("/") &&
+                !a.contains(" ") &&
+                !c.hidden.any(it.word == a),
+        )
+    [c.tool.name].concat(shown.take(1)).join(" ")
+}
+
+/// What a command that failed without a word is said to have done: a connection that went, never what it was asked.
+export const SAID_NOTHING = "and said nothing"
+
+/// What `c` printed, or its own words where it refused, and which command it was.
+export fn printed(c: Command) -> Result<string, string> {
+    let o = match bounded(c) { .Ok(o) -> o, .Err(e) -> { fail e.describe().message } }
+    if o.exit is .Clean { .Ok(o.out.stdout) } else { .Err(refusal_of(called(c), o)) }
+}
+
+/// A command of the tool `name` on the PATH, in this environment.
+export fn run_of(name: string, words: List<string>) -> Result<Command, string> {
+    match tool(name) {
+        .Ok(t) -> .Ok(cmd(t, words) with { env: inherited() }),
+        .Err(e) -> .Err(e.describe().message),
+    }
+}
+
+/// `tar` with `words`, packing no extended attributes, Mac metadata or flags, and no AppleDouble forks.
+export fn portable_tar(words: List<string>) -> Result<Command, string> {
+    let c = run_of("tar", ["--no-xattrs", "--no-mac-metadata", "--no-fflags"].concat(words))?
+    .Ok(c.hidden_var("COPYFILE_DISABLE", "1"))
+}
+
+/// What git printed for `words`, asked at the tree's root, trimmed.
+export fn git_told(words: List<string>) -> Result<string, string> { git_told_over(tree_root()?, words) }
+
+/// What git printed for `words`, asked at `root`, trimmed.
+export fn git_told_over(root: string, words: List<string>) -> Result<string, string> {
+    .Ok((printed(run_of("git", ["-C", root].concat(words))?)?).trim())
+}
+
+/// The same; none where git refused.
+export fn git_said(words: List<string>) -> string? { git_told(words) catch null }
+
+/// What git printed for `words` at `root`; none where git refused.
+export fn git_said_over(root: string, words: List<string>) -> string? { git_told_over(root, words) catch null }
+
+/// A span of nanoseconds, in seconds and tenths.
+export fn tenths(ns: int) -> string { "${ns / 1000000000}.${ns % 1000000000 / 100000000}s" }
+
+/// What stands at the root of a tree: git's own directory, or on a runner, whose trees git does not keep, what names the tree.
+const TREE_MARKS: List<string> = [".git", ".warm-list"]
+
+/// Where the tree stands, so a command is the same one from anywhere in it.
+export fn tree_root() -> Result<string, string> {
+    let here? = env("PWD") else { fail "run it inside the tree" }
+    tree_over(here)
+}
+
+/// The nearest directory at or above `here` that holds one of `TREE_MARKS`.
+export fn tree_over(here: string) -> Result<string, string> {
+    mut at = here
+    while !TREE_MARKS.any((m) -> exists(joined_path(at, m))) {
+        if dir_of(at) == at || at.is_empty() { fail "${here} is in no tree: ${TREE_MARKS.join(" or ")} stands at the root of one" }
+        at = dir_of(at)
+    }
+    .Ok(at)
+}

@@ -1,0 +1,45 @@
+//! WHAT THE PACKAGES OWE MAY NOT GROW: each `packages/<p>/owed.toml` lists, a law at a time, the declarations its package held
+//! before that law refused them. The compiler refuses a name there that breaks nothing any more; that no more are written in is
+//! known only beside the trunk. A law's names are counted over every package, so a declaration renamed, or moved to another
+//! package, is no growth.
+use @std.toml.{parse_toml}
+use commands.steps.{git_told_over}
+
+/// The file that lists what a package owes, beside its manifest.
+const OWED_LIST = "owed.toml"
+
+/// What one list owes under one law: the list, the law, and the names it writes there, none where all of it is paid.
+export type OwedRow = { list: string, law: string, names: List<string> }
+
+/// What the list `text`, standing at `list`, owes, a law at a time.
+export fn owed_rows(list: string, text: string) -> List<OwedRow> {
+    [OwedRow { list: list, law: "${e.section}.${e.key}", names: names } for e in parse_toml(text).entries for names in match e.value { .Strs(ns) -> [ns], rest -> [] }]
+}
+
+/// Everything owed in the tree at `at` as the commit `ref` holds it.
+export fn owed_at(at: string, ref: string) -> Result<List<OwedRow>, string> {
+    let lists = git_told_over(at, ["ls-tree", "-r", "--name-only", ref, "--", "packages"])?
+        .split("\n")
+        .filter(it.ends_with("/${OWED_LIST}"))
+    .Ok([r for l in lists for r in owed_rows(l, git_told_over(at, ["show", "${ref}:${l}"])?)])
+}
+
+/// Each law under which `after` owes more than `before`, with how many each owes and the names only `after` holds. A law
+/// `before` names nowhere is new, and its list begins with what stands that day.
+export fn owed_growth(before: List<OwedRow>, after: List<OwedRow>) -> List<string> {
+    [owed_grown(law, was, now) for law in before.map(it.law).distinct() for was in [names_under(law, before)] for now in [names_under(law, after)] if now.length > was.length]
+}
+
+/// The names `rows` write under the law `law`, each beside the list it stands in.
+fn names_under(law: string, rows: List<OwedRow>) -> List<OwedName> { [OwedName { list: r.list, name: n } for r in rows if r.law == law for n in r.names] }
+
+/// A name owed, and the list it stands in.
+type OwedName = { list: string, name: string }
+
+/// How the law `law` is said to be owed more: `was` on the trunk, `now` on what is to land.
+fn owed_grown(law: string, was: List<OwedName>, now: List<OwedName>) -> string {
+    let fresh = now
+        .filter((n) -> !was.any((w) -> w.name == n.name))
+        .map((n) -> "${n.name} (${n.list})")
+    "${law}: ${was.length} owed on the trunk, ${now.length} here${if fresh.is_empty() { "" } else { "; new: ${fresh.join(", ")}" }}"
+}

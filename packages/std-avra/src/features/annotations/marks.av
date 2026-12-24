@@ -1,0 +1,127 @@
+//! ANNOTATIONS' MARKS: each mark a statement carries and its arguments as written, the generators those marks name, and
+//! the moved name a derive wraps a written fn under.
+use @std.engine.encoding.{Encoded}
+use @std.syntax.{SyntaxTree}
+use literals.{whole_of}
+use avra.{AvraAnnotation, AvraMark_argument, AvraPostfix, AvraPrimary, AvraStmt}
+use items.{AvraFace, AvraItemKind, decoded, docs_led, lone_primary, statements, unquote_text}
+
+/// The member a trait an annotation names generates by, called on the trait itself, and the mark that names traits to
+/// derive by it.
+export const DERIVE: string = "derive"
+
+/// The mark on a fn a derive declares to wrap the written fn of its name, whose body it moves aside.
+export const WRAPS: string = "wraps"
+
+/// The mark on a fn a directive declares for the annotated fn as written, under the marked one's name.
+export const TWINS: string = "twins"
+
+/// The mark on a trait whose derive a component with a body asks.
+export const COMPOSES: string = "composes"
+
+/// Each mark the statement `s` carries, by its name without its `@`, beside each argument as what it is written as; a
+/// mark written twice holds both writings' arguments, in order.
+export fn marks_of(s: AvraStmt) -> Map<string, List<AvraMarkArg>> { marks_among(s.annotation()) }
+
+/// Each mark the annotations `given` carry, by its name without its `@`.
+export fn marks_among(given: List<AvraAnnotation>) -> Map<string, List<AvraMarkArg>> {
+    mut out: Map<string, List<AvraMarkArg>> = {}
+    for a in given {
+        let at? = a.at_name() else { continue }
+        let name = at.substring(1, at.length)
+        out.set(name, (out.get(name) ?? []).concat((a.mark_argument() ?? []).map(mark_arg)))
+    }
+    out
+}
+
+/// A mark's argument, by what it is written as: a text literal, by what it says; a whole number, by its value; a bare
+/// name, a reference to what it names; any other expression, as written.
+@Encoded
+export enum AvraMarkArg {
+    Said(text: string)
+    Named(word: string)
+    Written(text: string)
+    Int(value: int)
+}
+
+impl AvraMarkArg {
+    /// It read as a word: what a text says, a name, any other as written.
+    fn word() -> string {
+        match self { .Said(t) -> t, .Named(w) -> w, .Written(t) -> t, .Int(v) -> "${v}" }
+    }
+
+    /// The name it reads, where it is a bare name.
+    fn named() -> string? {
+        match self { .Named(w) -> w, rest -> null }
+    }
+
+    /// The name it gives: what a text says, or a bare name; none for any other expression.
+    fn given_name() -> string? {
+        match self { .Said(t) -> t, .Named(w) -> w, .Written(_) or .Int(_) -> null }
+    }
+}
+
+/// The mark argument `w`, by what it is written as.
+export fn mark_arg(w: AvraMark_argument) -> AvraMarkArg {
+    let p = lone_primary(w.tree, w.argument()?.expr()?.at ?? w.at)
+    let said = p?.str()?.text()
+    let named = p?.name()
+    let number = whole_of(p?.number() ?? "")
+    when {
+        said != null -> AvraMarkArg.Said(decoded(said!.substring(1, said!.length - 1)))
+        named != null -> AvraMarkArg.Named(named!)
+        number != null -> AvraMarkArg.Int(number!)
+        _ -> AvraMarkArg.Written(w.written())
+    }
+}
+
+/// The name of each generator the marks `marks` ask: each mark's own, but `@derive(A, B)`'s, which names the traits it
+/// lists.
+export fn generators_named(marks: Map<string, List<AvraMarkArg>>) -> List<string> { [g for n, args in marks for g in if n == DERIVE { args.map(it.word()) } else { [n] }] }
+
+/// What a wrap moves is known by: a free fn by its name, a method by its owner's name and its own.
+export fn moved_key(owner: string?, name: string) -> string { if owner == null { name } else { "${owner!}.${name}" } }
+
+/// A method an impl declares under annotations of its own: its name, which it is of the impl's methods so named, and its
+/// text with its doc.
+@Encoded
+export type AvraMarkedMethod = { name: string, nth: int, text: string }
+
+/// Which each of `names` is of those before it under its name.
+export fn nths_of(names: List<string>) -> List<int> {
+    mut seen: Map<string, int> = {}
+    mut out: List<int> = []
+    for n in names {
+        let nth = seen.get(n) ?? 0
+        seen.set(n, nth + 1)
+        out.push(nth)
+    }
+    out
+}
+
+/// The methods the impl item written as `text`, whose tree is `t`, declares under annotations.
+export fn marked_methods(t: SyntaxTree, text: string) -> List<AvraMarkedMethod> {
+    let methods = [m for s in statements(t) for m in s.decl()?.impl_()?.block()?.stmt() ?? [] if m.decl()?.fn_()?.word() != null]
+    let names = methods.map((m) -> m.decl()!.fn_()!.word()!.written())
+    let nths = nths_of(names)
+    [AvraMarkedMethod {
+        name: names[i],
+        nth: nths[i],
+        text: text.substring(docs_led(t, m.at).first()?.from ?? at!.from, at!.to),
+    } for i, m in methods if !m.annotation().is_empty() for at in [t.span_of(m.at)] if at != null]
+}
+
+/// Where a derive wraps a fn, the name its written body is moved to: its own, past a `\$`.
+export fn moved_aside(name: string) -> string { "${name}\$body" }
+
+/// The text `w` without the quotes around it, where it is a text literal.
+export fn unquoted(w: AvraMark_argument) -> string { unquote_text(w.written()) }
+
+impl AvraFace {
+    /// Whether a generator is handed a place in its file with it: a default its fields write, or a component's own code.
+    fn hands_place() -> bool { self.declared.kind == AvraItemKind.Component || self.members.any(it.defaulted) }
+
+    /// Whether what it makes stands beside its file: an annotation asks its generator, an instance its component's
+    /// `declares`, or a component with a body its `@composes` trait's `derive`.
+    fn makes() -> bool { self.annotates() || self.instance != null || self.bodied }
+}

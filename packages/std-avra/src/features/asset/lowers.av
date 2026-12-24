@@ -1,0 +1,133 @@
+//! ASSET'S LOWERING: an `asset` as a const — a body of its own with no seats, answering what its kind's `provide` reads
+//! from its path, the file's octets laid down as the binary's own data and their digest, absence refused when it runs —
+//! `provided`, that value as a call, and `embed`, which reads a file's text beside its source into the value at compile time.
+use @std.engine.files.{EngineFileFault, EnginePlace, file_octets, file_state}
+use @std.hash.{blake3_hex}
+use @std.ir.{BoxKind, Ins, Layout, Reg, Static, StaticBox}
+use @std.path.{is_absolute, normalized}
+use @std.syntax.{NULLABLE, SyntaxHead, SyntaxLowered, SyntaxType, made_type}
+use calls.{AvraCallee}
+use items.{AvraCause, AvraSymbol, AvraVoice, META, avra_head, avra_shown, unquote_text}
+use layouts.{avra_layout}
+use lowers.{AvraLowering, lowering}
+use features.asset.embed.{EMBED, path_literal}
+use features.asset.voices.{
+    ASSET_COMPUTED,
+    ASSET_LINKED,
+    ASSET_MISSING,
+    ASSET_OUTSIDE,
+    ASSET_REFUSED,
+    ASSET_UNPINNED,
+    ASSET_UNPROVIDED,
+}
+
+/// The head of `@std/meta`'s `embed`, which reads a file's text at compile time.
+export const EMBED_HEAD: SyntaxHead = avra_head(EMBED, META, "")
+
+/// The head of `@std/meta`'s `provided`, which reads a file of the package as the kind it is called over.
+export const PROVIDED_HEAD: SyntaxHead = avra_head("provided", META, "")
+
+/// The static fn a kind reads a file through: `@std/meta`'s `Provider`'s one member.
+const PROVIDE: string = "provide"
+
+/// An asset: a body of its own filed under its name, answering its kind read from its file — run once, where it is
+/// first read, as a const's is.
+@lowering
+fn asset_constant(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let name = cx.text(args[0])
+    let pinned? = cx.nodes(args[1]).first() else { return cx.refuse(e, ASSET_UNPINNED.said({"name": name})) }
+    let kind = cx.type_of(pinned)
+    let l? = avra_layout(kind, cx.laying) else { return cx.unlaid_at(e, kind) }
+    let rel = unquote_text(cx.text(args[2]))
+    cx.unit_filed(cx.filing(name), l, (b) -> b.provided(e, "asset", rel, kind, l), once: true)
+}
+
+/// Whether the call reaches `@std/meta`'s `embed`.
+export fn is_embed(c: AvraCallee) -> bool {
+    match c { .Defined(s) -> s.head == EMBED_HEAD, rest -> false }
+}
+
+/// Whether the call reaches `@std/meta`'s `provided`.
+export fn is_provided(c: AvraCallee) -> bool {
+    match c { .Defined(s) -> s.head == PROVIDED_HEAD, rest -> false }
+}
+
+export impl AvraLowering {
+    /// The path the one argument `given` of the call `e` of `word` writes: a literal, for the file it names is read as the
+    /// program is built.
+    fn path_written(e: int, word: string, given: List<int>) -> string? {
+        let written = if given.length == 1 { path_literal(self.file.meant.tree, given[0]) } else { null }
+        if written != null { return written }
+        let _ = self.refuse(e, ASSET_COMPUTED.said({"word": word}))
+        null
+    }
+
+    /// The text of the file an `embed` literal in the argument `given` names, its literal law held.
+    fn embedded(e: int, given: List<int>, l: Layout) -> Reg? {
+        match (self.embed)(self.path_written(e, "embed", given)?) {
+            .Err(v) -> self.refuse(e, v),
+            .Ok(text) -> self.minted(l, (r) -> Ins.ConstStr(r, text)),
+        }
+    }
+
+    /// The call `e` of `provided`: the kind it is read as made from the file its argument `given` names from the package's
+    /// root, laid out `l`.
+    fn provided_call(e: int, given: List<int>, l: Layout) -> Reg? { self.provided(e, "provided", self.path_written(e, "provided", given)?, self.type_of(e), l) }
+
+    /// The value of the kind `kind`, laid out `l`, its `provide` reads from the file `rel` of this package, as `word` asks.
+    fn provided(e: int, word: string, rel: string, kind: SyntaxType, l: Layout) -> Reg? {
+        let head? = kind.head() else { return self.unlaid_at(e, kind) }
+        let m? = self.static_member(kind, PROVIDE, []) else { return self.refuse(e, ASSET_UNPROVIDED.said({"kind": avra_shown(kind)})) }
+        match provided_octets(self.package, word, rel) {
+            .Ok(octets) -> self.provided_from(e, rel, octets, self.member_symbol(head, PROVIDE, m.package) with { on: m.instance(), filled: m.filled }, kind, l),
+            .Err(v) -> self.refuse(e, v),
+        }
+    }
+
+    /// What `provide`, filed as `symbol`, answers for the file `rel` and its `octets` — the path, the octets and their
+    /// BLAKE3 in hex handed over — laid out `l`, the run refusing an absence.
+    fn provided_from(e: int, rel: string, octets: Bytes, symbol: AvraSymbol, kind: SyntaxType, l: Layout) -> Reg? {
+        let read? = avra_layout(made_type(NULLABLE, [kind]), self.laying) else { return self.unlaid_at(e, kind) }
+        let path = self.minted(Layout.Boxed(BoxKind.Text), (r) -> Ins.ConstStr(r, rel))
+        let bytes = self.laid_static(Static { name: "${self.definer?.spelled() ?? rel}~octets ${rel}", boxes: [StaticBox.Octets(octets)] }, Layout.Boxed(BoxKind.Bytes))
+        let digest = self.minted(Layout.Boxed(BoxKind.Text), (r) -> Ins.ConstStr(r, blake3_hex(octets)))
+        let answer? = self.called(e, symbol, [path, bytes, digest], read) else { return null }
+        self.insisted(e, answer, l)
+    }
+}
+
+/// The octets of the file `rel` names from the root of `package`, as `word` asks, or why none can be read.
+export fn provided_octets(package: string?, word: string, rel: string) -> Result<Bytes, AvraVoice> {
+    let at = normalized(rel)
+    if is_absolute(rel) || at.is_empty() || at == "." || at == ".." || at.starts_with("../") { return .Err(ASSET_OUTSIDE.said({"word": word, "rel": rel})) }
+    let p? = package else { return .Err(asset_unplaced()) }
+    let place = EnginePlace.Package(p).at(at)
+    let state = file_state(place)
+    if state.linked { return .Err(ASSET_LINKED.said({"word": word, "rel": rel})) }
+    let octets? = file_octets(place) else { return .Err(provided_faulted(word, rel, state.fault)) }
+    .Ok(octets)
+}
+
+/// Why the file `rel`, which `word` takes in and which stands with `fault`, gives no octets.
+fn provided_faulted(word: string, rel: string, fault: EngineFileFault?) -> AvraVoice {
+    match fault ?? EngineFileFault.Missing {
+        .Missing or .Dangling or .NotText(_) -> ASSET_MISSING.said({"word": word, "rel": rel}),
+        .Refused(why) -> ASSET_REFUSED.said({"word": word, "rel": rel, "why": why}),
+    }
+}
+
+// ── voices ──
+
+/// Why an `embed` call cannot read its file where no package stands behind this lowering.
+export fn embed_unplaced() -> AvraVoice {
+    AvraVoice {
+        said: "`embed` could not read its file — no package stands behind this file",
+        help: "the build reads this file as it reads its sources",
+        cause: AvraCause.Law,
+    }
+}
+
+/// Why an asset cannot read its file where no package stands behind this lowering.
+fn asset_unplaced() -> AvraVoice {
+    AvraVoice { said: "an asset reads a file of its package, and no package stands behind this file", cause: AvraCause.Defect }
+}

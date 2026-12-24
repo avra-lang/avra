@@ -1,0 +1,178 @@
+// A declaration's literal as every ask that reaches it reads it: what a reading of its own would say, to the octet, and
+// worked out once however many asks reach it.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.hash.{EngineHash, hash}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{
+    AvraGenerated,
+    AvraGeneratorAsk,
+    AvraSited,
+    generating,
+    per_ask,
+    site_readable,
+}
+use features.annotations.meta_literal.{AvraSiteVariant, site_literal, site_types}
+use features.annotations.reached_literals.{reading_among}
+use items.{AvraSourceFile}
+use package.{AvraPackage, AvraSources}
+
+/// Declarations an ask may reach together: aliases of aliases, one over arguments, one that reaches itself, one whose name
+/// another's holds, and types that read them in a field, a payload, a seat and a shape, or read none.
+const REACHED: List<string> = [
+    "alias Kind = Word\n",
+    "alias Word = int\n",
+    "alias Many<E> = List<E?>\n",
+    "alias Self_ = List<Self_>\n",
+    "alias Ki = string\n",
+    "type Plain = { n: int, s: string? }\n",
+    "type Held = { k: Kind, ks: Many<Kind>, m: Map<string, Word> }\n",
+    "type Turned = { f: fn(mut Kind, int) -> Many<Word>, r: Result<Ki, Held> }\n",
+    "type Named = Many<Ki>\n",
+    "type Round = { s: Self_ }\n",
+    "enum Told {\n    One(k: Kind)\n    Two(h: Held, ks: Many<string>)\n    Three\n}\n",
+    "fn asked(k: Kind, ks: Many<Ki>) -> Held { k }\n",
+]
+
+fn sited(text: string) -> AvraSited { AvraSited { text: text, home: "p.m", impls: ["Eq"] } }
+
+spec "a reached declaration's literal" {
+    then "is what a reading of it among all of them says, whichever aliases it names" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let alone = site_types(REACHED)
+        let shared = reading_among(REACHED)
+        same(
+            [t for t in REACHED for said in [site_literal(t, null, alone with { home: "p.m", impls: ["Eq"] })] if shared.reached_literal(sited(t)) != said]
+                .join(" / "),
+            "",
+        )
+    }
+    then "says a rule only where it is one the ask names, and reads the same beside rules it does not name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let rule = hash("p.max".bytes())
+        let other = hash("p.other".bytes())
+        let marked = AvraSited {
+            text: "type T = { @max(3) a: int }\n",
+            home: "p",
+            keys: {11: rule},
+        }
+        let read = (rules: List<EngineHash>) -> reading_among([marked.text])
+            .reached_literal(marked, rules) ?? "-"
+        let alone = (rules: List<EngineHash>) -> site_literal(
+            marked.text,
+            null,
+            site_types([marked.text]) with { home: "p", keys: marked.keys, rules: rules },
+        ) ?? "-"
+        same(
+            "${read([]) == alone([])} ${read([rule]) == alone([rule])} ${read([other, rule]) == read([rule])} ${read([other]) == read([])}",
+            "true true true true",
+        )
+    }
+    then "reads what a type gathers through the aliases the gathered name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let gathered = [
+            AvraSiteVariant {
+                name: "V",
+                text: "type V = { k: Kind }\n",
+                home: "p.v",
+                file: "src/v.av",
+            },
+        ]
+        let text = "collect enum E: Tr\n"
+        let alone = site_literal(
+            text,
+            null,
+            site_types(REACHED) with { home: "p.m", impls: ["Eq"], variants: gathered },
+        ) ?? "-"
+        let shared = reading_among(REACHED).reached_literal(sited(text), variants: gathered) ?? "none"
+        same("${shared == alone} ${alone.contains("\"V\"")}", "true true")
+    }
+    then "tells what a gathered record holds as its variant's payload, as it tells a written variant's" {
+        let gathered = [
+            AvraSiteVariant {
+                name: "V",
+                text: "type V = { n: int, xs: List<string> }\n",
+                home: "p.v",
+                file: "src/v.av",
+            },
+            AvraSiteVariant { name: "W", text: "type W = {}\n", home: "p.w", file: "src/w.av" },
+        ]
+        let said = site_literal(
+            "collect enum E: Tr\n",
+            null,
+            site_types([]) with { home: "p.m", variants: gathered },
+        ) ?? "-"
+        let written = site_literal(
+            "enum E {\n    V(n: int, xs: List<string>)\n    W\n}\n",
+            null,
+            site_types([]),
+        ) ?? "-"
+        same(
+            "${payloads(said)} | ${payloads(written)}",
+            "Kind.Int.spelled(), Kind.List(Kind.Str).spelled();  | Kind.Int.spelled(), Kind.List(Kind.Str).spelled(); ",
+        )
+    }
+    then "none is said of what no generator reads" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(reading_among([]).reached_literal(sited("let x = 1\n")) ?? "none", "none")
+    }
+}
+
+/// The payload each variant of the site `literal` tells, its types one after another, a variant apart from the next.
+fn payloads(literal: string) -> string {
+    literal
+        .split("payload: [")
+        .drop(1)
+        .map((p) -> (p.split("]").first() ?? "").replace("\"", ""))
+        .join("; ")
+}
+
+const LITERAL_META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
+
+const LITERAL_GEN: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// A file of `n` annotated types, each reaching `Shared` and through it `Deep`, whose field is `field`.
+fn asking(n: int, field: string) -> string {
+    let sites = ["@gen\nexport type T${i} = { s: Shared }\n" for i in 0..n]
+    "use @q.gen.{gen}\n\ntype Deep = { ${field}: int }\n\ntype Shared = { d: Deep }\n\n${sites.join("\n")}"
+}
+
+/// How many literals are worked out as each ask of `app`, its one file `text`, is `read`, and how many asks there are.
+fn literals_worked(text: string, read: fn(AvraGeneratorAsk) -> bool) -> string {
+    let before = ctx.engine.worked().length
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/t.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/t.av"] })
+    let asks = app.whole_asks(AvraSourceFile.Written("src/t.av")).filter(read)
+    "${ctx.engine.worked().drop(before).filter(it.ends_with(":literal_of")).length} of ${asks.length}"
+}
+
+/// `literals_worked` of `n` sites, then again once the type furthest from them is edited.
+fn literals_edited(n: int, read: fn(AvraGeneratorAsk) -> bool) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> AvraGenerated.Made([]))
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), LITERAL_META)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), LITERAL_GEN)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    let first = literals_worked(asking(n, "k"), read)
+    "${first}, then ${literals_worked(asking(n, "j"), read)}"
+}
+
+spec "the literals a file's asks hand" {
+    then "are none before a tool runs, whatever is edited" {
+        same(
+            "${literals_edited(2, site_readable)} / ${literals_edited(8, site_readable)}",
+            "0 of 2, then 0 of 2 / 0 of 8, then 0 of 8",
+        )
+    }
+    then "are one for each type reached and for the generator their annotation names, and one again for a type edited, however many asks hand it whole" {
+        let whole = (a: AvraGeneratorAsk) -> a.handed_whole() != null
+        same(
+            "${literals_edited(2, whole)} / ${literals_edited(8, whole)}",
+            "5 of 2, then 1 of 2 / 11 of 8, then 1 of 8",
+        )
+    }
+}

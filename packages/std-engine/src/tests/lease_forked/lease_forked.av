@@ -1,0 +1,33 @@
+// A store's lease is its own process's: a core forked after its parent leased leases through a lease of its own, and
+// letting that go leaves the parent's standing.
+use @std.engine.hash.{hash_of_words}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{list_dir, read_text, removed_tree, this_process, write_text}
+use @std.time.{now_ms}
+
+/// This run's own directory.
+once fn run_base() -> string { "/tmp/avra-engine-lease-${this_process()}-${now_ms()}" }
+
+let store = disk_store(EnginePath("${run_base()}/store"))
+let parent = store.leased(hash_of_words(3, 4))
+let group = avra_cores_group(1)
+let core = avra_cores_fork(group, -1)
+if core == 0 {
+    let child = store.leased(hash_of_words(1, 2))
+    store.released()
+    let _ = write_text("${run_base()}/core", "${child}")
+    let _ = avra_cores_leave(group, core, 0, 0)
+}
+while avra_cores_heard(group, 0) != 0 { let _ = avra_fiber_park_fd(avra_cores_end_fd(group, 0), 0, 50) }
+let leases = (list_dir("${run_base()}/store/leases") catch []).filter(it.ends_with(".lease"))
+println(
+    "the parent leases: ${parent}; the core leases: ${read_text("${run_base()}/core") catch "-"}; the parent's lease stands: ${leases.length == 1}",
+)
+let _ = removed_tree(run_base())
+
+extern fn avra_cores_group(count: int) -> int
+extern fn avra_cores_fork(group: int, serving: int) -> int
+extern fn avra_cores_leave(group: int, core: int, accepted: int, err: int) -> int
+extern fn avra_cores_end_fd(group: int, core: int) -> int
+extern fn avra_cores_heard(group: int, core: int) -> int
+extern fn avra_fiber_park_fd(fd: int, events: int, timeout_ms: int) -> int

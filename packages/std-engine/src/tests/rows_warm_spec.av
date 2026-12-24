@@ -1,0 +1,206 @@
+// A relation read in a process that took the last run up answers as it does from nothing: over random edits — an item
+// said otherwise, added, dropped, moved to another file, a file taken out — what a question makes of the rows and the rows
+// themselves, in order, are what an engine over an empty store finds, and a run with nothing edited works nothing out.
+use @std.engine.encoding.{Encoded}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.hash.{hash}
+use @std.engine.ran.{code_print}
+use @std.engine.rows.{EngineFact}
+use @std.engine.store.{EngineMemoryStore, EngineStore, memory_store}
+use @std.test.{all_of, same}
+
+/// Words, one an item, a file's or a question's answer.
+@Encoded
+type Words = { words: List<string> }
+
+fn words_of(b: Bytes) -> List<string> { Words.from_saved(b)!.words }
+
+fn saved(words: List<string>) -> Bytes { Words { words: words }.saved() }
+
+fn question(query: string, words: List<string>) -> EngineAsk { EngineQuestion { query: query, arguments: saved(words) }.keyed() }
+
+/// The rows of `e` whose word is `word`.
+fn found(e: Engine, word: string) -> List<string> { e.rows_where(hash(word.bytes())).map(it.text_lossy()) }
+
+/// The definitions of a program over the files `files`: `listing`, their names; `file`, one's words; `item`, which writes a
+/// row of its word and answers nothing of it; `filed`, how many items a file has, each asked; `heard`, the rows of a word
+/// once every file is filed, asked of `listing` alone; `told`, what `heard` says of the words it is asked.
+fn definitions(files: Map<string, List<string>>) -> List<EngineDefinition> {
+    let input = (query: string, words: fn(List<string>) -> List<string>) -> EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: true,
+        run: (_e, a) -> saved(words(words_of(a))),
+        stamp: (_e, a) -> hash(saved(words(words_of(a)))).low,
+    }
+    let asks = (query: string, run: fn(Engine, List<string>) -> List<string>) -> EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, a) -> saved(run(e, words_of(a))),
+    }
+    [
+        input("listing", (_a) -> files.keys()),
+        input("file", (a) -> files.get(a[0]) ?? []),
+        asks(
+            "item",
+            (e, a) -> {
+                e
+                    .noted(
+                        EngineFact {
+                            relation: "R",
+                            row: a.join(" ").bytes(),
+                            keys: [hash(a[2].bytes())],
+                        },
+                    )
+                []
+            },
+        ),
+        asks(
+            "filed",
+            (e, a) -> {
+                let items = words_of(e.asked(question("file", a)))
+                for i, w in items { if w != "-" { let _ = e.asked(question("item", [a[0], "${i}", w])) } }
+                ["${items.length}"]
+            },
+        ),
+        asks(
+            "heard",
+            (e, a) -> {
+                for f in words_of(e.asked(question("listing", []))) { let _ = e.asked(question("filed", [f])) }
+                found(e, a[0])
+            },
+        ),
+        asks("told", (e, a) -> [words_of(e.asked(question("heard", [w]))).join(",") for w in a]),
+    ]
+}
+
+const WORDS: List<string> = ["ant", "bee", "cow"]
+
+/// What one process over `store` says of `files`: what is told of every word, then the rows of the relation whole once
+/// every file is filed; and how many questions it worked out. `also` asks a word of its own first, as another command does.
+fn ran(store: dyn EngineStore, files: Map<string, List<string>>, also: string?) -> List<string> {
+    let e = Engine.opened(store, definitions(files))
+    e.resumed("w")
+    if also != null { let _ = e.asked(question("heard", [also!])) }
+    let told = words_of(e.asked(question("told", WORDS))).join(" / ")
+    for f in files.keys() { let _ = e.asked(question("filed", [f])) }
+    let rows = e.rows_of("R").map(it.text_lossy()).join(", ")
+    let worked = e.worked().length
+    e.kept_frontier("w")
+    ["${told} | ${rows}", "${worked}"]
+}
+
+/// The next number after `seed`.
+fn turned(seed: int) -> int { seed.wrapping_mul(6364136223846793005) + 1442695040888963407 & 4611686018427387903 }
+
+/// `files` edited as `n` says: a word another, an item's row taken out and its place kept, an item added or dropped, two
+/// files' items exchanged, a file taken out or put back.
+fn edited(files: Map<string, List<string>>, n: int) -> Map<string, List<string>> {
+    mut out = files
+    let name = "f${(n >> 8) % 4}"
+    let items = files.get(name) ?? []
+    let word = [..WORDS, "-"][(n >> 16) % 4]
+    let at = if items.is_empty() { 0 } else { (n >> 24) % items.length }
+    match n % 6 {
+        0 or 1 -> { out.set(name, [if i == at { word } else { w } for i, w in items]) },
+        2 -> { out.set(name, items.concat([word])) },
+        3 -> { out.set(name, items.drop(1)) },
+        4 -> {
+            let other = "f${(n >> 32) % 4}"
+            let theirs = files.get(other) ?? []
+            out.set(name, theirs)
+            out.set(other, items)
+        },
+        _ -> { if files.has(name) && files.length > 1 { let _ = out.remove(name) } else { out.set(name, [word]) } },
+    }
+    out
+}
+
+/// Every step at which a run over what the last kept parts from one from nothing, over `steps` edits from `seed`: nothing
+/// where none does.
+fn parted(seed: int, steps: int) -> string {
+    let store: EngineMemoryStore = memory_store()
+    mut files: Map<string, List<string>> = {
+        "f0": ["ant", "bee"],
+        "f1": ["cow"],
+        "f2": ["ant", "-", "ant"],
+        "f3": ["bee"],
+    }
+    mut n = seed
+    mut wrong: List<string> = []
+    let _ = ran(store, files, null)
+    for step in 0..steps {
+        n = turned(n)
+        files = edited(files, n >> 4)
+        let also = if n & 1 == 0 { null } else { WORDS[(n >> 40) % 3] }
+        let warm = ran(store, files, also)
+        let cold = ran(memory_store(), files, also)
+        if warm[0] != cold[0] { wrong.push("step ${step}: ${warm[0]} not ${cold[0]}") }
+        let again = ran(store, files, null)
+        let anew = ran(memory_store(), files, null)
+        if again[0] != anew[0] { wrong.push("step ${step} again: ${again[0]} not ${anew[0]}") }
+        if ran(store, files, null)[1] != "0" { wrong.push("step ${step}: nothing edited works ${ran(store, files, null)[1]}") }
+    }
+    wrong.take(3).join("\n")
+}
+
+/// Every step at which an engine that stays open, told what moved, parts from one from nothing, over `steps` edits from
+/// `seed`.
+fn open_parted(seed: int, steps: int) -> string {
+    mut files: Map<string, List<string>> = {
+        "f0": ["ant", "bee"],
+        "f1": ["cow"],
+        "f2": ["ant", "-", "ant"],
+        "f3": ["bee"],
+    }
+    let e = Engine.opened(memory_store(), definitions(files))
+    let told = (e: Engine) -> words_of(e.asked(question("told", WORDS))).join(" / ")
+    let _ = told(e)
+    mut n = seed
+    mut wrong: List<string> = []
+    for step in 0..steps {
+        n = turned(n)
+        files = edited(files, n >> 4)
+        for f, items in files { e.set(question("file", [f]), saved(items)) }
+        e.set(question("listing", []), saved(files.keys()))
+        let warm = told(e)
+        let cold = told(Engine.opened(memory_store(), definitions(files)))
+        if warm != cold { wrong.push("step ${step}: ${warm} not ${cold}") }
+    }
+    wrong.take(3).join("\n")
+}
+
+spec "rows of a process that took the last run up" {
+    then "over random edits, answers and rows are those found from nothing, and nothing edited works nothing" {
+        all_of([same(parted(seed, 25), "") for seed in 1..13])
+    }
+    then "the first row ever written, in a process that took up a run that wrote none" {
+        let store = memory_store()
+        let runs = [
+            {"f0": ["-"], "f1": ["-"]},
+            {"f0": ["ant"], "f1": ["-"]},
+            {"f0": ["ant"], "f1": ["bee"]},
+            {"f0": ["ant"], "f1": ["bee"]},
+        ]
+        same(
+            [ran(store, files, null)[0] == ran(memory_store(), files, null)[0] for files in runs]
+                .map("${it}")
+                .join(" "),
+            "true true true true",
+        )
+    }
+    then "over random edits in one process, answers are those found from nothing" {
+        all_of([same(open_parted(seed, 25), "") for seed in 1..13])
+    }
+    then "an item said otherwise under a file whose answer stays is heard by who reads its old word and its new" {
+        let store = memory_store()
+        let first = ran(store, {"f0": ["ant"], "f1": ["bee"]}, null)
+        let second = ran(store, {"f0": ["cow"], "f1": ["bee"]}, null)
+        same(
+            "${first[0]} ; ${second[0]}",
+            "f0 0 ant / f1 0 bee /  | f0 0 ant, f1 0 bee ;  / f1 0 bee / f0 0 cow | f0 0 cow, f1 0 bee",
+        )
+    }
+}

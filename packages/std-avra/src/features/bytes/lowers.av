@@ -1,0 +1,108 @@
+//! BYTES'S LOWERING: a byte string as the binary's own octets, and `xs.bytes()`, the octets a list of them makes or a
+//! list of `Bytes` joined.
+use @std.ir.{BoxKind, Ins, Layout, Reg, Slot, Static, StaticBox}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use @std.text.{unhex}
+use items.{AvraCause, AvraVoice}
+use layouts.{AvraWalkSource}
+use lowers.{AvraLowering, AvraMemberCall, lowering, settling, verb}
+use features.bytes.voices.{BYTES_HEX_ESCAPE, BYTES_OCTET_ESCAPE}
+
+/// What a backslash in a byte string spells before each letter, by the letter's octet: `"`, `\`, `n`, `t`, `r`, `0`.
+const OCTET_ESCAPES: Map<int, int> = {34: 34, 92: 92, 110: 10, 116: 9, 114: 13, 48: 0}
+
+/// A byte string: its octets laid down once as the binary's own box, named by the body and the node.
+@lowering
+fn const_octets(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    match octets_of(cx.text(args[0])) {
+        .Err(v) -> cx.refuse(e, v),
+        .Ok(octets) -> cx.octets_laid(e, octets),
+    }
+}
+
+export impl AvraLowering {
+    /// The octets `octets` the node `e` writes, laid down once as the binary's own box: its address.
+    fn octets_laid(e: int, octets: Bytes) -> Reg {
+        let name = "${self.definer?.spelled() ?? self.here?.shown() ?? ""}~octets_${self.named_within(e)}"
+        self.laid_statics.push(Static { name: name, boxes: [StaticBox.Octets(octets)] })
+        self.minted(Layout.Boxed(BoxKind.Bytes), (r) -> Ins.StaticAddr(r, name))
+    }
+
+    /// What a `for` walks over the octets `b`: each place from the first up to how many there are.
+    fn octets_walked(b: Reg) -> AvraWalkSource {
+        let from = self.word(0)
+        AvraWalkSource {
+            from: from,
+            to: self.minted(Layout.Word, (r) -> Ins.CallRt(r, "avra_bytes_len", [b])),
+            octets: b,
+        }
+    }
+
+    /// The octet of `b` a walk reads at the count `here`.
+    fn octet_walked(b: Reg, here: Reg) -> Reg { self.minted(Layout.Word, (r) -> Ins.CallRt(r, "avra_bytes_at", [b, here])) }
+}
+
+/// A byte string settled as data: its octets, a box of their own.
+@settling("const_octets")
+fn octets_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    if !cx.typed_as(e, want) { return null }
+    match octets_of(cx.text(args[0])) {
+        .Err(_) -> null,
+        .Ok(octets) -> {
+            boxes.push(StaticBox.Octets(octets))
+            Slot.Box(boxes.get().length - 1)
+        },
+    }
+}
+
+/// The octets a byte string `b"…"` holds — every byte as written, or an escape — or the law a bad escape breaks. The
+/// lexer steps over the byte after each backslash, so a backslash never ends the spelling.
+fn octets_of(token: string) -> Result<Bytes, AvraVoice> {
+    let spelled = token.substring(2, token.length - 1)
+    let b = spelled.bytes()
+    mut out: List<int> = []
+    mut i = 0
+    while i < b.length {
+        if b.at(i) != 92 {
+            out.push(b.at(i))
+            i = i + 1
+        } else if b.at(i + 1) == 120 {
+            let v? = hex_octet(spelled, i + 2) else { return .Err(BYTES_HEX_ESCAPE.said({})) }
+            out.push(v)
+            i = i + 4
+        } else {
+            let v? = OCTET_ESCAPES.get(b.at(i + 1)) else { return .Err(BYTES_OCTET_ESCAPE.said({})) }
+            out.push(v)
+            i = i + 2
+        }
+    }
+    let octets? = out.bytes() else { return .Err(octets_unmade()) }
+    .Ok(octets)
+}
+
+/// The octet the two hex digits at `at` of `spelled` name; none where two digits do not stand there.
+fn hex_octet(spelled: string, at: int) -> int? {
+    if at + 2 > spelled.length { return null }
+    unhex(spelled.substring(at, at + 2))?.at(0)
+}
+
+/// `xs.bytes()`: the octets a list of them makes, or a list of `Bytes` joined — the row chosen by what an element is.
+@verb("List", "bytes")
+fn list_bytes(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
+    let elem? = cx.element_of(c) else { return null }
+    cx
+        .row_called(if elem.pointer() { "avra_bytes_gathered" } else { "avra_bytes_of_list" }, [c.xs[0]], c.l)
+}
+
+// ── voices ──
+
+/// Every octet a byte string decodes is one byte, so a list of them always makes `Bytes`.
+fn octets_unmade() -> AvraVoice {
+    AvraVoice { said: "defect: a byte string's decoded octets made no `Bytes`", cause: AvraCause.Defect }
+}

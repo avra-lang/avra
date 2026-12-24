@@ -1,0 +1,586 @@
+//! A GENERATOR'S ASKS, READ AS DATA. The compiler writes the declaration a generator reads as a `@std.meta` literal, in
+//! the source it would be compiled from; a generator's tool reads that text here as it runs, so one compiled tool answers
+//! every ask. The literal is the one form: what reads here as a value is what the compiler reads the same text as.
+//!
+//! A FIELD A LITERAL LEAVES OFF IS ITS DEFAULT, as in source; one no record here holds stops the tool, naming it, so a
+//! compiler writing more than this package reads is never half read.
+use @std.errors.{Loc}
+
+extern fn avra_trap(message: string)
+
+/// The declaration a generator is asked of, as its first seat takes it.
+export enum AskedSite {
+    Type(of: Type)
+    Fn(of: Fn)
+    Named(of: Named)
+}
+
+impl AskedSite {
+    /// The record, enum or component asked of.
+    fn as_type() -> Type {
+        match self {
+            .Type(t) -> t,
+            .Fn(_) or .Named(_) -> {
+                avra_trap(misplaced("Type"))
+                self.as_type()
+            },
+        }
+    }
+
+    /// The fn asked of.
+    fn as_fn() -> Fn {
+        match self {
+            .Fn(f) -> f,
+            .Type(_) or .Named(_) -> {
+                avra_trap(misplaced("Fn"))
+                self.as_fn()
+            },
+        }
+    }
+
+    /// The instance asked of.
+    fn as_named() -> Named {
+        match self {
+            .Named(n) -> n,
+            .Type(_) or .Fn(_) -> {
+                avra_trap(misplaced("Named"))
+                self.as_named()
+            },
+        }
+    }
+}
+
+/// One ask of a generator: which of the tool's calls answers it, the file its site stands in, the site, what `type_named`
+/// and `decl` answer while it runs, and the files its answer is written to.
+export type Asked = {
+    call: int,
+    site: AskedSite,
+    types: List<Type>,
+    keys: List<string>,
+    fns: List<Fn>,
+    made: string,
+    refused: string,
+    /// The file the runs of what it made are written to, beside `made`.
+    runs: string = "",
+}
+
+/// The asks written in a text, read one at a time, so an ask that stops a tool leaves those before it answered.
+export type Asks = { text: string, at: Cell<int> }
+
+/// The asks written in `text`.
+export fn asks_in(text: string) -> Asks { Asks { text: text, at: Cell.new(0) } }
+
+/// The runs a tool wrote beside the text it made, as `Woven.runs_written` writes them.
+export fn runs_read(text: string) -> List<TemplateRun> { asks_in(text).literal().run().map((l) -> l.template_run()) }
+
+/// A literal as read: a word (`true`, `null`, a number), a text, a list, a record by its name, or a variant by its name.
+enum Literal {
+    Word(of: string)
+    Text(of: string)
+    Run(of: List<Literal>)
+    Record(name: string, fields: Map<string, Literal>)
+    Variant(name: string, args: List<Literal>)
+}
+
+impl Asks {
+    /// Whether an ask is left to read.
+    fn more() -> bool {
+        self.spaced()
+        self.at.get() < self.text.length
+    }
+
+    /// The next ask.
+    fn next() -> Asked {
+        let l = self.literal()
+        let f = l
+            .fields_of("Ask", ["call", "file", "site", "types", "keys", "fns", "made", "refused", "runs"])
+        Asked {
+            call: f.needed("call").int(),
+            site: f.needed("site").site(f.needed("file").text()),
+            types: f.needed("types").run().map((t) -> t.type_()),
+            keys: f.needed("keys").run().map((k) -> k.text()),
+            fns: f.needed("fns").run().map((g) -> g.fn_()),
+            made: f.needed("made").text(),
+            refused: f.needed("refused").text(),
+            runs: f.of.get("runs")?.text() ?? "",
+        }
+    }
+
+    /// The literal standing next.
+    fn literal() -> Literal {
+        if self.took(QUOTE) { return Literal.Text(self.quoted()) }
+        if self.took(LIST_OPENS) { return Literal.Run(self.items(LIST_CLOSES)) }
+        let word = self.word()
+        if self.took(RECORD_OPENS) { return Literal.Record(word, self.fields()) }
+        if self.took(DOT) { return self.variant() }
+        Literal.Word(word)
+    }
+
+    /// The variant whose enum's name and dot were read, or the words it spells where `.spelled()` follows it.
+    fn variant() -> Literal {
+        let name = self.word()
+        let made = Literal
+            .Variant(name, if self.took(ARGS_OPEN) { self.items(ARGS_CLOSE) } else { [] })
+        if !self.took(DOT) { return made }
+        let verb = self.word()
+        if verb != "spelled" || !self.took(ARGS_OPEN) || !self.took(ARGS_CLOSE) { avra_trap(self.unread("`spelled()`")) }
+        Literal.Text(made.kind().spelled())
+    }
+
+    /// The literals up to `closes`, a comma after each but the last.
+    fn items(closes: int) -> List<Literal> {
+        mut out: List<Literal> = []
+        while !self.took(closes) {
+            out.push(self.literal())
+            self.parted(closes)
+        }
+        out
+    }
+
+    /// The fields of a record whose `{` was read, by their names.
+    fn fields() -> Map<string, Literal> {
+        mut out: Map<string, Literal> = {}
+        while !self.took(RECORD_CLOSES) {
+            let name = self.word()
+            if !self.took(COLON) { avra_trap(self.unread("`:`")) }
+            out.set(name, self.literal())
+            self.parted(RECORD_CLOSES)
+        }
+        out
+    }
+
+    /// The comma between two of a run read past; one that closes by `closes` needs none.
+    fn parted(closes: int) {
+        if self.took(COMMA) { return }
+        self.spaced()
+        if self.octet() != closes { avra_trap(self.unread("`,`")) }
+    }
+
+    /// The text whose opening quote was read, up to its closing one.
+    fn quoted() -> string {
+        let from = self.at.get()
+        while self.octet() != QUOTE {
+            if self.octet() == ENDED { avra_trap(self.unread("a closing quote")) }
+            self.stepped(if self.octet() == ESCAPE { 2 } else { 1 })
+        }
+        let written = self.text.substring(from, self.at.get())
+        self.stepped(1)
+        unescaped(written)
+    }
+
+    /// The word or number standing next: never an empty one.
+    fn word() -> string {
+        self.spaced()
+        let from = self.at.get()
+        while worded(self.octet()) { self.stepped(1) }
+        if self.at.get() == from { avra_trap(self.unread("a literal")) }
+        self.text.substring(from, self.at.get())
+    }
+
+    /// Whether `c` stands next, read past where it does.
+    fn took(c: int) -> bool {
+        self.spaced()
+        if self.octet() != c { return false }
+        self.stepped(1)
+        true
+    }
+
+    /// The blanks and line ends standing next read past.
+    fn spaced() { while blank(self.octet()) || self.octet() == LINE_END { self.stepped(1) } }
+
+    fn stepped(by: int) { self.at.set(self.at.get() + by) }
+
+    /// The octet standing next: `ENDED` past the last.
+    fn octet() -> int { if self.at.get() < self.text.length { self.text.char_code(self.at.get()) } else { ENDED } }
+
+    fn unread(wanted: string) -> string { "a generator's asks do not read at octet ${self.at.get()}: ${wanted} is wanted" }
+}
+
+impl Literal {
+    /// The fields of the record `name`, each one of `known`.
+    fn fields_of(name: string, known: List<string>) -> LiteralFields {
+        match self {
+            .Record(n, fields) -> {
+                if n != name { avra_trap(misplaced(name)) }
+                let other = fields.keys().find((k) -> !known.contains(k))
+                if other != null {
+                    avra_trap(
+                        "a generator's asks give `${name}` a field `${other!}`, which this `@std/meta` does not read",
+                    )
+                }
+                LiteralFields { record: name, of: fields }
+            },
+            .Word(_) or .Text(_) or .Run(_) or .Variant(_, _) -> {
+                avra_trap(misplaced(name))
+                LiteralFields { record: name, of: {} }
+            },
+        }
+    }
+
+    fn text() -> string {
+        match self {
+            .Text(t) -> t,
+            .Word(_) or .Run(_) or .Record(_, _) or .Variant(_, _) -> {
+                avra_trap(misplaced("a text"))
+                ""
+            },
+        }
+    }
+
+    fn run() -> List<Literal> {
+        match self {
+            .Run(items) -> items,
+            .Word(_) or .Text(_) or .Record(_, _) or .Variant(_, _) -> {
+                avra_trap(misplaced("a list"))
+                []
+            },
+        }
+    }
+
+    fn word() -> string {
+        match self {
+            .Word(w) -> w,
+            .Text(_) or .Run(_) or .Record(_, _) or .Variant(_, _) -> {
+                avra_trap(misplaced("a word"))
+                ""
+            },
+        }
+    }
+
+    fn flag() -> bool {
+        let w = self.word()
+        if w != "true" && w != "false" { avra_trap(misplaced("a bool")) }
+        w == "true"
+    }
+
+    fn int() -> int {
+        let w = self.word()
+        if !(0..w.length).all((i) -> digit(w.char_code(i))) { avra_trap(misplaced("a number")) }
+        (0..w.length).fold(0, (n, i) -> n * 10 + w.char_code(i) - ZERO)
+    }
+
+    /// The declaration a generator is asked of, standing in `file` where one is named.
+    fn site(file: string) -> AskedSite {
+        let named = if file.is_empty() { null } else { Loc { file: file, lo: 0, hi: 0 } }
+        match self.record() {
+            "Fn" -> {
+                let f = self.fn_()
+                AskedSite.Fn(f with { at: f.at ?? named })
+            },
+            "Named" -> {
+                let n = self.named()
+                AskedSite.Named(n with { at: n.at ?? named })
+            },
+            _ -> {
+                let t = self.type_()
+                AskedSite.Type(t with { at: t.at ?? named })
+            },
+        }
+    }
+
+    /// The place a literal names; none where it is `null`.
+    fn loc() -> Loc? {
+        if self.record() == "" { return null }
+        let f = self.fields_of("Loc", ["file", "lo", "hi"])
+        Loc { file: f.needed("file").text(), lo: f.needed("lo").int(), hi: f.needed("hi").int() }
+    }
+
+    /// The record this names; empty where it is none.
+    fn record() -> string {
+        match self {
+            .Record(name, _) -> name,
+            .Word(_) or .Text(_) or .Run(_) or .Variant(_, _) -> "",
+        }
+    }
+
+    /// A run of made text its template spells, as `Woven.runs_written` writes one.
+    fn template_run() -> TemplateRun {
+        let f = self.fields_of("Run", ["from", "to", "home"])
+        TemplateRun { from: f.needed("from").int(), to: f.needed("to").int(), home: TemplateHome(f.needed("home").text()) }
+    }
+
+    fn named() -> Named {
+        let f = self.fields_of("Named", ["name", "at"])
+        Named { name: f.needed("name").text(), at: f.needed("at").loc() }
+    }
+
+    fn type_() -> Type {
+        let f = self
+            .fields_of(
+                "Type",
+                [
+                    "name",
+                    "fields",
+                    "variants",
+                    "at",
+                    "module",
+                    "exported",
+                    "params",
+                    "annotations",
+                    "impls",
+                    "over",
+                    "body",
+                    "spreads",
+                    "doc",
+                ],
+            )
+        Type {
+            name: f.needed("name").text(),
+            fields: f.needed("fields").run().map((x) -> x.field()),
+            variants: f.needed("variants").run().map((x) -> x.variant()),
+            at: f.needed("at").loc(),
+            module: f.needed("module").text(),
+            exported: f.needed("exported").flag(),
+            params: f.needed("params").run().map((x) -> x.text()),
+            annotations: f.run("annotations").map((x) -> x.annotation()),
+            impls: f.run("impls").map((x) -> x.text()),
+            over: f.of.get("over")?.kind() ?? Kind.Unspelled(""),
+            body: f.of.get("body")?.stmts() ?? null,
+            spreads: f.texts("spreads"),
+            doc: f.of.get("doc")?.text(),
+        }
+    }
+
+    fn field() -> Field {
+        let f = self
+            .fields_of("Field", ["name", "ty", "at", "kind", "defaulted", "default", "marks", "annotations", "says", "state", "prop", "doc"])
+        Field {
+            name: f.needed("name").text(),
+            ty: f.needed("ty").text(),
+            at: f.needed("at").loc(),
+            kind: f.needed("kind").kind(),
+            defaulted: f.needed("defaulted").flag(),
+            default: f.of.get("default")?.code() ?? null,
+            marks: f.run("marks").map((x) -> x.mark()),
+            annotations: f.run("annotations").map((x) -> x.annotation()),
+            says: f.of.get("says")?.run()?.map((x) -> x.param()),
+            state: f.of.get("state")?.flag() ?? false,
+            prop: f.of.get("prop")?.flag() ?? false,
+            doc: f.of.get("doc")?.text(),
+        }
+    }
+
+    fn variant() -> Variant {
+        let f = self
+            .fields_of("Variant", ["name", "payload", "at", "fields", "marks", "annotations", "doc"])
+        Variant {
+            name: f.needed("name").text(),
+            payload: f.needed("payload").run().map((x) -> x.text()),
+            at: f.needed("at").loc(),
+            fields: f.needed("fields").run().map((x) -> x.field()),
+            marks: f.run("marks").map((x) -> x.mark()),
+            annotations: f.run("annotations").map((x) -> x.annotation()),
+            doc: f.of.get("doc")?.text(),
+        }
+    }
+
+    fn fn_() -> Fn {
+        let f = self
+            .fields_of("Fn", ["name", "params", "answer", "at", "answers", "owner", "annotations", "doc"])
+        Fn {
+            name: f.needed("name").text(),
+            params: f.needed("params").run().map((x) -> x.param()),
+            answer: f.needed("answer").text(),
+            at: f.needed("at").loc(),
+            answers: f.needed("answers").kind(),
+            owner: f.of.get("owner")?.text(),
+            doc: f.of.get("doc")?.text(),
+            annotations: f.run("annotations").map((x) -> x.annotation()),
+        }
+    }
+
+    fn param() -> Param {
+        let f = self.fields_of("Param", ["name", "ty", "mutable", "settled", "at", "kind"])
+        Param {
+            name: f.needed("name").text(),
+            ty: f.needed("ty").text(),
+            mutable: f.needed("mutable").flag(),
+            settled: f.needed("settled").flag(),
+            at: f.needed("at").loc(),
+            kind: f.needed("kind").kind(),
+        }
+    }
+
+    fn seat() -> Seat {
+        let f = self.fields_of("Seat", ["kind", "mutable", "settled"])
+        Seat {
+            kind: f.needed("kind").kind(),
+            mutable: f.needed("mutable").flag(),
+            settled: f.needed("settled").flag(),
+        }
+    }
+
+    fn mark_arg() -> MarkArg {
+        let f = self.fields_of("MarkArg", ["label", "value"])
+        MarkArg { label: f.needed("label").text(), value: f.needed("value").text() }
+    }
+
+    fn mark() -> Mark {
+        let f = self.fields_of("Mark", ["name", "args", "at", "key", "named"])
+        Mark {
+            name: f.needed("name").text(),
+            args: f.texts("args"),
+            at: f.needed("at").loc(),
+            named: f.run("named").map((x) -> x.mark_arg()),
+            key: f.of.get("key")?.text() ?? "",
+        }
+    }
+
+    fn annotation() -> Annotation {
+        let f = self.fields_of("Annotation", ["name", "args", "at", "key", "call", "named"])
+        let parts = f.run("call").map((x) -> x.text())
+        Annotation {
+            name: f.needed("name").text(),
+            args: f.texts("args"),
+            at: f.needed("at").loc(),
+            key: f.of.get("key")?.text() ?? "",
+            call: if parts.is_empty() { null } else { Code { node: Node.Template("", 0, parts, []) } },
+            named: f.run("named").map((x) -> x.mark_arg()),
+        }
+    }
+
+    /// The code a literal names: its `node`.
+    fn code() -> Code {
+        let f = self.fields_of("Code", ["node"])
+        Code { node: f.needed("node").node() }
+    }
+
+    /// The statements a literal names: its `node`.
+    fn stmts() -> Stmts {
+        let f = self.fields_of("Stmts", ["node"])
+        Stmts { node: f.needed("node").node() }
+    }
+
+    /// The `Node` a literal names, as a generator's site literal writes one.
+    fn node() -> Node {
+        match self {
+            .Variant(name, args) -> match name {
+                "Template" -> Node
+                    .Template(
+                        args[0].text(),
+                        args[1].int(),
+                        args[2].run().map((x) -> x.text()),
+                        args[3].run().map((x) -> x.node()),
+                    ),
+                "Name" -> Node.Name(args[0].text()),
+                "Text" -> Node.Text(args[0].text()),
+                "Int" -> Node.Int(args[0].int()),
+                "Float" -> Node.Float(args[0].int()),
+                "Bool" -> Node.Bool(args[0].flag()),
+                "Interp" -> Node.Interp(args[0].run().map((x) -> x.text()), args[1].run().map((x) -> x.node())),
+                "Many" -> Node.Many(args[0].run().map((x) -> x.node())),
+                other -> {
+                    avra_trap(
+                        "a generator's asks name a `Node` `${other}`, which this `@std/meta` does not read",
+                    )
+                    Node.Name("")
+                },
+            },
+            .Word(_) or .Text(_) or .Run(_) or .Record(_, _) -> {
+                avra_trap(misplaced("a Node"))
+                Node.Name("")
+            },
+        }
+    }
+
+    /// The `Kind` a variant names, over its arguments.
+    fn kind() -> Kind {
+        match self {
+            .Variant(name, args) -> kind_named(name, args),
+            .Word(_) or .Text(_) or .Run(_) or .Record(_, _) -> kind_named("", []),
+        }
+    }
+}
+
+/// The `Kind` the variant `name` is over `args`, as its literal writes them.
+fn kind_named(name: string, args: List<Literal>) -> Kind {
+    match name {
+        "Int" -> Kind.Int,
+        "Float" -> Kind.Float,
+        "Bool" -> Kind.Bool,
+        "Str" -> Kind.Str,
+        "Ptr" -> Kind.Ptr,
+        "Void" -> Kind.Void,
+        "Bytes" -> Kind.Bytes,
+        "List" -> Kind.List(args[0].kind()),
+        "Cell" -> Kind.Cell(args[0].kind()),
+        "Opt" -> Kind.Opt(args[0].kind()),
+        "Map" -> Kind.Map(args[0].kind(), args[1].kind()),
+        "Result" -> Kind.Result(args[0].kind(), args[1].kind()),
+        "Named" -> Kind.Named(args[0].text(), args[1].run().map((k) -> k.kind())),
+        "Fn" -> Kind.Fn(args[0].run().map((s) -> s.seat()), args[1].kind()),
+        "Dyn" -> Kind.Dyn(args[0].text()),
+        "Var" -> Kind.Var(args[0].text()),
+        "Unspelled" -> Kind.Unspelled(args[0].text()),
+        _ -> {
+            avra_trap(
+                "a generator's asks name a `Kind` `${name}`, which this `@std/meta` does not read",
+            )
+            Kind.Void
+        },
+    }
+}
+
+/// A record's fields as read, beside its name.
+type LiteralFields = { record: string, of: Map<string, Literal> }
+
+impl LiteralFields {
+    /// The field `name`, which every literal of its record writes.
+    fn needed(name: string) -> Literal {
+        let l = self.of.get(name)
+        if l == null { avra_trap("a generator's asks leave `${name}` off a `${self.record}`") }
+        l!
+    }
+
+    /// The list the field `name` is: empty where its literal leaves it off.
+    fn run(name: string) -> List<Literal> { self.of.get(name)?.run() ?? [] }
+
+    /// The texts the field `name` lists.
+    fn texts(name: string) -> List<string> { self.run(name).map((x) -> x.text()) }
+}
+
+/// `written`, the inside of a quoted text, with each escape `quoted` writes (`\\`, `\"`, `\$`, `\n`, `\r`, `\t`) the one
+/// octet it stands for. The `.` keeps a text's last part where it is empty, which `split` drops.
+fn unescaped(written: string) -> string {
+    if !written.contains("\\") { return written }
+    let read = (written + ".").split("\\\\").map((part) -> part.replace("\\\"", "\"").replace("\\\$", "\$").replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")).join("\\")
+    read.substring(0, read.length - 1)
+}
+
+/// What is said of a literal standing where `wanted` is read.
+fn misplaced(wanted: string) -> string { "a generator's asks hold another value where `${wanted}` is read" }
+
+/// Whether the octet `c` stands in a word or a number.
+fn worded(c: int) -> bool { digit(c) || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 }
+
+/// Whether the octet `c` is a digit.
+fn digit(c: int) -> bool { c >= ZERO && c <= 57 }
+
+/// What `octet` answers past the end.
+const ENDED: int = -1
+
+const LINE_END: int = 10
+
+const QUOTE: int = 34
+
+const ARGS_OPEN: int = 40
+
+const ARGS_CLOSE: int = 41
+
+const COMMA: int = 44
+
+const DOT: int = 46
+
+const ZERO: int = 48
+
+const COLON: int = 58
+
+const LIST_OPENS: int = 91
+
+const ESCAPE: int = 92
+
+const LIST_CLOSES: int = 93
+
+const RECORD_OPENS: int = 123
+
+const RECORD_CLOSES: int = 125

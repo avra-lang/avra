@@ -1,0 +1,101 @@
+//! A PROGRAM BUILT AGAIN AND AGAIN FOR A TEST: one package whose entry is written anew before each build, each program run
+//! over a store that is given, as a process of its own.
+use generators.{STD_ROOT}
+use tested.{standing}
+use @std.io.{list_dir, make_dirs, read_text, removed_tree, this_process, write_text}
+use @std.process.{Env, cmd, inherited, tool}
+use @std.time.{Clock, ms, now_ms, sleep}
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n"
+
+/// A build of the package: its entry's text, that of `beside.av` where it has one, the name of the store its program runs over,
+/// the profile it is built in, its own where none is named, the words that follow `build`, and whether its engine is told of
+/// the units its image lists.
+export type Rebuilt = {
+    main: string,
+    beside: string = "",
+    store: string = "kept",
+    profile: string? = null,
+    words: List<string> = [],
+    told: bool = true,
+}
+
+/// What the program wrote at each of `builds`, one after another. It is called on the directory of its store and on the
+/// file its answer goes in.
+export fn rebuilt(builds: List<Rebuilt>) -> List<string> {
+    let root = "/tmp/avra3-rebuilt-${this_process()}-${now_ms()}"
+    let _ = make_dirs("${root}/src") catch ""
+    let _ = write_text("${root}/avra.toml", MANIFEST) catch ""
+    let told = builds
+        .map(
+            (b) -> {
+                let store = "${root}/${b.store}"
+                let _ = make_dirs(store) catch ""
+                written("${root}/src/beside.av", b.beside)
+                written("${root}/src/main.av", b.main)
+                built_and_ran(root, store, b)
+            },
+        )
+    let _ = removed_tree(root)
+    told
+}
+
+/// The file at `path` holding `text`, the stamp's two seconds waited out where it did not, so the edit is seen. None is made
+/// to hold none.
+fn written(path: string, text: string) {
+    if (read_text(path) catch "") == text { return }
+    sleep(ms(2100), Clock.Host)
+    let _ = write_text(path, text) catch ""
+}
+
+/// The program at `root` built as it now stands by the compiler this test was made by, as `b` asks, then run over `store`:
+/// what it told.
+fn built_and_ran(root: string, store: string, b: Rebuilt) -> string {
+    let at = standing()
+    let std = if b.told { at.std } else { untold_std(root, at.std) }
+    let out = "${root}/told-${now_ms()}.txt"
+    failure_of(at.compiler, ["build", root].concat(b.words), std, b.profile) ?? failure_of(
+        "${root}/build/p",
+        [store, out],
+        std,
+    ) ?? (read_text(out) catch "it wrote no answer")
+}
+
+/// The std root `std` laid again under `root`, its engine's C telling of no table: what an image that lists no units runs.
+fn untold_std(root: string, std: string) -> string {
+    let packages = "${root}/untold/packages"
+    let engine = "${packages}/std-engine"
+    let c = "${engine}/src/c/std_engine_units.c"
+    if (read_text(c) catch "") != "" { return packages }
+    let _ = make_dirs(engine) catch ""
+    let beside = (list_dir(std) catch [])
+        .filter(it.starts_with("std-") && it != "std-engine")
+        .map((name) -> "${std}/${name}")
+    let _ = failure_of("ln", ["-s", ..beside, packages], std)
+    let _ = failure_of("ln", ["-s", "${std}/../runtime", "${root}/untold/runtime"], std)
+    let _ = failure_of(
+        "cp",
+        ["-R", "${std}/std-engine/src", "${std}/std-engine/avra.toml", engine],
+        std,
+    )
+    let _ = write_text(
+        c,
+        (read_text(c) catch "").replace("return avra_unit_chunk(at);", "return 0;"),
+    ) catch ""
+    packages
+}
+
+/// What the program at `path` said where it did not run clean over `args`, its std root `std`; none where it did.
+fn failure_of(path: string, args: List<string>, std: string, profile: string? = null) -> string? {
+    let t = match tool(path) { .Ok(t) -> t, .Err(e) -> { return e.describe().message } }
+    match (cmd(t, args) with { env: told_env(std, profile) }).outcome() {
+        .Ok(o) -> if o.exit is .Clean { null } else { "`${path}` failed: ${o.out.stderr.trim()}" },
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// The environment a program here runs in: its std root `std`, and the profile its build carries.
+fn told_env(std: string, profile: string?) -> Env {
+    let env = inherited().with_var(STD_ROOT, std)
+    if profile == null { env } else { env.with_var("AVRA_PROFILE", profile!) }
+}

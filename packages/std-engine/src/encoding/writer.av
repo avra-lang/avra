@@ -1,0 +1,86 @@
+//! A VALUE WRITTEN: children first, in little-endian words, so a parent's slot says how far back its child starts and
+//! every position is relative. Each method pushes one pending slot; a node takes its slots off the pending ones in the
+//! order they were pushed.
+use @std.meta.{sealed}
+
+/// A value being written.
+@sealed
+export type EngineWriter = { at: ptr }
+
+/// A writer with nothing pending.
+export fn writer() -> EngineWriter { EngineWriter { at: avra_engine_writer() } }
+
+impl EngineWriter {
+    /// An int, inline.
+    fn int(v: int) { avra_engine_word_pushed(self.at, v) }
+
+    /// A float, inline, as its bits.
+    fn float(v: float) { avra_engine_float_pushed(self.at, v) }
+
+    /// A bool, inline, as 0 or 1.
+    fn bool(v: bool) { avra_engine_word_pushed(self.at, if v { 1 } else { 0 }) }
+
+    /// A text, as a node of its octets.
+    fn text(v: string) { avra_engine_octets_pushed(self.at, v.bytes(), v.length) }
+
+    /// Octets, as a node.
+    fn octets(v: Bytes) { avra_engine_octets_pushed(self.at, v, v.length) }
+
+    /// An absent value.
+    fn absent() { avra_engine_absent_pushed(self.at) }
+
+    /// The pending slot, made present where absence could stand: a word is boxed in a node of its own, a node stays.
+    fn present() { avra_engine_present(self.at) }
+
+    /// A list of the last `count` pending slots.
+    fn list(count: int) { self.node(true, count, count) }
+
+    /// A list of the last `count` pending slots, each a word, packed at the narrowest width every one fits.
+    fn packed(count: int) {
+        if avra_engine_packed(self.at, count) < 0 { writer_defect(unpackable(count)) }
+    }
+
+    /// A record of the last `fields` pending slots.
+    fn record(fields: int) { self.node(false, 0, fields) }
+
+    /// A variant `tag` of the last `fields` pending slots.
+    fn variant(tag: int, fields: int) { self.node(true, tag, fields) }
+
+    /// The value's bytes: the one pending slot as its root. The writer is spent.
+    fn finished() -> Bytes {
+        let length = avra_engine_finished(self.at)
+        if length < 0 {
+            avra_engine_writer_free(self.at)
+            writer_defect(unrooted())
+        }
+        let bytes = avra_bytes_adopted(avra_engine_written(self.at), length)
+        avra_engine_writer_free(self.at)
+        bytes
+    }
+
+    fn node(headed: bool, header: int, slots: int) {
+        if avra_engine_node(self.at, if headed { 1 } else { 0 }, header, slots) < 0 { writer_defect(too_few_pending(slots)) }
+    }
+}
+
+fn writer_defect(words: string) { avra_trap(words) }
+
+fn unrooted() -> string { "a value is finished with exactly one slot pending" }
+
+fn too_few_pending(slots: int) -> string { "a node takes ${slots} slots, and fewer are pending" }
+
+fn unpackable(count: int) -> string { "a packed list takes ${count} slots, each a word, and fewer are pending or one is no word" }
+
+extern fn avra_engine_writer() -> ptr
+extern fn avra_engine_writer_free(w: ptr)
+extern fn avra_engine_word_pushed(w: ptr, v: int)
+extern fn avra_engine_float_pushed(w: ptr, v: float)
+extern fn avra_engine_absent_pushed(w: ptr)
+extern fn avra_engine_octets_pushed(w: ptr, b: Bytes, n: int)
+extern fn avra_engine_node(w: ptr, headed: int, header: int, slots: int) -> int
+extern fn avra_engine_packed(w: ptr, count: int) -> int
+extern fn avra_engine_present(w: ptr)
+extern fn avra_engine_finished(w: ptr) -> int
+extern fn avra_engine_written(w: ptr) -> ptr
+extern fn avra_bytes_adopted(p: ptr, n: int) -> Bytes
+extern fn avra_trap(message: string)

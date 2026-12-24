@@ -1,0 +1,135 @@
+//! HOW MANY PROCESSES MAY RUN AT ONCE: the one count every fork site asks, kept by the lowest
+//! layer that forks, so a test runner, a C build and a work-ahead wave are one bound.
+use settings.{process_settings}
+use @std.io.{text_at}
+use @std.text.{parse_int}
+
+extern fn avra_cores_online() -> int
+
+/// HOW MANY PROCESSES MAY RUN AT ONCE, the one count every fork site asks: one under
+/// `AVRA_WORK_AHEAD_OFF`, `AVRA_WORK_AHEAD_CORES` where said, else the machine's cores, no more
+/// than its available memory holds a slot of `AVRA_SLOT_MB` for.
+export fn processes_at_once() -> int { at_once_of(process_settings().debug.slot_mb) }
+
+/// HOW MANY FORKED CORES MAY WORK AT ONCE, as `processes_at_once` says it of whole processes: a core shares all its parent
+/// holds, so it is priced at what it writes of its own, `AVRA_CORE_MB`.
+export fn cores_at_once() -> int { at_once_of(process_settings().debug.core_mb) }
+
+/// How many processes that each take `slot_mb` of the machine's memory may run at once.
+fn at_once_of(slot_mb: int) -> int {
+    let s = process_settings().debug
+    // LICENSED input.work_ahead: the machine's cores and memory decide how many processes work, never an answer
+    processes_held(
+        s.work_ahead_off,
+        s.work_ahead_cores,
+        avra_cores_online(),
+        available_slots(slot_mb),
+    )
+}
+
+/// The processes that may run at once: one where work ahead is `off`, what is `told` where it is,
+/// else `cores`, no more than the `slots` memory holds where it says; at least one.
+export fn processes_held(off: bool, told: int?, cores: int, slots: int?) -> int {
+    let most = if off { 1 } else { told ?? [cores, slots ?? cores].min() ?? cores }
+    [most, 1].max() ?? 1
+}
+
+/// How many processes a step of `items` forks where `at_once` may run at once: no more than that or
+/// than there are items, and one below `worth` items, for one item or none, and where none may run.
+export fn processes_among(items: int, worth: int, at_once: int) -> int {
+    if items < worth || items <= 1 { 1 } else { [[at_once, items].min() ?? 1, 1].max() ?? 1 }
+}
+
+/// How many slots of `slot_mb` the machine's available memory holds; absent where it says nothing.
+fn available_slots(slot_mb: int) -> int? {
+    if slot_mb < 1 { return null }
+    let mb? = available_mb() else { return null }
+    mb / slot_mb
+}
+
+/// The memory this process may still take, in megabytes: what a Linux machine has available, or less where a control group
+/// the process stands in is let hold less, and the machine's alone where none is. Absent on a machine that says nothing of
+/// it, as a Mac: there the cores alone say how many processes run.
+export fn available_mb() -> int? {
+    // LICENSED input.work_ahead: the memory free decides how many processes work, never an answer
+    let machine? = mb_said(text_at("/proc/meminfo") ?? "", "MemAvailable:") else { return null }
+    [machine]
+        .concat(
+            [r! for r in groups_above(text_at("/proc/self/cgroup") ?? "").map(group_room) if r != null],
+        )
+        .min()
+}
+
+/// The directory of each control group a process whose `/proc/self/cgroup` says `said` stands in, its own first; none
+/// where the one hierarchy that bounds them all at once is not there.
+export fn groups_above(said: string) -> List<string> {
+    let own? = said.split("\n").find(it.starts_with("0::/")) else { return [] }
+    let names = own.substring(4, own.length).split("/").filter(!it.is_empty())
+    ["/sys/fs/cgroup/${names.take(names.length - n).join("/")}" for n in 0..names.length]
+}
+
+/// The memory the control group at `dir` may still take before a process of it is killed, in megabytes: what its limit
+/// leaves, and the swap it is let spill into. Absent where it is let take all there is.
+fn group_room(dir: string) -> int? {
+    // LICENSED input.work_ahead: the memory free decides how many processes work, never an answer
+    let left? = room_of(
+        text_at("${dir}/memory.max") ?? "",
+        text_at("${dir}/memory.current") ?? "",
+        text_at("${dir}/memory.stat") ?? "",
+    ) else { return null }
+    left +
+        swap_of(
+            text_at("${dir}/memory.swap.max") ?? "",
+            text_at("${dir}/memory.swap.current") ?? "",
+            mb_said(text_at("/proc/meminfo") ?? "", "SwapFree:") ?? 0,
+        )
+}
+
+/// The megabytes a group let hold `most` octets may still take where it holds `held`, the pages of files among them, which
+/// `stat` tells, given back as they are asked for; absent where it is let hold all there is, or does not say.
+export fn room_of(most: string, held: string, stat: string) -> int? {
+    let limit? = parse_int(most.trim()) else { return null }
+    let now? = parse_int(held.trim()) else { return null }
+    let files = ["active_file", "inactive_file"].map((n) -> word_after(stat, n) ?? 0).sum()
+    [(limit - now + files) / 1048576, 0].max()
+}
+
+/// The megabytes of swap a group let hold `most` octets of it may still take where it holds `held`: no more than the
+/// `free_mb` the machine has left, all of that where the group has no limit, none where it does not say.
+export fn swap_of(most: string, held: string, free_mb: int) -> int {
+    if most.trim() == "max" { return free_mb }
+    let limit? = parse_int(most.trim()) else { return 0 }
+    let now? = parse_int(held.trim()) else { return 0 }
+    [[(limit - now) / 1048576, free_mb].min() ?? 0, 0].max() ?? 0
+}
+
+/// The megabytes the line of `text` that begins with `name` says, in kilobytes; absent where none does.
+fn mb_said(text: string, name: string) -> int? {
+    let kb? = word_after(text, name) else { return null }
+    kb / 1024
+}
+
+/// The number after `name` on the line of `text` that begins with it.
+fn word_after(text: string, name: string) -> int? {
+    let line? = text.split("\n").find(it.starts_with("${name} ")) else { return null }
+    parse_int([w for w in line.split(" ") if !w.is_empty()].drop(1).first() ?? "")
+}
+
+extern fn avra_proc_jobs_taken(want: int, width: int) -> int
+
+extern fn avra_proc_jobs_given(count: int) -> int
+
+/// HOW MANY MORE PROCESSES THIS ONE MAY RUN NOW, up to `want`: tokens of the machine's one budget, which every process a
+/// build runs shares however they nest — made of `cores_at_once()` by the first process to ask, and handed to every
+/// child it runs. A process waiting on its own child lends it its own turn, so nothing nested runs past the bound. Each
+/// is given back by `jobs_given` once the process it ran ends.
+export fn jobs_taken(want: int) -> int {
+    if want < 1 { return 0 }
+    avra_proc_jobs_taken(want, cores_at_once())
+}
+
+/// `count` tokens given back to the machine's budget.
+export fn jobs_given(count: int) {
+    if count < 1 { return }
+    let _ = avra_proc_jobs_given(count)
+}

@@ -1,0 +1,109 @@
+// Lexer modes and raw bodies, attacked: degenerate texts and holes, words and parts that name nothing, edits inside a
+// mode, and the engines against each other.
+use @std.test.{facts, same}
+use parser.{SyntaxParser}
+use pattern.{balanced, interpolated, quoted, run, whitespace}
+use reparse.{SyntaxEdit}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+
+syntax Mixed {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    token text { pattern: interpolated("\"") }
+    token body { pattern: balanced("{", "}"), after: ["raw"] }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { "raw" "{" body? "}" | "{" item* "}" | word | text | spliced } }
+    rule spliced { shape: shape { text.begin item* (text.middle item*)* text.end } }
+}
+
+/// Holes and raw bodies in one language, made at compile time.
+const MIXED: SyntaxParser = Mixed.compiled()
+
+fn shown(source: string) -> string { MIXED.shown(MIXED.parsed(source)) }
+
+/// The tree a whole parse of `source` with `edit` made.
+fn edited(source: string, edit: SyntaxEdit) -> string {
+    MIXED
+        .shown(
+            MIXED
+                .parsed(
+                    source.substring(0, edit.from) +
+                        edit.text +
+                        source.substring(edit.to, source.length),
+                ),
+        )
+}
+
+spec "syntax — lexer modes and raw bodies, attacked" {
+    given "degenerate texts and holes" {
+        then "an empty text, an empty hole, a hole at the very end" {
+            facts(
+                {
+                    "empty text": shown("\"\"") == "(items (item \"\"))",
+                    "empty hole": shown("\"\${}\"") == "(items (item (spliced \"\${ }\")))",
+                    "prints back at the end": MIXED.parsed("\"a \${").printed() == "\"a \${",
+                },
+            )
+        }
+        then "a mark just before the opener's second byte, and an escape at the very end, print back" {
+            let sources = ["\"a\$\"", "\"a\\", "\"\$\${x}\""]
+            facts({"print back": sources.all((s) -> MIXED.parsed(s).printed() == s)})
+        }
+        then "a hundred holes deep" {
+            let deep = ["\"\${" for _i in 0..100].join("") + "x" + ["}\"" for _i in 0..100].join("")
+            facts(
+                {
+                    "prints back": MIXED.parsed(deep).printed() == deep,
+                    "unbroken": !MIXED.parsed(deep).broken(),
+                },
+            )
+        }
+        then "a raw body inside a hole, and a hole's text inside a raw body" {
+            facts(
+                {
+                    "body in hole": !MIXED.parsed("\"a \${ raw { } x } } b\"").broken(),
+                    "text in body": !MIXED.parsed("raw { \"\${ } }\" }").broken(),
+                },
+            )
+        }
+        then "a stray closer outside every hole is the language's own, and broken" {
+            facts({"broken": MIXED.parsed("x }").broken()})
+        }
+    }
+    given "an edit inside a mode is the whole parse of its result" {
+        then "inside a hole" {
+            let source = "\"a \${x} b\" y"
+            let edit = SyntaxEdit { from: 5, to: 6, text: "zz" }
+            same(MIXED.shown(MIXED.reparsed(MIXED.parsed(source), edit)), edited(source, edit))
+        }
+        then "closing a hole an edit opened" {
+            let source = "\"a b\" c } d"
+            let edit = SyntaxEdit { from: 2, to: 2, text: "\${" }
+            same(MIXED.shown(MIXED.reparsed(MIXED.parsed(source), edit)), edited(source, edit))
+        }
+        then "every fuzzed edit to every made and broken source" {
+            let differ = [e for i, s in MIXED.sources(40) for e in edits(s, i) for t in [MIXED.parsed(s)] if MIXED.shown(MIXED.reparsed(t, e)) != edited(s, e) ||
+                MIXED.reparsed(t, e).cells != MIXED
+                    .parsed(t.text.substring(0, e.from) + e.text + t.text.substring(e.to, t.text.length))
+                    .cells]
+            same("${differ.length} differ", "0 differ")
+        }
+        then "inside a raw body" {
+            let source = "raw { a } b"
+            let edit = SyntaxEdit { from: 6, to: 7, text: "\"}\"" }
+            same(MIXED.shown(MIXED.reparsed(MIXED.parsed(source), edit)), edited(source, edit))
+        }
+    }
+    given "the engines" {
+        then "every made and broken source fuzzes clean and parses alike compiled" {
+            let found = MIXED.fuzzed(300)
+            let sources = MIXED.sources(150)
+            same(
+                "${found.failures.length} failed, ${sources.filter((s) -> MIXED.shown(parse_mixed(s)) != MIXED.shown(MIXED.parsed(s))).length} differ${found.failures.map(" | ${it.source}").join("")}",
+                "0 failed, 0 differ",
+            )
+        }
+    }
+}

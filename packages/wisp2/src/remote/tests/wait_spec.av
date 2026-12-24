@@ -1,0 +1,160 @@
+// A worker's remote command leaves the terminal, wakes the worker once with one compact verdict, and keeps its words in
+// one log; the default verdict names status, counts, failing files and the log path, never the per-file lines.
+use @std.io.{env, make_dirs, removed_tree, text_at, this_process, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.test.{awaited}
+use remote.wait.{detach, failure_note, still_going, test_report, wake_to, wait_at}
+use runs.verdict.{SpecRun, SpecVerdict, counted, red_files}
+
+/// A bench of this spec's own under `build/wait-spec`.
+fn bench(name: string) -> string {
+    let at = joined_path(env("PWD") ?? ".", "build/wait-spec/${name}")
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    at
+}
+
+/// What `script` prints and writes: a command of the shell.
+fn sh(script: string) -> string {
+    match cmd(tool_at("sh", "/bin/sh"), ["-c", script]).outcome() {
+        .Ok(o) -> o.out.stdout,
+        .Err(_) -> "not run",
+    }
+}
+
+/// The compact verdict of two runs, one red and one green, with `log` as their package log.
+fn verdict(log: string) -> string {
+    let runs = [
+        SpecRun { file: "src/a_spec.av", verdict: SpecVerdict.Ran(2, 5), failures: [], log: "a" },
+        SpecRun { file: "src/b_spec.av", verdict: SpecVerdict.Ran(0, 7), failures: [], log: "b" },
+    ]
+    test_report("wisp2", 1, counted(runs), red_files(runs), log)
+}
+
+spec "a detached remote command wakes its worker once" {
+    then "a fake worker name gets exactly one compact message with status, counts, failing files and log path" {
+        let at = bench("wake")
+        let bin = "${at}/claude-sock"
+        let _ = write_text(bin, "#!/bin/sh\nprintf '%s\\n' \"\$*\" >> \"${at}/messages\"\n")
+        let _ = sh("chmod +x \"${bin}\"")
+        let content = verdict("build/remote/tests/wisp2-1.log")
+        let sent = wake_to("fake-worker", content, bin)
+        let said = text_at("${at}/messages") ?? "missing"
+        let lines = said.trim().split("\n").filter(!it.is_empty())
+        match sent {
+            .Ok(_) -> lines.length == 1 &&
+                lines[0].contains("fake-worker") &&
+                lines[0].contains("status 1") &&
+                lines[0].contains("2 files: 12 passed, 2 failed, 0 did not run, 0 not this host") &&
+                lines[0].contains("failing: src/a_spec.av") &&
+                lines[0].contains("log build/remote/tests/wisp2-1.log"),
+            .Err(_) -> false,
+        }
+    }
+
+    then "the detached half runs in a session of its own, apart from the group that launched it" {
+        let at = bench("detach-session")
+        let work = "${at}/where.sh"
+        let _ = write_text(
+            work,
+            "#!/bin/sh\nprintf '%s %s %s\\n' \"\$\$\" \"\$PPID\" \"\$(ps -o pgid= -p \$\$ | tr -d ' ')\" > \"${at}/where\"\n",
+        )
+        let _ = sh("chmod +x \"${work}\"")
+        let log = match detach(tool_at("work", work), [], at, null) {
+            .Ok(at_log) -> at_log,
+            .Err(_) -> "",
+        }
+        let _ = awaited(() -> text_at("${at}/where") != null)
+        let mine = sh("ps -o pgid= -p ${this_process()} | tr -d ' '").trim()
+        let said = (text_at("${at}/where") ?? "").trim().split(" ")
+        log.ends_with(".log") &&
+            said.length == 3 &&
+            said[2] != mine &&
+            (said[1] == said[2] || said[0] == said[2])
+    }
+    then "the detached half starts apart, marked, with its output kept in the log" {
+        let at = bench("detach")
+        let work = "${at}/work"
+        let _ = write_text(
+            work,
+            "#!/bin/sh\nprintf '%s\\n' \"\$WISP2_REMOTE_DETACHED\" > \"${at}/marked\"\necho child said\n",
+        )
+        let _ = sh("chmod +x \"${work}\"")
+        let log = match detach(tool_at("work", work), [], at, null) {
+            .Ok(at_log) -> at_log,
+            .Err(_) -> "",
+        }
+        let _ = awaited(() -> text_at("${at}/marked") != null && text_at("${log}.exit") != null)
+        text_at("${at}/marked") == "1\n" &&
+            log.ends_with(".log") &&
+            (text_at(log) ?? "missing").contains("child said") &&
+            text_at("${log}.exit") == "0\n"
+    }
+}
+
+spec "wait blocks on a run and prints only its compact verdict" {
+    then "a wake log's kept verdict and exit status are a run's answer by its id" {
+        let at = bench("wait-wake")
+        let wakes = "${at}/build/remote/wakes"
+        let _ = make_dirs(wakes)
+        let log = "${wakes}/123.log"
+        let line = verdict("build/remote/tests/wisp2-1.log")
+        let _ = write_text(log, "per-file line\n${line}\n")
+        let _ = write_text("${log}.verdict", line)
+        let _ = write_text("${log}.exit", "1\n")
+        match wait_at("123", at, 1000) {
+            .Ok(.Done(said)) -> said.status == 1 && said.message == line,
+            .Ok(.Going(_)) or .Err(_) -> false,
+        }
+    }
+    then "a complete package test log becomes a compact verdict naming its failing files" {
+        let at = bench("wait-summary")
+        let tests = "${at}/build/remote/tests"
+        let _ = make_dirs(tests)
+        let log = "${tests}/demo-pkg-456.log"
+        let body = "== src/a_spec.av\nhost: here\nFAIL src/a_spec.av:3 its x\n1 failed, 1 passed\n\n1 failed, 1 passed in 1 files, 0 not this host\n"
+        let _ = write_text(log, body)
+        match wait_at(log, at, 1000) {
+            .Ok(.Done(said)) -> said.status == 1 &&
+                said.message.contains("wisp2 remote test demo-pkg: status 1") &&
+                said.message.contains("failing: src/a_spec.av"),
+            .Ok(.Going(_)) or .Err(_) -> false,
+        }
+    }
+    then "an unfinished log says where it goes on, under a run id to wait on again" {
+        let at = bench("wait-going")
+        let wakes = "${at}/build/remote/wakes"
+        let _ = make_dirs(wakes)
+        let log = "${wakes}/789.log"
+        let _ = write_text(log, "still going\n")
+        match wait_at("789", at, 0) {
+            .Ok(.Going(at_log)) -> at_log == log && still_going(at_log).contains("wait 789: still running"),
+            .Ok(.Done(_)) or .Err(_) -> false,
+        }
+    }
+    then "an unknown run id is refused, not a silent pass" {
+        let at = bench("wait-none")
+        match wait_at("999", at, 0) { .Err(why) -> why.contains("no run or log"), .Ok(_) -> false }
+    }
+    then "a compact report names why files never ran, and an ended-well run adds no note" {
+        let runs = [
+            SpecRun {
+                file: "src/a_spec.av",
+                verdict: SpecVerdict.Ran(0, 5),
+                failures: [],
+                log: "a",
+            },
+        ]
+        let why = "79 of 81 test files never ran: p14 gave no place"
+        let report = test_report(
+            "demo-pkg",
+            1,
+            counted(runs),
+            red_files(runs),
+            "log",
+            failure_note(.Err(why)),
+        )
+        report.contains("· ${why}") && failure_note(.Ok("all green")) == ""
+    }
+}

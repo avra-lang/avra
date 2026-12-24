@@ -1,0 +1,152 @@
+//! `avra dev` is the dev server's, never the compiler's: its words go to the
+//! `avra-dev` binary beside this one, whole and unparsed. The server stands
+//! outside the compiler, so nothing it reaches is the compiler's source. A
+//! parent in front of a child stands between it and nobody: every signal this
+//! process is sent is sent on, and this process ends as the server did.
+use @std.io.{AppendFile, is_dir, is_file, opened_for_append, renamed, text_at, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.process.{Child, Exit, Ready, cmd, inherited, tool}
+use @std.task.{Sig, Signals, signals}
+use @std.time.{ms, secs, sleep}
+use commands.{at_the_terminal, own_binary, program_source_print, refused_by_host}
+
+/// The signals a person or a service manager sends a server.
+const relayed_sigs: List<Sig> = [.Hup, .Int, .Quit, .Term, .Usr1, .Usr2, .Winch]
+
+/// `avra dev …` run by the dev server, this process ending as it ends; null for any other line, and
+/// a refusal's exit when the server could not be started.
+export fn dev_handed(words: List<string>) -> Exit? {
+    if words.first() != "dev" { return null }
+    let own? = own_binary() else {
+        eprintln(no_server())
+        return Exit.Code(2)
+    }
+    let built? = server_stands(own) else { return Exit.Code(2) }
+    // LICENSED input.live_process: the server the hand-off starts is a process this command runs, never an input of what is built
+    let server = match tool(built) {
+        .Ok(t) -> t,
+        .Err(e) -> { return Exit.Code(refused_by_host(e)) },
+    }
+    // ARMED BEFORE THE CHILD STARTS, so no signal falls in the gap
+    // LICENSED input.live_process: a hand-off parks on the process's own signals, and no compile answer reads it
+    let sent: Signals = signals(relayed_sigs)
+    // LICENSED input.live_process: the hand-off runs the dev server at the terminal and ends as it ends
+    let child = match at_the_terminal(cmd(server, words)).start(Ready.Started, secs(30)) {
+        .Ok(c) -> c,
+        .Err(e) -> { return Exit.Code(refused_by_host(e)) },
+    }
+    // the relay is cancelled once the child has ended, since a task is joined at its owner's end
+    let relay = spawn relaying(sent, child)
+    mut running = child
+    let ended = match running.wait(null) {
+        .Ok(o) -> o.exit,
+        .Err(e) -> Exit.Code(refused_by_host(e)),
+    }
+    relay.cancel()
+    ended
+}
+
+/// The dev server beside the compiler's binary. Where the tree's `packages/dev` stands beside it, the
+/// server is that package's program, BUILT ONCE FOR ITS SOURCE: its print (`program_source_print` —
+/// the compiler and every file its build reads) stands beside it, and a server whose print is the
+/// source's is run as it stands, never built again. Where the print moved, one hand-off builds it under
+/// the server's lock while every other waits, and the program it made is moved into place by one
+/// rename, its print written after; elsewhere it is the one installed there. Null, its refusal said,
+/// where neither stands.
+fn server_stands(own: string) -> string? {
+    let dir = dir_of(own)
+    let server = joined_path(dir, "avra-dev")
+    let source = joined_path(dir_of(dir), "packages/dev")
+    // LICENSED input.live_process: whether the dev server's source stands beside the compiler, read once at the hand-off
+    if !is_dir(source) {
+        // LICENSED input.live_process: an installed dev server stands where no source does, read once at the hand-off
+        if is_file(server) { return server }
+        eprintln(no_server_here(server))
+        return null
+    }
+    // LICENSED input.live_process: the server's print is what its build reads, read once at the hand-off
+    let print? = program_source_print(source) else {
+        eprintln(server_unbuilt(source, "its package could not be read"))
+        return null
+    }
+    let stamp = "${server}.source"
+    if stands_for(server, stamp, print) { return server }
+    // LICENSED input.live_process: the lock is the server's one builder, held for the build alone
+    let lock = match opened_for_append("${server}.lock") {
+        .Ok(l) -> l,
+        .Err(_) -> {
+            eprintln(server_unbuilt(source, "its lock could not be opened"))
+            return null
+        },
+    }
+    held_lock(lock)
+    let built = if stands_for(server, stamp, print) { server } else { built_server(own, source, server, stamp, print) }
+    let _ = lock.closed()
+    built
+}
+
+/// Whether the server at `server` stands for the source whose print is `print`: the print beside it.
+// LICENSED input.live_process: the server and its print, read at the hand-off
+fn stands_for(server: string, stamp: string, print: string) -> bool { is_file(server) && text_at(stamp) == print }
+
+/// Waits until `lock` is the server's one builder: another hand-off building it holds it until done.
+fn held_lock(lock: AppendFile) {
+    while !(lock.locked() catch true) { sleep(ms(100)) }
+}
+
+/// The server built from `source` by this process's own compiler, moved into place at `server` by one
+/// rename and its print written after; null, its refusal said, where it did not build.
+fn built_server(own: string, source: string, server: string, stamp: string, print: string) -> string? {
+    eprintln(server_building(source))
+    // LICENSED input.live_process: the compiler that builds the dev server is this process's own binary
+    let compiler = match tool(own) {
+        .Ok(c) -> c,
+        .Err(e) -> {
+            refused_by_host(e)
+            return null
+        },
+    }
+    // LICENSED input.live_process: the server's build is a program build, which reads through its own doors
+    let ran = (cmd(compiler, ["build", "--release", source]) with { env: inherited() }).outcome()
+    let built = match ran {
+        .Ok(o) -> match o.exit { .Clean -> true, .Code(_) or .Signal(_, _) -> false },
+        .Err(_) -> false,
+    }
+    if !built {
+        eprintln(
+            server_unbuilt(
+                source,
+                match ran { .Ok(o) -> o.out.stderr, .Err(_) -> "its build did not start" },
+            ),
+        )
+        return null
+    }
+    let moved = match renamed(joined_path(source, "src/main"), server) {
+        .Ok(_) -> true,
+        .Err(_) -> false,
+    }
+    if !moved {
+        eprintln(server_unbuilt(source, "the program it made did not move beside the compiler"))
+        return null
+    }
+    let _ = write_text(stamp, print)
+    server
+}
+
+/// Every signal this process is sent, sent on to the child.
+fn relaying(sent: Signals, child: Child) {
+    while true {
+        let s? = sent.next() else { return }
+        child.relayed(s)
+    }
+}
+
+// ── voices ──────────────────────────────────────────────────────
+
+fn no_server() -> string { "avra dev: the dev server stands beside the compiler's binary, which this one cannot find" }
+
+fn no_server_here(server: string) -> string { "avra dev: no dev server at ${server}, and no packages/dev beside the compiler to build it from" }
+
+fn server_building(source: string) -> string { "avra dev: building the dev server from ${source}, once" }
+
+fn server_unbuilt(source: string, words: string) -> string { "avra dev: the dev server did not build from ${source}: ${words}" }

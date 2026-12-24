@@ -1,0 +1,141 @@
+//! A program's packages' C, attacked: an import nothing calls links none of it, an edit to the C
+//! relinks, a package's C named like the runtime's is its own, two packages whose names differ by a
+//! separator keep their C apart, and every program answers the same evaluated and built. `avra_ran`,
+//! `binary_ran`, `clean_stdout` and `scratch_dir` are the neighbouring tests' own.
+use @std.io.{make_dirs, write_text}
+use @std.time.{stamp}
+
+/// A library `name` whose one C file `file` answers `c`, exporting `answer()` through it.
+fn c_library(name: string, symbol: string, file: string, c: string) -> string {
+    let root = "${scratch_dir()}/clink_${symbol}_${stamp()}"
+    let _ = make_dirs("${root}/src/c")
+    let _ = write_text(
+        "${root}/avra.toml",
+        "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n\n[lib]\nname = \"${symbol}\"\npath = \"src/lib.av\"\n\n[link]\nheaders = [\"src/c/${file}\"]\n",
+    )
+    let _ = write_text("${root}/src/c/${file}", c)
+    let _ = write_text(
+        "${root}/src/lib.av",
+        "extern fn ${symbol}_answer() -> int\nexport fn answer() -> int { ${symbol}_answer() }\nexport fn plain() -> int { 7 }\n",
+    )
+    root
+}
+
+/// C defining `<symbol>_answer` as `n`.
+fn answering(symbol: string, n: int) -> string { "#include <stdint.h>\nint64_t ${symbol}_answer(void) { return ${n}; }\n" }
+
+/// A program of one file, `main`, depending on each of `deps` by name and root.
+fn program_of(name: string, main: string, deps: List<List<string>>) -> string {
+    let root = "${scratch_dir()}/clink_${name}_${stamp()}"
+    let _ = make_dirs("${root}/src")
+    let rows = ["\"${d[0]}\" = { path = \"${d[1]}\" }" for d in deps].join("\n")
+    let _ = write_text(
+        "${root}/avra.toml",
+        "[package]\nname = \"${name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n${rows}\n",
+    )
+    let _ = write_text("${root}/src/main.av", main)
+    root
+}
+
+/// What the program at `root` printed built, absent where it did not build or run clean.
+fn built_said(root: string) -> string? {
+    if clean_stdout(avra_ran(["build", root])) == null { return null }
+    clean_stdout(binary_ran("${root}/src/main"))
+}
+
+/// What the program at `root` printed evaluated, absent where it did not run clean.
+fn run_said(root: string) -> string? { clean_stdout(avra_ran(["run", root])) }
+
+spec "packages' C — crossing the build" {
+    given "a library imported and never called, its C broken" {
+        then "the program builds, and links none of it" {
+            let lib = c_library("@zz/idle", "zzidle", "idle.c", "this is not C\n")
+            built_said(
+                program_of(
+                    "idle",
+                    "use @zz.idle.{plain}\nprintln(\"\${plain()}\")\n",
+                    [["@zz/idle", lib]],
+                ),
+            ) == "7\n"
+        }
+    }
+    given "a library whose C is edited between two builds" {
+        then "the second build answers the edit" {
+            let lib = c_library("@zz/edited", "zzedit", "edit.c", answering("zzedit", 42))
+            let root = program_of(
+                "edited",
+                "use @zz.edited.{answer}\nprintln(\"\${answer()}\")\n",
+                [["@zz/edited", lib]],
+            )
+            let first = built_said(root)
+            let _ = write_text("${lib}/src/c/edit.c", answering("zzedit", 43))
+            first == "42\n" && built_said(root) == "43\n"
+        }
+    }
+    given "a library touched with no change between two builds" {
+        then "the second build answers as the first" {
+            let lib = c_library("@zz/touched", "zztouch", "touch.c", answering("zztouch", 5))
+            let root = program_of(
+                "touched",
+                "use @zz.touched.{answer}\nprintln(\"\${answer()}\")\n",
+                [["@zz/touched", lib]],
+            )
+            let first = built_said(root)
+            let _ = write_text("${lib}/src/c/touch.c", answering("zztouch", 5))
+            first == "5\n" && built_said(root) == "5\n"
+        }
+    }
+}
+
+spec "packages' C — names against names" {
+    given "a library whose C file is named as the runtime's hot leaves" {
+        then "its C is its own, and answers" {
+            let lib = c_library("@zz/hot", "zzhot", "avra_hot.c", answering("zzhot", 11))
+            built_said(
+                program_of(
+                    "hot",
+                    "use @zz.hot.{answer}\nprintln(\"\${answer()}\")\n",
+                    [["@zz/hot", lib]],
+                ),
+            ) == "11\n"
+        }
+    }
+    given "two libraries whose names differ by an underscore alone" {
+        then "each answers its own C" {
+            let a = c_library("@zz/ab", "zzjoined", "a.c", answering("zzjoined", 1))
+            let b = c_library("@zz/a_b", "zzunder", "b.c", answering("zzunder", 2))
+            let main = "use @zz.ab.{answer as joined}\nuse @zz.a_b.{answer as under}\nprintln(\"\${joined()} \${under()}\")\n"
+            built_said(program_of("dashed", main, [["@zz/ab", a], ["@zz/a_b", b]])) == "1 2\n"
+        }
+    }
+}
+
+spec "packages' C — the two engines" {
+    given "a program calling a library's C" {
+        then "it answers the same evaluated and built" {
+            let lib = c_library("@zz/both", "zzboth", "both.c", answering("zzboth", 9))
+            let root = program_of(
+                "both",
+                "use @zz.both.{answer}\nprintln(\"\${answer()}\")\n",
+                [["@zz/both", lib]],
+            )
+            run_said(root) == "9\n" && built_said(root) == "9\n"
+        }
+    }
+    given "a program calling a library whose C does not compile" {
+        then "both engines refuse it, neither answers" {
+            let lib = c_library(
+                "@zz/broken",
+                "zzbroke",
+                "broke.c",
+                "int64_t zzbroke_answer(void) { return }\n",
+            )
+            let root = program_of(
+                "broken",
+                "use @zz.broken.{answer}\nprintln(\"\${answer()}\")\n",
+                [["@zz/broken", lib]],
+            )
+            run_said(root) == null && built_said(root) == null
+        }
+    }
+}

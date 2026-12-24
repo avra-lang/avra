@@ -1,0 +1,63 @@
+// What to fix first: the families ranked by waste and by time, after each edit, over every program.
+use @std.engine.work.{EngineWork, EngineWorkDone}
+use measure.ranked.{RankedBuild, families_after, fix_first}
+use runs.edit.{WispEdit}
+
+/// A build of `program` after `edit` whose record holds `work`.
+fn built(_program: string, edit: WispEdit, work: List<EngineWork>) -> RankedBuild {
+    RankedBuild {
+        edit: edit,
+        done: EngineWorkDone { work: work, instructions: null, peak_octets: 0 },
+    }
+}
+
+/// Two programs built after a body: `typed` wastes most over both, `lowered` takes most time.
+fn runs() -> List<RankedBuild> {
+    [
+        built(
+            "small",
+            .Body,
+            [
+                EngineWork { of: "a:typed", recomputed: 2, computed_same: 3, micros: 100 },
+                EngineWork { of: "a:lowered", micros: 9000 },
+            ],
+        ),
+        built(
+            "text",
+            .Body,
+            [
+                EngineWork { of: "a:typed", computed_same: 4, micros: 100 },
+                EngineWork { of: "a:parsed", recomputed: 1, micros: 50 },
+            ],
+        ),
+        built("small", .Nothing, [EngineWork { of: "a:parsed", recomputed: 50 }]),
+    ]
+}
+
+spec "what to fix first" {
+    then "a family's waste and time are summed over the programs built after one edit" {
+        let typed = families_after(runs(), .Body).find(it.family == "typed")
+        typed?.wasted == 9 && typed?.micros == 200
+    }
+    then "after each edit, the most wasted comes first and the slowest heads the time list" {
+        let told = fix_first(runs())
+        let body = told
+            .substring(told.index_of("after body changed: most wasted") ?? 0, told.length)
+        body.index_of("typed") ?? 0 < body.index_of("parsed") ?? 0 &&
+            told.contains("after nothing changed: most wasted") &&
+            told.contains("lowered")
+    }
+    then "an edit after which nothing was wasted says so" {
+        fix_first([built("small", .Comment, [EngineWork { of: "a:parsed", micros: 5 }])])
+            .contains("after comment added: most wasted, none")
+    }
+    then "a planted family that wastes more after an edit moves to the head of its list" {
+        let more = runs()
+            .concat([built("small", .Body, [EngineWork { of: "a:resolved", recomputed: 40 }])])
+        let told = fix_first(more)
+        let head = told
+            .substring((told.index_of("after body changed: most wasted") ?? 0) + 32, told.length)
+            .trim()
+        head.starts_with("resolved")
+    }
+}

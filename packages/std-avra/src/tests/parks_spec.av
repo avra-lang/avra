@@ -1,0 +1,96 @@
+// What parks, over calls graphs built by hand, asked through an engine as the package asks it: a body parks where it
+// calls a row that waits or a value of fn type, or a definition that parks — through any cycle, whichever is asked first.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.store.{memory_store}
+use @std.syntax.{head_named}
+use @std.test.{same}
+use @std.text.{parse_int}
+use items.{AvraSymbol}
+use features.ctxs.parks.{AvraBodyCalls, AvraReach, body_reaches, parks_here}
+
+@Encoded
+type Parked = { yes: bool }
+
+/// The definition numbered `i` of a graph, as a reach.
+fn at(i: int) -> AvraReach { AvraReach { symbol: AvraSymbol { head: head_named("${i}") }, package: "p" } }
+
+/// A definition's own calls: the definitions `defs`, the runtime rows `rows`, a value of fn type where `closure`.
+fn calls(defs: List<int>, rows: List<string> = [], closure: bool = false) -> AvraBodyCalls {
+    AvraBodyCalls { defined: defs.map(at), rows: rows, closure: closure }
+}
+
+fn parks_question(i: int) -> EngineAsk { EngineQuestion { query: "parks", arguments: "${i}".bytes() }.keyed() }
+
+/// Each definition of `graph`, asked in `order`, answered: `parks` or `-`, in definition order.
+fn shown(graph: List<AvraBodyCalls>, order: List<int> = []) -> string {
+    let e = Engine
+        .opened(
+            memory_store(),
+            [
+                EngineDefinition {
+                    query: "parks",
+                    body_print: code_print("1"),
+                    input: false,
+                    run: (e, a) -> Parked {
+                        yes: body_reaches(
+                            graph[parse_int(a.text() ?? "") ?? 0],
+                            parks_here,
+                            (r) -> Parked
+                                .from_saved(e.asked(parks_question(parse_int(r.symbol.spelled()) ?? 0)))!
+                                .yes,
+                        ),
+                    }
+                        .saved(),
+                    cycle: (_e, _a) -> Parked { yes: false }.saved(),
+                    fixpoint: true,
+                },
+            ],
+        )
+    for i in order { let _ = e.asked(parks_question(i)) }
+    [if Parked.from_saved(e.asked(parks_question(i)))!.yes { "parks" } else { "-" } for i in 0..graph.length]
+        .join(" ")
+}
+
+spec "parks — a body's own calls" {
+    then "a leaf, and a body calling rows that do not wait, park nowhere" {
+        same(shown([calls([]), calls([], ["avra_array_len", "avra_array_get"])]), "- -")
+    }
+    then "a body calling a row that waits parks, and so does its caller" {
+        same(shown([calls([], ["avra_task_join"]), calls([0]), calls([])]), "parks parks -")
+    }
+    then "a body calling a value of fn type parks, and so does its caller" {
+        same(
+            shown([calls([], [], true), calls([0]), calls([], ["avra_array_len"])]),
+            "parks parks -",
+        )
+    }
+}
+
+spec "parks — through cycles" {
+    then "mutual recursion with one parker parks together, and a caller of the cycle parks, whichever is asked first" {
+        let graph = [calls([1]), calls([0], ["avra_task_join"]), calls([0])]
+        same(
+            "${shown(graph)} | ${shown(graph, [1])} | ${shown(graph, [2])}",
+            "parks parks parks | parks parks parks | parks parks parks",
+        )
+    }
+    then "a cycle with no parker, and a fn calling itself, park nowhere" {
+        same(shown([calls([1]), calls([0]), calls([2], ["avra_array_len"])]), "- - -")
+    }
+    then "a cycle calling a parker below it parks, as does the parker's other caller" {
+        let graph = [
+            calls([1, 2]),
+            calls([0]),
+            calls([], ["avra_task_join"]),
+            calls([2]),
+            calls([]),
+        ]
+        same(
+            "${shown(graph)} | ${shown(graph, [1])}",
+            "parks parks parks parks - | parks parks parks parks -",
+        )
+    }
+}

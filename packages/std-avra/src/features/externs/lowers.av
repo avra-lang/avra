@@ -1,0 +1,73 @@
+//! EXTERNS' LOWERING: a `Handle<R>` crosses to C as the word C knows it by. One handed over is read out of its box, and
+//! one answered is boxed with the code that closes it, so its last reference, or `close()`, releases it once.
+//!
+//! COST: a call that names no handle asks its signature's types and emits what it did. A handle handed over is one call
+//! of the runtime; one answered is one, and a unit of its closer where it is written.
+use @std.ir.{Ins, Layout, Reg}
+use @std.syntax.{FN, NULLABLE, SyntaxType, head_named, made_type}
+use features.externs.resources.{AvraResource, handled}
+use layouts.{WIDTHS, avra_answer, avra_layout, avra_seats, avra_unmarked}
+use lowers.{AvraLowering, host_row_of}
+
+export impl AvraLowering {
+    /// The resource a `Handle<R>` of type `t` holds: none for any other type.
+    fn resource(t: SyntaxType) -> AvraResource? {
+        let head? = handled(t)?.head() else { return null }
+        self.declared.first(head, it.type_marks.resource != null)?.type_marks?.resource
+    }
+
+    /// `t` as C knows it: a handle as what its closer takes, a fn by each of its seats and its answer.
+    fn known_to_c(t: SyntaxType) -> SyntaxType {
+        if t.head() == FN { return made_type(FN, t.args().map((a) -> self.resource(avra_unmarked(a))?.takes ?? a)) }
+        self.resource(t)?.takes ?? t
+    }
+
+    /// The host's fn `row` of type `t` called at `e` with `xs`, answering in layout `l`: each handle among them handed over
+    /// as C knows it, and one it answers boxed.
+    fn host_called(e: int, row: string, t: SyntaxType, xs: List<Reg>, l: Layout) -> Reg? {
+        let seats = avra_seats(t)
+        let given = [self.handed_c(x, seats.get(i)) for i, x in xs]
+        let answer? = avra_answer(t) else { return self.row_called(row, given, l) }
+        let r? = self.resource(answer) else { return self.row_called(row, given, l) }
+        let known? = self.lies(r.takes) else { return self.unlaid_at(e, r.takes) }
+        let raw = self.minted(known, (v) -> Ins.CallRt(v, row, given))
+        let closer = self.spelled_const(r.closer)
+        let code = self.closer_code(e, r, known)
+        let name = self.spelled_const(r.name)
+        let absent = self.word(if answer.head() == NULLABLE && known is .Bare { 1 } else { 0 })
+        self
+            .minted(l, (v) -> Ins.CallRt(v, "avra_handle_opened", [raw, closer, code, name, absent]))
+    }
+
+    /// How a value C knows as `t` lies here: a width as the type it carries.
+    fn lies(t: SyntaxType) -> Layout? {
+        let w = WIDTHS.get(t.head()?.plain() ?? "")
+        avra_layout(if w == null { t } else { made_type(head_named(w!.carries)) }, self.laying)
+    }
+
+    /// `x` as C reads it in a seat of type `t`: what a handle's resource answered, else itself.
+    fn handed_c(x: Reg, t: SyntaxType?) -> Reg {
+        if t == null { return x }
+        let r? = self.resource(avra_unmarked(t!)) else { return x }
+        let known? = self.lies(r.takes) else { return x }
+        self.minted(known, (v) -> Ins.CallRt(v, "avra_handle_raw", [x]))
+    }
+
+    /// The address of the code that closes what the call at `e` opens: a unit taking a word it reads nothing of, then what
+    /// C answered, laid out `known`, and calling `r`'s closer with it.
+    fn closer_code(e: int, r: AvraResource, known: Layout) -> Reg {
+        let code = self.lambda_at(self.definer, e)
+        if self.first_filed(code) {
+            let body = self.fresh() with { definer: code, me: null }
+            let _ = body.seated(Layout.Word)
+            let raw = body.seated(known)
+            let row = host_row_of(r.closer, made_type(FN, [r.takes, r.answers]), self.laying)
+            if row != null { body.hosted.push(row!) }
+            body.ins.push(Ins.CallRtVoid(r.closer, [raw]))
+            let back = body.nothing()
+            body.ins.push(Ins.RetVal(back))
+            self.units.push(body.unit(code, [Layout.Word, known], Layout.Void))
+        }
+        self.minted(Layout.Word, (v) -> Ins.FnAddr(v, code.spelled()))
+    }
+}

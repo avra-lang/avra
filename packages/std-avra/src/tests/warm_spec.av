@@ -1,0 +1,57 @@
+// A warm edit: one fn's body changed in a package already built works out that definition again and nothing else —
+// its signature reads as it did, so no definition that reads it is asked anew.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use @std.time.{now_ms}
+use package.{AvraSources}
+
+/// Three fns, a type and an entry that calls each fn.
+const TEXT: string = "type P = { n: int }\n\nfn a(p: P) -> int { p.n + 1 }\n\nfn b(x: int) -> int { a(P { n: x }) * 2 }\n\nfn c(x: int) -> int { b(x) - a(P { n: x }) }\n\nlet v = c(3)\n"
+
+/// What the program `app` builds refuses, its entry's text written as `text`.
+fn refused_with(text: string) -> string {
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), text)
+    APP.program("src/main.av").refused.map(it.voice.said).join(" / ")
+}
+
+/// Each question worked out by `act`, by its name, in order — and how long it took, printed.
+fn worked_by(what: string, act: fn() -> string) -> List<string> {
+    let before = ctx.engine.worked().length
+    let started = now_ms()
+    let refused = act()
+    println(
+        "${what}: ${now_ms() - started} ms${if refused == "" { "" } else { ", refused: ${refused}" }}",
+    )
+    ctx.engine.worked().drop(before).map((w) -> w.split(".").last()!)
+}
+
+spec "a warm edit" {
+    then "an edit inside one fn's body parses that one item, never the whole file, and lowers that one definition" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        let _cold = worked_by("cold build", () -> refused_with(TEXT))
+        let warm = worked_by(
+            "warm edit of `b`'s body",
+            () -> refused_with(TEXT.replace("* 2", "* 3")),
+        )
+        same(
+            "${warm.filter(it == "item_tree").length} item(s) parsed, ${warm.filter(it == "tree" || it == "head_tree").length} file(s) parsed, ${warm.filter(it == "piece").length} piece(s)",
+            "1 item(s) parsed, 0 file(s) parsed, 1 piece(s)",
+        )
+    }
+    then "an edit to one fn's signature lowers again that fn and each definition that calls it, and no other" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+        let _cold = worked_by("cold build", () -> refused_with(TEXT))
+        let warm = worked_by(
+            "warm edit of `a`'s signature",
+            () -> refused_with(
+                TEXT.replace("fn a(p: P) -> int { p.n + 1 }", "fn a(q: P) -> int { q.n + 1 }"),
+            ),
+        )
+        same("${warm.filter(it == "piece").length} piece(s)", "3 piece(s)")
+    }
+}

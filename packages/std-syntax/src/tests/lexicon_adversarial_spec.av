@@ -1,0 +1,80 @@
+// Attacks on a lexer that skips runs: every way a run can end — at a byte that leaves it, at an escape, at the end of
+// the input — read token by token.
+use @std.test.{facts, same}
+use parser.{SyntaxParser}
+use pattern.{quoted, run, whitespace}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+
+syntax Lx {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token text { pattern: quoted("\"") }
+    token number { pattern: run("0123456789", "0123456789") }
+    rule items { shape: shape { (text | number)* } }
+}
+
+const LX: SyntaxParser = Lx.compiled()
+
+/// `source`'s tokens, each its kind and its text.
+fn tokens(source: string) -> string {
+    let lexed = LX.lexicon.lexed(source)
+    [LX.lexicon.names[lexed.kinds[i]] +
+        ":" +
+        source.substring(if i == 0 { 0 } else { lexed.ends[i - 1] }, lexed.ends[i]) for i in 0..lexed.kinds.length]
+        .join(" ")
+}
+
+/// `n` copies of `s`.
+fn times(s: string, n: int) -> string { [s for _i in 0..n].join("") }
+
+spec "syntax lexer runs — attacks" {
+    given "a run ends" {
+        then "at the byte that leaves it" {
+            same(
+                tokens(times("7", 100) + " " + times("8", 50)),
+                "number:${times("7", 100)} space:  number:${times("8", 50)}",
+            )
+        }
+        then "at the end of the input, accepted" {
+            same(tokens(times("9", 300)), "number:${times("9", 300)}")
+        }
+        then "at an escape inside a string, which goes on past it" {
+            let body = times("a", 80) + "\\\"" + times("b", 80)
+            same(tokens("\"" + body + "\""), "text:\"${body}\"")
+        }
+        then "at the end of the input inside an unclosed string: an unknown byte, then each byte unknown" {
+            let rest = times("c", 64)
+            same(tokens("\"" + rest), "unknown:\" " + ["unknown:c" for _i in 0..64].join(" "))
+        }
+    }
+    given "hostile input" {
+        then "strings that never close, each opened inside the last, lex in linear time" {
+            let hostile = times("\"\\", 20000)
+            let lexed = LX.lexicon.lexed(hostile)
+            facts(
+                {
+                    "every byte its own token": lexed.kinds.length == 40000,
+                    "prints back": lexed.ends.last() == hostile.length,
+                },
+            )
+        }
+    }
+    given "degenerate inputs" {
+        then "nothing, and one byte" {
+            facts(
+                {
+                    "empty": tokens("") == "",
+                    "one": tokens("5") == "number:5",
+                    "one space": tokens(" ") == "space: ",
+                },
+            )
+        }
+        then "runs of trivia between every token" {
+            same(
+                tokens(times(" ", 40) + "1" + times("\n", 40) + "2"),
+                "space:${times(" ", 40)} number:1 space:${times("\n", 40)} number:2",
+            )
+        }
+    }
+}

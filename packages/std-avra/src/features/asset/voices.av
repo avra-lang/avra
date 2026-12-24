@@ -1,0 +1,133 @@
+//! ASSET'S VOICES: the laws an `asset`, a `provided` and an `embed` hold, each a row.
+use @std.engine.files.{EngineFileFault, EngineFileState}
+use items.{voice_kind}
+use voices.{AvraVoiceRow, voice}
+
+/// An asset's kind is written: a file's octets do not choose it.
+@voice
+export const ASSET_UNPINNED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.unpinned"),
+    law: "an asset names its kind — the file's octets do not choose it",
+    help: "write the kind after the name — `asset \${name}: Picture = \"…\"`",
+    witness: "asset logo = \"art/logo.svg\"\n",
+    golden: "witness.av:1:1: error[asset.unpinned]: an asset names its kind — the file's octets do not choose it\n   |\n 1 | asset logo = \"art/logo.svg\"\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: write the kind after the name — `asset logo: Picture = \"…\"`",
+}
+
+/// An asset's kind reads the file: it declares a `static fn provide`, as `Provider` asks.
+@voice
+export const ASSET_UNPROVIDED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.unprovided"),
+    law: "`\${kind}` reads no file — it declares no `static fn provide`",
+    help: "implement `@std/meta`'s `Provider` for `\${kind}`, or name a kind that does",
+    witness: "type K = { n: int }\nasset logo: K = \"art/logo.svg\"\n",
+    golden: "witness.av:2:1: error[asset.unprovided]: `K` reads no file — it declares no `static fn provide`\n   |\n 2 | asset logo: K = \"art/logo.svg\"\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: implement `@std/meta`'s `Provider` for `K`, or name a kind that does",
+}
+
+/// An asset's file stands in its package, named from the package's root.
+@voice
+export const ASSET_MISSING: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.missing"),
+    law: "`\${word}` finds no `\${rel}` at this package's root",
+    help: "an asset's path is read from the package's root, where `avra.toml` stands",
+    witness: "type K = { n: int }\nimpl K {\n    static fn provide(_path: string, octets: Bytes, _digest: string) -> K? { K { n: octets.length } }\n}\nasset logo: K = \"art/none.svg\"\nlet n = logo.n\n",
+    golden: "witness.av:5:1: error[asset.missing]: `asset` finds no `art/none.svg` at this package's root\n   |\n 5 | asset logo: K = \"art/none.svg\"\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: an asset's path is read from the package's root, where `avra.toml` stands",
+    witness_beside: {"@w/beside": "export type Unread = { n: int }\n"},
+}
+
+/// A file read as the program is built is named in the source: its path is a literal.
+@voice
+export const ASSET_COMPUTED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.computed"),
+    law: "`\${word}` reads a file named in the source — its path is a literal",
+    help: "name the file directly, as a string literal",
+    witness: "use @std.meta.{provided}\ntype K = { n: int }\nimpl K {\n    static fn provide(_path: string, octets: Bytes, _digest: string) -> K? { K { n: octets.length } }\n}\nlet at = \"art/logo.svg\"\nlet n = provided<K>(at).n\n",
+    golden: "witness.av:7:20: error[asset.computed]: `provided` reads a file named in the source — its path is a literal\n   |\n 7 | let n = provided<K>(at).n\n   |                    ^^^^\n  = help: name the file directly, as a string literal",
+    witness_beside: {
+        "@std.meta": "export trait Provider {\n    static fn provide(path: string, octets: Bytes, digest: string) -> Self?\n}\nexport fn provided<T>(path: string) -> T { provided<T>(path) }\n",
+    },
+}
+
+/// An asset reads inside its own package.
+@voice
+export const ASSET_OUTSIDE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.outside"),
+    law: "`\${word}` reads inside its own package — `\${rel}` names a file outside it",
+    help: "keep the file in this package, below its root",
+    witness: "type K = { n: int }\nimpl K {\n    static fn provide(_path: string, octets: Bytes, _digest: string) -> K? { K { n: octets.length } }\n}\nasset logo: K = \"../logo.svg\"\n",
+    golden: "witness.av:5:1: error[asset.outside]: `asset` reads inside its own package — `../logo.svg` names a file outside it\n   |\n 5 | asset logo: K = \"../logo.svg\"\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = help: keep the file in this package, below its root",
+}
+
+/// An `embed` reads inside its own package, or under one it names.
+@voice
+export const EMBED_OUTSIDE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.embed_outside"),
+    law: "`embed` reads inside its own package — `\${rel}` names a file outside it",
+    help: "keep the file in this package, or name a dependency's by its package — `embed(\"@scope/name/path\")`",
+    witness: "use @std.meta.{embed}\n\nconst T: string = embed(\"../../x.txt\")\n",
+    golden: "p/src/main.av:3:24: error[asset.embed_outside]: `embed` reads inside its own package — `../../x.txt` names a file outside it\n   |\n 3 | const T: string = embed(\"../../x.txt\")\n   |                        ^^^^^^^^^^^^^^^\n  = help: keep the file in this package, or name a dependency's by its package — `embed(\"@scope/name/path\")`",
+    witness_entry: "src/main.av",
+    witness_beside: {"@std.meta": "export fn embed(path: string) -> string { path }\n"},
+}
+
+/// An `embed` reads a package only where the manifest names it.
+@voice
+export const EMBED_UNDECLARED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.embed_undeclared"),
+    law: "`embed` reads `\${key}` as a package, and this package does not depend on it",
+    help: "a directory of this package that is named so is `./\${rel}`; a package's file needs the package in `[dependencies]`",
+    witness: "use @std.meta.{embed}\n\nconst T: string = embed(\"@acme/lib/x.txt\")\n",
+    golden: "p/src/main.av:3:24: error[asset.embed_undeclared]: `embed` reads `@acme/lib` as a package, and this package does not depend on it\n   |\n 3 | const T: string = embed(\"@acme/lib/x.txt\")\n   |                        ^^^^^^^^^^^^^^^^^^^\n  = help: a directory of this package that is named so is `./@acme/lib/x.txt`; a package's file needs the package in `[dependencies]`",
+    witness_entry: "src/main.av",
+    witness_beside: {"@std.meta": "export fn embed(path: string) -> string { path }\n"},
+}
+
+/// An `embed` names a file that stands beside its source.
+@voice
+export const EMBED_MISSING: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.embed_missing"),
+    law: "`embed` finds no `\${rel}` beside this source file",
+    help: "the path is read from this file's own directory",
+    witness: "use @std.meta.{embed}\n\nconst T: string = embed(\"none.txt\")\n",
+    golden: "p/src/main.av:3:24: error[asset.embed_missing]: `embed` finds no `none.txt` beside this source file\n   |\n 3 | const T: string = embed(\"none.txt\")\n   |                        ^^^^^^^^^^^^\n  = help: the path is read from this file's own directory",
+    witness_entry: "src/main.av",
+    witness_beside: {"@std.meta": "export fn embed(path: string) -> string { path }\n"},
+}
+
+/// An `embed` answers text.
+@voice
+export const EMBED_NOT_TEXT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.embed_not_text"),
+    law: "`embed` answers text, and `\${rel}` is not UTF-8 — byte \${at}",
+    help: "embed a UTF-8 file, or read the octets with `provided`",
+    witness: "use @std.meta.{embed}\n\nconst T: string = embed(\"x.bin\")\n",
+    golden: "p/src/main.av:3:24: error[asset.embed_not_text]: `embed` answers text, and `x.bin` is not UTF-8 — byte 2\n   |\n 3 | const T: string = embed(\"x.bin\")\n   |                        ^^^^^^^^^\n  = help: embed a UTF-8 file, or read the octets with `provided`",
+    witness_entry: "src/main.av",
+    witness_states: {"src/x.bin": EngineFileState { fault: EngineFileFault.NotText(2) }},
+    witness_beside: {"@std.meta": "export fn embed(path: string) -> string { path }\n"},
+}
+
+/// A file taken in is reached through no link, which can lead out of its package.
+@voice
+export const ASSET_LINKED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.linked"),
+    law: "`\${word}` follows no link — one stands on the way to `\${rel}`",
+    help: "name the file itself: a link can lead out of the package",
+    witness: "use @std.meta.{embed}\n\nconst T: string = embed(\"x.txt\")\n",
+    golden: "p/src/main.av:3:24: error[asset.linked]: `embed` follows no link — one stands on the way to `x.txt`\n   |\n 3 | const T: string = embed(\"x.txt\")\n   |                        ^^^^^^^^^\n  = help: name the file itself: a link can lead out of the package",
+    witness_entry: "src/main.av",
+    witness_states: {"src/x.txt": EngineFileState { linked: true }},
+    witness_beside: {"@std.meta": "export fn embed(path: string) -> string { path }\n"},
+}
+
+/// A file taken in is one the machine lets the build read.
+@voice
+export const ASSET_REFUSED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("asset.refused"),
+    law: "`\${word}` can't read `\${rel}` — \${why}",
+    help: "the build reads this file as it reads its sources: name a file, and give it a mode the build can read",
+    witness: "use @std.meta.{embed}\n\nconst T: string = embed(\"x.txt\")\n",
+    golden: "p/src/main.av:3:24: error[asset.refused]: `embed` can't read `x.txt` — permission denied\n   |\n 3 | const T: string = embed(\"x.txt\")\n   |                        ^^^^^^^^^\n  = help: the build reads this file as it reads its sources: name a file, and give it a mode the build can read",
+    witness_entry: "src/main.av",
+    witness_states: {"src/x.txt": EngineFileState { fault: EngineFileFault.Refused("permission denied") }},
+    witness_beside: {"@std.meta": "export fn embed(path: string) -> string { path }\n"},
+}

@@ -1,0 +1,124 @@
+// A rule without some of its parts, attacked: a cut naming nothing, a cut leaving nothing, a cut part inside
+// delimiters, a cut through a recursive rule, restrictions within restrictions.
+use @std.test.{facts, same}
+use parser.{SyntaxParser, parser_of}
+use pattern.{run, whitespace}
+use shape.{SyntaxShape, choice, fold, left, lit, ref, seq, shape, without}
+use syntax.{rule, syntax, token}
+
+syntax Cut {
+    start: items
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule items { shape: shape { item* } }
+    rule item { shape: shape { "if" (e - trail) block | "while" ((e - trail) - call) block | "do" "(" (e - call) ")" | e } }
+    rule e { shape: shape { word (trail | call)* | "(" e ")" | "-" e | "<" (e - call) ">" } }
+    rule trail { shape: shape { "{" word "}" } }
+    rule call { shape: shape { "[" e "]" } }
+    rule block { shape: shape { "{" item* "}" } }
+}
+
+/// A head that may not take a trailing block — nor, under `while`, a call — though inside parentheses both stand.
+const CUT: SyntaxParser = Cut.compiled()
+
+/// The parser over JSON's tokens of `shapes`, starting at `pair`, or why it was refused.
+fn refused(names: List<string>, shapes: List<SyntaxShape>) -> string {
+    match parser_of(JSON.lexicon, names, shapes, "pair") { .Ok(_) -> "made", .Err(e) -> e }
+}
+
+spec "restriction — refused where it says nothing true" {
+    then "a cut naming no token or rule" {
+        same(
+            refused(["pair"], [without(lit("true"), ["nosuch"])]),
+            "`- nosuch` cuts a name no token or rule has",
+        )
+    }
+    then "a cut that leaves nothing to match" {
+        same(
+            refused(["pair", "v"], [without(SyntaxShape.Ref("v"), ["v"]), lit("true")]),
+            "`v - v` leaves nothing to match",
+        )
+    }
+}
+
+spec "restriction — where it reaches and where it does not" {
+    then "inside parentheses the cut part stands again" {
+        same(
+            CUT.shown(CUT.parsed("if (x { y }) { z }")),
+            "(items (item if (e ( (e x (trail { y })) )) (block { (item (e z)) })))",
+        )
+    }
+    then "through a recursive rule: a prefix operator's operand is cut too" {
+        same(
+            CUT.shown(CUT.parsed("if - x { y }")),
+            "(items (item if (e - (e x)) (block { (item (e y)) })))",
+        )
+    }
+    then "restrictions within restrictions cut both: a call stands in an `if` head and not in a `while` head" {
+        facts(
+            {
+                "if": !CUT.parsed("if x [ y ] { z }").broken(),
+                "while": CUT.parsed("while x [ y ] { z }").broken(),
+            },
+        )
+    }
+    then "the language still fuzzes clean" {
+        same("${CUT.fuzzed(100).failures.length} failed", "0 failed")
+    }
+}
+
+spec "restriction — written inside delimiters" {
+    then "is read inside a copy too: a call is cut inside `< … >` in an `if` head" {
+        facts(
+            {
+                "bare": !CUT.parsed("if < x > { z }").broken(),
+                "called": CUT.parsed("if < x [ y ] > { z }").broken(),
+            },
+        )
+    }
+    then "is read there too: a call is cut inside `do ( … )`" {
+        facts(
+            {
+                "bare": !CUT.parsed("do ( x )").broken(),
+                "called": CUT.parsed("do ( x [ y ] )").broken(),
+            },
+        )
+    }
+}
+
+syntax Folded {
+    start: s
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule s { shape: shape { "if" (e - trail) "{" "}" } }
+    rule e { shape: fold(ref(atom), [left(["+"]), left(["*"])]) }
+    rule atom { shape: shape { word trail? } }
+    rule trail { shape: shape { "{" word "}" } }
+}
+
+spec "restriction — a fold inside a copy" {
+    then "makes nodes of the rule written at every tier, never of its copy" {
+        let t = Folded.compiled().parsed("if a + b * c { }")
+        let folded = (0..t.count()).find((e) -> t.text_of(e) == "b * c" && t.rule_of(e) != null)!
+        same("${t.broken()} ${Folded.rules[t.rule_of(folded)!].name}", "false e")
+    }
+}
+
+syntax Cells {
+    start: rows
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule rows { shape: shape { (e - "|") % "|" } }
+    rule e { shape: fold(ref(atom), [left(["|"]), left(["+"])]) }
+    rule atom { shape: shape { word | "(" e ")" } }
+}
+
+spec "restriction — an operator cut from a fold" {
+    then "a cell stops at the separator its operator shares, and stands whole again inside parentheses" {
+        let t = Cells.compiled().parsed("a + b | c | (d | e)")
+        same(
+            "${t.broken()} ${[e for e in 0..t.count() if t.rule_of(e) == 1].map(t.text_of).join(" ; ")}",
+            "false a + b ; c ; d | e ; (d | e)",
+        )
+    }
+}

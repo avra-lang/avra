@@ -1,0 +1,321 @@
+// A named instance of a component: a value of the component's type, made of its settings — at a file's top a body of
+// its own read as a const is, inside a body bound to its name as a `let` binds.
+use @std.test.{same}
+use lowers.{avra_lowered}
+use @std.ir.{Ins}
+
+/// A component of one field and one defaulted, with a method.
+const BOX: string = "export component box {\n    n: int\n    m: int = 2\n}\n\nimpl box {\n    fn twice() -> int { self.n * 2 }\n}\n"
+
+/// What the program whose entry is `entry`, over the real prelude, `@q.box` declaring `beside` and `@q.made` declaring
+/// `made`, lowers and refuses: each unit by its symbol, then each refusal.
+fn instanced(entry: string, beside: string = BOX, made: string = "") -> string {
+    let b = prelude_built(entry, {"@q.box": beside, "@q.made": made})
+    "${b.units.map(it.symbol.spelled()).filter(it.starts_with("k") || it.starts_with("f")).join(" ")} — ${b.refused.map(it.voice.said).join(" / ")}"
+}
+
+spec "instances — a named instance at a file's top" {
+    then "is read by a fn of its own file, as a const is: its fields, its defaults, its methods" {
+        same(
+            instanced(
+                "${BOX}\nexport box k { n: 1 }\n\nfn f() -> int { k.n + k.m + k.twice() }\n\nlet v = f()\n",
+                "",
+            ),
+            "f@p/ k@p/ — ",
+        )
+    }
+    then "is read across packages by its name" {
+        same(
+            instanced(
+                "use @q.box.{k}\n\nlet v = k.n + k.twice()\n",
+                "${BOX}\nexport box k { n: 3 }\n",
+            ),
+            "k@@q.box/ — ",
+        )
+    }
+    then "an unexported one is read by the program's statements, as a const is" {
+        same(
+            instanced("${BOX}\nbox k { n: 1 }\n\nlet v = k.n + k.m + k.twice()\n", ""),
+            "k@p/ — ",
+        )
+    }
+}
+
+spec "instances — a named instance inside a body" {
+    then "is bound to its name, read after it" {
+        same(
+            instanced(
+                "${BOX}\nfn f() -> int {\n    box k { n: 1 }\n    k.n + k.m\n}\n\nlet v = f()\n",
+                "",
+            ),
+            "f@p/ — ",
+        )
+    }
+}
+
+spec "instances — a component's own fns" {
+    then "are its methods, called on an instance, `self` the instance" {
+        same(
+            prelude_built(
+                "export component box {\n    n: int\n    fn thrice() -> int { self.n * 3 }\n}\n\nexport box k { n: 1 }\n\nlet v = k.thrice()\n",
+            )
+                .units
+                .map(it.symbol.spelled())
+                .filter(it.contains("::"))
+                .join(" "),
+            "box@p/::thrice",
+        )
+    }
+    then "and lower clean" {
+        same(
+            prelude_refused(
+                "export component box {\n    n: int\n    fn thrice() -> int { self.n * 3 }\n}\n\nexport box k { n: 1 }\n\nlet v = k.thrice()\n",
+            ),
+            "",
+        )
+    }
+}
+
+/// What `text`, a file alone, lowers to: each text it makes, in order, then each refusal.
+fn lowered_alone(text: string) -> string {
+    let l = avra_lowered(text)
+    [s for i in l.units.flat_map(it.ins).concat(l.ins) for s in made_text(i)]
+        .concat(l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said))
+        .join(" | ")
+}
+
+/// The text a step makes, quoted; nothing for any other step.
+fn made_text(i: Ins) -> List<string> {
+    match i { .ConstStr(_d, t) -> ["\"${t}\""], rest -> [] }
+}
+
+/// A component with a `name`, and one holding a list of them that only its block's children fill.
+const TOKS: string = "component tok {\n    name: string\n    n: int = 0\n}\n\ncomponent lang {\n    name: string\n    toks: List<tok>\n}\n\n"
+
+spec "instances — a named instance's own name" {
+    then "fills its component's `name` where no setting does" {
+        same(
+            lowered_alone("${TOKS}fn f() -> string {\n    tok a { n: 1 }\n    a.name\n}\n\nf()\n"),
+            "\"a\"",
+        )
+    }
+    then "gives way to a setting that names it" {
+        same(
+            lowered_alone(
+                "${TOKS}fn f() -> string {\n    tok a { name: \"z\" }\n    a.name\n}\n\nf()\n",
+            ),
+            "\"z\"",
+        )
+    }
+}
+
+spec "instances — a block's child instances" {
+    then "fill the list their component is the element of, in the order written" {
+        same(
+            lowered_alone(
+                "${TOKS}fn f() -> lang {\n    lang l {\n        tok a { n: 1 }\n        tok b {}\n    }\n    l\n}\n\nf()\n",
+            ),
+            "\"a\" | \"b\" | \"l\"",
+        )
+    }
+    then "a named instance listed by its name fills the list its type is the element of" {
+        same(
+            lowered_alone(
+                "${TOKS}tok a { n: 1 }\n\nlang l { a }\n\nl\n",
+            ),
+            "\"const a\" | \"a\" | \"const l\" | \"const a\" | \"l\" | \"const l\"",
+        )
+    }
+    then "an unexported top-level one is filled by a sibling's settings written by name" {
+        same(
+            built_refused("${TOKS}tok a { n: 1 }\n\nlang l {\n    a\n}\n\nlet v = l\n"),
+            "",
+        )
+    }
+    then "stand in no list of a component that holds none of them" {
+        same(
+            lowered_alone(
+                "${TOKS}fn f() -> tok {\n    tok t {\n        tok u {}\n    }\n    t\n}\n\nf()\n",
+            ),
+            "\"u\" | `tok` stands in no list of `tok` — a child instance fills the list its type is the element of",
+        )
+    }
+    then "any other child goes in the only list its parent declares" {
+        same(
+            built_refused("component bag {\n    xs: List<int> = []\n}\n\nfn f() -> bag {\n    bag {\n        1\n        2\n    }\n}\n\nlet v = f()\n"),
+            "",
+        )
+    }
+    then "a list field no child fills is empty where it is the parent's only slot" {
+        same(built_refused("${TOKS}fn f() -> lang {\n    lang l {}\n}\n\nlet v = f()\n"), "")
+    }
+    then "a child instance goes in the list whose element is its type when there are two" {
+        same(
+            built_refused("component a { n: int = 0 }\n\ncomponent b { m: int = 0 }\n\ncomponent pair {\n    all_a: List<a> = []\n    all_b: List<b> = []\n}\n\nfn f() -> pair {\n    pair {\n        a {}\n        b {}\n    }\n}\n\nlet v = f()\n"),
+            "",
+        )
+    }
+}
+
+spec "instances — read beyond the component's package" {
+    then "an instance is read where its component's package is not imported, as a value of its type" {
+        same(
+            instanced(
+                "use @q.made.{k}\n\nlet v = k.n + k.m\n",
+                made: "use @q.box.{box}\n\nexport box k { n: 3 }\n",
+            ),
+            "k@@q.made/ — ",
+        )
+    }
+    then "under the name its import takes it by" {
+        same(
+            instanced(
+                "use @q.made.{k as g0}\n\nlet v = g0.n + g0.m\n",
+                made: "use @q.box.{box}\n\nexport box k { n: 3 }\n",
+            ),
+            "k@@q.made/ — ",
+        )
+    }
+}
+
+/// A component referring to a `tok`, and a fn taking a `Ref` to one.
+const PICK: string = "component pick {\n    name: string\n    first: Ref<tok>\n    toks: List<tok>\n}\n\nfn named(t: Ref<tok>) -> string { t.name }\n\n"
+
+/// What the program whose entry is `entry`, over the real prelude, refuses.
+fn built_refused(entry: string) -> string { prelude_built(entry).refused.map(it.voice.said).join(" / ") }
+
+spec "instances — a `Ref` seat" {
+    then "takes a declaration's name, one written after it included, and reads nothing" {
+        same(
+            built_refused(
+                "${TOKS}${PICK}export pick p {\n    first: b\n    tok a { n: named(b).length }\n    tok b {}\n}\n\nlet v = p.first.name\n",
+            ),
+            "",
+        )
+    }
+    then "takes a name, never a value computed" {
+        same(
+            built_refused(
+                "${TOKS}${PICK}fn f() -> string {\n    tok a {}\n    named(a with { n: 2 })\n}\n\nlet v = f()\n",
+            ),
+            "a `Ref<tok>` seat takes a declaration's name, and this is a value computed",
+        )
+    }
+    then "takes a declaration of the type it names" {
+        same(
+            built_refused(
+                "${TOKS}${PICK}fn f() -> string {\n    lang l {}\n    named(l)\n}\n\nlet v = f()\n",
+            ),
+            "this names a `lang`, and a `Ref<tok>` takes a declaration of `tok`",
+        )
+    }
+    then "names a sibling the block holds after it, before any declaration of that name outside the block" {
+        same(
+            built_refused(
+                "${TOKS}${PICK}fn b() -> int { 1 }\n\nfn f() -> string {\n    pick p {\n        first: b\n        tok b {}\n    }\n    p.first.name\n}\n\nlet v = f()\n",
+            ),
+            "",
+        )
+    }
+}
+
+/// A component with a head seat, `label`, and a defaulted field.
+const LABELLED: string = "component box(label: string) {\n    size: int = 1\n}\n\n"
+
+spec "instances — a head written after the component's word" {
+    then "fills its first head seat: a path" {
+        same(
+            lowered_alone(
+                "${LABELLED}type F = { name: string }\n\nfn f(x: F) -> string {\n    let b = box x.name { size: 2 }\n    b.label\n}\n\nf(F { name: \"ada\" })\n",
+            ),
+            "\"ada\"",
+        )
+    }
+    then "fills it with a path from `self`, and the block is the rest" {
+        same(
+            built_refused(
+                "${LABELLED}component holder {\n    name: string = \"ada\"\n    fn made() -> string {\n        let b = box self.name { size: 2 }\n        b.label\n    }\n}\n\nfn f() -> string { holder {}.made() }\n\nlet v = f()\n",
+            ),
+            "",
+        )
+    }
+    then "fills it with text, and the block is the rest" {
+        same(
+            lowered_alone(
+                "${LABELLED}fn f() -> string {\n    let b = box \"lit\"\n    b.label\n}\n\nf()\n",
+            ),
+            "\"lit\"",
+        )
+    }
+    then "stays that instance's where it stands inside a list a member is read of" {
+        same(
+            built_refused(
+                "${LABELLED}let rs = [\"a\", \"b\"]\nlet n = [box r for r in rs].length\nlet m = [box \"c\"].length\n",
+            ),
+            "",
+        )
+    }
+    then "fills it with an operation, and the block is the rest" {
+        same(
+            built_refused(
+                "component tapper(n: int) {\n    key: string = \"\"\n}\n\nfn made(to: fn(int) -> tapper) -> int { to(5).n }\n\nlet v = made((i: int) -> tapper i + 1000 { key: \"k\" })\nlet u = tapper 2 * 3 { key: \"six\" }\n",
+            ),
+            "",
+        )
+    }
+    then "is a bare name read as that head where the component has one, and binds nothing" {
+        same(
+            lowered_alone(
+                "${LABELLED}fn f() -> string {\n    let id = \"bee\"\n    box id { size: 4 }\n    id\n}\n\nf()\n",
+            ),
+            "\"bee\"",
+        )
+    }
+    then "is refused where the component has no head seat" {
+        same(
+            lowered_alone(
+                "component bare { name: string = \"\" }\n\nfn f() -> bare {\n    bare \"x\"\n}\n\nf()\n",
+            ),
+            "`bare` declares no head seat, so its instance writes nothing between its word and its block",
+        )
+    }
+    then "is refused where the block writes that seat again" {
+        same(
+            lowered_alone("${LABELLED}fn f() -> box { box \"a\" { label: \"b\" } }\n\nf()\n"),
+            "\"a\" | \"b\" | `label` is the instance's head, so its block does not write it again",
+        )
+    }
+}
+
+spec "instances — a name a component also names" {
+    then "read as a local is the local: its member is read, never the component's" {
+        same(
+            lowered_alone(
+                "component option {\n    name: string = \"x\"\n}\n\nfn plain(s: string) -> string { s }\n\nfn b(option: option) -> string { plain(option.name) }\n\nb(option { name: \"j\" })\n",
+            ),
+            "\"x\" | \"j\"",
+        )
+    }
+    then "written before a block alone is an instance, its children the block's" {
+        same(
+            lowered_alone(
+                "${TOKS}fn f() -> lang {\n    lang {\n        name: \"l\"\n        tok { name: \"a\" }\n    }\n}\n\nf()\n",
+            ),
+            "\"l\" | \"a\"",
+        )
+    }
+}
+
+/// A component with an event whose seat wears its parameter, and a fn reading its nullable handler.
+const TRAY: string = "component tray<T> {\n    label: string = \"x\"\n    on took(item: T)\n}\n\nfn add(n: int) {}\n\nfn fed<T>(a: tray<T>, x: T) -> int {\n    if a.took != null { (a.took!)(x) }\n    1\n}\n\n"
+
+spec "instances — a component's events" {
+    then "an event is a nullable handler field an instance sets or leaves absent, its default null" {
+        same(
+            built_refused(
+                "${TRAY}tray<int> heard {\n    label: \"y\"\n    took: (n: int) -> add(n)\n}\ntray<int> quiet { label: \"q\" }\n\nlet v = fed(heard, 4) + fed(quiet, 6)\n",
+            ),
+            "",
+        )
+    }
+}

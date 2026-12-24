@@ -1,0 +1,649 @@
+//! The shared doors avra3's commands stand on: the package placed, the build itself, the store's engine, and the
+//! machine store's job.
+use @std.avra.features.manifest.shape.{MANIFEST}
+use @std.avra.package.{AvraPackage}
+use @std.avra.homes.{PRELUDE}
+use @std.avra.items.{AvraSourceFile}
+use @std.avra.code_hash.{RUNTIME}
+use @std.avra.features.annotations.generated.{generating, refusal_told}
+use @std.avra.features.annotations.tool_reach.{reached_told}
+use collection_bound.{CollectionBound, bound_begun, stands_by, stood_by, unfit_now}
+use generators.{STD_ROOT, in_tool, runner, tool_package}
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.work.{WORK_AS, child_work, work_left_at}
+use @std.engine.frontier.{
+    EngineFrontierTold,
+    EngineOwed,
+    EngineStoodBack,
+    OUTGROWN,
+    OUTGROWN_SEGMENTS,
+    compaction_owed,
+}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{
+    EngineDiskStore,
+    EngineJobHeld,
+    EnginePath,
+    EngineSweepTold,
+    disk_store,
+    machine_store,
+    store_under,
+}
+use @std.io.{env, exists, is_file, read_text, this_process, write_bytes, write_text}
+use @std.link.{LINK_PACKAGE, LinkKind}
+use named.{named_at}
+use image.{
+    STANDS_ALONE,
+    generators_owed_ahead,
+    image,
+    laid_again,
+    objects_owed_ahead,
+    outgrown,
+    program_entry,
+}
+use @std.path.{joined_path, normalized}
+use @std.process.{
+    Command,
+    Env,
+    Ready,
+    Streams,
+    children_spent,
+    instructions_run,
+    this_program,
+    this_spent,
+    tool,
+}
+use @std.process.spent.{ProcessSpent, spent_by_now}
+use @std.time.{ms, secs, sleep, wall_secs}
+use times.{BuildTimes}
+
+/// The image of the package at `dir`, or of its file `file`, over the std packages under `std`, or what is `shown` of what
+/// its annotations make; `warn` hears each warning of the package's own source wherever an image stands, worked now or kept
+/// from another run: one said once and never again would be lost.
+export fn built(
+    dir: string,
+    file: string?,
+    std: string,
+    shown: string?,
+    kind: LinkKind,
+    warn: fn(string),
+) -> Result<string, string> {
+    let me = in_force().step("the package placed", () -> placed(dir, std))?
+    if shown != null { return .Ok(made_shown(shown!)) }
+    let entry = file ?? begun(me.name)?
+    in_force().step("the generators owed, ahead", () -> generators_owed_ahead(me.name, entry, kind))
+    in_force().step("the objects owed, ahead", () -> objects_owed_ahead(me.name, entry, kind))
+    match image(me.name, entry, kind) {
+        .Ok(at) -> {
+            reached_told(me.name, entry)
+            for w in me.program_warned(entry) { warn(w) }
+            .Ok(in_force().on_disk(at)!)
+        },
+        .Err(why) -> {
+            refusal_told(why.refused())
+            .Err(why.told())
+        },
+    }
+}
+
+/// Where `package`'s own program begins, its refusal in words.
+export fn begun(package: string) -> Result<string, string> {
+    match program_entry(package) { .Ok(e) -> .Ok(e), .Err(why) -> .Err(why.told()) }
+}
+
+/// What the first argument asks to build: a package's directory, or a file in one — the directory then the nearest
+/// above it holding a manifest, and the file its path below that. The directory is absolute: a
+/// generator's tool is told it, and stands elsewhere.
+type BuildAsked = { dir: string, file: string? }
+
+/// What `path` asks to build.
+export fn build_asked(asked: string) -> BuildAsked {
+    let whole = absolute(asked)
+    if !is_file(asked) { return BuildAsked { dir: whole, file: null } }
+    let parts = whole.split("/")
+    let at = [i for i in 2..parts.length if is_file(joined_path(parts.take(i).join("/"), MANIFEST))]
+        .last()
+    if at == null { return BuildAsked { dir: whole, file: null } }
+    BuildAsked { dir: parts.take(at!).join("/"), file: parts.drop(at!).join("/") }
+}
+
+/// The prelude's directory, under the std root.
+const PRELUDE_DIR: string = "std-prelude"
+
+/// What every program stands on, placed under the std root `std`: the prelude, the runtime's C and the C that links one.
+/// Whatever asks of a package places it first, a check as a build does: what a generator made rests on the runtime it ran
+/// on, so what one of them keeps the other takes up.
+export fn floor_placed(std: string) {
+    let _ = AvraPackage.lying_at(PRELUDE, joined_path(std, PRELUDE_DIR))
+    in_force().place(RUNTIME, joined_path(joined_path(std, ".."), "runtime"))
+    in_force().place(LINK_PACKAGE, joined_path(std, "std-link"))
+}
+
+/// The package at `dir` placed beside all an image of it is made of.
+export fn placed(dir: string, std: string) -> Result<AvraPackage, string> {
+    let name? = named_at(dir) else { fail "`${dir}` holds no manifest naming a package" }
+    floor_placed(std)
+    let me = AvraPackage.lying_at(name, dir)
+    me.place_reached(std)
+    .Ok(me)
+}
+
+/// What is said of this build's image: how it was made, so nobody times or ships one made to be run between edits.
+export fn link_kind_told(kind: LinkKind) -> string {
+    match kind {
+        .Release -> "one file that stands alone, optimized",
+        .Development -> "a development image, not optimized: `${STANDS_ALONE}` makes the one to time or to ship",
+    }
+}
+
+/// What the annotations of the file `file`, written `<package>/<path>`, make: its companions' text, as one.
+fn made_shown(file: string) -> string {
+    let at = file.index_of("/")
+    AvraPackage { name: file.substring(0, at) }
+        .made_text(AvraSourceFile.Written(file.substring(at + 1, file.length)))
+}
+
+/// Where `dir` stands, from here where it is relative, by the one name it has however it is asked for: what is kept for a
+/// place is found by its name.
+export fn absolute(dir: string) -> string { normalized(joined_path(env("PWD") ?? ".", dir)) }
+
+/// What a build keeps between runs, its frontier in the machine's store: one per program, kept by where it stands, and the
+/// last of the program wherever it stands.
+export const BUILT: string = "build"
+
+/// `asked` answers of the package at `dir`, its std packages under `std`, over the machine's store: resumed from the
+/// frontier `kept` — the package's own at `dir`, else its last in any checkout — kept again after, and the job `aside` names
+/// started aside; `ended` runs last, over the same engine. A command refused keeps it for its own checkout alone.
+/// `times`, where it stands, hears what each part took.
+export fn over_store<T>(
+    dir: string,
+    std: string,
+    kept: string,
+    times: BuildTimes?,
+    asked: fn() -> Result<T, string>,
+    aside: fn() -> List<string>,
+    ended: fn(),
+) -> Result<T, string> {
+    let before = spent_by_now()
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
+    let opened = spent_by_now().since(before)
+    let root = absolute(dir)
+    let program = named_at(root)
+    in_force().goes_with.set(tool_package(root))
+    let timed = times != null || env(WORK_AS) != null
+    started_counted(timed, before, opened)
+    let snapshots_done: Cell<bool> = Cell.new(false)
+    let snapshots = spawn snapshots_kept(
+        in_force(),
+        if times != null { env(TIME_FILE) } else { null },
+        snapshots_done,
+        this_process(),
+    )
+    // the runner stands before the frontier resumes: whether one stands is an input the resume asks again
+    ctx generating = in_force().step("the generators' runner", () -> runner(dir, std))
+    in_force()
+        .step("the last run taken up", () -> in_force().resumed(kept, root: root, program: program))
+    let answer = in_force().step("the command's own work, between its questions", asked)
+    in_force().eased()
+    in_force()
+        .step(
+            "what it learned kept",
+            () -> in_force()
+                .kept_frontier(kept, root: root, program: if answer is .Ok { program } else { null }),
+        )
+    in_force().step("the store's last job read", () -> last_job_told())
+    in_force()
+        .step(
+            "the next job started aside",
+            () -> started_aside(
+                if in_force().laying_owed.get() { [GRAPH_ASIDE, kept, root] } else { aside() },
+            ),
+        )
+    in_force().step("what it did kept", () -> ended())
+    snapshots_done.set(true)
+    snapshots.cancel()
+    if times != null { times!.ended(in_force().work_here(spent_by_now().micros)) }
+    answer
+}
+
+/// Where `file` stands, the table of what the build `parent` did so far written there every `SNAPSHOT_SECS` until
+/// `done`: a build cut short leaves what it measured up to its last joined core.
+fn snapshots_kept(engine: Engine, file: string?, done: Cell<bool>, parent: int) {
+    let at? = file else { return }
+    while !done.get() {
+        sleep(secs(SNAPSHOT_SECS))
+        if done.get() || this_process() != parent { return }
+        let so_far = BuildTimes.none()
+        so_far.ended(engine.work_here(spent_by_now().micros))
+        let _ = write_text(at, so_far.told())
+    }
+}
+
+/// Names the file a timed build writes its table so far to, every `SNAPSHOT_SECS`.
+export const TIME_FILE: string = "AVRA_TIME_FILE"
+
+/// How often a timed build writes its table so far, in seconds.
+const SNAPSHOT_SECS: int = 10
+
+/// The process's start and its store's opening counted: timed, as the processor time spent by now, both as one.
+fn started_counted(timed: bool, before: ProcessSpent, opened: ProcessSpent) {
+    if timed {
+        in_force().timed_by_cpu()
+        if env(WORK_AS) != null { in_force().worked_in_child() }
+        in_force()
+            .step_timed(
+                PROCESS_STARTED,
+                ProcessSpent { micros: in_force().cpu_own(), octets: before.octets + opened.octets },
+            )
+        return
+    }
+    in_force().step_timed(PROCESS_STARTED, before)
+    in_force().step_timed(STORE_OPENED, opened)
+}
+
+/// What the build of the package at `dir` did, left beside what it made; a directory that takes no file holds none.
+export fn work_kept(dir: string) {
+    let whole = spent_by_now().micros
+    let child? = env(WORK_AS) else {
+        let done = in_force().work_here(whole) with { instructions: instructions_run(), peak_octets: [this_spent().peak_kb, children_spent().peak_kb].max()! * 1024 }
+        let _ = write_bytes(work_left_at(dir), done.saved())
+        return
+    }
+    in_force().work_left(child_work(child))
+}
+
+/// The step from the system starting the process to its store being opened, timed before any engine stands.
+const PROCESS_STARTED: string = "the process started"
+
+/// The step of opening the machine's store, timed before any engine stands.
+const STORE_OPENED: string = "the store opened"
+
+/// What hears how long each part takes, where the command asks it.
+export fn times_for(timed: bool) -> BuildTimes? { if timed { BuildTimes.none() } else { null } }
+
+/// Whether the image of the package at `dir` is to be laid again.
+export fn image_owed(dir: string) -> bool {
+    let name? = named_at(dir) else { return false }
+    let entry? = match program_entry(name) { .Ok(e) -> e, .Err(_) -> null } else { return false }
+    outgrown(name, entry)
+}
+
+/// The image of the package at `dir` laid again, and answered, so the build after finds both: status 0, its failure the
+/// next build's to say.
+export fn laid_aside(dir: string) -> int {
+    let std = env(STD_ROOT) ?? joined_path(dir, "..")
+    let times = times_for(false)
+    let _ = over_store(
+        dir,
+        std,
+        BUILT,
+        times,
+        () -> {
+            let me = placed(dir, std)?
+            let entry = begun(me.name)?
+            let laid = laid_again(me.name, entry) catch false
+            if laid { let _ = image(me.name, entry, LinkKind.Development) }
+            .Ok(0)
+        },
+        () -> [COLLECT_ASIDE],
+        () -> {},
+    )
+    if times != null { eprintln(times!.told()) }
+    0
+}
+
+/// The machine's store compacted where its job is this process's to run and a compaction is owed: its status, and what
+/// it did said where `said`. Said, it first waits for the job another process runs, so a status of 0 says the store is at
+/// rest; where the job is withheld, or runs on past `JOB_AWAITED`, it is 1. Unsaid, once the job is its own, its words, a
+/// trap's among them, go to the store's log, never to the streams of the build that started it.
+export fn collected(said: bool, less: bool = false, force: bool = false) -> int {
+    let at = machine_store(STORE)
+    match if said { job_awaited(at) } else { EngineDiskStore.job_taken(at) } {
+        .Here -> {},
+        .NoStore -> { return refused(said, no_store(at)) },
+        .Runs(process) -> { return refused(said, still_running(at, process)) },
+        .Withheld -> { return refused(said, withheld(at)) },
+    }
+    let store = disk_store(at)
+    if !said { let _ = avra_cores_stderr_to(job_log()) }
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(store, definitions())
+    if !force {
+        if !in_force().outgrown() { return told(said, not_owed()) }
+        let stands = stood_by()
+        if stands != null { return told(said, stands!) }
+        let unfit = unfit_now(store)
+        if unfit != null { return past_bound(said, unfit!) }
+    }
+    let before = in_force().stands_back()
+    if !less && before != null { return stood_back(said, before!) }
+    let bound = if force { null } else { bound_begun(store) }
+    match store_compacted(less, bound) {
+        .Whole(done) -> {
+            let words = compacted_files(done.went, store.sweep_told()) +
+                let_go_whole(done.lost, done.absent)
+            compaction_logged(words)
+            told(said, words)
+        },
+        .StoodBack(why) -> {
+            in_force().stood_back(why)
+            stood_back(said, why)
+        },
+        .GaveUp(words) -> past_bound(said, words),
+    }
+}
+
+/// Who has the job of the store at `at` once no other process runs it, or after `JOB_AWAITED` looks for that.
+fn job_awaited(at: EnginePath) -> EngineJobHeld {
+    for _look in 0..JOB_AWAITED {
+        let held = EngineDiskStore.job_taken(at)
+        if !(held is .Runs(_)) { return held }
+        sleep(ms(JOB_LOOKED))
+    }
+    EngineDiskStore.job_taken(at)
+}
+
+/// Whether a compaction is owed, as the store's own judge says: status 0 where one is owed, 1 where none is, saying what
+/// stands against what the last compaction kept.
+export fn collection_owed() -> int {
+    let at = machine_store(STORE)
+    if !exists(at.of) { return refused(true, no_store(at)) }
+    let store = disk_store(at)
+    let owed = compaction_owed(store)
+    store.closed()
+    if owed.owed {
+        println(owed_said(owed))
+        0
+    } else {
+        println(not_owed())
+        1
+    }
+}
+
+/// What stands against what the last compaction kept, a compaction owed: its witness.
+fn owed_said(owed: EngineOwed) -> string {
+    let kept = if owed.kept_segments > 0 {
+        "${owed.kept_octets / 1000000} MB in ${owed.kept_segments} segments"
+    } else {
+        "${owed.kept_octets / 1000000} MB"
+    }
+    "compaction is owed: the store holds ${owed.octets / 1000000} MB in ${owed.segments} segments; the last compaction kept ${kept} (owed at ${OUTGROWN} times the octets or ${OUTGROWN_SEGMENTS} times the segments)"
+}
+
+/// What a compaction begun now would keep and let go of, said; nothing done.
+export fn collection_told() -> int {
+    let store = disk_store(machine_store(STORE))
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(store, definitions())
+    let now = wall_secs()
+    for f in in_force().frontiers_told() {
+        let holds = if f.lost { "not to be read, its record or the one it rests on is gone" } else { "${f.answers} answers" }
+        let lacks = if f.missing > 0 { ", ${f.missing} of them nowhere" } else { "" }
+        println(
+            "${f.name}: ${holds}, reaches ${f.reaches} records${lacks}, laid as `${f.layout}`, kept ${kept_ago(now, f.kept_ms)}",
+        )
+    }
+    let _ = in_force().compacting()
+    let plan = store.sweep_planned()
+    let megabytes = [n / 1000000 for n in [plan.found.live, plan.found.dead, plan.copies, plan.frees]]
+    println(
+        "kept: ${plan.found.live_records} records, ${megabytes[0]} MB; dead: ${plan.found.dead_records} records, ${megabytes[1]} MB with their files",
+    )
+    println(
+        "a compaction would write ${megabytes[2]} MB again and let go of ${megabytes[3]} MB of the dead, ${plan.files} files of their own among them. Nothing is done",
+    )
+    store.closed()
+    0
+}
+
+/// How long before `now`, in seconds of the wall clock, something was kept at `at_ms`: one told by a boot's clock says not.
+fn kept_ago(now: int, at_ms: int) -> string {
+    let minutes = (now - at_ms / 1000) / 60
+    if at_ms < 1000000000000 { "at a time not told" } else { "${minutes} min ago" }
+}
+
+/// The job past its bound, or a store that does not fit it: `words` kept for the jobs after it, logged, and said where
+/// `said`: status 0.
+fn past_bound(said: bool, words: string) -> int {
+    stands_by(words)
+    compaction_logged(words)
+    told(said, words)
+}
+
+/// Why the job stood back, said where `said`; a disk too full is said always, so the next build hears of it: status 0.
+fn stood_back(said: bool, why: EngineStoodBack) -> int {
+    match why {
+        .Crowded -> told(said, not_alone()),
+        .Unkept(_) -> told(said, not_read()),
+        .Strange(what, _) -> told(said, not_known(what)),
+        .Shrunk(now, before, _) -> told(said, far_less(now, before)),
+        .Short(wants) -> {
+            let words = no_room(wants, in_force().store.room())
+            if said { println(words) } else { eprintln(words) }
+            0
+        },
+    }
+}
+
+/// How many blobs the machine's store records whose file is gone, how many files it holds that no record names, how many
+/// kept blobs are not what they are named by, every octet read, and what a kept frontier reaches that lies nowhere, with
+/// whose it is, said: its status, 1 where a file is gone, or something is broken or lies nowhere.
+export fn verified() -> int {
+    let at = machine_store(STORE)
+    let store = disk_store(at)
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(store, definitions())
+    let kept = in_force().compacting().reached
+    let absent = store.absent()
+    let lost = store.lost_files()
+    let broken = store.not_as_named(kept)
+    println(
+        "${at.of}: ${lost} blobs recorded whose file is gone, ${store.kept_files_lost()} of them kept; ${store.stray_files()} files no record names; ${broken} kept blobs are not what they are named by; ${absent} records kept frontiers reach lie nowhere",
+    )
+    let told: List<EngineFrontierTold> = if absent > 0 { in_force().frontiers_told() } else { [] }
+    for f in told {
+        if f.missing > 0 {
+            println(
+                "${f.name}, laid as `${f.layout}`: ${f.missing} of the ${f.reaches} records it reaches lie nowhere",
+            )
+        }
+    }
+    if lost == 0 && absent == 0 && broken == 0 { 0 } else { 1 }
+}
+
+/// How many of the questions a difference began at are named.
+const BEGAN_NAMED: int = 40
+
+/// What the machine's store answers of the program at `dir`, held to what the store under `fresh` does, each as the last build
+/// there left it by this compiler over this tree: 0 where every question that stands in both and is no input answers alike.
+export fn answers_compared(fresh: string, dir: string) -> int {
+    let other = Engine.opened(disk_store(store_under(fresh, STORE)), definitions())
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(disk_store(machine_store(STORE)), definitions())
+    let c? = in_force().compared(other, BUILT, root: dir) else {
+        eprintln("no build of ${dir} is kept in both stores")
+        return 2
+    }
+    let began = c.began()
+    println(
+        "${c.both} questions stand in both stores, ${c.kept_alone} in the kept one alone, ${c.fresh_alone} in the fresh one alone: ${c.differing.length} answer otherwise, begun at ${began.length}",
+    )
+    for d in began.take(BEGAN_NAMED) {
+        println(
+            "  ${if d.input { "an input: " } else { "" }}${other.question_named(d.key, d.query)}: kept ${d.kept.spelled()}, fresh ${d.fresh.spelled()}",
+        )
+    }
+    if c.alike() { 0 } else { 1 }
+}
+
+/// What the store's last job aside said, told on this build's errors: a job that failed is heard by the next build.
+fn last_job_told() {
+    let said = read_text(job_log()) catch ""
+    if !said.is_empty() { eprintln("the store's last job said: ${said}") }
+}
+
+/// Where the store's job aside keeps its words.
+fn job_log() -> string { joined_path(machine_store(STORE).of, JOB_LOG) }
+
+const JOB_LOG: string = "job.log"
+
+/// Where the last compactions say what each did, a line each.
+const COMPACTIONS: string = "compactions.log"
+
+/// How many of them are kept.
+const COMPACTIONS_KEPT: int = 200
+
+/// `words` written as the last compaction's: by the store's one job, so by one process at a time.
+fn compaction_logged(words: string) {
+    let at = joined_path(machine_store(STORE).of, COMPACTIONS)
+    let before = (read_text(at) catch "").split("\n").filter(!it.is_empty())
+    let over = before.length + 1 - COMPACTIONS_KEPT
+    let kept = if over > 0 { before.drop(over) } else { before }
+    let _ = write_text(at, kept.concat([words]).join("\n") + "\n")
+}
+
+extern fn avra_cores_stderr_to(path: string) -> int
+
+/// What a compaction came to: how many files went, the frontiers let go whole since something they reach lies nowhere,
+/// and how many records no frontier but a standing build asks for and that lie nowhere.
+type Compacted = { went: int, lost: List<string>, absent: int }
+
+/// How the store's job ended: whole, stood back and why, or past its bound, in words.
+enum CompactionEnd { Whole(done: Compacted), StoodBack(why: EngineStoodBack), GaveUp(words: string) }
+
+/// The store compacted beside every build, and what it lists to leave let go once those that stood before have closed,
+/// looked for every `JOB_WAIT` up to `JOB_LOOKS` times: what went, or why it stood back, or that it passed `bound`. What it
+/// leaves listed the next job lets go.
+fn store_compacted(less: bool, bound: CollectionBound?) -> CompactionEnd {
+    let job = in_force().compacting(less: less, goes_on: () -> bound?.holds() ?? true)
+    for _look in 0..JOB_LOOKS {
+        let went = job.ended()
+        if went != null {
+            return .Whole(
+                Compacted {
+                    went: went!,
+                    lost: job.lost.get().map(it.name),
+                    absent: in_force().store.absent(),
+                },
+            )
+        }
+        if job.given_up.get() { return .GaveUp(bound!.passed()) }
+        if job.stopped.get() != EngineStoodBack.Crowded { break }
+        sleep(secs(JOB_WAIT))
+    }
+    .StoodBack(job.stopped.get())
+}
+
+/// How many seconds apart, and how many times, the job looks whether the builds it waits for have closed.
+const JOB_WAIT: int = 5
+
+const JOB_LOOKS: int = 60
+
+/// How many milliseconds apart, and how many times, another process's job is looked at: twice as long as a job looks for
+/// the store standing alone.
+const JOB_LOOKED: int = 100
+
+const JOB_AWAITED: int = 6000
+
+/// The frontier `kept` of the program at `dir` laid in columns anew, and named where no run kept it meanwhile: status 0
+/// where it was, 1 where it was not. One such job a store at a time, and never beside its compaction.
+export fn graph_laid_aside(kept: string, dir: string) -> int {
+    let at = machine_store(STORE)
+    if !(EngineDiskStore.job_taken(at) is .Here) { return 1 }
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(disk_store(at), definitions())
+    let laid? = in_force().laid_aside(kept, root: dir) else { return 1 }
+    if in_force().aside_named(laid) { 0 } else { 1 }
+}
+
+/// This compiler given `words` started beside this build at the lowest priority, in a process group of its own that outlives
+/// this one: never waited for, holding none of its streams, and a start the system refuses is no build's failure.
+fn started_aside(words: List<string>) {
+    // the build that asked for the tool starts it
+    if in_tool() { return }
+    let nice = tool("nice") catch { return }
+    let job = Command {
+        tool: nice,
+        args: ["-n", "19", this_program().path].concat(words),
+        env: Env.Inherit([]),
+        streams: Streams.Dropped,
+    }
+    let _ = job.start(Ready.Started, secs(5))
+}
+
+/// `words` said where `said`: status 0.
+fn told(said: bool, words: string) -> int {
+    if said { println(words) }
+    0
+}
+
+/// Why the job is not this process's, said where `said`: status 1.
+fn refused(said: bool, why: string) -> int {
+    if said { eprintln(why) }
+    1
+}
+
+fn no_store(at: EnginePath) -> string { "nothing is compacted: no store stands at ${at.of}" }
+
+fn still_running(at: EnginePath, process: int) -> string {
+    "the store is not compacted: process ${process} runs its job, and did not end it in ${JOB_AWAITED * JOB_LOOKED / 60000} minutes: ${at.of}"
+}
+
+fn withheld(at: EnginePath) -> string {
+    "the store is not compacted: a process that runs no job holds it back, and `lsof ${at.of}/job` names it"
+}
+
+fn not_owed() -> string { "no compaction is owed: the store has not outgrown what it held after its last one" }
+
+fn no_room(wants: int, room: int) -> string {
+    "the store is not compacted: that takes ${wants / 1000000} MB of free disk, and ${room / 1000000} MB stand free"
+}
+
+fn not_read() -> string { "the store is not compacted: something a kept build reaches is not to be read" }
+
+fn not_known(what: string) -> string {
+    "the store is not compacted: it keeps ${what}, which this compiler cannot read. Compact it with the compiler that kept it, or once that is kept no more"
+}
+
+fn far_less(now: int, before: int) -> string {
+    "the store is not compacted: what its kept builds hold fell from ${before} answers to ${now}. Where that is meant, run `avra3 ${COLLECT} ${COLLECT_LESS}`"
+}
+
+fn not_alone() -> string { "a build that stood before stands yet: what is to go waits for it, and the next job lets it go" }
+
+/// What is said where something kept lies nowhere: nothing, unless something kept was let go of.
+fn let_go_whole(lost: List<string>, absent: int) -> string {
+    let all = if lost.is_empty() { "" } else { "; let go whole, since something each reaches lies nowhere: ${lost.join(", ")}" }
+    let rest = if absent == 0 { "" } else { "; ${absent} records a build asks for lie nowhere" }
+    all + rest
+}
+
+fn compacted_files(went: int, swept: EngineSweepTold) -> string { "compacted: ${went} files went; ${swept.dead / 1000000} MB were dead and ${swept.live / 1000000} live, ${swept.copied / 1000000} MB written again" }
+
+/// The argument that runs the store's own job.
+const COLLECT: string = "--collect"
+
+/// After it, that what it would do is told and not done.
+const COLLECT_TELL: string = "--tell"
+
+/// After it, that the kept builds may hold far less than they did.
+const COLLECT_LESS: string = "--less"
+
+/// The argument that counts what the store lost.
+const VERIFY: string = "--verify"
+
+/// The argument a build starts the store's own job with: run saying nothing.
+export const COLLECT_ASIDE: string = "--collect-aside"
+
+/// The argument a build starts the job with that lays the graph of its frontier anew, its name and the package after it.
+export const GRAPH_ASIDE: string = "--graph-aside"
+
+/// The argument a build starts the job with that lays its image again, the package after it, then runs the store's own.
+export const LAY_ASIDE: string = "--lay-aside"
+
+/// The machine store this compiler keeps its answers in.
+export const STORE: string = "engine3"
+
+/// A kept answer sampled again is not what it answers now: the store, not the tree, is wrong.
+export fn kept_wrong(answer: string) -> string { "avra3: a kept answer is wrong: ${answer}" }

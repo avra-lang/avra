@@ -1,0 +1,117 @@
+// What clang alone says: these run the machine's own.
+use @std.engine.engine.{engine}
+use tests.support.{Place, place, ran, real}
+use clang.{Clang}
+use way.{BuildTarget, CWay}
+
+/// A place under the machine's clang whose one file is `text`.
+fn of(name: string, text: string) -> Place {
+    let p = real(name)
+    p.c("src/c/a.c", text)
+    p
+}
+
+spec "c/clang — the machine's own" {
+    then "it answers, and the next process compiles nothing" {
+        let p = of(
+            "real",
+            "#include <stdint.h>\n#include \"h.h\"\nint f(int32_t x) { return x * H; }\n",
+        )
+        p.c("src/c/h.h", "#define H 2\n")
+        let b = p.built()
+        p.says(b) == "42" && b.compiled == 1 && p.built().compiled == 0
+    }
+    then "what it embeds, edited, is seen" {
+        let p = of(
+            "embed",
+            "#pragma clang diagnostic ignored \"-Wc23-extensions\"\nstatic const char e[] = {\n#embed \"blob\"\n};\nint f(int x) { return x * (int)sizeof e; }\n",
+        )
+        p.c("src/c/blob", "abc")
+        let _ = p.built()
+        p.c("src/c/blob", "abcd")
+        p.built().compiled == 1
+    }
+    then "a header in a directory with a space is one it read" {
+        let p = of("real sp ace", "#include \"h.h\"\nint f(int x) { return x * H; }\n")
+        p.c("src/c/h.h", "#define H 2\n")
+        let _ = p.built()
+        p.c("src/c/h.h", "#define H 4\n")
+        p.built().compiled == 1
+    }
+    then "source that is no text compiles, and an edit of it is seen" {
+        let p = real("bytes")
+        p.c("src/c/a.c", "")
+        let _ = ran(
+            "sh",
+            ["-c", "printf 'int f(int x) { return x; } /* \\377 */' > '${p.at}/p/src/c/a.c'"],
+        )
+        let first = p.built()
+        let _ = ran(
+            "sh",
+            ["-c", "printf 'int f(int x) { return x + 1; } /* \\376 */' > '${p.at}/p/src/c/a.c'"],
+        )
+        first.made.length == 1 && p.built().compiled == 1
+    }
+    then "no path of the checkout stands in an object" {
+        let p = of(
+            "pathless",
+            "#include \"h.h\"\nconst char* where(void) { return __FILE__; }\nconst char* there(void) { return HERE; }\n",
+        )
+        p.c("src/c/h.h", "#define HERE __FILE__\n")
+        let path = p.built().made.first()?.path ?? ""
+        path != "" && !(ran("strings", ["-a", path]) ?? p.at).contains(p.at)
+    }
+    then "bitcode is bitcode" {
+        let p = of("bitcode", "int f(int x) { return x; }\n")
+        let path = p.built_as(p.way() with { bitcode: true }).made.first()?.path ?? ""
+        (ran("file", [path]) ?? "").contains("bitcode")
+    }
+    then "each fault is said, its notes its own" {
+        match of("faults", "int g(int value);\nint f(int x) { totl = 1; return g(x, 1); }\n")
+            .built()
+            .refusals
+            .first()! {
+            .Refused(_, faults, _) -> faults.length == 2 && faults[1].notes.length == 1 && faults[0].at.line == 2,
+            rest -> false,
+        }
+    }
+    then "a warning refuses nothing" { of("warned", "int f(int x) { int unused; return x; }\n").built().refusals.is_empty() }
+}
+
+/// Whether a clang that says `target` of itself is asked for Apple's code.
+fn apple(name: string, target: string, way: CWay = CWay {}) -> bool {
+    let p = place(name)
+    let own = p
+        .with_clang(
+            "#!/bin/sh\nprintf 'Homebrew clang version 23\\nTarget: ${target}\\nInstalledDir: /nowhere\\n'\n",
+        )
+    ctx engine = p.engine()
+    match Clang.found(way with { clang: own.clang }) { .Ok(c) -> c.apple, .Err(_) -> false }
+}
+
+spec "c/clang — whose systems its code is for" {
+    then "on Apple's machine, Apple's, whoever made the compiler" { apple("whose_mac", "arm64-apple-darwin25.6.0") }
+    then "on another, not" { !apple("whose_linux", "aarch64-unknown-linux-gnu") }
+    then "the machine it is asked for says before its own" {
+        apple(
+                "whose_ios",
+                "aarch64-unknown-linux-gnu",
+                CWay { target: BuildTarget.Machine("arm64-apple-ios18.0", null) },
+            ) &&
+            !apple(
+                "whose_wasm",
+                "arm64-apple-darwin25.6.0",
+                CWay { target: BuildTarget.Wasm("wasm32-wasip1") },
+            )
+    }
+}
+
+spec "c/clang — one that does not run" {
+    then "is refused, never read as having said nothing" {
+        ctx engine = place("unrun").engine()
+        match Clang.found(CWay { clang: "/nowhere/clang" }) {
+            .Err(.Stopped(_, _)) -> true,
+            .Ok(_) or .Err(_) -> false,
+        }
+    }
+}

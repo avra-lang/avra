@@ -1,0 +1,98 @@
+// `avra3 test` reads a spec run by the count its last line carries, and its words by flag.
+use @std.test.{same}
+use generators.{STD_ROOT}
+use tested.{TestStand, counted, stand_told, standing}
+use commands.test.{TestAsk, test, test_asked_of}
+use @std.cli.{cli, parse}
+use @std.io.{env, exists, read_text}
+use @std.process.{inherited}
+
+let _ = standing()
+
+/// The count `said` carries, spelled `f/p`, or `none: <why>`.
+fn count_in(said: string) -> string {
+    match counted(said) {
+        .Ok(c) -> "${c[0]}/${c[1]}",
+        .Err(why) -> "none: ${why}",
+    }
+}
+
+/// The app the test command is declared in.
+fn test_app() -> cli {
+    cli {
+        name: "avra3"
+        version: "0"
+        commands: [test]
+    }
+}
+
+/// What `words` after `test` ask, spelled `dir / word`, or the refusal's words.
+fn asked_of_words(words: List<string>) -> string {
+    let p = parse(test_app(), ["test"].concat(words)) catch e -> { return e.describe().message }
+    match test_asked_of(p) {
+        .Ok(a) -> "${a.dir?.of() ?? "<cwd>"} / ${a.word}"
+        .Err(r) -> r
+    }
+}
+
+spec "tested — what a spec run counted" {
+    then "its last `<failed> failed, <passed> passed` line is the count" {
+        same(
+            count_in("FAIL src/a_spec.av:3 a > b\n1 failed, 2 passed\n0.01 s\n"),
+            "1/2",
+        )
+    }
+    then "among several, the last count is the run's" {
+        same(
+            count_in("1 failed, 1 passed\n1 failed, 4 passed\n0.00 s\n"),
+            "1/4",
+        )
+    }
+    then "a line with no count is no count, and the first line says why" {
+        same(count_in("avra: a trap\n"), "none: avra: a trap")
+    }
+}
+
+spec "tested — the words avra3 test reads" {
+    then "`--time` before the path is a flag, not the directory" {
+        same(asked_of_words(["--time", "packages/a", "foo"]), "packages/a / foo")
+    }
+    then "`--time` after the path is a flag, not the test word" {
+        same(asked_of_words(["packages/a", "foo", "--time"]), "packages/a / foo")
+    }
+    then "an unknown leading-dash word is refused, not taken as a test word" {
+        same(
+            asked_of_words(["packages/a", "--nope"]),
+            "`test` takes no `--nope`",
+        )
+    }
+    then "`--eval` is refused naming avra-35ol.29" {
+        let said = asked_of_words(["--eval", "packages/a"])
+        same(if said.contains("avra-35ol.29") { "names it" } else { said }, "names it")
+    }
+}
+
+spec "tested — where a test stands" {
+    then "a test is told its compiler and its std root, and runs in its package by either name of it" {
+        let at = standing()
+        let named = (dir: string) -> (read_text("${dir}/avra.toml") catch "").contains("\"avra3\"")
+        same(
+            "${exists(at.compiler)} ${exists("${at.std}/std-prelude/avra.toml")} ${named(".")} ${named(env("PWD") ?? "")}",
+            "true true true true",
+        )
+    }
+    then "what tells it is its runner's own, whatever stood there before" {
+        let told = TestStand { compiler: "/a/avra3", std: "/b" }
+            .told(inherited().with_var("PWD", "/elsewhere").with_var(STD_ROOT, "/old"), "/b/p")
+        same(
+            "${told.get("AVRA_COMPILER") ?? "-"} ${told.get(STD_ROOT) ?? "-"} ${told.get("PWD") ?? "-"}",
+            "/a/avra3 /b /b/p",
+        )
+    }
+    then "one told its std root alone, as a shell may, is not told where it stands" {
+        same(
+            "${stand_told(null, "/b") == null} ${stand_told("/a", null) == null} ${stand_told("/a", "/b") == null}",
+            "true true false",
+        )
+    }
+}

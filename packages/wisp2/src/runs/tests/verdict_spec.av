@@ -1,0 +1,234 @@
+// A test run is judged by the cases its log counts: none is never a pass, and what did not run compares with nothing.
+use @std.test.{HostKind, ProgramRun, Proof, ProofKind}
+use runs.verdict.{
+    SpecCase,
+    SpecLog,
+    SpecRun,
+    SpecVerdict,
+    added,
+    joined,
+    program_log,
+    runs_in,
+    summed,
+    test_status,
+    together,
+    untold,
+    worse,
+}
+
+const GREEN: SpecLog = "a development image\n0 failed, 11 passed in @std/engine\n1.2 s\n"
+const RED: SpecLog = "FAIL src/tests/a_spec.av:57 a > holds in @std/engine\n  got = 1\n\nFAIL src/tests/a_spec.av:9 a > it crashed in @std/engine\n\n2 failed, 5 passed in @std/engine\n"
+const UNBUILT: SpecLog = "error[type.mismatch]: wants `int`\n  ╭─[a.av:1]\n"
+
+fn run(file: string, log: SpecLog, status: int) -> SpecRun { log.run_of(file, log.verdict(status), "build/${file}/out") }
+
+/// The words a verdict is told in.
+fn told(log: SpecLog, status: int) -> string { log.verdict(status).told() }
+
+spec "what a test run's log says" {
+    then "the cases it counts" { told(GREEN, 0) == "11 passed" && told(RED, 1) == "2 failed, 5 passed" }
+    then "the last count, where it counts more than once" { told(SpecLog("${RED.of}${GREEN.of}"), 0) == "11 passed" }
+    then "no count did not run, whatever the status, and says why" {
+        told(UNBUILT, 1) == "did not run: error[type.mismatch]: wants `int`" &&
+            told("", 0) == "did not run: no count, ended by 0" &&
+            !SpecLog("all well\n").verdict(0).is_green()
+    }
+    then "no case in it did not run" { told("0 failed, 0 passed in x\n", 0) == "did not run: no case in it" }
+    then "stopped after its count did not run to its end" { told(GREEN, 124) == "did not run: ended by 124 after 11 passed" }
+    then "each failing case once, without the package's name" {
+        SpecLog("${RED.of}${RED.of}").failures() == [
+            SpecCase("FAIL src/tests/a_spec.av:57 a > holds"),
+            SpecCase("FAIL src/tests/a_spec.av:9 a > it crashed"),
+        ]
+    }
+}
+
+spec "a package's runs together" {
+    then "green, a count and no names" { (summed([run("a", GREEN, 0), run("b", GREEN, 0)]) catch "") == "2 files: 22 passed, 0 failed, 0 did not run, 0 not this host" }
+    then "a not-this-host file is counted apart and the rest still green" {
+        (summed(
+            [
+                run("a", GREEN, 0),
+                SpecRun { file: "b", verdict: SpecVerdict.NotHost, failures: [], log: "" },
+            ],
+        ) catch "") == "2 files: 11 passed, 0 failed, 0 did not run, 1 not this host"
+    }
+    then "a run where every file is not this host is not green" {
+        match summed([SpecRun { file: "b", verdict: SpecVerdict.NotHost, failures: [], log: "" }]) {
+            .Ok(_) -> false,
+            .Err(why) -> why.contains("1 files: 0 passed, 0 failed, 0 did not run, 1 not this host") &&
+                why.contains("no file ran here: every file is not this host"),
+        }
+    }
+    then "a file that did not run is red, and named with why and its log" {
+        match summed([run("a", GREEN, 0), run("b", UNBUILT, 0)]) {
+            .Ok(_) -> false,
+            .Err(why) -> why.contains("2 files: 11 passed, 0 failed, 1 did not run, 0 not this host") &&
+                why.contains("b  did not run: error[type.mismatch]") &&
+                why.contains("log: build/b/out") &&
+                !why.contains("build/a/out"),
+        }
+    }
+    then "a file not green brings back the first lines it said of why" {
+        match summed(
+            [
+                run("a", GREEN, 0),
+                run("b", UNBUILT, 1),
+                run("c", SpecLog("a line\nSegmentation fault\n"), 139),
+            ],
+        ) {
+            .Ok(_) -> false,
+            .Err(why) -> why.contains("        error[type.mismatch]: wants `int`\n          ╭─[a.av:1]") &&
+                why.contains("        a line\n        Segmentation fault") &&
+                !why.contains("a development image"),
+        }
+    }
+    then "from its first failed case, past what it said before" {
+        SpecLog("avra2: 3 kept answers audited\n${RED.of}").first_error().first() == "FAIL src/tests/a_spec.av:57 a > holds in @std/engine"
+    }
+    then "the failing cases are named" {
+        match summed([run("a", RED, 1)]) {
+            .Ok(_) -> false,
+            .Err(why) -> why.contains("FAIL src/tests/a_spec.av:57 a > holds"),
+        }
+    }
+}
+
+/// The log of one file that said `log`.
+fn log_of(log: SpecLog, status: int) -> SpecLog { joined([run("a", log, status)], (_r) -> log) }
+
+/// What `after` adds to `before`: the cases, or why they compare nothing.
+fn adds(before: SpecLog, after: SpecLog) -> string {
+    match added(before, after) { .Ok(cs) -> "${cs.length}", .Err(why) -> why }
+}
+
+spec "one run beside another" {
+    then "adds no failure the one before had" { adds(log_of(RED, 1), log_of(RED, 1)) == "0" && adds(log_of(RED, 1), log_of(GREEN, 0)) == "0" }
+    then "adds what is new" { adds(log_of(GREEN, 0), log_of(RED, 1)) == "2" }
+    then "a case an edit moved to another line is the same one" { adds(log_of(RED, 1), log_of(SpecLog(RED.of.replace(":57", ":61")), 1)) == "0" }
+    then "compares nothing where either did not run" {
+        adds(log_of(UNBUILT, 1), log_of(GREEN, 0))
+                .contains("the one before has a file that did not run, a: error") &&
+            adds(log_of(GREEN, 0), log_of(UNBUILT, 1)).contains("this one has a file") &&
+            adds("", log_of(GREEN, 0)).contains("the one before did not run")
+    }
+}
+
+/// What a program that printed `said` and wrote `errs`, ending by `status`, comes to against its proof of `kind`.
+fn proved(kind: ProofKind, text: string, status: int, said: string, errs: string = "") -> SpecVerdict {
+    program_log(
+        "src/a/a.av",
+        [Proof { kind: kind, text: text }],
+        ProgramRun { ended: "status ${status}", status: status, said: said, errs: errs },
+    )
+        .verdict(0)
+}
+
+spec "a program held to its proof" {
+    then "passes where it prints it" { proved(.Expected, "hi\n", 0, "hi\n").told() == "1 passed" }
+    then "fails where it prints otherwise, or ends otherwise" {
+        proved(.Expected, "hi\n", 0, "ho\n").told() == "1 failed, 0 passed" &&
+            !proved(.Expected, "hi\n", 2, "hi\n").is_green()
+    }
+    then "passes a refusal by its status and voice alone" {
+        proved(.Refuses, "out of bounds", 2, "", "index 3 is out of bounds").is_green() &&
+            !proved(.Refuses, "out of bounds", 0, "", "out of bounds").is_green() &&
+            !proved(.Refuses, "out of bounds", 2, "", "").is_green()
+    }
+    then "is named as any failing case is" {
+        program_log(
+            "src/a/a.av",
+            [Proof { kind: .Expected, text: "hi" }],
+            ProgramRun { ended: "status 0", status: 0, said: "ho", errs: "" },
+        )
+            .failures() == [SpecCase("FAIL src/a/a.av:1 its .expected")]
+    }
+    then "counts no case where it has no proof, so it did not run" {
+        !program_log(
+            "src/a/a.av",
+            [],
+            ProgramRun { ended: "status 0", status: 0, said: "", errs: "" },
+        )
+            .verdict(0)
+            .is_green()
+    }
+}
+
+/// The runs of `runs` as a package's log says them, read back.
+fn read_back(runs: List<SpecRun>, said: List<SpecLog>) -> List<SpecRun> {
+    runs_in(joined(runs, (r) -> said[runs.index_of(r)]), "t.log")
+}
+
+/// How many files `now` is worse in than `before`, each run of the two by its file, log and status.
+fn worse_in(before: List<SpecRun>, now: List<SpecRun>) -> int { worse(before, now).length }
+
+spec "a package's log read back" {
+    then "each file's verdict and failures, as they ran" {
+        let back = read_back(
+            [run("a", RED, 1), run("b", GREEN, 0), run("c", UNBUILT, 1)],
+            [RED, GREEN, UNBUILT],
+        )
+        back.map(it.file) == ["a", "b", "c"] &&
+            back.map(it.verdict.told()) == ["2 failed, 5 passed", "11 passed", "did not run: error[type.mismatch]: wants `int`"] &&
+            back[0].failures.length == 2 &&
+            back[1].failures.is_empty()
+    }
+    then "a file's own closing count, and not the package's" {
+        let own = SpecLog("${RED.of}5 failed, 1 passed in 3 files\n")
+        read_back([run("a", own, 1)], [own])[0].verdict.told() == "5 failed, 1 passed"
+    }
+}
+
+spec "a package's log kept a few files at a time" {
+    let one = joined([run("a", RED, 1)], (_r) -> RED)
+    let two = joined([run("b", UNBUILT, 1)], (_r) -> UNBUILT)
+    let both = together(together(SpecLog(""), one), two)
+    let runs = runs_in(both, "t.log")
+    then "says of each file what its own log said" {
+        runs.map(it.file).join(" ") == "a b" &&
+            runs[0].verdict.told() == "2 failed, 5 passed" &&
+            !runs[1].verdict.ran()
+    }
+    then "ends by the count of them all" { both.lines().any(it == "2 failed, 5 passed in 2 files, 0 not this host") }
+    then "is asked only for what it does not tell" {
+        untold(["b", "c", "a"], runs).join(" ") == "c" &&
+            untold(["a"], runs_in(SpecLog(""), "")).join(" ") == "a"
+    }
+}
+
+spec "a run beside the trunk's" {
+    then "red where the trunk's is red the same way is worse in nothing" { worse_in([run("a", RED, 1), run("b", UNBUILT, 1)], [run("a", RED, 1), run("b", UNBUILT, 1)]) == 0 }
+    then "a case the trunk's passes is worse, and so is a file it ran that does not run now" {
+        worse_in([run("a", GREEN, 0)], [run("a", RED, 1)]) == 1 &&
+            worse_in([run("a", RED, 1)], [run("a", UNBUILT, 1)]) == 1
+    }
+    then "a file the trunk has not is held to green" { worse_in([], [run("n", RED, 1)]) == 1 && worse_in([], [run("n", GREEN, 0)]) == 0 }
+    then "a file the trunk's did not run tells nothing against it" { worse_in([run("a", UNBUILT, 1)], [run("a", RED, 1)]) == 0 }
+    then "a case moved to another line is the same one" { worse_in([run("a", RED, 1)], [run("a", SpecLog(RED.of.replace(":57", ":61")), 1)]) == 0 }
+    then "a host run beside a not-this-host run is not comparable, never no worse" {
+        let away = SpecRun { file: "a", verdict: SpecVerdict.NotHost, failures: [], log: "" }
+        worse_in([run("a", RED, 1)], [away]) == 1 && worse_in([away], [run("a", RED, 1)]) == 1
+    }
+    then "runs on two different hosts are not comparable" {
+        let on_mac = run("a", RED, 1) with { host: HostKind.MachO }
+        let on_linux = run("a", RED, 1) with { host: HostKind.Elf }
+        worse_in([on_mac], [on_linux]) == 1
+    }
+}
+
+spec "what a test process answers as its status" {
+    then "green tests and a held verdict exit 0" {
+        test_status(.Ok("0 failed, 5 passed"), [run("a", GREEN, 0)]) == 0 &&
+            test_status(.Ok("0 files: 0 passed, 0 failed, 0 did not run, 0 not this host"), []) == 0
+    }
+    then "a failed test exits 1 even where the verdict is that it is no worse than the trunk's" {
+        test_status(
+            .Ok("no file worse than the trunk, whose own run is red the same way"),
+            [run("a", RED, 1)],
+        ) == 1
+    }
+    then "a test that did not run exits 1, and so does any refused verdict" {
+        test_status(.Ok("no worse"), [run("a", UNBUILT, 1)]) == 1 &&
+            test_status(.Err("worse than the trunk"), [run("a", GREEN, 0)]) == 1
+    }
+}

@@ -1,0 +1,78 @@
+//! SPREAD'S LOWERING: a record literal's `..` — the record it names lowered once, each field it holds given to the
+//! record being made by its name, as an init written there gives it.
+use @std.ir.{Reg}
+use @std.syntax.{SyntaxLowered}
+use features.spread.voices.{spread_otherwise, spread_unrecorded}
+use items.{avra_shown}
+use converted.{AvraLowering as ConvertedLowering}
+use field_reads.{AvraLowering as FieldsLowering}
+use layouts.{avra_element_type, avra_layout}
+use lowers.{AvraFields, AvraGivenField, AvraLowering, lowering, no_field, not_one, unlisted, unrecorded}
+
+/// A record literal's `..s`: each field `s` holds given to the record being made, an init written after it written over
+/// it — refused where `s` is no record, or holds a field the record does not declare.
+@lowering
+fn spread_given(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let giving? = cx.giving else { return cx.refuse(e, unrecorded()) }
+    let at? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let from = cx.type_of(at)
+    let held? = cx.fields(from) else {
+        giving.refused.set(true)
+        return cx.refuse(at, spread_unrecorded(avra_shown(from)))
+    }
+    let stray = held.names.find((n) -> !giving.fields.names.contains(n))
+    if stray != null {
+        giving.refused.set(true)
+        return cx.refuse(at, no_field(avra_shown(giving.fields.owner), stray!, giving.fields.names))
+    }
+    let otherwise = held.names.find((n) -> !same_field(held, giving.fields, n))
+    if otherwise != null {
+        giving.refused.set(true)
+        return cx
+            .refuse(
+                at,
+                spread_otherwise(
+                    avra_shown(from),
+                    otherwise!,
+                    field_shown(held, otherwise!),
+                    avra_shown(giving.fields.owner),
+                    field_shown(giving.fields, otherwise!),
+                ),
+            )
+    }
+    let v? = cx.operand(e, args[0]) else {
+        giving.refused.set(true)
+        return null
+    }
+    for i, name in held.names {
+        let t? = held.type_at(i) else { return cx.unlaid_at(at, held.members[i]) }
+        let l? = avra_layout(t, cx.laying) else { return cx.unlaid_at(at, t) }
+        let field? = cx.field_read(at, v, from, name, l) else {
+            giving.refused.set(true)
+            return null
+        }
+        giving.values.put(name, AvraGivenField { at: at, value: field })
+    }
+    null
+}
+
+/// Whether `held` and `made` each hold the field `name` as one type.
+fn same_field(held: AvraFields, made: AvraFields, name: string) -> bool {
+    held.type_at(held.names.index_of(name))?.spelled() == made.type_at(made.names.index_of(name))?.spelled()
+}
+
+/// The type of the field `name` of `fields`, as a reader writes it.
+fn field_shown(fields: AvraFields, name: string) -> string {
+    let t? = fields.type_at(fields.names.index_of(name)) else { return "" }
+    avra_shown(t)
+}
+
+/// A spread element: its list's elements appended to the list being filled, each made to fill it where it lies otherwise.
+@lowering
+fn spread_into(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let into? = cx.listing else { return cx.refuse(e, unlisted()) }
+    let v? = cx.operand(e, args[0]) else { return null }
+    let spread = cx.nodes(args[0]).first() ?? e
+    let _ = cx.items_joined(spread, v, avra_element_type(cx.type_of(spread), cx.laying), cx.wanted, into.list)
+    null
+}

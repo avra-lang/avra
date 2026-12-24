@@ -1,0 +1,368 @@
+//! A LOOP THAT WRITES A LIST IN PLACE OPENS IT ONCE. Each write asks again whether the list is its cell's alone, and
+//! each read and write fetches its length and where its cells lie, though nothing in the loop can change either. Here
+//! such a loop is laid twice. At the head of a turn each list it meets is opened (`Ins.Viewed`): where all may be, the
+//! loop runs to its end by the length and the cells' place fetched there; where one may not, one turn runs as written,
+//! and the next asks again. So a list another holds is copied by the write that owes the
+//! copy, never sooner, and one no turn writes is never copied.
+//!
+//! It is a law of the instructions, after the memory pass has said every count. A loop meets a list by a register or a
+//! cell that stood before it. A row that meets the list's cells alone (`RtSig.meets`) leaves its length, its cells'
+//! place and its holders as they stand. Whatever else a turn does with it — a push, a count, a store in its cell, a
+//! call it is handed to — leaves the loop as written for that list.
+use @std.ir.{
+    BoxKind,
+    Ins,
+    Layout,
+    Meets,
+    Operation,
+    Reg,
+    ViewUse,
+    dst_of,
+    reads_of,
+    remapped,
+    rt_sig_of,
+}
+
+/// `l`, each loop that writes a list in place opening it once.
+export fn loops_viewed(l: Lowered) -> Lowered { l with { fns: l.fns.map(body_viewed), entry: body_viewed(l.entry) } }
+
+/// The most instructions a loop laid twice holds.
+const LOOP_MOST: int = 400
+
+/// A loop by the places of its brackets.
+type LoopSpan = { from: int, cond: int, to: int }
+
+/// A list a loop meets: the register or the cell it is met by, and what for.
+type MetList = { by: Reg, in_cell: bool, need: ViewUse }
+
+fn body_viewed(b: Body) -> Body {
+    if !b.ins.any(it is .LoopStart) || !b.ins.any(row_meets(it) == Meets.Writes) { return b }
+    mut lays = Relaying {
+        body: b,
+        loops: loop_spans(b.ins),
+        made_at: made_places(b),
+        read_last: last_reads(b),
+        layouts: b.layouts.take(b.seats.length),
+        now: [Reg { index: r } for r in 0..b.layouts.length],
+    }
+    lays.passed(0, b.ins.length)
+    let gives = b.gives
+    b with { ins: lays.ins, layouts: lays.layouts, gives: if gives == null { null } else { lays.now[gives!.index] } }
+}
+
+/// The loops of `ins`, by where each starts.
+fn loop_spans(ins: List<Ins>) -> Map<int, LoopSpan> {
+    mut out: Map<int, LoopSpan> = {}
+    mut open: List<LoopSpan> = []
+    for at, i in ins {
+        match i {
+            .LoopStart -> open.push(LoopSpan { from: at, cond: at, to: at }),
+            .LoopCond(_) -> open.push(open.pop() with { cond: at }),
+            .LoopEnd -> {
+                let l = open.pop() with { to: at }
+                out.set(l.from, l)
+            },
+            rest -> {},
+        }
+    }
+    out
+}
+
+/// Where each register of `b` is made; before the first instruction for a seat.
+export fn made_places(b: Body) -> List<int> {
+    mut out = [-1 for _l in b.layouts]
+    for at, i in b.ins {
+        let d = dst_of(i)
+        if d != null { out[d!.index] = at }
+    }
+    out
+}
+
+/// Where each register of `b` is read last.
+fn last_reads(b: Body) -> List<int> {
+    mut out = [-1 for _l in b.layouts]
+    for at, i in b.ins { for r in reads_of(i) { out[r.index] = at } }
+    out
+}
+
+/// How `i` meets the list in its first seat, where it is a row's call; whole for anything else.
+export fn row_meets(i: Ins) -> Meets {
+    match i {
+        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> rt_sig_of(callee)?.meets ?? Meets.Whole,
+        rest -> Meets.Whole,
+    }
+}
+
+/// The cell `i` reads its answer from, opened or as it stands.
+fn cell_met(i: Ins) -> Reg? {
+    match i {
+        .Load(_, cell) -> cell,
+        .CallRt(_, callee, args) -> if opens_cell(callee) { args.first() } else { null },
+        rest -> null,
+    }
+}
+
+fn opens_cell(callee: string) -> bool { rt_sig_of(callee)?.host is .CellUnique }
+
+/// Whether `i` lets go what a scope holds: a release, or a cell's.
+fn lets_go(i: Ins) -> bool {
+    match i {
+        .Release(_) -> true,
+        .CallRtVoid(callee, _) -> rt_sig_of(callee)?.host is .CellRelease,
+        rest -> false,
+    }
+}
+
+/// Whether `i` runs code this body does not show.
+fn runs_unseen(i: Ins) -> bool {
+    match i {
+        .Call(_, _, _) or .CallPtr(_, _, _) -> true,
+        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> {
+            let sig? = rt_sig_of(callee) else { return true }
+            sig.waits || !(sig.reach is .Pure)
+        },
+        rest -> false,
+    }
+}
+
+/// Whether `i` is a row that writes a box in any other way than one cell in place.
+fn writes_whole(i: Ins) -> bool {
+    match i {
+        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> {
+            let sig? = rt_sig_of(callee) else { return false }
+            sig.writes.any(it) &&
+                sig.meets == Meets.Whole &&
+                !(sig.host is .CellUnique) &&
+                !(sig.host is .CellRelease)
+        },
+        rest -> false,
+    }
+}
+
+/// A body being laid again: the old one and what is known of it, the new one so far, and the new register each old one
+/// is read by now.
+type Relaying = {
+    body: Body,
+    loops: Map<int, LoopSpan>,
+    made_at: List<int>,
+    read_last: List<int>,
+    layouts: List<Layout>,
+    now: List<Reg>,
+    ins: List<Ins> = [],
+    /// Each list open here, by the register or cell it is met by.
+    seen: Map<int, Reg> = {},
+    /// For each old loop open here, how many new ones stand between it and the one around it.
+    past: List<int> = [],
+}
+
+impl Relaying {
+    /// The old instructions from `from` up to `to`, laid again.
+    mut fn passed(from: int, to: int) {
+        mut at = from
+        while at < to {
+            let l = self.loops.get(at)
+            let met = if l == null { [] } else { self.met(l!) }
+            if met.is_empty() {
+                let i = self.body.ins[at]
+                self.laid(i)
+                at = at + 1
+            } else {
+                self.laid_twice(l!, met)
+                at = l!.to + 1
+            }
+        }
+    }
+
+    /// `i` laid again; a list that is open is met so.
+    mut fn laid(i: Ins) {
+        let cell = cell_met(i)
+        if cell != null && self.seen.has(cell!.index) {
+            self.now[dst_of(i)!.index] = self.seen.get(cell!.index)!
+            return
+        }
+        let first = if row_meets(i) == Meets.Whole { null } else { reads_of(i).first() }
+        let view = if first == null { null } else { self.seen.get(first!.index) }
+        let was = if first == null { null } else { self.now[first!.index] }
+        if view != null { self.now[first!.index] = view! }
+        let d = dst_of(i)
+        if d != null {
+            self.now[d!.index] = Reg { index: self.layouts.length }
+            self.layouts.push(self.body.layouts[d!.index])
+        }
+        self.ins.push(self.jumped(self.renamed(i)))
+        if view != null { self.now[first!.index] = was! }
+        match i {
+            .LoopStart -> self.past.push(0),
+            .LoopEnd -> { let _ = self.past.pop() },
+            rest -> {},
+        }
+    }
+
+    /// `i` by the registers of now.
+    fn renamed(i: Ins) -> Ins { remapped(i, (r) -> self.now[r.index]) }
+
+    /// `i`, an early end of a turn past the loops laid between.
+    fn jumped(i: Ins) -> Ins {
+        match i {
+            .LoopJump(outward, again) -> Ins.LoopJump(outward + self.past.drop(self.past.length - outward).sum(), again),
+            rest -> i,
+        }
+    }
+
+    /// The register `i` makes, laid `l`.
+    mut fn made(l: Layout, i: fn(Reg) -> Ins) -> Reg {
+        let r = Reg { index: self.layouts.length }
+        self.layouts.push(l)
+        self.ins.push(i(r))
+        r
+    }
+
+    /// The loop `l`, which meets the lists `met`, laid twice.
+    mut fn laid_twice(l: LoopSpan, met: List<MetList>) {
+        let none = self.made(Layout.Word, (r) -> Ins.ConstInt(r, 0))
+        let yes = self.made(Layout.Truth, (r) -> Ins.ConstBool(r, true))
+        let no = self.made(Layout.Truth, (r) -> Ins.ConstBool(r, false))
+        self.ins.push(Ins.LoopStart)
+        self.ins.push(Ins.LoopCond(yes))
+        mut all = yes
+        mut views: List<Reg> = []
+        for m in met {
+            let list = self.body.layouts[m.by.index]
+            let by = self.now[m.by.index]
+            let box = if m.in_cell { self.made(list, (r) -> Ins.Load(r, by)) } else { by }
+            let null_one = self.made(list, (r) -> Ins.ConstInt(r, 0))
+            let view = self.made(list, (r) -> Ins.Viewed(r, box, m.need))
+            let may = self.made(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, view, null_one))
+            views.push(view)
+            self.ins.push(Ins.IfStart(all))
+            self.ins.push(Ins.ArmEnd(may))
+            all = self.made(Layout.Truth, (r) -> Ins.RegionEnd(r, no))
+        }
+        self.ins.push(Ins.IfStart(all))
+        for j, m in met { self.seen.set(m.by.index, views[j]) }
+        self.past.push(1)
+        self.ins.push(Ins.LoopStart)
+        self.passed(l.from + 1, l.to)
+        self.ins.push(Ins.LoopEnd)
+        let _ = self.past.pop()
+        for m in met { let _ = self.seen.remove(m.by.index) }
+        self.ins.push(Ins.LoopJump(0, false))
+        self.ins.push(Ins.ArmEnd(none))
+        self.past.push(0)
+        self.one_turn(l, none)
+        let _ = self.past.pop()
+        let _ = self.made(Layout.Word, (r) -> Ins.RegionEnd(r, none))
+        self.ins.push(Ins.LoopEnd)
+    }
+
+    /// One turn of the loop `l` as written, inside another: past it where its condition fails.
+    mut fn one_turn(l: LoopSpan, none: Reg) {
+        self.passed(l.from + 1, l.cond)
+        for c in reads_of(self.body.ins[l.cond]) { self.ins.push(Ins.IfStart(self.now[c.index])) }
+        self.ins.push(Ins.ArmEnd(none))
+        self.ins.push(Ins.LoopJump(0, false))
+        let _ = self.made(Layout.Word, (r) -> Ins.RegionEnd(r, none))
+        self.passed(l.cond + 1, l.to)
+    }
+
+    /// The lists the loop `l` may open once; none where it writes none of them, or may not be laid twice.
+    fn met(l: LoopSpan) -> List<MetList> {
+        if l.to - l.from > LOOP_MOST || self.turns_once(l) { return [] }
+        let turn = self.body.ins.slice(l.from + 1, l.to)
+        if turn.any(it is .Cleanup) || turn.any((i) -> self.outlives(i, l)) { return [] }
+        let unseen = turn.any(runs_unseen)
+        let moved = turn.any((i) -> writes_whole(i) && self.cell_of(reads_of(i).first()) == null)
+        mut uses: Map<int, MetList> = {}
+        mut held: Map<int, bool> = {}
+        for k, i in turn {
+            if self.cell_of(dst_of(i)) != null || self.leaving(l.from + 1 + k) { continue }
+            let how = row_meets(i)
+            for j, r in reads_of(i) {
+                let by? = self.met_by(r, l) else { continue }
+                if j > 0 || how == Meets.Whole || !self.stands(by, r, l) {
+                    held.set(by.by.index, true)
+                    continue
+                }
+                let before = uses.get(by.by.index) ?? by
+                uses.set(by.by.index, if how == Meets.Writes { by.written() } else { before })
+            }
+        }
+        let out = [m for m in uses.values() if !held.has(m.by.index) && m.may_stand(unseen, moved)]
+        if out.any(!(it.need is .Read)) { out } else { [] }
+    }
+
+    /// Whether the loop `l` is left where its first turn ends.
+    fn turns_once(l: LoopSpan) -> bool {
+        match self.body.ins[l.to - 1] {
+            .LoopJump(outward, again) -> outward == 0 && !again,
+            rest -> false,
+        }
+    }
+
+    /// Whether what `i` makes is read past the end of the loop `l`.
+    fn outlives(i: Ins, l: LoopSpan) -> bool {
+        let d? = dst_of(i) else { return false }
+        self.read_last[d.index] > l.to
+    }
+
+    /// The cell holding a list whose value `r` is, read or opened there; none for any other register.
+    fn cell_of(r: Reg?) -> Reg? {
+        if r == null { return null }
+        let at = self.made_at[r!.index]
+        if at < 0 { return null }
+        let cell? = cell_met(self.body.ins[at]) else { return null }
+        if self.is_cell(cell) && self.lists(cell) { cell } else { null }
+    }
+
+    fn is_cell(r: Reg) -> bool { self.made_at[r.index] >= 0 && self.body.ins[self.made_at[r.index]] is .Alloca }
+
+    fn lists(r: Reg) -> bool { self.body.layouts[r.index] == Layout.Boxed(BoxKind.List) }
+
+    /// What the loop `l` meets a list by where it reads `r`: the cell that holds it, or `r` itself. None where `r` is no
+    /// list, or one made in a turn, or one open already.
+    fn met_by(r: Reg, l: LoopSpan) -> MetList? {
+        if !self.lists(r) { return null }
+        let cell = self.cell_of(r)
+        let by = cell ?? r
+        if self.made_at[by.index] > l.from || self.seen.has(by.index) { return null }
+        MetList { by: by, in_cell: cell != null, need: ViewUse.Read }
+    }
+
+    /// Whether the list met by `m` in the register `r` is one the loop `l` may meet so: a cell read in the turn, never a
+    /// cell itself nor one read before the loop; or a register no row that writes answered.
+    fn stands(m: MetList, r: Reg, l: LoopSpan) -> bool {
+        if m.in_cell { return self.made_at[r.index] > l.from }
+        let at = self.made_at[r.index]
+        if at < 0 { return true }
+        match self.body.ins[at] {
+            .CallRt(_, callee, _) -> {
+                let sig? = rt_sig_of(callee) else { return false }
+                !sig.writes.any(it) && !sig.aliases.any(it)
+            },
+            .Call(_, _, _) or .CallPtr(_, _, _) -> true,
+            rest -> false,
+        }
+    }
+
+    /// Whether the instruction at `at` lets go what the fn holds as it leaves.
+    fn leaving(at: int) -> bool {
+        mut k = at
+        while lets_go(self.body.ins[k]) { k = k + 1 }
+        k > at && self.body.ins[k] is .FnExit
+    }
+}
+
+impl MetList {
+    /// It, a cell of its list written.
+    fn written() -> MetList { self with { need: if self.in_cell { ViewUse.Own } else { ViewUse.Set } } }
+
+    /// Whether it stands through a loop that runs `unseen` code or moves by a register a list that may be this one. One
+    /// that is its cell's alone does: nothing else can reach it.
+    fn may_stand(unseen: bool, moved: bool) -> bool {
+        match self.need {
+            .Own -> true,
+            .Read -> !moved && (self.in_cell || !unseen),
+            .Set -> !moved && !unseen,
+        }
+    }
+}

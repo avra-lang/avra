@@ -1,0 +1,121 @@
+//! CLOSURES' TYPING LAW: what is called is a fn, handed as many arguments as its seats take. Typing meets a called value
+//! with the fn its call wants, so a value of another type, a call of another count, or an argument its seat cannot take is the
+//! two that cannot be one; the program hears that it called one, which seat it left, or which argument is wrong and why.
+//!
+//! COST: one read of the rule at each clash of a file, and of the type of what a call stands after.
+use @std.syntax.{FN, NULLABLE, SPREAD, SyntaxMismatch, SyntaxMiss, SyntaxType, SyntaxUnseated}
+use avra.{
+    AvraArgument,
+    AvraPrimary,
+    AvraStep,
+    parse_avra_rule_id_argument,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_step,
+}
+use called.{AvraTypedFile as CalledFile}
+use features.closures.voices.{
+    nameless_seats,
+    no_fn,
+    past_seats,
+    seated_twice,
+    unfilled_seat,
+    unfit_argument,
+    unnamed_seat,
+    unwritable_seat,
+}
+use items.{AvraVoice, avra_shown}
+use laws.{AvraFault}
+use layouts.{avra_defaulted, avra_seats, seat_word}
+use lowers.{enclosing}
+use types.{AvraTypedFile}
+
+/// What the clash `m` is said as, where the arguments of a call that names a seat go to no seats of what it calls; none for
+/// any other clash.
+fn misplaced_said(m: SyntaxMismatch) -> AvraVoice? {
+    let why? = m.misplaced else { return null }
+    match why {
+        .Nameless(name) -> nameless_seats(name),
+        .Stray(name) -> unnamed_seat(name),
+        .Twice(name) -> seated_twice(name),
+        .Past(given, takes) -> past_seats(given, takes),
+        .Unfilled(names, at, t) -> unfilled_seat(seat_word(names, at), t),
+    }
+}
+
+/// What the clash `m` of `t` is said as, where it stands at a call: why its arguments go to no seats, of a value known to be
+/// no fn, of a fn by another count of arguments than its seats take, or at the argument its seat cannot take — a literal
+/// among them, which clashes by itself. None anywhere else, a value that may be absent among them.
+export fn called_said(t: AvraTypedFile, m: SyntaxMiss) -> AvraFault? {
+    let strayed = misplaced_said(m.mismatch)
+    if strayed != null { return AvraFault { at: m.at, voice: strayed! } }
+    let callee? = t.callee_of(m.at) else { return t.literal_said(m) }
+    let own = t.typed.type_at(callee)
+    let f = t.seen.laying().seen(own)
+    let head? = f.head() else { return null }
+    if head == FN {
+        let missed? = t.seats_missed(m.at, avra_seats(f)) else { return t.argument_said(m.at, callee, m.mismatch) }
+        return AvraFault { at: m.at, voice: missed }
+    }
+    if head == NULLABLE { null } else { AvraFault { at: m.at, voice: no_fn(avra_shown(own)) } }
+}
+
+impl AvraTypedFile {
+    /// Why the call `e` fills other than the seats `seats`: the first with no default it leaves, or its arguments past the
+    /// last. None where the count is right, and none where an argument names its seat or spreads: those are placed by name.
+    fn seats_missed(e: int, seats: List<SyntaxType>) -> AvraVoice? {
+        let step = AvraStep { tree: self.meant.tree, at: e }
+        let written = step.argument()
+        if written.any((a) -> a.label() != null || a.spread() != null) { return null }
+        let given = written.length + step.trail().length
+        let rest = (0..seats.length).find((i) -> seats[i].head() == SPREAD)
+        if rest == null && given > seats.length { return past_seats(given, seats.length) }
+        let left? = (given..rest ?? seats.length).find((i) -> avra_defaulted(seats[i]) == null) else { return null }
+        unfilled_seat(seat_word(self.seat_names(e), left), seats[left])
+    }
+
+    /// The argument of the call `e` of `callee` its seat cannot take, said where it stands; none where `m` blames no seat.
+    fn argument_said(e: int, callee: int, m: SyntaxMismatch) -> AvraFault? {
+        let u? = m.unseated else { return null }
+        let at? = self.argument_at(e, u.given) else { return null }
+        if m.writes { AvraFault { at: at, voice: unwritable_seat(u.value, u.takes) } } else { self.unfit_at(at, e, callee, u) }
+    }
+
+    /// The clash `m` of a literal that is an argument of a call, whole: said by the seat it fills, which gave it the type it
+    /// cannot take. None where it is no such literal, or a spread hides which seat it fills.
+    fn literal_said(m: SyntaxMiss) -> AvraFault? {
+        let tree = self.meant.tree
+        if tree.rule_of(m.at) != parse_avra_rule_id_primary ||
+            !scalar(AvraPrimary { tree: tree, at: m.at }) { return null }
+        let at? = enclosing(tree, m.at).find((n) -> tree.rule_of(n) == parse_avra_rule_id_argument) else { return null }
+        let own = AvraArgument { tree: tree, at: at }
+        let filling? = own.expr() else { return null }
+        if tree.span_of(filling.at) != tree.span_of(m.at) { return null }
+        let e? = tree.around(at) else { return null }
+        let callee? = self.callee_of(e) else { return null }
+        let written = AvraStep { tree: tree, at: e }.argument()
+        if written.any(it.spread() != null) { return null }
+        let given = written.map(it.at).index_of(at)
+        let label = own.label()?.written()
+        let seat = if label == null { self.seat_filled(callee, given) } else { self.seat_names(e).index_of(label!) }
+        self.unfit_at(at, e, callee, m.mismatch.unseating(given, seat))
+    }
+
+    /// The argument at `at` of the call `e` of `callee`, refused `u`, by the name of what is called and of its seat.
+    fn unfit_at(at: int, e: int, callee: int, u: SyntaxUnseated) -> AvraFault {
+        let step = AvraStep { tree: self.meant.tree, at: e }
+        let nameless = step.tree.rule_of(callee) == parse_avra_rule_id_step &&
+            AvraStep { tree: step.tree, at: callee }.named() == null
+        let called = if nameless { "" } else { step.tree.text_of(callee) }
+        AvraFault { at: at, voice: unfit_argument(called, self.seat_names(e).get(u.seat) ?? "", u) }
+    }
+}
+
+/// Whether the primary `p` is a number, a text or a truth: a literal that holds no value of its own to clash.
+fn scalar(p: AvraPrimary) -> bool {
+    p.number() != null ||
+        p.fraction() != null ||
+        p.scaled() != null ||
+        p.str() != null ||
+        p.yes() != null ||
+        p.no() != null
+}

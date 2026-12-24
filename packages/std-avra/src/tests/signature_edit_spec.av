@@ -1,0 +1,302 @@
+// An edit to one fn's signature in a package whose types fill another package's generics: what is lowered again is that
+// fn and what calls it, however many instances those types fill.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{AvraGenerated, generating, per_ask}
+use items.{AvraSourceFile}
+use package.{AvraPackage, AvraSources}
+
+const FILLED: AvraPackage = AvraPackage { name: "@x.held" }
+
+/// `app`'s one module: a fn whose signature is `signed`, its one caller, and `n` types, each filling `@x.held`'s generics
+/// by a fn of its own.
+fn filling_text(n: int, signed: string) -> string {
+    let types = (0..n)
+        .map(
+            (i) -> "type T${i} = { n: int }\n\nfn u${i}() -> int { id(T${i} { n: ${i} }).n + first([T${i} { n: ${i} }]).n }\n",
+        )
+    "use @x.held.{first, id}\n\n${signed}\n\nfn caller() -> int { moved(1) }\n\n${types.join("\n")}\nlet v = caller() + ${(0..n).map((i) -> "u${i}()").join(" + ")}\n"
+}
+
+/// The pieces worked again when the signature of one fn moves beside `n` types, which of their reads moved, and what the build refuses.
+fn moved_among(n: int) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@x.held").at("src/lib.av"),
+            "export fn id<T>(x: T) -> T { x }\n\nexport fn first<T>(xs: List<T>) -> T { id(xs[0]) }\n",
+        )
+    FILLED.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let build = (signed: string) -> {
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), filling_text(n, signed))
+        APP.program("src/main.av").refused.map(it.voice.said).join(" / ")
+    }
+    let first = build("fn moved(x: int) -> int { x }")
+    let before = ctx.engine.worked().length
+    let second = build("fn moved(x: int, y: int = 2) -> int { x + y }")
+    let pieces = ctx.engine.done.get().drop(before).filter(it.question.query.ends_with(".piece"))
+    let why = pieces
+        .flat_map((q) -> ctx.engine.moved_reads(q))
+        .map((q) -> q.question.query.split(".").last()!)
+        .distinct()
+    "${pieces.length} piece(s), moved: ${why.join(", ")}${first}${second}"
+}
+
+spec "a signature edit beside types that fill another package's generics" {
+    then "works again the fn and its caller, whatever the count of instances" {
+        same(
+            "${moved_among(4)}\n${moved_among(8)}",
+            "2 piece(s), moved: typed_file, layer_entry\n2 piece(s), moved: typed_file, layer_entry",
+        )
+    }
+}
+
+/// A module of `n` files, each two fns and a type, and an entry that calls into each: how many definitions are typed,
+/// resolved and lowered again as its first file goes from `was` to `now`, each a text past what it always holds.
+fn worked_beside(n: int, was: string, now: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let at = (path: string) -> EnginePlace.Package("app").at(path)
+    for i in 1..n {
+        ctx.engine
+            .buffered(
+                at("src/m${i}.av"),
+                "export type T${i} = { n: int }\n\nfn own${i}(t: T${i}) -> int { t.n + ${i} }\n\nexport fn f${i}(x: int) -> int { own${i}(T${i} { n: x }) }\n",
+            )
+    }
+    let uses = (1..n).map((i) -> "use m${i}.{f${i}}\n").join("")
+    ctx.engine
+        .buffered(
+            at("src/main.av"),
+            "use m0.{f0}\n${uses}\nlet v = f0(1) + ${(1..n).map((i) -> "f${i}(${i})").join(" + ")}\n",
+        )
+    APP
+        .list(
+            AvraSources {
+                root: "src",
+                paths: (0..n).map((i) -> "src/m${i}.av").concat(["src/main.av"]),
+            },
+        )
+    let build = (first: string) -> {
+        ctx.engine.buffered(at("src/m0.av"), first)
+        APP.program("src/main.av").refused.map(it.voice.said).join(" / ")
+    }
+    let before = build(was)
+    let standing = ctx.engine.worked().length
+    let after = build(now)
+    let again = ctx.engine.worked().drop(standing).map(it.split(".").last()!)
+    let counts = ["typed_file", "resolution", "piece"].map((q) -> "${again.filter(it == q).length}")
+    "${counts.join(" ")}${before}${after}"
+}
+
+/// `worked_beside` of 4 files, then of 8.
+fn beside_twice(was: string, now: string) -> string { "${worked_beside(4, was, now)}, ${worked_beside(8, was, now)}" }
+
+/// A file whose one exported fn calls nothing, calls a private fn beside it, and calls that fn under another name.
+const ALONE: string = "export fn f0(x: int) -> int { x }\n"
+const CALLING: string = "export fn f0(x: int) -> int { x + quiet() }\n\nfn quiet() -> int { 1 }\n"
+const CALLING_ANOTHER: string = "export fn f0(x: int) -> int { x + still() }\n\nfn still() -> int { 1 }\n"
+
+/// A file whose exported fn calls one that chooses over a private enum of the variants `variants`.
+fn choosing(variants: string) -> string {
+    "enum Kind {\n${variants}}\n\nfn rank(k: Kind) -> int { match k { .A -> 1, rest -> 0 } }\n\nexport fn f0(x: int) -> int { x + rank(Kind.A) }\n"
+}
+
+/// A file whose exported fn calls a method a private type fills of a trait beside it, which asks `asked` and is given `fills` past that.
+fn filling(asked: string, fills: string) -> string {
+    "trait Sized {\n    fn size() -> int\n${asked}}\n\ntype Box = { n: int }\n\nimpl Sized for Box {\n    fn size() -> int { self.n }\n${fills}}\n\nexport fn f0(x: int) -> int { Box { n: x }.size() }\n"
+}
+
+spec "a private declaration come or gone in one file of a module" {
+    then "works again itself and what reads its name, whatever the count of files" {
+        same(
+            [
+                beside_twice(ALONE, CALLING),
+                beside_twice(CALLING, ALONE),
+                beside_twice(CALLING, CALLING_ANOTHER),
+                beside_twice(ALONE, "type Held = { n: int }\n\n${ALONE}"),
+                beside_twice(choosing("    A\n    B\n"), choosing("    A\n    B\n    C\n")),
+                beside_twice(
+                    filling("", ""),
+                    filling("    fn twice() -> int\n", "    fn twice() -> int { self.n * 2 }\n"),
+                ),
+            ]
+                .join("\n"),
+            [
+                "2 2 2, 2 2 2",
+                "1 1 1, 1 1 1",
+                "2 2 2, 2 2 2",
+                "1 0 0, 1 0 0",
+                "2 0 2, 2 0 2",
+                "2 0 0, 2 0 0",
+            ]
+                .join("\n"),
+        )
+    }
+}
+
+/// How many files' asks are read again as a private type is declared beside `n` files, each holding a type a generator is
+/// asked of; and what the build refuses.
+fn asked_beside(n: int) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> AvraGenerated.Made([]))
+    let meta = AvraPackage { name: "@std.meta" }
+    ctx.engine
+        .buffered(
+            EnginePlace.Package(meta.name).at("src/meta.av"),
+            "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n",
+        )
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@q.gen").at("src/gen.av"),
+            "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n",
+        )
+    meta.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    let at = (path: string) -> EnginePlace.Package("app").at(path)
+    for i in 0..n {
+        ctx.engine
+            .buffered(at("src/m${i}.av"), "use @q.gen.{gen}\n\n@gen\nexport type T${i} = { n: int }\n")
+    }
+    ctx.engine.buffered(at("src/main.av"), "use m0.{T0}\n\nlet v = T0 { n: 1 }.n\n")
+    APP
+        .list(
+            AvraSources {
+                root: "src",
+                paths: (0..n).map((i) -> "src/m${i}.av").concat(["src/own.av", "src/main.av"]),
+            },
+        )
+    let build = (own: string) -> {
+        ctx.engine.buffered(at("src/own.av"), own)
+        APP.program("src/main.av").refused.map(it.voice.said).join(" / ")
+    }
+    let before = build("type Own = { n: int }\n")
+    let standing = ctx.engine.worked().length
+    let after = build("type Other = { n: int }\n\ntype Own = { n: int }\n")
+    let again = ctx.engine.worked().drop(standing).filter(it.ends_with(".asks")).length
+    "${again}${before}${after}"
+}
+
+spec "a private type declared beside types a generator is asked of" {
+    then "reads no other file's asks again, whatever the count of files" {
+        same("${asked_beside(2)}, ${asked_beside(6)}", "1, 1")
+    }
+}
+
+/// What a generator is told a type reaches, before and after a file beside it declares, edits and drops a type it names.
+fn reaches_late() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> AvraGenerated.Made([]))
+    let at = (path: string) -> EnginePlace.Package("app").at(path)
+    ctx.engine.buffered(at("src/gen.av"), "export fn gen(t: int) -> int { t }\n")
+    ctx.engine.buffered(at("src/m.av"), "use gen.{gen}\n\n@gen\nexport type T = { late: Late }\n")
+    APP.list(AvraSources { root: "src", paths: ["src/gen.av", "src/m.av", "src/own.av"] })
+    [
+        "type Own = { n: int }\n",
+        "type Late = { n: int }\n",
+        "type Late = { n: Own }\n\ntype Own = { b: bool }\n",
+        "type Own = { n: int }\n",
+    ]
+        .map(
+            (own) -> {
+                ctx.engine.buffered(at("src/own.av"), own)
+                APP
+                    .reach_of(
+                        AvraSourceFile.Written("src/m.av"),
+                        "T",
+                        "",
+                    )
+                    .types()
+                    .map((t) -> t.sited()!.text.replace("@gen\n", ""))
+                    .join(", ")
+            },
+        )
+        .join(" | ")
+}
+
+spec "a type a generator is told of, declared later beside the type that names it" {
+    then "is told once it stands, told anew as it is edited, and told no more once it is gone" {
+        same(
+            reaches_late(),
+            "export type T = { late: Late } | export type T = { late: Late }, type Late = { n: int } | export type T = { late: Late }, type Late = { n: Own }, type Own = { b: bool } | export type T = { late: Late }",
+        )
+    }
+}
+
+/// What a generator is told a type reaches when two files each keep a private type of one name: the site's own.
+fn reaches_own() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> AvraGenerated.Made([]))
+    let at = (path: string) -> EnginePlace.Package("app").at(path)
+    ctx.engine.buffered(at("src/gen.av"), "export fn gen(t: int) -> int { t }\n")
+    ctx.engine
+        .buffered(
+            at("src/m.av"),
+            "use gen.{gen}\n\ntype Own = { n: int }\n\n@gen\nexport type T = { o: Own }\n",
+        )
+    ctx.engine.buffered(at("src/z.av"), "type Own = { b: bool }\n")
+    APP.list(AvraSources { root: "src", paths: ["src/gen.av", "src/m.av", "src/z.av"] })
+    APP
+        .reach_of(
+            AvraSourceFile.Written("src/m.av"),
+            "T",
+            "",
+        )
+        .types()
+        .map((t) -> t.sited()!.text.replace("@gen\n", ""))
+        .join(", ")
+}
+
+spec "a type a generator is told of, kept private by two files" {
+    then "is the one the site's own file declares" {
+        same(reaches_own(), "export type T = { o: Own }, type Own = { n: int }")
+    }
+}
+
+/// What a generator is told a type reaches when its file imports, by `use_line`, but the site does not name, a type.
+fn reaches_imported(use_line: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> AvraGenerated.Made([]))
+    let at = (path: string) -> EnginePlace.Package("app").at(path)
+    ctx.engine.buffered(at("src/gen.av"), "export fn gen(t: int) -> int { t }\n")
+    ctx.engine.buffered(at("src/lib.av"), "export type AnswerParts = { n: int }\n")
+    ctx.engine
+        .buffered(
+            at("src/m.av"),
+            "use gen.{gen}\n${use_line}\n\n@gen\nexport type T = { n: int }\n",
+        )
+    APP
+        .list(
+            AvraSources {
+                root: "src",
+                paths: ["src/gen.av", "src/lib.av", "src/m.av"],
+            },
+        )
+    APP
+        .reach_of(
+            AvraSourceFile.Written("src/m.av"),
+            "T",
+            "",
+        )
+        .types()
+        .map((t) -> t.sited()!.text.replace("@gen\n", ""))
+        .join(", ")
+}
+
+spec "a type a generator is told of, imported by its file but not named by its site" {
+    then "is handed to the generator under its declared name" {
+        same(
+            reaches_imported("use lib.{AnswerParts}"),
+            "export type T = { n: int }, export type AnswerParts = { n: int }",
+        )
+    }
+    then "is handed under its imported alias, as the file reads it" {
+        same(
+            reaches_imported("use lib.{AnswerParts as Parts}"),
+            "export type T = { n: int }, export type AnswerParts = { n: int }",
+        )
+    }
+}

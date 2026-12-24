@@ -1,0 +1,87 @@
+// Each `extern fn` held to what its package's C declares, in a real package read by a real clang: at another width, of
+// another count, in another register, and what no header knows; and what agrees.
+use tested.{standing}
+use tests.support.packaged.{package_run}
+use @std.test.{same}
+
+let _ = standing()
+
+/// A C file of plain fns, no header of its package's naming them.
+const C: string = "int width(int n) { return n; }\nunsigned bits(void) { return 4000000000u; }\nlong long wide(long long n) { return n; }\ndouble half(double x) { return x / 2; }\nint pair(int a, int b) { return a + b; }\nvoid quiet(int n) { (void)n; }\nconst char* name(void) { return \"it\"; }\nint length(const char* s) { int n = 0; while (s[n]) n++; return n; }\nvoid bump(int* n) { *n += 1; }\nint many(int n, ...) { return n; }\n"
+
+/// What building the program `source` over that C comes to, its manifest naming `headers`: what it prints, or why it is
+/// refused, its place left off.
+fn over_c(source: string, headers: string = "") -> string {
+    let said = package_run(
+        {
+            "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n${headers}",
+            "src/main.av": source,
+            "src/c/plain.c": C,
+            "plain.h": "int width(int n);\n",
+        },
+    )
+    if said.contains("error[") { said.substring(said.index_of("error["), said.length) } else { said }
+}
+
+spec "an `extern fn` and its C" {
+    then "agree at each width, register, address and answer C declares" {
+        same(
+            over_c(
+                "extern fn width(n: i32) -> i32\nextern fn bits() -> u32\nextern fn wide(n: int) -> int\nextern fn half(x: float) -> float\nextern fn name() -> string\nextern fn length(s: string) -> i32\nextern fn bump(mut n: i32)\nextern fn quiet(n: i32)\nmut n = 4\nbump(n)\nquiet(n)\nprintln(\"\${width(-1)} \${bits()} \${wide(-1)} \${half(3.0)} \${length(\"abc\")} \${n}\")\n",
+            ),
+            "-1 4000000000 -1 1.5 3 5",
+        )
+    }
+    then "are refused where a word is read at another width, or in another register" {
+        same(
+            [
+                over_c("extern fn width(n: i32) -> int\nprintln(\"\${width(-1)}\")\n"),
+                over_c("extern fn width(n: float) -> i32\nprintln(\"\${width(1.0)}\")\n"),
+                over_c("extern fn half(x: int) -> float\nprintln(\"\${half(1)}\")\n"),
+                over_c("extern fn bits() -> i32\nprintln(\"\${bits()}\")\n"),
+            ]
+                .join("\n"),
+            [
+                "error[externs.unlike]: `width` is not what its C declares: it answers `int`, and C answers `int32_t`",
+                "error[externs.unlike]: `width` is not what its C declares: seat `n` is `float`, and C reads `int32_t`",
+                "error[externs.unlike]: `half` is not what its C declares: seat `x` is `int`, and C reads `double`",
+                "error[externs.unlike]: `bits` is not what its C declares: it answers `i32`, and C answers `uint32_t`",
+            ]
+                .join("\n"),
+        )
+    }
+    then "are refused at another count of seats, over any number of them, at an answer C never makes, and by a value where C reads an address" {
+        same(
+            [
+                over_c("extern fn pair(a: i32) -> i32\nprintln(\"\${pair(1)}\")\n"),
+                over_c("extern fn many(n: i32) -> i32\nprintln(\"\${many(1)}\")\n"),
+                over_c("extern fn quiet(n: i32) -> i32\nprintln(\"\${quiet(1)}\")\n"),
+                over_c("extern fn length(s: int) -> i32\nprintln(\"\${length(1)}\")\n"),
+            ]
+                .join("\n"),
+            [
+                "error[externs.unlike]: `pair` is not what its C declares: C takes 2 seats, and this writes 1 seat",
+                "error[externs.unlike]: `many` is not what its C declares: C takes any number of seats there",
+                "error[externs.unlike]: `quiet` is not what its C declares: it answers `i32`, and C answers `void`",
+                "error[externs.unlike]: `length` is not what its C declares: seat `s` is `int`, and C reads `const char*`",
+            ]
+                .join("\n"),
+        )
+    }
+    then "are held to the headers a manifest names, and what none declares is refused" {
+        same(
+            [
+                over_c(
+                    "extern fn width(n: i32) -> i32\nprintln(\"\${width(-1)}\")\n",
+                    headers: "\n[link]\nheaders = [\"plain.h\"]\n",
+                ),
+                over_c(
+                    "extern fn wide(n: int) -> int\nprintln(\"\${wide(-1)}\")\n",
+                    headers: "\n[link]\nheaders = [\"plain.h\"]\n",
+                ),
+            ]
+                .join("\n"),
+            "-1\nerror[externs.unheaded]: no header of this package declares `wide`",
+        )
+    }
+}

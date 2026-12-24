@@ -1,0 +1,672 @@
+//! A DECLARATION AS A GENERATOR READS IT: its `@std.meta` value — each record, enum and fn the `@std.meta` records that
+//! make it, each type as its `Kind` and the words that kind spells, an alias the type it stands for. A generator's tool
+//! takes it spoken, as a literal in its own entry; a collect reads it laid, as the binary's own data (meta_value.av).
+use @std.engine.encoding.{Encoded}
+use @std.engine.hash.{EngineHash}
+use avra.{
+    AVRA,
+    AvraAnnotation,
+    AvraCmember,
+    AvraCollect_,
+    AvraCollected_enum,
+    AvraInstance,
+    AvraMark_argument,
+    AvraParam,
+    AvraStmt,
+    AvraComponent_,
+    AvraDecl,
+    AvraEnum_,
+    AvraFn_,
+    AvraPayload,
+    AvraTy,
+    AvraType_,
+    parse_avra_rule_id_annotation,
+    parse_avra_token_id_doc_comment,
+    parsed,
+}
+use @std.meta.{Kind, Seat}
+use @std.syntax.{FN, NULLABLE, SyntaxHead, SyntaxTree, SyntaxType, made_type}
+use items.{AvraPackageFile, docs_led, unquote_text}
+use meta_value.{
+    AvraMetaField,
+    AvraMetaValue,
+    kind_value,
+    meta_text,
+    meta_texts,
+    spelled_value,
+    told,
+    told_present,
+    told_text,
+}
+use items.{AvraScheme, expansion_of, params_of, statements, ty_term, written_scheme}
+use layouts.{DYN_HEAD, LANGUAGE_TYPES, RESULT}
+use places.{seat_prop, stateful, valued}
+
+/// How a site's literal reads: each alias the site reaches, by its name, as the type it stands for; the module the site
+/// is declared in, as `@std.meta` names one; the identity each annotation written in the site names where the site
+/// stands, by the annotation's place in the site's tree; which of those fns are rules, called over a value; and the
+/// declarations each `collect enum` gathers; and of the declaration read, whether it is exported, its doc and its place.
+/// EVERY PLACE A SITE HANDS IS COUNTED FROM THE START OF THE ITEM THAT HOLDS IT, its doc first, so an item that only moves
+/// hands its generator the same value; none where no `file` is named.
+export type AvraSiteTypes = { aliases: Map<string, AvraScheme> = {}, home: string = "", file: string = "", offset: int = 0, keys: Map<int, EngineHash> = {}, impls: List<string> = [], variants: List<AvraSiteVariant> = [], rules: List<EngineHash> = [], exported: bool = false, doc: string? = null, at: AvraMetaValue = AvraMetaValue.Absent }
+
+/// A declaration a `collect enum` gathers: its name, text, module, file and annotation identities; and the file it stands
+/// in, as the package knows it.
+@Encoded
+export type AvraSiteVariant = { name: string = "", text: string, home: string = "", file: string = "", keys: Map<int, EngineHash> = {}, at: AvraPackageFile? = null }
+
+/// The aliases the declarations written as `texts` make, each by its name.
+export fn site_types(texts: List<string>) -> AvraSiteTypes {
+    mut aliases: Map<string, AvraScheme> = {}
+    for s in texts.flat_map((t) -> statements(parsed(t))) {
+        let t? = s.decl()?.type_() else { continue }
+        let name? = t.ident()?.written() else { continue }
+        let stands? = expansion_of(t) else { continue }
+        aliases.set(name, stands)
+    }
+    AvraSiteTypes { aliases: aliases }
+}
+
+/// The `@std.meta` value the first declaration written in `text` is, spoken — an instance its `Named`, a method its
+/// owner's; none where it is none a generator reads.
+export fn site_literal(text: string, owner: string? = null, types: AvraSiteTypes = AvraSiteTypes {}) -> string? { site_value(text, owner, types)?.spoken() }
+
+/// The `@std.meta` value the first declaration written in `text` is; none where it is none a generator reads.
+export fn site_value(text: string, owner: string? = null, types: AvraSiteTypes = AvraSiteTypes {}) -> AvraMetaValue? {
+    statements(parsed(text)).find_map((s) -> types.stmt_value(s, owner))
+}
+
+/// What a generator's first seat takes: the `@std.meta` record a site's literal is.
+@Encoded
+export enum AvraSiteSeat {
+    Type
+    Fn
+    Named
+}
+
+impl AvraSiteSeat {
+    /// The read of `@std.meta`'s `AskedSite` that answers it.
+    fn reads() -> string {
+        match self { .Type -> "as_type()", .Fn -> "as_fn()", .Named -> "as_named()" }
+    }
+}
+
+/// The seat the first declaration written in `text` fills; none where it declares nothing.
+export fn site_seat(text: string) -> AvraSiteSeat? { statements(parsed(text)).find_map(stmt_seat) }
+
+/// The seat the statement `s` fills; none where it declares nothing.
+fn stmt_seat(s: AvraStmt) -> AvraSiteSeat? {
+    if s.plain()?.instance() ?? s.decl()?.instance() != null { return AvraSiteSeat.Named }
+    let d? = s.decl() else { return null }
+    if d.fn_() == null { AvraSiteSeat.Type } else { AvraSiteSeat.Fn }
+}
+
+/// The `@std.meta` value the declaration `d` is, spoken: a record's or an enum's `Type`, a fn's `Fn`; none for any other.
+export fn decl_literal(d: AvraDecl, owner: string? = null) -> string? { AvraSiteTypes {}.decl_value(d, owner)?.spoken() }
+
+impl AvraSiteTypes {
+    /// The `@std.meta` value the statement `s` declares — an instance its `Named`, a fn of `owner` a method of it, each
+    /// carrying the annotations written on it; none where it is none a generator reads.
+    fn stmt_value(s: AvraStmt, owner: string?) -> AvraMetaValue? {
+        let i = s.plain()?.instance() ?? s.decl()?.instance()
+        if i != null { return self.instance_value(i!) }
+        let d? = s.decl() else { return null }
+        (self with { doc: doc_of(s.tree, s.at) }).decl_value(d, owner, s.annotation())
+    }
+
+    /// The `@std.meta` value the declaration `d` is, carrying the annotations `marks` written on it: a record's or an
+    /// enum's `Type`, a fn's `Fn`; none for any other. A `Type` is exported as the declaration is.
+    fn decl_value(d: AvraDecl, owner: string?, marks: List<AvraAnnotation> = []) -> AvraMetaValue? {
+        let typed = self with { exported: d.exported() != null, at: self.place(d.tree, d.at) }
+        let t = d.type_()
+        if t != null { return typed.record_value(t!, marks) }
+        let e = d.enum_()
+        if e != null { return typed.enum_value(e!, marks) }
+        let c = d.component_()
+        if c != null { return typed.component_value(c!, marks) }
+        let g = d.collected_enum()
+        if g != null { return typed.collect_value(g!, marks) }
+        let f? = d.fn_() else { return null }
+        (self with { at: self.head_place(f) }).fn_value(f, owner, marks)
+    }
+
+    /// Where the node `at` of `tree` stands in the site, as a `Loc`; absent where the site names no file.
+    fn place(tree: SyntaxTree, at: int?) -> AvraMetaValue {
+        let e? = at else { return AvraMetaValue.Absent }
+        let span? = tree.span_of(e) else { return AvraMetaValue.Absent }
+        self.spanned(span.from, span.to)
+    }
+
+    /// The octets `from` up to `to` of the site, as a `Loc`; absent where it names no file.
+    fn spanned(from: int, to: int) -> AvraMetaValue {
+        if self.file.is_empty() { return AvraMetaValue.Absent }
+        AvraMetaValue
+            .Record(
+                "Loc",
+                [
+                    told("file", meta_text(self.file)),
+                    told("lo", AvraMetaValue.Int(from)),
+                    told("hi", AvraMetaValue.Int(to)),
+                ],
+            )
+    }
+
+    /// Where the head of the fn `f` stands: all it writes before its body, so an edit of the body moves no place.
+    fn head_place(f: AvraFn_) -> AvraMetaValue {
+        let span? = f.tree.span_of(f.at) else { return AvraMetaValue.Absent }
+        let body? = f.block() else { return self.spanned(span.from, span.to) }
+        self.spanned(span.from, f.tree.token_before(body.at - f.tree.size(body.at))?.to ?? span.to)
+    }
+
+    /// The instance `i` as the `Named` its component's `declares` is asked of; none where it binds no name.
+    fn instance_value(i: AvraInstance) -> AvraMetaValue? {
+        let b? = i.bound() else { return null }
+        AvraMetaValue
+            .Record("Named", [told("name", meta_text(b.written())), told("at", self.place(b.tree, b.at))])
+    }
+
+    /// The record or named type `t` declares as a `Type`, carrying `marks`: a named type's shape its `over`; none for an
+    /// alias or a declaration of neither.
+    fn record_value(t: AvraType_, marks: List<AvraAnnotation>) -> AvraMetaValue? {
+        let params = params_of(t.tparams())
+        let name = t.ident()?.written() ?? ""
+        let record? = t.record_type() else {
+            if t.aliased() != null { return null }
+            let shape? = t.ty() else { return null }
+            return self.type_value(name, [], [], params, marks, self.kind_written(shape, params, UNSPELLED))
+        }
+        let fields = [self
+            .field_value(
+                w!.written(),
+                f.ty(),
+                params,
+                self.default_code(f.tree, f.expr()?.at),
+                f.annotation(),
+                doc: doc_of(f.tree, f.at),
+                at: self.place(f.tree, w!.at),
+            ) for f in record.field() for w in [f.word()] if w != null]
+        self
+            .type_value(
+                name,
+                fields,
+                [],
+                params,
+                marks,
+                null,
+                null,
+                [n! for f in record.field() for n in [f.name()] if n != null],
+            )
+    }
+
+    /// The component `c` declares as a `Type`, carrying `marks`: each head seat a field, then each member as written — a
+    /// word and a type a field, a `state` one a place, an event a field that says its seats.
+    fn component_value(c: AvraComponent_, marks: List<AvraAnnotation>) -> AvraMetaValue {
+        let params = params_of(c.tparams())
+        let heads = [self.head_value(p, b!.written(), params, stateful(c)) for p in c.param() for b in [p.bound()] if b != null]
+        let members = [f! for m in c.cmember() for f in [self.member_value(m, params)] if f != null]
+        let spreads = [n! for m in c.cmember() for n in [m.name()] if n != null]
+        self.type_value(c.word()?.written() ?? "", heads.concat(members), [], params, marks, null, self.component_body(c), spreads)
+    }
+
+    /// The head seat `p` named `name` as a field, in a component that holds a `state` where `holds`: a prop as `places`
+    /// reads one, and a place where it is written `state` or is a prop whose type, each alias read through, compares by
+    /// value.
+    fn head_value(p: AvraParam, name: string, params: List<string>, holds: bool) -> AvraMetaValue {
+        let prop = seat_prop(p, holds)
+        let place = p.shared() != null || prop && self.by_value(p.ty(), params)
+        self
+            .field_value(
+                name,
+                p.ty(),
+                params,
+                self.default_code(p.tree, p.expr()?.at),
+                p.annotation(),
+                place,
+                prop,
+                doc: doc_of(p.tree, p.at),
+                at: self.place(p.tree, p.bound()?.at),
+            )
+    }
+
+    /// Whether the written type `t`, each alias read through, compares by value.
+    fn by_value(t: AvraTy?, params: List<string>) -> bool {
+        let written? = t else { return false }
+        valued(self.read_through(written_scheme(ty_term(written, params), params).ty, []))
+    }
+
+    /// The member `m` as a field: an event one saying its seats, one written as a word and a type a field — a place where
+    /// it is written `state`; none for any other member.
+    fn member_value(m: AvraCmember, params: List<string>) -> AvraMetaValue? {
+        let e = m.event()
+        if e != null {
+            let says = AvraMetaValue
+                .List(
+                    [self.param_value(b!.written(), p, params, false) for p in e!.param() for b in [p.bound()] if b != null],
+                )
+            return self
+                .field_value(
+                    e!.word()?.written() ?? "",
+                    null,
+                    params,
+                    null,
+                    m.annotation(),
+                    false,
+                    false,
+                    says,
+                    doc_of(m.tree, m.at),
+                    self.place(m.tree, e!.word()?.at),
+                )
+        }
+        let w? = m.word() else { return null }
+        if m.ty() == null { return null }
+        self
+            .field_value(
+                w.written(),
+                m.ty(),
+                params,
+                self.default_code(m.tree, m.expr()?.at),
+                m.annotation(),
+                m.shared() != null,
+                doc: doc_of(m.tree, m.at),
+                at: self.place(m.tree, w.at),
+            )
+    }
+
+    /// The body statements `c` holds as a `Stmts` template: the span from its first body statement through its last, at
+    /// its place in the file, else none where it holds none.
+    fn component_body(c: AvraComponent_) -> AvraMetaValue? {
+        let body = c.cmember().filter((m) -> m.headed() != null || m.plain() != null)
+        if body.is_empty() { return null }
+        let first = c.tree.span_of(body.first()!.at)?.from ?? 0
+        let last = c.tree.span_of(body.last()!.at)?.to ?? first
+        self.template("Stmts", first, c.tree.text.substring(first, last))
+    }
+
+    /// The enum `e` declares as a `Type`, carrying `marks`: each variant's payload a field, named by its place (`_0`)
+    /// where it carries none.
+    fn enum_value(e: AvraEnum_, marks: List<AvraAnnotation>) -> AvraMetaValue {
+        let params = params_of(e.tparams())
+        let variants = [self
+            .variant_value(
+                w!.written(),
+                v.payload(),
+                params,
+                v.annotation(),
+                doc_of(v.tree, v.at),
+                self.place(v.tree, v.at),
+            ) for v in e.variant() for w in [v.word()] if w != null]
+        self.type_value(e.ident()?.written() ?? "", [], variants, params, marks)
+    }
+
+    /// The collected enum `c` declares as a `Type`, carrying `marks`: each declaration its mark gathers a variant.
+    fn collect_value(c: AvraCollected_enum, marks: List<AvraAnnotation>) -> AvraMetaValue {
+        let variants = [v! for m in self.variants for v in [self.member_variant(m)] if v != null]
+        self.type_value(c.ident()?.written() ?? "", [], variants, [], marks)
+    }
+
+    /// The variant a gathered declaration `m` makes: its payload its record's fields where it declares a record, else none.
+    fn member_variant(m: AvraSiteVariant) -> AvraMetaValue? {
+        let read = AvraSiteTypes {
+            aliases: self.aliases,
+            home: m.home,
+            file: m.file,
+            offset: self.offset,
+            keys: m.keys,
+        }
+        let s? = statements(parsed(m.text)).first() else { return null }
+        let d? = s.decl() else { return null }
+        let t? = d.type_() else { return null }
+        let params = params_of(t.tparams())
+        let held = [f for f in t.record_type()?.field() ?? [] if f.word() != null]
+        let fields = [read
+            .field_value(
+                w!.written(),
+                f.ty(),
+                params,
+                read.default_code(f.tree, f.expr()?.at),
+                f.annotation(),
+                doc: doc_of(f.tree, f.at),
+                at: read.place(f.tree, w!.at),
+            ) for f in held for w in [f.word()]]
+        variant_of(
+            t.ident()?.written() ?? m.name,
+            held.map((f) -> spelled_value(read.kind_written(f.ty(), params, UNSPELLED))),
+            fields,
+            read.marked(s.annotation()),
+            doc_of(s.tree, s.at),
+            read.place(d.tree, d.at),
+        )
+    }
+
+    /// The fn `f` declares as a `Fn`, carrying `marks`; none for one with no name.
+    fn fn_value(f: AvraFn_, owner: string?, marks: List<AvraAnnotation>) -> AvraMetaValue? {
+        let name? = f.word()?.written() else { return null }
+        let params = params_of(f.tparams())
+        let seats = [self.param_value(b!.written(), p, params, p.writes() != null) for p in f.param() for b in [p.bound()] if b != null]
+        let k = self.kind_written(f.ty(), params, Kind.Void)
+        AvraMetaValue
+            .Record(
+                "Fn",
+                [
+                    told("name", meta_text(name)),
+                    told("params", AvraMetaValue.List(seats)),
+                    told("answer", spelled_value(k)),
+                    told("at", self.at),
+                    told("answers", kind_value(k)),
+                    told_text("owner", owner),
+                    told_text("doc", self.doc),
+                    self.annotated(marks),
+                ],
+            )
+    }
+
+    /// A `Field` named `name` of the written type `t`, its default the `Code` template `default`, carrying the annotations
+    /// `marks` written on it and the `doc` written before it: a place where `state`, a prop where `prop`, and an event where
+    /// it `says` its seats.
+    fn field_value(
+        name: string,
+        t: AvraTy?,
+        params: List<string>,
+        default: AvraMetaValue?,
+        marks: List<AvraAnnotation>,
+        state: bool = false,
+        prop: bool = false,
+        says: AvraMetaValue? = null,
+        doc: string? = null,
+        at: AvraMetaValue = AvraMetaValue.Absent,
+    ) -> AvraMetaValue {
+        let k = self.kind_written(t, params, UNSPELLED)
+        let shape = [
+            told("name", meta_text(name)),
+            told("ty", spelled_value(k)),
+            told("at", at),
+            told("kind", kind_value(k)),
+            told("defaulted", AvraMetaValue.Bool(default != null)),
+        ]
+        let placed = [
+            told_present("default", default),
+            told_present("says", says),
+            told("state", AvraMetaValue.Bool(state), state),
+            told("prop", AvraMetaValue.Bool(prop), prop),
+            told_text("doc", doc),
+        ]
+        AvraMetaValue.Record("Field", shape.concat(placed).concat(self.marked(marks)))
+    }
+
+    /// The expression at `at` in `tree` as a `Code` template, at its place in the file; none where none is written.
+    fn default_code(tree: SyntaxTree, at: int?) -> AvraMetaValue? {
+        let e? = at else { return null }
+        let span? = tree.span_of(e) else { return null }
+        self.template("Code", span.from, tree.text.substring(span.from, span.to))
+    }
+
+    /// The `@std.meta` record `head` holding the template of `text`, written at `from` in the site.
+    fn template(head: string, from: int, text: string) -> AvraMetaValue {
+        let parts = [meta_text(self.file), AvraMetaValue.Int(self.offset + from), meta_texts([text]), AvraMetaValue.List([])]
+        AvraMetaValue.Record(head, [told("node", AvraMetaValue.Variant("Node", "Template", parts))])
+    }
+
+    /// A `Variant` named `name` carrying `payload`, each part a field named by its word, else by its place as a name a
+    /// pattern binds (`_0`), carrying the annotations `marks` written on it.
+    fn variant_value(
+        name: string,
+        payload: List<AvraPayload>,
+        params: List<string>,
+        marks: List<AvraAnnotation>,
+        doc: string?,
+        at: AvraMetaValue,
+    ) -> AvraMetaValue {
+        let fields = [self
+            .field_value(
+                p.word()?.written() ?? "_${j}",
+                p.ty(),
+                params,
+                null,
+                p.annotation(),
+                doc: doc_of(p.tree, p.at),
+                at: self.place(p.tree, p.word()?.at ?? p.at),
+            ) for j, p in payload]
+        variant_of(
+            name,
+            payload.map((p) -> spelled_value(self.kind_written(p.ty(), params, UNSPELLED))),
+            fields,
+            self.marked(marks),
+            doc,
+            at,
+        )
+    }
+
+    /// The seat `p` as a `Param` named `name`.
+    fn param_value(name: string, p: AvraParam, params: List<string>, mutable: bool) -> AvraMetaValue {
+        let k = self.kind_written(p.ty(), params, UNSPELLED)
+        AvraMetaValue
+            .Record(
+                "Param",
+                [
+                    told("name", meta_text(name)),
+                    told("ty", spelled_value(k)),
+                    told("mutable", AvraMetaValue.Bool(mutable)),
+                    told("settled", AvraMetaValue.Bool(p.held() != null)),
+                    told("at", self.place(p.tree, p.bound()?.at)),
+                    told("kind", kind_value(k)),
+                ],
+            )
+    }
+
+    /// The `Kind` the written type `t` is, its type parameters `params`, each alias read through; `unwritten` where none
+    /// is written.
+    fn kind_written(t: AvraTy?, params: List<string>, unwritten: Kind) -> Kind {
+        let written? = t else { return unwritten }
+        let scheme = written_scheme(ty_term(written, params), params)
+        kind_of(self.read_through(scheme.ty, []), scheme.names)
+    }
+
+    /// The type `t` with each alias it names the type it stands for — one an alias reaches through itself, `through`,
+    /// left as named.
+    fn read_through(t: SyntaxType, through: List<string>) -> SyntaxType {
+        if self.aliases.is_empty() { return t }
+        let head? = t.head() else { return t }
+        let args = t.args().map((a) -> self.read_through(a, through))
+        let read = if args.is_empty() { t } else { made_type(head, args) }
+        let name = head.name()
+        if through.contains(name) { return read }
+        let stands? = self.aliases.get(name) else { return read }
+        self.read_through(stands.ty.filled(args), through.concat([name]))
+    }
+
+    /// A `Type` over its fields, its variants and its parameters, declared in the module the site is, carrying `marks`;
+    /// `over` is the shape a named type stands over, absent for a record or an enum.
+    fn type_value(
+        name: string,
+        fields: List<AvraMetaValue>,
+        variants: List<AvraMetaValue>,
+        params: List<string>,
+        marks: List<AvraAnnotation>,
+        over: Kind? = null,
+        body: AvraMetaValue? = null,
+        spreads: List<string> = [],
+    ) -> AvraMetaValue {
+        let shape = [
+            told("name", meta_text(name)),
+            told("fields", AvraMetaValue.List(fields)),
+            told("variants", AvraMetaValue.List(variants)),
+            told("at", self.at),
+            told("module", meta_text(self.home)),
+        ]
+        let held = [
+            told("exported", AvraMetaValue.Bool(self.exported)),
+            told("params", meta_texts(params)),
+            told("over", kind_value(over ?? UNSPELLED), over != null),
+            told_present("body", body),
+        ]
+        let named = [
+            told("spreads", meta_texts(spreads), !spreads.is_empty()),
+            told("impls", meta_texts(self.impls), !self.impls.is_empty()),
+            told_text("doc", self.doc),
+            self.annotated(marks),
+        ]
+        AvraMetaValue.Record("Type", shape.concat(held).concat(named))
+    }
+
+    /// The annotations `marks` as a member's `marks` — what a derive reads — and its `annotations`; spoken where any is
+    /// written.
+    fn marked(marks: List<AvraAnnotation>) -> List<AvraMetaField> {
+        let as_marks = self.written_as(marks, MARK)
+        [told("marks", AvraMetaValue.List(as_marks), !as_marks.is_empty()), self.annotated(marks)]
+    }
+
+    /// The annotations `marks` as a declaration's own `annotations` — what a generator reads of the item it marks,
+    /// `@keyed` beside `@Relation`; spoken where any is written.
+    fn annotated(marks: List<AvraAnnotation>) -> AvraMetaField {
+        let written = self.written_as(marks, ANNOTATION)
+        told("annotations", AvraMetaValue.List(written), !written.is_empty())
+    }
+
+    /// Each of the annotations `marks` as the `@std.meta` record `word` names.
+    fn written_as(marks: List<AvraAnnotation>, word: string) -> List<AvraMetaValue> {
+        [a! for m in marks for a in [self.annotation_value(m, word)] if a != null]
+    }
+
+    /// The template a rule annotation `a` calls, its value spliced between its parts; none for an annotation that is no
+    /// rule or whose name resolves to none.
+    fn call_parts(a: AvraAnnotation) -> List<string> {
+        let key? = self.keys.get(a.at) else { return [] }
+        if !self.rules.contains(key) { return [] }
+        let name? = annotation_word(a) else { return [] }
+        let args = (a.mark_argument() ?? []).map((w) -> w.written()).join(", ")
+        ["${name}(", if args == "" { ")" } else { ", ${args})" }]
+    }
+
+    /// The annotation `a` as the `@std.meta` record `word` names, by its name without its `@`, each argument as written,
+    /// the identity of what its name names where the site stands, and its call where it is a rule; none where it names
+    /// nothing.
+    fn annotation_value(a: AvraAnnotation, word: string) -> AvraMetaValue? {
+        let name? = annotation_word(a) else { return null }
+        let key = self.keys.get(a.at)
+        let call = if word == ANNOTATION { self.call_parts(a) } else { [] }
+        let written = a.mark_argument() ?? []
+        let args = [mark_value(w.written()) for w in written if !self.named_arg(w)]
+        let named = [n! for w in written if self.named_arg(w) for n in [self.named_value(w)] if n != null]
+        let called = if call.is_empty() { [] } else { [told("call", meta_texts(call))] }
+        let made = [
+            told("name", meta_text(name)),
+            told("args", meta_texts(args)),
+            told("at", self.place(a.tree, a.at)),
+            told("named", AvraMetaValue.List(named), !named.is_empty()),
+            told("key", meta_text(key?.spelled() ?? ""), key != null),
+        ]
+        AvraMetaValue.Record(word, made.concat(called))
+    }
+
+    /// Whether the mark argument `w` names its value, as `present: in_line`.
+    fn named_arg(w: AvraMark_argument) -> bool { w.argument()?.label() != null }
+
+    /// The `@std.meta.MarkArg` the named mark argument `w` is, label and value as written.
+    fn named_value(w: AvraMark_argument) -> AvraMetaValue? {
+        let a? = w.argument() else { return null }
+        let label? = a.label() else { return null }
+        let span? = w.tree.span_of(a.expr()?.at ?? w.at) else { return null }
+        let value = mark_value(w.tree.text.substring(span.from, span.to))
+        AvraMetaValue.Record("MarkArg", [told("label", meta_text(label.written())), told("value", meta_text(value))])
+    }
+}
+
+/// A `Variant` named `name` carrying the types `payload` spells, its payload's `fields`, its `marked` annotations, its `doc`
+/// and its place `at`.
+fn variant_of(
+    name: string,
+    payload: List<AvraMetaValue>,
+    fields: List<AvraMetaValue>,
+    marked: List<AvraMetaField>,
+    doc: string?,
+    at: AvraMetaValue,
+) -> AvraMetaValue {
+    let made = [
+        told("name", meta_text(name)),
+        told("payload", AvraMetaValue.List(payload)),
+        told("at", at),
+        told("fields", AvraMetaValue.List(fields)),
+    ]
+    AvraMetaValue
+        .Record(
+            "Variant",
+            made
+                .concat(marked)
+                .concat([told_text("doc", doc), told("impls", meta_texts([]), false)]),
+        )
+}
+
+/// The name the annotation `a` is written by, without its `@`; none where it names nothing.
+export fn annotation_word(a: AvraAnnotation) -> string? {
+    let at? = a.at_name() else { return null }
+    at.substring(1, at.length)
+}
+
+/// Each annotation written in the text `text`, as the site's literal reads it: in the tree it is read from, so its place
+/// is the one a key is filed under.
+export fn annotations_written(text: string) -> List<AvraAnnotation> {
+    let t = parsed(text)
+    let annotation = parse_avra_rule_id_annotation
+    [AvraAnnotation { tree: t, at: e } for e in 0..t.count() if t.rule_of(e) == annotation]
+}
+
+/// The `Kind` the type `t` is, each parameter named as `names` names its place: a `dyn` the trait it is known by.
+export fn kind_of(t: SyntaxType, names: List<string>) -> Kind {
+    match t.node() {
+        .Made(head, args) -> if head == DYN_HEAD { Kind.Dyn(args.first()?.head()?.name() ?? "") } else { made_kind(head, args.map(kind_of(it, names))) },
+        .Param(at) or .Spread(at) -> Kind.Var(names[at].replace("'", "")),
+    }
+}
+
+/// The `Kind` the constructor `head` makes over the kinds `args`.
+fn made_kind(head: SyntaxHead, args: List<Kind>) -> Kind {
+    when {
+        head == NULLABLE -> Kind.Opt(args.get(0) ?? UNSPELLED)
+        head == FN -> Kind.Fn([Seat { kind: a, mutable: false, settled: false } for a in args.take(args.length - 1)], args.last() ?? Kind.Void)
+        head.plain() == RESULT -> Kind.Result(args.get(0) ?? UNSPELLED, args.get(1) ?? UNSPELLED)
+        _ -> language_kind(head.name(), args) ?? Kind.Named(head.name(), args)
+    }
+}
+
+/// The `Kind` a type the language owns is, each payload `args` fills in turn; none for a declared name.
+export fn language_kind(name: string, args: List<Kind>) -> Kind? {
+    let k? = LANGUAGE_TYPES.get(name)?.kind else { return null }
+    match k {
+        .List(_) -> Kind.List(args.get(0) ?? UNSPELLED),
+        .Cell(_) -> Kind.Cell(args.get(0) ?? UNSPELLED),
+        .Map(_, _) -> Kind.Map(args.get(0) ?? UNSPELLED, args.get(1) ?? UNSPELLED),
+        .Opt(_) -> Kind.Opt(args.get(0) ?? UNSPELLED),
+        .Result(_, _) -> Kind.Result(args.get(0) ?? UNSPELLED, args.get(1) ?? UNSPELLED),
+        .Int or .Float or .Bool or .Str or .Ptr or .Void or .Bytes or .Named(_, _) or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> k,
+    }
+}
+
+/// The `Kind` a type no one wrote reads as.
+const UNSPELLED: Kind = Kind.Unspelled("")
+
+/// The `@std.meta` record a field's annotation is read as by a derive.
+const MARK: string = "Mark"
+
+/// The `@std.meta` record an annotation is.
+const ANNOTATION: string = "Annotation"
+
+/// A mark argument's value as a generator reads it: a variant written `.Label` its name, a text its words, any other
+/// as written.
+fn mark_value(raw: string) -> string { if raw.starts_with(".") { raw.substring(1, raw.length) } else { unquote_text(raw) } }
+
+/// The doc written right before the node `at` of `tree`, each line's words a line; none where none is.
+fn doc_of(tree: SyntaxTree, at: int) -> string? {
+    let docs = docs_led(tree, at).map((s) -> undocumented(tree.text.substring(s.from, s.to)))
+    if docs.is_empty() { null } else { docs.join("\n") }
+}
+
+/// What opens a doc line: the doc token's own opener, as its pattern spells it.
+fn doc_opener() -> string {
+    match AVRA.lexicon.patterns[parse_avra_token_id_doc_comment] { .Line(opener) -> opener, rest -> "" }
+}
+
+/// A doc line's words: past its opener, and one space after it.
+fn undocumented(line: string) -> string {
+    let words = line.substring(doc_opener().length, line.length)
+    if words.starts_with(" ") { words.substring(1, words.length) } else { words }
+}

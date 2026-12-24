@@ -1,0 +1,63 @@
+//! `wisp2 code` — WHAT AN AVRA SOURCE FILE declares, reads and holds, as JSON on one line, asked of the warm `avra3`
+//! binary (which owns the parser): `outline <file>`, `def <name> <file...>`, `uses <name> <file...>`.
+use @std.cli.{CliResult, Runnable, arg, command}
+use @std.io.{env, is_file}
+use @std.path.{joined_path}
+use @std.process.{Tool, cmd, inherited, tool, tool_at}
+use @std.time.{secs}
+use commands.steps.{printed, tree_root}
+
+export command code {
+    description: "What an Avra source file declares, reads and holds (JSON outline, def, uses)"
+    args: [code_words]
+    run: CodeCmd {}
+}
+
+export arg code_words {
+    description: "`outline <file>`, `def <name> <file...>`, or `uses <name> <file...>`"
+    variadic: true
+}
+
+type CodeCmd = {}
+
+impl Runnable for CodeCmd {
+    fn run(args: CliResult) -> int {
+        let words = args.args_of("code_words")
+        if words.length < 2 {
+            eprintln("wisp2 code: outline <file>, def <name> <file...>, or uses <name> <file...>")
+            return 2
+        }
+        let avra3 = match avra3_tool() {
+            .Ok(t) -> t,
+            .Err(why) -> {
+                eprintln("wisp2 code: ${why}")
+                return 2
+            },
+        }
+        let c = cmd(avra3, ["code"].concat(words)) with { env: inherited(), timeout: secs(20) }
+        match printed(c) {
+            .Ok(said) -> {
+                println(said.trim())
+                0
+            },
+            .Err(why) -> {
+                eprintln(why)
+                1
+            },
+        }
+    }
+}
+
+/// The `avra3` binary the parser lives in: `AVRA3`, then the PATH, then this tree's own build.
+fn avra3_tool() -> Result<Tool, string> {
+    let named = env("AVRA3")
+    if named != null && !named!.is_empty() { return .Ok(tool_at("avra3", named!)) }
+    match tool("avra3") {
+        .Ok(t) -> .Ok(t),
+        .Err(_) -> {
+            let root = tree_root()?
+            let at = joined_path(root, "packages/avra3/build/avra3")
+            if is_file(at) { .Ok(tool_at("avra3", at)) } else { .Err("no `avra3` binary on the PATH, in AVRA3, or at ${at}") }
+        },
+    }
+}

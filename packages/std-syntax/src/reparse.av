@@ -1,0 +1,202 @@
+//! AN EDIT REPARSED: the bytes `from..to` replaced by `text`, and the tree made again without parsing the source again —
+//! relexed only until its tokens line up with the old ones again, the smallest old node around the change parsed again
+//! as its rule, and spliced in. Where no node can stand alone, the whole source is parsed: the answer is always the tree
+//! a whole parse of the new source makes. A language whose lexing carries state across tokens — a line law, holes, bodies —
+//! is parsed whole: what a token is depends on what is open above it, which no window around the edit sees.
+use green.{SyntaxTree, cell}
+use lexicon.{SyntaxLexed}
+use parser.{SyntaxParser}
+
+/// An edit to a source: the bytes from `from` to `to` replaced by `text`.
+export type SyntaxEdit = { from: int, to: int, text: string }
+
+/// The new source's tokens: every one, and how many old ones before the first relexed and after the last were kept.
+type SyntaxRelexed = { lexed: SyntaxLexed, before: int, after: int }
+
+impl SyntaxParser {
+    /// `old` with `edit` made: the tree a whole parse of the edited source makes, reparsing as little as can stand alone.
+    fn reparsed(old: SyntaxTree, edit: SyntaxEdit) -> SyntaxTree {
+        let text = old.text.substring(0, edit.from) +
+            edit.text +
+            old.text.substring(edit.to, old.text.length)
+        if self.lexicon.stateful() { return self.parsed(text) }
+        let relexed = self.relexed(old, edit, text)
+        let changed_from = relexed.before
+        let changed_to = old.lexed.kinds.length - relexed.after
+        let at? = self.standing(old, edit, changed_from, changed_to, relexed, text) else { return self.parsed(text) }
+        at
+    }
+
+    /// `text`'s tokens: the old ones before the edit's token, the ones lexed again from there until one ends where an old
+    /// one past the edit ended (shifted), and the old ones after that one.
+    fn relexed(old: SyntaxTree, edit: SyntaxEdit, text: string) -> SyntaxRelexed {
+        let ends = old.lexed.ends
+        let shift = edit.text.length - (edit.to - edit.from)
+        let first = halved(ends, edit.from)
+        let before = if first > 0 { first - 1 } else { 0 }
+        let start = if before == 0 { 0 } else { ends[before - 1] }
+        mut window = 64
+        while true {
+            let stop = start + window
+            let bounded = stop < text.length
+            let lexed = self
+                .lexicon
+                .lexed(text.substring(start, if bounded { stop } else { text.length }))
+            let usable = if bounded { lexed.kinds.length - 1 } else { lexed.kinds.length }
+            for k in 0..usable {
+                let end = start + lexed.ends[k]
+                if end >= edit.from + edit.text.length {
+                    let j = halved(ends, end - shift)
+                    if j < ends.length && ends[j] == end - shift {
+                        return SyntaxRelexed {
+                            lexed: SyntaxLexed {
+                                kinds: old
+                                    .lexed
+                                    .kinds
+                                    .take(before)
+                                    .concat(lexed.kinds.take(k + 1))
+                                    .concat(old.lexed.kinds.drop(j + 1)),
+                                ends: ends
+                                    .take(before)
+                                    .concat([start + e for e in lexed.ends.take(k + 1)])
+                                    .concat([e + shift for e in ends.drop(j + 1)]),
+                            },
+                            before: before,
+                            after: ends.length - j - 1,
+                        }
+                    }
+                }
+            }
+            if !bounded {
+                return SyntaxRelexed {
+                    lexed: SyntaxLexed {
+                        kinds: old.lexed.kinds.take(before).concat(lexed.kinds),
+                        ends: ends.take(before).concat([start + e for e in lexed.ends]),
+                    },
+                    before: before,
+                    after: 0,
+                }
+            }
+            window = window * 2
+        }
+        SyntaxRelexed { lexed: old.lexed, before: 0, after: 0 }
+    }
+
+    /// The tree with the smallest node of `old` spanning old tokens `from..to` parsed again as its rule over the new
+    /// tokens and spliced in; none where no node around them parses whole and ends where it did.
+    fn standing(
+        old: SyntaxTree,
+        edit: SyntaxEdit,
+        from: int,
+        to: int,
+        relexed: SyntaxRelexed,
+        text: string,
+    ) -> SyntaxTree? {
+        let before = old.tokens_before()
+        mut e = (0..old.count())
+            .find(
+                (n) -> old.kind(n) >= old.rules_from &&
+                    old.kind(n) < old.error &&
+                    old.size(n) > 1 &&
+                    before[n - old.size(n) + 1] <= from &&
+                    before[n + 1] >= to,
+            )
+        while e != null {
+            let tried = self.tried(old, edit, e!, before, relexed, text)
+            if tried != null { return tried }
+            e = (e! + 1..old.count())
+                .find(
+                    (n) -> old.kind(n) >= old.rules_from &&
+                        old.kind(n) < old.error &&
+                        n - old.size(n) < e! - old.size(e!) + 1,
+                )
+        }
+        null
+    }
+
+    /// `old` with its node `e` parsed again over the new tokens it now spans and spliced in; none where that parse errs
+    /// or the node would end elsewhere.
+    fn tried(
+        old: SyntaxTree,
+        edit: SyntaxEdit,
+        e: int,
+        before: List<int>,
+        relexed: SyntaxRelexed,
+        text: string,
+    ) -> SyntaxTree? {
+        let first = before[e - old.size(e) + 1]
+        let shift_tokens = relexed.lexed.kinds.length - old.lexed.kinds.length
+        let last = before[e + 1] + shift_tokens
+        if last <= first || first >= relexed.lexed.kinds.length { return null }
+        if before[e + 1] == first { return null }
+        let old_lo = old.start_of(first)
+        let old_hi = old.lexed.ends[before[e + 1] - 1]
+        if edit.from <= old_lo || edit.to >= old_hi { return null }
+        let lo = if first == 0 { 0 } else { relexed.lexed.ends[first - 1] }
+        let hi = relexed.lexed.ends[last - 1]
+        let sub = self.parsed_as(text.substring(lo, hi), old.kind(e) - old.rules_from)
+        if sub.broken() || sub.lexed.kinds.length != last - first || !self.ends_alike(old, e, sub) { return null }
+        old.spliced(e, sub, first, shift_tokens, relexed.lexed, text)
+    }
+
+    /// Whether `sub`'s last token that is not trivia is of the kind `old`'s node `e`'s was: a node closed by the same
+    /// token stops where it stopped, whatever follows it.
+    fn ends_alike(old: SyntaxTree, e: int, sub: SyntaxTree) -> bool {
+        let last_old = [old.kind(x) for x in e - old.size(e) + 1..e + 1 if old.kind(x) < old.rules_from && !self.lexicon.trivia[old.kind(x)]]
+            .last()
+        let last_new = [sub.kind(x) for x in 0..sub.count() if sub.kind(x) < sub.rules_from && !self.lexicon.trivia[sub.kind(x)]]
+            .last()
+        last_old != null && last_old == last_new && self.lexicon.literal(last_old!)
+    }
+}
+
+impl SyntaxTree {
+    /// How many tokens stand before each entry, and one past the last: an entry's first token, and its count.
+    fn tokens_before() -> List<int> {
+        mut before: List<int> = []
+        mut count = 0
+        for e in 0..self.count() {
+            before.push(count)
+            if self.kind(e) < self.rules_from { count = count + 1 }
+        }
+        before.push(count)
+        before
+    }
+
+    /// This tree with its node `e` replaced by `sub`, whose tokens stand from `first` among `lexed`'s, the tokens after
+    /// it moved by `shift_tokens`, and its ancestors' spans grown by the difference.
+    fn spliced(
+        e: int,
+        sub: SyntaxTree,
+        first: int,
+        shift_tokens: int,
+        lexed: SyntaxLexed,
+        text: string,
+    ) -> SyntaxTree {
+        let start = e - self.size(e) + 1
+        let grown = sub.count() - self.size(e)
+        let moved = [if sub.kind(x) < sub.rules_from { cell(sub.kind(x), sub.place(x) + first) } else { sub.cells[x] } for x in 0..sub.count()]
+        let tail = [self.moved(x, start, grown, shift_tokens) for x in e + 1..self.count()]
+        self with { text: text, lexed: lexed, cells: self.cells.take(start).concat(moved).concat(tail), notes: self.notes.spliced(start, e, sub.notes, grown) }
+    }
+
+    /// The entry `x`, past the replaced node `e` that began at `start`: a token moved by `shift_tokens`, an ancestor of
+    /// `e` grown by `grown`, anything else as it was.
+    fn moved(x: int, start: int, grown: int, shift_tokens: int) -> int {
+        let kind = self.kind(x)
+        if kind < self.rules_from { return cell(kind, self.place(x) + shift_tokens) }
+        if x - self.size(x) + 1 <= start { return cell(kind, self.size(x) + grown) }
+        self.cells[x]
+    }
+}
+
+/// The first place in the ascending `xs` holding `x` or more; `xs.length` where none does — found by halving.
+fn halved(xs: List<int>, x: int) -> int {
+    mut low = 0
+    mut high = xs.length
+    while low < high {
+        let mid = low + high >> 1
+        if xs[mid] < x { low = mid + 1 } else { high = mid }
+    }
+    low
+}

@@ -1,0 +1,474 @@
+// What a build asks of a program is what the whole program says: the units it reaches, and each one's code — and an edit
+// that calls what it called before walks nothing again.
+use lowers.{AvraInstanced}
+use items.{AvraCause, AvraDeclared, AvraItemKind, AvraSourceFile, AvraSymbol}
+use package.{AvraDefiner, AvraItemName, AvraPackage, AvraSources, unjudged, widest_wanted}
+use @std.syntax.{head_named, made_type}
+use @std.ir.{Ins}
+use reached.{AvraFall, AvraHomeUnits, AvraUnitId, cut_runs, fall_said}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.hash.{hash}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+
+/// The units of the program `entry` of `p` by home, in the order a build links them, each by its symbol.
+fn reached_shown(entry: string) -> string {
+    let r = P.reached(entry)
+    let names = [P.unit_read(entry, at).unit.symbol.spelled() for h in r.homes for at in P.reached_in(entry, h.home)]
+    "${names.join(" ")} — ${r.packages().join(",")} ${r.stands}"
+}
+
+/// Whether the program of the files `pairs` writes is, unit by unit, what `program` makes of it.
+fn same_program(pairs: List<string>) -> string {
+    let entry = listed_from(pairs).last()!
+    let whole = P.program(entry)
+    let r = P.reached(entry)
+    let units = [P.unit_read(entry, at).unit for h in r.homes for at in P.reached_in(entry, h.home)]
+    let hash = (t: AvraUnitId) -> P.code_hashed(entry, t)
+    let mine = units
+        .map(
+            (u) -> "${u.symbol.spelled()}${(u.hashes_answered(hash) with { home: null, refused: [], asked: [] }).saved().length}",
+        )
+    let theirs = whole
+        .units
+        .map(
+            (u) -> "${u.symbol.spelled()}${(u with { home: null, refused: [], asked: [] }).saved().length}",
+        )
+    "${mine.length == theirs.length && mine.all((m) -> theirs.contains(m))} ${mine.length}"
+}
+
+const LEAF: string = "export fn leaf() -> int { 1 }\nexport fn other() -> int { leaf() }\n"
+
+const MAIN: string = "use leaf.{other}\nfn twice<T>(x: T, f: fn(T) -> T) -> T { f(f(x)) }\nlet n = twice(other(), (k) -> k + 1)\n"
+
+spec "reached — the program a build asks" {
+    then "is the whole program's units, each its code" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            "${same_program(["src/leaf.av", LEAF, "src/main.av", MAIN]).starts_with("true")}",
+            "true",
+        )
+    }
+    then "a call nothing answers does not stand, and the whole program says why" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = listed_from(["src/main.av", "let n = nope()\n"]).last()!
+        same("${P.reached(entry).stands || P.program_refused(entry).is_empty()}", "false")
+    }
+    then "each unit its code names is found where the program has it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", MAIN]).last()!
+        let named = P.entry_read(entry).named
+        same(
+            "${named.length > 0 && named.keys().all((n) -> P.unit_read(entry, named.get(n)!).unit.symbol.spelled() == n)}",
+            "true",
+        )
+    }
+    then "an edit of a body that calls what it called walks nothing again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", MAIN]).last()!
+        let before = reached_shown(entry)
+        let ran = ctx.engine.worked().filter(it.contains("AvraPackage.reached")).length
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("p").at("src/leaf.av"),
+                LEAF.replace("{ 1 }", "{ 2 }") + "// a comment\n",
+            )
+        let after = reached_shown(entry)
+        let again = ctx.engine.worked().filter((q) -> q.ends_with("AvraPackage.reached")).length
+        same("${before == after} ${ran > 0} ${again}", "true true 1")
+    }
+    then "an edit asks what is refused of the definition it moved alone, and of no caller where it is linked" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", MAIN]).last()!
+        let _ = P.program_refused(entry)
+        let _ = reached_shown(entry)
+        let count = (q: string) -> ctx.engine
+            .worked()
+            .filter((w) -> w.ends_with("AvraPackage.${q}"))
+            .length
+        let refused = count("definition_said")
+        let placed = count("unit_place")
+        ctx.engine
+            .buffered(EnginePlace.Package("p").at("src/leaf.av"), LEAF.replace("{ 1 }", "{ 2 }"))
+        let said = P.program_refused(entry)
+        let _ = reached_shown(entry)
+        same(
+            "${said.length} ${count("definition_said") - refused} ${count("unit_place") - placed}",
+            "0 1 0",
+        )
+    }
+    then "a definition two programs reach is lowered once" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let main = "use leaf.{other}\nlet n = other()\n"
+        let _ = listed_from(["src/leaf.av", LEAF, "src/one/main.av", main, "src/two/main.av", main])
+        let pieced = () -> ctx.engine
+            .worked()
+            .filter((w) -> w.ends_with("AvraPackage.piece"))
+            .length
+        let _ = reached_shown("src/one/main.av")
+        let first = pieced()
+        let _ = reached_shown("src/two/main.av")
+        same("${pieced() - first}", "1")
+    }
+    then "a fn added above every other is asked of by nothing that does not call it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let entry = listed_from(["src/leaf.av", LEAF, "src/main.av", MAIN]).last()!
+        let before = reached_shown(entry)
+        let asked = ["reached", "piece_calls", "unit_place", "texts_apart"]
+        let counts = () -> asked
+            .map((q) -> ctx.engine.worked().filter((w) -> w.ends_with("AvraPackage.${q}")).length)
+        let first = counts()
+        ctx.engine
+            .buffered(EnginePlace.Package("p").at("src/leaf.av"), "fn added() -> int { 3 }\n${LEAF}")
+        let after = reached_shown(entry)
+        let again = counts()
+        same(
+            "${before == after} ${["${q} ${again[i] - first[i]}" for i, q in asked].join(" ")}",
+            "true reached 0 piece_calls 0 unit_place 0 texts_apart 1",
+        )
+    }
+    then "an edit asks of the fn it moved alone whether it parks, and folds no const again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let text = "const C: int = 4\nfn a() -> int { C }\nfn b() -> int { a() + 1 }\nfn c() -> int { b() + C }\nlet n = c()\n"
+        let entry = listed_from(["src/main.av", text]).last()!
+        let before = reached_shown(entry)
+        let count = (q: string) -> ctx.engine
+            .worked()
+            .filter(it.ends_with("AvraPackage.${q}"))
+            .length
+        let parks = count("parks")
+        let folds = count("const_fold")
+        ctx.engine
+            .buffered(EnginePlace.Package("p").at("src/main.av"), text.replace("+ 1", "+ 1 + 1"))
+        let after = reached_shown(entry)
+        same(
+            "${before == after} ${parks} ${count("parks") - parks} ${count("const_fold") - folds}",
+            "true 3 1 0",
+        )
+    }
+    then "generics wanting ever wider instances of one another do not stand, through a fn and through a method" {
+        let wide = (text: string) -> {
+            ctx engine = Engine.opened(memory_store(), definitions())
+            P.reached(listed_from(["src/main.av", text]).last()!).stands
+        }
+        let fns = wide(
+            "fn wrap<T>(x: T, n: int) -> int { if n == 0 { 0 } else { wrap([x], n - 1) } }\nlet v = wrap(1, 3)\n",
+        )
+        let method = wide(
+            "type B<T> = { x: T }\nimpl<T> B<T> {\n    fn deep(n: int) -> int { if n == 0 { 0 } else { B { x: self }.deep(n - 1) } }\n}\nlet v = B { x: 1 }.deep(3)\n",
+        )
+        let bounded = wide(
+            "fn one<T>(x: T) -> int { 1 }\nfn a<T>(x: T) -> int { one([x]) }\nlet v = a(1)\n",
+        )
+        same("${fns} ${method} ${bounded}", "false false true")
+    }
+    then "a walk that branches after a wide type stops by its calls, not by the width it would come to" {
+        same(
+            walk_shown(BRANCHING + chained(16, nested(10), "f(x, 3)")),
+            "does not stand, a few pieces: `f` calls itself at `A<T>`, wider than its own type argument — each instance would want a wider one, without end / `f` calls itself at `B<T>`, wider than its own type argument — each instance would want a wider one, without end",
+        )
+    }
+    then "a walk that doubles its width at each call after many calls stops by its width, not by how many it would make" {
+        same(
+            walk_shown(DOUBLING + chained(16, "1", "f(x, 3)")),
+            "does not stand, a few pieces: `f` calls itself at `P<T>`, wider than its own type argument — each instance would want a wider one, without end",
+        )
+    }
+    then "a long chain of calls at a type as wide, and one as long, stand" {
+        same(
+            "${walk_shown(chained(16, nested(40), "0"))} | ${walk_shown(chained(60, "1", "0"))}",
+            "stands, a few pieces:  | stands, a few pieces: ",
+        )
+    }
+    then "a walk of any length is judged a few times: at its first calls, and where its calls or its width double" {
+        let judged = unjudged()
+        let long = ["${n}" for n in 1..1001 if judged.judges_now(n, widest_wanted([wanting(1)]))]
+        same(
+            "${long.join(" ")} / ${judged.judges_now(1001, widest_wanted([wanting(1)]))} ${judged.judges_now(1002, widest_wanted([wanting(2)]))} ${judged.judges_now(1003, widest_wanted([wanting(3)]))} ${judged.judges_now(1004, widest_wanted([wanting(4)]))} ${judged.judges_now(1004, widest_wanted([wanting(9)]))}",
+            "1 2 3 4 5 6 7 8 16 32 64 128 256 512 / false true false true false",
+        )
+    }
+    then "an edit that makes a fn wait, or a const fold to another value, moves its callers' code as a fresh build has it" {
+        let fold = "const C: int = 4\nconst D: int = C + 1\nfn c() -> int { D + C }\nfn e() -> int { 7 }\nlet n = c() + e()\n"
+        same(
+            "${edited(WAITS, WAITS.replace("{ 1 }", NAPS))} | ${edited(WAITS.replace("{ 1 }", NAPS), WAITS)} | ${edited(fold, fold.replace("= 4", "= 5"))}",
+            "as fresh, moved: c@p/ b@p/ a@p/ | as fresh, moved: c@p/ b@p/ a@p/ | as fresh, moved: c@p/ D@p/",
+        )
+    }
+}
+
+/// An instance filled with a type `width` constructors deep.
+fn wanting(width: int) -> AvraInstanced {
+    let f = AvraSymbol { head: null }
+    AvraInstanced {
+        name: f,
+        symbol: f,
+        filling: [
+            (1..width)
+                .fold(made_type(head_named("int")), (t, _n) -> made_type(head_named("List"), [t])),
+        ],
+        names: ["'T"],
+    }
+}
+
+/// A chain of `n` generics, each calling the next at its own parameter and the last answering `last`, over `value`.
+fn chained(n: int, value: string, last: string) -> string {
+    let links = ["fn g${i}<T>(x: T) -> int { ${if i + 1 == n { last } else { "g${i + 1}(x)" }} }" for i in 0..n]
+    "${links.join("\n")}\nlet v = g0(${value})\n"
+}
+
+/// A value of a type `n` constructors deep over `int`.
+fn nested(n: int) -> string { (0..n).fold("1", (v, _n) -> "[${v}]") }
+
+/// A chain at a type ten deep, its last calling a generic that makes two instances of itself for each it has, each one
+/// wider: a thousand stand before one is twice as wide.
+const BRANCHING: string = "type A<T> = { a: T }\ntype B<T> = { b: T }\nfn f<T>(x: T, n: int) -> int { if n == 0 { 0 } else { f(A { a: x }, n - 1) + f(B { b: x }, n - 1) } }\n"
+
+/// A chain of sixteen calls, its last calling a generic that wants itself twice as wide: sixty thousand wide before the
+/// calls are twice as many.
+const DOUBLING: string = "type P<T> = { a: T, b: T }\nfn f<T>(x: T, n: int) -> int { if n == 0 { 0 } else { f(P { a: x, b: x }, n - 1) } }\n"
+
+/// Whether the program `text` stands, whether its walk took but a few pieces, and what the whole program refuses.
+fn walk_shown(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let entry = listed_from(["src/main.av", text]).last()!
+    let stands = P.reached(entry).stands
+    let said = P.program(entry).refused.map(it.voice.said).join(" / ")
+    let pieces = ctx.engine.worked().filter(it.ends_with("AvraPackage.piece")).length
+    "${if stands { "stands" } else { "does not stand" }}, ${if pieces < 80 { "a few" } else { "${pieces}" }} pieces: ${said}"
+}
+
+/// Three fns each calling the one before, none waiting.
+const WAITS: string = "extern fn avra_fiber_sleep(ms: int)\nfn a() -> int { 1 }\nfn b() -> int { a() + 1 }\nfn c() -> int { b() }\nfn e() -> int { 7 }\nlet n = c() + e()\n"
+
+/// A body that waits.
+const NAPS: string = "{\n    avra_fiber_sleep(1)\n    1\n}"
+
+/// Each unit of the program `text`, built in the open engine, by its symbol: its whole code.
+fn units_of(text: string) -> Map<string, Bytes> {
+    let entry = listed_from(["src/main.av", text]).last()!
+    let r = P.reached(entry)
+    let hash = (t: AvraUnitId) -> P.code_hashed(entry, t)
+    mut out: Map<string, Bytes> = {}
+    for h in r.homes {
+        for at in P.reached_in(entry, h.home) {
+            let u = P.unit_read(entry, at).unit
+            out.set(u.symbol.spelled(), u.hashes_answered(hash).saved())
+        }
+    }
+    out
+}
+
+/// The program `before` built, then `after` over the answers it kept: whether each unit is what a fresh build of `after`
+/// makes, and the fns whose code the edit moved.
+fn edited(before: string, after: string) -> string {
+    let cold = fresh_units(after)
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let first = units_of(before)
+    let warm = units_of(after)
+    let fresh = warm.keys() == cold.keys() && warm.keys().all((k) -> warm.get(k) == cold.get(k))
+    "${if fresh { "as fresh" } else { "stale" }}, moved: ${warm.keys().filter((k) -> k != "" && first.get(k) != warm.get(k)).join(" ")}"
+}
+
+/// What a new engine makes of the program `text`.
+fn fresh_units(text: string) -> Map<string, Bytes> {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    units_of(text)
+}
+
+/// Whether the unit named `name` of the program `text` reads the scheduler's tick.
+fn unit_ticks(text: string, name: string) -> bool {
+    let entry = listed_from(["src/main.av", text]).last()!
+    let r = P.reached(entry)
+    let units = [P.unit_read(entry, at).unit for h in r.homes for at in P.reached_in(entry, h.home)]
+    let found? = units.find((u) -> u.symbol.member ?? u.symbol.head?.name() ?? "" == name) else { return false }
+    found.ins.any(calls_tick)
+}
+
+/// Whether the unit `work` of the program `text` reads the scheduler's tick.
+fn work_ticks(text: string) -> bool { unit_ticks(text, "work") }
+
+/// Whether `i` calls the scheduler's tick check.
+fn calls_tick(i: Ins) -> bool {
+    match i { .CallRtVoid(row, _) -> row == "avra_tick_cold", rest -> false }
+}
+
+const SPINNING: string = "fn work() -> int {\n    mut i = 0\n    while i < 3 { i = i + 1 }\n    i\n}\n"
+
+spec "reached — a loop's tick check follows the program's scheduler" {
+    then "a spawned task's while keeps its tick, awaited" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        let awaited = "${SPINNING}fn go() -> int {\n    let t = spawn work()\n    t.await\n}\nlet n = go()\n"
+        same("${work_ticks(awaited)}", "true")
+    }
+    then "a spawn with no await keeps a task's while tick" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let unawaited = "${SPINNING}fn go() -> int {\n    let t = spawn work()\n    0\n}\nlet n = go()\n"
+        same("${work_ticks(unawaited)}", "true")
+    }
+    then "a declaration unit read at the program's spot keeps its tick when the program spawns" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        let awaited = "${SPINNING}fn go() -> int {\n    let t = spawn work()\n    t.await\n}\nlet n = go()\n"
+        let entry = listed_from(["src/main.av", awaited]).last()!
+        let work = [P.unit_spot(entry).unit(at)! for h in P.reached(entry).homes for at in P.reached_in(entry, h.home) if at.asked.head != null && at.asked.member ?? at.asked.head?.name() ?? "" == "work"]
+        same("${work.any((u) -> u.ins.any(calls_tick))}", "true")
+    }
+    then "a program that spawns nothing strips every loop's tick" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same("${work_ticks("${SPINNING}let n = work()\n")}", "false")
+    }
+    then "an unreached sibling method that spawns does not keep a reached loop's tick" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        real_prelude_listed()
+        let paired = "fn leaf(x: int) -> int { x }\ntype Box = { n: int }\nimpl Box {\n    fn idle() -> int {\n        mut i = 0\n        while i < 3 { i = i + 1 }\n        i\n    }\n    fn spawner() -> int {\n        let t = spawn leaf(1)\n        0\n    }\n}\nlet b = Box { n: 1 }\nlet n = b.idle()\n"
+        same("${unit_ticks(paired, "idle")}", "false")
+    }
+}
+
+spec "closure sites — one answer per symbol per directory's program" {
+    then "an entry's walk shares its site answers with another entry of the same directory" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed_from(
+            [
+                "src/leaf.av",
+                LEAF,
+                "src/a.av",
+                "use leaf.{leaf}\nlet n = leaf()\n",
+                "src/b.av",
+                "use leaf.{other}\nlet n = other()\n",
+            ],
+        )
+        let first = P.reached("src/a.av")
+        let one = ctx.engine.worked().filter((q) -> q.ends_with("AvraPackage.closure_site")).length
+        let second = P.reached("src/b.av")
+        let two = ctx.engine.worked().filter((q) -> q.ends_with("AvraPackage.closure_site")).length
+        same("${first.stands} ${second.stands} ${two - one}", "true true 1")
+    }
+}
+
+/// What the program at `path` links of `src/leaf.av`, as it is asked first.
+fn leaf_asked(path: string) -> AvraHomeUnits? {
+    let h? = P.reached(path).homes.find(it.home.file.path() == "src/leaf.av") else { return null }
+    let units = P.home_units(path, h.home)
+    units.asked_at(units.spot.turns()[0]).first()
+}
+
+/// Which of the spots it is asked at in turn first answers for each unit of the program `text` a declaration makes, by name.
+fn turn_heard(text: string) -> string {
+    let entry = listed_from(["src/main.av", text]).last()!
+    let turns = P.unit_spot(entry).turns()
+    ["${turns.last()!.unit(at)!.symbol.spelled().split("/").last()!}:${turns.find_index(it.read(at) != null) ?? -1}" for h in P.reached(entry).homes for at in P.reached_in(entry, h.home) if at.asked.head != null]
+        .join(" ")
+}
+
+/// A library whose fns call the prelude's own members: of a list, whose fns are generic, and of a text, whose are not.
+const MEMBERS: string = "export fn none(xs: List<int>) -> bool { xs.is_empty() }\nexport fn blank(s: string) -> bool { s.is_empty() }\n"
+
+/// What a program that uses `MEMBERS` hears, unit by unit, and whether it stands: `own` what it declares and does besides.
+fn beside_members(own: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    ctx.engine.buffered(EnginePlace.Package("@q.members").at("src/members.av"), MEMBERS)
+    AvraPackage { name: "@q.members" }.list(AvraSources { root: "src", paths: ["src/members.av"] })
+    let heard = turn_heard(
+        "use @q.members.{blank, none}\n${own}let n = none([1])\nlet b = blank(\"\")\n",
+    )
+    "${heard} ${P.reached("src/main.av").stands}"
+}
+
+/// What the units of `MEMBERS`, and those of the prelude they call, hear: nothing, each answering at the first spot, which
+/// names no program.
+const LIBRARY_HEARD: string = "none@@q.members:0 blank@@q.members:0 List::is_empty<int>:0 string::is_empty:0 true"
+
+spec "unit spots — a unit names of its program only what it hears" {
+    then "a call of the prelude's own member hears no program, for every program reads the one prelude" {
+        same(beside_members(""), LIBRARY_HEARD)
+    }
+    then "a member a program gives a list by a trait of its own is the program's, and moves nothing of the library's" {
+        same(
+            beside_members(
+                "trait Doubled { fn doubled() -> int }\nimpl Doubled for List<int> { fn doubled() -> int { self.length * 2 } }\nlet mine = [1].doubled()\n",
+            ),
+            "List::doubled~in<p>~on<int>:0 ${LIBRARY_HEARD}",
+        )
+    }
+    then "two programs of two directories ask one question of a file they reach alike" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed_from(["src/leaf.av", LEAF, "src/a.av", MAIN, "src/far/c.av", MAIN])
+        same(
+            "${leaf_asked("src/a.av") != null} ${leaf_asked("src/a.av") == leaf_asked("src/far/c.av")}",
+            "true true",
+        )
+    }
+    then "a loop hears the scheduler and its caller does not" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let heard = turn_heard("${SPINNING}fn calls() -> int { work() }\nlet n = calls()\n")
+        same(heard, "calls@p:0 work@p:2")
+    }
+}
+
+/// The runs of 16 the units named 0 up to `count` are cut into, each its units' own words.
+fn runs_among(count: int) -> List<List<int>> {
+    let words = [hash("${i}".bytes()).high for i in 0..count]
+    cut_runs(words, 16).map((run) -> run.map((i) -> words[i]))
+}
+
+spec "reached — the runs a file's units are asked in" {
+    then "hold each unit once, none where there are none" {
+        same(
+            "${cut_runs([], 16).length} ${cut_runs([7], 16).flatten().length} ${[n for n in 1..200 if runs_among(n).flatten().distinct().length != n].length}",
+            "0 1 0",
+        )
+    }
+    then "a unit more moves the run it joins and, where a run is due to be cut, that one: no more than three stand anew" {
+        same(
+            "${[n for n in 1..400 if runs_among(n + 1).filter((run) -> !runs_among(n).contains(run)).length > 3].length}",
+            "0",
+        )
+    }
+    then "are the same whatever order the units are listed in" {
+        let words = [hash("${i}".bytes()).high for i in 0..100]
+        let turned = [words[99 - i] for i in 0..100]
+        let of = (ws: List<int>) -> cut_runs(ws, 16).map((run) -> run.map((i) -> ws[i]))
+        same("${of(turned).length} ${of(turned).all((run) -> of(words).contains(run))}", "7 true")
+    }
+}
+
+spec "reached — a program that does not stand says why" {
+    then "a symbol two definitions answer is the compiler's defect, of its kind, naming both files" {
+        let d = (f: string) -> AvraDefiner {
+            package: "p",
+            file: AvraSourceFile.Written(f),
+            item: AvraItemName { declared: AvraDeclared { kind: AvraItemKind.Fn, name: "f" }, nth: 0 },
+        }
+        let v = fall_said(
+            AvraFall.Answered(AvraSymbol { head: head_named("f") }, d("src/a.av"), d("src/b.av")),
+        )
+        same(
+            "${v.kind?.word ?? "-"} ${v.cause == AvraCause.Defect} ${v.said.contains("src/a.av")} ${v.said.contains("src/b.av")}",
+            "reached.answered true true true",
+        )
+    }
+    then "a piece refused with nothing said reaching the build is the compiler's defect, of its kind, naming the piece" {
+        let v = fall_said(AvraFall.Refused(AvraSymbol { head: head_named("f") }))
+        same(
+            "${v.kind?.word ?? "-"} ${v.cause == AvraCause.Defect} ${v.said.starts_with("`f` is refused")}",
+            "reached.refused_unsaid true true",
+        )
+    }
+    then "growth without end that building never refused is the compiler's defect, of its kind" {
+        let v = fall_said(AvraFall.Endless)
+        same("${v.kind?.word ?? "-"} ${v.cause == AvraCause.Defect}", "reached.grows_unsaid true")
+    }
+    then "a link answering no unit is the compiler's defect, of its kind, saying how many calls and units" {
+        let v = fall_said(AvraFall.Unlinked(2, 1))
+        same(
+            "${v.kind?.word ?? "-"} ${v.cause == AvraCause.Defect} ${v.said.starts_with("2 call(s) reach no unit and 1 unit(s)")}",
+            "reached.unlinked true true",
+        )
+    }
+}

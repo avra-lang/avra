@@ -1,0 +1,149 @@
+// A law is a fn marked with the rules it is about: gathered by rule, handed each node of its rules once and no other, in
+// no template; and what it says is told where its node was written, beside, in place of, or after all else said.
+use @std.meta.{Annotation}
+use @std.test.{same}
+use avra.{
+    parse_avra_rule_id_control,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_quote_,
+    parse_avra_rule_id_spawn_,
+}
+use items.{AvraSaid, AvraVoice, headline}
+use laws.{
+    AvraFault,
+    AvraLaw,
+    AvraTelling,
+    AvraTypedFile as JudgedFile,
+    avra_laws,
+    avra_warnings,
+    by_rule,
+    laws,
+    warnings,
+}
+use types.{AvraTypedFile, typed_in}
+
+/// Two fns, one a template writes, and a spawn in each.
+const TEXT: string = "fn a() -> int { 1 }\nfn b() { let t = spawn a() }\nfn c() -> Code { quote { fn d() { let u = spawn a() } } }\n"
+
+/// A law about the rules `rules` that says `word` of each node, told as `told`.
+fn saying(word: string, rules: List<int>, told: AvraTelling = AvraTelling.Beside) -> AvraLaw {
+    AvraLaw {
+        mark: Annotation { name: "law", args: rules.map("${it}"), at: null },
+        broken: (_t, e) -> [AvraFault { at: e, voice: AvraVoice { said: word, help: "" }, told: told }],
+    }
+}
+
+/// The first line of what `said` stands at in `text`, and what it says.
+fn shown(text: string, said: AvraSaid) -> string { "${text.substring(said.span.from, said.span.to).split("\n")[0]}: ${said.voice.said}" }
+
+/// What the laws `ls` say of `text` beside what solving found, each at what it stands at.
+fn judged(text: string, ls: List<AvraLaw>, found: List<AvraFault> = []) -> string {
+    let t = typed_in(text)
+    t.told(found, t.broken(by_rule(ls))).map((s) -> shown(text, s)).join(" / ")
+}
+
+/// What solving found of `text`: `said` of its first fn.
+fn found_first(text: string, said: string) -> List<AvraFault> {
+    let tree = typed_in(text).meant.tree
+    let first = (0..tree.count()).find((e) -> tree.rule_of(e) == parse_avra_rule_id_fn_)!
+    [AvraFault { at: first, voice: AvraVoice { said: said, help: "" } }]
+}
+
+spec "laws — the table" {
+    then "every law the features declare is about a rule, and stands under each it names" {
+        let about = avra_laws()
+        same(
+            "${laws.length > 0} ${laws.all((l) -> !l.rules().is_empty() && l.rules().all((r) -> !about[r].is_empty()))}",
+            "true true",
+        )
+    }
+    then "a law about two rules stands under each" {
+        let about = by_rule([saying("x", [parse_avra_rule_id_fn_, parse_avra_rule_id_spawn_])])
+        same(
+            "${about[parse_avra_rule_id_fn_].length} ${about[parse_avra_rule_id_spawn_].length} ${about[parse_avra_rule_id_quote_].length}",
+            "1 1 0",
+        )
+    }
+}
+
+spec "laws — the sweep" {
+    then "hands a law each node of its rule, and none a template holds" {
+        same(judged(TEXT, [saying("spawned", [parse_avra_rule_id_spawn_])]), "spawn a(): spawned")
+    }
+    then "hands one node to every law about it, in their order" {
+        same(
+            judged(
+                "fn a() -> int { 1 }",
+                [saying("one", [parse_avra_rule_id_fn_]), saying("two", [parse_avra_rule_id_fn_])],
+            ),
+            "fn a() -> int { 1 }: one / fn a() -> int { 1 }: two",
+        )
+    }
+    then "says nothing of a file no law is about" { same(judged("let x = 1", [saying("one", [parse_avra_rule_id_fn_])]), "") }
+}
+
+spec "laws — what is told" {
+    let text = "fn a() -> int { 1 }"
+    then "beside what solving found" {
+        same(
+            judged(text, [saying("law", [parse_avra_rule_id_fn_])], found_first(text, "clash")),
+            "${text}: clash / ${text}: law",
+        )
+    }
+    then "in place of what solving found of the same text" {
+        same(
+            judged(
+                text,
+                [saying("law", [parse_avra_rule_id_fn_], AvraTelling.Instead)],
+                found_first(text, "clash"),
+            ),
+            "${text}: law",
+        )
+    }
+    then "in place of what a law says beside it of the same text" {
+        let beside = saying("beside", [parse_avra_rule_id_fn_])
+        same(
+            judged(text, [beside, saying("law", [parse_avra_rule_id_fn_], AvraTelling.Instead)]),
+            "${text}: law",
+        )
+    }
+    then "last, where nothing else is said, and the first alone" {
+        let two = "fn a() -> int { 1 }\nfn b() -> int { 2 }"
+        let last = saying("open", [parse_avra_rule_id_fn_], AvraTelling.Last)
+        same(
+            "${judged(two, [last])} | ${judged(two, [last], found_first(two, "clash"))}",
+            "fn a() -> int { 1 }: open | fn a() -> int { 1 }: clash",
+        )
+    }
+}
+
+/// What the warnings `ls` say of `text`, each led as a reader reads it.
+fn warned_of(text: string, ls: List<AvraLaw>) -> string {
+    typed_in(text)
+        .warned(by_rule(ls))
+        .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${headline(s.voice)}")
+        .join(" / ")
+}
+
+spec "laws — a warning" {
+    then "every one the features declare is about a rule, and is no law" {
+        let about = avra_warnings()
+        same(
+            "${warnings.all((l) -> !l.rules().is_empty() && l.rules().all((r) -> !about[r].is_empty()))}",
+            "true",
+        )
+    }
+    then "is led by its own word, and stands where its node was written" {
+        same(
+            warned_of(TEXT, [saying("spawned", [parse_avra_rule_id_spawn_])]),
+            "spawn a(): warning: spawned",
+        )
+    }
+    then "says nothing of what a sugar made" {
+        let returns = [saying("answers", [parse_avra_rule_id_control])]
+        same(
+            "${warned_of("fn f() -> Result<int, string> { return .Ok(1) }", returns)} | ${warned_of("fn f() -> Result<int, string> { fail \"x\" }", returns)}",
+            "return .Ok(1): warning: answers | ",
+        )
+    }
+}

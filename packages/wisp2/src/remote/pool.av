@@ -1,0 +1,1513 @@
+//! WHICH RUNNER: the lane's own where it stands and has room, else another that has, else one more started, else waited
+//! for. A place is taken on the runner, which alone knows who it holds, so no table is kept of who is where.
+use @std.io.{
+    env,
+    exists,
+    is_dir,
+    list_dir,
+    make_dirs,
+    read_text,
+    remove,
+    text_at,
+    this_process,
+    write_text,
+}
+use @std.path.{joined_path}
+use @std.text.{parse_int}
+use @std.time.{ms, now_ms, now_ns, secs, sleep, wall_secs}
+use commands.children.{room_for}
+use commands.steps.{printed, run_of}
+use remote.github.{RemoteCommit, RemoteName, RemoteStanding}
+use remote.lane.{RemoteLane}
+use remote.net.{asks_for}
+use remote.pull.{claim_of, release, submit}
+use remote.queue_sweep.{sweep_queue, sweeping}
+use remote.quiet.{hushed}
+use remote.room.{RemoteRoom}
+use remote.runner.{DIAL_SECS, Runner, kept}
+use remote.trunk.{TRUNK, TrunkFollow, TrunkGiven, TrunkLack}
+use remote.wire.{RemoteHolds, RemoteLaneId, RemotePlace, RemoteStatus, RemoteToken}
+use runs.commit.{WispCommit}
+
+/// Every runner there may be, in the order they are started: the first is the one that puts by what it learned. All
+/// sixty jobs the account's plan runs at once; landing no longer spends them on GitHub gates.
+export const POOL: List<RemoteName> = [RemoteName("main")]
+    .concat([RemoteName("p${i}") for i in 1..60])
+
+/// What is said of the runner `name` told to end: the first of the pool puts by what it learned, every other keeps nothing.
+export fn ending_said(name: RemoteName) -> string {
+    "${name.of} is ending${if name == POOL[0] { "; what it learned is put by meanwhile" } else { "" }}"
+}
+
+/// The oldest host protocol this driver works with. Starts at 0 so runners that answer no protocol are accepted; bump
+/// only with there.sh's HOST_PROTOCOL when an older host would mis-read this driver.
+export const HOST_PROTOCOL_MIN: int = 3
+
+/// How many seconds a runner that is starting may take before its own ref is let go. A full-pool cold wake in L12/L13b
+/// took up to 107 s to lay the saved disk, so a shorter start limit cancelled a healthy boot and each retry began it again.
+const STARTS_WITHIN = 240
+
+/// How long a direct place search may spend dialling every wanted standing runner before the queue is used instead,
+/// how long one runner's status dial may take, how many dials run at once, and how long a cold runner is passed over.
+export const DIRECT_DIAL_MS: int = 12000
+const DIAL_WITHIN_MS: int = 2500
+const DIRECT_DIAL_WIDTH: int = 16
+const HOME_DIAL_MS: int = 1500
+const COLD_GRACE_MS: int = 1200
+
+/// How long a runner of the lane's last round is waited for before one that holds nothing of it is taken: the first file on
+/// such a one takes a minute more.
+const LATELY_GRACE_MS: int = 4000
+
+/// How long after a lane was sent to a runner what its round worked out there is worth coming back for, in seconds.
+const LATELY_SECS = 1800
+
+/// `at`, a time in wall seconds, where that is lately at `now`; none where it is not, or there is none.
+export fn lately(at: int?, now: int) -> int? { if at != null && now - at! <= LATELY_SECS { at } else { null } }
+
+/// How much life a runner must have left to take this lane's place: a whole-runner build needs half an hour, a shared
+/// trivial run five minutes, so a run is never started on a runner that ends under it.
+export const WHOLE_LEFT_SECS: int = 1800
+export const SHARE_LEFT_SECS: int = 300
+
+/// How many milliseconds a request waits on the queue before linked runners are asked directly too, and the pool is
+/// grown where its standing runners are not enough.
+const DIRECT_AFTER = 6000
+
+/// How many seconds a standing runner may go without answering before its ref is forgotten: a runner that stands in
+/// its ref but never answers (a killed job, a lost VM) is not a place, and its name must not shrink the pool forever.
+export const GONE_AFTER = 300
+
+/// How often one driver's seeker reaps standing-but-unlinked names, at most, so a full pool that is short of places
+/// dials its silent names at DIAL_SECS each in parallel without every waiter doing it every turn.
+export const REAP_AGAIN_MS = 30000
+
+/// Whether a reaper round is due at `now`, `last` being when the last one began: re-asks on a bounded interval, never once.
+export fn reap_due(last: int, now: int) -> bool { now - last >= REAP_AGAIN_MS }
+
+/// Driver-wide silence of standing runners, shared by every seeker as grown_at is, so a dead name is released once
+/// rather than once per seeker and a new seeker does not reap at once.
+once fn silenced() -> Cell<List<RemoteSilence>> { Cell.new([]) }
+
+/// Whether the silence first-seen times were read back from the warm home yet.
+once fn silence_loaded() -> Cell<bool> { Cell.new(false) }
+
+/// Where the first time each silent runner was seen is kept across drivers, one file per name so drivers never race a
+/// whole-file rewrite and each keeps the other drivers' entries.
+fn silence_dir() -> string? {
+    let home? = env("HOME") else { return null }
+    joined_path(home, ".avra/warm/silent")
+}
+
+/// The silence directory, replacing a file an earlier driver left at that path.
+fn silence_ready() -> string? {
+    let dir? = silence_dir() else { return null }
+    if exists(dir) && !is_dir(dir) { let _ = remove(dir) }
+    let _ = make_dirs(dir)
+    dir
+}
+
+/// The silence first-seen times a prior driver kept.
+fn silence_kept() -> List<RemoteSilence> {
+    let dir? = silence_ready() else { return [] }
+    if dir.is_empty() { return [] }
+    let entries = list_dir(dir) catch { return [] }
+    mut kept: List<RemoteSilence> = []
+    for entry in entries {
+        let since = parse_int((text_at(joined_path(dir, entry)) ?? "").trim()) ?? 0
+        if since > 0 && since <= now_ms() {
+            kept.push(RemoteSilence { name: RemoteName(entry), since_ms: since })
+        }
+    }
+    kept
+}
+
+/// Keeps the silence first-seen times for the next driver and drops names cleared since `was`.
+fn silence_said(was: List<RemoteSilence>, rows: List<RemoteSilence>) {
+    let dir? = silence_ready() else { return }
+    if dir.is_empty() { return }
+    for s in rows { let _ = kept(joined_path(dir, s.name.of), "${s.since_ms}") }
+    let held = [s.name.of for s in rows]
+    for old in was {
+        if !held.contains(old.name.of) {
+            let _ = remove(joined_path(dir, old.name.of))
+        }
+    }
+}
+
+/// Driver-wide turn of the last reaper round, shared by every seeker as grown_at is.
+once fn reaped_at() -> Cell<int> { Cell.new(0) }
+
+/// How often one driver pushes a start, and how long a name this driver tried is left alone before trying it again.
+const GROW_AGAIN_MS = 60000
+
+/// Warm runners a round keeps spare beyond its ask, so a trivial probe does not wait for a runner the round holds.
+const WANT_HEADROOM = 12
+
+/// A runner this driver pushed a start for, and when, so a still-missing name is retried after the window, never
+/// starved forever and never pushed again inside it.
+export type RemoteTried = { name: RemoteName, at_ms: int }
+
+once fn grown_at() -> Cell<int> { Cell.new(0) }
+
+once fn started_when() -> Cell<List<RemoteTried>> { Cell.new([]) }
+
+/// The one missing runner this driver starts now, or null while the backoff holds or every missing name was tried
+/// inside the window. One push per backoff per driver; a tried name becomes eligible again after GROW_AGAIN_MS.
+export fn start_choice(
+    missing: List<RemoteName>,
+    tried: List<RemoteTried>,
+    last_ms: int,
+    now: int,
+    salt: int,
+) -> RemoteName? {
+    if now - last_ms < GROW_AGAIN_MS { return null }
+    let left = missing
+        .filter((n) -> !tried.any((t) -> t.name == n && now - t.at_ms < GROW_AGAIN_MS))
+    if left.is_empty() { return null }
+    let at = if salt < 0 { -salt % left.length } else { salt % left.length }
+    left[at]
+}
+
+/// Reserves this driver's one start for `name` at `now`, or false while the backoff holds or the name is in its window.
+/// Records the attempt before the push, so a failed or Taken push still backs off and cannot flood.
+fn start_claim(name: RemoteName, now: int) -> bool {
+    if now - grown_at().get() < GROW_AGAIN_MS { return false }
+    let tried = started_when().get()
+    if tried.any((t) -> t.name == name && now - t.at_ms < GROW_AGAIN_MS) { return false }
+    grown_at().set(now)
+    started_when().push(RemoteTried { name: name, at_ms: now })
+    true
+}
+
+/// One live driver's round ask: its pid and how many runners it wants started.
+export type Want = { pid: string, count: int }
+
+fn wanting_dir() -> string? {
+    let home? = env("HOME") else { return null }
+    joined_path(home, ".avra/warm/wanting")
+}
+
+fn want_path(pid: string) -> string? {
+    let dir? = wanting_dir() else { return null }
+    joined_path(dir, pid)
+}
+
+fn want_alive(pid: string) -> bool {
+    match run_of("kill", ["-0", pid]) {
+        .Ok(c) -> match printed(c) { .Ok(_) -> true, .Err(_) -> false },
+        .Err(_) -> false,
+    }
+}
+
+/// Records this driver's round ask for every live driver to sum; a dead pid's file is dropped on read.
+export fn want_enter(count: int) {
+    let path? = want_path("${this_process()}") else { return }
+    let _ = make_dirs(dir_of_path(path))
+    let _ = write_text(path, "${count}")
+}
+
+fn dir_of_path(path: string) -> string {
+    let words = path.split("/")
+    words.take(words.length - 1).join("/")
+}
+
+/// Removes this driver's ask when its round ends.
+export fn want_leave() {
+    let path? = want_path("${this_process()}") else { return }
+    let _ = remove(path)
+}
+
+fn live_wants() -> List<Want> {
+    let dir? = wanting_dir() else { return [] }
+    if !exists(dir) { return [] }
+    mut wants: List<Want> = []
+    for entry in list_dir(dir) catch { [] } {
+        let path = joined_path(dir, entry)
+        if !want_alive(entry) {
+            let _ = remove(path)
+            continue
+        }
+        let count = parse_int((text_at(path) ?? "").trim()) ?? 0
+        if count > 0 { wants.push(Want { pid: entry, count: count }) }
+    }
+    wants
+}
+
+/// `wanted` missing runners started at once, those a round wants beyond the ones that stand free for it: one that is
+/// busy is no runner of its. Each live driver starts its own slice of the missing names, so rounds that ask together
+/// get what they ask, while the waiting path's grown() still starts at most one a minute.
+export fn grown_for(wanted: int) {
+    if wanted <= 0 || now_ms() - grown_at().get() < GROW_AGAIN_MS { return }
+    let now = match RemoteStanding.fresh() { .Ok(n) -> n, .Err(_) -> { return } }
+    let me = "${this_process()}"
+    mut wants = live_wants()
+    if !wants.any((w) -> w.pid == me) { wants.push(Want { pid: me, count: wanted }) }
+    grow_list(now, want_slice(wants, me, missing_runners(now.names)))
+}
+
+/// This driver's slice of the missing names: its own count, at the offset of the asks before it in pid order, and at the
+/// list's end where those before it had theirs already.
+export fn want_slice(wants: List<Want>, me: string, missing: List<RemoteName>) -> List<RemoteName> {
+    let total = wants.map(it.count).sum() ?? 0
+    if total <= 0 || missing.is_empty() { return [] }
+    // A round asking more than a probe's worth keeps HEADROOM warm runners spare, so a trivial job does not wait on
+    // runners a round holds; tiny asks add none, so ten waiting drivers still push at most ten starts a minute.
+    let extra = if total > 12 { WANT_HEADROOM } else { 0 }
+    let need = [missing.length, total + extra].min()!
+    let sorted = wants.sorted_by_key((w) -> parse_int(w.pid) ?? 0)
+    mut mine = 0
+    mut before = 0
+    for w in sorted {
+        if w.pid == me {
+            mine = w.count
+            break
+        }
+        before = before + w.count
+    }
+    let lo = need * before / total
+    let hi = need * (before + mine) / total
+    let cap = hi - lo
+    if cap <= 0 { return [] }
+    missing.drop(lo).take(cap)
+}
+
+/// Pushes the start ref of each name in `names` once, backoff once for the slice.
+fn grow_list(now: RemoteStanding, names: List<RemoteName>) {
+    let at = now_ms()
+    if at - grown_at().get() < GROW_AGAIN_MS { return }
+    let tried = started_when().get()
+    let due = names.filter((n) -> !tried.any((t) -> t.name == n && at - t.at_ms < GROW_AGAIN_MS))
+    if due.is_empty() { return }
+    grown_at().set(at)
+    for name in due {
+        started_when().push(RemoteTried { name: name, at_ms: at })
+        let _ = name.started(now.starts)
+    }
+    RemoteStanding.moved()
+}
+
+/// Starts one missing runner of the pool when the backoff passed. Demand that outgrows what stands fills the pool over
+/// a minute a name per driver; starts never wait for one boot before beginning the next.
+export fn grown() {
+    if now_ms() - grown_at().get() < GROW_AGAIN_MS { return }
+    let now = match RemoteStanding.fresh() { .Ok(n) -> n, .Err(_) -> { return } }
+    grow_missing(now)
+}
+
+/// The pool's runners whose refs are not in `standing`.
+export fn missing_runners(standing: List<RemoteName>) -> List<RemoteName> {
+    POOL.filter((n) -> !standing.contains(n))
+}
+
+/// Pushes the start ref of one missing runner this driver never tried, once per backoff. A start another caller won is
+/// `.Taken` and stands in its own time; this driver does not ask for that name again.
+fn grow_missing(now: RemoteStanding) {
+    let at = now_ms()
+    let name? = start_choice(
+        missing_runners(now.names),
+        started_when().get(),
+        grown_at().get(),
+        at,
+        now_ns(),
+    ) else {
+        return
+    }
+    if !start_claim(name, at) { return }
+    let _ = name.started(now.starts)
+    RemoteStanding.moved()
+}
+
+/// How long a lane waits for its own warm runner to free when a whole-runner request finds another lane there before
+/// another runner is asked.
+const WARM_WAIT_MS = 120000
+
+/// A place: the runner, and what it said of the tree it holds of the lane's.
+export type RemoteSeat = { runner: Runner, place: RemotePlace }
+
+/// Whether a whole-runner request keeps waiting for its warm runner: bounded at WARM_WAIT_MS.
+export fn whole_wait_for(warm: bool, waited_ms: int) -> bool { warm && waited_ms < WARM_WAIT_MS }
+
+/// Whether a runner's refusal is fatal: only when it is the one runner this seeker was told to use.
+export fn refusal_fatal(only: RemoteName?, name: RemoteName) -> bool { only != null && only! == name }
+
+/// How long a runner on which this lane's own run stands is asked again before another is looked for, in milliseconds: its runs
+/// may follow one another there for as long as a whole landing.
+export const BUSY_WAIT_MS = 20000
+
+/// Whether a Busy answer is waited out: always on the one runner named, else for a while.
+export fn busy_wait(only: RemoteName?, name: RemoteName, waited_ms: int) -> bool {
+    refusal_fatal(only, name) || waited_ms < BUSY_WAIT_MS
+}
+
+/// How long a runner that could not take a run as it stood is passed over, in milliseconds: its disk may be cleared, its lane
+/// gone, or another stand by its name, by then.
+export const PASSED_FOR_MS = 60000
+
+/// A runner passed over, and until when.
+export type RemotePassed = { name: RemoteName, until_ms: int }
+
+/// Whether `name` is passed over at `now`.
+export fn passed_over(passed: List<RemotePassed>, name: RemoteName, now: int) -> bool {
+    passed.any((p) -> p.name == name && now < p.until_ms)
+}
+
+/// How long a runner stands left to a run that waits for a whole one, in milliseconds: one that does not ask there by then
+/// waits elsewhere.
+export const LEFT_FOR_MS = 20000
+
+/// Whether a run of `room` leaves the runner `name` at `now` to one of the `waiting` runs of this process that look for a whole one:
+/// no more are left than wait, `left` those that are, and none by a run told its runner.
+export fn left_to_whole(
+    name: RemoteName,
+    room: RemoteRoom,
+    only: RemoteName?,
+    waiting: int,
+    left: List<RemotePassed>,
+    now: int,
+) -> bool {
+    waiting > 0 &&
+        !room.is_whole() &&
+        only == null &&
+        (left.length < waiting && !left.any(it.name == name) || passed_over(left, name, now))
+}
+
+/// Whether a Full answer is waited out: only a waiting ask (not the direct wave), a whole room, and a warm home.
+export fn full_wait(room: RemoteRoom, wait_busy: bool, warm: bool, waited_ms: int) -> bool {
+    wait_busy && room.is_own() && whole_wait_for(warm, waited_ms)
+}
+
+/// The seconds a place for `room` must leave on the runner after its run.
+export fn needed_left_s(room: RemoteRoom) -> int {
+    if room.is_own() { WHOLE_LEFT_SECS } else { SHARE_LEFT_SECS }
+}
+
+/// The disk a runner must have free to be given a run of `room`, in MB: a compiler built whole and its proof fill 14 GB, and
+/// below the least the runner lets go of what no lane uses before it takes a run. A share needs the runner's own `floor`, which
+/// it says itself; one that builds a compiler for others what the last build of one took, and no less than judging by it does.
+export fn needed_disk_mb(room: RemoteRoom, floor: int? = null) -> int {
+    match room {
+        .Share -> floor ?? 0,
+        .Helper -> HELPER_DISK_MB,
+        .Maker -> maker_disk_mb(maker_took().get(), floor),
+        .Whole -> WHOLE_DISK_MB,
+    }
+}
+
+/// The disk a runner must have free to build a compiler for others, in MB, `took` being what the last such build took.
+export fn maker_disk_mb(took: int?, floor: int?) -> int { [HELPER_DISK_MB, (took ?? 0) + (floor ?? 0)].max()! }
+
+/// Where this machine keeps what the last compiler built for others took of a runner's disk, in MB.
+fn maker_took_path() -> string? { joined_path(Runner.home_here() catch { return null }, "maker.took") }
+
+/// That, read once; none where no build said it.
+once fn maker_took() -> Cell<int?> { Cell.new(parse_int((text_at(maker_took_path() ?? "") ?? "").trim())) }
+
+/// `mb` kept as that.
+export fn maker_took_said(mb: int) {
+    maker_took().set(mb)
+    let _ = kept(maker_took_path() ?? "", "${mb}")
+}
+
+/// Whether the next place on the runner that says `status` is another lane's than `lane`'s.
+export fn promised_away(status: RemoteStatus, lane: RemoteLaneId?) -> bool { !(status.promised ?? "").is_empty() && status.promised != lane?.of }
+
+/// Whether the runner that says `status` has too little disk for a run of `room` and is ended for another: only where no lane is on it, and
+/// none was for `LANE_GONE_SECS`, since one between two runs still wants what lies there. One that does not say is left.
+export fn spent_disk(status: RemoteStatus?, room: RemoteRoom) -> bool {
+    let s? = status else { return false }
+    s.lanes.is_empty() && !s.leaving && !has_disk(s, room) && s.idle_s ?? 0 >= LANE_GONE_SECS
+}
+
+/// Whether the disk of the runner that says `status` has room for a run of `room`; one that does not say has.
+export fn has_disk(status: RemoteStatus, room: RemoteRoom) -> bool { status.disk_mb == null || status.disk_mb! >= needed_disk_mb(room, status.floor_mb) }
+
+/// Why `status` cannot hold a run of `room`, or empty where it can; unknown status, or a life a runner still starting has
+/// not yet written, is allowed through, and the runner's own place answer waits it out.
+export fn not_placeable(status: RemoteStatus?, room: RemoteRoom) -> string {
+    let s? = status else { return "" }
+    if s.leaving { return "it is leaving and takes no more runs" }
+    let need = needed_left_s(room)
+    if s.left_s != null && s.left_s! < need { return "${s.left_s!} s left, needs ${need} s" }
+    if !has_disk(s, room) { return "runner disk full (${s.disk_mb!} MB free, needs ${needed_disk_mb(room, s.floor_mb)} MB)" }
+    ""
+}
+
+/// Whether a whole-runner claim for another runner is let go because this worker has a standing warm home.
+export fn keeps_home(room: RemoteRoom, home: RemoteName?, claimed: RemoteName) -> bool {
+    room.is_own() && home != null && claimed != home!
+}
+
+/// Whether a whole-runner claim is let go to wait for `home` as well as `keeps_home` says: only where `home` is linked
+/// here, never for a home whose ref merely stands while nothing answers there.
+export fn waits_home(room: RemoteRoom, home: RemoteName?, claimed: RemoteName, home_linked: bool) -> bool {
+    keeps_home(room, home, claimed) && home_linked
+}
+
+/// Whether a runner's host protocol is one this driver can drive; an old host answers none, 0.
+export fn protocol_ok(answered: int, needed: int) -> bool {
+    answered >= needed
+}
+
+/// A host stamp short enough to say; `none` where the runner does not say one.
+export fn shown_host(host: string) -> string {
+    if host.is_empty() { "none" } else { host.substring(0, [10, host.length].min() ?? host.length) }
+}
+
+/// Whether a runner speaking host protocol `answered` is let go: it is older than `needed`, and no lane is on it.
+export fn stale_release(answered: int, needed: int, lanes: List<RemoteHolds>) -> bool {
+    !protocol_ok(answered, needed) && lanes.is_empty()
+}
+
+/// The runner a worker asks first: an explicit `--on`, else its own worker home, else the lane's last.
+export fn first_home(only: RemoteName?, worker_home: RemoteName?, lane_home: RemoteName?) -> RemoteName? {
+    only ?? worker_home ?? lane_home
+}
+
+/// The home this worker may offer before any queue request: an explicit `--on`, else this worker's own last runner,
+/// never another worker's home (a whole lane's shared tree is the fallback only for ordering and warm-wait rules).
+export fn own_home_of(only: RemoteName?, worker_home: RemoteName?) -> RemoteName? { only ?? worker_home }
+
+/// Whether the warm home is offered before any queue request: held open in this driver, or standing so it is dialled now.
+export fn home_offered(linked: bool, standing: bool) -> bool { linked || standing }
+
+/// Whether the home's dial answered: an error reading it is not an answer, since the home is only an optimization and the
+/// queue is always there.
+export fn home_answered(reached: Result<bool, string>) -> bool {
+    match reached { .Ok(yes) -> yes, .Err(_) -> false }
+}
+
+/// One direct status dial of a standing runner: whether it answered free, when it answered, and whether its next place is
+/// promised to the lane that asked, and how soon it builds, the soonest the least.
+export type RemoteDial = { name: RemoteName, free: bool, at_ms: int, roomy: bool = false, wide: bool = false, mine: bool = false, pace: int = 1 }
+
+/// `names` by how soon each builds as `dials` say, those alike in the order they had.
+export fn swift_first(names: List<RemoteName>, dials: List<RemoteDial>) -> List<RemoteName> { names.sorted_by_key((n) -> dials.find(it.name == n)?.pace ?? 1) }
+
+/// The disk a runner of a run's own must have free, and the least a runner nobody is on may stand with, in MB.
+export const WHOLE_DISK_MB: int = 18432
+
+/// The disk a runner must have free to judge its share of a suite by a compiler handed to it, in MB.
+export const HELPER_DISK_MB: int = 12288
+
+/// How long after its last run a lane is taken to be gone from a runner, in seconds.
+export const LANE_GONE_SECS: int = 600
+
+/// Whether a runner can take a place of `room` for `lane` now: nothing on it, its next place promised to no other, and its life and
+/// disk above the floors.
+export fn runner_free(
+    status: RemoteStatus?,
+    room: RemoteRoom,
+    held_by: RemoteToken? = null,
+    lane: RemoteLaneId? = null,
+) -> bool {
+    status != null &&
+        !promised_away(status!, lane) &&
+        status!.lanes.all(held_by != null && it.run == held_by!.of) &&
+        not_placeable(status, room).is_empty()
+}
+
+/// The names of the direct dials that answered free, the first to answer first; ties keep the order asked.
+export fn free_dials(dials: List<RemoteDial>) -> List<RemoteName> {
+    dials.filter(it.free).sorted_by_key((d) -> d.at_ms).map(it.name)
+}
+
+/// A runner that did not answer the reaper, and when it was first seen silent.
+export type RemoteSilence = { name: RemoteName, since_ms: int }
+
+/// What one reaper dial heard from one name.
+export type RemoteAnswer = { name: RemoteName, answered: bool }
+
+/// What a reaper round keeps of the silent names, and which names it forgets.
+export type RemoteReap = { kept: List<RemoteSilence>, forget: List<RemoteName> }
+
+/// The standing names the reaper dials: still wanted, not this seeker's own, not avoided, and with no open connection.
+export fn reap_names(
+    wanted: List<RemoteName>,
+    standing: List<RemoteName>,
+    taken: List<RemoteName>,
+    avoid: List<RemoteName>,
+    linked: List<RemoteName>,
+) -> List<RemoteName> {
+    [n for n in wanted if standing.contains(n) && !linked.contains(n) && !taken.contains(n) && !avoid.contains(n)]
+}
+
+/// What a round of `heard` answers makes of the `silent` names at `now`, keeping only names still in `standing`: a
+/// name forgotten elsewhere and re-pushed by grown() starts fresh, never inheriting an older silence. An answer clears
+/// the name, a silence stands from its first turn, and a name silent past GONE_AFTER is forgotten and let go.
+export fn reaped(
+    silent: List<RemoteSilence>,
+    standing: List<RemoteName>,
+    heard: List<RemoteAnswer>,
+    now: int,
+) -> RemoteReap {
+    mut kept = silent.filter((s) -> standing.contains(s.name))
+    mut forget: List<RemoteName> = []
+    for h in heard {
+        if h.answered {
+            kept = kept.filter(it.name != h.name)
+            continue
+        }
+        let before = kept.find(it.name == h.name)
+        let since = before?.since_ms ?? now
+        if before == null { kept.push(RemoteSilence { name: h.name, since_ms: since }) }
+        if now - since > secs(GONE_AFTER).ms() {
+            forget.push(h.name)
+            kept = kept.filter(it.name != h.name)
+        }
+    }
+    RemoteReap { kept: kept, forget: forget }
+}
+
+/// Whether a connection to `name` is held open here.
+fn linked_name(name: RemoteName) -> bool {
+    match Runner.named(name) { .Ok(r) -> r.linked(), .Err(_) -> false }
+}
+
+/// One reaper dial to `name`, bounded by DIAL_SECS: whether it answered and now holds an open connection.
+fn reap_dialed(name: RemoteName) -> RemoteAnswer {
+    let runner = match Runner.named(name) {
+        .Ok(r) -> r,
+        .Err(_) -> { return RemoteAnswer { name: name, answered: false } },
+    }
+    let answered = match runner.reached(secs(DIAL_SECS)) { .Ok(yes) -> yes, .Err(_) -> false }
+    RemoteAnswer { name: name, answered: answered }
+}
+
+/// How often a run that waits for a runner says for what, in seconds.
+const WAIT_TOLD_S = 60
+
+/// What a run of `room` waits for, `minutes` long: `only` where it is one runner, else one of the `standing` that has what the
+/// run needs, by what each said when it was dialled.
+export fn waits_told(
+    room: RemoteRoom,
+    only: RemoteName?,
+    dials: List<RemoteDial>,
+    standing: int,
+    minutes: int,
+) -> string {
+    if only != null { return "waits for ${only!.of}, which is ${if standing == 0 { "not up" } else { "taken" }}, ${minutes} min" }
+    let roomy = dials.filter(it.roomy)
+    let free = roomy.filter(it.free).length
+    let what = if room.is_own() { "a runner of its own with ${needed_disk_mb(room) / 1024} GB free" } else { "a place on a runner" }
+    "waits for ${what}: ${roomy.length} of ${standing} have it, ${if free == 0 { "all taken" } else { "${free} not taken" }}, ${minutes} min"
+}
+
+/// Where this machine keeps why it ended the runner `name`, for the lanes that had it last.
+fn ended_note(home: string, name: RemoteName) -> string { joined_path(home, "ended/${name.of}") }
+
+/// How long after one runner is ended for want of disk this process ends no other, in milliseconds: a run looks at many at once,
+/// and wants one.
+export const ENDS_EVERY_MS = 20000
+
+once fn ended_last() -> Cell<int> { Cell.new(-ENDS_EVERY_MS) }
+
+/// Whether one more may be ended at `now`, in milliseconds, where the last was at `last`: said as taken where it may.
+export fn end_taken(last: Cell<int>, now: int) -> bool {
+    if now - last.get() < ENDS_EVERY_MS { return false }
+    last.set(now)
+    true
+}
+
+/// How long a runner asked to clear its disk is waited for before it is ended, and how long that ask counts, in seconds.
+export const CLEARS_SECS = 90
+export const CLEARED_SECS = 1800
+
+/// What is done of a runner whose disk is too full for what is asked of it.
+export enum RemoteFull {
+    /// It is asked to clear first.
+    Clears
+    /// It is clearing.
+    Waits
+    /// It cleared, and that was too little.
+    Ends
+}
+
+/// What is done at `now` of a too full runner asked at `asked` to clear, none where it was not, in seconds.
+export fn full_next(asked: int?, now: int) -> RemoteFull {
+    let at? = asked else { return .Clears }
+    if now - at >= CLEARED_SECS { .Clears } else if now - at >= CLEARS_SECS { .Ends } else { .Waits }
+}
+
+/// One direct status dial to `name`, bounded by DIRECT_DIAL_MS: free only when it answered free; when it answered tells
+/// the first-answer race.
+fn dialed_within(name: RemoteName, room: RemoteRoom, lane: RemoteLaneId, limit_ms: int) -> RemoteDial {
+    let runner = match Runner.named(name) {
+        .Ok(r) -> r,
+        .Err(_) -> { return RemoteDial { name: name, free: false, at_ms: 0 } },
+    }
+    let status = runner.status_within(ms(limit_ms))
+    if spent_disk(status, room) && runner.clearing(status?.disk_mb ?? 0) { return RemoteDial { name: name, free: false, at_ms: now_ms() } }
+    if spent_disk(status, room) && end_taken(ended_last(), now_ms()) {
+        let why = "${name.of} had ${status?.disk_mb ?? 0} MB of disk left, ${needed_disk_mb(room, status?.floor_mb)} wanted, and no lane on it for ${(status?.idle_s ?? 0) / 60} minutes, so it was ended for another"
+        runner.said(why)
+        let _ = make_dirs(joined_path(runner.home, "ended"))
+        let _ = kept(ended_note(runner.home, name), why)
+        runner.stop()
+        return RemoteDial { name: name, free: false, at_ms: now_ms() }
+    }
+    RemoteDial {
+        name: name,
+        free: runner_free(status, room, null, lane),
+        at_ms: now_ms(),
+        roomy: status != null && not_placeable(status, room).is_empty(),
+        wide: runner_free(status, RemoteRoom.Whole, null, lane),
+        mine: status?.promised == lane.of,
+        pace: status?.pace() ?? 1,
+    }
+}
+
+impl Runner {
+    /// Whether it, too full with `mb` MB free, is clearing, asked now where no one has: one at a time of this process. What it
+    /// was asked is kept beside its name for every lane of this machine.
+    fn clearing(mb: int) -> bool {
+        let note = "cleared/${self.name.of}"
+        match full_next(Runner.written_at(self.home, note), wall_secs()) {
+            .Ends -> false,
+            .Waits -> true,
+            .Clears -> {
+                if !end_taken(ended_last(), now_ms()) { return true }
+                if !self.clears() { return false }
+                let at = joined_path(self.home, note)
+                let _ = make_dirs(joined_path(self.home, "cleared"))
+                let _ = write_text(at, "${mb}")
+                self.said("asked to clear: ${mb} MB free")
+                true
+            },
+        }
+    }
+}
+
+/// How many direct dials may be generating their ticket and asking status at once, so a fresh driver does not storm
+/// the machine with a `dumbpipe generate-ticket` per standing runner.
+once fn dials_live() -> Cell<int> { Cell.new(0) }
+
+/// Whether this process lands: its asks for a runner of its own go before every lane's.
+export once fn lands_here() -> Cell<bool> { Cell.new(false) }
+
+/// How many taken runners a landing has the next place of promised to it at once, so the first of them to be free is its own, how
+/// long a promise stands, in seconds, and how often it is said again.
+export const PROMISED = 4
+const PROMISED_S = 60
+const PROMISED_AGAIN_MS = 20000
+
+/// How long giving promises back may take, in seconds: one not given back ends by itself.
+const PROMISED_BACK_S = 5
+
+/// How long a runner is kept for a landing that is announced, in seconds.
+export const COMING_S = 1800
+
+/// The next place on a runner with the room for a compiler's proof promised to `lane` for `COMING_S`: one that stands free where one
+/// does, else one a lane is on.
+export fn landing_announced(lane: RemoteLaneId) -> Result<RemoteName, string> {
+    let names = (RemoteStanding.now()?).names.filter((n) -> POOL.contains(n))
+    room_for(DIRECT_DIAL_WIDTH + 8)
+    let answers: Cell<List<RemoteDial>> = Cell.new([])
+    for t in [spawn dial_into(n, RemoteRoom.Whole, lane, answers) for n in names] { t.await }
+    let roomy = answers.get().filter(it.roomy)
+    for name in [n for kind in [roomy.filter(it.mine), roomy.filter(it.free), roomy] for n in swift_first(kind.map(it.name), kind)] {
+        if (Runner.named(name)?).promises(lane, COMING_S) { return .Ok(name) }
+    }
+    fail "no runner of ${names.length} has ${WHOLE_DISK_MB} MB free and a next place to give"
+}
+
+/// How many of one process look at once for a place of one room.
+export const SEEKERS = 4
+
+once fn share_seekers() -> Cell<int> { Cell.new(0) }
+
+once fn helper_seekers() -> Cell<int> { Cell.new(0) }
+
+once fn whole_seekers() -> Cell<int> { Cell.new(0) }
+
+/// The runners this process's other runs left to those that look for a whole one, until one of these asks there.
+once fn left_runners() -> Cell<List<RemotePassed>> { Cell.new([]) }
+
+/// How many of this process look for a place of `room` now. A room's own, so none waits behind those that look for more.
+fn seekers_in(room: RemoteRoom) -> Cell<int> {
+    match room {
+        .Share -> share_seekers(),
+        .Helper or .Maker -> helper_seekers(),
+        .Whole -> whole_seekers(),
+    }
+}
+
+/// One in line for a place: whose, the work its round has left for one more runner, in milliseconds, and whether it may have
+/// one now, by the runners its own run holds.
+type RemoteInLine = { token: RemoteToken, left: fn() -> int, may: fn() -> bool }
+
+once fn share_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
+
+once fn helper_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
+
+once fn whole_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
+
+/// Those of this process in line to look for a place of `room`.
+fn line_of(room: RemoteRoom) -> Cell<List<RemoteInLine>> {
+    match room {
+        .Share -> share_line(),
+        .Helper or .Maker -> helper_line(),
+        .Whole -> whole_line(),
+    }
+}
+
+/// Why one that looks for a place stops: the others of its round did what was left meanwhile.
+export const NOTHING_LEFT = "nothing is left to do on one more runner"
+
+/// How often a runner being made ready is held against what its round has left.
+const LEFT_LOOKED = ms(50)
+
+/// What `work` answers, or nothing left where its round comes to have none `left` before: it is let go of then, not waited for.
+export fn while_left<T>(left: fn() -> int, work: fn() -> Result<T, string>) -> Result<T, string> {
+    let over: Cell<bool> = Cell.new(false)
+    let doing = spawn worked_until(over, work)
+    while !over.get() {
+        if left() == 0 {
+            doing.cancel()
+            fail NOTHING_LEFT
+        }
+        sleep(LEFT_LOOKED)
+    }
+    doing.await
+}
+
+/// `work`, and `over` once it ended, however it did.
+fn worked_until<T>(over: Cell<bool>, work: fn() -> Result<T, string>) -> Result<T, string> {
+    defer over.set(true)
+    work()
+}
+
+/// Whose turn it is of those that have `left` to do: the one with the most, the first come of two alike.
+export fn next_in_line(left: List<int>) -> int { left.index_of(left.max() ?? 0) }
+
+/// What each more runner of a round has to do where it has `left` and `beside` runners are at it.
+export fn left_for_one_more(left: int, beside: int) -> int {
+    if left <= 0 { 0 } else { [left / (beside + 1), 1].max()! }
+}
+
+/// Takes one of the direct dial slots, waiting while they are full.
+fn dial_take() {
+    while dials_live().get() >= DIRECT_DIAL_WIDTH { sleep(ms(10)) }
+    dials_live().set(dials_live().get() + 1)
+}
+
+/// Returns a direct dial slot.
+fn dial_give() { dials_live().set(dials_live().get() - 1) }
+
+/// How many direct dial slots are held now (witness hook).
+export fn dial_slots_used() -> int { dials_live().get() }
+
+/// Holds a dial slot for `linger_ms`, so a cancelled hold can witness that its slot came back.
+export fn dial_slot_hold(linger_ms: int) {
+    dial_take()
+    defer dial_give()
+    sleep(ms(linger_ms))
+}
+
+/// One direct dial whose answer is shared as soon as it arrives, so the first free answer ends the race.
+fn dial_into(
+    name: RemoteName,
+    room: RemoteRoom,
+    lane: RemoteLaneId,
+    answers: Cell<List<RemoteDial>>,
+) {
+    dial_take()
+    defer dial_give()
+    answers.push(dialed_within(name, room, lane, DIAL_WITHIN_MS))
+}
+
+/// Whether the runner `name` gives `lane` its next place for `within_s` seconds.
+fn promised_by(name: RemoteName, lane: RemoteLaneId, within_s: int) -> bool { match Runner.named(name) { .Ok(r) -> r.promises(lane, within_s), .Err(_) -> false } }
+
+/// How many seconds a runner is given to say what it holds.
+const WARM_WITHIN = 4
+
+/// A runner that holds the trunk's answers, and whether it has the disk to build a compiler from nothing.
+export type RemoteWarm = { name: RemoteName, builds: bool }
+
+/// The runners that stand free for a place of `room`, give the compiler of the trunk's head and hold the pool's store root
+/// for it: what the trunk's compiler answered is read there, not worked out. All are asked at once; those a compiler may be
+/// built on come first.
+export fn warm_runners(room: RemoteRoom) -> List<RemoteWarm> {
+    let head = WispCommit.called(TRUNK) catch { return [] }
+    let names = (RemoteStanding.now() catch { return [] }).names.filter((n) -> POOL.contains(n))
+    room_for(names.length + 8)
+    let asked = [spawn is_warm(n, head, room) for n in names]
+    let warm = [w! for a in asked for w in [a.await] if w != null]
+    warm.filter(it.builds).concat(warm.filter(!it.builds))
+}
+
+/// The runner `name` where it is one of those.
+fn is_warm(name: RemoteName, head: WispCommit, room: RemoteRoom) -> RemoteWarm? {
+    let runner = Runner.named(name) catch { return null }
+    let standing = runner.trunk_asked(head, secs(WARM_WITHIN)) catch { return null }
+    if !standing.gives(head) || !standing.pooled { return null }
+    let status = runner.status_within(secs(WARM_WITHIN))
+    if runner_free(status, room) { RemoteWarm { name: name, builds: runner_free(status, RemoteRoom.Whole) } } else { null }
+}
+
+/// Whether a runner that stands has a compiler of the trunk, whoever runs there now, by what each of them `gives`: true too where
+/// nobody can say which stand.
+fn trunk_stands(gives: fn(RemoteName) -> bool = has_trunk) -> bool {
+    let names = (RemoteStanding.now() catch { return true }).names.filter((n) -> POOL.contains(n))
+    room_for(names.length + 8)
+    let asked = [spawn gives(n) for n in names]
+    [a.await for a in asked].any(it)
+}
+
+/// Whether the runner `name` says within WARM_WITHIN that a compiler of the trunk is what a line is given there.
+fn has_trunk(name: RemoteName) -> bool {
+    let head = WispCommit.called(TRUNK) catch { return true }
+    let runner = Runner.named(name) catch { return false }
+    match (runner.trunk_asked(head, secs(WARM_WITHIN)) catch { return false }).given {
+        .Built(_, _) -> true,
+        .Saved(_) or .Unknown -> false,
+    }
+}
+
+/// A lane looking for a place: how much room, the one runner it must be where one is named, those this lane's own others
+/// have, and the word it holds a place by.
+export type RemoteSeeker = {
+    lane: RemoteLane,
+    room: RemoteRoom,
+    only: RemoteName? = null,
+    worker: int = 0,
+    taken: Cell<List<RemoteName>> = Cell.new([]),
+    // how many of those there may be before this one looks for its own
+    most: int = POOL.length,
+    avoid: Cell<List<RemoteName>> = Cell.new([]),
+    // those that could not take it as they stood, passed over for a while
+    passed: Cell<List<RemotePassed>> = Cell.new([]),
+    token: RemoteToken = RemoteToken("${now_ns()}"),
+    ask: Cell<string> = Cell.new("${now_ns()}"),
+    told: Cell<string> = Cell.new(""),
+    begins: Cell<int> = Cell.new(0),
+    waits_told: Cell<int> = Cell.new(0),
+    // what the run does of the trunk's compiler where the head's does not stand
+    follow: TrunkFollow = TrunkFollow {},
+    // a place now or none: neither the queue nor a start is waited for
+    at_once: bool = false,
+    // the work its round has left, in milliseconds: none and no place is looked for, and the most left a runner is served first
+    left: fn() -> int = () -> 1,
+    // how many runners its round has or looks for
+    beside: Cell<int> = Cell.new(0),
+    // those with the room when they were dialled last, those of them whose next place is promised to it, and since when
+    roomy: Cell<List<RemoteName>> = Cell.new([]),
+    promised: Cell<List<RemoteName>> = Cell.new([]),
+    promised_at: Cell<int> = Cell.new(0),
+}
+
+impl RemoteSeeker {
+    /// A place, however long that takes. `SEEKERS` at once look for one of a room, the others of this process in line behind them:
+    /// each more would dial the same runners and ask the same queue, and find none the sooner. None where its round has
+    /// nothing left for it by its turn.
+    fn found() -> Result<RemoteSeat, string> {
+        let line = seekers_in(self.room)
+        if self.at_once {
+            if !self.one_more() { fail "no place now: ${self.most} runners at the most" }
+        } else {
+            self.waits_in_line(line)?
+        }
+        line.set(line.get() + 1)
+        defer line.set(line.get() - 1)
+        self.beside.set(self.beside.get() + 1)
+        asks_for(self.lane.id.of)
+        let seat = self.sought()
+        if seat is .Err { self.beside.set(self.beside.get() - 1) }
+        seat
+    }
+
+    /// Its turn waited for, `looking` being those that look now. One that may have none yet keeps nobody behind it.
+    fn waits_in_line(looking: Cell<int>) -> Result<string, string> {
+        let line = line_of(self.room)
+        line
+            .push(
+                RemoteInLine {
+                    token: self.token,
+                    left: () -> self.left_for_one_more(),
+                    may: () -> self.one_more(),
+                },
+            )
+        defer line.set(line.get().filter(it.token != self.token))
+        while true {
+            if self.left_for_one_more() == 0 { fail NOTHING_LEFT }
+            if looking.get() < SEEKERS && self.one_more() {
+                let waiting = line.get().filter(it.may())
+                if waiting[next_in_line([w.left() for w in waiting])].token == self.token { return .Ok("") }
+            }
+            sleep(ms(100))
+        }
+        .Ok("")
+    }
+
+    fn left_for_one_more() -> int { left_for_one_more(self.left(), self.beside.get()) }
+
+    /// Whether one more may be looked for: each looked for now, on a runner of its own, may come to be held beside those that are.
+    fn one_more() -> bool { self.taken.get().length + seekers_in(.Helper).get() + seekers_in(.Whole).get() < self.most }
+
+    /// Whether the run goes on on `runner`, which it was just given a place on, by the compiler that stands there.
+    fn follows(runner: Runner) -> Result<bool, string> {
+        self
+            .follows_by(runner, (r) -> r.trunk_followed(self.lane.id, self.follow), () -> trunk_stands())
+    }
+
+    /// Whether the run goes on on `runner`. One that `lacks` the compiler for it is given back and
+    /// left out of what this looks at from then on: false, and another is looked for. It is an error where there is no other: it is
+    /// the one runner this may be, or the pool has no compiler of the trunk and no runner that `stands` has one either.
+    fn follows_by(
+        runner: Runner,
+        lacks: fn(Runner) -> Result<TrunkLack?, string>,
+        stands: fn() -> bool,
+    ) -> Result<bool, string> {
+        let met = lacks(runner) catch why -> {
+            self.gives_back(runner)
+            fail why
+        }
+        let lack? = met else { return .Ok(true) }
+        self.gives_back(runner)
+        if !self.avoid.get().contains(runner.name) { self.avoid.push(runner.name) }
+        if lack.none && !stands() {
+            let why = "no runner is left that can judge or build: ${lack.why}, and no runner that stands has one"
+            self.follow.ends(why)
+            fail why
+        }
+        if self.wanted().all((n) -> self.avoid.get().contains(n)) { fail "${lack.why}; --behind goes on by it" }
+        .Ok(false)
+    }
+
+    /// The place this has on `runner` given up, and room for another one looked for.
+    fn gives_back(runner: Runner) {
+        runner.left(self.lane.id, self.token)
+        self.unask(runner.name)
+        self.beside.set(self.beside.get() - 1)
+        self.ask.set("${now_ns()}")
+    }
+
+    /// A place, however long that takes: every standing free runner dialled directly in parallel first, the queue only
+    /// where none answers within DIRECT_DIAL_MS.
+    fn sought() -> Result<RemoteSeat, string> {
+        let there = self.direct()?
+        if there != null { return .Ok(there!) }
+        if self.at_once { fail "no place now on ${self.wanted().map(it.of).join(", ")}" }
+        self.asks()?
+        defer { let _ = within secs(PROMISED_BACK_S) { self.promises_no_more() } }
+        sweeping(sweep_queue, () -> self.waited())
+    }
+
+    /// A landing's next place promised to it on some of those that have the room and are taken, so no lane that asks meanwhile is
+    /// given one before it.
+    fn promises() {
+        if !lands_here().get() || !self.room.is_own() || self.only != null { return }
+        if now_ms() - self.promised_at.get() < PROMISED_AGAIN_MS { return }
+        self.promised_at.set(now_ms())
+        let had = self.promised.get()
+        let names = had
+            .concat(self.roomy.get())
+            .distinct()
+            .filter((n) -> self.may(n))
+            .take(PROMISED)
+        let asked = [spawn promised_by(n, self.lane.id, PROMISED_S) for n in names]
+        let given = [a.await for a in asked]
+        let mine = [n for i, n in names if given[i]]
+        self.promised.set(mine)
+        if !mine.is_empty() { self.tell("the next place on ${mine.map(it.of).join(", ")} is this landing's") }
+    }
+
+    /// A place on a runner whose next one is promised to this.
+    fn promised_place() -> Result<RemoteSeat?, string> {
+        for name in self.promised.get() {
+            let seat = self.seat_on(Runner.named(name)?, false)?
+            if seat != null { return .Ok(seat) }
+        }
+        .Ok(null)
+    }
+
+    /// What was promised to it given back.
+    fn promises_no_more() { for name in self.promised.get() { let _ = promised_by(name, self.lane.id, 0) } }
+
+    /// The place it asked the queue for, or one that answers a dial meanwhile, however long that takes.
+    fn waited() -> Result<RemoteSeat, string> {
+        let began = now_ms()
+        while true {
+            let over = if self.left() == 0 { NOTHING_LEFT } else { self.follow.refused.get() }
+            if !over.is_empty() {
+                self.unasks_beside(null)
+                fail over
+            }
+            self.waits(began)
+            let left = self.left_place()?
+            if left != null {
+                self.unasks_beside(left!)
+                return .Ok(left!)
+            }
+            self.promises()
+            let kept = self.promised_place()?
+            if kept != null {
+                self.unasks_beside(kept!)
+                return .Ok(kept!)
+            }
+            let claimed = if self.only == null { claim_of(self.lane.id, self.room, self.token, self.ask.get())? } else { null }
+            if claimed != null {
+                let seat = self.claimed_by(Runner.named(RemoteName(claimed!))?)?
+                if seat != null { return .Ok(seat!) }
+                self.ask.set("${now_ns()}")
+                self.asks()?
+            }
+            if now_ms() - began >= DIRECT_AFTER {
+                let now = RemoteStanding.now()?
+                let there = self.offered(now)?
+                if there != null {
+                    self.unasks_beside(there!)
+                    return .Ok(there!)
+                }
+                self.reap(now)
+                let more = self.wanted().find((n) -> self.may(n) && !now.has(n))
+                if self.only == null {
+                    // Demand outgrew what stands: fill the pool, all starts in parallel, and wait for the queue's claim.
+                    if more != null { grown() } else { self.tell("every runner is taken; waiting for a place") }
+                } else if more == null {
+                    self.tell("every runner is taken; waiting for a place")
+                } else {
+                    self.taken.push(more!)
+                    let seat: RemoteSeat? = self.begun(more!, now.starts) catch why -> {
+                        self.unask(more!)
+                        return .Err(why)
+                    }
+                    if seat != null {
+                        self.unasks_beside(seat!)
+                        return .Ok(seat!)
+                    }
+                    self.unask(more!)
+                }
+            }
+            sleep(secs(2))
+        }
+        fail "no place"
+    }
+
+    /// A place on `runner`, which took this one's ask from the queue and keeps a place for it. Where it is not taken it is let
+    /// go of, so another may have it at once.
+    fn claimed_by(runner: Runner) -> Result<RemoteSeat?, string> {
+        let seat = match self.waits_for_home(runner) {
+            .Ok(waits) -> if waits { .Ok(null) } else { self.seat_on(runner, true) },
+            .Err(why) -> .Err(why),
+        }
+        if seat is .Err || (seat catch null) == null { runner.left(self.lane.id, self.token) }
+        self.unasks()
+        seat
+    }
+
+    /// Whether this one waits for its own warm runner, which stands and has the room, sooner than take `runner`.
+    fn waits_for_home(runner: Runner) -> Result<bool, string> {
+        let home? = self.home() else { return .Ok(false) }
+        let ready = (RemoteStanding.now()?).has(home) &&
+            linked_name(home) &&
+            not_placeable((Runner.named(home)?).status_within(secs(2)), self.room).is_empty()
+        .Ok(waits_home(self.room, home, runner.name, ready))
+    }
+
+    /// The queue asked for a place on any runner. One told its runner asks there alone, since whichever took its ask would keep a
+    /// place for nothing.
+    fn asks() -> Result<string, string> {
+        if self.only != null { return .Ok("") }
+        submit(self.lane.id, self.room, self.token, self.ask.get())
+    }
+
+    /// What it asked the queue for taken back.
+    fn unasks() { if self.only == null { release(self.lane.id, self.room, self.token, self.ask.get()) } }
+
+    /// That, where its place is `here` and came by no queue, or it wants none any more. A runner that took the ask meanwhile
+    /// keeps a place for it, and is told that nobody comes.
+    fn unasks_beside(
+        here: RemoteSeat?,
+        called: fn(RemoteName) -> Result<Runner, string> = (n) -> Runner.named(n),
+    ) {
+        let took? = (if self.only == null { claim_of(self.lane.id, self.room, self.token, self.ask.get()) catch null } else { null }) else { return self.unasks() }
+        self.unasks()
+        if here != null && took == here!.runner.name.of { return }
+        let runner = called(RemoteName(took)) catch _why -> { return }
+        runner.left(self.lane.id, self.token)
+    }
+
+    /// Whether `runner` is asked now: its connection is open here, or it is the one runner this may be and answers a dial.
+    fn asked_now(runner: Runner) -> bool {
+        runner.linked() || self.only != null && (runner.reached(secs(DIAL_SECS)) catch false)
+    }
+
+    /// The runners it may be, in the order they are started.
+    fn wanted() -> List<RemoteName> { if self.only == null { POOL } else { [self.only!] } }
+
+    /// Whether `name` is one this seeker wants and none of this lane's own has.
+    fn may(name: RemoteName) -> bool {
+        self.wanted().contains(name) &&
+            !self.taken.get().contains(name) &&
+            !self.avoid.get().contains(name) &&
+            !passed_over(self.passed.get(), name, now_ms())
+    }
+
+    /// Whether `name`, where it is free with the disk for a whole run, is left to a run beside this one, which is told of it.
+    fn leaves(name: RemoteName, wide: bool) -> bool {
+        let left = left_runners()
+        let now = now_ms()
+        if !wide ||
+            !left_to_whole(name, self.room, self.only, seekers_in(.Whole).get(), left.get(), now) { return false }
+        if !left.get().any(it.name == name) { left.push(RemotePassed { name: name, until_ms: now + LEFT_FOR_MS }) }
+        true
+    }
+
+    /// A place on a runner the runs beside this one left to it.
+    fn left_place() -> Result<RemoteSeat?, string> {
+        if !self.room.is_whole() || self.only != null { return .Ok(null) }
+        while left_runners().get().length > 0 {
+            let name = left_runners().get()[0].name
+            left_runners().set(left_runners().get().drop(1))
+            let seat = self.seat_on(Runner.named(name)?, true)?
+            if seat != null { return .Ok(seat) }
+        }
+        .Ok(null)
+    }
+
+    /// `name` passed over for a while.
+    fn passes(name: RemoteName) { self.passed.push(RemotePassed { name: name, until_ms: now_ms() + PASSED_FOR_MS }) }
+
+    /// `name` is no longer booked by this worker: another of the lane's own may ask from it before it begins.
+    fn unask(name: RemoteName) { self.taken.set(self.taken.get().filter(it != name)) }
+
+    /// Whether `name` is this worker's own warm runner.
+    fn home() -> RemoteName? { first_home(self.only, self.lane.home(self.worker), self.lane.last()) }
+
+    /// When this lane was last sent to `name`, in wall seconds, where that was lately enough for the runner to hold what the
+    /// lane's last round worked out, read into memory; none where it was not.
+    fn sent_lately(name: RemoteName) -> int? {
+        let runner = Runner.named(name) catch { return null }
+        lately(Runner.written_at(runner.home, runner.sent_word(self.lane.id)), wall_secs())
+    }
+
+    /// Whether this lane has been sent to `name` before.
+    fn sent_before(name: RemoteName) -> bool { match Runner.named(name) { .Ok(r) -> r.sent_before(self.lane.id), .Err(_) -> false } }
+
+    fn warm(name: RemoteName) -> bool {
+        if self.only != null && self.only! == name { return true }
+        let home? = self.home() else { return false }
+        home == name
+    }
+
+    /// A place on a linked warm home at once, else on the first standing free runner to answer a direct status dial
+    /// made to every wanted standing runner in parallel. A runner whose place is taken meanwhile is left out and the
+    /// next free answer is tried, all within one DIRECT_DIAL_MS round.
+    fn direct() -> Result<RemoteSeat?, string> {
+        let began = now_ms()
+        let home = own_home_of(self.only, self.lane.home(self.worker))
+        if home != null && self.may(home!) {
+            let open = Runner.named(home!)?
+            let status = if open.linked() { open.status_within(secs(2)) } else { null }
+            if runner_free(status, self.room, null, self.lane.id) &&
+                !self.leaves(home!, runner_free(status, RemoteRoom.Whole, null, self.lane.id)) {
+                let seat = self.tried_seat(open)
+                if seat != null { return .Ok(seat) }
+            }
+        }
+        let now = match RemoteStanding.now() {
+            .Ok(standing) -> standing,
+            .Err(_) -> { return .Ok(null) },
+        }
+        let names = self
+            .lane
+            .order_for(self.worker, self.wanted())
+            .filter((n) -> now.has(n) && self.may(n))
+        if !hushed() {
+            eprintln(
+                "remote: direct names ${names.length} of wanted ${self.wanted().length}, standing ${now.names.length}",
+            )
+        }
+        if home != null && !now.has(home!) {
+            let why = text_at(ended_note(self.lane.home, home!))
+            if why != null { self.tell("${why!.trim()}: what this lane left there is gone") }
+        }
+        if names.is_empty() { return .Ok(null) }
+        if home != null && self.may(home!) && names.contains(home!) {
+            let dial = dialed_within(home!, self.room, self.lane.id, HOME_DIAL_MS)
+            if dial.free && !self.leaves(home!, dial.wide) {
+                let seat = self.tried_seat(Runner.named(home!)?)
+                if seat != null { return .Ok(seat) }
+            }
+        }
+        room_for(DIRECT_DIAL_WIDTH + 8)
+        let until = now_ms() + DIRECT_DIAL_MS
+        mut tried: List<RemoteName> = []
+        mut seat: RemoteSeat? = null
+        let answers: Cell<List<RemoteDial>> = Cell.new([])
+        let tasks = [spawn dial_into(n, self.room, self.lane.id, answers) for n in names]
+        // a landing builds compilers on a runner of its own, so it hears which build soonest before it takes one
+        let builds = lands_here().get() && (self.room is .Whole || self.room is .Maker)
+        while seat == null && now_ms() < until {
+            if builds && answers.get().length < names.length && now_ms() - began < DIAL_WITHIN_MS {
+                sleep(ms(50))
+                continue
+            }
+            let free = free_dials(answers.get().filter((d) -> !self.leaves(d.name, d.wide)))
+                .filter((n) -> !tried.contains(n) && self.may(n))
+            let homed = if home != null { free.filter((n) -> n == home!) } else { [] }
+            let other = if home != null { free.filter((n) -> n != home!) } else { free }
+            let warmed = other
+                .filter((n) -> self.sent_lately(n) != null)
+                .sorted_by_key((n) -> -(self.sent_lately(n) ?? 0))
+            let heard = answers.get().map(it.name)
+            let missed = names
+                .any((n) -> !heard.contains(n) && self.may(n) && self.sent_lately(n) != null)
+            let cold_ready = now_ms() - began >= if missed { LATELY_GRACE_MS } else { COLD_GRACE_MS } ||
+                answers.get().length >= names.length
+            let old = if cold_ready { other.filter((n) -> self.sent_lately(n) == null) } else { [] }
+            let rest = old
+                .filter((n) -> self.sent_before(n))
+                .concat(old.filter((n) -> !self.sent_before(n)))
+            let mine = answers.get().filter(it.mine).map(it.name)
+            let near = homed
+                .concat(other.filter((n) -> mine.contains(n)))
+                .concat(warmed)
+                .concat(rest)
+                .distinct()
+            let candidates = if builds { swift_first(near, answers.get()) } else { near }
+            for name in candidates {
+                if now_ms() >= until { break }
+                tried.push(name)
+                let placed = self.tried_seat(Runner.named(name)?)
+                if placed != null {
+                    seat = placed
+                    break
+                }
+            }
+            if seat != null || answers.get().length >= names.length { break }
+            sleep(ms(20))
+        }
+        for task in tasks { task.cancel() }
+        self.roomy.set(swift_first(answers.get().filter(it.roomy).map(it.name), answers.get()))
+        .Ok(seat)
+    }
+
+    /// A place taken on `runner` where it gives one, booked against this lane's own before and after the ask.
+    fn seat_on(runner: Runner, wait_busy: bool, check_life: bool = true) -> Result<
+        RemoteSeat?,
+        string,
+    > {
+        if !self.may(runner.name) { return .Ok(null) }
+        self.taken.push(runner.name)
+        let seat = match self.seated(runner, wait_busy, check_life) {
+            .Ok(seat) -> seat,
+            .Err(why) -> {
+                self.unask(runner.name)
+                return .Err(why)
+            },
+        }
+        if seat == null { self.unask(runner.name) }
+        .Ok(seat)
+    }
+
+    /// A place tried without failing the search when one candidate refuses or loses its answer.
+    fn tried_seat(runner: Runner) -> RemoteSeat? {
+        match self.seat_on(runner, false, false) {
+            .Ok(seat) -> seat,
+            .Err(_) -> {
+                self.avoid.push(runner.name)
+                null
+            },
+        }
+    }
+
+    /// A place on a runner that stands, whose connection is already open here: a standing name still booting is not
+    /// dialled here, since the queue gives its place as soon as it answers and a dial would stall every other name.
+    fn offered(now: RemoteStanding) -> Result<RemoteSeat?, string> {
+        for name in self.lane.order_for(self.worker, self.wanted()) {
+            if !now.has(name) || !self.may(name) { continue }
+            let runner = Runner.named(name)?
+            if !self.asked_now(runner) { continue }
+            self.taken.push(name)
+            let seat = match self.seated(runner, true) {
+                .Ok(seat) -> seat,
+                .Err(why) -> {
+                    self.unask(name)
+                    return .Err(why)
+                },
+            }
+            if seat != null { return .Ok(seat) }
+            self.unask(name)
+        }
+        .Ok(null)
+    }
+
+    /// A place on `runner`, where it gives one. A run of the lane's own
+    /// is waited for, since the next would change its tree.
+    fn seated(runner: Runner, wait_busy: bool = true, check_life: bool = true) -> Result<
+        RemoteSeat?,
+        string,
+    > {
+        let answered = runner.protocol()
+        if !protocol_ok(answered, HOST_PROTOCOL_MIN) {
+            let host = runner.host()
+            self.stale(runner, answered, host)
+            if self.only != null && self.only! == runner.name {
+                fail "${runner.name.of} speaks host protocol ${answered}, older than ${HOST_PROTOCOL_MIN} (host ${shown_host(host)}): it takes no run until started again"
+            }
+            return .Ok(null)
+        }
+        if check_life {
+            let status = runner.status_within(secs(2))
+            let whole = runner_free(status, RemoteRoom.Whole, self.token, self.lane.id)
+            if self.leaves(runner.name, whole) {
+                self
+                    .tell(
+                        "leaving ${runner.name.of} to a run beside this one that waits for a runner of its own",
+                    )
+                return .Ok(null)
+            }
+            let why = not_placeable(status, self.room)
+            if !why.is_empty() {
+                self.tell("leaving ${runner.name.of} out: ${why}")
+                self.passes(runner.name)
+                if refusal_fatal(self.only, runner.name) {
+                    fail "${runner.name.of} cannot take this run: ${why}"
+                }
+                return .Ok(null)
+            }
+        }
+        mut full_since: int? = null
+        mut busy_since: int? = null
+        while true {
+            let got = runner.place(self.lane.id, self.token, self.room)
+            let placed = match got {
+                .Ok(p) -> p,
+                .Err(why) -> {
+                    if refusal_fatal(self.only, runner.name) { fail why }
+                    self.tell("leaving ${runner.name.of} out: ${why}")
+                    self.passes(runner.name)
+                    return .Ok(null)
+                },
+            }
+            let place? = placed else { return .Ok(null) }
+            match place {
+                .Same or .Differs(_) -> { return .Ok(RemoteSeat { runner: runner, place: place }) },
+                .Busy -> {
+                    if !wait_busy { return .Ok(null) }
+                    let since = busy_since ?? now_ms()
+                    busy_since = since
+                    if !busy_wait(self.only, runner.name, now_ms() - since) {
+                        self.passes(runner.name)
+                        return .Ok(null)
+                    }
+                    let run = (runner.status_within(secs(2))?.lanes ?? [])
+                        .find(it.lane == self.lane.id.of)?.run ?? ""
+
+                    self.tell("waiting: this lane's run ${run} is running on ${runner.name.of}")
+                    sleep(secs(2))
+                },
+                .Full -> {
+                    let since = full_since ?? now_ms()
+                    full_since = since
+                    if full_wait(self.room, wait_busy, self.warm(runner.name), now_ms() - since) {
+                        self
+                            .tell(
+                                "waiting for its warm runner ${runner.name.of} to free, then another is asked",
+                            )
+                        sleep(secs(1))
+                        continue
+                    }
+                    return .Ok(null)
+                },
+            }
+        }
+        .Ok(null)
+    }
+
+    /// A runner speaking an older host protocol takes no place: it is let go where no lane is on it.
+    fn stale(runner: Runner, answered: int, host: string) {
+        let lanes = runner.status()?.lanes ?? []
+        if stale_release(answered, HOST_PROTOCOL_MIN, lanes) {
+            self
+                .tell(
+                    "${runner.name.of} speaks host protocol ${answered}, older than ${HOST_PROTOCOL_MIN} (host ${shown_host(host)}); it is ending",
+                )
+            runner.stop()
+        } else {
+            self
+                .tell(
+                    "${runner.name.of} speaks host protocol ${answered}, older than ${HOST_PROTOCOL_MIN} (host ${shown_host(host)}), and has a lane on it",
+                )
+        }
+    }
+
+    /// A place on the runner `name`, started for it. Another may have asked for that first, and then they share it.
+    fn begun(name: RemoteName, starts: RemoteCommit) -> Result<RemoteSeat?, string> {
+        let runner = Runner.named(name)?
+        let began = now_ms()
+        if !start_claim(name, now_ms()) { return .Ok(null) }
+        runner.said("is starting")
+        let asked = name.started(starts)?
+        if asked is .Taken {
+            RemoteStanding.moved()
+            return .Ok(null)
+        }
+        if self.begins.get() == POOL.length {
+            fail "${POOL.length} runners were started for this and none gave it a place"
+        }
+        self.begins.set(self.begins.get() + 1)
+        let pushed = asked is .Pushed
+        if !runner.reached(secs(STARTS_WITHIN))? {
+            // Only the start this call made may be let go: another worker's booting runner is never ours to cancel.
+            if pushed { name.forgotten() }
+            fail "CONNECTION: the runner ${name.of} was asked for and did not answer in ${STARTS_WITHIN} s"
+        }
+        runner.said("started, ${now_ms() - began} ms")
+        self.seated(runner)
+    }
+
+    /// Off the hot path, when demand is short: dials the standing names with no open connection to this driver, all at
+    /// once and each bounded by DIAL_SECS, and forgets a name that stays silent past GONE_AFTER since first seen.
+    fn reap(now: RemoteStanding) {
+        if !reap_due(reaped_at().get(), now_ms()) { return }
+        reaped_at().set(now_ms())
+        let open = [n for n in now.names if linked_name(n)]
+        let names = reap_names(self.wanted(), now.names, self.taken.get(), self.avoid.get(), open)
+        if names.is_empty() { return }
+        if silence_loaded().get() == false {
+            silence_loaded().set(true)
+            silenced().set(silence_kept())
+        }
+        let tasks = [spawn reap_dialed(n) for n in names]
+        mut heard: List<RemoteAnswer> = []
+        for task in tasks { heard.push(task.await) }
+        let was = silenced().get()
+        let outcome = reaped(was, now.names, heard, now_ms())
+        silenced().set(outcome.kept)
+        silence_said(was, outcome.kept)
+        let forgetting = [spawn n.forgotten() for n in outcome.forget]
+        for name in outcome.forget {
+            self.tell("${name.of} is silent past ${GONE_AFTER} s; its ref is let go")
+        }
+        for task in forgetting { let _ = task.await }
+    }
+
+    /// Every `WAIT_TOLD_S` of a wait that began at `began`, what is waited for, from what the standing runners say then: told
+    /// whatever else is kept quiet, since a wait nobody hears of reads as work.
+    fn waits(began: int) {
+        let waited = (now_ms() - began) / 1000
+        if waited < (self.waits_told.get() + 1) * WAIT_TOLD_S { return }
+        self.waits_told.set(waited / WAIT_TOLD_S)
+        let now = RemoteStanding.now() catch { return }
+        let names = self.wanted().filter((n) -> now.has(n))
+        room_for(DIRECT_DIAL_WIDTH + 8)
+        let answers: Cell<List<RemoteDial>> = Cell.new([])
+        let tasks = [spawn dial_into(n, self.room, self.lane.id, answers) for n in names]
+        for t in tasks { t.await }
+        self.roomy.set(swift_first(answers.get().filter(it.roomy).map(it.name), answers.get()))
+        eprintln(
+            "remote: ${waits_told(self.room, self.only, answers.get(), names.length, waited / 60)}",
+        )
+    }
+
+    /// A word about the wait, said once.
+    fn tell(what: string) {
+        if self.told.get() == what { return }
+        self.told.set(what)
+        if !hushed() { eprintln("remote: ${what}") }
+    }
+}

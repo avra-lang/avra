@@ -1,0 +1,156 @@
+//! WHAT A SOURCE FILE DECLARES, READS AND HOLDS, read by Avra's own parser: the rows `wisp2 code` answers the
+//! editor agent with, so a definition is found and shown whole without a grep-then-sed chain.
+use @std.avra.declarations.{declared_name}
+use @std.avra.items.{AvraItem, parsed_file, read_file}
+use @std.avra.names.{avra_resolved}
+use @std.json.codec.{json}
+use @std.syntax.{SyntaxResolved, SyntaxSpan, SyntaxTree}
+use @std.text.{LineStarts, line_starts}
+
+/// One top-level item of a file, by its line span and its first line.
+@json
+export type CodeItem = {
+    kind: string,
+    name: string,
+    file: string,
+    line: int,
+    end_line: int,
+    exported: bool,
+    head: string,
+    members: List<string>,
+}
+
+/// A definition found by name, with its whole source span.
+@json
+export type CodeDef = {
+    kind: string,
+    name: string,
+    file: string,
+    line: int,
+    end_line: int,
+    exported: bool,
+    head: string,
+    members: List<string>,
+    body: string,
+}
+
+/// One reference to a name, resolved by the parser's scoping.
+@json
+export type CodeUse = { name: string, file: string, line: int, text: string }
+
+/// A file's outline.
+@json
+export type CodeOutline = { file: string, items: List<CodeItem> }
+
+/// The definitions asked of the given files.
+@json
+export type CodeDefs = { defs: List<CodeDef> }
+
+/// The references to one name across the given files.
+@json
+export type CodeUses = { name: string, uses: List<CodeUse> }
+
+/// A source span's first and last line, and its first line trimmed.
+type SpanLines = { start: int, end: int, head: string }
+
+/// What `file` declares at its top level, in source order.
+export fn outline_of(file: string, text: string) -> List<CodeItem> {
+    let read = read_file(text)
+    let starts = line_starts(text)
+    [item_row(file, text, starts, item) for item in read.items]
+}
+
+/// The whole span of each item of `text` that declares `name`, or holds a member named `name`.
+export fn defs_in(file: string, text: string, name: string) -> List<CodeDef> {
+    let read = read_file(text)
+    let starts = line_starts(text)
+    mut out: List<CodeDef> = []
+    for item in read.items {
+        let declared = declared_name(item.face) ?? ""
+        let top = declared == name
+        let holds = item.face.members.any((m) -> m.name == name)
+        if !top && !holds { continue }
+        let from = clamp_span(item.span.from, text.length)
+        let to = clamp_span(item.span.to, text.length)
+        let lines = span_lines(starts, from, to, text)
+        out
+            .push(
+                CodeDef {
+                    kind: if top { item.face.declared.kind.said() } else { "member" },
+                    name: name,
+                    file: file,
+                    line: lines.start,
+                    end_line: lines.end,
+                    exported: item.face.exported,
+                    head: lines.head,
+                    members: item.face.members.map((m) -> m.name),
+                    body: text.substring(from, to).trim(),
+                },
+            )
+    }
+    out
+}
+
+/// Each reference to `name` across `text`, resolved by the tree's own scoping.
+export fn uses_in(file: string, text: string, name: string) -> List<CodeUse> {
+    let tree = parsed_file(text)
+    let starts = line_starts(text)
+    let lines = text.split("\n")
+    [use_row(file, text, starts, lines, tree, r) for r in avra_resolved(tree) if r.reference.name == name]
+}
+
+fn use_row(
+    file: string,
+    text: string,
+    starts: LineStarts,
+    lines: List<string>,
+    tree: SyntaxTree,
+    r: SyntaxResolved,
+) -> CodeUse {
+    let span = tree.span_of(r.reference.at)
+    let from = if span == null {
+        0
+    } else if span!.from < 0 {
+        0
+    } else if span!.from > text.length {
+        text.length
+    } else {
+        span!.from
+    }
+    let line = clamp_line(starts, from, lines.length)
+    CodeUse { name: r.reference.name, file: file, line: line, text: lines[line - 1].trim() }
+}
+
+/// A file's top-level item row.
+fn item_row(file: string, text: string, starts: LineStarts, item: AvraItem) -> CodeItem {
+    let from = clamp_span(item.span.from, text.length)
+    let to = clamp_span(item.span.to, text.length)
+    let lines = span_lines(starts, from, to, text)
+    CodeItem {
+        kind: item.face.declared.kind.said(),
+        name: declared_name(item.face) ?? "",
+        file: file,
+        line: lines.start,
+        end_line: lines.end,
+        exported: item.face.exported,
+        head: lines.head,
+        members: item.face.members.map((m) -> m.name),
+    }
+}
+
+fn clamp_span(at: int, length: int) -> int {
+    if at < 0 { 0 } else if at > length { length } else { at }
+}
+
+fn clamp_line(starts: LineStarts, at: int, count: int) -> int {
+    let i = starts.line_of(at) + 1
+    if i < 1 { 1 } else if i > count { count } else { i }
+}
+
+/// The first and last line, counted from 1, of the span `from`..`to` in `text`, and its first line trimmed.
+fn span_lines(starts: LineStarts, from: int, to: int, text: string) -> SpanLines {
+    let lines = text.split("\n")
+    let start = clamp_line(starts, from, lines.length)
+    let end = clamp_line(starts, if to > from { to - 1 } else { from }, lines.length)
+    SpanLines { start: start, end: end, head: lines[start - 1].trim() }
+}

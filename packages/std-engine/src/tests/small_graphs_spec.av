@@ -1,0 +1,295 @@
+// Every small graph of questions solved least, over two inputs: each question holds where one of the one or two things it
+// reads holds, read in order until one does. Each graph is walked through edit after edit, in one process and the next,
+// every answer and the row its question wrote held to what plain code makes of it, and the graph of reads to its law: what
+// stands read only what stands.
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{code_print}
+use @std.engine.asks.{EngineAsk}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.rows.{EngineFact}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+
+@Encoded
+type At = { i: int }
+
+@Encoded
+type Holds = { n: int }
+
+/// The inputs of every graph, its first two places; its questions are the places after.
+const INPUTS: int = 2
+
+/// One edit: which inputs hold after it, as bits, whether another process takes up what this one kept, and what is asked.
+type Edit = { holds: int, taken_up: bool, ask: int }
+
+fn question(i: int) -> EngineAsk {
+    EngineQuestion {
+        query: if i < INPUTS { "input" } else { "node" },
+        arguments: At { i: i }.saved(),
+    }
+        .keyed()
+}
+
+fn answered(e: Engine, i: int) -> int { Holds.from_saved(e.asked(question(i)))!.n }
+
+fn bit(holds: int, i: int) -> int { (holds >> i) & 1 }
+
+fn definitions(reads: List<List<int>>, holds: Cell<int>) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "input",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, a) -> Holds { n: bit(holds.get(), At.from_saved(a)!.i) }.saved(),
+        },
+        EngineDefinition {
+            query: "node",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> {
+                let answer = Holds {
+                    n: if reads[At.from_saved(a)!.i - INPUTS].any((r) -> answered(e, r) == 1) { 1 } else { 0 },
+                }
+                    .saved()
+                e
+                    .noted(
+                        EngineFact {
+                            relation: "node",
+                            row: answer,
+                            keys: [question(At.from_saved(a)!.i).key],
+                        },
+                    )
+                answer
+            },
+            cycle: (_e, _a) -> Holds { n: 0 }.saved(),
+            fixpoint: true,
+        },
+    ]
+}
+
+/// What each place of `reads` holds where the inputs hold `holds`: none until one it reads does, until nothing grows.
+fn truths(reads: List<List<int>>, holds: int) -> List<int> {
+    mut out = [bit(holds, i) for i in 0..INPUTS].concat(reads.map((_r) -> 0))
+    for _turn in 0..reads.length {
+        for i, read in reads { if read.any((r) -> out[r] == 1) { out.set(i + INPUTS, 1) } }
+    }
+    out
+}
+
+/// The first question standing that `ask` leads to whose one row is not what `truth` holds of it.
+fn rowless(e: Engine, reads: List<List<int>>, ask: int, truth: List<int>) -> int? {
+    mut open = [ask]
+    mut met: Map<int, bool> = {}
+    while !open.is_empty() {
+        let at = open.pop()
+        let key = question(at).key
+        // a process that took a question up knows none of its rows
+        if at < INPUTS || met.has(at) || e.held_answer(key) == null || !e.owners.get().has(key) { continue }
+        met.set(at, true)
+        if e.rows_where(key).map((r) -> Holds.from_saved(r)!.n) != [truth[at]] { return at }
+        open = open.concat(reads[at - INPUTS])
+    }
+    null
+}
+
+/// What goes wrong as `edits` are made to the graph `reads`, one after another: the first wrong answer, or the first that
+/// leaves a question standing on one that does not; none where nothing does.
+fn wrong(reads: List<List<int>>, edits: List<Edit>) -> string? {
+    let holds = Cell.new(0)
+    let store = memory_store()
+    mut e = Engine.opened(store, definitions(reads, holds))
+    for at, edit in edits {
+        let moved = [question(i).key for i in 0..INPUTS if bit(holds.get(), i) != bit(edit.holds, i)]
+        holds.set(edit.holds)
+        if edit.taken_up {
+            e.kept_frontier("w")
+            e = Engine.opened(store, definitions(reads, holds))
+            e.resumed("w")
+        } else {
+            e.changed(moved)
+        }
+        let mine = answered(e, edit.ask)
+        let truth = truths(reads, edit.holds)[edit.ask]
+        let unlawful = e.graph.get().unlawful()
+        let unrowed = rowless(e, reads, edit.ask, truths(reads, edit.holds))
+        if mine == truth && unlawful == null && unrowed == null { continue }
+        let met = if mine != truth { "${mine} for ${truth}" } else if unlawful != null { "place ${unlawful!} stands on one that does not" } else { "question ${unrowed!} lacks its row" }
+        return "${spelled(reads)} | ${edits.take(at + 1).map(shown(it)).join(", ")}: ${met}"
+    }
+    null
+}
+
+fn spelled(reads: List<List<int>>) -> string { ["${i + INPUTS}>${read.map("${it}").join("")}" for i, read in reads].join(" ") }
+
+fn shown(e: Edit) -> string { "${if e.taken_up { "taken up, " } else { "" }}${e.holds} asks ${e.ask}" }
+
+/// What one question of `places` places may read: one of them, or two in order.
+fn choices(places: int) -> List<List<int>> {
+    [[a] for a in 0..places].concat([[a, b] for a in 0..places for b in 0..places if a != b])
+}
+
+/// The `n`th graph of `questions` questions.
+fn graph(n: int, questions: int) -> List<List<int>> {
+    let all = choices(questions + INPUTS)
+    mut left = n
+    mut out: List<List<int>> = []
+    for _q in 0..questions {
+        out.push(all[left % all.length])
+        left = left / all.length
+    }
+    out
+}
+
+/// How many graphs of `questions` questions there are.
+fn graphs(questions: int) -> int { (0..questions).fold(1, (n, _q) -> n * choices(questions + INPUTS).length) }
+
+/// A walk of `length` edits of its own for the `n`th graph, one in four taken up.
+fn walk(n: int, questions: int, length: int) -> List<Edit> {
+    mut rolls = n * 2654435761 + 12345
+    mut holds = 0
+    mut out: List<Edit> = []
+    for _k in 0..length {
+        rolls = rolls * 1103515245 + 12345 & 1099511627775
+        let r = rolls >> 16
+        holds = holds ^ (r & 3)
+        out
+            .push(
+                Edit {
+                    holds: holds,
+                    taken_up: (r >> 2) & 3 == 0,
+                    ask: INPUTS + (r >> 4) % questions,
+                },
+            )
+    }
+    out
+}
+
+/// Other names for a graph's places: where each choice goes, and which question each becomes.
+type Renaming = { columns: List<int>, places: List<int> }
+
+/// Each way to name the inputs and `questions` questions otherwise: where each choice goes, and each question's column.
+fn renamings(questions: int) -> List<Renaming> {
+    let all = choices(questions + INPUTS)
+    [Renaming {
+        columns: [spot(all, c.map(to[it])) for c in all],
+        places: [to[q + INPUTS] - INPUTS for q in 0..questions],
+    } for a in [[0, 1], [1, 0]] for b in orders(questions) for to in [a.concat(b.map(it + INPUTS))]]
+}
+
+fn spot(all: List<List<int>>, c: List<int>) -> int { [i for i, x in all if x.map("${it}").join(" ") == c.map("${it}").join(" ")].first()! }
+
+fn orders(n: int) -> List<List<int>> {
+    if n == 0 { return [[]] }
+    [o.take(at).concat([n - 1]).concat(o.drop(at)) for o in orders(n - 1) for at in 0..n]
+}
+
+/// Whether no other name of graph `n` has a lower number.
+fn first_named(n: int, questions: int, size: int, names: List<Renaming>) -> bool {
+    mut powers: List<int> = [1]
+    for _q in 1..questions { powers.push(powers.last()! * size) }
+    for r in names {
+        mut m = 0
+        mut left = n
+        for q in 0..questions {
+            m = m + r.columns[left % size] * powers[r.places[q]]
+            left = left / size
+        }
+        if m < n { return false }
+    }
+    true
+}
+
+/// What goes wrong first, over every graph of `questions` questions no other name of which comes first, each through a walk
+/// of `length` edits of its own; none where nothing does.
+fn first_wrong(questions: int, length: int) -> string? {
+    let size = choices(questions + INPUTS).length
+    let names = renamings(questions)
+    for n in 0..graphs(questions) {
+        if !first_named(n, questions, size, names) { continue }
+        let met = wrong(graph(n, questions), walk(n, questions, length))
+        if met != null { return met }
+    }
+    null
+}
+
+spec "every small graph of questions on cycles, under edits" {
+    then "each of two and of three questions answers as plain code does, and what stands read only what stands" { same([first_wrong(q, 24) ?? "" for q in 2..4].join(""), "") }
+    then "one asked from outside keeps its row where what it asks no more leads back to it" {
+        let edits = [Edit { holds: e[0], taken_up: false, ask: e[1] } for e in [[0, 3], [1, 3], [3, 4]]]
+        same(wrong([[4, 1], [0, 4], [0, 2]], edits) ?? "", "")
+    }
+    then "taken up again, an input nothing stamped puts what read it in doubt only where it answers otherwise" {
+        let holds = Cell.new(1)
+        let store = memory_store()
+        let definitions = definitions([[0], [2]], holds)
+        let e = Engine.opened(store, definitions)
+        let first = answered(e, 3)
+        e.kept_frontier("w")
+        let same_held = Engine.opened(store, definitions)
+        same_held.resumed("w")
+        holds.set(0)
+        let moved = Engine.opened(store, definitions)
+        // the marks are the walk's
+        moved.by_the_walk()
+        moved.resumed("w")
+        let stamped = Engine
+            .opened(store, definitions.map(if it.input { it with { stamp: (_e, _a) -> 7 } } else { it }))
+        holds.set(1)
+        stamped.resumed("w")
+        all_of(
+            [
+                same("${first}", "1"),
+                same("${same_held.graph.get().suspects.listed().length}", "0"),
+                same("${moved.graph.get().suspects.listed().length}", "2"),
+                same("${answered(moved, 3)}", "0"),
+                same("${stamped.graph.get().suspects.listed().length}", "0"),
+                same(
+                    [s.stamp != null for s in stamped.stamped.get().values()].map("${it}").join(" "),
+                    "true",
+                ),
+            ],
+        )
+    }
+    then "taken up again, what read an input nobody here can ask any more is put in doubt with it" {
+        let holds = Cell.new(2)
+        let store = memory_store()
+        let definitions = definitions([[0, 1]], holds)
+        let e = Engine.opened(store, definitions)
+        let _ = answered(e, 0) + answered(e, 1) + answered(e, 2)
+        e.kept_frontier("w")
+        let gone = question(1).key.spelled()
+        let losing = (_e: Engine, _a: Bytes) -> {
+            store.blobs.set(store.blobs.get().filter(it.key != gone))
+            Holds { n: 0 }.saved()
+        }
+        let after = Engine
+            .opened(store, definitions.map(if it.input { it with { run: losing } } else { it }))
+        after.resumed("w")
+        let graph = after.graph.get()
+        same(
+            [graph.stands_now(graph.place_of(question(i).key)!) for i in 0..3]
+                .map("${it}")
+                .join(" "),
+            "true false false",
+        )
+    }
+    then "taken up again, an input that asks another is told by what it answers" {
+        let holds = Cell.new(1)
+        let store = memory_store()
+        let definitions = definitions([[0], [2]], holds).map(it with { input: true })
+        let first = Engine.opened(store, definitions)
+        let before = answered(first, 3)
+        first.kept_frontier("w")
+        let unmoved = Engine.opened(store, definitions)
+        unmoved.resumed("w")
+        let stood = answered(unmoved, 3)
+        holds.set(0)
+        let moved = Engine.opened(store, definitions)
+        moved.resumed("w")
+        same("${before} ${stood} ${answered(moved, 3)} ${answered(moved, 2)}", "1 1 0 0")
+    }
+    then "four that read each other stand on none of themselves once no input holds" {
+        let edits = [Edit { holds: e[0], taken_up: false, ask: e[1] } for e in [[3, 3], [3, 2], [2, 2], [0, 3]]]
+        same(wrong([[3, 5], [2, 1], [1, 4], [0, 2]], edits) ?? "", "")
+    }
+}

@@ -1,0 +1,180 @@
+//! `wisp waits_law` — A TEST WAITS FOR A THING, NEVER FOR A WHILE. A test that sleeps and then judges holds only where the
+//! machine was quick enough, so one that is busy, or stands still, makes it red with nothing wrong. Every test's source is
+//! read: Avra's, the shell scripts inside it, and C's. Avra's own `sleep` is on a clock a case runs without waiting, so it
+//! counts only where it asks for the host's. A sleep after which the same script or body goes on is refused; what
+//! waits for a thing stands (`awaited` of `@std/test`, `runtime/tests/awaited.h`), and so does a sleep that is all its
+//! process still does, one put beside the script, and the rest a loop takes between two looks. Where a while is what is
+//! meant — nothing may come of it, a clock must move on — `LICENSED waits_law: <why>` stands in the comment run above.
+//! `STANDING` is what broke the law before it was one: a file holds exactly as many as its row says, so it only shrinks.
+use @std.cli.{CliResult, Runnable, command}
+use @std.io.{read_text}
+use @std.path.{joined_path}
+use commands.suites.{files_under}
+
+/// A file that sleeps and goes on in more places than none, and in how many.
+export type WaitsStanding = { path: string, count: int }
+
+/// Where tests stand.
+const TESTED: List<string> = ["packages", "runtime/tests"]
+
+/// How a sleep is spelled as a call, in Avra and in C.
+const CALLS: List<string> = ["sleep(", "usleep(", "nanosleep("]
+
+/// The law's own cases, which spell what it refuses.
+const OWN: string = "packages/wisp/src/commands/tests/waits_law_spec.av"
+
+type WaitsLawCmd = {}
+
+impl Runnable for WaitsLawCmd {
+    fn run(_args: CliResult) -> int {
+        let read = tests_under(".")
+        let refused = waits_standing(read)
+        for line in refused { println(line) }
+        println(waits_counted(read.length, refused.length))
+        if refused.is_empty() { 0 } else { 1 }
+    }
+}
+
+export command waits_law {
+    description: "Refuse a test that sleeps and then judges: it waits for a thing (@std/test's awaited), never for a while"
+    run: WaitsLawCmd {}
+}
+
+/// A test's source, by its path from the tree's root.
+export type WaitsRead = { path: string, text: string }
+
+/// Every test's source in the tree at `root`.
+export fn tests_under(root: string) -> List<WaitsRead> {
+    // LICENSED compiler.read_emptied: every path is one just listed; a file gone since holds nothing to find
+    [WaitsRead { path: d + p.substring(at.length, p.length), text: read_text(p) catch "" } for d in TESTED for at in [joined_path(root, d)] for p in files_under(at) if waits_judged(d + p.substring(at.length, p.length))]
+}
+
+/// Whether the law reads `path`: a test's source of Avra, the shell or C, none of it vendored.
+export fn waits_judged(path: string) -> bool {
+    path != OWN &&
+        path.contains("/tests/") &&
+        !path.contains("/vendor/") &&
+        !path.contains("/build/") &&
+        [".av", ".sh", ".c", ".h"].any((e) -> path.ends_with(e))
+}
+
+/// What `read` breaks the law by beside what `standing` lets stand: each line refused, and each row that says too much.
+export fn waits_refused(read: List<WaitsRead>, standing: List<WaitsStanding>) -> List<string> {
+    let over = [l for r in read for l in file_refused(r, standing.find(it.path == r.path)?.count ?? 0)]
+    over.concat([row_gone(s.path) for s in standing if !read.any(it.path == s.path)])
+}
+
+/// What `read`, every test of the tree, breaks the law by beside what stood when it became one.
+export fn waits_standing(read: List<WaitsRead>) -> List<string> { waits_refused(read, STANDING) }
+
+fn file_refused(r: WaitsRead, let_stand: int) -> List<string> {
+    let found = waits_found(r.text)
+    if found.length == let_stand { return [] }
+    if found.length < let_stand { return [row_shrinks(r.path, found.length)] }
+    [slept_on(r.path, n) for n in found]
+}
+
+/// The lines of `text`, counted from one, that sleep and go on.
+export fn waits_found(text: string) -> List<int> {
+    let lines = text.split("\n")
+    [i + 1 for i, l in lines if l.contains("sleep") &&
+        !commented(l) &&
+        goes_on(l, next_said(lines, i)) &&
+        !waits_licensed(lines, i)]
+}
+
+fn commented(line: string) -> bool { ["//", "*", "/*", "#"].any((w) -> line.trim().starts_with(w)) }
+
+/// The next line of `lines` past `i` that says something.
+fn next_said(lines: List<string>, i: int) -> string {
+    lines.slice(i + 1, lines.length).find((l) -> l.trim() != "" && !commented(l))?.trim() ?? ""
+}
+
+/// Whether a sleep on `line`, which `next` follows, is one after which what holds it goes on.
+fn goes_on(line: string, next: string) -> bool {
+    CALLS.any((c) -> called_on(line, c, next)) ||
+        line.split("sleep ").drop(1).any((rest) -> script_goes_on(rest)) &&
+            !line.contains("exec sleep ")
+}
+
+/// Whether `line` calls `name` and more is done after it: by the line itself or, where the call ends it, by `next`.
+fn called_on(line: string, name: string, next: string) -> bool {
+    let said = line.trim()
+    if name == "sleep(" &&
+        !said.contains("Clock.Host") &&
+        !(said.starts_with(name) && said.contains(";")) { return false }
+    let at = line.index_of(name)
+    if at < 0 || line.contains("fn ${name}") || at > 0 && named(line.substring(at - 1, at)) { return false }
+    if said.starts_with("while (") || said.starts_with("for (") { return false }
+    let after = (line.split(")").last() ?? "").trim()
+    if after != "" && after != ";" { return !after.starts_with("}") && !after.starts_with("; }") }
+    !next.starts_with("}")
+}
+
+fn named(letter: string) -> bool { "abcdefghijklmnopqrstuvwxyz_.".contains(letter) }
+
+/// Whether a script goes on past its sleep, `rest` being what stands after the word: how long, and what comes then.
+fn script_goes_on(rest: string) -> bool {
+    let long = rest.split(" ")[0]
+    if !"0123456789.\$".contains(long.substring(0, 1)) { return false }
+    let ends = [rest.index_of(e) for e in [";", "&", "|", "\"", "'", ")", "\n"] if rest.contains(e)]
+    if ends.is_empty() { return false }
+    let at = ends.fold(rest.length, (a, b) -> if b < a { b } else { a })
+    let past = rest.substring(at, rest.length)
+    if past.starts_with("&&") { return true }
+    if !past.starts_with(";") { return false }
+    let steps = [s.trim() for s in past.substring(1, past.length).split(";")]
+    let then = steps.find((s) -> !counts_up(s)) ?? ""
+    then != "" && !["done", "\"", "'", "}", ")"].any((w) -> then.starts_with(w))
+}
+
+/// Whether a step of a script only counts a look.
+fn counts_up(step: string) -> bool { step == "" || step.contains("=\\\$((") || step.contains("=\$((") }
+
+/// Whether a licence naming this law stands in the run of comment lines directly above line `i`.
+fn waits_licensed(lines: List<string>, i: int) -> bool {
+    mut j = i - 1
+    while j >= 0 && commented(lines[j]) {
+        if lines[j].contains("LICENSED waits_law:") { return true }
+        j = j - 1
+    }
+    false
+}
+
+// voices
+
+fn slept_on(path: string, n: int) -> string {
+    "${path}:${n}: a test that sleeps and then judges is red on a slow machine — wait for the thing (`awaited`), or say why a while is meant: `LICENSED waits_law: <why>`"
+}
+
+fn row_shrinks(path: string, found: int) -> string { "${path}: holds ${found} now — its row of `STANDING` (wisp/src/commands/waits_law.av) says more" }
+
+fn row_gone(path: string) -> string { "${path}: is no test any more — strike its row of `STANDING` (wisp/src/commands/waits_law.av)" }
+
+fn waits_counted(files: int, refused: int) -> string {
+    if refused == 0 { "waits_law: ${files} test source(s) read, none sleeps and judges but those that stand" } else { "waits_law: ${files} test source(s) read, ${refused} line(s) refused" }
+}
+
+/// What stood when this became a law.
+const STANDING: List<WaitsStanding> = table<WaitsStanding> {
+    path                                                         | count
+    "packages/avra3/src/tests/moved_spec.av"                     | 1
+    "packages/avra3/src/tests/support/rebuilt.av"                | 1
+    "packages/std-engine/src/tests/work_spec.av"                 | 1
+    "packages/std-process/src/tests/apart_a_spec.av"             | 1
+    "packages/std-process/src/tests/apart_b_spec.av"             | 1
+    "packages/std-process/src/tests/pipeline_spec.av"            | 4
+    "packages/std-process/src/tests/pooled_spec.av"              | 1
+    "packages/std-process/src/tests/process_adversarial_spec.av" | 5
+    "packages/std-time/src/tests/sleep_host/sleep_host.av"       | 1
+    "packages/std-tls/src/tests/conn_spec.av"                    | 1
+    "packages/wisp2/src/commands/tests/prove_spec.av"            | 1
+    "packages/wisp2/src/remote/tests/hand_spec.av"               | 2
+    "packages/wisp2/src/remote/tests/net_spec.av"                | 2
+    "packages/wisp2/src/remote/tests/remote_spec.av"             | 3
+    "packages/wisp2/src/remote/tests/trunk_there_spec.av"        | 1
+    "runtime/tests/clock_test.c"                                 | 3
+    "runtime/tests/pool_claim_test.c"                            | 2
+    "runtime/tests/verdict_test.c"                               | 2
+    "runtime/tests/vtask_test.c"                                 | 1
+}

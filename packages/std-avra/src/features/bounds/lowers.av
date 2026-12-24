@@ -1,0 +1,75 @@
+//! BOUNDS' LOWERING: an index held to a count and a slice held to a length, each before the row that reads there: one test,
+//! and the arm that traps at the place it is written.
+use @std.ir.{Ins, Layout, Operation, Reg, rt_sig_of}
+use @std.syntax.{SyntaxLowered}
+use held_as.{AvraLaying as HeldLaying}
+use layouts.{avra_element_type, avra_layout}
+use lowers.{AvraLowering, lowering, not_one, unindexed, unstepped}
+use traps.{AvraLowering as TrapsLowering}
+use type_reads.{AvraLowering as TypeReadsLowering}
+
+/// An index: the list's element at it, across its cells — filling the type the index is read as, where the list keeps it
+/// otherwise.
+@lowering
+fn indexed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.subject else { return cx.refuse(e, unstepped()) }
+    let me? = cx.subject_value(at) else { return null }
+    let n? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let i? = cx.path_read(n) else { return null }
+    let l? = cx.laid(e) else { return null }
+    let t = cx.type_of(e)
+    let own = avra_element_type(cx.read_type(at.node), cx.laying) ?? t
+    if own == t || cx.laying.stands_as(own, t, true, []) { return cx.element_at(e, me, i, l, unindexed(l.spelled())) }
+    let kept? = avra_layout(own, cx.laying) else { return cx.unlaid_at(e, own) }
+    let item? = cx.element_at(e, me, i, kept, unindexed(kept.spelled())) else { return null }
+    cx.fill(e, item, t, own)
+}
+
+export impl AvraLowering {
+    /// The index `i`, written at `e`, held to the elements of the list `xs`, each laid out `l`.
+    fn index_bounded(e: int, xs: Reg, i: Reg, l: Layout) {
+        self.index_held(e, i, self.element_stands(xs, i, l), (cx) -> cx.elements_in(xs, l))
+    }
+
+    /// The index `i`, written at `e`, where `stands` says something does; how many stand there, `count`, asked only as it
+    /// traps.
+    fn index_held(e: int, i: Reg, stands: Reg, count: fn(AvraLowering) -> Reg) {
+        self.void_unless(stands, (cx) -> cx.trapped("avra_trap_index_at", e, "", [i, count(cx)]))
+    }
+
+    /// Whether an element laid out `l` stands at `i` of the list `xs`.
+    fn element_stands(xs: Reg, i: Reg, l: Layout) -> Reg {
+        if l.one_cell() { return self.held_true("avra_array_holds", [xs, i]) }
+        self.held_true("avra_stride_holds", [xs, i, self.word(l.cells())])
+    }
+
+    /// The call at `e` of the row `row` with `xs` held to what the row reads within, where it reads at an index or a slice.
+    fn row_bounded(e: int, row: string, xs: List<Reg>) {
+        let reads? = rt_sig_of(row)?.reads_at else { return }
+        match reads {
+            .Index(length) -> {
+                let count = (cx: AvraLowering) -> cx.how_long(length, xs[0])
+                self
+                    .index_held(e, xs[1], self.held_true("avra_index_within", [xs[1], count(self)]), count)
+            },
+            .Slice(length) -> {
+                let n = self.how_long(length, xs[0])
+                self
+                    .void_unless(
+                        self.held_true("avra_slice_within", [xs[1], xs[2], n]),
+                        (cx) -> cx.trapped("avra_trap_slice_at", e, "", [xs[1], xs[2], n]),
+                    )
+            },
+        }
+    }
+
+    /// How long the row `row` says the box `me` is.
+    fn how_long(row: string, me: Reg) -> Reg { self.minted(Layout.Word, (r) -> Ins.CallRt(r, row, [me])) }
+
+    /// Whether the row `row` answers `xs` with other than zero.
+    fn held_true(row: string, xs: List<Reg>) -> Reg {
+        let said = self.minted(Layout.Word, (r) -> Ins.CallRt(r, row, xs))
+        let none = self.word(0)
+        self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, said, none))
+    }
+}

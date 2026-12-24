@@ -1,0 +1,540 @@
+// One key of a map a question answers, read alone: who asked a key is worked again where that key moved, there or not, and
+// nowhere else. Each world is edited at random, in one process and the next, every answer held to what plain code makes of
+// it and what was worked again to what moved.
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, engine}
+use @std.engine.encoding.{viewed, writer}
+use @std.engine.hash.{EngineHash, hash_of_words}
+use @std.engine.marks.{by_key, input, least, question, whole}
+use @std.engine.moved.{FIRST_WORKED}
+use @std.engine.parts.{EngineInParts, in_parts, index_of}
+use @std.engine.ran.{engine_image, unit_ran}
+use @std.engine.store.{EnginePath, EngineStore, disk_store, memory_store}
+use @std.io.{removed_tree, this_process}
+use @std.meta.{Annotation, Fn, Kind, contained}
+use @std.test.{same}
+use @std.text.{repeat}
+use @std.time.{now_ms}
+
+/// What each table's source says: `k=v` a word.
+once fn sources() -> Cell<Map<int, string>> { Cell.new({}) }
+
+@input
+fn source(i: int) -> string { sources().get().get(i) ?? "" }
+
+/// The table `text` spells, its keys in written order.
+fn spelled(text: string) -> Map<string, string> {
+    mut out: Map<string, string> = {}
+    for word in text.split(" ") { if word != "" { out.set(word.substring(0, 1), word.substring(2, word.length)) } }
+    out
+}
+
+@question
+@by_key
+@whole("a reader of every key stands beside those of one")
+fn listed(i: int) -> Map<string, string> { spelled(source(i)) }
+
+@question
+fn value(k: string) -> string { listed_at(0, k) ?? "none" }
+
+/// The key looked for in the first table, and in the second where the first holds none.
+@question
+fn layered(k: string) -> string { listed_at(0, k) ?? listed_at(1, k) ?? "none" }
+
+@question
+fn over(k: string) -> string { "${value(k)}!" }
+
+@question
+fn keys() -> string { listed_whole(0).keys().join("") }
+
+/// A map asked with nothing, and one of a list by a number.
+@question
+@by_key
+fn sizes() -> Map<int, List<int>> { {0: [listed_whole(0).length], 1: [listed_whole(1).length, 1]} }
+
+@question
+fn sized(i: int) -> int { (sizes_at(i) ?? []).length }
+
+/// Every question's definition, `tabled` the table's.
+fn defined(tabled: EngineDefinition) -> List<EngineDefinition> {
+    [
+        source_definition(),
+        tabled,
+        value_definition(),
+        layered_definition(),
+        over_definition(),
+        keys_definition(),
+        sizes_definition(),
+        sized_definition(),
+    ]
+}
+
+/// The tables' sources made `first` and `second`, and who read one that moved told.
+fn edited(first: string, second: string) {
+    let was = sources().get()
+    sources().set({0: first, 1: second})
+    ctx.engine
+        .changed([source_question(i).key for i in 0..2 if was.get(i) != sources().get().get(i)])
+}
+
+/// How many questions named `query` were worked since the `from`th.
+fn worked(query: string, from: int) -> int { ctx.engine.worked().drop(from).filter(it.ends_with(":${query}")).length }
+
+/// What `value`, `over`, `layered`, `keys` answer of `k` as the first table goes from `was` to `now`, and how many of each
+/// were worked again.
+fn moved(k: string, was: string, now: string, second: string = "") -> string {
+    sources().set({0: was, 1: second})
+    ctx engine = Engine.opened(memory_store(), defined(listed_definition()))
+    let said = () -> "${over(k)} ${layered(k)} ${keys()}"
+    let before = said()
+    let from = ctx.engine.worked().length
+    edited(now, second)
+    let after = said()
+    "${before} -> ${after}: value ${worked("value", from)}, over ${worked("over", from)}, layered ${worked("layered", from)}, keys ${worked("keys", from)}"
+}
+
+spec "a part — read alone" {
+    then "another key moves: who read this one is not worked again, nor who read the keys' names where they stand" {
+        same(
+            moved("a", "a=1 b=2", "a=1 b=3"),
+            "1! 1 ab -> 1! 1 ab: value 0, over 0, layered 0, keys 1",
+        )
+    }
+    then "the key moves: its reader is worked again, and what rests on that" {
+        same(
+            moved("a", "a=1 b=2", "a=9 b=2"),
+            "1! 1 ab -> 9! 9 ab: value 1, over 1, layered 1, keys 1",
+        )
+    }
+    then "a key that was absent is added" {
+        same(
+            moved("c", "a=1", "a=1 c=3", "c=7"),
+            "none! 7 a -> 3! 3 ac: value 1, over 1, layered 1, keys 1",
+        )
+    }
+    then "another key is added: absence stands" {
+        same(
+            moved("c", "a=1", "a=1 b=2", "c=7"),
+            "none! 7 a -> none! 7 ab: value 0, over 0, layered 0, keys 1",
+        )
+    }
+    then "the key is removed" {
+        same(
+            moved("a", "a=1 b=2", "b=2", "a=7"),
+            "1! 1 ab -> none! 7 b: value 1, over 1, layered 1, keys 1",
+        )
+    }
+    then "every key is removed" {
+        same(
+            moved("a", "a=1 b=2", ""),
+            "1! 1 ab -> none! none : value 1, over 1, layered 1, keys 1",
+        )
+    }
+    then "a key is added to none" {
+        same(moved("a", "", "a=1"), "none! none  -> 1! 1 a: value 1, over 1, layered 1, keys 1")
+    }
+    then "the same entries in another order move who read their order alone" {
+        same(
+            moved("a", "a=1 b=2", "b=2 a=1"),
+            "1! 1 ab -> 1! 1 ba: value 0, over 0, layered 0, keys 1",
+        )
+    }
+    then "the source moves and the table does not: nothing above it is worked" {
+        same(
+            moved("a", "a=1 b=2", "a=1  b=2"),
+            "1! 1 ab -> 1! 1 ab: value 0, over 0, layered 0, keys 0",
+        )
+    }
+    then "a value moved and back in one breath" {
+        sources().set({0: "a=1 b=2", 1: ""})
+        ctx engine = Engine.opened(memory_store(), defined(listed_definition()))
+        let _ = value("a")
+        let from = ctx.engine.worked().length
+        edited("a=2 b=2", "")
+        edited("a=1 b=2", "")
+        same("${value("a")} ${worked("value", from)}", "1 0")
+    }
+    then "a value moved, not asked, and moved back: the trace it left answers" {
+        sources().set({0: "a=1 b=2", 1: ""})
+        ctx engine = Engine.opened(memory_store(), defined(listed_definition()))
+        let _ = value("a")
+        edited("a=2 b=2", "")
+        let _ = listed_whole(0)
+        let from = ctx.engine.worked().length
+        edited("a=1 b=2", "")
+        same("${value("a")} ${worked("value", from)}", "1 0")
+    }
+    then "a move tells the parts that moved, once for them all, and probes no other" {
+        let text = (last: string) -> KEYS
+            .map((k) -> "${k}=${if k == "c" { last } else { "0" }}")
+            .join(" ")
+        sources().set({0: text("1"), 1: ""})
+        ctx engine = Engine.opened(memory_store(), defined(listed_definition()))
+        let _ = KEYS.concat(["x", "y"]).map(value)
+        edited(text("2"), "")
+        let _ = listed_whole(0)
+        let graph = ctx.engine.graph.get()
+        let gone = graph.gone.listed().filter((p) -> graph.answered_at(p)?.of_part() ?? false)
+        same(
+            "${gone.length} of ${graph.readers_of(graph.place_of(listed_question(0).key)!).length}",
+            "1 of 7",
+        )
+    }
+    then "a part asked from outside every question answers as it moves" {
+        sources().set({0: "a=1", 1: ""})
+        ctx engine = Engine.opened(memory_store(), defined(listed_definition()))
+        let first = listed_at(0, "a") ?? "none"
+        let gone = listed_at(0, "b") ?? "none"
+        edited("b=2", "")
+        same(
+            "${first} ${gone} ${listed_at(0, "a") ?? "none"} ${listed_at(0, "b") ?? "none"}",
+            "1 none none 2",
+        )
+    }
+    then "a map keyed by a number, of lists, asked with nothing" {
+        sources().set({0: "a=1", 1: ""})
+        ctx engine = Engine.opened(memory_store(), defined(listed_definition()))
+        let first = "${sized(0)} ${sized(1)} ${sized(2)}"
+        let from = ctx.engine.worked().length
+        edited("a=1 b=2", "")
+        same(
+            "${first} | ${sized(0)} ${sized(1)} ${sized(2)}: ${worked("sized", from)}",
+            "1 2 0 | 1 2 0: 1",
+        )
+    }
+    then "what read a part is known to have read the map's question" {
+        sources().set({0: "a=1", 1: ""})
+        ctx engine = Engine.opened(memory_store(), defined(listed_definition()))
+        let _ = value("a")
+        let readers = ctx.engine.read_by(listed_question(0)).map(it.question.query.split(":")[1])
+        let reads = ctx.engine.why(value_question("a"))!
+            .reads
+            .map(it.read.question.query.split(":").last() ?? "")
+        let steps = ctx.engine.derivation(value_question("a")).steps.length
+        same("${readers.join(" ")} | ${reads.first() ?? ""} | ${steps}", "value | listed | 4")
+    }
+    then "a timed engine says a reader of a part was moved by the map's question" {
+        sources().set({0: "a=1 b=2", 1: ""})
+        ctx engine = Engine.opened(memory_store(), defined(listed_definition()))
+        ctx.engine.timed_by_cpu()
+        let _ = value("a")
+        edited("a=2 b=2", "")
+        let _ = value("a")
+        let rows = ctx.engine
+            .work_here(0)
+            .moved
+            .filter(it.of.ends_with(":value") && it.by != FIRST_WORKED)
+        same(rows.map("${it.by.split(":").last() ?? ""} ${it.worked}").join(", "), "listed 1")
+    }
+}
+
+/// A table worked by other code: each value twice.
+fn doubled() -> EngineDefinition {
+    listed_definition() with { run: (_e, _a) -> listed_answer({"a": "1", "b": "22"}) }
+}
+
+/// The table's definition `d`, its code a unit the image played lists.
+fn noted(d: EngineDefinition) -> EngineDefinition {
+    let run = d.run
+    d with { run: (e, a) -> {
+        unit_ran("listed")
+        run(e, a)
+    } }
+}
+
+/// What a process over `store` that takes up and keeps the frontier `name`, or none, says of the table's keys, and how many
+/// questions of the ones that read one it worked: by a compiler that prints the table's code as `print`, where it is told.
+fn process(store: dyn EngineStore, tabled: EngineDefinition, name: string?, print: int? = null) -> string {
+    ctx engine = Engine.opened(store, defined(if print == null { tabled } else { noted(tabled) }))
+    if print != null { ctx.engine.image_played(engine_image({"listed": print!}, false)) }
+    if name != null { ctx.engine.resumed(name!) }
+    let said = ["a", "b", "c"].map(over(it)).join(" ")
+    if name != null { ctx.engine.kept_frontier(name!) }
+    "${said} ${worked("value", 0)}"
+}
+
+spec "a part — over a store" {
+    then "another process finds who read it by the trace it left, another key moved between" {
+        let store = memory_store()
+        sources().set({0: "a=1 b=2", 1: ""})
+        let first = process(store, listed_definition(), null)
+        sources().set({0: "a=1 b=3", 1: ""})
+        same(
+            "${first} | ${process(store, listed_definition(), null)}",
+            "1! 2! none! 3 | 1! 3! none! 1",
+        )
+    }
+    then "and by the frontier it kept" {
+        let store = memory_store()
+        sources().set({0: "a=1 b=2", 1: ""})
+        let first = process(store, listed_definition(), "f")
+        sources().set({0: "a=1 b=3 c=4", 1: ""})
+        let second = process(store, listed_definition(), "f")
+        same(
+            "${first} | ${second} | ${process(store, listed_definition(), "f")}",
+            "1! 2! none! 3 | 1! 3! 4! 2 | 1! 3! 4! 0",
+        )
+    }
+    then "a compiler that works the table out otherwise works again who read a key it holds otherwise" {
+        let store = memory_store()
+        sources().set({0: "a=1 b=2", 1: ""})
+        let first = process(store, listed_definition(), "f", 1)
+        let second = process(store, doubled(), "f", 2)
+        same(
+            "${first} | ${second} | ${process(store, listed_definition(), "f", 1)}",
+            "1! 2! none! 3 | 1! 22! none! 1 | 1! 2! none! 0",
+        )
+    }
+    then "a compaction keeps what was read of a part, and none of it lies nowhere" {
+        let at = EnginePath("/tmp/avra-parts-${this_process()}-${now_ms()}")
+        sources().set({0: "a=1 b=2", 1: ""})
+        let first = compacted_over(at, true)
+        sources().set({0: "a=1 b=3", 1: ""})
+        let second = compacted_over(at, true)
+        let third = compacted_over(at, false)
+        let _ = removed_tree(at.of)
+        same(
+            "${first} | ${second} | ${third}",
+            "1! 2! none! 3, 0 nowhere | 1! 3! none! 1, 0 nowhere | 1! 3! none! 0, 0 nowhere",
+        )
+    }
+}
+
+/// What a process over the store at `at` says, and how much its frontier reaches that lies nowhere; the store compacted
+/// after where `compact`.
+fn compacted_over(at: EnginePath, compact: bool) -> string {
+    let store = disk_store(at)
+    let said = process(store, listed_definition(), "p")
+    ctx engine = Engine.opened(store, defined(listed_definition()))
+    ctx.engine.resumed("p")
+    let missing = ctx.engine.frontiers_told().map(it.missing).sum()
+    if compact { let _ = ctx.engine.compacted() }
+    store.closed()
+    "${said}, ${missing} nowhere"
+}
+
+/// What the wide table is made from.
+once fn width() -> Cell<int> { Cell.new(0) }
+
+@input
+fn widened() -> int { width().get() }
+
+/// A table past what a segment holds, so its answer is a file of its own: one key of it moves with what it is made from.
+@question
+@by_key
+fn wide() -> Map<int, string> {
+    let n = widened()
+    mut out: Map<int, string> = {}
+    for i in 0..700 { out.set(i, repeat(if i == n % 700 { "moved ${n} " } else { "stands ${i} " }, 10)) }
+    out
+}
+
+@question
+fn widely(i: int) -> string { (wide_at(i) ?? "").substring(0, 12) }
+
+spec "a part — of an answer that lies in a file of its own" {
+    then "a process kept open over a thousand edits reads each key as it is, and what it has mapped is bounded by what is read" {
+        let at = EnginePath("/tmp/avra-parts-wide-${this_process()}-${now_ms()}")
+        let store = disk_store(at)
+        ctx engine = Engine.opened(store, [widened_definition(), wide_definition(), widely_definition()])
+        mut wrong = 0
+        mut most = 0
+        for n in 0..1000 {
+            width().set(n)
+            ctx.engine.changed([widened_question().key])
+            for i in [0, 1, n % 700, 699] {
+                if widely(i) != (if i == n % 700 { "moved ${n} moved ${n} " } else { "stands ${i} stands ${i}" }).substring(0, 12) { wrong = wrong + 1 }
+            }
+            if store.mapped() > most { most = store.mapped() }
+        }
+        store.closed()
+        let _ = removed_tree(at.of)
+        same("${wrong} wrong, ${if most > 0 && most <= 64 { "a few" } else { "${most}" }} mapped", "0 wrong, a few mapped")
+    }
+}
+
+/// Which places each leads to.
+once fn roads() -> Cell<Map<string, string>> { Cell.new({}) }
+
+@input
+fn road(from: string) -> string { roads().get().get(from) ?? "" }
+
+const PLACES: List<string> = ["a", "b", "c", "d"]
+
+/// Every place the roads from `from` lead to, each found by asking whoever stands next for it alone.
+@least
+@by_key
+@whole("where each place leads is told whole")
+fn reached(from: string) -> Map<string, bool> {
+    let next = road(from).split("").filter(it != "")
+    mut out: Map<string, bool> = {}
+    for p in PLACES { if next.contains(p) || next.any((n) -> reached_at(n, p) ?? false) { out.set(p, true) } }
+    out
+}
+
+@question
+fn leads(from: string, to: string) -> bool { reached_at(from, to) ?? false }
+
+fn leading() -> string { [from + reached_whole(from).keys().join("") for from in PLACES].join(" ") }
+
+spec "a part — of a question on a cycle" {
+    then "a cycle read a key at a time is solved as one read whole, and again as it is cut" {
+        roads().set({"a": "b", "b": "c", "c": "a", "d": "a"})
+        ctx engine = Engine
+            .opened(memory_store(), [road_definition(), reached_definition(), leads_definition()])
+        let first = "${leading()} ${leads("d", "c")} ${leads("a", "d")}"
+        roads().set({"a": "b", "b": "c", "d": "a"})
+        ctx.engine.changed([road_question("c").key])
+        let cut = "${leading()} ${leads("d", "c")} ${leads("c", "a")}"
+        roads().set({"a": "b", "b": "c", "c": "d", "d": "a"})
+        ctx.engine.changed([road_question("c").key])
+        same(
+            "${first} | ${cut} | ${leading()} ${leads("a", "d")}",
+            "aabc babc cabc dabc true false | abc bc c dabc true false | aabcd babcd cabcd dabcd true",
+        )
+    }
+}
+
+/// The `n`th number after `seed`.
+fn drawn(seed: Cell<int>, below: int) -> int {
+    seed.set(seed.get().wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407))
+    ((seed.get() >> 33) & 1073741823) % below
+}
+
+/// A table's source drawn: each of five keys there or not, in an order drawn too.
+fn table_drawn(seed: Cell<int>) -> string {
+    let words = [k + "=" + "${drawn(seed, 3)}" for k in KEYS if drawn(seed, 3) > 0]
+    let order = [drawn(seed, 100) for _w in words]
+    [words[i] for i in [i for i in 0..words.length].sorted_by_key(order[it])].join(" ")
+}
+
+const KEYS: List<string> = ["a", "b", "c", "d", "e"]
+
+/// What plain code makes of what is asked: every reader of a key, and both that read a table whole.
+fn truth(k: string) -> string {
+    let first = spelled(sources().get().get(0) ?? "")
+    let second = spelled(sources().get().get(1) ?? "")
+    let held = first.get(k) ?? "none"
+    "${held}! ${first.get(k) ?? second.get(k) ?? "none"} ${first.keys().join("")}"
+}
+
+/// The first edit of the walk `walk` answered otherwise than plain code, or worked more than moved; none where all held.
+/// Every fourth edit or so another process goes on, by the frontier kept or by the traces alone.
+fn walked(walk: int) -> string {
+    let seed = Cell.new(walk * 7919 + 17)
+    let store = memory_store()
+    sources().set({0: table_drawn(seed), 1: table_drawn(seed)})
+    mut e = Engine.opened(store, defined(listed_definition()))
+    for turn in 0..24 {
+        ctx engine = e
+        let k = KEYS[drawn(seed, KEYS.length)]
+        let before = spelled(sources().get().get(0)!).get(k)
+        let said = "${over(k)} ${layered(k)} ${keys()}"
+        if said != truth(k) { return "walk ${walk}, turn ${turn}: ${said} is not ${truth(k)}" }
+        if ctx.engine.graph.get().unlawful() != null { return "walk ${walk}, turn ${turn}: what stands reads what does not" }
+        let from = ctx.engine.worked().length
+        edited(
+            table_drawn(seed),
+            if drawn(seed, 2) == 0 { table_drawn(seed) } else { sources().get().get(1)! },
+        )
+        let again = value(k)
+        let same_still = spelled(sources().get().get(0)!).get(k) == before
+        if same_still && worked("value", from) != 0 { return "walk ${walk}, turn ${turn}: `${k}` stood at ${again} and was worked again" }
+        match drawn(seed, 6) {
+            0 -> {
+                e.kept_frontier("w")
+                e = Engine.opened(store, defined(listed_definition()))
+                e.resumed("w")
+            },
+            1 -> { e = Engine.opened(store, defined(listed_definition())) },
+            rest -> {},
+        }
+    }
+    "held"
+}
+
+spec "a part — random edits" {
+    then "every walk answers as plain code does, and works a key's reader only where the key moved" {
+        same([w for i in 0..60 for w in [walked(i)] if w != "held"].take(3).join("\n"), "")
+    }
+}
+
+/// A map of `named`, each key's value its place among them, laid in parts, and read back.
+fn planted(named: List<EngineHash>) -> EngineInParts {
+    let w = writer()
+    for i, _h in named {
+        w.int(i)
+        w.int(i)
+        w.record(2)
+    }
+    w.list(named.length)
+    index_of(named, named.map(it.low)).written(w)
+    w.record(2)
+    in_parts(viewed(w.finished())).ok()!
+}
+
+/// Which entry the key hashed `h` is found at.
+fn placed_word(lies: EngineInParts, h: EngineHash) -> string {
+    let at? = lies.place_of(h) else { return "none" }
+    "${lies.at.at(at)}"
+}
+
+spec "a part — keys whose hashes clash" {
+    then "two that share a high word answer each for itself, and a third that shares it is absent" {
+        let named = [hash_of_words(5, 9), hash_of_words(1, 1), hash_of_words(5, 2)]
+        let lies = planted(named)
+        let found = named.concat([hash_of_words(5, 7)]).map((h) -> placed_word(lies, h))
+        same(found.join(" "), "0 1 2 none")
+    }
+    then "one of two that share a high word moves: it is told, and what is told holds it whichever order they lie in" {
+        let was = planted([hash_of_words(5, 9), hash_of_words(5, 2)])
+        let now = planted([hash_of_words(5, 9), hash_of_words(5, 3)])
+        let moved = now.moved(was)
+        same(
+            "${moved.contains(hash_of_words(5, 2))} ${moved.contains(hash_of_words(5, 3))}",
+            "true true",
+        )
+    }
+    then "a map holding two keys known alike is refused" {
+        let why = contained(
+            () -> index_of([hash_of_words(5, 9), hash_of_words(5, 9)], [0, 1]).at.length,
+        )
+        match why { .Err(words) -> words.contains("two keys of one map hash to"), .Ok(_) -> false }
+    }
+}
+
+spec "a part — of what is no map" {
+    then "the mark is refused where the question answers no map, saying what to do" {
+        let f = Fn {
+            name: "count",
+            params: [],
+            answer: "int",
+            at: null,
+            answers: Kind.Int,
+            annotations: [Annotation { name: "by_key", args: [], at: null }],
+        }
+        let made = question(f)
+        same(
+            "${made.made.length} ${made.problems.map((p) -> "${p.kind ?? ""}: ${p.message} (${p.help ?? ""})").join("; ")}",
+            "0 by_key: `@by_key` asks a map one key at a time, and `count` answers `int` (answer a `Map` whose keys and values have a byte form, or take the mark away)",
+        )
+    }
+    then "its written name asks nothing, and its whole is made where a reason says why" {
+        let asked = (marks: List<Annotation>) -> question(
+            Fn {
+                name: "listed",
+                params: [],
+                answer: "Map<string, int>",
+                at: null,
+                answers: Kind.Map(Kind.Str, Kind.Int),
+                annotations: [Annotation { name: "by_key", args: [], at: null }].concat(marks),
+            },
+        )
+            .made
+        let told = (marks: List<Annotation>) -> "${asked(marks).filter(it.wraps).any(it.text().contains("EngineAskedByKeyOrMarkedWhole"))} ${asked(marks).map(it.name).filter((n) -> n.ends_with("_at") || n.ends_with("_whole")).join(" ")}"
+        let why = (word: string) -> [Annotation { name: "whole", args: [word], at: null }]
+        same(
+            "${told([])}, ${told(why(""))}, ${told(why("every key is counted"))}",
+            "true listed_at, true listed_at, true listed_at listed_whole",
+        )
+    }
+}

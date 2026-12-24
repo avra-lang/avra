@@ -1,0 +1,192 @@
+//! A PACKAGE OF C ON DISK, AND THE PROCESSES THAT BUILD IT: each process is an engine of its own over the case's
+//! store, under a clang that counts what it compiles.
+//! WHAT IS KEPT AND ASKED AGAIN IS NOT CLANG'S TO SAY, so a place's clang is a fake one: a shell script that
+//! finds includes, says what it read, and makes an object of its source, its headers and its words. It runs
+//! in the time a shell takes to start. `real` is a place under the machine's own, for what clang alone says.
+use @std.hash.{blake3_hex}
+use @std.io.{list_dir, make_dirs, removed_tree, renamed, text_at, this_process, write_text}
+use @std.meta.{embed}
+use @std.path.{dir_of}
+use @std.process.{cmd, inherited, tool}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EnginePath, disk_store}
+use object.{CObject}
+use package.{CPackage}
+use refusal.{CRefusal}
+use way.{CWay}
+
+/// A case's own directory: its package, its store and its clang.
+export type Place = { at: string, clang: string = "" }
+
+/// What one process made of the package: its objects, its refusals, and how many files clang compiled.
+export type Built = { made: List<CObject>, refusals: List<CRefusal>, compiled: int }
+
+/// Where this run's places stand; what a run that has ended left is let go.
+once fn run_base() -> string {
+    for d in list_dir(BASE) catch [] { if ran("kill", ["-0", d]) == null { let _ = removed_tree("${BASE}/${d}") } }
+    "${BASE}/${this_process()}"
+}
+
+/// Where every run's places stand.
+const BASE = "/tmp/avra-c-tests"
+
+/// A place of the name `name`, empty, under the fake clang.
+export fn place(name: string) -> Place { placed(name, fake_clang()) }
+
+/// A place of the name `name`, empty, under the machine's clang.
+export fn real(name: string) -> Place { placed(name, real_clang()) }
+
+/// A place whose clang stands at `clang`.
+fn placed(name: string, clang: string) -> Place {
+    let at = "${run_base()}/${name}"
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    Place { at: at, clang: clang }
+}
+
+/// ONE SCRIPT A MACHINE, never one a case: the system looks over each new executable before it first runs, for longer
+/// than most cases take, and each case is a process of its own.
+once fn fake_clang() -> string { script("fake_clang", FAKE) }
+
+/// The machine's clang, each compile counted.
+once fn real_clang() -> string {
+    script(
+        "real_clang",
+        "#!/bin/sh\ncase \" \$* \" in *\" -c \"*) echo x >>../compiled;; esac\nexec clang \"\$@\"\n",
+    )
+}
+
+/// A clang of shell alone (fake_clang.sh).
+// LICENSED input.compile_embed: the suite's own fixture, read when the suite is built
+const FAKE: string = embed("fake_clang.sh")
+
+/// The script `name` that says `text`, made to run: where it stands, put there whole by the first case that wants it.
+fn script(name: string, text: string) -> string {
+    let at = "${SCRIPTS}/${digest_of_text(text)}/${name}"
+    if text_at(at) == text { return at }
+    let made = "${at}.${this_process()}"
+    let _ = make_dirs(dir_of(at))
+    let _ = write_text(made, text)
+    let _ = ran("chmod", ["+x", made])
+    let _ = renamed(made, at)
+    at
+}
+
+/// Where the scripts stand, each by what it says.
+const SCRIPTS = "/tmp/avra-c-scripts"
+
+/// A text's digest.
+fn digest_of_text(text: string) -> string { blake3_hex(text.bytes()).substring(0, 16) }
+
+impl Place {
+    /// `text` written at `path` of the place.
+    fn writes(path: string, text: string) {
+        let _ = make_dirs(dir_of("${self.at}/${path}"))
+        let _ = write_text("${self.at}/${path}", text)
+    }
+
+    /// The place under a clang of its own, the script `text`, put where the last such stood. It is
+    /// dated long ago: a file written this moment is read again whatever it wears.
+    fn with_clang(text: string) -> Place {
+        self.writes("next", text)
+        let _ = ran(
+            "sh",
+            [
+                "-c",
+                "chmod +x '${self.at}/next' && touch -t 202001010000 '${self.at}/next' && mv -f '${self.at}/next' '${self.at}/clang'",
+            ],
+        )
+        self with { clang: "${self.at}/clang" }
+    }
+
+    /// The file at `path` of the package, written.
+    fn c(path: string, text: string) { self.writes("p/${path}", text) }
+
+    /// The file at `path` of the place, gone.
+    fn loses(path: string) { let _ = removed_tree("${self.at}/${path}") }
+
+    /// How the package is compiled: under the clang that counts.
+    fn way() -> CWay { CWay { clang: self.clang } }
+
+    /// An engine of one process over the case's store, the package standing at `root`, its own `p` where none is named.
+    fn engine(root: string = "") -> Engine {
+        let e = Engine.opened(disk_store(EnginePath("${self.at}/store")), definitions())
+        e.place("p", if root.is_empty() { "${self.at}/p" } else { root })
+        e
+    }
+
+    /// The package, compiled `way`.
+    fn package(way: CWay) -> CPackage { CPackage { name: "p", way: way } }
+
+    /// What one process makes of the package compiled `way`, standing at `root`.
+    fn built_as(way: CWay, root: string = "") -> Built {
+        let before = self.compiles()
+        ctx engine = self.engine(root)
+        self.counted(self.package(way).objects(), before)
+    }
+
+    /// What one process makes of the package.
+    fn built() -> Built { self.built_as(self.way()) }
+
+    /// What one process makes of the package asked for twice: the second asking, and every compile of both.
+    fn built_twice() -> Built {
+        let before = self.compiles()
+        ctx engine = self.engine()
+        let _ = self.package(self.way()).objects()
+        self.counted(self.package(self.way()).objects(), before)
+    }
+
+    /// What one process makes of one file of the package, asked for alone.
+    fn unit_built(path: string) -> Built {
+        let before = self.compiles()
+        ctx engine = self.engine()
+        self.counted([self.package(self.way()).unit(path).object()], before)
+    }
+
+    /// What `objects` made and refused, and how many files clang compiled since it had compiled `before`.
+    fn counted(objects: List<Result<CObject, CRefusal>>, before: int) -> Built {
+        Built {
+            made: [o for r in objects for o in made_of(r)],
+            refusals: [e for r in objects for e in refused_of(r)],
+            compiled: self.compiles() - before,
+        }
+    }
+
+    /// How many files clang has compiled here.
+    fn compiles() -> int {
+        let said? = text_at("${self.at}/compiled") else { return 0 }
+        said.length / 2
+    }
+
+    /// What the fake clang made: the words and lines of each object, in order.
+    fn holds(b: Built) -> string { b.made.map(text_at(it.path) ?? "<gone>").join("|").replace("\n", " ").trim() }
+
+    /// What the package answers, its files linked into a program that prints `f(21)`: "" where it does not
+    /// build.
+    fn says(b: Built) -> string {
+        self
+            .writes(
+                "main.c",
+                "#include <stdio.h>\nint f(int);\nint main(void) { printf(\"%d\", f(21)); return 0; }\n",
+            )
+        let words = b.made.map(it.path).concat(["${self.at}/main.c", "-w", "-o", "${self.at}/main"])
+        if ran("clang", words) == null { return "" }
+        ran("${self.at}/main", []) ?? ""
+    }
+}
+
+/// The object a compile made, as a list of none or one.
+fn made_of(r: Result<CObject, CRefusal>) -> List<CObject> { match r { .Ok(o) -> [o], .Err(_) -> [] } }
+
+/// What a compile refused, as a list of none or one.
+fn refused_of(r: Result<CObject, CRefusal>) -> List<CRefusal> { match r { .Ok(_) -> [], .Err(e) -> [e] } }
+
+/// What a tool printed; absent where it refused or did not run.
+export fn ran(name: string, words: List<string>) -> string? {
+    let t = match tool(name) { .Ok(t) -> t, .Err(_) -> { return null } }
+    match (cmd(t, words) with { env: inherited() }).outcome() {
+        .Ok(o) -> if o.exit is .Clean { o.out.stdout } else { null },
+        .Err(_) -> null,
+    }
+}

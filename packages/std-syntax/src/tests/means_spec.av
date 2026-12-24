@@ -1,0 +1,236 @@
+// A sugar rewritten into the tree it stands for: holes filled by the entries they matched — never printed and parsed
+// again — wrapped in the rules a hole stands for, and every entry knowing where it came from.
+use @std.test.{same}
+use pattern.{run, whitespace}
+use shape.{fold, left, ref, shape}
+use syntax.{rule, syntax, token}
+use scoping.{SyntaxResolved}
+use parser.{SyntaxParser}
+use template.{SyntaxFill, SyntaxSugar, sugar_declared}
+
+syntax Piped {
+    start: e
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule e { shape: fold(ref(post), [left(["|>"])]) }
+    rule post { shape: shape { atom ("(" arg % "," ")")? } }
+    rule arg { shape: shape { e } }
+    rule atom { shape: shape { word } }
+}
+
+/// `text` with its pipes rewritten — `x |> f(a…)` as `f(x, a…)` — printed without its spaces.
+fn rewritten(text: string) -> string {
+    let p = Piped.compiled()
+    let sugar = SyntaxSugar {
+        pattern: p.template("\$x |> \$f:atom(\$a...)"),
+        means: p.template("\$f:atom(\$x, \$a...)"),
+    }
+    let t = p.parsed(text)
+    let m = p.meant(t, p.sugars([sugar]))
+    m.tree.text_of(m.tree.root()).replace(" ", "")
+}
+
+/// The pipe `text` rewritten, each word of the rewritten tree with the text of the entry it came from.
+fn traced(text: string) -> string {
+    let p = Piped.compiled()
+    let sugar = SyntaxSugar {
+        pattern: p.template("\$x |> \$f:atom(\$a...)"),
+        means: p.template("\$f:atom(\$x, \$a...)"),
+    }
+    let t = p.parsed(text)
+    let m = p.meant(t, p.sugars([sugar]))
+    [e for e in 0..m.tree.count() if m.tree.kind(e) == 5]
+        .map((e) -> "${m.tree.text_of(e)}<-${t.text_of(m.origins[e]).trim()}")
+        .join(" ")
+}
+
+spec "means — a sugar is the tree it stands for" {
+    then "a pipe is the call it stands for, its argument first, whatever the call held" {
+        same(
+            "${rewritten("xs |> f(a, b)")} ${rewritten("xs |> f()")} ${rewritten("g(xs |> f(a))")} ${rewritten("xs |> f(a) |> g(b)")} ${rewritten("g(f(a), b)")} ${rewritten("x")}",
+            "f(xs,a,b) f(xs,) g(f(xs,a)) g(f(xs,a),b) g(f(a),b) x",
+        )
+    }
+}
+
+spec "means — origins" {
+    then "each word of the meaning came from the word it copies" {
+        same(traced("xs |> f(a)"), "f<-f xs<-xs a<-a")
+    }
+}
+
+spec "means — a sugar that cannot mean what it writes" {
+    then "a hole the pattern binds nowhere, and a run filled as one entry, are each said; a sound sugar says nothing" {
+        let p = Piped.compiled()
+        let faults = [
+            SyntaxSugar {
+                pattern: p.template("\$x |> \$f:atom(\$a...)"),
+                means: p.template("\$f:atom(\$y, \$a...)"),
+            },
+            SyntaxSugar {
+                pattern: p.template("\$x |> \$f:atom(\$a...)"),
+                means: p.template("\$f:atom(\$x, \$a)"),
+            },
+            SyntaxSugar {
+                pattern: p.template("\$x |> \$f:atom(\$a...)"),
+                means: p.template("\$f:atom(\$x, \$a...)"),
+            },
+        ]
+            .flat_map(it.faults())
+        same(
+            faults.join(" / "),
+            "the meaning fills `\$y`, which the pattern binds nowhere / the pattern binds `\$a...` as a run, and the meaning fills one entry with it",
+        )
+    }
+}
+
+syntax PipedIt {
+    start: e
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule e { shape: fold(ref(post), [left(["|>"], binds_right: ["it"])]) }
+    rule post { shape: shape { atom ("(" arg % "," ")")? } }
+    rule arg { shape: shape { e } }
+    rule atom { shape: shape { word }, refers: ["word"] }
+}
+
+/// The pipe `text` rewritten, each name of the meaning with what defines it: `^` and the node a fill binds it in, else `-`.
+fn bound_in_meaning(text: string) -> string {
+    let p = PipedIt.compiled()
+    let pattern = p.template("\$x |> \$f:atom(\$a...)")
+    let sugar = SyntaxSugar {
+        pattern: pattern,
+        means: p.template("\$f:atom(\$x, \$a...)"),
+        bound: pattern.holes_bound(PipedIt.scoping()),
+    }
+    let m = p.meant(p.parsed(text), p.sugars([sugar]))
+    m
+        .tree
+        .resolved(PipedIt.scoping())
+        .map(
+            (r: SyntaxResolved) -> "${m.tree.text_of(r.reference.at).trim()}${if r.implicit { "^${m.tree.text_of(r.definition).trim()}" } else { "-" }}",
+        )
+        .join(" ")
+}
+
+spec "means — a fill keeps the names its pattern bound it by" {
+    then "each argument right of a binding pipe binds `it` in the meaning; the piped value does not" {
+        same(bound_in_meaning("it |> f(it, b)"), "f- it- it^it b-")
+    }
+    then "of two sugars one node may be, the first declared that matches is taken; a tree with the tokens of one alone is rewritten by that one" {
+        let p = Piped.compiled()
+        let fed = SyntaxSugar {
+            pattern: p.template("\$x |> \$f:atom(\$a...)"),
+            means: p.template("\$f:atom(\$x, \$a...)"),
+        }
+        let named = SyntaxSugar {
+            pattern: p.template("\$x |> \$f:atom"),
+            means: p.template("\$f:atom(\$x)"),
+        }
+        let both = p.sugars([fed, named])
+        same(
+            ["a |> f(b)", "a |> f", "a |> f |> g(b)", "f(b)"]
+                .map((text) -> p.meant(p.parsed(text), both).tree)
+                .map((t) -> t.text_of(t.root()).replace(" ", ""))
+                .join(" "),
+            "f(a,b) f(a) g(f(a),b) f(b)",
+        )
+    }
+    then "a sugar naming no bound holes binds nothing" {
+        same(traced("xs |> f(a)"), "f<-f xs<-xs a<-a")
+    }
+}
+
+spec "means — a sugar that takes a whole source" {
+    then "where a source is read by items, a pattern matching a whole one is refused; one matching an item, or a whole source read as one, is not" {
+        let whole = SyntaxSugar { pattern: LINED.template("a = b"), means: LINED.template("a = b") }
+        let item = SyntaxSugar {
+            pattern: LINED.template("a = b", "stmt"),
+            means: LINED.template("a = b", "stmt"),
+        }
+        let p = Piped.compiled()
+        let one = SyntaxSugar { pattern: p.template("a"), means: p.template("a") }
+        same(
+            [refused(LINED, whole), refused(LINED, item), refused(p, one)].join(" / "),
+            "a sugar rewrites within one item, and this pattern matches a whole source /  / ",
+        )
+    }
+}
+
+/// What `p` says of holding `g` as its sugar: each fault, or nothing where it holds it.
+fn refused(p: SyntaxParser, g: SyntaxSugar) -> string {
+    p.sugars([g]).refused.join(", ")
+}
+
+spec "means — a sugar declared" {
+    then "its declaration is refused for a rule none is, a whole source read by items, and a hole its meaning fills otherwise" {
+        let rules = ["program", "stmt"]
+        same(
+            [
+                sugar_declared("nosuch", "a", "a", rules, "program", true),
+                sugar_declared("program", "a", "a", rules, "program", true),
+                sugar_declared("program", "a", "a", rules, "program", false),
+                sugar_declared("stmt", "\$x = \$y...", "\$y = \$x \$z", rules, "program", true),
+                sugar_declared("stmt", "\$x = \$y...", "\$y... = \$x", rules, "program", true),
+            ]
+                .map(it.join(", "))
+                .join(" / "),
+            "a sugar rewrites a `nosuch`, and no rule is named so / a sugar rewrites within one item, and this pattern matches a whole source /  / the pattern binds `\$y...` as a run, and the meaning fills one entry with it, the meaning fills `\$z`, which the pattern binds nowhere / ",
+        )
+    }
+}
+
+spec "means — an entry replaced" {
+    then "a node is replaced by a whole tree of its rule, each entry of the fill coming from the node it replaced" {
+        let p = Piped.compiled()
+        let t = p.parsed("g(xs, b)")
+        let meant = p.meant(t, p.sugars([]))
+        let post = p.names.index_of("post")
+        let at = (0..t.count()).find((e) -> t.rule_of(e) == post && t.text_of(e) == "xs")!
+        let m = meant.replaced({at: SyntaxFill { tree: p.parsed_as("h(c)", post) }})
+        same(
+            "${m.tree.text_of(m.tree.root())} ${p.shown(m.tree)} ${[e for e in 0..m.tree.count() if m.tree.kind(e) == 5].map((e) -> "${m.tree.text_of(e)}<-${t.text_of(m.origins[e]).trim()}").join(" ")}",
+            "g(h(c), b) (e (post (atom g) ( (arg (e (post (atom h) ( (arg (e (post (atom c)))) )))) , (arg (e (post (atom b)))) ))) g<-g h<-xs c<-xs b<-b",
+        )
+    }
+    then "an entry of the fill that stands for an entry of the tree it replaces comes from that one" {
+        let p = Piped.compiled()
+        let t = p.parsed("g(xs, b)")
+        let meant = p.meant(t, p.sugars([]))
+        let post = p.names.index_of("post")
+        let at = (0..t.count()).find((e) -> t.rule_of(e) == post && t.text_of(e) == "xs")!
+        let b = (0..t.count()).find((e) -> t.kind(e) == 5 && t.text_of(e) == "b")!
+        let fill = p.parsed_as("h(c)", post)
+        let m = meant
+            .replaced(
+                {
+                    at: SyntaxFill {
+                        tree: fill,
+                        stands_for: [if fill.text_of(i) == "c" { b } else { -1 } for i in 0..fill.count()],
+                    },
+                },
+            )
+        same(
+            [e for e in 0..m.tree.count() if m.tree.kind(e) == 5]
+                .map((e) -> "${m.tree.text_of(e)}<-${t.text_of(m.origins[e]).trim()}")
+                .join(" "),
+            "g<-g h<-xs c<-b b<-b",
+        )
+    }
+    then "an entry another fill copies is replaced in the copy" {
+        let p = Piped.compiled()
+        let t = p.parsed("g(xs, b)")
+        let post = p.names.index_of("post")
+        let whole = (0..t.count()).find((e) -> t.rule_of(e) == post && t.text_of(e) == "g(xs, b)")!
+        let xs = (0..t.count()).find((e) -> t.rule_of(e) == post && t.text_of(e) == "xs")!
+        let outer = p
+            .instantiated(p.template("w(\$x, d)", "post"), t, whole, {"x": [t.around(xs)!]})
+        let m = p
+            .meant(t, p.sugars([]))
+            .replaced({whole: outer, xs: SyntaxFill { tree: p.parsed_as("h(c, k)", post) }})
+        same(
+            "${p.shown(m.tree) == p.shown(p.parsed("w(h(c, k), d)"))} ${[e for e in 0..m.tree.count() if m.tree.kind(e) == 5].map((e) -> "${m.tree.text_of(e)}<-${t.text_of(m.origins[e]).trim()}").join(" ")}",
+            "true w<-g(xs, b) h<-xs c<-xs k<-xs d<-g(xs, b)",
+        )
+    }
+}

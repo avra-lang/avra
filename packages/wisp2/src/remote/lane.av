@@ -1,0 +1,94 @@
+//! A LANE: one worktree on one machine, the same wherever in it a command is asked from and whenever. What is sent, where
+//! it stands there and which runner it had last are all kept by its name.
+use @std.hash.{blake3, blake3_hex}
+use @std.io.{make_dirs, real_path, text_at}
+use @std.path.{dir_of, file_name, joined_path}
+use @std.text.{chars}
+use commands.steps.{printed, run_of, tree_root}
+use remote.github.{RemoteName}
+use remote.runner.{Runner, kept}
+use remote.wire.{RemoteLaneId}
+
+export type RemoteLane = { id: RemoteLaneId, root: string, home: string }
+
+/// What tells one machine from another holding the same paths.
+export type RemoteMachine = string
+
+/// How much of the hash a name carries, and what else it may be made of, as a path and a unit of systemd take it.
+const MARK = 8
+const PLAIN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+
+impl RemoteMachine {
+    /// This one.
+    static fn this() -> Result<RemoteMachine, string> {
+        let linux = text_at("/etc/machine-id")
+        if linux != null { return .Ok(RemoteMachine(linux!.trim())) }
+        .Ok(RemoteMachine((printed(run_of("sysctl", ["-n", "kern.uuid"])?)?).trim()))
+    }
+
+    /// The name of the lane at `root` on it.
+    fn lane(root: string) -> RemoteLaneId {
+        let plain = [if PLAIN.contains(c) { c } else { "-" } for c in chars(file_name(root))]
+            .join("")
+        RemoteLaneId("${plain}-${blake3_hex("${self.of}\n${root}".bytes()).substring(0, MARK)}")
+    }
+}
+
+impl RemoteLane {
+    /// The lane at `root` on this machine.
+    static fn at(root: string) -> Result<RemoteLane, string> {
+        let real? = real_path(root) else { fail "${root} does not stand" }
+        .Ok(
+            RemoteLane {
+                id: (RemoteMachine.this()?).lane(real),
+                root: real,
+                home: Runner.home_here()?,
+            },
+        )
+    }
+
+    /// This worktree's.
+    static fn here() -> Result<RemoteLane, string> { RemoteLane.at(tree_root()?) }
+
+    /// Every runner's record of what it sent gone: what a lane whose run has ended leaves behind.
+    fn forgotten() { Runner.forgot(self.home, self.id) }
+
+    /// Where the name of the runner it had last is kept: a shortcut, since the runner itself knows who it holds.
+    fn file() -> string { joined_path(self.home, "lanes/${self.id.of}") }
+
+    /// Where the runner worker `worker` had last is kept; worker 0 keeps the lane's own file.
+    fn home_file(worker: int) -> string {
+        if worker == 0 { self.file() } else { joined_path(self.home, "lanes/${self.id.of}-${worker}") }
+    }
+
+    /// The runner worker `worker` had last, if it had any.
+    fn home(worker: int) -> RemoteName? {
+        let name? = text_at(self.home_file(worker)) else { return null }
+        RemoteName(name.trim())
+    }
+
+    /// The runner it had last, if it had any.
+    fn last() -> RemoteName? { self.home(0) }
+
+    /// `name` kept as the runner worker `worker` had last.
+    fn had_on(worker: int, name: RemoteName) {
+        let _ = make_dirs(dir_of(self.home_file(worker)))
+        let _ = kept(self.home_file(worker), name.of)
+    }
+
+    /// `name` kept as the runner it had last.
+    fn had(name: RemoteName) { self.had_on(0, name) }
+
+    /// `pool` in this lane's own order, the same each time: the runner it had last, then the pool from a place of the
+    /// lane's own on, so lanes spread over the runners and each comes back to its own.
+    fn order(pool: List<RemoteName>) -> List<RemoteName> { self.order_for(0, pool) }
+
+    /// `pool` in worker `worker`'s own order: its own runner first, else the lane's last, then the turned pool.
+    fn order_for(worker: int, pool: List<RemoteName>) -> List<RemoteName> {
+        let from = blake3(self.id.of.bytes()).at(0) % pool.length
+        let turned = pool.drop(from).concat(pool.take(from))
+        let first = self.home(worker) ?? self.last()
+        let lead? = first else { return turned }
+        if pool.contains(lead) { [lead].concat(turned.filter(it != lead)) } else { turned }
+    }
+}

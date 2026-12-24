@@ -1,0 +1,2363 @@
+// A declaring annotation's output read like written items: what its generator makes of an annotated item joins the
+// package beside it, asked once per annotated item's head, whatever reads it and whatever else is edited.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.moved.{moved_since}
+use @std.engine.store.{EngineMemoryStore, EngineStore, memory_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.time.{now_ms}
+use @std.ir.{Ins}
+use @std.test.{all_of, same}
+use @std.meta.{Decls, Directive, Node, Stmts, dedented, literal}
+use features.annotations.generated.{
+    AvraGeneratorAsk,
+    AvraGenerated,
+    AvraGeneratorNamed,
+    AvraMade,
+    AvraRunner,
+    AvraToolCall,
+    AvraToolCode,
+    calls_program,
+    fresh_told,
+    generating,
+    per_ask,
+    site_readable,
+    tool_entry,
+    untold,
+}
+use features.annotations.tool_reach.{AvraToolReached, AvraToolReachedFile}
+use avra.{parsed}
+use features.annotations.meta_literal.{AvraSiteSeat}
+use items.{
+    AvraGeneratorCall,
+    AvraModulePath,
+    AvraPackageFile,
+    AvraSourceFile,
+    AvraSymbol,
+    avra_head,
+    read_tree,
+}
+use lowers.{AvraBuilt}
+use package.{AvraAnswerRecipe, AvraPackage, AvraPart, AvraSources, tool_rows}
+use tests.package_support.{APP, units_shown}
+use tests.prelude_support.{prelude_built}
+
+const GEN: AvraPackage = AvraPackage { name: "@q.gen" }
+
+/// `@std.meta` as a generator reads it: a directive declares.
+const META_TEXT: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n\nimpl Directive { fn woven() -> string { self.name } }\n\nexport type Named = { name: string }\n\nexport type Fn = { name: string }\n"
+
+/// `@q.gen`: one generator, answering a directive.
+const GEN_TEXT: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// `@q.gen`'s generator taking a fn.
+const FN_GEN_TEXT: string = "use @std.meta.{Directive, Fn}\n\nexport fn gen(f: Fn) -> Directive { Directive { name: f.name } }\n"
+
+/// The annotated type, in a module of its own.
+const T_TEXT: string = "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int }\n"
+
+/// An entry calling the method the generator makes.
+const MAIN_TEXT: string = "use t.{T}\n\nlet v = T { k: 1 }.n()\n"
+
+/// A second consumer of the same method.
+const OTHER_TEXT: string = "use t.{T}\n\nlet w = T { k: 2 }.n()\n"
+
+/// `@q.gen`: one generator declared as a trait's `derive`, on the trait itself.
+const TRAIT_GEN_TEXT: string = "use @std.meta.{Directive, Type}\n\nexport trait Gen {\n    static fn derive(t: Type) -> Directive { Directive { name: t.name } }\n}\n"
+
+/// The annotated type, naming the trait.
+const T_TRAIT_TEXT: string = "use @q.gen.{Gen}\n\n@Gen\nexport type T = { k: int }\n"
+
+/// `@q.gen`: one trait generator taking a declaration and one taking a value.
+const BOTH_TRAIT_GEN_TEXT: string = "use @std.meta.{Directive, Type}\n\nexport trait Gen {\n    static fn derive(t: Type) -> Directive { Directive { name: t.name } }\n}\n\nexport trait Val {\n    static fn derive(n: int) -> Directive { Directive { name: \"v\" } }\n}\n"
+
+/// The code `said` a call reaches, its tool saying nothing of what else it reached; none where none is said.
+fn code_said(said: string?) -> AvraToolCode? {
+    let code? = said else { return null }
+    AvraToolCode { code: code }
+}
+
+/// What the stub runner makes of any annotated item: one method of `T`.
+fn made(_a: AvraGeneratorAsk) -> AvraGenerated { made_answer() }
+
+/// A generator's answer of the texts `texts`, no runs among them.
+fn texts_made(texts: List<string>) -> AvraGenerated { AvraGenerated.Made(texts.map((t) -> AvraMade { text: t })) }
+
+fn made_answer() -> AvraGenerated { AvraGenerated.Made([AvraMade { text: "impl T {\n    fn n() -> int { self.k + 1 }\n}\n" }]) }
+
+/// What the stub runner makes of any annotated item: one static fn of `T`.
+fn made_static(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made([AvraMade { text: "impl T {\n    static fn s() -> int { 1 }\n}\n" }]) }
+
+/// A generator package declaring a trait wearing `@composes`, over an empty record.
+const COMPOSING_GEN: string = "use @std.meta.{Directive, Type}\n\nexport type Empty = {}\n\nexport fn composes(_t: Type, _c: Type) {}\n\n@composes(Empty)\nexport trait Configured {\n    static fn derive(t: Type) -> Directive { Directive { name: t.name } }\n}\n"
+
+/// `@std.meta`, `@q.gen` written as `gen` and `app` listed in the engine here, `app`'s entry written as `main` and its
+/// annotated type as `t`.
+fn listed(main: string, gen: string = GEN_TEXT, t: string = T_TEXT) {
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), gen)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/t.av"), t)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/other.av"), OTHER_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), main)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    GEN.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/other.av", "src/t.av"] })
+}
+
+/// How many times `act` asked a generator, said.
+fn generators_asked(act: fn()) -> string {
+    let before = ctx.engine.worked().length
+    act()
+    "${ctx.engine.worked().drop(before).filter(it.ends_with(":AvraGeneratorAsk.answered")).length} asked"
+}
+
+/// What the generator asked of the type `T<i>` makes: one fn named for it.
+fn named(a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made([AvraMade { text: "fn of_${a.site.split("type ")[1].split(" ")[0]}() -> int { 1 }\n" }]) }
+
+/// The argument the generator of `T` is asked with where its annotation names the const `word`, its file declaring `consts`
+/// and the file beside it `beside`.
+fn handed(consts: string, word: string, beside: string = "") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let heard: Cell<List<string>> = Cell.new([])
+    ctx generating = per_ask(
+        (a) -> {
+            heard.set(a.arguments)
+            made(a)
+        },
+    )
+    listed(
+        MAIN_TEXT,
+        t: "use @q.gen.{gen}\nuse other.{OTHER}\n\n${consts}\n@gen(${word})\nexport type T = { k: int }\n",
+    )
+    ctx.engine
+        .buffered(EnginePlace.Package("app").at("src/other.av"), "export const OTHER: int = 41\n${beside}")
+    APP.made_ahead([AvraPart.Package])
+    heard.get().join(", ")
+}
+
+/// What reads what its generators made, where the faces and the definitions of a companion of `n` items are asked.
+fn made_read_by(n: int) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(named)
+    let types = (0..n).map((i) -> "@gen\nexport type T${i} = { k: int }\n").join("\n")
+    listed("", t: "use @q.gen.{gen}\n\n${types}")
+    let companion = AvraSourceFile.Made("src/t.av", AvraModulePath { package: "@q.gen", path: [] })
+    let faces = APP.item_faces(companion).length
+    let definitions = APP.item_definitions(companion).length
+    let readers = ctx.engine
+        .done
+        .get()
+        .filter(it.question.query.ends_with("AvraPackage.made"))
+        .flat_map((q) -> ctx.engine.read_by(q))
+        .map(it.question.query.split(".").last()!)
+    "${faces} faces, ${definitions} definitions: ${readers.join(" ")}"
+}
+
+spec "generated — a declaring annotation's items" {
+    then "a generator renamed in its package is an ask no generator reads, its package standing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let heard: Cell<List<string>> = Cell.new([])
+        ctx generating = per_ask(
+            (a) -> {
+                heard.set(heard.get().concat(["${a.name} ${a.generator_read} ${a.package_stands} ${a.answer == null}"]))
+                made(a)
+            },
+        )
+        listed(T_TEXT, gen: GEN_TEXT.replace("fn gen(", "fn gen2("))
+        let _ = APP.program("src/main.av")
+        same(heard.get().distinct().join(" / "), "gen false true true")
+    }
+    then "a generator whose package is gone is an ask no generator reads, its package not standing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let heard: Cell<List<string>> = Cell.new([])
+        ctx generating = per_ask(
+            (a) -> {
+                heard.set(heard.get().concat(["${a.name} ${a.generator_read} ${a.package_stands} ${a.answer == null}"]))
+                made(a)
+            },
+        )
+        listed(T_TEXT)
+        GEN.list(AvraSources { root: "src", paths: [] })
+        let _ = APP.program("src/main.av")
+        same(heard.get().distinct().join(" / "), "gen false false true")
+    }
+    then "an annotated item is held to the gate in what it writes" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((_a) -> AvraGenerated.Made([]))
+        listed(
+            "use t.{f}\n\nlet v = f()\n",
+            gen: FN_GEN_TEXT,
+            t: "use @q.gen.{gen}\n\n@gen\nexport fn f() -> int { y }\n\nexport type T = { k: int }\n",
+        )
+        same(
+            units_shown(APP.program("src/main.av")),
+            " — `y` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+    then "a component with a body asks its @composes trait's derive, and its static fn is called on its name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "impl Shop {\n    static fn load() -> int { 1 }\n}\n" }]),
+        )
+        listed(
+            "let okay = 1\n",
+            gen: COMPOSING_GEN,
+            t: "use @q.gen.{Configured, Empty}\n\nexport type T = { k: int }\n\ncomponent Shop {\n    name: string = \"a\"\n    let x = 1\n}\n\nlet v = Shop.load()\n",
+        )
+        same(units_shown(APP.program("src/t.av")), "Shop@app/::load — ")
+    }
+    then "a component with a body whose file names no @composes trait asks the one a file of its module reaches" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "impl Shop {\n    static fn load() -> int { 1 }\n}\n" }]),
+        )
+        listed(
+            "use @q.gen.{Configured, Empty}\n\ncomponent Hub {\n    name: string = \"h\"\n}\n",
+            gen: COMPOSING_GEN,
+            t: "export type T = { k: int }\n\ncomponent Shop {\n    name: string = \"a\"\n    let x = 1\n}\n\nlet v = Shop.load()\n",
+        )
+        same(units_shown(APP.program("src/t.av")), "Shop@app/::load — ")
+    }
+    then "a component whose file declares its own type named like the @composes trait still asks its derive" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "impl Shop {\n    static fn load() -> int { 1 }\n}\n" }]),
+        )
+        listed(
+            "let okay = 1\n",
+            gen: COMPOSING_GEN,
+            t: "use @q.gen.{Empty}\n\nexport type Configured = { k: int }\n\nexport type T = { k: int }\n\ncomponent Shop {\n    name: string = \"a\"\n    let x = 1\n}\n\nlet v = Shop.load()\n",
+        )
+        same(units_shown(APP.program("src/t.av")), "Shop@app/::load — ")
+    }
+    then "a package that reaches no @composes trait walks no file for one, and one that reaches one does" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed("let v = 1\n")
+        let none = APP.composes_reached()
+        listed("let v = 1\n", gen: COMPOSING_GEN, t: "use @q.gen.{Configured}\n\nexport type T = { k: int }\n")
+        same("${none} ${APP.composes_reached()}", "false true")
+    }
+    then "a static fn the generator makes is called on the type's name, as a written one is" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made_static)
+        listed("use t.{T}\n\nlet v = T.s()\n")
+        same(units_shown(APP.program("src/main.av")), "T@app/::s — ")
+    }
+    then "a static an impl declares takes the default the seat of its trait in another package gives" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made_static)
+        listed(
+            "use t.{T}\n\nlet v = T.s(1)\n",
+            gen: "export trait Tr {\n    static fn s(a: int, b: int = 2) -> int\n}\n",
+            t: "use @q.gen.{Tr}\n\nexport type T = { k: int }\n\nimpl Tr for T {\n    static fn s(a: int, b: int) -> int { a + b }\n}\n",
+        )
+        same(units_shown(APP.program("src/main.av")), "Tr@@q.gen/::s~default1 T@app/::s — ")
+    }
+    then "a default an impl alone writes is its own, the trait in a package its caller does not name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made_static)
+        listed(
+            "use t.{T}\n\nlet v = T.s(1)\n",
+            gen: "export trait Tr {\n    static fn s(a: int, b: int) -> int\n}\n",
+            t: "use @q.gen.{Tr}\n\nexport type T = { k: int }\n\nimpl Tr for T {\n    static fn s(a: int, b: int = 2) -> int { a + b }\n}\n",
+        )
+        same(units_shown(APP.program("src/main.av")), "T@app/::s~default1 T@app/::s — ")
+    }
+    then "a static of an impl of another package's trait is called with every seat" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made_static)
+        listed(
+            "use t.{T}\n\nlet v = T.s(1, 3)\n",
+            gen: "export trait Tr {\n    static fn s(a: int, b: int = 2) -> int\n}\n",
+            t: "use @q.gen.{Tr}\n\nexport type T = { k: int }\n\nimpl Tr for T {\n    static fn s(a: int, b: int) -> int { a + b }\n}\n",
+        )
+        same(units_shown(APP.program("src/main.av")), "T@app/::s — ")
+    }
+    then "an impl's static wears the seats of the trait it fills, another package's" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made_static)
+        listed(
+            "let v = 1\n",
+            gen: "export trait Tr {\n    static fn s(a: int, b: int = 2) -> int\n}\n",
+            t: "use @q.gen.{Tr}\n\nexport type T = { k: int }\n\nimpl Tr for T {\n    static fn s(a: int, b: int) -> int { a + b }\n}\n\nlet w = T.s(1)\n",
+        )
+        let t = AvraSourceFile.Written("src/t.av")
+        let types = APP.own_types(t)
+        same(
+            [m.scheme.ty.spelled() for h, by in types.members if h.name() == "T" for m in by.get("s") ?? []]
+                .join("|"),
+            "fn<T, int, =<int>, int>",
+        )
+    }
+    then "a static an impl declares takes its trait's default, the trait in the same package, linked" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made_static)
+        listed(
+            "use t.{T}\n\nlet v = T.s(1)\n",
+            t: "export trait Tr {\n    static fn s(a: int, b: int = 2) -> int\n}\n\nexport type T = { k: int }\n\nimpl Tr for T {\n    static fn s(a: int, b: int) -> int { a + b }\n}\n",
+        )
+        same(units_shown(APP.program("src/main.av")), "Tr@app/::s~default1 T@app/::s — ")
+    }
+    then "a static an impl declares takes its trait's default, called in the impl's own file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made_static)
+        listed(
+            "let v = 1\n",
+            gen: "export trait Tr {\n    static fn s(a: int, b: int = 2) -> int\n}\n",
+            t: "use @q.gen.{Tr}\n\nexport type T = { k: int }\n\nimpl Tr for T {\n    static fn s(a: int, b: int) -> int { a + b }\n}\n\nlet w = T.s(1)\n",
+        )
+        same(units_shown(APP.program("src/t.av")), "Tr@@q.gen/::s~default1 T@app/::s — ")
+    }
+    then "a static fn the generator makes is called on the type's name in the file that annotates the type" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made_static)
+        listed(
+            "let v = T.s()\n",
+            t: "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int }\n\nlet w = T.s()\n",
+        )
+        same(units_shown(APP.program("src/t.av")), "T@app/::s — ")
+    }
+    then "a method the generator makes is called like a written one, from two consumers" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(MAIN_TEXT)
+        all_of(
+            [
+                same(units_shown(APP.program("src/main.av")), "T@app/::n — "),
+                same(units_shown(APP.program("src/other.av")), "T@app/::n — "),
+            ],
+        )
+    }
+    then "the generator is asked once over two consumers" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        same(
+            generators_asked(
+                () -> {
+                    listed(MAIN_TEXT)
+                    let _ = APP.program("src/main.av")
+                    let _ = APP.program("src/other.av")
+                },
+            ),
+            "1 asked",
+        )
+    }
+    then "a guard, passing with or without a companion: an edit to a consumer asks no generator again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(MAIN_TEXT)
+        let _ = APP.program("src/main.av")
+        same(
+            generators_asked(
+                () -> {
+                    listed(MAIN_TEXT.replace("k: 1", "k: 3"))
+                    let _ = APP.program("src/main.av")
+                },
+            ),
+            "0 asked",
+        )
+    }
+    then "a body edited beside a companion judges no law again, and reads the companion as it stands" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        let body = (n: int) -> "${OTHER_TEXT}\nfn beside() -> int { ${n} }\n"
+        listed(MAIN_TEXT)
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/other.av"), body(1))
+        let _ = APP.checked()
+        let before = ctx.engine.worked().length
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/other.av"), body(2))
+        let _ = APP.checked()
+        let again = ctx.engine.worked().drop(before).map(it.split(".").last()!)
+        same(
+            "laws ${again.filter(it == "package_said").length}, surfaces ${again.filter(it == "surface").length}",
+            "laws 0, surfaces 1",
+        )
+    }
+    then "a companion's text is made once, however many of its items are read" {
+        all_of(
+            [
+                same(made_read_by(4), "4 faces, 4 definitions: made_from"),
+                same(made_read_by(8), "8 faces, 8 definitions: made_from"),
+            ],
+        )
+    }
+    then "an edit to the generator's package asks it again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(MAIN_TEXT)
+        let _ = APP.program("src/main.av")
+        same(
+            generators_asked(
+                () -> {
+                    listed(MAIN_TEXT, GEN_TEXT.replace("t.name", "t.name + \"\""))
+                    let _ = APP.program("src/main.av")
+                },
+            ),
+            "1 asked",
+        )
+    }
+    then "a trait the annotation names generates by the `derive` it declares on itself, called on the trait" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let heard: Cell<List<string>> = Cell.new([])
+        ctx generating = per_ask(
+            (a) -> {
+                heard.set(heard.get().concat([a.call.spelled(a.name)]))
+                made(a)
+            },
+        )
+        listed(MAIN_TEXT, TRAIT_GEN_TEXT, T_TRAIT_TEXT)
+        let _ = APP.program("src/main.av")
+        same(heard.get().join(" "), "Gen.derive")
+    }
+    then "`@derive(Gen)` asks the `derive` the trait it names declares, as `@Gen` does" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let heard: Cell<List<string>> = Cell.new([])
+        ctx generating = per_ask(
+            (a) -> {
+                heard.set(heard.get().concat([a.call.spelled(a.name)]))
+                made(a)
+            },
+        )
+        listed(
+            MAIN_TEXT,
+            TRAIT_GEN_TEXT,
+            "use @q.gen.{Gen}\n\n@derive(Gen)\nexport type T = { k: int }\n",
+        )
+        let _ = APP.program("src/main.av")
+        same(heard.get().join(" "), "Gen.derive")
+    }
+    then "a trait derive taking a declaration is no rule; one taking a value is" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(
+            MAIN_TEXT,
+            BOTH_TRAIT_GEN_TEXT,
+            "use @q.gen.{Gen, Val}\n\n@Gen\nexport type T = { k: int }\n\n@Val\nexport type V = { k: int }\n",
+        )
+        let rules = [a for a in APP.whole_asks(AvraSourceFile.Written("src/t.av"))]
+            .map((a) -> "${a.name}:${a.rules.length}")
+        same(rules.join(" "), "Gen:0 Val:1")
+    }
+    then "a guard, passing with or without a companion: with no runner, nothing is made and nothing is said" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        listed(MAIN_TEXT)
+        same(APP.refused().map(it.voice.said).join(" / "), "")
+    }
+    then "a generator is handed each type its site reaches through a field, and no other" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (a) -> AvraGenerated.Failed(a.reach.types().map(it.sited()!.text).join(" | ")),
+        )
+        listed(
+            MAIN_TEXT,
+            t: "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int, u: U }\n\ntype U = { n: int }\n\ntype V = { m: int }\n",
+        )
+        same(
+            APP.refused().map(it.voice.said).join(" / "),
+            "@gen\nexport type T = { k: int, u: U } | type U = { n: int }",
+        )
+    }
+    then "a generator on a component is handed the record types its fields name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (a) -> AvraGenerated.Failed(a.reach.types().map(it.sited()!.text).join(" | ")),
+        )
+        listed(
+            MAIN_TEXT,
+            t: "use @q.gen.{gen}\n\n@gen\ncomponent C {\n    u: U = U {}\n}\n\ntype U = { n: int }\n",
+        )
+        same(
+            APP.refused().map(it.voice.said).join(" / "),
+            "@gen\ncomponent C {\n    u: U = U {}\n} | type U = { n: int }",
+        )
+    }
+    then "a type the generator makes is laid out where a module that imports it lowers it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "export type Made = { k: int, j: int }\n" }]),
+        )
+        listed(
+            "use t.{Made}\n\nfn f(m: Made) -> int { m.k + m.j }\n\nlet v = f(Made { k: 1, j: 2 })\n",
+        )
+        same(APP.program("src/main.av").refused.map(it.voice.said).join(" / "), "")
+    }
+    then "a dependency's generator that could not run is said in the program that reaches it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((_a) -> AvraGenerated.Failed("boom"))
+        listed(
+            "use @q.gen.{one}\n\nlet g = one()\n",
+            gen: GEN_TEXT + "\n@gen\nexport type G = { k: int }\n\nexport fn one() -> int { 1 }\n",
+        )
+        same("${APP.program("src/main.av").refused.filter(it.voice.said == "boom").length}", "1")
+    }
+    then "an instance asks its component's `declares`, and what that makes is read like a written item" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (a) -> if a.call == AvraGeneratorCall.Member("declares") { AvraGenerated.Made([AvraMade { text: "export type V = { at: int }\n" }]) } else { AvraGenerated.Unrun },
+        )
+        listed(
+            "use t.{V}\n\nlet v = V { at: 1 }\nlet n = v.at\n",
+            gen: "use @std.meta.{Directive, Named}\n\nexport component maker {\n    word: string = \"\"\n    fn declares(site: Named) -> List<Directive> { [] }\n}\n",
+            t: "use @q.gen.{maker}\n\nexport type T = { k: int }\n\nexport maker M { word: \"m\" }\n",
+        )
+        same(APP.program("src/main.av").refused.map(it.voice.said).join(" / "), "")
+    }
+    then "an unexported named instance asks its component's `declares` too" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (a) -> if a.call == AvraGeneratorCall.Member("declares") { AvraGenerated.Made([AvraMade { text: "export type V = { at: int }\n" }]) } else { AvraGenerated.Unrun },
+        )
+        listed(
+            "use t.{V}\n\nlet v = V { at: 1 }\nlet n = v.at\n",
+            gen: "use @std.meta.{Directive, Named}\n\nexport component maker {\n    word: string = \"\"\n    fn declares(site: Named) -> List<Directive> { [] }\n}\n",
+            t: "use @q.gen.{maker}\n\nexport type T = { k: int }\n\nmaker M { word: \"m\" }\n",
+        )
+        same(APP.program("src/main.av").refused.map(it.voice.said).join(" / "), "")
+    }
+    then "an instance of a component with no `declares` asks nothing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((a) -> AvraGenerated.Failed("asked ${a.call.spelled(a.name)}"))
+        listed(
+            "use t.{M}\n\nlet w = M.word\n",
+            gen: "export component plain {\n    word: string = \"\"\n}\n",
+            t: "use @q.gen.{plain}\n\nexport type T = { k: int }\n\nexport plain M { word: \"m\" }\n",
+        )
+        same(APP.program("src/main.av").refused.map(it.voice.said).join(" / "), "")
+    }
+    then "what a generator makes reads the names its module imports, as a quote there reads them" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> texts_made(["impl T {\n    fn ty() -> Type { Type { name: \"x\" } }\n}\n"]),
+        )
+        listed("use t.{T}\n\nlet n = T { k: 1 }.ty().name\n")
+        same(APP.program("src/main.av").refused.map(it.voice.said).join(" / "), "")
+    }
+    then "a type what a generator makes names and nothing it reads declares is refused where it is named" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> texts_made(["impl T {\n    fn lv() -> Nowhere<int> { Nowhere { v: self.k } }\n}\n"]),
+        )
+        listed("use t.{T}\n\nlet n = T { k: 1 }.lv()\n")
+        same(
+            APP.program("src/main.av").refused.map(it.voice.said).distinct().join(" / "),
+            "`Nowhere` names no type — no declaration this program reads declares it",
+        )
+    }
+    then "a name what a generator makes reads and nothing declares is refused there, as in a written file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "impl T {\n    fn lv() -> int { nowhere(self.k) }\n}\n" }]),
+        )
+        listed("use t.{T}\n\nlet n = T { k: 1 }.lv()\n")
+        same(
+            APP.program("src/main.av").refused.map(it.voice.said).distinct().join(" / "),
+            "`nowhere` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+    then "a type a written file names and nothing it reads declares is refused where it is named, as there" {
+        same(
+            prelude_built("fn f(x: Nowhere) -> int { 1 }\n\nlet v = f(2)\n")
+                .refused
+                .map(it.voice.said)
+                .distinct()
+                .join(" / "),
+            "`Nowhere` is not defined — nothing in scope declares it, and no `use` brings it",
+        )
+    }
+    then "what a generator makes reads its module's directory, as a quote there reads it: one type wherever it is read" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> texts_made(["impl T {\n    fn lv() -> Live<int> { Live { v: self.k } }\n}\n"]),
+        )
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+        ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/marks.av"), GEN_TEXT)
+        ctx.engine
+            .buffered(EnginePlace.Package("@q.gen").at("src/live.av"), "export type Live<T> = { v: T }\n")
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/t.av"),
+                "use @q.gen.marks.{gen}\n\n@gen\nexport type T = { k: int }\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/main.av"),
+                "use t.{T}\nuse @q.gen.live.{Live}\n\nfn took(l: Live<int>) -> int { l.v }\n\nlet n = took(T { k: 1 }.lv())\n",
+            )
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        GEN.list(AvraSources { root: "src", paths: ["src/live.av", "src/marks.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/t.av"] })
+        same(APP.program("src/main.av").refused.map(it.voice.said).join(" / "), "")
+    }
+    then "a tool imports a generator declared beside its site, no `use` naming it, from the module declaring it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((a) -> AvraGenerated.Failed(tool_entry(a, "/answers") ?? "-"))
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/m/g.av"), GEN_TEXT)
+        ctx.engine
+            .buffered(EnginePlace.Package("app").at("src/m/t.av"), "@gen\nexport type T = { k: int }\n")
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+        same(
+            "${APP.refused().map(it.voice.said).join("").contains("use @site.app.m.g.{gen as g0}")}",
+            "true",
+        )
+    }
+    then "a site's literal names the module it is declared in, as `@std.meta` names one, and so does each type it reaches" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((a) -> AvraGenerated.Failed(tool_entry(a, "/answers") ?? "-"))
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/m/g.av"), GEN_TEXT)
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/m/t.av"),
+                "@gen\nexport type T = { k: int, u: U }\n\ntype U = { n: int }\n",
+            )
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+        same(
+            "${APP.refused().map(it.voice.said).join("").split("module: \"app.m\"").length - 1}",
+            "3",
+        )
+    }
+    then "a site's literal stands in its file: what names what its generator makes of it apart from another file's" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((a) -> AvraGenerated.Failed(tool_entry(a, "/answers") ?? "-"))
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/m/g.av"), GEN_TEXT)
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/m/t.av"),
+                "@gen\nexport type T = { k: int, u: U }\n\ntype U = { n: int }\n",
+            )
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+        same(
+            "${APP.refused().map(it.voice.said).join("").split("variants: [], at: Loc { file: \"app/src/m/t.av\", lo: 5, hi: 37 }").length - 1}",
+            "1",
+        )
+    }
+    then "one item's text in two files of one directory is two asks, each site standing in its own file" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((a) -> AvraGenerated.Failed(tool_entry(a, "/answers") ?? "-"))
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/m/g.av"), GEN_TEXT)
+        ctx.engine
+            .buffered(EnginePlace.Package("app").at("src/m/a.av"), "@gen\ntype T = { k: int }\n")
+        ctx.engine
+            .buffered(EnginePlace.Package("app").at("src/m/b.av"), "@gen\ntype T = { k: int }\n")
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/m/a.av", "src/m/b.av", "src/m/g.av"] })
+        let said = APP.refused().map(it.voice.said).join("")
+        same(
+            ["a", "b"]
+                .map(
+                    (f) -> "${said.split("variants: [], at: Loc { file: \"app/src/m/${f}.av\"").length - 1}",
+                )
+                .join(" "),
+            "1 1",
+        )
+    }
+    then "a tool calls the generator with the annotation's own arguments after the site, as written" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((a) -> AvraGenerated.Failed(tool_entry(a, "/answers") ?? "-"))
+        listed(
+            MAIN_TEXT,
+            gen: "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type, word: string) -> Directive { Directive { name: t.name + word } }\n",
+            t: "use @q.gen.{gen}\n\n@gen(\"w\")\nexport type T = { k: int }\n",
+        )
+        same("${APP.refused().map(it.voice.said).join("").contains(", \"w\")")}", "true")
+    }
+    then "an argument naming a const is handed on as the literal the const is written as, its own file's or an imported one's" {
+        same(
+            [
+                handed("const NAMED: string = \"a b\"\n", "NAMED"),
+                handed("const LEAST: int = -3\n", "LEAST"),
+                handed("const MANY = [\"a\", \"b\"]\n", "MANY"),
+                handed("", "OTHER"),
+            ]
+                .join(" "),
+            "\"a b\" -3 [\"a\", \"b\"] 41",
+        )
+    }
+    then "one naming a const two files of the module each keep private is its own file's" {
+        same(handed("const KEPT: int = 3\n", "KEPT", beside: "const KEPT: int = 5\n"), "3")
+    }
+    then "one naming a const that is worked out is handed on as written" {
+        same(
+            [
+                handed("const HOLED = \"a\${1}\"\n", "HOLED"),
+                handed("const SUMMED = 1 + 2\n", "SUMMED"),
+                handed("const SHAPED = R { a: 1 }\n", "SHAPED"),
+            ]
+                .join(" "),
+            "HOLED SUMMED SHAPED",
+        )
+    }
+    then "one naming a const made of another of its file asks nothing of what the file's generators make, and what they make is read" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let heard: Cell<List<string>> = Cell.new([])
+        ctx generating = per_ask(
+            (a) -> {
+                heard.set(a.arguments)
+                made(a)
+            },
+        )
+        listed(
+            MAIN_TEXT,
+            gen: "use @std.meta.{Directive, Type}\n\nexport type R = { a: int, b: int }\n\nexport fn gen(t: Type, r: R) -> Directive { Directive { name: t.name } }\n",
+            t: "use @q.gen.{R, gen}\n\nconst base: R = R { a: 1, b: 2 }\nconst held: R = base with { b: 3 }\n\n@gen(held)\nexport type T = { k: int }\n\nexport fn read() -> int { T { k: held.b }.n() }\n",
+        )
+        same("${APP.refused().map(it.voice.said).join(" ")} | ${heard.get().join(", ")}", " | held")
+    }
+    then "an argument naming a declaration of its file is handed on as that declaration, as a generator reads it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((a) -> AvraGenerated.Failed(tool_entry(a, "/answers") ?? "-"))
+        listed(
+            MAIN_TEXT,
+            gen: "use @std.meta.{Directive, Fn, Type}\n\nexport fn gen(t: Type, lister: Fn) -> Directive { Directive { name: t.name } }\n",
+            t: "use @q.gen.{gen}\n\nfn lister() -> int { 1 }\n\n@gen(lister)\nexport type T = { k: int }\n",
+        )
+        same(
+            "${APP.refused().map(it.voice.said).join("").contains(", Fn { name: \"lister\"")}",
+            "true",
+        )
+    }
+    then "a site's annotations carry the identity of the fn each names — as a mark and an annotation, in the site and in the type it reaches, never another module's fn of that name — and its tool is handed each fn" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((a) -> AvraGenerated.Failed(tool_entry(a, "/answers") ?? "-"))
+        listed(
+            MAIN_TEXT,
+            gen: "use @std.meta.{Directive, Named, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn tag(_d: Named) -> Directive { Directive { name: \"\" } }\n",
+            t: "use @q.gen.{gen, tag}\n\n@gen\nexport type T = { @tag k: int }\n",
+        )
+        let said = APP.refused().map(it.voice.said).join("")
+        let own = AvraSymbol { head: avra_head("tag", GEN.name, ""), package: GEN.name }
+            .identity()
+            .spelled()
+        let elsewhere = AvraSymbol { head: avra_head("tag", APP.name, ""), package: APP.name }
+            .identity()
+            .spelled()
+        same(
+            "${said.split("key: \"${own}\"").length - 1} ${said.split(elsewhere).length - 1} ${said.contains("avra_fns_given([\"${own}\"") || said.contains(", \"${own}\"]")} ${said.contains("Fn { name: \"tag\"")}",
+            "4 0 true true",
+        )
+    }
+    then "a generator that could not run is said at the item it marks, in its own words" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((_a) -> AvraGenerated.Failed("`@gen` did not run: a trap"))
+        listed(MAIN_TEXT)
+        same(APP.refused().map(it.voice.said).join(" / "), "`@gen` did not run: a trap")
+    }
+    then "a mistake beside a refused declaration is held back and counted on the last line" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> texts_made(
+                ["fn f() -> int { 2 }\nimpl T {\n    fn lv() -> Nowhere<int> { Nowhere { v: self.k } }\n}\n"],
+            ),
+        )
+        listed(
+            "use t.{f, T}\n\nlet a = T { k: 1 }.lv()\nlet v = f()\n",
+            gen: FN_GEN_TEXT,
+            t: "use @q.gen.{gen}\n\nexport type T = { k: int }\n\n@gen\nexport fn f() -> int { 1 }\n",
+        )
+        let built = APP.program("src/main.av")
+        let refused = APP.program_refused("src/main.av")
+        same(
+            "${built.refused.map(it.voice.said).join(" / ")} | ${built.held} | ${refused.last()!}",
+            "`@q.gen` makes `f` here, and this file declares it too — a name a generator makes is a declaration, and a module holds one of a name | 1 | 1 more held back, because a refusal above already says why",
+        )
+    }
+}
+
+spec "generated — a member a generator makes beside a written one of its name" {
+    then "is refused where the package is checked, at the item asking for it, both named" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(MAIN_TEXT, t: T_TEXT + "\nimpl T {\n    fn n() -> int { 2 }\n}\n")
+        same(
+            APP.checked().map((s) -> "${s.span.from} ${s.voice.said}").join(" / "),
+            "18 `T.n` is declared twice — what `@q.gen` makes of `src/t.av` declares it already; a type's member is one fn for each instance it reaches",
+        )
+    }
+    then "stands where the written one is another's: a method of another name, or of another type" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(MAIN_TEXT, t: T_TEXT + "\nimpl T {\n    fn m() -> int { 2 }\n}\n\ntype U = { k: int }\n\nimpl U {\n    fn n() -> int { 3 }\n}\n")
+        same(APP.checked().map(it.voice.said).join(" / "), "")
+    }
+}
+
+/// The voices a method written `was` earns where its generator wraps it in one written `made`.
+fn recalled(was: string, made: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(
+        (_a) -> AvraGenerated.Made([AvraMade { text: "@wraps\n${made} m() -> int { 1 }\n" }]),
+    )
+    listed(
+        "let v = 1\n",
+        gen: FN_GEN_TEXT,
+        t: "use @q.gen.{gen}\n\nexport type T = { k: int }\n\nimpl T {\n    @gen\n    ${was} m() -> int { 1 }\n}\n",
+    )
+    APP.refused().map((r) -> r.voice.kind?.word ?? r.voice.said).join(", ")
+}
+
+spec "generated — a fn a derive wraps" {
+    then "the wrapper takes the written name, exported as it was, and the written body is filed past a `\$`" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "@wraps\nfn f() -> int { f\$body() + 1 }\n" }]),
+        )
+        listed(
+            "use t.{f}\n\nlet v = f()\n",
+            gen: FN_GEN_TEXT,
+            t: "use @q.gen.{gen}\n\nexport type T = { k: int }\n\n@gen\nexport fn f() -> int { 1 }\n",
+        )
+        same(units_shown(APP.program("src/main.av")), "f@app/ f\$body@app/ — ")
+    }
+    then "a private fn wrapped is called by its file through the wrapper" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "@wraps\nfn f() -> int { f\$body() + 1 }\n" }]),
+        )
+        listed(
+            "use t.{g}\n\nlet v = g()\n",
+            gen: FN_GEN_TEXT,
+            t: "use @q.gen.{gen}\n\nexport type T = { k: int }\n\n@gen\nfn f() -> int { 1 }\n\nexport fn g() -> int { f() }\n",
+        )
+        same(units_shown(APP.program("src/main.av")), "g@app/ f@app/ f\$body@app/ — ")
+    }
+    then "a private fn wrapped, a sibling keeping one of its name apart, is its own file's through the wrapper" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "@wraps\nfn f() -> int { f\$body() + 1 }\n" }]),
+        )
+        listed(
+            "use t.{g}\n\nfn f(s: string) -> string { s }\n\nlet v = g()\n",
+            gen: FN_GEN_TEXT,
+            t: "use @q.gen.{gen}\n\nexport type T = { k: int }\n\n@gen\nfn f() -> int { 1 }\n\nexport fn g() -> int { f() }\n",
+        )
+        same(units_shown(APP.program("src/main.av")), "g@app/ f@app//src/t.av f\$body@app/ — ")
+    }
+    then "a fn of the written name the companion does not mark `@wraps` moves nothing aside" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask((_a) -> AvraGenerated.Made([AvraMade { text: "fn f() -> int { 2 }\n" }]))
+        listed(
+            "use t.{f}\n\nlet v = f()\n",
+            gen: FN_GEN_TEXT,
+            t: "use @q.gen.{gen}\n\nexport type T = { k: int }\n\n@gen\nexport fn f() -> int { 1 }\n",
+        )
+        same(
+            units_shown(APP.program("src/main.av")),
+            "f@app/ — `@q.gen` makes `f` here, and this file declares it too — a name a generator makes is a declaration, and a module holds one of a name",
+        )
+    }
+    then "a method a derive wraps is wrapped by a method of its owner, its written body filed past a `\$`" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "@wraps\nfn m() -> int { self.m\$body() + 1 }\n" }]),
+        )
+        listed(
+            "use t.{T}\n\nlet v = T { k: 1 }.m()\n",
+            gen: FN_GEN_TEXT,
+            t: "use @q.gen.{gen}\n\nexport type T = { k: int }\n\nimpl T {\n    @gen\n    fn m() -> int { self.k }\n}\n",
+        )
+        same(units_shown(APP.program("src/main.av")), "T@app/::m T@app/::m\$body — ")
+    }
+    then "a method and its wrapper are each called as the other is" {
+        let ways = ["fn", "mut fn", "static fn"]
+        same(
+            ["${was} by ${made}: ${recalled(was, made)}" for was in ways for made in ways if recalled(was, made) != ""]
+                .join("\n"),
+            "fn by mut fn: annotations.wrap_recalled\nfn by static fn: annotations.wrap_recalled\nmut fn by fn: annotations.wrap_recalled\nmut fn by static fn: annotations.wrap_recalled\nstatic fn by fn: annotations.wrap_recalled\nstatic fn by mut fn: annotations.wrap_recalled",
+        )
+    }
+    then "a wrapping directive's text marks its wrapper `@wraps`" {
+        same(
+            Directive {
+                twin: "",
+                name: "f",
+                at: null,
+                source: Decls { node: Node.Name("fn f() {}") },
+                wraps: true,
+            }
+                .text(),
+            "@wraps\nfn f() {}",
+        )
+    }
+}
+
+/// `@std.meta` as a quote reads it: a template, and the declarations it answers.
+const QUOTE_META: string = "export enum Node {\n    Template(file: string, at: int, parts: List<string>, fills: List<Node>, definition: string?)\n    Name(text: string)\n    Int(v: int)\n}\n\nexport type Decls = { node: Node }\n\nexport enum HoleSeat {\n    Expression\n    Name\n}\n\nexport fn fills(.._seats: List<HoleSeat>) {}\n\n@fills(HoleSeat.Expression)\nexport fn int_node(v: int) -> Node { Node.Int(v) }\n"
+
+/// What the quote holds, as written between its braces.
+const QUOTED: string = " impl T { fn n() -> int { 1 } } "
+
+/// A generator answering one quote of declarations.
+const QUOTING: string = "use @std.meta.{Decls}\n\nexport fn gen() -> Decls { quote {${QUOTED}} }\n"
+
+/// The program asking the generator, built.
+fn quoted() -> AvraBuilt {
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), QUOTE_META)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), QUOTING)
+    ctx.engine
+        .buffered(EnginePlace.Package("@q.gen").at("src/main.av"), "use gen.{gen}\n\nlet d = gen()\n")
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    GEN.list(AvraSources { root: "src", paths: ["src/gen.av", "src/main.av"] })
+    GEN.program("src/main.av")
+}
+
+/// The constants the generator's unit holds, when the program asking it is built: each text, then each number.
+fn quoted_constants() -> List<string> {
+    let b = quoted()
+    let unit? = b.units.find(it.symbol.spelled() == "gen@@q.gen/") else { return ["no unit: ${units_shown(b)}"] }
+    [c for i in unit.ins for c in [constant_of(i)] if c != null]
+        .map(it!)
+        .concat(b.refused.map(it.voice.said))
+}
+
+/// The constant `i` makes, spelled: none where it makes none.
+fn constant_of(i: Ins) -> string? {
+    match i { .ConstStr(_, s) -> s, .ConstInt(_, n) -> "${n}", rest -> null }
+}
+
+spec "generated — a quote of declarations" {
+    then "is a template of its body's text, homed at the declaration it is written in" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let c = quoted_constants()
+        let at = QUOTING.index_of("{${QUOTED}}") + 1 - QUOTING.index_of("export fn gen")
+        same(
+            "${c.contains("@q.gen/src/gen.av")} ${c.contains(QUOTED)} ${c.contains("gen")} ${c.contains("${at}")}",
+            "true true true true",
+        )
+    }
+    then "makes its `Decls` over the template, refusing nothing" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(quoted().refused.map(it.voice.said).join(" / "), "")
+    }
+}
+
+/// A generator answering a quote of declarations with a hole of `kind` in it.
+fn holed(kind: string) -> string {
+    "use @std.meta.{Decls}\n\nexport fn gen(n: ${kind}) -> Decls { quote { impl T { fn n() -> int { \${n} } } } }\n"
+}
+
+/// The program asking a generator whose quote holds a hole of `kind`, given `arg`, built: what it refuses, then each fn its
+/// generator's unit calls.
+fn holed_built(kind: string, arg: string) -> string {
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), QUOTE_META)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), holed(kind))
+    ctx.engine
+        .buffered(EnginePlace.Package("@q.gen").at("src/main.av"), "use gen.{gen}\n\nlet d = gen(${arg})\n")
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    GEN.list(AvraSources { root: "src", paths: ["src/gen.av", "src/main.av"] })
+    let b = GEN.program("src/main.av")
+    let calls = [c for u in b.units if u.symbol.spelled() == "gen@@q.gen/" for i in u.ins for c in [called_of(i)] if c != null]
+    "${b.refused.map(it.voice.said).join(" | ")} / ${calls.map(it!).join(" ")}"
+}
+
+/// The fn `i` calls, spelled: none where it calls none.
+fn called_of(i: Ins) -> string? {
+    match i { .Call(_, name, _) -> name, rest -> null }
+}
+
+spec "generated — a quote of declarations with a hole" {
+    then "fills the hole through the converter `@std.meta` marks for its seat and its value's type" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(holed_built("int", "1"), " / int_node@@std.meta/")
+    }
+    then "a hole inside a quoted `impl` reads `self` where the quote stands — the method around it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), QUOTE_META)
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@q.gen").at("src/gen.av"),
+                "use @std.meta.{Decls}\n\nexport type S = { k: int }\n\nimpl S {\n    fn gen() -> Decls { quote { impl T { fn n() -> int { \${self.k} } } } }\n}\n",
+            )
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@q.gen").at("src/main.av"),
+                "use gen.{S}\n\nlet d = S { k: 1 }.gen()\n",
+            )
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        GEN.list(AvraSources { root: "src", paths: ["src/gen.av", "src/main.av"] })
+        same(GEN.program("src/main.av").refused.map(it.voice.said).join(" | "), "")
+    }
+    then "an empty quote is a template too, of the type its seat wants" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), QUOTE_META)
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@q.gen").at("src/gen.av"),
+                "use @std.meta.{Decls}\n\nexport fn gen() -> Decls { quote {} }\n",
+            )
+        ctx.engine
+            .buffered(EnginePlace.Package("@q.gen").at("src/main.av"), "use gen.{gen}\n\nlet d = gen()\n")
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        GEN.list(AvraSources { root: "src", paths: ["src/gen.av", "src/main.av"] })
+        same(GEN.program("src/main.av").refused.map(it.voice.said).join(" | "), "")
+    }
+    then "its text is the text as written, a sugar before a hole cutting nothing after it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), QUOTE_META)
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@q.gen").at("src/gen.av"),
+                "use @std.meta.{Decls}\n\nexport fn gen(n: int) -> Decls { quote { fn f() -> Result<int, int> { fail 1 } fn g() -> int { \${n} } } }\n",
+            )
+        ctx.engine
+            .buffered(EnginePlace.Package("@q.gen").at("src/main.av"), "use gen.{gen}\n\nlet d = gen(1)\n")
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        GEN.list(AvraSources { root: "src", paths: ["src/gen.av", "src/main.av"] })
+        let texts = [t for u in GEN.program("src/main.av").units if u.symbol.spelled() == "gen@@q.gen/" for i in u.ins for t in [spelled_text(i)] if t != null]
+        same(
+            texts.map(it!).join(" | "),
+            " fn f() -> Result<int, int> { fail 1 } fn g() -> int {  |  }  | @q.gen/src/gen.av | gen",
+        )
+    }
+    then "refuses a hole whose value no converter takes where it stands" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            holed_built("bool", "true"),
+            "a `\${…}` hole standing as `HoleSeat.Expression` takes no `bool` / ",
+        )
+    }
+}
+
+spec "dedented" {
+    then "empty made text is empty, never its first line read" { same(dedented("") + dedented("  \n "), "") }
+    then "the lines after the first lose their shared lead" { same(dedented("a\n    b\n      c"), "a\nb\n  c") }
+}
+
+/// Two statements, quoted on lines of their own.
+fn two_calls() -> Stmts {
+    quote {
+        a()
+        b()
+    }
+}
+
+spec "a quote's text" {
+    then "a fill's lines stand at its hole's indentation" {
+        same(
+            quote {
+                fn f() {
+                    ${two_calls()}
+                }
+            }
+                .text(),
+            "fn f() {\n    a()\n    b()\n}",
+        )
+    }
+}
+
+spec "a quote's home" {
+    then "a quote in a closure at the top level is homed under the closure, never refused" {
+        same(
+            quote {
+                fn f() {}
+            }
+                .text(),
+            "fn f() {}",
+        )
+    }
+}
+
+/// What `app` builds of `MAIN_TEXT` in the engine in force: each unit, then what it refuses.
+fn main_built() -> string {
+    listed(MAIN_TEXT)
+    units_shown(APP.program("src/main.av"))
+}
+
+/// What `app` builds in an engine of its own over `store`, no runner standing.
+fn built_unrun(store: EngineMemoryStore) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    main_built()
+}
+
+/// What `app` builds in an engine of its own over `store`, its generators run by `made`.
+fn built_made(store: EngineMemoryStore) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ctx generating = per_ask(made)
+    main_built()
+}
+
+/// What `app` builds of an entry that annotates its own type, its generator answering `answer`: its refusals.
+fn own_made_refused(answer: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((a) -> if a.site.contains("type M") { texts_made([answer]) } else { made(a) })
+    listed("use @q.gen.{gen}\n\n@gen\nexport type M = { k: int }\n\nlet v = 1\n")
+    APP.program("src/main.av").refused.map(it.voice.said).join(" | ")
+}
+
+/// Where `app`'s build of an entry annotating its own type, its generator answering `answer`, places each refusal: the
+/// file it is said of, as a reader is shown it.
+fn own_made_homes(answer: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((a) -> if a.site.contains("type M") { texts_made([answer]) } else { made(a) })
+    listed("use @q.gen.{gen}\n\n@gen\nexport type M = { k: int }\n\nlet v = 1\n")
+    let built = APP.program("src/main.av")
+    [built.homes[r.home!].file.shown() for r in built.refused if r.home != null].join(" | ")
+}
+
+/// What `app` refuses of each program, a generator making `parse_x` for a site in `src/` and for one in a file under
+/// `tests/`: the library's program, then the tests file's.
+fn sited_twice(t: string = T_TEXT) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> AvraGenerated.Made([AvraMade { text: "export fn parse_x() -> int { 1 }\n" }]))
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/t.av"), t)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), "let v = parse_x()\n")
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("app").at("src/tests/x.av"),
+            "use @q.gen.{gen}\n\n@gen\ntype U = { k: int }\n\nlet w = parse_x()\n",
+        )
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    GEN.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/t.av", "src/tests/x.av"] })
+    [APP.program(p).refused.map(it.voice.said).join(" / ") for p in ["src/main.av", "src/tests/x.av"]].join(" | ")
+}
+
+spec "generated — what a generator makes lands in its site's module" {
+    then "a name made for a site in the library and one made for a file under the tests are two, each read where it is made" {
+        same(sited_twice(), " | ")
+    }
+    then "a named grammar beside the site is no declaration of its file to home, and the made name still lands in the site's module" {
+        same(sited_twice(T_TEXT + "\ngrammar Path = \"/a/{id: int}\"\n"), " | ")
+    }
+}
+
+spec "generated — what a generator made of the entry" {
+    then "that does not read is said, never dropped" {
+        own_made_refused("impl M {\n    fn n( -> int { 1 }\n}\n").contains("expected")
+    }
+    then "that does not read is said of the companion, by its file and the generators' module" {
+        let homes = own_made_homes("impl M {\n    fn n( -> int { 1 }\n}\n")
+        homes.contains("src/main.av, as `") && homes.contains("` makes it")
+    }
+    then "that reads is no refusal" { same(own_made_refused("impl M {\n    fn n() -> int { 1 }\n}\n"), "") }
+}
+
+spec "generated — one store, two processes" {
+    then "a build that runs generators, over a store a build that ran none wrote first, builds what a fresh one does" {
+        let store = memory_store()
+        let _unrun = built_unrun(store)
+        same(built_made(store), built_made(memory_store()))
+    }
+    then "a build that runs none, over a store a build that ran them wrote first, builds what a fresh one does" {
+        let store = memory_store()
+        let _made = built_made(store)
+        same(built_unrun(store), built_unrun(memory_store()))
+    }
+}
+
+/// The text `i` spells as a constant: none where it spells none.
+fn spelled_text(i: Ins) -> string? {
+    match i { .ConstStr(_, t) -> t, rest -> null }
+}
+
+/// `@q.dep`: a type its library marks with `gen`, and a test of it marking one more and reading it.
+fn dep_listed() {
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@q.dep").at("src/d.av"),
+            "use @q.gen.{gen}\n\n@gen\nexport type D = { k: int }\n",
+        )
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@q.dep").at("src/tests/t.av"),
+            "use @q.gen.{gen}\n\n@gen\ntype U = { k: int }\n\nlet w = U { k: 2 }.k\n",
+        )
+    AvraPackage { name: "@q.dep" }
+        .list(AvraSources { root: "src", paths: ["src/d.av", "src/tests/t.av"] })
+}
+
+/// `app`'s entry, reading `@q.dep`'s library.
+const DEP_MAIN: string = "use @q.dep.{D}\n\nlet v = D { k: 1 }.k\n"
+
+/// A runner answering each ask as `answer` does, `heard` given each batch it is handed: its asks' files, in order, `,`
+/// between.
+fn hearing(heard: Cell<List<string>>, answer: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner {
+    AvraRunner {
+        told: "one way",
+        run: (asks, _known) -> {
+            heard.set(heard.get().concat([asks.map(it.file).join(",")]))
+            untold(asks.map(answer))
+        },
+        codes: (calls) -> calls.map((_c) -> null),
+    }
+}
+
+/// What `app` asks its generators again once `@q.gen` holds one fn more, its tool saying its call reaches the code
+/// `before` before the edit and `after` after it.
+fn asked_again(before: string?, after: string?) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let said: Cell<string?> = Cell.new(before)
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> untold(asks.map(made)),
+        codes: (calls) -> calls.map((_c) -> code_said(said.get())),
+    }
+    listed(MAIN_TEXT)
+    APP.made_ahead([AvraPart.Package])
+    said.set(after)
+    ctx.engine
+        .buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), "${GEN_TEXT}\nfn more() -> int { 1 }\n")
+    generators_asked(() -> APP.made_ahead([AvraPart.Package]))
+}
+
+spec "generated — a generator is known by the code its call reaches" {
+    then "an edit to its package that moves none of that code asks it nothing" { same(asked_again("a", "a"), "0 asked") }
+    then "an edit that moves that code asks it again" { same(asked_again("a", "b"), "1 asked") }
+    then "where no tool says that code, any edit to what its tool may read asks it again" { same(asked_again(null, null), "1 asked") }
+    then "those refused by one tool are asked again by one run once what refused them is mended, and no more" { same(refused_together(), "3 3") }
+}
+
+/// `@q.gen` declaring three generators.
+const THREE_GENS: string = "use @std.meta.{Directive, Type}\n\nexport fn one(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn two(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn three(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// Three types, each marked by one of them.
+const THREE_MARKS: string = "use @q.gen.{one, three, two}\n\n@one\nexport type A = { k: int }\n\n@two\nexport type B = { k: int }\n\n@three\nexport type C = { k: int }\n"
+
+/// How often judging `app` whole by `judge` hands its runner calls to tell the code of, each a tool built, and asks to
+/// answer, where three of its types are marked.
+fn handed_whole(judge: fn()) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let told = Cell.new(0)
+    let answered = Cell.new(0)
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> {
+            answered.set(answered.get() + 1)
+            untold(asks.map(named))
+        },
+        codes: (calls) -> {
+            told.set(told.get() + 1)
+            calls.map((c) -> AvraToolCode { code: c.generator.name })
+        },
+    }
+    listed("let v = 1\n", gen: THREE_GENS, t: THREE_MARKS)
+    judge()
+    "${told.get()} told, ${answered.get()} answered"
+}
+
+spec "generated — a whole is judged from one batch" {
+    then "a check of a package of three marks builds one tool" { same(handed_whole(() -> { let _ = APP.checked() }), "1 told, 1 answered") }
+    then "and a build of its program as many" {
+        same(
+            handed_whole(() -> { let _ = APP.program_refused("src/main.av") }),
+            "1 told, 1 answered",
+        )
+    }
+}
+
+/// What naming `app`'s files with their companions hands its runner: how many files, asks made and calls' codes asked.
+fn named_files() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let made_asks = Cell.new(0)
+    let coded = Cell.new(0)
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> {
+            made_asks.set(made_asks.get() + asks.length)
+            untold(asks.map(made))
+        },
+        codes: (calls) -> {
+            coded.set(coded.get() + calls.length)
+            calls.map((_c) -> AvraToolCode { code: "a" })
+        },
+    }
+    listed(MAIN_TEXT)
+    let files = APP.sources().length
+    "${files} files, ${made_asks.get()} made, ${coded.get()} codes"
+}
+
+/// A file of `@q.gen`'s module beside its generator, its one fn answering `n`: what its tool reads, and no generator is.
+fn helper_text(n: int) -> string { "export fn helper() -> int { ${n} }\n" }
+
+/// `@q.gen` with its generator's body edited, its signature as it was.
+const GEN_BODY_EDITED: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive {\n    let n = t.name\n    Directive { name: n }\n}\n"
+
+/// What a body edit to `@q.gen`'s file `path`, made `text`, hands the runner, its tool saying the call's code did not
+/// move: the calls handed for their codes while `app`'s files are named, then by the batch before anything is made —
+/// each number a handing — the asks made again, and the files whose templates are read again.
+fn body_edited(path: string, text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let made_asks = Cell.new(0)
+    let handed: Cell<List<int>> = Cell.new([])
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> {
+            made_asks.set(made_asks.get() + asks.length)
+            untold(asks.map(made))
+        },
+        codes: (calls) -> {
+            handed.set(handed.get().concat([calls.length]))
+            calls.map((_c) -> AvraToolCode { code: "a" })
+        },
+    }
+    listed(MAIN_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/helper.av"), helper_text(1))
+    GEN.list(AvraSources { root: "src", paths: ["src/gen.av", "src/helper.av"] })
+    APP.made_ahead([AvraPart.Package])
+    let _ = APP.sources()
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at(path), text)
+    let before = ctx.engine.worked().length
+    handed.set([])
+    made_asks.set(0)
+    let _ = APP.sources()
+    let named = handed.get()
+    APP.made_ahead([AvraPart.Package])
+    let templates = [q for q in ctx.engine.done.get().drop(before) if q.question.query.ends_with(".templates_read")]
+    let edited = templates.filter((q) -> ctx.engine.named(q).contains(path)).length
+    "named [${named.map("${it}").join(", ")}], batched [${handed.get().drop(named.length).map("${it}").join(", ")}], ${made_asks.get()} made, ${templates.length} templates read, ${edited} of them the edited file's"
+}
+
+spec "generated — naming a package's files runs no generator" {
+    then "its companions are told by what its files ask: no ask is made and no call's code asked" {
+        same(named_files(), "5 files, 0 made, 0 codes")
+    }
+    then "after a body edit its tool reads and no generator is, the tool's code is asked once, by the batch, nothing is made again and only the edited file reads its templates again" {
+        same(body_edited("src/helper.av", helper_text(2)), "named [], batched [1], 0 made, 1 templates read, 1 of them the edited file's")
+    }
+    then "after a body edit to the generator itself, whose ask carries the fn with no body, nothing is made again while its tool's code stands, the code asked by the batch" {
+        same(
+            body_edited("src/gen.av", GEN_BODY_EDITED),
+            "named [], batched [1], 0 made, 1 templates read, 1 of them the edited file's",
+        )
+    }
+}
+
+/// `@q.gen` reading only `@q.lib`'s `used`, not its `unused`.
+const GEN_LIB_REACH: string = "use @std.meta.{Directive, Type}\nuse @q.lib.{used}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// `@q.lib` with an item the tool reads and one it does not.
+const LIB_REACH_TEXT: string = "export fn used() -> int { 1 }\n\nexport fn unused() -> int { 2 }\n"
+
+/// What `app`'s batch asks after `@q.lib` is edited to `lib`: calls' codes handed, asks made, and whether the generator
+/// tool's key moved.
+fn lib_edited(lib: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let handed = Cell.new(0)
+    let made_asks = Cell.new(0)
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> {
+            made_asks.set(made_asks.get() + asks.length)
+            untold(asks.map(made))
+        },
+        codes: (calls) -> {
+            handed.set(handed.get() + calls.length)
+            calls.map((_c) -> null)
+        },
+    }
+    listed(MAIN_TEXT, gen: GEN_LIB_REACH)
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), LIB_REACH_TEXT)
+    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    APP.made_ahead([AvraPart.Package])
+    let before = AvraModulePath { package: "@q.gen", path: [] }.tool_print()
+    handed.set(0)
+    made_asks.set(0)
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), lib)
+    APP.made_ahead([AvraPart.Package])
+    let after = AvraModulePath { package: "@q.gen", path: [] }.tool_print()
+    "${handed.get()} codes, ${made_asks.get()} made, key ${if before == after { "same" } else { "moved" }}"
+}
+
+/// `@q.gen` naming two fns of `@q.lib`, whose tool says it reached `used` alone.
+const GEN_LIB_NAMES: string = "use @std.meta.{Directive, Type}\nuse @q.lib.{used, unused, Kept}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// `@q.lib` with a fn that tool reaches, one it does not, and a type.
+const LIB_NAMES_TEXT: string = "export fn used() -> int { 1 }\n\nexport fn unused() -> int { 2 }\n\nexport type Kept = { n: int }\n"
+
+/// `LIB_NAMES_TEXT` with an impl of its type: a method that tool reaches, one another names, and one naming two, of which
+/// `later` is declared nowhere.
+const LIB_METHODS_TEXT: string = "${LIB_NAMES_TEXT}\nimpl Kept {\n    fn held() -> int { 1 }\n\n    fn near() -> int { 2 }\n\n    fn far() -> int { self.near() + self.later() }\n}\n"
+
+/// `reached_edited`, of `LIB_METHODS_TEXT` with `now` in the place of `was`.
+fn method_edited(was: string, now: string) -> string { reached_edited(LIB_METHODS_TEXT.replace(was, now), before: LIB_METHODS_TEXT) }
+
+/// How many calls' codes the batch asks after `@q.lib` is edited from `before` to `lib` and `@q.gen` to `gen`, their tool
+/// having said what it reached.
+fn reached_edited(lib: string, gen: string = GEN_LIB_NAMES, before: string = LIB_NAMES_TEXT) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let handed = Cell.new(0)
+    let lib_file = AvraPackageFile { package: "@q.lib", file: AvraSourceFile.Written("src/lib.av") }
+    let reached = AvraToolReached {
+        files: [AvraToolReachedFile { file: lib_file, names: ["used", "held"] }],
+    }
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> untold(asks.map(made)),
+        codes: (calls) -> {
+            handed.set(handed.get() + calls.length)
+            calls.map((_c) -> AvraToolCode { code: "a", reached: reached })
+        },
+    }
+    listed(MAIN_TEXT, gen: GEN_LIB_NAMES)
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), before)
+    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    APP.made_ahead([AvraPart.Package])
+    let first = handed.get()
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), lib)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), gen)
+    APP.made_ahead([AvraPart.Package])
+    "${first} then ${handed.get() - first}"
+}
+
+/// How many files are placed again, `@q.gen`'s own among them, and for how many what a companion borrows is told again, as a
+/// private fn `name` comes to `@q.gen`'s one file.
+fn placed_again(name: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(made)
+    listed(MAIN_TEXT)
+    let _ = APP.program("src/main.av")
+    let before = ctx.engine.worked().length
+    ctx.engine
+        .buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), "${GEN_TEXT}\nfn ${name}() -> int { 3 }\n")
+    let _ = APP.program("src/main.av")
+    let again = ctx.engine.worked().drop(before)
+    "${again.filter(it.ends_with(".placed_alone")).length} placed, ${again.filter(it.ends_with(".borrowed_written")).length} told"
+}
+
+/// How many asks a runner is handed as the one type of `app` stands unmarked, then marked, asked again as it is, unmarked,
+/// and marked as it was: in all, after each.
+fn marked_later() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let handed = Cell.new(0)
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> {
+            handed.set(handed.get() + asks.length)
+            untold(asks.map(made))
+        },
+        codes: (calls) -> calls.map((_c) -> AvraToolCode { code: "a" }),
+    }
+    let plain = "export type T = { k: int }\n"
+    listed("let v = 1\n", t: plain)
+    [plain, T_TEXT, T_TEXT, plain, T_TEXT]
+        .map(
+            (t) -> {
+                ctx.engine.buffered(EnginePlace.Package("app").at("src/t.av"), t)
+                APP.made_ahead([AvraPart.Package])
+                "${handed.get()}"
+            },
+        )
+        .join(" ")
+}
+
+/// How many asks a runner is handed by three builds over one store, in all after each: the first's tool stops.
+fn stopped_then_made() -> string {
+    let store = memory_store()
+    let handed = Cell.new(0)
+    let built = (answer: AvraGenerated) -> {
+        ctx engine = Engine.opened(store, definitions())
+        ctx generating = AvraRunner {
+            told: "one",
+            run: (asks, _known) -> {
+                handed.set(handed.get() + asks.length)
+                untold(asks.map((_a) -> answer))
+            },
+            codes: (calls) -> calls.map((_c) -> AvraToolCode { code: "a" }),
+        }
+        listed(MAIN_TEXT)
+        APP.made_ahead([AvraPart.Package])
+        "${handed.get()}"
+    }
+    "${built(AvraGenerated.Stopped("it stopped"))} ${built(made_answer())} ${built(made_answer())}"
+}
+
+/// What an audit of every answer `app`'s second build found in one store says: how often it worked out again whether each
+/// ask is made, and the questions whose body does not answer what was kept.
+fn found_audited() -> string {
+    let store = memory_store()
+    let built = () -> {
+        ctx engine = Engine.opened(store, definitions())
+        ctx generating = AvraRunner {
+            told: "one",
+            run: (asks, _known) -> untold(asks.map(made)),
+            codes: (calls) -> calls.map((_c) -> AvraToolCode { code: "a" }),
+        }
+        listed(MAIN_TEXT)
+        APP.made_ahead([AvraPart.Package])
+        let audit = ctx.engine.audited(10000, 10000)
+        let asked = audit.filter(it.question.question.query.ends_with("asks_made")).length
+        "${asked} of it, wrong: [${audit.filter(!it.held()).map(it.question.question.query).join(", ")}]"
+    }
+    let _ = built()
+    built()
+}
+
+/// `@q.gen` reading a named item of `@q.lib.sub` and of `@q.lib.sub.a`, whose directory module `@q.lib.sub` holds
+/// both files.
+const DIR_REACH_GEN: string = "use @std.meta.{Directive, Type}\nuse @q.lib.sub.{top}\nuse @q.lib.sub.a.{used}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// `@q.lib.sub.a`: the named item `used`.
+const DIR_REACH_A: string = "export fn used() -> int { 1 }\n"
+
+/// `@q.lib.sub.b`: the named `top`, beside `sibling` in the same directory module.
+const DIR_REACH_B: string = "export fn top() -> int { 1 }\n\nexport fn sibling() -> int { 2 }\n"
+
+/// Whether the tool's key moves after `@q.lib.sub.b` is edited to `b`, the directory module `@q.lib.sub` having been
+/// loaded first by its name `top`.
+fn dir_reach_edited(b: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), DIR_REACH_GEN)
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/sub/a.av"), DIR_REACH_A)
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/sub/b.av"), DIR_REACH_B)
+    AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/sub/a.av", "src/sub/b.av"] })
+    let before = AvraModulePath { package: "@q.gen", path: [] }.tool_print()
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/sub/b.av"), b)
+    let after = AvraModulePath { package: "@q.gen", path: [] }.tool_print()
+    "key ${if before == after { "same" } else { "moved" }}"
+}
+
+/// `@q.gen` with two calls in one module, and the same with `gen`'s body edited.
+const GEN_TWO: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn gen2(t: Type) -> Directive { Directive { name: t.name } }\n"
+const GEN_TWO_EDITED: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { let n = t.name\n    Directive { name: n } }\n\nexport fn gen2(t: Type) -> Directive { Directive { name: t.name } }\n"
+const MAIN_TWO: string = "use @q.gen.{gen, gen2}\n\n@gen\nexport type A = { k: int }\n\n@gen2\nexport type B = { n: int }\n"
+
+/// What `app`'s batch hands the codes runner after `@q.gen`'s module is edited: runner batches and calls handed.
+fn two_calls_code_handed() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let batches = Cell.new(0)
+    let calls_seen = Cell.new(0)
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> untold(asks.map(made)),
+        codes: (calls) -> {
+            batches.set(batches.get() + 1)
+            calls_seen.set(calls_seen.get() + calls.length)
+            calls.map((_c) -> AvraToolCode { code: "a" })
+        },
+    }
+    listed(MAIN_TWO, gen: GEN_TWO)
+    APP.made_ahead([AvraPart.Package])
+    batches.set(0)
+    calls_seen.set(0)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN_TWO_EDITED)
+    APP.made_ahead([AvraPart.Package])
+    "${batches.get()} batches, ${calls_seen.get()} calls"
+}
+
+const GEN_ONE: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+const GEN_ONE_EDITED: string = "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { let n = t.name\n    Directive { name: n } }\n"
+const MAIN_ONE: string = "use @q.gen.{gen}\n\n@gen\nexport type A = { k: int }\n\n@gen\nexport type B = { n: int }\n"
+
+/// What `app` batch hands the codes runner after `@q.gen` module is edited, with one call at two sites.
+fn one_call_two_sites_handed() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let batches = Cell.new(0)
+    let calls_seen = Cell.new(0)
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> untold(asks.map(made)),
+        codes: (calls) -> {
+            batches.set(batches.get() + 1)
+            calls_seen.set(calls_seen.get() + calls.length)
+            calls.map((_c) -> AvraToolCode { code: "a" })
+        },
+    }
+    listed(MAIN_ONE, gen: GEN_ONE)
+    APP.made_ahead([AvraPart.Package])
+    batches.set(0)
+    calls_seen.set(0)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN_ONE_EDITED)
+    APP.made_ahead([AvraPart.Package])
+    "${batches.get()} batches, ${calls_seen.get()} calls"
+}
+
+/// How many asks each run holds where the generators of two types are refused, then the manifest of `@q.gen` is mended,
+/// their calls' code the same throughout, then nothing is edited: a process each over one store.
+fn refused_together() -> string {
+    let store = memory_store()
+    let runs: Cell<List<int>> = Cell.new([])
+    let built = (manifest: string, refused: bool) -> {
+        ctx engine = Engine.opened(store, definitions())
+        ctx generating = AvraRunner {
+            told: "one way",
+            run: (asks, _known) -> {
+                runs.push(asks.length)
+                untold(
+                    asks
+                        .map(
+                            (a) -> if refused { AvraGenerated.Failed("its source is refused") } else { made(a) },
+                        ),
+                )
+            },
+            codes: (calls) -> calls.map((_c) -> AvraToolCode { code: "a" }),
+        }
+        listed(MAIN_ONE, gen: GEN_ONE)
+        ctx.engine.buffered(EnginePlace.Package("@q.gen").at("avra.toml"), manifest)
+        APP.made_ahead([AvraPart.Package])
+        APP.made_ahead([AvraPart.Package])
+    }
+    built("[package]\n", true)
+    built("[package]\nname = \"@q/gen\"\n", false)
+    built("[package]\nname = \"@q/gen\"\n", false)
+    runs.get().map("${it}").join(" ")
+}
+
+/// Two calls whose recipe differs are two calls: neither takes the other's code or its fn in a tool.
+fn calls_by_recipe() -> string {
+    let base = AvraToolCall {
+        generator: AvraGeneratorNamed { module: AvraModulePath { package: "@q.gen", path: ["gen"] }, name: "gen" },
+        call: AvraGeneratorCall.Named,
+        answer: "a",
+        recipe: AvraAnswerRecipe { woven: "made.woven()", refusal: null },
+        many: false,
+        takes: AvraSiteSeat.Type,
+        arguments: [],
+    }
+    let other = base with { recipe: AvraAnswerRecipe { woven: "made.made", refusal: null } }
+    let ordered = AvraToolCall.ordered([base, other])
+    "${ordered.length} ordered, key ${if base.shown() == other.shown() { "same" } else { "moved" }}"
+}
+
+/// How many walks of a tool's reach (`tool_parts`) are worked out after `@q.lib` is edited to `lib`, and whether the tool's
+/// key moved.
+fn reach_walks(lib: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN_LIB_REACH)
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), LIB_REACH_TEXT)
+    AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    let was = AvraModulePath { package: "@q.gen", path: [] }.tool_print()
+    let before = ctx.engine.worked().length
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), lib)
+    let now = AvraModulePath { package: "@q.gen", path: [] }.tool_print()
+    let walks = [q for q in ctx.engine.done.get().drop(before) if q.question.query.ends_with(".tool_parts")].length
+    "${walks} walks, key ${if was == now { "same" } else { "moved" }}"
+}
+
+spec "generated — a tool key folds only the items its program can reach" {
+    then "an unreached item edit leaves its code warm, and a reached item edit moves the key and asks again" {
+        all_of(
+            [
+                same(lib_edited("export fn used() -> int { 1 }\n\nexport fn unused() -> int { 3 }\n"), "0 codes, 0 made, key same"),
+                same(lib_edited("export fn used() -> int { 7 }\n\nexport fn unused() -> int { 2 }\n"), "1 codes, 1 made, key moved"),
+            ],
+        )
+    }
+    then "an edit inside an item moves no walk of a tool's reach, and its key where the item is reached; a name read anew by an item it reaches does, and by no other" {
+        all_of(
+            [
+                same(reach_walks("export fn used() -> int { 1 }\n\nexport fn unused() -> int { 3 }\n"), "0 walks, key same"),
+                same(reach_walks("export fn used() -> int { 4 }\n\nexport fn unused() -> int { 2 }\n"), "0 walks, key moved"),
+                same(reach_walks("export fn used() -> int { unused() }\n\nexport fn unused() -> int { 2 }\n"), "1 walks, key moved"),
+                same(
+                    reach_walks(
+                        "export fn used() -> int { 1 }\n\nexport fn unused() -> int { used() }\n",
+                    ),
+                    "0 walks, key same",
+                ),
+                same(
+                    reach_walks("${LIB_REACH_TEXT}\nfn other() -> int { used() }\n"),
+                    "0 walks, key same",
+                ),
+            ],
+        )
+    }
+    then "a tool that said what it reached is asked again by the body of a fn it reached and the face of any, and by any other item whole" {
+        all_of(
+            [
+                same(reached_edited(LIB_NAMES_TEXT.replace("{ 2 }", "{ 3 }")), "1 then 0"),
+                same(reached_edited(LIB_NAMES_TEXT.replace("{ 1 }", "{ 3 }")), "1 then 1"),
+                same(reached_edited(LIB_NAMES_TEXT.replace("unused() -> int", "unused(n: int) -> int")), "1 then 1"),
+                same(reached_edited(LIB_NAMES_TEXT.replace("n: int }", "n: int, m: int }")), "1 then 1"),
+            ],
+        )
+    }
+    then "and again where a fn it names is gone, reached or not; a fn nothing it reads names, come before them all, asks nothing" {
+        all_of(
+            [
+                same(reached_edited(LIB_NAMES_TEXT.replace("export fn used() -> int { 1 }\n\n", "")), "1 then 1"),
+                same(reached_edited(LIB_NAMES_TEXT.replace("export fn unused() -> int { 2 }\n\n", "")), "1 then 1"),
+                same(reached_edited("fn other() -> int { 3 }\n\n${LIB_NAMES_TEXT}"), "1 then 0"),
+            ],
+        )
+    }
+    then "a private fn come to the generator's own module asks nothing where no item names it, and its codes again where one does" {
+        all_of(
+            [
+                same(
+                    reached_edited(LIB_NAMES_TEXT, "${GEN_LIB_NAMES}\nfn other() -> int { 3 }\n"),
+                    "1 then 0",
+                ),
+                same(
+                    reached_edited(LIB_NAMES_TEXT, "${GEN_LIB_NAMES}\nfn name() -> int { 3 }\n"),
+                    "1 then 1",
+                ),
+            ],
+        )
+    }
+    then "a method come to an impl it reads asks nothing where nothing names it, and asks again where a method does" {
+        all_of(
+            [
+                same(
+                    method_edited("impl Kept {\n", "impl Kept {\n    fn added() -> int { 0 }\n\n"),
+                    "1 then 0",
+                ),
+                same(
+                    method_edited("impl Kept {\n", "impl Kept {\n    fn later() -> int { 0 }\n\n"),
+                    "1 then 1",
+                ),
+            ],
+        )
+    }
+    then "a method is read as a fn is: whole where it is reached, by its face where another names it" {
+        all_of(
+            [
+                same(method_edited("{ 1 }\n\n    fn near", "{ 3 }\n\n    fn near"), "1 then 1"),
+                same(method_edited("fn near() -> int { 2 }", "fn near() -> int { 3 }"), "1 then 0"),
+                same(method_edited("fn near() -> int", "fn near(n: int) -> int"), "1 then 1"),
+            ],
+        )
+    }
+    then "a method under an annotation, and one of an impl that fills a trait, are read with their impl" {
+        all_of(
+            [
+                same(
+                    method_edited(
+                        "impl Kept {\n",
+                        "impl Kept {\n    @gen\n    fn added() -> int { 0 }\n\n",
+                    ),
+                    "1 then 1",
+                ),
+                same(
+                    reached_edited(
+                        LIB_METHODS_TEXT
+                            .replace(
+                                "impl Kept {\n",
+                                "impl Far for Kept {\n    fn added() -> int { 0 }\n\n",
+                            ),
+                        before: LIB_METHODS_TEXT.replace("impl Kept", "impl Far for Kept"),
+                    ),
+                    "1 then 1",
+                ),
+            ],
+        )
+    }
+    then "a private fn come to the generator's own module moves no companion but one that writes its name" {
+        same("${placed_again("other")}; ${placed_again("k")}", "1 placed, 0 told; 2 placed, 1 told")
+    }
+    then "a mark set on a file that had none asks its generator once, whatever is asked after, and a tool that stopped is asked again by the next build" {
+        all_of([same(marked_later(), "0 1 1 1 1"), same(stopped_then_made(), "1 2 2")])
+    }
+    then "that every ask is made is what its body answers: an audit of all a second build found names no question" {
+        same(found_audited(), "1 of it, wrong: []")
+    }
+    then "a directory module loaded first by name is still reached whole" {
+        same(dir_reach_edited("export fn top() -> int { 1 }\n\nexport fn sibling() -> int { 9 }\n"), "key moved")
+    }
+    then "a generator module edit asks both calls' codes once, by one batch" {
+        same(two_calls_code_handed(), "1 batches, 2 calls")
+    }
+    then "one call at two sites asks its code once, by one representative" {
+        same(one_call_two_sites_handed(), "1 batches, 1 calls")
+    }
+    then "two calls differing only in recipe stay two calls" {
+        same(calls_by_recipe(), "2 ordered, key moved")
+    }
+}
+
+/// `@q.gen` reading a fn of `@q.cdep`, a package with C of its own that no tool's own program imports.
+const GEN_CDEP_TEXT: string = "use @std.meta.{Directive, Type}\nuse @q.cdep.{helper}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// `@q.gen` whose own file `@q.gen2`'s generator makes a companion of: nothing it writes reads `@q.cdep`.
+const GEN_COMPANIONED_TEXT: string = "use @std.meta.{Directive, Type}\nuse @q.gen2.{gen2}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\n@gen2\nexport type G = { k: int }\n"
+
+/// `@q.gen2`'s generator, in its root module, which reads nothing of `@q.cdep`.
+const GEN2_TEXT: string = "use @std.meta.{Directive, Type}\n\nexport fn gen2(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// A module of `@q.gen2` beside its generator's, which reads `@q.cdep`: what a companion `gen2` makes may borrow.
+const GEN2_AUX_TEXT: string = "use @q.cdep.{helper}\n\nexport fn aux() -> int { helper() }\n"
+
+/// `@q.gen2` listed: its generator at its root, and a module beside it reading `@q.cdep`.
+fn gen2_listed() {
+    ctx.engine.buffered(EnginePlace.Package("@q.gen2").at("src/gen2.av"), GEN2_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen2").at("src/aux/aux.av"), GEN2_AUX_TEXT)
+    AvraPackage { name: "@q.gen2" }.list(AvraSources { root: "src", paths: ["src/gen2.av", "src/aux/aux.av"] })
+}
+
+/// How many asks of `@q.gen`'s generator, `gen` its text, are made once, then again after the C of `@q.cdep` that said
+/// `before` says `after`: one store, an engine before the edit and another after it, the C on disk, `beside` listing what
+/// else the world holds.
+fn made_after_c(gen: string, beside: fn(), before: string, after: string) -> string {
+    let dir = "/tmp/avra-tool-c-${this_process()}-${now_ms()}"
+    let _ = make_dirs("${dir}/src/c")
+    let _ = write_text("${dir}/avra.toml", "[package]\nname = \"@q/cdep\"\nversion = \"0.0.1\"\n")
+    let _ = write_text("${dir}/src/c/cdep.c", before)
+    let store = memory_store()
+    let runs = Cell.new(0)
+    let built = () -> {
+        ctx engine = Engine.opened(store, definitions())
+        ctx generating = AvraRunner {
+            told: "one way",
+            run: (asks, _known) -> {
+                runs.set(runs.get() + asks.filter(it.package == "@q.gen").length)
+                untold(asks.map(made))
+            },
+            codes: (calls) -> calls.map((_c) -> AvraToolCode { code: "a" }),
+        }
+        listed(MAIN_TEXT, gen: gen)
+        beside()
+        ctx.engine.place("@q.cdep", dir)
+        ctx.engine.buffered(EnginePlace.Package("@q.cdep").at("src/cdep.av"), "export fn helper() -> int { 1 }\n")
+        AvraPackage { name: "@q.cdep" }.list(AvraSources { root: "src", paths: ["src/cdep.av"] })
+        APP.made_ahead([AvraPart.Package])
+    }
+    built()
+    let first = runs.get()
+    let _ = write_text("${dir}/src/c/cdep.c", after)
+    built()
+    let _ = removed_tree(dir)
+    "${first} then ${runs.get() - first}"
+}
+
+/// What `app`'s site companion is refused once `@q.gen` makes of each ask a method of `T` reading `@q.cdep`'s `helper`
+/// through a `use` of its own: each refusal's kind, `,` between.
+fn site_companion_used() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> texts_made(["use @q.cdep.{helper}\n\nimpl T {\n    fn n() -> int { self.k + helper() }\n}\n"]))
+    listed(MAIN_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("@q.cdep").at("src/cdep.av"), "export fn helper() -> int { 1 }\n")
+    AvraPackage { name: "@q.cdep" }.list(AvraSources { root: "src", paths: ["src/cdep.av"] })
+    APP.made_ahead([AvraPart.Package])
+    APP.checked().map((s) -> s.voice.kind?.word ?? "").join(", ")
+}
+
+/// What `@q.gen` is refused once `@q.gen2`, its text `gen2`, makes of its own file's `G` a fn reading `@q.cdep`'s
+/// `helper` through a `use` of its own — a companion `@q.gen`'s own tool compiles: each refusal's kind, `,` between.
+fn tool_companion_used(gen2: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(
+        (a) -> if a.package == "@q.gen2" { texts_made(["use @q.cdep.{helper}\n\nfn from_cdep() -> int { helper() }\n"]) } else { made(a) },
+    )
+    listed(MAIN_TEXT, gen: GEN_COMPANIONED_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen2").at("src/gen2.av"), gen2)
+    AvraPackage { name: "@q.gen2" }.list(AvraSources { root: "src", paths: ["src/gen2.av"] })
+    ctx.engine.buffered(EnginePlace.Package("@q.cdep").at("src/cdep.av"), "export fn helper() -> int { 1 }\n")
+    AvraPackage { name: "@q.cdep" }.list(AvraSources { root: "src", paths: ["src/cdep.av"] })
+    APP.made_ahead([AvraPart.Package])
+    GEN.checked().map((s) -> s.voice.kind?.word ?? "").join(", ")
+}
+
+/// `@q.gen` importing a type of `@q.lib`, a package that declares no generator, and a fn of `@q.x`.
+const GEN_LIB_TEXT: string = "use @std.meta.{Directive, Type}\nuse @q.lib.{L}\nuse @q.x.{x}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+/// The world where `@q.gen2`, its text `gen2`, makes of `@q.lib`'s `L` a companion `@q.gen`'s tool compiles — in a
+/// library `@q.gen` imports that declares no generator — its asks made.
+fn library_world(gen2: string) {
+    listed(MAIN_TEXT, gen: GEN_LIB_TEXT)
+    ctx.engine.buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), "use @q.gen2.{gen2}\n\n@gen2\nexport type L = { k: int }\n")
+    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    ctx.engine.buffered(EnginePlace.Package("@q.gen2").at("src/gen2.av"), gen2)
+    AvraPackage { name: "@q.gen2" }.list(AvraSources { root: "src", paths: ["src/gen2.av"] })
+    ctx.engine.buffered(EnginePlace.Package("@q.cdep").at("src/cdep.av"), "export fn helper() -> int { 1 }\n")
+    AvraPackage { name: "@q.cdep" }.list(AvraSources { root: "src", paths: ["src/cdep.av"] })
+    ctx.engine.buffered(EnginePlace.Package("@q.x").at("src/x.av"), "export fn x() -> int { 1 }\n")
+    AvraPackage { name: "@q.x" }.list(AvraSources { root: "src", paths: ["src/x.av"] })
+    APP.made_ahead([AvraPart.Package])
+}
+
+/// The runner of the library world: `@q.gen2`'s asks a fn reading the fn `name` of `package` through a `use` of its
+/// own, every other ask as `made` answers it.
+fn library_runner(package: string, name: string) -> AvraRunner {
+    per_ask(
+        (a) -> if a.package == "@q.gen2" { texts_made(["use ${package}.{${name}}\n\nfn from_use() -> int { ${name}() }\n"]) } else { made(a) },
+    )
+}
+
+/// What `@q.gen`'s check refuses in the library world over `gen2`, the companion using the fn `name` of `package`:
+/// each refusal's kind, `,` between.
+fn library_companion_used(gen2: string, package: string = "@q.cdep", name: string = "helper") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = library_runner(package, name)
+    library_world(gen2)
+    GEN.checked().map((s) -> s.voice.kind?.word ?? "").join(", ")
+}
+
+/// What `app`'s program is refused in the library world over `gen2` — a build, not a check: each refusal's kind, `,`
+/// between.
+fn library_companion_built(gen2: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = library_runner("@q.cdep", "helper")
+    library_world(gen2)
+    APP.program("src/main.av").refused.map((s) -> s.voice.kind?.word ?? "").join(", ")
+}
+
+/// `@q.gen2`'s generator, its module importing `@q.cdep`.
+const GEN2_CDEP_TEXT: string = "use @std.meta.{Directive, Type}\nuse @q.cdep.{helper}\n\nexport fn gen2(t: Type) -> Directive { Directive { name: t.name } }\n"
+
+spec "generated — a companion a tool compiles names only what its generator's package imports" {
+    then "a site's companion, built by the site's own build, uses what it will" { same(site_companion_used(), "") }
+    then "a use in a companion of a generator's own module, of a package its generator's package does not import, is refused" {
+        same(tool_companion_used(GEN2_TEXT), "annotations.companion_unreached")
+    }
+    then "the same use, its package imported by the generator's module, stands" { same(tool_companion_used(GEN2_CDEP_TEXT), "") }
+    then "a use in a companion of a library a generator's package imports, which itself declares none, is refused" {
+        same(library_companion_used(GEN2_TEXT), "annotations.companion_unreached")
+    }
+    then "the library's same use, its package imported by the generator's module, stands" { same(library_companion_used(GEN2_CDEP_TEXT), "") }
+    then "the library's use of a package the compiling tool's own generator imports stands: that tool is keyed by it" {
+        same(library_companion_used(GEN2_TEXT, package: "@q.x", name: "x"), "")
+    }
+    then "a build of a program whose tool compiles that companion is refused too, not only its check" {
+        same(library_companion_built(GEN2_TEXT), "annotations.companion_unreached")
+    }
+    then "and builds once the generator's module imports the package" { same(library_companion_built(GEN2_CDEP_TEXT), "") }
+}
+
+/// Nothing beside the world `listed` lays.
+fn nothing_beside() {}
+
+spec "generated — a tool's C is the C of every package its generator reaches" {
+    then "an edit to the C of a package the generator imports, which no tool's own program does, asks it again" {
+        same(made_after_c(GEN_CDEP_TEXT, nothing_beside, "int cdep_a;\n", "int cdep_a = 2;\n"), "1 then 1")
+    }
+    then "the same C written again asks nothing again" {
+        same(made_after_c(GEN_CDEP_TEXT, nothing_beside, "int cdep_a;\n", "int cdep_a;\n"), "1 then 0")
+    }
+    then "an edit to the C of a package only a companion of the generator's module may borrow from asks it again" {
+        same(made_after_c(GEN_COMPANIONED_TEXT, gen2_listed, "int cdep_a;\n", "int cdep_a = 2;\n"), "1 then 1")
+    }
+}
+
+/// A compiler as its tools show it: its print, none where it cannot be told, the code its tool says a call reaches — none
+/// where the tool says none — and how it makes and asks a tool.
+type ToolMakerShown = { print: string?, code: string?, told: string = "one way" }
+
+/// How often a generator runs for the compiler `next` where the compiler `first` ran it over the same store, each tool
+/// answering `answer`.
+fn run_again(first: ToolMakerShown, next: ToolMakerShown, answer: AvraGenerated) -> string {
+    let store = memory_store()
+    let runs = Cell.new(0)
+    let built_by = (maker: ToolMakerShown) -> {
+        ctx engine = Engine.opened(store, definitions())
+        ctx generating = AvraRunner {
+            told: maker.told,
+            run: (asks, _known) -> {
+                runs.set(runs.get() + 1)
+                untold(asks.map((_a) -> answer))
+            },
+            codes: (calls) -> calls.map((_c) -> code_said(maker.code)),
+            maker: () -> maker.print,
+        }
+        let _ = main_built()
+    }
+    built_by(first)
+    let before = runs.get()
+    built_by(next)
+    "${before} then ${runs.get() - before}"
+}
+
+/// What a build came to: what its companion holds, and how many questions it worked out.
+type BuiltBy = { text: string, worked: int }
+
+/// A build over `store` whose tools the compiler `maker` builds, each making `answer` and saying its call reaches `code`, asked as `told` tells.
+fn built_as(
+    store: dyn EngineStore,
+    maker: string,
+    answer: AvraGenerated,
+    code: string = "code",
+    told: string = "one way",
+) -> BuiltBy {
+    ctx engine = Engine.opened(store, definitions())
+    ctx generating = AvraRunner {
+        told: told,
+        run: (asks, _known) -> untold(asks.map((_a) -> answer)),
+        codes: (calls) -> calls.map((_c) -> AvraToolCode { code: code }),
+        maker: () -> maker,
+    }
+    let _ = main_built()
+    let companion = AvraSourceFile.Made("src/t.av", AvraModulePath { package: "@q.gen", path: [] })
+    let text = APP.text(companion)
+    BuiltBy { text: text, worked: ctx.engine.worked().length }
+}
+
+spec "generated — what another compiler asks a tool again" {
+    given "a compiler that ran a generator" {
+        let a = ToolMakerShown { print: "a", code: "code" }
+        then "what its tool made stands for another whose tool says the same code, and for itself" {
+            let made = made_answer()
+            same(
+                "${run_again(a, a with { print: "b" }, made)}, ${run_again(a, a, made)}",
+                "1 then 0, 1 then 0",
+            )
+        }
+        then "one whose tool says another code asks again: the front end made another program of the same source" {
+            same(run_again(a, a with { print: "b", code: "other" }, made_answer()), "1 then 1")
+        }
+        then "one that makes or asks a tool another way asks again, the code the same" {
+            same(
+                run_again(a, a with { print: "b", told: "another way" }, made_answer()),
+                "1 then 1",
+            )
+        }
+        then "where no tool says its code, another compiler asks again and the same one does not" {
+            let mute = a with { code: null }
+            same(
+                "${run_again(mute, mute with { print: "b" }, made_answer())}, ${run_again(mute, mute, made_answer())}",
+                "1 then 1, 1 then 0",
+            )
+        }
+        then "what it refused is asked again by another, and never again by itself" {
+            let refused = AvraGenerated.Failed("its tool does not build")
+            same(
+                "${run_again(a, a with { print: "b" }, refused)}, ${run_again(a, a, refused)}",
+                "1 then 1, 1 then 0",
+            )
+        }
+        then "what one that cannot be told refused is asked again by the next run" {
+            let untold = a with { print: null }
+            same(
+                run_again(untold, untold, AvraGenerated.Failed("its tool does not build")),
+                "1 then 1",
+            )
+        }
+    }
+    then "one that asks a tool another way asks for what it made and for nothing else, though its tool is the same" {
+        let store = memory_store()
+        let first = built_as(store, "a", made_answer())
+        let again = built_as(store, "a", made_answer())
+        let other = built_as(store, "a", made_answer(), told: "another way")
+        same("${other.worked - again.worked} ${other.text == first.text}", "1 true")
+    }
+    then "another compiler whose tool says the same costs the asking of its code alone, and one whose tool makes other reads as from nothing" {
+        let other = texts_made(["impl T {\n    fn n() -> int { self.k + 2 }\n}\n"])
+        let store = memory_store()
+        let first = built_as(store, "a", made_answer())
+        let again = built_as(store, "a", made_answer())
+        let alike = built_as(store, "b", made_answer())
+        let moved = built_as(store, "c", other, "other")
+        let whole = built_as(memory_store(), "c", other, "other")
+        same(
+            "${alike.worked - again.worked} ${alike.text == first.text} ${moved.text == whole.text} ${moved.text != first.text}",
+            "1 true true true",
+        )
+    }
+}
+
+/// What a generator makes of an item where it makes nothing.
+fn nothing(_a: AvraGeneratorAsk) -> AvraGenerated { AvraGenerated.Made([]) }
+
+spec "generated — what a reader asks" {
+    then "a program never asks what its dependency's tests' generators make" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let heard: Cell<List<string>> = Cell.new([])
+        ctx generating = hearing(heard, nothing)
+        listed(DEP_MAIN)
+        dep_listed()
+        let _ = APP.program("src/main.av")
+        same(heard.get().join(" | "), "app/src/t.av | @q.dep/src/d.av")
+    }
+    then "a program whose entry stands in a test asks its tests' generators" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let heard: Cell<List<string>> = Cell.new([])
+        ctx generating = hearing(heard, nothing)
+        listed(DEP_MAIN)
+        dep_listed()
+        let _ = AvraPackage { name: "@q.dep" }.program("src/tests/t.av")
+        same("${heard.get().filter(it.contains("tests/")).length}", "1")
+    }
+    then "a method a test adds to its library's type is found by the test's own program" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(nothing)
+        listed(DEP_MAIN)
+        dep_listed()
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("@q.dep").at("src/tests/m.av"),
+                "use @q.dep.{D}\n\nimpl D {\n    fn twice() -> int { self.k * 2 }\n}\n\nlet x = D { k: 1 }.twice()\n",
+            )
+        AvraPackage { name: "@q.dep" }
+            .list(AvraSources { root: "src", paths: ["src/d.av", "src/tests/t.av", "src/tests/m.av"] })
+        same(
+            AvraPackage { name: "@q.dep" }
+                .program("src/tests/m.av")
+                .refused
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+    then "a build's generators are asked at once, before any is read, and reading asks none again" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let heard: Cell<List<string>> = Cell.new([])
+        ctx generating = hearing(heard, nothing)
+        listed(DEP_MAIN)
+        dep_listed()
+        APP.made_ahead([AvraPart.Package])
+        let _ = APP.program("src/main.av")
+        same(heard.get().join(" | "), "app/src/t.av,@q.dep/src/d.av")
+    }
+    then "a warm build asks no generator and builds what the fresh one built" {
+        let store = memory_store()
+        let fresh = built_heard(store)
+        let warm = built_heard(store)
+        all_of([same(warm.built, fresh.built), same("${fresh.batches} ${warm.batches}", "1 0")])
+    }
+    then "what a batch settles for an ask builds what that ask asked alone builds" {
+        same(built_ahead(memory_store()), built_made(memory_store()))
+    }
+}
+
+/// What a build made, and how many batches its runner was handed.
+type Heard = { built: string, batches: int }
+
+/// What `app` builds in an engine of its own over `store`, its generators run by `made` all at once before it reads
+/// any, and how many batches that asked.
+fn built_heard(store: EngineMemoryStore) -> Heard {
+    ctx engine = Engine.opened(store, definitions())
+    let heard: Cell<List<string>> = Cell.new([])
+    ctx generating = hearing(heard, made)
+    listed(MAIN_TEXT)
+    APP.made_ahead([AvraPart.Package])
+    Heard { built: units_shown(APP.program("src/main.av")), batches: heard.get().length }
+}
+
+/// What `app` builds in an engine of its own over `store`, its generators run by `made` all at once before it reads any.
+fn built_ahead(store: EngineMemoryStore) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    ctx generating = per_ask(made)
+    listed(MAIN_TEXT)
+    APP.made_ahead([AvraPart.Package])
+    units_shown(APP.program("src/main.av"))
+}
+
+/// What `app` builds whose entry is `main`, over `@q.lib`: a fn `f` its generator wraps, and whatever else it makes.
+fn over_lib(main: string, made: string = "") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask(
+        (_a) -> texts_made(["@wraps\nfn f() -> int { f\$body() + 1 }\n", made].filter(!it.is_empty())),
+    )
+    listed(main, FN_GEN_TEXT, "export type T = { k: int }\n")
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@q.lib").at("src/l.av"),
+            "use @q.gen.{gen}\n\n@gen\nexport fn f() -> int { 1 }\n\nfn own() -> int { 2 }\n",
+        )
+    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/l.av"] })
+    units_shown(APP.program("src/main.av"))
+}
+
+spec "generated — what another package's generators make, imported" {
+    then "a fn it exports and a derive wraps is called through its wrapper" {
+        same(over_lib("use @q.lib.{f}\n\nlet v = f()\n"), "f@@q.lib/ f\$body@@q.lib/ — ")
+    }
+    then "a fn a generator makes and exports is called" {
+        same(
+            over_lib("use @q.lib.{g}\n\nlet v = g()\n", made: "export fn g() -> int { 4 }\n"),
+            "g@@q.lib/ — ",
+        )
+    }
+    then "a name it does not declare is refused at the import, never called as nothing" {
+        same(
+            over_lib("use @q.lib.{nowhere}\n\nlet v = nowhere()\n"),
+            " — `@q.lib` declares no `nowhere`",
+        )
+    }
+    then "a name it keeps private is refused at the import" {
+        over_lib("use @q.lib.{own}\n\nlet v = own()\n").ends_with("`@q.lib` keeps `own` private")
+    }
+}
+
+spec "generated — a type's impls as a generator reads them" {
+    then "a written impl and a derived one both stand in the type a generator is handed" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(
+            MAIN_TEXT,
+            TRAIT_GEN_TEXT,
+            "use @q.gen.{Gen}\nuse @std.meta.{derive}\n\ntrait Eq {\n    fn eq() -> bool\n}\n\n@derive(Gen)\nexport type T = { k: int }\n\nimpl Eq for T {\n    fn eq() -> bool { true }\n}\n",
+        )
+        same(APP.written_type("T")!.impls.join(" "), "Eq Gen")
+    }
+    then "a fn's site is handed the types its seats name, each with its impls" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(
+            MAIN_TEXT,
+            FN_GEN_TEXT,
+            "use @q.gen.{gen}\nuse @std.meta.{derive}\n\ntrait Eq {\n    fn eq() -> bool\n}\n\n@derive(Eq)\nexport type P = { k: int }\n\nexport type T = { k: int }\n\n@gen\nexport fn f(p: P) -> int { p.k }\n",
+        )
+        same(
+            [t.sited()!.impls.join(" ") for a in APP.whole_asks(AvraSourceFile.Written("src/t.av")) if a.name == "gen" for t in a.reach.types()]
+                .join(";"),
+            "Eq",
+        )
+    }
+    then "a seat's type another package declares is handed with its impls" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(
+            MAIN_TEXT,
+            "use @std.meta.{Directive, Fn}\n\nexport fn gen(f: Fn) -> Directive { Directive { name: f.name } }\n\nexport trait Eq {\n    fn eq() -> bool\n}\n\nexport type P = { k: int }\n\nimpl Eq for P {\n    fn eq() -> bool { true }\n}\n",
+            "use @q.gen.{P, gen}\n\nexport type T = { k: int }\n\n@gen\nexport fn f(p: P) -> int { p.k }\n",
+        )
+        same(
+            [t.sited()!.impls.join(" ") for a in APP.whole_asks(AvraSourceFile.Written("src/t.av")) if a.name == "gen" for t in a.reach.types()]
+                .join(";"),
+            "Eq",
+        )
+    }
+}
+
+
+spec "generated — a module that generates" {
+    then "keeps the law over its private names once its generators ran" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+        ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN_TEXT)
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/t.av"),
+                "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int }\n\nfn hidden() {}\n",
+            )
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/reader.av"), "use t.{hidden}\n")
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        GEN.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/t.av", "src/reader.av"] })
+        same(APP.refused().map(it.voice.said).join(" / "), "`t` keeps `hidden` private")
+    }
+}
+
+spec "generated — a torn file's annotations" {
+    then "a torn file asks no generator, so its broken body makes no bogus tool" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+        ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN_TEXT)
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("app").at("src/t.av"),
+                "use @q.gen.{gen}\n\n@gen\nexport type T = { k: int }\n\nfn (\n",
+            )
+        AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+        GEN.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+        APP.list(AvraSources { root: "src", paths: ["src/t.av"] })
+        same("${APP.asks(AvraSourceFile.Written("src/t.av")).length}", "0")
+    }
+}
+
+spec "generated — what an ask hands its tool" {
+    then "is read from its site once, however often a tool maker asks it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(T_TEXT)
+        let asks = APP.whole_asks(AvraSourceFile.Written("src/t.av"))
+        let readable = [site_readable(a) && site_readable(a) && site_readable(a) for a in asks]
+        same(
+            "${readable.length} ${readable.all(it)} ${ctx.engine.worked().filter(it.ends_with(":AvraGeneratorAsk.handed")).length}",
+            "1 true 1",
+        )
+    }
+}
+
+/// The questions a package's listing with its companions asks, each by its query.
+const COMPANION_QUERIES: List<string> = [".made_companions", ".formats_companion", ".made_sources", ".written_in", ".program_files"]
+
+/// How many of each of `COMPANION_QUERIES` this engine has worked out, past the counts `before`.
+fn companions_worked(before: List<int>) -> List<int> {
+    [ctx.engine.worked().filter(it.ends_with(q)).length - if before.is_empty() { 0 } else { before[i] } for i, q in COMPANION_QUERIES]
+}
+
+/// The counts `ns`, said.
+fn counts_said(ns: List<int>) -> string { ns.map((n) -> "${n}").join(" ") }
+
+/// Every reader of `app`'s files with their companions: its sources, its part, a program's files and what each file of
+/// it, made or written, keeps apart.
+fn companions_read() {
+    for f in APP.sources() { let _ = APP.apart(f) }
+    let _ = APP.files_in([AvraPart.Package])
+    let _ = APP.program_files("src/main.av")
+    let _ = APP.program_files(null)
+}
+
+spec "generated — a package's companions are found once a revision" {
+    then "each file is asked what it makes once, a second reading asks nothing, and a signature edit asks its file alone" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(made)
+        listed(MAIN_TEXT)
+        companions_read()
+        let first = companions_worked([])
+        let made_apart = APP.sources().filter(it.made_by() != null).length
+        companions_read()
+        let again = companions_worked(first)
+        let read = companions_worked([])
+        ctx.engine.buffered(EnginePlace.Package("app").at("src/other.av"), "${OTHER_TEXT}fn added() {}\n")
+        companions_read()
+        same(
+            "${made_apart} made / ${first.map((n) -> "${n > 0}").join(" ")} / ${counts_said(again)} / ${counts_said(companions_worked(read))}",
+            "2 made / true true true true true / 0 0 0 0 0 / 1 0 0 0 0",
+        )
+    }
+}
+
+spec "generated — what a tool imports" {
+    then "a generator of a site no `use` names by its own name, unscoped or hyphenated, is imported by the name the tool gives it" {
+        same(tool_imported(["app", "prop-told", "@q.gen"]), "@site.app @site.prop_told @q.gen")
+    }
+    then "a tool's manifest names a site no `use` names by its own name by the name the tool gives it" {
+        same(tool_rows("", "/r", "prop-told", ["prop-told"]), "\n[dependencies]\n\"@site/prop_told\" = { path = \"/r\" }\n")
+    }
+}
+
+/// The packages a tool imports a generator from, one generator in each of `packages`, as a `use` names them.
+fn tool_imported(packages: List<string>) -> string {
+    let calls = [AvraToolCall {
+        generator: AvraGeneratorNamed { module: AvraModulePath { package: p, path: ["m"] }, name: "gen" },
+        call: AvraGeneratorCall.Named,
+        answer: "",
+        many: false,
+        takes: AvraSiteSeat.Type,
+        arguments: [],
+    } for p in packages]
+    let imported = [i!.package! for item in read_tree(parsed(calls_program(calls))).items for i in [item.face.foreign_import()] if i != null]
+    imported.filter((p) -> !TOOL_OWN_IMPORTS.contains(p)).join(" ")
+}
+
+/// The packages every tool's program imports beside its generators'.
+const TOOL_OWN_IMPORTS: List<string> = ["@std.io", "@std.meta", "@std.errors"]
+
+/// The questions a private fn added beside a generator works out to the answer they had, that read more the more files the
+/// generator is written in: each is owed a question that reads what the generator's own module moved. None is added here.
+const BESIDE_GENERATOR_GROW: List<string> = [
+    "judgements_asked<-written_placed",
+    "annotations_refused<-written_placed",
+    "judged_refused<-written_placed",
+    "answered<-code",
+]
+
+/// What a private fn added to the module of `@gen`, written in `files` files, reads to come to the answers it had.
+fn reads_beside_generator(files: int) -> Map<string, int> {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.timed_by_cpu()
+    ctx generating = per_ask(named)
+    listed("let v = 1\n")
+    let paths = [("src/n${i}.av") for i in 0..files]
+    for i, p in paths { ctx.engine.buffered(EnginePlace.Package("app").at(p), "use @q.gen.{gen}\n\n@gen\nexport type N${i} = { k: int }\n") }
+    APP.list(AvraSources { root: "src", paths: ["src/main.av"].concat(paths) })
+    let first = APP.refused()
+    let before = ctx.engine.work_here(0).moved
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), "${GEN_TEXT}\nfn other() -> int { 3 }\n")
+    if first.concat(APP.refused()).length > 0 { return {"the package was refused": files} }
+    counted(moved_since(ctx.engine.work_here(0).moved, before), reads_of_again)
+}
+
+spec "a private fn added beside a generator" {
+    then "reads no more where the generator is written in three times the files, but what is owed" {
+        same(
+            past_owed(
+                grown([reads_beside_generator(4)], [reads_beside_generator(12)]),
+                BESIDE_GENERATOR_GROW,
+            ),
+            "",
+        )
+    }
+}

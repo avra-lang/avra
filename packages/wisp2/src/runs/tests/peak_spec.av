@@ -1,0 +1,74 @@
+use @std.io.{read_text}
+use @std.engine.work.{EngineWork, EngineWorkDone}
+use @std.process.{cmd, tool_at}
+use @std.test.{same}
+use remote.round.{own_build, tree_build}
+use runs.peak.{BUILD_CEILING, PEAKED, from_nothing, holder_told, is_peak, peak_beside, peaks_told}
+
+const MB: int = 1048576
+
+/// A build that worked out `computed` questions and held `octets`.
+fn done_of(computed: int, octets: int) -> EngineWorkDone {
+    EngineWorkDone { work: [EngineWork { of: "typed", computed: computed }], instructions: null, peak_octets: octets }
+}
+
+/// What `sh` says of `line` on both its streams, and its status after it.
+fn by_shell(line: string) -> string {
+    let asked = cmd(tool_at("sh", "/bin/sh"), ["-c", "{ ${line}; } 2>&1; echo \"status \$?\""])
+    match asked.outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
+}
+
+spec "the most a build of the compiler held" {
+    given "what two builds said, the system's own words for it among them" {
+        let said = "a warning\nheld at most 5242880 KB\nbuilt\nheld at most 1048576 KB\n"
+        then "is told in megabytes, in their order" { same(peaks_told(said), "held at most 5120 MB, then 1024 MB") }
+        then "is no line that says why a build failed" { is_peak("held at most 5 KB") && !is_peak("a warning") }
+    }
+    given "three builds of a proof, one of them over what another kept" {
+        let done = [done_of(9, 900), done_of(8, 700), done_of(1, 90)]
+        then "is read of the two from nothing" { same(from_nothing(done).map("${it}").join(" "), "900 700") }
+    }
+    given "a compiler's readings beside the trunk's" {
+        then "says the lowest of each and of how many" {
+            peak_beside([7 * MB, 5 * MB], [6 * MB])
+                .starts_with(
+                    "built from nothing it held at most 5 MB, the lowest of 2; the trunk's 6 MB, the lowest of 1",
+                )
+        }
+        then "says where the trunk's was not read" { peak_beside([7 * MB], []).contains("the trunk's was not read") }
+        then "says nothing where it has none of its own" { peak_beside([], [6 * MB]).is_empty() }
+    }
+    given "a build that said none" {
+        then "has none told" { peaks_told("built\n").is_empty() }
+    }
+    given "a build the runtime stopped for what it held" {
+        let told = holder_told(
+            "typing\navra: memory ceiling exceeded: 10000 MB (AVRA_MEM_CEILING_MB)\n",
+        )
+        then "is told the ceiling and how to read what holds it" { told.contains("exceeded: 10000 MB") && told.contains("AVRA_MEM_STATS=1") }
+    }
+    given "a build that failed of itself" {
+        then "is told of no ceiling" { holder_told("`x` is not defined\n").is_empty() }
+    }
+    given "a command run so that its peak is said" {
+        then "is under the ceiling" { by_shell("${PEAKED}peaked env").contains(BUILD_CEILING) }
+        then "and leaves what is run after it under none" { !by_shell("${PEAKED}peaked true; env").contains(BUILD_CEILING) }
+        then "ends by the status it ended by" {
+            by_shell("${PEAKED}peaked sh -c \"exit 7\"").trim().ends_with("status 7")
+        }
+        then "says what it said, and its peak where the system can" {
+            let said = by_shell("${PEAKED}peaked echo built")
+            let can = by_shell("/usr/bin/time -q -f . true").trim() == ".\nstatus 0"
+            said.starts_with("built\n") && peaks_told(said).is_empty() != can
+        }
+    }
+    given "the lines that build a tree's own compiler" {
+        then "are each under the one ceiling" {
+            [own_build("build/own/1", true), own_build("build/own/1", false), tree_build("t")]
+                .all(it.contains(BUILD_CEILING))
+        }
+        then "and a runner's own build under the same, which its script can only spell" {
+            (read_text("src/remote/host/there.sh") catch "").contains(BUILD_CEILING)
+        }
+    }
+}

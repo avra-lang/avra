@@ -1,0 +1,116 @@
+//! AVRA'S SYNTAX, DECLARED ONCE: its tokens and rules as an `@std/syntax` language, and everything a front end needs
+//! derived from it — the lossless tree, typed views, quotes, the compiled parser, the places a parse can fail. A line
+//! ends a statement where the line law lets it (a break is a token only where a line can end), strings hold `${…}`
+//! holes, and a `grammar { … }` body is one token another language parses. Names the old lexer classified by what
+//! surrounded them are `name`s here; the rules that want one decide by the tokens after it.
+use @std.syntax.printing.{SyntaxPrinter}
+use @std.syntax.{
+    SyntaxParser,
+    SyntaxSugars,
+    SyntaxMeant,
+    SyntaxTree,
+    balanced,
+    chain,
+    exact,
+    interpolated,
+    line,
+    optional,
+    sugar,
+    run,
+    syntax,
+    token,
+}
+use feature.{feature_sugars, feature_tokens, language_feature}
+use features.block.mod.{program}
+use items.{DIGITS, LOWER, UPPER}
+use grammar.core.{CORE}
+use language_features.{FEATURES}
+
+/// The bytes a name begins with, those it goes on with, and the `\$` a body a derive moves aside is named past.
+const NAME_FIRST: string = LOWER + UPPER + "_"
+export const NAME_MORE: string = LOWER + UPPER + DIGITS + "_"
+export const NAME_PAST: string = "\$"
+
+export syntax Avra {
+    start: program
+    rules: FEATURES.concat(CORE).flat_map((f: language_feature) -> f.rules)
+    tokens: feature_tokens(FEATURES)
+    sugars: feature_sugars(FEATURES)
+    token space { pattern: run(" \t\r", " \t\r"), trivia: true, exported: true }
+    /// A doc line: it documents the declaration after it, and a plain comment ends a run of them.
+    token doc_comment { pattern: line("///"), trivia: true, exported: true }
+    token comment { pattern: line("//"), trivia: true }
+    token newline { pattern: run("\n", "\n"), breaks: true, exported: true }
+    /// A name: a body a derive moves aside is named past a `\$` (`f\$body`).
+    token name {
+        exported: true
+        pattern: chain(
+            [
+                run(NAME_FIRST, NAME_MORE),
+                optional(chain([exact(NAME_PAST), run(NAME_FIRST, NAME_MORE)])),
+            ],
+        )
+    }
+    /// A whole number: digits, or a `0x` or `0b` head and the digits of its base.
+    token number { pattern: chain([run(DIGITS, DIGITS + "_"), optional(run("xb", DIGITS + "_abcdefABCDEF"))]) }
+    /// A number with a fraction: digits, a point, digits, and a power of ten where one is written (`2.5e-3`).
+    token fraction {
+        pattern: chain(
+            [
+                run(DIGITS, DIGITS + "_"),
+                exact("."),
+                run(DIGITS, DIGITS + "_"),
+                optional(chain([run("eE", ""), optional(run("+-", "")), run(DIGITS, DIGITS + "_")])),
+            ],
+        )
+    }
+    /// A whole number scaled by a power of ten, a float: `1e10`.
+    token scaled {
+        pattern: chain(
+            [
+                run(DIGITS, DIGITS + "_"),
+                run("eE", ""),
+                optional(run("+-", "")),
+                run(DIGITS, DIGITS + "_"),
+            ],
+        )
+    }
+    token long_text { pattern: interpolated("\"\"\"") }
+    token text { pattern: interpolated("\""), exported: true }
+    token body { pattern: balanced("{", "}"), after: ["grammar"] }
+    // A test word before a text and a block is a call of what the file reads as that word: its `block`, handed the text and
+    // the block as a closure. The word is its library's, read as any name is.
+    // A pipe is the call it feeds: `x |> f(a…)` is `f(x, a…)`, `x |> f` is `f(x)`, a method stage `x |> r.m(a…)` is
+    // `r.m(x, a…)`, and a stage's trailing block, `!` or `?` follows the call it makes.
+    sugar failed { of: "control", pattern: "fail \$x:expr", means: "return .Err(\$x)" }
+    sugar piped_trailed { of: "coalesced", pattern: "\$x |> \$f:primary(\$a...) \$t:trail", means: "\$f:primary(\$x, \$a...) \$t:trail" }
+    sugar piped_call { of: "coalesced", pattern: "\$x |> \$f:primary(\$a...)", means: "\$f:primary(\$x, \$a...)" }
+    sugar piped_method { of: "coalesced", pattern: "\$x |> \$r:primary.\$m:word(\$a...)", means: "\$r:primary.\$m:word(\$x, \$a...)" }
+    sugar piped_member { of: "coalesced", pattern: "\$x |> \$r:primary.\$m:word", means: "\$r:primary.\$m:word(\$x)" }
+    sugar piped_insisted { of: "coalesced", pattern: "\$x |> \$f:primary!", means: "\$f:primary(\$x)!" }
+    sugar piped_tried { of: "coalesced", pattern: "\$x |> \$f:primary?", means: "\$f:primary(\$x)?" }
+    sugar piped { of: "coalesced", pattern: "\$x |> \$f:primary", means: "\$f:primary(\$x)" }
+}
+
+/// `text` as Avra's lossless tree: every byte kept, every error where it stands, parsed by Avra's compiled rules.
+export fn parsed(text: string) -> SyntaxTree { parse_avra(text) }
+
+/// `text` as Avra's lossless tree, `words` the block words its context declares: after one, a `{` opens a body another
+/// language reads, as `grammar {` does.
+export fn parsed_with(text: string, words: List<string>) -> SyntaxTree { parse_avra_with(text, words) }
+
+/// Avra's parser, made at compile time: its lexicon, its rules, the line law they say — the one the compiled
+/// parse reads, settled once.
+export const AVRA: SyntaxParser = parse_avra_syntax
+
+/// `text`'s tree as a nested list of rule names and token texts, trivia left out: to read or compare.
+export fn shown(text: string) -> string { AVRA.shown(parsed(text)) }
+
+/// Avra's sugars, as its declaration says them, held by its grammar.
+export once fn avra_sugars() -> SyntaxSugars { Avra.sugared(AVRA) }
+
+/// Avra's printer, its layout read off its rules.
+export once fn avra_printer() -> SyntaxPrinter { Avra.printer(AVRA) }
+
+/// The tree `t` with its sugars rewritten.
+export fn meant_of(t: SyntaxTree) -> SyntaxMeant { AVRA.meant(t, avra_sugars()) }

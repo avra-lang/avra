@@ -1,0 +1,67 @@
+// A program read by the new front end runs one way in both engines: the evaluator and the JIT print the same.
+use @std.avrac.compiler.backend.{run_program}
+use @std.avrac.compiler.place.{Place}
+use @std.build.child.{ran}
+use @std.build.front.{front}
+use @std.io.{text_at}
+use @std.test.{same}
+use commands.{building_at}
+
+/// The witness package of two modules, beside this one.
+fn witness() -> string { "${Place.here().package()!.root}/../std-avra/witness/two_modules" }
+
+/// What the program at `root` prints, lowered by the new front end and run in the evaluator.
+fn evaluated(root: string) -> string {
+    let printed = Cell.new("")
+    let _ = building_at(
+        root,
+        (here) -> {
+            let said = match ctx.front.lowered(here.build.entries[0]) {
+                .Ok(l) -> run_program(l, l.entry.name) catch e -> "refused: ${e}",
+                .Err(why) -> "unmade: ${why}",
+            }
+            printed.set(said)
+            0
+        },
+        true,
+    )
+    printed.get()
+}
+
+/// What the program at `root` prints, lowered by the new front end and run by the JIT.
+fn jitted(root: string) -> string {
+    let printed = Cell.new("")
+    let _ = building_at(
+        root,
+        (here) -> {
+            printed
+                .set(
+                    match here.build.objects() {
+                        .Ok(os) -> ran(os, here.build.archives(), []).said,
+                        .Err(r) -> r.words(),
+                    },
+                )
+            0
+        },
+        true,
+    )
+    printed.get()
+}
+
+spec "run --syntax — eval == native" {
+    let expected = text_at("${witness()}/expected")?.trim()
+    let eval = evaluated(witness()).trim()
+    let native = jitted(witness()).trim()
+
+    given "two modules" {
+        then "the evaluator prints what is expected" {
+            same(eval, expected ?? unexpected())
+        }
+        then "the JIT prints what is expected" {
+            same(native, expected ?? unexpected())
+        }
+    }
+}
+
+/// What a witness with no `expected` file is compared to: words no program prints, so the case fails saying why.
+fn unexpected() -> string { "no `expected` file stands at ${witness()}" }

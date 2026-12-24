@@ -1,0 +1,241 @@
+// A transaction belongs to the task that began it: every other task waits its turn on the connection, in the order they
+// came and for no longer than the connection's busy wait, and the turn is let go at every end a transaction has.
+use @std.meta.{contained}
+use @std.sqlite.error.{SqlError}
+use @std.sqlite.open.{Db, OpenConfig}
+use @std.sqlite.sql.{sql}
+use @std.test.{same}
+use @std.time.{ms, sleep}
+
+/// A memory database of one table, whose tasks wait `busy` milliseconds.
+fn made(busy: int) -> Result<Db, SqlError> {
+    let db = Db.memory()?
+    db.turn.patience.set(busy)
+    let _ = db.exec("CREATE TABLE t (who TEXT)")?
+    db
+}
+
+fn rows(db: Db) -> Result<string, SqlError> {
+    [r.text(0)? for r in db.all(sql("SELECT who FROM t ORDER BY rowid"))?].join(" ")
+}
+
+fn put(db: Db, who: string) -> string {
+    match db.run(sql("INSERT INTO t (who) VALUES (?1)", [.Text(who)])) {
+        .Ok(_) -> "put",
+        .Err(e) -> "${e.cause.kind()}",
+    }
+}
+
+/// `who` put in a transaction of its own, that is then committed.
+fn put_whole(db: Db, who: string) -> string {
+    match db.begin() { .Ok(_) -> {}, .Err(e) -> { return e.cause.kind() } }
+    let said = put(db, who)
+    sleep(ms(1))
+    match db.commit() { .Ok(_) -> said, .Err(e) -> e.cause.kind() }
+}
+
+/// A lone statement of another task, while this one's transaction is open and is then rolled back.
+fn lone_beside_a_rollback() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let _ = db.begin()?
+    let mine = put(db, "mine")
+    let other = spawn put(db, "other")
+    sleep(ms(5))
+    let _ = db.rollback()?
+    "${mine} ${other.await} | ${rows(db)?}"
+}
+
+/// A statement prepared by hand steps in its turn too.
+fn stepped_beside_a_rollback() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let s = db.prepare("INSERT INTO t (who) VALUES ('stepped')")?
+    let _ = db.begin()?
+    let other = spawn s.step()
+    sleep(ms(5))
+    let _ = db.rollback()?
+    let said = match other.await { .Ok(_) -> "stepped", .Err(e) -> e.cause.kind() }
+    let _ = s.finalize()
+    "${said} | ${rows(db)?}"
+}
+
+/// A step of a statement that is gone, inside a transaction it can't end.
+fn stepped_when_gone() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let s = db.prepare("INSERT INTO t (who) VALUES ('gone')")?
+    let _ = s.finalize()
+    let _ = db.begin()?
+    let _ = put(db, "mine")
+    let said = match s.step() { .Ok(_) -> "stepped", .Err(e) -> e.cause.kind() }
+    let held = db.holds()
+    let other = spawn put(db, "other")
+    sleep(ms(5))
+    let _ = db.rollback()?
+    "${said} holds ${held} ${other.await} | ${rows(db)?}"
+}
+
+fn in_order() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let _ = db.begin()?
+    let a = spawn put_whole(db, "a")
+    let b = spawn put(db, "b")
+    let c = spawn put_whole(db, "c")
+    sleep(ms(5))
+    let _ = put(db, "first")
+    let _ = db.commit()?
+    let after = put(db, "last")
+    "${a.await} ${b.await} ${c.await} ${after} | ${rows(db)?}"
+}
+
+/// A task that awaits, inside its transaction, a child that asks the same connection.
+fn awaited_child() -> Result<string, SqlError> {
+    let db = made(20)?
+    let _ = db.begin()?
+    let child = spawn db.run(sql("INSERT INTO t (who) VALUES ('child')"))
+    let said = match child.await { .Ok(_) -> "put", .Err(e) -> e.message }
+    let mine = put(db, "mine")
+    let _ = db.commit()?
+    "${said.starts_with("task ")} ${said.contains(" holds this connection, and its transaction did not end in the 20 ms")} ${mine} | ${rows(db)?}"
+}
+
+/// A waiter cancelled while it waits takes no turn, and leaves the line to those behind it.
+fn cancelled_waiter() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let _ = db.begin()?
+    let gone = spawn put(db, "gone")
+    let next = spawn put(db, "next")
+    sleep(ms(5))
+    gone.cancel()
+    let _ = db.commit()?
+    "${next.await} ${put(db, "mine")} | ${rows(db)?}"
+}
+
+fn undone_at_the_end(db: Db) -> Result<int, SqlError> {
+    let _ = db.begin()?
+    defer db.finish()
+    let _ = put(db, "lost")
+    sleep(ms(10000))
+    0
+}
+
+/// A holder cancelled in the middle of its transaction.
+fn cancelled_holder() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let holder = spawn undone_at_the_end(db)
+    sleep(ms(5))
+    let next = spawn put(db, "next")
+    sleep(ms(5))
+    holder.cancel()
+    "${next.await} | ${rows(db)?} | open ${db.in_transaction()}"
+}
+
+fn trapping(db: Db) -> Result<int, SqlError> {
+    let _ = db.begin()?
+    defer db.finish()
+    let _ = put(db, "lost")
+    let xs = [1]
+    let i = db.last_insert_rowid() + 4
+    xs[i]
+}
+
+/// A holder that traps under a guard, in a task that goes on.
+fn trapped_holder() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let ended = match contained(() -> trapping(db)) { .Ok(_) -> "answered", .Err(_) -> "trapped" }
+    let other = spawn put(db, "other")
+    "${ended} ${other.await} ${put(db, "mine")} | ${rows(db)?}"
+}
+
+/// A transaction the database ends itself, by a statement of its own.
+fn ended_by_the_database() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let _ = db.exec("CREATE UNIQUE INDEX one ON t (who)")?
+    let _ = put(db, "one")
+    let _ = db.begin()?
+    let _ = put(db, "two")
+    let said = match db.exec("INSERT OR ROLLBACK INTO t (who) VALUES ('one')") {
+        .Ok(_) -> "put",
+        .Err(_) -> "undone",
+    }
+    let other = spawn put(db, "other")
+    "${said} ${other.await} holds ${db.holds()} | ${rows(db)?}"
+}
+
+/// What a task may do to a transaction another began: nothing.
+fn ended_by_another() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let _ = db.begin()?
+    let committed = spawn db.commit()
+    let finished = spawn db.finish()
+    let holds = spawn db.holds()
+    let said = match committed.await { .Ok(_) -> "committed", .Err(e) -> e.cause.kind() }
+    let told = "${said} ${finished.await} ${holds.await} | ${db.holds()}"
+    let _ = db.commit()?
+    told
+}
+
+fn two(db: Db, who: string) -> Result<int, SqlError> {
+    defer db.end_turn()
+    let _ = db.keep_turn()?
+    let _ = put(db, who)
+    sleep(ms(2))
+    let _ = put(db, who)
+    0
+}
+
+/// A turn kept over two statements lets no other task's between.
+fn kept_over_two() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let a = spawn two(db, "a")
+    let b = spawn two(db, "b")
+    let _ = a.await?
+    let _ = b.await?
+    rows(db)
+}
+
+fn refused_at_once() -> Result<string, SqlError> {
+    let db = made(0)?
+    let _ = db.begin()?
+    let other = spawn put(db, "other")
+    let said = other.await
+    let _ = db.commit()?
+    "${said} | ${put(db, "mine")}"
+}
+
+spec "a transaction is its task's" {
+    then "a lone statement of another task waits it out, and is not undone with it" {
+        same(lone_beside_a_rollback() catch "failed", "put put | other")
+    }
+    then "and so does a step of a statement prepared by hand" {
+        same(stepped_beside_a_rollback() catch "failed", "stepped | stepped")
+    }
+    then "a step of a finalized statement is refused and leaves the transaction its task's" {
+        same(stepped_when_gone() catch "failed", "sqlite.finalized holds true put | other")
+    }
+    then "the others run in the order they asked, the task that ended it last" {
+        same(in_order() catch "failed", "put put put put | first a b c last")
+    }
+    then "only the task that began it ends it" {
+        same(ended_by_another() catch "failed", "sqlite.no_transaction 0 false | true")
+    }
+}
+
+spec "a wait for the connection" {
+    then "ends in a refusal that names the holder, where the holder awaits the one who waits" {
+        same(awaited_child() catch "failed", "true true put | mine")
+    }
+    then "is none at all under a busy wait of zero" {
+        same(refused_at_once() catch "failed", "sqlite.busy | put")
+    }
+    then "is left by a cancel, those behind it moving up" {
+        same(cancelled_waiter() catch "failed", "put put | next mine")
+    }
+}
+
+spec "the turn is let go" {
+    then "where the holder is cancelled" { same(cancelled_holder() catch "failed", "put | next | open false") }
+    then "where the holder traps under a guard" { same(trapped_holder() catch "failed", "trapped put put | other mine") }
+    then "where the database ends the transaction itself" {
+        same(ended_by_the_database() catch "failed", "undone put holds false | one other")
+    }
+    then "after two statements, where it was kept for both" { same(kept_over_two() catch "failed", "a a b b") }
+}

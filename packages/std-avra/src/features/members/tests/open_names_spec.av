@@ -1,0 +1,132 @@
+// A read of a member a type lacks is told the members that read could reach: a field and a method both, those of the
+// receiver's own instance, the nearest spelling first, and a few of many.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+
+/// A package declaring a sealed type over text, one of two fields, and a method and a static of each.
+const KEPT: string = "use @std.meta.{sealed}\n\n@sealed\nexport type Kept<V> = { held: List<V> }\nexport impl Kept<V> {\n    static fn none() -> Kept<V> { Kept { held: [] } }\n    fn at(i: int) -> V? { self.held.get(i) }\n    fn each() -> List<V> { self.held }\n    fn whole() -> bool { self.held.is_empty() }\n}\nexport fn kept(n: int) -> Kept<int> { Kept { held: [n] } }\n"
+
+/// The help of each absence the program `main` is refused for, `beside` the packages it names.
+fn helped(main: string, beside: Map<string, string> = {}) -> string {
+    prelude_built(main, beside).refused.map(it.voice.help ?? it.voice.said).join(" / ")
+}
+
+/// `@std/meta` as a program marking a type sealed reads it.
+const META: string = "export type Type = { name: string }\nexport fn sealed(_t: Type) {}\n"
+
+/// The help of each absence of a program reading the package of `Kept`.
+fn helped_of_kept(main: string) -> string { helped("use @m.kept.{Kept, kept}\n${main}\n", {"@m.kept": KEPT, "@std.meta": META}) }
+
+/// A record of two fields, and an impl giving it two methods and a static.
+const PAIR: string = "type P = { a: int, b: string }\nimpl P {\n    static fn made() -> P { P { a: 1, b: \"\" } }\n    fn total() -> int { self.a }\n    fn named() -> string { self.b }\n}\n"
+
+spec "an absent member — told what the type has" {
+    then "a read hears the fields, then the methods" { same(helped("${PAIR}let n = P.made().zzz"), "`P` has `a`, `b`, `total`, `named`") }
+    then "a call hears the methods, then the fields" { same(helped("${PAIR}let n = P.made().zzz()"), "`P` has `total`, `named`, `a`, `b`") }
+    then "a read off the type's own name hears its statics" { same(helped("${PAIR}let n = P.zzz()"), "`P` has `made`") }
+    then "a name one slip from a member's hears that member first" {
+        all_of(
+            [
+                same(helped("${PAIR}let n = P.made().totl()"), "`P` has `total`, `named`, `a`, `b`"),
+                same(
+                    helped("${PAIR}let n = P.made().nmaed()"),
+                    "`P` has `named`, `total`, `a`, `b`",
+                ),
+                same(helped("${PAIR}let n = P.made().totel"), "`P` has `total`, `a`, `b`, `named`"),
+            ],
+        )
+    }
+    then "a type of many members names a few, and how many more" {
+        same(
+            helped(
+                "type M = { a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, kind: int }\nfn f(m: M) -> int { m.knd }",
+            ),
+            "`M` has `kind`, `a1`, `a2`, `a3`, `a4`, `a5` and 2 more",
+        )
+    }
+}
+
+spec "an absent member — told by who asks" {
+    then "a sealed type's methods and fields are open outside its module" {
+        all_of(
+            [
+                same(
+                    helped_of_kept("let n = kept(1).filter((x) -> x > 0)"),
+                    "`Kept<int>` has `at`, `each`, `whole`, `held`",
+                ),
+                same(
+                    helped_of_kept("let n = kept(1).size"),
+                    "`Kept<int>` has `held`, `at`, `each`, `whole`",
+                ),
+            ],
+        )
+    }
+    then "and in its own" {
+        same(
+            helped(
+                "use @std.meta.{sealed}\n\n@sealed\ntype Url = { text: string }\nimpl Url {\n    fn host() -> string { self.text }\n}\nfn f(u: Url) -> string { u.hst() }",
+                {"@std.meta": META},
+            ),
+            "`Url` has `host`, `text`",
+        )
+    }
+    then "a method for another instance of a generic type is not offered" {
+        same(
+            helped(
+                "type B<T> = { v: T }\nimpl B<int> {\n    fn twice() -> int { self.v * 2 }\n}\nimpl B<string> {\n    fn shout() -> string { self.v }\n}\nimpl B<T> {\n    fn inner() -> T { self.v }\n}\nfn f(b: B<int>) -> int { b.zzz() }",
+            ),
+            "`B<int>` has `twice`, `inner`, `v`",
+        )
+    }
+    then "a trait's method is a member of the type an impl fills it for, of a parameter it bounds, and of its `dyn`" {
+        let sized = "trait Sized {\n    fn size() -> int\n    fn twice() -> int { self.size() * 2 }\n}\ntype P = { a: int }\nimpl Sized for P {\n    fn size() -> int { self.a }\n}\n"
+        all_of(
+            [
+                same(
+                    helped("${sized}fn f(p: P) -> int { p.zzz() }"),
+                    "`P` has `size`, `twice`, `a`",
+                ),
+                same(
+                    helped("${sized}fn f<T: Sized>(p: T) -> int { p.zzz() }"),
+                    "`T` has `size`, `twice`",
+                ),
+                same(
+                    helped("${sized}fn f(p: dyn Sized) -> int { p.zzz() }\nlet n = f(P { a: 1 })"),
+                    "`dyn Sized` has `size`, `twice`",
+                ),
+            ],
+        )
+    }
+    then "an enum's value hears its members, and its name its variants" {
+        let kind = "enum K {\n    Low\n    High(int)\n}\nimpl K {\n    fn rank() -> int { 1 }\n}\n"
+        all_of(
+            [
+                same(helped("${kind}fn f(k: K) -> int { k.zzz() }"), "`K` has `rank`"),
+                same(helped("${kind}fn f() -> K { .Lwo }"), "`K` has `Low`, `High`"),
+            ],
+        )
+    }
+    then "a named type hears its own members, then those of the shape it stands over" {
+        same(
+            helped(
+                "type Rows = { n: int }\ntype Top = Rows\nimpl Top {\n    fn best() -> int { self.of.n }\n}\nfn f(t: Top) -> int { t.bst() }",
+            ),
+            "`Top` has `best`, `of`, `n`",
+        )
+    }
+    then "a type of the language's hears its verbs, never one for another instance" {
+        all_of(
+            [
+                same(helped("let n = [2, 1].srted()").split(", ").first() ?? "", "`List<int>` has `sorted`"),
+                same(
+                    helped("let n = [true].srted()").split(" and ").first() ?? "",
+                    "`List<bool>` has `map`, `filter`, `filter_map`, `flat_map`, `take`, `drop`",
+                ),
+                same(
+                    helped("let n = \"a\".lenght").split(", ").first() ?? "",
+                    "`string` has `length`",
+                ),
+            ],
+        )
+    }
+}

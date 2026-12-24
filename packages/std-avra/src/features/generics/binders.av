@@ -1,0 +1,183 @@
+//! A TYPE PARAMETER IS ITS BINDER'S: each fn, impl, type and component over parameters binds its own, and a name it
+//! lists reads, wherever it is written inside it, as the parameter of the nearest binder that lists it — never as the
+//! name alone. So two fns of one definition each writing `T` write two types, each bound as its own fn says, and an
+//! impl's parameter is bound as its type's parameter at that place is. A trait's own parameters stay their names':
+//! `Self` reads them so in every trait's defaults.
+use @std.engine.encoding.{Encoded}
+use @std.syntax.{SyntaxBinder, SyntaxHead, SyntaxTree, SyntaxType, made_type}
+use avra.{AvraDecl, AvraFn_, AvraImpl_, AvraTparams}
+use items.{avra_spelled, bounds_in, fns_held, impl_params, own_tparams, params_of, statements}
+use types.{AvraDeclaredTypes, AvraFaceHeaded, AvraLayers}
+
+/// A binder of type parameters in a definition's tree: its node, the first node of its subtree, the name each parameter
+/// it binds is written by, the node each is written at, and the traits bounding each, by place.
+@Encoded
+export type AvraBinder = {
+    at: int,
+    from: int,
+    params: List<string>,
+    nodes: List<int> = [],
+    bounded: List<List<SyntaxType>> = [],
+}
+
+/// The binders of a definition's tree, each before any it stands within.
+@Encoded
+export type AvraBinders = { binders: List<AvraBinder> = [] }
+
+impl AvraBinder {
+    /// The head its parameter `name` is.
+    fn head(name: string) -> SyntaxHead { SyntaxHead.Bound(name, SyntaxBinder { at: self.at }) }
+
+    /// Whether it binds `name` where the node `e` stands.
+    fn binds_at(e: int, name: string) -> bool { self.from <= e && e <= self.at && self.params.contains(name) }
+
+    /// The head each name reads as inside it: its own parameters over what `outer` places.
+    fn placing(outer: Map<string, SyntaxHead>) -> Map<string, SyntaxHead> {
+        mut placed = outer
+        for p in self.params { placed.set(p, self.head(p)) }
+        placed
+    }
+}
+
+impl AvraBinders {
+    /// The head the name `name` written at the node `e` reads as: the parameter of the nearest binder over `e` that
+    /// lists it; none where none does.
+    fn placed_at(e: int, name: string) -> SyntaxHead? { self.binders.find(it.binds_at(e, name))?.head(name) }
+
+    /// Whether the parameter `name` written at the node `e` is bound by a binder around its own too.
+    fn shadows(e: int, name: string) -> bool {
+        let own? = self.binders.find(it.nodes.contains(e)) else { return false }
+        self
+            .binders
+            .any(
+                (b) -> b.at != own.at &&
+                    b.from <= own.from &&
+                    own.at <= b.at &&
+                    b.params.contains(name),
+            )
+    }
+
+    /// The layer the definition reads its type parameters in: each binder's own, with every trait that bounds it — a
+    /// bound parameter known whole, with the members its traits declare and no other.
+    fn declared() -> AvraDeclaredTypes {
+        mut bounded: Map<SyntaxHead, List<SyntaxType>> = {}
+        for b in self.binders {
+            for i, p in b.params {
+                let traits = b.bounded.get(i) ?? []
+                if !traits.is_empty() { bounded.set(b.head(p), traits) }
+            }
+        }
+        AvraDeclaredTypes {
+            bounded: bounded,
+            whole: bounded.keys(),
+            parameters: [b.head(p) for b in self.binders for p in b.params],
+        }
+    }
+}
+
+/// The binders of the tree `t`, statement by statement: each fn's, then its declaration's — each name read as `head`
+/// places it, under what `seen` declares. An impl binds the names its type's arguments write that name no type `seen`
+/// declares — or, writing none, its type's own parameters — each bound as its type's parameter at that place is.
+export fn binders_in(t: SyntaxTree, seen: AvraLayers, head: fn(string) -> SyntaxHead) -> AvraBinders {
+    AvraBinders {
+        binders: [b for s in statements(t) for d in [s.decl()] if d != null for b in statement_binders(t, d!, seen, head)],
+    }
+}
+
+/// The binders the declaration `d` holds: each of its fns', then its own.
+fn statement_binders(t: SyntaxTree, d: AvraDecl, seen: AvraLayers, head: fn(string) -> SyntaxHead) -> List<
+    AvraBinder,
+> {
+    let own = if d.impl_() == null { own_binder(t, d, head) } else { impl_binder(t, d.at, d.impl_()!, seen, head) }
+    let outer = own?.placing({}) ?? {}
+    [fn_binder(t, f, head, outer) for f in fns_held(d) if !params_of(f.tparams()).is_empty()]
+        .concat(if own == null { [] } else { [own!] })
+}
+
+/// The binder over the parameters `ps` at the node `at` of `t`.
+fn spanned(t: SyntaxTree, at: int, ps: AvraTparams?) -> AvraBinder {
+    AvraBinder {
+        at: at,
+        from: at - t.size(at) + 1,
+        params: params_of(ps),
+        nodes: (ps?.tparam() ?? []).map(it.at),
+    }
+}
+
+/// The fn `f`'s binder, inside what `outer` places.
+fn fn_binder(
+    t: SyntaxTree,
+    f: AvraFn_,
+    head: fn(string) -> SyntaxHead,
+    outer: Map<string, SyntaxHead>,
+) -> AvraBinder {
+    let b = spanned(t, f.at, f.tparams())
+    b with { bounded: bounds_by_place(f.tparams(), head, b.placing(outer)) }
+}
+
+/// The declaration `d`'s binder over its own parameters: none where it declares none, or is a trait — a trait's own
+/// parameters stay their names' because the global `Self` bound reads them so in every trait's default.
+fn own_binder(t: SyntaxTree, d: AvraDecl, head: fn(string) -> SyntaxHead) -> AvraBinder? {
+    if d.trait_() != null { return null }
+    let ps = own_tparams(d)
+    if params_of(ps).is_empty() { return null }
+    let b = spanned(t, d.at, ps)
+    b with { bounded: bounds_by_place(ps, head, b.placing({})) }
+}
+
+/// The impl `i`'s binder, at the node `at`: none where it binds nothing.
+fn impl_binder(
+    t: SyntaxTree,
+    at: int,
+    i: AvraImpl_,
+    seen: AvraLayers,
+    head: fn(string) -> SyntaxHead,
+) -> AvraBinder? {
+    let n? = i.target() ?? i.head() else { return null }
+    let target = head(n.ident()?.written() ?? "")
+    let written = (n.params()?.targ() ?? []).map(avra_spelled(it.tree, it.at).word())
+    let bounds = seen.param_bounds(target)
+    if written.is_empty() {
+        let params = seen.params_of(target)
+        if params.is_empty() { return null }
+        return AvraBinder {
+            at: at,
+            from: at - t.size(at) + 1,
+            params: params,
+            bounded: [bounds.get(k) ?? [] for k, _p in params],
+        }
+    }
+    let params = impl_params(i).filter((p) -> !seen.names_type(head(p)))
+    if params.is_empty() { return null }
+    let place = (p: string) -> (0..written.length).find((k) -> written[k] == p) ?? written.length
+    AvraBinder {
+        at: at,
+        from: at - t.size(at) + 1,
+        params: params,
+        bounded: params.map((p) -> bounds.get(place(p)) ?? []),
+    }
+}
+
+/// The traits bounding each of the parameters `ps` declares, by place: each its bound names, its trait as `head` places
+/// it and its arguments read as `placing` reads each name.
+fn bounds_by_place(
+    ps: AvraTparams?,
+    head: fn(string) -> SyntaxHead,
+    placing: Map<string, SyntaxHead>,
+) -> List<List<SyntaxType>> {
+    let bounds = bounds_in(ps)
+    params_of(ps)
+        .map(
+            (p) -> [made_type(head(b.trait_name), b.args.map(it.respelled(placing))) for b in bounds if b.param == p],
+        )
+}
+
+/// The traits bounding each own parameter of the type `h` declares, by place, each named as its file names it.
+export fn own_bounds(h: AvraFaceHeaded) -> List<List<SyntaxType>> {
+    h
+        .face
+        .params
+        .map(
+            (p) -> [made_type(h.surface.head(b.trait_name), b.args.map(it.respelled(h.surface.renamed))) for b in h.face.bounded if b.param == p],
+        )
+}

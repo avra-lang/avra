@@ -1,0 +1,305 @@
+// A fn's code hash, as a program answers `@std/meta`'s `code_hash`: an edit to the fn or to what it calls moves it, a
+// rename or a reindent moves nothing, and anything but a declared fn's name is refused.
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.time.{now_ms}
+use @std.ir.{Ins}
+use items.{AvraSourceFile, AvraSymbol, META}
+use package.{AvraPackage, AvraSources}
+use @std.test.{same}
+
+/// `@std/meta`'s `code_hash`, as the program reads it.
+const META_TEXT: string = "export fn code_hash<F>(_f: F) -> string? { null }\n"
+
+/// What the program whose entry is `main` answers for each code hash it asks, in a fresh engine: the hashes, then what
+/// it refuses.
+fn hashed(main: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
+    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    real_prelude_listed()
+    let b = built_from(["src/main.av", "use @std.meta.{code_hash}\n\n${main}"])
+    "${[s for i in b.entry.ins for s in texts_of(i)].join(" ")} — ${b.refused.map(it.voice.said).join(" / ")}"
+}
+
+/// The entry of a program asking the hash of `f`, whose body is `does`: each hash it asks called, then answered.
+fn asking(does: string) -> List<string> {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
+    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    real_prelude_listed()
+    let entry = listed_from(
+        [
+            "src/main.av",
+            "use @std.meta.{code_hash}\n\nfn f() -> int { ${does} }\n\nlet h = code_hash(f)\n",
+        ],
+    )
+        .last()!
+    let u = P.entry_read(entry).unit
+    [u.hashes_called(), u.hashes_answered((t) -> P.code_hashed(entry, t))]
+        .map((x) -> [s for i in x.ins for s in asked_text(i)].join(" "))
+}
+
+/// What an instruction that asks a hash says of it: the text it holds, or the fn it calls.
+fn asked_text(i: Ins) -> List<string> {
+    match i { .ConstStr(_, s) -> [s], .Call(_, name, _) -> [name], rest -> [] }
+}
+
+/// The text a constant instruction holds.
+fn texts_of(i: Ins) -> List<string> {
+    match i { .ConstStr(_, s) -> [s], rest -> [] }
+}
+
+/// Whether two programs answer one hash, both answering one.
+fn alike(a: string, b: string) -> string {
+    let x = hashed(a)
+    let y = hashed(b)
+    if x.split(" — ")[0].length != 64 { return "no hash: ${x}" }
+    if x == y { "alike" } else { "apart" }
+}
+
+/// The hash of a fn of the program's own that calls `q_answer`, which the package `@q.lib` leaves to the host: its C says
+/// `c`, compiled under `defines`.
+fn over_lib(c: int, defines: string) -> string {
+    let dir = "/tmp/avra-code-hash-${this_process()}-${now_ms()}"
+    let _ = make_dirs("${dir}/src/c")
+    let _ = write_text("${dir}/src/c/lib.c", "int q_answer(void) { return ${c} + A; }\n")
+    let _ = write_text(
+        "${dir}/avra.toml",
+        "[package]\nname = \"@q/lib\"\nversion = \"0.0.1\"\n\n[link]\ndefines = [\"${defines}\"]\n",
+    )
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
+    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    ctx.engine.place("@q.lib", dir)
+    ctx.engine
+        .buffered(EnginePlace.Package("@q.lib").at("src/lib.av"), "export extern fn q_answer() -> int\n")
+    AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    real_prelude_listed()
+    let b = built_from(
+        [
+            "src/main.av",
+            "use @std.meta.{code_hash}\nuse @q.lib.{q_answer}\n\nfn f() -> int { q_answer() }\n\nlet h = code_hash(f)\n",
+        ],
+    )
+    let _ = removed_tree(dir)
+    "${[s for i in b.entry.ins for s in texts_of(i)].join(" ")}${b.refused.map(it.voice.said).join(" / ")}"
+}
+
+/// What editing the program `before` into `after` does to the code hash: whether it moved, whether it is
+/// what a fresh engine answers of `after`, and how often the order of its units and its hashes were worked out again.
+fn edited(before: string, after: string) -> string {
+    let fresh = fresh_hashes(after)
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let entry = meta_listed(before)
+    let was = hashes_shown(entry)
+    let worked = (q: string) -> ctx.engine
+        .worked()
+        .filter((w) -> w.ends_with("AvraPackage.${q}"))
+        .length
+    let orders = worked("code_order")
+    let hashes = worked("code_hashes")
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/main.av"), after)
+    let now = hashes_shown(entry)
+    "${if was == now { "stood" } else { "moved" }}, ${if now == fresh && now.contains(" ") { "as fresh" } else { "stale" }}, orders ${worked("code_order") - orders}, hashes ${worked("code_hashes") - hashes}"
+}
+
+/// Each code hash the program whose entry is `entry` asks.
+fn hashes_shown(entry: string) -> string { P.code_hashes(entry).values().join(" ") }
+
+/// Every code hash the program `main` asks, in a fresh engine.
+fn fresh_hashes(main: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    hashes_shown(meta_listed(main))
+}
+
+/// The program whose entry is `main` listed beside `@std/meta`: its entry.
+fn meta_listed(main: string) -> string {
+    in_force().buffered(EnginePlace.Package(META).at("src/meta.av"), META_TEXT)
+    AvraPackage { name: META }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    real_prelude_listed()
+    listed_from(["src/main.av", main]).last()!
+}
+
+spec "code hash — answered by the program" {
+    then "a declared fn's hash is answered as text" {
+        same(
+            "${hashed("fn f(n: int) -> int { n + 1 }\n\nlet h = code_hash(f)\n").split(" ")[0].length}",
+            "64",
+        )
+    }
+    then "an edit to a fn it never calls moves nothing" {
+        same(
+            alike(
+                "fn f(n: int) -> int { n + 1 }\n\nfn g() -> int { 1 }\n\nlet h = code_hash(f)\nlet k = g()\n",
+                "fn g() -> int { 22 }\n\nfn f(n: int) -> int { n + 1 }\n\nlet h = code_hash(f)\nlet k = g()\n",
+            ),
+            "alike",
+        )
+    }
+    then "a call of the fn names it as the fn itself" {
+        same(
+            alike(
+                "fn f(n: int) -> int { n + 1 }\n\nlet h = code_hash(f)\n",
+                "fn f(n: int) -> int { n + 1 }\n\nlet h = code_hash(f(1))\n",
+            ),
+            "alike",
+        )
+    }
+    then "an edit to the fn's body moves it" {
+        same(
+            alike(
+                "fn f(n: int) -> int { n + 1 }\n\nlet h = code_hash(f)\n",
+                "fn f(n: int) -> int { n + 2 }\n\nlet h = code_hash(f)\n",
+            ),
+            "apart",
+        )
+    }
+    then "a rename of the fn moves nothing" {
+        same(
+            alike(
+                "fn f(n: int) -> int { n + 1 }\n\nlet h = code_hash(f)\n",
+                "fn renamed(n: int) -> int { n + 1 }\n\nlet h = code_hash(renamed)\n",
+            ),
+            "alike",
+        )
+    }
+    then "a reindent moves nothing" {
+        same(
+            alike(
+                "fn f(n: int) -> int { n + 1 }\n\nlet h = code_hash(f)\n",
+                "\n\nfn f(n: int) -> int {\n    n + 1\n}\n\nlet h = code_hash(f)\n",
+            ),
+            "alike",
+        )
+    }
+    then "an edit to a fn it calls moves it" {
+        same(
+            alike(
+                "fn k(n: int) -> int { n * 2 }\n\nfn f(n: int) -> int { k(n) + 1 }\n\nlet h = code_hash(f)\n",
+                "fn k(n: int) -> int { n * 3 }\n\nfn f(n: int) -> int { k(n) + 1 }\n\nlet h = code_hash(f)\n",
+            ),
+            "apart",
+        )
+    }
+    then "a rename of a fn it calls moves nothing" {
+        same(
+            alike(
+                "fn k(n: int) -> int { n * 2 }\n\nfn f(n: int) -> int { k(n) + 1 }\n\nlet h = code_hash(f)\n",
+                "fn twice(n: int) -> int { n * 2 }\n\nfn f(n: int) -> int { twice(n) + 1 }\n\nlet h = code_hash(f)\n",
+            ),
+            "alike",
+        )
+    }
+    then "another package's C is part of it where that package answers what the fn calls: its text, and what it is compiled by" {
+        let first = over_lib(1, "A=1")
+        same(
+            "${first.length} ${over_lib(1, "A=1") == first} ${over_lib(2, "A=1") == first} ${over_lib(1, "A=2") == first}",
+            "64 true false false",
+        )
+    }
+    then "a recursion hashes" {
+        same(
+            alike(
+                "fn f(n: int) -> int { if n == 0 { 0 } else { f(n - 1) } }\n\nlet h = code_hash(f)\n",
+                "fn g(n: int) -> int { if n == 0 { 0 } else { g(n - 1) } }\n\nlet h = code_hash(g)\n",
+            ),
+            "alike",
+        )
+    }
+    then "two fns calling each other hash by what each does, whatever they are named" {
+        let cycle = (a: string, b: string, n: int, asked: string) -> "fn ${a}(n: int) -> int { if n == 0 { 1 } else { ${b}(n - 1) } }\n\nfn ${b}(n: int) -> int { if n == 0 { ${n} } else { ${a}(n - 1) } }\n\nlet h = code_hash(${asked})\n"
+        same(
+            [
+                alike(cycle("even", "odd", 0, "even"), cycle("is_even", "a", 0, "is_even")),
+                alike(cycle("even", "odd", 0, "even"), cycle("even", "odd", 0, "odd")),
+                alike(cycle("even", "odd", 0, "even"), cycle("even", "odd", 2, "even")),
+            ]
+                .join(" "),
+            "alike apart apart",
+        )
+    }
+    then "two fns one calls in turn hash apart where what each does is swapped" {
+        let pair = (a: int, b: int) -> "fn a() -> int { ${a} }\n\nfn b() -> int { ${b} }\n\nfn f() -> int { a() * 10 + b() }\n\nlet h = code_hash(f)\n"
+        same("${alike(pair(1, 2), pair(1, 2))} ${alike(pair(1, 2), pair(2, 1))}", "alike apart")
+    }
+    then "an edit far down a long cycle moves the hash, and a rename there moves nothing" {
+        let ring = (n: int, last: string, does: int) -> {
+            let name = (i: int) -> if i == n - 1 { last } else { "f${i}" }
+            let fns = ["fn ${name(i)}(n: int) -> int { if n == 0 { ${if i == n - 1 { does } else { 0 }} } else { ${name((i + 1) % n)}(n - 1) } }" for i in 0..n]
+            "${fns.join("\n\n")}\n\nlet h = code_hash(f0)\n"
+        }
+        same(
+            "${alike(ring(30, "z", 5), ring(30, "y", 5))} ${alike(ring(30, "z", 5), ring(30, "z", 6))}",
+            "alike apart",
+        )
+    }
+    then "an edit of a body no hash reaches works out neither the order nor the hashes again, in one file with those they reach" {
+        let text = (does: string) -> "use @std.meta.{code_hash}\n\nfn g() -> int { ${does} }\n\nfn k() -> int { 4 }\n\nfn f() -> int { k() }\n\nlet h = code_hash(f)\nlet j = code_hash(k)\nlet n = g()\n"
+        same(edited(text("1"), text("2")), "stood, as fresh, orders 0, hashes 0")
+    }
+    then "an edit of a body that names what it named works out no order again, and answers as a fresh program does" {
+        let text = (does: string) -> "use @std.meta.{code_hash}\n\nfn g() -> int { ${does} }\n\nfn k() -> int { 4 }\n\nfn f() -> int { g() }\n\nlet h = code_hash(f)\nlet j = code_hash(k)\n"
+        same(
+            "${edited(text("1"), text("2"))} | ${edited(text("1"), text("k()"))}",
+            "moved, as fresh, orders 0, hashes 1 | moved, as fresh, orders 1, hashes 1",
+        )
+    }
+    then "what asks a hash stays as it was where the hash moves, calling it by name" {
+        let was = asking("1")
+        let now = asking("2")
+        same(
+            "${was[0] == now[0]} ${was[1] == now[1]} ${was[0].contains("code hash of")}",
+            "true false true",
+        )
+    }
+    then "a value that names no declared fn is refused" {
+        same(
+            hashed("let h = code_hash(3)\n"),
+            " — `code_hash` hashes a declared fn, named where it is called",
+        )
+    }
+}
+
+/// The key of the code beneath the fn `f` of the program `text`, no program asking it: none where only a program says.
+fn beneath(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let path = listed_from(["src/main.av", text]).last()!
+    P
+        .code_beneath(AvraSymbol { head: P.placed(AvraSourceFile.Written(path)).head("f"), package: P.name }) ?? "none"
+}
+
+/// What an edit of the program `text`, `from` read as `to`, makes of the key of the code beneath its fn `f`.
+fn beneath_edited(text: string, from: string, to: string) -> string {
+    let was = beneath(text)
+    if was == "none" { return was }
+    if was == beneath(text.replace(from, to)) { "stood" } else { "moved" }
+}
+
+spec "code_beneath — what a fn does, no program asking" {
+    then "what it calls moves it, and what it does not leaves it" {
+        let text = "fn g() -> int { 1 }\n\nfn k() -> int { 4 }\n\nfn f() -> int { g() }\n"
+        same(
+            "${beneath_edited(text, "{ 1 }", "{ 2 }")} ${beneath_edited(text, "{ 4 }", "{ 5 }")}",
+            "moved stood",
+        )
+    }
+    then "a fn it hands on, a closure it makes and a method its `dyn` value calls move it" {
+        let handed = "fn g(n: int) -> int { n + 1 }\n\nfn over(h: fn(int) -> int) -> int { h(1) }\n\n"
+        let boxed = "trait Told { fn said() -> int }\n\ntype A = { n: int }\n\ntype B = { n: int }\n\nimpl Told for A { fn said() -> int { self.n + 1 } }\n\nimpl Told for B { fn said() -> int { self.n + 3 } }\n\nfn told(t: dyn Told) -> int { t.said() }\n\nfn f() -> int { told(A { n: 1 }) }\n"
+        same(
+            [
+                beneath_edited("${handed}fn f() -> int { over(g) }\n", "n + 1", "n + 2"),
+                beneath_edited("${handed}fn f() -> int { over((n) -> g(n)) }\n", "n + 1", "n + 2"),
+                beneath_edited(boxed, "self.n + 1", "self.n + 2"),
+                beneath_edited(boxed, "self.n + 3", "self.n + 4"),
+            ]
+                .join(" "),
+            "moved moved moved stood",
+        )
+    }
+    then "one that reaches a refused body is told by no key" { same(beneath("fn g() -> int { missing }\n\nfn f() -> int { g() }\n"), "none") }
+}

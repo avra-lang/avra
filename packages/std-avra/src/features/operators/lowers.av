@@ -1,0 +1,96 @@
+//! WHAT AN OPERATOR LOWERS TO: `&&` and `||` as regions, the right side asked only where the left does not decide, and every other operator over two registers.
+use @std.ir.{Ins, Layout, Operation, Reg, Slot, StaticBox}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use items.{AvraVoice}
+use lowers.{AvraLowering, lowering, settling, unscalar}
+
+/// The bits of the double -1.0: a fraction negated is multiplied by it, which flips its sign exactly — a zero's too.
+const MINUS_ONE: int = -4616189618054758400
+
+/// A binary operation: the operation its operator spells, over its two operands — each read as its peer's type — answering
+/// in its node's layout.
+@lowering
+fn bin(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let op? = cx.operation_at(e) else { return cx.refuse(e, no_operation(cx.text(args[0]))) }
+    let a? = cx.operand_for(e, args[1], cx.operand_type(args[2])) else { return null }
+    let b? = cx.operand_for(e, args[2], cx.operand_type(args[1])) else { return null }
+    let a_null = cx.minted_absence(a)
+    if a_null || cx.minted_absence(b) {
+        let other = cx.nodes(args[if a_null { 2 } else { 1 }]).first() ?? e
+        return cx.null_compared(e, op, if a_null { b } else { a }, cx.read_type(other).nullable())
+    }
+    let left = cx.nodes(args[1]).first() ?? e
+    let right = cx.nodes(args[2]).first() ?? e
+    let ta = cx.read_type(left)
+    let tb = cx.read_type(right)
+    if !cx.held_layout(a).scalar() && !cx.alike(e, ta) { return null }
+    if ta.nullable() && !tb.nullable() {
+        let lifted? = cx.filled(right, b, ta) else { return null }
+        return cx.compared(e, op, a, lifted)
+    }
+    if tb.nullable() && !ta.nullable() {
+        let lifted? = cx.filled(left, a, tb) else { return null }
+        return cx.compared(e, op, lifted, b)
+    }
+    let held = cx.held_layout(a)
+    if held.scalar() {
+        let l? = cx.laid(e) else { return null }
+        return cx.minted(l, (r) -> Ins.Bin(r, op, a, b))
+    }
+    cx.compared(e, op, a, b)
+}
+
+/// `&&` or `||`: a region over the left side — the right asked where the left does not decide, the deciding truth
+/// answered where it does (the bool law: never a `Bin` over truths).
+@lowering
+fn logic(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let both = cx.text(args[0]) == "&&"
+    let a? = cx.operand(e, args[1]) else { return null }
+    cx
+        .chosen(
+            Layout.Truth,
+            a,
+            (c) -> if both { c.operand(e, args[2]) } else { c.truth(true) },
+            (c) -> if both { c.truth(false) } else { c.operand(e, args[2]) },
+        )
+}
+
+/// `-`: a whole number taken from zero, a fraction times -1.0.
+@lowering
+fn negate(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let v? = cx.operand(e, args[0]) else { return null }
+    match cx.held_layout(v) {
+        .Word -> {
+            let zero = cx.word(0)
+            cx.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, zero, v))
+        },
+        .Real -> {
+            let minus_one = cx.minted(Layout.Real, (r) -> Ins.ConstFloat(r, MINUS_ONE))
+            cx.minted(Layout.Real, (r) -> Ins.Bin(r, Operation.Mul, v, minus_one))
+        },
+        .Void or .Truth or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> cx.refuse(e, unscalar("-", cx.held_layout(v).spelled())),
+    }
+}
+
+/// A whole number negated: the word taken from zero.
+@settling("negate")
+fn negate_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    let n? = cx.nodes(args[0]).first() else { return null }
+    if !cx.typed_as(e, want) { return null }
+    let s? = cx.data_slot(n, want, boxes) else { return null }
+    match s { .Int(v) -> Slot.Int(0 - v), rest -> null }
+}
+
+/// An operator spells a machine operation.
+fn no_operation(s: string) -> AvraVoice { AvraVoice { said: "`${s}` spells no machine operation" } }
+
+export impl AvraLowering {
+    /// Whether `r` is the absence `null` mints.
+    fn minted_absence(r: Reg) -> bool { self.absences.get().has(r.index) }
+}

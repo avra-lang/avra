@@ -1,0 +1,100 @@
+// A question answering a map is kept a part an entry, and read one key at a time.
+use tests.support.store_in_memory.{StoreInMemory, store_in_memory}
+use answer_parts.{AnswerParts}
+use query_engine.{QueryEngine, query_engine}
+use saved_derive.{Saved}
+use saved_query.{ListedQuery, definitions_of, input, parted_query, query, query_definition}
+use @std.test.{facts, same}
+
+/// What each path holds, changed by a case between its engines.
+once fn world() -> Cell<Map<string, string>> {
+    let held: Map<string, string> = {}
+    Cell.new(held)
+}
+
+@input("summary")
+fn words_in(_engine: QueryEngine, path: string) -> string { world().get().get(path) ?? "" }
+
+/// A word, as a key.
+@Saved
+type Word = { text: string }
+
+/// How long a word is, as a value.
+@Saved
+type Length = { letters: int }
+
+/// Each word of `path`, by how long it is.
+@parted_query("summary")
+fn lengths(engine: QueryEngine, path: string) -> Map<Word, Length> {
+    let found: Map<Word, Length> = {}
+    mut held = found
+    for w in words_in(engine, path).split(" ") { held.set(Word { text: w }, Length { letters: w.length }) }
+    held
+}
+
+/// How many times a reader of one word worked out its answer, in this process.
+once fn reader_ran() -> Cell<int> { Cell.new(0) }
+
+/// The length of `word` in `path`, read through its own part.
+@query("summary")
+fn length_of(engine: QueryEngine, path: string, word: string) -> int {
+    reader_ran().set(reader_ran().get() + 1)
+    lengths_at(engine, path, Word { text: word })?.letters ?? -1
+}
+
+/// A shelf of words.
+@Saved
+type Shelf = { path: string }
+
+impl Shelf {
+    /// Each word on the shelf, by how long it is.
+    @parted_query("summary")
+    fn widths(engine: QueryEngine) -> Map<Word, Length> { lengths(engine, self.path) }
+}
+
+collect listed_typed: List<ListedQuery> = @query_definition in self as ListedQuery { definition: it } by it.name
+
+/// An engine over `store`.
+fn over(store: StoreInMemory) -> QueryEngine { query_engine(store, definitions_of(listed_typed)) }
+
+spec "saved_query — a map kept in parts" {
+    let store = store_in_memory()
+
+    then "a key reads its value" {
+        world().set({"a": "apple fig"})
+        let engine = over(store)
+        facts(
+            {
+                "apple": lengths_at(engine, "a", Word { text: "apple" })?.letters == 5,
+                "fig": lengths_at(engine, "a", Word { text: "fig" })?.letters == 3,
+            },
+        )
+    }
+    then "a key it doesn't hold reads none" {
+        world().set({"a": "apple"})
+        same("${lengths_at(over(store), "a", Word { text: "pear" }) == null}", "true")
+    }
+    then "a reader of one key stands while another changes" {
+        world().set({"a": "apple fig"})
+        let first = over(store)
+        let _ = length_of(first, "a", "apple")
+        world().set({"a": "apple figs"})
+        let before = reader_ran().get()
+        let again = over(store)
+        let apple = length_of(again, "a", "apple")
+        let fig = length_of(again, "a", "figs")
+        facts(
+            {
+                "the answers": apple == 5 && fig == 4,
+                "only the changed key's reader ran again": reader_ran().get() == before + 1,
+            },
+        )
+    }
+    then "a method's map is read the same" {
+        world().set({"s": "oak ash"})
+        same(
+            "${Shelf { path: "s" }.widths_at(over(store), Word { text: "oak" })?.letters ?? -1}",
+            "3",
+        )
+    }
+}

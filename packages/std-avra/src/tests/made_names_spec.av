@@ -1,0 +1,247 @@
+// A name a generator makes is a declaration of the module it is made in, held to the law a written one is.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.annotations.generated.{AvraGenerated, AvraMade, generating, per_ask}
+use package.{AvraPackage, AvraSources}
+use tests.package_support.{APP}
+
+/// `@std.meta` as a generator reads it: a directive declares.
+const META: string = "export trait Declares {}\n\nexport type Type = { name: string }\n\nexport type Fn = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
+
+/// Two generators, of a type and of a fn, answering a directive.
+const GEN: string = "use @std.meta.{Directive, Fn, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: t.name } }\n\nexport fn wrapping(f: Fn) -> Directive { Directive { name: f.name } }\n"
+
+/// The file asking the generator, the type it marks named `name`.
+fn asking(name: string) -> string { "use @q.gen.{gen}\n\n@gen\nexport type ${name} = { k: int }\n" }
+
+/// The file asking the generator, the type it marks named `name` and kept private.
+fn asking_privately(name: string) -> string { asking(name).replace("export type", "type") }
+
+/// What `check` refuses of the package whose files are `asker`, asking a generator that makes `made`, and `other`, each
+/// where it stands.
+fn checked(made: string, asker: string, other: string) -> string { checked_of((_site) -> made, asker, other) }
+
+/// What `check` refuses of the package whose files are `asker` and `other`, the generator making `made` of an item's text.
+fn checked_of(made: fn(string) -> string, asker: string, other: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    checked_here(made, asker, other)
+}
+
+/// What `checked_of` answers, in the engine in force.
+fn checked_here(made: fn(string) -> string, asker: string, other: string) -> string {
+    asked_here(
+        made,
+        {"src/m/asker.av": asker, "src/m/other.av": other},
+        () -> APP
+            .checked()
+            .map((s) -> "${s.file.shown()}:${s.span.from} ${s.voice.kind?.word ?? s.voice.said}")
+            .join(" / "),
+    )
+}
+
+/// What `ask` answers over the package of the files `files`, each by its path, the generator making `made` of an item's text.
+fn asked_of(made: fn(string) -> string, files: Map<string, string>, ask: fn() -> string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    asked_here(made, files, ask)
+}
+
+/// What `asked_of` answers, in the engine in force.
+fn asked_here<T>(made: fn(string) -> string, files: Map<string, string>, ask: fn() -> T) -> T {
+    ctx generating = per_ask((a) -> AvraGenerated.Made([AvraMade { text: made(a.site) }]))
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META)
+    ctx.engine.buffered(EnginePlace.Package("@q.gen").at("src/gen.av"), GEN)
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@q.gen" }.list(AvraSources { root: "src", paths: ["src/gen.av"] })
+    APP.list(AvraSources { root: "src", paths: files.keys() })
+    ask()
+}
+
+/// What a generator makes of the item `site` marks: a type `V` whose one field is `a` for `T` and `c` for any other, and a
+/// member `m` that reads it.
+fn made_with_member(site: string) -> string {
+    let field = if site.contains("type T") { "a" } else { "c" }
+    "export type V = { ${field}: int }\n\nimpl V {\n    fn m() -> int { self.${field} }\n}\n"
+}
+
+/// What the check of a package comes to where one type of its first file asks for `clashing` members that its second file
+/// writes too: the members refused, the times who asked is worked out, and the items parsed.
+fn worked_for(clashing: int) -> List<int> {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let members = [i for i in 0..clashing].map((i) -> "    fn m${i}() -> int { ${i} }\n").join("")
+    let said = checked_here((_site) -> "impl T {\n${members}}\n", asking("T"), "impl T {\n${members}}\n")
+    let worked = ctx.engine.worked()
+    [said.split(" / ").filter(it.ends_with("declarations.member_twice")).length]
+        .concat([".asked_from", ".item_tree"].map((q) -> worked.filter(it.ends_with(q)).length))
+}
+
+/// A type of two fields, as a generator makes it.
+const MADE: string = "type V = { a: int, b: int }\n"
+
+/// A type of its name, of one field, as a person writes it.
+const WRITTEN: string = "type V = { b: int }\n"
+
+spec "a name a generator makes, and one a file writes" {
+    then "both exported by one module are refused where the generator is asked" {
+        same(
+            checked("export ${MADE}", asking("T"), "export ${WRITTEN}"),
+            "app/src/m/asker.av:18 declarations.made_twice",
+        )
+    }
+    then "one made private beside a written export, too" {
+        same(
+            checked(MADE, asking("T"), "export ${WRITTEN}"),
+            "app/src/m/asker.av:18 declarations.made_twice",
+        )
+    }
+    then "a private one written beside a made export is refused where it is written" {
+        same(
+            checked("export ${MADE}", asking("T"), WRITTEN),
+            "app/src/m/other.av:0 declarations.private_beside_export",
+        )
+    }
+    then "two private ones in two files are each their own file's" { same(checked(MADE, asking("T"), WRITTEN), "") }
+    then "two in the asking file itself are refused, exported or not" {
+        all_of(
+            [
+                same(
+                    checked("export ${MADE}", "${asking("T")}\nexport ${WRITTEN}", ""),
+                    "app/src/m/asker.av:18 declarations.made_twice",
+                ),
+                same(
+                    checked(MADE, "${asking("T")}\n${WRITTEN}", ""),
+                    "app/src/m/asker.av:18 declarations.made_twice",
+                ),
+            ],
+        )
+    }
+    then "a fn is held as a type is" {
+        same(
+            checked("export fn v() -> int { 1 }\n", asking("T"), "export fn v() -> int { 2 }\n"),
+            "app/src/m/asker.av:18 declarations.made_twice",
+        )
+    }
+    then "it is said of the very item that asked, where another of its file asks too" {
+        same(
+            checked(
+                "export type Of = { a: int }\n",
+                "${asking("T")}\n@gen\nexport type U = { k: int }\n",
+                "",
+            ),
+            "app/src/m/asker.av:51 declarations.made_twice",
+        )
+    }
+    then "a name the asking file passes on is passed on once, though its companion reads what the file reads" {
+        same(
+            checked(
+                "export type Of = { a: int }\n",
+                "export use m.other.{V}\n${asking("T")}",
+                "export ${WRITTEN}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "who asked for a member a generator makes" {
+    then "is worked out once a companion, however many of its members clash: two members more are two items parsed more" {
+        let one = worked_for(1)
+        let three = worked_for(3)
+        same(
+            "${one[0]} refused, ${one[1]} asked / ${three[0]} refused, ${three[1]} asked, ${three[2] - one[2]} parsed more",
+            "1 refused, 1 asked / 3 refused, 1 asked, 2 parsed more",
+        )
+    }
+}
+
+spec "a name a generator makes twice" {
+    then "in two files that export it is refused at the second asking" {
+        same(
+            checked("export ${MADE}", asking("T"), asking("U")),
+            "app/src/m/other.av:18 declarations.made_twice",
+        )
+    }
+    then "kept private in each is each file's own" { same(checked(MADE, asking("T"), asking("U")), "") }
+    then "of an item each file keeps private is each file's own, though the generator exports it" {
+        same(checked("export ${MADE}", asking_privately("T"), asking_privately("U")), "")
+    }
+    then "with the members of each, but never two of one type both files share" {
+        all_of(
+            [
+                same(
+                    checked(
+                        "export ${MADE}\nimpl V {\n    fn m() -> int { self.a }\n}\n",
+                        asking_privately("T"),
+                        asking_privately("U"),
+                    ),
+                    "",
+                ),
+                same(
+                    checked(
+                        "impl T {\n    fn m() -> int { 1 }\n}\n",
+                        asking("T"),
+                        "use @q.gen.{gen}\n\n@gen\ntype U = { k: int }\n",
+                    ),
+                    "app/src/m/other.av:18 declarations.member_twice",
+                ),
+            ],
+        )
+    }
+    then "each file reading the one it asked for" {
+        same(
+            checked_of(
+                (site) -> if site.contains("type T") { "export type V = { a: int }\n" } else { "export type V = { c: int }\n" },
+                "${asking_privately("T")}\nfn first(v: V) -> int { v.a }\n",
+                "${asking_privately("U")}\nfn second(v: V) -> int { v.c }\n",
+            ),
+            "",
+        )
+    }
+    then "each its own in a program that reaches a member of both" {
+        same(
+            asked_of(
+                made_with_member,
+                {
+                    "src/m/asker.av": "${asking_privately("T")}\nexport fn first() -> int { V { a: 1 }.m() }\n",
+                    "src/m/other.av": "${asking_privately("U")}\nexport fn second() -> int { V { c: 2 }.m() }\n",
+                    "src/main.av": "use m.asker.{first}\nuse m.other.{second}\n\nlet n = first() + second()\n",
+                },
+                () -> {
+                    let built = APP.program("src/main.av")
+                    let members = built.units.filter(it.symbol.member == "m").map(it.symbol.spelled()).distinct()
+                    "${built.refused.map(it.voice.said).join(" / ")}${members.length}"
+                },
+            ),
+            "2",
+        )
+    }
+    then "of a private item in one and an exported one in the other is refused" {
+        same(
+            checked("export ${MADE}", asking_privately("T"), asking("U")),
+            "app/src/m/other.av:18 declarations.made_twice",
+        )
+    }
+    then "of an exported fn it wraps is the module's, though the wrap moves the written fn aside" {
+        let asks = (name: string) -> "use @q.gen.{wrapping}\n\n@wrapping\nexport fn ${name}() -> int { 1 }\n"
+        same(
+            checked_of(
+                (site) -> "@wraps\nfn ${if site.contains("fn t(") { "t() -> int { t\$body() }" } else { "u() -> int { u\$body() }" }}\n\nexport ${MADE}",
+                asks("t"),
+                asks("u"),
+            ),
+            "app/src/m/other.av:23 declarations.made_twice",
+        )
+    }
+    then "of a private item stands beside a private one written in another file" {
+        same(checked("export ${MADE}", asking_privately("T"), WRITTEN), "")
+    }
+    then "twice in one file is refused, though the items are private" {
+        same(
+            checked("export ${MADE}", "${asking_privately("T")}\n@gen\ntype U = { k: int }\n", ""),
+            "app/src/m/asker.av:44 declarations.made_twice",
+        )
+    }
+}

@@ -1,0 +1,240 @@
+// Types as values: one id per structure, read by structure, a solve's terms grounded to a scheme and back.
+use @std.test.{same}
+use terms.{terms}
+use types.{
+    NULLABLE,
+    SyntaxType,
+    SyntaxTypeNode,
+    head_named,
+    interned,
+    made_type,
+    param_type,
+    scheme_type,
+    text_type,
+}
+
+fn int_type() -> SyntaxType { made_type(head_named("int")) }
+
+spec "types — values" {
+    then "one structure is one id" {
+        same(
+            "${made_type(head_named("List"), [int_type()]) == made_type(head_named("List"), [made_type(head_named("int"))])}",
+            "true",
+        )
+    }
+    then "two structures are two ids" {
+        same(
+            "${made_type(head_named("List"), [int_type()]) == made_type(head_named("List"), [made_type(head_named("string"))])}",
+            "false",
+        )
+    }
+    then "a type is read by its structure" {
+        let t = made_type(head_named("Map"), [made_type(head_named("string")), int_type()])
+        same(
+            "${t.head()?.name() ?? "-"} ${t.args().length} ${t.args()[1] == int_type()}",
+            "Map 2 true",
+        )
+    }
+    then "a nullable spells with its mark" {
+        same(
+            made_type(head_named("?"), [made_type(head_named("List"), [int_type()])]).spelled(),
+            "List<int>?",
+        )
+    }
+    then "a parameter is filled by its place" {
+        let scheme = made_type(head_named("fn"), [param_type(0), param_type(1)])
+        same(scheme.filled([int_type(), made_type(head_named("bool"))]).spelled(), "fn<int, bool>")
+    }
+}
+
+spec "types — a solve grounded and reopened" {
+    then "an open class grounds to a parameter, numbered as first met" {
+        let t = terms()
+        let a = t.open()
+        let b = t.open()
+        same(t.grounded(t.made(head_named("fn"), [b, a, b])).spelled(), "fn<'a, 'b, 'a>")
+    }
+    then "a grounded term reopens with shared parameters" {
+        let t = terms()
+        let scheme = made_type(head_named("fn"), [param_type(0), param_type(0)])
+        let s = t.slotted(scheme, Cell.new([]))
+        let _ = t.unified(t.arguments(s)[0], t.made(head_named("int"), []))
+        same(t.grounded(s).spelled(), "fn<int, int>")
+    }
+    then "grounding a bound term interns what it holds" {
+        let t = terms()
+        let a = t.open()
+        let _ = t.unified(a, t.made(head_named("List"), [t.made(head_named("int"), [])]))
+        same("${t.grounded(a) == made_type(head_named("List"), [int_type()])}", "true")
+    }
+}
+
+spec "types — the text boundary" {
+    then "a written type is its structure" {
+        same(text_type("Map<string, List<int>?>", []).spelled(), "Map<string, List<int>?>")
+    }
+    then "variables are parameters, numbered as first met" {
+        same(text_type("fn<'b, 'a, 'b>", []).spelled(), "fn<'a, 'b, 'a>")
+    }
+    then "a mark the caller names is a constructor; any other is read through" {
+        same(
+            "${text_type("dyn View?", ["dyn"]).spelled()} ${text_type("mut Cx", ["dyn"]).spelled()}",
+            "dyn<View>? Cx",
+        )
+    }
+    then "the same text is the same type as the one built" {
+        same(
+            "${text_type("List<int>", []) == made_type(head_named("List"), [made_type(head_named("int"))])}",
+            "true",
+        )
+    }
+}
+
+spec "types — instances" {
+    then "a body's own parameter names are read at the scheme's places, and filled by place" {
+        let body = text_type("Map<K, List<V>?>", [])
+        same(
+            body
+                .paramed({"K": 0, "V": 1}, [made_type(head_named("string")), made_type(head_named("int"))])
+                .spelled(),
+            "Map<string, List<int>?>",
+        )
+    }
+    then "an already-open parameter is no written name: fill leaves its place open" {
+        let opened = text_type("List<'t>", []).paramed({"K": 0}, [made_type(head_named("int"))])
+        same("${opened.spelled().contains("int")} ${opened.open()}", "false true")
+    }
+    then "a scheme matched against an actual type gives each parameter's fill" {
+        let fill = text_type("fn<List<'t>, fn<'t, 'u>, List<'u>>", [])
+            .matched(text_type("fn<List<int>, fn<int, bool>, List<bool>>", []))
+        same("${fill.get(0)?.spelled() ?? "-"} ${fill.get(1)?.spelled() ?? "-"}", "int bool")
+    }
+    then "a nullable seat matches what a plain value holds" {
+        same(
+            text_type("'t?", []).matched(made_type(head_named("int"))).get(0)?.spelled() ?? "-",
+            "int",
+        )
+    }
+    then "a scheme is open; a filled one is not" {
+        same(
+            "${text_type("List<'t>", []).open()} ${text_type("List<int>", []).open()}",
+            "true false",
+        )
+    }
+    then "a type's heads are its constructors, outermost first, its parameters none" {
+        same(
+            text_type("Map<string, List<'t>?>", []).heads().map(it.name()).join(" "),
+            "Map string ? List",
+        )
+    }
+}
+
+spec "types — saved" {
+    then "a type is saved as what it is, and read back as the same type" {
+        let t = made_type(
+            head_named("Map"),
+            [
+                made_type(head_named("string")),
+                made_type(head_named("?"), [made_type(head_named("List"), [param_type(0)])]),
+            ],
+        )
+        let back = SyntaxTypeNode.from_saved(t.node().saved())
+        same(
+            "${back != null && interned(back!) == t} ${t.spelled()}",
+            "true Map<string, List<'a>?>",
+        )
+    }
+}
+
+/// `t` written and read back, the same type where it round-trips.
+fn round_trips(t: SyntaxType) -> bool {
+    let back = SyntaxTypeNode.from_saved(t.node().saved())
+    back != null && interned(back!) == t
+}
+
+spec "types — saved, attacked" {
+    then "a parameter alone round-trips" { same("${round_trips(param_type(0))}", "true") }
+    then "a constructor of no arguments round-trips" { same("${round_trips(made_type(head_named("int")))}", "true") }
+    then "a fn of nested nullables and parameters round-trips" {
+        let t = made_type(
+            head_named("fn"),
+            [
+                made_type(head_named("?"), [made_type(head_named("?"), [param_type(3)])]),
+                made_type(head_named("List"), [param_type(0)]),
+                made_type(head_named("void")),
+            ],
+        )
+        same("${round_trips(t)} ${t.spelled()}", "true fn<'d??, List<'a>, void>")
+    }
+    then "an empty head and a head holding the separator characters round-trip" {
+        same(
+            "${round_trips(made_type(head_named("")))} ${round_trips(made_type(head_named("a<b, c>"), [made_type(head_named("?"))]))}",
+            "true true",
+        )
+    }
+    then "two types saved alike are one type read back" {
+        let a = made_type(head_named("Map"), [made_type(head_named("string")), param_type(1)])
+        let b = made_type(head_named("Map"), [made_type(head_named("string")), param_type(1)])
+        same("${a == b} ${a.node().saved() == b.node().saved()}", "true true")
+    }
+    then "two different types never save alike" {
+        let a = made_type(
+            head_named("List"),
+            [made_type(head_named("List"), [made_type(head_named("int"))])],
+        )
+        let b = made_type(
+            head_named("List"),
+            [made_type(head_named("List"), []), made_type(head_named("int"))],
+        )
+        same("${a.node().saved() == b.node().saved()}", "false")
+    }
+}
+
+spec "types — a scheme read into slots" {
+    then "each parameter one fresh slot, shared across its places, a bound one standing for what it is bound to" {
+        let t = terms()
+        let pair = made_type(
+            head_named("Map"),
+            [param_type(0), made_type(NULLABLE, [param_type(0)])],
+        )
+        let a = t.instance_of(pair)
+        let b = t.instance_of(pair, bound: {0: [t.made(head_named("int"), [])]})
+        same("${t.spelled(a)} / ${t.spelled(b)}", "Map<'_, '_?> / Map<int, int?>")
+    }
+    then "a spread stands for the run it is bound to, and for nothing unbound" {
+        let t = terms()
+        let f = made_type(
+            head_named("fn"),
+            [interned(SyntaxTypeNode.Spread(0)), made_type(head_named("bool"))],
+        )
+        let run = [t.made(head_named("int"), []), t.made(head_named("string"), [])]
+        same(
+            "${t.spelled(t.instance_of(f, bound: {0: run}))} / ${t.spelled(t.instance_of(f))}",
+            "fn<int, string, bool> / fn<bool>",
+        )
+    }
+}
+
+/// The type written `text`, its variables parameters in the order they are written.
+fn pattern(text: string) -> SyntaxType { scheme_type(text, []) }
+
+/// Whether each first of `pairs` stands for its second, `yes` or `no`.
+fn standing(pairs: List<List<string>>) -> string { pairs.map((p) -> if pattern(p[0]).stands_for(pattern(p[1])) { "yes" } else { "no" }).join(" ") }
+
+/// Whether the two of each of `pairs` meet, `yes` or `no`.
+fn meeting(pairs: List<List<string>>) -> string { pairs.map((p) -> if pattern(p[0]).meets(pattern(p[1])) { "yes" } else { "no" }).join(" ") }
+
+spec "types — a pattern and its instances" {
+    then "a type is an instance where each parameter reads one type throughout" {
+        same(
+            standing([["Box<int>", "Box<int>"], ["Box<int>", "Box<string>"], ["Pair<int, 'b>", "Pair<int, bool>"], ["Pair<int, 'b>", "Pair<bool, int>"], ["Pair<'a, 'a>", "Pair<int, int>"], ["Pair<'a, 'a>", "Pair<int, bool>"], ["Box<Box<'a>>", "Box<Box<int>>"], ["Box<Box<'a>>", "Box<int>"], ["'a", "Box<int>"], ["Box<'a?>", "Box<int>"], ["Box<'a?>", "Box<int?>"], ["Box<int>", "Pair<int, int>"]]),
+            "yes no yes no yes no yes no yes no yes no",
+        )
+    }
+    then "two patterns meet unless a constructor tells them apart" {
+        same(
+            meeting([["Pair<int, 'b>", "Pair<string, 'b>"], ["Pair<int, 'b>", "Pair<'a, bool>"], ["Box<'a>", "Box<int>"], ["Box<Box<'a>>", "Box<int>"], ["Pair<'a, 'a>", "Pair<int, bool>"]]),
+            "no yes yes no yes",
+        )
+    }
+}

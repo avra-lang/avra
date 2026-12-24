@@ -1,0 +1,284 @@
+// A warm build against a cold one: an edit to a signature, read every way a definition can read one, builds what a
+// fresh engine builds from the edited text — nothing kept that the edit moved.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use lowers.{AvraBuilt}
+use package.{AvraSources}
+
+/// The files `files` of `app` buffered and listed, the first its entry.
+fn listed(files: Map<string, string>) {
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    APP.list(AvraSources { root: "src", paths: files.keys() })
+}
+
+/// The program `app` builds from its entry.
+fn build() -> AvraBuilt { APP.program("src/main.av") }
+
+/// What a new engine builds of the files `files`.
+fn fresh(files: Map<string, string>) -> AvraBuilt {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    listed(files)
+    build()
+}
+
+/// The files `before` built warm, then `after` built in the same engine: "fresh" where that build is the one a new
+/// engine makes of `after`, "stale" else; whether the edit moved what is built; how many pieces it lowered again; and
+/// what the build refuses.
+fn warmed(before: Map<string, string>, after: Map<string, string>) -> string {
+    let cold = fresh(after)
+    ctx engine = Engine.opened(memory_store(), definitions())
+    listed(before)
+    let first = build().saved()
+    listed(after)
+    let at = ctx.engine.worked().length
+    let warm = build()
+    let pieces = ctx.engine.worked().drop(at).filter((w) -> w.split(".").last()! == "piece").length
+    let said = warm.refused.map(it.voice.said).join(" / ")
+    "${if warm.saved() == cold.saved() { "fresh" } else { "stale" }}, ${if warm.saved() == first { "unmoved" } else { "moved" }}, ${pieces} piece(s)${if said == "" { "" } else { ": ${said}" }}"
+}
+
+/// `text` as the package's one file.
+fn main(text: string) -> Map<string, string> { {"src/main.av": text} }
+
+/// A file whose fn `r` reads what `reader` declares, beside a fn `o` reading nothing of it, both called by the entry.
+fn around(declares: string, reader: string) -> string { "${declares}\n\n${reader}\n\nfn o() -> int { 7 }\n\nlet v = r() + o()\n" }
+
+spec "warm — a signature read every way" {
+    then "(a) a method of an impl in the file" {
+        let reader = "fn r() -> int { P { n: 1 }.m() }"
+        same(
+            warmed(
+                main(
+                    around(
+                        "type P = { n: int }\n\nimpl P {\n    fn m() -> int { self.n }\n}",
+                        reader,
+                    ),
+                ),
+                main(
+                    around(
+                        "type P = { n: int }\n\nimpl P {\n    fn m() -> bool { true }\n}",
+                        reader,
+                    ),
+                ),
+            ),
+            "fresh, moved, 1 piece(s): this is `bool`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "(b) a fn a pipe's sugar calls" {
+        let reader = "fn r() -> int { 3 |> f }"
+        same(
+            warmed(
+                main(around("fn f(x: int) -> int { x }", reader)),
+                main(around("fn f(x: bool) -> int { 1 }", reader)),
+            ),
+            "fresh, moved, 1 piece(s): `f` takes `bool` for `x`, and this is `int`",
+        )
+    }
+    then "(d) a trait's method through its impl" {
+        let reader = "fn r() -> int { P { n: 1 }.t() }"
+        same(
+            warmed(
+                main(
+                    around(
+                        "type P = { n: int }\n\ntrait T {\n    fn t() -> int\n}\n\nimpl T for P {\n    fn t() -> int { self.n }\n}",
+                        reader,
+                    ),
+                ),
+                main(
+                    around(
+                        "type P = { n: int }\n\ntrait T {\n    fn t() -> bool\n}\n\nimpl T for P {\n    fn t() -> bool { true }\n}",
+                        reader,
+                    ),
+                ),
+            ),
+            "fresh, moved, 1 piece(s): this is `bool`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "(e) a fn imported under another name" {
+        let reader = "use m.{f as g}\n\nfn r() -> int { g(1) }\n\nfn o() -> int { 7 }\n\nlet v = r() + o()\n"
+        same(
+            warmed(
+                {"src/main.av": reader, "src/m/lib.av": "export fn f(x: int) -> int { x }\n"},
+                {"src/main.av": reader, "src/m/lib.av": "export fn f(x: bool) -> int { 1 }\n"},
+            ),
+            "fresh, moved, 1 piece(s): `g` takes `bool` for `x`, and this is `int`",
+        )
+    }
+    then "(f) a const a default reads: the default refused, once — its caller bars quietly" {
+        let reader = "fn r() -> int { f() }"
+        same(
+            warmed(
+                main(around("const K: int = 1\n\nfn f(x: int = K) -> int { x }", reader)),
+                main(around("const K: bool = true\n\nfn f(x: int = K) -> int { x }", reader)),
+            ),
+            "fresh, moved, 1 piece(s): this is `bool`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "(g) a fn passed as a value: its reader, and the statements calling it, since whether it parks moved" {
+        let reader = "fn r() -> int { ap(f) }"
+        same(
+            warmed(
+                main(
+                    around(
+                        "fn f(x: int) -> int { x }\n\nfn ap(h: fn(int) -> int) -> int { h(1) }",
+                        reader,
+                    ),
+                ),
+                main(
+                    around(
+                        "fn f(x: bool) -> int { 1 }\n\nfn ap(h: fn(int) -> int) -> int { h(1) }",
+                        reader,
+                    ),
+                ),
+            ),
+            "fresh, moved, 2 piece(s): `ap` takes `fn(int) -> int` for `h`, and this is `fn(bool) -> int`",
+        )
+    }
+    then "(h) a const read" {
+        let reader = "fn r() -> int { K }"
+        same(
+            warmed(
+                main(around("const K: int = 1", reader)),
+                main(around("const K: string = \"a\"", reader)),
+            ),
+            "fresh, moved, 1 piece(s): this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+}
+
+/// `around`'s file with a reader answering nothing, so an edit that moves what it reads leaves it whole: the edit
+/// `before` to `after` of what it reads, built warm against cold.
+fn moved(before: string, after: string, reader: string) -> string {
+    let file = (declares: string) -> main(
+        "${declares}\n\n${reader}\n\nfn o() -> int { 7 }\n\nr()\nlet v = o()\n",
+    )
+    warmed(file(before), file(after))
+}
+
+spec "warm — a signature moved, its reader still whole" {
+    then "(a) a method of an impl in the file" {
+        same(
+            moved(
+                "type P = { n: int }\n\nimpl P {\n    fn m() -> int { self.n }\n}",
+                "type P = { n: int }\n\nimpl P {\n    fn m() -> string { \"a\" }\n}",
+                "fn r() {\n    let _ = P { n: 1 }.m()\n}",
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(b) a fn a pipe's sugar calls" {
+        same(
+            moved(
+                "fn f(x: int) -> int { x }",
+                "fn f(x: int) -> string { \"a\" }",
+                "fn r() {\n    let _ = 3 |> f\n}",
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(d) a trait's method through its impl" {
+        same(
+            moved(
+                "type P = { n: int }\n\ntrait T {\n    fn t() -> int\n}\n\nimpl T for P {\n    fn t() -> int { self.n }\n}",
+                "type P = { n: int }\n\ntrait T {\n    fn t() -> string\n}\n\nimpl T for P {\n    fn t() -> string { \"a\" }\n}",
+                "fn r() {\n    let _ = P { n: 1 }.t()\n}",
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(e) a fn imported under another name" {
+        let reader = "use m.{f as g}\n\nfn r() {\n    let _ = g(1)\n}\n\nfn o() -> int { 7 }\n\nr()\nlet v = o()\n"
+        same(
+            warmed(
+                {"src/main.av": reader, "src/m/lib.av": "export fn f(x: int) -> int { x }\n"},
+                {"src/main.av": reader, "src/m/lib.av": "export fn f(x: int) -> string { \"a\" }\n"},
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(f) a const a default reads, its value moved: the default, which holds the value it folds to, lowered again beside it" {
+        same(
+            moved(
+                "const K: int = 1\n\nfn f(x: int = K) -> int { x }",
+                "const K: int = 2\n\nfn f(x: int = K) -> int { x }",
+                "fn r() {\n    let _ = f()\n}",
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(g) a fn passed as a value" {
+        same(
+            moved(
+                "fn f(x: int) -> int { x }",
+                "fn f(x: int) -> string { \"a\" }",
+                "fn r() {\n    let _ = f\n}",
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(h) a const read, its value moved: the reader, which holds the value it folds to, lowered again beside it" {
+        same(
+            moved("const K: int = 1", "const K: int = 2", "fn r() {\n    let _ = K\n}"),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(h) a const read, its type moved" {
+        same(
+            moved("const K: int = 1", "const K: string = \"a\"", "fn r() {\n    let _ = K\n}"),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(i) a const a const reads, its value moved: the reading const, which holds the value it folds to, lowered again beside it" {
+        same(
+            moved(
+                "const K: int = 1\n\nconst J: int = K + 1",
+                "const K: int = 5\n\nconst J: int = K + 1",
+                "fn r() {\n    let _ = J\n}",
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(j) a generic fn, its signature moved" {
+        same(
+            moved(
+                "fn id<T>(x: T) -> T { x }",
+                "fn id<T>(x: T) -> string { \"a\" }",
+                "fn r() {\n    let _ = id(3)\n}",
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(k) a fn of a sibling file of the module" {
+        let reader = "fn r() {\n    let _ = f(1)\n}\n\nfn o() -> int { 7 }\n\nr()\nlet v = o()\n"
+        same(
+            warmed(
+                {"src/main.av": reader, "src/side.av": "fn f(x: int) -> int { x }\n"},
+                {"src/main.av": reader, "src/side.av": "fn f(x: int) -> string { \"a\" }\n"},
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(l) a fn read inside a lambda" {
+        same(
+            moved(
+                "fn f(x: int) -> int { x }",
+                "fn f(x: int) -> string { \"a\" }",
+                "fn r() {\n    let g = (y: int) -> f(y)\n    let _ = g(1)\n}",
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+    then "(m) a fn calling itself" {
+        same(
+            moved(
+                "fn f(x: int) -> int { if x > 0 { f(x - 1) } else { 0 } }",
+                "fn f(x: int) -> string { if x > 0 { f(x - 1) } else { \"a\" } }",
+                "fn r() {\n    let _ = f(2)\n}",
+            ),
+            "fresh, moved, 2 piece(s)",
+        )
+    }
+}

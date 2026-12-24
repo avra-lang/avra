@@ -1,0 +1,130 @@
+//! WHERE ONE TOKEN CANNOT DECIDE: a choice whose branches can start with the same token, or an item that may be left out
+//! or repeated whose first token can also start what follows it. The parser takes the first way such a token opens and
+//! never tries the other, so input meant for the other is read wrong — and a grammar's author is told which rule, which
+//! place and which token, before any input meets it.
+use atn.{SyntaxAtn}
+use parser.{SyntaxParser, SyntaxRules}
+use set.{SyntaxSet}
+use predict.{BRANCHES, WARM, clashes_for}
+use steps.{SyntaxStep}
+
+/// Where one token cannot decide: between two branches of a choice, by place, or between an item of a sequence, by
+/// place, that may be left out or repeated and what follows it.
+export enum SyntaxClash {
+    Branches(first: int, second: int)
+    Followed(item: int)
+}
+
+/// A place in `rule` that `token` can open two ways.
+export type SyntaxConflict = { rule: string, token: string, at: SyntaxClash }
+
+impl SyntaxConflict {
+    /// What a grammar's author is told.
+    fn said() -> string {
+        match self.at {
+            .Branches(first, second) -> "in `${self.rule}`, branches ${first + 1} and ${second + 1} both start with ${self.token} — the second is never taken there",
+            .Followed(item) -> "in `${self.rule}`, item ${item + 1} may be left out or repeated, and what follows it can start with ${self.token} too — the parser always reads it as the item",
+        }
+    }
+}
+
+impl SyntaxRules {
+    /// Every place one token cannot decide between two ways, rule by rule: the decisions walked as deep as a parser
+    /// warms them — a choice whose order is written, or one holding nothing, is never told, so is not walked.
+    fn conflicts() -> List<SyntaxConflict> { self.conflicts_over(self.network()) }
+
+    /// `conflicts` over the network `atn` these rules are wired in.
+    fn conflicts_over(atn: SyntaxAtn) -> List<SyntaxConflict> {
+        let walked = self.rules.flat_map((r) -> walked_for(r))
+        self.conflicts_of(clashes_for(atn, walked, WARM))
+    }
+
+    /// Every place one token cannot decide between two ways, `clashes` the ambiguities the decisions met.
+    fn conflicts_of(clashes: List<List<int>>) -> List<SyntaxConflict> {
+        [c for r in 0..self.rules.length for c in self.conflicts_in(self.rules[r], self.names[r], clashes)]
+    }
+
+    fn conflicts_in(step: SyntaxStep, rule: string, clashes: List<List<int>>) -> List<
+        SyntaxConflict,
+    > {
+        match step {
+            .Token(_) or .Rule(_, _) -> [],
+            .Seq(items, follows) -> self
+                .followed(items, follows, rule)
+                .concat(items.flat_map((s) -> self.conflicts_in(s, rule, clashes))),
+            .Choice(branches, _firsts, _empty, ordered, decision) -> self
+                .chose(branches, ordered, decision, rule, clashes)
+                .concat(branches.flat_map((s) -> self.conflicts_in(s, rule, clashes))),
+            .Many(item, _first) or .Maybe(item, _first) -> self.conflicts_in(item, rule, clashes),
+            .Sep(item, _first, _anchor, _ended) -> self.conflicts_in(item, rule, clashes),
+            .Fold(operand, _rule, _tiers, _right, _joins) -> self.conflicts_in(operand, rule, clashes),
+            .Label(_id, item) -> self.conflicts_in(item, rule, clashes),
+        }
+    }
+
+    /// Where a choice's own branches can never be told apart, with the tokens that reach the place: none where its
+    /// order is written, and none for an optional item — it is greedy, taken where the next tokens begin it.
+    fn chose(
+        branches: List<SyntaxStep>,
+        ordered: bool,
+        decision: int,
+        rule: string,
+        clashes: List<List<int>>,
+    ) -> List<SyntaxConflict> {
+        if decision < 0 || ordered || branches.any(it.nothing()) { return [] }
+        [self.conflict(rule, c.drop(3), SyntaxClash.Branches(c[1], c[2])) for c in clashes if c[0] == decision]
+    }
+
+    /// Each item of a sequence that may be left out or repeated whose first set shares a token with what follows it.
+    fn followed(items: List<SyntaxStep>, follows: List<SyntaxSet>, rule: string) -> List<
+        SyntaxConflict,
+    > {
+        [self.conflict(rule, [k!], SyntaxClash.Followed(i)) for i in 0..items.length for f in [items[i].optional_first()] if f != null for k in [f!.and(follows[i]).first()] if k != null]
+    }
+
+    /// A conflict in `rule` at `at`, over the run of token kinds `kinds` that opens it.
+    fn conflict(rule: string, kinds: List<int>, at: SyntaxClash) -> SyntaxConflict {
+        SyntaxConflict { rule: rule, token: kinds.map(self.kinds[it]).join(" "), at: at }
+    }
+}
+
+impl SyntaxRules {
+    /// Each rule holding a decision with more branches than one can tell apart, said once a rule.
+    fn too_wide() -> List<string> {
+        [too_wide(self.names[r]) for r in 0..self.rules.length if self.rules[r].within().any(it.decision() >= 0 && it.parts().length > BRANCHES)]
+    }
+}
+
+impl SyntaxParser {
+    /// Every place one token cannot decide between two ways in this parser's rules.
+    fn conflicts() -> List<SyntaxConflict> { self.grammar().conflicts_over(self.atn) }
+
+    /// This parser's rules over its token kinds' names: all it is but its automaton.
+    fn grammar() -> SyntaxRules {
+        SyntaxRules {
+            kinds: self.lexicon.names,
+            rules: self.rules,
+            names: self.names,
+            start: self.start,
+            origins: self.origins,
+        }
+    }
+}
+
+// ── voices ──
+
+fn too_wide(rule: string) -> string { "in `${rule}`, a choice that looks past its first token holds more than ${BRANCHES} branches — a decision tells apart no more" }
+
+/// The decisions within `step` a conflict may be told at: an unordered choice that holds no empty branch.
+fn walked_for(step: SyntaxStep) -> List<int> {
+    match step {
+        .Token(_) or .Rule(_, _) -> [],
+        .Seq(items, _follows) -> items.flat_map((i) -> walked_for(i)),
+        .Choice(branches, _firsts, _empty, ordered, decision) -> if decision >= 0 && !ordered && !branches.any(it.nothing()) { [decision] } else { [] }
+            .concat(branches.flat_map((b) -> walked_for(b))),
+        .Many(item, _first) or .Maybe(item, _first) -> walked_for(item),
+        .Sep(item, _first, _anchor, _ended) -> walked_for(item),
+        .Fold(item, _rule, _tiers, _right, _joins) -> walked_for(item),
+        .Label(_, item) -> walked_for(item),
+    }
+}

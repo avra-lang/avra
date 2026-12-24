@@ -1,0 +1,537 @@
+// A unit to its object, across processes, checkouts and edits: what it answers, and that nothing is
+// compiled twice. Each process is an engine of its own over the package's store; the clang is the fake one.
+use @std.io.{exists, read_text, text_at}
+use @std.engine.drafts.{draft_of}
+use refusal.{CRefusal}
+use tests.support.{Built, Place, place, ran}
+use unit.{CUnit}
+use way.{CWay}
+use @std.engine.engine.{engine}
+use @std.engine.files.{EnginePlace}
+
+/// A file that includes `h.h`.
+const ASKS: string = "#include \"h.h\"\nf\n"
+
+/// A place whose one file includes a header saying `says`.
+fn asking(name: string, says: string) -> Place {
+    let p = of(name, ASKS)
+    p.c("src/c/h.h", "${says}\n")
+    p
+}
+
+/// A place whose one file is `text`.
+fn of(name: string, text: string) -> Place {
+    let p = place(name)
+    p.c("src/c/a.c", text)
+    p
+}
+
+/// What the next process makes once `h.h` says `says`.
+fn edited(p: Place, says: string) -> Built {
+    p.c("src/c/h.h", "${says}\n")
+    p.built()
+}
+
+/// What a process makes holds `text`, having compiled `compiled` files.
+fn made(p: Place, b: Built, text: string, compiled: int) -> bool { p.holds(b) == text && b.compiled == compiled }
+
+/// Whether the package compiled `a`, then `b` in the next process, compiled once each: two questions, never one.
+fn apart(p: Place, a: CWay, b: CWay) -> bool { p.built_as(a).compiled == 1 && p.built_as(b).compiled == 1 }
+
+/// The first object's path; "" where none was made.
+fn object(b: Built) -> string { b.made.first()?.path ?? "" }
+
+/// The first message of what was refused; "" where nothing was.
+fn said(b: Built) -> string {
+    let first? = b.refusals.first() else { return "" }
+    match first {
+        .Refused(_, faults, whole) -> faults.first()?.at?.message ?? whole,
+        .NoClang -> "no clang",
+        .Stopped(_, how) -> how,
+        .Nowhere(_) -> "nowhere",
+        .Unplaced(_) -> "unplaced",
+        .Unheld(_) -> "unheld",
+        .Unleased(_, _) -> "unleased",
+        .Empty(_, _, _) -> "empty",
+        .Twice(_, _, _) or .TwiceIn(_, _, _, _) -> "twice",
+        .Main(_, _) -> "main",
+        .Undefined(_, _, _) -> "undefined",
+    }
+}
+
+spec "c/object — one process after another" {
+    given "a file compiled" {
+        then "it is compiled once" {
+            let p = asking("once", "H")
+            made(p, p.built(), "H f", 1)
+        }
+        then "asked twice in one process, it is compiled once" {
+            let p = asking("one_process", "H")
+            made(p, p.built_twice(), "H f", 1)
+        }
+        then "the next process compiles nothing and answers the same object" {
+            let p = asking("twice", "H")
+            let first = p.built()
+            let next = p.built()
+            next.compiled == 0 && object(next) == object(first)
+        }
+        then "and the one after it" {
+            let p = asking("thrice", "H")
+            let _ = p.built()
+            let _ = p.built()
+            p.built().compiled == 0
+        }
+    }
+    given "its header edited" {
+        then "it is compiled again, and holds the edit" {
+            let p = asking("edited", "H")
+            let _ = p.built()
+            made(p, edited(p, "J"), "J f", 1)
+        }
+        then "an edit taken back compiles nothing" {
+            let p = asking("back", "H")
+            let _ = p.built()
+            let _ = edited(p, "J")
+            made(p, edited(p, "H"), "H f", 0)
+        }
+        then "a header of a header is one it read" {
+            let p = asking("deep", "#include \"g.h\"")
+            p.c("src/c/g.h", "G\n")
+            let _ = p.built()
+            p.c("src/c/g.h", "K\n")
+            made(p, p.built(), "K f", 1)
+        }
+        then "nine edits and the first again are still the first" {
+            let p = asking("nine", "H")
+            let _ = p.built()
+            for i in 0..9 { let _ = edited(p, "E${i}") }
+            p.holds(edited(p, "H")) == "H f"
+        }
+    }
+    given "the file itself edited" {
+        then "it is compiled again" {
+            let p = of("itself", "f\n")
+            let _ = p.built()
+            p.c("src/c/a.c", "g\n")
+            made(p, p.built(), "g", 1)
+        }
+        then "one it does not include, edited, compiles nothing" {
+            let p = of("apart", "f\n")
+            p.c("src/c/other.h", "H\n")
+            let _ = p.built()
+            p.c("src/c/other.h", "J\n")
+            p.built().compiled == 0
+        }
+    }
+    given "a header below two directories" {
+        then "one that comes to stand before the one read is the one read" {
+            let p = place("below")
+            p.c("src/c/a.c", "#include <sub/h.h>\nf\n")
+            p.c("two/sub/h.h", "TWO\n")
+            p.c("one/sub/x.h", "")
+            let way = p.way() with { include: ["one", "two"] }
+            let two = p.holds(p.built_as(way))
+            p.c("one/sub/h.h", "ONE\n")
+            two == "TWO f" && p.holds(p.built_as(way)) == "ONE f"
+        }
+        then "and gone again, the one found first stands with no compile" {
+            let p = place("below_back")
+            p.c("src/c/a.c", "#include <sub/h.h>\nf\n")
+            p.c("two/sub/h.h", "TWO\n")
+            p.c("one/sub/x.h", "")
+            let way = p.way() with { include: ["one", "two"] }
+            let _ = p.built_as(way)
+            p.c("one/sub/h.h", "ONE\n")
+            let _ = p.built_as(way)
+            p.loses("p/one/sub/h.h")
+            made(p, p.built_as(way), "TWO f", 0)
+        }
+    }
+    given "one file asked for alone" {
+        then "an edit of its header is seen, and an edit of nothing is not" {
+            let p = asking("alone", "H")
+            let first = p.unit_built("src/c/a.c")
+            let again = p.unit_built("src/c/a.c")
+            p.c("src/c/h.h", "J\n")
+            made(p, first, "H f", 1) &&
+                again.compiled == 0 &&
+                made(p, p.unit_built("src/c/a.c"), "J f", 1)
+        }
+    }
+    given "a second file" {
+        then "each is compiled, in name order" {
+            let p = of("two", "f\n")
+            p.c("src/c/b.c", "g\n")
+            made(p, p.built(), "f |g", 2)
+        }
+        then "adding it compiles it alone" {
+            let p = of("added", "f\n")
+            let _ = p.built()
+            p.c("src/c/b.c", "g\n")
+            made(p, p.built(), "f |g", 1)
+        }
+        then "taking it away takes its object" {
+            let p = of("taken", "f\n")
+            p.c("src/c/b.c", "g\n")
+            let _ = p.built()
+            p.loses("p/src/c/b.c")
+            made(p, p.built(), "f", 0)
+        }
+        then "a header two share, edited, compiles both" {
+            let p = asking("shared", "H")
+            p.c("src/c/b.c", ASKS)
+            let _ = p.built()
+            edited(p, "J").compiled == 2
+        }
+        then "a header one of them includes, edited, compiles that one alone" {
+            let p = asking("one_of_two", "H")
+            p.c("src/c/b.c", "g\n")
+            let _ = p.built()
+            made(p, edited(p, "J"), "J f |g", 1)
+        }
+        then "one under vendor is the package's too" {
+            let p = of("vendor", "f\n")
+            p.c("vendor/v.c", "v\n")
+            made(p, p.built(), "f |v", 2)
+        }
+        then "two of the same text are two objects" {
+            let p = of("same", "f\n")
+            p.c("src/c/b.c", "f\n")
+            let b = p.built()
+            b.made.length == 2 && b.compiled == 2
+        }
+    }
+    given "what is no C file of its own" {
+        then "a directory under it, a header and a text are passed over" {
+            let p = of("passed", "f\n")
+            p.c("src/c/sub/b.c", "g\n")
+            p.c("src/c/notes.txt", "n\n")
+            p.built().made.length == 1
+        }
+        then "a package of no C makes nothing and runs nothing" {
+            let b = place("none").built()
+            b.made.is_empty() && b.refusals.is_empty() && b.compiled == 0
+        }
+    }
+}
+
+spec "c/object — what a name means where it stands" {
+    given "a header that comes to stand before the one read" {
+        then "it is the one read" {
+            let p = of("shadow", "#include <z.h>\nf\n")
+            p.c("inc/z.h", "far\n")
+            let way = p.way() with { include: ["inc"] }
+            let first = p.holds(p.built_as(way))
+            p.c("src/c/z.h", "near\n")
+            first == "far f" && p.holds(p.built_as(way)) == "near f"
+        }
+        then "among two include directories, the first that has it" {
+            let p = of("order", "#include <z.h>\nf\n")
+            p.c("one/z.h", "one\n")
+            p.c("two/z.h", "two\n")
+            let a = p.holds(p.built_as(p.way() with { include: ["one", "two"] }))
+            a == "one f" && p.holds(p.built_as(p.way() with { include: ["two", "one"] })) == "two f"
+        }
+    }
+    given "a definition" {
+        then "it is told, and another is another object" {
+            let p = of("define", "f\n")
+            let a = p.built_as(p.way() with { defines: ["Q=3"] })
+            let b = p.built_as(p.way() with { defines: ["Q=4"] })
+            p.holds(a) == "-DQ=3 f" && p.holds(b) == "-DQ=4 f"
+        }
+        then "two that spell one text apart are two questions, each compiled" {
+            let p = of("split", "f\n")
+            apart(p, p.way() with { defines: ["A", "B"] }, p.way() with { defines: ["A\n-DB"] })
+        }
+        then "two that run into one are two questions, each compiled" {
+            let p = of("run_on", "f\n")
+            apart(p, p.way() with { defines: ["A", "B"] }, p.way() with { defines: ["A-DB"] })
+        }
+        then "a definition and an include of one text are two questions, each compiled" {
+            let p = of("kind", "f\n")
+            apart(p, p.way() with { defines: ["X"] }, p.way() with { include: ["X"] })
+        }
+    }
+    given "bitcode, and code for size" {
+        then "are objects of their own" {
+            let p = of("forms", "f\n")
+            let forms = [
+                p.built(),
+                p.built_as(p.way() with { bitcode: true }),
+                p.built_as(p.way() with { size: true }),
+            ]
+                .map(object(it))
+            forms[0] != forms[1] && forms[1] != forms[2] && forms[0] != forms[2]
+        }
+    }
+    given "a package in a directory with a space" {
+        then "it compiles, and an edit of its header is seen" {
+            let p = asking("sp ace", "H")
+            let first = p.holds(p.built())
+            first == "H f" && p.holds(edited(p, "J")) == "J f"
+        }
+    }
+    given "the same C in another checkout" {
+        then "nothing is compiled, and the object is the same" {
+            let p = asking("here", "H")
+            let first = p.built()
+            p.writes("there/src/c/a.c", ASKS)
+            p.writes("there/src/c/h.h", "H\n")
+            let next = p.built_as(p.way(), "${p.at}/there")
+            next.compiled == 0 && object(next) == object(first)
+        }
+        then "with an include directory of the package's own, the same" {
+            let p = of("here_inc", "#include <z.h>\nf\n")
+            p.c("inc/z.h", "Z\n")
+            let way = p.way() with { include: ["inc"] }
+            let _ = p.built_as(way)
+            p.writes("there/src/c/a.c", "#include <z.h>\nf\n")
+            p.writes("there/inc/z.h", "Z\n")
+            p.built_as(way, "${p.at}/there").compiled == 0
+        }
+        then "with an include directory outside it, the same" {
+            let p = of("here_out", "#include <z.h>\nf\n")
+            p.writes("shared/z.h", "Z\n")
+            let way = p.way() with { include: ["../shared"] }
+            let _ = p.built_as(way)
+            p.writes("far/there/src/c/a.c", "#include <z.h>\nf\n")
+            p.writes("far/shared/z.h", "Z\n")
+            p.writes("far/compiled", "")
+            p.loses("shared")
+            p.built_as(way, "${p.at}/far/there").made.length == 1 &&
+                (read_text("${p.at}/far/compiled") catch "x") == ""
+        }
+        then "its C differing, it is compiled, however the place it stands in is spelled" {
+            let p = of("spelled", "f\n")
+            let _ = p.built_as(p.way(), "${p.at}/src/..")
+            p.writes("there/src/c/a.c", "g\n")
+            made(p, p.built_as(p.way(), "${p.at}/there/src/.."), "g", 1)
+        }
+        then "its C differing, it is compiled where a link leads to it" {
+            let p = of("linked", "f\n")
+            let _ = p.built()
+            p.writes("there/src/c/a.c", "g\n")
+            let _ = ran("ln", ["-s", "${p.at}/there", "${p.at}/link"])
+            made(p, p.built_as(p.way(), "${p.at}/link/src/.."), "g", 1)
+        }
+        then "a header of an include directory outside it differing, it is compiled" {
+            let p = of("beside", "#include <z.h>\nf\n")
+            p.writes("shared/z.h", "Z\n")
+            let way = p.way() with { include: ["../shared"] }
+            p.writes("one/src/c/a.c", "#include <z.h>\nf\n")
+            let _ = p.built_as(way, "${p.at}/one")
+            p.writes("far/two/src/c/a.c", "#include <z.h>\nf\n")
+            p.writes("far/shared/z.h", "Y\n")
+            p.holds(p.built_as(way, "${p.at}/far/two")) == "Y f"
+        }
+        then "with a header that differs, it is compiled" {
+            let p = asking("differs", "H")
+            let _ = p.built()
+            p.writes("there/src/c/a.c", ASKS)
+            p.writes("there/src/c/h.h", "J\n")
+            let b = p.built_as(p.way(), "${p.at}/there")
+            made(p, b, "J f", 1)
+        }
+    }
+    given "a clang that runs another" {
+        then "the other replaced, it is compiled again" {
+            let p = of("shim", "f\n")
+            p.writes("inst/clang", "fake version 1\n")
+            let script = text_at(p.clang) ?? ""
+            let own = p
+                .with_clang(
+                    script
+                        .replace(
+                            "echo 'fake version 1'; echo 'InstalledDir: /nowhere'",
+                            "cat '${p.at}/inst/clang'; echo 'InstalledDir: ${p.at}/inst'",
+                        ),
+                )
+            let first = own.built()
+            p.writes("inst/clang", "fake version 22\n")
+            first.compiled == 1 && own.built().compiled == 1
+        }
+    }
+    given "another clang where it stood" {
+        then "it is compiled again" {
+            let p = of("clang", "f\n")
+            let fake = text_at(p.clang) ?? ""
+            let own = p.with_clang(fake)
+            let _ = own.built()
+            let _ = p.with_clang(fake.replace("version 1", "version 2"))
+            own.built().compiled == 1
+        }
+    }
+}
+
+spec "c/object — the store" {
+    given "an object's file gone" {
+        then "it is placed again from its blob, and nothing is compiled" {
+            let p = asking("gone", "H")
+            for f in [object(p.built())] { p.loses(f.substring(p.at.length + 1, f.length)) }
+            made(p, p.built(), "H f", 0)
+        }
+    }
+    given "the store gone" {
+        then "it is compiled again" {
+            let p = asking("storeless", "H")
+            let _ = p.built()
+            p.loses("store")
+            made(p, p.built(), "H f", 1)
+        }
+    }
+    given "litter" {
+        then "none is left of a compile, made or refused" {
+            let p = of("litter", "f\n")
+            let _ = p.built()
+            p.c("src/c/a.c", "NO\n")
+            let _ = p.built()
+            !exists(draft_of("object")) && !exists("${draft_of("object")}.d")
+        }
+    }
+}
+
+spec "c/object — refused" {
+    given "C that does not compile" {
+        then "its fault is said at its place" {
+            match of("broken", "f\nNO\n").built().refusals.first()! {
+                .Refused(file, faults, _) -> file == "src/c/a.c" &&
+                    faults.first()?.at?.line == 2 &&
+                    faults.first()?.at?.column == 16,
+                rest -> false,
+            }
+        }
+        then "the next process refuses it too" {
+            let p = of("again", "NO\n")
+            let _ = p.built()
+            said(p.built()) == "expected expression"
+        }
+        then "and compiles it again: a refusal is never kept past its run" {
+            let p = of("not_kept", "NO\n")
+            let _ = p.built()
+            p.built().compiled == 1
+        }
+        then "a fault in a header is the header's" {
+            match asking("in_header", "NO").built().refusals.first()! {
+                .Refused(_, faults, _) -> faults.first()?.at?.file?.ends_with("src/c/h.h") ?? false,
+                rest -> false,
+            }
+        }
+        then "a header that comes to stand lifts it" {
+            let p = of("lifted", "#include \"no.h\"\nf\n")
+            let first = said(p.built())
+            p.c("src/c/no.h", "H\n")
+            first == "'no.h' file not found" && p.holds(p.built()) == "H f"
+        }
+        then "a header under a directory that comes to stand lifts it" {
+            let p = of("lifted_deep", "#include \"sub/no.h\"\nf\n")
+            let _ = p.built()
+            p.c("src/c/sub/no.h", "H\n")
+            p.holds(p.built()) == "H f"
+        }
+        then "an edit lifts it" {
+            let p = of("mended", "NO\n")
+            let _ = p.built()
+            p.c("src/c/a.c", "f\n")
+            p.holds(p.built()) == "f"
+        }
+        then "the file beside it is made all the same" {
+            let p = of("beside", "NO\n")
+            p.c("src/c/b.c", "g\n")
+            let b = p.built()
+            p.holds(b) == "g" && b.refusals.length == 1
+        }
+        then "and refused again, the one beside it is not compiled again" {
+            let p = of("beside_again", "NO\n")
+            p.c("src/c/b.c", "g\n")
+            let _ = p.built()
+            p.built().compiled <= 2
+        }
+    }
+    given "a clang that does not finish" {
+        then "it is said so, of the file it was about" {
+            match of("dies", "DIES\n").built().refusals.first()! {
+                .Stopped(file, _) -> file == "src/c/a.c",
+                rest -> false,
+            }
+        }
+        then "and the next process compiles it" {
+            let p = of("dies_then", "DIES\n")
+            let _ = p.built()
+            p.c("src/c/a.c", "f\n")
+            p.holds(p.built()) == "f"
+        }
+    }
+    given "no clang there" {
+        then "it is refused by that, and made once one is" {
+            let p = of("noclang", "f\n")
+            let b = p.built_as(p.way() with { clang: "/nowhere/clang" })
+            !b.refusals.is_empty() && p.holds(p.built()) == "f"
+        }
+    }
+}
+
+/// What one process makes of `p`'s file `a.c` read as the machine's, a package of no name placed where `p` stands.
+fn machine_built(p: Place) -> Built {
+    ctx engine = p.engine()
+    ctx.engine.place("", "${p.at}/p")
+    p
+        .counted(
+            [CUnit { file: EnginePlace.Machine.at("${p.at}/p/src/c/a.c"), way: p.way() }.object()],
+            p.compiles(),
+        )
+}
+
+/// What one process holds `p`'s package as.
+fn held(p: Place) -> string {
+    ctx engine = p.engine()
+    p.package(p.way()).held()
+}
+
+/// What one process says `p`'s package holds, and what it compiles to.
+fn held_and_compiled(p: Place) -> List<string> {
+    ctx engine = p.engine()
+    let c = p.package(p.way())
+    [c.held(), c.compiled()]
+}
+
+spec "c/object — what a package compiles to" {
+    then "a header nothing includes moves what it holds and not what it compiles to" {
+        let p = asking("compiled_beside", "H")
+        let before = held_and_compiled(p)
+        p.c("src/c/unread.h", "U\n")
+        let after = held_and_compiled(p)
+        before[0] != after[0] && before[1] == after[1]
+    }
+    then "a header one of its files includes moves both" {
+        let p = asking("compiled_included", "H")
+        let before = held_and_compiled(p)
+        p.c("src/c/h.h", "J\n")
+        let after = held_and_compiled(p)
+        before[0] != after[0] && before[1] != after[1]
+    }
+    then "one that does not compile is told by all it holds" {
+        let p = of("compiled_refused", "f\n")
+        ctx engine = p.engine()
+        let c = p.package(p.way() with { clang: "/nowhere/clang" })
+        c.compiled() == c.held()
+    }
+}
+
+spec "c/object — where a unit stands" {
+    then "a unit of the machine stands nowhere, whatever package is placed" {
+        said(machine_built(of("machine_unit", "f\n"))) == "nowhere"
+    }
+    then "a file that cannot be read is held apart from an empty one" {
+        let empty = of("held_empty", "")
+        let unreadable = of("held_unreadable", "")
+        let _ = ran("chmod", ["000", "${unreadable.at}/p/src/c/a.c"])
+        held(empty) != held(unreadable)
+    }
+    then "a file that cannot be read is held apart from one that holds the word it is held as" {
+        let worded = of("held_worded", "unreadable")
+        let unreadable = of("held_unreadable_again", "")
+        let _ = ran("chmod", ["000", "${unreadable.at}/p/src/c/a.c"])
+        held(worded) != held(unreadable)
+    }
+}

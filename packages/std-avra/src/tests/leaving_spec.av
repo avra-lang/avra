@@ -1,0 +1,89 @@
+// What leaves, by construct: a body every path through leaves holds nothing after it, so a `let` may take its `else`, a
+// test narrows past it, and a fn may end in it; a body a path may pass does none of the three.
+use @std.test.{same}
+use names.{passed_in}
+use types.{mistyped_in}
+
+/// A body: what it is made of, how it is written — over `x`, `y` and `k` that may be absent, `c`, `n` and `xs` — and whether every path
+/// through it leaves.
+type LeavingBody = { name: string, written: string, leaves: bool }
+
+const BODIES: List<LeavingBody> = table<LeavingBody> {
+    name                   | written                                                                                    | leaves
+    "return"               | "return 0"                                                                                 | true
+    "return, then more"    | "return 0\n    n"                                                                          | true
+    "nothing"              | ""                                                                                         | false
+    "a call"               | "held(n)"                                                                                  | false
+    "match, every arm"     | "match c { .A -> { return 0 }, .B -> { return 1 } }"                                       | true
+    "match, the last arm"  | "match c { .A -> held(n), .B -> { return 1 } }"                                            | false
+    "match, the first arm" | "match c { .A -> { return 1 }, .B -> held(n) }"                                            | false
+    "match in match"       | "match c { .A -> match c { .A -> { return 0 }, .B -> { return 1 } }, .B -> { return 2 } }" | true
+    "match in match, one"  | "match c { .A -> match c { .A -> held(n), .B -> { return 1 } }, .B -> { return 2 } }"      | false
+    "if, both"             | "if n > 0 { return 0 } else { return 1 }"                                                  | true
+    "if, no else"          | "if n > 0 { return 0 }"                                                                    | false
+    "if, the else"         | "if n > 0 { held(n) } else { return 1 }"                                                   | false
+    "if, the then"         | "if n > 0 { return 1 } else { held(n) }"                                                   | false
+    "else if, all"         | "if n > 0 { return 0 } else if n > 1 { return 1 } else { return 2 }"                       | true
+    "else if, no else"     | "if n > 0 { return 0 } else if n > 1 { return 1 }"                                         | false
+    "when, with `_`"       | "when { n > 0 -> { return 0 }, _ -> { return 1 } }"                                        | true
+    "when, no `_`"         | "when { n > 0 -> { return 0 } }"                                                           | false
+    "for"                  | "for i in xs { return i }"                                                                 | false
+    "while"                | "while n > 0 { return 0 }"                                                                 | false
+    "lambda"               | "let _ = () -> { return 5 }"                                                               | false
+    "lambda, bare"         | "let _ = (i: int) -> { return i }"                                                         | false
+    "??"                   | "let _ = y ?? { return 0 }"                                                                | false
+    "&&"                   | "let _ = n > 0 && { return 0 }"                                                            | false
+    "||"                   | "let _ = n > 0 || { return 0 }"                                                            | false
+    "catch"                | "let _ = failing(n) catch { return 0 }"                                                    | false
+    "within"               | "within ctx_span() { return 0 }"                                                           | false
+    "defer"                | "defer held(n)"                                                                            | false
+    "defer, a block"       | "defer { return 0 }"                                                                       | false
+    "spawn"                | "spawn { return 0 }"                                                                       | false
+    "quote"                | "quote { return 0 }"                                                                       | false
+    "fn, no seats"         | "fn() { return 0 }"                                                                        | false
+    "arrow, no seats"      | "() -> { return 0 }"                                                                       | false
+    "a guard, then return" | "let z? = y else { return 1 }\n    return z"                                               | true
+    "a guard alone"        | "let _z? = y else { return 1 }"                                                            | false
+    "a block"              | "{ return 0 }"                                                                             | true
+    "a block, held"        | "({ return 0 })"                                                                           | true
+}
+
+/// What each body stands in: the fn's own, or the body of a loop it may also leave.
+fn body_in(body: string, at: string) -> string {
+    "enum C { A, B }\n\nfn held(_n: int) {}\n\nfn failing(n: int) -> Result<int, int> { .Ok(n) }\n\nfn ctx_span() -> int { 1 }\n\nfn taken(n: int) -> int { n + 1 }\n\nfn f(x: int?, y: int?, c: C, n: int, xs: List<int>) -> int {\n    ${at.split("@").join(body)}\n}\n"
+}
+
+/// What is said of each body where it is judged to leave and does not, or the other way, by `passes`.
+fn misjudged(passes: fn(string) -> bool) -> string {
+    [b.name for b in BODIES if passes(b.written) == b.leaves].join(", ")
+}
+
+/// Whether a path through `body` goes past it as the `else` of a `let`.
+fn passes_else(body: string) -> bool { !passed_in(body_in(body, "let v? = x else {\n    @\n    }\n    v")).is_empty() }
+
+/// Whether a path through `body` goes past it as the `else` of a `let` that takes a list apart.
+fn passes_taken(body: string) -> bool { !passed_in(body_in(body, "let [v, ..] = xs else {\n    @\n    }\n    v")).is_empty() }
+
+/// Whether a name tested absent before `body` is still read as one that may be.
+fn passes_guard(body: string) -> bool {
+    !mistyped_in(body_in(body, "if x == null {\n    @\n    }\n    taken(x)")).is_empty()
+}
+
+spec "leaving — by construct" {
+    then "the `else` of a `let` is taken only where every path through it leaves" { same(misjudged(passes_else), "") }
+    then "the `else` of a `let` that takes a value apart is held to the same" { same(misjudged(passes_taken), "") }
+    then "a test narrows past its part only where every path through it leaves" { same(misjudged(passes_guard), "") }
+    then "a `break` and a `continue` leave as a `return` does" {
+        same(
+            ["break", "continue", "fail 1"]
+                .map(
+                    (b) -> "${passed_in("fn f(x: int?, xs: List<int>) -> Result<int, int> {\n    for i in xs {\n        let v? = x else { ${b} }\n    }\n    .Ok(0)\n}").length}",
+                )
+                .join(" "),
+            "0 0 0",
+        )
+    }
+    then "a template's `else` is judged where it lands" {
+        same("${passed_in("let q = quote { let v? = x else { \${body} } }").length}", "0")
+    }
+}

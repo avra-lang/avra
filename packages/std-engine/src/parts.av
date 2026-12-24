@@ -1,0 +1,290 @@
+//! A PART OF AN ANSWER IS READ ALONE. A question marked `@by_key` answers a map, and each key of it as well: one asked of a key,
+//! held or not, reads that PART and no more. So the map worked out otherwise works again who read a key that moved and who
+//! read it whole; who read another key is looked at, as all that rests on a move is, and stands. The answer's octets carry
+//! an index beside the map: each key's hash, ascending, the hash of its value and where its entry stands. A part is a
+//! question the engine answers itself, by a probe of the index: the map's question and the key's hash. It reads the map's
+//! question alone, and nothing of the program runs. As the map moves, its index and the one before are merged, once, and
+//! the parts of the keys that differ are gone; every other part stands as it stood.
+//!
+//! Selective memoization (Acar, Blelloch & Harper, POPL 2003): a result rests on the parts of its input it opened. The
+//! merge tells the change alone, as a semi-naive join does (Bancilhon, 1986). A write hashes each value once more; a read
+//! is a binary search; a move of a map of `n` keys is `2n` steps over words read where they lie, whoever reads it.
+use @std.engine.encoding.{
+    EngineBroken,
+    EngineInts,
+    EngineView,
+    EngineWriter,
+    Encoded,
+    writer,
+    written_map,
+}
+use @std.engine.hash.{EngineHash, hash, hash_of_words}
+
+/// The parts of a map: each key's hash, ascending by its high word, the hash of its value, and which entry it is in written
+/// order.
+@Encoded
+@root_form
+type EnginePartIndex = { highs: List<int>, lows: List<int>, saws: List<int>, at: List<int> }
+
+/// What a part is asked: the map's question, by its key, and the hash of the map's key.
+@Encoded
+@root_form
+type EnginePart = { of: EngineHash, named: EngineHash }
+
+/// The query a part is laid under.
+const PART: string = "@std/engine part"
+
+/// What marks the hash of what a part answers from the hash of every blob.
+const PART_LOW: int = 6148820866244280425
+
+/// What a part answers where the map holds no such key.
+const ABSENT_PART: EngineHash = EngineHash { high: 0, low: 2611923443488327891 }
+
+impl EnginePart {
+    fn question() -> EngineAsk { EngineQuestion { query: PART, arguments: self.saved() }.keyed() }
+}
+
+impl EngineHash {
+    /// Whether this is what a part answers: no blob is named by it.
+    fn of_part() -> bool { self.low == PART_LOW || self == ABSENT_PART }
+}
+
+/// The hash of the value `write` writes, alone.
+fn part_hash(write: fn(EngineWriter)) -> EngineHash {
+    let w = writer()
+    write(w)
+    hash(w.finished())
+}
+
+/// The index of a map whose keys hash to `named` and its values to `saws`, in written order. A KEY IS KNOWN BY ITS HASH, as a
+/// blob is: two of one map known alike would each answer for the other, so such a map is refused.
+fn index_of(named: List<EngineHash>, saws: List<int>) -> EnginePartIndex {
+    let order = [i for i in 0..named.length].sorted_by_key(named[it].high)
+    let twice = (1..order.length).find((i) -> twin_before(order, named, i))
+    if twice != null { avra_trap(alike(named[order[twice!]])) }
+    EnginePartIndex {
+        highs: order.map(named[it].high),
+        lows: order.map(named[it].low),
+        saws: order.map(saws[it]),
+        at: order,
+    }
+}
+
+/// Whether the `i`th of `order`, `named` ascending by its high word, is known as one before it is.
+fn twin_before(order: List<int>, named: List<EngineHash>, i: int) -> bool {
+    mut j = i - 1
+    while j >= 0 && named[order[j]].high == named[order[i]].high {
+        if named[order[j]] == named[order[i]] { return true }
+        j = j - 1
+    }
+    false
+}
+
+fn alike(h: EngineHash) -> string { "two keys of one map hash to ${h.spelled()}: neither can be read alone" }
+
+/// The answer `m` of a question written: the map as any is, and its index beside it.
+export fn answer_in_parts<K, V>(m: Map<K, V>, key: fn(EngineWriter, K), value: fn(EngineWriter, V)) -> Bytes {
+    let named = [part_hash((w) -> key(w, k)) for k in m.keys()]
+    let saws = [part_hash((w) -> value(w, v)).high for v in m.values()]
+    let w = writer()
+    written_map(w, m, (k) -> key(w, k), (v) -> value(w, v))
+    index_of(named, saws).written(w)
+    w.record(2)
+    w.finished()
+}
+
+/// An answer in parts read where it lies: its entries, and its index's columns.
+type EngineInParts = {
+    entries: EngineView,
+    highs: EngineInts,
+    lows: EngineInts,
+    saws: EngineInts,
+    at: EngineInts,
+}
+
+/// The answer laid at `root` in its parts.
+fn in_parts(root: Result<EngineView, EngineBroken>) -> Result<EngineInParts, EngineBroken> {
+    let index = (root?).child(1)?
+    let laid = EngineInParts {
+        entries: (root?).child(0)?,
+        highs: column(EnginePartIndex.highs_node(index))?,
+        lows: column(EnginePartIndex.lows_node(index))?,
+        saws: column(EnginePartIndex.saws_node(index))?,
+        at: column(EnginePartIndex.at_node(index))?,
+    }
+    if [laid.lows, laid.saws, laid.at].any(it.length != laid.highs.length) { fail index.broken(0) }
+    laid
+}
+
+impl EngineInParts {
+    /// How many keys the map holds.
+    fn count() -> int { self.highs.length }
+
+    fn key_at(i: int) -> EngineHash { hash_of_words(self.highs.at(i), self.lows.at(i)) }
+
+    /// Where the key hashed `named` stands in the index: the first whose high word is not below its own, then onward while it
+    /// matches; none where the map holds no such key.
+    fn place_of(named: EngineHash) -> int? {
+        mut low = 0
+        mut high = self.count()
+        while low < high {
+            let mid = (low + high) / 2
+            if self.highs.at(mid) < named.high { low = mid + 1 } else { high = mid }
+        }
+        while low < self.count() && self.highs.at(low) == named.high {
+            if self.lows.at(low) == named.low { return low }
+            low = low + 1
+        }
+        null
+    }
+
+    /// The entry that stands at `at` in the index, a record of its key and its value.
+    fn entry(at: int?) -> EngineView? { self.entries.child(self.at.at(at?) + 1).ok() }
+
+    /// The hash of each key whose value `other` holds otherwise, or that one of the two lacks: one pass over both, and a look
+    /// back at none but those of one high word, which are told moved where they stand in another order.
+    fn moved(other: EngineInParts) -> List<EngineHash> {
+        mut out: List<EngineHash> = []
+        mut i = 0
+        mut j = 0
+        while i < self.count() || j < other.count() {
+            let mine = i < self.count() &&
+                (j == other.count() || self.highs.at(i) <= other.highs.at(j))
+            let theirs = j < other.count() &&
+                (i == self.count() || other.highs.at(j) <= self.highs.at(i))
+            if !(mine &&
+                theirs &&
+                self.lows.at(i) == other.lows.at(j) &&
+                self.saws.at(i) == other.saws.at(j)) {
+                if mine { out.push(self.key_at(i)) }
+                if theirs { out.push(other.key_at(j)) }
+            }
+            if mine { i = i + 1 }
+            if theirs { j = j + 1 }
+        }
+        out
+    }
+}
+
+/// A part as it is read: what the read is filed under, what it saw, and its entry where the map holds its key.
+type EnginePartRead = { key: EngineHash, saw: EngineHash, entry: EngineView? }
+
+impl Engine {
+    /// The part of `of`'s answer whose key hashes to `named`, read by the question asking, if any. Where that answer is not
+    /// final, a cycle through it open, the question asking read all of it.
+    fn part_read(of: EngineAsk, named: EngineHash) -> EnginePartRead {
+        let was = ran_aside()
+        defer ran_again(was)
+        let answer = self.answer_of(of)
+        let lies? = self.laid_in_parts(answer) else {
+            let _ = self.mended(of, answer)
+            return self.part_read(of, named)
+        }
+        let read = self.part_held(of, answer, lies, named) ?? EnginePartRead {
+            key: of.key,
+            saw: answer,
+            entry: lies.entry(lies.place_of(named)),
+        }
+        self.read_noted(read.key, read.saw)
+        read
+    }
+
+    /// The answer hashed `answer`, in its parts; none where the store lost it.
+    fn laid_in_parts(answer: EngineHash) -> EngineInParts? { in_parts(self.store.laid(answer)?).ok() }
+
+    /// The part of `answer`, what `of` answers, laid as `lies`, whose key hashes to `named`, held from here on; none where
+    /// that answer is not held, so is not final.
+    fn part_held(of: EngineAsk, answer: EngineHash, lies: EngineInParts, named: EngineHash) -> EnginePartRead? {
+        if self.held_answer(of.key) != answer { return null }
+        let q = EnginePart { of: of.key, named: named }.question()
+        let key = q.key
+        let at = lies.place_of(named)
+        let saw = if at == null { ABSENT_PART } else { EngineHash { high: lies.saws.at(at!), low: PART_LOW } }
+        if self.held_now(key) != saw {
+            let reads = [EngineRead { question: of.key, saw: answer }]
+            if !self.store.contains(key) { let _ = self.kept_shared(PARTS_KEPT, q.question.saved()) }
+            self.learned(key, saw, reads, self.graph.get().places_at(reads), true)
+            self.fleeting_told(key, self.rests_on_run(reads))
+        }
+        EnginePartRead { key: key, saw: saw, entry: lies.entry(at) }
+    }
+
+    /// What the part `q` asks for answers now; none where the question of its map is one this engine cannot ask again, or
+    /// is being checked or worked out, so its answer is not final.
+    fn part_now(q: EngineAsk) -> EngineHash? {
+        let part? = EnginePart.from_saved(q.question.arguments) else { return null }
+        let of? = self.asked_again(part.of) else { return null }
+        if self.checked_now.get().has(part.of) || self.open_at(part.of) != null { return null }
+        let answer = self.answer_of(of)
+        let lies? = self.laid_in_parts(answer) else {
+            let _ = self.mended(of, answer)
+            return self.part_now(q)
+        }
+        self.part_held(of, answer, lies, part.named)?.saw
+    }
+
+    /// The question a read of `key` is of, as the program asked it: a part's map's, else its own.
+    fn asked_through(key: EngineHash) -> EngineHash {
+        let q? = self.question_known(key) else { return key }
+        if q.question.query == PART { EnginePart.from_saved(q.question.arguments)?.of ?? key } else { key }
+    }
+
+    /// The question known as `key` answers `answer`, having read `reads`, each at its place of `places`. Where it is a map
+    /// that answered otherwise, only the parts of it that moved are told, and whoever read it whole.
+    fn learned(key: EngineHash, answer: EngineHash, reads: List<EngineRead>, places: List<int>, sure: bool) {
+        self
+            .graph
+            .get()
+            .answer_learned(
+                key,
+                answer,
+                reads,
+                sure,
+                self.revision.get(),
+                (was, readers) -> self.parts_standing(key, was, answer, readers),
+                places,
+            )
+        self.borne_learned(key, places)
+    }
+
+    /// Which of `readers`, who read the question known as `key` as it answered `was`, are parts of it that `answer` holds as
+    /// they were: none where the store lost what it answered.
+    fn parts_standing(key: EngineHash, was: EngineHash, answer: EngineHash, readers: List<int>) -> EnginePlaces {
+        let standing = EnginePlaces {}
+        let graph = self.graph.get()
+        let parts = readers.filter((r) -> graph.answered_at(r)?.of_part() ?? false)
+        if parts.is_empty() { return standing }
+        let before? = self.laid_in_parts(was) else { return standing }
+        let now? = self.laid_in_parts(answer) else { return standing }
+        let moved = placed(
+            [p! for k in now.moved(before) for p in [graph.place_of(EnginePart { of: key, named: k }.question().key)] if p != null],
+        )
+        standing.put_all(parts.filter((p) -> !moved.has(p)))
+        standing
+    }
+}
+
+/// The value the map `q` answers holds for the key `named` writes, read by `read` where its entry lies, none where it holds
+/// none: what a question's generated `_at` asks through, and keeps live.
+export fn part_asked<V>(
+    q: EngineAsk,
+    definition: EngineDefinition,
+    named: fn(EngineWriter),
+    read: fn(EngineView, int) -> Result<V, EngineBroken>,
+) -> EngineLive<V?> {
+    let e = in_force()
+    e.defined(definition)
+    let part = e.part_read(q, part_hash(named))
+    let value: List<V?> = match part.entry {
+        null -> [null],
+        v? -> match read(v, 1) { .Ok(whole) -> [whole], .Err(_) -> [] },
+    }
+    if value.is_empty() {
+        let _ = e.mended(q, e.answer_of(q))
+        return part_asked(q, definition, named, read)
+    }
+    EngineLive { engine: e.id, key: part.key, answer: part.saw, value: value[0] }
+}
+
+/// The row of what the questions of a map's parts are kept in.
+const PARTS_KEPT: string = "the parts of maps that questions read"

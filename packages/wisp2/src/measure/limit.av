@@ -1,0 +1,235 @@
+//! WHAT A READING IS HELD TO, and what is said of one past it.
+use @std.text.{pad_left, pad_right}
+use measure.kept.{MeasureBook, MeasureReason}
+use measure.reading.{MeasureAmount, MeasureReading, tenths}
+
+/// Hundredths of an amount.
+export alias MeasureHundredths = int
+
+/// The least time a family may be timed at for its ratio to be judged, in microseconds: two readings of a few hundred
+/// microseconds divide into any number at all, so a growth row says it cannot tell rather than reading a number.
+export const RATIO_FLOOR: MeasureAmount = 2000
+
+/// What a processor time moves by between two builds of one compiler, in microseconds: the room every time of a profile has
+/// past its limit, and the least a count past its own must have taken to be held.
+export const CLOCK_SPREAD: MeasureAmount = 20000
+
+/// The share of its whole build a count past its limit must have taken to be held: one part in so many.
+export const COUNT_SHARE: int = 1000
+
+/// The limit a landing's table is held to: each edit's after build at most 1.10 times the before's, plus 300 ms for what
+/// moves by itself. One definition, read by the measure row and the landing gate.
+export const LANDING_LIMIT: MeasureLimit = .Beside(110, 300)
+
+/// A limit.
+export enum MeasureLimit {
+    /// The number kept for this machine, so many hundredths of it, and `beyond` more: room for what moves by itself.
+    Kept(hundredths: MeasureHundredths, beyond: MeasureAmount)
+    /// What the program it is set beside came to (`WispWorkload.beside`), so many hundredths of it, and `beyond` more:
+    /// at 100 and 0, no more than that one.
+    Beside(hundredths: MeasureHundredths, beyond: MeasureAmount)
+    /// How many times the amount at twice the program is the amount at the program, in hundredths: linear work reads 200,
+    /// and work whose cost is the program's square 400. A ceiling of 250 is a quarter over linear, for what moves by itself.
+    /// A family with no time at the smaller program has no ratio, and is said so rather than held.
+    Ratio(hundredths: MeasureHundredths)
+    /// A goal: this much and no more, whatever it was before. One past it on a busy machine is not judged.
+    AtMost(amount: MeasureAmount)
+    /// Nothing: it is shown.
+    Shown
+}
+
+/// The processor time a count stands for, in microseconds: how much more than what it is set beside took, and what the whole
+/// build did.
+export type MeasureCost = { beyond: MeasureAmount, whole: MeasureAmount }
+
+impl MeasureCost {
+    /// The least `beyond` that is held.
+    fn floor() -> MeasureAmount { [CLOCK_SPREAD, self.whole / COUNT_SHARE].max()! }
+
+    /// Whether the time is under what tells one build from another.
+    fn slight() -> bool { self.beyond < self.floor() }
+
+    /// It as a line of the screen says why it does not hold the count.
+    fn told() -> string { "${tenths([self.beyond, 0].max()!, 1000)} ms more, under ${tenths(self.floor(), 1000)} ms, so told and not held" }
+}
+
+/// A reading judged: the amount it is held by, and the most it may be. Neither stands where no number is kept yet.
+/// `twin` is the program it is set beside, where that is what holds it; `ratio` how many hundredths of the twin's amount
+/// it came to, where the limit divides the two; `cost` the time a count stands for; `unmatched` why what it is set beside came to
+/// nothing at all, where it did not: nothing says it is within its limit then, so it is past it.
+export type MeasureJudged = {
+    reading: MeasureReading,
+    limit: MeasureLimit,
+    by: MeasureAmount? = null,
+    twin: string? = null,
+    ratio: MeasureAmount? = null,
+    cost: MeasureCost? = null,
+    unmatched: string? = null,
+}
+
+impl MeasureLimit {
+    /// Whether a number is kept for it.
+    fn keeps() -> bool {
+        match self {
+            .Kept(_, _) -> true,
+            .Beside(_, _) or .Ratio(_) or .AtMost(_) or .Shown -> false,
+        }
+    }
+
+    /// Whether it is a goal.
+    fn is_goal() -> bool {
+        match self {
+            .AtMost(_) -> true,
+            .Kept(_, _) or .Beside(_, _) or .Ratio(_) or .Shown -> false,
+        }
+    }
+
+    /// Whether it divides the amount by the amount of the program it is set beside.
+    fn divides() -> bool {
+        match self {
+            .Ratio(_) -> true,
+            .Kept(_, _) or .Beside(_, _) or .AtMost(_) or .Shown -> false,
+        }
+    }
+
+    /// The most an amount may be, `by` what it is held by; none where that is not known, or nothing holds it.
+    fn most(by: MeasureAmount?) -> MeasureAmount? {
+        match self {
+            .Kept(hundredths, beyond) or .Beside(hundredths, beyond) -> if by == null { null } else { by! * hundredths / 100 + beyond },
+            .Ratio(hundredths) -> hundredths,
+            .AtMost(amount) -> amount,
+            .Shown -> null,
+        }
+    }
+
+    /// What the amount a reading is held by is called.
+    fn word() -> string {
+        match self {
+            .Kept(_, _) -> "kept",
+            .Beside(_, _) -> "beside",
+            .Ratio(_) -> "at most",
+            .AtMost(_) or .Shown -> "",
+        }
+    }
+}
+
+impl MeasureJudged {
+    /// The most it may be.
+    fn most() -> MeasureAmount? { self.limit.most(self.by) }
+
+    /// `book` with it kept: one that fell gives up its reason, a first one and one past its limit stand with `because`, and
+    /// one that rose within its limit leaves what was kept.
+    fn kept_in(book: MeasureBook, because: MeasureReason) -> MeasureBook {
+        when {
+            self.by == null || !self.held() -> book.keeping(self.reading, because)
+            self.reading.amount < self.by! -> book.keeping(self.reading, "")
+            _ -> book
+        }
+    }
+
+    /// Whether a number should be kept for it and none is.
+    fn unkept() -> bool { self.limit.keeps() && self.by == null }
+
+    /// Whether the two amounts it divides were not both timed, so there is no ratio to hold: said, never passed.
+    fn unread() -> bool { self.limit.divides() && self.ratio == null }
+
+    /// Whether it is a count, which every build of one compiler over one tree comes to alike: no second build tells it from noise.
+    fn is_count() -> bool { self.cost != null }
+
+    /// Whether another build says the same of it: a count, or an amount with none beside it.
+    fn is_settled() -> bool { self.is_count() || self.unmatched != null }
+
+    /// Whether it is a count past its limit that took too little time to be one: a count of nothing beside it has no room at
+    /// all, so what a few milliseconds more bought is told and not held.
+    fn slight() -> bool {
+        self.cost != null &&
+            self.cost!.slight() &&
+            self.reading.amount > self.most() ?? self.reading.amount
+    }
+
+    /// Whether there is too little time to judge it by: of a count, or at either program to divide. Two small readings give
+    /// any ratio at all, so a family whose smaller time is under the floor too is not held and not past anything either.
+    fn too_little() -> bool {
+        if self.slight() { return true }
+        self.limit.divides() &&
+            self.ratio != null &&
+            (self.reading.amount < RATIO_FLOOR || self.by ?? 0 < RATIO_FLOOR)
+    }
+
+    /// Whether it is past its limit on a machine that was busy, which may be what took one of the two times: neither held nor
+    /// past anything. A ratio is steadier than a time — both builds slow together — but a build that runs beside another can
+    /// still be several times the other, and that is the machine, not the compiler.
+    fn unjudged() -> bool {
+        if self.limit.divides() {
+            let mine? = self.ratio else { return false }
+            return !self.reading.idle && mine > self.most() ?? 0
+        }
+        self.limit.is_goal() &&
+            !self.reading.idle &&
+            !self.reading.seat.of.steady() &&
+            self.reading.amount > self.most() ?? 0
+    }
+
+    /// What is set against its limit: the ratio where the limit divides two amounts, else the reading itself.
+    fn judged_amount() -> MeasureAmount { if self.limit.divides() { self.ratio ?? self.reading.amount } else { self.reading.amount } }
+
+    /// Whether it is within its limit. A ratio is judged on the two amounts it divides, so no fraction of a hundredth is
+    /// rounded away.
+    fn held() -> bool {
+        if self.unmatched != null { return false }
+        if self.unjudged() || self.unread() || self.too_little() { return true }
+        let most? = self.most() else { return true }
+        if self.limit.divides() { return self.reading.amount * 100 <= most * (self.by ?? 0) }
+        self.reading.amount <= most
+    }
+
+    /// How much of its limit it takes, in hundredths.
+    fn taken() -> int {
+        let most? = self.most() else { return 0 }
+        if most == 0 { 0 } else { self.judged_amount() * 100 / most }
+    }
+
+    /// What the row is called in every build of its table: its measure, what of it, and the edit.
+    fn row() -> string {
+        let s = self.reading.seat
+        "${"${s.of.word()} ${s.name}".trim()}, ${s.edit.word()}"
+    }
+
+    /// It as a line of the screen: what was built, after what, what it came to, and what it was held to.
+    fn told() -> string {
+        let s = self.reading.seat
+        let told = (n: MeasureAmount) -> s.of.told(n)
+        let what = if s.what == "" { "" } else { "${pad_right(s.what, 44)} " }
+        if self.limit.divides() {
+            let half = self.twin ?? "the smaller program"
+            let ratio = if self.ratio == null { "no ratio" } else { times(self.ratio!) }
+            let why = when {
+                self.unread() -> "nothing was timed at ${half}, so there is nothing to divide by"
+                self.too_little() -> "${told(self.reading.amount)} at ${s.program} is under ${told(RATIO_FLOOR)}, so it is not judged"
+                self.unjudged() -> "past ${times(self.most() ?? 0)} on a machine that was busy, so not judged"
+                _ -> "at most ${times(self.most() ?? 0)}"
+            }
+            return "${what}${pad_right(half, 16)} ${pad_left(told(self.by ?? 0), 9)} -> ${pad_right(s.program, 16)} ${pad_left(told(self.reading.amount), 9)}   ${pad_left(ratio, 9)}   ${why}"
+        }
+        let held = when {
+            self.unmatched != null -> "beside nothing, so past its limit: ${self.unmatched!}"
+            self.unkept() -> "none kept"
+            self.slight() -> "${self.limit.word()} ${told(self.by ?? 0)}: ${self.cost!.told()}"
+            self.unjudged() -> "at most ${told(self.most()!)}, not judged: the machine was busy"
+            self.by != null -> "${self.limit.word()} ${told(self.by!)}, at most ${told(self.most()!)}"
+            self.most() != null -> "at most ${told(self.most()!)}"
+            _ -> ""
+        }
+        "${what}${pad_right(s.program, 16)} ${pad_right(s.edit.word(), 18)} ${pad_left(told(self.reading.amount), 9)}${if held == "" { "" } else { "   ${held}" }}"
+    }
+}
+
+/// `hundredths` as a person reads a multiple of two amounts: `294` is 2.94×.
+export fn times(hundredths: MeasureAmount) -> string { "${hundredths / 100}.${if hundredths % 100 < 10 { "0" } else { "" }}${hundredths % 100}×" }
+
+/// `at` in hundredths of `was`, where `was` was timed and is not nothing: no ratio where the smaller program has no time.
+export fn ratiod(was: MeasureAmount?, at: MeasureAmount) -> MeasureAmount? {
+    let half? = was else { return null }
+    if half <= 0 { return null }
+    at * 100 / half
+}

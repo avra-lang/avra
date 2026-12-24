@@ -1,0 +1,73 @@
+// What a node lowers to, read off the grammar: a rule's guarded lowerings and a fold tier's.
+use @std.test.{same}
+use pattern.{run, whitespace}
+use notation.{lower}
+use shape.{fold, left, ref, shape}
+use syntax.{rule, syntax, token}
+use green.{SyntaxTree}
+use lowering.{SyntaxLowering, SyntaxLowered}
+
+syntax Low {
+    start: e
+    token space { pattern: whitespace(), trivia: true }
+    token number { pattern: run("0123456789", "0123456789") }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule e {
+        shape: fold(
+            ref(atom),
+            [
+                left(["<"], lowers: [lower { compare(operator, left, right) }]),
+                left(["+", "-"], lowers: [lower { bin(operator, left, right) }]),
+            ],
+        )
+    }
+    rule atom {
+        shape: shape { number | word | "(" inner:e ")" }
+        lowers: [
+            lower { const_int(number) when number },
+            lower { read(word) when word },
+            lower { pass(inner) when inner },
+        ]
+    }
+}
+
+/// What node `e` lowers to, spelled: its verb over its arguments, each node lowered in turn; a node with no lowering of
+/// its own is its one operand.
+fn traced(t: SyntaxTree, l: SyntaxLowering, e: int) -> string {
+    let call? = t.lowering_at(e, l) else {
+        let inner = t.children(e).filter((c) -> t.rule_of(c) != null)
+        return if inner.length == 1 { traced(t, l, inner[0]) } else { t.text_of(e) }
+    }
+    "${call.verb}(${call.args.map((a) -> argued(t, l, a)).join(", ")})"
+}
+
+/// An argument spelled: a node lowered, a token's text, an operator's text, a constant marked.
+fn argued(t: SyntaxTree, l: SyntaxLowering, a: SyntaxLowered) -> string {
+    match a {
+        .Nodes(at) -> at.map((c) -> if t.rule_of(c) == null { t.text_of(c) } else { traced(t, l, c) }).join(" "),
+        .Text(text) -> text,
+        .Const(n) -> "${n}!",
+    }
+}
+
+/// What `source` lowers to, spelled.
+fn lowered(source: string) -> string {
+    let t = Low.compiled().parsed(source)
+    traced(t, Low.lowering(), t.root())
+}
+
+spec "lowering — a fold and a guarded rule" {
+    then "a literal is its own lowering, picked by its guard" { same(lowered("7"), "const_int(7)") }
+    then "an operator lowers by its tier, its operands in turn" { same(lowered("1 + x"), "bin(+, const_int(1), read(x))") }
+    then "tiers nest by precedence, and a parenthesis passes its inner" {
+        same(
+            lowered("1 < (2 - 3)"),
+            "compare(<, const_int(1), pass(bin(-, const_int(2), const_int(3))))",
+        )
+    }
+}
+
+spec "lowering — attacked" {
+    then "a chain of one tier nests to the left" { same(lowered("1 + 2 - 3"), "bin(-, bin(+, const_int(1), const_int(2)), const_int(3))") }
+    then "a rule with no lowering of its own and one operand is that operand, however deep" { same(lowered("((x))"), "pass(pass(read(x)))") }
+}

@@ -1,0 +1,98 @@
+// A const with no type written is read as its own value's type: of the consts of one name a program holds, the one the
+// reading file's name means.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use tests.package_support.{built_from}
+use package.{AvraPackage, AvraSources}
+
+/// What the program of the files `pairs` refuses; its last file is its entry.
+fn refused_in(pairs: List<string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    built_from(pairs).refused.map(it.voice.said).join(" / ")
+}
+
+/// A program of two modules, each keeping a const `HELD` of its own: a number written `first`, and a text with no type.
+fn two_held(first: string) -> List<string> {
+    [
+        "src/a/a.av",
+        "${first}\n\nexport fn a_held() -> int { HELD }\n",
+        "src/b/b.av",
+        "const HELD = \"judged\"\n\nexport fn b_held() -> string { HELD }\n",
+        "src/main.av",
+        "use a.{a_held}\nuse b.{b_held}\n\nlet n = a_held()\nlet t = b_held()\n",
+    ]
+}
+
+spec "a const with no type written, beside another of its name" {
+    then "is its own file's, the other's type unwritten too" { same(refused_in(two_held("const HELD = 2")), "") }
+    then "is its own file's, the other's type written" { same(refused_in(two_held("const HELD: int = 2")), "") }
+    then "is the one its file imports, where two modules export the name" {
+        same(
+            refused_in(
+                [
+                    "src/a/a.av",
+                    "export const HELD = 2\n",
+                    "src/b/b.av",
+                    "export const HELD = \"judged\"\n",
+                    "src/main.av",
+                    "use b.{HELD}\n\nfn f() -> string { HELD }\n\nlet t = f()\n",
+                ],
+            ),
+            "",
+        )
+    }
+    then "is its own file's, where another file of the module keeps one too" {
+        same(
+            refused_in(
+                [
+                    "src/a/one.av",
+                    "const HELD = 2\n\nexport fn one() -> int { HELD }\n",
+                    "src/a/two.av",
+                    "const HELD = \"judged\"\n\nexport fn two() -> string { HELD }\n",
+                    "src/main.av",
+                    "use a.{one, two}\n\nlet n = one()\nlet t = two()\n",
+                ],
+            ),
+            "",
+        )
+    }
+}
+
+spec "a const with no type written, read from afar" {
+    then "under the name its import gives it" {
+        same(
+            refused_in(
+                [
+                    "src/b/b.av",
+                    "export const HELD = \"judged\"\n",
+                    "src/main.av",
+                    "use b.{HELD as KEPT}\n\nfn f() -> string { KEPT }\n\nlet t = f()\n",
+                ],
+            ),
+            "",
+        )
+    }
+    then "from another package, this one keeping one of its name" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine
+            .buffered(EnginePlace.Package("@x.lib").at("src/lib.av"), "export const HELD = \"judged\"\n")
+        AvraPackage { name: "@x.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+        same(
+            built_from(
+                [
+                    "src/a/a.av",
+                    "const HELD = 2\n\nexport fn a_held() -> int { HELD }\n",
+                    "src/main.av",
+                    "use @x.lib.{HELD}\nuse a.{a_held}\n\nfn f() -> string { HELD }\n\nlet t = f()\nlet n = a_held()\n",
+                ],
+            )
+                .refused
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+}

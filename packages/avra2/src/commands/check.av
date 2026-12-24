@@ -1,0 +1,116 @@
+//! `check` — every package at or below a directory judged by the new front end over the machine's store: what each
+//! file does not read, the laws its declarations, imports and names break, and where it holds two types that cannot be
+//! one. A check after an edit works out only what the edit reaches, and says how much it worked.
+use @avra.cli.commands.{place_prelude, rooted, std_root}
+use @std.avra.features.manifest.package.{manifest_named}
+use @std.avra.features.manifest.shape.{MANIFEST}
+use @std.avra.package.{AvraPackage}
+use @std.avrac.compiler.place.{Place}
+use @std.build.link.{build_definitions}
+use @std.cli.{CliResult, Runnable, arg, command, flag}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.store.{disk_store, machine_store}
+use @std.io.{exists, is_dir, list_dir, read_text}
+use @std.path.{joined_path}
+use @std.time.{now_ms}
+use commands.building.{STORE}
+
+type Checked = {}
+
+impl Runnable for Checked {
+    fn run(args: CliResult) -> int {
+        if !args.has_flag("syntax") {
+            eprintln(syntax_only())
+            return 1
+        }
+        let dir = args.arg("dir")
+        let r = checked_at(if dir.is_empty() { Place.here().dir } else { rooted(dir) })
+        for s in r.said { println(s) }
+        eprintln(r.summary())
+        when {
+            !r.held -> 2
+            !r.said.is_empty() -> 1
+            _ -> 0
+        }
+    }
+}
+
+/// What a check found: each refusal as said, how many packages and files it judged and how many of those read
+/// unbroken, how long it took, how many questions it worked out rather than found kept, and whether each kept answer
+/// sampled held when worked again.
+export type CheckReport = {
+    said: List<string>,
+    packages: int,
+    files: int,
+    unbroken: int,
+    ms: int,
+    worked: int,
+    held: bool,
+}
+
+impl CheckReport {
+    /// This report as one line.
+    fn summary() -> string {
+        "${self.packages} packages, ${self.files} files, ${self.unbroken} unbroken, ${self.said.length} refused — ${self.ms} ms, ${self.worked} worked"
+    }
+}
+
+/// Every package at or below `dir` judged over the machine's store.
+export fn checked_at(dir: string) -> CheckReport {
+    let started = now_ms()
+    // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
+    ctx engine = Engine.opened(disk_store(machine_store(STORE)), build_definitions())
+    ctx.engine.resumed(FRONTIER, root: dir)
+    let std = std_root()
+    if std != null { place_prelude(std!) }
+    let packages = package_roots(dir).filter_map(placed_at)
+    for p in packages { p.place_reached(std) }
+    let before = ctx.engine.worked().length
+    let report = CheckReport {
+        said: [s.told() for p in packages for s in p.checked()],
+        packages: packages.length,
+        files: packages.map(it.listing().paths.length).sum(),
+        unbroken: packages.map(it.unbroken()).sum(),
+        ms: now_ms() - started,
+        worked: ctx.engine.worked().length - before,
+        held: true,
+    }
+    ctx.engine.kept_frontier(FRONTIER, root: dir)
+    report with { held: audited(0) == 0 }
+}
+
+/// The package lying at `root` placed under the name its manifest gives it, as a `use` spells it: none where its
+/// manifest names none.
+fn placed_at(root: string) -> AvraPackage? {
+    let name? = manifest_named(read_text(joined_path(root, MANIFEST)) catch "") else { return null }
+    AvraPackage.lying_at(name, root)
+}
+
+/// Every directory at or below `dir` holding a manifest, `dir` among them: hidden directories and build output never
+/// entered.
+fn package_roots(dir: string) -> List<string> {
+    let here = if exists(joined_path(dir, MANIFEST)) { [dir] } else { [] }
+    let below = [r for n in list_dir(dir) catch [] if entered(dir, n) for r in package_roots(joined_path(dir, n))]
+    here.concat(below)
+}
+
+/// Whether the entry `n` of `dir` is a directory a check walks into.
+fn entered(dir: string, n: string) -> bool { !n.starts_with(".") && n != BUILD && is_dir(joined_path(dir, n)) }
+
+/// What a check keeps between runs, its frontier in the machine's store.
+const FRONTIER: string = "check"
+
+/// Where a tree's builds stand, never a package's sources.
+const BUILD: string = "build"
+
+export command check {
+    description: "Judge every package here and below"
+    arg dir { description: "the directory to judge: here where none is named" }
+    flag syntax { description: "read and judge by the new front end, @std/avra" }
+    run: Checked {}
+}
+
+// ── voices ──
+
+/// `check` judges by the new front end, which `--syntax` asks for; the whole compiler's check is `avra check`.
+fn syntax_only() -> string { "avra2 check judges by the new front end, @std/avra, which `--syntax` asks for — a check by the whole compiler is `avra check`" }

@@ -1,0 +1,123 @@
+//! A PACKAGE'S SPECS, MADE: the objects its program of specs is, in two halves — each file of specs in one of
+//! its own, a piece, and everything they reach, the world, as one shared library. An edit of a case makes its
+//! file's piece again; the world is linked again only where something it holds moved.
+use @std.avrac.compiler.{
+    use_build_target,
+    published,
+    staged_within,
+    unhashed,
+    Made,
+    specs_program,
+    program_hashes,
+    program_refused,
+    program_worked,
+    shape_reached,
+    keyed_objects,
+}
+use @std.avrac.compiler.backend.{APART, Owned}
+use @std.path.{dir_of, file_name, joined_path, relative_path}
+use @std.io.{make_dirs, read_bytes, write_bytes}
+use @std.program.address.{SourceFileAddress}
+use @std.program.saved_derive.{Saved}
+use @std.program.saved_query.{ListedQuery, definitions_of, query, query_definition}
+use @std.program.query_engine.{QueryDefinition, QueryEngine}
+
+/// A program of specs: the library of what its files reach, and each file's own object.
+@Saved
+export type SpecProgram = { world: string, pieces: List<string> }
+
+/// How a program of specs came out.
+@Saved
+enum SpecsMade {
+    Made(program: SpecProgram)
+    Unmade(why: string, at: string)
+    Unlinked(why: string)
+}
+
+/// Says why a program of specs wasn't made, and the status that is.
+fn specs_unmade(why: string) -> int {
+    eprintln("avra: ${why}")
+    1
+}
+
+/// The program `asked` names, each object emitted that isn't kept and its world linked; every checkout's to take where
+/// `shares`, which is nothing this run waits for.
+fn specs_worked(engine: QueryEngine, asked: BinaryAsked, shares: bool = false) -> SpecsMade {
+    let shape = match shape_reached(engine, asked.entry) {
+        .At(s) -> s,
+        .Unmade(why, at) -> { return SpecsMade.Unmade(why, at) },
+    }
+    let hashes = program_hashes(engine, asked.entry, shape)
+    let absent = hashes.find(it.hash == null)
+    if absent != null { return SpecsMade.Unmade(unhashed(), absent!.target) }
+    let made = keyed_objects(
+        engine,
+        asked.entry,
+        shape,
+        hashes,
+        objects_salt(engine, asked),
+        joined_path(asked.dir, "obj"),
+    )
+    for o in made { object_placed(engine, asked.entry.package_name, o) }
+    let unmade = objects_emitted(engine, asked, shape, hashes, made)
+    match unmade ?? BuiltBinary.Linked("", []) {
+        .Unmade(why, at) -> SpecsMade.Unmade(why, at),
+        .Unlinked(why) -> SpecsMade.Unlinked(why),
+        .Linked(_, _) -> {
+            let program = world_linked(asked, made)
+            if shares { left_for_others(engine, asked, made, program) }
+            program
+        },
+    }
+}
+
+/// What a run leaves: its objects every checkout's to take, and what no run has used of late let go.
+fn left_for_others(engine: QueryEngine, asked: BinaryAsked, made: List<Made>, program: SpecsMade) {
+    objects_shared(engine, asked.entry.package_name, made)
+    kept_bounded(joined_path(asked.dir, "obj"), made.map(it.obj), (_name) -> true)
+    let world = match program { .Made(p) -> [p.world], .Unmade(_, _) or .Unlinked(_) -> [] }
+    kept_bounded(joined_path(asked.dir, WORLDS), world, (_name) -> true)
+}
+
+/// Where a package keeps the libraries its files of specs run over, beside its objects.
+/// Outside the store, as `BUILD_DIR` is: a world a rebuild replaces stays.
+const WORLDS: string = "specs"
+
+/// Every object of `made` that is no file of specs' linked as one library; the rest are its pieces.
+fn world_linked(asked: BinaryAsked, made: List<Made>) -> SpecsMade {
+    let world = made.filter(!is_piece(it))
+    let words = layer_words().whole(asked.words.concat([asked.runtime]))
+    let dir = joined_path(asked.dir, WORLDS)
+    let at = joined_path(dir, layer_words().lib(layer_key(world, words)))
+    if !exists_at(at) {
+        let _ = make_dirs(dir)
+        let staged = staged_within(dir, at)
+        let refused = shared_refused(
+            asked.head,
+            [o.obj for o in world],
+            staged,
+            words,
+            "",
+            file_name(at),
+        )
+        if refused != null { return SpecsMade.Unlinked(refused!) }
+        if !published(staged, at) { return SpecsMade.Unlinked("the specs' library couldn't be placed: ${at}") }
+    }
+    SpecsMade.Made(SpecProgram { world: at, pieces: [o.obj for o in made if is_piece(o)] })
+}
+
+/// Whether the object `o` is a file of specs' own.
+fn is_piece(o: Made) -> bool {
+    match o.which {
+        .Bucket(i, of, _) -> i >= of,
+        .Frames(_, apart) -> apart,
+        .Whole or .File(_) or .Program or .At(_, _) -> false,
+    }
+}
+
+/// The queries a program of specs is made through, for a process to hand its engine.
+fn spec_definitions() -> List<QueryDefinition> {
+    definitions_of(listed_spec_answers)
+        .concat(definitions_of(listed_spec_outcomes))
+        .concat(definitions_of(listed_spec_objects))
+}

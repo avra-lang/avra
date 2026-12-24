@@ -1,0 +1,139 @@
+// What a manifest is held to: each case one manifest and the refusals it draws, each as its line, its law, and what it
+// says; what the compiler reads of one; and every manifest of this tree, which breaks none of it.
+use @std.io.{is_file}
+use @std.test.{same}
+use @std.text.{line_starts}
+use features.manifest.kinds.{whole_hole}
+use features.manifest.read.{manifest_read, rows_in}
+use features.manifest.shape.{AvraManifestRead, MANIFEST, MANIFEST_ROWS, MANIFEST_SECTIONS}
+use tests.package_files.{package_names, package_text}
+
+/// The head every case stands under: a package lawfully named and versioned, four lines long.
+const HEAD: string = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n"
+
+/// What the manifest `text` alone is refused for: each line and what is said there.
+fn said(text: string) -> string {
+    let lines = line_starts(text)
+    manifest_read(text)
+        .refused()
+        .map((s) -> "${lines.line_of(s.span.from) + 1} ${s.voice.kind?.word ?? ""}: ${s.voice.said}")
+        .join(" / ")
+}
+
+/// The line and law of each refusal of the manifest `text` alone.
+fn laws(text: string) -> string { said(text).split(" / ").map(it.split(": ").first() ?? "").join(", ") }
+
+spec "manifest — says only what is read of it" {
+    then "a section, a key of a section, a field of a row and a key before any section are each refused where they stand" {
+        same(
+            laws(
+                "early = 1\n${HEAD}[nonsense]\na = 1\n\n[build]\npol = true\n\n[process.tools]\ngit = { frob = 1 }\n",
+            ),
+            "6 manifest.unread, 1 manifest.unread, 10 manifest.unread, 13 manifest.unread",
+        )
+    }
+    then "raw words for the linker are no section, in a dependency's manifest or the program's" { same(laws("${HEAD}[link.raw]\nflags = [\"-x\"]\n"), "5 manifest.unread") }
+    then "a section avra3 reads nothing of is told so, with what does its work" {
+        same(
+            [s.voice.help ?? "" for s in manifest_read("${HEAD}[profile.release]\nopt_level = 2\n").refused()].join(" / "),
+            "avra3 reads no `[profile]` today: a build is optimized by `link=whole`, asked where it is built",
+        )
+    }
+    then "a key misspelled is said once: what it was meant for is not owed beside it" { same(laws("[package]\nname = \"p\"\nverison = \"0.1.0\"\n"), "3 manifest.unread") }
+}
+
+spec "manifest — each value is of its key's kind" {
+    then "a package's name" {
+        same(
+            ["@x/lib", "app", "std-ui_http", "Bad Name", "@x", "@x/", "@/x", "@x/a-b", "@x/a/b", ""]
+                .map(
+                    (n) -> if laws("[package]\nname = \"${n}\"\nversion = \"0.1.0\"\n").is_empty() { "yes" } else { "no" },
+                )
+                .join(" "),
+            "yes yes yes no no no no no no no",
+        )
+    }
+    then "a version" {
+        same(
+            ["0.1.0", "10.2.33", "1.0.0-rc.1", "one", "1.0", "1.0.0.", "1..0", "1.0.0-", "v1.0.0"]
+                .map(
+                    (v) -> if laws("[package]\nname = \"p\"\nversion = \"${v}\"\n").is_empty() { "yes" } else { "no" },
+                )
+                .join(" "),
+            "yes yes yes no no no no no no",
+        )
+    }
+    then "a flag, a count, a list, a word and a tool's source" {
+        same(
+            laws(
+                "${HEAD}[build]\ninstruments = \"yes\"\n[lifted]\nsteps = 0\nmemory = 5\n[link]\nshared = true\ndynamic_symbols = \"yes\"\nlibs = [\"m\", \"-lm\"]\nheaders = [\"<math.h>\", \"<stdio.h\"]\nsearch = \"lib\"\n[process.tools]\ngit = { from = \"nowhere\", terminator = false }\n",
+            ),
+            "11 manifest.unfit, 12 manifest.unfit, 13 manifest.unfit, 14 manifest.unfit, 15 manifest.unfit, 6 manifest.unfit, 8 manifest.unfit, 17 manifest.unfit",
+        )
+    }
+    then "a list is refused for the word that breaks it" {
+        same(
+            said("${HEAD}[link]\nlibs = [\"m\", \"-lm\"]\n"),
+            "6 manifest.unfit: `libs` of `[link]` is a list of names or paths, the option letter the compiler's to write, and `\"-lm\"` is not",
+        )
+    }
+    then "a link word that is one hole may go unset, and no other" {
+        same(["\${CC}", "\${CC}/lib", "a\${CC}", "\${A}\${B}", "m"].map((w) -> whole_hole(w) ?? "-").join(" "), "CC - - - -")
+    }
+    then "a library is named for its package" {
+        same(
+            "${laws("[package]\nname = \"@std/x\"\nversion = \"0.1.0\"\n[lib]\nname = \"std-x\"\n")}|${said("${HEAD}[lib]\nname = \"other\"\n")}",
+            "|6 manifest.unfit: `name` of `[lib]` is its package's name as a file's, and `\"other\"` is not",
+        )
+    }
+    then "a dependency is a row with a path, under a scoped name" {
+        same(
+            said("${HEAD}[dependencies]\ny = { path = \"../y\" }\n\"@x/y\" = \"1.0\"\n"),
+            "6 manifest.unfit: a key of `[dependencies]` is the name of the package it reads, `@scope/name`, and `y` is not / 7 manifest.unfit: `@x/y` of `[dependencies]` is a row, `{ key = value }`, and `\"1.0\"` is not",
+        )
+    }
+}
+
+spec "manifest — each key owed is given" {
+    then "no `[package]` is one mistake, said at the head" { same(laws("[bin]\npath = \"src/main.av\"\n"), "1 manifest.owed") }
+    then "a version, a tool's variable and a tool's path" {
+        same(
+            "${laws("[package]\nname = \"p\"\n")}|${laws("${HEAD}[process.tools]\ncc = { from = \"env\" }\nld = { from = \"abs\" }\ngit = { from = \"path\" }\n")}",
+            "1 manifest.owed|6 manifest.owed, 7 manifest.owed",
+        )
+    }
+    then "nothing is owed while a line does not read" { same(laws("[package]\nname = \"p\"\nversion = \n"), "3 manifest.syntax") }
+}
+
+spec "manifest — a line that does not read" {
+    then "a section declared twice is one refusal, and what it holds is not read" { same(laws("${HEAD}[package]\nname = \"other\"\n"), "5 manifest.syntax") }
+}
+
+spec "manifest — what the compiler reads" {
+    then "each value by its key, and none of another kind" {
+        let m = manifest_read(
+            "${HEAD}[bin]\npath = \"src/a.av\"\n[link]\nlibs = [\"m\"]\nsearch = \"lib\"\n[build]\npool = false\n",
+        )
+        same(
+            "${m.name() ?? "-"} ${m.text(AvraManifestRead.BinPath) ?? "-"} ${m.words(AvraManifestRead.LinkLibs).join(",")} [${m.words(AvraManifestRead.LinkSearch).join(",")}] ${m.denies(AvraManifestRead.Pooled)}",
+            "p src/a.av m [] true",
+        )
+    }
+}
+
+spec "manifest — its shape" {
+    then "every section has keys, every key a section, and no two rows are one key" {
+        let keys = MANIFEST_ROWS.map("${it.section} ${it.key}")
+        same(
+            "${MANIFEST_SECTIONS.filter(rows_in(it.name).is_empty()).length} ${MANIFEST_ROWS.filter((r) -> !MANIFEST_SECTIONS.any(it.name == r.section)).length} ${keys.length - keys.distinct().length}",
+            "0 0 0",
+        )
+    }
+    then "every manifest of this tree's packages is lawful" {
+        let judged = package_names("..").filter((n) -> is_file("../${n}/${MANIFEST}"))
+        same(
+            "${judged.length > 50} ${judged.flat_map((n) -> manifest_read(package_text("../${n}/${MANIFEST}")).refused().map("${n}: ${it.voice.said}")).join(" / ")}",
+            "true ",
+        )
+    }
+}
