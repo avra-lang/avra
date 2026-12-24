@@ -41,6 +41,7 @@ use feature.{CLOSES_ROLE}
 use features.trailing_block.checks.{names_layed}
 use features.trailing_block.rewrite.{bare_trails, instances_called}
 use features.generics.binders.{AvraBinders, binders_in}
+use generator.{AvraGenerator}
 use tabled.{tabled_at}
 use worded.{REF, expanded_fill, expansion_key, grammar_read, worded_at}
 use @std.relation.engine.{list_cell}
@@ -73,6 +74,7 @@ use lowers.{
 use code_hash.{code_hashes_answered}
 use gate.{gate_refused, unread_of}
 use calls.{AvraCallSite, AvraCallee, AvraResolution, Calls, Reads}
+use cuts.{names_in_order}
 use features.ctxs.package.{AvraPackage as CtxsPackage}
 use features.asset.embed.{embed_read, embed_spot}
 use features.asset.voices.{EMBED_UNDECLARED}
@@ -148,7 +150,6 @@ use items.{
     avra_lowering,
     META,
     TEST,
-    AvraGeneratorCall,
     AvraModulePath,
     AvraPackageFile,
     AvraSourceFile,
@@ -1630,7 +1631,8 @@ impl AvraPackage {
     fn layer_laid_named(key: AvraLayerKey, name: string) -> List<SyntaxHead> {
         match key {
             .Directory(dir) -> self.standing_laid(dir, name),
-            .Own(_) or .Prelude or .Verbs -> self.layer(key).laid_named(name),
+            .Own(file) -> self.own_types_whole(file).values().flat_map(it.laid_named(name)),
+            .Prelude or .Verbs -> self.layer(key).laid_named(name),
             .Taken(_) or .Carried(_) or .Beyond(_) -> self.layer_index(key)?.laid_named(name) ?? [],
         }
     }
@@ -1640,26 +1642,27 @@ impl AvraPackage {
     fn layer_marked(key: AvraLayerKey, mark: string) -> List<SyntaxHead> {
         match key {
             .Directory(dir) -> self.standing_marked(dir, mark),
-            .Own(_) or .Prelude or .Verbs -> self.layer(key).marked(mark),
+            .Own(file) -> self.own_types_whole(file).values().flat_map(it.marked(mark)),
+            .Prelude or .Verbs -> self.layer(key).marked(mark),
             .Taken(_) or .Carried(_) or .Beyond(_) -> self.layer_index(key)?.marked(mark) ?? [],
         }
     }
 
-    /// The layer `key` names as a reader of the head `h` asks it: a directory's by that head alone.
+    /// The layer `key` names as a reader of the head `h` asks it: a file's own and a directory's by that head alone.
     fn layer_for(key: AvraLayerKey, h: SyntaxHead) -> AvraDeclaredTypes {
         match key {
             .Directory(dir) -> self.types_standing(dir, h),
-            .Own(_) or .Prelude or .Verbs or .Taken(_) or .Carried(_) or .Beyond(_) -> self.layer(key),
+            .Own(file) -> self.own_types_at(file, h) ?? AvraDeclaredTypes {},
+            .Prelude or .Verbs or .Taken(_) or .Carried(_) or .Beyond(_) -> self.layer(key),
         }
     }
 
-    /// The layer `key` names, held whole: one answer, read by every file that sees it. Nothing of a directory's, read by its heads, nor of one that is an index.
+    /// The layer `key` names, held whole: one answer, read by every file that sees it. Nothing of a file's own nor of a directory's, read by their heads, nor of one that is an index.
     fn layer(key: AvraLayerKey) -> AvraDeclaredTypes {
         match key {
-            .Own(file) -> self.own_types(file),
             .Prelude -> prelude().declared_layer(),
             .Verbs -> prelude().verbs_layer(),
-            .Directory(_) or .Taken(_) or .Carried(_) or .Beyond(_) -> AvraDeclaredTypes {},
+            .Own(_) or .Directory(_) or .Taken(_) or .Carried(_) or .Beyond(_) -> AvraDeclaredTypes {},
         }
     }
 
@@ -1693,15 +1696,13 @@ impl AvraPackage {
         )
     }
 
-    /// What the file `file` and its companions declare of types themselves.
+    /// What the file `file` and its companions declare of each type themselves: an item more moves what reads its head alone.
     @question
-    fn own_types(file: AvraSourceFile) -> AvraDeclaredTypes {
+    @by_key
+    @whole("the heads a name or a mark is found by are sought among all of them")
+    fn own_types(file: AvraSourceFile) -> Map<SyntaxHead, AvraDeclaredTypes> {
         let r = self.reading(parts_at(file.path()))
-        gathered_types(
-            (if self.lists(file.path()) { self.paired_with(file) } else { [] }).map(r.surface),
-            r,
-            true,
-        )
+        gathered_types((if self.lists(file.path()) { self.paired_with(file) } else { [] }).map(r.surface), r, true).by_key()
     }
 
     /// What each declaration standing at `p`, read where the parts `parts` of this package are, says of itself.
@@ -2690,18 +2691,11 @@ impl AvraPackage {
 
     /// What each item of the file `file` is known by there, in order.
     fn item_names(file: AvraSourceFile) -> List<AvraItemName> {
-        mut seen: Map<AvraDeclared, int> = {}
-        mut out: List<AvraItemName> = []
-        for faces in self.item_faces(file) {
-            let declared = faces.first()?.declared ?? AvraDeclared {
-                kind: AvraItemKind.Statement,
-                name: null,
-            }
-            let nth = seen.get(declared) ?? 0
-            seen.set(declared, nth + 1)
-            out.push(AvraItemName { declared: declared, nth: nth })
-        }
-        out
+        names_in_order(
+            self
+                .item_faces(file)
+                .map((faces) -> faces.first()?.declared ?? AvraDeclared { kind: AvraItemKind.Statement, name: null }),
+        )
     }
 
     /// The block words the package declares: each grammar its files name.
@@ -3367,30 +3361,6 @@ fn std_dir(name: string, std_root: string?) -> string? {
     "${root}/std-${rest}"
 }
 
-/// A declaration found, and the file it stands in.
-/// What an annotation runs: the file it is written in, how it is called — a fn by its name, a trait's `derive` on the
-/// trait — and the type it answers, as written.
-@Encoded
-export type AvraGenerator = { file: AvraSourceFile, call: AvraGeneratorCall, answer: SyntaxType }
-
-/// The generator the face `f` of the file `file` is: itself where it is a fn, its `derive` where it is a trait that
-/// declares one on itself; none for any other.
-fn generator_of(file: AvraSourceFile, f: AvraFace) -> AvraGenerator? {
-    let name? = f.declared.name else { return null }
-    match f.declared.kind {
-        .Fn -> {
-            let answer? = f.signature?.ty?.args()?.last() else { return null }
-            AvraGenerator { file: file, call: AvraGeneratorCall.Named, answer: answer }
-        },
-        .Trait -> {
-            let d? = f.members.find((m) -> m.name == DERIVE && m.on_type) else { return null }
-            let answer? = d.scheme.ty.args().last() else { return null }
-            AvraGenerator { file: file, call: AvraGeneratorCall.Member(DERIVE), answer: answer }
-        },
-        .Type or .Enum or .Impl or .Const or .Component or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> null,
-    }
-}
-
 /// Where the file declaring what an annotation names may stand in its package: in a module, as a `use` names it, or in the
 /// directory the annotation is written in.
 @Encoded
@@ -3428,10 +3398,7 @@ export impl AvraAnnotated {
     /// The generator it names: the fn of that name, or the `derive` the trait of that name declares on itself; none where
     /// none is read.
     @question
-    fn made() -> AvraGenerator? {
-        [g! for p in self.files() for f in self.owner.surface(p).faces if f.declared.name == self.name for g in [generator_of(p, f)] if g != null]
-            .first()
-    }
+    fn made() -> AvraGenerator? { self.files().find_map((p) -> self.owner.generator_at(p, self.name)) }
 
     /// The constructor of the type its fn answers, placed where the fn is written; none where none is read.
     @question

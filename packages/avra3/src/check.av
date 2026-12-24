@@ -1,8 +1,9 @@
 //! `avra3 check [dir]` — every package at or below the directory judged over the machine's store: each refusal on
 //! stdout as `AvraPlacedSaid.told()` tells it, one line of counts on stderr, and a verdict for its status — 2 where an
-//! answer the store kept is not what its question answers now, 1 where anything is refused, else 0. It asks what a build
-//! asks of each package, through one door, `AvraPackage.checked`, and reads no file or definition of its own. Each
-//! package is judged in an engine of its own (`apart`), its generators' runner standing around the whole of that run.
+//! answer the store kept is not what its question answers now, 1 where anything is refused, else 0. A
+//! package wrong on purpose is refused only for what its `refuses` does not say (meant.av). It asks what a build asks
+//! of each package, through one door, `AvraPackage.checked`, and reads no definition of its own. Each package is judged
+//! in an engine of its own (`apart`), its generators' runner standing around the whole of that run.
 use @std.avra.features.annotations.generated.{AvraRunner, generating}
 use @std.avra.features.manifest.shape.{MANIFEST}
 use @std.avra.package.{AvraPackage}
@@ -19,16 +20,19 @@ use @std.time.{now_ms}
 use generators.{runner}
 use named.{named_at}
 use times.{BuildTimes}
+use meant.{held_to_words}
 
 /// What a check keeps between runs, its frontier in the machine's store: one a package, kept by where it stands, and the
 /// last of the package wherever it stands.
 export const CHECKED: string = "check"
 
-/// What a check found: each refusal as told, each warning as told, which refuses nothing, how many packages and files it judged and how many of those read
+/// What a check found: each refusal as told, how many more were meant, each package's own `refuses` holding their words,
+/// each warning as told, which refuses nothing, how many packages and files it judged and how many of those read
 /// unbroken, how long it took, how many questions it worked out rather than found kept, and each question whose kept
 /// answer, sampled, is not what it answers now.
 export type CheckReport = {
     said: List<string>,
+    meant: int,
     warned: List<string>,
     packages: int,
     files: int,
@@ -43,7 +47,7 @@ export type CheckReport = {
 impl CheckReport {
     /// This report as one line.
     fn summary() -> string {
-        "${self.packages} packages, ${self.files} files, ${self.unbroken} unbroken, ${self.said.length} refused${if self.warned.is_empty() { "" } else { ", ${self.warned.length} warned" }} — ${self.ms} ms, ${self.worked} worked"
+        "${self.packages} packages, ${self.files} files, ${self.unbroken} unbroken, ${self.said.length} refused${if self.meant == 0 { "" } else { ", ${self.meant} refused as meant" }}${if self.warned.is_empty() { "" } else { ", ${self.warned.length} warned" }} — ${self.ms} ms, ${self.worked} worked"
     }
 
     /// The exact counts `--counts` says: the packages and files judged, how many read unbroken, how many refused, how
@@ -56,6 +60,7 @@ impl CheckReport {
 /// What one package came to.
 type CheckedPackage = {
     said: List<string>,
+    meant: int = 0,
     warned: List<string>,
     files: int,
     unbroken: int,
@@ -143,6 +148,7 @@ export fn checked_at(
     let each = match deal { .Listed -> last_first(found), .Reversed -> found }
     CheckReport {
         said: each.flat_map(it.said),
+        meant: each.map(it.meant).sum(),
         warned: each.flat_map(it.warned),
         packages: roots.length,
         files: each.map(it.files).sum(),
@@ -226,6 +232,7 @@ fn checked_lone(
     )
     CheckReport {
         said: each.flat_map(it.said),
+        meant: each.map(it.meant).sum(),
         warned: each.flat_map(it.warned),
         packages: 1,
         files: each.map(it.files).sum(),
@@ -256,8 +263,8 @@ fn checked_lone_one(file: string, std: string) -> CheckedPackage {
     }
 }
 
-/// The package at `root` judged in the engine in force, a kept answer of it sampled again: under its directory's
-/// name where its manifest gives it none, which is refused there.
+/// The package at `root` judged in the engine in force, its refusals held to the words of its `refuses` and a kept answer of
+/// it sampled again: under its directory's name where its manifest gives it none, which is refused there.
 fn checked_one(root: string, std: string) -> CheckedPackage {
     floor_placed(std)
     let p = AvraPackage.lying_at(named_at(root) ?? root.split("/").last() ?? root, root)
@@ -268,10 +275,11 @@ fn checked_one(root: string, std: string) -> CheckedPackage {
     }
     p.place_reached(std)
     let before = in_force().worked().length
-    let said = p.checked().map(it.told())
+    let held = held_to_words(root, p.name, p.checked())
     let warned = p.warned_placed(p.listed()).concat(p.links_warned()).map(it.told())
     CheckedPackage {
-        said: said,
+        said: held.said,
+        meant: held.meant,
         warned: warned,
         files: p.listing().paths.length,
         unbroken: p.unbroken(),

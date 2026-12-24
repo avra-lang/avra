@@ -12,12 +12,16 @@ use shape.{SyntaxShape}
 use restrict.{restricted}
 use steps.{SyntaxJoin, SyntaxNames, SyntaxRuleId, SyntaxStep, firsts, numbered}
 use syntax.{syntax}
+use words.{SyntaxWord}
 
 extern fn avra_trap(message: string)
 
 /// How many tokens a decision reads past a branch ending its rule, knowing nothing of the calls under way, before it
 /// asks them: what follows a rule anywhere usually parts the branches at once.
 const PAST_END: int = 2
+
+/// How many of the calls under way a decision asks first, where the rule's end leaves it guessing.
+const NEAREST: int = 2
 
 /// How many rules and folds a parse may have under way at once: past it, what stands is read as one error, never as a
 /// stack that overflows on input built to.
@@ -132,7 +136,6 @@ export fn rules_of(
         kinds: kinds,
         rules: all.names,
         groups: groups,
-        labels: labels_of(shapes),
     }
     let resolved = [(named with { owner: i }).resolved(all.shapes[i].factored())? for i in 0..all.shapes.length]
     let first? = (named.named(start)?).rule_id() else { return .Err("`${start}` names no rule to start at") }
@@ -276,7 +279,7 @@ export type SyntaxRun = {
     rules_from: SyntaxKind,
     cells: List<int>,
     notes: SyntaxSparse<List<int>>,
-    labels: SyntaxSparse<int>,
+    labels: SyntaxSparse<SyntaxWord>,
     /// Where the entries stood as each label under way opened.
     labelling: List<int>,
     /// What its grammar's decisions have learned past what the parser came with, shared by every parse by it.
@@ -332,30 +335,20 @@ impl SyntaxRun {
 
     /// The branch decision `d` takes on the tokens ahead: its automaton walked as far as they part the branches, a step
     /// not learned yet worked out and kept — first knowing nothing of the calls under way, and where that meets a state
-    /// the caller decides, again on the nearest of them — as many as it last needed, four times more each time that is
-    /// too few — then all (SLL, then LL); `at`, the branch the next token starts, where
-    /// there is no decision or the tokens never part them.
+    /// the caller decides, again knowing the nearest of them, four times more each time that is too few, then all (SLL,
+    /// then LL); `at`, the branch the next token starts, where there is no decision or the tokens never part them.
     fn decided(at: int, d: int) -> int {
         if at < 0 || d < 0 { return at }
         self.more.idle()
         let start = self.more.first(self.parser.atn, d)
         if self.more.exhausted.get() { return self.fell(d, start) }
-        let alone = self.walked(start, d, at, true)
-        if alone != null { return alone! }
-        mut k = self.more.context_for(d)
-        while k < self.calls.length {
-            let s = self.opened(d, k)
-            if self.more.exhausted.get() { return self.fell(d, s) }
-            let found = self.walked(s, d, at, true)
-            if found != null {
-                self.more.contexts.put(d, k)
-                return found!
-            }
-            k = k * 4
+        mut known = 0
+        while known == 0 || known < self.calls.length {
+            let found = self.walked(start, d, known, true)
+            if found != null { return found! }
+            known = if known == 0 { NEAREST } else { known * 4 }
         }
-        let full = self.opened(d, self.calls.length)
-        if self.more.exhausted.get() { return self.fell(d, full) }
-        self.walked(full, d, at, false) ?? at
+        self.walked(start, d, self.calls.length, false) ?? at
     }
 
     /// The branch a decision that has read as far as it may takes: the earlier live branch where its choice is ordered —
@@ -388,37 +381,40 @@ impl SyntaxRun {
         avra_trap(self.parser.decision_said(d, live))
     }
 
-    /// The branch decision `d` takes walking from `s` over the tokens ahead, `at` where they never part the branches;
-    /// none where `partial` — the walk knowing only some of the calls under way, or none — reads `PAST_END` tokens past where a branch
-    /// ended the rule, or past there finds branches met — what follows the rule anywhere was a guess, and only the calls
-    /// under way can part them.
-    fn walked(s: int, d: int, at: int, partial: bool) -> int? {
+    /// The branch decision `d` takes walking from `s` over the tokens ahead, knowing the nearest `known` calls under way; none
+    /// where `partial` — those are not all — it reads `PAST_END` tokens past where a branch returned out of them, or past
+    /// there finds branches met: what follows a rule anywhere was a guess, and only the calls beyond can part them.
+    fn walked(s: int, d: int, known: int, partial: bool) -> int? {
         self.more.begin()
-        let found = self.walked_on(s, d, at, partial)
+        let found = self.walked_on(s, d, known, partial)
         self.more.idle()
         found
     }
 
-    /// The walk `walked` makes, with its work already begun.
-    fn walked_on(s: int, d: int, at: int, partial: bool) -> int? {
+    /// The walk `walked` makes, with its work already begun. Each call is met only where a branch ends the rule it called,
+    /// so what a walk learns names the calls it returned to and no other.
+    fn walked_on(s: int, d: int, known: int, partial: bool) -> int? {
+        let atn = self.parser.atn
         mut state = s
+        mut met_calls = 0
         mut i = 0
         mut past = 0
         while state >= 0 && i < FARTHEST {
-            // Once a branch reaches its rule's end, every token after it is read against a guessed follow: count on
-            // from that state rather than only while a branch still stands at the end.
-            if partial && (past > 0 || self.more.ending(state)) { past = past + 1 }
-            if past > PAST_END { return null }
             let was = state
-            state = self.more.stepped(self.parser.atn, state, self.kind_at(self.at + i))
+            if self.more.ending(state) && met_calls < known {
+                met_calls = met_calls + 1
+                state = self.more.returned(atn, state, self.calls[self.calls.length - met_calls])
+            } else {
+                // Once a branch has returned out of every known call, every token after it is read against a guessed follow:
+                // count on from that state rather than only while a branch still stands at the end.
+                if partial && (past > 0 || self.more.ending(state)) { past = past + 1 }
+                if past > PAST_END { return null }
+                state = self.more.stepped(atn, state, self.kind_at(self.at + i))
+                i = i + 1
+            }
             if self.more.exhausted.get() { return self.fell(d, was) }
-            i = i + 1
         }
-        if self.more.exhausted.get() { return self.fell(d, state) }
-        if state >= 0 {
-            if partial { return null }
-            return self.fell(d, state)
-        }
+        if state >= 0 { return if partial { null } else { self.fell(d, state) } }
         if partial && past > 0 && met(state) { return null }
         branch_settled(state)
     }
@@ -451,9 +447,9 @@ impl SyntaxRun {
     /// Opens a label: where the entries stand before its item.
     mut fn open_label() { self.labelling.push(self.cells.length) }
 
-    /// Closes the label `id` over its item: each entry the item made at its own level filed under it — every element of a
+    /// Closes the label of the word `word` over its item: each entry the item made at its own level filed under it — every element of a
     /// list it reads — but trivia, and an entry a label inside it filed first.
-    mut fn close_label(id: int) {
+    mut fn close_label(word: SyntaxWord) {
         let from = self.labelling.pop()
         mut at = self.cells.length - 1
         mut made: List<int> = []
@@ -461,7 +457,7 @@ impl SyntaxRun {
             if !self.trivial(at) { made.push(at) }
             at = at - self.spans(at)
         }
-        for i in 0..made.length { self.labels.filed(made[made.length - 1 - i], id) }
+        for i in 0..made.length { self.labels.filed(made[made.length - 1 - i], word) }
     }
 
     /// How many entries the entry `e` appended so far spans: a token, one.
@@ -585,10 +581,10 @@ impl SyntaxRun {
             },
             .Sep(item, first, between, ended) -> self.separated(item, first, between, ended),
             .Fold(operand, rule, tiers, right, joins) -> self.folded(operand, rule, tiers, right, joins, 0),
-            .Label(id, item) -> {
+            .Label(word, item) -> {
                 self.open_label()
                 self.step(item)
-                self.close_label(id)
+                self.close_label(word)
             },
         }
     }
@@ -745,26 +741,6 @@ impl SyntaxRun {
 
     /// Notes the last call under way ended.
     mut fn returned() { let _ = self.calls.pop() }
-
-    /// Decision `d`'s first state on the last `k` calls under way: kept by the calls themselves, so a context met again
-    /// is one lookup and names no stack.
-    fn opened(d: int, k: int) -> int {
-        let key = [d].concat(self.calls.drop(self.calls.length - k))
-        let known = self.more.contexted.get().get(key)
-        if known != null { return known! }
-        let p = self.parser
-        let made = self.more.started(p.atn, d, self.real(k))
-        self.more.contexted.put(key, made)
-        made
-    }
-
-    /// The stack the last `k` calls under way make, as the parser's learned tables name it — what lies below them
-    /// unknown, as the empty stack says.
-    fn real(k: int) -> int {
-        mut stack = 0
-        for back in self.calls.drop(self.calls.length - k) { stack = self.more.pushed(back, stack) }
-        stack
-    }
 
     /// Opens a frame of the parse's own — a rule, or a fold's right side — where fewer than `DEPTH` are open: whether
     /// it did. Past the bound, what stands is skipped, to a token something under way can go on from, as one error that

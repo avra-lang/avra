@@ -5,6 +5,7 @@ use @std.meta.{Code, Decls, Directive, Named, declares}
 use @std.text.{from_codepoint}
 use shape.{SyntaxShape, labels_of}
 use syntax.{syntax}
+use words.{word_of}
 
 /// A name a rule's view reads by: the kinds it reads (tokens' or a rule's names), the hops to where they stand — each
 /// the kinds of an item that must stand before — and whether it reads every one, up to a child of `until`'s kinds.
@@ -23,7 +24,6 @@ export type SyntaxKinds = {
     kinds: List<string>,
     groups: Map<string, List<int>>,
     rules_from: int,
-    labels: List<string> = [],
     slots: Map<string, List<SyntaxSlot>> = {},
 }
 
@@ -111,7 +111,6 @@ impl syntax {
             kinds: tokens.concat(self.rules.map(it.name)),
             groups: self.keyword_groups(),
             rules_from: tokens.length,
-            labels: labels_of(self.rules.map(it.shape)),
             slots: self.rules.grouped_by(it.name).map_values((rs) -> slots_of(rs[0].shape)),
         }
     }
@@ -129,7 +128,7 @@ impl SyntaxKinds {
         path_over(
             [self.of(hop).concat([-1]) for hop in slot.hops.concat([slot.targets])].flatten(),
             self.of(slot.until),
-        ) with { one: !slot.many, label: if slot.labelled { self.labels.index_of(slot.name) } else { -1 } }
+        ) with { one: !slot.many, label: if slot.labelled { word_of(slot.name) } else { -1 } }
     }
 }
 
@@ -251,6 +250,9 @@ fn capitalized(word: string) -> string {
     "${from_codepoint(b.at(0) - 32)}${word.substring(1, word.length)}"
 }
 
+/// A label, and a rule that writes it.
+type SyntaxLabelled = { name: string, rule: string }
+
 // ── voices ──
 
 fn mixed_slot(rule: string, slot: SyntaxSlot) -> string {
@@ -261,6 +263,10 @@ fn written_slot(rule: string) -> string { "in `${rule}`, a part is named `writte
 
 fn unread_label(rule: string, name: string) -> string {
     "in `${rule}`, `${name}` labels no part a view reads — a label names one part a view reads"
+}
+
+fn label_alike(a: SyntaxLabelled, b: SyntaxLabelled) -> string {
+    "the label `${a.name}` of `${a.rule}` and the label `${b.name}` of `${b.rule}` are known by one word, so neither can be told from the other — rename either"
 }
 
 /// Why the label `name` of `shape` no view reads: the shape names it, but no slot has its name.
@@ -277,6 +283,14 @@ export fn views_refused(names: List<string>, shapes: List<SyntaxShape>) -> List<
             [written_slot(names[r]) for r in 0..names.length if slots_of(shapes[r]).any(it.name == "written")],
         )
         .concat([w for r in 0..names.length for w in unread_labels(names[r], shapes[r])])
+        .concat(labels_alike(names, shapes))
+}
+
+/// Why two labels of the rules `names` names, each of the shape at its place in `shapes`, cannot be told apart: one word is
+/// both their names' — each such pair once, with a rule that writes each.
+fn labels_alike(names: List<string>, shapes: List<SyntaxShape>) -> List<string> {
+    let written = [SyntaxLabelled { name: n, rule: names[r] } for r in 0..names.length for n in labels_of([shapes[r]])]
+    [label_alike(alike[0], l) for _word, alike in written.grouped_by((l) -> word_of(l.name)) for l in alike.filter(it.name != alike[0].name).take(1)]
 }
 
 /// Whether `slot` reads tokens alone, or one rule alone, `rules` the rules' names.

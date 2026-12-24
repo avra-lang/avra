@@ -1,6 +1,7 @@
 //! ANNOTATIONS' LAWS: `@tag(3)` over a fn is the call `tag(f, 3)` — so it is held as one. Its fn's first seat takes the
 //! kind of declaration it stands on, its arguments fill the seats after it as the call's own typing says, and what it
 //! answers is an effect the compiler has a use for. Each is said at the annotation.
+use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
 use @std.syntax.{SPREAD, SyntaxHead, SyntaxPiece, SyntaxSpan, SyntaxType, void_type}
 use avra.{AvraAnnotation, AvraMark_argument, AvraStmt}
@@ -41,6 +42,7 @@ use package_laws.{file_law}
 use voices.{GENERICS_UNDECIDED, UNLEARNED}
 
 /// What an annotation's first seat takes whole: the declaration of `@std/meta`'s `Fn`, `Type`, `Trait` or `Named`.
+@Encoded
 export enum AvraTaken {
     Fn
     Type
@@ -86,9 +88,23 @@ const CODE: SyntaxHead = SyntaxHead.Named("Code", [META, ""])
 export const DIAGNOSTIC: SyntaxHead = SyntaxHead.Named("Diagnostic", [META, ""])
 const MARKER: SyntaxHead = SyntaxHead.Named("Marker", [META, ""])
 
-/// An annotation's fn as its wearer calls it: its name there, the surface its seats are read in, their types and names —
-/// the declaration it marks first — its answer, and the callee a call of it writes.
-export type AvraWornFn = { word: string, owner: AvraPackage, placed: AvraSurface, seats: List<SyntaxType>, names: List<string>, answer: SyntaxType, callee: string }
+/// An annotation's fn as its wearer calls it, and nothing else of its file: its name there, the file it is kept to and
+/// each type name it writes that the file takes by another, its seats' types and names — the declaration it marks first —
+/// and what that takes, its answer and whether that declares, and the callee a call of it writes.
+@Encoded
+export type AvraWornFn = {
+    word: string,
+    owner: AvraPackage,
+    file: AvraSourceFile?,
+    renamed: Map<string, SyntaxHead>,
+    seats: List<SyntaxType>,
+    names: List<string>,
+    taken: AvraTaken?,
+    answer: SyntaxType,
+    declares: bool,
+    exported: bool,
+    callee: string,
+}
 
 /// An annotation where it stands: itself, the kind of declaration it marks, and where its item begins in the file.
 export type AvraWearing = { mark: AvraAnnotation, kind: AvraItemKind, from: int, method: bool = false }
@@ -111,17 +127,11 @@ impl AvraWearing {
 }
 
 impl AvraWornFn {
-    /// What its first seat takes of the declaration it marks; none where it takes a value, or nothing.
-    fn taken() -> AvraTaken? {
-        let first? = self.seats.first() else { return null }
-        self.owner.declaration_taken(self.placed, first, [])
-    }
-
     /// Whether its first seat is written with a type its own file reads: one it does not is that file's names to refuse.
     fn known() -> bool {
         let first? = self.seats.first() else { return true }
         let head? = self.held(first) else { return true }
-        let file? = self.placed.home?.file else { return true }
+        let file? = self.file else { return true }
         self.owner.file_layers(file).names_type(head)
     }
 
@@ -130,7 +140,7 @@ impl AvraWornFn {
         let own = avra_unmarked(avra_defaulted(s) ?? s)
         let one = if own.head() == SPREAD { own.args()[0].args().first() ?? own } else { own }
         let head? = one.head() else { return null }
-        self.placed.renamed.get(head.name()) ?? head
+        self.renamed.get(head.name()) ?? head
     }
 
     /// The seat past the declaration the `i`th argument fills, named `label` where it is written so: a rest seat takes
@@ -229,14 +239,8 @@ export impl AvraPackage {
 
     /// Whether the file `file` of this package exports a fn `word` answering `@std/meta`'s `Marker`.
     fn exports_marker(file: AvraSourceFile, word: string) -> bool {
-        let placed = self.written_placed(file)
-        placed
-            .faces
-            .any(
-                (x) -> x.exported &&
-                    x.declared.name == word &&
-                    (worn_fn_of(word, self, placed, x)?.marks() ?? false),
-            )
+        let f? = self.worn_at(file, word, word) else { return false }
+        f.exported && f.marks()
     }
 
     /// What the annotation `w`, read in the file `file` whose surface is `s`, breaks as a call: one mistake, the first of
@@ -248,7 +252,7 @@ export impl AvraPackage {
             return [v! for a in w.mark.mark_argument() ?? [] for f in [self.worn_fn(file, s, mark_arg(a).word())] if f != null for v in [f!.receiver_said(w.kind)] if v != null]
         }
         let f? = self.worn_fn(file, s, word) else { return [] }
-        if f.taken() == null && (f.owner.name == META || !f.known()) { return [] }
+        if f.taken == null && (f.owner.name == META || !f.known()) { return [] }
         let v? = f.receiver_said(w.kind) ?? f.answer_said() ?? f.unnamed_said(w.mark) ?? self
             .misnamed_said(file, f, w.mark) ?? self.unfilled_said(file, f, w) else { return [] }
         [v]
@@ -258,15 +262,25 @@ export impl AvraPackage {
     /// `derive` of the trait of that name; none where neither is read.
     fn worn_fn(file: AvraSourceFile, s: AvraSurface, word: string) -> AvraWornFn? {
         let a = self.annotation(file, s, word)
-        [w! for p in a.files() for placed in [a.owner.written_placed(p)] for f in placed.faces if f.declared.name == a.name for w in [worn_fn_of(word, a.owner, placed, f)] if w != null]
-            .first()
+        a.files().find_map((p) -> a.owner.worn_at(p, a.name, word))
+    }
+
+    /// The fn the file `file` declares by `name`, as the annotation `word` calls it, or the `derive` of the trait of that
+    /// name; none where it declares neither. Asked by its name, so another item of the file wakes no wearer.
+    @question
+    fn worn_at(file: AvraSourceFile, name: string, word: string) -> AvraWornFn? {
+        let placed = self.written_placed(file)
+        placed
+            .faces
+            .filter(it.declared.name == name)
+            .find_map((f) -> worn_fn_of(word, self, placed, f))
     }
 
     /// What the arguments of the annotation `w`, whose fn is `f`, are refused for: they fill no call it may be. One whose
     /// first seat takes a declaration is called over what it marks; one whose seats, if any, take values is a mark, called
     /// over its arguments alone — and on a type it may be a rule too, called over a value of that type.
     fn unfilled_said(file: AvraSourceFile, f: AvraWornFn, w: AvraWearing) -> AvraVoice? {
-        let over = f.taken() != null
+        let over = f.taken != null
         let typed = AvraTaken.Type.holds(w.kind)
         if (over || typed) && self.fills(file, f, w.mark, true) ||
             !over && self.fills(file, f, w.mark, false) { return null }
@@ -317,7 +331,7 @@ export impl AvraPackage {
     fn fieldless(file: AvraSourceFile, face: AvraFace) -> AvraVoice? {
         if face.declared.kind != AvraItemKind.Fn || !names_field(face) { return null }
         let f? = worn_fn_of(face.declared.name ?? "", self, self.written_placed(file), face) else { return null }
-        let taken? = f.taken() else { return null }
+        let taken? = f.taken else { return null }
         if taken == AvraTaken.Type || !f.seats.drop(1).any((x) -> f.held(x) == FIELD) { return null }
         ANNOTATIONS_FIELDLESS.said({"name": f.word, "takes": taken.said()})
     }
@@ -326,18 +340,18 @@ export impl AvraPackage {
 impl AvraWornFn {
     /// Why it is worn on no declaration of the kind `kind`: none where its first seat takes one, or takes no declaration.
     fn receiver_said(kind: AvraItemKind) -> AvraVoice? {
-        let taken? = self.taken() else { return null }
+        let taken? = self.taken else { return null }
         if taken.holds(kind) { null } else { self.misworn(kind) }
     }
 
     /// What is said of it worn on a declaration of the kind `kind`, which its first seat does not take.
     fn misworn(kind: AvraItemKind) -> AvraVoice {
-        let takes = self.taken()?.said() ?? "a `${avra_shown(self.seats.first() ?? void_type())}` that is no declaration of `@std/meta`'s"
+        let takes = self.taken?.said() ?? "a `${avra_shown(self.seats.first() ?? void_type())}` that is no declaration of `@std/meta`'s"
         ANNOTATIONS_RECEIVER.said({"name": self.word, "takes": takes, "kind": kind.said()})
     }
 
     /// Whether it judges what it marks: it answers diagnostics, and is no mark of `@std/meta`'s own.
-    fn judges() -> bool { self.owner.name != META && self.taken() != null && self.answers_diagnostics() }
+    fn judges() -> bool { self.owner.name != META && self.taken != null && self.answers_diagnostics() }
 
     /// Whether it answers a marker, whose reader claims what it marks.
     fn marks() -> bool { self.held(self.answer) == MARKER }
@@ -347,12 +361,12 @@ impl AvraWornFn {
 
     /// Why what it answers has no effect: none for a rule, whose answer is its value's reader's.
     fn answer_said() -> AvraVoice? {
-        if self.taken() == null { return null }
+        if self.taken == null { return null }
         let head = self.held(self.answer)
         let effect = head == null ||
             self.answer == void_type() ||
             head! == MARKER ||
-            self.owner.declares(self.placed, self.answer) ||
+            self.declares ||
             self.answers_diagnostics()
         if effect { return null }
         ANNOTATIONS_ANSWER.said({"name": self.word, "answer": avra_shown(self.answer)})
@@ -385,21 +399,22 @@ fn worn_fn_of(word: string, owner: AvraPackage, placed: AvraSurface, f: AvraFace
     match f.declared.kind {
         .Fn -> {
             let given? = f.signature else { return null }
-            worn_scheme(word, owner, placed, given, 0, word)
+            worn_scheme(word, owner, placed, f, given, 0, word)
         },
         .Trait -> {
             let d? = f.members.find((m) -> m.name == DERIVE && m.on_type) else { return null }
-            worn_scheme(word, owner, placed, d.scheme, 1, "${word}.${DERIVE}")
+            worn_scheme(word, owner, placed, f, d.scheme, 1, "${word}.${DERIVE}")
         },
         .Type or .Enum or .Impl or .Const or .Component or .Collect or .Instance or .Context or .Grammar or .Use or .State or .Statement -> null,
     }
 }
 
-/// The fn of the scheme `given`, its first `past` seats its receiver's, called as `callee`.
+/// The fn of the scheme `given`, which the face `f` declares, its first `past` seats its receiver's, called as `callee`.
 fn worn_scheme(
     word: string,
     owner: AvraPackage,
     placed: AvraSurface,
+    f: AvraFace,
     given: AvraScheme,
     past: int,
     callee: string,
@@ -407,13 +422,20 @@ fn worn_scheme(
     let all = given.ty.args()
     let answer? = all.last() else { return null }
     let seats = all.take(all.length - 1).drop(past)
+    let first = seats.first()
+    let taken = if first == null { null } else { owner.declaration_taken(placed, first!, []) }
+    let written = given.ty.heads().map(it.name())
     AvraWornFn {
         word: word,
         owner: owner,
-        placed: placed,
+        file: placed.home?.file,
+        renamed: placed.renamed.filter((e) -> written.contains(e.key)),
         seats: seats,
         names: given.seats.drop(given.seats.length - seats.length),
+        taken: taken,
         answer: answer,
+        declares: taken != null && owner.declares(placed, answer),
+        exported: f.exported,
         callee: callee,
     }
 }

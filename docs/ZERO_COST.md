@@ -64,6 +64,7 @@ the classifier reads the other ten shapes.
 | packed lists of scalars | landed (batch 48) | a mark byte a cell, boxes per element |
 | strided lists of flat records | in progress (alloc) | a box per element |
 | nullable flat record as presence + words | owed — designed (alloc (2), after the aggregate rewrite); avra3 witness: `fn f(n: int) -> One?` and `-> P?` make a box (`avra_array_sized` + a push per word); detector: census sites, a slot box over a crossed box (`F?`) | 2 boxes per `F?` |
+| a `Result` whose every side is one word or nothing rides registers, tag and word: a bool, a fraction, `void` and a bare pointer as an int does (`layouts.av`'s `side_word`) | to land (avra-35ol.224.26); layouts_spec holds which are `tagged`; detector: a `Result` laid `box enum` | a box each time such an answer is made |
 | static method tables | done (lowering-quality, to land) | N code-pointer pushes per `dyn` box: one table per type and trait, laid once as data; a box is its value and its table |
 | aggregates as leaf scalars, unfilled parts zeroed | in progress (parallel-main) | SelectionDAG fallbacks, undef words |
 | release rows | landed (batch 48) | release call sites |

@@ -17,6 +17,7 @@ use features.annotations.generated.{calls_program}
 use homes.{PRELUDE}
 use imports.{modules_of}
 use items.{
+    AvraDeclared,
     AvraFace,
     AvraImport,
     AvraModulePath,
@@ -26,8 +27,9 @@ use items.{
     read_tree,
     statements,
 }
+use cuts.{names_in_order}
 use names.{names_in}
-use package.{AvraPackage, AvraPart}
+use package.{AvraItemName, AvraPackage, AvraPart}
 use walks.{walked, walked_by}
 
 /// A fn a file declares, free or a method, by its name, and whether another package may name it.
@@ -49,15 +51,16 @@ type AvraToolItem = {
     words: List<string>,
     names: List<string>,
     import: AvraImport?,
+    declared: AvraDeclared,
 }
 
-/// What an item answers to, and what it imports: an edit inside its body moves neither.
+/// What an item is known by in its file, what it answers to, and what it imports: an edit inside its body moves none.
 @Encoded
-type AvraToolFace = { names: List<string>, import: AvraImport? }
+type AvraToolFace = { item: AvraItemName, names: List<string>, import: AvraImport? }
 
-/// Where an item of a module stands: which of the module's files, and which item of the file.
+/// An item of a module: its file, and what it is known by there. An item come beside it moves it nowhere.
 @Encoded
-type AvraToolPlace = { file: int, item: int }
+type AvraToolPlace = { file: AvraSourceFile, item: AvraItemName }
 
 /// A step of a tool's reach.
 @Encoded
@@ -83,7 +86,7 @@ enum AvraToolTake {
 /// What a tool takes of a file: its imports and the items `items`, or every item where that is none; and how much of each
 /// fn each item holds, all of every one where that is none.
 @Encoded
-type AvraToolPart = { file: AvraPackageFile, items: List<int>?, takes: List<List<AvraToolTake>>? = null }
+type AvraToolPart = { file: AvraPackageFile, items: List<AvraItemName>?, takes: List<List<AvraToolTake>>? = null }
 
 /// WHAT A TOOL'S PROGRAM REACHED, as its build says it: the names asked of each file its code stands in.
 @Encoded
@@ -110,6 +113,7 @@ fn tool_item(t: SyntaxTree, face: AvraFace) -> AvraToolItem {
         words: words,
         names: tool_face_names(face),
         import: face.import,
+        declared: face.declared,
     }
     let free? = tool_free_fn(face) else {
         let methods = tool_methods(t, face)
@@ -188,10 +192,12 @@ fn named_twice(named: List<Entry<string, bool>>) -> Map<string, bool> {
     out
 }
 
-/// What each item of `file` in `package` answers to and imports.
+/// What each item of `file` in `package` is known by, answers to and imports.
 @question
 fn tool_file_faces(package: string, file: AvraSourceFile) -> List<AvraToolFace> {
-    tool_file_items(package, file).map((i) -> AvraToolFace { names: i.names, import: i.import })
+    let items = tool_file_items(package, file)
+    let known = names_in_order(items.map(it.declared))
+    [AvraToolFace { item: known[at], names: i.names, import: i.import } for at, i in items]
 }
 
 /// The items of the prelude any item of `file` in `package` but its imports names: what a file taken whole reads by name,
@@ -240,8 +246,7 @@ impl AvraToolStep {
                 ),
             .Named(m, n) -> [AvraToolStep.Read(m)].concat(m.tool_named_at(n) ?? []),
             .Item(m, at) -> {
-                let f = m.files()[at.file]
-                m.tool_directory(f).concat(m.tool_item_reads_at(f, at.item)!)
+                m.tool_directory(at.file).concat(m.tool_item_reads_at(at.file, at.item)!)
             },
         }
     }
@@ -252,7 +257,7 @@ impl AvraToolStep {
             .Read(m) -> m.files().map((f) -> m.tool_part(f, [])),
             .Whole(m) -> m.files().map((f) -> m.tool_part(f, null)),
             .Named(_, _) -> [],
-            .Item(m, at) -> [m.tool_part(m.files()[at.file], [at.item])],
+            .Item(m, at) -> [m.tool_part(at.file, [at.item])],
         }
     }
 }
@@ -281,8 +286,21 @@ impl AvraToolPart {
     /// What it holds, as one print.
     @question
     fn print() -> EngineHash {
-        let held = [p for at, i in tool_file_items(self.file.package, self.file.file) if i.import != null || (self.items?.contains(at) ?? true) for p in i.prints(if self.takes == null { null } else { self.takes![at] })]
+        let taken = self.taken_items()
+        let held = [p for at, i in tool_file_items(self.file.package, self.file.file) if i.import != null || (taken?.has(at) ?? true) for p in i.prints(if self.takes == null { null } else { self.takes![at] })]
         hash([self.file.shown()].concat(held).join("\n").bytes())
+    }
+
+    /// Where in its file each item it takes stands: none where it takes every one.
+    fn taken_items() -> Map<int, bool>? {
+        let items? = self.items else { return null }
+        mut known: Map<AvraItemName, bool> = {}
+        for n in items { known.set(n, true) }
+        mut out: Map<int, bool> = {}
+        for at, f in tool_file_faces(self.file.package, self.file.file) {
+            if known.has(f.item) { out.set(at, true) }
+        }
+        out
     }
 
     /// It as a tool takes it that asks `names` of its file: each fn of another name by its face alone, and by nothing where
@@ -300,8 +318,11 @@ impl AvraToolPart {
 /// What `parts`, each of one file, take of that file together.
 fn taken_together(parts: List<AvraToolPart>) -> AvraToolPart {
     let whole = parts.any(it.items == null)
-    parts[0] with { items: if whole { null } else { parts.flat_map((p) -> p.items ?? []).distinct().sorted_by_key(it) } }
+    parts[0] with { items: if whole { null } else { parts.flat_map((p) -> p.items ?? []).distinct().sorted_by((a, b) -> text_before(item_key(a), item_key(b))) } }
 }
+
+/// What orders the item `item` among those a tool takes of its file.
+fn item_key(item: AvraItemName) -> string { "${item.declared.name ?? ""}#${item.nth}" }
 
 /// What the parts `parts` hold, as one print.
 @question
@@ -380,9 +401,9 @@ impl AvraModulePath {
     @question
     fn tool_names() -> Map<string, List<AvraToolPlace>> {
         mut out: Map<string, List<AvraToolPlace>> = {}
-        for f, file in self.files() {
-            for i, item in tool_file_faces(self.package, file) {
-                for n in item.names { out.set(n, (out.get(n) ?? []).concat([AvraToolPlace { file: f, item: i }])) }
+        for file in self.files() {
+            for item in tool_file_faces(self.package, file) {
+                for n in item.names { out.set(n, (out.get(n) ?? []).concat([AvraToolPlace { file: file, item: item.item }])) }
             }
         }
         out
@@ -400,18 +421,19 @@ impl AvraModulePath {
     }
 
     /// The items each item of its file `file` names, in this module and in the prelude, but itself, read by one item: an
-    /// item come after it moves nothing that reads it.
+    /// item come beside it moves nothing that reads it.
     @question
     @by_key
-    fn tool_item_reads(file: AvraSourceFile) -> Map<int, List<AvraToolStep>> {
+    fn tool_item_reads(file: AvraSourceFile) -> Map<AvraItemName, List<AvraToolStep>> {
         let prelude = root_module(PRELUDE)
-        let at = self.files().index_of(file)
-        mut out: Map<int, List<AvraToolStep>> = {}
+        let faces = tool_file_faces(self.package, file)
+        mut out: Map<AvraItemName, List<AvraToolStep>> = {}
         for n, i in tool_file_items(self.package, file) {
+            let item = faces[n].item
             let own = self
                 .items_named(i.words)
-                .filter(it != AvraToolStep.Item(self, AvraToolPlace { file: at, item: n }))
-            out.set(n, own.concat(prelude.items_named(i.words)))
+                .filter(it != AvraToolStep.Item(self, AvraToolPlace { file: file, item: item }))
+            out.set(item, own.concat(prelude.items_named(i.words)))
         }
         out
     }
@@ -426,7 +448,7 @@ impl AvraModulePath {
     }
 
     /// What of its file `file` the items `items` are.
-    fn tool_part(file: AvraSourceFile, items: List<int>?) -> AvraToolPart { AvraToolPart { file: AvraPackageFile { package: self.package, file: file }, items: items } }
+    fn tool_part(file: AvraSourceFile, items: List<AvraItemName>?) -> AvraToolPart { AvraToolPart { file: AvraPackageFile { package: self.package, file: file }, items: items } }
 
     /// The C the tool links, as one print: the runtime's, and that of each package its reach stands in — what a tool's
     /// answer and its refusal rest on beside its code.

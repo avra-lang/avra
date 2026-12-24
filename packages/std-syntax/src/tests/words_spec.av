@@ -1,0 +1,84 @@
+// A label is known by a word of its name: one added to a rule moves no other's, in a kept tree or in what a view reads by.
+use @std.test.{facts, same}
+use pattern.{run, whitespace}
+use shape.{SyntaxShape, shape}
+use syntax.{rule, syntax, token}
+use views.{views_refused}
+use words.{word_of}
+
+const LETTERS: string = "abcdefghijklmnopqrstuvwxyz"
+
+syntax Few {
+    start: pair
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule pair { shape: shape { key "=" value:word } }
+    rule key { shape: shape { "." named:word } }
+}
+
+/// `Few`, with a label added to its first rule.
+syntax More {
+    start: pair
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz") }
+    rule pair { shape: shape { key sign:"=" value:word } }
+    rule key { shape: shape { "." named:word } }
+}
+
+/// The label each part `lang`'s second rule reads is read by.
+fn key_labels(lang: syntax) -> List<int> {
+    let kinds = lang.kinds_named()
+    kinds.rule_slots(lang.rules[1]).map((s) -> kinds.path_of(s).label)
+}
+
+/// The number `n` in seven letters.
+fn letters(n: int) -> string {
+    mut left = n
+    mut out = ""
+    for _i in 0..7 {
+        out = "${out}${LETTERS.substring(left % 26, left % 26 + 1)}"
+        left = left / 26
+    }
+    out
+}
+
+/// Two names of one word.
+fn names_alike() -> List<string> {
+    mut seen: Map<int, string> = {}
+    for i in 1..400000 {
+        let name = letters(i * i * i % 2147483647)
+        let was = seen.get(word_of(name))
+        if was != null && was! != name { return [was!, name] }
+        seen.set(word_of(name), name)
+    }
+    []
+}
+
+spec "words — a label added to a rule" {
+    then "leaves the kept tree of a rule it is not in as it was, octet for octet" {
+        let few = Few.compiled().parsed_as(".a", 1)
+        let more = More.compiled().parsed_as(".a", 1)
+        facts(
+            {"labelled": !few.labels.at.is_empty(), "the same octets": few.saved() == more.saved()},
+        )
+    }
+    then "leaves what reads that rule's parts as it was" { same("${key_labels(Few) == key_labels(More)} ${key_labels(Few).length}", "true 1") }
+}
+
+spec "words — two labels of one word" {
+    then "are refused, both named, each with a rule that writes it" {
+        let names = names_alike()
+        same(
+            views_refused(
+                ["one", "two"],
+                names.map((n) -> SyntaxShape.Label(n, SyntaxShape.Ref("text"))),
+            )
+                .join(" / "),
+            "the label `${names[0]}` of `one` and the label `${names[1]}` of `two` are known by one word, so neither can be told from the other — rename either",
+        )
+    }
+    then "and one label two rules write is no such pair" {
+        let shapes = ["v", "v"].map((n) -> SyntaxShape.Label(n, SyntaxShape.Ref("text")))
+        same("${views_refused(["one", "two"], shapes).length}", "0")
+    }
+}

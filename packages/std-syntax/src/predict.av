@@ -42,11 +42,10 @@ export type SyntaxLearned = {
     afters: Cell<Map<int, Map<int, List<int>>>>,
     /// The token kinds read from each state with nothing below it: what a call returning there can go on with.
     afterwards: Cell<Map<int, BitSet>>,
-    /// Each decision's first state on a stack, keyed `stack * 65536 + decision`; how many calls each decision last needed.
+    /// Each decision's first state.
     opened: Cell<Map<int, int>>,
-    contexts: Cell<Map<int, int>>,
-    /// Each decision's first state on the nearest calls under way, keyed by the decision and those calls' returns.
-    contexted: Cell<Map<List<int>, int>>,
+    /// Each state once the call it ends the rule of is known, keyed `state * STACKS + return`.
+    returns: Cell<Map<int, int>>,
     /// How much new work the walk under way may do, -1 where none is walking; whether it has run out; and the branches
     /// alive when it did.
     work: Cell<int>,
@@ -79,8 +78,7 @@ export fn learning() -> SyntaxLearned {
         afters: Cell.new({}),
         afterwards: Cell.new({}),
         opened: Cell.new({}),
-        contexts: Cell.new({}),
-        contexted: Cell.new({}),
+        returns: Cell.new({}),
         work: Cell.new(-1),
         exhausted: Cell.new(false),
         over_branches: Cell.new([]),
@@ -105,8 +103,8 @@ export fn learned_for(print: int) -> SyntaxLearned {
 
 /// All a parse learns by, for its code to be told by. Never run.
 fn learned_coded(l: SyntaxLearned, atn: SyntaxAtn) -> int {
-    let s = l.started(atn, 0, l.stacked(0, 0))
-    l.stepped(atn, s, 0) + l.reads_after(atn, s).members().length
+    let s = l.first(atn, 0)
+    l.stepped(atn, l.returned(atn, s, l.stacked(0, 0)), 0) + l.reads_after(atn, s).members().length
 }
 
 /// A step not taken yet.
@@ -117,9 +115,6 @@ const DEEPEST: int = 24
 
 /// How many tokens a decision may read before it takes the branch its next token starts.
 export const FARTHEST: int = 4096
-
-/// How many of the calls under way a decision asks first, where the rule's end leaves it guessing.
-const NEAREST: int = 2
 
 /// How deep a language's decisions are walked when it is compiled.
 export const WARM: int = 4
@@ -178,7 +173,7 @@ impl SyntaxLearned {
     /// Decision `d`'s automaton left breadth first, state by state, to `depth` tokens and `WARM_STATES` states: each
     /// ambiguity met, with the tokens that reach it.
     fn clashes_of(atn: SyntaxAtn, d: int, depth: int) -> List<List<int>> {
-        let begun = seeds(atn, d, 0)
+        let begun = seeds(atn, d)
         mut out = self.clash(atn, d, begun, [])
         let first = self.first(atn, d)
         mut queue = if first >= 0 { [first] } else { [] }
@@ -559,21 +554,30 @@ impl SyntaxLearned {
     }
 
     /// Decision `d`'s first state, or its branch, knowing nothing of the calls under way.
-    fn first(atn: SyntaxAtn, d: int) -> int { self.started(atn, d, 0) }
-
-    /// Decision `d`'s first state on `stack`, or its branch.
-    fn started(atn: SyntaxAtn, d: int, stack: int) -> int {
-        let key = stack * 65536 + d
-        let known = self.opened.get().get(key)
+    fn first(atn: SyntaxAtn, d: int) -> int {
+        let known = self.opened.get().get(d)
         if known != null { return known! }
-        let made = self.judged(atn, seeds(atn, d, stack), 0)
+        let made = self.judged(atn, seeds(atn, d), 0)
         if self.exhausted.get() { return made }
-        self.opened.put(key, made)
+        self.opened.put(d, made)
         made
     }
 
-    /// How many of the calls under way decision `d` asks first: as many as it last needed, else `NEAREST`.
-    fn context_for(d: int) -> int { self.contexts.get().get(d) ?? NEAREST }
+    /// What the state `s` is once the call it ends the rule of is known to return to the network's state `back`: every
+    /// configuration over that return, for the call is under way for all of them.
+    fn returned(atn: SyntaxAtn, s: int, back: int) -> int {
+        let key = s * STACKS + back
+        let known = self.returns.get().get(key)
+        if known != null { return known! }
+        let on = self.pushed(back, 0)
+        let kernel = each_once(
+            self.merged(self.kernel(s).map((c) -> self.over(c - branch_of(c), on) + branch_of(c))),
+        )
+        let next = self.judged(atn, kernel, self.least(s))
+        if self.exhausted.get() { return next }
+        self.returns.put(key, next)
+        next
+    }
 
     /// Whether state `s` depends on the caller.
     fn ending(s: int) -> bool { self.ends.get()[s] }
@@ -636,6 +640,6 @@ fn each_once(cs: List<int>) -> List<int> {
     [sorted[i] for i in 0..sorted.length if i == 0 || sorted[i - 1] != sorted[i]]
 }
 
-/// Each of decision `d`'s branches at the state it begins at, on `stack`, sorted.
-fn seeds(atn: SyntaxAtn, d: int, stack: int) -> List<int> { [config(begin, b, stack) for b, begin in atn.decisions[d]].sorted() }
+/// Each of decision `d`'s branches at the state it begins at, sorted.
+fn seeds(atn: SyntaxAtn, d: int) -> List<int> { [config(begin, b, 0) for b, begin in atn.decisions[d]].sorted() }
 
