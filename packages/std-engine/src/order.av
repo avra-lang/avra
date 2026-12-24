@@ -152,6 +152,9 @@ impl EnginePending {
     /// `place` is owed no longer: what comes to read may rest on it when it is owed again.
     fn clear_no_more(place: int) { if self.clear_of.get().has(place) { self.clear_of.put(place, Cell.new({})) } }
 
+    /// `place` trusted till an input moves; only while the order decides, or nobody would hear that it moved.
+    fn trust(place: int) { if self.deciding() { let _ = self.trusted.put(place) } }
+
     fn none_trusted() {
         self.trusted.words.set([])
         self.stood_to.set({})
@@ -352,6 +355,8 @@ impl EngineGraph {
     /// moves while another is worked out, all that rests on it is told at once: what runs may have read it already.
     fn inputs_owed(keys: List<EngineHash>) {
         if self.owed.given_up.get() { return }
+        // what is asked after may not be what was: none waits for it, and what rests on them is found anew
+        for under in self.owed.aside.get().keys() { self.owed_again(self.owed.aside_taken(under).map(it.place)) }
         if self.owed.deciding() && !self.owed.open.get().is_empty() { return self.told_at_once([p! for k in keys for p in [self.place_of(k)] if p != null]) }
         self.owed.none_trusted()
         for k in keys {
@@ -423,20 +428,13 @@ impl EngineGraph {
         self.distrusted_above(place)
     }
 
-    /// What was trusted over `place`, which stands no more, owed a look: a cycle asked from another of its questions moves
-    /// what the order had settled.
+    /// `place` stands no more, as a cycle asked from another of its questions may: nothing over it is trusted, and what read it is owed a look.
     fn distrusted_above(place: int) {
-        mut open = [place]
-        while !open.is_empty() {
-            let readers = self.readers_of(open.pop())
-            if !self.looked(readers.length + 1) { return }
-            for r in readers {
-                if !self.owed.trusted.has(r) || self.owed.is_open(r) { continue }
-                self.owed.distrusted(r)
-                self.put_owed(r)
-                open.push(r)
-            }
-        }
+        let readers = self.readers_of(place)
+        if !self.looked(readers.length + 1) { return }
+        let read_it = readers.filter((r) -> self.owed.trusted.has(r) && !self.owed.is_open(r))
+        self.owed.none_trusted()
+        for r in read_it { self.put_owed(r) }
     }
 
     /// `place` owed a look, and in doubt till then.
@@ -545,7 +543,7 @@ impl EngineGraph {
             let next? = self.owed.next(turn) else { return null }
             if next.turn >= self.turn_of(next.place) { return next.place }
             // put later since
-            for a in self.owed.aside.get().get(next.place)?.get() ?? [] { self.noted_over(a.place, self.turn_of(next.place)) }
+            for a in self.owed.aside.get().get(next.place)?.get() ?? [] { self.waits_till(a.place, self.turn_of(next.place)) }
             self.owed_again([next.place])
         }
         null
@@ -563,10 +561,12 @@ impl EngineGraph {
         if there == null { owed.aside.put(under, Cell.new([])) }
         owed.aside_count.set(owed.aside_count.get() + 1)
         owed.aside.get().get(under)!.push(EngineAside { place: place, turn: self.turn_of(place) })
-        // what waits for `place` waits as long as it does
-        for p in owed.with_aside(place) { self.noted_over(p, self.turn_of(under)) }
+        self.waits_till(place, self.turn_of(under))
         if self.turn_of(place) < owed.least_aside.get() { owed.least_aside.set(self.turn_of(place)) }
     }
+
+    /// `place` set aside till one whose turn is `turn`, and what waits for `place` with it, for as long: all that rests on them noted.
+    fn waits_till(place: int, turn: int) { for p in self.owed.with_aside(place) { self.noted_over(p, turn) } }
 
     /// Each place that rests on `place`, set aside till one whose turn is `turn`, noted, up to that turn: past it, that one was
     /// asked.
@@ -674,7 +674,7 @@ impl EngineGraph {
             self.around.has(r) ||
             at == turn ||
             !owed.clear_under(at) { return .Undecided }
-        let _ = owed.trusted.put(r)
+        owed.trust(r)
         .Stood
     }
 
@@ -848,8 +848,8 @@ impl Engine {
             return false
         }
         // what it rests on rests on nothing owed either, and is not looked under again
-        for p in seen { if graph.stands(p) && graph.sure_at(p) && !owed.told(p) { let _ = owed.trusted.put(p) } }
-        let _ = owed.trusted.put(place)
+        for p in seen { if graph.stands(p) && graph.sure_at(p) && !owed.told(p) { owed.trust(p) } }
+        owed.trust(place)
         true
     }
 
@@ -956,7 +956,7 @@ impl Engine {
         }
         self.settled_by_reads(place, since)
         if !graph.stands(place) { return false }
-        let _ = graph.owed.trusted.put(place)
+        graph.owed.trust(place)
         true
     }
 

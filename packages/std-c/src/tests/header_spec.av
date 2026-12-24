@@ -51,6 +51,46 @@ spec "c/header — a system header" {
     }
 }
 
+/// The octets of a `long` as `f` of `one/own_h.h` answers it under the clang of `p`; -1 where clang did not finish, -2 where it
+/// refused.
+fn long_octets(p: Place) -> int {
+    ctx engine = p.engine()
+    match CPackage { name: "p", way: CWay { clang: p.clang, include: ["one"] } }
+        .declared("<own_h.h>", ["f"]) {
+        .Ok(d) -> match d.first()?.answer { .Int(bits, _) -> bits / 8, rest -> 0 },
+        .Err(.Stopped(_, _)) -> -1,
+        .Err(_) -> -2,
+    }
+}
+
+/// A place whose clang says a `long` holds four octets, and does `down` instead while the file `down` stands.
+fn four(name: string, down: string) -> Place {
+    let p = place(name)
+    p.c("one/own_h.h", "long f(void);\n")
+    p
+        .with_clang(
+            "#!/bin/sh\ncase \" $* \" in *\" -dM \"*) [ -f '${p.at}/down' ] && ${down}; echo '#define __SIZEOF_LONG__ 4'; exit;; esac\nexec clang \"$@\"\n",
+        )
+}
+
+spec "c/header — the data model" {
+    then "is clang's to say" { long_octets(four("model", "exit 1")) == 4 }
+    then "is never guessed where clang did not finish, nor that kept past its run" {
+        let p = four("model_down", "kill -9 $$")
+        p.writes("down", "")
+        let was = long_octets(p)
+        p.loses("down")
+        was == -1 && long_octets(p) == 4
+    }
+    then "nor where clang refused" {
+        let p = four("model_refused", "exit 1")
+        p.writes("down", "")
+        let was = long_octets(p)
+        p.loses("down")
+        was == -2 && long_octets(p) == 4
+    }
+}
+
 spec "c/header — asked again" {
     then "a header that comes to stand lifts the refusal" {
         let p = place("header_lift")

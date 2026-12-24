@@ -13,10 +13,10 @@ use @std.engine.files.{file_text}
 use @std.engine.marks.{question}
 use @std.text.{parse_int}
 use clang.{Ask, Clang}
-use declared.{CDecl, DataModel, PROBE_MARK, c_decls, lp64, probes}
+use declared.{CDecl, DataModel, PROBE_MARK, c_decls, probes}
 use package.{CPackage}
 use named.{named_read}
-use refusal.{CRefusal, faults}
+use refusal.{CRefusal, faults, refused}
 use way.{CWay}
 
 impl CPackage {
@@ -66,7 +66,7 @@ fn header_read(package: CPackage, word: string, names: List<string>) -> Result<
     named_read(package.place(), root, way, handed.dirs, included(said.err))
     let error = own_error(said.err, handed.own_lines)?.replace("<stdin>", word)
     if error != null { fail CRefusal.Refused(word, faults(error!), error!) }
-    .Ok(c_decls(said.out, data_model(CWay { target: way.target, clang: way.clang })))
+    .Ok(c_decls(said.out, data_model(CWay { target: way.target, clang: way.clang })?))
 }
 
 /// The header `word` as clang is handed it, the probes after it, its package standing at `root`.
@@ -128,16 +128,28 @@ fn included(said: string) -> List<string> {
     [line.substring(line.index_of(" ") + 1, line.length) for line in said.split("\n") if line.starts_with(".") && line.contains(" ")]
 }
 
-/// The data model of `way`'s machine as clang defines it; LP64 where clang says nothing.
+/// The data model of `way`'s machine as clang defines it, never guessed where clang does not say. A refusal is never kept.
 @question
-fn data_model(way: CWay) -> DataModel {
-    let clang = Clang.found(way) catch _e -> { return lp64() }
-    match clang
-        .answer(Ask { words: way.target.words().concat(["-dM", "-E"]).concat(STDIN), text: "" }, "") {
-        .Ok(said) -> modelled(said.out),
-        .Err(_) -> lp64(),
-    }
+fn data_model(way: CWay) -> Result<DataModel, CRefusal> {
+    let read = model_read(way)
+    if read is .Err { not_kept() }
+    read
 }
+
+/// The data model of `way`'s machine, clang run.
+fn model_read(way: CWay) -> Result<DataModel, CRefusal> {
+    let clang = Clang.found(way)?
+    let said = clang
+        .answer(
+            Ask { words: way.target.words().concat(["-dM", "-E"]).concat(STDIN), text: "" },
+            DEFINITIONS,
+        )?
+    if !said.clean { fail refused(DEFINITIONS, said.err) }
+    .Ok(modelled(said.out))
+}
+
+/// What clang is asked for a data model, as a refusal names it.
+const DEFINITIONS = "clang's own definitions"
 
 /// A data model from clang's definitions: `__SIZEOF_LONG__` in octets, `__CHAR_UNSIGNED__` where a
 /// plain `char` has no sign.
