@@ -1,11 +1,13 @@
 //! A LANDING'S PROFILE ROWS: what each build of the landing table left of its own work, held to the build before it after
 //! the same edit, on the same runner in the same run. Read off the record the build already leaves, never a build or a walk
 //! of their own. A count is held exactly where what it is past by took time the clock can tell (`MeasureCost`); a processor
-//! time by the landing's margin; a share by a goal no machine moves.
+//! time by the landing's margin, and by the instructions of the two builds where the machine counts them; a share by a goal no
+//! machine moves.
 use @std.engine.hash.{EngineHash}
 use @std.engine.work.{EngineKeyed, EngineWorkDone, WIDE_READS}
 use measure.limit.{CLOCK_SPREAD, MeasureCost, MeasureJudged, MeasureLimit}
 use measure.reading.{MeasureAmount, MeasureOf, MeasureReading, MeasureSeat, MeasureSubject, tenths}
+use runs.counted.{WispCounted, work_of}
 use runs.edit.{WispEdit}
 
 /// How many rows of what was worked again to the answer it had a refusal names, the most time first.
@@ -16,16 +18,23 @@ const PROFILE_FAMILIES: int = 10
 
 /// One row kind of a build's profile: what it reads, what it is held to, and what the before stands at where it has no
 /// such row: nothing for a question worked out again, so a new one is past; none for a family, which is then shown. `first`
-/// is whether the build from nothing is held to it too, which is what works every question out.
-type LandingHold = { of: MeasureOf, limit: MeasureLimit, absent: MeasureAmount?, first: bool = false }
+/// is whether the build from nothing is held to it too, which is what works every question out. `worked`, it is a processor time,
+/// which work alone makes longer and a machine's pace seems to.
+type LandingHold = {
+    of: MeasureOf,
+    limit: MeasureLimit,
+    absent: MeasureAmount?,
+    first: bool = false,
+    worked: bool = false,
+}
 
 /// Every row kind of a build's profile the landing holds.
 export const LANDING_HOLDS: List<LandingHold> = [
     LandingHold { of: .Rework, limit: .Beside(100, 0), absent: 0 },
     LandingHold { of: .Shared, limit: .Beside(100, 0), absent: 0 },
     LandingHold { of: .SameAgain, limit: .Beside(100, 0), absent: 0 },
-    LandingHold { of: .ReworkCpu, limit: .Beside(112, CLOCK_SPREAD), absent: 0 },
-    LandingHold { of: .FamilyCpu, limit: .Beside(112, CLOCK_SPREAD), absent: null },
+    LandingHold { of: .ReworkCpu, limit: .Beside(112, CLOCK_SPREAD), absent: 0, worked: true },
+    LandingHold { of: .FamilyCpu, limit: .Beside(112, CLOCK_SPREAD), absent: null, worked: true },
     LandingHold { of: .Unnamed, limit: .AtMost(500), absent: null },
     LandingHold { of: .Serial, limit: .Beside(112, 0), absent: null },
     LandingHold { of: .Reads, limit: .Beside(100, WIDE_READS), absent: 0, first: true },
@@ -51,15 +60,27 @@ enum LandingKey {
 impl LandingHold {
     /// Its rows for one edit: the after's amounts, each held to the before's of the same key. None where the before's
     /// record carries no profile, which an older compiler leaves: there is nothing to hold it to.
-    fn judged(edit: WispEdit, before: EngineWorkDone, after: EngineWorkDone) -> List<MeasureJudged> {
+    fn judged(
+        edit: WispEdit,
+        before: EngineWorkDone,
+        after: EngineWorkDone,
+        counted: LandingCounted?,
+    ) -> List<MeasureJudged> {
         if !profiled(before) || !profiled(after) { return [] }
         mut was: Map<LandingKey, LandingAmount> = {}
         for a in self.amounts(before) { was.set(a.key, a) }
-        [self.beside(edit, a, was.get(a.key), after.cpu) for a in self.amounts(after) if a.amount > 0 || self.absent == null]
+        [self.beside(edit, a, was.get(a.key), after.cpu, counted) for a in self.amounts(after) if a.amount > 0 || self.absent == null]
     }
 
     /// The amount `a` of a build of `whole` processor time held to what the before had of it.
-    fn beside(edit: WispEdit, a: LandingAmount, was: LandingAmount?, whole: MeasureAmount) -> MeasureJudged {
+    fn beside(
+        edit: WispEdit,
+        a: LandingAmount,
+        was: LandingAmount?,
+        whole: MeasureAmount,
+        counted: LandingCounted?,
+    ) -> MeasureJudged {
+        let by = was?.amount ?? self.absent
         MeasureJudged {
             reading: MeasureReading {
                 seat: MeasureSeat {
@@ -73,7 +94,8 @@ impl LandingHold {
                 idle: true,
             },
             limit: self.limit,
-            by: was?.amount ?? self.absent,
+            by: by,
+            work: if self.worked && by != null && counted != null { work_of(a.amount - by!, counted!.before, counted!.after) } else { null },
             cost: self.cost(a, was, whole),
         }
     }
@@ -142,13 +164,19 @@ impl LandingHold {
     }
 }
 
-/// The profile rows of one edit's two builds, every row kind's.
-export fn profile_judged(edit: WispEdit, before: EngineWorkDone?, after: EngineWorkDone?) -> List<
-    MeasureJudged,
-> {
+/// What both builds of an edit ran.
+export type LandingCounted = { before: WispCounted, after: WispCounted }
+
+/// The profile rows of one edit's two builds, every row kind's; `counted` where the machine counted what both ran.
+export fn profile_judged(
+    edit: WispEdit,
+    before: EngineWorkDone?,
+    after: EngineWorkDone?,
+    counted: LandingCounted? = null,
+) -> List<MeasureJudged> {
     let b? = before else { return [] }
     let a? = after else { return [] }
-    LANDING_HOLDS.filter((h) -> edit != .First || h.first).flat_map(it.judged(edit, b, a))
+    LANDING_HOLDS.filter((h) -> edit != .First || h.first).flat_map(it.judged(edit, b, a, counted))
 }
 
 /// Whether a build's record carries a profile: the processor time of a timed build.

@@ -3,7 +3,8 @@ use @std.engine.hash.{hash_of_words}
 use @std.engine.work.{EngineKeyed, EngineWork, EngineWorkDone}
 use @std.io.{env, exists, list_dir, make_dirs, removed_tree, text_at, write_bytes, write_text}
 use @std.path.{dir_of, joined_path}
-use @std.process.{inherited}
+use @std.process.{cmd, inherited, tool_at}
+use @std.time.{ms}
 use @std.test.{same}
 use commands.steps.{printed, run_of}
 use measure.limit.{MeasureJudged, MeasureLimit}
@@ -11,7 +12,7 @@ use measure.reading.{MeasureReading, MeasureSeat}
 use runs.commit.{WispCommit}
 use runs.cost.{costs_in, landing_gate, refused_rows}
 use runs.edit.{WispEdit}
-use runs.way.{WispMadeProgram}
+use runs.way.{WispMadeProgram, left_at_rest}
 use runs.landing.{
     LANDING_EDITS,
     LANDING_PLACES,
@@ -20,6 +21,7 @@ use runs.landing.{
     WispLandingMade,
     WispLandingRun,
     WispLandingSide,
+    WispProven,
     WispSide,
     landing_table,
     peak_in,
@@ -131,10 +133,12 @@ fn near_built() -> List<string> {
     [(text_at(joined_path(at, "${s}.near/worked")) ?? "nothing").trim().replace("\n", " ") for s in ["before", "after"]]
 }
 
-/// A body edit where the after's compiler takes a second more, `always` or the one time: how many builds each side made, and
+/// An edit after which the after's compiler takes a second more, `always` or the one time: how many builds each side made, and
 /// whether the row of it holds.
-fn slowed(always: bool) -> string {
-    let at = bench(if always { "slow-always" } else { "slow-once" })
+fn slowed(always: bool, edit: WispEdit = .Body) -> string {
+    let at = bench(
+        "slow-${if always { "always" } else { "once" }}-${if edit == .Body { "body" } else { "test" }}",
+    )
     let of = WispLanding { before: "" }
     let late = if always { "sleep 1" } else { "[ -f \$0.late ] || { : >\$0.late; sleep 1; }" }
     let _ = write_text(
@@ -144,7 +148,7 @@ fn slowed(always: bool) -> string {
     let _ = printed(run_of("chmod", ["+x", joined_path(at, "late")]) catch { return "no chmod" })
     let before = of.laid(at, "by", joined_path(at, "at/before")) catch why -> { return why }
     let after = of.laid(at, "late", joined_path(at, "at/after")) catch why -> { return why }
-    let made = WispLandingRun { before: before, after: after }.edited(.Body) catch why -> { return why }
+    let made = WispLandingRun { before: before, after: after }.edited(edit) catch why -> { return why }
     "${made.built.length} rows of ${builds_of(after)} builds, ${if made.rows.all(it.held()) { "held" } else { "past" }}"
 }
 
@@ -293,6 +297,10 @@ spec "an edit the before cannot build" {
 spec "an edit past its limit" {
     then "is built once more by both, and one slow sample is no verdict" { slowed(false) == "2 rows of 4 builds, held" }
     then "slow both times is past" { slowed(true) == "2 rows of 4 builds, past" }
+    given "a test built once" {
+        then "slow the one time is held by another, built the other way round" { same(slowed(false, .NewTest), "2 rows of 2 builds, held") }
+        then "slow in both is past" { same(slowed(true, .NewTest), "2 rows of 2 builds, past") }
+    }
     given "a question worked out once more, and the time that took" {
         let row = "rework typed typed(main.av), body changed"
         let time = "Cost: rework-cpu, body changed | 200000 | the same work"
@@ -348,9 +356,9 @@ spec "a landing's two sides" {
 }
 
 /// A pool that stands in for the real one at `pool`, holding of each commit named in `commits` a compiler and the root it opens,
-/// whose one blob says whose it is.
+/// whose one blob says whose it is. The compiler writes down in its store each program it is given; one of `none` builds none.
 fn pool_of(pool: string, commits: List<string>) -> string {
-    let one = "w=\$(mktemp -d); mkdir -p \"\$w/engine3/noted-1/blobs\" \"\$w/engine3/noted-1/segments\"; echo \"answers of \$c\" > \"\$w/engine3/noted-1/blobs/\$c\"; printf \"#!/bin/sh\\nexit 0\\n# \$c\\n\" > \"\$w/avra3\"; chmod +x \"\$w/avra3\"; ( cd \"\$w\" && tar cf - engine3/noted-1/blobs engine3/noted-1/segments avra3 | zstd -q | WARM_PACK_KEY=bench openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY ) > \"${pool}/trunk-\$c.7.0\"; echo \"7 1 noted-1 1 \$(sha256sum \"\$w/avra3\" | cut -d\" \" -f1)\" > \"${pool}/trunk-\$c\"; "
+    let one = "w=\$(mktemp -d); mkdir -p \"\$w/engine3/noted-1/blobs\" \"\$w/engine3/noted-1/segments\"; echo \"answers of \$c\" > \"\$w/engine3/noted-1/blobs/\$c\"; printf \"%s\\n\" \"#!/bin/sh\" \"# \$c\" '[ \"\$1\" != --collect ] || exit 0; echo \"\$1 \$2\" >> \"\$AVRA_MACHINE_STORE_DIR/asked\"; ! grep -q \"^# none\" \"\$0\"' > \"\$w/avra3\"; chmod +x \"\$w/avra3\"; ( cd \"\$w\" && tar cf - engine3/noted-1/blobs engine3/noted-1/segments avra3 | zstd -q | WARM_PACK_KEY=bench openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY ) > \"${pool}/trunk-\$c.7.0\"; echo \"7 1 noted-1 1 \$(sha256sum \"\$w/avra3\" | cut -d\" \" -f1)\" > \"${pool}/trunk-\$c\"; "
     let made = run_of(
         "bash",
         ["-c", "set -e; mkdir -p ${pool}; for c in ${commits.join(" ")}; do ${one}done"],
@@ -358,9 +366,8 @@ fn pool_of(pool: string, commits: List<string>) -> string {
     match printed(made) { .Ok(_) -> "", .Err(why) -> why }
 }
 
-/// What each side holds of a landing whose trunk is `c1` and whose tree was proven as `c2`, where the pool holds `commits`: the
-/// blobs of its store, or that the pool did not hold it.
-fn laid_of(name: string, commits: List<string>) -> List<string> {
+/// A bench called `name` whose tree holds the runner's script, beside a pool that holds `commits`; or why there is none.
+fn pooling(name: string, commits: List<string>) -> Result<string, string> {
     let at = bench(name)
     let _ = make_dirs(joined_path(at, "packages/wisp2/src/remote/host"))
     let there = "packages/wisp2/src/remote/host/there.sh"
@@ -368,10 +375,41 @@ fn laid_of(name: string, commits: List<string>) -> List<string> {
         joined_path(at, there),
         text_at(joined_path(env("PWD") ?? ".", "src/remote/host/there.sh")) ?? "",
     )
+    // what a put builds of each package
+    for p in ["std-avra", "std-engine", "wisp2"] {
+        let _ = make_dirs(joined_path(at, "packages/${p}/src/tests"))
+        let _ = write_text(joined_path(at, "packages/${p}/src/tests/package_spec.av"), "")
+    }
     let refused = pool_of(joined_path(at, "pool"), commits)
-    if !refused.is_empty() { return [refused] }
+    if refused.is_empty() { .Ok(at) } else { .Err(refused) }
+}
+
+/// Both sides of a landing whose trunk is `before` and whose tree was proven as `c2`: the programs each side's compiler was
+/// given before the table begins, by where they stand from the side's own place.
+fn known_before(name: string, before: string) -> List<string> {
+    let at = pooling(name, [before, "c2"]) catch why -> { return [why] }
+    let of = WispLanding {
+        before: before,
+        proven: WispProven { before: WispCommit(before), after: WispCommit("c2") },
+    }
+    let apart = inherited()
+        .with_var("WARM_POOL", joined_path(at, "pool"))
+        .with_var("WARM_FLOOR", "0")
+    let run = of.both_laid(at, joined_path(at, "at"), apart) catch why -> { return [why] }
+    [(text_at(joined_path(s.store, "asked")) ?? "nothing")
+        .trim()
+        .replace("${s.at}/", "")
+        .replace("\n", "; ") for s in [run.before, run.after]]
+}
+
+/// What each side holds of a landing whose trunk is `c1` and whose tree was proven as `c2`, where the pool holds `commits`: the
+/// blobs of its store, or that the pool did not hold it.
+fn laid_of(name: string, commits: List<string>) -> List<string> {
+    let at = pooling(name, commits) catch why -> { return [why] }
     let of = WispLanding { before: "c1" }
-    let apart = inherited().with_var("WARM_POOL", joined_path(at, "pool"))
+    let apart = inherited()
+        .with_var("WARM_POOL", joined_path(at, "pool"))
+        .with_var("WARM_FLOOR", "0")
     [match of.pooled(at, WispCommit(c), joined_path(at, "at/${c}"), apart) {
         .Ok(null) -> "not held",
         .Ok(side) -> (list_dir(joined_path(side!.store, "engine3/noted-1/blobs")) catch ["no store"]).join(" "),
@@ -379,9 +417,86 @@ fn laid_of(name: string, commits: List<string>) -> List<string> {
     } for c in ["c1", "c2"]]
 }
 
+/// How often a store is asked for that `says` why it is not at rest until the `whole`th time, and what came of it.
+fn rested_after(name: string, says: string, whole: int) -> string {
+    let at = bench("rest-${name}")
+    let _ = make_dirs(at)
+    let asked = cmd(
+        tool_at("sh", "/bin/sh"),
+        [
+            "-c",
+            "echo . >> ${at}/asked; [ \$(wc -l < ${at}/asked) -ge ${whole} ] || { echo '${says}' >&2; exit 1; }",
+        ],
+    )
+    let came = match left_at_rest("not left at rest", asked, ms(10)) {
+        .Ok(_) -> "at rest",
+        .Err(_) -> "refused",
+    }
+    "${(text_at(joined_path(at, "asked")) ?? "").trim().split("\n").length} ${came}"
+}
+
+spec "a store whose job another process has" {
+    let unnamed = "the store is not compacted: a process that runs no job holds it back"
+    then "is asked for again while that one has not said who it is, and refused where it never does" {
+        same(
+            "${rested_after("soon", unnamed, 3)}; ${rested_after("never", unnamed, 99)}",
+            "3 at rest; 5 refused",
+        )
+    }
+    then "is refused at once for any other reason" { same(rested_after("else", "the store is not compacted: no store stands", 3), "1 refused") }
+}
+
+/// What the after's side is of a proof left in a folder that holds its compiler, `answered` or not.
+fn left_of(answered: bool) -> string {
+    let at = bench("left-${answered}")
+    let kept = joined_path(at, "kept")
+    let _ = make_dirs(if answered { joined_path(kept, "store") } else { kept })
+    let _ = write_text(joined_path(kept, "avra3"), "")
+    match WispLanding { before: "c1" }.left_laid(at, kept, joined_path(at, "after")) {
+        .Ok(side) -> "${side!.compiler == joined_path(kept, "avra3")} ${side!.store == joined_path(kept, "store")}",
+        .Err(why) -> why.split("/")[0],
+    }
+}
+
+spec "a landing over what a proof left on this machine" {
+    then "has that compiler for its after, over what it answered, and none where either lacks" {
+        same(
+            "${left_of(true)}; ${left_of(false)}",
+            "true true; no compiler and its answers stand in ",
+        )
+    }
+}
+
+/// What reading the store `named` of a side answers, where `store` holds two files, one below the other.
+fn read_of(named: string) -> string {
+    let at = bench("read-${named}")
+    let _ = make_dirs(joined_path(at, "store/below"))
+    let _ = write_text(joined_path(at, "store/one"), "abc")
+    let _ = write_text(joined_path(at, "store/below/two"), "de")
+    match (WispLandingSide { compiler: "none", at: at, store: joined_path(at, named) }).read_whole() {
+        .Ok(octets) -> "${octets}",
+        .Err(_) -> "refused",
+    }
+}
+
+spec "a store read before a build that is timed once" {
+    then "is read to its last file, and one that stands nowhere is no store of nothing" {
+        same("${read_of("store")}; ${read_of("nowhere")}", "5; refused")
+    }
+}
+
 spec "a landing over what the pool holds" {
     given "both compilers in it, opening one root" {
         then "gives each side what its own answered, and nothing of the other's" { same(laid_of("pooled", ["c1", "c2"]).join("; "), "c1; c2") }
+    }
+    given "both, the trunk's put of another tree than the one here" {
+        then "has the before build the tree here as a put does, where the table edits nothing, and the after nothing" {
+            same(
+                known_before("alike", "c1").join(" | "),
+                "packages/avra3 link=whole; packages/avra3 --time; packages/avra3 --time; packages/avra3 --time; ${["std-avra", "std-engine", "wisp2"].map((p) -> "pooled/tree/packages/${p}/src/tests/package_spec.av --time").join("; ")} | nothing",
+            )
+        }
+        then "goes on where the trunk's compiler does not build it" { same(known_before("unlike", "none").join(" | "), "packages/avra3 link=whole | nothing") }
     }
     given "the trunk's alone" {
         then "has no side for the tree, so neither begins ahead" { same(laid_of("half-pooled", ["c1"]).join("; "), "c1; not held") }

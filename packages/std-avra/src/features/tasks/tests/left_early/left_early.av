@@ -1,0 +1,121 @@
+// proves: a task left before its block's end — by a `return`, a `?`, or a failure no arm of a `catch` takes — answers what
+// it was left with to its joiner, as one that ran to its end does: a word, a text, a nullable, a `Result`, or nothing. What
+// leaves it answers as the task does, never as the fn around it; and a producer left early has closed its sink
+use @std.task.{Source}
+
+state log: List<string> = []
+
+enum A { A }
+
+enum B { B }
+
+fn shown(v: int?) -> string { if v == null { "none" } else { "int ${v!}" } }
+
+fn result(r: Result<int, string>) -> string {
+    match r {
+        .Ok(v) -> "ok ${v}"
+        .Err(e) -> "err ${e}"
+    }
+}
+
+fn given(k: int) -> Result<int, string> { if k > 0 { k } else { fail "no" } }
+
+fn either(k: int) -> Result<int, A or B> {
+    if k == 0 { fail A.A }
+    if k == 1 { fail B.B }
+    k
+}
+
+fn word(k: int) -> int {
+    let t = spawn {
+        if k > 0 { return k }
+        9
+    }
+    t.await
+}
+
+fn text(k: int) -> string {
+    let t = spawn {
+        if k > 0 { return "early ${k}" }
+        "late"
+    }
+    t.await
+}
+
+fn maybe(k: int) -> int? {
+    let t: Task<int?> = spawn {
+        if k > 0 { return k }
+        null
+    }
+    t.await
+}
+
+fn nothing(k: int) -> int {
+    let c = Cell.new(1)
+    let t = spawn {
+        if k > 0 { return }
+        c.set(2)
+    }
+    t.await
+    c.get()
+}
+
+fn tried(k: int) -> Result<int, string> {
+    let t: Task<Result<int, string>> = spawn {
+        let v = given(k)?
+        .Ok(v + 1)
+    }
+    t.await
+}
+
+fn tried_absent(k: int?) -> int? {
+    let t: Task<int?> = spawn {
+        let v = k?
+        v + 1
+    }
+    t.await
+}
+
+fn untaken(k: int) -> Result<int, B> {
+    let t: Task<Result<int, B>> = spawn {
+        let v = either(k) catch .A -> 40
+        .Ok(v)
+    }
+    t.await
+}
+
+/// Each in a fn that answers a word, which none of them leaves.
+fn failed(k: int) -> int {
+    let t: Task<Result<int, string>> = spawn {
+        errdefer { log = log.concat(["failed ${k}"]) }
+        if k == 0 { fail "no" }
+        let v = given(k - 1)?
+        .Ok(v + 1)
+    }
+    t.await catch -1
+}
+
+fn feed(k: int) -> Source<int> {
+    produce<int>(0) {
+        yield 1
+        if k > 0 { return }
+        yield 2
+    }
+}
+
+fn fed(k: int) -> string {
+    let s = feed(k)
+    mut out: List<string> = []
+    for v in s { out.push("${v}") }
+    out.concat(["end"]).join(" ")
+}
+
+println("${word(4)} ${word(0)}")
+println("${text(4)}, ${text(0)}")
+println("${shown(maybe(4))}, ${shown(maybe(0))}")
+println("${nothing(4)} ${nothing(0)}")
+println("${result(tried(4))}, ${result(tried(0))}")
+println("${shown(tried_absent(4))}, ${shown(tried_absent(null))}")
+println([untaken(k) catch -1 for k in [0, 1, 3]].map("${it}").join(" "))
+println("${failed(4)} ${failed(1)} ${failed(0)} [${log.join(", ")}]")
+println("${fed(0)}, ${fed(1)}")

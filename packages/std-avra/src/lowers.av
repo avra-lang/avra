@@ -107,6 +107,7 @@ use tasks_held.{AvraLaying as TasksLaying, task_unheld}
 use unsaid.{AvraLowering as UnsaidLowering}
 use placing.{AvraLowering as PlacingLowering}
 use converted.{AvraLowering as ConvertedLowering}
+use exits.{AvraLastAct, AvraLowering as ExitsLowering}
 use features.tasks.voices.{task_outlives}
 use unwinds.{AvraLowering as Unwinds, TICK}
 use features.ctxs.mod.{CONTEXT_ROLE, CONTEXT_SET_ROLE}
@@ -412,6 +413,8 @@ export type AvraLowering = {
     /// The `spawn` whose task the fn being lowered is the body of: it answers that task's cell, never the value.
     tasking: int? = null,
     sinking: AvraCarried? = null,
+    /// What this body does last wherever it answers from, its frames ended: a producer closes its sink.
+    last_act: AvraLastAct? = null,
     /// The fields a record literal is being given, while its inits are lowered.
     giving: AvraGiving? = null,
     /// Inside a collect's settings, the member being made.
@@ -2921,7 +2924,7 @@ fn fails_only(end: AvraEnding) -> bool {
 }
 
 /// Whether `end` runs a deferred body.
-fn defers(end: AvraEnding) -> bool {
+export fn defers(end: AvraEnding) -> bool {
     match end {
         .Deferred(_node, _failing, _held, _cleanup) -> true,
         .Restored or .Entered(_) or .Lent(_) or .Joined(_, _) -> false,
@@ -3056,9 +3059,6 @@ impl AvraLowering {
         let ok? = self.ok_tagged(e, v) else { return AvraFailure.Never }
         AvraFailure.Unless(ok)
     }
-
-    /// What every open frame deferred, run before the body leaves at an exit that fails as `failure` says.
-    fn leaving(failure: AvraFailure) { self.ran_deferred(0, failure) }
 }
 
 /// A `catch` being lowered: the `Result` it caught, the node that answered it, and the layout and type the catch answers in.
@@ -3071,10 +3071,6 @@ export const SETTLE_ALL: string = "avra_task_settle_all"
 
 /// The rows a frame holding a task waits on where it ends.
 export fn settle_rows() -> List<string> { [SETTLE, SETTLE_ALL] }
-
-/// The rows a deferred body is shielded from a cancel being unwound by.
-export const SHIELD_ENTER: string = "avra_fiber_shield_enter"
-export const SHIELD_LEAVE: string = "avra_fiber_shield_leave"
 
 /// The row a frame takes a context set back by as it ends.
 export const RESTORE: string = "avra_ctx_back"
@@ -3190,7 +3186,7 @@ impl AvraLowering {
     /// A body of its own beside this one: every table empty, no instance, the rest — the file, the program — shared.
     fn fresh() -> AvraLowering {
         let none: Map<int, Reg> = {}
-        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), untold: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, answer: null, exits: null, answering: null, tasking: null, sinking: null, collecting: null, gathering: [], path_reads: null, seats_kept: [], caught_here: [], roots: null }
+        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), untold: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, receiver_cell: null, answer: null, exits: null, answering: null, tasking: null, sinking: null, last_act: null, collecting: null, gathering: [], path_reads: null, seats_kept: [], caught_here: [], roots: null }
     }
 
     /// Each binding `names` holds, its lowering reached.
@@ -3249,7 +3245,7 @@ impl AvraLowering {
         stmts: List<int>? = null,
         extra: List<AvraCarried> = [],
         offering: List<int>? = null,
-        ending: fn(AvraLowering) -> void = (_cx) -> {},
+        ending: AvraLastAct? = null,
         once: bool = false,
         exits: Layout? = null,
     ) -> Reg? {
@@ -3284,7 +3280,7 @@ impl AvraLowering {
             at = at + l.cells()
         }
         body.offer_bound(e, offering ?? [], taken)
-        let inside = (keeping with { caught_here: caught ?? [], sinking: sunk })
+        let inside = (keeping with { caught_here: caught ?? [], sinking: sunk, last_act: ending })
             .received(caught ?? [])
         let v = filed_body(inside, e, value, answer, arms, stmts, subject, closure, carries)
         let last = if stmts != null { first } else { body.nodes(value).last() }
@@ -3293,9 +3289,8 @@ impl AvraLowering {
         // a caller of a fn that answers nothing reads no answer, so what a lambda's body ends in is let go here
         let given = if answers && !(owed != null && owed! is .Void) { filled ?? body.nothing() } else { body.nothing() }
         let made = if owed != null && body.held_layout(given) is .Void && !(owed! is .Void) { body.zero(owed!) } else { given }
-        ending(inside)
-        let back = keeping.answered_back(made)
-        let gives = if tasked { body.answer_cell(e, back) ?? back } else { back }
+        inside.acted_last()
+        let gives = keeping.handed_out(made)
         body.ins.push(Ins.ScopeExit(gives))
         body.ins.push(Ins.RetVal(gives))
         self.units.push(body.unit(named, seats, body.held_layout(gives), once: once))
@@ -3517,6 +3512,15 @@ impl AvraLowering {
         (avra_field_type(m.scheme.ty, t) ?? avra_answer(m.scheme.ty))?.nullable() ?? false
     }
 
+    /// Whether the method `name`, called on a `t` at `e` with `given`, answers absence itself as this call reads its answer,
+    /// each type parameter of the method's own filled: `e` is then of that very type, never widened twice.
+    fn call_answers_absence(e: int, t: SyntaxType, name: string, given: List<int>) -> bool {
+        let m? = self.member_on(t, name, given) else { return false }
+        let read? = self.member_seats(e, m) else { return self.answers_absence(t, name) }
+        let answer? = read.last() else { return false }
+        answer.nullable() && self.shape_seen(answer) == self.shape_seen(self.type_of(e))
+    }
+
     /// Whether the node `n` is a name and nothing more, and reads a binding: no declaration's name or type parameter.
     fn binds(n: int) -> bool {
         let d? = self.read_in(n) else { return false }
@@ -3677,34 +3681,6 @@ impl AvraLowering {
         self.minted(l, (r) -> Ins.Load(r, cell))
     }
 
-    /// The innermost `within`'s turn left as an unwind leaves it — or, outside any, the fn: every frame down to it ended
-    /// as a failure ends it, shielded from the cancel being unwound where a frame defers a body; the fn's answer hollow —
-    /// a task's body its cell of the hollow answer.
-    fn unwound() {
-        let frames = self.frames.get()
-        let landing = [i for i in 0..frames.length if frames[i].landing != null].last()
-        let from = landing ?? 0
-        let shielded = frames.drop(from).any((f) -> f.endings.any(defers))
-        if shielded { self.ins.push(Ins.CallRtVoid(SHIELD_ENTER, [])) }
-        self.ran_deferred(from, AvraFailure.Always)
-        if shielded { self.ins.push(Ins.CallRtVoid(SHIELD_LEAVE, [])) }
-        if landing != null {
-            self.ins.push(Ins.LoopJump(self.loops.get() - frames[from].landing!.depth, false))
-            return
-        }
-        let answer = self.exit_layout()
-        let hollow = if answer == null { self.nothing() } else { self.zero(answer!) }
-        let at = self.tasking
-        self
-            .ins
-            .push(
-                Ins
-                    .FnExit(
-                        if at == null { self.answered_back(hollow) } else { self.answer_cell(at!, hollow) ?? hollow },
-                    ),
-            )
-    }
-
     /// The layout an exit of this body answers: its answer's; the program entry's where it is a file's own run, which no
     /// definition names; the one it was filed under where it is no fn's; none for a body that answers nothing.
     fn exit_layout() -> Layout? {
@@ -3773,7 +3749,7 @@ impl AvraLowering {
     }
 
     /// The value of layout `l` that `taken` answers where `held` is true, else what `otherwise` answers — each asked only
-    /// in its arm, the answer minted after both; an arm answering nothing answers `l`'s zero. The one value region.
+    /// in its arm, the answer minted after both. The one value region.
     fn chosen(
         l: Layout,
         held: Reg,
@@ -3781,17 +3757,26 @@ impl AvraLowering {
         otherwise: fn(AvraLowering) -> Reg?,
     ) -> Reg {
         self.ins.push(Ins.IfStart(held))
-        self.ins.push(Ins.ArmEnd(taken(self) ?? self.zero(l)))
-        let other = otherwise(self) ?? self.zero(l)
+        self.ins.push(Ins.ArmEnd(self.arm_laid(taken(self), l)))
+        let other = self.arm_laid(otherwise(self), l)
         self.minted(l, (r) -> Ins.RegionEnd(r, other))
+    }
+
+    /// What an arm of a region laid out `l` answers: `v`, laid out so — any other layout is the compiler's own defect, said —
+    /// or `l`'s zero where the arm answers nothing.
+    fn arm_laid(v: Reg?, l: Layout) -> Reg {
+        let given? = v else { return self.zero(l) }
+        let held = self.held_layout(given)
+        if !held.same(l) { self.refused.push(voiced_at(null, arm_unlaid(held, l))) }
+        given
     }
 
     /// The value of layout `l` the arm of the tag `selector` holds answers, each asked only in its arm: arm `i` for
     /// `tags[i]`, the arm past the last for every other tag — one jump.
     fn switched(selector: Reg, tags: List<int>, l: Layout, arm: fn(AvraLowering, int) -> Reg?) -> Reg {
         self.ins.push(Ins.SwitchStart(selector, tags))
-        for i in 0..tags.length { self.ins.push(Ins.ArmEnd(arm(self, i) ?? self.zero(l))) }
-        let last = arm(self, tags.length) ?? self.zero(l)
+        for i in 0..tags.length { self.ins.push(Ins.ArmEnd(self.arm_laid(arm(self, i), l))) }
+        let last = self.arm_laid(arm(self, tags.length), l)
         self.minted(l, (r) -> Ins.RegionEnd(r, last))
     }
 
@@ -3804,9 +3789,10 @@ impl AvraLowering {
     ) -> Reg? {
         self.ins.push(Ins.IfStart(held))
         let picked? = taken(self) else { return null }
-        self.ins.push(Ins.ArmEnd(picked))
+        self.ins.push(Ins.ArmEnd(self.arm_laid(picked, l)))
         let other? = otherwise(self) else { return null }
-        self.minted(l, (r) -> Ins.RegionEnd(r, other))
+        let last = self.arm_laid(other, l)
+        self.minted(l, (r) -> Ins.RegionEnd(r, last))
     }
 
     /// `body` run where `held` holds.
@@ -5239,6 +5225,14 @@ fn cleanup_unbounded(word: string, wait: string) -> AvraVoice {
 fn minted_late() -> AvraVoice {
     AvraVoice {
         said: "a register was minted while the instruction answering in an earlier one was built — an operand is minted first, the answer last",
+        cause: AvraCause.Defect,
+    }
+}
+
+/// Every arm of a region answers in the region's own layout.
+fn arm_unlaid(held: Layout, l: Layout) -> AvraVoice {
+    AvraVoice {
+        said: "an arm answers `${held.spelled()}` in a region laid out `${l.spelled()}` — each arm answers in the region's own layout",
         cause: AvraCause.Defect,
     }
 }

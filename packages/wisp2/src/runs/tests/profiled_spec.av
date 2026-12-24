@@ -2,11 +2,13 @@
 use @std.engine.hash.{hash_of_words}
 use @std.engine.moved.{EngineMoved}
 use @std.engine.work.{EngineKeyed, EngineWidest, EngineWork, EngineWorkDone}
+use @std.test.{same}
 use measure.limit.{MeasureJudged}
 use runs.cost.{cost_lines, landing_gate}
+use runs.counted.{WispCounted, counted_of}
 use runs.edit.{WispEdit}
 use runs.landing.{WispLanded, WispSide, landing_judged}
-use runs.profiled.{profile_judged, unprofiled_told}
+use runs.profiled.{LandingCounted, profile_judged, unprofiled_told}
 
 /// A timed build's record: 4 s of processor time over 1 s, so 4.00 cores busy, every microsecond named.
 fn profile(keyed: List<EngineKeyed> = [], parse: int = 3000000) -> EngineWorkDone {
@@ -38,6 +40,23 @@ fn question(low: int, times: int, micros: int, read: int = 0, named: string? = "
 /// The profile rows of a body edit past their limits.
 fn past(before: EngineWorkDone, after: EngineWorkDone) -> List<MeasureJudged> { profile_judged(.Body, before, after).filter(!it.held()) }
 
+/// A build that ran `ran` million instructions in 4 s of processor time.
+fn ran(millions: int) -> WispCounted { WispCounted { ran: millions * 1000000, cpu: 4000000, faults: 0 } }
+
+/// The family's processor time past its limit, 600 ms more than the before's, where the before ran 12000 million instructions and
+/// the after `millions`: the rows refused.
+fn family_past(millions: int) -> string {
+    profile_judged(
+        .Body,
+        profile(parse: 2000000),
+        profile(parse: 2600000),
+        LandingCounted { before: ran(12000), after: ran(millions) },
+    )
+        .filter(!it.held())
+        .map(it.row())
+        .join("; ")
+}
+
 /// The landing gate over the table's rows for one edit, with the branch's lines `cause`.
 fn gated(before: EngineWorkDone, after: EngineWorkDone, cause: string) -> Result<string, string> {
     let built = [
@@ -52,6 +71,27 @@ spec "a landing's profile rows" {
         let p = profile([question(1, 3, 300000)])
         past(p, p).is_empty() &&
             match gated(p, p, "") { .Ok(said) -> said.is_empty(), .Err(_) -> false }
+    }
+    given "a family's processor time past its limit, which would have run 1800 million instructions" {
+        let refused = "family-cpu parse, body changed"
+        then "holds where the two builds ran as many, as one compiler against itself does" { same(family_past(12010), "") }
+        then "is refused where the after ran them" { same(family_past(13800), refused) }
+        then "is refused where the after ran a third of them" { same(family_past(12600), refused) }
+        then "is refused where the after ran fewer, which may hide them" { same(family_past(11000), refused) }
+        then "is refused where nothing counted them" {
+            same(
+                past(profile(parse: 2000000), profile(parse: 2600000)).map(it.row()).join("; "),
+                refused,
+            )
+        }
+    }
+    given "what `perf` wrote" {
+        let wrote = "# started\n\n628800000000,,instructions,1,100.00,,\n209600.55,msec,task-clock,1,100.00,,\n1580000,,page-faults,1,100.00,,\n"
+        then "is read, a time in microseconds" { counted_of(wrote) == WispCounted { ran: 628800000000, cpu: 209600000, faults: 1580000 } }
+        then "counts nothing where the kernel's own part is left out, or no count was made" {
+            counted_of(wrote.replace("instructions", "instructions:u")) == null &&
+                counted_of(wrote.replace("628800000000", "<not supported>")) == null
+        }
     }
     then "a planted rework row turns the gate red and names its family, question and wasted time" {
         match gated(profile(), profile([question(1, 2, 400000)]), "") {
@@ -87,7 +127,7 @@ spec "a landing's profile rows" {
                 said.contains("lands only by: Cost: rework-cpu, body changed | 200000 | <why>")
         }
         then "a line that allows less does not" { gate("${row} | 0 | worked twice for now").contains("lands only by") }
-        then "a line of another row lands nothing and is refused by name" {
+        then "a line of another row lands nothing and is told by name" {
             let other = gate("Cost: rework parse, body changed | 9 | why")
             other.contains("lands only by") &&
                 other.contains("`Cost: rework parse, body changed` names no row of the table")
@@ -101,6 +141,13 @@ spec "a landing's profile rows" {
             )
                 .starts_with("lands: ")
         }
+    }
+    then "a line for a row the table does not have is told, and refuses nothing where every row is within" {
+        match gated(
+            profile(),
+            profile(),
+            "Cost: landing, a build no table makes | 9 | an earlier table's",
+        ) { .Ok(said) -> said.contains("names no row of the table"), .Err(_) -> false }
     }
     then "a line for a row within its limit is said to be needless, and refuses nothing" {
         match gated(profile(), profile(), "Cost: landing, body changed | 99999 | slow for now") {

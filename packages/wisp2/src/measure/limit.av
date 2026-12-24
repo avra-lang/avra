@@ -53,10 +53,30 @@ impl MeasureCost {
     fn told() -> string { "${tenths([self.beyond, 0].max()!, 1000)} ms more, under ${tenths(self.floor(), 1000)} ms, so told and not held" }
 }
 
+/// How many times what two builds differ by, in instructions, a processor time must stand for to be the clock's and no work.
+export const WORK_PART: int = 4
+
+/// What a processor time stands for beside the build it is held to: `stands`, the instructions its excess would have run, and
+/// `moved`, by how much the two whole builds' instructions differ.
+export type MeasureWork = { stands: MeasureAmount, moved: MeasureAmount }
+
+impl MeasureWork {
+    /// Whether the excess was the machine's: what it would have run was run by nobody. A build that ran less hides it as well as
+    /// one that ran more shows it, so either way it is held.
+    fn is_clock() -> bool { self.moved * WORK_PART < self.stands }
+
+    /// It as a line of the screen says why it does not hold the time.
+    fn told() -> string {
+        let millions = (n: MeasureAmount) -> "${tenths(n, 1000000)} M"
+        "it stands for ${millions(self.stands)} instructions and the two builds are ${millions(self.moved)} apart, so it is the clock's: told and not held"
+    }
+}
+
 /// A reading judged: the amount it is held by, and the most it may be. Neither stands where no number is kept yet.
 /// `twin` is the program it is set beside, where that is what holds it; `ratio` how many hundredths of the twin's amount
 /// it came to, where the limit divides the two; `cost` the time a count stands for; `unmatched` why what it is set beside came to
-/// nothing at all, where it did not: nothing says it is within its limit then, so it is past it.
+/// nothing at all, where it did not: nothing says it is within its limit then, so it is past it; `work` the instructions a
+/// processor time stands for, where both builds' were counted.
 export type MeasureJudged = {
     reading: MeasureReading,
     limit: MeasureLimit,
@@ -65,6 +85,7 @@ export type MeasureJudged = {
     ratio: MeasureAmount? = null,
     cost: MeasureCost? = null,
     unmatched: string? = null,
+    work: MeasureWork? = null,
 }
 
 impl MeasureLimit {
@@ -148,6 +169,13 @@ impl MeasureJudged {
             self.reading.amount > self.most() ?? self.reading.amount
     }
 
+    /// Whether it is a processor time past its limit that the machine's pace made, and no work.
+    fn is_pace() -> bool {
+        self.work != null &&
+            self.work!.is_clock() &&
+            self.reading.amount > self.most() ?? self.reading.amount
+    }
+
     /// Whether there is too little time to judge it by: of a count, or at either program to divide. Two small readings give
     /// any ratio at all, so a family whose smaller time is under the floor too is not held and not past anything either.
     fn too_little() -> bool {
@@ -178,7 +206,7 @@ impl MeasureJudged {
     /// rounded away.
     fn held() -> bool {
         if self.unmatched != null { return false }
-        if self.unjudged() || self.unread() || self.too_little() { return true }
+        if self.unjudged() || self.unread() || self.too_little() || self.is_pace() { return true }
         let most? = self.most() else { return true }
         if self.limit.divides() { return self.reading.amount * 100 <= most * (self.by ?? 0) }
         self.reading.amount <= most
@@ -216,6 +244,7 @@ impl MeasureJudged {
             self.unmatched != null -> "beside nothing, so past its limit: ${self.unmatched!}"
             self.unkept() -> "none kept"
             self.slight() -> "${self.limit.word()} ${told(self.by ?? 0)}: ${self.cost!.told()}"
+            self.is_pace() -> "${self.limit.word()} ${told(self.by ?? 0)}: ${self.work!.told()}"
             self.unjudged() -> "at most ${told(self.most()!)}, not judged: the machine was busy"
             self.by != null -> "${self.limit.word()} ${told(self.by!)}, at most ${told(self.most()!)}"
             self.most() != null -> "at most ${told(self.most()!)}"

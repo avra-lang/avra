@@ -390,6 +390,7 @@ export fn needed_disk_mb(room: RemoteRoom, floor: int? = null) -> int {
     match room {
         .Share -> floor ?? 0,
         .Helper -> HELPER_DISK_MB,
+        .Left(mb) -> mb,
         .Maker -> maker_disk_mb(maker_took().get(), floor),
         .Whole -> WHOLE_DISK_MB,
     }
@@ -481,16 +482,36 @@ export fn home_answered(reached: Result<bool, string>) -> bool {
 
 /// One direct status dial of a standing runner: whether it answered free, when it answered, and whether its next place is
 /// promised to the lane that asked, and how soon it builds, the soonest the least.
-export type RemoteDial = { name: RemoteName, free: bool, at_ms: int, roomy: bool = false, wide: bool = false, mine: bool = false, pace: int = 1 }
+export type RemoteDial = { name: RemoteName, free: bool, at_ms: int, roomy: bool = false, wide: bool = false, mine: bool = false, pace: int = 1, spare: bool = true }
 
-/// `names` by how soon each builds as `dials` say, those alike in the order they had.
-export fn swift_first(names: List<RemoteName>, dials: List<RemoteDial>) -> List<RemoteName> { names.sorted_by_key((n) -> dials.find(it.name == n)?.pace ?? 1) }
+/// `names` by whether each has the disk to spare for what comes after its run, and then by how soon it builds, as `dials` say, those alike in
+/// the order they had.
+export fn swift_first(names: List<RemoteName>, dials: List<RemoteDial>) -> List<RemoteName> {
+    names.sorted_by_key((n) -> dials.find(it.name == n)?.turn() ?? 1)
+}
+
+impl RemoteDial {
+    /// Its turn among those that would do, the least first.
+    fn turn() -> int { if self.spare { self.pace } else { self.pace + SLOWEST + 1 } }
+}
+
+/// The most `RemoteStatus.pace` says.
+const SLOWEST: int = 2
+
+/// Whether the runner that says `status` has room for a landing's table past what a proof there fills; one that does not say has.
+fn spares_table(status: RemoteStatus?) -> bool { status?.disk_mb == null || status!.disk_mb! >= WHOLE_DISK_MB + TABLE_DISK_MB }
 
 /// The disk a runner of a run's own must have free, and the least a runner nobody is on may stand with, in MB.
 export const WHOLE_DISK_MB: int = 18432
 
 /// The disk a runner must have free to judge its share of a suite by a compiler handed to it, in MB.
 export const HELPER_DISK_MB: int = 12288
+
+/// The disk the put of what a proof left takes on its runner, in MB: what its root holds, compacted, and that packed.
+export const PUT_DISK_MB: int = 8192
+
+/// The disk a landing's table takes on the runner whose proof left the after, in MB: the before laid, and what both build.
+export const TABLE_DISK_MB: int = 13312
 
 /// How long after its last run a lane is taken to be gone from a runner, in seconds.
 export const LANE_GONE_SECS: int = 600
@@ -655,6 +676,7 @@ fn dialed_within(name: RemoteName, room: RemoteRoom, lane: RemoteLaneId, limit_m
         wide: runner_free(status, RemoteRoom.Whole, null, lane),
         mine: status?.promised == lane.of,
         pace: status?.pace() ?? 1,
+        spare: !room.is_whole() || spares_table(status),
     }
 }
 
@@ -726,7 +748,7 @@ once fn left_runners() -> Cell<List<RemotePassed>> { Cell.new([]) }
 fn seekers_in(room: RemoteRoom) -> Cell<int> {
     match room {
         .Share -> share_seekers(),
-        .Helper or .Maker -> helper_seekers(),
+        .Helper or .Maker or .Left(_) -> helper_seekers(),
         .Whole -> whole_seekers(),
     }
 }
@@ -745,7 +767,7 @@ once fn whole_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
 fn line_of(room: RemoteRoom) -> Cell<List<RemoteInLine>> {
     match room {
         .Share -> share_line(),
-        .Helper or .Maker -> helper_line(),
+        .Helper or .Maker or .Left(_) -> helper_line(),
         .Whole -> whole_line(),
     }
 }

@@ -1,10 +1,10 @@
 // Composing a READY list in a scratch tree: labels, conflicts, and commits that apply.
-use @std.io.{env, exists, make_dirs, removed_tree, write_text}
+use @std.io.{env, exists, make_dirs, removed_tree, text_at, write_text}
 use @std.path.{dir_of}
-use @std.time.{now_ns, wall_secs}
+use @std.time.{ms, now_ns, wall_secs}
 use @std.process.{inherited}
-use @std.test.{same}
-use commands.land_apart.{discard_scratch}
+use @std.test.{awaited, same}
+use commands.land_apart.{OUTLIVED, discard_scratch}
 use commands.land_put.{
     COMPILERS_SHARED,
     LandPut,
@@ -32,6 +32,7 @@ use commands.land_debt.{
 use commands.land_kept.{
     COMPILERS_MADE,
     PROVEN_BY,
+    LAST_ROWS,
     TABLE_ROWS,
     LandRows,
     LandStore,
@@ -48,6 +49,8 @@ use commands.land_kept.{
 }
 use runs.cost.{WispRow}
 use commands.land.{
+    ahead_told,
+    alone_at,
     beside_line,
     begun_again,
     held_line,
@@ -90,6 +93,7 @@ use runs.commit.{WispCommit, WispTree}
 use runs.cost.{cost_lines}
 use runs.landing.{NEW_TEST, landing_judged, WispLanded, WispSide}
 use remote.github.{RemoteName}
+use remote.net.{lock_take_script}
 use remote.spec_key.{KeptBy, LLVM_SAID, VERDICTS}
 use remote.trunk.{TRUNK}
 use runs.peak.{BUILD_CEILING, PEAKS}
@@ -677,8 +681,8 @@ spec "a landing's table made before of the same two trees" {
             "holds; holds, lines read",
         )
     }
-    then "refuses at once for a count no line lets past, and for a line of no row" {
-        same("${told_by([count], "")}; ${told_by([], line)}", "refused; refused")
+    then "refuses at once for a count no line lets past, and not for a line of no row" {
+        same("${told_by([count], "")}; ${told_by([], line)}", "refused; holds, lines read")
     }
     then "is made again where a clock is past its limit, or none was kept" {
         same(
@@ -1013,20 +1017,93 @@ spec "the proof of a compiler made before" {
     }
 }
 
-/// What a table's line asks of a tool that says `knows` of its options.
-fn table_asked(knows: string) -> string {
+/// What a table's line asks of a tool that says `knows` of its options, over what a proof `left` in `$t` or the pool holds.
+fn table_asked(knows: string, left: bool = false) -> string {
     let at = "${env("PWD") ?? "."}/build/land-table-line/${now_ns()}"
     let _ = make_dirs(at)
     let _ = write_text(
         "${at}/wisp2",
         "#!/bin/sh\n[ \"\$2\" != --help ] || { echo 'usage: ${knows}'; exit 0; }\necho \"\$@\"\n",
     )
-    let said = sh_at(at, "chmod +x wisp2; ${table_line("b1", "", "c1")}") catch why -> "no: ${why}"
+    let said = sh_at(at, "chmod +x wisp2; t=/kept/table; ${table_line("b1", "", "c1", left)}") catch why -> "no: ${why}"
     let _ = removed_tree(at)
     said
 }
 
+/// What stands in `${at}/said` once the shell that watched over the tree `at` for another outlives it, and after its first look, which finds
+/// that one alive: its rest between two looks says there was one.
+fn outlived_by(at: string) -> List<string> {
+    let _ = make_dirs("${at}/bin")
+    let _ = write_text("${at}/bin/sleep", "#!/bin/sh\n: > ${at}/looked\nexec /bin/sleep \"\$@\"\n")
+    let _ = write_text(
+        "${at}/wisp2",
+        "#!/bin/sh\necho \"\$* in \$(basename \"\$PWD\")\" > ${at}/said\n",
+    )
+    let _ = write_text("${at}/watch.sh", OUTLIVED)
+    let said = () -> (text_at("${at}/said") ?? "nothing").trim()
+    let begun = "chmod +x wisp2 bin/sleep; { PATH=\"${at}/bin:\$PATH\" sh -c \"\$(cat watch.sh)\" outlived ${at} ${at}/wisp2 > /dev/null 2>&1 & }; until [ -e looked ]; do sleep 0.1; done; cat said 2>/dev/null || echo nothing"
+    let before = sh_at(at, begun) catch why -> why
+    let _ = awaited(() -> said() != "nothing")
+    [before.trim(), said()]
+}
+
+spec "a landing that is killed as its proof runs" {
+    let at = "${env("PWD") ?? "."}/build/land-outlived/${now_ns()}/scratch"
+    let said = outlived_by(at)
+    let _ = removed_tree(at)
+    then "has all its tree runs ended, here and on every runner, and not before it is gone" { same(said.join("; "), "nothing; remote cancel in scratch") }
+}
+
+spec "a second landing of the same files beside the same trunk" {
+    let at = "${env("PWD") ?? "."}/build/land-alone/${now_ns()}"
+    let lock = "${at}/row.lock"
+    let _ = make_dirs(at)
+    let _ = write_text("${at}/take.sh", lock_take_script(lock, 600))
+    // another process has the lock for as long as it lives, which is until it is let go on
+    let _ = sh_at(
+        at,
+        "{ sh -c 'sh take.sh > got; until [ -e on ]; do sleep 0.1; done; echo gone > gone' > /dev/null 2>&1 & }",
+    )
+    let taken = awaited(() -> (text_at("${at}/got") ?? "").trim() == "yes")
+    let refused = !lock_taken(lock, 600)
+    let _ = write_text("${at}/on", "")
+    alone_at(lock, "waited for", ms(50))
+    let gone = exists("${at}/gone")
+    let mine = exists(lock)
+    lock_let_go(lock)
+    let _ = removed_tree(at)
+    then "waits for the one that stands, and goes on once that is gone, however it went" { taken && refused && gone && mine }
+}
+
+spec "what a landing says of the table begun beside it" {
+    then "nothing where none was, that it is still made or was not, and what a row of it holds" {
+        same(
+            [
+                ahead_told("", true, null, ""),
+                ahead_told("l.log", false, null, ""),
+                ahead_told("l.log", true, null, ""),
+                ahead_told("l.log", true, [row("warm", true, true)], ""),
+            ]
+                .map(it.split(":").first() ?? "")
+                .join("; "),
+            "; its table is still being made; !! its table was not made beside it, so it is made after the landing; its table holds",
+        )
+    }
+    then "a row past its limit holds the next landing and not this one" {
+        ahead_told("l.log", true, [row("warm", false, true)], "")
+                .contains("holds the next landing of a compiler") &&
+            ahead_told("l.log", true, [row("warm", false, false)], "")
+                .contains("A CLOCK OF ITS TABLE")
+    }
+}
+
 spec "the line that makes a landing's table" {
+    then "names the folder a proof left its compiler in only to a tool that knows the word" {
+        same(
+            "${table_asked("--before --proven --left", true)}; ${table_asked("--before --proven", true)}",
+            "measure landing --before b1 --proven c1 --left /kept/table; measure landing --before b1",
+        )
+    }
     then "names the commit its compiler was proven as only to a tool that knows the word" {
         same(
             "${table_asked("--before --proven")}; ${table_asked("--before")}",
@@ -1317,6 +1394,15 @@ spec "what an older run left in the tree" {
             cleared_shut(TABLE_ROWS, table_cleared),
             "refused true, cleared true, nothing there true, stands false",
         )
+    }
+    then "stands beside, where it was a table's rows, until the next one's are set aside too" {
+        let at = "${env("PWD") ?? "."}/build/land-aside/${now_ns()}"
+        let _ = make_dirs(dir_of("${at}/${TABLE_ROWS}"))
+        let _ = write_text("${at}/${TABLE_ROWS}", "the first's")
+        let _ = table_cleared(at)
+        let last = text_at("${at}/${LAST_ROWS}") ?? "none"
+        let _ = removed_tree(at)
+        same(last, "the first's")
     }
     then "is cleared before a proof, its peaks as its compilers" {
         same(

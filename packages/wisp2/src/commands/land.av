@@ -11,7 +11,7 @@
 //! it, which holds the next landing a table measures (`commands/land_debt.av`), as does a file that was green and is looked at again
 //! (`commands/land_looks.av`).
 use @std.cli.{CliResult, Runnable, arg, command, flag, option}
-use @std.io.{env, is_file, make_dirs, text_at}
+use @std.io.{env, exists, is_file, make_dirs, text_at}
 use @std.path.{dir_of, joined_path}
 use @std.process.{Exit, Streams, cmd, inherited, this_program}
 use commands.backup.{backup_begun, last_backup}
@@ -23,10 +23,19 @@ use commands.land_debt.{
     causes_between,
     causes_with,
     last_judged,
+    last_landing,
     lock_let_go,
     lock_taken,
 }
-use commands.land_apart.{discard_scratch, ended_told, ran_apart, runs_ended}
+use commands.land_apart.{
+    apart_named,
+    discard_scratch,
+    ended_told,
+    outlived,
+    ran_apart,
+    ran_at,
+    runs_ended,
+}
 use commands.land_kept.{
     PROVEN_BY,
     LandKept,
@@ -53,6 +62,7 @@ use commands.land_put.{
     COMPILERS_SHARED,
     answers_proven,
     claimed,
+    left_line,
     owed_first,
     proof_before,
     put_at,
@@ -64,17 +74,17 @@ use commands.land_put.{
 }
 use commands.land_said.{measured_aside, said_kept, said_told, verdict_said}
 use @std.text.{pad_right, parse_int}
-use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep, wall_secs}
+use @std.time.{Duration, duration_text, ms, now_ms, now_ns, secs, sleep, wall_secs}
 use commands.affected.{owed_since}
 use commands.owed_lists.{owed_at, owed_growth}
 use commands.steps.{git_told, printed, run_of, told, tree_over, tree_root}
 use remote.asked.{RemoteAsked, RemoteQuiet}
 use remote.dealing.{RemoteLine, twice_told}
-use remote.github.{RemoteName}
+use remote.github.{RemoteName, RemoteStanding}
 use remote.hand.{LLVM_TOLD}
 use remote.infra.{retries_word}
-use remote.lane.{RemoteLane}
-use remote.pool.{COMING_S, POOL, landing_announced, lands_here}
+use remote.lane.{RemoteLane, RemoteMachine}
+use remote.pool.{COMING_S, POOL, TABLE_DISK_MB, landing_announced, lands_here}
 use remote.own_pool.{OwnMade, OwnPut}
 use remote.progress.{progress_line, watch_progress}
 use remote.room.{RemoteRoom, RemoteStore}
@@ -101,6 +111,7 @@ use remote.trunk.{TRUNK, tree_store}
 use remote.wait.{detach}
 use remote.wire.{RemoteToken}
 use runs.commit.{WispCommit}
+use runs.cost.{WispRow}
 use runs.unkept.{added_or_told}
 use runs.peak.{BUILD_CEILING}
 use runs.verdict.{SpecRun, SpecVerdict, counted}
@@ -162,10 +173,23 @@ impl Runnable for LandCmd {
                 "land --table",
                 "the landing table, kept for the landing that asks for it",
                 () -> {
-                    if !args.option("base").is_empty() || !on_trunk() { return table_alone(args.option("base")) }
-                    let begun = args.has_flag("unmade")
-                    if begun { println("    ${put_of_last(tree_root()?) catch why -> "!! ${why}"}") }
-                    table_of_last(!begun)
+                    let of = args.option("of")
+                    let base = args.option("base")
+                    if !of.is_empty() && on_trunk() {
+                        return table_made(
+                            tree_root()?,
+                            landing_of(base, of),
+                            args.option("apart"),
+                            ["--of", of],
+                        )
+                    }
+                    if !base.is_empty() || !on_trunk() { return table_alone(base, !of.is_empty()) }
+                    if !args.has_flag("unmade") { return table_of_last(true) }
+                    let tree = tree_root()?
+                    let putting = spawn put_told(tree)
+                    let made = table_of_last(false)
+                    putting.await
+                    made
                 },
             )
         }
@@ -225,7 +249,7 @@ impl Runnable for LandCmd {
 export command land {
     description: "Prove a READY list on runners and land it on the trunk: land <task> <branch[@sha]>..."
     flags: [row, land_table, land_unmade, land_looks, land_put, land_suites, land_coming, land_dry]
-    options: [land_runners, land_base, land_cap]
+    options: [land_runners, land_base, land_of, land_apart, land_cap]
     args: [land_task, ready]
     run: LandCmd {}
 }
@@ -291,6 +315,18 @@ export option land_base {
     description: "with --row, --table or --suites: the trunk commit the tree is judged against; the trunk's last when unset, but for --row"
 }
 
+export option land_of {
+    name: "of"
+    description: "internal: with --table and --base, the commit whose table is made ahead of its landing, over what its proof left"
+    default: ""
+}
+
+export option land_apart {
+    name: "apart"
+    description: "internal: with --table and --of, the folder of the tree it is made from, for which its runner is kept"
+    default: ""
+}
+
 export option land_cap {
     name: "cap"
     description: "how many minutes the whole proof may take before it is refused and its suites stopped; 60 when unset"
@@ -329,7 +365,7 @@ fn started(task: string, words: List<string>, runners: int, cap: int, dry: bool)
 > {
     if task.is_empty() { fail "name the task this landing serves, as in wisp2 land avra-1dab <branch@sha>" }
     let tree = tree_root() catch why -> { fail why }
-    println("    ${last_backup(now_ms() / 1000)}")
+    println("    ${last_backup(wall_secs())}")
     let branch = git_told(["rev-parse", "--abbrev-ref", "HEAD"])?
     if branch != TRUNK { fail "land runs on the trunk checkout ${TRUNK}, and this is ${branch}" }
     let base = git_told(["rev-parse", "${TRUNK}^{commit}"])?
@@ -476,10 +512,12 @@ fn land_composed(
         ]
             .concat(if dry { ["--dry"] } else { [] }),
     ) with { cwd: at, env: inherited().with_var("PWD", at), streams: Streams.Inherited }
+    let watching = spawn outlived(at, this_program().path)
     let outcome = match bounded(child) {
         .Ok(o) -> o,
         .Err(e) -> { fail "could not start the proof: ${e.describe().message}" },
     }
+    watching.cancel()
     let scratch = RemoteLane.at(at) catch null
     // however it ended, by itself or by a signal, no runner is left with a run of it
     if scratch != null && !(outcome.exit is .Clean) { println("    ${runs_ended(scratch!)}") }
@@ -590,10 +628,12 @@ fn trunk_under(asked: string) -> Result<string, string> {
 
 /// The table of the commit here beside the trunk's `asked`, made or judged from what is kept, and kept for the landing of the same
 /// files: a batch asks for it once it is joined, and hears of a count past its limit long before it lands.
-fn table_alone(asked: string) -> Result<string, string> {
+///
+/// `ahead` of its landing it is made over what its proof left, or not at all: over nothing it would take longer than the landing.
+fn table_alone(asked: string, ahead: bool) -> Result<string, string> {
     let base = trunk_under(asked)?
     let kept? = land_kept(".", WispCommit(base)) else { fail "a table is kept by the files of a commit, and what stands here is none: commit it first" }
-    let _ = landing_table_run(base, causes_between(".", base, "HEAD")?, kept)?
+    let _ = landing_table_run(base, causes_between(".", base, "HEAD")?, kept, ahead)?
     .Ok(
         "the landing table holds, and it is kept for a landing that asks for these files beside ${base.substring(0, 10)}",
     )
@@ -671,12 +711,7 @@ fn looks_of_trunk() -> Result<string, string> {
     let main = main_checkout(tree)?
     let lock = looks_lock(main)
     let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
-    mut waits = false
-    while !lock_taken(lock, TABLE_MOST_S) {
-        if !waits { println("    another looks at them now; it is waited for") }
-        waits = true
-        sleep(secs(10))
-    }
+    alone_at(lock, "another looks at them now; it is waited for")
     let tip = WispCommit(git_told(["rev-parse", "${TRUNK}^{commit}"])?)
     let said = if owes_look(main) {
         ran_apart(tree, "looks", tip, ["land", "looks", "--looks"]) catch why -> why
@@ -742,6 +777,26 @@ fn table_of_last(again: bool) -> Result<string, string> {
     let tree = tree_root()?
     let last? = last_judged(tree) else { fail "no landing on ${TRUNK} is known, so none owes a table" }
     if !last.stands_told().is_empty() { println(last.stands_told()) }
+    // what another landing put since says nothing of this one
+    if last_landing(tree)?.after == last.after && (last.kept(tree)?).rows() == null { put_told(tree) }
+    table_made(tree, last, again: again)
+}
+
+/// What the last landing proved put, and what came of that said.
+fn put_told(tree: string) { println("    ${put_of_last(tree) catch why -> "!! ${why}"}") }
+
+/// The landing of the commit `tip` on the trunk's `base`, whether it is made yet or not.
+fn landing_of(base: string, tip: string) -> LandLast { LandLast { before: WispCommit(base), after: WispCommit(tip), stands: WispCommit(tip) } }
+
+/// The table of the landing `last` in the repository at `tree`, made in a tree of its own at `place` with `words` more, or waited for
+/// where another makes it. One that is kept stands, unless it is asked for `again`.
+fn table_made(
+    tree: string,
+    last: LandLast,
+    place: string = apart_named("table"),
+    words: List<string> = [],
+    again: bool = false,
+) -> Result<string, string> {
     let kept = last.kept(tree)?
     let lock = "${kept.at}/table.lock"
     let _ = make_dirs(kept.at) catch { fail "${kept.at} could not be made" }
@@ -755,12 +810,11 @@ fn table_of_last(again: bool) -> Result<string, string> {
             sleep(secs(10))
             continue
         }
-        println("    ${put_of_last(tree) catch why -> "!! ${why}"}")
-        let said = ran_apart(
+        let said = ran_at(
             tree,
-            "table",
+            place,
             last.after,
-            ["land", "table", "--table", "--base", last.before.of],
+            ["land", "table", "--table", "--base", last.before.of].concat(words),
         ) catch why -> why
         lock_let_go(lock)
         if kept.rows() == null { fail "the table of ${last.told()} was not made: ${said}" }
@@ -797,10 +851,29 @@ fn land_row(args: CliResult) -> Result<string, string> {
     lands_here().set(true)
     let proof_at = LandProofAt {}
     let kept = land_kept(".", WispCommit(base))
+    // a landing of the same two trees goes on from what the one that stands comes to; the lock is let go with this process
+    let lock = "${kept?.at ?? joined_path(".", "build/remote")}/row.lock"
+    let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
+    alone_at(
+        lock,
+        "a landing of these very files beside the same trunk is being proven; it is waited for, and what it finds is taken",
+    )
     let proof_refused: Cell<string> = Cell.new("")
     let tip = git_told(["rev-parse", "HEAD"])?
     let ended: Cell<bool> = Cell.new(false)
-    let proved = spawn proof_run(tip, args.has_flag("dry"), kept, proof_refused, ended, proof_at)
+    let ahead: Cell<string> = Cell.new("")
+    let place = apart_named("table")
+    if !args.has_flag("dry") && table_owed(base, tip) { proof_at.next.set(place) }
+    let holds = () -> if !proof_at.next.get().is_empty() { ahead.set(table_ahead(base, tip, args.arg("task"), place)) }
+    let proved = spawn proof_run(
+        tip,
+        args.has_flag("dry"),
+        kept,
+        proof_refused,
+        ended,
+        proof_at,
+        holds,
+    )
     // it needs the most room, so it has its runners before the many that need less
     let looked = now_ms()
     let seated: Cell<int?> = Cell.new(null)
@@ -821,7 +894,68 @@ fn land_row(args: CliResult) -> Result<string, string> {
     let again = begun_again([proof_at.kept_half(), proof_at.empty_half()])
     let refused = every_refusal([proof_refused.get(), suites.refused])
     if !refused.is_empty() { fail "${refused}${again}" }
-    .Ok("${[suites.said, code_told(kept?.other_code())].filter(!it.is_empty()).join("; ")}${again}")
+    let log = ahead.get()
+    let beside = ahead_told(
+        log,
+        log.is_empty() || exists("${log}.exit"),
+        kept?.rows(),
+        causes_between(".", base, "HEAD")?,
+    )
+    .Ok(
+        "${[suites.said, code_told(kept?.other_code()), beside].filter(!it.is_empty()).join("; ")}${again}",
+    )
+}
+
+/// The lock at `lock` this process's, `held` said once where another has it, which is waited for.
+export fn alone_at(lock: string, held: string, looked: Duration = secs(10)) {
+    mut told = false
+    while !lock_taken(lock, TABLE_MOST_S) {
+        if !told { println("    ${held}") }
+        told = true
+        sleep(looked)
+    }
+}
+
+/// Whether the landing from `base` to `tip` moves what a table measures, and none is kept of it.
+fn table_owed(base: string, tip: string) -> bool {
+    let of = landing_of(base, tip)
+    (of.measured(".") catch true) && (of.kept(".") catch { return false }).rows() == null
+}
+
+/// The table of the commit `tip` beside the trunk's `base` begun apart from this command, once its compiler holds and beside its suites, so
+/// the landing after this one finds it made: the log of it. It is made from the tree at `place`.
+fn table_ahead(base: string, tip: string, task: string, place: string) -> string {
+    let main = main_checkout(".") catch { return "" }
+    let words = ["land", task, "--table", "--base", base, "--of", tip, "--apart", place]
+    match detach(this_program(), words, main, null) {
+        .Ok(log) -> {
+            println(
+                "    its compiler holds, and its table is begun beside the suites, over what the proof left: ${log}",
+            )
+            log
+        },
+        .Err(why) -> {
+            println("    !! ITS TABLE WAS NOT BEGUN, so it is made after the landing: ${why}")
+            ""
+        },
+    }
+}
+
+/// What a landing says last of its own table, `log` the words of the one begun beside it, `ended` or not, and `rows` what is kept of it by now, by the
+/// `Cost:` lines `cause`. It is told and refuses nothing: the next landing of a compiler is what a row holds.
+export fn ahead_told(log: string, ended: bool, rows: List<WispRow>?, cause: string) -> string {
+    if rows == null {
+        return when {
+            log.is_empty() -> ""
+            ended -> "!! its table was not made beside it, so it is made after the landing: ${log}"
+            _ -> "its table is still being made: ${log}"
+        }
+    }
+    match table_by(rows, cause) {
+        .Holds(_) -> "its table holds",
+        .Refused(why) -> "!! ITS TABLE IS PAST A LIMIT, which holds the next landing of a compiler: ${why}",
+        .Asked -> "!! A CLOCK OF ITS TABLE IS PAST ITS LIMIT, which holds the next landing of a compiler: `wisp2 land <task> --table` reads it again",
+    }
 }
 
 /// What a landing says of whether its tree changes the code a compiler makes, `other`: nothing where it does not.
@@ -1051,7 +1185,14 @@ fn suite_run(
 }
 
 /// The runners a proof has: the one that builds over what is kept, and the one that builds over nothing; and those either stood still on.
-type LandProofAt = { kept: Cell<RemoteName?> = Cell.new(null), empty: Cell<RemoteName?> = Cell.new(null), kept_stilled: Cell<RemoteName?> = Cell.new(null), empty_stilled: Cell<RemoteName?> = Cell.new(null) }
+type LandProofAt = {
+    kept: Cell<RemoteName?> = Cell.new(null),
+    empty: Cell<RemoteName?> = Cell.new(null),
+    kept_stilled: Cell<RemoteName?> = Cell.new(null),
+    empty_stilled: Cell<RemoteName?> = Cell.new(null),
+    // the folder of the tree its table is made from, for which the next place where it is proven is kept; empty where none is owed
+    next: Cell<string> = Cell.new("")
+}
 
 /// A half of a proof: what it is called, the runner it stood still on, and the one it ran on last.
 export type LandHalf = { called: string, stilled: RemoteName?, on: RemoteName? }
@@ -1095,7 +1236,8 @@ export fn seated_told(seated: int?, ended: bool) -> string {
     if ended { "" } else { "; its proof had no runner yet" }
 }
 
-/// The compiler's own proof in its own task, beside the suites: why it refused is left in `refused`, empty where it holds.
+/// The compiler's own proof in its own task, beside the suites: why it refused is left in `refused`, empty where it holds, and then
+/// `holds` is done.
 fn proof_run(
     tip: string,
     dry: bool,
@@ -1103,8 +1245,15 @@ fn proof_run(
     refused: Cell<string>,
     ended: Cell<bool>,
     at: LandProofAt,
+    holds: fn(),
 ) -> int {
-    match compiler_proof_run(tip, dry, kept, at) { .Ok(_) -> {}, .Err(why) -> refused.set(why) }
+    match compiler_proof_run(tip, dry, kept, at) {
+        .Ok(_) -> holds(),
+        .Err(why) -> {
+            refused.set(why)
+            next_kept(at.empty.get(), at.next.get(), 0)
+        },
+    }
     ended.set(true)
     0
 }
@@ -1145,7 +1294,10 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt) 
         readied: (runner, token) -> first_made(runner, token, tip),
     }
     let over_kept = over(first, at.kept) with { quiet: RemoteQuiet { called: KEPT_HALF }, stilled: at.kept_stilled }
-    let over_nothing = over(line, at.empty) with { quiet: RemoteQuiet { called: EMPTY_HALF }, stilled: at.empty_stilled }
+    let over_nothing = over(line, at.empty) with { quiet: RemoteQuiet { called: EMPTY_HALF }, stilled: at.empty_stilled, readied: (runner, token) -> {
+        next_kept(runner.name, at.next.get(), COMING_S)
+        first_made(runner, token, tip)
+    } }
     let handing = spawn handed_over(over_kept, over_nothing, proof_key_of(tip))
     let over_judged = over(beside_line(tip), Cell.new(null)) with { room: RemoteRoom.Helper, readied: (runner, _token) -> handed_to(runner.name, at.kept.get(), made_key_of(tip)) }
     let judging = spawn judged_beside(over_judged, over_kept, over_nothing, tip)
@@ -1294,6 +1446,15 @@ fn handed_to(on: RemoteName, from: RemoteName?, key: string) -> Result<bool, str
     (Runner.named(on)?).store_from(Runner.named(holder)?, key)
 }
 
+/// The next place on the runner `on` kept for the tree that is to stand at `place`, for `within_s` seconds, or given up by 0: nobody takes
+/// the runner between a proof and what is made of it there. Nothing where there is neither.
+fn next_kept(on: RemoteName?, place: string, within_s: int) {
+    if on == null || place.is_empty() { return }
+    let lane = (RemoteMachine.this() catch { return }).lane(place)
+    let runner = Runner.named(on!) catch { return }
+    let _ = runner.promises(lane, within_s)
+}
+
 /// The first compiler of the tree that lands as `tip` made or handed over on the proof's `runner`, and how long that took said:
 /// the suites wait for the same one.
 fn first_made(runner: Runner, token: RemoteToken, tip: string) -> Result<bool, string> {
@@ -1415,8 +1576,12 @@ export fn proof_line(tip: string, dry: bool = false) -> string {
 /// the composed tree's own avra3 built there and every edit timed beside the other, judged by the landing gate with the
 /// branch's `Cost:` lines. Refuses a row past its limit without a line of its own. The rows of a table made before of these two
 /// trees are judged by the lines the branch has now, and it is made again only where a clock of it is past its limit. One that is
-/// made is made over what the pool holds of both compilers.
-fn landing_table_run(base: string, cause: string, kept: LandKept) -> Result<bool, string> {
+/// made is made over what the pool holds of both compilers; where this tree's is not put yet, on the runner its proof left it on.
+/// Made `ahead` of its landing it is made there or not at all.
+fn landing_table_run(base: string, cause: string, kept: LandKept, ahead: bool) -> Result<
+    bool,
+    string,
+> {
     match table_by(kept.rows(), cause) {
         .Holds(said) -> {
             println(
@@ -1429,15 +1594,18 @@ fn landing_table_run(base: string, cause: string, kept: LandKept) -> Result<bool
         .Asked -> {},
     }
     let tip = kept.proven()?.of ?? ""
-    let line = table_line(base, cause, tip)
+    let left = if tip.is_empty() { proof_standing(kept) } else { null }
+    if ahead && tip.is_empty() && left == null { fail "the runner that proved this tree keeps nothing of it, so its table is made once it has landed" }
+    let line = if left == null { table_line(base, cause, tip) } else { left_line(left!.tip.of, table_line(base, cause, left!.tip.of, true)) }
     println(
-        "    the landing table: the before and the after compilers side by side on one runner${if tip.is_empty() { "" } else { ", each over what it answered as it was proven" }}",
+        "    the landing table: the before and the after compilers side by side on one runner${if tip.is_empty() && left == null { "" } else { ", each over what it answered as it was proven" }}${if left == null { "" } else { ", on ${left!.on.of}, which proved this tree's" }}",
     )
     table_cleared(".")?
     let asked = RemoteAsked {
-        on: null,
-        room: RemoteRoom.Whole,
-        store: tree_store(),
+        on: left?.on,
+        // what it lays there is links to what that runner holds already
+        room: if left == null { RemoteRoom.Whole } else { RemoteRoom.Left(TABLE_DISK_MB) },
+        store: if left == null { tree_store() } else { RemoteStore.Shared },
         line: line,
         reads: false,
         with_commit: base,
@@ -1449,11 +1617,24 @@ fn landing_table_run(base: string, cause: string, kept: LandKept) -> Result<bool
     if why.is_empty() { .Ok(true) } else { .Err(why) }
 }
 
+/// Where the compiler of `kept` was left by its proof, whose runner still has it and keeps its next place for the tree here; none
+/// where it is gone.
+fn proof_standing(kept: LandKept) -> LandStore? {
+    let held? = kept.stored() else { return null }
+    let standing = RemoteStanding.now() catch { return null }
+    if !standing.has(held.on) { return null }
+    let runner = Runner.named(held.on) catch { return null }
+    if !(runner.store_told(put_name(held.tip.of)) ?? false) { return null }
+    let _ = runner.promises((RemoteLane.here() catch { return null }).id, COMING_S)
+    held
+}
+
 /// What makes the table of the tree here beside `base`, judged by the `Cost:` lines `cause`; `tip` the commit the pool holds its
-/// compiler as, empty where it holds none. The tree here may be of a landing before this one, so its own tool is asked whether it
-/// knows that word, and where it does not the table is made without.
-export fn table_line(base: string, cause: string, tip: string) -> string {
-    let proven = if tip.is_empty() { "" } else { " \$(./wisp2 measure --help | grep -q -e --proven && echo --proven ${tip})" }
+/// compiler as, or a proof `left` it as in the folder `$t`; empty where there is none. The tree here may be of a landing before this one,
+/// so its own tool is asked whether it knows that word, and where it does not the table is made without.
+export fn table_line(base: string, cause: string, tip: string, left: bool = false) -> string {
+    let word = if left { "--left" } else { "--proven" }
+    let proven = if tip.is_empty() { "" } else { " \$(./wisp2 measure --help | grep -q -e ${word} && echo --proven ${tip}${if left { " --left \"\$t\"" } else { "" }})" }
     let because = if cause.is_empty() { "" } else { " --because ${shell_quoted(cause)}" }
     "export ${BUILD_CEILING}; ./wisp2 measure landing --before ${base}${proven}${because}"
 }

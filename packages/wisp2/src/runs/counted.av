@@ -1,0 +1,73 @@
+//! WHAT A COMMAND RAN, COUNTED BY THE KERNEL: its instructions and those of all it waits for, the kernel's work for them too, so
+//! that a build's processor time can be told from the pace of the machine it ran on.
+use @std.io.{text_at}
+use @std.process.{Command}
+use @std.text.{parse_int}
+use commands.steps.{printed, run_of}
+use measure.limit.{MeasureWork}
+use measure.reading.{MeasureAmount, tenths}
+use runs.workload.{WispPath}
+
+/// The instructions something ran, the microseconds its processors were busy, and the pages it was given.
+export type WispCounted = { ran: MeasureAmount, cpu: MeasureAmount, faults: MeasureAmount }
+
+/// What is counted, by `perf`'s names.
+const RAN: string = "instructions"
+const BUSY: string = "task-clock"
+const FAULTS: string = "page-faults"
+
+/// `perf` counting into what follows `-o`.
+const COUNTING: List<string> = ["stat", "-e", "${RAN},${BUSY},${FAULTS}", "-x", ","]
+
+/// Whether this machine counts what a command runs, once asked to: a kernel counts for nobody until it is told that it may.
+export fn counts_here() -> bool {
+    let probe = () -> counted_of(said_by("perf", COUNTING.concat(["true"]))) != null
+    if probe() { return true }
+    let _ = said_by("sudo", ["-n", "sysctl", "-q", "kernel.perf_event_paranoid=-1"])
+    probe()
+}
+
+/// What `name` wrote on its error stream, given `words`; nothing where it did not run.
+fn said_by(name: string, words: List<string>) -> string {
+    let asked = run_of(name, words) catch { return "" }
+    let o = asked.outcome() catch { return "" }
+    o.out.stderr
+}
+
+/// `asked` with what it and all it waits for run counted into the file `at`.
+export fn counted_into(asked: Command, at: WispPath) -> Result<Command, string> {
+    let perf = run_of("perf", COUNTING.concat(["-o", at, "--", asked.tool.path]).concat(asked.args))?
+    .Ok(asked with { tool: perf.tool, args: perf.args })
+}
+
+/// What was counted into the file `at`; none where nothing was.
+export fn counted_at(at: WispPath) -> WispCounted? { counted_of(text_at(at) ?? "") }
+
+/// What `perf` wrote as `said`; none where it counted no instructions, or the program's alone.
+export fn counted_of(said: string) -> WispCounted? {
+    let lines = said.split("\n").map(it.split(","))
+    let ran? = count_of(lines, RAN) else { return null }
+    let busy? = count_of(lines, BUSY) else { return null }
+    WispCounted { ran: ran, cpu: busy * 1000, faults: count_of(lines, FAULTS) ?? 0 }
+}
+
+/// The whole number written of `what`, whose line is its number, its unit and its name.
+fn count_of(lines: List<List<string>>, what: string) -> int? {
+    let line? = lines.find((l) -> l.length > 2 && l[2] == what) else { return null }
+    parse_int(line[0].split(".")[0])
+}
+
+impl WispCounted {
+    /// How many instructions it ran in a microsecond of processor time.
+    fn pace() -> MeasureAmount { self.ran / [self.cpu, 1].max()! }
+
+    /// It as a line of the screen.
+    fn told() -> string { "${tenths(self.ran, 1000000000)} G instructions, ${tenths(self.faults, 1000)} k page faults" }
+}
+
+/// What `more` microseconds of the build `after` stand for beside the build `before`: what they would have run at the slower of
+/// the two paces, and by how much the two builds' instructions differ, whichever ran more.
+export fn work_of(more: MeasureAmount, before: WispCounted, after: WispCounted) -> MeasureWork {
+    let moved = after.ran - before.ran
+    MeasureWork { stands: more * [before.pace(), after.pace()].min()!, moved: [moved, 0 - moved].max()! }
+}

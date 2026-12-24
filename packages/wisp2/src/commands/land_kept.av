@@ -4,7 +4,7 @@
 //! out the same twice whichever trunk built the first, and the line that asks for it. The tool that proves is not in it: a change
 //! there leaves the compiler that was proven the one that lands. Nor is a spec, or a word of a commit, so a landing begun again with
 //! another `Cost:` line asks for neither.
-use @std.io.{text_at}
+use @std.io.{exists, renamed, text_at}
 use @std.json.codec.{json}
 use @std.path.{joined_path}
 use commands.steps.{git_told_over, printed, run_of}
@@ -16,7 +16,7 @@ use remote.tree.{RUN_LOGS, RemoteTree}
 use remote.wire.{RemoteLaneId}
 use runs.commit.{WispCommit, WispTree}
 use runs.cost.{WispRow, costs_in, landing_gate, refused_rows}
-use runs.landing.{NEW_TEST}
+use runs.landing.{NEW_TEST, NEXT_TEST}
 use runs.peak.{PEAKS, peak_beside, peaks_of}
 use runs.unkept.{gone, kept_or_told}
 use runs.workload.{WispPath}
@@ -31,8 +31,17 @@ export const COMPILERS_MADE: WispPath = "${RUN_LOGS}/proof.compilers"
 /// Where a proof leaves which LLVM its runner builds by, from the tree's root.
 export const PROVEN_BY: WispPath = "${RUN_LOGS}/proof.llvm"
 
-/// No rows left in the tree at `root`, so those of an earlier table are never taken for the next one's.
-export fn table_cleared(root: WispPath) -> Result<bool, string> { gone(joined_path(root, TABLE_ROWS)) }
+/// Where the rows of the table before stand from the time another is begun in its tree, from the tree's root.
+export const LAST_ROWS: WispPath = "${TABLE_ROWS}.last"
+
+/// No rows left in the tree at `root` where a table leaves its own, so those of an earlier one, which stand as `LAST_ROWS`, are never taken
+/// for the next one's.
+export fn table_cleared(root: WispPath) -> Result<bool, string> {
+    let rows = joined_path(root, TABLE_ROWS)
+    if !exists(rows) { return .Ok(true) }
+    let _ = renamed(rows, joined_path(root, LAST_ROWS)) catch { fail "${rows}, of an earlier table, could not be set aside" }
+    .Ok(true)
+}
 
 /// Nothing an earlier proof left in the tree at `root`, so it is never taken for the next one's.
 export fn proof_cleared(root: WispPath) -> Result<bool, string> {
@@ -64,7 +73,7 @@ export type LandStore = { tip: WispCommit, on: RemoteName, sum: string, llvm: st
 export enum LandTable {
     /// It lands, and what is said of the rows its lines let past.
     Holds(said: string)
-    /// It does not, whoever builds again: a count is past its limit, or a line is astray.
+    /// It does not, whoever builds again: a count is past its limit.
     Refused(why: string)
     /// Nothing is kept, or a clock is past its limit, which another build may bring under it.
     Asked
@@ -113,7 +122,7 @@ const TABLES: WispPath = "build/remote/tables"
 const MEASURED = "the table, 1"
 
 /// The key of what a table measures of the tree at `root`: what `measured_of` names, as those files stand there.
-export fn table_key(root: WispPath) -> Result<string, string> { sources_key(root, [TABLE_PACKAGE], [NEW_TEST], MEASURED) }
+export fn table_key(root: WispPath) -> Result<string, string> { sources_key(root, [TABLE_PACKAGE], [NEW_TEST, NEXT_TEST], MEASURED) }
 
 /// The package a table measures beside the compiler's own.
 const TABLE_PACKAGE = "std-test"
@@ -135,7 +144,12 @@ fn sources_key(root: WispPath, beside: List<string>, more: List<string>, claim: 
 export fn measured_of(root: WispPath, moved: string) -> Result<List<string>, string> {
     let words = [joined_path(root, "tools/compiler-sources.sh"), "filter", root, TABLE_PACKAGE]
     let sources = printed(run_of("sh", words)? with { stdin: .Text(moved) })?
-    .Ok(sources.split("\n").concat(moved.split("\n").filter(it == NEW_TEST)).filter(!it.is_empty()))
+    .Ok(
+        sources
+            .split("\n")
+            .concat(moved.split("\n").filter(it == NEW_TEST || it == NEXT_TEST))
+            .filter(!it.is_empty()),
+    )
 }
 
 /// What is kept of the tree at `root` set beside the commit `base`, the keys of its proof and its table said for the landings after

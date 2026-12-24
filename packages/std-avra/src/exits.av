@@ -1,0 +1,61 @@
+//! HOW A BODY IS LEFT: by one exit, whoever leaves it. What its frames deferred runs first, then what the body does last, then the
+//! answer is handed to whoever ran it: beside each seat the body writes, and in the task's one cell where it is a task's.
+//!
+//! COST: nothing beside the exit itself, for a body that defers nothing, writes no seat, is no task's and does nothing last.
+use @std.ir.{Ins, Reg}
+use @std.relation.engine.{list_cell}
+use lowers.{AvraFailure, AvraLowering, defers}
+
+/// What a body does last wherever it answers from, its frames ended: a producer closes its sink.
+export type AvraLastAct = { does: fn(AvraLowering) -> void }
+
+/// The rows a deferred body is shielded from a cancel being unwound by.
+const SHIELD_ENTER: string = "avra_fiber_shield_enter"
+const SHIELD_LEAVE: string = "avra_fiber_shield_leave"
+
+export impl AvraLowering {
+    /// The body left answering `given`, at an exit that fails as `failure` says.
+    fn left_with(given: Reg, failure: AvraFailure) {
+        self.ran_deferred(0, failure)
+        self.acted_last()
+        self.exited(given)
+    }
+
+    /// What this body does last, its frames ended: an unwind met in it ends no frame again, and does not do it again.
+    fn acted_last() {
+        let act? = self.last_act else { return }
+        (act.does)(self with { last_act: null, frames: list_cell() })
+    }
+
+    /// The body left answering `given`, what its frames deferred already run: the one exit.
+    fn exited(given: Reg) { self.ins.push(Ins.FnExit(self.handed_out(given))) }
+
+    /// What a body answering `given` hands whoever ran it: each seat it writes handed back beside it — a task's, all of it in
+    /// the one cell its joiner reads.
+    fn handed_out(given: Reg) -> Reg {
+        let back = self.answered_back(given)
+        let at? = self.tasking else { return back }
+        self.answer_cell(at, back) ?? back
+    }
+
+    /// The innermost `within`'s turn left as an unwind leaves it — or, outside any, the fn: every frame down to it ended
+    /// as a failure ends it, and what the fn does last done, each shielded from the cancel being unwound; the fn's answer
+    /// hollow.
+    fn unwound() {
+        let frames = self.frames.get()
+        let landing = [i for i in 0..frames.length if frames[i].landing != null].last()
+        let from = landing ?? 0
+        let shielded = landing == null && self.last_act != null ||
+            frames.drop(from).any((f) -> f.endings.any(defers))
+        if shielded { self.ins.push(Ins.CallRtVoid(SHIELD_ENTER, [])) }
+        self.ran_deferred(from, AvraFailure.Always)
+        if landing == null { self.acted_last() }
+        if shielded { self.ins.push(Ins.CallRtVoid(SHIELD_LEAVE, [])) }
+        if landing != null {
+            self.ins.push(Ins.LoopJump(self.loops.get() - frames[from].landing!.depth, false))
+            return
+        }
+        let answer = self.exit_layout()
+        self.exited(if answer == null { self.nothing() } else { self.zero(answer!) })
+    }
+}

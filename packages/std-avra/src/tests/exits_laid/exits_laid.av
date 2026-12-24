@@ -1,0 +1,127 @@
+// proves: each of the four ways to leave a fn — a `return`, a `?`, a failure no arm of a `catch` takes, and an unwind —
+// runs what the frames it leaves deferred, last first, an `errdefer` only where the exit fails, and answers its value as
+// the fn's answer holds it, each seat it writes handed back beside it
+use @std.time.{ms, secs, sleep}
+
+state log: List<string> = []
+
+fn note(s: string) { log = log.concat([s]) }
+
+fn told(name: string, answer: string) {
+    println("${name}: ${answer} [${log.join(" ")}]")
+    log = []
+}
+
+enum A { A }
+
+enum B { B }
+
+type C = { n: int, m: int }
+
+fn whole(v: int?) -> string { if v == null { "none" } else { "int ${v!}" } }
+
+fn result(r: Result<int, string>) -> string {
+    match r {
+        .Ok(v) -> "ok ${v}"
+        .Err(e) -> "err ${e}"
+    }
+}
+
+fn either(k: int) -> Result<int, A or B> {
+    if k == 0 { fail A.A }
+    if k == 1 { fail B.B }
+    k
+}
+
+/// `return`, its answer widened, out of two frames.
+fn returned(k: int, mut c: C) -> int? {
+    defer note("outer")
+    if k > 0 {
+        defer note("inner")
+        c.n = c.n + k
+        return k
+    }
+    null
+}
+
+/// `return` of a `Result`, which fails or not.
+fn returned_result(r: Result<int, string>, mut c: C) -> Result<int, string> {
+    defer note("defer")
+    errdefer note("errdefer")
+    c.m = c.m + 1
+    return r
+}
+
+/// `?` on a `Result`, and on a nullable.
+fn tried(r: Result<int, string>, mut c: C) -> Result<int, string> {
+    defer note("defer")
+    errdefer note("errdefer")
+    c.n = c.n + 1
+    let v = r?
+    c.n = c.n + 10
+    v + 1
+}
+
+fn tried_absent(v: int?, mut c: C) -> int? {
+    defer note("defer")
+    c.n = c.n + 1
+    let held = v?
+    c.n = c.n + 10
+    held + 1
+}
+
+/// A failure the arms of a `catch` do not take.
+fn untaken(k: int, mut c: C) -> Result<int, B> {
+    defer note("defer")
+    errdefer note("errdefer")
+    c.m = c.m + 1
+    let v = either(k) catch .A -> 40
+    c.m = c.m + 10
+    v
+}
+
+/// An unwind: the task is cancelled as it sleeps, below a frame that defers.
+fn slept() -> int {
+    defer note("slept")
+    sleep(secs(60))
+    1
+}
+
+fn unwound(mut c: C) -> Result<int, string> {
+    defer note("defer")
+    errdefer note("errdefer")
+    c.n = c.n + slept()
+    .Ok(c.n)
+}
+
+fn run() -> Result<int, string> {
+    mut c = C { n: 1, m: 2 }
+    unwound(c)
+}
+
+mut c = C { n: 0, m: 0 }
+let a = returned(3, c)
+told("return", "${whole(a)} ${c.n}")
+let b = returned(0, c)
+told("return none", "${whole(b)} ${c.n}")
+let d = returned_result(.Ok(4), c)
+told("return ok", "${result(d)} ${c.m}")
+let e = returned_result(.Err("no"), c)
+told("return err", "${result(e)} ${c.m}")
+let f = tried(.Ok(4), c)
+told("try ok", "${result(f)} ${c.n}")
+let g = tried(.Err("no"), c)
+told("try err", "${result(g)} ${c.n}")
+let h = tried_absent(4, c)
+told("try there", "${whole(h)} ${c.n}")
+let i = tried_absent(null, c)
+told("try absent", "${whole(i)} ${c.n}")
+for k in 0..3 {
+    let r = untaken(k, c)
+    told("arms ${k}", "${match r { .Ok(v) -> "ok ${v}", .Err(_) -> "err" }} ${c.m}")
+}
+let t = spawn run()
+sleep(ms(20))
+t.cancel()
+let gone = t.await catch _c -> .Err("cancelled")
+told("unwind", result(gone))

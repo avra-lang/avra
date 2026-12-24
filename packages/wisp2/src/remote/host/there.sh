@@ -59,6 +59,9 @@
 #                                       from of the store root that compiler opens put on the pool, for every other
 #                                       runner to lay instead of building: `<MB> MB as <MB> MB in <s> s: <root>`. A runner that
 #                                       builds one puts it by itself; asked again once more is known, it is put anew
+#   trunk-left <kept>                   what a proof left in the folder <kept>, its compiler as `avra3` and what that answered as `store`, laid as
+#                                       links in <kept>/table, with all a put has its root hold built over it: what a table reads as the
+#                                       pool's, before anything is put
 #   trunk-await <commit> <lane>         the place of <lane> held, answered as `trunk` once its compiler is laid from the pool
 #   compiler <lane>                     the identity of the compiler its tree is built from: its source files and the
 #                                       compilers the disk stands behind the lane's own
@@ -578,13 +581,29 @@ left_alone() { # <NAME=value>
 # of itself out again from it, and over POOL_MOST: a runner's disk holds one of these beside its lanes.
 # The seconds since the step before, kept in `steps` as what `$1` took.
 stepped() { local at; at=$(date +%s); steps="${steps:+$steps, }$1 $((at - ${step_at:-at})) s"; step_at=$at; }
+# Whether what is built here may be written over the tree: a run's own is not written over, but a copy of it.
+over_copy() { ! lays_tree || [ ! -d "$TREE/packages" ] || [ -n "${PUT_OVER:-}" ]; }
+# <verb> <word...> of this script asked over a copy of the tree, which goes with it.
+over_run() {
+  local over s; mkdir -p "$TEMP"; over=$(mktemp -d "$TEMP/over.XXXXXX")
+  over_tree "$over" env PUT_OVER=1 PATH="$PATH" AVRA_MACHINE_STORE_DIR="${AVRA_MACHINE_STORE_DIR:-$STORE}" bash "$SELF" "$@"; s=$?
+  sudo -n find "$over" -delete; return $s
+}
+# What the proof kept in <kept> came to, laid beside it for a table: nothing of <kept> is written, so a put still finds it as it was left.
+trunk_left() { # <kept>
+  if ! over_copy; then over_run trunk_left "$@"; return; fi
+  local k=$1 d=$1/table root
+  [ -x "$k/avra3" ] && [ -d "$k/store/engine3" ] || { echo "trunk-left: no proof stands at $k" >&2; return 1; }
+  root=$(root_of "$k/avra3"); [ -n "$root" ] || { echo "trunk-left: the compiler at $k names no store root" >&2; return 1; }
+  emptied "$d"; mkdir -p "$d/store"; cp -p "$k/avra3" "$d/avra3"; step_at=$(date +%s); steps=
+  STORE=$k/store SETTLED_S=$HELD_S settled "$root" "$d/store" || { echo "trunk-left: what the proof answered could not be linked" >&2; return 1; }
+  stepped linked
+  pooled_built "$d/avra3" "$d/store" "$d/scratch" put > "$d/built.log" 2>&1 || { tail -n 5 "$d/built.log" >&2; echo "trunk-left: what its root is to hold does not build at $TREE" >&2; return 1; }
+  left_alone "TMPDIR=$d/scratch" || { echo "trunk-left: a job of what was built for its root did not end in $HELD_S s" >&2; return 1; }
+  emptied "$d/scratch"; stepped "what a put holds built"; echo "$steps"
+}
 trunk_put() { # <commit> [<avra3>]
-  # it writes over the tree it is asked in: that one is its run's
-  if lays_tree && [ -d "$TREE/packages" ] && [ -z "${PUT_OVER:-}" ]; then
-    local over s; mkdir -p "$TEMP"; over=$(mktemp -d "$TEMP/over.XXXXXX")
-    over_tree "$over" env PUT_OVER=1 PATH="$PATH" AVRA_MACHINE_STORE_DIR="${AVRA_MACHINE_STORE_DIR:-$STORE}" bash "$SELF" trunk_put "$@"; s=$?
-    sudo -n find "$over" -delete; return $s
-  fi
+  if ! over_copy; then over_run trunk_put "$@"; return; fi
   local c=$1 t=$TRUNKS/$1 root w s n mb was t0 p k lost own=$STORE
   local STORE=${AVRA_MACHINE_STORE_DIR:-$STORE}
   # one that no trunk is yet stands apart while it is put, where `alone` hides nothing: a lane is given it once the trunk's head
@@ -1379,6 +1398,7 @@ case $1 in
   trunk) trunk_state "$2"; trunk_topped "$2" ;;
   trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ;;
   trunk_put) trunk_put "$2" "${3:-}" ;;
+  trunk-left | trunk_left) trunk_left "$2" ;;
   trunk-soon) trunk_soon "$2" "$3" ;;
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;
   trunk_first) trunk_first ;;
@@ -1388,6 +1408,7 @@ case $1 in
   trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" "${3:-}" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk-met) trunk_held .claim.lock "$SELF" trunk_claimed "$2" met ;;
   trunk_claimed) trunk_claimed "$2" "${3:-}" ;;
+  pooled_built) mkdir -p "$TEMP"; pooled_built "$2" "$STORE" "$TEMP/built" "$3" ;;
   linked_beside) linked_beside "$2" "$3" ;;
   linked_line) linked_line "$2" "$3" "$4" ;;
   store_anew) store_anew "$2" "$3" "$4" ;;
