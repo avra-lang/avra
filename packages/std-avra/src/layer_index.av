@@ -5,7 +5,15 @@
 use @std.engine.encoding.{Encoded}
 use @std.syntax.{SyntaxHead}
 use features.collected.expand.{gathered_types, payload_words}
-use items.{AvraFace, AvraItemKind, AvraSourceFile, AvraSurface, SELF_TYPE, avra_standing}
+use items.{
+    AvraFace,
+    AvraImport,
+    AvraItemKind,
+    AvraSourceFile,
+    AvraSurface,
+    SELF_TYPE,
+    avra_standing,
+}
 use types.{
     AvraDeclaredTypes,
     AvraLayerKey,
@@ -167,21 +175,25 @@ fn indexed(read: List<AvraOutlinedAt>) -> AvraLayerIndex {
     }
 }
 
-/// Where what the file `file` imports stands, reading as `r` reads: each name an import takes, and with a trait its
-/// impls; a name no module answers hidden, never a sibling's.
-export fn taken_index(file: AvraSourceFile, r: AvraReading) -> AvraLayerIndex {
-    let surface = r.surface(file)
-    let importing = surface.faces.filter(it.import != null)
-    let read = [AvraOutlinedAt { from: p, outline: o } for f in importing for i in [f.import!] for n in i.names.distinct() for p in [AvraFacesFrom.Taken(i.package, i.path, n, i.hygienic || (r.opens)(file, i))] for o in r.outlines(p) if o.head.name() == n || !i.names.contains(o.head.name())]
-    indexed(read).hiding(importing.flat_map(it.brings).map(surface.head))
+/// An import of a file, and the head of each name it brings there.
+@Encoded
+export type AvraImportHeads = { import: AvraImport, heads: List<SyntaxHead> }
+
+/// The imports of the file read as `s`, in order, each with the heads it brings.
+export fn import_heads(s: AvraSurface) -> List<AvraImportHeads> { [AvraImportHeads { import: f.import!, heads: f.brings.map(s.head) } for f in s.faces if f.import != null] }
+
+/// Where what the file `file`, whose imports are `imports`, takes stands, reading as `r` reads: each name an import takes, and
+/// with a trait its impls; a name no module answers hidden, never a sibling's.
+export fn taken_index(file: AvraSourceFile, imports: List<AvraImportHeads>, r: AvraReading) -> AvraLayerIndex {
+    let read = [AvraOutlinedAt { from: p, outline: o } for b in imports for i in [b.import] for n in i.names.distinct() for p in [AvraFacesFrom.Taken(i.package, i.path, n, i.hygienic || (r.opens)(file, i))] for o in r.outlines(p) if o.head.name() == n || !i.names.contains(o.head.name())]
+    indexed(read).hiding(imports.flat_map(it.heads))
 }
 
-/// Where the types the names the file `file` takes, `taken`, are written in stand, reading as `r` reads: found in their
-/// own package, to the closure.
-export fn carried_index(file: AvraSourceFile, taken: AvraLayerIndex, r: AvraReading) -> AvraLayerIndex {
-    let surface = r.surface(file)
+/// Where the types the names `imports` take, `taken`, are written in stand, reading as `r` reads: found in their own
+/// package, to the closure.
+export fn carried_index(imports: List<AvraImportHeads>, taken: AvraLayerIndex, r: AvraReading) -> AvraLayerIndex {
     reached_index(
-        [AvraWant { package: i.package, name: w } for f in surface.faces.filter(it.import != null) for i in [f.import!] for h in f.brings.map(surface.head) for w in r.words(taken.heads.get(h), h)]
+        [AvraWant { package: b.import.package, name: w } for b in imports for h in b.heads for w in r.words(taken.heads.get(h), h)]
             .concat(avra_standing().map((h) -> AvraWant { package: h.home().first(), name: h.name() })),
         r,
     )

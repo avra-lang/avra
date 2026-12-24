@@ -20,7 +20,7 @@ use @std.engine.events.{unwatched, watched}
 use @std.engine.hash.{hash}
 use @std.engine.wall.{EngineWait, EngineWaited, EngineWallShare}
 use @std.engine.wrote.{EngineWrote, EngineWritten}
-use @std.process.spent.{ProcessSpent, spent_by_now}
+use @std.process.spent.{ProcessSpent, memory_live, spent_by_now}
 use @std.test.{case_dir, Same, same}
 use @std.text.{parse_int}
 use @std.time.{Clock, ms, now_ns, sleep}
@@ -460,6 +460,23 @@ spec "a timed engine keeps each question apart, and names what was worked out ag
         e.keyed_counted(keyed("a", 1, 10, "y"))
         let done = e.work_here(0)
         done.keyed.length == 2 && done.reworked(5).length == 1 && done.shared(5)[0].inputs == 2
+    }
+    then "the most held alive is what stood as a step ended, kept once it is let go of, and a child's where that is more" {
+        let store = memory_store()
+        let e = Engine.opened(store, definitions())
+        e.timed_by_cpu()
+        let held = Cell.new([0])
+        e.step("fills", () -> held.set([i for i in 0..200000]))
+        held.set([0])
+        e.step("rests", () -> 0)
+        let most = e.work_here(0).live_octets
+        let back = EngineWorkDone.from_saved(e.work_here(0).saved())!
+        let child = hash("a child".bytes())
+        store.name(child, store.kept((back with { live_octets: most * 2 }).saved()))
+        let _ = e.work_joined(child)
+        most - memory_live() > 1000000 &&
+            back.live_octets == most &&
+            e.work_here(0).live_octets == most * 2
     }
     then "a record read back names its reworked and shared questions, and no other" {
         let e = Engine.opened(memory_store(), definitions())

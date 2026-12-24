@@ -18,7 +18,7 @@ use @std.text.{text_before}
 use avra.{parsed, parsed_with}
 use avra_text.{grammars_declared}
 use declarations.{AvraRefusal, declared_name}
-use imports.{ITSELF, modules_of, paired, refusal_at, said_of}
+use imports.{ITSELF, modules_of, refusal_at, said_of}
 use features.annotations.marks.{
     AvraMarkedMethod,
     DERIVE,
@@ -656,25 +656,14 @@ fn code_together(calls: List<AvraToolCall>) {
 fn companion_clashes(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> { p.clashes_in(file) }
 
 impl AvraPackage {
-    /// The modules the written file `file` of this package reads: its own, its directory's, and each it imports. Asked of
-    /// the file alone, so an edit that moves no import moves none of them.
-    @question
-    fn modules_read(file: AvraSourceFile) -> List<AvraModulePath> {
-        let root = self.source_root()
-        modules_of(file.path(), root)
-            .map((m) -> module_named(self.name, m))
-            .concat([self.home_of(i!) for f in self.head(file) for i in [f.import] if i != null])
-            .distinct_by(it.key())
-    }
-
-    /// The modules what the generators of this package's companions make may name: every module of each such generator's
+    /// The modules what the generators of this package's companions make may name: every directory of each such generator's
     /// package, which a companion borrows from whole. Told from its library files' asks alone, so no generator runs; one
     /// answer a package, however many of its modules a reach meets.
     @question
     fn companion_reach() -> List<AvraModulePath> {
         let theirs = [g!.package for f in self.written_in(AvraPart.Package) for c in self.made_companions(f) for g in [generators_of(c)] if g != null]
-        [module_named(p, n) for p in theirs.distinct() for s in [AvraPackage { name: p }.listing()] for at in s.paths for n in modules_of(at, s.root)]
-            .distinct_by(it.key())
+        [module_named(p, modules_of(at, s.root).last() ?? "") for p in theirs.distinct() for s in [AvraPackage { name: p }.listing()] for at in s.paths]
+            .distinct()
     }
 
     /// Each `use` the companion `file` writes of a package neither its generator's package nor its
@@ -694,7 +683,7 @@ impl AvraPackage {
     /// program.
     @question
     fn tooled_files(parts: List<AvraPart>) -> List<AvraToolFile> {
-        let compiled = [AvraToolFile { file: AvraPackageFile { package: r.package, file: f }, tools: [m] } for p in self.reached_written(parts) for m in AvraPackage { name: p }.generator_modules() for r in m.tool_modules() for f in r.files()]
+        let compiled = [AvraToolFile { file: f, tools: [m] } for p in self.reached_written(parts) for m in AvraPackage { name: p }.generator_modules() for f in m.tool_files()]
         compiled
             .grouped_by(it.file.shown())
             .values()
@@ -715,7 +704,7 @@ impl AvraPackage {
         let suspects = [s for p in self.reached_written(parts) for s in AvraPackage { name: p }.companions_suspect(self.parts_for(p, parts))]
         if suspects.is_empty() { return [] }
         let tooled = self.tooled_files(parts)
-        [s.said for s in suspects for t in tooled if t.file == s.origin && t.tools.any((m) -> !m.tool_modules().any(it.package == s.package))]
+        [s.said for s in suspects for t in tooled if t.file == s.origin && t.tools.any((m) -> !m.tool_packages().any(it.name == s.package))]
     }
 
     /// Each `use` a companion of this package writes beyond its own context's imports, placed, beside the package it
@@ -954,9 +943,7 @@ impl AvraPackage {
     /// absent is visible nowhere there.
     @question
     fn settle_types(file: AvraSourceFile) -> List<AvraTypePlace> {
-        mut seen: Map<string, AvraSited> = {}
-        for f in self.module_files(module_of(file.path(), self.source_root())) { for n, t in self.types_brought(f) { seen.set(n, t) } }
-        for n, t in self.types_seen(file) { seen.set(n, t) }
+        let seen = self.types_about(file)
         let text_of = (n: string) -> seen.get(n) ?? self.type_read(part_of(file.path()), n)
         [t!.place()! for n in walked(seen.keys(), (n) -> named_types(text_of(n)?.text ?? "")).keys() for t in [text_of(n)] if t != null]
     }
@@ -966,7 +953,7 @@ impl AvraPackage {
     @question
     @whole("a const's tool is handed all a file sees, and two files' are held side by side")
     fn types_seen(file: AvraSourceFile) -> Map<string, AvraSited> {
-        let own = (f: AvraSourceFile) -> paired(f, self.sources()).map(self.types_written)
+        let own = (f: AvraSourceFile) -> self.paired_with(f).map(self.types_written)
         let beside = self
             .module_files(module_of(file.path(), self.source_root()))
             .filter(it != file.origin())
@@ -1011,7 +998,7 @@ impl AvraPackage {
         let p = AvraPackage { name: i.package ?? self.name }
         p
             .module_files(i.path.join("."))
-            .flat_map((f) -> paired(f, p.sources()).drop(1))
+            .flat_map((f) -> p.paired_with(f).drop(1))
             .find_map((f) -> p.type_written(f, name))
     }
 

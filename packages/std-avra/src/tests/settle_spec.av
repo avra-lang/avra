@@ -3,6 +3,7 @@
 use @std.engine.engine.{Engine, answers_read, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
+use @std.engine.moved.{moved_since}
 use @std.engine.store.{EngineStore, memory_store}
 use @std.test.{all_of, same}
 use features.annotations.generated.{
@@ -84,7 +85,19 @@ fn settled(
     lib: string = FAR_LIB,
     manifest: string = "",
 ) -> string {
-    ctx engine = Engine.opened(store, definitions())
+    settled_in(Engine.opened(store, definitions()), t, names, text, lib, manifest)
+}
+
+/// That, in the engine `e`.
+fn settled_in(
+    e: Engine,
+    t: Told,
+    names: List<string>,
+    text: string,
+    lib: string = FAR_LIB,
+    manifest: string = "",
+) -> string {
+    ctx engine = e
     ctx generating = t.runner()
     let at = (package: string, path: string, held: string) -> ctx.engine
         .buffered(EnginePlace.Package(package).at(path), held)
@@ -427,6 +440,22 @@ spec "a const that reads a declaration of the program" {
         }
         then "its own value does" { same(runs_over(PLAIN, [PLAIN.replace("looked(1)", "looked(2)")]), "1 1") }
         then "a fn handed on as a value does" { same(runs_over(HANDED, [HANDED.replace("n + 1", "n + 2")]), "1 1") }
+        then "a value that comes out as it was is not read back" {
+            let e = Engine.opened(memory_store(), definitions())
+            e.timed_by_cpu()
+            let t = told_tool()
+            let first = settled_in(e, t, ["C"], HANDED)
+            let before = e.work_here(0).moved
+            let again = settled_in(e, t, ["C"], HANDED.replace("n + 1", "n + 2"))
+            let named = (of: string) -> of.split(".").last()!
+            let worked = moved_since(e.work_here(0).moved, before)
+                .filter((m) -> m.worked > 0 && ["code_told", "settled"].contains(named(m.of)))
+                .map((m) -> "${named(m.of)} by ${named(m.by)}")
+            same(
+                "${first} ${again} | ${t.runs.get().length} runs | ${worked.join(", ")}",
+                "7 7 | 2 runs | code_told by code_beneath",
+            )
+        }
         then "a method a `dyn` value calls does" { same(runs_over(DYN, [DYN.replace("self.n + 1", "self.n + 2")]), "1 1") }
         then "a fn of a dependency does, and one beside it does not" {
             same(

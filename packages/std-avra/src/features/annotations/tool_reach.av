@@ -34,7 +34,7 @@ use items.{
 use cuts.{names_in_order}
 use names.{names_in}
 use package.{AvraItemName, AvraPackage, AvraPart, tool_site_name}
-use walks.{walked, walked_by}
+use walks.{walked}
 
 /// A fn a file declares, free or a method, by its name, and whether another package may name it.
 @Encoded
@@ -223,22 +223,51 @@ fn tool_face_names(face: AvraFace) -> List<string> {
     out.distinct()
 }
 
-/// Every step `start` leads to, each once. What a module's items lead to is the module's to say, for all of them a round
-/// comes to at once: a walk reads an answer a module, never one an item.
+/// Every step `start` leads to, each once, what the companions of each package it comes to may borrow from among them. What a
+/// module's items lead to is the module's to say, for all of them a round comes to at once: a walk reads an answer a module,
+/// never one an item, and none of an item of a module it takes whole.
 fn tool_walked(start: List<AvraToolStep>) -> List<AvraToolStep> {
     mut seen: Map<AvraToolStep, bool> = {}
+    mut whole: Map<AvraModulePath, bool> = {}
+    mut met: Map<string, bool> = {}
     mut fresh = start
     while !fresh.is_empty() {
         let found: Cell<List<AvraToolStep>> = Cell.new([])
-        for steps in fresh.grouped_by(it.asked_of()?.key() ?? "").values() {
+        for s in fresh {
+            seen.set(s, true)
+            if s.taken_whole() { whole.set(s.module(), true) }
+        }
+        for p in fresh.map(it.module().package).distinct() {
+            if met.has(p) { continue }
+            met.set(p, true)
+            for m in (AvraPackage { name: p }).companion_reach() { found.push(AvraToolStep.Whole(m)) }
+        }
+        for steps in fresh
+            .filter((s) -> s.stands(whole))
+            .grouped_by(it.asked_of()?.key() ?? "")
+            .values() {
             let module = steps[0].asked_of()
             let led = if module == null { steps.flat_map(it.next()) } else { module!.tool_led(steps) }
-            for s in steps { seen.set(s, true) }
             for s in led { if module != null && s.asked_of() == module { seen.set(s, true) } else { found.push(s) } }
         }
-        fresh = found.get().distinct().filter((s) -> !seen.has(s))
+        fresh = found.get().distinct().filter((s) -> !seen.has(s) && s.stands(whole))
     }
-    seen.keys()
+    seen.keys().filter((s) -> s.stands(whole))
+}
+
+/// The steps `steps`, each into a module that is a file's own made its directory, taken whole: an item a tool reaches takes the
+/// directory its file stands in with it.
+fn tool_homed(steps: List<AvraToolStep>) -> List<AvraToolStep> {
+    steps
+        .grouped_by(it.module())
+        .entries()
+        .flat_map(
+            (e) -> {
+                let home = e.key.tool_home()
+                if home == e.key { e.value } else { [AvraToolStep.Whole(home)] }
+            },
+        )
+        .distinct()
 }
 
 impl AvraImport {
@@ -251,20 +280,23 @@ impl AvraImport {
 }
 
 impl AvraToolStep {
-    /// The steps it leads to: a module taken whole, to its imports, the directories its files stand in and what they name of
-    /// the prelude; an item, to all it leads to within its module.
+    /// The steps it leads to: a module read, to its imports; an item, to all it leads to within its module.
     fn next() -> List<AvraToolStep> {
         match self {
             .Read(m) -> m.tool_imports(),
-            .Whole(m) -> [AvraToolStep.Read(m)]
-                .concat(
-                    m
-                        .files()
-                        .flat_map((f) -> m.tool_directory(f).concat(tool_prelude_reads(m.package, f))),
-                ),
+            .Whole(m) -> m.tool_led_whole(),
             .Named(m, _) or .Item(m, _) -> m.tool_led([self]),
         }
     }
+
+    /// The module it is a step into.
+    fn module() -> AvraModulePath { match self { .Read(m) or .Whole(m) or .Named(m, _) or .Item(m, _) -> m } }
+
+    /// Whether it takes its module whole.
+    fn taken_whole() -> bool { self is .Whole(_) }
+
+    /// Whether it says more than that the modules `whole` are taken whole.
+    fn stands(whole: Map<AvraModulePath, bool>) -> bool { self.taken_whole() || !whole.has(self.module()) }
 
     /// The module it asks an item of; none where it reads the module or takes it whole.
     fn asked_of() -> AvraModulePath? {
@@ -398,19 +430,12 @@ fn tool_parts_print(parts: List<AvraToolPart>) -> EngineHash {
 }
 
 impl AvraModulePath {
-    /// THE REACH OF A TOOL calling a generator of this module: this module, each root a tool's own program imports, and
-    /// every module their written files read in turn, the companions' reach among them — a companion is compiled into
-    /// the tool too. Told from the files and their asks alone, so no generator runs to tell it: what the tool is built
-    /// from, named once for its sources and its C.
-    @question
-    fn tool_modules() -> List<AvraModulePath> {
-        walked_by(
-            [self].concat(tool_reads().map(root_module)),
-            (m) -> m.key(),
-            (m) -> [n for f in m.files() for n in m.owner().modules_read(f)]
-                .concat(m.owner().companion_reach()),
-        )
-    }
+    /// The packages the reach of a tool calling a generator of this module stands in, each once: what the tool is built from,
+    /// named once for its sources and its C. Told from the files and their asks alone, so no generator runs to tell it.
+    fn tool_packages() -> List<AvraPackage> { self.tool_files().map(it.package).distinct().map((p) -> AvraPackage { name: p }) }
+
+    /// The files the tool reads of them.
+    fn tool_files() -> List<AvraPackageFile> { self.tool_parts().map(it.file) }
 
     /// What the declarations the tool's program can reach hold, as one print: an edit to an item no reached item names moves nothing.
     @question
@@ -451,7 +476,6 @@ impl AvraModulePath {
     /// takes by import moves none of it.
     @question
     fn tool_parts() -> List<AvraToolPart> {
-        let companions = [AvraToolStep.Whole(c) for m in self.tool_modules() for c in m.owner().companion_reach()]
         let own = [s for i in read_tree(parsed(calls_program([]))).items for u in [i.face.import] if u != null for s in u!.tool_steps("")]
         let start = [AvraToolStep.Whole(self), AvraToolStep.Read(root_module(PRELUDE))]
         let verbs = AvraPackage { name: PRELUDE }
@@ -464,12 +488,12 @@ impl AvraModulePath {
             .concat(ANSWERING)
             .map((n) -> AvraToolStep.Named(root_module(META), n))
         tool_walked(
-            start
-                .concat(companions)
-                .concat(own)
-                .concat(lowered)
-                .concat(verbs.flat_map((f) -> tool_prelude_reads(PRELUDE, f)))
-                .distinct(),
+            tool_homed(
+                start
+                    .concat(own)
+                    .concat(lowered)
+                    .concat(verbs.flat_map((f) -> tool_prelude_reads(PRELUDE, f))),
+            ),
         )
             .flat_map((s) -> s.takes())
             .concat(verbs.map((f) -> root_module(PRELUDE).tool_part(f, null)))
@@ -509,7 +533,28 @@ impl AvraModulePath {
     /// What its files' imports want.
     @question
     fn tool_imports() -> List<AvraToolStep> {
-        [s for f in self.files() for i in tool_file_faces(self.package, f) for u in [i.import] if u != null for s in u!.tool_steps(self.package)]
+        tool_homed(
+            [s for f in self.files() for i in tool_file_faces(self.package, f) for u in [i.import] if u != null for s in u!.tool_steps(self.package)],
+        )
+    }
+
+    /// What it leads to, taken whole: what its files import, the directories they stand in, and what they name of the prelude.
+    @question
+    fn tool_led_whole() -> List<AvraToolStep> {
+        self
+            .tool_imports()
+            .concat(
+                self
+                    .files()
+                    .flat_map((f) -> self.tool_directory(f).concat(tool_prelude_reads(self.package, f))),
+            )
+            .distinct()
+    }
+
+    /// The directory every file of it stands in, where that is another module: it is a file's own. Itself where it is none's.
+    fn tool_home() -> AvraModulePath {
+        let homes = self.files().map((f) -> self.directory_of(f)).distinct()
+        if homes.length == 1 { homes[0] } else { self }
     }
 
     /// Where its items answering to each name stand.
@@ -549,12 +594,12 @@ impl AvraModulePath {
 
     /// The directory its file `file` stands in, whole, where that is another module.
     fn tool_directory(file: AvraSourceFile) -> List<AvraToolStep> {
-        let directory = module_named(
-            self.package,
-            modules_of(file.path(), self.owner().source_root()).last() ?? "",
-        )
+        let directory = self.directory_of(file)
         if directory == self { [] } else { [AvraToolStep.Whole(directory)] }
     }
+
+    /// The module of the directory its file `file` stands in.
+    fn directory_of(file: AvraSourceFile) -> AvraModulePath { module_named(self.package, modules_of(file.path(), self.owner().source_root()).last() ?? "") }
 
     /// What of its file `file` the items `items` are.
     fn tool_part(file: AvraSourceFile, items: List<AvraItemName>?) -> AvraToolPart { AvraToolPart { file: AvraPackageFile { package: self.package, file: file }, items: items } }
@@ -563,18 +608,14 @@ impl AvraModulePath {
     /// answer and its refusal rest on beside its code.
     @question
     fn tool_c() -> string {
-        c_linked(self.tool_modules().map(it.package).distinct()).spelled()
+        c_linked(self.tool_packages().map(it.name)).spelled()
     }
 
     /// What a tool's build reads, as one print: each written file it may read, and the manifest of each package they stand
     /// in — what a refusal of its source rests on.
     @question
     fn tool_source() -> string {
-        let manifests = self
-            .tool_modules()
-            .map(it.package)
-            .distinct()
-            .map((p) -> AvraPackage { name: p }.manifest_print())
+        let manifests = self.tool_packages().map(it.manifest_print())
         hash([self.tool_print()].concat(manifests).join("\n").bytes()).spelled()
     }
 
