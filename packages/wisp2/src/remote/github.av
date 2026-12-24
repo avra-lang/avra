@@ -1,7 +1,7 @@
 //! THE RUNNERS ARE GITHUB'S: a ref `warm/<name>` starts one, and stands for as long as it does, so only one client can start it.
 //! Starting, ending and listing runners uses git's own protocol; GitHub's API is asked only for a name's runs in flight
 //! before a start, when a name is let go, and for the published release's identity on a save.
-use @std.io.{env, renamed, text_at, write_text}
+use @std.io.{env, exists, renamed, text_at, write_text}
 use @std.json.codec.{json}
 use @std.path.{joined_path}
 use @std.process.{Command}
@@ -10,11 +10,41 @@ use @std.time.{ms, now_ns, secs, sleep, wall_secs}
 use commands.children.{bounded}
 use commands.steps.{git_told, printed, run_of}
 use remote.pull.{queue_root}
+use runs.workload.{WispPath}
 
 /// The repository whose runners are held, and the branch whose files one starts with.
 const OWNER = "avra-lang"
 const REPOSITORY = "avra"
 export const HOST_BRANCH = "warm-runner"
+
+/// The key that alone may write the runners' branches, in the home of the machine that holds it.
+const WRITER: WispPath = ".avra/warm/writer"
+
+/// git's words that push `ref` of the repository at `root` to a branch of the runners', under `options`: by the key at `writer`,
+/// to the repository as that key names it, and by the origin's own way in where no key stands.
+export fn writer_words(root: WispPath, writer: WispPath, options: List<string>, ref: string) -> List<
+    string,
+> {
+    if writer.is_empty() { return ["-C", root, "push", "-q", ..options, "origin", ref] }
+    let ssh = "core.sshCommand=ssh -F /dev/null -i '${writer}' -o IdentitiesOnly=yes -o BatchMode=yes"
+    [
+        "-C",
+        root,
+        "-c",
+        ssh,
+        "push",
+        "-q",
+        ..options,
+        "git@github.com:${OWNER}/${REPOSITORY}.git",
+        ref,
+    ]
+}
+
+/// That push, by the key where this machine holds it.
+export fn writer_push(root: WispPath, options: List<string>, ref: string) -> Result<Command, string> {
+    let writer = joined_path(env("HOME") ?? "", WRITER)
+    run_of("git", writer_words(root, if exists(writer) { writer } else { "" }, options, ref))
+}
 
 /// What a runner is called: one stands under a name at a time.
 export type RemoteName = string
@@ -280,11 +310,7 @@ impl RemoteName {
         let fetched = self.fetched_start(root, starts)?
         RemoteStanding.moved()
         let lease = "--force-with-lease=refs/heads/warm/${self.of}:"
-        let pushing = run_of(
-            "git",
-            ["-C", root, "push", "-q", lease, "origin", "${fetched}:refs/heads/warm/${self.of}"],
-        )?
-        match printed(pushing) {
+        match printed(writer_push(root, [lease], "${fetched}:refs/heads/warm/${self.of}")?) {
             .Ok(_) -> {
                 let at = runs_file() catch { "" }
                 if !at.is_empty() { let _ = write_text(at, "0\n") }

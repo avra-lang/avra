@@ -25,6 +25,7 @@
 #                                       links to what the pool laid of the trunk.
 #                                       An own store holds every package's `.avra-cache` too: the lane's are set by meanwhile
 #   leave <lane> <token>                the place held under <token> given up, and no other
+#   place-lines                         a line for each place given and let go here, and each run begun and ended: when, which lane, its token
 #   promise <lane> <seconds>            the next place here <lane>'s, whoever asks before it, `Full` where it is another's; what runs goes on, and
 #                                       it is over as <lane> has its place, or the time is; 0 gives it up
 #   took <run>                          how many MB of the disk it filled at its fullest
@@ -1193,20 +1194,22 @@ held() {
     [ $((now - at)) -gt $KEPT ] || echo "$ll $rr $lt $lt"
   done
 }
+# A line kept of what became of a place: when, what, and whose. One given and never begun nor let go of ran out after KEPT seconds.
+placed_so() { echo "$(date +%T) $*" >> "$W/places.log"; }
 # The place of <lane> held from now under <token>, or the lane's own place given up where that is `-`.
 kept() { if [ "$3" = - ]; then given_up "$1"; else mkdir -p "$W/claims/$1"; echo "$1 $2 $3 $(date +%s)" > "$W/claims/$1/$3"; fi; }
 # The lane's own place given up, keeping each sibling worker's `-<n>` token.
 given_up() {
   for f in "$W"/claims/"$1"/*; do
-    [ ! -f "$f" ] || { printf '%s\n' "${f##*/}" | grep -Eq -- '-[0-9]+$' || rm -f "$f"; }
+    [ ! -f "$f" ] || { printf '%s\n' "${f##*/}" | grep -Eq -- '-[0-9]+$' || unclaimed "$1" "${f##*/}"; }
   done
   rmdir "$W/claims/$1" 2>/dev/null || :
   return 0
 }
 # The place of <lane> under <token> gone, and no other.
-unclaimed() { rm -f "$W/claims/$1/$2"; rmdir "$W/claims/$1" 2>/dev/null || :; return 0; }
+unclaimed() { [ ! -f "$W/claims/$1/$2" ] || { rm -f "$W/claims/$1/$2"; placed_so let go "$1" "$2"; }; rmdir "$W/claims/$1" 2>/dev/null || :; return 0; }
 # Every place of <lane> gone.
-cleared() { find "$W/claims/$1" -delete 2>/dev/null; return 0; }
+cleared() { local f; for f in "$W/claims/$1"/*; do unclaimed "$1" "${f##*/}"; done; }
 # One client at a time decides who has a place: the lock is the kernel's, so it is let go of however its holder ends.
 claimed() { perl -MFcntl=:flock -e '$^F = 9; open my $f, ">>", shift or die; flock $f, LOCK_EX; exec "bash", @ARGV' "$W/deciding.lock" "$0" place "$@"; }
 # Whether the places on stdin, as `held` says them, leave <lane> none in a <room>: those of other lanes, counted.
@@ -1239,6 +1242,7 @@ placed() { # <lane> <token> <room>
   [ "$left" -ge "$need" ] || { echo "runner life short: ${left} s left, needs ${need} s" >&2; said Full; return 1; }
   [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed "$1"; [ "$(free_mb)" -ge "$FLOOR" ]; } || { echo "runner disk full: $(free_mb) MB free, needs ${FLOOR} MB" >&2; said Full; return 1; }
   [ "$(promised)" != "$1" ] || promise "$1" 0 > /dev/null
+  held | awk -v l="$1" -v t="$2" '$1 == l && $4 == t { f = 1 } END { exit !f }' || placed_so given "$1" "$2" "$3"
   kept "$1" "$3" "$2"
 }
 # Whether a run of <lane> may begin: its place taken anew, since one that no run stood on in KEPT seconds ran out and may be
@@ -1403,7 +1407,7 @@ exit \$s
 B
     # what the lane's runs before this made was asked for as they ended
     find "$W/runs" -path "*/$2-*/files.tar" -delete
-    echo "$2 $5 $7 ${8:-shared}" > "$W/live/$3"; kept "$2" "$5" "$7"
+    echo "$2 $5 $7 ${8:-shared}" > "$W/live/$3"; kept "$2" "$5" "$7"; placed_so begun "$2" "$7" "$3"
     set -m; bash "$0" body "$3" "$5" "$2" "$7" > /dev/null 2>&1 < /dev/null & echo $! > "$r/pid.next"; mv "$r/pid.next" "$r/pid"
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
@@ -1415,7 +1419,7 @@ B
     if lays_tree; then at_tree "$LANES/$4" systemd-run --quiet --scope --collect --unit="$(unit_of "$2")" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
     echo $? > "$r/status.next"; kill "$looks"; free_mb >> "$r/free"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2"; c=$?
     [ $c = 0 ] || echo fault > "$r/fault"; [ $c != 3 ] || { unsent_told "it went as the run stood" >> "$r/err"; echo 2 > "$r/status.next"; }; mv "$r/status.next" "$r/status"
-    [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; touch "$W/used"; stores_seen ;;
+    [ "$5" = - ] || kept "$4" "$3" "$5"; placed_so ended "$4" "$5" "$2"; mv "$W/live/$2" "$W/last"; touch "$W/used"; stores_seen ;;
   follow) r=$W/runs/$2; begun "$2"
     # looked at often while it speaks or is young, less often as it falls quiet; whether it ended is asked before what it said
     n=$4; w=2; while :; do
@@ -1429,12 +1433,13 @@ B
   files) cat "$W/runs/$2/files.tar" ;;
   ended) r=$W/runs/$2; if [ -f "$r/status" ]; then echo "{\"tag\":\"Ended\",\"status\":$(cat "$r/status")}"; elif [ -s "$r/pid" ] && kill -0 "$(cat "$r/pid")" 2>/dev/null; then said Running; else said Never; fi ;;
   leave) unclaimed "$2" "$3" ;;
+  place-lines) cat "$W/places.log" 2>/dev/null ;;
   promise) with_lock "$W/deciding.lock" "$SELF" promise_held "$2" "$3" ;;
   promise_held) promise "$2" "$3" ;;
   took) awk 'NR == 1 { a = l = $1 } $1 < l { l = $1 } END { if (NR) print a - l }' "$W/runs/$2/free" ;;
   cancel | cancel-named) l=$2; shift 2
     [ $# -gt 0 ] || cleared "$l"
-    for n; do find "$W/claims/$l" \( -name "$n" -o -name "$n-*" \) -delete 2>/dev/null; done
+    for n; do for f in "$W/claims/$l/$n" "$W/claims/$l/$n"-*; do unclaimed "$l" "${f##*/}"; done; done
     # each is told to stop before the first is ended, whose end lets the next begin
     theirs=$(unended | while read -r r by _ t _; do ! is_called "$r" "$by" "$t" "$l" "$@" || { : > "$W/runs/$r/stopped"; echo "$r"; }; done)
     for r in $theirs; do ended "$r"; echo "$r"; done ;;
