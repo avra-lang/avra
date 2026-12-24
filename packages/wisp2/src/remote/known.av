@@ -1,0 +1,436 @@
+//! WHAT IS KNOWN OF A TREE BEFORE A ROUND ASKS: the runs kept of it and of the trunk it stands on, and the trunk's own round where none are.
+use @std.io.{exists, list_dir, text_at, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.test.{HostKind}
+use @std.time.{now_ns}
+use commands.steps.{git_said, git_said_over}
+use remote.compiler_key.{names_in}
+use remote.job.{RemoteEars, RemoteJob}
+use remote.package_tests.{RemotePackage, SpecJudge}
+use remote.round.{JUDGED_FILE, RUNNERS_HOST, RemoteRound, sidecar_name}
+use remote.round_words.{missed_words}
+use remote.runner.{Runner}
+use remote.spec_key.{LLVM_SAID, KeptBy, SpecLook, VERDICTS, found_by, green_line, places_of}
+use remote.spec_verdict.{is_verdict, said_at, stands_anew}
+use remote.tree.{RUN_LOGS, RemoteTree, sent_at_all}
+use remote.trunk.{TRUNK}
+use remote.wire.{RemoteToken}
+use runs.commit.{WispCommit, WispTree, compiler_kept_path}
+use runs.unkept.{added_or_told, kept_or_told}
+use runs.verdict.{SpecLog, SpecRun, joined, runs_in, said_of, together, untold, without, worse}
+
+/// The path of the trunk's stored compiler of `trunk` on a runner: built there once per sha by the official store.
+export fn trunk_stored_path(trunk: WispCommit) -> string { compiler_kept_path(trunk) }
+
+impl RemoteRound {
+    /// What the compiler that judged this round is, by its logs: one identity across runners, none where none said.
+    fn compiler_identity() -> Result<string, string> {
+        let seen = self.judges.get().values().distinct()
+        if seen.is_empty() {
+            return .Err(
+                "no compiler identity was written by any run, so the trunk's own cannot be keyed",
+            )
+        }
+        if seen.length > 1 {
+            return .Err(
+                "judged by more than one compiler: ${[k + " " + v for k, v in self.judges.get()].join(", ")}",
+            )
+        }
+        .Ok(seen[0])
+    }
+
+    /// The judge a trunk baseline of this round holds: avra3 where this round only compiles, since a compile is avra3's
+    /// work whatever judges the package's specs.
+    fn baseline_judge() -> SpecJudge { if self.compile_only { .Avra3 } else { self.judge } }
+
+    /// The compiler identity the trunk's own run is judged by, from one runner before its kept log is chosen.
+    fn trunk_compiler(trunk: WispCommit) -> Result<string, string> {
+        let probe = self with { files: [], token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "" }
+        let runner = probe.acquire()?
+        let found = probe.probed(trunk, runner)
+        runner.left(self.lane.id, probe.token)
+        kept_compiler(found?)
+    }
+
+    /// The sidecar identity a probe run of `trunk` on `runner` writes, none where the runner went. avra3's compiler is
+    /// the trunk's stored compiler of that commit, built there once per sha.
+    fn probed(trunk: WispCommit, runner: Runner) -> Result<string?, string> {
+        let judge = self.baseline_judge()
+        if judge is .Avra3 {
+            let state = (runner.trunk_asked(trunk)?).head
+            if state is .Missing {
+                let _ = runner.trunk_begun(trunk)?
+                return .Err(
+                    "the trunk's compiler of ${trunk.short()} is being built on ${runner.name.of}; run again when it stands",
+                )
+            }
+            let why = match state {
+                .Stands -> "",
+                .Missing or .Building or .Put -> "the trunk's compiler of ${trunk.short()} is being built on ${runner.name.of}; run again when it stands",
+                .Failed(log) -> "the trunk's compiler of ${trunk.short()} did not build on ${runner.name.of} (${log})",
+                .Unknown -> "${runner.name.of} predates the trunk's compiler store",
+            }
+            if !why.is_empty() { return .Err(why) }
+        }
+        let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: self.store }
+        let sidecar = sidecar_name(job.id.of)
+        let command = match judge {
+            .Avra2 -> "sha256sum \"\$(command -v avra2)\" | cut -c1-12 > \"${sidecar}\"",
+            .Avra3 -> "sha256sum \"${trunk_stored_path(trunk)}\" | cut -c1-12 > \"${sidecar}\"",
+        }
+        if job.ran(".", command, self.room, RemoteEars.Log)? == null { return .Ok(null) }
+        .Ok(job.sidecar(sidecar))
+    }
+
+    /// A round of the trunk `trunk`'s own sources over those of `asked` it has, for judging this package's files beside it.
+    fn trunk_round(trunk: WispCommit, asked: List<string>) -> Result<RemoteRound, string> {
+        let files = (self.package.tests_at(trunk, self.lane.root)?)
+            .filter((f) -> asked.contains(f.file.of))
+        let judge = self.baseline_judge()
+        .Ok(
+            self with { files: files, token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "", judge: judge, by: if judge is .Avra3 { trunk_stored_path(trunk) } else { "" }, compile_only: self.compile_only },
+        )
+    }
+
+    /// What a landing's round came to over this very tree told as this one's own, whatever a key leaves out of it: every file that was
+    /// green, and one that was red where the trunk's own run excuses it. Any other red is asked again. How many files those are.
+    fn told_of_tree() -> int {
+        let tree? = tree_stood_on(self.lane.root) else { return 0 }
+        let main = main_checkout(self.lane.root) catch _ -> { return 0 }
+        let kept = (tree: WispTree, landings: bool) -> trunk_known(
+            main,
+            tree,
+            self.baseline_judge(),
+            RUNNERS_HOST,
+            self.package,
+            self.compile_only,
+            landings,
+        )
+        let trunk = self.trunk_tree()
+        let excused = if trunk == null { [] } else { kept(trunk!, false) }
+        let held = kept(tree, true)
+            .filter((r) -> self.files.any(it.file.of == r.file) && worse(excused, [r]).is_empty())
+        for i, r in held {
+            let log = "${known_dir(self.package, self.compile_only)}/tree-${i}"
+            let _ = kept_or_told(
+                joined_path(self.lane.root, "${log}/${JUDGED_FILE}"),
+                said_of(SpecLog(text_at(r.log) ?? ""), r.file).of,
+            )
+            self.done.push(r with { log: log })
+        }
+        if !held.is_empty() {
+            println(
+                "    ${self.package.of}: ${held.length} of ${self.files.length} file(s)${if self.compile_only { " compiled" } else { "" }} over this very tree before, so they are not run again",
+            )
+        }
+        held.length
+    }
+
+    /// Every file told that this very tree answered before, and any other that was green over all its run finds, so no runner is asked
+    /// for it; the rest is asked. How many files are told. One in `looked_at` of the green is put off as well, to be looked at again
+    /// once the trunk has moved. A round of such looks is told of none.
+    fn known_told() -> int {
+        if !self.keeps || self.over != null { return 0 }
+        let kept = self.keyed() catch why -> {
+            println(
+                "    ${self.package.of}: every file runs, since what it reads has no key: ${why}",
+            )
+            return 0
+        }
+        self.kept_by.set(kept)
+        if self.line.looks.has(self.package.of) { return 0 }
+        let before = self.told_of_tree()
+        let answers = kept.answers()
+        let greens = answers.agreed()
+        for s in answers.split() {
+            println(
+                "    !! TWO IMAGES, TWO VERDICTS: ${self.package.of} ${s}, over all it reads: it runs again",
+            )
+        }
+        let told = self.done.get().map(it.file)
+        let green = self.files.map(it.file.of).filter((f) -> greens.has(f))
+        let again = green.filter((f) -> kept.looks_again(f, self.looked_at))
+        let held = green.filter((f) -> !told.contains(f))
+        for i, file in held {
+            let log = "${known_dir(self.package, self.compile_only)}/${i}"
+            let said = SpecLog(
+                "0 failed, ${greens.get(file) ?? 0} passed in ${self.package.of}, over all it reads before\n",
+            )
+            let _ = kept_or_told(joined_path(self.lane.root, "${log}/${JUDGED_FILE}"), said.of)
+            self.done.push(said.run_of(file, said.verdict(0), log) with { host: RUNNERS_HOST })
+        }
+        if !held.is_empty() {
+            println(
+                "    ${self.package.of}: ${held.length} of ${self.files.length} file(s)${if self.compile_only { " compiled" } else { "" }} over all they read before, so they are not run again",
+            )
+        }
+        if !again.is_empty() {
+            let off = self.line.put_off
+            off
+                .set(
+                    off
+                        .get()
+                        .concat([SpecLook { package: self.package.of, file: f } for f in again]),
+                )
+            println(
+                "    ${self.package.of}: green before, and looked at again once the trunk has moved, as one in ${self.looked_at} is: ${again.join(" ")}",
+            )
+        }
+        before + held.length
+    }
+
+    /// What the verdicts of this package are kept by, in the main checkout for every tree, as this one stands now.
+    fn keyed() -> Result<KeptBy, string> {
+        // avra2 is no tree's own, so nothing would say which judged
+        if self.baseline_judge() is .Avra2 { fail "avra2 judges it, which is not the tree's own" }
+        let files = RemoteTree { lane: self.lane }.files()?
+        .Ok(
+            KeptBy {
+                dir: joined_path(main_checkout(self.lane.root)?, "${VERDICTS}/${self.package.of}"),
+                found: found_by(self.package.dir(), places_of(files), names_in(self.lane.root, files)?),
+                files: files,
+                by: [
+                    self.compiler_key()?,
+                    trunk_judge_word(self.baseline_judge(), self.compile_only),
+                    RUNNERS_HOST.word(),
+                ],
+            },
+        )
+    }
+
+    /// `run`, told by a runner of `image`, written down where it is green with all its key leaves out hidden from it (`apart` 1). One
+    /// that needed what was hidden is named, and one that was green over the same and is red lets go of all that were.
+    fn green_kept(run: SpecRun, apart: int, image: string, missed: string = "", llvm: string = "") {
+        let kept? = self.kept_by.get() else { return }
+        if image.is_empty() || run.host != RUNNERS_HOST { return }
+        kept.says_image(image)
+        kept.says(LLVM_SAID, llvm)
+        if run.verdict.is_green() {
+            if apart == 1 { let _ = added_or_told(kept.at(image), green_line(run.file, run.verdict.passed())) }
+            if apart == 2 {
+                println(
+                    "    ${self.package.of} ${run.file}: green only with what its key leaves out, or the network, so it runs every time${if self.missed.get() { "" } else { missed_words(missed) }}",
+                )
+                self.missed.set(true)
+                self.line.twice.set(self.line.twice.get() + 1)
+            }
+        } else if run.verdict.failed() > 0 {
+            let green = kept.hears_red(run.file, image)
+            if !green.is_empty() {
+                println(
+                    "    !! FLAKE: ${self.package.of} ${run.file} was green over all it reads by a runner of image ${green.join(", ")} and is red now by one of ${image}, so every verdict kept beside that one is let go",
+                )
+            }
+        }
+    }
+
+    /// The files of the trunk's commit it is judged beside; none where it has none, or git knows none of it.
+    fn trunk_tree() -> WispTree? {
+        let commit? = self.trunk else { return null }
+        commit.tree() catch null
+    }
+
+    /// What this round came to kept as the run of the tree it stands on, where that is a commit's: what a landing's proof says
+    /// of a tree is known once that is the trunk or is asked to land again, and nobody asks a runner for it again.
+    fn kept_as_trees() {
+        if self.over != null { return }
+        let tree? = tree_stood_on(self.lane.root) else { return }
+        let compiler = self.compiler_identity() catch _ -> { return }
+        let main = main_checkout(self.lane.root) catch _ -> { return }
+        let judge = self.baseline_judge()
+        for host in self.done.get().map(it.host).distinct() {
+            let on? = host else { continue }
+            let path = joined_path(
+                main,
+                trunk_kept_path(tree, judge, compiler, on, self.package, self.compile_only),
+            )
+            if self.keeps { let _ = kept_or_told(joined_path(dir_of(dir_of(path)), LANDINGS), "") }
+            let kept = SpecLog(text_at(path) ?? "")
+            let told = runs_in(kept, path)
+            let verdicts = self
+                .done
+                .get()
+                .filter(
+                    (r) -> r.host == on &&
+                        is_verdict(
+                            r,
+                            text_at(joined_path(joined_path(self.lane.root, r.log), "err")) ?? "",
+                        ),
+                )
+            for r in verdicts {
+                let before? = told.find(it.file == r.file) else { continue }
+                if before.verdict.is_green() != r.verdict.is_green() {
+                    println(
+                        "    !! FLAKE: ${self.package.of} ${r.file} answered both ways over one tree and one compiler: ${before.verdict.told()}, then ${r.verdict.told()}",
+                    )
+                }
+            }
+            let fresh = verdicts.filter((r) -> stands_anew(told.find(it.file == r.file), r))
+            if fresh.is_empty() { continue }
+            let _ = kept_or_told(
+                path,
+                together(
+                    without(kept, fresh.map(it.file)),
+                    joined(fresh, (r) -> said_at(joined_path(self.lane.root, r.log))),
+                )
+                    .of,
+            )
+        }
+    }
+
+    /// What the trunk's commit `trunk` came to for the files `asked` of this package on the host this round ran on: each
+    /// kept from the first run of it any lane made on that host with the compiler that judged it, or run now, its sources
+    /// sent along, and kept beside them. A file that is green here is never asked of the trunk, which could only be as good.
+    /// A baseline run that did not finish its files is run once more before it refuses.
+    fn trunk_runs(trunk: WispCommit, count: int, asked: List<string>) -> Result<
+        List<SpecRun>,
+        string,
+    > {
+        let host = self.done.get().find((r) -> r.host != null)?.host ?? HostKind.here()
+        let main = main_checkout()?
+        let judge = self.baseline_judge()
+        let tree = trunk.tree()?
+        let known = trunk_known(main, tree, judge, host, self.package, self.compile_only)
+        if untold(asked, known).is_empty() {
+            if self.verbose { println("  the trunk's own: kept already") }
+            return .Ok(known)
+        }
+        let compiler = self.trunk_compiler(trunk)?
+        let path = joined_path(
+            main,
+            trunk_kept_path(tree, judge, compiler, host, self.package, self.compile_only),
+        )
+
+        let kept = SpecLog(text_at(path) ?? "")
+        let before = runs_in(kept, path)
+        let owed = untold(asked, before)
+        let _ = trunk.laid(self.lane.root)?
+        mut over = self.trunk_round(trunk, owed)?
+        if over.files.is_empty() {
+            if self.verbose { println("  the trunk's own: ${path}") }
+            return .Ok(before)
+        }
+        if self.verbose {
+            println(
+                "\n  the trunk ${trunk.short()}'s own run of ${over.files.length} file(s) of it, which none has made yet:",
+            )
+        }
+        mut why = match over.ran_alone(count) { .Ok(_) -> "", .Err(w) -> w }
+        if over.done.get().length < over.files.length {
+            println(
+                "  the trunk's own run of ${self.package.of} did not end (${why}); running it once more",
+            )
+            over = self.trunk_round(trunk, owed)?
+            why = match over.ran_alone(count) { .Ok(_) -> "", .Err(w) -> w }
+        }
+        if over.done.get().length < over.files.length {
+            fail "the trunk's own run of ${self.package.of} did not end twice: ${why}"
+        }
+        let ran = over.compiler_identity()?
+        if ran != compiler { fail "the trunk's own run of ${self.package.of} was judged by ${ran}, and its compiler identity said ${compiler}" }
+        // a compile that stands is silent; only a run whose passing files must count says something of each
+        let silent = over
+            .done
+            .get()
+            .filter((r) -> said_at(joined_path(self.lane.root, r.log)).of.trim().is_empty())
+        if !self.compile_only && !silent.is_empty() {
+            fail "the trunk's own run of ${silent[0].file} said nothing, so it judges nothing: ${silent[0].log}"
+        }
+        let _ = write_text(path, together(kept, over.log()).of, makes_dirs: true) catch { fail "${path} could not be written" }
+        if self.verbose { println("  the trunk's own, kept: ${path}") }
+        .Ok(before.concat(over.done.get()))
+    }
+}
+
+/// Where the runs a landing may ask for again are kept, the trunk's own among them, in the main checkout: a directory a git tree.
+const TRUNK_TESTS = "build/remote/trunk"
+
+/// Where all that is known of the tree `tree` is kept, from the main checkout's root: what its suites came to, and a landing's
+/// table and proof of it.
+export fn kept_of(tree: WispTree) -> string { "${TRUNK_TESTS}/${tree.of}" }
+
+/// What stands beside the runs a compiler judged where it is the one a landing judges by: the first that the trunk's makes of the tree.
+export const LANDINGS: string = "landings"
+
+/// How long a round that ends may take to keep what it knows, in seconds.
+export const KEPT_WITHIN_S: int = 60
+
+/// Where what was kept of `package` stands as this round's own logs, from the lane's root.
+fn known_dir(package: RemotePackage, compile_only: bool) -> string { "build/remote/known/${package.of}${if compile_only { "-compile" } else { "" }}" }
+
+/// The trunk's commit this tree stands on: where it parts from the trunk.
+export fn base_of() -> WispCommit? {
+    let sha? = git_said(["merge-base", "HEAD", TRUNK]) else { return null }
+    WispCommit(sha)
+}
+
+/// The main checkout of the tree at `root`, which every worktree's git is kept in.
+export fn main_checkout(root: string = ".") -> Result<string, string> {
+    let git? = git_said_over(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { fail "git knows no tree here" }
+    .Ok(dir_of(git))
+}
+
+/// The compiler identity a run told, refused where none or nothing: told on a line of the run's own, never by a test.
+export fn kept_compiler(said: string?) -> Result<string, string> {
+    let word? = said else { return .Err("the run wrote no compiler identity") }
+    let trimmed = word.trim()
+    if trimmed == "build-failed" { return .Err("the compiler build failed") }
+    if trimmed.is_empty() { return .Err("the run wrote no compiler identity") }
+    .Ok(trimmed)
+}
+
+/// Where the run of `package` over the tree `tree`, judged by `judge` with the compiler `compiler` on `host`, is
+/// kept: every thing that decides that answer is in its name. A compile-only run is kept apart from a run of the tests,
+/// since one holds whether each file built and the other what its cases came to.
+export fn trunk_kept_path(
+    tree: WispTree,
+    judge: SpecJudge,
+    compiler: string,
+    host: HostKind,
+    package: RemotePackage,
+    compile_only: bool = false,
+) -> string {
+    "${kept_of(tree)}/${trunk_judge_word(judge, compile_only)}/${compiler}/${host.word()}/${package.of}.log"
+}
+
+/// The word the trunk cache names a `judge`'s run by: `-compile` apart where it judged only whether each file built.
+fn trunk_judge_word(judge: SpecJudge, compile_only: bool) -> string {
+    "${judge.word()}${if compile_only { "-compile" } else { "" }}"
+}
+
+/// What is kept under the checkout `root` of the runs of `package` over `tree`, judged by `judge` on `host`, each file as the
+/// first that told of it: before any runner is asked for the compiler's identity. avra3 is that tree's own, whoever built
+/// it, so every one of its runs tells the same; avra2 is no tree's, so where several judged, the exact one is needed and
+/// none is chosen by chance. Where `landings`, only what a landing's compiler judged: a lane's may be an older one's, and where two
+/// are marked so neither is taken.
+export fn trunk_known(
+    root: string,
+    tree: WispTree,
+    judge: SpecJudge,
+    host: HostKind,
+    package: RemotePackage,
+    compile_only: bool = false,
+    landings: bool = false,
+) -> List<SpecRun> {
+    let at = joined_path(root, "${kept_of(tree)}/${trunk_judge_word(judge, compile_only)}")
+    let paths = [joined_path(at, "${compiler}/${host.word()}/${package.of}.log") for compiler in list_dir(at) catch []]
+        .filter((p) -> exists(p) && (!landings || exists(joined_path(dir_of(dir_of(p)), LANDINGS))))
+    if (landings || judge is .Avra2) && paths.length > 1 { return [] }
+    mut runs: List<SpecRun> = []
+    for path in paths {
+        for r in runs_in(SpecLog(text_at(path) ?? ""), path) {
+            if !runs.any(it.file == r.file) { runs.push(r) }
+        }
+    }
+    runs
+}
+
+/// The tree of the commit the checkout at `root` is, file for file as a runner is sent it: none where anything stands otherwise.
+export fn tree_stood_on(root: string) -> WispTree? {
+    for words in [["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]] {
+        let moved? = git_said_over(root, words) else { return null }
+        if moved.split("\n").any((p) -> sent_at_all(p) && !p.starts_with("${RUN_LOGS}/")) { return null }
+    }
+    let tree? = git_said_over(root, ["rev-parse", "HEAD^{tree}"]) else { return null }
+    WispTree(tree)
+}

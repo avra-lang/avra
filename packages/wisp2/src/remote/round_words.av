@@ -1,0 +1,174 @@
+//! WHAT A ROUND SAYS WHILE IT RUNS AND AS IT ENDS.
+use @std.text.{pad_right}
+use @std.time.{duration_text, ms}
+use commands.steps.{tenths}
+use remote.hand.{HandTold, wall_expected}
+use remote.pool.{POOL, needed_disk_mb}
+use remote.progress.{PROGRESS_MS, ended_line, progress_line, red_line}
+use remote.round.{ROUND_MOST_MS, RemoteRound, SHORT_MS}
+use remote.spec_verdict.{told_green}
+use runs.verdict.{SpecRun, without}
+
+/// `missed`, how what a file said began where all its key leaves out was hidden from it, as its line tells it.
+export fn missed_words(missed: string) -> string {
+    let said = [l.trim() for l in missed.split("\n") if !l.trim().is_empty()].take(3).join(" | ")
+    if said.is_empty() { "; without those it said nothing" } else { "; without those it said: ${said}" }
+}
+
+/// Why a round of `files` files is laid out over fewer runners than were `asked` for by number; nothing where it is not.
+export fn fewer_told(asked: int, runners: int, files: int) -> string {
+    if asked >= POOL.length || runners >= asked || runners >= files { "" } else { " of the ${asked} ASKED FOR, since more end it no sooner by the last times," }
+}
+
+/// What a round that has `have` runners of the `wanted` says, each with `disk_mb` free; nothing where it has them all.
+export fn short_line(have: int, wanted: int, disk_mb: int) -> string {
+    if have >= wanted { "" } else { "!! ONLY ${have} OF ${wanted} RUNNERS: the others wait for one of their own with ${disk_mb / 1024} GB free" }
+}
+
+impl RemoteRound {
+    /// What this round should take, and why, said before it begins.
+    fn expected() -> string {
+        let ms = self.plan.ms
+        let times = ms.values()
+        let longest = self.files.find((f) -> ms.has(f.file.of))?.file?.of ?? ""
+        let took = if times.length * 2 < self.files.length {
+            "its files were not timed yet"
+        } else {
+            "about ${duration_text(wall_expected(times, self.width(), self.plan.runners))} by their last times, no less than ${longest}, ${duration_text(times.max() ?? 0)}"
+        }
+        let coming = self.plan.runners - self.plan.kept_to()
+        let where = if self.plan.held && coming == 0 {
+            "that hold the trunk's answers"
+        } else if self.plan.held {
+            "of which ${self.plan.kept_to()} hold the trunk's answers now and ${coming} lay them as they come"
+        } else if !self.plan.moved.is_empty() {
+            "from nothing: this edit moves the engine, so nothing kept fits (${self.plan.moved.join(", ")})"
+        } else {
+            "with what each holds"
+        }
+        "${self.package.of}: ${self.files.length} file(s) on ${self.plan.runners} runner(s)${fewer_told(self.plan.asked, self.plan.runners, self.files.length)} ${where}; ${took}"
+    }
+
+    /// What is said `elapsed` ms in: each file that ended since this was last asked, and where the round stands once
+    /// nothing was said for 30 s.
+    fn news(elapsed: int) -> List<string> {
+        if !self.progress { return self.reds_since() }
+        let ended = self.ended_since()
+        let short = self.short_told(elapsed)
+        if ended.is_empty() && short.is_empty() && elapsed - self.spoke_at.get() < PROGRESS_MS { return [] }
+        self.spoke_at.set(elapsed)
+        short.concat(if ended.is_empty() { [self.stands(elapsed)] } else { ended })
+    }
+
+    /// Every `SHORT_MS` it is so, that it runs on fewer runners than it is laid out over while files are left to deal.
+    fn short_told(elapsed: int) -> List<string> {
+        if elapsed < self.short_said.get() || self.line.waiting().is_empty() { return [] }
+        self.short_said.set(elapsed + SHORT_MS)
+        let line = short_line(
+            self.taken.get().length,
+            self.plan.runners,
+            needed_disk_mb(self.room_as(false)),
+        )
+        if line.is_empty() { [] } else { [line] }
+    }
+
+    /// What is said once every worker stopped: each file that ended and was not said.
+    fn last_news() -> List<string> {
+        when {
+            self.progress -> self.ended_since()
+            self.reds -> self.reds_since()
+            _ -> []
+        }
+    }
+
+    /// Each file that ended since this was last asked.
+    fn newly_ended() -> List<Entry<string, HandTold>> {
+        let fresh = self.told_of.get().entries().filter((e) -> !self.spoken.get().has(e.key))
+        for e in fresh { self.spoken.put(e.key, true) }
+        fresh
+    }
+
+    /// A line for each file that ended since this was last asked and is not green, naming what failed of it. One that stopped
+    /// for memory is run again, so nothing is said of it yet.
+    fn reds_since() -> List<string> {
+        let runs = [file!.told_run(e.value, self.compile_only) for e in self.newly_ended() for file in [self.files.find(it.file.of == e.key)] if file != null]
+        [red_line(self.package.of, r!) for r in runs if r != null]
+    }
+
+    /// A line for each file that ended since this was last asked.
+    fn ended_since() -> List<string> {
+        let fresh = self.newly_ended()
+        let left = self.files.length - self.spoken.get().length
+        [ended_line(
+            e.key,
+            self.stood(e.key, e.value),
+            e.value.compile_ms,
+            e.value.run_ms,
+            left + fresh.length - 1 - i,
+        ) for i, e in fresh]
+    }
+
+    /// Whether what a hand told of `path` holds, judged as the count judges it.
+    fn stood(path: string, told: HandTold) -> bool {
+        let file? = self.files.find(it.file.of == path) else { return told.status == 0 }
+        told_green(file, told, self.compile_only)
+    }
+
+    /// Where the round stands `elapsed` ms in; past its most, what it waits for too.
+    fn stands(elapsed: int) -> string {
+        let line = progress_line(
+            self.done.get().length,
+            self.files.length,
+            "file(s)",
+            "runners",
+            self.taken.get().map(it.of),
+            elapsed,
+        )
+        if elapsed < ROUND_MOST_MS { line } else { "${line}; past ten minutes, it waits for ${self.waits_for()}" }
+    }
+
+    /// What the round waits for now: the tree's own avra3, else each file a runner has.
+    fn waits_for() -> string {
+        if self.builds_in_place() && self.built.get().is_empty() { return "this tree's own avra3 to build" }
+        let running = self.lined.get()?.running?.get() ?? {}
+        if running.is_empty() {
+            "a runner"
+        } else {
+            ["${self.files[at].file.of} on ${r.map(it.on).join(" and ")}" for at, r in running]
+                .join(", ")
+        }
+    }
+
+    /// What the round's time went to: the tree's own avra3, the slowest file by its compile and its run, and the store root
+    /// its compilers opened.
+    fn spent() -> string {
+        let told = self.told_of.get()
+        let slowest? = told.entries().sorted_by_key((e) -> -e.value.took_ms()).first() else { return "nothing ran" }
+        let t = slowest.value
+        let built = if self.compiler_ms.get() == 0 { "" } else { "this tree's own avra3 stood after ${duration_text(self.compiler_ms.get())}; " }
+        let roots = told.values().map(it.root).filter(!it.is_empty()).distinct()
+        let store = if roots.is_empty() { "" } else { "; store root ${roots.join(", ")}" }
+        let again = told.values().map(it.again).sum() ?? 0
+        let put_back = if again == 0 { "" } else { "${again} put back for want of memory and built again alone; " }
+        "${built}${put_back}slowest ${slowest.key}, ${duration_text(t.compile_ms)} to compile and ${duration_text(t.run_ms)} to run${store}"
+    }
+
+    /// Which compiler judged on each runner where they are not all one; said where they are.
+    fn mixed_judges() -> string? {
+        let seen = self.judges.get().values().distinct()
+        if seen.length > 1 { return "judged by more than one compiler: ${[k + " " + v for k, v in self.judges.get()].join(", ")}" }
+        if seen.length == 1 && self.verbose {
+            for k, v in self.judges.get() { println("  judged by ${self.judge.word()} ${v} on ${k}") }
+        }
+        null
+    }
+
+    /// One run's line, whether it is the first or a whole one, said where verbose.
+    fn said_line(ran: SpecRun, took_ns: int, on: string) {
+        if self.verbose {
+            println(
+                "  ${ran.verdict.mark()} ${pad_right(ran.file, 48)} ${pad_right(tenths(took_ns), 7)} ${pad_right(on, 5)} ${ran.verdict.told()}",
+            )
+        }
+    }
+}

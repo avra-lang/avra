@@ -4,7 +4,7 @@
 # and any Makefile at the tree root or under those roots. A file there of another
 # ending than a source's is in it where a source names it, as an embed must: a
 # note or a licence is not. Never a tests/, kept/ or build/ path.
-# remote/round.av (the tree's own avra3 key) and remote/host/there.sh (runner
+# remote/compiler_key.av (the tree's own avra3 key) and remote/host/there.sh (runner
 # package caches) ask here, so a package added to the build moves both. The wisp2 launcher keys its build by the broad static
 # path set (all std packages), so a launch never walks .av contents.
 #

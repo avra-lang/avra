@@ -1,0 +1,142 @@
+//! THE KEY OF A TREE'S OWN COMPILER, by what it is made of, and the lines that build one and keep it on a runner.
+use @std.hash.{blake3_hex}
+use @std.io.{exists, text_at}
+use @std.path.{dir_of, file_name, joined_path}
+use @std.process.{exit}
+use commands.steps.{printed, run_of}
+use remote.lane.{RemoteLane}
+use remote.package_tests.{SpecJudge}
+use remote.round.{names_known}
+use remote.runner.{KEPT_PACK}
+use remote.spec_key.{NAMES_LISTED}
+use remote.tree.{RemoteFile, RemoteTree}
+use remote.wire.{RemoteLaneId}
+use runs.peak.{PEAKED, peaks_in}
+
+/// The compiler's source files in `root`, from the tree's one definition (`tools/compiler-sources.sh`).
+export fn compiler_sources_at(root: string) -> Result<List<string>, string> {
+    let said = printed(
+        run_of("sh", [joined_path(root, "tools/compiler-sources.sh"), "list", root])?,
+    )?
+    .Ok(said.split("\n").filter((p) -> !p.is_empty()))
+}
+
+/// The path of a file as `RemoteTree.files` names it: past its blob id and the space.
+fn file_path(file: RemoteFile) -> string {
+    let at = file.of.index_of(" ")
+    if at < 0 { "" } else { file.of.substring(at + 1, file.of.length) }
+}
+
+/// The content key of a tree's own avra3 from its files, its compiler source paths, the judge and the build mode.
+export fn compiler_key_of(
+    files: List<RemoteFile>,
+    sources: List<string>,
+    judge: SpecJudge,
+    mode: string,
+) -> string {
+    let named = marked(sources)
+    compiler_key_folded(files.filter((f) -> named.has(file_path(f))).map((f) -> f.of), judge, mode)
+}
+
+/// That key from its sources alone, each `<blob> <path>`, in path order.
+export fn compiler_key_folded(sources: List<string>, judge: SpecJudge, mode: string) -> string {
+    let digest = blake3_hex(sources.join("\n").bytes()).substring(0, 12)
+    blake3_hex("${digest}|${judge.word()}|${mode}|${STANDS_ALONE}".bytes()).substring(0, 16)
+}
+
+/// The mode of one generation, built by the runner's compiler: the first a landing's row and every round over the tree ask for.
+export const IN_PLACE = "in-place"
+
+/// What the files of each package of the tree of `files` at `root` name, asked once of a tree as it stands.
+export fn names_in(root: string, files: List<RemoteFile>) -> Result<List<string>, string> {
+    let tree = blake3_hex(files.map(it.of).join("\n").bytes())
+    let known = names_known().get().get(tree)
+    if known != null { return .Ok(known!) }
+    let said = printed(run_of("sh", ["-c", NAMES_LISTED])? with { cwd: root })?
+    let names = said.trim().split("\n")
+    names_known().put(tree, names)
+    .Ok(names)
+}
+
+/// The content key of the tree's own avra3 at `root`.
+export fn compiler_key_at(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
+    let lane = RemoteLane { id: RemoteLaneId("key"), root: root, home: "." }
+    let files = RemoteTree { lane: lane }.files()?
+    let sources = compiler_sources_at(root)?
+    .Ok(compiler_key_of(files, sources, judge, mode))
+}
+
+/// The content key of the tree's own avra3 at `root`, from the runner's file list when git stands nowhere: the same
+/// sources, in path order, folded the same way.
+export fn compiler_key_warm(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
+    let listed = text_at(joined_path(root, ".warm-list")) ?? ""
+    if listed.is_empty() { fail "no .warm-list under ${root}" }
+    let script = joined_path(root, "tools/compiler-sources.sh")
+    let line = "sh '${script}' filter-warm '${root}' | LC_ALL=C sort -k2"
+    let asked = run_of("sh", ["-c", line])? with { cwd: root, stdin: .Text(listed) }
+    .Ok(
+        compiler_key_folded((printed(asked)?).split("\n").filter((l) -> !l.is_empty()), judge, mode),
+    )
+}
+
+/// The word that has avra3 build one file that stands alone, the only form a compiler is kept in and handed on: a development
+/// image starts only beside the files it was built with. It is part of a kept compiler's key, so one kept in another form is
+/// never taken for it.
+export const STANDS_ALONE = "link=whole"
+
+/// The content key of the tree's own avra3 at `root`, by git where it keeps the tree and by the runner's list elsewhere.
+export fn compiler_key_in(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
+    if exists(joined_path(root, ".git")) { return compiler_key_at(root, judge, mode) }
+    compiler_key_warm(root, judge, mode)
+}
+
+/// The line that keeps the compiler at `target`, from a tree's root, as `key` in its runner's own store, whole or not at all,
+/// beside a pack of it for another runner to be handed; `beside`, a directory, goes with it in both. What built it is kept as `by`.
+export fn kept_put(key: string, target: string, beside: string = "") -> string {
+    let along = if beside.is_empty() { "" } else { " && cp -Rp \"${beside}\" \"\$n/\"" }
+    let packed = if beside.is_empty() { "avra3" } else { "avra3 ${file_name(beside)}" }
+    "k=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}\"; n=\"\$k.next.\$\$\"; mkdir -p \"\$n\" && cp -p ${target} \"\$n/avra3\" && { cp ${target}.by \"\$n/by\" 2>/dev/null || true; }${along} && tar cf - -C \"\$n\" ${packed} | gzip -1 > \"\$n/${KEPT_PACK}\" && gzip -t \"\$n/${KEPT_PACK}\" && { find \"\$k\" -delete 2>/dev/null; mv \"\$n\" \"\$k\"; }"
+}
+
+/// The line that packs the compiler kept as `key` in its runner's own store, where no pack of it lies, so that it is handed on
+/// from there.
+export fn kept_packed(key: string) -> string {
+    "( cd \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}\" && { [ -f ${KEPT_PACK} ] || { tar cf - avra3 | gzip -1 > .pack.\$\$ && gzip -t .pack.\$\$ && mv .pack.\$\$ ${KEPT_PACK}; }; } )"
+}
+
+/// The line that lays the compiler kept as `key` at `target`, from a tree's root, in place of what stands there and its
+/// stamp, and starts it.
+export fn kept_laid(key: string, target: string) -> string {
+    "mkdir -p ${dir_of(target)} && cp -p \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}/avra3\" ${target}.next && mv ${target}.next ${target} && find ${dir_of(target)} -maxdepth 1 -name ${file_name(target)}.stamp -delete && ${target} --help > /dev/null"
+}
+
+/// What notes beside the compiler `target`, about to be built by the runner's, which one that is: the first of its sha256.
+fn noted_by(target: string) -> string { "sha256sum \"\$(command -v avra3)\" | cut -c1-12 > ${target}.by" }
+
+/// The line that builds the tree's own avra3 into `dir`, from the tree's root: the runner's builds the first, which alone is
+/// kept, or where `fixed_point` builds the second, which alone is kept; each build's words kept beside it, the end of the one
+/// that failed said, and the builds of earlier runs let go.
+export fn own_build(dir: string, fixed_point: bool) -> string {
+    let kept = if fixed_point {
+        "peaked ${dir}/first \$PWD/packages/avra3 ${STANDS_ALONE} > ${dir}/second.log 2>&1 && test -x packages/avra3/build/avra3 && ${peaks_in(["${dir}/first.log", "${dir}/second.log"])} && mv packages/avra3/build/avra3 ${dir}/avra3 && sha256sum ${dir}/first | cut -c1-12 > ${dir}/avra3.by && find ${dir}/first -delete"
+    } else {
+        "${peaks_in(["${dir}/first.log"])} && mv ${dir}/first ${dir}/avra3 && echo \"own_build one generation\""
+    }
+    "find ${dir_of(dir)} -mindepth 1 -maxdepth 1 ! -name ${file_name(dir)} -exec find {} -delete \\; 2>/dev/null; ${PEAKED}rm -f packages/avra3/build/avra3; mkdir -p ${dir} && ${noted_by("${dir}/avra3")} && echo \"own_build stands on avra3 \$(cat ${dir}/avra3.by)\" && peaked avra3 \$PWD/packages/avra3 ${STANDS_ALONE} > ${dir}/first.log 2>&1 && test -x packages/avra3/build/avra3 && mv packages/avra3/build/avra3 ${dir}/first && echo \"own_build first-stage avra3 \$(sha256sum ${dir}/first | cut -c1-12)\" && ${kept} || { tail -n 30 ${dir}/first.log ${dir}/second.log 2>/dev/null; rm -f packages/avra3/build/avra3; exit 1; }"
+}
+
+/// How the tree's own avra3 is built, in words: by the runner's, and where `fixed_point` again by what that made.
+export fn own_words(fixed_point: bool) -> string {
+    if fixed_point { "by the one it stands on, then by what that made" } else { "by the one it stands on, one generation" }
+}
+
+/// How long the tree's own avra3 may take to build on a runner, in seconds.
+export const OWN_SECS = 1500
+
+/// The line that builds the tree's own avra3 in place, from the tree's root, by the avra3 that stands there. The old
+/// product and stamp go first and a failed or productless build leaves neither, so nothing reads an older compiler;
+/// a completed build stamps the binary with this run's token. `link` is the form it is built in; none is one that starts only
+/// where it was built. It is stopped after `most` seconds.
+export fn tree_build(token: string, link: string = "", most: int = OWN_SECS) -> string {
+    "${PEAKED}rm -f packages/avra3/build/avra3 packages/avra3/build/avra3.stamp; mkdir -p packages/avra3/build; ${noted_by("packages/avra3/build/avra3")}; st=0; peaked timeout ${most} avra3 packages/avra3${if link.is_empty() { "" } else { " ${link}" }} || st=\$?; if [ \$st = 0 ] && [ -x packages/avra3/build/avra3 ]; then printf '%s\\n' '${token}' > packages/avra3/build/avra3.stamp; else rm -f packages/avra3/build/avra3 packages/avra3/build/avra3.stamp; [ \$st != 0 ] && exit \$st; exit 1; fi"
+}

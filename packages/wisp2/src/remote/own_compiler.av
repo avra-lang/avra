@@ -1,0 +1,651 @@
+//! THE TREE'S OWN COMPILER OVER A ROUND'S RUNNERS: one of them builds it, elected among all that ask, and the others are handed it.
+use @std.io.{append_bytes, cleared, exists, make_dirs, remove, text_at, write_text}
+use @std.path.{dir_of, joined_path}
+use @std.text.{parse_int}
+use @std.time.{ms, now_ms, secs, sleep}
+use commands.children.{bounded, ended_well}
+use commands.steps.{printed, run_of}
+use remote.compiler_key.{
+    IN_PLACE,
+    OWN_SECS,
+    STANDS_ALONE,
+    compiler_key_at,
+    kept_laid,
+    kept_packed,
+    kept_put,
+    own_build,
+    own_words,
+    tree_build,
+}
+use remote.copies.{copies_cleared, copies_root}
+use remote.github.{RemoteName}
+use remote.in_turn.{in_turn}
+use remote.infra.{infra_fault}
+use remote.job.{RemoteEars, RemoteJob}
+use remote.known.{main_checkout}
+use remote.net.{lock_drop_script, lock_take_script}
+use remote.own_pool.{OwnMade, built_again, built_noted, own_step, pool_holds}
+use remote.package_tests.{RemoteTest}
+use remote.pool.{maker_took_said, not_placeable}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.round.{RemoteRound, key_asked, keys_known, lock_looked}
+use remote.runner.{Runner}
+use remote.spec_verdict.{first_compile_error, lost}
+use remote.wire.{RemoteExit}
+use runs.peak.{holder_told, is_peak, peaks_told}
+use runs.store.{machine_store_dir}
+use runs.unkept.{kept_or_told, not_kept}
+use runs.verdict.{without}
+
+/// The stopped note at `path` removed through @std.io, never a shell line built from a path; nothing there is already clear.
+export fn stop_note_cleared(path: string) -> bool {
+    if !exists(path) { return true }
+    match remove(path) { .Ok(_) -> true, .Err(_) -> false }
+}
+
+impl RemoteRound {
+    /// The tree's own avra2, the main checkout's put there where it has none.
+    fn compiler_here() -> Result<string, string> {
+        let own = joined_path(self.lane.root, "build/avra2")
+        if exists(own) { return .Ok(own) }
+        let mains = joined_path(main_checkout()?, "build/avra2")
+        if !exists(mains) { fail "no build/avra2 stands here or in the main checkout" }
+        let _ = make_dirs(dir_of(own)) catch _ -> ""
+        let _ = printed(run_of("cp", [mains, own])?)?
+        .Ok(own)
+    }
+
+    /// How this round has the tree's own compiler: one generation built by the runner's is one kind whoever wants it, a lane's
+    /// round, a landing's proof or its suites, so each takes what another built; two generations are another.
+    fn compiler_mode() -> string {
+        if self.builds_in_place() { return IN_PLACE }
+        if self.own.is_empty() { "by" } else if self.fixed_point { "own" } else { IN_PLACE }
+    }
+
+    /// Which compiler of the tree the round is judged by.
+    fn own_made() -> OwnMade { if self.compiler_mode() == "own" { .Second } else { .First } }
+
+    /// The content key of the tree's own compiler: its source tree, the judge and how the round has it built.
+    fn compiler_key() -> Result<string, string> {
+        let mode = self.compiler_mode()
+        let of = "${self.lane.root}|${self.judge.word()}|${mode}"
+        in_turn(
+            key_asked(),
+            () -> {
+                let known = keys_known().get().get(of)
+                if known != null { return .Ok(known!) }
+                let key = compiler_key_at(self.lane.root, self.judge, mode)?
+                keys_known().put(of, key)
+                .Ok(key)
+            },
+        )
+    }
+
+    /// Where the official store keeps this compiler's build: the binary and the warm store pack.
+    fn store_dir(key: string) -> string { joined_path(machine_store_dir(), "wisp2-build/${key}") }
+
+    /// The key's lock in the official store, taken or not; one whose recorded process is gone or older than a build is dropped.
+    fn take_build_lock(key: string) -> bool {
+        let lock = "${self.store_dir(key)}.lock"
+        let _ = make_dirs(dir_of(lock)) catch _ -> ""
+        match run_of("sh", ["-c", lock_take_script(lock, OWN_SECS + 120)]) {
+            .Ok(c) -> match bounded(c) { .Ok(o) -> o.out.stdout.trim() == "yes", .Err(_) -> false },
+            .Err(_) -> false,
+        }
+    }
+
+    /// The key's lock let go, where it is this driver's, by pid, start time and command.
+    fn drop_build_lock(key: string) {
+        self.elected.set(false)
+        let lock = "${self.store_dir(key)}.lock"
+        let _ = ended_well(run_of("sh", ["-c", lock_drop_script(lock)]))
+    }
+
+    /// Where on `runner` the round's compiler stands once installed.
+    fn compiler_target() -> string {
+        if self.builds_in_place() { "packages/avra3/build/avra3" } else { "${self.own}/avra3" }
+    }
+
+    /// `key`'s compiler laid from `runner`'s own store where the round's specs are judged, and started there: false where the
+    /// runner is gone. One that does not start is this round's fault and says so, before any spec is given to it.
+    fn installed(runner: Runner, key: string) -> Result<bool, string> {
+        let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: RemoteStore.Shared }
+        let hands = holders_at(self.holder_path(key)).length < HOLDERS_MOST
+        let laid = kept_laid(key, self.compiler_target())
+        let ended = job
+            .ran(
+                ".",
+                if hands { "${laid} && ${kept_packed(key)}" } else { laid },
+                self.room,
+                RemoteEars.Log,
+            )?
+        if ended == null { return .Ok(false) }
+        if ended!.of == 0 {
+            if hands { self.names_holder(runner, key)? }
+            return .Ok(true)
+        }
+        fail unstarted(key, runner.name, text_at(joined_path(job.log, "err")) ?? "")
+    }
+
+    /// Where this machine names the runners that hand `key`'s compiler out, one a line: the compiler itself never lies here.
+    fn holder_path(key: string) -> string { "${self.store_dir(key)}.on" }
+
+    /// `runner` named as one that hands `key`'s compiler out.
+    fn names_holder(runner: Runner, key: string) -> Result<bool, string> {
+        let at = self.holder_path(key)
+        if holders_at(at).contains(runner.name) { return .Ok(true) }
+        let _ = append_bytes(at, "${runner.name.of}\n".bytes(), makes_dirs: true) catch { fail "the runner that holds the built avra3 of ${key} could not be named here" }
+        .Ok(true)
+    }
+
+    /// `key`'s compiler laid and started on `runner`, handed over from the runner that built it, through this machine and
+    /// never kept on it. False where no runner holds it any more, which this machine then no longer says, so it is built again.
+    fn equip(runner: Runner, key: string) -> Result<bool, string> {
+        if !self.handed(runner, key)? || !self.installed(runner, key)? { return .Ok(false) }
+        .Ok(true)
+    }
+
+    /// `key`'s compiler in `runner`'s own store, handed over by the runner that built it, or by another it was handed to, where
+    /// it is not: false where each says that it holds it no more. A copy that did not come is asked for again, of another where
+    /// there is one, and so is a runner that gave no answer, for HANDED_MOST_S at most: many ask at once, and more hand it out
+    /// by the moment.
+    fn handed(runner: Runner, key: string) -> Result<bool, string> {
+        let at = self.holder_path(key)
+        if holders_at(at).is_empty() { return .Ok(false) }
+        if runner.store_has(key) { return .Ok(true) }
+        let began = now_ms()
+        mut why = ""
+        mut turn = 0
+        mut copies = 0
+        while copies < COPY_TRIES && now_ms() - began < HANDED_MOST_S * 1000 {
+            let names = holders_at(at).filter(it != runner.name)
+            let asked = handing_order(names, runner.name, turn)
+            why = match holder_among(asked, (n) -> told_of(n, key)) {
+                .Holds(n) -> match runner.store_from(Runner.named(n)?, key) {
+                    .Ok(_) -> { return .Ok(true) },
+                    .Err(said) -> {
+                        copies = copies + 1
+                        said
+                    },
+                },
+                .Gone -> {
+                    let named = names.map(it.of).join(", ")
+                    runner
+                        .said(
+                            "is handed no avra3 of ${key}: each that held it, ${named}, says it does no more",
+                        )
+                    // one that another has just built stands under the same name
+                    if holders_at(at).filter(it != runner.name) == names { let _ = stop_note_cleared(at) }
+                    return .Ok(false)
+                },
+                .Silent(n) -> "the compiler did not go from ${n.of} to ${runner.name.of}: it did not say whether it holds the avra3 of ${key}",
+            }
+            turn = turn + 1
+            runner.said("${why}; it is asked for again")
+            sleep(secs([turn, COPY_TRIES].min()!))
+        }
+        fail why
+    }
+
+    /// `key`'s compiler, just built on `runner`, kept in that runner's own store for the others, and the runner named here.
+    fn publish_build(runner: Runner, key: string) -> Result<bool, string> {
+        let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: RemoteStore.Shared }
+        let ended = job.ran(".", kept_put(key, self.compiler_target()), self.room, RemoteEars.Log)?
+        if ended == null { return .Ok(false) }
+        if ended!.of != 0 { fail "the built avra3 of ${key} could not be kept on ${runner.name.of}: ${build_stopped(job)}" }
+        built_noted(self.built_path(key), runner)
+        let named = self.names_holder(runner, key)?
+        // those that wait are handed it from now on, and it goes up before anything is judged by it here
+        let put = runner.own_put(key, self.own_made())
+        if !put.wrong.is_empty() { runner.said(put.wrong) }
+        .Ok(named)
+    }
+
+    /// Where this machine notes which runner last built `key`'s compiler.
+    fn built_path(key: string) -> string { "${self.store_dir(key)}.built" }
+
+    /// Where the elected builder says that it has its runner.
+    fn seated_path(key: string) -> string { "${self.store_dir(key)}.lock/seated" }
+
+    /// Whether `runner` may build it: one that was sought as a helper only with the disk such a build takes,
+    /// unless it is worked out of the trunk's answers.
+    fn may_build(runner: Runner) -> bool {
+        self.plan.held ||
+            !(self.room_as(false) is .Helper) ||
+            not_placeable(runner.status_within(secs(4)), RemoteRoom.Maker).is_empty()
+    }
+
+    /// Whether this worker, with a place on `runner` already, is the one that builds `key`'s compiler there.
+    fn elects_on(runner: Runner, key: string) -> bool {
+        self
+            .elected
+            .set(
+                self.may_build(runner) &&
+                    builds_alone(
+                        self.holder_path(key),
+                        () -> self.take_build_lock(key),
+                        () -> self.drop_build_lock(key),
+                    ),
+            )
+        self.elected.get()
+    }
+
+    /// Before this worker looks for a place: whether it is the one that builds the tree's own avra3, which alone wants the disk
+    /// for it. Where another is, that one has its runner first, so no two wait for each other's.
+    fn elect() -> Result<bool, string> {
+        if self.elected.get() ||
+            !(self.judge is .Avra3) ||
+            !self.builds_in_place() && self.own.is_empty() { return .Ok(self.elected.get()) }
+        let key = self.compiler_key()?
+        // one that anybody built is laid by each runner for itself, so nobody has to be its builder
+        if !self.unpooled.get() && pool_holds(key) { return .Ok(false) }
+        while !exists(self.holder_path(key)) {
+            if (self.on == null || self.worker == 0) && lock_asked("${self.store_dir(key)}.lock") { self.elected.set(self.take_build_lock(key)) }
+            match seat_step(
+                exists(self.holder_path(key)),
+                self.elected.get(),
+                exists(self.seated_path(key)),
+                self.on != null,
+            ) {
+                .Builds -> { break },
+                .Helps -> {
+                    if self.elected.get() { self.drop_build_lock(key) }
+                    break
+                },
+                .Waits -> sleep(secs(1)),
+            }
+        }
+        .Ok(self.elected.get())
+    }
+
+    /// Whether this worker's place on `runner` is its own still, held anew where it is: one no run stood on for two minutes ran
+    /// out, and another lane may have been given the runner while this one waited.
+    fn still_placed(runner: Runner) -> bool { self.held_anew(runner) ?? false }
+
+    /// Whether another was given it meanwhile; not where `runner` does not answer, which is asked again.
+    fn place_lost(runner: Runner) -> bool { self.held_anew(runner) == false }
+
+    /// Whether the place is its own after it is held anew; none where `runner` does not answer.
+    fn held_anew(runner: Runner) -> bool? {
+        match runner.place(self.lane.id, self.token, self.room_as(self.elected.get())) {
+            .Ok(p) -> if p == null { false } else { match p! { .Same or .Differs(_) -> true, .Busy or .Full -> false } },
+            .Err(_) -> null,
+        }
+    }
+
+    /// The tree's own avra3 built on `runner` by the one elected, before any file is taken: false where the runner is gone.
+    fn built_for_all(runner: Runner) -> Result<bool, string> {
+        match self.compiled(runner, self.files.first()) {
+            .Ok(stands) -> .Ok(stands),
+            .Err(why) -> {
+                let fault? = infra_fault(why, runner.name) else {
+                    self.released(runner)
+                    fail why
+                }
+                self.drop_build_lock(self.compiler_key()?)
+                println(
+                    "  ${runner.name.of}: ${fault.kind.word()} (${why.trim().split("\n")[0]}); another builds",
+                )
+                .Ok(false)
+            },
+        }
+    }
+
+    /// Where a builder that failed or was cancelled leaves why it stopped, beside the lock, for the next waiter.
+    fn stopped_path(key: string) -> string { "${self.store_dir(key)}.lock.stopped" }
+
+    /// An older builder's stopped note gone, so a waiter reads no failure that was not this builder's.
+    fn clear_stopped(key: string) { let _ = stop_note_cleared(self.stopped_path(key)) }
+
+    /// The elected builder stopped without a build: keep its reason for the next waiter, drop the lock, and say it.
+    fn builder_stopped(key: string, why: string) -> Result<bool, string> {
+        let _ = kept_or_told(self.stopped_path(key), "${why.trim()}\n")
+        self.drop_build_lock(key)
+        fail why
+    }
+
+    /// `first`, the first file `runner` is to judge, built there by the trunk's compiler while the tree's own is made elsewhere:
+    /// no verdict, but the store's answers for it are read into memory and those the edit moved are worked out, which the
+    /// tree's own then finds. The tree's own is handed over meanwhile, and the work ends as that stands. What becomes of
+    /// either is asked by nobody here: the runner is equipped after it as one that never worked.
+    fn worked_ahead(runner: Runner, key: string, first: RemoteTest?) {
+        let first? = first else { return }
+        if !(self.judge is .Avra3) || self.over != null { return }
+        let job = RemoteJob.on(runner, self.lane) catch { return }
+        let line = ahead_line(key, first.cwd(), first.entry(self.package))
+        let ended: Cell<bool> = Cell.new(false)
+        let working = spawn self
+            .worked_line(job with { token: self.token, store: self.store }, line, ended)
+        while !ended.get() {
+            if exists(self.holder_path(key)) {
+                let _ = self.handed(runner, key) catch _ -> false
+                break
+            }
+            sleep(ms(300))
+        }
+        working.await
+    }
+
+    /// `line` run by `job` to its end, and that marked.
+    fn worked_line(job: RemoteJob, line: string, ended: Cell<bool>) {
+        let _ = job.ran(".", line, self.room, RemoteEars.Log) catch _ -> null
+        ended.set(true)
+    }
+
+    /// The tree's own avra3 standing on `runner` for `key`: fetched from the runner that holds it, or built once by the elected
+    /// builder, which keeps it for every other runner. A waiter whose builder lets the lock go without a build
+    /// elects itself on this same runner, with no other place or tree sent; False only where the runner is gone, and an
+    /// error where it does not build, naming the builder's failure.
+    fn compiled_on(runner: Runner, key: string, first: RemoteTest?) -> Result<bool, string> {
+        mut elections = 0
+        // whether the pool was asked for it and has none
+        mut unpooled = false
+        while true {
+            if self.built.get().contains(runner.name) { return .Ok(true) }
+            if !self.builds_in_place() && self.own.is_empty() { return .Ok(true) }
+            let holder = self.holder_path(key)
+            match own_step(runner.store_has(key), exists(holder), unpooled) {
+                .Lays -> {
+                    runner.said("fetches this tree's own avra3 of ${key} from its store")
+                    if !self.installed(runner, key)? { return .Ok(false) }
+                    if self.elected.get() { self.drop_build_lock(key) }
+                    self.built.push(runner.name)
+                    return .Ok(true)
+                },
+                .Handed -> {
+                    runner
+                        .said("is handed this tree's own avra3 of ${key} by the runner that built it")
+                    if !self.equip(runner, key)? { continue }
+                    self.built.push(runner.name)
+                    return .Ok(true)
+                },
+                .Pooled -> {
+                    unpooled = !runner.own_laid(key)
+                    if unpooled { self.unpooled.set(true) }
+                    continue
+                },
+                .Builds -> {},
+            }
+            if !self.elected.get() && !self.elects_on(runner, key) {
+                runner.said("waits for the elected builder of this tree's own avra3 ${key}")
+                self.worked_ahead(runner, key, first)
+                let lock = "${self.store_dir(key)}.lock"
+                mut waited = 0
+                mut lost = false
+                while true {
+                    match election_step(exists(holder), exists(lock), waited) {
+                        .Built -> {
+                            if !self.still_placed(runner) { return .Ok(given_up(runner)) }
+                            if !self.equip(runner, key)? {
+                                lost = true
+                                break
+                            }
+                            self.built.push(runner.name)
+                            return .Ok(true)
+                        },
+                        .Wait -> {
+                            sleep(secs(1))
+                            waited = waited + 1
+                            continue
+                        },
+                        .Holds -> {
+                            if self.place_lost(runner) { return .Ok(given_up(runner)) }
+                            waited = waited + 1
+                        },
+                        .TimedOut -> {
+                            fail "the elected builder of this tree's own avra3 ${key} did not finish in ${OWN_SECS} s"
+                        },
+                        .Lost -> {
+                            // one with no room to build gives its place up, and is elected before it looks for another
+                            if !self.still_placed(runner) || !self.may_build(runner) { return .Ok(false) }
+                            lost = true
+                            break
+                        },
+                    }
+                }
+                if !lost { continue }
+                let note = (text_at(self.stopped_path(key)) ?? "").trim()
+                // a compiler that does not build is built by nobody again
+                if !note.is_empty() && infra_fault(note, runner.name) == null { fail note }
+                let said = if note.is_empty() { "" } else { "; it said: ${note.split("\n")[0]}" }
+                if elections + 1 >= ELECTION_TRIES {
+                    fail "the elected builder of this tree's own avra3 ${key} gave its lock up without a build ${elections + 1} times${said}"
+                }
+                elections = elections + 1
+                runner
+                    .said(
+                        "elects itself for this tree's own avra3 ${key}: the builder gave its lock up without a build${said}",
+                    )
+                continue
+            }
+            let again = built_again(self.built_path(key), key, pool_holds(key))
+            if !again.is_empty() { runner.said(again) }
+            let in_place = self.builds_in_place()
+            // the others look for a place from now on: none of them has the one runner the build could have
+            let _ = write_text(self.seated_path(key), runner.name.of) catch e -> {
+                let _ = not_kept(e.describe().message)
+                ""
+            }
+            self.clear_stopped(key)
+            let job = match RemoteJob.on(runner, self.lane) {
+                .Ok(j) -> j with { token: self.token, store: self.store },
+                .Err(why) -> { return self.builder_stopped(key, why) },
+            }
+            let line = if in_place {
+                runner.said("builds this tree's own avra3 once for ${key}: by the one it stands on")
+                tree_build(self.run_token(), STANDS_ALONE)
+            } else {
+                runner
+                    .said("builds this tree's own avra3 once for ${key}: ${own_words(self.fixed_point)}")
+                "[ -x ${self.own}/avra3 ] || timeout ${OWN_SECS} sh -c '${own_build(self.own, self.fixed_point)}'"
+            }
+            let ended: RemoteExit? = match job.ran(".", line, self.room, RemoteEars.Log) {
+                .Ok(null) -> {
+                    self.clear_stopped(key)
+                    self.drop_build_lock(key)
+                    return .Ok(false)
+                },
+                .Ok(e) -> e,
+                .Err(why) -> { return self.builder_stopped(key, why) },
+            }
+            let end? = ended else {
+                return self
+                    .builder_stopped(
+                        key,
+                        "this tree's own avra3 did not build on ${runner.name.of}, ending by status none: ${build_stopped(job)}",
+                    )
+            }
+            if end.of != 0 {
+                return self
+                    .builder_stopped(
+                        key,
+                        "this tree's own avra3 did not build on ${runner.name.of}, ending by status ${end.of}: ${build_stopped(job)}",
+                    )
+            }
+            let peaks = peaks_told(
+                "${text_at(joined_path(job.log, "out")) ?? ""}\n${text_at(joined_path(job.log, "err")) ?? ""}",
+            )
+            if !peaks.is_empty() { runner.said("built it; its builds ${peaks}") }
+            let took = runner.took(job.id)
+            if took != null { maker_took_said(took!) }
+            match self.publish_build(runner, key) {
+                .Ok(true) -> {},
+                .Ok(false) -> {
+                    self.clear_stopped(key)
+                    self.drop_build_lock(key)
+                    return .Ok(false)
+                },
+                .Err(why) -> { return self.builder_stopped(key, why) },
+            }
+            self.clear_stopped(key)
+            self.drop_build_lock(key)
+            self.built.push(runner.name)
+            let cleared = copies_cleared(copies_root())
+            if cleared != null { println("  ${cleared!}") }
+            return .Ok(true)
+        }
+        fail "the election for this tree's own avra3 ${key} ended with no answer"
+    }
+
+    /// The tree's own avra3 built on `runner`, where it is to judge and is not yet: this round's one in place, by the one
+    /// the runner stands on, or `self.own`'s, by the one the runner stands on and then by what that made. False where the
+    /// runner is gone; an error, with the end of what the build said, where it does not build.
+    fn compiled(runner: Runner, first: RemoteTest?) -> Result<bool, string> {
+        let began = now_ms()
+        let stands = self.compiled_on(runner, self.compiler_key()?, first)?
+        if self.compiler_ms.get() == 0 && !self.built.get().is_empty() { self.compiler_ms.set(now_ms() - began) }
+        .Ok(stands)
+    }
+}
+
+/// What is said of the compiler kept as `key` where it does not start on `runner`, by `err`, what it said there: the round's
+/// own fault, and none of a spec's.
+export fn unstarted(key: string, runner: RemoteName, err: string) -> string {
+    let last = err.split("\n").map(it.trim()).filter(!it.is_empty()).last() ?? "it said nothing"
+    "this round is at fault, and no spec: the tree's own avra3 kept as ${key} does not start on ${runner.of}, so no spec was given to it: ${last}"
+}
+
+/// The line that builds `entry` in `dir`, from a tree's root, by the trunk's compiler, until the compiler kept as `key` stands in
+/// the runner's store, and for `AHEAD_SECS` at most.
+export fn ahead_line(key: string, dir: string, entry: string) -> string {
+    "k=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}/avra3\"; cd ${dir} && { timeout ${AHEAD_SECS} avra3 \$PWD/${entry} > /dev/null 2>&1 & p=\$!; while kill -0 \$p 2> /dev/null; do [ ! -x \"\$k\" ] || kill \$p 2> /dev/null; sleep 0.1; done; }; true"
+}
+
+/// The longest a runner that waits for the tree's own compiler works ahead, where nothing tells it that stands.
+const AHEAD_SECS = 60
+
+/// The runners the note at `path` names, each once, the one that built it first; none where there is no note.
+export fn holders_at(path: string) -> List<RemoteName> {
+    let lines = (text_at(path) ?? "").split("\n").map(it.trim()).filter(!it.is_empty())
+    [RemoteName(n) for i, n in lines if lines.index_of(n) == i]
+}
+
+/// The most runners that hand one compiler out: each packs it for that, and more would win nothing by it.
+const HOLDERS_MOST = 8
+
+/// How long a runner asks for a compiler that others hold, in seconds.
+const HANDED_MOST_S = 300
+
+/// The order in which `asker` asks those that hand a compiler out, at its `turn`: each asker begins at another, and at the next
+/// one a turn, so that no one is asked by all.
+export fn handing_order(names: List<RemoteName>, asker: RemoteName, turn: int) -> List<RemoteName> {
+    if names.is_empty() { return [] }
+    let own = parse_int(asker.of.replace("p", "")) ?? 0
+    let first = (own + turn) % names.length
+    names.drop(first).concat(names.take(first))
+}
+
+/// Whether the one that calls builds the compiler whose holders the note at `note` names: `take` takes the lock on it, and the
+/// note is looked at once more under that lock, since the one that had it may have ended its build in between. Where it names one,
+/// `drop` lets the lock go and nothing is built.
+export fn builds_alone(note: string, take: fn() -> bool, drop: fn() -> void) -> bool {
+    if !take() { return false }
+    if holders_at(note).is_empty() { return true }
+    drop()
+    false
+}
+
+/// How many times a waiter elects itself after builders gave their lock up without a build before it stops.
+const ELECTION_TRIES = 3
+
+/// How many times a compiler that did not come whole is asked for.
+const COPY_TRIES = 3
+
+/// Whether the runner `name` says that it holds the compiler kept as `key`; none where it does not answer, and no where it is
+/// no runner any more.
+export fn told_of(name: RemoteName, key: string) -> bool? { match Runner.named(name) { .Ok(r) -> r.store_told(key), .Err(_) -> false } }
+
+/// Which of the runners asked for a compiler hands it over.
+export enum Holder {
+    /// This one says that it holds it.
+    Holds(name: RemoteName)
+    /// None says so, and this one did not answer: it may hold it.
+    Silent(name: RemoteName)
+    /// Each says that it does not.
+    Gone
+}
+
+/// The first of `names` that `told` says holds it, asked in their order.
+export fn holder_among(names: List<RemoteName>, told: fn(RemoteName) -> bool?) -> Holder {
+    mut silent: RemoteName? = null
+    for n in names {
+        let has? = told(n) else {
+            silent = silent ?? n
+            continue
+        }
+        if has { return .Holds(n) }
+    }
+    if silent == null { .Gone } else { .Silent(silent!) }
+}
+
+/// What a waiter for the tree's own avra3 does at the election: take the built avra3, keep waiting while the builder's
+/// lock stands, give up when the builder took too long, or elect itself where the lock was let go without a build.
+export enum ElectionStep {
+    Built
+    Wait
+    /// Its own place held anew, then waits.
+    Holds
+    TimedOut
+    Lost
+}
+
+/// How often one that waits on a runner with no run there holds its place anew, in seconds: a place nobody stands on runs out after 120.
+const HELD_EVERY_S = 30
+
+/// Said of a place on `runner` that another has: false, for the runner is gone to the one that waited there.
+fn given_up(runner: Runner) -> bool {
+    runner
+        .said(
+            "was given to another while this waited there for the tree's own avra3, so another is asked",
+        )
+    false
+}
+
+/// What the waiter of the tree's own avra3 does now, by whether the avra3 stands, the builder's lock stands, and the
+/// seconds it has waited. A cancelled or failed builder leaves neither avra3 nor lock: `.Lost`, so the waiter elects
+/// itself on this same runner, with no other place or tree sent.
+export fn election_step(has_local: bool, has_lock: bool, waited: int) -> ElectionStep {
+    if has_local { return .Built }
+    if !has_lock { return .Lost }
+    if waited >= OWN_SECS { return .TimedOut }
+    if waited > 0 && waited % HELD_EVERY_S == 0 { .Holds } else { .Wait }
+}
+
+/// What a worker looks for a place as, or that it does not yet.
+export enum ElectionSeat {
+    /// The one that builds the tree's own avra3.
+    Builds
+    /// One that is handed it.
+    Helps
+    /// Not yet: the one that builds has no runner yet, and this one might take the only one with the room.
+    Waits
+}
+
+/// How often a standing lock is looked at by this process, whether what holds it still lives, in milliseconds.
+const LOCK_LOOKED_MS = 10000
+
+/// Whether the lock at `at` is worth asking for now: where it does not stand, and else once every `LOCK_LOOKED_MS` for all of
+/// this process, since each asking is three processes.
+fn lock_asked(at: string) -> bool {
+    if !exists(at) { return true }
+    let now = now_ms()
+    if now - lock_looked().get() < LOCK_LOOKED_MS { return false }
+    lock_looked().set(now)
+    true
+}
+
+/// What a worker looks for a place as, by whether the avra3 is built already, whether it is `elected` to build it, whether the
+/// one that is has its runner, and whether this worker is kept to one runner, which is then no other's.
+export fn seat_step(built: bool, elected: bool, seated: bool, kept_to: bool) -> ElectionSeat {
+    if elected && !built { return .Builds }
+    if built || seated || kept_to { .Helps } else { .Waits }
+}
+
+/// What stopped the build `job` ran: its last words that say why, which the verdict carries, then where all it said is.
+fn build_stopped(job: RemoteJob) -> string {
+    let said = text_at(joined_path(job.log, "err")) ?? ""
+    let out = text_at(joined_path(job.log, "out")) ?? ""
+    let last = said.split("\n").map(it.trim()).filter(!it.is_empty() && !is_peak(it)).last() ?? ""
+    let beside = [w for w in [holder_told("${out}\n${said}"), peaks_told("${out}\n${said}")] if !w.is_empty()]
+    "${[first_compile_error(last, out, 0)].concat(beside).join("; ")} (${job.log}/err)"
+}

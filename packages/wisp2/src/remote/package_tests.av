@@ -1,0 +1,191 @@
+//! A PACKAGE'S TESTS: its files of specs and the programs a proof stands beside, and the compiler that judges them.
+use @std.io.{is_file, read_bytes, text_at}
+use @std.path.{dir_of, joined_path, relative_path}
+use @std.test.{HostKind, MEMORY_TOLD, PROOF_KINDS, Proof, leak_licensed}
+use @std.toml.{parse_toml, toml_text}
+use commands.steps.{git_said}
+use remote.hand.{HAND_BUILDS, HAND_RUNS, HAND_TIMED, made_mark}
+use remote.lane.{RemoteLane}
+use remote.round.{RemoteSized}
+use runs.commit.{WispCommit}
+
+/// A package by its directory under `packages/`, and a file of one by its path in that.
+export type RemotePackage = string
+
+export type RemoteSpecFile = string
+
+/// A test: its file, the directory from the tree's root of the package it stands in, which may be nested in the one asked
+/// for, and the proofs beside it, which a file of specs has none of.
+export type RemoteTest = {
+    file: RemoteSpecFile,
+    home: string,
+    proofs: List<Proof>,
+    from: string = "",
+    host: HostKind? = null,
+    size: int = 0,
+}
+
+impl RemoteTest {
+    /// Its path in the package it stands in.
+    fn entry(package: RemotePackage) -> string { relative_path(self.home, joined_path(package.dir(), self.file.of)) }
+
+    /// The directory it runs in, from the tree's root.
+    fn cwd() -> string { if self.from.is_empty() { self.home } else { joined_path(self.from, self.home) } }
+
+    /// What comes before the line that runs it: the `` of the sources it stands in, where those are a commit's.
+    fn reads() -> string {
+        if self.from.is_empty() { return "" }
+        "export AVRA_STD=\$PWD/${self.home.split("/").map((_s) -> "../").join("")}packages; "
+    }
+}
+
+/// The compiler that judges a package's specs. avra2 cannot read avra3's source, so avra3 judges its own until it judges
+/// every package's (MEANING 242).
+export enum SpecJudge {
+    Avra2
+    Avra3
+}
+
+impl SpecJudge {
+    /// The line that runs the test at `entry` from its package's directory, `avra2` the one that judges there. avra2 judges
+    /// a file of specs and a program alike. The tree's own avra3 builds the file as a program and prints the image's path
+    /// on stdout, and that image is run, never a guessed one: one of specs ends by counting them; any other is held to its
+    /// proofs here, once `MADE` says what ran was it, and says what memory it ends holding. It is told the compiler it was made by, as `avra3 test`
+    /// tells it. `own`, where given, is an avra3 already built of the tree; where none is, the one built in place for the
+    /// round builds the file.
+    fn line(
+        entry: string,
+        program: bool,
+        avra2: string = "avra2",
+        packages: string = "..",
+        own: string = "",
+    ) -> string {
+        let built = if own.is_empty() { "${packages}/avra3/build/avra3" } else { own }
+        match self {
+            .Avra2 -> "${avra2} test ${entry}",
+            .Avra3 -> "img=\$(\$${HAND_BUILDS} ${built} \$PWD/${entry}${if program { "" } else { " \$${HAND_TIMED}" }}) && ${made_mark()} && ${if program { "echo ${MADE} && export ${MEMORY_TOLD}=1 && " } else { "" }}export AVRA_COMPILER=\$(realpath ${built}) && exec \$${HAND_RUNS} \"\$img\"",
+        }
+    }
+
+    /// How many files a runner judges at once: one store serves them all. avra2 holds a whole package's program in memory for each.
+    fn width() -> int { match self { .Avra2 -> 1, .Avra3 -> 3 } }
+
+    /// The word its logs and the trunk cache name it by.
+    fn word() -> string { match self { .Avra2 -> "avra2", .Avra3 -> "avra3" } }
+}
+
+/// The line before all that a program avra3 made prints.
+export const MADE = "made:"
+
+/// The status of a run `timeout` stopped.
+export const TIMED_OUT = 124
+
+/// How many seconds what a spec file made may run, and how many its compile may take before that.
+export const SPEC_SECS = 900
+
+export const SPEC_BUILD_SECS = 2400
+
+impl RemotePackage {
+    fn dir() -> string { "packages/${self.of}" }
+
+    /// The compiler its manifest's `[test] by` names to judge its specs: avra2 where it names none.
+    fn judge(root: string) -> Result<SpecJudge, string> {
+        let text = text_at(joined_path(root, "${self.dir()}/avra.toml")) ?? ""
+        let row = parse_toml(text).entries_of("test").find(it.key == "by")
+        match if row == null { null } else { toml_text(row!.value) } ?? "avra2" {
+            "avra2" -> .Ok(SpecJudge.Avra2),
+            "avra3" -> .Ok(SpecJudge.Avra3),
+            other -> .Err("`${self.of}`'s `[test] by` names `${other}`: avra2 or avra3 judge specs"),
+        }
+    }
+
+    /// Its tests in the tree at `root`, by what git lists of it.
+    fn tests(root: string) -> Result<List<RemoteTest>, string> {
+        let listed = git_said(
+            ["ls-files", "-co", "--exclude-standard"]
+                .concat(test_endings().map("${self.dir()}/src/*${it}")),
+        ) ?? ""
+        self.tests_among(listed.split("\n"), root)
+    }
+
+    /// Its tests in `commit`, whose sources stand in the tree at `root`, by what git lists of it there.
+    fn tests_at(commit: WispCommit, root: string) -> Result<List<RemoteTest>, string> {
+        let listed = git_said(
+            ["ls-tree", "-r", "--name-only", commit.of, "--", "${self.dir()}/src"],
+        ) ?? ""
+        self
+            .tests_among(
+                listed.split("\n").filter((f) -> test_endings().any((e) -> f.ends_with(e))),
+                root,
+                commit.dir(),
+            )
+    }
+
+    /// The tests the files of specs and the proofs `listed` make, the largest first, so none of the long ones is left to the
+    /// end. A proof whose program is gone is a test all the same, and one that does not run.
+    fn tests_among(listed: List<string>, root: string, from: string = "") -> Result<
+        List<RemoteTest>,
+        string,
+    > {
+        let at = if from.is_empty() { root } else { joined_path(root, from) }
+        mut files: Map<string, bool> = {}
+        for f in listed {
+            if !f.is_empty() && is_file(joined_path(at, f)) { files.set(program_of(f), true) }
+        }
+        if files.is_empty() { fail "`${self.of}` has no test: name a package under packages/" }
+        let sized = [RemoteSized {
+            test: RemoteTest {
+                file: RemoteSpecFile(relative_path(self.dir(), f)),
+                home: home_of(at, f),
+                proofs: proofs_of(at, f),
+                from: from,
+                host: HostKind.beside(joined_path(at, f)),
+                size: (read_bytes(joined_path(at, f)) catch "".bytes()).length,
+            },
+            size: (read_bytes(joined_path(at, f)) catch "".bytes()).length,
+        } for f in files.keys()]
+        let none: List<RemoteSized> = []
+        let largest = sized
+            .fold(
+                none,
+                (done: List<RemoteSized>, s: RemoteSized) -> done
+                    .filter(it.size >= s.size)
+                    .concat([s])
+                    .concat(done.filter(it.size < s.size)),
+            )
+        .Ok(largest.map(it.test))
+    }
+}
+
+/// How the name of a file of specs ends, and of each proof beside a program.
+fn test_endings() -> List<string> { ["_spec.av"].concat(PROOF_KINDS.map(it.ending())) }
+
+/// The program the proof at `path` stands beside; `path` itself where it is no proof.
+fn program_of(path: string) -> string {
+    let kind? = PROOF_KINDS.find((k) -> path.ends_with(k.ending())) else { return path }
+    "${path.strip_suffix(kind.ending()) ?? path}.av"
+}
+
+/// The proofs beside the file at `path` of the tree at `root`.
+fn proofs_of(root: string, path: string) -> List<Proof> {
+    let beside = joined_path(root, path.strip_suffix(".av") ?? path)
+    let leaks = leak_licensed(text_at(joined_path(root, path)) ?? "")
+    [Proof { kind: k, text: text!, leaks: leaks } for k in PROOF_KINDS for text in [text_at("${beside}${k.ending()}")] if text != null]
+}
+
+/// The directory of the package the file at `path` of the tree at `root` stands in: the nearest above it with a manifest.
+fn home_of(root: string, path: string) -> string {
+    mut dir = dir_of(path)
+    while dir.contains("/") && !is_file(joined_path(root, "${dir}/avra.toml")) { dir = dir_of(dir) }
+    dir
+}
+
+/// The test files `package` has in the tree this is run in.
+export fn suite_files(package: RemotePackage) -> Result<int, string> {
+    let lane = RemoteLane.here()?
+    let files = package.tests(lane.root)?
+    .Ok(files.length)
+}
+
+/// The way from `home`, a directory under `packages/`, back up to `packages/`.
+export fn packages_from(home: string) -> string { home.split("/").filter(!it.is_empty()).drop(1).map((_step) -> "..").join("/") }
