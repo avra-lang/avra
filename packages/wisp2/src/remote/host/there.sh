@@ -59,6 +59,7 @@
 #                                       from of the store root that compiler opens put on the pool, for every other
 #                                       runner to lay instead of building: `<MB> MB as <MB> MB in <s> s: <root>`. A runner that
 #                                       builds one puts it by itself; asked again once more is known, it is put anew
+#   trunk-named <commit> <as>           what stands on the pool as <as>'s told as <commit>'s too, and no octet of it sent again: `named`
 #   trunk-left <kept>                   what a proof left in the folder <kept>, its compiler as `avra3` and what that answered as `store`, laid as
 #                                       links in <kept>/table, with all a put has its root hold built over it: what a table reads as the
 #                                       pool's, before anything is put
@@ -350,7 +351,7 @@ trunk_claimed() { # <commit> [<octets> | met]
 POOL_RELEASE=warm-trunk
 # How large one part is, which a release takes under 2 GB; how many commits the pool keeps; the most MB of a root it takes;
 # how long a claim to one stands, and how often it is asked after, in seconds.
-POOL_PART=${WARM_POOL_PART:-1800m}; POOL_KEPT=3; POOL_MOST=${WARM_POOL_MOST:-9500}; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}
+POOL_PART=${WARM_POOL_PART:-1800m}; POOL_KEPT=3; POOL_AHEAD=6; POOL_MOST=${WARM_POOL_MOST:-9500}; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}
 # How many seconds a put waits for the writers of a store to end.
 export SETTLED_S=${WARM_SETTLED_S:-60}
 # How many seconds a compiler is given to build itself from the root about to be put, which holds all it needs or is refused.
@@ -557,12 +558,16 @@ held_told() { # <status> <most>
 # is made whenever a client first asks, so an older commit's may be the younger.
 pool_landed() { awk '{ all[++n] = $0; has[$0] } END { for (i = 1; i <= n; i++) if (all[i] ~ /^trunk-[^.]*$/ && (all[i] ".landed") in has) print substr(all[i], 7) }' "$1"; }
 # Those of <file> that stay as <commit> is put: it, the newest POOL_KEPT compilers that were the trunk's head, each by the newest
-# commit that has it, and the newest two commits that were not, so one put before it landed takes the place of no landed one, and
-# landings that leave the compiler as it is take the place of no other. <file>.sums says `<commit> <sha256>` of each; a commit it
-# says nothing of has a compiler of its own.
+# commit that has it and the oldest of those it stands through in a row, where the next table begins, and the newest POOL_AHEAD commits that were not, so one put before it landed takes the place of no landed one, and
+# landings that leave the compiler as it is take the place of no other; and of each of those the commit it was put as. <file>.sums says
+# `<commit> <sha256> [<put as>]` of each; a commit it says nothing of has a compiler of its own.
 pool_stays() { # <file> <commit>
   local landed; landed=$(pool_landed "$1")
-  { echo "$2"; [ -z "$landed" ] || echo "$landed" | awk -v sums="$1.sums" 'BEGIN { while ((getline l < sums) > 0) if (split(l, a, " ") == 2) of[a[1]] = a[2] } !seen[$1 in of ? of[$1] : $1]++' | head -n "$POOL_KEPT"; grep -x 'trunk-[^.]*' "$1" | cut -d- -f2 | grep -vxF "${landed:- }" | head -n 2; } | tr '\n' ' '
+  { echo "$2"; [ -z "$landed" ] || echo "$landed" | awk -v sums="$1.sums" -v most="$POOL_KEPT" 'BEGIN { while ((getline l < sums) > 0) if (split(l, a, " ") > 1) of[a[1]] = a[2] }
+      { k = $1 in of ? of[$1] : $1; if (k == was) { if (on) old = $1; next } }
+      { if (old != "") print old; old = ""; was = k; on = !seen[k]++ && ++n <= most; if (on) print }
+      END { if (old != "") print old }'; grep -x 'trunk-[^.]*' "$1" | cut -d- -f2 | grep -vxF "${landed:- }" | head -n "$POOL_AHEAD"; } |
+    awk -v sums="$1.sums" 'BEGIN { while ((getline l < sums) > 0) if (split(l, a, " ") == 3) as[a[1]] = a[3] } { print } $1 in as { print as[$1] }' | tr '\n' ' '
 }
 # Waits until nothing runs that was started with <NAME=value>. A build starts its store's jobs beside itself and ends before them,
 # some under no lock of the store's; each has the build's environment, by which it is known from its first moment on. It fails,
@@ -649,7 +654,7 @@ trunk_put() { # <commit> [<avra3>]
   [ "$STORE" != "$own" ] || { pooled_names "$s" "$root" "$w" > "$t/pooled.names"; echo "$s" > "$t/pooled"; }
   echo "$mb MB as $(( $(cat "$w"/part.* | wc -c) >> 20 )) MB in $(($(date +%s) - t0)) s: $root"; emptied "$w"
   pool_told "$TEMP/pool.$$" || { echo "$UNTOLD"; return 0; }
-  grep -x 'trunk-[^.]*' "$TEMP/pool.$$" | while read -r p; do echo "${p#trunk-} $(pool_down "$p" | cut -d' ' -f5)"; done > "$TEMP/pool.$$.sums"
+  grep -x 'trunk-[^.]*' "$TEMP/pool.$$" | while read -r p; do echo "${p#trunk-} $(pool_down "$p" | cut -d' ' -f5,6)"; done > "$TEMP/pool.$$.sums"
   k=" $(pool_stays "$TEMP/pool.$$" "$c") "
   # a part stands while its commit is kept and, of this commit, while it is of what was just put
   while read -r p; do
@@ -657,6 +662,18 @@ trunk_put() { # <commit> [<avra3>]
     pool_off "$p"
   done < "$TEMP/pool.$$"
   find "$TEMP/pool.$$" "$TEMP/pool.$$.sums" -delete
+}
+# What the pool holds as <as>'s told as <commit>'s too, whose claim goes: the parts stay under the name they were put by, which it says
+# last. It fails, and names nothing, where one of them is there no more.
+trunk_named() { # <commit> <as>
+  local s n root mb sum as i=0 names
+  pool_there || { echo "trunk-named $1: this runner's boot holds no pool" >&2; return 1; }
+  read -r s n root mb sum as <<< "$(pool_down "trunk-$2")"; as=${as:-$2}
+  [ -n "$sum" ] || { echo "trunk-named $1: the pool holds none of $2" >&2; return 1; }
+  names=$(pool_names | cut -d' ' -f2)
+  while [ $i -lt "$n" ]; do grep -qxF "trunk-$as.$s.$i" <<< "$names" || { echo "trunk-named $1: part $i of $as is gone from the pool" >&2; return 1; }; i=$((i + 1)); done
+  pool_off "trunk-$1"; pool_up <(echo "$s $n $root $mb $sum $as") "trunk-$1" || { echo "trunk-named $1: what tells of it did not go up" >&2; return 1; }
+  pool_off "trunk-$1.claim"; echo named
 }
 # A TREE'S OWN COMPILER, put by the runner that has it and laid by every other. It goes up under a name of its own, and only once
 # it stands there whole is it named: `own-<key>.whole`, by the key of what it is built from and how, says `<name> <sha256> <which>
@@ -749,8 +766,8 @@ linked_from_any() { # <dir> <root> <names> <commit>
 }
 # What the pool holds of <commit>'s trunk unpacked in <dir>, and nothing of it laid here.
 trunk_aside() { # <commit> <dir>
-  local s n root mb sum; read -r s n root mb sum <<< "$(pool_down "trunk-$1")"
-  [ -n "$sum" ] && [ "$(free_mb)" -ge $((mb + FLOOR)) ] && trunk_unpacked "$1" "$s" "$n" "$sum" "$2"
+  local s n root mb sum as; read -r s n root mb sum as <<< "$(pool_down "trunk-$1")"
+  [ -n "$sum" ] && [ "$(free_mb)" -ge $((mb + FLOOR)) ] && trunk_unpacked "${as:-$1}" "$s" "$n" "$sum" "$2"
 }
 # What the pool holds as <name>, <mb> MB of the root <root>, laid in the line's store <store> here: `laid`. All of the trunk's root it
 # stands over is linked there first, before the rest is fetched, whichever trunk stands here now. It fails, and lays none of it,
@@ -796,9 +813,9 @@ trunk_unpacked() { # <commit> <stamp> <parts> <sha256> <dir> [only]
 # <commit>'s compiler laid from the pool where it does not stand, and what the pool holds of its root laid into this
 # runner's own; nothing where what stands there was laid before. It fails where the pool has none, or it did not come whole.
 trunk_got() { # <commit> [unasked]
-  local c=$1 t=$TRUNKS/$1 s n root mb sum w t0 t1 only=
+  local c=$1 t=$TRUNKS/$1 s n root mb sum as w t0 t1 only=
   pool_there || return 1
-  read -r s n root mb sum <<< "$(pool_down "trunk-$c")"
+  read -r s n root mb sum as <<< "$(pool_down "trunk-$c")"
   [ -n "$sum" ] || { [ -z "${2:-}" ] || if pool_names | cut -d" " -f2 | grep -qxF "trunk-$c"; then echo "trunk $c: the pool names it, and what tells of it did not come" >&2; else echo "trunk $c: the pool holds none of it" >&2; fi; return 1; }
   # a client asks for the trunk's head alone, and the pool is told once that this was one
   [ -n "${2:-}" ] || [ -f "$t.landed" ] || pool_names | cut -d' ' -f2 | grep -qx "trunk-$c.landed" || pool_up <(echo "$c") "trunk-$c.landed" || :; [ -n "${2:-}" ] || : > "$t.landed"
@@ -809,7 +826,7 @@ trunk_got() { # <commit> [unasked]
   [ "$(free_mb)" -ge $((mb + FLOOR)) ] || only=avra3
   [ -z "$only" ] || [ ! -x "$t/avra3" ] || { echo "trunk $c: $(free_mb) MB free, too few to lay $mb MB and leave $FLOOR MB" >&2; return 1; }
   t0=$(date +%s); mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/laid.XXXXXX")
-  trunk_unpacked "$c" "$s" "$n" "$sum" "$w" "$only" || { emptied "$w"; echo "trunk $c: what the pool holds of it did not come whole" >&2; return 1; }
+  trunk_unpacked "${as:-$c}" "$s" "$n" "$sum" "$w" "$only" || { emptied "$w"; echo "trunk $c: what the pool holds of it did not come whole" >&2; return 1; }
   # a root another compiler opened, idle for the half hour, makes room for this one
   [ -n "$only" ] || ROOT_MINUTES=30 stale_roots
   [ -n "$only" ] || { mkdir -p "$TRUNKS"; pooled_names "$s" "$root" "$w" > "$t.names"; }
@@ -1421,6 +1438,7 @@ case $1 in
   trunk) trunk_state "$2"; trunk_topped "$2" ;;
   trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ;;
   trunk_put) trunk_put "$2" "${3:-}" ;;
+  trunk-named) trunk_named "$2" "$3" ;;
   trunk-left | trunk_left) trunk_left "$2" ;;
   trunk-soon) trunk_soon "$2" "$3" ;;
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;

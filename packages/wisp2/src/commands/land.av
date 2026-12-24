@@ -23,6 +23,7 @@ use commands.land_debt.{
     causes_between,
     causes_with,
     last_judged,
+    table_base,
     last_landing,
     lock_let_go,
     lock_taken,
@@ -61,11 +62,13 @@ use commands.land_looks.{
 }
 use commands.land_put.{
     COMPILERS_SHARED,
+    PROOF_ENDS_MS,
     answers_proven,
     claimed,
     left_line,
     owed_first,
     proof_before,
+    put_ahead,
     put_at,
     put_here,
     put_line,
@@ -542,8 +545,8 @@ fn land_composed(
     if scratch != null { scratch!.forgotten() }
     let unproven = unproven_told(outcome.exit, base)
     if !unproven.is_empty() { fail unproven }
-    // the last landing's table was still owed as this one began
-    if debt is .Unmade {
+    // the last landing's table was still owed as this one began, and by now this one's proof says whether it moves a compiler
+    if debt is .Unmade && debt_of(tree, last, base, tip, lines)? is .Unmade {
         match table_of_last(false) {
             .Ok(_) -> {},
             .Err(why) -> println("    ${why.split("\n")[0]}"),
@@ -644,13 +647,21 @@ fn trunk_under(asked: string) -> Result<string, string> {
     .Ok(base)
 }
 
-/// The table of the commit here beside the trunk's `asked`, made or judged from what is kept, and kept for the landing of the same
+/// The table of the commit here beside `asked`, or the last the trunk has that a table judged, made or judged from what is kept, and kept for the landing of the same
 /// files: a batch asks for it once it is joined, and hears of a count past its limit long before it lands.
 ///
-/// `ahead` of its landing it is made over what its proof left, or not at all: over nothing it would take longer than the landing.
+/// `ahead` of its landing what its proof left is put first, and it is made over that, or not at all: over nothing it would take longer than the landing.
 fn table_alone(asked: string, ahead: bool) -> Result<string, string> {
-    let base = trunk_under(asked)?
+    let base = trunk_under(
+        if asked.is_empty() { table_base(".", WispCommit(git_told(["rev-parse", TRUNK])?)).of } else { asked },
+    )?
     let kept? = land_kept(".", WispCommit(base)) else { fail "a table is kept by the files of a commit, and what stands here is none: commit it first" }
+    if ahead {
+        let why = put_ahead(kept, WispCommit(git_told(["rev-parse", "HEAD"])?))
+        println(
+            "    ${if why.is_empty() { "what its proof left is in the pool before it lands" } else { "!! WHAT ITS PROOF LEFT IS NOT IN THE POOL, so its landing puts it: ${why}" }}",
+        )
+    }
     let _ = landing_table_run(base, causes_between(".", base, "HEAD")?, kept, ahead)?
     .Ok(
         "the landing table holds, and it is kept for a landing that asks for these files beside ${base.substring(0, 10)}",
@@ -900,8 +911,9 @@ fn row_proven(
     let ended: Cell<bool> = Cell.new(false)
     let ahead: Cell<string> = Cell.new("")
     let place = apart_named("table")
-    if !args.has_flag("dry") && table_owed(base, tip) { proof_at.next.set(place) }
-    let holds = () -> if !proof_at.next.get().is_empty() { ahead.set(table_ahead(base, tip, args.arg("task"), place)) }
+    let from = table_base(".", WispCommit(base))
+    if !args.has_flag("dry") && table_owed(from.of, tip) { proof_at.next.set(place) }
+    let holds = () -> if !proof_at.next.get().is_empty() { ahead.set(table_ahead(from.of, tip, args.arg("task"), place)) }
     let proved = spawn proof_run(
         tip,
         args.has_flag("dry"),
@@ -936,8 +948,8 @@ fn row_proven(
     let beside = ahead_told(
         log,
         log.is_empty() || exists("${log}.exit"),
-        kept?.rows(),
-        causes_between(".", base, "HEAD")?,
+        land_kept(".", from)?.rows(),
+        causes_between(".", from.of, "HEAD")?,
     )
     .Ok(
         "${[suites.said, code_told(kept?.other_code()), kept?.widest_told() ?? "", beside].filter(!it.is_empty()).join("; ")}${again}",
@@ -954,13 +966,13 @@ export fn alone_at(lock: string, held: string, looked: Duration = secs(10)) {
     }
 }
 
-/// Whether the landing from `base` to `tip` moves what a table measures, and none is kept of it.
+/// Whether the landing of `tip`, whose table begins at `base`, moves what a table measures, and none is kept of it.
 fn table_owed(base: string, tip: string) -> bool {
     let of = landing_of(base, tip)
     (of.measured(".") catch true) && (of.kept(".") catch { return false }).rows() == null
 }
 
-/// The table of the commit `tip` beside the trunk's `base` begun apart from this command, once its compiler holds and beside its suites, so
+/// The table of the commit `tip` beside `base` begun apart from this command, once its compiler holds and beside its suites, so
 /// the landing after this one finds it made: the log of it. It is made from the tree at `place`.
 fn table_ahead(base: string, tip: string, task: string, place: string) -> string {
     let main = main_checkout(".") catch { return "" }
@@ -1357,6 +1369,7 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt, 
     } }
     let judging = spawn judged_beside(over_judged, over_kept, over_nothing, tip)
     let sooner = spawn first_handed(over_kept, over_nothing, made_key_of(tip))
+    chosen_first(over_kept)
     let status = over_nothing.ran().of
     let whole = over_kept.done.get()
     // nothing is left to hand to where the build over nothing has refused, and one that holds was handed what it is held to
@@ -1373,6 +1386,7 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt, 
     // the one that refused first is why, and the other was stopped for it
     if !unhanded.is_empty() && whole { fail unhanded }
     if !why.is_empty() { fail why }
+    println("    ${half_told(KEPT_HALF, at.kept.get())}; ${half_told(EMPTY_HALF, at.empty.get())}")
     let held = kept?.peaks_from(".") ?? ""
     if !held.is_empty() { println("    the compiler's memory: ${held}") }
     kept?.made_from(".")
@@ -1381,6 +1395,32 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt, 
     holds()
     let seedless = handing.await catch _c -> ""
     if seedless.is_empty() { .Ok(true) } else { .Err(seedless) }
+}
+
+/// How long the build over nothing leaves the choice of a runner to the one over what is kept, in milliseconds: that is the longer of the
+/// two, so where one runner of the soonest kind is free it is that one's.
+const CHOOSES_FIRST_MS = 10000
+
+/// Done once `first` has a runner or has ended, or had its time to choose one.
+fn chosen_first(first: RemoteAsked) {
+    let began = now_ms()
+    while first.at.get() == null && !first.done.get() && now_ms() - began < CHOOSES_FIRST_MS { sleep(ms(100)) }
+}
+
+/// Where the half `called` was built, and by which kind of processor: two unlike ones are why one half waited for the other.
+fn half_told(called: string, on: RemoteName?) -> string {
+    let name? = on else { return kind_told(called, "", null) }
+    kind_told(called, name.of, (Runner.named(name) catch null)?.status()?.is_swift())
+}
+
+/// That in words, `swift` where its processor is of the soonest kind, none where the runner said nothing of it.
+export fn kind_told(called: string, on: string, swift: bool?) -> string {
+    let kind = when {
+        swift == null -> "whose processor is not known"
+        swift! -> "of the soonest kind"
+        _ -> "of another kind"
+    }
+    "${called} on ${if on.is_empty() { "a runner that is gone" } else { on }}, ${kind}"
 }
 
 /// What a proof came to on the runner `on` kept, and put.
@@ -1676,6 +1716,7 @@ fn landing_table_run(base: string, cause: string, kept: LandKept, ahead: bool) -
         reads: false,
         with_commit: base,
         verbose: true,
+        only_wait_ms: PROOF_ENDS_MS,
     }
     let status = asked.ran().of
     kept.rows_from(".")

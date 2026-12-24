@@ -4,6 +4,7 @@
 use @std.engine.asks.{EngineAsk}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.order.{EngineAside, EnginePending}
 use @std.engine.ran.{code_print}
 use @std.engine.store.{EngineMemoryStore, memory_store}
 use @std.test.{same}
@@ -271,4 +272,77 @@ spec "what rests on a question worked out together" {
             "107: 9 worked\n1117: 7 worked",
         )
     }
+}
+
+/// What `top` answers taken up over an edit after which it asks `low` itself, no more by way of `mid`, and over one more in the
+/// same process, which moves what `low` read.
+fn asked_past_its_asker() -> string {
+    let store = memory_store()
+    let holds = Cell.new([1, 0])
+    let asked = definitions(holds)
+        .filter((d) -> d.query == "input")
+        .concat(
+            [
+                defined("low", (e, _n) -> 10 + told(e, "input", 0)),
+                defined("mid", (e, _n) -> told(e, "low", 0)),
+                defined(
+                    "top",
+                    (e, _n) -> told(e, if told(e, "input", 1) == 0 { "mid" } else { "low" }, 0),
+                ),
+            ],
+        )
+    let before = Engine.opened(store, asked)
+    let laid = told(before, "top", 0)
+    before.kept_frontier("w")
+    holds.set([2, 1])
+    let e = Engine.opened(store, asked)
+    e.resumed("w")
+    let past = told(e, "top", 0)
+    holds.set([3, 1])
+    e.changed([asking("input", 0).key])
+    "${laid}, ${past}, ${told(e, "top", 0)}"
+}
+
+spec "a place first asked by one that is asked no more" {
+    then "is owed to who asks it now" { same(asked_past_its_asker(), "11, 12, 13") }
+}
+
+/// What `top` answers after an edit, once each question between it and the input was asked whether it stands, lowest first.
+fn asked_whether_each_stands() -> string {
+    let holds = Cell.new([1])
+    let asked = definitions(holds)
+        .filter((d) -> d.query == "input")
+        .concat(
+            [
+                defined("low", (e, _n) -> 10 + told(e, "input", 0)),
+                defined("mid", (e, _n) -> told(e, "low", 0)),
+                defined("high", (e, _n) -> told(e, "mid", 0)),
+                defined("top", (e, _n) -> told(e, "high", 0)),
+            ],
+        )
+    let e = Engine.opened(memory_store(), asked)
+    let laid = told(e, "top", 0)
+    holds.set([2])
+    e.changed([asking("input", 0).key])
+    let _ = told(e, "input", 0)
+    let stand = ["low", "mid", "high", "top"].filter((q) -> e.held_here(asking(q, 0)))
+    "${laid}, ${told(e, "top", 0)}, stood: ${stand.join(" ")}"
+}
+
+spec "a question asked whether it stands" {
+    then "is owed still to what rests on it" { same(asked_whether_each_stands(), "11, 12, stood: ") }
+}
+
+/// What waits for 1 where two wait for one another, by way of any.
+fn waits_in_a_ring() -> string {
+    let owed = EnginePending {}
+    owed.aside.put(1, Cell.new([EngineAside { place: 2, turn: 1 }]))
+    owed
+        .aside
+        .put(2, Cell.new([EngineAside { place: 1, turn: 1 }, EngineAside { place: 3, turn: 1 }]))
+    owed.with_aside(1).map("${it}").join(" ")
+}
+
+spec "what waits for what waits" {
+    then "is told once each, a ring of them too" { same(waits_in_a_ring(), "1 2 3") }
 }

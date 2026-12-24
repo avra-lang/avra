@@ -22,8 +22,18 @@ use @std.engine.store.{
     EnginePlaced,
     disk_store,
 }
-use @std.io.{exists, list_dir, make_dirs, remove, removed_tree, this_process, write_text}
-use @std.test.{Answer, facts, same}
+use @std.io.{
+    exists,
+    list_dir,
+    make_dirs,
+    read_bytes,
+    remove,
+    removed_tree,
+    this_process,
+    write_bytes,
+    write_text,
+}
+use @std.test.{Answer, Same, facts, same}
 use @std.time.{now_ms, wall_secs}
 
 @Encoded
@@ -130,6 +140,24 @@ fn holds(dir: EnginePath, h: EngineHash) -> bool {
     let store = disk_store(dir)
     defer store.closed()
     store.blob(h)?.length == 100000
+}
+
+/// What the process after says of a blob whose file was cut to its first `n` octets: how many the store lost, whether the
+/// question that names it ran again, whether it reads whole, how many are lost then, and whether one more process works.
+fn cut_to(n: int, says: string) -> Same {
+    in_dir(
+        "cut_${n}",
+        (dir) -> {
+            let file = "${dir.of}/blobs/${ran(dir, "a").blob.spelled()}"
+            let _ = write_bytes(file, (read_bytes(file) catch "".bytes()).slice(0, n))
+            let broken = lost(dir)
+            let again = ran(dir, "a")
+            same(
+                "${broken} ${again.worked} ${holds(dir, again.blob)} ${lost(dir)} ${ran(dir, "a").worked}",
+                says,
+            )
+        },
+    )
 }
 
 /// How many blobs lie in files of their own in the store in `dir`.
@@ -575,6 +603,8 @@ spec "compaction — what the kept frontiers reach" {
             },
         )
     }
+    then "a blob whose file was cut short is made again and written anew, once" { cut_to(50000, "1 true true 0 false") }
+    then "and so is one whose file holds nothing" { cut_to(0, "1 true true 0 false") }
     then "a blob whose file is gone is made again by the question that names it, whether a trace tells of it or a held answer does" {
         in_dir(
             "healed",
@@ -603,7 +633,7 @@ spec "compaction — what the kept frontiers reach" {
     }
 }
 
-/// How many blobs the store in `dir` records whose file is gone.
+/// How many blobs the store in `dir` records whose file is gone or cut short.
 fn lost(dir: EnginePath) -> int {
     let store = disk_store(dir)
     defer store.closed()
@@ -1113,7 +1143,9 @@ spec "a compaction and the code a question ran" {
             (dir) -> {
                 // a list long enough that what lies unreached with it is let go
                 let first = ran_as(dir, 1, "a", ahead: 40000)
-                let away = [ran_as(dir, 1, "a", compact: true, ahead: 40000) for _i in 0..3].distinct().join("; ")
+                let away = [ran_as(dir, 1, "a", compact: true, ahead: 40000) for _i in 0..3]
+                    .distinct()
+                    .join("; ")
                 same(
                     "${first} | ${away} | ${ran_as(dir, 1, "a", ahead: 2)} | ${ran_as(dir, 2, "a", ahead: 2)}",
                     "worked | found true 0 0 | found | worked",

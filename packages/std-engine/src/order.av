@@ -196,6 +196,21 @@ impl EnginePending {
         under
     }
 
+    /// `place`, and each that waits for it to be asked, by way of any, once.
+    fn with_aside(place: int) -> List<int> {
+        mut met: Map<int, bool> = {}
+        met.set(place, true)
+        mut open = [place]
+        while !open.is_empty() {
+            for a in self.aside.get().get(open.pop())?.get() ?? [] {
+                if met.has(a.place) { continue }
+                met.set(a.place, true)
+                open.push(a.place)
+            }
+        }
+        met.keys()
+    }
+
     /// What is set aside, under a place not asked yet, and has its turn at or before `turn`.
     fn aside_by(turn: int) -> List<int> {
         if self.least_aside.get() > turn { return [] }
@@ -270,7 +285,10 @@ impl EngineGraph {
     /// The turn of `place` once it stands first where it may: one that stands and reads nothing comes after nothing, so what
     /// read it late never climbs past where it was first met.
     fn brought_first(place: int) -> int {
-        if self.read_count(place) > 0 || !self.answered(place) || !self.sure_at(place) || self.owed.waiting.has(place) { return self.turn_of(place) }
+        if self.read_count(place) > 0 ||
+            !self.answered(place) ||
+            !self.sure_at(place) ||
+            self.owed.waiting.has(place) { return self.turn_of(place) }
         self.turns.put(place, FIRST_TURN)
         FIRST_TURN
     }
@@ -505,12 +523,14 @@ impl EngineGraph {
                 self.owed.clear_to(self.turn_of(place)))
     }
 
-    /// `place` not looked at, for nothing is sure to ask it: what read it is owed a look.
+    /// `place` not looked at, for nothing is sure to ask it: what read it is owed a look, and what waited for it to be asked
+    /// waits no more.
     fn left_in_doubt(place: int) {
         let owed = self.owed
         if owed.given_up.get() { return }
         owed.clear_no_more(place)
         owed.waiting.drop(place)
+        self.owed_again(owed.aside_taken(place).map(it.place))
         // in doubt before, what read it was told then
         if !owed.doubted.put(place) { return }
         owed.left.set(owed.left.get() + 1)
@@ -543,7 +563,8 @@ impl EngineGraph {
         if there == null { owed.aside.put(under, Cell.new([])) }
         owed.aside_count.set(owed.aside_count.get() + 1)
         owed.aside.get().get(under)!.push(EngineAside { place: place, turn: self.turn_of(place) })
-        self.noted_over(place, self.turn_of(under))
+        // what waits for `place` waits as long as it does
+        for p in owed.with_aside(place) { self.noted_over(p, self.turn_of(under)) }
         if self.turn_of(place) < owed.least_aside.get() { owed.least_aside.set(self.turn_of(place)) }
     }
 
@@ -688,7 +709,8 @@ impl EngineGraph {
         if known.get().has(place) { return false }
         let under = self.owed_under(place, self.turn_of(p), known.get())
         if !under.whole || under.owed.contains(p) { return true }
-        for s in under.seen { known.put(s, true) }
+        // `p` asked of itself says nothing for what reads it
+        for s in under.seen { if s != p { known.put(s, true) } }
         self.owed.clear_of.put(p, known)
         false
     }
@@ -849,7 +871,10 @@ impl Engine {
                     elsewhere = []
                     self.turn_taken(p, place)
                 },
-                .Aside(under) -> graph.set_aside(p, under),
+                .Aside(under) -> {
+                    // one `place` was found not to rest on is not asked for it: nothing waits for what that one asks
+                    if elsewhere.contains(under) { elsewhere = elsewhere.concat(graph.parted(place, p)) } else { graph.set_aside(p, under) }
+                },
                 .After(first) -> {
                     graph.owed_again(elsewhere.concat([p]))
                     elsewhere = []

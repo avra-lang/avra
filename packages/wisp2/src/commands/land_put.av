@@ -2,7 +2,7 @@
 //! store its build from nothing answered into, on the runner it ran on; that very compiler and those answers are put, and no
 //! other compiler is built for it. The commit is claimed as its proof ends, before the trunk moves, so no runner begins to build it: each
 //! lane goes on with the compiler it has, and is told why. The put is the landing's last step, begun by it and waited for by
-//! nobody. One that failed there, or whose runner is gone, is made on another runner, by the very compiler and over a store that holds
+//! nobody. A row puts it before that, as the commit it proved, and the landing then only tells it as its own. One that failed there, or whose runner is gone, is made on another runner, by the very compiler and over a store that holds
 //! nothing. One that failed twice is owed, and the next landing says so first and has it made again beside itself; any runner builds
 //! the trunk's once the claim is past its time, and the next proof puts its own.
 use @std.io.{make_dirs}
@@ -55,6 +55,9 @@ export fn put_anew_line(key: string, sum: string, tip: string) -> string {
     "export ${BUILD_CEILING}; ${laid} && ${at} && { ${put}; s=\$?; find \"\$p\" -delete; exit \$s; }"
 }
 
+/// What tells the compiler the pool holds as `held`'s, and what it answered, as `tip`'s too: a word, and no octet of either.
+export fn named_line(tip: string, held: string) -> string { "${THERE} trunk-named ${tip} ${held}" }
+
 /// How long a put may take before another process may take it on, in seconds.
 const PUT_MOST_S = 2400
 
@@ -82,16 +85,22 @@ impl LandKept {
     fn put_lock() -> string { "${self.own}/put.lock" }
 }
 
-/// `line` run where `held` is kept, over the tree this is run in: why it did not end well, empty where it did. A runner that is
-/// gone took it along, and is not waited for.
-fn asked_there(held: LandStore, line: string, room: RemoteRoom) -> string {
+/// `line` run where `held` is kept, over the tree this is run in, once that is free within `waits_ms`: why it did not end well, empty where
+/// it did. A runner that is gone took it along, and is not waited for.
+fn asked_there(held: LandStore, line: string, room: RemoteRoom, waits_ms: int = 0) -> string {
     let standing = RemoteStanding.now() catch why -> { return why }
     if !standing.has(held.on) { return "${held.on.of}, which kept it, is gone" }
-    line_run(held.on, line, room)
+    line_run(held.on, line, room, waits_ms: waits_ms)
 }
 
-/// `line` run on `on`, or on any runner but those of `avoid`: why it did not end well, empty where it did.
-fn line_run(on: RemoteName?, line: string, room: RemoteRoom, avoid: List<RemoteName> = []) -> string {
+/// `line` run on `on` once that is free within `waits_ms`, or on any runner but those of `avoid`: why it did not end well, empty where it did.
+fn line_run(
+    on: RemoteName?,
+    line: string,
+    room: RemoteRoom,
+    avoid: List<RemoteName> = [],
+    waits_ms: int = 0,
+) -> string {
     let asked = RemoteAsked {
         on: on,
         room: room,
@@ -100,6 +109,7 @@ fn line_run(on: RemoteName?, line: string, room: RemoteRoom, avoid: List<RemoteN
         reads: false,
         verbose: true,
         avoid: Cell.new(avoid),
+        only_wait_ms: waits_ms,
     }
     let status = asked.ran().of
     let lost = asked.error.get()
@@ -202,6 +212,24 @@ export fn put_of_last(tree: string) -> Result<string, string> {
     }
 }
 
+/// How long a proof's own run may still stand on its runner once it has said its last word, in milliseconds.
+export const PROOF_ENDS_MS = 60000
+
+/// What the proof of the commit `tip` left put as that commit's before it lands, so its landing has a word to say and no octet to send, and its
+/// table is made on any runner: why it was not, empty where the pool holds it. It is asked as the lane the runner's next place is kept for.
+/// One that never lands is let go of with the pool's others.
+export fn put_ahead(kept: LandKept, tip: WispCommit) -> string {
+    if kept.proven() == tip { return "" }
+    let held? = kept.stored() else { return "nobody wrote down where its proof left it" }
+    let key = settled_key(tip.of) catch why -> { return why }
+    let _ = make_dirs(kept.own) catch { return "${kept.own} could not be made" }
+    if !lock_taken(kept.put_lock(), PUT_MOST_S) { return "another process puts it now" }
+    let why = put_tried(put_tries(kept, held, key, tip, PROOF_ENDS_MS), () -> "")
+    if why.is_empty() { kept.proves(tip) }
+    lock_let_go(kept.put_lock())
+    why
+}
+
 /// `held` put as `tip`'s, from a tree of its own; the pool then holds what `kept` says.
 fn put_by(kept: LandKept, held: LandStore, tree: string, tip: WispCommit) -> Result<string, string> {
     let _ = make_dirs(kept.own) catch { fail "${kept.own} could not be made" }
@@ -239,23 +267,31 @@ export fn put_tried(tries: List<fn() -> string>, left: fn() -> string) -> string
     why
 }
 
+/// The ways what `kept` says was proven, as `held` and of the compiler `key`, comes to stand in the pool as `tip`'s, the soonest first: told so
+/// where the pool holds it as another commit's, put by the proof's own runner where that is free within `waits_ms`, or by any other.
+fn put_tries(kept: LandKept, held: LandStore, key: string, tip: WispCommit, waits_ms: int = 0) -> List<
+    fn() -> string,
+> {
+    let there = [
+        () -> asked_there(held, put_line(held.tip.of, tip.of), .Left(PUT_DISK_MB), waits_ms),
+        () -> if held.sum.is_empty() {
+            "nobody wrote down which compiler ${held.on.of} proved, so no other runner can put it"
+        } else {
+            line_run(null, put_anew_line(key, held.sum, tip.of), .Whole, [held.on])
+        },
+    ]
+    let pooled? = kept.proven() else { return there }
+    [() -> line_run(null, named_line(tip.of, pooled.of), .Share), ..there]
+}
+
 /// What was proven of the files of the commit this is run in put as that commit's.
 export fn put_here() -> Result<string, string> {
     let tip = WispCommit(git_told(["rev-parse", "HEAD"])?)
     let files = tip.tree()?
-    let held? = kept_as(main_checkout()?, files, files).stored() else { fail "nothing is kept that was proven of ${tip.short()}" }
+    let kept = kept_as(main_checkout()?, files, files)
+    let held? = kept.stored() else { fail "nothing is kept that was proven of ${tip.short()}" }
     let key = settled_key(tip.of)?
-    let why = put_tried(
-        [
-            () -> asked_there(held, put_line(held.tip.of, tip.of), .Left(PUT_DISK_MB)),
-            () -> if held.sum.is_empty() {
-                "nobody wrote down which compiler ${held.on.of} proved, so no other runner can put it"
-            } else {
-                line_run(null, put_anew_line(key, held.sum, tip.of), .Whole, [held.on])
-            },
-        ],
-        () -> trunk_left(".", tip),
-    )
+    let why = put_tried(put_tries(kept, held, key, tip), () -> trunk_left(".", tip))
     if !why.is_empty() { fail why }
     .Ok("what was proven as ${held.tip.short()} is put as ${tip.short()}'s")
 }

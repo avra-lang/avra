@@ -1,0 +1,160 @@
+// THE ORDER HELD TO A JUDGE. A world is questions laid at random over inputs, each reading those below it: which it reads next
+// is said by what it read, and many answer alike whatever they read. A world is built again and again, inputs moved before each
+// build and any of its questions asked, and every answer, and everything found to stand, is held to what plain code makes of it.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+
+@Encoded
+type Spot = { i: int }
+
+@Encoded
+type Worth = { n: int }
+
+/// `count` questions, the first `inputs` of them inputs, and what the inputs hold now.
+type World = { count: int, inputs: int, seed: int, holds: Cell<List<int>> }
+
+/// A number made of both, never below nothing.
+fn stirred(a: int, b: int) -> int { ((a * 31 + b) % 1000003 * 48271 + 11) % 2147483647 }
+
+fn asking(w: World, i: int) -> EngineAsk {
+    EngineQuestion {
+        query: if i < w.inputs { "input" } else { "node" },
+        arguments: Spot { i: i }.saved(),
+    }
+        .keyed()
+}
+
+impl World {
+    /// What `i` answers, each it reads read by `read`: it reads near below it, or anywhere below, the next by what the last
+    /// answered where its number says so.
+    fn worth(i: int, read: fn(int) -> int) -> int {
+        if i < self.inputs { return self.holds.get()[i] }
+        let own = stirred(self.seed, i)
+        mut met = 0
+        for n in 0..1 + own % 5 {
+            let r = stirred(own, if own / 5 % 3 == 0 { n } else { n * 10 + met })
+            let below = if r % 3 == 0 { i } else { [i, 6].min()! }
+            met = (met * 3 + read(i - 1 - r / 3 % below)) % 7
+        }
+        met % [1, 2, 3, 7][own / 15 % 4]
+    }
+
+    /// What each question answers, by plain code.
+    fn truths() -> List<int> {
+        mut out: List<int> = []
+        for i in 0..self.count {
+            let below = out
+            out.push(self.worth(i, (r) -> below[r]))
+        }
+        out
+    }
+
+    fn definitions() -> List<EngineDefinition> {
+        [
+            EngineDefinition {
+                query: "input",
+                body_print: code_print("1"),
+                input: true,
+                run: (_e, a) -> Worth { n: self.holds.get()[Spot.from_saved(a)!.i] }.saved(),
+            },
+            EngineDefinition {
+                query: "node",
+                body_print: code_print("1"),
+                input: false,
+                run: (e, a) -> Worth { n: self.worth(Spot.from_saved(a)!.i, (r) -> self.told(e, r)) }
+                    .saved(),
+            },
+        ]
+    }
+
+    fn told(e: Engine, i: int) -> int { Worth.from_saved(e.asked(asking(self, i)))!.n }
+
+    /// The first question `e` finds to stand, asked nothing of it, whose answer is not `truths`'s.
+    fn stands_wrong(e: Engine, truths: List<int>) -> int? {
+        (0..self.count).find((i) -> e.held_here(asking(self, i)) && self.told(e, i) != truths[i])
+    }
+}
+
+/// What the builds of one world came to: what went wrong first, and how many places were set aside.
+type Built = { wrong: string?, aside: int }
+
+/// A world of `count` questions built `builds` times: some taken up by a process of its own, more in the one before, which is told what moved.
+fn built(count: int, seed: int, builds: int) -> Built {
+    let w = World {
+        count: count,
+        inputs: count / 6 + 1,
+        seed: seed,
+        holds: Cell.new([0 for _i in 0..count / 6 + 1]),
+    }
+    let store = memory_store()
+    mut e = Engine.opened(store, w.definitions())
+    mut aside = 0
+    mut r = seed
+    for b in 0..builds {
+        r = stirred(r, b)
+        let moved = [stirred(r, n) % w.inputs for n in 0..r % 4].distinct()
+        for i in moved { w.holds.set_at(i, (w.holds.get()[i] + 1 + r / 4 % 2) % 3) }
+        if r / 8 % 5 < 3 {
+            e.changed([asking(w, i).key for i in moved])
+        } else {
+            e.kept_frontier("w")
+            aside = aside + e.graph.get().owed.set_aside.get()
+            e = Engine.opened(store, w.definitions())
+            e.resumed("w")
+        }
+        let truths = w.truths()
+        // the last is what a build asks; the others come and go
+        for i in [w.count - 1].concat([stirred(r, 10 + n) % w.count for n in 0..r / 40 % 4]) {
+            let mine = w.told(e, i)
+            if mine != truths[i] {
+                return Built {
+                    wrong: "seed ${seed}, build ${b}: question ${i} answers ${mine} for ${truths[i]}",
+                    aside: aside,
+                }
+            }
+        }
+        let unlawful = e.graph.get().unlawful()
+        if unlawful != null {
+            return Built {
+                wrong: "seed ${seed}, build ${b}: place ${unlawful!} stands on one that does not",
+                aside: aside,
+            }
+        }
+        // what is asked here is laid in another order than a build asks it
+        if r / 160 % 4 != 0 { continue }
+        let stands = w.stands_wrong(e, truths)
+        if stands != null {
+            return Built {
+                wrong: "seed ${seed}, build ${b}: question ${stands!} stands, and answers otherwise",
+                aside: aside,
+            }
+        }
+    }
+    Built { wrong: null, aside: aside + e.graph.get().owed.set_aside.get() }
+}
+
+/// What went wrong first in `worlds`; how many there were where nothing did, and whether any place was set aside.
+fn judged(worlds: List<Built>) -> string {
+    [b.wrong! for b in worlds if b.wrong != null].first() ?? "${worlds.length} right, places set aside: ${worlds.map(it.aside).sum() > worlds.length}"
+}
+
+spec "worlds of questions built again and again, the order deciding what stands" {
+    then "answer as plain code does, small ones" { same(judged([built(18, seed, 30) for seed in 1..401]), "400 right, places set aside: true") }
+    then "and larger ones" { same(judged([built(90, seed, 20) for seed in 1..151]), "150 right, places set aside: true") }
+    then "where what is left in doubt had others waiting for it" {
+        same(
+            judged([built(24, 484, 20), built(30, 575, 20), built(60, 408, 20)]),
+            "3 right, places set aside: true",
+        )
+    }
+    then "where what others wait for waits for another" {
+        same(
+            judged([built(17, 2618, 20), built(17, 5185, 20), built(60, 450, 20)]),
+            "3 right, places set aside: true",
+        )
+    }
+}

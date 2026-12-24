@@ -332,13 +332,18 @@ export const BUSY_WAIT_MS = 20000
 /// How long the one runner a run was told is waited for, in milliseconds: who told it may ask another by then.
 export const ONLY_WAIT_MS = 600000
 
-/// Whether a Busy answer is waited out: on the one runner named for as long as that is waited for, else for a while.
-export fn busy_wait(only: RemoteName?, name: RemoteName, waited_ms: int) -> bool { waited_ms < if refusal_fatal(only, name) { ONLY_WAIT_MS } else { BUSY_WAIT_MS } }
+/// Whether a Busy answer is waited out: on the one runner named for as long as that is waited for, `most_ms`, else for a while.
+export fn busy_wait(
+    only: RemoteName?,
+    name: RemoteName,
+    waited_ms: int,
+    most_ms: int = ONLY_WAIT_MS,
+) -> bool { waited_ms < if refusal_fatal(only, name) { most_ms } else { BUSY_WAIT_MS } }
 
-/// Why the one runner `only` is waited for no longer, after `waited_ms`; nothing where it still is, or none was named.
-export fn only_given_up(only: RemoteName?, waited_ms: int) -> string {
-    if only == null || waited_ms < ONLY_WAIT_MS { return "" }
-    "${only!.of} was not free within ${ONLY_WAIT_MS / 60000} min, and is waited for no longer"
+/// Why the one runner `only` is waited for no longer, after `waited_ms` of `most_ms`; nothing where it still is, or none was named.
+export fn only_given_up(only: RemoteName?, waited_ms: int, most_ms: int = ONLY_WAIT_MS) -> string {
+    if only == null || waited_ms < most_ms { return "" }
+    "${only!.of} was not free${if most_ms == 0 { "" } else { " within ${most_ms / 60000} min" }}, and is waited for no longer"
 }
 
 /// How long a runner that could not take a run as it stood is passed over, in milliseconds: its disk may be cleared, its lane
@@ -908,6 +913,8 @@ export type RemoteSeeker = {
     lane: RemoteLane,
     room: RemoteRoom,
     only: RemoteName? = null,
+    // how long that one is waited for, in milliseconds
+    only_wait_ms: int = ONLY_WAIT_MS,
     worker: int = 0,
     taken: Cell<List<RemoteName>> = Cell.new([]),
     // how many of those there may be before this one looks for its own
@@ -1063,7 +1070,7 @@ impl RemoteSeeker {
             let over = [
                 if self.left() == 0 { NOTHING_LEFT } else { "" },
                 self.follow.refused.get(),
-                only_given_up(self.only, now_ms() - began),
+                only_given_up(self.only, now_ms() - began, self.only_wait_ms),
             ]
                 .find(!it.is_empty()) ?? ""
             if !over.is_empty() {
@@ -1428,7 +1435,7 @@ impl RemoteSeeker {
                     if !wait_busy { return .Ok(null) }
                     let since = busy_since ?? now_ms()
                     busy_since = since
-                    if !busy_wait(self.only, runner.name, now_ms() - since) {
+                    if !busy_wait(self.only, runner.name, now_ms() - since, self.only_wait_ms) {
                         self.passes(runner.name)
                         return .Ok(null)
                     }

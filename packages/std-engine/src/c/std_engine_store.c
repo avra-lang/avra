@@ -1250,14 +1250,20 @@ static void file_taken_up(Store* s, int64_t high, int64_t low) {
     if (said) at->written++;
 }
 
-/* Whether the file of (high, low) stands, and goes on standing while this store does. */
-static int file_stands(Store* s, int64_t high, int64_t low) {
+/* Whether `file` is there and `n` octets long: a file cut short is as gone as one that went. */
+static int file_whole(const char* file, int64_t n) {
+    struct stat st;
+    return stat(file, &st) == 0 && st.st_size == n;
+}
+
+/* Whether the file of (high, low), `n` octets long, stands, and goes on standing while this store does. */
+static int file_stands(Store* s, int64_t high, int64_t low, int64_t n) {
     char file[1100];
     if (!s->sweeping) file_taken_up(s, high, low);
     const Slot* at = table_slot(&s->leaving, high, low);
     if (!s->sweeping && at && at->written & 1) return 0;
     blob_path(s, high, low, file, sizeof file);
-    return access(file, F_OK) == 0;
+    return file_whole(file, n);
 }
 
 static int appended(Store* s, int64_t high, int64_t low, const uint8_t* b, int64_t n, int64_t kind) {
@@ -1369,7 +1375,7 @@ const void* avra_engine_store_got(void* p, int64_t high, int64_t low) {
     got_length = word(record);
     got_kind = word(record + 8);
     if (word(record + 8) != OWN_FILE) return record + HEADER;
-    got_apart = file_stands(s, high, low);
+    got_apart = file_stands(s, high, low, got_length);
     return NULL;
 }
 
@@ -1388,16 +1394,17 @@ int64_t avra_engine_store_contains(void* p, int64_t high, int64_t low) {
     Store* s = p;
     Slot at;
     if (!record_found(s, high, low, &at)) return -1;
-    if (word(s->segments[slot_segment(at)].map + slot_offset(at) + 8) != OWN_FILE) return 0;
-    return file_stands(s, high, low) ? 0 : -1;
+    const uint8_t* record = s->segments[slot_segment(at)].map + slot_offset(at);
+    return word(record + 8) != OWN_FILE || file_stands(s, high, low, word(record)) ? 0 : -1;
 }
 
 /* (high, low) as a file of its own, named by the hash: written once where its octets lie in a segment, so placing a
    blob twice is one file. 0; -1 where the store holds no such blob; -2 where the file cannot be written. */
 int64_t avra_engine_store_placed(void* p, int64_t high, int64_t low) {
+    Store* s = p;
     Slot at;
-    if (!record_found(p, high, low, &at)) return -1;
-    if (file_stands(p, high, low)) return 0;
+    if (!record_found(s, high, low, &at)) return -1;
+    if (file_stands(s, high, low, word(s->segments[slot_segment(at)].map + slot_offset(at)))) return 0;
     const uint8_t* b = avra_engine_store_got(p, high, low);
     if (!b) return -1;
     return blob_written(p, high, low, b, got_length) == 0 ? 0 : -2;
@@ -2174,8 +2181,8 @@ int64_t avra_engine_store_turn_taken(void* p) {
 
 void avra_engine_store_turn_ended(int64_t turn) { avra_lock_ended((int)turn); }
 
-/* How many big blobs the segments standing record whose file is gone, only those last told to be kept where `kept`: of
-   these a whole store has none. Nothing is written. */
+/* How many big blobs the segments standing record whose file is gone or cut short, only those last told to be kept where
+   `kept`: of these a whole store has none. Nothing is written. */
 int64_t avra_engine_store_files_lost(void* p, int64_t kept) {
     Store* s = p;
     if (kept) live_counted(s);
@@ -2193,7 +2200,7 @@ int64_t avra_engine_store_files_lost(void* p, int64_t kept) {
             if (seen.used == told) continue;
             char file[1100];
             blob_path(s, high, low, file, sizeof file);
-            lost += access(file, F_OK) != 0;
+            lost += !file_whole(file, word(g->map + at));
         }
     }
     free(seen.slots);
