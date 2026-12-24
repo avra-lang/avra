@@ -4,6 +4,7 @@ use @std.path.{dir_of, joined_path}
 use @std.process.{cmd, tool_at}
 use @std.test.{HostKind, same, write_file, must}
 use remote.dealing.{RemoteLine}
+use remote.hand.{HandTold}
 use remote.lane.{RemoteLane}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.known.{kept_compiler, tree_stood_on, trunk_known, trunk_kept_path, trunk_stored_path}
@@ -52,7 +53,7 @@ fn round_by(judge: SpecJudge, own: string, by: string) -> RemoteRound {
 fn judged_by(round: RemoteRound, by: string) -> bool {
     let test = round.test_of(RemoteTest { file: "src/a_spec.av", home: "packages/p" })
     test.by == by &&
-        round.hand().contains("WISP_BUILDS=\"timeout 2400\" WISP_RUNS=\"timeout 900\"") &&
+        round.hand().contains("WISP_BUILDS=\"timeout 2400\" WISP_RUNS=\"\${w}timeout 900\"") &&
         round.hand().contains("bare=(timeout 3300 sh -c \"\$3\")") &&
         !test.line.contains("timeout 1500 avra3")
 }
@@ -156,6 +157,7 @@ fn ran_there(
     host: HostKind = HostKind.Elf,
     apart: int = 1,
     image: string = "i1",
+    asked: string = "",
 ) -> RemoteRound {
     let round = round_over(root, files, true)
     let _ = round.known_told()
@@ -163,11 +165,27 @@ fn ran_there(
         round
             .green_kept(
                 SpecLog(said).run_of(f, SpecLog(said).verdict(status), "build/log") with { host: host },
-                apart,
-                image,
+                told_by(apart, image, asked),
             )
     }
     round
+}
+
+/// What a runner of `image` told of a file judged so, which asked for the folders `asked` past its key.
+fn told_by(apart: int, image: string, asked: string = "") -> HandTold {
+    HandTold {
+        at: 0,
+        status: 0,
+        compile_ms: 1,
+        run_ms: 1,
+        compiler: "c",
+        root: "r",
+        out: "",
+        err: "",
+        apart: apart,
+        image: image,
+        asked: asked,
+    }
 }
 
 /// A round over `files` of the checkout at `root`, which asks no runner a question it would wait long for.
@@ -311,10 +329,45 @@ spec "a landing's round over files that were green before" {
         write_file("${root}/packages/p/src/p.av", "two\n")
         let green = SpecLog("0 failed, 3 passed in @p\n")
         round
-            .green_kept(green.run_of(files[0], .Ran(0, 3), "build/log") with { host: HostKind.Elf }, 1, "i1")
+            .green_kept(
+                green.run_of(files[0], .Ran(0, 3), "build/log") with { host: HostKind.Elf },
+                told_by(1, "i1"),
+            )
         let edited = told_of(root, files)
         write_file("${root}/packages/p/src/p.av", "let beside = \"../q\"\n")
         same("${edited}, ${told_of(root, files)}", "0, 1 ${files[0]}")
+    }
+    then "asks for none that read past its key while what lies in the folders it told stands, and again once that moved" {
+        let root = checkout("again-past")
+        write_file("${root}/packages/z/src/z.av", "one\n")
+        let _ = ran_there(root, files, apart: 2, asked: "packages/z/src")
+        let stood = told_of(root, files)
+        write_file("${root}/packages/z/src/z.av", "two\n")
+        let edited = told_of(root, files)
+        write_file("${root}/packages/z/src/z.av", "one\n")
+        write_file("${root}/packages/z/src/new.av", "one\n")
+        same("${stood}, ${edited}, ${told_of(root, files)}", "2 ${files.join(" ")}, 0, 0")
+    }
+    then "asks again for one that was red over what lay there, and for none once that is mended and it is green" {
+        let root = checkout("again-past-red")
+        write_file("${root}/packages/z/src/z.av", "one\n")
+        let _ = ran_there(
+            root,
+            files,
+            "FAIL b > c\n1 failed, 2 passed in @p\n",
+            1,
+            apart: 2,
+            asked: "packages/z/src",
+        )
+        let red = told_of(root, files)
+        write_file("${root}/packages/z/src/z.av", "two\n")
+        let _ = ran_there(root, files, apart: 2, asked: "packages/z/src")
+        same("${red}, ${told_of(root, files)}", "0, 2 ${files.join(" ")}")
+    }
+    then "asks again for one that read past its key and told nothing that a key holds" {
+        let root = checkout("again-past-untold")
+        let _ = ran_there(root, files, apart: 2, asked: "!")
+        same(told_of(root, files), "0")
     }
     then "asks for none its own round ran over this very tree, though no key keeps it" {
         let root = checkout("again-tree")

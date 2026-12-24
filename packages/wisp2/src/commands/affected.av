@@ -1,10 +1,10 @@
 //! `wisp2 affected` — THE SUITES A CHANGE OWES, DERIVED. The files a change touched since `<base>` (the tree's
-//! merge-base with its trunk where none is named; the working tree's own edits and new files besides) name the
-//! packages they stand in, and every package reaching one joins, until the set stops growing: by a manifest's
-//! `[dependencies]` row or a `use @std.<x>` in any of its files, its tests' too, since a suite exercises what it
-//! imports. A change to any test owes the suite that holds every test to a law. A change inside THE NEW COMPILER —
-//! a package avra3's library is made of, or the runtime it links — owes every suite, since the new compiler builds
-//! every one. The OLD compiler's packages owe nothing: `cli`, what reaches it, and what outside the new compiler only
+//! merge-base with its trunk where none is named; the working tree's own edits and new files besides) owe every
+//! package a run of which finds one of them: its own files, the sources of each package its files name, by an import or
+//! by a path, and of all those import in turn (`found_by`, the rule its kept verdicts are keyed by, so a verdict that is
+//! let go of is asked again), and what lies in a folder one of its files told it read past those (`read_past.av`). A
+//! change to any test owes the suite that holds every test to a law. A change inside THE NEW COMPILER — a package
+//! avra3's library is made of, or the runtime it links — owes every suite, since the new compiler builds every one. The OLD compiler's packages owe nothing: `cli`, what reaches it, and what outside the new compiler only
 //! they reach. Suites are ordered by how much of the new compiler each one's library reaches, most first.
 //!
 //! `--run` runs each by build/avra2 under tools/watch.sh, as many at once as the machine holds, and judges each against
@@ -24,6 +24,12 @@ use @std.toml.{TomlDoc, parse_toml, toml_field, toml_text}
 use commands.measure.{costs_judged}
 use commands.prove.{asked_for, commits_made, proven}
 use commands.steps.{git_said, printed, run_of, step, told, tree_root}
+use remote.compiler_key.{names_in}
+use remote.known.{main_checkout}
+use remote.lane.{RemoteLane}
+use remote.read_past.{is_past, past_told}
+use remote.spec_key.{PAST, VERDICTS, found_by, is_found, places_of}
+use remote.tree.{RemoteTree}
 use runs.way.{STANDING, standing_compiler}
 
 type AffectedCmd = {}
@@ -66,9 +72,10 @@ const BASELINE = "tools/affected.baseline"
 const LOGS = "build/affected"
 
 /// A package of the tree: its directory under `packages/`, the packages its library reaches, the packages any of its
-/// files reach, whether it carries a suite — a file of specs, or a program beside its `.expected` — and how large its
-/// library's own files are, in octets.
-type Package = { dir: string, library: List<string>, reaches: List<string>, suite: bool, octets: int }
+/// files reach, whether it carries a suite — a file of specs, or a program beside its `.expected` — how large its
+/// library's own files are, in octets, the places of the tree a run of it finds, by which its kept verdicts are keyed, and the folders its files told they read past
+/// those.
+type Package = { dir: string, library: List<string>, reaches: List<string>, suite: bool, octets: int, found: List<string>, past: List<string> = [] }
 
 /// The word a `use @std.<word>` names a package by.
 type Worded = { word: string, dir: string }
@@ -146,19 +153,21 @@ export fn owed_since(base: string) -> Result<Owed, string> { derived(base) }
 /// What the change since `base` owes, read from the tree.
 fn derived(base: string) -> Result<Owed, string> {
     let since = if base.is_empty() { trunk_base()? } else { base }
-    let tree = tree_packages()
+    let tree = tree_packages()?
     if tree.is_empty() { fail "read no package under ${PACKAGES}/ — run it from the tree's root" }
-    .Ok(owed(tree, changed_since(since)?))
+    let standing = (printed(run_of("git", ["ls-files"])?)?).split("\n")
+    .Ok(owed(tree, changed_since(since)?, standing))
 }
 
-/// What a change to `files` owes, over the packages `tree`.
-fn owed(tree: List<Package>, files: List<string>) -> Owed {
+/// What a change to `files` owes, over the packages `tree`: each suite whose kept verdicts it lets go of, since a run of it finds one
+/// of them, or a file of it read one past its key where the tree holds `standing`.
+fn owed(tree: List<Package>, files: List<string>, standing: List<string> = []) -> Owed {
     let tested = files.any(it.contains("/tests/"))
-    let touched = [p.dir for p in tree if files.any(it.starts_with("${PACKAGES}/${p.dir}/")) || tested && p.dir == TESTS_JUDGE]
+    let touched = [p.dir for p in tree if files.any(it.starts_with("${PACKAGES}/${p.dir}/"))]
     let compiler = made_of([NEW_COMPILER], tree)
     let old = old_packages(tree, compiler)
     let changed = touched.any((d) -> compiler.contains(d)) || files.any(it.starts_with(RUNTIME))
-    let reached = if changed { tree.map(it.dir) } else { reaching(touched, tree) }
+    let reached = [p.dir for p in tree if changed || files.any((f) -> p.reads(f, standing)) || tested && p.dir == TESTS_JUDGE]
     let suites = [p for p in tree if p.suite && reached.contains(p.dir) && !old.contains(p.dir)]
     Owed {
         suites: suites
@@ -224,15 +233,34 @@ fn closed(from: List<string>, step: fn(List<string>) -> List<string>) -> List<st
     if grown.length == from.length { from } else { closed(grown, step) }
 }
 
-/// Every package of the tree, in byte order.
-fn tree_packages() -> List<Package> {
-    let dirs = in_order([d for d in list_dir(PACKAGES) catch [] if exists(manifest_path(d))])
-    let words = [Worded { word: w!, dir: d } for d in dirs for w in [std_word(d)] if w != null]
-    dirs.map((d) -> package_of(d, words))
+impl Package {
+    /// Whether a change of the file at `path` lets go of a verdict kept of it, where the tree holds `standing`.
+    fn reads(path: string, standing: List<string>) -> bool { is_found(path, self.found) || is_past(path, self.past, standing) }
 }
 
-/// The package at `dir`, its files read.
-fn package_of(dir: string, words: List<Worded>) -> Package {
+/// Every package of the tree, in byte order.
+fn tree_packages() -> Result<List<Package>, string> {
+    let lane = RemoteLane.here()?
+    let files = RemoteTree { lane: lane }.files()?
+    let places = places_of(files)
+    let named = names_in(lane.root, files)?
+    let main = main_checkout(lane.root)?
+    let dirs = in_order([d for d in list_dir(PACKAGES) catch [] if exists(manifest_path(d))])
+    let words = [Worded { word: w!, dir: d } for d in dirs for w in [std_word(d)] if w != null]
+    let found = (d: string) -> found_by(joined_path(PACKAGES, d), places, named)
+    .Ok([package_of(d, words, found(d)) with { past: past_of(main, d) } for d in dirs])
+}
+
+/// The folders the files of the package at `dir` told they read past its key, as the main checkout at `main` keeps them.
+fn past_of(main: string, dir: string) -> List<string> {
+    past_told(text_at(joined_path(main, "${VERDICTS}/${dir}/${PAST}")) ?? "")
+        .values()
+        .flatten()
+        .distinct()
+}
+
+/// The package at `dir`, whose runs find `found`, its files read.
+fn package_of(dir: string, words: List<Worded>, found: List<string>) -> Package {
     let files = files_under(joined_path(joined_path(PACKAGES, dir), "src"))
     let rows = dependency_rows(dir)
     let read = [file_reach(f, dir, words) for f in files if f.ends_with(".av")]
@@ -242,6 +270,7 @@ fn package_of(dir: string, words: List<Worded>) -> Package {
         reaches: rows.concat([d for r in read for d in r.reaches]).distinct(),
         suite: files.any(it.ends_with("_spec.av") || it.ends_with(".expected")),
         octets: read.filter(!it.test).map(it.octets).sum() ?? 0,
+        found: found,
     }
 }
 

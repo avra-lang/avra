@@ -1,36 +1,51 @@
 // What a change owes, over a tree of packages.
 use @std.test.{same}
 use commands.affected.{Package, owed, std_use}
+use remote.spec_key.{found_by}
 
-/// A package with a suite, whose library reaches `library` and whose tests reach `tested` besides.
-fn pkg(dir: string, library: List<string>, tested: List<string> = []) -> Package {
+/// A package with a suite, whose library reaches `library`, whose tests reach `tested` besides, and whose files name the paths of
+/// `named`.
+fn pkg(dir: string, library: List<string>, tested: List<string> = [], named: List<string> = []) -> Package {
     Package {
         dir: dir,
         library: library,
         reaches: library.concat(tested),
         suite: true,
         octets: if dir == "std-avra" { 100 } else { 10 },
+        found: library.concat(tested).concat(named),
     }
 }
 
-/// The new compiler over a front end, a syntax and an engine; a relation and a url whose tests read the engine and a graph; a server
-/// beside it all; and the old compiler over the front end, with a package only it reaches and one it shares.
+/// `tree`, each package told what a run of it finds.
+fn finding(tree: List<Package>) -> List<Package> {
+    let lines = ["${p.dir} ${verb} ${n}" for p in tree for verb in ["names", "uses"] for n in if verb == "names" { p.found } else { p.library }]
+    let places = tree.map((p) -> "packages/${p.dir}")
+    [p with { found: found_by("packages/${p.dir}", places, lines) } for p in tree]
+}
+
+/// The new compiler over a front end, a syntax and an engine; a relation and a url whose tests read the engine and a graph; mail over
+/// the url; a server beside it all, and a site that names its path; and the old compiler over the front end, with a package only it
+/// reaches and one it shares.
 fn tree() -> List<Package> {
-    [
-        pkg("avra3", ["std-avra", "std-engine"]),
-        pkg("std-avra", ["std-syntax", "std-engine"]),
-        pkg("std-syntax", []),
-        pkg("std-engine", []),
-        pkg("std-relation", [], ["std-engine"]),
-        pkg("std-graph", []),
-        pkg("std-url", [], ["std-graph"]),
-        pkg("std-http", ["std-ui"]),
-        pkg("std-ui", []),
-        pkg("cli", ["std-avra", "std-avrac", "std-ui"]),
-        pkg("std-avrac", []),
-        pkg("avra2", ["cli"]),
-        pkg("wisp", []),
-    ]
+    finding(
+        [
+            pkg("avra3", ["std-avra", "std-engine"]),
+            pkg("std-avra", ["std-syntax", "std-engine"]),
+            pkg("std-syntax", []),
+            pkg("std-engine", []),
+            pkg("std-relation", [], ["std-engine"]),
+            pkg("std-graph", []),
+            pkg("std-url", [], ["std-graph"]),
+            pkg("std-mail", ["std-url"]),
+            pkg("std-http", ["std-ui"]),
+            pkg("std-ui", []),
+            pkg("site", [], [], ["std-ui"]),
+            pkg("cli", ["std-avra", "std-avrac", "std-ui"]),
+            pkg("std-avrac", []),
+            pkg("avra2", ["cli"]),
+            pkg("wisp", []),
+        ],
+    )
 }
 
 /// The suites a change to `files` owes, in the order they start.
@@ -57,7 +72,7 @@ spec "wisp2/affected" {
     }
     given "a change inside the new compiler" {
         then "every suite is owed but the old compiler's, the one reaching most of the compiler first" {
-            suites(["packages/std-syntax/src/a.av"]) == "avra3 std-avra std-syntax std-engine std-relation std-graph std-url std-http std-ui wisp"
+            suites(["packages/std-syntax/src/a.av"]) == "avra3 std-avra std-syntax std-engine std-relation std-graph std-url std-mail std-http std-ui site wisp"
         }
         then "the runtime is the compiler's" {
             owed(tree(), ["runtime/avra_runtime.c"]).compiler
@@ -76,14 +91,22 @@ spec "wisp2/affected" {
         }
     }
     given "a change outside the new compiler" {
-        then "its package and every package reaching it are owed" {
-            suites(["packages/std-ui/src/a.av"]) == "std-http std-ui"
+        then "its package is owed, and every package that reaches it or names its path" {
+            same(suites(["packages/std-ui/src/a.av"]), "std-http std-ui site")
         }
-        then "a package whose tests alone reach it is owed too" {
-            suites(["packages/std-graph/src/a.av"]) == "std-graph std-url"
+        then "a package whose tests alone reach it is owed too, and none that imports that one" {
+            same(suites(["packages/std-graph/src/a.av"]), "std-graph std-url")
         }
-        then "a change to a test owes the suite that judges every test" {
-            suites(["packages/std-ui/src/tests/a_spec.av"]) == "std-http std-ui wisp"
+        then "a change to a test owes its own package, since no other's run finds it, and the suite that judges every test" {
+            same(suites(["packages/std-ui/src/tests/a_spec.av"]), "std-ui wisp")
+        }
+        then "a package whose file told it read a folder past its key is owed by a change in that folder, and by none below it" {
+            let read = [p with { past: if p.dir == "std-mail" { ["tools"] } else { [] } } for p in tree()]
+            let owes = (file: string) -> owed(read, [file], [file, "tools/deep/b"]).suites.join(" ")
+            same(
+                "${owes("tools/t.sh")}; ${owes("tools/deep/a")}; ${owes("docs/a.md")}",
+                "std-mail; ; ",
+            )
         }
         then "a file in no package owes nothing" {
             suites(["docs/a.md"]) == ""

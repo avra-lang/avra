@@ -1,0 +1,92 @@
+//! WHAT A TEST READ PAST ITS KEY. A file that is red with all its package's key leaves out hidden from it, and green with nothing hidden,
+//! rests on something no text of the package names. Its second run is traced, and tells the folders it asked for among those that had
+//! been hidden. Its green is then kept by the package's key and by what lies in those folders: each file in one, and the name of each
+//! folder in it, so that a new file counts as an edited one does. A change that lies in one of them owes its package,
+//! wherever that stands, whose other files are kept by the key.
+//!
+//! IT TELLS NOTHING, and runs every time, where no key could hold what it asked for: another host, a folder no tree is sent with,
+//! what stands beside the tree, or nothing that was hidden.
+use @std.hash.{blake3_hex}
+use @std.text.{text_before}
+use remote.tree.{RemoteFile}
+
+/// The words before a run that have it tell every file it and what it starts ask for, and every host, into the file named after them.
+export const TRACED: string = "strace -f --seccomp-bpf -y -qq -e trace=%file,connect -e signal=none -o"
+
+/// Each path of a trace that lies under a hidden place, once, whole; `!` where another host was asked for. The packages' own folder is
+/// told where it was listed, since a new package lies under no place that was hidden: a shell looks at each folder above it as it starts.
+const ASKED: string = "FILENAME == ARGV[1] { h[\$2]; next }
+/connect\\(/ { if (/sa_family=AF_INET6?,/ && (/htons\\(53\\)/ || !/\"127\\.|\"::1\"/)) { print \"!\"; exit } next }
+{ i = index(\$0, \"\\\"\"); if (!i) next; r = substr(\$0, i + 1); p = substr(r, 1, index(r, \"\\\"\") - 1)
+  if (p !~ /^\\//) { b = P; if (match(substr(\$0, 1, i - 1), /<[^>]*>/)) b = substr(\$0, RSTART + 1, RLENGTH - 2); p = b \"/\" p }
+  n = split(p, s, \"/\"); m = 0
+  for (k = 1; k <= n; k++) if (s[k] == \"..\") { if (m) m-- } else if (s[k] != \"\" && s[k] != \".\") o[++m] = s[k]
+  p = \"\"; for (k = 1; k <= m; k++) p = p \"/\" o[k]
+  if (p == T \"/packages\") { if (/O_DIRECTORY/) print p; next } if (p in seen) next; seen[p]
+  for (q = p; q != \"\"; sub(/\\/[^\\/]*\$/, \"\", q)) if (q in h) { print p; next } }"
+
+/// The folders those paths lie in, from the tree's root, on one line; `!` where one stands that the tree was not sent with.
+const FOLDERS: string = "FILENAME == ARGV[1] { p = substr(\$0, index(\$0, \" \") + 1); f[p]; while (sub(/\\/[^\\/]*\$/, \"\", p)) d[p]; next }
+{ k = substr(\$0, 1, 1); p = substr(\$0, 3); if (index(p, T) != 1) { bad = 1; exit } p = substr(p, length(T) + 1) }
+p !~ /^[A-Za-z0-9_.\\/@+-]+\$/ || k == \"d\" && !(p in d) || k == \"f\" && !(p in f) { bad = 1; exit }
+{ if (k != \"d\" && !sub(/\\/[^\\/]*\$/, \"\", p)) p = \".\"; if (!(p in out)) { out[p]; l = l \" \" p } }
+END { print bad ? \"!\" : substr(l, 2) }"
+
+/// The shell words that tell, from a tree's root, the folders the trace \$1 asks for of the places hidden by the table \$2, by a run
+/// that stood in \$3.
+export const PAST_LISTED: string = "awk -v T=\"\$PWD\" -v P=\"\$3\" '${ASKED}' \"\$2\" \"\$1\" | while IFS= read -r q; do if [ -d \"\$q\" ]; then echo \"d \$q\"; elif [ -e \"\$q\" ]; then echo \"f \$q\"; else echo \"n \$q\"; fi; done | awk -v T=\"\$PWD/\" '${FOLDERS}' .warm-list -"
+
+/// The folders a run told by `asked`; none where it told nothing a green can be kept by.
+export fn folders_asked(asked: string) -> List<string> { asked.split(" ").filter((f) -> !f.is_empty() && f != "!") }
+
+/// The line that keeps what `file` asked for last.
+export fn past_line(file: string, folders: List<string>) -> string { "${file}\t${folders.join(" ")}\n" }
+
+/// What `kept` says each file asked for last.
+export fn past_told(kept: string) -> Map<string, List<string>> {
+    mut said: Map<string, List<string>> = {}
+    // a line cut short as its writer ended tells nothing
+    let lines = kept.split("\n")
+    for line in lines.take(if kept.ends_with("\n") { lines.length } else { lines.length - 1 }) {
+        let at = line.index_of("\t")
+        if at > 0 { said.set(line.substring(0, at), folders_asked(line.substring(at + 1, line.length))) }
+    }
+    said
+}
+
+/// The way of `steps` that leads to its folder `deep`; the root's is a point.
+fn way(steps: List<string>, deep: int) -> string { if deep == 0 { "." } else { steps.take(deep).join("/") } }
+
+/// What the file `of` is to each of `folders`: itself in the one it lies in, and in one above, the name of the folder on the way to it.
+fn lies(of: RemoteFile, folders: Map<string, bool>) -> List<string> {
+    let steps = of.path().split("/")
+    [if i == steps.length - 1 { of.of } else { "${way(steps, i + 1)}/" } for i in 0..steps.length if folders.has(way(steps, i))]
+}
+
+/// What parts a file from what lies in the folders it read, in the name a verdict of it is kept under.
+const OVER: string = "#"
+
+/// Whether `name` is one a verdict is kept under that holds what lies in some folders.
+export fn is_past_name(name: string) -> bool { name.contains(OVER) }
+
+/// The name a verdict of `file` is kept under, which holds what lies in `folders` of a tree of `files`; its own where there are none.
+export fn past_name(file: string, folders: List<string>, files: List<RemoteFile>) -> string {
+    if folders.is_empty() { return file }
+    mut asked: Map<string, bool> = {}
+    for f in folders { asked.set(f, true) }
+    let laid = [l for f in files for l in lies(f, asked)].distinct()
+    "${file}${OVER}${blake3_hex(folders.sorted_by(text_before).concat(laid).join("\n").bytes()).substring(0, 16)}"
+}
+
+/// Whether a change of the file at `path` changes what lies in one of `folders`, where the tree holds `standing`: it lies in one, or it
+/// is all there is of a folder in one.
+export fn is_past(path: string, folders: List<string>, standing: List<string>) -> bool {
+    if folders.is_empty() { return false }
+    let steps = path.split("/")
+    (0..steps.length)
+        .any(
+            (i) -> folders.contains(way(steps, i)) &&
+                (i == steps.length - 1 ||
+                    !standing.any((p) -> p != path && p.starts_with("${way(steps, i + 1)}/"))),
+        )
+}
