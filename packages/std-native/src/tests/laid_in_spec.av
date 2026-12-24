@@ -315,3 +315,97 @@ spec "the box of a closure whose code is laid" {
         same(kept(laid(caught("avra_array_push_moved"), [apply, lambda])), "-0")
     }
 }
+
+/// What an unwind owes in `b`, each time it is said.
+fn owed(b: Body) -> string {
+    [w for i in b.ins for w in match i { .Owed(rs, _) -> ["[${rs.map("${it.index}").join(" ")}]"], rest -> [] }]
+        .join(" ")
+}
+
+spec "what an unwind owes where a small fn is laid in" {
+    let holds = small("g", [Ins.Un(r(1), .Not, r(0)), Ins.Owed([r(1)], []), Ins.RetVal(r(1))])
+    then "is the small fn's own before its caller's, and the caller's again past it" {
+        same(
+            owed(laid(turned([Ins.Owed([r(0)], []), call(2, "g", 0), call(3, "h", 2)]), [holds])),
+            "[0] [2 0] [0]",
+        )
+    }
+    then "is the caller's alone where the small fn owes nothing" {
+        same(
+            owed(
+                laid(
+                    turned([Ins.Owed([r(0)], []), call(2, "g", 0), call(3, "h", 2)]),
+                    [small("g", NEGATED)],
+                ),
+            ),
+            "[0]",
+        )
+    }
+}
+
+/// What an unwind owes where `apply` calls `lambda`, which traps where it reads a list: past what laying it here says, the
+/// calls of that row, each with what was owed there.
+fn owed_at_reads(b: Body) -> string {
+    mut now = ""
+    mut out: List<string> = []
+    for i in b.ins {
+        match i {
+            .Owed(rs, _) -> { now = rs.map("${it.index}").join(" ") },
+            .CallRt(_, callee, _) -> if callee == "avra_array_get" { out.push("[${now}]") },
+            rest -> {},
+        }
+    }
+    out.join(" ")
+}
+
+spec "what an unwind owes in a lambda laid where it is called" {
+    let list = Layout.Boxed(BoxKind.List)
+    let apply = applying(APPLY)
+    let traps = code(
+        "lambda",
+        [
+            Ins.ConstInt(r(2), 1),
+            Ins.CallRt(r(3), "avra_slot_get", [r(0), r(2)]),
+            Ins.CallRt(r(4), "avra_array_get", [r(3), r(1)]),
+            Ins.RetVal(r(4)),
+        ],
+    ) with { layouts: [CLOSURE, Layout.Word, Layout.Word, list, Layout.Word] }
+    // the caller's list 0, caught by the closure 3 it lays past the word 1 it is called with
+    let holding = (row: string, turn: fn(List<Ins>) -> List<Ins>) -> small(
+        "f",
+        [
+            Ins.ConstInt(r(1), 7),
+            Ins.FnAddr(r(2), "lambda"),
+            Ins.FrameBox(r(3), 2),
+            Ins.Owed([r(3), r(0)], []),
+            push(3, 2),
+            Ins.CallRtVoid(row, [r(3), r(0)]),
+        ]
+            .concat(turn([Ins.Call(r(4), "apply", [r(3), r(1)])]))
+            .concat([Ins.Release([r(3)]), Ins.RetVal(r(1))]),
+    ) with { layouts: [list, Layout.Word, Layout.Word, CLOSURE, Layout.Word, Layout.Truth], seats: [list] }
+    let once = (call: List<Ins>) -> call
+    let turning = (call: List<Ins>) -> [
+        Ins.ConstBool(r(5), true),
+        Ins.LoopStart,
+        Ins.LoopCond(r(5)),
+    ]
+        .concat(call)
+        .concat([Ins.LoopEnd])
+    then "is what the box held, beside what the caller holds of its own" {
+        same(owed_at_reads(laid(holding("avra_array_push_owned", once), [apply, traps])), "[0 0]")
+    }
+    then "is that in a loop too" {
+        same(
+            owed_at_reads(laid(holding("avra_array_push_owned", turning), [apply, traps])),
+            "[0 0]",
+        )
+    }
+    then "is the box itself where it stands" {
+        let named = laid(holding("avra_array_push_owned", once), [apply])
+        same(owed(named), "[3 0]")
+    }
+    then "holds nothing of the box before a value is laid in it" {
+        same(owed(laid(holding("avra_array_push_owned", once), [apply, traps])), "[0] [0 0]")
+    }
+}

@@ -8,8 +8,9 @@ use @std.engine.engine.{in_force}
 use @std.engine.files.{file_text}
 use @std.link.{LinkKind}
 use @std.path.{joined_path}
-use @std.process.{Command, Env, Exit, exit, inherited, this_program, tool}
+use @std.process.{Command, Env, Exit, ProcessError, exit, inherited, minimal, this_program, tool}
 use @std.test.{
+    COUNTS_GUARDED,
     End,
     HostKind,
     MAKERS_ACCOUNTED,
@@ -19,6 +20,7 @@ use @std.test.{
     ProgramRun,
     Proof,
     Verdict,
+    in_folder,
     leak_licensed,
     makers_of,
 }
@@ -26,7 +28,8 @@ use @std.text.{parse_int}
 use @std.time.{secs}
 use generators.{STD_ROOT, runner}
 use @std.io.{env}
-use work.{BUILT, COLLECT_ASIDE, absolute, over_store, placed, times_for, work_kept}
+use named.{named_at}
+use work.{BUILT, COLLECT_ASIDE, absolute, build_asked, over_store, placed, times_for, work_kept}
 use image.{generators_owed_ahead, image, objects_owed_ahead}
 
 /// The package whose C tests link, and its name a `use` spells.
@@ -35,8 +38,14 @@ const TESTS_C: string = "@std.test"
 /// How long one test may run before it is stopped, in seconds.
 const LIMIT_SECS: int = 120
 
-/// What one test came to: its failed and passed cases, and the lines a failure says.
-type Tally = { failed: int, passed: int, loud: List<string> }
+/// What one test came to: its failed and passed cases, the lines a failure says, and all a failed run of a program wrote to
+/// its standard error. Where that run was cut off from outside, by a signal or at its limit, the status a shell gives that.
+type Tally = { failed: int, passed: int, loud: List<string>, errs: string = "", cut: int? = null }
+
+/// The status a shell gives a run stopped at its limit, and what it adds to the number of a signal that ended one.
+const LIMIT_STATUS: int = 124
+
+const SIGNAL_STATUS: int = 128
 
 /// Every test of the package at `dir` going by `word`, made and run: its status 0 where every one held, 1 where one failed or the package was unplaced. `timed` tells what each part took.
 export fn testing(dir: string, word: string, timed: bool) -> int {
@@ -62,6 +71,43 @@ export fn testing(dir: string, word: string, timed: bool) -> int {
     }
 }
 
+/// The program at `entry`, made before as the image at `binary`, run and held to the proofs beside it: its status 0 where each
+/// held, 1 where one failed or none stands there, and that of a run cut off from outside, where one was. What a failed run
+/// wrote to its standard error is written there whole. Who asked reads both for a machine that had no room, which is no verdict.
+export fn testing_built(entry: string, binary: string) -> int {
+    let asked = build_asked(entry)
+    let path = asked.file ?? entry
+    let whole = joined_path(asked.dir, path)
+    let proofs = Proof.beside(whole)
+    if proofs.is_empty() {
+        eprintln(unproven(path))
+        return 1
+    }
+    let std = absolute(env(STD_ROOT) ?? joined_path(asked.dir, ".."))
+    let image = TestImage {
+        binary: absolute(binary),
+        root: asked.dir,
+        stand: TestStand { compiler: this_program().path, std: std },
+    }
+    let each = if HostKind.elsewhere(whole) { [not_here(path)] } else { proofs.map((p) -> program_run(path, p, image)) }
+    for one in each {
+        for line in one.loud { println(line) }
+        if !one.errs.is_empty() { eprintln(one.errs) }
+    }
+    let status = status_of(
+        each.map(it.failed).sum(),
+        each.map(it.passed).sum(),
+        named_at(asked.dir) ?? path,
+    )
+    each.find(it.cut != null)?.cut ?? status
+}
+
+/// The count that ends a run of `name`'s tests, said; its status 0 where all held and one did.
+fn status_of(failed: int, passed: int, name: string) -> int {
+    println("${failed} failed, ${passed} passed in ${name}")
+    if failed == 0 && passed > 0 { 0 } else { 1 }
+}
+
 /// Whether every test of the package placed at `root` going by `word` held, or why it could not be placed.
 fn held_in(root: string, std: string, word: string) -> Result<bool, string> { .Ok(tests_held(placed(root, std)?, word, std)) }
 
@@ -84,8 +130,7 @@ export fn tests_held(package: AvraPackage, word: string, std: string) -> bool {
         for line in one.loud { println(line) }
         in_force().eased()
     }
-    println("${failed} failed, ${passed} passed in ${package.name}")
-    failed == 0 && passed > 0
+    status_of(failed, passed, package.name) == 0
 }
 
 /// What the test `t` came to, its package placed under `std`; one nobody runs fails, since unsaid it reads as one that held.
@@ -136,6 +181,10 @@ export type TestStand = { compiler: string, std: string }
 /// What tells a test the compiler it was made by.
 const COMPILER: string = "AVRA_COMPILER"
 
+/// What a program is handed of its caller's environment past the least a process runs in: the store and the memory a run
+/// is held to.
+const HANDED_ON: List<string> = ["AVRA_MACHINE_STORE_DIR", "AVRA_MEM_CEILING_MB"]
+
 impl TestStand {
     /// `given`, telling a test run in `root` where it stands. `PWD` is that directory's name too, never the one its
     /// runner was started in.
@@ -169,20 +218,20 @@ export fn standing() -> TestStand {
 type TestImage = { binary: string, root: string, stand: TestStand }
 
 impl TestImage {
-    /// What a run of it is told: where it stands.
+    /// What a run of it as a file of specs is told: all its caller has, and where it stands.
     fn told() -> Env { self.stand.told(inherited(), self.root) }
 
+    /// A run of it as a program, asked by `asked` what it is to tell: in an environment and a scratch folder of its own.
+    fn alone(asked: fn(Env) -> Env) -> Result<ProgramRun, ProcessError> {
+        let own = self.stand.told(minimal().passing(HANDED_ON), self.root)
+        in_folder((at) -> self.ran(asked(own.with_var("TMPDIR", at))))
+    }
+
     /// A run of it told `told`, its standard error kept apart from what it prints.
-    fn ran(told: Env) -> Result<ProgramRun, string> {
-        let program = match tool(self.binary) {
-            .Ok(p) -> p,
-            .Err(e) -> { return .Err(e.describe().message) },
-        }
-        let command = Command { tool: program, args: [] } with { cwd: self.root, env: told, timeout: secs(LIMIT_SECS) }
-        match command.outcome() {
-            .Ok(o) -> .Ok(ProgramRun { end: end_of(o.exit), said: o.out.stdout, errs: o.out.stderr }),
-            .Err(e) -> .Err(e.describe().message),
-        }
+    fn ran(told: Env) -> Result<ProgramRun, ProcessError> {
+        let command = Command { tool: tool(self.binary)?, args: [] } with { cwd: self.root, env: told, timeout: secs(LIMIT_SECS) }
+        let o = command.outcome()?
+        .Ok(ProgramRun { end: end_of(o.exit), said: o.out.stdout, errs: o.out.stderr })
     }
 }
 
@@ -193,23 +242,48 @@ fn end_of(e: Exit) -> End {
 
 /// What the file of specs at `path` came to, made as `image`.
 fn spec_run(path: string, image: TestImage) -> Tally {
-    match image.ran(image.told()) { .Ok(run) -> spec_tally(path, run), .Err(why) -> failed_one(unended(path, why)) }
+    match image.ran(image.told()) {
+        .Ok(run) -> spec_tally(path, run),
+        .Err(e) -> unended_tally(path, e),
+    }
 }
 
-/// What the program at `path`, made as `image` and held to `proof`, came to: it says the memory it ends holding, and one
-/// that leaves some is run once more for what made it.
+/// What the program at `path`, made as `image` and held to `proof`, came to: one that holds is run once more under the
+/// count guard; it says the memory it ends holding, and one that leaves some is run once more for what made it.
 fn program_run(path: string, proof: Proof, image: TestImage) -> Tally {
-    let run = match image.ran(image.told().with_var(MEMORY_TOLD, "1")) {
+    let run = match image.alone(it.with_var(MEMORY_TOLD, "1")) {
         .Ok(run) -> run,
-        .Err(why) -> { return failed_one(unended(path, why)) },
+        .Err(e) -> { return unended_tally(path, e) },
     }
+    let judged = proof.held_to(run)
+    if judged is .Held { return guarded_tally(path, proof, image) }
     let makers = if proof.left_by(run) {
-        match image.ran(image.told().with_var(MEMORY_ACCOUNTED, "1").with_var(MAKERS_ACCOUNTED, "1000")) { .Ok(again) -> makers_of(again.errs), .Err(_) -> [] }
+        match image.alone(it.with_var(MEMORY_ACCOUNTED, "1").with_var(MAKERS_ACCOUNTED, "1000")) {
+            .Ok(again) -> makers_of(again.errs),
+            .Err(_) -> [],
+        }
     } else {
         []
     }
-    program_tally(path, proof, run, makers)
+    program_tally(path, judged, run, makers)
 }
+
+/// What the program at `path`, made as `image` and holding to `proof` by itself, comes to under the count guard.
+fn guarded_tally(path: string, proof: Proof, image: TestImage) -> Tally {
+    match image.alone(it.with_var(COUNTS_GUARDED, "1")) {
+        .Ok(run) -> program_tally(path, proof.guarded_by(run), run),
+        .Err(e) -> unended_tally("${path}: under the count guard", e),
+    }
+}
+
+/// What the test at `path` came to, whose run gave no end of its own by `e`.
+fn unended_tally(path: string, e: ProcessError) -> Tally { failed_one(unended(path, e.describe().message)) with { cut: limit_cut(e) } }
+
+/// The status a shell gives a run that ended by `e`, where that is its limit.
+fn limit_cut(e: ProcessError) -> int? { match e { .TimedOut(_, _) -> LIMIT_STATUS, _ -> null } }
+
+/// The status a shell gives a run that ended by `end`, where that is a signal.
+fn signal_cut(end: End) -> int? { match end { .Stopped(signal) -> SIGNAL_STATUS + signal, _ -> null } }
 
 /// What the file of specs at `path` came to by the count its run `run` printed.
 fn spec_tally(path: string, run: ProgramRun) -> Tally {
@@ -223,12 +297,18 @@ fn spec_tally(path: string, run: ProgramRun) -> Tally {
     }
 }
 
-/// What a program held to `proof` came to by `run`, `makers` saying what made the memory it leaves.
-fn program_tally(path: string, proof: Proof, run: ProgramRun, makers: List<string>) -> Tally {
-    match proof.held_to(run) {
+/// What the program at `path`, `judged` by `run`, came to, `makers` saying what made the memory it leaves.
+fn program_tally(path: string, judged: Verdict, run: ProgramRun, makers: List<string> = []) -> Tally {
+    match judged {
         .Held -> Tally { failed: 0, passed: 1, loud: [] },
         .Elsewhere -> not_here(path),
-        .Failed(why) -> Tally { failed: 1, passed: 0, loud: ["FAIL ${path}"].concat(why.concat(makers).map("\n  ${it}")) },
+        .Failed(why) -> Tally {
+            failed: 1,
+            passed: 0,
+            loud: ["FAIL ${path}"].concat(why.concat(makers).map("\n  ${it}")),
+            errs: run.errs,
+            cut: signal_cut(run.end),
+        },
     }
 }
 
@@ -262,4 +342,10 @@ fn count_of(line: string) -> List<int>? {
 /// Why a package holds no test going by `word`.
 fn untested(package: string, word: string) -> string {
     if word.is_empty() { "no tests in `${package}`" } else { "no test of `${package}` goes by `${word}`" }
+}
+
+/// Why the file at `path` cannot be judged as a program.
+fn unproven(path: string) -> string {
+    let proofs = PROOF_KINDS.map("`${it.ending()}`").join(", ")
+    "no proof stands beside `${path}`: a program test has one of ${proofs}"
 }

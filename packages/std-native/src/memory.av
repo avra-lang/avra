@@ -34,13 +34,23 @@ use @std.ir.{
     rt_reusing_twin,
     rt_moving_twin,
     opens_region,
+    may_unwind,
 }
 use let_go.{slots_let_go}
 use opened_from.{lists_opened}
 use rides.{Ride, Rides, loaded_slot, rides_of, view_of, view_sources}
 
 /// Managed registers bound in one open scope, its tier remembered.
-export type Scope = { tier: Level, managed: List<Reg>, cells: List<Reg> }
+export type Scope = {
+    tier: Level,
+    managed: List<Reg>,
+    cells: List<Reg>,
+    /// A cleanup region's own, which an unwind runs: what the scopes around it own is settled after it.
+    unwinding: bool = false,
+}
+
+/// What an unwind owes: the references held, and the cells settled.
+export type Owing = { rs: List<Reg>, cells: List<Reg> }
 
 /// The memory pass over `late`, bodies made after the program `among` was: each read against the
 /// marks of every body either holds.
@@ -226,6 +236,8 @@ fn memory_ins(
     let last = last_reads(layouts.length, ins)
     let defs = def_sites(layouts.length, ins)
     let immortal = immortal_regs(layouts.length, ins)
+    // what the last `Owed` said
+    let told: Cell<Owing> = Cell.new(Owing { rs: [], cells: [] })
     let rides = rides_of(layouts, ins, defs, immortal)
     let next_barrier = Barriers {
         next: barrier_positions(ins),
@@ -289,7 +301,7 @@ fn memory_ins(
                 out.push(i)
             },
             .Cleanup(_) -> {
-                open_scopes.push(nested_scope(open_scopes))
+                open_scopes.push(nested_scope(open_scopes) with { unwinding: true })
                 out.push(i)
             },
             .ArmEnd(gives) -> {
@@ -352,6 +364,7 @@ fn memory_ins(
                         }
                     }
                 }
+                owed_told(out, told, open_scopes, immortal, lent)
                 manages(layouts, open_scopes, i)
                 out.push(i)
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
@@ -497,13 +510,18 @@ fn memory_ins(
                     )
                 }
                 match life.handover(open_scopes, at) {
-                    .Kept -> out.push(i),
+                    .Kept -> {
+                        owed_told(out, told, open_scopes, immortal, [])
+                        out.push(i)
+                    },
                     .Owned -> {
                         moves_on(open_scopes, parted, life, args[0], at)
+                        owed_told(out, told, open_scopes, immortal, [])
                         out.push(Ins.CallRt(dst, rt_reusing_twin(callee) ?? callee, args))
                     },
                     .Emptied(slot) -> {
                         out.push(cell_forget(slot))
+                        owed_told(out, told, open_scopes, immortal, [])
                         out.push(Ins.CallRt(dst, rt_reusing_twin(callee) ?? callee, args))
                     },
                 }
@@ -520,14 +538,17 @@ fn memory_ins(
                         noted("retain: a value a row keeps", 1)
                         declined_siblings(declines, life, args.last()!, at)
                     }
+                    owed_told(out, told, open_scopes, immortal, [])
                     out.push(i)
                 } else {
                     noted("moved: into a row that keeps it", 1)
                     moves_on(open_scopes, parted, life, args.last()!, at)
+                    owed_told(out, told, open_scopes, immortal, [])
                     out.push(Ins.CallRtVoid(moving!, args))
                 }
             },
-            .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .Release(_) or .Extract(_, _, _) or .Retain(_) or .RetVal(_) or .Ret(_) -> {
+            .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .Release(_) or .Owed(_, _) or .Extract(_, _, _) or .Retain(_) or .RetVal(_) or .Ret(_) -> {
+                if may_unwind(i) { owed_told(out, told, open_scopes, immortal, []) }
                 manages(layouts, open_scopes, i)
                 out.push(i)
             },
@@ -1091,6 +1112,30 @@ fn exit_releases(open_scopes: Stack<Scope>, floor: int, kept: Reg?) -> List<Reg>
         j = j - 1
     }
     out
+}
+
+/// WHAT AN UNWIND OWES at the call placed next, said where it is not what was said last: what an early exit there would
+/// settle, but no more than the cleanup region it stands in holds, and the views `lent` holds for the call.
+fn owed_told(
+    mut out: List<Ins>,
+    told: Cell<Owing>,
+    open_scopes: Stack<Scope>,
+    immortal: List<bool>,
+    lent: List<Reg>,
+) {
+    let floor = unwind_floor(open_scopes)
+    let owing = Owing {
+        rs: lent.concat(exit_releases(open_scopes, floor, null)).filter(!immortal[it.index]),
+        cells: exit_cells(open_scopes, floor),
+    }
+    if owing == told.get() { return }
+    told.set(owing)
+    out.push(Ins.Owed(owing.rs, owing.cells))
+}
+
+/// The depth of the innermost cleanup region's scope: what stands below it is owed by the unwind that runs it.
+fn unwind_floor(open_scopes: Stack<Scope>) -> int {
+    [0].concat([j for j in 0..open_scopes.depth() if open_scopes.at(j).unwinding]).last()!
 }
 
 /// A scope opened INSIDE another: it inherits the enclosing tier

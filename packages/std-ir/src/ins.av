@@ -300,6 +300,12 @@ export enum Ins {
 
     // Effects.
     Ret(code: int)
+
+    // Memory again, for the way out no instruction takes.
+    /// WHAT AN UNWIND OWES: the references the frame holds, one entry each, and the cells it settles, at every
+    /// instruction from here to the next `Owed`, in the order of the list and whatever branch it sits in. The backend
+    /// releases them on the way out of a call that unwinds; normal flow does nothing here.
+    Owed(rs: List<Reg>, cells: List<Reg>)
 }
 
 /// `i` absorbed into `d` WHOLE — its variant, every number and every
@@ -357,6 +363,11 @@ fn ins_words(i: Ins) -> InsWords {
         .LoopJump(outward, again) -> InsWords { tag: 33, ints: [outward, if again { 1 } else { 0 }], texts: [] },
         .Retain(r) -> InsWords { tag: 28, ints: [r.index], texts: [] },
         .Release(rs) -> InsWords { tag: 29, ints: [r.index for r in rs], texts: [] },
+        .Owed(rs, cells) -> InsWords {
+            tag: 38,
+            ints: [rs.length].concat(indices(rs)).concat(indices(cells)),
+            texts: [],
+        },
         .Ret(code) -> InsWords { tag: 30, ints: [code], texts: [] },
     }
 }
@@ -411,6 +422,7 @@ export fn remapped(i: Ins, m: fn(Reg) -> Reg) -> Ins {
         .LoopJump(outward, again) -> Ins.LoopJump(outward, again),
         .Retain(r) -> Ins.Retain(m(r)),
         .Release(rs) -> Ins.Release([m(r) for r in rs]),
+        .Owed(rs, cells) -> Ins.Owed([m(r) for r in rs], [m(c) for c in cells]),
         .Ret(code) -> Ins.Ret(code),
     }
 }
@@ -426,7 +438,7 @@ export fn resymbolled(i: Ins, s: fn(string) -> string) -> Ins {
         .OnceRead(dst, sym) -> Ins.OnceRead(dst, s(sym)),
         .OnceCommit(sym, value) -> Ins.OnceCommit(s(sym), value),
         .Call(dst, callee, args) -> Ins.Call(dst, s(callee), args),
-        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) -> i,
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> i,
     }
 }
 
@@ -434,7 +446,7 @@ export fn resymbolled(i: Ins, s: fn(string) -> string) -> Ins {
 export fn symbols_of(i: Ins) -> List<string> {
     match i {
         .FnAddr(_, sym) or .StaticAddr(_, sym) or .OnceRead(_, sym) or .OnceCommit(sym, _) or .Call(_, sym, _) -> [sym],
-        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) -> [],
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> [],
     }
 }
 
@@ -835,6 +847,7 @@ export fn same_ins(a: Ins, b: Ins) -> bool {
             .Release(rs2) -> rs1.length == rs2.length && (0..rs1.length).all((k: int) -> same_reg(rs1[k], rs2[k])),
             rest -> false,
         },
+        .Owed(rs1, cells1) -> match b { .Owed(rs2, cells2) -> rs1 == rs2 && cells1 == cells2, rest -> false },
         .Ret(c1) -> match b { .Ret(c2) -> c1 == c2, rest -> false },
     }
 }
@@ -1258,9 +1271,10 @@ export enum RtHost {
 /// out, never minted. Together they are every count a row's body
 /// moves, so an engine that hosts the row moves the same ones.
 ///
-/// `traps` says the body can raise a trap — one a guard catches. A row says
-/// `traps: true` exactly when it can, and `tools/traps.py` holds the C to that
-/// both ways; a row that cannot is declared `nounwind`.
+/// `never` is the row's promise that its body unwinds nothing: no trap a guard
+/// catches is raised in it. A call of a row that promises is given no edge to
+/// unwind by, so a false one would skip a frame's deferred calls and releases:
+/// `unwinds_spec` of `@std/native` holds each to the C. One that says nothing may.
 ///
 /// `waits` says the body may switch the calling task out — a CANCEL
 /// POINT: a cancel or a deadline standing there is heard there, so
@@ -1270,7 +1284,7 @@ export enum RtHost {
 /// by words or by a composite key calls its twin (`MapKeys.row`).
 export enum Reach { Pure, Embed, Lookup, World }
 
-export type RtSig = { name: string, ret: RtKind, params: List<RtKind>, owns_result: bool, has_owned_twin: bool, host: RtHost, reads_at: Within? = null, lends: bool = false, keeps: List<bool> = [], writes: List<bool> = [], aliases: List<bool> = [], cells: List<RtKind> = [], reach: Reach = Reach.Pure, boxes: List<Box> = [], answer: Box = Box.Any, inert: bool = false, has_reusing_twin: bool = false, has_moving_twin: bool = false, wasm: bool = true, takes: Takes = Takes.Never, stood: bool = false, waits: bool = false, traps: bool = false, keyed: bool = false, links: bool = false, meets: Meets = Meets.Whole }
+export type RtSig = { name: string, ret: RtKind, params: List<RtKind>, owns_result: bool, has_owned_twin: bool, host: RtHost, reads_at: Within? = null, lends: bool = false, keeps: List<bool> = [], writes: List<bool> = [], aliases: List<bool> = [], cells: List<RtKind> = [], reach: Reach = Reach.Pure, boxes: List<Box> = [], answer: Box = Box.Any, inert: bool = false, has_reusing_twin: bool = false, has_moving_twin: bool = false, wasm: bool = true, takes: Takes = Takes.Never, stood: bool = false, waits: bool = false, never: bool = false, keyed: bool = false, links: bool = false, meets: Meets = Meets.Whole }
 
 /// HOW A ROW MEETS THE LIST IN ITS FIRST SEAT. `Whole`: as the row's other promises allow. Every other is the whole of
 /// what the row does, and none moves the list's cells, changes its length or lets another hold it: `Length` answers how
@@ -1473,7 +1487,7 @@ fn bracketed(brackets: List<Bracket>, ins: List<Ins>, at: int, i: Ins) -> List<B
         },
         .ArmEnd(_) -> outer.concat([fresh]),
         .ScopeExit(_) or .RegionEnd(_, _) or .LoopEnd -> closed(outer, top),
-        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .Call(_, _, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopCond(_) or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Ret(_) -> brackets,
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .Call(_, _, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopCond(_) or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> brackets,
     }
 }
 
@@ -1488,6 +1502,16 @@ fn closed(outer: List<Bracket>, top: Bracket) -> List<Bracket> {
 /// Whether the `Cleanup` at `at` is a retirement: its region is empty.
 export fn retires(ins: List<Ins>, at: int) -> bool {
     at + 1 < ins.length && match ins[at + 1] { .ScopeExit(_) -> true, rest -> false }
+}
+
+/// WHETHER `i` MAY LEAVE ITS FRAME BY AN UNWIND: a call, whatever it reaches — a row that never traps is told apart where
+/// the call is made — a once answer kept, which takes room, and a division or a shift, whose guard is a call.
+export fn may_unwind(i: Ins) -> bool {
+    match i {
+        .Call(_, _, _) or .CallPtr(_, _, _) or .CallRt(_, _, _) or .CallRtVoid(_, _) or .OnceCommit(_, _) -> true,
+        .Bin(_, op, _, _) -> op == Operation.Div || op == Operation.Mod || op == Operation.Shl || op == Operation.Shr,
+        rest -> false,
+    }
 }
 
 /// The position of the cleanup region of `id` that opens a body.

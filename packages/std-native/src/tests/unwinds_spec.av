@@ -1,0 +1,145 @@
+// A runtime row that says it never unwinds is held to its C: a call of one is given no edge to unwind by, so one that did
+// would skip the deferred calls and the releases of the frame around it, and nothing would say so.
+use @std.c.calls.{CBody, CCall}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{env, text_at}
+use @std.ir.{rt_sigs}
+use @std.path.{joined_path, normalized}
+use @std.c.{BuildTarget}
+use @std.test.{same}
+use runtime.{RUNTIME_C, runtime_c}
+
+/// The calls that begin an unwind.
+const BEGINS: List<string> = ["_Unwind_ForcedUnwind", "_Unwind_RaiseException"]
+
+/// What the line of a call says where the call hands no unwind on: a call through a pointer to C that raises no trap, or a trap
+/// only a defect of the compiler or the runtime raises. A limit of the process is a trap a run catches, and is none of these.
+const LICENSED: List<string> = ["LICENSED calls.no_unwind:", "LICENSED traps.defect:"]
+
+/// Why each fn of `bodies` may unwind, as the call of it that does: one that begins an unwind, one through a pointer, or one of a
+/// fn that may. A call `licensed` says hands none on is none.
+fn unwinding(bodies: List<CBody>, licensed: fn(string, int) -> bool) -> Map<string, string> {
+    mut callers: Map<string, List<string>> = {}
+    mut why: Map<string, string> = {}
+    for b in bodies {
+        for c in b.calls {
+            if licensed(b.file, c.line) { continue }
+            let name = c.name ?? ""
+            if name.is_empty() || BEGINS.contains(name) {
+                if !why.has(b.name) {
+                    why
+                        .set(
+                            b.name,
+                            if name.is_empty() { "a call through a pointer, ${b.file}:${c.line}" } else { name },
+                        )
+                }
+            } else {
+                callers.set(name, (callers.get(name) ?? []).concat([b.name]))
+            }
+        }
+    }
+    mut told = why.keys()
+    while !told.is_empty() {
+        mut next: List<string> = []
+        for name in told {
+            for by in callers.get(name) ?? [] {
+                if !why.has(by) {
+                    why.set(by, name)
+                    next.push(by)
+                }
+            }
+        }
+        told = next
+    }
+    why
+}
+
+/// The way from `name` to where the unwind begins.
+fn way(name: string, why: Map<string, string>) -> string {
+    mut out = name
+    mut at = why.get(name)
+    while at != null {
+        out = "${out} -> ${at!}"
+        at = why.get(at!)
+    }
+    out
+}
+
+/// Each of the rows `never` that may unwind, by the way it does, and each that no body of `bodies` defines.
+fn broken(never: List<string>, bodies: List<CBody>, licensed: fn(string, int) -> bool) -> List<
+    string,
+> {
+    let why = unwinding(bodies, licensed)
+    let defined = bodies.map(it.name)
+    [if defined.contains(n) { way(n, why) } else { "${n} has no body in the runtime's C" } for n in never if why.has(n) || !defined.contains(n)]
+}
+
+/// The tree this package stands in, which a spec of it runs two directories beneath.
+fn tree() -> string { normalized("${env("PWD") ?? "."}/../..") }
+
+/// An engine the runtime is placed in.
+fn placed() -> Engine {
+    let e = Engine.opened(memory_store(), definitions())
+    e.place(RUNTIME_C, "${tree()}/runtime")
+    e
+}
+
+/// The bodies of the runtime a program links, or why clang makes nothing of one.
+fn runtime_bodies() -> Result<List<CBody>, string> {
+    mut out: List<CBody> = []
+    for u in runtime_c(BuildTarget.Host, true).units() {
+        out = out.concat(u.bodies() catch e -> { fail e.describe().message })
+    }
+    .Ok(out)
+}
+
+/// Whether the line `line` of a file of the runtime says that its call hands no unwind on.
+fn said_so(lines: Map<string, List<string>>, file: string, line: int) -> bool {
+    let said = (lines.get(file) ?? []).get(line - 1) ?? ""
+    LICENSED.any((l) -> said.contains(l))
+}
+
+/// Each row that says it never unwinds and may, by the way it does; or why clang makes nothing of the runtime.
+fn runtime_broken() -> string {
+    let bodies = runtime_bodies() catch why -> { return why }
+    mut lines: Map<string, List<string>> = {}
+    for f in bodies.map(it.file).distinct() { lines.set(f, (text_at(normalized(joined_path("${tree()}/runtime", f))) ?? "").split("\n")) }
+    broken([s.name for s in rt_sigs() if s.never], bodies, (f, l) -> said_so(lines, f, l))
+        .join("\n")
+}
+
+fn called(name: string, calls: List<CCall>) -> CBody { CBody { name: name, file: "a.c", calls: calls } }
+
+spec "the runtime's rows that never unwind" {
+    ctx engine = placed()
+    then "reach no trap in their C" { same(runtime_broken(), "") }
+}
+
+spec "what may unwind" {
+    let named = (name: string, line: int) -> CCall { name: name, line: line }
+    let by_pointer = CCall { name: null, line: 7 }
+    let bodies = [
+        called("begins", [named("_Unwind_ForcedUnwind", 1)]),
+        called("reaches", [named("puts", 2), named("begins", 3)]),
+        called("hooked", [by_pointer]),
+        called("clean", [named("puts", 4), named("clean", 5)]),
+    ]
+    let never = (_f: string, _l: int) -> false
+    then "a fn that begins an unwind, or reaches one that does, by the way it does" {
+        same(
+            broken(["begins", "reaches"], bodies, never).join("; "),
+            "begins -> _Unwind_ForcedUnwind; reaches -> begins -> _Unwind_ForcedUnwind",
+        )
+    }
+    then "a call through a pointer" {
+        same(
+            broken(["hooked"], bodies, never).join("; "),
+            "hooked -> a call through a pointer, a.c:7",
+        )
+    }
+    then "no fn that calls only C of another's, or itself" { same(broken(["clean"], bodies, never).join("; "), "") }
+    then "none by a call whose line says it hands none on" { same(broken(["hooked"], bodies, (_f, l) -> l == 7).join("; "), "") }
+    then "a row with no body is told" { same(broken(["gone"], bodies, never).join("; "), "gone has no body in the runtime's C") }
+}

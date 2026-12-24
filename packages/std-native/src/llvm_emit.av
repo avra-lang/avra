@@ -13,6 +13,7 @@ use @std.ir.{
     RtSig,
     retires,
     reads_of,
+    may_unwind,
 }
 
 /// LLVMRealPredicate codes (llvm-c/Core.h), by name. `!=` is UNE: unordered,
@@ -82,28 +83,109 @@ impl Emit {
         row_fn(self.lc, self.m, row)
     }
 
-    /// A call as the position demands: plain where no cleanup region is open, or
-    /// the callee cannot unwind; else one that may, landing on the block that runs
-    /// the open regions and hands the unwind on.
+    /// A call as the position demands: plain where the callee cannot unwind, or no
+    /// cleanup region is open and the frame owes nothing; else one that may, landing
+    /// on the block that runs the open regions, releases what is owed and hands the unwind on.
     mut fn emitted(fty: ptr, f: ptr, args: ptr, n: int) -> ptr {
-        if !self.unwinds { return avra_llvm_build_call(self.b, fty, f, args, n, "") }
-        let open = self.open[self.at]
-        if open.is_empty() || avra_llvm_is_nounwind(f) != 0 { return avra_llvm_build_call(self.b, fty, f, args, n, "") }
-        avra_llvm_build_invoke(self.b, fty, f, args, n, self.landing(open.last()!))
+        if !self.unwinds || avra_llvm_is_nounwind(f) != 0 { return avra_llvm_build_call(self.b, fty, f, args, n, "") }
+        let newest = self.open[self.at].last()
+        // the list was said for the instructions that may unwind: one that does so unforeseen releases nothing
+        let owes = may_unwind(self.ins[self.at]) &&
+            !(self.owed.is_empty() && self.owed_cells.is_empty())
+        if newest == null && !owes { return avra_llvm_build_call(self.b, fty, f, args, n, "") }
+        let here = avra_llvm_get_insert_block(self.b)
+        let landing = self.landing(newest, if owes { self.settling() } else { self.handed_on() })
+        avra_llvm_position_at_end(self.b, here)
+        avra_llvm_build_invoke(self.b, fty, f, args, n, landing)
     }
 
     /// The block an unwind through a call lands on, built once per newest open
-    /// region: the pad keeps the unwind, and the regions run from that one inward.
-    mut fn landing(newest: int) -> ptr {
-        let key = "landing${newest}"
+    /// region and list owed: the pad keeps the unwind, the regions run from that one
+    /// inward, and the list numbered `owed` is released last.
+    mut fn landing(newest: int?, owed: int) -> ptr {
+        let key = "landing${newest ?? -1}.${owed}"
         let held = self.blocks.get(key)
         if held != null { return held! }
-        let here = avra_llvm_get_insert_block(self.b)
         let slot = self.slot()
         let block = self.appended(key)
         avra_llvm_build_landing(self.m, self.b, slot)
-        let _ = avra_llvm_build_br(self.b, self.blocks.get("region${newest}")!)
-        avra_llvm_position_at_end(self.b, here)
+        if self.owing != null && owed > 0 {
+            for r in self.owed { let _ = avra_llvm_build_store(self.b, self.vals[r.index], self.carrier(r)) }
+        }
+        if newest == null {
+            let _ = avra_llvm_build_br(self.b, self.steps[owed])
+            return block
+        }
+        let _ = avra_llvm_build_store(
+            self.b,
+            avra_llvm_const_int(avra_llvm_int64_type(self.lc), owed, 0),
+            self.owing!,
+        )
+        if owed > 0 && !self.awaited.contains(owed) { self.awaited.push(owed) }
+        let _ = avra_llvm_build_br(self.b, self.blocks.get("region${newest!}")!)
+        block
+    }
+
+    /// The number of the list an unwind from here releases, its blocks built where no list before it ended alike: the
+    /// references newest first, then the cells.
+    mut fn settling() -> int {
+        mut next = self.handed_on()
+        for c in reversed(self.owed_cells) { next = self.step("cell", c, next) }
+        for r in reversed(self.owed) { next = self.step("own", r, next) }
+        next
+    }
+
+    /// The number of the list that releases `r`, a `kind`, and goes on with the list `next`.
+    mut fn step(kind: string, r: Reg, next: int) -> int {
+        let key = "${kind}${r.index}.${next}"
+        let held = self.step_ids.get(key)
+        if held != null { return held! }
+        let block = avra_llvm_append_basic_block(self.lc, self.fn_val, key)
+        avra_llvm_position_at_end(self.b, block)
+        if kind == "cell" { self.void_rt_call("avra_cell_release", [r]) } else { self.let_go(r) }
+        let _ = avra_llvm_build_br(self.b, self.steps[next])
+        self.steps.push(block)
+        self.step_ids.set(key, self.steps.length - 1)
+        self.steps.length - 1
+    }
+
+    /// `r` released at the end of an unwind: as its landing left it, where regions stand between.
+    mut fn let_go(r: Reg) {
+        if self.owing == null {
+            self.released(r)
+            return
+        }
+        let l = self.layouts[r.index]
+        let v = avra_llvm_build_load(self.b, self.reg_type(r), self.carrier(r), "carried")
+        self.value_counted(tagged_release, "avra_rc_release", v, l)
+    }
+
+    /// The slot `r` stands in between its landing and its release.
+    mut fn carrier(r: Reg) -> ptr {
+        let held = self.carried.get(r.index)
+        if held != null { return held! }
+        let slot = avra_llvm_build_alloca(self.b, self.reg_type(r), "carried")
+        self.carried.set(r.index, slot)
+        slot
+    }
+
+    /// The number of the empty list: the block that hands the unwind on.
+    mut fn handed_on() -> int {
+        if self.steps.is_empty() {
+            let _ = self.slot()
+            self.steps.push(self.resume_block())
+        }
+        0
+    }
+
+    /// The block the last cleanup region goes on to: the list the landing kept the number of.
+    mut fn settled_after() -> ptr {
+        if self.awaited.is_empty() { return self.steps[0] }
+        let i64t = avra_llvm_int64_type(self.lc)
+        let block = self.appended("settled")
+        let kept = avra_llvm_build_load(self.b, i64t, self.owing!, "owed")
+        let sw = avra_llvm_build_switch(self.b, kept, self.steps[0], self.awaited.length)
+        for n in self.awaited { avra_llvm_add_case(sw, avra_llvm_const_int(i64t, n, 0), self.steps[n]) }
         block
     }
 
@@ -121,6 +203,7 @@ impl Emit {
     /// caller's unwinder.
     mut fn resume_block() -> ptr {
         let block = self.appended("resume")
+        self.frame_left()
         avra_llvm_build_resume_slot(self.b, self.blocks.get("slot")!)
         block
     }
@@ -294,6 +377,10 @@ impl Emit {
                 for _r in rs { self.census_row("release") }
                 self.released_run(rs)
             },
+            .Owed(rs, cells) -> {
+                self.owed = rs
+                self.owed_cells = cells
+            },
             .Retain(r) -> {
                 self.census_row("retain")
                 self.retained(r)
@@ -387,12 +474,12 @@ impl Emit {
     }
 
     /// The fn is emitted: each cleanup region's last block goes on to the next
-    /// older region the unwind found open, or ends the unwind, when anything
+    /// older region the unwind found open, or to what the frame owes, when anything
     /// unwinds into regions at all; else nothing enters them and they end
     /// unreachable, and the fn names no personality.
     mut fn finished() {
         let landed = self.blocks.get("slot") != null
-        let resume = if landed { self.resume_block() } else { avra_llvm_get_insert_block(self.b) }
+        let last = if landed { self.settled_after() } else { avra_llvm_get_insert_block(self.b) }
         for end in self.ends {
             avra_llvm_position_at_end(self.b, end.block)
             if !landed {
@@ -401,7 +488,7 @@ impl Emit {
                 let older = self.open[end.at].last()
                 let _ = avra_llvm_build_br(
                     self.b,
-                    if older == null { resume } else { self.blocks.get("region${older!}")! },
+                    if older == null { last } else { self.blocks.get("region${older!}")! },
                 )
             }
         }

@@ -2,9 +2,13 @@
 //! what it prints (`.expected`), or the end it meets and the voice its standard error carries (`.refuses`, a trap;
 //! `.verdict`, a failed verdict). Whoever runs program tests holds each run to its proof here. A run that ends by itself
 //! must also end holding no memory: whoever runs one asks it to say so (`MEMORY_TOLD`), and a run that never said fails.
+//! A program that holds is run once more under the count guard (`COUNTS_GUARDED`), and holds there too: what is let go once
+//! too often, or read after, may well print what it must where nobody looks.
 use answer.{Verdict}
 use child.{End}
 use says.{lines_of}
+use @std.io.{text_at}
+use @std.path.{dir_of, joined_path, stem_of}
 use @std.text.{parse_int}
 
 /// What a proof holds a run to.
@@ -49,6 +53,9 @@ export const MEMORY_ACCOUNTED: string = "AVRA_MEM_STATS"
 /// What tells that account how many of the places that made it to name.
 export const MAKERS_ACCOUNTED: string = "AVRA_MEM_SITES"
 
+/// What asks a program, set to `1` as it starts, to keep each value it lets go of, and to end where one is let go again.
+export const COUNTS_GUARDED: string = "AVRA_RC_GUARD"
+
 /// How a program's source says that it leaves memory yet: a comment of its own line, the task that will mend it after.
 const LEAK_LICENSED = "// LICENSED test.live_memory:"
 
@@ -58,6 +65,13 @@ export fn leak_licensed(source: string) -> string? {
 }
 
 impl Proof {
+    /// The proofs beside the program at `path`, in the order its tests run; none where nothing proves it.
+    static fn beside(path: string) -> List<Proof> {
+        let leaks = leak_licensed(text_at(path) ?? "")
+        let beside = joined_path(dir_of(path), stem_of(path))
+        [Proof { kind: k, text: text!, leaks: leaks } for k in PROOF_KINDS for text in [text_at("${beside}${k.ending()}")] if text != null]
+    }
+
     /// What `run` comes to against it: it ends and says what the proof does, and then leaves no memory held.
     fn held_to(run: ProgramRun) -> Verdict {
         let met = self.met_by(run)
@@ -67,6 +81,16 @@ impl Proof {
     /// Whether `run` fails it by the memory it still holds alone, so that its account is worth asking for.
     fn left_by(run: ProgramRun) -> bool {
         self.met_by(run) is .Held && self.kind.lets_go() && self.leaks == null && (memory_held(run.errs) ?? 0) != 0
+    }
+
+    /// What `run`, one under the count guard of a program that holds without, comes to against it: it ends and says the
+    /// same. What it holds as it ends is not asked: the guard keeps all it lets go.
+    fn guarded_by(run: ProgramRun) -> Verdict {
+        match self.said_by(run) {
+            .Held -> Verdict.Held,
+            .Failed(why) -> Verdict.Failed([guarded_otherwise()].concat(why).concat(guard_words(run.errs))),
+            .Elsewhere -> Verdict.Elsewhere,
+        }
     }
 
     /// What `run` comes to against it, its memory not asked after; one that fails it is told with the last of what it wrote
@@ -122,6 +146,15 @@ fn wrote(errs: string) -> List<string> {
     lines.drop([0, lines.length - WROTE_SHOWN].max() ?? 0).map(wrote_line(it))
 }
 
+/// What the count guard wrote among `errs`, a line each: the value let go again, and each place that held it or let it go.
+fn guard_words(errs: string) -> List<string> {
+    lines_of(errs)
+        .drop_while(!it.starts_with("avra: "))
+        .filter(!it.trim().is_empty())
+        .take(WROTE_SHOWN)
+        .map(wrote_line(it))
+}
+
 /// `text` without the one line end that closes it.
 fn line_closed(text: string) -> string { text.strip_suffix("\n") ?? text }
 
@@ -145,6 +178,8 @@ fn shown(line: string?) -> string { if line == null { "nothing" } else { "`${lin
 // ── voices ──
 
 fn ended_otherwise(how: string, owed: int) -> string { "ended by ${how}, where its proof says ${owed}" }
+
+fn guarded_otherwise() -> string { "holds by itself, and fails under the count guard (`${COUNTS_GUARDED}=1`)" }
 
 fn unvoiced(voice: string) -> string { "never wrote `${voice}` to its standard error, which its proof says it must" }
 

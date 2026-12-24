@@ -356,23 +356,9 @@ void avra_llvm_set_weak_odr(LLVMValueRef fn) {
     LLVMSetLinkage(fn, LLVMWeakODRLinkage);
 }
 
-// `cold` tells the optimizer a fn is rarely reached, `minsize` to favor
-// fewer bytes over fewer cycles inside it.
 static LLVMAttributeRef enum_attr(LLVMContextRef ctx, const char* name) {
     unsigned kind = LLVMGetEnumAttributeKindForName(name, strlen(name));
     return LLVMCreateEnumAttribute(ctx, kind, 0);
-}
-
-void avra_llvm_set_cold(LLVMValueRef fn) {
-    LLVMContextRef ctx = LLVMGetModuleContext(LLVMGetGlobalParent(fn));
-    LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, enum_attr(ctx, "cold"));
-    LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, enum_attr(ctx, "minsize"));
-}
-
-// A fn that never returns: the block a call leaves is unreachable.
-void avra_llvm_set_noreturn(LLVMValueRef fn) {
-    LLVMContextRef ctx = LLVMGetModuleContext(LLVMGetGlobalParent(fn));
-    LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, enum_attr(ctx, "noreturn"));
 }
 
 // A fn that cannot unwind: a call of it needs no unwind edge.

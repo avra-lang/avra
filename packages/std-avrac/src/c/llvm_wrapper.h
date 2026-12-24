@@ -37,8 +37,6 @@ LLVMValueRef avra_llvm_build_insert_value(LLVMBuilderRef b, LLVMValueRef agg, LL
 LLVMValueRef avra_llvm_build_extract_value(LLVMBuilderRef b, LLVMValueRef agg, int idx, const char* name);
 LLVMValueRef avra_llvm_add_function(LLVMModuleRef m, const char* name, LLVMTypeRef fn_type);
 void avra_llvm_set_weak_odr(LLVMValueRef fn);
-void avra_llvm_set_cold(LLVMValueRef fn);
-void avra_llvm_set_noreturn(LLVMValueRef fn);
 void avra_llvm_set_nounwind(LLVMValueRef fn);
 int avra_llvm_is_nounwind(LLVMValueRef fn);
 void avra_llvm_set_site(LLVMValueRef fn, const char* site);

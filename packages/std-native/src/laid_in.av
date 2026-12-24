@@ -9,6 +9,7 @@
 //! The bodies laid in are those the module carries to inline and whose copies need note nothing that they ran, as whoever
 //! compiles the module says (avra3's quiet.av). One with a region to clean up or a box in its frame is called as written.
 use @std.ir.{Ins, Layout, Meets, Reg, dst_of, reads_of, remapped}
+use memory.{Owing}
 use unread_boxes.{boxes_read}
 use viewed.{row_meets}
 
@@ -89,6 +90,8 @@ type LaidIn = {
     ins: List<Ins> = [],
     taken: int = 0,
     closures: ClosuresKnown = ClosuresKnown {},
+    /// What an unwind from here owes: what the body laid here does, then those it is laid into.
+    owing: Owing = Owing { rs: [], cells: [] },
 }
 
 impl LaidIn {
@@ -97,6 +100,7 @@ impl LaidIn {
     /// leaves the loop around it with its answer in `cell`.
     mut fn passed(b: Body, seats: List<Reg>, around: List<string>, cell: Reg?) -> List<Reg> {
         let inner = around.length > 1
+        let outer = self.owing
         mut now = seats.concat([Reg { index: 0 } for _r in b.seats.length..b.layouts.length])
         mut loops = 0
         mut writes = false
@@ -109,6 +113,16 @@ impl LaidIn {
             }
             if i is .LoopEnd { loops = loops - 1 }
             if inner && at == b.ins.length - 1 { break }
+            if i is .Owed(rs, cells) {
+                self
+                    .owes(
+                        Owing {
+                            rs: [now[r.index] for r in rs].concat(outer.rs),
+                            cells: [now[c.index] for c in cells].concat(outer.cells),
+                        },
+                    )
+                continue
+            }
             let answer = answered(i)
             if inner && answer != null {
                 self.left(loops, cell, now[answer!.index])
@@ -122,8 +136,10 @@ impl LaidIn {
             let laid_here = inner || loops > 0 && writes || self.closures.handed(i, read)
             let f = if laid_here { self.taken_in(i, around) } else { null }
             if f != null {
+                let owing = self.owing
                 now[dst_of(i)!.index] = self
                     .stood(f!, [now[r.index] for r in reads_of(i)], around.concat([f!.name]))
+                self.owes(owing)
                 continue
             }
             let d = dst_of(i)
@@ -136,6 +152,13 @@ impl LaidIn {
             self.ins.push(laid)
         }
         now
+    }
+
+    /// From here on an unwind owes `o`.
+    mut fn owes(o: Owing) {
+        if o == self.owing { return }
+        self.owing = o
+        self.ins.push(Ins.Owed(o.rs, o.cells))
     }
 
     /// Whether the loop that starts at `from` of `ins` writes a list in place.

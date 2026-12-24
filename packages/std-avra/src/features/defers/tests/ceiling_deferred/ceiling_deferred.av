@@ -1,0 +1,64 @@
+// proves: a call of the runtime that meets the memory ceiling unwinds as any trap does: the frame's deferred call runs, what
+// it held is let go, and the program goes on under the same ceiling
+use @std.io.{env}
+use @std.meta.{contained}
+use @std.process.{cmd, inherited, this_program}
+
+/// Each fills one thing past the ceiling, a deferred call standing in its frame.
+fn pushed(ended: Cell<int>) -> int {
+    defer ended.set(ended.get() + 1)
+    mut xs: List<int> = []
+    for i in 0..1000000000 { xs.push(i) }
+    xs.length
+}
+
+fn joined(ended: Cell<int>) -> int {
+    defer ended.set(ended.get() + 1)
+    mut s = "0123456789"
+    for _i in 0..60 { s = s + s }
+    s.length
+}
+
+fn filed(ended: Cell<int>) -> int {
+    defer ended.set(ended.get() + 1)
+    mut m: Map<int, int> = {}
+    for i in 0..1000000000 { m.set(i, i) }
+    m.length
+}
+
+fn listed(ended: Cell<int>) -> int {
+    defer ended.set(ended.get() + 1)
+    let one = [i for i in 0..100000]
+    mut held: List<List<int>> = []
+    for _i in 0..100000 { held.push(one.map(it + 1)) }
+    held.length
+}
+
+/// How `f` ended twice over: a second run meets the ceiling late only where the first let go of what it held.
+fn told(name: string, f: fn(Cell<int>) -> int) {
+    let ended = Cell.new(0)
+    for _i in 0..2 {
+        let why = match contained(() -> f(ended)) { .Ok(n) -> "answered ${n}", .Err(why) -> why }
+        println("${name}: ${why}, ${ended.get()} deferred")
+    }
+}
+
+/// This program under a ceiling of 100 MB, and what it printed.
+fn under_ceiling() -> string {
+    let limited = inherited()
+        .with_var("AVRA_MEM_CEILING_MB", "100")
+        .with_var("CEILING_DEFERRED", "yes")
+    match (cmd(this_program(), []) with { env: limited }).outcome() {
+        .Ok(o) -> "${o.out.stdout}${o.out.stderr}",
+        .Err(e) -> e.describe().message,
+    }
+}
+
+if env("CEILING_DEFERRED") == null {
+    println(under_ceiling().trim())
+} else {
+    told("a list pushed to", pushed)
+    told("a text joined", joined)
+    told("a map filed in", filed)
+    told("lists made", listed)
+}

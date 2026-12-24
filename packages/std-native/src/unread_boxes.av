@@ -1,21 +1,25 @@
 //! A CLOSURE'S BOX NOTHING READS IS NOT MADE. Once the code a closure runs is laid where it was called, and what it caught
 //! is read by the registers it was laid from (closures_known.av), its box is filled and let go and read by nothing. It goes,
 //! and the address of its code with it. What the box held it kept alive, so each value it took a reference to is held here
-//! for as long: from where it was laid in the box to each place the box was let go.
+//! for as long: from where it was laid in the box to each place the box was let go, and by an unwind that owed the box.
 use @std.ir.{Ins, Reg, dst_of, reads_of, remapped, rt_sig_of}
+use memory.{Owing}
 
 /// What laying a value in a box does to its count: nothing for a plain word, a reference of the box's own taken, or the one
 /// the fn held handed over.
 enum Laid { Plain, Taken(r: Reg), Given(r: Reg) }
 
-/// A box of this fn's frame: where it is filled last, and the values it holds a reference to.
-type FrameBoxed = { filled: int, holds: List<Reg> = [] }
+/// A value a box holds a reference to, and where it was laid.
+type HeldFrom = { r: Reg, at: int }
+
+/// A box of this fn's frame: where it is filled last, and what it holds.
+type FrameBoxed = { filled: int, holds: List<HeldFrom> = [] }
 
 /// `b` without the boxes of its frame that nothing reads.
 export fn boxes_read(b: Body) -> Body {
     let unread = unread_boxes(b.ins)
     if unread.is_empty() { return b }
-    let ins = b.ins.flat_map((i) -> without(i, unread))
+    let ins = left_out(b.ins, unread)
     renumbered(b, ins.filter((i) -> !unread_address(i, ins)))
 }
 
@@ -30,18 +34,20 @@ fn renumbered(b: Body, ins: List<Ins>) -> Body {
     b with { ins: ins.map((i) -> remapped(i, (r) -> now[r.index])), layouts: b.layouts.take(seats).concat([b.layouts[r] for r in made]), gives: if gives == null { null } else { now[gives!.index] } }
 }
 
-/// The boxes of the frame that `ins` fill and let go and do nothing else with, each let go only once it is full.
+/// The boxes of the frame that `ins` fill and let go and do nothing else with, each let go only once it is full. What an
+/// unwind owes is no read of one.
 fn unread_boxes(ins: List<Ins>) -> Map<int, FrameBoxed> {
     mut out: Map<int, FrameBoxed> = {}
     for at, i in ins {
         if i is .FrameBox(d, _) { out.set(d.index, FrameBoxed { filled: at }) }
-        if out.is_empty() { continue }
+        if out.is_empty() || i is .Owed { continue }
         let filled = filled_by(i)
         for j, r in reads_of(i) {
             let box? = out.get(r.index) else { continue }
             let laid = if j == 0 && filled { laid_by(i) } else { null }
             if laid != null {
-                out.set(r.index, box with { filled: at, holds: box.holds.concat(held_of(laid!)) })
+                let held = [HeldFrom { r: v, at: at } for v in held_of(laid!)]
+                out.set(r.index, box with { filled: at, holds: box.holds.concat(held) })
             } else if !(i is .Release) {
                 let _ = out.remove(r.index)
             }
@@ -82,14 +88,36 @@ fn laid_by(i: Ins) -> Laid? {
 
 fn held_of(l: Laid) -> List<Reg> { match l { .Plain -> [], .Taken(r) or .Given(r) -> [r] } }
 
-/// `i` as it stands without the boxes `unread`: the values one held let go where it was.
-fn without(i: Ins, unread: Map<int, FrameBoxed>) -> List<Ins> {
+/// `ins` without the boxes `unread`. What an unwind owes is said anew where one it names is laid a value it holds.
+fn left_out(ins: List<Ins>, unread: Map<int, FrameBoxed>) -> List<Ins> {
+    mut out: List<Ins> = []
+    mut owing = Owing { rs: [], cells: [] }
+    for at, i in ins {
+        for left in without(i, at, unread) { out.push(left) }
+        if i is .Owed(rs, cells) { owing = Owing { rs: rs, cells: cells } }
+        if owing.rs.any((r) -> unread.get(r.index)?.holds?.any(it.at == at) ?? false) {
+            let now = owing.rs.flat_map((r) -> held_before(r, at + 1, unread))
+            out.push(Ins.Owed(now, owing.cells))
+        }
+    }
+    out
+}
+
+/// What `r` is without the boxes `unread`, for an instruction at `at`: itself, or what the box held by then.
+fn held_before(r: Reg, at: int, unread: Map<int, FrameBoxed>) -> List<Reg> {
+    let box? = unread.get(r.index) else { return [r] }
+    [h.r for h in box.holds if h.at < at]
+}
+
+/// `i`, at `at`, as it stands without the boxes `unread`: the values one held let go where it was.
+fn without(i: Ins, at: int, unread: Map<int, FrameBoxed>) -> List<Ins> {
     match i {
         .FrameBox(d, _) -> if unread.has(d.index) { [] } else { [i] },
         .Release(rs) -> {
-            let left = rs.flat_map((r) -> unread.get(r.index)?.holds ?? [r])
+            let left = rs.flat_map((r) -> held_before(r, at, unread))
             if left.is_empty() { [] } else { [Ins.Release(left)] }
         },
+        .Owed(rs, cells) -> [Ins.Owed(rs.flat_map((r) -> held_before(r, at, unread)), cells)],
         .CallRtVoid(_, args) -> {
             if args.is_empty() || !unread.has(args[0].index) { return [i] }
             match laid_by(i)! { .Taken(r) -> [Ins.Retain(r)], .Plain or .Given(_) -> [] }

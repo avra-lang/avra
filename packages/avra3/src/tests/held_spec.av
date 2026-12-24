@@ -1,8 +1,9 @@
-// What `avra3 test` makes of a program that ends by a signal, of one that ends holding memory, and what it tells of either.
+// What `avra3 test` makes of a program that ends by a signal, of one that ends holding memory, of one that lets a value go
+// once too often, and what it tells of each.
 use tested.{standing}
 use @std.io.{make_dirs, removed_tree, this_process, write_text}
 use @std.path.{dir_of}
-use @std.process.{cmd, inherited, tool_at}
+use @std.process.{Exit, Outcome, Output, cmd, inherited, tool_at}
 use @std.test.{same}
 use @std.time.{now_ms, secs}
 
@@ -14,15 +15,74 @@ const DIED: string = "extern fn raise(signal: i32) -> i32\neprintln(\"avra: an a
 /// A program that says a word and traps, where its proof says it prints.
 const TRAPPED: string = "fn absent(n: int) -> int? { if n == 0 { null } else { n } }\nprintln(\"\${absent(0)!}\")\n"
 
+/// A program ended as the machine ends one it has no memory for.
+const KILLED: string = "extern fn raise(signal: i32) -> i32\nprintln(\"ran\")\nlet _ = raise(9)\n"
+
 /// A program that ends holding a cell which holds itself.
 const LEFT: string = "type Ring = { next: Cell<Ring?> }\nfn closed() {\n    let r = Ring { next: Cell.new(null) }\n    r.next.set(r)\n}\nclosed()\nprintln(\"ran\")\n"
+
+/// A program that says how many names its scratch folder holds, and what it reads of its environment: the least a process
+/// runs in, and `CALLER`.
+const ROOM: string = "use @std.io.{env, list_dir}\nlet held = (list_dir(env(\"TMPDIR\") ?? \"/\") catch [\"none\"]).length\nprintln(\"\${held} \${env(\"NO_COLOR\") ?? \"unsaid\"} \${env(\"LC_ALL\") ?? \"unsaid\"} \${env(\"${CALLER}\") ?? \"unsaid\"}\")\n"
+
+/// A variable of who asks for a test, which no program of it is handed.
+const CALLER: string = "AVRA_HELD_SPEC_CALLER"
+
+/// The runtime's own release, which lets a value go once more than the program does.
+const RELEASE: string = "extern fn avra_rc_release(s: string)\nfn joined(n: int) -> string { [\"a\", \"\${n}\"].join(\"-\") }\n"
+
+/// A program that lets one value go twice over.
+const TWICE: string = "let s = joined(3)\navra_rc_release(s)\navra_rc_release(s)\nprintln(\"ran\")\n"
+
+/// A program that reads a value it has let go, another made in between.
+const READ_AFTER: string = "let s = joined(3)\navra_rc_release(s)\nlet t = joined(4)\nprintln(if s.length + t.length > 0 { \"ran\" } else { \"\" })\n"
+
+/// A program that lets a value go in a fn, whose end lets it go again.
+const ONCE_OVER: string = "fn held() -> string {\n    let s = joined(3)\n    avra_rc_release(s)\n    \"ran\"\n}\nprintln(held())\n"
 
 /// The line a program names its task by, for memory it leaves.
 const NAMED: string = "// LICENSED test.live_memory: avra-1\n"
 
-/// What testing a package of the one program `source`, its proof `text` of the ending `ending`, says: its lines but the count.
-fn said(source: string, ending: string, text: string) -> string {
+/// What testing a package of the one program `source`, its proof `text` of the ending `ending`, says.
+fn said(source: string, ending: string, text: string) -> string { over(source, ending, text, (root) -> told_by(root, ["test", root]).out.stdout.trim()) }
+
+/// What judging that program by an image made of it before says: on its output, on its standard error, and by its status.
+fn said_built(source: string, ending: string, text: string) -> List<string> {
+    over(
+        source,
+        ending,
+        text,
+        (root) -> {
+            let program = "${root}/src/tests/a/a.av"
+            let image = told_by(root, [program]).out.stdout.trim()
+            let told = told_by(root, ["test", program, "--built", image])
+            let status = match told.exit {
+                .Clean -> 0,
+                .Code(n) -> n,
+                .Signal(signal, _) -> 0 - signal,
+            }
+            [told.out.stdout.trim(), told.out.stderr.trim(), "${status}"]
+        },
+    )
+}
+
+/// What this compiler, asked `words` from `root`, says, and how it ends.
+fn told_by(root: string, words: List<string>) -> Outcome {
     let at = standing()
+    let env = at.told(inherited(), root).with_var(CALLER, "said")
+    let run = cmd(tool_at(at.compiler, at.compiler), words) with { env: env, timeout: secs(100) }
+    match run.outcome() {
+        .Ok(o) -> o,
+        .Err(e) -> Outcome {
+            exit: Exit.Code(1),
+            out: Output { stdout: e.describe().message, stderr: "", truncated: false },
+            took_ms: 0,
+        },
+    }
+}
+
+/// What `work` says of the root of a package of the one program `source`, its proof `text` of the ending `ending`.
+fn over<A>(source: string, ending: string, text: string, work: fn(string) -> A) -> A {
     let root = "/tmp/avra3-held-${this_process()}-${now_ms()}"
     let files = {
         "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[lib]\nname = \"p\"\npath = \"src/p.av\"\n",
@@ -34,10 +94,9 @@ fn said(source: string, ending: string, text: string) -> string {
         let _ = make_dirs("${root}/${dir_of(path)}") catch ""
         let _ = write_text("${root}/${path}", body) catch ""
     }
-    let run = cmd(tool_at(at.compiler, at.compiler), ["test", root]) with { env: at.told(inherited(), root), timeout: secs(100) }
-    let told = match run.outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
+    let told = work(root)
     let _ = removed_tree(root)
-    told.trim()
+    told
 }
 
 /// Whether `words` are in what testing the program said.
@@ -58,6 +117,12 @@ spec "held — a program's end" {
     }
 }
 
+spec "held — a program's room" {
+    then "is a scratch folder that begins empty, and the least a process runs in, with no variable of who asked" {
+        same(said(ROOM, ".expected", "0 1 C unsaid\n"), "0 failed, 1 passed in p")
+    }
+}
+
 spec "held — a program's memory" {
     then "one that ends holding some fails, though it printed what it must, and is told what made it" {
         let told = said(LEFT, ".expected", "ran\n")
@@ -68,4 +133,63 @@ spec "held — a program's memory" {
         same(says(said("${NAMED}println(\"ran\")\n", ".expected", "ran\n"), "is owed no more: take it out"), "said")
     }
     then "one that lets go of all it made holds" { same(said("println(\"ran\")\n", ".expected", "ran\n"), "0 failed, 1 passed in p") }
+}
+
+spec "held — a program's counts" {
+    then "one that lets a value go once too often holds by itself, fails under the guard, and is told which value" {
+        let told = [said(RELEASE + p, ".expected", "ran\n") for p in [TWICE, READ_AFTER, ONCE_OVER]]
+        same(
+            told
+                .map(
+                    says(it, "holds by itself, and fails under the count guard") +
+                        says(it, "released an already-dead box"),
+                )
+                .join(" "),
+            "saidsaid saidsaid saidsaid",
+        )
+    }
+    then "it is told where the value was let go before" {
+        same(
+            says(said(RELEASE + TWICE, ".expected", "ran\n"), "it wrote:     release from 0x"),
+            "said",
+        )
+    }
+    then "a trap is held to the same end and words under it" {
+        same(said(TRAPPED, ".refuses", "avra: "), "0 failed, 1 passed in p")
+    }
+}
+
+spec "held — a program built before" {
+    then "is judged by its image alone as by the run that makes it" {
+        let told = said_built("println(\"ran\")\n", ".expected", "ran\n")
+        same("${told[0]} ${says(told[1], "ran")} ${told[2]}", "0 failed, 1 passed in p  0")
+    }
+    then "is red as there, and what it wrote to its standard error is written there whole" {
+        let told = said_built(TRAPPED, ".expected", "1\n")
+        same(
+            [
+                says(told[0], "FAIL src/tests/a/a.av"),
+                says(told[0], "1 failed, 0 passed in p"),
+                says(told[1], "avra: "),
+                told[2],
+            ]
+                .join(" "),
+            "said said said 1",
+        )
+    }
+    then "is red where a signal ended it, and ends by the status a shell gives that" {
+        let told = said_built(KILLED, ".expected", "ran\n")
+        same("${says(told[0], "1 failed, 0 passed in p")} ${told[2]}", "said 137")
+    }
+    then "has the same room of its own" {
+        same(said_built(ROOM, ".expected", "0 1 C unsaid\n")[0], "0 failed, 1 passed in p")
+    }
+    then "is run under the count guard too" {
+        let told = said_built(RELEASE + ONCE_OVER, ".expected", "ran\n")
+        same(says(told[0], "holds by itself, and fails under the count guard"), "said")
+    }
+    then "that nothing proves is refused" {
+        let told = said_built("println(\"ran\")\n", ".words", "ran\n")
+        same("${told[0]}${says(told[1], "no proof stands beside `src/tests/a/a.av`")}", "said")
+    }
 }

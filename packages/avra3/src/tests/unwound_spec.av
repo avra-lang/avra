@@ -1,0 +1,116 @@
+// A frame a trap unwinds through lets go of what it owns there, each thing once: every way of holding, in both kinds of
+// image, run often enough that one kept would pass the ceiling, then under the guard that ends a run where a box already
+// let go is given up again or read.
+use tested.{standing}
+use tests.support.packaged.{package_run}
+use @std.link.{LinkKind}
+use @std.test.{same}
+
+let _ = standing()
+
+/// What a fn holds when it traps: its name, and a body that owns a list of a thousand words or two.
+type Holds = { name: string, body: string }
+
+const HOLDS: List<Holds> = table<Holds> {
+    name               | body
+    "a list"           | "let held = big(n)\n    held[n]"
+    "a record"         | "let held = Pair { word: \"w\${n}\", xs: big(n) }\n    past(held.xs, n) + held.word.length"
+    "a capture"        | "let held = big(n)\n    let f = (i: int) -> held[i]\n    f(n) + held.length"
+    "a lent one"       | "let held = big(n)\n    [n].map((i) -> held[i])[0]"
+    "a called fn"      | "let held = big(n)\n    past(held, n)"
+    "a cell"           | "mut held = big(n)\n    held.push(1)\n    held = big(held.length)\n    past(held, n)"
+    "a turn"           | "mut t = 0\n    for i in 1..4 {\n        let held = big(i)\n        t = t + past(held, i * 400)\n    }\n    t"
+    "a branch"         | "let first = big(n)\n    if n > 5 {\n        let held = big(n)\n        past(held, n) + first.length\n    } else {\n        first.length\n    }"
+    "one given up"     | "let first = big(n)\n    let t = first.length\n    let held = big(t)\n    past(held, n)"
+    "one moved in"     | "let held = big(n)\n    let pair = Pair { word: \"w\", xs: held }\n    past(pair.xs, n) + pair.word.length"
+    "one maybe"        | "let held = maybe(n)\n    past(held?.xs ?? [], n) + (held?.word ?? \"\").length"
+    "many"             | "let held = [big(i) for i in 0..3]\n    past(held[1], n) + held.length"
+    "a deferral"       | "let held = big(n)\n    defer note(held)\n    past(held, n)"
+    "after a deferral" | "let first = big(n)\n    defer note(first)\n    let held = big(first.length + n)\n    past(held, n)"
+    "a text"           | "let held = repeat(\"\${n}\", 2000)\n    past([held.length], n) + held.length"
+    "a lambda once"    | "let held = big(n)\n    given((i) -> held[i], n)"
+    "a lambda a turn"  | "let held = big(n)\n    mut t = 0\n    for i in 1..4 { t = t + given((j) -> past(held, j * 400), i) }\n    t + held.length"
+}
+
+/// The program: each body in a fn and in a lambda, trapped as many times as it is told, a fn whose `errdefer` reads
+/// what its block gave up before the trap, and a `once fn`, which no optimizer is handed and which keeps nothing here.
+fn program() -> string {
+    [
+        "use @std.io.{env}",
+        "use @std.meta.{contained}",
+        "use @std.text.{parse_int, repeat}",
+        "type Pair = { word: string, xs: List<int> }",
+        "state noted: int = 0",
+        "fn note(xs: List<int>) { noted = noted + xs[999] - xs[0] }",
+        "fn big(n: int) -> List<int> { [n + i for i in 0..1000] }",
+        "fn maybe(n: int) -> Pair? { if n > 5 { Pair { word: \"w\", xs: big(n) } } else { null } }",
+        "fn past(xs: List<int>, n: int) -> int { xs[n] }",
+        "fn given(f: fn(int) -> int, n: int) -> int { f(n) }",
+        "fn late(n: int) -> Result<int, string> {",
+        "    if n > 5 {",
+        "        let held = big(n)",
+        "        errdefer note(held)",
+        "        let t = held.length",
+        "        let other = big(t)",
+        "        return .Ok(past(other, n) + t)",
+        "    }",
+        "    .Ok(n)",
+        "}",
+        "once fn made() -> List<int> {",
+        "    let held = big(1200)",
+        "    big(past(held, held.length + 200))",
+        "}",
+        "fn turns() -> int { parse_int(env(\"TURNS\") ?? \"\") ?? 1 }",
+        "fn tried(name: string, f: fn(int) -> int) {",
+        "    mut trapped = 0",
+        "    for _i in 0..turns() { if contained(() -> f(1200)) is .Err { trapped = trapped + 1 } }",
+        "    println(\"\${name}: \${trapped == turns()}\")",
+        "}",
+    ]
+        .concat(
+            [line for at, h in HOLDS for line in [
+                "fn by${at}(n: int) -> int {\n    ${h.body}\n}",
+                "tried(\"${h.name}\", (n: int) -> by${at}(n))",
+            ]],
+        )
+        .concat(
+            [line for h in HOLDS for line in ["tried(\"${h.name}, in a closure\", (n: int) -> {\n    ${h.body}\n})"]],
+        )
+        .concat(
+            [
+                "tried(\"late\", (n: int) -> late(n) catch 0)",
+                "tried(\"made\", (n: int) -> n + made().length)",
+                "println(\"noted \${noted / turns()}\")",
+            ],
+        )
+        .join("\n")
+}
+
+/// What it prints where every way trapped each time: the deferred reads heard, one a trap for each of the five.
+fn wanted() -> string {
+    ["${h.name}: true" for h in HOLDS]
+        .concat(["${h.name}, in a closure: true" for h in HOLDS])
+        .concat(["late: true", "made: true", "noted ${5 * 999}"])
+        .join("\n")
+}
+
+/// What the program prints, linked as `kind` and run with `vars`.
+fn printed(kind: LinkKind, vars: Map<string, string>) -> string {
+    package_run(
+        {"avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", "src/main.av": program()},
+        kind,
+        vars,
+    )
+}
+
+/// Turns enough that a list kept each time passes the ceiling, 64 MB.
+const OFTEN: Map<string, string> = {"TURNS": "10000", "AVRA_MEM_CEILING_MB": "64"}
+/// Turns few enough that the guard may keep every box.
+const GUARDED: Map<string, string> = {"TURNS": "20", "AVRA_RC_GUARD": "1"}
+
+spec "a frame that traps lets go of what it owns" {
+    then "all of it, in a development image" { same(printed(LinkKind.Development, OFTEN), wanted()) }
+    then "all of it, in a release image" { same(printed(LinkKind.Release, OFTEN), wanted()) }
+    then "nothing twice, in a development image" { same(printed(LinkKind.Development, GUARDED), wanted()) }
+    then "nothing twice, in a release image" { same(printed(LinkKind.Release, GUARDED), wanted()) }
+}

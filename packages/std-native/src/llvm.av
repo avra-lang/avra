@@ -62,6 +62,17 @@ type Emit = {
     at: int,
     blocks: Map<string, ptr>,
     ends: List<Closing>,
+    // WHAT AN UNWIND FROM HERE RELEASES (`Ins.Owed`), and the blocks that do it: each releases one entry and goes on to the
+    // next, so lists that end alike share their end. A list is the number of its first block, 0 the block that hands the
+    // unwind on. Where cleanup regions run first, `owing` keeps the list's number over them, `awaited` the numbers kept, and
+    // `carried` the slot each reference stands in: the block that releases it follows landings where it was not made yet
+    owed: List<Reg>,
+    owed_cells: List<Reg>,
+    steps: List<ptr>,
+    step_ids: Map<string, int>,
+    owing: ptr?,
+    awaited: List<int>,
+    carried: Map<int, ptr>,
     externs: List<RtSig>,
     // the runtime's rows by name, built once per module
     rt: Map<string, RtSig>,
@@ -474,8 +485,11 @@ export fn emit_bitcode(
 const OF_THE_FN: int = 4294967295
 
 /// The body `f` is handed to no optimizer and nothing is inlined into it: each of its instructions runs once.
-fn left_alone(lc: ptr, f: ptr) {
-    for name in ["noinline", "optnone"] {
+fn left_alone(lc: ptr, f: ptr) { said_of(lc, f, ["noinline", "optnone"]) }
+
+/// Each of `words`, attributes LLVM knows by these names, said of the fn `f`.
+fn said_of(lc: ptr, f: ptr, words: List<string>) {
+    for name in words {
         let kind = LLVMGetEnumAttributeKindForName(name, name.length)
         LLVMAddAttributeAtIndex(f, OF_THE_FN, LLVMCreateEnumAttribute(lc, kind, 0))
     }
@@ -962,6 +976,13 @@ fn emit_body(
         at: 0,
         blocks: {},
         ends: [],
+        owed: [],
+        owed_cells: [],
+        steps: [],
+        step_ids: {},
+        owing: null,
+        awaited: [],
+        carried: {},
         externs: externs,
         rt: rt,
         census: avra_llvm_census_types() != 0,
@@ -973,6 +994,7 @@ fn emit_body(
         written: if in_line { probes_written(bd.ins) } else { {} },
     }
     avra_llvm_position_at_end(b, avra_llvm_append_basic_block(lc, f, "entry"))
+    if unwinds && bd.ins.any(it is .Cleanup) { em.owing = avra_llvm_build_alloca(b, avra_llvm_int64_type(lc), "owing") }
     if bd.noted { avra_llvm_unit_note(b, m, bd.name) }
     for at, i in bd.ins {
         let room? = framed_room(i) else { continue }
@@ -1024,6 +1046,11 @@ export fn host_export_words() -> List<string> { ["-Wl,--export=${n}" for n in HO
 /// table roots no fn: only an address some reachable fn takes is in it.
 export fn table_export_words() -> List<string> { ["-Wl,--export-table"] }
 
+/// What LLVM is told of a trap: it never returns, its call stands off the hot path in few bytes, and each call
+/// stays its own. Calls joined into one take their words from every place that traps, so a loop would hold ready
+/// what it has no other use for.
+const TRAP_WORDS: List<string> = ["noreturn", "cold", "minsize", "nomerge"]
+
 /// The runtime row `s` in `m`, declared straight from the registry (`@std/ir`'s rows.av is the one
 /// definition, runtime/avra_runtime.c its implementation twin) where a call first reaches it, with
 /// its promise not to unwind where it makes one: a module declares the rows it calls and no other.
@@ -1032,10 +1059,9 @@ fn row_fn(lc: ptr, m: ptr, s: RtSig) -> ptr {
         declare(m, s.name, ll_rt_kind(lc, s.ret), [ll_rt_kind(lc, k) for k in s.params], false)
         let f = avra_llvm_get_named_function(m, s.name)
         if s.host == RtHost.Trap {
-            avra_llvm_set_noreturn(f)
-            avra_llvm_set_cold(f)
-        } else if !s.traps {
-            avra_llvm_set_nounwind(f)
+            said_of(lc, f, TRAP_WORDS)
+        } else if s.never {
+            said_of(lc, f, ["nounwind"])
         }
     }
     avra_llvm_get_named_function(m, s.name)

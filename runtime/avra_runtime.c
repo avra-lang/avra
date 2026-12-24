@@ -819,7 +819,7 @@ static void acc_report(void) {
         avra_say("mem:   %-13s peak %6lld MB, now %6lld MB\n", g_acc_name[k],
                 (long long)(g_acc_peak[k] >> 20), (long long)(g_acc_live[k] >> 20));
     }
-    if (avra_handle_hook_reported) avra_handle_hook_reported();
+    if (avra_handle_hook_reported) avra_handle_hook_reported(); // LICENSED calls.no_unwind: the hook is the runtime's own C
     intptr_t slide = image_slide();
 #ifdef AVRA_CENSUS
     if (g_sites_census) {
@@ -900,11 +900,11 @@ static const AvraPool* g_pool;
 
 // The pool's answers, or what a process with no pool installed answers: nothing to wait for and
 // nothing held.
-static int64_t pool_allowed(int64_t in_use) { return g_pool ? g_pool->allowed(in_use) : INT64_MAX; }
-static int64_t pool_let_go(int64_t in_use) { return g_pool ? g_pool->let_go(in_use) : INT64_MAX; }
-static int64_t pool_spare_at(void) { return g_pool ? g_pool->spare_at() : INT64_MIN; }
-static int64_t pool_held(void) { return g_pool ? g_pool->held() : 0; }
-static int64_t pool_free_bytes(void) { return g_pool ? g_pool->free_bytes() : INT64_MAX; }
+static int64_t pool_allowed(int64_t in_use) { return g_pool ? g_pool->allowed(in_use) : INT64_MAX; } // LICENSED calls.no_unwind: the pool is the runtime's own C
+static int64_t pool_let_go(int64_t in_use) { return g_pool ? g_pool->let_go(in_use) : INT64_MAX; } // LICENSED calls.no_unwind: the pool is the runtime's own C
+static int64_t pool_spare_at(void) { return g_pool ? g_pool->spare_at() : INT64_MIN; } // LICENSED calls.no_unwind: the pool is the runtime's own C
+static int64_t pool_held(void) { return g_pool ? g_pool->held() : 0; } // LICENSED calls.no_unwind: the pool is the runtime's own C
+static int64_t pool_free_bytes(void) { return g_pool ? g_pool->free_bytes() : INT64_MAX; } // LICENSED calls.no_unwind: the pool is the runtime's own C
 #endif
 
 void avra_pool_install(const AvraPool* pool) {
@@ -1096,7 +1096,7 @@ static void mem_ceiling_measure(int64_t taking) {
     int64_t allowed = pool_allowed(used);
     if (allowed < 0) {
         char msg[160];
-        avra_fmt(msg, sizeof msg, g_pool->refused(allowed), (long long)(used >> 20));
+        avra_fmt(msg, sizeof msg, g_pool->refused(allowed), (long long)(used >> 20)); // LICENSED calls.no_unwind: the pool is the runtime's own C
         avra_trap(msg); // LICENSED traps.process_limit: the pool is a limit of the machine
     }
     mem_looks(g_live_bytes + taking, used, allowed);
@@ -1992,7 +1992,7 @@ void avra_release_guarded(void* p, Header* h) {
     rc_note(p, -1, AVRA_CALLER(), h->rc);
     if (h->rc > 0) return;
     int32_t kind = avra_kind(h);
-    if (kind == KIND_HANDLE) avra_handle_hook_closing(p);
+    if (kind == KIND_HANDLE) avra_handle_hook_closing(p); // LICENSED calls.no_unwind: the hook is the runtime's own C
     guard_kept(p, h);
     if (kind == KIND_ARRAY) {
         int pushed = g_chain_len < 64;
@@ -2014,7 +2014,7 @@ void avra_release_dead(void* p, int32_t kind) {
     } else if (kind == KIND_MAP) {
         map_reclaim(p);
     } else if (kind == KIND_HANDLE) {
-        avra_handle_hook_died(p);
+        avra_handle_hook_died(p); // LICENSED calls.no_unwind: the hook is the runtime's own C
     } else {
         box_free(p);
     }
@@ -2241,7 +2241,7 @@ int64_t avra_guard_run(void* body) {
         avra_rc_release(frame);
         return 1;
     }
-    (void)((GuardCode)(uintptr_t)((AvraArray*)body)->data[0])(body);
+    (void)((GuardCode)(uintptr_t)((AvraArray*)body)->data[0])(body); // LICENSED calls.no_unwind: a trap the body raises is caught here
     guard_close(&g);
     avra_rc_release(frame);
     return 0;
@@ -4270,7 +4270,7 @@ static inline MapKey map_key_of(const AvraMap* m, const AvraArray* keys, int64_t
 __attribute__((always_inline))
 static inline uint64_t described_hash(const AvraArray* ops, int keyed, MapKey k) {
     AvraKeyHash hash = (AvraKeyHash)(uintptr_t)ops->data[0];
-    return __builtin_expect(keyed, 0) ? hash(k, g_sip_key[0], g_sip_key[1]) : hash(k, avra_text_key[0], avra_text_key[1]);
+    return __builtin_expect(keyed, 0) ? hash(k, g_sip_key[0], g_sip_key[1]) : hash(k, avra_text_key[0], avra_text_key[1]); // LICENSED calls.no_unwind: the compiler lays no descriptor out, so this is the runtime's own reading of a shape
 }
 
 __attribute__((always_inline))
@@ -4365,7 +4365,7 @@ static inline int map_key_same(const AvraMap* m, MapKey a, MapKey b, KeyPath kp)
         return cells_same(m->keys, a, there->keys, there->at, m->key_class - AVRA_KEYS_CELLS);
     }
     if (a == b) return 1;
-    if (kp == KEYS_DESCRIBED) return ((AvraKeySame)(uintptr_t)map_described(m)->data[1])(a, b) != 0;
+    if (kp == KEYS_DESCRIBED) return ((AvraKeySame)(uintptr_t)map_described(m)->data[1])(a, b) != 0; // LICENSED calls.no_unwind: the compiler lays no descriptor out, so this is the runtime's own reading of a shape
     if (kp == KEYS_CELLS) return cells_same(m->keys, a, m->keys, b, m->key_class - AVRA_KEYS_CELLS);
     if (kp == KEYS_AT) return words_same((const int64_t*)(uintptr_t)a, (const int64_t*)(uintptr_t)b, m->key_class - AVRA_KEYS_PLAIN);
     if (map_words(m)) return 0;
@@ -6695,7 +6695,7 @@ static int64_t closer_placed(const char* closer, const char* resource) {
 // The closer `hd` is owed, called with its raw word.
 static void closer_called(AvraHandle* hd) {
     const AvraCloser* c = closer_entry(hd->closer_at);
-    c->call(c->ctx, hd->raw);
+    c->call(c->ctx, hd->raw); // LICENSED calls.no_unwind: a closer is C, which hands back
 }
 
 // A handle around `raw`, which `closer` releases: `resource` names what it
@@ -8780,7 +8780,7 @@ AvraUnwind* (*avra_unwind_running)(void) = 0;
 
 AvraUnwind* avra_unwind_main(void) { return &g_main_unwind; }
 
-static AvraUnwind* running_unwind(void) { return avra_unwind_running ? avra_unwind_running() : &g_main_unwind; }
+static AvraUnwind* running_unwind(void) { return avra_unwind_running ? avra_unwind_running() : &g_main_unwind; } // LICENSED calls.no_unwind: the hook is the runtime's own C
 
 void avra_unwind_clear(void) { memset(running_unwind(), 0, sizeof(AvraUnwind)); }
 
@@ -8816,9 +8816,9 @@ int64_t avra_unwind_dropped(void) { return running_unwind()->dropped; }
 void (*avra_shield_entered)(void) = 0;
 void (*avra_shield_left)(void) = 0;
 
-void avra_fiber_shield_enter(void) { if (avra_shield_entered) avra_shield_entered(); }
+void avra_fiber_shield_enter(void) { if (avra_shield_entered) avra_shield_entered(); } // LICENSED calls.no_unwind: the hook is the runtime's own C
 
-void avra_fiber_shield_leave(void) { if (avra_shield_left) avra_shield_left(); }
+void avra_fiber_shield_leave(void) { if (avra_shield_left) avra_shield_left(); } // LICENSED calls.no_unwind: the hook is the runtime's own C
 
 // COMPACT REGIONS: a value graph carried between processes. Every box says its kind and every
 // array cell whether it holds a box, so the graph a value reaches describes itself, and nothing

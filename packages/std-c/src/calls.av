@@ -1,0 +1,136 @@
+//! WHAT EACH C FN CALLS, as clang itself reads it: the code it makes before any of it is improved, where a macro is what it stood
+//! for, a call through a pointer is seen to be one, and each call has the line it is written on.
+use @std.engine.engine.{not_kept}
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.program.saved_derive.{Saved}
+use @std.text.{parse_int}
+use clang.{Ask, Clang}
+use refusal.{CRefusal}
+use unit.{CUnit}
+
+/// One call: the fn it names, absent where it goes through a pointer, and the line of its body's file it stands on.
+@Encoded
+@Saved
+export type CCall = { name: string?, line: int }
+
+/// One fn a unit defines: its name, the file its body is written in, and what it calls. A fn handed to a call by name is called too.
+@Encoded
+@Saved
+export type CBody = { name: string, file: string, calls: List<CCall> }
+
+impl CUnit {
+    /// The fns it defines and what each calls, or why clang makes nothing of it.
+    fn bodies() -> Result<List<CBody>, CRefusal> { bodies_of(self) }
+}
+
+/// A REFUSAL IS NEVER KEPT: what would lift it is nothing the refusal read.
+@question
+fn bodies_of(unit: CUnit) -> Result<List<CBody>, CRefusal> {
+    let read = bodies_read(unit)
+    if read is .Err { not_kept() }
+    read
+}
+
+/// The words that have clang say the code of a unit as it first makes it, each call with its line.
+const SAYING = [
+    "-O0",
+    "-Xclang",
+    "-disable-llvm-passes",
+    "-gline-tables-only",
+    "-S",
+    "-emit-llvm",
+    "-o",
+    "-",
+]
+
+/// The code of `unit` read, clang run.
+fn bodies_read(unit: CUnit) -> Result<List<CBody>, CRefusal> {
+    let root? = unit.root() else { fail CRefusal.Nowhere(unit.path()) }
+    let clang = Clang.found(unit.way)?
+    let words = unit.way.flags(root, unit.path(), clang.apple).concat(SAYING).concat([unit.path()])
+    let said = clang.answer(Ask { words: words, cwd: root }, unit.path())?
+    if !said.clean { fail CRefusal.Refused(unit.path(), [], said.err) }
+    .Ok(c_bodies(said.out))
+}
+
+/// The fns the code `said` defines, as clang writes code out.
+export fn c_bodies(said: string) -> List<CBody> {
+    let lines = said.split("\n")
+    let notes = noted(lines)
+    mut out: List<CBody> = []
+    mut at = 0
+    while at < lines.length {
+        if lines[at].starts_with("define ") {
+            let from = at + 1
+            while at < lines.length && lines[at] != "}" { at = at + 1 }
+            out
+                .push(
+                    CBody {
+                        name: named_first(lines[from - 1]) ?? "",
+                        file: file_noted(notes, note_on(lines[from - 1])),
+                        calls: lines.slice(from, at).flat_map((l) -> calls_on(l, notes)),
+                    },
+                )
+        }
+        at = at + 1
+    }
+    out
+}
+
+/// What each note of the code says, by its number.
+fn noted(lines: List<string>) -> Map<string, string> {
+    mut out: Map<string, string> = {}
+    for l in lines {
+        if l.starts_with("!") {
+            let at = l.index_of(" = ")
+            if at > 0 { out.set(l.substring(0, at), l) }
+        }
+    }
+    out
+}
+
+/// The calls the line `l` of a body makes: none where it makes none, or one that is clang's own and no fn's.
+fn calls_on(l: string, notes: Map<string, string>) -> List<CCall> {
+    let at = l.index_of("call ")
+    if at < 0 || at > 0 && l.substring(at - 1, at) != " " { return [] }
+    let call = l.substring(at, l.length)
+    let line = parse_int(between(notes.get(note_on(l)) ?? "", "line: ", [",", ")"])) ?? 0
+    let names = names_on(call)
+    let open = call.index_of("(")
+    // what is called stands before the seats: by its name, by a register that holds it, or as machine code
+    let through = !call.contains(" asm ") &&
+        call.substring(0, open).contains("%") &&
+        !call.substring(0, open).contains("@")
+    [CCall { name: n, line: line } for n in names if !n.starts_with("llvm.")]
+        .concat(if through { [CCall { name: null, line: line }] } else { [] })
+}
+
+/// Each name the text `t` says of the program, `@name`, in order.
+fn names_on(t: string) -> List<string> { [name_at(p) for p in t.split("@").drop(1)] }
+
+/// The first of them.
+fn named_first(t: string) -> string? { names_on(t).first() }
+
+/// The name `t` begins with.
+fn name_at(t: string) -> string {
+    let ends = [i for i in [t.index_of(c) for c in ["(", ",", ")", " ", "\n"]] if i >= 0]
+    t.substring(0, ends.min() ?? t.length)
+}
+
+/// The number of the note the line `l` is written under, `!dbg !7`.
+fn note_on(l: string) -> string { "!${between(l, "!dbg !", [",", " ", ")"])}" }
+
+/// The file the fn under the note `n` is written in.
+fn file_noted(notes: Map<string, string>, n: string) -> string {
+    let file = "!${between(notes.get(n) ?? "", "file: !", [",", ")"])}"
+    between(notes.get(file) ?? "", "filename: \"", ["\""])
+}
+
+/// What stands in `t` after `from` and before the nearest of `ends`; "" where `from` does not stand in it.
+fn between(t: string, from: string, ends: List<string>) -> string {
+    let at = t.index_of(from)
+    if at < 0 { return "" }
+    let rest = t.substring(at + from.length, t.length)
+    rest.substring(0, [i for i in [rest.index_of(e) for e in ends] if i >= 0].min() ?? rest.length)
+}

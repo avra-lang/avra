@@ -22,6 +22,7 @@ use @std.ir.{
     remapped,
     rt_sig_of,
 }
+use memory.{Owing}
 
 /// `l`, each loop that writes a list in place opening it once.
 export fn loops_viewed(l: Lowered) -> Lowered { l with { fns: l.fns.map(body_viewed), entry: body_viewed(l.entry) } }
@@ -153,6 +154,8 @@ type Relaying = {
     seen: Map<int, Reg> = {},
     /// For each old loop open here, how many new ones stand between it and the one around it.
     past: List<int> = [],
+    /// What an unwind from here owes, by the registers of now.
+    owing: Owing = Owing { rs: [], cells: [] },
 }
 
 impl Relaying {
@@ -192,6 +195,12 @@ impl Relaying {
         self.ins.push(self.jumped(self.renamed(i)))
         if view != null { self.now[first!.index] = was! }
         match i {
+            .Owed(rs, cells) -> {
+                self.owing = Owing {
+                    rs: [self.now[r.index] for r in rs],
+                    cells: [self.now[c.index] for c in cells],
+                }
+            },
             .LoopStart -> self.past.push(0),
             .LoopEnd -> { let _ = self.past.pop() },
             rest -> {},
@@ -219,6 +228,7 @@ impl Relaying {
 
     /// The loop `l`, which meets the lists `met`, laid twice.
     mut fn laid_twice(l: LoopSpan, met: List<MetList>) {
+        let owing = self.owing
         let none = self.made(Layout.Word, (r) -> Ins.ConstInt(r, 0))
         let yes = self.made(Layout.Truth, (r) -> Ins.ConstBool(r, true))
         let no = self.made(Layout.Truth, (r) -> Ins.ConstBool(r, false))
@@ -249,6 +259,8 @@ impl Relaying {
         self.ins.push(Ins.LoopJump(0, false))
         self.ins.push(Ins.ArmEnd(none))
         self.past.push(0)
+        if self.owing != owing { self.ins.push(Ins.Owed(owing.rs, owing.cells)) }
+        self.owing = owing
         self.one_turn(l, none)
         let _ = self.past.pop()
         let _ = self.made(Layout.Word, (r) -> Ins.RegionEnd(r, none))
@@ -275,7 +287,7 @@ impl Relaying {
         mut uses: Map<int, MetList> = {}
         mut held: Map<int, bool> = {}
         for k, i in turn {
-            if self.cell_of(dst_of(i)) != null || self.leaving(l.from + 1 + k) { continue }
+            if i is .Owed || self.cell_of(dst_of(i)) != null || self.leaving(l.from + 1 + k) { continue }
             let how = row_meets(i)
             for j, r in reads_of(i) {
                 let by? = self.met_by(r, l) else { continue }
