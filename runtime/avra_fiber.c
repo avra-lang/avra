@@ -2689,11 +2689,12 @@ void avra_task_release(void* task) {
     avra_task_settle(task);
 }
 
-// The same for a list of tasks released by its last handle: each member is
-// its own owner, so each is joined.
+// The same for a list of tasks released by its last handle: each member it
+// alone holds is joined; one a name still holds is that name's to join.
 void avra_tasks_release(void* list) {
     if (!list || ((const Header*)list - 1)->rc != 1) return;
-    avra_task_settle_all(list);
+    const AvraArray* a = (const AvraArray*)list;
+    for (int64_t i = 0; i < a->len; i++) avra_task_release((void*)(uintptr_t)a->data[i]);
 }
 
 int64_t avra_task_done(void* task) {

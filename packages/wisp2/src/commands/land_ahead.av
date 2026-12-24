@@ -1,0 +1,198 @@
+//! ONE ROW OF THE COMPILER AT A TIME, AND WHAT ITS FIRST COMPILER WORKS OUT WORKED OUT ONCE. A row that owes the compiler's own suite
+//! holds the machine's place for one. As it is asked for it has its tree's first compiler build itself on a runner apart, and puts what
+//! that worked out where every runner of the row lays it. One begun while another runs has that done, or nearly, as its turn comes.
+//!
+//! A row that finds the place free begins at once, and waits for nothing: what is worked out ahead comes to it while it runs. A
+//! landing's own row, which was proven before, takes no place and works out nothing ahead.
+use @std.io.{text_at}
+use @std.path.{dir_of, joined_path}
+use @std.time.{duration_text, now_ms, secs, sleep}
+use commands.children.{bounded}
+use commands.land_debt.{lock_let_go, lock_taken}
+use commands.land_put.{COMPILERS_SHARED}
+use commands.steps.{run_of}
+use remote.ahead.{LineAhead, ahead_kept, ahead_noted}
+use remote.asked.{RemoteAsked}
+use remote.dealing.{LinePut}
+use remote.pool.{POOL}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.round.{first_key, first_stands, landing_own, stop_note_cleared}
+use remote.runner.{Runner}
+use remote.timings.{timing_path}
+use runs.peak.{BUILD_CEILING}
+use runs.unkept.{kept_or_told}
+
+/// The package whose suite a row owes where it changes what the compiler is built of.
+const COMPILER = "avra3"
+
+/// How long a row may hold the place, in seconds.
+const ROW_MOST_S = 7200
+
+/// What the first compiler builds ahead beside itself: one file of each package whose first file works out the most.
+const BUILT_AHEAD: List<string> = [
+    "avra3/src/tests/lost_spec.av",
+    "std-avra/src/tests/package_spec.av",
+]
+
+/// A row of the compiler: its commit, the key of its first compiler, whether another held the place as it was begun, and what lies in the
+/// pool for its runners to begin from. One that owes no suite of the compiler has no key, and holds no place.
+export type RowPlace = {
+    tip: string,
+    key: string,
+    behind: bool = false,
+    put: Cell<LinePut?> = Cell.new(null),
+    // whether it is still to come there
+    coming: Cell<bool> = Cell.new(false),
+    // the run that makes it, while it goes on
+    making: Cell<RemoteAsked?> = Cell.new(null),
+}
+
+/// `name` where this machine keeps what its rows tell each other.
+fn row_path(name: string) -> string { joined_path(dir_of(timing_path()), name) }
+
+const PLACE = "row.lock"
+
+/// Where what became of the last row that held the place is said.
+const LAST = "row.last"
+
+/// The row of `tip` that owes the suites `owed`: at the place where that is free, else behind the one that holds it.
+export fn row_asked(tip: string, owed: List<string>) -> Result<RowPlace, string> {
+    if !owed.contains(COMPILER) { return .Ok(RowPlace { tip: tip, key: "" }) }
+    let key = first_key(tip)?
+    let place = RowPlace { tip: tip, key: key, behind: !lock_taken(row_path(PLACE), ROW_MOST_S) }
+    place.put.set(ahead_noted(place.note()))
+    place.coming.set(place.put.get() == null)
+    .Ok(place)
+}
+
+impl RowPlace {
+    /// Where what was worked out ahead for this tree is noted, for a row of it begun again.
+    fn note() -> string { row_path("ahead-${self.key}") }
+
+    /// Where nothing lies ready: the first compiler made on a runner of its own, itself and `BUILT_AHEAD` built by it, and what that
+    /// worked out put into the pool.
+    fn made_ahead() -> int {
+        if !self.coming.get() { return 0 }
+        defer self.coming.set(false)
+        let began = now_ms()
+        let stood: Cell<int> = Cell.new(0)
+        let store = RemoteStore.Line(self.key)
+        let tip = self.tip
+        let asked = RemoteAsked {
+            on: null,
+            room: RemoteRoom.Whole,
+            store: store,
+            line: ahead_line(tip),
+            reads: false,
+            verbose: true,
+            readied: (runner, token) -> {
+                let stands = first_stands(runner, token, tip)?
+                stood.set(now_ms() - began)
+                .Ok(stands)
+            },
+        }
+        self.making.set(asked)
+        let status = asked.ran().of
+        self.making.set(null)
+        if asked.stopped.get() { return 0 }
+        let on? = asked.at.get() else { return unmade("no runner was had for it") }
+        if status != 0 { return unmade("it ended by ${status} on ${on.of} ${asked.error.get()}") }
+        let built = now_ms()
+        let runner = Runner.named(on) catch why -> { return unmade(why) }
+        let put? = runner.answers_put(self.key, store, Cell.new(false)) else { return unmade("${on.of} did not put it") }
+        ahead_kept(self.note(), put)
+        self.put.set(put)
+        println(
+            "    WORKED OUT AHEAD: ${put.mb} MB on ${on.of}; the compiler stood after ${duration_text(stood.get())}, what it builds after ${duration_text(built - began)}, and all of it in the pool after ${duration_text(now_ms() - began)}",
+        )
+        0
+    }
+
+    /// The place this row's once no other has it, and what its line begins from, ready by then or still to come. Refused where the row
+    /// before it was, and this tree stands on that one.
+    fn waited() -> Result<LineAhead?, string> {
+        if self.key.is_empty() { return .Ok(null) }
+        if self.behind {
+            let began = now_ms()
+            println(
+                "    another row of the compiler runs: this one begins as that ends, and what its runners begin from is worked out meanwhile",
+            )
+            while !lock_taken(row_path(PLACE), ROW_MOST_S) { sleep(secs(3)) }
+            println(
+                "    the row before this one ended ${duration_text(now_ms() - began)} after this was begun",
+            )
+            let red = refused_before((text_at(row_path(LAST)) ?? "").trim(), self.tip)
+            if red != null {
+                self.ended(false)
+                fail "the row before this one, ${red!}, was refused, and this tree stands on it: lay it anew"
+            }
+        }
+        let of = BUILT_AHEAD.map((f) -> f.split("/")[0])
+        let put = self.put.get()
+        println(
+            if put != null { "    every runner begins from ${put!.mb} MB worked out ahead with the avra3 of ${self.key}" } else { "    what the avra3 of ${self.key} works out ahead is still made: until it comes few runners take files of ${of.join(" and ")}" },
+        )
+        .Ok(LineAhead { key: self.key, packages: of, put: self.put, coming: self.coming })
+    }
+
+    /// The row at its end, `holds` whether nothing refused it: the place let go, and what was made for it too, but where it was refused,
+    /// since a row of the same tree may be begun again.
+    fn ended(holds: bool) {
+        if self.key.is_empty() { return }
+        self.making.get()?.stop()
+        let _ = kept_or_told(row_path(LAST), last_told(self.tip, holds))
+        lock_let_go(row_path(PLACE))
+        if holds { self.let_go() }
+    }
+
+    /// What was made for it let go of in the pool, by a runner that was given it.
+    fn let_go() {
+        let put? = self.put.get() else { return }
+        let _ = stop_note_cleared(self.note())
+        let gone = POOL
+            .take(ASKED_TO_LET_GO)
+            .any(
+                (name) -> {
+                    let runner = Runner.named(name) catch { return false }
+                    runner.answers_gone(put.name)
+                },
+            )
+        println(
+            if gone { "    what was worked out ahead is gone from the pool" } else { "    what was worked out ahead lies in the pool until its two hours are over: ${put.name}" },
+        )
+    }
+}
+
+/// How many runners are asked, one after another, to let go of what lies in the pool: any that answers can.
+const ASKED_TO_LET_GO = 6
+
+/// What is kept of the row of `tip` for the one behind it.
+export fn last_told(tip: string, holds: bool) -> string { "${tip} ${if holds { "holds" } else { REFUSED }}\n" }
+
+const REFUSED = "refused"
+
+/// The commit of the row that `last` tells of, where that was refused and `tip` stands on it, by `under`.
+export fn refused_before(last: string, tip: string, under: fn(string, string) -> bool = stands_on) -> string? {
+    let words = last.split(" ")
+    if words.length == 2 && words[1] == REFUSED && words[0] != tip && under(words[0], tip) { words[0] } else { null }
+}
+
+/// Whether the commit `tip` stands on `other`.
+fn stands_on(other: string, tip: string) -> bool {
+    let asked = run_of("git", ["merge-base", "--is-ancestor", other, tip]) catch { return false }
+    match bounded(asked) { .Ok(o) -> o.exit is .Clean, .Err(_) -> false }
+}
+
+fn unmade(why: string) -> int {
+    println("    NOTHING WAS WORKED OUT AHEAD, so each runner of the row works it out: ${why}")
+    1
+}
+
+/// What builds, by the first compiler of the landing of `tip`, that compiler and `BUILT_AHEAD`, each timed.
+export fn ahead_line(tip: string) -> string {
+    let one = "built() { t=\$(date +%s); (cd \"packages/\$1\" && \"\$K\" \"\$PWD\${2:+/\$2}\" > /dev/null) || return 1; echo \"    ahead: \$1\${2:+/\$2} built in \$((\$(date +%s) - t)) s\"; }"
+    let files = BUILT_AHEAD
+        .map((f) -> f.split("/"))
+        .map((w) -> "built ${w[0]} ${w.drop(1).join("/")}")
+    "export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; K=\"\$PWD/${landing_own(tip)}/avra3\"; ${one}; ${["built ${COMPILER}"].concat(files).join(" && ")}"
+}

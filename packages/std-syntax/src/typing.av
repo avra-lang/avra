@@ -45,8 +45,9 @@ export enum SyntaxSide {
     /// A part of each node of rule `of` this node owns (`return_.expr`): those whose nearest owning holder it is — a node
     /// of a rule some constraint of which reads an inner part, so a fn owns its returns and not a nested fn's.
     Inner(of: int, paths: List<SyntaxPath>)
-    /// A part's own text read as a type (`written.name`) — a record literal's type is its written name.
-    WrittenPart(paths: List<SyntaxPath>)
+    /// A part's own text read as a type (`written.name`) — a record literal's type is its written name — or, `opened`
+    /// (`opened.ty`), as that type for some fill of its type parameters: what fills it says which.
+    WrittenPart(paths: List<SyntaxPath>, opened: bool)
     /// The node holding this one, where it is of one of the rules `of` — those standing for the word written: what an
     /// init builds, a record literal or a `with`, for each field it fills directly.
     Outer(of: List<int>)
@@ -67,7 +68,7 @@ impl SyntaxSide {
     fn joins() -> bool {
         match self {
             .Itself or .Member(_, _, _) -> false,
-            .Part(_) or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder or .Applied(_, _) or .Seat(_, _) -> true,
+            .Part(_) or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_, _) or .Outer(_) or .Binder or .Applied(_, _) or .Seat(_, _) -> true,
         }
     }
 
@@ -79,7 +80,7 @@ impl SyntaxSide {
             .Member(receiver, _, _) -> receiver.made(),
             .Applied(_, arg) -> arg.made(),
             .Seat(value, _) -> value.made(),
-            .Part(_) or .Itself or .Written or .Operands or .Left or .Right or .Preceding or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder -> [],
+            .Part(_) or .Itself or .Written or .Operands or .Left or .Right or .Preceding or .Inner(_, _) or .WrittenPart(_, _) or .Outer(_) or .Binder -> [],
         }
     }
 }
@@ -445,8 +446,8 @@ impl SyntaxKinds {
     /// rule's shape reads one by that name, a term naming parts, or a type.
     fn side(r: rule, s: SyntaxSideWritten, rules: List<rule> = []) -> SyntaxSide {
         match s {
-            .Inner(owner, part) -> if owner == WRITTEN {
-                .WrittenPart(self.part(r, part) ?? [])
+            .Inner(owner, part) -> if TEXT_WORDS.contains(owner) {
+                .WrittenPart(self.part(r, part) ?? [], owner == OPENED)
             } else {
                 .Inner(
                     [i for i, x in rules if x.name == owner].first() ?? -1,
@@ -1033,7 +1034,7 @@ type SyntaxSolving = {
     /// Fills of a seat not yet known by a value only assumed: each seat follows its value, widened where the value widens.
     followers: List<SyntaxLater> = [],
     /// Each type parameter a read left open that its declaration gives a default.
-    givens: List<SyntaxGiven> = [],
+    givens: List<SyntaxParamGiven> = [],
     /// Each literal its rule gives a default: a value of a type of its own, whatever seat it fills.
     literals: List<SyntaxLiteral> = [],
     /// Values not yet known that fill a seat a lift reaches: each fitted once known, or made the seat itself where a member
@@ -1642,19 +1643,6 @@ impl SyntaxSolving {
         true
     }
 
-    /// The parameters `params` of one read, each `given` a default kept with the type it is given.
-    mut fn giving(params: List<int>, given: Map<int, SyntaxType>) {
-        for at, t in given { if at < params.length { self.givens.push(SyntaxGiven { slot: params[at], params: params, type: t }) } }
-    }
-
-    /// Each parameter still open once every value has said its type taking the type it is given, once each; whether any did.
-    mut fn given_taken() -> bool {
-        let open = self.givens.filter((g) -> self.terms.head(g.slot) == null)
-        self.givens = []
-        for g in open { let _ = self.terms.unified(g.slot, self.terms.instance_of(g.type, Cell.new(g.params))) }
-        !open.is_empty()
-    }
-
     /// Each literal, the term its default types: the left of each default that holds, a list's over what it lists as a number's.
     mut fn literals_of() -> List<SyntaxLiteral> {
         [SyntaxLiteral { slot: s, head: c.default_head() } for e in 0..self.tree.count() for c in self.holding[e] if c.pass == SyntaxPass.Defaults for s in self.sided(e, c.left)]
@@ -1800,7 +1788,7 @@ impl SyntaxSolving {
             .Preceding -> self.near.before_of(e),
             .Inner(of, paths) -> self.inner(e, of, paths),
             .Seat(value, _name) -> self.placed(e, value),
-            .Itself or .Written or .WrittenPart(_) or .Binder or .Outer(_) or .Term(_) or .Formed(_, _, _) or .Member(_, _, _) or .Applied(_, _) -> [],
+            .Itself or .Written or .WrittenPart(_, _) or .Binder or .Outer(_) or .Term(_) or .Formed(_, _, _) or .Member(_, _, _) or .Applied(_, _) -> [],
         }
     }
 
@@ -1815,7 +1803,7 @@ impl SyntaxSolving {
             .Part(paths) -> self.held_by(self.reached(e, paths)),
             .Itself -> [self.slots[e]],
             .Written -> [self.written(e)],
-            .WrittenPart(paths) -> [self.written(n) for n in self.reached(e, paths)],
+            .WrittenPart(paths, opened) -> [if opened { self.opened(n) } else { self.written(n) } for n in self.reached(e, paths)],
             .Binder -> [b for b in [self.binders.get(e)] if b != null].map(it!),
             .Outer(of) -> [self.slots[h] for h in [self.enclosing_of(e, of)] if h >= 0],
             .Term(t) -> [self.terms.instance(t, self.vars, "${e}")],
@@ -1828,41 +1816,6 @@ impl SyntaxSolving {
             .Applied(function, arg) -> self.applied_over(e, function, arg),
             .Seat(value, name) -> self.seat_worn(e, value, name),
             .Inner(of, paths) -> self.held_by(self.inner(e, of, paths)),
-        }
-    }
-
-    /// The type the text of node `e` writes, as its file names each type — a parameter as the binder over `e` binds it:
-    /// refused where it names one no declaration the program reads names, so what meets it is said nowhere — the name
-    /// is said where it is written. A value's head that leaves an argument off with a default learns it from the value, and
-    /// takes the default where nothing says it.
-    mut fn written(e: int) -> int {
-        let facts = self.terms.facts
-        let t = self
-            .tree
-            .spelled(e, self.spelling, [], facts.parameters)
-            .respelled((n) -> facts.placed_at(e, n) ?? facts.placed(n))
-        let left = self.left_off(e, t)
-        let s = self.terms.instance(t.over(left.keys().map((i) -> SyntaxTermWritten.Var("left off ${i}"))), self.vars, "${e}")
-        if !left.is_empty() { self.giving(self.terms.arguments(s), left) }
-        if t.made().any(self.terms.facts.unseen) { self.terms.refuse(s) }
-        s
-    }
-
-    /// Each argument the head `e`, spelled `t`, leaves off to be learned, by its place, with its default: none where `e` is
-    /// no value's head, where it is an alias, or where one of them has no default, which leaves every one open already.
-    fn left_off(e: int, t: SyntaxTermWritten) -> Map<int, SyntaxType> {
-        let none: Map<int, SyntaxType> = {}
-        if !(self.spelling[self.tree.rule_of(e) ?? 0]?.spells?.learned ?? false) { return none }
-        match t {
-            .Made(name, args) -> {
-                let head = self.terms.facts.homed(name)
-                let given = self.terms.facts.given(head).drop(args.length)
-                if self.terms.facts.aliases(head) != null || given.any(it == null) { return none }
-                mut out: Map<int, SyntaxType> = {}
-                for i, d in given { out.set(args.length + i, d!) }
-                out
-            },
-            rest -> none,
         }
     }
 
@@ -2231,12 +2184,12 @@ impl SyntaxSolving {
     }
 
     /// Every waiting constraint held once it can be, again while one more could: a worklist to its fixed point. Once
-    /// forcing, where nothing waiting can be held, the fills still waiting for a seat are held as they stand — those whose
-    /// value is known first, so a seat learns from a value before a parameter still open takes the default its declaration
-    /// gives it, then two unknowns are made one, and a join's unknown arm last — and the rest asked again. A value a lift
-    /// left open fills its seat as it stands. An unknown no value ever reached, bounded only by a seat — a declared one or
-    /// a rule's own — is that seat's type. What a declared nullable expected is held to it last, once every value has said
-    /// its own type.
+    /// forcing, where nothing waiting can be held, the fills still waiting for a seat are held as they stand — those
+    /// whose value is known first, then two unknowns are made one, and a join's unknown arm last — and the rest asked
+    /// again. A value a lift left open fills its seat as it stands. A parameter still open once nothing at all waits
+    /// takes the default its declaration gives it: whatever could say what it is has. An unknown no value ever reached,
+    /// bounded only by a seat — a declared one or a rule's own — is that seat's type. What a declared nullable expected
+    /// is held to it last, once every value has said its own type.
     mut fn settled(defaults: List<SyntaxHead>) {
         while true {
             let waiting = self.pending
@@ -2254,7 +2207,7 @@ impl SyntaxSolving {
             if !self.forcing { return }
             let able = [i for i, p in waiting if self.forceable(p)]
             let valued = [i for i in able if self.value_known(waiting[i].at, waiting[i].constraint)]
-            if valued.is_empty() && (self.narrowed_by((_n) -> true) || self.given_taken()) { continue }
+            if valued.is_empty() && self.narrowed_by((_n) -> true) { continue }
             let patient = [i for i in able if !self.awaits_arm(waiting[i].at, waiting[i].constraint)]
             let forced = when {
                 !valued.is_empty() -> valued
@@ -2305,7 +2258,10 @@ impl SyntaxSolving {
                     continue
                 }
                 let unlearned = self.later.filter((l) -> self.terms.head(l.have) == null)
-                if unlearned.is_empty() { return }
+                if unlearned.is_empty() {
+                    if self.given_taken() { continue }
+                    return
+                }
                 self.later = self.later.filter((l) -> !unlearned.contains(l))
                 for l in unlearned { self.missed(l.at, self.terms.unified(l.have, l.want)) }
                 continue
@@ -2632,7 +2588,7 @@ fn side_faults(
 ) -> List<string> {
     match s {
         .Inner(owner, part) -> {
-            if owner == WRITTEN { return if own.contains(part) { [] } else { [inner_no_part(r, owner, part)] } }
+            if TEXT_WORDS.contains(owner) { return if own.contains(part) { [] } else { [inner_no_part(r, owner, part)] } }
             let i? = names.find_index(it == owner) else { return [inner_no_rule(r, owner, part)] }
             if parts[i].contains(part) { [] } else { [inner_no_part(r, owner, part)] }
         },
@@ -2645,6 +2601,13 @@ fn side_faults(
 
 /// The word a side reads a part's own text as a type by: `written.name`.
 const WRITTEN: string = "written"
+
+/// The word a side reads it by with its type parameters open: `opened.ty`.
+const OPENED: string = "opened"
+
+/// The words a side reads a part's own text by.
+@source
+const TEXT_WORDS: List<string> = [WRITTEN, OPENED]
 
 /// The part a fold's node reads its operator tokens by.
 const OPERATOR: string = "operator"
@@ -2672,7 +2635,7 @@ impl SyntaxSide {
     fn of_node() -> bool {
         match self {
             .Part(_) or .Itself or .Operands or .Left or .Right or .Preceding or .Inner(_, _) or .Outer(_) or .Binder -> true,
-            .Written or .Term(_) or .Formed(_, _, _) or .WrittenPart(_) or .Member(_, _, _) or .Applied(_, _) or .Seat(_, _) -> false,
+            .Written or .Term(_) or .Formed(_, _, _) or .WrittenPart(_, _) or .Member(_, _, _) or .Applied(_, _) or .Seat(_, _) -> false,
         }
     }
 
@@ -2682,7 +2645,7 @@ impl SyntaxSide {
             .Member(receiver, _name, _called) -> [self].concat(receiver.member_reads()),
             .Applied(_function, arg) -> arg.member_reads(),
             .Seat(value, _name) -> value.member_reads(),
-            .Part(_) or .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder -> [],
+            .Part(_) or .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_, _) or .Outer(_) or .Binder -> [],
         }
     }
 
@@ -2692,7 +2655,7 @@ impl SyntaxSide {
             .Member(receiver, _name, _called) -> [receiver].concat(receiver.receivers()),
             .Applied(_function, arg) -> arg.receivers(),
             .Seat(value, _name) -> value.receivers(),
-            .Part(_) or .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder -> [],
+            .Part(_) or .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_, _) or .Outer(_) or .Binder -> [],
         }
     }
 }
@@ -2710,9 +2673,6 @@ impl SyntaxWritten {
         }
     }
 }
-
-/// A type parameter of a read, `params` that read's own, and the type its declaration gives it.
-type SyntaxGiven = { slot: int, params: List<int>, type: SyntaxType }
 
 /// A member read for a choice: the member, the seats of the fn it is, its receiver's first, and the type it is read of — the
 /// receiver itself, or the member of a union that declares it.
@@ -2756,7 +2716,7 @@ impl SyntaxSide {
             .Member(receiver, _, _) -> receiver.names_itself(),
             .Applied(_, arg) -> arg.names_itself(),
             .Seat(value, _) -> value.names_itself(),
-            .Part(_) or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Inner(_, _) or .WrittenPart(_) or .Outer(_) or .Binder -> false,
+            .Part(_) or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Inner(_, _) or .WrittenPart(_, _) or .Outer(_) or .Binder -> false,
         }
     }
 
@@ -2797,7 +2757,7 @@ export fn unspelled(rules: List<rule>) -> List<string> {
 fn written_rules(r: rule, s: SyntaxSideWritten) -> List<string> {
     match s {
         .Term(t) -> if t.word() == WRITTEN { [r.name] } else { [] },
-        .Inner(owner, part) -> if owner == WRITTEN { targets(r, part) } else { [] },
+        .Inner(owner, part) -> if TEXT_WORDS.contains(owner) { targets(r, part) } else { [] },
         .Member(receiver, _name, _method) -> written_rules(r, receiver),
         .Applied(_function, arg) -> written_rules(r, arg),
         .Seat(value, _name) -> written_rules(r, value),

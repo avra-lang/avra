@@ -27,6 +27,7 @@ use commands.land_debt.{
     lock_let_go,
     lock_taken,
 }
+use commands.land_ahead.{row_asked}
 use commands.land_apart.{
     apart_named,
     discard_scratch,
@@ -78,6 +79,7 @@ use @std.time.{Duration, duration_text, ms, now_ms, now_ns, secs, sleep, wall_se
 use commands.affected.{owed_since}
 use commands.owed_lists.{owed_at, owed_growth}
 use commands.steps.{git_told, printed, run_of, told, tree_over, tree_root}
+use remote.ahead.{LineAhead}
 use remote.asked.{RemoteAsked, RemoteQuiet}
 use remote.dealing.{RemoteLine, twice_told}
 use remote.github.{RemoteName, RemoteStanding}
@@ -248,7 +250,17 @@ impl Runnable for LandCmd {
 
 export command land {
     description: "Prove a READY list on runners and land it on the trunk: land <task> <branch[@sha]>..."
-    flags: [row, land_table, land_unmade, land_looks, land_put, land_suites, land_coming, land_dry]
+    flags: [
+        row,
+        land_now,
+        land_table,
+        land_unmade,
+        land_looks,
+        land_put,
+        land_suites,
+        land_coming,
+        land_dry,
+    ]
     options: [land_runners, land_base, land_of, land_apart, land_cap]
     args: [land_task, ready]
     run: LandCmd {}
@@ -267,6 +279,11 @@ export arg ready {
 
 export flag row {
     description: "internal: prove the tree this is run in against --base, over the affected packages' suites"
+}
+
+export flag land_now {
+    name: "now"
+    description: "internal: with --row, a landing's own, proven before: it waits for no other row and holds none back"
 }
 
 export flag land_table {
@@ -502,6 +519,7 @@ fn land_composed(
         [
             "land",
             "--row",
+            "--now",
             task,
             "--base",
             base,
@@ -849,6 +867,26 @@ fn land_row(args: CliResult) -> Result<string, string> {
     let _ = causes_between(".", base, "HEAD")?
     let owed = suites_owed(base)?
     lands_here().set(true)
+    let tip = git_told(["rev-parse", "HEAD"])?
+    let place = row_asked(tip, if args.has_flag("now") { [] } else { owed.names })?
+    let making = spawn place.made_ahead()
+    let ahead = place.waited()?
+    let row = row_proven(args, base, tip, owed, budget, cap, ahead)
+    place.ended(row is .Ok(_))
+    let _ = making.await catch _c -> 0
+    row
+}
+
+/// The row of `tip`, its turn come, its suites begun from what is `laid` of what was worked out ahead, where anything is.
+fn row_proven(
+    args: CliResult,
+    base: string,
+    tip: string,
+    owed: LandOwed,
+    budget: int,
+    cap: int,
+    laid: LineAhead?,
+) -> Result<string, string> {
     let proof_at = LandProofAt {}
     let kept = land_kept(".", WispCommit(base))
     // a landing of the same two trees goes on from what the one that stands comes to; the lock is let go with this process
@@ -859,7 +897,6 @@ fn land_row(args: CliResult) -> Result<string, string> {
         "a landing of these very files beside the same trunk is being proven; it is waited for, and what it finds is taken",
     )
     let proof_refused: Cell<string> = Cell.new("")
-    let tip = git_told(["rev-parse", "HEAD"])?
     let ended: Cell<bool> = Cell.new(false)
     let ahead: Cell<string> = Cell.new("")
     let place = apart_named("table")
@@ -886,6 +923,7 @@ fn land_row(args: CliResult) -> Result<string, string> {
         budget,
         cap,
         () -> seated_told(seated.get(), ended.get()),
+        ahead: laid,
     )
     watching.cancel()
     put_off_at(".", suites.put_off)
@@ -1022,6 +1060,7 @@ fn suites_judged(
     cap: int,
     beside: fn() -> string = () -> "",
     looks: Map<string, List<string>> = {},
+    ahead: LineAhead? = null,
 ) -> LandSuites {
     let names = owed.names
     if names.is_empty() {
@@ -1046,7 +1085,13 @@ fn suites_judged(
     let expired: Cell<bool> = Cell.new(false)
     let stuck: Cell<string> = Cell.new("")
     let idle: Cell<bool> = Cell.new(false)
-    let line = RemoteLine { coming: Cell.new(names), alike: owed.alike, looks: looks, most: across }
+    let line = RemoteLine {
+        coming: Cell.new(names),
+        alike: owed.alike,
+        looks: looks,
+        most: across,
+        ahead: ahead,
+    }
     let working = spawn line_judged(line, across, taken, retries, own)
     let tasks = [spawn suite_run(name, line, taken, budget, retries, own, base, done, reports, wrong, expired) for name in names]
     let watch = spawn watch_progress(

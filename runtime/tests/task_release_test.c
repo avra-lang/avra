@@ -33,12 +33,28 @@ static void* lingers(void* self) {
     return answer(7);
 }
 
-static void* spawned(void) {
+// A body still running long after `lingers` ended.
+static void* stays(void* self) {
+    (void)self;
+    for (int i = 0; i < 100; i++) avra_fiber_yield();
+    return answer(9);
+}
+
+static void* spawned_of(Code code) {
     void* body = avra_array_sized(1);
-    avra_array_push(body, (int64_t)(uintptr_t)(Code)lingers);
+    avra_array_push(body, (int64_t)(uintptr_t)code);
     void* task = avra_task_spawn(body);
     avra_rc_release(body);
     return task;
+}
+
+static void* spawned(void) { return spawned_of(lingers); }
+
+// A task the list alone holds: the push takes a reference of its own, and the spawner's goes.
+static void push_spawned(void* list) {
+    void* task = spawned();
+    avra_tasks_push(list, task);
+    avra_rc_release(task);
 }
 
 static int32_t rc_of(void* p) { return ((const Header*)p - 1)->rc; }
@@ -88,8 +104,8 @@ int main(void) {
     // a list released by its last handle joins each member
     g_ran = 0;
     void* list = avra_array_sized(2);
-    avra_tasks_push(list, spawned());
-    avra_tasks_push(list, spawned());
+    push_spawned(list);
+    push_spawned(list);
     avra_tasks_release(list);
     CHECK(g_ran == 2, "a list's last release joined both members");
     avra_rc_release(list);
@@ -97,7 +113,7 @@ int main(void) {
     // a list with another handle joins nothing
     g_ran = 0;
     void* held = avra_array_sized(2);
-    avra_tasks_push(held, spawned());
+    push_spawned(held);
     avra_rc_retain(held);
     avra_tasks_release(held);
     CHECK(g_ran == 0, "a list that is not released by its last handle joins nothing");
@@ -105,6 +121,19 @@ int main(void) {
     avra_tasks_release(held);
     CHECK(g_ran == 1, "the last release of the list joined its member");
     avra_rc_release(held);
+
+    // a member a name also holds is that name's to join
+    g_ran = 0;
+    void* some = avra_array_sized(2);
+    void* named = spawned_of(stays);
+    push_spawned(some);
+    avra_tasks_push(some, named);
+    avra_tasks_release(some);
+    CHECK(g_ran == 1 && !avra_task_done(named), "a list's last release joins the member it alone holds, and leaves the named one running");
+    avra_rc_release(some);
+    avra_task_release(named);
+    CHECK(avra_task_done(named), "the name's release joined it");
+    avra_rc_release(named);
 
     // null is nothing
     avra_task_release(NULL);

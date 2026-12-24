@@ -1,0 +1,60 @@
+// A file is armed by a `spawn`, a `produce` or a `within` that stands in its code, never by a text, a comment or a name of
+// that word, and what a generator makes arms the file it is made into, not the one that asked for it.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{AvraGenerated, AvraMade, generating, per_ask}
+use items.{AvraSourceFile}
+use package.{AvraPackage, AvraSources}
+use tests.package_support.{APP}
+
+/// `@std.meta` and a generators' package, as far as a mark on a fn reads them.
+const MARKS: Map<string, string> = {
+    "@std.meta": "export trait Declares {}\n\nexport type Fn = { name: string }\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n",
+    "@q.gen": "use @std.meta.{Directive, Fn}\n\nexport fn asked(t: Fn) -> Directive { Directive { name: t.name } }\n",
+}
+
+/// Whether a file of `text` alone is armed.
+fn armed(text: string) -> bool {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/a.av"), text)
+    APP.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    APP.tree_armed(AvraSourceFile.Written("src/a.av"))
+}
+
+/// Whether the file that asks a generator for `made` is armed, and whether each file made for it is.
+fn made_armed(made: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> AvraGenerated.Made([AvraMade { text: made }]))
+    for name, text in MARKS {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("app").at("src/a.av"),
+            "use @q.gen.{asked}\n\n@asked\nfn f() -> int { 1 }\n",
+        )
+    APP.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    let written = AvraSourceFile.Written("src/a.av")
+    "${APP.tree_armed(written)}, made ${APP.made_companions(written).map((m) -> "${APP.tree_armed(m)}").join(" ")}"
+}
+
+spec "a file that begins a task or a deadline" {
+    then "is armed by each of the three, in whichever item it stands" {
+        same(
+            "${armed("fn f() -> int { 1 }\n\nfn g() -> int { (spawn f()).await }\n")} ${armed("fn made() { produce<int> { yield 1 } }\n")} ${armed("fn w() { let _x = within secs(5) { 1 } }\n")}",
+            "true true true",
+        )
+    }
+    then "is not by the word in a text" { same("${armed("fn f() -> string { \"spawn g() within produce<int>\" }\n")}", "false") }
+    then "is not by the word in a comment" { same("${armed("// spawn g()\n/// within secs(5) { 1 }\nfn f() -> int { 1 }\n")}", "false") }
+    then "is not by a name that is the word" { same("${armed("type T = { within: int }\n\nfn f(t: T) -> int { t.within }\n")}", "false") }
+    then "is by the word in the code a quote holds" { same("${armed("fn f() -> Stmts { quote { let t = spawn g() } }\n")}", "true") }
+    then "is by what a generator makes where that lands, never where it is asked for" {
+        same(made_armed("fn made() -> int { (spawn f()).await }\n"), "false, made true")
+    }
+    then "is not by what a generator makes that begins none" { same(made_armed("fn made() -> int { 1 }\n"), "false, made false") }
+}

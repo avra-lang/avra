@@ -1,0 +1,122 @@
+// A field's default is judged against the field's type in the instance that leaves the field to it: right where it fits
+// there, the field owed where it does not, and refused at its declaration where it fits no instance.
+use @std.test.{facts, same}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+
+/// `letter`, which says where what a worker could not do goes, and `worker`, whose `dead` says it by default of a worker
+/// that cannot fail.
+const WORKER: string = "type Letter<T, E> = { put: fn(T, E) -> int }\nfn no_failures<T>() -> Letter<T, never> { Letter<T, never> { put: (_t, _e) -> 0 } }\ncomponent worker<T, E = never> {\n    reads: List<T> = []\n    each: fn(T) -> Result<int, E>\n    dead: Letter<T, E> = no_failures()\n}\nfn show(n: int) -> Result<int, never> { .Ok(n) }\nfn charge(n: int) -> Result<int, string> { if n > 3 { fail \"no\" } else { .Ok(n) } }\nfn failed() -> Letter<int, string> { Letter<int, string> { put: (_t, _e) -> 1 } }\n"
+
+/// What the program `text` is refused for.
+fn refused(text: string) -> string { prelude_built("${text}\n", {}).refused.map(it.voice.said).join(" / ") }
+
+/// The same of `text` after `WORKER`.
+fn said(text: string) -> string { refused("${WORKER}${text}") }
+
+/// The refusal of `dead`, whose default is for a worker that cannot fail, in one that fails with `e`.
+fn owed(e: string) -> string { "`dead` is given no value: its default is for `E = never`, and here `E` is `${e}`" }
+
+spec "a component's default beside its handler" {
+    then "stands where the handler cannot fail: a named one, one written there" {
+        same(
+            [
+                said("worker w { reads: [1], each: show }"),
+                said("worker w { reads: [1], each: (n) -> .Ok(n) }"),
+            ]
+                .join("|"),
+            "|",
+        )
+    }
+    then "is owed where the handler can fail: a named one, one that carries a failure, one that fails there" {
+        same(
+            [
+                "charge",
+                "(n) -> .Ok(charge(n)?)",
+                "(n) -> { if n > 3 { fail \"no\" } else { .Ok(n) } }",
+            ]
+                .map((h) -> said("worker w { reads: [1], each: ${h} }"))
+                .join("|"),
+            [owed("string"), owed("string"), owed("string")].join("|"),
+        )
+    }
+    then "is owed where the failure is a written argument's" { same(said("worker<int, string> w { each: (n) -> .Ok(n) }"), owed("string")) }
+    then "is owed no more once the field is given" { same(said("worker w { reads: [1], each: charge, dead: failed() }"), "") }
+    then "is not asked for where the field is given what does not fit: the value is refused" {
+        let told = said("worker w { reads: [1], each: show, dead: failed() }")
+        facts({"refused": !told.is_empty(), "not as owed": !told.contains("is given no value")})
+    }
+}
+
+spec "a default judged in an instance" {
+    then "is refused at its declaration, whatever leaves it out, where it fits no instance" {
+        same(
+            mistyped_in("component tray<E = never> { lost: List<E> = 7 }")
+                .map(it.voice.said)
+                .join(" / "),
+            "this is `int`, and `List<E>` is wanted here — the two cannot be one",
+        )
+    }
+    then "is a literal of its parameter's own default, owed by an instance of another" {
+        let near = "component near<N = int> { n: N = 7 }\n"
+        same(
+            [
+                refused("${near}near a {}"),
+                refused("${near}near<int?> a {}"),
+                refused("${near}near<string> a {}"),
+            ]
+                .join("|"),
+            "||`n` is given no value: its default is for `N = int`, and here `N` is `string`",
+        )
+    }
+    then "is a literal of one type, in a record whose argument is written" {
+        let held = "type B<T> = { v: T = 1 }\n"
+        same(
+            [
+                refused(held),
+                refused("${held}let _ = B<int> {}"),
+                refused("${held}let _ = B<string> {}"),
+            ]
+                .join("|"),
+            "||`v` is given no value: its default is for `T = int`, and here `T` is `string`",
+        )
+    }
+    then "stands for the one type it says, in a record as in a component" {
+        let kept = "type Kept<T> = { n: T, spare: List<T> = numbers() }\nfn numbers() -> List<int> { [1] }\n"
+        same(
+            [
+                refused("${kept}let _ = Kept { n: 2 }"),
+                refused("${kept}let _ = Kept { n: \"a\" }"),
+                refused("${kept}let _ = Kept { n: \"a\", spare: [] }"),
+            ]
+                .join("|"),
+            "|`spare` is given no value: its default is for `T = int`, and here `T` is `string`|",
+        )
+    }
+    then "says each field of two apart, and each parameter of two" {
+        let two = "type Two<A, B> = { a: A, b: B, of: Map<A, B> = named(), more: List<B> = ones() }\nfn named() -> Map<string, int> { {} }\nfn ones() -> List<int> { [1] }\n"
+        same(
+            [
+                refused("${two}let _ = Two { a: \"x\", b: 1 }"),
+                refused("${two}let _ = Two { a: 1, b: \"x\" }"),
+            ]
+                .join("|"),
+            "|`of` is given no value: its default is for `A = string` and `B = int`, and here `A` is `int` and `B` is `string` / `more` is given no value: its default is for `B = int`, and here `B` is `string`",
+        )
+    }
+    then "is owed in the instance a generic fn is made for, and in no other" {
+        let made = "type Kept<T> = { n: T, spare: List<T> = numbers() }\nfn numbers() -> List<int> { [1] }\nfn kept<T>(n: T) -> Kept<T> { Kept { n: n } }\n"
+        same(
+            [refused("${made}let _ = kept(1)"), refused("${made}let _ = kept(\"a\")")].join("|"),
+            "|`spare` is given no value: its default is for `T = int`, and here `T` is `string`",
+        )
+    }
+    then "a fn over the field's own type parameter reads what bounds it" {
+        same(
+            refused(
+                "trait Named { fn name() -> string }\ntype P = { n: int }\nimpl Named for P { fn name() -> string { \"p\" } }\ntype Told<T: Named> = { of: T, tell: fn(T) -> string = (t) -> t.name() }\nlet t = Told { of: P { n: 1 } }\nlet _: string = (t.tell)(t.of)",
+            ),
+            "",
+        )
+    }
+}

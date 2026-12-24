@@ -1,6 +1,7 @@
 //! LOWERING, over the new front end's tree: a node's lowering is read off the grammar (`lowering_at`), and the verb it
 //! names emits `@std/ir`'s instructions. A register's layout is its node's type, laid out — never a second rule.
 use @std.engine.encoding.{Encoded}
+use aliases.{AvraLayers as AliasLayers}
 use placement.{feature_rule}
 use @std.engine.hash.{hash}
 use @std.engine.rows.{grain}
@@ -108,6 +109,8 @@ use unsaid.{AvraLowering as UnsaidLowering}
 use placing.{AvraLowering as PlacingLowering}
 use converted.{AvraLowering as ConvertedLowering}
 use exits.{AvraLastAct, AvraLowering as ExitsLowering}
+use task_rows.{settle_rows}
+use features.tasks.unnamed.{AvraLowering as UnnamedLowering, AvraTended}
 use features.tasks.voices.{task_outlives}
 use unwinds.{AvraLowering as Unwinds, TICK}
 use features.ctxs.mod.{CONTEXT_ROLE, CONTEXT_SET_ROLE}
@@ -117,12 +120,13 @@ use features.consts.lowers.{AvraLowering as ConstsLowering, consts_in}
 use features.asset.lowers.{AvraLowering as AssetLowering, embed_unplaced, is_embed, is_provided}
 use features.members.lowers.{AvraLowering as MembersLowering}
 use members_known.{field_unsaid}
+use defaults.{AvraLowering as DefaultsLowering}
 use field_reads.{AvraLowering as FieldsLowering}
 use lent.{AvraGiven as LentGiven}
 use fn_values.{AvraLowering as FnValuesLowering}
 use features.members.receivers.{AvraLowering as ReceiversLowering, AvraPathFrom, AvraReceiverPlace}
 use features.components.lowers.{AvraLowering as ComponentsLowering, AvraNamedMember, loose_in}
-use features.components.voices.{unread_instance}
+use features.components.default_reads.{AvraDefaultRead}
 use voices.{UNLEARNED}
 use features.absence.voices.{NULLABLE_COMPARED, NULLABLE_MEMBER}
 use gate.{gate_refused, unread_of}
@@ -263,8 +267,8 @@ export type AvraLowering = {
     contexts: List<string> = [],
     /// What the const a symbol names folds to; none where it does not fold.
     folds: fn(AvraSymbol) -> AvraFold? = (_s) -> null,
-    /// Whether the field default a symbol names reads the instance its fields before it make: a fact of its record.
-    reads_instance: fn(AvraSymbol) -> bool = (_s) -> false,
+    /// What a literal must know of the field default a symbol names, to leave the field to it: a fact of its record.
+    default_read: fn(AvraSymbol) -> AvraDefaultRead = (_s) -> AvraDefaultRead {},
     /// Each fn the declaring file marks with a mark, by the mark's name: what a collect `in self` gathers.
     module_fns: fn(string) -> List<AvraMarked> = (_m) -> [],
     /// Each fn the declaring package marks with a mark, by the mark's name: what a collect `in package` gathers.
@@ -401,6 +405,8 @@ export type AvraLowering = {
     heading: AvraHeading? = null,
     /// How many repetitions — a comprehension's turns, a loop's turns — the row being lowered stands inside.
     repeated: int = 0,
+    /// Where the tasks no name holds are joined; none where the definition makes none.
+    tended: AvraTended? = null,
     /// The key a keyed list's row wears, read from its source's field, and whether the row's first instance took it.
     row_key: Reg? = null,
     row_key_taken: Cell<bool> = Cell.new(false),
@@ -508,7 +514,7 @@ export fn avra_lowered(
     )
     let cx? = started.cx else { return AvraLowered { ins: [], layouts: [], units: [], refused: started.refused } }
     let root = cx.file.meant.tree.root()
-    let resolved = cx.resolved_by(cx.resolution_over(null)) with { roots: [root] }
+    let resolved = cx.resolved_by(cx.resolution_over(null)).tending() with { roots: [root] }
     let _ = resolved.lowered(root)
     instances_lowered({0: resolved})
     resolved.done()
@@ -536,7 +542,7 @@ export fn avra_piece(
     let started = started_typed(typed, seen, wanted, own.refused)
     let made? = started.cx else { return AvraPiece { lowered: lowered_none(started.refused), wanted: [] } }
     let root = made.file.meant.tree.root()
-    let cx = made.resolved_by(own) with { carrying: framed, sets_unread: unread, armed: armed, roots: [root], entry: entry }
+    let cx = made.resolved_by(own).tending() with { carrying: framed, sets_unread: unread, armed: armed, roots: [root], entry: entry }
     let _ = cx.lowered(root)
     let w? = instance else {
         return AvraPiece {
@@ -608,8 +614,8 @@ export type AvraPieceSeen = {
     reads: AvraLaidReads = AvraLaidReads {},
     /// What the const a symbol names folds to; none where it does not fold.
     folds: fn(AvraSymbol) -> AvraFold? = (_s) -> null,
-    /// Whether the field default a symbol names reads the instance its fields before it make: a fact of its record.
-    reads_instance: fn(AvraSymbol) -> bool = (_s) -> false,
+    /// What a literal must know of the field default a symbol names, to leave the field to it: a fact of its record.
+    default_read: fn(AvraSymbol) -> AvraDefaultRead = (_s) -> AvraDefaultRead {},
     /// Each fn the declaring file marks with a mark, by the mark's name: what a collect `in self` gathers.
     module_fns: fn(string) -> List<AvraMarked> = (_m) -> [],
     /// Each fn the declaring package marks with a mark, by the mark's name: what a collect `in package` gathers.
@@ -743,7 +749,7 @@ fn started_typed(
             unbroken: seen.unbroken,
             contexts: seen.contexts,
             folds: seen.folds,
-            reads_instance: seen.reads_instance,
+            default_read: seen.default_read,
             structural: seen.structural,
             parks: seen.parks,
             waits: seen.waits,
@@ -996,11 +1002,19 @@ impl AvraLowering {
     /// The layout register `v` holds.
     fn held_layout(v: Reg) -> Layout { self.layouts.get()[v.index] }
 
+    /// The type of the seat node `e` fills, in the instance being lowered; none where it fills none.
+    fn seat_type(e: int) -> SyntaxType? {
+        let seat? = self.file.types.seats[e] else { return null }
+        self.instance_type(seat)
+    }
+
     /// The register node `e` answers in, laid out as the seat it fills where it fills one — a `Ref` it
     /// names, never read.
-    fn lowered(e: int) -> Reg? {
-        let seat = self.file.types.seats[e]
-        let term = if seat == null { null } else { self.instance_type(seat!) }
+    fn lowered(e: int) -> Reg? { if self.tended == null { self.made_at(e) } else { self.tended_at(e) } }
+
+    /// What `lowered` answers, whoever holds the tasks made under it.
+    fn made_at(e: int) -> Reg? {
+        let term = self.seat_type(e)
         if self.refers(e, term) { return self.named_ref(e, term!) }
         let v? = self.contributed(e, self.found_there(e, (self with { wanted: term ?? self.wanted }).answered(e))) else { return self.unanswered(e) }
         let t? = term else { return v }
@@ -1432,7 +1446,7 @@ impl AvraLowering {
             self.on_call.instances.push(AvraInstanced { name: name, symbol: name, filling: [] })
             return name
         }
-        let matched = self.pinned_matched(at, generic.matched(actual))
+        let matched = self.pinned_matched(at, self.declared.instance_fills(generic, declared.names.length, actual))
         let filling = complete_fills(declared.names.length, matched)
         if self.instancing != null {
             for b in declared.bounds_filled(matched) {
@@ -1441,7 +1455,7 @@ impl AvraLowering {
             }
         }
         let symbol = name with { args: [t! for i in 0..declared.names.length for t in [matched.get(i)] if t != null] }
-        self.instance_called(name, generic.matched(self.paramed_type(written)), symbol, at)
+        self.instance_called(name, self.declared.instance_fills(generic, declared.names.length, self.paramed_type(written)), symbol, at)
         self
             .on_call
             .instances
@@ -1785,20 +1799,6 @@ impl AvraLowering {
             defaulted: laid.map(it.defaulted),
             homes: laid,
         }
-    }
-
-    /// The default of the field `i` of `f` the literal `e` leaves off, its unit run there — or, where it reads the instance,
-    /// laid zero and left to `reading`, for the literal's second phase to give it the instance; refused where the field has
-    /// none.
-    fn field_default(e: int, f: AvraFields, i: int, reading: Cell<List<int>>? = null) -> Reg? {
-        if !f.defaulted[i] { return self.refuse(e, ungiven(f.names[i])) }
-        let unit? = self.default_unit(e, f.owner, f.homes[i]) else { return null }
-        let t? = f.type_at(i) else { return self.unlaid_at(e, f.members[i]) }
-        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
-        if !(self.reads_instance)(unit) { return self.called(e, unit, [], l) }
-        let later? = reading else { return self.refuse(e, unread_instance(f.names[i])) }
-        later.push(i)
-        self.zero(l)
     }
 
     /// The symbol of the record type `head` over the arguments `args`: its own where it takes none, else the instance
@@ -3063,14 +3063,6 @@ impl AvraLowering {
 
 /// A `catch` being lowered: the `Result` it caught, the node that answered it, and the layout and type the catch answers in.
 export type AvraCatching = { value: Reg, of: int, answer: Layout, type: SyntaxType }
-
-/// The rows a frame joins what it holds by: one task, and an owner or a list of them.
-export const CANCEL: string = "avra_task_cancel"
-export const SETTLE: string = "avra_task_settle"
-export const SETTLE_ALL: string = "avra_task_settle_all"
-
-/// The rows a frame holding a task waits on where it ends.
-export fn settle_rows() -> List<string> { [SETTLE, SETTLE_ALL] }
 
 /// The row a frame takes a context set back by as it ends.
 export const RESTORE: string = "avra_ctx_back"
@@ -4944,7 +4936,7 @@ impl AvraLowering {
         for i, g in given {
             let at? = g else { continue }
             let answer = if over {
-                self.type_of(at)
+                self.seat_type(at) ?? self.type_of(at)
             } else {
                 let m = written.get(i)?.member
                 if m == null { null } else { avra_field_type(m!, made_type(head, [])) }
@@ -6255,7 +6247,7 @@ impl AvraLowering {
 
     /// Whether `name` names a method of `t`: a member of it that is neither a field, a property nor a static.
     fn method_named(t: SyntaxType, name: string) -> bool {
-        let head? = t.head() else { return false }
+        if t.head() == null { return false }
         let m? = self.member_on(t, name) else { return false }
         m.method() && !self.field_named(t, name)
     }
@@ -6356,7 +6348,7 @@ impl AvraLowering {
         seats: List<SyntaxType>,
     ) -> AvraSymbol {
         let generic = self.placed(trait_head) with { member: name }
-        let matched = declared.scheme.ty.matched(made_type(FN, seats))
+        let matched = self.declared.instance_fills(declared.scheme.ty, declared.scheme.names.length, made_type(FN, seats))
         let fill = complete_fills(declared.scheme.names.length, matched)
         let args = declared.filled.map((a) -> a.filled(fill))
         let found = self.members_named(trait_head, name).first()
@@ -6411,7 +6403,7 @@ impl AvraLowering {
         let written = self.member_seats(e, m) ?? []
         let seats = if written.is_empty() { [] } else { m.scheme.ty.args().drop(1) }
         let whole = made_type(FN, [avra_unmarked(receiver)].concat(seats))
-        self.seated_by(m, whole.matched(made_type(FN, [r.type].concat(written))), given, xs)
+        self.seated_by(m, self.declared.instance_fills(whole, m.scheme.names.length, made_type(FN, [r.type].concat(written))), given, xs)
     }
 
     /// The arguments `xs`, given as the nodes `given`, of the static `name` of the type `owner` called at `e`, each filling
@@ -6421,7 +6413,7 @@ impl AvraLowering {
     >? {
         let m? = self.static_member(owner, name, given) else { return xs }
         let answer? = avra_answer(m.scheme.ty) else { return xs }
-        self.seated_by(m, answer.matched(self.type_of(e)), given, xs)
+        self.seated_by(m, self.declared.instance_fills(answer, m.scheme.names.length, self.type_of(e)), given, xs)
     }
 
     /// What `callee`, reached by a call at `e` on a type's name given the nodes `given`, calls: a static the instance

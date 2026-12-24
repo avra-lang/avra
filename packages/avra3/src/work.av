@@ -216,7 +216,8 @@ fn snapshots_kept(engine: Engine, file: string?, done: Cell<bool>, parent: int) 
         if done.get() || this_process() != parent { return }
         let so_far = BuildTimes.none()
         so_far.ended(engine.work_here(spent_by_now().micros))
-        let _ = write_text(at, so_far.told())
+        // the table before stays where this one cannot be written
+        let _ = write_text(at, so_far.told()) catch _ -> ""
     }
 }
 
@@ -242,12 +243,16 @@ fn started_counted(timed: bool, before: ProcessSpent, opened: ProcessSpent) {
     in_force().step_timed(STORE_OPENED, opened)
 }
 
-/// What the build of the package at `dir` did, left beside what it made; a directory that takes no file holds none.
+/// What the build of the package at `dir` did, left beside what it made; said where it could not be, since what the build before
+/// did may stand there still.
 export fn work_kept(dir: string) {
     let whole = spent_by_now().micros
     let child? = env(WORK_AS) else {
         let done = in_force().work_here(whole) with { instructions: instructions_run(), peak_octets: [this_spent().peak_kb, children_spent().peak_kb].max()! * 1024 }
-        let _ = write_bytes(work_left_at(dir), done.saved())
+        match write_bytes(work_left_at(dir), done.saved()) {
+            .Ok(_) -> {},
+            .Err(e) -> eprintln("avra3: what this build did was not kept: ${e.describe().message}"),
+        }
         return
     }
     in_force().work_left(child_work(child))
@@ -287,7 +292,7 @@ export fn laid_aside(dir: string) -> int {
         },
         () -> [COLLECT_ASIDE],
         () -> {},
-    )
+    ) catch _ -> 0
     if times != null { eprintln(times!.told()) }
     0
 }
@@ -499,7 +504,7 @@ fn compaction_logged(words: string) {
     let before = (read_text(at) catch "").split("\n").filter(!it.is_empty())
     let over = before.length + 1 - COMPACTIONS_KEPT
     let kept = if over > 0 { before.drop(over) } else { before }
-    let _ = write_text(at, kept.concat([words]).join("\n") + "\n")
+    let _ = write_text(at, kept.concat([words]).join("\n") + "\n") catch _ -> ""
 }
 
 extern fn avra_cores_stderr_to(path: string) -> int
@@ -568,7 +573,7 @@ fn started_aside(words: List<string>) {
         env: Env.Inherit([]),
         streams: Streams.Dropped,
     }
-    let _ = job.start(Ready.Started, secs(5))
+    match job.start(Ready.Started, secs(5)) { .Ok(_) or .Err(_) -> {} }
 }
 
 /// `words` said where `said`: status 0.

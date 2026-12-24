@@ -136,7 +136,7 @@ What Q4 holds, each a case in `tx_test`, `in_tx_test`, `letters_test` or a progr
 - A connection's transaction is one task's. A send by another task that names none waits for it to end, for as long as the connection's busy wait, and is then unreachable: it is never written inside work that may be rolled back.
 - A worker of this process takes nothing a transaction has not committed: the loop waits while the connection holds one it does not own (`Home.idle`), and a commit rings the queue's bell.
 - `in_tx: true`: the start is counted on its own, then the handler runs inside the transaction its ack ends (`Home.settles`); a failure, a trap, a lease run out or a hold lost by the ack rolls the handler's writes back. One handler transaction stands per connection at a time; the delivery's `tx` is it, and `ctx.db` inside the handler is its connection.
-- `dead:` is a queue. Burying is one transaction, so a letter on the same database holds the item or the queue does. `stored_dead<T>()` makes the letter durable; a worker's `check` refuses a letter that drops.
+- `dead:` is a queue, `DeadLetter<T, E>`. A worker whose handler can fail names one, or is refused where it is made; one whose handler cannot fail leaves it out (`no_failures()`). Burying is one transaction, so a letter on the same database holds the item or the queue does. `stored_dead<T>()` makes the letter durable; a worker's `check` refuses a letter that drops.
 - A durable queue first used inside a transaction opens there when its tables stand; on a fresh database it is refused and asked again at its next use.
 
 Where it still differs from §1, and what closes each gap:
@@ -264,7 +264,7 @@ server app { group "/admin/queues" { queue_admin(ctx.db, operator) } }
   and `letters()` are theirs. Its `check` runs the law fns the queue's and the worker's run
   (`queue_laws`, `worker_laws`), and its own: a durable job's letter is durable (`letter:` or
   `buries_in:`), one of them, not both. The program's letter is `buries_in:`, not `dead:`: a job always
-  has a fate (its own letter by default), and `flow.no_fate` reads a field named `dead`.
+  has a letter, its own by default.
 - `run(resize)` is `resize.run()`, as a schedule's is: there is no overloading.
 - Every home records its terms, spans to the nanosecond, and item shape when it opens (`FlowTerms`),
   and a letter's descriptor holds its item's and its error's. A database describes its own queues with no program.

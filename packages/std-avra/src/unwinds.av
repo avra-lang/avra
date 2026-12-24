@@ -9,9 +9,9 @@
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{least, question, whole}
 use @std.ir.{Ins, Reg, RtFlag, rt_waits}
-use @std.syntax.{FN, SyntaxHead, SyntaxRuleId, SyntaxTree}
-use avra.{parse_avra_rule_id_produce_, parse_avra_rule_id_spawn_, parse_avra_rule_id_within_}
+use @std.syntax.{FN, SyntaxHead, SyntaxTree}
 use calls.{AvraCallee}
+use cuts.{AvraPackage as Cutting}
 use features.asset.lowers.{is_provided}
 use features.ctxs.parks.{AvraBodyCalls, AvraReach}
 use features.lists.planning.{PLANS_ALL}
@@ -129,15 +129,19 @@ export impl AvraPackage {
     /// Each read of the name of a declaration a read may run, in the tree `t` the item texts `texts` of the file `file`
     /// make: where each stands is worked out only where they name one.
     fn runs_read(file: AvraSourceFile, texts: List<string>, t: SyntaxTree) -> List<AvraRunAt> {
-        let layers = self.file_layers(file)
         mut named: Map<string, List<AvraSymbol>> = {}
         for name in self.names_read(file, texts) {
-            let run = self.run_by_reading(layers, self.head_in(file, name))
+            let run = self.run_by_name(file, name)
             if !run.is_empty() { named.set(name, run) }
         }
         if named.is_empty() { return [] }
         [AvraRunAt { at: r.reference.at, symbol: s } for r in avra_resolved(t) if r.signed() for s in named.get(r.reference.name) ?? []]
     }
+
+    /// The declarations a read of the name `name` may run in the file `file`: one answer a name, whatever definitions of the
+    /// file read it.
+    @question
+    fn run_by_name(file: AvraSourceFile, name: string) -> List<AvraSymbol> { self.run_by_reading(self.file_layers(file), self.head_in(file, name)) }
 
     /// The declarations a read of the head `h` may run: its own, and that of each record it spreads (`..S`), whose defaults a
     /// literal of `h` takes though `h` gives none.
@@ -157,27 +161,16 @@ export impl AvraPackage {
     /// Whether the program whose entry is the file at `entry` reaches a task or a deadline: a `spawn`, a `produce` or a
     /// `within`. A program that reaches none can hold no unwind.
     @question
-    fn program_armed(entry: string?) -> bool {
-        [p for p in self.linked_packages(entry) for f in self.linked_files(p, entry) if AvraPackage { name: p }.tree_armed(f)]
-            .length > 0
-    }
+    fn program_armed(entry: string?) -> bool { self.linked_packages(entry).any((p) -> self.package_armed(p, entry)) }
 
-    /// Whether the file `file` holds a `spawn`, a `produce` or a `within`, read off its parsed tree: a name, a text or a
-    /// comment naming one is no such node.
+    /// Whether what the program whose entry is the file at `entry` reads of the package `p` holds one.
     @question
-    fn tree_armed(file: AvraSourceFile) -> bool {
-        self
-            .item_trees(file)
-            .any((t) -> (0..t.count()).any((e) -> ARMING.contains(t.rule_of(e) ?? -1)))
-    }
-}
+    fn package_armed(p: string, entry: string?) -> bool { self.linked_files(p, entry).any((f) -> AvraPackage { name: p }.tree_armed(f)) }
 
-/// The rules that begin a task or a deadline.
-const ARMING: List<SyntaxRuleId> = [
-    parse_avra_rule_id_spawn_,
-    parse_avra_rule_id_produce_,
-    parse_avra_rule_id_within_,
-]
+    /// Whether the file `file` holds a `spawn`, a `produce` or a `within`: what its cut into items says of it.
+    @question
+    fn tree_armed(file: AvraSourceFile) -> bool { self.item_cuts(file, self.words(file)).arms }
+}
 
 /// The kinds of item whose value the process keeps, worked out by the first read of its name.
 const KEPT: List<AvraItemKind> = [

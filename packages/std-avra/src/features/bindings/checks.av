@@ -1,0 +1,56 @@
+//! BINDINGS' TYPING LAWS: a name a `let` binds is read. One that begins with `_` is not, and says so; what a generator, a
+//! sugar or a template makes is no writer's here to answer for, and neither is a file that did not read whole, where what
+//! reads a name may be lost, nor a text that stands in no file.
+//!
+//! COST: one walk of a file's nodes and of what its names read; its names are read as written, too, only where one of them
+//! would be refused.
+use @std.syntax.{SyntaxTree}
+use avra.{AvraLet_, parse_avra_rule_id_let_, parse_avra_rule_id_program, parse_avra_rule_id_quote_}
+use features.bindings.voices.{binding_asked, binding_unread}
+use laws.{AvraFault, AvraTelling, law}
+use lowers.{enclosing}
+use names.{AVRA_SCOPING}
+use types.{AvraTypedFile}
+use unread.{unread_on_purpose}
+
+/// Each name a `let` of the file whose root is `e` binds and nothing reads.
+@law(parse_avra_rule_id_program)
+fn names_unread(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let file? = t.home?.file else { return [] }
+    if t.meant.tree.broken() || file.made_by() != null { return [] }
+    let unread = t.lets_unread(e)
+    if unread.is_empty() { return [] }
+    let written = t.source.resolved(AVRA_SCOPING).grouped_by(it.definition)
+    unread.filter((f) -> !written.has(t.meant.origins[f.at]))
+}
+
+impl AvraTypedFile {
+    /// Each name a `let` under the node `e` binds, as it was written, that nothing in what the file means reads.
+    fn lets_unread(e: int) -> List<AvraFault> {
+        let tree = self.meant.tree
+        let read = self.resolved.filter(!it.signed()).grouped_by(it.definition)
+        (0..e + 1)
+            .filter((at) -> tree.rule_of(at) == parse_avra_rule_id_let_)
+            .map((at) -> AvraLet_ { tree: tree, at: at })
+            .filter(
+                (l) -> l.bound() != null &&
+                    !read.has(l.bound()!.at) &&
+                    !unread_on_purpose(l.bound()!.written()),
+            )
+            .filter((l) -> self.meant.as_written(l.at) && !quoted(tree, l.at))
+            .map((l) -> unread_said(l.bound()!.at, l.bound()!.written(), l.present() != null))
+    }
+}
+
+/// Whether the node `at` of `t` stands in a quote's template.
+fn quoted(t: SyntaxTree, at: int) -> bool { enclosing(t, at).any((a) -> t.rule_of(a) == parse_avra_rule_id_quote_) }
+
+/// The fault of the name `name` at the node `at`, which nothing reads: of a `let` that asks whether its value is there,
+/// where `asks`.
+fn unread_said(at: int, name: string, asks: bool) -> AvraFault {
+    AvraFault {
+        at: at,
+        voice: if asks { binding_asked(name) } else { binding_unread(name) },
+        told: AvraTelling.After,
+    }
+}

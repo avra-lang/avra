@@ -30,6 +30,7 @@ use remote.github.{RemoteName}
 use remote.hand.{
     HAND_BUILDS,
     HAND_RUNS,
+    HAND_TIMED,
     HandTest,
     HandTold,
     hand_line,
@@ -161,7 +162,7 @@ impl SpecJudge {
         let built = if own.is_empty() { "${packages}/avra3/build/avra3" } else { own }
         match self {
             .Avra2 -> "${avra2} test ${entry}",
-            .Avra3 -> "img=\$(\$${HAND_BUILDS} ${built} \$PWD/${entry}) && ${made_mark()} && ${if program { "echo ${MADE} && export ${MEMORY_TOLD}=1 && " } else { "" }}export AVRA_COMPILER=\$(realpath ${built}) && exec \$${HAND_RUNS} \"\$img\"",
+            .Avra3 -> "img=\$(\$${HAND_BUILDS} ${built} \$PWD/${entry}${if program { "" } else { " \$${HAND_TIMED}" }}) && ${made_mark()} && ${if program { "echo ${MADE} && export ${MEMORY_TOLD}=1 && " } else { "" }}export AVRA_COMPILER=\$(realpath ${built}) && exec \$${HAND_RUNS} \"\$img\"",
         }
     }
 
@@ -531,7 +532,7 @@ impl RemoteRound {
             .Avra2 -> "sha256sum \"\$(command -v avra2)\" | cut -c1-12 > \"${sidecar}\"",
             .Avra3 -> "sha256sum \"${trunk_stored_path(trunk)}\" | cut -c1-12 > \"${sidecar}\"",
         }
-        let ended? = job.ran(".", command, self.room, RemoteEars.Log)? else { return .Ok(null) }
+        if job.ran(".", command, self.room, RemoteEars.Log)? == null { return .Ok(null) }
         .Ok(job.sidecar(sidecar))
     }
 
@@ -1870,7 +1871,10 @@ impl RemoteRound {
             !(RemoteJob.on(runner, self.lane)? with { token: self.token })
                 .sent(self.over!, self.room)? { return .Ok(false) }
         let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: self.store }
-        self
+        let laying = spawn self
+            .line
+            .begins_ahead(runner.name.of, (put) -> runner.answers_laid(put, self.store))
+        let over = self
             .line
             .judged_on(
                 job,
@@ -1879,6 +1883,9 @@ impl RemoteRound {
                 LineSeat { runner: runner, host: seat.host, log: job.log },
                 self.width(),
             )
+        laying.cancel()
+        let _ = laying.await catch _c -> false
+        over
     }
 
     /// What `told` says of `file`, a file of this round's: false where the runner had no room for it, which is no verdict.
@@ -2114,6 +2121,9 @@ export fn first_stands(runner: Runner, token: RemoteToken, tip: string) -> Resul
 /// the tree's first compiler makes, and never the first's.
 export fn settled_key(tip: string) -> Result<string, string> { (first_round(tip)? with { fixed_point: true }).compiler_key() }
 
+/// The key of the first compiler of the landing of `tip`.
+export fn first_key(tip: string) -> Result<string, string> { (first_round(tip)?).compiler_key() }
+
 /// The round of no file that only has that compiler stand.
 fn first_round(tip: string) -> Result<RemoteRound, string> {
     .Ok(
@@ -2121,10 +2131,10 @@ fn first_round(tip: string) -> Result<RemoteRound, string> {
     )
 }
 
-/// The store the files of `round`'s line run over: one of the line's own where its runners hand their answers on, which holds those alone
-/// beyond what the pool laid of the trunk; else the one every lane shares.
+/// The store the files of `round`'s line run over: one of the line's own where its runners hand their answers on or begin from what was
+/// worked out ahead, which holds those alone beyond what the pool laid of the trunk; else the one every lane shares.
 fn line_store(round: RemoteRound) -> RemoteStore {
-    if !round.line.hands { return .Shared }
+    if !round.line.hands && round.line.ahead == null { return .Shared }
     match round.compiler_key() { .Ok(key) -> RemoteStore.Line(key), .Err(_) -> RemoteStore.Shared }
 }
 

@@ -1,0 +1,65 @@
+//! A FIELD LEFT TO ITS DEFAULT: the value the default is worked out as, filled into the field its instance has. What a
+//! record literal, an instance and a seed at need leave off comes through here, so a default is judged one way: by the
+//! type it says against the type the field has there.
+//!
+//! COST: a default of a record of no parameters is a call; one of an instance's asks its type once and fills it.
+use @std.ir.{Reg}
+use @std.syntax.{SyntaxType, head_named, type_fills}
+use features.components.lowers.{AvraLowering as ComponentsLowering}
+use features.components.voices.{default_unfit, unread_instance}
+use items.{AvraSymbol, AvraVoice, avra_shown}
+use layouts.{AvraLaidField, avra_field_type, avra_layout, avra_seats}
+use lowers.{AvraFields, AvraLowering, ungiven}
+
+export impl AvraLowering {
+    /// The default of the field `i` of `f` the literal `e` leaves off, its unit run there — or, where it reads the instance,
+    /// laid zero and left to `reading`, for the literal's second phase to give it the instance; refused where the field has
+    /// none.
+    fn field_default(e: int, f: AvraFields, i: int, reading: Cell<List<int>>? = null) -> Reg? {
+        if !f.defaulted[i] { return self.refuse(e, ungiven(f.names[i])) }
+        let unit? = self.default_unit(e, f.owner, f.homes[i]) else { return null }
+        if !(self.default_read)(unit).instance { return self.default_held(e, f.owner, f.homes[i], unit, []) }
+        let later? = reading else { return self.refuse(e, unread_instance(f.names[i])) }
+        let t? = f.type_at(i) else { return self.unlaid_at(e, f.members[i]) }
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        later.push(i)
+        self.zero(l)
+    }
+
+    /// The default of the field `f` of `owner`, its unit `unit` run over `xs`, as the field holds it: worked out as the
+    /// type its declaration's typing settled for it, then filling the field's — refused at `e` where it is no value of the
+    /// field's type in this instance, which is given one there.
+    fn default_held(e: int, owner: SyntaxType, f: AvraLaidField, unit: AvraSymbol, xs: List<Reg>) -> Reg? {
+        let t? = f.type_in(owner) else { return self.unlaid_at(e, f.member) }
+        let own = self.default_type(f, unit) ?? t
+        if !type_fills(own, t, self.declared.facts((n) -> head_named(n))) { return self.refuse(e, self.default_apart(owner, f, own, t)) }
+        let l? = avra_layout(own, self.laying) else { return self.unlaid_at(e, own) }
+        let v? = self.called(e, unit, xs, l) else { return null }
+        if own == t { v } else { self.filled(e, v, t, own) }
+    }
+
+    /// The type the default of the field `f` is worked out as by `unit`, in the instance that is of; none where its record
+    /// takes no parameters, so the field's own type is it.
+    fn default_type(f: AvraLaidField, unit: AvraSymbol) -> SyntaxType? {
+        if unit.args.is_empty() { return null }
+        mut places: Map<string, int> = {}
+        for i, p in self.declared.params_of(f.home) { places.set(p, i) }
+        (self.default_read)(unit).seat?.paramed(places, unit.args)
+    }
+
+    /// Why the default of the field `f`, of the type `own`, fills it not in `owner`, where it is a `t`: each parameter
+    /// the default says a type for that `owner` fills with another; the two types, where it says none.
+    fn default_apart(owner: SyntaxType, f: AvraLaidField, own: SyntaxType, t: SyntaxType) -> AvraVoice {
+        let names = self.declared.params_of(owner.head()!)
+        let args = owner.args()
+        let field = avra_field_type(f.member, avra_seats(f.member).first() ?? owner)
+        let said = field?.matched(own) ?? {}
+        let apart = [i for i, a in args if said.has(i) && said.get(i) != a]
+        if apart.is_empty() { return default_unfit(f.name, "of `${avra_shown(own)}`", "it is of `${avra_shown(t)}`") }
+        default_unfit(
+            f.name,
+            "for ${apart.map((i) -> "`${names[i]} = ${avra_shown(said.get(i)!)}`").join(" and ")}",
+            apart.map((i) -> "`${names[i]}` is `${avra_shown(args[i])}`").join(" and "),
+        )
+    }
+}

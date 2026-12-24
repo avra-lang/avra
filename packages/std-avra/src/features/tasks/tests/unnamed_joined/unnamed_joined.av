@@ -1,0 +1,156 @@
+// A task no name holds has run by the time the value it was made under is there: each fn below makes its tasks in a place
+// with no name, and every one has run when the fn ends. A task a list outside took is that list's, and is not waited for
+// before it.
+use @std.time.{ms, secs, sleep}
+
+const RAN: Cell<int> = Cell.new(0)
+
+type Box<T> = { v: T }
+enum Of<T> {
+    some(T)
+    nil
+}
+
+fn f(n: int) -> int {
+    sleep(ms(n))
+    RAN.set(RAN.get() + 1)
+    7
+}
+fn peek(t: Task<int>) -> int { 1 }
+fn maybe(t: Task<int>?) -> int { 1 }
+fn count(ts: List<Task<int>>) -> int { ts.length }
+fn rest(..ts: List<Task<int>>) -> int { ts.length }
+fn any<T>(t: T) -> int { 1 }
+fn same<T>(t: T) -> T { t }
+fn yes() -> bool { true }
+
+fn dropped() { let _ = spawn f(3) }
+fn argument() {
+    let _a = peek(spawn f(3))
+    let _b = any(spawn f(4))
+    let _c = maybe(spawn f(5))
+    let _d = peek(same(spawn f(6)))
+}
+fn listed() {
+    let _a = count([spawn f(3), spawn f(4)])
+    let _b = rest(spawn f(3), spawn f(4))
+    let _c = [spawn f(3), spawn f(4)].length
+}
+fn taken_from() {
+    let _a = [spawn f(3), spawn f(9)][0]
+    let _b = [spawn f(9), spawn f(3)].first()
+    let [_x, _y] = [spawn f(3), spawn f(9)] else { return }
+}
+fn receiver() {
+    let _a = (spawn f(3)).done
+    let _b = "${(spawn f(3)).done}"
+}
+fn either() { one_or(null) }
+fn one_or(none: Task<int>?) {
+    let _a = peek(none ?? spawn f(3))
+    let _b = (none ?? spawn f(3)).done
+    let _c = yes() && peek(spawn f(3)) == 1
+    let _d = !yes() && peek(spawn f(3)) == 1
+}
+fn walked() {
+    for t in [spawn f(3), spawn f(9)] { let _a = 1 }
+    for t in [spawn f(i) for i in 0..3] { break }
+    let _a = [1 for t in [spawn f(3), spawn f(9)]]
+    let _b = [spawn f(3), spawn f(9)].map((t) -> 1)
+}
+fn matched() {
+    let _a = match spawn f(3) { t -> 1 }
+    let _b = match Of.some(spawn f(3)) { .some(t) -> 1, .nil -> 0 }
+    if Of.some(spawn f(3)) is .some(t) { let _c = t.done }
+}
+fn held() {
+    let _a = any(Box { v: spawn f(3) })
+    let _b = Box { v: spawn f(3) }.v.done
+    let _c = any({"a": spawn f(3)})
+    let _d = any(Cell.new(spawn f(3)))
+    let _e = any([[spawn f(3)], [spawn f(9)]])
+    let _ = Box { v: spawn f(3) }
+}
+fn inside() {
+    spawn { peek(spawn f(3)) }
+    let _a = 1
+}
+fn turned() { for i in 0..3 { let _a = peek(spawn f(3)) } }
+fn left_early() {
+    for t in [spawn f(3), spawn f(9)] { return }
+    let _a = 1
+}
+
+/// How many tasks ran by the time `go` ended.
+fn ran(go: fn() -> void) -> int {
+    RAN.set(0)
+    go()
+    RAN.get()
+}
+
+/// Whether tasks a list outside takes run beside each other: the first waits for what comes after the last.
+fn beside() -> bool {
+    let go = Cell.new(false)
+    let seen = Cell.new(false)
+    mut ts: List<Task<int>> = []
+    ts
+        .push(
+            spawn {
+                mut turns = 0
+                while !go.get() && turns < 200 {
+                    sleep(ms(1))
+                    turns = turns + 1
+                }
+                seen.set(go.get())
+                1
+            },
+        )
+    go.set(true)
+    for t in ts { let _ = t.await }
+    seen.get()
+}
+
+/// A child that writes as it ends, and would sleep a minute.
+fn child(log: Cell<string>) -> int {
+    defer log.set(log.get() + "l")
+    sleep(secs(60))
+    0
+}
+
+/// What is written of a task cancelled while it joins a child: held by a name, or by none.
+fn cut(named: bool) -> string {
+    let log = Cell.new("")
+    let t = spawn {
+        defer log.set(log.get() + "p")
+        if named {
+            let c = spawn child(log)
+            let _a = peek(c)
+        } else {
+            let _a = peek(spawn child(log))
+        }
+        log.set(log.get() + "-")
+        0
+    }
+    sleep(ms(2))
+    t.cancel()
+    let _ = t.await catch c -> { -1 }
+    log.get()
+}
+
+[
+    "dropped ${ran(dropped)}",
+    "argument ${ran(argument)}",
+    "listed ${ran(listed)}",
+    "taken_from ${ran(taken_from)}",
+    "receiver ${ran(receiver)}",
+    "either ${ran(either)}",
+    "walked ${ran(walked)}",
+    "matched ${ran(matched)}",
+    "held ${ran(held)}",
+    "inside ${ran(inside)}",
+    "turned ${ran(turned)}",
+    "left_early ${ran(left_early)}",
+    "beside ${beside()}",
+    "cut ${cut(true)} ${cut(false)}",
+]
+    .join(", ")

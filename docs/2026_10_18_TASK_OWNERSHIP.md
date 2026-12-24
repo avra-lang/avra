@@ -28,6 +28,31 @@ defer should run before the parent's):
 (A record field, a capture and an answer are refused by the task law.) The
 witness is `tasks/tests/cancel_child_positions` on branch `ui-tasks-owned`.
 
+## In `@std/avra`: the frame keeps what no name holds
+
+The one compiler (`features/tasks/unnamed.av`) takes neither (a) nor (b). A
+frame keeps a list of the tasks made under one value. That value made, and all
+it made on the way let go, `avra_tasks_release` joins each task the list ALONE
+still holds: a task a name, a cell or an outer list also holds is joined by
+that holder. No instruction and no release changes its meaning, and no register
+is a key, so a merge, a record, a payload or a map loses nothing.
+
+WHERE EACH IS JOINED:
+
+| the `spawn` stands in | joined |
+|---|---|
+| an argument, a receiver, an operand, a hole, a counted list | after the nearest value around it that bears no task |
+| what a loop walks, or a loop's condition | when the loop ends |
+| the value an `is` binds from | when its `if` ends |
+| `let _ =`, a line of its own, a value a pattern takes apart | with its block |
+| a name, a place, a block's own task | as before: with the frame of its name |
+
+An exit or an unwind through such a value joins every task of it, cancelled
+first where the task leaving is itself cancelled.
+
+A DROPPED TASK THAT ENDS IN `Err` IS JOINED AND NO MORE. The place to tell its
+failure, if the language comes to, is the `dropped` arm of `tended_at`.
+
 ## Why a deferred join at the spawn does not work (built, red in CI)
 
 Registering a settle at the frame's close for the register `spawn` made:

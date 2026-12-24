@@ -1116,7 +1116,8 @@ const default_at_once: int = 1
 /// its loop emits. `homed:` is the home it stands on, memory when none
 /// is named. `durable:` stands it on a home that outlives the process,
 /// opened at the queue's first use; such a queue is named, and
-/// `dedupe` is how long it remembers a send's `id`. `backoff` is the wait before a failed item's second
+/// `dedupe` is how long it remembers a send's `id`. A `closed` queue
+/// takes nothing and hands nothing out. `backoff` is the wait before a failed item's second
 /// attempt under `run`, doubled for each attempt after and never past
 /// `backoff_cap`; `drain` waits none. The events
 /// fire SYNCHRONOUSLY: the loop calls the field where it stands, once,
@@ -1135,6 +1136,7 @@ export component queue<T> {
     homed: Home<T>? = null
     durable: Durable<T>? = null
     dedupe: Duration = default_dedupe
+    closed: bool = false
     state opened: Cell<Queue<T>?> = Cell.new(null)
     state lasting: Cell<Lasting<T>?> = Cell.new(null)
     on took(d: Delivery<T>)
@@ -1142,8 +1144,8 @@ export component queue<T> {
     /// The value laws of a queue, over the settings one instance states.
     /// A `check` is the SECOND of three tiers: it reads the field values
     /// of this declaration, and nothing else. It cannot see a TYPE or a
-    /// SIGNATURE — whether a handler's answer is a `Result` is the
-    /// typer's (`flow.no_fate`), not this fn's — and it cannot judge a
+    /// SIGNATURE — whether a handler can fail is the typer's
+    /// (`component.default_unfit`), not this fn's — and it cannot judge a
     /// SHAPE no single declaration owns, which a `rule` judges. So the
     /// wire is refused by the typer, the instance by this `check`, and
     /// the cross-cutting shape by a `rule`.
@@ -1180,8 +1182,9 @@ export component queue<T> {
     }
     /// The home the queue stands on when none is handed it: the durable
     /// one its `durable:` opens, else memory. A durable home that could
-    /// not be opened answers why at every verb.
+    /// not be opened, and a closed queue's, answer why at every verb.
     fn stood(terms: Terms) -> Home<T> {
+        if self.closed { return unopened<T>(HomeError.Refused(takes_none())) }
         let lasts? = self.durable else { return memory_of<T>(terms).home() }
         match (lasts.open)(self.name, terms, self.dedupe) {
             .Ok(l) -> {
@@ -1233,20 +1236,29 @@ export component queue<T> {
     }
 }
 
+/// Where a worker's items go when its handler cannot settle them: a
+/// queue of them, which never drops one.
+export alias DeadLetter<T, E> = queue<Dead<T, E>>
+
+/// The letter of a worker whose handler cannot fail: it takes nothing,
+/// so an item whose starts are spent keeps its place in its own queue.
+export fn no_failures<T>() -> DeadLetter<T, never> {
+    queue<Dead<T, never>> { closed: true }
+}
+
 /// A worker's declaration: the queue it drains and the handler it runs
 /// for each delivery, failing in a type of its own. `dead:` is the
-/// queue a failed item is buried in, a letter that never drops one;
-/// `flow.no_fate` refuses a worker whose handler can fail and names
-/// none. `at_once` is how many handlers `run` keeps busy; the queue's
+/// letter a failed item is buried in: a worker whose handler can fail
+/// says which, and one whose handler cannot leaves it out. `at_once` is how many handlers `run` keeps busy; the queue's
 /// order term may allow fewer. `in_tx` runs each handler inside the
 /// transaction that acks its item, where the queue's home keeps one: the
 /// delivery's `tx` is that transaction, and the handler's writes stand
 /// only if the item settles. `failed` and `buried` fire synchronously,
 /// where the loop stands.
-export component worker<T, R, E> {
+export component worker<T, R, E = never> {
     reads: queue<T>?
     each: fn(Delivery<T>) -> Result<R, E>
-    dead: queue<Dead<T, E>>? = null
+    dead: DeadLetter<T, E> = no_failures()
     at_once: int = default_at_once
     in_tx: bool = false
     state halt: Channel<bool> = open_channel<bool>(1)
@@ -1257,10 +1269,10 @@ export component worker<T, R, E> {
         worker_laws(
             WorkerLaws {
                 exactly_once: self.reads?.delivery == Guarantee.exactly_once,
-                lettered: self.dead != null,
+                lettered: !self.dead.closed,
                 at_once: self.at_once,
-                letter: self.dead?.name ?? "",
-                letter_overflow: self.dead?.overflow ?? Overflow.park,
+                letter: self.dead.name,
+                letter_overflow: self.dead.overflow,
             },
         )
     }
@@ -1311,9 +1323,9 @@ fn worker_laws(w: WorkerLaws) -> List<Diagnostic> {
     said
 }
 
-/// Why a drain stopped short: its worker reads no queue, names no dead
-/// letter, or the queue's home could not answer.
-export enum DrainError { NoQueue, NoLetter, Home(why: HomeError) }
+/// Why a drain stopped short: its worker reads no queue, or the queue's
+/// home could not answer.
+export enum DrainError { NoQueue, Home(why: HomeError) }
 
 /// Drain a worker's queue: take the oldest item, count the handler's
 /// start, run it, and settle the hold — `Ok` acks, `Err` releases for
@@ -1324,8 +1336,7 @@ export enum DrainError { NoQueue, NoLetter, Home(why: HomeError) }
 /// settled.
 export fn drain<T, R, E>(w: worker<T, R, E>) -> Result<int, DrainError> {
     let qspec? = w.reads else { return .Err(DrainError.NoQueue) }
-    let dead? = w.dead else { return .Err(DrainError.NoLetter) }
-    match emptied(w, qspec, dead.sink()) { .Ok(n) -> .Ok(n), .Err(e) -> .Err(DrainError.Home(e)) }
+    match emptied(w, qspec, w.dead.sink()) { .Ok(n) -> .Ok(n), .Err(e) -> .Err(DrainError.Home(e)) }
 }
 
 /// Run `w`'s handler over `qspec` until no item is due.
@@ -1501,12 +1512,11 @@ type Shift<T, R, E> = {
 /// lease is over.
 export fn run<T, R, E>(w: worker<T, R, E>) -> Result<int, DrainError> {
     let qspec? = w.reads else { return .Err(DrainError.NoQueue) }
-    let dead? = w.dead else { return .Err(DrainError.NoLetter) }
     let shift = Shift {
         w: w,
         qspec: qspec,
         q: qspec.home(),
-        dead: dead.sink(),
+        dead: w.dead.sink(),
         jobs: open_channel<Delivery<T>>(w.at_once),
         done: unbounded_channel<Ended<T, R, E>>(),
         heard: ring<Ended<T, R, E>>(0 - 1),
@@ -1773,6 +1783,10 @@ fn promise_dropped(o: Overflow) -> string {
 
 fn exactly_once_unlettered() -> string {
     "a worker whose queue delivers exactly once names a `dead:` letter, and this names none"
+}
+
+fn takes_none() -> string {
+    "this queue is closed: it takes no item and hands none out"
 }
 
 fn unnamed() -> string {

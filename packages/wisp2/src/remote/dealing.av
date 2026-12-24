@@ -8,6 +8,7 @@ use @std.json.codec.{json}
 use @std.path.{joined_path}
 use @std.time.{ms, now_ms, secs, sleep}
 use commands.children.{bounded}
+use remote.ahead.{LineAhead}
 use remote.hand.{
     HAND_END,
     HandTest,
@@ -114,6 +115,8 @@ export type RemoteLine = {
     // whether the answers of those are handed on, and the runners held for it, by name
     hands: bool = false,
     seats: Cell<Map<string, Runner>> = Cell.new({}),
+    // what its runners begin from, worked out before it began
+    ahead: LineAhead? = null,
     // the most runners it is worked by, where no more of them are to be asked for than what is left pays for; and how many are
     // asked for now
     most: int? = null,
@@ -294,6 +297,7 @@ impl RemoteLine {
     /// `package` in the line.
     fn enters(package: LinePackage) {
         package.came_ms.set(now_ms())
+        self.ahead?.given(package)
         self.packages.push(package)
         self.comes_no_more(package.name)
     }
@@ -320,7 +324,7 @@ impl RemoteLine {
             all[at]
         }
         let on? = runner else { return of(waiting) }
-        let free = waiting.filter((p) -> !self.finds_soon(p, on))
+        let free = waiting.filter((p) -> !self.finds_soon(p, on) && !self.waits_ahead(p, on))
         of(free.filter((p) -> self.handed_there(p, on, now) == null)) ?? of(
             free.filter((p) -> (self.handed_there(p, on, now) ?? 0) - now >= p.alone_ms()),
         )
@@ -335,6 +339,18 @@ impl RemoteLine {
                 .packages
                 .get()
                 .any((p) -> alike.contains(p.name) && p.stands.get().get(runner)?.stands == false)
+    }
+
+    /// Whether `package` is not begun on `runner` before what is worked out ahead is there.
+    fn waits_ahead(package: LinePackage, runner: string) -> bool {
+        let ahead? = self.ahead else { return false }
+        let of = self.packages.get().filter((p) -> ahead.packages.contains(p.name))
+        ahead
+            .holds_back(
+                package.name,
+                runner,
+                self.seats.get().keys().filter((r) -> of.any((p) -> p.stands.get().has(r))),
+            )
     }
 
     /// The packages whose answers are handed on: those alike another.
@@ -370,7 +386,12 @@ impl RemoteLine {
     /// Whether a file may still come to `runner`, which has none to take now.
     fn may_come(runner: string) -> bool {
         !self.coming.get().is_empty() ||
-            self.waiting().any((p) -> self.handed_there(p, runner, now_ms()) != null)
+            self
+                .waiting()
+                .any(
+                    (p) -> self.waits_ahead(p, runner) ||
+                        self.handed_there(p, runner, now_ms()) != null,
+                )
     }
 
     /// The answers of each package that hands them on put as they stand on one runner, and laid on every other the line holds, by
@@ -438,7 +459,11 @@ impl RemoteLine {
                     .put(on, LineStand { stands: false, due_ms: now_ms() + package.first_ms + file.ms })
             }
             package.running.put(file.at, LineRunning { on: on, ms: file.ms })
-            return LineTaken { package: package, file: file, first: first }
+            return LineTaken {
+                package: package,
+                file: self.ahead?.timed(on, package.name, file) ?? file,
+                first: first,
+            }
         }
         null
     }
@@ -482,6 +507,7 @@ impl RemoteLine {
                     let taken? = on.get(t.at) else { continue }
                     on.remove(t.at)
                     self.worked_ms.set(self.worked_ms.get() + t.took_ms())
+                    self.ahead?.heard(seat.runner.name.of, taken.file.test, t)
                     match taken
                         .package
                         .heard(taken.file, LineTold { told: t, seat: seat, first: taken.first }) {
@@ -526,6 +552,16 @@ impl RemoteLine {
         all
     }
 
+    /// `runner` begins from what is worked out ahead, laid there by `lays` as soon as it lies in the pool, asked once: a package a file of
+    /// was built among it has its answers there. Whether it came.
+    fn begins_ahead(runner: string, lays: fn(LinePut) -> bool) -> bool {
+        let ahead? = self.ahead else { return false }
+        while ahead.put.get() == null && ahead.coming.get() && self.ended.get() == null { sleep(ms(LOOKED_MS)) }
+        if ahead.was_asked(runner) || !ahead.laid_on(runner, lays) { return false }
+        for p in self.packages.get() { ahead.given(p) }
+        true
+    }
+
     /// `runner` is held for the line from now.
     fn seated(runner: Runner) {
         self.held.put(runner.name.of, now_ms())
@@ -536,13 +572,18 @@ impl RemoteLine {
     fn left_by(runner: string, width: int) {
         for p in self.packages.get() { p.stands.set(p.stands.get().filter(it.key != runner)) }
         self.seats.set(self.seats.get().filter(it.key != runner))
+        self.ahead?.left_by(runner)
         let since? = self.held.get().get(runner) else { return }
         self.held_ms.set(self.held_ms.get() + (now_ms() - since) * width)
         self.held.set(self.held.get().filter(it.key != runner))
     }
 
     /// How full its places were, and how long its packages waited for the first of theirs.
-    fn told() -> string { fullness(self.worked_ms.get(), self.held_ms.get(), self.waited.get()) + self.refusals() }
+    fn told() -> string {
+        fullness(self.worked_ms.get(), self.held_ms.get(), self.waited.get()) +
+            self.refusals() +
+            (self.ahead?.told() ?? "")
+    }
 
     /// What it still waits for where its files are at their end and nobody works, `idle` whether that was so when it was last asked: each
     /// package of `waiting`, and how many of its files were told. Nothing where a runner may still tell of one.

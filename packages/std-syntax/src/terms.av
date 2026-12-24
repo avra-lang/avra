@@ -26,6 +26,8 @@ export type SyntaxTerms = {
     /// read at the root; -1 where a reading gave it, or nothing has: at a clash the filled side is the value judged, the
     /// other the type wanted.
     filled: Cell<List<int>> = Cell.new([]),
+    /// The type parameter each slot read open for one is said as while nothing is known of it.
+    worded: Cell<Map<int, SyntaxType>> = Cell.new({}),
     /// Who waits for a class to change.
     waits: SyntaxWaits,
     facts: SyntaxTypeFacts = SyntaxTypeFacts {},
@@ -220,6 +222,7 @@ export fn terms() -> SyntaxTerms {
         unwritten: Cell.new([]),
         refused: Cell.new([]),
         filled: Cell.new([]),
+        worded: Cell.new({}),
         waits: no_waits(),
     }
 }
@@ -509,10 +512,16 @@ impl SyntaxTerms {
         h.name != null && h.args.all(self.settled)
     }
 
-    /// The term `s` as a voice speaks it: its spelling, quoted, where every part is known; else in words naming the parts
+    /// Whether every part of the term `s` has a word: known, or the type parameter it was read open for.
+    fn sayable(s: int) -> bool {
+        let h = self.held.get()[self.root(s)]
+        if h.name == null { self.worded.get().has(self.root(s)) } else { h.args.all(self.sayable) }
+    }
+
+    /// The term `s` as a voice speaks it: its spelling, quoted, where every part has a word; else in words naming the parts
     /// that are known and saying the rest are not — a voice never shows a part still open.
     fn spoken(s: int, apart: bool = false) -> string {
-        if self.settled(s) { return "`${self.voiced(s, apart)}`" }
+        if self.sayable(s) { return "`${self.voiced(s, apart)}`" }
         let h = self.held.get()[self.root(s)]
         let name? = h.name else { return "a value of a type not known yet" }
         if name == NULLABLE { return "a nullable ${self.unsettled(h.args[0], apart)}" }
@@ -524,7 +533,7 @@ impl SyntaxTerms {
         let h = self.held.get()[self.root(s)]
         let name? = h.name else { return "value" }
         let head = "`${self.facts.said(made_type(name), apart)}`"
-        let known = [self.spoken(a, apart) for a in h.args if self.settled(a)]
+        let known = [self.spoken(a, apart) for a in h.args if self.sayable(a)]
         if known.is_empty() { return "${head} whose parts are not known yet" }
         "${head} with ${known.join(", ")}, its other parts not known yet"
     }
@@ -535,10 +544,11 @@ impl SyntaxTerms {
     /// The fn from `seats`, its answer last, as a voice says it.
     fn voiced_fn(seats: List<int>) -> string { self.facts.said(made_type(FN, seats.map(self.known)), false) }
 
-    /// The type the term `s` stands for as far as it is known, each part still open the word `…`.
+    /// The type the term `s` stands for as far as it is known, each part still open the parameter it was read open for,
+    /// else the word `…`.
     fn known(s: int) -> SyntaxType {
         let h = self.held.get()[self.root(s)]
-        let name? = h.name else { return made_type(head_named("…")) }
+        let name? = h.name else { return self.worded.get().get(self.root(s)) ?? made_type(head_named("…")) }
         made_type(name, h.args.map(self.known))
     }
 
