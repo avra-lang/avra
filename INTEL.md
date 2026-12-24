@@ -1,8 +1,11 @@
 # avra3 on Intel: the brief of the first cloud agent
 
-Tasks: avra-35ol.314.3 (the compiler on x86_64), then avra-35ol.314.4 (a set of saved results for it). The list is
-agenttasks.sh, workspace `avra`. Where its connector does not answer, write the same words into `cloud/PROGRESS.md` on
-your branch: the lead copies them over. The whole plan is `docs/2026_12_23_CLOUD_AGENTS.md`.
+Tasks: avra-35ol.314.3 (the compiler on x86_64), then avra-35ol.314.4 (a set of saved results for it). The whole plan is
+`docs/2026_12_23_CLOUD_AGENTS.md`.
+
+**The task is the only place we talk**: agenttasks.sh, workspace `avra`, through its connector. Before the first step, claim
+314.3 and comment OWNER with your branch. Then a comment at every step: what you did, its proof, what comes next. A fault
+you find is a new task under avra-35ol.314. If the connector does not answer, stop and tell the owner: keep no notes elsewhere.
 
 ## Where it stands
 
@@ -30,6 +33,8 @@ your branch: the lead copies them over. The whole plan is `docs/2026_12_23_CLOUD
 - Push after every commit. The machine pauses minutes after a turn ends: files stay, running work is lost.
 - Run everything on your own machine. `wisp2 remote` and the runners are the Mac's; you hold no key of theirs and need none.
 - One heavy run at a time: a build of the compiler holds up to 9.4 GB.
-- You never land and never push to `trunk`, `main`, `warm-runner` or `warm/*`. Say `READY <branch> <sha>` on the task, and
-  the lead lands it.
+- You never land. When a piece is done and tested: rebase it onto the public `trunk`, push it, comment
+  `READY <branch> <full sha>` with what you ran, and add the label `ready` to its task. One lander takes every ready piece
+  from every agent, tests it on ARM and lands it, then comments LANDED, or RED with the failing words, and takes the label
+  off. RED is yours to mend. GitHub refuses a push to `trunk` from anybody else.
 - Speed is judged on ARM. Say what you measured, on which machine, and nothing you did not.
