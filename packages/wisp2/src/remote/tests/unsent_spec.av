@@ -5,7 +5,9 @@ use @std.test.{same, write_file}
 use @std.time.{now_ns}
 use commands.children.{bounded}
 use commands.steps.{run_of}
-use remote.unsent.{unsent_refusal}
+use remote.lane.{RemoteLane}
+use remote.tree.{RemoteChange, RemoteFile, RemoteTree}
+use remote.unsent.{SEED, reads_seed, unsent_refusal}
 
 /// Why a line and the script given it are refused from a tree that ignores `kept/` and `build/`, which both hold a file.
 fn refused(line: string, given: string = "") -> string {
@@ -49,4 +51,58 @@ spec "a run that names what does not travel" {
     then "goes on where git would send it, committed or not" { same(refused("cat src/one.av src/new.av"), "") }
     then "and where it is what a build makes, though one stands here" { same(refused("./build/avra3 src/one.av"), "") }
     then "a word that is no file here, or a comment's, is none" { same(refused("echo kept", "# as kept/edit.pl did\necho kept/none\n"), "") }
+}
+
+/// Whether `line` reads the seed of a tree whose `conjure` names it, whose `tools/all.sh` calls that, and whose `tools/one.sh` does not.
+fn seed_read_by(line: string) -> bool {
+    let at = joined_path(env("PWD") ?? ".", "build/seed-spec-${now_ns()}")
+    let _ = make_dirs("${at}/tools")
+    write_file("${at}/conjure", "from=\${AVRA_SEED:-bootstrap/seed.tar.gz}\n")
+    write_file("${at}/tools/all.sh", "# as one.sh\nsh tools/all.sh; ./conjure\n")
+    write_file("${at}/tools/one.sh", "# not as ./conjure does\necho one\n")
+    let read = reads_seed(at, line)
+    let _ = removed_tree(at)
+    read
+}
+
+/// What a runner that holds `there` is owed of a tree of `here`, whose line reads the seed or does not.
+fn owed(there: List<string>, here: List<string>, read: bool) -> RemoteChange {
+    RemoteTree { lane: RemoteLane { id: "l", root: "/t", home: "/t" }, reads_seed: () -> read }
+        .owed([RemoteFile(l) for l in there], [RemoteFile(l) for l in here])
+}
+
+spec "the seed a tree is built from where no compiler stands" {
+    then "is read by a line that names it or its folder, or a script that does, itself or by another" {
+        [
+            "tar xzf bootstrap/seed.tar.gz",
+            "bash bootstrap/linux/start.sh",
+            "cd bootstrap && ls",
+            "./conjure || exit 1",
+            "sh tools/all.sh",
+        ]
+            .all(seed_read_by(it))
+    }
+    then "and by no other" {
+        !["avra3 check .", "sh tools/one.sh", "# ./conjure", "echo reseed", "cat /dev/stdin"]
+            .any(seed_read_by(it))
+    }
+    given "a runner whose lane's tree is days old, with a seed of its day or none" {
+        let old = ["1 a", "2 ${SEED}"]
+        let new = ["1 a", "3 b", "4 ${SEED}"]
+        let light = owed(old, new, false)
+        then "it is not sent where the line does not read it, and the old one goes" {
+            same(light.lines(), "-2 ${SEED}\n+3 b\n")
+        }
+        then "and the lane is known to stand without it" {
+            same([f.of for f in light.over([RemoteFile(l) for l in old])].join(", "), "1 a, 3 b")
+        }
+        then "nor to one that has none, which is owed nothing for it" {
+            owed(["1 a", "3 b"], new, false).is_empty()
+        }
+        then "it is sent where the line does, whatever stands there" {
+            owed(old, new, true).lines() == "-2 ${SEED}\n+3 b\n+4 ${SEED}\n" &&
+                owed(["1 a", "3 b"], new, true).lines() == "+4 ${SEED}\n"
+        }
+        then "and the very one a runner has stays" { owed(new, new, false).is_empty() }
+    }
 }

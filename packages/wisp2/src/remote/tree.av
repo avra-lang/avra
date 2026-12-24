@@ -12,6 +12,7 @@ use remote.lane.{RemoteLane}
 use remote.pool.{RemoteSeat, RemoteSeeker}
 use remote.seekers.{NOTHING_LEFT, while_left}
 use remote.runner.{RemoteSent, Runner, kept}
+use remote.unsent.{SEED}
 use remote.wire.{RemoteTreeId}
 
 /// A file as it stands: the hash of its content, a space, its path.
@@ -88,6 +89,15 @@ fn marked(words: List<string>) -> Map<string, bool> {
 impl RemoteChange {
     fn is_empty() -> bool { self.gone.is_empty() && self.came.is_empty() }
 
+    /// What a tree of `there` holds after it.
+    fn over(there: List<RemoteFile>) -> List<RemoteFile> {
+        let gone = marked([f.of for f in self.gone])
+        [f for f in there if !gone.has(f.of)].concat(self.came)
+    }
+
+    /// It with the seed left where it is.
+    fn but_seed() -> RemoteChange { self with { came: [f for f in self.came if f.path() != SEED] } }
+
     /// As the runner reads it: a line a file, `-` one that stood and `+` one that stands.
     fn lines() -> string { [..["-${f.of}" for f in self.gone], ..["+${f.of}" for f in self.came], ""].join("\n") }
 }
@@ -101,8 +111,8 @@ fn found_timed(seeker: RemoteSeeker) -> FoundSeat {
     FoundSeat { seat: seat, took_ns: now_ns() - began }
 }
 
-/// A tree here, and where it stands on a runner.
-export type RemoteTree = { lane: RemoteLane }
+/// A tree here, and where it stands on a runner. A runner that has not its seed is sent it only where what is run there `reads_seed`.
+export type RemoteTree = { lane: RemoteLane, reads_seed: fn() -> bool = () -> false }
 
 impl RemoteTree {
     fn git(words: List<string>) -> Result<Command, string> { run_of("git", ["-C", self.lane.root].concat(words)) }
@@ -172,6 +182,13 @@ impl RemoteTree {
         .Ok([RemoteFile("${hashes[i]} ${p}") for i, p in paths])
     }
 
+    /// What leads from `there` to `here` and is owed to what runs there.
+    fn owed(there: List<RemoteFile>, here: List<RemoteFile>) -> RemoteChange {
+        let whole = change_between(there, here)
+        let light = whole.but_seed()
+        if light.came.length == whole.came.length || !(self.reads_seed)() { light } else { whole }
+    }
+
     /// A place found by `seeker`, and the tree there made this one; the files are read while the place is found. Where
     /// verbose, each phase's time is said: the wait for a runner, the files listed, what was sent. A runner that has not the compiler
     /// for it is sent nothing, and another found.
@@ -191,13 +208,13 @@ impl RemoteTree {
         let runner = seat.runner
         let there = match seat.place { .Differs(files) -> files, rest -> [] }
         let here = [RemoteFile(l) for l in there if !l.is_empty()]
-        let change = change_between(here, mine)
+        let change = self.owed(here, mine)
         let send_began = now_ns()
         let _ = self
             .readied(
                 seeker,
                 runner,
-                () -> self.sent_to(runner, change, mine) catch why -> {
+                () -> self.sent_to(runner, change, change.over(here)) catch why -> {
                     seeker.gives_back(runner)
                     fail why
                 },
@@ -222,15 +239,15 @@ impl RemoteTree {
         done
     }
 
-    /// `change` sent to `runner`, whose tree is then `mine`; nothing where it stands so already.
-    fn sent_to(runner: Runner, change: RemoteChange, mine: List<RemoteFile>) -> Result<
+    /// `change` sent to `runner`, whose tree is then `stands`; nothing where it stands so already.
+    fn sent_to(runner: Runner, change: RemoteChange, stands: List<RemoteFile>) -> Result<
         string,
         string,
     > {
         if change.is_empty() { return .Ok("") }
         let id = RemoteTreeId("${now_ns()}")
         self.taken(runner, id, change)?
-        runner.keeps(self.lane.id, RemoteSent { tree: id, files: [f.of for f in mine] })
+        runner.keeps(self.lane.id, RemoteSent { tree: id, files: [f.of for f in stands] })
     }
 
     /// `change` sent, and the tree there called `id`: the list first, then each file that came, as one archive.
