@@ -47,16 +47,18 @@ use commands.land_kept.{
     proof_key,
     row_lock,
     rows_said,
+    still_told,
     table_by,
     table_cleared,
     table_said,
     table_wanted,
 }
 use runs.cost.{WispRow}
-use commands.land_proof.{beside_line, held_line, judged_line, over_nothing_line, proof_line}
+use commands.land_proof.{beside_line, held_line, judged_line, left_once, over_nothing_line, proof_line}
 use commands.land.{begun_again, known_first, fullness_kept, seated_told, locks_since, Compose, LandHalf, ReadyRef, cap_ms, code_told, kind_told, compose_one, conflict_words, driver_base_error, every_refusal, land_clash, moving_words, ready_ref, unmoved_told, unproven_told, unsaid_told}
 use commands.land_table.{ahead_told, run_refused, table_line, table_refusal, shell_quoted, table_awaited}
 use commands.steps.{run_of}
+use remote.known.{commits_tree}
 use measure.limit.{MeasureJudged}
 use runs.edit.{WispEdit}
 use runs.commit.{WispCommit, WispTree}
@@ -812,9 +814,9 @@ fn table_shared(at: string) -> string {
     let _ = kept(first)
     let _ = said_at(at, "git checkout -q ${first}")
     let _ = change(LIBRARY)
-    let alone? = kept(first) else { return "none is kept" }
+    let alone = kept(first) catch why -> { return why }
     write_file("${alone.at}/table.rows", LandRows { rows: [row("one", true, false)] }.json_text())
-    let found = (base: string) -> kept(base)?.rows()?.length ?? 0
+    let found = (base: string) -> (kept(base) catch null)?.rows()?.length ?? 0
     let same_trunk = {
         let _ = change(TOOL)
         found(first)
@@ -822,6 +824,11 @@ fn table_shared(at: string) -> string {
     let tool_moved = found(moved)
     let _ = change(NEW_TEST)
     "${same_trunk} ${tool_moved} ${found(first)}"
+}
+
+/// Why `said` was refused; empty where it was not.
+fn refusal_of<T>(said: Result<T, string>) -> string {
+    match said { .Ok(_) -> "", .Err(why) -> why }
 }
 
 /// How many tables are made at `at` by a library's landing and two of this tool alone after it, each with a clock past its limit, then
@@ -1109,6 +1116,20 @@ spec "a second landing of the same files beside the same trunk" {
     then "waits for the one that stands, and goes on once that is gone, however it went" { taken && refused && gone && mine }
 }
 
+spec "a proof whose last word is that the seed its compiler writes does not link" {
+    let left = Cell.new(0)
+    let leaves = () -> {
+        left.set(left.get() + 1)
+        ""
+    }
+    let unlinked = refusal_of(left_once("the seed does not link", leaves))
+    let none = left.get()
+    let holds = refusal_of(left_once("", leaves))
+    then "leaves nothing for a landing after it to take as proven, as one that holds does" {
+        same("${unlinked}, ${none}; ${holds}, ${left.get()}", "the seed does not link, 0; , 1")
+    }
+}
+
 spec "two landings whose trees are made of the same compiler" {
     let at = "${env("PWD") ?? "."}/build/land-apart/${now_ns()}"
     must(make_dirs(at))
@@ -1124,11 +1145,20 @@ spec "two landings whose trees are made of the same compiler" {
                     at,
                     "git checkout -q -B ${name} trunk && echo ${name} > note && git add . && git commit -q -m ${name}",
                 )
-                row_lock(at, base)
+                must(row_lock(at, base))
             },
         )
+    write_file("${at}/parts/p7.patch", "not of the commit")
+    let refused = [
+        refusal_of(land_kept(at, base)),
+        refusal_of(row_lock(at, base)),
+        still_told(commits_tree(at)),
+    ]
     must(removed_tree(at))
     then "hold a lock each, and the same tree's twice is one" { locks[0] == locks[2] && locks[0] != locks[1] }
+    then "are refused where a file stands beside the commit, by its name, since nothing they come to would be kept" {
+        refused.all(it.contains("nothing would be kept: parts/p7.patch."))
+    }
 }
 
 spec "a compiler another tree has proven meanwhile" {

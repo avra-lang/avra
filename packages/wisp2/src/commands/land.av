@@ -39,6 +39,7 @@ use commands.land_kept.{
     land_kept,
     proof_cleared,
     row_lock,
+    still_told,
 }
 use commands.land_looks.{
     by_package,
@@ -61,6 +62,7 @@ use commands.land_proof.{
     beside_line,
     judged_key_of,
     kept_line,
+    left_once,
     made_key_of,
     proof_half,
     proof_key_of,
@@ -99,7 +101,7 @@ use remote.asked.{RemoteAsked}
 use remote.dealing.{RemoteLine}
 use remote.github.{RemoteName}
 use remote.infra.{retries_word}
-use remote.known.{main_checkout, tree_stood_on}
+use remote.known.{commits_tree, main_checkout}
 use remote.landing_suites.{
     LandSuite,
     first_stands,
@@ -708,7 +710,7 @@ const LOOK_RUNNERS = 4
 fn looks_here() -> Result<string, string> {
     let lane = RemoteLane.here()?
     let main = main_checkout()?
-    let tree? = tree_stood_on(lane.root) else { fail "a look is kept by the files of a commit, and what stands here is none: commit it first" }
+    let tree = commits_tree(lane.root)?
     let tip = git_told(["rev-parse", "HEAD"])?
     let trunk = git_told(["rev-parse", "${TRUNK}^{commit}"])? == tip
     let looks = looks_at(main)
@@ -749,6 +751,7 @@ const PROOF_MINUTES = 60
 fn land_row(args: CliResult) -> Result<string, string> {
     let base = args.option("base")
     if base.is_empty() { fail "--row needs --base <the trunk commit judged against>" }
+    let _ = commits_tree(".")?
     let cap = cap_ms(args.option("cap"))?
     let budget = runner_budget(args.option("runners"))?
     // a line written wrong is known before anything runs
@@ -778,9 +781,9 @@ fn row_proven(
     laid: LineAhead?,
 ) -> Result<string, string> {
     let proof_at = LandProofAt {}
-    let kept = land_kept(".", WispCommit(base))
+    let kept = land_kept(".", WispCommit(base))?
     // a landing of the same two trees goes on from what the one that stands comes to; the lock is let go with this process
-    let lock = row_lock(".", WispCommit(base))
+    let lock = row_lock(".", WispCommit(base))?
     let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
     alone_at(
         lock,
@@ -829,11 +832,11 @@ fn row_proven(
     let beside = ahead_told(
         log,
         log.is_empty() || exists("${log}.exit"),
-        land_kept(".", from)?.rows(),
+        (land_kept(".", from) catch null)?.rows(),
         causes_between(".", from.of, "HEAD")?,
     )
     .Ok(
-        "${[suites.said, code_told(kept?.other_code()), kept?.widest_told() ?? "", beside].filter(!it.is_empty()).join("; ")}${again}",
+        "${[suites.said, code_told(kept.other_code()), kept.widest_told(), beside, still_told(commits_tree("."))].filter(!it.is_empty()).join("; ")}${again}",
     )
 }
 
@@ -849,6 +852,7 @@ fn suites_alone(asked: string, runners: string, minutes: string) -> Result<strin
     let cap = cap_ms(minutes)?
     let budget = runner_budget(runners)?
     let base = trunk_under(asked)?
+    let _ = commits_tree(".")?
     let lane = RemoteLane.here()?
     let suites = suites_judged(
         suites_owed(base)?,
@@ -931,7 +935,7 @@ fn suites_judged(
         looks: looks,
         most: across,
         ahead: ahead,
-        landed: land_kept(".", WispCommit(base))?.landed() ?? "",
+        landed: (land_kept(".", WispCommit(base)) catch null)?.landed() ?? "",
     }
     let working = spawn line_judged(line, across, taken, retries, own)
     let tasks = [spawn suite_run(name, line, taken, budget, retries, own, base, done, reports, wrong, expired) for name in names]
@@ -1130,14 +1134,14 @@ export fn seated_told(seated: int?, ended: bool) -> string {
 fn proof_run(
     tip: string,
     dry: bool,
-    kept: LandKept?,
+    kept: LandKept,
     refused: Cell<string>,
     ended: Cell<bool>,
     at: LandProofAt,
     begins: fn(),
 ) -> int {
     let proof = compiler_proof_run(tip, dry, kept, at, begins)
-    if kept != null { lock_let_go(kept!.proof_lock()) }
+    lock_let_go(kept.proof_lock())
     at.next.let_go(if proof is .Ok(_) { [at.kept.get(), at.empty.get()] } else { [] })
     if proof is .Err(why) { refused.set(why) }
     ended.set(true)
@@ -1163,30 +1167,26 @@ export fn known_first<K>(
 /// the packs of the trunk's compiler on the first. Sources proven
 /// before are not proven again while that still stands there, or the pool answers the very compiler it came to. `begins` is
 /// done as soon as the first ends well, which asks whether the seed it writes links too.
-fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt, begins: fn()) -> Result<
+fn compiler_proof_run(tip: string, dry: bool, kept: LandKept, at: LandProofAt, begins: fn()) -> Result<
     bool,
     string,
 > {
     let key = settled_key(tip)?
-    if kept != null { let _ = make_dirs(kept!.own) catch { fail "${kept!.own} could not be made" } }
+    let _ = make_dirs(kept.own) catch { fail "${kept.own} could not be made" }
     let known = () -> proof_before(
-        kept?.stored(),
-        kept?.llvm ?? "",
+        kept.stored(),
+        kept.llvm,
         (held) -> claimed(held, WispCommit(tip), dry),
         (held) -> answers_proven(held, key),
     )
     let before = known_first(
         known,
         (known) -> known.stands(),
-        () -> if kept != null {
-            alone_at(
-                kept!.proof_lock(),
-                "the same compiler is being proven for another tree; it is waited for, and what it comes to is taken",
-                TABLE_MOST_S,
-            )
-        } else {
-            .Ok(true)
-        },
+        () -> alone_at(
+            kept.proof_lock(),
+            "the same compiler is being proven for another tree; it is waited for, and what it comes to is taken",
+            TABLE_MOST_S,
+        ),
     )?
     if before.said() != "" { println("    the compiler's proof: ${before.said()}") }
     if before.stands() {
@@ -1237,14 +1237,12 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt, 
     if !unhanded.is_empty() && whole { fail unhanded }
     if !why.is_empty() { fail why }
     println("    ${half_told(KEPT_HALF, at.kept.get())}; ${half_told(EMPTY_HALF, at.empty.get())}")
-    let held = kept?.peaks_from(".") ?? ""
+    let held = kept.peaks_from(".")
     if !held.is_empty() { println("    the compiler's memory: ${held}") }
-    kept?.widest_from(".")
-    let unput = proof_left(kept, at, key, tip)
+    kept.widest_from(".")
+    kept.made_from(".")
     let seedless = handing.await catch _c -> unsaid_told(["the build over what is kept"])
-    kept?.made_from(".")
-    if !seedless.is_empty() { fail seedless }
-    if unput.is_empty() { .Ok(true) } else { .Err(unput) }
+    left_once(seedless, () -> proof_left(kept, at, key, tip))
 }
 
 /// How long the build over nothing leaves the choice of a runner to the one over what is kept, in milliseconds: that is the longer of the
@@ -1275,7 +1273,7 @@ export fn kind_told(called: string, on: string, swift: bool?) -> string {
 
 /// What a proof came to on the runners of `at` kept, and put: why it does not stand in the pool, empty where it does. The first is kept
 /// for what puts what it added there.
-fn proof_left(kept: LandKept?, at: LandProofAt, key: string, tip: string) -> string {
+fn proof_left(kept: LandKept, at: LandProofAt, key: string, tip: string) -> string {
     let on? = at.empty.get() else { return "" }
     let held = LandStore {
         tip: WispCommit(tip),
@@ -1284,9 +1282,9 @@ fn proof_left(kept: LandKept?, at: LandProofAt, key: string, tip: string) -> str
         llvm: (text_at(PROVEN_BY) ?? "").trim(),
         added: at.kept.get()?.of ?? "",
     }
-    kept?.stores(held)
+    kept.stores(held)
     let put = proven_put(held, key)
-    if held.sum.is_empty() && !put.sum.is_empty() { kept?.stores(held with { sum: put.sum }) }
+    if held.sum.is_empty() && !put.sum.is_empty() { kept.stores(held with { sum: put.sum }) }
     if put.sum.is_empty() { return put.wrong }
     if !put.wrong.is_empty() { println("    ${put.wrong}") }
     ""
