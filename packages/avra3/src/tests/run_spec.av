@@ -12,11 +12,9 @@ use @std.avra.package.{AvraPackage}
 use @std.engine.engine.{Engine, engine}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
-use @std.io.{make_dirs, removed_tree, this_process, write_text}
 use @std.link.{LinkKind}
 use @std.process.{Exit}
-use @std.test.{same}
-use @std.time.{now_ms}
+use @std.test.{case_dir, same, write_file}
 
 let _ = standing()
 
@@ -53,11 +51,10 @@ fn refused(words: List<string>) -> string {
 
 /// A package named `tag` standing at a fresh directory, its manifest and source each written below it: its root.
 fn laid(tag: string, manifest: string, source: string?) -> string {
-    let root = "/tmp/avra3-run-${tag}-${this_process()}-${now_ms()}"
-    let _ = make_dirs("${root}/src") catch ""
-    let _ = write_text("${root}/avra.toml", manifest) catch ""
+    let root = "${case_dir()}/${tag}"
+    write_file("${root}/avra.toml", manifest)
     let s? = source else { return root }
-    let _ = write_text("${root}/src/main.av", s) catch ""
+    write_file("${root}/src/main.av", s)
     root
 }
 
@@ -74,7 +71,7 @@ fn entry_at(root: string) -> string {
 fn unmade_beside_a_file() -> string {
     ctx engine = Engine.opened(memory_store(), definitions())
     let root = laid("nobuild", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", "let _v = 1\n")
-    let _ = write_text("${root}/build", "a file") catch ""
+    write_file("${root}/build", "a file")
     let std = standing().std
     let _ = placed(root, std) catch { return "unplaced" }
     ctx generating = runner(root, std)
@@ -116,7 +113,10 @@ spec "avra3 run — the program's exit and words" {
         )
     }
     then "the binary runs with the words after the path, its own exit mapped" {
-        same("${binary_ran("/bin/sh", ["-c", "exit 0"])} ${binary_ran("/bin/sh", ["-c", "exit 7"])} ${binary_ran("/bin/sh", ["-c", "exit $1", "sh", "42"])} ${binary_ran("/bin/sh", ["-c", "test -n \"$PATH\""])}", "0 7 42 0")
+        same(
+            "${binary_ran("/bin/sh", ["-c", "exit 0"])} ${binary_ran("/bin/sh", ["-c", "exit 7"])} ${binary_ran("/bin/sh", ["-c", "exit $1", "sh", "42"])} ${binary_ran("/bin/sh", ["-c", "test -n \"$PATH\""])}",
+            "0 7 42 0",
+        )
     }
     then "a signal ends it 2" {
         same("${binary_ran("/bin/sh", ["-c", "kill -TERM $$"])}", "2")
@@ -126,15 +126,17 @@ spec "avra3 run — the program's exit and words" {
 spec "avra3 run — the entry law" {
     then "a package naming `[bin] path` begins there, and one naming none begins at `src/main.av`" {
         ctx engine = Engine.opened(memory_store(), definitions())
-        let binned = laid("binned", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/app.av\"\n", "println(\"app\")\n")
-        let plain = laid("plain", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", "println(\"main\")\n")
+        let binned = laid(
+            "binned",
+            "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/app.av\"\n",
+            "println(\"app\")\n",
+        )
+        let plain = laid(
+            "plain",
+            "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
+            "println(\"main\")\n",
+        )
         let bare = laid("bare", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", null)
-        let a = entry_at(binned)
-        let b = entry_at(plain)
-        let c = entry_at(bare)
-        let _ = removed_tree(binned)
-        let _ = removed_tree(plain)
-        let _ = removed_tree(bare)
-        same("${a} ${b} ${c}", "src/app.av src/main.av refused")
+        same([binned, plain, bare].map(entry_at).join(" "), "src/app.av src/main.av refused")
     }
 }

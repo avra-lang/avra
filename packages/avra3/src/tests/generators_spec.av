@@ -31,22 +31,17 @@ use @std.avra.features.annotations.type_reach.{AvraTypeReach}
 use @std.avra.items.{AvraGeneratorCall, AvraPackageFile, AvraSourceFile, AvraSymbol, avra_head}
 use @std.avra.lifts.{AvraLift}
 use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
-use @std.io.{make_dirs, opened_for_append, read_text, removed_tree, this_process, write_text}
+use @std.io.{make_dirs, opened_for_append, read_text}
 use @std.process.{Exit, Output, ProcessError}
-use @std.test.{same}
-use @std.time.{now_ms}
-
-/// This run's own directory, removed after each case.
-once fn run_base() -> string { "/tmp/avra-tool-answers-${this_process()}-${now_ms()}" }
+use @std.test.{case_dir, same, write_file}
 
 /// The files a tool answers its ask `at` in, under this run's own directory, `made` written to the one its kind names —
 /// the refusal's where `refused`, else beside its runs where `runs`; none written where `made` is none.
 fn answered(at: int, made: string?, refused: bool, runs: bool = true) -> AvraToolAnswer {
-    let _ = make_dirs(run_base())
-    let f = tool_answer(run_base(), at)
+    let f = tool_answer(case_dir(), at)
     let text? = made else { return f }
-    if !refused && runs { let _ = write_text(f.runs, "[]") }
-    let _ = write_text(if refused { f.refused } else { f.made }, text)
+    if !refused && runs { write_file(f.runs, "[]") }
+    write_file(if refused { f.refused } else { f.made }, text)
     f
 }
 
@@ -54,7 +49,6 @@ fn answered(at: int, made: string?, refused: bool, runs: bool = true) -> AvraToo
 /// where `runs`.
 fn read_back(text: string, refused: bool, runs: bool = true) -> AvraGenerated {
     let got = answered(0, text, refused, runs).read()
-    let _ = removed_tree(run_base())
     got ?? AvraGenerated.Unrun
 }
 
@@ -65,7 +59,12 @@ spec "generators — a tool's environment" {
     then "a tool is built over its maker's std root, never one guessed from where the tool stands" {
         same(tool_env("/a/.avra-cache/tool/T", "/the/std").get(STD_ROOT) ?? "unset", "/the/std")
     }
-    then "a tool's directory says the package it is made for, and any other none" { same("${tool_package(tool_dir("/a/p", "m", "s")) ?? "none"} ${tool_package("/a/p") ?? "none"}", "/a/p none") }
+    then "a tool's directory says the package it is made for, and any other none" {
+        same(
+            "${tool_package(tool_dir("/a/p", "m", "s")) ?? "none"} ${tool_package("/a/p") ?? "none"}",
+            "/a/p none",
+        )
+    }
     then "a tool stands where its manifest and program say, whichever compiler builds it" {
         let one = tool_dir("/p", "manifest", "program")
         same(
@@ -74,7 +73,11 @@ spec "generators — a tool's environment" {
         )
     }
     then "a tool of consts stands where its program says, whatever consts it holds, and its tests' stands apart" {
-        let dir = (own: string, asks: List<AvraGeneratorAsk>) -> match (ToolMaker { root: "/p", own: own, std: "/the/std" })
+        let dir = (own: string, asks: List<AvraGeneratorAsk>) -> match (ToolMaker {
+            root: "/p",
+            own: own,
+            std: "/the/std",
+        })
             .planned(ToolAsks { asks: asks.take(1), known: asks }) {
             .Ok(t) -> t.dir,
             .Err(_) -> "none",
@@ -83,10 +86,13 @@ spec "generators — a tool's environment" {
         let two = dir("app", [const_ask("A"), const_ask("B")])
         let other = dir("beside", [const_ask("A")])
         let tested = dir("app", [const_ask("A", "src/tests/a.av")])
-        same("${one.starts_with("/p/.avra-cache/tool/tool-")} ${one == two} ${one == other} ${one == tested} ${other == tested}", "true true false false false")
+        same(
+            "${one.starts_with("/p/.avra-cache/tool/tool-")} ${one == two} ${one == other} ${one == tested} ${other == tested}",
+            "true true false false false",
+        )
     }
     then "a tool one process has is no other's until its turn ends" {
-        let dir = "${run_base()}/turn"
+        let dir = "${case_dir()}/turn"
         let turn = match turn_at(dir) { .Ok(t) -> t, .Err(why) -> { return same(why, "a turn") } }
         let other = match opened_for_append(turn.lock.path) {
             .Ok(f) -> f,
@@ -96,7 +102,6 @@ spec "generators — a tool's environment" {
         turn.ended()
         let free = other.locked() catch false
         let _ = other.closed()
-        let _ = removed_tree(run_base())
         same("${held} ${free}", "false true")
     }
     then "what its answers rest on is told by code, never by the compiler's bytes" { same("${answering("the print").contains("the print")}", "false") }
@@ -111,18 +116,20 @@ spec "generators — what a tool answers" {
     }
     then "what a generator refused is its failure" { same(read_back("no module", true).failure() ?? "made", "no module") }
     then "what a generator made without its runs is stopped, never read from its text, so it is asked again" {
-        same(if read_back("export type X = { k: int }", false, false).stopped() { "stopped" } else { "kept" }, "stopped")
+        same(
+            if read_back("export type X = { k: int }", false, false).stopped() { "stopped" } else { "kept" },
+            "stopped",
+        )
     }
 }
 
 /// The names a tool is read to say it was asked for, where it wrote `told` of them; "untold" where it wrote nothing.
 fn asked_back(told: string?) -> string {
     let f = answered(0, "export type X = {}", false)
-    if told != null { let _ = write_text(f.asked(), told!) }
+    if told != null { write_file(f.asked(), told!) }
     let got = f.answered()
     f.cleared()
     let left = f.answered() != null || read_text(f.asked()) is .Ok
-    let _ = removed_tree(run_base())
     "${if got?.asked == null { "untold" } else { "[${got!.asked!.join(" ")}]" }}${if left { " left" } else { "" }}"
 }
 
@@ -168,7 +175,6 @@ fn ran_answers(ran: Result<Output, ProcessError>, made: List<string?>) -> List<A
         ran,
         [answered(i, m, false) for i, m in made],
     )
-    let _ = removed_tree(run_base())
     answers.map(it.made)
 }
 
@@ -179,7 +185,11 @@ fn ran_shown(ran: Result<Output, ProcessError>, made: List<string?>) -> string {
 
 /// `ran_answers`, each shown as what it made, or how it ended.
 fn ended_shown(ran: Result<Output, ProcessError>, made: List<string?>) -> string {
-    ran_answers(ran, made).map((m) -> if m.overrun() != null { "over" } else if m.stopped() { "stopped" } else { m.texts().join("") }).join(" | ")
+    ran_answers(ran, made)
+        .map(
+            (m) -> if m.overrun() != null { "over" } else if m.stopped() { "stopped" } else { m.texts().join("") },
+        )
+        .join(" | ")
 }
 
 /// A run that stopped at its second ask, a stack overflowed.
@@ -214,15 +224,26 @@ spec "generators — a tool's run" {
         same(ran_shown(multi, ["A", null, null]), "A | `@b` did not run: a line\nanother line")
     }
     then "a run its host stopped for the processor time it spent is over its budget at the ask it was at" {
-        let spent = .Err(ProcessError.Failed(Exit.Signal(24, false), Output { stdout: "", stderr: "", truncated: false }))
-        same("${ended_shown(spent, [null, null, null])} / ${ended_shown(spent, ["A", null, null])}", "over / A | over")
+        let spent = .Err(
+            ProcessError
+                .Failed(Exit.Signal(24, false), Output { stdout: "", stderr: "", truncated: false }),
+        )
+        same(
+            "${ended_shown(spent, [null, null, null])} / ${ended_shown(spent, ["A", null, null])}",
+            "over / A | over",
+        )
     }
     then "a run that waited to the end is no budget passed: asked again from where it was, or stopped where it answered nothing" {
-        let late = .Err(ProcessError.TimedOut(600000, Output { stdout: "", stderr: "", truncated: false }))
-        same("${ended_shown(late, [null, null, null])} / ${ended_shown(late, ["A", null, null])} / ${ended_shown(late, ["A", "B", "C"])}", "stopped / A / A | B | C")
+        let late = .Err(
+            ProcessError.TimedOut(600000, Output { stdout: "", stderr: "", truncated: false }),
+        )
+        same(
+            "${ended_shown(late, [null, null, null])} / ${ended_shown(late, ["A", null, null])} / ${ended_shown(late, ["A", "B", "C"])}",
+            "stopped / A / A | B | C",
+        )
     }
     then "a tool is started on its asks as they are worded, again from the ask after the last it answered, and never on one whose generator spent its budget" {
-        let dir = "${run_base()}/asked"
+        let dir = "${case_dir()}/asked"
         let started: Cell<List<string>> = Cell.new([])
         let spent: Cell<Map<string, bool>> = Cell.new({generator_told(ask_of("spent")): true})
         let out = asks_answered(
@@ -235,7 +256,7 @@ spec "generators — a tool's run" {
                 waited: (_run) -> {
                     let asked = read_text("${dir}/asks") catch "none"
                     started.push(asked)
-                    let _ = write_text(tool_answer(dir, 0).refused, "no ${asked.split(" ")[0]}")
+                    write_file(tool_answer(dir, 0).refused, "no ${asked.split(" ")[0]}")
                     .Err(
                         ProcessError
                             .TimedOut(600000, Output { stdout: "", stderr: "", truncated: false }),
@@ -243,7 +264,6 @@ spec "generators — a tool's run" {
                 },
             },
         )
-        let _ = removed_tree(run_base())
         same(
             "${started.get().join(" | ")}: ${out.map(it.made).map((m) -> if m.overrun() != null { "over" } else { m.failure() ?? "" }).join(", ")}",
             "a | b c | c: no a, over, no b, no c",
@@ -254,7 +274,7 @@ spec "generators — a tool's run" {
         let starts = Cell.new(0)
         let run = ToolRun {
             binary: "/no/tool",
-            dir: "${run_base()}/spent",
+            dir: "${case_dir()}/spent",
             spent: maker.spent,
             worded: (_left) -> "",
             waited: (_run) -> {
@@ -270,7 +290,6 @@ spec "generators — a tool's run" {
         }
         let first = asks_answered([ask_of("a"), ask_of("a") with { site: "type U = {}" }], run)
         let second = asks_answered([ask_of("a")], run)
-        let _ = removed_tree(run_base())
         same("${first.concat(second).all(it.made.overrun() != null)} ${starts.get()}", "true 1")
     }
     then "the ask a run stopped at is stopped, never failed: a fault of the run, so never kept" {
@@ -286,29 +305,27 @@ spec "generators — a tool's run" {
 /// What a tool's build answers that said "the linker died", where it told the refusal "refused here" of the tool's
 /// source where `refused`: its kind, then its words.
 fn unbuilt_shown(refused: bool) -> string {
-    let dir = "${run_base()}/unbuilt"
+    let dir = "${case_dir()}/unbuilt"
     let _ = make_dirs(dir) catch ""
     let refusal = refusal_cleared(dir)
-    if refused { let _ = write_text(refusal, "refused here") catch "" }
+    if refused { write_file(refusal, "refused here") }
     let answer = unbuilt(refusal, "the linker died", (w) -> w)
-    let _ = removed_tree(run_base())
     let kind = if answer.stopped() { "stopped" } else { "failed" }
     "${kind}: ${answer.failure() ?? ""}"
 }
 
 /// How a tool is asked for of its compiler: the command, then the kind of image its words ask.
 fn tool_asked_for() -> string {
-    let plan = ToolMaker { root: run_base(), own: "@q.gen", std: "/the/std" }
+    let plan = ToolMaker { root: case_dir(), own: "@q.gen", std: "/the/std" }
         .written(
             ToolOwed {
-                dir: "${run_base()}/tool",
+                dir: "${case_dir()}/tool",
                 manifest: "",
                 program: "",
                 named: "gen",
                 settling: false,
             },
         )
-    let _ = removed_tree(run_base())
     let asked? = plan.command() else { return "not asked for" }
     "${asked.args[0]} ${kind_name(asked.args.drop(1))}"
 }
@@ -343,14 +360,13 @@ spec "generators — a tool whose build ended short" {
 
 spec "generators — a run that cannot make its tool" {
     then "a tool directory that cannot be written stops every ask alike, once, its batch never split" {
-        let root = "${run_base()}-file"
-        let _ = write_text(root, "not a directory")
+        let root = "${case_dir()}/file"
+        write_file(root, "not a directory")
         let asks = [ask_of("a"), ask_of("b"), ask_of("c"), ask_of("d")]
         let said = ToolMaker { root: root, own: "@q.gen", std: "/the/std" }
             .made(asks, asks)
             .map((m) -> m.made.failure() ?? "made")
             .distinct()
-        let _ = removed_tree(root)
         same("${said.length} ${said.all(it.contains("cannot be written"))}", "1 true")
     }
     then "a generator whose package is gone or fn renamed is refused for the generator, not its item" {

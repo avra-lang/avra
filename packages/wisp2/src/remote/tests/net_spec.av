@@ -1,9 +1,9 @@
 // A driver's reaper ends only the proxy processes it started: it checks a recorded pid's start time and command before
 // signalling it, and a proxy removes its records when it ends.
-use @std.io.{env, make_dirs, removed_tree, write_text}
+use @std.io.{env, make_dirs, removed_tree}
 use @std.path.{joined_path}
 use @std.process.{cmd, tool_at}
-use @std.test.{AWAITED, same}
+use @std.test.{AWAITED, same, write_file}
 use remote.net.{
     clients_ended_script,
     lock_drop_script,
@@ -33,7 +33,7 @@ fn sh(script: string) -> string {
 spec "a driver's reaper checks a proxy's identity before it kills" {
     then "a legacy record naming a live unrelated process is left alive" {
         let at = bench("stale")
-        let _ = write_text(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
+        write_file(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
         let out = sh(
             "sleep 1000 >/dev/null 2>&1 & p=\$!; printf '%s\\n' \"\$p\" > '${at}/proxies'; /bin/sh '${at}/reaper.sh'; kill -0 \$p 2>/dev/null && echo alive || echo dead; kill \$p 2>/dev/null || true; wait \$p 2>/dev/null || true",
         )
@@ -42,7 +42,7 @@ spec "a driver's reaper checks a proxy's identity before it kills" {
     then "a record naming a live process with the wrong start time is left alive" {
         let at = bench("other-start")
         let _ = make_dirs(joined_path(at, "proxies"))
-        let _ = write_text(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
+        write_file(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
         let out = sh(
             "sleep 1000 >/dev/null 2>&1 & p=\$!; awaited 'the sleeper' \"runs_as \$p sleep\"; c=\$(ps -o command= -p \$p); printf '%s\\n%s\\n%s\\n' \"\$p\" 'Thu Jan  1 00:00:00 1970' \"\$c\" > '${at}/proxies/'\$p.dumb; /bin/sh '${at}/reaper.sh'; kill -0 \$p 2>/dev/null && echo alive || echo dead; kill \$p 2>/dev/null || true; wait \$p 2>/dev/null || true",
         )
@@ -51,7 +51,7 @@ spec "a driver's reaper checks a proxy's identity before it kills" {
     then "a live process whose start time matches but whose command does not is left alive" {
         let at = bench("other-command")
         let _ = make_dirs(joined_path(at, "proxies"))
-        let _ = write_text(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
+        write_file(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
         let out = sh(
             "sleep 1000 >/dev/null 2>&1 & p=\$!; s=\$(ps -o lstart= -p \$p); printf '%s\\n%s\\n%s\\n' \"\$p\" \"\$s\" 'dumbpipe connect elsewhere' > '${at}/proxies/'\$p.dumb; /bin/sh '${at}/reaper.sh'; kill -0 \$p 2>/dev/null && echo alive || echo dead; kill \$p 2>/dev/null || true; wait \$p 2>/dev/null || true",
         )
@@ -60,7 +60,7 @@ spec "a driver's reaper checks a proxy's identity before it kills" {
     then "a recorded pid whose start time and command still match is killed" {
         let at = bench("ours")
         let _ = make_dirs(joined_path(at, "proxies"))
-        let _ = write_text(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
+        write_file(joined_path(at, "reaper.sh"), reaper_script(at, 2147483647))
         let out = sh(
             "sleep 1000 >/dev/null 2>&1 & p=\$!; awaited 'the sleeper' \"runs_as \$p sleep\"; s=\$(ps -o lstart= -p \$p); c=\$(ps -o command= -p \$p); printf '%s\\n%s\\n%s\\n' \"\$p\" \"\$s\" \"\$c\" > '${at}/proxies/'\$p.dumb; /bin/sh '${at}/reaper.sh'; wait \$p 2>/dev/null; [ \$? -gt 128 ] && echo killed || echo 'ran to its end'",
         )
@@ -71,9 +71,9 @@ spec "a driver's reaper checks a proxy's identity before it kills" {
 spec "a proxy keeps its records only while it runs" {
     then "both proxy records exist while dumbpipe runs and are pruned when it ends" {
         let at = bench("prune")
-        let _ = write_text(joined_path(at, "pipe.sh"), pipe_script(at))
+        write_file(joined_path(at, "pipe.sh"), pipe_script(at))
         let _ = make_dirs(joined_path(at, "bin"))
-        let _ = write_text(
+        write_file(
             joined_path(at, "bin/dumbpipe"),
             "#!/bin/sh\n${AWAITED}awaited 'the scene to look' \"[ -e '${at}/looked' ]\"\n",
         )
@@ -116,8 +116,8 @@ spec "a pipe's watchdog sees a long ControlPath master through ps -ww" {
     then "a long socket path's live master keeps the pipe alive, and its end ends the pipe after the grace" {
         let at = bench("long-master")
         let _ = make_dirs(joined_path(at, "bin"))
-        let _ = write_text(joined_path(at, "bin/dumbpipe"), "#!/bin/bash\nsleep 1000\n")
-        let _ = write_text(joined_path(at, "pipe.sh"), pipe_script(at))
+        write_file(joined_path(at, "bin/dumbpipe"), "#!/bin/bash\nsleep 1000\n")
+        write_file(joined_path(at, "pipe.sh"), pipe_script(at))
         let out = sh(
             "chmod +x '${at}/bin/dumbpipe'; sock=\"${at}/\$(printf 'a%.0s' {1..120}).sock\"; export sock; ( bash -c \"exec -a 'ssh: \$sock [mux]' sleep 1000\" & echo \$! > '${at}/master.pid' ); awaited 'the master' \"runs_as \$(cat '${at}/master.pid') 'ssh: '\"; PATH='${at}/bin':\$PATH sh -c 'bash \"${at}/pipe.sh\" endpoint \"\$sock\" >/dev/null 2>&1 & echo \$! > \"${at}/pipe.pid\"'; sleep 4; p=\$(cat '${at}/pipe.pid'); if kill -0 \$p 2>/dev/null; then a=alive; else a=dead; fi; kill \$(cat '${at}/master.pid') 2>/dev/null; awaited 'the end of the pipe' \"! kill -0 \$p 2>/dev/null\"; if kill -0 \$p 2>/dev/null; then b=alive; else b=dead; fi; kill \$p 2>/dev/null; echo \"\$a \$b\"",
         )
@@ -130,8 +130,8 @@ spec "a build lock many ask for at once" {
         let at = bench("lock")
         let lock = joined_path(at, "k.lock")
         let slow = "ps() { sleep 0.3; command ps \"\$@\"; }\n"
-        let _ = write_text(joined_path(at, "take.sh"), "${slow}${lock_take_script(lock, 600)}")
-        let _ = write_text(joined_path(at, "drop.sh"), lock_drop_script(lock))
+        write_file(joined_path(at, "take.sh"), "${slow}${lock_take_script(lock, 600)}")
+        write_file(joined_path(at, "drop.sh"), lock_drop_script(lock))
         let line = "cd '${at}'; for i in 1 2 3 4 5 6 7 8; do sh take.sh > said.\$i & done; wait; cat said.* | sort | uniq -c | tr -s ' '; sed -n 1p k.lock/owner | grep -qx \$\$ && echo owned; sh drop.sh; [ -d k.lock ] || echo dropped; sh take.sh"
         then "is taken for one of them, who is its owner and lets it go" {
             same(sh(line).trim(), "7 no\n 1 yes\nowned\ndropped\nyes")
@@ -140,9 +140,8 @@ spec "a build lock many ask for at once" {
     given "a lock whose owner is gone, asked for by eight at once" {
         let at = bench("lock-dead")
         let lock = joined_path(at, "k.lock")
-        let _ = make_dirs(lock)
-        let _ = write_text(joined_path(lock, "owner"), "999999\nThu Jan  1 00:00:00 1970\nwisp2\n")
-        let _ = write_text(joined_path(at, "take.sh"), lock_take_script(lock, 600))
+        write_file(joined_path(lock, "owner"), "999999\nThu Jan  1 00:00:00 1970\nwisp2\n")
+        write_file(joined_path(at, "take.sh"), lock_take_script(lock, 600))
         let line = "cd '${at}'; for i in 1 2 3 4 5 6 7 8; do sh take.sh > said.\$i & done; wait; cat said.* | sort | uniq -c | tr -s ' '"
         then "is taken over by one of them" { same(sh(line).trim(), "7 no\n 1 yes") }
     }
@@ -151,7 +150,7 @@ spec "a build lock many ask for at once" {
 spec "a cancel ends the clients of its own lane" {
     given "a client of the lane, one of another, and one whose process is no more the one recorded" {
         let at = bench("clients")
-        let _ = write_text(joined_path(at, "end.sh"), clients_ended_script(at))
+        write_file(joined_path(at, "end.sh"), clients_ended_script(at))
         let row = "row() { mkdir -p \$1; echo \$2 > \$1/lane; { echo \$3; ps -ww -o lstart= -p \$3 | sed 's/ *\$//'; ps -ww -o command= -p \$3 | sed 's/ *\$//'; } > \$1/driver; }"
         let line = "cd '${at}'; ${row}; sleep 1000 > /dev/null 2>&1 & a=\$!; sleep 1001 > /dev/null 2>&1 & b=\$!; sleep 1002 > /dev/null 2>&1 & c=\$!; for p in \$a \$b \$c; do awaited 'a client' \"runs_as \$p sleep\"; done; row 1-\$a mine \$a; row 2-\$b other \$b; row 3-\$c mine \$c; { echo \$c; echo 'Thu Jan  1 00:00:00 1970'; echo wisp2; } > 3-\$c/driver; bash end.sh mine; wait \$a; echo \$?; kill -0 \$b && echo other stands; kill -0 \$c && echo unlike stands; kill \$b \$c"
         then "ends the first alone, and says so" {

@@ -3,6 +3,7 @@
 // as two names (the stash joined on `\n`), `make_dirs("")` spoke of a
 // name too long, and `env("PATH=")` answered PATH's value because the
 // C library reads a name up to its `=`.
+use @std.test.{case_dir, write_file}
 use @std.text.{from_codepoint}
 use @std.io.{
     IoError,
@@ -23,21 +24,8 @@ use @std.io.{
     stamp,
 }
 
-/// The scratch directory for the adversarial set, made.
-fn pit() -> string {
-    let dir = "${env_or("TMPDIR", "/tmp")}/avra-io-adversarial"
-    let _ = make_dirs(dir)
-    dir
-}
-
-/// A path under the pit with nothing standing at it — a directory
-/// left by an earlier run is emptied first.
-fn cleared(name: string) -> string {
-    let p = "${pit()}/${name}"
-    for n in list_dir(p) catch [] { let _ = remove("${p}/${n}") }
-    let _ = remove(p)
-    p
-}
+/// A path in the folder of its case, with nothing standing at it.
+fn fresh(name: string) -> string { "${case_dir()}/${name}" }
 
 fn said(r: Result<string, IoError>) -> string {
     match r { .Ok(t) -> "ok:${t}", .Err(e) -> e.describe().message }
@@ -95,7 +83,7 @@ spec "std/io — adversarial" {
             is_dir(".") && is_dir("..")
         }
         then "doubled and trailing slashes are the host's business — the path answers as written" {
-            let d = cleared("slashes")
+            let d = fresh("slashes")
             said(make_dirs("${d}//a/")) == "ok:${d}//a/" && is_dir("${d}/a")
         }
         then "a device reads as empty text and stands as Other" {
@@ -103,28 +91,26 @@ spec "std/io — adversarial" {
             said(read_text("/dev/null")) == "ok:" && other
         }
         then "a name too long is the host's refusal, in its words" {
-            let p = "${pit()}/${many(300)}"
+            let p = "${case_dir()}/${many(300)}"
             said(write_text(p, "x")) == "`${p}`: File name too long"
         }
     }
     given "the shared scratch — one landing, taken once" {
         then "a failed read between two reads leaves each its own text" {
-            let p = cleared("kept.txt")
-            let _ = write_text(p, "kept")
+            let p = fresh("kept.txt")
+            write_file(p, "kept")
             said(read_text(p)) == "ok:kept" &&
-                said(read_text("${pit()}/absent")) != "ok:kept" &&
+                said(read_text("${case_dir()}/absent")) != "ok:kept" &&
                 said(read_text(p)) == "ok:kept"
         }
         then "a filename holding a newline lists as ONE name" {
-            let d = cleared("newline")
-            let _ = make_dirs(d)
-            let _ = write_text("${d}/a\nb", "x")
+            let d = fresh("newline")
+            write_file("${d}/a\nb", "x")
             names(list_dir(d)) == "a\nb"
         }
         then "a listing and a read interleave without crossing" {
-            let d = cleared("cross")
-            let _ = make_dirs(d)
-            let _ = write_text("${d}/one", "1")
+            let d = fresh("cross")
+            write_file("${d}/one", "1")
             let r = read_text("${d}/one")
             let l = list_dir(d)
             said(r) == "ok:1" && names(l) == "one"
@@ -132,14 +118,14 @@ spec "std/io — adversarial" {
     }
     given "bytes that are not letters" {
         then "a text holding a NUL round-trips whole — the write reads the header's length, not strlen" {
-            let p = cleared("nul.bin")
+            let p = fresh("nul.bin")
             let payload = "ab${from_codepoint(0)}cd"
-            let _ = write_text(p, payload)
+            write_file(p, payload)
             text_at(p)?.length == 5 && payload.length == 5
         }
         then "the byte survives in the middle, not just the count" {
-            let p = cleared("nul2.bin")
-            let _ = write_text(p, "x${from_codepoint(0)}y")
+            let p = fresh("nul2.bin")
+            write_file(p, "x${from_codepoint(0)}y")
             let back? = text_at(p) else { return false }
             back.length == 3 &&
                 back.char_code(0) == 120 &&
@@ -149,18 +135,18 @@ spec "std/io — adversarial" {
     }
     given "the descriptor loops — past one chunk, and bytes that are not text" {
         then "a file past ONE read lands whole — the loop takes each landing before asking again" {
-            let p = cleared("wide.txt")
+            let p = fresh("wide.txt")
             let payload = ["0123456789" for i in 0..300000].join("")
-            let _ = write_text(p, payload)
+            write_file(p, payload)
             text_at(p)?.length == 3000000 && payload.length == 3000000
         }
         then "an empty file round-trips — the write pours nothing and the read takes the empty box" {
-            let p = cleared("hollow.txt")
-            let _ = write_text(p, "")
+            let p = fresh("hollow.txt")
+            write_file(p, "")
             said(read_text(p)) == "ok:"
         }
         then "bytes that are not UTF-8 are refused as text, and the refusal names the OFFSET" {
-            let p = cleared("raw.bin")
+            let p = fresh("raw.bin")
             let _ = write_bytes(p, [97, 98, 255, 99, 100].bytes()!)
             match read_text(p) {
                 .Ok(_) -> false,
@@ -168,7 +154,7 @@ spec "std/io — adversarial" {
             }
         }
         then "and it says so in words a reader can act on" {
-            let p = cleared("raw2.bin")
+            let p = fresh("raw2.bin")
             let _ = write_bytes(p, [255].bytes()!)
             said(read_text(p)) == "`${p}` is not UTF-8 — byte 0"
         }
@@ -178,7 +164,7 @@ spec "std/io — adversarial" {
             // an empty file, refuse it, or write no file at all for an
             // empty box. All three are the same mistake — spending the
             // empty value on "nothing here".
-            let p = cleared("hollow.bin")
+            let p = fresh("hollow.bin")
             let _ = write_bytes(p, "".bytes())
             (read_bytes(p) catch "x".bytes()).length == 0 && exists(p)
         }
@@ -187,20 +173,20 @@ spec "std/io — adversarial" {
             // as a question; a NUL is VALID UTF-8, so it crosses both
             // doors and is where a length-carrying box and a
             // C-terminated one part company.
-            let p = cleared("holed.bin")
+            let p = fresh("holed.bin")
             let _ = write_bytes(p, [97, 0, 98].bytes()!)
             let back = read_bytes(p) catch "".bytes()
             back.length == 3 && back.at(1) == 0 && text_at(p)?.length == 3
         }
         then "the same bytes read back WHOLE through the lossless door" {
-            let p = cleared("raw3.bin")
+            let p = fresh("raw3.bin")
             let raw = [97, 98, 255, 99, 100].bytes()!
             let _ = write_bytes(p, raw)
             (read_bytes(p) catch "".bytes()).length == 5 &&
                 (read_bytes(p) catch "".bytes()).at(2) == 255
         }
         then "a write that cannot open its temp leaves NOTHING beside the target" {
-            let d = cleared("nowhere")
+            let d = fresh("nowhere")
             let _ = make_dirs(d)
             // the parent of the target does not exist, so the temp
             // never opens — and no half-written sibling is left
@@ -208,9 +194,9 @@ spec "std/io — adversarial" {
             names(list_dir(d)) == "" && r is .Err
         }
         then "a write over a standing file replaces it whole, never appends" {
-            let p = cleared("replaced.txt")
-            let _ = write_text(p, "a much longer first version")
-            let _ = write_text(p, "short")
+            let p = fresh("replaced.txt")
+            write_file(p, "a much longer first version")
+            write_file(p, "short")
             said(read_text(p)) == "ok:short"
         }
     }
@@ -219,8 +205,8 @@ spec "std/io — adversarial" {
         // `/../../etc/passwd` read a 5-byte file and `exists` answered
         // true, on BOTH engines. Agreement, not correctness.
         then "every verb that takes a path refuses one, in the law's own words" {
-            let p = "${pit()}/a${from_codepoint(0)}/../../etc/passwd"
-            let law = "a path holding a NUL is two paths — the host reads to byte ${pit().length + 2} and no further"
+            let p = "${case_dir()}/a${from_codepoint(0)}/../../etc/passwd"
+            let law = "a path holding a NUL is two paths — the host reads to byte ${case_dir().length + 2} and no further"
             said(read_text(p)) == law &&
                 said(write_text(p, "x")) == law &&
                 said(make_dirs(p)) == law &&
@@ -229,7 +215,7 @@ spec "std/io — adversarial" {
                 stands(kind_of(p)) == law
         }
         then "the asking verbs answer false rather than the truth about a shorter path" {
-            let p = "${pit()}/a${from_codepoint(0)}bcd"
+            let p = "${case_dir()}/a${from_codepoint(0)}bcd"
             !exists(p) && !is_dir(p)
         }
         then "the refusal carries the NUL's own offset" {
@@ -239,8 +225,8 @@ spec "std/io — adversarial" {
             }
         }
         then "a path with no NUL is untouched by the door" {
-            let p = cleared("plain.txt")
-            let _ = write_text(p, "fine")
+            let p = fresh("plain.txt")
+            write_file(p, "fine")
             said(read_text(p)) == "ok:fine"
         }
     }
@@ -266,14 +252,13 @@ spec "std/io — adversarial" {
     }
     given "crossings" {
         then "a refusal propagates through `?` in a Result fn, its variant intact" {
-            match first("${pit()}/never-there") { .Ok(_) -> false, .Err(e) -> e is .NotFound }
+            match first("${case_dir()}/never-there") { .Ok(_) -> false, .Err(e) -> e is .NotFound }
         }
         then "two hundred files written in a loop are listed in byte order" {
-            let d = cleared("two-hundred")
-            let _ = make_dirs(d)
+            let d = fresh("two-hundred")
             mut i = 0
             while i < 200 {
-                let _ = write_text("${d}/f${i + 100}", "${i}")
+                write_file("${d}/f${i + 100}", "${i}")
                 i = i + 1
             }
             let xs = list_dir(d) catch []
@@ -283,12 +268,12 @@ spec "std/io — adversarial" {
                 said(read_text("${d}/f299")) == "ok:199"
         }
         then "a deferred cleanup runs after the frame's own read" {
-            let p = cleared("deferred.txt")
-            let _ = write_text(p, "there")
+            let p = fresh("deferred.txt")
+            write_file(p, "there")
             peek(p) == "there" && !exists(p)
         }
         then "the refusal's payload is the path, read by a nested match" {
-            let p = "${pit()}/payload"
+            let p = "${case_dir()}/payload"
             match read_text(p) {
                 .Ok(_) -> false,
                 .Err(e) -> match e { .NotFound(at) -> at == p, rest -> false },
@@ -300,10 +285,10 @@ spec "std/io — adversarial" {
 spec "io/stamp" {
     given "a path" {
         then "nothing standing there has no stamp" {
-            stamp("${pit()}/never-made") == null
+            stamp("${case_dir()}/never-made") == null
         }
         then "a directory made this second has none — two changes can wear one time" {
-            let d = cleared("stamp_dir")
+            let d = fresh("stamp_dir")
             let _ = make_dirs(d)
             stamp(d) == null
         }
@@ -315,8 +300,8 @@ spec "io/stamp" {
             stamp("/etc/hosts${from_codepoint(0)}x") == null
         }
         then "a file written this second has none — two writes can wear one time" {
-            let p = "${cleared("stamp")}/now"
-            let _ = write_text(p, "x")
+            let p = "${fresh("stamp")}/now"
+            write_file(p, "x")
             stamp(p) == null
         }
         then "a file that has stood is stamped, and the same twice" {

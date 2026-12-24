@@ -2,9 +2,9 @@
 // them has no value, how many tools stand, and two programs asked at once.
 use generators.{STD_ROOT}
 use tested.{standing}
-use @std.io.{list_dir, make_dirs, removed_tree, this_process, write_text}
+use @std.io.{list_dir, this_process}
 use @std.process.{Command, Outcome, cmd, inherited, parallel, tool_at}
-use @std.test.{same}
+use @std.test.{in_folder, same, write_file}
 use @std.time.{now_ms}
 
 let _ = standing()
@@ -41,17 +41,16 @@ type Stood = { root: string, name: string }
 /// One named `name` whose file is `text`, written beneath `base`.
 fn stood(base: string, name: string, text: string) -> Stood {
     let s = Stood { root: "${base}/${name}", name: name }
-    let _ = make_dirs("${s.root}/src") catch ""
-    let _ = write_text(
+    write_file(
         "${s.root}/avra.toml",
         "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"${name}\"\npath = \"src/main.av\"\n",
-    ) catch ""
+    )
     s.written(text)
     s
 }
 
 impl Stood {
-    fn written(text: string) { let _ = write_text("${self.root}/src/main.av", text) catch "" }
+    fn written(text: string) { write_file("${self.root}/src/main.av", text) }
 
     /// The compiler asked to `verb` it.
     fn asked(verb: string) -> Command { cmd(tool_at("avra3", standing().compiler), [verb, self.root]) with { env: inherited().with_var(STD_ROOT, standing().std) } }
@@ -68,29 +67,24 @@ impl Stood {
 
 /// What `c` prints; or how it failed.
 fn told(c: Command) -> string {
-    match c.outcome() {
-        .Ok(o) -> shown(o),
-        .Err(e) -> "failed: ${e.describe().message}",
-    }
+    match c.outcome() { .Ok(o) -> shown(o), .Err(e) -> "failed: ${e.describe().message}" }
 }
 
 fn shown(o: Outcome) -> string { if o.exit is .Clean { o.out.stdout.trim() } else { "failed: ${o.out.stdout}${o.out.stderr}" } }
 
 /// Which consts of the program the check that said `said` refuses.
-fn refused_in(said: string) -> string { (1..MANY + 1).map((i) -> "C${i}").concat(["LAST"]).filter((n) -> said.contains("`${n}`")).join(" ") }
-
-/// What `act` says of a place of its own; nothing left of it after.
-fn placed<T>(act: fn(string) -> T) -> T {
-    let base = "/tmp/avra3-consts-tool-${this_process()}-${now_ms()}"
-    let said = act(base)
-    let _ = removed_tree(base)
-    said
+fn refused_in(said: string) -> string {
+    (1..MANY + 1)
+        .map((i) -> "C${i}")
+        .concat(["LAST"])
+        .filter((n) -> said.contains("`${n}`"))
+        .join(" ")
 }
 
 /// What a check of the program of `fields` fields whose seventh const reads `extra` refuses, then what the program prints once that is mended,
 /// and how many tools stand.
 fn mended(fields: int, extra: string) -> string {
-    placed(
+    in_folder(
         (base) -> {
             let s = stood(base, "one", program(fields, 7, extra))
             let said = told(s.asked("check"))
@@ -107,11 +101,17 @@ once fn mistaken() -> List<string> { [mended(4, "missing")] }
 /// What two programs of one name and two texts print, checked and built at the same time, beside how many tools stand for
 /// each, and what each prints once the other was built.
 once fn at_once() -> List<string> {
-    placed(
+    in_folder(
         (base) -> {
-            let both = [stood("${base}/a", "one", program(1)), stood("${base}/b", "one", program(3))]
+            let both = [
+                stood("${base}/a", "one", program(1)),
+                stood("${base}/b", "one", program(3)),
+            ]
             let ended = match parallel(both.concat(both).map((s) -> s.asked("check")), 4) {
-                .Ok(outs) -> outs.map((o) -> if o.exit is .Clean { "stands" } else { shown(o) }).distinct().join(" "),
+                .Ok(outs) -> outs
+                    .map((o) -> if o.exit is .Clean { "stands" } else { shown(o) })
+                    .distinct()
+                    .join(" "),
                 .Err(e) -> e.describe().message,
             }
             [ended].concat(both.map((s) -> "${s.runs()} | ${s.tools()}"))

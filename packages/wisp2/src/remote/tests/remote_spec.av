@@ -1,21 +1,10 @@
 // What a runner is sent, and what it makes of it: `host/there.sh` is run here over a tree of its own.
-use @std.io.{
-    dated,
-    env,
-    exists,
-    is_dir,
-    list_dir,
-    make_dirs,
-    read_text,
-    removed_tree,
-    text_at,
-    write_text,
-}
+use @std.io.{dated, env, exists, is_dir, list_dir, make_dirs, read_text, removed_tree, text_at}
 use @std.json.codec.{json}
 use @std.path.{dir_of, joined_path}
 use @std.process.{Command, cmd, tool_at}
 use @std.text.{base64, parse_int, repeat, text_before}
-use @std.test.{AWAITED, awaited, same}
+use @std.test.{AWAITED, awaited, same, write_file}
 use @std.time.{now_ms, now_ns, secs, sleep, wall_secs}
 use commands.steps.{tree_over}
 use remote.github.{RemoteName, RemoteStanding}
@@ -70,22 +59,20 @@ fn new_a() -> string { repeat("new a ", 9000) }
 fn laid_bench(name: string) -> string {
     let at = joined_path(env("PWD") ?? ".", "${BENCH}/${name}")
     let _ = removed_tree(at)
-    let _ = make_dirs("${at}/warm")
     let _ = make_dirs("${at}/laid")
-    let _ = write_text("${at}/warm/ready", "")
+    write_file("${at}/warm/ready", "")
     let _ = by_sh("echo \$(( \$(date +%s) + 18000 )) > '${at}/warm/leaves_at'")
-    let _ = write_text("${at}/laid/a", "old a")
-    let _ = write_text("${at}/laid/b c", "old b")
-    let _ = write_text("${at}/laid/.warm-change", "+1 a\n+2 b c\n")
+    write_file("${at}/laid/a", "old a")
+    write_file("${at}/laid/b c", "old b")
+    write_file("${at}/laid/.warm-change", "+1 a\n+2 b c\n")
     lane_laid(at, "t")
-    let _ = write_text("${at}/lanes/t/.warm-compiler", there(at, "compiler t"))
+    write_file("${at}/lanes/t/.warm-compiler", there(at, "compiler t"))
     at
 }
 
 /// The bench's files as the tree of its lane `lane`, laid by a take.
 fn lane_laid(at: string, lane: string) {
-    let _ = make_dirs("${at}/lanes/${lane}")
-    let _ = write_text("${at}/lanes/${lane}/.warm-list", "")
+    write_file("${at}/lanes/${lane}/.warm-list", "")
     let _ = there(at, "take ${lane} one", "tar -cf - -C ${at}/laid .warm-change a 'b c' | ")
 }
 
@@ -113,7 +100,7 @@ const LINK_A = "2e65efe2a145dda7ee51d1741299f848e5bf752e l"
 /// A bench whose list names each file by its real hash, for a tree read by its content.
 fn hashed_bench(name: string) -> string {
     let at = laid_bench(name)
-    let _ = write_text("${at}/lanes/t/.warm-list", "${OLD_A}\n${OLD_B}\n")
+    write_file("${at}/lanes/t/.warm-list", "${OLD_A}\n${OLD_B}\n")
     at
 }
 
@@ -165,17 +152,16 @@ fn pack_bench(name: string) -> string {
     let at = joined_path(env("PWD") ?? ".", "${BENCH}/${name}")
     let _ = removed_tree(at)
     let first = "${at}/first"
-    let _ = make_dirs("${first}/packages")
     let _ = make_dirs("${at}/lanes")
     let _ = make_dirs("${at}/trunk")
-    let _ = write_text("${first}/a", "hello\n")
-    let _ = write_text("${first}/packages/p.av", "package\n")
+    write_file("${first}/a", "hello\n")
+    write_file("${first}/packages/p.av", "package\n")
     let hashed = by_sh(
         "cd ${first} && printf 'a\\npackages/p.av\\n' | GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths",
     )
         .trim()
         .split("\n")
-    let _ = write_text("${first}/.warm-list", "${hashed[0]} a\n${hashed[1]} packages/p.av\n")
+    write_file("${first}/.warm-list", "${hashed[0]} a\n${hashed[1]} packages/p.av\n")
     let _ = elf("${first}/build/avra", 183)
     let _ = elf("${first}/build/avra2", 183)
     let _ = elf("${first}/build/avra3", 183)
@@ -201,7 +187,7 @@ fn pack_problems(at: string, expected: string) -> string {
 fn saved_with(name: string, verdict: string) -> string {
     let at = laid_bench(name)
     let w = "${at}/warm"
-    let _ = write_text("${w}/calls", "")
+    write_file("${w}/calls", "")
     bash(
         "eval \"\$(sed -n '/^parts_up()/,/^}/p; /^saved()/,/^}/p' src/remote/host/boot.sh)\"; W=${w}; MOST=12288; kept_only() { :; }; bash() { :; }; find() { :; }; ls() { echo 0; }; xargs() { cat >/dev/null; return 0; }; du() { echo 1; }; df() { echo h; echo 'x 100 10 90 10% /w'; }; said() { echo \"\$1\"; }; pruned() { :; }; api() { if [ \"\$1\" = -X ]; then echo PUT >> '${w}/calls'; return 0; fi; case \"\$*\" in *releases/tags/warm-pack*) echo '{\"id\":1}' ;; *contents/PACK*) echo '{\"sha\":\"s\",\"content\":\"b2xkIDI=\"}' ;; esac; }; validated() { echo '${verdict}'; }; saved; echo \"saved=\$?\"; echo \"calls=\$(cat '${w}/calls')\"",
     )
@@ -244,8 +230,7 @@ fn job_after(
 ) -> string {
     let store = "${under ?? at}/store/engine3/r1"
     let taken = (then_do: string) -> "perl -MFcntl=:flock -e 'open my \$f, \"+<\", shift or die; ${then_do}' ${store}/job"
-    let _ = make_dirs(store)
-    let _ = write_text("${store}/job", "999999\n")
+    write_file("${store}/job", "999999\n")
     there(
         at,
         "${words} > ${at}/said; stat=\$(ps -o stat= -p \$a); case \$stat in ''|Z*) awaited 'the lock' '[ ! -s ${store}/job ]'; echo ended ;; *) echo stays ;; esac; ${taken("print flock(\$f, LOCK_EX | LOCK_NB) ? \"free\\n\" : \"held\\n\"")}; kill \$a 2> /dev/null; sed -n \"s/^[0-9:]* a store.s job ended: \$a, .* of /told of /p\" ${at}/warm/boot.log 2> /dev/null",
@@ -287,7 +272,7 @@ fn errand(words: List<string>) -> string {
 /// are other specs' too, so it is waited for much longer than a runner is.
 fn played(at: string) -> Runner {
     let _ = reached_home(at, 1)
-    let _ = write_text(
+    write_file(
         "${at}/far",
         "cd '${env("PWD") ?? "."}'; unset AVRA_MACHINE_STORE_DIR; export HOME='${at}' WARM_LANES='${at}/lanes' WARM_FIRST='${at}/first' WARM_TRUNKS='${at}/trunk' WARM_FLOOR=1; set -- \$SSH_ORIGINAL_COMMAND; shift 2; exec bash ${THERE} \"\$@\"\n",
     )
@@ -295,7 +280,7 @@ fn played(at: string) -> Runner {
         "{ printf 'command=\"sh ${at}/far\" '; cat '${at}/key.pub'; } > '${at}/authorized'",
     )
     let port = (text_at("${at}/port") ?? "").trim()
-    let _ = write_text(config("r1"), ssh_config("127.0.0.1", at, ["  Port ${port}"]))
+    write_file(config("r1"), ssh_config("127.0.0.1", at, ["  Port ${port}"]))
     Runner { name: RemoteName("r1"), home: at, patience: 30 }
 }
 
@@ -341,9 +326,8 @@ fn says(name: string, lines: List<string>) -> string {
 
 /// What sends the change `lines` with the files of `from`.
 fn archive(at: string, lines: string, names: string) -> string {
-    let _ = make_dirs("${at}/from")
-    let _ = write_text("${at}/from/.warm-change", lines)
-    let _ = write_text("${at}/from/a", new_a())
+    write_file("${at}/from/.warm-change", lines)
+    write_file("${at}/from/a", new_a())
     "tar -cf - -C ${at}/from .warm-change ${names} | "
 }
 
@@ -352,8 +336,7 @@ fn said(path: string) -> string { read_text(path) catch "gone" }
 /// A private warm-store bench for one then: its own store and keys, so siblings never share state.
 fn warm_pack_bench(tag: string) -> string {
     let at = laid_bench("warm-pack-${tag}")
-    let _ = make_dirs("${at}/own/n/store")
-    let _ = write_text("${at}/own/n/store/x", "kept")
+    write_file("${at}/own/n/store/x", "kept")
     let _ = there(at, "store-warm-save k.warm2 own:n warm2")
     at
 }
@@ -427,7 +410,7 @@ spec "wisp2/remote" {
     given "files git does not track" {
         then "are sent, but for what runs left" {
             let tree = loose_tree("light")
-            let _ = write_text("${tree.lane.root}/remote-logs/landing.rows", "r")
+            write_file("${tree.lane.root}/remote-logs/landing.rows", "r")
             [f.path() for f in tree.files() catch []] == ["a"] &&
                 (tree.weighs() catch why -> why) == ""
         }
@@ -516,7 +499,7 @@ spec "wisp2/remote" {
     given "a list already holding duplicates" {
         let at = laid_bench("dup-list")
         let t = "${at}/lanes/t"
-        let _ = write_text("${t}/.warm-list", "1 a\n1 a\n1 a\n2 b c\n")
+        write_file("${t}/.warm-list", "1 a\n1 a\n1 a\n2 b c\n")
         let _ = there(at, "take t two", archive(at, "-1 a\n-1 a\n+9 a\n+9 a\n", "a"))
         then "a tree's list is a set: one line of a path stands and none stale" {
             said("${t}/.warm-list") == "2 b c\n9 a\n"
@@ -524,12 +507,10 @@ spec "wisp2/remote" {
     }
     given "a take of a lane asked for while another is at it" {
         let at = laid_bench("race-take")
-        let _ = make_dirs("${at}/from1")
-        let _ = make_dirs("${at}/from2")
-        let _ = write_text("${at}/from1/.warm-change", "-1 a\n+9 a\n")
-        let _ = write_text("${at}/from1/a", new_a())
-        let _ = write_text("${at}/from2/.warm-change", "+7 b\n")
-        let _ = write_text("${at}/from2/b", "new b")
+        write_file("${at}/from1/.warm-change", "-1 a\n+9 a\n")
+        write_file("${at}/from1/a", new_a())
+        write_file("${at}/from2/.warm-change", "+7 b\n")
+        write_file("${at}/from2/b", "new b")
         let _ = by_sh(
             "tar -cf ${at}/slow.tar -C ${at}/from1 .warm-change a && tar -cf ${at}/fast.tar -C ${at}/from2 .warm-change b",
         )
@@ -614,10 +595,9 @@ spec "wisp2/remote" {
     given "the last file of a directory gone" {
         let at = laid_bench("hollow")
         let t = "${at}/lanes/t"
-        let _ = make_dirs("${t}/d/e")
-        let _ = write_text("${t}/d/e/f", "f")
-        let _ = write_text("${t}/d/g", "g")
-        let _ = write_text("${t}/.warm-list", "1 a\n2 b c\n3 d/e/f\n4 d/g\n")
+        write_file("${t}/d/e/f", "f")
+        write_file("${t}/d/g", "g")
+        write_file("${t}/.warm-list", "1 a\n2 b c\n3 d/e/f\n4 d/g\n")
         let _ = there(at, "take t two", archive(at, "-1 a\n-3 d/e/f\n+9 a\n", "a"))
         then "the directory goes with it, and one that holds more stays" { !exists("${t}/d/e") && said("${t}/d/g") == "g" }
     }
@@ -646,14 +626,14 @@ spec "wisp2/remote" {
     given "a file new on a warm runner" {
         let at = laid_bench("warm-extra")
         let _ = there(at, "take t two", archive(at, "-1 a\n-2 b c\n+9 a\n", "a"))
-        let _ = write_text("${at}/lanes/t/extra", "x")
+        write_file("${at}/lanes/t/extra", "x")
         let _ = there(at, "take t three", archive(at, "-9 a\n+9 a\n", "a"))
         then "is removed, so the runner's tree equals what the Mac sent" { !exists("${at}/lanes/t/extra") }
     }
     given "a file and a dangling link new on a warm runner, with no take" {
         let at = laid_bench("warm-extra-only")
         let _ = there(at, "take t two", archive(at, "-1 a\n-2 b c\n+9 a\n", "a"))
-        let _ = write_text("${at}/lanes/t/extra", "x")
+        write_file("${at}/lanes/t/extra", "x")
         let _ = by_sh("ln -s nowhere ${at}/lanes/t/extra-link")
         then "are pruned by level before it answers, so it lists only what was sent" {
             place(at, "level t two k share") == RemotePlace.Differs(["9 a"]) &&
@@ -679,8 +659,7 @@ spec "wisp2/remote" {
         }
         then "a whole take replaces it" {
             let at = warm_pack_bench("whole-take")
-            let _ = make_dirs("${at}/other/store")
-            let _ = write_text("${at}/other/store/y", "newer")
+            write_file("${at}/other/store/y", "newer")
             let _ = there(
                 at,
                 "store-warm-take k.warm2 own:n",
@@ -694,8 +673,7 @@ spec "wisp2/remote" {
         then "two takes at once leave one whole store and no old or half beside it" {
             let at = warm_pack_bench("two-takes")
             let _ = by_sh("tar czf ${at}/one.tgz -C ${at}/own/n/store .")
-            let _ = make_dirs("${at}/other2/store")
-            let _ = write_text("${at}/other2/store/z", "racing")
+            write_file("${at}/other2/store/z", "racing")
             let _ = by_sh("tar czf ${at}/two.tgz -C ${at}/other2/store .")
             let line = "export HOME=${at} WARM_LANES=${at}/lanes WARM_FIRST=${at}/first WARM_TRUNKS=${at}/trunk WARM_FLOOR=1; (cat ${at}/one.tgz | bash ${THERE} store-warm-take k.warm2 own:n) & (cat ${at}/two.tgz | bash ${THERE} store-warm-take k.warm2 own:n) & wait"
             let _ = by_sh(line)
@@ -705,8 +683,8 @@ spec "wisp2/remote" {
         }
         then "a cut saved pack is refused and a whole save replaces it" {
             let at = warm_pack_bench("cut-pack")
-            let _ = write_text("${at}/store/wisp2-build/k.warm2/store.tgz", "")
-            let _ = write_text("${at}/store/wisp2-build/k.warm2/store.tgz.next.12345", "half")
+            write_file("${at}/store/wisp2-build/k.warm2/store.tgz", "")
+            write_file("${at}/store/wisp2-build/k.warm2/store.tgz.next.12345", "half")
             let _ = there(at, "store-warm-save k.warm2 own:n warm2")
             by_sh(
                     "test -s ${at}/store/wisp2-build/k.warm2/store.tgz && tar tzf ${at}/store/wisp2-build/k.warm2/store.tgz >/dev/null 2>&1 && echo yes || echo no",
@@ -717,7 +695,7 @@ spec "wisp2/remote" {
         }
         then "a save with no store and two saves at once leave no temp files and one whole pack" {
             let at = warm_pack_bench("save-race")
-            let _ = write_text("${at}/store/wisp2-build/k.none/store.tgz.next.9", "half")
+            write_file("${at}/store/wisp2-build/k.none/store.tgz.next.9", "half")
             let _ = there(at, "store-warm-save k.none own:missing warm2")
             let cleared = by_sh(
                 "ls ${at}/store/wisp2-build/k.none/store.tgz.next.* 2>/dev/null | wc -l",
@@ -735,8 +713,7 @@ spec "wisp2/remote" {
         then "an old unstamped pack at its old key stands beside it unused" {
             let at = warm_pack_bench("old-pack")
             let _ = there(at, "store-warm-save k.warm2 own:n warm2")
-            let _ = make_dirs("${at}/store/wisp2-build/k")
-            let _ = write_text("${at}/store/wisp2-build/k/store.tgz", "old pack")
+            write_file("${at}/store/wisp2-build/k/store.tgz", "old pack")
             let _ = there(at, "store-warm-take k.warm2 own:n", "printf cut | ")
             said("${at}/store/wisp2-build/k/store.tgz") == "old pack" &&
                 !exists("${at}/store/wisp2-build/k/store.format")
@@ -789,7 +766,7 @@ spec "wisp2/remote" {
     }
     given "a tree with no name whose file is not what its list says" {
         let at = hashed_bench("drifted")
-        let _ = write_text("${at}/lanes/t/b c", "drifted b")
+        write_file("${at}/lanes/t/b c", "drifted b")
         let _ = there(at, "take t two", "printf x | ")
         then "it is not held, so it is sent again, and the list no longer names it" {
             place(at, "level t two k share") == RemotePlace.Differs([OLD_A]) &&
@@ -798,7 +775,7 @@ spec "wisp2/remote" {
     }
     given "a runner that is ending" {
         let at = laid_bench("ending")
-        let _ = write_text("${at}/warm/ending", "")
+        write_file("${at}/warm/ending", "")
         then "it says nothing of its tree, and runs nothing" {
             there(at, "level t one k share") == "" &&
                 there(at, "go t 1 . share ZWNobyBoaQo= -") == ""
@@ -921,7 +898,7 @@ spec "wisp2/remote" {
         then "a run whose place ran out never begins beside the lane that has the runner by now, and begins where none has" {
             let at = laid_bench("place-ran-out")
             let _ = place(at, "level t one k whole")
-            let _ = write_text("${at}/warm/claims/t/k", "t whole k 1000000000\n")
+            write_file("${at}/warm/claims/t/k", "t whole k 1000000000\n")
             let given = place(at, "level u x k2 whole")
             let beside = there(at, "go t 9 . whole ZWNobyBiZXNpZGU= k; echo \$?")
             let why = there_err(at, "go t 9 . whole ZWNobyBiZXNpZGU= k")
@@ -1087,10 +1064,8 @@ spec "wisp2/remote" {
     }
     given "a compiler the lane holds at the same time" {
         let at = laid_bench("equipped-same")
-        let _ = make_dirs("${at}/first/build")
-        let _ = make_dirs("${at}/lanes/t/.warm-bin")
-        let _ = write_text("${at}/first/build/avra2", "#!/bin/sh\necho new\n")
-        let _ = write_text("${at}/lanes/t/.warm-bin/avra2", "#!/bin/sh\necho old\n")
+        write_file("${at}/first/build/avra2", "#!/bin/sh\necho new\n")
+        write_file("${at}/lanes/t/.warm-bin/avra2", "#!/bin/sh\necho old\n")
         let _ = by_sh(
             "chmod +x ${at}/first/build/avra2 ${at}/lanes/t/.warm-bin/avra2; touch -r ${at}/first/build/avra2 ${at}/lanes/t/.warm-bin/avra2",
         )
@@ -1101,8 +1076,8 @@ spec "wisp2/remote" {
     }
     given "a run that changed its tree" {
         let at = laid_bench("made")
-        let _ = write_text("${at}/lanes/t/.gitignore", "build/\n")
-        let _ = write_text("${at}/lanes/t/.warm-list", "1 a\n2 b c\n3 .gitignore\n")
+        write_file("${at}/lanes/t/.gitignore", "build/\n")
+        write_file("${at}/lanes/t/.warm-list", "1 a\n2 b c\n3 .gitignore\n")
         let _ = make_dirs("${at}/lanes/t/d/build")
         // printf new > a; find 'b c' -delete; printf n > d/n; printf o > d/build/o
         let _ = there(
@@ -1154,9 +1129,9 @@ spec "wisp2/remote" {
         let tree = RemoteTree { lane: RemoteLane { id: "l", root: "${at}/lanes/t", home: at } }
         let was = tree.hashed(["a", "b c"]) catch []
         let from = "${at}/from"
-        let _ = write_text("${from}/a", "theirs")
-        let _ = write_text("${from}/b c", "theirs too")
-        let _ = write_text("${from}/n", "new")
+        write_file("${from}/a", "theirs")
+        write_file("${from}/b c", "theirs too")
+        write_file("${from}/n", "new")
         let there = RemoteTree { lane: RemoteLane { id: "l", root: from, home: at } }
         let made = RemoteMade {
             was: "one",
@@ -1166,8 +1141,8 @@ spec "wisp2/remote" {
             came: [f.of for f in there.hashed(["a", "b c", "n"]) catch []],
         }
         // changed here since it was sent
-        let _ = write_text("${at}/lanes/t/b c", "mine")
-        let _ = write_text("${at}/lanes/t/gone", "still here")
+        write_file("${at}/lanes/t/b c", "mine")
+        write_file("${at}/lanes/t/gone", "still here")
         let back = made.laid(tree, from, true) catch null
         let t = "${at}/lanes/t"
         then "one nobody changed here takes its place, and so does a new one" {
@@ -1182,8 +1157,8 @@ spec "wisp2/remote" {
                 said("${from}/b c") == "theirs too"
         }
         then "one deleted there is not deleted here" { back?.stayed == ["gone"] && said("${t}/gone") == "still here" }
-        let _ = write_text("${from}/a", "half done")
-        let _ = write_text("${from}/log", "what it said")
+        write_file("${from}/a", "half done")
+        write_file("${from}/log", "what it said")
         let stopped = RemoteMade {
             was: "two",
             tree: "three",
@@ -1216,13 +1191,11 @@ spec "wisp2/remote" {
     }
     given "a lane's tree saved" {
         let at = laid_bench("save")
-        let _ = make_dirs("${at}/first/build")
-        let _ = write_text("${at}/first/build/avra2", "the compiler")
-        let _ = write_text("${at}/first/old", "gone since")
-        let _ = make_dirs("${at}/lanes/t/build")
-        let _ = write_text("${at}/lanes/t/build/avra3", "the lane's own")
+        write_file("${at}/first/build/avra2", "the compiler")
+        write_file("${at}/first/old", "gone since")
+        write_file("${at}/lanes/t/build/avra3", "the lane's own")
         // what puts the disk by answers at once here
-        let _ = write_text("${at}/warm/boot.log", "")
+        write_file("${at}/warm/boot.log", "")
         let _ = there(
             at,
             "save t",
@@ -1241,12 +1214,12 @@ spec "wisp2/remote" {
             "mkdir -p ${at}/bin ${at}/parts ${at}/warm; echo 1 > ${at}/parts/a; echo 2 > ${at}/parts/b",
         )
         // what each is asked, and the headers it is given by a file it opens
-        let _ = write_text(
+        write_file(
             "${at}/bin/curl",
             "#!/bin/bash\necho \"curl \$*\" >> ${at}/words\nfor a in \"\$@\"; do case \$a in @/dev/*) cat \"\${a#@}\" >> ${at}/headers ;; esac; done\ncase \"\$*\" in *per_page*page=1) echo '[{\"id\":7,\"name\":\"1.0\"}]' ;; *per_page*) echo '[]' ;; esac\n",
         )
         // read from a file, so no line that starts a process names it
-        let _ = write_text("${at}/token", "export GH_TOKEN=told-to-none-3 REPO=o/r\n")
+        write_file("${at}/token", "export GH_TOKEN=told-to-none-3 REPO=o/r\n")
         let _ = bash(
             "chmod +x ${at}/bin/curl; PATH=${at}/bin:\$PATH; HOME=${at}; W=${at}/warm; . ${at}/token; said() { echo \"\$*\"; }; past() { echo 7; echo 8; }; eval \"\$(sed -n '/^api()/p; /^export -f api/p; /^pruned()/,/^}/p; /^parts_up()/,/^}/p' src/remote/host/boot.sh)\"; parts_up ${at}/parts 5 9; pruned 5 9",
         )
@@ -1309,8 +1282,7 @@ spec "wisp2/remote" {
     }
     given "the official store keeps a compiler build once" {
         let at = laid_bench("store-build")
-        let _ = make_dirs("${at}/bin")
-        let _ = write_text("${at}/bin/avra3", "#!/bin/sh\necho made\n")
+        write_file("${at}/bin/avra3", "#!/bin/sh\necho made\n")
         let _ = by_sh("chmod +x ${at}/bin/avra3")
         let _ = there(at, "store-put k1", "tar -cf - -C ${at}/bin avra3 | ")
         let got = there(at, "store-install k1 t build/store-install-target/avra3")
@@ -1327,7 +1299,7 @@ spec "wisp2/remote" {
     }
     given "a compiler build the runner's store cannot make room for" {
         let at = laid_bench("store-put-no-dir")
-        let _ = write_text("${at}/store", "not a directory")
+        write_file("${at}/store", "not a directory")
         let why = there_err(at, "store-put k1", "printf x | ")
         then "says on its error stream what failed, with the key and the free room" {
             why.contains("store-put k1: could not make") && why.contains("MB free")
@@ -1342,8 +1314,7 @@ spec "wisp2/remote" {
     }
     given "a run whose store is its own, the lane's package caches among it" {
         let at = laid_bench("own-caches")
-        let _ = make_dirs("${at}/lanes/t/packages/p/.avra-cache")
-        let _ = write_text("${at}/lanes/t/packages/p/.avra-cache/kept", "")
+        write_file("${at}/lanes/t/packages/p/.avra-cache/kept", "")
         // ls packages/p/.avra-cache; then a file made in it
         let first = there(
             at,
@@ -1366,22 +1337,18 @@ spec "wisp2/remote" {
         let made = "bWtkaXIgLXAgcGFja2FnZXMvcC8uYXZyYS1jYWNoZSAmJiBlY2hvIG5ldyA+IHBhY2thZ2VzL3AvLmF2cmEtY2FjaGUvbmV3"
         let _ = make_dirs("${at}/lanes/t/tools")
         let _ = by_sh("cp ../../tools/compiler-sources.sh ${at}/lanes/t/tools/compiler-sources.sh")
-        let _ = make_dirs("${at}/lanes/t/packages/p/.avra-cache")
-        let _ = make_dirs("${at}/lanes/t/packages/avra3/src")
-        let _ = make_dirs("${at}/lanes/t/packages/std-avra/src")
-        let _ = write_text("${at}/lanes/t/packages/p/.avra-cache/old", "")
-        let _ = make_dirs("${at}/lanes/t/packages/std-http/src")
-        let _ = write_text("${at}/lanes/t/packages/std-http/src/main.av", "")
-        let _ = write_text("${at}/lanes/t/packages/std-avra/src/main.av", "")
-        let _ = write_text("${at}/lanes/t/packages/std-avra/src/a.av", "fn f() -> int { 1 }\n")
-        let _ = write_text("${at}/lanes/t/packages/avra3/src/main.av", "use @std.avra.{f}\nfirst\n")
-        let _ = write_text("${at}/lanes/t/.warm-list", "1 a\n2 b c\n3 packages/avra3/src/main.av\n")
+        write_file("${at}/lanes/t/packages/p/.avra-cache/old", "")
+        write_file("${at}/lanes/t/packages/std-http/src/main.av", "")
+        write_file("${at}/lanes/t/packages/std-avra/src/main.av", "")
+        write_file("${at}/lanes/t/packages/std-avra/src/a.av", "fn f() -> int { 1 }\n")
+        write_file("${at}/lanes/t/packages/avra3/src/main.av", "use @std.avra.{f}\nfirst\n")
+        write_file("${at}/lanes/t/.warm-list", "1 a\n2 b c\n3 packages/avra3/src/main.av\n")
         let cleared = there(at, "go t 71 . share ${ls} -")
         let _ = there(at, "go t 72 . share ${made} -")
         let base = said("${at}/lanes/t/.warm-list")
-        let _ = write_text("${at}/lanes/t/.warm-list", "${base}9 packages/std-http/src/main.av\n")
+        write_file("${at}/lanes/t/.warm-list", "${base}9 packages/std-http/src/main.av\n")
         let same = there(at, "go t 73 . share ${ls} -")
-        let _ = write_text(
+        write_file(
             "${at}/lanes/t/.warm-list",
             "${base}9 packages/std-http/src/main.av\n5 packages/std-avra/src/main.av\n",
         )
@@ -1395,12 +1362,11 @@ spec "wisp2/remote" {
         let ls = "bHMgcGFja2FnZXMvcC8uYXZyYS1jYWNoZQ=="
         let made = "bWtkaXIgLXAgcGFja2FnZXMvcC8uYXZyYS1jYWNoZSAmJiBlY2hvIG5ldyA+IHBhY2thZ2VzL3AvLmF2cmEtY2FjaGUvbmV3"
         let _ = make_dirs("${at}/lanes/t/packages/p/.avra-cache")
-        let _ = make_dirs("${at}/lanes/t/packages/avra3/src")
-        let _ = write_text("${at}/lanes/t/packages/avra3/src/main.av", "")
-        let _ = write_text("${at}/lanes/t/.warm-list", "1 a\n2 b c\n3 packages/avra3/src/main.av\n")
+        write_file("${at}/lanes/t/packages/avra3/src/main.av", "")
+        write_file("${at}/lanes/t/.warm-list", "1 a\n2 b c\n3 packages/avra3/src/main.av\n")
         let cleared = there(at, "go t 91 . share ${ls} -")
         let _ = there(at, "go t 92 . share ${made} -")
-        let _ = write_text("${at}/lanes/t/.warm-list", "1 a\n2 b c\n4 packages/avra3/src/main.av\n")
+        write_file("${at}/lanes/t/.warm-list", "1 a\n2 b c\n4 packages/avra3/src/main.av\n")
         let again = there(at, "go t 93 . share ${ls} -")
         then "is cleared" { cleared == "" }
         then "and cleared again when a source in the lane's list changes" { again == "" }
@@ -1408,12 +1374,10 @@ spec "wisp2/remote" {
     given "a lane package cache written by another compiler binary" {
         let at = laid_bench("compiler-bin-stale")
         let ls = "bHMgcGFja2FnZXMvcC8uYXZyYS1jYWNoZQ=="
-        let _ = make_dirs("${at}/lanes/t/packages/p/.avra-cache")
-        let _ = write_text("${at}/lanes/t/packages/p/.avra-cache/old", "")
-        let _ = make_dirs("${at}/lanes/t/.warm-bin")
-        let _ = write_text("${at}/lanes/t/.warm-bin/avra3", "first")
+        write_file("${at}/lanes/t/packages/p/.avra-cache/old", "")
+        write_file("${at}/lanes/t/.warm-bin/avra3", "first")
         let cleared = there(at, "go t 71 . share ${ls} -")
-        let _ = write_text("${at}/lanes/t/.warm-bin/avra3", "second")
+        write_file("${at}/lanes/t/.warm-bin/avra3", "second")
         let again = there(at, "go t 72 . share ${ls} -")
         then "is cleared for the compiler binary that stands" { cleared == "" }
         then "and cleared again when the compiler binary changes" { again == "" }
@@ -1427,19 +1391,16 @@ spec "wisp2/remote" {
         let _ = make_dirs("${at}/lanes/t/packages/p/.avra-cache")
         let _ = there(at, "go t 81 . share ${made} - own:r1")
         let before = there(at, "go t 82 . share ${ls} - own:r1")
-        let _ = make_dirs("${at}/lanes/t/packages/avra3/src")
-        let _ = write_text("${at}/lanes/t/packages/avra3/src/main.av", "first\n")
-        let _ = write_text("${at}/lanes/t/.warm-list", "1 a\n2 b c\n3 packages/avra3/src/main.av\n")
+        write_file("${at}/lanes/t/packages/avra3/src/main.av", "first\n")
+        write_file("${at}/lanes/t/.warm-list", "1 a\n2 b c\n3 packages/avra3/src/main.av\n")
         let after = there(at, "go t 83 . share ${ls} - own:r1")
         then "stands while the compiler is the same" { before == "new\n" }
         then "and is let go when the compiler is another" { after == "" }
     }
     given "a package cache a run set by and never put back" {
         let at = laid_bench("own-left")
-        let _ = make_dirs("${at}/lanes/t/packages/p/.avra-cache.by-30")
-        let _ = write_text("${at}/lanes/t/packages/p/.avra-cache.by-30/kept", "")
-        let _ = make_dirs("${at}/lanes/t/packages/p/.avra-cache")
-        let _ = write_text("${at}/lanes/t/packages/p/.avra-cache/cold", "")
+        write_file("${at}/lanes/t/packages/p/.avra-cache.by-30/kept", "")
+        write_file("${at}/lanes/t/packages/p/.avra-cache/cold", "")
         then "is put back before the next run begins" { there(at, "go t 31 . share bHMgcGFja2FnZXMvcC8uYXZyYS1jYWNoZQ== -") == "kept\n" }
     }
     given "a store no runner knows" {
@@ -1448,8 +1409,7 @@ spec "wisp2/remote" {
     }
     given "a run that judges again" {
         let at = laid_bench("caught")
-        let _ = make_dirs("${at}/lanes/t/packages/p/.avra-cache")
-        let _ = write_text("${at}/lanes/t/packages/p/.avra-cache/red", "")
+        write_file("${at}/lanes/t/packages/p/.avra-cache/red", "")
         let _ = there(at, "go t 51 . share bHMgcGFja2FnZXMvcC8uYXZyYS1jYWNoZQ== - own:again-1")
         let many = laid_bench("caught-many")
         let _ = make_dirs("${many}/lanes/t/packages/p/.avra-cache")
@@ -1573,7 +1533,7 @@ spec "wisp2/remote" {
     given "a runner short of disk" {
         let at = laid_bench("short")
         for d in ["tmp/dead/deep", "tmp/alive", "warm/live"] { let _ = make_dirs("${at}/${d}") }
-        let _ = write_text("${at}/warm/live/alive", "u share\n")
+        write_file("${at}/warm/live/alive", "u share\n")
         let _ = kept_only(at)
         then "lets go of what ended runs left, and never of a live one's" {
             !exists("${at}/tmp/dead") && exists("${at}/tmp/alive")
@@ -1593,7 +1553,7 @@ spec "wisp2/remote" {
     }
     given "what a runner says of itself" {
         let at = laid_bench("told")
-        let _ = write_text("${at}/warm/began", "0\n")
+        write_file("${at}/warm/began", "0\n")
         let told = there(at, "status")
         let old = RemoteStatus
             .from_json_text("{\"lanes\":[],\"free_mb\":1,\"load\":\"0\",\"left_s\":1,\"leaving\":false}") catch null
@@ -1625,10 +1585,8 @@ spec "wisp2/remote" {
         ] {
             let _ = make_dirs("${at}/${p}")
         }
-        let _ = make_dirs("${at}/warm/seen")
-        let _ = make_dirs("${at}/warm/live")
-        let _ = write_text("${at}/warm/seen/recent", "")
-        let _ = write_text("${at}/warm/live/liveold", "")
+        write_file("${at}/warm/seen/recent", "")
+        write_file("${at}/warm/live/liveold", "")
         let _ = by_sh(
             "find '${at}/lanes' '${at}/store' '${at}/warm/runs' -maxdepth 3 -mindepth 1 -exec touch -t 202001010000 {} +; touch '${at}/warm/seen/recent' '${at}/store/wisp2-build/keepkey'",
         )
@@ -1643,9 +1601,9 @@ spec "wisp2/remote" {
     given "a runner short of disk with a named store a live run holds" {
         let at = laid_bench("reclaim-named")
         for p in ["own/held/store", "own/old/store", "warm/live"] { let _ = make_dirs("${at}/${p}") }
-        let _ = write_text("${at}/own/held/store/key", "held")
-        let _ = write_text("${at}/own/old/store/key", "old")
-        let _ = write_text("${at}/warm/live/live1", "u share tok own:held\n")
+        write_file("${at}/own/held/store/key", "held")
+        write_file("${at}/own/old/store/key", "old")
+        write_file("${at}/warm/live/live1", "u share tok own:held\n")
         let _ = by_sh("find '${at}/own' -maxdepth 3 -mindepth 1 -exec touch -t 202001010000 {} +")
         let left = bash(
             "eval \"\$(sed -n '/^stale_stores()/,/^}/p; /^stale_roots()/,/^}/p; /^emptied()/p; /^reclaimed()/,/^}/p' src/remote/host/there.sh)\"; W=${at}/warm; LANES=${at}/lanes; NAMED=${at}/own; STORE=${at}/store; TEMP=${at}/tmp; LANE_MINUTES=60; RUN_MINUTES=30; OWN_MINUTES=60; held() { echo 'alive share t'; }; reclaimed; for p in own/held own/old; do [ -e \"${at}/\$p\" ] && echo \"\$p\"; done",
@@ -1676,17 +1634,17 @@ spec "wisp2/remote" {
         ] {
             let _ = make_dirs("${at}/${p}")
         }
-        let _ = write_text("${at}/store/engine3/noted-${old}/blobs/1", "old")
-        let _ = write_text("${at}/store/engine3/${recent}/blobs/1", "recent")
-        let _ = write_text("${at}/store/engine3/${live}/blobs/1", "live")
-        let _ = write_text("${at}/store/engine3/${live}/standing", "")
-        let _ = write_text("${at}/store/engine3/${plain}/blobs/1", "plain")
-        let _ = write_text("${at}/own/held/store/engine3/${named}/blobs/1", "named")
-        let _ = write_text("${at}/warm/live/live1", "u share tok own:held\n")
+        write_file("${at}/store/engine3/noted-${old}/blobs/1", "old")
+        write_file("${at}/store/engine3/${recent}/blobs/1", "recent")
+        write_file("${at}/store/engine3/${live}/blobs/1", "live")
+        write_file("${at}/store/engine3/${live}/standing", "")
+        write_file("${at}/store/engine3/${plain}/blobs/1", "plain")
+        write_file("${at}/own/held/store/engine3/${named}/blobs/1", "named")
+        write_file("${at}/warm/live/live1", "u share tok own:held\n")
         let _ = by_sh(
             "find '${at}/store' '${at}/own' -maxdepth 5 -mindepth 1 -exec touch -t 202001010000 {} +; touch '${at}/store/engine3/${recent}/blobs/1'",
         )
-        let _ = write_text(
+        write_file(
             "${at}/reap.sh",
             "eval \"\$(sed -n '/^stale_stores()/,/^}/p; /^stale_roots()/,/^}/p; /^emptied()/p; /^reclaimed()/,/^}/p' src/remote/host/there.sh)\"; W=${at}/warm; LANES=${at}/lanes; NAMED=${at}/own; STORE=${at}/store; TEMP=${at}/tmp; LANE_MINUTES=60; RUN_MINUTES=30; OWN_MINUTES=60; ROOT_MINUTES=60; held() { echo 'alive share t'; }; reclaimed; for p in store/engine3/noted-${old} store/engine3/${recent} store/engine3/${live} store/engine3/${plain} own/held/store/engine3/${named}; do [ -e \"${at}/\$p\" ] && echo \"\$p\"; done",
         )
@@ -1700,8 +1658,8 @@ spec "wisp2/remote" {
     }
     given "the host a runner booted from" {
         let at = laid_bench("hosted")
-        let _ = write_text("${at}/warm/host", "PRIVATE KEY MATERIAL\n")
-        let _ = write_text("${at}/warm/host_commit", "abc123\n")
+        write_file("${at}/warm/host", "PRIVATE KEY MATERIAL\n")
+        write_file("${at}/warm/host_commit", "abc123\n")
         let said = there(at, "host").trim()
         let _ = by_sh("rm -f '${at}/warm/host_commit'")
         let silent = there(at, "host").trim()
@@ -1719,8 +1677,8 @@ spec "wisp2/remote" {
     }
     given "a standing runner whose host image was published again" {
         let at = laid_bench("host-refresh")
-        let _ = write_text("${at}/warm/host_commit", "oldsha\n")
-        let _ = write_text(
+        write_file("${at}/warm/host_commit", "oldsha\n")
+        write_file(
             "${at}/warm/there.sh",
             "#!/bin/bash\nHOST_PROTOCOL=1\ncase \"\$1\" in protocol) echo 1;; up) exit 0;; esac\n",
         )
@@ -1735,8 +1693,8 @@ spec "wisp2/remote" {
     }
     given "a bad host publish that parses but fails its self-check" {
         let at = laid_bench("host-bad")
-        let _ = write_text("${at}/warm/host_commit", "oldsha\n")
-        let _ = write_text(
+        write_file("${at}/warm/host_commit", "oldsha\n")
+        write_file(
             "${at}/warm/there.sh",
             "#!/bin/bash\nHOST_PROTOCOL=1\ncase \"\$1\" in protocol) echo 1;; up) exit 0;; esac\n",
         )
@@ -1759,13 +1717,10 @@ spec "wisp2/remote" {
     }
     given "a lane whose seen stamp is older than LANE_MINUTES asks for a level under the floor" {
         let at = laid_bench("reclaim-own")
-        let _ = make_dirs("${at}/lanes/t/keep")
-        let _ = make_dirs("${at}/lanes/old/keep")
-        let _ = make_dirs("${at}/warm/seen")
-        let _ = write_text("${at}/lanes/t/keep/x", "kept")
-        let _ = write_text("${at}/lanes/old/keep/x", "old")
-        let _ = write_text("${at}/warm/seen/t", "")
-        let _ = write_text("${at}/warm/seen/old", "")
+        write_file("${at}/lanes/t/keep/x", "kept")
+        write_file("${at}/lanes/old/keep/x", "old")
+        write_file("${at}/warm/seen/t", "")
+        write_file("${at}/warm/seen/old", "")
         let _ = by_sh(
             "touch -t 202001010000 '${at}/warm/seen/t' '${at}/warm/seen/old' '${at}/lanes/t' '${at}/lanes/old'",
         )
@@ -1778,7 +1733,7 @@ spec "wisp2/remote" {
     given "the host protocol a runner speaks" {
         let at = laid_bench("protocol")
         let said = there(at, "protocol").trim()
-        let _ = write_text("${at}/warm/host_commit", "df628f2829\n")
+        write_file("${at}/warm/host_commit", "df628f2829\n")
         let after = there(at, "protocol").trim()
         then "is answered as its protocol, unchanged by a publish that moves only the host commit" {
             parse_int(said) ?? 0 >= 1 &&
@@ -1788,7 +1743,7 @@ spec "wisp2/remote" {
     }
     given "a runner's own leaving time" {
         let at = laid_bench("leaves")
-        let _ = write_text("${at}/warm/began", "0\n")
+        write_file("${at}/warm/began", "0\n")
         let _ = by_sh("echo \$(( \$(date +%s) + 600 )) > '${at}/warm/leaves_at'")
         let left = RemoteStatus.from_json_text(there(at, "status")) catch null
         then "is what its status counts the seconds left from" {
@@ -1798,7 +1753,7 @@ spec "wisp2/remote" {
     given "a runner whose start has not yet written its life" {
         let at = laid_bench("unborn")
         let _ = by_sh("find '${at}/warm/leaves_at' -delete")
-        let _ = write_text("${at}/warm/began", "\n")
+        write_file("${at}/warm/began", "\n")
         let left = RemoteStatus.from_json_text(there(at, "status")) catch null
         then "its status says no life, never a negative one" {
             left != null && left!.left_s == null
@@ -1817,7 +1772,7 @@ spec "wisp2/remote" {
     }
     given "a runner near its end" {
         let at = laid_bench("leaving")
-        let _ = write_text("${at}/warm/leaving", "")
+        write_file("${at}/warm/leaving", "")
         then "takes no lane" { place(at, "level t one k share") == RemotePlace.Full }
     }
     given "a runner that took the queue's ask of a run, which turns it down" {
@@ -1970,8 +1925,7 @@ spec "wisp2/remote" {
     }
     given "a runner whose disk runs short" {
         let at = laid_bench("disk-short")
-        let _ = make_dirs("${at}/warm/live")
-        let _ = write_text("${at}/warm/live/r", "u share\n")
+        write_file("${at}/warm/live/r", "u share\n")
         let go = "eval \"\$(sed -n '/^serving()/,/^}/p' src/remote/host/boot.sh)\"; W=${at}/warm; FLOOR=4096; ROOM=100; free_mb() { echo \$ROOM; }; said() { echo \"\$1\"; }; "
         then "goes on under a live run, takes no more places once none is, and ends where none is freshly claimed" {
             bash(
@@ -1980,14 +1934,14 @@ spec "wisp2/remote" {
         }
         then "goes on serving where letting go of what it can makes room enough" {
             let freed = laid_bench("disk-freed")
-            let _ = write_text("${freed}/warm/there.sh", "touch ${freed}/warm/made\n")
+            write_file("${freed}/warm/there.sh", "touch ${freed}/warm/made\n")
             bash(
                 "eval \"\$(sed -n '/^serving()/,/^}/p' src/remote/host/boot.sh)\"; W=${freed}/warm; FLOOR=4096; free_mb() { [ -e \$W/made ] && echo 9999 || echo 100; }; serving; echo \$?; [ -e \$W/leaving ] || echo clear",
             ) == "0\nclear\n"
         }
         then "says its floor in one place: what it tells, refuses by and serves by" {
             let full = laid_bench("disk-floor")
-            let _ = write_text(
+            write_file(
                 "${full}/warm/there.sh",
                 "HOME=${full} WARM_FLOOR=99999999 exec bash \$PWD/${THERE} \"\$@\"\n",
             )
@@ -2013,7 +1967,7 @@ spec "wisp2/remote" {
     given "a runner with too little disk for a whole one" {
         let at = laid_bench("roomy")
         let _ = make_dirs("${at}/store/engine3/mine")
-        let _ = write_text("${at}/warm/there.sh", "echo \"asked \$1\" >> ${at}/asked\n")
+        write_file("${at}/warm/there.sh", "echo \"asked \$1\" >> ${at}/asked\n")
         let making = "eval \"\$(sed -n '/^roomy()/,/^}/p' src/remote/host/there.sh)\"; STORE=${at}/store; ROOMY=18432; LANE_MINUTES=120; ROOT_MINUTES=360; OWN_MINUTES=360; given() { echo avra3; }; root_of() { echo mine; }; swept() { echo swept; }; reclaimed() { echo \"\$LANE_MINUTES \$ROOT_MINUTES \$OWN_MINUTES\"; FREE=\$((FREE + 4000)); }; free_mb() { echo \$FREE; }; "
         then "lets go by a short disk's waits, and by shorter ones only where a run asked and that is too little" {
             bash(
@@ -2119,42 +2073,25 @@ spec "wisp2/remote" {
     }
     given "a save's disk" {
         let at = laid_bench("kept-only")
-        let _ = make_dirs("${at}/lanes/old")
-        let _ = write_text("${at}/lanes/old/a", "a")
-        let _ = make_dirs("${at}/lanes/held")
-        let _ = write_text("${at}/lanes/held/a", "a")
-        let _ = make_dirs("${at}/lanes/held/.warm-bin")
-        let _ = write_text("${at}/lanes/held/.warm-bin/avra3", "compiler")
-        let _ = make_dirs("${at}/lanes/held/packages/p/.avra-cache")
-        let _ = write_text("${at}/lanes/held/packages/p/.avra-cache/keep", "cache")
-        let _ = make_dirs("${at}/warm/claims/held")
-        let _ = write_text("${at}/warm/claims/held/tok", "held share tok 1\n")
-        let _ = make_dirs("${at}/tmp/11")
-        let _ = write_text("${at}/tmp/11/a", "a")
-        let _ = make_dirs("${at}/store/engine/keep")
-        let _ = write_text("${at}/store/engine/keep/a", "a")
-        let _ = make_dirs("${at}/store/engine2/keep")
-        let _ = write_text("${at}/store/engine2/keep/a", "a")
-        let _ = make_dirs("${at}/store/engine3/keep")
-        let _ = write_text("${at}/store/engine3/keep/a", "a")
-        let _ = make_dirs("${at}/store/engine4/keep")
-        let _ = write_text("${at}/store/engine4/keep/a", "a")
-        let _ = make_dirs("${at}/trunk/current")
-        let _ = write_text("${at}/trunk/current/avra3", "current")
-        let _ = make_dirs("${at}/trunk/c1")
-        let _ = write_text("${at}/trunk/c1/avra3", "built")
-        let _ = make_dirs("${at}/trunk/c2.next/src/packages/avra3")
-        let _ = write_text("${at}/trunk/c2.next/src/packages/avra3/log", "building")
-        let _ = make_dirs("${at}/store/answers/00")
-        let _ = write_text("${at}/store/answers/00/a", "a")
-        let _ = write_text("${at}/store/kept-x.keep", "k")
-        let _ = write_text("${at}/store/learned.x.draft", "d")
-        let _ = make_dirs("${at}/store/pack-x")
-        let _ = write_text("${at}/store/pack-x/a", "a")
-        let _ = make_dirs("${at}/cache/cas")
-        let _ = write_text("${at}/cache/cas/a", "a")
-        let _ = make_dirs("${at}/first")
-        let _ = write_text("${at}/first/a", "a")
+        write_file("${at}/lanes/old/a", "a")
+        write_file("${at}/lanes/held/a", "a")
+        write_file("${at}/lanes/held/.warm-bin/avra3", "compiler")
+        write_file("${at}/lanes/held/packages/p/.avra-cache/keep", "cache")
+        write_file("${at}/warm/claims/held/tok", "held share tok 1\n")
+        write_file("${at}/tmp/11/a", "a")
+        write_file("${at}/store/engine/keep/a", "a")
+        write_file("${at}/store/engine2/keep/a", "a")
+        write_file("${at}/store/engine3/keep/a", "a")
+        write_file("${at}/store/engine4/keep/a", "a")
+        write_file("${at}/trunk/current/avra3", "current")
+        write_file("${at}/trunk/c1/avra3", "built")
+        write_file("${at}/trunk/c2.next/src/packages/avra3/log", "building")
+        write_file("${at}/store/answers/00/a", "a")
+        write_file("${at}/store/kept-x.keep", "k")
+        write_file("${at}/store/learned.x.draft", "d")
+        write_file("${at}/store/pack-x/a", "a")
+        write_file("${at}/cache/cas/a", "a")
+        write_file("${at}/first/a", "a")
         let _ = kept_only(at)
         then "keeps the tree a lane starts as, every store and cache, the trunk's builders and what a claimed lane reads; drops only a lane's tree and temporary files" {
             exists("${at}/first/a") &&
@@ -2185,17 +2122,17 @@ spec "wisp2/remote" {
         )
         let same = store_at(at)
         let none_edited = engine_edits(at)
-        let _ = write_text("${at}/packages/std-engine/src/store/tests/disk_spec.av", "b\n")
-        let _ = write_text("${at}/packages/std-ir/src/ir.av", "b\n")
+        write_file("${at}/packages/std-engine/src/store/tests/disk_spec.av", "b\n")
+        write_file("${at}/packages/std-ir/src/ir.av", "b\n")
         let tested = store_at(at)
-        let _ = write_text("${at}/packages/std-engine/src/store/disk.av", "b\n")
+        write_file("${at}/packages/std-engine/src/store/disk.av", "b\n")
         let edited = store_at(at)
         let edits = engine_edits(at)
         let digest = engine_digest_at(at) ?? "none"
-        let _ = write_text("${at}/packages/std-engine/src/store/more.av", "c\n")
+        write_file("${at}/packages/std-engine/src/store/more.av", "c\n")
         let grown = engine_digest_at(at) ?? "none"
         let _ = by_sh("cd ${at} && git branch -D pipeline-rebuild")
-        let _ = write_text("${at}/packages/std-engine/src/store/disk.av", "a\n")
+        write_file("${at}/packages/std-engine/src/store/disk.av", "a\n")
         then "shares the store where its engine is the trunk's, whatever its tests and its back end are" {
             same == RemoteStore.Shared && tested == RemoteStore.Shared && none_edited.is_empty()
         }
@@ -2210,24 +2147,15 @@ spec "wisp2/remote" {
     }
     given "a save while a run is live" {
         let at = laid_bench("kept-busy")
-        let _ = make_dirs("${at}/lanes/live")
-        let _ = write_text("${at}/lanes/live/a", "a")
-        let _ = make_dirs("${at}/lanes/live/.warm-bin")
-        let _ = write_text("${at}/lanes/live/.warm-bin/avra2", "compiler")
-        let _ = make_dirs("${at}/lanes/live/packages/p/.avra-cache")
-        let _ = write_text("${at}/lanes/live/packages/p/.avra-cache/keep", "cache")
-        let _ = make_dirs("${at}/lanes/old")
-        let _ = write_text("${at}/lanes/old/a", "a")
-        let _ = make_dirs("${at}/warm/live")
-        let _ = write_text("${at}/warm/live/7", "live share\n")
-        let _ = make_dirs("${at}/tmp/7")
-        let _ = write_text("${at}/tmp/7/a", "a")
-        let _ = make_dirs("${at}/tmp/8")
-        let _ = write_text("${at}/tmp/8/a", "a")
-        let _ = make_dirs("${at}/store/answers/00")
-        let _ = write_text("${at}/store/answers/00/a", "a")
-        let _ = make_dirs("${at}/cache/cas")
-        let _ = write_text("${at}/cache/cas/a", "a")
+        write_file("${at}/lanes/live/a", "a")
+        write_file("${at}/lanes/live/.warm-bin/avra2", "compiler")
+        write_file("${at}/lanes/live/packages/p/.avra-cache/keep", "cache")
+        write_file("${at}/lanes/old/a", "a")
+        write_file("${at}/warm/live/7", "live share\n")
+        write_file("${at}/tmp/7/a", "a")
+        write_file("${at}/tmp/8/a", "a")
+        write_file("${at}/store/answers/00/a", "a")
+        write_file("${at}/cache/cas/a", "a")
         let _ = kept_only(at)
         then "keeps its lane, caches and every store while live, and still lets go of what ended" {
             exists("${at}/lanes/live/a") &&
@@ -2242,7 +2170,7 @@ spec "wisp2/remote" {
     }
     given "a run on a disk that lost a write" {
         let at = laid_bench("torn")
-        let _ = write_text("${at}/warm/torn", "")
+        write_file("${at}/warm/torn", "")
         let _ = there(at, "go t 15 . share dHJ1ZQ== -")
         then "is told its answer may be wrong" {
             said("${at}/warm/runs/15/err").contains("this runner's disk lost a write")
@@ -2251,7 +2179,7 @@ spec "wisp2/remote" {
     given "a link sent in a change" {
         let at = laid_bench("link")
         let _ = by_sh("ln -s a ${at}/laid/l")
-        let _ = write_text("${at}/laid/.warm-change", "+${LINK_A}\n")
+        write_file("${at}/laid/.warm-change", "+${LINK_A}\n")
         let _ = there(at, "take t two", "tar -cf - -C ${at}/laid .warm-change l | ")
         then "is held by its own identity, so it is listed and not sent again" {
             place(at, "level t two k share") == RemotePlace.Differs(["1 a", "2 b c", LINK_A])
@@ -2265,14 +2193,13 @@ spec "wisp2/remote" {
         let at = laid_bench("first-link")
         let _ = make_dirs("${at}/first")
         let _ = by_sh("ln -s a ${at}/first/l")
-        let _ = write_text("${at}/first/.warm-list", "${LINK_A}\n")
+        write_file("${at}/first/.warm-list", "${LINK_A}\n")
         then "the link is read by what it names, so it is held" { place(at, "level u x k share") == RemotePlace.Differs([LINK_A]) }
     }
     given "a lane new to a runner that holds a saved tree" {
         let at = laid_bench("first")
-        let _ = make_dirs("${at}/first")
-        let _ = write_text("${at}/first/a", "old a")
-        let _ = write_text("${at}/first/.warm-list", "${OLD_A}\n")
+        write_file("${at}/first/a", "old a")
+        write_file("${at}/first/.warm-list", "${OLD_A}\n")
         then "starts as a copy of it" {
             place(at, "level u x k share") == RemotePlace.Differs([OLD_A]) &&
                 said("${at}/lanes/u/a") == "old a"
@@ -2286,8 +2213,7 @@ spec "wisp2/remote" {
         let twin = RemoteLaneId("land-one-2")
         let _ = p1.keeps(lane, RemoteSent { tree: "one", files: ["9 a"] })
         let _ = p2.keeps(lane, RemoteSent { tree: "two", files: ["9 b"] })
-        let _ = make_dirs("${at}/sent/${lane.of}.p1.change")
-        let _ = write_text("${at}/sent/${lane.of}.p1.change/.warm-change", "-9 a\\n")
+        write_file("${at}/sent/${lane.of}.p1.change/.warm-change", "-9 a\\n")
         let _ = p1.keeps(twin, RemoteSent { tree: "three", files: ["9 c"] })
         then "go for the lane that is forgotten on every runner, and another lane's stay" {
             Runner.forgot(at, lane)
@@ -2305,10 +2231,8 @@ spec "wisp2/remote" {
         let orphan = RemoteLaneId("orphan")
         let _ = runner.keeps(old, RemoteSent { tree: "one", files: ["9 a"] })
         let _ = runner.keeps(fresh, RemoteSent { tree: "two", files: ["9 b"] })
-        let _ = make_dirs("${at}/sent/${old.of}.p1.change")
-        let _ = write_text("${at}/sent/${old.of}.p1.change/.warm-change", "-9 a\\n")
-        let _ = make_dirs("${at}/sent/${orphan.of}.p1.change")
-        let _ = write_text("${at}/sent/${orphan.of}.p1.change/.warm-change", "-9 c\\n")
+        write_file("${at}/sent/${old.of}.p1.change/.warm-change", "-9 a\\n")
+        write_file("${at}/sent/${orphan.of}.p1.change/.warm-change", "-9 c\\n")
         let before = wall_secs() - 3 * 60 * 60
         let _ = dated("${at}/sent/${old.of}.p1", before)
         let _ = dated("${at}/sent/${old.of}.p1.change", before)
@@ -2325,9 +2249,8 @@ spec "wisp2/remote" {
     }
     given "a lane new to a runner whose saved tree holds a file that is not what its list says" {
         let at = laid_bench("first-drifted")
-        let _ = make_dirs("${at}/first")
-        let _ = write_text("${at}/first/a", "drifted a")
-        let _ = write_text("${at}/first/.warm-list", "${OLD_A}\n")
+        write_file("${at}/first/a", "drifted a")
+        write_file("${at}/first/.warm-list", "${OLD_A}\n")
         then "the file is not taken as held, so it is sent" { place(at, "level u x k share") == RemotePlace.Differs([]) }
     }
     given "a lane's name" {
@@ -2369,11 +2292,11 @@ spec "wisp2/remote" {
     }
     given "a runner pack whose saved tree is not what its list says" {
         let at = pack_bench("pack-tree")
-        let _ = write_text("${at}/first/a", "changed\n")
+        write_file("${at}/first/a", "changed\n")
         then "is refused, naming the file" {
             pack_problems(at, avra2_identity(at)).contains("the saved tree has a unlike its list")
         }
-        let _ = write_text("${at}/first/.warm-was", "")
+        write_file("${at}/first/.warm-was", "")
         then "a change cut short too" {
             pack_problems(at, avra2_identity(at))
                 .contains("the saved tree holds a half-applied change")
@@ -2381,7 +2304,7 @@ spec "wisp2/remote" {
     }
     given "a runner pack whose saved tree keeps its last change and a link to a directory" {
         let at = pack_bench("pack-link")
-        let _ = write_text("${at}/first/.warm-change", "+1 a\n")
+        write_file("${at}/first/.warm-change", "+1 a\n")
         let _ = by_sh(
             "cd ${at}/first && mkdir -p d && ln -s d l && echo \"\$(printf d | git hash-object --stdin) l\" >> .warm-list",
         )
@@ -2391,8 +2314,7 @@ spec "wisp2/remote" {
     }
     given "a runner pack holding a lane whose compiler is another machine's" {
         let at = pack_bench("pack-lane")
-        let _ = make_dirs("${at}/lanes/old")
-        let _ = write_text("${at}/lanes/old/.warm-list", "")
+        write_file("${at}/lanes/old/.warm-list", "")
         let _ = elf("${at}/lanes/old/.warm-bin/avra3", 62)
         then "is refused, naming the lane and the compiler" {
             pack_problems(at, avra2_identity(at))
@@ -2444,18 +2366,17 @@ spec "wisp2/remote" {
 
 spec "a warm lane's stage 1 build" {
     let at = plain("stage-one")
-    let _ = make_dirs("${at}/packages/avra3/build")
     let _ = make_dirs("${at}/bin")
-    let _ = write_text("${at}/packages/avra3/build/avra3", "#!/bin/sh\necho old\n")
-    let _ = write_text("${at}/packages/avra3/build/avra3.stamp", "oldrun\n")
-    let _ = write_text("${at}/cmd.sh", tree_build("newrun"))
+    write_file("${at}/packages/avra3/build/avra3", "#!/bin/sh\necho old\n")
+    write_file("${at}/packages/avra3/build/avra3.stamp", "oldrun\n")
+    write_file("${at}/cmd.sh", tree_build("newrun"))
     let failing = by_sh(
         "printf '#!/bin/sh\\necho broken >&2; exit 2\\n' > '${at}/bin/avra3'; chmod +x '${at}/bin/avra3' '${at}/packages/avra3/build/avra3'; cd '${at}' && PATH='${at}/bin':\$PATH sh cmd.sh >/dev/null 2>&1; echo \$?",
     )
         .trim()
     let gone = !exists("${at}/packages/avra3/build/avra3") &&
         !exists("${at}/packages/avra3/build/avra3.stamp")
-    let _ = write_text(
+    write_file(
         "${at}/bin/avra3",
         "#!/bin/sh\nmkdir -p packages/avra3/build\nprintf '#!/bin/sh\\necho new\\n' > packages/avra3/build/avra3\nchmod +x packages/avra3/build/avra3\n",
     )
@@ -2478,9 +2399,9 @@ spec "a store-installed avra3 behind another run's stamp" {
     let _ = make_dirs("${at}/store/wisp2-build/k1")
     let bin = "${at}/lanes/l/packages/avra3/build/avra3"
     let stamp = "${bin}.stamp"
-    let _ = write_text(bin, "#!/bin/sh\necho old\n")
-    let _ = write_text(stamp, "anotherrun\n")
-    let _ = write_text("${at}/store/wisp2-build/k1/avra3", "new-binary")
+    write_file(bin, "#!/bin/sh\necho old\n")
+    write_file(stamp, "anotherrun\n")
+    write_file("${at}/store/wisp2-build/k1/avra3", "new-binary")
     let _ = by_sh(
         "chmod +x '${bin}' '${at}/store/wisp2-build/k1/avra3'; touch -t 202001010000 '${bin}'; touch '${stamp}'",
     )

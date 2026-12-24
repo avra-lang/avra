@@ -1,9 +1,9 @@
 // One connection a runner for the whole machine: thirty drivers over forty runners leave forty, and a driver killed with all
 // it started takes none from another. The far end is this machine's own sshd, and a stand-in carries what the pipe would.
-use @std.io.{env, make_dirs, removed_tree, write_text}
+use @std.io.{env, make_dirs, removed_tree}
 use @std.path.{joined_path}
 use @std.process.{cmd, tool_at}
-use @std.test.{AWAITED, same}
+use @std.test.{AWAITED, same, write_file}
 use remote.net.{pipe_script, reaper_script, shared_config, socket_named}
 
 /// A bench of this spec's own under `build/masters-spec`.
@@ -46,13 +46,13 @@ fn words_of(said: string) -> string { said.split("\n").flat_map((l) -> l.split("
 /// each case starts of it carries `at` in its words.
 fn reached_home(at: string, count: int) -> string {
     let _ = make_dirs(joined_path(at, "bin"))
-    let _ = write_text(joined_path(at, "pipe.sh"), pipe_script(at))
+    write_file(joined_path(at, "pipe.sh"), pipe_script(at))
     // waits until as many as it is told run through a connection
-    let _ = write_text(
+    write_file(
         joined_path(at, "asked"),
         "#!/bin/sh\n${AWAITED}asking() { [ \"\$(cat '${at}/in' 2>/dev/null | wc -l)\" -ge \"\$1\" ]; }\nawaited \"\$1 that ask\" \"asking \$1\"\n",
     )
-    let _ = write_text(
+    write_file(
         joined_path(at, "bin/dumbpipe"),
         "#!/bin/bash\n# ${at}\nexec perl -MIO::Socket::INET -MIO::Select -e 'my \$s = IO::Socket::INET->new(PeerAddr => \"127.0.0.1\", PeerPort => \$ARGV[0]) or exit 1; my \$r = IO::Select->new(\$s, \\*STDIN); while (1) { for my \$h (\$r->can_read) { my \$n = sysread(\$h, my \$b, 65536); exit 0 unless \$n; syswrite(\$h == \$s ? \\*STDOUT : \$s, \$b) } }' \"\$(cat '${at}/port')\" '${at}'\n",
     )
@@ -62,7 +62,7 @@ fn reached_home(at: string, count: int) -> string {
             "r${i}",
             joined_path(at, "r${i}.sock"),
         )
-        let _ = write_text(joined_path(at, "r${i}.conf"), ssh_config("r${i}", at, shared))
+        write_file(joined_path(at, "r${i}.conf"), ssh_config("r${i}", at, shared))
     }
     sh(
         "cd '${at}' && chmod 700 . && chmod +x bin/dumbpipe asked && ssh-keygen -q -t ed25519 -N '' -f key && ssh-keygen -q -t ed25519 -N '' -f host && cp key.pub authorized && chmod 600 authorized && port=\$((20000 + \$\$ % 20000)) && echo \$port > port && printf '%s\\n' \"Port \$port\" 'ListenAddress 127.0.0.1' 'HostKey ${at}/host' 'AuthorizedKeysFile ${at}/authorized' 'PidFile ${at}/sshd.pid' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'UsePAM no' 'StrictModes no' 'MaxSessions 256' 'MaxStartups 100:30:300' > sshd.conf && /usr/sbin/sshd -f '${at}/sshd.conf' -E '${at}/sshd.log' && echo stands",
@@ -153,7 +153,7 @@ spec "the connections of every driver on this machine" {
                 at,
                 joined_path(one, socket_named("p5", at)),
             )
-            let _ = write_text(joined_path(at, "p5.conf"), ssh_config("p5", at, shared))
+            write_file(joined_path(at, "p5.conf"), ssh_config("p5", at, shared))
         }
         let said = sh(
             "ask() { PATH=\"\$1/bin:\$PATH\" ssh -F \"\$1/p5.conf\" w 'echo \$SSH_CONNECTION' </dev/null 2>/dev/null | cut -d' ' -f4; }; for i in 1 2 3; do [ \"\$(ask '${one}')\" = \"\$(cat '${one}/port')\" ] && [ \"\$(ask '${two}')\" = \"\$(cat '${two}/port')\" ] && echo each; done; ls '${one}' | grep -c '^p5-.*sock'",
@@ -170,7 +170,7 @@ spec "the connections of every driver on this machine" {
         let warm = "${root}/.avra/warm"
         let mine = "${warm}/drivers/2-2"
         for d in ["${warm}/masters/proxies", "${warm}/drivers/1-1", mine] { let _ = make_dirs(d) }
-        let _ = write_text("${mine}/reaper.sh", reaper_script(mine, 2147483647))
+        write_file("${mine}/reaper.sh", reaper_script(mine, 2147483647))
         let left = sh(
             "sleep 1000 & p=\$!; awaited 'the sleeper' \"runs_as \$p sleep\"; { echo \$p; ps -ww -o lstart= -p \$p; ps -ww -o command= -p \$p; } > '${warm}/masters/proxies/'\$p.dumb; bash '${mine}/reaper.sh'; awaited 'the driver that is gone to go' \"[ ! -d '${warm}/drivers/1-1' ]\"; ls '${warm}'; ls '${warm}/drivers'; ls '${warm}/masters/proxies' | wc -l; kill -0 \$p && echo runs; kill \$p",
         )

@@ -31,10 +31,9 @@ use @std.io.{
     removed_tree,
     this_process,
     write_bytes,
-    write_text,
 }
-use @std.test.{Answer, Same, facts, same}
-use @std.time.{now_ms, wall_secs}
+use @std.test.{Answer, case_dir, facts, Same, same, write_file}
+use @std.time.{wall_secs}
 
 @Encoded
 type Words = { words: string }
@@ -98,14 +97,9 @@ fn definitions_read() -> List<EngineDefinition> {
 /// A big blob's octets, one for each `seed`.
 fn octets(seed: int) -> Bytes { [(i * seed + seed) % 251 for i in 0..100000].bytes()! }
 
-/// This run's own directory, removed after each case.
-once fn run_base() -> string { "/tmp/avra-engine-compaction-${this_process()}-${now_ms()}" }
-
-/// What `body` answers over a store directory of the case's own, left behind by none.
+/// What `body` answers over a store directory of the case's own.
 fn in_dir<A: Answer>(case: string, body: fn(EnginePath) -> A) -> A {
-    let verdict = body(EnginePath("${run_base()}/${case}"))
-    let _ = removed_tree(run_base())
-    verdict
+    body(EnginePath("${case_dir()}/${case}"))
 }
 
 /// One process: an engine over the store in `dir` that resumes the frontier, sets the source to `words`, asks the
@@ -206,7 +200,7 @@ spec "compaction — what the kept frontiers reach" {
         in_dir(
             "retired",
             (dir) -> {
-                let root = "${run_base()}/gone-program"
+                let root = "${case_dir()}/gone-program"
                 let _ = make_dirs(root)
                 let kept = ran_kept(dir, "p", null, "a")
                 let gone = ran_kept(dir, "q", root, "bbbb")
@@ -225,9 +219,8 @@ spec "compaction — what the kept frontiers reach" {
         in_dir(
             "goes_with",
             (dir) -> {
-                let package = "${run_base()}/package"
-                let _ = make_dirs(package)
-                let _ = write_text("${package}/a-manifest", "")
+                let package = "${case_dir()}/package"
+                write_file("${package}/a-manifest", "")
                 let store = disk_store(dir)
                 let e = Engine.opened(store, definitions())
                 e.goes_with.set(package)
@@ -247,9 +240,9 @@ spec "compaction — what the kept frontiers reach" {
         in_dir(
             "emptied",
             (dir) -> {
-                let root = "${run_base()}/emptied-program"
+                let root = "${case_dir()}/emptied-program"
                 let _ = make_dirs("${root}/src")
-                let _ = write_text("${root}/a-manifest", "")
+                write_file("${root}/a-manifest", "")
                 let gone = ran_kept(dir, "q", root, "bbbb")
                 let _ = ran_kept(dir, "p", null, "a", true)
                 let stood = holds(dir, gone.blob)
@@ -263,9 +256,8 @@ spec "compaction — what the kept frontiers reach" {
         in_dir(
             "standing",
             (dir) -> {
-                let root = "${run_base()}/standing-program"
-                let _ = make_dirs(root)
-                let _ = write_text("${root}/a-manifest", "")
+                let root = "${case_dir()}/standing-program"
+                write_file("${root}/a-manifest", "")
                 let kept = ran_kept(dir, "p", null, "a")
                 let other = ran_kept(dir, "q", root, "bbbb")
                 let _ = ran_kept(dir, "p", null, "a", true)
@@ -364,7 +356,7 @@ spec "compaction — what the kept frontiers reach" {
                 let _ = linker.placed(object)
                 linker.closed()
                 let left = "${dir.of}/leases/0-0.lease"
-                let _ = write_text(left, "sixteen octets!!")
+                write_file(left, "sixteen octets!!")
                 e.kept_frontier("w")
                 let _ = e.compacted()
                 store.closed()
@@ -515,7 +507,7 @@ spec "compaction — what the kept frontiers reach" {
             "stray",
             (dir) -> {
                 let made = ran(dir, "a")
-                let _ = write_text("${dir.of}/blobs/00000000000000010000000000000002", "left")
+                write_file("${dir.of}/blobs/00000000000000010000000000000002", "left")
                 let store = disk_store(dir)
                 let before = store.stray_files()
                 let _ = Engine.opened(store, definitions()).compacted()
@@ -760,7 +752,7 @@ fn kept_flat(dir: EnginePath, layout: string, rests: bool) {
 /// What a compaction came to over a frontier kept so: whether it ended, its answer is here, asking again works anything
 /// out, and how many answers are lost.
 fn came_over(layout: string, rests: bool) -> string {
-    let dir = EnginePath("${run_base()}/older")
+    let dir = EnginePath("${case_dir()}/older")
     kept_worlds(dir, 4)
     let first = ran(dir, "a")
     kept_flat(dir, layout, rests)
@@ -772,9 +764,7 @@ fn came_over(layout: string, rests: bool) -> string {
     )
     let came = came_to(dir)
     let again = ran(dir, "a")
-    let out = "${came} ${holds(dir, first.blob)} ${again.worked} ${lost(dir)}"
-    let _ = removed_tree(dir.of)
-    out
+    "${came} ${holds(dir, first.blob)} ${again.worked} ${lost(dir)}"
 }
 
 spec "a compaction and frontiers other compilers kept" {
@@ -1157,21 +1147,19 @@ spec "a compaction and the code a question ran" {
 
 spec "how long since a frontier was kept" {
     then "fourteen days unkept retire it, as does its keeper's note gone; a time counted from a boot, or one the clock has gone back before, does not" {
-        let store = disk_store(EnginePath("${run_base()}/ages"))
+        let store = disk_store(EnginePath("${case_dir()}/ages"))
         let e = Engine.opened(store, [])
         let now = wall_secs() * 1000
         let day = 86400000
         let told = [now, now - 13 * day, now - 15 * day, 22000000, now + 30 * day]
             .map((at) -> retired_at(e, at))
-        let root = "${run_base()}/ages-program"
-        let _ = make_dirs(root)
-        let _ = write_text("${root}/a-manifest", "")
+        let root = "${case_dir()}/ages-program"
+        write_file("${root}/a-manifest", "")
         e.kept_frontier("k", root)
         let kept = e.retired("k")
         store.name(e.keeper_of("k", LAYOUT), hash("a note that is gone".bytes()))
         let gone = e.retired("k")
         store.closed()
-        let _ = removed_tree(run_base())
         same(
             "${told.map("${it}").join(" ")} | ${kept} ${gone}",
             "false false true false false | false true",
@@ -1404,9 +1392,9 @@ spec "a compaction is owed by what was let go of" {
         in_dir(
             "retired_owed",
             (dir) -> {
-                let root = "${run_base()}/gone-program"
+                let root = "${case_dir()}/gone-program"
                 let _ = make_dirs(root)
-                let _ = write_text("${root}/a-manifest", "")
+                write_file("${root}/a-manifest", "")
                 let _ = ran_kept(dir, "p", null, "a")
                 let _ = ran_kept(dir, "q", root, "bbbb")
                 let stood = owed_in(dir)

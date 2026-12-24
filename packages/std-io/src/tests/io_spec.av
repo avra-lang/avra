@@ -1,7 +1,8 @@
-// The host's files and environment, round-tripped on a scratch
-// directory under TMPDIR: what stands at a path, a file written and
+// The host's files and environment, round-tripped in the folder of
+// each case: what stands at a path, a file written and
 // read whole, a directory listed in byte order, and every refusal in
 // its own words with its path.
+use @std.test.{case_dir, write_file}
 use @std.io.{
     append_bytes,
     cleared,
@@ -24,21 +25,8 @@ use @std.io.{
     env_or,
 }
 
-/// The scratch directory, made.
-fn scratch() -> string {
-    let dir = "${env_or("TMPDIR", "/tmp")}/avra-io-spec"
-    let _ = make_dirs(dir)
-    dir
-}
-
-/// A path under the scratch directory with nothing standing at it —
-/// a directory left by an earlier run is emptied first.
-fn fresh(name: string) -> string {
-    let p = "${scratch()}/${name}"
-    for n in list_dir(p) catch [] { let _ = remove("${p}/${n}") }
-    let _ = remove(p)
-    p
-}
+/// A path in the folder of its case, with nothing standing at it.
+fn fresh(name: string) -> string { "${case_dir()}/${name}" }
 
 fn message(r: Result<string, IoError>) -> string {
     match r { .Ok(t) -> "ok: ${t}", .Err(e) -> e.describe().message }
@@ -57,24 +45,24 @@ spec "std/io" {
         then "a path with nothing at it is missing, not an error" { kind(kind_of(fresh("nothing"))) == "missing" }
         then "a written file is a file" {
             let p = fresh("k.txt")
-            let _ = write_text(p, "x")
+            write_file(p, "x")
             kind(kind_of(p)) == "file"
         }
         then "exists / is_file / is_dir agree with kind_of" {
             let p = fresh("e.txt")
-            let _ = write_text(p, "")
-            exists(p) && is_file(p) && !is_dir(p) && is_dir(scratch()) && !exists(fresh("gone"))
+            write_file(p, "")
+            exists(p) && is_file(p) && !is_dir(p) && is_dir(case_dir()) && !exists(fresh("gone"))
         }
     }
     given "a file written and read whole" {
         then "the text round-trips, newlines and all" {
             let p = fresh("rt.txt")
-            let _ = write_text(p, "one\ntwo\n")
+            write_file(p, "one\ntwo\n")
             message(read_text(p)) == "ok: one\ntwo\n"
         }
         then "an empty file reads as empty text — not as a refusal" {
             let p = fresh("empty.txt")
-            let _ = write_text(p, "")
+            write_file(p, "")
             message(read_text(p)) == "ok: "
         }
         then "write_text answers the path it wrote" {
@@ -83,20 +71,20 @@ spec "std/io" {
         }
         then "a second write replaces the first whole" {
             let p = fresh("twice.txt")
-            let _ = write_text(p, "long first text")
-            let _ = write_text(p, "short")
+            write_file(p, "long first text")
+            write_file(p, "short")
             message(read_text(p)) == "ok: short"
         }
         then "text beyond ASCII survives" {
             let p = fresh("u.txt")
-            let _ = write_text(p, "héllo — 日本")
+            write_file(p, "héllo — 日本")
             message(read_text(p)) == "ok: héllo — 日本"
         }
         then "`text_at` answers the text, an empty file's empty, and none where nothing stands" {
             let p = fresh("at.txt")
             let empty = fresh("at-empty.txt")
-            let _ = write_text(p, "held")
-            let _ = write_text(empty, "")
+            write_file(p, "held")
+            write_file(empty, "")
             text_at(p) == "held" && text_at(empty) == "" && text_at(fresh("at-gone.txt")) == null
         }
     }
@@ -106,7 +94,7 @@ spec "std/io" {
             message(read_text(p)) == "`${p}` does not exist"
         }
         then "reading a directory" {
-            message(read_text(scratch())) == "`${scratch()}` is a directory"
+            message(read_text(case_dir())) == "`${case_dir()}` is a directory"
         }
         then "writing under a directory that is not there" {
             let p = "${fresh("no-such-dir")}/f.txt"
@@ -124,18 +112,15 @@ spec "std/io" {
         then "a file renamed stands under its new name alone" {
             let from = fresh("moved-from.txt")
             let to = fresh("moved-to.txt")
-            let _ = write_text(from, "carried")
+            write_file(from, "carried")
             message(renamed(from, to)) == "ok: ${to}" && !exists(from) && text_at(to) == "carried"
         }
         then "a directory renamed carries what it holds" {
             let from = fresh("moved-dir")
             let to = fresh("moved-dir-to")
-            let _ = make_dirs(from)
-            let _ = write_text("${from}/inside.txt", "held")
+            write_file("${from}/inside.txt", "held")
             let moved = message(renamed(from, to))
             let read = text_at("${to}/inside.txt")
-            let _ = remove("${to}/inside.txt")
-            let _ = remove(to)
             moved == "ok: ${to}" && read == "held" && !exists(from)
         }
         then "renaming what is not there" {
@@ -150,10 +135,9 @@ spec "std/io" {
     given "directories" {
         then "list_dir answers names in byte order, `.` and `..` left out" {
             let d = fresh("listed")
-            let _ = make_dirs(d)
-            let _ = write_text("${d}/b", "")
-            let _ = write_text("${d}/a9", "")
-            let _ = write_text("${d}/a10", "")
+            write_file("${d}/b", "")
+            write_file("${d}/a9", "")
+            write_file("${d}/a10", "")
             (list_dir(d) catch []).join(",") == "a10,a9,b"
         }
         then "an empty directory lists as nothing" {
@@ -163,9 +147,8 @@ spec "std/io" {
         }
         then "a directory whose names pass a megabyte together lists every one in order, and is removed whole" {
             let d = fresh("crowded")
-            let _ = make_dirs(d)
             let names = ["${1000000 + i}-of-a-directory-of-many" for i in 0..40000]
-            for n in names { let _ = write_text("${d}/${n}", "") }
+            for n in names { write_file("${d}/${n}", "") }
             let listed = list_dir(d) catch []
             names.join("/").length > 1048576 &&
                 listed == names &&
@@ -174,7 +157,7 @@ spec "std/io" {
         }
         then "listing a file is not a directory" {
             let p = fresh("plain.txt")
-            let _ = write_text(p, "")
+            write_file(p, "")
             match list_dir(p) {
                 .Ok(_) -> false,
                 .Err(e) -> e.describe().message == "`${p}` is not a directory",
@@ -190,12 +173,12 @@ spec "std/io" {
         }
         then "make_dirs where a file stands is not a directory" {
             let p = fresh("file-not-dir")
-            let _ = write_text(p, "")
+            write_file(p, "")
             message(make_dirs("${p}/sub")) == "`${p}/sub` is not a directory"
         }
         then "remove takes a file, and an empty directory" {
             let p = fresh("rm.txt")
-            let _ = write_text(p, "")
+            write_file(p, "")
             let d = fresh("rm-dir")
             let _ = make_dirs(d)
             message(remove(p)) == "ok: ${p}" &&
@@ -205,8 +188,7 @@ spec "std/io" {
         }
         then "remove refuses a directory with contents, in the host's words" {
             let d = fresh("full")
-            let _ = make_dirs(d)
-            let _ = write_text("${d}/x", "")
+            write_file("${d}/x", "")
             match remove(d) { .Ok(_) -> false, .Err(e) -> e is .Failed }
         }
     }
@@ -217,23 +199,22 @@ spec "std/io" {
     }
     given "a tree removed" {
         then "every file and directory under it is gone, and so is it" {
-            let root = "${scratch()}/tree-removed"
-            let _ = make_dirs("${root}/a/b")
-            let _ = write_text("${root}/a/b/leaf.txt", "x")
-            let _ = write_text("${root}/top.txt", "y")
+            let root = "${case_dir()}/tree-removed"
+            write_file("${root}/a/b/leaf.txt", "x")
+            write_file("${root}/top.txt", "y")
             removed_tree(root) is .Ok && !exists(root)
         }
-        then "nothing standing there is no refusal" { removed_tree("${scratch()}/never-made") is .Ok }
+        then "nothing standing there is no refusal" { removed_tree("${case_dir()}/never-made") is .Ok }
         then "cleared away, it is gone, and nothing standing there is fine" {
-            let root = "${scratch()}/tree-cleared"
-            let _ = write_text("${root}/a/leaf.txt", "x", makes_dirs: true)
+            let root = "${case_dir()}/tree-cleared"
+            write_file("${root}/a/leaf.txt", "x")
             cleared(root)
             cleared(root)
             !exists(root)
         }
         then "cleared away where it can't be, what stands is left" {
             let p = fresh("cleared-file")
-            let _ = write_text(p, "x")
+            write_file(p, "x")
             cleared("${p}/sub")
             removed_tree("${p}/sub") is .Err && text_at(p) == "x"
         }
@@ -244,8 +225,7 @@ spec "std/io" {
             message(write_text("${d}/a.txt", "x")) == "`${d}/a.txt` does not exist" && !exists(d)
         }
         then "asked to make its directories, each verb makes them all" {
-            let d = "${scratch()}/made-by-write"
-            cleared(d)
+            let d = "${case_dir()}/made-by-write"
             message(write_text("${d}/a/b/t.txt", "x", makes_dirs: true)) == "ok: ${d}/a/b/t.txt" &&
                 message(write_bytes("${d}/c/b.bin", "y".bytes(), makes_dirs: true)) == "ok: ${d}/c/b.bin" &&
                 message(append_bytes("${d}/e/l.log", "z".bytes(), makes_dirs: true)) == "ok: ${d}/e/l.log" &&
@@ -255,7 +235,7 @@ spec "std/io" {
         }
         then "a directory that can't be made is the write's failure" {
             let p = fresh("in-the-way")
-            let _ = write_text(p, "")
+            write_file(p, "")
             message(write_text("${p}/sub/t.txt", "x", makes_dirs: true)) == "`${p}/sub` is not a directory"
         }
         then "a name alone has no directory to make" {
