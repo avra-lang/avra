@@ -1,17 +1,22 @@
-//! A record's marked fields as columns over a list of it — one list per field — derived from the record, so a field
+//! A record's marked fields as columns over a list of it — one column per field — derived from the record, so a field
 //! marked is a column with no second edit.
-use @std.meta.{Directive, Field, Type, beside, literal}
+use @std.meta.{Directive, Field, Kind, Type, beside, literal}
 use @std.text.{capitalized}
+use numbers.{SyntaxByKind, SyntaxKindSet, SyntaxPlaces, kind_set}
 
-/// `@derive(Columns)` gives a record `T` a type `TColumns` holding, for each field marked `@column`, the list of that
-/// field over many `T`s, and `fn columns_of(xs: List<T>) -> TColumns` building it; and `fn parts_named() ->
-/// List<string>`, every name each field marked `@parts` lists.
+/// `@derive(Columns)` gives a record `T` a type `TColumns` holding, for each field marked `@column`, that field of each
+/// of many `T`s by the kind it is of — a flag's the set of the kinds flagged — and `fn columns_of(places: SyntaxPlaces, xs: List<T>) -> TColumns` building it, `xs`
+/// in the places' order; and `fn parts_named() -> List<string>`, every name each field marked `@parts` lists.
 export trait Columns {
     static fn derive(t: Type) -> List<Directive> {
         let held = [f for f in t.fields if marked(f, "column")]
         let named = "${capitalized(t.name)}Columns"
-        let fields = [quote { type _ = { ${f.name}: List<${f.ty}> } } for f in held]
-        let inits = [quote { R { ${f.name}: xs.map((x) -> x.${f}) } } for f in held]
+        let fields = [if f.kind is .Bool { quote { type _ = { ${f.name}: SyntaxKindSet } } } else { quote { type _ = { ${f.name}: SyntaxByKind<${f.ty}> } } } for f in held]
+        let inits = [if f.kind is .Bool {
+            quote { R { ${f.name}: kind_set([k for i, k in places.kinds if xs[i].${f}]) } }
+        } else {
+            quote { R { ${f.name}: SyntaxByKind { places: places, of: xs.map((x) -> x.${f}) } } }
+        } for f in held]
         let parts = [quote { self.${f} } for f in t.fields if marked(f, "parts")]
         [
             beside(
@@ -19,7 +24,7 @@ export trait Columns {
                 quote {
                     export type ${named} = { ..${fields} }
 
-                    export fn columns_of(xs: List<${t}>) -> ${named} { ${named} { ..${inits} } }
+                    export fn columns_of(places: SyntaxPlaces, xs: List<${t}>) -> ${named} { ${named} { ..${inits} } }
 
                     impl ${t} {
                         fn parts_named() -> List<string> { [..${parts}].flatten() }

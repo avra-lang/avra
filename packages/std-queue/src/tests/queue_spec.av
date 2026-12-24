@@ -1,10 +1,28 @@
 // The memory home, held to the laws every home keeps.
-use @std.queue.{HomeError, Memory, Order, Overflow, Queue, Terms, key, memory_of, open_queue}
-use @std.time.{ms}
+use @std.queue.{
+    Delivery,
+    HomeError,
+    Memory,
+    Order,
+    Overflow,
+    Queue,
+    Terms,
+    key,
+    memory_of,
+    open_queue,
+}
+use @std.test.{same}
+use @std.time.{Duration, ms}
 use laws.{broken, broken_of, delay_laws, laws}
 
 fn memory(t: Terms) -> Result<Queue<int>, HomeError> {
     open_queue<int>("jobs", t)
+}
+
+/// A memory home that hands no item back: a release of it fails.
+fn unreleasing(t: Terms) -> Result<Queue<int>, HomeError> {
+    let q = memory(t)?
+    q with { home: q.home with { release: (_d: Delivery<int>, _after: Duration) -> .Err(HomeError.Denied) } }
 }
 
 /// A memory home of room for `capacity` under `order`.
@@ -56,6 +74,14 @@ spec "std/queue" {
         }
         then "keeps every law of a delayed send" {
             broken_of(delay_laws(), memory).join("; ") == ""
+        }
+    }
+    given "a home whose release fails" {
+        then "breaks every law that releases, a backoff that only looks held among them" {
+            same(
+                broken(unreleasing).join("; "),
+                "counts handler starts across attempts; redelivers a released item with a new epoch; holds a released item back until its backoff ends; hands a released item out once its backoff is spent; keeps a backing-off item's place ahead of a later send; lets another key pass a backing-off item under by_key; lets a later key pass a backing-off key's next item under by_key; hands out the older send first when two keys each have a due item under by_key; refuses a release from before a redelivery",
+            )
         }
     }
     given "a key" {

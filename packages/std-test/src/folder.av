@@ -2,9 +2,9 @@
 //! lies in one of the group's, which every case under it reads and none writes: once the setup ended the disk refuses a
 //! write there, and a case that has to write asks for a copy of its own. Whoever runs them lets each go when it ends, so a
 //! test names no folder, clears none before it begins, and leaves none.
-use @std.io.{env_or, exists, make_dirs, removed_tree, this_process}
+use @std.io.{cleared, env_or, exists, make_dirs, this_process}
 use @std.path.{file_name, joined_path}
-use @std.process.{cmd, tool_at}
+use @std.process.{Outcome, ProcessError, cmd, tool_at}
 
 extern fn avra_trap(message: string)
 
@@ -55,7 +55,13 @@ export fn case_begun() { own_folder().set(env_or("TMPDIR", "")) }
 export fn group_begun(at: string) { own_folder().set(at) }
 
 /// The group whose folder is `at` has set up: what it laid, nobody writes.
-export fn group_laid(at: string) { if exists(at) { opened_to(at, "a-w") } }
+export fn group_laid(at: string) {
+    if !exists(at) { return }
+    match opened_to(at, "a-w") {
+        .Ok(_) -> {},
+        .Err(e) -> avra_trap(not_done("chmod", ["-R", "a-w", at], e.describe().message)),
+    }
+}
 
 /// The groups this process has begun.
 once fn groups_begun() -> Cell<int> { Cell.new(0) }
@@ -69,16 +75,16 @@ export fn group_folder() -> string {
     if exists(at) { group_folder() } else { at }
 }
 
-/// The folder at `at`, whose group ended, is let go.
+/// The folder at `at`, whose group ended, is let go; one that stays is passed over by the next group.
 export fn group_ended(at: string) {
     if !exists(at) { return }
-    opened_to(at, "u+rwX")
-    let _ = removed_tree(at)
+    match opened_to(at, "u+rwX") { .Ok(_) or .Err(_) -> {} }
+    cleared(at)
 }
 
 /// `mode` for `at` and all below it. What this process may not enter keeps its own: no case of it may enter there either.
-fn opened_to(at: string, mode: string) {
-    let _ = cmd(tool_at("chmod", "/bin/chmod"), ["-R", mode, at]).outcome()
+fn opened_to(at: string, mode: string) -> Result<Outcome, ProcessError> {
+    cmd(tool_at("chmod", "/bin/chmod"), ["-R", mode, at]).outcome()
 }
 
 /// The system's own `tool` run on `words`, which has to do it.

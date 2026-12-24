@@ -3,6 +3,17 @@
 //! one where it repeats. Declared from the language's value, at compile time, beside the `syntax` that states it.
 use @std.meta.{Code, Decls, Directive, Named, declares}
 use @std.text.{from_codepoint}
+use numbers.{
+    SyntaxByKind,
+    SyntaxKind,
+    SyntaxKindSet,
+    SyntaxPlaces,
+    is_rule,
+    kind_set,
+    places_of,
+    rule_kinds,
+    token_kinds,
+}
 use shape.{SyntaxShape, labels_of}
 use syntax.{syntax}
 use words.{word_of}
@@ -14,16 +25,17 @@ export type SyntaxSlot = { name: string, targets: List<string>, hops: List<List<
 /// A shape walked so far: the slots met, and the hops to where the walk stands.
 type SyntaxWalk = { slots: List<SyntaxSlot>, hops: List<List<string>> }
 
-/// One language's views, being declared: the kinds a child can be — the lexicon's, then the rules' past them — each
-/// rule's view type, and where the language is declared.
+/// One language's views, being declared: the kinds a child can be, each rule's view type, and where the language is
+/// declared.
 type SyntaxViewing = { lang: syntax, named: SyntaxKinds, views: List<string>, site: Named }
 
-/// A language's kinds by name — the lexicon's, then the rules' past them — each keyword group's kinds, and the names
-/// each rule's shape reads, by the rule's name.
+/// A language's kinds by name, tokens' and rules'; each keyword group's kinds, and the names each rule's shape reads, by
+/// the rule's name.
 export type SyntaxKinds = {
-    kinds: List<string>,
-    groups: Map<string, List<int>>,
-    rules_from: int,
+    kinds: Map<string, SyntaxKind>,
+    /// Where each rule stands among the language's, by its kind.
+    rules: SyntaxPlaces,
+    groups: Map<string, List<SyntaxKind>>,
     slots: Map<string, List<SyntaxSlot>> = {},
 }
 
@@ -106,11 +118,17 @@ impl SyntaxViewing {
 impl syntax {
     /// This language's kinds by name.
     fn kinds_named() -> SyntaxKinds {
-        let tokens = self.kind_names()
+        let rows = self.kind_rows()
+        let tokens = token_kinds(rows.map(it.name), rows.map(it.trivia))
+        let rules = self.rules.map(it.name)
+        mut kinds: Map<string, SyntaxKind> = {}
+        let numbers = rule_kinds(rules)
+        for i, k in numbers { kinds.set(rules[i], k) }
+        for i, n in self.kind_names() { kinds.set(n, tokens[i]) }
         SyntaxKinds {
-            kinds: tokens.concat(self.rules.map(it.name)),
-            groups: self.keyword_groups(),
-            rules_from: tokens.length,
+            kinds: kinds,
+            rules: places_of(numbers),
+            groups: self.keyword_groups().map_values((ks) -> ks.map(tokens[it])),
             slots: self.rules.grouped_by(it.name).map_values((rs) -> slots_of(rs[0].shape)),
         }
     }
@@ -120,8 +138,20 @@ impl SyntaxKinds {
     /// The names the shape of `r` reads, in order.
     fn rule_slots(r: rule) -> List<SyntaxSlot> { self.slots.get(r.name) ?? slots_of(r.shape) }
 
-    /// The kinds `names` name, by their place among the kinds — a group's name every kind of it.
-    fn of(names: List<string>) -> List<int> { names.flat_map((n) -> self.groups.get(n) ?? [self.kinds.index_of(n)]) }
+    /// The kind the token or rule `name` is; -1 where the language has none.
+    fn kind(name: string) -> SyntaxKind { self.kinds.get(name) ?? -1 }
+
+    /// What each rule has, `of` in the rules' order, read by the rule's kind.
+    fn by_rule<T>(of: List<T>) -> SyntaxByKind<T> { SyntaxByKind { places: self.rules, of: of } }
+
+    /// The kinds of the rules `flags`, in the rules' order, flags.
+    fn rules_where(flags: List<bool>) -> SyntaxKindSet { kind_set([k for i, k in self.rules.kinds if flags[i]]) }
+
+    /// Whether `name` is a rule's.
+    fn rule_named(name: string) -> bool { is_rule(self.kind(name)) }
+
+    /// The kinds `names` name — a group's name every kind of it.
+    fn of(names: List<string>) -> List<SyntaxKind> { names.flat_map((n) -> self.groups.get(n) ?? [self.kind(n)]) }
 
     /// How a view reaches what `slot` reads.
     fn path_of(slot: SyntaxSlot) -> SyntaxPath {

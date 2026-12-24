@@ -4,8 +4,9 @@
 //! hole bound to the entry standing where it stands.
 use @std.engine.encoding.{Encoded}
 use @std.meta.{sealed}
-use green.{SyntaxKind, SyntaxTree, cell}
-use lexicon.{SyntaxLexed, SyntaxTokenId, hole_read, named_from}
+use green.{SyntaxTree, cell}
+use lexicon.{SyntaxLexed, hole_read, named_from}
+use numbers.{HOLE_KIND, SyntaxKind, UNKNOWN_KIND, is_rule, is_token, is_trivia}
 use syntax.{syntax}
 use parser.{SyntaxParser}
 use words.{SyntaxWord}
@@ -13,7 +14,7 @@ use words.{SyntaxWord}
 /// A tree being spliced: its tokens, each a text and a kind, and its entries in postorder with their notes.
 type SyntaxSplice = {
     texts: List<string>,
-    tokens: List<SyntaxTokenId>,
+    tokens: List<SyntaxKind>,
     ends: List<int>,
     cells: List<int>,
     notes: SyntaxSparse<List<int>>,
@@ -55,22 +56,17 @@ impl SyntaxParser {
 
     /// `text` as one whole thing of the kind `stands`: a tree of that rule, or that one token; why not, where it is not.
     fn fill(name: string, text: string, stands: SyntaxKind) -> Result<SyntaxTree, string> {
-        let rules_from = self.lexicon.width()
-        if stands >= rules_from {
-            let tree = self.parsed_as(text, stands - rules_from)
-            if tree.broken() { return .Err(misfilled(name, self.names[stands - rules_from], text)) }
+        if is_rule(stands) {
+            let tree = self.parsed_as(text, stands)
+            if tree.broken() { return .Err(misfilled(name, self.rule_name(stands), text)) }
             return .Ok(tree)
         }
-        let lexed = self.lexicon.lexed(text)
-        let significant = [k for k in lexed.kinds if !self.lexicon.trivia[k]]
-        if significant != [stands] { return .Err(misfilled(name, self.lexicon.names[stands], text)) }
+        let lexed = self.signified(self.lexicon.lexed(text)).lexed
+        if lexed.kinds.filter(!is_trivia(it)) != [stands] { return .Err(misfilled(name, self.lexicon.name_of(stands), text)) }
         .Ok(
             SyntaxTree {
                 text: text,
                 lexed: lexed,
-                rules_from: rules_from,
-                error: self.error(),
-                trivia: self.lexicon.trivia,
                 cells: [cell(lexed.kinds[i], i) for i in 0..lexed.kinds.length],
                 notes: sparse(),
                 labels: sparse(),
@@ -130,7 +126,7 @@ impl SyntaxParser {
 
     /// The children of `e` in `t` that are not trivia.
     fn significant(t: SyntaxTree, e: int) -> List<int> {
-        [c for c in t.children(e) if t.kind(c) >= t.rules_from || !self.lexicon.trivia[t.kind(c)]]
+        t.children(e).filter((c) -> !is_trivia(t.kind(c)))
     }
 }
 
@@ -142,7 +138,7 @@ impl SyntaxSplice {
     }
 
     /// Appends the token `text` of `kind`, and its entry.
-    mut fn token(kind: SyntaxTokenId, text: string) {
+    mut fn token(kind: SyntaxKind, text: string) {
         self.ends.push((self.ends.last() ?? 0) + text.length)
         self.tokens.push(kind)
         self.texts.push(text)
@@ -170,9 +166,9 @@ impl SyntaxSplice {
         for e in from..upto {
             let kind = t.kind(e)
             when {
-                kind < t.rules_from -> self.token(kind, t.token_text(t.place(e)))
-                kind >= t.error -> self.noting(kind, t.size(e), t.note(e))
-                _ -> self.cells.push(t.cells[e])
+                is_token(kind) -> self.token(kind, t.token_text(t.place(e)))
+                is_rule(kind) -> self.cells.push(t.cells[e])
+                _ -> self.noting(kind, t.size(e), t.note(e))
             }
             self.labelled_as(t, e)
         }
@@ -298,7 +294,7 @@ export type SyntaxSugars = {
     /// The sugars a node of a kind may be, by the kind, in the order they are declared.
     starts: Map<SyntaxKind, List<SyntaxSugarStart>>,
     /// The tokens each sugar writes itself: a tree that lacks one of them holds no such sugar.
-    written: List<List<SyntaxTokenId>>,
+    written: List<List<SyntaxKind>>,
     refused: List<string>,
 }
 
@@ -320,7 +316,7 @@ impl SyntaxParser {
         }
         SyntaxSugars {
             starts: starts,
-            written: held.map((g) -> g.pattern.token_kinds().filter(it != self.lexicon.unknown())),
+            written: held.map((g) -> g.pattern.token_kinds().filter(it != UNKNOWN_KIND)),
             refused: given.flat_map((g) -> self.sugar_faults(g)),
         }
     }
@@ -351,8 +347,8 @@ impl SyntaxParser {
             let n = starts.get(e)
             if n != null {
                 for _k in e + 1..n! + 1 { begins.push(s.cells.length) }
-                s.token(self.lexicon.unknown(), "\$${at.get(n!)!}")
-                s.noting(tree.hole(), 2, [tree.kind(n!), 0])
+                s.token(UNKNOWN_KIND, "\$${at.get(n!)!}")
+                s.noting(HOLE_KIND, 2, [tree.kind(n!), 0])
                 s.labelled_as(tree, n!)
                 e = n! + 1
                 continue
@@ -451,7 +447,7 @@ impl SyntaxParser {
         g
             .faults()
             .concat(
-                if itemized && self.core(g.pattern, self.start + self.lexicon.width()) != null { [sugar_whole()] } else { [] },
+                if itemized && self.core(g.pattern, self.kinds[self.start]) != null { [sugar_whole()] } else { [] },
             )
     }
 
@@ -463,7 +459,7 @@ impl SyntaxParser {
     fn narrowed(t: SyntaxTree) -> List<int> {
         mut out = [t.root()]
         mut held = self.significant(t, t.root())
-        while held.length == 1 && t.kind(held[0]) >= t.rules_from {
+        while held.length == 1 && !is_token(t.kind(held[0])) {
             out.push(held[0])
             held = self.significant(t, held[0])
         }
@@ -478,7 +474,6 @@ impl SyntaxParser {
     /// innermost first — the order a fill is wrapped in — and `inner` left out — empty where they are one kind; none where `outer` does not derive it. One breadth-first walk over the rules' single children.
     fn chain(outer: SyntaxKind, inner: SyntaxKind) -> List<SyntaxKind>? {
         if outer == inner { return [] }
-        let width = self.lexicon.width()
         mut queue: List<List<SyntaxKind>> = [[outer]]
         mut seen: Map<SyntaxKind, bool> = {}
         mut at = 0
@@ -489,9 +484,9 @@ impl SyntaxParser {
             if seen.has(kind) { continue }
             seen.set(kind, true)
             for r, step in self.rules {
-                if width + self.origins[r] != kind { continue }
+                if self.kinds[r] != kind { continue }
                 for u in step.units() {
-                    let next = width + self.origins[u]
+                    let next = self.kinds[u]
                     if next == inner { return [path[path.length - 1 - i] for i in 0..path.length] }
                     queue.push(path.concat([next]))
                 }
@@ -544,7 +539,7 @@ impl SyntaxMeant {
     fn filled_in(e: int, f: SyntaxFill, fills: Map<int, SyntaxFill>, mut s: SyntaxSplice) {
         let t = self.tree
         let from = e - t.size(e) + 1
-        let lead = (from..e).find((x) -> !(t.kind(x) < t.rules_from && t.trivia[t.kind(x)])) ?? e
+        let lead = (from..e).find((x) -> !is_trivia(t.kind(x))) ?? e
         s.copied(t, from, lead)
         s.from(self.origins[e])
         let inner = self.named_within(e, f, fills)

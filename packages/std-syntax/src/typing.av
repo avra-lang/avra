@@ -12,6 +12,7 @@ use scoping.{SyntaxResolved, SyntaxScoping}
 use shape.{SyntaxShape, SyntaxTier}
 use sharing.{SyntaxLiteral, SyntaxSpread}
 use syntax.{rule, syntax}
+use numbers.{NO_KINDS, SyntaxByKind, SyntaxKind, SyntaxKindSet, either, is_token, is_trivia, unsaid}
 use notation.{SPREAD, SyntaxMark, SyntaxNameWritten, SyntaxSideWritten, SyntaxWritten}
 use terms.{
     SyntaxGathered,
@@ -44,13 +45,13 @@ export enum SyntaxSide {
     Formed(term: SyntaxTermWritten, names: List<string>, paths: List<List<SyntaxPath>>)
     /// A part of each node of rule `of` this node owns (`return_.expr`): those whose nearest owning holder it is — a node
     /// of a rule some constraint of which reads an inner part, so a fn owns its returns and not a nested fn's.
-    Inner(of: int, paths: List<SyntaxPath>)
+    Inner(of: SyntaxKind, paths: List<SyntaxPath>)
     /// A part's own text read as a type (`written.name`) — a record literal's type is its written name — or, `opened`
     /// (`opened.ty`), as that type for some fill of its type parameters: what fills it says which.
     WrittenPart(paths: List<SyntaxPath>, opened: bool)
     /// The node holding this one, where it is of one of the rules `of` — those standing for the word written: what an
     /// init builds, a record literal or a `with`, for each field it fills directly.
-    Outer(of: List<int>)
+    Outer(of: List<SyntaxKind>)
     /// The type of the name a node binds implicitly (`it` in an argument) — none where nothing reads it.
     Binder
     /// The member a part names of what another side is: its type's, over its arguments — waited for until that side's type
@@ -95,7 +96,7 @@ impl SyntaxTyping {
     /// Each head its rules write standing where it is declared (`@std.time.TimedOut`): what a program reads from there,
     /// whatever its files import.
     fn standing() -> List<SyntaxHead> {
-        [h for cs in self.rules for c in cs for s in [c.left, c.right] for h in s.made() if !h.home().is_empty()]
+        [h for cs in self.rules.of for c in cs for s in [c.left, c.right] for h in s.made() if !h.home().is_empty()]
     }
 }
 
@@ -135,45 +136,45 @@ export enum SyntaxPass {
 /// operator's — keyed by its fold's rule and its tokens' kinds, a join's every one in turn, so a token another rule
 /// reads (a table row's `|`) is never its operator.
 export type SyntaxTyping = {
-    rules: List<List<SyntaxConstraint>>,
+    rules: SyntaxByKind<List<SyntaxConstraint>>,
     defaults: List<SyntaxHead>,
     operators: Map<SyntaxOperatorKey, List<SyntaxConstraint>>,
     /// For each rule, the rules whose nodes' parts its constraints read as inner parts of its own: what its node owns of
     /// the nodes below it.
-    owns: List<List<int>> = [],
+    owns: SyntaxByKind<List<SyntaxKind>>,
     /// For each rule, whether a constraint reads its nodes' parts as inner parts of another's.
-    held: List<bool> = [],
+    held: SyntaxKindSet,
     /// The rules a constraint reads the nearest holding node of.
-    outer: List<int> = [],
-    /// For each rule, the rules it stands within — at any depth — by index.
-    within: List<List<int>> = [],
+    outer: List<SyntaxKind> = [],
+    /// For each rule, the rules it stands within — at any depth.
+    within: SyntaxByKind<List<SyntaxKind>>,
     /// For each rule, whether its node is a template — never what it holds.
-    opaque: List<bool> = [],
+    opaque: SyntaxKindSet,
     /// For each rule, whether its node stands in a template yet is no part of it: a hole.
-    unquoted: List<bool> = [],
+    unquoted: SyntaxKindSet,
     /// For each rule, what a test it holds narrows; none where it narrows nothing.
-    narrowing: List<SyntaxNarrowing?> = [],
+    narrowing: SyntaxByKind<SyntaxNarrowing?>,
     /// For each rule, the parts that are the language's absence.
-    absence: List<List<SyntaxPath>> = [],
+    absence: SyntaxByKind<List<SyntaxPath>>,
     /// For each rule, how its node leaves the body around it.
-    leaving: List<SyntaxLeaving> = [],
+    leaving: SyntaxByKind<SyntaxLeaving>,
     /// For each rule, where its node reads a place; none where it never does.
-    places: List<SyntaxPlacing?> = [],
+    places: SyntaxByKind<SyntaxPlacing?>,
     /// For each rule, the place its node writes; none where it writes none.
-    writes: List<SyntaxWriting?> = [],
+    writes: SyntaxByKind<SyntaxWriting?>,
     /// For each rule, how its node spells a type; none where it spells none.
-    spelling: List<SyntaxSpelling?> = [],
+    spelling: SyntaxByKind<SyntaxSpelling?>,
     /// For each rule, the hops reaching the type arguments its reference is read with; none where it pins none.
-    pinning: List<List<List<SyntaxPath>>> = [],
+    pinning: SyntaxByKind<List<List<SyntaxPath>>>,
     /// Each operator that tests presence, and how.
     tests: Map<SyntaxOperatorKey, SyntaxPresence> = {},
     /// Each operator of the folds, by its key: how it is spelled, its tokens' texts joined.
     spellings: Map<SyntaxOperatorKey, string> = {},
     /// For each rule, whether its node holding nothing takes its type from what reads it.
-    vacant: List<bool> = [],
+    vacant: SyntaxKindSet,
     /// For each rule, the hops reaching the binders a function literal of it may take a record's members by; none where
     /// it takes none so.
-    offers: List<List<List<SyntaxPath>>> = [],
+    offers: SyntaxByKind<List<List<SyntaxPath>>>,
 }
 
 /// What a rule's test narrows, as paths: the test, and the parts reached where it held and where it did not.
@@ -252,34 +253,29 @@ impl syntax {
         let rules = self.rules.map((r) -> r.types.map((w) -> k.constraint(r, w, self.rules)))
         let inner = rules.map(it.flat_map(it.inner_rules()))
         SyntaxTyping {
-            rules: rules,
+            rules: k.by_rule(rules),
             defaults: [d! for cs in rules for c in cs for d in [c.defaulted()] if d != null],
             operators: k.operator_typing(self.rules),
-            owns: inner,
-            held: [inner.any(it.contains(i)) for i in 0..rules.length],
+            owns: k.by_rule(inner),
+            held: k.rules_where(k.rules.kinds.map((r) -> inner.any(it.contains(r)))),
             outer: [o for cs in rules for c in cs for side in [c.left, c.right] for o in side.outer_of()],
-            within: [[i for i, x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
-            opaque: self.rules.map(it.opaque),
-            unquoted: self.rules.map(it.unquoted),
-            narrowing: self.rules.map(k.narrowing),
-            absence: self.rules.map((r) -> k.part(r, r.absence) ?? []),
-            leaving: self.rules.map((r) -> k.leaving(r, self.rules)),
-            places: self.rules.map(k.placing),
-            writes: self.rules.map(k.writing),
-            spelling: self.rules.map((r) -> k.spelling(r, self.rules)),
-            pinning: self
-                .rules
-                .map(
-                    (r) -> if r.pins.is_empty() { [] } else { k.hops(r, r.pins.split("."), self.rules) },
+            within: k
+                .by_rule(
+                    [[k.kind(x.name) for x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
                 ),
+            opaque: k.rules_where(self.rules.map(it.opaque)),
+            unquoted: k.rules_where(self.rules.map(it.unquoted)),
+            narrowing: k.by_rule(self.rules.map(k.narrowing)),
+            absence: k.by_rule(self.rules.map((r) -> k.part(r, r.absence) ?? [])),
+            leaving: k.by_rule(self.rules.map((r) -> k.leaving(r, self.rules))),
+            places: k.by_rule(self.rules.map(k.placing)),
+            writes: k.by_rule(self.rules.map(k.writing)),
+            spelling: k.by_rule(self.rules.map((r) -> k.spelling(r, self.rules))),
+            pinning: k.by_rule(self.rules.map((r) -> k.dotted(r, r.pins, self.rules))),
             tests: k.presence_tests(self.rules),
             spellings: k.operator_spellings(self.rules),
-            vacant: self.rules.map(it.vacant),
-            offers: self
-                .rules
-                .map(
-                    (r) -> if r.offers.is_empty() { [] } else { k.hops(r, r.offers.split("."), self.rules) },
-                ),
+            vacant: k.rules_where(self.rules.map(it.vacant)),
+            offers: k.by_rule(self.rules.map((r) -> k.dotted(r, r.offers, self.rules))),
         }
     }
 
@@ -310,9 +306,9 @@ impl SyntaxKinds {
     /// Each operator of `rules`' folds that tests presence, keyed as its typing is, and how it tests.
     fn presence_tests(rules: List<rule>) -> Map<SyntaxOperatorKey, SyntaxPresence> {
         mut out: Map<SyntaxOperatorKey, SyntaxPresence> = {}
-        for i, r in rules {
+        for r in rules {
             for t in r.shape.tiers() {
-                let key = (op: string) -> self.operator_keyed(i, [op])
+                let key = (op: string) -> self.operator_keyed(r, [op])
                 for op in t.present { out.set(key(op), .Present) }
                 for op in t.absent { out.set(key(op), .Absent) }
                 for op in t.both { out.set(key(op), .Both) }
@@ -322,15 +318,15 @@ impl SyntaxKinds {
         out
     }
 
-    /// The key the operator spelled by the tokens `op` is filed under in the fold of rule `fold`.
-    fn operator_keyed(fold: int, op: List<string>) -> SyntaxOperatorKey { SyntaxOperatorKey { fold: fold, kinds: self.of(op.map("\"${it}\"")) } }
+    /// The key the operator spelled by the tokens `op` is filed under in the fold of rule `r`.
+    fn operator_keyed(r: rule, op: List<string>) -> SyntaxOperatorKey { SyntaxOperatorKey { fold: self.kind(r.name), kinds: self.of(op.map("\"${it}\"")) } }
 
     /// Each operator of `rules`' folds, keyed as its typing is, and its spelling.
     fn operator_spellings(rules: List<rule>) -> Map<SyntaxOperatorKey, string> {
         mut out: Map<SyntaxOperatorKey, string> = {}
-        for i, r in rules {
+        for r in rules {
             for t in r.shape.tiers() {
-                for op in t.tokens() { out.set(self.operator_keyed(i, op), op.join("")) }
+                for op in t.tokens() { out.set(self.operator_keyed(r, op), op.join("")) }
             }
         }
         out
@@ -344,6 +340,9 @@ impl SyntaxKinds {
             hops: s.parts().grouped_by(it).map_values((w) -> self.hops(r, w[0].split("."), rules)),
         }
     }
+
+    /// The hops the dotted `words` reach from `r`; none where nothing is written.
+    fn dotted(r: rule, words: string, rules: List<rule>) -> List<List<SyntaxPath>> { if words.is_empty() { [] } else { self.hops(r, words.split("."), rules) } }
 
     /// The paths each of `words` reaches, the first in `r` and each after in a rule the one before names.
     fn hops(r: rule, words: List<string>, rules: List<rule>) -> List<List<SyntaxPath>> {
@@ -366,11 +365,11 @@ impl SyntaxKinds {
         T,
     > {
         mut out: Map<SyntaxOperatorKey, T> = {}
-        for i, r in rules {
+        for r in rules {
             for t in r.shape.tiers() {
                 let made = read(r, t)
                 for op in t.tokens() {
-                    out.set(self.operator_keyed(i, op), made)
+                    out.set(self.operator_keyed(r, op), made)
                 }
             }
         }
@@ -428,9 +427,7 @@ impl SyntaxKinds {
     fn ruled(r: rule, s: SyntaxSideWritten) -> bool {
         let word? = s.word() else { return false }
         if FOLD_SIDES.has(word) && !r.shape.operators().is_empty() { return true }
-        self
-            .rule_slots(r)
-            .any(it.name == word && it.targets.any((t) -> self.kinds.index_of(t) >= self.rules_from))
+        self.rule_slots(r).any(it.name == word && it.targets.any(self.rule_named))
     }
 
     /// The side `s` is in rule `r`: an inner part, a member, or a term — `it`, `written`, `before`, `last`, a part where the
@@ -440,10 +437,7 @@ impl SyntaxKinds {
             .Inner(owner, part) -> if TEXT_WORDS.contains(owner) {
                 .WrittenPart(self.part(r, part) ?? [], owner == OPENED)
             } else {
-                .Inner(
-                    [i for i, x in rules if x.name == owner].first() ?? -1,
-                    self.part(rules.find(it.name == owner) ?? r, part) ?? [],
-                )
+                .Inner(self.kind(owner), self.part(rules.find(it.name == owner) ?? r, part) ?? [])
             },
             .Member(receiver, name, method) -> .Member(self.side(r, receiver, rules), self.named(r, name), method),
             .Applied(function, arg) -> .Applied(function, self.side(r, arg, rules)),
@@ -461,7 +455,7 @@ impl SyntaxKinds {
         if fold != null && !r.shape.operators().is_empty() { return fold! }
         let paths = if word == null { null } else { self.part(r, word!) }
         if paths != null { return .Part(paths!) }
-        let outer = [i for i, x in rules if x.stands_for(word ?? "")]
+        let outer = [self.kind(x.name) for x in rules if x.stands_for(word ?? "")]
         if !outer.is_empty() { return .Outer(outer) }
         let named = t.names().filter((w) -> SIDE_WORDS.has(w) || self.part(r, w) != null)
         if named.is_empty() { .Term(t) } else { .Formed(t, named, named.map((w) -> self.part(r, w) ?? [])) }
@@ -506,7 +500,7 @@ impl SyntaxConstraint {
     }
 
     /// The rules whose nodes' parts this constraint reads as inner parts.
-    fn inner_rules() -> List<int> { [i! for side in [self.left, self.right] for i in [side.inner_of()] if i != null] }
+    fn inner_rules() -> List<SyntaxKind> { [i! for side in [self.left, self.right] for i in [side.inner_of()] if i != null] }
 }
 
 impl SyntaxTree {
@@ -514,12 +508,12 @@ impl SyntaxTree {
     /// a node of a rule that spells none is a defect, which the grammar's assembly refuses.
     fn spelled(
         e: int,
-        spelling: List<SyntaxSpelling?>,
+        spelling: SyntaxByKind<SyntaxSpelling?>,
         vars: List<string> = [],
         parameters: fn(SyntaxHead) -> List<SyntaxHead> = (_head) -> [],
     ) -> SyntaxTermWritten {
         let r? = self.rule_of(e) else { return term_named(self.text_of(e), [], vars) }
-        let sp = spelling[r]!
+        let sp = spelling.at(r)!
         let s = sp.spells
         let at = (part: string) -> self.hopped(e, sp.hops.get(part) ?? [])
         let spell = (n: int) -> self.spelled(n, spelling, vars, parameters)
@@ -689,8 +683,8 @@ impl SyntaxTree {
     /// What node `n`'s rule says a test it holds narrows; none where it says nothing.
     fn narrowing_at(typing: SyntaxTyping, n: int) -> SyntaxNarrowing? {
         let r? = self.rule_of(n) else { return null }
-        if r >= typing.narrowing.length { return null }
-        typing.narrowing[r]
+        let said? = typing.narrowing.get(r) else { return null }
+        said
     }
 
     /// The places test node `t` compares with the absence, and whether each holds where present: through a node that
@@ -724,14 +718,14 @@ impl SyntaxTree {
     /// reference.
     fn named_through(o: int, defs: Map<int, int>) -> int? {
         let d = defs.get(o)
-        if d != null || self.kind(o) < self.rules_from { return d }
+        if d != null || is_token(self.kind(o)) { return d }
         let held = self.significant(o)
         if held.length == 1 { self.named_through(held[0], defs) } else { null }
     }
 
     /// What `o` holds that is no trivia: its nodes and its other tokens.
     fn significant(o: int) -> List<int> {
-        [c for c in self.children(o) if self.kind(c) >= self.rules_from || !self.trivia[self.kind(c)]]
+        self.children(o).filter((c) -> !is_trivia(self.kind(c)))
     }
 
     /// Whether `o` is the language's absence, through nodes each its one operand.
@@ -777,9 +771,9 @@ impl SyntaxTree {
         for e in self.errors() { solving.recovered(e) }
         let found = resolved ?? self.resolved(scoping)
         let narrowed = self.narrowed(typing, scoping, found)
-        let pinning = typing.pinning.map(!it.is_empty())
-        let pinners = if pinning.any(it) { self.enclosing(pinning) } else { [] }
-        let ruled = if pinning.any(it) { self.enclosing([true for _p in pinning]) } else { [] }
+        let pins = typing.pinning.of.any(!it.is_empty())
+        let pinners = if pins { self.enclosing(typing.pinning.having(!it.is_empty())) } else { [] }
+        let ruled = if pins { self.parents() } else { [] }
         for r in found {
             let at = r.reference.at
             if r.implicit {
@@ -882,27 +876,26 @@ impl SyntaxTree {
     /// For each node, whether it stands inside a template and is no hole's: its text is what the template makes, never a
     /// value this tree computes, so no constraint holds there — the template's own node and what each hole holds are typed.
     fn templated(typing: SyntaxTyping) -> List<bool> {
-        let near = self.enclosing([o || typing.unquoted.get(r) ?? false for r, o in typing.opaque])
+        let near = self.enclosing(either(typing.opaque, typing.unquoted))
         [!self.flagged(e, typing.unquoted) && near[e] >= 0 && self.flagged(near[e], typing.opaque) for e in 0..self.count()]
     }
 
     /// Each node's parent among the nodes of rules — one sweep, and none where no constraint reads a holding node.
     fn holders(typing: SyntaxTyping) -> List<int> {
         if typing.outer.is_empty() { return [] }
-        self.enclosing([true for _r in typing.rules])
+        self.parents()
     }
 
     /// Each node owning inner parts, and the nodes below it it owns: a held node is the nearest holder's that reads its
     /// rule's parts, past one that reads others' alone — a fn owns the `return` a `match`'s arms hold. One sweep, and none
     /// where no rule reads inner parts.
     fn owned(typing: SyntaxTyping) -> Map<int, List<int>> {
-        if typing.owns.all(it.is_empty()) { return {} }
-        let hole = [typing.unquoted.get(i) ?? false for i in 0..typing.owns.length]
-        let owning = [hole[i] || !o.is_empty() for i, o in typing.owns]
+        if typing.owns.of.all(it.is_empty()) { return {} }
+        let owning = either(typing.owns.having(!it.is_empty()), typing.unquoted)
         let around = SyntaxHolders {
             owns: typing.owns,
-            hole: hole,
-            near: self.enclosing([o || typing.opaque.get(i) ?? false for i, o in owning]),
+            hole: typing.unquoted,
+            near: self.enclosing(either(owning, typing.opaque)),
             past: self.enclosing(owning),
         }
         let owners = [if self.flagged(n, typing.held) { self.owner_of(n, around) } else { -1 } for n in 0..self.count()]
@@ -915,7 +908,7 @@ impl SyntaxTree {
         let wanted = self.rule_of(n)!
         mut at = around.near[n]
         while at >= 0 {
-            let owns = around.owns[self.rule_of(at)!]
+            let owns = around.owns.at(self.rule_of(at)!)
             let hole = self.flagged(at, around.hole)
             if !hole && owns.contains(wanted) { return at }
             if !hole && owns.is_empty() { return -1 }
@@ -927,7 +920,7 @@ impl SyntaxTree {
 
 /// What climbs from a node to its owner: the rules each rule's node owns, whether a rule's node is a hole, and each node's
 /// nearest holder — an owner, a hole or a template — and its nearest past every template.
-type SyntaxHolders = { owns: List<List<int>>, hole: List<bool>, near: List<int>, past: List<int> }
+type SyntaxHolders = { owns: SyntaxByKind<List<SyntaxKind>>, hole: SyntaxKindSet, near: List<int>, past: List<int> }
 
 /// The words a part word names the node beside its own by, and where each stands from it.
 @source
@@ -971,18 +964,18 @@ type SyntaxSolving = {
     owned: Map<int, List<int>> = {},
     /// Each node's parent among the nodes of rules, where a constraint reads one.
     holders: List<int> = [],
-    /// For each rule, the rules it stands within, by index.
-    within: List<List<int>> = [],
+    /// For each rule, the rules it stands within.
+    within: SyntaxByKind<List<SyntaxKind>> = unsaid(),
     /// For each rule, whether its node is a template.
-    opaque: List<bool> = [],
+    opaque: SyntaxKindSet = NO_KINDS,
     /// For each rule, how its node leaves the body around it.
-    leaving: List<SyntaxLeaving> = [],
+    leaving: SyntaxByKind<SyntaxLeaving> = unsaid(),
     /// For each rule, whether its node is a hole: what it holds stands outside the template around it.
-    unquoted: List<bool> = [],
+    unquoted: SyntaxKindSet = NO_KINDS,
     /// For each rule, how its node spells a type.
-    spelling: List<SyntaxSpelling?> = [],
+    spelling: SyntaxByKind<SyntaxSpelling?> = unsaid(),
     /// For each rule, the hops reaching the type arguments its node pins its member read with.
-    pinning: List<List<List<SyntaxPath>>> = [],
+    pinning: SyntaxByKind<List<List<SyntaxPath>>> = unsaid(),
     /// Constraints waiting for a type a member is looked up in.
     pending: List<SyntaxPending> = [],
     /// The members the constraint being asked has read, each made an instance once: weighing it, learning whether what it
@@ -1108,18 +1101,17 @@ impl SyntaxSolving {
     /// The node of one of the rules `of` that holds `e`: where `e`'s rule stands within rules, the nearest around it of any
     /// of them, when that is one of `of` — a nearer one shields it; else its parent where that is one; -1 where none is. A
     /// hole is read where its template stands, so from a hole the walk passes everything up to the template holding it.
-    fn enclosing_of(e: int, of: List<int>) -> int {
+    fn enclosing_of(e: int, of: List<SyntaxKind>) -> int {
         let around = self.within.get(self.tree.rule_of(e) ?? -1) ?? []
         let deep = of.any((o) -> around.contains(o))
         mut h = self.holders.get(e) ?? -1
         mut holed = false
         while deep && h >= 0 {
-            let r = self.tree.rule_of(h) ?? -1
             if holed {
-                holed = !(self.opaque.get(r) ?? false)
+                holed = !self.tree.flagged(h, self.opaque)
             } else {
-                if around.contains(r) { break }
-                holed = self.unquoted.get(r) ?? false
+                if around.contains(self.tree.kind(h)) { break }
+                holed = self.tree.flagged(h, self.unquoted)
             }
             h = self.holders.get(h) ?? -1
         }
@@ -1148,7 +1140,7 @@ impl SyntaxSolving {
     /// Node `e`, which says nothing of its own type, as its one operand's type — as it lowers as that operand; nothing
     /// where it holds none or several, or is a template.
     mut fn passed_through(e: int) {
-        if self.opaque.get(self.tree.rule_of(e) ?? -1) ?? false { return }
+        if self.tree.flagged(e, self.opaque) { return }
         let ops = self.sided(e, SyntaxSide.Operands)
         if ops.length != 1 { return }
         for l in self.sided(e, SyntaxSide.Itself) { self.joined(e, l, ops[0]) }
@@ -1658,7 +1650,9 @@ impl SyntaxSolving {
             let next = self.near.after_of(n).first()
             if next != null {
                 let of? = self.tree.rule_of(next!) else { return null }
-                let calls = typing.rules[of]
+                let calls = typing
+                    .rules
+                    .at(of)
                     .any(
                         (c) -> c.left is .Preceding &&
                             c.mark == SyntaxMark.Reads &&
@@ -1772,7 +1766,7 @@ impl SyntaxSolving {
     }
 
     /// The nodes `paths` reaches in each node of the rule `of` that node `e` owns.
-    fn inner(e: int, of: int, paths: List<SyntaxPath>) -> List<int> {
+    fn inner(e: int, of: SyntaxKind, paths: List<SyntaxPath>) -> List<int> {
         [c for n in self.owned.get(e) ?? [] if self.tree.rule_of(n) == of for c in self.reached(n, paths)]
     }
 
@@ -1880,7 +1874,7 @@ impl SyntaxSolving {
     /// than its rule's default and no constraint reads it, it is void — an empty block; where one reads it, it is said
     /// and refused.
     mut fn vacated(typing: SyntaxTyping) -> List<int> {
-        let empty = [e for e in 0..self.tree.count() if typing.vacant.get(self.tree.rule_of(e) ?? -1) ?? false &&
+        let empty = [e for e in 0..self.tree.count() if self.tree.flagged(e, typing.vacant) &&
             self.operands(e).is_empty() &&
             self.unlearned(e, typing)]
         if empty.is_empty() { return [] }
@@ -1904,7 +1898,7 @@ impl SyntaxSolving {
     /// The constructor the default of node `e`'s rule names; none where it has none.
     fn default_head(e: int, typing: SyntaxTyping) -> SyntaxHead? {
         let r? = self.tree.rule_of(e) else { return null }
-        [h! for c in typing.rules[r] for h in [c.default_head()] if h != null].first()
+        [h! for c in typing.rules.at(r) for h in [c.default_head()] if h != null].first()
     }
 
     /// The root of every term a constraint reads: a reading or matching constraint's left, and each receiver a member read
@@ -2592,11 +2586,11 @@ const TEXT_WORDS: List<string> = [WRITTEN, OPENED]
 const OPERATOR: string = "operator"
 
 /// What an operator is keyed by: the rule its fold is, and the kinds of its tokens.
-export type SyntaxOperatorKey = { fold: int, kinds: List<int> }
+export type SyntaxOperatorKey = { fold: SyntaxKind, kinds: List<SyntaxKind> }
 
 impl SyntaxSide {
     /// The rules whose nearest holding node this side reads, itself or as a member's receiver; none for any other side.
-    fn outer_of() -> List<int> {
+    fn outer_of() -> List<SyntaxKind> {
         match self {
             .Outer(of) -> of,
             .Member(receiver, _name, _called) -> receiver.outer_of(),
@@ -2605,7 +2599,7 @@ impl SyntaxSide {
     }
 
     /// The rule whose nodes' parts this side reads as inner parts; none for any other side.
-    fn inner_of() -> int? {
+    fn inner_of() -> SyntaxKind? {
         match self { .Inner(of, _paths) -> of, _ -> null }
     }
 

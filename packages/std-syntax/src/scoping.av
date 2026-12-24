@@ -5,6 +5,7 @@
 use @std.engine.encoding.{Encoded}
 use green.{SyntaxTree}
 use shape.{SyntaxShape}
+use numbers.{HOLE_KIND, SyntaxByKind, SyntaxKind, SyntaxKindSet, either, in_set, is_rule, kind_set}
 use notation.{SyntaxBindsIn}
 use syntax.{columns_of, rule, RuleColumns, syntax}
 use views.{SyntaxKinds, SyntaxPath, slots_of}
@@ -14,20 +15,20 @@ use views.{SyntaxKinds, SyntaxPath, slots_of}
 export type SyntaxScoping = {
     /// Each marked rule fact, one list per fact, rule by rule.
     rules: RuleColumns,
-    defines: List<List<SyntaxPath>>,
-    names: List<List<SyntaxPath>> = [],
-    refers: List<List<SyntaxPath>>,
+    defines: SyntaxByKind<List<SyntaxPath>>,
+    names: SyntaxByKind<List<SyntaxPath>>,
+    refers: SyntaxByKind<List<SyntaxPath>>,
     /// For each rule, the paths to the parts what it defines is seen only past.
-    seen_past: List<List<SyntaxPath>> = [],
-    distinct: List<List<SyntaxPath>> = [],
-    apart: List<List<SyntaxPath>> = [],
-    within: List<List<int>> = [],
+    seen_past: SyntaxByKind<List<SyntaxPath>>,
+    distinct: SyntaxByKind<List<SyntaxPath>>,
+    apart: SyntaxByKind<List<SyntaxPath>>,
+    within: SyntaxByKind<List<SyntaxKind>>,
     /// For each rule, the rules its node's jump never reaches past: one nearer than any it stands within puts it astray.
-    past: List<List<int>> = [],
+    past: SyntaxByKind<List<SyntaxKind>>,
     /// Each operator that binds names on its right side: its token kind, and the names.
     binds_right: List<SyntaxBinding> = [],
     /// What each rule binds in the nodes a part of it reaches, where its guards stand.
-    binds_in: List<List<SyntaxBoundIn>>,
+    binds_in: SyntaxByKind<List<SyntaxBoundIn>>,
 }
 
 impl syntax {
@@ -35,17 +36,23 @@ impl syntax {
     fn scoping() -> SyntaxScoping {
         let k = self.kinds_named()
         SyntaxScoping {
-            rules: columns_of(self.rules),
-            defines: self.rules.map((r) -> k.paths(r, r.defines)),
-            names: self.rules.map((r) -> k.paths(r, r.names)),
-            refers: self.rules.map((r) -> k.paths(r, r.refers)),
-            seen_past: self.rules.map((r) -> k.paths(r, r.seen_past)),
-            distinct: self.rules.map((r) -> k.paths(r, r.distinct)),
-            apart: self.rules.map((r) -> k.paths(r, r.apart)),
-            within: [[i for i, x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
-            past: [[i for i, x in self.rules if r.ends != null && x.stands_for(r.ends!.past)] for r in self.rules],
+            rules: columns_of(k.rules, self.rules),
+            defines: k.by_rule(self.rules.map((r) -> k.paths(r, r.defines))),
+            names: k.by_rule(self.rules.map((r) -> k.paths(r, r.names))),
+            refers: k.by_rule(self.rules.map((r) -> k.paths(r, r.refers))),
+            seen_past: k.by_rule(self.rules.map((r) -> k.paths(r, r.seen_past))),
+            distinct: k.by_rule(self.rules.map((r) -> k.paths(r, r.distinct))),
+            apart: k.by_rule(self.rules.map((r) -> k.paths(r, r.apart))),
+            within: k
+                .by_rule(
+                    [[k.kind(x.name) for x in self.rules if r.within.any(x.stands_for)] for r in self.rules],
+                ),
+            past: k
+                .by_rule(
+                    [[k.kind(x.name) for x in self.rules if r.ends != null && x.stands_for(r.ends!.past)] for r in self.rules],
+                ),
             binds_right: right_bound_by(k, self.rules),
-            binds_in: self.rules.map((r) -> r.binds_in.map((b) -> k.bound_in(r, b))),
+            binds_in: k.by_rule(self.rules.map((r) -> r.binds_in.map((b) -> k.bound_in(r, b)))),
         }
     }
 
@@ -85,8 +92,8 @@ impl SyntaxTree {
     /// Each node of a rule that must stand within others standing within none of them — a `return` outside every fn, a
     /// `break` in a lambda in a loop: one sweep for each such rule the tree holds a node of.
     fn astray(s: SyntaxScoping) -> List<int> {
-        let strict = [e for e in 0..self.count() for r in [self.rule_of(e)] if r != null && !s.within[r!].is_empty()]
-        [e for r, w in s.within if strict.any((e) -> self.rule_of(e) == r) for past in [s.past.get(r) ?? []] for inner in [self.enclosing([w.contains(i) || past.contains(i) for i in 0..s.within.length])] for e in strict if self.rule_of(e) == r && (inner[e] < 0 || !w.contains(self.rule_of(inner[e])!))]
+        let strict = [e for e in 0..self.count() for r in [self.rule_of(e)] if r != null && !s.within.at(r!).is_empty()]
+        [e for r in s.within.places.kinds if strict.any((e) -> self.rule_of(e) == r) for w in [s.within.at(r)] for inner in [self.enclosing(kind_set(w.concat(s.past.at(r))))] for e in strict if self.rule_of(e) == r && (inner[e] < 0 || !w.contains(self.rule_of(inner[e])!))]
     }
 
     /// Each name a node gives that a sibling of its rule under the same node gave before it — a field declared twice —
@@ -172,8 +179,7 @@ impl SyntaxTree {
     /// For each node, the floor nearest it, or -1 for none: a hole is scoped by what stands outside its quote, so the
     /// search passes from a hole to the quote holding it.
     fn floors_of(s: SyntaxScoping) -> List<int> {
-        let stop = self
-            .enclosing([f || s.rules.unquoted.get(r) ?? false for r, f in s.rules.floors])
+        let stop = self.enclosing(either(s.rules.floors, s.rules.unquoted))
         let quoting = self.enclosing(s.rules.opaque)
         mut floor = [-1 for _e in 0..self.count()]
         for k in 0..self.count() {
@@ -232,8 +238,7 @@ impl SyntaxTree {
     /// For each node, whether it stands in a template: an opaque node is, and so is what it holds, but for what a hole in
     /// it holds — the nearer of the two decides.
     fn quoted(s: SyntaxScoping) -> List<bool> {
-        let marks = [o || s.rules.unquoted.get(r) ?? false for r, o in s.rules.opaque]
-        let inner = self.enclosing(marks)
+        let inner = self.enclosing(either(s.rules.opaque, s.rules.unquoted))
         [self.flagged(e, s.rules.opaque) || inner[e] >= 0 && self.flagged(inner[e], s.rules.opaque) for e in 0..self.count()]
     }
 
@@ -246,16 +251,31 @@ impl SyntaxTree {
         owner
     }
 
-    /// For each node, the nearest node holding it — its own excepted — of a rule `flags` marks, or -1 for none: one sweep
-    /// from the root down the postorder, a marked node's run closing once the sweep passes its first node.
-    fn enclosing(flags: List<bool>) -> List<int> {
-        mut open: List<int> = []
+    /// For each node, the nearest node holding it — its own excepted — of a rule in `rules`, or -1 for none.
+    fn enclosing(rules: SyntaxKindSet) -> List<int> { self.nearest(rules) }
+
+    /// For each node, the nearest node of any rule holding it — its own excepted — or -1 for none.
+    fn parents() -> List<int> { self.nearest(null) }
+
+    /// For each node, the nearest node holding it of a rule in `rules`, of any rule where it names none: one sweep from the
+    /// root down the postorder, such a node's run closing once the sweep passes its first node.
+    fn nearest(rules: SyntaxKindSet?) -> List<int> {
+        mut around: List<int> = []
+        mut near = -1
+        mut from = 0
         mut inner = [-1 for _e in 0..self.count()]
         for k in 0..self.count() {
             let e = self.count() - 1 - k
-            while !open.is_empty() && open.last()! - self.size(open.last()!) + 1 > e { let _ = open.pop() }
-            inner[e] = open.last() ?? -1
-            if self.flagged(e, flags) { open.push(e) }
+            while e < from {
+                near = around.pop()
+                from = if near < 0 { 0 } else { near - self.size(near) + 1 }
+            }
+            inner[e] = near
+            if self.may_hold(e, rules) {
+                around.push(near)
+                near = e
+                from = e - self.size(e) + 1
+            }
         }
         inner
     }
@@ -265,7 +285,7 @@ impl SyntaxTree {
         mut out: Map<string, List<string>> = {}
         for e in 0..self.count() {
             for b in self.right_bound(e, s.binds_right) {
-                for h in b.at - self.size(b.at) + 1..b.at + 1 { if self.kind(h) == self.hole() { out.set(self.hole_name(h), b.names) } }
+                for h in b.at - self.size(b.at) + 1..b.at + 1 { if self.kind(h) == HOLE_KIND { out.set(self.hole_name(h), b.names) } }
             }
         }
         out
@@ -276,17 +296,17 @@ impl SyntaxTree {
     fn right_bound(e: int, binds: List<SyntaxBinding>) -> List<SyntaxBinding> {
         if binds.is_empty() || self.rule_of(e) == null { return [] }
         let kids = self.children(e)
-        [SyntaxBinding { at: o!, names: found!.names } for i, c in kids for found in [binds.find(it.at == self.kind(c))] if found != null for o in [kids.drop(i + 1).find((x) -> self.rule_of(x) != null || self.kind(x) == self.hole())] if o != null]
+        [SyntaxBinding { at: o!, names: found!.names } for i, c in kids for found in [binds.find(it.at == self.kind(c))] if found != null for o in [kids.drop(i + 1).find((x) -> self.rule_of(x) != null || self.kind(x) == HOLE_KIND)] if o != null]
     }
 
-    /// Whether `e` is a node of a rule `flags` marks.
-    /// Each node whose rule `flags` marks, in postorder.
-    fn marked(flags: List<bool>) -> List<int> { [e for e in 0..self.count() if self.flagged(e, flags)] }
+    /// Whether `e` is a node of a rule in `rules`, or of any rule where it names none.
+    fn may_hold(e: int, rules: SyntaxKindSet?) -> bool { if rules == null { is_rule(self.kind(e)) } else { self.flagged(e, rules!) } }
 
-    fn flagged(e: int, flags: List<bool>) -> bool {
-        let r? = self.rule_of(e) else { return false }
-        flags[r]
-    }
+    /// Each node of a rule in `rules`, in postorder.
+    fn marked(rules: SyntaxKindSet) -> List<int> { [e for e in 0..self.count() if self.flagged(e, rules)] }
+
+    /// Whether `e` is a node of a rule in `rules`.
+    fn flagged(e: int, rules: SyntaxKindSet) -> bool { in_set(rules, self.kind(e)) }
 
     /// Whether what is named in the scope `scope` is a member: that scope is one whose rule holds members, or the one
     /// directly inside such a scope — `inner` each node's scope.
@@ -314,9 +334,9 @@ impl SyntaxTree {
     fn holds(scope: int, e: int) -> bool { scope < 0 || scope - self.size(scope) + 1 <= e && e <= scope }
 
     /// The names node `e` reads by `paths`, as its rule's are listed in them.
-    fn named(e: int, paths: List<List<SyntaxPath>>) -> List<SyntaxNamed> {
+    fn named(e: int, paths: SyntaxByKind<List<SyntaxPath>>) -> List<SyntaxNamed> {
         let r? = self.rule_of(e) else { return [] }
-        [SyntaxNamed { name: self.text_of(c), at: c } for p in paths[r] for c in self.along(e, p)]
+        [SyntaxNamed { name: self.text_of(c), at: c } for p in paths.at(r) for c in self.along(e, p)]
     }
 }
 
@@ -411,7 +431,7 @@ export fn scopes_refused(names: List<string>, shapes: List<SyntaxShape>, parts: 
 }
 
 /// A name a node gives, and the rule `by` of the node giving it.
-type SyntaxGiven = { by: int, name: SyntaxNamed }
+type SyntaxGiven = { by: SyntaxKind, name: SyntaxNamed }
 
 /// The name `n` the node `e` defines without writing it, in scope over `e` alone.
 fn implicit(n: string, e: int) -> SyntaxScoped { SyntaxScoped { name: n, scope: e, at: e, implicit: true } }
@@ -448,8 +468,8 @@ impl SyntaxKinds {
 impl SyntaxTree {
     /// The implicit definitions nodes make where their holder's rule binds names in them and its guards stand.
     fn implicit_in(s: SyntaxScoping, opaque: List<bool>) -> List<SyntaxScoped> {
-        if s.binds_in.all(it.is_empty()) { return [] }
+        if s.binds_in.of.all(it.is_empty()) { return [] }
         let near = self.near()
-        [implicit(n, a) for e in 0..self.count() if !opaque[e] for r in [self.rule_of(e)] if r != null for b in s.binds_in[r!] if self.guards_stand(e, b.when, b.unless, near) for p in b.parts for a in self.along(e, p, near) for n in b.names]
+        [implicit(n, a) for e in 0..self.count() if !opaque[e] for r in [self.rule_of(e)] if r != null for b in s.binds_in.at(r!) if self.guards_stand(e, b.when, b.unless, near) for p in b.parts for a in self.along(e, p, near) for n in b.names]
     }
 }

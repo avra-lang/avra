@@ -11,7 +11,7 @@
 //! Informatica 1980), and one walk for every law, as rustc fuses its late lints (`CombinedLateLintPass`) — but from a
 //! derived table, so a node no law is about costs its rule's list alone, where a fused pass calls each hook it has.
 use @std.meta.{Annotation, Named}
-use @std.syntax.{SyntaxSpan, SyntaxTree}
+use @std.syntax.{SyntaxByKind, SyntaxSpan, SyntaxTree}
 use avra.{parse_avra_rule_id_annotation, parse_avra_rule_id_expr}
 use items.{AvraSaid, AvraVoice, AvraWeight, avra_lowering, voiced_at}
 use literals.{whole_of}
@@ -71,29 +71,30 @@ export collect laws: List<AvraLaw> = @law in closure as AvraLaw { mark: it.mark,
 /// Every warning the language's features declare.
 export collect warnings: List<AvraLaw> = @warning in closure as AvraLaw { mark: it.mark, broken: it } by it.module, it.name
 
-/// The laws about each rule of the grammar, by the rule's id: `ls`, each under every rule it is about.
-export fn by_rule(ls: List<AvraLaw>) -> List<List<AvraLaw>> {
-    mut out: List<List<AvraLaw>> = [[] for _r in AVRA_SCOPING.rules.opaque]
-    for l in ls { for r in l.rules() { out[r].push(l) } }
-    out
+/// The laws about each rule of the grammar, by the rule's kind: `ls`, each under every rule it is about.
+export fn by_rule(ls: List<AvraLaw>) -> SyntaxByKind<List<AvraLaw>> {
+    let places = AVRA_SCOPING.defines.places
+    mut out: List<List<AvraLaw>> = [[] for _r in places.kinds]
+    for l in ls { for r in l.rules() { out[places.place(r)].push(l) } }
+    SyntaxByKind { places: places, of: out }
 }
 
 /// Every law the language's features declare, by the rule each is about: settled once a run.
-export once fn avra_laws() -> List<List<AvraLaw>> { by_rule(laws) }
+export once fn avra_laws() -> SyntaxByKind<List<AvraLaw>> { by_rule(laws) }
 
 /// Every warning the language's features declare, by the rule each is about: settled once a run.
-export once fn avra_warnings() -> List<List<AvraLaw>> { by_rule(warnings) }
+export once fn avra_warnings() -> SyntaxByKind<List<AvraLaw>> { by_rule(warnings) }
 
 export impl AvraTypedFile {
     /// Each fault of this file against the laws `about` holds of each rule, node by node, a node's in the laws' order.
-    fn broken(about: List<List<AvraLaw>>) -> List<AvraFault> {
-        [f for e in self.nodes_judged(about) for l in about[self.meant.tree.rule_of(e)!] for f in l.broken(self, e)]
+    fn broken(about: SyntaxByKind<List<AvraLaw>>) -> List<AvraFault> {
+        [f for e in self.nodes_judged(about) for l in about.at(self.meant.tree.rule_of(e)!) for f in l.broken(self, e)]
     }
 
     /// Each node some law of `about` is about that no template holds.
-    fn nodes_judged(about: List<List<AvraLaw>>) -> List<int> {
+    fn nodes_judged(about: SyntaxByKind<List<AvraLaw>>) -> List<int> {
         let tree = self.meant.tree
-        let found = tree.marked(about.map(!it.is_empty()))
+        let found = tree.marked(about.having(!it.is_empty()))
         if found.is_empty() || tree.marked(AVRA_SCOPING.rules.opaque).is_empty() { return found }
         let quoted = tree.quoted(AVRA_SCOPING)
         found.filter(!quoted[it])
@@ -117,7 +118,7 @@ export impl AvraTypedFile {
 
     /// What the warnings `about` holds of each rule say of this file, each where its node was written. Nothing of a node a
     /// sugar or a component's template made: that is no writer's to answer for.
-    fn warned(about: List<List<AvraLaw>>) -> List<AvraSaid> {
+    fn warned(about: SyntaxByKind<List<AvraLaw>>) -> List<AvraSaid> {
         let faults = self.broken(about).filter((f) -> self.meant.as_written(f.at))
         if faults.is_empty() { return [] }
         let at = self.placing()

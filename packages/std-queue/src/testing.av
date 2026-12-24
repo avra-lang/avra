@@ -4,7 +4,7 @@
 //! `use @std.queue.testing.{…}`.
 use @std.task.{open_channel, unbounded_channel}
 use @std.text.{from_codepoint, repeat}
-use @std.time.{ms}
+use @std.time.{Duration, ms}
 use queue.{
     Dead,
     Delivery,
@@ -250,6 +250,10 @@ fn acked(q: Queue<int>, d: Delivery<int>) -> bool {
     q.ack(d) catch false
 }
 
+fn released(q: Queue<int>, d: Delivery<int>, after: Duration) -> bool {
+    q.release(d, after) catch false
+}
+
 /// Whether any verb of `d` still reaches an item: each is asked, none
 /// short-circuits another, and no letter may be asked.
 fn reaches(q: Queue<int>, d: Delivery<int>) -> bool {
@@ -378,7 +382,7 @@ fn stale_never_settles(q: Queue<int>) -> bool {
         if i % 2 == 0 {
             if !acked(q, d) { return false }
         } else {
-            let _ = q.release(d, ms(0))
+            if !released(q, d, ms(0)) { return false }
             let again? = take(q) else { return false }
             if again.item != i || reaches(q, d) || !acked(q, again) { return false }
             gone.push(again)
@@ -494,7 +498,7 @@ fn held_is_kept(q: Queue<int>) -> bool {
 fn backing_off_is_kept(q: Queue<int>) -> bool {
     let _ = send(q, 1, "a")
     let held? = take(q) else { return false }
-    let _ = q.release(held, ms(60000))
+    if !released(q, held, ms(60000)) { return false }
     let _ = send(q, 2, "b")
     let _ = send(q, 3, "c")
     let next? = take(q) else { return false }
@@ -532,7 +536,7 @@ fn hot_and_cold(q: Queue<int>) -> bool {
     let _ = send(q, 6, "cold")
     let first = many(q, 10)
     if first.length != 2 || first[0].item != 1 || first[1].item != 6 { return false }
-    let _ = q.release(first[0], ms(60000))
+    if !released(q, first[0], ms(60000)) { return false }
     let _ = send(q, 7, "cold")
     let blocked = take(q)
     let _ = acked(q, first[1])
@@ -543,7 +547,7 @@ fn hot_and_cold(q: Queue<int>) -> bool {
 fn lone_backoff(q: Queue<int>) -> bool {
     let _ = send(q, 1, "lone")
     let d? = take(q) else { return false }
-    let _ = q.release(d, ms(60000))
+    if !released(q, d, ms(60000)) { return false }
     let _ = send(q, 2, "other")
     let _ = send(q, 3, "lone")
     let got = many(q, 5)
@@ -634,7 +638,7 @@ fn depth_counts_all(q: Queue<int>) -> bool {
     for i, k in ["a", "b", "c"] { let _ = send(q, i, k) }
     let got = many(q, 2)
     if got.length != 2 { return false }
-    let _ = q.release(got[0], ms(60000))
+    if !released(q, got[0], ms(60000)) { return false }
     let three = depth(q)
     let _ = acked(q, got[1])
     three == 3 && depth(q) == 2
@@ -665,7 +669,7 @@ fn spent_is_buried(q: Queue<int>) -> bool {
     let _ = send(q, 7, "k")
     for _i in 0..q.terms.retries {
         let lost? = take(q) else { return false }
-        let _ = q.began(lost)
+        if !(q.began(lost) catch false) { return false }
     }
     if (drain(spent) catch 0 - 1) != 0 || starts.get() != 0 || depth(q) != 0 { return false }
     let gone? = first_letter(letters) else { return false }

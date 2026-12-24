@@ -1,0 +1,187 @@
+// A kind is known by a number of its own name: what a language gains or loses beside it leaves its number, and every tree
+// that holds it, as they were; two names that would share a number are told apart; a language past its numbers is refused.
+use @std.test.{facts, same}
+use @std.text.{text_before}
+use green.{SyntaxTree}
+use numbers.{
+    SyntaxKind,
+    in_set,
+    is_rule,
+    is_significant,
+    is_trivia,
+    kind_set,
+    numbers_refused,
+    places_of,
+    rule_kinds,
+    token_kinds,
+}
+use parser.{SyntaxParser}
+use pattern.{line, run, whitespace}
+use shape.{shape}
+use syntax.{rule, syntax, token}
+use words.{word_of}
+
+const LETTERS: string = "abcdefghijklmnopqrstuvwxyz"
+
+/// How many rules and how many tokens that are no trivia a language has numbers for.
+const RULES: int = 61438
+const TOKENS: int = 3838
+
+syntax Few {
+    start: pair
+    token space { pattern: whitespace(), trivia: true }
+    token word { pattern: run(LETTERS, LETTERS) }
+    rule pair { shape: shape { key "=" value:word } }
+    rule key { shape: shape { "." named:word } }
+}
+
+/// `Few` with a token, a literal, a trivial token and a rule added, each before those it has.
+syntax More {
+    start: pair
+    token note { pattern: line("#"), trivia: true }
+    token space { pattern: whitespace(), trivia: true }
+    token digits { pattern: run("0123456789", "0123456789") }
+    token word { pattern: run(LETTERS, LETTERS) }
+    rule amount { shape: shape { "!" digits } }
+    rule pair { shape: shape { key "=" (value:word | amount) } }
+    rule key { shape: shape { "." named:word } }
+}
+
+/// The number `n` in seven letters.
+fn letters(n: int) -> string {
+    mut left = n
+    mut out = ""
+    for _i in 0..7 {
+        out = "${out}${LETTERS.substring(left % 26, left % 26 + 1)}"
+        left = left / 26
+    }
+    out
+}
+
+/// Two names of one number among `room`, in the alphabet's order.
+fn on_one_number(room: int) -> List<string> {
+    mut seen: Map<int, string> = {}
+    for i in 1..100000 {
+        let name = letters(i * i * i % 2147483647)
+        let was = seen.get(word_of(name) % room)
+        if was != null && was! != name { return [was!, name].sorted_by(text_before) }
+        seen.set(word_of(name) % room, name)
+    }
+    []
+}
+
+/// The kind of each rule of `names`, by its name.
+fn by_name(names: List<string>) -> Map<string, SyntaxKind> {
+    mut out: Map<string, SyntaxKind> = {}
+    for i, k in rule_kinds(names) { out.set(names[i], k) }
+    out
+}
+
+/// `key` of `Few` and of `More` over one text.
+fn keys(text: string) -> List<SyntaxTree> {
+    let few = Few.compiled()
+    let more = More.compiled()
+    [few.parsed_as(text, few.rule_kind("key")), more.parsed_as(text, more.rule_kind("key"))]
+}
+
+spec "numbers — a token and a rule added" {
+    then "leave the kept tree of a rule that has neither as it was, octet for octet" {
+        let ts = keys(" .a")
+        facts({"it reads": !ts[0].broken(), "the same octets": ts[0].saved() == ts[1].saved()})
+    }
+    then "and that of a parse that failed there" {
+        let ts = keys("..a")
+        facts({"it fails": ts[0].broken(), "the same octets": ts[0].saved() == ts[1].saved()})
+    }
+}
+
+spec "numbers — what a kind is, its number alone says" {
+    then "trivia, other tokens and rules each stand in a range of their own" {
+        let ks = token_kinds(["space", "word"], [true, false])
+        facts(
+            {
+                "a space is trivia": is_trivia(ks[0]) && !is_significant(ks[0]),
+                "a word is not": !is_trivia(ks[1]) && is_significant(ks[1]),
+                "a byte unknown and the end are not": ks.drop(2).all(is_significant(it)),
+                "a rule is a rule": rule_kinds(["word"]).all(is_rule(it)),
+            },
+        )
+    }
+}
+
+spec "numbers — two names of one number" {
+    given "rules, the second added after the first in the alphabet, or before it" {
+        let two = on_one_number(RULES)
+        let both = by_name([two[1], "other", two[0]])
+        let first = by_name(["other", two[0]])
+        let second = by_name([two[1], "other"])
+        then "each is told from the other, whatever order they are written in" {
+            facts(
+                {
+                    "alone, one number": first.get(two[0]) == second.get(two[1]),
+                    "together, two": both.get(two[0]) != both.get(two[1]),
+                    "in any order": both == by_name([two[0], two[1], "other"]) ||
+                        both.get(two[1]) == by_name([two[0], two[1], "other"]).get(two[1]),
+                },
+            )
+        }
+        then "only the later in the alphabet moves, and every other name stays" {
+            facts(
+                {
+                    "the earlier stays": both.get(two[0]) == first.get(two[0]),
+                    "the later moves by one": both.get(two[1]) == (second.get(two[1]) ?? 0) + 1,
+                    "another stays": both.get("other") == first.get("other") &&
+                        both.get("other") == second.get("other"),
+                },
+            )
+        }
+    }
+    then "tokens that share one are told apart alike" {
+        let two = on_one_number(TOKENS)
+        let ks = token_kinds(two, [false, false])
+        same("${ks[1] - ks[0]}", "1")
+    }
+}
+
+spec "numbers — a language past its numbers" {
+    then "is refused by its name and the count, for trivia, for tokens and for rules" {
+        same(
+            numbers_refused("Wide", 257, 3839, 61439).join(" / "),
+            "`Wide` has 257 trivia tokens, and a language holds 256 at most — make a part of it a language of its own / `Wide` has 3839 tokens, and a language holds 3838 at most — make a part of it a language of its own / `Wide` has 61439 rules, and a language holds 61438 at most — make a part of it a language of its own",
+        )
+    }
+    then "and one that fills each range is not" { same("${numbers_refused("Full", 256, 3838, 61438).length}", "0") }
+}
+
+spec "numbers — what is found by a kind" {
+    given "kinds whose low bits are all alike" {
+        let kinds = [4196, 4100, 4132, 4164]
+        then "each stands at its own place, and one that is not among them at none" {
+            same(
+                [4196, 4100, 4132, 4164, 4228, 4, -1]
+                    .map(places_of(kinds).place)
+                    .map((p) -> "${p}")
+                    .join(" "),
+                "0 1 2 3 -1 -1 -1",
+            )
+        }
+        then "a set holds them and no other, in whatever order they were given" {
+            facts(
+                {
+                    "each of them": kinds.all((k) -> in_set(kind_set(kinds), k)),
+                    "no other": ![4228, 4, 0, -1].any((k) -> in_set(kind_set(kinds), k)),
+                    "in any order": kind_set(kinds) == kind_set([4100, 4132, 4164, 4196]),
+                },
+            )
+        }
+    }
+    then "nothing is among no kinds" {
+        facts(
+            {
+                "no place": places_of([]).place(4100) == -1,
+                "in no set": !in_set(kind_set([]), 4100),
+                "nor is a kind no name gave": !in_set(kind_set([-1]), -1),
+            },
+        )
+    }
+}

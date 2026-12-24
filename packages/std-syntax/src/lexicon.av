@@ -2,6 +2,7 @@
 //! source lands in exactly one token, trivia and unknown bytes included, so nothing the writer wrote is dropped.
 use @std.engine.encoding.{Encoded}
 use automaton.{SyntaxDfa, automaton}
+use numbers.{SyntaxKind, SyntaxPlaces, UNKNOWN_KIND, places_of, token_kinds}
 use pattern.{SyntaxPattern, exact}
 use syntax.{syntax, token}
 
@@ -10,10 +11,35 @@ extern fn avra_syntax_scan(text: Bytes, at: int, state: int, dfa: Bytes, states:
 /// A kind of token, by its place in the lexicon.
 export alias SyntaxTokenId = int
 
+/// Whether the literal `glyph` holds a letter or an underscore: a word, not punctuation.
+export fn wordy(glyph: string) -> bool {
+    let b = glyph.bytes()
+    (0..b.length)
+        .any(
+            (i) -> b.at(i) >= 97 && b.at(i) <= 122 ||
+                b.at(i) >= 65 && b.at(i) <= 90 ||
+                b.at(i) == 95,
+        )
+}
+
+/// The literal that closes the bracket the literal `glyph` ends by opening; none where it opens none.
+export fn closer_of(glyph: string) -> string? {
+    if glyph.is_empty() { return null }
+    match glyph.bytes().at(glyph.length - 1) {
+        40 -> ")",
+        91 -> "]",
+        123 -> "}",
+        60 -> if glyph.length == 1 { ">" } else { null },
+        _ -> null,
+    }
+}
+
 /// Every kind of token a language has: its literals first, so a literal wins a tie with a pattern (`true` is no name),
 /// then its declared tokens' kinds; past those, the unknown byte and the end of the source.
 export type SyntaxLexicon = {
     names: List<string>,
+    /// The number each kind is known by in a tree, and the kind each number is.
+    numbers: SyntaxPlaces,
     patterns: List<SyntaxPattern>,
     trivia: List<bool>,
     /// Which kinds end a line, read only where a line can end.
@@ -62,9 +88,10 @@ impl SyntaxRole {
 /// One kind of token: its name, its pattern, whether it is trivia or a line's end, and what it does to holes.
 type SyntaxKindRow = { name: string, pattern: SyntaxPattern, trivia: bool, breaks: bool, role: SyntaxRole, after: List<string> }
 
-/// A source cut into tokens: each token's kind, and where it ends; each starts where the one before it ends.
+/// A source cut into tokens: each token's kind, and where it ends; each starts where the one before it ends. A kind is its
+/// place in the lexicon as a lexicon cuts it, and its number where a tree holds it.
 @Encoded
-export type SyntaxLexed = { kinds: List<SyntaxTokenId>, ends: List<int> }
+export type SyntaxLexed = { kinds: List<int>, ends: List<int> }
 
 /// The lexicon of `lang`.
 export fn lexicon(lang: syntax) -> SyntaxLexicon {
@@ -78,6 +105,7 @@ export fn lexicon(lang: syntax) -> SyntaxLexicon {
     let opener = (j: int) -> openers.filter(it <= j).last() ?? -1
     SyntaxLexicon {
         names: names_of(rows),
+        numbers: places_of(token_kinds(rows.map(it.name), rows.map(it.trivia))),
         patterns: patterns,
         trivia: rows.map(it.trivia).concat([false, false]),
         breaks: rows.map(it.breaks).concat([false, false]),
@@ -199,8 +227,26 @@ impl SyntaxLexicon {
     /// The bytes of the literal kind `k`; none for any other.
     fn glyph(k: SyntaxTokenId) -> string { if self.literal(k) { self.names[k].substring(1, self.names[k].length - 1) } else { "" } }
 
+    /// The bytes of the literal a tree knows by `kind`; none for any other token.
+    fn glyph_of(kind: SyntaxKind) -> string { self.glyph(self.numbers.place(kind)) }
+
     /// The kind of the literal whose bytes are `glyph`; none where no rule writes it.
     fn literal_named(glyph: string) -> SyntaxTokenId? { self.names.find_index((n) -> n == "\"${glyph}\"") }
+
+    /// The number the kind `k` is known by in a tree.
+    fn kind_of(k: SyntaxTokenId) -> SyntaxKind { self.numbers.kinds[k] }
+
+    /// The pattern of the token a tree knows by `kind`.
+    fn pattern_of(kind: SyntaxKind) -> SyntaxPattern { self.patterns[self.numbers.place(kind)] }
+
+    /// The name of the token kind a tree knows by `kind`.
+    fn name_of(kind: SyntaxKind) -> string { self.names[self.numbers.place(kind)] }
+
+    /// Whether a token a tree knows by `kind` ends a line.
+    fn ends_lines(kind: SyntaxKind) -> bool { self.breaks[self.numbers.place(kind)] }
+
+    /// Which kinds of token those of `kinds` a tree names are, in the lexicon's order, each once.
+    fn placed(kinds: List<SyntaxKind>) -> List<SyntaxTokenId> { [k for k in 0..self.width() if kinds.contains(self.kind_of(k))] }
 
     /// The kind past the last token.
     fn end() -> SyntaxTokenId { self.patterns.length + 1 }
@@ -426,6 +472,13 @@ impl SyntaxLexicon {
 }
 
 impl syntax {
+    /// How many of its kinds of token are trivia, and how many are not.
+    fn kind_counts() -> List<int> {
+        let rows = self.kind_rows()
+        let trivia = rows.filter(it.trivia).length
+        [trivia, rows.length - trivia]
+    }
+
     /// Why a token's modes can never be read as written: a body's word or mark no rule names, words on a token that is no
     /// body, or texts whose holes count different brackets — one language's holes share theirs.
     fn mode_refusals() -> List<string> {

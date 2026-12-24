@@ -5,6 +5,7 @@
 //! is parsed whole: what a token is depends on what is open above it, which no window around the edit sees.
 use green.{SyntaxTree, cell}
 use lexicon.{SyntaxLexed}
+use numbers.{is_rule, is_significant, is_token}
 use parser.{SyntaxParser}
 
 /// An edit to a source: the bytes from `from` to `to` replaced by `text`.
@@ -27,7 +28,7 @@ impl SyntaxParser {
         at
     }
 
-    /// `text`'s tokens: the old ones before the edit's token, the ones lexed again from there until one ends where an old
+    /// `text`'s tokens, by number: the old ones before the edit's token, the ones lexed again from there until one ends where an old
     /// one past the edit ended (shifted), and the old ones after that one.
     fn relexed(old: SyntaxTree, edit: SyntaxEdit, text: string) -> SyntaxRelexed {
         let ends = old.lexed.ends
@@ -39,9 +40,10 @@ impl SyntaxParser {
         while true {
             let stop = start + window
             let bounded = stop < text.length
-            let lexed = self
+            let cut = self
                 .lexicon
                 .lexed(text.substring(start, if bounded { stop } else { text.length }))
+            let lexed = cut with { kinds: cut.kinds.map(self.lexicon.kind_of) }
             let usable = if bounded { lexed.kinds.length - 1 } else { lexed.kinds.length }
             for k in 0..usable {
                 let end = start + lexed.ends[k]
@@ -95,8 +97,7 @@ impl SyntaxParser {
         let before = old.tokens_before()
         mut e = (0..old.count())
             .find(
-                (n) -> old.kind(n) >= old.rules_from &&
-                    old.kind(n) < old.error &&
+                (n) -> is_rule(old.kind(n)) &&
                     old.size(n) > 1 &&
                     before[n - old.size(n) + 1] <= from &&
                     before[n + 1] >= to,
@@ -105,11 +106,7 @@ impl SyntaxParser {
             let tried = self.tried(old, edit, e!, before, relexed, text)
             if tried != null { return tried }
             e = (e! + 1..old.count())
-                .find(
-                    (n) -> old.kind(n) >= old.rules_from &&
-                        old.kind(n) < old.error &&
-                        n - old.size(n) < e! - old.size(e!) + 1,
-                )
+                .find((n) -> is_rule(old.kind(n)) && n - old.size(n) < e! - old.size(e!) + 1)
         }
         null
     }
@@ -134,7 +131,7 @@ impl SyntaxParser {
         if edit.from <= old_lo || edit.to >= old_hi { return null }
         let lo = if first == 0 { 0 } else { relexed.lexed.ends[first - 1] }
         let hi = relexed.lexed.ends[last - 1]
-        let sub = self.parsed_as(text.substring(lo, hi), old.kind(e) - old.rules_from)
+        let sub = self.parsed_as(text.substring(lo, hi), old.kind(e))
         if sub.broken() || sub.lexed.kinds.length != last - first || !self.ends_alike(old, e, sub) { return null }
         old.spliced(e, sub, first, shift_tokens, relexed.lexed, text)
     }
@@ -142,11 +139,12 @@ impl SyntaxParser {
     /// Whether `sub`'s last token that is not trivia is of the kind `old`'s node `e`'s was: a node closed by the same
     /// token stops where it stopped, whatever follows it.
     fn ends_alike(old: SyntaxTree, e: int, sub: SyntaxTree) -> bool {
-        let last_old = [old.kind(x) for x in e - old.size(e) + 1..e + 1 if old.kind(x) < old.rules_from && !self.lexicon.trivia[old.kind(x)]]
+        let last_old = [old.kind(x) for x in e - old.size(e) + 1..e + 1 if is_significant(old.kind(x))]
             .last()
-        let last_new = [sub.kind(x) for x in 0..sub.count() if sub.kind(x) < sub.rules_from && !self.lexicon.trivia[sub.kind(x)]]
-            .last()
-        last_old != null && last_old == last_new && self.lexicon.literal(last_old!)
+        let last_new = [sub.kind(x) for x in 0..sub.count() if is_significant(sub.kind(x))].last()
+        last_old != null &&
+            last_old == last_new &&
+            self.lexicon.literal(self.lexicon.numbers.place(last_old!))
     }
 }
 
@@ -157,7 +155,7 @@ impl SyntaxTree {
         mut count = 0
         for e in 0..self.count() {
             before.push(count)
-            if self.kind(e) < self.rules_from { count = count + 1 }
+            if is_token(self.kind(e)) { count = count + 1 }
         }
         before.push(count)
         before
@@ -175,7 +173,7 @@ impl SyntaxTree {
     ) -> SyntaxTree {
         let start = e - self.size(e) + 1
         let grown = sub.count() - self.size(e)
-        let moved = [if sub.kind(x) < sub.rules_from { cell(sub.kind(x), sub.place(x) + first) } else { sub.cells[x] } for x in 0..sub.count()]
+        let moved = [if is_token(sub.kind(x)) { cell(sub.kind(x), sub.place(x) + first) } else { sub.cells[x] } for x in 0..sub.count()]
         let tail = [self.moved(x, start, grown, shift_tokens) for x in e + 1..self.count()]
         self with { text: text, lexed: lexed, cells: self.cells.take(start).concat(moved).concat(tail), notes: self.notes.spliced(start, e, sub.notes, grown) }
     }
@@ -184,7 +182,7 @@ impl SyntaxTree {
     /// `e` grown by `grown`, anything else as it was.
     fn moved(x: int, start: int, grown: int, shift_tokens: int) -> int {
         let kind = self.kind(x)
-        if kind < self.rules_from { return cell(kind, self.place(x) + shift_tokens) }
+        if is_token(kind) { return cell(kind, self.place(x) + shift_tokens) }
         if x - self.size(x) + 1 <= start { return cell(kind, self.size(x) + grown) }
         self.cells[x]
     }

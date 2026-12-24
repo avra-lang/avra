@@ -3,14 +3,15 @@
 //! law is one item.
 use @std.engine.encoding.{Encoded}
 use green.{SyntaxTree, cell}
-use lexicon.{SyntaxLexed, SyntaxTokenId}
+use lexicon.{SyntaxLexed}
+use numbers.{SyntaxKind, is_token}
 use parser.{SyntaxParser}
 use sparse.{SyntaxSparse}
 
 /// An item of a source: the bytes from `from` to `to`, its leading trivia among them, and the kind of the break that
 /// ends it (-1 for the last), which stands between it and the next.
 @Encoded
-export type SyntaxItem = { from: int, to: int, ended_by: SyntaxTokenId }
+export type SyntaxItem = { from: int, to: int, ended_by: SyntaxKind }
 
 /// An item of a source and its tree, read from the item's bytes alone.
 export type SyntaxPiece = { item: SyntaxItem, tree: SyntaxTree }
@@ -21,7 +22,7 @@ impl SyntaxParser {
     /// stands.
     fn items(text: string, words: List<string> = []) -> List<SyntaxItem> {
         let laid = self.laid_out(text, self.lexicon.lexed(text, words))
-        let tokens = laid.significant.filter(!self.lexicon.breaks[laid.lexed.kinds[it]])
+        let tokens = [x for i, x in laid.significant if !self.lexicon.breaks[laid.kinds[i]]]
         let last? = tokens.last() else { return [] }
         let cuts = laid.ends.filter(it > tokens[0] && it < last)
         let starts = [0].concat(cuts.map(laid.lexed.ends[it]))
@@ -60,7 +61,8 @@ impl SyntaxParser {
     /// is read again. There is one at least, and each but the last ends where its last line does, as an item does.
     fn lines_joined(texts: List<string>, trees: List<SyntaxTree>) -> SyntaxTree {
         if trees.length == 1 { return trees[0] }
-        let line = (0..self.lexicon.breaks.length).find(self.lexicon.breaks[it]) ?? -1
+        let breaks = self.lexicon.breaks.index_of(true)
+        let line = if breaks < 0 { -1 } else { self.lexicon.kind_of(breaks) }
         mut items: List<SyntaxItem> = []
         mut at = 0
         for i, t in texts {
@@ -75,7 +77,7 @@ impl SyntaxParser {
     /// The tree of `text` made of its items' trees, `trees[i]` the start parsed over `items[i]`'s bytes: each item's
     /// entries under one start node, the break that ends an item a token of its own between it and the next.
     fn joined(text: string, items: List<SyntaxItem>, trees: List<SyntaxTree>) -> SyntaxTree {
-        mut kinds: List<SyntaxTokenId> = []
+        mut kinds: List<SyntaxKind> = []
         mut ends: List<int> = []
         mut cells: List<int> = []
         mut notes: SyntaxSparse<List<int>> = sparse()
@@ -89,7 +91,7 @@ impl SyntaxParser {
             ends.extend(t.lexed.ends.map(it + at))
             cells
                 .extend(
-                    [if t.kind(e) < t.rules_from { cell(t.kind(e), t.place(e) + place) } else { t.cells[e] } for e in 0..t.count() - 1],
+                    [if is_token(t.kind(e)) { cell(t.kind(e), t.place(e) + place) } else { t.cells[e] } for e in 0..t.count() - 1],
                 )
             notes.extend(entry, t.notes)
             labels.extend(entry, t.labels)
@@ -100,7 +102,7 @@ impl SyntaxParser {
                 ends.push(items[i + 1].from)
             }
         }
-        cells.push(cell(self.start + trees[0].rules_from, cells.length + 1))
+        cells.push(cell(self.kinds[self.start], cells.length + 1))
         trees[0] with { text: text, lexed: SyntaxLexed { kinds: kinds, ends: ends }, cells: cells, notes: notes, labels: labels, bound: bound }
     }
 }

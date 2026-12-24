@@ -6,22 +6,28 @@
 //! token is a view of the source, never a copy; building the tree appends one word an entry.
 
 use @std.engine.encoding.{Encoded}
-use lexicon.{SyntaxLexed, SyntaxTokenId, named_from}
+use lexicon.{SyntaxLexed, named_from}
+use numbers.{
+    ERROR_KIND,
+    HOLE_KIND,
+    NO_KINDS,
+    SyntaxKind,
+    in_set,
+    is_rule,
+    is_significant,
+    is_token,
+    kind_set,
+}
 use sparse.{SyntaxSparse}
-use steps.{SyntaxRuleId}
 use words.{SyntaxWord}
-
-/// What an entry is, in one numbering: a token kind, then a rule past the token kinds, then an error past both, then a
-/// template's hole past that.
-export alias SyntaxKind = int
 
 /// An entry, read: a token (its kind, its place among the tokens), a node of a rule, a token missing where one of
 /// `expected` was wanted, an error spanning what stood there instead, or a template's hole — `$name`, standing for
 /// the kind the grammar wanted there.
 export enum SyntaxEntry {
-    Token(kind: SyntaxTokenId, place: int)
-    Node(rule: SyntaxRuleId)
-    Missing(expected: List<SyntaxTokenId>)
+    Token(kind: SyntaxKind, place: int)
+    Node(rule: SyntaxKind)
+    Missing(expected: List<SyntaxKind>)
     Error
     Hole(stands: SyntaxKind, run: bool)
 }
@@ -34,12 +40,6 @@ export type SyntaxSpan = { from: int, to: int }
 export type SyntaxTree = {
     text: string,
     lexed: SyntaxLexed,
-    /// How many token kinds there are: a rule's kind is past them.
-    rules_from: SyntaxKind,
-    /// The error kind, past every rule.
-    error: SyntaxKind,
-    /// Which token kinds are trivia: kept in the tree, never where a node starts or ends.
-    trivia: List<bool>,
     /// Each entry as one word (`cell`): its kind, and past it a token's place or how many entries a node spans.
     cells: List<int>,
     /// Each entry that carries a note, and its note: what an error wanted, or the one kind a hole stands for.
@@ -62,7 +62,10 @@ impl SyntaxTree {
     fn kind(e: int) -> SyntaxKind { self.cells[e] & 65535 }
 
     /// How many entries `e` spans, itself among them: a token, one.
-    fn size(e: int) -> int { if self.kind(e) < self.rules_from { 1 } else { self.cells[e] >> 16 } }
+    fn size(e: int) -> int {
+        let cell = self.cells[e]
+        if is_token(cell & 65535) { 1 } else { cell >> 16 }
+    }
 
     /// The place among the tokens of the token `e`.
     fn place(e: int) -> int { self.cells[e] >> 16 }
@@ -72,29 +75,28 @@ impl SyntaxTree {
     fn note(e: int) -> List<int> { self.notes.get(e)! }
 
     /// The token kinds the error entry `e` wanted.
-    fn expected(e: int) -> List<int> { self.note(e).filter((k) -> k != self.error) }
+    fn expected(e: int) -> List<int> { self.note(e).filter((k) -> k != ERROR_KIND) }
 
     /// Whether the error entry `e` came after a branch was taken where the look-ahead gave up with more than one left.
-    fn guessed(e: int) -> bool { self.note(e).contains(self.error) }
+    fn guessed(e: int) -> bool { self.note(e).contains(ERROR_KIND) }
 
     /// The children of `e` an item read by the label of the word `word` made, of the kinds in the set `kinds`.
     fn labelled(e: int, word: SyntaxWord, kinds: List<int>, near: SyntaxNear? = null) -> List<int> {
-        if near == null { return self.kids_read(e, kinds, [], word) }
+        if near == null { return self.kids_read(e, kinds, NO_KINDS, word) }
         let ks = self.kids_of(e, near)
         [c for k in ks.from..ks.to for c in [ks.kids[k]] if self.labels.get(c) == word && in_set(kinds, self.kind(c))]
     }
 
     /// The source this tree was parsed from, read off its tokens.
     fn printed() -> string {
-        [self.token_text(self.place(e)) for e in 0..self.count() if self.kind(e) < self.rules_from]
-            .join("")
+        [self.token_text(self.place(e)) for e in 0..self.count() if is_token(self.kind(e))].join("")
     }
 
     /// Each entry where the parse failed, in order.
-    fn errors() -> List<int> { [e for e in self.notes.at if self.kind(e) == self.error] }
+    fn errors() -> List<int> { [e for e in self.notes.at if self.kind(e) == ERROR_KIND] }
 
     /// Whether anything in this tree failed to parse.
-    fn broken() -> bool { self.notes.at.any((e) -> self.kind(e) == self.error) }
+    fn broken() -> bool { self.notes.at.any((e) -> self.kind(e) == ERROR_KIND) }
 
     /// Whether the tree is cut short: what should come next is missing at its end, and nothing failed before. One that
     /// failed anywhere else is broken there, and no text after it mends it.
@@ -113,7 +115,7 @@ impl SyntaxTree {
     }
 
     /// The entries from `from` up to `to` that are tokens and no trivia.
-    fn written_in(from: int, to: int) -> List<int> { [x for x in from..to if self.kind(x) < self.rules_from && !self.trivia[self.kind(x)]] }
+    fn written_in(from: int, to: int) -> List<int> { [x for x in from..to if is_significant(self.kind(x))] }
 
     /// The text of the token at `place`.
     fn token_text(place: int) -> string { self.text.substring(self.start_of(place), self.lexed.ends[place]) }
@@ -284,15 +286,14 @@ impl SyntaxTree {
 
     /// The text of the first significant token `e` spans — the keyword a node opens with; empty where it holds none.
     fn lead(e: int) -> string {
-        let first? = (e - self.size(e) + 1..e + 1)
-            .find((x) -> self.kind(x) < self.rules_from && !self.trivia[self.kind(x)]) else { return "" }
+        let first? = (e - self.size(e) + 1..e + 1).find((x) -> is_significant(self.kind(x))) else { return "" }
         self.token_text(self.place(first))
     }
 
     /// Where in the source `e` stands: its first significant token's start to its last's end — the trivia before and
     /// after it the tree keeps, but not as its own; none where it holds no significant token.
     fn span_of(e: int) -> SyntaxSpan? {
-        let places = [self.place(x) for x in e - self.size(e) + 1..e + 1 if self.kind(x) < self.rules_from && !self.trivia[self.kind(x)]]
+        let places = [self.place(x) for x in e - self.size(e) + 1..e + 1 if is_significant(self.kind(x))]
         let last? = places.last() else { return null }
         SyntaxSpan { from: self.start_of(places[0]), to: self.lexed.ends[last] }
     }
@@ -311,7 +312,7 @@ impl SyntaxTree {
     /// The places of the tokens of the kind `kind` standing right before the node `e`, in source order: read back from its
     /// first significant token over that kind and the kinds `over`, up to the first token of any other; none where `e`
     /// holds no significant token.
-    fn led_by(e: int, kind: SyntaxTokenId, over: List<SyntaxTokenId>) -> List<int> {
+    fn led_by(e: int, kind: SyntaxKind, over: List<SyntaxKind>) -> List<int> {
         let first? = (e - self.size(e) + 1..e + 1).find((x) -> self.significant_at(x)) else { return [] }
         mut at = self.place(first) - 1
         mut back: List<int> = []
@@ -330,14 +331,14 @@ impl SyntaxTree {
     }
 
     /// Whether the entry `x` is a token, and no trivia.
-    fn significant_at(x: int) -> bool { self.kind(x) < self.rules_from && !self.trivia[self.kind(x)] }
+    fn significant_at(x: int) -> bool { is_significant(self.kind(x)) }
 
     /// What the entry `e` is.
     fn entry(e: int) -> SyntaxEntry {
         let kind = self.kind(e)
-        if kind < self.rules_from { return SyntaxEntry.Token(kind, self.place(e)) }
-        if kind < self.error { return SyntaxEntry.Node(kind - self.rules_from) }
-        if kind > self.error { return SyntaxEntry.Hole(self.note(e)[0], self.note(e).get(1) ?? 0 == 1) }
+        if is_token(kind) { return SyntaxEntry.Token(kind, self.place(e)) }
+        if is_rule(kind) { return SyntaxEntry.Node(kind) }
+        if kind == HOLE_KIND { return SyntaxEntry.Hole(self.note(e)[0], self.note(e).get(1) ?? 0 == 1) }
         if self.size(e) == 1 { SyntaxEntry.Missing(self.expected(e)) } else { SyntaxEntry.Error }
     }
 
@@ -345,14 +346,14 @@ impl SyntaxTree {
     fn around(e: int) -> int? { (e + 1..self.count()).find((j) -> j - self.size(j) < e) }
 
     /// The rule of the node nearest around entry `e`; none where none is, or an error is nearer.
-    fn rule_around(e: int) -> SyntaxRuleId? {
+    fn rule_around(e: int) -> SyntaxKind? {
         let around? = self.around(e) else { return null }
         self.rule_of(around)
     }
 
     /// The rule of the outermost node around entry `e` that holds no significant token before it — the rule a parse had
     /// entered and read nothing of where `e` failed; none where the node nearest around it had read one.
-    fn rule_entered(e: int) -> SyntaxRuleId? {
+    fn rule_entered(e: int) -> SyntaxKind? {
         let from = e - self.size(e) + 1
         mut at = self.around(e)
         mut entered: int? = null
@@ -364,16 +365,13 @@ impl SyntaxTree {
     }
 
     /// The rule node `e` is; none for a token, an error or a hole.
-    fn rule_of(e: int) -> SyntaxRuleId? {
+    fn rule_of(e: int) -> SyntaxKind? {
         let kind = self.kind(e)
-        if kind >= self.rules_from && kind < self.error { kind - self.rules_from } else { null }
+        if is_rule(kind) { kind } else { null }
     }
 
-    /// The kind a template's hole is: past the error.
-    fn hole() -> SyntaxKind { self.error + 1 }
-
     /// The kinds of its tokens that are not trivia, in order.
-    fn token_kinds() -> List<SyntaxKind> { [self.kind(e) for e in 0..self.count() if self.kind(e) < self.rules_from && !self.trivia[self.kind(e)]] }
+    fn token_kinds() -> List<SyntaxKind> { [self.kind(e) for e in 0..self.count() if is_significant(self.kind(e))] }
 
     /// Whether the entry `e` is a run hole, standing for the rest of its list.
     fn ran(e: int) -> bool {
@@ -390,7 +388,7 @@ impl SyntaxTree {
     fn holes() -> Map<string, bool> {
         mut out: Map<string, bool> = {}
         for e in 0..self.count() {
-            if self.kind(e) == self.hole() { out.set(self.hole_name(e), self.ran(e)) }
+            if self.kind(e) == HOLE_KIND { out.set(self.hole_name(e), self.ran(e)) }
         }
         out
     }
@@ -438,15 +436,3 @@ export fn hop_sets(path: List<int>) -> List<List<int>> {
     let ends = [i for i, k in path if k < 0]
     [kind_set(path.slice(if h == 0 { 0 } else { ends[h - 1] + 1 }, ends[h])) for h in 0..ends.length]
 }
-
-/// The kinds `kinds` as a set: kind `k` is bit `k % 64` of word `k / 64`. A kind no name gave (-1) is in no set.
-export fn kind_set(kinds: List<int>) -> List<int> {
-    mut words = [0 for _w in 0..(kinds.fold(0, (top, k) -> if k > top { k } else { top }) >> 6) + 1]
-    for k in kinds {
-        if k >= 0 { words[k >> 6] = words[k >> 6] | (1 << (k & 63)) }
-    }
-    words
-}
-
-/// Whether the set `set` holds the kind `kind`.
-export fn in_set(set: List<int>, kind: SyntaxKind) -> bool { kind >> 6 < set.length && (set[kind >> 6] >> (kind & 63)) & 1 == 1 }

@@ -4,6 +4,7 @@
 use @std.meta.{source}
 use green.{SyntaxNear, SyntaxTree}
 use notation.{SyntaxLowerArg, SyntaxLowers}
+use numbers.{SyntaxByKind, SyntaxKindSet, is_significant, is_trivia}
 use syntax.{rule, syntax}
 use typing.{SyntaxOperatorKey}
 use views.{SyntaxKinds, SyntaxPath}
@@ -11,11 +12,11 @@ use views.{SyntaxKinds, SyntaxPath}
 /// A language's lowerings, compiled: each rule's, and each fold operator's, by its fold and its tokens' kinds; each
 /// rule's name, and whether its node stands outside a quote's text (`unquoted`), and the roles it plays.
 export type SyntaxLowering = {
-    rules: List<List<SyntaxLowerAt>>,
+    rules: SyntaxByKind<List<SyntaxLowerAt>>,
     operators: Map<SyntaxOperatorKey, List<SyntaxLowerAt>>,
-    names: List<string>,
-    unquoted: List<bool>,
-    plays: List<List<string>>,
+    names: SyntaxByKind<string>,
+    unquoted: SyntaxKindSet,
+    plays: SyntaxByKind<List<string>>,
 }
 
 /// A lowering with its parts reached: the verb, each argument, and the guards' paths.
@@ -49,7 +50,7 @@ export type SyntaxLowerCall = { verb: string, args: List<SyntaxLowered>, reads_b
 impl SyntaxLowering {
     /// Every verb a lowering names, once each.
     fn verbs() -> List<string> {
-        [x.verb for xs in self.rules for x in xs]
+        [x.verb for xs in self.rules.of for x in xs]
             .concat([x.verb for xs in self.operators.values() for x in xs])
             .distinct()
     }
@@ -60,11 +61,11 @@ impl syntax {
     fn lowering() -> SyntaxLowering {
         let k = self.kinds_named()
         SyntaxLowering {
-            rules: self.rules.map((r) -> r.lowers.map((l) -> k.lower_at(r, l))),
+            rules: k.by_rule(self.rules.map((r) -> r.lowers.map((l) -> k.lower_at(r, l)))),
             operators: k.by_operator(self.rules, (r, t) -> t.lowers.map((l) -> k.lower_at(r, l))),
-            names: self.rules.map(it.name),
-            unquoted: self.rules.map(it.unquoted),
-            plays: self.rules.map(it.plays),
+            names: k.by_rule(self.rules.map(it.name)),
+            unquoted: k.rules_where(self.rules.map(it.unquoted)),
+            plays: k.by_rule(self.rules.map(it.plays)),
         }
     }
 }
@@ -95,7 +96,8 @@ impl SyntaxTree {
     fn lowering_at(e: int, l: SyntaxLowering, near: SyntaxNear? = null) -> SyntaxLowerCall? {
         let key? = self.operator_key(e) else { return null }
         let tier = if key.kinds.is_empty() { null } else { l.operators.get(key) }
-        let at? = (tier ?? l.rules[key.fold]).find((x) -> self.guards_stand(e, x.when, x.unless, near)) else { return null }
+        let at? = (tier ?? l.rules.at(key.fold))
+            .find((x) -> self.guards_stand(e, x.when, x.unless, near)) else { return null }
         SyntaxLowerCall {
             verb: at.verb,
             args: at.args.map((s) -> self.lowered(e, s, near)),
@@ -105,7 +107,7 @@ impl SyntaxTree {
 
     /// The kinds of `e`'s own tokens that are not trivia — a fold's operator.
     fn operator_kinds(e: int) -> List<int> {
-        [self.kind(c) for c in self.children(e) if self.kind(c) < self.rules_from && !self.trivia[self.kind(c)]]
+        [self.kind(c) for c in self.children(e) if is_significant(self.kind(c))]
     }
 
     /// The key `e`'s operator is filed under: its rule and its own tokens' kinds, none of them where it holds no operator;
@@ -117,7 +119,7 @@ impl SyntaxTree {
 
     /// The text of `e`'s operator as written, its first token to its last: tokens a tier joins read as one.
     fn operator_text(e: int) -> string {
-        let tokens = [c for c in self.children(e) if self.rule_of(c) == null && !self.trivia[self.kind(c)]]
+        let tokens = [c for c in self.children(e) if self.rule_of(c) == null && !is_trivia(self.kind(c))]
         let first? = tokens.first() else { return "" }
         self.text.substring(self.span_of(first)?.from ?? 0, self.span_of(tokens.last()!)?.to ?? 0)
     }

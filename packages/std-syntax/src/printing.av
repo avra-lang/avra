@@ -5,8 +5,9 @@
 //! where it passes the edge. A group left whole holds none that broke, so nothing is laid twice, and its width is one
 //! subtraction over sums: linear in the tokens, with neither the lookahead of the one printer nor the buffer of the other.
 //! What stands between two tokens — a comment, a blank line — stays between them: nothing a writer wrote is lost.
-use green.{SyntaxKind, SyntaxTree}
-use lexicon.{SyntaxTokenId}
+use green.{SyntaxTree}
+use lexicon.{SyntaxTokenId, closer_of, wordy}
+use numbers.{SyntaxByKind, SyntaxKind, SyntaxPlaces, is_rule, is_token, is_trivia}
 use parser.{SyntaxParser}
 use shape.{SyntaxSpacing, SyntaxTier}
 use steps.{SyntaxRuleId, SyntaxStep}
@@ -48,9 +49,11 @@ type SyntaxLaying = {
     leads: List<SyntaxTokenId>,
 }
 
-/// A language's printer: each rule's laying, and what each token kind is.
+/// A language's printer: each rule's laying, and what each token kind is, by its place in the lexicon.
 export type SyntaxPrinter = {
-    rules: List<SyntaxLaying>,
+    rules: SyntaxByKind<SyntaxLaying>,
+    /// The place of each token kind, by the number a tree knows it by.
+    tokens: SyntaxPlaces,
     breaks: List<bool>,
     punctuation: List<bool>,
     before: List<bool>,
@@ -85,7 +88,8 @@ impl syntax {
         let opening = glyphs.map((g) -> closer_of(g) != null)
         let padded = glyphs.map((g) -> self.spacing.padded.contains(g))
         SyntaxPrinter {
-            rules: rules,
+            rules: SyntaxByKind { places: p.places, of: rules },
+            tokens: lex.numbers,
             breaks: lex.breaks,
             punctuation: glyphs.map((g) -> !g.is_empty() && !wordy(g)),
             before: glyphs.map((g) -> self.spacing.before.contains(g)),
@@ -120,7 +124,7 @@ impl SyntaxParser {
             written: said.written,
             alone: said.alone,
             inline: self.literals(said.inline),
-            kind: self.lexicon.names.length + self.origins[i],
+            kind: self.kinds[i],
             opaque: said.opaque,
             leads: self.literals(said.leads),
         }
@@ -198,8 +202,8 @@ impl SyntaxParser {
     /// The kinds of entry `step` can begin with, a rule's node one of them.
     fn begins(step: SyntaxStep) -> List<SyntaxKind> {
         match step {
-            .Token(id) -> [id],
-            .Rule(id, _) -> [self.lexicon.names.length + self.origins[id]],
+            .Token(id) -> [self.lexicon.kind_of(id)],
+            .Rule(id, _) -> [self.kinds[id]],
             .Seq(items, _) -> {
                 let upto = items.find_index((s) -> !s.may_be_empty()) ?? items.length - 1
                 items.take(upto + 1).flat_map(self.begins)
@@ -258,29 +262,6 @@ fn ended_perhaps(step: SyntaxStep) -> List<SyntaxTokenId> {
 
 /// Whether `step` is items apart by a separator.
 fn listing(step: SyntaxStep) -> bool { match step.bare() { .Sep(_, _, _, _) -> true, _ -> false } }
-
-/// Whether the literal `glyph` holds a letter or an underscore: a word, not punctuation.
-export fn wordy(glyph: string) -> bool {
-    let b = glyph.bytes()
-    (0..b.length)
-        .any(
-            (i) -> b.at(i) >= 97 && b.at(i) <= 122 ||
-                b.at(i) >= 65 && b.at(i) <= 90 ||
-                b.at(i) == 95,
-        )
-}
-
-/// The literal that closes the bracket the literal `glyph` ends by opening; none where it opens none.
-export fn closer_of(glyph: string) -> string? {
-    if glyph.is_empty() { return null }
-    match glyph.bytes().at(glyph.length - 1) {
-        40 -> ")",
-        91 -> "]",
-        123 -> "}",
-        60 -> if glyph.length == 1 { ">" } else { null },
-        _ -> null,
-    }
-}
 
 /// A comment: its words, whether it stands on a line of its own, and whether a blank line stands before it.
 type SyntaxRemark = { text: string, own: bool, blank: bool }
@@ -361,7 +342,7 @@ impl SyntaxPrinter {
             tails[e] = t
         }
         for e in 0..n {
-            if tree.kind(e) >= tree.rules_from {
+            if !is_token(tree.kind(e)) {
                 mut k = e - 1
                 while k > e - tree.size(e) {
                     if heads[k] >= 0 {
@@ -404,10 +385,13 @@ impl SyntaxPrinting {
     /// The children of `e` that hold a significant token.
     fn kids(e: int) -> List<int> { self.tree.children(e).filter(self.heads[it] >= 0) }
 
-    fn laying(e: int) -> SyntaxLaying { self.printer.rules[self.tree.rule_of(e)!] }
+    fn laying(e: int) -> SyntaxLaying { self.printer.rules.at(self.tree.rule_of(e)!) }
 
-    /// The kind of the token entry `e`; -1 for a node.
-    fn token(e: int) -> int { if self.tree.kind(e) < self.tree.rules_from { self.tree.kind(e) } else { -1 } }
+    /// The token entry `e`'s kind, by its place in the lexicon; -1 for a node.
+    fn token(e: int) -> SyntaxTokenId {
+        let kind = self.tree.kind(e)
+        if is_token(kind) { self.printer.tokens.place(kind) } else { -1 }
+    }
 
     fn breaking(e: int) -> bool { self.token(e) >= 0 && self.printer.breaks[self.token(e)] }
 
@@ -418,17 +402,19 @@ impl SyntaxPrinting {
         mut t = 0
         mut held: List<SyntaxRemark> = []
         mut ends = 1
-        for place, k in lexed.kinds {
+        let tokens = self.printer.tokens
+        for place, kind in lexed.kinds {
+            let k = tokens.place(kind)
             let text = self.tree.token_text(place)
             if self.printer.breaks[k] || text.trim().is_empty() {
                 ends = ends + lines_ended(text)
-            } else if self.tree.trivia[k] {
+            } else if is_trivia(kind) {
                 held.push(SyntaxRemark { text: text, own: ends > 0, blank: ends > 1 })
                 ends = 0
             }
-            if !self.tree.trivia[k] {
-                let before = if place > 0 { lexed.kinds[place - 1] } else { k }
-                self.gap[t] = self.tree.trivia[before] || self.printer.breaks[before]
+            if !is_trivia(kind) {
+                let before = if place > 0 { lexed.kinds[place - 1] } else { kind }
+                self.gap[t] = is_trivia(before) || self.printer.breaks[tokens.place(before)]
                 if self.printer.breaks[k] {
                     self.dropped[t] = true
                     self.text[t] = ""
@@ -1002,12 +988,12 @@ impl SyntaxPrinter {
 
     /// The shape of `tree`: each node's rule and how many nodes it holds, children before their parent.
     fn outline(tree: SyntaxTree) -> List<int> {
-        [x for e in 0..tree.count() if tree.kind(e) >= tree.rules_from for x in [tree.kind(e), tree.nodes_in(e).length]]
+        [x for e in 0..tree.count() if !is_token(tree.kind(e)) for x in [tree.kind(e), tree.nodes_in(e).length]]
     }
 
     /// Each token and comment of `tree` in order, but those a printing says its own way and the nodes stand without: the
     /// lines' ends and the separators.
     fn words(tree: SyntaxTree) -> List<string> {
-        [w for i, k in tree.lexed.kinds if !self.breaks[k] && !self.separators[k] for w in [tree.token_text(i).trim()] if !w.is_empty()]
+        [w for i, kind in tree.lexed.kinds for k in [self.tokens.place(kind)] if !self.breaks[k] && !self.separators[k] for w in [tree.token_text(i).trim()] if !w.is_empty()]
     }
 }
