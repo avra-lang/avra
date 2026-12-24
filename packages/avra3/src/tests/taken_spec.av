@@ -1,0 +1,237 @@
+// A fn that writes in place what it is handed has a second entry in an optimized image, entered by a call that gives its
+// value up: both entries answer alike for every kind of value, and a fn that comes to have one, or no longer has, moves the
+// objects of those that give it a value and of no other.
+use tested.{standing}
+use tests.support.packaged.{package_run}
+use work.{placed}
+use @std.avra.package.{AvraPackage}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.link.{LinkKind}
+use @std.test.{same}
+use @std.time.{now_ms}
+use objects.{ObjectKind, home_linked}
+use seconds.{seconds_linked}
+
+let _ = standing()
+
+/// A fn that updates what it is handed: its name, what it is handed and answers, one made of a word, and its body over `v`.
+type Updates = { name: string, of: string, made: string, body: string }
+
+const UPDATES: List<Updates> = table<Updates> {
+    name             | of           | made                          | body
+    "record"         | "Held"       | "held(n)"                     | "v with { x: v.x * 3 + 1 }"
+    "record_counted" | "Held"       | "held(n)"                     | "v with { owner: \"\${v.owner}!\", tags: v.tags.concat([v.x]) }"
+    "record_within"  | "Pair"       | "Pair { one: held(n), n: n }" | "v with { one: v.one with { x: v.n + 1 } }"
+    "joined"         | "List<int>"  | "[n, n + 1]"                  | "v.concat([v.length])"
+    "joined_boxes"   | "List<Held>" | "[held(n), held(n + 1)]"      | "v.concat([held(v.length)])"
+    "cut"            | "List<Held>" | "[held(n), held(n + 1)]"      | "v.drop(1)"
+    "text"           | "string"     | "\"t\${n}\""                  | "v + \" and more of it\""
+    "octets"         | "Bytes"      | "\"t\${n}\".bytes()"          | "v.concat(\"more\".bytes())"
+    "octets_cut"     | "Bytes"      | "\"t\${n}and\".bytes()"       | "v.slice(1, 3)"
+}
+
+/// The program: each of those handed a value that ends there, one read after it, one in both of two seats, and one a name
+/// holds that its answer fills.
+fn program() -> string {
+    [
+        "type Held = { owner: string, x: int, tags: List<int> }",
+        "type Pair = { one: Held, n: int }",
+        "fn held(n: int) -> Held { Held { owner: \"o\${n}\", x: n, tags: [n, n + 1] } }",
+        "fn told_Held(h: Held) -> string { \"\${h.owner} \${h.x} \${h.tags.map(\"\${it}\").join(\"+\")}\" }",
+        "fn told_Pair(p: Pair) -> string { \"\${told_Held(p.one)} \${p.n}\" }",
+        "fn told_ints(xs: List<int>) -> string { xs.map(\"\${it}\").join(\"+\") }",
+        "fn told_boxes(xs: List<Held>) -> string { xs.map(told_Held(it)).join(\", \") }",
+        "fn told_text(s: string) -> string { s }",
+        "fn told_octets(b: Bytes) -> string { b.text_lossy() }",
+    ]
+        .concat([line for u in UPDATES for line in used(u)])
+        .join("\n")
+}
+
+/// The fn that tells a value of the type `of`.
+fn telling(of: string) -> string {
+    match of {
+        "List<int>" -> "told_ints",
+        "List<Held>" -> "told_boxes",
+        "string" -> "told_text",
+        "Bytes" -> "told_octets",
+        named -> "told_${named}",
+    }
+}
+
+fn used(u: Updates) -> List<string> {
+    let told = telling(u.of)
+    [
+        "fn ${u.name}(v: ${u.of}) -> ${u.of} { ${u.body} }",
+        "fn ${u.name}_two(v: ${u.of}, w: ${u.of}) -> string {\n    let a = ${u.name}(v)\n    let b = ${u.name}(w)\n    \"\${${told}(a)}/\${${told}(b)}\"\n}",
+        "fn ${u.name}_all(n: int) -> bool {",
+        "    let given = ${told}(${u.name}(${u.made}))",
+        "    let kept = ${u.made}",
+        "    let of_kept = ${told}(${u.name}(kept))",
+        "    let two = ${u.name}_two(kept, kept)",
+        "    mut turned = ${u.made}",
+        "    turned = ${u.name}(turned)",
+        "    let whole = ${told}(kept) == ${told}(${u.made})",
+        "    given == of_kept && two == \"\${given}/\${given}\" && ${told}(turned) == given && whole && given != ${told}(kept)",
+        "}",
+        "println(\"${u.name} \${${u.name}_all(7)}\")",
+    ]
+}
+
+fn printed(kind: LinkKind) -> string {
+    package_run(
+        {"avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", "src/main.av": program()},
+        kind,
+        {"AVRA_RC_GUARD": "1"},
+    )
+}
+
+spec "a fn that updates what it is handed" {
+    then "answers one that is given to it as one that is kept, of every kind, and leaves the kept one as it was" {
+        let wanted = UPDATES.map("${it.name} true").join("\n")
+        same("${printed(LinkKind.Release)}|${printed(LinkKind.Development)}", "${wanted}|${wanted}")
+    }
+}
+
+/// A program that says how many boxes of its own making each of many calls costs: of one given its value at each turn, and of
+/// one that is read after.
+fn counting() -> string {
+    [
+        "use @std.io.{env}",
+        "use @std.process.{cmd, inherited, this_program}",
+        "use @std.text.{parse_int}",
+        "type Held = { owner: string, x: int }",
+        "fn updated(h: Held, i: int) -> Held { h with { x: h.x + i } }",
+        "fn given(turns: int) -> int {",
+        "    mut h = Held { owner: \"o\", x: 1 }",
+        "    for i in 0..turns { h = updated(h, i) }",
+        "    h.x",
+        "}",
+        "fn kept(turns: int) -> int {",
+        "    let h = Held { owner: \"o\", x: 1 }",
+        "    mut t = 0",
+        "    for i in 0..turns { t = t + updated(h, i).x }",
+        "    t + h.x",
+        "}",
+        "/// How many boxes a line of the runtime's account says its site made.",
+        "fn made_there(line: string) -> int {",
+        "    let said = line.split(\" live of \")",
+        "    if said.length < 2 { 0 } else { parse_int(said[1].split(\" made\")[0]) ?? 0 }",
+        "}",
+        "fn made(way: string, turns: int) -> int {",
+        "    let told = inherited()",
+        "        .with_var(\"WAY\", way)",
+        "        .with_var(\"TURNS\", \"\${turns}\")",
+        "        .with_var(\"AVRA_MEM_STATS\", \"1\")",
+        "        .with_var(\"AVRA_MEM_SITES\", \"1000\")",
+        "    match (cmd(this_program(), []) with { env: told }).outcome() {",
+        "        .Ok(o) -> o.out.stderr.split(\"\\n\").map(made_there(it)).sum(),",
+        "        .Err(_) -> 0,",
+        "    }",
+        "}",
+        "fn a_call(way: string) -> string {",
+        "    let few = made(way, 2000)",
+        "    \"\${way} \${few > 0} \${(made(way, 12000) - few + 5000) / 10000}\"",
+        "}",
+        "let turns = parse_int(env(\"TURNS\") ?? \"\") ?? 0",
+        "match env(\"WAY\") {",
+        "    \"given\" -> println(\"\${given(turns)}\")",
+        "    way? -> println(\"\${kept(turns)}\")",
+        "    null -> println(\"\${a_call(\"given\")}, \${a_call(\"kept\")}\")",
+        "}",
+    ]
+        .join("\n")
+}
+
+spec "a call that gives its value to a fn that updates it" {
+    then "makes no box in an optimized image, and one that keeps it makes one" {
+        same(
+            package_run(
+                {
+                    "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
+                    "src/main.av": counting(),
+                },
+                LinkKind.Release,
+            ),
+            "given true 0, kept true 1",
+        )
+    }
+}
+
+/// A library whose fn answers a record of the one it is handed by `last`: too large to be carried where it is called, or `small`.
+fn crediting(last: string, small: bool) -> string {
+    "export type Account = { owner: string, x: int }\n\nexport fn account(n: int) -> Account { Account { owner: \"o\${n}\", x: n } }\n\nexport fn credited(a: Account) -> Account {\n    mut t = a.x\n${["    t = t * 31 ^ ${i}\n" for i in 0..if small { 1 } else { 40 }].join("")}    ${last}\n}\n"
+}
+
+const WRITES: string = "a with { x: t }"
+const MAKES: string = "Account { owner: a.owner, x: t }"
+
+/// The files whose objects are made again for an image of `kind` where that fn comes to write what it is handed, and, of
+/// another such program, where it no longer does, each with how many second entries it then has; in a program that gives it
+/// a value, or in one that always reads what it handed over after, by `given`.
+fn moved(kind: ObjectKind, given: bool = true, small: bool = false) -> string {
+    "${turned(kind, given, small, MAKES, WRITES)}, ${turned(kind, given, small, WRITES, MAKES)}"
+}
+
+/// Those made again where that fn first ends in `from` and then in `to`.
+fn turned(kind: ObjectKind, given: bool, small: bool, from: string, to: string) -> string {
+    let store = memory_store()
+    let root = "/tmp/avra3-taken-${this_process()}-${now_ms()}"
+    let _ = make_dirs("${root}/src") catch ""
+    let files = {
+        "avra.toml": "[package]\nname = \"p\"\n"
+        "src/lib.av": crediting(from, small)
+        "src/gives.av": "use lib.{account, credited}\n\nexport fn gives(n: int) -> int { credited(account(n)).x }\n"
+        "src/keeps.av": "use lib.{account, credited}\n\nexport fn keeps(n: int) -> int {\n    let a = account(n)\n    let b = credited(a)\n    a.x + b.x + a.owner.length\n}\n"
+        "src/main.av": if given { "use gives.{gives}\nuse keeps.{keeps}\n\nprintln(\"\${gives(1) + keeps(2)}\")\n" } else { "use keeps.{keeps}\n\nprintln(\"\${keeps(2)}\")\n" }
+    }
+    for path, text in files { let _ = write_text("${root}/${path}", text) catch "" }
+    let _ = made_again(root, store, kind)
+    let _ = write_text("${root}/src/lib.av", crediting(to, small)) catch ""
+    let said = made_again(root, store, kind)
+    let _ = removed_tree(root)
+    said
+}
+
+/// The files of the program at `root` whose objects are made over `store`, and how many second entries `credited` has there.
+fn made_again(root: string, store: EngineMemoryStore, kind: ObjectKind) -> string {
+    ctx engine = Engine.opened(store, definitions())
+    let _ = placed(root, standing().std)
+    mut made: List<string> = []
+    let homes = AvraPackage { name: "p" }.reached("src/main.av").homes
+    for h in homes {
+        let before = ctx.engine.worked().length
+        let _ = home_linked("p", "src/main.av", h.home, kind) catch []
+        if ctx.engine.worked().drop(before).any(it.ends_with("unit_objects")) { made.push(h.home.file.path()) }
+    }
+    let seconds = seconds_linked("p", "src/main.av", homes.map(it.home), kind) catch []
+    let files = ["src/gives.av", "src/keeps.av", "src/lib.av", "src/main.av"]
+        .filter((f) -> made.contains(f))
+        .join(" ")
+    "${files} ${seconds.filter(it.name.contains("credited")).length}"
+}
+
+spec "a fn that comes to write what it is handed" {
+    then "and one that no longer does, moves its own object and that of who gives it a value, in an optimized image" {
+        same(
+            moved(ObjectKind { image: LinkKind.Release, noted: true }),
+            "src/gives.av src/lib.av 1, src/gives.av src/lib.av 0",
+        )
+    }
+    then "has no second entry where nobody gives it a value" {
+        same(
+            moved(ObjectKind { image: LinkKind.Release, noted: true }, given: false),
+            "src/lib.av 0, src/lib.av 0",
+        )
+    }
+    then "has none to link where it is small: it is laid in who calls it" {
+        same(
+            moved(ObjectKind { image: LinkKind.Release, noted: true }, small: true),
+            "src/gives.av src/keeps.av src/lib.av 0, src/gives.av src/keeps.av src/lib.av 0",
+        )
+    }
+    then "moves its own alone in a development image" { same(moved(ObjectKind.developed()), "src/lib.av 0, src/lib.av 0") }
+}

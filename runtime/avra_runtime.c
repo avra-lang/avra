@@ -1513,14 +1513,23 @@ void avra_census_quiet(int64_t on) {
 #endif
 }
 
+// THE BINARY'S OWN DATA: a box the backend laid out, its flags byte all
+// ones (runtime/avra_box.h), or the runtime's one empty list, laid out
+// the same way — never a box minted here, made immortal later. Nothing
+// grows one or writes one in place: every write opens its box first,
+// and an open copies it.
+static int box_is_static(const Header* h) {
+    return IS_IMMORTAL(avra_kind(h)) && ((const uint8_t*)h)[AVRA_FLAGS_AT] == 0xFF;
+}
+
 // THE MORTAL LEDGER: every byte a box or buffer holds that a normal
 // release path would eventually free. What a `once` cache holds never
 // reaches that path again by design, so the leak line reads the ledger
 // less what every cached key and answer holds at the end
 // (`avra_mem_owed`) — a STATIC aggregate (a const's, baked by the
-// backend at compile time) never touches this ledger to begin with.
-// This is what lets a leak check read the ledger against zero without
-// a cache or a compile-time constant reading as one.
+// backend at compile time) never touches this ledger, nor does the
+// index a lookup builds for one: so a leak check reads it against zero
+// without a cache or a compile-time constant reading as a leak.
 static int64_t g_mortal_live = 0;
 
 // The report's own tables, kept only while it is on; `owner` is the box the bytes are held for.
@@ -1541,7 +1550,7 @@ static void acc_note(int k, int64_t bytes, const void* owner) {
 
 static inline void acc_add(int k, int64_t bytes, const void* owner) {
     g_live_bytes += bytes;
-    g_mortal_live += bytes;
+    if (k != ACC_INDEX || !box_is_static((const Header*)owner - 1)) g_mortal_live += bytes;
     if (__builtin_expect(accounting(), 0)) acc_note(k, bytes, owner);
 }
 
@@ -2922,15 +2931,6 @@ static void array_reclaim(void* p) {
 
 __attribute__((noinline, cold, noreturn))
 static void avra_wrote_static(void);
-
-// THE BINARY'S OWN DATA: a box the backend laid out, its flags byte all
-// ones (runtime/avra_box.h), or the one empty list below, laid out the
-// same way — never a box minted here, made immortal later. Nothing
-// grows one or writes one in place: every write opens its box first,
-// and an open copies it.
-static int box_is_static(const Header* h) {
-    return IS_IMMORTAL(avra_kind(h)) && ((const uint8_t*)h)[AVRA_FLAGS_AT] == 0xFF;
-}
 
 // THE EMPTY LIST an answer that holds nothing is: the box the backend
 // lays out for `[]`, laid out once here — its header immortal with the

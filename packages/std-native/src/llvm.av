@@ -93,6 +93,11 @@ type Emit = {
     /// Whether a map keyed by a word is met in line, and the probes of one that a write files its key by.
     in_line: bool = false,
     written: Map<int, bool> = {},
+    /// The maps whose rows are units, and whether the body notes each row it asks one for (row_notes.av).
+    tables: Map<string, bool> = {},
+    notes_rows: bool = false,
+    /// The data whose address each register is, by the register.
+    addressed: Map<int, string> = {},
 }
 
 /// The lists `statics` read by name whose cells are told, each with how many it holds.
@@ -618,9 +623,14 @@ fn emit_mode(
     let named_at = if refs.whole { [i for i in 0..l.fns.length] } else { ix.named_positions(refs.bodies.keys()) }
     for p in named_at { declare_user(lc, m, l.fns[p]) }
     let carried = if refs.whole { l.statics } else { [l.statics[p] for p in ix.static_positions(refs.statics.keys())] }
-    for st in in_read_order(carried, scanned, refs, ix) { emit_static(lc, m, st, which.shares(st)) }
+    for st in in_read_order(carried, scanned, refs, ix) {
+        emit_static(lc, m, st, which.shares(st))
+        let rows = st.rows()
+        if st.laid_by != null && rows != null { row_ran_laid(lc, m, b, st, rows!, which.shares(st)) }
+    }
     let rt = rt_index()
     let cells = cells_told(l.statics)
+    let tables = tables_told(l.statics)
     let defined_at = if which is .Whole { [i for i in 0..l.fns.length] } else { ix.body_positions(mine.keys()) }
     for p in defined_at {
         let bd = l.fns[p]
@@ -638,6 +648,7 @@ fn emit_mode(
                 verified,
                 cells,
                 l.in_line,
+                tables,
             )
             if failure != null { return failure }
             if bd.weak { avra_llvm_set_weak_odr(f) }
@@ -661,9 +672,10 @@ fn emit_mode(
             verified,
             cells,
             l.in_line,
+            tables,
         )
         if failure != null { return failure }
-        avra_llvm_set_available_externally(f)
+        if bd.taken_of == null { avra_llvm_set_available_externally(f) } else { LLVMSetLinkage(f, INTERNAL) }
     }
     if which.carries_entry() {
         let failure: string? = emit_entry(lc, m, b, l, rt, target, verified)
@@ -707,10 +719,10 @@ fn emit_box(lc: ptr, m: ptr, name: string, st: Static, b: StaticBox) {
     match b {
         .Slots(cells) -> { let _ = static_array(lc, m, name, st, cells) },
         .Octets(b) -> { let _ = avra_llvm_global_text(m, b, b.length, name) },
-        .Table(keys, values) -> {
-            let k = static_array(lc, m, "${name}\$k", st, [Slot.Text(key) for key in keys])
+        .Table(by, keys, values) -> {
+            let k = static_array(lc, m, "${name}\$k", st, keys)
             let v = static_array(lc, m, "${name}\$v", st, values)
-            let _ = avra_llvm_static_map(m, name, k, v)
+            let _ = avra_llvm_static_map(m, name, k, v, by.static_class()!)
         },
     }
 }
@@ -874,6 +886,7 @@ fn emit_entry(
         verified,
         cells_told(l.statics),
         l.in_line,
+        tables_told(l.statics),
     )
     if failure != null { return failure }
     if l.entry.once { left_alone(lc, entry) }
@@ -956,6 +969,7 @@ fn emit_body(
     verified: bool,
     cells: Map<string, int>,
     in_line: bool,
+    tables: Map<string, bool>,
 ) -> string? {
     mut vals: List<ptr> = []
     // LICENSED loops.push_loop: a RANGE walk — comprehensions iterate lists only
@@ -986,16 +1000,18 @@ fn emit_body(
         externs: externs,
         rt: rt,
         census: avra_llvm_census_types() != 0,
-        unit: if bd.noted { bd.name } else { null },
+        unit: if bd.noted { bd.unit() } else { null },
         frame_tags: {},
         cells: if bd.once { {} } else { cells },
+        tables: tables,
+        notes_rows: bd.notes_rows,
         name: bd.name,
         in_line: in_line,
         written: if in_line { probes_written(bd.ins) } else { {} },
     }
     avra_llvm_position_at_end(b, avra_llvm_append_basic_block(lc, f, "entry"))
     if unwinds && bd.ins.any(it is .Cleanup) { em.owing = avra_llvm_build_alloca(b, avra_llvm_int64_type(lc), "owing") }
-    if bd.noted { avra_llvm_unit_note(b, m, bd.name) }
+    if bd.noted { avra_llvm_unit_note(b, m, bd.unit()) }
     for at, i in bd.ins {
         let room? = framed_room(i) else { continue }
         em.framed.set(at, avra_llvm_frame_storage(b, m, room))

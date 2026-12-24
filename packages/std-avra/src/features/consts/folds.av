@@ -1,10 +1,10 @@
 //! WHAT A CONST FOLDS TO: the one value its unit answers, told from the instructions the unit holds, so a read of it is that
-//! value and no call.
+//! value and no call; and the unit of a const settled to data, which lays it.
 use @std.engine.encoding.{Encoded}
-use @std.ir.{Ins, Static}
-use features.consts.lowers.{laid_fold}
+use @std.ir.{BoxKind, Ins, Layout, Reg, Static}
+use features.consts.lowers.{AvraUnit as ConstsUnit}
 use items.{AvraSymbol}
-use lowers.{AvraUnit}
+use lowers.{AvraLowered, AvraPiece, AvraUnit}
 
 /// The constant a const folds to: the one value its body answers, written out.
 @Encoded
@@ -15,8 +15,39 @@ export enum AvraFold {
     Text(t: string)
     /// The binary's own data, its address the value: read by name where the const `by` lays it for every reader.
     Laid(data: Static, by: AvraSymbol)
-    /// A value of no one word — a flat record, a nullable's pair — its parts laid in a box of the binary's own, read out of it.
-    Held(data: Static)
+    /// A value of no one word — a flat record, a nullable's pair — its parts read out of a box of such data; one of words alone
+    /// stands in each body that reads it.
+    Held(data: Static, by: AvraSymbol)
+}
+
+export impl AvraFold {
+    /// The data it is; none for a word in the code itself.
+    fn data() -> Static? { match self { .Laid(data, _) or .Held(data, _) -> data, rest -> null } }
+
+    /// It as a reader hears it: data laid for every reader by its name alone, so its value moves none of them.
+    fn heard() -> AvraFold {
+        let named = (d: Static) -> if d.laid_by == null { d } else { d.by_name() }
+        match self {
+            .Laid(data, by) -> AvraFold.Laid(named(data), by),
+            .Held(data, by) -> AvraFold.Held(named(data), by),
+            rest -> self,
+        }
+    }
+}
+
+/// THE CONST `s` SETTLED TO `data`, AS A LINK READS IT: one unit that lays the data for every reader and answers where it lies.
+export fn laid_piece(s: AvraSymbol, data: Static) -> AvraPiece {
+    let l = Layout.Boxed(BoxKind.List)
+    let at = Reg { index: 0 }
+    let u = AvraUnit {
+        symbol: s,
+        seats: [],
+        answer: l,
+        ins: [Ins.StaticAddr(at, data.name), Ins.RetVal(at)],
+        layouts: [l],
+        statics: [data],
+    }
+    AvraPiece { lowered: AvraLowered { ins: [], layouts: [], units: [u], refused: [] }, wanted: [] }
 }
 
 /// What the unit `u` folds to: the constant it answers, or the data it reads, where answering it is all it does; none
@@ -34,6 +65,14 @@ export fn folded_of(u: AvraUnit) -> AvraFold? {
         .StaticAddr(_, name) -> laid_fold(u, name),
         rest -> null,
     }
+}
+
+/// The data named `name` the unit `u` answers, as a fold: laid by `u`, or by the const `u` reads it of; none where it
+/// knows none of that name.
+fn laid_fold(u: AvraUnit, name: string) -> AvraFold? {
+    let data? = u.statics.find(it.name == name) else { return null }
+    let by? = u.laying(data) else { return null }
+    AvraFold.Laid(data, by)
 }
 
 /// Whether `i` frames a body rather than doing its work: its scope's brackets, and its answer handed back.

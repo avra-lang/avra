@@ -1,0 +1,103 @@
+//! A SECOND ENTRY THAT TAKES WHAT IT IS HANDED. A parameter is borrowed: the caller keeps it standing, so a body that
+//! updates it copies it, whoever else holds it. A fn that hands a parameter, on its every way there, to a row that writes in
+//! place a box it holds alone has a second entry in an optimized module: the same code, whose seat takes the caller's
+//! reference, so a value that ends at the call is the body's alone and is written where it stands. A call that gives such a
+//! seat its value enters there; one that keeps it enters the fn, and pays what it always did.
+//!
+//! Which seats take is read of the body's own instructions before the memory pass, so it is one word for the entry and for
+//! every caller, and moves only with the body. An entry is made for the call that asks for it: a fn nobody gives a value to
+//! has none. One a module carries for its own calls is that module's alone, and no other's to link.
+use @std.ir.{Ins, Layout, Reg, closes_region, dst_of, opens_region, reads_of, rt_reusing_twin}
+use native.{Body, SeatMark}
+use opened_from.{lists_opened}
+
+/// Whether `b` takes what each of its seats is handed; nothing where it takes none. A seat is taken where the last read of
+/// it hands it to such a row, in the fn's own scope and in none within it, and what the fn ends with where it traps reads
+/// nothing. It asks no other body, so a fn that calls itself is read as any other.
+export fn seats_taken(b: Body) -> List<bool> {
+    if !b.seats.any(it.counted()) ||
+        b.ins.is_empty() ||
+        !(b.ins[0] is .ScopeEnter) ||
+        b.ins.any(it is .Cleanup) { return [] }
+    let ins = lists_opened(b).ins
+    mut taken = [false for _l in b.seats]
+    mut depth = 0
+    for i in ins {
+        if closes(i) { depth = depth - 1 }
+        for r in reads_of(i) {
+            if r.index < taken.length { taken[r.index] = depth == 1 && b.seats[r.index].counted() && updates(i, r) }
+        }
+        if opens(i) { depth = depth + 1 }
+    }
+    if taken.any(it) { taken } else { [] }
+}
+
+/// Which seats of the second entry of the fn of a name take what they are handed: none where it has no such entry.
+export alias TakenSeats = fn(string) -> List<bool>
+
+/// No fn has a second entry.
+export fn none_taken(_name: string) -> List<bool> { [] }
+
+/// The call `i` by the second entry of the fn it calls.
+export fn by_second_entry(i: Ins) -> Ins {
+    match i { .Call(d, callee, args) -> Ins.Call(d, taken_name(callee), args), rest -> i }
+}
+
+/// What the second entry of the fn `name` is called.
+export fn taken_name(name: string) -> string { name + TAKEN }
+
+/// What a second entry's name ends in, which no fn's own does: `~` stands in no name a program writes.
+const TAKEN: string = "~taken"
+
+/// The fns whose second entry `b` calls.
+export fn seconds_called(b: Body) -> List<string> {
+    b
+        .ins
+        .flat_map(
+            (i) -> match i {
+                .Call(_, n, _) -> if n.ends_with(TAKEN) { [n.substring(0, n.length - TAKEN.length)] } else { [] },
+                rest -> [],
+            },
+        )
+}
+
+/// The second entry of `b`, whose seats take what they are handed where `takes` says so.
+export fn taken_entry(b: Body, takes: List<bool>) -> Body {
+    b with { name: taken_name(b.name), taken_of: b.name, marks: takes.map((t) -> SeatMark { mutable: false, settled: false, consumed: t }) }
+}
+
+/// Whether `i` hands `r` to a row that writes a box it holds alone where it stands. One handed the box and no more has
+/// nothing to write: it answers the box as it is, whoever holds it, so taking it would save a count and no copy.
+fn updates(i: Ins, r: Reg) -> bool {
+    match i {
+        .CallRt(_, callee, args) -> args.length > 1 && args[0] == r && rt_reusing_twin(callee) != null,
+        rest -> false,
+    }
+}
+
+/// The registers that may be a box this body's frame holds: one placed there, a view of it, the merge of a region after an
+/// arm that yields one, and the answer of a call that is handed one.
+export fn framed_in(layouts: List<Layout>, ins: List<Ins>) -> List<bool> {
+    mut out = [false for _l in layouts]
+    if !ins.any(it is .FrameBox) { return out }
+    mut yielded = false
+    for i in ins {
+        let of = match i {
+            .FrameBox(_, _) -> true,
+            .Viewed(_, box, _) -> out[box.index],
+            .Call(_, _, args) or .CallPtr(_, _, args) -> args.any(out[it.index]),
+            .ArmEnd(gives) or .RegionEnd(_, gives) -> {
+                yielded = yielded || gives.index >= 0 && out[gives.index]
+                yielded
+            },
+            rest -> false,
+        }
+        let made? = dst_of(i) else { continue }
+        out[made.index] = of
+    }
+    out
+}
+
+fn opens(i: Ins) -> bool { opens_region(i) || i is .LoopStart || i is .ScopeEnter }
+
+fn closes(i: Ins) -> bool { closes_region(i) || i is .LoopEnd || i is .ScopeExit }

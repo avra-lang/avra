@@ -15,6 +15,7 @@ use @std.meta.{
     as_stmts,
     beside,
     int_node,
+    literal,
     name,
     nothing_made,
     refuse,
@@ -22,7 +23,8 @@ use @std.meta.{
 }
 
 /// A value with a byte form: `saved()`, `written(w)`, `viewed_as(v)`, `from_saved(bytes)`, `<field>_in(v)`, and
-/// `<field>_node(v)`, the node a field that is no word points at, read where it lies.
+/// `<field>_node(v)`, the node a field that is no word points at, read where it lies. `saved_form()` says how the type lies,
+/// for the code hash of a fn that names it.
 export trait Encoded {
     /// Generates the type's write and read methods, or says which field has no byte form.
     static fn derive(t: MetaType) -> Declared {
@@ -117,6 +119,72 @@ fn kind_holds(kind: Kind, p: string, inside: List<SavedParam>) -> bool {
                 )
         },
         rest -> false,
+    }
+}
+
+/// How values lie, in words, and the declared types those words leave to say it themselves.
+export type SavedForm = { said: string, left: List<string> }
+
+/// How values of `kinds` are laid out: each as it is spelled, then every declared type they reach, once, by its name and each
+/// part's kind; one that `says` answers of says it itself, and nothing past it is looked at.
+export fn kinds_laid(kinds: List<Kind>, says: fn(MetaType) -> bool) -> SavedForm {
+    mut seen: Map<string, bool> = {}
+    mut lines = kinds.map(it.spelled())
+    mut left: List<string> = []
+    mut todo = kinds.flat_map(types_named)
+    mut at = 0
+    while at < todo.length {
+        let n = todo[at]
+        at = at + 1
+        if seen.has(n) { continue }
+        seen.set(n, true)
+        let t? = type_named(n) else { continue }
+        if says(t) {
+            left.push(n)
+            continue
+        }
+        lines.push(type_line(t))
+        todo.extend(parts_of(t).flat_map((p) -> types_named(p.kind)))
+    }
+    SavedForm { said: lines.join("\n"), left: left }
+}
+
+/// Statements that say how values of `kinds` lie, under `head`: a declared type's own `saved_form` says how it does, so what
+/// is written here names it alone. A generic one is said here, and so is a name given to a shape: neither has any.
+export fn form_said(kinds: List<Kind>, head: string = "") -> Stmts {
+    let form = kinds_laid(kinds, (t) -> t.params.is_empty() && t.shape_over() == null)
+    let left = [quote { let _ = ${name(n)}.saved_form() } for n in form.left]
+    quote {
+        ${left}
+        ${literal("${head}\n${form.said}")}
+    }
+}
+
+/// A part of a declared type: a field, a payload, or the shape it stands over.
+type Part = { label: string, kind: Kind }
+
+/// Each part of `t`, in the order it lies.
+fn parts_of(t: MetaType) -> List<Part> {
+    [Part { label: "over", kind: o! } for o in [t.shape_over()] if o != null]
+        .concat([Part { label: f.name, kind: f.kind } for f in t.fields])
+        .concat(
+            [Part { label: "${v.name}.${f.name}", kind: f.kind } for v in t.variants for f in v.fields],
+        )
+}
+
+/// How `t` itself is laid out: its name, its cases, and each part by its name and kind. Two parts of one kind that trade
+/// places lie otherwise, and no octet of a value tells it.
+fn type_line(t: MetaType) -> string {
+    "${t.name} ${t.variants.map(it.name).join(" ")}: ${["${p.label} ${p.kind.spelled()}" for p in parts_of(t)].join(", ")}"
+}
+
+/// Each declared type `kind` names, in order.
+fn types_named(kind: Kind) -> List<string> {
+    match kind {
+        .Named(n, args) -> [n].concat(args.flat_map(types_named)),
+        .List(of) or .Opt(of) or .Cell(of) -> types_named(of),
+        .Map(a, b) or .Result(a, b) -> types_named(a).concat(types_named(b)),
+        .Int or .Float or .Bool or .Str or .Bytes or .Ptr or .Void or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> [],
     }
 }
 
@@ -244,6 +312,8 @@ fn methods(t: MetaType) -> Decls {
         }
 
         static fn from_saved(bytes: Bytes) -> ${t}? { saved_from(bytes, (v) -> ${name(t.name)}.viewed_as(v)) }
+
+        static fn saved_form() -> string { ${form_said(parts_of(t).map(it.kind), type_line(t))} }
 
         ${readers}
     }

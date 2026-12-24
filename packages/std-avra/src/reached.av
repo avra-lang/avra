@@ -26,6 +26,7 @@ use lowers.{
     packages_in,
     without_ticks_unit,
 }
+use features.consts.package.{AvraPackage as ConstsPackage}
 use features.declarations.voices.{MEMBER_TWICE}
 use declared_apart.{AvraPackage as ApartPackage}
 use features.externs.hosts.{AvraPackage as HostsPackage}
@@ -232,7 +233,7 @@ impl AvraUnitSpot {
         let owner = AvraPackage { name: d.package }
         let gathers = owner.gathers_linked(d)
         if gathers && self.gathered == null { return null }
-        owner.piece_of(d, at.instance, if gathers { self.gathered } else { null })
+        owner.linked_piece(d, at.instance, if gathers { self.gathered } else { null })
     }
 
     /// The unit `at` of the piece `p` as the program `by` links it; none where a loop of it checks the tick and no scheduler
@@ -384,9 +385,10 @@ fn worked_in_turn(_round: List<AvraWalked>) {}
 type AvraClosureTaken = { taken: List<AvraTaken>, gathers: bool, falls: List<AvraFall> }
 
 /// A unit a symbol's code reaches: the definition it is of, over which instance, its place among that one's units, and the
-/// units it names, by their places among those the symbol reaches.
+/// units it names, by their places among those the symbol reaches; whether it is a const settled beneath it, whose data
+/// alone it reads.
 @Encoded
-export type AvraUnitBeneath = { definer: AvraDefiner, instance: AvraInstanced?, place: int, names: List<int> }
+export type AvraUnitBeneath = { definer: AvraDefiner, instance: AvraInstanced?, place: int, names: List<int>, settled: bool = false }
 
 /// Each definition the closure `c` asks, once, round after round, each symbol answered where it is first met; and why it has
 /// no end or answers a symbol twice, each in the order the walk met it.
@@ -518,13 +520,20 @@ impl AvraPackage {
         linking: EngineLocation?,
         id: AvraUnitId,
     ) -> int? {
-        self.piece_calls(d, instance, linking).units.find_index(it.id == id)
+        self.linked_calls(d, instance, linking).units.find_index(it.id == id)
     }
 
     /// The definition `d` of this package lowered, a collect `in closure` gathering in the program whose entry `linking` names.
     fn piece_of(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPiece {
         self.piece(d.file, self.definition_texts(d), instance, linking, false, d.item)
     }
+
+    /// THE DEFINITION `d` OF THIS PACKAGE AS EVERY LINK READS IT: as written, but a const settled to data the unit that lays it,
+    /// the code that works its value out left behind.
+    fn linked_piece(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPiece { self.settled_piece(d) ?? self.piece_of(d, instance, linking) }
+
+    /// What `linked_piece` asks.
+    fn linked_calls(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPieceCalls { self.settled_piece(d)?.without_code() ?? self.piece_calls(d, instance, linking) }
 
     /// The top level of this package's file at `path`, as the program it is the entry of asks it.
     fn entry_piece(path: string) -> AvraPiece {
@@ -581,14 +590,28 @@ impl AvraPackage {
 
     /// Each unit the code of `symbol` reaches, its own first, read in the parts of this package its reader reads, with no
     /// program to link it: none where a unit it reaches is refused or unanswered, or a definition it asks gathers in its program's
-    /// closure, so only a program says what it does.
+    /// closure, so only a program says what it does. Its own definition is read as written, since a const settles by what is
+    /// beneath it; every other as a link reads it.
     @question
     fn units_beneath(symbol: AvraSymbol) -> List<AvraUnitBeneath>? {
         let parts = parts_read(symbol)
+        let site? = self.closure_site(parts, symbol, null) else { return [] }
+        let own = AvraPackage { name: site.definer.package }
+            .piece_calls(site.definer, site.instance, null)
+        if site.other != null || site.gathers || own.refused { return null }
         let closure = closure_walked(
             AvraClosure {
-                own: [],
-                begun: self.round_begun(parts, [symbol], []),
+                own: [
+                    AvraTaken {
+                        asked: site.name,
+                        definer: definer_id(site.definer),
+                        instance: site.instance,
+                        home: site.definer.in_package(),
+                        units: own.units,
+                        hosted: own.hosted,
+                    },
+                ],
+                begun: self.round_begun(parts, own.asks, own.wanted),
                 reaches: (_s) -> false,
                 said: (round) -> self.round_said(parts, round, (_gathers) -> null),
             },
@@ -605,11 +628,12 @@ impl AvraPackage {
         let at = (u: AvraTakenUnit) -> taken[u.piece].units[u.place]
         if units.any((u) -> at(u).refused || at(u).asks.any((id) -> !answered.has(id))) { return null }
         [AvraUnitBeneath {
-            definer: defining_in(taken[u.piece].asked, self.name, parts).first()!,
+            definer: d,
             instance: taken[u.piece].instance,
             place: u.place,
             names: calls_of(u, taken).filter_map((n) -> placed.get(n)),
-        } for u in units]
+            settled: u.piece > 0 && AvraPackage { name: d.package }.settled_piece(d) != null,
+        } for u in units for d in [defining_in(taken[u.piece].asked, self.name, parts).first()!]]
     }
 
     /// What the round `round` of a walk reading the parts `parts` learns of each definition it goes to, asked a file at a
@@ -868,7 +892,7 @@ impl AvraPackage {
     fn piece_asked(path: string, at: AvraUnitAt) -> AvraPiece {
         let d = defining_in(at.asked, self.name, parts_at(path)).first()!
         let owner = AvraPackage { name: d.package }
-        owner.piece_of(d, at.instance, self.gathered_for(path, d))
+        owner.linked_piece(d, at.instance, self.gathered_for(path, d))
     }
 
     /// Each unit of the program at `path` the piece `p` names among `names`, its code asking `asks`: one of its own, by

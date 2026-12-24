@@ -1,0 +1,155 @@
+//! A ROW ASKED OF A MAP LAID AS DATA, NOTED: whoever asks a const's map for a key reads the row under it, standing or not, and
+//! no other. The module that lays the map lays one fn beside it, handed the slot an ask found and the key; that fn notes the
+//! row's unit (@std/engine's `row_unit`), whose id a cell a row keeps once it is named. A body that asks calls it, where the
+//! body notes what it runs; an image none of whose bodies does links neither the fn nor its cells.
+use @std.engine.ran.{row_unit}
+use @std.ir.{MapKeys, Reg, Static, row_asked, rt_index}
+
+/// The fn that notes a row of the map laid as `name`.
+fn row_ran_name(name: string) -> string { "${mangled(name)}.ran" }
+
+/// The maps among `statics` whose rows are units: each a const lays for every reader.
+fn tables_told(statics: List<Static>) -> Map<string, bool> {
+    mut out: Map<string, bool> = {}
+    for s in statics { if s.laid_by != null { out.set(s.name, true) } }
+    out
+}
+
+/// What a key a map laid as data files `by` its kind is handed as: a text, or a word.
+fn key_type(lc: ptr, by: MapKeys) -> ptr { if by == MapKeys.Text { avra_llvm_pointer_type(lc) } else { avra_llvm_int64_type(lc) } }
+
+/// The fn that notes a row of the map `name`, its keys filed `by`, declared where this module has it not.
+fn row_ran_fn(lc: ptr, m: ptr, name: string, by: MapKeys) -> ptr {
+    let sym = row_ran_name(name)
+    if avra_llvm_has_named_function(m, sym) == 0 {
+        declare(
+            m,
+            sym,
+            avra_llvm_void_type(lc),
+            [avra_llvm_int64_type(lc), key_type(lc, by)],
+            false,
+        )
+    }
+    avra_llvm_get_named_function(m, sym)
+}
+
+/// The runtime's row `name`, declared as any body that calls it declares it, so its promise not to unwind is on it.
+fn runtime_row(lc: ptr, m: ptr, name: string) -> ptr { row_fn(lc, m, rt_index().get(name)!) }
+
+/// A fn of the runtime no row names, answering `ret`, declared where this module has it not.
+fn runtime_fn(m: ptr, name: string, ret: ptr, params: List<ptr>) -> ptr {
+    if avra_llvm_has_named_function(m, name) == 0 { declare(m, name, ret, params, false) }
+    avra_llvm_get_named_function(m, name)
+}
+
+/// The call of `f` with `args` where `b` stands, its answer called `name`.
+fn called(b: ptr, f: ptr, args: List<ptr>, name: string) -> ptr {
+    let given = avra_llvm_value_array_new(args.length)
+    for i, a in args { avra_llvm_value_array_set(given, i, a) }
+    let out = avra_llvm_build_call(b, avra_llvm_fn_type_of(f), f, given, args.length, name)
+    avra_llvm_value_array_free(given)
+    out
+}
+
+/// The set of the units that ran, the runtime's: its first word is zero while no question is being worked out.
+const UNITS_NOTED: string = "avra_units"
+
+/// The fn that notes a row of the map `st`, which holds `rows`, defined beside it: one the ask found by its cell, one it did
+/// not by a cell of the call's own. A cell that names no unit yet has it named: the text is the runtime's to keep where it is
+/// new to it, else let go; a word is told in digits. While no question is worked out it notes nothing. Other modules
+/// call it only where they read the map there, `shared`.
+fn row_ran_laid(lc: ptr, m: ptr, b: ptr, st: Static, rows: int, shared: bool) {
+    let ty32 = avra_llvm_int32_type(lc)
+    let ty64 = avra_llvm_int64_type(lc)
+    let at_ty = avra_llvm_pointer_type(lc)
+    let zero = avra_llvm_const_int(ty32, 0, 0)
+    let cells_ty = LLVMArrayType2(ty32, rows)
+    let cells = LLVMAddGlobal(m, cells_ty, "")
+    LLVMSetInitializer(cells, LLVMConstNull(cells_ty))
+    LLVMSetLinkage(cells, PRIVATE)
+    let by = st.filed_by()!
+    let f = row_ran_fn(lc, m, st.name, by)
+    if !shared { LLVMSetLinkage(f, PRIVATE) }
+    let block = (name: string) -> avra_llvm_append_basic_block(lc, f, name)
+    let entry = block("entry")
+    let asked = block("asked")
+    let found = block("found")
+    let told = block("told")
+    let again = block("again")
+    let fresh = block("fresh")
+    let known = block("known")
+    let done = block("done")
+
+    avra_llvm_position_at_end(b, entry)
+    let own = avra_llvm_build_alloca(b, ty32, "own")
+    let level = avra_llvm_build_load(b, ty32, avra_llvm_runtime_byte(m, UNITS_NOTED), "level")
+    avra_llvm_build_cond_br(b, avra_llvm_build_icmp(b, INT_NE, level, zero, "open"), asked, done)
+
+    avra_llvm_position_at_end(b, asked)
+    let slot = avra_llvm_get_param(f, 0)
+    avra_llvm_build_store(b, zero, own)
+    let there = avra_llvm_build_icmp(b, INT_SGE, slot, avra_llvm_const_int(ty64, 0, 0), "there")
+    avra_llvm_build_cond_br(b, there, found, told)
+
+    avra_llvm_position_at_end(b, found)
+    let steps = avra_llvm_value_array_new(1)
+    avra_llvm_value_array_set(steps, 0, slot)
+    let held = LLVMBuildInBoundsGEP2(b, ty32, cells, steps, 1, "held")
+    avra_llvm_value_array_free(steps)
+    avra_llvm_build_br(b, told)
+
+    avra_llvm_position_at_end(b, told)
+    let cell = avra_llvm_build_phi(b, at_ty, "cell")
+    avra_llvm_add_incoming(cell, own, asked)
+    avra_llvm_add_incoming(cell, held, found)
+    let named = avra_llvm_build_icmp(
+        b,
+        INT_NE,
+        avra_llvm_build_load(b, ty32, cell, "id"),
+        zero,
+        "named",
+    )
+    avra_llvm_build_cond_br(b, named, again, fresh)
+
+    let ran = runtime_fn(m, "avra_unit_ran", avra_llvm_void_type(lc), [at_ty, at_ty])
+    avra_llvm_position_at_end(b, again)
+    called(b, ran, [cell, avra_llvm_const_pointer_null(at_ty)], "")
+    avra_llvm_build_br(b, done)
+
+    avra_llvm_position_at_end(b, fresh)
+    let begun = row_unit(st.laid_by!, "")
+    let text = avra_llvm_build_interned_text(b, begun.bytes(), begun.length)
+    let key = avra_llvm_get_param(f, 1)
+    let release = runtime_row(lc, m, "avra_rc_release")
+    let spelled = if by == MapKeys.Text { key } else { called(b, runtime_row(lc, m, "avra_int_text"), [key], "spelled") }
+    let name = called(b, runtime_row(lc, m, "avra_str_concat"), [text, spelled], "name")
+    if by != MapKeys.Text { let _ = called(b, release, [spelled], "") }
+    called(b, ran, [cell, name], "")
+    let id = avra_llvm_build_zext(b, avra_llvm_build_load(b, ty32, cell, "id"), ty64, "")
+    let kept = called(b, runtime_fn(m, "avra_units_name", at_ty, [ty64]), [id], "kept")
+    avra_llvm_build_cond_br(b, avra_llvm_build_icmp(b, INT_EQ, kept, name, "new"), done, known)
+
+    avra_llvm_position_at_end(b, known)
+    called(b, release, [name], "")
+    avra_llvm_build_br(b, done)
+
+    avra_llvm_position_at_end(b, done)
+    let _ = avra_llvm_build_ret_void(b)
+}
+
+impl Emit {
+    /// The row the ask `callee` of `args` found at `slot`, noted, where the body notes what it runs and the map is one whose
+    /// rows are units.
+    mut fn row_noted(slot: Reg, callee: string, args: List<Reg>) {
+        if !self.notes_rows { return }
+        let by? = row_asked(callee) else { return }
+        let name? = self.addressed.get(args[0].index) else { return }
+        if !self.tables.has(name) { return }
+        let _ = called(
+            self.b,
+            row_ran_fn(self.lc, self.m, name, by),
+            [self.vals[slot.index], self.rt_arg(callee, 1, args[1])],
+            "",
+        )
+    }
+}

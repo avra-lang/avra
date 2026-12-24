@@ -9,6 +9,7 @@ dirs= made= src=
 while [ $# -gt 0 ]; do
     case $1 in
         -I*) dirs="$dirs${1#-I}$nl" ;;
+        -D__DATE__* | -D__TIME*) ;; # said of every compile, so no case tells of them
         -D* | -O* | -emit-llvm) [ "$1" = -O2 ] || made="$made$1$nl" ;;
         -o) out=$2; shift ;;
         -MF) dep=$2; shift ;;

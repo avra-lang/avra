@@ -20,6 +20,7 @@ use @std.engine.hash.{EngineHash, hash}
 use @std.engine.print.{own_print, unnamed_print}
 use @std.engine.unit_list.{EngineUnits}
 use @std.meta.{sealed}
+use @std.text.{nul_at}
 
 /// The hash of the code a query runs, everything that code reaches included.
 @sealed
@@ -31,7 +32,7 @@ export fn code_print(text: string?) -> EngineCodePrint? {
     EngineCodePrint(t)
 }
 
-/// The layout word of a query whose arguments and answer the fn hashed `print` writes and reads back.
+/// The layout word of a query whose form the fn hashed `print` says.
 export fn laid_of(print: string?) -> int { hash((print ?? "").bytes()).high }
 
 /// The query a set of ran prints is laid under.
@@ -68,10 +69,11 @@ export const UNOPENED: int = -1
 
 /// What a question ran: the units it entered, `places` telling where each stands in `list`, the list of its image's units;
 /// or, where the image notes nothing, its query and its body print. A list is known by the hash of what it holds, so a place
-/// is never read in another's, and one gone from the store is code no image is all of.
+/// is never read in another's, and one gone from the store is code no image is all of. `lacked` is the word of each row it
+/// asked a table for that its image did not hold: it holds while no image does.
 @Encoded
 @root_form
-type EngineRan = { list: EngineHash?, places: Bytes, codes: List<string>, query: string = "" }
+type EngineRan = { list: EngineHash?, places: Bytes, codes: List<string>, query: string = "", lacked: List<int> = [] }
 
 /// The prints of the units of one chunk of an image, in its order.
 @Encoded
@@ -147,6 +149,16 @@ impl EngineHash {
 /// How many of the answers `held` are of the program's own questions.
 fn own_answers(held: List<EngineHeld>) -> int { held.filter(!it.answer.of_ran() && !it.answer.of_part()).length }
 
+/// What the name of a row's unit begins with.
+const ROW: string = "row "
+
+/// The unit the row `key` of the table laid as `laid` is, whether the table holds it or not: to the key's first NUL, where
+/// the runtime's name of it ends.
+export fn row_unit(laid: string, key: string) -> string {
+    let end = nul_at(key)
+    "${ROW}${laid} ${if end < 0 { key } else { key.substring(0, end) }}"
+}
+
 /// The word the unit named by the octets `name` is found by.
 fn unit_word(name: Bytes) -> int { hash(name).high }
 
@@ -186,6 +198,8 @@ export type EngineImage = {
     every: bool,
     /// Where each unit a set was kept of stands, by its id.
     placed: Cell<Map<int, int>> = Cell.new({}),
+    /// The word of each row asked for that this image does not hold, by its unit's id.
+    lacked: Cell<Map<int, int>> = Cell.new({}),
 }
 
 /// The image whose units the chunks `laid` tell, in order, `every` saying whether those are every unit that runs.
@@ -242,8 +256,9 @@ impl EngineImage {
     }
 
     /// Where the unit named by the octets `name` stands among this image's; none where it holds none.
-    fn place_named(name: Bytes) -> int? {
-        let word = unit_word(name)
+    fn place_named(name: Bytes) -> int? { self.place_worded(unit_word(name)) }
+
+    fn place_worded(word: int) -> int? {
         let run? = self.runs.get(self.run_of(word)) else { return null }
         let at? = run.names.place(word) else { return null }
         run.first + at
@@ -270,11 +285,17 @@ impl EngineImage {
         )
     }
 
-    /// `place_told` of the unit numbered `id`.
+    /// `place_told` of the unit numbered `id`; none for a row it lacks, remembered as that.
     fn place_of(id: int) -> int? {
         let known = self.placed.get().get(id)
         if known != null { return known }
-        let at = self.place_told(unit_name(id))
+        if self.lacked.get().has(id) { return null }
+        let name = unit_name(id)
+        if (name.text() ?? "").starts_with(ROW) && self.place_named(name) == null {
+            self.lacked.put(id, unit_word(name))
+            return null
+        }
+        let at = self.place_told(name)
         if at != null { self.placed.put(id, at!) }
         at
     }
@@ -414,6 +435,11 @@ impl Engine {
         if ran.list != null {
             let held? = self.list_held(ran.list!) else { return false }
             if !all_held(ran.places, held, (run) -> self.run_held(ran.list!, run) ?? []) { return false }
+        }
+        let lacked = ran.lacked
+        if !lacked.is_empty() {
+            let mine? = self.running_image() else { return false }
+            if lacked.any((word) -> mine.place_worded(word) != null) { return false }
         }
         let codes = ran.codes
         if codes.is_empty() { return true }
@@ -557,6 +583,7 @@ impl Engine {
                     list: self.list_kept(),
                     places: places_told(places),
                     codes: [],
+                    lacked: ids.filter_map((id) -> image.lacked.get().get(id)).distinct().sorted_by_key(it),
                 },
             )
     }

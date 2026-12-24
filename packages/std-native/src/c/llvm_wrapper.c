@@ -14,9 +14,9 @@
 #include <llvm-c/Error.h>
 #include <llvm-c/Linker.h>
 #include <llvm-c/Comdat.h>
+#include <llvm/Config/llvm-config.h>
 #include "llvm_wrapper.h"
 #include <stdlib.h>
-#include <string.h>
 void avra_trap(const char* msg);
 #include <stdio.h>
 #include <stdarg.h>
@@ -28,6 +28,7 @@ void avra_trap(const char* msg);
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include "avra_box.h"
 
 // The runtime's hot leaves as bitcode (`hot_linked`), made by the LLVM this links; none where none stands.
@@ -544,6 +545,8 @@ static uint64_t folded(uint64_t h, const unsigned char* p, size_t len) {
     return h;
 }
 
+enum { HOST_TRIPLE = 512 };
+
 // WHAT EMITS AN OBJECT FOR `triple`, as one number: the C above, the hot leaves it inlines, the LLVM linked, the
 // machine it is written for, and the ways the environment chooses. Never the whole compiler, whose other code no
 // object reads.
@@ -558,12 +561,21 @@ int64_t avra_llvm_emitter_for(const char* triple) {
     return (int64_t)folded(h, (const unsigned char*)&modes, sizeof modes);
 }
 
-// What emits an object here, for the machine a module that names none is written for.
+// The machine a module that names none is written for, as LLVM names it, with no LLVM loaded: what its headers say, but
+// that an Apple's name ends in the release running here. In `into`, or the headers' own.
+static const char* host_triple(char into[HOST_TRIPLE]) {
+    static const char built[] = LLVM_DEFAULT_TARGET_TRIPLE;
+    const char* os = strstr(built, "-darwin");
+    struct utsname here;
+    if (!os || uname(&here) != 0) return built;
+    snprintf(into, HOST_TRIPLE, "%.*s-darwin%s", (int)(os - built), built, here.release);
+    return into;
+}
+
+// What emits an object here, for that machine.
 int64_t avra_llvm_emitter(void) {
-    char* triple = LLVMGetDefaultTargetTriple();
-    int64_t emitter = avra_llvm_emitter_for(triple);
-    LLVMDisposeMessage(triple);
-    return emitter;
+    char host[HOST_TRIPLE];
+    return avra_llvm_emitter_for(host_triple(host));
 }
 
 // THE CENSUS'S PER-SITE RECORDS (AvraCensusRow, avra_box.h). A counted site owns a record — what it
@@ -1173,13 +1185,13 @@ LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValue
     return LLVMConstInBoundsGEP2(i8, g, &offset, 1);
 }
 
-// A text-keyed map laid out whole over its two static arrays; the index is
+// A map laid out whole over its two static arrays, its keys of `key_class`; the index is
 // left UNBUILT (capacity zero) for the runtime to hash on first use.
-LLVMValueRef avra_llvm_static_map(LLVMModuleRef m, const char* name, LLVMValueRef keys, LLVMValueRef vals) {
+LLVMValueRef avra_llvm_static_map(LLVMModuleRef m, const char* name, LLVMValueRef keys, LLVMValueRef vals, int64_t key_class) {
     LLVMContextRef ctx = LLVMGetModuleContext(m);
     LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
     LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
-    LLVMValueRef map_fields[5] = { keys, vals, LLVMConstPointerNull(ptr), LLVMConstInt(i64, 0, 0), LLVMConstInt(i64, AVRA_KEYS_TEXT, 0) };
+    LLVMValueRef map_fields[5] = { keys, vals, LLVMConstPointerNull(ptr), LLVMConstInt(i64, 0, 0), LLVMConstInt(i64, key_class, 0) };
     // the target's own size, not the compiler's: a wasm32 AvraMap is smaller
     LLVMTypeRef map_ty = LLVMStructTypeInContext(ctx, (LLVMTypeRef[]){ ptr, ptr, ptr, i64, i64 }, 5, 0);
     LLVMTargetDataRef td = LLVMGetModuleDataLayout(m);
@@ -1856,25 +1868,21 @@ static void landings_read(LLVMModuleRef m) {
 // Atomic as the writers above — a temp, then rename. Answers 0, or 1 with the
 // reason on stderr. It touches its module's context and nothing shared, so a
 // worker runs it.
-// the targeted hand-off, defined below, is declared here for the bridge above it
-int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target);
-
 static int object_written(LLVMModuleRef m, const char* path, int64_t level, const char* wanted) {
     char tmp[4096];
     if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp)) return 1;
     // THE CALLER'S TARGET WINS: it is what the module was built for, so the
     // code generator must agree with the layout those bodies were built
     // under. Only a caller that names none falls back to the host's.
-    char* default_triple = NULL;
+    char host[HOST_TRIPLE];
     const char* triple = (wanted && *wanted) ? wanted : LLVMGetTarget(m);
-    if (!triple || !*triple) { default_triple = LLVMGetDefaultTargetTriple(); triple = default_triple; }
+    if (!triple || !*triple) triple = host_triple(host);
     if (target_is_wasm(triple)) wasm_target_ready();
     char* error = NULL;
     LLVMTargetRef target;
     if (LLVMGetTargetFromTriple(triple, &target, &error)) {
         fprintf(stderr, "avra: no target for %s — %s\n", triple, error ? error : "");
         if (error) LLVMDisposeMessage(error);
-        if (default_triple) LLVMDisposeMessage(default_triple);
         return 1;
     }
     LLVMCodeGenOptLevel cg = level < 0 ? LLVMCodeGenLevelDefault : level == 0 ? LLVMCodeGenLevelNone
@@ -1959,7 +1967,6 @@ static int object_written(LLVMModuleRef m, const char* path, int64_t level, cons
     }
     LLVMDisposeTargetData(layout);
     LLVMDisposeTargetMachine(tm);
-    if (default_triple) LLVMDisposeMessage(default_triple);
     if (failed || rename(tmp, path) != 0) { remove(tmp); return 1; }
     return 0;
 }
@@ -2054,14 +2061,6 @@ static void emit_fork_ready(void) { pthread_atfork(emit_fork_prepared, emit_fork
 // Answers 0, or 1 when the module could not be handed over — it is disposed
 // all the same. `target` names the triple this module was built for, and
 // overrides the module's own only when it names none.
-// THE BRIDGE: the committed seed predates the target argument and calls this
-// five-argument spelling. Changing the symbol's arity would make the seed's
-// call read a sixth argument that is not there; the target rides a NEW symbol
-// and the old one delegates, so the seed keeps linking while the source moves.
-int64_t avra_llvm_emit_object_later(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers) {
-    return avra_llvm_emit_object_later_targeted(m, lc, path, level, workers, NULL);
-}
-
 int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target) {
     // the module carries its target already; the argument lets a caller name
     // one for a module that does not, and never overrides what is set

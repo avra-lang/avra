@@ -34,7 +34,7 @@
     X(LLVMDisposeMessage) X(LLVMDisposeModule) X(LLVMDisposePassBuilderOptions) X(LLVMDisposeTargetData) \
     X(LLVMDisposeTargetMachine) X(LLVMDisposeValueMetadataEntries) X(LLVMDoubleTypeInContext) X(LLVMFunctionType) \
     X(LLVMGetBasicBlockParent) X(LLVMGetBufferSize) X(LLVMGetBufferStart) X(LLVMGetComdat) X(LLVMGetDataLayoutStr) \
-    X(LLVMGetDefaultTargetTriple) X(LLVMGetEntryBasicBlock) X(LLVMGetEnumAttributeAtIndex) \
+    X(LLVMGetEntryBasicBlock) X(LLVMGetEnumAttributeAtIndex) \
     X(LLVMGetEnumAttributeKindForName) X(LLVMGetErrorMessage) X(LLVMGetFirstBasicBlock) X(LLVMGetFirstFunction) \
     X(LLVMGetFirstGlobal) X(LLVMGetFirstInstruction) X(LLVMGetFirstUse) X(LLVMGetGlobalParent) X(LLVMGetInitializer) X(LLVMGetInlineAsm) \
     X(LLVMGetInsertBlock) X(LLVMGetIntTypeWidth) X(LLVMGetLinkage) X(LLVMGetMDKindIDInContext) X(LLVMGetModuleContext) \

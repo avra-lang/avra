@@ -2,13 +2,13 @@
 //! reaches, as one key. Each unit it reaches is its layouts and its instructions with every symbol taken out, then the
 //! units it names, each by its own hash — so a rename or a reindent moves nothing,
 //! and an edit to the fn or to anything it reaches moves the hash. What no unit answers is folded by what does: a
-//! runtime row by its name, a package's C by its name and every C file of that package, a settled aggregate by its
+//! runtime row by its name, a fn of a package's C by its name and the files of that C it stands with, a settled aggregate by its
 //! boxes, and a body's frame — which moves with the lines above the body — by nothing.
 use @std.c.{CPackage, CWay}
 use @std.engine.encoding.{Encoded}
 use @std.engine.files.{file_text}
 use @std.engine.hash.{EngineHash, hash}
-use @std.engine.marks.{question}
+use @std.engine.marks.{by_key, question}
 use @std.engine.sums.{summed}
 use @std.graph.{components}
 use @std.text.{text_before}
@@ -348,14 +348,19 @@ fn c_prints(packages: List<string>) -> List<string> {
         .sorted_by(text_before)
 }
 
-/// The C beneath a unit of `package` that calls the fns `called` of C, a print of each package's: its own package's, and that
-/// of each package `hosts` says leaves one of them to the host too; none beneath one that calls none.
+/// The C beneath a unit of `package` that calls the fns `called` of C, a print of each part those stand in: its own package's,
+/// and that of each package `hosts` says leaves one of them to the host too; none beneath one that calls none.
 /// A package's C that itself calls another package's is not followed there: no C an answer rests on does.
 export fn c_beneath(package: string, called: List<string>, hosts: Map<string, List<string>>) -> List<
     string,
 > {
     if called.is_empty() { return [] }
-    c_prints([package].concat(called.flat_map((f) -> hosts.get(f) ?? [])))
+    [package]
+        .concat(called.flat_map((f) -> hosts.get(f) ?? []))
+        .distinct()
+        .flat_map((p) -> AvraPackage { name: p }.c_told(called))
+        .distinct()
+        .sorted_by(text_before)
 }
 
 /// The C a program links that stands in `packages`, the runtime's with it, as one print: never moved by the order the
@@ -379,6 +384,30 @@ impl AvraPackage {
             defines: self.link_words(AvraManifestRead.LinkDefines),
         }
         "${self.c_held()} ${hash(way.words(false).join("\n").bytes()).spelled()}"
+    }
+
+    /// A print of each part of this package's C that one of the fns `called` stands in; of all of it where it is not told apart.
+    fn c_told(called: List<string>) -> List<string> {
+        let whole = self.c_untold()
+        if whole != null { [whole!] } else { called.filter_map((f) -> self.c_parts_at(f)) }
+    }
+
+    /// The print of the part of this package's C each name it defines stands in; none where it is not told apart.
+    @question
+    @by_key
+    fn c_parts() -> Map<string, string> { self.c_apart() ?? {} }
+
+    /// What all of this package's C is made from where it is not told apart: a file of it is refused, or nothing here reads an
+    /// object.
+    @question
+    fn c_untold() -> string? { if self.c_apart() == null { self.c_print() } else { null } }
+
+    /// The parts of its C, compiled as a link of it is; absent where they are not told apart.
+    fn c_apart() -> Map<string, string>? {
+        match self.c_way() {
+            .Ok(way) -> CPackage { name: self.name, way: way }.parts(),
+            .Err(_) -> null,
+        }
     }
 
     /// This package's manifest, as one print: what any row of it says.
@@ -439,12 +468,13 @@ impl AvraPackage {
 
     /// WHAT THE CODE OF `symbol` DOES, AS ONE KEY, no program named: the own code of every unit it reaches, each beside the
     /// units it names, in the order first reached. A fn's address and a `dyn` box's table name the units they hold, so what
-    /// is called through a value is reached as what is called by name. None where only a program says what it does.
+    /// is called through a value is reached as what is called by name; a const settled beneath it is the data it lays. None
+    /// where only a program says what it does.
     @question
     fn code_beneath(symbol: AvraSymbol) -> string? {
         let units? = self.units_beneath(symbol) else { return null }
-        let codes = [AvraPackage { name: u.definer.package }.definition_codes(u.definer, u.instance)[u.place] for u in units]
-        digest_key(codes.fold(new_digest(), (d, c) -> digest_bytes(d, c.saved())))
+        let codes = [if u.settled { "${p.data_print(p.const_symbol(u.definer))}".bytes() } else { p.definition_codes(u.definer, u.instance)[u.place].saved() } for u in units for p in [AvraPackage { name: u.definer.package }]]
+        digest_key(codes.fold(new_digest(), digest_bytes))
     }
 
     /// What each of `h` names: none where it hears what their spot does not name.

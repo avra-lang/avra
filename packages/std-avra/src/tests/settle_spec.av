@@ -13,12 +13,25 @@ use features.annotations.generated.{
     generating,
     tool_program,
 }
-use settle.{AvraSettled}
-use items.{AvraSourceFile, AvraVoice}
+use features.consts.lowers.{AvraUnit as ConstsUnit}
+use features.consts.unsettled.{AvraSettled}
+use items.{AvraSourceFile, AvraSymbol, AvraVoice}
 use package.{AvraDefiner, AvraPackage, AvraPart, AvraSources}
 
 /// The declaration a const reads, as `@std.meta` reads one.
 const LOOK: string = "extern fn avra_type_named(name: string) -> ptr\n\nexport fn looked(n: int) -> int {\n    let _ = avra_type_named(\"P\")\n    n\n}\n"
+
+/// `@std.meta`, as much of it as marks a const.
+const META: string = "export type Named = { name: string }\n\nexport fn settled(_c: Named) {}\n\nexport fn type_declared(_module: string, _name: string) -> int { 1 }\n"
+
+/// The mark, imported.
+const MARK: string = "use @std.meta.{settled}\n"
+
+/// `@std.meta` listed in the engine at hand.
+fn meta_listed() {
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+}
 
 /// What stands beside every world: a package its own reads from.
 const FAR_LIB: string = "export fn far() -> int { 7 }\n"
@@ -79,6 +92,7 @@ fn settled(
     at("app", "src/c.av", text)
     at("@q.lib", "src/lib.av", lib)
     at("app", "avra.toml", manifest)
+    meta_listed()
     AvraPackage { name: "@q.lib" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
     let app = AvraPackage { name: "app" }
     app.list(AvraSources { root: "src", paths: ["src/look/look.av", "src/c.av"] })
@@ -108,9 +122,14 @@ fn settled_shown(s: AvraSettled) -> string {
             .Float(bits) -> "bits ${bits}",
             .Text(t) -> t,
             .Laid(_, _) -> "laid",
-            .Held(_) -> "held",
+            .Held(_, _) -> "held",
         },
         .Unrun -> "unrun",
+        .Barred(by) -> match by {
+            .Circle -> "barred by a circle",
+            .Modules -> "barred by the modules",
+            .Program -> "barred by the program",
+        },
         .Unlaid(g) -> g.said(),
         .Worldly(way) -> "world: ${way.join(" ")}",
         .Stopped(said) -> "stopped: ${said}",
@@ -163,6 +182,7 @@ fn unbuilt(text: string, read: fn(AvraPackage) -> string, store: dyn EngineStore
     ctx generating = t.runner()
     ctx.engine.buffered(EnginePlace.Package("app").at("src/look/look.av"), LOOK)
     ctx.engine.buffered(EnginePlace.Package("app").at("src/c.av"), text)
+    meta_listed()
     let app = AvraPackage { name: "app" }
     app.list(AvraSources { root: "src", paths: ["src/look/look.av", "src/c.av"] })
     read(app)
@@ -183,6 +203,49 @@ fn unbuilt_held(text: string) -> string {
             "${begun(b.refused.map(it.voice))}, ${b.held} held"
         },
     )
+}
+
+/// The package of the file `text`, its module `look` beside it, in the engine at hand.
+fn listed(text: string) -> AvraPackage {
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/look/look.av"), LOOK)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/c.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/look/look.av", "src/c.av"] })
+    app
+}
+
+/// The units a program reaches that reads by two fns a const whose value is `value`, a list; how much data each lays for
+/// others; and whose each reads.
+fn laid_out(value: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = told_tool(value).runner()
+    let app = listed(
+        USE +
+            "const C: List<string> = [\"\${looked(1)}\"]\n\nfn one() -> string { C[0] }\n\nfn two() -> string { C[1] }\n\nlet _ = one() + two()\n",
+    )
+    let units = [app.unit_read("src/c.av", at).unit for h in app.homes_reached("src/c.av") for at in app.reached_in("src/c.av", h)]
+    let named = (s: AvraSymbol) -> s.head!.name()
+    let told = (n: string) -> {
+        let u? = units.find((u) -> named(u.symbol) == n) else { return "${n} is not reached" }
+        "${n} lays ${u.lays().length} reads ${u.data_read().map(named).join(" ")}".trim()
+    }
+    "${units.length} units | ${["C", "one", "two"].map(told).join(" | ")}"
+}
+
+/// Whether the key of what works out one const moves where another it reads is worked out as `looked(row)` and comes to
+/// `value`, a list, beside where it was `looked(1)` and came to `["a"]`.
+fn beneath_told(value: string, row: int) -> string {
+    let key = (value: string, row: int) -> {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = told_tool(value).runner()
+        let app = listed(
+            USE +
+                "const C: List<string> = [\"\${looked(${row})}\"]\n\nconst D: List<string> = [C[0], \"\${looked(9)}\"]\n",
+        )
+        let file = AvraSourceFile.Written("src/c.av")
+        app.code_beneath(app.symbol_in(file, "D")) ?? "none"
+    }
+    if key("[\"a\"]", 1) == key(value, row) { "stood" } else { "moved" }
 }
 
 /// How the const `C` settles where its file is `text`.
@@ -302,6 +365,17 @@ spec "a const that reads a declaration of the program" {
             )
         }
         then "asked again over one store, nothing runs" { same(runs_over(PLAIN, [PLAIN]), "1") }
+    }
+    given "data that settled" {
+        then "a program that reads it reaches the const and no fn that works it out, and one unit lays it for every reader" {
+            same(
+                laid_out("[\"a\", \"b\"]"),
+                "3 units | C lays 1 reads | one lays 0 reads C | two lays 0 reads C",
+            )
+        }
+        then "the key of what works a const out moves with the data of one settled beneath it, and with nothing else of that one" {
+            same("${beneath_told("[\"b\"]", 1)} ${beneath_told("[\"a\"]", 2)}", "moved stood")
+        }
     }
     given "what reads one" {
         then "a const that names no fn that does is left alone" { same(one("fn f() -> int { 1 }\n\nconst C: int = f() + 1\n"), "unrun") }
@@ -454,6 +528,64 @@ spec "a const that reads a declaration of the program" {
             same(
                 "${unbuilt_held(three)} | ${unbuilt_held(three + "\nfn broken() -> int { missing }\n\nlet _ = broken()\n")}",
                 "`A`, `B` and `C` read a declaration of the program, 0 held | `missing`, 1 held",
+            )
+        }
+    }
+    given "a const marked `@settled`" {
+        then "it is worked out though it reads no declaration, by the run of those that read one; one written out is data already, and one not marked is left to the program" {
+            same(
+                waves(
+                    ["A", "B", "C", "D"],
+                    MARK +
+                        "fn six() -> int { 6 }\n\n@settled\nconst A: int = six()\nconst B: int = looked(1)\n\n@settled\nconst C: int = 4\nconst D: int = six()\n",
+                ),
+                "7 7 unrun unrun | 2",
+            )
+        }
+        then "a const that names it is the same data and no run" {
+            same(
+                waves(
+                    ["B", "A"],
+                    MARK +
+                        "fn six() -> int { 6 }\n\n@settled\nconst A: int = six()\nconst B: int = A\n",
+                ),
+                "unrun 7 | 1",
+            )
+        }
+        then "a fn of the program's own named so marks none" {
+            same(
+                waves(
+                    ["A"],
+                    "fn settled(_n: int) {}\n\nfn six() -> int { 6 }\n\n@settled\nconst A: int = six()\n",
+                ),
+                "unrun | ",
+            )
+        }
+        then "it is refused where it has no value to lay, and says it is marked" {
+            let worldly = MARK +
+                "extern fn q_count(n: int) -> int\n\n@settled\nconst A: int = q_count(1)\n"
+            let mixed = MARK +
+                USE +
+                "fn six() -> int { 6 }\n\nconst A: int = looked(1)\n\n@settled\nconst B: int = six()\n"
+            same(
+                "${unbuilt_said(worldly)} | ${unbuilt_said(mixed)}",
+                "`A` is marked `@settled` | `A` reads a declaration of the program / `B` is marked `@settled`",
+            )
+        }
+    }
+    given "a const marked `@settled` that no tool can run" {
+        then "it is refused, whatever bars it: a circle, a type asked for by its module, code that is refused" {
+            let marked = (f: string) -> one(MARK + f + "\n\n@settled\nconst C: int = f(1)\n")
+            same(
+                "${marked("fn f(n: int) -> int { if n == 0 { C } else { n } }")} | ${marked("use @std.meta.{type_declared}\n\nfn f(n: int) -> int { n + type_declared(\"q\", \"P\") }")} | ${marked("fn f(_n: int) -> int { missing }")}",
+                "barred by a circle | barred by the modules | barred by the program",
+            )
+        }
+        then "what is refused of itself says why alone: a circle, and code that names nothing" {
+            let told = (f: string) -> unbuilt_said(MARK + f + "\n\n@settled\nconst C: int = f(1)\n")
+            same(
+                "${told("fn f(n: int) -> int { if n == 0 { C } else { n } }")} | ${told("fn f(_n: int) -> int { missing }")}",
+                "a value is worked out from what stands without it, and `C` calls `f`, which reads `C` | `missing`",
             )
         }
     }

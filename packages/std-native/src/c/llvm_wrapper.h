@@ -95,7 +95,7 @@ LLVMValueRef avra_llvm_intern_text(LLVMModuleRef m, const char* s, int64_t len);
 LLVMValueRef avra_llvm_build_interned_text(LLVMBuilderRef b, const char* s, int64_t len);
 LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValueRef* cells, LLVMValueRef* given_marks, int n);
 void avra_llvm_closer_table(LLVMModuleRef m, LLVMValueRef* closers, int32_t n);
-LLVMValueRef avra_llvm_static_map(LLVMModuleRef m, const char* name, LLVMValueRef keys, LLVMValueRef vals);
+LLVMValueRef avra_llvm_static_map(LLVMModuleRef m, const char* name, LLVMValueRef keys, LLVMValueRef vals, int64_t key_class);
 void avra_llvm_static_declared(LLVMModuleRef m, const char* name);
 void avra_llvm_static_shared(LLVMModuleRef m, const char* name);
 LLVMValueRef avra_llvm_global_payload(LLVMModuleRef m, const char* name);
@@ -126,7 +126,6 @@ void avra_llvm_set_import(LLVMValueRef fn, const char* module, const char* name)
 void avra_llvm_set_export(LLVMValueRef fn, const char* name);
 int64_t avra_llvm_inlines_runtime(void);
 int64_t avra_llvm_drops_by_atom(void);
-int64_t avra_llvm_emit_object_later(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers);
 int64_t avra_llvm_emit_object_later_targeted(LLVMModuleRef m, LLVMContextRef lc, const char* path, int64_t level, int64_t workers, const char* target);
 int64_t avra_llvm_objects_unwritten(void);
 int64_t avra_llvm_verify_module_print(LLVMModuleRef m);

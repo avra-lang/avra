@@ -9,12 +9,21 @@ use @std.time.{Clock, ms, now_ms, sleep}
 
 const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n"
 
-/// A build of the package: its entry's text, that of `beside.av` where it has one, the name of the store its program runs over,
+/// The rows that name the package `@p/q`, which stands under the first, and its manifest.
+const Q_NAMED: string = "\n[dependencies]\n\"@p/q\" = { path = \"q\" }\n"
+const Q_MANIFEST: string = "[package]\nname = \"@p/q\"\nversion = \"0.0.1\"\n\n[lib]\nname = \"p-q\"\npath = \"src/lib.av\"\n"
+
+/// The row that says the package `@p/q` holds C.
+const Q_LINKED: string = "\n[link]\ndefines = [\"Q=1\"]\n"
+
+/// A build of the package: its entry's text, that of `beside.av` where it has one, that of the package `@p/q` where it names one, that package's C files by their names, the name of the store its program runs over,
 /// the profile it is built in, its own where none is named, the words that follow `build`, and whether its engine is told of
 /// the units its image lists.
 export type Rebuilt = {
     main: string,
     beside: string = "",
+    q: string? = null,
+    q_c: Map<string, string> = {},
     store: string = "kept",
     profile: string? = null,
     words: List<string> = [],
@@ -27,13 +36,22 @@ export fn rebuilt(builds: List<Rebuilt>) -> List<string> { in_folder((root) -> r
 
 /// What it wrote at each, the package standing at `root`.
 fn rebuilt_at(root: string, builds: List<Rebuilt>) -> List<string> {
-    write_file("${root}/avra.toml", MANIFEST)
+    let q = builds.any(it.q != null)
+    write_file("${root}/avra.toml", if q { MANIFEST + Q_NAMED } else { MANIFEST })
+    if q {
+        write_file(
+            "${root}/q/avra.toml",
+            if builds.any(!it.q_c.is_empty()) { Q_MANIFEST + Q_LINKED } else { Q_MANIFEST },
+        )
+    }
     builds
         .map(
             (b) -> {
                 let store = "${root}/${b.store}"
                 let _ = make_dirs(store) catch ""
                 written("${root}/src/beside.av", b.beside)
+                if b.q != null { written("${root}/q/src/lib.av", b.q!) }
+                for name, text in b.q_c { written("${root}/q/src/c/${name}", text) }
                 written("${root}/src/main.av", b.main)
                 built_and_ran(root, store, b)
             },

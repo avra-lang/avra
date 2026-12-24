@@ -1,6 +1,6 @@
 //! CONSTS' LOWERING: a const as a unit of its own, the read that folds or keeps it, its sites, and the consts a top-level
 //! declaration names.
-use @std.ir.{BoxKind, Ins, Layout, Reg, Static}
+use @std.ir.{BoxKind, Ins, Layout, Reg, Static, read_by_row}
 use @std.syntax.{SyntaxLowered, SyntaxTree}
 use calls.{AvraCallSite}
 use features.consts.folds.{AvraFold, folded_of}
@@ -67,29 +67,33 @@ export impl AvraLowering {
         self.kept_answer(e, "const ${s.spelled()}", s, l)
     }
 
-    /// The constant `f` read at `e`, laid out `l`: a word in the code itself; data the address of it, where it is laid.
+    /// The constant `f` read at `e`, laid out `l`: a word in the code itself; data the address of it, where it is laid; a
+    /// value of no one word its parts, read out of the box they lie in.
     fn folded(e: int, f: AvraFold, l: Layout) -> Reg? {
         match f {
             .Int(v) -> self.minted(l, (r) -> Ins.ConstInt(r, v)),
             .Bool(v) -> self.minted(l, (r) -> Ins.ConstBool(r, v)),
             .Float(bits) -> self.minted(l, (r) -> Ins.ConstFloat(r, bits)),
             .Text(t) -> self.minted(l, (r) -> Ins.ConstStr(r, t)),
-            .Laid(data, by) -> {
-                // the unit that lays it is reached by who reads it, as one called is
-                if data.elsewhere {
-                    self
-                        .asked
-                        .push(
-                            AvraNameCalled {
-                                symbol: by,
-                                unanswered: voiced_at(self.spanned(e), unanswerable(by.spelled())),
-                            },
-                        )
-                }
-                self.laid_static(data, l)
-            },
-            .Held(data) -> self.read_back(e, self.laid_static(data, Layout.Boxed(BoxKind.List)), l),
+            .Laid(data, by) -> self.data_read(e, data, by, l),
+            .Held(data, by) -> self.read_back(e, self.data_read(e, data, by, Layout.Boxed(BoxKind.List)), l),
         }
+    }
+
+    /// The address of `data`, which the const `by` lays, read at `e`: the unit that lays it for every reader is reached by who
+    /// reads it, as one called is.
+    fn data_read(e: int, data: Static, by: AvraSymbol, l: Layout) -> Reg {
+        if data.elsewhere {
+            self
+                .asked
+                .push(
+                    AvraNameCalled {
+                        symbol: by,
+                        unanswered: voiced_at(self.spanned(e), unanswerable(by.spelled())),
+                    },
+                )
+        }
+        self.laid_static(data, l)
     }
 
     /// The const just filed as `named`: data that is all its unit answers is laid there for every body that reads it.
@@ -121,39 +125,22 @@ export impl AvraLowering {
     fn names_const(n: int) -> bool { self.consts.has(self.read_in(n) ?? -1) || (self.signature(self.text_of(n))?.held ?? false) }
 }
 
-/// The data named `name` the unit `u` answers, as a fold: laid by `u`, or by the const `u` reads it of; none where it
-/// knows none of that name.
-export fn laid_fold(u: AvraUnit, name: string) -> AvraFold? {
-    let data? = u.statics.find(it.name == name) else { return null }
-    let by? = laying_of(u, data) else { return null }
-    AvraFold.Laid(data, by)
-}
-
-/// The const that lays `data`, which `u` lays or reads by name.
-fn laying_of(u: AvraUnit, data: Static) -> AvraSymbol? { if data.elsewhere { u.asked.map(it.symbol).find((s) -> s.spelled() == data.laid_by) } else { u.symbol } }
-
-export impl AvraFold {
-    /// The data it is; none for a word in the code itself.
-    fn data() -> Static? { match self { .Laid(data, _) -> data, rest -> null } }
-
-    /// It as a reader hears it: data laid for every reader by its name alone, so its value moves none of them.
-    fn heard() -> AvraFold {
-        match self {
-            .Laid(data, by) -> if data.laid_by == null { self } else { AvraFold.Laid(data.by_name(), by) },
-            rest -> self,
-        }
-    }
-}
-
 export impl AvraUnit {
-    /// The consts whose data it reads by name, each once.
+    /// The const that lays `data`, which it lays or reads by name.
+    fn laying(data: Static) -> AvraSymbol? { if data.elsewhere { self.asked.map(it.symbol).find((s) -> s.spelled() == data.laid_by) } else { self.symbol } }
+
+    /// The consts whose data it reads by name, each once, but a map it only asks for keys: what it reads of that is the row
+    /// of each, noted as it is asked for.
     fn data_read() -> List<AvraSymbol> {
         self
             .statics
-            .filter(it.elsewhere)
-            .filter_map((d) -> laying_of(self, d))
+            .filter((d) -> d.elsewhere && !read_by_row(self.ins, d.name))
+            .filter_map(self.laying)
             .distinct_by(it.spelled())
     }
+
+    /// Whether the data it lays that others read by name is a map.
+    fn lays_table() -> bool { self.statics.any((d) -> d.laid_by != null && !d.elsewhere && d.rows() != null) }
 
     /// The names of the data it lays that others read by name.
     fn lays() -> List<string> { [d.name for d in self.statics if d.laid_by != null && !d.elsewhere] }

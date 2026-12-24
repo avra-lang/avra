@@ -1,0 +1,100 @@
+// proves: a fn that updates the record it is handed answers alike whether its caller is done with it or reads it after,
+// whatever shape the call has, and leaves one read after as it was; and that a trap within such a fn leaves its caller's
+// record as it was to whatever goes on
+use @std.meta.{contained}
+
+type Account = { owner: string, x: int, tags: List<int> }
+
+type Pair = { one: Account, two: Account }
+
+fn account(n: int) -> Account { Account { owner: "o${n}", x: n, tags: [n] } }
+
+fn told(a: Account) -> string { "${a.x} ${a.owner} ${a.tags.map("${it}").join("+")}" }
+
+fn credited(a: Account, i: int) -> Account { a with { x: a.x + i } }
+
+fn renamed(a: Account, by: string) -> Account { a with { owner: "${by}${a.owner}" } }
+
+fn both(a: Account, b: Account) -> Pair { Pair { one: a with { x: 100 }, two: b with { x: 200 } } }
+
+fn beside(a: Account, b: Account) -> string { "${told(a with { x: 100 })} | ${told(b)}" }
+
+fn joined(xs: List<int>, x: int) -> List<int> { xs.concat([x]) }
+
+fn counted_down(a: Account, n: int) -> Account {
+    if n == 0 { return a }
+    counted_down(a with { x: a.x + n }, n - 1)
+}
+
+/// Updates what it is handed, then reads past its end where `at` says so.
+fn trapping(a: Account, at: int) -> Account {
+    let b = a with { x: 999 }
+    b with { x: b.tags[at] }
+}
+
+impl Account {
+    fn moved(by: int) -> Account { self with { x: self.x + by } }
+}
+
+/// A value its caller is done with, one it reads after, and one it was lent.
+fn handed(lent: Account) -> string {
+    let kept = account(1)
+    let of_kept = credited(kept, 10)
+    let of_lent = credited(lent, 20)
+    [kept, of_kept, lent, of_lent, credited(account(2), 5), account(3).moved(4).moved(5)]
+        .map(told(it))
+        .join(" / ")
+}
+
+/// One value in two seats of one call, and a part of it beside it.
+fn twice() -> string {
+    let a = account(4)
+    let p = both(a, a)
+    mut b = account(5)
+    b = renamed(b, b.owner)
+    let c = account(6)
+    "${told(p.one)} / ${told(p.two)} / ${told(b)} / ${beside(c, c)} / ${beside(account(7), b)}"
+}
+
+/// A name filled again by the answer, with others holding what it held.
+fn refilled() -> string {
+    mut a = account(8)
+    let was = a
+    mut all: List<Account> = []
+    for i in 0..3 {
+        a = credited(a, i + 1)
+        all.push(a)
+    }
+    mut xs = [1]
+    let first = xs
+    for i in 0..3 { xs = joined(xs, i) }
+    "${told(a)} / ${told(was)} / ${all.map(told(it)).join(", ")} / ${xs.length} ${first.length} / ${told(counted_down(a, 4))}"
+}
+
+/// Read as a value, and called through it.
+fn by_value() -> string {
+    let f = credited
+    let a = account(9)
+    let b = f(a, 1)
+    "${told(a)} / ${told(b)} / ${[a, b].map(credited(it, 1)).map(told(it)).join(", ")} / ${told(a)}"
+}
+
+/// A trap in the fn that was handed a name's value, and what is read after it.
+fn trapped() -> string {
+    let seen: Cell<string> = Cell.new("")
+    let kept = account(10)
+    let ended = contained(
+        () -> {
+            mut a = account(11)
+            defer seen.set(told(a))
+            a = trapping(a, 0)
+            a = trapping(a, 5)
+            told(a)
+        },
+    )
+    let again = contained(() -> told(trapping(kept, 7)))
+    let stopped = [ended, again].map((e) -> match e { .Ok(s) -> s, .Err(_) -> "stopped" }).join(" ")
+    "${stopped} / ${seen.get()} / ${told(kept)}"
+}
+
+for said in [handed(account(0)), twice(), refilled(), by_value(), trapped()] { println(said) }

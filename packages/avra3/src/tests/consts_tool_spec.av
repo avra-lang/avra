@@ -2,7 +2,7 @@
 // them has no value, how many tools stand, and two programs asked at once.
 use generators.{STD_ROOT}
 use tested.{standing}
-use @std.io.{list_dir, this_process}
+use @std.io.{list_dir, read_bytes, this_process}
 use @std.process.{Command, Outcome, cmd, inherited, parallel, tool_at}
 use @std.test.{in_folder, same, write_file}
 use @std.time.{now_ms}
@@ -55,10 +55,20 @@ impl Stood {
     /// The compiler asked to `verb` it.
     fn asked(verb: string) -> Command { cmd(tool_at("avra3", standing().compiler), [verb, self.root]) with { env: inherited().with_var(STD_ROOT, standing().std) } }
 
-    /// What it prints, built; or why it was not.
-    fn runs() -> string {
-        let built = told(self.asked("build"))
-        if built.starts_with("failed") { built } else { told(cmd(tool_at(self.name, "${self.root}/build/${self.name}"), [])) }
+    /// What it prints, built, `words` following; or why it was not.
+    fn runs(words: List<string> = []) -> string {
+        let build = self.asked("build")
+        let built = told(build with { args: build.args.concat(words) })
+        if built.starts_with("failed") { built } else { told(cmd(tool_at(self.name, self.image()), [])) }
+    }
+
+    /// Where its image stands.
+    fn image() -> string { "${self.root}/build/${self.name}" }
+
+    /// How often each of `marks` stands in its image.
+    fn copies(marks: List<string>) -> string {
+        let held = (read_bytes(self.image()) catch "".bytes()).text_lossy()
+        marks.map((m) -> "${held.split(m).length - 1}").join(" ")
     }
 
     /// How many tools stand for it.
@@ -119,6 +129,81 @@ once fn at_once() -> List<string> {
     )
 }
 
+/// A program whose consts, each worked out while it is built, are a list, a map, a record, a variant and a pair of words,
+/// and one more that names the list: each read by two files, the fields' names marked `mark`.
+fn read_by_two(mark: string) -> List<string> {
+    let reads = (f: string) -> "use kept.{AGAIN, LIST, MAP, PAIR, ROW, WIDE}\nfn wide(n: int) -> string { match WIDE { .Of(words) -> words[n], .Bare -> \"-\" } }\nexport fn ${f}(n: int) -> string { \"\${LIST[n]} \${MAP.get(LIST[n]) ?? \"-\"} \${ROW.words[n]} \${wide(n)} \${PAIR.a + PAIR.b} \${AGAIN[n]}\" }\n"
+    [
+        [
+            "use @std.meta.{type_named}",
+            "type P = { l${mark}: int, m${mark}: int }",
+            "export type Row = { words: List<string>, a: int, b: int, c: int, d: int, e: int }",
+            "export enum Wide {",
+            "    Bare",
+            "    Of(words: List<string>)",
+            "}",
+            "export type Pair = { a: int, b: int }",
+            "fn named() -> List<string> { (type_named(\"P\")?.fields ?? []).map(it.name) }",
+            "export const LIST: List<string> = named().map(\"li-\${it}\")",
+            "export const AGAIN: List<string> = LIST",
+            "export const MAP: Map<string, string> = {\"li-l${mark}\": \"ma-\${named()[0]}\"}",
+            "export const ROW: Row = Row { words: named().map(\"ro-\${it}\"), a: 1, b: 2, c: 3, d: 4, e: 5 }",
+            "export const WIDE: Wide = Wide.Of(named().map(\"wi-\${it}\"))",
+            "export const PAIR: Pair = Pair { a: named().length, b: 40 }",
+            "",
+        ]
+            .join("\n"),
+        reads("left"),
+        reads("right"),
+        "use left.{left}\nuse right.{right}\nprintln(\"\${left(0)} | \${right(1)}\")\n",
+    ]
+}
+
+/// What that program prints, and how often a word of its list, map, record and variant stands in its image, optimized; then
+/// what it prints built to be run between edits.
+once fn laid_once() -> List<string> {
+    in_folder(
+        (base) -> {
+            let mark = told_apart()
+            let texts = read_by_two(mark)
+            let s = stood(base, "twice", texts[3])
+            for i, name in ["kept", "left", "right"] { write_file("${s.root}/src/${name}.av", texts[i]) }
+            let whole = s.runs(["link=whole"])
+            let copies = s.copies(["li-m${mark}", "ma-l${mark}", "ro-m${mark}", "wi-m${mark}"])
+            [whole, copies, s.runs()].map((said) -> said.split(mark).join(""))
+        },
+    )
+}
+
+/// A generator that declares a const marked `@settled` of the name of the type it stands on.
+const TABLED: string = "use @std.meta.{Directive, Type, declares, name, settled}\n\nexport fn worded(n: int) -> List<string> { [\"w\${n}\", \"x\${n}\"] }\n\nexport fn tabled(t: Type) -> Directive {\n    let n = \"\${t.name}_words\"\n    declares(n, t.at, quote { @settled\n    const \${n}: List<string> = worded(7) })\n}\n"
+
+/// What the test of a package says whose one spec file reads two marked consts of its own: one written there, one made there.
+once fn made_in_tests() -> List<string> {
+    in_folder(
+        (base) -> {
+            let manifest = (name: string, rest: string) -> "[package]\nname = \"@t/${name}\"\nversion = \"0.0.1\"\n\n[lib]\npath = \"src/lib.av\"\n${rest}"
+            write_file("${base}/gen/avra.toml", manifest("gen", ""))
+            write_file("${base}/gen/src/lib.av", TABLED)
+            let s = Stood { root: "${base}/read", name: "read" }
+            write_file(
+                "${s.root}/avra.toml",
+                manifest("read", "\n[dependencies]\n\"@t/gen\" = { path = \"../gen\" }\n"),
+            )
+            write_file("${s.root}/src/lib.av", "export fn one() -> int { 1 }\n")
+            write_file(
+                "${s.root}/src/tests/read_spec.av",
+                "use @std.meta.{settled}\nuse @std.test.{same}\nuse @t.gen.{tabled, worded}\n\n@tabled\ntype Row = { n: int }\n\n@settled\nconst OWN: List<string> = worded(8)\n\nspec \"both\" {\n    then \"read\" { same(\"\${Row_words[0]} \${OWN[1]}\", \"w7 x8\") }\n}\n",
+            )
+            [told(s.asked("test"))]
+        },
+    )
+}
+
+let _ = made_in_tests()
+
+let _ = laid_once()
+
 let _ = unlinked()
 
 let _ = mistaken()
@@ -129,6 +214,16 @@ spec "the one tool of a program's consts" {
     given "twenty consts, one of them refused" {
         then "one whose code no tool can link is refused alone, and mending it leaves every other right" { same(unlinked()[0], "true C7 | ${printed(2)} | 1") }
         then "one that names nothing there is no const's refusal, and mending it leaves every other right" { same(mistaken()[0], "true  | ${printed(4)} | 1") }
+    }
+    given "consts read by two files" {
+        then "the data of each stands once in an optimized image" { same(laid_once()[1], "1 1 1 1") }
+        then "and each file reads it, there and in an image run between edits" {
+            let said = "li-l ma-l ro-l wi-l 42 li-l | li-m - ro-m wi-m 42 li-m"
+            same("${laid_once()[0]} / ${laid_once()[2]}", "${said} / ${said}")
+        }
+    }
+    given "a spec file whose generator makes a marked const" {
+        then "its tool reads what is made there, beside what is written there" { same(made_in_tests()[0], "0 failed, 1 passed in @t.read") }
     }
     given "two programs of one name asked at once, each by two compilers" {
         then "each stands, is told its own values and has one tool of its own" {

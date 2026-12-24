@@ -686,16 +686,36 @@ export enum Slot {
     Code(sym: string)
 }
 
-/// One box: a slot array, or a map's keys beside its values.
+export impl Slot {
+    /// It, a key a map laid as data files, as the text its row is told by: a text, or its word in digits; none for a value no
+    /// such map files.
+    fn key_text() -> string? {
+        match self {
+            .Text(s) -> s,
+            .Int(v) -> "${v}",
+            .Bool(b) -> if b { "1" } else { "0" },
+            .Float(_) or .Box(_) or .Null or .Absent or .Code(_) -> null,
+        }
+    }
+}
+
+/// One box: a slot array, or a map's keys beside its values, filed `by` their kind.
 @codec
 @Encoded
 @derive(Saved)
 export enum StaticBox {
     Slots(cells: List<Slot>)
-    Table(keys: List<string>, values: List<Slot>)
+    Table(by: MapKeys, keys: List<Slot>, values: List<Slot>)
     /// Octets laid out as the binary's own immortal box — the layout
     /// text shares.
     Octets(b: Bytes)
+}
+
+/// The map of `keys` beside `values`, filed `by` their kind, as data; none where no map filed so is laid out, a key is no one
+/// cell of it, or a key stands twice.
+export fn static_table(by: MapKeys, keys: List<Slot>, values: List<Slot>) -> StaticBox? {
+    if by.static_class() == null || keys.filter_map(it.key_text()).distinct().length != keys.length { return null }
+    StaticBox.Table(by, keys, values)
 }
 
 /// The code addresses these boxes name — a `Slot.Code` is a body
@@ -708,7 +728,7 @@ export fn static_code_syms(boxes: List<StaticBox>) -> List<string> {
 fn box_code_syms(b: StaticBox) -> List<string> {
     match b {
         .Slots(cells) -> [slot_code_sym(c) for c in cells].flatten(),
-        .Table(_, values) -> [slot_code_sym(c) for c in values].flatten(),
+        .Table(_, _, values) -> [slot_code_sym(c) for c in values].flatten(),
         .Octets(_) -> [],
     }
 }
@@ -739,6 +759,17 @@ export type Static = { name: string, boxes: List<StaticBox>, home: string? = nul
 export impl Static {
     /// It as a body that reads it by name holds it: none of its boxes.
     fn by_name() -> Static { self with { boxes: [], elsewhere: true } }
+
+    /// How many rows the map it is holds; none where it is no map.
+    fn rows() -> int? {
+        match self.boxes.last() ?? StaticBox.Slots([]) {
+            .Table(_, keys, _) -> keys.length,
+            rest -> null,
+        }
+    }
+
+    /// How the map it is files its keys; none where it is no map.
+    fn filed_by() -> MapKeys? { match self.boxes.last() ?? StaticBox.Slots([]) { .Table(by, _, _) -> by, rest -> null } }
 
     /// How many cells the list it is holds; none where it is no list, nor a record laid as one.
     fn cells_laid() -> int? {
@@ -1432,6 +1463,28 @@ export fn hosted_symbol(i: Ins) -> string? { hosted_symbol_role(i) }
 /// bodies name: the emitter's closure law, at the other end.
 export fn static_symbol(i: Ins) -> string? {
     match i { .StaticAddr(_, sym) -> sym, rest -> null }
+}
+
+/// How a map laid as data that the runtime's row `row` asks for a key files it; none for a row that asks no such map for one.
+export fn row_asked(row: string) -> MapKeys? {
+    match row { "avra_map_slot" -> MapKeys.Text, "avra_map_w_slot" -> MapKeys.Words, rest -> null }
+}
+
+/// The row of the runtime that reads the value an ask found.
+const ROW_READ: string = "avra_map_value_at"
+
+/// Whether `i` reads the map in one of `at` a key at a time, and nothing else of it.
+fn asks_row(i: Ins, at: List<Reg>) -> bool {
+    match i {
+        .CallRt(_, row, args) -> (row_asked(row) != null || row == ROW_READ) && !args.drop(1).any(at.contains),
+        rest -> false,
+    }
+}
+
+/// Whether all `ins` does with the data `name`, a map, is ask it for keys: what it reads of it is the row of each.
+export fn read_by_row(ins: List<Ins>, name: string) -> bool {
+    let at = [dst_of(i)! for i in ins if static_symbol(i) == name]
+    !at.is_empty() && ins.all((i) -> !reads_any(i, at) || asks_row(i, at))
 }
 
 /// The cleanup regions open at each position of `ins`, as the positions of

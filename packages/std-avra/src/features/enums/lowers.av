@@ -1,8 +1,21 @@
 //! WHAT A VARIANT LOWERS TO, written and taken by a pattern, and what an enum's own members answer.
-use @std.ir.{BoxKind, Ins, Layout, Operation, Reg}
+use @std.ir.{BoxKind, Ins, Layout, Operation, Reg, Slot, StaticBox}
 use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxType, UNION}
+use avra.{AvraStep}
 use grammar.chosen.{ALTERNATIVES_ROLE}
-use lowers.{AvraLowering, AvraMemberCall, AvraScrutinee, lowering, unarmed, unindexed, unread_member, verb}
+use layouts.{avra_layout}
+use lowers.{
+    AvraLowering,
+    AvraMemberCall,
+    AvraScrutinee,
+    AvraStepAt,
+    lowering,
+    settling,
+    unarmed,
+    unindexed,
+    unread_member,
+    verb,
+}
 
 /// A variant written with a leading dot, its payload after it: `.none`, `.Ok(6)`.
 @lowering
@@ -10,6 +23,34 @@ fn variant(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let name = cx.text(args[0])
     let payloads? = cx.variant_payloads(e, name, cx.nodes(args[1])) else { return null }
     cx.made_variant(e, name, payloads)
+}
+
+/// `.none`, carrying nothing: its tag.
+@settling("variant")
+fn variant_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    _boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    if cx.nodes(args[1]).is_empty() { cx.tag_slot(e, cx.text(args[0]), want) } else { null }
+}
+
+/// `Choice.none`, read off the enum's name: its tag.
+@settling("apply")
+fn named_variant_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    _boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    let head? = cx.nodes(args[0]).first() else { return null }
+    let steps = cx.nodes(args[1])
+    if steps.length != 1 { return null }
+    let name? = AvraStep { tree: cx.file.meant.tree, at: steps[0] }.named()?.written() else { return null }
+    if cx.names_variant(AvraStepAt { node: head, held: false }, steps[0], name) { cx.tag_slot(e, name, want) } else { null }
 }
 
 /// A variant pattern: the value's tag is the variant's, and each payload is taken by its pattern — bound, once taken.
@@ -99,6 +140,14 @@ export impl AvraLowering {
         let bit = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.BitAnd, shifted, one))
         let none = self.word(0)
         self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, bit, none))
+    }
+
+    /// The variant `name` node `e` writes of the enum `want`, as data: its tag, where no variant of that carries a value.
+    fn tag_slot(e: int, name: string, want: SyntaxType) -> Slot? {
+        if !self.typed_as(e, want) { return null }
+        let seen = self.shape_seen(want)
+        let tag = self.variant_names(seen.head()?)?.index_of(name) ?? -1
+        if tag >= 0 && avra_layout(seen, self.laying) == Layout.Word { Slot.Int(tag) } else { null }
     }
 
     /// The variant names the declaration of the enum `t` writes, in order; none where `t` is no enum, said at `e`.

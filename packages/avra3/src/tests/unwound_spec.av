@@ -29,6 +29,13 @@ const HOLDS: List<Holds> = table<Holds> {
     "after a deferral" | "let first = big(n)\n    defer note(first)\n    let held = big(first.length + n)\n    past(held, n)"
     "a text"           | "let held = repeat(\"\${n}\", 2000)\n    past([held.length], n) + held.length"
     "a lambda once"    | "let held = big(n)\n    given((i) -> held[i], n)"
+    "one taken"        | "taken(Pair { word: \"w\", xs: big(n) }, n).xs.length"
+    "taken and kept"   | "let held = Pair { word: \"w\", xs: big(n) }\n    taken(held, n).xs.length + held.xs.length"
+    "taken twice"      | "let held = Pair { word: \"w\", xs: big(n) }\n    let two = taken_two(held, held, n)\n    two.xs.length"
+    "taken of a cell"  | "mut held = Pair { word: \"w\", xs: big(n) }\n    held = taken(held, n)\n    held.xs.length"
+    "taken in turns"   | "taken_down(Pair { word: \"w\", xs: big(n) }, 3, n).xs.length"
+    "taken, deferring" | "let held = Pair { word: \"w\", xs: big(n) }\n    defer note(held.xs)\n    taken(held, n).xs.length"
+    "one written"      | "let held = written(Pair { word: \"w\", xs: big(n) }, n)\n    past(held.xs, n)"
     "a lambda a turn"  | "let held = big(n)\n    mut t = 0\n    for i in 1..4 { t = t + given((j) -> past(held, j * 400), i) }\n    t + held.length"
 }
 
@@ -39,13 +46,45 @@ fn program() -> string {
         "use @std.io.{env}",
         "use @std.meta.{contained}",
         "use @std.text.{parse_int, repeat}",
+        "use @std.time.{ms, sleep}",
         "type Pair = { word: string, xs: List<int> }",
         "state noted: int = 0",
+        "state paused_in: int = 0",
         "fn note(xs: List<int>) { noted = noted + xs[999] - xs[0] }",
         "fn big(n: int) -> List<int> { [n + i for i in 0..1000] }",
         "fn maybe(n: int) -> Pair? { if n > 5 { Pair { word: \"w\", xs: big(n) } } else { null } }",
         "fn past(xs: List<int>, n: int) -> int { xs[n] }",
         "fn given(f: fn(int) -> int, n: int) -> int { f(n) }",
+        "fn taken(p: Pair, n: int) -> Pair {",
+        "    let t = past(p.xs, n)",
+        "    p with { word: \"t\${t}\" }",
+        "}",
+        "fn taken_two(p: Pair, q: Pair, n: int) -> Pair {",
+        "    let t = past(q.xs, n)",
+        "    let a = p with { word: \"t\${t}\" }",
+        "    let b = q with { word: a.word }",
+        "    if b.word == \"\" { a } else { b }",
+        "}",
+        "fn taken_down(p: Pair, turns: int, n: int) -> Pair {",
+        "    if turns == 0 { return taken(p, n) }",
+        "    taken_down(p with { word: \"d\${turns}\" }, turns - 1, n)",
+        "}",
+        "fn written(p: Pair, n: int) -> Pair { p with { word: \"w\${n}\" } }",
+        "fn paused(p: Pair, n: int) -> Pair {",
+        "    paused_in = paused_in + 1",
+        "    sleep(ms(n))",
+        "    p with { word: \"late\" }",
+        "}",
+        "fn cut(name: string, f: fn(int) -> int) {",
+        "    mut ended = 0",
+        "    for _i in 0..turns() {",
+        "        let t = spawn f(600000)",
+        "        sleep(ms(0))",
+        "        t.cancel()",
+        "        ended = ended + (t.await catch _c -> 1)",
+        "    }",
+        "    println(\"\${name}: \${ended == turns()}\")",
+        "}",
         "fn late(n: int) -> Result<int, string> {",
         "    if n > 5 {",
         "        let held = big(n)",
@@ -81,16 +120,20 @@ fn program() -> string {
                 "tried(\"late\", (n: int) -> late(n) catch 0)",
                 "tried(\"made\", (n: int) -> n + made().length)",
                 "println(\"noted \${noted / turns()}\")",
+                "cut(\"one taken, cancelled\", (n: int) -> paused(Pair { word: \"w\", xs: big(n) }, n).xs.length)",
+                "cut(\"taken and kept, cancelled\", (n: int) -> {\n    let held = Pair { word: \"w\", xs: big(n) }\n    paused(held, n).xs.length + held.xs.length\n})",
+                "println(\"paused in \${paused_in / turns()}\")",
             ],
         )
         .join("\n")
 }
 
-/// What it prints where every way trapped each time: the deferred reads heard, one a trap for each of the five.
+/// What it prints where every way trapped each time: the deferred reads heard, one a trap for each of the seven.
 fn wanted() -> string {
     ["${h.name}: true" for h in HOLDS]
         .concat(["${h.name}, in a closure: true" for h in HOLDS])
-        .concat(["late: true", "made: true", "noted ${5 * 999}"])
+        .concat(["late: true", "made: true", "noted ${7 * 999}"])
+        .concat(["one taken, cancelled: true", "taken and kept, cancelled: true", "paused in 2"])
         .join("\n")
 }
 

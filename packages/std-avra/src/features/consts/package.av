@@ -1,11 +1,14 @@
-//! CONSTS IN A PACKAGE: what a const folds to and the print of the data it lays, and the node of a const's name whose type is
+//! CONSTS IN A PACKAGE: what a const folds to, the print of the data it lays and the unit that lays it, and the node of a const's name whose type is
 //! written nowhere.
+use @std.engine.encoding.{Encoded}
 use @std.engine.hash.{hash}
 use @std.engine.marks.{question}
+use @std.ir.{Slot, StaticBox}
 use @std.syntax.{SyntaxTree}
-use items.{AvraSymbol, statements}
-use features.consts.folds.{AvraFold, folded_of}
-use lowers.{AvraUnit}
+use features.consts.circles.{AvraPackage as CirclesPackage}
+use features.consts.folds.{AvraFold, folded_of, laid_piece}
+use items.{AvraItemKind, AvraSymbol, statements}
+use lowers.{AvraPiece, AvraUnit}
 use package.{AvraDefiner, AvraPackage, defining}
 use settle.{AvraPackage as SettlingPackage}
 
@@ -14,6 +17,34 @@ export fn unwritten_const(t: SyntaxTree, name: string) -> int? {
     [c!.ident()!.at for s in statements(t) for c in [s.decl()?.const_()] if c != null && c!.ty() == null && c!.ident()?.written() == name]
         .first()
 }
+
+/// One row of a map laid as data: its key, and the print of the key and all that stands under it, wherever the row stands.
+@Encoded
+export type AvraDataRow = { key: string, print: int }
+
+/// Each row of the map `boxes` lay, in order; none where they lay no map.
+export fn rows_laid(boxes: List<StaticBox>) -> List<AvraDataRow> {
+    mut prints: List<int> = []
+    for b in boxes { prints.push(hash(boxed_apart(b, prints).saved()).high) }
+    match boxes.last() ?? StaticBox.Slots([]) {
+        .Table(by, keys, values) -> [AvraDataRow {
+            key: k.key_text()!,
+            print: hash(StaticBox.Table(by, [k], [slot_apart(values[i], prints)]).saved()).high,
+        } for i, k in keys],
+        rest -> [],
+    }
+}
+
+/// `b` with each box it names told by its print, so what it is says nothing of where the others stand.
+fn boxed_apart(b: StaticBox, prints: List<int>) -> StaticBox {
+    match b {
+        .Slots(cells) -> StaticBox.Slots(cells.map((c) -> slot_apart(c, prints))),
+        .Table(by, keys, values) -> StaticBox.Table(by, keys, values.map((c) -> slot_apart(c, prints))),
+        .Octets(_) -> b,
+    }
+}
+
+fn slot_apart(c: Slot, prints: List<int>) -> Slot { match c { .Box(at) -> Slot.Box(prints[at]), rest -> c } }
 
 export impl AvraPackage {
     /// What the const `symbol` names, as this package reads it, folds to: the constant its body answers where that is
@@ -24,6 +55,10 @@ export impl AvraPackage {
     /// The print of the data the const `symbol`, as this package reads it, lays for its readers.
     @question
     fn data_print(symbol: AvraSymbol) -> int { hash(self.const_value(symbol)?.saved() ?? "".bytes()).high }
+
+    /// The rows of the map the const `symbol`, as this package reads it, lays for its readers; none where it lays no map.
+    @question
+    fn data_rows(symbol: AvraSymbol) -> List<AvraDataRow> { rows_laid(self.const_value(symbol)?.data()?.boxes ?? []) }
 
     /// How many cells the list holds that the const `symbol`, as this package reads it, lays for its readers; none where it
     /// lays no list.
@@ -37,6 +72,23 @@ export impl AvraPackage {
         if owner.comes_back(d) { return null }
         let u? = owner.const_unit(d, symbol) else { return null }
         folded_of(u) ?? owner.settled_fold(d)
+    }
+
+    /// The definition `d` of this package as a link reads it where it is a const that settles to data laid for every reader: the
+    /// one unit that lays it. None for any other definition.
+    fn settled_piece(d: AvraDefiner) -> AvraPiece? {
+        if d.item.declared.kind != AvraItemKind.Const || self.comes_back(d) { return null }
+        let s = self.const_symbol(d)
+        let u? = self.const_unit(d, s) else { return null }
+        if folded_of(u) != null { return null }
+        let data? = self.settled_fold(d)?.data() else { return null }
+        if data.laid_by == null { null } else { laid_piece(s, data) }
+    }
+
+    /// Whether the const `d` of this package is written out: its unit is its data, and there is nothing to work out.
+    fn written_out(d: AvraDefiner) -> bool {
+        let u? = self.const_unit(d, self.const_symbol(d)) else { return false }
+        folded_of(u) != null
     }
 
     /// The unit `symbol` of the definition `d` of this package.

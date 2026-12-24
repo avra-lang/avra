@@ -1,0 +1,144 @@
+// What a package's C is told by, under the machine's own clang: octets that hold no place and no hour, moved by whatever
+// moves the code, and the files of it that go together.
+use @std.engine.engine.{engine}
+use @std.test.{same}
+use tests.support.{Place, real}
+use way.{CWay}
+
+/// Says where it stands and when it was made, itself and by a header of another directory.
+const TOLD: string = "#include <z.h>\n_Static_assert(sizeof __DATE__ == 1 && sizeof __TIME__ == 1 && sizeof __TIMESTAMP__ == 1, \"an hour\");\nconst char* here(void) { return __FILE__ __DATE__ __TIME__; }\nconst char* there(void) { return THERE; }\n"
+
+/// The digest of what `TOLD` compiles to at a place of the name `name`, over a store of its own.
+fn told_at(name: string) -> string {
+    let p = real(name)
+    p.c("src/c/a.c", TOLD)
+    p.writes("shared/z.h", "#define THERE __FILE__\n")
+    let b = p.built_as(p.way() with { include: ["../shared"] })
+    b.made.first()?.digest() ?? "none: ${b.refusals.length} refused"
+}
+
+/// A place whose C is one file that includes `h.h`, a header that says `says`.
+fn sized(name: string, says: string) -> Place {
+    let p = real(name)
+    p
+        .c(
+            "src/c/a.c",
+            "#include \"h.h\"\n#ifndef N\n#define N 1\n#endif\nint f(int* x, int n) { int s = 0; for (int i = 0; i < n; i++) s += x[i] * H * N; return s; }\n",
+        )
+    p.c("src/c/h.h", says)
+    p
+}
+
+/// The digest of what its one file compiles to, compiled `way`.
+fn made(p: Place, way: CWay) -> string { p.built_as(way).made.first()?.digest() ?? "none" }
+
+/// The print of the part each of `names` stands in, of a package holding the files `files` by their names, in order: a number
+/// for each part, from 0, `-` for a name none defines.
+fn grouped(p: Place, names: List<string>) -> string {
+    let told = prints(p, names)
+    let seen = told.distinct()
+    told.map((x) -> if x == "-" { x } else { "${seen.index_of(x)}" }).join(" ")
+}
+
+/// The print each of `names` is told by; `-` for a name none defines.
+fn prints(p: Place, names: List<string>) -> List<string> {
+    ctx engine = p.engine()
+    let parts? = p.package(p.way()).parts() else { return ["untold"] }
+    names.map((n) -> parts.get(n) ?? "-")
+}
+
+/// A place of two files, `a.c` and `b.c`.
+fn two(name: string, a: string, b: string) -> Place {
+    let p = real(name)
+    p.c("src/c/a.c", a)
+    p.c("src/c/b.c", b)
+    p
+}
+
+const A: string = "int a(int x) { return x + 1; }\n"
+
+const B: string = "int b(int x) { return x + 2; }\n"
+
+spec "c/parts — the octets of an object" {
+    then "are the same in another folder, over another store, and hold no place and no hour" {
+        let one = told_at("octets_one")
+        "${one.length > 20} ${told_at("another/longer/octets_two") == one}" == "true true"
+    }
+    then "a header moves them" {
+        let p = sized("octets_header", "#define H 2\n")
+        let first = made(p, p.way())
+        p.c("src/c/h.h", "#define H 3\n")
+        first != "none" && made(p, p.way()) != first
+    }
+    then "a macro the package defines moves them" {
+        let p = sized("octets_macro", "#define H 2\n")
+        made(p, p.way()) != made(p, p.way() with { defines: ["N=5"] })
+    }
+    then "a flag moves them" {
+        let p = sized("octets_flag", "#define H 2\n")
+        made(p, p.way()) != made(p, p.way() with { size: true })
+    }
+    then "a comment does not" {
+        let p = sized("octets_comment", "#define H 2\n")
+        let first = made(p, p.way())
+        p.c("src/c/h.h", "/* two */\n\n#define H 2\n")
+        made(p, p.way()) == first
+    }
+}
+
+spec "c/parts — the files that go together" {
+    then "two that name nothing of each other are told apart" { same(grouped(two("apart", A, B), ["a", "b", "c"]), "0 1 -") }
+    then "a line of one leaves the other, and moves its own" {
+        let p = two("one_moved", A, B)
+        let first = prints(p, ["a", "b"])
+        p.c("src/c/b.c", "int b(int x) { return x + 3; }\n")
+        let next = prints(p, ["a", "b"])
+        same("${first[0] == next[0]} ${first[1] == next[1]}", "true false")
+    }
+    then "one that calls the other goes with it" {
+        same(
+            grouped(two("called", A, "int a(int x);\nint b(int x) { return a(x); }\n"), ["a", "b"]),
+            "0 0",
+        )
+    }
+    then "two that share a global go together, whichever of them holds it" {
+        same(
+            grouped(
+                two(
+                    "shared",
+                    "int n;\nint a(void) { return n; }\n",
+                    "extern int n;\nvoid b(int x) { n = x; }\n",
+                ),
+                ["a", "b", "n"],
+            ),
+            "0 0 0",
+        )
+    }
+    then "one that asks for the other weakly goes with it" {
+        same(
+            grouped(
+                two(
+                    "weakly",
+                    A,
+                    "extern int a(int x) __attribute__((weak));\nint b(int x) { return a ? a(x) : 0; }\n",
+                ),
+                ["a", "b"],
+            ),
+            "0 0",
+        )
+    }
+    then "two that ask the same of the system are told apart" {
+        same(
+            grouped(
+                two(
+                    "system",
+                    "#include <stdlib.h>\nvoid* a(void) { return malloc(1); }\n",
+                    "#include <stdlib.h>\nvoid* b(void) { return malloc(2); }\n",
+                ),
+                ["a", "b"],
+            ),
+            "0 1",
+        )
+    }
+    then "none is told where a file is refused" { prints(two("refused", A, "int b(\n"), ["a"]) == ["untold"] }
+}

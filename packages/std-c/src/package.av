@@ -3,13 +3,14 @@
 use @std.engine.encoding.{Encoded}
 use @std.engine.files.{EnginePlace, dir_entries, file_octets}
 use @std.engine.marks.{question}
+use @std.graph.{components}
 use @std.hash.{blake3_hex}
 use @std.path.{joined_path}
 use @std.program.saved_derive.{Saved}
 use library.{CLibrary, CLinkage, library_of}
 use object.{CObject, objects_of}
 use refusal.{CRefusal}
-use symbols.{defined_by, twin_among, wanted_by}
+use symbols.{CNames, defined_by, names_shared, twin_among, wanted_by}
 use unit.{CUnit, root_of}
 use way.{CWay}
 
@@ -71,6 +72,29 @@ impl CPackage {
         digest_of([p for i, u in units for p in [u.file.path, made[i]]])
     }
 
+    /// Each name its C defines, and the digest of what the files that go with it compile to. FILES GO TOGETHER where one
+    /// names what another defines, so a global two of them name joins them. An address no object tells of: A FILE THAT KEEPS,
+    /// BETWEEN CALLS, AN ADDRESS ANOTHER FILE FILLED NAMES THAT FILE, by a fn of it it calls or a global of it it reads; one
+    /// that names nothing of it is told apart, and what is read through that address is told by neither. Absent where a file
+    /// is refused, or nothing here reads an object.
+    fn parts() -> Map<string, string>? {
+        let made = self.made()
+        if made.length < self.units().length { return null }
+        mut names: List<CNames> = []
+        for o in made {
+            let n? = names_shared(o.blob(), self.way) else { return null }
+            names.push(n)
+        }
+        let part = joined(names)
+        mut out: Map<string, string> = {}
+        for k in part.distinct() {
+            let files = [i for i in 0..made.length if part[i] == k]
+            let print = digest_of(files.map(made[it].digest()))
+            for i in files { for n in names[i].defined { out.set(n, print) } }
+        }
+        out
+    }
+
     /// The objects that were made.
     fn made() -> List<CObject> { [o for r in self.objects() for o in made_of(r)] }
 
@@ -121,6 +145,22 @@ impl CPackage {
 
 /// The parts as one digest, each folded first, so where one ends and the next begins is part of it.
 fn digest_of(parts: List<string>) -> string { blake3_hex([blake3_hex(p.bytes()) for p in parts].join("").bytes()) }
+
+/// The number of the group each of the objects that share `names` is in: two are in one where a chain of names one defines and
+/// another names leads between them.
+fn joined(names: List<CNames>) -> List<int> {
+    mut home: Map<string, int> = {}
+    for i, n in names { for d in n.defined { if !home.has(d) { home.set(d, i) } } }
+    mut beside: List<List<int>> = names.map((_n) -> [])
+    for i, n in names {
+        for at in n.named.filter_map((m) -> home.get(m)).distinct().filter((at) -> at != i) {
+            beside.set(i, beside[i].concat([at]))
+            beside.set(at, beside[at].concat([i]))
+        }
+    }
+    let group = components([i for i in 0..names.length], (i) -> beside[i])
+    [group.get(i)! for i in 0..names.length]
+}
 
 /// The object a compile made, as a list of none or one.
 fn made_of(r: Result<CObject, CRefusal>) -> List<CObject> { match r { .Ok(o) -> [o], .Err(_) -> [] } }

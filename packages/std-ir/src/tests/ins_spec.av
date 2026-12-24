@@ -1,7 +1,7 @@
 // The instructions: their roles derived, their words stable.
 use @std.test.{same}
-use ins.{Ins, Reg, dst_of_role, reads_reg}
-use ir.{OPERATIONS, Operation, stable_word}
+use ins.{Ins, Reg, Slot, dst_of_role, read_by_row, reads_reg, row_asked, static_table}
+use ir.{MapKeys, OPERATIONS, Operation, stable_word}
 
 spec "ins — roles and words" {
     then "a constant defines its register; equal instructions share a word, different ones do not" {
@@ -38,5 +38,56 @@ spec "ins — stable words, attacked" {
         ]
         let words = all.map((i) -> stable_word(i))
         same("${[w for i, w in words if words.index_of(w) == i].length}", "9")
+    }
+}
+
+spec "a map laid as data, read by its rows" {
+    given "a body that holds its address in one register, and what it does with it" {
+        let r = (i: int) -> Reg { index: i }
+        let asked = [Ins.StaticAddr(r(0), "T"), Ins.CallRt(r(2), "avra_map_slot", [r(0), r(1)])]
+        then "asked for keys, and for the values found, it is read by its rows" {
+            same(
+                "${read_by_row(asked, "T")} ${read_by_row(asked.concat([Ins.CallRt(r(3), "avra_map_value_at", [r(0), r(2)])]), "T")}",
+                "true true",
+            )
+        }
+        then "walked, handed on, answered or asked for as a key, it is read whole" {
+            let whole = [
+                Ins.CallRt(r(3), "avra_map_keys", [r(0)]),
+                Ins.CallRt(r(3), "avra_map_cells", [r(0)]),
+                Ins.CallRt(r(3), "avra_map_slot", [r(4), r(0)]),
+                Ins.Call(r(3), "f", [r(0)]),
+                Ins.RetVal(r(0)),
+            ]
+            same(
+                whole.map((i) -> "${read_by_row(asked.concat([i]), "T")}").join(" "),
+                "false false false false false",
+            )
+        }
+        then "in two registers, each is held to it; data the body never holds is not read so" {
+            let twice = asked
+                .concat([Ins.StaticAddr(r(5), "T"), Ins.CallRt(r(6), "avra_map_keys", [r(5)])])
+            same("${read_by_row(twice, "T")} ${read_by_row(asked, "U")}", "false false")
+        }
+    }
+}
+
+spec "row_asked" {
+    then "names the kind of each map laid as data by the row that asks it for a key, and of no other" {
+        let named = (k: MapKeys) -> row_asked(k.row("avra_map_slot"))
+        same(
+            "${MapKeys.every().all((k) -> named(k) == (if k.static_class() == null { null } else { k }))} ${row_asked("avra_map_has") == null}",
+            "true true",
+        )
+    }
+}
+
+spec "static_table" {
+    then "holds keys of its kind, each once, and none of a kind a map must be built to hold" {
+        let keyed = (by: MapKeys, keys: List<Slot>) -> static_table(by, keys, keys) != null
+        same(
+            "${keyed(MapKeys.Words, [Slot.Int(1), Slot.Int(-1)])} ${keyed(MapKeys.Words, [Slot.Int(1), Slot.Int(1)])} ${keyed(MapKeys.Text, [Slot.Text("a"), Slot.Box(0)])} ${keyed(MapKeys.Cells, [Slot.Int(1)])}",
+            "true false false false",
+        )
     }
 }

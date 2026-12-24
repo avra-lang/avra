@@ -108,6 +108,7 @@ use features.consts.const_patterns.{const_patterns}
 use features.ctxs.lowers.{context_named}
 use features.ctxs.mod.{CONTEXT_SET_ROLE}
 use features.consts.package.{AvraPackage as ConstsPackage, unwritten_const}
+use features.consts.unsettled.{AvraPackage as UnsettledPackage}
 use features.components.default_reads.{AvraPackage as DefaultReadsPackage}
 use features.components.slots.{AvraPackage as SlotsPackage}
 use features.components.{
@@ -203,6 +204,7 @@ use layouts.{LIST, avra_defaulted, avra_seats}
 use names.{AVRA_SCOPING, OWNED, avra_resolved, names_in, names_once}
 use names_apart.{AvraPackage as NamedPackage}
 use run_order.{in_file_order, in_run}
+use settle.{for_consts}
 use walks.{walked}
 use passing.{AvraPackage as PassingPackage}
 use unwinds.{AvraPackage as UnwindsPackage}
@@ -478,13 +480,15 @@ impl AvraPackage {
     fn sources() -> List<AvraSourceFile> { self.with_companions(self.listed()) }
 
     /// The files of the parts `parts` of this package, written and made, in the order its parts are named: what a
-    /// reader standing where it reads those parts reads of it wholesale. The tests a tool's generators reach are read as
-    /// written alone: what is made of them is what the tool makes.
+    /// reader standing where it reads those parts reads of it wholesale.
     @question
-    fn files_in(parts: List<AvraPart>) -> List<AvraSourceFile> {
-        self
-            .with_companions([f for part in parts if !part.reached() for f in self.written_in(part)])
-            .concat([f for part in parts if part.reached() for f in self.written_in(part)])
+    fn files_in(parts: List<AvraPart>) -> List<AvraSourceFile> { self.read_with_made(parts, self.written_in) }
+
+    /// The files `written` says stand in each of the parts `parts`, and what is made of them. The tests a generators' tool
+    /// reaches are read as written alone, what is made of them being what it makes; one that reads consts makes none of it.
+    fn read_with_made(parts: List<AvraPart>, written: fn(AvraPart) -> List<AvraSourceFile>) -> List<AvraSourceFile> {
+        let reached = parts.filter(it.reached()).flat_map(written)
+        self.with_companions(parts.filter(!it.reached()).flat_map(written)).concat(if !reached.is_empty() && for_consts() { self.with_companions(reached) } else { reached })
     }
 
     /// The written files of the part `part` of this package.
@@ -913,7 +917,7 @@ impl AvraPackage {
         let own = read with { faces: read.faces.map(self.site_read).concat(self.expansions_lent(file)), home: self.file_home(file) }
         let from? = file.made_by() else { return own with { faces: own.faces.concat(self.specs_lent(file)) } }
         let taken = self.own_names(file)
-        own with { faces: own.faces.concat(each_once(self.borrowed_written(file, from), taken.has)) }
+        own with { faces: own.faces.concat(each_once(self.borrowed_written(file, from), taken.has)), marks_made: self.marks_made(file.origin(), from) }
     }
 
     /// The faces the file `file` reads as, apart from what an edit inside an item moves.
@@ -1635,11 +1639,7 @@ impl AvraPackage {
     }
 
     /// The written files `written` that stand in the parts `parts`, and what is made of them, as `files_in` tells them.
-    fn among(parts: List<AvraPart>, written: List<AvraSourceFile>) -> List<AvraSourceFile> {
-        self
-            .with_companions([f for part in parts if !part.reached() for f in written if part.holds(f)])
-            .concat([f for part in parts if part.reached() for f in written if part.holds(f)])
-    }
+    fn among(parts: List<AvraPart>, written: List<AvraSourceFile>) -> List<AvraSourceFile> { self.read_with_made(parts, (part) -> written.filter(part.holds)) }
 
     /// How a place's declarations are read where the parts `parts` of this package are: over no file, so what is read of a
     /// place rests on no list of files.
@@ -2173,7 +2173,7 @@ impl AvraPackage {
             .Text(t) -> AvraMarkArg.Said(t),
             .Int(v) -> AvraMarkArg.Int(v),
             .Bool(v) -> AvraMarkArg.Written("${v}"),
-            .Float(_) or .Laid(_, _) or .Held(_) -> a,
+            .Float(_) or .Laid(_, _) or .Held(_, _) -> a,
         }
     }
 
@@ -2446,13 +2446,10 @@ impl AvraPackage {
             let owner = AvraPackage { name: d.package }
             let made = owner.definition(d)
             let p = owner
-                .piece(
-                    d.file,
-                    made.texts,
+                .linked_piece(
+                    d,
                     a.instance,
                     if owner.gathers_linked(d) { self.file(program_path(path)) } else { null },
-                    false,
-                    d.item,
                 )
                 .owed(reaches)
             let _ = owner.resolved(d.file, made, a.instance)

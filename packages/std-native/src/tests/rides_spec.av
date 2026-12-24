@@ -3,7 +3,8 @@
 use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
 use @std.test.{same}
 use memory.{memory}
-use native.{Body, Lowered, SeatMark}
+use native.{Body, Lowered}
+use takes.{taken_name}
 
 fn r(i: int) -> Reg { Reg { index: i } }
 
@@ -34,16 +35,12 @@ fn lent(owner: int, at: int) -> List<Ins> {
 /// A read through the raw pointer `p`.
 fn read(d: int, p: int) -> Ins { Ins.CallRt(r(d), "c_read", [r(p)]) }
 
-/// `b` through the memory pass beside `others`, as what happens to register `owner`: every read through a raw pointer, every count it
-/// takes or gives up, and every call it is handed to.
-fn told(b: Body, owner: int, others: List<Body> = []) -> string {
+/// `b` through the memory pass, as what happens to register `owner`: every read through a raw pointer, every count it takes or
+/// gives up, and the call of `g` it is given to, whose second entry takes its seat.
+fn told(b: Body, owner: int) -> string {
     let l = memory(
-        Lowered {
-            fns: [b].concat(others),
-            entry: body([], [], 0) with { name: "main" },
-            externs: [],
-            statics: [],
-        },
+        Lowered { fns: [b], entry: body([], [], 0) with { name: "main" }, externs: [], statics: [] },
+        (name) -> if name == "g" { [true] } else { [] },
     )
     [said(i, r(owner)) for i in l.fns[0].ins].filter(!it.is_empty()).join(" ")
 }
@@ -54,6 +51,7 @@ fn said(i: Ins, owner: Reg) -> string {
         .Release(rs) -> if rs.contains(owner) { "free" } else { "" },
         .Retain(x) -> if x == owner { "hold" } else { "" },
         .CallRtVoid(callee, args) -> if args.contains(owner) && callee.ends_with("_moved") { "moved" } else { "" },
+        .Call(_, callee, args) -> if args.contains(owner) && callee == taken_name("g") { "given" } else { "" },
         rest -> "",
     }
 }
@@ -219,10 +217,12 @@ spec "rides — attacked" {
             )
         same(told(body([TEXT, BARE, LIST, WORD], ins, 0), 0), "read free")
     }
-    then "an owner is not handed to a seat that consumes it while its pointer is read after" {
-        let g = body([TEXT], [], 1) with { name: "g", marks: [SeatMark { mutable: false, settled: false, consumed: true }] }
-        let ins = lent(0, 1).concat([Ins.Call(r(2), "g", [r(0)]), read(3, 1)])
-        same(told(body([TEXT, BARE, Layout.Void, WORD], ins, 0), 0, [g]), "hold read free")
+    then "an owner is given to a call that takes it where its pointer is read no more, and lent where it is" {
+        let layouts = [TEXT, BARE, Layout.Void, WORD]
+        let call = Ins.Call(r(2), "g", [r(0)])
+        let before = told(body(layouts, lent(0, 1).concat([read(3, 1), call]), 0), 0)
+        let after = told(body(layouts, lent(0, 1).concat([call, read(3, 1)]), 0), 0)
+        same("${before}, ${after}", "read given, read free")
     }
     then "an owner borrowed from a cell takes its own count where the cell is filled anew before the read" {
         let ins = [

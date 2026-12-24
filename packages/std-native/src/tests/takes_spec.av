@@ -1,0 +1,225 @@
+// A fn's second entry takes what it is handed where the body's last read of it hands it to a row that writes in place a box
+// it holds alone; and a call enters there only where it gives a value up, which nothing reads past it, whatever way it ends.
+use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
+use @std.test.{same}
+use memory.{memory}
+use native.{Body, Lowered}
+use takes.{seats_taken, taken_entry}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const RECORD: Layout = Layout.Boxed(BoxKind.Record)
+const WORD: Layout = Layout.Word
+
+/// `ins` as the fn `name` of the seats `seats`, whose registers past them are laid as `made` says.
+fn body(name: string, seats: List<Layout>, made: List<Layout>, ins: List<Ins>) -> Body {
+    Body {
+        name: name,
+        gives: null,
+        ins: [Ins.ScopeEnter(Level.Application)].concat(ins).concat([Ins.ScopeExit(null)]),
+        layouts: seats.concat(made),
+        seats: seats,
+    }
+}
+
+/// The seats a fn of one record takes, its registers past it a word, a record and a word.
+fn taken(ins: List<Ins>) -> string {
+    seats_taken(body("f", [RECORD], [WORD, RECORD, WORD], ins)).map("${it}").join(" ")
+}
+
+const ROOM: Ins = Ins.ConstInt(r(1), 0)
+const OPENED: Ins = Ins.CallRt(r(2), "avra_array_opened", [r(0), r(1)])
+
+spec "the seats a fn takes" {
+    then "are those it updates last" { same(taken([ROOM, OPENED]), "true") }
+    then "are none it reads again after" {
+        same(taken([ROOM, OPENED, Ins.CallRt(r(3), "avra_array_get", [r(0), r(1)])]), "")
+    }
+    then "are none it updates on one way alone, or at each turn" {
+        let some = [ROOM, Ins.IfStart(r(1)), OPENED, Ins.ArmEnd(r(1)), Ins.RegionEnd(r(3), r(1))]
+        let turned = [ROOM, Ins.LoopStart, Ins.LoopCond(r(1)), OPENED, Ins.LoopEnd]
+        same("${taken(some)}|${taken(turned)}", "|")
+    }
+    then "are read of the fn alone, so one that calls itself is read as any other" {
+        same(
+            "${taken([ROOM, Ins.Call(r(2), "f", [r(0)])])}|${taken([ROOM, OPENED, Ins.Call(r(3), "f", [r(2)])])}",
+            "|true",
+        )
+    }
+    then "are none where what it ends with by a trap may read them" {
+        same(
+            taken(
+                [
+                    ROOM,
+                    Ins.Cleanup(1),
+                    Ins.CallRt(r(3), "avra_array_get", [r(0), r(1)]),
+                    Ins.ScopeExit(null),
+                    OPENED,
+                ],
+            ),
+            "",
+        )
+    }
+    then "are none it hands to a row that answers the box as it is, which copies nothing" {
+        same(taken([Ins.CallRt(r(2), "avra_bytes_of_str", [r(0)])]), "")
+    }
+    then "are none of words" { seats_taken(body("f", [WORD], [], [])).is_empty() }
+}
+
+/// The rows and releases of a fn that opens a record it is handed: in its own body, and in its second entry.
+fn entries() -> string {
+    let own = body("f", [RECORD], [WORD, RECORD], [ROOM, OPENED])
+    let l = memory(
+        Lowered {
+            fns: [own, taken_entry(own, seats_taken(own))],
+            entry: own with { name: "main", ins: [], layouts: [], seats: [] },
+            externs: [],
+            statics: [],
+        },
+    )
+    l
+        .fns
+        .map((b) -> "${b.name} of ${b.unit()}: ${b.ins.flat_map(told_row(it)).join(" ")}")
+        .join("; ")
+}
+
+fn told_row(i: Ins) -> List<string> {
+    match i {
+        .CallRt(_, row, _) -> [row],
+        .Release(rs) -> rs.map((s) -> "release ${s.index}"),
+        rest -> [],
+    }
+}
+
+spec "a fn that updates what it is handed" {
+    then "copies it in its own body, and writes it where it stands in its second entry, which is the same unit" {
+        same(
+            entries(),
+            "f of f: avra_array_opened release 2; f~taken of f: avra_array_opened_reusing release 2",
+        )
+    }
+}
+
+/// What a caller of `g` and `two`, whose second entries take each seat, does with counts: a count, a cell left empty, a release;
+/// and which entry it calls.
+fn told(seats: List<Layout>, made: List<Layout>, ins: List<Ins>) -> string {
+    let caller = body("f", seats, made, ins)
+    let l = memory(
+        Lowered {
+            fns: [caller],
+            entry: caller with { name: "main", ins: [], layouts: [], seats: [] },
+            externs: [],
+            statics: [],
+        },
+        (name) -> match name { "g" -> [true], "two" -> [true, true], _ -> [] },
+    )
+    l.fns[0].ins.flat_map(word(it)).join(" ")
+}
+
+fn word(i: Ins) -> List<string> {
+    match i {
+        .Retain(_) -> ["count"],
+        .Release(rs) -> rs.map((_r) -> "release"),
+        .CallRtVoid("avra_cell_forget", _) -> ["empty"],
+        .CallRtVoid("avra_cell_release", _) -> ["release"],
+        .Call(_, name, _) -> [name],
+        rest -> [],
+    }
+}
+
+const MADE: Ins = Ins.CallRt(r(0), "avra_array_sized", [])
+
+/// A record in a cell, `between`, the call that is handed it and its answer put in the cell.
+fn from_cell(before: List<Ins>, between: List<Ins>, args: List<Reg>) -> string {
+    told(
+        [],
+        [RECORD, RECORD, RECORD, RECORD, RECORD, WORD],
+        [MADE, Ins.Alloca(r(1)), Ins.Store(r(1), r(0))]
+            .concat(before)
+            .concat([Ins.Load(r(2), r(1))])
+            .concat(between)
+            .concat([Ins.Call(r(3), "g", args), Ins.Store(r(1), r(3))]),
+    )
+}
+
+spec "a value handed to a seat that takes it" {
+    then "goes uncounted where it ends at the call" {
+        same(told([], [RECORD, Layout.Void], [MADE, Ins.Call(r(1), "g", [r(0)])]), "g~taken")
+    }
+    then "is lent to the fn itself, uncounted, where it is read after" {
+        let read = Ins.CallRt(r(3), "avra_array_get", [r(0), r(2)])
+        same(
+            told(
+                [],
+                [RECORD, Layout.Void, WORD, WORD],
+                [MADE, Ins.ConstInt(r(2), 0), Ins.Call(r(1), "g", [r(0)]), read],
+            ),
+            "g release",
+        )
+    }
+    then "is lent on where the caller was lent it" {
+        same(told([RECORD], [Layout.Void], [Ins.Call(r(1), "g", [r(0)])]), "g")
+    }
+    then "is lent to two seats of one call" {
+        same(
+            told([], [RECORD, Layout.Void], [MADE, Ins.Call(r(1), "two", [r(0), r(0)])]),
+            "two release",
+        )
+    }
+    then "is lent where its place is the caller's own frame, whatever else the call is given" {
+        let made = Ins.CallRt(r(1), "avra_array_sized", [])
+        same(
+            told(
+                [],
+                [RECORD, RECORD, Layout.Void],
+                [Ins.FrameBox(r(0), 2), made, Ins.Call(r(2), "two", [r(0), r(1)])],
+            ),
+            "two release release",
+        )
+    }
+    then "is given beside one that is kept, which is counted" {
+        same(
+            told(
+                [RECORD],
+                [RECORD, Layout.Void],
+                [Ins.CallRt(r(1), "avra_array_sized", []), Ins.Call(r(2), "two", [r(0), r(1)])],
+            ),
+            "count two~taken",
+        )
+    }
+    then "is lent to a fn with no second entry" {
+        same(told([], [RECORD, Layout.Void], [MADE, Ins.Call(r(1), "h", [r(0)])]), "h release")
+    }
+    then "leaves its cell empty where the answer fills it" {
+        same(from_cell([], [], [r(2)]), "release empty g~taken release release")
+    }
+    then "leaves its cell empty at each turn, whatever reads the cell once the turns are done" {
+        let turned = [
+            MADE,
+            Ins.Alloca(r(1)),
+            Ins.Store(r(1), r(0)),
+            Ins.ConstBool(r(5), true),
+            Ins.LoopStart,
+            Ins.LoopCond(r(5)),
+            Ins.ScopeEnter(Level.Application),
+            Ins.Load(r(2), r(1)),
+            Ins.Call(r(3), "g", [r(2)]),
+            Ins.Store(r(1), r(3)),
+            Ins.ScopeExit(null),
+            Ins.LoopEnd,
+            Ins.Load(r(4), r(1)),
+            Ins.CallRt(r(6), "avra_slot_get", [r(4), r(5)]),
+        ]
+        same(
+            told([], [RECORD, RECORD, RECORD, RECORD, RECORD, WORD, WORD], turned),
+            "release empty g~taken release release",
+        )
+    }
+    then "is lent where another reads the same cell at the call" {
+        same(from_cell([], [Ins.Load(r(4), r(1))], [r(2), r(4)]), "release g release release")
+    }
+    then "is lent where what the frame ends with reads the cell" {
+        let ending = [Ins.Cleanup(1), Ins.Load(r(4), r(1)), Ins.ScopeExit(null)]
+        same(from_cell(ending, [], [r(2)]), "release g release release")
+    }
+}

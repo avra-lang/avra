@@ -1,5 +1,6 @@
 //! A CONST SETTLED WHILE THE PROGRAM IS BUILT. A const that reads the program's own declarations has no value once the
-//! program runs: what answers it is the compiler. So its value is worked out by the build — by one tool that holds every such
+//! program runs: what answers it is the compiler. One marked `@settled` is a value no run is to work out again. So the value
+//! of either is worked out by the build — by one tool that holds every such
 //! const of the program — written as text, read back, and laid down as the binary's own data. Its answer is kept under the
 //! code it reaches and the types it may ask for, so an edit to neither runs nothing: a demand-driven memo cut off early
 //! (Hammer et al., Adapton, PLDI 2014), keyed by a Merkle hash of the code reached, as Unison and Nix key theirs.
@@ -23,7 +24,7 @@ use lifts.{AvraLift}
 use features.consts.lookups.{AvraPackage as LookupPackage}
 use features.consts.package.{AvraPackage as ConstsPackage}
 use features.consts.read.{const_literal, meta_read}
-use features.consts.voices.{const_stopped, const_unbuilt, const_unlaid, const_worldly}
+use features.consts.unsettled.{AvraConstUnsettled, AvraPackage as UnsettledPackage, AvraSettled}
 use features.ctxs.parks.{rows_called}
 use homes.{AvraPackage as HomedPackage}
 use items.{
@@ -31,24 +32,17 @@ use items.{
     AvraItemKind,
     AvraSourceFile,
     AvraSymbol,
-    AvraVoice,
     AvraHome,
     META,
     avra_home_of,
 }
 use meta_value.{AvraMetaGap, AvraMetaValue}
-use package.{
-    AvraDefiner,
-    AvraItemName,
-    AvraPackage,
-    AvraPart,
-    AvraPlacedSaid,
-    defining,
-    part_of,
-    parts_at,
-}
+use package.{AvraDefiner, AvraItemName, AvraPackage, AvraPart, defining, part_of, parts_at}
 use walks.{walked, way_to}
 use written.{AvraWriting}
+
+/// The mark of a const worked out while the program is built.
+const SETTLED: string = "settled"
 
 /// `@std.meta`'s fn that answers a type by the module declaring it.
 const TYPE_DECLARED: string = "type_declared"
@@ -58,7 +52,7 @@ export const SETTLING: string = "AVRA_SETTLING"
 
 /// Whether this build is of a tool that reads consts.
 @input
-fn for_consts() -> bool { env(SETTLING) != null }
+export fn for_consts() -> bool { env(SETTLING) != null }
 
 /// What a definition names: whether it calls a row that reads the program's declarations, whether it makes a call whose fn
 /// its own text does not say — a trait's method, by a `dyn` value or a type parameter — and each definition it names, called
@@ -74,36 +68,6 @@ type AvraWaiting = { of: AvraDefiner, reads: List<AvraDefiner> }
 @Encoded
 export type AvraConstReach = { looks: bool, world: List<string> }
 
-/// How a const that reads a declaration settled.
-@Encoded
-export enum AvraSettled {
-    To(fold: AvraFold)
-    /// Nothing here runs it, or only the program that links it says what it does.
-    Unrun
-    /// A part of its value is no data.
-    Unlaid(gap: AvraMetaGap)
-    /// Working it out comes to the world, by the fns named: C's last.
-    Worldly(way: List<string>)
-    /// The run that worked it out stopped.
-    Stopped(said: string)
-    /// The tool that reads it is refused for its source, the program's own.
-    Unbuilt(said: string)
-}
-
-impl AvraSettled {
-    /// Whether a const that settled so is refused: it asks for a value to lay down and has none.
-    fn fails() -> bool {
-        match self {
-            .To(_) or .Unrun -> false,
-            .Unlaid(_) or .Worldly(_) or .Stopped(_) or .Unbuilt(_) -> true,
-        }
-    }
-}
-
-/// A const with no value to lay down, and how it settled.
-@Encoded
-export type AvraConstUnsettled = { at: AvraDefiner, how: AvraSettled }
-
 /// The ask that reads a const, or the part of its value that is no data.
 @Encoded
 export enum AvraSettleAsked {
@@ -117,17 +81,17 @@ impl AvraSettleAsked {
 }
 
 export impl AvraPackage {
-    /// What the const `d` of this package folds to where its own body is no constant: its settled value where it reads a
-    /// declaration of the program; none for any other, which runs as the program starts.
+    /// What the const `d` of this package folds to where its own body is no constant: its settled value where the build works
+    /// it out; none for any other, which is worked out where the program first reads it.
     fn settled_fold(d: AvraDefiner) -> AvraFold? {
-        if for_consts() || !self.looks_up(d) { return null }
+        if for_consts() || !self.built(d) { return null }
         match self.settled(d) {
             .To(fold) -> fold,
-            .Unrun or .Unlaid(_) or .Worldly(_) or .Stopped(_) or .Unbuilt(_) -> null,
+            .Unrun or .Barred(_) or .Unlaid(_) or .Worldly(_) or .Stopped(_) or .Unbuilt(_) -> null,
         }
     }
 
-    /// Each const of this package that reads a declaration and has no value to lay down: one answer, which a check with
+    /// Each const of this package the build works out that has no value to lay down: one answer, which a check with
     /// nothing moved reads whole and asks no file and no const of.
     @question
     fn consts_unsettled() -> List<AvraConstUnsettled> { self.unsettled([d for f in self.sources() for d in self.consts_of(f)]) }
@@ -137,35 +101,11 @@ export impl AvraPackage {
         [AvraConstUnsettled { at: d, how: how } for d in consts for how in [self.const_unsettled(d)] if how.fails()]
     }
 
-    /// Each of `consts` said where it is declared. Those whose tool is refused for one mistake are said once, at the first of
-    /// them, and only where nothing says that mistake.
-    fn unsettled_placed(consts: List<AvraConstUnsettled>) -> List<AvraPlacedSaid> {
-        let placed = (d: AvraDefiner, v: AvraVoice) -> AvraPlacedSaid {
-            file: d.in_package(),
-            voice: v,
-            span: self.item_span(d.file, self.item_names(d.file).index_of(d.item)),
-        }
-        let named = (d: AvraDefiner) -> d.item.declared.name ?? ""
-        mut unbuilt: Map<string, List<AvraDefiner>> = {}
-        mut said: List<AvraPlacedSaid> = []
-        for c in consts {
-            let d = c.at
-            match c.how {
-                .Unlaid(g) -> said.push(placed(d, const_unlaid(named(d), g.at, g.want)))
-                .Worldly(way) -> said.push(placed(d, const_worldly(named(d), way)))
-                .Stopped(why) -> said.push(placed(d, const_stopped(named(d), why)))
-                .Unbuilt(why) -> unbuilt.set(why, (unbuilt.get(why) ?? []).concat([d]))
-                .To(_) or .Unrun -> {}
-            }
-        }
-        said.concat([placed(ds[0], const_unbuilt(ds.map(named), why)) for why, ds in unbuilt])
-    }
-
-    /// How the const `d` of this package, whose working out asks for a declaration, has no value to lay down; `Unrun` for any
+    /// How the const `d` of this package, which the build works out, has no value to lay down; `Unrun` for any
     /// other, and where nothing here worked it out.
     @question
     fn const_unsettled(d: AvraDefiner) -> AvraSettled {
-        if for_consts() || !self.looks_up(d) || self.const_fold(self.const_symbol(d)) != null { AvraSettled.Unrun } else { self.settled(d) }
+        if for_consts() || !self.built(d) || self.const_fold(self.const_symbol(d)) != null { AvraSettled.Unrun } else { self.settled(d) }
     }
 
     /// Each const the names `names` read in the file `file` are, folded: one that settles is settled here, once, before the
@@ -181,6 +121,15 @@ export impl AvraPackage {
     fn symbol_in(file: AvraSourceFile, n: string) -> AvraSymbol {
         let h = self.head_in(file, n)
         AvraSymbol { head: h, package: avra_home_of(h)?.package }
+    }
+
+    /// Whether the build works the const `d` of this package out: it is marked so, or reads a declaration of the program.
+    fn built(d: AvraDefiner) -> bool { self.marked_settled(d) || self.looks_up(d) }
+
+    /// Whether the const `d` of this package is marked `@settled`: its writer asks for its value in the binary.
+    fn marked_settled(d: AvraDefiner) -> bool {
+        let s? = self.file_faces(d.file).marked(SETTLED) else { return false }
+        s.faces.any((f) -> f.declared == d.item.declared && s.wears(f.marks, SETTLED))
     }
 
     /// Whether the definition `d` of this package reads a declaration of the program, itself or through what it names: a row
@@ -243,13 +192,13 @@ export impl AvraPackage {
             !reached.any((at) -> at.package == META && at.item.declared.name == TYPE_DECLARED)
     }
 
-    /// The consts of the part `part` of this package that read a declaration, in the waves they are worked out in: those that
+    /// The consts of the part `part` of this package the build works out, in the waves they are worked out in: those that
     /// read no other of them, then those that read only what a wave before holds. One run of the tool works a wave out, so a
     /// part takes as many as its longest line of consts, each reading the next. One that comes back to itself, or may by a
     /// method a value chooses, is in none.
     @question
     fn settle_waves(part: AvraPart) -> List<List<AvraDefiner>> {
-        let consts = self.consts_looking(part)
+        let consts = self.consts_built(part)
         if consts.length < 2 { return [consts] }
         mut left = consts.map((d) -> AvraWaiting { of: d, reads: self.read_beneath(d, part) })
         mut waves: List<List<AvraDefiner>> = []
@@ -263,8 +212,10 @@ export impl AvraPackage {
         waves
     }
 
-    /// The consts of the part `part` of this package that read a declaration, in the order they stand.
-    fn consts_looking(part: AvraPart) -> List<AvraDefiner> { [d for f in self.written_in(part) for d in self.consts_of(f) if self.looks_up(d)] }
+    /// The consts the written files of the part `part` of this package declare that the build works out, in the order they
+    /// stand. One a generator makes is asked alone where it is read: which there are is known once the generators have run,
+    /// and one of those may read a const of these.
+    fn consts_built(part: AvraPart) -> List<AvraDefiner> { [d for f in self.written_in(part) for d in self.consts_of(f) if self.built(d)] }
 
     /// WHAT THE ONE TOOL OF A PROGRAM'S CONSTS HOLDS: the asks of every const its part `part` reads, of this package and each
     /// it reaches — of its tests, this one's alone. Told from what is written and typed, never from what a const folds to, so
@@ -275,11 +226,17 @@ export impl AvraPackage {
             .Package -> self.reached_written([part]),
             .Tests or .Reached(_) -> [self.name],
         }
-        [a for n in packages for p in [AvraPackage { name: n }] for d in p.consts_looking(part) if p.workable(d) && p.unmistaken(d) for a in p.asks_held(d)]
+        [a for n in packages for p in [AvraPackage { name: n }] for d in p.consts_built(part) if p.workable(d) && p.unmistaken(d) for a in p.asks_held(d)]
     }
 
-    /// The asks the tool of the const `d` of this package holds: its value, where that is data, and what it looks up.
-    fn asks_held(d: AvraDefiner) -> List<AvraGeneratorAsk> { self.settle_ask(d).asked().concat([self.looking_ask(d)]) }
+    /// The asks the tool of the const `d` of this package holds: its value, where that is data, and what it looks up where
+    /// that alone says the build works it out.
+    fn asks_held(d: AvraDefiner) -> List<AvraGeneratorAsk> {
+        self
+            .settle_ask(d)
+            .asked()
+            .concat(if self.marked_settled(d) { [] } else { [self.looking_ask(d)] })
+    }
 
     /// Whether typing refuses nothing of the const `d` of this package nor of what it names, however far: a tool that held
     /// one it refuses would be refused for every other.
@@ -325,18 +282,18 @@ export impl AvraPackage {
         walked(from, own).keys().filter(it.item.declared.kind == AvraItemKind.Const)
     }
 
-    /// How the const `d` of this package, which reads a declaration, settles: worked out with every other such const of its
-    /// wave, by one tool.
+    /// How the const `d` of this package, which the build works out, settles: with every other such const of its wave, by one
+    /// tool.
     @question
     fn settled(d: AvraDefiner) -> AvraSettled {
-        if !self.settles(d) { return AvraSettled.Unrun }
+        if !self.settles(d) { return self.kept_from(d) }
         let reach = self.beneath_const(d)
-        if !reach.looks { return AvraSettled.Unrun }
+        if !reach.looks && !self.marked_settled(d) { return AvraSettled.Unrun }
         if !reach.world.is_empty() { return AvraSettled.Worldly(reach.world) }
         let how = self.worked_out(d)
         match how {
-            .To(_) or .Unrun or .Worldly(_) or .Unbuilt(_) -> how,
-            .Unlaid(_) or .Stopped(_) -> if self.asks_declared(d) { how } else { AvraSettled.Unrun },
+            .To(_) or .Unrun or .Barred(_) or .Worldly(_) or .Unbuilt(_) -> how,
+            .Unlaid(_) or .Stopped(_) -> if self.marked_settled(d) || self.asks_declared(d) { how } else { AvraSettled.Unrun },
         }
     }
 
@@ -351,8 +308,11 @@ export impl AvraPackage {
         if units.is_empty() { return AvraConstReach { looks: false, world: [] } }
         let c = units
             .map(
-                (u) -> AvraPackage { name: u.definer.package }.rows_met(u.definer, u.instance)[u
-                    .place],
+                (u) -> if u.settled {
+                    AvraConstReach { looks: false, world: [] }
+                } else {
+                    AvraPackage { name: u.definer.package }.rows_met(u.definer, u.instance)[u.place]
+                },
             )
         let way = way_to(0, (i) -> units[i].names, (i) -> !c[i].world.is_empty())
         AvraConstReach {
@@ -446,22 +406,28 @@ export impl AvraPackage {
         }
     }
 
-    /// Whether the const `d` of this package reads a declaration, and what it does is told with no program to link it.
-    fn settles(d: AvraDefiner) -> bool { self.looks_up(d) && self.workable(d) && self.code_beneath(self.const_symbol(d)) != null }
+    /// Whether the build works the const `d` of this package out, which is not written out already, and what it does is told
+    /// with no program to link it.
+    fn settles(d: AvraDefiner) -> bool {
+        self.built(d) &&
+            self.workable(d) &&
+            !self.written_out(d) &&
+            self.code_beneath(self.const_symbol(d)) != null
+    }
 
-    /// Whether a run works the const `d` of this package out: it settles, its code comes to a declaration, and to nothing of
-    /// the world.
+    /// Whether a run works the const `d` of this package out: it settles, is marked so or its code comes to a declaration, and
+    /// comes to nothing of the world.
     fn runs(d: AvraDefiner) -> bool {
         if !self.settles(d) { return false }
         let reach = self.beneath_const(d)
-        reach.looks && reach.world.is_empty()
+        (reach.looks || self.marked_settled(d)) && reach.world.is_empty()
     }
 
     /// The ask of each const of the wave `wave` of the part `part` of this package that settles, in the order they stand:
     /// what it looks up, where its value is no data to lay down.
     @question
     fn settle_asks(part: AvraPart, wave: int) -> List<AvraGeneratorAsk> {
-        [a for d in self.settle_waves(part)[wave] if self.runs(d) for a in [self.settle_ask(d).asked().first() ?? self.looking_ask(d)]]
+        [a for d in self.settle_waves(part)[wave] if self.runs(d) for a in self.asks_held(d).take(1)]
     }
 
     /// They and what each reads before its tool runs, as one print.
@@ -478,8 +444,19 @@ export impl AvraPackage {
         )
     }
 
-    /// Each const the file `file` of this package declares that may look up a declaration, as a definition.
-    fn consts_of(file: AvraSourceFile) -> List<AvraDefiner> { self.values_asked(file).filter(it.item.declared.kind == AvraItemKind.Const) }
+    /// Each const the file `file` of this package declares that may look up a declaration, as a definition, and each it marks
+    /// `@settled`.
+    fn consts_of(file: AvraSourceFile) -> List<AvraDefiner> {
+        let asked = self.values_asked(file).filter(it.item.declared.kind == AvraItemKind.Const)
+        asked.concat(self.consts_marked(file).filter((d) -> !asked.contains(d)))
+    }
+
+    /// Each const the file `file` of this package marks `@settled`, as a definition: none of literals alone, which is data as
+    /// it is written.
+    fn consts_marked(file: AvraSourceFile) -> List<AvraDefiner> {
+        if !self.file_faces(file).wears(SETTLED) { return [] }
+        [d for n in self.item_names(file) if n.declared.kind == AvraItemKind.Const for d in [AvraDefiner { package: self.name, file: file, item: n }] if self.marked_settled(d) && self.values_of_at(file, n) != null]
+    }
 
     /// The ask that reads the const `d` of this package; the part of its value that is no data, where one is not.
     @question
@@ -497,7 +474,7 @@ export impl AvraPackage {
             package: self.name,
             name: d.item.declared.name ?? "",
             site: "",
-            module: self.taken_from(avra_home_of(lift.of.head!)!).path,
+            module: self.module_words(d.file),
             call: AvraGeneratorCall.Named,
             lift: lift,
             home: self.declared_home(d.file),

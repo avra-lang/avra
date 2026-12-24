@@ -8,6 +8,7 @@ use @std.test.{same}
 use features.annotations.{keys_named}
 use features.annotations.generated.{AvraGeneratorAsk, AvraGenerated, AvraMade, AvraTemplateRun, generating, per_ask}
 use features.annotations.hygiene.{AvraRespelled}
+use items.{AvraModulePath, AvraSourceFile}
 use package.{AvraPackage, AvraSources}
 
 /// `@std.meta` as a generator reads it: a directive declares.
@@ -126,6 +127,57 @@ spec "hygiene — a name a quote writes reads where the quote was written" {
             "",
         )
     }
+}
+
+/// Whether the mark `@settled` a template writes over the const it declares is `@std/meta`'s, where the template's file takes
+/// `settled` by `taken` and another file of the generator's module keeps a fn of that name.
+fn mark_read(taken: string) -> bool {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let made = "@settled\nconst K: int = 1"
+    ctx generating = per_ask(
+        (_a) -> AvraGenerated
+            .Made(
+                [
+                    AvraMade {
+                        text: made,
+                        runs: [AvraTemplateRun { from: 0, to: made.length, home: "@q.g/src/g.av" }],
+                    },
+                ],
+            ),
+    )
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@std.meta").at("src/meta.av"),
+            HYGIENE_META +
+                "\nexport type Named = { name: string }\n\nexport fn settled(_c: Named) {}\n",
+        )
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("@q.g").at("src/g.av"),
+            "use @std.meta.{Directive, Type}\n${taken}\nexport fn gs(t: Type) -> Directive { Directive { name: t.name } }\n",
+        )
+    ctx.engine
+        .buffered(EnginePlace.Package("@q.g").at("src/kept.av"), "fn settled(n: int) -> int { n }\n")
+    ctx.engine
+        .buffered(
+            EnginePlace.Package("app").at("src/t.av"),
+            "use @q.g.{gs}\n\n@gs\nexport type T = { k: int }\n",
+        )
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@q.g" }
+        .list(AvraSources { root: "src", paths: ["src/g.av", "src/kept.av"] })
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/t.av"] })
+    let s = app
+        .placed(AvraSourceFile.Made("src/t.av", AvraModulePath { package: "@q.g", path: [] }))
+    s.faces.any((x) -> s.wears(x.marks, "settled"))
+}
+
+spec "hygiene — a mark a quote writes is read where the quote was written" {
+    then "it is the language's where its file takes it from `@std/meta`, whatever another file of its module keeps by that name" {
+        same("${mark_read("use @std.meta.{settled}\n")}", "true")
+    }
+    then "it is no mark of the language's where its file reads a fn of its own module by it" { same("${mark_read("")}", "false") }
 }
 
 /// Two keys, as a companion of two templates' homes respells them: each the start of a longer name a person may write.

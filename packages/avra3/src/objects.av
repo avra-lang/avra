@@ -18,7 +18,7 @@ use @std.engine.drafts.{draft_of}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{in_force, not_kept}
 use @std.engine.hash.{EngineHash, hash, hash_of_words}
-use @std.engine.ran.{C_UNIT, units_laid, units_of}
+use @std.engine.ran.{C_UNIT, row_unit, units_laid, units_of}
 use @std.engine.unit_list.{EngineUnitBlobs, EngineUnitChunk, EngineUnitList, EngineUnits, NO_UNITS}
 use @std.engine.marks.{input, question, together, whole}
 use @std.engine.sums.{summed}
@@ -28,25 +28,26 @@ use @std.link.{LinkKind}
 use @std.link.units.{LinkUnit, LinkedUnits}
 use @std.native.{
     Body,
-    CodeReached,
     Lowered,
     Owned,
-    codes_handed,
     emit_bitcode,
     emit_index,
     emitter,
     loops_laid_in,
     loops_viewed,
     memory,
+    none_taken,
     object_of_bitcode,
     probed,
     ran_told,
     redundancy_rows,
     still_of,
+    taken_entry,
     writes_no_cell,
 }
 use @std.path.{joined_path}
 use @std.process.at_once.{cores_at_once}
+use carried.{CARRIED_SIZE, carried_by}
 use full.{ended_where_full}
 use quiet.{
     NotingChange,
@@ -57,6 +58,7 @@ use quiet.{
     reached_in,
     steps_aside,
 }
+use seconds.{GivenFn, given_in, seconds_beside, takes_beside, unit_takes}
 
 /// WHAT AN OBJECT IS MADE FOR: the image it goes into, and what each body does beside its own code. An argument of every
 /// question that makes one, so no two kinds share an object.
@@ -111,7 +113,18 @@ impl UnitObject {
 /// (quiet.av) — the fns of a package's C it calls, which no quiet body does, the consts whose data that code reads by name,
 /// and the names of the data it lays for others.
 @Encoded
-export type UnitMade = { name: string, object: UnitObject, print: int, calls: List<string>, reads: List<AvraSymbol>, lays: List<string> }
+export type UnitMade = {
+    name: string,
+    object: UnitObject,
+    print: int,
+    calls: List<string>,
+    reads: List<AvraSymbol>,
+    lays: List<string>,
+    /// It, where the data it lays is a map: each row of that is a unit too.
+    rows_of: AvraSymbol? = null,
+    /// The fns whose second entry its module calls, said by the first of the units one object is of.
+    gives: List<GivenFn> = [],
+}
 
 impl UnitMade {
     /// It as a link reads it.
@@ -147,13 +160,13 @@ fn unit_at_spot(spot: AvraUnitSpot, at: AvraUnitAt) -> ProgramUnit { ProgramUnit
 type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: bool, rides: bool, changes: NotingChange? }
 
 /// A unit's code, each code hash it asks called by name; where each unit it names is; and the hashes it calls.
-type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt>, hashes: List<string> }
+export type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt>, hashes: List<string> }
 
 /// A small body a unit carries: the unit it is, and its code.
-type CarriedUnit = { by: ProgramUnit, code: UnitCode }
+export type CarriedUnit = { by: ProgramUnit, code: UnitCode }
 
-/// A unit as its module holds it: its code, each small body it carries, and the face of every other those name.
-type UnitWhole = { own: UnitCode, carried: List<CarriedUnit>, faces: List<UnitFace> }
+/// A unit as its module holds it: which it is, its code, each small body it carries, and the face of every other those name.
+export type UnitWhole = { by: ProgramUnit, own: UnitCode, carried: List<CarriedUnit>, faces: List<UnitFace> }
 
 impl ProgramUnit {
     /// The unit `at` of the same program.
@@ -264,7 +277,7 @@ impl ProgramUnit {
                 faces.set(n, face)
             }
         }
-        UnitWhole { own: own, carried: carried, faces: faces.values() }
+        UnitWhole { by: self, own: own, carried: carried, faces: faces.values() }
     }
 
     /// The word of its code `body_print` answers, at the first spot in turn it answers at; none where it hears more than each names.
@@ -310,7 +323,7 @@ type NamedUnit = { name: string, at: AvraUnitAt }
 /// What `u` is to its callers; none where it hears what its spot does not name. One whose loops check the tick is the same
 /// to them with a scheduler and without, but where the check is all that writes or that makes it too large to ride along.
 @question
-fn unit_face(u: ProgramUnit) -> UnitFace? {
+export fn unit_face(u: ProgramUnit) -> UnitFace? {
     let unit? = u.alone() else { return u.face_either() }
     face_of(unit)
 }
@@ -415,7 +428,7 @@ fn rows_linked(package: string, entry: string, home: AvraPackageFile, kind: Obje
 fn rows_of(units: List<UnitMade>, home: string, package: string, entry: string) -> List<UnitRow> {
     let hosts = if units.all(it.calls.is_empty()) { {} } else { AvraPackage { name: package }.host_fns(parts_at(entry)) }
     units
-        .map(
+        .flat_map(
             (u) -> {
                 let beneath = c_beneath(home, u.calls, hosts)
                     .concat(
@@ -423,9 +436,21 @@ fn rows_of(units: List<UnitMade>, home: string, package: string, entry: string) 
                             .reads
                             .map((s) -> "${AvraPackage { name: s.package ?? home }.data_print(s)}"),
                     )
-                UnitRow { key: u.name, print: if beneath.is_empty() { u.print } else { hash("${u.print} ${beneath.join(" ")}".bytes()).high } }
+                let own = UnitRow {
+                    key: u.name,
+                    print: if beneath.is_empty() { u.print } else { hash("${u.print} ${beneath.join(" ")}".bytes()).high },
+                }
+                [own].concat(table_rows(u, home))
             },
         )
+}
+
+/// The unit each row is of the map `u`, of the package `home`, lays; none where it lays none.
+fn table_rows(u: UnitMade, home: string) -> List<UnitRow> {
+    let laid? = u.rows_of else { return [] }
+    AvraPackage { name: laid.package ?? home }
+        .data_rows(laid)
+        .map((r) -> UnitRow { key: row_unit(laid.spelled(), r.key), print: r.print })
 }
 
 /// The objects of the files `homes` of that program worked out at once: at each spot its units are asked at in turn, of a
@@ -479,7 +504,7 @@ fn owed_across(modules: List<List<ProgramUnit>>, kind: ObjectKind, cores: int) {
 }
 
 /// How many owed objects at most the asking process makes itself.
-const LEFT_MOST: int = 2
+export const LEFT_MOST: int = 2
 
 /// Past how many owed objects none is weighed: there is work for every core.
 const WEIGHED_MOST: int = 32
@@ -516,6 +541,7 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
         if level(kind) == 0 { {} } else { cells_read(places.map((i) -> units[i]), held) },
     )
     // a process drafts one module at a time, so each unit's own is gone before the module's is written
+    let gives = given_in(m, held)
     let alone = places.length == 1 && m.carried.is_empty() && level(kind) == 0
     let prints = if alone || !kind.noted { null } else { [(body_print(units[i])?)! for i in places] }
     let together = bitcode_of(m)?
@@ -536,6 +562,8 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
                         .concat(laid.flat_map(it.reads))
                         .distinct_by(it.spelled()),
                     lays: unit.lays(),
+                    rows_of: if unit.lays_table() { unit.symbol } else { null },
+                    gives: if k == 0 { gives } else { [] },
                 },
             )
     }
@@ -543,7 +571,7 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
 }
 
 /// How many cells the list holds that each const lays whose data `units`, as `held` has their code, read by name, by the const.
-fn cells_read(units: List<ProgramUnit>, held: List<UnitWhole>) -> Map<string, int> {
+export fn cells_read(units: List<ProgramUnit>, held: List<UnitWhole>) -> Map<string, int> {
     mut out: Map<string, int> = {}
     for i, w in held {
         for s in units[i]
@@ -560,7 +588,7 @@ fn cells_read(units: List<ProgramUnit>, held: List<UnitWhole>) -> Map<string, in
 
 /// THE QUIET BODIES A MODULE OF `units` CARRIES, by name, each with the word of its code; one whose code no word is told of
 /// notes itself, and so does what it calls.
-fn quiet_prints(units: List<UnitWhole>, kind: ObjectKind) -> Result<
+export fn quiet_prints(units: List<UnitWhole>, kind: ObjectKind) -> Result<
     Map<string, CarriedPrint>,
     string,
 > {
@@ -570,7 +598,7 @@ fn quiet_prints(units: List<UnitWhole>, kind: ObjectKind) -> Result<
 /// The bodies an optimized module of `units` may lay into a loop: those it carries that are `quiet`, and of its own units each
 /// that another carries, where a copy of it would be quiet; that one notes itself still where it is called, and so does a
 /// closure's code where it is called through its box.
-fn small_prints(units: List<UnitWhole>, quiet: Map<string, CarriedPrint>, kind: ObjectKind) -> Result<
+export fn small_prints(units: List<UnitWhole>, quiet: Map<string, CarriedPrint>, kind: ObjectKind) -> Result<
     Map<string, CarriedPrint>,
     string,
 > {
@@ -656,7 +684,7 @@ fn quiet_among(
 }
 
 /// A quiet body, the word of its code, and the consts whose data it reads by name.
-type CarriedPrint = { unit: AvraUnit, print: int, reads: List<AvraSymbol> }
+export type CarriedPrint = { unit: AvraUnit, print: int, reads: List<AvraSymbol> }
 
 /// The bodies `units` carry in one module, each once: none that is one of `units` itself.
 fn carried_beside(units: List<UnitWhole>) -> List<CarriedUnit> {
@@ -709,7 +737,7 @@ fn bitcode_of(m: UnitModule) -> Result<UnitBitcode, string> {
 }
 
 /// The object of the module `m` at the level `opt`, its bitcode compiled where no other module wrote the same.
-fn object_of(m: UnitModule, opt: int) -> Result<UnitObject, string> { compiled(bitcode_of(m)?, opt) }
+export fn object_of(m: UnitModule, opt: int) -> Result<UnitObject, string> { compiled(bitcode_of(m)?, opt) }
 
 /// The object of the bitcode `b` at the level `opt`, compiled where nothing alike was.
 fn compiled(b: UnitBitcode, opt: int) -> Result<UnitObject, string> {
@@ -733,69 +761,84 @@ fn unkept(why: string) -> string {
 
 /// A module as the back end reads it: its units' own bodies, the bodies they carry, and every other those name by its face
 /// alone; which of them it defines, and where those it carries stand.
-type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int> }
+export type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int> }
 
 /// The module of `units`, a body two of them carry in it once, and one that is another's own not carried; where `entry`, of
-/// a program's entry alone. Each body it carries that `quiet` names notes nothing, nor does one that steps aside, and the list
-/// each const of `cells` lays is told to hold as many.
+/// a program's entry alone, and where `second`, of the one unit's second entry in its place. An optimized one has laid in it,
+/// of the second entries it calls, those of the small bodies it holds. Each body it carries that `quiet` names notes nothing, nor
+/// does one that steps aside, and the list each const of `cells` lays is told to hold as many.
 fn module_of(
     units: List<UnitWhole>,
     entry: bool,
     kind: ObjectKind,
     quiet: Map<string, CarriedPrint> = {},
     cells: Map<string, int> = {},
+    second: bool = false,
 ) -> UnitModule {
     let codes = units
         .map(it.own)
         .concat(units.flat_map(it.carried).map(it.code))
         .distinct_by((c) -> c.unit.symbol.spelled())
-    let bodies = codes.map((c) -> body_of(c.unit))
+    let plain = codes.map((c) -> body_of(c.unit))
+    let bodies = if second { [taken_entry(plain[0], unit_takes(codes[0].unit))].concat(plain.drop(1)) } else { plain }
     mut stubs: Map<string, Body> = {}
     for b in bodies { stubs.set(b.name, b) }
     let known = stubs.length
     for c in codes { for n in c.hashes { if !stubs.has(n) { stubs.set(n, hash_body(n, [])) } } }
-    for u in units { for f in u.faces { if !stubs.has(f.name) { stubs.set(f.name, stub_of(f)) } } }
-    let placed = memory(
-        profiled(
-            kind.told(
-                Lowered {
-                    fns: if entry { bodies.drop(1) } else { bodies }.concat(stubs.values().drop(known)),
-                    entry: if entry { bodies[0] with { name: ENTRY } } else { no_entry() },
-                    externs: hosted_rows(codes.map(it.unit)),
-                    statics: statics_of(codes.map(it.unit))
-                        .map(
-                            (s) -> if s.elsewhere { s with { cells: cells.get(s.laid_by ?? "") } } else { s },
-                        ),
-                },
+    let faces = units.flat_map(it.faces).concat(if second { [face_of(codes[0].unit)] } else { [] })
+    for f in faces { if !stubs.has(f.name) { stubs.set(f.name, stub_of(f)) } }
+    let others = stubs.values().drop(known)
+    let told = (l: Lowered) -> profiled(kind.told(l))
+    let taken = takes_beside(units)
+    let whole = Lowered {
+        fns: if entry { bodies.drop(1) } else { bodies }.concat(others),
+        entry: if entry { bodies[0] with { name: ENTRY } } else { no_entry() },
+        externs: hosted_rows(codes.map(it.unit)),
+        statics: statics_of(codes.map(it.unit))
+            .map(
+                (s) -> if s.elsewhere { s with { cells: cells.get(s.laid_by ?? "") } } else { s },
             ),
-        ),
+    }
+    let placed = memory(told(whole), if level(kind) == 0 { none_taken } else { taken })
+    let small = [b for i, b in plain if codes[i].unit.ins.length <= CARRIED_SIZE && !(second && i == 0)]
+    let still = plain.map((b) -> b with { ins: [], weak: true }).concat(others)
+    let seconds = seconds_beside(
+        placed,
+        small,
+        still,
+        taken,
+        (made) -> memory(told(whole with { fns: made.concat(still), entry: no_entry(), statics: [] }), taken).fns,
     )
     let own = if entry { 0 } else { units.length }
     let aside = aside_in(units, changes_in(units))
+    let held = placed.fns.length + others.length
     UnitModule {
         lowered: placed with { fns: placed
             .fns
-            .map((b) -> if quiet.has(b.name) || aside.has(b.name) { b with { noted: false } } else { b })
-            .concat(stubs.values().drop(known)) },
+            .concat(others)
+            .concat(seconds.laid)
+            .map((b) -> if quiet.has(b.unit()) || aside.has(b.unit()) { b with { noted: false } } else { b })
+            .concat(seconds.faces) },
         owned: Owned.At([i for i in 0..own], entry),
-        carried: [own + i for i in 0..codes.length - units.length],
+        carried: [own + i for i in 0..codes.length - units.length].concat([held + i for i in 0..seconds.laid.length]),
     }
 }
 
 /// The module of `units` as an image of `kind` holds it, the copies `quiet` names noting nothing: an optimized one with each
 /// body of `small` that a loop calls laid into it, each list a loop writes opened once, its maps met in line, and no body
 /// carried that none of it calls any more.
-fn module_made(
+export fn module_made(
     units: List<UnitWhole>,
     entry: bool,
     kind: ObjectKind,
     quiet: Map<string, CarriedPrint> = {},
     small: Map<string, CarriedPrint> = {},
     cells: Map<string, int> = {},
+    second: bool = false,
 ) -> UnitModule {
-    let m = module_of(units, entry, kind, quiet, cells)
+    let m = module_of(units, entry, kind, quiet, cells, second)
     if level(kind) == 0 { return m }
-    let laid = loops_laid_in(m.lowered, m.lowered.fns.filter((b) -> small.has(b.name)))
+    let laid = loops_laid_in(m.lowered, m.lowered.fns.filter((b) -> small.has(b.unit())))
     let l = loops_viewed(laid) with { in_line: true }
     m with { lowered: l, carried: still_named(l, m) }
 }
@@ -1196,7 +1239,7 @@ fn no_entry() -> Body { Body { name: ENTRY, gives: null, ins: [] } }
 
 /// A unit as the back end reads a body: its seats the first registers, read by their layouts. Each instruction runs once
 /// where the process runs the unit once, nothing in it turns and it hands no closure on.
-fn body_of(u: AvraUnit) -> Body {
+export fn body_of(u: AvraUnit) -> Body {
     Body {
         name: u.symbol.spelled(),
         gives: null,
@@ -1223,51 +1266,6 @@ fn stub_of(f: UnitFace) -> Body {
         writes_no_cell: f.still,
     }
 }
-
-/// THE UNITS THE MODULE OF `u`, whose code is `own`, CARRIES TO INLINE, as a link would import them: each small one it
-/// calls, or hands as a closure to one it carries, and each small one those do, out to `CARRIED_DEPTH` calls and
-/// `CARRIED_MOST` units. Each is still defined in its own module alone, so an edit of one emits anew what carries it, and
-/// the program runs as fast as one module. None where nothing is optimized: no call is inlined there, and an edit emits its
-/// own unit alone; and none where its own body runs once, which no inlining pays for. No list where one hears what the spot
-/// of `u` does not name.
-fn carried_by(u: ProgramUnit, own: UnitCode, kind: ObjectKind) -> List<CarriedUnit>? {
-    if level(kind) == 0 || body_of(own.unit).once { return [] }
-    mut taken: List<CarriedUnit> = []
-    mut seen: Map<string, bool> = {}
-    seen.set(own.unit.symbol.spelled(), true)
-    mut rides: Map<string, bool> = {}
-    mut layer = [own]
-    for _depth in 0..CARRIED_DEPTH {
-        mut next: List<UnitCode> = []
-        for c in layer {
-            for r in called_in(c.unit)
-                .map((n) -> CodeReached { code: n })
-                .concat(codes_handed(c.unit.ins)) {
-                let n = r.code
-                if seen.has(n) || r.to != null && !rides.has(r.to!) { continue }
-                seen.set(n, true)
-                let at? = c.named.get(n) else { continue }
-                let called = u.beside(at)
-                let face? = called.told(unit_face) else { return null }
-                if !face.rides { continue }
-                if taken.length >= CARRIED_MOST { return taken }
-                let code? = called.told((c) -> c.heard()) else { return null }
-                taken.push(CarriedUnit { by: called, code: code })
-                rides.set(n, true)
-                next.push(code)
-            }
-        }
-        layer = next
-    }
-    taken
-}
-
-/// How many calls deep, how many bodies, and how many instructions a body a unit carries may be.
-const CARRIED_DEPTH: int = 3
-
-const CARRIED_MOST: int = 32
-
-const CARRIED_SIZE: int = 64
 
 /// THE OBJECT OF THE MODULE NAMED `print`, compiled from its bitcode and kept: its name holds everything the compile
 /// reads, so the answer is the name's alone.

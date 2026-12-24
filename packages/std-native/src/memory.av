@@ -10,7 +10,6 @@
 //! count at all. The caller owns the call's result. Systems ownership
 //! lands here later as a strategy, touching neither lowering nor the
 //! backend.
-use @std.io.{env}
 use @std.ir.{
     Ins,
     Layout,
@@ -38,7 +37,9 @@ use @std.ir.{
 }
 use let_go.{slots_let_go}
 use opened_from.{lists_opened}
+use reasons.{YIELD_NOT_OWNED, noted, noted_all, released_regs, tallying}
 use rides.{Ride, Rides, loaded_slot, rides_of, view_of, view_sources}
+use takes.{TakenSeats, by_second_entry, framed_in, none_taken}
 
 /// Managed registers bound in one open scope, its tier remembered.
 export type Scope = {
@@ -53,36 +54,25 @@ export type Scope = {
 export type Owing = { rs: List<Reg>, cells: List<Reg> }
 
 /// The memory pass over `late`, bodies made after the program `among` was: each read against the
-/// marks of every body either holds.
+/// bodies either holds.
 export fn memory_late(among: List<Body>, late: List<Body>) -> List<Body> {
     let all = among.concat(late)
-    let by_name = marks_by_name(all)
     let still = still_names(all)
-    [b with { ins: body_ins(b.layouts, b.ins, b.seats.length, b.marks, by_name, still) } for b in late if !(b.weak && b.ins.is_empty())]
+    [b with { ins: body_ins(b.layouts, b.ins, b.seats.length, b.marks, none_taken, still) } for b in late if !(b.weak && b.ins.is_empty())]
 }
 
-export fn memory(l: Lowered) -> Lowered {
-    // A `.Call`'s callee is a SYMBOL, never a DeclId — mono may give
-    // two instantiations of one source fn the same inferred marks
-    // under different concrete seats, so the lookup is by the name
-    // every `Ins.Call` already carries, built once for the program.
-    // A HELD CALLEE carries no body here (`drained`, compiler/lower/
-    // lower.av: "never asked for") — only a MARKS-ONLY STUB, `weak`
-    // with no `ins`, minted so this lookup can still see its declared
-    // `consumed` seats. It answers no instructions of its own, so it
-    // is read for `by_name` and dropped before `fns` leaves this pass
-    // — `held_stubs` (compiler/record.av) is the declaration a later
-    // emission actually links against; a second, empty-bodied one
-    // reaching emission is an unterminated LLVM function, not a body.
-    let by_name = marks_by_name(l.fns)
+/// The memory pass over the program `l`: a call that gives a value to a fn `seconds` says takes it enters its second entry.
+export fn memory(l: Lowered, seconds: TakenSeats = none_taken) -> Lowered {
+    // A callee in another module is a STUB, `weak` with no `ins`: read for what its calls do to a cell, and dropped here,
+    // since one that reached emission would be a second body, with nothing in it.
     let still = still_names(l.fns)
     let named = [lists_opened(b) for b in l.fns if !(b.weak && b.ins.is_empty())]
     let main = lists_opened(l.entry)
     let fns = [slots_let_go(
-        b with { ins: body_ins(b.layouts, b.ins, b.seats.length, b.marks, by_name, still) },
+        b with { ins: body_ins(b.layouts, b.ins, b.seats.length, b.marks, seconds, still) },
     ) for b in named]
     let entry = slots_let_go(
-        main with { ins: body_ins(main.layouts, main.ins, 0, main.marks, by_name, still) },
+        main with { ins: body_ins(main.layouts, main.ins, 0, main.marks, seconds, still) },
     )
     let out = l with { fns: fns, entry: entry }
     out
@@ -92,14 +82,13 @@ export fn memory(l: Lowered) -> Lowered {
 /// every scope's exit names what escapes it. A CONSUMING seat (R3) is the one
 /// exception to "a param stands": its whole point is to be scope-owned from
 /// entry, so `consuming_seats` seeds it into the entry scope the moment the first
-/// bracket opens, and every caller of THIS body reads `marks` by name to
-/// decide whether to hand its dying argument over or retain first.
+/// bracket opens. `seconds` says which seats a callee's second entry takes.
 fn body_ins(
     layouts: List<Layout>,
     ins: List<Ins>,
     seats: int,
     marks: List<SeatMark>,
-    by_name: Map<string, List<SeatMark>>,
+    seconds: TakenSeats,
     still: StillNames,
 ) -> List<Ins> {
     let immortal = immortal_regs(layouts.length, ins)
@@ -110,7 +99,7 @@ fn body_ins(
                 ins,
                 standing_regs(immortal, ins, seats, marks),
                 consuming_seats(seats, marks),
-                by_name,
+                seconds,
                 still,
                 null,
             ) if !immortal_rc_op(i, immortal)],
@@ -131,7 +120,7 @@ export fn memory_declines(layouts: List<Layout>, ins: List<Ins>, seats: int, mar
         ins,
         standing_regs(immortal, ins, seats, marks),
         consuming_seats(seats, marks),
-        {},
+        none_taken,
         still_names([]),
         declines,
     )
@@ -159,15 +148,6 @@ fn standing_regs(immortal: List<bool>, ins: List<Ins>, seats: int, marks: List<S
 /// scope seeds owned the moment it opens.
 fn consuming_seats(seats: int, marks: List<SeatMark>) -> List<Reg> {
     [Reg { index: j } for j in 0..seats if consumed_mark(marks, j)]
-}
-
-/// Every body's own marks, by its SYMBOL — a name a caller never
-/// declared (a runtime row, an unresolved `.CallPtr` target) simply
-/// answers no marks, which every seat there already reads as plain.
-fn marks_by_name(fns: List<Body>) -> Map<string, List<SeatMark>> {
-    mut out: Map<string, List<SeatMark>> = {}
-    for b in fns { out.set(b.name, b.marks) }
-    out
 }
 
 fn loaded_dst(i: Ins) -> Reg? {
@@ -220,7 +200,7 @@ fn memory_ins(
     ins: List<Ins>,
     standing: List<bool>,
     consuming: List<Reg>,
-    by_name: Map<string, List<SeatMark>>,
+    seconds: TakenSeats,
     still: StillNames,
     declines: Cell<List<InsDeclined>>?,
 ) -> List<Ins> {
@@ -257,6 +237,7 @@ fn memory_ins(
         viewed: viewed_regs(layouts, ins, rides),
         death: death_points(twins, ins, last, rides),
         exits: next_exits(ins),
+        framed: framed_in(layouts, ins),
         taking: Cell.new([]),
         tails_out: level_tails(ins, true),
         tails_in: level_tails(ins, false),
@@ -351,22 +332,28 @@ fn memory_ins(
                 noted("retain+release: a view held across a call", lent.length)
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
                 for r in lent { out.push(Ins.Retain(r)) }
-                let marks: List<SeatMark> = callee_marks(by_name, i)
+                let taken = life.taken_at(seconds, layouts, open_scopes, i, at)
                 for j, ar in lent_args(i) {
-                    if consumed_mark(marks, j) && layouts[ar.index].counted() {
-                        if life.moves(open_scopes, ar, at) {
+                    if (taken.get(j) ?? false) && layouts[ar.index].counted() {
+                        if !life.framed[ar.index] && life.moves(open_scopes, ar, at) {
                             noted("moved: into a consuming seat", 1)
                             moves_on(open_scopes, parted, life, ar, at)
                         } else {
-                            noted("retain: a consuming seat", 1)
-                            declined_siblings(declines, life, ar, at)
-                            out.push(Ins.Retain(ar))
+                            let slot = life.handed_cell(ar, at)
+                            if slot != null {
+                                noted("moved: a cell's, into a consuming seat", 1)
+                                out.push(cell_forget(slot!))
+                            } else {
+                                noted("retain: a consuming seat", 1)
+                                declined_siblings(declines, life, ar, at)
+                                out.push(Ins.Retain(ar))
+                            }
                         }
                     }
                 }
                 owed_told(out, told, open_scopes, immortal, lent)
                 manages(layouts, open_scopes, i)
-                out.push(i)
+                out.push(if taken.is_empty() { i } else { by_second_entry(i) })
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
                 for r in lent { out.push(Ins.Release([r])) }
             },
@@ -1483,6 +1470,8 @@ type Lives = {
     death: List<int>,
     /// Each instruction's next `FnExit` at or after it, at any depth; the body's length past the last.
     exits: List<int>,
+    /// The registers that may be a box in this body's own frame, which no other body may keep.
+    framed: List<bool>,
     // each open region's TAKEN values: what its arms own in turn, the enclosing scope having let go
     taking: Cell<List<List<Reg>>>,
     /// Where a path read past every read stops from each position at its own level, walking out
@@ -1809,6 +1798,45 @@ impl Lives {
         slot
     }
 
+    /// THE CELL whose value `r` a call at `at` may take, and leave empty until the store that fills it with the answer: one
+    /// this body's own running alone reads. What a frame ends with would find it empty where the callee traps, and so
+    /// would whatever was handed the cell itself.
+    fn handed_cell(r: Reg, at: int) -> Reg? {
+        if !self.dies_at(r, at) { return null }
+        let slot? = self.refilled_cell(r, at) else { return null }
+        if read_elsewhere(self.ins, slot) { null } else { slot }
+    }
+
+    /// Which seats of the call `i`, at `at`, take what they are handed: those of its callee's second entry where one of them is
+    /// given its value here, and none a box this body's frame may hold; else none. A callee is asked of only where a value is
+    /// given to it, so a call that keeps all it hands on rests on nothing its callee does.
+    fn taken_at(
+        seconds: TakenSeats,
+        layouts: List<Layout>,
+        open_scopes: Stack<Scope>,
+        i: Ins,
+        at: int,
+    ) -> List<bool> {
+        match i {
+            .Call(_, callee, args) -> {
+                let gives = [layouts[ar.index].counted() && self.gives(open_scopes, ar, at) for ar in args]
+                if !gives.any(it) { return [] }
+                let taken = seconds(callee)
+                let given = [j for j, t in taken if t && gives[j]]
+                let framed = [j for j, t in taken if t && self.framed[args[j].index]]
+                if given.is_empty() || !framed.is_empty() { [] } else { taken }
+            },
+            rest -> [],
+        }
+    }
+
+    /// Whether a call at `at` may be given `r`: it ends there, or its cell is filled anew by the answer. Never one a raw
+    /// pointer may be answered into, which is good only while the caller keeps it.
+    fn gives(open_scopes: Stack<Scope>, r: Reg, at: int) -> bool {
+        if !self.rides.riders(at, [r]).is_empty() { return false }
+        !self.framed[r.index] && self.moves(open_scopes, r, at) || self.handed_cell(r, at) != null
+    }
+
     /// Whether the stretch from the load at `d` up to `at` does no more to
     /// the cell than load it and returns to the load's own nesting — so `at`
     /// runs once for each run of the load, on its path.
@@ -1853,23 +1881,24 @@ impl Lives {
     }
 }
 
-/// A `.Call`'s OWN callee's seat marks (R3), read by the SYMBOL every
-/// body carries (`Body.marks`), the one currency `consumed` rides. A
-/// `.CallPtr` goes through a fn VALUE, whose seats are borrowed
-/// whatever its callee consumes (`Decls.seat_mark` never merges
-/// `consumed` into a fn value's type — features/checks.av's `fn_fits`
-/// says why), so it answers plain for every seat; so does an absent
-/// name (a runtime row, an unresolved target).
-fn callee_marks(by_name: Map<string, List<SeatMark>>, i: Ins) -> List<SeatMark> {
-    match i { .Call(_, callee, _) -> by_name.get(callee) ?? [], rest -> [] }
-}
-
 /// The first seat of a call whose row has a reusing twin.
 fn handed_seat(i: Ins) -> Reg? {
     match i {
         .CallRt(_, callee, args) -> if rt_reusing_twin(callee) != null { args.first() } else { null },
         _ -> null,
     }
+}
+
+/// Whether anything but a load or a store of the body's own running reads the cell `slot`: what a frame ends with, or
+/// whatever is handed the cell.
+fn read_elsewhere(ins: List<Ins>, slot: Reg) -> bool {
+    mut ending = 0
+    for i in ins {
+        if i is .Cleanup || ending > 0 && opens(i) { ending = ending + 1 }
+        if reads_reg(i, slot) && (ending > 0 || loaded_slot(i) == null && !stores_into(i, slot)) { return true }
+        if ending > 0 && closes(i) { ending = ending - 1 }
+    }
+    false
 }
 
 /// A slot write whose row has a moving twin.
@@ -2144,39 +2173,12 @@ fn disowns(mut open_scopes: Stack<Scope>, r: Reg) {
     open_scopes.rewrite_top(top with { managed: kept_out(top.managed, r) })
 }
 
-// ── The count of counts ──
-
-/// What each count the pass places is FOR, tallied per process under `AVRA_RC_REASONS`: placed
-/// instructions, never runs.
-once fn rc_reasons() -> Cell<Map<string, int>> { Cell.new({}) }
-
-/// Whether this process tallies why the pass places each count.
-fn tallying() -> bool { switched("AVRA_RC_REASONS", false) }
-
-/// The reason a yielded register its scope does not own takes a count.
-const YIELD_NOT_OWNED = "a yield its scope does not own"
-
-/// `n` more counts placed for `reason`.
-fn noted(reason: string, n: int) {
-    if n == 0 || !tallying() { return }
-    rc_reasons().put(reason, (rc_reasons().get().get(reason) ?? 0) + n)
-}
-
 /// A retain at `at` of a value whose last reads stand in sibling arms, filed where declines are asked
 /// for under the reason no region could take it.
 fn declined_siblings(declines: Cell<List<InsDeclined>>?, life: Lives, r: Reg, at: int) {
     if declines == null || !life.last_in_siblings(r, at) { return }
     let why? = life.sibling_decline(r, at) else { return }
     declines!.push(InsDeclined { at: at, declined: Declined.Move(why) })
-}
-
-/// `placed`, each retain and release tallied as placed at `site`.
-fn noted_all(site: string, placed: List<Ins>) -> List<Ins> {
-    if !tallying() { return placed }
-    noted("retain: ${site}", placed.filter(it is .Retain).length)
-    noted("release: ${site}", [released_regs(i) for i in placed].flatten().length)
-    noted("settle: ${site}", placed.length - placed.filter(it is .Retain || it is .Release).length)
-    placed
 }
 
 /// Whether `callee` answers a box that already stood, retained.
@@ -2217,10 +2219,6 @@ fn retained_reg(i: Ins) -> Reg? {
     match i { .Retain(r) -> r, rest -> null }
 }
 
-fn released_regs(i: Ins) -> List<Reg> {
-    match i { .Release(rs) -> rs, rest -> [] }
-}
-
 /// `placed`, each run of releases standing side by side made one release of them all, in their
 /// order: what the pass decided is what runs, said in fewer instructions.
 fn runs_joined(placed: List<Ins>) -> List<Ins> {
@@ -2242,14 +2240,6 @@ fn runs_joined(placed: List<Ins>) -> List<Ins> {
     }
     if !run.is_empty() { out.push(Ins.Release(run)) }
     out
-}
-
-/// The tally of why the pass placed each count, most first; absent unless `AVRA_RC_REASONS` is set.
-export fn rc_reasons_said() -> string? {
-    if !tallying() { return null }
-    let tally = rc_reasons().get()
-    let reasons = tally.keys().sorted_by((a: string, b: string) -> tally.get(a) ?? 0 > tally.get(b) ?? 0)
-    "rc reasons (placed):\n${["  ${tally.get(r) ?? 0}  ${r}" for r in reasons].join("\n")}"
 }
 
 /// How many loops open at `to` opened past `from`.

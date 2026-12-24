@@ -3,6 +3,13 @@
 use tested.{standing}
 use work.{placed}
 use @std.avra.code_hash.{c_linked}
+use @std.avra.features.annotations.generated.{
+    AvraAnswered,
+    AvraGenerated,
+    AvraMade,
+    AvraRunner,
+    generating,
+}
 use @std.avra.features.unwraps.placed.{place_lines}
 use @std.avra.package.{AvraPackage}
 use @std.avra.reached.{AvraUnitAt, cut_runs}
@@ -706,7 +713,7 @@ fn with_c(name: string) -> List<string> {
 }
 
 spec "objects — the C a unit calls is code of it" {
-    then "an edit of one package's C moves the row of the unit that calls it, and no other" {
+    then "an edit of one package's C moves the row of the unit that calls it and no other, and one that compiles to the same octets moves none" {
         let root = laid(
             with_c("qq")
                 .concat(with_c("rr"))
@@ -720,15 +727,18 @@ spec "objects — the C a unit calls is code of it" {
                 ),
         )
         let was = rows_at(root)
-        write_file(
-            "${root}/qq/src/c/qq.c",
-            "#include <stdint.h>\nint64_t qq_twice(int64_t n) { return n + n; }\n",
-        )
-        let now = rows_at(root)
-        let moved = [k for k, p in was if now.get(k) != p]
+        // the rows `was` does not tell alike once `qq_twice` answers `answer`
+        let moved_by = (answer: string) -> {
+            write_file(
+                "${root}/qq/src/c/qq.c",
+                "#include <stdint.h>\nint64_t qq_twice(int64_t n) { return ${answer}; }\n",
+            )
+            let now = rows_at(root)
+            if now.length != was.length { ["${now.length} rows"] } else { [k.split("@")[0] for k, p in was if now.get(k) != p] }
+        }
         same(
-            "${was.length > 3} ${now.length == was.length} ${moved.length} ${moved.join(" ").contains("qq_called")}",
-            "true true 1 true",
+            "${was.length > 3}: ${moved_by("n * 3").join(" ")} / ${moved_by("n + n").join(" ")}",
+            "true: qq_called / ",
         )
     }
 }
@@ -1018,6 +1028,9 @@ spec "objects — a body that pauses the noting" {
 /// how many modules it had to make.
 type Linked = { objects: Map<string, string>, rows: Map<string, string>, made: int }
 
+/// The unit `key` as a case below names it: a row of a map by its key, any other by its symbol's name.
+fn unit_told(key: string) -> string { if key.starts_with("row ") { "row:${key.split(" ").last()!}" } else { key.split("@")[0] } }
+
 /// The program `src/main.av` of the package `package` at `root` linked for an image of `kind` by a process of its own over
 /// `store`.
 fn linked_over(store: EngineMemoryStore, root: string, package: string, kind: ObjectKind) -> Linked {
@@ -1027,7 +1040,7 @@ fn linked_over(store: EngineMemoryStore, root: string, package: string, kind: Ob
     mut rows: Map<string, string> = {}
     for h in AvraPackage { name: package }.reached("src/main.av").homes {
         for u in home_linked(package, "src/main.av", h.home, kind) catch [] { objects.set(u.name.split("@")[0], "${u.object.high} ${u.object.low}") }
-        for r in rows_linked(package, "src/main.av", h.home, kind) catch [] { rows.set(r.key.split("@")[0], "${r.print}") }
+        for r in rows_linked(package, "src/main.av", h.home, kind) catch [] { rows.set(unit_told(r.key), "${r.print}") }
     }
     Linked {
         objects: objects,
@@ -1064,14 +1077,46 @@ fn read_twice(words: string, left: string) -> List<string> {
     ]
 }
 
+/// That program, its table read of a declaration, so worked out while it is built: `row` says which value it asks for.
+fn settled_twice(row: int, left: string) -> List<string> {
+    let worked = "extern fn avra_type_named(name: string) -> ptr\ntype Told = { words: List<string>, n: int }\nfn worded(row: int) -> Told {\n    let _ = avra_type_named(\"Told\")\n    Told { words: [\"${row}\"], n: row }\n}\nexport const WORDS: List<string> = worded(${row}).words\n"
+    [if p.starts_with("export const WORDS") { worked } else { p } for p in read_twice("", left)]
+}
+
+/// A tool that answers every const it is asked `words`, a list.
+fn answering(words: string) -> AvraRunner {
+    AvraRunner {
+        told: "one way",
+        program: "p",
+        run: (asks, _known) -> asks
+            .map(
+                (_a) -> AvraAnswered {
+                    made: AvraGenerated.Made([AvraMade { text: "[${words}]" }]),
+                    asked: null,
+                },
+            ),
+        codes: (calls) -> calls.map((_c) -> null),
+    }
+}
+
 /// What an image of `kind` makes anew once that program stands as `now` where it stood as `was`: the objects that moved, the
-/// rows that did, and how many modules were made.
-fn made_anew(was: List<string>, now: List<string>, kind: ObjectKind) -> string {
+/// rows that did, and how many modules were made. What a tool answers a const of it is `comes` where it was `first`.
+fn made_anew(
+    was: List<string>,
+    now: List<string>,
+    kind: ObjectKind,
+    first: string = TABLE,
+    comes: string = TABLE,
+) -> string {
     let store = memory_store()
     let root = laid(was)
-    let before = linked_over(store, root, "p", kind)
+    let linked = (words: string) -> {
+        ctx generating = answering(words)
+        linked_over(store, root, "p", kind)
+    }
+    let before = linked(first)
     laid_at(root, now)
-    let after = linked_over(store, root, "p", kind)
+    let after = linked(comes)
     "${after.rows.length} units, objects ${otherwise(before.objects, after.objects)}, rows ${otherwise(before.rows, after.rows)}, ${after.made} made"
 }
 
@@ -1108,6 +1153,18 @@ spec "objects — the data a const lays is in its own unit alone" {
         same(
             made_anew(read_twice(TABLE, "0"), read_twice(TABLE, "1"), ObjectKind.developed()),
             "4 units, objects left, rows left, 1 made",
+        )
+    }
+    then "a const worked out while the program is built is laid by its own unit too, and what works it out by none" {
+        same(
+            "${made_anew(settled_twice(1, "0"), settled_twice(2, "0"), ObjectKind.developed(), comes: EDITED_TABLE)} / ${made_anew(settled_twice(1, "0"), settled_twice(1, "1"), ObjectKind.developed())}",
+            "4 units, objects WORDS, rows WORDS left right, 1 made / 4 units, objects left, rows left, 1 made",
+        )
+    }
+    then "and so in an optimized image, its readers made again where it holds more words alone" {
+        same(
+            "${made_anew(settled_twice(1, "0"), settled_twice(2, "0"), FINISHED, comes: EDITED_TABLE)} / ${made_anew(settled_twice(1, "0"), settled_twice(2, "0"), FINISHED, comes: LONGER_TABLE)}",
+            "4 units, objects WORDS, rows WORDS left right, 1 made / 4 units, objects WORDS left right, rows WORDS left right, 3 made",
         )
     }
     then "the const of another package is made once: by a program of that package alone, and by none that reads it after" {
@@ -1158,4 +1215,66 @@ fn carried_names(units: List<UnitWhole>) -> Result<string, string> {
 
 spec "objects — a module once its small fns are laid" {
     then "carries one it still calls, and none that stands laid wherever it was called" { same(carried_beside_laid(), "plain") }
+}
+
+/// A program of four files: a map, a fn of a file each that asks it for `one` and for `three`, one that counts its rows, and
+/// the entry.
+fn asked_twice(rows: string) -> List<string> {
+    [
+        "avra.toml",
+        "[package]\nname = \"p\"\n",
+        "src/table.av",
+        "export const ROWS: Map<string, List<int>> = {${rows}}\n",
+        "src/left.av",
+        "use table.{ROWS}\nexport fn left(n: int) -> int { (ROWS.get(\"one\") ?? [n])[0] }\nexport fn first(n: int) -> bool { ROWS.has(\"three\") && n > 0 }\n",
+        "src/right.av",
+        "use table.{ROWS}\nexport fn right(n: int) -> int { ROWS.keys().length + n }\n",
+        "src/main.av",
+        "use left.{first, left}\nuse right.{right}\nlet _ = left(0) + right(0)\nlet _ = first(1)\n",
+    ]
+}
+
+const MAP: string = "\"one\": [1], \"two\": [2, 3]"
+
+/// A program whose file of a map, compiled as one module with it, holds a fn that owes a text over a call that may trap.
+fn laid_beside(rows: string) -> List<string> {
+    [
+        "avra.toml",
+        "[package]\nname = \"p\"\n",
+        "src/table.av",
+        "export const ROWS: Map<string, List<int>> = {${rows}}\nfn part(xs: List<int>, n: int) -> string { \"p\${xs[n]}\" }\nexport fn kept(xs: List<int>, n: int) -> string {\n    let own = part(xs, n)\n    let next = part(xs, n + 1)\n    \"\${own}\${next}\${ROWS.has(own)}\"\n}\n",
+        "src/main.av",
+        "use table.{kept}\nlet _ = kept([1, 2], 0)\n",
+    ]
+}
+
+/// What an image run between edits makes anew where the map of that program goes from `MAP` to `rows`.
+fn map_edited(rows: string) -> string { made_anew(asked_twice(MAP), asked_twice(rows), ObjectKind.developed()) }
+
+spec "objects — a map a const lays is a unit a row" {
+    then "a row's value edited moves that row, the map, and who reads the map whole: never who asks for a key" {
+        same(
+            map_edited("\"one\": [1], \"two\": [2, 4]"),
+            "6 units, objects ROWS, rows right ROWS row:two, 1 made",
+        )
+    }
+    then "two rows change places: no row moves" {
+        same(
+            map_edited("\"two\": [2, 3], \"one\": [1]"),
+            "6 units, objects ROWS, rows right ROWS, 1 made",
+        )
+    }
+    then "a row more, first: it alone is new among them" {
+        same(
+            map_edited("\"three\": [9], \"one\": [1], \"two\": [2, 3]"),
+            "7 units, objects ROWS, rows right ROWS row:three, 1 made",
+        )
+    }
+    then "one laid in a module with a fn that owes what a trap would leave" {
+        same(
+            made_anew(laid_beside(MAP), laid_beside("\"one\": [1]"), FINISHED),
+            "4 units, objects kept part ROWS, rows ROWS, 1 made",
+        )
+    }
+    then "a row taken away: the one left stands" { same(map_edited("\"two\": [2, 3]"), "5 units, objects ROWS, rows right ROWS, 1 made") }
 }

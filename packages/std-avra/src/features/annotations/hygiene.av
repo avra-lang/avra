@@ -17,7 +17,7 @@
 //! template apart from every fill by construction, no run told across the tool's crossing. It owes a codec for `Node`
 //! the tool and the compiler share.
 use @std.engine.encoding.{Encoded}
-use @std.engine.marks.{question}
+use @std.engine.marks.{question, whole}
 use @std.meta.{TemplateHome, Woven}
 use @std.syntax.{SyntaxTree}
 use @std.text.{codepoints}
@@ -34,6 +34,7 @@ use items.{
     AvraSourceFile,
     AvraSpan,
     AvraVoice,
+    META,
     declared_by,
     statements,
 }
@@ -53,7 +54,8 @@ use walks.{walked}
 /// A companion as its package reads it: its text, each name a run reads that its site's module would hide respelled to
 /// its key; the imports that take those keys; the text as made; each respelling, in order; each name a run reads whose
 /// template's home package the generators' written reach does not import (`unreached`); and each whose home names no
-/// file a package they reach holds (`missing`).
+/// file a package they reach holds (`missing`); and by each word a run writes over a declaration, whether its template reads it
+/// as `@std/meta`'s mark.
 @Encoded
 export type AvraCompanion = {
     text: string,
@@ -62,6 +64,7 @@ export type AvraCompanion = {
     respelled: List<AvraRespelled> = [],
     unreached: List<AvraHomeless> = [],
     missing: List<AvraHomeless> = [],
+    marks: Map<string, bool> = {},
 }
 
 /// A name respelled: where it stands in the text as made, the name written there, and its key.
@@ -77,8 +80,9 @@ export type AvraHomeless = { name: string, home: string }
 type AvraHidden = { at: int, name: string, key: string, scoped: AvraScoped }
 
 /// A name a run of a template written elsewhere reads: where it stands in the text as made, the file its template was
-/// written in, its key, whether the site's module declares it, and where that template reads it.
-type AvraRunName = { at: int, name: string, home: string, key: string, declared: bool, read: AvraTemplateRead }
+/// written in, its key, whether the site's module declares it, where that template reads it, and whether it is a mark over a
+/// declaration, which is told as it is read and never respelled.
+type AvraRunName = { at: int, name: string, home: string, key: string, declared: bool, read: AvraTemplateRead, mark: bool }
 
 /// Where a template's own text reads a name: by the import or declaration of the file it was written in; from nowhere,
 /// the name being the companion's own; its home package not imported by the generators' written files (`Unreached`); or
@@ -127,11 +131,21 @@ export impl AvraPackage {
     @question
     fn companion(file: AvraSourceFile, from: AvraModulePath) -> AvraCompanion {
         let made = self.made_from(file, from).woven()
-        let names = self.run_names(file, from, made)
+        let written = self.run_names(file, from, made)
+        let names = written.filter(!it.mark)
+        let marks = marks_told(written.filter(it.mark))
         let hidden = [h! for n in names for h in [n.hidden()] if h != null]
         let unreached = [h! for n in names for h in [n.unreached()] if h != null]
         let missing = [h! for n in names for h in [n.missing()] if h != null]
-        if hidden.is_empty() { return AvraCompanion { text: made.text, made: made.text, unreached: unreached, missing: missing } }
+        if hidden.is_empty() {
+            return AvraCompanion {
+                text: made.text,
+                made: made.text,
+                unreached: unreached,
+                missing: missing,
+                marks: marks,
+            }
+        }
         AvraCompanion {
             text: respelled_text(made.text, hidden),
             keyed: keyed_imports(hidden.map(it.scoped), (s) -> s.local),
@@ -139,8 +153,15 @@ export impl AvraPackage {
             respelled: hidden.map((h) -> AvraRespelled { at: h.at, name: h.name, key: h.key }),
             unreached: unreached,
             missing: missing,
+            marks: marks,
         }
     }
+
+    /// Each word a template writes over a declaration of what the generators taken from the module `from` make of the file
+    /// `file`, by whether it is `@std/meta`'s mark there: what the companion borrows by that name is another file's.
+    @question
+    @whole("a file's surface holds every mark it reads")
+    fn marks_made(file: AvraSourceFile, from: AvraModulePath) -> Map<string, bool> { self.companion(file, from).marks }
 
     /// The item of its written file whose generator made the item `at` of the companion `file`: whose text it begins in, as the
     /// companion's own reading places it, so nothing made is parsed again.
@@ -171,7 +192,7 @@ export impl AvraPackage {
         self.companion(file.origin(), from).keyed
     }
 
-    /// Each name the text `made` of the companion of `file` reads in a run of a template written elsewhere, in order:
+    /// Each name the text `made` of the companion of `file` reads, or wears as a mark, in a run of a template written elsewhere, in order:
     /// where it stands, its template's file, its key, whether the site's module declares it, and where that template
     /// reads it. The runs stand in order and apart, as the names do, so one pass meets each name with its run.
     fn run_names(file: AvraSourceFile, from: AvraModulePath, made: Woven) -> List<AvraRunName> {
@@ -181,9 +202,12 @@ export impl AvraPackage {
         let own = self.in_package(file).shown()
         let homes = runs.map(it.home.of).distinct()
         let t = parsed_with(made.text, self.words(file).concat(grammars_declared(made.text)))
+        let worn = marks_written(t)
+        mut marks: Map<int, bool> = {}
+        for m in worn { marks.set(m.span.from, true) }
         mut out: List<AvraRunName> = []
         mut next = 0
-        for n in names_read(t).sorted_by_key(it.span.from) {
+        for n in names_read(t).concat(worn).sorted_by_key(it.span.from) {
             let name = n.name
             let at = n.span
             while next < runs.length && runs[next].to < at.to { next = next + 1 }
@@ -199,6 +223,7 @@ export impl AvraPackage {
                     key: companion_key(name, homes.index_of(run.home.of) ?? 0),
                     declared: self.site_declares(file, name),
                     read: self.template_read(file, from, run.home.of, name),
+                    mark: marks.has(at.from),
                 },
             )
         }
@@ -257,6 +282,23 @@ fn names_read(t: SyntaxTree) -> List<AvraNamed> {
     let heads = [n! for s in statements(t) for i in [s.decl()?.impl_()] if i != null for h in [i!.head(), i!.target()] for n in [h?.ident()] if n != null && !own.contains(n!.written())]
     [AvraNamed { name: r.reference.name, span: AvraSpan { from: at!.from, to: at!.to } } for r in avra_resolved(t) if !r.implicit && r.definition < 0 for at in [t.span_of(r.reference.at)] if at != null]
         .concat([AvraNamed { name: n.written(), span: AvraSpan { from: at!.from, to: at!.to } } for n in heads for at in [t.span_of(n.at)] if at != null])
+}
+
+/// Each mark a statement of the tree `t` wears, by its word, and where that stands with its `@`.
+fn marks_written(t: SyntaxTree) -> List<AvraNamed> {
+    [AvraNamed { name: word!.substring(1, word!.length), span: AvraSpan { from: at!.from, to: at!.from + word!.length } } for s in statements(t) for a in s.annotation() for word in [a.at_name()] for at in [t.span_of(a.at)] if word != null && at != null]
+}
+
+/// By each word of the marks `worn`, whether a template that wrote it reads `@std/meta`'s by it; none for one read from nowhere.
+fn marks_told(worn: List<AvraRunName>) -> Map<string, bool> {
+    mut out: Map<string, bool> = {}
+    for m in worn {
+        match m.read {
+            .Scoped(s) -> out.set(m.name, (out.get(m.name) ?? false) || s.from.package == META),
+            .Unread or .Unreached or .Missing -> {}
+        }
+    }
+    out
 }
 
 /// The name `name`, written by a template of the `at`th file a companion's templates were written in, as the companion

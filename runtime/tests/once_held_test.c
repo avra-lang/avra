@@ -1,6 +1,8 @@
 // WHAT A CACHE HOLDS IS NOT OWED: a `once` answer filled after it is
 // cached — a record whose cell holds a list pushed ask by ask — reads as
-// nothing still owed, while a box nobody holds still reads as owed.
+// nothing still owed, while a box nobody holds still reads as owed. So is
+// the index the first lookup builds for a map laid out in the binary, and
+// never one of a map the program made.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,10 @@ void avra_once_set(void* key, void* value);
 void* avra_array_new(void);
 void avra_slot_set_owned(void* arr, int64_t i, void* v);
 const char* avra_int_text(int64_t v);
+void* avra_map_w_new(void);
+void avra_map_w_set(void* map, int64_t key, int64_t v);
+int64_t avra_map_w_get(void* map, int64_t key);
+void* avra_cell_unique(void* slot);
 
 // A list baked as the backend bakes a const's: its header immortal from
 // the start, its one cell laid after it, never counted by the ledger.
@@ -25,6 +31,16 @@ static struct {
     { 1, 1, NULL, NULL, NULL },
     { 7 },
     { 0 },
+};
+
+// A map baked as the backend bakes a const's: one list its keys and its
+// values, no index yet.
+static struct {
+    Header h;
+    AvraMap m;
+} __attribute__((aligned(16))) g_table = {
+    { AVRA_TAG, KIND_IMMORTAL(KIND_MAP), 1, sizeof(AvraMap) },
+    { &g_baked.a, &g_baked.a, NULL, 0, AVRA_KEYS_WORDS },
 };
 
 static int g_checks = 0, g_fails = 0;
@@ -86,6 +102,20 @@ int main(void) {
     avra_once_set("once_held_test.holder", holder);
     avra_rc_release(holder);
     CHECK(avra_mem_owed() == owed, "a baked const a cached list holds is credited as nothing");
+
+    CHECK(avra_map_w_get(&g_table.m, 7) == 7 && g_table.m.icap != 0, "a baked map's first lookup builds its index");
+    CHECK(avra_mem_owed() == owed, "the index of a baked map is not owed");
+    void* made = avra_map_w_new();
+    avra_map_w_set(made, 7, 7);
+    int64_t one = avra_mem_owed();
+    void* cell_of = made;
+    avra_rc_retain(made);
+    void* copy = avra_cell_unique(&cell_of);
+    CHECK(copy != made && avra_mem_owed() - one > (int64_t)(sizeof(Header) + sizeof(AvraMap)), "a copy of a map a program made shares its lists, and owes its box and its index");
+    avra_rc_release(copy);
+    CHECK(avra_mem_owed() == one, "and owes neither once released");
+    avra_rc_release(made);
+    CHECK(avra_mem_owed() == owed, "nor does the map it was copied from");
 
     printf("once held: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

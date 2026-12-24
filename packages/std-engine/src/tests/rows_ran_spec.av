@@ -1,0 +1,68 @@
+// A row of a table laid in an image is a unit of its own, and so is a key the table does not hold: who asked for a key reads
+// that key alone, standing or not. `kind` asks the table for `fn`, `other` for `loop`, which the first image lacks.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, asked, engine}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+use ran.{code_print, engine_image, row_unit, unit_ran}
+
+@Encoded
+type Found = { word: string }
+
+fn plain(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+/// A question that asks the table for `key`: the row `rows` holds under it.
+fn asking(query: string, key: string, rows: Map<string, int>) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (_e, _a) -> {
+            unit_ran(row_unit("T", key))
+            Found { word: "${rows.get(key) ?? 0}" }.saved()
+        },
+    }
+}
+
+/// What the two questions answer over `store` by the image whose table holds `rows`, which tells no other unit, then which of them were worked out.
+fn ran(store: EngineMemoryStore, rows: Map<string, int>) -> string {
+    ctx engine = Engine.opened(store, [asking("kind", "fn", rows), asking("other", "loop", rows)])
+    mut print_of: Map<string, int> = {}
+    for k, v in rows { print_of.set(row_unit("T", k), 100 + v) }
+    ctx.engine.image_played(engine_image(print_of, false))
+    let found = ["kind", "other"].map((q) -> Found.from_saved(asked(plain(q)))!.word).join(" ")
+    "${found} | ${ctx.engine.worked().filter(!it.starts_with("@std")).join(" ")}"
+}
+
+/// What the two questions answer and work out in turn over one store, by an image whose table holds `first`, then by one of
+/// each of `later`.
+fn turns(first: Map<string, int>, later: List<Map<string, int>>) -> List<string> {
+    let store = memory_store()
+    let _ = ran(store, first)
+    later.map((rows) -> ran(store, rows))
+}
+
+const HELD: Map<string, int> = {"fn": 1, "if": 2}
+
+spec "a row of a table, read by its key" {
+    then "a store that holds nothing, both questions are worked out" { same(ran(memory_store(), HELD), "1 0 | kind other") }
+    then "a table as it was, neither is, a key it lacks asked for too" { same(turns(HELD, [HELD]).join("; "), "1 0 | ") }
+    then "a row another key names laid, moved, taken away or put elsewhere, neither is" {
+        same(
+            turns(
+                HELD,
+                [{"fn": 1, "if": 2, "match": 3}, {"fn": 1, "if": 9}, {"fn": 1}, {"if": 2, "fn": 1}],
+            )
+                .join("; "),
+            "1 0 | ; 1 0 | ; 1 0 | ; 1 0 | ",
+        )
+    }
+    then "the row moved, who read it alone is worked out" { same(turns(HELD, [{"fn": 5, "if": 2}]).join("; "), "5 0 | kind") }
+    then "a row laid under the key that was not there, who asked for that key alone is" {
+        same(turns(HELD, [{"fn": 1, "if": 2, "loop": 7}]).join("; "), "1 7 | other")
+    }
+    then "the row taken away, who read it alone is, and stands from then on" {
+        same(turns(HELD, [{"if": 2}, {"if": 2}]).join("; "), "0 0 | kind; 0 0 | ")
+    }
+}

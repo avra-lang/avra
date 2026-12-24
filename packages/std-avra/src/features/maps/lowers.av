@@ -1,12 +1,24 @@
 //! WHAT A MAP LOWERS TO: a literal's entries, a spread, and its verbs, a read and the write after it sharing one probe where the map and the key are the same.
-use @std.ir.{BoxKind, Ins, Layout, MapKeys, Operation, Reg, rt_sig_of}
+use @std.ir.{
+    BoxKind,
+    Ins,
+    Layout,
+    MapKeys,
+    Operation,
+    Reg,
+    Slot,
+    StaticBox,
+    rt_sig_of,
+    static_table,
+}
 use @std.meta.{source}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{SyntaxLowered, SyntaxType, void_type}
+use avra.{AvraEntry}
 use converted.{AvraLowering as ConvertedLowering}
 use held_as.{AvraLaying as HeldLaying}
 use items.{AvraVoice}
-use layouts.{AvraWalk}
+use layouts.{AvraWalk, avra_keys}
 use lowers.{
     AvraLowering,
     AvraMapping,
@@ -16,16 +28,19 @@ use lowers.{
     AvraProbed,
     lowering,
     not_one,
+    settling,
     unkeyed,
     verb,
 }
 
-/// A map literal: a map sized for its pairs, each written into it in order — an empty `{}` its seat made void is the
-/// empty block, and answers nothing.
+/// A map literal: the binary's own data where it is written out whole; else a map sized for its pairs, each written into
+/// it in order — an empty `{}` its seat made void is the empty block, and answers nothing.
 @lowering
 fn mapped(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     if cx.nodes(args[0]).is_empty() && cx.type_of(e) == void_type() { return null }
     let l? = cx.laid(e) else { return null }
+    let data = cx.laid_down(e, l)
+    if data != null { return data }
     let t = cx.shape_seen(cx.type_of(e))
     let keys? = cx.keys_of_type(e, t) else { return null }
     let key? = cx.key_layout(t) else { return null }
@@ -35,6 +50,36 @@ fn mapped(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let into = cx with { mapping: AvraMapping { map: made, keys: keys, value: value, held: t.args().get(1) } }
     for n in cx.nodes(args[0]) { let _ = into.lowered(n) }
     made
+}
+
+/// A map literal with a pair and no spread, its keys of a kind a static map holds: its box, each key in order beside its
+/// value's slot. One that writes a key twice is built, where the later value takes the first one's place.
+@settling("mapped")
+fn map_settled(
+    cx: AvraLowering,
+    e: int,
+    args: List<SyntaxLowered>,
+    want: SyntaxType,
+    boxes: Cell<List<StaticBox>>,
+) -> Slot? {
+    let pairs = cx.nodes(args[0]).map((n) -> AvraEntry { tree: cx.file.meant.tree, at: n })
+    if pairs.is_empty() || !cx.typed_as(e, want) { return null }
+    let seats = cx.shape_seen(want).args()
+    let by? = avra_keys(seats.first() ?? want, cx.laying) else { return null }
+    if by.static_class() == null || seats.length != 2 { return null }
+    mut keys: List<Slot> = []
+    mut cells: List<Slot> = []
+    for p in pairs {
+        let k? = p.key() else { return null }
+        let v? = p.value() else { return null }
+        let key? = cx.data_slot(k.at, seats[0], boxes) else { return null }
+        let held? = cx.data_slot(v.at, seats[1], boxes) else { return null }
+        keys.push(key)
+        cells.push(held)
+    }
+    let laid? = static_table(by, keys, cells) else { return null }
+    boxes.push(laid)
+    Slot.Box(boxes.get().length - 1)
 }
 
 /// A pair of a map literal: its value written under its key into the map being filled.
@@ -119,7 +164,10 @@ fn map_set(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 fn map_has(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let keys? = cx.keys_of_type(c.e, c.receiver) else { return null }
     let k? = cx.key_filed(c.e, keys, c.xs[0], c.xs[1]) else { return null }
-    cx.minted(Layout.Truth, (r) -> Ins.CallRt(r, keys.row("avra_map_has"), [c.xs[0], k]))
+    let probe = cx
+        .minted(Layout.Word, (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.xs[0], k]))
+    let zero = cx.word(0)
+    cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, probe, zero))
 }
 
 /// `m.remove(k)`: the value `m` held under `k`, present where the map's one probe finds it — then filed no more.
