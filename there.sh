@@ -41,6 +41,8 @@
 #                                       before, and the disk put by
 #   roomy                               what ended lanes left gone where the disk has too little for a whole runner: the MB free then
 #   roomy-asked                         the same begun for a run that wants the disk, by shorter waits: it is not waited for
+#   tight                               whether the disk has too little for a build and nobody holds this runner
+#   stands-down                         where that is so, no more places are given here, and the runner ends itself
 #   stop                                the runner ends, its save made after; answered once its name is free
 #   trunk <commit>                      `Stands` where the trunk's compiler of <commit> is built here, `Building` while one
 #                                       is, `Failed <log>` where it did not build, else `Missing`; then, on the same line, the
@@ -824,13 +826,21 @@ store_anew() { # <dir> <root> <names>
   [ ! -x "$1/avra3" ] || AVRA_MACHINE_STORE_DIR=$n "$1/avra3" --collect --owed > /dev/null 2>&1
   ln -s "$n" "$MACHINE.$$" && perl -e 'rename $ARGV[0], $ARGV[1] or die "$!\n"' "$MACHINE.$$" "$MACHINE" || { mv "$n/engine3/$2" "$1/engine3/$2"; return 1; }
 }
-# The machine's store made the first of STORES, and a link to it put in its place: never while a run may stand in it by its old name. It
+# The machine's store moved to the first of STORES, and its name made a link to it.
+first_named() {
+  # the folder and the link to where it goes change places in one step of the kernel's, so the store's name always names it
+  ln -s "$STORES/first" "$STORES/first" && perl -e '$n = { x86_64 => 316, aarch64 => 276 }->{$ARGV[0]} or exit 1; exit !!syscall($n, -100, $ARGV[1], -100, $ARGV[2], 2)' "$(uname -m)" "$MACHINE" "$STORES/first" && return 0
+  # where the kernel has no such step, in two
+  find "$STORES/first" -type l -delete; mv "$MACHINE" "$STORES/first" && ln -s "$STORES/first" "$MACHINE"
+}
+# The machine's store made the first of STORES, and a link to it put in its place: never while a run stands in it by its old name. It
 # says what a trunk laid of it where all of that still lies there.
 store_first() {
   local names
   [ ! -L "$MACHINE" ] || return 0
-  [ -z "$(find "$W/live" "$W/claims" -type f 2>/dev/null | head -n 1)" ] || return 1
-  mkdir -p "$STORES" "$MACHINE/wisp2-build" "$MACHINE/engine3"; mv "$MACHINE" "$STORES/first" && ln -s "$STORES/first" "$MACHINE" || return 1
+  # a place given and not begun holds nothing back: its run reads the store's name as it begins
+  held > /dev/null; [ -z "$(find "$W/live" -type f 2>/dev/null | head -n 1)" ] || return 1
+  mkdir -p "$STORES" "$MACHINE/wisp2-build" "$MACHINE/engine3"; first_named || return 1
   names=$(ls -t "$TRUNKS"/*/pooled.names 2>/dev/null | head -n 1); [ -n "$names" ] || return 0
   linked_whole "$names" "$STORES/first" 2>/dev/null || return 0
   cp "$names" "$STORES/first/laid"
@@ -841,22 +851,28 @@ linked_whole() { # <names> <from> [to]
   tail -n +2 "$1" | perl -e 'my ($from, $to) = @ARGV; while (<STDIN>) { chomp; ($to ? link "$from/$_", "$to/$_" : -e "$from/$_") or die "$from/$_: $!\n" }' \
     "$2/engine3/$root" "${3:+$3/engine3/$root}"
 }
-# Every store that stands no more and nothing holds let go, but for what the one that stands links to; and that one, where it holds more
-# than STORE_MB, laid anew from the newest a trunk laid of its root that still lies there whole.
-stores_looked() {
-  local d k names now root w
-  [ -L "$MACHINE" ] || with_lock "$W/deciding.lock" "$SELF" store_first || return 0
-  now=$(readlink "$MACHINE")
+# Every store that stands no more and nothing holds let go, but for what the one that stands links to.
+stores_left() {
+  local d k now; now=$(readlink "$MACHINE")
   for d in "$STORES"/*; do
     [ "$d" != "$now" ] && [ -d "$d" ] && perl -MFcntl=:flock -e 'open my $f, "<", shift or exit 1; exit !flock $f, LOCK_EX | LOCK_NB' "$d" || continue
     for k in "$d"/engine3/*; do [ ! -d "$k" ] || [ -L "$k" ] || [ "$(readlink -f "$now/engine3/${k##*/}")" = "$(readlink -f "$k")" ] || emptied "$k"; done
     find "$d" -maxdepth 2 \( -type l -o -path "$d/laid" \) -delete; rmdir "$d/engine3" "$d" 2>/dev/null
   done
+}
+# The same, and the one that stands, where it holds more than STORE_MB, laid anew from the newest a trunk laid of its root that still
+# lies there whole.
+stores_looked() {
+  local names now root w
+  [ -L "$MACHINE" ] || with_lock "$W/deciding.lock" "$SELF" store_first || return 0
+  stores_left; now=$(readlink "$MACHINE")
   [ -s "$now/laid" ] && read -r _ root < "$now/laid" && [ "$(du -sm "$now/engine3/$root" | cut -f1)" -gt "$STORE_MB" ] || return 0
   names=$(names_of "$root"); [ -n "$names" ] && linked_whole "$names" "$now" 2>/dev/null || names=$now/laid
   mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/laid.XXXXXX")
   linked_whole "$names" "$now" "$w" && { ln "$TRUNKS/current/avra3" "$w/avra3" 2>/dev/null; store_anew "$w" "$root" "$names"; }
   emptied "$w"
+  # what this process itself holds is let go of first
+  { exec 8<&-; } 2>/dev/null; stores_left
 }
 # The same beside whatever runs, by a process that holds none of them, nor the lock its caller may stand under.
 stores_seen() { ( unset WARM_OVER; eval "exec ${WARM_LOCK_FD:-3}>&-"; exec nohup bash "$SELF" stores ) > /dev/null 2>&1 < /dev/null 8<&- & }
@@ -1248,9 +1264,29 @@ placed() { # <lane> <token> <room>
 # Whether a run of <lane> may begin: its place taken anew, since one that no run stood on in KEPT seconds ran out and may be
 # another's by now, and then what began here would run beside it.
 begins() { # <lane> <token> <room>
+  [ ! -e "$W/short" ] || { echo "this runner stands down, its disk too full for a build: another gives $1 its place" >&2; return 1; }
   held | crowded "$1" "$3" && { echo "another lane has this runner by now: the place of $1 ran out" >&2; return 1; }
   [ "$2" = - ] || kept "$1" "$3" "$2"
 }
+# The run <run> live as <line> says, and the store its line is given named by the name that stands now: both in one step, under the
+# lock a store is first made a link under, so no run goes on by the name that was.
+goes_live() { # <run> <line>
+  echo "$2" > "$W/live/$1"
+  [ ! -L "$MACHINE" ] || sed -i.was "s|AVRA_MACHINE_STORE_DIR='$MACHINE'|AVRA_MACHINE_STORE_DIR='$(readlink "$MACHINE")'|" "$W/runs/$1/begin"
+}
+# The claims past KEPT gone. No client needs a longer one: a run takes its place anew as it begins, so one that comes later goes on
+# where nobody else has the place, and is told at once where somebody has.
+claims_ended() {
+  local f at; for f in "$W"/claims/*/*; do
+    [ -f "$f" ] || continue; read -r _ _ _ at < "$f"; case $at in '' | *[!0-9]*) at=0 ;; esac
+    [ $(($(date +%s) - at)) -le "$KEPT" ] || find "$f" -delete
+  done
+}
+# Whether this runner has too little disk for a build and nobody holds it: no run, no place given lately, and no compiler a landing
+# proved here and may still put.
+tight() { [ "$(free_mb)" -lt "$ROOMY" ] && [ -z "$(held)" ] && [ -z "$(find "$STORE/wisp2-build/" -maxdepth 1 -name 'put-*' -mmin -40 2>/dev/null)" ]; }
+# Where that still holds, no more places are given here, so the runner ends itself.
+stands_down() { tight || return 1; echo "$(date +%T) stands down: $(free_mb) MB free, too few for a build" >> "$W/boot.log"; touch "$W/short" "$W/leaving"; }
 # What a place request is told, read-only, under the deciding lock, so a second round hears Busy before waiting on a run.
 place_asked() { with_lock "$W/deciding.lock" "$SELF" check "$@"; }
 # The compilers kept by key lie in the shared store, for the run whose own store is <dir> too: what it puts there another runner is
@@ -1287,10 +1323,15 @@ if [ -z "$WARM_SWAPPING_SELF" ] && [ -e "$W/swapping" ]; then
 fi
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
-  roomy) with_lock "$W/deciding.lock" "$SELF" roomy_held "${2:-}" ;;
+  # the stores first, and by a process that holds none of them
+  roomy) unset WARM_OVER; { exec 8<&-; } 2>/dev/null; jobs_ended; with_lock "$W/stores.lock" "$SELF" stores_looked; with_lock "$W/deciding.lock" "$SELF" roomy_held "${2:-}" ;;
+  tight) tight ;;
+  stands-down) with_lock "$W/deciding.lock" "$SELF" stands_down ;;
+  stands_down) stands_down ;;
+  goes_live) goes_live "$2" "$3" ;;
   roomy-asked) ( exec nohup bash "$SELF" roomy asked ) > "$W/roomy.log" 2>&1 < /dev/null & echo asked ;;
   tmp-left) left_in_tmp ;;
-  roomy_held) jobs_ended; stores_seen; roomy "${2:-}"; echo "$(free_mb) MB free" ;;
+  roomy_held) claims_ended; roomy "${2:-}"; echo "$(free_mb) MB free" ;;
   host) cat "$W/host_commit" 2>/dev/null ;;
   protocol) printf '%s\n' "$HOST_PROTOCOL" ;;
   floor) echo "$FLOOR" ;;
@@ -1407,7 +1448,7 @@ exit \$s
 B
     # what the lane's runs before this made was asked for as they ended
     find "$W/runs" -path "*/$2-*/files.tar" -delete
-    echo "$2 $5 $7 ${8:-shared}" > "$W/live/$3"; kept "$2" "$5" "$7"; placed_so begun "$2" "$7" "$3"
+    with_lock "$W/deciding.lock" "$SELF" goes_live "$3" "$2 $5 $7 ${8:-shared}"; kept "$2" "$5" "$7"; placed_so begun "$2" "$7" "$3"
     set -m; bash "$0" body "$3" "$5" "$2" "$7" > /dev/null 2>&1 < /dev/null & echo $! > "$r/pid.next"; mv "$r/pid.next" "$r/pid"
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }

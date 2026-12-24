@@ -129,7 +129,33 @@ serving() {
 # A runner with no run makes room before it is asked for it, looked at once in five minutes, beside the loop.
 roomier() {
   [ $(( $(date +%s) - $(cat "$W/roomier" 2>/dev/null || echo 0) )) -ge 300 ] || return 0
-  date +%s > "$W/roomier"; bash "$W/there.sh" roomy > "$W/roomy.log" 2>&1 &
+  date +%s > "$W/roomier"; stood_down > "$W/roomy.log" 2>&1 &
+}
+# Room made, and where that leaves too little for a build and nobody holds this runner, it stands down, if few others do.
+stood_down() {
+  bash "$W/there.sh" roomy; bash "$W/there.sh" tight && down_taken || return 0
+  bash "$W/there.sh" stands-down || down_over
+}
+# OF ALL THE RUNNERS AT MOST DOWN_MOST STAND DOWN AT ONCE, those that end by their age or a torn disk counted. Each has a name of that
+# many under warmd/, which one push alone can take, until the runner started in its place is up, or for DOWN_S seconds where none is.
+DOWN_MOST=4; DOWN_S=900
+downs() { queue_up; qgit fetch -q --prune "$QURL" "+refs/heads/warmd/*:refs/heads/warmd/*" 2>/dev/null; }
+down_taken() {
+  local n c old at; downs || return 1
+  ! qgit for-each-ref --format='%(subject)' refs/heads/warmd | grep -qxF "$NAME" || return 0
+  c=$(GIT_AUTHOR_NAME=warm GIT_AUTHOR_EMAIL=warm@localhost GIT_COMMITTER_NAME=warm GIT_COMMITTER_EMAIL=warm@localhost \
+    qgit commit-tree "$(printf '' | qgit mktree)" -m "$NAME") || return 1
+  for n in $(seq 1 $DOWN_MOST); do
+    read -r old at <<< "$(qgit for-each-ref --format='%(objectname) %(committerdate:unix)' "refs/heads/warmd/$n")"
+    [ -z "$old" ] || [ $(( $(date +%s) - at )) -gt "$DOWN_S" ] || continue
+    qgit push -q --force-with-lease="refs/heads/warmd/$n:$old" "$QURL" "$c:refs/heads/warmd/$n" 2>/dev/null && return 0
+  done
+  return 1
+}
+# What this runner's name still has of them let go.
+down_over() {
+  local r of; downs || return 0
+  qgit for-each-ref --format='%(refname) %(subject)' refs/heads/warmd | while read -r r of; do [ "$of" != "$NAME" ] || qgit push -q "$QURL" ":$r" 2>/dev/null; done
 }
 
 sshd_up() {
@@ -380,6 +406,7 @@ debuggers &
 # a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
 bash "$W/disk.sh" swap > /dev/null 2>&1 &
 touch "$W/used"
+down_over &
 # held while a command runs or one ran within IDLE seconds
 while :; do
   sleep 2
@@ -401,6 +428,7 @@ done
 # Ending: no command is taken from here on. Its ref is let go of first, by it alone and once, since the next of this name may
 # have one a moment later; then every connection, so a client asks for another runner and is never answered by this one, gone.
 touch "$W/ending" "$W/let-go"
+[ ! -e "$W/leaving" ] || down_taken
 queue_up; qgit push -q "$QURL" ":refs/heads/$NAME" >/dev/null 2>&1 || true
 kill "$(cat "$W/sshd.pid")"; pkill -u "$(id -u)" sshd; sleep 0.3; kill -INT "$(cat "$W/pipe.pid")"
 # the runner named main keeps what it learned, where a command ran since the last save: the store, never a lane's own tree
