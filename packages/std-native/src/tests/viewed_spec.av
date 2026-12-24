@@ -1,5 +1,5 @@
-// A loop that writes a list in place opens it once, and a loop that may move it, share it or hand it away is left as
-// written: each shape by its own instructions.
+// A loop that writes a list or a boxed record in place opens it once, and a loop that may move it, share it or hand it
+// away is left as written: each shape by its own instructions.
 use @std.ir.{BoxKind, Ins, Layout, Reg, dst_of, view_word}
 use @std.test.{same}
 use native.{Body, Lowered}
@@ -34,6 +34,11 @@ fn turned(turn: List<Ins>, made: List<Layout>, after: List<Ins> = []) -> Body {
         seats: [LIST, WORD, LIST],
     }
 }
+
+/// `b`, its lists boxed records.
+fn of_records(b: Body) -> Body { b with { layouts: b.layouts.map(record_for(it)), seats: b.seats.map(record_for(it)) } }
+
+fn record_for(l: Layout) -> Layout { if l == LIST { Layout.Boxed(BoxKind.Record) } else { l } }
 
 fn viewed(b: Body) -> List<Ins> {
     loops_viewed(
@@ -108,6 +113,35 @@ spec "a list a turn may move or share is met as written" {
         same(
             told(turned([put(SEAT, AT), Ins.CallRtVoid("avra_array_push", [r(OTHER), r(AT)])], [])),
             "as written",
+        )
+    }
+}
+
+spec "a loop that writes a boxed record's fields" {
+    then "opens once the record its cell alone holds, and one a seat was handed" {
+        same(
+            "${told(of_records(turned(WRITE_CELL, [LIST])))}, ${told(of_records(turned([put(SEAT, AT)], [])))}",
+            "own, set",
+        )
+    }
+    then "is left as written where a field is given a pointer" {
+        same(told(of_records(turned(WRITE_CELL.concat([put(FIRST, OTHER)]), [LIST]))), "as written")
+    }
+    then "is left as written where a second name counts it" {
+        same(
+            told(of_records(turned(WRITE_CELL.concat([Ins.Retain(r(FIRST))]), [LIST]))),
+            "as written",
+        )
+    }
+    then "opens it past a call that is not handed it" {
+        let call = Ins.Call(r(FIRST), "g", [r(AT)])
+        same(
+            told(
+                of_records(
+                    turned([call, open_cell(FIRST + 1), put(FIRST + 1, FIRST)], [WORD, LIST]),
+                ),
+            ),
+            "own",
         )
     }
 }

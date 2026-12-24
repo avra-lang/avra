@@ -5,6 +5,9 @@
 //! and the next asks again. So a list another holds is copied by the write that owes the
 //! copy, never sooner, and one no turn writes is never copied.
 //!
+//! A boxed record is met as a list is: its fields are its cells. A field that holds a word keeps no mark, so a word
+//! written there tells nobody; a loop that writes a pointer into the record is left as written for that record.
+//!
 //! It is a law of the instructions, after the memory pass has said every count. A loop meets a list by a register or a
 //! cell that stood before it. A row that meets the list's cells alone (`RtSig.meets`) leaves its length, its cells'
 //! place and its holders as they stand. Whatever else a turn does with it — a push, a count, a store in its cell, a
@@ -33,7 +36,7 @@ const LOOP_MOST: int = 400
 /// A loop by the places of its brackets.
 type LoopSpan = { from: int, cond: int, to: int }
 
-/// A list a loop meets: the register or the cell it is met by, and what for.
+/// A list, or a record's fields, a loop meets: the register or the cell it is met by, and what for.
 type MetList = { by: Reg, in_cell: bool, need: ViewUse }
 
 fn body_viewed(b: Body) -> Body {
@@ -291,7 +294,7 @@ impl Relaying {
             let how = row_meets(i)
             for j, r in reads_of(i) {
                 let by? = self.met_by(r, l) else { continue }
-                if j > 0 || how == Meets.Whole || !self.stands(by, r, l) {
+                if j > 0 || how == Meets.Whole || !self.stands(by, r, l) || self.fills_marked(i, r) {
                     held.set(by.by.index, true)
                     continue
                 }
@@ -317,23 +320,37 @@ impl Relaying {
         self.read_last[d.index] > l.to
     }
 
-    /// The cell holding a list whose value `r` is, read or opened there; none for any other register.
+    /// The cell holding a box of cells whose value `r` is, read or opened there; none for any other register.
     fn cell_of(r: Reg?) -> Reg? {
         if r == null { return null }
         let at = self.made_at[r!.index]
         if at < 0 { return null }
         let cell? = cell_met(self.body.ins[at]) else { return null }
-        if self.is_cell(cell) && self.lists(cell) { cell } else { null }
+        if self.is_cell(cell) && self.in_cells(cell) { cell } else { null }
     }
 
     fn is_cell(r: Reg) -> bool { self.made_at[r.index] >= 0 && self.body.ins[self.made_at[r.index]] is .Alloca }
 
-    fn lists(r: Reg) -> bool { self.body.layouts[r.index] == Layout.Boxed(BoxKind.List) }
+    /// Whether `r` is a box of cells a loop may open: a list, or a boxed record.
+    fn in_cells(r: Reg) -> bool {
+        match self.body.layouts[r.index] {
+            .Boxed(kind) -> kind == BoxKind.List || kind == BoxKind.Record,
+            rest -> false,
+        }
+    }
+
+    /// Whether `i` writes a pointer into the record `box`, whose cell may keep a mark for it.
+    fn fills_marked(i: Ins, box: Reg) -> bool {
+        if row_meets(i) != Meets.Writes ||
+            self.body.layouts[box.index] != Layout.Boxed(BoxKind.Record) { return false }
+        let value? = reads_of(i).get(2) else { return true }
+        self.body.layouts[value.index].pointer()
+    }
 
     /// What the loop `l` meets a list by where it reads `r`: the cell that holds it, or `r` itself. None where `r` is no
-    /// list, or one made in a turn, or one open already.
+    /// box of cells, or one made in a turn, or one open already.
     fn met_by(r: Reg, l: LoopSpan) -> MetList? {
-        if !self.lists(r) { return null }
+        if !self.in_cells(r) { return null }
         let cell = self.cell_of(r)
         let by = cell ?? r
         if self.made_at[by.index] > l.from || self.seen.has(by.index) { return null }

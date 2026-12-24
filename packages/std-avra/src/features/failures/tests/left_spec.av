@@ -1,0 +1,88 @@
+// What a `catch` leaves, the body around it fails with: refused where it does not, and gained where its failure is `_`.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+
+/// Two failures, and a fn failing with either.
+const FAILS: string = "enum A { A(n: int) }\nenum B { B(s: string) }\nfn e(k: int) -> Result<int, A or B> {\n    if k == 0 { fail B.B(\"b\") }\n    if k == 1 { fail A.A(3) }\n    k\n}\n"
+
+/// A `catch` taking the first failure, its arms in braces and its one pattern alone.
+const TAKES_A: List<string> = ["e(k) catch { .A(_) -> 1 }", "e(k) catch .A(_) -> 1"]
+
+/// What a body answers that does not fail with the second, and what is written after a call of it.
+type Astray = { answer: string, after: string }
+
+/// A `Result` failing with the first alone, a value, and a nullable.
+const ASTRAY: List<Astray> = [
+    Astray { answer: "Result<int, A>", after: " catch 0" },
+    Astray { answer: "int", after: "" },
+    Astray { answer: "int?", after: " ?? 0" },
+]
+
+/// What a check says of `text` after the failures, then what a build does.
+fn both(text: string) -> string { "${mistyped_in(FAILS + text).map(it.voice.said).join(", ")} | ${built(text)}" }
+
+/// What a build says of `text` after the failures.
+fn built(text: string) -> string {
+    let b = prelude_built(FAILS + text)
+    b
+        .refused
+        .map((s) -> s.voice.said)
+        .concat(b.units.flat_map(it.refused).map((s) -> s.voice.said))
+        .join(", ")
+}
+
+/// What both say where `left` goes to a body that does not fail with it.
+fn left_to_none(left: string) -> string {
+    let said = "this `catch` leaves `${left}` to the body around it, which does not fail with it"
+    "${said} | ${said}"
+}
+
+/// A fn answering `answer` whose value is `caught`, called with `after`.
+fn bound(answer: string, caught: string, after: string = "") -> string {
+    "fn f(k: int) -> ${answer} {\n    let v = ${caught}\n    v\n}\nf(0)${after}"
+}
+
+spec "a failure a `catch` leaves" {
+    then "is refused in a fn failing with another, or with none" {
+        all_of(
+            [same(both(bound(a.answer, c, a.after)), left_to_none("B")) for c in TAKES_A for a in ASTRAY],
+        )
+    }
+    then "is refused in a lambda that answers no `Result`, and in no body" {
+        all_of(
+            [same(both(text), left_to_none("B")) for c in TAKES_A for text in ["let f = (k: int) -> ${c}\nf(0)", "let k = 0\nlet v = ${c}\nv"]],
+        )
+    }
+    then "is lawful where the fn's failure holds it" {
+        all_of(
+            [same(both("enum C { C }\n" + bound(answer, c, " catch 0")), " | ") for c in TAKES_A for answer in ["Result<int, B>", "Result<int, A or B>", "Result<int, B or C>"]],
+        )
+    }
+    then "that is one of an enum's, taken by a lone pattern, is that enum" {
+        same(
+            both(
+                "enum E { X, Y }\nfn g() -> Result<int, E> { fail E.Y }\nfn f() -> int { g() catch .X -> 1 }\nf()",
+            ),
+            left_to_none("E"),
+        )
+    }
+}
+
+spec "a fn whose failure is written `_`" {
+    then "fails with what its `catch` leaves, and with that alone" {
+        all_of(
+            [same(built(bound("Result<int, _>", c, " catch { .B(s) -> s.length }")), "") for c in TAKES_A],
+        )
+    }
+    then "gains it beside what it fails with, which its callers are told" {
+        all_of(
+            [same(
+                built(
+                    "enum C { C }\nfn f(k: int) -> Result<int, _> {\n    if k == 9 { fail C.C }\n    let v = ${c}\n    v\n}\nf(0) catch { .C -> 0 }",
+                ),
+                "this `catch` leaves `B` to the body around it, which does not fail with it",
+            ) for c in TAKES_A],
+        )
+    }
+}

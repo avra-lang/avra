@@ -15,6 +15,7 @@
 //! SO A NAME IN AN ANSWER NEEDS NO MARK OF ITS OWN, whatever it is made of: a place, a count, a word. What an answer names a
 //! thing by, it was told by code it ran or by an answer it read, so where the meaning of the name moves, one of the two has. The
 //! one way round it is what a question vouches for (`vouched`), which is read by nobody.
+use @std.bits.{bits_of}
 use @std.engine.encoding.{Encoded, EngineBroken, EngineInts, EngineView, viewed, viewed_at}
 use @std.engine.hash.{EngineHash, hash}
 use @std.engine.print.{own_print, unnamed_print}
@@ -196,10 +197,6 @@ export type EngineImage = {
     listed: Bytes,
     print: EngineHash,
     every: bool,
-    /// Where each unit a set was kept of stands, by its id.
-    placed: Cell<Map<int, int>> = Cell.new({}),
-    /// The word of each row asked for that this image does not hold, by its unit's id.
-    lacked: Cell<Map<int, int>> = Cell.new({}),
 }
 
 /// The image whose units the chunks `laid` tell, in order, `every` saying whether those are every unit that runs.
@@ -285,21 +282,6 @@ impl EngineImage {
         )
     }
 
-    /// `place_told` of the unit numbered `id`; none for a row it lacks, remembered as that.
-    fn place_of(id: int) -> int? {
-        let known = self.placed.get().get(id)
-        if known != null { return known }
-        if self.lacked.get().has(id) { return null }
-        let name = unit_name(id)
-        if (name.text() ?? "").starts_with(ROW) && self.place_named(name) == null {
-            self.lacked.put(id, unit_word(name))
-            return null
-        }
-        let at = self.place_told(name)
-        if at != null { self.placed.put(id, at!) }
-        at
-    }
-
     /// Whether each unit of a chunk of another image's is one of this one's, by its print: the chunk that follows the word
     /// `after`, ends with `end` and tells the prints `list`. A unit's word is the same in both, so it stands in no chunk of
     /// this one's but those the same words fall in.
@@ -311,8 +293,19 @@ impl EngineImage {
     }
 }
 
-/// The list of an image's units where an engine kept it, and the chunks whose prints it has kept.
-type EngineListKept = { list: EngineHash, runs: Cell<Map<int, bool>> = Cell.new({}) }
+/// The list of an image's units where an engine kept it, the chunks whose prints it has kept, where each unit a set was
+/// kept of stands among them, by its id: the runtime's own at 0, which numbers no unit; and the word of each row asked for
+/// that the image does not hold, by its unit's id.
+type EngineListKept = {
+    list: EngineHash,
+    runs: Cell<Map<int, bool>> = Cell.new({}),
+    placed: Cell<List<int>> = Cell.new([]),
+    lacked: Cell<Map<int, int>> = Cell.new({}),
+}
+
+/// What a unit no set was kept of yet stands at, and one the image does not tell.
+const UNPLACED: int = -1
+const NOWHERE: int = -2
 
 /// Which units of a list of an image's, by chunk, are of the image that runs: the place past each chunk's last, whether that
 /// image holds the very chunk, and of one it does not which it holds, worked out as a set first tells a place there.
@@ -472,19 +465,20 @@ impl Engine {
         )
     }
 
-    /// The key the list of this image's units is kept under, kept the first time a set tells a place in it.
-    fn list_kept() -> EngineHash {
+    /// The list of this image's units, kept the first time a set tells a place in it.
+    fn list_kept() -> EngineListKept {
         let known = self.units_listed.get()
-        if known != null { return known!.list }
-        let list = self.kept_shared(LIST_KEPT, self.running_image()?.listed ?? NO_RUNS.saved())
-        self.units_listed.set(EngineListKept { list: list })
-        list
+        if known != null { return known! }
+        let kept = EngineListKept {
+            list: self.kept_shared(LIST_KEPT, self.running_image()?.listed ?? NO_RUNS.saved()),
+        }
+        self.units_listed.set(kept)
+        kept
     }
 
     /// The prints of each chunk of `image` that a place of `places`, least first, is in kept, once an engine.
     fn runs_kept(image: EngineImage, places: List<int>) {
-        let _ = self.list_kept()
-        let kept = self.units_listed.get()!.runs
+        let kept = self.list_kept().runs
         mut past = 0
         for p in places {
             if p < past || p >= image.count { continue }
@@ -572,20 +566,40 @@ impl Engine {
         closed
     }
 
-    /// The key of the set of the units `ids` that `image` tells, and of the runtime's.
+    /// The key of the set of the units `ids` that `image` tells, and of the runtime's. Its places are marked as bits, which
+    /// read back least first and none twice.
     fn units_kept(image: EngineImage, ids: List<int>) -> EngineHash {
-        let noted = [image.place_of(id) for id in ids].concat([image.place_told(C_UNIT.bytes())])
-        let places = [p! for p in noted if p != null].distinct().sorted_by_key(it)
-        self.runs_kept(image, places)
+        let kept = self.list_kept()
+        let noted = [0].concat(ids)
+        let places = [self.place_kept(image, kept, id) for id in noted]
+        let nowhere = [noted[i] for i, at in places if at == NOWHERE]
         self
             .set_kept(
                 EngineRan {
-                    list: self.list_kept(),
-                    places: places_told(places),
+                    list: kept.list,
+                    places: places_told(bits_of(places.filter(it != NOWHERE), image.count + 1).members()),
                     codes: [],
-                    lacked: ids.filter_map((id) -> image.lacked.get().get(id)).distinct().sorted_by_key(it),
+                    lacked: nowhere
+                        .filter_map((id) -> kept.lacked.get().get(id))
+                        .distinct()
+                        .sorted_by_key(it),
                 },
             )
+    }
+
+    /// Where a set tells the unit numbered `id`, the prints of the chunk it stands in kept the first time one does; `NOWHERE`
+    /// where it is none of what `image` tells, a row it lacks remembered as that.
+    fn place_kept(image: EngineImage, kept: EngineListKept, id: int) -> int {
+        let known = kept.placed.get().get(id) ?? UNPLACED
+        if known != UNPLACED { return known }
+        let name = if id == 0 { C_UNIT.bytes() } else { unit_name(id) }
+        let lacked = (name.text() ?? "").starts_with(ROW) && image.place_named(name) == null
+        if lacked { kept.lacked.put(id, unit_word(name)) }
+        let at = if lacked { NOWHERE } else { image.place_told(name) ?? NOWHERE }
+        if at != NOWHERE { self.runs_kept(image, [at]) }
+        while kept.placed.get().length <= id { kept.placed.push(UNPLACED) }
+        kept.placed.set_at(id, at)
+        at
     }
 
     /// Where nothing noted what `q` ran: the body print of its query, read by that query.

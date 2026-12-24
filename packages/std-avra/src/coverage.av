@@ -23,9 +23,17 @@ use @std.syntax.{
     shown as cover_shown,
     written_type,
 }
-use avra.{AvraArm, AvraArms, AvraPattern, AvraTrail, parse_avra_rule_id_catch_, parse_avra_rule_id_trail}
+use avra.{
+    AvraArm,
+    AvraArms,
+    AvraPattern,
+    AvraTrail,
+    parse_avra_rule_id_catch_,
+    parse_avra_rule_id_trail,
+}
 use features.arms.voices.{ARMS_BLOCK_MISSED, ARMS_MISSED, ARMS_UNREACHED, ARMS_UNREACHED_PAST}
 use features.arms.covers.{AvraTypedFile as ArmsTyped}
+use features.arms.lowers.{takes_all}
 use features.destructure.covers.{
     AvraCovering as DestructureCovering,
     AvraListReach,
@@ -35,7 +43,16 @@ use features.destructure.covers.{
 }
 use features.unions.covers.{member_ctors}
 use items.{AvraLaid, AvraVoice}
-use layouts.{LIST, MARKS, RESULT_HEAD, avra_answer, avra_payloads, avra_spread_of, language_layout}
+use layouts.{
+    LIST,
+    MARKS,
+    RESULT_HEAD,
+    avra_answer,
+    avra_payloads,
+    avra_spread_of,
+    language_layout,
+    union_members,
+}
 use laws.{AvraFault}
 use types.{AvraLayers, AvraTypedFile}
 
@@ -56,7 +73,25 @@ export impl AvraTypedFile {
         let tree = self.meant.tree
         let written = arms_in(tree, m)
         if written.is_empty() && blocks_arms(tree, m) { return [] }
-        let c = AvraCovering {
+        let c = self.covering(m)
+        let subject? = self.typed.terms.arguments(self.typed.slots[m]).first() else { return [] }
+        let ty = c.placed_at(term_at(self.typed.terms, subject))
+        if !c.known(ty) { return [] }
+        let arms? = c.arms_of(written, ty) else { return [] }
+        let space = CoverSpace { types: c.types.get() }
+        let result = coverage(space, ty, arms)
+        [self.missed_at(m, cover_shown(space, ty, w!, "")) for w in [result.missing] if w != null &&
+            !(blocks_arms(tree, m) && self.gives_unmatched(m)) &&
+            !(c.of_members(ty) && leaves_rest(tree, m))]
+            .concat(
+                [AvraFault { at: written[i].at, voice: unreached(taker(written.take(i))) } for i in result.unreachable],
+            )
+    }
+
+    /// What a match over the patterns the node `m` holds reaches: nothing yet.
+    fn covering(m: int) -> AvraCovering {
+        let tree = self.meant.tree
+        AvraCovering {
             seen: self.seen,
             types: Cell.new([]),
             made: Cell.new([]),
@@ -64,16 +99,25 @@ export impl AvraTypedFile {
             lists: list_reach(tree, m),
             records: [h! for e in record_patterns(tree, m) for h in [self.typed.head_of(e)] if h != null],
         }
-        let subject? = self.typed.terms.arguments(self.typed.slots[m]).first() else { return [] }
-        let ty = c.placed_at(term_at(self.typed.terms, subject))
-        if !c.known(ty) { return [] }
-        let arms? = c.arms_of(written, ty) else { return [] }
+    }
+
+    /// What `arms`, each its patterns and whether it is guarded, held by the node `m`, may leave of a value of the type
+    /// `of`: the members of a union, any other type whole; nothing where they take it all, or one names no member of the
+    /// union, which is refused as that.
+    fn arms_leave(m: int, of: SyntaxType, arms: List<AvraTaking>) -> List<SyntaxType> {
+        if arms.any((a) -> !a.guarded && a.patterns.any(takes_all)) { return [] }
+        let whole = union_members(self.seen.laying().seen(of))
+        let c = self.covering(m)
+        let ty = c.placed_at(of.term())
+        if !c.known(ty) { return whole }
+        if c.of_members(ty) && arms.any(it.patterns.any((p) -> c.names_none(p, ty))) { return [] }
+        let read = [CoverArm { pat: c.alternatives(a.patterns, ty) ?? CoverPat.Or([]), guarded: a.guarded } for a in arms]
         let space = CoverSpace { types: c.types.get() }
-        let result = coverage(space, ty, arms)
-        [self.missed_at(m, cover_shown(space, ty, w!, "")) for w in [result.missing] if w != null && !(blocks_arms(tree, m) && self.gives_unmatched(m)) && !(c.of_members(ty) && leaves_rest(tree, m))]
-            .concat(
-                [AvraFault { at: written[i].at, voice: unreached(taker(written.take(i))) } for i in result.unreachable],
-            )
+        if coverage(space, ty, read).missing == null { return [] }
+        let members = (c.made.get()[ty] ?? []).filter(it.member)
+        if members.is_empty() { return whole }
+        let others = (i: int) -> [CoverArm { pat: CoverPat.Ctor(j, [CoverPat.Any]), guarded: false } for j in 0..members.length if j != i]
+        [written_type(k.fields[0], MARKS) for i, k in members if coverage(space, ty, read.concat(others(i))).missing != null]
     }
 
     /// The value `witness` no arm of the node `m` takes, said at what holds the arms — an arms block at itself, naming
@@ -94,6 +138,9 @@ export impl AvraTypedFile {
         AvraFault { at: holder, voice: ARMS_MISSED.said({"holder": tree.lead(holder), "witness": witness}) }
     }
 }
+
+/// What one arm takes: a value any of `patterns` does, and where it is `guarded` only some of those.
+export type AvraTaking = { patterns: List<AvraPattern>, guarded: bool }
 
 /// The type the slot `s` of `terms` holds, as a term; a variable where it is not known.
 fn term_at(terms: SyntaxTerms, s: int) -> SyntaxTermWritten {
@@ -238,6 +285,9 @@ impl AvraCovering {
             _ -> null
         }
     }
+
+    /// Whether the pattern `p` names a variant the type at `ty` has none of.
+    fn names_none(p: AvraPattern, ty: int) -> bool { p.variant() != null && self.made_by(ty, it.name == ".${p.variant()!.written()}") == null }
 
     /// The variant pattern `p` over the type at `ty`, its payload's patterns over its fields' types.
     fn variant(p: AvraPattern, ty: int) -> CoverPat? {

@@ -55,6 +55,7 @@ use features.refs.types.{NAMES, names_relation}
 use held_as.{HELD, held_relation}
 use features.lists.planning.{planning_marks}
 use features.maps.voices.{vacancy}
+use features.failures.left.{AvraTypedFile as LeavingFile}
 use features.unions.checks.{either_said}
 use @std.meta.{source}
 use @std.derive.{parted_by_key}
@@ -195,12 +196,7 @@ export type AvraRelation = { holds: fn(AvraLayers, SyntaxType, SyntaxType) -> bo
 
 /// Each relation a fill asks, by its name: a `dyn` seat's impl, the declaration a `Ref` names, a key, what a value holds.
 once fn avra_relations() -> Map<string, AvraRelation> {
-    {
-        IMPL: impl_relation(),
-        NAMES: names_relation(),
-        KEYED: key_relation(),
-        HELD: held_relation(),
-    }
+    {IMPL: impl_relation(), NAMES: names_relation(), KEYED: key_relation(), HELD: held_relation()}
 }
 
 export once fn avra_lifts() -> List<SyntaxLift> {
@@ -764,8 +760,7 @@ impl AvraLayers {
     /// no spread — worn as `t`'s over the spread's arguments: none past a record it stands in, `beneath`.
     fn spread_members(t: SyntaxHead, n: string, beneath: List<SyntaxHead>) -> List<AvraTypeMember> {
         if beneath.contains(t) { return [] }
-        let spreads = [s for e in self.entries(t) for s in e.spreads]
-            .distinct_by(it.scheme.ty)
+        let spreads = [s for e in self.entries(t) for s in e.spreads].distinct_by(it.scheme.ty)
         [m with { scheme: m.scheme with { ty: made_type(FN, [s.scheme.ty.args()[0], m.scheme.ty.args()[1].filled(r.args())]), names: s.scheme.names } } for s in spreads for r in [avra_spread_of(s.scheme.ty)!] for h in [r.head()] if h != null for m in self.spread_named(h!, n, beneath.concat([t])) if m.property]
     }
 
@@ -1540,7 +1535,8 @@ export fn typed_meant(
 
 /// The tree `t`, whose sugars rewritten are `meant`, typed under the declared types `seen`, nearest first — the file's
 /// own `own` among them — each name it writes read as the head `head` gives it, asked one name at a time, a type
-/// parameter as `binders` binds it where it is written; `home` where the file stands.
+/// parameter as `binders` binds it where it is written; `home` where the file stands. Typed once more where a `catch` leaves
+/// a failure to a fn whose own is worked out, which then fails with it.
 export fn typed_under(
     t: SyntaxTree,
     meant: SyntaxMeant,
@@ -1552,7 +1548,7 @@ export fn typed_under(
 ) -> AvraTypedFile {
     let signed = (name: string) -> seen.signature(head(name))
     let found = avra_resolved(meant.tree)
-    AvraTypedFile {
+    let typed = (taking: Map<int, SyntaxType>) -> AvraTypedFile {
         source: t,
         meant: meant,
         typed: meant
@@ -1561,7 +1557,7 @@ export fn typed_under(
                 AVRA_SCOPING,
                 avra_typing(),
                 (n) -> signed(n)?.ty,
-                seen.facts(head) with { seats: (n) -> signed(n)?.seats ?? [], given_params: (n) -> signed(n)?.given_at() ?? {}, placed_at: (e, n) -> binders.placed_at(e, n), read_at: (e, n) -> owner_read(meant.tree, seen, e, head(n)) },
+                seen.facts(head) with { seats: (n) -> signed(n)?.seats ?? [], given_params: (n) -> signed(n)?.given_at() ?? {}, placed_at: (e, n) -> binders.placed_at(e, n), read_at: (e, n) -> owner_read(meant.tree, seen, e, head(n)), taking: taking },
                 resolved: found,
             ),
         own: own,
@@ -1571,6 +1567,9 @@ export fn typed_under(
         resolved: found,
         home: home,
     }
+    let once = typed({})
+    let left = once.failures_left()
+    if left.is_empty() { once } else { typed(left) }
 }
 
 impl AvraTypeMember {

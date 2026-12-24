@@ -1,0 +1,240 @@
+// A blob taken away under a build: whichever it is and whenever it goes, the build answers what one over a whole store
+// does, and so does each after it. A blob is taken from a running process by its store letting it go, and from every
+// process by zeros put over its record, or by its file removed.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, engine, in_force}
+use @std.engine.hash.{EngineHash, hash_of_words}
+use @std.engine.marks.{definitions, question}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EngineDiskStore, EnginePath, disk_store, memory_store}
+use @std.io.{list_dir, read_bytes, remove, write_bytes}
+use @std.test.{in_folder, same}
+
+@Encoded
+type TakenWords = { words: string }
+
+/// What a question made and keeps beside its answer: a blob in the store's segment, and one large enough for a file.
+@Encoded
+type TakenMade = { small: EngineHash, big: EngineHash }
+
+fn taken_ask(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: "".bytes() }.keyed() }
+
+/// The source, set from outside, and a question that keeps blobs beside its answer.
+fn taken_definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "taken source",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> TakenWords { words: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "taken made",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _a) -> {
+                let word = taken_word(0)
+                TakenMade {
+                    small: e.kept("small ${word}".bytes()),
+                    big: e.kept(taken_octets(word.length)),
+                }
+                    .saved()
+            },
+        },
+        ..definitions(),
+    ]
+}
+
+fn taken_octets(seed: int) -> Bytes { [(i * seed + seed) % 251 for i in 0..70000].bytes()! }
+
+/// Word `i` of the source.
+@question
+fn taken_word(i: int) -> string { TakenWords.from_saved(in_force().asked(taken_ask("taken source")))!.words.split(" ").get(i) ?? "none" }
+
+/// Word `i` twice.
+@question
+fn taken_twice(i: int) -> List<string> { [taken_word(i), taken_word(i)] }
+
+/// How long the blobs kept beside another question's answer are.
+@question
+fn taken_lengths() -> string { taken_lengths_read() }
+
+/// Those lengths, what names the blobs asked again where one is gone.
+fn taken_lengths_read() -> string {
+    let made = TakenMade.from_saved(in_force().asked(taken_ask("taken made")))!
+    let small? = in_force().blob_named(made.small) else { return taken_lengths_read() }
+    let big? = in_force().blob_named(made.big) else { return taken_lengths_read() }
+    "${small.length} ${big.length}"
+}
+
+/// Everything said of a source of `n` words.
+@question
+fn taken_all(n: int) -> string { [taken_twice(i).join("+") for i in 0..n].concat([taken_lengths()]).join(", ") }
+
+const WORDS: int = 3
+
+/// How many steps a process takes: before each, a blob may go.
+const STEPS: int = 5
+
+/// What a process over the store in `dir` answers of the source `words`, the blob `gone` taken from it before its step `at`.
+fn taken_process(dir: string, words: string, gone: EngineHash? = null, at: int = 0) -> string {
+    let store = disk_store(EnginePath(dir))
+    // LICENSED compiler.engine_context_set: each process of the spec is an engine of its own
+    ctx engine = Engine.opened(store, taken_definitions())
+    let e = ctx.engine
+    mut said: List<string> = []
+    for i in 0..STEPS {
+        if gone != null && i == at { store.let_go(gone!) }
+        match i {
+            0 -> { e.resumed("t") }
+            1 -> { e.set(taken_ask("taken source"), TakenWords { words: words }.saved()) }
+            2 -> { said.push(taken_twice(1).join("+")) }
+            3 -> { said.push(taken_all(WORDS)) }
+            _ -> { said.push(taken_lengths()) }
+        }
+    }
+    e.kept_frontier("t")
+    store.closed()
+    said.join("; ")
+}
+
+/// The segments under `dir`.
+fn taken_segments(dir: string) -> List<string> { ["${dir}/segments/${n}" for n in list_dir("${dir}/segments") catch [] if n.ends_with(".seg")] }
+
+/// The four octets of `b` at `at`, the lowest first.
+fn taken_low(b: Bytes, at: int) -> int { b.at(at) + b.at(at + 1) * 256 + b.at(at + 2) * 65536 + b.at(at + 3) * 16777216 }
+
+/// The eight octets of `b` at `at` as one word.
+fn taken_wide(b: Bytes, at: int) -> int {
+    let high = taken_low(b, at + 4)
+    taken_low(b, at) + (if high >= 2147483648 { high - 4294967296 } else { high }) * 4294967296
+}
+
+/// A record of a segment: where it starts, whether its octets are a file of their own, and what it is named by.
+type TakenRecord = { at: int, file: bool, of: EngineHash }
+
+/// The records of the segment `b`, in order.
+fn taken_records(b: Bytes) -> List<TakenRecord> {
+    mut out: List<TakenRecord> = []
+    mut at = 0
+    while at + 32 <= b.length && taken_low(b, at + 8) != 3 {
+        let file = taken_low(b, at + 8) == 1
+        out
+            .push(
+                TakenRecord {
+                    at: at,
+                    file: file,
+                    of: hash_of_words(taken_wide(b, at + 16), taken_wide(b, at + 24)),
+                },
+            )
+        at = at + 32 + (if file { 0 } else { (taken_low(b, at) + 7) / 8 * 8 })
+    }
+    out
+}
+
+/// The record `r` of the segment at `path` under `dir` taken from every process.
+fn taken_for_all(dir: string, path: string, r: TakenRecord) {
+    if r.file {
+        let _ = remove("${dir}/blobs/${r.of.spelled()}")
+        return
+    }
+    let b = read_bytes(path) catch "".bytes()
+    let _ = write_bytes(
+        path,
+        [if i >= r.at && i < r.at + 32 { 0 } else { b.at(i) } for i in 0..b.length].bytes()!,
+    )
+}
+
+/// What the source says in a first process, and in those after.
+const TAKEN_WAS: string = "one two three"
+
+/// What three processes after a first answer, each over a source of its own in `then`, the first process's record `i`
+/// taken away: from the second alone before its step `at`, or from all where `at` is none.
+fn taken_after(i: int, at: int?, then_: List<string>) -> string {
+    in_folder(
+        (dir) -> {
+            let _ = taken_process(dir, TAKEN_WAS)
+            let path = taken_segments(dir)[0]
+            let r = taken_records(read_bytes(path) catch "".bytes())[i]
+            if at == null { taken_for_all(dir, path, r) }
+            let second = if at == null { taken_process(dir, then_[0]) } else { taken_process(dir, then_[0], gone: r.of, at: at!) }
+            [second, ..[taken_process(dir, w) for w in then_.drop(1)]].join(" / ")
+        },
+    )
+}
+
+/// How many records a first process writes.
+fn taken_count() -> int {
+    in_folder(
+        (dir) -> {
+            let _ = taken_process(dir, TAKEN_WAS)
+            taken_records(read_bytes(taken_segments(dir)[0]) catch "".bytes()).length
+        },
+    )
+}
+
+/// What processes over `words` answer where nothing was lost, each over a store of its own.
+fn taken_whole(words: List<string>) -> string { [in_folder((dir) -> taken_process(dir, w)) for w in words].join(" / ") }
+
+/// The records which, taken away, moved an answer: each with when it went.
+fn taken_wrong(then_: List<string>) -> string {
+    let whole = taken_whole(then_)
+    let count = taken_count()
+    mut wrong: List<string> = []
+    for i in 0..count {
+        if taken_after(i, null, then_) != whole { wrong.push("${i} from all") }
+        for at in 0..STEPS { if taken_after(i, at, then_) != whole { wrong.push("${i} at ${at}") } }
+    }
+    "${count > 20} ${wrong.join(", ")}"
+}
+
+/// Whether a store still holds the record `i` of a first process, taken from that store alone, or from all.
+fn taken_stands(i: int, from_all: bool) -> bool {
+    in_folder(
+        (dir) -> {
+            let _ = taken_process(dir, TAKEN_WAS)
+            let path = taken_segments(dir)[0]
+            let r = taken_records(read_bytes(path) catch "".bytes())[i]
+            if from_all { taken_for_all(dir, path, r) }
+            let store = disk_store(EnginePath(dir))
+            if !from_all { store.let_go(r.of) }
+            let stands = store.contains(r.of)
+            store.closed()
+            stands
+        },
+    )
+}
+
+/// The records of a first process a store still holds once each was taken away.
+fn taken_standing() -> string {
+    [(if all { "${i} of all" } else { "${i}" }) for all in [false, true] for i in 0..taken_count() if taken_stands(i, all)]
+        .join(", ")
+}
+
+/// What `query` answers its asker in octets, then again once the store let go of that answer: whether they are the same.
+fn taken_octets_again(query: string) -> bool {
+    let store = memory_store()
+    // LICENSED compiler.engine_context_set: the spec's engine is one of its own
+    ctx engine = Engine.opened(store, taken_definitions())
+    let e = ctx.engine
+    e.set(taken_ask("taken source"), TakenWords { words: TAKEN_WAS }.saved())
+    let was = e.asked(taken_ask(query))
+    store.let_go(e.asked_hash(taken_ask(query)))
+    e.asked(taken_ask(query)) == was
+}
+
+spec "a blob taken away under a build" {
+    then "is made again for who asks a run's answer in octets" { taken_octets_again("taken made") }
+    then "is kept again where it is what an input was set to" { taken_octets_again("taken source") }
+    then "is held no more" { same(taken_standing(), "") }
+    then "moves no answer where nothing else changed, nor of the processes after" {
+        same(taken_wrong([TAKEN_WAS, TAKEN_WAS, "one 2 three"]), "true ")
+    }
+    then "moves none where the source did, nor where that is undone" {
+        same(taken_wrong(["one 2 three", TAKEN_WAS, "1 two three"]), "true ")
+    }
+    then "moves none where what keeps the blobs is worked out again" {
+        same(taken_wrong(["eleven two three", TAKEN_WAS]), "true ")
+    }
+}

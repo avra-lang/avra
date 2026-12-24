@@ -4,6 +4,9 @@
 //! read back. The first that answers otherwise ends it, so a question whose read vanished is never asked.
 use @std.engine.hash.{EngineHash}
 
+/// What a question is set to from outside: the hash of its answer, and its octets, which nothing works out again.
+type EngineSet = { answer: EngineHash, value: Bytes }
+
 impl Engine {
     /// The input `q` set to `value` from outside, as an editor sets a buffer: it answers `value` until it is unset. Set to
     /// what it answers already, nothing that read it is let go. What reads it names it, so the question is
@@ -11,9 +14,16 @@ impl Engine {
     fn set(q: EngineAsk, value: Bytes) {
         let _ = self.store.kept(q.question.saved())
         let kept = self.store.kept(value)
-        if self.set_inputs.get().get(q.key) == kept { return }
-        self.set_inputs.put(q.key, kept)
+        if self.set_inputs.get().get(q.key)?.answer == kept { return }
+        self.set_inputs.put(q.key, EngineSet { answer: kept, value: value })
         self.changed([q.key])
+    }
+
+    /// What the question known as `key` is set to, kept anew where the store lost it.
+    fn set_answer(key: EngineHash) -> EngineHash? {
+        let set? = self.set_inputs.get().get(key) else { return null }
+        if !self.store.contains(set.answer) { let _ = self.store.kept(set.value) }
+        set.answer
     }
 
     /// The input `q` read from the world again.
@@ -30,7 +40,7 @@ impl Engine {
         self.rows_forgotten()
         let graph = self.graph.get()
         // another engine that read through this one is told of all above
-        if !self.watchers.get().is_empty() { graph.given_up() }
+        if !self.watchers.get().is_empty() { let _ = graph.way_given(true) }
         graph.inputs_owed(keys)
         let told = graph.moved([p! for k in keys for p in [graph.place_of(k)] if p != null])
         if asked_while_kept() { self.kept_moved(true) }
@@ -63,7 +73,7 @@ impl Engine {
     fn held_here(q: EngineAsk) -> bool {
         self.outside_noted(q.key)
         let held = self.inquiry(true, () -> self.held_now(q.key))
-        held != null && self.store.contains(held!)
+        held != null
     }
 
     /// What `check` answers, made by one who asks `only` whether an answer stands, the program itself or a question: nothing

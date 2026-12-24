@@ -1,0 +1,77 @@
+//! A FRACTION ROUNDED INTO AN INT, laid where it is asked. A machine that rounds in one instruction is given LLVM's own
+//! rounding. x86_64 has none that every such machine knows, and LLVM would call the C library's, which no program names:
+//! there the conversion itself, which drops the fraction, is mended by one where the rounding asks for the int beside it.
+//! Whoever asks has shown that the fraction lies in an int's range, where each step here is exact.
+use @std.ir.{Rounding, rounding_code}
+
+extern fn strlen(text: ptr) -> int
+
+/// How the triples of the machines without the instruction begin.
+const NO_ROUNDING: string = "x86_64"
+
+/// A half and its negative, by their bits.
+const HALF: int = 4602678819172646912
+const LESS_HALF: int = -4620693217682128896
+
+/// LLVMRealPredicate codes (llvm-c/Core.h), by name.
+const REAL_OGT: int = 2
+const REAL_OGE: int = 3
+const REAL_OLT: int = 4
+const REAL_OLE: int = 5
+
+impl Emit {
+    /// The fraction `v` as the int `how` names.
+    fn rounded_to_int(v: ptr, how: Rounding) -> ptr {
+        let word = avra_llvm_int64_type(self.lc)
+        let toward_zero = () -> LLVMBuildFPToSI(self.b, v, word, "to_int")
+        match how {
+            .Trunc -> toward_zero(),
+            .Floor or .Ceil or .Nearest -> if triple_of(self.m).starts_with(NO_ROUNDING) {
+                self.stepped_from(v, toward_zero(), how)
+            } else {
+                avra_llvm_build_to_int(self.b, v, rounding_code(how), "to_int")
+            },
+        }
+    }
+
+    /// The int `how` names for the fraction `v`, `whole` being `v` with its fraction dropped.
+    fn stepped_from(v: ptr, whole: ptr, how: Rounding) -> ptr {
+        let back = avra_llvm_build_to_float(self.b, whole, "whole")
+        match how {
+            .Trunc -> whole,
+            .Floor -> avra_llvm_build_sub(self.b, whole, self.one_where(REAL_OLT, v, back), "floor"),
+            .Ceil -> avra_llvm_build_add(self.b, whole, self.one_where(REAL_OGT, v, back), "ceil"),
+            .Nearest -> {
+                let left = avra_llvm_build_fsub(self.b, v, back, "left")
+                let up = self.one_where(REAL_OGE, left, avra_llvm_const_double_bits(self.lc, HALF))
+                let down = self
+                    .one_where(REAL_OLE, left, avra_llvm_const_double_bits(self.lc, LESS_HALF))
+                avra_llvm_build_sub(
+                    self.b,
+                    avra_llvm_build_add(self.b, whole, up, "up"),
+                    down,
+                    "nearest",
+                )
+            },
+        }
+    }
+
+    /// 1 where the fractions `a` and `b` stand as `pred` says, else 0.
+    fn one_where(pred: int, a: ptr, b: ptr) -> ptr {
+        let stands = avra_llvm_build_fcmp(self.b, pred, a, b, "past")
+        avra_llvm_build_zext(self.b, stands, avra_llvm_int64_type(self.lc), "step")
+    }
+}
+
+/// The triple of the machine the module `m` is written for: this one's where it names none.
+fn triple_of(m: ptr) -> string {
+    let named = c_text(LLVMGetTarget(m))
+    if !named.is_empty() { return named }
+    let here = LLVMGetDefaultTargetTriple()
+    let triple = c_text(here)
+    LLVMDisposeMessage(here)
+    triple
+}
+
+/// The text C keeps at `at`.
+fn c_text(at: ptr) -> string { avra_bytes_adopted(at, strlen(at)).text_lossy() }

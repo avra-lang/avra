@@ -1,6 +1,6 @@
 //! A LIST OPENED ONCE, as the machine meets it: `Ins.Viewed` tests the list and fetches its length and where its cells
 //! lie, and each row that meets an open list's cells is a compare, a load or a store by those two, never the runtime's.
-use @std.ir.{Meets, Reg, ViewUse}
+use @std.ir.{BoxKind, Layout, Meets, Reg, ViewUse}
 
 /// An open list: how many cells it has, and where they lie.
 export type OpenList = { length: ptr, cells: ptr }
@@ -12,7 +12,7 @@ const LIST_LENGTH: int = 1
 const LIST_CELLS: int = 2
 const LIST_MARKS: int = 3
 
-/// The kind word of a list with no flag, under the bits that hold its kind and its flags.
+/// The kind word of a list or a record with no flag, under the bits that hold its kind and its flags.
 const KIND_AND_FLAGS: int = 65535
 const PLAIN_LIST: int = 1
 
@@ -36,7 +36,7 @@ impl Emit {
             met,
         )
         avra_llvm_position_at_end(self.b, looked)
-        let _ = avra_llvm_build_cond_br(self.b, self.may_open(box, need), opened, met)
+        let _ = avra_llvm_build_cond_br(self.b, self.may_open(list, need), opened, met)
         avra_llvm_position_at_end(self.b, opened)
         let length = avra_llvm_build_load(
             self.b,
@@ -72,8 +72,9 @@ impl Emit {
         phi
     }
 
-    /// Whether the list `box` may be met for `need`.
-    fn may_open(box: ptr, need: ViewUse) -> ptr {
+    /// Whether the list or record `list` may be met for `need`.
+    fn may_open(list: Reg, need: ViewUse) -> ptr {
+        let box = self.vals[list.index]
         let narrow = avra_llvm_int32_type(self.lc)
         let guard = avra_llvm_build_load(
             self.b,
@@ -90,7 +91,7 @@ impl Emit {
         )
         match need {
             .Read -> unguarded,
-            .Set -> self.both(unguarded, self.untold(box)),
+            .Set -> self.both(unguarded, self.untold(list)),
             .Own -> {
                 let count = avra_llvm_build_load(
                     self.b,
@@ -105,40 +106,43 @@ impl Emit {
                     avra_llvm_const_int(narrow, 1, 0),
                     "alone",
                 )
-                self.both(unguarded, self.both(alone, self.untold(box)))
+                self.both(unguarded, self.both(alone, self.untold(list)))
             },
         }
     }
 
-    /// Whether a cell of the list `box` may be written with nothing to tell: it is counted, no flag is set on it, and it
-    /// keeps no marks.
-    fn untold(box: ptr) -> ptr {
+    /// Whether a word may be written in a cell of `list` with nothing to tell: it is counted, no flag is set on it, and
+    /// where it is a list it keeps no marks. A record's layout says which of its cells hold words, so its marks are not
+    /// asked.
+    fn untold(list: Reg) -> ptr {
+        let plain = self.plain(self.vals[list.index])
+        if self.layouts[list.index] == Layout.Boxed(BoxKind.Record) { return plain }
+        self.both(plain, self.keeps_no_marks(self.vals[list.index]))
+    }
+
+    /// Whether `box` is counted, with no flag set on it.
+    fn plain(box: ptr) -> ptr {
         let narrow = avra_llvm_int32_type(self.lc)
-        let kind = avra_llvm_build_load(self.b, narrow, self.header_part(box, HEADER_KIND), "kind")
-        let plain = avra_llvm_build_and(
+        let word = avra_llvm_build_load(self.b, narrow, self.header_part(box, HEADER_KIND), "kind")
+        let kind = avra_llvm_build_and(
             self.b,
-            kind,
+            word,
             avra_llvm_const_int(narrow, KIND_AND_FLAGS, 0),
             "kind",
         )
-        let marks = avra_llvm_build_load(
+        avra_llvm_build_icmp(
             self.b,
-            avra_llvm_pointer_type(self.lc),
-            self.list_part(box, LIST_MARKS),
-            "marks",
+            INT_EQ,
+            kind,
+            avra_llvm_const_int(narrow, PLAIN_LIST, 0),
+            "plain",
         )
+    }
+
+    /// Whether the list `box` keeps no marks.
+    fn keeps_no_marks(box: ptr) -> ptr {
         let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
-        self
-            .both(
-                avra_llvm_build_icmp(
-                    self.b,
-                    INT_EQ,
-                    plain,
-                    avra_llvm_const_int(narrow, PLAIN_LIST, 0),
-                    "plain",
-                ),
-                avra_llvm_build_icmp(self.b, INT_EQ, marks, none, "unmarked"),
-            )
+        self.compared(INT_EQ, self.loaded_ptr(self.list_part(box, LIST_MARKS)), none)
     }
 
     fn both(a: ptr, b: ptr) -> ptr { avra_llvm_build_and(self.b, a, b, "both") }

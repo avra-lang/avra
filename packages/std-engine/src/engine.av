@@ -177,7 +177,7 @@ export type Engine = {
     stamped: Cell<Map<EngineHash, EngineStamped>> = Cell.new({}),
     /// Each question held here whose answer is this run's alone, or rests on one that is.
     fleeting: Cell<Map<EngineHash, bool>> = Cell.new({}),
-    set_inputs: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+    set_inputs: Cell<Map<EngineHash, EngineSet>> = Cell.new({}),
     /// Each engine a question here has read through, its id by its identity: asked again, through `reading()`, whether
     /// what was read still holds.
     partners: Cell<Map<string, int>> = Cell.new({}),
@@ -325,7 +325,7 @@ impl Engine {
     fn asked(q: EngineAsk) -> Bytes {
         let was = ran_aside()
         defer ran_again(was)
-        self.store.blob(self.asked_hash(q))!
+        self.octets_answered(q, self.asked_hash(q))
     }
 
     /// The hash of `q`'s answer; the question asking, if any, records that it read it.
@@ -480,9 +480,9 @@ impl Engine {
     /// What names this engine to another that reads through it, across processes where its store is on disk.
     fn identity() -> string { self.store.identity() ?? "engine ${self.id}" }
 
-    /// The hash of `q`'s answer: held in this process, or a trace's that still holds, or worked out now. An answer the
-    /// store no longer contains is none of these, whatever held or kept it, so it is worked out again. What a question on
-    /// a cycle answers while the cycle is open is held by nothing.
+    /// The hash of `q`'s answer: held in this process, or a trace's that still holds, or worked out now. A held answer is
+    /// not looked for in the store: whoever reads its octets finds it gone, and has it worked out again (`mended`). What a
+    /// question on a cycle answers while the cycle is open is held by nothing.
     fn answer_of(q: EngineAsk) -> EngineHash { self.answered_by(q, (d) -> d) }
 
     /// The hash of `q`'s answer as `answer_of` finds it, worked out — where nothing holds — under the definition `under`
@@ -491,7 +491,7 @@ impl Engine {
         let key = q.key
         if self.frames.get().is_empty() { self.climb_forgotten() }
         let held = self.held_now(key)
-        if held != null && self.store.contains(held!) {
+        if held != null {
             self.rows_owed(key)
             return held!
         }
@@ -528,11 +528,11 @@ impl Engine {
         }
     }
 
-    /// What the question known as `key` answers with nothing asked: what is held of it, where the store has it, or what
-    /// it answers on a cycle not closed.
+    /// What the question known as `key` answers with nothing asked: what is held of it, or what it answers on a cycle not
+    /// closed.
     fn answer_known(key: EngineHash) -> EngineHash? {
         let held = self.held_answer(key)
-        if held != null && self.store.contains(held!) {
+        if held != null {
             self.rows_owed(key)
             held
         } else {
@@ -629,10 +629,10 @@ impl Engine {
     /// The trace that answers `q` without running it: a set input's value, a stamped input's trace whose stamp still
     /// holds, or the newest trace whose every read still answers what it saw.
     fn standing(q: EngineAsk, definition: EngineDefinition) -> EngineTrace? {
-        let set = self.set_inputs.get().get(q.key)
+        let set = self.set_answer(q.key)
         if set != null { return EngineTrace { answer: set!, reads: [], rows: [], stamp: null } }
         if definition.body_print == null { return null }
-        if !definition.input { return self.trace_holding(q.key, (t) -> self.unbroken(t)) }
+        if !definition.input { return self.trace_holding(q.key, (t) -> self.held_as(q.key, t) || self.unbroken(t)) }
         let now? = (definition.stamp)(self, q.question.arguments) else { return null }
         self.trace_holding(q.key, (t) -> t.stamp == now)
     }
@@ -677,7 +677,7 @@ impl Engine {
             return held
         }
         if self.ran_failed.get().has(key) { return null }
-        let set = self.set_inputs.get().get(key)
+        let set = self.set_answer(key)
         if set != null {
             self.learned(key, set!, [], [], true)
             return set
