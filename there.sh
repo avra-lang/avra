@@ -952,19 +952,72 @@ given_late() { # <commit>
   local g; g=$(given); [ -x "$g" ] && [ ! -x "$TRUNKS/$1/avra3" ] && [ $(($(date +%s) - $(stat -c %Y "$g"))) -gt "$LATE_S" ] && pool_has "$1"
 }
 # The store <dir> gone in one step for whoever looks for it, and then what it held: a run that begins as it goes finds it whole or not at all.
+# LET_GO says its name.
 shed() { # <dir>
-  local to=$TEMP/shed-${1##*/}.$$; mkdir -p "$TEMP"; mv "$1" "$to" 2>/dev/null && emptied "$to"
+  local to=$TEMP/shed-${1##*/}.$$; mkdir -p "$TEMP"
+  # the shared stores laid since name one of an older store by a link, which would name nothing
+  [ -z "${STORES:-}" ] || find "$STORES" -mindepth 2 -maxdepth 2 -type l -lname "$(readlink -f "$1")" -delete 2>/dev/null
+  mv "$1" "$to" 2>/dev/null && { LET_GO="${LET_GO:-} ${1##*/}"; emptied "$to"; }
+}
+# Whether no run at work may still want the folder <dir>, which one made by hand and no live line names as its store: none is older than it,
+# none says its name in its line, in what that reads or in a script of its tree one of them calls, and no process stands in it, holds it
+# open or was told of it. Where that cannot be read, one may.
+unwanted() { # <dir>
+  local as=; ! lays_tree || as="sudo -n"
+  [ "$(echo "$1" | $as perl -e '
+    my ($w, $lanes, $tree) = @ARGV; chomp(my $d = <STDIN>); my ($name) = $d =~ m{([^/]+)$}; my $made = (stat $d)[9] or exit;
+    my $named = qr{/\Q$name\E(?![\w.-])};
+    sub said { my $f = shift; return "" if !-f $f || -s _ > 1 << 21; open my $h, "<", $f or return ""; local $/; <$h> // "" }
+    for my $f (glob "$w/live/*") {
+      my $since = (stat $f)[9]; exit if !$since || $since <= $made;
+      my ($run) = $f =~ m{([^/]+)$}; my ($lane) = said($f) =~ /^(\S+)/; my %read;
+      my @text = map { said("$w/runs/$run/$_") } "line", "in";
+      while (@text) {
+        my $t = shift @text; exit if $t =~ $named;
+        for ($t =~ m{[\w./+-]+}g) { s{^\Q$tree\E/|^\./}{}; push @text, said("$lanes/$lane/$_") if m{^[^/].*\.(?:sh|in|js|pl)$} && !$read{$_}++ }
+      }
+    }
+    for my $p (glob "/proc/[0-9]*") {
+      my $told = join "\n", map { readlink($_) // "" } "$p/cwd", "$p/root", "$p/exe", glob "$p/fd/*";
+      for my $f ("maps", "environ", "cmdline") { open my $h, "<", "$p/$f" or next; local $/; $told .= "\n" . (<$h> // "") }
+      exit if $told =~ m{/(?:own|store|stores/[^/\s]+)$named};
+    }
+    print "unwanted"' "$W" "$LANES" "$TREE")" = unwanted ]
+}
+# The stores of a run's own that no live run names, and nothing wrote for OWN_MINUTES, gone, a landing's line's after LINE_MINUTES: each run
+# touches its own as it begins and ends. So do the folders lanes made by hand, there or beside what the tools keep in a shared store,
+# never before HAND_MINUTES, since none of them comes back by itself.
+HAND_MINUTES=30
+stale_stores() {
+  local live d name old
+  live=$(awk '$4 ~ /^own:/ { sub(/^own:/, "", $4); print $4 }' "$W"/live/* 2>/dev/null)
+  for d in "$NAMED"/* ${STORES:+"$STORES"/*/*}; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    name=${d##*/}; old=$OWN_MINUTES
+    case $d in "$NAMED"/*) ! printf '%s\n' "$live" | grep -qxF "$name" || continue ;; *) case $name in engine*|answers|wisp2-*) continue ;; esac ;; esac
+    case $name in line-*) old=$LINE_MINUTES ;; beside-*) ;; *) [ "$old" -ge "$HAND_MINUTES" ] || old=$HAND_MINUTES ;; esac
+    [ -z "$(find "$d" -mmin -"$old" -print -quit 2>/dev/null)" ] || continue
+    case $name in line-*|beside-*) ;; *) unwanted "$d" || continue ;; esac
+    shed "$d"
+  done
 }
 # The named store of the live run <run> marked used, so its wait is counted from the end of the last run there.
 own_used() { # <run>
   local o; o=$(own_dir "$1" "$(cut -d' ' -f4 "$W/live/$1")"); [ -z "$o" ] || [ ! -d "$o" ] || touch "$o"
 }
-# Where fewer than <mb> MB stand free: the named stores no live run names gone by shorter and shorter waits, until as many do.
+# Where fewer than <mb> MB stand free: those stores gone by shorter and shorter waits, until as many do.
 # Each begins as links to what the shared store holds, so one that comes back costs its next run a colder start alone, and a
 # lane that was here in the last half hour finds its own, as it does its home.
 OWN_WAITS="180 60 30"
 own_shed() { # <mb>
   local OWN_MINUTES; for OWN_MINUTES in $OWN_WAITS; do [ "$(free_mb)" -ge "$1" ] || stale_stores; done
+}
+# The same while the run <run> is at work, once its disk has less than a run begins with, at most once a minute: it is told what went.
+own_lacking() { # <run>
+  local LET_GO= was; was=$(free_mb)
+  [ "$was" -lt "$FLOOR" ] && [ -z "$(find "$W/runs/$1/cleared" -mmin -1 2>/dev/null)" ] || return 0
+  touch "$W/runs/$1/cleared"; own_shed "$ROOMY"
+  [ -z "$LET_GO" ] || echo "remote: this runner's disk had $was MB left, so it let go of what no live run names and nothing wrote for a while:$LET_GO; $(free_mb) MB are free now" >> "$W/runs/$1/err"
 }
 
 # What the pool holds of <commit>'s trunk unpacked in <dir>, and nothing of it laid here.
@@ -1274,19 +1327,6 @@ tmp_looked() {
 }
 # A lane was seen: what a runner may let go of once its disk is short.
 seen() { mkdir -p "$W/seen"; touch "$W/seen/$1"; }
-# The named stores that no live run names and nobody touched for OWN_MINUTES gone, a landing's line's after LINE_MINUTES: each run
-# touches its own as it begins and ends. A folder some run made there by hand is named by none, so it stands while a run older than it lives.
-stale_stores() {
-  local live d name old
-  live=$(awk '$4 ~ /^own:/ { sub(/^own:/, "", $4); print $4 }' "$W"/live/* 2>/dev/null)
-  for d in "$NAMED"/*; do
-    [ -d "$d" ] || continue
-    name=${d##*/}
-    printf '%s\n' "$live" | grep -qxF "$name" && continue
-    case $name in line-*) old=$LINE_MINUTES ;; *) old=$OWN_MINUTES ;; esac
-    { case $name in line-*|beside-*) false ;; esac && [ -n "$(find "$W/live" -type f ! -newer "$d" -print -quit 2>/dev/null)" ]; } || [ -z "$(find "$d" -maxdepth 0 -mmin +"$old" 2>/dev/null)" ] || shed "$d"
-  done
-}
 # The per-compiler roots under the machine stores gone, oldest-used first, where the disk is short: one root a
 # 64-hex digest, a `noted-` engine or an `unnamed-` process name, never a root a store stands on (`standing` locked),
 # touched in ROOT_MINUTES, or not a root at all.
@@ -1729,7 +1769,7 @@ B
     # what came meanwhile is given to the lane, and the caches another compiler wrote let go, as `go` did before
     trunk_awaited "$4"; cmp -s "$(given)" "$LANES/$4/.warm-bin/avra3" || { equipped "$4"; caches_by "$4" "$(compiler_id "$4")" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
     given_said > "$r/err"; [ "$3" = share ] || jobs_ended all
-    free_mb > "$r/free"; while sleep 5 && [ -e "$W/live/$2" ]; do free_mb >> "$r/free"; jobs_ended; done & looks=$!
+    free_mb > "$r/free"; while sleep 5 && [ -e "$W/live/$2" ]; do free_mb >> "$r/free"; jobs_ended; own_lacking "$2"; done & looks=$!
     OWN_TMP=$TEMP/$2; mkdir -p "$OWN_TMP/$SHARED_TMP"; chmod 1777 "$OWN_TMP"; mkdir -p -m 700 "/tmp/$SHARED_TMP"
     if lays_tree; then at_tree "$LANES/$4" systemd-run --quiet --scope --collect --unit="$(unit_of "$2")" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
     echo $? > "$r/status.next"; kill "$looks"; free_mb >> "$r/free"; own_used "$2"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2"; c=$?
