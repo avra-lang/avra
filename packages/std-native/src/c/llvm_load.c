@@ -27,7 +27,7 @@
     X(LLVMConstArray2) X(LLVMConstInBoundsGEP2) X(LLVMConstInt) X(LLVMConstIntGetSExtValue) X(LLVMConstIntGetZExtValue) \
     X(LLVMConstNull) X(LLVMConstPointerNull) X(LLVMConstPtrToInt) X(LLVMConstReal) X(LLVMConstStringInContext) \
     X(LLVMConstStringInContext2) X(LLVMConstStructInContext) X(LLVMContextCreate) X(LLVMContextDispose) \
-    X(LLVMContextSetDiscardValueNames) X(LLVMCountBasicBlocks) X(LLVMCountParamTypes) X(LLVMCreateBuilderInContext) \
+    X(LLVMContextSetDiscardValueNames) X(LLVMCountBasicBlocks) X(LLVMCreateBuilderInContext) \
     X(LLVMCreateEnumAttribute) X(LLVMCreateMemoryBufferWithMemoryRange) \
     X(LLVMCreatePassBuilderOptions) X(LLVMCreateStringAttribute) X(LLVMCreateTargetDataLayout) X(LLVMCreateTargetMachine) \
     X(LLVMDeleteFunction) X(LLVMDeleteGlobal) X(LLVMDisposeBuilder) X(LLVMDisposeErrorMessage) X(LLVMDisposeMemoryBuffer) \
@@ -40,7 +40,7 @@
     X(LLVMGetInsertBlock) X(LLVMGetIntTypeWidth) X(LLVMGetLinkage) X(LLVMGetMDKindIDInContext) X(LLVMGetModuleContext) \
     X(LLVMGetModuleDataLayout) X(LLVMGetNamedFunction) X(LLVMGetNamedGlobal) X(LLVMGetNextBasicBlock) \
     X(LLVMGetNextFunction) X(LLVMGetNextGlobal) X(LLVMGetNextInstruction) X(LLVMGetNumOperands) X(LLVMGetOperand) \
-    X(LLVMGetOrInsertComdat) X(LLVMGetParam) X(LLVMGetParamTypes) X(LLVMGetReturnType) X(LLVMGetSection) X(LLVMGetTarget) \
+    X(LLVMGetOrInsertComdat) X(LLVMGetParam) X(LLVMGetReturnType) X(LLVMGetSection) X(LLVMGetTarget) \
     X(LLVMGetTargetFromTriple) X(LLVMGetTypeContext) X(LLVMGetTypeKind) X(LLVMGetUndef) X(LLVMGetUnnamedAddress) \
     X(LLVMGetValueName) X(LLVMGetValueName2) X(LLVMGlobalCopyAllMetadata) X(LLVMGlobalGetValueType) \
     X(LLVMGlobalSetMetadata) X(LLVM_NATIVE_ASMPRINTER) X(LLVM_NATIVE_TARGET) \

@@ -6,7 +6,7 @@
 //! A field is looked up only on a path whose root refuses the write.
 use @std.syntax.{SyntaxResolved, SyntaxType}
 use avra.{
-    AvraControl,
+    AvraDeferral,
     AvraFn_,
     AvraLet_,
     AvraParam,
@@ -15,7 +15,7 @@ use avra.{
     AvraState_,
     AvraStep,
     parse_avra_rule_id_argument,
-    parse_avra_rule_id_control,
+    parse_avra_rule_id_deferral,
     parse_avra_rule_id_fn_,
     parse_avra_rule_id_let_,
     parse_avra_rule_id_param,
@@ -28,6 +28,7 @@ use feature.{CLOSES_ROLE, RECEIVER_ROLE}
 use called.{AvraTypedFile as CalledFile}
 use features.bindings.voices.{unassignable, value_written}
 use features.closures.voices.{caught_self_written, caught_written}
+use features.defers.checks.{AvraTypedFile as DefersFile}
 use features.defers.voices.{deferred_written}
 use features.impls.voices.{unmarked_receiver}
 use items.{AvraVoice, avra_lowering}
@@ -162,15 +163,14 @@ export impl AvraTypedFile {
     /// change, or through a `state` field on the way, whose box is written whatever holds the record. `kept` says it of a
     /// binding nothing writes.
     fn write_refused(path: int, p: AvraPrefix, kept: fn(string) -> AvraVoice = unassignable) -> AvraVoice? {
-        let why? = self.root_refused(path, p.root, kept) else { return null }
-        if self.shared_along(p) { null } else { why }
+        self.ended_along(p) ?? if self.shared_along(p) { null } else { self.root_refused(path, p.root, kept) }
     }
 
     /// The fault of a write along the path `p`, written as the node `path` and said at `at`: none where the write lands. A value
     /// no binding holds takes none, for nobody reads it after.
     fn write_fault(at: int, path: int, p: AvraPrefix) -> AvraFault? {
         let past = [i + 1 for i, s in p.steps if !reaches_place(self.step_of(s))].last() ?? 0
-        let why = if past > 0 || !self.names_place(p.root) && !self.shared_along(p) {
+        let why = self.ended_along(p) ?? if past > 0 || !self.names_place(p.root) && !self.shared_along(p) {
             self.value_kept([p.root].concat(p.steps.take(past)))
         } else {
             self.write_refused(path, p)
@@ -182,7 +182,7 @@ export impl AvraTypedFile {
     /// which such a call may use up for its answer, or for what else it does — so it is refused where the value may be one a
     /// binding holds, which the call reads as writing, and owed where nobody reads its answer.
     fn call_fault(e: int, p: AvraPrefix) -> AvraFault? {
-        if self.names_place(p.root) || self.shared_along(p) { return self.write_fault(e, p.root, p) }
+        if self.names_place(p.root) || self.shared_along(p) || self.ended_along(p) != null { return self.write_fault(e, p.root, p) }
         if self.may_be_held(p.root) { return self.value_fault(e, p, AvraTelling.Beside) }
         if self.call_unread(e) { self.value_fault(e, p, AvraTelling.Owed) } else { null }
     }
@@ -217,8 +217,8 @@ export impl AvraTypedFile {
             if holds { return null }
             if tree.rule_of(e) == parse_avra_rule_id_fn_ { return null }
             if self.makes_lambda(e) { return AvraCatcher.Lambda }
-            if tree.rule_of(e) == parse_avra_rule_id_control {
-                let c = AvraControl { tree: tree, at: e }
+            if tree.rule_of(e) == parse_avra_rule_id_deferral {
+                let c = AvraDeferral { tree: tree, at: e }
                 if inner == c.body()?.at || inner == c.later()?.at {
                     return AvraCatcher
                         .Deferred(if c.failing() != null { "errdefer" } else { "defer" })

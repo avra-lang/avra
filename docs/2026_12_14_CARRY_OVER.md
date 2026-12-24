@@ -297,7 +297,7 @@ for non-kept rows. Task: avra-9nv2.1 (the registry itself), .2 (type.*), .3 (man
 | `type.format_shape` | two holes need a literal between them to be split | missing | no voice in std-avra/std-syntax (corpus scan) | features/formats / str_lit |
 | `type.fraction_pattern` | a number pattern matches an `int` | missing | no voice in std-avra/std-syntax (corpus scan) | features/enums (patterns) |
 | `type.guard_value` | `guarded` is lowered where it is called — handed on uncalled it would run nothing | missing | no voice in std-avra/std-syntax (corpus scan) | features/tasks (+ select) |
-| `type.handle_cycle` | a type that holds a handle cannot reach itself | missing | no voice in std-avra/std-syntax (corpus scan) | features/impls |
+| `type.handle_cycle` | a value that ends by its type's `defer` cannot hold itself | missing | avra-35ol.57.167; `Handle` is gone | features/impls |
 | `type.host_absence` | a runtime row's seat takes no absence — core's C reads every pointer it is handed | missing | no voice in std-avra/std-syntax (corpus scan) | features/fns (extern/host) |
 | `type.host_fn` | a host fn defines the symbol its name spells — its seats and its answer are words and pointers a host hands over, plain | partial | "`${name}` is left to the host here as `${shown}`… a symbol names one fn" | features/fns (extern/host) |
 | `type.host_seat` | a `mut` host seat wears a cell C may write, and is handed a local | missing | no voice in std-avra/std-syntax (corpus scan) | features/fns (extern/host) |

@@ -1,4 +1,4 @@
-// A handle C answers, in a real program: closed once, at its last reference or by `close()`, and read as C's own word.
+// What C opens, held by a type whose `defer` closes it, in a real program: closed once, as its last holder lets it go.
 use tested.{standing}
 use tests.support.packaged.{package_run}
 use @std.test.{same}
@@ -9,7 +9,7 @@ let _ = standing()
 const PAGES_C: string = "#include <stdio.h>\n#include <stdlib.h>\nvoid* page_open(int n) { if (n < 0) return NULL; int* p = malloc(sizeof(int)); *p = n; printf(\"open %d;\", n); fflush(stdout); return p; }\nint page_read(void* p) { return *(int*)p; }\nvoid page_close(void* p) { printf(\"close %d;\", *(int*)p); fflush(stdout); free(p); }\nint word_open(int n) { printf(\"take %d;\", n); fflush(stdout); return n; }\nint word_close(int n) { printf(\"give %d;\", n); fflush(stdout); return 0; }\n"
 
 /// The program's own words for them.
-const PAGES: string = "use @std.meta.{resource}\n\nextern fn page_close(p: ptr)\nextern fn page_open(n: i32) -> Handle<Page>?\nextern fn page_read(p: Handle<Page>) -> i32\nextern fn word_close(n: i32) -> i32\nextern fn word_open(n: i32) -> Handle<Word>\n\n@resource(page_close)\ntype Page = { }\n\n@resource(word_close)\ntype Word = { }\n\n"
+const PAGES: string = "extern fn page_close(p: ptr)\nextern fn page_open(n: i32) -> ptr?\nextern fn page_read(p: ptr) -> i32\nextern fn word_close(n: i32) -> i32\nextern fn word_open(n: i32) -> i32\n\ntype Page = {\n    raw: ptr,\n    defer page_close(self.raw)\n}\n\ntype Word = {\n    raw: int,\n    defer word_close(self.raw)\n}\n\nfn opened(n: int) -> Page? {\n    let p? = page_open(n) else { return null }\n    Page { raw: p }\n}\n\n"
 
 /// What the program `body`, over those words, prints.
 fn ran(body: string) -> string {
@@ -22,28 +22,28 @@ fn ran(body: string) -> string {
     )
 }
 
-spec "a handle C answers" {
+spec "what C opens, held by a type that ends" {
     then "is closed when its last reference goes, and read by C as its own word" {
         same(
             ran(
-                "fn use_one() -> int {\n    let h? = page_open(7) else { return 0 }\n    let same_one = [h, h]\n    page_read(same_one[1])\n}\nprintln(\"read \${use_one()}\")\n",
+                "fn use_one() -> int {\n    let h? = opened(7) else { return 0 }\n    let same_one = [h, h]\n    page_read(same_one[1].raw)\n}\nprintln(\"read \${use_one()}\")\n",
             ),
             "open 7;close 7;read 7",
         )
     }
-    then "is closed once by `close()`" {
+    then "is closed at once where its one holder lets it go" {
         same(
             ran(
-                "fn use_one() {\n    let h? = page_open(3) else { return }\n    h.close()\n    h.close()\n    println(\"asked\")\n}\nuse_one()\n",
+                "fn use_one() {\n    let h: Cell<Page?> = Cell.new(opened(3))\n    h.set(null)\n    h.set(null)\n    println(\"asked\")\n}\nuse_one()\n",
             ),
             "open 3;close 3;asked",
         )
     }
-    then "is absent where C answers its null pointer" { same(ran("println(\"\${page_open(-1) == null}\")\n"), "true") }
+    then "is absent where C answers its null pointer" { same(ran("println(\"\${opened(-1) == null}\")\n"), "true") }
     then "of a word is one whatever the word, zero among them" {
         same(
             ran(
-                "fn hold() -> int {\n    let _w = word_open(0)\n    1\n}\nprintln(\"\${hold()}\")\n",
+                "fn hold() -> int {\n    let _w = Word { raw: word_open(0) }\n    1\n}\nprintln(\"\${hold()}\")\n",
             ),
             "take 0;give 0;1",
         )
@@ -51,7 +51,7 @@ spec "a handle C answers" {
     then "held in a record is closed with it" {
         same(
             ran(
-                "type Book = { page: Handle<Page>? }\nfn hold() -> bool {\n    let b = Book { page: page_open(5) }\n    b.page != null\n}\nprintln(\"\${hold()}\")\n",
+                "type Book = { page: Page? }\nfn hold() -> bool {\n    let b = Book { page: opened(5) }\n    b.page != null\n}\nprintln(\"\${hold()}\")\n",
             ),
             "open 5;close 5;true",
         )

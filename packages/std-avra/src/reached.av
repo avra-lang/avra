@@ -11,6 +11,8 @@ use @std.ir.{Ins, RtFlag, RtKind, hosted_symbol, rt_links}
 use @std.process.at_once.{cores_at_once}
 use ahead.{AvraPieceAhead, largest_first}
 use beside.{AvraProgramReach}
+use features.defers.ended.{leaving}
+use features.defers.members.{LEFT}
 use features.unwraps.placed.{AvraForcedIn, AvraUnit as PlacedUnit}
 use items.{AvraCause, AvraPackageFile, AvraSourceFile, AvraSpan, AvraSymbol, AvraVoice, voice_kind}
 use lowers.{
@@ -47,6 +49,7 @@ use package.{
     unjudged,
 }
 use rounds.{AvraClosureSite, AvraReachedPiece, AvraRound, AvraRoundOf, AvraWalked}
+use unheld.{AvraPackage as UnheldPackage}
 use walks.{walked}
 
 /// A unit as a link knows it, sixteen octets long: the hash of the name its symbol spells, which no two share.
@@ -57,13 +60,15 @@ export type AvraUnitId = { of: EngineHash }
 export fn unit_id(name: string) -> AvraUnitId { AvraUnitId { of: hash(name.bytes()) } }
 
 /// A unit without its code: which it is, the units its code calls, those it asks, whether anything in it is refused, each
-/// fn in it whose context reads are refused where a question reaches that fn, and whether it calls a row of the scheduler's.
+/// fn in it whose context reads are refused where a question reaches that fn, whether it calls a row of the scheduler's, and
+/// the units a program that reaches it runs once its entry is done, among those it calls.
 @Encoded
-export type AvraUnitCalls = { id: AvraUnitId, calls: List<AvraUnitId>, asks: List<AvraUnitId>, refused: bool, untold: List<AvraSymbol> = [], waits: bool = false }
+export type AvraUnitCalls = { id: AvraUnitId, calls: List<AvraUnitId>, asks: List<AvraUnitId>, refused: bool, untold: List<AvraSymbol> = [], waits: bool = false, leaves: List<AvraSymbol> = [] }
 
 /// What a definition asks of a program: the symbol declaring each fn its code asks and each instance it wants, the calls
-/// an instance of a generic makes of one, its units without their code, and each fn it leaves to the host, by name. No place in a file is part of it, so moving
-/// one moves nothing.
+/// an instance of a generic makes of one, its units without their code, each fn it leaves to the host, by name, whether it is
+/// refused, and whether it breaks a law past its own types (`unheld.av`). No place in a file is part of it, so moving one moves
+/// nothing.
 @Encoded
 export type AvraPieceCalls = {
     asks: List<AvraSymbol>,
@@ -72,6 +77,7 @@ export type AvraPieceCalls = {
     units: List<AvraUnitCalls>,
     hosted: List<string>,
     refused: bool,
+    astray: bool = false,
 }
 
 /// What a program reaches of one file.
@@ -89,8 +95,12 @@ export type AvraReached = {
     stands: bool,
     /// Whether it links a scheduler: some code it reaches calls a runtime row that is the scheduler's.
     waits: bool = false,
+    /// The unit that empties each module `state` it reaches that holds a value that ends by its type's `defer`.
+    leaves: List<AvraSymbol> = [],
     /// Each definition it asks, by its identity.
     asked: List<AvraDefinerId> = [],
+    /// Those that break a law past their own types.
+    astray: List<AvraDefiner> = [],
     /// Why it does not stand, each in the order the walk met it: none where it stands.
     falls: List<AvraFall> = [],
 }
@@ -115,7 +125,7 @@ impl AvraReached {
     /// What is said beside it is judged by this, its entry the file `entry`.
     fn reach(entry: AvraPackageFile) -> AvraProgramReach {
         let asked = self.asked.grouped_by(it.of)
-        AvraProgramReach { entry: entry, files: self.files, asks: (d) -> asked.has(definer_id(d).of), hosted: self.hosted }
+        AvraProgramReach { entry: entry, files: self.files, asks: (d) -> asked.has(definer_id(d).of), astray: self.astray, hosted: self.hosted }
     }
 
     /// Every package a definition it asks stands in, in the order it first reaches each.
@@ -333,13 +343,14 @@ fn reads_tick(i: Ins) -> bool {
 }
 
 /// A piece the walk took: its site, written, and the definition it is of, but for the entry's; where it stands, its units
-/// without their code and each fn it leaves to the host.
+/// without their code, each fn it leaves to the host, and whether it breaks a law past its own types.
 type AvraTaken = {
     site: Bytes?,
     definer: AvraDefinerId?,
     home: AvraPackageFile,
     units: List<AvraUnitCalls>,
     hosted: List<string>,
+    astray: bool = false,
 }
 
 /// A unit among the pieces taken: which piece, and its place there.
@@ -411,6 +422,7 @@ fn closure_walked(c: AvraClosure) -> AvraClosureTaken {
                         home: w.home,
                         units: units_owed(gone.units, c.reaches),
                         hosted: gone.hosted,
+                        astray: gone.astray,
                     },
                 )
             for n in gone.next {
@@ -441,13 +453,15 @@ fn unstanding(falls: List<AvraFall>) -> AvraReached { AvraReached { homes: [], f
 impl AvraUnit {
     /// It without its code.
     fn without_code() -> AvraUnitCalls {
+        let leaves = [a.symbol for a in self.asked if a.symbol.field == LEFT]
         AvraUnitCalls {
             id: unit_id(self.symbol.spelled()),
-            calls: called_by(self).distinct().map(unit_id),
+            calls: called_by(self).concat(leaves.map(it.spelled())).distinct().map(unit_id),
             asks: ids_asked(self.asked),
             refused: !self.refused.is_empty(),
             untold: self.untold.map(it.definer).distinct(),
             waits: self.ins.any(row_waits),
+            leaves: leaves,
         }
     }
 
@@ -492,7 +506,7 @@ impl AvraPackage {
         d: AvraDefiner,
         instance: AvraInstanced?,
         linking: EngineLocation?,
-    ) -> AvraPieceCalls { self.piece_of(d, instance, linking).without_code() }
+    ) -> AvraPieceCalls { self.piece_of(d, instance, linking).without_code() with { astray: self.breaks_past(d) } }
 
     /// Which unit of the definition `d`, `instance` of it where it lowers one, is `id`, by place: none where none is. A
     /// caller reads this alone of what it calls, so a body that calls something new moves no caller.
@@ -516,7 +530,10 @@ impl AvraPackage {
     fn linked_piece(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPiece { self.settled_piece(d) ?? self.piece_of(d, instance, linking) }
 
     /// What `linked_piece` asks.
-    fn linked_calls(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPieceCalls { self.settled_piece(d)?.without_code() ?? self.piece_calls(d, instance, linking) }
+    fn linked_calls(d: AvraDefiner, instance: AvraInstanced?, linking: EngineLocation?) -> AvraPieceCalls {
+        let settled? = self.settled_piece(d) else { return self.piece_calls(d, instance, linking) }
+        settled.without_code() with { astray: self.breaks_past(d) }
+    }
 
     /// The top level of this package's file at `path`, as the program it is the entry of asks it.
     fn entry_piece(path: string) -> AvraPiece {
@@ -703,8 +720,10 @@ impl AvraPackage {
             files: taken.map(it.home).distinct_by(it.shown()),
             hosted: taken.flat_map(it.hosted).distinct(),
             asked: [d! for t in taken for d in [t.definer] if d != null].distinct(),
+            astray: [AvraClosureSite.from_saved(t.site!)!.definer for t in taken if t.astray && t.site != null].distinct(),
             stands: true,
             waits: entry.waits || units.any((u) -> at(u).waits),
+            leaves: units.flat_map((u) -> at(u).leaves),
         }
     }
 
@@ -787,6 +806,10 @@ impl AvraPackage {
     @question
     fn links_scheduler(path: string) -> bool { self.reached(path).waits }
 
+    /// The units the program at `path` runs once its entry is done (`leaving`).
+    @question
+    fn left_by(path: string) -> List<AvraSymbol> { self.reached(path).leaves }
+
     /// `ticked` marked as a host fn body where it is one of the host bodies `hosts`, with its host row from `rows`: its
     /// symbol stays its own, which its callers name; the host's stands beside it.
     fn hosted_unit(ticked: AvraUnit, rows: Map<AvraSymbol, AvraHostRow>, hosts: List<AvraSymbol>) -> AvraUnit {
@@ -849,11 +872,12 @@ impl AvraPackage {
     /// The program at `path`'s entry as a unit, and each unit its code names.
     fn entry_read(path: string) -> AvraUnitRead {
         let p = self.entry_piece(path)
-        let raw = entry_unit(p.lowered)
+        let leaves = self.left_by(path)
+        let raw = leaving(entry_unit(p.lowered), leaves)
         let u = if self.links_scheduler(path) { raw } else { without_ticks_unit(raw) }
         AvraUnitRead {
             unit: u,
-            named: self.units_named(path, units_by_name(p, entry_at(0)), p, called_by(u), u.asked.map(it.symbol)),
+            named: self.units_named(path, units_by_name(p, entry_at(0)), p, called_by(u), u.asked.map(it.symbol).concat(leaves)),
         }
     }
 

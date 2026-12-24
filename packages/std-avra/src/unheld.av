@@ -1,14 +1,18 @@
 //! WHAT A DEFINITION BREAKS PAST ITS OWN TYPES: what no definition's typing can say, since it hangs on what its calls run — a
 //! check and a build ask it of each definition of a file.
 //!
-//! COST: one read of what typing says of the file, and of each definition whether a fn of it is marked `@unbroken`; the call
-//! sites of a definition, which lowering reads too, only where one is, or where it holds a write nobody reads.
+//! COST: one read of what typing says of the file and one of the marks its items wear; of each definition whether a fn of it is
+//! marked `@unbroken` only where one of the file is; the call sites of a definition, which lowering reads too, only where one of
+//! it is, or where it holds a write nobody reads. A program is told by its walk which definitions break one, and asks those.
 use @std.engine.marks.{question, whole}
 use features.ctxs.parks.{AvraPackage as ParksPackage}
 use features.tasks.unbroken.{AvraPackage as UnbrokenPackage}
 use items.{AvraSaid, AvraSourceFile}
 use verbs.{AvraPackage as VerbsPackage}
 use package.{AvraDefiner, AvraDefinition, AvraPackage, AvraPlacedSaid, moved_said, stands_alone}
+
+/// The mark of a fn inside which no other task runs.
+export const UNBROKEN: string = "unbroken"
 
 export impl AvraPackage {
     /// What the file `file` breaks past its own types, said where it stands: each place an `@unbroken` fn of it lets another
@@ -18,7 +22,15 @@ export impl AvraPackage {
     /// Each place an `@unbroken` fn of the file `file` lets another task run, said where it stands.
     @question
     fn broken_in(file: AvraSourceFile) -> List<AvraSaid> {
+        if !self.wears(file, UNBROKEN) { return [] }
         [moved_said(s, d) for i, d in self.item_definitions(file) if stands_alone(i.declared.kind) for s in self.unbroken_refused(file, d.texts)]
+    }
+
+    /// Whether an item of the file `file`, or a member of one, wears a mark written `mark`.
+    fn wears(file: AvraSourceFile, mark: string) -> bool {
+        self
+            .item_faces(file)
+            .any((faces) -> faces.any((f) -> f.marks.has(mark) || f.members.any(it.marks.has(mark))))
     }
 
     /// Each place the source of the program whose entry is `entry` breaks past its own types.
@@ -31,11 +43,22 @@ export impl AvraPackage {
         self.definitions(file).flat_map((d) -> self.unheld_of(file, d)).distinct()
     }
 
-    /// Each write nobody reads of the definitions of the file `file` a program asks, as `asks` says: those it lowers, so the
-    /// rest of the file is typed for no one.
-    fn unheld_asked(file: AvraSourceFile, asks: fn(AvraDefiner) -> bool) -> List<AvraSaid> {
-        let lazy = self.owner(file) != null
-        [s for item, d in self.item_definitions(file) if asks(AvraDefiner { package: self.name, file: file, item: item, lazy: lazy }) for s in self.unheld_of(file, d)]
+    /// What the definition `d` breaks past its own types, said where it stands: something where `breaks_past`, else nothing.
+    fn definition_broken(d: AvraDefiner) -> List<AvraSaid> {
+        let own = self.definition(d)
+        self
+            .unbroken_refused(d.file, own.texts)
+            .map((s) -> moved_said(s, own))
+            .concat(self.unheld_of(d.file, own))
+    }
+
+    /// Whether the definition `d` breaks anything past its own types: read of its texts alone, so an edit beside it asks nothing
+    /// again.
+    fn breaks_past(d: AvraDefiner) -> bool {
+        let texts = self.definition_texts(d)
+        !self.unbroken_refused(d.file, texts).is_empty() ||
+            self.definition_typed(d.file, texts).owing &&
+                !self.unheld_refused(d.file, texts).is_empty()
     }
 
     /// Each write nobody reads of the definition `d` of the file `file`, said where it stands there.

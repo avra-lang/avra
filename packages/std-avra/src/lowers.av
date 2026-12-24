@@ -84,7 +84,6 @@ use features.equality.lowers.{AvraLaying as EqualityLaying, AvraLowering as Equa
 use features.equality.voices.{unalike_said}
 use features.keys.lowers.{AvraLowering as KeysLowering, keys_made}
 use features.loops.lowers.{AvraLowering as LoopsLowering}
-use features.externs.lowers.{AvraLowering as ExternsLowering}
 use features.closures.lowers.{AvraLowering as ClosureLowering}
 use features.closures.voices.{no_fn, shared_writing_seat, unplaced_handed}
 use features.bindings.voices.{unstored}
@@ -112,6 +111,7 @@ use callee_reads.{AvraLowering as CalleeLowering}
 use converted.{AvraLowering as ConvertedLowering}
 use exits.{AvraFailure, AvraLastAct, AvraLowering as ExitsLowering}
 use features.defers.lowers.{AvraLowering as DefersLowering}
+use features.defers.ended.{AvraLaying as EndedLaying, AvraLowering as EndedLowering}
 use task_rows.{settle_rows}
 use features.tasks.unnamed.{AvraLowering as UnnamedLowering, AvraTended}
 use features.tasks.voices.{task_outlives}
@@ -1761,7 +1761,7 @@ impl AvraLowering {
     fn host_row(name: string) -> AvraHostRow? {
         if rt_sig_of(name) != null { return null }
         let t? = self.signature(name)?.ty else { return null }
-        host_row_of(name, self.known_to_c(t), self.laying)
+        host_row_of(name, t, self.laying)
     }
 
     /// The kind a value of `t` crosses to C as: the width it names, else what its layout is to C.
@@ -1942,7 +1942,7 @@ impl AvraLowering {
     fn made_record(e: int, l: Layout, values: List<Reg>, t: SyntaxType) -> Reg? {
         match l {
             .Fields(_) -> self.minted(l, (r) -> Ins.Pack(r, values)),
-            .Boxed(_) -> self.boxed_record(e, l, values),
+            .Boxed(_) -> self.ending_record(e, l, values, t),
             .Word or .Truth or .Real or .Bare or .Tagged(_) or .Maybe(_) -> values[0],
             .Void -> self.unlaid_at(e, t),
         }
@@ -2842,13 +2842,15 @@ type AvraFrame = {
 export type AvraLanding = { scope: Reg, landed: Reg, depth: int }
 export type AvraCarried = { ty: SyntaxType, value: Reg }
 /// What a frame ends with, in the order met, ended last first: a deferred body, run only where the fn fails where
-/// `failing`; a context set, taken back; a lambda's frame of contexts, where `entered` is not 0; a lent `state`; a task.
+/// `failing`; a context set, taken back; a lambda's frame of contexts, where `entered` is not 0; a lent `state`; a task;
+/// a value a name kept, let go.
 export enum AvraEnding {
     Deferred(node: int, failing: bool, held: Map<int, Reg>, cleanup: int)
     Restored
     Entered(entered: Reg)
     Lent(d: int)
     Joined(j: AvraJoined, cleanup: int)
+    Kept(cell: Reg, celled: bool, cleanup: int)
 }
 
 /// The slot a lambda's box holds the frame of contexts it was made under, after its code.
@@ -2858,8 +2860,9 @@ const FRAME_SLOT: int = 1
 fn caught_from(carries: bool) -> int { if carries { FRAME_SLOT + 1 } else { FRAME_SLOT } }
 
 impl AvraLowering {
-    /// `body` lowered inside a frame of its own, `looped` where a jump stops at it, its turn binding `binds`, `landing`
-    /// where an unwind does, what it deferred run after it — as the fn's answer where the frame is the block `answers`.
+    /// `body` lowered inside a frame of its own, `looped` where a jump stops at it, its turn binding `binds`, each
+    /// kept to its end, `landing` where an unwind does, what it deferred run after it — as the fn's answer where the frame is
+    /// the block `answers`.
     fn framed(
         looped: bool,
         body: fn() -> Reg?,
@@ -2868,6 +2871,7 @@ impl AvraLowering {
         binds: List<int> = [],
     ) -> Reg? {
         self.frames.push(AvraFrame { looped: looped, binds: binds, landing: landing })
+        self.names_kept(binds)
         let v = body()
         let at = self.frames.get().length - 1
         let failure = if answers == null || v == null { AvraFailure.Never } else { self.failure_of(answers!, v!, self.type_of(answers!)) }
@@ -2924,10 +2928,8 @@ impl AvraLowering {
                 self.standing(held, failing).ran_body(node, failing, failure)
             },
             .Lent(d) -> self.lent_marked(d, false),
-            .Joined(j, cleanup) -> {
-                self.retired(cleanup)
-                self.settled(j)
-            },
+            .Joined(j, cleanup) -> self.joined_ended(j, cleanup),
+            .Kept(cell, celled, cleanup) -> self.kept_ended(cell, celled, cleanup),
         }
     }
 
@@ -2984,6 +2986,7 @@ impl AvraLowering {
             let held? = self.laid_as(d, v, l) else { return null }
             self.bound.put(d, held)
             self.joining(held, self.type_of(d))
+            self.kept_to_end(held, self.type_of(d))
         }
         v
     }
@@ -3039,6 +3042,7 @@ impl AvraLowering {
         if had != null && self.stands(had!) { return had }
         let sym? = self.state_of.get(d) else { return null }
         let box? = self.kept_answer(e, state_kept(sym), sym, SHARED) else { return null }
+        self.left_tested(e, d, box)
         self.shared.put(d, box)
         box
     }
@@ -3497,7 +3501,6 @@ impl AvraLowering {
         let hosted = self.host_row(row)
         if hosted != null { self.hosted.push(hosted!) }
         self.row_bounded(e, row, xs)
-        let own = if hosted == null { null } else { self.signature(row)?.ty }
         self
             .ruled(
                 e,
@@ -3508,7 +3511,7 @@ impl AvraLowering {
                         e,
                         rt_waits(row),
                         "calls `${written ?? row}`",
-                        if own == null { cx.row_called(row, xs, l) } else { cx.host_called(e, row, own!, xs, l) },
+                        cx.row_called(row, xs, l),
                     ),
             )
     }
@@ -3804,7 +3807,7 @@ impl AvraLowering {
         let variants = if laid == null {
             self.variants_marked(head).map(it.scheme.ty)
         } else {
-            match laid! { .Enum(_p, vs, _n) -> vs, .Record(_p, _f, _n, _d) -> [] }
+            match laid! { .Enum(_p, vs, _n) -> vs, .Record(_p, _f, _n, _d, _) -> [] }
         }
         let v? = variants.get(tag) else { return [] }
         avra_payloads(v).map(it.filled(written.args()))
@@ -4817,24 +4820,12 @@ impl AvraLowering {
     /// a unit of its own — where the type is over the parameters `params`, under the instance being lowered, and none
     /// until a literal wants one.
     fn defaults_filed_of(e: int, word: SyntaxLowered, params: SyntaxLowered, given: List<int?>) -> Reg? {
+        let owner? = self.units_owner(e, word, params, given.any(it != null)) else { return null }
         let head = self.head(self.text(word))
         let over = !self.nodes(params).is_empty()
-        if over && self.instance == null {
-            if given.any(it != null) {
-                self
-                    .on_call
-                    .generics
-                    .put(
-                        self.placed(head),
-                        AvraGenericFn { at: e, impl_at: null, impl_head: null, home: self.home },
-                    )
-            }
-            return null
-        }
-        let owner = if over { self.instance! } else { self.placed(head) }
         let laid? = self.laying.laid(head) else { return null }
         let written = match laid {
-            .Record(_, ms, ns, _) -> [AvraNamedMember { member: m, name: ns[k] } for k, m in ms if avra_spread_of(m) == null],
+            .Record(_, ms, ns, _, _) -> [AvraNamedMember { member: m, name: ns[k] } for k, m in ms if avra_spread_of(m) == null],
             .Enum(_, _, _) -> [],
         }
         let names = written.map(it.name)
@@ -6037,7 +6028,7 @@ fn fills_from(args: List<SyntaxType>) -> Map<int, SyntaxType> {
 }
 
 /// A generic fn as it is declared: its node, and the impl it stands in and that impl's type's name, where it is a method.
-type AvraGenericFn = { at: int, impl_at: int?, impl_head: SyntaxHead?, home: int }
+export type AvraGenericFn = { at: int, impl_at: int?, impl_head: SyntaxHead?, home: int }
 
 /// The program's fns lowered when a call wants them, by symbol, and each instance a call wanted, in the order wanted.
 export type AvraOnCall = {

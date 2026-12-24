@@ -132,7 +132,7 @@ static uint64_t content_key(const void* p, int* cut) {
             queue[to++] = m->vals;
             continue;
         }
-        if (shape != KIND_ARRAY) { k = mixed(k, (uint64_t)(uintptr_t)at); continue; }
+        if (shape != KIND_ARRAY && shape != KIND_ENDS) { k = mixed(k, (uint64_t)(uintptr_t)at); continue; }
         const AvraArray* a = at;
         k = mixed(k, (uint64_t)a->len);
         int64_t n = a->len;

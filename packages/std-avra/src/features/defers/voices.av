@@ -44,6 +44,65 @@ export const DEFERS_UNFAILING: AvraVoiceRow = AvraVoiceRow {
     golden: "witness.av:3:12: error[defers.unfailing]: an `errdefer` runs where the body around it fails, and this one answers `int`, which is no failure\n   |\n 3 |            errdefer undo()\n   |            ^^^^^^^^^^^^^^^\n  = help: write `defer`, which runs however the body ends — or answer a `Result`",
 }
 
+/// A value ends once, by the one body its type writes.
+@voice
+export const DEFERS_ONCE: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("defers.once"),
+    law: "a value of a type ends by one `defer`, and this is a second",
+    help: "write what both do in one body, in the order it is done: `defer { … }`",
+    witness: "fn gone(n: int) { }\ntype T = {\n    n: int,\n    defer gone(self.n)\n    defer gone(1)\n}\n",
+    golden: "witness.av:5:5: error[defers.once]: a value of a type ends by one `defer`, and this is a second\n   |\n 5 |     defer gone(1)\n   |     ^^^^^^^^^^^^^\n  = help: write what both do in one body, in the order it is done: `defer { … }`",
+}
+
+/// The body a value ends by runs as its last holder lets it go, so nothing may hold the value from there on.
+@voice
+export const DEFERS_KEPT: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("defers.kept"),
+    law: "a type's `defer` runs as the last holder of a value lets it go, so it reads the value's fields and hands `self` to nothing",
+    help: "read the fields it needs, each as `self.<field>`",
+    witness: "type T = {\n    n: int,\n    defer gone(self)\n}\nfn gone(t: T) { }\n",
+    golden: "witness.av:3:16: error[defers.kept]: a type's `defer` runs as the last holder of a value lets it go, so it reads the value's fields and hands `self` to nothing\n   |\n 3 |     defer gone(self)\n   |                ^^^^\n  = help: read the fields it needs, each as `self.<field>`",
+}
+
+/// The body a value ends by runs as its last holder lets it go, so a holder that never does would leave it undone.
+@voice
+export const DEFERS_NEVER: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("defers.never"),
+    law: "the program keeps what a `\${word}` holds for good, so the `defer` of a value in `\${ty}` would never run",
+    help: "hold it in a `state`, let go as the program ends — or answer a new one from a `fn`",
+    witness: "fn gone(n: int) { }\ntype T = {\n    n: int,\n    defer gone(self.n)\n}\nconst ONE: T = T { n: 1 }\n",
+    golden: "witness.av:6:7: error[defers.never]: the program keeps what a `const` holds for good, so the `defer` of a value in `T` would never run\n   |\n 6 | const ONE: T = T { n: 1 }\n   |       ^^^\n  = help: hold it in a `state`, let go as the program ends — or answer a new one from a `fn`",
+}
+
+/// What a value ends by reads it as it was made, so no field of it is written over.
+@voice
+export const DEFERS_WRITTEN: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("defers.written"),
+    law: "`\${field}` is a field of `\${owner}`, whose `defer` reads the value as it was made — a write would change what it ends",
+    help: "hold what changes in a `Cell` — `\${field}: Cell<…>` — and write through that",
+    witness: "fn gone(n: int) { }\ntype T = {\n    n: int,\n    defer gone(self.n)\n}\nfn f(mut t: T) {\n    t.n = 2\n}\n",
+    golden: "witness.av:7:5: error[defers.written]: `n` is a field of `T`, whose `defer` reads the value as it was made — a write would change what it ends\n   |\n 7 |     t.n = 2\n   |     ^^^\n  = help: hold what changes in a `Cell` — `n: Cell<…>` — and write through that",
+}
+
+/// A second value made of the fields of one that ends by a body would end the same thing twice.
+@voice
+export const DEFERS_COPIED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("defers.copied"),
+    law: "a value of `\${owner}` ends by its type's `defer`, and one made of another's fields would end the same thing twice",
+    help: "share the one value, which every name of it holds; hold what changes in a `Cell` field",
+    witness: "fn gone(n: int) { }\ntype T = {\n    n: int,\n    defer gone(self.n)\n}\nfn f(t: T) -> T {\n    T { ..t, n: 2 }\n}\n",
+    golden: "witness.av:7:11: error[defers.copied]: a value of `T` ends by its type's `defer`, and one made of another's fields would end the same thing twice\n   |\n 7 |     T { ..t, n: 2 }\n   |           ^\n  = help: share the one value, which every name of it holds; hold what changes in a `Cell` field",
+}
+
+/// Why a `word`, which the process keeps for good, holds no value of `t`.
+export fn ending_never(word: string, t: SyntaxType) -> AvraVoice { DEFERS_NEVER.said({"word": word, "ty": avra_shown(t)}) }
+
+/// Why a type's second `defer` is refused.
+export fn ending_twice() -> AvraVoice { DEFERS_ONCE.said({}) }
+
+/// Why a type's `defer` that hands its value on is refused.
+export fn ending_handed() -> AvraVoice { DEFERS_KEPT.said({}) }
+
 /// Why the body `word` defers, answering `t`, loses a failure.
 export fn defer_unheard(word: string, t: SyntaxType) -> AvraVoice { DEFERS_UNHEARD.said({"word": word, "ty": avra_shown(t)}) }
 
@@ -68,6 +127,12 @@ export fn cleanup_unbounded(word: string, wait: string) -> AvraVoice {
         help: "bound the cleanup in its own body — `defer { let _ = within ms(100) { … } }`",
     }
 }
+
+/// Why the field `field` of a value of `owner` is not written over.
+export fn ending_written(owner: string, field: string) -> AvraVoice { DEFERS_WRITTEN.said({"owner": owner, "field": field}) }
+
+/// Why no value of `owner` is made of another's fields.
+export fn ending_copied(owner: string) -> AvraVoice { DEFERS_COPIED.said({"owner": owner}) }
 
 /// A deferred body writes no binding it read where it was deferred: that is a copy, gone with the body.
 export fn deferred_written(word: string, path: string, name: string) -> AvraVoice {

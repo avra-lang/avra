@@ -1,27 +1,143 @@
 //! DEFERS' TYPING CHECKS: a deferred body is work to run, whose failure is heard, and an `errdefer` stands in a body that
-//! can fail — one answering a `Result`.
+//! can fail — one answering a `Result`. A type writes one, and it hands the value it ends to nothing;
+//! what the process keeps for good holds no such value.
 //!
 //! COST: one read of the type of each deferred body and of the body around it.
-use @std.syntax.{SyntaxTree}
-use avra.{AvraControl, AvraStep, parse_avra_rule_id_control, parse_avra_rule_id_step}
+use @std.syntax.{SyntaxTree, SyntaxType}
+use avra.{
+    AvraConst_,
+    AvraDeferral,
+    AvraFn_,
+    AvraMember,
+    AvraPostfix,
+    AvraRecord_type,
+    AvraStep,
+    parse_avra_rule_id_const_,
+    parse_avra_rule_id_deferral,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_init,
+    parse_avra_rule_id_member,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_self_,
+    parse_avra_rule_id_step,
+    parse_avra_rule_id_type_defer,
+}
 use bodies.{AvraTypedFile as BodiesTyped}
-use features.defers.voices.{defer_inert, defer_unheard, errdefer_unfailing}
-use items.{AvraVoice}
+use features.defers.ended.{AvraLaying as EndedLaying}
+use features.defers.voices.{
+    defer_inert,
+    defer_unheard,
+    ending_copied,
+    ending_handed,
+    ending_never,
+    ending_twice,
+    ending_written,
+    errdefer_unfailing,
+}
+use feature.{CLOSES_ROLE}
+use fields_given.{AvraTypedFile as GivenFile}
+use items.{AvraVoice, avra_lowering, avra_shown}
 use laws.{AvraFault, law}
 use layouts.{RESULT_HEAD}
+use lowers.{AvraPrefix, enclosing, played}
+use places_written.{AvraTypedFile as PlacesTyped}
 use types.{AvraTypedFile}
 
 /// The `defer` or `errdefer` at `e` of `t`, where it names no work, loses a failure, or waits on one that cannot come: one
 /// law said of each.
-@law(parse_avra_rule_id_control)
+@law(parse_avra_rule_id_deferral)
 fn deferral_refused(t: AvraTypedFile, e: int) -> List<AvraFault> {
-    let v? = t.deferral_voice(AvraControl { tree: t.meant.tree, at: e }) else { return [] }
+    let v? = t.deferral_voice(AvraDeferral { tree: t.meant.tree, at: e }) else { return [] }
     [AvraFault { at: e, voice: v }]
 }
 
+/// The `defer` at `e` of the type it stands in: said where another stands before it, and at each `self` of its body that
+/// does more than read a field.
+@law(parse_avra_rule_id_type_defer)
+fn ending_refused(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let around? = tree.around(e) else { return [] }
+    let first = AvraRecord_type { tree: tree, at: around }.type_defer().first()?.at
+    if first != e { return [AvraFault { at: e, voice: ending_twice() }] }
+    [AvraFault { at: n, voice: ending_handed() } for n in tree.subtree(e) if tree.rule_of(n) == parse_avra_rule_id_self_ && !t.reads_held(n, e)]
+}
+
+/// The const at `e` of `t`, whose value ends by a body: nothing lets a const go.
+@law(parse_avra_rule_id_const_)
+fn const_unended(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let named? = AvraConst_ { tree: t.meant.tree, at: e }.ident() else { return [] }
+    t.never_ends(named.at, "const", t.typed.type_at(named.at))
+}
+
+/// The `once fn` at `e` of `t`, whose answer ends by a body: the process keeps it for every call after.
+@law(parse_avra_rule_id_fn_)
+fn once_unended(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let f = AvraFn_ { tree: t.meant.tree, at: e }
+    let answer? = f.ty() else { return [] }
+    if f.kept() == null { [] } else { t.never_ends(answer.at, "once fn", t.typed.type_at(answer.at)) }
+}
+
+/// The step at `e` of `t` that makes a value again with other fields: what the first ends by would run twice.
+@law(parse_avra_rule_id_step)
+fn with_unended(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    if AvraStep { tree: t.meant.tree, at: e }.withed() == null { [] } else { t.ended_twice(e, [t.typed.type_at(e)]) }
+}
+
+/// The member at `e` of `t` that spreads a record into another: refused where the one it reads, or the one it makes, ends by a
+/// body.
+@law(parse_avra_rule_id_init, parse_avra_rule_id_member)
+fn spread_unended(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let spread? = AvraMember { tree: t.meant.tree, at: e }.spread() else { return [] }
+    let maker? = t.maker_of(e) else { return [] }
+    t.ended_twice(spread.at, [t.typed.type_at(spread.at), t.typed.type_at(maker)])
+}
+
+export impl AvraTypedFile {
+    /// Why no write lands along the path `p`: a step of it reads a field of a value that ends by a body, which reads the value
+    /// as it was made. None where a `state` field stands past it, whose box the write lands in.
+    fn ended_along(p: AvraPrefix) -> AvraVoice? {
+        let laying = self.seen.laying()
+        let nodes = [p.root].concat(p.steps)
+        mut why: AvraVoice? = null
+        for i, s in p.steps {
+            let step = self.step_of(s)
+            let name? = step.named()?.written() else { continue }
+            let of = self.stepped_type(nodes[i], step.asked() != null)
+            let head? = laying.seen(of).head() else { continue }
+            let f? = laying.field_at(head, name)?.field else { continue }
+            if f.stated() { why = null } else if why == null && laying.ends(of) { why = ending_written(avra_shown(of), name) }
+        }
+        why
+    }
+}
+
 impl AvraTypedFile {
-    /// Why the deferral `c` is refused; none where it holds, or is no deferral.
-    fn deferral_voice(c: AvraControl) -> AvraVoice? {
+    /// What is said at `at` of a value made of the fields of another, of the types `ts`: nothing where neither ends by a body.
+    fn ended_twice(at: int, ts: List<SyntaxType>) -> List<AvraFault> {
+        let ended? = ts.find((t) -> self.seen.laying().ends(t)) else { return [] }
+        [AvraFault { at: at, voice: ending_copied(avra_shown(ended)) }]
+    }
+
+    /// What is said at `at` of a `word` keeping a value of the type `ty` for good: nothing where none in it ends by a body.
+    fn never_ends(at: int, word: string, ty: SyntaxType) -> List<AvraFault> { if self.seen.laying().bears_ended(ty) { [AvraFault { at: at, voice: ending_never(word, ty) }] } else { [] } }
+
+    /// Whether the `self` at `n`, inside the type's `defer` at `top`, heads a path that reads a field first, in no closure.
+    fn reads_held(n: int, top: int) -> bool {
+        let tree = self.meant.tree
+        let l = avra_lowering()
+        let up = enclosing(tree, n)
+        let own = up.take_while(it != top)
+        if own.any((a) -> played(tree, l, a, CLOSES_ROLE)) { return false }
+        let path? = own.find((a) -> tree.rule_of(a) == parse_avra_rule_id_postfix) else { return false }
+        let p = AvraPostfix { tree: tree, at: path }
+        if !tree.subtree(p.primary()?.at ?? path).contains(n) { return false }
+        let name? = p.step().first()?.named()?.written() else { return false }
+        let head? = self.typed.type_at(n).head() else { return false }
+        self.seen.laying().field_at(head, name) != null
+    }
+
+    /// Why the deferral `c` is refused; none where it holds.
+    fn deferral_voice(c: AvraDeferral) -> AvraVoice? {
         let work? = c.later()?.at ?? c.body()?.at else { return null }
         let word = if c.failing() == null { "defer" } else { "errdefer" }
         if c.later() != null && names_alone(c.tree, work) { return defer_inert(word) }

@@ -261,7 +261,7 @@ static int64_t g_free_len[CLASSES];
 // records, strings, list boxes and their buffers, map boxes and their
 // indexes — with each one's high-water mark, printed at exit. What a
 // 2.4 GB compiler run is MADE OF, category by category.
-enum { ACC_RECORD, ACC_STR, ACC_BYTES, ACC_LIST, ACC_BUF, ACC_MAP, ACC_INDEX, ACC_HANDLE, ACC_KINDS };
+enum { ACC_RECORD, ACC_STR, ACC_BYTES, ACC_LIST, ACC_BUF, ACC_MAP, ACC_INDEX, ACC_KINDS };
 // KEYED, never positional: a category inserted mid-enum would take its
 // neighbour's name under a positional initialiser, and the report is
 // read by whoever is asking where the memory went.
@@ -270,18 +270,13 @@ static const char* g_acc_name[ACC_KINDS] = {
     [ACC_BYTES] = "bytes",
     [ACC_LIST]   = "list boxes", [ACC_BUF]   = "list buffers",
     [ACC_MAP]    = "map boxes",  [ACC_INDEX] = "map indexes",
-    [ACC_HANDLE] = "handles",
 };
 static int64_t g_acc_live[ACC_KINDS];
-// THE HANDLE HOOKS: a handle's death (its closer owed, then its box freed), its close where the
-// guard keeps the box, and the open handles said at exit. The first handle's open sets them, so a
-// program that opens none carries no handle code, and every path that frees calls one tail call.
-// They are the program's, never this file's alone: a hook the compiler could see whole would be
-// called inline, its code carried and its frame kept.
-void (*avra_handle_hook_died)(void* p) = NULL;
-void (*avra_handle_hook_closing)(void* p) = NULL;
-void (*avra_handle_hook_reported)(void) = NULL;
-__attribute__((noreturn)) static void handle_cloned(void);
+// THE ENDING HOOK: a box's end run at its last release. The first box that ends sets it, so a program that
+// makes none carries no code of it, and every path that frees calls one tail call. It is the program's, never
+// this file's alone: a hook the compiler could see whole would be called inline, its code carried and its
+// frame kept.
+void (*avra_box_hook_ended)(void* p) = NULL;
 static int64_t g_acc_peak[ACC_KINDS];
 static int64_t g_acc_total_live = 0;
 static int64_t g_acc_total_peak = 0;
@@ -819,7 +814,6 @@ static void acc_report(void) {
         avra_say("mem:   %-13s peak %6lld MB, now %6lld MB\n", g_acc_name[k],
                 (long long)(g_acc_peak[k] >> 20), (long long)(g_acc_live[k] >> 20));
     }
-    if (avra_handle_hook_reported) avra_handle_hook_reported(); // LICENSED calls.no_unwind: the hook is the runtime's own C
     intptr_t slide = image_slide();
 #ifdef AVRA_CENSUS
     if (g_sites_census) {
@@ -1578,7 +1572,7 @@ static int acc_kind_of(int32_t kind) {
         case KIND_MAP:    return ACC_MAP;
         case KIND_STR:    return ACC_STR;
         case KIND_BYTES:  return ACC_BYTES;
-        case KIND_HANDLE: return ACC_HANDLE;
+        case KIND_ENDS:   return ACC_LIST;
         case KIND_STATIC: return ACC_STR;
         case KIND_PLAIN:  return ACC_RECORD;
         case KIND_DEAD:   return ACC_RECORD;
@@ -2001,7 +1995,7 @@ void avra_release_guarded(void* p, Header* h) {
     rc_note(p, -1, AVRA_CALLER(), h->rc);
     if (h->rc > 0) return;
     int32_t kind = avra_kind(h);
-    if (kind == KIND_HANDLE) avra_handle_hook_closing(p); // LICENSED calls.no_unwind: the hook is the runtime's own C
+    if (kind == KIND_ENDS) { avra_box_hook_ended(p); return; } // LICENSED calls.no_unwind: the hook is the runtime's own C
     guard_kept(p, h);
     if (kind == KIND_ARRAY) {
         int pushed = g_chain_len < 64;
@@ -2022,8 +2016,8 @@ void avra_release_dead(void* p, int32_t kind) {
         array_reclaim(p);
     } else if (kind == KIND_MAP) {
         map_reclaim(p);
-    } else if (kind == KIND_HANDLE) {
-        avra_handle_hook_died(p); // LICENSED calls.no_unwind: the hook is the runtime's own C
+    } else if (kind == KIND_ENDS) {
+        avra_box_hook_ended(p); // LICENSED calls.no_unwind: the hook is the runtime's own C
     } else {
         box_free(p);
     }
@@ -2164,6 +2158,8 @@ typedef struct Guard {
     // a trap this run caught is unwinding toward it: a trap raised by a
     // deferred call meanwhile has no frame left to be caught by
     int unwinding;
+    // the words of a trap a box's end raised under this run: owed when it is done
+    const char* owed;
 #ifndef __wasm__
     // the unwind in flight, owned by the run that started it
     struct _Unwind_Exception exc;
@@ -2234,9 +2230,11 @@ int avra_trap_unwinding(void) {
 
 static void ctx_restored(void* frame);
 
-int64_t avra_guard_run(void* body) {
+// `code` run on `on`: whether it trapped, its words kept.
+static int64_t guard_called(GuardCode code, void* on) {
     Guard g;
     g.unwinding = 0;
+    g.owed = NULL;
     g.task = avra_task_id();
     g.up = avra_guard_chain;
     avra_guard_chain = &g;
@@ -2250,10 +2248,40 @@ int64_t avra_guard_run(void* body) {
         avra_rc_release(frame);
         return 1;
     }
-    (void)((GuardCode)(uintptr_t)((AvraArray*)body)->data[0])(body); // LICENSED calls.no_unwind: a trap the body raises is caught here
+    (void)code(on); // LICENSED calls.no_unwind: a trap the body raises is caught here
     guard_close(&g);
     avra_rc_release(frame);
-    return 0;
+    if (g.owed == NULL) return 0;
+    snprintf(g_guard_text, sizeof g_guard_text, "%s", g.owed);
+    avra_rc_release((void*)g.owed);
+    return 1;
+}
+
+int64_t avra_guard_run(void* body) { return guard_called((GuardCode)(uintptr_t)((AvraArray*)body)->data[0], body); }
+
+// A box's end: its unit run over it, a list from here on, then the box let go. A trap the unit raises stops
+// nothing under way: the innermost run this task opened owes it once done, and with none the process dies.
+static void box_ended(void* p) {
+    Header* h = hdr(p);
+    avra_set_kind(h, KIND_ARRAY);
+    h->rc = 1;
+    AvraArray* a = (AvraArray*)p;
+    GuardCode code = (GuardCode)(uintptr_t)a->data[a->len - 1];
+    if (avra_guard_chain == NULL) {
+        (void)code(p); // LICENSED calls.no_unwind: a trap with no run open ends the process
+    } else if (guard_called(code, p)) {
+        Guard* g = avra_guard_chain;
+        while (g && g->task != avra_task_id()) g = g->up;
+        if (g == NULL || g->unwinding) avra_trap(g_guard_text);
+        if (g->owed == NULL) g->owed = avra_guard_words();
+    }
+    avra_rc_release(p);
+}
+
+// The box `p`, its last cell a unit's address, marked to end by it.
+void avra_box_ends(void* p) {
+    avra_box_hook_ended = box_ended;
+    avra_set_kind(hdr(p), KIND_ENDS);
 }
 
 const char* avra_guard_words(void) { return str_owned(g_guard_text, strlen(g_guard_text)); }
@@ -3203,7 +3231,8 @@ static int64_t own_bytes(Header* h) {
     int32_t k = avra_kind(h);
     if (k == KIND_STATIC || k == KIND_DEAD) return 0;
     switch (KIND_SHAPE(k)) {
-        case KIND_ARRAY: return array_bytes((AvraArray*)(h + 1));
+        case KIND_ARRAY:
+        case KIND_ENDS: return array_bytes((AvraArray*)(h + 1));
         case KIND_MAP: return (int64_t)(sizeof(Header) + sizeof(AvraMap)) + index_bytes((AvraMap*)(h + 1));
         case KIND_STR:
         case KIND_BYTES: return (int64_t)(sizeof(Header) + h->len + 1);
@@ -3249,7 +3278,8 @@ static void pending_push(Pending* q, uintptr_t p) {
 // The holdings of the box at `p` queued.
 static void holdings_queued(Pending* q, uintptr_t p, Header* h) {
     switch (KIND_SHAPE(avra_kind(h))) {
-        case KIND_ARRAY: {
+        case KIND_ARRAY:
+        case KIND_ENDS: {
             AvraArray* a = (AvraArray*)p;
             if (avra_packed(a)) break;
             for (int64_t i = 0; i < a->len; i++) {
@@ -5605,7 +5635,7 @@ __attribute__((unused)) static int empty_literal(void* p, const Header* h) {
 // of an empty literal apart from a copy.
 static void* box_clone(void* p) {
     Header* h = hdr(p);
-    if (h && KIND_SHAPE(avra_kind(h)) == KIND_HANDLE) handle_cloned();
+    if (h && KIND_SHAPE(avra_kind(h)) == KIND_ENDS) { avra_rc_retain(p); return p; }
     CENSUS(void* site = g_clone_site ? g_clone_site : AVRA_CALLER());
     COUNTED(p, if (empty_literal(p, h)) note_empty_open(site); else note_copy(site));
     CENSUS(int held = quiet_inherited(p));
@@ -6575,233 +6605,6 @@ void avra_mmap_close(void* h) {
     AvraMmap* m = mmap_handle(h);
     if (m->base != NULL) munmap((void*)m->base, (size_t)m->len);
     free(m);
-}
-
-// ── Handles ─────────────────────────────────────────────────────
-// A RESOURCE THE OS HOLDS IS RELEASED WHEN ITS LAST REFERENCE DIES. A
-// handle is a box (KIND_HANDLE) around what the resource's C answered;
-// the compiler wraps an opener's answer in one and unwraps it at every
-// seat that reads it, so the C on either side stays raw. Its last release
-// runs the closer, once; an early close runs it now and leaves the last
-// release nothing to do. Every copy is a counted reference to the one box,
-// so no copy outlives the resource, and the done mark lives where every
-// copy reads it.
-//
-// THE TALLY is per resource, by name: how many were opened and how many
-// closed, so a run (and a test, by the delta of `avra_handles_open`) can
-// say which resource it left open. Resources are few and named by the
-// compiler's own static text, so a short list compared by content is the
-// whole table; one past its end counts under the last slot's neighbour
-// "(other)", never under a wrong name.
-
-#define HANDLE_RESOURCES 64
-
-typedef struct { const char* resource; const char* closer; int64_t opened; int64_t closed; } HandleTally;
-
-static HandleTally g_handle_tally[HANDLE_RESOURCES];
-static int g_handle_kinds = 0;
-
-static HandleTally* handle_tally(const char* resource, const char* closer) {
-    for (int i = 0; i < g_handle_kinds; i++) {
-        if (strcmp(g_handle_tally[i].resource, resource) == 0) return &g_handle_tally[i];
-    }
-    if (g_handle_kinds == HANDLE_RESOURCES - 1) {
-        HandleTally* other = &g_handle_tally[HANDLE_RESOURCES - 1];
-        if (other->resource == NULL) { other->resource = "(other)"; other->closer = "(their closers)"; }
-        return other;
-    }
-    HandleTally* t = &g_handle_tally[g_handle_kinds++];
-    t->resource = resource;
-    t->closer = closer;
-    return t;
-}
-
-static HandleTally* handle_tally_of(AvraHandle* hd) { return handle_tally(hd->resource, hd->closer); }
-
-// THE CLOSER TABLE: one entry per resource closer the program declares. A
-// native program carries its own as `avra_program_closers`, a strong
-// definition over the empty weak one here; a program with no resource links
-// with the empty one (a definition, never an undefined weak reference, which
-// Mach-O refuses). The evaluator sets its entries at a program's start, and an entry it set is the one asked
-// first. A handle finds its closer's entry by name once, at its open, and
-// keeps the entry's place: its close is a call, never a search.
-#define CLOSER_SLOTS 256
-
-__attribute__((weak)) const AvraCloser avra_program_closers[1] = { { NULL, NULL, NULL } };
-__attribute__((weak)) const int64_t avra_program_closer_count = 0;
-
-static AvraCloser g_closers[CLOSER_SLOTS];
-static int64_t g_closer_count = 0;
-
-void avra_closer_set(const char* closer, void (*call)(void* ctx, int64_t raw), void* ctx) {
-    for (int64_t i = 0; i < g_closer_count; i++) {
-        if (strcmp(g_closers[i].closer, closer) == 0) { g_closers[i].call = call; g_closers[i].ctx = ctx; return; }
-    }
-    if (g_closer_count == CLOSER_SLOTS) avra_trap(WORDS("more resource closers than the closer table holds"));
-    g_closers[g_closer_count++] = (AvraCloser){ closer, call, ctx };
-}
-
-// The closer table's entries in the order a handle's place counts them: the
-// evaluator's first, then the program's own.
-static int64_t closers_counted(void) { return g_closer_count + avra_program_closer_count; }
-
-static const AvraCloser* closer_entry(int64_t at) {
-    return at < g_closer_count ? &g_closers[at] : &avra_program_closers[at - g_closer_count];
-}
-
-__attribute__((noinline, cold, noreturn))
-static void closer_missing(const char* closer, const char* resource) {
-    static char words[256];
-    snprintf(words, sizeof words, "no closer `%s` stands in the closer table for a `%s`", closer, resource);
-    avra_trap(words);
-}
-
-// The place of `closer`'s entry, which a `resource` handle keeps.
-static int64_t closer_placed(const char* closer, const char* resource) {
-    int64_t n = closers_counted();
-    for (int64_t i = 0; i < n; i++) {
-        if (strcmp(closer_entry(i)->closer, closer) == 0) return i;
-    }
-    closer_missing(closer, resource);
-}
-
-// The closer `hd` is owed, called with its raw word.
-static void closer_called(AvraHandle* hd) {
-    const AvraCloser* c = closer_entry(hd->closer_at);
-    c->call(c->ctx, hd->raw); // LICENSED calls.no_unwind: a closer is C, which hands back
-}
-
-// A handle around `raw`, which `closer` releases: `resource` names what it
-// holds. Both are static text the program never frees, and the closer's
-// entry is found now, so the close is only a call. Where `absent_at_zero`
-// says the resource's C answers its null pointer for none, a zero is no
-// handle at all, and the answer is absent; a word resource's zero is a
-// real word, and is wrapped.
-static void handle_closed(AvraHandle* hd);
-static void handle_died(void* p);
-static void handle_closing(void* p);
-static void handles_reported(void);
-
-void* avra_handle_made(int64_t raw, const char* closer, const char* resource, int64_t absent_at_zero) {
-    if (absent_at_zero && raw == 0) return NULL;
-    avra_handle_hook_died = handle_died;
-    avra_handle_hook_closing = handle_closing;
-    avra_handle_hook_reported = handles_reported;
-    int64_t at = closer_placed(closer, resource);
-    AvraHandle* hd = (AvraHandle*)box_alloc(sizeof(AvraHandle), KIND_HANDLE);
-    hd->raw = raw;
-    hd->closer_at = at;
-    hd->resource = resource;
-    hd->closer = closer;
-    hd->open = 1;
-    handle_tally_of(hd)->opened++;
-    return hd;
-}
-
-// A handle whose closer's code comes with it: `call`, a unit of the program taking a word it
-// reads nothing of and the raw word, is `closer`'s entry before the handle is made.
-void* avra_handle_opened(int64_t raw, const char* closer, int64_t call, const char* resource, int64_t absent_at_zero) {
-    avra_closer_set(closer, (void (*)(void*, int64_t))(intptr_t)call, NULL);
-    return avra_handle_made(raw, closer, resource, absent_at_zero);
-}
-
-// The closer owed, run once and marked done.
-static void handle_closed(AvraHandle* hd) {
-    if (!hd->open) return;
-    hd->open = 0;
-    handle_tally_of(hd)->closed++;
-    closer_called(hd);
-}
-
-// A handle's death: its closer owed, then its box freed.
-static void handle_died(void* p) {
-    handle_closed((AvraHandle*)p);
-    box_free(p);
-}
-
-// A handle's last release where the guard keeps the box: its closer owed.
-static void handle_closing(void* p) { handle_closed((AvraHandle*)p); }
-
-__attribute__((noinline, cold, noreturn))
-static void handle_used_closed(AvraHandle* hd) {
-    static char words[256];
-    snprintf(words, sizeof words, "`%s` already closed this `%s`", hd->closer, hd->resource);
-    avra_trap(words);
-}
-
-__attribute__((noinline, cold, noreturn))
-static void handle_cloned(void) {
-    avra_trap(WORDS("a handle is one resource and is never copied")); // LICENSED traps.defect: a handle has no place a write opens, so no path clones one
-}
-
-// What the handle's resource answered, for the C that reads it; a handle
-// already closed traps, naming its closer and its resource.
-int64_t avra_handle_raw(void* h) {
-    AvraHandle* hd = (AvraHandle*)h;
-    if (__builtin_expect(!hd->open, 0)) handle_used_closed(hd);
-    return hd->raw;
-}
-
-// The resource released now; its last release then closes nothing. A
-// second close is no second release.
-void avra_handle_close(void* h) { handle_closed((AvraHandle*)h); }
-
-// How many handles of `resource` are open — opened and not yet closed —
-// or of every resource when `resource` is empty.
-int64_t avra_handles_open(const char* resource) {
-    int64_t open = 0;
-    for (int i = 0; i < HANDLE_RESOURCES; i++) {
-        HandleTally* t = &g_handle_tally[i];
-        if (t->resource == NULL) continue;
-        if (resource[0] == 0 || strcmp(t->resource, resource) == 0) open += t->opened - t->closed;
-    }
-    return open;
-}
-
-
-// THE HANDLES A TEST RUN BEGINS WITH: each resource's open count, by its place in the tally,
-// written into `open` (at most `cap` of them); answers how many places it wrote.
-int avra_handles_marked(int64_t* open, int cap) {
-    int kinds = HANDLE_RESOURCES < cap ? HANDLE_RESOURCES : cap;
-    for (int i = 0; i < kinds; i++) open[i] = g_handle_tally[i].opened - g_handle_tally[i].closed;
-    return kinds;
-}
-
-// Each resource whose open count stands past where `before` left it (its first `kinds` places; a
-// resource met since began at none), said to `to` after `lead` as `handles left open: Mapping 1
-// (avra_mmap_close), …` — said to nothing where `to` is null; answers whether any was.
-int avra_handles_left_open(const int64_t* before, int kinds, FILE* to, const char* lead) {
-    int said = 0;
-    for (int i = 0; i < HANDLE_RESOURCES; i++) {
-        HandleTally* t = &g_handle_tally[i];
-        if (t->resource == NULL) continue;
-        int64_t grown = t->opened - t->closed - (i < kinds ? before[i] : 0);
-        if (grown <= 0) continue;
-        if (to != NULL) {
-            if (said) fputs(", ", to); else fprintf(to, "%shandles left open: ", lead);
-            fprintf(to, "%s %lld (%s)", t->resource, (long long)grown, t->closer);
-        }
-        said = 1;
-    }
-    if (said && to != NULL) fputc('\n', to);
-    return said;
-}
-
-// The handles open at exit, by resource, beside the memory report.
-static void handles_reported(void) {
-    int64_t opened = 0, closed = 0;
-    for (int i = 0; i < HANDLE_RESOURCES; i++) {
-        opened += g_handle_tally[i].opened;
-        closed += g_handle_tally[i].closed;
-    }
-    if (opened == 0) return;
-    avra_say("handles: %lld open at exit (%lld opened, %lld closed)\n",
-            (long long)(opened - closed), (long long)opened, (long long)closed);
-    for (int i = 0; i < HANDLE_RESOURCES; i++) {
-        HandleTally* t = &g_handle_tally[i];
-        if (t->resource == NULL || t->opened == t->closed) continue;
-        avra_say("handles:   %s %lld (%s)\n", t->resource, (long long)(t->opened - t->closed), t->closer);
-    }
 }
 
 // Whether a process by this id is running, by asking the process table

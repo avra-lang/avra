@@ -1,0 +1,131 @@
+// What a type's `defer` is held to: one a type, its body reading fields of the value and handing it to nothing; and what a
+// value that ends by one is held to: never written over in part, never made again, never kept for good.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+
+/// The kinds of what typing says of `body`, after the fns it calls.
+fn said(body: string) -> string {
+    mistyped_in("fn risky(n: int) -> Result<int, string> { .Ok(n) }\nfn gone(n: int) { }\n${body}")
+        .map(it.voice.kind?.word ?? "none")
+        .join(" / ")
+}
+
+/// What typing says of a type of one field `n` holding `defer`.
+fn deferring(defer_: string) -> string { said("type T = {\n    n: int,\n    ${defer_}\n    fn_: fn(int),\n}") }
+
+/// What the program `main` is refused for, after a type whose values end by a body.
+fn refused_in(main: string) -> string {
+    prelude_built(
+        "fn gone(n: int) { }\ntype T = {\n    n: int,\n    c: Cell<int>,\n    defer gone(self.n)\n}\nfn made() -> T { T { n: 1, c: Cell.new(1) } }\n${main}",
+    )
+        .refused
+        .map(it.voice.said)
+        .join(" / ")
+}
+
+spec "a type's `defer`" {
+    then "reads fields of the value, a fn one holds among them" {
+        all_of(
+            [
+                same(deferring("defer gone(self.n)"), ""),
+                same(deferring("defer { gone(self.n + 1) }"), ""),
+                same(deferring("defer self.fn_(self.n)"), ""),
+            ],
+        )
+    }
+    then "hands the value on to nothing: no call, no method, no lambda" {
+        all_of(
+            [
+                same(
+                    said("type T = {\n    n: int,\n    defer kept(self)\n}\nfn kept(t: T) { }"),
+                    "defers.kept",
+                ),
+                same(
+                    said(
+                        "type T = {\n    n: int,\n    defer self.told()\n}\nimpl T { fn told() { } }",
+                    ),
+                    "defers.kept",
+                ),
+                same(
+                    deferring("defer {\n        let g = () -> gone(self.n)\n        g()\n    }"),
+                    "defers.kept",
+                ),
+            ],
+        )
+    }
+    then "is one a type" {
+        same(
+            said("type T = {\n    n: int,\n    defer gone(1)\n    defer gone(2)\n}"),
+            "defers.once",
+        )
+    }
+    then "is held as any `defer` is: work, its failure heard, and no `errdefer`" {
+        all_of(
+            [
+                same(deferring("defer risky(self.n)"), "defers.unheard"),
+                same(deferring("defer self.n"), "defers.inert"),
+                same(deferring("errdefer gone(self.n)"), "defers.unfailing"),
+            ],
+        )
+    }
+}
+
+spec "a value that ends" {
+    let t = "type T = {\n    n: int,\n    defer gone(self.n)\n}\n"
+    then "is held by no const and no `once fn`, alone or in a list" {
+        all_of(
+            [
+                same(said(t + "const ONE: T = T { n: 1 }"), "defers.never"),
+                same(said(t + "const ALL: List<T> = [T { n: 1 }]"), "defers.never"),
+                same(said(t + "once fn one() -> T? { T { n: 1 } }"), "defers.never"),
+                same(said(t + "state one: T = T { n: 1 }"), ""),
+            ],
+        )
+    }
+    then "has no field written over, however it is reached; what a `Cell` of it holds is" {
+        let refused = "`n` is a field of `T`, whose `defer` reads the value as it was made — a write would change what it ends"
+        all_of(
+            [
+                same(refused_in("fn f() {\n    mut t = made()\n    t.n = 2\n}\nf()"), refused),
+                same(
+                    refused_in("fn f() {\n    mut ts = [made()]\n    ts[0].n = 2\n}\nf()"),
+                    refused,
+                ),
+                same(refused_in("fn f() {\n    let t = made()\n    t.c.set(2)\n}\nf()"), ""),
+                same(refused_in("fn f() {\n    mut ts = [made()]\n    ts[0] = made()\n}\nf()"), ""),
+            ],
+        )
+    }
+    then "is refused a write by typing alone, to a value no name holds too, unless a `state` field stands past it" {
+        let held = "type R = { m: int }\nimpl R { mut fn up() { self.m = 2 } }\ntype T = {\n    n: int,\n    r: R,\n    state s: R,\n    defer gone(self.n)\n}\nfn made() -> T { T { n: 1, r: R { m: 1 }, s: R { m: 1 } } }\n"
+        all_of(
+            [
+                same(
+                    said(held + "fn f() {\n    mut t = made()\n    t.r.m = 2\n}"),
+                    "defers.written",
+                ),
+                same(said(held + "fn f() {\n    mut t = made()\n    t.r.up()\n}"), "defers.written"),
+                same(said(held + "fn f() { made().n = 2 }"), "defers.written"),
+                same(
+                    said(
+                        held + "type H = { t: T? }\nfn f(mut h: H) { if h.t != null { h.t.n = 2 } }",
+                    ),
+                    "defers.written",
+                ),
+                same(said(held + "fn f() {\n    let t = made()\n    t.s.m = 2\n}"), ""),
+                same(said(held + "fn f() -> T { made() with { n: 2 } }"), "defers.copied"),
+                same(said(held + "fn f() -> R { made().r with { m: 2 } }"), ""),
+            ],
+        )
+    }
+    then "is made again of no other's fields" {
+        let refused = "a value of `T` ends by its type's `defer`, and one made of another's fields would end the same thing twice"
+        all_of(
+            [
+                same(refused_in("let _ = made() with { n: 2 }"), refused),
+                same(refused_in("let _ = T { ..made(), n: 2 }"), refused),
+            ],
+        )
+    }
+}

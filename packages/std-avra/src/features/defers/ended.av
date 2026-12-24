@@ -1,0 +1,246 @@
+//! A VALUE THAT ENDS BY A BODY: a type's `defer` runs once, when the last holder of a value lets it go. What runs is known
+//! by the type, so a value carries only the address of the type's one unit, the last cell of its own box: the runtime runs
+//! it at the box's last release, then lets the box go as any other. A copy is the same value, never a second one: no field
+//! of it is written over, and nothing makes it again.
+//!
+//! A NAME THAT HOLDS ONE HOLDS IT TO THE END OF ITS BLOCK, in the order the block's own `defer`s run: a cell of the frame
+//! keeps it, let go where the frame ends. A value answered goes with its answer.
+//!
+//! COST: one cell of the value's own box, and no box more. A type that writes no `defer` pays nothing.
+use @std.ir.{Ins, Layout, Reg}
+use @std.syntax.{FN, SyntaxHead, SyntaxLowered, SyntaxType}
+use avra.{AvraDeferral}
+use exits.{AvraFailure, SHIELD_ENTER, SHIELD_LEAVE}
+use features.defers.members.{ENDED, LEFT}
+use features.defers.voices.{ending_copied}
+use items.{AvraLaid, AvraSymbol, AvraVoice, avra_shown, voiced_at}
+use kept.{kept_read}
+use layouts.{AvraLaying, SHARED, avra_answer, avra_payloads}
+use lowers.{
+    AvraEnding,
+    AvraLowering,
+    AvraNameCalled,
+    AvraUnit,
+    lowering,
+    not_one,
+    state_kept,
+    unanswerable,
+}
+
+export impl AvraLaying {
+    /// Whether a value of `t`, read through each name it wears, ends by its type's body.
+    fn ends(t: SyntaxType) -> bool {
+        let head? = self.seen(t).head() else { return false }
+        let laid? = self.laid(head) else { return false }
+        match laid { .Record(_, _, _, _, ends) -> ends, .Enum(_, _, _) -> false }
+    }
+
+    /// Whether a value of `t` ends by a body, or holds one that does: never a fn, whose type does not say what it caught.
+    fn bears_ended(t: SyntaxType) -> bool { self.ended_past(t, []) }
+
+    /// Whether a value of the declared type `h` ends by a body, or holds one that does: read off its declaration, its own
+    /// parameters aside.
+    fn declares_ended(h: SyntaxHead) -> bool { self.ended_within(h, [h]) }
+
+    /// `bears_ended`, inside the types `met`.
+    fn ended_past(t: SyntaxType, met: List<SyntaxHead>) -> bool {
+        let head? = t.head() else { return false }
+        if head == FN { return false }
+        if t.args().any((a) -> self.ended_past(a, met)) { return true }
+        if met.contains(head) { return false }
+        let kept = (self.reads.ended)(head)
+        if kept != null { return kept! }
+        self.ended_within(head, met.concat([head]))
+    }
+
+    /// Whether what the head `h` declares holds a value that ends by a body, `h` among the types `met`.
+    fn ended_within(h: SyntaxHead, met: List<SyntaxHead>) -> bool {
+        let shape = self.shape(h)
+        if shape != null { return self.ended_past(shape!, met) }
+        let laid? = self.laid(h) else { return false }
+        match laid {
+            .Record(_, fields, _, _, ends) -> ends || fields.any((f) -> self.ended_past(avra_answer(f) ?? f, met)),
+            .Enum(_, variants, _) -> variants.any((v) -> avra_payloads(v).any((p) -> self.ended_past(p, met))),
+        }
+    }
+}
+
+/// What a program says as it stops where a value that ends reads a `state` let go before it.
+fn state_left(name: string) -> string { "`${name}` was let go as the program ended" }
+
+/// The program's entry `first` with each of `states` left after it, the last first: each the unit that empties a module `state`.
+export fn leaving(first: AvraUnit, states: List<AvraSymbol>) -> AvraUnit {
+    if states.is_empty() { return first }
+    let base = first.layouts.length
+    let at = first.ins.find_index((i) -> i is .Ret) ?? first.ins.length
+    let left = [Ins.Call(Reg { index: base + i }, states[states.length - 1 - i].spelled(), []) for i in 0..states.length]
+    first with { ins: [..first.ins.take(at), ..left, ..first.ins.drop(at)], layouts: first.layouts.concat([Layout.Word for _s in states]) }
+}
+
+/// A type's `defer`: its body run over the value let go — a cancel unwinding meanwhile cuts nothing in it — answering
+/// that it ran.
+@lowering
+fn value_ended(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let at? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let d = AvraDeferral { tree: cx.file.meant.tree, at: at }
+    let work? = d.later()?.at ?? d.body()?.at else { return cx.refuse(e, not_one(0)) }
+    cx.ins.push(Ins.CallRtVoid(SHIELD_ENTER, []))
+    let _ = cx
+        .framed(
+            false,
+            () -> {
+                cx.standing({}, false).ran_body(work, false, AvraFailure.Always)
+                null
+            },
+        )
+    cx.ins.push(Ins.CallRtVoid(SHIELD_LEAVE, []))
+    cx.truth(true)
+}
+
+export impl AvraLowering {
+    /// The `defer`s `ends` of the type named `word`, declared at `e` over the parameters `params`: the first filed as the
+    /// type's unit, its one seat the value let go — under the instance being lowered where it is over parameters, and none
+    /// until a value of one is made.
+    fn ends_filed(e: int, word: SyntaxLowered, params: SyntaxLowered, ends: List<int>) {
+        let at? = ends.first() else { return }
+        let owner? = self.units_owner(e, word, params, true) else { return }
+        let _ = self
+            .owned_as(e, word)
+            .filed(at, owner with { field: ENDED }, [], SyntaxLowered.Nodes([at]), true, received: true)
+    }
+
+    /// A box of layout `l` holding `values`, a record of the type `t` made at `e`: where `t` ends by a body, its unit's
+    /// address after them, and the box told that its last release runs it.
+    fn ending_record(e: int, l: Layout, values: List<Reg>, t: SyntaxType) -> Reg? {
+        if !self.laying.ends(t) { return self.boxed_record(e, l, values) }
+        let made = self.laying.seen(t)
+        let unit = self.record_instanced(made.head()!, made.args()) with { field: ENDED }
+        self
+            .asked
+            .push(
+                AvraNameCalled {
+                    symbol: unit,
+                    unanswered: voiced_at(self.spanned(e), unanswerable(unit.spelled())),
+                },
+            )
+        let code = self.minted(Layout.Word, (r) -> Ins.FnAddr(r, unit.spelled()))
+        let box? = self.boxed_record(e, l, values.concat([code])) else { return null }
+        self.ins.push(Ins.CallRtVoid("avra_box_ends", [box]))
+        box
+    }
+
+    /// `r`, a value of `t` a name holds — or the cell holding one, where `celled` — kept to the innermost frame's end where
+    /// it ends by a body, or holds one that does.
+    fn kept_to_end(r: Reg, t: SyntaxType, celled: bool = false) {
+        if self.frames.get().is_empty() || !self.laying.bears_ended(t) { return }
+        let cell = if celled { r } else { self.stood(r) }
+        self
+            .ending(AvraEnding.Kept(cell, celled, self.trap_cleanup((cx) -> cx.kept_gone(cell, celled))))
+    }
+
+    /// The names `ds` bound here kept to the innermost frame's end, each as `kept_to_end` keeps a value.
+    fn names_kept(ds: List<int>) {
+        for d in ds {
+            let v? = self.bound.get().get(d) else { continue }
+            self.kept_to_end(v, self.type_of(d))
+        }
+    }
+
+    /// The names the patterns `patterns` bound, each once: none where they are over no value to keep.
+    fn taken_kept(patterns: List<int>) -> List<int> {
+        if !patterns.any((p) -> self.laying.bears_ended(self.type_of(p))) { return [] }
+        patterns
+            .flat_map(self.under)
+            .filter((d) -> self.bound.get().has(d))
+            .distinct_by((d) -> self.text_of(d))
+    }
+
+    /// The arm `patterns` take the scrutinee by: its names bound, then what `body` answers.
+    fn arm_held(patterns: List<int>, body: fn(AvraLowering) -> Reg?) -> Reg? {
+        self.bind_taken(patterns)
+        self.names_held(self.taken_kept(patterns), body)
+    }
+
+    /// What `body` answers with the names `ds` bound: in a frame of its own where one of them holds a value to keep.
+    fn names_held(ds: List<int>, body: fn(AvraLowering) -> Reg?) -> Reg? {
+        let kept = ds
+            .filter((d) -> self.bound.get().has(d) && self.laying.bears_ended(self.type_of(d)))
+        if kept.is_empty() { body(self) } else { self.framed(false, () -> body(self), binds: kept) }
+    }
+
+    /// The module `state` `named`, of the type `t` laid out `l`, bound at `e`: where it bears a value that ends by a body, a unit
+    /// that empties its box filed beside it, which the program runs once its entry is done (`leaving`).
+    fn state_leaves(e: int, named: AvraSymbol, t: SyntaxType, l: Layout) {
+        if !self.laying.bears_ended(t) { return }
+        let _ = self
+            .unit_filed(
+                named with { field: LEFT },
+                Layout.Word,
+                (cx) -> {
+                    let was? = kept_read(cx, cx.spelled_const(state_kept(named))) else { return null }
+                    cx
+                        .void_region(
+                            cx.present(was, true),
+                            (made) -> {
+                                let box? = made.read_back(e, was, SHARED) else { return }
+                                made.laid_at(e, box, l.cells(), made.truth(true))
+                                made.laid_at(e, box, 0, made.zero(l))
+                            },
+                            (_cx) -> {},
+                        )
+                    cx.word(0)
+                },
+            )
+    }
+
+    /// The program stopped, naming it, where the module `state` `d` in `box`, taken up at `e`, was let go as the program ended.
+    fn left_tested(e: int, d: int, box: Reg) {
+        if !self.laying.bears_ended(self.type_of(d)) { return }
+        let l? = self.layout_of(d) else { return }
+        let left? = self.slot(e, box, l.cells(), Layout.Truth) else { return }
+        self
+            .void_when(
+                left,
+                (cx) -> cx
+                    .ins
+                    .push(Ins.CallRtVoid("avra_trap", [cx.spelled_const(state_left(cx.text_of(d)))])),
+            )
+    }
+
+    /// The unit that empties the module `state` `named`, of the type `t`, asked by the one that makes it at `e`: a program
+    /// that reaches the one runs the other.
+    fn leaving_asked(e: int, named: AvraSymbol, t: SyntaxType) {
+        if !self.laying.bears_ended(t) { return }
+        let unit = named with { field: LEFT }
+        self
+            .asked
+            .push(
+                AvraNameCalled {
+                    symbol: unit,
+                    unanswered: voiced_at(self.spanned(e), unanswerable(unit.spelled())),
+                },
+            )
+    }
+
+    /// The end a frame reaches itself of what `cell` holds, its cleanup `cleanup` retired.
+    fn kept_ended(cell: Reg, celled: bool, cleanup: int) {
+        self.retired(cleanup)
+        self.kept_gone(cell, celled)
+    }
+
+    /// What `cell` holds let go here: one a `mut` name writes read once more first, so no earlier read of it took it.
+    fn kept_gone(cell: Reg, celled: bool) {
+        let l = self.held_layout(cell)
+        if celled { let _ = self.minted(l, (r) -> Ins.Load(r, cell)) }
+        self.ins.push(Ins.Store(cell, self.zero(l)))
+    }
+
+    /// Whether a value of `t`, made at `e` of the fields of one of `from`, is refused: what `from` ends by would end by a
+    /// second value, or by none.
+    fn made_again(e: int, t: SyntaxType, from: SyntaxType) -> bool {
+        let of = if self.laying.ends(from) { from } else { t }
+        if !self.laying.ends(of) { return false }
+        let _ = self.refuse(e, ending_copied(avra_shown(of)))
+        true
+    }
+}

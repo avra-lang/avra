@@ -1,0 +1,293 @@
+// proves: a type's `defer` runs once, as the last holder of a value lets it go: a name keeps it to its block's end, among
+// the block's own `defer`s; answered, it goes with the answer; written over, taken out of a list, a map or a cell, it goes
+// as the last of them does
+use @std.time.{ms, sleep}
+
+type Box = {
+    n: int,
+    name: string,
+    defer { println("  end ${self.n}") }
+}
+
+type Outer = {
+    k: string,
+    inner: Box,
+    defer println("  outer ${self.k} over ${self.inner.n}")
+}
+
+type Pair = { a: Box, k: int }
+
+type Scratch = {
+    path: string,
+    defer println("  cleared ${self.path}")
+}
+
+type Kept<T> = {
+    of: T,
+    defer println("  kept")
+}
+
+type Call = {
+    run: fn(int) -> int,
+    defer println("  ran ${self.run(2)}")
+}
+
+enum Held {
+    One(b: Box)
+    None
+}
+
+fn say(s: string) { println("  ${s}") }
+
+fn box(n: int) -> Box { Box { n: n, name: "b${n}" } }
+
+fn some(n: int) -> Box? { if n > 0 { box(n) } else { null } }
+
+fn found(n: int) -> Result<Box, string> { if n > 0 { .Ok(box(n)) } else { .Err("none") } }
+
+fn write(path: string) { say("write ${path}") }
+
+/// The folder is there while its name is, though the name is read no more.
+fn scratch() {
+    let dir = Scratch { path: "/tmp/x" }
+    let p = "${dir.path}/a"
+    write(p)
+    say("written")
+}
+
+fn order() {
+    let a = box(1)
+    defer say("defer one")
+    let b = box(2)
+    defer say("defer two")
+    say("body ${a.n} ${b.n}")
+}
+
+fn answered() -> Box {
+    let a = box(1)
+    defer say("defer")
+    a
+}
+
+fn written_over() {
+    mut a = box(1)
+    say("one ${a.n}")
+    a = box(2)
+    say("two ${a.n}")
+    a = box(3)
+    say("three ${a.n}")
+}
+
+fn each_turn() {
+    for i in 0..2 {
+        let a = box(i)
+        say("turn ${a.n}")
+    }
+    mut a = box(7)
+    for i in 8..10 { a = box(i) }
+    say("out ${a.n}")
+}
+
+fn left_early(k: bool) -> int {
+    let a = box(1)
+    if k { return a.n }
+    say("not here")
+    2
+}
+
+fn asked() -> Result<int, string> {
+    let a = found(1)?
+    defer say("defer")
+    let b = found(0)?
+    say("not here")
+    .Ok(a.n + b.n)
+}
+
+fn failed() -> Result<int, string> {
+    let a = box(1)
+    errdefer say("errdefer")
+    fail "no ${a.n}"
+}
+
+fn from_list() {
+    mut xs = [box(1), box(2), box(3)]
+    xs[0] = box(4)
+    say("set")
+    xs = []
+    say("cleared")
+}
+
+/// Two holders: the name, and a map that lets go first.
+fn from_map() {
+    mut m: Map<string, Box> = {}
+    let a = box(1)
+    m.set("a", a)
+    m.set("b", box(2))
+    m.set("b", box(3))
+    say("set")
+    m = {}
+    say("emptied")
+}
+
+fn from_cell() {
+    let c: Cell<Box?> = Cell.new(box(1))
+    c.set(null)
+    say("nulled")
+    c.set(box(2))
+    say("filled")
+}
+
+/// Each value a producer or a task hands over ends with the turn or the arm that names it.
+fn handed_over() {
+    let made = produce<Box> {
+        yield box(1)
+        yield box(2)
+    }
+    for b in made {
+        say("took ${b.n}")
+        say("turn end")
+    }
+    let t = spawn box(3)
+    let n = select {
+        b in t -> {
+            say("arm ${b.n}")
+            b.n
+        },
+    }
+    say("left ${n}")
+}
+
+/// The outer's body reads the field, so it runs before the field's own.
+fn nested() {
+    let o = Outer { k: "o", inner: box(7) }
+    say("in ${o.k}")
+}
+
+fn out_of_field() -> Box {
+    let p = Pair { a: box(1), k: 4 }
+    p.a
+}
+
+fn spawned() {
+    mut ts: List<Task<int>> = []
+    if true {
+        let a = box(1)
+        ts
+            .push(
+                spawn {
+                    sleep(ms(5))
+                    say("task ${a.n}")
+                    a.n
+                },
+            )
+        say("block")
+    }
+    say("out")
+    for t in ts { say("got ${t.await}") }
+}
+
+fn cancelled() {
+    let t = spawn {
+        let a = box(1)
+        sleep(ms(1000))
+        a.n
+    }
+    sleep(ms(5))
+    t.cancel()
+    let _ = t.await catch _ -> 0
+    say("cancelled")
+}
+
+fn bound() {
+    match some(3) {
+        b? -> {
+            say("arm ${b.n}")
+            say("arm end")
+        },
+        null -> say("none"),
+    }
+    let x? = some(4) else { return }
+    say("let ${x.n}")
+    if some(5) is y? {
+        say("if ${y.n}")
+        say("if end")
+    }
+    say("out")
+}
+
+fn in_enum(h: Held) {
+    match h { .One(b) -> say("one ${b.n}"), .None -> say("none") }
+    say("arm out")
+}
+
+fn lent(b: Box) { say("lent ${b.n}") }
+
+fn handed() {
+    lent(box(1))
+    let b = box(2)
+    lent(b)
+    say("after")
+}
+
+fn shapes() {
+    let a = Kept { of: 3 }
+    let b = Kept { of: "x" }
+    let c = Call { run: (n) -> n * 5 }
+    say("${a.of} ${b.of} ${c.run(1)}")
+}
+
+println("scratch")
+scratch()
+println("order")
+order()
+println("answered")
+let got = answered()
+say("caller ${got.n}")
+println("written over")
+written_over()
+println("each turn")
+each_turn()
+println("left early")
+say("${left_early(true)}")
+println("asked")
+say(match asked() { .Ok(_) -> "ok", .Err(e) -> "err ${e}" })
+println("failed")
+say(match failed() { .Ok(_) -> "ok", .Err(e) -> "err ${e}" })
+println("list")
+from_list()
+println("map")
+from_map()
+println("cell")
+from_cell()
+println("handed over")
+handed_over()
+println("nested")
+nested()
+println("out of a field")
+if true {
+    let b = out_of_field()
+    say("held ${b.n}")
+}
+println("spawned")
+spawned()
+println("cancelled")
+cancelled()
+println("bound")
+bound()
+println("in an enum")
+if true {
+    let h = Held.One(box(1))
+    in_enum(h)
+    say("after")
+}
+println("handed")
+handed()
+println("shapes")
+shapes()
+println("equal")
+if true {
+    let a = box(1)
+    let b = box(1)
+    say("${a == b} ${a == a} ${a == box(2)}")
+}
+println("last")

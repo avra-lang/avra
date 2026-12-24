@@ -12,40 +12,12 @@
 #include <stdint.h>
 
 // A box's KIND decides how it reclaims and clones: 0 a plain
-// allocation, 1 an array, 2 a map, 3 a string, 4 octets, 5 a handle. Below
+// allocation, 1 an array, 2 a map, 3 a string, 4 octets, 5 an array that ENDS:
+// its last cell holds the address of the unit its last release runs over it,
+// once, before what it holds is let go; no place clones one. Below
 // zero it is not counted: STATIC is immortal, DEAD is the guard's mark on a
 // reclaimed box.
-enum { KIND_DEAD = -2, KIND_STATIC = -1, KIND_PLAIN = 0, KIND_ARRAY = 1, KIND_MAP = 2, KIND_STR = 3, KIND_BYTES = 4, KIND_HANDLE = 5 };
-
-// A HANDLE IS A BOX WHOSE LAST RELEASE RUNS ITS CLOSER. `raw` is what the
-// resource's C answered (a pointer or a table index, carried as a word),
-// `closer_at` its closer's place in the program's closer table, `resource`
-// and `closer` their names for the trap and the witness, and `open`
-// whether the closer is still owed — cleared by an early close, so the
-// last release closes nothing. Every copy of a handle is a counted
-// reference to this one box, so no copy can outlive the resource.
-typedef struct {
-    int64_t raw;
-    int64_t closer_at;
-    const char* resource;
-    const char* closer;
-    int64_t open;
-} AvraHandle;
-
-// ONE ENTRY OF THE CLOSER TABLE: the closer's name, what calls it with a
-// handle's raw word, and what it calls it through. A native program's
-// entries are the backend's thunks, each calling its closer with the
-// closer's own declared signature, and need no `ctx`; the evaluator's
-// entry calls the closer's symbol (`ctx`) through its uniform frame.
-typedef struct {
-    const char* closer;
-    void (*call)(void* ctx, int64_t raw);
-    void* ctx;
-} AvraCloser;
-
-// The evaluator's entry for `closer` set, filled at a program's start. A
-// native program's table is its own global.
-void avra_closer_set(const char* closer, void (*call)(void* ctx, int64_t raw), void* ctx);
+enum { KIND_DEAD = -2, KIND_STATIC = -1, KIND_PLAIN = 0, KIND_ARRAY = 1, KIND_MAP = 2, KIND_STR = 3, KIND_BYTES = 4, KIND_ENDS = 5 };
 
 // AN IMMORTAL BOX KEEPS ITS SHAPE. A `once` answer and a static
 // aggregate live for the process, so retain and release must no-op
