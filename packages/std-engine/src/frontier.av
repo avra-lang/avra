@@ -29,8 +29,10 @@ use @std.engine.graph.{
 }
 use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
 use @std.engine.outgrown.{EngineOwed}
+use @std.engine.roots.{EngineOutside}
 use @std.engine.store.{COPY_MOST, EngineStore, EngineSwept}
 use @std.io.{exists, is_dir, list_dir, real_path}
+use @std.meta.{source}
 use @std.path.{joined_path, normalized, relative_path}
 use @std.time.{wall_secs}
 
@@ -78,7 +80,7 @@ type EngineFrontierLink = {
     image: EngineHash? = null,
     /// What was asked from outside every question, in order, where the link it rests on does not say so: the graph is laid from
     /// each in turn.
-    outside: List<EngineComeTo> = [],
+    outside: EngineOutside = EngineOutside {},
 }
 
 /// How each of a link's inputs is asked, in its inputs' order: its query and layout as a place in `defined`, which holds each
@@ -100,7 +102,7 @@ type EngineTakenWhole = {
     asked: Map<EngineHash, EngineInputAsked>,
     revision: int,
     image: EngineHash?,
-    outside: Map<EngineHash, int>,
+    outside: EngineOutside,
 }
 
 /// A frontier a process took up as a chain: its newest link, the newest link of its besides where they are a chain, and
@@ -451,7 +453,7 @@ impl Engine {
                     asked: asked_columns(taken.frontier.inputs, taken.asked),
                     revision: taken.revision,
                     image: taken.image,
-                    outside: come_to(taken.outside),
+                    outside: taken.outside.each_once(),
                 }
                     .saved(),
             )
@@ -504,26 +506,23 @@ impl Engine {
         let bottom? = EngineFrontierLink.from_saved(chain.links[n - 1].link.body) else { return null }
         mut asked: Map<EngineHash, EngineInputAsked> = {}
         asked_told(asked, bottom)
-        mut outside: Map<EngineHash, int> = {}
-        outside_told(outside, bottom)
         if n == 1 {
             return EngineTakenWhole {
                 frontier: bottom.frontier,
                 asked: asked,
                 revision: bottom.revision,
                 image: bottom.image,
-                outside: outside,
+                outside: bottom.outside,
             }
         }
         let above? = links_folded([chain.links[n - 1 - i].link.body for i in 1..n]) else { return null }
         asked_told(asked, above)
-        outside_told(outside, above)
         EngineTakenWhole {
             frontier: bottom.frontier.under(above),
             asked: asked,
             revision: above.revision,
             image: above.image,
-            outside: outside,
+            outside: bottom.outside.then(above.outside),
         }
     }
 
@@ -1358,7 +1357,7 @@ fn besides_key(h: EngineHash) -> EngineHash { hash("beside ${h.spelled()}".bytes
 
 /// HOW A FRONTIER AND WHAT IT REACHES ARE LAID, in a word: the names it is kept under begin with it, so a compiler never
 /// takes up what it cannot read. Another word wherever an older compiler would misread one of them.
-export const LAYOUT: string = "graph of reads, chained by size, asked by key and told, who asked "
+export const LAYOUT: string = "graph of reads, chained by size, asked by key and told, who asked in columns "
 
 /// How a frontier was laid before it was a chain: one blob, read whole. Taken up where no chain is kept yet.
 const WHOLE: string = "graph of reads "
@@ -1368,6 +1367,7 @@ const BESIDES: string = "besides "
 
 /// Layouts this compiler neither takes up nor reads: a frontier laid so is not resumed, roots nothing, and stands no
 /// compaction back.
+@source
 const TAKEN_UP_NO_MORE: List<string> = [
     "graph of reads, chained ",
     "graph of reads, chained, asked ",
@@ -1375,10 +1375,12 @@ const TAKEN_UP_NO_MORE: List<string> = [
     "graph of reads, chained, asked by key ",
     "graph of reads, chained, asked by key, who asked ",
     "graph of reads, chained by size, asked by key, who asked ",
+    "graph of reads, chained by size, asked by key and told, who asked ",
 ]
 
 /// Every layout whose frontiers a compaction reads: what they hold is kept for the compilers that kept it, the older ones
 /// as `EngineFlatFrontier`. One laid otherwise stands a compaction back (`strange_frontier`).
+@source
 const LAYOUTS: List<string> = [LAYOUT, WHOLE, "laid frontier, cycles whole, ", "laid frontier "]
 
 fn frontier_key(name: string, layout: string = LAYOUT) -> EngineHash { hash("${layout}${name}".bytes()) }
@@ -1508,13 +1510,9 @@ impl EngineFrontierLink {
     /// This, then `next` over it, as one link: laid over what this rests on, it says what both do.
     fn then(next: EngineFrontierLink) -> EngineFrontierLink {
         mut asked: Map<EngineHash, EngineInputAsked> = {}
-        mut outside: Map<EngineHash, int> = {}
-        for link in [self, next] {
-            asked_told(asked, link)
-            outside_told(outside, link)
-        }
+        for link in [self, next] { asked_told(asked, link) }
         let frontier = self.frontier.under(next)
-        next with { frontier: frontier, left: self.left.and(next.left), unstamped: self.unstamped.concat(next.unstamped).distinct(), asked: asked_columns(frontier.inputs, asked), outside: come_to(outside) }
+        next with { frontier: frontier, left: self.left.and(next.left), unstamped: self.unstamped.concat(next.unstamped).distinct(), asked: asked_columns(frontier.inputs, asked), outside: self.outside.then(next.outside).each_once() }
     }
 }
 
@@ -1548,9 +1546,6 @@ fn stamped_over(inputs: List<EngineStamped>, next: EngineFrontierLink) -> List<E
     for s in next.frontier.inputs { out.set(s.key, s) }
     out.values()
 }
-
-/// What `link` says was asked from outside, and when last, over what the links before it say.
-fn outside_told(mut outside: Map<EngineHash, int>, link: EngineFrontierLink) { for r in link.outside { outside.set(r.key, r.at) } }
 
 /// How `link` tells each of its inputs is asked put in `asked`, over what an older link told: an input laid with nothing told
 /// tells nothing.

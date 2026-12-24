@@ -1,0 +1,45 @@
+//! IMPLS' TYPING CHECKS: a method that writes its receiver is called where a write may land, and is never read as a value.
+//!
+//! COST: one probe of the member a step names.
+use @std.syntax.{FN}
+use avra.{AvraPostfix, AvraStep, parse_avra_rule_id_step}
+use called.{AvraTypedFile as CalledFile}
+use features.impls.voices.{writing_value}
+use laws.{AvraFault, law}
+use places_written.{AvraTypedFile as PlacesFile}
+use seats_filled.{AvraTypedFile as SeatsFile}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// The call at `e` of `t` of a method that writes its receiver, where its receiver is no place a write lands.
+@law(parse_avra_rule_id_step)
+fn receiver_unplaced(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let p? = t.receiver_path(e) else { return [] }
+    [f! for f in [t.call_fault(e, p)] if f != null]
+}
+
+/// The step at `e` of `t` that reads a method writing its receiver, and calls it nowhere.
+@law(parse_avra_rule_id_step)
+fn writing_method_read(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    if !t.may_read_fn(e) { return [] }
+    let tree = t.meant.tree
+    let step = AvraStep { tree: tree, at: e }
+    let name? = step.named()?.written() else { return [] }
+    let before? = t.beside(e) else { return [] }
+    let path = t.around(e)!
+    if tree.nodes_in(path).any((n) -> t.callee_of(n) == e) { return [] }
+    if t.beside(before) == null && t.reads_a_type(AvraPostfix { tree: tree, at: path }.primary()) { return [] }
+    let owner = t.stepped_type(before, step.asked() != null)
+    let head? = owner.head() else { return [] }
+    let m? = t.seen.members_of(head, name).find(it.serves(owner)) else { return [] }
+    if m.method() && m.writes { [AvraFault { at: e, voice: writing_value(name) }] } else { [] }
+}
+
+impl AvraTypedFile {
+    /// Whether what the node `e` computes may be a fn: its type, or what a value that may be absent holds, is one, or untold.
+    fn may_read_fn(e: int) -> bool {
+        let own = self.typed.type_at(e)
+        let held = if own.nullable() { own.args().first() ?? own } else { own }
+        held.head() == null || held.head() == FN
+    }
+}

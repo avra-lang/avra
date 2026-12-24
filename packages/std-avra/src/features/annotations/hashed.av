@@ -1,0 +1,44 @@
+//! WHAT `code_hash` HASHES: a declared fn of one signature, named where it is called — itself, or as the fn a call calls.
+//!
+//! COST: one probe of the called name's head at each call; what is hashed is read only where that is `code_hash`.
+use @std.syntax.{FN}
+use avra.{AvraPostfix, AvraStep, parse_avra_rule_id_postfix, parse_avra_rule_id_step}
+use called.{AvraTypedFile as CalledTyped}
+use features.annotations.voices.{unhashable}
+use laws.{AvraFault, law}
+use lowers.{CODE_HASH_HEAD}
+use types.{AvraTypedFile}
+
+/// The call `e` of `t`, of `code_hash`, handed what names no declared fn of one signature.
+@law(parse_avra_rule_id_step)
+fn hashes_none(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let before? = t.callee_of(e) else { return [] }
+    let name = t.callee_word(before)
+    if (t.head)(name) != CODE_HASH_HEAD || t.defines(before) { return [] }
+    let given = AvraStep { tree: tree, at: e }.argument()
+    if given.length == 1 && t.names_one_fn(given[0].at) { [] } else { [AvraFault { at: tree.around(e) ?? e, voice: unhashable() }] }
+}
+
+impl AvraTypedFile {
+    /// Whether the argument at `n` names a declared fn of one signature, itself or as the fn it calls.
+    fn names_one_fn(n: int) -> bool {
+        let tree = self.meant.tree
+        let path? = [n]
+            .concat(self.lone_under(n))
+            .find((at) -> tree.rule_of(at) == parse_avra_rule_id_postfix) else { return false }
+        let p = AvraPostfix { tree: tree, at: path }
+        let steps = p.step()
+        if steps.length > 1 || steps.any(it.called() == null) { return false }
+        let name? = p.primary()?.name() else { return false }
+        if self.defines(p.primary()!.at) { return false }
+        let ty? = self.seen.signature((self.head)(name))?.ty else { return false }
+        ty.head() == FN && !ty.open()
+    }
+
+    /// The nodes the node `n` leads to, each holding the next alone.
+    fn lone_under(n: int) -> List<int> {
+        let held = self.meant.tree.nodes_in(n)
+        if held.length == 1 { held.concat(self.lone_under(held[0])) } else { [] }
+    }
+}

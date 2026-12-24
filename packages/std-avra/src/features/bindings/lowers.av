@@ -1,10 +1,11 @@
 //! WHAT A BINDING LOWERS TO: a `let`, a read of a name, and a write to a place.
 use @std.ir.{Ins, Reg}
 use @std.syntax.{FN, SyntaxLowered}
-use items.{AvraVoice}
-use lowers.{AvraLowering, AvraPlace, generic_value, lowering, not_one, unbound, unwritable}
+use features.bindings.voices.{unstored}
+use instance_owed.{AvraLowering as OwedLowering}
+use lowers.{AvraLowering, AvraPlace, generic_value, lowering, not_one, unbound}
 use own_names.{AvraLayers as OwnNames}
-use paths.{AvraLowering as PathsLowering, takes_held}
+use paths.{AvraLowering as PathsLowering}
 use state_reads.{AvraLowering as StateReadsLowering}
 use tasks_held.{task_overwritten}
 
@@ -56,32 +57,25 @@ fn read(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 @lowering
 fn store(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let target? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
-    if cx.laying.bears_task(cx.type_of(target)) { return cx.refuse(e, task_overwritten()) }
+    if cx.laying.bears_task(cx.type_of(target)) { return cx.refuse_typed(e, task_overwritten()) }
     let given = cx.nodes(args[1]).first() ?? e
     let path = cx.path_of(target)
-    if path != null && path!.steps.last()?.asked() != null { return cx.stored_where_there(e, target, path!, given) }
+    if path != null && path!.steps.last()?.asked() != null { return cx.stored_where_there(e, path!, given) }
     let v? = cx.operand(e, args[1]) else { return null }
     if !cx.names_only(target) {
-        let seat = cx.seat_whole(target)
-        if seat != null { return cx.refuse(target, seat_replaced(cx.text_of(seat!))) }
-        let refusal = cx.unassigned(target)
-        if refusal != null { return cx.refuse(target, refusal!) }
         let place? = cx.place_of(target, false) else { return null }
         let filled? = cx.filled(given, v, place.t) else { return null }
         cx.wrote(e, place, filled)
         return null
     }
-    let late = cx.deferred_unwritten(target, target)
-    if late != null { return cx.refuse(target, late!) }
     let d = cx.read_in(target)
-    if d != null && cx.written_seats.get().has(d!) { return cx.refuse(target, seat_replaced(cx.text_of(target))) }
     if d != null && cx.state_of.has(d!) {
         let got = cx.state_shared(e, d!)
         if got == null { return null }
     }
     let box = cx.shared_named(target)
     let cell = cx.cell_named(target)
-    if box == null && cell == null { return cx.refuse(target, unwritable()) }
+    if box == null && cell == null { return cx.refuse(target, unstored(cx.text_of(target))) }
     let filled? = cx.filled(given, v, cx.type_of(target)) else { return null }
     if box != null {
         cx.unlent(d!, "written")
@@ -98,14 +92,6 @@ fn store(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     null
 }
 
-/// A seat is written along a path from it, never replaced whole: its caller's place is what it stands for.
-fn seat_replaced(name: string) -> AvraVoice {
-    AvraVoice {
-        said: "`${name}` is a seat, and a seat is written along a path from it, never replaced whole",
-        help: "write a part of it, or answer the new value and let the caller store it",
-    }
-}
-
 export impl AvraLowering {
     /// A read of the const whose name is the node `d`: a call of the unit that answers it — none where `d` names no const.
     /// A read of `name` resolving to `d` that no binding holds: the fn declared there, as a value — refused where it is
@@ -118,7 +104,7 @@ export impl AvraLowering {
     /// A read of `name` declared by another definition: the const it names called, or the fn as a value — refused where
     /// nothing declares it.
     fn declared_elsewhere(e: int, name: string) -> Reg? {
-        let s? = self.signature(name) else { return self.refuse(e, unbound(name)) }
+        let s? = self.signature(name) else { return self.refuse_typed(e, unbound(name)) }
         if s.held || s.ty.head() != FN {
             if self.names_type(name) && !self.declared.valued(self.head(name)) { return null }
             let l? = self.laid(e) else { return null }
@@ -135,19 +121,5 @@ export impl AvraLowering {
     fn place_of(t: int, opening: bool) -> AvraPlace? {
         let p? = self.path_of(t) else { return self.unplaced(t) }
         if p.steps.is_empty() { self.unplaced(t) } else { self.place_along(p.root, p.nodes(), opening) }
-    }
-
-    /// The `mut` seat the path `t` writes whole: one it starts at and only unwraps; none for any other path.
-    fn seat_whole(t: int) -> int? {
-        let p? = self.path_of(t) else { return null }
-        if !self.names_only(p.root) || !p.steps.all((s) -> takes_held(s)) { return null }
-        let d? = self.read_in(p.root) else { return null }
-        if self.written_seats.get().has(d) { p.root } else { null }
-    }
-
-    /// The refusal a write along the path `t` earns.
-    fn unassigned(t: int) -> AvraVoice? {
-        let p? = self.path_of(t) else { return null }
-        if p.steps.is_empty() { null } else { self.root_unwritten(p.root, t, p.nodes()) }
     }
 }

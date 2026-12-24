@@ -1,12 +1,11 @@
 //! COMPONENTS' CHILDREN: what an instance's block gives its record — each setting by its field's name, each child
-//! written in it, and what its other statements leave, gathered into the record's one list where it has one, so a
-//! child a loop makes lands there as one written alone does.
+//! written in it, and what its other statements leave, gathered for the list it lands in (fields_given.av), so a child a
+//! loop makes lands there as one written alone does.
 use @std.engine.marks.{question}
 use @std.ir.{Layout, Reg}
 use @std.syntax.{FN, SyntaxFill, SyntaxHead, SyntaxLowered, SyntaxMeant, SyntaxTree, SyntaxType, void_type}
 use avra.{
     AVRA,
-    AvraAssign,
     AvraIf_,
     AvraInstance,
     AvraLed,
@@ -14,11 +13,9 @@ use avra.{
     AvraMade,
     AvraTitled,
     AvraTyped_headed,
-    AvraMember,
     AvraRecord,
     AvraStmt,
     parse_avra_rule_id_braced,
-    parse_avra_rule_id_ident,
     parse_avra_rule_id_if_,
     parse_avra_rule_id_init,
     parse_avra_rule_id_instance,
@@ -37,28 +34,21 @@ use avra.{
     parse_avra_rule_id_wanted,
 }
 use layouts.{AvraWalk, DYN_HEAD, LIST, avra_element, avra_element_type, avra_field_type, avra_layout}
-use items.{DEFAULT}
+use items.{DEFAULT, avra_shown}
 use holes.{AvraHoleWanted, holes_parsed, inside_quote, placeholder}
-use leaves.{gathered_values, gives_value}
+use leaves.{gathered_values}
+use fields_given.{AvraChildAt, AvraRecordPlacing, member_stmt, written_as_fn}
+use instance_owed.{AvraLowering as OwedLowering}
+use laws.{AvraFault}
 use features.components.expand.{STATEMENTS, settings_written}
 use features.components.voices.{fn_body_left, fn_body_setting, fn_body_unfilled, unplaced_child}
 use types.{AvraDeclaredTypes}
 use lowers.{AvraChild, AvraFields, AvraGathering, AvraGiven, AvraGivenField, AvraGiving, AvraLowering, filled_role}
 
-/// The types that hold no value.
-const NOTHING: List<string> = ["void", "never"]
-
 /// A list field of a record, and the list a statement of its block gathers for it.
 type AvraSlotGathering = { slot: int, gathering: AvraGathering }
 
-impl AvraLowering {
-    /// Whether the field `i` of `fields` is the `@default` slot an instance's bare statements fill.
-    fn slot_defaulted(fields: AvraFields, i: int) -> bool {
-        let head? = fields.owner.head() else { return false }
-        let name? = fields.names.get(i) else { return false }
-        self.declared.named_in(head, name).any((ms) -> ms.any((m) -> m.marks.has(DEFAULT)))
-    }
-
+export impl AvraLowering {
     /// The value each init among `inits` gives a field of `fields`, by its name, and each child instance among them, in
     /// the order written, what each other statement leaves gathered for the list it lands in, where it is written; none
     /// where a value was refused, or an init names no field, said there. `lends` where a `state` field shares the place its init
@@ -69,22 +59,21 @@ impl AvraLowering {
         let tree = self.file.meant.tree
         let nodes = self.nodes(inits)
         if self.unfilled_body(nodes, fields) { return null }
+        let p = self.placing(fields)
         let into = self with { giving: giving, gathering: [] }
         mut children: List<AvraChild> = []
         for n in nodes {
-            let plain = member_stmt(tree, n)?.plain()
-            let led = if plain == null { null } else { self.led_in(plain!.at) }
-            let at? = plain?.instance()?.at ?? led ?? self.valued(plain?.assign(), fields) else {
-                let gathered = if self.gathers_in(n, fields) { into.gathered_for(member_stmt(tree, n)?.at ?? n, giving) } else { [] }
+            let c? = p.child_at(n) else {
+                let gathered = if p.gathers_in(n) { into.gathered_for(member_stmt(tree, n)?.at ?? n, p, giving) } else { [] }
                 let _ = (into with { gathering: gathered.map(it.gathering) }).lowered(n)
                 for g in gathered { children.push(AvraChild { at: n, value: g.gathering.list, slot: g.slot }) }
                 continue
             }
-            let v? = into.lowered(at) else {
+            let v? = into.lowered(c.at) else {
                 giving.refused.set(true)
                 continue
             }
-            let prepared? = self.child_given(at, v, fields) else {
+            let prepared? = self.child_given(c, v, p) else {
                 giving.refused.set(true)
                 continue
             }
@@ -94,46 +83,24 @@ impl AvraLowering {
         AvraGiven { values: giving.values.get(), children: children }
     }
 
-    /// The value `v` of the node `at` as the child or the run of children it is: filled as the field that takes it holds it.
-    fn child_given(at: int, v: Reg, fields: AvraFields) -> AvraChild? {
-        let slot? = self.run_in(at, fields) else { return self.child_prepared(AvraChild { at: at, value: v }, fields) }
-        let run? = self.run_filled(at, v, fields.type_at(slot)!) else { return null }
-        AvraChild { at: at, value: run, slot: slot }
+    /// The value `v` as the child or the run of children `c` is: filled as the field that takes it holds it.
+    fn child_given(c: AvraChildAt, v: Reg, p: AvraRecordPlacing) -> AvraChild? {
+        let slot? = c.slot else { return self.child_prepared(AvraChild { at: c.at, value: v }, p) }
+        let run? = self.run_filled(c.at, v, p.fields.type_at(slot)!) else { return null }
+        AvraChild { at: c.at, value: run, slot: slot }
     }
 
     /// The child `c` filled to the element type of the field list it lands in, so its `dyn` box is made where it
     /// is placed, under the contexts in force there.
-    fn child_prepared(c: AvraChild, fields: AvraFields) -> AvraChild? {
+    fn child_prepared(c: AvraChild, p: AvraRecordPlacing) -> AvraChild? {
         if c.slot != null { return c }
-        let slot? = self.landing(c.at, fields, (_i) -> true) else { return c }
-        let t? = fields.type_at(slot) else { return c }
+        let slot? = p.landing(c.at, (_i) -> true) else { return c }
+        let t? = p.fields.type_at(slot) else { return c }
         let element? = avra_element_type(t, self.laying) else { return c }
         let elem? = avra_layout(element, self.laying) else { return c }
         let held? = self.filled_unseated(c.at, c.value, element) else { return null }
         let v? = self.laid_as(c.at, held, elem) else { return null }
         c with { prepared: v }
-    }
-
-    /// The node of the statement `a` where it is a value, written in a block, of a type one of `fields` lists, or a list of
-    /// one: a child, as an instance written there is — `cli { sweep_spec() }` — or a run of them.
-    fn valued(a: AvraAssign?, fields: AvraFields) -> int? {
-        let s? = a else { return null }
-        if s.set() != null { return null }
-        let at = s.expr()?.at ?? -1
-        if at < 0 { return null }
-        if self.child_lists(fields).any((i) -> self.lists(fields.type_at(i), self.type_of(at))) ||
-            self.run_in(at, fields) != null { at } else { null }
-    }
-
-    /// The list field of `fields` the node `at` is a run of children of: the one of the field's own type, else one that takes
-    /// each of its elements and not the list as one child; none for any other.
-    fn run_in(at: int, fields: AvraFields) -> int? {
-        let t = self.type_of(at)
-        let own = self.child_lists(fields).filter((i) -> fields.type_at(i) == t)
-        if own.length > 1 { return self.landing(at, fields, (_i) -> true) }
-        if own.length == 1 { return own[0] }
-        let each? = avra_element_type(t, self.laying) else { return null }
-        self.child_lists(fields).find((i) -> self.lists(fields.type_at(i), each) && !self.lists(fields.type_at(i), t))
     }
 
     /// The run of children `v`, node `at`'s list, as the list type `t` holds them: itself where it is one, else a list of
@@ -162,40 +129,26 @@ impl AvraLowering {
         made
     }
 
-    /// Whether the field type `t` is a list whose elements a child may be: any list a record writes, never a
-    /// compiler-filled `@std.meta` role field.
-    fn holds_children(t: SyntaxType?) -> bool {
-        let held? = t else { return false }
-        if filled_role(held) != null { return false }
-        avra_element_type(held, self.laying) != null
-    }
-
-    /// Each list field of `fields` a child may land in, in the order it is declared.
-    fn child_lists(fields: AvraFields) -> List<int> { [i for i in 0..fields.names.length if !fields.stated_at(i) && self.holds_children(fields.type_at(i))] }
-
-    /// A list for each field of the record `giving` makes that a value the statement `s` leaves lands in, beside the values
-    /// it holds; one that lands in none is refused where it stands.
-    fn gathered_for(s: int, giving: AvraGiving) -> List<AvraSlotGathering> {
-        let fields = giving.fields
+    /// A list for each field of the record `giving` makes, placed by `p`, that a value the statement `s` leaves lands in,
+    /// beside the values it holds; one that lands in none is refused where it stands.
+    fn gathered_for(s: int, p: AvraRecordPlacing, giving: AvraGiving) -> List<AvraSlotGathering> {
         mut leaves: Map<int, Map<int, bool>> = {}
-        for v in self.leaves_under(s) {
-            if !gives_value(self.file.meant.tree, v) || self.leaves_nothing(v) { continue }
-            let slot = self.landing(v, fields, (_i) -> true)
-            if slot == null {
+        for c in p.gathered(self.leaves_under(s)) {
+            if c.slot == null {
                 let _ = self
-                    .refuse(v, unplaced_child(self.type_of(v).spelled(), fields.owner.spelled()))
+                    .refuse_typed(
+                        c.at,
+                        unplaced_child(avra_shown(self.type_of(c.at)), avra_shown(p.fields.owner)),
+                    )
                 giving.refused.set(true)
                 continue
             }
-            mut held = leaves.get(slot!) ?? {}
-            held.set(v, true)
-            leaves.set(slot!, held)
+            mut held = leaves.get(c.slot!) ?? {}
+            held.set(c.at, true)
+            leaves.set(c.slot!, held)
         }
-        [AvraSlotGathering { slot: i, gathering: g! } for i, held in leaves for g in [self.gathering_of(fields.type_at(i)!, held)] if g != null]
+        [AvraSlotGathering { slot: i, gathering: g! } for i, held in leaves for g in [self.gathering_of(p.fields.type_at(i)!, held)] if g != null]
     }
-
-    /// Whether the value of the node `v` is none at all: of `void`, or of `never`.
-    fn leaves_nothing(v: int) -> bool { NOTHING.contains(self.type_of(v).head()?.plain() ?? "") }
 
     /// A new list of the type `t`, gathering the values of `leaves`.
     fn gathering_of(t: SyntaxType, leaves: Map<int, bool>) -> AvraGathering? {
@@ -205,36 +158,36 @@ impl AvraLowering {
         AvraGathering { list: self.list_made(l, element, self.word(0)), element: element, wanted: wanted, leaves: leaves }
     }
 
-    /// Whether the block the members `nodes` stand in is written as a fn `bodies_given` could not fill: refused there, as
-    /// a record of `fields` with no one fn field to take it, or as a fn body holding a setting; any other is a defect.
+    /// How the fields `fields` of a record made here are placed.
+    fn placing(fields: AvraFields) -> AvraRecordPlacing {
+        AvraRecordPlacing { tree: self.file.meant.tree, laying: self.laying, declared: self.declared, fields: fields, typed: self.type_of }
+    }
+
+    /// Whether the block the members `nodes` stand in is written as a fn `bodies_given` could not fill: refused there, and a
+    /// defect where nothing is wrong with it.
     fn unfilled_body(nodes: List<int>, fields: AvraFields) -> bool {
         let t = self.file.meant.tree
         let first? = nodes.first() else { return false }
         let settings? = t.around(first) else { return false }
-        if !t.children(settings).any((k) -> t.rule_of(k) == parse_avra_rule_id_ident) { return false }
-        let owner? = owner_of(t, settings) else { return false }
-        let owner_name? = instance_word(t, owner) else { return false }
-        let field? = one_fn_of(fields.names, (0..fields.names.length).map((i) -> fields.type_at(i))) else {
-            let _ = self.refuse(settings, fn_body_unfilled(owner_name))
-            return true
-        }
-        let setting? = t.children(settings).find((k) -> t.rule_of(k) == parse_avra_rule_id_member && !t.nodes_in(k).any((n) -> t.rule_of(n) == parse_avra_rule_id_stmt)) else {
-            let _ = self.refuse(settings, fn_body_left(owner_name, field))
-            return true
-        }
-        let _ = self.refuse(setting, fn_body_setting(owner_name, t.text_of(setting)))
+        if owner_of(t, settings) == null || !written_as_fn(t, settings) { return false }
+        let fault = body_fault(t, settings, fields)
+        let _ = if fault == null { self.refuse(settings, fn_body_left(avra_shown(fields.owner), fn_field(fields) ?? "")) } else { self.refuse_typed(fault!.at, fault!.voice) }
         true
     }
-
-    /// Whether the member `n` of an instance's block may leave values its list gathers: a loop, or a statement that is
-    /// no setting, binding or child written alone.
-    fn gathers_in(n: int, fields: AvraFields) -> bool {
-        let plain? = member_stmt(self.file.meant.tree, n)?.plain() else { return false }
-        if plain.control() != null { return true }
-        let a? = plain.assign() else { return false }
-        plain.instance() == null && self.led_in(plain.at) == null && a.set() == null && self.valued(a, fields) == null
-    }
 }
+
+/// Why the block `settings` of `t`, written as a fn, fills nothing of a record of `fields`: no one fn field takes it, or it
+/// holds a setting where a fn's body holds statements; none where nothing is wrong with it.
+export fn body_fault(t: SyntaxTree, settings: int, fields: AvraFields) -> AvraFault? {
+    let owner? = owner_of(t, settings) else { return null }
+    let named? = instance_word(t, owner) else { return null }
+    if fn_field(fields) == null { return AvraFault { at: settings, voice: fn_body_unfilled(named) } }
+    let setting? = t.children(settings).find((k) -> t.rule_of(k) == parse_avra_rule_id_member && !t.nodes_in(k).any((n) -> t.rule_of(n) == parse_avra_rule_id_stmt)) else { return null }
+    AvraFault { at: setting, voice: fn_body_setting(named, t.text_of(setting)) }
+}
+
+/// The one fn field of `fields`, which a block written as a fn fills; none where they have none or more than one.
+fn fn_field(fields: AvraFields) -> AvraFieldName? { one_fn_of(fields.names, (0..fields.names.length).map((i) -> fields.type_at(i))) }
 
 /// The name of a record's field.
 export alias AvraFieldName = string
@@ -504,15 +457,6 @@ fn wanted_parsed(field: AvraFieldName, rule: int, run: bool) -> SyntaxTree {
         parse_avra_rule_id_wanted,
         [AvraHoleWanted { name: CHILD, rules: [rule] }],
     )
-}
-
-/// The statement the member `n` of `t` writes: its own, or the one a `wanted` child of it holds.
-fn member_stmt(t: SyntaxTree, n: int) -> AvraStmt? {
-    let own = AvraMember { tree: t, at: n }.stmt()
-    if own != null { return own }
-    let wanted? = t.nodes_in(n).find((c) -> t.rule_of(c) == parse_avra_rule_id_wanted) else { return null }
-    let s? = t.nodes_in(wanted).find((c) -> t.rule_of(c) == parse_avra_rule_id_stmt) else { return null }
-    AvraStmt { tree: t, at: s }
 }
 
 /// The nodes of `t` placing a component instance after node `at`, within the definition that holds `at`: what a context

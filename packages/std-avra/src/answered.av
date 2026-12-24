@@ -24,8 +24,11 @@ use avra.{
     parse_avra_rule_id_when_arm,
 }
 use feature.{ANSWERS_ROLE}
-use items.{avra_typing}
-use lowers.{AvraLowering, enclosing, played}
+use items.{avra_lowering, avra_typing}
+use layouts.{avra_valued}
+use lowers.{played}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
 
 /// The type no value is of.
 const NEVER: string = "never"
@@ -80,13 +83,13 @@ fn ways_of(t: SyntaxTree, n: int) -> List<int> {
     }
 }
 
-export impl AvraLowering {
+export impl AvraTypedFile {
     /// Whether nothing reads what the node `n` answers: it answers nothing, or every node that stands for it does, up to a
     /// statement nothing follows from, or a `defer`.
     fn goes_unread(n: int) -> bool {
-        if nothing(self.type_of(n)) { return true }
-        let t = self.file.meant.tree
-        let up? = t.around(n) else { return false }
+        if nothing(self.answered_type(n)) { return true }
+        let t = self.meant.tree
+        let up? = self.around(n) else { return false }
         let r = t.rule_of(up)
         let ends = t.nodes_in(up).last() == n
         when {
@@ -105,45 +108,48 @@ export impl AvraLowering {
         }
     }
 
+    /// The type of what the node `n` answers: a named argument's, its value's.
+    fn answered_type(n: int) -> SyntaxType { avra_valued(self.typed.type_at(n)) }
+
     /// Whether nothing reads the value the block `b` ends in: what its fn, or what holds it, answers.
     fn block_dropped(b: int) -> bool {
-        let t = self.file.meant.tree
-        let by? = t.around(b) else { return false }
+        let t = self.meant.tree
+        let by? = self.around(b) else { return false }
         when {
             t.rule_of(by) == parse_avra_rule_id_fn_ -> {
                 let answers = AvraFn_ { tree: t, at: by }.ty()
-                answers == null || nothing(self.type_of(answers!.at))
+                answers == null || nothing(self.answered_type(answers!.at))
             }
             self.is_fn(by) -> self.answers_nothing(by)
-            _ -> nothing(self.type_of(by)) || self.goes_unread(b)
+            _ -> nothing(self.answered_type(by)) || self.goes_unread(b)
         }
     }
 
     /// Whether what stands in the node `n` is what a fn answers.
-    fn is_fn(n: int) -> bool { played(self.file.meant.tree, self.lowering, n, ANSWERS_ROLE) }
+    fn is_fn(n: int) -> bool { played(self.meant.tree, avra_lowering(), n, ANSWERS_ROLE) }
 
     /// Whether the fn value the node `f` is answers nothing.
     fn answers_nothing(f: int) -> bool {
-        let answer? = self.type_of(f).args().last() else { return false }
+        let answer? = self.answered_type(f).args().last() else { return false }
         nothing(answer)
     }
 
     /// Whether nothing reads what the choice the arm `a` is one of answers: a `match`, a `when`, a `select` or a `catch`.
     fn choice_dropped(a: int) -> bool {
-        let t = self.file.meant.tree
+        let t = self.meant.tree
         let chooses = [
             parse_avra_rule_id_match_,
             parse_avra_rule_id_when_,
             parse_avra_rule_id_select_,
             parse_avra_rule_id_catch_,
         ]
-        let whole? = enclosing(t, a).find((n) -> chooses.any(it == t.rule_of(n))) else { return false }
+        let whole? = self.nearest_around(a, (n) -> chooses.any(it == t.rule_of(n))) else { return false }
         if t.rule_of(whole) == parse_avra_rule_id_catch_ { self.around_dropped(whole) } else { self.goes_unread(whole) }
     }
 
     /// Whether nothing reads what the node around `n` answers.
     fn around_dropped(n: int) -> bool {
-        let up? = self.file.meant.tree.around(n) else { return false }
+        let up? = self.around(n) else { return false }
         self.goes_unread(up)
     }
 }

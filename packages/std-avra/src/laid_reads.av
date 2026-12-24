@@ -2,13 +2,15 @@
 //! of its own, asked where the type is at home, so every file that reads it reads one answer. What holds, passes, copies or
 //! releases a value asks the first; what reads or writes one field asks where that field stands; what builds a value, or
 //! goes through all of it, asks the whole layout. So a field added after the others moves only what builds the type or reads
-//! all of it. What compares two values asks how the type does, so it moves only where that does. A trait's methods are read
+//! all of it. What judges a making asks the fields that is judged by, so one more with a default moves no judging of it. What compares two values asks how the type does, so it moves only where that does. A trait's methods are read
 //! the same way: a call through a box asks where one stands in its table, and what lays a table out asks them all.
 use @std.engine.marks.{by_key, question, whole}
 use @std.syntax.{SyntaxHead, made_type}
+use features.components.types.{AvraLayers as ComponentLayers}
 use features.dyn.lowers.{AvraLayers as DynLayers}
 use features.equality.lowers.{AvraLaying as EqualityLaying}
 use features.equality.parts.{AvraAlikeRead, AvraPartsRead}
+use fields_given.{AvraLaying as GivenLaying}
 use homes.{PRELUDE}
 use instance_homes.{home_directory}
 use items.{AvraHome, AvraSourceFile, avra_home_of}
@@ -17,9 +19,11 @@ use layouts.{
     AvraDeclaredRead,
     AvraFieldPlace,
     AvraFieldRead,
+    AvraJudgedRead,
     AvraLaidReads,
     AvraLaying,
     AvraMethodRead,
+    AvraSeatRead,
     declared_read,
 }
 use package.{AvraPackage}
@@ -30,6 +34,8 @@ export fn laid_at_home() -> AvraLaidReads {
     AvraLaidReads {
         declares: declared_at_home,
         field: field_at_home,
+        judged: judged_at_home,
+        seat: seat_at_home,
         alike: alike_at_home,
         parts: parts_at_home,
         methods: methods_at_home,
@@ -39,7 +45,7 @@ export fn laid_at_home() -> AvraLaidReads {
 
 export impl AvraPackage {
     /// The laying of the types `file` reads, as a lowering lays them out.
-    fn laying_for(file: AvraSourceFile) -> AvraLaying { self.file_layers(file).laying(laid_at_home()) }
+    fn laying_for(file: AvraSourceFile) -> AvraLaying { self.file_layers(file).laying() }
 
     /// What the type `h`, declared in the directory `dir`, is as a register; none where that lays out no such type. One
     /// answer a type: what holds a value of it reads this, and its fields only where it reads one.
@@ -47,7 +53,7 @@ export impl AvraPackage {
     fn declared_layout(dir: string, h: SyntaxHead) -> AvraDeclaredRead? {
         let layers = self.directory_layers(dir)
         if !layers.any(h, it.lays) { return null }
-        AvraDeclaredRead { of: declared_read(h, layers.laying()) }
+        AvraDeclaredRead { of: declared_read(h, layers.laying_by(AvraLaidReads {})) }
     }
 
     /// Where each field of the record `h`, declared in the directory `dir`, stands, by name; none of a type that is no
@@ -55,7 +61,25 @@ export impl AvraPackage {
     @question
     @by_key
     fn field_places(dir: string, h: SyntaxHead) -> Map<string, AvraFieldPlace> {
-        self.directory_layers(dir).laying(laid_at_home()).places_of(h) ?? {}
+        self.directory_layers(dir).laying().places_of(h) ?? {}
+    }
+
+    /// The fields making a value of the type `h`, declared in the directory `dir`, is judged by; none where that lays out no
+    /// such type. Read off its declaration, so a method more moves nothing of it.
+    @question
+    fn fields_making(dir: string, h: SyntaxHead) -> AvraJudgedRead? {
+        let all = self.directory_layers(dir)
+        let layers = all with { layout: (i, t) -> if i == 0 { self.layout_declared(dir, t) } else { (all.layout)(i, t) } }
+        if !layers.any(h, it.lays) { return null }
+        AvraJudgedRead { fields: layers.laying().judged_among(h) }
+    }
+
+    /// The first head seat of the component `h`, declared in the directory `dir`; none where that lays out no such type.
+    @question
+    fn seat_first(dir: string, h: SyntaxHead) -> AvraSeatRead? {
+        let layers = self.directory_layers(dir)
+        if !layers.any(h, it.lays) { return null }
+        AvraSeatRead { name: layers.first_seat(h) }
     }
 
     /// The parts of a value of the type `h`, declared in the directory `dir`, that may compare by no value; none where that
@@ -64,7 +88,7 @@ export impl AvraPackage {
     fn open_parts(dir: string, h: SyntaxHead) -> AvraPartsRead? {
         let layers = self.directory_layers(dir)
         if !layers.any(h, it.lays) { return null }
-        AvraPartsRead { open: layers.laying(laid_at_home()).parts_open(made_type(h)) }
+        AvraPartsRead { open: layers.laying().parts_open(made_type(h)) }
     }
 
     /// How the values of the type `h`, declared in the directory `dir`, compare; none where that lays out no such type. It
@@ -73,7 +97,7 @@ export impl AvraPackage {
     fn declared_alike(dir: string, h: SyntaxHead) -> AvraAlikeRead? {
         let layers = self.directory_layers(dir)
         if !layers.any(h, it.lays) { return null }
-        let laying = layers.laying(laid_at_home() with { alike: (_h) -> null })
+        let laying = layers.laying_by(laid_at_home() with { alike: (_h) -> null })
         AvraAlikeRead { compared: laying.unalike(made_type(h), false), filed: laying.unalike(made_type(h), true) }
     }
 
@@ -105,6 +129,19 @@ fn field_at_home(h: SyntaxHead, n: string) -> AvraFieldRead? {
     if declared_at_home(h) == null { return null }
     let home? = home_read(h) else { return null }
     AvraFieldRead { at: AvraPackage { name: home.package }.field_places_at(home_directory(home), h, n) }
+}
+
+/// The fields making a value of the type `h` is judged by, read where it is at home; none for one with no home but the
+/// floor's.
+fn judged_at_home(h: SyntaxHead) -> AvraJudgedRead? {
+    let home? = home_read(h) else { return null }
+    AvraPackage { name: home.package }.fields_making(home_directory(home), h)
+}
+
+/// The first head seat of the component `h`, read where it is at home; none for one with no home but the floor's.
+fn seat_at_home(h: SyntaxHead) -> AvraSeatRead? {
+    let home? = home_read(h) else { return null }
+    AvraPackage { name: home.package }.seat_first(home_directory(home), h)
 }
 
 /// The parts of a value of the type `h` that may compare by no value, read where it is at home; none for one with no home

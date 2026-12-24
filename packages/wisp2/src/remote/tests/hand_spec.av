@@ -5,11 +5,14 @@ use @std.process.{cmd, tool_at}
 use @std.test.{AWAITED, HostKind, same, write_file, must}
 use @std.text.{from_base64}
 use @std.time.{now_ms, now_ns}
+use remote.publish.{scripts_in}
 use remote.hand.{
     HandTest,
     HAND_BUILDS,
     HAND_END,
     HAND_RUNS,
+    MEMORY_WORDS,
+    ROOM_WORDS,
     HandTold,
     built_told,
     hand_drop,
@@ -443,6 +446,13 @@ spec "a hand cut short" {
     }
 }
 
+/// The files of a runner's start the line `line` names one beside another: its scripts, and `PACK`.
+fn files_listed(line: string) -> List<string> {
+    line.replace("{", " ").replace("}", " ").replace(",", " ").replace(";", " ")
+        .split(" ")
+        .filter((w) -> w == "PACK" || w.ends_with(".sh") && !w.contains("/"))
+}
+
 spec "how files are shared out" {
     then "the fewest runners that end within a tenth of what the most would" {
         // 186 files: one of 160 s and the rest of 20 s, three at once
@@ -451,6 +461,29 @@ spec "how files are shared out" {
             runners_paid([], 3, 60) == 1 &&
             runners_paid([25000, 25000].concat([5000 for _i in 0..212]), 3, 60) == 13
         // the suite of 214: one more runner than these ends it no sooner to speak of
+    }
+    then "each word a build is known by to have wanted memory is one the runtime says" {
+        let says = ["avra_pool.c", "avra_runtime.c"]
+            .map((f) -> text_at("../../runtime/${f}") ?? "")
+            .join("\n")
+        same(MEMORY_WORDS.filter((w) -> !says.contains(w)).join(", "), "")
+    }
+    then "the runner's own word for a full disk is one its script says, and the scripts are those that stand in its folder and no other reads" {
+        let host = "src/remote/host"
+        let scripts = scripts_in(host) catch []
+        let says = scripts.map((s) -> text_at("${host}/${s}") ?? "").join("\n")
+        same(
+            "${ROOM_WORDS.filter((w) -> says.contains(w)).length} ${["boot.sh", "disk.sh", "there.sh"].all((f) -> scripts.contains(f))} ${scripts.contains("warm.yml")} ${scripts.contains("packs.sh")}",
+            "1 true false false",
+        )
+    }
+    then "a runner fetches each script that is published, and the saved disk's name" {
+        let all = (scripts_in("src/remote/host") catch []).concat(["PACK"])
+        let lists = ["boot.sh", "warm.yml"]
+            .flat_map((f) -> (text_at("src/remote/host/${f}") ?? "").split("\n"))
+            .map(files_listed)
+            .filter((l) -> l.length > 1 && l.contains("PACK"))
+        same("${lists.length} ${lists.all((l) -> l.length == all.length && all.all((n) -> l.contains(n)))}", "5 true")
     }
     then "and never more than were asked for" { runners_paid([10000 for _i in 0..100], 1, 4) == 4 }
     then "the wall is the longest file, or the work where that is more" {

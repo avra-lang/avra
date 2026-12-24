@@ -1,0 +1,120 @@
+// What a test found present, reached into with no parentheses: it stands until the place, or what holds it, is written or is
+// handed to what may write it. A check of the package says each refusal a build of its program does.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use items.{AvraSpan, AvraVoice}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+
+const KEPT: string = "type R = { n: int }\ntype H = { r: R?, xs: List<int> }\ntype N = { h: H?, s: S }\ntype S = { state r: R? }\nimpl R { mut fn up() { self.n = self.n + 1 } }\nimpl H { mut fn clear() { self.r = null } }\nimpl S { fn wipe() { self.r = null } }\nfn on(mut r: R) { r.n = 2 }\nfn emptied(mut h: H) { h.r = null }\nfn seen(h: H) -> int { h.xs.length }\nfn ran(f: fn() -> int) -> int { f() }\n"
+
+/// What a check of a fn of `body`, over `h`, `n` and `hs`, and of a method of `H` of the body `own`, says: each refusal its kind
+/// at the text it stands at; what a build says after it where the two differ.
+fn said(body: string, own: string = "0") -> string {
+    let text = "${KEPT}impl H { mut fn own() -> int {\n${own}\n} }\nfn f(mut h: H, mut n: N, mut hs: List<H>) -> int {\n${body}\n}\nmut a = H { r: R { n: 1 }, xs: [] }\nmut b = N { h: a, s: S { r: R { n: 1 } } }\nmut c = [a]\nlet _ = f(a, b, c) + a.own()\n"
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed({})
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let shown = (v: AvraVoice, at: AvraSpan) -> "${v.kind?.word ?? v.said} ${text.substring(at.from, at.to)}"
+    let check = app.checked().map(shown(it.voice, it.span)).join(", ")
+    let build = app.program("src/main.av").refused.map(shown(it.voice, it.span)).join(", ")
+    if check == build { check } else { "check: ${check} — build: ${build}" }
+}
+
+spec "a place found present" {
+    then "is read, written, called and handed on as what is there" {
+        same(
+            [
+                said("if h.r != null { h.r.n } else { 0 }"),
+                said("if h.r == null { return 0 }\nh.r.n = 5\nh.r.up()\non(h.r)\nh.r.n"),
+                said("if n.h != null && n.h.r != null { n.h.r.n + n.h.xs.length } else { 0 }"),
+                said("if h.r != null && h.r.n > 0 { h.r.n } else { seen(h) }"),
+            ]
+                .join("|"),
+            "|||",
+        )
+    }
+    then "is not found by an else branch, by one test of two, nor outside what the test holds over" {
+        same(
+            [
+                said("if h.r != null { 1 } else { h.r.n }"),
+                said("if h.r != null || h.xs.is_empty() { h.r.n } else { 0 }"),
+                said("if h.r != null { h.xs.push(1) }\nh.r.n"),
+            ]
+                .join("|"),
+            "nullable.member .n|nullable.member .n|nullable.member .n",
+        )
+    }
+    then "an element is not: its item is named first" {
+        same(
+            "${said("if hs[0].r != null { hs[0].r.n } else { 0 }")}|${said("let one = hs[0]\nif one.r != null { one.r.n } else { 0 }")}",
+            "nullable.member .n|",
+        )
+    }
+    then "stands until it, or what holds it, is written" {
+        same(
+            [
+                said("if h.r == null { return 0 }\nh.r = null\nh.r.n"),
+                said("if n.h == null || n.h.r == null { return 0 }\nn.h = null\nn.h.r.n"),
+                said(
+                    "if h.r == null { return 0 }\nfor _i in 0..2 {\n    h.r.n = 2\n    h.r = null\n}\n1",
+                ),
+            ]
+                .join("|"),
+            "nullable.member .n|nullable.member .r|nullable.member .n",
+        )
+    }
+    then "stands until a call may write what holds it, and past one that may not" {
+        same(
+            [
+                said("if h.r == null { return 0 }\nemptied(h)\nh.r.n"),
+                said("if h.r == null { return 0 }\nh.clear()\nh.r.n"),
+                said("if h.r == null { return 0 }\nseen(h) + h.r.n"),
+            ]
+                .join("|"),
+            "nullable.handed .r|nullable.handed .r|",
+        )
+    }
+    then "of `self` is found as one of a name is" {
+        same(
+            [
+                said(
+                    "0",
+                    "if self.r == null { return 0 }\nself.r.n = 5\nself.r.up()\non(self.r)\nself.r.n",
+                ),
+                said("0", "if self.r == null { return 0 }\nself.r = null\nself.r.n"),
+                said("0", "if self.r == null { return 0 }\nself.clear()\nself.r.n"),
+                said("0", "if self.r != null { self.xs.push(1) }\nself.r.n"),
+            ]
+                .join("|"),
+            "|nullable.member .n|nullable.handed .r|nullable.member .n",
+        )
+    }
+    then "is asked again by a `?.` or a `!` on it, whatever the test found" {
+        same(
+            [
+                said("if h.r == null { return 0 }\nh.r?.up()\n(h.r)?.up()\nh.r!.n + (h.r?.n ?? 0)"),
+                said("if h.r == null { return 0 }\nemptied(h)\nh.r?.n ?? h.r!.n"),
+            ]
+                .join("|"),
+            "|",
+        )
+    }
+    then "through a `state`, stands until a call runs code of the program" {
+        same(
+            [
+                said("if n.s.r == null { return 0 }\nn.s.r.n = 4\nn.s.r.n"),
+                said("if n.s.r == null { return 0 }\nn.s.wipe()\nn.s.r.n"),
+                said("if n.s.r == null { return 0 }\nlet s = n.s\nran(() -> s.r?.n ?? 0) + n.s.r.n"),
+                said("state r: R? = h.r\nif r == null { return 0 }\nlet late = () -> r.n\nlate()"),
+            ]
+                .join("|"),
+            "|nullable.written .r|nullable.written .r|nullable.written r",
+        )
+    }
+}

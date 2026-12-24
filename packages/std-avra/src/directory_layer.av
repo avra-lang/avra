@@ -3,6 +3,8 @@
 //! file's declarations say of themselves to an index (`AvraFaceOutline`), which no edit to a member moves.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{by_key, question}
+use @std.engine.union_marks.{union_by_key}
+use @std.engine.unions.{EngineKeyedLists}
 use @std.syntax.{SyntaxHead}
 use features.collected.dispatch.{implements_traits}
 use features.collected.expand.{gathered_members}
@@ -10,11 +12,14 @@ use features.collected.gathers.{AvraGathers}
 use items.{AvraSourceFile, AvraSurface, SELF_TYPE}
 use layer_index.{AvraFaceOutline, outlines_of, traits_kept, types_kept}
 use package.{AvraPackage, parts_at}
-use types.{AvraDeclaredTypes, declared_types}
+use types.{AvraDeclaredTypes, AvraLaidOut, declared_types}
 
 /// What the declarations of a head in the file `file` say of it.
 @Encoded
 export type AvraHeadStands = { file: AvraSourceFile, says: AvraFaceOutline }
+
+/// What a file's collected enums stand under: a word no declaration is named by.
+const COLLECTED: string = "collect"
 
 export impl AvraPackage {
     /// What each declaration of the file `file` says of itself to an index.
@@ -25,7 +30,7 @@ export impl AvraPackage {
     /// traits gathers a member from, since its dispatch reads each member's layout and methods where it is lowered.
     fn layer_files(dir: string) -> List<AvraSourceFile> {
         let own = self.among(parts_at(dir), self.standing_in(dir))
-        let members = [m for f in own for o in self.outlines_in(f) if o.collects for s in [self.file_faces(f).at(o.head.name())] if s != null for g in collecting([s!]) if implements_traits(g) for m in gathered_members(g, s!, self.gathered_from(g, dir))]
+        let members = [m for f in own for e in self.standing_in_file_at(f, COLLECTED) ?? [] for s in [self.file_faces(f).at(e.says.head.name())] if s != null for g in collecting([s!]) if implements_traits(g) for m in gathered_members(g, s!, self.gathered_from(g, dir))]
         let dirs = members.map(it.surface.home?.dir).distinct()
         if dirs.is_empty() { return own }
         own
@@ -36,14 +41,22 @@ export impl AvraPackage {
             )
     }
 
-    /// Where the declarations of each name the directory `dir` declares stand, a trait's under `Self` too, which it bounds.
+    /// Where the declarations of each name the directory `dir` declares stand, by the files it declares types by.
+    @question
+    @union_by_key(AvraPackage.standing_in_file)
+    fn standing_named(dir: string) -> EngineKeyedLists<AvraSourceFile, string, AvraHeadStands> { EngineKeyedLists { parts: self.layer_files(dir) } }
+
+    /// The declarations of each name the file `file` declares, a trait's under `Self` too, which it bounds, and a collected
+    /// enum's under `COLLECTED`.
     @question
     @by_key
-    fn standing_named(dir: string) -> Map<string, List<AvraHeadStands>> {
-        let all = [AvraHeadStands { file: f, says: o } for f in self.layer_files(dir) for o in self.outlines_in(f)]
+    fn standing_in_file(file: AvraSourceFile) -> Map<string, List<AvraHeadStands>> {
+        let all = [AvraHeadStands { file: file, says: o } for o in self.outlines_in(file)]
         mut by = all.grouped_by(it.says.head.name())
         let traits = all.filter(it.says.trait)
         if !traits.is_empty() { by.set(SELF_TYPE.name(), traits) }
+        let collected = all.filter(it.says.collects)
+        if !collected.is_empty() { by.set(COLLECTED, collected) }
         by
     }
 
@@ -70,6 +83,13 @@ export impl AvraPackage {
         )
         let gathering = collecting(own).flat_map((g) -> self.gathered_from(g, dir))
         declared_types(own.concat(contracts), gathering).by_key().get(h) ?? AvraDeclaredTypes {}
+    }
+
+    /// How the declaration of the type `h` in the directory `dir` lays it out, whatever an `impl` gives it.
+    @question
+    fn layout_declared(dir: string, h: SyntaxHead) -> AvraLaidOut {
+        let own = [s! for a in self.standing_of(dir, h) for s in [self.file_faces(a.file).laying(a.says.head.name())] if s != null]
+        declared_types(types_kept(own, h)).layout(h)
     }
 
     /// The declarations wearing the mark of the collected enum `g` of the directory `dir`, where it gathers them.

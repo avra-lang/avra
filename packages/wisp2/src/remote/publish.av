@@ -1,6 +1,6 @@
 //! WHAT A RUNNER STARTS WITH: `host/`, put on a branch of its own where GitHub reads it. Anyone may read that branch, so it
 //! holds these files, the saved disk's name and nothing else.
-use @std.io.{env, make_dirs, removed_tree, text_at, write_text}
+use @std.io.{env, list_dir, make_dirs, removed_tree, text_at, write_text}
 use @std.path.{dir_of, joined_path}
 use @std.process.{Command, inherited}
 use commands.steps.{git_told, printed, run_of, tree_root}
@@ -14,7 +14,6 @@ use remote.trunk.{tree_store}
 /// Where the files stand here, and the workflow's place there.
 const HOST = "packages/wisp2/src/remote/host"
 const WORKFLOW = ".github/workflows/warm.yml"
-const SCRIPTS: List<string> = ["boot.sh", "there.sh", "disk.sh"]
 
 /// How such a script reads a file from beside itself, on a line of its own; what a runner starts with holds that file instead.
 const READS_BESIDE = ". \"\${SELF%/*}/"
@@ -27,8 +26,7 @@ export fn script_whole(path: string) -> Result<string, string> {
 
 /// `line` of the script at `path`, or the file it reads.
 fn line_whole(path: string, line: string) -> Result<string, string> {
-    if !line.starts_with(READS_BESIDE) { return .Ok(line) }
-    let name = line.substring(READS_BESIDE.length, line.length).split("\"")[0]
+    let name? = part_named(line) else { return .Ok(line) }
     script_whole(joined_path(dir_of(path), name))
 }
 
@@ -52,6 +50,23 @@ export fn other_client(root: string, begun: string, asker: string) -> string? {
         "its own path"
     }
     "NOT PUBLISHED: ${words.drop(1).first() ?? "this client"}, begun by ${by}, is not known to be made of the sources of ${root}, whose scripts these are: run ${root}/wisp2 remote publish"
+}
+
+/// The file the line `line` of a script reads from beside itself; none where it reads none.
+fn part_named(line: string) -> string? {
+    let rest? = line.strip_prefix(READS_BESIDE) else { return null }
+    rest.split("\"")[0]
+}
+
+/// Each script that stands in `dir`, but one another reads from beside itself: one put there is checked and published with
+/// the others.
+fn scripts_in(dir: string) -> Result<List<string>, string> {
+    let names = list_dir(dir) catch { fail "${dir} could not be read" }
+    let scripts = names.filter(it.ends_with(".sh"))
+    let parts = [p! for s in scripts for line in (text_at(joined_path(dir, s)) ?? "").split("\n") for p in [part_named(line)] if p != null]
+    let whole = scripts.filter((s) -> !parts.contains(s))
+    if whole.is_empty() { fail "no script stands in ${dir}" }
+    whole
 }
 
 /// The specs of these files.
@@ -82,7 +97,8 @@ impl RemoteHost {
             printed(run_of("sh", ["-c", ASKER])?)?,
         )
         if other != null { fail other! }
-        for s in SCRIPTS { self.made(s)? }
+        let scripts = scripts_in(joined_path(self.root, HOST))?
+        for s in scripts { self.made(s)? }
         let _ = self.proven(here)?
         let _ = git_told(["fetch", "-q", "origin", "+refs/heads/${HOST_BRANCH}:${HEAD}"])?
         let tree = self
@@ -90,7 +106,7 @@ impl RemoteHost {
                 [
                     self.row("${HOST}/warm.yml", WORKFLOW)?,
                     "100644 ${git_told(["rev-parse", "${HEAD}:${PACK}"])?}\t${PACK}",
-                    ..[self.row(self.at(s), s)? for s in SCRIPTS],
+                    ..[self.row(self.at(s), s)? for s in scripts],
                 ],
             )?
         if tree == git_told(["rev-parse", "${HEAD}^{tree}"])? { return .Ok("${HOST_BRANCH} says this already") }

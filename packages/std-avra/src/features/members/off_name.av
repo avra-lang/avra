@@ -1,0 +1,89 @@
+//! MEMBERS READ OFF A TYPE'S NAME: its variants and its statics are, and nothing else. A method called there has no value
+//! to be called on, and what is read there uncalled is a variant that carries nothing.
+//!
+//! COST: one probe of the first name of each path whose first step names a member, and one look-up of that member where
+//! the name is a type's, the enum's other variants read only to name them in a refusal; one pass over its definition's
+//! references for each type parameter.
+use @std.engine.marks.{whole}
+use @std.syntax.{SyntaxHead}
+use aliases.{AvraLayers as AliasLayers}
+use avra.{
+    AvraDotted,
+    AvraPostfix,
+    AvraTparam,
+    parse_avra_rule_id_dotted,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_tparam,
+}
+use called.{AvraTypedFile as CalledTyped}
+use features.members.voices.{off_type, variant_absent, variant_bare}
+use items.{AvraVoice}
+use layouts.{LANGUAGE_TYPES}
+use members_known.{AvraLayers as KnownLayers}
+use laws.{AvraFault, in_mark, law}
+use lowers.{enclosing, unstatic}
+use types.{AvraTypedFile}
+
+/// The path at `e` of `t`, reading first, off a type's name, what no name of a type is read by.
+@law(parse_avra_rule_id_postfix)
+fn read_off_name(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let p = AvraPostfix { tree: t.meant.tree, at: e }
+    let first = p.step().first()
+    if first?.named() == null && first?.typed() == null || !t.reads_a_type(p.primary()) { [] } else { t.off_name(p) }
+}
+
+/// The type parameter at `e` of `t`, each path that starts at its name and reads first what no name of a type is read by.
+@law(parse_avra_rule_id_tparam)
+fn read_off_parameter(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let paths = [AvraPostfix { tree: tree, at: n } for r in t.resolved if e - tree.size(e) < r.definition && r.definition <= e for n in enclosing(tree, r.reference.at).take(3) if tree.rule_of(n) == parse_avra_rule_id_postfix]
+    let own? = AvraTparam { tree: tree, at: e }.bound() else { return [] }
+    paths.filter((p) -> tree.text_of(p.primary()?.at ?? p.at) == own).flat_map(t.off_name)
+}
+
+/// The variant at `e` of `t`, written after a dot alone, of an enum that has none of its name.
+@law(parse_avra_rule_id_dotted)
+fn dotted_absent(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let name? = AvraDotted { tree: t.meant.tree, at: e }.word()?.written() else { return [] }
+    let made = t.typed.type_at(e)
+    let head? = (if made.nullable() { made.args().first() ?? made } else { made }).head() else { return [] }
+    if !t.seen.lays_enum(head) ||
+        t.seen.variant_named(head, name) != null ||
+        t.typed.absent.any(it.at == e && !it.of.nullable()) { return [] }
+    [AvraFault { at: e, voice: t.variant_missed(head, head.name(), name) }]
+}
+
+impl AvraTypedFile {
+    /// The fault of the path `p`, which starts at a type's name: none where it reads first a variant or a static, and none
+    /// where typing found the member absent, which is said as that.
+    fn off_name(p: AvraPostfix) -> List<AvraFault> {
+        let tree = self.meant.tree
+        let first? = p.step().first() else { return [] }
+        let name? = first.named()?.written() ?? (if first.typed() == null { null } else { "type" }) else { return [] }
+        if in_mark(tree, p.at) || self.typed.absent.any(it.at == first.at) { return [] }
+        let written = tree.text_of(p.primary()?.at ?? p.at)
+        let head = self.binders.placed_at(p.at, written) ?? self.seen.stands_for((self.head)(written))
+        let after = p.step().get(1)
+        let called = after != null && (after!.called() != null || !after!.trail().is_empty())
+        let named = self.seen.members_of(head, name)
+        let variant = self.seen.variant_named(head, name)
+        if named.is_empty() && self.untold(head) { return [] }
+        when {
+            variant != null -> if called || variant!.property { [] } else { [AvraFault { at: first.at, voice: variant_bare(written, name) }] }
+            named.any(it.on_type) || self.seen.marks_variant(head, name) -> []
+            self.seen.lays_enum(head) && (named.is_empty() || !called) -> [
+                AvraFault { at: first.at, voice: self.variant_missed(head, written, name) },
+            ]
+            called -> [AvraFault { at: p.at, voice: unstatic(written, name) }]
+            _ -> [AvraFault { at: first.at, voice: off_type(written, name) }]
+        }
+    }
+
+    /// Why `name` is read off the enum `head`, written `written`, by nothing: none of its variants is named so.
+    @whole("a refusal lists what could have been named")
+    fn variant_missed(head: SyntaxHead, written: string, name: string) -> AvraVoice { variant_absent(written, name, self.seen.variant_names(head)) }
+
+    /// Whether `head` may have members no declaration read here says: a generator's to add, or the language's own, which
+    /// only the prelude's files give.
+    fn untold(head: SyntaxHead) -> bool { self.seen.any(head, it.generated) || LANGUAGE_TYPES.has(head.plain() ?? "") }
+}

@@ -1,0 +1,75 @@
+//! THE BODY A NODE STANDS IN, AS TYPING READS IT: the nearest one that answers and the type it answers, and whether any
+//! holds the node at all, for the laws of what only a body does.
+//!
+//! COST: one climb from the node to its body, and one read of that body's type.
+use @std.syntax.{FN, SyntaxType, void_type}
+use avra.{AvraFn_, parse_avra_rule_id_const_, parse_avra_rule_id_ctx_, parse_avra_rule_id_fn_}
+use answered.{nothing}
+use feature.{ANSWERS_ROLE}
+use items.{avra_lowering}
+use lowers.{played}
+use names.{AVRA_SCOPING}
+use places_written.{AvraTypedFile as PlacesTyped}
+use standing.{AvraTypedFile as StandingFile}
+use tasks_held.{TASK}
+use types.{AvraTypedFile}
+
+/// What a node's nearest answering body answers: a type, one typing cannot say, or nothing, where no body stands.
+export enum AvraBodyAnswer {
+    Of(ty: SyntaxType)
+    Unknown
+    Nothing
+}
+
+export impl AvraTypedFile {
+    /// The nearest node `test` says yes of among those the node `e` stands in: what stands in a template's hole stands where
+    /// the template does, and in nothing the template writes. The climb ends there.
+    fn holder(e: int, test: fn(int) -> bool) -> int? {
+        let tree = self.meant.tree
+        let rules = AVRA_SCOPING.rules
+        mut in_hole = false
+        mut at = self.around(e)
+        while at != null {
+            if in_hole { in_hole = !tree.flagged(at!, rules.opaque) } else if tree.flagged(at!, rules.unquoted) { in_hole = true } else if test(at!) { return at }
+            at = self.around(at!)
+        }
+        null
+    }
+
+    /// What the nearest body around the node `e` answers — a fn's by the type it writes, a lambda's by the one its type
+    /// settled, a task's by what the task answers.
+    fn answering(e: int) -> AvraBodyAnswer {
+        let tree = self.meant.tree
+        let l = avra_lowering()
+        let body? = self.holder(e, (n) -> played(tree, l, n, ANSWERS_ROLE)) else { return AvraBodyAnswer.Nothing }
+        let made = self.typed.type_at(body)
+        if made.head() == FN { return if made.args().last()!.is_param() { AvraBodyAnswer.Unknown } else { AvraBodyAnswer.Of(made.args().last()!) } }
+        if made.head() == TASK { return AvraBodyAnswer.Of(made.args()[0]) }
+        if tree.rule_of(body) != parse_avra_rule_id_fn_ { return AvraBodyAnswer.Unknown }
+        let written = AvraFn_ { tree: tree, at: body }.ty()
+        AvraBodyAnswer
+            .Of(if written == null { void_type() } else { self.typed.type_at(written!.at) })
+    }
+
+    /// Whether the node `e` stands in a body that runs apart from its module's own statements: a fn's, a lambda's — an
+    /// argument its `it` makes one included — a const's value or a context's default.
+    fn in_body(e: int) -> bool {
+        let tree = self.meant.tree
+        let l = avra_lowering()
+        self
+            .holder(
+                e,
+                (n) -> played(tree, l, n, ANSWERS_ROLE) ||
+                    self.makes_lambda(n) ||
+                    tree.rule_of(n) == parse_avra_rule_id_const_ ||
+                    tree.rule_of(n) == parse_avra_rule_id_ctx_,
+            ) != null
+    }
+
+    /// Whether the node `e` is a value: of a type typing learned whole that says something.
+    fn valued(e: int) -> bool { says_something(self.typed.type_at(e)) }
+}
+
+/// Whether a value of the type `t`, learned whole, says something: `t` is none of `void`, a type no value is of, and a
+/// nullable of such, which is what a method that answers nothing is, called by `?.`.
+export fn says_something(t: SyntaxType) -> bool { !t.open() && !t.refused() && !nothing(t) }

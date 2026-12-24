@@ -95,20 +95,17 @@ type SavedParam = { of: string, name: string }
 /// nothing for one no field holds, as an id's, which says only what it names.
 fn params_held(t: MetaType) -> List<string> { t.params.filter((p) -> fields_hold(t, SavedParam { of: t.name, name: p }, [])) }
 
-/// Whether a field of `t` holds a value of its parameter `p`; one met again `inside` itself holds no more than the rest.
+/// Whether a part of `t` holds a value of its parameter `p`; one met again `inside` itself holds no more than the rest.
 fn fields_hold(t: MetaType, p: SavedParam, inside: List<SavedParam>) -> bool {
     if inside.contains(p) { return false }
-    t
-        .fields
-        .concat(t.variants.flat_map(it.fields))
-        .any((f) -> kind_holds(f.kind, p.name, inside.concat([p])))
+    parts_of(t).any((f) -> kind_holds(f.kind, p.name, inside.concat([p])))
 }
 
 /// Whether a value of `kind` holds one of the parameter `p`.
 fn kind_holds(kind: Kind, p: string, inside: List<SavedParam>) -> bool {
     match kind {
         .Var(q) -> q == p,
-        .List(of) or .Opt(of) -> kind_holds(of, p, inside),
+        .List(of) or .Opt(of) or .Cell(of) -> kind_holds(of, p, inside),
         .Map(a, b) or .Result(a, b) -> kind_holds(a, p, inside) || kind_holds(b, p, inside),
         .Named(type_name, args) -> {
             let t? = type_named(type_name) else { return false }
@@ -178,10 +175,14 @@ fn type_line(t: MetaType) -> string {
     "${t.name} ${t.variants.map(it.name).join(" ")}: ${["${p.label} ${p.kind.spelled()}" for p in parts_of(t)].join(", ")}"
 }
 
-/// Each declared type `kind` names, in order.
+/// Each declared type a value of `kind` may hold a value of, in order: a parameter no field holds says only what it names.
 fn types_named(kind: Kind) -> List<string> {
     match kind {
-        .Named(n, args) -> [n].concat(args.flat_map(types_named)),
+        .Named(n, args) -> {
+            let t? = type_named(n) else { return [n] }
+            let held = params_held(t)
+            [n].concat([m for i, p in t.params if held.contains(p) for m in types_named(args[i])])
+        },
         .List(of) or .Opt(of) or .Cell(of) -> types_named(of),
         .Map(a, b) or .Result(a, b) -> types_named(a).concat(types_named(b)),
         .Int or .Float or .Bool or .Str or .Bytes or .Ptr or .Void or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> [],

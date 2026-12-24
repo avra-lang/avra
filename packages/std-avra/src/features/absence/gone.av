@@ -1,0 +1,124 @@
+//! WHAT A TEST FOUND PRESENT, READ PAST CODE THAT MAY HAVE WRITTEN IT. A place stands present until a call may write it: one
+//! handed what holds the place through a seat that writes, or, where the place is reached through a `state`, any that runs
+//! code of the program, for a `state` is every reader's to write. A read past such a call is refused, and told to hold what is
+//! there first or to test it again.
+//!
+//! Which call runs code of the program hangs on what it resolves to, so a read reached through a `state` is owed to the
+//! package but where the code between is a wait or is handed a fn.
+//!
+//! COST: nothing where no test finds anything; else one look, a call that writes, at each place found, and one, a place
+//! reached through a `state`, at each step past its test.
+use @std.syntax.{FN}
+use avra.{parse_avra_rule_id_program, parse_avra_rule_id_step}
+use called.{AvraTypedFile as CalledFile}
+use feature.{CLOSES_ROLE}
+use features.absence.voices.{NULLABLE_HANDED, NULLABLE_WRITTEN}
+use grammar.stated.{LOOP_ROLE}
+use items.{AvraLabel, AvraVoice, avra_lowering, avra_span, avra_typing}
+use laws.{AvraFault, AvraTelling, AvraTypedFile as JudgedFile, law}
+use lowers.{enclosing, played}
+use places_written.{AvraTypedFile as PlacesFile}
+use seats_filled.{AvraHand, AvraTypedFile as SeatsFile}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// The first read past the call at `e` of `t` of a place found present inside one the call may write.
+@law(parse_avra_rule_id_step)
+fn read_past_seat(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    if t.typed.found.is_empty() { return [] }
+    let c = t.call_read(e)
+    if !c.writes() { return [] }
+    [AvraFault {
+        at: r!,
+        voice: NULLABLE_HANDED.said({"read": t.path_text(r!), "seat": w.seat, "through": w.text}),
+    } for w in t.hands(c, t.fillings(c)) if w.writes for r in [t.read_past(e, w)] if r != null]
+        .take(1)
+}
+
+/// Each read of the definition `t` of a place found present, reached through a `state`, past code that may have run others.
+@law(parse_avra_rule_id_program)
+fn read_past_others(t: AvraTypedFile, _e: int) -> List<AvraFault> {
+    [f for r in t.typed.found.flat_map(it.reads).distinct() if t.read_shared(r) for f in t.written_before(r)]
+}
+
+impl AvraTypedFile {
+    /// The first read found present of a place within the one the hand `w` reaches, where each test that found it may have
+    /// been made before the call `e` wrote there: none where one is made again after it.
+    fn read_past(e: int, w: AvraHand) -> int? {
+        let reach? = w.reach else { return null }
+        let found = self.typed.found
+        found
+            .flat_map(it.reads)
+            .find(
+                (r) -> self.reach_of(self.path_at(r))?.within(reach) ?? false &&
+                    !found
+                        .any(
+                            (f) -> f.reads.contains(r) &&
+                                !(f.from <= e && self.may_follow(e, r, f.from)),
+                        ),
+            )
+    }
+
+    /// Whether node `r`, in the region from `from` on, may run after node `e` there: it stands after it and no body around
+    /// `e` alone leaves first, or one loop of the region runs both again. What leaves a loop around `e` alone may still
+    /// reach `r`.
+    fn may_follow(e: int, r: int, from: int) -> bool {
+        let t = self.meant.tree
+        let holds = (n: int, x: int) -> n - t.size(n) < x && x <= n
+        let around = enclosing(t, e)
+        let loops = around
+            .filter((n) -> played(t, avra_lowering(), n, LOOP_ROLE) && from <= n - t.size(n) + 1)
+        if loops.any((n) -> holds(n, r)) { return true }
+        r > e &&
+            (!loops.is_empty() ||
+                !around.any((n) -> !holds(n, r) && t.leaves(avra_typing().leaving, n)))
+    }
+
+    /// Whether the place the node `r` reads is reached through a `state`.
+    fn read_shared(r: int) -> bool {
+        let p = self.path_at(r)
+        let root = self.name_read(p.root)
+        root != null && self.shares_state(root!) || self.shared_along(p)
+    }
+
+    /// The faults of the read `r`, found present, one for each node that may have written it since the last test that found it:
+    /// a lambda holding the read, which runs whenever it is called; else a step known to run others; else each step there,
+    /// owed to the package, which knows what it runs.
+    fn written_before(r: int) -> List<AvraFault> {
+        let t = self.meant.tree
+        let from = self
+            .typed
+            .found
+            .filter(it.reads.contains(r))
+            .fold(0, (last, f) -> if f.from > last { f.from } else { last })
+        let made = enclosing(t, r)
+            .find((n) -> from <= n - t.size(n) + 1 && played(t, avra_lowering(), n, CLOSES_ROLE))
+        if made != null { return [self.outrun(r, made!, AvraTelling.Beside)] }
+        let past = [n for n in from..t.count() if t.rule_of(n) == parse_avra_rule_id_step && self.may_follow(n, r, from)]
+        let known = past.find(self.runs_others)
+        if known != null { [self.outrun(r, known!, AvraTelling.Beside)] } else { past.map((n) -> self.outrun(r, n, AvraTelling.Run)) }
+    }
+
+    /// Whether the step `n` runs others whatever it resolves to: a wait, or a call handed a fn.
+    fn runs_others(n: int) -> bool {
+        let s = self.step_of(n)
+        s.awaited() != null ||
+            !s.trail().is_empty() ||
+            s.argument().any((a) -> self.callee_type(a.expr()?.at ?? a.at).head() == FN)
+    }
+
+    /// The fault of the read `r`, found present before the node `ran` ran, told as `told`.
+    fn outrun(r: int, ran: int, told: AvraTelling) -> AvraFault {
+        let t = self.meant.tree
+        let called = t.rule_of(ran) == parse_avra_rule_id_step
+        let at = if called { t.around(ran) ?? ran } else { ran }
+        let read = self.path_text(r)
+        let who = if called { "`${t.text_of(at)}`" } else { "whatever runs before this lambda does" }
+        let here = AvraLabel {
+            span: avra_span(self.placing()(at)),
+            said: "`${read}` may be written here",
+        }
+        let voice: AvraVoice = NULLABLE_WRITTEN.said({"read": read, "ran": who}) with { labels: [here] }
+        AvraFault { at: r, voice: voice, told: told, by: ran }
+    }
+}

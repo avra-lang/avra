@@ -1,9 +1,8 @@
 //! DESTRUCTURE'S LOWERING: a record pattern's fields read from the value it meets, each met by its pattern or bound,
 //! and a `let` whose pattern takes its value apart — asked once, its `else` run where it does not take it.
 use @std.ir.{Layout, Reg}
-use @std.syntax.{SyntaxLowered, SyntaxTree}
-use avra.{AvraField_pattern, AvraPattern, AvraRecord_pattern, parse_avra_rule_id_record_pattern, parse_avra_rule_id_trail}
-use features.destructure.voices.{refutable_let}
+use @std.syntax.{SyntaxLowered}
+use avra.{parse_avra_rule_id_trail}
 use field_reads.{AvraLowering as FieldsLowering}
 use lowers.{AvraLowering, AvraScrutinee, lowering, not_one, unarmed}
 
@@ -37,17 +36,14 @@ fn field_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 }
 
 /// `let <pattern> = e else { … }`: `e` lowered once and asked the pattern, the `else` run where it does not take it — it
-/// leaves, so what follows reads the names — then each name bound. With no `else`, the pattern takes every value, and
-/// one that may not is refused with its names still bound, so what reads them says nothing more.
+/// leaves, so what follows reads the names — then each name bound. With no `else`, the pattern takes every value.
 @lowering
 fn destructured(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let v? = cx.operand(e, args[1]) else { return null }
     let p? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
     let s = AvraScrutinee { value: v, binds: false }
     let otherwise = cx.nodes(args[2]).concat(cx.nodes(args[3]))
-    if otherwise.is_empty() {
-        if !takes_all(cx.file.meant.tree, p) { let _ = cx.refuse(e, refutable_let()) }
-    } else {
+    if !otherwise.is_empty() {
         let took = (cx with { scrutinee: s }).lowered(p) ?? cx.truth(false)
         cx.void_unless(took, (body) -> body.left_by(otherwise))
     }
@@ -72,23 +68,4 @@ impl AvraLowering {
             for r in run { let _ = self.lowered(r) }
         }
     }
-}
-
-/// Whether the pattern node `p` of `t` takes every value of its type: a record pattern whose every field does, a name, `_`.
-fn takes_all(t: SyntaxTree, p: int) -> bool {
-    if t.rule_of(p) != parse_avra_rule_id_record_pattern { return false }
-    AvraRecord_pattern { tree: t, at: p }.field_pattern().all(field_takes_all)
-}
-
-/// Whether the field pattern `f` takes every value of its field: `..`, a bare name, or a pattern that does.
-fn field_takes_all(f: AvraField_pattern) -> bool {
-    let p? = f.pattern() else { return true }
-    pattern_takes_all(p)
-}
-
-/// Whether the pattern `p` takes every value: `_`, a name bound as it stands, or a record pattern that does.
-fn pattern_takes_all(p: AvraPattern) -> bool {
-    if p.any() != null || p.bound() != null && p.present() == null { return true }
-    let r? = p.taken() else { return false }
-    r.field_pattern().all(field_takes_all)
 }

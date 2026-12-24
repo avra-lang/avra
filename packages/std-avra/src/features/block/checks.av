@@ -1,6 +1,6 @@
 //! BLOCK'S TYPING CHECKS: a value stands where something answers it. A fn that says no answer answers nothing, so its body
-//! ends in none and its `return`s name none; arms that answer nothing hold no value, and a
-//! `catch`'s answer what the value before it does — each would be dropped where it stands, and nobody told.
+//! ends in none and its `return`s name none, where one that answers names a value at each; arms that answer nothing hold no
+//! value, and a `catch`'s answer what the value before it does — each would be dropped where it stands, and nobody told.
 use @std.syntax.{SyntaxTree, SyntaxType, void_type}
 use avra.{
     AvraAwait_catch,
@@ -23,9 +23,11 @@ use avra.{
     parse_avra_rule_id_when_,
 }
 use answered.{nothing}
+use bodies.{AvraTypedFile as BodiesTyped, says_something}
 use feature.{ANSWERS_ROLE}
 use features.block.marks.{MUST_USE}
 use features.block.voices.{
+    BLOCK_UNVALUED,
     arm_unanswered,
     catch_silent,
     catch_unanswered,
@@ -36,7 +38,7 @@ use features.block.voices.{
 use items.{AvraVoice, avra_lowering}
 use laws.{AvraFault, AvraTelling, law}
 use layouts.{RESULT_HEAD}
-use lowers.{enclosing, played}
+use lowers.{played}
 use types.{AvraTypedFile}
 
 /// A fault of a value nothing answers, told in place of what met there.
@@ -57,9 +59,19 @@ fn returns_unanswered(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let v? = AvraReturn_ { tree: tree, at: e }.expr() else { return [] }
     if !t.valued(v.at) { return [] }
     let l = avra_lowering()
-    let body? = enclosing(tree, e).find((n) -> played(tree, l, n, ANSWERS_ROLE)) else { return [] }
+    let body? = t.holder(e, (n) -> played(tree, l, n, ANSWERS_ROLE)) else { return [] }
     let f? = t.fn_answering_none(body) else { return [] }
     [dropped(v.at, value_unanswered(f.word()?.written() ?? "", t.typed.type_at(v.at)))]
+}
+
+/// The `return` at `e` of `t`, naming no value in a body that answers one.
+@law(parse_avra_rule_id_return_)
+fn returns_unvalued(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    if AvraReturn_ { tree: t.meant.tree, at: e }.expr() != null { return [] }
+    match t.answering(e) {
+        .Of(a) -> if says_something(a) { [AvraFault { at: e, voice: BLOCK_UNVALUED.said({}) }] } else { [] },
+        .Unknown or .Nothing -> [],
+    }
 }
 
 /// The arms at `e` of `t`, answering nothing, the first of which that is a value.
@@ -83,7 +95,7 @@ fn catch_unheld(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let kept? = t.kept_before(e) else { return [] }
     let tree = t.meant.tree
     let bare = silent(kept)
-    if !bare && !t.says(kept) { return [] }
+    if !bare && !says_something(kept) { return [] }
     let v? = arm_bodies(tree, e).find((b) -> if bare { t.valued(b) } else { silent(t.typed.type_at(b)) }) else { return [] }
     [dropped(v, if bare { catch_unanswered(tree.text_of(v)) } else { catch_silent(kept) })]
 }
@@ -149,12 +161,6 @@ impl AvraTypedFile {
         let task? = tree.near().before_of(step).first() else { return null }
         self.seen.laying().seen(self.typed.type_at(task)).args().first()
     }
-
-    /// Whether the node `e` is a value: of a type typing learned whole that says something.
-    fn valued(e: int) -> bool { self.says(self.typed.type_at(e)) }
-
-    /// Whether a value of the type `t`, learned whole, says something.
-    fn says(t: SyntaxType) -> bool { !t.open() && !t.refused() && !nothing(t) }
 }
 
 /// The type `t` where it is there: what a nullable is of.

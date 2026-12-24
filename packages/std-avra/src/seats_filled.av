@@ -1,0 +1,217 @@
+//! WHAT A CALL HANDS EACH SEAT, AS TYPING READS IT: each argument with the seat it fills and what that seat promises, and
+//! the place each reaches — for every law about a `mut` or a `state` seat.
+//!
+//! COST: one read of the called fn's type a call; the places its arguments reach only where a seat of it writes.
+use @std.syntax.{FN, SyntaxResolved, SyntaxType}
+use avra.{AvraLet_, AvraStep, parse_avra_rule_id_let_}
+use called.{AvraCallRead, AvraTypedFile as CalledFile}
+use layouts.{avra_layout, avra_seat_states, avra_seat_writes, seat_word}
+use lowers.{AvraPrefix}
+use paths.{reaches_place, takes_held}
+use places_written.{AvraTypedFile as PlacesFile}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// An argument as its call hands it: the node of its value, the seat it fills as a voice names it, whether that seat writes
+/// through it, and whether it takes a `state` place.
+export type AvraFilling = { value: int, seat: string, writes: bool, states: bool }
+
+/// An argument as another seat of its call meets it: the seat it fills, whether that seat writes through it, the place it
+/// reaches — none where it is no place — how it is written, and whether its value rides a box: the one kind of value a
+/// write through another seat could reach, a value laid out whole being the seat's own copy.
+export type AvraHand = { seat: string, writes: bool, reach: AvraAccess?, text: string, boxed: bool }
+
+/// A place: where it starts, and each step along it.
+export type AvraAccess = { root: AvraAccessRoot, steps: List<AvraAccessStep> }
+
+/// Where a place starts: the receiver, a binding by its definition, or a module's `state` by its name.
+export enum AvraAccessRoot {
+    Receiver
+    Bound(d: int)
+    Shared(name: string)
+}
+
+/// A step along a place: a field, by its name, or an element — any one, which one being known only as the program runs.
+export enum AvraAccessStep {
+    Field(name: string)
+    Element
+}
+
+export impl AvraAccess {
+    /// The binding the place starts at, by its definition's node; none where it starts at no binding of its file.
+    fn binding() -> int? {
+        match self.root { .Bound(d) -> d, .Receiver or .Shared(_) -> null }
+    }
+
+    /// Whether this place and `o` overlap: one starts where the other does and leads into it, or is it.
+    fn overlaps(o: AvraAccess) -> bool {
+        let k = if self.steps.length < o.steps.length { self.steps.length } else { o.steps.length }
+        self.root == o.root && self.steps.take(k) == o.steps.take(k)
+    }
+
+    /// Whether this place stands within `o`, a part of what it holds.
+    fn within(o: AvraAccess) -> bool { self.steps.length > o.steps.length && self.overlaps(o) }
+}
+
+/// The first of `hands` that writes through a place another of them reaches in a box, and that other: what a write through
+/// the one could change under the other. None where each place written is one hand's alone.
+export fn handed_twice(hands: List<AvraHand>) -> List<AvraHand> {
+    for i, w in hands {
+        if !w.writes { continue }
+        let r? = w.reach else { continue }
+        for j, o in hands { if j != i && o.boxed && o.reach?.overlaps(r) ?? false { return [w, o] } }
+    }
+    []
+}
+
+/// The seats a call fills: the name of each, where a declaration gives it one, and which write and which take a `state`.
+export type AvraSeatsRead = { names: List<string>, writes: List<bool>, states: List<bool> }
+
+/// The seats of the fn type `t`, named `names`.
+fn seats_read(t: SyntaxType, names: List<string>) -> AvraSeatsRead { AvraSeatsRead { names: names, writes: avra_seat_writes(t), states: avra_seat_states(t) } }
+
+export impl AvraTypedFile {
+    /// What each argument of the call `c` fills — those written in its parentheses, then each trailing block — an argument
+    /// passed by a name at the seat of that name, one its `it` makes a lambda read whole.
+    fn fillings(c: AvraCallRead) -> List<AvraFilling> {
+        let s? = self.seats_of_call(c) else { return [] }
+        let step = AvraStep { tree: self.meant.tree, at: c.at }
+        let written = step.argument()
+        let named = [AvraFilling {
+            value: if self.makes_lambda(a.at) { a.at } else { a.expr()?.at ?? a.at },
+            seat: seat_word(s.names, j),
+            writes: s.writes.get(j) ?? false,
+            states: s.states.get(j) ?? false,
+        } for i, a in written for j in [
+            if a.spread() != null { -1 } else if a.label() != null { s.names.index_of(a.label()!.written()) } else { i - written.take(i).filter(it.spread() != null).length },
+        ]]
+        named
+            .concat(
+                [AvraFilling {
+                    value: b.at,
+                    seat: seat_word(s.names, written.length + i),
+                    writes: false,
+                    states: false,
+                } for i, b in step.trail()],
+            )
+    }
+
+    /// The path of the receiver the call step `e` writes: the path before the member it calls, from the last call along it,
+    /// where that member is a `mut fn` of what the path holds — `held` where a `?.` asks for that. None for any other step.
+    fn receiver_path(e: int) -> AvraPrefix? {
+        if !(self.call_read(e).member?.writes ?? false) { return null }
+        let run = self.meant.tree.nodes_in(self.around(e)!)
+        let i = run.index_of(e)
+        self
+            .past_calls(
+                self.path_on(run[0], run.take(i - 1).drop(1)) with { held: self.step_of(run[i - 1]).asked() != null },
+            )
+    }
+
+    /// The place the path `p` reaches, what takes out what a nullable holds staying where it is: none where it starts at no name nor `self`,
+    /// or a step is neither a field its record declares nor an element.
+    fn reach_of(p: AvraPrefix) -> AvraAccess? {
+        let start? = self.reach_start(p.root) else { return null }
+        let along = [self.reach_step(if i == 0 { p.root } else { p.steps[i - 1] }, s) for i, s in p.steps if !takes_held(self.step_of(s))]
+        if along.any(it == null) { null } else { AvraAccess { root: start, steps: along.map(it!) } }
+    }
+
+    /// Each place the call `c` hands on, its receiver's first where a declared method writes it, then each argument's, those
+    /// `given`, then each `state` a lambda among them carries.
+    fn hands(c: AvraCallRead, given: List<AvraFilling>) -> List<AvraHand> {
+        let mine = if c.writes_receiver() { self.receiver_path(c.at) } else { null }
+        let tree = self.meant.tree
+        let first = [AvraHand {
+            seat: "self",
+            writes: true,
+            reach: self.reach_of(p!),
+            text: tree.text_of(p!.root) + p!.steps.map(tree.text_of).join(""),
+            boxed: self.boxed(self.stepped_type(p!.steps.last() ?? p!.root, p!.held)),
+        } for p in [mine] if p != null]
+        let args = [AvraHand {
+            seat: g.seat,
+            writes: g.writes,
+            reach: self.reach_of(self.path_at(g.value)),
+            text: tree.text_of(g.value),
+            boxed: self.boxed(self.typed.type_at(g.value)),
+        } for g in given]
+        let carried = [AvraHand {
+            seat: g.seat,
+            writes: false,
+            reach: AvraAccess { root: access_root(r), steps: [] },
+            text: r.reference.name,
+            boxed: true,
+        } for g in given for r in self.states_carried(g.value)]
+        first.concat(args).concat(carried)
+    }
+}
+
+/// Where a place starting at what the reference `r` reads starts.
+fn access_root(r: SyntaxResolved) -> AvraAccessRoot {
+    if r.signed() { AvraAccessRoot.Shared(r.reference.name) } else { AvraAccessRoot.Bound(r.definition) }
+}
+
+impl AvraTypedFile {
+    /// The seats the call `c` fills: those of the member it calls, the receiver's passed over, else those of the value called.
+    fn seats_of_call(c: AvraCallRead) -> AvraSeatsRead? {
+        let callee? = self.callee_of(c.at) else { return null }
+        if c.member != null {
+            let scheme = c.member!.member.scheme
+            let all = seats_read(scheme.ty, scheme.seats)
+            let past = c.member!.past()
+            return AvraSeatsRead {
+                names: all.names.drop(past),
+                writes: all.writes.drop(past),
+                states: all.states.drop(past),
+            }
+        }
+        if self.converts(callee) { return null }
+        let t = self.callee_type(callee)
+        if t.head() != FN { return null }
+        seats_read(t, c.called?.scheme?.seats ?? [])
+    }
+
+    /// Whether a value of the type `t` rides a box: not one whose type only a filling settles.
+    fn boxed(t: SyntaxType) -> bool { avra_layout(t, self.seen.laying())?.pointer() ?? false }
+
+    /// Where a place starting at the node `n` starts; none where it is neither a name nor `self`.
+    fn reach_start(n: int) -> AvraAccessRoot? {
+        if self.receiver_read(n) { return AvraAccessRoot.Receiver }
+        let r? = self.name_read(n) else { return null }
+        if r.signed() && !self.shares_state(r) { null } else { access_root(r) }
+    }
+
+    /// The step `n` taken on the value the node `before` computes, as a place reaches along it.
+    fn reach_step(before: int, n: int) -> AvraAccessStep? {
+        let s = self.step_of(n)
+        let name? = s.named()?.written() else { return if s.expr() != null { AvraAccessStep.Element } else { null } }
+        let head? = self.stepped_type(before, s.asked() != null).head() else { return null }
+        if !reaches_place(s) || self.seen.laying().field_at(head, name) == null { null } else { AvraAccessStep.Field(name) }
+    }
+
+    /// The `state` bindings the lambda the value at `v` is carries, each read once: a lambda made there, or the one the `let`
+    /// it names holds. None where it is seen to be no lambda.
+    fn states_carried(v: int) -> List<SyntaxResolved> {
+        let r = self.name_read(v)
+        if r != null { return self.states_held(r!) }
+        let made? = if self.makes_lambda(v) { v } else { self.closure_at(v) } else { return [] }
+        let before = made - self.meant.tree.size(made)
+        mut out: List<SyntaxResolved> = []
+        for one in self.read_under(made) {
+            if !self.shares_state(one) { continue }
+            if !one.signed() && one.definition > before && one.definition <= made { continue }
+            if !out.any(access_root(it) == access_root(one)) { out.push(one) }
+        }
+        out
+    }
+
+    /// The `state` bindings carried by the lambda the `let` that `r` reads holds.
+    fn states_held(r: SyntaxResolved) -> List<SyntaxResolved> {
+        let tree = self.meant.tree
+        let around? = if r.signed() { null } else { self.around(r.definition) } else { return [] }
+        if tree.rule_of(around) != parse_avra_rule_id_let_ { return [] }
+        let l = AvraLet_ { tree: tree, at: around }
+        let value? = l.expr()?.at else { return [] }
+        if l.mutable() != null || l.present() != null { [] } else { self.states_carried(value) }
+    }
+}

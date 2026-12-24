@@ -101,7 +101,18 @@ fn rows_of<P, R>(parts: List<P>, rows: fn(P) -> List<R>?) -> List<R>? {
 }
 
 /// `rows`, each known by `key`, in the order chunks hold them in.
-export fn cut_ordered<R>(rows: List<R>, key: fn(R) -> EngineHash) -> List<R> { rows.sorted_by_key(key(it).low).sorted_by_key(key(it).high) }
+export fn cut_ordered<R>(rows: List<R>, key: fn(R) -> EngineHash) -> List<R> {
+    let by_word = rows.sorted_by_key(key(it).high)
+    let words = by_word.map(key(it).high)
+    mut out: List<R> = []
+    while out.length < by_word.length {
+        let from = out.length
+        mut to = from + 1
+        while to < words.length && words[to] == words[from] { to = to + 1 }
+        if to == from + 1 { out.push(by_word[from]) } else { out.extend(by_word.slice(from, to).sorted_by_key(key(it).low)) }
+    }
+    out
+}
 
 /// `rows`, in that order, in the chunks they are cut into; the last may end with no word that cuts.
 export fn cut_by<R>(rows: List<R>, key: fn(R) -> EngineHash) -> List<List<R>> {
@@ -114,26 +125,37 @@ export fn cut_by<R>(rows: List<R>, key: fn(R) -> EngineHash) -> List<List<R>> {
 impl EngineCut<R> {
     fn word(r: R) -> int { (self.key)(r).high }
 
+    /// The chunks of `rows`, made from nothing.
+    fn whole(rows: List<R>) -> List<EngineChunk> {
+        mut out: List<EngineChunk> = []
+        mut after: int? = null
+        for c in cut_by(cut_ordered(rows, self.key), self.key) {
+            out.push(EngineChunk { after: after, rows: (self.keep)(c) })
+            after = self.word(c.last()!)
+        }
+        out
+    }
+
     /// The chunks of the rows `chunks` hold, less `moved.gone` and with `moved.come`; none where a chunk it would read or name
     /// again is lost: what `chunks` were may be of a run whose blobs nothing keeps.
     fn moved(chunks: List<EngineChunk>, moved: EngineRowsMoved<R>) -> List<EngineChunk>? {
+        if chunks.is_empty() { return self.whole(moved.come) }
         let gone = moved.gone.grouped_by((r) -> chunk_of(chunks, self.word(r)))
         let come = moved.come.grouped_by((r) -> chunk_of(chunks, self.word(r)))
         mut out: List<EngineChunk> = []
         mut after: int? = null
         // the rows past the last cut, where the word that cut them from the next chunk is gone
         mut open: List<R> = []
-        for i in 0..[chunks.length, 1].max()! {
-            let was = chunks.get(i)
+        for i, was in chunks {
             let less_by = gone.get(i) ?? []
             let more_by = open.concat(come.get(i) ?? [])
-            if was != null && less_by.is_empty() && more_by.is_empty() {
-                if !(self.holds)(was!.rows) { return null }
-                out.push(EngineChunk { after: after, rows: was!.rows })
+            if less_by.is_empty() && more_by.is_empty() {
+                if !(self.holds)(was.rows) { return null }
+                out.push(EngineChunk { after: after, rows: was.rows })
                 after = chunks.get(i + 1)?.after
                 continue
             }
-            let held? = if was == null { [] } else { (self.read)(was!.rows) } else { return null }
+            let held? = (self.read)(was.rows) else { return null }
             open = []
             for c in cut_by(
                 cut_ordered(less(held, less_by, self.key).concat(more_by), self.key),

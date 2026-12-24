@@ -276,6 +276,8 @@ export type AvraFace = {
     signature: AvraScheme? = null,
     /// Whether the fn it declares writes through its first seat: marked `mut`.
     writes: bool = false,
+    /// Whether the fn it declares is worked out once a run, and answers every call so: marked `once`.
+    once: bool = false,
     /// Whose the code of the fn it declares is: the program's, or the host's.
     hosted: AvraHosted = AvraHosted.Own,
     /// What an `alias` stands for: the type its name is the same type as, everywhere — its parameters variables.
@@ -331,6 +333,8 @@ export type AvraScheme = {
     solo: List<string> = [],
     /// Whether it is an `extern fn`'s with no body: a symbol C defines.
     foreign: bool = false,
+    /// Whether it is a module `state`'s: a place every body that reads it writes.
+    shared: bool = false,
     /// How many arguments a named instance writes after its component's name, each left off told as its default; none else.
     wrote: int? = null,
     /// The trait each of a fn's own type parameters is bound by, over its arguments, by the name it stands under in `names`.
@@ -707,11 +711,6 @@ export fn declared_instance(s: AvraStmt) -> AvraInstance? {
     i
 }
 
-/// The name node the top-level instance `name` stands at in the tree `t`: none where the tree declares no such instance.
-export fn instance_binding(t: SyntaxTree, name: string) -> int? {
-    [b!.at for s in statements(t) for b in [declared_instance(s)?.bound()] if b != null && b!.written() == name].first()
-}
-
 /// Where each doc line written right before the node `at` of `tree` stands: the run of them that ends at the node, read by
 /// their token kind — a plain comment above them ends it.
 export fn docs_led(tree: SyntaxTree, at: int) -> List<SyntaxSpan> {
@@ -731,7 +730,6 @@ fn item_of(s: AvraStmt) -> AvraItem {
     let span = AvraSpan { from: found?.from ?? 0, to: found?.to ?? 0 }
     let u = s.plain()?.use_() ?? d?.use_()
     let plain = declared_instance(s)
-    let shared = s.plain()?.state_()
     AvraItem {
         face: AvraFace {
             declared: declared_by(s),
@@ -743,8 +741,9 @@ fn item_of(s: AvraStmt) -> AvraItem {
             bodied: d?.component_() != null &&
                 d!.component_()!.cmember().any((m) -> m.headed() != null || m.plain() != null),
             instance: instance_of(s, d),
-            signature: state_signature(shared) ?? signature_of(d, plain),
+            signature: state_signature(s.plain()?.state_()) ?? signature_of(d, plain),
             writes: first_writes(d),
+            once: d?.fn_()?.kept() != null,
             hosted: hosted_of(d),
             expands: expansion_of(d?.type_()),
             shape: shape_of(d?.type_()),
@@ -829,9 +828,8 @@ fn seen(kind: AvraItemKind, name: string?) -> AvraDeclared { AvraDeclared { kind
 
 /// The type a top-level `state` declaration writes, where it writes one.
 fn state_signature(st: AvraState_?) -> AvraScheme? {
-    let s? = st else { return null }
-    let written? = s.ty() else { return null }
-    written_scheme(ty_term(written, []), []) with { held: true }
+    let written? = st?.ty() else { return null }
+    written_scheme(ty_term(written, []), []) with { held: true, shared: true }
 }
 
 /// What the `use` `u` imports: a path beginning `@` names a package, its first word with it, and the rest a module of it.

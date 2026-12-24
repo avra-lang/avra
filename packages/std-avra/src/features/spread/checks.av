@@ -2,23 +2,38 @@
 //! rest of them takes it; a record's fills the seats its fields name (seats.av). A list spread in a list hands over
 //! each item, which fills the list as a value of its own does.
 //!
-//! COST: one read of the type of each spread argument, and of what is called; where it is a record, one name lookup a field;
+//! COST: one read of the type of each spread, and of what is called or made; where it is a record, one name lookup a field;
 //! two types read a spread element.
+use @std.engine.marks.{whole}
 use @std.syntax.{FN, NULLABLE, SPREAD, SyntaxType}
-use avra.{AvraArgument, AvraElement, parse_avra_rule_id_argument, parse_avra_rule_id_dotted, parse_avra_rule_id_element}
+use avra.{
+    AvraArgument,
+    AvraElement,
+    AvraMember,
+    parse_avra_rule_id_argument,
+    parse_avra_rule_id_dotted,
+    parse_avra_rule_id_element,
+    parse_avra_rule_id_init,
+    parse_avra_rule_id_member,
+}
+use features.spread.lowers.{carried_otherwise}
+use fields_given.{AvraTypedFile as GivenFile, record_fields}
 use called.{AvraTypedFile as CalledFile}
 use features.spread.voices.{
     spread_fieldless,
     spread_nullable,
     spread_place_seat,
     spread_uncounted,
+    spread_unrecorded,
     spread_unseated,
     spread_variant,
 }
 use held_as.{AvraLayers}
+use members_known.{AvraLayers as KnownLayers, no_field}
 use items.{AvraVoice, avra_shown}
 use laws.{AvraFault, law}
 use layouts.{LIST, avra_seat_stated, avra_seat_writes_through, avra_seats}
+use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
 
 /// The element at `e` of `t`, a list spread into one whose items take none of its own.
@@ -26,7 +41,7 @@ use types.{AvraTypedFile}
 fn items_apart(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let tree = t.meant.tree
     let spread? = AvraElement { tree: tree, at: e }.spread() else { return [] }
-    let list? = tree.around(e) else { return [] }
+    let list? = t.around(e) else { return [] }
     let laying = t.seen.laying()
     let voice? = t.seen.held_apart(laying.seen(t.typed.type_at(spread.at)), laying.seen(t.typed.type_at(list))) else { return [] }
     [AvraFault { at: spread.at, voice: voice }]
@@ -38,7 +53,7 @@ fn list_uncounted(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let tree = t.meant.tree
     let spread? = AvraArgument { tree: tree, at: e }.spread() else { return [] }
     if t.seen.laying().seen(t.typed.type_at(spread.at)).head() != LIST { return [] }
-    let call? = tree.around(e) else { return [] }
+    let call? = t.around(e) else { return [] }
     if tree.rule_of(call) == parse_avra_rule_id_dotted {
         return [
             AvraFault { at: spread.at, voice: spread_uncounted(variant_word(tree.text_of(call))) },
@@ -53,6 +68,7 @@ fn list_uncounted(t: AvraTypedFile, e: int) -> List<AvraFault> {
 /// The argument at `e` of `t`, a value spread into named seats that is no record, or a record with a field no seat takes. One
 /// of a type parameter is judged where the fn is made over a type, which is where its fields are known.
 @law(parse_avra_rule_id_argument)
+@whole("a record spread into a call fills a seat with every field")
 fn record_unseated(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let tree = t.meant.tree
     let spread? = AvraArgument { tree: tree, at: e }.spread() else { return [] }
@@ -60,7 +76,7 @@ fn record_unseated(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let held = t.seen.laying().seen(own)
     let head? = held.head() else { return [] }
     if head == LIST || own.refused() || t.seen.any(head, (d) -> d.parameter) { return [] }
-    let call? = tree.around(e) else { return [] }
+    let call? = t.around(e) else { return [] }
     let variant = t.variant_called(call)
     if variant != null { return [AvraFault { at: e, voice: spread_variant(variant!) }] }
     if head == NULLABLE { return [AvraFault { at: e, voice: spread_nullable(avra_shown(own)) }] }
@@ -73,6 +89,28 @@ fn record_unseated(t: AvraTypedFile, e: int) -> List<AvraFault> {
     ) else { return [] }
     [AvraFault { at: e, voice: said }]
 }
+/// The member at `e` of `t` that spreads a value into the record its literal or its instance makes: one that is no record, or
+/// a record with a field the record made does not declare, or holds otherwise.
+@law(parse_avra_rule_id_init, parse_avra_rule_id_member)
+@whole("a spread is held to every field of the record it is spread into")
+fn literal_spread(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let spread? = AvraMember { tree: t.meant.tree, at: e }.spread() else { return [] }
+    let maker? = t.maker_of(e) else { return [] }
+    let from = t.typed.type_at(spread.at)
+    let bound = match from.head() { h? -> h is .Bound(_, _), null -> false }
+    if from.refused() || bound { return [] }
+    let laying = t.seen.laying()
+    let held? = record_fields(laying, from) else { return [AvraFault { at: spread.at, voice: spread_unrecorded(avra_shown(from)) }] }
+    let made? = record_fields(laying, t.typed.type_at(maker)) else { return [] }
+    let stray = held.names.find((n) -> !made.names.contains(n))
+    if stray != null {
+        return [
+            AvraFault { at: spread.at, voice: no_field(avra_shown(made.owner), stray!, made.names) },
+        ]
+    }
+    let why? = carried_otherwise(held, made) else { return [] }
+    [AvraFault { at: spread.at, voice: why }]
+}
 
 impl AvraTypedFile {
     /// The variant the call at `call` makes, by its name: `.Area(…)`, or `S.Area(…)` of the enum `S`; none for any other call.
@@ -81,11 +119,7 @@ impl AvraTypedFile {
         if tree.rule_of(call) == parse_avra_rule_id_dotted { return variant_word(tree.text_of(call)).split(".").last() }
         let c? = self.called_at(call) else { return null }
         let owner? = c.receiver?.head() else { return null }
-        let laid? = self.seen.laying().laid(owner) else { return null }
-        match laid {
-            .Enum(_, _, names) -> if names.contains(c.name) { c.name } else { null },
-            .Record(_, _, _, _) -> null,
-        }
+        if self.seen.variant_named(owner, c.name) == null { null } else { c.name }
     }
 }
 

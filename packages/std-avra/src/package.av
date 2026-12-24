@@ -83,7 +83,7 @@ use features.manifest.package.{AvraPackage as ManifestPackage}
 use features.manifest.read.{manifest_read}
 use features.manifest.shape.{MANIFEST, PROGRAM_ENTRY}
 use features.manifest.voices.{misnamed}
-use features.tasks.unbroken.{AvraPackage as UnbrokenPackage}
+use unheld.{AvraPackage as UnheldPackage}
 use features.failures.fill.{AvraTypeEntry as FailingEntry, failing_member}
 use features.failures.package.{AvraPackage as FailuresPackage}
 use features.collects.lowers.{AvraGathered, CLOSURE, gathered_of}
@@ -109,6 +109,7 @@ use features.ctxs.lowers.{context_named}
 use features.ctxs.mod.{CONTEXT_SET_ROLE}
 use features.consts.package.{AvraPackage as ConstsPackage, unwritten_const}
 use features.consts.unsettled.{AvraPackage as UnsettledPackage}
+use features.components.declared.{instance_binding}
 use features.components.default_reads.{AvraPackage as DefaultReadsPackage}
 use features.components.slots.{AvraPackage as SlotsPackage}
 use features.components.{
@@ -155,7 +156,6 @@ use items.{
     AvraPackageFile,
     AvraSourceFile,
     AvraScheme,
-    instance_binding,
     state_binding,
     statements,
     AvraDeclared,
@@ -787,7 +787,7 @@ impl AvraPackage {
     /// Whether the file `file` reads the name `name` as a type a record literal may make.
     @question
     fn type_named(file: AvraSourceFile, name: string) -> bool {
-        names_layed(self.file_layers(file), self.placed(file).head(name))
+        names_layed(self.file_layers(file), self.head_in(file, name))
     }
 
     /// Whether the file `file` reads the name `name` as a const, as the nearest layer declaring the name has it — of a file it
@@ -795,7 +795,7 @@ impl AvraPackage {
     /// of that name and no other, so a const come or gone moves what reads its name alone.
     @question
     fn const_named(file: AvraSourceFile, name: string) -> bool {
-        let h = self.placed(file).head(name)
+        let h = self.head_in(file, name)
         let near? = layer_keys(file).find((k) -> self.layer_declares(k, h)) else { return false }
         let exported? = self.layer_const(near, h) else { return false }
         exported || near.named()
@@ -946,8 +946,8 @@ impl AvraPackage {
     /// reads.
     fn naming(parts: List<AvraPart>, written: bool = false) -> AvraNaming {
         AvraNaming {
-            names: (h) -> AvraPackage { name: h.package }.homes_beside_whole(h.dir, written).keys(),
-            beside: (h, n) -> AvraPackage { name: h.package }.homes_beside_at(h.dir, written, n) ?? [],
+            names: (h) -> AvraPackage { name: h.package }.names_beside(h.dir, written),
+            beside: (h, n) -> AvraPackage { name: h.package }.home_beside(h.dir, written, n),
             passes: (p, n) -> AvraPackage { name: p }.passes_at(n) ?? [],
             home_named: (p, n, tested) -> AvraPackage { name: p }
                 .home_named(self.parts_for(p, parts, tested), written, n),
@@ -1302,16 +1302,7 @@ impl AvraPackage {
     /// Each mistake typing finds in the files `files` of this package, said where it stands — in a definition anything
     /// reaches or not.
     fn typed_placed(files: List<AvraSourceFile>) -> List<AvraPlacedSaid> {
-        [self.placed_said(f, s) for f in files for s in self.mistyped(f).concat(self.broken_in(f))]
-    }
-
-    /// Each place an `@unbroken` fn of the source of the program whose entry is `entry` lets another task run.
-    fn own_broken(entry: AvraSourceFile) -> List<AvraPlacedSaid> { [self.placed_said(f, s) for f in self.own_sources(entry) for s in self.broken_in(f)] }
-
-    /// Each place an `@unbroken` fn of the file `file` lets another task run, said where it stands.
-    @question
-    fn broken_in(file: AvraSourceFile) -> List<AvraSaid> {
-        [moved_said(s, d) for i, d in self.item_definitions(file) if stands_alone(i.declared.kind) for s in self.unbroken_refused(file, d.texts)]
+        [self.placed_said(f, s) for f in files for s in self.mistyped(f).concat(self.broken_past(f))]
     }
 
     /// What the laws of its types warn of in the file `file`.
@@ -1444,6 +1435,7 @@ impl AvraPackage {
             filled: (i, h) -> self.filled_in(keys[i], h),
             laid_named: (i, n) -> self.layer_laid_named(keys[i], n),
             marked: (i, m) -> self.layer_marked(keys[i], m),
+            reads: laid_at_home(),
         }
     }
 
@@ -1744,7 +1736,11 @@ impl AvraPackage {
     @question
     fn typing_said(file: AvraSourceFile) -> AvraDefinitionSaid {
         let said = [AvraDefinitionTold { of: d, said: self.definition_typed(file, d.texts) } for d in self.definitions(file)]
-        AvraDefinitionSaid { refused: said_in_order(said, (s) -> s.refused), warned: said_in_order(said, (s) -> s.warned) }
+        AvraDefinitionSaid {
+            refused: said_in_order(said, (s) -> s.refused),
+            warned: said_in_order(said, (s) -> s.warned),
+            owing: said.any(it.said.owing),
+        }
     }
 
     /// What typing says of the definition made of the item texts `texts` of the file `file`: its words alone, so a reader of a
@@ -1753,7 +1749,7 @@ impl AvraPackage {
     @whole("a definition is its texts: one of them moved is another definition")
     fn definition_typed(file: AvraSourceFile, texts: List<string>) -> AvraDefinitionSaid {
         let types = self.typed_items(file, texts)
-        AvraDefinitionSaid { refused: types.said, warned: types.warned }
+        AvraDefinitionSaid { refused: types.said, warned: types.warned, owing: !types.owed.is_empty() }
     }
 
     /// Each definition of the file `file`: each item that stands alone, an impl's each method one, then its statements
@@ -1889,10 +1885,6 @@ impl AvraPackage {
         [e for e in sets if !self.read_after(e, blocks[e], self.head_in(file, context_named(t, l, e)), sites) &&
             views_placed(t, e).is_empty()]
     }
-
-    /// The head the name `word` stands for in the file `file`.
-    @question
-    fn head_in(file: AvraSourceFile, word: string) -> SyntaxHead { self.placed(file).head(word) }
 
     /// Whether a call site after node `set` and inside the block `block` — the whole definition where it is -1 — can
     /// read the context `context`.
@@ -2071,7 +2063,6 @@ impl AvraPackage {
             package: if self.owner(file) == null { self.name } else { null },
             unbroken: self.definition_unbroken_names(file, texts),
             contexts: self.contexts_seen(file),
-            reads: laid_at_home(),
             folds: (s: AvraSymbol) -> self.const_fold(s),
             default_read: (s: AvraSymbol) -> self.default_read(s with { args: [] }),
             module_fns: (m: string) -> self.module_marked(m, file),
@@ -2083,7 +2074,6 @@ impl AvraPackage {
             structural: structural,
             parks: self.parks,
             waits: self.waits,
-            outward: (c: AvraCallee?) -> self.callee_reaches_out(c),
         }
     }
 
@@ -2398,8 +2388,6 @@ impl AvraPackage {
             () -> self.definition_names(file, texts).told(self.aloft(file)),
             self.contexts_seen(file),
             read.types.said,
-            (n) -> self.head_in(file, n),
-            self.file_layers(file).laid_beneath,
         )
     }
 
@@ -2646,7 +2634,12 @@ impl AvraPackage {
             let typed = self
                 .typed_reading(a.file, [text], self.names_standing(d).filter(it != name))
             let at? = value_binding(typed.meant.tree, f.declared.kind, name) else { continue }
-            return AvraScheme { ty: typed.typed.type_at(at), names: [], held: true }
+            return AvraScheme {
+                ty: typed.typed.type_at(at),
+                names: [],
+                held: true,
+                shared: f.declared.kind == AvraItemKind.State,
+            }
         }
         null
     }
@@ -3050,7 +3043,7 @@ export fn asked_by(p: AvraPiece) -> List<AvraSymbol> {
 }
 
 /// Whether an item of kind `k` is a definition of its own: a statement shares the program's scope with every other.
-fn stands_alone(k: AvraItemKind) -> bool {
+export fn stands_alone(k: AvraItemKind) -> bool {
     match k {
         .Fn or .Type or .Enum or .Trait or .Impl or .Const or .Component or .Collect or .Instance or .Context or .Grammar or .Use or .State -> true,
         .Statement -> false,
@@ -3568,9 +3561,9 @@ export fn said_item(s: AvraPlacedSaid) -> AvraItem? {
     AvraPackage { name: s.file.package }.read(s.file.file).items.find((i) -> i.span.holds(s.span))
 }
 
-/// What typing says: what it refuses, and what it warns of.
+/// What typing says: what it refuses, what it warns of, and whether it leaves its package something to judge.
 @Encoded
-type AvraDefinitionSaid = { refused: List<AvraSaid>, warned: List<AvraSaid> }
+type AvraDefinitionSaid = { refused: List<AvraSaid>, warned: List<AvraSaid>, owing: bool }
 
 /// What typing says of the definition `of`, by its own texts.
 type AvraDefinitionTold = { of: AvraDefinition, said: AvraDefinitionSaid }

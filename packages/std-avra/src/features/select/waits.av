@@ -1,0 +1,73 @@
+//! WHAT A `select`'S ARM WAITS ON, read off its head as written and the type that head has: one reading, for the law that
+//! refuses an arm that waits on nothing and for the scan that waits.
+use @std.syntax.{SyntaxTree, SyntaxType}
+use avra.{AvraPostfix}
+use layouts.{LIST}
+use tasks_held.{AvraLaying as TasksLaying}
+use types.{AvraLayers, INSTANT, INTERVAL, SUPPLY}
+
+/// The verb a supply says it ended by.
+export const ENDED: string = "ended"
+
+/// What an arm waits on.
+export enum AvraWaits {
+    /// A task: ready once it ended.
+    Task
+    /// A list of tasks: ready once a member answered, the first to answer taken.
+    Tasks
+    /// A `Source`: ready once it holds an item.
+    Source
+    /// A `Source`'s `.ended`: ready once it can hand over no more.
+    Ended
+    /// A `Deadline`: ready once the clock passed it.
+    Timer
+}
+
+/// An `.ended` head: its postfix path, and the node whose value is the supply the path reads.
+export type AvraEndedHead = { path: AvraPostfix, subject: int }
+
+export impl AvraWaits {
+    /// Whether what it waits on hands an arm a value to bind.
+    fn hands_over() -> bool {
+        match self { .Task or .Tasks or .Source -> true, .Ended or .Timer -> false }
+    }
+}
+
+export impl AvraLayers {
+    /// What an arm whose head has the type `ty` waits on, or, where the head asks a supply whether it `ended`, whose supply
+    /// has it: none where an arm waits on no such value.
+    fn waits_of(ty: SyntaxType, ended: bool) -> AvraWaits? {
+        let marked = (mark: string) -> ty.head() != null &&
+            self.any(ty.head()!, it.type_marks.has(mark))
+        if ended { return if marked(SUPPLY) { AvraWaits.Ended } else { null } }
+        let laying = self.laying()
+        let many = laying.tasks_held(ty)
+        let read = laying.seen(ty)
+        when {
+            many == false && !read.nullable() -> AvraWaits.Task
+            many == true && read.head() == LIST -> AvraWaits.Tasks
+            marked(SUPPLY) -> AvraWaits.Source
+            marked(INSTANT) || marked(INTERVAL) -> AvraWaits.Timer
+            _ -> null
+        }
+    }
+}
+
+/// The supply the head `head` of `t` asks whether it ended, where it is written so — however many steps lead to `.ended`.
+export fn ended_head(t: SyntaxTree, head: int) -> AvraEndedHead? {
+    let path? = postfix_under(t, head) else { return null }
+    let root? = path.primary() else { return null }
+    let steps = path.step()
+    let last? = steps.last() else { return null }
+    if last.dot() == null || last.named()?.written() != ENDED { return null }
+    let subject = if steps.length == 1 { root.at } else { steps[steps.length - 2].at }
+    AvraEndedHead { path: path, subject: subject }
+}
+
+/// The path the node `n` of `t` stands for, through the nodes that hold one child alone.
+fn postfix_under(t: SyntaxTree, n: int) -> AvraPostfix? {
+    let path = AvraPostfix { tree: t, at: n }
+    if path.primary() != null { return path }
+    let kids = t.children(n)
+    if kids.length != 1 { null } else { postfix_under(t, kids[0]) }
+}

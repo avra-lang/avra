@@ -1,0 +1,497 @@
+// The form a definition is written in, said by a check: each law of it is a law of the definition that breaks it, so a
+// check of the package refuses what a build of its program does, in the same words, once.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+
+/// What a check of the program `text` says; what a build says after it where the two differ.
+fn said(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed({})
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), text)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    let check = app.checked().map(it.voice.said).join(" / ")
+    let build = app.program("src/main.av").refused.map(it.voice.said).join(" / ")
+    if check == build { check } else { "check: ${check} — build: ${build}" }
+}
+
+/// The refusal of a jump by `word` to `name`, no loop around it.
+fn astray(word: string, name: string) -> string { "`${word}` names a loop by its `for`'s binder, and `${name}` is no enclosing `for`'s here" }
+
+const OPEN_WHEN: string = "a `when` that answers a value ends in a `_` arm, and this one may answer nothing"
+
+const UNVALUED: string = "this `return` answers no value, and its fn answers one"
+
+const REFUTABLE: string = "this `let`'s pattern may not take its value, and what follows reads its names — a `let` whose pattern can miss leaves by an `else`"
+
+const TWO: string = "a `select` has one catch-all arm (`else` or `_`): it answers when no arm is ready"
+
+const ONLY: string = "a `select` whose only arm is a catch-all has nothing to wait on: it would loop forever"
+
+const REPEATED: string = "`a` names two holes — one name binds one span"
+
+const ADJACENT: string = "`{a}` and `{b}` stand next to each other — a scan needs a literal between them to stop at"
+
+spec "a jump that names a loop" {
+    then "naming a value is refused" {
+        same(
+            said(
+                "fn f(xs: List<int>) -> int {\n    let y = 1\n    for _x in xs { break y }\n    y\n}\nf([1])",
+            ),
+            astray("break", "y"),
+        )
+    }
+    then "naming a loop outside the lambda, the block or the task it stands in is refused" {
+        all_of(
+            [
+                same(
+                    said(
+                        "for x in [1] {\n    let f = () -> { for y in [2] { continue x } }\n    f()\n}",
+                    ),
+                    astray("continue", "x"),
+                ),
+                same(
+                    said(
+                        "for x in [1] {\n    let t = spawn { for y in [2] { break x } }\n    t.await\n}",
+                    ),
+                    astray("break", "x"),
+                ),
+            ],
+        )
+    }
+    then "naming a loop around it, by either binder, through an inner loop, is held" {
+        all_of(
+            [
+                same(said("for x in [1] { for y in [2] { break x } }"), ""),
+                same(said("for i, x in [1] { for y in [2] { while true { continue i } } }"), ""),
+                same(said("let f = () -> { for x in [1] { for y in [2] { break x } } }\nf()"), ""),
+            ],
+        )
+    }
+}
+
+spec "a `when`" {
+    then "that answers a value and may answer none is refused, in a generic body as in a plain one" {
+        all_of(
+            [
+                same(said("when { 1 < 2 -> 1 }"), OPEN_WHEN),
+                same(said("when {\n    _ -> 9\n    2 < 3 -> 1\n}"), OPEN_WHEN),
+                same(said("fn f<T>(x: T) -> T { when { 1 < 2 -> x } }\nf(1)"), OPEN_WHEN),
+            ],
+        )
+    }
+    then "that ends in `_`, answers nothing, or whose every arm leaves is held" {
+        all_of(
+            [
+                same(said("when {\n    1 < 2 -> 1\n    _ -> 2\n}"), ""),
+                same(said("mut n = 0\nwhen { 1 < 2 -> { n = 1 } }"), ""),
+                same(said("fn f() -> int {\n    when { 1 < 2 -> { return 1 } }\n    2\n}\nf()"), ""),
+            ],
+        )
+    }
+}
+
+spec "a `return` that names no value" {
+    then "in a body that answers one is refused" {
+        all_of(
+            [
+                same(said("fn f() -> int { return }\nf()"), UNVALUED),
+                same(
+                    said("fn f(n: int) -> int? {\n    if n > 0 { return }\n    n\n}\nf(1)"),
+                    UNVALUED,
+                ),
+            ],
+        )
+    }
+    then "in a body that answers nothing is held" {
+        all_of(
+            [
+                same(said("fn f(n: int) {\n    if n > 0 { return }\n}\nf(1)"), ""),
+                same(said("fn f(n: int) -> void {\n    if n > 0 { return }\n}\nf(1)"), ""),
+                same(said("fn g(f: fn(int)) { f(1) }\ng((x) -> { if x > 0 { return } })"), ""),
+            ],
+        )
+    }
+}
+
+spec "a context" {
+    then "declared inside a body is refused" {
+        same(
+            said("fn f() -> int {\n    ctx depth: int = 1\n    0\n}\nf()"),
+            "`ctx depth: …` declares a context, and a context is declared at a module's top level",
+        )
+    }
+    then "set by a module's own statements is refused" {
+        same(
+            said("ctx depth: int = 0\nctx depth = 1\nctx.depth"),
+            "`ctx depth = …` sets a context for the rest of its block, and a module's top level is no block",
+        )
+    }
+    then "set in a fn, a lambda or a task is held" {
+        all_of(
+            [
+                same(
+                    said(
+                        "ctx depth: int = 0\nfn read() -> int { ctx.depth }\nfn f() -> int {\n    ctx depth = 1\n    read()\n}\nf()",
+                    ),
+                    "",
+                ),
+                same(
+                    said(
+                        "ctx depth: int = 0\nfn read() -> int { ctx.depth }\nlet f = () -> {\n    ctx depth = 1\n    read()\n}\nf()",
+                    ),
+                    "",
+                ),
+                same(
+                    said(
+                        "ctx depth: int = 0\nfn read() -> int { ctx.depth }\nlet t = spawn {\n    ctx depth = 1\n    read()\n}\nt.await",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a `let` that takes its value apart" {
+    then "by a pattern that may miss, with no `else`, is refused" {
+        all_of(
+            [
+                same(
+                    said(
+                        "fn f(xs: List<int>) -> int {\n    let [first, ..rest] = xs\n    first\n}\nf([1])",
+                    ),
+                    REFUTABLE,
+                ),
+                same(said("type P = { x: int }\nlet P { x: 3 } = P { x: 3 }"), REFUTABLE),
+            ],
+        )
+    }
+    then "by one that takes every value, or with an `else`, is held" {
+        all_of(
+            [
+                same(said("type P = { x: int }\nlet P { x } = P { x: 3 }\nx"), ""),
+                same(
+                    said(
+                        "fn f(xs: List<int>) -> int {\n    let [first, ..rest] = xs else { return 0 }\n    first\n}\nf([1])",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a `select`" {
+    then "with two catch-alls, or with nothing but one, is refused" {
+        all_of(
+            [
+                same(
+                    said(
+                        "fn slow() -> int { 1 }\nlet t = spawn slow()\nselect {\n    r in t -> r\n    else -> 0\n    else -> 2\n}",
+                    ),
+                    TWO,
+                ),
+                same(said("select { else -> 0 }"), ONLY),
+            ],
+        )
+    }
+    then "with an arm that waits and one catch-all is held" {
+        same(
+            said(
+                "fn slow() -> int { 1 }\nlet t = spawn slow()\nselect {\n    r in t -> r\n    else -> 0\n}",
+            ),
+            "",
+        )
+    }
+}
+
+spec "a text pattern" {
+    then "that repeats a hole, or parts two by nothing, is refused" {
+        all_of(
+            [
+                same(said("match \"x\" {\n    \"{a}z{a}\" -> 1\n    _ -> 0\n}"), REPEATED),
+                same(said("match \"x\" {\n    \"{a}{b}\" -> 1\n    _ -> 0\n}"), ADJACENT),
+            ],
+        )
+    }
+    then "that spells a format is held" { same(said("match \"x\" {\n    \"{a}z{b}\" -> 1\n    _ -> 0\n}"), "") }
+}
+
+/// The refusal of the member `m` called on the name of the type `t`, which holds no value.
+fn unstatic(t: string, m: string) -> string { "`${m}` is called on a value of `${t}`, and this is `${t}`'s name — only a `static fn` is called on it" }
+
+/// The refusal of the variant `m` of `t` read with nothing in it.
+fn bare(t: string, m: string) -> string { "the variant `${t}.${m}` is made of what it carries, and is given nothing here" }
+
+/// The refusal of the variant `m`, which the enum `t` has none of.
+fn no_variant(t: string, m: string) -> string { "`${t}` has no variant `${m}`" }
+
+/// The refusal of the name `n`, read where nothing is bound to it.
+fn unbound(n: string) -> string { "`${n}` is read before it is bound" }
+
+const POINT: string = "type P = { x: int }\nimpl P {\n    static fn of(n: int) -> P { P { x: n } }\n    fn twice() -> int { self.x * 2 }\n}\n"
+
+const SHAPE: string = "enum S {\n    a(int)\n    b\n}\n"
+
+const NAMED: string = "trait Named {\n    static fn made(n: int) -> Self\n    fn n() -> int\n}\ntype Q = { v: int }\nimpl Named for Q {\n    static fn made(n: int) -> Q { Q { v: n } }\n    fn n() -> int { self.v }\n}\n"
+
+spec "a type's name" {
+    then "that a method is called on is refused, a type parameter's as a type's own" {
+        all_of(
+            [
+                same(said("${POINT}P.twice()"), unstatic("P", "twice")),
+                same(said("${POINT}let n = P.twice()\nn"), unstatic("P", "twice")),
+                same(
+                    said("${NAMED}fn k<T: Named>(x: T) -> int { T.n() }\nk(Q { v: 1 })"),
+                    unstatic("T", "n"),
+                ),
+            ],
+        )
+    }
+    then "read for a field, a variant it has none of or one given nothing is refused" {
+        all_of(
+            [
+                same(said("${POINT}fn apply(f: fn(int) -> P) -> int { f(1).x }\napply(P.of)"), ""),
+                same(said("${SHAPE}let s = S.a"), bare("S", "a")),
+                same(said("${SHAPE}let s = S.c"), "`S` has no member `c`"),
+                same(said("${SHAPE}let s = S.c(1)"), "`S` has no member `c`"),
+                same(said("enum T { A, B }\nlet t = T.B\nt == .C"), no_variant("T", "C")),
+                same(said("enum T { A, B }\nfn f(t: T?) -> bool { t == .C }\nf(T.B)"), no_variant("T", "C")),
+                same(said("${POINT}P.x"), "`P` is a type, and `x` is read from a value of it"),
+                same(said("${POINT}alias K = P\nK.x"), "`K` is a type, and `x` is read from a value of it"),
+                same(said("${SHAPE}alias V = S\nlet s = V.a"), bare("V", "a")),
+            ],
+        )
+    }
+    then "whose static is called, or whose variant is made, is held" {
+        all_of(
+            [
+                same(said("${POINT}P.of(1).twice()"), ""),
+                same(said("${POINT}alias K = P\nK.of(1).twice()"), ""),
+                same(said("${SHAPE}alias V = S\nalias W = V\n[V.b, W.a(1)].length"), ""),
+                same(said("${SHAPE}[S.b, S.a(1)].length"), ""),
+                same(
+                    said(
+                        "${NAMED}fn k<T: Named>(x: T) -> int { T.made(2).n() + x.n() }\nk(Q { v: 1 })",
+                    ),
+                    "",
+                ),
+                same(said("${POINT}let P2 = P { x: 1 }\nP2.twice()"), ""),
+            ],
+        )
+    }
+}
+
+spec "a name read before it is bound" {
+    then "a body's const read above it or in its own value, a guard's binder and a type parameter are refused" {
+        all_of(
+            [
+                same(
+                    said(
+                        "fn f() -> int {\n    const A: int = B + 1\n    const B: int = 2\n    A + B\n}\nf()",
+                    ),
+                    unbound("B"),
+                ),
+                same(
+                    said(
+                        "fn one() -> int { 1 }\nlet job = spawn one()\nselect { r in job if r > 0 -> r }",
+                    ),
+                    unbound("r"),
+                ),
+                same(
+                    said(
+                        "${NAMED}fn k<T: Named>(x: T) -> int {\n    let t = T\n    x.n()\n}\nk(Q { v: 1 })",
+                    ),
+                    "`T` is a type parameter, and is read as a value here",
+                ),
+            ],
+        )
+    }
+    then "a module's const read above it, and a body's read below it, are held" {
+        all_of(
+            [
+                same(said("const A: int = B + 1\nconst B: int = 2\nA"), ""),
+                same(
+                    said(
+                        "fn f() -> int {\n    const B: int = 2\n    const A: int = B + 1\n    A + B\n}\nf()",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "`self`" {
+    then "in a static, or in a seat's default, is refused" {
+        all_of(
+            [
+                same(
+                    said("type P = { x: int }\nimpl P { static fn s() -> int { self.x } }\nP.s()"),
+                    SELFLESS,
+                ),
+                same(
+                    said(
+                        "type P = { x: int }\nimpl P { fn m(k: int = self.x) -> int { k } }\nP { x: 3 }.m()",
+                    ),
+                    SELFLESS,
+                ),
+            ],
+        )
+    }
+    then "in a method, and in a lambda of one, is held" {
+        same(
+            said(
+                "type P = { x: int }\nimpl P { fn m() -> List<int> { [1].map((n) -> n + self.x) } }\nP { x: 3 }.m().length",
+            ),
+            "",
+        )
+    }
+}
+
+const SELFLESS: string = "`self` is read only inside a method — an `impl`'s fn"
+
+spec "a value that may be absent" {
+    then "has no member read of it, and one asked by `?.` has" {
+        all_of(
+            [
+                same(
+                    said(
+                        "type S = { n: int }\nfn f(n: int) -> S? { if n > 0 { S { n: n } } else { null } }\nf(1).n",
+                    ),
+                    absent("S?", "n"),
+                ),
+                same(
+                    said(
+                        "type S = { xs: List<int> }\nfn f(n: int) -> S? { if n > 0 { S { xs: [n] } } else { null } }\nf(1)?.xs.first() ?? 0",
+                    ),
+                    absent("List<int>?", "first"),
+                ),
+                same(
+                    said(
+                        "type S = { xs: List<int> }\nfn f(n: int) -> S? { if n > 0 { S { xs: [n] } } else { null } }\nf(1)?.xs?.first() ?? 0",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+/// The refusal of the member `name` read off a value of the type `t`, which may be absent.
+fn absent(t: string, name: string) -> string { "`${t}` may be absent, and a value that may be absent has no member `${name}`" }
+
+/// The refusal of the name `n`, which nothing in scope declares.
+fn undefined(n: string) -> string { "`${n}` is not defined — nothing in scope declares it, and no `use` brings it" }
+
+spec "a module's `let`" {
+    then "read by a const or a named instance beside it is refused" {
+        all_of(
+            [
+                same(said("let size = 8\nconst K = size + 1\nK + size"), undefined("size")),
+                same(
+                    said("component box { n: int = 0 }\nlet size = 8\nbox b { n: size }\nb.n"),
+                    undefined("size"),
+                ),
+            ],
+        )
+    }
+    then "read by an instance no name is given, or by a body's own const, is held" {
+        all_of(
+            [
+                same(
+                    said("component box { n: int = 0 }\nlet size = 8\nlet b = box { n: size }\nb.n"),
+                    "",
+                ),
+                same(
+                    said("fn f() -> int {\n    let size = 8\n    const K = size + 1\n    K\n}\nf()"),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a `dyn` type" {
+    then "is over a trait, and over a type of its own is refused" {
+        all_of(
+            [
+                same(
+                    said("type P = { x: int }\nlet d: dyn P = P { x: 1 }\n2"),
+                    "`dyn P` boxes any type of a trait, and `P` is no trait",
+                ),
+                same(
+                    said(
+                        "trait Show { fn show() -> int }\ntype P = { x: int }\nimpl Show for P { fn show() -> int { self.x } }\nlet d: dyn Show = P { x: 1 }\nd.show()",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a member of a `dyn` value" {
+    then "is one its trait declares, and any other is refused" {
+        all_of(
+            [
+                same(
+                    said(
+                        "trait Show { fn show() -> int }\ntype P = { x: int }\nimpl Show for P { fn show() -> int { self.x } }\nlet d: dyn Show = P { x: 1 }\nd.volume()",
+                    ),
+                    "`dyn Show` has no member `volume`",
+                ),
+                same(
+                    said(
+                        "trait Show { fn show() -> int }\ntype P = { x: int }\nimpl Show for P { fn show() -> int { self.x } }\nlet d: dyn Show = P { x: 1 }\nd.show()",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a spread in a record's fields" {
+    then "brings no field the record gives itself" {
+        same(
+            said("type A = { x: int }\ntype P = { ..A, x: bool }\n1"),
+            "`P` gives the field `x` twice — a record's fields stand once",
+        )
+    }
+    then "brings each of its record's fields once" {
+        same(
+            said("type A = { x: int }\ntype P = { ..A, y: bool }\nlet p = P { x: 1, y: true }\np.x"),
+            "",
+        )
+    }
+}
+
+spec "a type parameter a trait bounds" {
+    let base = "trait Named {\n    static fn made(n: int) -> Self\n    fn n() -> int\n}\ntype P = { v: int }\nimpl Named for P {\n    static fn made(n: int) -> P { P { v: n } }\n    fn n() -> int { self.v }\n}\n"
+    then "is read by the statics its trait declares" {
+        same(said("${base}fn f<T: Named>(x: T) -> int { T.made(x.n()).n() }\nf(P { v: 3 })"), "")
+    }
+}
+
+spec "a literal nothing says the type of" {
+    then "is refused as a statement of its own and beside another" {
+        all_of([same(said("[]"), UNTOLD), same(said("enum T { A, B }\n.A == .A"), UNTOLD)])
+    }
+    then "is held where a seat or its other side says it" {
+        all_of(
+            [
+                same(said("let xs: List<int> = []\nxs"), ""),
+                same(said("enum T { A, B }\nlet t = T.A\nt == .B"), ""),
+            ],
+        )
+    }
+}
+
+const UNTOLD: string = "a value's type is learned from what it is, what it fills or what reads it, and nothing here says this one's"

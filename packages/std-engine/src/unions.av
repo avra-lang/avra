@@ -65,6 +65,37 @@ impl EngineUnionRows {
     }
 }
 
+/// Rows as they stand in chunks, one after another, by what tells each from the next: the words of its key's hash, and one
+/// mixed of all else it says, by which those of one key's word are ordered.
+type EngineUnionTold = { highs: List<int>, lows: List<int>, mixed: List<int> }
+
+impl EngineUnionTold {
+    fn named_at(i: int) -> EngineHash { hash_of_words(self.highs[i], self.lows[i]) }
+
+    /// Whether its `i`th row stands before the `j`th of `other`: one past the last stands after every other.
+    fn before(i: int, other: EngineUnionTold, j: int) -> bool {
+        if i == self.highs.length { return false }
+        if j == other.highs.length { return true }
+        self.highs[i] < other.highs[j] || self.highs[i] == other.highs[j] && self.mixed[i] < other.mixed[j]
+    }
+
+    /// The hash of the key of each row one of the two holds alone, one there answering for one here: one pass over both.
+    fn moved(other: EngineUnionTold) -> List<EngineHash> {
+        mut out: List<EngineHash> = []
+        mut i = 0
+        mut j = 0
+        while i < self.highs.length || j < other.highs.length {
+            let mine = self.before(i, other, j)
+            let theirs = other.before(j, self, i)
+            if mine { out.push(self.named_at(i)) }
+            if theirs { out.push(other.named_at(j)) }
+            if !theirs { i = i + 1 }
+            if !mine { j = j + 1 }
+        }
+        out
+    }
+}
+
 /// The chunks of a union, in columns: the word each follows, the first the least there is, and its blob.
 @Encoded
 type EngineUnionChunks = { afters: List<int>, highs: List<int>, lows: List<int> }
@@ -109,12 +140,12 @@ fn united_at(root: Result<EngineView, EngineBroken>) -> Result<EngineUnited, Eng
 }
 
 impl EngineUnited {
+    /// The blob of its `i`th chunk.
+    fn rows_at(i: int) -> EngineHash { hash_of_words(self.highs.at(i), self.lows.at(i)) }
+
     fn chunk_at(i: int) -> EngineChunk {
         let after = self.afters.at(i)
-        EngineChunk {
-            after: if after == FIRST_WORD { null } else { after },
-            rows: hash_of_words(self.highs.at(i), self.lows.at(i)),
-        }
+        EngineChunk { after: if after == FIRST_WORD { null } else { after }, rows: self.rows_at(i) }
     }
 
     fn chunks() -> List<EngineChunk> { [self.chunk_at(i) for i in 0..self.afters.length] }
@@ -167,17 +198,37 @@ impl Engine {
     /// The rows of the chunk `h`; none where the store lost it.
     fn union_rows(h: EngineHash) -> List<EngineUnionRow>? { EngineUnionRows.from_saved(self.store.blob(h)?)?.rows() }
 
+    /// The rows of the chunks `chunks`, by what tells them apart; none where the store lost one.
+    fn union_told(chunks: List<EngineHash>) -> EngineUnionTold? {
+        mut told = EngineUnionTold { highs: [], lows: [], mixed: [] }
+        for h in chunks {
+            let laid? = self.laid_whole(h) else { return null }
+            let highs = column(EngineUnionRows.highs_node(laid)).ok()?
+            let lows = column(EngineUnionRows.lows_node(laid)).ok()?
+            let part_lows = column(EngineUnionRows.part_lows_node(laid)).ok()?
+            let tells = column(EngineUnionRows.tells_node(laid)).ok()?
+            for i in 0..highs.length {
+                told.highs.push(highs.at(i))
+                told.lows.push(lows.at(i))
+                told.mixed.push(lows.at(i) ^ part_lows.at(i) ^ tells.at(i))
+            }
+        }
+        told
+    }
+
     /// What `u` holds under the key hashed `named`; none where the store lost the chunk it falls in.
     fn united_found(u: EngineUnited, named: EngineHash) -> EngineUnionFound? {
         if u.afters.length == 0 { return EngineUnionFound { saw: ABSENT_PART, parts: [] } }
-        let laid? = self.laid_whole(u.chunk_at([u.afters.first(named.high) - 1, 0].max()!).rows) else { return null }
+        let past = u.afters.first(named.high)
+        let laid? = self.laid_whole(u.rows_at(if past == 0 { 0 } else { past - 1 })) else { return null }
         let highs = column(EngineUnionRows.highs_node(laid)).ok()?
+        mut i = highs.first(named.high)
+        if i == highs.length || highs.at(i) != named.high { return EngineUnionFound { saw: ABSENT_PART, parts: [] } }
         let lows = column(EngineUnionRows.lows_node(laid)).ok()?
         let part_highs = column(EngineUnionRows.part_highs_node(laid)).ok()?
         let part_lows = column(EngineUnionRows.part_lows_node(laid)).ok()?
         let tells = column(EngineUnionRows.tells_node(laid)).ok()?
         mut found: List<EngineUnionHeld> = []
-        mut i = highs.first(named.high)
         while i < highs.length && highs.at(i) == named.high {
             if lows.at(i) == named.low {
                 let at? = u.parts.place_of(hash_of_words(part_highs.at(i), part_lows.at(i))) else { return null }
@@ -208,19 +259,15 @@ impl Engine {
     /// The hash of each key that `now` holds otherwise than `was`: of the rows in chunks one of the two has alone. None where the
     /// store lost one, or parts both hold stand in another order, which any key two of them hold may tell.
     fn united_moved(was: EngineUnited, now: EngineUnited) -> List<EngineHash>? {
-        let parts = between(was.listed()?, now.listed()?, (p) -> p.named)
-        let left = parts.gone.map(it.named)
-        let came = parts.come.map(it.named)
-        if left.filter((p) -> came.contains(p)) != came.filter((p) -> left.contains(p)) { return null }
-        let before = was.chunks().map(it.rows)
-        let after = now.chunks().map(it.rows)
-        let gone = less(before, after, (h) -> h)
-        let come = less(after, before, (h) -> h)
-        mut were: List<EngineUnionRow> = []
-        for h in gone { were.extend(self.union_rows(h)?) }
-        mut are: List<EngineUnionRow> = []
-        for h in come { are.extend(self.union_rows(h)?) }
-        less(were, are, (r) -> r.key()).concat(less(are, were, (r) -> r.key())).map(it.named)
+        if !was.parts.holds_as(now.parts) {
+            let parts = between(was.listed()?, now.listed()?, (p) -> p.named)
+            let left = parts.gone.map(it.named)
+            let came = parts.come.map(it.named)
+            if left.filter((p) -> came.contains(p)) != came.filter((p) -> left.contains(p)) { return null }
+        }
+        let before = [was.rows_at(i) for i in 0..was.afters.length]
+        let after = [now.rows_at(i) for i in 0..now.afters.length]
+        (self.union_told(less(before, after, (h) -> h))?).moved(self.union_told(less(after, before, (h) -> h))?)
     }
 
     /// What the union being worked out answered last, whatever moved since; none where it never did, or the store lost it.

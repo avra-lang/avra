@@ -11,15 +11,22 @@ use avra.{
 }
 use grammar.stated.{LOOP_ROLE}
 use feature.{CLOSES_ROLE}
-use features.select.voices.{binds_nothing, catchall_last, counts_nothing, spent_list, unended}
+use features.select.voices.{
+    binds_nothing,
+    catchall_last,
+    counts_nothing,
+    only_catchall,
+    spent_list,
+    two_catchalls,
+    unended,
+    unwaitable,
+}
+use features.select.waits.{AvraLayers as WaitsLayers, ENDED, ended_head}
 use items.{AvraVoice, avra_lowering}
 use laws.{AvraFault, AvraTelling, law}
 use layouts.{LIST}
 use lowers.{enclosing, played}
 use types.{AvraTypedFile, OWNS, SUPPLY}
-
-/// The verb a supply says it ended by.
-const ENDED: string = "ended"
 
 /// The place a head reads: the node of the name it starts at, and the names it steps through, the first name first.
 type AvraHeadRead = { root: int, names: List<string> }
@@ -41,6 +48,15 @@ fn caught_early(t: AvraTypedFile, e: int) -> List<AvraFault> {
     if others.length == 1 && others[0] < all.length - 1 { [fault(all[others[0]].at, catchall_last())] } else { [] }
 }
 
+/// The `select` at `e` of `t`, with more than one catch-all, or none but one.
+@law(parse_avra_rule_id_select_)
+fn caught_only(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let all = arms(t, e)
+    let others = all.filter(catches_all).length
+    if others > 1 { return [AvraFault { at: e, voice: two_catchalls() }] }
+    if others == 1 && all.length == 1 { [AvraFault { at: e, voice: only_catchall() }] } else { [] }
+}
+
 /// The `select` at `e` of `t`, an arm of which binds what is not handed over, or counts what is no list.
 @law(parse_avra_rule_id_select_)
 fn binds_unhanded(t: AvraTypedFile, e: int) -> List<AvraFault> { waiting(t, e).flat_map((a) -> t.binder_faults(a)) }
@@ -56,7 +72,20 @@ fn waits_past_end(t: AvraTypedFile, e: int) -> List<AvraFault> {
     if waits.length < arms(t, e).length { [] } else { t.end_faults(waits) }
 }
 
+/// The `select` at `e` of `t`, an arm of which waits on what is never ready.
+@law(parse_avra_rule_id_select_)
+fn waits_on_nothing(t: AvraTypedFile, e: int) -> List<AvraFault> { [f! for a in waiting(t, e) for f in [t.unready_fault(a)] if f != null] }
+
 impl AvraTypedFile {
+    /// Why nothing the head of the arm `a` is is ever ready; none where the head's type is not known.
+    fn unready_fault(a: AvraSel_arm) -> AvraFault? {
+        let head? = a.head() else { return null }
+        let ended = ended_head(self.meant.tree, head.at)
+        let ty = self.typed.type_at(ended?.subject ?? head.at)
+        if ty.head() == null || ty.refused() || self.seen.waits_of(ty, ended != null) != null { return null }
+        AvraFault { at: head.at, voice: unwaitable(ty), told: AvraTelling.Last }
+    }
+
     /// Each binder of the arm `a` its head hands nothing over for: a value of a task that answers nothing, an index of
     /// what is no list.
     fn binder_faults(a: AvraSel_arm) -> List<AvraFault> {

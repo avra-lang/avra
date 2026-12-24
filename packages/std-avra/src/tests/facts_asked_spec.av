@@ -1,0 +1,128 @@
+// What judges a typed file asks a type one fact at a time: a fn that reads all of a type wears `@whole("why")`, and what
+// judges a file and calls one says why too, so an edit that leaves a fact as it was types nothing again for it. A judge
+// that says why answers for whoever calls it. The package reads its own sources with its own front end.
+use @std.meta.{source}
+use @std.syntax.{SyntaxTree}
+use @std.test.{same}
+use avra.{
+    AvraPrimary,
+    AvraStep,
+    parse_avra_rule_id_annotation,
+    parse_avra_rule_id_impl_,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_step,
+    parsed,
+}
+use items.{read_tree}
+use lowers.{enclosing}
+
+/// The mark of what reads all of a type.
+const MARK: string = "whole"
+
+/// What a file that declares a law or a warning holds: all of it judges.
+@source
+const LAWS: List<string> = ["\n@law(", "\n@warning("]
+
+/// How the verbs of a typed file begin, which judge in whatever file they stand.
+const VERBS: string = "impl AvraTypedFile {"
+
+/// The fns of a text that wear the mark: those called alone, and those called of a value.
+type WholeRead = { alone: List<string>, of_a_value: List<string> }
+
+/// Whether all of the file `text` judges.
+fn declares_law(text: string) -> bool { LAWS.any((l) -> text.contains(l)) }
+
+/// Each fn the file `text` marks that judges nothing itself.
+fn marked_in(text: string) -> WholeRead {
+    if declares_law(text) { return WholeRead { alone: [], of_a_value: [] } }
+    let items = read_tree(parsed(text))
+        .items
+        .filter((i) -> !text.substring(i.span.from, i.span.to).contains(VERBS))
+    WholeRead {
+        alone: [i.face.declared.name ?? "" for i in items if i.face.marks.has(MARK)],
+        of_a_value: [m.name for i in items for m in i.face.members if m.marks.has(MARK)],
+    }
+}
+
+/// Each fn one of the files `texts` marks.
+fn read_whole(texts: List<string>) -> WholeRead {
+    let marked = texts.map(marked_in)
+    WholeRead { alone: marked.flat_map(it.alone), of_a_value: marked.flat_map(it.of_a_value) }
+}
+
+/// Each source file of the package beside its tests, by its path.
+fn sources(dir: string = "src") -> List<string> {
+    package_names(dir)
+        .filter(it != "tests")
+        .flat_map(
+            (n) -> if n.ends_with(".av") { ["${dir}/${n}"] } else if n.contains(".") { [] } else { sources("${dir}/${n}") },
+        )
+}
+
+/// Whether the node `n` of `t` stands in what wears the mark.
+fn answered_for(t: SyntaxTree, n: int) -> bool {
+    enclosing(t, n)
+        .any(
+            (x) -> t
+                .children(x)
+                .any(
+                    (c) -> t.rule_of(c) == parse_avra_rule_id_annotation &&
+                        t.text_of(c).starts_with("@${MARK}("),
+                ),
+        )
+}
+
+/// Whether the node `n` of `t` stands in the verbs of a typed file.
+fn in_verbs(t: SyntaxTree, n: int) -> bool {
+    enclosing(t, n)
+        .any((x) -> t.rule_of(x) == parse_avra_rule_id_impl_ && t.text_of(x).starts_with(VERBS))
+}
+
+/// The fn the node `n` of `t` names that `read` holds: a step's, or one named alone; none for any other node.
+fn whole_named(t: SyntaxTree, n: int, read: WholeRead) -> string? {
+    if t.rule_of(n) == parse_avra_rule_id_step {
+        let word = AvraStep { tree: t, at: n }.named()?.written()
+        return if word != null && read.of_a_value.contains(word!) { word } else { null }
+    }
+    if t.rule_of(n) != parse_avra_rule_id_primary { return null }
+    let word = AvraPrimary { tree: t, at: n }.name()
+    if word != null && read.alone.contains(word!) { word } else { null }
+}
+
+/// Each read of all of a type that what judges in the file `text` makes and gives no reason for, `read` what is marked.
+fn unanswered(text: string, read: WholeRead) -> List<string> {
+    let all = declares_law(text)
+    if !all && !text.contains(VERBS) { return [] }
+    let t = parsed(text)
+    [w! for n in 0..t.count() for w in [whole_named(t, n, read)] if w != null && !answered_for(t, n) && (all || in_verbs(t, n))]
+}
+
+spec "a law asks a type one fact at a time" {
+    then "it reads the package's own marks" {
+        let read = read_whole(sources().map(package_text(it)))
+        same(
+            "${read.of_a_value.contains("laid")} ${read.alone.contains("record_fields")}",
+            "true true",
+        )
+    }
+    then "what reads all of a type is called by a judge of a file only where it says why" {
+        let texts = sources().map(package_text(it))
+        let read = read_whole(texts)
+        same(
+            ["${sources()[i]}: ${w}" for i, text in texts for w in unanswered(text, read)]
+                .join(", "),
+            "",
+        )
+    }
+    then "a read of a layout is found in a law and in a verb of the typed file, and not where a reason stands or beside it" {
+        let read = WholeRead { alone: ["record_fields"], of_a_value: ["laid"] }
+        let law = "\n@law(rule)\nfn broken(t: AvraTypedFile, e: int) -> int { t.seen.laid(e) }"
+        let verb = "\nimpl AvraTypedFile {\n    fn told() -> int { record_fields(self) }\n}"
+        let why = "\n@law(rule)\n@whole(\"every field\")\nfn broken(t: AvraTypedFile, e: int) -> int { t.seen.laid(e) }"
+        let beside = "${verb.replace("record_fields", "told")}\nimpl AvraLaying {\n    fn lowered(e: int) -> int { self.laid(e) }\n}"
+        same(
+            [law, verb, why, beside].map((x) -> unanswered(x, read).join(" ")).join("|"),
+            "laid|record_fields||",
+        )
+    }
+}

@@ -1,9 +1,17 @@
-//! COMPONENTS' TYPING LAWS: an instance's head is written before its block, never set in it by name; and a value is shown
-//! over a place, or the place is handed, never both.
+//! COMPONENTS' TYPING LAWS: an instance's head is written before its block, never set in it by name; a value is shown over a
+//! place, or the place is handed, never both; each child a block writes has a list to stand in; and a repeated instance that
+//! keeps state wears a key.
 use @std.syntax.{SyntaxHead, SyntaxTree}
 use avra.{
+    AvraComp,
+    AvraFor_,
     AvraRecord,
     AvraSettings,
+    parse_avra_rule_id_comp,
+    parse_avra_rule_id_for_,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_keyed,
+    parse_avra_rule_id_list,
     parse_avra_rule_id_led,
     parse_avra_rule_id_led_headed,
     parse_avra_rule_id_record,
@@ -12,9 +20,15 @@ use avra.{
     parse_avra_rule_id_typed_headed,
     parse_avra_rule_id_titled,
 }
+use features.components.children.{body_fault}
 use features.components.types.{AvraLayers as ComponentLayers}
-use features.components.voices.{head_named_setting, shown_over_place}
+use features.components.voices.{head_named_setting, row_unkeyed, shown_over_place, unplaced_child}
+use fields_given.{AvraTypedFile as GivenFile, KEY_FIELD, MAKERS, record_judged, written_as_fn}
+use feature.{CLOSES_ROLE}
+use items.{avra_lowering, avra_shown}
+use lowers.{played, pronoun_of}
 use laws.{AvraFault, AvraTelling, law}
+use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
 
 /// The block at `e` of `t`, which sets by name the head its instance would write before it.
@@ -32,6 +46,76 @@ fn sets_head(t: AvraTypedFile, e: int) -> List<AvraFault> {
     if headed(tree, e) { return [] }
     let seat = set?.word()?.written() ?? filled?.word()?.written() ?? ""
     [AvraFault { at: set?.at ?? filled?.at ?? value.at, voice: head_named_setting(owner.name(), seat, value.written()), told: AvraTelling.Instead }]
+}
+
+/// The instance made at `e` of `t`, each child of whose block stands in no list of its record: those its statements
+/// leave, else the first written alone.
+@law(parse_avra_rule_id_record, parse_avra_rule_id_instance, parse_avra_rule_id_led, parse_avra_rule_id_led_headed, parse_avra_rule_id_typed_headed)
+fn child_unplaced(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let m? = t.making_at(e) else { return [] }
+    let children = t.children_of(m)
+    if children.is_empty() { return [] }
+    let left = children.filter((c) -> c.left && c.slot == null)
+    let astray = if left.is_empty() { [children[i!] for i in [t.lands(m, children).stray] if i != null] } else { left }
+    [AvraFault {
+        at: c.at,
+        voice: unplaced_child(avra_shown(child), avra_shown(m.placing.fields.owner)),
+    } for c in astray for child in [t.typed.type_at(c.at)] if child.head() != null && !child.refused()]
+}
+
+/// The block at `e` of `t`, written as a fn no field of its instance's record takes.
+@law(parse_avra_rule_id_settings)
+fn body_unfilled(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    if !written_as_fn(tree, e) { return [] }
+    let owner? = tree.around(e) else { return [] }
+    let fields? = record_judged(t.seen.laying(), t.typed.type_at(owner)) else { return [] }
+    [f! for f in [body_fault(tree, e, fields)] if f != null]
+}
+
+/// The instance made at `e` of `t`, which each turn of a loop makes again, keeping state and wearing no key.
+@law(parse_avra_rule_id_record, parse_avra_rule_id_instance, parse_avra_rule_id_led, parse_avra_rule_id_led_headed, parse_avra_rule_id_typed_headed)
+fn row_keyless(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let m? = t.making_at(e) else { return [] }
+    let fields = m.placing.fields
+    if !fields.homes.any(it.stated()) || t.given_names(m).contains(KEY_FIELD) || !t.made_again(e) { return [] }
+    [AvraFault { at: e, voice: row_unkeyed(avra_shown(fields.owner)) }]
+}
+
+impl AvraTypedFile {
+    /// Whether a walk around the node `e`, in the closure it stands in, makes it again each turn — and gives it no key: a
+    /// keyed list's row takes the list's.
+    fn made_again(e: int) -> bool {
+        let tree = self.meant.tree
+        mut at = e
+        mut takes_key = false
+        while true {
+            if MAKERS.contains(tree.rule_of(at) ?? -1) { takes_key = takes_key || self.takes_key(at) }
+            let up? = self.around(at) else { return false }
+            if played(tree, avra_lowering(), up, CLOSES_ROLE) ||
+                self.resolved.any(pronoun_of(it) == up) { return false }
+            if tree.rule_of(up) == parse_avra_rule_id_keyed { return !takes_key }
+            if walks(tree, up, at) { return true }
+            at = up
+        }
+        false
+    }
+
+    /// Whether what the node `e` makes has a field a keyed list's row wears its key in.
+    fn takes_key(e: int) -> bool { self.making_at(e)?.placing?.fields?.names?.contains(KEY_FIELD) ?? false }
+}
+
+/// Whether each turn of the walk `up` of `t` runs the node `at` it holds: a `for`'s block, or what a comprehension makes.
+fn walks(t: SyntaxTree, up: int, at: int) -> bool {
+    if t.rule_of(up) == parse_avra_rule_id_for_ { return AvraFor_ { tree: t, at: up }.expr()?.at != at }
+    t.rule_of(up) == parse_avra_rule_id_list &&
+        t.rule_of(at) != parse_avra_rule_id_comp &&
+        t
+            .nodes_in(up)
+            .any(
+                (n) -> t.rule_of(n) == parse_avra_rule_id_comp &&
+                    AvraComp { tree: t, at: n }.source() != null,
+            )
 }
 
 impl AvraTypedFile {

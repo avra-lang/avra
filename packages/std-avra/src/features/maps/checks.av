@@ -1,0 +1,74 @@
+//! MAPS' TYPING LAW: a map, and a set, files by a type of key.
+//!
+//! COST: one read of the type of each map literal and of each call that files, finds or takes out by a key; one climb from
+//! the root of such a call to what binds it, where its keys are refused.
+use @std.meta.{source}
+use avra.{
+    AvraPostfix,
+    parse_avra_rule_id_map,
+    parse_avra_rule_id_param,
+    parse_avra_rule_id_seat,
+    parse_avra_rule_id_step,
+}
+use called.{AvraTypedFile as CalledFile}
+use keyed.{AvraLaying as KeyedLaying}
+use laws.{AvraFault, law}
+use layouts.{MAP}
+use places_written.{AvraTypedFile as PlacesFile}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+use @std.syntax.{SyntaxHead, SyntaxType}
+
+/// The types that file what they hold by a key.
+const KEYED: List<SyntaxHead> = [MAP, SyntaxHead.Named("Set", [])]
+
+/// The verbs of a map and of a set that hash a key.
+@source
+const FILES: List<string> = ["get", "set", "has", "remove", "add"]
+
+/// The map literal at `e` of `t`, its keys no type of key.
+@law(parse_avra_rule_id_map)
+fn literal_unkeyed(t: AvraTypedFile, e: int) -> List<AvraFault> { t.unkeyed_at(e, t.typed.type_at(e)) }
+
+/// The call at `e` of `t` that makes a map or a set, or of a verb of one that hashes a key, its keys no type of key. One
+/// bound here is refused where it was made, so a verb's is said of what a seat hands over.
+@law(parse_avra_rule_id_step)
+fn verb_unkeyed(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let c? = t.called_at(e) else { return [] }
+    let of? = c.receiver else { return [] }
+    let made = KEYED.any(it == of.head())
+    if !made && !FILES.contains(c.name) { return [] }
+    if t.on_type(e) { return if made { t.unkeyed_at(e, t.typed.type_at(e)) } else { [] } }
+    if FILES.contains(c.name) && t.from_seat(e) { t.unkeyed_at(e, of) } else { [] }
+}
+
+impl AvraTypedFile {
+    /// The fault of a map or a set of the type `of`, made or asked at the node `e`, whose keys are no type of key.
+    fn unkeyed_at(e: int, of: SyntaxType) -> List<AvraFault> {
+        let laying = self.seen.laying()
+        let read = laying.seen(of)
+        let head? = read.head() else { return [] }
+        if !KEYED.contains(head) { return [] }
+        let key? = read.args().first() else { return [] }
+        let why? = laying.key_refused(key) else { return [] }
+        [AvraFault { at: e, voice: why }]
+    }
+
+    /// Whether the path the step `e` is on starts at a type's own name.
+    fn on_type(e: int) -> bool {
+        let path? = self.around(e) else { return false }
+        self.reads_a_type(AvraPostfix { tree: self.meant.tree, at: path }.primary())
+    }
+
+    /// Whether the path the step `e` is on starts at a seat of the fn it stands in, or at its `self`.
+    fn from_seat(e: int) -> bool {
+        let tree = self.meant.tree
+        let path? = self.around(e) else { return false }
+        let root = self.path_at(path).root
+        if self.receiver_read(root) { return true }
+        let read? = self.name_read(root) else { return false }
+        if read.signed() { return false }
+        let binder? = self.around(read.definition) else { return false }
+        [parse_avra_rule_id_param, parse_avra_rule_id_seat].any(it == tree.rule_of(binder))
+    }
+}

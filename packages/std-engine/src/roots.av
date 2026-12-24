@@ -1,39 +1,87 @@
 //! WHAT A PROGRAM ASKED ITSELF: each question asked from outside every other, by which revision last. A graph is laid from
 //! each in turn, so the next run, asking alike, finds what it asks by the way it was asked; one no run asked for long is let go.
+//! Every run takes up what the runs before asked and few ask of it, so it is held as it is read, in columns, and no key is made
+//! of it until one is looked for.
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{Engine}
-use @std.engine.hash.{EngineHash}
+use @std.engine.graph.{EngineGraph}
+use @std.engine.hash.{EngineHash, hash_of_words}
 
 /// For how many revisions a question is a root after a run last asked it from outside: a build here goes on by two or three.
 const ROOT_REVISIONS: int = 100
 
-/// The question known as `key`, asked from outside every question, by a run at revision `at` last.
+/// Questions asked from outside every question, in order: each key's words, and the revision of the run that asked it last. One
+/// said twice is as it is said last, where it is said first.
 @Encoded
-export type EngineComeTo = { key: EngineHash, at: int }
+export type EngineOutside = { highs: List<int> = [], lows: List<int> = [], at: List<int> = [] }
 
-/// Each of `roots`, by when it was last asked.
-export fn come_to(roots: Map<EngineHash, int>) -> List<EngineComeTo> { [EngineComeTo { key: k, at: at } for k, at in roots] }
+/// `roots`, each by when it was last asked.
+fn roots_of(roots: Map<EngineHash, int>) -> EngineOutside {
+    EngineOutside {
+        highs: [k.high for k, _at in roots],
+        lows: [k.low for k, _at in roots],
+        at: roots.values(),
+    }
+}
+
+impl EngineOutside {
+    /// This, then `next` over it. One said in both is held twice.
+    fn then(next: EngineOutside) -> EngineOutside {
+        EngineOutside {
+            highs: self.highs.concat(next.highs),
+            lows: self.lows.concat(next.lows),
+            at: self.at.concat(next.at),
+        }
+    }
+
+    /// Each of them once.
+    fn each_once() -> EngineOutside { roots_of(self.among((_k) -> true)) }
+
+    /// Those of them `wanted`, by when each was last asked.
+    fn among(wanted: fn(EngineHash) -> bool) -> Map<EngineHash, int> {
+        mut found: Map<EngineHash, int> = {}
+        for i, at in self.at {
+            let key = hash_of_words(self.highs[i], self.lows[i])
+            if wanted(key) { found.set(key, at) }
+        }
+        found
+    }
+}
+
+/// When a question a run at `revision` asks is said to be asked last, one said so `last`: said anew only once half of what keeps
+/// it a root went by.
+fn asked_at(last: int?, revision: int) -> int {
+    if last != null && last! + ROOT_REVISIONS / 2 > revision { last! } else { revision }
+}
 
 impl EngineGraph {
     /// What was asked from outside every question, in order: by this run, at `revision`, then by those before it and not by it.
-    /// One no run asked for `ROOT_REVISIONS` is no root any more, and one
-    /// asked again is said anew only once half of that went by.
-    fn roots(revision: int) -> Map<EngineHash, int> {
+    /// One no run asked for `ROOT_REVISIONS` is no root any more.
+    fn roots(revision: int) -> EngineOutside {
         let now = self.owed.outside.get()
-        let before = self.owed.outside_before.get()
+        let before = self.owed.outside_before.get().among((_k) -> true)
         mut roots: Map<EngineHash, int> = {}
-        for k in now.keys() {
-            let last = before.get(k) ?? revision - ROOT_REVISIONS
-            roots.set(k, if last + ROOT_REVISIONS / 2 > revision { last } else { revision })
-        }
+        for k in now.keys() { roots.set(k, asked_at(before.get(k), revision)) }
         for k, at in before { if !now.has(k) && at + ROOT_REVISIONS > revision { roots.set(k, at) } }
-        roots
+        roots_of(roots)
     }
 
     /// Those of them the frontier taken up does not say as they are.
-    fn roots_moved(revision: int) -> List<EngineComeTo> {
-        let before = self.owed.outside_before.get()
-        come_to(self.roots(revision).filter((r) -> before.get(r.key) != r.value))
+    fn roots_moved(revision: int) -> EngineOutside {
+        let now = self.owed.outside.get()
+        let before = self.owed.outside_before.get().among((k) -> now.has(k))
+        mut moved: Map<EngineHash, int> = {}
+        for k in now.keys() {
+            let at = asked_at(before.get(k), revision)
+            if at != before.get(k) { moved.set(k, at) }
+        }
+        roots_of(moved)
+    }
+
+    /// Where each question asked from outside stands, among `held`, in the order they were asked.
+    fn from_outside(held: EnginePlaces, revision: int) -> List<int> {
+        let roots = self.roots(revision)
+        [p! for i, high in roots.highs for p in [self.place_of(hash_of_words(high, roots.lows[i]))] if p != null && held.has(p!)]
     }
 }
 

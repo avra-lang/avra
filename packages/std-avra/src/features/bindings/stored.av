@@ -1,0 +1,59 @@
+//! WHERE AN ASSIGNMENT LANDS: an assignment lands in a place its writer may change — a `mut` or a `state` binding, or along
+//! a path from one.
+//!
+//! COST: one read of the target's root an assignment.
+use avra.{AvraAssign, parse_avra_rule_id_assign}
+use features.bindings.voices.{seat_replaced, unwritable}
+use items.{AvraVoice}
+use laws.{AvraFault, law}
+use lowers.{AvraPrefix}
+use paths.{takes_held}
+use places_written.{AvraTypedFile as PlacesFile}
+use types.{AvraTypedFile}
+
+/// The assignment at `e` of `t`, where its target is no place a write lands.
+@law(parse_avra_rule_id_assign)
+fn target_unwritten(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let a = AvraAssign { tree: t.meant.tree, at: e }
+    if a.set() == null { return [] }
+    let target? = a.expr()?.at else { return [] }
+    let p = t.path_at(target)
+    let fault = if p.steps.is_empty() { t.name_unwritten(target) } else { t.path_unwritten(target, p) }
+    [f! for f in [fault] if f != null]
+}
+
+impl AvraTypedFile {
+    /// Why nothing is stored along the path `p`, the target `target`: none where something may be.
+    fn path_unwritten(target: int, p: AvraPrefix) -> AvraFault? {
+        let r = self.name_read(p.root)
+        let whole = p.steps.all((s) -> takes_held(self.step_of(s)))
+        if whole && r != null && self.held_as(r!) is .Seat && self.catching(p.root, r) == null {
+            return AvraFault { at: target, voice: seat_replaced(self.meant.tree.text_of(p.root)) }
+        }
+        self.write_fault(target, target, p)
+    }
+
+    /// Why nothing is stored in the name `target`: none where something may be, or it is refused where it is read.
+    fn name_unwritten(target: int) -> AvraFault? {
+        let why? = self.name_refused(target) else { return null }
+        AvraFault { at: target, voice: why }
+    }
+
+    /// The refusal of a store in the name `target`, or in what is no name.
+    fn name_refused(target: int) -> AvraVoice? {
+        let r? = self.name_read(target) else { return if self.refused_already(target) { null } else { unwritable() } }
+        let held = self.held_as(r)
+        let by? = self.catching(target, r) else {
+            return match held {
+                .Written or .Unknown -> null,
+                .Seat -> seat_replaced(self.meant.tree.text_of(target)),
+                .Kept -> unwritable(),
+            }
+        }
+        if held is .Unknown { return null }
+        match by {
+            .Deferred(_) -> self.write_refused(target, AvraPrefix { root: target, steps: [] }),
+            .Lambda -> if self.shares_state(r) { null } else { unwritable() },
+        }
+    }
+}

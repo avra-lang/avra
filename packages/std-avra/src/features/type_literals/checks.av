@@ -1,0 +1,91 @@
+//! TYPE LITERALS' TYPING CHECKS: a type literal spells the language's own types, and the values its body binds stand where
+//! a name spells none.
+//!
+//! COST: one walk of the type each literal writes, and one pass over its definition's references for each name in it.
+use @std.syntax.{SyntaxResolved, SyntaxType}
+use avra.{AvraStep, AvraTy, AvraTy_atom, parse_avra_rule_id_step, parse_avra_rule_id_tparam}
+use clashes.{disagree}
+use features.type_literals.lowers.{SPELLED}
+use features.type_literals.voices.{TYPE_LITERAL_UNSPELLED}
+use items.{avra_shown}
+use laws.{AvraFault, law}
+use lowers.{enclosing}
+use members_known.{AvraLayers as KnownLayers}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// The type literal at `e` of `t`, the first part of which that spells no type of the language's own.
+@law(parse_avra_rule_id_step)
+fn spells_no_type(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let s = AvraStep { tree: t.meant.tree, at: e }
+    if s.typed() == null { return [] }
+    let written? = s.ty() else { return [] }
+    let ty? = t.unspelled_in(written) else { return [] }
+    [AvraFault { at: e, voice: TYPE_LITERAL_UNSPELLED.said({"ty": ty}) }]
+}
+
+/// Each name the type literal at `e` of `t` writes for a type already spelled, bound to a value of another type than the one
+/// its receiver spells such a type by.
+@law(parse_avra_rule_id_step)
+fn binds_other(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    if AvraStep { tree: tree, at: e }.typed() == null { return [] }
+    let before? = t.beside(e) else { return [] }
+    let want? = t.spelled_id(t.typed.type_at(before)) else { return [] }
+    let named = t
+        .resolved
+        .filter((r) -> e - tree.size(e) < r.reference.at && r.reference.at <= e && t.binds_a_value(r))
+    [AvraFault {
+        at: r.reference.at,
+        voice: disagree("`${avra_shown(held)}`", "`${avra_shown(want)}`"),
+    } for r in named for held in [t.typed.type_at(r.definition)] if !held.open() && !want.open() && held != want]
+}
+
+impl AvraTypedFile {
+    /// The type of what a value of the type `owner` spells a type already spelled by: what the `Id` of the enum its `interned`
+    /// takes carries.
+    fn spelled_id(owner: SyntaxType) -> SyntaxType? {
+        let head? = owner.head() else { return null }
+        let seat? = self.seen.members_of(head, "interned").first()?.scheme?.ty?.args()?.get(1) else { return null }
+        self.seen.variant_parts(seat.head() ?? head, "Id")?.first()
+    }
+
+    /// The first part of the type written `ty` no value spells, as written; none where each is spelled.
+    fn unspelled_in(ty: AvraTy) -> string? {
+        let atoms = ty.ty_atom()
+        if atoms.length != 1 { return ty.tree.text_of(ty.at) }
+        let a = atoms[0]
+        if a.fnt() != null {
+            return a
+                .fn_seat()
+                .map(it.ty())
+                .concat([a.answer()])
+                .find_map((p) -> if p == null { null } else { self.unspelled_in(p!) })
+        }
+        let written = a.tree.text_of(a.at)
+        let name? = a.name() else { return written }
+        if a.dynamic() != null { return written }
+        let over = a.targs()?.targ() ?? []
+        let known? = SPELLED.get(name) else { return if self.binds_value(a) { null } else { written } }
+        if known.over != over.length || over.any(it.ty() == null) { return written }
+        over.find_map((o) -> self.unspelled_in(o.ty()!))
+    }
+
+    /// Whether the name `a` writes is a value's a scope of this definition binds.
+    fn binds_value(a: AvraTy_atom) -> bool {
+        let tree = self.meant.tree
+        let read? = self
+            .resolved
+            .find((r) -> a.at - tree.size(a.at) < r.reference.at && r.reference.at <= a.at) else { return false }
+        self.binds_a_value(read)
+    }
+
+    /// Whether what the reference `r` reads is bound here, and by no type parameter.
+    fn binds_a_value(r: SyntaxResolved) -> bool {
+        let tree = self.meant.tree
+        r.definition >= 0 &&
+            !enclosing(tree, r.definition)
+                .take(2)
+                .any((n) -> tree.rule_of(n) == parse_avra_rule_id_tparam)
+    }
+}

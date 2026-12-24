@@ -2,30 +2,14 @@
 //! can fail — one answering a `Result`.
 //!
 //! COST: one read of the type of each deferred body and of the body around it.
-use @std.syntax.{FN, SyntaxTree, SyntaxType, void_type}
-use avra.{
-    AvraControl,
-    AvraFn_,
-    AvraStep,
-    parse_avra_rule_id_control,
-    parse_avra_rule_id_fn_,
-    parse_avra_rule_id_step,
-}
+use @std.syntax.{SyntaxTree}
+use avra.{AvraControl, AvraStep, parse_avra_rule_id_control, parse_avra_rule_id_step}
+use bodies.{AvraTypedFile as BodiesTyped}
 use features.defers.voices.{defer_inert, defer_unheard, errdefer_unfailing}
-use feature.{ANSWERS_ROLE}
-use items.{AvraVoice, avra_lowering}
+use items.{AvraVoice}
 use laws.{AvraFault, law}
 use layouts.{RESULT_HEAD}
-use lowers.{enclosing, played}
-use tasks_held.{TASK}
 use types.{AvraTypedFile}
-
-/// What stands around a deferred body: a body answering a type, one whose answer is not known, or nothing.
-enum AvraDeferredIn {
-    Answering(ty: SyntaxType)
-    Unknown
-    Nothing
-}
 
 /// The `defer` or `errdefer` at `e` of `t`, where it names no work, loses a failure, or waits on one that cannot come: one
 /// law said of each.
@@ -44,26 +28,11 @@ impl AvraTypedFile {
         let answer = self.typed.type_at(work)
         if answer.head() == RESULT_HEAD { return defer_unheard(word, answer) }
         if c.failing() == null { return null }
-        match self.deferred_in(c.at) {
-            .Answering(t) -> if t.head() == RESULT_HEAD { null } else { errdefer_unfailing(t) },
+        match self.answering(c.at) {
+            .Of(t) -> if t.head() == RESULT_HEAD { null } else { errdefer_unfailing(t) },
             .Nothing -> errdefer_unfailing(null),
             .Unknown -> null,
         }
-    }
-
-    /// What stands around the node `e`: the nearest body that answers — a fn's by the type it writes, a lambda's by the
-    /// one its type settled.
-    fn deferred_in(e: int) -> AvraDeferredIn {
-        let tree = self.meant.tree
-        let l = avra_lowering()
-        let body? = enclosing(tree, e).find((n) -> played(tree, l, n, ANSWERS_ROLE)) else { return AvraDeferredIn.Nothing }
-        let made = self.typed.type_at(body)
-        if made.head() == FN { return if made.args().last()!.is_param() { AvraDeferredIn.Unknown } else { AvraDeferredIn.Answering(made.args().last()!) } }
-        if made.head() == TASK { return AvraDeferredIn.Answering(made.args()[0]) }
-        if tree.rule_of(body) != parse_avra_rule_id_fn_ { return AvraDeferredIn.Unknown }
-        let written = AvraFn_ { tree: tree, at: body }.ty()
-        AvraDeferredIn
-            .Answering(if written == null { void_type() } else { self.typed.type_at(written!.at) })
     }
 }
 

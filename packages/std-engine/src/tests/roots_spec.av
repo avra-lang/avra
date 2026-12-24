@@ -1,0 +1,116 @@
+// What a program asked itself, told by a frontier's links: a key two links say is one root, asked last when the later says and
+// standing where the earlier does, whether the links lie apart or were made one.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.frontier.{frontier_named}
+use @std.engine.hash.{EngineHash}
+use @std.engine.ran.{code_print}
+use @std.engine.roots.{EngineOutside, ROOT_REVISIONS, roots_of}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+
+@Encoded
+type RootWord = { word: string }
+
+fn root_ask(query: string, name: string) -> EngineAsk { EngineQuestion { query: query, arguments: name.bytes() }.keyed() }
+
+/// A word set from outside, and a question that reads it.
+fn root_definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "root word",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> RootWord { word: "" }.saved(),
+        },
+        EngineDefinition {
+            query: "root",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, a) -> e.asked(root_ask("root word", a.text_lossy())),
+        },
+    ]
+}
+
+/// Those of `names` that `told` says were asked, in its order, each by when last.
+fn roots_said(told: EngineOutside, names: List<string>) -> string {
+    let keys = names.map(root_ask("root", it).key)
+    ["${names[keys.index_of(k)]} ${at}" for k, at in told.among((k) -> keys.contains(k))].join(", ")
+}
+
+/// `names`, each asked last by the revision beside it.
+fn roots_at(names: Map<string, int>) -> EngineOutside {
+    mut roots: Map<EngineHash, int> = {}
+    for n, at in names { roots.set(root_ask("root", n).key, at) }
+    roots_of(roots)
+}
+
+/// Runs over one store: the first asks a, b, c and three hundred more, each of the `more` after it b alone, its word another.
+fn store_after(more: int) -> EngineMemoryStore {
+    let store = memory_store()
+    for i in 0..more + 1 {
+        let e = Engine.opened(store, root_definitions())
+        e.resumed("w")
+        e.set(root_ask("root word", "b"), RootWord { word: "${i}" }.saved())
+        let first = ["a", "b", "c"].concat(["${n}" for n in 0..300])
+        for n in if i == 0 { first } else { ["b"] } { let _ = e.asked(root_ask("root", n)) }
+        e.kept_frontier("w")
+    }
+    store
+}
+
+/// How often `told` says b was asked.
+fn times_said(told: EngineOutside) -> int {
+    let b = root_ask("root", "b").key
+    [i for i, h in told.highs if h == b.high && told.lows[i] == b.low].length
+}
+
+/// What the frontier kept last by the runs of `store_after` says was asked, how often it says b, and what the next run lays
+/// its graph from.
+fn roots_after(more: int) -> string {
+    let e = Engine.opened(store_after(more), root_definitions())
+    let from = e.begun_at(frontier_named("w", null), null)!
+    let told = e.taken_whole(from)!.outside
+    e.resumed("w")
+    "${roots_said(told, ["a", "b", "c"])}; b ${times_said(told)} times; ${roots_said(e.graph.get().roots(e.revision.get()), ["a", "b", "c"])}"
+}
+
+spec "what a program asked itself" {
+    then "is one root where two links say it, asked last when the later says, where the earlier says it" {
+        let was = roots_at({"a": 1, "b": 1, "c": 1})
+        let next = roots_at({"d": 60, "b": 60})
+        same(roots_said(was.then(next), ["a", "b", "c", "d"]), "a 1, b 60, c 1, d 60")
+    }
+    then "is that however the links are joined" {
+        let links = [roots_at({"a": 1, "b": 1}), roots_at({"b": 60}), roots_at({"c": 70, "b": 120})]
+        let names = ["a", "b", "c"]
+        let joined = [
+            links[0].then(links[1].then(links[2])),
+            links[0].then(links[1]).then(links[2]),
+        ]
+        same(joined.map(roots_said(it, names)).join("; "), "a 1, b 120, c 70; a 1, b 120, c 70")
+    }
+    then "is said once by the run that asked it" {
+        same(roots_after(0), "a 2, b 2, c 2; b 1 times; a 2, b 2, c 2")
+    }
+    then "stands as it was asked while less than that went by" { same(roots_after(20), roots_after(0)) }
+    then "is told as asked anew after it, and those no run asked stand beside it" {
+        same(roots_after(40), "a 2, b 52, c 2; b 2 times; a 2, b 52, c 2")
+    }
+    then "is said once where the chain is kept whole" {
+        let e = Engine.opened(store_after(40), root_definitions())
+        let taken = e.taken_whole(e.begun_at(frontier_named("w", null), null)!)!
+        let whole = e.taken_whole(e.taken_kept(taken))!.outside
+        same(
+            "${times_said(taken.outside)}, ${times_said(whole)}; ${roots_said(whole, ["a", "b", "c"])}",
+            "2, 1; a 2, b 52, c 2",
+        )
+    }
+    then "is no root once no run asked for as long as keeps one, and is said twice at most however many runs ask it" {
+        same(
+            [roots_after(n) for n in [ROOT_REVISIONS / 2, ROOT_REVISIONS + 10]].join("\n"),
+            "a 2, b 102, c 2; b 2 times; b 102\na 2, b 202, c 2; b 2 times; b 202",
+        )
+    }
+}

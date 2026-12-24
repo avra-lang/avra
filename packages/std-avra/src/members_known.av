@@ -2,11 +2,12 @@
 //! members are known whole — each read through the records it spreads (`..S`), as `members_of` reads a member, so a record
 //! is whole only where every record it spreads is whole, and its names are its own and theirs.
 //!
-//! COST: `open_names` reads every member of a type, so it is asked only for a voice, where a read is refused.
+//! COST: `open_names` and `variant_names` read all of a type, so they are asked only for a voice, where a read is refused.
+use @std.engine.marks.{whole}
 use @std.syntax.{SyntaxHead, SyntaxTree, SyntaxType, UNION}
 use avra.{parse_avra_rule_id_assign, parse_avra_rule_id_init, parse_avra_rule_id_member, parse_avra_rule_id_postfix}
 use items.{AvraTypeMember, AvraVoice, LISTED}
-use layouts.{DYN_HEAD, avra_answer, avra_spread_of, avra_unmarked, avra_walked}
+use layouts.{DYN_HEAD, avra_answer, avra_payloads, avra_spread_of, avra_unmarked, avra_walked}
 use types.{AvraLayers, SHAPE_READ}
 
 export impl AvraLayers {
@@ -16,6 +17,7 @@ export impl AvraLayers {
 
     /// The names of the fields and properties of the type `t`, its own then those of each record it spreads, inside the
     /// records `beneath`.
+    @whole("the names of a record are every field's")
     fn property_names(t: SyntaxHead, beneath: List<SyntaxHead>) -> List<string> {
         if beneath.contains(t) { return [] }
         let all = self.properties_of(t)
@@ -28,6 +30,7 @@ export impl AvraLayers {
     /// `off_name`, an enum's variants and the statics; off a value, its fields and its methods, the methods first where
     /// the read is `called` — then those of the shape a named type stands over, none of the named types `beneath` again.
     /// A `dyn` is read by its trait's, a union by its members'.
+    @whole("a refusal lists every member it could have named")
     fn open_names(
         t: SyntaxType,
         off_name: bool = false,
@@ -77,10 +80,27 @@ export impl AvraLayers {
     }
 
     /// The names of the variants of the type `t`, in order; none where it is no enum.
+    @whole("a refusal lists every variant it could have named")
     fn variant_names(t: SyntaxHead) -> List<string> {
         let laid? = self.laid(t) else { return [] }
         match laid { .Enum(_, _, names) -> names, .Record(_, _, _, _) -> [] }
     }
+
+    /// Whether the type `t` is laid out as an enum.
+    fn lays_enum(t: SyntaxHead) -> bool { self.any(t, it.lays) && !self.lays_record(t) }
+
+    /// The variant `name` of the type `t`, asked by that name alone: none where it is no enum, or has none of that name. One
+    /// that carries nothing is a property.
+    fn variant_named(t: SyntaxHead, name: string) -> AvraTypeMember? { if self.lays_enum(t) { self.members_of(t, name).find(!it.impl_fn && !it.verb) } else { null } }
+
+    /// What the variant `name` of the type `t` carries, asked by that name alone: none where it has no such variant.
+    fn variant_parts(t: SyntaxHead, name: string) -> List<SyntaxType>? {
+        let v? = self.variant_named(t, name) else { return null }
+        avra_payloads(v.scheme.ty)
+    }
+
+    /// Whether `name` is a variant of the language's own type `t`: the fn its prelude marks one.
+    fn marks_variant(t: SyntaxHead, name: string) -> bool { self.members_of(t, name).any(it.marks.has(VARIANT_MARK)) }
 
     /// Whether the members of the type `t` are known whole: the nearest layer that knows it whole is nearer than any that
     /// hides it, no torn file has an impl of it, and each record it spreads is known whole — inside the records `beneath`,

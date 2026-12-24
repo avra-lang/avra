@@ -11,7 +11,6 @@
 use @std.syntax.{
     FN,
     NULLABLE,
-    SPREAD,
     SyntaxHead,
     head_named,
     lift,
@@ -22,10 +21,7 @@ use @std.syntax.{
     void_type,
     VOID,
     SyntaxLift,
-    SyntaxLowering,
     SyntaxMeant,
-    SyntaxNear,
-    SyntaxMismatch,
     SyntaxResolved,
     SyntaxTree,
     SyntaxTyped,
@@ -33,7 +29,6 @@ use @std.syntax.{
     SyntaxMember,
     SyntaxRow,
     SyntaxShapeOf,
-    SyntaxSpan,
     SyntaxType,
     SyntaxTypeFacts,
 }
@@ -41,7 +36,6 @@ use avra.{AVRA, meant_of, avra_sugars, parsed}
 use features.block.marks.{MUST_USE}
 use features.trailing_block.checks.{typed_bare_trails}
 use features.closures.checks.{called_said}
-use features.closures.voices.{unwritable_seat}
 use features.externs.resources.{AvraResource, resource_of}
 use features.absence.checks.{maybe_absent_said}
 use features.loops.checks.{unfit_said}
@@ -103,7 +97,7 @@ use layer_index.{
     torn_heads,
     words_from,
 }
-use laws.{AvraFault, AvraTypedFile as JudgedFile, avra_laws, avra_warnings}
+use laws.{AvraFault, AvraOwed, AvraTypedFile as JudgedFile, avra_laws, avra_warnings}
 use features.consts.const_patterns.{const_patterns}
 use features.components.declared.{heads_beside}
 use features.components.types.{AvraLayers as ComponentLayers, GATHERING, HEAD_SEAT, gathered_functions, headless_said}
@@ -114,21 +108,24 @@ use features.collected.expand.{
     gathered_types,
     gathered_variants,
 }
-use names.{AVRA_SCOPING, avra_resolved, language_params}
+use names.{AVRA_SCOPING, OWNED, avra_resolved, language_params}
 use own_names.{named_as_values, owner_read, signed_in, unwritten_in}
+use standing.{AvraNodesStanding, nodes_standing}
+use called.{AvraCallRead}
+use clashes.{clash}
+use fields_given.{AvraMaking}
+use features.absence.voices.{uncaught_type, unpassing, untried_type}
 use features.select.voices.{SELECT_UNWAITED}
 use layouts.{
+    AvraLaidReads,
     DYN_HEAD,
-    LANGUAGE_TYPES,
     MARKS,
-    RESULT_HEAD,
     SHOWN,
     WALKABLE,
     WIDTHS,
     avra_payloads,
     heads_alone,
     avra_spread_of,
-    SPREAD_FIELDS,
 }
 
 /// What a value lifts into where a seat wants it: a `T` answers a `Result<T, E>` as its `Ok`, and anything fills a seat
@@ -479,6 +476,8 @@ export type AvraLayers = {
     filled: fn(int, SyntaxHead) -> List<SyntaxHead>,
     laid_named: fn(int, string) -> List<SyntaxHead>,
     marked: fn(int, string) -> List<SyntaxHead>,
+    /// What is answered of a declared type one part at a time, so what reads a fact of it rests on that fact alone.
+    reads: AvraLaidReads = AvraLaidReads {},
     /// What the layers walked so far declare of a head, nearest first, kept for this stack alone.
     walked: Cell<Map<SyntaxHead, List<AvraTypeEntry>>> = Cell.new({}),
     /// Each layout `laid_in` has settled, kept for this stack alone.
@@ -560,6 +559,7 @@ impl AvraLayers {
             filled: (i, h) -> if i < n { (self.filled)(i, h) } else { (rest.filled)(i - n, h) },
             laid_named: (i, name) -> if i < n { (self.laid_named)(i, name) } else { (rest.laid_named)(i - n, name) },
             marked: (i, m) -> if i < n { (self.marked)(i, m) } else { (rest.marked)(i - n, m) },
+            reads: rest.reads,
         }
     }
 
@@ -600,9 +600,7 @@ impl AvraLayers {
     fn names_type(h: SyntaxHead) -> bool {
         match h {
             .Nullable or .Union or .Fn or .Refused -> true,
-            .Named(name, _home) -> OWN_HEADS.contains(h) ||
-                LANGUAGE_TYPES.has(name) && h == head_named(name) ||
-                self.any(h, (e) -> e.answers() || e.hidden || e.parameter || e.bounded != null),
+            .Named(_, _) -> owned_head(h) || self.any(h, (e) -> e.answers() || e.hidden || e.parameter || e.bounded != null),
             .Bound(_name, _binder) -> self.any(h, (e) -> e.parameter),
         }
     }
@@ -965,11 +963,12 @@ export fn named_after(s: AvraSurface, f: AvraFace, w: AvraWant) -> List<AvraWant
         .map((h) -> wanted_as(s, s.head(h.name()), w.package))
 }
 
-/// Whether the language owns the head `h`: its notation's, or a type of its own, which no package declares.
+/// Whether the language owns the head `h`: its notation's, a type of its own, or a constructor no program can write, none
+/// of which a package declares.
 export fn owned_head(h: SyntaxHead) -> bool {
     match h {
         .Nullable or .Union or .Fn or .Refused -> true,
-        .Named(name, home) -> home.is_empty() && (OWN_HEADS.contains(h) || LANGUAGE_TYPES.has(name)),
+        .Named(name, home) -> home.is_empty() && (OWNED.contains(name) || MARKS.contains(name) || h.unwritable()),
         .Bound(_name, _binder) -> false,
     }
 }
@@ -993,17 +992,6 @@ export fn reads_types(f: AvraFace) -> bool {
         !f.members.is_empty() ||
         !f.params.is_empty()
 }
-
-/// The heads the language owns beside its own types: `Result`, `dyn`, `Self`, a named seat, a defaulted one, a spread, a record's spread fields.
-const OWN_HEADS: List<SyntaxHead> = [
-    RESULT_HEAD,
-    DYN_HEAD,
-    SELF_TYPE,
-    SEAT,
-    DEFAULTED,
-    SPREAD,
-    SPREAD_FIELDS,
-]
 
 /// A name wanted in a package: this one where `package` is absent.
 @Encoded
@@ -1421,33 +1409,6 @@ impl AvraDeclaredTypes {
 
 // ── voices ──
 
-/// A clash, said as the seat of the member that disagreed where one did — each side as a voice speaks it, a part not yet known
-/// never shown.
-fn clash(m: SyntaxMismatch) -> AvraVoice {
-    if m.writes { return unwritable_seat(m.left_said, m.right_said) }
-    if m.member != "" && m.unseated != null { return untaken(m.member, m.unseated!.takes, m.unseated!.value) }
-    if m.absent { perhaps_absent(m.left_said, m.right_said) } else { disagree(m.left_said, m.right_said, m.wraps) }
-}
-
-fn disagree(left: string, right: string, wraps: string = "") -> AvraVoice {
-    AvraVoice {
-        said: "this is ${left}, and ${right} is wanted here — the two cannot be one",
-        help: if wraps.is_empty() { "convert the value to ${right}, or want ${left} here" } else { "say it is one — `${wraps}(…)` — or want ${left} here" },
-    }
-}
-
-/// A clash whose value may be absent: what it is, and how its absence is answered.
-fn perhaps_absent(left: string, right: string) -> AvraVoice {
-    disagree(left, right) with { help: "answer its absence first — `x ?? …`, `x!`, or read it where `if x != null { … }` found it" }
-}
-
-fn untaken(member: string, takes: string, given: string) -> AvraVoice {
-    AvraVoice {
-        said: "`.${member}` takes ${takes} here, and this is ${given}",
-        help: "give `.${member}` a value of ${takes}, or convert the value to one",
-    }
-}
-
 /// Two members told apart by their receivers where those differ, else by their seats.
 fn undecided(name: string, t: string, receivers: List<string>, members: List<string>) -> AvraVoice {
     let one = receivers.all(it == receivers[0]) && members.length == receivers.length
@@ -1499,6 +1460,12 @@ export type AvraTypedFile = {
     binders: AvraBinders = AvraBinders {},
     /// Each reference of the meant tree and the definition it reads.
     resolved: List<SyntaxResolved>,
+    /// How the nodes of the meant tree stand.
+    standing: AvraNodesStanding,
+    /// Each call read so far, by its step.
+    calls: Cell<Map<int, AvraCallRead>> = Cell.new({}),
+    /// Each record's making read so far, by its node.
+    makings: Cell<Map<int, AvraMaking>> = Cell.new({}),
     /// Where the file stands, by the file itself, made or written; none for one read alone.
     home: AvraHome? = null,
 }
@@ -1565,6 +1532,7 @@ export fn typed_under(
         head: head,
         binders: binders,
         resolved: found,
+        standing: nodes_standing(meant.tree, found),
         home: home,
     }
     let once = typed({})
@@ -1636,28 +1604,6 @@ impl AvraScheme {
     fn received(owner: SyntaxHead) -> AvraScheme { self with { ty: made_type(FN, [made_type(owner)].concat(self.ty.args())) } }
 }
 
-/// What is said of a `?` over a type that carries nothing on.
-fn untried_type(t: string) -> AvraVoice {
-    AvraVoice {
-        said: "`?` carries on what a nullable or a `Result` holds, and this is `${t}`",
-        help: "drop the `?` — only a nullable or a `Result` carries on",
-    }
-}
-
-fn uncaught_type(t: string) -> AvraVoice {
-    AvraVoice {
-        said: "`catch` answers what a `Result` holds where it failed, and this is `${t}`",
-        help: "drop the `catch` — only a `Result` fails; a nullable takes `??`",
-    }
-}
-
-fn unpassing(t: string) -> AvraVoice {
-    AvraVoice {
-        said: "`?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `${t}`",
-        help: "answer a `Result` or a nullable, or take the failure here with `catch` or `??`",
-    }
-}
-
 /// The surface `s` with each impl's members read through the trait it fills, where `s` or the files `read` it imports
 /// declare that trait — so every layer holding the impl reads the trait's seats, and the defaults it does not write
 /// as its own members, wherever the trait is declared; and each trait a collected enum implements, by its contract.
@@ -1680,8 +1626,10 @@ export type AvraTypes = {
     seats: List<SyntaxType?>,
     said: List<AvraSaid>,
     offered: List<bool> = [],
-    /// What it warns of, apart from what it refuses: what stops a program reads `said` alone.
+    /// What it warns of, which stops no program: nothing of a file refused, whose types are not known.
     warned: List<AvraSaid> = [],
+    /// What its package has yet to judge: nothing of a file refused.
+    owed: List<AvraOwed> = [],
 }
 
 impl AvraTypedFile {
@@ -1703,20 +1651,18 @@ impl AvraTypedFile {
             .concat([AvraFault { at: v, voice: vacancy() } for v in typed.vacant])
     }
 
-    /// Whether a scope of this file defines the name the node `e` alone reads.
-    fn defines(e: int) -> bool { self.resolved.any((r) -> !r.signed() && e - self.meant.tree.size(e) < r.reference.at && r.reference.at <= e) }
-
     /// This typed file, settled: what its types are, never how they were solved.
     fn settled() -> AvraTypes {
         let count = self.typed.slots.length
-        let said = self.mistyped()
+        let faults = self.broken(avra_laws())
+        let said = self.told(self.unsolved(), faults)
         AvraTypes {
             at: [self.typed.type_at(e) for e in 0..count],
             seats: [self.typed.seat_at(e) for e in 0..count],
             said: said,
             offered: [self.typed.offered.contains(e) for e in 0..count],
-            // the types of what is refused are not known, so nothing is warned of there
             warned: if said.is_empty() { self.warned(avra_warnings()) } else { [] },
+            owed: if said.is_empty() { self.owed(faults) } else { [] },
         }
     }
 
@@ -1756,22 +1702,6 @@ export fn typed_read(
         binders: binders,
         resolved: avra_resolved(file.meant.tree),
     }
-}
-
-/// Where node `e` of `meant` was written in `source`: its own span, reaching back over the node before it where its
-/// lowering in `l` reads that node — a call, standing for the member it calls.
-export fn written_at(
-    source: SyntaxTree,
-    meant: SyntaxMeant,
-    l: SyntaxLowering,
-    near: SyntaxNear,
-    e: int,
-) -> SyntaxSpan? {
-    let own? = source.span_of(meant.origins[e]) else { return null }
-    if !(meant.tree.lowering_at(e, l, near)?.reads_before ?? false) { return own }
-    let before? = near.before_of(e).first() else { return own }
-    let from? = source.span_of(meant.origins[before]) else { return own }
-    SyntaxSpan { from: from.from, to: own.to }
 }
 
 /// A face of a file, and the head its name is read by there.

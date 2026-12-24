@@ -45,61 +45,70 @@ export impl AvraPackage {
     /// The written files a name declared at `home` in this package stands in: the one that keeps it apart, else its module's.
     fn homed_files(home: AvraHome) -> List<AvraSourceFile> { if home.file == null { self.module_files(home.module()) } else { [home.file!] } }
 
-    /// Where each type the files of the part `part` of this package declare stands, by its name — a companion's among
-    /// them, each file read as its marks leave it: a union of what the files of each directory declare.
-    @question
-    @union_by_key(AvraPackage.homes_beside, false)
-    fn homes(part: AvraPart) -> EngineKeyedLists<string, string, AvraHome> { EngineKeyedLists { parts: self.directories(part) } }
-
-    /// Where each type the tests `part` a tool's generators reach declare stands, by its name: read as `files_in` tells them,
-    /// with what is made of them for a tool that reads consts alone.
+    /// Where each name the file `file` declares stands, read as it is written where `written`, else as its marks leave it.
     @question
     @by_key
-    fn homes_of_tests(part: AvraPart) -> Map<string, List<AvraHome>> { homes_by_name(self.files_in([part]).flat_map((f) -> self.homes_in(f, false))) }
+    @whole("the names a directory declares are gathered of its files'")
+    fn homes_in(file: AvraSourceFile, written: bool) -> Map<string, List<AvraHome>> {
+        homes_by_name(
+            homes_declared(
+                (if written { self.surface(file) } else { self.marked(file) }) with { apart: self.apart(file) },
+            ),
+        )
+    }
 
-    /// Each directory the files of the part `part` stand in, below the sources' root.
-    fn directories(part: AvraPart) -> List<string> {
-        self.written_in(part).map((f) -> module_dir(f.path(), self.source_root())).distinct()
+    /// Where each type the files of the part `part` of this package declare stands, by its name — a companion's among
+    /// them, each file read as its marks leave it; the tests a tool's generators reach are read as `files_in` tells
+    /// them, with what is made of them for a tool that reads consts alone.
+    @question
+    @union_by_key(AvraPackage.homes_in, false)
+    fn homes(part: AvraPart) -> EngineKeyedLists<AvraSourceFile, string, AvraHome> {
+        EngineKeyedLists { parts: if part.reached() { self.files_in([part]) } else { self.files_beside(part, false) } }
     }
 
     /// Where each type this package's written files declare stands, by its name: read by one name at a time.
     @question
-    @by_key
-    fn written_homes() -> Map<string, List<AvraHome>> {
-        homes_joined(
-            [self.homes_beside_whole(d, true) for part in [AvraPart.Package, AvraPart.Tests] for d in self.directories(part)],
-        )
+    @union_by_key(AvraPackage.homes_in, true)
+    fn written_homes() -> EngineKeyedLists<AvraSourceFile, string, AvraHome> {
+        EngineKeyedLists { parts: [f for part in [AvraPart.Package, AvraPart.Tests] for f in self.files_beside(part, true)] }
     }
 
-    /// Where each name the files of the directory `dir` declare stands, of its written files alone where `written`.
+    /// Where each name the files of the directory `dir` declare stands, its companions among them.
     @question
-    @by_key
-    @whole("a part's homes are its directories' joined, and an import that names nothing takes every one")
-    fn homes_beside(dir: string, written: bool) -> Map<string, List<AvraHome>> {
+    @union_by_key(AvraPackage.homes_in, false)
+    fn homes_beside(dir: string) -> EngineKeyedLists<AvraSourceFile, string, AvraHome> { EngineKeyedLists { parts: self.read_beside(dir, false) } }
+
+    /// Where each name the written files of the directory `dir` declare stands.
+    @question
+    @union_by_key(AvraPackage.homes_in, true)
+    fn written_beside(dir: string) -> EngineKeyedLists<AvraSourceFile, string, AvraHome> { EngineKeyedLists { parts: self.read_beside(dir, true) } }
+
+    /// Where the name `n` the files of the directory `dir` declare stands, of its written files alone where `written`.
+    fn home_beside(dir: string, written: bool, n: string) -> List<AvraHome> { (if written { self.written_beside_at(dir, n) } else { self.homes_beside_at(dir, n) }) ?? [] }
+
+    /// Each name the files of the directory `dir` declare, of its written files alone where `written`: what an import that
+    /// names nothing takes.
+    @question
+    fn names_beside(dir: string, written: bool) -> List<string> { [n for f in self.read_beside(dir, written) for n in self.homes_in_whole(f, written).keys()].distinct() }
+
+    /// The files of the directory `dir`, below the sources' root, its companions after them but where `written`.
+    fn read_beside(dir: string, written: bool) -> List<AvraSourceFile> {
         let files = self.homed_in(module_in(dir))
-        homes_by_name(
-            (if written { files } else { self.with_companions(files) })
-                .flat_map((f) -> self.homes_in(f, written)),
-        )
+        if written { files } else { self.with_companions(files) }
+    }
+
+    /// Those of each directory the files of the part `part` stand in, one directory after another.
+    fn files_beside(part: AvraPart, written: bool) -> List<AvraSourceFile> {
+        self
+            .written_in(part)
+            .map((f) -> module_dir(f.path(), self.source_root()))
+            .distinct()
+            .flat_map((d) -> self.read_beside(d, written))
     }
 
     /// Where the name `n` of the parts `parts` of this package stands, of its written files alone where `written`: one
     /// answer a name, so a name come or gone beside it moves no file that does not import it.
     fn home_named(parts: List<AvraPart>, written: bool, n: string) -> List<AvraHome> {
-        if written {
-            self.written_homes_at(n) ?? []
-        } else {
-            parts
-                .flat_map(
-                    (part) -> (if part.reached() { self.homes_of_tests_at(part, n) } else { self.homes_at(part, n) }) ?? [],
-                )
-        }
+        if written { self.written_homes_at(n) ?? [] } else { parts.flat_map((part) -> self.homes_at(part, n) ?? []) }
     }
-}
-
-/// `homes`, each where the names of one directory stand, as one.
-fn homes_joined(homes: List<Map<string, List<AvraHome>>>) -> Map<string, List<AvraHome>> {
-    mut out: Map<string, List<AvraHome>> = {}
-    for beside in homes { for n, hs in beside { out.set(n, (out.get(n) ?? []).concat(hs)) } }
-    out
 }

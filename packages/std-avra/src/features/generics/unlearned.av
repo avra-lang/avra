@@ -14,13 +14,18 @@ use avra.{
     AvraPrimary,
     AvraSeated_head,
     AvraTarg,
+    parse_avra_rule_id_binary,
+    parse_avra_rule_id_dotted,
     parse_avra_rule_id_expr,
     parse_avra_rule_id_instance,
     parse_avra_rule_id_led,
     parse_avra_rule_id_led_headed,
     parse_avra_rule_id_fn_,
     parse_avra_rule_id_let_,
+    parse_avra_rule_id_list,
+    parse_avra_rule_id_map,
     parse_avra_rule_id_param,
+    parse_avra_rule_id_plain,
     parse_avra_rule_id_postfix,
     parse_avra_rule_id_primary,
     parse_avra_rule_id_record,
@@ -32,8 +37,9 @@ use avra.{
 use features.generics.voices.{hole_unfilled, undecided_param}
 use items.{AvraCause, AvraVoice}
 use laws.{AvraFault, AvraTelling, law, read_alone}
-use lowers.{enclosing, generic_value, unstatic}
+use lowers.{enclosing, generic_value}
 use members_known.{AvraLayers as KnownLayers}
+use names.{AVRA_SCOPING}
 use types.{AvraTypedFile}
 use voices.{UNLEARNED}
 
@@ -71,7 +77,26 @@ fn bound_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let l = AvraLet_ { tree: t.meant.tree, at: e }
     let value? = l.expr() else { return [] }
     let bound? = l.bound() else { return [] }
-    if t.left_open(t.typed.type_at(bound.at)) && !t.undeclared_call(value.at) { undecided(t, value.at, t.off_static(value.at) ?? UNLEARNED.said({})) } else { [] }
+    if t.left_open(t.typed.type_at(bound.at)) && !t.undeclared_call(value.at) { undecided(t, value.at, UNLEARNED.said({})) } else { [] }
+}
+
+/// The statement at `e` of `t`, a list or a map written with nothing in it, which nothing beside it reads.
+@law(parse_avra_rule_id_plain)
+fn empty_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    mut at = e
+    while tree.nodes_in(at).length == 1 && !tree.flagged(at, AVRA_SCOPING.rules.opaque) { at = tree.nodes_in(at)[0] }
+    let literal = [parse_avra_rule_id_list, parse_avra_rule_id_map]
+        .any((r) -> tree.rule_of(at) == r)
+    if literal && t.left_open(t.typed.type_at(at)) { undecided(t, at, UNLEARNED.said({})) } else { [] }
+}
+
+/// Each side of the operation at `e` of `t` a variant is written alone on, which neither side says the enum of.
+@law(parse_avra_rule_id_binary)
+fn side_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let sides = t.meant.tree.nodes_in(e)
+    if sides.length < 2 { return [] }
+    [f for n in sides if t.dotted_alone(n) && t.left_open(t.typed.type_at(n)) for f in undecided(t, n, UNLEARNED.said({}))]
 }
 
 /// The path at `e` of `t`, a static fn called on its type's bare name, that leaves a parameter of the type undecided.
@@ -113,6 +138,14 @@ impl AvraTypedFile {
         [a for i, a in t.args() if !a.is_param() || (given.get(i) ?? null) == null].any(self.left_open)
     }
 
+    /// Whether the node `e` is a variant written after a dot alone.
+    fn dotted_alone(e: int) -> bool {
+        let tree = self.meant.tree
+        if tree.rule_of(e) == parse_avra_rule_id_dotted { return true }
+        let held = tree.nodes_in(e)
+        held.length == 1 && self.dotted_alone(held[0])
+    }
+
     /// Whether the value `e` calls on a type's name a member nothing this file reads declares: what it answers is not known
     /// here, which is no mistake of the binding's.
     fn undeclared_call(e: int) -> bool {
@@ -121,15 +154,6 @@ impl AvraTypedFile {
         let called? = path.step().first()?.named()?.written() else { return false }
         let head = (self.head)(owner)
         self.seen.names_type(head) && self.seen.members_of(head, called).is_empty()
-    }
-
-    /// Why the value `e` is of no type where it calls a method on its type's name that is no `static fn`; none for any other.
-    fn off_static(e: int) -> AvraVoice? {
-        let path? = path_in(self.meant.tree, e) else { return null }
-        let owner? = path.primary()?.name() else { return null }
-        let called? = path.step().first()?.named()?.written() else { return null }
-        let held = self.seen.members_of((self.head)(owner), called)
-        if held.is_empty() || held.any(it.on_type) { null } else { unstatic(owner, called) }
     }
 }
 

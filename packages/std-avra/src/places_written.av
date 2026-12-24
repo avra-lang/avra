@@ -1,0 +1,334 @@
+//! WHERE A WRITE MAY LAND, AS TYPING READS IT: the path a write takes, how the name it starts at is held, and why none
+//! lands there — for every law that holds a write to a place its writer may change. One reading, so an assignment, a call
+//! of a method that writes its receiver and an argument handed to a seat that writes agree on what a place is.
+//!
+//! COST: one read of the definition's references a path asked of, and one climb from its root to the scope it was bound in.
+//! A field is looked up only on a path whose root refuses the write.
+use @std.syntax.{SyntaxResolved, SyntaxType}
+use avra.{
+    AvraControl,
+    AvraFn_,
+    AvraLet_,
+    AvraParam,
+    AvraPrimary,
+    AvraSeat,
+    AvraState_,
+    AvraStep,
+    parse_avra_rule_id_argument,
+    parse_avra_rule_id_control,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_let_,
+    parse_avra_rule_id_param,
+    parse_avra_rule_id_seat,
+    parse_avra_rule_id_state_,
+    parse_avra_rule_id_step,
+}
+use answered.{AvraTypedFile as AnsweredFile, value_leaves}
+use feature.{CLOSES_ROLE, RECEIVER_ROLE}
+use called.{AvraTypedFile as CalledFile}
+use features.bindings.voices.{unassignable, value_written}
+use features.closures.voices.{caught_self_written, caught_written}
+use features.defers.voices.{deferred_written}
+use features.impls.voices.{unmarked_receiver}
+use items.{AvraVoice, avra_lowering}
+use laws.{AvraFault, AvraTelling}
+use layouts.{DYN_HEAD, avra_seat_writes}
+use lowers.{AvraPrefix, played}
+use paths.{AvraPathReader, place_step, reaches_place, stands_found, takes_held}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// How the name a path starts at is held, as a write along the path meets it.
+export enum AvraHeld {
+    /// A write lands: a `mut` binding, a `state` one, or a value no name holds.
+    Written
+    /// A `mut` seat: its caller's place, written along a path and never replaced whole.
+    Seat
+    /// A binding nothing writes: a `let`, a const, a plain seat, a name a pattern or a loop binds.
+    Kept
+    /// A name nothing here says the binding of, which is refused where it is read.
+    Unknown
+}
+
+/// The body nearest around a read that holds what it catches as its own: a lambda's, or a deferred one, by its word.
+export enum AvraCatcher {
+    Lambda
+    Deferred(word: string)
+}
+
+export impl AvraTypedFile {
+    /// The path the node `n` is, down the nodes it is alone and out of the parentheses about a place: the node it starts at and
+    /// its steps — `n` itself, where it takes none.
+    fn path_at(n: int) -> AvraPrefix {
+        let p = self.path_reader().path_in(n)
+        AvraPrefix { root: p.root, steps: p.nodes() }
+    }
+
+    /// The path to the node `n` as it is written.
+    fn path_text(n: int) -> string { self.path_reader().path_text(n) }
+
+    /// The path the steps `steps` take from the node `root`, its parentheses read as `path_at` reads them.
+    fn path_on(root: int, steps: List<int>) -> AvraPrefix {
+        let p = self.path_reader().path_along(root, steps.map(self.step_of))
+        AvraPrefix { root: p.root, steps: p.nodes() }
+    }
+
+    /// Whether the node `n` is a name or `self`, and nothing more.
+    fn names_place(n: int) -> bool { self.receiver_read(n) || self.name_read(n) != null || self.type_named(n) }
+
+    /// Whether the node `n` is a type's own name, and nothing more: a literal of one is a value.
+    fn type_named(n: int) -> bool {
+        let p = AvraPrimary { tree: self.meant.tree, at: n }
+        let name = p.name()
+        name != null && self.reads_a_type(p) && name == self.meant.tree.text_of(n)
+    }
+
+    /// The step the node `s` is.
+    fn step_of(s: int) -> AvraStep { AvraStep { tree: self.meant.tree, at: s } }
+
+    /// Whether the path `p` always leads to a place: every step a field, an element or one that takes out what a nullable holds.
+    fn places(p: AvraPrefix) -> bool { p.steps.all((s) -> place_step(self.step_of(s)) || takes_held(self.step_of(s))) }
+
+    /// The path `p` from the answer of the last call along it, a value of its own; `p` itself, where it calls nothing.
+    fn past_calls(p: AvraPrefix) -> AvraPrefix {
+        let calls = p
+            .steps
+            .filter((s) -> self.calls_on(self.step_of(s)))
+        let last? = calls.last() else { return p }
+        p with { root: last, steps: p.steps.drop(p.steps.index_of(last) + 1) }
+    }
+
+    /// The type a step on the value the node `before` computes reads its member of: a `dyn` box's trait, what a nullable
+    /// holds where the step asks for it, else its own.
+    fn stepped_type(before: int, asked: bool) -> SyntaxType {
+        let own = self.typed.type_at(before)
+        let held = if asked && own.nullable() { own.args().first() ?? own } else { own }
+        if held.head() == DYN_HEAD { held.args().first() ?? held } else { held }
+    }
+
+    /// What the node `n` reads, where it is a name and nothing more.
+    fn name_read(n: int) -> SyntaxResolved? {
+        let own = self.read_at(n)
+        if own != null { return own }
+        let held? = self.alone_under(n) else { return null }
+        self.name_read(held)
+    }
+
+    /// Whether the node `n` is `self` and nothing more.
+    fn receiver_read(n: int) -> bool {
+        if played(self.meant.tree, avra_lowering(), n, RECEIVER_ROLE) { return true }
+        let held? = self.meant.tree.lone_node(n) else { return false }
+        self.receiver_read(held)
+    }
+
+    /// Whether the node `n` is refused already for what it is: its text was not read whole, or it met no type wanted of it.
+    fn refused_already(n: int) -> bool {
+        let tree = self.meant.tree
+        let under = (e: int) -> n - tree.size(n) < e && e <= n
+        tree.errors().any((e) -> under(e)) || self.typed.misses.any((m) -> under(m.at))
+    }
+
+    /// How what the reference `r` reads is held.
+    fn held_as(r: SyntaxResolved) -> AvraHeld {
+        if r.floored { return .Unknown }
+        if r.signed() {
+            let s? = self.seen.signature((self.head)(r.reference.name)) else { return .Unknown }
+            return if s.shared { .Written } else { .Kept }
+        }
+        let tree = self.meant.tree
+        let binder? = self.around(r.definition) else { return .Kept }
+        let rule = tree.rule_of(binder)
+        if rule == parse_avra_rule_id_let_ {
+            let l = AvraLet_ { tree: tree, at: binder }
+            return if l.mutable() != null && l.present() == null { .Written } else { .Kept }
+        }
+        if rule == parse_avra_rule_id_state_ { return if AvraState_ { tree: tree, at: binder }.present() == null { .Written } else { .Kept } }
+        if rule == parse_avra_rule_id_param {
+            let p = AvraParam { tree: tree, at: binder }
+            return if p.shared() != null { .Written } else if p.writes() != null { .Seat } else { .Kept }
+        }
+        if rule == parse_avra_rule_id_seat && AvraSeat { tree: tree, at: binder }.writes() != null { .Seat } else { .Kept }
+    }
+
+    /// Whether the reference `r` reads a `state`, whose one box every body that reads it shares.
+    fn shares_state(r: SyntaxResolved) -> bool {
+        if r.signed() { return self.held_as(r) is .Written }
+        let tree = self.meant.tree
+        let binder? = self.around(r.definition) else { return false }
+        tree.rule_of(binder) != parse_avra_rule_id_let_ && self.held_as(r) is .Written
+    }
+
+    /// Why no write lands along the path `p`, written as the node `path`: none where one may — from a place its writer may
+    /// change, or through a `state` field on the way, whose box is written whatever holds the record. `kept` says it of a
+    /// binding nothing writes.
+    fn write_refused(path: int, p: AvraPrefix, kept: fn(string) -> AvraVoice = unassignable) -> AvraVoice? {
+        let why? = self.root_refused(path, p.root, kept) else { return null }
+        if self.shared_along(p) { null } else { why }
+    }
+
+    /// The fault of a write along the path `p`, written as the node `path` and said at `at`: none where the write lands. A value
+    /// no binding holds takes none, for nobody reads it after.
+    fn write_fault(at: int, path: int, p: AvraPrefix) -> AvraFault? {
+        let past = [i + 1 for i, s in p.steps if !reaches_place(self.step_of(s))].last() ?? 0
+        let why = if past > 0 || !self.names_place(p.root) && !self.shared_along(p) {
+            self.value_kept([p.root].concat(p.steps.take(past)))
+        } else {
+            self.write_refused(path, p)
+        }
+        if why == null { null } else { AvraFault { at: at, voice: why! } }
+    }
+
+    /// The fault of the call at `e` that writes its receiver, the path `p`. A receiver no binding holds is a value of its own,
+    /// which such a call may use up for its answer, or for what else it does — so it is refused where the value may be one a
+    /// binding holds, which the call reads as writing, and owed where nobody reads its answer.
+    fn call_fault(e: int, p: AvraPrefix) -> AvraFault? {
+        if self.names_place(p.root) || self.shared_along(p) { return self.write_fault(e, p.root, p) }
+        if self.may_be_held(p.root) { return self.value_fault(e, p, AvraTelling.Beside) }
+        if self.call_unread(e) { self.value_fault(e, p, AvraTelling.Owed) } else { null }
+    }
+
+    /// Whether nothing reads the answer of the call at `e`, which writes through no seat but its receiver's.
+    fn call_unread(e: int) -> bool {
+        let path? = self.around(e) else { return false }
+        if self.meant.tree.nodes_in(path).last() != e || !self.goes_unread(path) { return false }
+        let m? = self.call_read(e).member else { return false }
+        !avra_seat_writes(m.member.scheme.ty).drop(m.past()).contains(true)
+    }
+
+    /// The fault of the call at `e` that writes the value the path `p` computes, told as `told`.
+    fn value_fault(e: int, p: AvraPrefix, told: AvraTelling) -> AvraFault? {
+        let path? = self.around(e) else { return null }
+        let run = self.meant.tree.nodes_in(path)
+        let why? = self
+            .value_kept(run.take((if run.contains(p.root) { run.index_of(p.root) } else { 0 }) + 1)) else { return null }
+        AvraFault { at: e, voice: why, told: told }
+    }
+
+    /// The body nearest around the node `n` that catches what the reference `r` reads there — `self`, where there is none:
+    /// a fn's own name stands outside every body it is read in, so what it declares is caught by none.
+    fn catching(n: int, r: SyntaxResolved?) -> AvraCatcher? {
+        if r?.signed() ?? false { return null }
+        let tree = self.meant.tree
+        mut inner = n
+        mut at = self.around(n)
+        while at != null {
+            let e = at!
+            let holds = r != null && e - tree.size(e) < r!.definition && r!.definition <= e
+            if holds { return null }
+            if tree.rule_of(e) == parse_avra_rule_id_fn_ { return null }
+            if self.makes_lambda(e) { return AvraCatcher.Lambda }
+            if tree.rule_of(e) == parse_avra_rule_id_control {
+                let c = AvraControl { tree: tree, at: e }
+                if inner == c.body()?.at || inner == c.later()?.at {
+                    return AvraCatcher
+                        .Deferred(if c.failing() != null { "errdefer" } else { "defer" })
+                }
+            }
+            inner = e
+            at = self.around(e)
+        }
+        null
+    }
+
+    /// Whether the node `n` makes a lambda: one written, or an argument its `it` makes one.
+    fn makes_lambda(n: int) -> bool {
+        let tree = self.meant.tree
+        played(tree, avra_lowering(), n, CLOSES_ROLE) ||
+            tree.rule_of(n) == parse_avra_rule_id_argument &&
+                self.read_under(n).any((r) -> r.implicit && r.definition == n)
+    }
+
+    /// The lambda the value at `v` is: down its lone nodes to one that closes over what it reads; none where it is none.
+    fn closure_at(v: int) -> int? {
+        let tree = self.meant.tree
+        if played(tree, avra_lowering(), v, CLOSES_ROLE) { return v }
+        let held = tree.nodes_in(v)
+        if held.length == 1 { self.closure_at(held[0]) } else { null }
+    }
+
+    /// Whether the step `s`, taken on the value the node `before` computes, reads a `state` field.
+    fn field_stated(before: int, s: int) -> bool {
+        let step = self.step_of(s)
+        if stands_found(step) { return false }
+        let name? = step.named()?.written() else { return false }
+        let head? = self.stepped_type(before, step.asked() != null).head() else { return false }
+        self.seen.laying().field_at(head, name)?.field?.stated() ?? false
+    }
+
+    /// Whether the path `p` passes a `state` field, each step before it a place.
+    fn shared_along(p: AvraPrefix) -> bool {
+        mut before = p.root
+        for s in p.steps {
+            if !reaches_place(self.step_of(s)) { return false }
+            if self.field_stated(before, s) { return true }
+            before = s
+        }
+        false
+    }
+}
+
+impl AvraTypedFile {
+    /// How the paths of this file are read.
+    fn path_reader() -> AvraPathReader { AvraPathReader { tree: self.meant.tree, bound: self.names_place, type_at: self.typed.type_at, seen: (t) -> self.seen.laying().seen(t) } }
+
+    /// Whether the step `s` calls something: its answer is a value of its own.
+    fn calls_on(s: AvraStep) -> bool { !stands_found(s) && (s.called() != null || !s.trail().is_empty()) }
+
+    /// The refusal of a write into the value the nodes `run`, a path's root and steps, compute: none where it is refused already.
+    /// Parentheses along it write what stands before them.
+    fn value_kept(run: List<int>) -> AvraVoice? {
+        if run.any(self.refused_already) { return null }
+        let from = [i for i, n in run if stands_found(self.step_of(n))].last() ?? 0
+        value_written(run.drop(from).map(self.meant.tree.text_of).join(""))
+    }
+
+    /// Whether what the node `n` answers may be a place a binding holds: a name, or a field or an element from one, that a
+    /// choice, a block, a pipe or parentheses answers with.
+    fn may_be_held(n: int) -> bool {
+        self.meant.tree.rule_of(n) != parse_avra_rule_id_step &&
+            value_leaves(self.meant.tree, n).any(self.answers_place)
+    }
+
+    /// Whether the node `n`, which makes its own value, is a path of places from a binding.
+    fn answers_place(n: int) -> bool {
+        let p = self.path_at(n)
+        if !p.steps.all((s) -> reaches_place(self.step_of(s))) { return false }
+        if !self.names_place(p.root) { return p.root != n && self.may_be_held(p.root) }
+        p.steps.is_empty() || !self.type_named(p.root)
+    }
+
+    /// Why the node `root` starts no path a write lands along, the path written as the node `path`.
+    fn root_refused(path: int, root: int, kept: fn(string) -> AvraVoice) -> AvraVoice? {
+        let tree = self.meant.tree
+        let written = tree.text_of(path)
+        let name = tree.text_of(root)
+        if self.receiver_read(root) {
+            let by? = self.catching(root, null) else { return self.receiver_kept(root) }
+            return match by {
+                .Lambda -> caught_self_written(written, name),
+                .Deferred(word) -> deferred_written(word, written, name),
+            }
+        }
+        if self.type_named(root) { return kept(written) }
+        let r? = self.name_read(root) else { return null }
+        let held = self.held_as(r)
+        if held is .Unknown { return null }
+        let by? = self.catching(root, r) else { return if held is .Kept { kept(written) } else { null } }
+        match by {
+            .Deferred(word) -> deferred_written(word, written, name),
+            .Lambda -> if self.shares_state(r) { null } else { caught_written(written, name) },
+        }
+    }
+
+    /// Why the method around the node `n` writes nothing of its receiver: none where it is a `mut fn`, or no type's method.
+    fn receiver_kept(n: int) -> AvraVoice? {
+        let tree = self.meant.tree
+        let at? = self.nearest_around(n, (e) -> tree.rule_of(e) == parse_avra_rule_id_fn_) else { return null }
+        let f = AvraFn_ { tree: tree, at: at }
+        let name? = f.word()?.written() else { return null }
+        if f.writes() != null { return null }
+        let head? = self.typed.type_at(n).head() else { return null }
+        let declared = self.seen.members_of(head, name)
+        if declared.is_empty() || declared.any(it.writes) { null } else { unmarked_receiver(name) }
+    }
+}

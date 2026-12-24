@@ -205,6 +205,8 @@ export type SyntaxTyped = {
     vacant: List<int> = [],
     /// Each function literal that takes its one seat's members by name.
     offered: List<int> = [],
+    /// What its tests found present.
+    found: List<SyntaxFound> = [],
 }
 
 /// A member read whose receiver, known, fits more than one member of its name: where, the name, the receiver's type, and
@@ -580,14 +582,9 @@ impl SyntaxTree {
             .filter((x) -> self.rule_of(x) == self.rule_of(e))
     }
 
-    /// The reads a test finds present where they stand: in the part its test reaches holding them so, and — where the
-    /// other part leaves — in what follows the test in its scope; in an operation's right operand, as its left holds
-    /// them where the operation reads it; never where that part writes what was tested.
-    fn narrowed(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
-        int,
-    > { self.found_present(typing, scoping, found).flat_map(it.reads) }
-
-    /// The reads each test finds present, with the first node of the region it holds over.
+    /// The reads each test finds present where they stand, with the first node of the region it holds over: in the part its
+    /// test reaches holding them so, and — where the other part leaves — in what follows the test in its scope; in an
+    /// operation's right operand, as its left holds them where the operation reads it; never past a write of what was tested.
     fn found_present(typing: SyntaxTyping, scoping: SyntaxScoping, found: List<SyntaxResolved>) -> List<
         SyntaxFound,
     > {
@@ -632,8 +629,8 @@ impl SyntaxTree {
     /// Node `h` and every node it holds.
     fn subtree(h: int) -> List<int> { [e for e in h - self.size(h) + 1..h + 1] }
 
-    /// The reads of guard `g`'s place in its region — a name's references, or a path's outermost reads — each before any
-    /// write there of that place or of one holding it, and never the one a test compares with the absence.
+    /// The reads of guard `g`'s place in its region — a name's references, or a path's outermost reads and those a longer path
+    /// goes on from — before any write there of it or of what holds it, and never the one a test compares with the absence.
     fn read_in(g: SyntaxHeld, typing: SyntaxTyping, defs: Map<int, int>) -> List<int> {
         let named = g.test.place.parts.is_empty()
         let reads = g
@@ -646,7 +643,8 @@ impl SyntaxTree {
                 (e) -> (named || !reads.any((o) -> o - self.size(o) < e && e < o)) &&
                     !self.tested_there(e, typing),
             )
-        self.before_writes(asked, g.region, g.test.place, typing, defs)
+        let further = self.reads_within(g.region, g.test.place, typing, defs)
+        self.before_writes(asked.concat(further), g.region, g.test.place, typing, defs)
     }
 
     /// Whether the operation at `n` holds only where each of its operands does — a conjunction, as its tier declares.
@@ -770,7 +768,8 @@ impl SyntaxTree {
         for e in 0..self.count() { solving.offer_at(e, typing) }
         for e in self.errors() { solving.recovered(e) }
         let found = resolved ?? self.resolved(scoping)
-        let narrowed = self.narrowed(typing, scoping, found)
+        let tested = self.found_present(typing, scoping, found)
+        let narrowed = tested.flat_map(it.reads)
         let pins = typing.pinning.of.any(!it.is_empty())
         let pinners = if pins { self.enclosing(typing.pinning.having(!it.is_empty())) } else { [] }
         let ruled = if pins { self.parents() } else { [] }
@@ -871,6 +870,7 @@ impl SyntaxTree {
             ambiguous: ambiguous,
             vacant: vacant,
             offered: solving.offered,
+            found: tested,
         }
     }
 

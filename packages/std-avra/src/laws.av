@@ -10,6 +10,7 @@
 //! Dispatch by production, as an attribute grammar's visit sequences (Kastens, "Ordered attributed grammars", Acta
 //! Informatica 1980), and one walk for every law, as rustc fuses its late lints (`CombinedLateLintPass`) — but from a
 //! derived table, so a node no law is about costs its rule's list alone, where a fused pass calls each hook it has.
+use @std.engine.encoding.{Encoded}
 use @std.meta.{Annotation, Named}
 use @std.syntax.{SyntaxByKind, SyntaxSpan, SyntaxTree}
 use avra.{parse_avra_rule_id_annotation, parse_avra_rule_id_expr}
@@ -18,7 +19,8 @@ use literals.{whole_of}
 use lowers.{enclosing}
 use names.{AVRA_SCOPING}
 use placement.{feature_rule}
-use types.{AvraTypedFile, written_at}
+use standing.{written_at}
+use types.{AvraTypedFile}
 
 /// Whether the name at `e` of `t` is a whole value, called by nothing.
 export fn read_alone(t: SyntaxTree, e: int) -> bool {
@@ -52,10 +54,21 @@ export enum AvraTelling {
     /// Only where nothing else is said of the definition, not even last, and then all of them: what says that something is
     /// nowhere — no read of a name — cannot be known while a mistake may hide it.
     After
+    /// Only where the fn the call at its node runs does nothing else, which its package knows and no definition's typing does:
+    /// kept apart in the definition's answer, by that node.
+    Owed
+    /// Only where the call it is `by` runs code of the program, which its package knows: kept apart so, and the first such said
+    /// of a place told alone.
+    Run
 }
 
-/// A law broken: the node it is said at, why, and how it is told.
-export type AvraFault = { at: int, voice: AvraVoice, told: AvraTelling = AvraTelling.Beside }
+/// A law broken: the node it is said at, why, how it is told, and the call its package judges it by, where that is another node.
+export type AvraFault = { at: int, voice: AvraVoice, told: AvraTelling = AvraTelling.Beside, by: int? = null }
+
+/// What a definition leaves its package to judge: the node of the call it hangs on, whether it stands where that call runs code
+/// of the program — else where the fn it runs does nothing else — and what is said then.
+@Encoded
+export type AvraOwed = { by: int, runs: bool, said: AvraSaid }
 
 /// A law: its mark, naming the rules it is about, and what it says of a node of one.
 export type AvraLaw = { mark: Annotation, broken: fn(AvraTypedFile, int) -> List<AvraFault> }
@@ -91,13 +104,15 @@ export impl AvraTypedFile {
         [f for e in self.nodes_judged(about) for l in about.at(self.meant.tree.rule_of(e)!) for f in l.broken(self, e)]
     }
 
-    /// Each node some law of `about` is about that no template holds.
+    /// Each node some law of `about` is about that no template holds: a template itself stands where it is written.
     fn nodes_judged(about: SyntaxByKind<List<AvraLaw>>) -> List<int> {
         let tree = self.meant.tree
         let found = tree.marked(about.having(!it.is_empty()))
         if found.is_empty() || tree.marked(AVRA_SCOPING.rules.opaque).is_empty() { return found }
         let quoted = tree.quoted(AVRA_SCOPING)
-        found.filter(!quoted[it])
+        let opens = (e: int) -> tree.flagged(e, AVRA_SCOPING.rules.opaque) &&
+            !(quoted.get(tree.around(e) ?? -1) ?? false)
+        found.filter((e) -> !quoted[e] || opens(e))
     }
 
     /// What is told of this file, which solving found `found` of and whose laws `faults` breaks: each where its node was
@@ -113,7 +128,22 @@ export impl AvraTypedFile {
             .concat(instead)
         if !all.is_empty() { return all }
         let last = faults.filter(it.told == AvraTelling.Last)
-        said(if last.is_empty() { faults } else { last.take(1) })
+        said(if last.is_empty() { faults.filter(it.told == AvraTelling.After) } else { last.take(1) })
+    }
+
+    /// Each of `faults` its package has yet to judge.
+    fn owed(faults: List<AvraFault>) -> List<AvraOwed> {
+        let left = faults.filter(it.told == AvraTelling.Owed || it.told == AvraTelling.Run)
+        if left.is_empty() { return [] }
+        let at = self.placing()
+        left
+            .map(
+                (f) -> AvraOwed {
+                    by: f.by ?? f.at,
+                    runs: f.told == AvraTelling.Run,
+                    said: voiced_at(at(f.at), f.voice),
+                },
+            )
     }
 
     /// What the warnings `about` holds of each rule say of this file, each where its node was written. Nothing of a node a

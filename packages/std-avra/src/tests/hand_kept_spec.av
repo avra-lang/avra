@@ -1,24 +1,50 @@
-// Nothing in this package is kept by hand that something else declares: a table of names written out as a literal is
-// the one source of what it says, and carries `@source` to say so. The package reads its own sources with its own
-// front end.
+// Nothing the new compiler or wisp2 is made of is kept by hand that something else declares: a table of names written out
+// as a literal is the one source of what it says, and carries `@source` to say so. Which packages those are is read off
+// what each imports, by the compiler's own front end, so a package joins with its first `use`.
+use @std.io.{exists, is_dir}
+use @std.meta.{source}
 use @std.test.{same}
 use avra.{parsed}
 use items.{AvraItem, read_tree}
 
-/// The source directories held: this package's and the two it stands on.
-const HELD: List<string> = ["src", "../std-syntax/src", "../std-ir/src"]
+/// The programs whose packages are held, by their directories.
+@source
+const PROGRAMS: List<string> = ["avra3", "wisp2"]
 
-/// Each source file held, beside its tests.
-fn sources() -> List<string> { HELD.flat_map(sources_in) }
+/// How a file names a package of the toolchain's.
+const STD: string = "@std."
 
-/// Each source file directly in the directory `dir`.
-fn sources_in(dir: string) -> List<string> {
-    ["${dir}/${n}" for n in package_names(dir) if n.ends_with(".av")]
+/// A source file, read by the front end: its text, and what it declares and imports.
+type Source = { text: string, items: List<AvraItem> }
+
+fn source_of(text: string) -> Source { Source { text: text, items: read_tree(parsed(text)).items } }
+
+/// Each source file of the packages `from` and of every one those import, their tests left out.
+fn held(from: List<string>, seen: List<string> = []) -> List<Source> {
+    if from.is_empty() { return [] }
+    let own = [source_of(package_text(p)) for d in from for p in sources_in("../${d}/src")]
+    let known = seen.concat(from)
+    let next = [d for s in own for d in s.imported() if !known.contains(d) && exists("../${d}/src")]
+        .distinct()
+    own.concat(held(next, known))
 }
 
-/// The names of the tables the file `text` writes out by hand without saying it is their one source.
-fn unsourced(text: string) -> List<string> {
-    [i.face.declared.name ?? "" for i in read_tree(parsed(text)).items if hand_kept(i, text) && !i.face.marks.has("source")]
+/// Each source file under the directory `dir`, but its tests.
+fn sources_in(dir: string) -> List<string> {
+    [p for n in package_names(dir) if n != "tests" for p in if is_dir("${dir}/${n}") { sources_in("${dir}/${n}") } else { ["${dir}/${n}"] } if p.ends_with(".av")]
+}
+
+/// The directory of the toolchain's package `name`; empty for any other.
+fn std_dir(name: string) -> string { if name.starts_with(STD) { "std-${name.substring(STD.length, name.length)}" } else { "" } }
+
+impl Source {
+    /// The directory of each package of the toolchain's it imports from.
+    fn imported() -> List<string> { [d for i in self.items for d in [std_dir(i.face.foreign_import()?.package ?? "")] if d != ""] }
+
+    /// The names of the tables it writes out by hand without saying it is their one source.
+    fn unsourced() -> List<string> {
+        [i.face.declared.name ?? "" for i in self.items if hand_kept(i, self.text) && !i.face.marks.has("source")]
+    }
 }
 
 /// Whether the item `i` of `text` is a table of names whose value is written out: a list or map literal, spreading
@@ -33,15 +59,22 @@ fn hand_kept(i: AvraItem, text: string) -> bool {
 }
 
 spec "nothing hand-kept" {
-    then "it reads sources in each package it holds" { same(HELD.map("${sources_in(it).length > 0}").join(" "), "true true true") }
+    then "a program's packages are found by what they import" {
+        let near = held(["std-syntax"])
+        same(
+            "${near.length > sources_in("../std-syntax/src").length} ${near.any((s) -> s.items.any(it.face.declared.name == "text_before"))}",
+            "true true",
+        )
+    }
     then "a table of names written out is the one source of what it says" {
-        same([n for p in sources() for n in unsourced(package_text(p))].join(", "), "")
+        same([n for s in held(PROGRAMS) for n in s.unsourced()].join(", "), "")
     }
     then "a table written out is found, and one derived or marked is not" {
         same(
-            unsourced(
+            source_of(
                 "const A: List<string> = [\"x\"]\nconst B: List<string> = [..A, \"y\"]\nconst D: List<string> = [x for x in A]\n@source\nconst C: Map<string, int> = {\"c\": 1}",
             )
+                .unsourced()
                 .join(", "),
             "A",
         )

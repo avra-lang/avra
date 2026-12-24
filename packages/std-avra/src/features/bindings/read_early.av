@@ -1,0 +1,65 @@
+//! A NAME READ BEFORE IT IS BOUND: a const of a body is bound where it stands, so what stands before it reads nothing; a
+//! `select`'s arm binds what it waited on once it is taken, so its guard reads nothing of it; and a type parameter is no
+//! value at all.
+//!
+//! COST: one pass over its definition's references for each const of a body, each guard and each type parameter; a name read
+//! asks nothing.
+use @std.syntax.{SyntaxResolved}
+use avra.{
+    AvraConst_,
+    AvraSel_arm,
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_const_,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_sel_arm,
+    parse_avra_rule_id_tparam,
+}
+use bodies.{AvraTypedFile as BodiesTyped}
+use items.{AvraVoice}
+use laws.{AvraFault, law, read_alone}
+use lowers.{enclosing, unbound}
+use types.{AvraTypedFile}
+
+/// The const at `e` of `t`, of a body, each read of it that stands before it or in its own value.
+@law(parse_avra_rule_id_const_)
+fn const_read_early(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    if t.holder(e, (n) -> tree.rule_of(n) == parse_avra_rule_id_block) == null { return [] }
+    let bound? = AvraConst_ { tree: tree, at: e }.ident()?.at else { return [] }
+    [read_unbound(r) for r in t.reads_within(e) if r.definition == bound && r.reference.at <= e]
+}
+
+/// The `select` arm at `e` of `t`, each read its guard makes of what the arm binds.
+@law(parse_avra_rule_id_sel_arm)
+fn guard_read_early(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let guard? = AvraSel_arm { tree: tree, at: e }.guard() else { return [] }
+    [read_unbound(r) for r in t.reads_within(e) if tree.around(r.definition) == e &&
+        guard.at - tree.size(guard.at) < r.reference.at &&
+        r.reference.at <= guard.at]
+}
+
+/// The type parameter at `e` of `t`, each read of it as a value.
+@law(parse_avra_rule_id_tparam)
+fn parameter_read(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    [AvraFault { at: r.reference.at, voice: valueless(r.reference.name) } for r in t.reads_within(e) if enclosing(tree, r.reference.at)
+        .take(2)
+        .any((n) -> tree.rule_of(n) == parse_avra_rule_id_primary && read_alone(tree, n))]
+}
+
+/// The read `r`, of a name nothing is bound to where it stands.
+fn read_unbound(r: SyntaxResolved) -> AvraFault { AvraFault { at: r.reference.at, voice: unbound(r.reference.name) } }
+
+/// A type parameter read as a value, which it is none of.
+fn valueless(n: string) -> AvraVoice {
+    AvraVoice { said: "`${n}` is a type parameter, and is read as a value here", help: "read a value of it, a seat written `x: ${n}`" }
+}
+
+export impl AvraTypedFile {
+    /// Each read of what the node `e` defines.
+    fn reads_within(e: int) -> List<SyntaxResolved> {
+        let before = e - self.meant.tree.size(e)
+        self.resolved.filter((r) -> before < r.definition && r.definition <= e && !r.implicit)
+    }
+}

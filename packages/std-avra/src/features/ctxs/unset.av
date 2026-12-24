@@ -14,6 +14,7 @@
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
 use @std.syntax.{SyntaxHead, SyntaxType}
+use @std.text.{text_before}
 use avra.{parse_avra_rule_id_collected}
 use calls.{AvraCallSite, AvraCallee}
 use declarations.{AvraRefusal}
@@ -97,7 +98,7 @@ fn required_unset(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
                 it.declared.kind == AvraItemKind.Instance,
         )
     let program = if runs && first != null {
-        unset_from(p.statements_use(file), owed)
+        unset_from(p.statements_use(file), (c) -> owed.contains(c))
             .map((u) -> refusal_at(ITSELF, first!, u.voice("program")))
     } else {
         []
@@ -106,7 +107,7 @@ fn required_unset(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
         .concat(
             [refusal_at(ITSELF, i, u.voice("host fn")) for i, face in faces for name in [face.declared.name ?? ""] if hosted.contains(name) for u in unset_from(
                 p.context_use(AvraSymbol { head: p.head_in(file, name), package: p.name }),
-                owed,
+                (c) -> owed.contains(c),
             )],
         )
 }
@@ -270,9 +271,9 @@ fn context_read_by(c: AvraCallee?) -> AvraSymbol? {
 /// What a nullable `t` carries; any other type itself.
 fn carried(t: SyntaxType) -> SyntaxType { if t.nullable() { t.args()[0] } else { t } }
 
-/// Each of the contexts `owed` the body `start` reaches with nothing setting it, over the types the bodies it reaches box:
+/// Each context `owed` holds of that the body `start` reaches with nothing setting it, over the types the bodies it reaches box:
 /// walked again until a walk boxes no type the one before did not.
-export fn unset_from(start: AvraContextUse, owed: List<SyntaxHead>) -> List<AvraContextUnset> {
+export fn unset_from(start: AvraContextUse, owed: fn(SyntaxHead) -> bool) -> List<AvraContextUnset> {
     mut boxed: List<AvraContextBox> = []
     while true {
         let found = walked_unset(start, owed, boxed)
@@ -283,7 +284,7 @@ export fn unset_from(start: AvraContextUse, owed: List<SyntaxHead>) -> List<Avra
 }
 
 /// One walk from `start`, nearest first, where each `dyn` call may hold what `boxed` names.
-fn walked_unset(start: AvraContextUse, owed: List<SyntaxHead>, boxed: List<AvraContextBox>) -> AvraContextWalk {
+fn walked_unset(start: AvraContextUse, owed: fn(SyntaxHead) -> bool, boxed: List<AvraContextBox>) -> AvraContextWalk {
     mut queue = [AvraContextAt { use: start, set: [], route: [] }]
     mut seen: Map<string, bool> = {}
     mut unset: List<AvraContextUnset> = []
@@ -294,13 +295,19 @@ fn walked_unset(start: AvraContextUse, owed: List<SyntaxHead>, boxed: List<AvraC
         at = at + 1
         for b in here.use.boxed { made.set(b.under(here.set), true) }
         for c in here.use.reads {
-            if owed.contains(c) && !here.set.contains(c) && !unset.any(it.context == c) {
+            if !here.set.contains(c) && !unset.any(it.context == c) && owed(c) {
                 unset
                     .push(AvraContextUnset { context: c, route: here.route, through: here.through })
             }
         }
         for call in here.use.calls {
-            let set = owed.filter((c) -> here.set.contains(c) || call.set.contains(c))
+            // in one order, so a fn called under the same sets by two routes is walked once
+            let set = here
+                .set
+                .concat(call.set)
+                .distinct()
+                .filter((c) -> owed(c))
+                .sorted_by((a, b) -> text_before(a.placed(), b.placed()))
             for step in steps_of(call.callee, here.use.package, boxed) {
                 let under = step.box?.carried ?? set
                 let key = "${step.to.key()} ${under.map(it.placed()).join(" ")}"

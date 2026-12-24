@@ -1,0 +1,68 @@
+//! EQUALITY'S TYPING LAWS: what is compared compares by value — the sides of a `==`, what a list is searched for, a const
+//! a pattern takes a value by.
+//!
+//! COST: one read of the compared type a comparison, a search or a const pattern; the parts of a declared type once each.
+use @std.meta.{source}
+use @std.syntax.{SyntaxTree, SyntaxType}
+use avra.{
+    AvraPrimary,
+    parse_avra_rule_id_binary,
+    parse_avra_rule_id_coalesced,
+    parse_avra_rule_id_const_read,
+    parse_avra_rule_id_grouped,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_step,
+}
+use called.{AvraTypedFile as CalledFile}
+use features.equality.lowers.{AvraLaying as EqualityLaying}
+use laws.{AvraFault, law}
+use layouts.{LIST, LOOKS_FOR}
+use types.{AvraTypedFile}
+
+/// The operators that ask whether two values are one.
+@source
+const SAME: List<string> = ["==", "!="]
+
+/// The comparison at `e` of `t`, whose left side compares by no value: one with `null` asks what is there alone.
+@law(parse_avra_rule_id_binary, parse_avra_rule_id_coalesced)
+fn sides_unalike(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let sides = tree.nodes_in(e)
+    if sides.length != 2 ||
+        !SAME.contains(tree.operator_text(e)) ||
+        sides.any(null_written(tree, it)) { return [] }
+    t.unalike_at(e, t.typed.type_at(sides[0]))
+}
+
+/// The call at `e` of `t` that looks in a list for a value, whose elements compare by no value.
+@law(parse_avra_rule_id_step)
+fn search_unalike(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let c? = t.called_at(e) else { return [] }
+    if !LOOKS_FOR.contains(c.name) { return [] }
+    let of? = c.receiver else { return [] }
+    let list = t.seen.laying().seen(of)
+    if list.head() != LIST { return [] }
+    let each? = list.args().first() else { return [] }
+    t.unalike_at(e, each)
+}
+
+/// The const at `e` of `t` a pattern takes a value by, of a type that compares by no value.
+@law(parse_avra_rule_id_const_read)
+fn const_unalike(t: AvraTypedFile, e: int) -> List<AvraFault> { t.unalike_at(e, t.typed.type_at(e)) }
+
+/// Whether the value `n` of `t` is written `null`, in parentheses or not.
+fn null_written(t: SyntaxTree, n: int) -> bool {
+    if t.rule_of(n) == parse_avra_rule_id_primary && AvraPrimary { tree: t, at: n }.nil() != null { return true }
+    let inside = t.nodes_in(n)
+    inside.length == 1 &&
+        (t.rule_of(n) == parse_avra_rule_id_grouped || t.operator_kinds(n).is_empty()) &&
+        null_written(t, inside[0])
+}
+
+impl AvraTypedFile {
+    /// The fault of comparing, at the node `e`, two values of the type `of`, a part of which compares by no value.
+    fn unalike_at(e: int, of: SyntaxType) -> List<AvraFault> {
+        let part? = self.seen.laying().unalike(of, false) else { return [] }
+        [AvraFault { at: e, voice: part.said() }]
+    }
+}

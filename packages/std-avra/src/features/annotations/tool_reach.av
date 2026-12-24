@@ -5,8 +5,10 @@
 //! runs, so its build says which fns its program reached: of any other the print holds the face alone.
 use @std.engine.encoding.{Encoded}
 use @std.engine.hash.{EngineHash, hash}
-use @std.engine.marks.{by_key, question, whole}
+use @std.engine.marks.{question, whole}
 use @std.engine.sums.{hash_joined, summed}
+use @std.engine.union_marks.{union_by_key}
+use @std.engine.unions.{EngineKeyedParts}
 use @std.io.{env, remove, write_bytes}
 use @std.syntax.{SyntaxTree}
 use @std.text.{text_before}
@@ -179,22 +181,16 @@ fn tool_beside(t: SyntaxTree, e: int, apart: List<int>) -> List<string> {
 @question
 fn tool_file_fns(package: string, file: AvraSourceFile) -> List<List<AvraToolFn>> { tool_file_items(package, file).map((i) -> i.fns.map(it.declared)) }
 
-/// Each name `file` in `package` writes, and whether more than one fn of it does, what stands beside an item's fns read as
-/// one more: an edit that writes no name anew moves it not.
+/// Each name more than one fn of `file` in `package` writes, what stands beside an item's fns read as one more.
 @question
-@whole("each file's are gathered into its package's, which is read by name")
-fn tool_file_names(package: string, file: AvraSourceFile) -> Map<string, bool> {
-    named_twice(
-        [Entry { key: w, value: false } for i in tool_file_items(package, file) for words in [i.beside_words].concat(i.fns.map(it.words)) for w in words],
-    )
+fn tool_file_twice(package: string, file: AvraSourceFile) -> List<string> {
+    mut met: Map<string, int> = {}
+    for n in names_by_fn(package, file) { met.set(n, (met.get(n) ?? 0) + 1) }
+    [n for n, times in met if times > 1]
 }
 
-/// Each name of `named`, and whether it stands there twice, or once as one that did.
-fn named_twice(named: List<Entry<string, bool>>) -> Map<string, bool> {
-    mut out: Map<string, bool> = {}
-    for n in named { out.set(n.key, n.value || out.has(n.key)) }
-    out
-}
+/// The names each fn of `file` in `package` writes, and those beside them: one stands once for each fn that writes it.
+fn names_by_fn(package: string, file: AvraSourceFile) -> List<string> { [w for i in tool_file_items(package, file) for words in [i.beside_words].concat(i.fns.map(it.words)) for w in words] }
 
 /// What each item of `file` in `package` is known by, answers to and imports.
 @question
@@ -611,19 +607,24 @@ impl AvraPackage {
         self.signature(text, words).items.map((i) -> tool_item(t, i.face))
     }
 
-    /// Each name its files outside its tests write: read by one name at a time.
+    /// The files outside its tests that write each name: read by one name at a time.
     @question
-    @by_key
-    fn tool_named() -> Map<string, bool> { named_twice(self.tool_names_written()) }
+    @union_by_key(AvraPackage.tool_names_in)
+    fn tool_named() -> EngineKeyedParts<string, AvraSourceFile> { EngineKeyedParts { parts: self.written_in(AvraPart.Package) } }
 
-    /// Each name a file of it outside its tests writes, with whether more than one item of that file does.
-    fn tool_names_written() -> List<Entry<string, bool>> { self.written_in(AvraPart.Package).flat_map(tool_file_names(self.name, it).entries()) }
+    /// Each name its file `file` writes: an edit that writes no name anew moves it not.
+    @question
+    fn tool_names_in(file: AvraSourceFile) -> List<string> { names_by_fn(self.name, file).distinct() }
 
     /// The fns of its files outside its tests, methods among them, no other fn or item of those files names.
     @question
-    fn fns_alone() -> List<AvraToolFn> {
-        let named = named_twice(self.tool_names_written())
-        [n for f in self.written_in(AvraPart.Package) for fns in tool_file_fns(self.name, f) for n in fns if !(named.get(n.name) ?? false)]
+    fn fns_alone() -> List<AvraToolFn> { self.written_in(AvraPart.Package).flat_map(self.fns_alone_in) }
+
+    /// Those of them its file `file` holds.
+    @question
+    fn fns_alone_in(file: AvraSourceFile) -> List<AvraToolFn> {
+        let twice = tool_file_twice(self.name, file)
+        [n for fns in tool_file_fns(self.name, file) for n in fns if !twice.contains(n.name) && (self.tool_named_at(n.name) ?? []).all(it == file)]
     }
 
     /// Those of `fns_alone` another package may name: a private one come or gone moves it not.

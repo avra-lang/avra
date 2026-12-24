@@ -1,14 +1,16 @@
 //! TASKS' TYPING LAWS: a `yield` stands in a producer, its value that producer's element, said under its own kind; and a task stays in the block
 //! that spawned it — no declaration answers, holds or carries one, no block or closure hands one out, no closure catches
-//! one, and no binding holds one in a value nothing joins.
+//! one, no binding holds one in a value nothing joins, and no write puts another in its place.
 use @std.syntax.{SyntaxTree, void_type}
 use avra.{
+    AvraAssign,
     AvraEnum_,
     AvraFn_,
     AvraLet_,
     AvraTy,
     AvraType_,
     parse_avra_rule_id_arrow,
+    parse_avra_rule_id_assign,
     parse_avra_rule_id_block,
     parse_avra_rule_id_enum_,
     parse_avra_rule_id_fn_,
@@ -17,17 +19,19 @@ use avra.{
     parse_avra_rule_id_produce_,
     parse_avra_rule_id_program,
     parse_avra_rule_id_spawn_,
+    parse_avra_rule_id_step,
     parse_avra_rule_id_trail,
     parse_avra_rule_id_type_,
     parse_avra_rule_id_yield_,
 }
+use called.{AvraTypedFile as CalledFile}
 use feature.{CLOSES_ROLE}
 use handed.{makers_of, reader_of}
 use items.{avra_lowering}
 use laws.{AvraFault, law}
-use layouts.{avra_answer}
+use layouts.{LIST, avra_answer}
 use lowers.{enclosing, played, pronoun_of}
-use tasks_held.{AvraLaying as TasksLaying, task_unheld}
+use tasks_held.{AvraLaying as TasksLaying, task_overwritten, task_unheld}
 use types.{AvraTypedFile, OWNS}
 use features.tasks.voices.{
     TASKS_YIELD_MISMATCH,
@@ -109,6 +113,24 @@ fn closure_catches(t: AvraTypedFile, _e: int) -> List<AvraFault> {
         .map((c) -> AvraFault { at: c, voice: task_outlives() })
 }
 
+/// The assignment at `e` of `t`, over a place that holds a task: nothing joins the one it replaces.
+@law(parse_avra_rule_id_assign)
+fn task_replaced(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let a = AvraAssign { tree: t.meant.tree, at: e }
+    let target? = a.expr() else { return [] }
+    if a.set() != null && t.seen.laying().bears_task(t.typed.type_at(target.at)) { [AvraFault { at: e, voice: task_overwritten() }] } else { [] }
+}
+
+/// The call at `e` of `t` that sets an element of a list of tasks, over the one it held.
+@law(parse_avra_rule_id_step)
+fn task_set_over(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let c? = t.called_at(e) else { return [] }
+    let owner? = c.receiver else { return [] }
+    if c.name == SET &&
+        t.seen.laying().seen(owner).head() == LIST &&
+        t.seen.laying().holds_tasks(owner) { [AvraFault { at: e, voice: task_overwritten() }] } else { [] }
+}
+
 /// Whether the node `n` of `t` makes a closure that is no task's body.
 fn closes(t: SyntaxTree, n: int) -> bool { t.rule_of(n) != parse_avra_rule_id_spawn_ && played(t, avra_lowering(), n, CLOSES_ROLE) }
 
@@ -137,6 +159,9 @@ impl AvraTypedFile {
                 )
     }
 }
+
+/// The verb of a list that puts an element in the place of another.
+const SET: string = "set"
 
 /// Each of the types `written` in a declaration of `t` that carries a task past the block that spawned it.
 fn tasks_out(t: AvraTypedFile, written: List<AvraTy?>) -> List<AvraFault> {

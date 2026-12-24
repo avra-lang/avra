@@ -8,6 +8,7 @@ use @std.engine.moved.{EngineMoved, moved_since}
 use @std.engine.store.{EnginePath, EngineStore, memory_store}
 use @std.engine.store.disk.{disk_store}
 use @std.io.{env}
+use @std.syntax.{SyntaxHead}
 use @std.test.{same}
 use package.{AvraPart, AvraSources}
 
@@ -19,22 +20,22 @@ const EDITS: List<WorldEdit> = [
     WorldEdit { named: "a line", at_most: 13, made: (text, _n) -> "\n${text}" },
     WorldEdit {
         named: "a private fn",
-        at_most: 38,
+        at_most: 29,
         made: (text, n) -> "${text}fn added${n}() -> int { ${n} }\n",
     },
     WorldEdit {
         named: "an exported fn",
-        at_most: 37,
+        at_most: 28,
         made: (text, n) -> "${text}export fn shown${n}() -> int { ${n} }\n",
     },
     WorldEdit {
         named: "a module's state",
-        at_most: 37,
+        at_most: 28,
         made: (text, n) -> "${text}state held${n}: int = ${n}\n",
     },
     WorldEdit {
         named: "a method",
-        at_most: 54,
+        at_most: 46,
         made: (text, n) -> text.replace("fn twice()", "fn more${n}() -> int { ${n} }\n    fn twice()"),
     },
 ]
@@ -113,19 +114,20 @@ impl World {
         out
     }
 
-    /// What gathering the package's names by the files that say them wrote to its store so far, in octets, once it was asked
-    /// one name.
-    fn gathering_wrote() -> int {
+    /// What each map of `GATHERED` wrote to its store so far, in octets, once each was asked one name.
+    fn gathering_wrote() -> List<int> {
         ctx engine = self.engine
         P.list(AvraSources { root: "src", paths: self.paths() })
         let _ = P.files_naming([AvraPart.Package], "own0")
-        self
-            .engine
-            .work_here(0)
-            .work
-            .filter((w) -> query_word(w.of) == "by_name")
-            .map(it.wrote.all.octets)
-            .sum()
+        let _ = P.files_declaring_at(AvraPart.Package, SyntaxHead.Named("Own0", []))
+        let _ = P.standing_named_at("src", "own0")
+        let _ = P.home_named([AvraPart.Package], false, "own0")
+        let _ = P.home_named([AvraPart.Package], true, "own0")
+        let _ = P.home_beside("", false, "own0")
+        let _ = P.home_beside("", true, "own0")
+        let _ = P.tool_named_at("own0")
+        let work = self.engine.work_here(0).work
+        GATHERED.map((q) -> work.filter((w) -> query_word(w.of) == q).map(it.wrote.all.octets).sum())
     }
 
     /// The file `at` edited by `e`, and what `count` says of each query's work since, once all is judged anew.
@@ -136,6 +138,18 @@ impl World {
         counted(moved_since(self.engine.work_here(0).moved, before), count)
     }
 }
+
+/// The maps gathering what a package's files say by name, each a union of its files' own.
+const GATHERED: List<string> = [
+    "by_name",
+    "files_declaring",
+    "standing_named",
+    "homes",
+    "written_homes",
+    "homes_beside",
+    "written_beside",
+    "tool_named",
+]
 
 /// How many questions a row worked out to the answer they had, and how many reads those made.
 fn again_of(m: EngineMoved) -> int { m.same }
@@ -300,14 +314,22 @@ spec "work is proportional to the change" {
             .distinct()
         same(past_owed(grew, GROWS), "")
     }
-    then "a name more writes again less than a third of what gathering four thousand names wrote" {
-        let many = ["fn many${k}() -> int { ${k} }" for k in 0..4000].join("\n")
+    then "a type and a fn more write again, by each map, less than a third of what the widest wrote gathering four thousand names" {
+        let many = ["fn many${k}() -> int { ${k} }\ntype Many${k} = { n: int }" for k in 0..2000].join("\n")
         let texts = ["${chained_file(0)}${many}\n", chained_file(1)]
         let w = World.kept_in(disk_store(EnginePath("${env("TMPDIR") ?? "/tmp"}/names")), texts)
         let first = w.gathering_wrote()
-        w.typed_in(0, EDITS.find(it.named == "a private fn")!, 7)
-        let again = w.gathering_wrote() - first
-        same(if again > 0 && again * 3 < first { "" } else { "${first} octets at first, ${again} again" }, "")
+        let more = WorldEdit {
+            named: "a type and a fn",
+            at_most: 0,
+            made: (text, _n) -> "${text}fn added() -> int { 7 }\ntype Added = { n: int }\n",
+        }
+        w.typed_in(0, more, 7)
+        let after = w.gathering_wrote()
+        // maps over the same files share their chunks: the first asked writes them for all
+        let widest = first.max() ?? 0
+        let past = ["${q}: ${first[i]} octets at first, ${after[i] - first[i]} again" for i, q in GATHERED if after[i] == first[i] || (after[i] - first[i]) * 3 >= widest]
+        same(past.join("; "), "")
     }
     then "a question worked out to the answer it had reads no more in a package of three times the files, but what is owed" {
         let grew = [("${e.named}: ${q}") for e in EDITS for q in grown([reads_again(4, e)], [reads_again(12, e)])]

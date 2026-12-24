@@ -1,15 +1,14 @@
 //! WHAT A TEST FOUND PRESENT, WHERE OTHERS MAY WRITE IT: a `state` stands in one box all its readers share, so what a test
-//! found there holds until other code runs. A read past a call that runs some is refused, and any other is asked again as it
-//! is read, trapping where it is gone: a getter, a default or another task may have run between.
+//! found there is asked again as it is read, trapping where it is gone: a getter, a default or another task may have run
+//! between. A read past a call that runs code of the program is a law's to refuse (features/absence/gone.av).
 use @std.ir.{Reg}
-use @std.syntax.{FN, SyntaxFound}
-use avra.{AvraStep, parse_avra_rule_id_step}
-use feature.{CLOSES_ROLE}
-use features.absence.voices.{NULLABLE_WRITTEN}
+use @std.syntax.{SyntaxFound}
+use avra.{AvraStep}
 use features.unwraps.lowers.{AvraLowering as UnwrapsLowering}
+use features.members.receivers.{AvraLowering as ReceiversLowering}
 use field_reads.{AvraLowering as FieldsLowering}
-use items.{AvraLabel, AvraVoice, avra_span}
-use lowers.{AvraLowering, enclosing, played}
+use lowers.{AvraLowering}
+use paths.{AvraLowering as PathsLowering}
 use type_reads.{AvraLowering as TypeReadsLowering}
 
 export impl AvraLowering {
@@ -32,9 +31,15 @@ export impl AvraLowering {
         if self.shared_along(root, steps) { self.still_there(e, v) } else { v }
     }
 
-    /// Whether the place the node `e` reads, along the steps `steps` from the root `root`, may be written through still, a test
-    /// having found it present: refused where it is reached through a `state` one and code that may have written it ran since.
-    fn found_stands(e: int, root: int, steps: List<int>) -> bool { !self.shared_along(root, steps) || !self.outrun(e, self.found_at(e)) }
+    /// `v`, what the step `e` reads on the way to more: asked again as `path_found` asks a whole path, where a test found it
+    /// present.
+    fn step_kept(e: int, v: Reg?) -> Reg? {
+        if v == null || !self.is_step(e) { return v }
+        let from? = self.subject else { return v }
+        if !self.step_found(from.node, e) { return v }
+        let p? = self.path_of(e) else { return v }
+        if self.shared_along(p.root, p.nodes()) { self.still_there(e, v) } else { v }
+    }
 }
 
 impl AvraLowering {
@@ -54,15 +59,6 @@ impl AvraLowering {
         [f for f in (self.found_present)() if f.reads.any((r) -> tree.span_of(r) == here)]
     }
 
-    /// Whether each of the tests `found`, which found what `e` reads present, is followed by code that may have written it:
-    /// refused then.
-    fn outrun(e: int, found: List<SyntaxFound>) -> bool {
-        let runs = found.map((f) -> self.run_between(f.from, e))
-        if runs.is_empty() || runs.any((n) -> n == null) { return false }
-        let _ = self.refuse(e, self.others_may_write(e, runs[0] ?? e))
-        true
-    }
-
     /// Whether the step `s`, among `steps` from the root `root`, reads a `state` field.
     fn state_step(steps: List<int>, root: int, s: int) -> bool {
         let i = steps.index_of(s)
@@ -70,47 +66,11 @@ impl AvraLowering {
         self.field_at(self.read_type(if i == 0 { root } else { steps[i - 1] }), name.written())?.field?.stated() ?? false
     }
 
-    /// `v`, what node `e` reads of a place others may write: refused where each test that found it present is followed by
-    /// code that may have written it, else asked again; as it is where no test found it.
+    /// `v`, what node `e` reads of a place others may write: asked again where a test found it present, as it is where none did.
     fn still_there(e: int, v: Reg?) -> Reg? {
         let held? = v else { return null }
-        let found = self.found_at(e)
-        if found.is_empty() { return held }
-        if self.outrun(e, found) { return null }
+        if self.found_at(e).is_empty() { return held }
         self.void_unless(self.present(held, true), (cx) -> cx.trapped_at(e))
         held
-    }
-
-    /// The first node that may run other code between `from`, where a test began to hold, and the read `r`: a lambda holding
-    /// the read, which runs whenever it is called, or a call.
-    fn run_between(from: int, r: int) -> int? {
-        let t = self.file.meant.tree
-        let made = enclosing(t, r)
-            .find((n) -> from <= n - t.size(n) + 1 && played(t, self.lowering, n, CLOSES_ROLE))
-        made ?? (from..t.count()).find((n) -> self.runs_others(n) && self.may_follow(n, r, from))
-    }
-
-    /// Whether the node `n` runs code that may write what it is not handed: a call of the program's own, a wait, or a
-    /// language verb handed a fn.
-    fn runs_others(n: int) -> bool {
-        if self.resolution.get(n)?.reaches()?.runs() ?? false { return true }
-        let step = AvraStep { tree: self.file.meant.tree, at: n }
-        step.tree.rule_of(n) == parse_avra_rule_id_step &&
-            (step.awaited() != null ||
-                step.argument().any((a) -> self.read_type(self.argument_value(a.at)).head() == FN))
-    }
-
-    /// What is said of the read `e`, found present before the node `ran` ran.
-    fn others_may_write(e: int, ran: int) -> AvraVoice {
-        let t = self.file.meant.tree
-        let called = t.rule_of(ran) == parse_avra_rule_id_step
-        let at = if called { t.around(ran) ?? ran } else { ran }
-        let read = self.text_of(e)
-        let who = if called { "`${self.text_of(at)}`" } else { "whatever runs before this lambda does" }
-        let here = AvraLabel {
-            span: avra_span(self.spanned(at)),
-            said: "`${read}` may be written here",
-        }
-        NULLABLE_WRITTEN.said({"read": read, "ran": who}) with { labels: [here] }
     }
 }

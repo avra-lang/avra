@@ -1,0 +1,269 @@
+// Where a write lands, said by a check: each law of a write is a law of the definition that holds it, so a check of the
+// package refuses what a build of its program does, in the same words, once.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{prelude_built, real_prelude_listed}
+
+/// What a check of the program `text`, the module `kept` beside it, says; what a build says after it where the two differ.
+fn said(text: string, kept: string = "") -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed({})
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), text)
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/kept.av"), kept)
+    let app = AvraPackage { name: "app" }
+    app.list(AvraSources { root: "src", paths: ["src/main.av", "src/kept.av"] })
+    let check = app.checked().map(it.voice.said).join(" / ")
+    let build = app.program("src/main.av").refused.map(it.voice.said).join(" / ")
+    if check == build { check } else { "check: ${check} — build: ${build}" }
+}
+
+/// The refusal of a write along `path` from a binding nothing writes.
+fn kept_whole(path: string) -> string { "`${path}` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may" }
+
+/// The refusal of `arg` at a seat that writes through what it is handed.
+fn unfilled(arg: string) -> string {
+    "`${arg}` fills a seat that writes through it, and a seat that writes is filled by a `mut` place — a `mut` binding, a `mut` seat, or a path from one"
+}
+
+const BAG: string = "type Bag = { items: List<int> }\nimpl Bag {\n    mut fn add(n: int) { self.items.push(n) }\n    fn same_bag() -> Bag { self }\n}\n"
+
+spec "a write to a const" {
+    then "by a verb called on it is refused" { same(said("const XS: List<int> = [1]\nXS.push(4)"), kept_whole("XS")) }
+    then "whose value a call computes is refused" {
+        same(
+            said("fn made() -> List<int> { [1] }\nconst XS: List<int> = made()\nXS.push(4)"),
+            kept_whole("XS"),
+        )
+    }
+    then "along a field of it is refused" { same(said("${BAG}const K = Bag { items: [1] }\nK.items.push(2)"), kept_whole("K")) }
+    then "to an element of it is refused" {
+        same(said("const G: List<List<int>> = [[1], [2]]\nG[0].push(3)"), kept_whole("G"))
+    }
+    then "typed by an alias is refused" { same(said("alias Rows = List<int>\nconst R: Rows = [1]\nR.push(2)"), kept_whole("R")) }
+    then "imported, by its own name or another, is refused" {
+        same(
+            said(
+                "use kept.{XS as YS, ZS}\nYS.push(2)\nZS.push(2)",
+                "export const XS: List<int> = [1]\nexport const ZS: List<int> = [1]\n",
+            ),
+            "${kept_whole("YS")} / ${kept_whole("ZS")}",
+        )
+    }
+    then "by a declared method called on it is refused" {
+        same(said("${BAG}const K = Bag { items: [1] }\nfn f() { K.add(1) }\nf()"), kept_whole("K"))
+    }
+    then "copied into a `mut` binding first, lands" { same(said("const XS: List<int> = [1]\nmut ys = XS\nys.push(2)"), "") }
+}
+
+/// The refusal of a write into `value`, which no binding holds.
+fn unheld(value: string) -> string { "`${value}` is a value no binding holds, and what is written into it no one reads" }
+
+/// A row that writes into a value: the statement, and the value.
+type Into = { s: string, value: string }
+
+const MADE: string = "${BAG}impl Bag {\n    mut fn taken() -> int { self.items.pop() ?? 0 }\n}\nfn made() -> List<int> { [1] }\nmut a = Bag { items: [1] }\nmut xss = [[1]]\nlet _ = [a.items.length, xss.length]\n"
+
+spec "a write to what a call answers" {
+    then "lands where the answer of the method that makes it is read: the value is one of its own" {
+        all_of(
+            [same(said("${MADE}let _ = ${s}"), "") for s in [
+                "made().pop()",
+                "xss.map(it).pop()",
+                "a.same_bag().taken()",
+                "a.same_bag().items.pop()",
+                "xss.first()!.pop()",
+                "Bag { items: [1] }.taken()",
+            ]],
+        )
+    }
+    then "is refused where nothing reads that answer, and where it is assigned" {
+        let rows = table<Into> {
+            s                            | value
+            "made().push(1)"             | "made()"
+            "a.same_bag().add(2)"        | "a.same_bag()"
+            "a.same_bag().items.push(2)" | "a.same_bag()"
+            "xss.first()!.push([4][0])"  | "xss.first()"
+            "Bag { items: [1] }.add(4)"  | "Bag { items: [1] }"
+            "a.same_bag().items = [3]"   | "a.same_bag()"
+            "xss.first()![0] = 3"        | "xss.first()"
+            "made()[0] = 1"              | "made()"
+        }
+        all_of([same(said("${MADE}${r.s}"), unheld(r.value)) for r in rows])
+    }
+    then "lands where the method does more than write it, itself or by a fn it calls" {
+        let more = "impl Bag {\n    mut fn told() { println(\"\${self.items.length}\") }\n    mut fn asked() { self.told() }\n}\n"
+        all_of(
+            [same(said("${MADE}${more}${s}"), "") for s in [
+                "Bag { items: [1] }.told()",
+                "a.same_bag().asked()",
+                "fn f() { Bag { items: [1] }.asked() }",
+            ]],
+        )
+    }
+    then "in another package is refused where the program asks the fn that holds it, and let be where it does not" {
+        let kit = "${BAG}export fn quiet() -> int { 1 }\nexport fn lost() -> int {\n    Bag { items: [1] }.add(4)\n    2\n}\n"
+        let built = (name: string) -> prelude_built("use @q.kit.{${name}}\nlet _ = ${name}()\n", {"@q.kit": kit})
+            .refused
+            .map(it.voice.said)
+            .join(" / ")
+        all_of([same(built("quiet"), ""), same(built("lost"), unheld("Bag { items: [1] }"))])
+    }
+    then "is refused where the value may be one a binding holds, though its answer is read" {
+        all_of(
+            [same(said("${MADE}let k: Bag? = null\nlet _ = ${v}.taken()"), unheld(v)) for v in ["(if true { a } else { Bag { items: [1] } })", "(k ?? a)"]],
+        )
+    }
+}
+
+spec "a write to a place in parentheses" {
+    then "lands where the place in them does, and is refused where it is" {
+        all_of(
+            [
+                same(
+                    said(
+                        "${MADE}(a).add(1)\n(a.items).push(2)\n((xss)[0]).push(3)\n(a).items = [1]",
+                    ),
+                    "",
+                ),
+                same(said("${BAG}let k = Bag { items: [1] }\n(k).add(1)"), kept_whole("k")),
+                same(
+                    said("${BAG}let k = Bag { items: [1] }\n(k).items = [1]"),
+                    kept_whole("(k).items"),
+                ),
+            ],
+        )
+    }
+}
+
+/// A record whose method writes it, and one that may hold it.
+const HELD: string = "type R = { n: int }\nimpl R { mut fn bump() { self.n = self.n + 1 } }\ntype H = { r: R? }\n"
+
+spec "a write through `!` or `?.`" {
+    then "lands along a path from a `mut` binding, a seat and a `state`" {
+        all_of(
+            [same(said("${HELD}${s}"), "") for s in [
+                "mut a: R? = R { n: 0 }\na!.n = 2\na!.bump()\na?.bump()\na! = R { n: 1 }",
+                "mut h: H? = H { r: null }\nh?.r?.bump()\nh!.r!.bump()",
+                "fn on(mut r: R?) {\n    r!.n = 1\n    r?.bump()\n}",
+                "state s: R? = null\nfn f() { s?.bump() }",
+            ]],
+        )
+    }
+    then "is refused from a binding nothing writes, and in a method that writes no receiver" {
+        all_of(
+            [
+                same(said("${HELD}let a: R? = R { n: 0 }\na?.bump()"), kept_whole("a")),
+                same(said("${HELD}let a: R? = R { n: 0 }\na!.n = 1"), kept_whole("a!.n")),
+                same(
+                    said("${HELD}impl H { fn turn() { self.r?.bump() } }"),
+                    "`turn` writes `self`, and only a `mut fn` writes its receiver",
+                ),
+            ],
+        )
+    }
+    then "is refused where it takes a member past what a `?.` answers, and where a seat is replaced whole" {
+        all_of(
+            [
+                same(
+                    said("${HELD}mut h: H? = H { r: null }\nh?.r.n = 2"),
+                    "`R?` may be absent, and a value that may be absent has no member `n`",
+                ),
+                same(
+                    said("${HELD}fn on(mut r: R?) { r! = R { n: 1 } }"),
+                    "`r` is a seat, and a seat is written along a path from it, never replaced whole",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a receiver its own call hands on" {
+    then "is refused at a seat, and in a lambda that carries it" {
+        let shared = (o: string, read: string) -> "the seat `self` writes through `${read}`, and the seat `${o}` of the same call reaches it through `${read}` — a place a seat writes through is handed to no other seat of its call"
+        let run = "type Bag = { items: List<int> }\nimpl Bag {\n    mut fn from(o: Bag) { self.items = o.items }\n    mut fn run(f: fn() -> int) { self.items.push(f()) }\n}\n"
+        all_of(
+            [
+                same(said("${run}mut v = Bag { items: [1] }\nv.from(v)"), shared("o", "v")),
+                same(
+                    said("${run}state s = Bag { items: [1] }\ns.run(() -> s.items.length)"),
+                    shared("f", "s"),
+                ),
+                same(said("mut xs = [1]\nxs.push(xs.length)"), ""),
+                same(
+                    said(
+                        "${run}mut v = Bag { items: [1] }\nv.from(Bag { items: v.items })\nv.items.push([v].length)",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a write to a `state` binding" {
+    then "lands from its fn, a lambda, and another fn's body where it is the module's" {
+        same(
+            said(
+                "state hits = 0\nfn hit() { hits = hits + 1 }\nfn f() {\n    state s = 0\n    let up = () -> { s = s + 1 }\n    up()\n    s = 2\n}\nhit()\nf()",
+            ),
+            "",
+        )
+    }
+}
+
+spec "a seat" {
+    then "of a named fn type is filled where the value is called, never where a fn is made one" {
+        let add = "fn add(mut xs: List<int>) { xs.push(1) }\nmut xs = [0]\n"
+        all_of(
+            [
+                same(
+                    said(
+                        "type Writes = fn(mut List<int>) -> void\n${add}let w = Writes(add)\nw(xs)",
+                    ),
+                    "",
+                ),
+                same(
+                    said(
+                        "type Writes<T> = fn(mut List<T>) -> void\n${add}let w = Writes<int>(add)\nw(xs)",
+                    ),
+                    "",
+                ),
+                same(
+                    said(
+                        "type Writes = fn(mut List<int>) -> void\n${add}let w = Writes(add)\nw([0])",
+                    ),
+                    unfilled("[0]"),
+                ),
+            ],
+        )
+    }
+    then "that writes takes no value nothing holds: a literal, what a call answers, a field of what a call answers" {
+        let into = "type Bag = { items: List<int> }\nfn into(mut xs: List<int>) { xs.push(1) }\nfn count(mut n: int) {}\nfn bag() -> Bag { Bag { items: [1] } }\nmut ys = [1]\n"
+        all_of(
+            [
+                same(said("${into}into([4])"), unfilled("[4]")),
+                same(said("${into}into(bag().items)"), unfilled("bag().items")),
+                same(said("${into}count(3)"), unfilled("3")),
+                same(said("${into}into(4)"), "`into` takes `List<int>` for `xs`, and this is `int`"),
+                same(said("${into}into(ys)\ninto((ys))"), ""),
+            ],
+        )
+    }
+    then "taking a `state` place is filled by a binding, a field or a seat of that kind, and by nothing else" {
+        let up = "type T = { state n: int, k: int }\nfn up(state c: int) { c = c + 1 }\nfn on(state c: int) { up(c) }\nlet t = T { n: 1, k: 2 }\nstate l = 3\n"
+        let refused = (arg: string) -> "`${arg}` fills a `state` seat, and a `state` seat takes a `state` place — a `state` binding, a `state` field, or a `state` seat passed on"
+        all_of(
+            [
+                same(said("${up}up(l)\non(l)\nup(t.n)"), ""),
+                same(
+                    said("${up}up(t.k)\nup(4)\nup(l + 1)"),
+                    ["t.k", "4", "l + 1"].map(refused).join(" / "),
+                ),
+            ],
+        )
+    }
+}

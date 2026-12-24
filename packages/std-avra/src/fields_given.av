@@ -1,0 +1,420 @@
+//! WHAT GIVES A RECORD ITS FIELDS, read off its tree and its types: which statements of an instance's block are children, the
+//! list each lands in, and the list that takes what the rest leave. One reading, for the laws a check says of a record and
+//! for the lowering that makes it.
+//!
+//! COST: one read of each member a block writes, and of each list field for a child.
+use @std.engine.marks.{whole}
+use @std.syntax.{FN, NULLABLE, SyntaxHead, SyntaxTree, SyntaxType, UNION, head_named}
+use avra.{
+    AvraAssign,
+    AvraHandler,
+    AvraInstance,
+    AvraMember,
+    AvraRecord,
+    AvraSettings,
+    AvraStmt,
+    parse_avra_rule_id_handler,
+    parse_avra_rule_id_ident,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_led,
+    parse_avra_rule_id_led_headed,
+    parse_avra_rule_id_record,
+    parse_avra_rule_id_settings,
+    parse_avra_rule_id_stmt,
+    parse_avra_rule_id_targs,
+    parse_avra_rule_id_typed_headed,
+    parse_avra_rule_id_wanted,
+}
+use features.components.types.{AvraLayers as ComponentLayers}
+use features.keys.types.{AvraLayers as KeysLayers, key_seat, unwrapped}
+use field_reads.{fields_over}
+use held_as.{AvraLaying as HeldLaying}
+use impl_lookup.{AvraLayers as ImplLayers}
+use items.{DEFAULT, avra_lowering}
+use layouts.{
+    AvraLaidField,
+    AvraLaying,
+    DYN_HEAD,
+    LANGUAGE_TYPES,
+    LIST,
+    RESULT_HEAD,
+    avra_answer,
+    avra_element_type,
+}
+use leaves.{gives_value, leaves_under}
+use lowers.{AvraFields, TEXT, filled_role}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraLayers, AvraTypedFile}
+
+export impl AvraLayers {
+    /// Whether a value of `own` fills the `Key` seat `t`: a key itself, or a value a key is made from.
+    fn key_takes(own: SyntaxType, t: SyntaxType) -> bool {
+        if !key_seat(t) { return false }
+        let h? = unwrapped(own).head() else { return false }
+        key_seat(own) || self.key_part(h, []) != null
+    }
+}
+
+/// The field an instance's own name fills, where its record has one of text.
+export const NAME_FIELD: string = "name"
+
+/// The field a repeated component row wears its key in.
+export const KEY_FIELD: string = "key"
+
+/// The fields a value of the record type `owner` holds, in order, each spread read as its record's; none where it names no
+/// record.
+@whole("a record spread gives, and is held to, every field it has")
+export fn record_fields(laying: AvraLaying, owner: SyntaxType) -> AvraFields? {
+    let head? = owner.head() else { return null }
+    let laid? = laying.fields_of(head) else { return null }
+    fields_over(owner, laid)
+}
+
+/// The fields of the record type `owner` that making one is judged by; none where it names no record.
+export fn record_judged(laying: AvraLaying, owner: SyntaxType) -> AvraFields? {
+    let head? = owner.head() else { return null }
+    let told? = laying.fields_judged(head) else { return null }
+    fields_over(owner, told)
+}
+
+export impl AvraLaying {
+    /// The fields of the record `h` that making one is judged by, each placed among them: each a value must give, each a
+    /// child, a block or the instance's own name may fill, its key, and each `state` one. Any other is given or left, and no
+    /// law asks which.
+    fn fields_judged(h: SyntaxHead) -> List<AvraLaidField>? {
+        let kept = (self.reads.judged)(h)
+        if kept != null { kept!.fields } else { self.judged_among(h) }
+    }
+
+    /// `fields_judged`, read off every field of `h`.
+    fn judged_among(h: SyntaxHead) -> List<AvraLaidField>? {
+        let all? = self.fields_of(h) else { return null }
+        let told = all.filter((f) -> self.judges(f))
+        [told[i] with { at: i } for i in 0..told.length]
+    }
+
+    /// Whether making a record is judged by its field `f`: one whose type its record's arguments settle may be any.
+    fn judges(f: AvraLaidField) -> bool {
+        if !f.defaulted || f.stated() || [NAME_FIELD, KEY_FIELD].contains(f.name) { return true }
+        let t = self.seen(avra_answer(f.member) ?? f.member)
+        t.is_param() || t.head() == LIST || t.head() == FN
+    }
+}
+
+export impl AvraFields {
+    /// Whether an instance's own name fills one of them: `name`, a text.
+    fn names_itself() -> bool {
+        let i = self.names.index_of(NAME_FIELD)
+        i >= 0 && self.type_at(i)?.head() == head_named(TEXT)
+    }
+
+    /// Whether the compiler fills the field `i` where nothing gives it.
+    fn role_at(i: int) -> bool {
+        let t? = self.type_at(i) else { return false }
+        filled_role(t) != null
+    }
+}
+
+/// A child a block writes: its node, the field it lands in where that is settled before the others are read — it is a run of
+/// it, or is gathered into it — and whether a statement leaves it, so that no other field is asked.
+export type AvraChildAt = { at: int, slot: int? = null, left: bool = false }
+
+/// Where the children of a record land: the field of each, in the order written; the first that no field takes; and the
+/// one list left open that is filled empty where there is none.
+export type AvraLandings = { fields: List<int>, stray: int? = null, empty: int? = null }
+
+/// Whether a value of `t` holds nothing, as the language's own table lays `void` and `never`.
+fn holds_nothing(t: SyntaxType) -> bool {
+    let own? = LANGUAGE_TYPES.get(t.head()?.plain() ?? "") else { return false }
+    own.layout is .Void
+}
+
+/// A record being made: its fields, the tree its block stands in, and the type of a node of that tree.
+export type AvraRecordPlacing = {
+    tree: SyntaxTree,
+    laying: AvraLaying,
+    declared: AvraLayers,
+    fields: AvraFields,
+    typed: fn(int) -> SyntaxType,
+}
+
+export impl AvraRecordPlacing {
+    /// The child the member `n` writes: an instance, one led by its head, or a value the record lists; none for a setting, a
+    /// binding, a loop, or any other statement.
+    fn child_at(n: int) -> AvraChildAt? {
+        let plain? = member_stmt(self.tree, n)?.plain() else { return null }
+        let at? = plain.instance()?.at ?? self.led_in(plain.at) ?? self.valued(plain.assign()) else { return null }
+        AvraChildAt { at: at, slot: self.run_in(at) }
+    }
+
+    /// The instance led by its head that the statement at `at` holds, where it holds one.
+    fn led_in(at: int) -> int? { self.tree.children(at).find((x) -> self.tree.rule_of(x) == parse_avra_rule_id_led) }
+
+    /// Whether the member `n` may leave values the record's lists gather: a loop, or a statement that is no setting, binding
+    /// or child written alone.
+    fn gathers_in(n: int) -> bool {
+        let plain? = member_stmt(self.tree, n)?.plain() else { return false }
+        plain.control() != null ||
+            (plain.assign() != null && plain.assign()!.set() == null && self.child_at(n) == null)
+    }
+
+    /// The values among the nodes `leaves` a statement leaves, each with the list it lands in; none there for one that lands
+    /// in none.
+    fn gathered(leaves: List<int>) -> List<AvraChildAt> {
+        leaves
+            .filter((v) -> gives_value(self.tree, v) && !holds_nothing((self.typed)(v)))
+            .map((v) -> AvraChildAt { at: v, slot: self.landing(v, (_i) -> true), left: true })
+    }
+
+    /// Each list field a child may land in, in the order it is declared.
+    fn slots() -> List<int> { [i for i in 0..self.fields.names.length if !self.fields.stated_at(i) && self.holds_children(self.fields.type_at(i))] }
+
+    /// Where the children `written` land: each in the list its type names, after what a setting writes — `given` whether one
+    /// gives a field a value.
+    fn landings(written: List<AvraChildAt>, given: fn(string) -> bool) -> AvraLandings {
+        let unset = (i: int) -> !given(self.fields.names[i])
+        if written.is_empty() {
+            let open = self.slots().filter(unset)
+            return AvraLandings {
+                fields: [],
+                empty: if open.length == 1 && !self.fields.defaulted[open[0]] { open[0] } else { null },
+            }
+        }
+        let landed = written
+            .map((c) -> c.slot ?? if c.left { null } else { self.landing(c.at, unset) })
+        let stray = landed.find_index(it == null)
+        AvraLandings { fields: if stray == null { landed.map(it!) } else { [] }, stray: stray }
+    }
+
+    /// The list field the value at `at` lands in: the only one there is, whose seat the check held it to; else the one list of
+    /// its type, or that it is a list of the same type as. Else, of those it fills: the only one, the `@default` one, or the
+    /// only one of those `unset` says no setting writes. None where none or several take it.
+    fn landing(at: int, unset: fn(int) -> bool) -> int? {
+        let slots = self.slots()
+        if slots.length <= 1 { return slots.first() }
+        let t = (self.typed)(at)
+        let own = slots.filter((i) -> self.fields.type_at(i) == t || self.listed_at(i) == t)
+        let taking = if own.is_empty() { slots.filter((i) -> self.takes(i, t)) } else { own }
+        if taking.length <= 1 { return taking.first() }
+        let marked = taking.filter((i) -> self.slot_defaulted(i))
+        if marked.length == 1 { return marked[0] }
+        let free = taking.filter(unset)
+        if free.length == 1 { free[0] } else { null }
+    }
+
+    /// What the list field `i` is a list of.
+    fn listed_at(i: int) -> SyntaxType? {
+        let t? = self.fields.type_at(i) else { return null }
+        avra_element_type(t, self.laying)
+    }
+
+    /// Whether the list field `i` takes a value of the type `t`, or each value of a list of the type `t`.
+    fn takes(i: int, t: SyntaxType) -> bool {
+        let element? = self.listed_at(i) else { return false }
+        if self.seats(t, element) { return true }
+        let each? = avra_element_type(t, self.laying) else { return false }
+        avra_element_type(element, self.laying) == null && self.seats(each, element)
+    }
+
+    /// Whether a value of the type `own` fills a seat of `want`, as lowering lays it there: its type, or what a name, a
+    /// nullable, a `Result` or a union stands over; a `dyn` of a trait it implements; a key made from it; one of its own
+    /// constructor whose parts the seat takes.
+    fn seats(own: SyntaxType, want: SyntaxType) -> bool {
+        if own.open() || own == want || self.declared.key_takes(own, want) { return true }
+        let of = self.laying.seen(want)
+        if own == of { return true }
+        let h = of.head()
+        when {
+            h == NULLABLE -> self
+                .seats(if own.nullable() { own.args()[0] } else { own }, of.args()[0])
+            h == RESULT_HEAD -> self.seats(own, of.args()[0])
+            h == UNION -> (if own.head() == UNION { own.args() } else { [own] })
+                .all((m) -> of.args().any((w) -> self.seats(m, w)))
+            h == DYN_HEAD -> self.declared.implemented(own, of.args()[0]) != false
+            _ -> own.head() == h &&
+                h != FN &&
+                own.args().length == of.args().length &&
+                (0..of.args().length).all((i) -> self.seats(own.args()[i], of.args()[i])) &&
+                self.laying.turns_as(own, of, [])
+        }
+    }
+
+    /// Whether the field `i` is the `@default` slot an instance's bare statements fill.
+    fn slot_defaulted(i: int) -> bool {
+        let head? = self.fields.owner.head() else { return false }
+        self
+            .declared
+            .named_in(head, self.fields.names[i])
+            .any((ms) -> ms.any(it.marks.has(DEFAULT)))
+    }
+
+    /// Whether a field of type `t` is a list of `have`: its type whole, or a `dyn` of a trait it implements.
+    fn lists(t: SyntaxType?, have: SyntaxType) -> bool {
+        let field? = t else { return false }
+        let element? = avra_element_type(field, self.laying) else { return false }
+        if have == element { return true }
+        if element.head() != DYN_HEAD { return false }
+        let of? = element.args().first() else { return false }
+        self.declared.implemented(have, of) == true
+    }
+
+    /// The list field the node `at` is a run of children of: the one of the field's own type, else one that takes each of its
+    /// elements and not the list as one child; none for any other.
+    fn run_in(at: int) -> int? {
+        let t = (self.typed)(at)
+        let own = self.slots().filter((i) -> self.fields.type_at(i) == t)
+        if own.length > 1 { return self.landing(at, (_i) -> true) }
+        if own.length == 1 { return own[0] }
+        let each? = avra_element_type(t, self.laying) else { return null }
+        self.slots().find((i) -> self.lists(self.fields.type_at(i), each) && !self.lists(self.fields.type_at(i), t))
+    }
+
+    /// Whether the field type `t` is a list whose elements a child may be: any list a record writes, never one the compiler
+    /// fills.
+    fn holds_children(t: SyntaxType?) -> bool {
+        let held? = t else { return false }
+        filled_role(held) == null && avra_element_type(held, self.laying) != null
+    }
+
+    /// The node of the statement `a` where it is a value, written in a block, of a type a field lists, or a list of one: a
+    /// child, as an instance written there is — `cli { sweep_spec() }` — or a run of them.
+    fn valued(a: AvraAssign?) -> int? {
+        let s? = a else { return null }
+        if s.set() != null { return null }
+        let at? = s.expr()?.at else { return null }
+        if self.slots().any((i) -> self.lists(self.fields.type_at(i), (self.typed)(at))) ||
+            self.run_in(at) != null { at } else { null }
+    }
+}
+
+/// The statement the member `n` of `t` writes: its own, or the one a `wanted` child of it holds.
+export fn member_stmt(t: SyntaxTree, n: int) -> AvraStmt? {
+    let own = AvraMember { tree: t, at: n }.stmt()
+    if own != null { return own }
+    let wanted? = t.nodes_in(n).find((x) -> t.rule_of(x) == parse_avra_rule_id_wanted) else { return null }
+    let s? = t.nodes_in(wanted).find((x) -> t.rule_of(x) == parse_avra_rule_id_stmt) else { return null }
+    AvraStmt { tree: t, at: s }
+}
+
+/// Whether the block `settings` of `t` is written as a fn — `hook { q -> … }` — and still stands so: no fn field took it.
+export fn written_as_fn(t: SyntaxTree, settings: int) -> bool { t.children(settings).any((k) -> t.rule_of(k) == parse_avra_rule_id_ident) }
+
+/// What makes a record at a node: the node, how the fields it is judged by are placed, the members its block writes, the name its instance
+/// binds, and the node of its head.
+export type AvraMaking = { at: int, placing: AvraRecordPlacing, members: List<int>, named: string? = null, head: int? = null }
+
+/// The rules a record is made by: a literal, an instance, and one led by a head.
+export const MAKERS: List<int> = [
+    parse_avra_rule_id_record,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_led,
+    parse_avra_rule_id_led_headed,
+    parse_avra_rule_id_typed_headed,
+]
+
+export impl AvraTypedFile {
+    /// What the node `e` makes a record of, read once for every law that asks; none where it makes none, or one whose type is
+    /// not known.
+    fn making_at(e: int) -> AvraMaking? {
+        let held = self.makings.get().get(e)
+        if held != null { return held }
+        let made? = self.making_read(e) else { return null }
+        self.makings.put(e, made)
+        made
+    }
+
+    /// `making_at`, read off the tree.
+    fn making_read(e: int) -> AvraMaking? {
+        let tree = self.meant.tree
+        let owner = self.typed.type_at(e)
+        if owner.refused() { return null }
+        let laying = self.seen.laying()
+        let fields? = record_judged(laying, owner) else { return null }
+        let placing = AvraRecordPlacing {
+            tree: tree,
+            laying: laying,
+            declared: self.seen,
+            fields: fields,
+            typed: self.typed.type_at,
+        }
+        let made = AvraMaking { at: e, placing: placing, members: [] }
+        if tree.rule_of(e) == parse_avra_rule_id_record { return made with { members: AvraRecord { tree: tree, at: e }.init().map(it.at) } }
+        let settings = tree.nodes_in(e).find((x) -> tree.rule_of(x) == parse_avra_rule_id_settings)
+        if settings != null && written_as_fn(tree, settings!) { return null }
+        let members = if settings == null { [] } else { AvraSettings { tree: tree, at: settings! }.member().map(it.at) }
+        if tree.rule_of(e) == parse_avra_rule_id_instance { return made with { members: members, named: AvraInstance { tree: tree, at: e }.bound()?.written() } }
+        made with { members: members, head: tree
+            .nodes_in(e)
+            .find(
+                (n) -> (settings == null || n < settings!) &&
+                    tree.rule_of(n) != parse_avra_rule_id_targs,
+            ) }
+    }
+
+    /// The node making the record the member `e` writes a field of: a literal's, or that of the instance whose block it is in.
+    fn maker_of(e: int) -> int? {
+        let tree = self.meant.tree
+        let up? = self.around(e) else { return null }
+        let at = if tree.rule_of(up) == parse_avra_rule_id_settings { self.around(up) ?? up } else { up }
+        if MAKERS.contains(tree.rule_of(at) ?? -1) { at } else { null }
+    }
+
+    /// The fields the record `m` makes is given by name: by a setting, a handler, a record spread, its head, or the name its
+    /// instance binds.
+    fn given_names(m: AvraMaking) -> List<string> {
+        let tree = m.placing.tree
+        let written = m.members.flat_map((n) -> self.member_gives(tree, n))
+        let owner = m.placing.fields.owner.head()
+        let seat = if m.head == null || owner == null { null } else { self.seen.head_seat(owner!) }
+        let named = if m.named == null || !m.placing.fields.names_itself() { null } else { NAME_FIELD }
+        written.concat([n! for n in [seat, named] if n != null])
+    }
+
+    /// The fields the member `n` of `t` gives a value.
+    @whole("a spread gives every field its record has")
+    fn member_gives(t: SyntaxTree, n: int) -> List<string> {
+        let m = AvraMember { tree: t, at: n }
+        let handler = t.nodes_in(n).find((x) -> t.rule_of(x) == parse_avra_rule_id_handler)
+        if handler != null { return [w! for w in [AvraHandler { tree: t, at: handler! }.event()?.written()] if w != null] }
+        let spread = m.spread()
+        if spread != null { return record_fields(self.seen.laying(), self.typed.type_at(spread!.at))?.names ?? [] }
+        [w! for w in [m.word()?.written()] if w != null]
+    }
+
+    /// Whether `m` spreads a value that is no record known here, so what it gives is not known either.
+    fn spreads_unread(m: AvraMaking) -> bool {
+        [s!.at for n in m.members for s in [AvraMember { tree: m.placing.tree, at: n }.spread()] if s != null]
+            .any((s) -> record_judged(self.seen.laying(), self.typed.type_at(s)) == null)
+    }
+
+    /// The children the block of `m` writes, each value its other statements leave among them.
+    fn children_of(m: AvraMaking) -> List<AvraChildAt> {
+        let p = m.placing
+        m
+            .members
+            .flat_map(
+                (n) -> {
+                    let c = p.child_at(n)
+                    when {
+                        c != null -> [c!]
+                        p.gathers_in(n) -> p
+                            .gathered(
+                                leaves_under(
+                                    p.tree,
+                                    avra_lowering(),
+                                    null,
+                                    member_stmt(p.tree, n)?.at ?? n,
+                                ),
+                            )
+                        _ -> []
+                    }
+                },
+            )
+    }
+
+    /// Where the children `children` of `m` land.
+    fn lands(m: AvraMaking, children: List<AvraChildAt>) -> AvraLandings {
+        let given = self.given_names(m)
+        m.placing.landings(children, (name) -> given.contains(name))
+    }
+}

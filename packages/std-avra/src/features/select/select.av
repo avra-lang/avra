@@ -5,28 +5,15 @@
 use fitted.mod.{made_args}
 use @std.ir.{BoxKind, Ins, Layout, Operation, Reg}
 use @std.syntax.{NULLABLE, SyntaxLowered, SyntaxType, made_type}
-use avra.{AvraPostfix, AvraSel_arm, AvraStep}
-use items.{AvraVoice, avra_shown}
+use avra.{AvraPostfix, AvraSel_arm}
+use instance_owed.{AvraLowering as OwedLowering}
+use items.{AvraVoice}
 use field_reads.{AvraLowering as FieldsLowering}
-use layouts.{LIST, avra_layout}
-use tasks_held.{AvraLaying as TasksLaying}
+use layouts.{avra_layout}
 use lowers.{AvraLowering, AvraSubject, lowering, rows}
-use types.{INSTANT, INTERVAL, SUPPLY, TAKEN, unwaited}
-use features.select.voices.{SELECT_ONLY_CATCHALL, SELECT_TWO_CATCHALLS, SELECT_UNWAITABLE}
-
-/// What an arm waits on, as the scan reads it.
-enum Waits {
-    /// A task: ready once it ended.
-    Task
-    /// A list of tasks: ready once a member answered, the first to answer taken.
-    Tasks
-    /// A `Source`: ready once it holds an item.
-    Source
-    /// A `Source`'s `.ended`: ready once it can hand over no more.
-    Ended
-    /// A `Deadline`: ready once the clock passed it.
-    Timer
-}
+use types.{INTERVAL, TAKEN, unwaited}
+use features.select.voices.{unwaitable}
+use features.select.waits.{AvraEndedHead, AvraLayers as WaitsLayers, AvraWaits, ENDED, ended_head}
 
 /// One waiting arm, read for the scan: its place, what it waits on and its type, its guard's answer where one is
 /// written, the cell a list arm leaves its pick in, its binder nodes and its body.
@@ -40,15 +27,12 @@ type Waiting = {
     index: int?,
     bound: int?,
     body: int,
-    kind: Waits,
+    kind: AvraWaits,
 }
 
 /// A `select` laid out for its loop: its waiting arms in written order, the `else` body where one stands, and the cell
 /// its answer is kept in, none where it answers nothing.
 type Scanning = { e: int, waits: List<Waiting>, other: int?, answer: Reg?, l: Layout, t: SyntaxType, fair: bool }
-
-/// An `.ended` head: its postfix path, and the node whose value is the supply the path reads.
-type EndedHead = { path: AvraPostfix, subject: int }
 
 /// The heads, then the loop, then the answer the taken arm left.
 @lowering
@@ -59,11 +43,9 @@ fn selected(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let tree = cx.file.meant.tree
     let views = arms.map((a) -> AvraSel_arm { tree: tree, at: a })
     let others = [v.body()!.at for v in views if v.otherwise() != null || v.always() != null]
-    if others.length > 1 { return cx.refuse(e, two_catchalls()) }
     let waits = [j for j, v in views if v.otherwise() == null && v.always() == null]
         .filter_map((j) -> cx.waiting(e, views[j], j))
     if waits.length + others.length != arms.length { return null }
-    if waits.is_empty() && others.length > 0 { return cx.refuse(e, only_catchall()) }
     let l = cx.answered_in(e)
     let answer = if l is .Void { null } else { cx.minted(l, (r) -> Ins.Alloca(r)) }
     if answer != null { cx.ins.push(Ins.Store(answer!, cx.zero(l))) }
@@ -91,17 +73,11 @@ impl AvraLowering {
     fn waiting(e: int, v: AvraSel_arm, j: int) -> Waiting? {
         let head? = v.head() else { return null }
         let body? = v.body() else { return null }
-        let ended = self.ended_head(head.at)
+        let ended = ended_head(self.file.meant.tree, head.at)
         let node = ended?.subject ?? head.at
         let ty = self.type_of(node)
-        let kind? = (if ended != null { if self.type_marked(ty, SUPPLY) { Waits.Ended } else { null } } else { self.waits_of(ty) }) else {
-            return self.unwaiting(head.at, unwaitable(ty))
-        }
-        let hands_over = match kind {
-            .Task or .Tasks or .Source -> true,
-            .Ended or .Timer -> false,
-        }
-        if !hands_over && v.bound() != null { return self.unwaiting(head.at, unwaited(self.text_of(head.at))) }
+        let kind? = self.declared.waits_of(ty, ended != null) else { return self.unwaiting(head.at, unwaitable(ty)) }
+        if !kind.hands_over() && v.bound() != null { return self.unwaiting(head.at, unwaited(self.text_of(head.at))) }
         let guard = v.guard()
         let live = match guard {
             g? -> self.lowered(g.at)
@@ -127,21 +103,8 @@ impl AvraLowering {
         }
     }
 
-    /// The `Source` an `.ended` head reads, where the head is written so — however many steps lead to `.ended`.
-    fn ended_head(head: int) -> EndedHead? {
-        let path? = self.postfix_under(head) else { return null }
-        let root? = path.primary() else { return null }
-        let steps = path.step()
-        if steps.is_empty() { return null }
-        let last = AvraStep { tree: self.file.meant.tree, at: steps[steps.length - 1].at }
-        let named? = last.named() else { return null }
-        if last.dot() == null || named.written() != ENDED { return null }
-        let subject = if steps.length == 1 { root.at } else { steps[steps.length - 2].at }
-        EndedHead { path: path, subject: subject }
-    }
-
     /// The supply an `.ended` head reads, lowered under the guard `live`: a false guard reads none.
-    fn guarded_prefix(ended: EndedHead, ty: SyntaxType, live: Reg?) -> Reg? {
+    fn guarded_prefix(ended: AvraEndedHead, ty: SyntaxType, live: Reg?) -> Reg? {
         let l? = avra_layout(ty, self.laying) else { return self.unlaid_at(ended.subject, ty) }
         let open? = live else { return self.prefix_read(ended.path) }
         self.chosen(l, open, (x) -> x.prefix_read(ended.path), (x) -> x.zero(l))
@@ -160,17 +123,6 @@ impl AvraLowering {
         at.held
     }
 
-    /// What an arm of type `ty` waits on, by its declaration: none where it waits on nothing an arm reads.
-    fn waits_of(ty: SyntaxType) -> Waits? {
-        let read = self.shape_seen(ty)
-        let many = self.laying.tasks_held(ty)
-        if many == false && !read.nullable() { return Waits.Task }
-        if many == true && read.head() == LIST { return Waits.Tasks }
-        if self.type_marked(ty, SUPPLY) { return Waits.Source }
-        if self.type_marked(ty, INSTANT) || self.type_marked(ty, INTERVAL) { return Waits.Timer }
-        null
-    }
-
     /// The instant a timer arm waits for: an `@instant`'s `at`, or an `@interval`'s `span` from now, the `select`
     /// being entered.
     fn instant_of(node: int, read: Reg, ty: SyntaxType) -> Reg? {
@@ -178,16 +130,6 @@ impl AvraLowering {
         let ns? = self.field_read(node, read, ty, SPAN, Layout.Word) else { return null }
         let now? = self.row_called("avra_now_ns", [], Layout.Word) else { return null }
         self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Add, now, ns))
-    }
-
-    /// The chain `n` stands for, through the nodes that hold one child alone.
-    fn postfix_under(n: int) -> AvraPostfix? {
-        let tree = self.file.meant.tree
-        let path = AvraPostfix { tree: tree, at: n }
-        if path.primary() != null { return path }
-        let kids = tree.children(n)
-        if kids.length != 1 { return null }
-        self.postfix_under(kids[0])
     }
 
     /// The head `node`, of `ty`, read under the guard `live`: a false guard reads none.
@@ -199,7 +141,7 @@ impl AvraLowering {
 
     /// No arm: `voice` said at `at`.
     fn unwaiting(at: int, voice: AvraVoice) -> Waiting? {
-        let _ = self.refuse(at, voice)
+        let _ = self.refuse_typed(at, voice)
         null
     }
 
@@ -447,7 +389,6 @@ impl AvraLowering {
 /// A supply's verbs, by the names its record gives them.
 const READY: string = "ready"
 const ARM: string = "arm"
-const ENDED: string = "ended"
 
 /// A timer's fields, by the names its record gives them.
 const AT: string = "at"
@@ -461,8 +402,3 @@ const SITE: string = "select"
 
 // ── Voices ──────────────────────────────────────────────────────
 
-fn two_catchalls() -> AvraVoice { SELECT_TWO_CATCHALLS.said({}) }
-
-fn only_catchall() -> AvraVoice { SELECT_ONLY_CATCHALL.said({}) }
-
-fn unwaitable(t: SyntaxType) -> AvraVoice { SELECT_UNWAITABLE.said({"t": avra_shown(t)}) }

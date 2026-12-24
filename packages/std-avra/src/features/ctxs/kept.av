@@ -4,22 +4,26 @@
 //! where `@std/program` declares it and its fn answers declarations: its questions and its `@memo` alike, and any it adds.
 //! NOTHING IS SAID HERE of a question of `@std/engine`, which keeps its answer whatever context its body read.
 //!
-//! COST: nothing for a file that marks no fn so; else one question a package, and one a fn reached.
+//! A `once fn` ANSWERS EVERY CALL ALIKE, so it is held as one so marked is: under another context a later call would be told
+//! what the first one read.
+//!
+//! COST: nothing for a file that declares no fn so kept; else one question a fn reached, and one a context those read or set.
 use @std.engine.marks.{question}
+use @std.meta.{source}
 use @std.syntax.{SyntaxHead}
 use declarations.{AvraRefusal}
 use features.ctxs.unset.{unset_from}
-use features.ctxs.voices.{context_kept_for_all}
-use imports.{ITSELF, in_tests, refusal_at}
+use features.ctxs.voices.{context_kept_for_all, context_once}
+use imports.{ITSELF, refusal_at}
 use items.{AvraItemKind, AvraSourceFile, AvraSymbol, avra_home_of}
 use package.{AvraAnnotated, AvraPackage, AvraPart}
 use package_laws.{file_law}
-use types.{module_dir}
 
 /// The package whose marks keep a fn's answers, each that answers declarations.
 const KEEPER: string = "@std.program"
 
 /// The engines a kept question is asked of, by the package and the name each is declared by.
+@source
 const ASKED: Map<string, string> = {"@std.program": "QueryEngine", "@std.engine": "Engine"}
 
 /// Each fn of the file `file`, or method of its impls, that a mark keeps the answers of and whose body reads a context.
@@ -29,10 +33,12 @@ fn kept_reads(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
     let faces = surface.faces
     let kept = (marks: List<string>) -> marks.any((m) -> keeps(p.annotation(file, surface, m)))
     if !faces.any((f) -> kept(f.marks.keys()) || f.members.any((m) -> kept(m.marks.keys()))) { return [] }
-    let read = p.contexts_apart_at(file)
     // the name each is declared by once a wrapper has taken the written one
     let named = p.placed(file).faces
-    let said = (i: int, shown: string, body: AvraSymbol) -> unset_from(p.context_use(body), read)
+    let said = (i: int, shown: string, body: AvraSymbol) -> unset_from(
+        p.context_use(body),
+        read_apart,
+    )
         .take(1)
         .map((u) -> refusal_at(ITSELF, i, context_kept_for_all(shown, u.context.name(), u.route)))
     [r for i, f in faces if f.declared.kind == AvraItemKind.Fn && kept(f.marks.keys()) for r in said(
@@ -53,33 +59,40 @@ fn kept_reads(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
         )
 }
 
+/// Each `once fn` of the file `file` whose body reads a context it does not set itself.
+@file_law
+fn once_reads(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
+    let faces = p.surface(file).faces
+    if !faces.any(it.once) { return [] }
+    [refusal_at(ITSELF, i, context_once(name, u.context.name(), u.route)) for i, f in faces if f.once for name in [f.declared.name ?? ""] for u in unset_from(
+        p.context_use(AvraSymbol { head: p.head_in(file, name), package: p.name }),
+        read_apart,
+    )
+        .take(1)]
+}
+
 export impl AvraPackage {
-    /// Each context a question kept in the file `file` may read by name and answers nothing of: those of the libraries it
-    /// reads, and of its own package's tests those standing in a directory it reaches.
-    fn contexts_apart_at(file: AvraSourceFile) -> List<SyntaxHead> {
-        if !in_tests(file.path()) { return self.contexts_apart() }
-        let root = self.source_root()
-        let reached = self.test_dirs_reached(module_dir(file.path(), root))
-        self
-            .contexts_apart()
-            .concat(
-                [c for f in self.files_in([AvraPart.Tests]) if reached.contains(module_dir(f.path(), root)) for c in self.apart_in(f)],
+    /// Whether the context `h` this package declares is no engine's: one a kept answer may not rest on. It is asked of a context
+    /// a body reads, by its name, so no file that declares none of that name is read.
+    @question
+    fn context_apart(h: SyntaxHead) -> bool {
+        [s! for f in self.files_naming([AvraPart.Package, AvraPart.Tests], h.name()) for s in [self.file_faces(f).at(h.name())] if s != null]
+            .any(
+                (s) -> s.head(h.name()) == h &&
+                    s
+                        .faces
+                        .any(
+                            (x) -> x.declared.kind == AvraItemKind.Context &&
+                                !asked_engine(s.head(x.signature?.ty?.head()?.name() ?? "")),
+                        ),
             )
     }
+}
 
-    /// Each context the library of a package this one reads declares, itself among them, but an engine's.
-    @question
-    fn contexts_apart() -> List<SyntaxHead> { self.contexts_beside().flat_map((p) -> p.own_contexts_apart()) }
-
-    /// Each context this package's library, written and made, declares, but an engine's.
-    @question
-    fn own_contexts_apart() -> List<SyntaxHead> { self.files_in([AvraPart.Package]).flat_map(self.apart_in) }
-
-    /// Each context the file `f` declares, but an engine's.
-    fn apart_in(f: AvraSourceFile) -> List<SyntaxHead> {
-        [self.head_in(f, name!) for x in self.faces(f) if x.declared.kind == AvraItemKind.Context &&
-            !asked_engine(self.head_in(f, x.signature?.ty?.head()?.name() ?? "")) for name in [x.declared.name] if name != null]
-    }
+/// Whether the context `h` is no engine's, asked of the package that declares it.
+fn read_apart(h: SyntaxHead) -> bool {
+    let home? = avra_home_of(h) else { return false }
+    AvraPackage { name: home.package }.context_apart(h)
 }
 
 /// Whether the mark `m` keeps what the fn it marks answers.

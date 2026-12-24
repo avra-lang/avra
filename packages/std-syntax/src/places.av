@@ -2,8 +2,12 @@
 //! the place it holds, as parentheses do. Two reads of one place are one place, however each is written.
 use numbers.{is_token}
 
-/// Where a node reads a place, as paths: the parts that must stand, those that must not, and the part whose own place it is.
-type SyntaxPlacing = { when: List<SyntaxPath>, unless: List<SyntaxPath>, of: List<SyntaxPath> }
+/// Where a node reads a place, as paths: the parts that must stand, those that must not, the part whose own place it is, and
+/// those it asks what stands before it by.
+type SyntaxPlacing = { when: List<SyntaxPath>, unless: List<SyntaxPath>, of: List<SyntaxPath>, asks: List<SyntaxPath> }
+
+/// The definition of a place that starts at no name: what its text says is its first part.
+const NAMELESS: int = -1
 
 impl SyntaxKinds {
     /// Where `r`'s node reads a place, its parts as paths; none where it never does.
@@ -13,14 +17,15 @@ impl SyntaxKinds {
             when: self.part(r, p.when) ?? [],
             unless: self.part(r, p.unless) ?? [],
             of: self.part(r, p.of) ?? [],
+            asks: p.asks.flat_map((w) -> self.part(r, w) ?? []),
         }
     }
 }
 
 impl SyntaxTree {
-    /// The place `o` reads: a name, by its definition; a node its rule says reads a place, that name's place then each
-    /// part after it, as written; through a node that is the one thing standing in the last, or whose rule says the place is
-    /// that node's own. None where it reads none.
+    /// The place `o` reads: a name, by its definition; a node of one token its rule says reads a place, by its text; any other
+    /// its rule says so of, the place its first part reads then each part after it, as written; through a node that is the one
+    /// thing standing in the last, or whose rule says the place is that node's own. None where it reads none.
     fn place_of(o: int, typing: SyntaxTyping, defs: Map<int, int>) -> SyntaxValuePlace? {
         let d = self.named_through(o, defs)
         if d != null { return SyntaxValuePlace { definition: d!, parts: [] } }
@@ -28,6 +33,7 @@ impl SyntaxTree {
         if inner != null { return self.place_of(inner!, typing, defs) }
         let held = self.significant(o)
         if self.placed(o, typing) != true { return if held.length == 1 { self.place_of(held[0], typing, defs) } else { null } }
+        if held.length == 1 && is_token(self.kind(held[0])) { return SyntaxValuePlace { definition: NAMELESS, parts: [self.text_of(o)] } }
         let root? = self.place_of(held.first() ?? o, typing, defs) else { return null }
         let rest = held.drop(1)
         if rest.any((c) -> self.placed(c, typing) == false) { return null }
@@ -38,6 +44,32 @@ impl SyntaxTree {
     fn placing_at(n: int, typing: SyntaxTyping) -> SyntaxPlacing? {
         let r? = self.rule_of(n) else { return null }
         typing.places.get(r) ?? null
+    }
+
+    /// The part each path of `region` that goes on from the place `place` reads it by; none for a name, whose reads are nodes.
+    fn reads_within(
+        region: List<int>,
+        place: SyntaxValuePlace,
+        typing: SyntaxTyping,
+        defs: Map<int, int>,
+    ) -> List<int> {
+        if place.parts.is_empty() { return [] }
+        [s! for e in region for s in [self.read_within(e, place, typing, defs)] if s != null]
+    }
+
+    /// The part the node `o` reads the place `place` by, on its way to a place `place` holds: what stands there is read as
+    /// `place`, though no node is that read alone. None where `o` reads no further, or nowhere through it, or where the part
+    /// after it asks the place itself.
+    fn read_within(o: int, place: SyntaxValuePlace, typing: SyntaxTyping, defs: Map<int, int>) -> int? {
+        if self.placed(o, typing) != true { return null }
+        let held = self.significant(o)
+        let root? = self.place_of(held.first() ?? o, typing, defs) else { return null }
+        let past = place.parts.length - root.parts.length
+        if past < 1 || past + 1 >= held.length { return null }
+        let along = held.slice(1, past + 1)
+        if along.any((c) -> self.placed(c, typing) == false) ||
+            self.asks_before(held[past + 1], typing) { return null }
+        if root with { parts: root.parts.concat(along.map(self.text_of)) } == place { along.last() } else { null }
     }
 
     /// The node whose place the node `o` reads as its own, as its rule says; none where it says so of none.
@@ -53,6 +85,11 @@ impl SyntaxTree {
         if self.place_held(o, typing) != null { return true }
         let held = self.significant(o)
         held.length == 1 && self.passes_place(held[0], typing)
+    }
+
+    /// Whether node `c` asks whether what stands before it is there, as its rule says.
+    fn asks_before(c: int, typing: SyntaxTyping) -> bool {
+        (self.placing_at(c, typing)?.asks ?? []).any((p) -> self.reaches(c, p))
     }
 
     /// Whether node `c`'s rule says it reads a place here; none where its rule says nothing.

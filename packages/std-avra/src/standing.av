@@ -1,0 +1,122 @@
+//! WHERE A NODE OF A TYPED DEFINITION STANDS: the node nearest around it, the one before it, the name read at it, what it
+//! calls, and where it was written.
+//!
+//! COST: one sweep of the tree and one of the references, made with the typing; each answer after that is one read of a list.
+use @std.syntax.{SyntaxLowering, SyntaxMeant, SyntaxNear, SyntaxResolved, SyntaxSpan, SyntaxTree}
+use avra.{AvraStep, parse_avra_rule_id_step}
+use types.{AvraTypedFile}
+
+/// For each node of a tree the node nearest around it, the place among the tree's references of the first read at it, and
+/// the node it calls; -1 for none.
+export type AvraNodesStanding = { around: List<int>, reads: List<int>, callees: List<int> }
+
+/// How the nodes of `t`, whose references are `resolved`, stand.
+export fn nodes_standing(t: SyntaxTree, resolved: List<SyntaxResolved>) -> AvraNodesStanding {
+    mut reads = [-1 for _e in 0..t.count()]
+    for i, r in resolved { if reads[r.reference.at] < 0 { reads[r.reference.at] = i } }
+    let around = parents_of(t)
+    AvraNodesStanding { around: around, reads: reads, callees: callees_of(t, around) }
+}
+
+/// The node each step of `t` calls, which stands before it, `around` its parents; -1 for a step that calls nothing.
+fn callees_of(t: SyntaxTree, around: List<int>) -> List<int> {
+    mut callees = [-1 for _e in 0..t.count()]
+    for e in 0..t.count() {
+        if t.rule_of(e) != parse_avra_rule_id_step { continue }
+        let step = AvraStep { tree: t, at: e }
+        if step.called() != null || !step.trail().is_empty() { callees[e] = node_before(t, e, around[e]) ?? -1 }
+    }
+    callees
+}
+
+/// The node standing before the node `e` of `t` in what holds both, the node `up`; none where it stands first.
+fn node_before(t: SyntaxTree, e: int, up: int) -> int? {
+    if up < 0 { return null }
+    let start = up - t.size(up)
+    mut at = e - t.size(e)
+    while at > start {
+        if t.rule_of(at) != null { return at }
+        at = at - t.size(at)
+    }
+    null
+}
+
+/// The node nearest around each node of `t`; -1 at the root. A node stands right after all it holds, so its children are met
+/// from it backwards, each by the size of the one after it.
+export fn parents_of(t: SyntaxTree) -> List<int> {
+    mut around = [-1 for _e in 0..t.count()]
+    for e in 0..t.count() {
+        let before = e - t.size(e)
+        mut kid = e - 1
+        while kid > before {
+            around[kid] = e
+            kid = kid - t.size(kid)
+        }
+    }
+    around
+}
+
+export impl AvraTypedFile {
+    /// The node nearest around the node `e`; none at the root.
+    fn around(e: int) -> int? {
+        let up = self.standing.around[e]
+        if up < 0 { null } else { up }
+    }
+
+    /// The node standing before the node `e` in what holds both; none where it stands first.
+    fn beside(e: int) -> int? { node_before(self.meant.tree, e, self.standing.around[e]) }
+
+    /// The nearest node around the node `e` that `held` holds of; none where none does.
+    fn nearest_around(e: int, held: fn(int) -> bool) -> int? {
+        mut at = self.around(e)
+        while at != null {
+            if held(at!) { return at }
+            at = self.around(at!)
+        }
+        null
+    }
+
+    /// The one entry the node `n` holds that is written, a token or a node; none where it holds none, or another.
+    fn alone_under(n: int) -> int? {
+        let t = self.meant.tree
+        let start = n - t.size(n)
+        mut alone: int? = null
+        mut at = n - 1
+        while at > start {
+            if t.rule_of(at) != null || t.significant_at(at) {
+                if alone != null { return null }
+                alone = at
+            }
+            at = at - t.size(at)
+        }
+        alone
+    }
+
+    /// The first reference read at the entry `n` itself; none where none is.
+    fn read_at(n: int) -> SyntaxResolved? {
+        let at = self.standing.reads[n]
+        if at < 0 { null } else { self.resolved[at] }
+    }
+
+    /// Each reference the node `n` holds or is, in the order written.
+    fn read_under(n: int) -> List<SyntaxResolved> {
+        let reads = self.standing.reads
+        [self.resolved[reads[e]] for e in n - self.meant.tree.size(n) + 1..n + 1 if reads[e] >= 0]
+    }
+}
+
+/// Where node `e` of `meant` was written in `source`: its own span, reaching back over the node before it where its
+/// lowering in `l` reads that node — a call, standing for the member it calls.
+export fn written_at(
+    source: SyntaxTree,
+    meant: SyntaxMeant,
+    l: SyntaxLowering,
+    near: SyntaxNear,
+    e: int,
+) -> SyntaxSpan? {
+    let own? = source.span_of(meant.origins[e]) else { return null }
+    if !(meant.tree.lowering_at(e, l, near)?.reads_before ?? false) { return own }
+    let before? = near.before_of(e).first() else { return own }
+    let from? = source.span_of(meant.origins[before]) else { return own }
+    SyntaxSpan { from: from.from, to: own.to }
+}

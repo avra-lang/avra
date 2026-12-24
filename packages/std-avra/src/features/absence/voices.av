@@ -1,6 +1,6 @@
 //! ABSENCE'S VOICES: what an absent value cannot be asked, and each question that a value answers before it is asked, a
 //! row. The second kind is a warning: the program is made.
-use items.{voice_kind}
+use items.{AvraVoice, voice_kind}
 use voices.{AvraVoiceEdit, AvraVoiceFix, AvraVoiceRow, voice}
 
 /// A value that may be absent is answered before a member of it is read.
@@ -8,9 +8,9 @@ use voices.{AvraVoiceEdit, AvraVoiceFix, AvraVoiceRow, voice}
 export const NULLABLE_MEMBER: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("nullable.member"),
     law: "`\${t}` may be absent, and a value that may be absent has no member `\${name}`",
-    help: "reach through the absence with `?.\${name}`, or answer it first with `??`",
+    help: "reach through the absence with `?.\${name}`, answer it first with `??`, or name what is there: `let v? = … else { … }`",
     witness: "type P = { x: int }\nfn f(p: P?) -> int { p.x }",
-    golden: "witness.av:2:23: error[nullable.member]: `P?` may be absent, and a value that may be absent has no member `x`\n   |\n 2 | fn f(p: P?) -> int { p.x }\n   |                       ^^\n  = help: reach through the absence with `?.x`, or answer it first with `??`",
+    golden: "witness.av:2:23: error[nullable.member]: `P?` may be absent, and a value that may be absent has no member `x`\n   |\n 2 | fn f(p: P?) -> int { p.x }\n   |                       ^^\n  = help: reach through the absence with `?.x`, answer it first with `??`, or name what is there: `let v? = … else { … }`",
 }
 
 /// What a test found present in a place others may write holds until other code runs.
@@ -19,8 +19,19 @@ export const NULLABLE_WRITTEN: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("nullable.written"),
     law: "`\${read}` was found present, and \${ran} may have written it since — a `state` is every reader's to write",
     help: "hold what is there before other code runs — `let held? = \${read} else { … }` — or test it again after",
-    witness: "fn f() -> int {\n    state n: int? = 4\n    let clear = () -> { n = null }\n    if n == null { return 0 }\n    clear()\n    n + 1\n}",
-    golden: "witness.av:6:5: error[nullable.written]: `n` was found present, and `clear()` may have written it since — a `state` is every reader's to write\n   |\n 6 |     n + 1\n   |     ^\n  witness.av:5:5: `n` may be written here\n   |\n 5 |     clear()\n   |     ^^^^^^^\n  = help: hold what is there before other code runs — `let held? = n else { … }` — or test it again after",
+    witness: "fn f() -> int {\n    state n: int? = 4\n    let clear = () -> { n = null }\n    if n == null { return 0 }\n    clear()\n    n + 1\n}\nf()",
+    witness_entry: "src/main.av",
+    golden: "p/src/main.av:6:5: error[nullable.written]: `n` was found present, and `clear()` may have written it since — a `state` is every reader's to write\n   |\n 6 |     n + 1\n   |     ^\n  p/src/main.av:5:5: `n` may be written here\n   |\n 5 |     clear()\n   |     ^^^^^^^\n  = help: hold what is there before other code runs — `let held? = n else { … }` — or test it again after",
+}
+
+/// What a test found present in a place holds until a call may write what holds it.
+@voice
+export const NULLABLE_HANDED: AvraVoiceRow = AvraVoiceRow {
+    kind: voice_kind("nullable.handed"),
+    law: "`\${read}` was found present, and the seat `\${seat}` may have written it since, through `\${through}` — what a test finds holds until a call may write it",
+    help: "take it out before the call — `let held? = \${read} else { … }` — or test it again after",
+    witness: "type H = { n: int? }\nfn g(mut h: H) { h.n = null }\nfn f(q: H) -> int {\n    mut h = q\n    if h.n == null { return 0 }\n    g(h)\n    h.n + 1\n}",
+    golden: "witness.av:7:5: error[nullable.handed]: `h.n` was found present, and the seat `h` may have written it since, through `h` — what a test finds holds until a call may write it\n   |\n 7 |     h.n + 1\n   |     ^^^\n  = help: take it out before the call — `let held? = h.n else { … }` — or test it again after",
 }
 
 /// Only `==` and `!=` read an absence.
@@ -101,4 +112,28 @@ export const ABSENCE_BOUND: AvraVoiceRow = AvraVoiceRow {
     witness: "fn f() -> int {\n    let v? = null else { return 0 }\n    v\n}\n",
     witness_entry: "src/main.av",
     golden: "p/src/main.av:2:14: warning[absence.bound]: this is always absent, so `v?` never binds\n   |\n 2 |     let v? = null else { return 0 }\n   |              ^^^^\n  = help: write what is done where it is absent, alone",
+}
+
+/// What is said of a `?` over a type that carries nothing on.
+export fn untried_type(t: string) -> AvraVoice {
+    AvraVoice {
+        said: "`?` carries on what a nullable or a `Result` holds, and this is `${t}`",
+        help: "drop the `?` — only a nullable or a `Result` carries on",
+    }
+}
+
+/// What is said of a `catch` over a type that does not fail.
+export fn uncaught_type(t: string) -> AvraVoice {
+    AvraVoice {
+        said: "`catch` answers what a `Result` holds where it failed, and this is `${t}`",
+        help: "drop the `catch` — only a `Result` fails; a nullable takes `??`",
+    }
+}
+
+/// What is said of a `?` in a fn whose answer takes no failure and no absence.
+export fn unpassing(t: string) -> AvraVoice {
+    AvraVoice {
+        said: "`?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `${t}`",
+        help: "answer a `Result` or a nullable, or take the failure here with `catch` or `??`",
+    }
 }
