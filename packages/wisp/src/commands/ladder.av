@@ -22,7 +22,7 @@
 use @std.cli.{CliResult, Runnable, arg, argv, command}
 use @std.config.{flags}
 use @std.config.cli.{options_of, settings_of}
-use @std.io.{append_bytes, is_dir, is_file, list_dir, make_dirs, remove, write_text}
+use @std.io.{append_bytes, cleared, is_dir, is_file, list_dir, make_dirs, remove, write_text}
 use @std.process.{Exit, Output, ProcessError, cmd, inherited, tool}
 use @std.time.{now_ms, secs}
 use @std.validate.{Decode}
@@ -114,7 +114,8 @@ export fn climbed(start: string, rungs: List<string>, at: LadderFlags) -> Result
     match climb(start, rungs, at) {
         .Ok(c) -> c,
         .Err(why) -> {
-            let _ = cleaned(at)
+            // What stays of its scratch is no reason of the climb's.
+            let _ = cleaned(at) catch _ -> false
             fail why
         },
     }
@@ -201,7 +202,7 @@ fn rung_built(n: int, r: string, cur: string, left: int, dir: string, at: Ladder
     let make = tool("make") catch { fail ladder_no_make() }
     let o = (cmd(make, ["-s", "avra"]) with { cwd: wt, env: inherited().with_var("AVRA_STORE_KEPT_HERE", "1"), timeout: secs(left) })
         .run()
-    let _ = write_text("${wt}/ladder.log", run_words(o))
+    let _ = write_text("${wt}/ladder.log", run_words(o)) catch _ -> wt
     if !ran_clean(o) {
         eprintln(run_words(o))
         fail ladder_unbuilt(n)
@@ -227,18 +228,19 @@ fn kept_rung(cache: string, key: string, product: string) -> Result<bool, string
     true
 }
 
-/// A key this ladder read or wrote, named in the cache's `.used`, so the cache's keeper keeps it.
-fn used(cache: string, key: string) { let _ = append_bytes("${cache}/.used", "${key}\n".bytes()) }
+/// A key this ladder read or wrote, named in the cache's `.used`, so the cache's keeper keeps it: unnamed it may go, and its
+/// rung is built again.
+fn used(cache: string, key: string) { let _ = append_bytes("${cache}/.used", "${key}\n".bytes()) catch _ -> cache }
 
-/// A ladder's scratch gone: each rung's worktree, its logs, the directory.
+/// A ladder's scratch gone: each rung's worktree, its logs, the directory, whose own removal tells what any of them left.
 export fn cleaned(at: LadderFlags) -> Result<bool, string> {
     if !is_dir(at.dir) { return false }
     let names = list_dir(at.dir) catch { fail ladder_no_dir(at.dir) }
     for name in names {
         let path = "${at.dir}/${name}"
-        if is_dir(path) { let _ = git(at.repo, ["worktree", "remove", "--force", path]) } else { let _ = remove(path) }
+        if is_dir(path) { let _ = git(at.repo, ["worktree", "remove", "--force", path]) catch null } else { cleared(path) }
     }
-    let _ = git(at.repo, ["worktree", "prune"])
+    let _ = git(at.repo, ["worktree", "prune"]) catch null
     let gone = remove(at.dir)
     if gone is .Err { fail ladder_left(at.dir) }
     true

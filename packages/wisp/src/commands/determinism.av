@@ -10,7 +10,8 @@
 //! files to its processes last first (`check --deal reversed`), and `hash-seed` runs each leg under
 //! a hash seed of its own (`check --hash-seed`). Exit 0 every leg agrees, 1 one differs, 2 usage.
 use @std.cli.{CliResult, Runnable, command, option}
-use @std.io.{append_bytes, exists, make_dirs, text_at, write_text}
+use @std.io.{append_bytes, exists, make_dirs, text_at}
+use commands.written.{written_or_said}
 use @std.path.{joined_path}
 use @std.process.{Env, cmd, minimal, tool, tool_at}
 use @std.text.{parse_int}
@@ -94,7 +95,7 @@ impl Runnable for DeterminismCmd {
         if !exists(avra) { return no_compiler(avra) }
         let said = [leg_said(avra, l, at, plants) for at, l in LEGS if part_holds(part, at)]
         let kept = args.option("kept")
-        if !kept.is_empty() { legs_kept(kept, said) }
+        if !kept.is_empty() && !legs_kept(kept, said) { return 1 }
         let failed = said.filter(!it.failed.is_empty())
         for f in failed { eprintln(leg_failed(f)) }
         if !failed.is_empty() { return 1 }
@@ -163,7 +164,14 @@ fn leg_said(avra: string, l: WitnessLeg, at: int, plants: List<Plant>) -> LegSai
         }
     }
     match edited(was, literal.kind, literal.text, literal.becomes) {
-        .Ok(text) -> { let _ = write_text(edited_at, text) },
+        .Ok(text) -> if !written_or_said(edited_at, text) {
+            return LegSaid {
+                leg: l.name,
+                spread: l.spread,
+                lines: [],
+                failed: "the edit was not written",
+            }
+        },
         .Err(why) -> { return LegSaid { leg: l.name, spread: l.spread, lines: [], failed: "the edit: ${why}" } },
     }
     let warm = leg_checked(src, l, words)
@@ -183,8 +191,9 @@ fn tree_readied(avra: string, src: string, longer: bool) -> string {
         let gone = ran("find", [PLACE, "-delete"])
         if !gone.is_empty() { return "the last leg's place: ${gone}" }
     }
-    let _ = make_dirs(joined_path(src, "build"))
-    let _ = make_dirs(joined_path(PLACE, "home"))
+    for d in [joined_path(src, "build"), joined_path(PLACE, "home")] {
+        let _ = make_dirs(d) catch e -> { return "the leg's place: ${e.describe().message}" }
+    }
     let tar = joined_path(PLACE, "tree.tar")
     let archived = ran("git", ["archive", "--output", tar, "HEAD"])
     if !archived.is_empty() { return "the export: ${archived}" }
@@ -301,10 +310,9 @@ export fn differing_lines(a: List<string>, b: List<string>) -> List<string> {
     shown.take(SHOWN)
 }
 
-/// Each leg's lines, one file a leg under `dir`.
-fn legs_kept(dir: string, said: List<LegSaid>) {
-    let _ = make_dirs(dir)
-    for s in said { let _ = write_text(joined_path(dir, "${s.leg}.lines"), s.lines.join("\n") + "\n") }
+/// Each leg's lines, one file a leg under `dir`: whether every one stands.
+fn legs_kept(dir: string, said: List<LegSaid>) -> bool {
+    said.all((s) -> written_or_said(joined_path(dir, "${s.leg}.lines"), s.lines.join("\n") + "\n"))
 }
 
 /// What the tool `name` run with `args` said when it failed, empty where it ran clean.

@@ -35,7 +35,7 @@
 //! `refuses.expected`) expects a parse or lex refusal is skipped, by
 //! name.
 use @std.cli.{CliResult, Runnable, command, flag, option, arg}
-use @std.io.{write_text, remove}
+use @std.io.{cleared, write_text}
 use @std.process.{cmd, status_of, Outcome}
 use @std.path.{dir_of, file_name}
 use @std.avrac.compiler.{
@@ -113,10 +113,18 @@ fn walked(args: CliResult, walk: Walk) -> int {
     for p in named.filter(fixture_unprintable) { println(fixture_skipped_said(p)) }
     let judged = named.filter(!fixture_unprintable(it))
     let staged = args.has_flag("staged")
-    let seats = [if staged { staged_seat(p) } else { p } for p in judged]
-    let outcome = walked_over(args, walk, seats)
-    for s in seats.filter((s) -> !judged.contains(s)) { let _ = remove(s) }
-    if staged && outcome != 0 { println(staged_fix_said(judged)) }
+    mut seats: List<string> = []
+    mut unseated: List<string> = []
+    for p in judged {
+        match if staged { staged_seat(p) } else { .Ok(p) } {
+            .Ok(seat) -> seats.push(seat),
+            .Err(why) -> unseated.push(why),
+        }
+    }
+    for why in unseated { eprintln(why) }
+    let outcome = if unseated.is_empty() { walked_over(args, walk, seats) } else { 1 }
+    for s in seats.filter((s) -> !judged.contains(s)) { cleared(s) }
+    if staged && outcome != 0 && unseated.is_empty() { println(staged_fix_said(judged)) }
     outcome
 }
 
@@ -180,15 +188,18 @@ fn git_in(dir: string, argv: List<string>) -> Outcome? {
 }
 
 /// Where a staged file's text is read: the file itself when its working copy is the index's, else a
-/// hidden sibling written with the staged text.
-fn staged_seat(path: string) -> string {
+/// hidden sibling written with the staged text; or why it could not be: what else stood there would be judged as it.
+fn staged_seat(path: string) -> Result<string, string> {
     let diffed? = git_in(dir_of(path), ["diff", "--quiet", "--", file_name(path)]) else { return path }
     if status_of(diffed.exit) == 0 { return path }
     let seat = staged_sibling(path)
-    let shown = git_in(dir_of(path), ["show", ":./${file_name(path)}"])?.out?.stdout ?? ""
-    let _ = write_text(seat, shown)
-    seat
+    let shown = git_in(dir_of(path), ["show", ":./${file_name(path)}"])
+    if shown == null || status_of(shown!.exit) != 0 { fail staged_unread(path) }
+    write_text(seat, shown!.out.stdout) catch e -> { fail e.describe().message }
 }
+
+/// A staged file git would not show.
+fn staged_unread(path: string) -> string { "avra: git did not show the staged text of ${path}" }
 
 /// The hidden sibling that holds a staged file's text: `.staged-` before its name, beside it.
 export fn staged_sibling(path: string) -> string { joined_path(dir_of(path), ".staged-${file_name(path)}") }

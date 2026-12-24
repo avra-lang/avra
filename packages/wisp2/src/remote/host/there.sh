@@ -987,22 +987,24 @@ emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -l
 # The temporary files of every run that is not live gone, one whose end was itself cut short having left them, and what ended runs
 # left in the machine's own /tmp.
 swept() { for t in "$TEMP"/*; do [ -f "$W/live/${t##*/}" ] || emptied "$t"; done; left_in_tmp; }
-# Every directory of this user's in the machine's /tmp gone that no process stands in, runs from, holds open or was told of, and
-# where nothing was written for TMP_MINUTES. Never one with a dotted name, systemd's, or the one every process here shares.
-left_in_tmp() {
+left_in_tmp() { left_in "$MACHINE_TMP" .; }
+# Every directory of this user's in <dir>, its name as <like> has it, gone that no process stands in, runs from, holds open or was told
+# of, and where nothing was written for TMP_MINUTES. Never one whose name begins with a dot, systemd's, or the one every process here
+# shares.
+left_in() { # <dir> <like>
   local d
   lays_tree || return 0
   sudo -n perl -e '
-    my ($tmp, $uid, $shared) = @ARGV; opendir my $in, $tmp or exit; my %left;
-    for (readdir $in) { next if !/^[\w][\w.+-]*$/ || /^systemd-/ || $_ eq $shared; my @s = lstat "$tmp/$_"; $left{$_} = 1 if -d _ && $s[4] == $uid }
+    my ($tmp, $uid, $shared, $like) = @ARGV; opendir my $in, $tmp or exit; my %left;
+    for (readdir $in) { next if !/^[\w][\w.+-]*$/ || /^systemd-/ || $_ eq $shared || !/$like/; my @s = lstat "$tmp/$_"; $left{$_} = 1 if -d _ && $s[4] == $uid }
     for my $p (glob "/proc/[0-9]*") {
       last if !%left;
       my $said = join "\n", map { readlink($_) // "" } "$p/cwd", "$p/root", "$p/exe", glob "$p/fd/*";
       for my $f ("maps", "environ", "cmdline") { open my $h, "<", "$p/$f" or next; local $/; $said .= "\n" . (<$h> // "") }
       delete $left{$1} while $said =~ m{\Q$tmp\E/+([\w][\w.+-]*)}g;
     }
-    print "$_\n" for sort keys %left' "$MACHINE_TMP" "$UID" "$SHARED_TMP" < /dev/null 2>/dev/null | while IFS= read -r d; do
-    [ -n "$(sudo -n find "$MACHINE_TMP/$d" \( -mmin "-$TMP_MINUTES" -o -cmin "-$TMP_MINUTES" \) -print -quit 2>/dev/null)" ] || emptied "$MACHINE_TMP/$d"
+    print "$_\n" for sort keys %left' "$1" "$UID" "$SHARED_TMP" "$2" < /dev/null 2>/dev/null | while IFS= read -r d; do
+    [ -n "$(sudo -n find "$1/$d" \( -mmin "-$TMP_MINUTES" -o -cmin "-$TMP_MINUTES" \) -print -quit 2>/dev/null)" ] || emptied "$1/$d"
   done
 }
 # The same begun beside whatever runs, at most every ten minutes.
@@ -1098,6 +1100,9 @@ roomy() { # [asked]
   root=$(root_of "$(given)"); [ -z "$root" ] || [ ! -d "$STORE/engine3/$root" ] || touch "$STORE/engine3/$root/used"
   swept; reclaimed
   [ "${1:-}" != asked ] || [ "$(free_mb)" -ge "$ROOMY" ] || LANE_MINUTES=30 ROOT_MINUTES=60 OWN_MINUTES=60 reclaimed
+  # where nobody holds this runner, no store of a run's own is worth its room, since each begins as links to what the shared one holds,
+  # nor is a folder some run made for itself beside the lanes' trees, its name a dotted one
+  [ "$(free_mb)" -ge "$ROOMY" ] || [ -n "$(held)" ] || { OWN_MINUTES=0 stale_stores; left_in "${LANES%/*}" '[.]'; }
 }
 # The run <id> is begun, or it never was.
 begun() { i=0; until [ -s "$W/runs/$1/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done; }

@@ -18,7 +18,8 @@
 //! costs; `--fetch-previous <owner/repo> --out FILE` fetches them from the last green `checks` run on
 //! main (best effort, `GH_TOKEN`). Exit 0 clean, 1 a defect, 2 usage.
 use @std.cli.{CliResult, Runnable, command, flag, option}
-use @std.io.{read_text, text_at, write_text, make_dirs, list_dir, is_dir, remove, env_or}
+use @std.io.{IoError, cleared, env_or, is_dir, list_dir, read_text, text_at, write_text}
+use commands.written.{written_or_said}
 use @std.path.{joined_path}
 use commands.tree.{tree_root}
 use @std.json.{Json, parse}
@@ -756,12 +757,27 @@ export fn stalled(pid: int) -> List<string> {
         .concat(said_by(["sample", "${pid}", "2", "-file", "/dev/stdout"], 60))
 }
 
+/// A program's manifest and source laid in worker dir `d`.
+fn laid(d: string, manifest: string, body: string) -> Result<string, IoError> {
+    let _ = write_text("${d}/avra.toml", manifest, makes_dirs: true)?
+    write_text("${d}/src/main.av", body, makes_dirs: true)
+}
+
 /// Every verb over one program in worker dir `d`. A run past the clock abandons the program; one
-/// that runs ALONE keeps the refusals it earned before the verb that hung.
+/// that runs ALONE keeps the refusals it earned before the verb that hung. One that could not be written is refused: what
+/// stands there is another program.
 fn examine(rig: DefectRig, d: string, k: int, w: Probe, alone: bool) -> ProbeExamined {
-    let _ = make_dirs("${d}/src")
-    let _ = write_text("${d}/avra.toml", if w.manifest { w.body } else { MANIFEST })
-    let _ = write_text("${d}/src/main.av", if w.manifest { "1\n" } else { w.body })
+    let _ = laid(
+        d,
+        if w.manifest { w.body } else { MANIFEST },
+        if w.manifest { "1\n" } else { w.body },
+    ) catch e -> {
+        return ProbeExamined {
+            refused: [ProbeRefusal { verb: "write", why: e.describe().message, out: "" }],
+            hung: null,
+            dump: null,
+        }
+    }
     mut refused: List<ProbeRefusal> = []
     mut clean = false
     mut dumps: List<List<string>> = []
@@ -905,23 +921,12 @@ fn summed(ts: List<ProbeTiming>) -> List<ProbeTiming> {
 /// pool will meet. Best effort, outside every program's clock. Milliseconds.
 fn warm(rig: DefectRig, d: string, programs: List<ProbeWarm>) -> int {
     let began = now_ms()
-    let _ = make_dirs("${d}/src")
-    let _ = write_text("${d}/avra.toml", MANIFEST)
     for p in programs {
-        let _ = write_text("${d}/src/main.av", p.text)
+        let _ = laid(d, MANIFEST, p.text) catch _ -> { return now_ms() - began }
         let _ = (cmd(tool_at(rig.avra, rig.avra), ["check", d]) with { env: inherited().with_var("AVRA_WATCH_HELD", "1").with_var("AVRA_MAX_COMPILES", "0"), timeout: secs(rig.warm_clock) })
-            .outcome()
+            .outcome() catch null
     }
     now_ms() - began
-}
-
-/// A directory and all beneath it, gone; best effort.
-fn cleared(dir: string) {
-    for n in list_dir(dir) catch [] {
-        let p = "${dir}/${n}"
-        if is_dir(p) { cleared(p) } else { let _ = remove(p) }
-    }
-    let _ = remove(dir)
 }
 
 // ── the report ──
@@ -952,7 +957,7 @@ fn judged(
     }
     if timings != "" {
         let rows = by_name(s.taken).map("${it.name}\t${hundredths(it.took)}\n").join("")
-        let _ = write_text(timings, rows)
+        if !written_or_said(timings, rows) { return 1 }
         println("defects: ${s.taken.length} program timing(s) in ${timings}")
     }
     println("defects: ${jobs} worker(s), ${(now_ms() - began + 500) / 1000}s")
@@ -1128,14 +1133,13 @@ fn fetched_previous(repo: string, out: string) -> int {
     }
     match (cmd(unzip, ["-p", zip, MEMBER]) with { env: inherited() }).outcome() {
         .Ok(o) -> if o.exit is .Clean {
-            let _ = write_text(out, o.out.stdout)
-            println("defects: timings of run ${id_of(run)} in ${out}")
+            if written_or_said(out, o.out.stdout) { println("defects: timings of run ${id_of(run)} in ${out}") }
         } else {
             println("defects: no earlier timings (${MEMBER} is not in the artifact)")
         },
         .Err(_) -> println("defects: no earlier timings (unzip did not run)"),
     }
-    let _ = remove(zip)
+    cleared(zip)
     0
 }
 
