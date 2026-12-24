@@ -117,6 +117,9 @@ ROOM=1; KEPT=120; SHARE_LEFT=300; WHOLE_LEFT=1800
 # How long a named store nothing uses stands, and a compiler's own root under a machine store no process marked used.
 OWN_MINUTES=360; LINE_MINUTES=60
 ROOT_MINUTES=${WARM_ROOT_MINUTES:-360}
+# How long a store's own job may stand, what part of the memory it may hold, and for how many seconds the job of a root it was ended in
+# is held back.
+JOB_MINUTES=${WARM_JOB_MINUTES:-10}; JOB_SHARE=${WARM_JOB_SHARE:-4}; JOB_HELD_S=${WARM_JOB_HELD_S:-3600}
 # How long a lane home no run holds and nothing touched stands where the disk is short, and how long a finished run's files stand.
 LANE_MINUTES=${WARM_LANE_MINUTES:-120}
 RUN_MINUTES=${WARM_RUN_MINUTES:-30}
@@ -353,11 +356,25 @@ pool_id() {
   [ -n "$id" ] || id=$(papi "$(pool_url api)/tags/$POOL_RELEASE" 2>/dev/null | jq -r '.id // empty')
   echo "$id"
 }
-# What the pool holds, the newest first: lines `<id> <name>`.
+# What the pool holds, the newest first: lines `<id> <name>`. A list one page of which did not come is none: it says nothing, and fails.
 pool_names() {
   if [ -n "$WARM_POOL" ]; then ls -t "$WARM_POOL" | sed 's/^.*$/& &/'; return; fi
-  local id p; id=$(pool_id); [ -n "$id" ] || return 0
-  for p in 1 2; do papi "$(pool_url api)/$id/assets?per_page=100&page=$p" | jq -r '.[] | "\(.created_at) \(.id) \(.name)"'; done | sort -r | cut -d' ' -f2-
+  local id page p=1 all=; id=$(pool_id); [ -n "$id" ] || { echo "the pool's list did not come: its release does not answer" >&2; return 1; }
+  while :; do
+    page=$(set -o pipefail; papi "$(pool_url api)/$id/assets?per_page=100&page=$p" | jq -r '.[] | "\(.created_at) \(.id) \(.name)"') || { echo "the pool's list did not come: its page $p failed" >&2; return 1; }
+    [ -z "$page" ] || all+=$page$'\n'
+    [ "$(grep -c . <<< "$page")" = 100 ] || break; p=$((p + 1))
+  done
+  printf %s "$all" | sort -r | cut -d' ' -f2-
+}
+# The names the pool holds as <file>, the newest first, for whoever lets go by them: read twice and alike, since what another runner
+# lets go of between two pages takes a name out of the second. It fails where they did not come so.
+UNTOLD="the pool's list did not come whole, so nothing in it was let go of"
+pool_told() { # <file>
+  local n s=1; for n in 1 2 3; do
+    pool_names > "$1.one" && pool_names > "$1.two" || break
+    ! cmp -s "$1.one" "$1.two" || { cut -d' ' -f2 "$1.one" > "$1"; s=0; break; }
+  done; find "$1.one" "$1.two" -delete 2>/dev/null; return $s
 }
 # <name> said whole; it fails where the pool has none. Asked under the second it is asked in: GitHub answers a name it had
 # not a moment ago as if it still had none.
@@ -592,7 +609,7 @@ trunk_put() { # <commit> [<avra3>]
   # this runner's own root holds it only where it was put from there
   [ "$STORE" != "$own" ] || { pooled_names "$s" "$root" "$w" > "$t/pooled.names"; echo "$s" > "$t/pooled"; }
   echo "$mb MB as $(( $(cat "$w"/part.* | wc -c) >> 20 )) MB in $(($(date +%s) - t0)) s: $root"; emptied "$w"
-  pool_names | cut -d' ' -f2 > "$TEMP/pool.$$"
+  pool_told "$TEMP/pool.$$" || { echo "$UNTOLD"; return 0; }
   grep -x 'trunk-[^.]*' "$TEMP/pool.$$" | while read -r p; do echo "${p#trunk-} $(pool_down "$p" | cut -d' ' -f5)"; done > "$TEMP/pool.$$.sums"
   k=" $(pool_stays "$TEMP/pool.$$" "$c") "
   # a part stands while its commit is kept and, of this commit, while it is of what was just put
@@ -610,9 +627,9 @@ OWN_KEPT=${WARM_OWN_KEPT:-60}; OWN_UNNAMED_S=3600; ANSWERS_S=${WARM_ANSWERS_S:-1
 # What the pool says of <key>'s compiler; nothing where it has none.
 own_told() { pool_down "own-$1.whole" | awk 'NF == 4'; }
 # The compiler this runner's store keeps as <key>, or as <kept>, put as <key>'s, the <which> of its tree: its sha256 after
-# `stands`, or after `other` where the pool holds another file of that key.
+# `stands`, or after `other` where the pool holds another file of that key; then a line of its own where nothing old could be let go of.
 own_up() { # <key> <which> [<kept>]
-  local key=$1 which=$2 d=$STORE/wisp2-build/${3:-$1} n w sum by there
+  local key=$1 which=$2 d=$STORE/wisp2-build/${3:-$1} n w sum by there untold=
   [ -x "$d/avra3" ] || { echo "own-up $key: it does not stand here as $d" >&2; return 1; }
   pool_there || { echo "own-up $key: this runner's boot holds no pool" >&2; return 1; }
   sum=$(sha256sum "$d/avra3" | cut -d' ' -f1)
@@ -621,11 +638,11 @@ own_up() { # <key> <which> [<kept>]
   if [ -z "$(own_told "$key")" ]; then
     n=own-$key.$(date +%s)-$$; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX")
     ( set -o pipefail; zstd -T0 -3 -q < "$d/avra3" | penc > "$w" ) && pool_up "$w" "$n" && echo "$n $sum $which ${by:-unknown}" > "$w" && { pool_up "$w" "own-$key.whole" || pool_off "$n"; }
-    pool_names | cut -d' ' -f2 > "$w"; own_stale "$w" | while read -r n; do pool_off "$n"; done
+    if pool_told "$w"; then own_stale "$w" | while read -r n; do pool_off "$n"; done; else untold=$UNTOLD; fi
     find "$w" -delete
   fi
   read -r _ there _ <<< "$(own_told "$key")"; [ -n "$there" ] || { echo "own-up $key: it did not go up" >&2; return 1; }
-  if [ "$there" = "$sum" ]; then echo "stands $sum"; else echo "other $sum"; fi
+  if [ "$there" = "$sum" ]; then echo "stands $sum"; else echo "other $sum"; fi; [ -z "$untold" ] || echo "$untold"
 }
 # Of the pool's names in <file>, the newest first, those of a tree's own compiler that go: first what names one of more than OWN_KEPT,
 # then what is named by none, once it is no put that goes on, and answers handed on, whoever's.
@@ -759,6 +776,30 @@ root_met() {
 trunk_topped() {
   [ -x "$TRUNKS/$1/avra3" ] && [ -z "$(find "$TRUNKS/$1/looked" -mmin -5 2>/dev/null)" ] && pool_there || return 0
   touch "$TRUNKS/$1/looked"; ( exec nohup bash "$SELF" trunk_later "$1" ) > /dev/null 2>&1 < /dev/null &
+}
+# THE JOB OF A STORE, a compaction that a build begins and leaves behind, ended where it stood JOB_MINUTES or holds more than its share
+# of the memory, the pages of the store it reads not counted, and wherever one stands where `all` is asked. What it leaves is a whole
+# store: it lets nothing go before its copy stands, and its drafts are named by its process. Its root's job is held back then, since the
+# next build there would begin it again.
+jobs_ended() { # [all]
+  local p age holds root most; most=$(awk -v n="$JOB_SHARE" '/^MemTotal:/ { print int($2 / n) }' /proc/meminfo 2>/dev/null)
+  [ -n "$most" ] || return 0
+  for p in $(pgrep -u "$(id -u)" -f -- --collect-aside); do
+    root=$(find "/proc/$p/fd" -lname "${LANES%/*}/*/job" -printf '%l\n' 2>/dev/null | head -n 1)
+    [ -n "$root" ] && job_is "$p" || continue
+    age=$(ps -o etimes= -p "$p" | tr -d ' '); holds=$(awk '/^(RssAnon|VmSwap):/ { s += $2 } END { print s + 0 }' "/proc/$p/status" 2>/dev/null)
+    [ "${1:-}" = all ] || [ "${age:-0}" -ge $((JOB_MINUTES * 60)) ] || [ "${holds:-0}" -gt "$most" ] || continue
+    job_is "$p" && kill -KILL "$p" 2>/dev/null || continue
+    echo "$(date +%T) a store's job ended: $p, ${age:-0} s old, $((${holds:-0} / 1024)) MB its own, of $root" >> "$W/boot.log"
+    job_held "$root"
+  done
+}
+# Whether <pid> is such a job now, by its own words.
+job_is() { tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -qE '^[^ ]*avra3 --collect-aside *$'; }
+# The lock <file> that a store's job takes, taken for JOB_HELD_S by a process that runs none, which holds nothing else open.
+job_held() { # <file>
+  perl -MFcntl=:flock -MPOSIX -e 'exit if fork; setsid; POSIX::close($_) for 3 .. 255; open my $f, "+<", $ARGV[0] or exit;
+    for (1 .. 100) { if (flock $f, LOCK_EX | LOCK_NB) { truncate $f, 0; sleep $ARGV[1]; exit } select undef, undef, undef, 0.1 }' "$1" "$JOB_HELD_S" > /dev/null 2>&1 < /dev/null
 }
 # The ephemeral store <run> had of its own gone, and first whatever it left running, which may be writing there. It stands
 # apart from /w, which a save puts by whole; a named store stands under /w and is put by with it.
@@ -1152,7 +1193,7 @@ case $1 in
   roomy) with_lock "$W/deciding.lock" "$SELF" roomy_held "${2:-}" ;;
   roomy-asked) ( exec nohup bash "$SELF" roomy asked ) > "$W/roomy.log" 2>&1 < /dev/null & echo asked ;;
   tmp-left) left_in_tmp ;;
-  roomy_held) roomy "${2:-}"; echo "$(free_mb) MB free" ;;
+  roomy_held) jobs_ended; roomy "${2:-}"; echo "$(free_mb) MB free" ;;
   host) cat "$W/host_commit" 2>/dev/null ;;
   protocol) printf '%s\n' "$HOST_PROTOCOL" ;;
   floor) echo "$FLOOR" ;;
@@ -1270,8 +1311,8 @@ B
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
     # what came meanwhile is given to the lane, and the caches another compiler wrote let go, as `go` did before
     trunk_awaited "$4"; cmp -s "$(given)" "$LANES/$4/.warm-bin/avra3" || { equipped "$4"; caches_by "$4" "$(compiler_id "$4")" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
-    given_said > "$r/err"
-    free_mb > "$r/free"; while sleep 5 && [ -e "$W/live/$2" ]; do free_mb >> "$r/free"; done & looks=$!
+    given_said > "$r/err"; [ "$3" = share ] || jobs_ended all
+    free_mb > "$r/free"; while sleep 5 && [ -e "$W/live/$2" ]; do free_mb >> "$r/free"; jobs_ended; done & looks=$!
     OWN_TMP=$TEMP/$2; mkdir -p "$OWN_TMP/$SHARED_TMP"; chmod 1777 "$OWN_TMP"; mkdir -p -m 700 "/tmp/$SHARED_TMP"
     if lays_tree; then at_tree "$LANES/$4" systemd-run --quiet --scope --collect --unit="$(unit_of "$2")" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
     echo $? > "$r/status.next"; kill "$looks"; free_mb >> "$r/free"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2"; c=$?
