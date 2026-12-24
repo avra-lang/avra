@@ -232,3 +232,9 @@ trunk_unpacked() { # <told> <dir> [only]
   { [ -n "${3:-}" ] || packs_laid "$root" "$2" <<< "$chain"; } && { [ -x "$2/avra3" ] || pack_brought "$(tail -n 1 <<< "$chain")" "$root" "$2" only; } &&
     [ "$(sha256sum "$2/avra3" | cut -d' ' -f1)" = "$sum" ]
 }
+# Whether a line here would be given a compiler older than LATE_S while the pool holds <commit>'s, which is laid in seconds: what kept it
+# from here is a fault, and a line judged by one so old is judged wrong.
+LATE_S=${WARM_LATE_S:-10800}
+given_late() { # <commit>
+  local g; g=$(given); [ -x "$g" ] && [ ! -x "$TRUNKS/$1/avra3" ] && [ $(($(date +%s) - $(stat -c %Y "$g"))) -gt "$LATE_S" ] && pool_has "$1"
+}

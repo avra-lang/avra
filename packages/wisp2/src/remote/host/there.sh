@@ -273,7 +273,7 @@ trunk_head() {
 FAILED_MINUTES=${WARM_FAILED_MINUTES:-5}
 failed_before() { [ -z "$(find "$TRUNKS/$1.failed" -maxdepth 0 -mmin -"$FAILED_MINUTES" 2>/dev/null)" ]; }
 # That, and the avra3 a line here is given meanwhile, `none` after it where the pool had no compiler of the trunk to lay.
-trunk_state() { s=$(given_told); echo "$(trunk_head "$1")${s:+ $s}$([ ! -e "$TRUNKS/$1.failed/none" ] || echo " none")"; }
+trunk_state() { s=$(given_told); echo "$(trunk_head "$1")${s:+ $s}$([ ! -e "$TRUNKS/$1.failed/none" ] || echo " none")$(! given_late "$1" || echo " late")"; }
 # The trunk's compiler of <commit> built from its sources, with the lock held: by the trunk compiler that stands here, else the last
 # head's laid from the pool, then by what that made, under the memory a shared run may hold, behind every run for the cores and the disk, and
 # the first the kernel stops where memory runs short, never a lane's run. Laid from the pool instead where a runner put it there; put
