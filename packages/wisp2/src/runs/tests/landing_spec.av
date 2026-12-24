@@ -149,7 +149,7 @@ spec "an edit both sides build" {
     then "is first left to age, so neither side reads it more often than the other" { same(told_by_times(), "false aged true") }
 }
 
-/// When a compiler takes a second more.
+/// When a compiler is slow.
 enum Late {
     /// The after's, each time.
     Always
@@ -162,27 +162,45 @@ enum Late {
 impl Late {
     fn word() -> string { match self { .Always -> "always", .Once -> "once", .Second -> "second" } }
 
-    /// The line of the stand-in that takes it, for the side called `side`.
-    fn line(side: string) -> string {
+    /// The shell's test of whether this build is the slow one, for the side called `side`.
+    fn test(side: string) -> string {
         let after = side == "after"
         match self {
-            .Always -> if after { "sleep 1" } else { ":" },
-            .Once -> if after { "[ -f \$0.late ] || { : >\$0.late; sleep 1; }" } else { ":" },
-            .Second -> "mv \$AVRA_STD/../../turn \$AVRA_STD/../../turned 2>/dev/null && { sleep 1; } || : >\$AVRA_STD/../../turn",
+            .Always -> "${after}",
+            .Once -> "${after} && [ ! -f \$0.late ] && : >\$0.late",
+            .Second -> "mv \$AVRA_STD/../../turn \$AVRA_STD/../../turned 2>/dev/null || ! : >\$AVRA_STD/../../turn",
         }
     }
 }
 
-/// An edit after which a compiler takes a second more, as `late` says: how many builds each side made, and whether the row of it holds.
+/// The record of a build that says it took `seconds`, and nothing else.
+fn lasting(seconds: int) -> EngineWorkDone {
+    EngineWorkDone { work: [], instructions: null, peak_octets: 0, micros: seconds * 1000000 }
+}
+
+/// What a stand-in does as it ends, before it says what it built: its record, one of the two beside `at`, says a minute where the shell's `test` holds, and half
+/// of one where not. It takes neither.
+fn saying(at: string, test: string) -> string {
+    "if ${test}; then said=slow; else said=quick; fi; for p in avra3 std-avra; do mkdir -p \$root/packages/\$p/build; cp ${at}.\$said \$root/packages/\$p/build/last-build.work; done; "
+}
+
+/// A stand-in at `at` whose builds are slow where the shell's `test` holds, or why there is none.
+fn timed(at: string, test: string) -> Result<string, string> {
+    write_file(
+        at,
+        STAND_IN.replace("echo \$1/build/avra3\n", "${saying(at, test)}echo \$1/build/avra3\n"),
+    )
+    must(write_bytes("${at}.slow", lasting(60).saved()))
+    must(write_bytes("${at}.quick", lasting(30).saved()))
+    printed(run_of("chmod", ["+x", at])?)
+}
+
+/// An edit after which a compiler is slow, as `late` says: how many builds each side made, and whether the row of it holds.
 fn slowed(late: Late, edit: WispEdit = .Body) -> string {
     let at = bench("slow-${late.word()}-${if edit == .Body { "body" } else { "test" }}")
     let of = WispLanding { before: "" }
     for side in ["before", "after"] {
-        write_file(
-            joined_path(at, side),
-            STAND_IN.replace("root=\${1%", "${late.line(side)}\nroot=\${1%"),
-        )
-        let _ = printed(run_of("chmod", ["+x", joined_path(at, side)]) catch { return "no chmod" })
+        let _ = timed(joined_path(at, side), late.test(side)) catch why -> { return why }
     }
     let before = of.laid(at, "before", joined_path(at, "at/before")) catch why -> { return why }
     let after = of.laid(at, "after", joined_path(at, "at/after")) catch why -> { return why }
@@ -206,18 +224,14 @@ fn laid_word(ran: List<List<int?>>) -> string {
     "${edits.get().map((n) -> "${n}").join(" ")}: ${graphs.told()}"
 }
 
-/// A stand-in whose store owes the laying of its graph, by how many builds it is off in `owes`: until then each build takes a second more.
-const OWING: string = "[ \"\$1\" = --collect ] || { o=\$AVRA_MACHINE_STORE_DIR/owes; n=\$(cat \$o 2>/dev/null || echo 0); [ \$n = 0 ] || { echo \$((n - 1)) >\$o; sleep 1; }; }\n"
+/// The shell's test of whether the store owes the laying of its graph, by how many builds it is off in `owes`: each until then is slow.
+const OWING: string = "o=\$store/owes; n=\$(cat \$o 2>/dev/null || echo 0); [ \$n != 0 ] && echo \$((n - 1)) >\$o"
 
 /// One compiler over two stores, of which the after's owes the laying of its graph for `owed` builds: the rows of a new folder that are
 /// past their limit, `laid` first or not, and how many builds stand in the folders the rows read before those.
 fn uneven(owed: int, laid: bool) -> string {
     let at = bench("uneven-${owed}-${laid}")
-    write_file(
-        joined_path(at, "by"),
-        STAND_IN.replace("#!/bin/sh\n", "#!/bin/sh\n${OWING}"),
-    )
-    let _ = printed(run_of("chmod", ["+x", joined_path(at, "by")]) catch { return "no chmod" })
+    let _ = timed(joined_path(at, "by"), OWING) catch why -> { return why }
     let of = WispLanding { before: "" }
     let before = of.laid(at, "by", joined_path(at, "at/before")) catch why -> { return why }
     let after = of.laid(at, "by", joined_path(at, "at/after")) catch why -> { return why }

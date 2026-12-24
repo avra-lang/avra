@@ -53,7 +53,7 @@ use remote.wire.{RemoteLaneId}
 use commands.children.{room_for, width}
 use runs.peak.{PEAKED}
 use runs.verdict.{SpecRun, SpecVerdict}
-use @std.test.{HostKind, Proof, ProofKind, same, write_file, must}
+use @std.test.{HostKind, same, write_file, must}
 
 /// A package, in a tree of the bench's own.
 const PACKAGE: RemotePackage = "p"
@@ -85,10 +85,10 @@ fn listed(from: string = "") -> List<RemoteTest> {
     tests
 }
 
-/// The test of `file` among `all`, as `<home> <entry> <proofs>`.
+/// The test of `file` among `all`, as `<home> <entry> <what it is>`.
 fn told(all: List<RemoteTest>, file: string) -> string {
     let t? = all.find(it.file.of == file) else { return "not listed" }
-    "${t.home.substring(PACKAGE.dir().length, t.home.length)} ${t.entry(PACKAGE)} ${t.proofs.length}"
+    "${t.home.substring(PACKAGE.dir().length, t.home.length)} ${t.entry(PACKAGE)} ${if t.is_program() { "program" } else { "specs" }}"
 }
 
 /// Whether a round with `judge`, `own` and `by` builds the tree's own avra3 in place.
@@ -109,14 +109,14 @@ fn in_place(judge: SpecJudge, own: string, by: string) -> bool {
 spec "the tests a package holds" {
     let all = listed()
 
-    then "a file of specs, with no proof" { told(all, "src/tests/b_spec.av") == " src/tests/b_spec.av 0" }
-    then "a program once, with every proof beside it" {
-        told(all, "src/tests/a/a.av") == " src/tests/a/a.av 2" && all.length == 4
+    then "a file of specs" { told(all, "src/tests/b_spec.av") == " src/tests/b_spec.av specs" }
+    then "a program once, however many proofs stand beside it" {
+        told(all, "src/tests/a/a.av") == " src/tests/a/a.av program" && all.length == 4
     }
     then "a program of a nested package, run from that package" {
-        told(all, "src/tests/inner/src/main.av") == "/src/tests/inner src/main.av 1"
+        told(all, "src/tests/inner/src/main.av") == "/src/tests/inner src/main.av program"
     }
-    then "a proof whose program is gone, so that it is told" { told(all, "src/tests/gone/gone.av") == " src/tests/gone/gone.av 1" }
+    then "a proof whose program is gone, so that it is told" { told(all, "src/tests/gone/gone.av") == " src/tests/gone/gone.av program" }
     then "no file that is gone" { told(all, "src/tests/deleted_spec.av") == "not listed" }
 }
 
@@ -125,8 +125,8 @@ spec "the line that runs a test" {
         SpecJudge.Avra2.line("src/a.av", true).ends_with("avra2 test src/a.av") &&
             SpecJudge.Avra2.line("src/a_spec.av", false).ends_with("avra2 test src/a_spec.av")
     }
-    then "has avra3 run the image the build prints, never a path guessed from the file" {
-        SpecJudge.Avra3.line("src/a/a.av", true) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a/a.av) && ${made_mark()} && echo made: && export AVRA_MEM_TOLD=1 && export AVRA_COMPILER=\$(realpath ../avra3/build/avra3) && exec \$WISP_RUNS \"\$img\"" &&
+    then "has the image the build prints judged, never a path guessed from the file: a program's by `avra3 test`" {
+        SpecJudge.Avra3.line("src/a/a.av", true) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a/a.av) && ${made_mark()} && exec \$WISP_RUNS ../avra3/build/avra3 test \$PWD/src/a/a.av --built \"\$img\"" &&
             SpecJudge.Avra3.line("src/a_spec.av", false) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a_spec.av \$WISP_TIMED) && ${made_mark()} && export AVRA_COMPILER=\$(realpath ../avra3/build/avra3) && exec \$WISP_RUNS \"\$img\"" &&
             !SpecJudge.Avra3.line("src/a/a.av", true).contains("./build/")
     }
@@ -187,66 +187,51 @@ spec "the tests of a commit's sources, laid in the tree" {
     }
 }
 
-/// What a program run comes to, where it ended by `status`, printed `out` and said `err`, held to a proof of `kind`.
-fn judged(kind: ProofKind, text: string, status: int, out: string, err: string) -> SpecVerdict {
+/// What a program's run comes to, where `avra3 test` ended by `status`, printed `out` and wrote `err`.
+fn judged(status: int, out: string, err: string = "") -> SpecVerdict {
     let root = joined_path(env("PWD") ?? ".", "build/round-judged-${now_ns()}")
     must(make_dirs(joined_path(root, "log")))
     write_file(joined_path(root, "log/out"), out)
     write_file(joined_path(root, "log/err"), err)
-    let run = spec_run(
-        RemoteTest { file: "a.av", home: "", proofs: [Proof { kind: kind, text: text }] },
-        root,
-        "log",
-        status,
-    )
+    let run = spec_run(RemoteTest { file: "a.av", home: "" }, root, "log", status)
     must(removed_tree(root))
     run.verdict
 }
 
-spec "a program run held to its proof" {
-    then "passes a trap its `.refuses` names" { judged(.Refuses, "boom", 2, "made:\n", "avra: boom\n") == SpecVerdict.Ran(0, 1) }
-    then "fails a trap its `.refuses` does not name" { judged(.Refuses, "boom", 2, "made:\n", "avra: other\n") == SpecVerdict.Ran(1, 0) }
-    then "fails a clean end where a `.refuses` owes a trap" { judged(.Refuses, "boom", 0, "made:\n", "") == SpecVerdict.Ran(1, 0) }
+/// What `avra3 test` says of a program that holds, and of one that does not.
+const HELD = "0 failed, 1 passed in p\n"
+
+const FELL = "FAIL a.av\n  ended by status 2, where its proof says 0\n1 failed, 0 passed in p\n"
+
+/// What a hand told of a run that ended by `status`, printed `out` and wrote `err`.
+fn hand(status: int, out: string, err: string = "") -> HandTold {
+    HandTold {
+        at: 0,
+        status: status,
+        compile_ms: 1,
+        run_ms: 1,
+        compiler: "",
+        root: "",
+        out: base64(out.bytes()),
+        err: base64(err.bytes()),
+    }
+}
+
+spec "a program's run, by the count `avra3 test` ends by" {
+    then "passes where each of its proofs held" { judged(0, HELD) == SpecVerdict.Ran(0, 1) }
+    then "fails where one did not" { judged(1, FELL, "avra: other\n") == SpecVerdict.Ran(1, 0) }
+    then "fails too where what the program wrote counts cases that hold" { !judged(1, FELL, "0 failed, 3 passed\n").is_green() }
+    then "did not run where nothing is counted, as by a compiler that knows no `--built`" { !judged(2, "", "avra3: `--built` is no option\n").ran() }
     then "what its hand told of it is a run only where it is not green, and never one that is run again for memory" {
-        let told = (says: string, status: int) -> RemoteTest {
-            file: "a.av",
-            home: "",
-            proofs: [Proof { kind: .Refuses, text: "boom" }],
-        }
-            .told_run(
-                HandTold {
-                    at: 0,
-                    status: status,
-                    compile_ms: 1,
-                    run_ms: 1,
-                    compiler: "",
-                    root: "",
-                    out: base64("made:\n".bytes()),
-                    err: base64(says.bytes()),
-                },
-                false,
-            )
-        told("avra: boom\n", 2) == null &&
-            told("", 137) == null &&
-            told("avra: other\n", 2)?.verdict == SpecVerdict.Ran(1, 0)
+        let told = (h: HandTold) -> RemoteTest { file: "a.av", home: "" }.told_run(h, false)
+        told(hand(0, HELD)) == null &&
+            told(hand(137, FELL)) == null &&
+            told(hand(1, FELL))?.verdict == SpecVerdict.Ran(1, 0)
     }
     then "the line of a file as it ends says what the count does" {
-        let line = (says: string, status: int) -> told_green(
-            RemoteTest { file: "a.av", home: "", proofs: [Proof { kind: .Refuses, text: "boom" }] },
-            HandTold {
-                at: 0,
-                status: status,
-                compile_ms: 1,
-                run_ms: 1,
-                compiler: "",
-                root: "",
-                out: base64("made:\n".bytes()),
-                err: base64(says.bytes()),
-            },
-            false,
-        )
+        let line = (h: HandTold) -> told_green(h, false)
         same(
-            "${line("avra: boom\n", 2)} ${line("avra: other\n", 2)} ${line("", 0)}",
+            "${line(hand(0, HELD))} ${line(hand(1, FELL))} ${line(hand(0, ""))}",
             "true false false",
         )
     }
@@ -272,7 +257,7 @@ fn unbuilt_round(names: List<string>) -> RemoteRound {
         store: RemoteStore.Shared,
         package: "p",
         judge: SpecJudge.Avra3,
-        files: [RemoteTest { file: RemoteSpecFile(n), home: "", proofs: [] } for n in names],
+        files: [RemoteTest { file: RemoteSpecFile(n), home: "" } for n in names],
         progress: false,
         reds: true,
         told_of: Cell.new(all),
@@ -628,7 +613,7 @@ spec "a round orders its files longest first" {
         "p|b.av|avra3-held\t900\np|b.av|avra3\t90000\np|c.av|avra3-held\t842810\nnonsense\n",
     )
     let files = ["a.av", "b.av", "c.av"]
-        .map((f) -> RemoteTest { file: RemoteSpecFile(f), home: "packages/p", proofs: [] })
+        .map((f) -> RemoteTest { file: RemoteSpecFile(f), home: "packages/p" })
     then "by what each took last, one never timed before any" {
         timed_order(files, {"a.av": 10, "b.av": 900}).map(it.file.of) == ["c.av", "b.av", "a.av"]
     }
@@ -1081,7 +1066,7 @@ spec "a spec line reads the in-place avra3 only under this run's stamp" {
         judge: SpecJudge.Avra3,
         files: [],
     }
-    let test = round.test_of(RemoteTest { file: "src/a_spec.av", home: "packages/p", proofs: [] })
+    let test = round.test_of(RemoteTest { file: "src/a_spec.av", home: "packages/p" })
     let line = test.line
     then "refuses a missing binary or another run's stamp before running anything" {
         line.contains("this run built no avra3") &&
