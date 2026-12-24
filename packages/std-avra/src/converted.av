@@ -10,13 +10,12 @@ use @std.syntax.{FN, SyntaxType, UNION}
 use field_reads.{AvraLowering as FieldsLowering}
 use features.closures.adapters.{AvraLowering as AdaptersLowering}
 use features.dyn.lowers.{AvraLowering as DynLowering}
-use features.generics.voices.{held_otherwise}
 use features.loops.walks.{AvraLowering as WalksLowering}
 use features.maps.lowers.{AvraLowering as MapsLowering}
 use features.tasks.lowers.{AvraLowering as TasksLowering}
 use features.unions.lowers.{AvraLowering as UnionLowering}
 use held_as.{AvraLaying as HeldLaying}
-use items.{AvraSymbol, avra_shown}
+use items.{AvraSymbol}
 use layouts.{AvraWalk, LIST, MAP, avra_element, avra_layout}
 use lowers.{AvraLowering, slot_after}
 use tasks_held.{AvraLaying as TasksLaying, TASK}
@@ -28,19 +27,22 @@ export impl AvraLowering {
         self.instance_type(seat)
     }
 
-    /// Whether a value of `own` is `remade` to fill the seat `t`, or what a nullable one holds is lifted there: a fn whose seats
-    /// and answer cross in other registers is, however it stands.
+    /// Whether a value of `own` is `remade` to fill the seat `t`, or is lifted into what a nullable one holds there: a fn whose
+    /// seats and answer cross in other registers is, however it stands.
     fn converts(own: SyntaxType, t: SyntaxType) -> bool {
         if own == t { return false }
         let made = self.laying.seen(own)
-        if made.args().is_empty() { return false }
         let seat = self.laying.seen(t)
-        if seat.nullable() && made.nullable() {
+        if seat.nullable() && !made.nullable() {
+            let into = seat.args()[0]
+            return self.lifts(made, into) || self.converts(made, into)
+        }
+        if made.args().is_empty() { return false }
+        if seat.nullable() {
             let held = made.args()[0]
             let into = seat.args()[0]
             return self.lifts(held, into) || self.boxes_dyn(held, into) || self.converts(held, into)
         }
-        if seat.nullable() { return self.converts(made, seat.args()[0]) }
         if made.head() == FN && seat.head() == FN && !self.called_alike(made, seat) { return true }
         self.laying.remade(made, seat)
     }
@@ -58,7 +60,7 @@ export impl AvraLowering {
         let made = self.laying.seen(own)
         let seat = self.laying.seen(t)
         let l? = avra_layout(seat, self.laying) else { return self.unlaid_at(e, seat) }
-        if seat.nullable() { return self.present_converted(e, v, made, seat.args()[0], l) }
+        if seat.nullable() { return self.present_converted(e, v, if made.nullable() { made } else { own }, seat.args()[0], l) }
         if seat.head() == UNION {
             let member = self.laying.member_apart(made, seat, []) ?? made
             let one? = self.fill(e, v, member, made) else { return null }
@@ -66,7 +68,7 @@ export impl AvraLowering {
         }
         if made.head() == FN { return self.adapted(e, v, made, seat) }
         if made.head() == TASK { return self.task_turned(e, v, made, seat) }
-        if !self.laying.turns_as(made, seat, []) { return self.refuse(e, held_otherwise(avra_shown(own), avra_shown(t)) with { cause: self.blamed() }) }
+        if !self.laying.turns_as(made, seat, []) { return self.refuse(e, self.laying.held_said(own, t) with { cause: self.blamed() }) }
         let code = self.placed(made.head()!) with { args: made.args(), into: seat }
         if self.first_filed(code) && !self.converter_filed(e, code, made, seat, l) { return null }
         self.minted(l, (r) -> Ins.Call(r, code.spelled(), [v]))

@@ -5,8 +5,29 @@
 //! Table-driven unwinding (Itanium C++ ABI, Exception Handling §1; LLVM's `invoke`/`landingpad cleanup`): a path that
 //! does not trap pays no instruction, only unwind-table bytes.
 use @std.ir.{Ins, Reg}
-use @std.syntax.{SyntaxLowered}
-use lowers.{AvraEnding, AvraFailure, AvraLowering, lowering, not_one}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use exits.{AvraFailure}
+use features.defers.voices.{cleanup_unbounded, deferred_written}
+use items.{AvraVoice}
+use layouts.{RESULT_HEAD}
+use lowers.{AvraEnding, AvraLowering, lowering, not_one}
+use type_reads.{AvraLowering as TypeReadsLowering}
+
+/// Whether `end` runs only where the fn fails.
+fn fails_only(end: AvraEnding) -> bool {
+    match end {
+        .Deferred(_node, failing, _held, _cleanup) -> failing,
+        .Restored or .Entered(_) or .Lent(_) or .Joined(_, _) -> false,
+    }
+}
+
+/// Whether `end` runs a deferred body.
+export fn defers(end: AvraEnding) -> bool {
+    match end {
+        .Deferred(_node, _failing, _held, _cleanup) -> true,
+        .Restored or .Entered(_) or .Lent(_) or .Joined(_, _) -> false,
+    }
+}
 
 /// `defer` and `errdefer`: a body run at its block's end and at every exit before it — an `errdefer`'s only where the fn
 /// fails — over what each binding it reads holds at the `defer`.
@@ -73,5 +94,46 @@ export impl AvraLowering {
             .Always -> { let _ = self.lowered(node) },
             .Unless(ok) -> self.void_unless(ok, (inner) -> { let _ = inner.lowered(node) }),
         }
+    }
+
+    /// A cleanup a trap's unwind runs from here to its scope's end, `run` its one entry — normal flow skips it; answers
+    /// the id an exit that runs the entry itself retires it by.
+    fn trap_cleanup(run: fn(AvraLowering)) -> int {
+        let id = self.ins.get().length
+        self.ins.push(Ins.Cleanup(id))
+        run(self)
+        self.ins.push(Ins.ScopeExit(null))
+        id
+    }
+
+    /// The cleanup `id` retired: an exit about to run its entry itself.
+    fn retired(id: int) {
+        self.ins.push(Ins.Cleanup(id))
+        self.ins.push(Ins.ScopeExit(null))
+    }
+
+    /// How an exit answering `v`, of the type `t`, at the node `e`, fails: where a deferred body waits on failure and `t`
+    /// is a `Result`, unless its tag is `Ok`.
+    fn failure_of(e: int, v: Reg, t: SyntaxType) -> AvraFailure {
+        if !self.frames.get().any(it.endings.any(fails_only)) ||
+            self.shape_seen(t).head() != RESULT_HEAD { return AvraFailure.Never }
+        let ok? = self.ok_tagged(e, v) else { return AvraFailure.Never }
+        AvraFailure.Unless(ok)
+    }
+
+    /// The refusal a write along the path `path`, starting at the node `root`, earns in a deferred body: none unless the
+    /// root is a binding the body reads as it stood at the `defer`.
+    fn deferred_unwritten(root: int, path: int) -> AvraVoice? {
+        let word? = self.cleaning else { return null }
+        if !self.reads_caught_receiver(root) && !self.names_caught(root) { return null }
+        deferred_written(word, self.text_of(path), self.text_of(root))
+    }
+
+    /// Whether a wait at `e`, as `wait` says it, stands in a deferred body of a declaration, refused there.
+    fn waits_deferred(e: int, wait: string) -> bool {
+        let word? = self.cleaning else { return false }
+        if self.definer?.head == null { return false }
+        let _ = self.refuse(e, cleanup_unbounded(word, wait))
+        true
     }
 }

@@ -10,6 +10,7 @@ use @std.ir.{Reg}
 use @std.syntax.{SPREAD, SyntaxType}
 use features.spread.voices.{spread_fieldless, spread_nullable, spread_place_seat, spread_unseated}
 use items.{AvraCause, AvraVoice, avra_shown}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use field_reads.{AvraLowering as FieldsLowering}
 use layouts.{LIST, avra_layout, avra_seat_stated, avra_seat_writes_through}
 use lowers.{AvraLowering}
@@ -18,7 +19,7 @@ use lowers.{AvraLowering}
 type AvraSeatSource = { arg: int, field: string? }
 
 /// A call's arguments as its seats take them: each value, and the seat it fills.
-export type AvraSpreadSeated = { xs: List<Reg>, at: List<int> }
+export type AvraSpreadSeated = { xs: List<AvraValue>, at: List<int> }
 
 export impl AvraLowering {
     /// The record the argument `a` spreads into named seats; none for any other argument, and for a `..` of a list.
@@ -32,7 +33,7 @@ export impl AvraLowering {
     /// The values `xs` of the arguments `given`, placed `at` among seats `seats` named `names`, with each record spread's
     /// fields placed at the seats named as they are — in written order, a later argument winning a seat. Refused where a
     /// spread holds no record, or one that may be absent, or a field no seat is named as, or one whose seat takes a place.
-    fn spreads_seated(names: List<string>, seats: List<SyntaxType>, given: List<int>, xs: List<Reg>, at: List<int>) -> AvraSpreadSeated? {
+    fn spreads_seated(names: List<string>, seats: List<SyntaxType>, given: List<int>, xs: List<AvraValue>, at: List<int>) -> AvraSpreadSeated? {
         if !given.any((a) -> self.record_spread(a) != null) { return AvraSpreadSeated { xs: xs, at: at } }
         mut won: Map<int, AvraSeatSource> = {}
         for i, a in given {
@@ -61,14 +62,24 @@ export impl AvraLowering {
     }
 
     /// The value the source `s` gives the seat `j` of `seats`: the argument as it was handed, or its record's field read.
-    fn seat_source(given: List<int>, xs: List<Reg>, seats: List<SyntaxType>, j: int, s: AvraSeatSource) -> Reg? {
+    fn seat_source(given: List<int>, xs: List<AvraValue>, seats: List<SyntaxType>, j: int, s: AvraSeatSource) -> AvraValue? {
         let name? = s.field else { return xs[s.arg] }
-        let a = given[s.arg]
+        let v? = self.spread_field(given[s.arg], xs[s.arg].reg, name) else { return null }
+        self.fit(v, seats[j])
+    }
+
+    /// The field `name` of the record `held` the argument `a` spreads.
+    fn spread_field(a: int, held: Reg, name: string) -> AvraValue? {
         let r = self.record_spread(a)!
-        let fields? = self.fields(r) else { return self.refuse(a, spread_fieldless(avra_shown(r))) }
-        let t? = fields.type_at(fields.names.index_of(name)) else { return self.unlaid_at(a, r) }
-        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(a, t) }
-        let v? = self.field_read(a, xs[s.arg], r, name, l) else { return null }
-        self.filled(a, v, seats[j], t)
+        let t? = self.field_type(r, name) else {
+            let _ = self.refuse(a, spread_fieldless(avra_shown(r)))
+            return null
+        }
+        let l? = avra_layout(t, self.laying) else {
+            let _ = self.unlaid_at(a, t)
+            return null
+        }
+        let v? = self.field_read(a, held, r, name, l) else { return null }
+        AvraValue { at: a, reg: v, own: t }
     }
 }

@@ -1,6 +1,8 @@
 //! A STEP THROUGH `?.`: the member of what `a` holds, read or called where `a` is present — its arguments lowered only
 //! there — and absent where `a` is. A call that writes its receiver writes the place itself: found present first, asked
 //! for again once its arguments are read — one may have cleared it — then opened along its path.
+use callee_reads.{AvraLowering as CalleeLowering}
+use fitted.mod.{AvraValue}
 use @std.ir.{Layout, Level, Ins, Reg}
 use @std.syntax.{SyntaxLowered, SyntaxType}
 use calls.{AvraCallSite}
@@ -29,7 +31,7 @@ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let owner = held_type(cx.read_type(at.node))
     let name = cx.text(args[0])
     let whole = cx.call_answers_absence(e, owner, name, given)
-    let answer? = asked_read(cx.type_of(e), whole) else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let answer? = cx.asked_answer(e, whole) else { return cx.unlaid_at(e, cx.type_of(e)) }
     let path = cx.writing_back
     let quiet = cx with { writing_back: null }
     let found? = quiet.found_asked(at, path) else { return null }
@@ -43,9 +45,9 @@ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     if !cx.exclusive(e, given, seated, mine) { return null }
     let seats = [held_type(cx.shape_seen(cx.written_type(at.node)))]
         .concat(given.map(cx.written_type))
-        .concat([asked_read(cx.written_type(e), whole) ?? answer])
+        .concat([cx.called_written(e)?.args()?.last() ?? asked_read(cx.written_type(e), whole) ?? answer])
     let lent = cx.states_lent(given, seated.writes, path)
-    let called = (inner: AvraLowering, me: Reg?, xs: List<Reg>) -> {
+    let called = (inner: AvraLowering, me: Reg?, xs: List<AvraValue>) -> {
         let present? = inner.asked_receiver(at, path, me, receiver) else { return inner.absent(l) }
         let v? = (inner with { lending: lent })
             .method_on(
@@ -62,7 +64,7 @@ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
                 xs,
                 held,
             ) else { return inner.absent(l) }
-        inner.laid_as(e, v, l) ?? inner.absent(l)
+        inner.fill(e, v, inner.type_of(e), answer) ?? inner.absent(l)
     }
     cx
         .chosen(
@@ -84,6 +86,12 @@ fn asked_method(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 type AvraAskedFound = { there: Reg, v: Reg? }
 
 impl AvraLowering {
+    /// What the method a `?.` call at `e` reaches answers: as the call reads it, else what the call holds where the receiver is there.
+    fn asked_answer(e: int, whole: bool) -> SyntaxType? {
+        let own? = self.called_written(e)?.args()?.last() else { return asked_read(self.type_of(e), whole) }
+        self.instance_type(own)
+    }
+
     /// What the subject `at` of a `?.` call is found as. One the call writes along `path` is read in a scope of its own, so
     /// no holder the test made stands as the place is opened.
     fn found_asked(at: AvraSubject, path: AvraPrefix?) -> AvraAskedFound? {

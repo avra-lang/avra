@@ -1,12 +1,14 @@
 //! GENERICS' LOWERING: a call of a generic method or static lower its one instance, with every seat left off run from
 //! the default its declaration writes under that instance; a type parameter its body names is read as its binder binds it.
+use callee_reads.{AvraLowering as CalleeLowering}
 use @std.ir.{Layout, Reg}
 use @std.syntax.{FN, SyntaxHead, SyntaxType, made_type, param_type, param_word}
 use items.{AvraScheme, AvraSymbol, SELF_TYPE, AvraTypeMember, avra_spelled, written_scheme}
 use layouts.{avra_answer, avra_defaulted, avra_seat_writes, avra_seats}
 use avra.{AvraGeneric, AvraTarg}
 use grammar.literal.{PINNED_ROLE}
-use lowers.{AvraLowering, AvraReceived, AvraStepAt, played, seats_written}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
+use lowers.{AvraLowering, AvraReceived, AvraStepAt, played, seats_written, unread_member}
 use placing.{AvraLowering as PlacingLowering, AvraReach}
 use aliases.{AvraLayers as AliasLayers, unaliased}
 use voices.{static_unfilled}
@@ -21,7 +23,7 @@ export impl AvraLowering {
         m: AvraTypeMember,
         r: AvraReceived,
         placed: List<int>,
-        xs: List<Reg>,
+        xs: List<AvraValue>,
         seats: List<SyntaxType>,
     ) -> SyntaxType {
         let actual = [if placed.contains(j) && placed.index_of(j) < xs.length { r.seats[1 + placed.index_of(j)] } else { avra_defaulted(seats[j]) ?? seats[j] } for j in 0..seats.length]
@@ -36,10 +38,10 @@ export impl AvraLowering {
         r: AvraReceived,
         symbol: AvraSymbol,
         name: string,
-        xs: List<Reg>,
+        xs: List<AvraValue>,
         l: Layout,
     ) -> Reg? {
-        let declared? = self.member_on(r.type, name, r.given ?? [], r.asked) else { return self.called(e, symbol, [r.me].concat(xs), l) }
+        let declared? = self.member_on(r.type, name, r.given ?? [], r.asked) else { return self.refuse(e, unread_member(r.type.head(), name)) }
         self.declared_called(e, r, declared, symbol, name, xs, l)
     }
 
@@ -50,7 +52,7 @@ export impl AvraLowering {
         declared: AvraTypeMember,
         symbol: AvraSymbol,
         name: string,
-        xs: List<Reg>,
+        xs: List<AvraValue>,
         l: Layout,
     ) -> Reg? {
         let symbol = symbol with { filled: declared.filled, package: declared.package ?? symbol.package }
@@ -66,7 +68,7 @@ export impl AvraLowering {
             .received_call(
                 e,
                 taken.symbol!,
-                [r.me].concat(taken.xs),
+                taken.args.behind(r.me),
                 l,
                 seats_written(declared),
                 (i) -> if i == 0 { self.receiver_place(r) } else { self.argument_place(r, taken.placed.index_of(i - 1)) },
@@ -83,9 +85,10 @@ export impl AvraLowering {
         symbol: AvraSymbol,
         name: string,
         placed: List<int>,
-        xs: List<Reg>,
+        xs: List<AvraValue>,
     ) -> AvraReach {
         let seats = avra_seats(declared.scheme.ty).drop(1)
+        let takes = self.method_seats(e, declared, r)
         if declared.default_of != null {
             let written = self.generic_method_written(declared, r, placed, xs, seats).args()
             let instance = self
@@ -93,7 +96,7 @@ export impl AvraLowering {
             return AvraReach {
                 symbol: instance,
                 defaults: (j) -> self.seat_default(declared, instance, j),
-                seats: seats,
+                seats: takes,
             }
         }
         let open = declared.scheme.ty.open()
@@ -107,7 +110,7 @@ export impl AvraLowering {
         AvraReach {
             symbol: instanced,
             defaults: (j) -> self.seat_default(declared, instanced, j),
-            seats: if open { own?.take(seats.length) ?? seats } else { seats },
+            seats: takes,
         }
     }
 
@@ -118,25 +121,25 @@ export impl AvraLowering {
         subject: int,
         symbol: AvraSymbol,
         name: string,
-        xs: List<Reg>,
+        xs: List<AvraValue>,
         l: Layout,
         given: List<int>,
     ) -> Reg? {
-        let m? = self.static_member(self.static_type(subject, symbol.head!), name, given) else { return self.called(e, symbol, xs, l) }
+        let m? = self.static_member(self.static_type(subject, symbol.head!), name, given) else { return self.refuse(e, unread_member(symbol.head, name)) }
         let reached = self.static_standing(subject, symbol, m)
         let reach = AvraReach {
             symbol: reached,
             defaults: (j) -> self.seat_default(m, reached, j),
-            seats: avra_seats(m.scheme.ty).drop(1),
+            seats: self.static_seats(e, m, 1),
         }
         let taken? = self.member_taken(e, m, given, xs, (_placed) -> reach) else { return null }
         self
             .handing(
                 e,
-                taken.xs,
+                taken.args.xs,
                 avra_seat_writes(m.scheme.ty).drop(1),
                 l,
-                (w) -> self.called(e, reached, taken.xs, w),
+                (w) -> self.called(e, reached, taken.args, w),
                 (j) -> self.seat_place(given, taken.placed, j),
             )
     }
@@ -184,13 +187,13 @@ export impl AvraLowering {
                 .instanced_as(
                     symbol,
                     static_scheme(m.scheme, made_type(FN, [answer]), 0, []),
-                    made_type(FN, [self.written_type(e)]),
+                    made_type(FN, [self.answer_written(e)]),
                     subject,
                 )
         }
-        let actual = [if placed.contains(j) { self.written_type(given[placed.index_of(j)]) } else { avra_defaulted(taken[j]) ?? taken[j] } for j in 0..taken.length]
         let called = taken.concat([answer])
-        let written = actual.concat([self.written_type(e)])
+        let written = self.member_written(e, m) ??
+            [if placed.contains(j) { self.written_type(given[placed.index_of(j)]) } else { avra_defaulted(taken[j]) ?? taken[j] } for j in 0..taken.length].concat([self.answer_written(e)])
         self.static_called(e, subject, symbol, m, made_type(FN, called), made_type(FN, written), pinned)
     }
 

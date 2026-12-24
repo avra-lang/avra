@@ -2,6 +2,7 @@
 //! that value stands. The table says which type it is and the code of each method; a call reads the code and hands it the
 //! box, a method that writes its receiver writes the value where the box holds it, and an argument in a box chooses among
 //! members by its table's type.
+use fitted.mod.{AvraArgs, AvraValue}
 use @std.engine.hash.{hash}
 use @std.ir.{BoxKind, Ins, Layout, Reg, Slot, Static, StaticBox}
 use @std.syntax.{FN, SyntaxHead, SyntaxType, NULLABLE, made_type}
@@ -181,7 +182,7 @@ export impl AvraLowering {
     /// The member `name` of `r` the `dyn` argument among `xs` chooses, called with what the box holds, answering in layout
     /// `l`: the tag of the box's table switched over each member's type, one jump — a type no member takes stops the
     /// program, saying so.
-    fn boxed_chosen(e: int, r: AvraReceived, name: string, xs: List<Reg>, l: Layout) -> Reg? {
+    fn boxed_chosen(e: int, r: AvraReceived, name: string, xs: List<AvraValue>, l: Layout) -> Reg? {
         let given = r.given ?? []
         let choice? = self.boxed_choice(r.type, name, given, r.asked) else { return self.refuse(e, unresolved()) }
         let owner? = r.type.head() else { return self.unlaid_at(e, r.type) }
@@ -189,7 +190,7 @@ export impl AvraLowering {
         let trait_head? = of.args().first()?.head() else { return self.unlaid_at(e, of) }
         let takes = choice.members
             .map((m) -> avra_seats(m.scheme.ty)[self.seats_of_args(given, m.scheme.seats.drop(1))[choice.at] + 1])
-        let methods? = self.table_of(e, xs[choice.at]) else { return null }
+        let methods? = self.table_of(e, xs[choice.at].reg) else { return null }
         let tag? = self.slot(e, methods, TAG_AT, Layout.Word) else { return null }
         self
             .switched(
@@ -200,7 +201,7 @@ export impl AvraLowering {
                     let m? = choice.members.get(i) else { return arm.unchosen(owner, trait_head, name) }
                     let held? = avra_layout(takes[i], arm.laying) else { return arm.unlaid_at(e, takes[i]) }
                     let value? = arm
-                        .place_value(e, arm.boxed_place(e, xs[choice.at], takes[i], held, trait_head), held) else { return null }
+                        .place_value(e, arm.boxed_place(e, xs[choice.at].reg, takes[i], held, trait_head), held) else { return null }
                     let seats = [if j == choice.at + 1 { takes[i] } else { s } for j, s in r.seats]
                     arm
                         .declared_called(
@@ -209,7 +210,7 @@ export impl AvraLowering {
                             m,
                             arm.member_reached(owner, m),
                             name,
-                            [if j == choice.at { value } else { x } for j, x in xs],
+                            [if j == choice.at { AvraValue { at: x.at, reg: value, own: takes[i] } } else { x } for j, x in xs],
                             l,
                         )
                 },
@@ -233,13 +234,13 @@ export impl AvraLowering {
         null
     }
 
-    /// The method `name` of the trait `trait_head` the `dyn` box `me` holds a table for, called at `e` with `xs`,
+    /// The method `name` of the trait `trait_head` the `dyn` box `me` holds a table for, called at `e` with `args`,
     /// answering in layout `l`: the code the table names at the method's place, handed the box first.
-    fn dispatched(e: int, me: Reg, trait_head: SyntaxHead, name: string, xs: List<Reg>, l: Layout) -> Reg? {
+    fn dispatched(e: int, me: Reg, trait_head: SyntaxHead, name: string, args: AvraArgs, l: Layout) -> Reg? {
         let at? = self.method_place(trait_head, name) else { return self.refuse(e, unresolved()) }
         let methods? = self.table_of(e, me) else { return null }
         let code? = self.slot(e, methods, METHODS_AT + at, Layout.Word) else { return null }
-        let v = self.minted(l, (r) -> Ins.CallPtr(r, code, [me].concat(xs)))
+        let v = self.minted(l, (r) -> Ins.CallPtr(r, code, args.behind(me).xs))
         tested_value(self, e, v)
     }
 }

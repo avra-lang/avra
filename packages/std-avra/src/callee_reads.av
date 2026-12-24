@@ -1,0 +1,99 @@
+//! HOW A CALL READS ITS CALLEE: the seats its values fill and the type it answers, each type parameter filled, read off the
+//! member it calls and the node before the call. Both ends of a call are told here, so its values are laid out as the callee
+//! takes them, and its answer as the callee gives it before it becomes what the call's own node is.
+//!
+//! COST: O(the seats of the member) a call.
+use @std.ir.{Layout, Reg}
+use @std.syntax.{FN, SyntaxType, made_type}
+use converted.{AvraLowering as ConvertedLowering}
+use features.members.lowers.{AvraLowering as MembersLowering}
+use fitted.mod.{AvraArgs, AvraValue}
+use items.{AvraTypeMember}
+use layouts.{avra_answer, avra_layout, avra_seats, avra_unmarked}
+use lowers.{AvraLowering, AvraReceived, complete_fills, unknown_verb}
+use placing.{AvraLowering as PlacingLowering}
+
+export impl AvraLowering {
+    /// The seats past the receiver of the member `m` the call at `e` calls, then its answer, as that call reads them, each
+    /// type parameter of its own filled: what an argument's own type never tells, as a `3` a nullable seat takes. A call
+    /// lowers as a method only `when called, before.named` (`step`), so the node before it is the step naming the member,
+    /// through a `.` or a `?.`, and a pipe is written as that call; an argument stands under the call, never before it. None
+    /// where the member is not of a fn type there.
+    fn member_seats(e: int, m: AvraTypeMember) -> List<SyntaxType>? { self.member_written(e, m)?.map(self.instance_type) }
+
+    /// `member_seats` as this body writes them, its own type parameters unfilled.
+    fn member_written(e: int, m: AvraTypeMember) -> List<SyntaxType>? {
+        let read? = self.called_written(e) else { return null }
+        if read.args().length != m.scheme.ty.args().length - 1 { return null }
+        read.args()
+    }
+
+    /// The type of the fn the call at `e` calls, as this body writes it at the node before the call; none where that is no fn.
+    fn called_written(e: int) -> SyntaxType? {
+        let before? = self.near.before_of(e).first() else { return null }
+        let whole = self.shape_seen(self.written_type(before))
+        let read = if whole.nullable() { whole.args()[0] } else { whole }
+        if read.head() == FN { read } else { null }
+    }
+
+    /// The type the fn called at `e` answers, as this body writes it: node `e` may have learned a wider one of the seat it
+    /// fills. Its own where nothing before it is a fn.
+    fn answer_written(e: int) -> SyntaxType { self.called_written(e)?.args()?.last() ?? self.written_type(e) }
+
+    /// `answer_written`, each type parameter filled.
+    fn answer_type(e: int) -> SyntaxType { self.instance_type(self.answer_written(e)) }
+
+    /// What the call at `e` answers, made by `call` in the layout its callee answers in, as node `e` holds it.
+    fn answering(e: int, call: fn(Layout) -> Reg?) -> Reg? {
+        if self.laid(e) == null { return null }
+        let own = self.answer_type(e)
+        let l? = avra_layout(own, self.laying) else { return self.unlaid_at(e, own) }
+        let v? = call(l) else { return null }
+        let into = self.type_of(e)
+        if own == into { v } else { self.fill(e, v, into, own) }
+    }
+
+    /// What fills each type parameter of the member `m` a call calls, by its place: read off `known`, which stands for `lead`
+    /// of its scheme, then off `read`, each seat past its receiver and its answer as the call reads them.
+    fn member_fill(m: AvraTypeMember, lead: SyntaxType, known: SyntaxType, read: List<SyntaxType>) -> Map<int, SyntaxType> {
+        let seats = if read.is_empty() { [] } else { m.scheme.ty.args().drop(1) }
+        self.declared.instance_fills(made_type(FN, [lead].concat(seats)), m.scheme.names.length, made_type(FN, [known].concat(read)))
+    }
+
+    /// The seats past its receiver the member `m` takes the values of a call at `e` on `r` in, each type parameter filled: as
+    /// its receiver fills them, then as the call reads the member — or, where no node calls it, as the types of its values say.
+    fn method_seats(e: int, m: AvraTypeMember, r: AvraReceived) -> List<SyntaxType> {
+        let seats = avra_seats(m.scheme.ty)
+        if !m.scheme.ty.open() || seats.is_empty() { return seats.drop(1) }
+        let handed = r.seats.drop(1).map(self.instance_type)
+        let read = (if r.given == null { null } else { self.member_seats(e, m) }) ?? (if handed.length == seats.length { handed } else { [] })
+        filled_seats(m, seats.drop(1), self.member_fill(m, avra_unmarked(seats[0]), r.type, read))
+    }
+
+    /// The seats the static `m` takes the values of a call at `e` in, past the first `past`: each type parameter as what the
+    /// call answers fills it, then as the call reads the member, since one the member declares itself may stand in its seats
+    /// alone.
+    fn static_seats(e: int, m: AvraTypeMember, past: int) -> List<SyntaxType> {
+        let seats = avra_seats(m.scheme.ty).drop(past)
+        let answer? = avra_answer(m.scheme.ty) else { return seats }
+        if !m.scheme.ty.open() { return seats }
+        filled_seats(m, seats, self.member_fill(m, answer, self.answer_type(e), self.member_seats(e, m) ?? []))
+    }
+
+    /// The values `xs`, given as the nodes `given`, of a call at `e` of the static `name` of the type `owner` the language
+    /// lowers itself, each as its seat holds it.
+    fn static_handed(e: int, owner: SyntaxType, name: string, given: List<int>, xs: List<AvraValue>) -> AvraArgs? {
+        let m? = self.static_member(owner, name, given) else {
+            let _ = self.refuse(e, unknown_verb("${owner.head()?.name() ?? ""}.${name}"))
+            return null
+        }
+        let past = if m.on_type && avra_seats(m.scheme.ty).length == xs.length { 0 } else { 1 }
+        self.seated_in_turn(e, self.static_seats(e, m, past), xs, self.seats_of_args(given, m.scheme.seats.drop(past)))
+    }
+}
+
+/// The seats `seats` of the member `m`, each type parameter as `fill` fills it by its place.
+fn filled_seats(m: AvraTypeMember, seats: List<SyntaxType>, fill: Map<int, SyntaxType>) -> List<SyntaxType> {
+    let read = complete_fills(m.scheme.names.length, fill)
+    seats.map(it.filled(read))
+}
