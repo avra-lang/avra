@@ -1,0 +1,92 @@
+//! WHAT IS PROMISED TO A LANDING: the next place on every runner that has the room and is taken, for as long as one of its seekers looks for a
+//! place, so no lane that asks meanwhile is given one before it. What runs there goes on. One list for the whole landing: a
+//! seeker that found its place leaves the others what they wait for, and the last to go gives all of it back.
+use @std.time.{now_ms}
+use remote.github.{RemoteName}
+use remote.runner.{Runner}
+use remote.wire.{RemoteLaneId}
+
+/// How many runners are asked at once, and how many of those promised a seeker asks for a place in one turn.
+export const PROMISED_ASKED = 8
+
+/// How long a promise stands, in seconds, and how often it is said again, in milliseconds.
+const PROMISED_S = 60
+
+const PROMISED_AGAIN_MS = 20000
+
+/// How long giving promises back may take, in seconds: one not given back ends by itself.
+export const PROMISED_BACK_S = 5
+
+/// Whether the runner `name` gives `lane` its next place for `within_s` seconds.
+export fn promised_by(name: RemoteName, lane: RemoteLaneId, within_s: int) -> bool { match Runner.named(name) { .Ok(r) -> r.promises(lane, within_s), .Err(_) -> false } }
+
+/// Those of `names` that `gives` says yes for, `PROMISED_ASKED` asked at once.
+export fn promised_of(names: List<RemoteName>, gives: fn(RemoteName) -> bool) -> List<RemoteName> {
+    mut mine: List<RemoteName> = []
+    mut left = names
+    while !left.is_empty() {
+        let asked = [spawn gives(n) for n in left.take(PROMISED_ASKED)]
+        let given = [a.await for a in asked]
+        mine = mine.concat([n for i, n in left.take(PROMISED_ASKED) if given[i]])
+        left = left.drop(PROMISED_ASKED)
+    }
+    mine
+}
+
+/// The promises made to a landing, asked for by `gives`.
+export type LandingPromises = {
+    gives: fn(RemoteName, RemoteLaneId, int) -> bool = promised_by,
+    clock: fn() -> int = now_ms,
+    on: Cell<List<RemoteName>> = Cell.new([]),
+    // when they were last said, none before the first
+    said_ms: Cell<int?> = Cell.new(null),
+    // how many of them were asked for a place by now, so each seeker's turn goes on where the last one's ended
+    asked: Cell<int> = Cell.new(0),
+    seekers: Cell<int> = Cell.new(0),
+}
+
+/// Those of this process.
+export once fn landing_promises() -> LandingPromises { LandingPromises {} }
+
+impl LandingPromises {
+    /// One more seeker waits for a place.
+    fn entered() { self.seekers.set(self.seekers.get() + 1) }
+
+    /// One waits no more. The last gives back what was promised to `lane`.
+    fn left(lane: RemoteLaneId) {
+        self.seekers.set(self.seekers.get() - 1)
+        if self.seekers.get() > 0 { return }
+        let names = self.on.get()
+        self.on.set([])
+        self.said_ms.set(null)
+        let _ = promised_of(names, (n) -> self.gives(n, lane, 0))
+    }
+
+    /// The next place on each of `roomy`, and on those promised before, promised to `lane`, where that was not said lately. Whether it was
+    /// said now.
+    fn said(lane: RemoteLaneId, roomy: List<RemoteName>) -> bool {
+        let now = self.clock()
+        let before = self.said_ms.get()
+        if before != null && now - before! < PROMISED_AGAIN_MS { return false }
+        self.said_ms.set(now)
+        let mine = promised_of(
+            self.on.get().concat(roomy).distinct(),
+            (n) -> self.gives(n, lane, PROMISED_S),
+        )
+        // the last seeker may have gone while they were asked: what came after that ends by itself
+        if self.seekers.get() > 0 { self.on.set(mine) }
+        true
+    }
+
+    /// The runners a seeker asks in its turn, each seeker going on where the one before it ended.
+    fn turn() -> List<RemoteName> {
+        let on = self.on.get()
+        let from = self.asked.get()
+        let now = [on[(from + i) % on.length] for i in 0..[on.length, PROMISED_ASKED].min()!]
+        self.asked.set(from + now.length)
+        now
+    }
+
+    /// The place on `name` is taken: its next one is promised to nobody until it is said again.
+    fn taken(name: RemoteName) { self.on.set(self.on.get().filter(it != name)) }
+}

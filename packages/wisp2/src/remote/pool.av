@@ -20,6 +20,7 @@ use remote.placing.{
     swift_first,
 }
 use remote.pool_grown.{grown, start_claim}
+use remote.promises.{PROMISED_BACK_S, landing_promises}
 use remote.pull.{claim_of, release, submit}
 use remote.queue_sweep.{sweep_queue, sweeping}
 use remote.quiet.{hushed}
@@ -204,33 +205,6 @@ once fn dials_live() -> Cell<int> { Cell.new(0) }
 /// Whether this process lands: its asks for a runner of its own go before every lane's.
 export once fn lands_here() -> Cell<bool> { Cell.new(false) }
 
-/// How many taken runners a landing has the next place of promised to it at once, so the first of them to be free is its own, how
-/// long a promise stands, in seconds, and how often it is said again.
-export const PROMISED = 8
-
-const PROMISED_S = 60
-
-const PROMISED_AGAIN_MS = 20000
-
-/// Those of `names` that `gives` a place, `most` of them: one that does not is passed over for the next, until four times as many were asked.
-export fn places_given(names: List<RemoteName>, most: int, gives: fn(RemoteName) -> bool) -> List<
-    RemoteName,
-> {
-    mut mine: List<RemoteName> = []
-    mut left = names.take(4 * most)
-    while mine.length < most && !left.is_empty() {
-        let now = left.take(most - mine.length)
-        left = left.drop(now.length)
-        let asked = [spawn gives(n) for n in now]
-        let given = [a.await for a in asked]
-        mine = mine.concat([n for i, n in now if given[i]])
-    }
-    mine
-}
-
-/// How long giving promises back may take, in seconds: one not given back ends by itself.
-const PROMISED_BACK_S = 5
-
 /// How long a runner is kept for a landing that is announced, in seconds.
 export const COMING_S = 1800
 
@@ -293,9 +267,6 @@ fn dial_into(
     defer dial_give()
     answers.push(dialed_within(name, room, lane, DIAL_WITHIN_MS))
 }
-
-/// Whether the runner `name` gives `lane` its next place for `within_s` seconds.
-fn promised_by(name: RemoteName, lane: RemoteLaneId, within_s: int) -> bool { match Runner.named(name) { .Ok(r) -> r.promises(lane, within_s), .Err(_) -> false } }
 
 /// How many seconds a runner is given to say what it holds.
 const WARM_WITHIN = 4
@@ -371,10 +342,8 @@ export type RemoteSeeker = {
     left: fn() -> int = () -> 1,
     // how many runners its round has or looks for
     beside: Cell<int> = Cell.new(0),
-    // those with the room when they were dialled last, those of them whose next place is promised to it, and since when
+    // those with the room when they were dialled last
     roomy: Cell<List<RemoteName>> = Cell.new([]),
-    promised: Cell<List<RemoteName>> = Cell.new([]),
-    promised_at: Cell<int> = Cell.new(0),
 }
 
 impl RemoteSeeker {
@@ -472,38 +441,39 @@ impl RemoteSeeker {
         if there != null { return .Ok(there!) }
         if self.at_once { fail "no place now on ${self.only?.of ?? "any runner"}" }
         self.asks()?
+        if self.goes_first() { landing_promises().entered() }
         defer {
-            match within secs(PROMISED_BACK_S) { self.promises_no_more() } {
-                .Ok(_) or .Err(_) -> {},
+            if self.goes_first() {
+                match within secs(PROMISED_BACK_S) { landing_promises().left(self.lane.id) } {
+                    .Ok(_) or .Err(_) -> {},
+                }
             }
         }
         sweeping(sweep_queue, () -> self.waited())
     }
 
-    /// A landing's next place promised to it on some of those that have the room and are taken, so no lane that asks meanwhile is
-    /// given one before it.
-    fn promises() {
-        if !lands_here().get() || !self.room.is_own() || self.only != null { return }
-        if now_ms() - self.promised_at.get() < PROMISED_AGAIN_MS { return }
-        self.promised_at.set(now_ms())
-        let had = self.promised.get()
-        let names = had.concat(self.roomy.get()).distinct().filter((n) -> self.may(n))
-        let mine = places_given(names, PROMISED, (n) -> promised_by(n, self.lane.id, PROMISED_S))
-        self.promised.set(mine)
-        if !mine.is_empty() { self.tell("the next place on ${mine.map(it.of).join(", ")} is this landing's") }
-    }
+    /// Whether it looks for a runner of its own for a landing, which goes before the new runs of lanes.
+    fn goes_first() -> bool { lands_here().get() && self.room.is_own() && self.only == null }
 
-    /// A place on a runner whose next one is promised to this.
+    /// A place on a runner whose next one is promised to its landing.
     fn promised_place() -> Result<RemoteSeat?, string> {
-        for name in self.promised.get() {
+        if !self.goes_first() { return .Ok(null) }
+        let promises = landing_promises()
+        let roomy = self.roomy.get().filter((n) -> self.may(n))
+        if promises.said(self.lane.id, roomy) && !promises.on.get().is_empty() {
+            self.tell(
+                "the next place on ${promises.on.get().map(it.of).join(", ")} is this landing's",
+            )
+        }
+        for name in promises.turn().filter((n) -> self.may(n)) {
             let seat = self.seat_on(Runner.named(name)?, false)?
-            if seat != null { return .Ok(seat) }
+            if seat != null {
+                promises.taken(name)
+                return .Ok(seat)
+            }
         }
         .Ok(null)
     }
-
-    /// What was promised to it given back.
-    fn promises_no_more() { for name in self.promised.get() { let _ = promised_by(name, self.lane.id, 0) } }
 
     /// The place it asked the queue for, or one that answers a dial meanwhile, however long that takes.
     fn waited() -> Result<RemoteSeat, string> {
@@ -524,7 +494,6 @@ impl RemoteSeeker {
                 self.unasks_beside(left!)
                 return .Ok(left!)
             }
-            self.promises()
             let kept = self.promised_place()?
             if kept != null {
                 self.unasks_beside(kept!)

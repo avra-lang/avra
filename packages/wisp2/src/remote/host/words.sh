@@ -17,9 +17,9 @@ counted() { # <verb> <words...>
 1 2 answers-up trunk-make trunk_claimed trunk_got
 1 3 trunk-put trunk_put trunk-name trunk-name-of
 2 2 changed_own goes_live leave level_own own-is promise promise_held take take_locked take_own
-2 2 linked_beside pooled_built store-beside store-clean store-get store-warm-take store-warm-restore
+2 2 linked_beside pooled_built store-clean store-get store-warm-take store-warm-restore
 2 2 trunk-await trunk-more trunk-named trunk-ready trunk_ready trunk-soon
-2 3 own-up store-install
+2 3 own-up store-beside store-install
 2 999 cancel-named
 3 3 begins check follow linked_line put_back set_by store_anew store-warm-save store-warm-save-key store-warm-save-locked
 3 4 answers-down place

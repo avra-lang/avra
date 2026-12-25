@@ -1,11 +1,14 @@
 //! THE FOLDER A ROW RUNS IN, where one must: a checkout of the commit it proves. ONE STANDS for the next row, all its files laid, so a row
 //! writes only what moved: it takes that one by a rename, which one taker alone gets, and leaves it by another. Where none stands it lays its
-//! own. Either is made where this machine has room for what it writes.
-use @std.io.{exists, make_dirs, renamed}
+//! own. Either is made where this machine has room for what it writes. What git keeps of a folder says which process made it: a folder
+//! whose process is gone was left by a run that was ended.
+use @std.io.{exists, make_dirs, renamed, text_at}
 use @std.path.{dir_of, joined_path}
 use @std.text.{parse_int}
 use @std.time.{secs, sleep}
 use commands.steps.{git_told_over, printed, run_of}
+use remote.net.{identity_script}
+use runs.unkept.{kept_or_told}
 use runs.commit.{WispCommit}
 
 /// How much stays free whatever is written, in megabytes: nothing begins that would leave less.
@@ -16,10 +19,39 @@ export const FLOOR_MB = 300
 export const RUNS_WRITE_MB = 160
 
 /// What the folder is called that stands for the next row, beside where each row has its own.
-const STANDING = "standing"
+export const STANDING = "standing"
 
 /// How often a folder is asked for while another git holds a lock it needs.
 const LOCK_TRIES = 10
+
+/// Where git keeps the index and the head of the checkout at `at`; empty where it is none beside another.
+export fn git_home(at: string) -> string {
+    (text_at(joined_path(at, ".git")) ?? "").trim().strip_prefix("gitdir: ") ?? ""
+}
+
+/// Where it is kept which process made the folder at `at`: with what git keeps of it, so it goes and moves with that.
+export fn maker_of(at: string) -> string { joined_path(git_home(at), "maker") }
+
+/// Whether the process that made the folder at `at` for itself is gone; none where none is known.
+export fn is_left(at: string) -> bool? {
+    if (text_at(maker_of(at)) ?? "").is_empty() { return null }
+    let said = identity_asked("still_identity \"\$1\" && echo lives || echo gone", at) catch { return false }
+    said.trim() == "gone"
+}
+
+/// The folder at `at`, kept as this process's own.
+fn folder_held(at: string) -> string {
+    let _ = identity_asked("record_identity \"\$1\" \"\$PPID\"", at) catch why -> {
+        println("    !! ${at} does not say which process made it: ${why}")
+        ""
+    }
+    at
+}
+
+/// What the shell line `line` says of the process kept at `$1` as the maker of the folder at `at`.
+fn identity_asked(line: string, at: string) -> Result<string, string> {
+    printed(run_of("sh", ["-c", "${identity_script()}${line}", "maker", maker_of(at)])?)
+}
 
 /// A checkout of `commit` of the repository at `tree` made at `at`, where there is room for it: of the one that stands beside it, or new.
 export fn folder_made(tree: string, at: string, commit: WispCommit) -> Result<string, string> {
@@ -34,7 +66,7 @@ export fn folder_made(tree: string, at: string, commit: WispCommit) -> Result<st
         )
         if !short.is_empty() { fail short }
         let why = folder_taken(tree, standing, at, commit) catch said -> said
-        if why.is_empty() { return .Ok(at) }
+        if why.is_empty() { return .Ok(folder_held(at)) }
         println("    the folder that stands could not be taken, so one is laid anew: ${why}")
         folder_gone(tree, at)
         if exists(standing) {
@@ -69,6 +101,7 @@ fn folder_taken(tree: string, standing: string, at: string, commit: WispCommit) 
 /// The checkout at `at` left standing for the next row, whatever git still knows of one that stood there; gone where one stands already.
 export fn folder_left(tree: string, at: string) {
     let standing = joined_path(dir_of(at), STANDING)
+    let _ = kept_or_told(maker_of(at), "")
     if exists(standing) ||
         git_told_over(tree, ["worktree", "move", "--force", at, standing]) is .Err(_) { folder_gone(tree, at) }
 }
@@ -78,7 +111,7 @@ export fn checkout_at(tree: string, at: string, commit: WispCommit) -> Result<st
     mut why = ""
     for _n in 0..LOCK_TRIES {
         why = match git_told_over(tree, ["worktree", "add", "-q", "--detach", at, commit.of]) {
-            .Ok(_) -> { return .Ok(at) },
+            .Ok(_) -> { return .Ok(folder_held(at)) },
             .Err(said) -> said,
         }
         if !is_locked(why) { fail why }

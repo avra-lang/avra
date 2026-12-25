@@ -1,11 +1,12 @@
 //! A COPY OF THE TREE GOES ONCE ITS WORK IS ON THE TRUNK: each worktree whose commit landed, that nobody touched for a day, no process
 //! uses and that holds nothing beside its commit but what a build makes, is taken away by git's own plain removal, which refuses a
 //! changed one, once the look before named it. Its branch stays, and the commit of one on no branch is kept by a ref first. Every other is
-//! left as it is and counted, by name where it holds what no commit has.
+//! left as it is and counted, by name where it holds what no commit has. A folder a landing's own run made for itself, that run ended before it
+//! could take it away, goes at the first look that finds nothing in it, whatever its commit: that one is kept by a ref first.
 use @std.io.{exists, identity, text_at}
 use @std.path.{file_name, joined_path}
 use @std.time.{now_ns, wall_secs}
-use commands.land_folder.{free_mb}
+use commands.land_folder.{STANDING, free_mb, git_home, is_left}
 use commands.steps.{git_told_over, printed, run_of}
 use remote.trunk.{TRUNK}
 use runs.unkept.{added_or_told, kept_or_told}
@@ -98,7 +99,7 @@ export fn copies_left_told(looked: List<CopyLooked>, left: CopiesLeft) -> string
 /// How the copy `c` stands, in one word that is another once its commit or its index moved, and in any case after `HELD_S`; empty where
 /// it has no index. Git lays an index whole in the place of the last.
 fn stood(c: TreeCopy) -> string {
-    let index? = identity(joined_path(git_home(c), "index")) else { return "" }
+    let index? = identity(joined_path(git_home(c.at), "index")) else { return "" }
     "${c.head}-${index}-${wall_secs() / HELD_S}"
 }
 
@@ -156,14 +157,14 @@ export fn copies_looked(tree: string, used: List<string>, left: CopiesLeft, over
         [c for c in listed if !left.later.contains(c.at)],
     )
     let landed = TrunkWork.of(tree, copies)?
-    let busy = used.concat(touched(copies)?)
+    let fresh = touched(copies)?
     .Ok(
         [CopyLooked {
             copy: c,
             end: if over() {
                 CopyEnd.Later
             } else {
-                copy_ended(tree, c, landed, busy, left) catch why -> CopyEnd.Unread(why)
+                copy_ended(tree, c, landed, used, fresh, left) catch why -> CopyEnd.Unread(why)
             },
         } for c in copies],
     )
@@ -180,19 +181,28 @@ export fn looked_told(looked: List<CopyLooked>, mb: int) -> string {
     ].join("\n")
 }
 
-/// What the look at the copy `c` comes to, which is gone where nothing keeps it and the look before named it.
-fn copy_ended(tree: string, c: TreeCopy, landed: TrunkWork, busy: List<string>, left: CopiesLeft) -> Result<
-    CopyEnd,
-    string,
-> {
-    if c.locked || busy.any((at) -> at == c.at || at.starts_with("${c.at}/")) { return .Ok(.Used) }
-    if !landed.holds(c.head)? { return .Ok(.Apart) }
+/// What the look at the copy `c` comes to, which is gone where nothing keeps it and the look before named it, or its run was ended: `used`
+/// is where processes stand, and `fresh` the copies something was written in within the day.
+fn copy_ended(
+    tree: string,
+    c: TreeCopy,
+    landed: TrunkWork,
+    used: List<string>,
+    fresh: List<string>,
+    left: CopiesLeft,
+) -> Result<CopyEnd, string> {
+    if c.locked ||
+        file_name(c.at) == STANDING ||
+        used.any((at) -> at == c.at || stands_in(c.at, at)) { return .Ok(.Used) }
+    let run_ended = is_left(c.at)
+    if !(run_ended ?? !fresh.contains(c.at)) { return .Ok(.Used) }
+    if run_ended == null && !landed.holds(c.head)? { return .Ok(.Apart) }
     if left.held.get(c.at) == stood(c) { return .Ok(.Unsaved) }
     let status = printed(
         run_of("git", ["-C", c.at, "--no-optional-locks", "status", "--porcelain", "--ignored"])?,
     )?
     if !holds_builds_alone(status) { return .Ok(.Unsaved) }
-    if !left.named.contains(c.at) { return .Ok(.Named) }
+    if run_ended == null && !left.named.contains(c.at) { return .Ok(.Named) }
     if c.branch.is_empty() { let _ = head_kept(tree, c)? }
     let _ = git_told_over(tree, ["worktree", "remove", c.at])?
     let _ = added_or_told(joined_path(tree, GONE), "${c.at} ${c.head} ${c.branch}\n")
@@ -210,7 +220,7 @@ fn head_kept(tree: string, c: TreeCopy) -> Result<string, string> {
 /// Where those of `copies` stand in which git, a run or a build wrote a file within the day. A folder's own time says nothing: git makes
 /// and takes away a lock in it for whoever only looks.
 fn touched(copies: List<TreeCopy>) -> Result<List<string>, string> {
-    let looked = [at for c in copies for at in [git_home(c), joined_path(c.at, "build")] if exists(at)]
+    let looked = [at for c in copies for at in [git_home(c.at), joined_path(c.at, "build")] if exists(at)]
     if looked.is_empty() { return .Ok([]) }
     let found = lines_in(
         printed(
@@ -218,17 +228,12 @@ fn touched(copies: List<TreeCopy>) -> Result<List<string>, string> {
         )?,
     )
     .Ok(
-        [c.at for c in copies if found.any((f) -> stands_in(git_home(c), f) || stands_in(joined_path(c.at, "build"), f))],
+        [c.at for c in copies if found.any((f) -> stands_in(git_home(c.at), f) || stands_in(joined_path(c.at, "build"), f))],
     )
 }
 
 /// Whether `path` stands in the folder `dir`.
 fn stands_in(dir: string, path: string) -> bool { path.starts_with("${dir}/") }
-
-/// Where git keeps the index and the head of the copy `c`.
-fn git_home(c: TreeCopy) -> string {
-    word_after("gitdir: ", (text_at(joined_path(c.at, ".git")) ?? "").trim().split("\n"))
-}
 
 /// What git says of a commit: its id, when it was written, by whom, and its first line. All but the id a commit laid again keeps.
 const COMMIT_LINE = "--format=%H %at %an %s"

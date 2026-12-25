@@ -54,6 +54,26 @@ pack_known() { # <dir> <chain> <root> <names>
   local p; p=$(cut -d' ' -f1 "$2"); mkdir -p "$PACKS"; { echo "$p $3"; cat "$4"; } > "$PACKS/$p"
   chain_names "$3" < "$2" > "$1/pooled.names"; cp "$2" "$1/pooled"
 }
+# The files of the store root <root> that are whole for good linked into the store <dir>, which takes no room, no sweep
+# letting one of them go meanwhile. A segment is whole once its writer ended, waited for up to SETTLED_S: one held longer is
+# left out, and told on stderr with who writes it. A file two stores hold is written by neither again, so it may be written by none.
+# The index's tiers are left out: a store reads the segments no tier covers as it opens, and writes a tier of its own.
+settled() { # <root> <dir>
+  perl -MFcntl=:flock -e '
+    my ($store, $root, $out) = @ARGV; my $d = "$store/engine3/$root"; my $to = "$out/engine3/$root"; my @held;
+    my ($newest) = sort { $b <=> $a } grep { /^\d+$/ } map { s{.*/}{}r } glob "$d/leaving/*";
+    for my $f ("$d/standing", defined $newest ? "$d/leaving/$newest" : ()) { open my $h, "<", $f or next; flock $h, LOCK_SH; push @held, $h }
+    sub linked { my ($f, $as) = @_; chmod((stat $f)[2] & 07555, $f) or die "$f: $!\n"; link $f, "$to/$as" or die "$f: $!\n" }
+    mkdir $_ for $out, "$out/engine3", $to, "$to/segments", "$to/blobs";
+    my $until = time + $ENV{SETTLED_S}; my %written;
+    sub held_by_writer { my $f = shift; open my $h, "<", $f or return 0; return !flock $h, LOCK_SH | LOCK_NB }
+    while (1) { %written = map { $_ => 1 } grep { held_by_writer($_) } glob "$d/segments/*.seg"; last if !%written || time >= $until; select undef, undef, undef, 0.2 }
+    sub writers { my %at = map { (stat $_)[1] => 1 } @_; open my $l, "<", "/proc/locks" or return ""; join "; ", map { my ($p, $i) = (split)[4, 5]; my $c = ""; if (/WRITE/ && $at{(split /:/, $i)[2]} && open my $h, "<", "/proc/$p/cmdline") { local $/; ($c = <$h> // "") =~ tr/\0/ / } $c ? "$p $c" : () } <$l> }
+    print STDERR scalar(keys %written), " segment(s) still written left out after $ENV{SETTLED_S} s: ", writers(keys %written), "\n" if %written;
+    for my $k ("segments", "blobs") { opendir my $in, "$d/$k" or next; for (sort readdir $in) {
+      next if /^\./ || /\.staged$/; my $f = "$d/$k/$_"; next if $written{$f} || !-s $f || ($k eq "segments" && !/\.seg$/);
+      linked($f, "$k/$_") } }' "$STORE" "$@"
+}
 # The store <dir> begun as links to the packs of the compiler a line is given, and to nothing else that stands here, so that all a run
 # adds is what a put over it sends: `based` says which they are, and `based.names` what they hold. Where they do not stand here it
 # begins as the whole root, and what is put of it is whole.
@@ -66,9 +86,10 @@ store_based() { # <dir>
     echo "a store begun with all of $root that stands here: its packs do not" >&2; emptied "$1/engine3"; SETTLED_S=0 settled "$root" "$1"
   fi
 }
-# The store <dir> begun as links to all the store <store> answered: what is asked over it adds nothing to that one.
-store_beside() { # <store> <dir>
-  local r; mkdir -p "$2"; for r in "$1"/engine3/*/; do r=${r%/}; STORE=$1 SETTLED_S=$HELD_S settled "${r##*/}" "$2" || return 1; done
+# The store <dir> begun as links to all the store <store> answered: what is asked over it adds nothing to that one. What is still being
+# written is waited for <secs>, and as long as any job of a store where none are said.
+store_beside() { # <store> <dir> [<secs>]
+  local r; mkdir -p "$2"; for r in "$1"/engine3/*/; do r=${r%/}; STORE=$1 SETTLED_S=${3:-$HELD_S} settled "${r##*/}" "$2" || return 1; done
 }
 # Whether the pool holds every part of the packs on stdin.
 packs_stand() { local l; l=$(pool_names | cut -d' ' -f2); awk 'NR == FNR { has[$1]; next } { for (i = 0; i < $2; i++) if (!(($1 "." i) in has)) exit 1 }' <(echo "$l") -; }

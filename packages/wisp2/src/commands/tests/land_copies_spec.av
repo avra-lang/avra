@@ -2,6 +2,8 @@
 use @std.path.{file_name}
 use @std.process.{cmd, tool_at}
 use @std.test.{case_dir, must, same}
+use commands.land_folder.{checkout_at}
+use runs.commit.{WispCommit}
 use commands.land_copies.{
     CopiesLeft,
     CopyEnd,
@@ -144,6 +146,57 @@ spec "the copies of the tree once a landing ended" {
                     ["sed 's|^[^ ]*/||; s| .*||' build/remote/copies.gone | sort | tr '\\n' ' '"],
                 ),
                 "again bare landed loose",
+            )
+        }
+    }
+}
+
+/// A checkout at `main` with four folders beside it that runs made for themselves, of a commit the trunk has not and no branch has: `ended`
+/// and `dirty`, whose processes are gone, `alive`, whose process is this one, and `bare`, which no process is known to have made.
+fn folders_left() -> string {
+    let at = case_dir()
+    let made = shell(
+        at,
+        [
+            "git init -q --initial-branch=pipeline-rebuild main && cd main",
+            "git config user.email s@example.com && git config user.name S",
+            "echo a > a && git add . && git commit -q -m base && git checkout -q --detach && echo b > a && git commit -q -a -m tip && git tag tip && git checkout -q pipeline-rebuild",
+        ],
+    )
+    let tip = WispCommit(shell("${at}/main", ["git rev-parse tip"]))
+    for n in ["ended", "dirty", "alive", "bare"] { let _ = must(checkout_at("${at}/main", "${at}/${n}", tip)) }
+    let laid = shell(
+        at,
+        [
+            "for n in ended dirty; do echo 999999999 > main/.git/worktrees/$n/maker; done",
+            "mv main/.git/worktrees/bare/maker none && echo x > dirty/x && git -C main tag -d tip > /dev/null",
+        ],
+    )
+    if made.is_empty() && laid.is_empty() { at } else { "${made}${laid}" }
+}
+
+spec "a folder a run made for itself" {
+    given "one whose process is gone, one of those with a file no commit has, one whose process lives, and one that says no process" {
+        let at = folders_left()
+        let tip = shell("${at}/ended", ["git rev-parse HEAD"])
+        let said = looked_at(at, []).split("\n")
+        then "goes at the first look where its process is gone and nothing is in it, and stays otherwise" {
+            same(
+                [
+                    "alive ${CopyEnd.Used.word()}",
+                    "bare ${CopyEnd.Used.word()}",
+                    "dirty ${CopyEnd.Unsaved.word()}",
+                    "ended ${CopyEnd.Gone.word()}",
+                ]
+                    .filter((l) -> !said.contains(l))
+                    .join("|"),
+                "",
+            )
+        }
+        then "leaves its commit by a ref" {
+            same(
+                "${shell("${at}/main", ["git rev-parse refs/landed/ended-${tip.substring(0, 10)}"])} ${shell(at, ["ls | tr '\n' ' '"])}",
+                "${tip} alive bare dirty main none",
             )
         }
     }
