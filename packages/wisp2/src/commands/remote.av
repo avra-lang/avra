@@ -19,7 +19,8 @@
 //!     wisp2 remote publish [--here]              `src/remote/host`, what a runner starts with, put where one reads it
 //!
 //! `<task>` is the one the run serves, `avra-xxxx`: a run that names none is refused.
-//! `--whole` is a runner no other lane shares, for what needs its memory. `--on <name>` is one runner and no other.
+//! `--whole` is a runner no other lane shares, for what needs its memory. `--on <name>` is one runner and no other. An option is refused
+//! where its verb takes no notice of it (`remote_options.av`).
 //! `--with-commit <commit>` sends a commit's sources along, which git is not there to give: what `measure landing --before` is
 //! made of.
 //! `test` ends with one log of it all; `--beside` such a log says only the failures that one has not, and nothing where a
@@ -39,6 +40,7 @@ use @std.process.{this_program}
 use @std.text.{pad_right, parse_int}
 use @std.time.{now_ns, secs}
 use commands.children.{room_for}
+use commands.remote_options.{RemoteVerb, unheeded}
 use commands.steps.{printed, tenths, told, tree_root}
 use remote.by_trunk.{NearRan}
 use remote.asked.{LISTED_WITHIN, RemoteAsked, lane_ended, status_of}
@@ -83,30 +85,52 @@ type RemoteCmd = {}
 
 impl Runnable for RemoteCmd {
     fn run(args: CliResult) -> int {
-        let on = if args.option("on").is_empty() { null } else { RemoteName(args.option("on")) }
-        let room = if args.has_flag("whole") { RemoteRoom.Whole } else { RemoteRoom.Share }
-        let verb = args.arg("verb")
-        if verb == "wait" {
-            return waited(args.args_of("line"))
-        }
-        if verb == "test" && on != null {
+        let asked = args.arg("verb")
+        let verb? = RemoteVerb.worded(asked) else {
             return told(
-                "remote test",
-                "a package's tests, over runners",
-                () -> .Err("a test takes the runners that are free: --on is for run"),
+                "remote",
+                "where does it run?",
+                () -> .Err("`${asked}` is none of ${verbs_told()}"),
             )
         }
-        if verb == "run" || verb == "test" {
-            let store = if args.has_flag("own_store") { RemoteStore.Own } else { tree_store() }
-            return ended_by_remote(args, verb, on, room, store, args.has_flag("verbose"))
+        let unheard = unheeded(verb, args)
+        if !unheard.is_empty() {
+            eprintln("remote ${asked}: ${unheard}")
+            return REFUSED
         }
+        let on = if args.option("on").is_empty() { null } else { RemoteName(args.option("on")) }
+        let words = args.args_of("line")
+        let verbose = args.has_flag("verbose")
         match verb {
-            "cancel" -> told(
-                "remote cancel",
-                "what this lane runs, stopped",
-                () -> cancelled(args.args_of("line")),
+            .Run -> ended_by_remote(
+                args,
+                (store, follow) -> ran(
+                    words,
+                    on,
+                    if args.has_flag("whole") { RemoteRoom.Whole } else { RemoteRoom.Share },
+                    store,
+                    args.has_flag("stdin"),
+                    args.option("with_commit"),
+                    verbose,
+                    follow,
+                ),
             ),
-            "list" -> if args.has_flag("copies") {
+            .Test -> ended_by_remote(
+                args,
+                (store, follow) -> tested(
+                    words,
+                    store,
+                    if args.has_flag("here") { null } else { most_runners(args.option("runners")) },
+                    args.option("beside"),
+                    args.has_flag("own_compiler"),
+                    args.has_flag("fixed_point"),
+                    verbose,
+                    follow,
+                ),
+            ),
+            .Wait -> waited(words),
+            .Cancel -> told("remote cancel", "what this lane runs, stopped", () -> cancelled(words)),
+            .List -> if args.has_flag("copies") {
                 told(
                     "remote list",
                     "the copies of this tool nothing uses, none of them removed",
@@ -115,25 +139,18 @@ impl Runnable for RemoteCmd {
             } else {
                 told("remote list", "the runners that stand", listed)
             },
-            "save" -> told(
+            .Save -> told(
                 "remote save",
                 "this tree, for every later start",
                 () -> saved(
                     TrunkFollow { behind: args.has_flag("behind"), saved: args.has_flag("behind") },
                 ),
             ),
-            "stop" -> told("remote stop", "a runner ended", () -> stopped(on)),
-            "publish" -> told(
+            .Stop -> told("remote stop", "a runner ended", () -> stopped(on)),
+            .Publish -> told(
                 "remote publish",
                 "what a runner starts with",
                 () -> published(args.has_flag("here")),
-            ),
-            other -> told(
-                "remote",
-                "where does it run?",
-                () -> .Err(
-                    "`${other}` is none of run, test, wait, cancel, list, save, stop, publish",
-                ),
             ),
         }
     }
@@ -148,7 +165,7 @@ export command remote {
 }
 
 export arg verb {
-    description: "run, test, wait, cancel, list, save, stop or publish"
+    description: verbs_told()
     required: true
 }
 
@@ -158,15 +175,15 @@ export arg line {
 }
 
 export flag whole {
-    description: "a runner no other lane shares, for what needs its memory"
+    description: "with run: a runner no other lane shares, for what needs its memory"
 }
 
 export flag own_store {
-    description: "an empty store made for this run and gone with it, for what a kept one may have misled"
+    description: "with run or test: an empty store made for this run and gone with it, for what a kept one may have misled"
 }
 
 export flag stdin {
-    description: "the line reads what this is given to read, taken whole before it begins; without it, nothing"
+    description: "with run: the line reads what this is given to read, taken whole before it begins; without it, nothing"
 }
 
 export flag own_compiler {
@@ -174,7 +191,7 @@ export flag own_compiler {
 }
 
 export flag fixed_point {
-    description: "with --own-compiler: the own avra3 built again by itself, and that one judges"
+    description: "with test --own-compiler: the own avra3 built again by itself, and that one judges"
 }
 
 export flag copies {
@@ -206,14 +223,17 @@ export option with_commit {
 }
 
 export option on {
-    description: "one runner by its name, and no other"
+    description: "with run or stop: one runner by its name, and no other"
 }
 
 export option runners {
-    description: "the most runners that share a package's tests; as many as pay for themselves when unset"
+    description: "with test: the most runners that share a package's tests; as many as pay for themselves when unset"
 }
 
-/// A run that names no task, apart from any status a line ends by.
+/// Each verb of `remote`, in words.
+fn verbs_told() -> string { RemoteVerb.every().map(it.word()).join(", ") }
+
+/// A run that names no task or gives an option its verb takes no notice of, apart from any status a line ends by.
 const REFUSED = 2
 
 /// What a remote command came to: its own status, and the one compact verdict it says (and wakes its worker with).
@@ -233,26 +253,19 @@ fn waited(words: List<string>) -> int {
     waited_on(target)
 }
 
-/// `run` or `test` from a claude-sock worker: leave the terminal in a detached half, which wakes the worker once with the
+/// What `run` or `test` `ends` by, from a claude-sock worker: leave the terminal in a detached half, which wakes the worker once with the
 /// verdict; run here, in the foreground, otherwise. `--verbose` gives the per-file lines and the line's own output.
 /// `--wait` starts the detached half whatever launched it and waits here for its compact verdict.
-fn ended_by_remote(
-    args: CliResult,
-    verb: string,
-    on: RemoteName?,
-    room: RemoteRoom,
-    store: RemoteStore,
-    verbose: bool,
-) -> int {
+fn ended_by_remote(args: CliResult, ends: fn(RemoteStore, TrunkFollow) -> CmdEnd) -> int {
     let waiting = args.has_flag("wait")
-    let reads = args.has_flag("stdin")
+    let verbose = args.has_flag("verbose")
     if (waiting || worker() != null) && !detached() {
-        let given = if reads { text_at("/dev/stdin") } else { null }
+        let given = if args.has_flag("stdin") { text_at("/dev/stdin") } else { null }
         return match detach(this_program(), argv(), tree_root() catch ".", given) {
             .Ok(log) -> if waiting {
                 waited_on(log)
             } else {
-                println(started_line(verb, log))
+                println(started_line(args.arg("verb"), log))
                 0
             },
             .Err(why) -> {
@@ -263,23 +276,9 @@ fn ended_by_remote(
     }
     hush(!verbose)
     Runner.swept_here()
-    let words = args.args_of("line")
     let follow = TrunkFollow { behind: args.has_flag("behind"), saved: args.has_flag("behind") }
-    let end = if verb == "run" {
-        ran(words, on, room, store, reads, args.option("with_commit"), verbose, follow)
-    } else {
-        tested(
-            words,
-            room,
-            store,
-            if args.has_flag("here") { null } else { most_runners(args.option("runners")) },
-            args.option("beside"),
-            args.has_flag("own_compiler"),
-            args.has_flag("fixed_point"),
-            verbose,
-            follow,
-        )
-    }
+    let store = if args.has_flag("own_store") { RemoteStore.Own } else { tree_store() }
+    let end = ends(store, follow)
     let said = if verbose { follow.closed(follow.note()) } else { end.message }
     if !said.is_empty() { println(said) }
     if detached() {
@@ -364,7 +363,6 @@ fn most_runners(asked: string) -> int { if asked.is_empty() { POOL.length } else
 /// The tests of the package `words` name, over `count` runners at the most, or here where that is none; verbose where asked.
 fn tested(
     words: List<string>,
-    room: RemoteRoom,
     store: RemoteStore,
     count: int?,
     beside: string,

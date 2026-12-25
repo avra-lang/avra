@@ -1,9 +1,12 @@
 // The checks of a landing's table: which are made, in which order, and what they leave behind.
+use @std.engine.hash.{EngineHash, hashes}
+use @std.engine.store.{EnginePath, disk_store}
 use @std.io.{env, list_dir, make_dirs, removed_tree, text_at}
 use @std.path.{joined_path}
 use @std.test.{must, same, write_file}
 use commands.steps.{printed, run_of}
 use measure.kept.{MeasureBook}
+use runs.checked.{store_linked}
 use runs.landing.{WispLandingRun, WispLandingSide}
 use runs.landing_places.{LANDING_PLACES}
 use runs.workload.{WispPath}
@@ -56,6 +59,78 @@ fn asked(name: string) -> List<string> {
     let at = bench(name)
     if laid(at).checks(MeasureBook { kept: [] }) is .Err(why) { return [why] }
     [(text_at(joined_path(at, "${s}.store.checks.said")) ?? "nothing").trim().split("\n").join(", ") for s in ["after", "before"]]
+}
+
+/// What `script` prints, run in the folder `at`.
+fn printed_in(at: WispPath, script: string) -> string { must(printed(must(run_of("sh", ["-c", "cd '${at}' && ${script}"])))).trim() }
+
+/// Every file under `at` by its name, its octets and their sum.
+fn summed(at: WispPath) -> string { printed_in(at, "find . -type f | LC_ALL=C sort | xargs cksum") }
+
+/// A big blob's octets, one for each `seed`.
+fn octets(seed: int) -> Bytes { [(i * seed + seed) % 251 for i in 0..100000].bytes()! }
+
+/// A store laid at the bench `name`, one begun as links to it, and what `body` says of the two.
+fn linked<A>(name: string, body: fn(WispPath, WispPath, EngineHash) -> A) -> A {
+    let at = joined_path(env("PWD") ?? ".", "build/checked-spec/${name}")
+    must(removed_tree(at))
+    let own = joined_path(at, "own/engine3/r")
+    must(make_dirs(own))
+    let store = disk_store(EnginePath(own))
+    let big = store.kept(octets(3))
+    store.name(store.kept("a name".bytes()), big)
+    store.closed()
+    let beside = joined_path(at, "beside")
+    must(store_linked(joined_path(at, "own"), beside))
+    body(own, joined_path(beside, "engine3/r"), big)
+}
+
+spec "a store the checks begin over" {
+    then "holds what the side's own answered, and none of it is a copy" {
+        linked(
+            "links",
+            (_own, beside, big) -> {
+                let store = disk_store(EnginePath(beside))
+                defer store.closed()
+                same(
+                    "${store.blob(big)?.length ?? 0} ${printed_in(beside, "find segments blobs -type f -links 1 -size +0 | wc -l").trim()}",
+                    "100000 0",
+                )
+            },
+        )
+    }
+
+    then "is written, named in and swept of all it began with, and the side's own is octet for octet as it was" {
+        linked(
+            "written",
+            (own, beside, big) -> {
+                let before = summed(own)
+                let store = disk_store(EnginePath(beside))
+                store.name(store.kept("another".bytes()), store.kept(octets(5)))
+                store.closed()
+                let swept = disk_store(EnginePath(beside))
+                let went = swept.collected(hashes()) ?? 0
+                swept.closed()
+                let after = disk_store(EnginePath(beside))
+                let left = after.contains(big)
+                after.closed()
+                same("${went > 0} ${left} ${summed(own) == before}", "true false true")
+            },
+        )
+    }
+
+    then "has no file of the side's own that a writer can open" {
+        linked(
+            "shut",
+            (_own, beside, _big) -> same(
+                printed_in(
+                    beside,
+                    "for f in $(find segments blobs -type f -links +1); do (echo x >> $f) 2> /dev/null && echo written; done; echo done",
+                ),
+                "done",
+            ),
+        )
+    }
 }
 
 spec "the checks of a landing's table" {
