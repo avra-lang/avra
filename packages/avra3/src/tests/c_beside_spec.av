@@ -3,7 +3,7 @@
 // made by, its clang one that writes down each compile it begins and each it ends, and holds one until it is let go on.
 use generators.{STD_ROOT}
 use tested.{TestStand, standing}
-use @std.io.{read_text, this_process}
+use @std.io.{list_dir, read_text, this_process}
 use @std.process.{cmd, inherited, tool, tool_from_env}
 use @std.test.{case_dir, must, same, write_file}
 use @std.text.{repeat}
@@ -16,6 +16,9 @@ type CProgram = { root: string, at: TestStand }
 const SOUND: string = "use @o.q.{n}\nprintln(\"\${n()}\")\n"
 const BARE: string = "use @o.q.{NAMED}\nprintln(NAMED)\n"
 const REFUSED: string = "use @o.q.{n}\nlet s: string = n()\n"
+
+/// One whose two generators are of two packages, so two tools are built at once.
+const GENERATED: string = "use @o.q.{n}\nuse @std.derive.{Show}\nuse @std.meta.{derive}\nuse @std.validate.{Decode}\n\n@derive(Show)\ntype P = { x: int }\n\n@derive(Decode)\ntype D = { y: int }\n\nprintln(P { x: n() }.show())\n"
 
 /// How often a build is looked at, every 50 ms, for a second compile of the C it is held at.
 const WATCHED: int = 200
@@ -42,7 +45,7 @@ impl CProgram {
         let clang = tool_from_env("CC", "clang").ok()?.path ?? "clang"
         write_file(
             p.clang(),
-            "#!/bin/sh\ncase \"$*\" in *\"-c src/c/n.c\"*) echo $$ >> ${p.said()}; n=0; while [ ! -e ${p.free()} ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; echo ended >> ${p.said()} ;; esac\nexec ${clang} \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in *\"-c avra_runtime.c\"*) echo runtime >> ${p.root}/runtime;; *\"-c src/c/n.c\"*) echo $$ >> ${p.said()}; n=0; while [ ! -e ${p.free()} ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; echo ended >> ${p.said()} ;; esac\nexec ${clang} \"$@\"\n",
         )
         let _ = must(p.ran("chmod", ["755", p.clang()]))
         p
@@ -66,10 +69,16 @@ impl CProgram {
     }
 
     /// What `program` says of `args`; why not where it does not end clean.
-    fn ran(program: string, args: List<string>) -> Result<string, string> {
+    fn ran(program: string, args: List<string>, store: string? = null) -> Result<string, string> {
         let t = tool(program) catch { fail "no ${program}" }
-        let env = inherited().with_var(STD_ROOT, self.at.std).with_var("CC", self.clang())
-        let o = (cmd(t, args) with { env: env.with_var("AVRA_WORK_AHEAD_CORES", "4") }).outcome() catch { fail "${program} did not run" }
+        // no budget named is one of its own: what the cases beside this one run takes none of its four cores
+        let env = inherited()
+            .with_var(STD_ROOT, self.at.std)
+            .with_var("CC", self.clang())
+            .with_var("AVRA_JOBS", "")
+            .with_var("AVRA_WORK_AHEAD_CORES", "4")
+        let stored = if store == null { env } else { env.with_var("AVRA_MACHINE_STORE_DIR", "${self.root}/${store!}") }
+        let o = (cmd(t, args) with { env: stored }).outcome() catch { fail "${program} did not run" }
         if o.exit is .Clean { .Ok(o.out.stdout.trim()) } else { .Err(o.out.stderr.trim()) }
     }
 
@@ -79,6 +88,26 @@ impl CProgram {
             .Ok(image) -> match self.ran(image, []) { .Ok(said) -> said, .Err(why) -> "did not run: ${why}" },
             .Err(why) -> if why.contains("src/main.av:2:") { "refused" } else { "not built: ${why}" },
         }
+    }
+
+    /// How many compiles of the runtime's largest file were begun.
+    fn runtimes() -> int { (read_text("${self.root}/runtime") catch "").split("\n").filter(it == "runtime").length }
+
+    /// How many tools stand built.
+    fn tools() -> int {
+        let at = "${self.root}/p/.avra-cache/tool"
+        (list_dir(at) catch []).filter((t) -> !(list_dir("${at}/${t}/build") catch []).is_empty()).length
+    }
+
+    /// What `words` over the empty store `store` makes of the program, its long C held until two tools stand or none has for a
+    /// minute, and how many stood by then.
+    fn made_held(words: List<string>, store: string) -> string {
+        let making = spawn self.ran(self.at.compiler, words.concat(["${self.root}/p"]), store)
+        for _look in 0..1200 { if self.tools() < 2 { sleep(ms(50)) } }
+        let stood = self.tools()
+        let held = self.compiles()
+        write_file(self.free(), "")
+        "${if making.await is .Ok { "made" } else { "not made" }}, ${stood} tools, ${held}"
     }
 
     /// The lines that clang wrote.
@@ -150,6 +179,24 @@ spec "the C of a package, begun beside its build" {
         }
         p.written("use a.{a}\nuse b.{b}\nuse c.{c}\nprintln(\"\${a() + b() + c()}\")\n", 7, LONG)
         same("${p.built_watched()} ${p.compiles()}", "21 begun 1, at work 0, ended 1")
+    }
+    then "a long one holds up no tool, and tools built at once over an empty store compile the runtime's C once between them" {
+        let p = CProgram.laid()
+        p.written(GENERATED, 7, LONG)
+        same(
+            "${p.made_held(["build"], "store")} | ${p.runtimes()}",
+            "made, 2 tools, begun 1, at work 1, ended 0 | 1",
+        )
+    }
+    then "a check, which links nothing, has its tools find that C made too" {
+        let p = CProgram.laid()
+        write_file(p.free(), "")
+        p.written(GENERATED, 7, SHORT)
+        let checked = p.ran(p.at.compiler, ["check", "${p.root}/p"], "store")
+        same(
+            "${if checked is .Ok { "checked" } else { "not checked" }}, ${p.tools()} tools | ${p.runtimes()}",
+            "checked, 2 tools | 1",
+        )
     }
     then "a short one is compiled by the link alone" {
         let p = CProgram.laid()

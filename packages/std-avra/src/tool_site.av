@@ -1,12 +1,17 @@
 //! THE SITE OF A TOOL: the package whose generators a tool runs. It is read as itself reads: its library, and the tests its
-//! generators reach.
+//! generators reach. What a tool names it by, and the manifest rows it stands on, are told here.
+use @std.engine.hash.{hash}
 use @std.engine.marks.{question}
+use @std.path.{joined_path}
+use avra.{parsed}
 use features.annotations.generated.{AvraPackage as GeneratedPackage}
 use features.manifest.package.{AvraPackage as ManifestPackage}
+use features.manifest.read.{manifest_read}
 use imports.{modules_of}
-use items.{AvraImport, AvraSourceFile}
+use items.{AvraImport, AvraSourceFile, read_tree}
 use module_names.{AvraPackage as ModuleNames}
 use package.{AvraPackage, AvraPart}
+use package_names.{spelled_by_manifest, spelled_by_use}
 use types.{module_dir}
 use walks.{walked}
 
@@ -69,3 +74,37 @@ export impl AvraPackage {
             self.file_declared(t).any((n) -> writes.contains(n))]
     }
 }
+
+/// The scope a generator tool names a site by where no `use` names the site by its own name.
+export const TOOL_SITE_SCOPE: string = "@site."
+
+/// The name a generator tool reads the site package `name` by, as a `use` spells it: its own where a `use` names it by
+/// that, else one under the tools' own scope — an unscoped program (`app` as `@site.app`), a hyphenated one
+/// (`prop-told` as `@site.prop_told`), and where neither reads, its print.
+export fn tool_site_name(name: string) -> string {
+    let own = spelled_by_use(name)
+    [own, "${TOOL_SITE_SCOPE}${own.replace("-", "_")}"].find(use_names) ?? "${TOOL_SITE_SCOPE}p${hash(own.bytes()).spelled()}"
+}
+
+/// Whether a `use` names the package `spelled`, as a `use` spells it, by that name: `use <it>.{x}` imports it.
+fn use_names(spelled: string) -> bool {
+    read_tree(parsed("use ${spelled}.{x}\n")).items.any(
+        (i) -> i.face.foreign_import()?.package == spelled,
+    )
+}
+
+/// The dependency rows of the manifest of a generator tool run for the package at `root` named `own`, whose manifest
+/// says `text`, over generators the packages `generating` declare: the package itself where it is one of them, and each
+/// package its manifest names by a path, that path made absolute — a tool stands elsewhere, and a generator it calls may
+/// stand in any of them.
+export fn tool_rows(text: string, root: string, own: string, generating: List<string>) -> string {
+    let mine = spelled_by_use(own)
+    let own_row = if generating.any((g) -> spelled_by_use(g) == mine) { [tool_row(tool_site_name(own), root)] } else { [] }
+    let rows = own_row.concat(
+        [tool_row(d.name, joined_path(root, d.path!)) for d in manifest_read(text).dependencies() if d.path != null && spelled_by_use(d.name) != mine],
+    )
+    if rows.is_empty() { "" } else { "\n[dependencies]\n${rows.join("\n")}\n" }
+}
+
+/// A tool's manifest row naming the package `name` at `path`.
+fn tool_row(name: string, path: string) -> string { "\"${spelled_by_manifest(name)}\" = { path = \"${path}\" }" }

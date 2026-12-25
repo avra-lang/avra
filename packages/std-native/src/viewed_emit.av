@@ -24,7 +24,6 @@ impl Emit {
     mut fn list_opened(dst: Reg, list: Reg, need: ViewUse) {
         let box = self.vals[list.index]
         let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
-        let zero = self.word(0)
         let looked = avra_llvm_append_basic_block(self.lc, self.fn_val, "looked")
         let opened = avra_llvm_append_basic_block(self.lc, self.fn_val, "opened")
         let met = avra_llvm_append_basic_block(self.lc, self.fn_val, "met")
@@ -37,6 +36,30 @@ impl Emit {
         )
         avra_llvm_position_at_end(self.b, looked)
         let _ = avra_llvm_build_cond_br(self.b, self.may_open(list, need), opened, met)
+        let list = self.fetched(box, opened, met, [before, looked])
+        self.define(self.merged([none, none, box], [before, looked, opened]))
+        self.opened.set(dst.index, list)
+    }
+
+    /// `list`, which stands still through the loop that starts here, open for the whole of it.
+    mut fn still_opened(list: Reg) {
+        let box = self.vals[list.index]
+        let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
+        let opened = avra_llvm_append_basic_block(self.lc, self.fn_val, "opened")
+        let met = avra_llvm_append_basic_block(self.lc, self.fn_val, "met")
+        let before = avra_llvm_get_insert_block(self.b)
+        let _ = avra_llvm_build_cond_br(
+            self.b,
+            avra_llvm_build_icmp(self.b, INT_NE, box, none, "there"),
+            opened,
+            met,
+        )
+        self.opened.set(list.index, self.fetched(box, opened, met, [before]))
+    }
+
+    /// The list `box` as the block `opened` fetches it on its way to `met`, where it leaves off; one of no cells as `met`
+    /// is come to from each of `past`.
+    mut fn fetched(box: ptr, opened: ptr, met: ptr, past: List<ptr>) -> OpenList {
         avra_llvm_position_at_end(self.b, opened)
         let length = avra_llvm_build_load(
             self.b,
@@ -52,15 +75,12 @@ impl Emit {
         )
         let _ = avra_llvm_build_br(self.b, met)
         avra_llvm_position_at_end(self.b, met)
-        let from = [before, looked, opened]
-        self.define(self.merged([none, none, box], from))
-        self.opened.set(
-            dst.index,
-            OpenList {
-                length: self.merged([zero, zero, length], from),
-                cells: self.merged([none, none, cells], from),
-            },
-        )
+        let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
+        let from = past.concat([opened])
+        OpenList {
+            length: self.merged([self.word(0) for _p in past].concat([length]), from),
+            cells: self.merged([none for _p in past].concat([cells]), from),
+        }
     }
 
     /// The value the block built next holds, `values` as it is come to `from` each block.

@@ -98,37 +98,30 @@ impl EngineSought {
     fn clear() -> bool { self.under.whole && self.under.owed.is_empty() }
 }
 
-/// `to`, of the reads of a place, were looked at, each known to stand but the `undecided`, in order: the places `among`, the last
-/// turn of which is `latest`. Written in place.
+/// `to`, of the reads of a place, were looked at, each known to stand but those left undecided: which of its `reads` those are, in
+/// order, the turn of each, no earlier than it is now, and `which` of them each place is. One found to stand since has no turn.
+/// Written in place.
 type EngineLookedTo = {
     to: Cell<int> = Cell.new(0),
-    undecided: Cell<List<int>> = Cell.new([]),
-    among: Cell<Map<int, bool>> = Cell.new({}),
-    latest: Cell<int> = Cell.new(0),
+    reads: Cell<List<int>> = Cell.new([]),
+    turns: EngineLatest = EngineLatest {},
+    which: Cell<Map<int, int>> = Cell.new({}),
 }
 
 impl EngineLookedTo {
     /// The `i`th read, of the place `r` of the turn `turn`, undecided.
     fn left(i: int, r: int, turn: int) {
-        self.undecided.push(i)
-        self.among.put(r, true)
-        if turn > self.latest.get() { self.latest.set(turn) }
+        if self.which.get().has(r) { return }
+        self.which.put(r, self.reads.get().length)
+        self.reads.push(i)
+        self.turns.push(turn)
     }
 
-    /// Those undecided, taken out to be looked at again.
-    fn undecided_taken() -> List<int> {
-        let taken = self.undecided.get()
-        self.undecided.set([])
-        self.among.set({})
-        self.latest.set(0)
-        taken
+    /// Which of those undecided the place `r` is; none where it is none of them.
+    fn undecided(r: int) -> int? {
+        let at? = self.which.get().get(r) else { return null }
+        if self.turns.at(at) == NO_TURN { null } else { at }
     }
-}
-
-/// How the look at the reads left undecided came out: it goes on after them, or ended there, at one asked before or at none.
-enum EngineLook {
-    GoesOn
-    Ended(first: int?)
 }
 
 /// What one read says to one owed that is asked after it.
@@ -167,10 +160,11 @@ impl EnginePending {
         (self.least_open.get().last() ?? MOST_TURN) > turn
     }
 
-    /// One that `place` read has the turn `turn` now: those it left undecided are held to be no earlier.
-    fn read_raised(place: int, turn: int) {
+    /// `read`, which `place` read, has the later turn `turn` now: so too where it was left undecided.
+    fn read_raised(place: int, read: int, turn: int) {
         let were? = self.stood_to.get().get(place) else { return }
-        if turn > were.latest.get() { were.latest.set(turn) }
+        let at? = were.undecided(read) else { return }
+        were.turns.put(at, turn)
     }
 
     /// Everything owed, set aside, in doubt or trusted, forgotten.
@@ -377,7 +371,7 @@ impl EngineGraph {
             let readers = self.readers_of(raised[at])
             if !self.looked(readers.length + 1) { return }
             for r in readers {
-                self.owed.read_raised(r, after)
+                self.owed.read_raised(r, raised[at], after)
                 if r == raised[at] { continue }
                 let _ = self.owed.mixed.put(r)
                 if r == place && self.turn_of(r) <= after { let _ = self.around.put(place) }
@@ -610,18 +604,19 @@ impl EngineGraph {
 
     /// What `place` read before `child`, and before the owed `p`, that is not known to stand, and has its turn after `p` or may
     /// rest on one set aside: what it answers may send `place` another way. Those found
-    /// to stand are looked at no more, and those undecided only where one of them may be asked before `p`.
+    /// to stand are looked at no more, and of those undecided only the ones that may be asked before `p` by now.
     fn unsure_before(place: int, child: int, p: int) -> int? {
         if !self.owed.mixed.has(place) { return null }
         let there = self.owed.stood_to.get().get(place)
         let were = there ?? EngineLookedTo {}
         if there == null { self.owed.stood_to.put(place, were) }
-        if !self.passed_at_once(were, p) {
-            if self.undecided_again(place, were, child, p) is .Ended(first) { return first }
-        } else if were.among.get().has(child) || were.among.get().has(p) { return null }
+        let ends = [child, p].filter_map(were.undecided).min()
+        let first = self.first_undecided(place, were, child, p, ends ?? were.turns.length())
+        if first != null || ends != null { return first }
         for i in were.to.get()..self.read_count(place) {
             let r = self.read_at(place, i)
-            match self.read_before(r, child, p) {
+            let said = if self.looked(1) { self.read_before(r, child, p) } else { EngineBefore.Reached }
+            match said {
                 .Stood -> {},
                 .Undecided -> were.left(i, r, self.turn_of(r)),
                 .First -> {
@@ -638,31 +633,29 @@ impl EngineGraph {
         null
     }
 
-    /// Whether none of those undecided can be asked before the owed `p`: each has its turn no later, and before every one set aside.
-    fn passed_at_once(were: EngineLookedTo, p: int) -> bool {
-        let latest = were.latest.get()
-        latest <= self.turn_of(p) && latest < self.owed.least_aside.get()
-    }
-
-    /// The undecided reads of `place` looked at again for the owed `p`, asked by way of `child`.
-    fn undecided_again(place: int, were: EngineLookedTo, child: int, p: int) -> EngineLook {
-        let undecided = were.undecided_taken()
-        for n, i in undecided {
-            let r = self.read_at(place, i)
-            let said = self.read_before(r, child, p)
-            if said is .Stood { continue }
-            were.left(i, r, self.turn_of(r))
-            if said is .Undecided { continue }
-            for j in undecided.drop(n + 1) { were.left(j, self.read_at(place, j), self.turn_of(self.read_at(place, j))) }
-            return .Ended(if said is .First { r } else { null })
+    /// The first `place` read of those left undecided, before the one at `ends`, that is to be asked before the owed `p`, asked by way of
+    /// `child`. Only one of a turn after `p`, or no earlier than one set aside, may be, so no other is looked at.
+    fn first_undecided(place: int, were: EngineLookedTo, child: int, p: int, ends: int) -> int? {
+        let from = [self.turn_of(p) + 1, self.owed.least_aside.get()].min()!
+        mut at = were.turns.first_from(from, 0, ends)
+        while at != null {
+            if !self.looked(1) { return null }
+            let r = self.read_at(place, were.reads.get()[at!])
+            were.turns.put(at!, self.turn_of(r))
+            if self.turn_of(r) >= from {
+                let said = self.read_before(r, child, p)
+                if said is .First { return r }
+                if said is .Stood { were.turns.put(at!, NO_TURN) }
+            }
+            at = were.turns.first_from(from, at! + 1, ends)
         }
-        .GoesOn
+        null
     }
 
     /// What the read `r` says to the owed `p`, asked by way of `child`: one trusted, or that may be now, stands.
     fn read_before(r: int, child: int, p: int) -> EngineBefore {
         let owed = self.owed
-        if !self.looked(1) || r == child || r == p { return .Reached }
+        if r == child || r == p { return .Reached }
         if self.stands(r) && owed.trusted.has(r) { return .Stood }
         let at = self.turn_of(r)
         let turn = self.turn_of(p)

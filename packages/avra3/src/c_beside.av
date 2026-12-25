@@ -2,6 +2,7 @@
 //! a program are known, by this compiler in a process of its own over the machine's store, and waited for where a link first
 //! asks for it. A build that is refused ends it, its clang with it; one that links without it lets it go on alone, so its object
 //! stands for whoever asks next.
+use @std.avra.code_hash.{RUNTIME, runtime_c}
 use @std.c.{CPackage, CUnit}
 use @std.c.object.{units_owed}
 use @std.engine.engine.{in_force}
@@ -12,7 +13,7 @@ use @std.process.{Child, Command, Env, Ready, Streams, this_program}
 use @std.process.at_once.{jobs_given, jobs_taken, processes_at_once}
 use @std.time.{secs}
 
-/// The command that compiles what was begun.
+/// The command that compiles what was begun of one package.
 export const C_BESIDE: string = "--c-beside"
 
 /// How many octets a file of C holds that is worth beginning early: some 3 s of one core. A shorter one is left to the link,
@@ -22,43 +23,71 @@ const LONG: int = 1000000
 /// How long the system may take to start one.
 const STARTED_SECS: int = 5
 
-/// The process at work on what this build began; none where nothing was begun, or it was waited for.
-once fn at_work() -> Cell<Child?> { Cell.new(null) }
+/// One package's C at work: its name, and the process compiling it.
+type CBegun = { package: string, child: Child }
 
-/// Each long file of the C of `packages` that does not stand begun, their std packages under `std`, where the machine has a
-/// core for it.
+/// The C this build began and has not waited for yet.
+once fn at_work() -> Cell<List<CBegun>> { Cell.new([]) }
+
+/// The C of each of `packages` that owes a file worth beginning early begun, each package's in a process of its own, so a long
+/// one holds up nobody who asks for another: their std packages under `std`, and as many as the machine has cores for.
 export fn c_begun(packages: List<CPackage>, std: string) {
-    if processes_at_once() < 2 || at_work().get() != null { return }
-    let owed = packages.filter(owes_long)
-    if owed.is_empty() || jobs_taken(1) == 0 { return }
-    let job = Command {
-        tool: this_program(),
-        args: [C_BESIDE, std].concat(owed.flat_map(placed_words)),
-        env: Env.Inherit([]),
-        streams: Streams.Dropped,
-    }
-    match job.start(Ready.Started, secs(STARTED_SECS)) {
-        .Ok(child) -> at_work().set(child),
-        .Err(_) -> jobs_given(1),
+    if processes_at_once() < 2 { return }
+    for c in owing(packages) {
+        if at_work().get().any(it.package == c.name) { continue }
+        let root? = c.root() else { continue }
+        if jobs_taken(1) == 0 { return }
+        let job = Command {
+            tool: this_program(),
+            args: [C_BESIDE, std, c.name, root],
+            env: Env.Inherit([]),
+            streams: Streams.Dropped,
+        }
+        match job.start(Ready.Started, secs(STARTED_SECS)) {
+            .Ok(child) -> at_work().set(at_work().get().concat([CBegun { package: c.name, child: child }])),
+            .Err(_) -> jobs_given(1),
+        }
     }
 }
 
-/// Whether no object stands for a long file of `c`.
-fn owes_long(c: CPackage) -> bool { !units_owed(long_units(c)).is_empty() }
+/// Which of `packages` owe an object for a file worth beginning early. No answer is made of it: who compiles a file moves
+/// nothing it compiles to.
+fn owing(packages: List<CPackage>) -> List<CPackage> {
+    in_force().vouched_answer(
+        EngineVouch.Unanswered,
+        () -> packages.filter((c) -> !units_owed(early_units(c)).is_empty()),
+    )
+}
 
-/// The files of `c` that take long to compile.
-export fn long_units(c: CPackage) -> List<CUnit> { c.units().filter((u) -> (file_octets(u.file)?.length ?? 0) >= LONG) }
+/// The files of `c` worth beginning early: those that take long to compile, and each of the runtime's, which every program
+/// links, the tools a build starts among them.
+export fn early_units(c: CPackage) -> List<CUnit> {
+    if c.name == RUNTIME { return c.units() }
+    c.units().filter((u) -> (file_octets(u.file)?.length ?? 0) >= LONG)
+}
 
-/// The words that say `c` to that process: its name, and where it lies.
-fn placed_words(c: CPackage) -> List<string> { if c.root() == null { [] } else { [c.name, c.root()!] } }
+/// THE RUNTIME'S C STANDS BEFORE A TOOL IS BUILT: tools built at once over a store that holds none of it would each find it
+/// missing and compile it whole. Begun here where the build has not, as a check has not.
+export fn runtime_awaited(std: string) {
+    c_begun([runtime_c()], std)
+    c_awaited([runtime_c()])
+}
 
-/// What was begun waited for, and what it made read from the store, where a long file of the C of `linked` is not made yet; let
-/// go on alone where none is. Nothing where nothing was begun.
+/// What was begun of the C of `linked` waited for, and what it made read from the store, where a file of it worth beginning
+/// early is not made yet, and what has ended seen out, its turn given back; the rest let go on.
 export fn c_awaited(linked: List<CPackage>) {
-    let child? = at_work().get() else { return }
-    if in_force().vouched_answer(EngineVouch.Unanswered, () -> !linked.any(owes_long)) { return }
-    in_force().waited(EngineWaited.Tools, () -> seen_out(child))
-    c_left()
+    if at_work().get().is_empty() { return }
+    let owed = owing(linked).map(it.name)
+    let awaited = at_work()
+        .get()
+        .filter(
+            (b) -> owed.contains(b.package) ||
+                linked.any(it.name == b.package) && !b.child.is_alive(),
+        )
+    if awaited.is_empty() { return }
+    in_force().waited(EngineWaited.Tools, () -> { for b in awaited { seen_out(b.child) } })
+    at_work().set(at_work().get().filter((b) -> !awaited.any(it.package == b.package)))
+    jobs_given(awaited.length)
     in_force().store.refreshed()
 }
 
@@ -70,15 +99,16 @@ fn seen_out(child: Child) {
 
 /// What was begun ended at once, its clang with it: a refused build leaves nothing at work.
 export fn c_stopped() {
-    let child? = at_work().get() else { return }
-    mut held = child
-    let _ = held.stop()
+    for b in at_work().get() {
+        mut held = b.child
+        let _ = held.stop()
+    }
     c_left()
 }
 
-/// What was begun and nobody asked for left to end alone, its turn at a core given back.
+/// What was begun and nobody asked for left to end alone, its turns at a core given back.
 export fn c_left() {
-    if at_work().get() == null { return }
-    at_work().set(null)
-    jobs_given(1)
+    let left = at_work().get().length
+    at_work().set([])
+    jobs_given(left)
 }

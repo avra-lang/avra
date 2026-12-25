@@ -1,7 +1,8 @@
 //! A LIST HANDED WHERE A LIST OF ANY TYPE OF A TRAIT IS READ, READ AS IT LIES: `feed(xs: List<dyn Animal>)` handed a
 //! `List<Dog>` runs as `feed<A: Animal>(xs: List<A>)` would over `Dog`, so no item is boxed (spec 6.2). The callee, a fn or a
 //! method of an impl, is typed once more over that text. Where it stands, one instance a type serves every caller; where it
-//! does not, the value is made anew (converted.av).
+//! does not, the value is made anew (converted.av). A list of any of a union's members is read so too: its parameter stands
+//! over the union, an arm naming the member it is read over takes the item as it is, and the others fall away.
 //!
 //! A SEAT STANDS where nothing refuses the callee read so, and nothing in its body hands an item on as another type: one it
 //! answers, stores or gives to a `dyn` seat would be boxed at each turn there. A `mut` or a `state` seat never does.
@@ -9,19 +10,38 @@
 //! COST: one more typing of a callee some call hands such a value, kept by its texts; one unit for each type it is read over.
 //! A call that converts nothing asks nothing.
 use @std.engine.encoding.{Encoded}
-use @std.engine.marks.{question}
-use @std.syntax.{SyntaxHead, SyntaxSpan, SyntaxType, made_type}
-use @std.text.{repeat}
-use avra.{AvraFn_, AvraParam, AvraStep, AvraStmt, AvraTy_atom}
+use @std.engine.marks.{question, whole}
+use @std.syntax.{SyntaxHead, SyntaxSpan, SyntaxType, UNION, made_type}
+use avra.{
+    AvraFn_,
+    AvraParam,
+    AvraPattern,
+    AvraStep,
+    AvraStmt,
+    AvraTy_atom,
+    parse_avra_rule_id_arm,
+    parse_avra_rule_id_pattern,
+}
 use called.{AvraTypedFile as CalledFile}
-use calls.{AvraCallee}
-use features.generics.crossings.{AvraCrossing, AvraTypedFile as CrossingFile, holds_others}
+use calls.{AvraCallee, AvraResolution}
+use features.generics.crossings.{AvraTypedFile as CrossingFile, holds_others}
 use features.generics.voices.{GENERICS_REMADE}
-use items.{AvraSaid, AvraSourceFile, AvraSymbol, AvraTypeMember, avra_span, statements}
+use items.{AvraSaid, AvraSourceFile, AvraSpan, AvraSymbol, AvraTypeMember, avra_span, statements}
 use laws.{AvraTypedFile as JudgedFile}
-use layouts.{DYN, DYN_HEAD, LIST, MAP, avra_defaulted, avra_seats, avra_unmarked}
-use lowers.{AvraInstanced, AvraLowering}
-use package.{AvraDefiner, AvraPackage, defining}
+use layouts.{
+    AvraLaying,
+    DYN,
+    DYN_HEAD,
+    LIST,
+    MAP,
+    avra_defaulted,
+    avra_seats,
+    avra_unmarked,
+    one_parameter,
+    union_members,
+}
+use lowers.{AvraInstanced, AvraLowering, avra_resolution, no_frame_reads}
+use package.{AvraDefiner, AvraDefinition, AvraPackage, AvraSegment, defining}
 use placing.{AvraLowering as PlacingLowering}
 use settle.{AvraPackage as SettlePackage}
 use types.{AvraTypedFile}
@@ -43,11 +63,14 @@ impl AvraReadOver {
 /// would be made anew: its caller names it, after its arguments.
 export type AvraCalleeRead = { own: AvraSymbol? = null, symbol: AvraSymbol? = null, seats: List<SyntaxType>, kept: List<int> = [] }
 
-/// The letters a parameter is named by: one, so the text keeps its length.
+/// The letters a parameter is named by.
 const LETTERS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 /// A run of a text, and what is written in its place.
 type AvraRespelled = { span: SyntaxSpan, by: string }
+
+/// Where a seat writes the type of its items, and what bounds the parameter they are read as.
+type AvraItemOver = { span: SyntaxSpan, bound: string }
 
 export impl AvraPackage {
     /// The seats the fn `symbol`, as this package reads it, is read over any type of their trait at; none where none stands so.
@@ -63,13 +86,21 @@ export impl AvraPackage {
     }
 
     /// The texts `instance` of the definition `d` of this package is lowered from: its own, or as it is read over its seats.
-    fn instance_texts(d: AvraDefiner, instance: AvraInstanced?) -> List<string> {
-        let texts = self.definition_texts(d)
+    fn instance_texts(d: AvraDefiner, instance: AvraInstanced?) -> List<string> { self.instance_read(d, instance)?.texts ?? self.definition_texts(d) }
+
+    /// The definition `d` of this package as `instance` of it is lowered from, each run of its texts where it stands in its file.
+    fn instance_definition(d: AvraDefiner, instance: AvraInstanced?) -> AvraDefinition {
+        let own = self.definition(d)
+        let read? = self.instance_read(d, instance) else { return own with { texts: self.definition_texts(d) } }
+        read with { segments: read.segments.flat_map((r) -> placed_run(r, own)) }
+    }
+
+    /// The definition `d` as `instance` reads it over its seats, each run placed in the text `d` has; none where it is `d`'s own.
+    fn instance_read(d: AvraDefiner, instance: AvraInstanced?) -> AvraDefinition? {
         let over = instance?.over ?? []
-        if over.is_empty() { return texts }
-        let f? = self.fn_over(d.file, texts) else { return texts }
-        let read? = respelled_over(f, over) else { return texts }
-        [read]
+        if over.is_empty() { return null }
+        let f? = self.fn_over(d.file, self.definition_texts(d)) else { return null }
+        respelled_over(f, over)
     }
 
     /// The fn the item texts `texts` of the file `file` are, where it could be read over a type: one item, a plain fn with a
@@ -88,12 +119,35 @@ export impl AvraPackage {
         if plain && f.kept() == null && f.external() == null { f } else { null }
     }
 
-    /// Whether the fn `f` of the file `file` stands read over any type at `seats`.
+    /// The call sites of the definition `instance` is one of, over no filling: those of its reading, where it is read over seats.
+    fn resolution_around(file: AvraSourceFile, texts: List<string>, instance: AvraInstanced?) -> AvraResolution {
+        if instance?.over?.is_empty() ?? true { self.resolution(file, texts, null) } else { self.reading_resolution(file, texts) }
+    }
+
+    /// Every call site of the reading `texts`, which the gate passed where it was found to stand.
+    @question
+    @whole("a definition is its texts: one of them moved is another definition")
+    fn reading_resolution(file: AvraSourceFile, texts: List<string>) -> AvraResolution {
+        avra_resolution(
+            self.lowering_read(file, texts),
+            self.piece_seen(file, texts, null, null, no_frame_reads),
+            null,
+            AvraResolution { sites: [] },
+        )
+    }
+
+    /// Whether the fn `f` of the file `file` stands read over any type at `seats`. What is said of the parameters the reading
+    /// writes is no word against `f`, which wrote none: a program bounds none by a union.
     fn stands_over(file: AvraSourceFile, f: AvraFn_, seats: List<int>) -> bool {
         let read? = respelled_over(f, seats) else { return false }
-        if !self.definition_said(file, [read]).is_empty() { return false }
-        let t = self.typed_reading(file, [read], self.names_read(file, [read]))
-        !(0..t.meant.tree.count()).any((n) -> t.crossings(n, over_any).any((c) -> !over_any(c.seat)))
+        let own = (s: AvraSpan) -> s.from < read.segments[0].length ||
+            s.to > read.segments[1].text_at
+        if self.definition_said(file, read.texts).any((s) -> own(s.span)) { return false }
+        let t = self.typed_reading(file, read.texts, self.names_read(file, read.texts))
+        !(0..t.meant.tree.count()).any(
+            (n) -> t.crossings(n, (_own) -> true).any((c) -> over_any(c.own) != over_any(c.seat)) ||
+                t.asked_apart(n),
+        )
     }
 
     /// What `warned` says of the definition made of the item texts `texts` of the file `file`, but that a value is made anew
@@ -112,7 +166,10 @@ export impl AvraPackage {
     fn taken_as_lying(file: AvraSourceFile, t: AvraTypedFile, e: int) -> List<int> {
         let callee? = t.callee_of(e) else { return [] }
         let given = AvraStep { tree: t.meant.tree, at: e }.argument()
-        let crossed = t.crossings(e, holds_others).filter((x) -> over_one(x))
+        let laying = t.seen.laying()
+        let crossed = t
+            .crossings(e, holds_others)
+            .filter((x) -> laying.item_lying(x.seat, x.own) != null)
         if crossed.is_empty() { return [] }
         let symbol? = self.called_symbol(file, t, e) else { return [] }
         let over? = self.read_over(symbol) else { return [] }
@@ -150,8 +207,41 @@ fn readable_over(m: AvraTypeMember) -> bool {
         !m.scheme.ty.open()
 }
 
-/// Whether `x` hands items of one type where any of a trait are read.
-fn over_one(x: AvraCrossing) -> bool { seat_item(x.seat) != null && x.own.args().last()?.head() != DYN_HEAD }
+impl AvraTypedFile {
+    /// Whether the node `n` asks an item of any of a union which member it is anywhere but as an arm's pattern, whose body
+    /// alone falls away with it.
+    fn asked_apart(n: int) -> bool {
+        let tree = self.meant.tree
+        if tree.rule_of(n) != parse_avra_rule_id_pattern || !one_parameter(self.typed.type_at(n)) { return false }
+        let around? = tree.around(n) else { return true }
+        AvraPattern { tree: tree, at: n }.variant() != null &&
+            tree.rule_of(around) != parse_avra_rule_id_arm
+    }
+}
+
+impl AvraLaying {
+    /// The type of the items a value of `own` holds, where the seat `written` reads such a value's items as any type of a trait
+    /// or a union they are one of; none for any other.
+    fn item_lying(written: SyntaxType, own: SyntaxType) -> SyntaxType? {
+        let seat = held_seat(written)
+        let of? = self.seat_item(seat) else { return null }
+        let held = self.seen(own)
+        if held.head() != seat.head() || held.args().length != seat.args().length { return null }
+        let item = held.args().last()!
+        let keys = held.args().length - 1
+        if held.args().take(keys) != seat.args().take(keys) { return null }
+        let stands = if of.head() == DYN_HEAD { item.head() != DYN_HEAD } else { union_members(of).contains(item) }
+        if stands { item } else { null }
+    }
+
+    /// The type of the items of the seat `s`, where they are of any type of a trait or a union; none where it holds none.
+    fn seat_item(s: SyntaxType) -> SyntaxType? {
+        let held = held_seat(s)
+        if ![LIST, MAP].contains(held.head() ?? DYN_HEAD) { return null }
+        let item? = held.args().last() else { return null }
+        if item.head() == DYN_HEAD || item.head() == UNION { item } else { null }
+    }
+}
 
 /// Whether a type parameter stands anywhere in `t`.
 fn over_any(t: SyntaxType) -> bool {
@@ -159,11 +249,12 @@ fn over_any(t: SyntaxType) -> bool {
     h is .Bound(_, _) || t.args().any((a) -> over_any(a))
 }
 
-/// The places of the seats of `f` that hold items of any type of a trait, in a list or a map, and only read them.
+/// The places of the seats of `f` that hold items of any type of a trait or a union, in a list or a map, and only read them.
 fn open_seats(f: AvraFn_) -> List<int> { [i for i, p in f.param() if item_over(p) != null] }
 
-/// The `dyn` type the items of the seat `p` are written as; none where it holds none, or may be written through.
-fn item_over(p: AvraParam) -> AvraTy_atom? {
+/// How the items of the seat `p` are written, where they are of any type of a trait or a union; none where it holds none, or
+/// may be written through.
+fn item_over(p: AvraParam) -> AvraItemOver? {
     if p.writes() != null ||
         p.shared() != null ||
         p.held() != null ||
@@ -173,8 +264,14 @@ fn item_over(p: AvraParam) -> AvraTy_atom? {
     if whole.nullable() != null ||
         whole.dynamic() != null ||
         ![LIST, MAP].contains(SyntaxHead.Named(whole.name() ?? "", [])) { return null }
-    let item? = only_atom(whole.targs()?.targ()?.last()?.ty()?.ty_atom()) else { return null }
-    if item.dynamic() == null || item.nullable() != null { null } else { item }
+    let item? = whole.targs()?.targ()?.last()?.ty() else { return null }
+    let span? = p.tree.span_of(item.at) else { return null }
+    let written = p.tree.text.substring(span.from, span.to)
+    let atoms = item.ty_atom()
+    let boxed = atoms.any(it.dynamic() != null)
+    // one type is any of a trait's; two are a union's, whose own members are read as they are
+    if atoms.any(it.nullable() != null) || boxed != (atoms.length == 1) { return null }
+    AvraItemOver { span: span, bound: if boxed { written.strip_prefix(DYN)!.trim() } else { written } }
 }
 
 /// The one type `atoms` writes; none where it writes a union.
@@ -191,39 +288,47 @@ fn letters_free(f: AvraFn_, count: int) -> List<string> {
         .take(count)
 }
 
-/// The text of `f` with the items of its seats at `seats` a type parameter each, as long as it was, so each place of its body
-/// stands where it stood; none where its own spelling leaves no room.
-fn respelled_over(f: AvraFn_, seats: List<int>) -> string? {
-    let t = f.tree
+/// `f` with the items of its seats at `seats` a type parameter each, each run it keeps placed in the text `f` stands in.
+fn respelled_over(f: AvraFn_, seats: List<int>) -> AvraDefinition? {
     let word? = f.word() else { return null }
-    let named? = t.span_of(word.at) else { return null }
+    let named? = f.tree.span_of(word.at) else { return null }
     let names = letters_free(f, seats.length)
-    if names.length < seats.length { return null }
-    mut bounds: List<string> = []
-    mut runs: List<AvraRespelled> = []
-    for i, n in names {
-        let p = f.param()[seats[i]]
-        let item? = item_over(p) else { return null }
-        let whole? = t.span_of(p.ty()!.at) else { return null }
-        let span? = t.span_of(item.at) else { return null }
-        bounds.push("${n}:${t.text.substring(span.from, span.to).strip_prefix(DYN)!.trim()}")
-        if t.text.substring(whole.from - 1, whole.from) == " " {
-            runs.push(
-                AvraRespelled { span: SyntaxSpan { from: whole.from - 1, to: whole.from }, by: "" },
-            )
-        }
-        runs.push(AvraRespelled { span: span, by: n })
-    }
-    let params = "<${bounds.join(",")}>"
-    let room = runs.map((r) -> r.span.to - r.span.from - r.by.length).sum() - params.length
-    if room < 0 { return null }
-    mut out = "${t.text.substring(0, named.to)}${params}"
-    mut at = named.to
-    for r in runs {
-        out = "${out}${t.text.substring(at, r.span.from)}${r.by}"
+    let items = [o! for i in seats for o in [item_over(f.param()[i])] if o != null]
+    if names.length < seats.length || items.length < seats.length { return null }
+    let bounds = ["${n}: ${items[i].bound}" for i, n in names].join(", ")
+    respelled(
+        f.tree.text,
+        [AvraRespelled { span: SyntaxSpan { from: named.to, to: named.to }, by: "<${bounds}>" }]
+            .concat([AvraRespelled { span: items[i].span, by: n } for i, n in names]),
+    )
+}
+
+/// The text `text` with each of `runs`, in order, written as it says, and where each run it keeps stood.
+fn respelled(text: string, runs: List<AvraRespelled>) -> AvraDefinition {
+    mut out = ""
+    mut at = 0
+    mut kept: List<AvraSegment> = []
+    for r in runs.concat(
+        [AvraRespelled { span: SyntaxSpan { from: text.length, to: text.length }, by: "" }],
+    ) {
+        kept.push(AvraSegment { text_at: out.length, file_at: at, length: r.span.from - at })
+        out = "${out}${text.substring(at, r.span.from)}${r.by}"
         at = r.span.to
     }
-    "${out}${repeat(" ", room)}${t.text.substring(at, t.text.length)}"
+    AvraDefinition { texts: [out], segments: kept }
+}
+
+/// The run `r`, placed in the text of the definition `d`, as it stands in `d`'s file: cut where one of `d`'s own runs begins.
+fn placed_run(r: AvraSegment, d: AvraDefinition) -> List<AvraSegment> {
+    let end = r.file_at + r.length
+    let cuts = [r.file_at].concat(
+        [g.text_at for g in d.segments if r.file_at < g.text_at && g.text_at < end],
+    )
+    [AvraSegment {
+        text_at: r.text_at + c - r.file_at,
+        file_at: d.placed(AvraSpan { from: c, to: c }).from,
+        length: (cuts.get(i + 1) ?? end) - c,
+    } for i, c in cuts]
 }
 
 export impl AvraLowering {
@@ -280,7 +385,7 @@ export impl AvraLowering {
         if read.is_empty() { return own }
         let filling = read.map((j) -> self.over_handed(seats, j, given, placed)!)
         // each seat it could be read over is told, so two calls that hand two others are two instances
-        let twin = symbol with { args: [if read.contains(j) { filling[read.index_of(j)] } else { seat_item(seats[j])! } for j in over.seats] }
+        let twin = symbol with { args: [if read.contains(j) { filling[read.index_of(j)] } else { self.laying.seat_item(seats[j])! } for j in over.seats] }
         self.on_call.instances.push(
             AvraInstanced {
                 name: symbol,
@@ -312,17 +417,11 @@ export impl AvraLowering {
         )
     }
 
-    /// The type of the items of the argument `n`, handed to the seat `j` of `seats`, where that seat's are any of a trait and those
-    /// are of one type that has it; none for any other.
+    /// The type of the items of the argument `n`, handed to the seat `j` of `seats`, where that seat's are any of a trait or of a
+    /// union and those are of one type that is; none for any other.
     fn item_given(seats: List<SyntaxType>, j: int, n: int) -> SyntaxType? {
         let written? = seats.get(j) else { return null }
-        let seat = held_seat(written)
-        let of? = seat_item(seat) else { return null }
-        let own = self.laying.seen(self.type_of(self.argument_value(n)))
-        if own.head() != seat.head() || own.args().length != seat.args().length { return null }
-        let item = own.args().last()!
-        if own.args().take(own.args().length - 1) != seat.args().take(seat.args().length - 1) ||
-            item.head() == of.head() { null } else { item }
+        self.laying.item_lying(written, self.type_of(self.argument_value(n)))
     }
 }
 
@@ -330,13 +429,6 @@ export impl AvraLowering {
 fn held_seat(s: SyntaxType) -> SyntaxType {
     let bare = avra_unmarked(s)
     avra_defaulted(bare) ?? bare
-}
-
-/// The `dyn` type the items of the seat `s` are; none where it holds none.
-fn seat_item(s: SyntaxType) -> SyntaxType? {
-    let held = held_seat(s)
-    let item? = if [LIST, MAP].contains(held.head() ?? DYN_HEAD) { held.args().last() } else { null } else { return null }
-    if item.head() == DYN_HEAD { item } else { null }
 }
 
 /// The seat `s` holding items of `item`.

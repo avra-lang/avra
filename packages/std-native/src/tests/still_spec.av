@@ -1,0 +1,170 @@
+// Which lists a loop reads as standing still: each shape by its own instructions, and how one is laid.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_text, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.path.{joined_path}
+use @std.test.{same, must}
+use llvm.{emit_ll}
+use native.{Body, Lowered}
+use still.{still_lists}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+
+/// The registers every shape reads: a list seat, a record seat, a word, a truth and a cell; and the first another makes.
+const SEAT: int = 0
+const RECORD: int = 1
+const AT: int = 2
+const YES: int = 3
+const CELL: int = 4
+const FIRST: int = 5
+
+/// A fn of a list and a record that does `before`, then turns `turn` over; `made` is what the registers of both are.
+fn turned(
+    before: List<Ins>,
+    turn: List<Ins>,
+    made: List<Layout>,
+    writes: List<bool> = [false, false],
+) -> Body {
+    Body {
+        name: "f",
+        gives: null,
+        ins: [Ins.ConstInt(r(AT), 0), Ins.ConstBool(r(YES), true), Ins.Alloca(r(CELL))]
+            .concat(before)
+            .concat([Ins.LoopStart, Ins.LoopCond(r(YES))])
+            .concat(turn)
+            .concat([Ins.LoopEnd, Ins.RetVal(r(AT))]),
+        layouts: [LIST, Layout.Boxed(BoxKind.Record), Layout.Word, Layout.Truth, LIST].concat(made),
+        seats: [LIST, Layout.Boxed(BoxKind.Record)],
+        answer: Layout.Word,
+    }.marked(writes)
+}
+
+/// How many lists the loops of `b` open as standing still.
+fn still(b: Body) -> string { "${still_lists(b).values().map(it.length).sum()}" }
+
+fn cell_read(dst: int, list: int) -> Ins { Ins.CallRt(r(dst), "avra_slot_get", [r(list), r(AT)]) }
+
+fn called(dst: int) -> Ins { Ins.Call(r(dst), "g", [r(AT)]) }
+
+/// A loop that reads a cell of the list `list` and calls a fn, `before` it made.
+fn reading(
+    list: int,
+    before: List<Ins> = [],
+    made: List<Layout> = [],
+    writes: List<bool> = [false, false],
+) -> Body {
+    let free = FIRST + made.length
+    turned(
+        before,
+        [cell_read(free, list), called(free + 1)],
+        made.concat([Layout.Word, Layout.Word]),
+        writes,
+    )
+}
+
+spec "a list a loop reads stands still" {
+    then "where the fn is lent it, or a fn answered it" {
+        same(
+            "${still(reading(SEAT))} ${still(reading(FIRST, [Ins.Call(r(FIRST), "made", [])], [LIST]))}",
+            "1 1",
+        )
+    }
+    then "where one of two arms answered it" {
+        let chosen = [Ins.IfStart(r(YES)), Ins.ArmEnd(r(SEAT)), Ins.RegionEnd(r(FIRST), r(SEAT))]
+        same(still(reading(FIRST, chosen, [LIST])), "1")
+    }
+    then "beside a seat the fn may write through" { same(still(reading(SEAT, writes: [false, true])), "1") }
+    then "where a box the fn is lent holds it" { same(still(reading(FIRST, [cell_read(FIRST, RECORD)], [LIST])), "1") }
+    then "through the outermost loop it does so" {
+        let b = turned(
+            [],
+            [
+                Ins.LoopStart,
+                Ins.LoopCond(r(YES)),
+                cell_read(FIRST, SEAT),
+                called(FIRST + 1),
+                Ins.LoopEnd,
+            ],
+            [Layout.Word, Layout.Word],
+        )
+        same(still_lists(b).keys().map("${it}").join(" "), "3")
+    }
+}
+
+spec "a list may be written as a loop reads it" {
+    then "where the fn may write through its seat, or through the one that holds it" {
+        let held = reading(FIRST, [cell_read(FIRST, RECORD)], [LIST], writes: [false, true])
+        same("${still(reading(SEAT, writes: [true, false]))} ${still(held)}", "0 0")
+    }
+    then "where nobody says what the fn may write" { same(still(reading(SEAT, writes: [])), "0") }
+    then "where it is read out of a cell" { same(still(reading(FIRST, [Ins.Load(r(FIRST), r(CELL))], [LIST])), "0") }
+    then "where the loop writes it, or the box that holds it" {
+        let write = (box) -> Ins.CallRtVoid("avra_slot_set", [r(box), r(AT), r(AT)])
+        let list = turned([], [cell_read(FIRST, SEAT), write(SEAT)], [Layout.Word])
+        let held = turned(
+            [cell_read(FIRST, RECORD)],
+            [cell_read(FIRST + 1, FIRST), write(RECORD)],
+            [LIST, Layout.Word],
+        )
+        same("${still(list)} ${still(held)}", "0 0")
+    }
+    then "where the turn itself makes it" {
+        let b = turned(
+            [],
+            [Ins.Call(r(FIRST), "made", []), cell_read(FIRST + 1, FIRST)],
+            [LIST, Layout.Word],
+        )
+        same(still(b), "0")
+    }
+}
+
+/// The lines of `b` as LLVM is told it that hold every one of `words`.
+fn told(b: Body, words: List<string>) -> int {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-still-${this_process()}.ll")
+    let g = Body {
+        name: "g",
+        gives: null,
+        ins: [Ins.RetVal(r(0))],
+        layouts: [Layout.Word],
+        seats: [Layout.Word],
+        answer: Layout.Word,
+    }
+    let entry = Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void }
+    let failure = emit_ll(
+        Lowered { fns: [g, b], entry: entry, externs: [], statics: [] },
+        path,
+        BuildTarget.Host,
+    )
+    if failure != null { return -1 }
+    let text = read_text(path) catch { "" }
+    must(remove(path))
+    text.split("\n").filter((l) -> words.all((w) -> l.contains(w))).length
+}
+
+spec "a loop is laid by a list that stands still" {
+    then "its cells' place fetched before the loop, and each cell read by it" {
+        let b = reading(SEAT)
+        same("${told(b, ["cells = load"])} ${told(b, ["call", "avra_slot_get"])}", "1 0")
+    }
+    then "its length fetched there too, and an index held to it" {
+        let b = turned(
+            [],
+            [
+                Ins.CallRt(r(FIRST), "avra_array_len", [r(SEAT)]),
+                Ins.CallRt(r(FIRST + 1), "avra_array_holds", [r(SEAT), r(AT)]),
+                called(FIRST + 2),
+            ],
+            [Layout.Word, Layout.Word, Layout.Word],
+        )
+        same(
+            "${told(b, ["length = load"])} ${told(b, ["call", "avra_array_len"])} ${told(b, ["call", "avra_array_holds"])}",
+            "1 0 0",
+        )
+    }
+    then "and as written where it may be written meanwhile" {
+        let b = reading(SEAT, writes: [true, false])
+        same("${told(b, ["cells = load"])} ${told(b, ["call", "avra_slot_get"])}", "0 1")
+    }
+}

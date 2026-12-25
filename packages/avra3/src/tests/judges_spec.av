@@ -1,0 +1,122 @@
+// What an annotation's fn is handed and what it reads there, by the compiler this test was made by: one that judges reads
+// what the generators of its own package make, and is asked again as they make another thing; one that makes declarations is
+// handed a list whole.
+use generators.{STD_ROOT}
+use tested.{standing}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{in_folder, same, write_file}
+use @std.time.{Clock, ms, sleep}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n"
+
+/// A generator that gives a record its sum, and beside it a judge that reads one.
+const TABLE: string = [
+    "use @std.meta.{Diagnostic, Directive, Named, Type, beside, refuse}",
+    "use tones.{Tones}",
+    "export trait Table {",
+    "    static fn derive(t: Type) -> List<Directive> {",
+    "        [beside(t, quote { impl \${\"\${t.name}s\"} { fn total() -> int { self.a + self.b } } })]",
+    "    }",
+    "}",
+    "export fn small(_f: Named, t: Tones, most: int) -> List<Diagnostic> {",
+    "    if t.total() > most { [refuse(\"\${t.total()} is over \${most}\")] } else { [] }",
+    "}",
+    "",
+].join("\n")
+
+/// What the generator is asked of, and the judge of what it makes, on one item.
+const TONES: string = [
+    "use @std.meta.{derive}",
+    "use table.{Table, small}",
+    "export type Tones = { a: int, b: int }",
+    "export const PLAIN: Tones = Tones { a: 3, b: 4 }",
+    "@derive(Table)",
+    "@small(PLAIN, 5)",
+    "export enum Tone { A, B }",
+    "",
+].join("\n")
+
+/// A generator that makes a fn, named by how long a list it is handed is, of the numbers there.
+const LISTING: string = [
+    "use @std.meta.{Directive, Fn, declares}",
+    "export fn listing(f: Fn, xs: List<int>) -> List<Directive> {",
+    "    let n = \"\${f.name}_\${xs.length}\"",
+    "    let told = xs.fold(0, (sum, x) -> sum * 10 + x)",
+    "    [declares(f.name, f.at, quote { fn \${n}() -> int { 0 + \${told} } })]",
+    "}",
+    "",
+].join("\n")
+
+/// What the program at `path` says over `args`, on either channel; or why it did not run.
+fn said_by(path: string, args: List<string>) -> string {
+    let t = match tool(path) { .Ok(t) -> t, .Err(e) -> { return e.describe().message } }
+    match (cmd(t, args) with { env: inherited().with_var(STD_ROOT, standing().std) }).outcome() {
+        .Ok(o) -> "${o.out.stdout}\n${o.out.stderr}".trim(),
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// The first line of each refusal of the package at `root`; `none` where it has none.
+fn refused(root: string) -> string {
+    let said = said_by(standing().compiler, ["check", root])
+    let errors = said.split("\n").filter(it.contains("error[") || it.contains("did not run"))
+    when {
+        !errors.is_empty() -> errors.join(" | ")
+        said.contains(" 0 refused") -> "none"
+        _ -> said
+    }
+}
+
+/// What the package prints whose generator makes a fn of the numbers of the list a const holds.
+fn listed() -> string {
+    in_folder(
+        (root) -> {
+            write_file("${root}/avra.toml", MANIFEST)
+            write_file("${root}/src/listing.av", LISTING)
+            write_file(
+                "${root}/src/main.av",
+                "use listing.{listing}\nconst PICKS = [4, 1, 2]\n@listing(PICKS)\nfn picked() -> int { 1 }\nprintln(\"\${picked_3()}\")\n",
+            )
+            let built = said_by(standing().compiler, ["build", root])
+            said_by(built.split("\n")[0], [])
+        },
+    )
+}
+
+/// `refused` of the package as written and after each edit in turn, the stamp's two seconds waited out before one.
+once fn told() -> List<string> {
+    in_folder(
+        (root) -> {
+            write_file("${root}/avra.toml", MANIFEST)
+            write_file("${root}/src/main.av", "use tones.{PLAIN}\nprintln(\"\${PLAIN.total()}\")\n")
+            write_file("${root}/src/table.av", TABLE)
+            write_file("${root}/src/tones.av", TONES)
+            let edited = (file: string, text: string) -> {
+                // LICENSED waits_law: a stamp tells a file apart from the one before only past two seconds, so the clock must move on
+                sleep(ms(2100), Clock.Host)
+                write_file("${root}/src/${file}", text)
+                refused(root)
+            }
+            [
+                refused(root),
+                edited("tones.av", TONES.replace("a: 3, b: 4", "a: 1, b: 4")),
+                edited("table.av", TABLE.replace("self.a + self.b", "self.a + self.b * 2")),
+            ]
+        },
+    )
+}
+
+/// The refusal the package has where its judge finds `n`.
+fn over(n: int) -> string { "p/src/tones.av:6:1: error[annotations.refused]: ${n} is over 5" }
+
+spec "a generator that makes declarations, handed a const that holds a list" {
+    then "is handed the list whole, in its order" { same(listed(), "412") }
+}
+
+spec "a judge that reads what a generator of its package makes" {
+    then "is run over it, though what it marks is what the generator is asked of" { same(told()[0], over(7)) }
+    then "is asked again as a const it is handed is another" { same(told()[1], "none") }
+    then "is asked again as the generator makes another body of what it reads" { same(told()[2], over(9)) }
+}

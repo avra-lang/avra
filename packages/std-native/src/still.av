@@ -1,0 +1,87 @@
+//! A LIST NO CODE MAY WRITE STANDS STILL THROUGH A LOOP. A loop that reads a list and calls a fn would fetch the list's
+//! length and where its cells lie at every turn, since the call might change either. A list known to stand still is
+//! opened once, where the loop starts, as a loop that writes a list in place opens it (viewed.av).
+//!
+//! WHAT IS KNOWN TO STAND STILL: a list that stood before the loop, held by this body, or lent by a caller who holds it
+//! for the whole call; and a list read out of such a box. Whoever else writes it finds a second holder and copies it
+//! first, so it neither grows nor ends. A seat the body may write through is the caller's own place and is not known,
+//! nor is one nobody says the marks of; nor a list the loop itself writes or opens to write.
+use @std.ir.{BoxKind, Ins, Layout, Meets, Reg, ViewUse, rt_owns, rt_writes}
+use native.{written_mark}
+use viewed.{loop_spans, made_places, row_meets}
+
+/// The row that reads a cell of a box as a view, which the box holds.
+const READS: string = "avra_slot_get"
+
+/// How deep a list may stand in boxes read one out of another.
+const DEEPEST: int = 4
+
+/// The lists of `b` each loop opens, by where the loop starts: the outermost one the list stands still through.
+export fn still_lists(b: Body) -> Map<int, List<Reg>> {
+    if b.once || !b.ins.any(it is .LoopStart) { return {} }
+    let by = StillReader { body: b, made_at: made_places(b), written: written_at(b.ins) }
+    let spans = loop_spans(b.ins)
+    mut out: Map<int, List<Reg>> = {}
+    mut open: List<int> = []
+    for at, i in b.ins {
+        match i {
+            .LoopStart -> open.push(at),
+            .LoopEnd -> { let _ = open.pop() },
+            .CallRt(_, _, args) -> {
+                if open.is_empty() || !reads_place(row_meets(i)) { continue }
+                let list = args[0]
+                let from? = open.find((o) -> by.stands(list, o, spans.get(o)!.to)) else { continue }
+                let lists = out.get(from) ?? []
+                if !lists.contains(list) { out.set(from, lists.concat([list])) }
+            },
+            rest -> {},
+        }
+    }
+    out
+}
+
+/// Whether a row that meets a list so reads its length or where its cells lie, and leaves both.
+fn reads_place(how: Meets) -> bool {
+    match how { .Length or .Holds or .Reads or .Counts -> true, .Whole or .Writes -> false }
+}
+
+/// A body, and where it makes each register and writes each box, by the register it does so by.
+type StillReader = { body: Body, made_at: List<int>, written: Map<int, List<int>> }
+
+impl StillReader {
+    /// Whether the list `r` stands still through the loop from `from` to `to`.
+    fn stands(r: Reg, from: int, to: int) -> bool {
+        self.body.layouts[r.index] == Layout.Boxed(BoxKind.List) &&
+            self.made_at[r.index] < from &&
+            self.held(r, from, to, DEEPEST)
+    }
+
+    /// Whether `r` is held for as long as the loop runs, by this body or by a box it holds, and the loop writes neither:
+    /// so whoever else writes it copies it first.
+    fn held(r: Reg, from: int, to: int, deep: int) -> bool {
+        if (self.written.get(r.index) ?? []).any(it > from && it < to) { return false }
+        let at = self.made_at[r.index]
+        if at < 0 { return !written_mark(self.body.marks, r.index) }
+        match self.body.ins[at] {
+            .Call(_, _, _) or .CallPtr(_, _, _) or .RegionEnd(_, _) -> true,
+            .CallRt(_, callee, args) -> rt_owns(callee) || deep > 0 && callee == READS && self.held(args[0], from, to, deep - 1),
+            rest -> false,
+        }
+    }
+}
+
+/// Where `ins` write a box or open it to be written, by the register they do so by.
+fn written_at(ins: List<Ins>) -> Map<int, List<int>> {
+    mut out: Map<int, List<int>> = {}
+    for at, i in ins { for r in written_by(i) { out.set(r.index, (out.get(r.index) ?? []).concat([at])) } }
+    out
+}
+
+/// The boxes `i` writes or opens to be written.
+fn written_by(i: Ins) -> List<Reg> {
+    match i {
+        .CallRt(_, callee, args) or .CallRtVoid(callee, args) -> [a for j, a in args if rt_writes(callee, j)],
+        .Viewed(_, box, need) -> if need == ViewUse.Read { [] } else { [box] },
+        rest -> [],
+    }
+}

@@ -4,13 +4,24 @@
 //! impl's parameter is bound as its type's parameter at that place is. A trait's own parameters stay their names':
 //! `Self` reads them so in every trait's defaults.
 use @std.engine.encoding.{Encoded}
-use @std.syntax.{SyntaxBinder, SyntaxHead, SyntaxTree, SyntaxType, made_type}
-use avra.{AvraDecl, AvraFn_, AvraImpl_, AvraTparams}
-use items.{avra_spelled, bounds_in, fns_held, impl_params, own_tparams, params_of, statements}
+use @std.syntax.{SyntaxBinder, SyntaxHead, SyntaxTree, SyntaxType, UNION, made_type}
+use avra.{AvraDecl, AvraFn_, AvraImpl_, AvraTparam, AvraTparams}
+use items.{
+    AvraScheme,
+    avra_spelled,
+    bounds_in,
+    fns_held,
+    impl_params,
+    own_tparams,
+    params_of,
+    statements,
+    ty_term,
+    written_scheme,
+}
 use types.{AvraDeclaredTypes, AvraFaceHeaded, AvraLayers}
 
 /// A binder of type parameters in a definition's tree: its node, the first node of its subtree, the name each parameter
-/// it binds is written by, the node each is written at, and the traits bounding each, by place.
+/// it binds is written by, the node each is written at, and the traits bounding each, by place, or the one union that does.
 @Encoded
 export type AvraBinder = {
     at: int,
@@ -53,18 +64,25 @@ impl AvraBinders {
     }
 
     /// The layer the definition reads its type parameters in: each binder's own, with every trait that bounds it — a
-    /// bound parameter known whole, with the members its traits declare and no other.
+    /// bound parameter known whole, with the members its traits declare and no other — and one a union bounds as a name
+    /// standing over that union, read by its members.
     fn declared() -> AvraDeclaredTypes {
         mut bounded: Map<SyntaxHead, List<SyntaxType>> = {}
+        mut shapes: Map<SyntaxHead, AvraScheme> = {}
         for b in self.binders {
             for i, p in b.params {
-                let traits = b.bounded.get(i) ?? []
-                if !traits.is_empty() { bounded.set(b.head(p), traits) }
+                let by = b.bounded.get(i) ?? []
+                if by.first()?.head() == UNION {
+                    shapes.set(b.head(p), AvraScheme { ty: by[0], names: [] })
+                } else if !by.is_empty() {
+                    bounded.set(b.head(p), by)
+                }
             }
         }
         AvraDeclaredTypes {
             bounded: bounded,
-            whole: bounded.keys(),
+            shapes: shapes,
+            whole: bounded.keys().concat(shapes.keys()),
             parameters: [b.head(p) for b in self.binders for p in b.params],
         }
     }
@@ -160,19 +178,27 @@ fn impl_binder(
     }
 }
 
+/// The union the type parameter `t` is written bounded by: none where a trait bounds it, or nothing does.
+fn union_bound(t: AvraTparam) -> SyntaxType? {
+    let bound? = t.ty() else { return null }
+    if bound.ty_atom().length < 2 || bound.at == t.given()?.at { return null }
+    written_scheme(ty_term(bound, []), []).ty
+}
+
 /// The traits bounding each of the parameters `ps` declares, by place: each its bound names, its trait as `head` places
-/// it, and each name in its arguments as `placing` reads it, else as `head` does.
+/// it, and each name in its arguments as `placing` reads it, else as `head` does — or the one union it is written over.
 fn bounds_by_place(
     ps: AvraTparams?,
     head: fn(string) -> SyntaxHead,
     placing: Map<string, SyntaxHead>,
 ) -> List<List<SyntaxType>> {
     let bounds = bounds_in(ps)
-    params_of(ps).map(
-        (p) -> [made_type(
-            head(b.trait_name),
-            b.args.map((a) -> a.respelled(names_placed(a, head, placing))),
-        ) for b in bounds if b.param == p],
+    let read = (t: SyntaxType) -> t.respelled(names_placed(t, head, placing))
+    (ps?.tparam() ?? []).map(
+        (t) -> {
+            let union = union_bound(t)
+            if union != null { [read(union!)] } else { [made_type(head(b.trait_name), b.args.map(read)) for b in bounds if b.param == t.bound()] }
+        },
     )
 }
 

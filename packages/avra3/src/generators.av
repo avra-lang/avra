@@ -36,10 +36,11 @@ use @std.avra.features.annotations.tool_reach.{
     reached_cleared,
 }
 use @std.avra.features.manifest.shape.{MANIFEST}
-use @std.avra.package.{AvraPackage, tool_rows}
+use @std.avra.package.{AvraPackage}
 use @std.avra.settle.{IN_TOOL, READS_CONSTS}
+use @std.avra.tool_site.{tool_rows}
 use @std.meta.{code_hash}
-use @std.native.{emitter}
+use @std.native.{emitter, object_of_bitcode}
 use @std.io.{
     AppendFile,
     cleared,
@@ -74,8 +75,10 @@ use @std.process.{
 use @std.process.budgeted.{budgeted}
 use @std.text.{text_before}
 use @std.time.{ms, secs, sleep}
+use c_beside.{runtime_awaited}
 use full.{ended_where_full, ended_with}
 use named.{named_at}
+use objects.{module_made, object_of}
 
 /// The print of this compiler: its file's and its units', which stand in libraries beside a file that may name no one program.
 /// None where its file cannot be read.
@@ -99,9 +102,14 @@ export fn runner(root: string, std: string) -> AvraRunner? {
     }
 }
 
-/// What an answer rests on beside its ask and the code its tool says: what emits that code here, and what words its asks,
-/// starts it on them and reads what it answered, by their own code; the compiler's print `here` where that cannot be told.
-fn answering(here: string) -> string { "${emitter()} ${code_hash(asks_answered) ?? here} ${code_hash(asks_worded) ?? here}" }
+/// What an answer rests on beside its ask and the code its tool says, each by its own code: what makes objects of that
+/// code here, from the passes over a module to its object, then what words its asks, starts it on them and reads what it
+/// answered; the compiler's print `here` where that cannot be told.
+fn answering(here: string) -> string {
+    let making = [code_hash(module_made), code_hash(object_of), code_hash(object_of_bitcode)]
+    let asking = [code_hash(asks_answered), code_hash(asks_worded)]
+    "${emitter()} ${making.concat(asking).map(it ?? here).join(" ")}"
+}
 
 /// Where the tools made for a package lie, beneath it.
 const TOOLS: string = "/.avra-cache/tool/"
@@ -236,6 +244,7 @@ impl ToolMaker {
     /// How each build of `plans` ended, in order, as many run at once as the machine's budget lends.
     fn built_as(plans: List<ToolPlan>) -> List<ToolBuild> {
         let ready = [i for i, p in plans if p.command() != null]
+        if !ready.is_empty() { runtime_awaited(self.std) }
         let ran = in_force().waited(
             EngineWaited.ChildBuilds,
             () -> budgeted(ready.map((i) -> plans[i].command()!)),
@@ -257,7 +266,7 @@ impl ToolMaker {
         let calls = g.program_calls()
         let program = calls_program(calls)
         let sited = g.known.flat_map(it.sited).distinct()
-        if !g.settling() || self.own.is_empty() { return .Ok(self.owed_as(program, sited, named, generators_of(calls), g.settling())) }
+        if !g.settling() || self.own.is_empty() { return .Ok(self.owed_as(program, sited, named, generators_of(calls), g.judging())) }
         let runs = ["${g.asks[0].tool()} of ${self.own}"]
         .Ok(
             self.owed_as(program, sited, named, runs, true) with { dir: consts_dir(self.root, tool_name(runs)) },
@@ -265,16 +274,16 @@ impl ToolMaker {
     }
 
     /// The tool `program` is, over what the packages `generating` declare, its refusals naming `named`, a package of its own by
-    /// what it runs, `runs`; `settling` where it reads consts.
+    /// what it runs, `runs`; `generated` where its build runs generators.
     fn owed_as(
         program: string,
         generating: List<string>,
         named: string,
         runs: List<string>,
-        settling: bool = false,
+        generated: bool = false,
     ) -> ToolOwed {
         let manifest = self.manifest(generating, runs)
-        ToolOwed { dir: tool_dir(self.root, manifest, program), manifest: manifest, program: program, named: named, settling: settling }
+        ToolOwed { dir: tool_dir(self.root, manifest, program), manifest: manifest, program: program, named: named, generated: generated }
     }
 
     /// The build of `tool`, its program written where it stands, its turn this process's; how it ended, where none can be
@@ -285,7 +294,7 @@ impl ToolMaker {
         if !stands_as("${dir}/avra.toml", tool.manifest) ||
             !stands_as("${dir}/src/main.av", tool.program) { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
         let refusal = refusal_cleared(dir)
-        let environment = tool_env(dir, self.std, tool.settling)
+        let environment = tool_env(dir, self.std, tool.generated)
             .with_var(REFUSAL_FILE, refusal)
             .with_var(REACHED_FILE, reached_cleared(dir))
         let with_work = if in_force().cpu_timing() { environment.with_var(WORK_AS, dir) } else { environment }
@@ -321,7 +330,7 @@ impl ToolMaker {
                 AvraToolCode {
                     code: code,
                     reached: said[at].reached,
-                    calling: held[at].map(it.generator.module).distinct_by(it.shown()),
+                    calling: held[at].flat_map(it.modules()).distinct_by(it.shown()),
                 }
             },
         )
@@ -398,6 +407,9 @@ impl ToolAsks {
     /// Whether its program works consts out.
     fn settling() -> bool { self.asks.any(it.lift != null) }
 
+    /// Whether its program judges, and makes nothing.
+    fn judging() -> bool { self.asks.any(it.judging()) }
+
     /// They over a program that holds their own calls and no other.
     fn alone() -> ToolAsks { ToolAsks { asks: self.asks, known: calls_held(self.asks) } }
 
@@ -405,8 +417,9 @@ impl ToolAsks {
     fn least() -> bool { self.calls() == 1 || self.settling() && self.calls() == self.alone().calls() }
 }
 
-/// A tool a build owes: the directory it stands in, its manifest and program, what it is named by, and whether it reads consts.
-type ToolOwed = { dir: string, manifest: string, program: string, named: string, settling: bool }
+/// A tool a build owes: the directory it stands in, its manifest and program, what it is named by, and whether its build runs
+/// generators.
+type ToolOwed = { dir: string, manifest: string, program: string, named: string, generated: bool }
 
 impl ToolOwed {
     /// What its program reached, where its build said it.
@@ -584,13 +597,13 @@ const MEMORY_CEILING: string = "AVRA_MEM_CEILING_MB"
 fn untraced() -> Env { inherited().with_var(TRACE_SWITCH, TRACE_OFF) }
 
 /// The environment the tool at `dir` is built in: its maker's own std root handed over, so a tool never guesses one from
-/// where it stands. A generator's tool runs no generator; one `settling` consts runs them, since what a const reads may be
-/// made by one, and settles none.
-fn tool_env(dir: string, std: string, settling: bool = false) -> Env {
+/// where it stands. The tool of a generator that makes runs no generator; one that is `generated` runs them, since what
+/// a const or a judge reads may be made by one, and settles and judges nothing.
+fn tool_env(dir: string, std: string, generated: bool = false) -> Env {
     untraced()
         .with_var("AVRA_CWD", dir)
         .with_var(STD_ROOT, std)
-        .with_var(IN_TOOL, if settling { READS_CONSTS } else { GENERATES })
+        .with_var(IN_TOOL, if generated { READS_CONSTS } else { GENERATES })
 }
 
 /// What is said of the ask a tool stopped at, its ask `at` of `of`: what the tool said — how far it came said once on
@@ -632,8 +645,15 @@ fn no_site(asks: List<AvraGeneratorAsk>, named: string) -> string {
         if !a.package_stands { return "`${named}` names no generator: no package `${a.package}` stands here" }
         return "`${named}` names no generator: `${a.package}` declares no `${a.name}`"
     }
+    let unread = a.unread
+    if unread != null { return unread_said(named, unread!) }
     if !site_readable(a) { return "`${named}` makes nothing a tool can print: its item is no record, enum, trait or fn" }
     "`${named}` makes nothing a tool can print: its fn answers no `@std.meta` declaration"
+}
+
+/// What is said of an annotation that declares, `named`, whose argument reads `name` of the package it declares in.
+fn unread_said(named: string, name: string) -> string {
+    "`${named}` makes declarations of the package `${name}` stands in, so its tool is run before that is read: hand it a literal, a const written as one, or a name of another package"
 }
 
 /// What is said of a tool whose directory cannot be written, for another reason than a full disk, which ends the command.

@@ -1,31 +1,59 @@
-// An annotation that judges what it marks is asked with its own arguments, each as its seat takes it: a field of what it marks
-// among them, and one that names no field asks nothing.
+// An annotation is asked with its own arguments, each as its seat takes it: a field of what it marks among them, and a
+// judge given one that names no field asks nothing. A value it writes reads each name from the module that declares it.
 use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.test.{all_of, same}
+use features.annotations.generated.{AvraGeneratorAsk}
 use items.{AvraSourceFile}
 use package.{AvraPackage, AvraSources}
 
 /// `@std.meta` as a judging annotation's fn reads it.
-const META: string = "export type Field = { name: string }\n\nexport type Type = { name: string, fields: List<Field> }\n\nexport type Diagnostic = { message: string }\n"
+const META: string = "export type Field = { name: string }\n\nexport type Type = { name: string, fields: List<Field> }\n\nexport type Diagnostic = { message: string }\n\nexport type Trait = { name: string }\n\nexport trait Declares {}\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n"
 
 /// Annotations that judge a type: by its fields, and by a number.
-const JUDGES: string = "use @std.meta.{Diagnostic, Field, Type}\n\nfn keyed(_t: Type, .._fields: List<Field>) -> List<Diagnostic> { [] }\nfn sized(_t: Type, _n: int) -> List<Diagnostic> { [] }\nfn sorted(_t: Type, by: Field) -> List<Diagnostic> { [] }\n\n"
+const JUDGES: string = "use @std.meta.{Diagnostic, Field, Trait, Type}\n\nfn keyed(_t: Type, .._fields: List<Field>) -> List<Diagnostic> { [] }\nfn sized(_t: Type, _n: int) -> List<Diagnostic> { [] }\nfn sorted(_t: Type, by: Field) -> List<Diagnostic> { [] }\ntype Impact = { grade: int }\nfn graded(_t: Type, _i: Impact) -> List<Diagnostic> { [] }\nfn known(_t: Trait) -> List<Diagnostic> { [] }\n\n"
+
+/// An annotation that declares, and what its package exports for its argument.
+const GENERATES: string = "use @std.meta.{Directive, Type}\n\nexport enum Level {\n    Low\n    High(int)\n}\n\nexport const TOP: Level = Level.High(3)\n\nexport fn gen(t: Type, _l: Level) -> Directive { Directive { name: t.name } }\n"
+
+/// The package `name`, its one file at `path` written as `text`.
+fn standing(name: string, path: string, text: string) -> AvraPackage {
+    ctx.engine.buffered(EnginePlace.Package(name).at(path), text)
+    let p = AvraPackage { name: name }
+    p.list(AvraSources { root: "src", paths: [path] })
+    p
+}
+
+/// What `read` reads of the package whose file is `text`, beside `@std.meta` and the generator of `@q.gen`.
+fn over<T>(text: string, read: fn(AvraPackage, AvraSourceFile) -> T) -> T {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = standing("@std.meta", "src/lib.av", META)
+    let _ = standing("@q.gen", "src/lib.av", GENERATES)
+    read(standing("t", "src/main.av", text), AvraSourceFile.Written("src/main.av"))
+}
 
 /// What each annotation of `text` that judges hands its fn past what it marks, `/` between two.
-fn handed(text: string) -> string {
-    ctx engine = Engine.opened(memory_store(), definitions())
-    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/lib.av"), META)
-    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
-    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), JUDGES + text)
-    let t = AvraPackage { name: "t" }
-    t.list(AvraSources { root: "src", paths: ["src/main.av"] })
-    t
-        .judgements_asked(AvraSourceFile.Written("src/main.av"))
-        .map(it.arguments.join(", "))
-        .join(" / ")
+fn handed(text: string) -> string { over(JUDGES + text, (t, f) -> t.judgements_asked(f).map(it.arguments.join(", ")).join(" / ")) }
+
+/// That, each name it takes of a module written as that module declares it.
+fn taken(text: string) -> string { over(JUDGES + text, (t, f) -> t.judgements_asked(f).map(unhashed).join(" / ")) }
+
+/// What the one annotation of `text` that declares hands its fn so, and the name it reads that its tool may not.
+fn declared(text: string) -> string {
+    over(
+        "use @q.gen.{Level, TOP, gen}\n\n${text}\ntype K = { a: int }\n",
+        (t, f) -> t.whole_asks(f).map((a) -> "${unhashed(a)} ${a.unread ?? "-"}").join(" / "),
+    )
+}
+
+/// The arguments of `a`, each name of the tool's own as `<module>:<name>`.
+fn unhashed(a: AvraGeneratorAsk) -> string {
+    a.uses.fold(
+        a.arguments.join(", "),
+        (said, u) -> said.replace(u.local, "${u.module.shown()}:${u.name}"),
+    )
 }
 
 /// The field `name` as the call that is handed its type reads it.
@@ -53,5 +81,58 @@ spec "annotations — one that judges is asked" {
             ],
         )
     }
+    then "a trait is asked of as a type is" {
+        same(
+            over(
+                JUDGES + "@known\ntrait Shown {\n    fn shown() -> string\n}\n",
+                (t, f) -> "${t.judgements_asked(f).length}",
+            ),
+            "1",
+        )
+    }
+    then "a const is handed as the literal it is, and one that is none by its name of the module that declares it" {
+        all_of(
+            [
+                same(taken("const n: int = 3\n\n@sized(n)\ntype K = { a: int }\n"), "3"),
+                same(
+                    taken(
+                        "const p: Impact = Impact { grade: 5 }\n\n@graded(p)\ntype K = { a: int }\n",
+                    ),
+                    "t:p",
+                ),
+            ],
+        )
+    }
+    then "a value is handed as written, each name it reads taken of the module that declares it" {
+        all_of(
+            [
+                same(taken("@sized(2 + 3)\ntype K = { a: int }\n"), "2 + 3"),
+                same(
+                    taken("@graded(Impact { grade: 5 })\ntype K = { a: int }\n"),
+                    "t:Impact { grade: 5 }",
+                ),
+                same(
+                    taken(
+                        "const p: Impact = Impact { grade: 5 }\n\n@sized(p.grade + p.grade)\ntype K = { a: int }\n",
+                    ),
+                    "t:p.grade + t:p.grade",
+                ),
+            ],
+        )
+    }
     then "a literal is handed as written" { same(handed("@sized(3)\ntype K = { a: int }\n"), "3") }
+}
+
+spec "annotations — one that declares is asked" {
+    then "with a name of another package taken of the module that declares it" {
+        all_of(
+            [
+                same(declared("@gen(Level.High(2))"), "@q.gen:Level.High(2) -"),
+                same(declared("@gen(TOP)"), "@q.gen:TOP -"),
+            ],
+        )
+    }
+    then "with none of the package it declares in, whose name is told" {
+        same(declared("const own: Level = Level.High(1)\n\n@gen(own)"), "own own")
+    }
 }

@@ -27,7 +27,7 @@ use @std.ir.{
     static_symbol,
 }
 use @std.text.{text_before}
-use @std.meta.{registry, source}
+use @std.meta.{source}
 
 // The runtime's wreck. The backend has no diagnostic channel — by the
 // time IR is emitted the program has been judged — so an IR shape the
@@ -96,6 +96,8 @@ type Emit = {
     /// The maps whose rows are units, and whether the body notes each row it asks one for (row_notes.av).
     tables: Map<string, bool> = {},
     notes_rows: bool = false,
+    /// The lists each loop opens as standing still through it, by where it starts (still.av).
+    still: Map<int, List<Reg>> = {},
     /// The data whose address each register is, by the register.
     addressed: Map<int, string> = {},
     /// The body's cells whose place no call is handed, by the register.
@@ -112,9 +114,6 @@ enum Open {
 /// A cleanup region's last block, whose end waits for the fn to know whether
 /// anything unwinds into it, and the position of the region's opener.
 type Closing = { block: ptr, at: int }
-
-/// One open loop: where the back edge returns and where false exits.
-type LoopFrame = { header: ptr, exit: ptr }
 
 /// One open region: N arms merging into ONE value. `arms` holds
 /// every arm's block in order and `next` the one to build when the
@@ -939,6 +938,7 @@ fn emit_body(
         notes_rows: bd.notes_rows,
         name: bd.name,
         in_line: in_line,
+        still: still_lists(bd),
         written: if in_line { probes_written(bd.ins) } else { {} },
         own_cells: own_cells(bd.ins),
     }
@@ -1121,26 +1121,6 @@ fn declare(m: ptr, name: string, ret: ptr, params: List<ptr>, variadic: bool) {
     let vararg = if variadic { 1 } else { 0 }
     avra_llvm_add_function(m, name, avra_llvm_function_type(ret, arr, params.length, vararg))
     avra_llvm_type_array_free(arr)
-}
-
-/// HOW A VALUE CATEGORY RIDES THE RUNTIME'S 64-BIT CELLS. `Word` is
-/// the identity: the value is already the slot, or is no slot at all.
-@registry
-enum SlotForm { Address, Widened, Reinterpreted, Word }
-
-/// WHICH CONVERSION A VALUE CATEGORY OWES THE WORD SLOT, asked in
-/// both directions so neither can be written alone. A CHAIN of `is`
-/// tests answers "no conversion" for every category nobody thought
-/// of, and an unconverted value is not a refusal: a double filed as
-/// a word rides an integer seat and the callee reads a different
-/// number. A nullable pair is a register pair no slot holds.
-fn slot_form(l: Layout) -> SlotForm {
-    match l {
-        .Truth -> SlotForm.Widened,
-        .Real -> SlotForm.Reinterpreted,
-        .Void or .Word or .Maybe(_) -> SlotForm.Word,
-        .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> SlotForm.Address,
-    }
 }
 
 /// WHICH MACHINE CLASS a value lands in: a pointer, a word, a double, a bit, or an aggregate of

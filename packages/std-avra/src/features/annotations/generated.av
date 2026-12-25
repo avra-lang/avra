@@ -31,6 +31,7 @@ use declarations.{AvraRefusal, declared_name}
 use imports.{ITSELF, modules_of, refusal_at, said_of}
 use features.annotations.asked_ahead.{made_together}
 use features.annotations.bodies.{AvraVoicedAt as WrittenVoicedAt, bodiless}
+use features.annotations.laws.{DIAGNOSTIC}
 use features.annotations.marks.{
     AvraMarkedMethod,
     DERIVE,
@@ -74,7 +75,7 @@ use items.{
     statements,
 }
 use layouts.{avra_payloads}
-use lifts.{AvraLift}
+use lifts.{AvraLift, AvraLiftUse}
 use features.annotations.meta_literal.{
     AvraSiteSeat,
     AvraSiteTypes,
@@ -90,13 +91,15 @@ use package.{
     AvraPackage,
     AvraPart,
     AvraPlacedSaid,
+    annotated_from,
     generators_of,
     part_of,
-    tool_site_name,
 }
 use package_laws.{file_law}
+use packages_read.{AvraPackage as ReadPackage}
 use passing.{AvraPackage as PassingPackage}
-use types.{module_of}
+use tool_site.{tool_site_name}
+use types.{AvraNameIn, module_of}
 use walks.{walked, walked_by}
 
 // One generator asked of one annotated item: the package and the name it is imported by, the item's text as written,
@@ -131,6 +134,10 @@ export type AvraGeneratorAsk = {
     /// The annotation's own arguments, as the tool hands them on after the site: one naming a declaration
     /// that declaration as a generator reads it, one naming a const the literal it is, any other as written.
     arguments: List<string> = [],
+    /// Each name those take of a module.
+    uses: List<AvraLiftUse> = [],
+    /// The first name those read that its tool may not: one of the package it makes a part of.
+    unread: string? = null,
     /// The type the site is a method of; none for any other site.
     owner: string? = null,
     /// The identity each annotation written in the site names where the site stands, by the annotation's place in the
@@ -406,11 +413,14 @@ export fn per_ask(one: fn(AvraGeneratorAsk) -> AvraGenerated) -> AvraRunner {
 }
 
 impl AvraGeneratorAsk {
-    /// The tool that answers it: one for a package's generators, one for every const of the program and one for those of its
-    /// tests, whose builds run generators.
+    /// Whether it judges what it marks, and so makes nothing.
+    fn judging() -> bool { self.lift == null && self.answer == DIAGNOSTIC }
+
+    /// The tool that answers it: one for a package's generators; and one for the judges a package declares, one for every const
+    /// of the program and one for those of its tests, whose builds run generators.
     fn tool() -> string {
         match self.reach {
-            .Nothing or .Site(_, _, _) -> self.package,
+            .Nothing or .Site(_, _, _) -> if self.judging() { "judges of ${self.package}" } else { self.package },
             .Const(at) -> match part_of(at.file.path()) {
                 .Package or .Reached(_) -> "consts",
                 .Tests -> "consts of the tests",
@@ -439,8 +449,9 @@ impl AvraGeneratorAsk {
     /// What the words of its failure name it by: a const by nothing, since its own refusal names it.
     fn blamed() -> string { if self.lift == null { self.called() } else { "" } }
 
-    /// Each package its tool reads private names of, as a site does: its own, and each its const's value is written through.
-    fn sited() -> List<string> { [self.package].concat((self.lift?.uses ?? []).map(it.module.package)).distinct() }
+    /// Each package its tool reads private names of, as a site does: its own, each its const's value is written through, and
+    /// each its arguments take a name of.
+    fn sited() -> List<string> { [self.package].concat((self.lift?.uses ?? self.uses).map(it.module.package)).distinct() }
 
     /// What its generator makes of its item: a tool's answer for it alone — or the answer a batch it was asked in
     /// settled under it — asked again when the code its call reaches moves, or a type its generator asked for by name;
@@ -505,7 +516,7 @@ impl AvraGeneratorAsk {
     fn makers() -> string {
         let told = tools_told()
         let call? = call_of(self) else { return "${told} ${tools_maker() ?? "none"}" }
-        "${told} ${call.code().code} ${call.generator.module.tool_c()} ${self.handed_print().spelled()}"
+        "${told} ${call.code().code} ${call.modules().map(it.tool_c()).join(" ")} ${self.handed_print().spelled()}"
     }
 
     /// What it hands a tool whatever its generator asks for, and the call it makes, as one hash: whatever that is made of,
@@ -524,7 +535,7 @@ impl AvraGeneratorAsk {
             .Made(_) or .Unrun or .Refused(_) -> {}
             .Failed(_) or .Worldly(_, _) -> {
                 let call = call_of(self)
-                if call != null { let _ = call!.generator.module.tool_source() }
+                if call != null { for m in call!.modules() { let _ = m.tool_source() } }
                 if tools_maker() == null { not_kept() }
             }
             .Stopped(_) or .Overran(_) -> {}
@@ -612,13 +623,40 @@ export fn unasking(made: AvraGenerated) -> AvraAnswered { AvraAnswered { made: m
 impl AvraToolCall {
     /// The code the call reaches in a tool, as one hash: worked out again where what its tool reached moves, or the face of
     /// anything it may read, and the hash it was where that moved nothing the call reaches — no line's place among what it
-    /// says. Where no tool says it, what the files it may read hold. A const's is told of its own units, with no tool.
+    /// says. Where no tool says it, what the files it may read hold. A const's and a judge's are told of their own units, with
+    /// no tool, and name no compiler: one that lowers them otherwise says another code, and one that runs them otherwise is
+    /// told apart by the runner (`tools_told`).
     @question
     @together
     fn code() -> AvraCallCode {
-        let l? = self.lift else { return self.code_or_read(ctx.generating!.code_alone(self)) }
+        let l? = self.lift else {
+            if self.judging() { return self.code_judging() }
+            return self.code_or_read(ctx.generating!.code_alone(self))
+        }
         let beneath? = self.generator.module.owner().code_beneath(l.of) else { return self.code_or_read(null) }
-        AvraCallCode { code: "${beneath} ${tools_maker() ?? "none"}" }
+        AvraCallCode { code: beneath }
+    }
+
+    /// Whether its generator judges what it marks.
+    fn judging() -> bool { self.lift == null && self.answer == DIAGNOSTIC.name() }
+
+    /// The code of its judge and of each thing its arguments name, with what generators made of either: its tool holds that
+    /// too. Of one no unit is told of, what the files it may read hold beside them.
+    fn code_judging() -> AvraCallCode {
+        let named = [
+            AvraNameIn {
+                package: self.generator.module.package,
+                module: self.generator.module.path,
+                name: self.generator.name,
+            },
+        ].concat(
+            self.uses.map(
+                (u) -> AvraNameIn { package: u.module.package, module: u.module.path, name: u.name },
+            ),
+        )
+        let told = named.map(code_named)
+        let read = if told.contains(null) { [self.code_or_read(null).code] } else { [] }
+        AvraCallCode { code: told.map(it ?? "").concat(read).join(" ") }
     }
 
     /// The code `said`, else what the written files its tool may read hold: read either way, so what is kept stands no
@@ -626,13 +664,15 @@ impl AvraToolCall {
     /// tool that says it.
     fn code_or_read(said: AvraToolCode?) -> AvraCallCode {
         let maker = tools_maker() ?? "none"
-        let module = self.generator.module
+        let modules = self.modules()
         let reached = said?.reached
-        let read = if reached == null { module.tool_print() } else { module.tool_print_reaching(reached!) }
+        let read = modules
+            .map(if reached == null { it.tool_print() } else { it.tool_print_reaching(reached!) })
+            .join(" ")
         let calling = said?.calling ?? []
         AvraCallCode {
             code: said?.code ?? "${read} ${maker}",
-            astray: if reached == null { [] } else { reached_astray(reached!, if calling.is_empty() { [module] } else { calling }) },
+            astray: if reached == null { [] } else { reached_astray(reached!, if calling.is_empty() { modules } else { calling }) },
         }
     }
 
@@ -650,6 +690,7 @@ impl AvraToolCall {
 export fn code_together(calls: List<AvraToolCall>) {
     in_force().defined(AvraToolCall_code_definition())
     let open = (c: AvraToolCall) -> c.lift == null &&
+        !c.judging() &&
         !in_force().stands(AvraToolCall_code_question(c))
     let moved = calls.filter(open).map(it.generator.module.package).distinct()
     if moved.is_empty() { return }
@@ -800,12 +841,9 @@ export impl AvraPackage {
     fn asks_printed_by(file: AvraSourceFile) -> EngineAsk { AvraPackage_asks_print_question(self, file) }
 
     /// Each package a reader of the parts `parts` of this package reads, the prelude among them, reached
-    /// through the imports of the written files it reads of each.
+    /// through what the written files it reads of each are read with, one answer a part of a package.
     fn reached_written(parts: List<AvraPart>) -> List<string> {
-        walked(
-            [self.name, PRELUDE],
-            (p) -> AvraPackage { name: p }.packages_imported(self.written_read(p, parts)),
-        ).keys()
+        walked([self.name, PRELUDE], (p) -> self.packages_under(p, parts)).keys()
     }
 
     /// The written files a reader of the parts `parts` of this package reads of the package `p`: those parts of this one,
@@ -1508,6 +1546,8 @@ export type AvraToolCall = {
     many: bool,
     takes: AvraSiteSeat,
     arguments: List<string>,
+    /// Each name its arguments take of a module.
+    uses: List<AvraLiftUse> = [],
 }
 
 /// A call a tool holds, whatever is asked of it: the tool, as an ask names its own (`AvraGeneratorAsk.tool`), the call, and
@@ -1587,10 +1627,14 @@ fn call_read(ask: AvraGeneratorAsk) -> AvraToolCall? {
         many: ask.many,
         takes: takes,
         arguments: ask.arguments,
+        uses: ask.uses,
     }
 }
 
 impl AvraToolCall {
+    /// Each module its tool takes a name of for it: its generator's, then those its arguments read.
+    fn modules() -> List<AvraModulePath> { [self.generator.module].concat(self.uses.map(it.module)).distinct() }
+
     /// The call as text: what tells it from another, and what orders a tool's calls whatever order its asks come in.
     fn shown() -> string {
         let l = self.lift
@@ -1671,6 +1715,7 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
             .concat(
                 lifts
                     .flat_map(it.uses)
+                    .concat(calls.flat_map(it.uses))
                     .map(
                         (u) -> generator_import(
                             AvraGeneratorNamed { module: u.module, name: u.name },
@@ -1763,9 +1808,9 @@ fn const_site(ask: AvraGeneratorAsk) -> string? { if ask.lift == null { null } e
 /// The line of a tool that writes what the ask at `at` answers to its files `f`.
 fn answered_line(f: AvraToolAnswer, at: int) -> string { "answered(${quoted(f.made)}, ${quoted(f.refused)}, ${quoted(f.runs)}, made_${at}())" }
 
-/// Whether a tool can print what the generator `ask` names makes: its site is a declaration a generator reads, and its
-/// answer a `@std.meta` declaration read as source.
-export fn printable(ask: AvraGeneratorAsk) -> bool { call_of(ask) != null && ask.handed() != null }
+/// Whether a tool can print what the generator `ask` names makes: its site is a declaration a generator reads, its answer a
+/// `@std.meta` declaration read as source, and its arguments read nothing its tool may not.
+export fn printable(ask: AvraGeneratorAsk) -> bool { ask.unread == null && call_of(ask) != null && ask.handed() != null }
 
 /// Whether the site of `ask` is a declaration a generator reads: a record, an enum, a trait or a fn.
 export fn site_readable(ask: AvraGeneratorAsk) -> bool { ask.handed() != null }
@@ -1802,6 +1847,15 @@ fn generator_import(g: AvraGeneratorNamed, local: string) -> string {
 
 /// The generator `ask` names: its module and its name.
 fn generator_of(ask: AvraGeneratorAsk) -> AvraGeneratorNamed { AvraGeneratorNamed { module: source_of(ask), name: ask.name } }
+
+/// The code of what the module `at` names declares by the name there, and of all it reaches: none where no unit is its own, or
+/// only a program says what it does.
+fn code_named(at: AvraNameIn) -> string? {
+    let n = annotated_from(at)
+    let f? = n.files().find((f) -> n.owner.item_names(f).any((i) -> i.declared.name == n.name)) else { return null }
+    let s = n.owner.symbol_in(f, n.name)
+    if (n.owner.units_beneath(s) ?? []).is_empty() { null } else { n.owner.code_beneath(s) }
+}
 
 /// A generator, by the module it is imported from and its name there.
 @Encoded

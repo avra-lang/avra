@@ -9,7 +9,8 @@ use @std.syntax.{SyntaxHead}
 use avra.{AvraAnnotation, parsed}
 use features.annotations.bodies.{bodiless}
 use features.annotations.generated.{AvraAskWay, AvraGeneratorAsk}
-use features.annotations.laws.{labelled}
+use features.annotations.hygiene.{AvraRespelled, respelled_text, value_names}
+use features.annotations.laws.{labelled, value_text}
 use features.annotations.marks.{mark_arg}
 use features.annotations.recipes.{answer_recipe}
 use features.annotations.meta_literal.{
@@ -19,6 +20,8 @@ use features.annotations.meta_literal.{
     site_value,
 }
 use imports.{brought_by}
+use lifts.{AvraLiftUse}
+use written.{taken_use}
 use items.{
     AvraGeneratorCall,
     AvraHome,
@@ -48,6 +51,11 @@ impl AvraWordRead {
     }
 }
 
+/// An argument as a tool's call writes it, each name it takes of a module by one of the tool's own, and the first it reads
+/// that its tool may not.
+@Encoded
+type AvraArgument = { text: string, uses: List<AvraLiftUse> = [], unread: string? = null }
+
 export impl AvraPackage {
     /// What the generator the annotation `name` names is asked, the way `way`, of the site written as `written`: the item
     /// `declared` of the file `file`, or a method of it. `worn` is the one annotation asked, where each of that name on the
@@ -65,6 +73,12 @@ export impl AvraPackage {
         let w = self.word_read(file, composed, name)
         let made = w.named.made()
         let answer = w.named.answer()
+        let arguments = self.arguments_handed(
+            file,
+            name,
+            if worn == null { annotations_named(site, name) } else { [worn!] },
+            worn != null,
+        )
         AvraGeneratorAsk {
             package: w.named.owner.name,
             name: w.named.name,
@@ -85,11 +99,9 @@ export impl AvraPackage {
             variants: self.collect_variants(file, written),
             home: self.declared_home(file),
             file: self.in_package(file).shown(),
-            arguments: self.arguments_handed(
-                file,
-                name,
-                if worn == null { annotations_named(site, name) } else { [worn!] },
-            ),
+            arguments: arguments.map(it.text),
+            uses: arguments.flat_map(it.uses).distinct(),
+            unread: arguments.find_map(it.unread),
             owner: if way == AvraAskWay.Method { declared } else { null },
             keys: self.site_keys(file, site),
             fns: self.site_fns(file, site),
@@ -148,16 +160,39 @@ export impl AvraPackage {
         )
     }
 
+    /// The argument `written` as an annotation of the file `file` hands it on: as `argument_spoken` tells it, else with each
+    /// name it reads taken from the module that declares it, so its tool works out whatever value it is. One that is not
+    /// `judging` declares, and what it makes is part of what this package's names are read in: its tool reads none of them.
+    @question
+    fn argument_taken(file: AvraSourceFile, written: string, judging: bool) -> AvraArgument {
+        let spoken = self.argument_spoken(file, written)
+        if spoken != written { return AvraArgument { text: spoken } }
+        mut read: List<AvraRespelled> = []
+        mut uses: List<AvraLiftUse> = []
+        for n in value_names(written, self.words(file)) {
+            let named? = taken_use(self.written_head(file, n.name)) else { continue }
+            if !judging && named.module.package == self.name { return AvraArgument { text: written, unread: n.name } }
+            read.push(AvraRespelled { at: n.span.from, name: n.name, key: named.local })
+            uses.push(named)
+        }
+        AvraArgument { text: respelled_text(written, read), uses: uses.distinct() }
+    }
+
     /// Each argument the annotations `marks`, written by the name `name` in the file `file`, hand their fn: where its seat takes
-    /// a field, that field of what they mark; else as `argument_spoken` tells it.
-    fn arguments_handed(file: AvraSourceFile, name: string, marks: List<AvraAnnotation>) -> List<
-        string,
-    > {
+    /// a field, that field of what they mark; else as `argument_taken` tells it.
+    fn arguments_handed(
+        file: AvraSourceFile,
+        name: string,
+        marks: List<AvraAnnotation>,
+        judging: bool,
+    ) -> List<AvraArgument> {
         let named = marks.any(
             (m) -> (m.mark_argument() ?? []).any((a) -> mark_arg(a).named() != null),
         )
         let f = if named { self.worn_fn(file, self.surface(file), name) } else { null }
-        [if f?.takes_field(i, a) ?? false { labelled(a, field_read(mark_arg(a).word())) } else { self.argument_spoken(file, a.written()) } for m in marks for i, a in m.mark_argument() ?? []]
+        [given with { text: labelled(a, given.text) } for m in marks for i, a in m.mark_argument() ?? [] for given in [
+            if f?.takes_field(i, a) ?? false { AvraArgument { text: field_read(mark_arg(a).word()) } } else { self.argument_taken(file, value_text(a), judging) },
+        ]]
     }
 
     /// What the name `word`, written in the file `file`, names among written names alone: one answer a name.

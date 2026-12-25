@@ -116,6 +116,9 @@ static void ended_by(int sig) {
     _exit(128 + sig);
 }
 
+// How long the output of a leaf that ended may stay open with nobody left to write to it, in microseconds.
+enum { CLOSED_WITHIN = 100000 };
+
 static void settled(Kid* k, int status) {
     k->micros = micros_now() - k->began;
     k->over = 1;
@@ -123,6 +126,12 @@ static void settled(Kid* k, int status) {
     drained(k->told_fd, &k->told);
     if (k->errs_fd >= 0) drained(k->errs_fd, &k->errs), close(k->errs_fd);
     if (k->leaf && kill(-k->pid, SIGKILL) == 0) k->leaked = 1;
+    // the kernel may close what a process held a moment after that process is reaped; one left running holds it on
+    struct pollfd said = {k->said_fd, POLLIN, 0};
+    for (int64_t by = micros_now() + CLOSED_WITHIN; k->leaf && open && micros_now() < by;) {
+        poll(&said, 1, 10);
+        open = drained(k->said_fd, &k->said);
+    }
     if (k->leaf && open) k->leaked = 1;
     scratch_gone(k);
     close(k->said_fd);
