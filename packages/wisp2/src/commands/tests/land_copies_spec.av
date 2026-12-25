@@ -3,12 +3,15 @@ use @std.path.{file_name}
 use @std.process.{cmd, tool_at}
 use @std.test.{case_dir, must, same}
 use commands.land_copies.{
+    CopiesLeft,
     CopyEnd,
     CopyLooked,
     TreeCopy,
     copies_in,
     copies_looked,
     holds_builds_alone,
+    copies_left_in,
+    copies_left_told,
     looked_told,
 }
 
@@ -52,7 +55,8 @@ fn looked_at(at: string, named: List<string>) -> string {
     let looked = copies_looked(
         "${at}/main",
         ["${at}/used/packages"],
-        ["${shell(at, ["pwd -P"])}/${n}" for n in named],
+        copies_left_in("", ["${shell(at, ["pwd -P"])}/${n}" for n in named]),
+        () -> false,
     ) catch why -> { return "no: ${why}" }
     ["${file_name(l.copy.at)} ${l.end.word()}" for l in looked].join("\n")
 }
@@ -141,6 +145,67 @@ spec "the copies of the tree once a landing ended" {
                 ),
                 "again bare landed loose",
             )
+        }
+    }
+}
+
+/// What a look of the checkout at `at` comes to that has time for `most` copies, after `left`.
+fn looked_for(at: string, most: int, left: CopiesLeft) -> List<CopyLooked> {
+    let asked: Cell<int> = Cell.new(0)
+    must(
+        copies_looked(
+            "${at}/main",
+            [],
+            left,
+            () -> {
+                asked.set(asked.get() + 1)
+                asked.get() > most
+            },
+        ),
+    )
+}
+
+/// The names of the copies among `looked` that came to `end`, or to any other where `other`.
+fn names_of(looked: List<CopyLooked>, end: CopyEnd, other: bool = false) -> string {
+    [file_name(l.copy.at) for l in looked if (l.end == end) != other].join(" ")
+}
+
+spec "looks that each have time for some of the copies" {
+    given "a second after one that came to eight of fourteen" {
+        let at = copies_beside()
+        let one = looked_for(at, 8, copies_left_in("", []))
+        let kept = copies_left_in(copies_left_told(one, copies_left_in("", [])), [])
+        let two = looked_for(at, 6, kept)
+        then "begins with those the first did not come to, so both together looked at all" {
+            same(
+                "${one.length} ${names_of(one, .Later)}",
+                "14 ${names_of(two, .Later, other: true)}",
+            )
+        }
+    }
+    given "one after another that found a copy to hold what no commit has" {
+        let at = copies_beside()
+        let place = (name: string) -> "${shell(at, ["pwd -P"])}/${name}"
+        let first = looked_for(at, 99, copies_left_in("", []))
+        let kept = copies_left_told(first, copies_left_in("", []))
+        // what it held is gone, which neither its commit nor its index says
+        let went = shell(at, ["mv kept/kept kept.gone"])
+        let again = looked_for(at, 99, copies_left_in(kept, []))
+        let moved = shell(at, ["touch -d '3 days ago' main/.git/worktrees/kept/index"])
+        let anew = looked_for(at, 99, copies_left_in(kept, []))
+        let of = (looked: List<CopyLooked>) -> [l.end.word() for l in looked if l.copy.at == place("kept")]
+            .join("")
+        then "takes that for what it holds while its commit and its index stand as they did, and looks again once one moved" {
+            same(
+                "${went}${moved}${of(again)}; ${of(anew)}",
+                "hold something no commit has; go at the next look, their work on the trunk",
+            )
+        }
+        then "keeps that of one it did not come to" {
+            let late = looked_for(at, 0, copies_left_in(kept, []))
+            let held = (lines: string) -> [l for l in lines.split("\n") if l.starts_with("held")]
+                .join("|")
+            same(held(copies_left_told(late, copies_left_in(kept, []))), held(kept))
         }
     }
 }

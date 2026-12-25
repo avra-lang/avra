@@ -1,6 +1,6 @@
 // The wisp2 shim builds one binary for one set of sources and one compiler in the machine's store: two worktrees with the same
 // build once and reuse that build, changed sources build anew, and the dylibs the build stands on go with it.
-use @std.test.{write_file, must}
+use @std.test.{must, same, write_file}
 use @std.io.{env, exists, make_dirs, read_text, removed_tree}
 use @std.path.{joined_path}
 use @std.process.{cmd, tool_at}
@@ -422,6 +422,32 @@ spec "wisp2 shim" {
                 before == "1 1" &&
                 own != first &&
                 builds_in(builds) == 2
+        }
+    }
+    given "a compiler and a store named for the tool alone, beside the store it works on" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/by-another")
+        must(removed_tree(root))
+        must(make_dirs("${root}/judged"))
+        must(make_dirs("${root}/kept"))
+        write_file("${root}/builds", "")
+        let at = "${root}/one"
+        tool_tree(at, "fn main() {}\n", false, true)
+        // it answers into whatever store it is given, and what it makes says which store it works on
+        write_file(
+            "${root}/trunk/avra3",
+            "#!/bin/sh\necho build >> \"\$BUILDS\"\necho \"by \$0\" > \"\$AVRA_MACHINE_STORE_DIR/answers\"\nmkdir -p packages/wisp2/build\nprintf '#!/bin/sh\\necho works on \"\$AVRA_MACHINE_STORE_DIR\"\\n' > packages/wisp2/build/wisp2\nchmod +x packages/wisp2/build/wisp2\n",
+        )
+        let _ = sh("chmod +x ${root}/trunk/avra3")
+        let run = "cd ${at} && WISP2_BY=${root}/trunk/avra3 WISP2_STORE=${root}/kept BUILDS=${root}/builds AVRA_MACHINE_STORE_DIR=${root}/judged ./wisp2"
+        let said = "${sh(run)}${sh(run)}"
+        then "is made by that one, once, and works on the other store" {
+            same(
+                "${said}${builds_in("${root}/builds")}",
+                "works on ${root}/judged\nworks on ${root}/judged\n1",
+            )
+        }
+        then "leaves in the store it works on nothing that compiler answered, and nothing of its own" {
+            same(sh("ls -A ${root}/judged; cat ${root}/kept/answers"), "by ${root}/trunk/avra3\n")
         }
     }
     given "a compiler that refuses the wisp2 build" {

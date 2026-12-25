@@ -2,9 +2,9 @@
 //! uses and that holds nothing beside its commit but what a build makes, is taken away by git's own plain removal, which refuses a
 //! changed one, once the look before named it. Its branch stays, and the commit of one on no branch is kept by a ref first. Every other is
 //! left as it is and counted, by name where it holds what no commit has.
-use @std.io.{exists, text_at}
+use @std.io.{exists, identity, text_at}
 use @std.path.{file_name, joined_path}
-use @std.time.{now_ns}
+use @std.time.{now_ns, wall_secs}
 use commands.land_folder.{free_mb}
 use commands.steps.{git_told_over, printed, run_of}
 use remote.trunk.{TRUNK}
@@ -13,8 +13,11 @@ use runs.unkept.{added_or_told, kept_or_told}
 /// How long nobody touched a copy that goes, in minutes.
 const UNTOUCHED_MIN = 24 * 60
 
-/// How long one landing lets copies go, in seconds; the next goes on.
+/// How long one landing looks at copies, in seconds; the next begins with those this one did not come to.
 const LOOK_S = 120
+
+/// How long a copy found to hold something no commit has is taken to hold it, its head and index as they were, in seconds.
+const HELD_S = 7 * 24 * 3600
 
 /// The folders a build makes, whatever stands in them.
 const BUILT = ["build/", ".avra-cache/"]
@@ -26,6 +29,7 @@ const LAID_MOST = 40
 /// the main checkout's root.
 const SAID = "build/remote/copies.last"
 const NAMED = "build/remote/copies.next"
+const LEFT = "build/remote/copies.left"
 const GONE = "build/remote/copies.gone"
 
 /// A worktree as git lists it: where it stands, its commit, the branch it is on, empty where none, and whether it was locked.
@@ -68,6 +72,47 @@ impl CopyEnd {
 /// A copy and what the look at it came to.
 export type CopyLooked = { copy: TreeCopy, end: CopyEnd }
 
+/// What the looks before leave the next: the places they named, those the last did not come to, and those that held something no
+/// commit has, each by how it stood then.
+export type CopiesLeft = { named: List<string>, later: List<string>, held: Map<string, string> }
+
+/// The words before a place in what is kept of the looks before.
+const LATER = "later"
+const HELD = "held"
+
+/// What the lines `text` keep of the looks before, which `named` those places.
+export fn copies_left_in(text: string, named: List<string>) -> CopiesLeft {
+    let lines = [l.split("\t") for l in lines_in(text)]
+    mut held: Map<string, string> = {}
+    for l in lines { if l.length == 3 && l[0] == HELD { held.set(l[1], l[2]) } }
+    CopiesLeft { named: named, later: [l[1] for l in lines if l.length == 2 && l[0] == LATER], held: held }
+}
+
+/// The lines that keep for the next look what this one, `looked`, came to after `left`.
+export fn copies_left_told(looked: List<CopyLooked>, left: CopiesLeft) -> string {
+    let later = ["${LATER}\t${l.copy.at}" for l in looked if l.end == .Later]
+    let held = ["${HELD}\t${l.copy.at}\t${l.held_by(left)}" for l in looked if !l.held_by(left).is_empty()]
+    later.concat(held).join("\n")
+}
+
+/// How the copy `c` stands, in one word that is another once its commit or its index moved, and in any case after `HELD_S`; empty where
+/// it has no index. Git lays an index whole in the place of the last.
+fn stood(c: TreeCopy) -> string {
+    let index? = identity(joined_path(git_home(c), "index")) else { return "" }
+    "${c.head}-${index}-${wall_secs() / HELD_S}"
+}
+
+impl CopyLooked {
+    /// How it stood as it was last found to hold something no commit has, which after `left` was now or before; empty where it was not.
+    fn held_by(left: CopiesLeft) -> string {
+        match self.end {
+            .Unsaved -> stood(self.copy),
+            .Later -> left.held.get(self.copy.at) ?? "",
+            .Gone or .Named or .Apart or .Used or .Unread(_) -> "",
+        }
+    }
+}
+
 /// Every worktree in `listed`, git's own list of them, but the first, which is the main checkout.
 export fn copies_in(listed: string) -> List<TreeCopy> {
     [copy_of(block.split("\n")) for block in listed.trim().split("\n\n").drop(1)]
@@ -98,27 +143,27 @@ export fn holds_builds_alone(status: string) -> bool {
         )
 }
 
-/// Each copy of the checkout at `tree` looked at: one that may go is gone where `named` holds its place, and those at or above a place in
-/// `used` stay.
-export fn copies_looked(tree: string, used: List<string>, named: List<string>) -> Result<
+/// Each copy of the checkout at `tree` looked at until `over`, those first that the last look did not come to: one that may go is gone
+/// where the look before named it, and those at or above a place in `used` stay.
+export fn copies_looked(tree: string, used: List<string>, left: CopiesLeft, over: fn() -> bool) -> Result<
     List<CopyLooked>,
     string,
 > {
-    let copies = copies_in(
+    let listed = copies_in(
         printed(run_of("git", ["-C", tree, "worktree", "list", "--porcelain"])?)?,
+    )
+    let copies = [c for c in listed if left.later.contains(c.at)].concat(
+        [c for c in listed if !left.later.contains(c.at)],
     )
     let landed = TrunkWork.of(tree, copies)?
     let busy = used.concat(touched(copies)?)
-    let until = now_ns() + LOOK_S * 1000000000
     .Ok(
         [CopyLooked {
             copy: c,
-            end: if now_ns() > until {
+            end: if over() {
                 CopyEnd.Later
             } else {
-                copy_ended(tree, c, landed, busy, named.contains(c.at)) catch why -> CopyEnd.Unread(
-                    why,
-                )
+                copy_ended(tree, c, landed, busy, left) catch why -> CopyEnd.Unread(why)
             },
         } for c in copies],
     )
@@ -135,18 +180,19 @@ export fn looked_told(looked: List<CopyLooked>, mb: int) -> string {
     ].join("\n")
 }
 
-/// What the look at the copy `c` comes to, which is gone where nothing keeps it and the look before `named` it.
-fn copy_ended(tree: string, c: TreeCopy, landed: TrunkWork, busy: List<string>, named: bool) -> Result<
+/// What the look at the copy `c` comes to, which is gone where nothing keeps it and the look before named it.
+fn copy_ended(tree: string, c: TreeCopy, landed: TrunkWork, busy: List<string>, left: CopiesLeft) -> Result<
     CopyEnd,
     string,
 > {
     if c.locked || busy.any((at) -> at == c.at || at.starts_with("${c.at}/")) { return .Ok(.Used) }
     if !landed.holds(c.head)? { return .Ok(.Apart) }
+    if left.held.get(c.at) == stood(c) { return .Ok(.Unsaved) }
     let status = printed(
         run_of("git", ["-C", c.at, "--no-optional-locks", "status", "--porcelain", "--ignored"])?,
     )?
     if !holds_builds_alone(status) { return .Ok(.Unsaved) }
-    if !named { return .Ok(.Named) }
+    if !left.named.contains(c.at) { return .Ok(.Named) }
     if c.branch.is_empty() { let _ = head_kept(tree, c)? }
     let _ = git_told_over(tree, ["worktree", "remove", c.at])?
     let _ = added_or_told(joined_path(tree, GONE), "${c.at} ${c.head} ${c.branch}\n")
@@ -283,10 +329,14 @@ export fn copies_looked_at(tree: string) {
 /// Those the look before named let go, as far as nothing has kept them since, and the next named.
 fn copies_cleared(tree: string) -> Result<string, string> {
     let named = lines_in(text_at(joined_path(tree, NAMED)) ?? "")
+    let left = copies_left_in(text_at(joined_path(tree, LEFT)) ?? "", named)
     let before = free_mb(tree)?
-    let looked = copies_looked(tree, places_used()?, named)?
+    let used = places_used()?
+    let until = now_ns() + LOOK_S * 1000000000
+    let looked = copies_looked(tree, used, left, () -> now_ns() > until)?
     let next = [l.copy.at for l in looked if l.end == .Named || l.end == .Later && named.contains(l.copy.at)]
     let _ = kept_or_told(joined_path(tree, NAMED), next.join("\n"))
+    let _ = kept_or_told(joined_path(tree, LEFT), copies_left_told(looked, left))
     .Ok(looked_told(looked, free_mb(tree)? - before))
 }
 
