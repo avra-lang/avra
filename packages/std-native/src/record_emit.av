@@ -1,0 +1,264 @@
+//! A RECORD'S BOX, AS THE MACHINE HOLDS IT (runtime/avra_box.h's `KIND_CELLS`): its cells at once after the header, then a
+//! mark each. It is made at its count and never grows, so each cell stands at a place known here, and every row that reads
+//! or writes one is laid where it is called, as filled_emit.av lays those that fill it: the runtime's own fns walk a list.
+//!
+//! A cell that holds a box is marked as owning it from the moment it is filled, so what a write of a box lets go is what
+//! stood there; one that holds a word is never marked. A nullable's cell and a value enum's word say which by their mark.
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+
+/// A box of cells' kind, and what its header's length holds a cell: a word and its mark. A frame's own box holds two more.
+const KIND_CELLS: int = 6
+const CELL_OCTETS: int = 9
+const FRAMED: int = 2
+
+/// How many cells the list's struct is room for, which a frame's storage counts and a box of cells has none of.
+const STRUCT_CELLS: int = 3
+
+/// A header, read as two words: the runtime's tag, "AVRA", below the kind, then the count below the length.
+const HEADER_TAG: int = 1096176193
+const HEADER_OCTETS: int = 16
+const UPPER_HALF: int = 4294967296
+
+/// The mark of a cell that holds a word (runtime/avra_box.h).
+const MARK_WORD: int = 0
+
+/// The flags of a kind word, and where a header keeps its length.
+const KIND_FLAGS: int = 65280
+const HEADER_LENGTH: int = 3
+
+/// Whether `l` is a record's box.
+fn record_box(l: Layout) -> bool { l == Layout.Boxed(BoxKind.Record) }
+
+/// The storage a framed box of layout `l` and `room` cells takes, in cells past the list's struct.
+fn framed_cells(l: Layout, room: int) -> int {
+    if !record_box(l) { return room }
+    if room > STRUCT_CELLS { room - STRUCT_CELLS } else { 0 }
+}
+
+impl Emit {
+    /// Whether the row `callee` was laid here by what it is handed: an opened list, a map, a record.
+    mut fn apart(dst: Reg?, callee: string, args: List<Reg>) -> bool {
+        dst == null && self.filled_row(callee, args) ||
+            self.opened_row(dst, callee, args) ||
+            self.mapped_row(dst, callee, args) ||
+            self.record_row(dst, callee, args)
+    }
+
+    /// The row `callee` laid here, where it makes, reads or writes a record; whether it was. A push whose cell filled.av does not
+    /// know is refused.
+    mut fn record_row(dst: Reg?, callee: string, args: List<Reg>) -> bool {
+        if callee == "avra_array_sized" && dst != null && record_box(self.layouts[dst!.index]) {
+            self.define(self.call("avra_cells_made", [self.vals[args[0].index]]))
+            return true
+        }
+        let record? = args.first() else { return false }
+        if !record_box(self.layouts[record.index]) || !cell_row(callee) { return false }
+        let box = self.vals[record.index]
+        let seats = self.rt_args(callee, args)
+        when {
+            callee == "avra_slot_get" -> self.define(
+                self.answered_as(dst!, self.loaded_word(self.cell_place(box, seats[1]))),
+            ),
+            callee == "avra_slot_get_owned" -> {
+                let held = self.loaded_ptr(self.cell_place(box, seats[1]))
+                let _ = self.call("avra_rc_retain", [held])
+                self.define(held)
+            },
+            callee == "avra_slot_present" -> self.define(
+                self.answered_as(dst!, self.absent_flipped(self.mark_loaded(box, seats[1]))),
+            ),
+            callee == "avra_slot_put" -> {
+                self.written_first(box)
+                let _ = avra_llvm_build_store(self.b, seats[2], self.cell_place(box, seats[1]))
+            },
+            callee == "avra_slot_put_moved" -> self.box_put(box, seats[1], seats[2]),
+            callee == "avra_slot_put_owned" -> {
+                let _ = self.call("avra_rc_retain", [seats[2]])
+                self.box_put(box, seats[1], seats[2])
+            },
+            callee == "avra_slot_set_tagged" -> {
+                let _ = self.call(tagged_retain, [seats[2], seats[3], seats[4]])
+                self.marked_put(box, seats[1], seats[2], self.counted_octet(seats[3], seats[4]))
+            },
+            callee == "avra_slot_set_maybe" -> self.marked_put(
+                box,
+                seats[1],
+                self.held_word(seats[2], seats[3]),
+                self.absent_mark(seats[2], MARK_WORD),
+            ),
+            callee == "avra_slot_set_maybe_owned" -> {
+                let word = self.held_word(seats[2], self.word_of(seats[3]))
+                let _ = self.call("avra_rc_retain", [self.address_of(word)])
+                self.marked_put(box, seats[1], word, self.absent_mark(seats[2], MARK_OWNED))
+            },
+            callee == "avra_slot_unique" -> {
+                self.written_first(box)
+                self.define(self.call("avra_cell_unique", [self.cell_place(box, seats[1])]))
+            },
+            callee == "avra_slot_taken" -> self.define(self.taken_from(box, seats[1])),
+            callee == "avra_array_opened" -> {
+                let _ = self.call("avra_rc_retain", [box])
+                self.define(self.box_opened(box))
+            },
+            callee == "avra_array_opened_reusing" -> self.define(self.box_opened(box)),
+            _ -> {
+                let _ = self.wrecked(
+                    "`${callee}` is handed a record, whose cells it does not know",
+                    box,
+                )
+            },
+        }
+        true
+    }
+
+    /// The frame's own box of `room` cells laid in `mem`, counted once: a record's, or any other a list's.
+    mut fn framed_box(dst: Reg, mem: ptr, room: int) {
+        avra_llvm_build_frame_left(self.b, self.m, mem)
+        if !record_box(self.layouts[dst.index]) {
+            self.define(self.list_framed(mem, room))
+            return
+        }
+        let i64t = avra_llvm_int64_type(self.lc)
+        let _ = avra_llvm_build_store(self.b, self.word(HEADER_TAG + KIND_CELLS * UPPER_HALF), mem)
+        let _ = avra_llvm_build_store(
+            self.b,
+            self.word(1 + (room * CELL_OCTETS + FRAMED) * UPPER_HALF),
+            self.stepped_to(i64t, mem, [self.word(1)]),
+        )
+        self.define(self.octet_at(mem, self.word(HEADER_OCTETS)))
+    }
+
+    /// The box `v`, whose count this place owns, written into the cell `i` of `box`, and what stood there let go.
+    mut fn box_put(box: ptr, i: ptr, v: ptr) {
+        self.written_first(box)
+        let at = self.cell_place(box, i)
+        let old = self.loaded_ptr(at)
+        let _ = avra_llvm_build_store(self.b, self.word_of(v), at)
+        let _ = self.call("avra_rc_release", [old])
+    }
+
+    /// `word` and its `mark` written into the cell `i` of `box`, and what stood there let go where it was owned.
+    mut fn marked_put(box: ptr, i: ptr, word: ptr, mark: ptr) {
+        self.written_first(box)
+        let at = self.cell_place(box, i)
+        let marked = self.mark_place(box, i)
+        let was = avra_llvm_build_load(self.b, avra_llvm_int8_type(self.lc), marked, "was")
+        let old = self.loaded_word(at)
+        let _ = avra_llvm_build_store(self.b, word, at)
+        let _ = avra_llvm_build_store(self.b, mark, marked)
+        let owned = avra_llvm_build_and(
+            self.b,
+            avra_llvm_build_zext(self.b, was, avra_llvm_int64_type(self.lc), "was"),
+            self.word(MARK_OWNED),
+            "owned",
+        )
+        let _ = self.call(tagged_release, [old, self.word(0), owned])
+    }
+
+    /// The box in the cell `i` of `box` handed out and the cell left empty; counted once more instead, and the cell left as
+    /// it is, where a write of `box` is one a site is told of.
+    mut fn taken_from(box: ptr, i: ptr) -> ptr {
+        let at = self.cell_place(box, i)
+        let held = self.loaded_ptr(at)
+        let told = self.block(self.fn_val, "told")
+        let quiet = self.block(self.fn_val, "quiet")
+        let met = self.block(self.fn_val, "taken")
+        self.parted(self.flagged(box), told, quiet)
+        avra_llvm_position_at_end(self.b, told)
+        let _ = self.call("avra_rc_retain", [held])
+        let _ = avra_llvm_build_br(self.b, met)
+        avra_llvm_position_at_end(self.b, quiet)
+        let _ = avra_llvm_build_store(self.b, self.word(0), at)
+        let _ = avra_llvm_build_br(self.b, met)
+        avra_llvm_position_at_end(self.b, met)
+        held
+    }
+
+    /// The record `box` opened, one count of it taken: itself where that was the only one, else a copy.
+    mut fn box_opened(box: ptr) -> ptr {
+        let _ = avra_llvm_build_store(self.b, box, self.opening!)
+        self.call("avra_cell_unique", [self.opening!])
+    }
+
+    /// `box` about to be written: one with a flag set is the runtime's to refuse or to log.
+    mut fn written_first(box: ptr) {
+        let told = self.block(self.fn_val, "told")
+        let plain = self.block(self.fn_val, "plain")
+        self.parted(self.flagged(box), told, plain)
+        avra_llvm_position_at_end(self.b, told)
+        let _ = self.call("avra_box_written", [box])
+        let _ = avra_llvm_build_br(self.b, plain)
+        avra_llvm_position_at_end(self.b, plain)
+    }
+
+    /// Whether a flag of `box` is set.
+    fn flagged(box: ptr) -> ptr {
+        let narrow = avra_llvm_int32_type(self.lc)
+        let word = avra_llvm_build_load(self.b, narrow, self.header_part(box, HEADER_KIND), "kind")
+        self.compared(
+            INT_NE,
+            avra_llvm_build_and(self.b, word, self.narrow(KIND_FLAGS), "flags"),
+            self.narrow(0),
+        )
+    }
+
+    /// Where the mark of the cell `i` of `box` stands: after the last cell, which the header's length says.
+    fn mark_place(box: ptr, i: ptr) -> ptr {
+        let i64t = avra_llvm_int64_type(self.lc)
+        let octets = avra_llvm_build_load(
+            self.b,
+            avra_llvm_int32_type(self.lc),
+            self.header_part(box, HEADER_LENGTH),
+            "octets",
+        )
+        let cells = LLVMBuildUDiv(
+            self.b,
+            avra_llvm_build_zext(self.b, octets, i64t, "octets"),
+            self.word(CELL_OCTETS),
+            "cells",
+        )
+        self.octet_at(self.cell_place(box, cells), i)
+    }
+
+    fn mark_loaded(box: ptr, i: ptr) -> ptr {
+        let mark = avra_llvm_build_load(
+            self.b,
+            avra_llvm_int8_type(self.lc),
+            self.mark_place(box, i),
+            "mark",
+        )
+        avra_llvm_build_zext(self.b, mark, avra_llvm_int64_type(self.lc), "mark")
+    }
+
+    /// Whether the mark `mark` says something stands there, as a word.
+    fn absent_flipped(mark: ptr) -> ptr { self.widened(self.compared(INT_EQ, self.masked(mark, MARK_ABSENT), self.word(0))) }
+
+    /// The mark of a nullable's cell: `held` where `present` says something is there, else that nothing is.
+    fn absent_mark(present: ptr, held: int) -> ptr {
+        let there = self.compared(INT_NE, present, self.word(0))
+        self.low_octet(
+            LLVMBuildSelect(self.b, there, self.word(held), self.word(MARK_ABSENT), "mark"),
+        )
+    }
+
+    fn octet(n: int) -> ptr { avra_llvm_const_int(avra_llvm_int8_type(self.lc), n, 0) }
+
+    fn low_octet(word: ptr) -> ptr { avra_llvm_build_trunc(self.b, word, avra_llvm_int8_type(self.lc), "octet") }
+
+    /// The mark of a value enum's word, owned where `counted` holds the bit of its `tag`.
+    fn counted_octet(tag: ptr, counted: ptr) -> ptr { self.low_octet(self.counted_bit(tag, counted)) }
+
+    /// `v` where `present` says it is there, else no word.
+    fn held_word(present: ptr, v: ptr) -> ptr { self.kept_if(self.widened(self.compared(INT_NE, present, self.word(0))), v) }
+}
+
+/// Whether `i` opens a record.
+fn opens_record(i: Ins, layouts: List<Layout>) -> bool {
+    match i {
+        .CallRt(dst, callee, _) -> callee.starts_with("avra_array_opened") && record_box(layouts[dst.index]),
+        rest -> false,
+    }
+}
+
+/// Whether the row `callee` reads or writes the cells of the box it is handed first.
+fn cell_row(callee: string) -> bool { callee.starts_with("avra_slot_") || callee.starts_with("avra_array_") }

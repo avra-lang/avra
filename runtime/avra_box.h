@@ -12,12 +12,12 @@
 #include <stdint.h>
 
 // A box's KIND decides how it reclaims and clones: 0 a plain
-// allocation, 1 an array, 2 a map, 3 a string, 4 octets, 5 an array that ENDS:
+// allocation, 1 an array, 2 a map, 3 a string, 4 octets, 5 a box of cells that ENDS:
 // its last cell holds the address of the unit its last release runs over it,
-// once, before what it holds is let go; no place clones one. Below
+// once, before what it holds is let go; no place clones one; 6 a box of cells. Below
 // zero it is not counted: STATIC is immortal, DEAD is the guard's mark on a
 // reclaimed box.
-enum { KIND_DEAD = -2, KIND_STATIC = -1, KIND_PLAIN = 0, KIND_ARRAY = 1, KIND_MAP = 2, KIND_STR = 3, KIND_BYTES = 4, KIND_ENDS = 5 };
+enum { KIND_DEAD = -2, KIND_STATIC = -1, KIND_PLAIN = 0, KIND_ARRAY = 1, KIND_MAP = 2, KIND_STR = 3, KIND_BYTES = 4, KIND_ENDS = 5, KIND_CELLS = 6 };
 
 // AN IMMORTAL BOX KEEPS ITS SHAPE. A `once` answer and a static
 // aggregate live for the process, so retain and release must no-op
@@ -47,7 +47,7 @@ typedef struct {
 } Header;
 
 // THE KIND WORD holds three fields in its four bytes, low byte first: the
-// kind (-9..5, signed), the flags, and a 16-bit STAMP. Every reader asks for
+// kind (-10..6, signed), the flags, and a 16-bit STAMP. Every reader asks for
 // exactly its field. A box a site has read is OBSERVED (flag bit 0): the
 // first write to it in a turn stamps it with the turn's number and logs it
 // once, and later writes that turn only compare. A static box carries
@@ -114,6 +114,26 @@ static inline int avra_packed(const AvraArray* a) { return a->marks == 0; }
 // Cell `i`'s mark: zero in a packed list.
 static inline uint8_t avra_mark_at(const AvraArray* a, int64_t i) {
     return a->marks == 0 ? 0 : a->marks[i];
+}
+
+// A BOX OF CELLS, made at its count and never grown: its cells stand at once after the header, a mark each after the last,
+// so a cell is one load at a place known when it is compiled. The header's length is nine octets a cell, and two more where
+// the storage is a frame's (a box of none holds one octet).
+enum { CELLS_FRAMED = 2 };
+
+// A framed box's `site`: its storage is its maker's frame, so its death frees none. Never an address, so no ledger files it.
+#define FRAMED_SITE ((void*)1)
+
+// The box of cells at `p`, as a reader of a list walks it.
+static inline AvraArray avra_cells_seen(const void* p) {
+    int64_t len = ((const Header*)p - 1)->len, n = len / 9;
+    return (AvraArray){ n, n, (int64_t*)p, (uint8_t*)p + n * 8, len % 9 == CELLS_FRAMED ? FRAMED_SITE : 0 };
+}
+
+// The list or the box of cells at `p`, seen alike.
+static inline AvraArray avra_cells_of(const void* p) {
+    int32_t shape = KIND_SHAPE(avra_kind((const Header*)p - 1));
+    return shape == KIND_CELLS || shape == KIND_ENDS ? avra_cells_seen(p) : *(const AvraArray*)p;
 }
 
 // An insertion-ordered map keyed by text, by machine words or by a composite

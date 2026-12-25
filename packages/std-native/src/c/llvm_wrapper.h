@@ -93,13 +93,12 @@ LLVMValueRef avra_llvm_global_text(LLVMModuleRef m, const char* s, int64_t len, 
 LLVMValueRef avra_llvm_build_text(LLVMBuilderRef b, const char* s, int64_t len, const char* name);
 LLVMValueRef avra_llvm_intern_text(LLVMModuleRef m, const char* s, int64_t len);
 LLVMValueRef avra_llvm_build_interned_text(LLVMBuilderRef b, const char* s, int64_t len);
-LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValueRef* cells, LLVMValueRef* given_marks, int n);
+LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValueRef* cells, LLVMValueRef* given_marks, int n, int bare);
 LLVMValueRef avra_llvm_static_map(LLVMModuleRef m, const char* name, LLVMValueRef keys, LLVMValueRef vals, int64_t key_class);
 void avra_llvm_static_declared(LLVMModuleRef m, const char* name);
 void avra_llvm_static_shared(LLVMModuleRef m, const char* name);
 LLVMValueRef avra_llvm_global_payload(LLVMModuleRef m, const char* name);
 LLVMValueRef avra_llvm_frame_storage(LLVMBuilderRef b, LLVMModuleRef m, int64_t n);
-LLVMValueRef avra_llvm_build_framed(LLVMBuilderRef b, LLVMModuleRef m, LLVMValueRef mem, int64_t n);
 void avra_llvm_build_frame_left(LLVMBuilderRef b, LLVMModuleRef m, LLVMValueRef mem);
 LLVMValueRef avra_llvm_once_slot(LLVMModuleRef m, const char* name);
 LLVMValueRef avra_llvm_runtime_byte(LLVMModuleRef m, const char* name);

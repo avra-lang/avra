@@ -1133,7 +1133,8 @@ static LLVMValueRef cell_word32(LLVMContextRef ctx, LLVMValueRef v, int pointer)
     return LLVMConstStructInContext(ctx, (LLVMValueRef[]){ lo, hi }, 2, 0);
 }
 
-LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValueRef* cells, LLVMValueRef* given_marks, int n) {
+// A list's box as data, or where `bare` a box of cells: its cells and their marks behind the header.
+LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValueRef* cells, LLVMValueRef* given_marks, int n, int bare) {
     LLVMContextRef ctx = LLVMGetModuleContext(m);
     LLVMTypeRef i8 = LLVMInt8TypeInContext(ctx);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx);
@@ -1154,6 +1155,13 @@ LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValue
         else words[i] = pointer ? LLVMConstPtrToInt(cells[i], i64) : cells[i];
         marks[i] = given_marks[i];
     }
+    LLVMValueRef laid = LLVMConstArray2(cell_ty, words, (uint64_t)n), marked = LLVMConstArray2(i8, marks, (uint64_t)n);
+    free(words);
+    free(marks);
+    if (bare) {
+        LLVMValueRef parts[3] = { header_const(ctx, KIND_IMMORTAL(KIND_CELLS), (uint32_t)n * 9), laid, marked };
+        return headered_global(m, LLVMConstStructInContext(ctx, parts, 3, 0), name, 0);
+    }
     LLVMTypeRef cells_ty = LLVMArrayType2(cell_ty, (uint64_t)n);
     LLVMTypeRef marks_ty = LLVMArrayType2(i8, (uint64_t)n);
     LLVMTypeRef box_ty = LLVMStructTypeInContext(ctx, (LLVMTypeRef[]){ i64, i64, ptr, ptr, ptr }, 5, 0);
@@ -1173,14 +1181,12 @@ LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValue
     LLVMValueRef fields[4] = {
         header_const(ctx, KIND_IMMORTAL(KIND_ARRAY), box_bytes),
         LLVMConstStructInContext(ctx, box_fields, 5, 0),
-        LLVMConstArray2(cell_ty, words, (uint64_t)n),
-        LLVMConstArray2(i8, marks, (uint64_t)n),
+        laid,
+        marked,
     };
     LLVMSetInitializer(g, LLVMConstStructInContext(ctx, fields, 4, 0));
     LLVMSetLinkage(g, LLVMPrivateLinkage);
     LLVMSetAlignment(g, 16);
-    free(words);
-    free(marks);
     LLVMValueRef offset = LLVMConstInt(i64, 16, 0);
     return LLVMConstInBoundsGEP2(i8, g, &offset, 1);
 }
@@ -1243,7 +1249,7 @@ LLVMValueRef avra_llvm_global_payload(LLVMModuleRef m, const char* name) {
 }
 
 // A FRAMED BOX's STORAGE: room for a sized box of `n` cells in the fn's own frame, at the top of its entry block, laid
-// as runtime/avra_runtime.c's `avra_array_framed` lays it — the header, the AvraArray as the target lays it, the cells,
+// as the runtime's `avra_array_sized` lays one — the header, the AvraArray as the target lays it, the cells,
 // their marks — 16-aligned. Its tag is cleared there, so storage no box was laid in reads as holding none.
 LLVMValueRef avra_llvm_frame_storage(LLVMBuilderRef b, LLVMModuleRef m, int64_t n) {
     LLVMContextRef ctx = LLVMGetModuleContext(m);
@@ -1267,28 +1273,13 @@ LLVMValueRef avra_llvm_frame_storage(LLVMBuilderRef b, LLVMModuleRef m, int64_t 
     return mem;
 }
 
-// The runtime's fn `name`, declared on its first use with the type `ty`.
-static LLVMValueRef framed_fn(LLVMModuleRef m, const char* name, LLVMTypeRef ty) {
-    LLVMValueRef fn = LLVMGetNamedFunction(m, name);
-    if (!fn) fn = LLVMAddFunction(m, name, ty);
-    return fn;
-}
-
-// A framed box made in the storage `mem` of `n` cells: the runtime lays it there and answers its payload.
-LLVMValueRef avra_llvm_build_framed(LLVMBuilderRef b, LLVMModuleRef m, LLVMValueRef mem, int64_t n) {
-    LLVMContextRef ctx = LLVMGetModuleContext(m);
-    LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
-    LLVMTypeRef ty = LLVMFunctionType(ptr, (LLVMTypeRef[]){ ptr, LLVMInt64TypeInContext(ctx) }, 2, 0);
-    LLVMValueRef args[2] = { mem, LLVMConstInt(LLVMInt64TypeInContext(ctx), (unsigned long long)n, 1) };
-    return LLVMBuildCall2(b, ty, framed_fn(m, "avra_array_framed", ty), args, 2, "framed");
-}
-
 // The frame's end, told of the framed storage `mem` it holds: the guard's check that no box there outlives it.
 void avra_llvm_build_frame_left(LLVMBuilderRef b, LLVMModuleRef m, LLVMValueRef mem) {
     LLVMContextRef ctx = LLVMGetModuleContext(m);
     LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
     LLVMTypeRef ty = LLVMFunctionType(LLVMVoidTypeInContext(ctx), (LLVMTypeRef[]){ ptr }, 1, 0);
-    LLVMBuildCall2(b, ty, framed_fn(m, "avra_frame_left", ty), &mem, 1, "");
+    LLVMValueRef fn = LLVMGetNamedFunction(m, "avra_frame_left");
+    LLVMBuildCall2(b, ty, fn ? fn : LLVMAddFunction(m, "avra_frame_left", ty), &mem, 1, "");
 }
 
 // A `once fn`'s OWN SLOT: one raw pointer word, null-initialized,
