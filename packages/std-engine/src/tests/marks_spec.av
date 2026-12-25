@@ -75,6 +75,28 @@ fn row_named(row: string?) -> string { "row ${row ?? "-"}" }
 @Encoded
 type Tally = { words: List<string> }
 
+/// A value of a map and of one part held in two seats.
+@Encoded
+type Basket = { sizes: Map<string, List<int>>, left: Tally, right: Tally }
+
+impl Basket {
+    fn shown() -> string { "${[sized(k, v) for k, v in self.sizes].join(" ")} / ${self.left.words.join("+")} ${self.right.words.join("+")}" }
+}
+
+fn sized(path: string, sizes: List<int>) -> string { "${path} ${sizes.map((n) -> "${n}").join(",")}" }
+
+/// The size of the word at each of `paths`, and the paths, held twice as one.
+@question
+fn basket(paths: List<string>) -> Basket {
+    mut sizes: Map<string, List<int>> = {}
+    for p in paths { sizes.set(p, [word(p).length]) }
+    let all = Tally { words: paths }
+    Basket { sizes: sizes, left: all, right: all }
+}
+
+/// A basket read, and how many answers were read back from the store for it.
+type BasketRead = { basket: Basket, read_back: int }
+
 /// Each word that stood at `path` while it was asked, by what it answered last.
 @question
 fn tally(path: string) -> Tally {
@@ -198,12 +220,65 @@ spec "marks — a live answer stands while the engine holds it" {
     }
 }
 
+/// An engine of its own over a store of its own, which knows every question here before it is asked one.
+fn own_engine() -> Engine { Engine.opened(memory_store(), definitions()) }
+
 spec "marks — an answer worked out here is the value its run returned" {
     then "asked once, a question worked out here reads nothing back" {
         world().set({"n": "pear"})
         let before = answers_read()
         let first = shout("n")
         same("${first} ${answers_read() - before}", "pear! 0")
+    }
+    then "had worked out by its hash alone, and another question after it, it is taken by whoever reads it first" {
+        world().set({"n": "pear", "m": "fig"})
+        ctx engine = own_engine()
+        let before = answers_read()
+        let _ = in_force().asked_hash(shout_question("n"))
+        let other = length_at("m") ?? -1
+        same("${shout("n")} ${other} ${answers_read() - before}", "pear! 3 0")
+    }
+    then "two of one question worked out by their hash, the last is taken and the one before it read back" {
+        world().set({"n": "pear", "m": "fig"})
+        ctx engine = own_engine()
+        let before = answers_read()
+        for path in ["n", "m"] { let _ = in_force().asked_hash(shout_question(path)) }
+        same("${shout("n")} ${shout("m")} ${answers_read() - before}", "pear! fig! 1")
+    }
+    then "a value is the engine's that made it: another over a store of its own works its own out" {
+        world().set({"n": "pear"})
+        ctx engine = own_engine()
+        let _ = in_force().asked_hash(shout_question("n"))
+        let elsewhere = own_engine().answering(() -> shout("n"))
+        let before = answers_read()
+        same("${elsewhere} ${shout("n")} ${answers_read() - before}", "pear! pear! 1")
+    }
+    then "what is handed over is what the store gives, octet for octet: a map in its order, a part two seats share" {
+        world().set({"n": "pear", "m": "fig"})
+        let store = memory_store()
+        let paths = ["n", "m", "b"]
+        let read = () -> {
+            let before = answers_read()
+            BasketRead { basket: basket(paths), read_back: answers_read() - before }
+        }
+        let first = Engine.opened(store, definitions())
+        let _ = first.asked_hash(basket_question(paths))
+        let handed = first.answering(read)
+        let stored = Engine.opened(store, definitions()).answering(read)
+        let alike = handed.basket.saved() == stored.basket.saved()
+        same(
+            "${handed.read_back} ${stored.read_back} ${alike} ${stored.basket.shown()}",
+            "0 1 true n 4 m 3 b 0 / n+m+b n+m+b",
+        )
+    }
+    then "a reader that changes its copy of what it was handed changes nothing the next reads" {
+        world().set({"n": "pear"})
+        ctx engine = own_engine()
+        let _ = in_force().asked_hash(basket_question(["n"]))
+        mut mine = basket(["n"])
+        mine.sizes.set("z", [9])
+        mine.left.words.push("z")
+        same("${mine.shown()} | ${basket(["n"]).shown()}", "n 4 z 9 / n+z n | n 4 / n n")
     }
     then "a least question solved over its cycle answers its settled value, and asked again reads nothing back" {
         let first = "${passes(4)} ${passes(0)}"

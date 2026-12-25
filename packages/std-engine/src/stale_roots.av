@@ -1,28 +1,86 @@
 //! ROOTS NOBODY USES. A machine's store holds a root a form of what is kept, or a compiler that says no form: another
 //! form's is never opened again once its compilers are gone, so none of them clears it. The job of the root in use lets go of each
-//! one beside it that was used last `UNUSED_SECS` ago.
-use @std.engine.store.{EnginePath, used_at}
-use @std.io.{list_dir, removed_tree}
+//! one beside it that was used last `UNUSED_SECS` ago, and `PRESSED_SECS` ago where its disk is short (`kept_for`).
+//! One that does not say when it was used is dated as it is met: a compiler that says nothing takes the date off as it opens it.
+//!
+//! A DATE LETS GO OF NOTHING IN USE. Every open store holds its root's `standing` shared for as long as it is open, whichever
+//! compiler opened it, so a root goes only once that file is held alone, never waited for. It is given a name no compiler opens
+//! first, and its date read again there: one opened meanwhile gets its name back. What a job left half gone wears that name, and
+//! the next one takes it away.
+//!
+//! AND ONLY A STORE GOES: a directory of its own, never a link, that holds the file its opens lock and the segments its records lie in. Whatever else wears a
+//! root's name is neither dated nor moved.
+use @std.engine.store.{EnginePath, marked_used, used_at}
+use @std.io.{is_dir, is_file, link_kind, list_dir, opened_for_append, removed_tree, renamed}
 use @std.path.{file_name, dir_of, joined_path}
 use @std.time.{wall_secs}
 
 /// How long what nobody uses is kept: fourteen days.
 export const UNUSED_SECS: int = 1209600
 
-/// The roots beside the one at `own` that nobody used for `UNUSED_SECS` let go of, and how many went. One that does not say
-/// when it was used stands, as does whatever is no root.
-export fn stale_roots_let_go(own: EnginePath) -> int {
-    let beside = dir_of(own.of)
+/// How long it is kept where the disk is short: a day.
+export const PRESSED_SECS: int = 86400
+
+/// How many octets of its disk stand free, or it is short: two gigabytes.
+export const ROOM_LEAST: int = 2000000000
+
+/// How long what nobody uses is kept on a disk with `room` octets free, less than none where nobody could say.
+export fn kept_for(room: int) -> int { if room >= 0 && room < ROOM_LEAST { PRESSED_SECS } else { UNUSED_SECS } }
+
+/// The file of a root each open store holds shared.
+const STANDING: string = "standing"
+
+/// The directory of a root its records lie in.
+const SEGMENTS: string = "segments"
+
+/// What a root let go of is named by, before its own name, until all of it is gone.
+const GONE: string = "gone-"
+
+/// The roots beside the one at `own` that nobody used for `unused` seconds let go of, and how many went. One that does not say
+/// when it was used is dated now and stands, as does one that is open, and whatever is no root.
+export fn stale_roots_let_go(own: EnginePath, unused: int = UNUSED_SECS) -> int {
+    let at = dir_of(own.of)
+    let names = list_dir(at) catch _ -> []
+    let beside = [joined_path(at, n) for n in names if n != file_name(own.of) && names_a_root(n)]
+        .filter(is_a_store(it))
+    for root in beside { if used_at(root) == null { marked_used(root) } }
     // LICENSED input.clock: how long since a root was used, read only to let go of it
-    let before = wall_secs() - UNUSED_SECS
-    (list_dir(beside) catch _ -> [])
-        .filter(
-            (n) -> n != file_name(own.of) &&
-                names_a_root(n) &&
-                (used_at(joined_path(beside, n)) ?? before) < before,
-        )
-        .filter((n) -> removed_tree(joined_path(beside, n)) is .Ok(_))
-        .length
+    let before = wall_secs() - unused
+    let left = [joined_path(at, n) for n in names if n.starts_with(GONE)]
+    beside.filter((root) -> unused_since(root, before) && let_go(root, before)).length +
+        left.filter((gone) -> held_alone(gone, () -> removed_tree(gone) is .Ok(_))).length
+}
+
+/// Whether the root at `root` says it was last used before `before`.
+fn unused_since(root: string, before: int) -> bool { (used_at(root) ?? before) < before }
+
+/// Whether a store's own root stands at `root`.
+fn is_a_store(root: string) -> bool {
+    (link_kind(root) catch _ -> .Missing) is .Dir &&
+        is_file(joined_path(root, STANDING)) &&
+        is_dir(joined_path(root, SEGMENTS))
+}
+
+/// Whether the root at `root` was let go of: not where a store has it open, nor where one opened it since it was found unused.
+fn let_go(root: string, before: int) -> bool {
+    held_alone(
+        root,
+        () -> {
+            let gone = joined_path(dir_of(root), "${GONE}${file_name(root)}")
+            if renamed(root, gone) is .Err(_) { return false }
+            if unused_since(gone, before) { return removed_tree(gone) is .Ok(_) }
+            let _ = renamed(gone, root) catch _ -> gone
+            false
+        },
+    )
+}
+
+/// What `body` answers while no store has the root at `root` open; false, and `body` never run, where one has.
+fn held_alone(root: string, body: fn() -> bool) -> bool {
+    let standing? = opened_for_append(joined_path(root, STANDING)) catch null else { return false }
+    let answer = (standing.locked() catch _ -> false) && body()
+    let _ = standing.closed() catch _ -> 0
+    answer
 }
 
 /// Whether `name` is one a root is kept under: a form's, a process's own, or a binary's digest.

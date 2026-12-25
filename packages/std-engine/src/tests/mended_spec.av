@@ -46,13 +46,16 @@ fn segment_in(dir: string) -> string { "${dir}/segments/${(list_dir("${dir}/segm
 /// The four octets of `b` at `at`, the lowest first, as a number.
 fn low_word(b: Bytes, at: int) -> int { b.at(at) + b.at(at + 1) * 256 + b.at(at + 2) * 65536 + b.at(at + 3) * 16777216 }
 
+/// How long the head of a record is: a word of its length and its kind, its hash's two.
+const HEAD: int = 24
+
 /// Where each record of the segment `b` starts, and where the last ends.
 fn record_starts(b: Bytes) -> List<int> {
     let starts: Cell<List<int>> = Cell.new([])
     mut at = 0
-    while at + 32 <= b.length && low_word(b, at + 8) != 3 {
+    while at + HEAD <= b.length && b.at(at) % 4 != 3 {
         starts.push(at)
-        at = at + 32 + (low_word(b, at) + 7) / 8 * 8
+        at = at + HEAD + (low_word(b, at) / 4 + 7) / 8 * 8
     }
     starts.get().concat([at])
 }
@@ -98,7 +101,7 @@ spec "a store that lost octets" {
     then "one lost inside a record is worked out again where it no longer decodes, and never ends the process" {
         let segment = whole_run().segment
         let starts = record_starts(segment)
-        let ran = [over_segment(holed(segment, starts[i] + 32 + cut, starts[i + 1])).length for i in 0..starts.length - 1 for cut in [0, 8, 24]]
+        let ran = [over_segment(holed(segment, starts[i] + HEAD + cut, starts[i + 1])).length for i in 0..starts.length - 1 for cut in [0, 8, 24]]
         same("${ran.length == (starts.length - 1) * 3}", "true")
     }
 }
@@ -120,7 +123,7 @@ fn held_after(lo: int, hi: int) -> string {
     )
 }
 
-/// Three blobs, each kept in the store in `dir`: their records start at 0, 40 and 80 of its segment.
+/// Three blobs, each kept in the store in `dir`: their records start at 0, 32 and 64 of its segment.
 fn three_kept(dir: string) -> List<Bytes> {
     let blobs = ["one", "another", "a third one"].map(it.bytes())
     let first = disk_store(EnginePath(dir))
@@ -157,13 +160,13 @@ spec "what a store says of octets it lost" {
     then "a whole store has nothing that is not what it is named by" { same(blobs_after(0, 0), "0 3 3") }
     then "one whose header is lost is not held, so what made it makes it again; one lost past its header is held as it lies" {
         same(
-            "${held_after(40, 45)} / ${held_after(40, 110)} / ${held_after(72, 75)}",
+            "${held_after(32, 37)} / ${held_after(32, 88)} / ${held_after(56, 59)}",
             "2 2 / 1 1 / 3 2",
         )
     }
     then "a header lost, and octets lost after it, are each counted, and kept again they read" {
         same(
-            "${blobs_after(40, 45)} / ${blobs_after(72, 75)} / ${blobs_after(40, 110)}",
+            "${blobs_after(32, 37)} / ${blobs_after(56, 59)} / ${blobs_after(32, 88)}",
             "1 2 3 / 1 2 3 / 2 1 3",
         )
     }

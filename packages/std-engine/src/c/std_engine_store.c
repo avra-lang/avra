@@ -1,7 +1,7 @@
 /* THE DISK STORE's C. A segment is appended by one writer and locked by it while it lives, and cut by nobody else: one
    found unlocked that ends in no whole record is a dead writer's torn tail or a segment still being copied in, which
-   look alike, so what follows its last whole record is stepped over, and read once it is whole. A record is its length,
-   its kind, its hash's two words, then its octets padded to a word (a name's octets are the two words of the hash it
+   look alike, so what follows its last whole record is stepped over, and read once it is whole. A record is a word of its length
+   and its kind, its hash's two words, then its octets padded to a word (a name's octets are the two words of the hash it
    names, then when it was written); a big blob's octets lie in a file of their own and its record holds none. Every
    file is mapped when it is first read, and a mapped file is read where it was mapped even after it is unlinked: a
    segment's map reaches past its end, so it grows in place, and no segment's map is unmapped while the process lives,
@@ -56,16 +56,14 @@ static pid_t own_process;
 static void process_numbered(void) { own_process = getpid(); }
 __attribute__((constructor)) static void processes_numbered(void) { process_numbered(); pthread_atfork(NULL, NULL, process_numbered); }
 
-enum { HEADER = 32, IN_SEGMENT = 0, OWN_FILE = 1, NAMED = 2, SLOTS = 3, NAME = 120 };
+enum { HEADER = 24, IN_SEGMENT = 0, OWN_FILE = 1, NAMED = 2, SLOTS = 3, NAME = 120 };
 
-/* A SEALED SEGMENT ends in its slots: a record of kind SLOTS whose body is one slot a record before it — its hash's two
-   words, where it starts, and when it was written where it is a name, else 0 — then a trailer, the segment's last 32
-   octets: the mark, where the SLOTS record starts, and how many slots it holds. An open reads a sealed segment by its
-   slots, 32 octets a record, never its records; one with no trailer — still written, or torn — is walked record by
-   record. A segment under the mark before this one holds a record's kind for its fourth word, and a name's time is read
-   from its record. */
-enum { SLOT_WORDS = 4, TRAILER = 32 };
-static const int64_t TRAILER_MARK = 0x5454414c53415641, KINDS_MARK = 0x5354414c53415641;
+/* A SEALED SEGMENT ends in its slots: a record of kind SLOTS whose body is one slot a record before it — its hash's low
+   word and where it starts — then a trailer, the segment's last 32 octets: the mark, where the SLOTS record starts, and
+   how many slots it holds. An open reads a sealed segment by its slots, never its records; one with no trailer — still
+   written, or torn — is walked record by record. */
+enum { SLOT_WORDS = 2, TRAILER = 32 };
+static const int64_t TRAILER_MARK = 0x5454414c53415641;
 
 /* How many records no tier covers, or how many segments whose writers are gone, an open reads before it writes them as
    a tier, so the opens after it read none of them. */
@@ -80,14 +78,15 @@ int64_t avra_engine_store_merged(void* p);
 /* How far past its end a segment's map reaches at least, so a segment grows inside the map it was read from. */
 static const int64_t RESERVED = (int64_t)1 << 28;
 
-/* Where a hash lies: `at` is its segment and, in the low 40 bits, its offset there; `written` is when it was written
-   where it is a name, else 0. */
-typedef struct { int64_t high, low, at, written; } Slot;
+/* Where a hash lies, known by its low word: `at` is its segment and, in the low 40 bits, its offset there, a multiple of 8,
+   so its lowest bit says it is a name. The record's own head says the whole hash, and is asked before a record is given. */
+typedef struct { int64_t low, at; } Slot;
 
 #define SLOT_SEGMENT 40
+enum { IS_NAME = 1 };
 static int64_t slot_at(int64_t segment, int64_t offset) { return segment << SLOT_SEGMENT | offset; }
 static int64_t slot_segment(Slot v) { return v.at >> SLOT_SEGMENT; }
-static int64_t slot_offset(Slot v) { return v.at & (((int64_t)1 << SLOT_SEGMENT) - 1); }
+static int64_t slot_offset(Slot v) { return v.at & (((int64_t)1 << SLOT_SEGMENT) - 8); }
 
 typedef struct {
     const char* in;               /* the directory of segments */
@@ -202,7 +201,10 @@ static int appended(Store* s, int64_t high, int64_t low, const uint8_t* b, int64
 
 static int64_t word(const uint8_t* at) { int64_t v; memcpy(&v, at, 8); return v; }
 static int64_t padded(int64_t n) { return (n + 7) & ~(int64_t)7; }
-static int empty(const Slot* v) { return !v->high && !v->low; }
+static int empty(const Slot* v) { return !v->low && !v->at; }
+/* A record's length and its kind, one word. */
+static int64_t record_length(const uint8_t* record) { return word(record) >> 2; }
+static int64_t record_kind(const uint8_t* record) { return word(record) & 3; }
 
 /* The file `file`, made where it is none, opened to be locked and never written through: its descriptor, or -1. */
 static int lock_opened(const char* file) { return open(file, O_RDONLY | O_CREAT | O_CLOEXEC, 0644); }
@@ -219,32 +221,40 @@ static int lock_taken(const char* dir, const char* name, int how) {
 
 static void lock_let_go(int fd) { avra_lock_ended(fd), close(fd); }
 
-/* ── A table: open addressing over a power of two, never more than 7/8 full ── */
+/* ── A table: open addressing, never more than 3/4 full ── */
 
-static void table_put(Table* t, Slot v);
+/* Where a hash of the low word `low` is looked for first among `capacity` slots, and where after the slot `i`. */
+static int64_t slot_first(int64_t low, int64_t capacity) { return (int64_t)((unsigned __int128)(uint64_t)low * (uint64_t)capacity >> 64); }
+static int64_t slot_next(int64_t i, int64_t capacity) { return i + 1 == capacity ? 0 : i + 1; }
+
+static int64_t written_of(const Store* s, Slot v);
 
 static void table_grow(Table* t) {
     Table old = *t;
     t->capacity = t->capacity ? t->capacity * 2 : 1024;
     t->slots = calloc((size_t)t->capacity, sizeof(Slot));
-    t->used = 0;
-    for (int64_t i = 0; i < old.capacity; i++) if (!empty(&old.slots[i])) table_put(t, old.slots[i]);
+    for (int64_t i = 0, j; i < old.capacity; i++) {
+        if (empty(&old.slots[i])) continue;
+        for (j = slot_first(old.slots[i].low, t->capacity); !empty(&t->slots[j]);) j = slot_next(j, t->capacity);
+        t->slots[j] = old.slots[i];
+    }
     free(old.slots);
 }
 
 /* Puts `v`, replacing the slot of its hash where one stands in the same segment or was written before it — never a name by
    one written before it: segments are read in the directory's order, not in the order they were written. What several
-   segments hold has a slot for each, so it is found while any of them stands. */
-static void table_put(Table* t, Slot v) {
-    if ((t->used + 1) * 8 > t->capacity * 7) table_grow(t);
-    int64_t mask = t->capacity - 1;
-    for (int64_t i = v.low & mask;; i = (i + 1) & mask) {
+   segments hold has a slot for each, so it is found while any of them stands. With no store `t` tells of something else by
+   a hash, and what is told last stands. */
+static void table_put(const Store* s, Table* t, Slot v) {
+    if ((t->used + 1) * 4 > t->capacity * 3) table_grow(t);
+    for (int64_t i = slot_first(v.low, t->capacity);; i = slot_next(i, t->capacity)) {
         Slot* at = &t->slots[i];
         t->steps++;
         if (empty(at)) { *at = v; t->used++; return; }
-        if (at->high != v.high || at->low != v.low) continue;
-        if (at->written == v.written && slot_segment(*at) != slot_segment(v)) continue;
-        if (v.written >= at->written) *at = v;
+        if (at->low != v.low) continue;
+        int64_t later = !s || slot_segment(*at) == slot_segment(v) ? v.at - at->at : v.at & at->at & IS_NAME ? written_of(s, v) - written_of(s, *at) : 0;
+        if (s && later == 0 && at->at != v.at) continue;
+        if (!s || later > 0) *at = v;
         return;
     }
 }
@@ -256,26 +266,25 @@ static const Slot* tier_slots(const Tier* t) { return (const Slot*)(tier_covers(
 static int tier_slot(Store* s, const Tier* t, const Slot* at, Slot* out) {
     int64_t i = t->segment[slot_segment(*at)];
     if (i < 0 || s->segments[i].gone) return 0;
-    *out = *at;
-    out->at = slot_at(i, slot_offset(*at));
+    *out = (Slot){ at->low, at->at + ((i - slot_segment(*at)) << SLOT_SEGMENT) };
     return 1;
 }
 
 /* Whether `v` is to be read over `than`: the name written last, and of the same the one whose segment is not to go. */
 static int read_over(const Store* s, Slot v, Slot than) {
-    if (v.written != than.written) return v.written > than.written;
+    int64_t later = v.at & than.at & IS_NAME ? written_of(s, v) - written_of(s, than) : 0;
+    if (later) return later > 0;
     return s->segments[slot_segment(than)].doomed && !s->segments[slot_segment(v)].doomed;
 }
 
-static Slot* table_slot(const Table* t, int64_t high, int64_t low);
+static Slot* table_slot(const Table* t, int64_t low);
 
 /* What the record at `v` is known by among the broken: where it lies, since one hash may have several. */
-static Slot broken_as(Slot v) { return (Slot){ v.at, v.low ^ v.at, v.at, 0 }; }
+static Slot broken_as(Slot v) { return (Slot){ v.low ^ v.at, v.at }; }
 
 /* Whether the record at `v` was found not to be what it is named by. */
 static int slot_broken(const Store* s, Slot v) {
-    Slot b = broken_as(v);
-    return s->broken.used && table_slot(&s->broken, b.high, b.low);
+    return s->broken.used && table_slot(&s->broken, broken_as(v).low);
 }
 
 /* The record at `v` answered no more: each is worked out again, and the first a process meets is said. */
@@ -284,7 +293,7 @@ static void slot_let_go(Store* s, Slot v) {
     if (!s->broken.used)
         fprintf(stderr, "the store at %s lost octets: what `%s` holds at %lld is not what it is named by, so it is worked out again; `avra3 --verify` counts all that was lost\n",
                 s->dir, s->segments[slot_segment(v)].name, (long long)slot_offset(v));
-    table_put(&s->broken, broken_as(v));
+    table_put(NULL, &s->broken, broken_as(v));
 }
 
 /* The slots of this store's table `k` and how many it has room for: its tiers, then the two of its own, the fresh one last. */
@@ -302,22 +311,22 @@ static void scanned_gone(Store* s) {
     s->before = s->fresh = (Table){ 0 };
 }
 
-/* Where (high, low) lies in a segment that stands: 0 where the store holds no such hash. A blob is the same wherever it
+/* Where a hash of the low word `low` lies in a segment that stands: 0 where the store holds no such hash. A blob is the same wherever it
    is found, so the first in a segment that stays is read; a name is the one written last, so every table is asked. */
-static int found(Store* s, int64_t high, int64_t low, Slot* out) {
+static int found(Store* s, int64_t low, Slot* out) {
     int met = 0;
     for (int64_t k = s->tier_count + 1, room; k >= 0; k--) {
         const Tier* t = k < s->tier_count ? &s->tiers[k] : NULL;
         const Slot* slots = slots_of(s, k, &room);
-        for (int64_t i = low & (room - 1); room && !empty(&slots[i]); i = (i + 1) & (room - 1)) {
+        for (int64_t i = slot_first(low, room); room && !empty(&slots[i]); i = slot_next(i, room)) {
             Slot v = slots[i];
-            if (v.high != high || v.low != low) continue;
+            if (v.low != low) continue;
             if (t ? !tier_slot(s, t, &slots[i], &v) : s->segments[slot_segment(v)].gone) continue;
             if (slot_broken(s, v)) continue;
             if (met && !read_over(s, v, *out)) continue;
             *out = v;
             met = 1;
-            if (!v.written && !s->segments[slot_segment(v)].doomed) return 1;
+            if (!(v.at & IS_NAME) && !s->segments[slot_segment(v)].doomed) return 1;
         }
     }
     return met;
@@ -447,7 +456,7 @@ static int record_mapped(Segment* g, int64_t offset) {
     for (int again = 0; again < 2; again++) {
         if (again) segment_mapped(g);
         if (!g->map || offset + HEADER > g->length) continue;
-        int64_t n = word(g->map + offset), kind = word(g->map + offset + 8);
+        int64_t n = record_length(g->map + offset), kind = record_kind(g->map + offset);
         if (kind == OWN_FILE || offset + HEADER + n <= g->length) return 1;
     }
     return 0;
@@ -456,15 +465,16 @@ static int record_mapped(Segment* g, int64_t offset) {
 /* How long the whole record at `at` of `g` is, its header and what of its body the segment holds: 0 where none lies there. */
 static int64_t record_size(const Segment* g, int64_t at) {
     if (!g->map || at + HEADER > g->length) return 0;
-    int64_t n = word(g->map + at), kind = word(g->map + at + 8);
-    if (n < 0 || kind < IN_SEGMENT || kind > SLOTS) return 0;
+    int64_t n = record_length(g->map + at), kind = record_kind(g->map + at);
+    if (n < 0) return 0;
     int64_t size = HEADER + (kind == OWN_FILE ? 0 : padded(n));
     return at + size <= g->length ? size : 0;
 }
 
-/* When the name whose record is at `offset` of `g` was written: its third word. */
-static int64_t written_at(const Segment* g, int64_t offset) {
-    return offset + HEADER + 24 <= g->length ? word(g->map + offset + HEADER + 16) : 0;
+/* When the name at `v` was written: its record's third word. */
+static int64_t written_of(const Store* s, Slot v) {
+    Segment* g = &s->segments[slot_segment(v)];
+    return record_mapped(g, slot_offset(v)) ? word(g->map + slot_offset(v) + HEADER + 16) : 0;
 }
 
 /* A segment read through a window of its octets that only moves on, for the few words wanted of each of many records: no
@@ -483,24 +493,20 @@ static int64_t window_word(Window* w, int64_t offset) {
     return offset + 8 <= w->from + w->length ? word(w->octets + offset - w->from) : 0;
 }
 
-/* Segment `i` read by its slots where it is sealed: each slot of a record not yet scanned into the fresh table, 32
+/* Segment `i` read by its slots where it is sealed: each slot of a record not yet scanned into the fresh table, 16
    octets read a record. 0 where it is not sealed, and is walked instead. */
 static int sealed_read(Store* s, int64_t i) {
     Segment* g = &s->segments[i];
     if (!g->map || g->length < HEADER + TRAILER) return 0;
     const uint8_t* trailer = g->map + g->length - TRAILER;
     int64_t mark = word(trailer), at = word(trailer + 8), count = word(trailer + 16);
-    if ((mark != TRAILER_MARK && mark != KINDS_MARK) || at < 0 || count < 0) return 0;
-    if (at + HEADER + count * SLOT_WORDS * 8 + TRAILER != g->length || word(g->map + at + 8) != SLOTS) return 0;
-    Window names = { .fd = segment_fd(g) };
+    if (mark != TRAILER_MARK || at < 0 || count < 0) return 0;
+    if (at + HEADER + count * SLOT_WORDS * 8 + TRAILER != g->length || record_kind(g->map + at) != SLOTS) return 0;
     for (int64_t k = 0; k < count; k++) {
         const uint8_t* slot = g->map + at + HEADER + k * SLOT_WORDS * 8;
-        int64_t offset = word(slot + 16), written = word(slot + 24);
-        if (offset < g->scanned) continue;
-        if (mark == KINDS_MARK) written = written == NAMED ? window_word(&names, offset + HEADER + 16) : 0;
-        table_put(&s->fresh, (Slot){ word(slot), word(slot + 8), slot_at(i, offset), written });
+        Slot v = { word(slot), slot_at(i, word(slot + 8)) };
+        if (slot_offset(v) >= g->scanned) table_put(s, &s->fresh, v);
     }
-    free(names.octets);
     borrowed_closed(g);
     g->scanned = g->length;
     s->scanned_octets += count * SLOT_WORDS * 8 + TRAILER;
@@ -515,9 +521,8 @@ static void segment_scanned(Store* s, int64_t i) {
     if (g->length <= g->scanned || sealed_read(s, i)) return;
     int64_t at = g->scanned;
     for (int64_t size; (size = record_size(g, at)); at += size) {
-        int64_t kind = word(g->map + at + 8);
-        Slot v = { word(g->map + at + 16), word(g->map + at + 24), slot_at(i, at), kind == NAMED ? written_at(g, at) : 0 };
-        if (kind != SLOTS) table_put(&s->fresh, v);
+        int64_t kind = record_kind(g->map + at);
+        if (kind != SLOTS) table_put(s, &s->fresh, (Slot){ word(g->map + at + 16), slot_at(i, at | (kind == NAMED)) });
     }
     s->scanned_octets += at - g->scanned;
     g->scanned = at;
@@ -601,7 +606,7 @@ static int tier_opened(Store* s, const char* name) {
     TierHead h = *(const TierHead*)m;
     int64_t room = st.st_size - (int64_t)sizeof(TierHead);
     if (h.mark != TIER_MARK || h.covers < 0 || h.covers > room / (int64_t)sizeof(Cover) || h.used < 0 ||
-        h.capacity <= h.used || (h.capacity & (h.capacity - 1)) ||
+        h.capacity <= h.used ||
         room - h.covers * (int64_t)sizeof(Cover) != h.capacity * (int64_t)sizeof(Slot)) {
         munmap(m, (size_t)st.st_size);
         return 0;
@@ -665,12 +670,8 @@ static void segments_covered(Store* s) {
     }
 }
 
-/* The smallest table that holds `n` slots, never fuller than 7/8. */
-static int64_t capacity_for(int64_t n) {
-    int64_t capacity = 1024;
-    while (n * 8 > capacity * 7) capacity *= 2;
-    return capacity;
-}
+/* How large a table of `n` slots is made: never fuller than 3/4. */
+static int64_t capacity_for(int64_t n) { return n * 4 / 3 + 2; }
 
 /* Whether this store scanned more of `g` than the tiers cover, or found its writer gone where they do not say so. */
 static int scanned_past(const Segment* g) {
@@ -781,10 +782,11 @@ static int64_t tier_merged(Store* s, int how) {
         for (int64_t j = 0; j < room; j++) {
             Slot v = slots[j];
             if (empty(&v) || (from && !tier_slot(s, from, &slots[j], &v)) || told[slot_segment(v)] < 0) continue;
-            v.at = slot_at(told[slot_segment(v)], slot_offset(v));
-            table_put(&t, v);
+            table_put(s, &t, v);
         }
     }
+    for (int64_t j = 0; !refused && j < t.capacity; j++)
+        if (!empty(&t.slots[j])) t.slots[j].at += (told[slot_segment(t.slots[j])] - slot_segment(t.slots[j])) << SLOT_SEGMENT;
     s->merge_steps = t.steps;
     s->merge_slots = standing;
     if (!refused) refused = tier_written(s, covers, count, &t) != 0;
@@ -981,7 +983,7 @@ static int slots_written(int fd, const int64_t* slots, int64_t count) {
     struct stat st;
     int64_t body = count * SLOT_WORDS * 8 + TRAILER, kind = SLOTS;
     if (fstat(fd, &st) != 0) return -1;
-    int64_t head[4] = { body, kind, 0, 0 }, trailer[4] = { TRAILER_MARK, st.st_size, count, 0 };
+    int64_t head[3] = { body << 2 | kind, 0, 0 }, trailer[4] = { TRAILER_MARK, st.st_size, count, 0 };
     if (written_whole(fd, head, HEADER) == 0 && written_whole(fd, slots, body - TRAILER) == 0 && written_whole(fd, trailer, TRAILER) == 0) return 0;
     int cut = ftruncate(fd, st.st_size);
     (void)cut;
@@ -1000,7 +1002,7 @@ static void own_sealed(Store* s) {
     int64_t* slots = malloc((size_t)room * SLOT_WORDS * 8);
     if (!slots) return;
     for (int64_t at = 0, size; (size = record_size(g, at)); at += size) {
-        int64_t kind = word(g->map + at + 8);
+        int64_t kind = record_kind(g->map + at);
         if (kind == SLOTS) continue;
         if (count == room) {
             room *= 2;
@@ -1008,11 +1010,8 @@ static void own_sealed(Store* s) {
             if (!grown) { free(slots); return; }
             slots = grown;
         }
-        int64_t* slot = slots + count * SLOT_WORDS;
-        slot[0] = word(g->map + at + 16);
-        slot[1] = word(g->map + at + 24);
-        slot[2] = at;
-        slot[3] = kind == NAMED ? written_at(g, at) : 0;
+        slots[count * SLOT_WORDS] = word(g->map + at + 16);
+        slots[count * SLOT_WORDS + 1] = at | (kind == NAMED);
         count++;
     }
     slots_written(segment_written_fd(g), slots, count);
@@ -1216,18 +1215,17 @@ static void leaving_met(Store* s) {
             int64_t high, low, k;
             if (!*line) continue;
             if (*line == 's' && (k = segment_known(s, line + 2)) >= 0) { s->segments[k].doomed = 1; s->segments[k].left = all[i]; }
-            if (*line != 's' && named_hash(line + 2, &high, &low)) table_put(&s->leaving, (Slot){ high, low, 0, (at += 2) | (*line == 'b') });
+            if (*line != 's' && named_hash(line + 2, &high, &low)) table_put(NULL, &s->leaving, (Slot){ low, (at += 2) | (*line == 'b') });
         }
         free(list);
     }
     free(all);
 }
 
-/* The slot of (high, low) in `t`, or null. */
-static Slot* table_slot(const Table* t, int64_t high, int64_t low) {
-    if (!t->capacity) return NULL;
-    for (int64_t mask = t->capacity - 1, i = low & mask; !empty(&t->slots[i]); i = (i + 1) & mask)
-        if (t->slots[i].high == high && t->slots[i].low == low) return &t->slots[i];
+/* The slot of a hash of the low word `low` in `t`, or null. */
+static Slot* table_slot(const Table* t, int64_t low) {
+    for (int64_t i = slot_first(low, t->capacity); t->capacity && !empty(&t->slots[i]); i = slot_next(i, t->capacity))
+        if (t->slots[i].low == low) return &t->slots[i];
     return NULL;
 }
 
@@ -1237,8 +1235,8 @@ static int files_turn(Store* s) { return lock_taken(s->dir, "leaving/files", LOC
 /* The file of (high, low), which a list before this store's number says leaves, taken up again: said in every such list, so
    the sweep that comes to it lets it stand. */
 static void file_taken_up(Store* s, int64_t high, int64_t low) {
-    Slot* at = table_slot(&s->leaving, high, low);
-    if (!at || !(at->written & 1)) return;
+    Slot* at = table_slot(&s->leaving, low);
+    if (!at || !(at->at & 1)) return;
     char line[40];
     snprintf(line, sizeof line, "r %016llx%016llx\n", (unsigned long long)high, (unsigned long long)low);
     int turn = files_turn(s);
@@ -1247,7 +1245,7 @@ static void file_taken_up(Store* s, int64_t high, int64_t low) {
     for (int64_t i = 0; i < count && all[i] < s->number; i++) if (list_written(s, all[i], line, 35) != 0 && errno != ENOENT) said = 0;
     free(all);
     lock_let_go(turn);
-    if (said) at->written++;
+    if (said) at->at++;
 }
 
 /* Whether `file` is there and `n` octets long: a file cut short is as gone as one that went. */
@@ -1260,8 +1258,8 @@ static int file_whole(const char* file, int64_t n) {
 static int file_stands(Store* s, int64_t high, int64_t low, int64_t n) {
     char file[1100];
     if (!s->sweeping) file_taken_up(s, high, low);
-    const Slot* at = table_slot(&s->leaving, high, low);
-    if (!s->sweeping && at && at->written & 1) return 0;
+    const Slot* at = table_slot(&s->leaving, low);
+    if (!s->sweeping && at && at->at & 1) return 0;
     blob_path(s, high, low, file, sizeof file);
     return file_whole(file, n);
 }
@@ -1269,7 +1267,7 @@ static int file_stands(Store* s, int64_t high, int64_t low, int64_t n) {
 static int appended(Store* s, int64_t high, int64_t low, const uint8_t* b, int64_t n, int64_t kind) {
     int64_t i = own_segment(s);
     if (i < 0) return -1;
-    int64_t head[4] = { n, kind, high, low }, none = 0, held = kind == OWN_FILE ? 0 : n, size = HEADER + padded(held);
+    int64_t head[3] = { n << 2 | kind, high, low }, none = 0, held = kind == OWN_FILE ? 0 : n, size = HEADER + padded(held);
     struct iovec parts[3] = { { head, HEADER }, { (void*)b, (size_t)held }, { &none, (size_t)(size - HEADER - held) } };
     int fd = segment_written_fd(&s->segments[i]);
     int64_t done = writev(fd, parts, 3);
@@ -1279,8 +1277,9 @@ static int appended(Store* s, int64_t high, int64_t low, const uint8_t* b, int64
         (void)cut;
         return -1;
     }
-    table_put(&s->fresh, (Slot){ high, low, slot_at(i, s->end), kind == NAMED ? word(b + 16) : 0 });
+    int64_t at = slot_at(i, s->end | (kind == NAMED));
     s->segments[i].scanned = s->end += size;
+    table_put(s, &s->fresh, (Slot){ low, at });
     s->wrote_octets += kind == OWN_FILE ? HEADER + n : size;
     s->wrote_records++;
     return 0;
@@ -1295,7 +1294,7 @@ static const uint64_t EMPTY_HASH[EMPTY_WORDS] = { 0xa6a1f9f5b94913af, 0x49c9dc36
 /* Whether the header of `record` is one of (high, low): their words, and a length of nothing only of what holds nothing.
    Octets lost read as zeros, from the start of a record on, so these are the words that tell. */
 static int header_means(const uint8_t* record, int64_t high, int64_t low) {
-    return word(record + 16) == high && word(record + 24) == low && (word(record) > 0 || ((uint64_t)high == EMPTY_HASH[0] && (uint64_t)low == EMPTY_HASH[1]));
+    return word(record + 8) == high && word(record + 16) == low && (record_length(record) > 0 || ((uint64_t)high == EMPTY_HASH[0] && (uint64_t)low == EMPTY_HASH[1]));
 }
 
 /* Where the record of (high, low) lies, mapped: 0 where the store holds none to be read. One in a segment that left is
@@ -1303,14 +1302,14 @@ static int header_means(const uint8_t* record, int64_t high, int64_t low) {
    what the sweep that took it wrote. */
 static int record_found(Store* s, int64_t high, int64_t low, Slot* at) {
     for (int again = 0; again < 2;) {
-        if (!found(s, high, low, at)) return 0;
+        if (!found(s, low, at)) return 0;
         Segment* g = &s->segments[slot_segment(*at)];
         if (record_mapped(g, slot_offset(*at))) {
             if (!header_means(g->map + slot_offset(*at), high, low)) { slot_let_go(s, *at); continue; }
             if (!g->left || s->sweeping) return 1;
             const uint8_t* record = g->map + slot_offset(*at);
-            if (appended(s, high, low, record + HEADER, word(record), word(record + 8)) != 0) return 0;
-            return found(s, high, low, at) && record_mapped(&s->segments[slot_segment(*at)], slot_offset(*at));
+            if (appended(s, high, low, record + HEADER, record_length(record), record_kind(record)) != 0) return 0;
+            return found(s, low, at) && record_mapped(&s->segments[slot_segment(*at)], slot_offset(*at));
         }
         if (segment_size(g) >= 0) return 0;
         g->gone = 1;
@@ -1372,9 +1371,9 @@ const void* avra_engine_store_got(void* p, int64_t high, int64_t low) {
     got_apart = 0;
     if (!record_found(s, high, low, &at)) return NULL;
     const uint8_t* record = s->segments[slot_segment(at)].map + slot_offset(at);
-    got_length = word(record);
-    got_kind = word(record + 8);
-    if (word(record + 8) != OWN_FILE) return record + HEADER;
+    got_length = record_length(record);
+    got_kind = record_kind(record);
+    if (got_kind != OWN_FILE) return record + HEADER;
     got_apart = file_stands(s, high, low, got_length);
     return NULL;
 }
@@ -1395,7 +1394,7 @@ int64_t avra_engine_store_contains(void* p, int64_t high, int64_t low) {
     Slot at;
     if (!record_found(s, high, low, &at)) return -1;
     const uint8_t* record = s->segments[slot_segment(at)].map + slot_offset(at);
-    return word(record + 8) != OWN_FILE || file_stands(s, high, low, word(record)) ? 0 : -1;
+    return record_kind(record) != OWN_FILE || file_stands(s, high, low, record_length(record)) ? 0 : -1;
 }
 
 /* (high, low) as a file of its own, named by the hash: written once where its octets lie in a segment, so placing a
@@ -1404,7 +1403,7 @@ int64_t avra_engine_store_placed(void* p, int64_t high, int64_t low) {
     Store* s = p;
     Slot at;
     if (!record_found(s, high, low, &at)) return -1;
-    if (file_stands(s, high, low, word(s->segments[slot_segment(at)].map + slot_offset(at)))) return 0;
+    if (file_stands(s, high, low, record_length(s->segments[slot_segment(at)].map + slot_offset(at)))) return 0;
     const uint8_t* b = avra_engine_store_got(p, high, low);
     if (!b) return -1;
     return blob_written(p, high, low, b, got_length) == 0 ? 0 : -2;
@@ -1470,7 +1469,7 @@ int64_t avra_engine_store_name(void* p, int64_t high, int64_t low, int64_t named
     clock_gettime(CLOCK_REALTIME, &now);
     int64_t written = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
     Slot was;
-    if (found(p, high, low, &was) && was.written >= written) written = was.written + 1;
+    if (found(p, low, &was) && written_of(p, was) >= written) written = written_of(p, was) + 1;
     int64_t body[3] = { named_high, named_low, written };
     return appended(p, high, low, (const uint8_t*)body, 24, NAMED);
 }
@@ -1528,10 +1527,10 @@ int64_t avra_engine_store_drained(void* p) {
     return !held;
 }
 
-/* Whether no record this store knows of (high, low) stands. */
-static int unrecorded(Store* s, int64_t high, int64_t low) {
+/* Whether no record this store knows of a hash of the low word `low` stands. */
+static int unrecorded(Store* s, int64_t low) {
     Slot at;
-    return !found(s, high, low, &at);
+    return !found(s, low, &at);
 }
 
 /* ── The sweep ── */
@@ -1608,10 +1607,10 @@ void avra_engine_store_sweeping(void* p, int64_t spare, int64_t copy_most) {
 int64_t avra_engine_store_kept_anew(void* p, int64_t high, int64_t low) {
     Store* s = p;
     Slot at;
-    if (!found(s, high, low, &at)) {
+    if (!found(s, low, &at)) {
         s->absent++;
-        if (s->looked) table_put(&s->missing, (Slot){ high, low, 0, 0 });
-        else if (!table_slot(&s->missing, high, low)) s->unknown = 1;
+        if (s->looked) table_put(NULL, &s->missing, (Slot){ low, 1 });
+        else if (!table_slot(&s->missing, low)) s->unknown = 1;
         return -1;
     }
     if (s->live_count == s->live_room) {
@@ -1633,13 +1632,13 @@ int64_t avra_engine_store_absent(void* p) { return ((Store*)p)->absent; }
 int64_t avra_engine_store_looked(void* p) { return ((Store*)p)->looked; }
 
 /* Whether a record of (high, low) stands. */
-int64_t avra_engine_store_recorded(void* p, int64_t high, int64_t low) { return !unrecorded(p, high, low); }
+int64_t avra_engine_store_recorded(void* p, int64_t high, int64_t low) { return !unrecorded(p, low); }
 
 /* Whether (high, low) is known to lie nowhere: no record of it with the index just read again, now or earlier in this
    sweep. */
 int64_t avra_engine_store_gone(void* p, int64_t high, int64_t low) {
     Store* s = p;
-    return unrecorded(s, high, low) && (s->looked || table_slot(&s->missing, high, low));
+    return unrecorded(s, low) && (s->looked || table_slot(&s->missing, low));
 }
 
 /* What is kept put in the order it lies in, each once. */
@@ -1671,23 +1670,23 @@ static int records_gone_over(Store* s, int64_t i, int (*each)(void*, Slot, int64
     int64_t length = w.fd < 0 ? -1 : segment_size(g);
     int r = length < 0 ? -1 : 0;
     int64_t mark = length < HEADER + TRAILER ? 0 : window_word(&w, length - TRAILER), at = 0, count = 0;
-    if (mark == TRAILER_MARK || mark == KINDS_MARK) {
+    if (mark == TRAILER_MARK) {
         at = window_word(&w, length - TRAILER + 8);
         count = window_word(&w, length - TRAILER + 16);
     }
-    int sealed = count > 0 && at >= 0 && at + HEADER + count * SLOT_WORDS * 8 + TRAILER == length && window_word(&w, at + 8) == SLOTS;
+    int sealed = count > 0 && at >= 0 && at + HEADER + count * SLOT_WORDS * 8 + TRAILER == length && (window_word(&w, at) & 3) == SLOTS;
     for (int64_t k = 0; r == 0 && sealed && k < count; k++) {
         int64_t slot = at + HEADER + k * SLOT_WORDS * 8;
-        Slot v = { window_word(&w, slot), window_word(&w, slot + 8), window_word(&w, slot + 16), 0 };
-        int64_t next = k + 1 < count ? window_word(&w, slot + SLOT_WORDS * 8 + 16) : at;
-        r = each(with, (Slot){ v.high, v.low, slot_at(i, v.at), 0 }, next - v.at);
+        Slot v = { window_word(&w, slot), slot_at(i, window_word(&w, slot + 8)) };
+        int64_t next = k + 1 < count ? window_word(&w, slot + SLOT_WORDS * 8 + 8) & -8 : at;
+        r = each(with, v, next - slot_offset(v));
     }
     for (int64_t from = 0, size; r == 0 && !sealed && from + HEADER <= length; from += size) {
-        int64_t n = window_word(&w, from), kind = window_word(&w, from + 8);
-        if (n < 0 || kind < IN_SEGMENT || kind > SLOTS) break;
+        int64_t n = window_word(&w, from) >> 2, kind = window_word(&w, from) & 3;
+        if (n < 0) break;
         size = HEADER + (kind == OWN_FILE ? 0 : padded(n));
         if (from + size > length) break;
-        if (kind != SLOTS) r = each(with, (Slot){ window_word(&w, from + 16), window_word(&w, from + 24), slot_at(i, from), 0 }, size);
+        if (kind != SLOTS) r = each(with, (Slot){ window_word(&w, from + 16), slot_at(i, from | (kind == NAMED)) }, size);
     }
     free(w.octets);
     segment_fd_closed(g);
@@ -1702,7 +1701,7 @@ static int record_counted(void* with, Slot v, int64_t size) {
     Count* c = with;
     while (c->at < c->s->live_count && c->s->live[c->at] < v.at) c->at++;
     int live = c->at < c->s->live_count && c->s->live[c->at] == v.at;
-    const Slot* file = live ? NULL : table_slot(c->files, v.high, v.low);
+    const Slot* file = live ? NULL : table_slot(c->files, v.low);
     if (live) { c->live += size; c->kept++; } else { c->gone++; c->dead += size + (file ? file->at : 0); }
     return 0;
 }
@@ -1731,8 +1730,8 @@ static void files_told(Store* s, Table* files) {
         Slot at;
         if (!named_hash(e->d_name, &high, &low)) continue;
         snprintf(file, sizeof file, "%s/%s", blobs, e->d_name);
-        table_put(files, (Slot){ high, low, stat(file, &st) == 0 ? st.st_size : 0, 0 });
-        if (found(s, high, low, &at)) {
+        table_put(NULL, files, (Slot){ low, stat(file, &st) == 0 ? st.st_size : 0 });
+        if (found(s, low, &at)) {
             int64_t k = live_from(s, at.at);
             if (k < s->live_count && s->live[k] == at.at) continue;
         }
@@ -1800,9 +1799,8 @@ static int run_written(Copy* c) {
     }
     for (int64_t to = c->length - c->run; c->checked < c->count; c->checked++) {
         const int64_t* slot = c->slots + c->checked * SLOT_WORDS;
-        const uint8_t* record = c->octets + (slot[2] - to);
-        if (word(record + 16) != slot[0] || word(record + 24) != slot[1]) { c->unread = 1; return -1; }
-        if (word(record + 8) == NAMED) c->slots[c->checked * SLOT_WORDS + 3] = word(record + HEADER + 16);
+        const uint8_t* record = c->octets + ((slot[1] & -8) - to);
+        if (word(record + 16) != slot[0] || (record_kind(record) == NAMED) != (slot[1] & IS_NAME)) { c->unread = 1; return -1; }
     }
     int r = written_whole(segment_written_fd(&c->s->segments[c->to]), c->octets, c->run);
     c->run = 0;
@@ -1827,7 +1825,7 @@ static int record_copied(void* with, Slot v, int64_t size) {
         c->slots = grown;
     }
     if (!c->run) c->start = offset;
-    memcpy(c->slots + c->count++ * SLOT_WORDS, (int64_t[]){ v.high, v.low, c->length, 0 }, SLOT_WORDS * 8);
+    memcpy(c->slots + c->count++ * SLOT_WORDS, (int64_t[]){ v.low, c->length | (v.at & IS_NAME) }, SLOT_WORDS * 8);
     c->run += size;
     c->length += size;
     return 0;
@@ -1872,7 +1870,7 @@ static int64_t written_again(Store* s, const Leaves* all, int64_t n) {
     segment_fd_closed(g);
     for (int64_t k = 0; r == 0 && k < c.count; k++) {
         const int64_t* slot = c.slots + k * SLOT_WORDS;
-        table_put(&s->fresh, (Slot){ slot[0], slot[1], slot_at(c.to, slot[2]), slot[3] });
+        table_put(s, &s->fresh, (Slot){ slot[0], slot_at(c.to, slot[1]) });
     }
     g->own = 0;
     g->settled = 1;
@@ -1926,7 +1924,7 @@ static int64_t files_left(Store* s) {
         int64_t high, low;
         Slot at;
         if (!named_hash(s->going[k], &high, &low)) continue;
-        if (found(s, high, low, &at) && !s->segments[slot_segment(at)].left) {
+        if (found(s, low, &at) && !s->segments[slot_segment(at)].left) {
             if (waits != k) memcpy(s->going[waits], s->going[k], 33);
             waits++;
             continue;
@@ -1944,24 +1942,23 @@ static int64_t files_left(Store* s) {
    segment that stays is of. A build takes one up under the lock held here. */
 static void files_gone(Store* s, int64_t n) {
     int turn = files_turn(s);
-    int64_t length, at = 0;
+    int64_t length, high, low;
     char* list = turn < 0 ? NULL : list_read(s, n, &length);
     Table said = { 0 };
     for (char *line = list, *end; line && (end = strchr(line, '\n')); line = end + 1) {
-        int64_t high, low;
         *end = 0;
-        if ((*line == 'b' || *line == 'r') && named_hash(line + 2, &high, &low)) table_put(&said, (Slot){ high, low, 0, (at += 2) | (*line == 'b') });
+        if ((*line == 'b' || *line == 'r') && named_hash(line + 2, &high, &low)) table_put(NULL, &said, (Slot){ low, (line - list) << 1 | (*line == 'b') });
     }
     for (int64_t i = 0; i < said.capacity; i++) {
         const Slot* v = &said.slots[i];
         Slot stands;
         char file[1100];
-        if (empty(v) || !(v->written & 1)) continue;
-        if (found(s, v->high, v->low, &stands)) {
+        if (!(v->at & 1) || !named_hash(list + (v->at >> 1) + 2, &high, &low)) continue;
+        if (found(s, low, &stands)) {
             int64_t k = live_from(s, stands.at);
             if (!s->segments[slot_segment(stands)].doomed || (k < s->live_count && s->live[k] == stands.at)) continue;
         }
-        blob_path(s, v->high, v->low, file, sizeof file);
+        blob_path(s, high, low, file, sizeof file);
         s->swept += unlink(file) == 0;
     }
     free(said.slots);
@@ -2164,7 +2161,7 @@ int64_t avra_engine_store_files_stray(void* p) {
     if (!d) return 0;
     int64_t stray = 0, high, low;
     struct dirent* e;
-    while ((e = readdir(d))) stray += named_hash(e->d_name, &high, &low) && unrecorded(s, high, low);
+    while ((e = readdir(d))) stray += named_hash(e->d_name, &high, &low) && unrecorded(s, low);
     closedir(d);
     return stray;
 }
@@ -2191,15 +2188,15 @@ int64_t avra_engine_store_files_lost(void* p, int64_t kept) {
         Segment* g = &s->segments[i];
         segment_mapped(g);
         for (int64_t at = 0, size; !g->gone && (size = record_size(g, at)); at += size) {
-            int64_t high = word(g->map + at + 16), low = word(g->map + at + 24), told = seen.used;
-            if (word(g->map + at + 8) != OWN_FILE) continue;
+            int64_t high = word(g->map + at + 8), low = word(g->map + at + 16), told = seen.used;
+            if (record_kind(g->map + at) != OWN_FILE) continue;
             int64_t k = kept ? live_from(s, slot_at(i, at)) : 0;
             if (kept && (k == s->live_count || s->live[k] != slot_at(i, at))) continue;
-            table_put(&seen, (Slot){ high, low, 0, 0 });
+            table_put(NULL, &seen, (Slot){ low, 1 });
             if (seen.used == told) continue;
             char file[1100];
             blob_path(s, high, low, file, sizeof file);
-            lost += !file_whole(file, word(g->map + at));
+            lost += !file_whole(file, record_length(g->map + at));
         }
     }
     free(seen.slots);
@@ -2333,7 +2330,7 @@ void avra_engine_store_leases_kept(void* p) {
     Store* s = p;
     s->live_count = s->counted = s->absent = s->unknown = 0;
     for (int64_t i = avra_engine_store_leases(p) - 1; i >= 0; i--)
-        if (!unrecorded(s, s->leased[i * 2], s->leased[i * 2 + 1])) avra_engine_store_kept_anew(s, s->leased[i * 2], s->leased[i * 2 + 1]);
+        if (!unrecorded(s, s->leased[i * 2 + 1])) avra_engine_store_kept_anew(s, s->leased[i * 2], s->leased[i * 2 + 1]);
 }
 
 /* A MEMORY STORE'S FILES: a directory of its own under the machine's temporary directory, its `owner.lock` locked while

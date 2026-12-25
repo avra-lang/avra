@@ -20,7 +20,14 @@ use @std.engine.store.{
     used_at,
 }
 use @std.engine.placed.{machine_store_dir}
-use @std.engine.stale_roots.{stale_roots_let_go}
+use @std.engine.stale_roots.{
+    PRESSED_SECS,
+    ROOM_LEAST,
+    UNUSED_SECS,
+    kept_for,
+    let_go,
+    stale_roots_let_go,
+}
 use @std.io.{
     append_bytes,
     exists,
@@ -283,7 +290,7 @@ spec "store — blobs by their hash" {
                         "some stood": counts.any(it > 0),
                         "never many": counts.all(it <= 4),
                         "all found": (0..80).all((n) -> holds(last, record_of("store ${n}", 39))),
-                        "little read again": last.scanned() < 32 * 41 * 33,
+                        "little read again": last.scanned() < 16 * 41 * 33,
                     },
                 )
             },
@@ -350,7 +357,7 @@ spec "store — blobs by their hash" {
             },
         )
     }
-    then "disk: a segment sealed at its close is read by its slots, 32 octets a record; one still written is walked" {
+    then "disk: a segment sealed at its close is read by its slots, 16 octets a record; one still written is walked" {
         in_dir(
             "sealed",
             (dir) -> {
@@ -361,7 +368,7 @@ spec "store — blobs by their hash" {
                 let read = disk_store(dir)
                 same(
                     "${walked > 800000} ${read.scanned()} ${holds(read, octets(4100))}",
-                    "true 6432 true",
+                    "true 3232 true",
                 )
             },
         )
@@ -1425,7 +1432,7 @@ spec "store — what a sweep writes again" {
                 let keep = recorded("kept", 1000)
                 let came = swept_whole(dir, keep)
                 same(
-                    "${came} ${before > 640000} ${index_octets(dir) * 4 < before} ${found_in(dir, keep)}",
+                    "${came} ${before > 320000} ${index_octets(dir) * 4 < before} ${found_in(dir, keep)}",
                     "done 0 true true 1000",
                 )
             },
@@ -1530,19 +1537,30 @@ spec "store — the root a compiler reads" {
     }
 }
 
-/// Roots laid beside one another in `dir`, each said to be used last `days` ago, or saying nothing where that is none.
+/// Roots laid beside one another in `dir`, each a store kept in and closed, said to be used last `days` ago, or saying nothing
+/// where that is none.
 fn roots_laid(dir: string, roots: Map<string, int?>) {
     for name, days in roots {
-        write_file("${dir}/${name}/blobs/a", "kept")
-        write_file(
-            "${dir}/${name}/used",
-            if days == null { "" } else { "${wall_secs() - days! * 86400}" },
-        )
+        let s = disk_store(EnginePath("${dir}/${name}"))
+        s.kept("kept".bytes())
+        s.closed()
+        said_used("${dir}/${name}", days)
     }
 }
 
+/// The root at `root` said to be used last `days` ago, or saying nothing where that is none.
+fn said_used(root: string, days: int?) {
+    write_file("${root}/used", if days == null { "" } else { "${wall_secs() - days! * 86400}" })
+}
+
+/// What stands in `dir`, by name.
+fn stands_in(dir: string) -> string { must(list_dir(dir)).join(" ") }
+
+/// Which of `names` stand in `dir`.
+fn standing_of(dir: string, names: List<string>) -> string { names.filter((n) -> exists("${dir}/${n}")).join(" ") }
+
 spec "the roots beside a store's own" {
-    then "are let go of once nobody used them for fourteen days; the store's own, one that says nothing and what is no root stand" {
+    then "are let go of once nobody used them for fourteen days; the store's own, one that says nothing and what is no root stand, and that one is dated" {
         let dir = "${case_dir()}/roots"
         let roots: Map<string, int?> = {
             "noted-own": 20,
@@ -1556,9 +1574,86 @@ spec "the roots beside a store's own" {
         roots_laid(dir, roots)
         let went = stale_roots_let_go(EnginePath("${dir}/noted-own"))
         same(
-            "${went} ${roots.keys().filter((n) -> exists("${dir}/${n}")).join(" ")}",
-            "3 noted-own noted-new noted-silent builds",
+            "${went} ${roots.keys().filter((n) -> exists("${dir}/${n}")).join(" ")} ${wall_secs() - (used_at("${dir}/noted-silent") ?? 0) < 600}",
+            "3 noted-own noted-new noted-silent builds true",
         )
+    }
+    then "are kept for fourteen days, and for one where the disk is short" {
+        same(
+            "${[0, ROOM_LEAST - 1, ROOM_LEAST, -1].map("${kept_for(it) == PRESSED_SECS}").join(" ")} ${kept_for(ROOM_LEAST) == UNUSED_SECS}",
+            "true true false false true",
+        )
+    }
+    then "are let go of after a day where the disk is short, and one used since stands" {
+        let dir = "${case_dir()}/pressed"
+        let roots: Map<string, int?> = {
+            "noted-own": 20,
+            "noted-before": 2,
+            "noted-lane": 0,
+            "noted-silent": null,
+            "builds": 20,
+        }
+        roots_laid(dir, roots)
+        let went = stale_roots_let_go(EnginePath("${dir}/noted-own"), PRESSED_SECS)
+        same(
+            "${went} ${roots.keys().filter((n) -> exists("${dir}/${n}")).join(" ")}",
+            "1 noted-own noted-lane noted-silent builds",
+        )
+    }
+    then "stand while a store has them open, whatever their date says, and go once it closed" {
+        let dir = "${case_dir()}/open"
+        roots_laid(dir, {"noted-own": 0, "noted-open": 40, "noted-shut": 40})
+        let s = disk_store(EnginePath("${dir}/noted-open"))
+        s.kept("kept while a job ran".bytes())
+        said_used("${dir}/noted-open", 40)
+        let own = EnginePath("${dir}/noted-own")
+        let went = [stale_roots_let_go(own), stale_roots_let_go(own, PRESSED_SECS)]
+        let reads = holds(s, "kept while a job ran".bytes())
+        s.closed()
+        let stood = stands_in(dir)
+        same(
+            "${went.map("${it}").join(" ")} | ${stood} | ${reads} | ${stale_roots_let_go(own)} ${stands_in(dir)}",
+            "1 0 | noted-open noted-own | true | 1 noted-own",
+        )
+    }
+    then "are stores and nothing else: a folder of a root's name, a store short of a part and a link to one stand as they were" {
+        let dir = "${case_dir()}/strange"
+        let names = ["noted-folder", "noted-short", "noted-link"]
+        roots_laid(dir, {"noted-own": 0, "noted-short": 40})
+        roots_laid("${dir}/elsewhere", {"root": 40})
+        must(removed_tree("${dir}/noted-short/segments"))
+        write_file("${dir}/noted-folder/blobs/a", "somebody's own")
+        let linked = match tool("ln") {
+            .Ok(ln) -> cmd(ln, ["-s", "${dir}/elsewhere/root", "${dir}/noted-link"]).outcome() is .Ok,
+            .Err(_) -> false,
+        }
+        let went = stale_roots_let_go(EnginePath("${dir}/noted-own"))
+        same(
+            "${linked} ${went} ${standing_of(dir, names)} ${exists("${dir}/noted-folder/used")} ${exists("${dir}/elsewhere/root/blobs")}",
+            "true 0 noted-folder noted-short noted-link false true",
+        )
+    }
+    then "found unused and opened before they went have their name back" {
+        let dir = "${case_dir()}/met"
+        roots_laid(dir, {"noted-met": 0, "noted-silent": null, "noted-old": 2})
+        let before = wall_secs() - PRESSED_SECS
+        let went = ["noted-met", "noted-silent", "noted-old"].map(
+            (n) -> let_go("${dir}/${n}", before),
+        )
+        same(
+            "${went.map("${it}").join(" ")} | ${stands_in(dir)}",
+            "false false true | noted-met noted-silent",
+        )
+    }
+    then "a job left half gone are taken away by the next one, unless a store has them open" {
+        let dir = "${case_dir()}/left"
+        roots_laid(dir, {"noted-own": 0, "gone-noted-a": 40, "gone-noted-b": 40})
+        must(removed_tree("${dir}/gone-noted-a/blobs"))
+        must(remove("${dir}/gone-noted-a/standing"))
+        let s = disk_store(EnginePath("${dir}/gone-noted-b"))
+        let went = stale_roots_let_go(EnginePath("${dir}/noted-own"))
+        s.closed()
+        same("${went} ${stands_in(dir)}", "1 gone-noted-b noted-own")
     }
     then "say when they were last used" {
         let at = machine_store("probe-used-${this_process()}-${now_ms()}").of
