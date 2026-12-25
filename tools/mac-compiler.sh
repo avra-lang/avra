@@ -26,6 +26,8 @@ stands=$main/packages/avra3/build/avra3 kept=$main/packages/avra3/build/avra3.ma
 clients=$store/wisp2-build
 # How much disk is left free, in MB, and how many are laid by hand before one lays itself.
 FREE_MB=1536 BY_HAND=2 LANES_AT_WORK_H=12
+# How many seconds a program is asked of the runners again while none has room, and how many lie between two askings. Nobody waits for it.
+ASKS_S=${WISP2_ASKS_S:-1800} BETWEEN_S=${WISP2_BETWEEN_S:-20}
 scratch=$(mktemp -d) && trap 'rm -rf "$scratch"' EXIT
 
 roomy() {
@@ -70,14 +72,29 @@ not a number: x|fn read(s: string) -> Result<int, string> { if s == "1" { 1 } el
 PROGRAMS
 }
 
+# The compiler's sources in the tree given, as one word.
+sources_in() (cd "$1" && git ls-files -s | sh tools/compiler-sources.sh filter-git . | git hash-object --stdin)
+
+# `tools/wisp2-client.sh` by the words given, begun again while no runner takes it up and no later landing has another compiler made.
+asked() {
+    till=$(($(date +%s) + ASKS_S))
+    while :; do
+        sh tools/wisp2-client.sh "$@"
+        ended=$?
+        [ "$ended" = 69 ] && [ "$(date +%s)" -lt "$till" ] || return "$ended"
+        [ "$(sources_in "$main")" = "$sources" ] || { said "a later landing has its own made"; return "$ended"; }
+        sleep "$BETWEEN_S"
+    done
+}
+
 made() {
     commit=$(git rev-parse HEAD) || stop "this is no tree of a commit"
-    sources=$(git ls-files -s | sh tools/compiler-sources.sh filter-git . | git hash-object --stdin) || stop "its sources cannot be read"
+    sources=$(sources_in .) || stop "its sources cannot be read"
     if grep -q " $sources " "$kept" 2>/dev/null; then said "it is of these sources already, or was taken back"; exit 0; fi
     if [ "$(cut -d' ' -f2 "$next/made-by" 2>/dev/null)" != "$sources" ]; then
         roomy
         at=$scratch/made; mkdir "$at"
-        sh tools/wisp2-client.sh compiler "$store" "$at" "$commit" $(sh tools/compiler-sources.sh roots .) packages/std-link/src/start tools/compiler-sources.sh || exit 1
+        asked compiler "$store" "$at" "$commit" $(sh tools/compiler-sources.sh roots .) packages/std-link/src/start tools/compiler-sources.sh || exit 1
         tried "$at/avra3" || stop "it does not build here what it is to"
         printf '%s %s %s %s\n' "$commit" "$sources" "$(sum_of "$at/avra3")" "$(cat "$at/made-by")" >"$at/line" && mv "$at/line" "$at/made-by"
         rm -rf "$next" && mkdir -p "${next%/*}" && copied "$at/avra3" "$scratch/avra3" && mkdir "$next" && mv "$scratch/avra3" "$next/avra3" && mv "$at/made-by" "$next/made-by" || stop "it could not be put beside the one that stands"
@@ -92,7 +109,7 @@ clients_ready() {
     key=$(key_by "$main" "$next/avra3") && [ ${#key} = 40 ] || stop "the main checkout's shim names no client for it"
     if ! client_of "$key"; then
         mkdir -p "$clients" "$scratch/client"
-        (cd "$main" && by=$next/avra3 && . "$scratch/shim" && sh tools/wisp2-client.sh laid "$store" "$scratch/client" $(source_paths)) && client_put "$scratch/client" "$key" || stop "its client was not made"
+        (cd "$main" && by=$next/avra3 && . "$scratch/shim" && asked laid "$store" "$scratch/client" $(source_paths)) && client_put "$scratch/client" "$key" || stop "its client was not made"
     fi
     git -C "$main" worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r t; do
         [ -f "$t/wisp2" ] && [ ! -x "$t/packages/avra3/build/avra3" ] || continue

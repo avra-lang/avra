@@ -8,6 +8,9 @@
 //!                                                a package's specs and program tests, dealt to the runners that hold the trunk's
 //!                                                answers, as many as pay for themselves and no more than n, or run by this machine;
 //!                                                a file that counts no case did not run, and is never green
+//!     wisp2 remote test <task> <package> <file>... a near run: those files alone, by the trunk's compiler, which knows the library
+//!                                                already; what asks for the tree's own goes on by it, and the verdict says which
+//!                                                judged. A file is named by a part of its path; --own-compiler has all of them by it
 //!     wisp2 remote wait <run-id|log>             block on a run that left the terminal, and print only its verdict
 //!     wisp2 remote cancel [<run-id|log>]         that run stopped, or all this lane runs where none is named, and which they were
 //!     wisp2 remote list                          the runners that stand, who runs on each and what is free
@@ -37,6 +40,7 @@ use @std.text.{pad_right, parse_int}
 use @std.time.{now_ns, secs}
 use commands.children.{room_for}
 use commands.steps.{printed, tenths, told, tree_root}
+use remote.by_trunk.{NearRan}
 use remote.asked.{LISTED_WITHIN, RemoteAsked, lane_ended, status_of}
 use remote.github.{RemoteName, RemoteStanding}
 use remote.copies.{copies_root, copies_told, stale_now}
@@ -383,11 +387,18 @@ fn tested(
         if verbose { println("  ✗ ${why}\n") }
         return CmdEnd { status: 1, message: test_report(package, 1, NO_RUNS, [], wake_log(), why) }
     }
+    let named = errand.words.drop(1)
+    let round = (if named.is_empty() { .Ok(round) } else { round.named(named) }) catch why -> {
+        if verbose { println("  ✗ ${why}\n") }
+        return CmdEnd { status: 1, message: test_report(package, 1, NO_RUNS, [], wake_log(), why) }
+    }
     let round = round with { beside: beside, verbose: verbose, fixed_point: fixed_point, follow: follow }
-    let verdict = rounds_ran(round, count, own)
+    let near = if named.is_empty() || own || count == null { NearRan { verdict: rounds_ran(round, count, own), by: "" } } else { round.ran_near(count!) }
+    let verdict = near.verdict
     let done = round.done.get()
     let status = test_status(verdict, done)
     if verbose {
+        if !near.by.is_empty() { println("\n  ${near.by}") }
         match verdict {
             .Ok(said) -> println("\n  ${said}  ${tenths(now_ns() - began)}\n"),
             .Err(why) -> println("  ✗ ${why}\n"),
@@ -404,7 +415,11 @@ fn tested(
                 red_files(done),
                 round.log_path(),
                 follow.noted(
-                    [failure_note(verdict), if done.is_empty() { "" } else { round.spent() }]
+                    [
+                        near.by,
+                        failure_note(verdict),
+                        if done.is_empty() { "" } else { round.spent() },
+                    ]
                         .filter(!it.is_empty())
                         .join(" · "),
                 ),

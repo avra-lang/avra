@@ -15,11 +15,13 @@ PARTS=client-parts.tar.gz TASK=avra-35ol.343.3
 # before this one has as long, and what it is made in.
 ANSWERS_S=${WISP2_ANSWERS_S:-12} TAKEN_UP_S=${WISP2_TAKEN_UP_S:-150}
 TURN_S=$((TAKEN_UP_S + 750))
+# It ends by 75 where none was made, and by UNTAKEN where that is for want of a runner alone, so asking again later is worth it.
+UNTAKEN=69 ends=75
 
 refused() {
-    if [ -n "$commit" ]; then printf 'no compiler was made for this Mac: %s\n' "$1" >&2; exit 75; fi
+    if [ -n "$commit" ]; then printf 'no compiler was made for this Mac: %s\n' "$1" >&2; exit "$ends"; fi
     printf 'wisp2: no client stands for these sources, and a Mac builds none: %s. Ask again, or build it here by WISP2_BUILD_HERE=1, which takes about 1 GB.\n' "$1" >&2
-    exit 75
+    exit "$ends"
 }
 
 # What the file $1 says last.
@@ -66,7 +68,7 @@ asked() { # <store> <folder> <path ...>
     sent "$@" || refused "its sources could not be laid in $maker"
     own=$maker/.git
     said_by "$ANSWERS_S" '' remote list >"$own/said" 2>&1
-    grep -q 'GB memory' "$own/said" || refused "no runner answers"
+    grep -q 'GB memory' "$own/said" || { ends=$UNTAKEN; refused "no runner answers"; }
     said_by "$TAKEN_UP_S" "$maker/build/remote/runs" remote run "$TASK" "sh tools/wisp2-client.sh parts $(uname -m)${commit:+ $commit}" >"$own/said" 2>&1 && [ -f "$maker/$PARTS" ] || refused "no runner made it ($(why_not))"
     mkdir "$own/parts" && tar xzf "$maker/$PARTS" -C "$own/parts" || refused "what the runner made could not be read"
     sh "$own/parts/link.sh" "$maker" "$own/parts" "$out/$named" >"$own/said" 2>&1 || refused "it did not link ($(last_of "$own/said"))"
@@ -99,7 +101,7 @@ said_by() { # <seconds> <folder, or none> <word ...>
     (cd "$maker" && exec perl -e "$BESIDE" env -u CLAUDE_SOCK_NAME "$ask" "$@") </dev/null &
     asking=$!
     while ! { [ -n "$made" ] && [ -d "$made" ]; } && kill -0 "$asking" 2>/dev/null; do
-        [ "$left" -gt 0 ] || { let_go; echo "none took it up in time"; return 1; }
+        [ "$left" -gt 0 ] || { let_go; ends=$UNTAKEN; echo "none took it up in time"; return 1; }
         left=$((left - 1))
         sleep 1
     done

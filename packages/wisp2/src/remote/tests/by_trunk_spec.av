@@ -1,0 +1,118 @@
+// A near run: which files its words name, which of them go on by the tree's own compiler, and what is said of who judged.
+use @std.io.{env, make_dirs, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{all_of, must, same}
+use remote.by_trunk.{near_by}
+use remote.hand.{HAND_BUILDS, HAND_MADE, HAND_RUNS, HandTold}
+use remote.lane.{RemoteLane}
+use remote.package_tests.{RemoteTest, judging_line}
+use remote.room.{RemoteRoom, RemoteStore}
+use remote.round.{RemoteRound}
+use remote.wire.{RemoteLaneId}
+use runs.verdict.{SpecRun}
+
+/// A round over a program and two files of specs.
+fn round() -> RemoteRound {
+    RemoteRound {
+        lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+        room: RemoteRoom.Share,
+        store: RemoteStore.Shared,
+        package: "p",
+        files: [RemoteTest { file: f, home: "packages/p" } for f in ["src/tests/a/a.av", "src/tests/b_spec.av", "src/tests/bc_spec.av"]],
+    }
+}
+
+/// The files `words` name, or why there are none.
+fn named(words: List<string>) -> string { match round().named(words) { .Ok(r) -> r.files.map(it.file.of).join(" "), .Err(why) -> why } }
+
+/// The status a file of specs ends by in a near run, where the image made of it is a script that does `does`.
+fn ended(does: string) -> string {
+    let at = joined_path(env("TMPDIR") ?? "/tmp", "near")
+    let _ = must(make_dirs(at))
+    let _ = must(write_text(joined_path(at, "image"), "#!/bin/sh\n${does}\n"))
+    let _ = must(write_text(joined_path(at, "builds"), "#!/bin/sh\necho ${at}/image\n"))
+    let line = judging_line("src/b_spec.av", false, "..", "sh ${at}/builds", tells: false)
+    let ran = must(
+        (cmd(must(tool("sh")), ["-c", "chmod +x '${at}/image'; ${line}"]) with { env: inherited()
+            .with_var(HAND_BUILDS, "env")
+            .with_var(HAND_RUNS, "env")
+            .with_var(HAND_MADE, joined_path(at, "made")) }).outcome(),
+    )
+    match ran.exit { .Clean -> "0", .Code(n) -> "${n}", .Signal(_, _) -> "a signal" }
+}
+
+/// Whether a file is told as one the compiler made nothing of, where what was made of it ran for `run_ms`.
+fn unbuilt(run_ms: int) -> string {
+    let r = round()
+    let run = SpecRun {
+        file: "src/tests/b_spec.av",
+        verdict: .Broke("no count"),
+        failures: [],
+        log: "",
+        status: 1,
+    }
+    r.told_of.put(
+        run.file,
+        HandTold {
+            at: 0,
+            status: 1,
+            compile_ms: 900,
+            run_ms: run_ms,
+            compiler: "c",
+            root: "",
+            out: "",
+            err: "",
+        },
+    )
+    "${r.is_unbuilt(run)}"
+}
+
+spec "the files a near run names" {
+    then "are those of a path, from the package or the tree's root" {
+        all_of(
+            [
+                same(named(["src/tests/b_spec.av"]), "src/tests/b_spec.av"),
+                same(named(["packages/p/src/tests/a/a.av"]), "src/tests/a/a.av"),
+            ],
+        )
+    }
+    then "are all that a part of a path stands in, each once" {
+        same(named(["b_", "bc", "tests/b"]), "src/tests/b_spec.av src/tests/bc_spec.av")
+    }
+    then "are none where one word names no test, and it is said" { same(named(["b_", "nowhere"]), "no test of p is named by nowhere") }
+}
+
+spec "who judges a file named" {
+    then "is the compiler the runner was given, and no other where the file ends by itself" { same(ended("exit 0"), "0") }
+    then "is that one though the file is red" { same(ended("exit 1"), "1") }
+    then "is the tree's own after it where the file ran the compiler it was told of, whatever it made of that" {
+        all_of(
+            [
+                same(ended("\"\$AVRA_COMPILER\" build; exit 1"), "76"),
+                same(ended("\"\$AVRA_COMPILER\" build; exit 0"), "76"),
+            ],
+        )
+    }
+    then "is that one where it built nothing, and it is known" { all_of([same(unbuilt(0), "true"), same(unbuilt(14), "false")]) }
+}
+
+spec "what is said of who judged" {
+    then "names the trunk's, and each file the tree's own had" {
+        all_of(
+            [
+                same(
+                    near_by(["a"], ["b", "c"], []),
+                    "judged by the trunk's compiler; by this tree's own, for which they ask: b, c",
+                ),
+                same(near_by([], ["b"], []), "by this tree's own, for which they ask: b"),
+            ],
+        )
+    }
+    then "names the way to the own one where the trunk's did not build a file" {
+        same(
+            near_by(["a"], [], ["a"]),
+            "judged by the trunk's compiler; a tree that moves what the language takes asks for its own by --own-compiler, since the trunk's builds no a",
+        )
+    }
+}
