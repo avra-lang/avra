@@ -319,14 +319,16 @@ B
 }
 # <commit> marked as being put, where that is what its claim says.
 put_marked() { case $(claim_told "$1") in *put) : > "$TRUNKS/$1.put" ;; esac; }
-# <commit>'s compiler, whole in its `.next`, put in its place and made `current`, and all but the two newest let go.
+# <commit>'s compiler, whole in its `.next`, put in its place and made `current`, and all but the two newest let go of. One that was
+# `current` while a run stood stays until that run ends: its line may have named it by its folder, and starts it again by that name.
 trunk_stood() {
-  local k
+  local k f was; was=$(readlink "$TRUNKS/current"); held > /dev/null
   # a folder without a compiler goes first: what is moved to it would come to lie inside it
   [ ! -d "$TRUNKS/$1" ] || [ -x "$TRUNKS/$1/avra3" ] || emptied "$TRUNKS/$1"
-  mv -T "$TRUNKS/$1.next" "$TRUNKS/$1" || return 1; ln -sfn "$TRUNKS/$1" "$TRUNKS/current"
-  k=$(readlink "$TRUNKS/current")
-  ls -dt "$TRUNKS"/* | while read -r o; do [ -d "$o" ] && [ ! -L "$o" ] && echo "$o"; done | tail -n +3 | while read -r o; do [ "$o" = "$k" ] || find "$o" -delete; done
+  mv -T "$TRUNKS/$1.next" "$TRUNKS/$1" || return 1; for f in "$W"/live/*; do [ -z "$was" ] || [ ! -f "$f" ] || { mkdir -p "$W/runs/${f##*/}"; echo "$was" >> "$W/runs/${f##*/}/compilers"; }; done
+  ln -sfn "$TRUNKS/$1" "$TRUNKS/current.next" && mv -T "$TRUNKS/current.next" "$TRUNKS/current"
+  k=$(readlink "$TRUNKS/current"; for f in "$W"/live/*; do cat "$W/runs/${f##*/}/compilers" 2>/dev/null; done)
+  ls -dt "$TRUNKS"/* | while read -r o; do [ -d "$o" ] && [ ! -L "$o" ] && echo "$o"; done | tail -n +3 | while read -r o; do grep -qxF "$o" <<< "$k" || find "$o" -delete; done
 }
 # Runs bash with the lock <name> held, the kernel's, so it is let go of however the holder ends.
 trunk_held() {
