@@ -34,16 +34,7 @@ use commands.land_debt.{
 use commands.land_growth.{growth_held}
 use commands.land_handed.{first_handed, handed_to, handed_while, holder_of, stands_first}
 use commands.land_held.{row_held, row_kept}
-use commands.land_kept.{
-    PROVEN_BY,
-    PROVEN_SUM,
-    LandKept,
-    LandStore,
-    land_kept,
-    proof_cleared,
-    row_lock,
-    still_told,
-}
+use commands.land_kept.{LandKept, land_kept, proof_cleared, row_lock, still_told}
 use commands.land_locks.{locks_told}
 use commands.land_looks.{
     by_package,
@@ -77,7 +68,7 @@ use commands.land_proof.{
     proof_line,
     seeded_key_of,
 }
-use commands.land_put.{named_first, owed_first, proof_known, proven_put, put_here, put_of_last}
+use commands.land_put.{named_first, owed_first, proof_known, proof_left, put_here, put_of_last}
 use commands.land_row.{row_over}
 use commands.land_said.{LandClock, every_refusal, unsaid_told}
 use commands.land_suite.{suite_run}
@@ -91,6 +82,7 @@ use commands.land_table.{
     table_ahead,
     table_alone,
     table_begun,
+    table_heard,
     table_made,
     table_of_last,
     table_owed,
@@ -101,7 +93,7 @@ use commands.steps.{git_told, printed, run_of, told, tree_over, tree_root}
 use remote.ahead.{LineAhead}
 use remote.asked.{RemoteAsked}
 use remote.dealing.{RemoteLine}
-use remote.github.{RemoteName}
+use remote.github.{RemoteName, pack_told}
 use remote.infra.{retries_word}
 use remote.known.{commits_tree, commits_tree_judged, main_checkout}
 use remote.landing_suites.{LandSuite, first_stands, landing_own, line_judged, settled_key}
@@ -151,22 +143,26 @@ impl Runnable for LandCmd {
                     let of = args.option("of")
                     let base = args.option("base")
                     if !of.is_empty() && on_trunk() {
-                        return table_made(
-                            tree_root()?,
-                            landing_of(base, of),
-                            args.option("apart"),
-                            [
-                                "--of",
-                                of,
-                                ..[w for w in ["--added", args.option("added")] if !args.option("added").is_empty()],
-                            ],
+                        let words = [
+                            "--of",
+                            of,
+                            ..[w for w in ["--added", args.option("added")] if !args.option("added").is_empty()],
+                        ]
+                        return table_heard(
+                            args.arg("task"),
+                            table_made(
+                                tree_root()?,
+                                landing_of(base, of),
+                                args.option("apart"),
+                                words,
+                            ),
                         )
                     }
                     if !base.is_empty() || !on_trunk() { return table_alone(base, !of.is_empty(), args.option("added")) }
-                    if !args.has_flag("unmade") { return table_of_last(true) }
+                    if !args.has_flag("unmade") { return table_heard(args.arg("task"), table_of_last(true)) }
                     let tree = tree_root()?
                     let putting = spawn put_and_ready(tree)
-                    let made = table_of_last(false)
+                    let made = table_heard(args.arg("task"), table_of_last(false))
                     putting.await
                     made
                 },
@@ -414,8 +410,16 @@ fn land_composed(
     let owes = if dry { "" } else { owed_first(tree, () -> table_begun(tree, task)) }
     if !owes.is_empty() { println("    ${owes}") }
     let main = main_checkout(tree)?
-    let unlooked = if dry { "" } else { unlooked_told(looks_at(main).standing(.Owed), () -> looks_begun(tree, task)) }
-    for said in [unlooked, if dry { "" } else { seed_told(main) }] { if !said.is_empty() { println("    ${said}") } }
+    let stands = if dry {
+        []
+    } else {
+        [
+            unlooked_told(looks_at(main).standing(.Owed), () -> looks_begun(tree, task)),
+            seed_told(main),
+            pack_told(),
+        ]
+    }
+    for said in stands { if !said.is_empty() { println("    ${said}") } }
     mut conflicts: List<string> = []
     mut tip = base
     mut applied: int = 0
@@ -1068,7 +1072,7 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept, at: LandProofAt, b
     let seedless = handing.await catch _c -> unsaid_told(["the build over what is kept"])
     let _ = left_once(seedless, () -> kept.made_from("."))?
     let _ = seeded.await catch _c -> ""
-    left_once("", () -> proof_left(kept, at, key, tip))
+    left_once("", () -> proof_left(kept, at.empty.get(), at.kept.get(), key, tip))
 }
 
 /// How long the build over nothing leaves the choice of a runner to the one over what is kept, in milliseconds: that is the longer of the
@@ -1079,25 +1083,6 @@ const CHOOSES_FIRST_MS = 10000
 fn chosen_first(first: RemoteAsked) {
     let began = now_ms()
     while first.at.get() == null && !first.done.get() && now_ms() - began < CHOOSES_FIRST_MS { sleep(ms(100)) }
-}
-
-/// What a proof came to on the runners of `at` kept, and put: why it does not stand in the pool, empty where it does. The first is kept
-/// for what puts what it added there.
-fn proof_left(kept: LandKept, at: LandProofAt, key: string, tip: string) -> string {
-    let on? = at.empty.get() else { return "" }
-    let held = LandStore {
-        tip: WispCommit(tip),
-        on: on,
-        sum: (text_at(PROVEN_SUM) ?? "").trim(),
-        llvm: (text_at(PROVEN_BY) ?? "").trim(),
-        added: at.kept.get()?.of ?? "",
-    }
-    kept.stores(held)
-    let put = proven_put(held, key)
-    if held.sum.is_empty() && !put.sum.is_empty() { kept.stores(held with { sum: put.sum }) }
-    if put.sum.is_empty() { return put.wrong }
-    if !put.wrong.is_empty() { println("    ${put.wrong}") }
-    ""
 }
 
 /// The compiler that makes itself over what is kept, and the graph of its build, handed as `key` from the runner `from` made them on

@@ -55,14 +55,14 @@
 #                                       caller, its compiler laid from the pool, or where no runner put it there built by the
 #                                       trunk's compiler that stands, or that of the last head laid from the pool, never by the
 #                                       saved one, and once more by what that made, under one lock: answered as `trunk`
-#   trunk-put <commit> [<avra3>]        its compiler, <avra3> where none stands yet, and what the asking run's tree was built
+#   trunk-put <commit> [<avra3> [<word>]]  its compiler, <avra3> where none stands yet, and what the asking run's tree was built
 #                                       from of the store root that compiler opens put on the pool, for every other
 #                                       runner to lay instead of building: `<MB> MB as <MB> MB in <s> s: <root>`. A runner that
 #                                       builds one puts it by itself; asked again once more is known, it is put anew
 #   trunk-ready <commit> <avra3>        that of a store begun by `store-based` sent: what it added alone, as one pack more, which nobody is given
 #                                       before it has a name, `ready`; nothing, and refused,
 #                                       where that comes to over half a whole one
-#   trunk-name <commit>                 what was sent so given its name, by any runner: `named`
+#   trunk-name <commit>                 what was sent so given its name, by any runner: `named`; trunk-name-of <commit> <word> <sha256>: a put's by its <word>
 #   trunk-more <commit> <avra3>         both, one after the other
 #   trunk-named <commit> <as>           what stands on the pool as <as>'s told as <commit>'s too, and no octet of it sent again: `named`
 #   trunk-headed <commit>               the pool told once that <commit> was the trunk's head: a client asks for the head alone, and a landing says its own
@@ -1368,11 +1368,11 @@ case $1 in
   store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; parent=$(dirname "$s"); mkdir -p "$parent" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-restore "$k" "$sw" ;;
   store-warm-restore) k=$2; sw=$3; o=$(own_dir x "$sw"); s=$o/store; rm -rf "${s}.next."* "${s}.old."*; t="${s}.next.$$"; old="${s}.old.$$"; mkdir -p "$t" || exit 1; if tar xzf - -C "$t"; then [ ! -d "$s" ] || mv "$s" "$old"; if mv "$t" "$s"; then rm -rf "$old"; else { [ ! -e "$s" ] && [ -d "$old" ] && mv "$old" "$s"; }; rm -rf "$t"; exit 1; fi; else rm -rf "$t"; exit 1; fi ;;
   trunk) trunk_state "$2"; trunk_topped "$2" ;;
-  trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ;;
-  trunk_put) trunk_put "$2" "${3:-}" ;;
+  trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ${4:+"$4"} ;;
+  trunk_put) trunk_put "$2" "${3:-}" "${4:-}" ;;
   trunk-ready | trunk-more) trunk_held .build.lock "$SELF" trunk_ready "$2" "$(readlink -f "$3")" && { [ "$1" = trunk-ready ] || trunk_name "$2"; } ;;
   trunk_ready) trunk_ready "$2" "$3" ;;
-  trunk-name) trunk_name "$2" ;;
+  trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
   trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;;
   store-beside) store_beside "$2" "$3" ;;
   store-based) trunk_held .build.lock "$SELF" store_based "$2" ;;
