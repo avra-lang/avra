@@ -9,23 +9,24 @@ use @std.text.{from_base64}
 use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep}
 use commands.children.{bounded, room_for}
 use commands.steps.{printed}
-use remote.avra2.{fresh_prefix_for, published_identity}
 use remote.compiler_key.{OWN_SECS, tree_build}
 use remote.dealing.{LineFile, LinePackage, LineSeat, LineTold, RemoteLine}
 use remote.github.{RemoteName}
-use remote.hand.{HAND_BUILDS, HandTest, HandTold, hand_line, runners_paid, told_text}
+use remote.hand.{HandTest, HandTold, hand_line, runners_paid, told_text}
 use remote.infra.{INFRA_TRIES, infra_fault}
 use remote.job.{RUNS, RemoteEars, RemoteJob}
 use remote.known.{KEPT_AT_MOST, base_of, kept_compiler}
 use remote.lane.{RemoteLane}
 use remote.own_compiler.{told_of}
 use remote.package_tests.{
+    JUDGE,
+    JUDGED_AT_ONCE,
     RemotePackage,
     RemoteTest,
     SPEC_BUILD_SECS,
     SPEC_SECS,
-    SpecJudge,
     TIMED_OUT,
+    judging_line,
     packages_from,
 }
 use remote.pool.{POOL, RemoteSeeker, warm_runners}
@@ -36,7 +37,6 @@ use remote.room.{RemoteRoom, RemoteStore}
 use remote.runner.{Runner}
 use remote.spec_key.{KeptBy, LOOKED_AT}
 use remote.spec_verdict.{
-    compile_run,
     live_judges,
     lost,
     memory_stopped,
@@ -53,7 +53,7 @@ use remote.wire.{RemoteToken}
 use runs.commit.{WispCommit}
 use runs.store.{machine_store_dir}
 use runs.unkept.{kept_or_told, worded}
-use runs.verdict.{SpecLog, SpecRun, SpecVerdict, added, counted, joined, summed}
+use runs.verdict.{SpecLog, SpecRun, SpecVerdict, added, joined, summed}
 
 /// A runner with a place for this worker, and the host it said it runs on.
 type ReadySeat = { runner: Runner, host: HostKind }
@@ -74,7 +74,6 @@ export type RemoteRound = {
     room: RemoteRoom,
     store: RemoteStore,
     package: RemotePackage,
-    judge: SpecJudge,
     files: List<RemoteTest>,
     token: RemoteToken = RemoteToken("${now_ns()}"),
     // which worker of this round this asking is, for its own warm runner home
@@ -110,7 +109,7 @@ export type RemoteRound = {
     // those passed over for a while
     passed: Cell<List<RemotePassed>> = Cell.new([]),
     done: Cell<List<SpecRun>> = Cell.new([]),
-    // the first letters of the hash of the avra2 that judged on each runner, by its name
+    // the first letters of the hash of the avra3 that judged on each runner, by its name
     judges: Cell<Map<string, string>> = Cell.new({}),
     // whether a file green over what it reads is told and not run: a landing's, since who runs a suite by hand asks to see it run
     keeps: bool = false,
@@ -150,8 +149,6 @@ export type RemoteRound = {
     progress: bool = true,
     // whether each file that is not green is said as it ends, where nothing else is
     reds: bool = false,
-    // compile each test file with the tree's own avra3 and judge only whether it built, never run it
-    compile_only: bool = false,
     // infrastructure retries spent by this round's workers and acquisitions; shared by one proof's rounds
     retries: Cell<int> = Cell.new(0),
     // what this round does of the trunk's compiler where the head's does not stand, and what its runners gave meanwhile
@@ -201,20 +198,15 @@ const LEFT_TRIED = 5
 export const ROUND_MOST_MS = 600000
 
 impl RemoteRound {
-    static fn of(package: RemotePackage, room: RemoteRoom, store: RemoteStore) -> Result<
-        RemoteRound,
-        string,
-    > {
+    static fn of(package: RemotePackage, store: RemoteStore) -> Result<RemoteRound, string> {
         let lane = RemoteLane.here()?
-        let judge = package.judge(lane.root)?
         .Ok(
             RemoteRound {
                 lane: lane,
                 // several compilers at once want the memory of a whole runner
-                room: if judge is .Avra3 { RemoteRoom.Whole } else { room },
+                room: RemoteRoom.Whole,
                 store: store,
                 package: package,
-                judge: judge,
                 files: package.tests(lane.root)?,
                 trunk: base_of(),
             },
@@ -285,13 +277,12 @@ impl RemoteRound {
 
     /// `file` as a runner runs it, and by which compiler.
     fn test_of(file: RemoteTest) -> HandTest {
-        let by_avra3 = self.judge is .Avra3 || self.compile_only
         HandTest {
             dir: file.cwd(),
             line: self.line_of(file),
             file: file.file.of,
-            by: if by_avra3 { self.compiler_from("packages") } else { "\$(command -v avra2)" },
-            asks_root: by_avra3,
+            by: self.compiler_from("packages"),
+            asks_root: true,
             found: self.kept_by.get()?.found?.join(" ") ?? "",
         }
     }
@@ -312,7 +303,7 @@ impl RemoteRound {
                 } for i, f in files],
             ),
             hears: (at, told) -> self.heard(files[at], told),
-            is_green: (at, told) -> told_green(told, self.compile_only),
+            is_green: (at, told) -> told_green(told),
             lost: (at, runner) -> self.told(lost(files[at], runner, ""), 0, runner.name.of),
             elsewhere: (at, host) -> self.told(
                 SpecRun {
@@ -378,17 +369,15 @@ impl RemoteRound {
     /// How this round is laid out over `most` runners at the most: only where the store its compilers read may hold the
     /// trunk's answers does it keep to the runners that do, and no more than pay for themselves by the files' last times.
     fn planned(most: int) -> RoundPlan {
-        let reads_trunk = self.judge is .Avra3 && self.store.holds_trunk()
+        let reads_trunk = self.store.holds_trunk()
         let moved = if reads_trunk && self.over == null { engine_edits(self.lane.root) } else { [] }
         let held = reads_trunk && moved.is_empty()
         let measured = parsed_timings(text_at(timing_path()) ?? "")
         mut ms: Map<string, int> = {}
         for f in self.files {
             // a time of the other kind says more of a file than none
-            let told = measured.get(timing_key(self.package.of, f.file.of, self.judge.word(), held))
-            let known? = told ?? measured.get(
-                timing_key(self.package.of, f.file.of, self.judge.word(), !held),
-            ) else { continue }
+            let told = measured.get(timing_key(self.package.of, f.file.of, JUDGE, held))
+            let known? = told ?? measured.get(timing_key(self.package.of, f.file.of, JUDGE, !held)) else { continue }
             ms.set(f.file.of, known)
         }
         // a number named is what is wanted where nothing kept makes the last times good; else as many as win something by them
@@ -401,24 +390,24 @@ impl RemoteRound {
         let elsewhere: List<RemoteName?> = [null]
         let kept = if warm.first()?.builds ?? true { names } else { elsewhere.concat(names) }
         let on = kept.take(runners)
-        let alone = [f.file.of for f in self.files if measured.has(alone_key(self.package.of, f.file.of, self.judge.word()))]
-        let first = measured.get(begun_key(self.package.of, self.judge.word(), held)) ?? measured
-            .get(begun_key(self.package.of, self.judge.word(), !held))
+        let alone = [f.file.of for f in self.files if measured.has(alone_key(self.package.of, f.file.of, JUDGE))]
+        let first = measured.get(begun_key(self.package.of, JUDGE, held)) ?? measured.get(
+            begun_key(self.package.of, JUDGE, !held),
+        )
         RoundPlan { on: on, held: held, runners: runners, asked: most, ms: ms, moved: moved, alone: alone, first_ms: first ?? ms.values().max() ?? UNTIMED_MS }
     }
 
     /// The room this round asks of a runner that is `elected` to build the tree's own avra3, or that judges by the one another
     /// built. Where the trunk's answers fit the tree its avra3 is worked out of them, which fills no more than judging does.
     fn room_as(elected: bool) -> RemoteRoom {
-        if !(self.room is .Whole) || !(self.judge is .Avra3) { return self.room }
+        if !(self.room is .Whole) { return self.room }
         if elected && !self.plan.held { RemoteRoom.Maker } else { RemoteRoom.Helper }
     }
 
     /// How many files a runner of this round judges at once.
-    fn width() -> int { if self.alone { 1 } else { self.judge.width() } }
+    fn width() -> int { if self.alone { 1 } else { JUDGED_AT_ONCE } }
 
-    /// The same on this machine, a file at a time, by the tree's own avra2: it reads @std beside itself, so the copy that stands
-    /// in the tree is the one that reads the tree's. Stopped, it takes what it started with it.
+    /// The same on this machine, a file at a time, by the tree's own avra3. Stopped, it takes what it started with it.
     fn ran_here() -> Result<string, string> {
         let working = spawn self.worked_here()
         let ear = EndEar {}
@@ -430,7 +419,6 @@ impl RemoteRound {
     }
 
     fn worked_here() -> Result<string, string> {
-        let by = if self.judge is .Avra2 { self.compiler_here()? } else { "" }
         let host = HostKind.here()
         let log = joined_path(self.lane.root, "${RUNS}/${self.lane.id.of}-${self.token.of}")
         let store = joined_path(log, "store")
@@ -467,7 +455,7 @@ impl RemoteRound {
             let at = joined_path(log, "${i}")
             let _ = make_dirs(at) catch { fail "${at} could not be made" }
             let began = now_ns()
-            let line = self.line_of(file, by)
+            let line = self.line_of(file)
             let asked = cmd(tool_at("sh", "/bin/sh"), ["-c", line]) with { env: env, cwd: joined_path(self.lane.root, file.cwd()), timeout: secs(SPEC_BUILD_SECS + SPEC_SECS) }
             let status = match bounded(asked) {
                 .Ok(o) -> {
@@ -511,7 +499,7 @@ impl RemoteRound {
         for file, told in self.told_of.get() {
             // one that did not build says nothing of how long it takes
             if !(self.done.get().find(it.file == file)?.verdict?.ran() ?? false) { continue }
-            let key = timing_key(self.package.of, file, self.judge.word(), self.plan.held)
+            let key = timing_key(self.package.of, file, JUDGE, self.plan.held)
             let known = measured.get(key)
             // what it found nobody had worked out is the package's, and kept apart
             if known != null && self.firsts.get().has(file) { continue }
@@ -521,10 +509,10 @@ impl RemoteRound {
                 if known == null { took } else { [took, [known! * 5 / 4, UNTIMED_MS].max()!].min()! },
             )
         }
-        let begun = begun_key(self.package.of, self.judge.word(), self.plan.held)
+        let begun = begun_key(self.package.of, JUDGE, self.plan.held)
         let first = first_learnt(measured.get(begun), self.firsts.get().values())
         if first != null { measured.set(begun, first!) }
-        for file in self.crowded.get() { measured.set(alone_key(self.package.of, file, self.judge.word()), 1) }
+        for file in self.crowded.get() { measured.set(alone_key(self.package.of, file, JUDGE), 1) }
         let _ = kept_or_told(path, ["${k}\t${v}" for k, v in measured].join("\n") + "\n")
     }
 
@@ -560,7 +548,6 @@ impl RemoteRound {
         let log = self.log()
         let _ = write_text(at, log.of, makes_dirs: true) catch { fail "${at} could not be written" }
         if self.verbose { println("\n  all of it: ${path}") }
-        if self.compile_only { return .Ok(counted(done)) }
         if self.beside.is_empty() { return summed(done) }
         let other? = text_at(self.beside) else { fail "--beside: no log at ${self.beside}" }
         let more = added(SpecLog(other), log)?
@@ -572,9 +559,9 @@ impl RemoteRound {
     /// Its files' logs put together.
     fn log() -> SpecLog { joined(self.done.get(), (r) -> said_at(joined_path(self.lane.root, r.log))) }
 
-    /// The line that runs `file` from the directory it runs in, `avra2` the one that judges there: one of this tree's own
-    /// avra3, built in place, only where this run built it.
-    fn line_of(file: RemoteTest, avra2: string = "avra2") -> string {
+    /// The line that runs `file` from the directory it runs in: by this tree's own avra3 built in place only where this
+    /// run built it.
+    fn line_of(file: RemoteTest) -> string {
         let packages = packages_from(file.home)
         let compiler = self.compiler_from(packages)
         let guard = if self.builds_in_place() {
@@ -583,7 +570,7 @@ impl RemoteRound {
         } else {
             ""
         }
-        "${guard}${file.reads()}${if self.compile_only { "\$${HAND_BUILDS} ${compiler} \$PWD/${file.entry(self.package)}" } else { self.judge.line(file.entry(self.package), file.is_program(), avra2, packages, compiler) }}"
+        "${guard}${file.reads()}${judging_line(file.entry(self.package), file.is_program(), packages, compiler)}"
     }
 
     /// The avra3 that judges, from a directory whose way to `packages/` is `packages`.
@@ -597,20 +584,14 @@ impl RemoteRound {
         }
     }
 
-    /// The line that runs the files a runner is given, from the tree's root. `published` is the published avra2 identity the runner
-    /// refreshes to first, empty where none is published; the line reads no state of this machine.
-    fn hand(published: string = "") -> string {
-        hand_line(
-            self.width(),
-            SPEC_SECS,
-            if published.is_empty() { "" } else { fresh_prefix_for("\$PWD", published) },
-            SPEC_BUILD_SECS,
-        )
+    /// The line that runs the files a runner is given, from the tree's root; it reads no state of this machine.
+    fn hand() -> string {
+        hand_line(self.width(), SPEC_SECS, SPEC_BUILD_SECS)
     }
 
-    /// Whether the round builds the tree's own avra3 in place, once per runner per round: where avra3 judges and neither
+    /// Whether the round builds the tree's own avra3 in place, once per runner per round where neither
     /// an own compiler nor the trunk's stored one is named.
-    fn builds_in_place() -> bool { self.own.is_empty() && self.by.is_empty() && self.judge is .Avra3 }
+    fn builds_in_place() -> bool { self.own.is_empty() && self.by.is_empty() }
 
     /// This round's own token, shared by every worker of it, for the stamp a staged avra3 wears.
     fn run_token() -> string { self.token.of.split("-")[0] }
@@ -740,7 +721,7 @@ impl RemoteRound {
         let line = self.line
         line.judged_on(
             job,
-            self.hand(published_identity() ?? ""),
+            self.hand(),
             self.room,
             LineSeat { runner: runner, host: seat.host, log: job.log },
             self.width(),
@@ -760,11 +741,7 @@ impl RemoteRound {
         let _ = worded(joined_path(at, "out"), from_base64(t.out) ?? "".bytes())?
         let _ = worded(joined_path(at, "err"), from_base64(t.err) ?? "".bytes())?
         let log = relative_path(self.lane.root, at)
-        let ran = if self.compile_only {
-            compile_run(file, self.lane.root, log, t.status)
-        } else {
-            spec_run(file, self.lane.root, log, t.status)
-        }
+        let ran = spec_run(file, self.lane.root, log, t.status)
         self.told_of.put(file.file.of, t)
         let known = self.plan.ms.get(file.file.of)
         if told.first && known != null { self.firsts.put(file.file.of, [t.took_ms() - known!, 1].max()!) }

@@ -16,16 +16,16 @@ use remote.known.{
     trunk_kept_path,
     trunk_stored_path,
 }
-use remote.package_tests.{RemoteSpecFile, RemoteTest, SpecJudge}
+use remote.package_tests.{RemoteSpecFile, RemoteTest, judging_way}
 use remote.round.{RemoteRound}
 use remote.spec_verdict.{is_verdict}
 use remote.wire.{RemoteLaneId}
 use runs.commit.{WispCommit}
 use runs.verdict.{SpecLog, joined}
 
-/// Where the trunk's run of a package at commit c1 is kept, judged by judge with compiler on the Elf host.
-fn kept(judge: SpecJudge, compiler: string) -> string {
-    trunk_kept_path("c1", judge, compiler, HostKind.Elf, "p")
+/// Where the trunk's run of a package at commit c1 is kept, judged by compiler on the Elf host.
+fn kept(compiler: string) -> string {
+    trunk_kept_path("c1", compiler, HostKind.Elf, "p")
 }
 
 /// Whether the sidecar said is refused as a compiler identity.
@@ -43,14 +43,13 @@ fn identity_error(said: string?) -> string {
     match kept_compiler(said) { .Ok(_) -> "", .Err(why) -> why }
 }
 
-/// A round with judge and own, by an explicit compiler path where given.
-fn round_by(judge: SpecJudge, own: string, by: string) -> RemoteRound {
+/// A round with own, by an explicit compiler path where given.
+fn round_by(own: string, by: string) -> RemoteRound {
     RemoteRound {
         lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
         room: RemoteRoom.Share,
         store: RemoteStore.Shared,
         package: "p",
-        judge: judge,
         files: [],
         own: own,
         by: by,
@@ -70,23 +69,14 @@ fn judged_by(round: RemoteRound, by: string) -> bool {
         !test.line.contains("timeout 1500 avra3")
 }
 
-fn avra2_line_pinned() -> bool {
-    let round = round_by(SpecJudge.Avra2, "", "")
-    let warmed = round.hand("3bd544e1704a")
-    judged_by(round, "\$(command -v avra2)") &&
-        warmed.starts_with("if [ ") &&
-        warmed.contains("sha256sum \"\$PWD/.warm-bin/avra2\"") &&
-        warmed.contains("= \"3bd544e1704a\"")
-}
-
-fn built_avra3_line_pinned() -> bool { judged_by(round_by(SpecJudge.Avra3, "", ""), "packages/avra3/build/avra3") }
+fn built_avra3_line_pinned() -> bool { judged_by(round_by("", ""), "packages/avra3/build/avra3") }
 
 fn own_avra3_line_pinned() -> bool {
-    judged_by(round_by(SpecJudge.Avra3, "build/own/7", ""), "\$PWD/packages/../build/own/7/avra3")
+    judged_by(round_by("build/own/7", ""), "\$PWD/packages/../build/own/7/avra3")
 }
 
 fn stored_avra3_line_pinned() -> bool {
-    judged_by(round_by(SpecJudge.Avra3, "", trunk_stored_path("c1")), "/w/trunk/c1/avra3")
+    judged_by(round_by("", trunk_stored_path("c1")), "/w/trunk/c1/avra3")
 }
 
 /// An empty checkout of its own for the case `name`.
@@ -97,27 +87,18 @@ fn home(name: string) -> string {
     root
 }
 
-/// A run of `files`, green, kept at `root` as commit c1's, judged by `judge` as `compiler` built it.
-fn kept_at(
-    root: string,
-    judge: SpecJudge,
-    compiler: string,
-    files: List<string>,
-    compile_only: bool = false,
-) {
-    let path = "${root}/${trunk_kept_path("c1", judge, compiler, HostKind.Elf, "p", compile_only)}"
+/// A run of `files`, green, kept at `root` as commit c1's, judged by `compiler`.
+fn kept_at(root: string, compiler: string, files: List<string>) {
+    let path = "${root}/${trunk_kept_path("c1", compiler, HostKind.Elf, "p")}"
     let said = SpecLog("0 failed, 1 passed in @p\n")
     let runs = files.map((f) -> said.run_of(f, said.verdict(0), "log") with { host: HostKind.Elf })
     must(make_dirs(dir_of(path)))
     write_file(path, joined(runs, (_r) -> said).of)
 }
 
-/// The files of commit c1 whose verdict is known at `root`, by `judge`.
-fn told(root: string, judge: SpecJudge, compile_only: bool = false) -> string {
-    trunk_known(root, "c1", judge, HostKind.Elf, "p", compile_only)
-        .filter(it.verdict.is_green())
-        .map(it.file)
-        .join(" ")
+/// The files of commit c1 whose verdict is known at `root`.
+fn told(root: string) -> string {
+    trunk_known(root, "c1", HostKind.Elf, "p").filter(it.verdict.is_green()).map(it.file).join(" ")
 }
 
 /// What git prints for `words` in the tree at `root`.
@@ -206,7 +187,6 @@ fn round_over(root: string, files: List<string>, keeps: bool) -> RemoteRound {
         room: RemoteRoom.Share,
         store: RemoteStore.Shared,
         package: "p",
-        judge: SpecJudge.Avra3,
         files: [RemoteTest { file: RemoteSpecFile(f), home: "packages/p" } for f in files],
         keeps: keeps,
         // none is looked at again by chance
@@ -284,15 +264,12 @@ spec "a landing's round over files that were green before" {
             "2 files: 6 passed, 0 failed, 0 did not run, 0 not this host, 0 runner(s)",
         )
     }
-    then "keeps each by how its judge judges, a program by `avra3 test`" {
+    then "keeps each by how it is judged, a program by `avra3 test`" {
         let by = match round_over(checkout("again-way"), files, true).keyed() {
             .Ok(kept) -> kept.by,
             .Err(_) -> [],
         }
-        same(
-            "${by.contains(SpecJudge.Avra3.way())} ${SpecJudge.Avra3.way().contains(" --built ")}",
-            "true true",
-        )
+        same("${by.contains(judging_way())} ${judging_way().contains(" --built ")}", "true true")
     }
     then "asks for what was red, for what never ran, and for all where who asks is no landing" {
         let root = checkout("again-red")
@@ -503,40 +480,22 @@ spec "a round over a tree that is a commit's" {
 }
 
 spec "the trunk's kept run is named by what decides it" {
-    then "the commit, judge, compiler and host each stand in its path" {
+    then "the commit, compiler and host each stand in its path" {
         same(
-            "${kept(SpecJudge.Avra2, "compiler-a")} ${kept(SpecJudge.Avra3, "compiler-a")} ${kept(SpecJudge.Avra2, "compiler-b")} ${trunk_kept_path("c1", SpecJudge.Avra2, "compiler-a", HostKind.MachO, "p")}",
-            "build/remote/trunk/c1/avra2-whole/compiler-a/elf/p.log build/remote/trunk/c1/avra3-whole/compiler-a/elf/p.log build/remote/trunk/c1/avra2-whole/compiler-b/elf/p.log build/remote/trunk/c1/avra2-whole/compiler-a/macho/p.log",
+            "${kept("compiler-a")} ${kept("compiler-b")} ${trunk_kept_path("c1", "compiler-a", HostKind.MachO, "p")}",
+            "build/remote/trunk/c1/avra3-whole/compiler-a/elf/p.log build/remote/trunk/c1/avra3-whole/compiler-b/elf/p.log build/remote/trunk/c1/avra3-whole/compiler-a/macho/p.log",
         )
     }
     then "a kept verdict for the commit stands before any runner is asked for the compiler" {
         let root = home("known")
-        kept_at(root, SpecJudge.Avra3, "one", ["src/a_spec.av"])
-        kept_at(root, SpecJudge.Avra2, "one", ["src/a_spec.av"])
-        same(
-            "${told(root, SpecJudge.Avra3)} | ${told(root, SpecJudge.Avra2)}",
-            "src/a_spec.av | src/a_spec.av",
-        )
+        kept_at(root, "one", ["src/a_spec.av"])
+        same(told(root), "src/a_spec.av")
     }
-    then "whoever built the commit's own avra3, and never by one of several avra2s" {
+    then "whoever built the commit's own avra3" {
         let root = home("known-by-two")
-        for judge in [SpecJudge.Avra3, SpecJudge.Avra2] {
-            kept_at(root, judge, "one", ["src/a_spec.av"])
-            kept_at(root, judge, "two", ["src/a_spec.av", "src/b_spec.av"])
-        }
-        same(
-            "${told(root, SpecJudge.Avra3)} | ${told(root, SpecJudge.Avra2)}",
-            "src/a_spec.av src/b_spec.av | ",
-        )
-    }
-    then "a compile-only run is kept apart from a run of the tests" {
-        let root = home("known-compile")
-        kept_at(root, SpecJudge.Avra3, "one", ["src/a_spec.av"])
-        kept_at(root, SpecJudge.Avra3, "one", ["src/b_spec.av"], compile_only: true)
-        same(
-            "${told(root, SpecJudge.Avra3)} | ${told(root, SpecJudge.Avra3, compile_only: true)}",
-            "src/a_spec.av | src/b_spec.av",
-        )
+        kept_at(root, "one", ["src/a_spec.av"])
+        kept_at(root, "two", ["src/a_spec.av", "src/b_spec.av"])
+        same(told(root), "src/a_spec.av src/b_spec.av")
     }
 }
 
@@ -547,10 +506,7 @@ spec "the compiler identity is the run's sidecar, never its output" {
             "true true true true abc true",
         )
     }
-    then "each judge writes its own compiler's hash at the tree root outside the timed test" {
-        avra2_line_pinned() &&
-            built_avra3_line_pinned() &&
-            own_avra3_line_pinned() &&
-            stored_avra3_line_pinned()
+    then "each compiler's hash is written at the tree root outside the timed test" {
+        built_avra3_line_pinned() && own_avra3_line_pinned() && stored_avra3_line_pinned()
     }
 }

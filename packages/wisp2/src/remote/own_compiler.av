@@ -3,8 +3,6 @@ use @std.io.{append_bytes, cleared, exists, make_dirs, remove, text_at, write_te
 use @std.path.{dir_of, joined_path}
 use @std.text.{parse_int}
 use @std.time.{ms, now_ms, secs, sleep}
-use commands.children.{bounded, ended_well}
-use commands.steps.{printed, run_of}
 use remote.compiler_key.{
     IN_PLACE,
     OWN_SECS,
@@ -23,7 +21,6 @@ use remote.github.{RemoteName}
 use remote.in_turn.{in_turn}
 use remote.infra.{infra_fault}
 use remote.job.{RemoteEars, RemoteJob}
-use remote.known.{main_checkout}
 use remote.locks.{LockAsked, lock_let_go, lock_taken}
 use remote.own_pool.{OwnMade, built_again, built_noted, own_comes, own_step, pool_holds}
 use remote.package_tests.{RemoteTest}
@@ -48,17 +45,6 @@ export fn stop_note_cleared(path: string) -> bool {
 const LAID_WITHIN_MS = 20000
 
 impl RemoteRound {
-    /// The tree's own avra2, the main checkout's put there where it has none.
-    fn compiler_here() -> Result<string, string> {
-        let own = joined_path(self.lane.root, "build/avra2")
-        if exists(own) { return .Ok(own) }
-        let mains = joined_path(main_checkout()?, "build/avra2")
-        if !exists(mains) { fail "no build/avra2 stands here or in the main checkout" }
-        let _ = make_dirs(dir_of(own)) catch _ -> ""
-        let _ = printed(run_of("cp", [mains, own])?)?
-        .Ok(own)
-    }
-
     /// How this round has the tree's own compiler: one generation built by the runner's is one kind whoever wants it, a lane's
     /// round, a landing's proof or its suites, so each takes what another built; two generations are another.
     fn compiler_mode() -> string {
@@ -69,16 +55,16 @@ impl RemoteRound {
     /// Which compiler of the tree the round is judged by.
     fn own_made() -> OwnMade { if self.compiler_mode() == "own" { .Second } else { .First } }
 
-    /// The content key of the tree's own compiler: its source tree, the judge and how the round has it built.
+    /// The content key of the tree's own compiler: its source tree and how the round has it built.
     fn compiler_key() -> Result<string, string> {
         let mode = self.compiler_mode()
-        let of = "${self.lane.root}|${self.judge.word()}|${mode}"
+        let of = "${self.lane.root}|${mode}"
         in_turn(
             key_asked(),
             () -> {
                 let known = keys_known().get().get(of)
                 if known != null { return .Ok(known!) }
-                let key = compiler_key_at(self.lane.root, self.judge, mode)?
+                let key = compiler_key_at(self.lane.root, mode)?
                 keys_known().put(of, key)
                 .Ok(key)
             },
@@ -258,7 +244,6 @@ impl RemoteRound {
     fn elect() -> Result<bool, string> {
         if self.elected.get() ||
             !self.line.landed.is_empty() ||
-            !(self.judge is .Avra3) ||
             !self.builds_in_place() && self.own.is_empty() { return .Ok(self.elected.get()) }
         let key = self.compiler_key()?
         // one that anybody built is laid by each runner for itself, so nobody has to be its builder
@@ -340,7 +325,7 @@ impl RemoteRound {
     /// either is asked by nobody here: the runner is equipped after it as one that never worked.
     fn worked_ahead(runner: Runner, key: string, first: RemoteTest?) {
         let first? = first else { return }
-        if !(self.judge is .Avra3) || self.over != null { return }
+        if self.over != null { return }
         let job = RemoteJob.on(runner, self.lane) catch { return }
         let line = ahead_line(key, first.cwd(), first.entry(self.package))
         let ended: Cell<bool> = Cell.new(false)

@@ -35,7 +35,7 @@ use remote.own_compiler.{
     unstarted,
     stop_note_cleared,
 }
-use remote.package_tests.{RemotePackage, RemoteSpecFile, RemoteTest, SpecJudge, packages_from}
+use remote.package_tests.{RemotePackage, RemoteSpecFile, RemoteTest, judging_line, packages_from}
 use remote.round.{RemoteRound, capped_runners, expected_ms, timed_order, over_runners, worker_token}
 use remote.round_words.{short_line, fewer_told}
 use remote.spec_verdict.{live_judges, memory_stopped, replaced_run, spec_run, told_green}
@@ -100,14 +100,13 @@ fn told(all: List<RemoteTest>, file: string) -> string {
     "${t.home.substring(PACKAGE.dir().length, t.home.length)} ${t.entry(PACKAGE)} ${if t.is_program() { "program" } else { "specs" }}"
 }
 
-/// Whether a round with `judge`, `own` and `by` builds the tree's own avra3 in place.
-fn in_place(judge: SpecJudge, own: string, by: string) -> bool {
+/// Whether a round with `own` and `by` builds the tree's own avra3 in place.
+fn in_place(own: string, by: string) -> bool {
     RemoteRound {
         lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
         room: RemoteRoom.Share,
         store: RemoteStore.Shared,
         package: "p",
-        judge: judge,
         files: [],
         own: own,
         by: by,
@@ -129,27 +128,20 @@ spec "the tests a package holds" {
 }
 
 spec "the line that runs a test" {
-    then "is avra2's own for either kind" {
-        SpecJudge.Avra2.line("src/a.av", true).ends_with("avra2 test src/a.av") &&
-            SpecJudge.Avra2.line("src/a_spec.av", false).ends_with("avra2 test src/a_spec.av")
-    }
     then "has the image the build prints judged, never a path guessed from the file: a program's by `avra3 test`" {
-        SpecJudge.Avra3.line("src/a/a.av", true) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a/a.av) && ${made_mark()} && exec \$WISP_RUNS ../avra3/build/avra3 test \$PWD/src/a/a.av --built \"\$img\"" &&
-            SpecJudge.Avra3.line("src/a_spec.av", false) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a_spec.av \$WISP_TIMED) && ${made_mark()} && export AVRA_COMPILER=\$(realpath ../avra3/build/avra3) && exec \$WISP_RUNS \"\$img\"" &&
-            !SpecJudge.Avra3.line("src/a/a.av", true).contains("./build/")
+        judging_line("src/a/a.av", true) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a/a.av) && ${made_mark()} && exec \$WISP_RUNS ../avra3/build/avra3 test \$PWD/src/a/a.av --built \"\$img\"" &&
+            judging_line("src/a_spec.av", false) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a_spec.av \$WISP_TIMED) && ${made_mark()} && export AVRA_COMPILER=\$(realpath ../avra3/build/avra3) && exec \$WISP_RUNS \"\$img\"" &&
+            !judging_line("src/a/a.av", true).contains("./build/")
     }
     then "has the tree's own avra3, where given, build the file without building itself" {
-        SpecJudge.Avra3.line("src/a_spec.av", false, "avra2", "..", "/t/own/avra3") == "img=\$(\$WISP_BUILDS /t/own/avra3 \$PWD/src/a_spec.av \$WISP_TIMED) && ${made_mark()} && export AVRA_COMPILER=\$(realpath /t/own/avra3) && exec \$WISP_RUNS \"\$img\""
+        judging_line("src/a_spec.av", false, "..", "/t/own/avra3") == "img=\$(\$WISP_BUILDS /t/own/avra3 \$PWD/src/a_spec.av \$WISP_TIMED) && ${made_mark()} && export AVRA_COMPILER=\$(realpath /t/own/avra3) && exec \$WISP_RUNS \"\$img\""
     }
     then "builds the file with the one built in place, never building itself per file" {
-        SpecJudge.Avra3.line("src/a_spec.av", false) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a_spec.av \$WISP_TIMED) && ${made_mark()} && export AVRA_COMPILER=\$(realpath ../avra3/build/avra3) && exec \$WISP_RUNS \"\$img\"" &&
-            !SpecJudge.Avra3.line("src/a_spec.av", false).contains("avra3 \$PWD/../avra3")
+        judging_line("src/a_spec.av", false) == "img=\$(\$WISP_BUILDS ../avra3/build/avra3 \$PWD/src/a_spec.av \$WISP_TIMED) && ${made_mark()} && export AVRA_COMPILER=\$(realpath ../avra3/build/avra3) && exec \$WISP_RUNS \"\$img\"" &&
+            !judging_line("src/a_spec.av", false).contains("avra3 \$PWD/../avra3")
     }
-    then "builds in place only where avra3 judges with neither an own nor a stored compiler" {
-        in_place(SpecJudge.Avra3, "", "") &&
-            !in_place(SpecJudge.Avra3, "build/own/7", "") &&
-            !in_place(SpecJudge.Avra3, "", "/w/trunk/c1/avra3") &&
-            !in_place(SpecJudge.Avra2, "", "")
+    then "builds in place only with neither an own nor a stored compiler" {
+        in_place("", "") && !in_place("build/own/7", "") && !in_place("", "/w/trunk/c1/avra3")
     }
     then "builds the tree's own avra3 twice, the second by the first" {
         own_build("build/own/1", true).contains(
@@ -232,13 +224,13 @@ spec "a program's run, by the count `avra3 test` ends by" {
     then "fails too where what the program wrote counts cases that hold" { !judged(1, FELL, "0 failed, 3 passed\n").is_green() }
     then "did not run where nothing is counted, as by a compiler that knows no `--built`" { !judged(2, "", "avra3: `--built` is no option\n").ran() }
     then "what its hand told of it is a run only where it is not green, and never one that is run again for memory" {
-        let told = (h: HandTold) -> RemoteTest { file: "a.av", home: "" }.told_run(h, false)
+        let told = (h: HandTold) -> RemoteTest { file: "a.av", home: "" }.told_run(h)
         told(hand(0, HELD)) == null &&
             told(hand(137, FELL)) == null &&
             told(hand(1, FELL))?.verdict == SpecVerdict.Ran(1, 0)
     }
     then "the line of a file as it ends says what the count does" {
-        let line = (h: HandTold) -> told_green(h, false)
+        let line = (h: HandTold) -> told_green(h)
         same(
             "${line(hand(0, HELD))} ${line(hand(1, FELL))} ${line(hand(0, ""))}",
             "true false false",
@@ -265,7 +257,6 @@ fn unbuilt_round(names: List<string>) -> RemoteRound {
         room: RemoteRoom.Share,
         store: RemoteStore.Shared,
         package: "p",
-        judge: SpecJudge.Avra3,
         files: [RemoteTest { file: RemoteSpecFile(n), home: "" } for n in names],
         progress: false,
         reds: true,
@@ -544,7 +535,6 @@ spec "a round's workers" {
             room: RemoteRoom.Share,
             store: RemoteStore.Shared,
             package: "p",
-            judge: SpecJudge.Avra3,
             files: listed(),
             follow: follow,
         }
@@ -562,7 +552,6 @@ spec "a round's workers" {
             room: RemoteRoom.Share,
             store: RemoteStore.Shared,
             package: "p",
-            judge: SpecJudge.Avra2,
             files: listed(),
         }
         defer round.lined.set(null)
@@ -708,7 +697,7 @@ spec "the key of a tree's own avra3" {
             ],
         ).outcome(),
     )
-    let base = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+    let base = compiler_key_at(at, "own") catch why -> "no: ${why}"
     // a tree of its own: the cases of a spec run at once, and one of them writes in the other
     let listed = "${at}-listed"
     must(cmd(tool_at("cp", "/bin/cp"), ["-R", at, listed]).outcome())
@@ -716,33 +705,31 @@ spec "the key of a tree's own avra3" {
     write_file("${at}/wisp-judge-w-123", "sha\n")
     write_file("${at}/packages/avra3/src/tests/x_spec.av", "x\n")
     for f in ["avra3/notes.md", "std-avra/src/words.txt"] { write_file("${at}/packages/${f}", "x\n") }
-    let with_scratch = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+    let with_scratch = compiler_key_at(at, "own") catch why -> "no: ${why}"
     then "ignores a lane's scratch, tests, and a note or another file no source names, so every lane of a commit shares one build" {
         base == with_scratch && !base.starts_with("no:")
     }
-    then "moves with a source file, a reached package's source, a file one embeds, the judge and the build mode" {
+    then "moves with a source file, a reached package's source, a file one embeds and the build mode" {
         write_file(
             "${at}/packages/std-avra/src/a.av",
             "const N: string = embed(\"words.txt\")\nfn f() -> int { 1 }\n",
         )
-        let named = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        let named = compiler_key_at(at, "own") catch why -> "no: ${why}"
         write_file("${at}/packages/std-avra/src/words.txt", "y\n")
-        let noted = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        let noted = compiler_key_at(at, "own") catch why -> "no: ${why}"
         write_file("${at}/packages/std-avra/src/a.av", "fn f() -> int { 2 }\n")
-        let linked = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        let linked = compiler_key_at(at, "own") catch why -> "no: ${why}"
         write_file(
             "${at}/packages/avra3/src/main.av",
             "use @std.avra.{f}\nfn main() -> int { 2 }\n",
         )
-        let changed = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
-        let in_place = compiler_key_at(at, SpecJudge.Avra3, "in-place") catch why -> "no: ${why}"
-        let by = compiler_key_at(at, SpecJudge.Avra2, "own") catch why -> "no: ${why}"
+        let changed = compiler_key_at(at, "own") catch why -> "no: ${why}"
+        let in_place = compiler_key_at(at, "in-place") catch why -> "no: ${why}"
         named != base &&
             noted != named &&
             linked != noted &&
             changed != linked &&
-            in_place != changed &&
-            by != changed
+            in_place != changed
     }
     then "fold the runner's warm list to the key git folds" {
         must(
@@ -754,8 +741,8 @@ spec "the key of a tree's own avra3" {
                 ],
             ).outcome(),
         )
-        let warm = compiler_key_warm(listed, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
-        let git = compiler_key_at(listed, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
+        let warm = compiler_key_warm(listed, "own") catch why -> "no: ${why}"
+        let git = compiler_key_at(listed, "own") catch why -> "no: ${why}"
         warm == git && !warm.starts_with("no:")
     }
 }
@@ -1091,7 +1078,6 @@ spec "a compiler of a known key" {
                 room: RemoteRoom.Share,
                 store: RemoteStore.Shared,
                 package: "p",
-                judge: SpecJudge.Avra3,
                 files: [],
                 line: RemoteLine { landed: landed },
             }
@@ -1106,7 +1092,6 @@ spec "a compiler of a known key" {
             room: RemoteRoom.Share,
             store: RemoteStore.Shared,
             package: "p",
-            judge: SpecJudge.Avra3,
             files: [],
             line: RemoteLine { landed: "aa11" },
         }
@@ -1118,7 +1103,6 @@ spec "a compiler of a known key" {
             room: RemoteRoom.Share,
             store: RemoteStore.Shared,
             package: "p",
-            judge: SpecJudge.Avra3,
             files: [],
         }
         let landing = round with { own: landing_own("abc") }
@@ -1181,7 +1165,6 @@ spec "a spec line reads the in-place avra3 only under this run's stamp" {
         room: RemoteRoom.Share,
         store: RemoteStore.Shared,
         package: "packages/p",
-        judge: SpecJudge.Avra3,
         files: [],
     }
     let test = round.test_of(RemoteTest { file: "src/a_spec.av", home: "packages/p" })

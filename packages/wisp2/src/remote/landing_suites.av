@@ -2,47 +2,17 @@
 use remote.dealing.{RemoteLine}
 use remote.github.{RemoteName}
 use remote.package_tests.{RemotePackage}
-use remote.room.{RemoteRoom, RemoteStore}
+use remote.room.{RemoteStore}
 use remote.round.{RemoteRound, capped_runners}
 use remote.runner.{Runner}
-use remote.spec_verdict.{compile_regressions}
 use remote.trunk.{TrunkFollow}
 use remote.wire.{RemoteToken}
 use runs.commit.{WispCommit}
 use runs.verdict.{SpecRun, counted}
 
 /// One affected package's suite run for land: every file over `runners` runners, judged beside the trunk `base`, by the tree's own
-/// avra3 built once per runner where the package is judged by avra3. Where the package is still judged by avra2, its test
-/// files are first built with the tree's own avra3 (compile only, never run) and a file that compiled on the trunk and does
-/// not compile now refuses the suite. `taken` is shared by the suites of one land run.
+/// avra3 built once per runner. `taken` is shared by the suites of one land run.
 export type LandSuite = { package: RemotePackage, files: int, verdict: Result<string, string>, runs: List<SpecRun>, counts: string, note: string }
-
-/// Build every test file of `package` with the composed tree's own `avra3` (`own` from the tree's root), never run it, and
-/// name the files that compiled on the trunk in `trunk` and do not compile now. None where the package is judged by avra3.
-export fn land_compiles(
-    package: RemotePackage,
-    runners: int,
-    taken: Cell<List<RemoteName>>,
-    most: int,
-    retries: Cell<int>,
-    own: string,
-    trunk: WispCommit? = null,
-) -> Result<List<string>, string> {
-    let first = RemoteRound.of(package, RemoteRoom.Share, RemoteStore.Shared)?
-    if first.judge is .Avra3 || first.files.is_empty() { return .Ok([]) }
-    let base? = trunk ?? first.trunk else { fail "no trunk commit to compare ${package}'s compile against" }
-    let count = [capped_runners(runners), first.files.length].min()!
-    let round = first with { taken: taken, most: most, retries: retries, own: own, compile_only: true, keeps: true, progress: false, trunk: null, follow: TrunkFollow { behind: true } }
-    let _ = round.ran_alone(count)?
-    let done = round.done.get()
-    if done.length < round.files.length {
-        fail "${round.files.length - done.length} of ${round.files.length} test files of ${package} did not compile-check"
-    }
-    let broken = [r.file for r in done if match r.verdict { .Broke(_) -> true, .Ran(_, _) or .NotHost -> false }]
-    if broken.is_empty() { return .Ok([]) }
-    let before = round.trunk_runs(base, count, broken)?
-    .Ok(compile_regressions(before, done))
-}
 
 /// Where a landing of `tip` has the first compiler of the tree on each runner, from the tree's root.
 export fn landing_own(tip: string) -> string { "build/own/${tip}" }
@@ -62,7 +32,7 @@ export fn first_key(tip: string) -> Result<string, string> { (first_round(tip)?)
 /// The round of no file that only has that compiler stand.
 fn first_round(tip: string) -> Result<RemoteRound, string> {
     .Ok(
-        RemoteRound.of(RemotePackage("avra3"), RemoteRoom.Whole, RemoteStore.Shared)? with { files: [], own: landing_own(tip), follow: TrunkFollow { behind: true } },
+        RemoteRound.of(RemotePackage("avra3"), RemoteStore.Shared)? with { files: [], own: landing_own(tip), follow: TrunkFollow { behind: true } },
     )
 }
 
@@ -97,7 +67,7 @@ export fn line_judged(
     retries: Cell<int>,
     own: string,
 ) -> int {
-    match RemoteRound.of(RemotePackage("avra3"), RemoteRoom.Whole, RemoteStore.Shared) {
+    match RemoteRound.of(RemotePackage("avra3"), RemoteStore.Shared) {
         .Err(why) -> line.ended.set(why),
         .Ok(first) -> {
             let shared = first with { files: [], line: line, taken: taken, most: runners, retries: retries, own: own, progress: false, trunk: null, follow: TrunkFollow { behind: true } }
@@ -124,20 +94,14 @@ export fn land_suite(
     trunk: WispCommit? = null,
     later: Cell<List<RemoteRound>>? = null,
 ) -> Result<LandSuite, string> {
-    let whole = RemoteRound.of(package, RemoteRoom.Share, RemoteStore.Shared)?
+    let whole = RemoteRound.of(package, RemoteStore.Shared)?
     let looks = line.looks.get(package.of)
     let first = if looks == null {
         whole with { trunk: trunk ?? whole.trunk }
     } else {
         whole with { trunk: null, files: whole.files.filter((f) -> looks!.contains(f.file.of)) }
     }
-    if first.judge is .Avra2 && looks == null {
-        let broken = land_compiles(package, most, taken, most, retries, own, first.trunk)?
-        if !broken.is_empty() {
-            fail "avra3 does not compile ${broken.length} test file(s) of ${package} that compiled on the trunk:\n    ${broken.join("\n    ")}"
-        }
-    }
-    let round = first with { taken: taken, most: most, retries: retries, own: if first.judge is .Avra3 { own } else { "" }, keeps: true, later: later, line: line, shares: first.judge is .Avra3, progress: false, reds: true, follow: TrunkFollow { behind: true } }
+    let round = first with { taken: taken, most: most, retries: retries, own: own, keeps: true, later: later, line: line, shares: true, progress: false, reds: true, follow: TrunkFollow { behind: true } }
     let verdict = if round.files.is_empty() {
         .Err("no test files in ${package}")
     } else {

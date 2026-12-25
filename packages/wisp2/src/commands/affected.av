@@ -5,49 +5,31 @@
 //! let go of is asked again), and what lies in a folder one of its files told it read past those (`read_past.av`). A
 //! change to any test owes the suite that holds every test to a law. A change inside THE NEW COMPILER — a package
 //! avra3's library is made of, or the runtime it links — owes every suite, since the new compiler builds every one. The OLD compiler's packages owe nothing: `cli`, what reaches it, and what outside the new compiler only
-//! they reach. Suites are ordered by how much of the new compiler each one's library reaches, most first.
-//!
-//! `--run` runs each by build/avra2 under tools/watch.sh, as many at once as the machine holds, and judges each against
-//! `tools/affected.baseline`, the suites known red: a suite newly red fails, and so does a known one whose count moved
-//! or that went green — until its line says so. Where the change reached the new compiler, `--run` then builds avra3 from
-//! the tree and judges what it costs (`measure`) and whether it is right (`prove`).
+//! they reach. Suites are ordered by how much of the new compiler each one's library reaches, most first. Each is run by
+//! `wisp2 remote test <package>`.
 //!
 //!     wisp2 affected [<base>]          the suites owed, in the order they start
-//!     wisp2 affected [<base>] --run    each run and judged
-use @std.cli.{CliResult, Runnable, arg, command, flag}
-use @std.io.{exists, make_dirs, text_at, write_text}
+use @std.cli.{CliResult, Runnable, arg, command}
+use @std.io.{exists, text_at}
 use @std.path.{file_name, joined_path, normalized}
-use @std.process.{Command, Outcome, Streams, parallel}
-use @std.process.at_once.{processes_at_once}
-use @std.text.{parse_int, text_before}
+use @std.text.{text_before}
 use @std.toml.{TomlDoc, parse_toml, toml_field, toml_text}
-use commands.measure.{costs_judged}
-use commands.prove.{asked_for, commits_made, proven}
-use commands.steps.{git_said, printed, run_of, step, told, tree_root}
+use commands.steps.{git_said, printed, run_of, step, told}
 use remote.compiler_key.{names_in}
 use remote.known.{main_checkout}
 use remote.lane.{RemoteLane}
 use remote.read_past.{is_past, past_told}
 use remote.spec_key.{PAST, VERDICTS, found_by, is_found, named_by, places_of}
 use remote.tree.{RemoteFile, RemoteTree}
-use runs.way.{STANDING, standing_compiler}
 
 type AffectedCmd = {}
 
 impl Runnable for AffectedCmd {
-    fn run(args: CliResult) -> int {
-        let base = args.arg("base")
-        if args.has_flag("run") {
-            told("affected --run", "the suites a change owes, each run and judged", () -> ran(base))
-        } else {
-            told("affected", "the suites a change owes", () -> listed(base))
-        }
-    }
+    fn run(args: CliResult) -> int { told("affected", "the suites a change owes", () -> listed(args.arg("base"))) }
 }
 
 export command affected {
     description: "The suites a change owes — its packages and every package reaching them, or every suite when the new compiler changed"
-    flags: [run]
     args: [base]
     run: AffectedCmd {}
 }
@@ -56,20 +38,13 @@ export arg base {
     description: "the commit the change is read against (default: the tree's merge-base with its trunk)"
 }
 
-export flag run {
-    description: "run each suite owed by build/avra2 under tools/watch.sh, judged against tools/affected.baseline"
-}
-
 /// Where the packages stand; the new compiler's package and the old one's; the runtime every program links; the
-/// package whose suite holds every test of the tree to a law (`waits_law`), so a change to any test owes it; the
-/// suites known red; where what each suite said is kept.
+/// package whose suite holds every test of the tree to a law (`waits_law`), so a change to any test owes it.
 const PACKAGES = "packages"
 const NEW_COMPILER = "avra3"
 const OLD_COMPILER = "cli"
 const RUNTIME = "runtime/"
 const TESTS_JUDGE = "wisp"
-const BASELINE = "tools/affected.baseline"
-const LOGS = "build/affected"
 
 /// A package of the tree: its directory under `packages/`, the packages its library reaches, the packages any of its
 /// files reach, whether it carries a suite — a file of specs, or a program beside its `.expected` — how many
@@ -88,41 +63,12 @@ export type Owed = {
     alike: Map<string, List<string>>,
 }
 
-/// A suite known red: its package, its count of failures (`broken` where it never counts them), and why.
-type Known = { dir: string, failed: string, why: string }
-
-/// A suite run: its package, its failures as a baseline line spells them (empty where none), and what it said.
-type Ran = { dir: string, failed: string, said: string, took_ms: int }
-
 /// The suites owed, each said.
 fn listed(base: string) -> Result<string, string> {
     let o = derived(base)?
     for s in o.suites { println("    ${s}") }
     .Ok(summary(o))
 }
-
-/// The suites owed, run at once as far as the machine holds, each judged against the baseline.
-fn ran(base: string) -> Result<string, string> {
-    let o = step("derive", () -> derived(base))?
-    let known = baseline()?
-    let runs = step("run", () -> suites_ran(o.suites))?
-    let _ = make_dirs(LOGS) catch { fail "${LOGS} could not be made" }
-    for r in runs { let _ = write_text(log_of(r.dir), r.said) catch { fail "${log_of(r.dir)} could not be written" } }
-    for r in runs { println("    ${mark(r, known)} ${r.dir}  ${r.took_ms / 1000}s${spelled_failures(r)}") }
-    let wrong = [w for r in runs for w in judged(r, known)]
-    if !wrong.is_empty() { fail "${wrong.join("\n\n  ✗ ")}" }
-    let measures = if o.compiler { "; ${measured()?}" } else { "" }
-    "${summary(o)} — ${runs.filter(it.failed.is_empty()).length} green, ${runs.filter(!it.failed.is_empty()).length} known red${measures}"
-}
-
-/// What the new compiler costs, held to its limits, and whether every way of building with it agrees: owed by a change that reached it, avra3 built from the tree first.
-fn measured() -> Result<string, string> {
-    let avra3 = step("avra3", () -> compiler_built())?
-    "${costs_judged(avra3)?}; ${proven(asked_for([], commits_made())?, avra3, tree_root()?)?}"
-}
-
-/// avra3 built from the tree where it does not stand, and where it stands.
-fn compiler_built() -> Result<string, string> { standing_compiler(tree_root()?, STANDING) }
 
 /// `names` in byte order, so what is listed of them reads the same on every machine.
 fn in_order(names: List<string>) -> List<string> {
@@ -315,94 +261,4 @@ fn trunk_base() -> Result<string, string> {
     if program != null && git_said(["merge-base", "--is-ancestor", program!, "origin/main"]) == null { return .Ok(program!) }
     let main? = git_said(["merge-base", "HEAD", "origin/main"]) else { fail "this tree's trunk is not known here (no origin/program or origin/main) — name a base" }
     .Ok(main)
-}
-
-/// Each suite of `dirs` run by build/avra2 under the watchdog, as many at once as the machine holds.
-fn suites_ran(dirs: List<string>) -> Result<List<Ran>, string> {
-    let tree = tree_root()?
-    let cs = [suite_command(tree, d)? for d in dirs]
-    let outs = parallel(cs, processes_at_once()) catch { fail "the suites could not be run" }
-    .Ok([ran_of(d, outs[i]) for i, d in dirs])
-}
-
-/// The suite of the package at `dir` as a command: build/avra2 standing in it, under tools/watch.sh.
-fn suite_command(tree: string, dir: string) -> Result<Command, string> {
-    let at = joined_path(tree, joined_path(PACKAGES, dir))
-    let c = run_of(
-        "sh",
-        [
-            joined_path(tree, "tools/watch.sh"),
-            SUITE_CAP_MB,
-            joined_path(tree, "build/avra2"),
-            "test",
-        ],
-    )?
-    .Ok(c with { cwd: at, streams: Streams.Captured, env: c.env.with_var("AVRA_CWD", at) })
-}
-
-/// The memory a suite may grow to before the watchdog ends it.
-const SUITE_CAP_MB = "6000"
-
-/// A suite's outcome read: its failures summed over every package it ran, `broken` where it failed without counting.
-fn ran_of(dir: string, o: Outcome) -> Ran {
-    let said = "${o.out.stdout}${o.out.stderr}"
-    let counts = [n for line in said.split("\n") if line.contains(" failed, ") && line.contains(" passed in ") for n in [parse_int(line.trim().split(" ")[0]) ?? -1]]
-    let failed = counts.sum()
-    let spelled = when {
-        o.exit is .Clean && failed == 0 -> ""
-        counts.is_empty() || counts.contains(-1) -> "broken"
-        _ -> "${failed}"
-    }
-    Ran { dir: dir, failed: spelled, said: said, took_ms: o.took_ms }
-}
-
-/// What is wrong with `r` against the suites known red: nothing, or one finding.
-fn judged(r: Ran, known: List<Known>) -> List<string> {
-    let want = known.find(it.dir == r.dir)?.failed ?? ""
-    if r.failed == want { return [] }
-    if r.failed.is_empty() { return ["${r.dir}: green — strike its line in ${BASELINE}"] }
-    let was = if want.is_empty() { "newly red" } else { "where its line in ${BASELINE} says ${want}" }
-    [
-        "${r.dir}: ${r.failed} failed, ${was} — all it said is in ${log_of(r.dir)}, its last:\n${tail(r.said)}",
-    ]
-}
-
-/// How a run reads beside its name: passed, known red, or wrong.
-fn mark(r: Ran, known: List<Known>) -> string {
-    when {
-        !judged(r, known).is_empty() -> "✗"
-        r.failed.is_empty() -> "✓"
-        _ -> "·"
-    }
-}
-
-/// A run's failures as its line says them.
-fn spelled_failures(r: Ran) -> string { if r.failed.is_empty() { "" } else { "  ${r.failed} failed" } }
-
-/// Where all a suite said is kept.
-fn log_of(dir: string) -> string { "${LOGS}/${dir}.log" }
-
-/// The last lines of what a suite said.
-fn tail(said: string) -> string {
-    let lines = said.trim().split("\n")
-    lines.drop([lines.length - TAIL_LINES, 0].max() ?? 0).map("      ${it}").join("\n")
-}
-
-const TAIL_LINES = 16
-
-/// The suites known red, a line each: `<package> <failures|broken> — <why>`, `#` beginning a comment.
-fn baseline() -> Result<List<Known>, string> {
-    let text? = text_at(BASELINE) else { fail "no ${BASELINE} — it lists the suites known red, and may list none" }
-    let lines = [l.trim() for l in text.split("\n") if !l.trim().is_empty() && !l.trim().starts_with("#")]
-    let read = [known_of(l) for l in lines]
-    let bad = [l for i, l in lines if read[i] == null]
-    if !bad.is_empty() { fail "${BASELINE} holds a line that is not `<package> <failures|broken> — <why>`: ${bad[0]}" }
-    .Ok([k! for k in read])
-}
-
-/// A baseline line read; none where it is not one.
-fn known_of(line: string) -> Known? {
-    let words = line.split(" ")
-    if words.length < 4 || words[2] != "—" { return null }
-    Known { dir: words[0], failed: words[1], why: words.drop(3).join(" ") }
 }

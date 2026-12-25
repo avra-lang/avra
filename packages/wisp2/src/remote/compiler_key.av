@@ -6,7 +6,7 @@ use @std.process.{exit}
 use commands.steps.{printed, run_of}
 use remote.in_turn.{in_turn}
 use remote.lane.{RemoteLane}
-use remote.package_tests.{SpecJudge}
+use remote.package_tests.{JUDGE}
 use remote.round.{names_known}
 use remote.runner.{KEPT_PACK}
 use remote.spec_key.{NAMES_LISTED}
@@ -57,21 +57,16 @@ fn file_path(file: RemoteFile) -> string {
     if at < 0 { "" } else { file.of.substring(at + 1, file.of.length) }
 }
 
-/// The content key of a tree's own avra3 from its files, its compiler source paths, the judge and the build mode.
-export fn compiler_key_of(
-    files: List<RemoteFile>,
-    sources: List<string>,
-    judge: SpecJudge,
-    mode: string,
-) -> string {
+/// The content key of a tree's own avra3 from its files, its compiler source paths and the build mode.
+export fn compiler_key_of(files: List<RemoteFile>, sources: List<string>, mode: string) -> string {
     let named = marked(sources)
-    compiler_key_folded(files.filter((f) -> named.has(file_path(f))).map((f) -> f.of), judge, mode)
+    compiler_key_folded(files.filter((f) -> named.has(file_path(f))).map((f) -> f.of), mode)
 }
 
 /// That key from its sources alone, each `<blob> <path>`, in path order.
-export fn compiler_key_folded(sources: List<string>, judge: SpecJudge, mode: string) -> string {
+export fn compiler_key_folded(sources: List<string>, mode: string) -> string {
     let digest = blake3_hex(sources.join("\n").bytes()).substring(0, 12)
-    blake3_hex("${digest}|${judge.word()}|${mode}|${STANDS_ALONE}".bytes()).substring(0, 16)
+    blake3_hex("${digest}|${JUDGE}|${mode}|${STANDS_ALONE}".bytes()).substring(0, 16)
 }
 
 /// The mode of one generation, built by the runner's compiler: the first a landing's row and every round over the tree ask for.
@@ -86,24 +81,22 @@ export fn names_in(root: string, files: List<RemoteFile>) -> Result<List<string>
 }
 
 /// The content key of the tree's own avra3 at `root`.
-export fn compiler_key_at(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
+export fn compiler_key_at(root: string, mode: string) -> Result<string, string> {
     let lane = RemoteLane { id: RemoteLaneId("key"), root: root, home: "." }
     let files = RemoteTree { lane: lane }.files()?
     let sources = compiler_sources_in(root, files)?
-    .Ok(compiler_key_of(files, sources, judge, mode))
+    .Ok(compiler_key_of(files, sources, mode))
 }
 
 /// The content key of the tree's own avra3 at `root`, from the runner's file list when git stands nowhere: the same
 /// sources, in path order, folded the same way.
-export fn compiler_key_warm(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
+export fn compiler_key_warm(root: string, mode: string) -> Result<string, string> {
     let listed = text_at(joined_path(root, ".warm-list")) ?? ""
     if listed.is_empty() { fail "no .warm-list under ${root}" }
     let script = joined_path(root, "tools/compiler-sources.sh")
     let line = "sh '${script}' filter-warm '${root}' | LC_ALL=C sort -k2"
     let asked = run_of("sh", ["-c", line])? with { cwd: root, stdin: .Text(listed) }
-    .Ok(
-        compiler_key_folded((printed(asked)?).split("\n").filter((l) -> !l.is_empty()), judge, mode),
-    )
+    .Ok(compiler_key_folded((printed(asked)?).split("\n").filter((l) -> !l.is_empty()), mode))
 }
 
 /// The word that has avra3 build one file that stands alone, the only form a compiler is kept in and handed on: a development
@@ -112,9 +105,9 @@ export fn compiler_key_warm(root: string, judge: SpecJudge, mode: string) -> Res
 export const STANDS_ALONE = "link=whole"
 
 /// The content key of the tree's own avra3 at `root`, by git where it keeps the tree and by the runner's list elsewhere.
-export fn compiler_key_in(root: string, judge: SpecJudge, mode: string) -> Result<string, string> {
-    if exists(joined_path(root, ".git")) { return compiler_key_at(root, judge, mode) }
-    compiler_key_warm(root, judge, mode)
+export fn compiler_key_in(root: string, mode: string) -> Result<string, string> {
+    if exists(joined_path(root, ".git")) { return compiler_key_at(root, mode) }
+    compiler_key_warm(root, mode)
 }
 
 /// The line that keeps the compiler at `target`, from a tree's root, as `key` in its runner's own store, whole or not at all,

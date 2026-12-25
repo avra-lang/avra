@@ -29,7 +29,6 @@ use remote.tree.{
     heavy_refusal,
     sent_at_all,
 }
-use remote.package_tests.{SpecJudge}
 use remote.round.{RemoteRound}
 use remote.wire.{RemoteLaneId, RemoteMade, RemoteStatus, RemotePlace, RemoteStood, RemoteToken}
 use remote.compiler_key.{tree_build}
@@ -173,22 +172,14 @@ fn pack_bench(name: string) -> string {
         .split("\n")
     write_file("${first}/.warm-list", "${hashed[0]} a\n${hashed[1]} packages/p.av\n")
     let _ = elf("${first}/build/avra", 183)
-    let _ = elf("${first}/build/avra2", 183)
     let _ = elf("${first}/build/avra3", 183)
     at
 }
 
-/// The first twelve letters of the sha256 of the pack bench's avra2.
-fn avra2_identity(at: string) -> string {
-    by_sh(
-        "if command -v sha256sum >/dev/null 2>&1; then sha256sum ${at}/first/build/avra2 | cut -c1-12; else shasum -a 256 ${at}/first/build/avra2 | cut -c1-12; fi",
-    ).trim()
-}
-
-/// What the pack check says of the bench at `at` for `expected` avra2 identity.
-fn pack_problems(at: string, expected: string) -> string {
+/// What the pack check says of the bench at `at`.
+fn pack_problems(at: string) -> string {
     bash(
-        "eval \"\$(sed -n '/^runner_machine()/p; /^sha12()/p; /^elf_problem()/,/^}/p; /^tree_problem()/,/^}/p; /^pack_problems()/,/^}/p' src/remote/host/boot.sh)\"; runner_machine() { echo 183; }; WARM_FIRST=${at}/first WARM_LANES=${at}/lanes WARM_TRUNKS=${at}/trunk pack_problems '${expected}'",
+        "eval \"\$(sed -n '/^runner_machine()/p; /^elf_problem()/,/^}/p; /^tree_problem()/,/^}/p; /^pack_problems()/,/^}/p' src/remote/host/boot.sh)\"; runner_machine() { echo 183; }; WARM_FIRST=${at}/first WARM_LANES=${at}/lanes WARM_TRUNKS=${at}/trunk pack_problems",
     )
 }
 
@@ -1078,12 +1069,12 @@ spec "wisp2/remote" {
         let _ = there(
             at,
             "run",
-            "printf '#!/bin/sh\\n' > ${at}/first/build/avra2; chmod +x ${at}/first/build/avra2; : ",
+            "printf '#!/bin/sh\\n' > ${at}/first/build/avra; chmod +x ${at}/first/build/avra; : ",
         )
-        // command -v avra2
-        let ran = there(at, "go t 7 . share Y29tbWFuZCAtdiBhdnJhMg== -")
+        // command -v avra
+        let ran = there(at, "go t 7 . share Y29tbWFuZCAtdiBhdnJh -")
         then "stands beside the lane's own packages, for it reads the ones beside it" {
-            ran.trim() == "${tree_there(at, "t")}/.warm-bin/avra2"
+            ran.trim() == "${tree_there(at, "t")}/.warm-bin/avra"
         }
     }
     given "a run of each of two lanes on one runner" {
@@ -1104,14 +1095,14 @@ spec "wisp2/remote" {
     }
     given "a compiler the lane holds at the same time" {
         let at = laid_bench("equipped-same")
-        write_file("${at}/first/build/avra2", "#!/bin/sh\necho new\n")
-        write_file("${at}/lanes/t/.warm-bin/avra2", "#!/bin/sh\necho old\n")
+        write_file("${at}/first/build/avra", "#!/bin/sh\necho new\n")
+        write_file("${at}/lanes/t/.warm-bin/avra", "#!/bin/sh\necho old\n")
         let _ = by_sh(
-            "chmod +x ${at}/first/build/avra2 ${at}/lanes/t/.warm-bin/avra2; touch -r ${at}/first/build/avra2 ${at}/lanes/t/.warm-bin/avra2",
+            "chmod +x ${at}/first/build/avra ${at}/lanes/t/.warm-bin/avra; touch -r ${at}/first/build/avra ${at}/lanes/t/.warm-bin/avra",
         )
         let _ = there(at, "go t 8 . share dHJ1ZQ== -")
         then "is replaced by the disk's, though the times agree" {
-            (read_text("${at}/lanes/t/.warm-bin/avra2") catch "") == "#!/bin/sh\necho new\n"
+            (read_text("${at}/lanes/t/.warm-bin/avra") catch "") == "#!/bin/sh\necho new\n"
         }
     }
     given "a run that changed its tree" {
@@ -1231,7 +1222,8 @@ spec "wisp2/remote" {
     }
     given "a lane's tree saved" {
         let at = laid_bench("save")
-        write_file("${at}/first/build/avra2", "the compiler")
+        write_file("${at}/first/build/avra", "the compiler")
+        write_file("${at}/first/build/avra2", "one no line is given")
         write_file("${at}/first/old", "gone since")
         write_file("${at}/lanes/t/build/avra3", "the lane's own")
         // what puts the disk by answers at once here
@@ -1244,9 +1236,10 @@ spec "wisp2/remote" {
         then "is the one a new lane starts as, and what was built before stands" {
             said("${at}/first/a") == "old a" &&
                 !exists("${at}/first/old") &&
-                said("${at}/first/build/avra2") == "the compiler" &&
+                said("${at}/first/build/avra") == "the compiler" &&
                 said("${at}/first/build/avra3") == "the lane's own"
         }
+        then "holds no compiler but those a line is given" { !exists("${at}/first/build/avra2") }
     }
     given "a save's parts put up and old ones let go, by a runner that holds a token" {
         let at = plain("token")
@@ -1896,7 +1889,6 @@ spec "wisp2/remote" {
             room: RemoteRoom.Share,
             store: RemoteStore.Shared,
             package: "p",
-            judge: SpecJudge.Avra3,
             files: [],
             token: RemoteToken("9-1"),
         }
@@ -2335,7 +2327,7 @@ spec "wisp2/remote" {
     given "a save while a run is live" {
         let at = laid_bench("kept-busy")
         write_file("${at}/lanes/live/a", "a")
-        write_file("${at}/lanes/live/.warm-bin/avra2", "compiler")
+        write_file("${at}/lanes/live/.warm-bin/avra", "compiler")
         write_file("${at}/lanes/live/packages/p/.avra-cache/keep", "cache")
         write_file("${at}/lanes/old/a", "a")
         write_file("${at}/warm/live/7", "live share\n")
@@ -2346,7 +2338,7 @@ spec "wisp2/remote" {
         let _ = kept_only(at)
         then "keeps its lane, caches and every store while live, and still lets go of what ended" {
             exists("${at}/lanes/live/a") &&
-                exists("${at}/lanes/live/.warm-bin/avra2") &&
+                exists("${at}/lanes/live/.warm-bin/avra") &&
                 exists("${at}/lanes/live/packages/p/.avra-cache/keep") &&
                 exists("${at}/tmp/7/a") &&
                 exists("${at}/store/answers/00/a") &&
@@ -2452,42 +2444,32 @@ spec "wisp2/remote" {
     }
     given "a whole runner pack" {
         let at = pack_bench("pack-whole")
-        then "passes the boot check" { pack_problems(at, avra2_identity(at)).trim().is_empty() }
+        then "passes the boot check" { pack_problems(at).trim().is_empty() }
     }
     given "a runner pack whose compiler is built for another machine" {
         let at = pack_bench("pack-arch")
         let _ = elf("${at}/first/build/avra3", 62)
         then "is refused, naming the compiler and both machines" {
-            let why = pack_problems(at, avra2_identity(at))
+            let why = pack_problems(at)
             why.contains("avra3 is built for machine 62") && why.contains("this runner is 183")
         }
     }
     given "a runner pack whose saved tree is missing a compiler" {
         let at = pack_bench("pack-missing")
-        let _ = by_sh("rm ${at}/first/build/avra2")
+        let _ = by_sh("rm ${at}/first/build/avra")
         then "is refused, naming the missing file" {
-            pack_problems(at, "0123456789ab").contains("missing ${at}/first/build/avra2")
-        }
-    }
-    given "a runner pack whose avra2 is not the published compiler" {
-        let at = pack_bench("pack-identity")
-        then "is refused, naming both identities" {
-            let why = pack_problems(at, "0123456789ab")
-            why.contains("avra2 identity is ${avra2_identity(at)}") &&
-                why.contains("published one is 0123456789ab")
+            pack_problems(at).contains("missing ${at}/first/build/avra")
         }
     }
     given "a runner pack whose saved tree is not what its list says" {
         let at = pack_bench("pack-tree")
         write_file("${at}/first/a", "changed\n")
         then "is refused, naming the file" {
-            pack_problems(at, avra2_identity(at)).contains("the saved tree has a unlike its list")
+            pack_problems(at).contains("the saved tree has a unlike its list")
         }
         write_file("${at}/first/.warm-was", "")
         then "a change cut short too" {
-            pack_problems(at, avra2_identity(at)).contains(
-                "the saved tree holds a half-applied change",
-            )
+            pack_problems(at).contains("the saved tree holds a half-applied change")
         }
     }
     given "a runner pack whose saved tree keeps its last change and a link to a directory" {
@@ -2497,7 +2479,7 @@ spec "wisp2/remote" {
             "cd ${at}/first && mkdir -p d && ln -s d l && echo \"\$(printf d | git hash-object --stdin) l\" >> .warm-list",
         )
         then "passes, the link hashed as the path it names" {
-            pack_problems(at, avra2_identity(at)).trim().is_empty()
+            pack_problems(at).trim().is_empty()
         }
     }
     given "a runner pack holding a lane whose compiler is another machine's" {
@@ -2505,9 +2487,7 @@ spec "wisp2/remote" {
         write_file("${at}/lanes/old/.warm-list", "")
         let _ = elf("${at}/lanes/old/.warm-bin/avra3", 62)
         then "is refused, naming the lane and the compiler" {
-            pack_problems(at, avra2_identity(at)).contains(
-                "${at}/lanes/old/.warm-bin/avra3 is built for machine 62",
-            )
+            pack_problems(at).contains("${at}/lanes/old/.warm-bin/avra3 is built for machine 62")
         }
     }
     given "a save whose pack did not pass its boot check" {
@@ -2521,7 +2501,7 @@ spec "wisp2/remote" {
     given "a save whose pack passed its boot check" {
         let said = saved_with(
             "pack-ok",
-            "ok: pack 20261217000000, 1 parts: architecture, compiler identity and trees are whole",
+            "ok: pack 20261217000000, 1 parts: architecture, compilers and trees are whole",
         )
         then "moves warm-runner's pointer last, after the verdict" {
             said.contains("PUT") && said.contains("passed its check") && said.contains("saved=0")

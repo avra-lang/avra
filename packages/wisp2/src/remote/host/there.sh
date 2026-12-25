@@ -247,7 +247,7 @@ given_said() {
 # anywhere else a lane's change to one would be judged by the saved tree's.
 equipped() {
   mkdir -p "$LANES/$1/.warm-bin"
-  for c in avra avra2 avra3; do f=$FIRST/build/$c; t=$LANES/$1/.warm-bin/$c
+  for c in avra avra3; do f=$FIRST/build/$c; t=$LANES/$1/.warm-bin/$c
     [ $c != avra3 ] || f=$(given)
     if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ] || ! cmp -s "$f" "$t"; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
   done
@@ -939,7 +939,7 @@ compiler_id() {
     fi
     for d in "$LANES/$1/.warm-bin" "$TRUNKS"/*; do
       [ -d "$d" ] || continue
-      for c in avra avra2 avra3; do
+      for c in avra avra3; do
         b="$d/$c"; [ -f "$b" ] || continue
         printf 'bin %s %s\n' "$b" "$(perl -MTime::HiRes=stat -e 'my @s = stat shift; printf "%s %s %.6f %.6f", $s[1], $s[7], $s[9], $s[10]' "$b")"
       done
@@ -1490,5 +1490,5 @@ B
     theirs=$(unended | while read -r r by _ t _; do ! is_called "$r" "$by" "$t" "$l" "$@" || { : > "$W/runs/$r/stopped"; echo "$r"; }; done)
     for r in $theirs; do ended "$r"; echo "$r"; done ;;
   stop) h=$(held | awk -v l="${2:-}" '$1 != l { print $1 }' | sort -u | paste -sd' ' -); [ -z "$h" ] || { echo "$h"; exit 0; }; touch "$W/ending" "$W/down"; while kill -0 "$(cat "$W/sshd.pid")" 2>/dev/null; do sleep 0.1; done ;;
-  save) laid; rsync -a --delete --exclude="/.warm-bin" --filter="P /build/***" --filter="P /packages/*/build/***" "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
+  save) laid; rsync -a --delete --exclude="/.warm-bin" --filter="P /build/***" --filter="P /packages/*/build/***" "$LANES/$2/" "$FIRST/" || exit 1; find "$FIRST/build" -maxdepth 1 -name 'avra*' ! -name avra ! -name avra3 -delete; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac

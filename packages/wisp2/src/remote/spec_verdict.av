@@ -1,34 +1,12 @@
 //! WHAT ONE RUN OF A TEST CAME TO: its verdict, read from what it said and how it ended, and whether that is a verdict at all.
 use @std.io.{text_at}
 use @std.path.{joined_path}
-use commands.steps.{printed}
 use remote.dealing.{BEGUN}
 use remote.hand.{HandTold, wanted_memory, told_text}
 use remote.package_tests.{RemoteTest}
 use remote.round.{JUDGED_FILE}
 use remote.runner.{Runner}
-use runs.unkept.{kept_or_told}
-use runs.verdict.{SpecLog, SpecRun, SpecVerdict}
-
-/// The files that compiled on the trunk in `before` and do not compile now, each named with its first error. Only a
-/// positive record counts as compiled: `.Ran(0, p)` with `p > 0`. A file the trunk did not have, did not run, ran with
-/// no case counted, or ran on another host is not a regression.
-export fn compile_regressions(before: List<SpecRun>, now: List<SpecRun>) -> List<string> {
-    mut bad: List<string> = []
-    for r in now {
-        let why = match r.verdict { .Broke(w) -> w, .Ran(_, _) -> "", .NotHost -> "" }
-        if why.is_empty() { continue }
-        let was? = before.find((b) -> b.file == r.file) else { continue }
-        let was_compiled = match was.verdict {
-            .Ran(0, passed) -> passed > 0,
-            .Ran(_, _) or .Broke(_) or .NotHost -> false,
-        }
-        if !was_compiled { continue }
-        if r.host != null && was.host != null && r.host != was.host { continue }
-        bad.push("${r.file}: ${why}")
-    }
-    bad
-}
+use runs.verdict.{SpecLog, SpecRun}
 
 /// The first line `err` or `out` says that stopped a compile: the first error word, else the first line, else the status.
 export fn first_compile_error(err: string, out: string, status: int) -> string {
@@ -97,37 +75,6 @@ export fn live_judges(done: List<SpecRun>, judges: Map<string, string>) -> Map<s
     judges.filter((e) -> live.contains(e.key))
 }
 
-/// `file` compiled with avra3, never run, which ended by `status` and left what it said in the directory `log` of the tree
-/// at `root`: `.Ran(0, 1)` where the build stood, `.Broke` with its first error word where it did not. Its judged count
-/// is kept beside it too, so the kept log reads back as the same run: a compile that stood says nothing on its streams.
-export fn compile_run(file: RemoteTest, root: string, log: string, status: int) -> SpecRun {
-    let at = joined_path(root, log)
-    if status == 0 {
-        let _ = kept_or_told(joined_path(at, JUDGED_FILE), "0 failed, 1 passed\n")
-        return SpecRun {
-            file: file.file.of,
-            verdict: .Ran(0, 1),
-            failures: [],
-            log: log,
-            status: status,
-        }
-    }
-    let why = first_compile_error(
-        text_at(joined_path(at, "err")) ?? "",
-        text_at(joined_path(at, "out")) ?? "",
-        status,
-    )
-    let _ = kept_or_told(joined_path(at, JUDGED_FILE), "${why}\n1 failed, 0 passed\n")
-    SpecRun {
-        file: file.file.of,
-        verdict: .Broke(why),
-        failures: [],
-        log: log,
-        said: [why],
-        status: status,
-    }
-}
-
 /// `file` run, which ended by `status` and left what it said in the directory `log` of the tree at `root`.
 export fn spec_run(file: RemoteTest, root: string, log: string, status: int) -> SpecRun {
     let at = joined_path(root, log)
@@ -141,16 +88,15 @@ export fn spec_run(file: RemoteTest, root: string, log: string, status: int) -> 
 /// What a test said that wrote `out` and `err`.
 fn heard_of(out: string, err: string) -> SpecLog { SpecLog("${out}\n${err}") }
 
-/// Whether a test holds by what its hand told of it: by its build alone where that is all that was asked.
-export fn told_green(told: HandTold, compile_only: bool) -> bool {
-    if compile_only { return told.status == 0 }
+/// Whether a test holds by what its hand told of it.
+export fn told_green(told: HandTold) -> bool {
     heard_of(told_text(told.out), told_text(told.err)).verdict(told.status).is_green()
 }
 
 impl RemoteTest {
     /// Its run by what its hand told of it, where that is not green; none where it is, or where it stopped for memory.
-    fn told_run(told: HandTold, compile_only: bool) -> SpecRun? {
-        if told_green(told, compile_only) { return null }
+    fn told_run(told: HandTold) -> SpecRun? {
+        if told_green(told) { return null }
         let err = told_text(told.err)
         let said = heard_of(told_text(told.out), err)
         let run = said.run_of(self.file.of, said.verdict(told.status), "") with { status: told.status }

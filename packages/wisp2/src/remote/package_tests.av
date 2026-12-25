@@ -3,7 +3,6 @@ use @std.io.{cleared, is_file, read_bytes, text_at}
 use @std.path.{dir_of, joined_path, relative_path}
 use @std.test.{HostKind, PROOF_KINDS}
 use @std.time.{now_ns}
-use @std.toml.{parse_toml, toml_text}
 use commands.steps.{git_said}
 use remote.hand.{HAND_BUILDS, HAND_RUNS, HAND_TIMED, made_mark}
 use remote.lane.{RemoteLane}
@@ -42,49 +41,28 @@ impl RemoteTest {
     }
 }
 
-/// The compiler that judges a package's specs. avra2 cannot read avra3's source, so avra3 judges its own until it judges
-/// every package's (MEANING 242).
-export enum SpecJudge {
-    Avra2
-    Avra3
-}
+/// The word a kept run, a compiler's key and a file's last time name avra3 by, which judges every package's specs.
+export const JUDGE: string = "avra3"
 
-impl SpecJudge {
-    /// The line that runs the test at `entry` from its package's directory, `avra2` the one that judges there. avra2 judges
-    /// a file of specs and a program alike. The tree's own avra3 builds the file as a program and prints the image's path
-    /// on stdout, and that image is judged, never a guessed one: one of specs is run, told the compiler it was made by, and
-    /// ends by counting them; any other is given to `avra3 test`, which holds it to its proofs and counts those. `own`,
-    /// where given, is an avra3 already built of the tree; where none is, the one built in place for the round builds the file.
-    fn line(
-        entry: string,
-        program: bool,
-        avra2: string = "avra2",
-        packages: string = "..",
-        own: string = "",
-    ) -> string {
-        let built = if own.is_empty() { "${packages}/avra3/build/avra3" } else { own }
-        match self {
-            .Avra2 -> "${avra2} test ${entry}",
-            .Avra3 -> {
-                let runs = if program {
-                    "exec \$${HAND_RUNS} ${built} test \$PWD/${entry} --built \"\$img\""
-                } else {
-                    "export AVRA_COMPILER=\$(realpath ${built}) && exec \$${HAND_RUNS} \"\$img\""
-                }
-                "img=\$(\$${HAND_BUILDS} ${built} \$PWD/${entry}${if program { "" } else { " \$${HAND_TIMED}" }}) && ${made_mark()} && ${runs}"
-            },
-        }
+/// How many files a runner judges at once: one store serves them all.
+export const JUDGED_AT_ONCE: int = 3
+
+/// The line that runs the test at `entry` from its package's directory. The tree's own avra3 builds the file as a program and
+/// prints the image's path on stdout, and that image is judged, never a guessed one: one of specs is run, told the compiler it
+/// was made by, and ends by counting them; any other is given to `avra3 test`, which holds it to its proofs and counts those.
+/// `own`, where given, is an avra3 already built of the tree; where none is, the one built in place for the round builds the file.
+export fn judging_line(entry: string, program: bool, packages: string = "..", own: string = "") -> string {
+    let built = if own.is_empty() { "${packages}/avra3/build/avra3" } else { own }
+    let runs = if program {
+        "exec \$${HAND_RUNS} ${built} test \$PWD/${entry} --built \"\$img\""
+    } else {
+        "export AVRA_COMPILER=\$(realpath ${built}) && exec \$${HAND_RUNS} \"\$img\""
     }
-
-    /// How it judges a program and a file of specs. A green is kept by it, so one judged another way is asked anew.
-    fn way() -> string { "${self.line("", true)} | ${self.line("", false)}" }
-
-    /// How many files a runner judges at once: one store serves them all. avra2 holds a whole package's program in memory for each.
-    fn width() -> int { match self { .Avra2 -> 1, .Avra3 -> 3 } }
-
-    /// The word its logs and the trunk cache name it by.
-    fn word() -> string { match self { .Avra2 -> "avra2", .Avra3 -> "avra3" } }
+    "img=\$(\$${HAND_BUILDS} ${built} \$PWD/${entry}${if program { "" } else { " \$${HAND_TIMED}" }}) && ${made_mark()} && ${runs}"
 }
+
+/// How a program and a file of specs are judged. A green is kept by it, so one judged another way is asked anew.
+export fn judging_way() -> string { "${judging_line("", true)} | ${judging_line("", false)}" }
 
 /// The status of a run `timeout` stopped.
 export const TIMED_OUT = 124
@@ -96,17 +74,6 @@ export const SPEC_BUILD_SECS = 2400
 
 impl RemotePackage {
     fn dir() -> string { "packages/${self.of}" }
-
-    /// The compiler its manifest's `[test] by` names to judge its specs: avra2 where it names none.
-    fn judge(root: string) -> Result<SpecJudge, string> {
-        let text = text_at(joined_path(root, "${self.dir()}/avra.toml")) ?? ""
-        let row = parse_toml(text).entries_of("test").find(it.key == "by")
-        match if row == null { null } else { toml_text(row!.value) } ?? "avra2" {
-            "avra2" -> .Ok(SpecJudge.Avra2),
-            "avra3" -> .Ok(SpecJudge.Avra3),
-            other -> .Err("`${self.of}`'s `[test] by` names `${other}`: avra2 or avra3 judge specs"),
-        }
-    }
 
     /// Its tests in the tree at `root`, by what git lists of it.
     fn tests(root: string) -> Result<List<RemoteTest>, string> {

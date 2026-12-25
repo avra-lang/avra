@@ -18,9 +18,8 @@
 #   - `check <pkg> --baseline tools/idioms.baseline` on each affected package
 #   - the keepers (`make keepers`, the keeper registry — the wasm target's
 #     proof among them)
-#   - the suites the change owes, judged against tools/affected.baseline, and
-#     where it reached the new compiler what that compiler costs and makes
-#     (`wisp2 affected <base> --run`: what `wisp2 measure` and `wisp2 prove` ask)
+#   - the suites the change owes (`wisp2 affected <base>`), each on runners by the tree's own avra3
+#     (`wisp2 remote test`). What the compiler costs and whether it settles is the landing's to judge.
 # `--no-keepers` is for a caller that already ran them (the gate's own
 # keepers jobs).
 set -eu
@@ -120,13 +119,17 @@ done
 if [ "$keepers" = 1 ]; then
     make -s -o avra keepers || { echo "gate_changed: a keeper refused" >&2; exit 1; }
 fi
-# THE SUITES THE CHANGE OWES, run and judged (`wisp2 affected --run`): its packages and every package reaching them, or
-# every suite where it reached the new compiler, and then what that compiler costs and makes. A run naming only files
-# has no base to derive them from, and says so.
+# THE SUITES THE CHANGE OWES, each run: its packages and every package reaching them, or every suite where it reached the
+# new compiler. A run naming only files has no base to derive them from, and says so.
 since=${on:-$base}
 if [ -n "$since" ]; then
-    ./wisp2 affected "$since" --run || { echo "gate_changed: a suite or a measure the change owes refused" >&2; exit 1; }
-    owed=", and the suites and measures the change owes"
+    suites=$(./wisp2 affected "$since") || { echo "gate_changed: the suites the change owes could not be derived" >&2; exit 1; }
+    task=$(git log -1 --format=%s | grep -oE 'avra-[a-z0-9][a-z0-9.]*[a-z0-9]' | head -1)
+    [ -n "$task" ] || { echo "gate_changed: the last commit names no task, and a run names the one it serves" >&2; exit 1; }
+    for p in $(printf '%s\n' "$suites" | sed -n 's|^    \([a-z0-9_-]*\)$|\1|p'); do
+        ./wisp2 remote test "$task" "$p" --runners 4 || { echo "gate_changed: the suite of $p refused" >&2; exit 1; }
+    done
+    owed=", and the suites the change owes"
 else
     echo "gate_changed: no base names the change, so no suite was derived — wisp2 affected not run"
     owed=" (no suite derived)"

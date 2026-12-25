@@ -7,7 +7,7 @@ use commands.steps.{git_said, git_said_over, printed_each, run_of}
 use remote.compiler_key.{names_in}
 use remote.hand.{HandTold}
 use remote.job.{RemoteEars, RemoteJob}
-use remote.package_tests.{RemotePackage, SpecJudge}
+use remote.package_tests.{JUDGE, RemotePackage, judging_way}
 use remote.read_past.{folders_asked}
 use remote.round.{JUDGED_FILE, RUNNERS_HOST, RemoteRound, sidecar_name}
 use remote.round_words.{missed_words}
@@ -62,10 +62,6 @@ impl RemoteRound {
         .Ok(seen[0])
     }
 
-    /// The judge a trunk baseline of this round holds: avra3 where this round only compiles, since a compile is avra3's
-    /// work whatever judges the package's specs.
-    fn baseline_judge() -> SpecJudge { if self.compile_only { .Avra3 } else { self.judge } }
-
     /// The compiler identity the trunk's own run is judged by, from one runner before its kept log is chosen.
     fn trunk_compiler(trunk: WispCommit) -> Result<string, string> {
         let probe = self with { files: [], token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "" }
@@ -75,30 +71,24 @@ impl RemoteRound {
         kept_compiler(found?)
     }
 
-    /// The sidecar identity a probe run of `trunk` on `runner` writes, none where the runner went. avra3's compiler is
-    /// the trunk's stored compiler of that commit, built there once per sha.
+    /// The sidecar identity a probe run of `trunk` on `runner` writes, none where the runner went: the trunk's stored
+    /// compiler of that commit, built there once per sha.
     fn probed(trunk: WispCommit, runner: Runner) -> Result<string?, string> {
-        let judge = self.baseline_judge()
-        if judge is .Avra3 {
-            let _ = runner.trunk_had(
-                trunk,
-                () -> {
-                    let _ = runner.place(self.lane.id, self.token, self.room) catch _e -> null
-                    0
-                },
-            )?
-        }
+        let _ = runner.trunk_had(
+            trunk,
+            () -> {
+                let _ = runner.place(self.lane.id, self.token, self.room) catch _e -> null
+                0
+            },
+        )?
         let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: self.store }
         let sidecar = sidecar_name(job.id.of)
-        let command = match judge {
-            .Avra2 -> "sha256sum \"\$(command -v avra2)\" | cut -c1-12 > \"${sidecar}\"",
-            .Avra3 -> "sha256sum \"${trunk_stored_path(trunk)}\" | cut -c1-12 > \"${sidecar}\"",
-        }
+        let command = "sha256sum \"${trunk_stored_path(trunk)}\" | cut -c1-12 > \"${sidecar}\""
         if job.ran(".", command, self.room, RemoteEars.Log)? == null { return .Ok(null) }
         .Ok(job.sidecar(sidecar))
     }
 
-    /// The trunk's commit `over` on `runner` as this round judges it: its compiler standing where that is the judge, and its sources
+    /// The trunk's commit `over` on `runner` as this round judges it: its compiler standing, and its sources
     /// sent. False where the runner is gone.
     fn over_stands(runner: Runner, over: WispCommit) -> Result<bool, string> {
         if self.by == trunk_stored_path(over) { let _ = runner.trunk_had(over)? }
@@ -110,9 +100,8 @@ impl RemoteRound {
         let files = (self.package.tests_at(trunk, self.lane.root)?).filter(
             (f) -> asked.contains(f.file.of),
         )
-        let judge = self.baseline_judge()
         .Ok(
-            self with { files: files, token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "", judge: judge, by: if judge is .Avra3 { trunk_stored_path(trunk) } else { "" }, compile_only: self.compile_only },
+            self with { files: files, token: RemoteToken("${now_ns()}"), line: self.own_line(), shares: false, lined: Cell.new(null), taken: Cell.new([]), at_it: Cell.new(0), done: Cell.new([]), judges: Cell.new({}), beside: "", trunk: null, over: trunk, own: "", by: trunk_stored_path(trunk) },
         )
     }
 
@@ -124,10 +113,8 @@ impl RemoteRound {
         let kept = (tree: WispTree, landings: bool) -> trunk_known(
             main,
             tree,
-            self.baseline_judge(),
             RUNNERS_HOST,
             self.package,
-            self.compile_only,
             landings,
         )
         let trunk = self.trunk_tree()
@@ -136,7 +123,7 @@ impl RemoteRound {
             (r) -> self.files.any(it.file.of == r.file) && worse(excused, [r]).is_empty(),
         )
         for i, r in held {
-            let log = "${known_dir(self.package, self.compile_only)}/tree-${i}"
+            let log = "${known_dir(self.package)}/tree-${i}"
             let _ = kept_or_told(
                 joined_path(self.lane.root, "${log}/${JUDGED_FILE}"),
                 said_of(SpecLog(text_at(r.log) ?? ""), r.file).of,
@@ -145,7 +132,7 @@ impl RemoteRound {
         }
         if !held.is_empty() {
             println(
-                "    ${self.package.of}: ${held.length} of ${self.files.length} file(s)${if self.compile_only { " compiled" } else { "" }} over this very tree before, so they are not run again",
+                "    ${self.package.of}: ${held.length} of ${self.files.length} file(s) over this very tree before, so they are not run again",
             )
         }
         held.length
@@ -177,7 +164,7 @@ impl RemoteRound {
         let again = kept.looked_again(green, self.looked_at)
         let held = green.filter((f) -> !told.contains(f))
         for i, file in held {
-            let log = "${known_dir(self.package, self.compile_only)}/${i}"
+            let log = "${known_dir(self.package)}/${i}"
             let said = SpecLog(
                 "0 failed, ${greens.get(file) ?? 0} passed in ${self.package.of}, over all it reads before\n",
             )
@@ -186,7 +173,7 @@ impl RemoteRound {
         }
         if !held.is_empty() {
             println(
-                "    ${self.package.of}: ${held.length} of ${self.files.length} file(s)${if self.compile_only { " compiled" } else { "" }} over all they read before, so they are not run again",
+                "    ${self.package.of}: ${held.length} of ${self.files.length} file(s) over all they read before, so they are not run again",
             )
         }
         if !again.is_empty() {
@@ -203,8 +190,6 @@ impl RemoteRound {
 
     /// What the verdicts of this package are kept by, in the main checkout for every tree, as this one stands now.
     fn keyed() -> Result<KeptBy, string> {
-        // avra2 is no tree's own, so nothing would say which judged
-        if self.baseline_judge() is .Avra2 { fail "avra2 judges it, which is not the tree's own" }
         let files = RemoteTree { lane: self.lane }.files()?
         .Ok(
             KeptBy {
@@ -215,12 +200,7 @@ impl RemoteRound {
                     named_by(names_in(self.lane.root, files)?),
                 ),
                 files: files,
-                by: [
-                    self.compiler_key()?,
-                    trunk_judge_word(self.baseline_judge(), self.compile_only),
-                    self.baseline_judge().way(),
-                    RUNNERS_HOST.word(),
-                ],
+                by: [self.compiler_key()?, TRUNK_JUDGED, judging_way(), RUNNERS_HOST.word()],
             },
         )
     }
@@ -283,13 +263,9 @@ impl RemoteRound {
             return
         }
         let main = main_checkout(self.lane.root) catch _ -> { return }
-        let judge = self.baseline_judge()
         for host in self.done.get().map(it.host).distinct() {
             let on? = host else { continue }
-            let path = joined_path(
-                main,
-                trunk_kept_path(tree, judge, compiler, on, self.package, self.compile_only),
-            )
+            let path = joined_path(main, trunk_kept_path(tree, compiler, on, self.package))
             if self.keeps { let _ = kept_or_told(joined_path(dir_of(dir_of(path)), LANDINGS), "") }
             let kept = SpecLog(text_at(path) ?? "")
             let told = runs_in(kept, path)
@@ -362,18 +338,14 @@ impl RemoteRound {
     > {
         let host = self.done.get().find((r) -> r.host != null)?.host ?? HostKind.here()
         let main = main_checkout()?
-        let judge = self.baseline_judge()
         let tree = trunk.tree()?
-        let known = trunk_known(main, tree, judge, host, self.package, self.compile_only)
+        let known = trunk_known(main, tree, host, self.package)
         if untold(asked, known).is_empty() {
             if self.verbose { println("  the trunk's own: kept already") }
             return .Ok(known)
         }
         let compiler = self.trunk_compiler(trunk)?
-        let path = joined_path(
-            main,
-            trunk_kept_path(tree, judge, compiler, host, self.package, self.compile_only),
-        )
+        let path = joined_path(main, trunk_kept_path(tree, compiler, host, self.package))
 
         let kept = SpecLog(text_at(path) ?? "")
         let before = runs_in(kept, path)
@@ -406,7 +378,7 @@ impl RemoteRound {
             .done
             .get()
             .filter((r) -> said_at(joined_path(self.lane.root, r.log)).of.trim().is_empty())
-        if !self.compile_only && !silent.is_empty() {
+        if !silent.is_empty() {
             fail "the trunk's own run of ${silent[0].file} said nothing, so it judges nothing: ${silent[0].log}"
         }
         let _ = write_text(path, together(kept, over.log()).of, makes_dirs: true) catch { fail "${path} could not be written" }
@@ -441,7 +413,7 @@ export fn kept_within(what: string, most: Duration, keeps: fn()) -> bool {
 }
 
 /// Where what was kept of `package` stands as this round's own logs, from the lane's root.
-fn known_dir(package: RemotePackage, compile_only: bool) -> string { "build/remote/known/${package.of}${if compile_only { "-compile" } else { "" }}" }
+fn known_dir(package: RemotePackage) -> string { "build/remote/known/${package.of}" }
 
 /// The trunk's commit this tree stands on: where it parts from the trunk.
 export fn base_of() -> WispCommit? {
@@ -464,44 +436,31 @@ export fn kept_compiler(said: string?) -> Result<string, string> {
     .Ok(trimmed)
 }
 
-/// Where the run of `package` over the tree `tree`, judged by `judge` with the compiler `compiler` on `host`, is
-/// kept: every thing that decides that answer is in its name. A compile-only run is kept apart from a run of the tests,
-/// since one holds whether each file built and the other what its cases came to.
-export fn trunk_kept_path(
-    tree: WispTree,
-    judge: SpecJudge,
-    compiler: string,
-    host: HostKind,
-    package: RemotePackage,
-    compile_only: bool = false,
-) -> string {
-    "${kept_of(tree)}/${trunk_judge_word(judge, compile_only)}/${compiler}/${host.word()}/${package.of}.log"
+/// Where the run of `package` over the tree `tree`, judged by the compiler `compiler` on `host`, is kept: every thing that
+/// decides that answer is in its name.
+export fn trunk_kept_path(tree: WispTree, compiler: string, host: HostKind, package: RemotePackage) -> string {
+    "${kept_of(tree)}/${TRUNK_JUDGED}/${compiler}/${host.word()}/${package.of}.log"
 }
 
-/// The word the trunk cache names a `judge`'s run by: `-compile` apart where it judged only whether each file built. `-whole`, since each
-/// is of a run over one moment of its tree: what was kept before a tree was held to that is not known to be of the files that name it.
-fn trunk_judge_word(judge: SpecJudge, compile_only: bool) -> string {
-    "${judge.word()}-whole${if compile_only { "-compile" } else { "" }}"
-}
+/// The word the trunk cache names a run by: `-whole`, since each is of a run over one moment of its tree. What was kept before a
+/// tree was held to that is not known to be of the files that name it.
+const TRUNK_JUDGED: string = "${JUDGE}-whole"
 
-/// What is kept under the checkout `root` of the runs of `package` over `tree`, judged by `judge` on `host`, each file as the
-/// first that told of it: before any runner is asked for the compiler's identity. avra3 is that tree's own, whoever built
-/// it, so every one of its runs tells the same; avra2 is no tree's, so where several judged, the exact one is needed and
-/// none is chosen by chance. Where `landings`, only what a landing's compiler judged: a lane's may be an older one's, and where two
+/// What is kept under the checkout `root` of the runs of `package` over `tree`, judged on `host`, each file as the first that
+/// told of it: before any runner is asked for the compiler's identity. The compiler is that tree's own, whoever built it, so every
+/// one of its runs tells the same. Where `landings`, only what a landing's compiler judged: a lane's may be an older one's, and where two
 /// are marked so neither is taken.
 export fn trunk_known(
     root: string,
     tree: WispTree,
-    judge: SpecJudge,
     host: HostKind,
     package: RemotePackage,
-    compile_only: bool = false,
     landings: bool = false,
 ) -> List<SpecRun> {
-    let at = joined_path(root, "${kept_of(tree)}/${trunk_judge_word(judge, compile_only)}")
+    let at = joined_path(root, "${kept_of(tree)}/${TRUNK_JUDGED}")
     let paths = [joined_path(at, "${compiler}/${host.word()}/${package.of}.log") for compiler in list_dir(at) catch []]
         .filter((p) -> exists(p) && (!landings || exists(joined_path(dir_of(dir_of(p)), LANDINGS))))
-    if (landings || judge is .Avra2) && paths.length > 1 { return [] }
+    if landings && paths.length > 1 { return [] }
     mut runs: List<SpecRun> = []
     for path in paths {
         for r in runs_in(SpecLog(text_at(path) ?? ""), path) {
