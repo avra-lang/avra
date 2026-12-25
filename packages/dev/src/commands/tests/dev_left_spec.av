@@ -1,32 +1,23 @@
 //! What an earlier build read is never watched as this one's: where the file it left stays, nothing is built.
-use @std.avrac.compiler.{Toolchain}
-use @std.c.{BuildTarget}
-use @std.io.{cleared, env, make_dirs, write_text}
-use @std.process.{cmd, tool, tool_at}
-use @std.test.{same}
-use @std.time.{now_ns}
-use commands.{page_of}
+use commands.compiled.{package_built}
+use @std.process.{cmd, tool_at}
+use @std.test.{case_dir, must, same, write_file}
 
 /// Whether a build that writes a module is refused where an earlier one's reads stand in a folder that takes no writes, and
 /// whether it is made once they can go.
 fn built_over_reads() -> string {
-    let at = "${env("PWD") ?? "."}/build/dev_left/${now_ns()}"
-    defer cleared(at)
-    let _ = make_dirs("${at}/.avra-cache") catch e -> { return e.describe().message }
-    let _ = write_text("${at}/.avra-cache/dev-reads", "old") catch e -> { return e.describe().message }
-    let _ = write_text("${at}/module", "made") catch e -> { return e.describe().message }
-    let _ = write_text("${at}/avra", "#!/bin/sh\necho ${at}/module\n") catch e -> { return e.describe().message }
-    let _ = moded("${at}/avra", "755")
-    let tools = Toolchain { opt: "", linker: "", tools: [], target: BuildTarget.Host }
-    let compiler = tool("${at}/avra") catch e -> { return e.describe().message }
-    let page = page_of(at, tools, compiler, at)
-    let _ = moded("${at}/.avra-cache", "555")
-    let refused = page.built() is .Err
-    let _ = moded("${at}/.avra-cache", "755")
-    "${refused} ${page.built() is .Ok}"
+    let at = case_dir()
+    write_file("${at}/build/dev-reads", "source ${at}/old.av\n")
+    write_file("${at}/avra3", "#!/bin/sh\necho ${at}/module\n")
+    moded("${at}/avra3", "755")
+    let compiler = tool_at("avra3", "${at}/avra3")
+    moded("${at}/build", "555")
+    let refused = package_built(compiler, at, []).made is .Err
+    moded("${at}/build", "755")
+    "${refused} ${package_built(compiler, at, []).made is .Ok}"
 }
 
-fn moded(at: string, mode: string) -> bool { cmd(tool_at("chmod", "/bin/chmod"), [mode, at]).outcome() is .Ok }
+fn moded(at: string, mode: string) { let _ = must(cmd(tool_at("chmod", "/bin/chmod"), [mode, at]).run()) }
 
 spec "avra dev — what an earlier build read" {
     then "refuses the build while it cannot be let go of" { same(built_over_reads(), "true true") }

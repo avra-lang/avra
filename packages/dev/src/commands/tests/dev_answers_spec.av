@@ -1,60 +1,46 @@
 //! What `avra dev` answers a page before any build, and what a build reads. The helpers are
 //! dev_spec.av's, a sibling in this module.
-use @avra.cli.commands.{build_reads}
+use commands.compiled.{BuildReads, package_built}
+use @std.process.{tool_at}
+use @std.test.{same, write_file}
+use @std.text.{text_before}
 
 spec "avra dev — what a page is answered before any build" {
     given "a server that has built nothing" {
         then "the page names no module and none is served" {
-            match unbuilt_page() {
-                d? -> body_of(d, "/").contains("data-avra-module=\"\"") &&
-                    got(d, "/app.wasm").status == 404
-                null -> true
-            }
+            let d = unbuilt_page()
+            body_of(d, "/").contains("data-avra-module=\"\"") && got(d, "/app.wasm").status == 404
         }
         then "a page that joins hears the standing at once: built, no module" {
-            match unbuilt_page() {
-                d? -> field_of(first_event(d), "event") == "built" &&
-                    field_of(first_event(d), "data") == ""
-                null -> true
-            }
+            let d = unbuilt_page()
+            field_of(first_event(d), "event") == "built" && field_of(first_event(d), "data") == ""
         }
         then "the channel is an event stream" {
-            match unbuilt_page() {
-                d? -> got(d, "/@dev/events").header("content-type") == "text/event-stream"
-                null -> true
-            }
+            let d = unbuilt_page()
+            got(d, "/@dev/events").header("content-type") == "text/event-stream"
         }
         then "a path nothing serves is not found" {
-            match unbuilt_page() {
-                d? -> got(d, "/bootstrap.js.map").status == 404 && got(d, "/../avra.toml").status != 200
-                null -> true
-            }
+            let d = unbuilt_page()
+            got(d, "/bootstrap.js.map").status == 404 && got(d, "/../avra.toml").status != 200
         }
         then "the page is asked for again each time, and the tag it was sent is a 304" {
-            match unbuilt_page() {
-                d? -> got(d, "/").header("cache-control") == "no-cache" &&
-                    got_with(d, "/", "If-None-Match: ${got(d, "/").header("etag") ?? "-"}\r\n")
-                        .status == 304
-                null -> true
-            }
+            let d = unbuilt_page()
+            got(d, "/").header("cache-control") == "no-cache" &&
+                got_with(d, "/", "If-None-Match: ${got(d, "/").header("etag") ?? "-"}\r\n").status == 304
         }
         then "a glue script is asked for again each time, and the tag it was sent is a 304" {
-            match unbuilt_page() {
-                d? -> "${got(d, "/bootstrap.js").status} ${got(d, "/bootstrap.js").header("cache-control") ?? "-"}" == "200 no-cache" &&
-                    got_with(
-                        d,
-                        "/bootstrap.js",
-                        "If-None-Match: ${got(d, "/bootstrap.js").header("etag") ?? "-"}\r\n",
-                    )
-                        .status == 304
-                null -> true
-            }
+            let d = unbuilt_page()
+            "${got(d, "/bootstrap.js").status} ${got(d, "/bootstrap.js").header("cache-control") ?? "-"}" == "200 no-cache" &&
+                got_with(
+                    d,
+                    "/bootstrap.js",
+                    "If-None-Match: ${got(d, "/bootstrap.js").header("etag") ?? "-"}\r\n",
+                )
+                    .status == 304
         }
         then "a file the glue holds that no page fetches is not served" {
-            match unbuilt_page() {
-                d? -> got(d, "/page_test.js").status == 404 && got(d, "/page.html").status == 404
-                null -> true
-            }
+            let d = unbuilt_page()
+            got(d, "/page_test.js").status == 404 && got(d, "/page.html").status == 404
         }
     }
 }
@@ -63,11 +49,42 @@ spec "avra dev — what a build reads" {
     given "a package whose entry imports a module and embeds a file" {
         then "the watch holds its sources, the embedded file and its manifest" {
             let root = embedding_package()
-            let reads = build_reads(root) catch []
-            reads.contains("${root}/src/main.av") &&
-                reads.contains("${root}/src/lib/a.av") &&
-                reads.contains("${root}/data/note.txt") &&
-                reads.contains("${root}/avra.toml")
+            same(
+                read_of(package_built(compiler(), root, []).read, root),
+                "src/lib/a.av src/main.av | data/note.txt | avra.toml",
+            )
+        }
+        then "and a build the compiler refused is watched by what it read" {
+            let root = embedding_package()
+            let _ = package_built(compiler(), root, [])
+            write_file("${root}/src/lib/a.av", "export fn twice(n: int) -> int { \"two\" }\n")
+            let b = package_built(compiler(), root, [])
+            same(
+                "${b.made is .Err} ${read_of(b.read, root)}",
+                "true src/lib/a.av src/main.av | data/note.txt | avra.toml",
+            )
+        }
+        then "a build that ends before it says what it read is watched by the package's own sources" {
+            let root = embedding_package()
+            let _ = package_built(compiler(), root, [])
+            let b = package_built(tool_at("false", "/usr/bin/false"), root, [])
+            same(
+                "${b.made is .Err} ${read_of(b.read, root)}",
+                "true src/lib/a.av src/main.av |  | avra.toml",
+            )
         }
     }
+}
+
+/// What `read` holds under `root`, by what each is to the build, in byte order.
+fn read_of(read: BuildReads, root: string) -> string {
+    [read.sources, read.data, read.manifests]
+        .map(
+            (of) -> of
+                .filter(it.starts_with("${root}/"))
+                .map((p) -> p.substring(root.length + 1, p.length))
+                .sorted_by(text_before)
+                .join(" "),
+        )
+        .join(" | ")
 }

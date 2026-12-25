@@ -153,6 +153,18 @@ spec "block — a value nothing answers" {
                     "may(): ${dropped} / may(): ${dropped}",
                 ),
                 same(
+                    said(
+                        "${at}fn f(b: bool) {\n    if b { may() } else { may() }\n    let n = 1\n}\n",
+                    ),
+                    "may(): ${dropped}",
+                ),
+                same(
+                    said(
+                        "${at}fn f(b: bool, c: bool) {\n    if b {\n        if c { may() } else { may() }\n    } else if c { may() } else { may() }\n    let n = 1\n}\n",
+                    ),
+                    "may(): ${dropped}",
+                ),
+                same(
                     said("${at}fn f(p: P?) {\n    p?.may()\n    let n = 1\n}\n"),
                     "p?.may(): ${dropped}",
                 ),
@@ -160,26 +172,105 @@ spec "block — a value nothing answers" {
                     said("${at}fn f() -> Result<int, string> {\n    may()?\n    may()\n}\n"),
                     "none",
                 ),
-                same(said("${at}let _ = may()\nlet n = may() catch 0\n"), "none"),
                 same(
                     said(
                         "${at}let xs = collect {\n    let n = {\n        may()\n        2\n    }\n    n\n}\n",
                     ),
                     "may(): ${dropped}",
                 ),
+                same(said("${at}let _ = may() catch 0\nlet n = may() catch 0\n"), "none"),
                 same(said("${at}may()\n"), "may(): ${dropped}"),
+                same(said("${at}if true { may() } else { may() }\n"), "may(): ${dropped}"),
                 same(
-                    said("${at}if true { may() } else { may() }\n"),
-                    "if true { may() } else { may() }: ${dropped}",
+                    said("${at}fn f(b: bool) {\n    if b { 1 } else { may() }\n    let n = 1\n}\n"),
+                    "may(): ${dropped}",
+                ),
+                same(
+                    said("${at}fn f(b: bool) {\n    if b { 1 } else { \"x\" }\n    let n = 1\n}\n"),
+                    "none",
                 ),
                 same(said("${at}may() catch 0\n"), "none"),
-                same(said("${at}let _ = may()\n"), "none"),
                 same(
                     said(
                         "trait Shown { fn shown() -> string }\n${at}may() catch 0\nimpl Shown for Result<int, string> { fn shown() -> string { \"r\" } }\n",
                     ),
                     "none",
                 ),
+            ],
+        )
+    }
+    then "a `let _` drops one no more than a line of its own does: a nullable's, a name's, a branch's and a task's too" {
+        let at = "fn may() -> Result<int, string> { .Ok(1) }\ntype Saved = Result<int, string>\nfn named() -> Saved { Saved(may()) }\ntype P = { x: int }\nimpl P {\n    fn may() -> Result<int, string> { .Ok(self.x) }\n}\n"
+        let dropped = "block.failure_dropped"
+        all_of(
+            [
+                same(said("${at}let _ = may()\n"), "may(): ${dropped}"),
+                same(said("${at}let _: Result<int, string> = may()\n"), "may(): ${dropped}"),
+                same(said("${at}let _saved = may()\n"), "may(): ${dropped}"),
+                same(said("${at}let _ = named()\n"), "named(): ${dropped}"),
+                same(said("${at}named()\nlet n = 1\n"), "named(): ${dropped}"),
+                same(said("${at}fn f(p: P?) {\n    let _ = p?.may()\n}\n"), "p?.may(): ${dropped}"),
+                same(
+                    said("${at}fn f(b: bool) {\n    let _ = if b { may() } else { may() }\n}\n"),
+                    "may(): ${dropped}",
+                ),
+                same(said("${at}let _ = spawn may()\n"), "spawn may(): tasks.failure_unread"),
+                same(said("${at}let _ = spawn 1\n"), "none"),
+                same(said("${at}spawn may()\nlet n = 1\n"), "spawn may(): tasks.failure_unread"),
+                same(said("${at}spawn { may() catch 0 }\nlet n = 1\n"), "none"),
+                same(
+                    said(
+                        "${at}fn f() -> Result<int, string> {\n    let t = spawn may()\n    t.await\n}\n",
+                    ),
+                    "none",
+                ),
+            ],
+        )
+    }
+    then "a closure at a seat that answers nothing drops one no more, in either of its spellings; caught, it drops none" {
+        let at = "fn may() -> Result<int, string> { .Ok(1) }\nfn run(f: fn() -> void) { f() }\nfn each(f: fn(int) -> void) { f(1) }\nfn asked(f: fn() -> Result<int, string>) { let _ = f() catch 0 }\n"
+        let dropped = "block.failure_dropped"
+        all_of(
+            [
+                same(said("${at}run(() -> may())\n"), "may(): ${dropped}"),
+                same(said("${at}run(() -> { may() })\n"), "may(): ${dropped}"),
+                same(said("${at}run(fn() { may() })\n"), "may(): ${dropped}"),
+                same(said("${at}run { may() }\n"), "may(): ${dropped}"),
+                same(said("${at}each((_n) -> may())\n"), "may(): ${dropped}"),
+                same(said("${at}run(() -> spawn may())\n"), "spawn may(): tasks.failure_unread"),
+                same(said("${at}run(() -> may() catch 0)\n"), "none"),
+                same(said("${at}run(() -> { let _ = may() catch 0 })\n"), "none"),
+                same(said("${at}asked(() -> may())\n"), "none"),
+                same(said("${at}asked(may)\n"), "none"),
+                same(said("${at}let kept = () -> may()\nlet _ = kept() catch 0\n"), "none"),
+            ],
+        )
+    }
+    then "a failure handed on, answered, read or kept is dropped by no `let _`" {
+        let at = "fn may() -> Result<int, string> { .Ok(1) }\nfn note(s: string) {}\n"
+        all_of(
+            [
+                same(
+                    said(
+                        "${at}fn f() -> Result<int, string> {\n    let _ = may()?\n    .Ok(2)\n}\n",
+                    ),
+                    "none",
+                ),
+                same(
+                    said("${at}fn f() {\n    let _ = may() catch why -> { note(why)\n 0 }\n}\n"),
+                    "none",
+                ),
+                same(
+                    said(
+                        "${at}fn f() {\n    let _ = match may() {\n        .Ok(n) -> n\n        .Err(_) -> 0\n    }\n}\n",
+                    ),
+                    "none",
+                ),
+                same(said("${at}let _ = may() is .Ok(_)\n"), "none"),
+                same(said("${at}let r = may()\nlet _ = r catch 0\n"), "none"),
+                same(said("${at}let _r = may()\nlet _ = _r catch 0\n"), "none"),
+                same(said("${at}let _n = 1\n"), "none"),
+                same(said("${at}let _ = [1].last()\n"), "none"),
             ],
         )
     }

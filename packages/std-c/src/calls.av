@@ -9,10 +9,11 @@ use clang.{Ask, Clang}
 use refusal.{CRefusal}
 use unit.{CUnit}
 
-/// One call: the fn it names, absent where it goes through a pointer, and the line of its body's file it stands on.
+/// One call: the fn it names, absent where it goes through a pointer, the line of its body's file it stands on, and whether
+/// what it hands on first is the C's own, by name.
 @Encoded
 @Saved
-export type CCall = { name: string?, line: int }
+export type CCall = { name: string?, line: int, fixed: bool = false }
 
 /// One fn a unit defines: its name, the file its body is written in, and what it calls. A fn handed to a call by name is called too.
 @Encoded
@@ -58,6 +59,9 @@ fn bodies_read(unit: CUnit) -> Result<List<CBody>, CRefusal> {
 export fn c_bodies(said: string) -> List<CBody> {
     let lines = said.split("\n")
     let notes = noted(lines)
+    mut data: Map<string, bool> = {}
+    for l in lines { if l.starts_with("@") { data.set(name_at(l.substring(1, l.length)), true) } }
+    let laid = data
     mut out: List<CBody> = []
     mut at = 0
     while at < lines.length {
@@ -68,7 +72,7 @@ export fn c_bodies(said: string) -> List<CBody> {
                 CBody {
                     name: named_first(lines[from - 1]) ?? "",
                     file: file_noted(notes, note_on(lines[from - 1])),
-                    calls: lines.slice(from, at).flat_map((l) -> calls_on(l, notes)),
+                    calls: lines.slice(from, at).flat_map((l) -> calls_on(l, notes, laid)),
                 },
             )
         }
@@ -89,8 +93,9 @@ fn noted(lines: List<string>) -> Map<string, string> {
     out
 }
 
-/// The calls the line `l` of a body makes: none where it makes none, or one that is clang's own and no fn's.
-fn calls_on(l: string, notes: Map<string, string>) -> List<CCall> {
+/// The calls the line `l` of a body makes: none where it makes none, or one that is clang's own and no fn's. What `data` names
+/// is handed on and never called.
+fn calls_on(l: string, notes: Map<string, string>, data: Map<string, bool>) -> List<CCall> {
     let at = l.index_of("call ")
     if at < 0 || at > 0 && l.substring(at - 1, at) != " " { return [] }
     let call = l.substring(at, l.length)
@@ -101,9 +106,9 @@ fn calls_on(l: string, notes: Map<string, string>) -> List<CCall> {
     let through = !call.contains(" asm ") &&
         call.substring(0, open).contains("%") &&
         !call.substring(0, open).contains("@")
-    [CCall { name: n, line: line } for n in names if !n.starts_with("llvm.")].concat(
-        if through { [CCall { name: null, line: line }] } else { [] },
-    )
+    let fixed = !through && between(call, "@${names.first() ?? ""}(", [",", ")"]).contains("@")
+    [CCall { name: n, line: line, fixed: fixed } for n in names if !n.starts_with("llvm.") && !data.has(n)]
+        .concat(if through { [CCall { name: null, line: line }] } else { [] })
 }
 
 /// Each name the text `t` says of the program, `@name`, in order.

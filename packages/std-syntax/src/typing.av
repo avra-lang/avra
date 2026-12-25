@@ -205,6 +205,8 @@ export type SyntaxTyped = {
     vacant: List<int> = [],
     /// Each function literal that takes its one seat's members by name.
     offered: List<int> = [],
+    /// Each member read uncalled that takes a method, as a value: what reads the types after never chooses again.
+    methods: List<int> = [],
     /// What its tests found present.
     found: List<SyntaxFound> = [],
 }
@@ -706,6 +708,7 @@ impl SyntaxTree {
             ambiguous: ambiguous,
             vacant: vacant,
             offered: solving.offered,
+            methods: [e for e, method in solving.taken if method],
             found: tested,
         }
     }
@@ -885,6 +888,8 @@ type SyntaxSolving = {
     relating: List<SyntaxRelating> = [],
     /// Whether the fit being met is of a part a value holds, never of the value itself.
     beneath: bool = false,
+    /// Whether the fit begun is a call's of the fn it calls, whose seats its arguments meet each by itself.
+    calling: bool = false,
     /// The place among those handed over of the argument being met; none outside a call.
     handing: int? = null,
     /// Each node that fills a seat, and the seat's term: the type a lowering lifts its value into.
@@ -893,6 +898,8 @@ type SyntaxSolving = {
     offering: Map<int, SyntaxOffer> = {},
     /// Each function literal that took its one seat's members by name.
     offered: List<int> = [],
+    /// Whether each member read uncalled takes a method of its receiver, as last read: none kept for one that never did.
+    taken: Map<int, bool> = {},
 }
 
 /// A member a rule declares of the name its node binds implicitly: the name's type slot, the member's name and type.
@@ -973,13 +980,8 @@ impl SyntaxSolving {
         self.against = []
         self.saying = true
         let lefts = self.sided(e, c.left)
-        if lefts.is_empty() {
-            self.against = []
-            self.saying = false
-            return
-        }
         if c.right is .Member { self.against = lefts }
-        let rights = self.sided(e, c.right)
+        let rights = if lefts.is_empty() { [] } else { self.sided(e, c.right) }
         self.against = []
         self.saying = false
         let placed = self.placed(e, c.left)
@@ -1038,7 +1040,9 @@ impl SyntaxSolving {
         member: string = "",
     ) {
         if seats && !reads && !self.seats.has(e) { self.seats.set(e, want) }
+        self.calling = reads
         let m = self.fitted(e, if reads { self.read_as(have, want) } else { have }, want, seats)
+        self.calling = false
         self.missed(e, if m == null { m } else { m! with { member: member } })
     }
 
@@ -1078,27 +1082,6 @@ impl SyntaxSolving {
         self.terms.made(FN, seats.map(self.unwritten).concat(args.drop(args.length - 1)))
     }
 
-    /// The seat `s` as an argument fills it: what it marks where it may write — through a nullable, whose mark stands on
-    /// what it holds (`mut T?` is `(mut T)?`) — else itself.
-    /// What `v` holds where its head is one of `marks`, else `v` itself.
-    fn unmarked_one(v: int, marks: List<SyntaxHead>) -> int {
-        let h? = self.terms.head(v) else { return v }
-        if marks.contains(h) { self.terms.arguments(v)[0] } else { v }
-    }
-
-    fn unwritten(s: int) -> int {
-        let marks = [m! for m in [self.terms.facts.writing, self.terms.facts.stated] if m != null]
-        if marks.is_empty() { return s }
-        let unmarked = (v: int) -> self.unmarked_one(v, marks)
-        let held = unmarked(s)
-        if held != s { return held }
-        if self.terms.head(s) != NULLABLE { return s }
-        let inner = self.terms.arguments(s)[0]
-        let opened = unmarked(inner)
-        if opened == inner { return s }
-        self.terms.made(NULLABLE, [opened])
-    }
-
     /// `have` fitted into `want`. A seat a fill gave its first type was only ASSUMED to be it, so a nullable filling it
     /// later widens it (`[x, null]` and `[null, x]` alike are `T?`) — the join on the nullable lattice, whatever the order.
     /// The seat takes a copy of the value's constructor, never the value's own slot, so widening the seat leaves the value
@@ -1135,16 +1118,12 @@ impl SyntaxSolving {
         if self.empty_union(have) { return null }
         let h = self.terms.head(have)
         let w = self.terms.head(want)
-        let writing = self.terms.facts.writing
-        if writing != null && h == writing && w != writing { return self.fit(e, self.terms.arguments(have)[0], want, declared, follows) }
-        if writing != null && w == writing && h != null && h != writing {
-            return self.fit(e, have, self.terms.arguments(want)[0], declared, follows) ?? self.terms
-                .met(have, want) with { writes: true }
-        }
-        let stated = self.terms.facts.stated
-        if stated != null && h == stated && w != stated { return self.fit(e, self.terms.arguments(have)[0], want, declared, follows) }
-        if stated != null && w == stated && h != null && h != stated {
-            return self.fit(e, have, self.terms.arguments(want)[0], declared, follows)
+        if h != null && h != w {
+            if self.terms.facts.marks_seat(h!) { return self.fit(e, self.terms.arguments(have)[0], want, declared, follows) }
+            if w != null && self.terms.facts.marks_seat(w!) {
+                return self.fit(e, have, self.terms.arguments(want)[0], declared, follows) ?? self
+                    .unpromised(have, want, w!)
+            }
         }
         let gathered = self.terms.facts.gathered
         if gathered != null && w == gathered!.seat { return self.gathered_fit(e, have, want, gathered!, declared, follows) }
@@ -1223,14 +1202,7 @@ impl SyntaxSolving {
             self.lifting = self.lifting.concat([waiting(e, have, want)])
             return null
         }
-        if h == FN {
-            let haves = self.terms.arguments(have)
-            let wants = self.terms.arguments(want)
-            self.unwritable = false
-            self.misplaced = null
-            self.unseated = null
-            return if self.fn_fitted(e, have, haves, wants) { null } else { self.terms.met(have, want) with { writes: self.unwritable, unseated: self.unseated, misplaced: self.misplaced } }
-        }
+        if h == FN { return self.fn_held(e, have, want) }
         self.parts_fitted(e, have, want, h!, declared)
     }
 
@@ -1359,7 +1331,10 @@ impl SyntaxSolving {
         let spread = if rest == null { (0..given).find((i) -> self.terms.head(wants[i]) == SPREAD) } else { null }
         if spread != null { return self.spread_fitted(e, haves, wants, spread!) }
         if rest == null && given > seats { return false }
-        if !haves.take(fixed).drop(given).all((s) -> self.terms.head(s) == self.terms.facts.defaulted) { return false }
+        if !haves.take(fixed).drop(given).all((s) -> self.terms.head(s) == self.terms.facts.defaulted) {
+            self.misplaced = SyntaxMisplaced.Unhanded(given, seats)
+            return false
+        }
         for i in 0..if given < fixed { given } else { fixed } {
             if !self.seated(e, wants[i], haves[i], i, i) { return false }
         }
@@ -1435,18 +1410,25 @@ impl SyntaxSolving {
     /// Whether `s` stands for a literal, its type still to be taken.
     fn is_literal(s: int) -> bool { self.literals.any((l) -> self.terms.root(l.slot) == self.terms.root(s)) }
 
-    /// The fn the term `f` holds as a value holds it: a seat taking the rest of a call's arguments (`*<List<T>>`) takes that
-    /// list itself, since only a call of the fn by its own name gathers one; any other term itself.
+    /// The fn the term `f` holds as a value holds it, every seat one that is handed: a seat taking the rest of a call's
+    /// arguments (`*<List<T>>`) takes that list itself, and one with a default is as one with none, since only a call of the
+    /// fn by its own name gathers the rest, or fills a seat left off; any other term itself.
     fn held_whole(f: int) -> int {
-        if self.terms.head(f) != FN ||
-            !self.terms.arguments(f).any((s) -> self.terms.head(s) == SPREAD) { return f }
+        if self.terms.head(f) != FN || !self.terms.arguments(f).any((s) -> self.called_only(s)) { return f }
         self.terms.made(
             FN,
             self
                 .terms
                 .arguments(f)
-                .map((s) -> if self.terms.head(s) == SPREAD { self.terms.arguments(s)[0] } else { s }),
+                .map((s) -> if self.called_only(s) { self.terms.arguments(s)[0] } else { s }),
         )
+    }
+
+    /// Whether the seat `s` of a fn says what only a call of the fn by its own name may do: hand it any number of arguments,
+    /// or none.
+    fn called_only(s: int) -> bool {
+        let head? = self.terms.head(s) else { return false }
+        head == SPREAD || head == self.terms.facts.defaulted
     }
 
     /// The call that calls the name read at `at`, or pinned there: the node after it, or after a node of no other token,
@@ -2203,6 +2185,7 @@ impl SyntaxSolving {
                 }
             }
         }
+        if !called && (!m.property || self.taken.has(e)) { self.taken.set(e, !m.property) }
         if m.property { return seats.last()! }
         let f = self.called_as(e, seats, m)
         if called { f } else { self.held_whole(f) }

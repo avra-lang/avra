@@ -7,6 +7,7 @@
 //!
 //! COST: one walk of the two types, a layout asked of each part where they part.
 use @std.syntax.{FN, NULLABLE, SPREAD, SyntaxHead, SyntaxType, UNION, VOID, head_named, made_type}
+use failing.{AvraLaying as FailingLaying, failure_dropped}
 use features.equality.lowers.{AvraLaying as EqualityLaying}
 use features.generics.voices.{held_otherwise}
 use items.{AvraVoice, MUT_HEAD, STATE_HEAD, avra_shown}
@@ -41,20 +42,22 @@ const DEEPEST: int = 40
 export type AvraSeatedAs = { made: SyntaxType, seat: SyntaxType }
 
 /// The part of a value no seat of another type takes, as it was made and as the seat has it: a place two names write, a
-/// map's keys, a member its union tells by its type, or a part nothing is made of.
+/// map's keys, a member its union tells by its type, a part nothing is made of, or a failure the seat reads nothing of.
 export enum AvraApart {
     Written(AvraSeatedAs)
     Keyed(AvraSeatedAs)
     Member(AvraSeatedAs)
     Unmade(AvraSeatedAs)
+    Dropped(SyntaxType)
 }
 
 /// HELD: whether a seat takes what a value holds, and what is said where it does not.
 export fn held_relation() -> AvraRelation { AvraRelation { holds: (l, t, of) -> l.held_as(t, of), voice: (l, u) -> l.laying().held_said(u.have, u.want) } }
 
-/// Why the part `a` of a value fills no seat that has it otherwise.
-fn apart_why(a: AvraApart) -> string {
-    match a {
+/// What is said of a value of `t` whose part `a` fills no seat of `of`, which has it otherwise.
+fn apart_said(t: SyntaxType, of: SyntaxType, a: AvraApart) -> AvraVoice {
+    let why = match a {
+        .Dropped(lost) -> { return failure_dropped(lost) },
         .Written(p) -> {
             let put = if p.seat.nullable() && p.seat.args()[0] == p.made { "null" } else { avra_shown(p.seat) }
             "the seat may write `${put}` into it, and it holds `${avra_shown(p.made)}`"
@@ -63,6 +66,7 @@ fn apart_why(a: AvraApart) -> string {
         .Member(p) -> "a union tells its members by their types, and `${avra_shown(p.made)}` is none of `${avra_shown(p.seat)}`",
         .Unmade(p) -> "no `${avra_shown(p.seat)}` is made of a `${avra_shown(p.made)}`",
     }
+    held_otherwise(avra_shown(t), avra_shown(of), why)
 }
 
 /// The type of the place a seat of `t` writes, marked `mut` or `state`, itself or as what a nullable holds; none for a
@@ -139,13 +143,14 @@ export impl AvraLaying {
 
     /// Whether a value of `t` stands as one of `of`, inside the pairs `met`: it is laid out alike — in cells where it is
     /// `kept` in another value, in registers where it is handed over itself — and so is each value it holds. Nothing reads
-    /// a value kept as `void`, so any stands there; two types nothing lifts between are a clash, which typing says where
-    /// it stands.
+    /// a value kept as `void`, so any stands there but one that may be a failure; two types nothing lifts between are a
+    /// clash, which typing says where it stands.
     fn stands_as(t: SyntaxType, of: SyntaxType, kept: bool, met: List<AvraSeatedAs>) -> bool {
         let made = self.seen(t)
         let seat = self.seen(of)
         let here = AvraSeatedAs { made: made, seat: seat }
         when {
+            self.fails_unread(made, seat) -> false
             self.one_type(made, seat) ||
                 kept && seat.head() == head_named(VOID) ||
                 met.contains(here) -> true
@@ -162,17 +167,24 @@ export impl AvraLaying {
         }
     }
 
+    /// Whether a value of `made` may be a failure, where what reads it as `seat` reads nothing.
+    fn fails_unread(made: SyntaxType, seat: SyntaxType) -> bool { seat.head() == head_named(VOID) && self.may_fail(made) }
+
     /// Whether a value of `t` fills a seat of `of`, inside the pairs `met`: it stands as one, or one is made of it, each part
     /// filling the part it meets.
     fn turns_as(t: SyntaxType, of: SyntaxType, met: List<AvraSeatedAs>) -> bool { self.apart(t, of, met) == null }
 
-    /// The part of a value of `t` that fills no seat of `of`, inside the pairs `met`; none where the value fills one.
+    /// The part of a value of `t` that fills no seat of `of`, inside the pairs `met`; none where the value fills one, as any but a
+    /// failure fills a seat of nothing.
     fn apart(t: SyntaxType, of: SyntaxType, met: List<AvraSeatedAs>) -> AvraApart? {
         let made = self.seen(t)
         let seat = self.seen(of)
         let here = AvraSeatedAs { made: made, seat: seat }
         when {
-            self.stands_as(made, seat, false, []) || met.contains(here) -> null
+            self.fails_unread(made, seat) -> AvraApart.Dropped(made)
+            seat.head() == head_named(VOID) ||
+                self.stands_as(made, seat, false, []) ||
+                met.contains(here) -> null
             met.length == DEEPEST -> AvraApart.Unmade(here)
             avra_written_type(made) != null || avra_written_type(seat) != null -> self
                 .written_apart(avra_written_type(made) ?? made, avra_written_type(seat) ?? seat)
@@ -210,15 +222,15 @@ export impl AvraLaying {
 
     /// What is said where a value of `t` fills no seat of `of`.
     fn held_said(t: SyntaxType, of: SyntaxType) -> AvraVoice {
-        held_otherwise(
-            avra_shown(t),
-            avra_shown(of),
-            apart_why(self.apart(t, of, []) ?? AvraApart.Unmade(AvraSeatedAs { made: t, seat: of })),
+        apart_said(
+            t,
+            of,
+            self.apart(t, of, []) ?? AvraApart.Unmade(AvraSeatedAs { made: t, seat: of }),
         )
     }
 
     /// What is said where the place `t` is handed to a seat that writes it as `of`.
-    fn written_said(t: SyntaxType, of: SyntaxType) -> AvraVoice { held_otherwise(avra_shown(t), avra_shown(of), apart_why(self.written_apart(t, of))) }
+    fn written_said(t: SyntaxType, of: SyntaxType) -> AvraVoice { apart_said(t, of, self.written_apart(t, of)) }
 
     /// Whether a value of `own` is made anew where it fills the seat `t`: the two are of one constructor, past an absence the
     /// seat takes, or one member of the seat's union is, and what the value holds does not stand as the seat reads it. A

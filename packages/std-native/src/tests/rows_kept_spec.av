@@ -1,0 +1,179 @@
+// What a runtime row says of its C, held to the C: whose the box it answers is, and that text it is handed unchecked is
+// never read to its first NUL. The first wrong leaks a box or lets go of one twice; the second reads other text than the program's.
+use @std.c.calls.{CBody, CCall}
+use @std.ir.{Box, RtKind, RtSig, rt_sigs}
+use @std.engine.engine.{engine}
+use @std.test.{same}
+use tests.support.runtime_reached.{CStep, coming_to, placed, runtime_bodies, way}
+
+/// The C that makes a box for whoever asked.
+const MAKES: List<string> = ["box_alloc", "sized_box"]
+
+/// The C that takes a reference to a box that stands, and what each read that takes one with it does so by.
+const TAKES: List<string> = ["avra_rc_retain", "avra_retain_noted"]
+
+/// The C that makes a box nobody lets go of, so whose it is is no question.
+const LASTING: string = "str_static"
+
+/// How a body that answers nothing ends.
+const TRAPS: string = "avra_trap"
+
+/// The calls that read text to its first NUL to name something outside the program.
+const NAMES: List<string> = [
+    "getenv",
+    "setenv",
+    "unsetenv",
+    "putenv",
+    "fopen",
+    "freopen",
+    "open",
+    "openat",
+    "creat",
+    "stat",
+    "lstat",
+    "fstatat",
+    "access",
+    "mkdir",
+    "mkdirat",
+    "rmdir",
+    "remove",
+    "unlink",
+    "unlinkat",
+    "rename",
+    "renameat",
+    "link",
+    "symlink",
+    "readlink",
+    "chdir",
+    "chmod",
+    "truncate",
+    "opendir",
+    "execvp",
+    "execv",
+    "execve",
+    "posix_spawn",
+    "posix_spawnp",
+    "system",
+    "popen",
+    "realpath",
+    "dlopen",
+    "dlsym",
+    "getaddrinfo",
+]
+
+/// The runtime's rows that answer a box of the binary's own data, which nobody's letting go ends.
+const IMMORTAL: List<string> = ["avra_array_empty_words"]
+
+/// The runtime's C that opens only what it names itself: its user's own directory, a slot of the machine's pool in it, and what
+/// is asked of this process's tasks and answered there; and how a process of a number it holds stands.
+const OWN_DOOR: List<string> = [
+    "avra_dir_held",
+    "avra_dir_own",
+    "slot_taken",
+    "ask_ours",
+    "listing_written",
+    "pid_is_zombie",
+]
+
+/// Each of `rows` that answers a box of the caller's whose C neither makes one nor takes a reference.
+fn owned_by_nobody(rows: List<RtSig>, bodies: List<CBody>) -> List<string> {
+    let gives = coming_to(
+        bodies,
+        (_b, c) -> when {
+            c.name == null -> CStep.Ends("a call through a pointer")
+            MAKES.concat(TAKES).concat([TRAPS]).contains(c.name!) -> CStep.Ends(c.name!)
+            _ -> CStep.On(c.name!)
+        },
+    )
+    [r.name for r in rows if r.owns_result && !IMMORTAL.contains(r.name) && !gives.has(r.name)]
+}
+
+/// Each of `rows` that answers a box it says is not the caller's, whose C makes one, by the way it does. One that writes the
+/// place it is handed puts the box there.
+fn made_and_unsaid(rows: List<RtSig>, bodies: List<CBody>) -> List<string> {
+    let makes = coming_to(
+        bodies,
+        (_b, c) -> when {
+            c.name == null || c.name! == LASTING -> CStep.Apart
+            MAKES.contains(c.name!) -> CStep.Ends(c.name!)
+            _ -> CStep.On(c.name!)
+        },
+    )
+    [way(r.name, makes) for r in rows if r.ret is .Ptr && !r.owns_result && !r.writes.contains(true) && makes.has(r.name)]
+}
+
+/// The runtime's check that text holds no NUL, which a crossing makes of the text a seat takes, and C of each word of a list.
+const CHECK: string = "avra_str_crossing"
+
+/// Whether the text `r` is handed reaches its C with nothing checked: its row asks for none, or it stands in a list.
+fn unchecked(r: RtSig) -> bool { r.inert && r.params.any(it is .Ptr) || r.boxes.contains(Box.List) }
+
+/// Each of `rows` whose text goes unchecked, though its C names something outside the program by text that is not its own.
+fn named_unchecked(rows: List<RtSig>, bodies: List<CBody>) -> List<string> {
+    let checking = bodies.filter((b) -> b.calls.any(it.name == CHECK)).map(it.name)
+    let names = coming_to(
+        bodies,
+        (b, c) -> when {
+            c.name == null || c.fixed || checking.contains(b.name) || OWN_DOOR.contains(b.name) -> CStep
+                .Apart
+            NAMES.contains(c.name!) -> CStep.Ends(c.name!)
+            _ -> CStep.On(c.name!)
+        },
+    )
+    [way(r.name, names) for r in rows if unchecked(r) && names.has(r.name)]
+}
+
+/// What the runtime's own C says against its rows; or why clang makes nothing of it.
+fn against(asked: fn(List<CBody>) -> List<string>) -> string {
+    let bodies = runtime_bodies() catch why -> { return why }
+    asked(bodies).join("\n")
+}
+
+spec "the runtime's C, against its rows" {
+    ctx engine = placed()
+    then "makes the box a row says is the caller's, or takes a reference to it" { same(against((bs) -> owned_by_nobody(rt_sigs(), bs)), "") }
+    then "makes no box where the row does not say so" { same(against((bs) -> made_and_unsaid(rt_sigs(), bs)), "") }
+    then "names nothing outside the program by text the row has go unchecked" {
+        same(against((bs) -> named_unchecked(rt_sigs(), bs)), "")
+    }
+}
+
+/// A body of the C file `a.c`.
+fn called(name: string, calls: List<CCall>) -> CBody { CBody { name: name, file: "a.c", calls: calls } }
+
+/// The row `name`, answering a pointer and taking one.
+fn row(name: string, owns: bool = false, inert: bool = false) -> RtSig {
+    rt_sigs()[0] with { name: name, ret: RtKind.Ptr, params: [RtKind.Ptr], owns_result: owns, inert: inert }
+}
+
+spec "a row its C does not bear out" {
+    let named = (name: string) -> CCall { name: name, line: 1 }
+    let bodies = [
+        called("makes", [named("box_alloc")]),
+        called("shares", [named("avra_rc_retain")]),
+        called("reads", [named("strlen")]),
+        called("opens", [named("reads"), named("open")]),
+        called("asks_its_own", [CCall { name: "getenv", line: 1, fixed: true }]),
+    ]
+    then "is one that says a box is the caller's and neither makes one nor takes a reference" {
+        same(
+            owned_by_nobody(["makes", "shares", "reads"].map(row(it, owns: true)), bodies).join(
+                "; ",
+            ),
+            "reads",
+        )
+    }
+    then "is one that makes a box and does not say so" {
+        same(
+            made_and_unsaid(["makes", "shares", "reads"].map(row(it)), bodies).join("; "),
+            "makes -> box_alloc",
+        )
+    }
+    then "is one that names something by text it says needs no check, unless that text is the C's own" {
+        same(
+            named_unchecked(["reads", "opens", "asks_its_own"].map(row(it, inert: true)), bodies)
+                .join("; "),
+            "opens -> open",
+        )
+    }
+}

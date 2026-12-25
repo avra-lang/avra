@@ -6,7 +6,8 @@
 //! on one origin. It is TOLD THE PAGE'S FILES — the module, where the glue
 //! stands, every file the page fetches (`AVRA_PAGE_*`, what `app_page`
 //! reads) — and run again when they move, so the page it draws names them.
-use @avra.cli.commands.{build_reads, is_a_dir, manifest_at, rooted, status_of_exit, target}
+use commands.compiled.{manifest_word, package_built}
+use @std.io.{is_dir}
 use @std.http_message.message.{Header, Method}
 use @std.http.http.{Request, Unrouted, Response, text}
 use @std.http.route.{Route, Reach}
@@ -16,7 +17,7 @@ use @std.http.http.{Pulled, Stream}
 use @std.net.{Conn}
 use @std.net.{listen, connect}
 use @std.path.{joined_path, normalized}
-use @std.process.{Tool, Child, Env, EnvPair, Ready, cmd, tool_at, inherited}
+use @std.process.{Tool, Child, Env, EnvPair, Ready, cmd, tool_at}
 use @std.text.{ascii_lower, parse_int}
 use @std.time.{Clock, ms, secs, sleep, host_ms}
 
@@ -36,9 +37,9 @@ export type Backend = {
 /// its manifest names none, and the refusal's words when the one it names
 /// cannot be served.
 export fn backend_of(page_root: string, compiler: Tool) -> Result<Backend?, string> {
-    let named? = manifest_at(page_root)?.dev_server else { return .Ok(null) }
+    let named? = manifest_word(page_root, "dev", "server") else { return .Ok(null) }
     let root = normalized(joined_path(page_root, named))
-    if !is_a_dir(root) { return .Err(no_server_package(named, root)) }
+    if !is_dir(root) { return .Err(no_server_package(named, root)) }
     let door = match listen("127.0.0.1", 0) {
         .Ok(l) -> l,
         .Err(e) -> { return .Err(no_server_port(e.describe().message)) },
@@ -62,16 +63,8 @@ export fn backend_of(page_root: string, compiler: Tool) -> Result<Backend?, stri
 }
 
 impl Backend {
-    /// Every file the server's build reads, each as it stands now.
-    fn looked() -> List<Watched> {
-        match build_reads(self.root) {
-            .Ok(read) -> [Watched { path: p, mark: mark_of(p) } for p in read],
-            .Err(why) -> {
-                eprintln("avra: ${why}")
-                []
-            },
-        }
-    }
+    /// Each file the server's last build read, as it stands now.
+    fn looked() -> List<Watched> { [w with { mark: mark_of(w.path) } for w in self.watched.get()] }
 
     /// The paths a watch aims at for the server.
     fn paths() -> List<string> { [w.path for w in self.watched.get()] }
@@ -83,31 +76,19 @@ impl Backend {
         let now = self.looked()
         let was = self.watched.get()
         let still = !was.is_empty() &&
-            was.length == now.length &&
-            [j for j, w in now if was[j].path != w.path || !unmoved(w.path, was[j].mark, w.mark)]
-                .is_empty()
+            [j for j, w in now if !unmoved(w.path, was[j].mark, w.mark)].is_empty()
         if still { return false }
-        match self.built() {
+        let built = package_built(self.compiler, self.root, [])
+        match built.made {
             .Ok(binary) -> self.restarted(binary),
             .Err(report) -> eprintln(server_failed(self.root, report)),
         }
         mut at: Map<string, Mark> = {}
         for w in now { at.set(w.path, w.mark) }
-        self.watched.set([w with { mark: at.get(w.path) ?? w.mark } for w in self.looked()])
+        self.watched.set(
+            [Watched { path: p, mark: at.get(p) ?? mark_of(p) } for p in built.read.every()],
+        )
         true
-    }
-
-    /// `avra build` of the server's package for this machine, as a child:
-    /// the program it wrote, or everything the build said.
-    fn built() -> Result<string, string> {
-        let asked = cmd(self.compiler, ["build", self.root]) with { env: inherited() }
-        // LICENSED input.live_process: dev builds the server it runs, and no compile answer reads it
-        let o = match asked.outcome() {
-            .Ok(o) -> o,
-            .Err(e) -> { return .Err(e.describe().message) },
-        }
-        if status_of_exit(o.exit) != 0 { return .Err([o.out.stdout.trim(), o.out.stderr.trim()].filter(it != "").join("\n")) }
-        .Ok(o.out.stdout.trim().split("\n").last() ?? "")
     }
 
     /// The child that ran stopped, and `binary` run in its place on the

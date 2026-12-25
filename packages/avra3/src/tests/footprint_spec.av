@@ -1,0 +1,81 @@
+//! A PROGRAM THAT SPAWNS NOTHING LINKS NO SCHEDULER, held on the programs this compiler builds: what the scheduler's C
+//! defines is asked of that C, and what a program carries of its own file.
+use generators.{STD_ROOT}
+use tested.{TestStand, standing}
+use @std.c.{BuildTarget}
+use @std.engine.engine.{Engine, engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.native.runtime.{RUNTIME_C, runtime_c}
+use @std.path.{dir_of, joined_path}
+use @std.process.{cmd, inherited, tool, tool_at}
+use @std.test.{case_dir, same, write_file}
+
+/// The C that is the scheduler.
+const SCHEDULER: List<string> = ["avra_fiber.c", "avra_cores.c", "avra_tick.c"]
+
+/// Programs with no task, by what each is made of: a loop, a value called and a deferred call each once reached for the scheduler.
+const APART: Map<string, string> = {
+    "hello": "println(\"hello\")\n",
+    "a task's own number": "extern fn avra_task_id() -> int\n\nprintln(\"\${avra_task_id()}\")\n",
+    "text, a list and a map": "mut seen: Map<string, int> = {}\nfor w in \"a b a\".split(\" \") { seen.set(w, (seen.get(w) ?? 0) + 1) }\nprintln(\"\${seen.keys().join(\" \")}\")\n",
+    "a value called in a loop": "fn looped(g: fn(int) -> int) -> int {\n    mut i = 0\n    while i < 3 { i = g(i) }\n    i\n}\n\nprintln(\"\${looped((n: int) -> n + 1)}\")\n",
+    "a deferred call": "fn noted() { println(\"deferred\") }\n\nfn held(g: fn(int) -> int) -> int {\n    defer noted()\n    g(1)\n}\n\nprintln(\"\${held((n: int) -> n + 1)}\")\n",
+}
+
+/// Programs with a task: one written plainly, and one only a value called makes.
+const SPAWNING: Map<string, string> = {
+    "a task": "fn doubled(n: int) -> int { n * 2 }\n\nlet t = spawn doubled(21)\nprintln(\"\${t.await}\")\n",
+    "a task a value called makes": "fn looped(g: fn(int) -> int) -> int {\n    mut i = 0\n    while i < 3 { i = g(i) }\n    i\n}\n\nlet made = looped((n: int) -> {\n    let t = spawn n + 1\n    t.await\n})\nprintln(\"\${made}\")\n",
+}
+
+/// What the scheduler's C defines for others to use.
+once fn scheduler_names() -> List<string> {
+    let c = runtime_c(BuildTarget.Host, true)
+    (c.defines() ?? []).filter((n) -> SCHEDULER.any((f) -> (c.defining(n) ?? "").ends_with(f)))
+}
+
+/// Every name in the program of the text `text`, built as `name` as any program is, its memory pool with it: or why there is none.
+fn names_built(name: string, text: string) -> Result<List<string>, string> {
+    let at = standing()
+    let root = "${case_dir()}/${name.replace(" ", "-").replace("'", "").replace(",", "")}"
+    write_file(
+        "${root}/avra.toml",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n",
+    )
+    write_file("${root}/src/main.av", text)
+    let env = inherited().with_var(STD_ROOT, at.std)
+    let made = (cmd(tool_at("avra3", at.compiler), [root, "link=whole"]) with { env: env })
+        .outcome() catch e -> { fail e.describe().message }
+    if !(made.exit is .Clean) { fail made.out.stderr }
+    let nm = tool("nm") catch e -> { fail e.describe().message }
+    let listed = cmd(nm, ["${root}/build/p"]).outcome() catch e -> { fail e.describe().message }
+    .Ok(listed.out.stdout.split("\n").map(it.split(" ").last() ?? ""))
+}
+
+/// What the program of the text `text` carries of the scheduler, by name: `none`, or why that cannot be told.
+fn carried(name: string, text: string) -> string {
+    let names = names_built(name, text) catch why -> { return why }
+    // a program that names nothing shows nothing
+    if !names.any(it.contains("avra_")) { return "names nothing" }
+    let held = scheduler_names().filter((n) -> names.contains(n))
+    if held.is_empty() { "none" } else { held.join(", ") }
+}
+
+/// An engine the runtime this compiler links is placed in.
+fn placed() -> Engine {
+    let e = Engine.opened(memory_store(), definitions())
+    e.place(RUNTIME_C, joined_path(dir_of(standing().std), "runtime"))
+    e
+}
+
+spec "a built program" {
+    ctx engine = placed()
+    then "is asked for names the scheduler's C defines" { same("${scheduler_names().contains("avra_task_spawn")}", "true") }
+    for name, text in APART {
+        then "of ${name} carries none of the scheduler" { same(carried(name, text), "none") }
+    }
+    for name, text in SPAWNING {
+        then "of ${name} carries it" { same("${carried(name, text).contains("avra_task_spawn")}", "true") }
+    }
+}

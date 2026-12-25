@@ -1,0 +1,95 @@
+// A PROGRAM THAT IS WRONG IS REFUSED: over every program of the corpus, malformed and at an edge, a check neither ends by a
+// signal or a trap nor says the compiler failed. What is wrong with a program is its writer's to hear, and never the compiler's.
+use generators.{STD_ROOT}
+use tested.{standing}
+use @std.io.{read_text}
+use @std.process.{Exit, cmd, inherited, tool_at}
+use @std.test.{case_dir, same, write_file, must}
+
+/// The corpus: a program begins at `### ` and its name, and lasts to the next. Lines of `@` marks may lead it: `@manifest`
+/// is of a package's `avra.toml`, `@mutate` of one cut and thinned by its lines too.
+const CORPUS: string = "src/tests/malformed/corpus.txt"
+
+/// How the corpus marks a program, by a line of its own ahead of it.
+const MARKS: List<string> = ["@manifest", "@mutate", "@check"]
+
+/// The manifest of a program whose own is not what is wrong.
+const MANIFEST: string = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n\n[bin]\npath = \"src/main.av\"\n"
+
+/// What the compiler says of a program it cannot answer for.
+const FAILED: string = "the compiler failed here"
+
+/// One program: its name, and its text — its manifest's, where that is what it is of.
+type Malformed = { name: string, text: string, manifest: bool = false }
+
+/// The program of the lines `lines` of the corpus, their first its name, with each of its cuts where it is marked so.
+fn programs_of(lines: List<string>) -> List<Malformed> {
+    let marks = lines.drop(1).take_while((l) -> MARKS.contains(l))
+    let body = lines.drop(1 + marks.length)
+    let whole = Malformed {
+        name: lines[0],
+        text: body.join("\n"),
+        manifest: marks.contains("@manifest"),
+    }
+    if !marks.contains("@mutate") { return [whole] }
+    [whole]
+        .concat(
+            [Malformed { name: "${whole.name}-to-${i}", text: body.take(i).join("\n") } for i in 1..body.length],
+        )
+        .concat(
+            [Malformed {
+                name: "${whole.name}-less-${i}",
+                text: body.take(i).concat(body.drop(i + 1)).join("\n"),
+            } for i in 0..body.length],
+        )
+}
+
+/// Every program of the corpus.
+fn corpus() -> List<Malformed> { must(read_text(CORPUS)).split("\n### ").drop(1).flat_map((t) -> programs_of(t.split("\n"))) }
+
+/// How the check of `programs`, each a package below one directory named `name`, went wrong; "" where it did not.
+fn faulted(name: string, programs: List<Malformed>) -> string {
+    let at = standing()
+    let root = "${case_dir()}/${name}"
+    for p in programs {
+        write_file("${root}/${p.name}/avra.toml", if p.manifest { p.text } else { MANIFEST })
+        write_file(
+            "${root}/${p.name}/src/main.av",
+            if p.manifest { "println(\"\")\n" } else { p.text },
+        )
+    }
+    let env = inherited().with_var(STD_ROOT, at.std)
+    let made = (cmd(tool_at("avra3", at.compiler), ["check", root]) with { env: env }).outcome() catch e -> { return e.describe().message }
+    let said = [l for l in made.out.stdout.split("\n") if l.contains(FAILED)].join("\n")
+    match made.exit {
+        .Clean -> said
+        .Code(1) -> said
+        rest -> "ended so: ${(made.out.stderr.trim().split("\n").last() ?? "")}"
+    }
+}
+
+/// Each of `programs` whose check goes wrong, told: all are checked at once, and halved where one does.
+fn faults(name: string, programs: List<Malformed>) -> List<string> {
+    let why = faulted(name, programs)
+    if why.is_empty() { return [] }
+    if programs.length == 1 { return ["${programs[0].name}: ${why}"] }
+    let half = programs.length / 2
+    let told = faults("${name}a", programs.take(half)).concat(
+        faults("${name}b", programs.drop(half)),
+    )
+    // together they go wrong, and neither half does
+    if told.is_empty() { ["${programs.map(it.name).join(", ")}: ${why}"] } else { told }
+}
+
+/// How many programs one check judges.
+const TOGETHER: int = 60
+
+spec "the malformed programs of the corpus" {
+    let all = corpus()
+    then "are as many as it marks" { same("${all.length > 500} ${all.map(it.name).distinct().length == all.length}", "true true") }
+    for i in 0..(all.length + TOGETHER - 1) / TOGETHER {
+        then "are refused, and none by the compiler's fault: the ${i + 1}. ${TOGETHER}" {
+            same(faults("m", all.drop(i * TOGETHER).take(TOGETHER)).join("\n"), "")
+        }
+    }
+}

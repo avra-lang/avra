@@ -34,6 +34,7 @@ void avra_fork_hook(int (*prepare)(const char** why));
 // A package's LEAVE hook: run in a core as it leaves, for what the core settles of its own — never the exit
 // handlers of the parent it was copied from, which a core does not run.
 void avra_cores_leave_hook(void (*leave)(void));
+void avra_leave_hooks_run(void); // each run, in the order they were registered
 
 // Forks the group's cores. Answers the core's index (0..n-1) in each
 // core, `n` in the supervisor, or -errno. A core keeps the calling task

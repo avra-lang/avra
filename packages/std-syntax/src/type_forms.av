@@ -42,7 +42,7 @@ impl syntax {
         for r in self.rules { shapes.set(r.name, r.shape) }
         SyntaxTypeForms {
             rules: [self.rules[self.kinds_named().rules.place(entry)]].concat(spelling),
-            marks: spelling.filter_map(mark_of),
+            marks: spelling.flat_map(marks_of),
             shapes: shapes,
             closers: spelling
                 .flat_map((r) -> r.shape.refs().filter_map((n) -> shapes.get(n)).concat([r.shape]))
@@ -112,33 +112,39 @@ impl SyntaxTypeWriter {
     /// The type `t` written by the rule `r`; none where `r` writes no such type.
     fn ruled(r: rule, t: SyntaxType) -> List<SyntaxTypeToken>? {
         let s? = r.spells else { return null }
-        self.readings(s, mark_of(r), self.seen(t)).find_map((parts) -> self.shaped(r.shape, parts))
+        self.readings(s, marks_of(r), self.seen(t)).find_map((parts) -> self.shaped(r.shape, parts))
     }
 
-    /// Each way the parts of a rule spelling types by `s`, under the mark `mark`, may hold the type `t`.
-    fn readings(s: SyntaxSpells, mark: string?, t: SyntaxType) -> List<
+    /// Each way the parts of a rule spelling types by `s`, under one of the marks `marks`, may hold the type `t`.
+    fn readings(s: SyntaxSpells, marks: List<string>, t: SyntaxType) -> List<
         Map<string, List<SyntaxTypePart>>,
     > {
-        let marked = mark != null && t.args().length == 1 && t.head()?.plain() == mark
-        if s.of.is_empty() { return [parts! for parts in [self.held(s, mark, t)] if parts != null] }
-        if marked {
+        let mark = worn_mark(t, marks)
+        if s.of.is_empty() { return [parts! for parts in [self.held(s, marks, t)] if parts != null] }
+        if mark != null {
             return [
-                {s.mark: [SyntaxTypePart.Stands], s.of: [SyntaxTypePart.Holds(t.args()[0], false)]},
+                {
+                    s.mark: [SyntaxTypePart.Word(mark!)],
+                    s.of: [SyntaxTypePart.Holds(t.args()[0], false)],
+                },
             ]
         }
         let one = {s.of: [SyntaxTypePart.Holds(t, true)]}
         if t.head() == UNION { [{s.of: t.args().map((a) -> SyntaxTypePart.Holds(a, false))}, one] } else { [one] }
     }
 
-    /// What the parts of a rule that names a constructor hold of the type `t`, a nullable and the mark `mark` read off it
+    /// What the parts of a rule that names a constructor hold of the type `t`, a nullable and one of the marks `marks` read off it
     /// first; none where another nullable, a union or a mark of another rule's is left.
-    fn held(s: SyntaxSpells, mark: string?, t: SyntaxType) -> Map<string, List<SyntaxTypePart>>? {
+    fn held(s: SyntaxSpells, marks: List<string>, t: SyntaxType) -> Map<
+        string,
+        List<SyntaxTypePart>,
+    >? {
         mut parts: Map<string, List<SyntaxTypePart>> = {}
         let present = if t.nullable() { t.args()[0] } else { t }
         if t.nullable() { parts.set(s.nullable, [SyntaxTypePart.Stands]) }
-        let marked = mark != null && present.args().length == 1 && present.head()?.plain() == mark
-        let bare = if marked { present.args()[0] } else { present }
-        if marked { parts.set(s.mark, [SyntaxTypePart.Stands]) }
+        let mark = worn_mark(present, marks)
+        let bare = if mark == null { present } else { present.args()[0] }
+        if mark != null { parts.set(s.mark, [SyntaxTypePart.Word(mark!)]) }
         let args = bare.args()
         let over = args.map((a) -> SyntaxTypePart.Holds(a, false))
         if bare.head() == FN && !args.is_empty() {
@@ -245,10 +251,16 @@ impl SyntaxTypeLaying {
     }
 }
 
-/// The literal a rule's mark is; none where it spells no type under one.
-fn mark_of(r: rule) -> string? {
+/// The literals a rule's mark may be; none where it spells no type under one.
+fn marks_of(r: rule) -> List<string> {
     let name = r.spells?.mark ?? ""
-    if name.is_empty() { null } else { labelled(r.shape, name)?.literals()?.first() }
+    if name.is_empty() { [] } else { labelled(r.shape, name)?.literals() ?? [] }
+}
+
+/// Which of `marks` the type `t` wears; none where it wears none.
+fn worn_mark(t: SyntaxType, marks: List<string>) -> string? {
+    let word? = t.head()?.plain() else { return null }
+    if t.args().length == 1 && marks.contains(word) { word } else { null }
 }
 
 /// The item the shape `s` reads by the name `name`; none where it reads none so.

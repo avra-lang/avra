@@ -193,18 +193,6 @@ void avra_fork_hook(int (*prepare)(const char** why)) {
     if (g_fork_hook_count < FORK_HOOKS) g_fork_hooks[g_fork_hook_count++] = prepare;
 }
 
-// THE LEAVE HOOKS: a core is a copy of its parent, and the handlers its parent armed to run as it ends — a store's
-// scratch removed, a terminal restored, a report printed — are the parent's, so a core never runs them. What a core
-// settles of its own as it leaves (a store's segment sealed) is registered here, run by `avra_cores_leave` alone.
-#define LEAVE_HOOKS 16
-static void (*g_leave_hooks[LEAVE_HOOKS])(void);
-static int g_leave_hook_count = 0;
-
-void avra_cores_leave_hook(void (*leave)(void)) {
-    for (int i = 0; i < g_leave_hook_count; i++) if (g_leave_hooks[i] == leave) return;
-    if (g_leave_hook_count < LEAVE_HOOKS) g_leave_hooks[g_leave_hook_count++] = leave;
-}
-
 // The first refusal among the hooks, or 0. A refusal is reported on stderr in its own words,
 // and the fork answers EBUSY to its caller.
 static int fork_prepared(void) {
@@ -288,7 +276,7 @@ int64_t avra_cores_leave(int64_t g, int64_t core, int64_t accepted, int64_t err)
     gr->slots[core].accepted = accepted;
     gr->slots[core].err = err;
     gr->slots[core].children = avra_instructions_of_children();
-    for (int i = 0; i < g_leave_hook_count; i++) g_leave_hooks[i]();
+    avra_leave_hooks_run();
     fflush(NULL);
     _exit(err != 0); // LICENSED traps.ended: a core ends as its group asked, its parent's exit handlers not its own
 }

@@ -2,13 +2,12 @@
 //! pointed at, refuses what it cannot serve, and says where it serves.
 //! Then the loop by its own verbs and with no socket: a page is written to
 //! scratch, turned by hand, and each route asked as the server frames a
-//! request — the compiler run as the loop runs it. `avra_ran`,
-//! `avra_bin`, `scratch_dir` and `hang_bound` are the neighbouring tests'
-//! own.
-use @std.test.{write_file, must}
+//! request — the compiler run as the loop runs it. `dev_asked`, `dev_built`,
+//! `compiler` and `glue` are runs.av's.
+use @std.test.{case_dir, write_file, must, same}
 use @std.io.{make_dirs}
-use @std.process.{Command, tool, cmd, inherited, exit_text, Ready, Exit, Outcome, ProcessError}
-use @std.time.{ms, secs, stamp}
+use @std.process.{Command, Tool, exit_text, Ready, Exit, Outcome, ProcessError}
+use @std.time.{ms, secs}
 use @std.net.{connect}
 use @std.text.{parse_int}
 use @std.http.frame.{framed, limits}
@@ -17,11 +16,10 @@ use @std.http.body.{Body}
 use @std.http.route.{compiled, dispatch}
 use @std.http.fetch.{get}
 use commands.{Page, page_of}
-use @avra.cli.commands.{toolchain_with, host_lookup}
 
 /// A page package in scratch: one text, mounted.
-once fn dev_page() -> string {
-    let root = "${scratch_dir()}/dev_page_${stamp()}"
+fn dev_page() -> string {
+    let root = "${case_dir()}/dev_page"
     write_file(
         "${root}/avra.toml",
         "[package]\nname = \"dev_page\"\nversion = \"0.1.0\"\n\n[bin]\nname = \"dev_page\"\npath = \"src/main.av\"\n",
@@ -33,41 +31,37 @@ once fn dev_page() -> string {
     root
 }
 
-/// What `avra` said on its standard error, and the code it left with — -1
-/// when it left no code.
+/// What `dev` said, and the code it left with — -1 when it left no code.
 type Left = { code: int, said: string }
 
-fn avra_left(args: List<string>) -> Left {
-    match avra_ran(args) {
-        .Ok(o) -> Left {
-            code: match o.exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> -1 },
-            said: o.out.stderr + o.out.stdout,
-        },
-        .Err(_) -> Left { code: -1, said: "" },
+fn dev_left(server: Tool, args: List<string>) -> Left {
+    let o = must(dev_asked(server, args).outcome())
+    Left {
+        code: match o.exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> -1 },
+        said: o.out.stderr + o.out.stdout,
     }
 }
 
-/// Whether this machine can build a page at all: the compiler says so itself.
-/// Whether this machine can build a page at all: the compiler says so
-/// itself, by the code it leaves with when it cannot.
-fn equipped() -> bool { session() != null }
-
-/// What `avra dev` says once it serves `path`, the server stopped after.
-fn served_line(path: string) -> Result<string, ProcessError> {
-    let asked = cmd(tool(avra_bin())?, ["dev", "--port", "0", path]) with { env: inherited(), timeout: hang_bound() }
-    mut child = asked.start(Ready.Line(" at http://127.0.0.1:"), ms(120000))?
+/// What `dev` says once it serves `path`, the server stopped after.
+fn served_line(server: Tool, path: string) -> Result<string, ProcessError> {
+    mut child = dev_asked(server, ["--port", "0", path]).start(
+        Ready.Line(" at http://127.0.0.1:"),
+        ms(120000),
+    )?
     let said = child.said().stdout
     child.stop()
     said
 }
 
-/// What `avra dev` — with `flags` — says of a page whose source is saved
+/// What `dev` — with `flags` — says of a page whose source is saved
 /// once it serves: everything up to the second module's build, the
 /// server stopped after. A refusal when no second build is said.
-fn followed(flags: List<string>) -> Result<string, ProcessError> {
+fn followed(server: Tool, flags: List<string>) -> Result<string, ProcessError> {
     let root = package_of("dev_follow", page_source("one"))
-    let asked = cmd(tool(avra_bin())?, ["dev", "--port", "0"].concat(flags).concat([root])) with { env: inherited(), timeout: hang_bound() }
-    mut child = asked.start(Ready.Line(" at http://127.0.0.1:"), ms(120000))?
+    mut child = dev_asked(server, ["--port", "0"].concat(flags).concat([root])).start(
+        Ready.Line(" at http://127.0.0.1:"),
+        ms(120000),
+    )?
     write_file("${root}/src/main.av", page_source("two"))
     let _ = child.until_ready(Ready.Line("dev: built module 2"), ms(120000))?
     let said = child.said().stdout + child.said().stderr
@@ -76,8 +70,8 @@ fn followed(flags: List<string>) -> Result<string, ProcessError> {
 }
 
 /// A directory that is no package: one page.
-once fn plain_dir() -> string {
-    let root = "${scratch_dir()}/dev_plain_${stamp()}"
+fn plain_dir() -> string {
+    let root = "${case_dir()}/dev_plain"
     write_file("${root}/index.html", "<h1>home</h1>")
     root
 }
@@ -85,7 +79,7 @@ once fn plain_dir() -> string {
 /// A package with a manifest and `source` as its entry — or no entry at
 /// all when `source` is empty.
 fn package_of(name: string, source: string) -> string {
-    let root = "${scratch_dir()}/${name}_${stamp()}"
+    let root = "${case_dir()}/${name}"
     must(make_dirs("${root}/src"))
     if source == "" {
         write_file(
@@ -103,13 +97,15 @@ fn package_of(name: string, source: string) -> string {
     root
 }
 
-/// `avra dev --host <host>` over a plain directory on any free port,
+/// `dev --host <host>` over a plain directory on any free port,
 /// while it serves: the status a GET through the loopback answers, then
 /// who it says it can be reached by — the kernel's own word for the
 /// address it bound, which the server reads back and says.
-fn reached(host: string) -> Result<string, ProcessError> {
-    let asked = cmd(tool(avra_bin())?, ["dev", "--host", host, "--port", "0", plain_dir()]) with { env: inherited(), timeout: hang_bound() }
-    mut child = asked.start(Ready.Line("this machine"), ms(120000))?
+fn reached(server: Tool, host: string) -> Result<string, ProcessError> {
+    mut child = dev_asked(server, ["--host", host, "--port", "0", plain_dir()]).start(
+        Ready.Line("this machine"),
+        ms(120000),
+    )?
     let said = child.said().stdout.split(" at http://${host}:").last() ?? ""
     let port = said.split("/").first() ?? ""
     let status = match get("http://127.0.0.1:${port}/") { .Ok(a) -> a.status, .Err(_) -> 0 }
@@ -118,33 +114,28 @@ fn reached(host: string) -> Result<string, ProcessError> {
 }
 
 spec "avra dev — as its help and its flags say" {
+    let server = dev_built()
     given "the command's help" {
         then "a flag of two words is shown as it is typed, and the argument as what it is" {
-            let l = avra_left(["dev", "--help"])
+            let l = dev_left(server, ["--help"])
             l.said.contains("[--no-watch]") &&
                 !l.said.contains("no_watch") &&
                 l.said.contains("<path>") &&
                 l.said.contains("a directory to serve as it stands, or a package")
         }
         then "the port and the address it serves at unless told are said" {
-            let l = avra_left(["dev", "--help"])
+            let l = dev_left(server, ["--help"])
             l.said.contains("(default: 8787)") && l.said.contains("(default: 127.0.0.1)")
         }
     }
     given "`--host 0.0.0.0`" {
         then "it answers through the loopback and is bound to every interface" {
-            match reached("0.0.0.0") {
-                .Ok(said) -> said == "200 every interface of this machine",
-                .Err(_) -> false,
-            }
+            same(must(reached(server, "0.0.0.0")), "200 every interface of this machine")
         }
     }
     given "no `--host`" {
         then "it answers through the loopback and is bound to it alone" {
-            match reached("127.0.0.1") {
-                .Ok(said) -> said == "200 this machine alone",
-                .Err(_) -> false,
-            }
+            same(must(reached(server, "127.0.0.1")), "200 this machine alone")
         }
     }
 }
@@ -156,26 +147,26 @@ fn served(asked: Command) -> Result<bool, ProcessError> {
     .Ok(true)
 }
 
-/// A running `dev`, started by `binary`, sent SIGTERM at its own pid alone: whether it left cleanly,
+/// A running `dev` sent SIGTERM at its own pid alone: whether it left cleanly,
 /// and whether the port it held is free to be served on again.
-fn ended_by_signal(binary: string) -> Result<string, ProcessError> {
+fn ended_by_signal(server: Tool) -> Result<string, ProcessError> {
     let root = plain_dir()
-    let asked = cmd(tool(binary)?, ["dev", "--port", "0", root]) with { env: inherited(), timeout: hang_bound(), own_group: false }
+    let asked = dev_asked(server, ["--port", "0", root]) with { own_group: false }
     mut child = asked.start(Ready.Line(" at http://127.0.0.1:"), ms(120000))?
     let port = (child.said().stdout.split(" at http://127.0.0.1:").last() ?? "").split("/").first() ?? ""
     let exit = child.stop()
     let ended = child.ended
-    let again = cmd(tool(avra_bin())?, ["dev", "--port", port, root]) with { env: inherited(), timeout: hang_bound() }
-    let released = served(again) catch false
+    let released = served(dev_asked(server, ["--port", port, root])) catch false
     "${exit_text(exit)} ${released}${unclean_words(exit, ended)}"
 }
 
 /// A running `dev` sent SIGTERM while a client holds one connection open, idle after its answer, as
 /// a browser's keep-alive does: whether it left cleanly.
-fn ended_holding_a_connection() -> Result<string, ProcessError> {
-    let root = plain_dir()
-    let asked = cmd(tool(avra_bin())?, ["dev", "--port", "0", root]) with { env: inherited(), timeout: hang_bound() }
-    mut child = asked.start(Ready.Line(" at http://127.0.0.1:"), ms(120000))?
+fn ended_holding_a_connection(server: Tool) -> Result<string, ProcessError> {
+    mut child = dev_asked(server, ["--port", "0", plain_dir()]).start(
+        Ready.Line(" at http://127.0.0.1:"),
+        ms(120000),
+    )?
     let port = parse_int(
         (child.said().stdout.split(" at http://127.0.0.1:").last() ?? "").split("/").first() ?? "",
     ) ?? 0
@@ -201,47 +192,32 @@ fn unclean_words(exit: Exit, ended: Outcome?) -> string {
     " — after ${o.took_ms} ms dev said: ${o.out.stdout}${o.out.stderr}"
 }
 
-/// What `ended_by_signal` says, or the reason it could not run, as one text a `then` shows whole.
-fn signal_said(binary: string) -> string {
-    match ended_by_signal(binary) {
-        .Ok(said) -> said,
-        .Err(e) -> "refused: ${e.describe().message}",
-    }
-}
-
-/// The compiler's own binary, which hands `dev` to the server beside it.
-fn compiler_bin() -> string { "${tree_root()}/build/avra" }
-
 spec "avra dev — stopped the way a service is" {
+    let server = dev_built()
     given "a running server sent SIGTERM" {
-        then "it leaves cleanly and its port is free again" { signal_said(avra_bin()) == "clean true" }
-    }
-    given "the compiler's own binary handing `dev` to the server, sent SIGTERM at its pid alone" {
-        then "the server hears it, both leave cleanly and the port is free again" { signal_said(compiler_bin()) == "clean true" }
+        then "it leaves cleanly and its port is free again" { same(must(ended_by_signal(server)), "clean true") }
     }
     given "a running server sent SIGTERM while a client holds a connection open" {
         then "it leaves cleanly, the idle connection ended with it" {
-            match ended_holding_a_connection() {
-                .Ok(said) -> said,
-                .Err(e) -> "refused: ${e.describe().message}",
-            } == "clean"
+            same(must(ended_holding_a_connection(server)), "clean")
         }
     }
 }
 
 spec "avra dev — what it does follows what it is pointed at" {
+    let server = dev_built()
     given "a file" {
         then "it is refused by what it is, and nothing is served" {
-            let l = avra_left(["dev", "${dev_page()}/src/main.av"])
+            let l = dev_left(server, ["${dev_page()}/src/main.av"])
             l.code == 2 && l.said.contains("`dev` serves a directory or a package")
         }
     }
     given "a path that is not there" {
-        then "it is refused as every command refuses one" { avra_left(["dev", "${dev_page()}/nowhere"]).said.contains("no such file") }
+        then "it is refused as every command refuses one" { dev_left(server, ["${dev_page()}/nowhere"]).said.contains("no such file") }
     }
     given "a package with no program" {
         then "it is called a library, and told what a page is" {
-            let l = avra_left(["dev", package_of("dev_lib", "")])
+            let l = dev_left(server, [package_of("dev_lib", "")])
             l.code == 2 &&
                 l.said.contains("is a library") &&
                 l.said.contains("use @std.ui.web.{mount}")
@@ -249,26 +225,18 @@ spec "avra dev — what it does follows what it is pointed at" {
     }
     given "a package whose program mounts no page" {
         then "it is refused by that, and sent to `avra run`" {
-            let l = avra_left(["dev", package_of("dev_prog", "println(\"hi\")\n")])
+            let l = dev_left(server, [package_of("dev_prog", "println(\"hi\")\n")])
             l.code == 2 && l.said.contains("mounts no page") && l.said.contains("`avra run`")
         }
     }
     given "a directory that is no package" {
         then "it is served as it stands: nothing is built" {
-            match served_line(plain_dir()) {
-                .Ok(said) -> said.contains("dev: ${plain_dir()} at http://127.0.0.1:") && !said.contains("built"),
-                .Err(_) -> false,
-            }
-        }
-    }
-    given "a package whose program mounts a page" {
-        then "it builds the page and says where it serves" {
-            !equipped() ||
-                match served_line(dev_page()) {
-                    .Ok(said) -> said.contains("dev: built ") &&
-                        said.contains("dev: ${dev_page()} at http://127.0.0.1:"),
-                    .Err(_) -> false,
-                }
+            let root = plain_dir()
+            let said = must(served_line(server, root))
+            same(
+                "${said.contains("dev: ${root} at http://127.0.0.1:")} ${said.contains("built")}",
+                "true false",
+            )
         }
     }
 }
@@ -279,21 +247,10 @@ fn page_source(words: string) -> string {
 }
 
 /// The page of a fresh package whose entry is `source`, nothing built
-/// yet, with the tree's own compiler and glue — none on a machine with no
-/// wasm toolchain, which the compiler has then said.
-fn serving(source: string) -> Page? {
-    let root = package_of("dev_loop", source)
-    let tools = match toolchain_with(host_lookup(), "wasm", true, false, true) {
-        .Ok(t) -> t,
-        .Err(_) -> { return null },
-    }
-    match tool("${tree_root()}/build/avra") {
-        .Ok(compiler) -> page_of(root, tools, compiler, "${tree_root()}/runtime/dom"),
-        .Err(_) -> null,
-    }
-}
+/// yet, with the compiler under test and this tree's glue.
+fn serving(source: string) -> Page { page_of(package_of("dev_loop", source), compiler(), glue()) }
 
-fn unbuilt_page() -> Page? { serving(page_source("x")) }
+fn unbuilt_page() -> Page { serving(page_source("x")) }
 
 /// A request framed from its line and one more field, with the Host a 1.1
 /// request owes.
@@ -393,11 +350,8 @@ fn is_wasm(module: Bytes) -> bool {
         module.at(3) == 109
 }
 
-once fn session() -> Session? {
-    let d? = serving(page_source("one")) else {
-        eprintln("dev_test: this machine cannot build a page — the loop's cases examined nothing")
-        return null
-    }
+fn session() -> Session {
+    let d = serving(page_source("one"))
     let first_built = d.turn()
     let first = standing(d)
     let idle_built = d.turn()
@@ -437,16 +391,9 @@ once fn session() -> Session? {
     }
 }
 
-/// A claim about the session, held wherever this machine can build a page:
-/// a machine with no wasm toolchain cannot say, and has said so.
-fn seen(holds: fn(Session) -> bool) -> bool {
-    let s? = session() else { return true }
-    holds(s)
-}
-
 /// A package whose entry embeds a file beside its sources and imports a module of its own; its root.
 fn embedding_package() -> string {
-    let root = "${tree_root()}/build/scratch/dev_reads_${stamp()}"
+    let root = "${case_dir()}/dev_reads"
     write_file("${root}/avra.toml", "[package]\nname = \"dev_reads\"\nversion = \"0.1.0\"\n")
     write_file("${root}/data/note.txt", "note")
     write_file("${root}/src/lib/a.av", "export fn twice(n: int) -> int { n + n }\n")

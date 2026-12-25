@@ -7,6 +7,7 @@ use @std.meta.{source}
 use @std.syntax.{SPREAD, SyntaxHead, SyntaxPiece, SyntaxSpan, SyntaxType, void_type}
 use avra.{AvraAnnotation, AvraMark_argument, AvraStmt}
 use declarations.{AvraRefusal}
+use features.annotations.claims.{AvraPackage as ClaimsPackage}
 use features.annotations.marks.{AvraMarkArg, DERIVE, mark_arg}
 use features.annotations.meta_literal.{annotation_word}
 use features.annotations.voices.{
@@ -19,7 +20,9 @@ use features.annotations.voices.{
     ANNOTATIONS_UNIMPORTED,
     ANNOTATIONS_UNNAMED,
     ANNOTATIONS_UNREAD,
+    ANNOTATIONS_UNWEARABLE,
 }
+use failing.{drops_failure}
 use imports.{ITSELF, in_tests, modules_of}
 use items.{
     AvraFace,
@@ -92,7 +95,11 @@ const CODE: SyntaxHead = SyntaxHead.Named("Code", [META, ""])
 export const DIAGNOSTIC: SyntaxHead = SyntaxHead.Named("Diagnostic", [META, ""])
 const MARKER: SyntaxHead = SyntaxHead.Named("Marker", [META, ""])
 
-/// The mark on a fn saying where it is worn.
+/// The word of `@std/meta`'s mark on a trait naming a fn its `derive` reads on a member.
+export const READS_WORD: string = "reads"
+
+/// That mark, and the one on a fn saying where it is worn.
+const READS: SyntaxHead = SyntaxHead.Named(READS_WORD, [META, ""])
 const WORN_ON: string = "worn_on"
 
 /// The mark on a fn a member wears that says what to write where it stands on anything else.
@@ -217,6 +224,7 @@ export impl AvraPackage {
         [said_on(w, v) for w in worn for v in self.annotation_said(file, s, w)]
             .concat([m for p in self.pieces(file) for m in self.unread_marks(file, s, p)])
             .concat([m for p in self.pieces(file) for m in self.misplaced_marks(file, s, p)])
+            .concat([m for p in self.pieces(file) for m in self.ungathered(file, s, p)])
             .concat(
                 [AvraSaid { span: i.span, voice: v! } for i in self.read(file).items for v in [self.fieldless(file, i.face)] if v != null],
             )
@@ -245,7 +253,12 @@ export impl AvraPackage {
 
     /// Each mark on a field, a variant or a parameter the item `p` of the file `file` declares whose fn takes another member.
     fn misplaced_marks(file: AvraSourceFile, s: AvraSurface, p: SyntaxPiece) -> List<AvraSaid> {
-        [said_on(AvraWearing { mark: m.mark, kind: AvraItemKind.Statement, from: p.item.from }, v!) for d in statements(p.tree) for m in members_marked(d) for v in [self.worn_fn(file, s, annotation_word(m.mark) ?? "")?.misplaced_on(m.on.said(), m.on)] if v != null]
+        [said_on(AvraWearing { mark: m.mark, kind: AvraItemKind.Statement, from: p.item.from }, v!) for d in statements(p.tree) for m in members_marked(d) for word in [annotation_word(m.mark) ?? ""] for v in [
+            self.ambiguous_said(file, s, word) ?? self.worn_fn(file, s, word)?.misplaced_on(
+                m.on.said(),
+                m.on,
+            ),
+        ] if v != null]
     }
 
     /// Why the mark `word`, which names no fn the file `file` reads, is refused: a marker a module exports is left
@@ -287,13 +300,24 @@ export impl AvraPackage {
         if word == DERIVE {
             return [v! for a in w.mark.mark_argument() ?? [] for f in [self.worn_fn(file, s, mark_arg(a).word())] if f != null for v in [f!.receiver_said(w.kind) ?? f!.derive_said()] if v != null]
         }
+        let ambiguous = self.ambiguous_said(file, s, word)
+        if ambiguous != null { return [ambiguous!] }
         let f? = self.worn_fn(file, s, word) else { return [] }
         let misplaced = f.misplaced_on("a `${w.kind.said()}`", null)
         if misplaced != null { return [misplaced!] }
         if f.taken == null && (f.owner.name == META || !f.known()) { return [] }
         let v? = f.receiver_said(w.kind) ?? f.answer_said() ?? f.unnamed_said(w.mark) ?? self
-            .misnamed_said(file, f, w.mark) ?? self.unfilled_said(file, f, w) else { return [] }
+            .misnamed_said(file, f, w.mark) ?? self.unwearable_said(file, s, f, w.mark) ?? self
+            .unfilled_said(file, f, w) else { return [] }
         [v]
+    }
+
+    /// Why what the `@reads` `mark` of the file `file`, whose surface is `s` and whose fn is `by`, names is read on no member:
+    /// it is a fn no member may wear. None for any other annotation.
+    fn unwearable_said(file: AvraSourceFile, s: AvraSurface, by: AvraWornFn, mark: AvraAnnotation) -> AvraVoice? {
+        if by.owner.name != META || self.written_head(file, annotation_word(mark) ?? "") != READS { return null }
+        [ANNOTATIONS_UNWEARABLE.said({"name": n!}) for a in mark.mark_argument() ?? [] for n in [mark_arg(a).named()] if n != null for f in [self.worn_fn(file, s, n!)] if f != null && !f!.member_worn()]
+            .first()
     }
 
     /// The fn the annotation `word` calls, read in the file `file` whose surface is `s`: the fn of that name, or the
@@ -331,7 +355,8 @@ export impl AvraPackage {
     /// Whether the arguments of the annotation `mark` fill the fn `f` it calls, as typing says of that call in the file
     /// `file` that writes it — `over` what it marks, or over its arguments alone. What it marks, and each argument naming a
     /// declaration, is an absent value forced, which any seat takes — and says no type, so what the call leaves undecided is no
-    /// mistake of its arguments: `length(v, min: 3)` over any `T` learns `T` from the value it is handed.
+    /// mistake of its arguments: `length(v, min: 3)` over any `T` learns `T` from the value it is handed. Nor is what it
+    /// answers, a failure too: whoever runs the annotation reads that.
     fn fills(file: AvraSourceFile, f: AvraWornFn, mark: AvraAnnotation, over: bool) -> bool {
         let written = mark.mark_argument() ?? []
         let first = if over { 1 } else { 0 }
@@ -344,9 +369,12 @@ export impl AvraPackage {
         let args = [if over && f.names_declaration(i, a) { labelled(a, ANY_VALUE) } else { a.written() } for i, a in written]
         let handed = if over { [ANY_VALUE].concat(args) } else { args }
         self
-            .typed_items(file, ["let ${WORN} = ${f.callee}(${handed.join(", ")})"])
+            .typed_items(file, ["${f.callee}(${handed.join(", ")})"])
             .said
-            .all((s) -> [GENERICS_UNDECIDED.kind, UNLEARNED.kind].any((k) -> s.voice.kind == k))
+            .all(
+                (s) -> drops_failure(s.voice) ||
+                    [GENERICS_UNDECIDED.kind, UNLEARNED.kind].any((k) -> s.voice.kind == k),
+            )
     }
 
     /// Why an argument of the annotation `mark`, whose fn is `f`, names a declaration of the file `file` its seat does not
@@ -422,6 +450,11 @@ impl AvraWornFn {
 
     /// Whether it answers a marker, whose reader claims what it marks.
     fn marks() -> bool { self.held(self.answer) == MARKER }
+
+    /// Whether a member may wear it: it answers a marker, takes a member first, or says itself where it is worn.
+    fn member_worn() -> bool {
+        self.marks() || self.told_worn || self.member_taken() != null
+    }
 
     /// Whether it answers a list of diagnostics.
     fn answers_diagnostics() -> bool { self.answer.head() == LIST && self.held(self.answer.args()[0]) == DIAGNOSTIC }
@@ -540,6 +573,3 @@ fn names_field(f: AvraFace) -> bool { f.signature?.ty?.heads()?.any(it.name() ==
 
 /// A value of every type, as a call writes one.
 const ANY_VALUE: string = "null!"
-
-/// The name the call an annotation is stands under while it is typed.
-const WORN: string = "_worn_annotation"

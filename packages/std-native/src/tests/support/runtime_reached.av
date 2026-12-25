@@ -1,0 +1,102 @@
+//! THE RUNTIME'S C AS WHAT CALLS WHAT, for the specs that hold a row to its body: what a walk of its calls comes to, and
+//! the way there.
+use @std.c.{BuildTarget}
+use @std.c.calls.{CBody, CCall}
+use @std.engine.engine.{Engine}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.io.{env, text_at}
+use @std.path.{joined_path, normalized}
+use runtime.{RUNTIME_C, runtime_c}
+
+/// What a call is to a walk: it hands on to a fn, it is what the walk looks for, or it is neither.
+export enum CStep {
+    On(name: string)
+    Ends(why: string)
+    Apart
+}
+
+/// Each fn of `bodies` whose calls come to what `step` looks for, by the call of it that does: its reason, or the fn it hands on
+/// to. A name two files each keep is told by its file, `file.c:name`, as a call in that file means it.
+export fn coming_to(bodies: List<CBody>, step: fn(CBody, CCall) -> CStep) -> Map<string, string> {
+    let known = told_apart(bodies)
+    mut callers: Map<string, List<string>> = {}
+    mut why: Map<string, string> = {}
+    for b in bodies {
+        let from = known.get("${b.file}:${b.name}") ?? b.name
+        for c in b.calls {
+            match step(b, c) {
+                .Apart -> {}
+                .Ends(reason) -> if !why.has(from) { why.set(from, reason) }
+                .On(name) -> {
+                    let to = known.get("${b.file}:${name}") ?? name
+                    callers.set(to, (callers.get(to) ?? []).concat([from]))
+                }
+            }
+        }
+    }
+    mut told = why.keys()
+    while !told.is_empty() {
+        mut next: List<string> = []
+        for name in told {
+            for by in callers.get(name) ?? [] {
+                if !why.has(by) {
+                    why.set(by, name)
+                    next.push(by)
+                }
+            }
+        }
+        told = next
+    }
+    why
+}
+
+/// What each fn of `bodies` is told by where two files each keep one of its name, by `file:name`.
+fn told_apart(bodies: List<CBody>) -> Map<string, string> {
+    mut files: Map<string, List<string>> = {}
+    for b in bodies { files.set(b.name, (files.get(b.name) ?? []).concat([b.file]).distinct()) }
+    mut out: Map<string, string> = {}
+    for b in bodies { if (files.get(b.name) ?? []).length > 1 { out.set("${b.file}:${b.name}", "${b.file.split("/").last() ?? ""}:${b.name}") } }
+    out
+}
+
+/// The way from `name` to what the walk came to.
+export fn way(name: string, why: Map<string, string>) -> string {
+    mut out = name
+    mut at = why.get(name)
+    while at != null {
+        out = "${out} -> ${at!}"
+        at = why.get(at!)
+    }
+    out
+}
+
+/// The tree this package stands in, which a spec of it runs two directories beneath.
+fn tree() -> string { normalized("${env("PWD") ?? "."}/../..") }
+
+/// An engine the runtime is placed in.
+export fn placed() -> Engine {
+    let e = Engine.opened(memory_store(), definitions())
+    e.place(RUNTIME_C, "${tree()}/runtime")
+    e
+}
+
+/// The bodies of the runtime a program links, or why clang makes nothing of one.
+export fn runtime_bodies() -> Result<List<CBody>, string> {
+    mut out: List<CBody> = []
+    for u in runtime_c(BuildTarget.Host, true).units() {
+        out = out.concat(u.bodies() catch e -> { fail e.describe().message })
+    }
+    .Ok(out)
+}
+
+/// Whether the line a call of one of `bodies` stands on says one of `licenses`.
+export fn licensed_by(bodies: List<CBody>, licenses: List<string>) -> fn(string, int) -> bool {
+    mut files: Map<string, List<string>> = {}
+    for f in bodies.map(it.file).distinct() { files.set(f, (text_at(normalized(joined_path("${tree()}/runtime", f))) ?? "").split("\n")) }
+    let lines = files
+    (file, line) -> {
+        let said = (lines.get(file) ?? []).get(line - 1) ?? ""
+        licenses.any((l) -> said.contains(l))
+    }
+}

@@ -1,0 +1,71 @@
+// A PROGRAM THAT IS WRONG IS REFUSED, however it is wrong: each voice's witness, cut at every line, less every line, and
+// with a word left out or said twice, neither traps the compiler nor has it say that it failed.
+use @std.meta.{contained}
+use @std.test.{same}
+use items.{AvraCause}
+use lowers.{avra_lowered}
+use voices.{AvraVoiceRow, avra_voices}
+
+/// Where each word of `text` begins and ends: a run of letters, digits and `_`, or one character that is no space.
+fn words_in(text: string) -> List<List<int>> {
+    mut out: List<List<int>> = []
+    mut at = 0
+    while at < text.length {
+        let from = at
+        while at < text.length && of_word(text.char_code(at)) { at = at + 1 }
+        if at == from { at = at + 1 }
+        if !text.substring(from, at).trim().is_empty() { out.push([from, at]) }
+    }
+    out
+}
+
+fn of_word(c: int) -> bool { c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c >= 128 }
+
+/// `text` wrong in each way it is made wrong here.
+fn wronged(text: string) -> List<string> {
+    let lines = text.split("\n")
+    let words = words_in(text)
+    let cut = [lines.take(i).join("\n") for i in 1..lines.length]
+    let thinned = [lines.take(i).concat(lines.drop(i + 1)).join("\n") for i in 0..lines.length]
+    let less = [text.substring(0, w[0]) + text.substring(w[1], text.length) for w in words]
+    let twice = ["${text.substring(0, w[1])} ${text.substring(w[0], text.length)}" for w in words]
+    cut.concat(thinned).concat(less).concat(twice).distinct()
+}
+
+/// How `text` goes wrong for the compiler; none where it is judged as any program is.
+fn fault(text: string) -> string? {
+    match contained(
+        () -> {
+            let l = avra_lowered(text, [], witness_layers())
+            l
+                .refused
+                .concat(l.units.flat_map(it.refused))
+                .find((s) -> s.voice.cause == AvraCause.Defect)?.voice?.said
+        },
+    ) {
+        .Ok(said) -> said
+        .Err(why) -> "trapped: ${why}"
+    }
+}
+
+/// Each program made of the witness of `r` that goes wrong for the compiler, told.
+fn faults(r: AvraVoiceRow) -> List<string> { ["${r.kind.word}: ${why!}\n${t}" for t in wronged(r.witness) for why in [fault(t)] if why != null] }
+
+/// Whether the witness of `r` is one file and nothing beside it.
+fn alone(r: AvraVoiceRow) -> bool { r.witness_entry == "" && r.witness_beside.is_empty() }
+
+spec "programs made wrong of the voices' witnesses" {
+    let kinds = avra_voices().map((r) -> r.kind.word.split(".")[0]).distinct()
+    for k in kinds {
+        // a witness that stands beside other files is no program without them
+        then "of ${k} are refused, and none by the compiler's fault" {
+            same(
+                avra_voices()
+                    .filter(alone(it) && it.kind.word.starts_with("${k}."))
+                    .flat_map(faults(it))
+                    .join("\n\n"),
+                "",
+            )
+        }
+    }
+}

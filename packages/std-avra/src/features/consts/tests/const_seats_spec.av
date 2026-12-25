@@ -1,0 +1,97 @@
+// A `const` seat takes what the source spells, and its fn's type says it asks.
+use @std.test.{Verdict, all_of, same}
+use types.{mistyped_in}
+
+const HEAD: string = "enum K {\n    Plain\n    Loud(int)\n}\ntype P = { x: int, y: int }\ntype C = { n: int }\nimpl C { fn m(const x: int) -> int { x + self.n } }\nconst N: int = 1\nfn take(const n: int) -> int { n }\nfn over(k: K, const a: K, const b: P, const c: List<int>, const d: Map<int, int>) -> int { b.x }\nfn plain(n: int) -> int { n }\nfn made() -> int { 1 }\n"
+
+/// What typing says of `body` beneath the head: each voice's kind, or its words where it has none.
+fn said(body: string) -> string { mistyped_in("${HEAD}${body}").map(it.voice.kind?.word ?? it.voice.said).join(" / ") }
+
+/// Whether each of `bodies` is refused for a value worked out as the program runs, and for nothing else.
+fn computed(bodies: List<string>) -> Verdict { all_of(bodies.map((b) -> same("${b}: ${said(b)}", "${b}: consts.seat_computed"))) }
+
+/// Whether nothing is said of each of `bodies`.
+fn right(bodies: List<string>) -> Verdict { all_of(bodies.map((b) -> same("${b}: ${said(b)}", "${b}: "))) }
+
+spec "what fills a `const` seat" {
+    then "a literal, a const, or a settled seat passed on" {
+        right(
+            [
+                "let v = take(3) + take(-3) + take((3)) + take(N) + take(n: 4)",
+                "fn g(const y: int) -> int { take(y) }",
+                "fn g() -> int {\n    const own = 4\n    take(own)\n}",
+                "fn g(c: C) -> int { c.m(2) + c.m(N) }",
+            ],
+        )
+    }
+    then "a seat that marks its parameter is taught by the answer as an unmarked one is" {
+        right(["fn held<T>(const x: T) -> List<T> { [x] }\nlet l: List<int?> = held(3)"])
+    }
+    then "an aggregate of what the source spells" {
+        right(
+            [
+                "fn g(k: K) -> int { over(k, .Plain, P { x: N, y: -2 }, [1, N], { 1: N }) }",
+                "fn g(k: K, const y: int) -> int { over(k, .Loud(y), P { x: y, y: 0 }, [..[1, 2], 3], {}) }",
+                "fn g(k: K) -> int { over(k, K.Loud(3), P { x: 1, y: 2 }, [], { 1: 2 }) + over(k, K.Plain, P { x: 1, y: 2 }, [], { 1: 2 }) }",
+            ],
+        )
+    }
+    then "no value the program works out, by a fn, a method, a name or a fn value" {
+        computed(
+            [
+                "fn g(k: int) -> int { take(k) }",
+                "fn g(k: int) -> int { take(n: k) }",
+                "fn g() -> int { take(N + 1) }",
+                "fn g() -> int { take(made()) }",
+                "fn g(c: C) -> int { take(c.n) }",
+                "fn g(c: C, k: int) -> int { c.m(k) }",
+                "fn g(k: int) -> int {\n    let f = take\n    f(k)\n}",
+                "fn g(f: fn(const int) -> int, k: int) -> int { f(k) }",
+                "fn g(k: int) -> int { let n = 3\n    take(n) }",
+                "fn g(k: K, n: int) -> int { over(k, .Loud(n), P { x: 1, y: 2 }, [], {}) }",
+                "fn g(k: K, n: int) -> int { over(k, K.Loud(n), P { x: 1, y: 2 }, [], {}) }",
+                "fn g(k: K, p: P) -> int { over(k, .Plain, P { ..p }, [], {}) }",
+                "fn g(k: K, n: int) -> int { over(k, .Plain, P { x: 1, y: 2 }, [1, n], {}) }",
+                "fn g(k: K, ns: List<int>) -> int { over(k, .Plain, P { x: 1, y: 2 }, [..ns], {}) }",
+                "fn g(k: K, n: int) -> int { over(k, .Plain, P { x: 1, y: 2 }, [], { 1: n }) }",
+            ],
+        )
+    }
+}
+
+spec "a fn type says what its seats ask" {
+    then "a fn that asks nothing fills a seat that asks" {
+        right(
+            [
+                "let f: fn(const int) -> int = plain",
+                "let f: fn(const int) -> int = take",
+                "let f: fn(const int) -> int = (x) -> x + 1",
+                "type Q = { n: int }\nimpl Q { fn via(f: fn(const int) -> int) -> int { f(4) } }\nlet q = Q { n: 1 }\nlet v = q.via(plain) + q.via(take) + q.via(it + 1)",
+            ],
+        )
+    }
+    then "a fn that asks fills no seat that does not say so" {
+        same(
+            [
+                said("let f: fn(int) -> int = take"),
+                said("let f: fn(mut int) -> int = take"),
+                said(
+                    "fn run(isolated make: fn() -> int) -> int { make() }\nlet f: fn(fn() -> int) -> int = run",
+                ),
+                said("fn via(f: fn(int) -> int) -> int { f(4) }\nlet v = via(take)"),
+            ].join("\n"),
+            [
+                "this is `fn(const int) -> int`, and `fn(int) -> int` is wanted here — the two cannot be one",
+                "this is `fn(const int) -> int`, and `fn(mut int) -> int` is wanted here — the two cannot be one",
+                "this is `fn(isolated fn() -> int) -> int`, and `fn(fn() -> int) -> int` is wanted here — the two cannot be one",
+                "closures.unfit_argument",
+            ].join("\n"),
+        )
+    }
+    then "an impl's fn asks no more than its trait signs" {
+        same(
+            "${said("trait T { fn f(const n: int) -> int }\nimpl T for C { fn f(n: int) -> int { n } }")}/${said("trait T { fn f(n: int) -> int }\nimpl T for C { fn f(const n: int) -> int { n } }")}",
+            "/declarations.impl_unworn",
+        )
+    }
+}

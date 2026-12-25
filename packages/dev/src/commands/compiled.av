@@ -1,0 +1,109 @@
+//! WHAT `dev` ASKS OF THE COMPILER, each a run of its own: a build, with every file it read, and the modules a package's
+//! sources import. The compiler is `avra3` beside the server's own binary, or the one `PATH` finds.
+use @std.io.{exists, is_dir, is_file, list_dir, removed_tree, text_at}
+use @std.json.codec.{json}
+use @std.path.{dir_of, joined_path}
+use @std.process.{Tool, cmd, inherited, this_program, tool, tool_at}
+use @std.toml.{parse_toml, toml_text}
+
+const COMPILER: string = "avra3"
+
+const MANIFEST: string = "avra.toml"
+
+/// What the compiler answers of the modules files import.
+@json
+type Imports = { imports: List<Imported> }
+
+@json
+type Imported = { module: string }
+
+/// The files a build read, each by what it is to the build.
+export type BuildReads = { sources: List<string>, data: List<string>, manifests: List<string> }
+
+impl BuildReads {
+    /// What the lines `told`, which `build --reads` wrote, say was read.
+    static fn of(told: string) -> BuildReads {
+        let lines = told.split("\n")
+        BuildReads { sources: named(lines, "source "), data: named(lines, "data "), manifests: named(lines, "manifest ") }
+    }
+
+    fn every() -> List<string> { self.sources.concat(self.data).concat(self.manifests) }
+}
+
+/// What a build made: the path of what it wrote, or all it said where it failed; and what it read, either way.
+export type Built = { made: Result<string, string>, read: BuildReads }
+
+/// The compiler a dev server builds with; the refusal's words where none stands.
+export fn compiler_found() -> Result<Tool, string> {
+    let beside = joined_path(dir_of(this_program().path), COMPILER)
+    if is_file(beside) { return tool_at(COMPILER, beside) }
+    match tool(COMPILER) { .Ok(c) -> c, .Err(e) -> .Err(no_compiler(e.describe().message)) }
+}
+
+/// The package at `root` built by `compiler` under the flags `flags`. What an earlier build read is let go of first: a build
+/// that ends before it says what it read is never watched by the other's files, but by the package's own.
+export fn package_built(compiler: Tool, root: string, flags: List<string>) -> Built {
+    let reads = joined_path(root, "build/dev-reads")
+    let made = built_into(compiler, root, flags, reads)
+    let told = text_at(reads)
+    Built { made: made, read: if told == null { own_files(root) } else { BuildReads.of(told!) } }
+}
+
+fn built_into(compiler: Tool, root: string, flags: List<string>, reads: string) -> Result<
+    string,
+    string,
+> {
+    let _ = removed_tree(reads) catch e -> { fail e.describe().message }
+    let asked = cmd(compiler, ["build", root].concat(flags).concat(["--reads", reads])) with { env: inherited() }
+    let o = match asked.outcome() { .Ok(o) -> o, .Err(e) -> { return .Err(e.describe().message) } }
+    let said = o.out.stdout.trim()
+    if o.exit is .Clean { return said.split("\n").last() ?? "" }
+    .Err([said, o.out.stderr.trim()].filter(it != "").join("\n"))
+}
+
+/// Whether a source of the package at `root` imports `module`, as the compiler reads its `use` lines; why it could not say.
+export fn imports_module(compiler: Tool, root: string, module: string) -> Result<bool, string> {
+    let asked = cmd(compiler, ["code", "imports"].concat(sources_under(joined_path(root, "src")))) with { env: inherited() }
+    let o = match asked.outcome() { .Ok(o) -> o, .Err(e) -> { return .Err(e.describe().message) } }
+    match Imports.from_json_text(o.out.stdout) {
+        .Ok(told) -> told.imports.any(it.module == module),
+        .Err(_) -> .Err([o.out.stdout.trim(), o.out.stderr.trim()].filter(it != "").join("\n")),
+    }
+}
+
+/// The package's own manifest and sources, as they stand.
+fn own_files(root: string) -> BuildReads {
+    BuildReads { sources: sources_under(joined_path(root, "src")), data: [], manifests: [joined_path(root, MANIFEST)] }
+}
+
+/// Every Avra source under `dir`, at any depth.
+fn sources_under(dir: string) -> List<string> {
+    // LICENSED compiler.read_emptied: a folder that does not list holds no source the server can name; the build says why
+    let entries = list_dir(dir) catch []
+    [f for e in entries for f in sources_at(joined_path(dir, e))]
+}
+
+fn sources_at(path: string) -> List<string> {
+    if is_dir(path) { return sources_under(path) }
+    if path.ends_with(".av") { [path] } else { [] }
+}
+
+/// What a line of `lines` opening with `word` names.
+fn named(lines: List<string>, word: string) -> List<string> { [l.substring(word.length, l.length) for l in lines if l.starts_with(word)] }
+
+// ── a package's manifest ──
+
+/// Whether `path` is a package: a directory with a manifest.
+export fn is_package(path: string) -> bool { is_file(joined_path(path, MANIFEST)) }
+
+/// Whether the package at `root` has a program: an entry its manifest names, or the one a package has unless told.
+export fn has_program(root: string) -> bool { manifest_word(root, "bin", "path") != null || exists(joined_path(root, "src/main.av")) }
+
+/// What the manifest at `root` says of `key` in `section`; none where it says nothing.
+export fn manifest_word(root: string, section: string, key: string) -> string? {
+    let text? = text_at(joined_path(root, MANIFEST)) else { return null }
+    let v? = parse_toml(text).get(section, key) else { return null }
+    toml_text(v)
+}
+
+fn no_compiler(why: string) -> string { "the dev server builds with `${COMPILER}`, and none stands beside it: ${why}" }

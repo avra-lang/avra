@@ -20,7 +20,6 @@ use @std.io.{
     identity,
     list_dir,
     make_dirs,
-    read_bytes,
     read_text,
     renamed,
     this_process,
@@ -37,6 +36,7 @@ use flags.{LinkFlags}
 use linker.{Linker, clang, linked_by, linker, ran, said}
 use macho.{Replacement, is_macho, macho_symbols, replacing_object}
 use module.{module_linked}
+use octets.{parts_held, parts_read}
 use reason.{LaidReason}
 use symbols.{ENTRY, MOVED_SYMBOL, ObjectSymbols, standing_symbol, unit_symbol}
 use units.{LinkUnit, LinkedProgram, MovedUnit}
@@ -329,7 +329,8 @@ impl LinkedImage {
             ),
         )?
         standing_symbols_kept(standing)
-        if HostKind.here() == HostKind.Elf { let _ = hollow_laid(standing, file_of(self.path, print, HOLLOW)) }
+        // none laid is no fault: a link then reads the standing file itself (`named_by`)
+        if HostKind.here() == HostKind.Elf { let _ = hollow_laid(standing, file_of(self.path, print, HOLLOW)) catch _why -> standing }
         .Ok(
             ImageStanding {
                 around: self.around,
@@ -796,7 +797,7 @@ impl LinkedImage {
     /// itself given: told when the standing file was laid.
     fn held_by_standing(rows: List<MovedUnit>, standing: string) -> bool {
         let told? = in_force().named_blob(standing_symbols_key(standing)) else { return false }
-        let moved = [m! for r in rows for o in [in_force().blob(r.unit.object)] if o != null for m in [object_symbols(o!)] if m != null]
+        let moved = [m! for r in rows for o in [in_force().blob(r.unit.object)] if o != null for m in [object_symbols(parts_held(o!))] if m != null]
         if moved.length != rows.length { return false }
         let defined = moved.flat_map(it.defined)
         let wanted = [n for m in moved for n in m.needed if !defined.contains(n)]
@@ -817,8 +818,7 @@ impl Linker {
 
 /// The names the standing file at `standing` defines or is given, told in the store for each link beside it to read.
 fn standing_symbols_kept(standing: string) {
-    let octets = read_bytes(standing) catch { return }
-    let told? = object_symbols(octets) else { return }
+    let told? = parts_read(standing, object_symbols) else { return }
     in_force().store.name(
         standing_symbols_key(standing),
         in_force().store.kept(name_set(told.defined.concat(told.needed))),
@@ -829,7 +829,7 @@ fn standing_symbols_kept(standing: string) {
 fn standing_symbols_key(standing: string) -> EngineHash { hash("names standing in ${standing}".bytes()) }
 
 /// The external symbols of `file`, of either format.
-fn object_symbols(file: Bytes) -> ObjectSymbols? { macho_symbols(file) ?? elf_symbols(file) }
+fn object_symbols(file: FileParts) -> ObjectSymbols? { macho_symbols(file) ?? elf_symbols(file) }
 
 /// The file at `to` laid, a library that holds no name and is known as the one at `standing` is: a link beside it reads
 /// none of that one's names, whose moved objects are held to them already (`held_by_standing`). None is laid where no linker

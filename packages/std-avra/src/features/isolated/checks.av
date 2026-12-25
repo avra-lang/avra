@@ -1,56 +1,43 @@
 //! THE ISOLATED LAW, READ: each argument filling a seat marked `isolated`, by what the fn written there captures.
 //!
-//! COST: one probe of each called name's signature; the captures and the types they reach only of an argument filling an
+//! COST: one read of each called fn's type; the captures and the types they reach only of an argument filling an
 //! `isolated` seat. What a type shares is found part by part, each declared type once: a reachability walk of its fields.
 use @std.engine.marks.{whole}
 use @std.syntax.{SyntaxHead, SyntaxType}
-use avra.{
-    AvraParam,
-    AvraStep,
-    parse_avra_rule_id_param,
-    parse_avra_rule_id_state_,
-    parse_avra_rule_id_step,
-}
-use called.{AvraCalled, AvraTypedFile as CalledFile}
+use avra.{AvraParam, parse_avra_rule_id_param, parse_avra_rule_id_state_, parse_avra_rule_id_step}
+use called.{AvraMarkedValue, AvraTypedFile as CalledFile}
 use features.isolated.voices.{isolated_capture, isolated_unknown}
 use items.{AvraVoice, avra_shown, lone_primary}
+use primaries.{AvraPrimary as ReadPrimary}
 use laws.{AvraFault, law}
 use layouts.{avra_answer, avra_payloads}
 use places.{PLACES}
 use places_written.{AvraTypedFile as PlacesFile}
+use seat_marks.{ISOLATED_HEAD}
 use types.{AvraTypedFile, IDENTITY}
 
 /// The call at `e` of `t`: each fn it hands an `isolated` seat that may share what its caller has.
 @law(parse_avra_rule_id_step)
 fn isolated_shared(t: AvraTypedFile, e: int) -> List<AvraFault> {
-    let c? = t.called_at(e) else { return [] }
-    if c.scheme.solo.is_empty() { [] } else { t.call_isolated(e, c) }
+    [AvraFault { at: v.at, voice: said! } for v in t.handed_asking(e, ISOLATED_HEAD) for said in [t.shares_what(v)] if said != null]
 }
 
 impl AvraTypedFile {
-    /// What the call `e` of `c` hands an `isolated` seat that may share.
-    fn call_isolated(e: int, c: AvraCalled) -> List<AvraFault> {
-        let step = AvraStep { tree: self.meant.tree, at: e }
-        let written = step.argument()
-        let given = [a.expr()?.at ?? a.at for a in written].concat(step.trail().map(it.at))
-        [AvraFault { at: v, voice: said! } for i, v in given for seat in [written.get(i)?.label()?.written() ?? c.scheme.seats.get(i + c.from) ?? ""] if c.scheme.solo.contains(seat) for said in [self.shares_what(v, seat, c.name)] if said != null]
-    }
-
-    /// Why the value at `v` may not fill the `isolated` seat `seat` of `callee`; none where it shares nothing.
-    fn shares_what(v: int, seat: string, callee: string) -> AvraVoice? {
+    /// Why the value `v` may not fill the `isolated` seat it is handed; none where it shares nothing.
+    fn shares_what(v: AvraMarkedValue) -> AvraVoice? {
         let tree = self.meant.tree
-        let closure = self.closure_at(v)
+        let closure = self.closure_at(v.at)
         if closure == null {
-            let name = lone_primary(tree, v)
-            let passed = name?.name() != null &&
+            let name = lone_primary(tree, v.at)
+            let passed = name?.read_name() != null &&
                 (!self.defines(name!.at) || self.isolated_seat(name!.at))
-            return if passed { null } else { isolated_unknown(seat, callee) }
+            return if passed { null } else { isolated_unknown(v.seat, v.callee) }
         }
         let from = closure! - tree.size(closure!) + 1
         let caught = [r for r in self.resolved if from <= r.reference.at && r.reference.at < closure! && !r.signed() && r.definition < from]
         for r in caught {
             let held = self.held_place(r.definition)
-            if held != null { return isolated_capture(seat, callee, r.reference.name, held!) }
+            if held != null { return isolated_capture(v.seat, v.callee, r.reference.name, held!) }
         }
         null
     }

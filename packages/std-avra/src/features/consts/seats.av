@@ -1,0 +1,84 @@
+//! THE CONST SEATS' LAW: a seat marked `const` takes a value the source spells — a literal, a `const`, a settled seat passed
+//! on, or a list, a map, a record or a variant of those — so its fn may read it wherever a compile-time value is read.
+//!
+//! COST: one read of each called fn's type; a walk of the value alone where its seat is `const`.
+use avra.{
+    AvraArgument,
+    AvraParam,
+    AvraPrimary,
+    AvraStep,
+    parse_avra_rule_id_const_,
+    parse_avra_rule_id_param,
+    parse_avra_rule_id_step,
+}
+use called.{AvraTypedFile as CalledFile}
+use features.consts.read.{postfix_at, read_value}
+use features.consts.voices.{const_seat_computed}
+use items.{lone_primary}
+use laws.{AvraFault, law}
+use members_known.{AvraLayers as KnownLayers}
+use primaries.{AvraPrimary as ReadPrimary}
+use seat_marks.{CONST_HEAD}
+use types.{AvraTypedFile}
+
+/// The call at `e` of `t`: each value it hands a `const` seat that is worked out as the program runs.
+@law(parse_avra_rule_id_step)
+fn const_computed(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    [AvraFault { at: v.at, voice: const_seat_computed(v.seat, v.callee) } for v in t.handed_asking(e, CONST_HEAD) if !t.spelled(v.at)]
+}
+
+impl AvraTypedFile {
+    /// Whether the source spells the value at `at`: a literal, a name that settles, or an aggregate of what it spells.
+    fn spelled(at: int) -> bool {
+        let tree = self.meant.tree
+        if read_value(tree, at)?.plain() ?? false { return true }
+        let p? = lone_primary(tree, at) else { return self.variant_spelled(at) }
+        if p.read_name() != null { return self.settles(p) }
+        let parts? = parts_of(p) else { return false }
+        parts.all((e) -> e != null && self.spelled(e!))
+    }
+
+    /// Whether the node `at` is a variant named through its enum, `Kind.Loud(3)`, over what the source spells.
+    fn variant_spelled(at: int) -> bool {
+        let tree = self.meant.tree
+        let p? = postfix_at(tree, at) else { return false }
+        let owner? = p.primary()?.read_name() else { return false }
+        let steps = p.step().map((s) -> AvraStep { tree: tree, at: s.at })
+        self.seen.variant_named(self.head(owner), steps.first()?.named()?.written() ?? "") != null &&
+            steps.length <= 2 &&
+            handed(steps.drop(1).flat_map(it.argument())).all((e) -> e != null && self.spelled(e!))
+    }
+
+    /// Whether the name `p` reads settles: a `const`, or a seat its own fn marks `const`.
+    fn settles(p: AvraPrimary) -> bool {
+        let tree = self.meant.tree
+        let d? = self.resolved.find(
+            (r) -> !r.signed() && p.at - tree.size(p.at) < r.reference.at && r.reference.at <= p.at,
+        )?.definition else { return self.seen.signature(self.head(p.read_name() ?? ""))?.held ?? false }
+        let binder? = tree.around(d) else { return false }
+        tree.rule_of(binder) == parse_avra_rule_id_const_ ||
+            tree.rule_of(binder) == parse_avra_rule_id_param &&
+                AvraParam { tree: tree, at: binder }.held() != null
+    }
+}
+
+/// Each value the aggregate `p` holds, absent where a part of it is none; none where `p` is no aggregate.
+fn parts_of(p: AvraPrimary) -> List<int?>? {
+    when {
+        p.list() != null && p.list()!.comp().is_empty() -> p.list()!
+            .element()
+            .map((x) -> (x.spread() ?? x.expr())?.at)
+        p.braced()?.map() != null -> p.braced()!.map()!
+            .entry()
+            .flat_map(
+                (x) -> if x.spread() == null { [x.key()?.at, x.value()?.at] } else { [x.spread()?.at] },
+            )
+        p.record() != null -> p.record()!.init().map((x) -> (x.spread() ?? x.expr())?.at)
+        p.grouped() != null -> [p.grouped()!.inner()?.at]
+        p.dotted() != null -> handed(p.dotted()!.argument())
+        _ -> null
+    }
+}
+
+/// The value each argument of `xs` hands over; absent for one that hands none.
+fn handed(xs: List<AvraArgument>) -> List<int?> { xs.map(it.expr()?.at) }

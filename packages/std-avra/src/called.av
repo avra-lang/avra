@@ -7,8 +7,17 @@ use @std.syntax.{FN, SPREAD, SyntaxHead, SyntaxSpan, SyntaxType, made_type}
 use aliases.{AvraLayers as AliasLayers}
 use avra.{AvraArgument, AvraPostfix, AvraPrimary, AvraStep}
 use items.{AvraScheme, AvraTypeMember, RECEIVER}
-use layouts.{LANGUAGE_TYPES, avra_seat_stated, avra_seat_writes_through, avra_seats}
+use layouts.{
+    LANGUAGE_TYPES,
+    avra_seat_stated,
+    avra_seat_writes_through,
+    avra_seats,
+    avra_seats_asking,
+    seat_word,
+}
 use places_written.{AvraTypedFile as PlacesFile}
+use primaries.{AvraPrimary as ReadPrimary}
+use seat_marks.{avra_asks}
 use standing.{AvraTypedFile as StandingFile}
 use type_names.{declares_type, owned_here}
 use types.{AvraFileRead, AvraTypedFile}
@@ -42,6 +51,13 @@ export impl AvraCallRead {
     /// Whether it calls a method the program declares, which writes its receiver.
     fn writes_receiver() -> bool { self.member != null && self.member!.declared && self.member!.writes }
 }
+
+/// A value handed to a seat that asks more of it than its type: where it stands, and the seat and the fn as a voice names
+/// them.
+export type AvraMarkedValue = { at: int, seat: string, callee: string }
+
+/// A value a call hands over, and the place of the seat it fills.
+type AvraPlacedValue = { at: int, seat: int }
 
 export impl AvraTypedFile {
     /// Whether a scope of this file defines the name `word` the node `e` reads, whatever names what fills it reads beside it.
@@ -84,7 +100,7 @@ export impl AvraTypedFile {
     /// The name read at `callee`, its type arguments written or left off; none where it is no name.
     fn callee_name(callee: int) -> string? {
         let read = AvraPrimary { tree: self.meant.tree, at: callee }
-        name_alone(read) ?? read.generic()?.name()
+        read.read_name() ?? read.generic()?.name()
     }
 
     /// Whether a scope of this file defines the name the node `e` alone reads.
@@ -115,6 +131,26 @@ export impl AvraTypedFile {
     fn callee_type(callee: int) -> SyntaxType {
         let own = self.typed.type_at(callee)
         if own.head() == FN { own } else { self.seen.laying().seen(own) }
+    }
+
+    /// Each value the call `e` hands a seat that wears the mark `mark`: read off the type of what it calls, so a fn, a method
+    /// and a fn value are asked alike.
+    fn handed_asking(e: int, mark: SyntaxHead) -> List<AvraMarkedValue> {
+        let callee? = self.callee_of(e) else { return [] }
+        let asking = avra_seats_asking(self.typed.type_at(callee)).map((s) -> avra_asks(s, mark))
+        if !asking.any(it) { return [] }
+        let names = self.seat_names(e)
+        let step = AvraStep { tree: self.meant.tree, at: e }
+        let placed = [AvraPlacedValue {
+            at: a.expr()?.at ?? a.at,
+            seat: if a.label() == null { i } else { names.index_of(a.label()!.written()) },
+        } for i, a in step.argument()]
+        let trailing = [AvraPlacedValue { at: b.at, seat: placed.length + i } for i, b in step.trail()]
+        [AvraMarkedValue {
+            at: v.at,
+            seat: seat_word(names, v.seat),
+            callee: self.called_at(e)?.name ?? self.meant.tree.text_of(callee),
+        } for v in placed.concat(trailing) if asking.get(v.seat) ?? false]
     }
 
     /// The names of the seats the arguments of the call `e` fill, in order; none where no declared fn is called.
@@ -213,9 +249,6 @@ impl AvraCallRead {
 
 /// Whether the step `s` waits for a task: `.await`, or `?.await` where the task may be absent.
 export fn awaits(s: AvraStep) -> bool { s.awaited() != null || s.asked() != null && s.named()?.written() == "await" }
-
-/// The name the primary `p` reads, a soft word (`then`, `given`) a name as any other; none where it is more than a name.
-export fn name_alone(p: AvraPrimary) -> string? { p.name() ?? p.soft()?.written() }
 
 /// Where the node `e` stands in the file `f` as written: a step reaching back over what it is a step of.
 export fn call_span(f: AvraFileRead, e: int) -> SyntaxSpan? {

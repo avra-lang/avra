@@ -1,0 +1,116 @@
+// What reads a mark: the traits a declaration derives, by the fns their `@reads` name and the words their `marks` answers,
+// and the collect that gathers a marker.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use features.annotations.generated.{AvraGenerated, AvraMade, generating, per_ask}
+use package.{AvraPackage, AvraSources}
+
+/// `@std.meta` as a derived trait and what asks after a declaration read it.
+const META: string = "export trait Declares {}\n\nexport type Fn = { name: string }\n\nexport type Type = { name: string }\n\nexport type Trait = { name: string }\n\nexport type Named = { name: string }\n\nexport type Field = { name: string }\n\nexport type Annotation = { name: string }\n\nexport type Marker = {}\n\nexport type Directive = { name: string }\n\nimpl Declares for Directive {}\n\nimpl Directive { fn woven() -> string { self.name } }\n\nexport fn derive(_d: Named, _t: Trait) -> List<Directive> { [] }\nexport fn reads(_d: Named, _marker: Fn) {}\nexport fn marks<F>(_a: Annotation, _f: F) -> bool { false }\n"
+
+/// A package of traits: one that reads nothing, one that names a fn it reads, one that answers its words, and a marker.
+const GEN: string = "use @std.meta.{Directive, Marker, Named, Type, reads}\n\nexport fn held(_d: Named) -> Marker { Marker {} }\n\nexport trait Plain {\n    static fn derive(t: Type) -> List<Directive> { [] }\n}\n\n@reads(held)\nexport trait Reads {\n    static fn derive(t: Type) -> List<Directive> { [] }\n}\n\nexport trait Words {\n    static fn derive(t: Type) -> List<Directive> { [] }\n    static fn marks(t: Type) -> List<string> { [\"thin\", \"wide\"] }\n}\n\nexport fn over(t: Type) -> List<Directive> { [] }\n"
+
+/// What the program `main` is refused for beside those packages, its generators answering `made`: each voice's kind and
+/// help.
+fn refused(
+    main: string,
+    made: AvraGenerated = AvraGenerated.Made([AvraMade { text: "thin\nwide" }]),
+) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> made)
+    for name, text in {"@std.meta": META, "@w.gen": GEN} {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), main)
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    t
+        .checked()
+        .map((s) -> "${s.voice.kind?.word ?? s.voice.said}: ${s.voice.help ?? ""}")
+        .filter(it.starts_with("annotations."))
+        .join(" / ")
+}
+
+spec "a word on a member of what derives" {
+    then "is refused where no trait reads it, told the words that are" {
+        same(
+            refused(
+                "use @std.meta.{derive}\nuse @w.gen.{Plain}\n\n@derive(Plain)\nenum E {\n    @typo A\n    @default B\n}\n",
+            ),
+            "annotations.unclaimed: the marks read here are `@default`",
+        )
+    }
+    then "is claimed by each trait's own answer" {
+        same(
+            refused(
+                "use @std.meta.{derive}\nuse @w.gen.{Plain, Words}\n\n@derive(Plain, Words)\ntype R = { @thin x: int, @tin y: int }\n",
+            ),
+            "annotations.unclaimed: the marks read here are `@default`, `@thin`, `@wide`",
+        )
+    }
+    then "is claimed by the fn a trait reads" {
+        same(refused("use @w.gen.{Reads, held}\n\n@Reads\ntype R = { @held x: int }\n"), "")
+    }
+    then "stands where what claims it is not told, or an annotation that is no trait may read it" {
+        same(
+            [
+                refused(
+                    "use @w.gen.{Words}\n\n@Words\ntype R = { @tin x: int }\n",
+                    AvraGenerated.Stopped("no tool"),
+                ),
+                refused("use @w.gen.{over}\n\n@over\ntype R = { @tin x: int }\n"),
+            ].join("|"),
+            "|",
+        )
+    }
+}
+
+spec "a marker on a declaration" {
+    then "is refused where nothing gathers it, and stands gathered, exported, or beside what may read it" {
+        same(
+            [
+                "@flag\nfn g() -> int { 1 }\n",
+                "@flag\nexport fn g() -> int { 1 }\n",
+                "@flag\nfn g() -> int { 1 }\n\ntype Row = { name: string }\n\ncollect rows: List<Row> = @flag in self as Row { name: it.name } by it.name\n",
+                "fn t(_t: Named) {}\n\n@flag\n@t\nfn g() -> int { 1 }\n",
+            ]
+                .map(
+                    (body) -> refused(
+                        "use @std.meta.{Marker, Named}\n\nfn flag(_d: Named) -> Marker { Marker {} }\n\n${body}",
+                    ),
+                )
+                .join("|"),
+            "annotations.ungathered: take it off, or gather by it: `collect … = @flag in self`|||",
+        )
+    }
+}
+
+spec "what names a declaration" {
+    then "`@reads` names a fn a member may wear" {
+        same(
+            refused(
+                "use @std.meta.{Directive, Field, Marker, Named, Type, reads}\n\nfn plain() -> int { 1 }\nfn mark(_d: Named) -> Marker { Marker {} }\nfn on(_f: Field) -> bool { true }\n\n@reads(plain)\ntrait A {\n    static fn derive(t: Type) -> List<Directive> { [] }\n}\n\n@reads(mark)\n@reads(on)\ntrait B {\n    static fn derive(t: Type) -> List<Directive> { [] }\n}\n",
+            ),
+            "annotations.unwearable: answer `Marker` from `plain`, or take a `Field`, a `Variant` or a `Param` as its first seat",
+        )
+    }
+    then "`marks` is handed a declared name, never a value, a binding or a const" {
+        same(
+            ["\"plain\"", "f", "NAME", "plain", "dense"]
+                .map(
+                    (n) -> refused(
+                        "use @std.meta.{Annotation, marks}\n\nconst NAME: string = \"plain\"\nfn plain() -> int { 1 }\nfn dense() -> int { 1 }\nfn rule(a: Annotation, f: string) -> bool { marks(a, ${n}) }\n",
+                    )
+                        .split(":")
+                        .first() ?? "",
+                )
+                .join("|"),
+            "annotations.unidentified|annotations.unidentified|annotations.unidentified||",
+        )
+    }
+}

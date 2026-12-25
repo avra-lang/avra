@@ -20,6 +20,7 @@ use feature.{AvraInC, feature_types, language_feature}
 use language_features.{FEATURES}
 use @std.engine.marks.{whole}
 use items.{AvraLaid, DEFAULTED, MUT, MUT_HEAD, SEAT, STATE_HEAD}
+use seat_marks.{CONST, ISOLATED, PROMISING, SEAT_HEADS, avra_asks, avra_beneath}
 use features.unions.layout.{union_layout}
 use features.equality.parts.{AvraAlikeRead, AvraPartsRead}
 
@@ -104,7 +105,7 @@ fn laid_term(t: SyntaxType, at: AvraLaying, laying: List<SyntaxHead>) -> Layout?
         name == NULLABLE -> nullable_laid(t.args()[0], at, laying)
         name == DYN_HEAD -> Layout.Boxed(BoxKind.Dyn)
         name == STATE_HEAD -> SHARED
-        name == MUT_HEAD || name == DEFAULTED -> laid_term(t.args()[0], at, laying)
+        SEAT_HEADS.contains(name) || name == DEFAULTED -> laid_term(t.args()[0], at, laying)
         _ -> made_laid(name, t.args(), at, laying)
     }
 }
@@ -319,10 +320,10 @@ export const DYN_HEAD: SyntaxHead = SyntaxHead.Named(DYN, [])
 
 /// The marks that make a type of their own over what they mark; any other is read through.
 @source
-export const MARKS: List<string> = [DYN, MUT]
+export const MARKS: List<string> = [DYN, MUT, CONST, ISOLATED]
 
 /// The heads the marks are read as.
-export const MARK_HEADS: List<SyntaxHead> = [DYN_HEAD, MUT_HEAD]
+export const MARK_HEADS: List<SyntaxHead> = [DYN_HEAD].concat(SEAT_HEADS)
 
 /// An enum carrying more variants than this keeps its box.
 const MOST_VALUED_VARIANTS: int = 62
@@ -436,8 +437,15 @@ export fn avra_walk(t: SyntaxType, at: AvraLaying) -> AvraWalk? {
 /// Whether a `for` walks a value of the type headed `h`.
 export fn avra_walked(h: SyntaxHead?) -> bool { h != null && walked_heads().contains(h) }
 
-/// The type of each seat of the fn type `t`, in order; none where `t` is no fn type.
-export fn avra_seats(t: SyntaxType) -> List<SyntaxType> { if t.head() == FN { t.args().take(t.args().length - 1) } else { [] } }
+/// The type of each seat of the fn type `t`, in order, beneath what it promises of the value filling it; none where `t` is
+/// no fn type.
+export fn avra_seats(t: SyntaxType) -> List<SyntaxType> {
+    let seats = avra_seats_asking(t)
+    if seats.any((s) -> PROMISING.any(avra_asks(s, it))) { seats.map((s) -> avra_beneath(s, PROMISING)) } else { seats }
+}
+
+/// The type of each seat of the fn type `t`, in order, with every mark it wears; none where `t` is no fn type.
+export fn avra_seats_asking(t: SyntaxType) -> List<SyntaxType> { if t.head() == FN { t.args().take(t.args().length - 1) } else { [] } }
 
 /// What a voice calls the seat `i` of those named `names`: its name, or its place, `#1` the first, where it has none.
 export fn seat_word(names: List<string>, i: int) -> string {
@@ -451,7 +459,11 @@ export fn defaulted_alone(promised: SyntaxType, mine: SyntaxType) -> List<int> {
     let own = mine.args()
     let signed = promised.args()
     if own.length != signed.length { return [] }
-    [i - 1 for i, s in signed if i > 0 && own[i].head() == DEFAULTED && s.head() != DEFAULTED && s.head() != MUT_HEAD]
+    [i - 1 for i, s in signed if i > 0 &&
+        own[i].head() != MUT_HEAD &&
+        s.head() != MUT_HEAD &&
+        avra_defaulted(own[i]) != null &&
+        avra_defaulted(s) == null]
 }
 
 /// The fn type `promised` a trait signs, each of its seats `at`, by its place past the receiver, left off as well.
@@ -471,11 +483,7 @@ export fn avra_defaulted(s: SyntaxType) -> SyntaxType? {
 
 /// The seat `s` as it is filled: what it marks where it writes through what it is handed — through a nullable, whose
 /// mark stands on what it holds (`mut T?` is `(mut T)?`).
-export fn avra_unmarked(s: SyntaxType) -> SyntaxType {
-    if s.head() == MUT_HEAD && s.args().length == 1 { return s.args()[0] }
-    if s.head() == NULLABLE && s.args().length == 1 && s.args()[0].head() == MUT_HEAD { return made_type(NULLABLE, [avra_unmarked(s.args()[0])]) }
-    s
-}
+export fn avra_unmarked(s: SyntaxType) -> SyntaxType { avra_beneath(s, SEAT_HEADS) }
 
 /// The seat `s` as a value handed in seat order fills it: a rest seat by its list whole, any other as it is.
 export fn rest_listed(s: SyntaxType) -> SyntaxType {
@@ -484,7 +492,7 @@ export fn rest_listed(s: SyntaxType) -> SyntaxType {
 }
 
 /// Whether the seat `s` writes through what it is handed: marked `mut`, itself or as what a nullable holds.
-export fn avra_seat_writes_through(s: SyntaxType) -> bool { avra_unmarked(s) != s }
+export fn avra_seat_writes_through(s: SyntaxType) -> bool { avra_asks(s, MUT_HEAD) }
 
 /// Whether each seat of the fn type `t` writes through what it is handed, in order.
 export fn avra_seat_writes(t: SyntaxType) -> List<bool> { avra_seats(t).map(avra_seat_writes_through) }

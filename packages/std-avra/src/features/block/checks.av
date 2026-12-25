@@ -3,20 +3,28 @@
 //! value, and a `catch`'s answer what the value before it does — each would be dropped where it stands, and nobody told.
 use @std.syntax.{SyntaxTree, SyntaxType, void_type}
 use avra.{
+    AvraArrow,
     AvraAwait_catch,
     AvraCatch_,
     AvraFn_,
+    AvraIf_,
+    AvraLambda,
+    AvraLet_,
     AvraMatch_,
     AvraReturn_,
     AvraSelect_,
     AvraStmt,
     AvraTrail,
     AvraWhen_,
+    parse_avra_rule_id_arrow,
     parse_avra_rule_id_await_catch,
     parse_avra_rule_id_block,
     parse_avra_rule_id_catch_,
     parse_avra_rule_id_fn_,
     parse_avra_rule_id_gathered,
+    parse_avra_rule_id_if_,
+    parse_avra_rule_id_lambda,
+    parse_avra_rule_id_let_,
     parse_avra_rule_id_match_,
     parse_avra_rule_id_program,
     parse_avra_rule_id_return_,
@@ -33,16 +41,16 @@ use features.block.voices.{
     arm_unanswered,
     catch_silent,
     catch_unanswered,
-    failure_dropped,
     unread,
     value_unanswered,
 }
+use failing.{AvraLaying as FailingLaying, failure_dropped}
 use items.{AvraVoice}
 use laws.{AvraFault, AvraTelling, law}
-use layouts.{RESULT_HEAD}
 use lowers.{enclosing, played}
 use types.{AvraTypedFile}
 use readings.{AVRA_LOWERING}
+use unread.{unread_on_purpose}
 
 /// A fault of a value nothing answers, told in place of what met there.
 fn dropped(at: int, voice: AvraVoice) -> AvraFault { AvraFault { at: at, voice: voice, told: AvraTelling.Instead } }
@@ -91,6 +99,34 @@ fn drops_unread(t: AvraTypedFile, e: int) -> List<AvraFault> {
     [AvraFault { at: v!, voice: said! } for s in t.dropping(e) for v in [t.tail_value(s)] if v != null for said in [t.read_owed(v!)] if said != null && !t.gathered_at(v!, s)]
 }
 
+/// The value the closure at `e` of `t` answers a seat that takes none, of a type whose values are read: the seat's caller hears
+/// nothing of it. A trailing block's is a statement it drops.
+@law(parse_avra_rule_id_arrow, parse_avra_rule_id_lambda)
+fn closure_drops(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let answer? = t.typed.type_at(e).args().last() else { return [] }
+    if !nothing(answer) { return [] }
+    let body = if tree.rule_of(e) == parse_avra_rule_id_arrow {
+        AvraArrow { tree: tree, at: e }.expr()?.at
+    } else {
+        AvraLambda { tree: tree, at: e }.block()?.at
+    }
+    let v? = t.tail_value(body) else { return [] }
+    let said? = t.read_owed(v) else { return [] }
+    [AvraFault { at: v, voice: said }]
+}
+
+/// The value the `let _` at `e` of `t` drops, or a `let _name` nothing reads, where it may be a failure: a name may say that
+/// nobody reads a value, and hides no failure.
+@law(parse_avra_rule_id_let_)
+fn let_drops_failure(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let l = AvraLet_ { tree: t.meant.tree, at: e }
+    if !names_nothing(l) && !t.names_unread_on_purpose(l) { return [] }
+    let v? = t.tail_value(l.expr()?.at) else { return [] }
+    let of = t.typed.type_at(v)
+    if t.seen.laying().may_fail(of) { [AvraFault { at: v, voice: failure_dropped(of) }] } else { [] }
+}
+
 /// The first arm of the `catch` at `e` of `t`, an `await`'s too, that does not answer what the value before it does, whoever
 /// reads the two: one that says nothing beside a value, or one that is a value beside nothing.
 @law(parse_avra_rule_id_catch_, parse_avra_rule_id_await_catch)
@@ -132,12 +168,19 @@ impl AvraTypedFile {
         )
     }
 
+    /// Whether the `let` `l` binds a name that says nothing reads it, and nothing does.
+    fn names_unread_on_purpose(l: AvraLet_) -> bool {
+        let n? = l.bound() else { return false }
+        unread_on_purpose(n.written()) &&
+            !self.resolved.any((r) -> !r.signed() && r.definition == n.at)
+    }
+
     /// Why the value of the node `e` is never dropped: it may be a failure, or its type wears `@must_use`; none where it may be.
     fn read_owed(e: int) -> AvraVoice? {
         let t = self.typed.type_at(e)
         let h? = there(t).head() else { return null }
         when {
-            h == RESULT_HEAD -> failure_dropped(t)
+            self.seen.laying().may_fail(t) -> failure_dropped(t)
             self.seen.any(h, it.type_marks.has(MUST_USE)) -> unread(t)
             _ -> null
         }
@@ -151,8 +194,15 @@ impl AvraTypedFile {
         if f.block() == null || answers != null && self.typed.type_at(answers!.at) != void_type() { null } else { f }
     }
 
+    /// Where the value the node `e` answers is made, where that may be a failure.
+    fn tail_failing(e: int) -> int? {
+        let v? = self.tail_value(e) else { return null }
+        if self.seen.laying().may_fail(self.typed.type_at(v)) { v } else { null }
+    }
+
     /// Where the value the node `e` answers is made: the last statement of a block, the first arm that is one, through each
-    /// node that stands for one alone; none where it answers none.
+    /// node that stands for one alone — of an `if` whose arms join no value, the first that may be a failure; none where it
+    /// answers none.
     fn tail_value(e: int?) -> int? {
         let tree = self.meant.tree
         let n? = e else { return null }
@@ -160,12 +210,17 @@ impl AvraTypedFile {
         let held = tree.nodes_in(n)
         let bodies = arm_bodies(tree, n)
         let inner = when {
-            tree.rule_of(n) == parse_avra_rule_id_block -> held.last()
-            !bodies.is_empty() -> bodies.find(self.valued)
-            held.length == 1 && tree.span_of(held[0]) == tree.span_of(n) -> held.first()
+            tree.rule_of(n) == parse_avra_rule_id_block -> self.tail_value(held.last())
+            tree.rule_of(n) == parse_avra_rule_id_if_ && !self.valued(n) -> bodies.find_map(
+                (b) -> self.tail_failing(b),
+            )
+            !bodies.is_empty() -> bodies.find_map((b) -> self.tail_value(b))
+            held.length == 1 && tree.span_of(held[0]) == tree.span_of(n) -> self.tail_value(
+                held.first(),
+            )
             _ -> null
         }
-        self.tail_value(inner) ?? if self.valued(n) { n } else { null }
+        inner ?? if self.valued(n) { n } else { null }
     }
 
     /// What the value before the `catch` at `e` answers where it did not fail: a `Result`'s ok side, or what an `await`'s task
@@ -179,6 +234,9 @@ impl AvraTypedFile {
     }
 }
 
+/// Whether the `let` `l` names nothing it binds: `let _ = …`.
+fn names_nothing(l: AvraLet_) -> bool { l.bound() == null && l.record_pattern() == null && l.list_pattern() == null }
+
 /// The type `t` where it is there: what a nullable is of.
 fn there(t: SyntaxType) -> SyntaxType { if t.nullable() { there(t.args()[0]) } else { t } }
 
@@ -186,11 +244,12 @@ fn there(t: SyntaxType) -> SyntaxType { if t.nullable() { there(t.args()[0]) } e
 /// leaves, and is never there.
 fn silent(t: SyntaxType) -> bool { t == void_type() || t.nullable() && silent(t.args()[0]) }
 
-/// The bodies of the arms the node `e` of `t` chooses among — a `match`'s, a `when`'s, a `select`'s, a `catch`'s; none for any
-/// other.
+/// The bodies of the arms the node `e` of `t` chooses among — an `if`'s, a `match`'s, a `when`'s, a `select`'s, a `catch`'s;
+/// none for any other.
 fn arm_bodies(t: SyntaxTree, e: int) -> List<int> {
     let r = t.rule_of(e)
     let bodies = when {
+        r == parse_avra_rule_id_if_ -> branch_bodies(AvraIf_ { tree: t, at: e })
         r == parse_avra_rule_id_match_ -> (AvraMatch_ { tree: t, at: e }.arms()?.arm() ?? []).map(
             (a) -> a.body()?.at,
         )
@@ -206,6 +265,9 @@ fn arm_bodies(t: SyntaxTree, e: int) -> List<int> {
     }
     bodies.filter(it != null).map(it!)
 }
+
+/// What the `if` `c` answers with: its two blocks, or its first and the `if` after its `else`.
+fn branch_bodies(c: AvraIf_) -> List<int?> { [c.then()?.at, c.otherwise()?.at, c.elif()?.at] }
 
 /// What the `catch` `c` answers with: each of its arms' bodies, else what its pattern or its fallback stands before.
 fn caught_bodies(c: AvraCatch_) -> List<int?> {

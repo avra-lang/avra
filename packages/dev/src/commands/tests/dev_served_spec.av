@@ -1,0 +1,105 @@
+//! A page served with the server its manifest names (`[dev] server`), on one origin: what each of them answers, and a save
+//! to the server's source answered by the server built again. The helpers are dev_spec.av's and runs.av's.
+use @std.hash.{blake3_hex}
+use @std.http.fetch.{Payload, fetch, get, options}
+use @std.http_message.message.{Method}
+use @std.process.{Ready, Tool}
+use @std.test.{case_dir, must, same, write_file}
+use @std.time.{Clock, host_ms, ms, sleep}
+
+const DOT: string = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"><circle cx=\"12\" cy=\"12\" r=\"10\"/></svg>\n"
+
+/// The page's walk says this of instances told apart by their order.
+const WARNED: string = "ui: `counter` keeps state, and here its instances are told apart by their order alone"
+
+/// A page that bundles a picture and draws the name it is served by, beside the server that says `words`; its root.
+fn page_beside(words: string) -> string {
+    let root = "${case_dir()}/beside"
+    write_file(
+        "${root}/avra.toml",
+        "[package]\nname = \"beside\"\nversion = \"0.1.0\"\n\n[dev]\nserver = \"server\"\n",
+    )
+    write_file("${root}/art/dot.svg", DOT)
+    write_file(
+        "${root}/src/main.av",
+        "use @std.assets.{Picture, served_name}\nuse @std.ui.components.{text}\nuse @std.ui.web.{mount}\n\nasset dot: Picture = \"art/dot.svg\"\n\nmount(() -> text \"page \${served_name(dot)}\")\n",
+    )
+    write_file(
+        "${root}/server/avra.toml",
+        "[package]\nname = \"beside_server\"\nversion = \"0.1.0\"\n",
+    )
+    server_saying(root, words)
+    root
+}
+
+fn server_saying(root: string, words: string) {
+    write_file(
+        "${root}/server/src/main.av",
+        "use @std.http.route.{get, post}\nuse @std.http.server.{server}\n\nserver api {\n    get \"/hello\" { _req -> \"${words}\" }\n    post \"/echo\" { req -> \"echo \" + (req.body.text() ?? \"?\") }\n}\nlet ran = api.run()\nif ran is .Err(e) { eprintln(e.describe().message) }\n",
+    )
+}
+
+/// The status and the body a GET of `url` is answered.
+fn answered(url: string) -> string {
+    let a = must(get(url))
+    "${a.status} ${a.body.text() ?? "?"}"
+}
+
+fn posted(url: string, body: string) -> string {
+    let a = must(fetch(Method.Post, url, Payload.Octets(body.bytes(), "text/plain"), options()))
+    "${a.status} ${a.body.text() ?? "?"}"
+}
+
+/// What a GET of `url` is answered once that is `want`, or as it stands after two minutes.
+fn settled(url: string, want: string) -> string {
+    let until = host_ms() + 120000
+    while host_ms() < until {
+        if answered(url) == want { return want }
+        // LICENSED waits_law: the server is asked again until it answers so, two minutes at the most
+        sleep(ms(100), Clock.Host)
+    }
+    answered(url)
+}
+
+/// What a browser asks of the page and of its server through `dev`, each answer a line; the server saved between.
+fn session_beside(server: Tool) -> List<string> {
+    let root = page_beside("one")
+    mut child = must(
+        dev_asked(server, ["--port", "0", root]).start(
+            Ready.Line(" at http://127.0.0.1:"),
+            ms(120000),
+        ),
+    )
+    let url = "http://127.0.0.1:${(child.said().stdout.split(" at http://127.0.0.1:").last() ?? "").split("/").first() ?? ""}"
+    let page = answered("${url}/")
+    let module = (page.split("avra-module\" content=\"").last() ?? "").split("\"").first() ?? ""
+    let named = blake3_hex(DOT.bytes()).substring(0, 32)
+    let drawn = must(get("${url}/${module}")).body.text_lossy().contains(named)
+    let told = [
+        answered("${url}/hello"),
+        posted("${url}/echo", "sent"),
+        "${page.contains("bootstrap.js")} ${must(get("${url}/bootstrap.js")).status}",
+        "${drawn} ${answered("${url}/assets/${named}.svg") == "200 ${DOT}"} ${must(get("${url}/assets/00000000000000000000000000000000.svg")).status}",
+        "${posted("${url}/@dev/said", WARNED)}${posted("${url}/@dev/said", WARNED)}",
+    ]
+    server_saying(root, "two")
+    let again = settled("${url}/hello", "200 two")
+    let _ = must(child.until_ready(Ready.Line("the page said: "), ms(120000)))
+    let said = child.said().stdout
+    let _ = child.stop()
+    told.concat([again, "${said.split("the page said: ${WARNED}").length - 1}"])
+}
+
+spec "avra dev — a page and the server beside it" {
+    let told = session_beside(dev_built())
+    given "both served" {
+        then "a route the page does not own is the server's" { same(told[0], "200 one") }
+        then "a POST and its body reach the server" { same(told[1], "200 echo sent") }
+        then "the page and its glue are still the page's" { same(told[2], "true 200") }
+        then "a picture the page bundles is served by the name it asks, and another name is not found" { same(told[3], "true true 404") }
+        then "what the page's walk said is in dev's own words once a module" { same("${told[4]}|${told[6]}", "204 204 |1") }
+    }
+    given "a save to the server's source" {
+        then "the server built again answers, dev never restarted" { same(told[5], "200 two") }
+    }
+}

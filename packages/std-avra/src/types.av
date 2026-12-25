@@ -112,11 +112,12 @@ use features.collected.dispatch.{dispatched_members, impls_headed}
 use features.collected.expand.{gathered_laid, gathered_members, gathered_types, gathered_variants}
 use names.{AVRA_SCOPING, OWNED, avra_resolved, language_params}
 use own_names.{named_as_values, owner_read, signed_in, unwritten_in}
-use standing.{AvraNodesStanding, nodes_standing}
 use called.{AvraCallRead}
 use clashes.{clash}
 use fields_given.{AvraMaking}
 use features.absence.voices.{uncaught_type, unpassing, untried_type}
+use seat_marks.{PROMISING}
+use standing.{AvraNodesStanding, nodes_standing}
 use features.select.voices.{SELECT_UNWAITED}
 use layouts.{
     AvraLaidReads,
@@ -539,8 +540,7 @@ impl AvraLayers {
     /// These layers beneath `top`, which answers first.
     fn under(top: AvraDeclaredTypes) -> AvraLayers { layered([top]).over(self) }
 
-    /// These layers as a definition reading only the heads `reads` holds of sees them: no other head is signed, and an alias
-    /// is signed as the type it is.
+    /// These layers as a definition reading only the heads `reads` holds of sees them: no other is signed, an alias as the type it is.
     fn signing(reads: fn(SyntaxHead) -> bool) -> AvraLayers {
         self with { walked: Cell.new({}), written: (i, h) -> self.signed_entry(i, h, reads(h)) }
     }
@@ -623,6 +623,7 @@ impl AvraLayers {
             functions: (n) -> self.rows_of(n),
             defaulted: DEFAULTED,
             writing: MUT_HEAD,
+            promising: PROMISING,
             stated: STATE_HEAD,
             gathered: GATHERING,
             seat: SEAT,
@@ -680,16 +681,14 @@ impl AvraLayers {
         ]
     }
 
-    /// The members named `n` the type `t` has: those a layer declares for it, and beside a method the property every
-    /// enum whose variants carry nothing has; else those its bounds give; else those every such enum has.
+    /// The members named `n` the type `t` has: those a layer declares for it, else its bounds', else those every enum whose
+    /// variants carry nothing has. A method declared takes no property's place: a call reaches the one, a bare read the other.
     fn members_of(t: SyntaxHead, n: string) -> List<AvraTypeMember> {
         let declared = self.declared_named(t, n)
         if !declared.is_empty() { return if declared.any(it.property) { declared } else { declared.concat(self.listed_members(t, n).filter(it.property)) } }
         let bound = self.bound_members(t, n)
-        if !bound.is_empty() { return bound }
-        let spread = self.spread_members(t, n, [])
-        if !spread.is_empty() { return spread }
-        self.listed_members(t, n)
+        let given = if bound.is_empty() { self.spread_members(t, n, []) } else { bound }
+        if given.is_empty() { self.listed_members(t, n) } else { given }
     }
 
     /// THE MEMBER LOOKUP: what each layer giving `t` a member gives it by the name `n`, nearest first, down to the first
@@ -772,8 +771,7 @@ impl AvraLayers {
     /// prelude's `Listed` members, `Listed` read as `t`; none for any other type.
     fn listed_members(t: SyntaxHead, n: string) -> List<AvraTypeMember> {
         if !self.listed(t) { return [] }
-        let own = made_type(t)
-        [m with { scheme: m.scheme with { ty: m.scheme.ty.at_head(LISTED, own) } } for m in self.nearest_named(LISTED, n)]
+        [m with { scheme: m.scheme with { ty: m.scheme.ty.at_head(LISTED, made_type(t)) } } for m in self.nearest_named(LISTED, n)]
     }
 
     /// Whether the type `t` is declared an enum over no parameters whose every variant carries nothing.
@@ -1102,12 +1100,14 @@ export const SEALED: string = "sealed"
 /// A type whose values are read, never chosen by.
 export const UNBRANCHED: string = "unbranched"
 
+/// An enum each of whose readers answers for every variant, or says that it leaves some.
+export const REGISTRY: string = "registry"
+
 /// The marks a declaration wears that the compiler reads of its type, a field each, and whether it is a component.
 @Encoded
-export type AvraTypeMarks = { owns: bool = false, supply: bool = false, instant: bool = false, interval: bool = false, placed: bool = false, told: bool = false, identity: bool = false, seeded_at_need: bool = false, sealed: bool = false, unbranched: bool = false, must_use: bool = false, component: bool = false }
+export type AvraTypeMarks = { owns: bool = false, supply: bool = false, instant: bool = false, interval: bool = false, placed: bool = false, told: bool = false, identity: bool = false, seeded_at_need: bool = false, sealed: bool = false, unbranched: bool = false, must_use: bool = false, registry: bool = false, component: bool = false }
 
-/// The type function naming what a `for` walks: each turn's element, what one binder alone walks, and the key two binders
-/// name first.
+/// The type functions naming what a `for` walks: each turn's element, what one binder alone walks, the key two name first.
 const ELEMENT: string = "element"
 const ALONE: string = "alone"
 const KEY: string = "key"
@@ -1118,12 +1118,10 @@ const WAITED: string = "waited"
 /// The member a `@supply` type hands its items over through: its answer is the item its type functions give.
 export const TAKEN: string = "taken"
 
-/// What the member `m` answers as an item: a property's fn-valued field read through its answer, else the member's
-/// own answer — a nullable unwrapped.
+/// What the member `m` answers as an item, a nullable unwrapped: a property's fn-valued field read through its answer, else its own.
 fn taken_item(m: AvraTypeMember) -> SyntaxType? {
     let held? = m.scheme.ty.args().last() else { return null }
-    let value = if m.property && held.head() == FN { held.args().last() } else { held }
-    let answer? = value else { return null }
+    let answer? = if m.property && held.head() == FN { held.args().last() } else { held } else { return null }
     if answer.head() == NULLABLE { answer.args().first() ?? answer } else { answer }
 }
 
@@ -1147,7 +1145,8 @@ impl AvraTypeMarks {
             (mark == SEEDED_AT_NEED && self.seeded_at_need) ||
             (mark == SEALED && self.sealed) ||
             (mark == UNBRANCHED && self.unbranched) ||
-            (mark == MUST_USE && self.must_use)
+            (mark == MUST_USE && self.must_use) ||
+            (mark == REGISTRY && self.registry)
     }
 
     /// Whether it says anything of its type.
@@ -1169,12 +1168,12 @@ export fn type_marks_of(s: AvraSurface, face: AvraFace) -> AvraTypeMarks {
         sealed: worn(SEALED),
         unbranched: worn(UNBRANCHED),
         must_use: worn(MUST_USE),
+        registry: worn(REGISTRY),
         component: face.declared.kind == .Component,
     }
 }
 
-/// A name a file passes on by `export use`: the name it is passed as, the file passing it, the import it comes by and
-/// the name it takes there.
+/// A name a file passes on by `export use`: the name it is passed as, the file passing it, its import, and the name it has there.
 @Encoded
 export type AvraPassing = { local: string, home: AvraHome, import: AvraImport, name: string }
 
@@ -1498,8 +1497,7 @@ export fn typed_in(text: string, layers: List<AvraDeclaredTypes> = [], placed: A
 /// Whether the nearest layer of `layers` that declares the name `n` declares it a const.
 fn const_beside(layers: List<AvraDeclaredTypes>, n: string) -> bool {
     let head = head_named(n)
-    let near? = layers.find((l) -> l.declares(head)) else { return false }
-    near.consts.has(head)
+    layers.find((l) -> l.declares(head))?.consts?.has(head) ?? false
 }
 
 /// The tree `t`, whose sugars rewritten are `meant`, typed under the declared types `layers`, its names placed as `placed`
@@ -1585,7 +1583,6 @@ impl AvraScheme {
             names: prefix.concat(self.names),
             seats: self.seats,
             given: self.given,
-            solo: self.solo,
             bounds: self.bounds,
         }
     }
@@ -1639,6 +1636,8 @@ export type AvraTypes = {
     seats: List<SyntaxType?>,
     said: List<AvraSaid>,
     offered: List<bool> = [],
+    /// Each member read uncalled that takes a method, as a value.
+    methods: List<int> = [],
     /// What it warns of, which stops no program: nothing of a file refused, whose types are not known.
     warned: List<AvraSaid> = [],
     /// What its package has yet to judge: nothing of a file refused.
@@ -1688,6 +1687,7 @@ impl AvraTypedFile {
             seats: [self.typed.seat_at(e) for e in 0..count],
             said: said,
             offered: [self.typed.offered.contains(e) for e in 0..count],
+            methods: self.typed.methods,
             warned: if said.is_empty() { self.warned(avra_warnings()) } else { [] },
             owed: if said.is_empty() { self.owed(faults) } else { [] },
             widens: if said.is_empty() { self.widening() } else { [] },

@@ -57,9 +57,9 @@ impl AvraReach {
 }
 
 /// What one fn's body calls, read from its definition: each fn it reaches, the rows it calls itself — the joins of the
-/// tasks it holds among them — the contexts it reads, whether it calls a value of fn type, and whether it calls a member of
-/// a place whose every copy is one.
-export type AvraBodyCalls = { defined: List<AvraReach>, rows: List<string>, contexts: List<AvraSymbol> = [], closure: bool, placed: bool = false }
+/// tasks it holds among them — the contexts it reads, whether it calls a value of fn type, whether it calls a member of
+/// a place whose every copy is one, and the fn it calls before all else.
+export type AvraBodyCalls = { defined: List<AvraReach>, rows: List<string>, contexts: List<AvraSymbol> = [], closure: bool, placed: bool = false, begins: AvraSymbol? = null }
 
 /// What the call sites `reached` reach, of a definition of `package` whose body holds a task where `holds` says.
 export fn body_calls(reached: List<AvraCallee?>, package: string, holds: bool) -> AvraBodyCalls {
@@ -71,7 +71,15 @@ export fn body_calls(reached: List<AvraCallee?>, package: string, holds: bool) -
         contexts: [s! for c in reached for s in [read_in(c)] if s != null],
         closure: reached.any((c) -> c == null || unknown_callee(c!)),
         placed: reached.any((c) -> c != null && of_place(c!)),
+        begins: called_first(reached),
     }
+}
+
+/// The fn the first of the call sites `reached` calls; none where that is no fn a definition names.
+fn called_first(reached: List<AvraCallee?>) -> AvraSymbol? {
+    let first? = reached.first() else { return null }
+    let callee? = first else { return null }
+    match callee { .Defined(s) -> s, rest -> null }
 }
 
 /// The context `c` reads; none for any other callee.
@@ -121,13 +129,15 @@ export impl AvraPackage {
 }
 
 /// What the body of the fn `r` reaches calls, read from its definition's call sites — those it makes itself, never a
-/// closure's inside it, a `state`'s those its item makes — and its types: nothing for a fn no package defines.
-export fn body_calls_of(r: AvraReach) -> AvraBodyCalls {
+/// closure's inside it, a `state`'s those its item makes — and its types: nothing for a fn no package defines. Asked for
+/// what it makes, a closure's inside it are its own.
+export fn body_calls_of(r: AvraReach, made: bool = false) -> AvraBodyCalls {
     let d? = defining(r.symbol, r.package).first() else { return body_calls([], r.package, false) }
     let owner = AvraPackage { name: d.package }
     let texts = owner.definition_texts(d)
     let sites = owner.resolution(d.file, texts, null).sites
-    let own = sites.filter((s) -> (s.caller ?? r.symbol).declaring().same(r.symbol))
+    let around = (s: AvraSymbol) -> if made { s.around() } else { s }
+    let own = sites.filter((s) -> around((s.caller ?? r.symbol).declaring()).same(r.symbol))
     body_calls(
         own.map((s) -> s.resolved.reaches()),
         d.package,

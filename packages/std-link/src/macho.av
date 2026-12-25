@@ -2,7 +2,7 @@
 //! body's and the old one's, by which the system's loader points every reader of the old at the new before the program
 //! starts.
 use @std.text.{BytesBuilder, bytes_builder}
-use octets.{begins, c_string, read_little}
+use octets.{FileParts, begins, c_string, read_little}
 use symbols.{ObjectSymbols}
 
 /// A body and the one it stands in place of, each by its symbol.
@@ -86,6 +86,11 @@ const HEADER: int = 32
 
 const CPU_END: int = 12
 
+/// Where the file's header says how many commands follow it, and how long they are.
+const COMMANDS_COUNTED: int = 16
+
+const COMMANDS_LENGTH: int = 20
+
 const SEGMENT: int = 72
 
 const SECTION: int = 80
@@ -122,31 +127,32 @@ const UNDEFINED: int = 1
 const DEFINED: int = 15
 
 /// The external symbols of the 64-bit Mach-O `file`, read from its symbol table; none where it holds none or is no such file.
-export fn macho_symbols(file: Bytes) -> ObjectSymbols? {
-    if !is_macho(file) { return null }
-    let commands = read_little(file, 16, 4)
-    mut at = HEADER
-    for _i in 0..commands {
-        if at + 8 > file.length { return null }
-        if read_little(file, at, 4) == COMMAND_SYMBOLS { return symbols_listed(file, at) }
-        at = at + read_little(file, at + 4, 4)
+export fn macho_symbols(file: FileParts) -> ObjectSymbols? {
+    let head? = file.within(0, HEADER + 1) else { return null }
+    if !is_macho(head) { return null }
+    let commands? = file.within(HEADER, HEADER + read_little(head, COMMANDS_LENGTH, 4)) else { return null }
+    mut at = 0
+    for _i in 0..read_little(head, COMMANDS_COUNTED, 4) {
+        if at + 8 > commands.length { return null }
+        if read_little(commands, at, 4) == COMMAND_SYMBOLS { return symbols_listed(file, commands, at) }
+        at = at + read_little(commands, at + 4, 4)
     }
     null
 }
 
-/// The external symbols the symbol table command at `at` of `file` lists.
-fn symbols_listed(file: Bytes, at: int) -> ObjectSymbols? {
-    let symbol_table = read_little(file, at + 8, 4)
-    let count = read_little(file, at + 12, 4)
-    let strings = read_little(file, at + 16, 4)
-    if symbol_table + count * SYMBOL > file.length { return null }
+/// The external symbols the symbol table command at `at` of `commands` lists.
+fn symbols_listed(file: FileParts, commands: Bytes, at: int) -> ObjectSymbols? {
+    if at + SYMBOLS_COMMAND > commands.length { return null }
+    let listed = read_little(commands, at + 8, 4)
+    let names = read_little(commands, at + 16, 4)
+    let symbols? = file.within(listed, listed + SYMBOL * read_little(commands, at + 12, 4)) else { return null }
+    let strings? = file.within(names, names + read_little(commands, at + 20, 4)) else { return null }
     mut defined: List<string> = []
     mut needed: List<string> = []
-    for i in 0..count {
-        let entry = symbol_table + i * SYMBOL
-        let kind = file.at(entry + 4)
+    for i in 0..symbols.length / SYMBOL {
+        let kind = symbols.at(i * SYMBOL + 4)
         if kind & EXTERNAL == 0 || kind & STAB != 0 { continue }
-        let name = c_string(file, strings + read_little(file, entry, 4))
+        let name = c_string(strings, read_little(symbols, i * SYMBOL, 4))
         if kind & KIND_BITS == UNDEFINED_KIND { needed.push(name) } else { defined.push(name) }
     }
     ObjectSymbols { defined: defined, needed: needed }

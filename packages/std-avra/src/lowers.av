@@ -983,16 +983,16 @@ const SEEDED_HEAD: SyntaxHead = avra_head("seeded", META, "")
 const REHOMED_HEAD: SyntaxHead = avra_head("rehomed", META, "")
 
 /// The head of `@std/meta`'s `marks`, which asks whether an annotation is a declaration.
-const MARKS_HEAD: SyntaxHead = avra_head("marks", META, "")
+export const MARKS_HEAD: SyntaxHead = avra_head("marks", META, "")
 
 /// The head of `@std/meta`'s `marked`, which asks whether a mark is a declaration.
-const MARKED_HEAD: SyntaxHead = avra_head("marked", META, "")
+export const MARKED_HEAD: SyntaxHead = avra_head("marked", META, "")
 
 /// The head of `@std/meta`'s `worn`, which names an annotation's fn by its declaration.
-const WORN_HEAD: SyntaxHead = avra_head("worn", META, "")
+export const WORN_HEAD: SyntaxHead = avra_head("worn", META, "")
 
 /// The head of `@std/meta`'s `worn_mark`, which names a mark's fn by its declaration.
-const WORN_MARK_HEAD: SyntaxHead = avra_head("worn_mark", META, "")
+export const WORN_MARK_HEAD: SyntaxHead = avra_head("worn_mark", META, "")
 
 /// The names `u` reaches by name, in order: what it calls, what its statics hold the code of or are laid by, and each fn a
 /// code hash of it reads.
@@ -1181,7 +1181,7 @@ impl AvraLowering {
     /// The box of the `state` binding the target `t` names: none where `t` is no bare name of one.
     fn shared_named(t: int) -> Reg? {
         let d? = self.read_in(t) else { return null }
-        self.shared.get().get(d)
+        self.box_held(d)
     }
 
     /// The definition the first name node `t` holds reads; none where it holds no name read.
@@ -2241,14 +2241,14 @@ impl AvraLowering {
 
     /// The `state` binding `d` marked lent, or not, in its box.
     fn lent_marked(d: int, lent: bool) {
-        let box? = self.shared.get().get(d) else { return }
+        let box? = self.box_held(d) else { return }
         let _ = lent_mark(self, d, box, lent)
     }
 
     /// The program stopped here where the `state` binding `d`, about to be `met`, is lent: tested where a call could run
     /// this code while it lends it — in a lambda that carries `d`, and in its own body where a lambda lends it.
     fn unlent(d: int, met: string) {
-        let box? = self.shared.get().get(d) else { return }
+        let box? = self.box_held(d) else { return }
         let at = self.lent_at(d)
         if !at.watched() || !at.within && !self.caught_here.contains(d) { return }
         let _ = lent_test(self, d, box, met)
@@ -2554,12 +2554,12 @@ export fn frame_scan(
             }
             let d = reads.get(n)
             if d != null {
-                if shared.has(d!) {
-                    let box = shared.get(d!)!
-                    if !cells.any((q) -> q.index == box.index) { cells.push(box) }
-                } else if state_of.has(d!) {
+                if state_of.has(d!) {
                     let s = state_of.get(d!)!
                     if !states.any(it.same(s)) { states.push(s) }
+                } else if shared.has(d!) {
+                    let box = shared.get(d!)!
+                    if !cells.any((q) -> q.index == box.index) { cells.push(box) }
                 } else if locals.has(d!) || settled {
                     unnamed = true
                 }
@@ -2993,6 +2993,13 @@ impl AvraLowering {
         box
     }
 
+    /// The box the `state` binding `d` stands in, where this body holds one: a module's taken up again where the one held
+    /// ended with the arm or loop it was taken up in.
+    fn box_held(d: int) -> Reg? {
+        let had? = self.shared.get().get(d) else { return null }
+        if self.state_of.has(d) { self.state_shared(d, d) } else { had }
+    }
+
     /// Whether the register `r` this body minted stands where it now emits: no arm, region or loop it was minted in has
     /// ended since. One this body never minted stands.
     fn stands(r: Reg) -> bool {
@@ -3230,7 +3237,7 @@ impl AvraLowering {
 
     /// The value the binding `d` holds here: what stands in its box, its cell's, loaded, or its register.
     fn current(d: int) -> Reg? {
-        let box = self.shared.get().get(d)
+        let box = self.box_held(d)
         if box != null {
             self.unlent(d, "read")
             return self.gathered(d, box!, 0, self.laid(d)?)
@@ -4244,12 +4251,6 @@ impl AvraLowering {
         self.members_named(head, name).any((m) -> m.method() && m.impl_fn && m.serves(t))
     }
 
-    /// Whether the language gives a value of `t` a property named `name` — read bare, never a method.
-    fn property_named(t: SyntaxType, name: string) -> bool {
-        let head? = t.head() else { return false }
-        self.owned(head, name).any(it.property) || self.members_named(head, name).any(it.property)
-    }
-
     /// The decision the resolution made for the call site `e`; refused where it made none.
     fn resolved_at(e: int) -> AvraResolved? {
         let r? = self.resolution.get(e) else {
@@ -4542,7 +4543,7 @@ fn property(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     if at.held == null && cx.names_type_alone(at.node) { return cx.refuse(e, unread_member(cx.head_of(at.node), cx.text(args[0]))) }
     let me? = cx.subject_value(at) else { return null }
     let name = cx.text(args[0])
-    if cx.method_read(at.step(), name) && !cx.property_named(cx.type_of(at.node), name) {
+    if cx.method_read(e, at.step()) {
         return cx.method_valued(e, me, cx.type_of(at.node), cx.type_of(e), name)
     }
     if cx.type_of(e).open() && cx.lacked(e, cx.type_of(at.node), name) { return null }
@@ -5139,7 +5140,7 @@ export fn generic_value(n: string) -> AvraVoice {
 /// `marks`, `marked`, `worn` and `worn_mark` ask after a declaration, named where they are called.
 fn unidentified() -> AvraVoice {
     AvraVoice {
-        said: "`marks`, `marked`, `worn` and `worn_mark` ask after a declared fn or trait, named where they are called",
+        said: "defect: `marks`, `marked`, `worn` or `worn_mark` asks after no declaration, and its law let it by",
         help: "name the declaration itself — `marks(a, secret)`, `marked(m, secret)`, `worn(secret, args)` or `worn_mark(secret, args)` — never a value, a call or a lambda",
     }
 }
@@ -6034,22 +6035,16 @@ fn property_site(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSi
     let step? = at.step else { return cx.sites_within(e, at) }
     let name = cx.text(args[0])
     if held_type(cx.type_of(e)).head() == FN && cx.static_read(step, name) { return cx.site(e, cx.type_callee(step, name), at) }
-    if !cx.method_read(step, name) { return cx.sites_within(e, at) }
+    if !cx.method_read(e, step) { return cx.sites_within(e, at) }
     cx.site(e, cx.member_callee(cx.type_of(step.node), name), at)
 }
 
 impl AvraLowering {
-    /// Whether `name` read off the value `at` is a method read uncalled, read off a value rather than a type's name.
-    fn method_read(at: AvraStepAt, name: string) -> bool {
-        (at.held || !self.names_a_type(at)) && self.method_named(self.type_of(at.node), name)
-    }
+    /// Whether the member read `e` off `at` is a method read uncalled, read off a value rather than a type's name.
+    fn method_read(e: int, at: AvraStepAt) -> bool { (at.held || !self.names_a_type(at)) && self.takes_method(e) }
 
-    /// Whether `name` names a method of `t`: a member of it that is neither a field, a property nor a static.
-    fn method_named(t: SyntaxType, name: string) -> bool {
-        if t.head() == null { return false }
-        let m? = self.member_on(t, name) else { return false }
-        m.method() && !self.field_named(t, name)
-    }
+    /// Whether the member read `e`, uncalled, takes a method, as typing chose it.
+    fn takes_method(e: int) -> bool { self.file.types.methods.contains(e) }
 
     /// The method `name` of `me`, a value of `receiver`, read uncalled at `e` as a value of the fn type `t`: the lambda
     /// that calls it, `(a…) -> r.name(a…)`, its receiver `r` read once, here, and carried in the closure's box — a unit

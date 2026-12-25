@@ -483,9 +483,7 @@ static int64_t pool_admitted(const char* where) {
     if (mkdir(dir, 0700) != 0 && errno != EEXIST) return 0;
     snprintf(g_key, sizeof g_key, "%s", key);
     atexit(peak_recorded);
-#if AVRA_CORES
     avra_cores_leave_hook(peak_recorded);
-#endif
     void* tree = mmap(NULL, sizeof(Tree), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (tree != MAP_FAILED) g_tree = (Tree*)tree;
     char path[PATH_BYTES + 64];

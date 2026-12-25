@@ -7,19 +7,36 @@
 #                                             LIMIT how many seconds a check or a build may take (60)
 # WHAT A CASE OWES is its own file's word, the old compiler's, unless tools/laws/ruled.tsv rules it: case, owes (prints, warns,
 # traps, refuses, build, which a build refuses and no check can, or dropped, which is not judged), what (the print, `|` for a
-# line's end, what a trap says, or the law a warning wears), why.
+# line's end, what a trap says, or the law a warning or a refusal wears), why.
 # A row's columns, a tab between:
 #   1 case   2 owes: refuses, build, warns, traps, prints, or lacks (the case's own files are not whole)   3 the law owed
 #   4 where, <file>:<line>
 #   5 check's status   6 the laws check said   7 build's status   8 the laws build said
 #   9 the print: same, other, died:<status>, or -   10 whether a law was said at the place owed: here or -
-#   11 the first thing said against it
+#   11 the first thing said against it   12 what the refusal of a mistake says: own, the law it owes;
+#   astray, that law at another line; other, something else; - where none is said or none owed
+# A refusal says a law where tools/laws/said.tsv lets its kind, or its words where it has no kind, stand for that law.
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
 AVRA3=${AVRA3:-avra3}
 
 # the column `$2` of the ruling on the case `$1`, nothing where none stands
 ruled() { awk -F'\t' -v c="$1" -v n="$2" '$1 == c { print $n }' "$root/tools/laws/ruled.tsv"; }
+
+# how the refusals told in the files `$3` and `$4` say the law `$1`, owed at the place `$2` where that is not `-`
+owned() {
+    awk -F'\t' -v law="$1" -v place="${2#src/}" '
+        FILENAME == ARGV[1] { if ($1 == law) says[$2] = 1; next }
+        !match($0, /:[0-9]+:[0-9]+: /) { next }
+        {
+            at = substr($0, 1, RSTART + RLENGTH - 3); sub(/:[0-9]+$/, "", at); told = substr($0, RSTART + RLENGTH); kind = ""
+            if (match(told, /^error\[[a-zA-Z_0-9.@\/:-]+\]: /)) kind = substr(told, 7, RLENGTH - 9)
+            if (told ~ /^warning/) next
+            here = place == "-" || substr(at, length(at) - length(place) + 1) == place
+            for (w in says) if (kind == w || kind == "" && index(told, w)) { if (here) { own = 1; exit } astray = 1 }
+        }
+        END { print own ? "own" : astray ? "astray" : "other" }' "$root/tools/laws/said.tsv" "$3" "$4"
+}
 
 said_laws() { grep -oE '(error|warning)\[[a-zA-Z_0-9.@/:-]+\]' "$1" | sed 's/.*\[//; s/\]//' | sort -u | paste -sd, - ; }
 
@@ -63,7 +80,7 @@ judge() {
     else
         owes=prints
     fi
-    owes=${ruling:-$owes}
+    owes=${ruling:-$owes}; [ "$ruling" = refuses ] && law=$(ruled "$name" 3)
     case $owes in prints|traps)
         if [ "$built" = 0 ]; then
             (cd "$app" && timeout 30 "$(head -1 "$at/image")" > "$at/ran" 2>&1 < /dev/null); ran=$?
@@ -80,8 +97,9 @@ judge() {
     words=$(cat "$at/check" "$at/build" | grep -E -m1 'error\[|error:|LLVM|defect|trap|out of bounds|[Ss]egmentation|asked itself|function signature|same type|panic' | sed "s#$at/##g" | tr '\t' ' ' | cut -c1-260)
     [ -z "$words" ] && [ "$built" != 0 ] && words=$(grep -v '^$' "$at/build" | head -1 | sed "s#$at/##g" | tr '\t' ' ' | cut -c1-260)
     case $print in died:*|other) words=$(head -3 "$at/printed" | tr '\t\n' '  ' | cut -c1-260) ;; esac
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$owes" "${law:--}" "${place:--}" "$checked" \
-        "$(said_laws "$at/check")" "$built" "$(said_laws "$at/build")" "$print" "$here" "$words" >> "$out/rows.tsv"
+    own=-; [ "$owes" = refuses ] && [ "$checked$built" != 00 ] && own=$(owned "$law" "$place" "$at/check" "$at/build")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$owes" "${law:--}" "${place:--}" "$checked" \
+        "$(said_laws "$at/check")" "$built" "$(said_laws "$at/build")" "$print" "$here" "$words" "$own" >> "$out/rows.tsv"
     { echo "# check $checked"; cat "$at/check"; echo "# build $built"; cat "$at/build"; echo "# print $print"; cat "$at/ran" 2>/dev/null; } |
         sed "s#$at/##g" | head -c 3000 > "$said"
 }

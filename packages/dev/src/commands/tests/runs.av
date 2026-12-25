@@ -1,29 +1,35 @@
-//! Running the compiler as the dev server's tests do: one door each, under one bound.
-use @std.io.{env}
-use @std.process.{tool, cmd, inherited, Outcome, ProcessError}
+//! Running the compiler and the dev server as the dev server's tests do, each under one bound.
+use @std.io.{env_or}
+use @std.path.{dir_of, joined_path}
+use @std.process.{Command, Tool, cmd, inherited, tool, tool_at}
+use @std.test.{must}
 use @std.time.{ms, Duration}
 
-/// The tree the tests stand in.
-fn tree_root() -> string {
-    env("PWD") ?? "."
-}
+/// Where the packages of this tree stand, as `avra3 test` tells a test.
+fn packages_dir() -> string { env_or("AVRA_STD", "") }
 
-/// The tree's `avra`.
-fn avra_bin() -> string {
-    "${tree_root()}/avra"
-}
+/// The compiler under test, as `avra3 test` tells it.
+fn compiler() -> Tool { must(tool(env_or("AVRA_COMPILER", ""))) }
 
-/// The tree's scratch directory.
-fn scratch_dir() -> string {
-    "${tree_root()}/build/scratch"
-}
+/// The page glue of this tree.
+fn glue() -> string { joined_path(packages_dir(), "../runtime/dom") }
 
 /// How long a run may take before it is a HANG: far past any honest run on
 /// a loaded machine, so the bound catches a stuck process and never fails a
 /// slow pass.
 fn hang_bound() -> Duration { ms(600000) }
 
-/// `avra` over `args`, in the caller's environment.
-fn avra_ran(args: List<string>) -> Result<Outcome, ProcessError> {
-    (cmd(tool(avra_bin())?, args) with { env: inherited(), timeout: hang_bound() }).outcome()
+/// The dev server's own program, built by the compiler under test.
+fn dev_built() -> Tool {
+    let o = must(
+        (cmd(compiler(), ["build", joined_path(packages_dir(), "dev")]) with { env: inherited(), timeout: hang_bound() })
+            .run(),
+    )
+    tool_at("avra-dev", o.stdout.trim().split("\n").last() ?? "")
+}
+
+/// `dev` over `args` by the program `server`, which finds the compiler under test on its `PATH`.
+fn dev_asked(server: Tool, args: List<string>) -> Command {
+    let path = "${dir_of(compiler().path)}:${env_or("PATH", "/usr/bin:/bin")}"
+    cmd(server, ["dev"].concat(args)) with { env: inherited().with_var("PATH", path), timeout: hang_bound() }
 }

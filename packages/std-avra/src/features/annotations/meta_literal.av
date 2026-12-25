@@ -38,8 +38,9 @@ use meta_value.{
     told_present,
     told_text,
 }
-use items.{AvraScheme, expansion_of, params_of, statements, ty_term, written_scheme}
-use layouts.{DYN_HEAD, LANGUAGE_TYPES, RESULT}
+use items.{AvraScheme, MUT_HEAD, expansion_of, params_of, statements, ty_term, written_scheme}
+use layouts.{DYN_HEAD, LANGUAGE_TYPES, RESULT, avra_unmarked}
+use seat_marks.{CONST_HEAD, avra_asks}
 use places.{seat_prop, stateful, valued}
 
 /// How a site's literal reads: each alias the site reaches, by its name, as the type it stands for; the module the site
@@ -629,19 +630,25 @@ export fn annotations_written(text: string) -> List<AvraAnnotation> {
 /// The `Kind` the type `t` is, each parameter named as `names` names its place: a `dyn` the trait it is known by.
 export fn kind_of(t: SyntaxType, names: List<string>) -> Kind {
     match t.node() {
-        .Made(head, args) -> if head == DYN_HEAD { Kind.Dyn(args.first()?.head()?.name() ?? "") } else { made_kind(head, args.map(kind_of(it, names))) },
+        .Made(head, args) -> when {
+            head == DYN_HEAD -> Kind.Dyn(args.first()?.head()?.name() ?? "")
+            head == FN && !args.is_empty() -> Kind.Fn(
+                args.take(args.length - 1).map(seat_kind(it, names)),
+                kind_of(args.last()!, names),
+            )
+            _ -> made_kind(head, args.map(kind_of(it, names)))
+        },
         .Param(at) or .Spread(at) -> Kind.Var(names[at].replace("'", "")),
     }
 }
+
+/// The seat `s` of a fn type as a `Kind` holds it: its type, and what it asks of the value filling it.
+fn seat_kind(s: SyntaxType, names: List<string>) -> Seat { Seat { kind: kind_of(avra_unmarked(s), names), mutable: avra_asks(s, MUT_HEAD), settled: avra_asks(s, CONST_HEAD) } }
 
 /// The `Kind` the constructor `head` makes over the kinds `args`.
 fn made_kind(head: SyntaxHead, args: List<Kind>) -> Kind {
     when {
         head == NULLABLE -> Kind.Opt(args.get(0) ?? UNSPELLED)
-        head == FN -> Kind.Fn(
-            [Seat { kind: a, mutable: false, settled: false } for a in args.take(args.length - 1)],
-            args.last() ?? Kind.Void,
-        )
         head.plain() == RESULT -> Kind.Result(args.get(0) ?? UNSPELLED, args.get(1) ?? UNSPELLED)
         _ -> language_kind(head.name(), args) ?? Kind.Named(head.name(), args)
     }

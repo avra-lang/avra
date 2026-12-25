@@ -18,6 +18,7 @@ use features.collected.gathers.{AvraGatheredIn, AvraGathers, gathers_of}
 use features.formats.members.{format_members}
 use homes.{declared_apart, placed_types}
 use told.{rendered}
+use seat_marks.{marked_seat}
 export use spelling.{avra_shown, avra_shown_beside}
 use marked.{members_marked}
 use places.{held_in_state}
@@ -315,8 +316,6 @@ export type AvraScheme = {
     /// What each of a fn's own type parameters written with a default takes where no call says it, by the name it stands
     /// under in `names`, each parameter it names by its own name.
     given: Map<string, SyntaxType> = {},
-    /// The names of those marked `isolated`: a fn filling one shares nothing with its caller.
-    solo: List<string> = [],
     /// Whether it is an `extern fn`'s with no body: a symbol C defines.
     foreign: bool = false,
     /// Whether it is a module `state`'s: a place every body that reads it writes.
@@ -353,12 +352,11 @@ export fn member_of(
     params: List<string>,
     seats: List<string> = [],
     given: Map<string, SyntaxType> = {},
-    solo: List<string> = [],
     bounds: Map<string, SyntaxType> = {},
 ) -> AvraTypeMember {
     AvraTypeMember {
         name: name,
-        scheme: written_scheme(w, params) with { seats: seats, given: given, solo: solo, bounds: bounds },
+        scheme: written_scheme(w, params) with { seats: seats, given: given, bounds: bounds },
         writes: receiver_writing(w),
     }
 }
@@ -378,9 +376,6 @@ export fn readable_or(t: AvraTy?, vars: List<string>) -> SyntaxTermWritten {
     let written? = t else { return SyntaxTermWritten.Var(UNWRITTEN) }
     ty_term(written, vars)
 }
-
-/// The seat `w`, marked `mut` where it `writes`.
-fn marked_seat(writes: bool, w: SyntaxTermWritten) -> SyntaxTermWritten { if writes { SyntaxTermWritten.Marked(MUT, w) } else { w } }
 
 /// The type a declaration named `name` over its parameters `ps` makes, each a variable: `Dead<'T, 'E>`.
 export fn owner_term(name: string?, ps: AvraTparams?) -> SyntaxTermWritten {
@@ -864,7 +859,7 @@ fn signature_of(d: AvraDecl?, plain: AvraInstance? = null) -> AvraScheme? {
     if g != null { return written_scheme(owner_term(g!.ident()?.written(), null), []) }
     let f? = d?.fn_() else { return held_signature(d) }
     let params = params_of(f.tparams())
-    written_scheme(fn_term(f, [], params), params) with { seats: seat_names(f), given: params_given(f.tparams()), solo: isolated_seats(f), bounds: params_bounds(f.tparams()), foreign: f.external() != null && f.block() == null }
+    written_scheme(fn_term(f, [], params), params) with { seats: seat_names(f), given: params_given(f.tparams()), bounds: params_bounds(f.tparams()), foreign: f.external() != null && f.block() == null }
 }
 
 /// The type the instance `i` is a value of: its component, over the types it is written with.
@@ -877,9 +872,6 @@ fn instance_term(i: AvraInstance) -> SyntaxTermWritten {
 
 /// The name each seat of the fn `f` is written by, by place.
 export fn seat_names(f: AvraFn_) -> List<string> { f.param().map(it.bound()?.written() ?? "") }
-
-/// The names of the seats of `f` marked `isolated`.
-export fn isolated_seats(f: AvraFn_) -> List<string> { [n! for p in f.param() if p.solo() != null for n in [p.bound()?.written()] if n != null] }
 
 /// The name a method's receiver seat is read by.
 export const RECEIVER: string = "self"
@@ -908,7 +900,7 @@ export fn fn_term(f: AvraFn_, receiver: List<SyntaxTermWritten>, params: List<st
                 if p.shared() != null {
                     SyntaxTermWritten.Made(STATE_HEAD, [written])
                 } else {
-                    marked_seat(p.writes() != null, written)
+                    marked_seat(p, written)
                 }
             },
         )
@@ -1030,7 +1022,6 @@ fn fns_of(b: AvraBlock?, receiver: SyntaxTermWritten, params: List<string>) -> L
         own,
         [RECEIVER].concat(seat_names(f!)),
         params_given(f!.tparams()),
-        isolated_seats(f!),
         params_bounds(f!.tparams()),
     ) with { on_type: f!.statically() != null, writes: f!.writes() != null, property: marks.has(PROPERTY), marks: marks, bodied: f!.block() != null, impl_fn: true } for s in b?.stmt() ?? [] for f in [s.decl()?.fn_()] if f != null for w in [f!.word()] if w != null for own in [params.concat(params_of(f!.tparams()))] for marks in [marks_of(s)]]
 }
@@ -1363,6 +1354,9 @@ export type AvraSymbol = {
 impl AvraSymbol {
     /// The symbol of the definition that declares it: a seat's default's is the fn whose seat it is.
     fn declaring() -> AvraSymbol { self with { defaulted: null, field: null } }
+
+    /// The fn a closure stands in, for a closure's symbol; any other itself.
+    fn around() -> AvraSymbol { self with { lambdas: [] } }
 
     /// It as one derived id, every part of it hashed: what a mark's `key` holds, and what `marks(a, f)` holds it to.
     fn identity() -> EngineHash { hash(self.saved()) }

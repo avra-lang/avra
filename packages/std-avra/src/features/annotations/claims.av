@@ -1,0 +1,194 @@
+//! WHAT READS A MARK: a word on a member is claimed by a trait its declaration derives — each fn the trait's `@reads` names,
+//! and each word its own `marks` answers — and a marker on a declaration by the collect that gathers it. One nothing claims
+//! is said at the mark.
+//!
+//! COST: nothing where a declaration's members wear no word its file leaves unbound, and nothing of a declaration that wears
+//! no marker. A trait's `marks` is asked of the declaration as its `derive` is — one runner, one batch, one kept answer.
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxPiece}
+use avra.{AvraAnnotation, AvraStmt}
+use declarations.{AvraRefusal}
+use features.annotations.generated.{
+    AvraAskWay,
+    AvraGenerated,
+    AvraGeneratorAsk,
+    answered_together,
+    generators_run,
+}
+use features.annotations.judged.{AvraPackage as JudgedPackage}
+use features.annotations.laws.{AvraWearing, AvraWornFn, READS_WORD, said_on}
+use features.annotations.marks.{generators_named, marks_of}
+use features.annotations.meta_literal.{annotation_word}
+use features.annotations.recipes.{AvraAnswerRecipe}
+use features.annotations.voices.{ANNOTATIONS_UNCLAIMED, ANNOTATIONS_UNGATHERED}
+use items.{
+    AvraFace,
+    AvraGeneratorCall,
+    AvraItemKind,
+    AvraSaid,
+    AvraSourceFile,
+    AvraSpan,
+    AvraSurface,
+    DEFAULT,
+    META,
+    avra_head,
+    statements,
+}
+use marked.{member_marks}
+use package.{AvraPackage}
+use package_laws.{package_law}
+
+/// A trait's own static fn that answers the words its `derive` reads.
+const CLAIMS: string = "marks"
+
+/// How the words a trait's `marks` answers are written: one a line.
+const WORDS_WRITTEN: AvraAnswerRecipe = AvraAnswerRecipe {
+    woven: "Woven { text: made.join(\"\\n\") }",
+}
+
+/// The words of a declaration's members its file binds to nothing, and the traits it derives, by name.
+type AvraUnbound = { marks: List<AvraAnnotation>, from: int, face: AvraFace, site: string, traits: List<string> }
+
+/// What a package's annotations are run to say of its written files: each refusal one answers of what it marks, and each word
+/// on a member that nothing its declaration derives claims. Every one is asked at once, before any answer is read.
+@package_law
+fn annotations_asked(p: AvraPackage) -> List<AvraRefusal> {
+    let marked = p.annotated().marked
+    let judging = if generators_run() { p.annotated_files() } else { [] }
+    let judged = judging.filter((f) -> !p.judgements_asked(f).is_empty())
+    let asks = judged.flat_map(p.judgements_asked).concat(marked.flat_map(p.claims_asked))
+    if !asks.is_empty() { answered_together(asks) }
+    let files = p.sources()
+    let said = (f: AvraSourceFile, s: AvraSaid) -> p.refused_within(files.index_of(f) ?? 0, f, s)
+    [said(f, s) for f in judged for s in p.judged_refused(f)].concat(
+        [said(f, s) for f in marked for s in p.unclaimed_in(f)],
+    )
+}
+
+export impl AvraPackage {
+    /// Each word on a member of the file `file` that nothing its declaration derives claims.
+    @question
+    fn unclaimed_in(file: AvraSourceFile) -> List<AvraSaid> {
+        [said_on(
+            AvraWearing { mark: m, kind: AvraItemKind.Statement, from: u.from },
+            ANNOTATIONS_UNCLAIMED.said(
+                {"name": word!, "claimed": claimed!.map("`@${it}`").join(", ")},
+            ),
+        ) for u in self.unbound_in(file) for claimed in [self.claimed(file, u)] if claimed != null for m in u.marks for word in [annotation_word(m)] if word != null && !claimed!.contains(word!)]
+    }
+
+    /// What the traits the declarations of the file `file` derive are asked for the words they claim.
+    @question
+    fn claims_asked(file: AvraSourceFile) -> List<AvraGeneratorAsk> {
+        [a! for u in self.unbound_in(file) for t in u.traits for a in [self.claims_ask(file, u, t)] if a != null]
+    }
+
+    /// Each declaration of the file `file` that derives, and wears on its members words the file binds to nothing.
+    fn unbound_in(file: AvraSourceFile) -> List<AvraUnbound> {
+        let s = self.surface(file)
+        if s.torn { return [] }
+        [u! for p in self.pieces(file) for d in statements(p.tree) for u in [self.unbound_on(file, s, p, d)] if u != null]
+    }
+
+    /// The words the members of the declaration `d` of the piece `p` wear that the file `file`, whose surface is `s`, binds
+    /// to nothing; none where it wears no such word, or derives nothing.
+    fn unbound_on(file: AvraSourceFile, s: AvraSurface, p: SyntaxPiece, d: AvraStmt) -> AvraUnbound? {
+        if d.annotation().is_empty() { return null }
+        let loose = member_marks(d).filter(
+            (m) -> self.leaves_unbound(file, s, annotation_word(m) ?? ""),
+        )
+        if loose.is_empty() { return null }
+        let at? = p.tree.span_of(d.at) else { return null }
+        let i = self.read(file).items[self.item_at(
+            file,
+            AvraSpan { from: p.item.from + at.from, to: p.item.from + at.to },
+        )]
+        AvraUnbound {
+            marks: loose,
+            from: p.item.from,
+            face: i.face,
+            site: i.sited(self.text(file)),
+            traits: generators_named(marks_of(d)),
+        }
+    }
+
+    /// Whether the word `word` of a mark names no fn the file `file` reads, and no marker it could import.
+    fn leaves_unbound(file: AvraSourceFile, s: AvraSurface, word: string) -> bool {
+        word != "" &&
+            word != DEFAULT &&
+            self.worn_fn(file, s, word) == null &&
+            self.marker_home(file, word) == null
+    }
+
+    /// Every word the traits of `u`, in the file `file`, claim of its members; none where one of them is no trait, or its
+    /// claims are not told — then nothing says a word is unread.
+    fn claimed(file: AvraSourceFile, u: AvraUnbound) -> List<string>? {
+        let told = u.traits.map((t) -> self.claims(file, u, t))
+        if told.any(it == null) { null } else { [DEFAULT].concat(told.flat_map(it!)).distinct() }
+    }
+
+    /// The words the trait `name`, derived by `u` in the file `file`, claims; none where they are not told.
+    fn claims(file: AvraSourceFile, u: AvraUnbound, name: string) -> List<string>? {
+        let face? = self.trait_worn(file, name) else { return null }
+        let read = (face.marks.get(READS_WORD) ?? []).map(it.word())
+        let ask? = self.claims_ask(file, u, name) else { return read }
+        match ask.made() {
+            .Made(texts) -> read.concat(texts.flat_map(it.text.split("\n"))),
+            .Unrun or .Refused(_) or .Failed(_) or .Worldly(_, _) or .Stopped(_) or .Overran(_) -> null,
+        }
+    }
+
+    /// What the trait `name`, derived by `u` in the file `file`, is asked for the words it claims; none where it is no
+    /// trait, or declares no `marks`.
+    fn claims_ask(file: AvraSourceFile, u: AvraUnbound, name: string) -> AvraGeneratorAsk? {
+        let face? = self.trait_worn(file, name) else { return null }
+        if !face.members.any((m) -> m.name == CLAIMS && m.on_type) { return null }
+        self.asked(file, AvraAskWay.Worn, u.face.declared.name, u.site, name) with { answer: avra_head("Directive", META, ""), recipe: WORDS_WRITTEN, many: false, call: AvraGeneratorCall.Member(CLAIMS), arguments: [] }
+    }
+
+    /// The face of the trait the annotation `name` of the file `file` names; none where it names no trait.
+    fn trait_worn(file: AvraSourceFile, name: string) -> AvraFace? {
+        let named = self.word_read(file, false, name).named
+        named
+            .files()
+            .find_map(
+                (p) -> named
+                    .owner
+                    .surface(p)
+                    .faces
+                    .find(
+                        (f) -> f.declared.name == named.name &&
+                            f.declared.kind == AvraItemKind.Trait,
+                    ),
+            )
+    }
+
+    /// Each marker on a declaration the item `p` of the file `file`, whose surface is `s`, keeps to its file, wearing nothing
+    /// but markers, that no collect of this package or of the marker's own gathers.
+    fn ungathered(file: AvraSourceFile, s: AvraSurface, p: SyntaxPiece) -> List<AvraSaid> {
+        [said_on(
+            AvraWearing { mark: m, kind: AvraItemKind.Statement, from: p.item.from },
+            ANNOTATIONS_UNGATHERED.said({"name": annotation_word(m) ?? ""}),
+        ) for d in statements(p.tree) if !d.annotation().is_empty() && d.decl() != null && d.decl()!.exported() == null for m in self.alone(file, s, d)]
+    }
+
+    /// The annotations of the declaration `d`, in the file `file` whose surface is `s`, where each is a marker nothing
+    /// gathers it by; none where one is anything else, or marks a member and is refused as misplaced.
+    fn alone(file: AvraSourceFile, s: AvraSurface, d: AvraStmt) -> List<AvraAnnotation> {
+        let worn = d.annotation()
+        let fns = worn.map((a) -> self.worn_fn(file, s, annotation_word(a) ?? ""))
+        if !fns.all(
+            (f) -> f != null && f!.marks() && f!.owner.name != META && f!.member_taken() == null,
+        ) { return [] }
+        if fns.any((f) -> self.gathers_word(f!) || f!.owner.gathers_word(f!)) { [] } else { worn }
+    }
+
+    /// Whether a collect of this package gathers what the marker `f` marks.
+    fn gathers_word(f: AvraWornFn) -> bool { self.listed().any((file) -> self.gathered_words(file).contains(f.word)) }
+
+    /// The word of each mark a collect of the file `file` gathers by.
+    @question
+    fn gathered_words(file: AvraSourceFile) -> List<string> {
+        [w!.substring(1, w!.length) for s in statements(self.tree(file)) for w in [s.decl()?.collect_()?.mark() ?? s.decl()?.collected_enum()?.mark()] if w != null]
+    }
+}

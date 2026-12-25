@@ -229,9 +229,7 @@ static void begun(void) {
     g_began = now_ns();
     g_frames = calloc(DEPTH, sizeof(Frame));
     atexit(reported);
-#if AVRA_CORES
     avra_cores_leave_hook(reported);
-#endif
     pthread_atfork(NULL, NULL, forked);
 }
 

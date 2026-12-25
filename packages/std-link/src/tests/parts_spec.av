@@ -1,0 +1,63 @@
+// The names an object file tells of are read from the parts that hold them: what else the file is, however long, is not.
+use @std.io.{make_dirs, removed_tree, this_process, write_bytes}
+use @std.link.link.{object_symbols}
+use @std.link.macho.{Replacement, replacing_object}
+use @std.link.octets.{FileParts, parts_held, parts_read}
+use @std.link.symbols.{ObjectSymbols}
+use @std.test.{must, same}
+use @std.text.{bytes_builder}
+
+/// How long the rest of the file is, in octets.
+const REST: int = 1048576
+
+/// An object of one replaced body, and `REST` octets nobody asks for after it.
+fn long_object() -> Bytes {
+    let like = bytes_builder(16)
+    for o in [207, 250, 237, 254, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] { like.octet(o) }
+    let object = replacing_object([Replacement { by: "_new", of: "_old" }], "_mark", like.built(0))
+    let out = bytes_builder(object.length + REST)
+    out.run(object)
+    for _i in 0..REST { out.octet(0) }
+    out.built(0)
+}
+
+fn spelled(told: ObjectSymbols?) -> string {
+    let s? = told else { return "no object" }
+    "defines ${s.defined.join(" ")}, needs ${s.needed.join(" ")}"
+}
+
+spec "an object's names read by parts" {
+    then "say what it defines and needs, and ask for none of the rest" {
+        let object = long_object()
+        let asked = Cell.new(0)
+        let told = object_symbols(
+            FileParts {
+                length: object.length,
+                part: (from, to) -> {
+                    asked.set(asked.get() + to - from)
+                    object.slice(from, to)
+                },
+            },
+        )
+        same(
+            "${spelled(told)}; few asked: ${asked.get() < 1024}",
+            "defines _mark, needs _new _old; few asked: true",
+        )
+    }
+    then "are the same of a file as of its octets held" {
+        let dir = "/tmp/avra-link-parts-${this_process()}"
+        must(make_dirs(dir))
+        let object = long_object()
+        must(write_bytes("${dir}/long.o", object))
+        let read = spelled(parts_read("${dir}/long.o", object_symbols))
+        must(removed_tree(dir))
+        same(read, spelled(object_symbols(parts_held(object))))
+    }
+    then "are none of a file that ends before what it says it holds, and of none" {
+        let cut = long_object().slice(0, 200)
+        same(
+            "${spelled(object_symbols(parts_held(cut)))}, ${spelled(parts_read("/nowhere/at/all.o", object_symbols))}",
+            "no object, no object",
+        )
+    }
+}

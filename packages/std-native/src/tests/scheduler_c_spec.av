@@ -1,0 +1,99 @@
+// THREADS STAND APART FROM THE SCHEDULER: a machine with none still builds it, and the one thread that ticks for it takes
+// no lock and allocates nothing, since a process forked beside it would hold what it held.
+use @std.c.calls.{CBody, CCall}
+use @std.engine.engine.{engine}
+use @std.test.{same}
+use tests.support.runtime_reached.{placed, runtime_bodies}
+
+/// The C that is the scheduler.
+const SCHEDULER: List<string> = ["avra_fiber.c", "avra_cores.c"]
+
+/// The C that is the thread that ticks for it.
+const TICK: string = "host/avra_tick.c"
+
+/// What that thread's C may call: its sleep, its pipe, and what starts it on the scheduler's own thread. None takes a lock
+/// another thread may hold.
+const LOCKLESS: List<string> = [
+    "nanosleep",
+    "clock_nanosleep",
+    "poll",
+    "read",
+    "write",
+    "pipe",
+    "fcntl",
+    "close",
+    "pthread_create",
+    "pthread_atfork",
+    "pthread_sigmask",
+    "sigfillset",
+    "getpid",
+]
+
+/// How the name of a fn of threads begins.
+const OF_THREADS: List<string> = ["pthread_", "thrd_"]
+
+/// Each call of a thread's fn in the bodies of `files`, by where it stands.
+fn threads_in(bodies: List<CBody>, files: List<string>) -> List<string> {
+    ["${b.file}:${c.line} ${b.name} calls ${c.name!}" for b in bodies if files.any((f) -> b.file.ends_with(f)) for c in b.calls if c.name != null && OF_THREADS.any((w) -> c.name!.starts_with(w))]
+}
+
+/// Each call of the bodies of `file` that is of no fn of its own and none it may call.
+fn locks_in(bodies: List<CBody>, file: string) -> List<string> {
+    let own = bodies.filter(it.file.ends_with(file))
+    let known = own.map(it.name).concat(LOCKLESS)
+    ["${b.name} calls ${c.name ?? "a pointer"}" for b in own for c in b.calls if c.name == null || !known.contains(c.name!)]
+}
+
+/// How many bodies of `file` were read, so a file that moved is no silence.
+fn read_of(bodies: List<CBody>, file: string) -> bool { bodies.any(it.file.ends_with(file)) }
+
+spec "the scheduler's C" {
+    ctx engine = placed()
+    then "calls no thread's fn" {
+        let bodies = runtime_bodies() catch why -> { return same(why, "") }
+        same(
+            "${SCHEDULER.all((f) -> read_of(bodies, f))} ${threads_in(bodies, SCHEDULER).join("; ")}",
+            "true ",
+        )
+    }
+    then "has a tick that takes no lock and allocates nothing" {
+        let bodies = runtime_bodies() catch why -> { return same(why, "") }
+        same("${read_of(bodies, TICK)} ${locks_in(bodies, TICK).join("; ")}", "true ")
+    }
+}
+
+spec "C that breaks it" {
+    let body = (file: string, calls: List<CCall>) -> CBody { name: "f", file: file, calls: calls }
+    then "is a scheduler that makes a thread, told where" {
+        same(
+            threads_in(
+                [
+                    body(
+                        "avra_fiber.c",
+                        [CCall { name: "pthread_create", line: 3 }, CCall { name: "poll", line: 4 }],
+                    ),
+                ],
+                SCHEDULER,
+            ).join("; "),
+            "avra_fiber.c:3 f calls pthread_create",
+        )
+    }
+    then "is a tick that allocates, or calls by a pointer" {
+        same(
+            locks_in(
+                [
+                    body(
+                        TICK,
+                        [
+                            CCall { name: "malloc", line: 3 },
+                            CCall { name: null, line: 4 },
+                            CCall { name: "f", line: 5 },
+                        ],
+                    ),
+                ],
+                TICK,
+            ).join("; "),
+            "f calls malloc; f calls a pointer",
+        )
+    }
+}

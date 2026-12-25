@@ -1,15 +1,10 @@
 // A runtime row that says it never unwinds is held to its C: a call of one is given no edge to unwind by, so one that did
 // would skip the deferred calls and the releases of the frame around it, and nothing would say so.
 use @std.c.calls.{CBody, CCall}
-use @std.engine.engine.{Engine, engine}
-use @std.engine.marks.{definitions}
-use @std.engine.store.{memory_store}
-use @std.io.{env, text_at}
+use @std.engine.engine.{engine}
 use @std.ir.{rt_sigs}
-use @std.path.{joined_path, normalized}
-use @std.c.{BuildTarget}
 use @std.test.{same}
-use runtime.{RUNTIME_C, runtime_c}
+use tests.support.runtime_reached.{CStep, coming_to, licensed_by, placed, runtime_bodies, way}
 
 /// The calls that begin an unwind.
 const BEGINS: List<string> = ["_Unwind_ForcedUnwind", "_Unwind_RaiseException"]
@@ -21,49 +16,15 @@ const LICENSED: List<string> = ["LICENSED calls.no_unwind:", "LICENSED traps.def
 /// Why each fn of `bodies` may unwind, as the call of it that does: one that begins an unwind, one through a pointer, or one of a
 /// fn that may. A call `licensed` says hands none on is none.
 fn unwinding(bodies: List<CBody>, licensed: fn(string, int) -> bool) -> Map<string, string> {
-    mut callers: Map<string, List<string>> = {}
-    mut why: Map<string, string> = {}
-    for b in bodies {
-        for c in b.calls {
-            if licensed(b.file, c.line) { continue }
-            let name = c.name ?? ""
-            if name.is_empty() || BEGINS.contains(name) {
-                if !why.has(b.name) {
-                    why.set(
-                        b.name,
-                        if name.is_empty() { "a call through a pointer, ${b.file}:${c.line}" } else { name },
-                    )
-                }
-            } else {
-                callers.set(name, (callers.get(name) ?? []).concat([b.name]))
-            }
-        }
-    }
-    mut told = why.keys()
-    while !told.is_empty() {
-        mut next: List<string> = []
-        for name in told {
-            for by in callers.get(name) ?? [] {
-                if !why.has(by) {
-                    why.set(by, name)
-                    next.push(by)
-                }
-            }
-        }
-        told = next
-    }
-    why
-}
-
-/// The way from `name` to where the unwind begins.
-fn way(name: string, why: Map<string, string>) -> string {
-    mut out = name
-    mut at = why.get(name)
-    while at != null {
-        out = "${out} -> ${at!}"
-        at = why.get(at!)
-    }
-    out
+    coming_to(
+        bodies,
+        (b, c) -> when {
+            licensed(b.file, c.line) -> CStep.Apart
+            c.name == null -> CStep.Ends("a call through a pointer, ${b.file}:${c.line}")
+            BEGINS.contains(c.name!) -> CStep.Ends(c.name!)
+            _ -> CStep.On(c.name!)
+        },
+    )
 }
 
 /// Each of the rows `never` that may unwind, by the way it does, and each that no body of `bodies` defines.
@@ -75,39 +36,10 @@ fn broken(never: List<string>, bodies: List<CBody>, licensed: fn(string, int) ->
     [if defined.contains(n) { way(n, why) } else { "${n} has no body in the runtime's C" } for n in never if why.has(n) || !defined.contains(n)]
 }
 
-/// The tree this package stands in, which a spec of it runs two directories beneath.
-fn tree() -> string { normalized("${env("PWD") ?? "."}/../..") }
-
-/// An engine the runtime is placed in.
-fn placed() -> Engine {
-    let e = Engine.opened(memory_store(), definitions())
-    e.place(RUNTIME_C, "${tree()}/runtime")
-    e
-}
-
-/// The bodies of the runtime a program links, or why clang makes nothing of one.
-fn runtime_bodies() -> Result<List<CBody>, string> {
-    mut out: List<CBody> = []
-    for u in runtime_c(BuildTarget.Host, true).units() {
-        out = out.concat(u.bodies() catch e -> { fail e.describe().message })
-    }
-    .Ok(out)
-}
-
-/// Whether the line `line` of a file of the runtime says that its call hands no unwind on.
-fn said_so(lines: Map<string, List<string>>, file: string, line: int) -> bool {
-    let said = (lines.get(file) ?? []).get(line - 1) ?? ""
-    LICENSED.any((l) -> said.contains(l))
-}
-
 /// Each row that says it never unwinds and may, by the way it does; or why clang makes nothing of the runtime.
 fn runtime_broken() -> string {
     let bodies = runtime_bodies() catch why -> { return why }
-    mut lines: Map<string, List<string>> = {}
-    for f in bodies.map(it.file).distinct() { lines.set(f, (text_at(normalized(joined_path("${tree()}/runtime", f))) ?? "").split("\n")) }
-    broken([s.name for s in rt_sigs() if s.never], bodies, (f, l) -> said_so(lines, f, l)).join(
-        "\n",
-    )
+    broken([s.name for s in rt_sigs() if s.never], bodies, licensed_by(bodies, LICENSED)).join("\n")
 }
 
 fn called(name: string, calls: List<CCall>) -> CBody { CBody { name: name, file: "a.c", calls: calls } }

@@ -12,12 +12,14 @@ use avra.{
     parse_avra_rule_id_primary,
     parse_avra_rule_id_step,
 }
+use answered.{AvraTypedFile as AnsweredFile, value_leaves}
 use called.{AvraTypedFile as CalledFile}
 use features.closures.voices.{
     nameless_seats,
     no_fn,
     past_seats,
     seated_twice,
+    seats_unhanded,
     unfilled_seat,
     unfit_argument,
     unnamed_seat,
@@ -27,7 +29,11 @@ use items.{AvraVoice, avra_shown}
 use laws.{AvraFault}
 use layouts.{avra_defaulted, avra_seats, seat_word}
 use lowers.{enclosing}
+use places_written.{AvraTypedFile as PlacedFile}
 use types.{AvraTypedFile}
+
+/// A fn of `takes` seats, handed `given` where it stands.
+type AvraShort = { given: int, takes: int }
 
 /// What the clash `m` is said as, where the arguments of a call that names a seat go to no seats of what it calls; none for
 /// any other clash.
@@ -39,6 +45,7 @@ fn misplaced_said(m: SyntaxMismatch) -> AvraVoice? {
         .Twice(name) -> seated_twice(name),
         .Past(given, takes) -> past_seats(given, takes),
         .Unfilled(names, at, t) -> unfilled_seat(seat_word(names, at), t),
+        .Unhanded(_given, _takes) -> null,
     }
 }
 
@@ -48,12 +55,12 @@ fn misplaced_said(m: SyntaxMismatch) -> AvraVoice? {
 export fn called_said(t: AvraTypedFile, m: SyntaxMiss) -> AvraFault? {
     let strayed = misplaced_said(m.mismatch)
     if strayed != null { return AvraFault { at: m.at, voice: strayed! } }
-    let callee? = t.callee_of(m.at) else { return t.literal_said(m) }
+    let callee? = t.callee_of(m.at) else { return t.unhanded_at(m.at, m.mismatch) ?? t.literal_said(m) }
     let own = t.typed.type_at(callee)
     let f = t.seen.laying().seen(own)
     let head? = f.head() else { return null }
     if head == FN {
-        let missed? = t.seats_missed(m.at, avra_seats(f)) else { return t.argument_said(m.at, callee, m.mismatch) }
+        let missed? = t.seats_missed(m.at, avra_seats(f)) else { return t.argument_said(m.at, callee, m.mismatch) ?? t.unhanded_at(m.at, m.mismatch) }
         return AvraFault { at: m.at, voice: missed }
     }
     if head == NULLABLE { null } else { AvraFault { at: m.at, voice: no_fn(avra_shown(own)) } }
@@ -77,7 +84,45 @@ impl AvraTypedFile {
     fn argument_said(e: int, callee: int, m: SyntaxMismatch) -> AvraFault? {
         let u? = m.unseated else { return null }
         let at? = self.argument_at(e, u.given) else { return null }
-        if m.writes { AvraFault { at: at, voice: unwritable_seat(u.value, u.takes) } } else { self.unfit_at(at, e, callee, u) }
+        if m.writes { return AvraFault { at: at, voice: unwritable_seat(u.value, u.takes) } }
+        self.unhanded_at(at, m) ?? self.unfit_at(at, e, callee, u)
+    }
+
+    /// The clash `m` of the value at `v`, said at the fn it reads by name, whose seats are more than it is handed there; none
+    /// of any other value, a lambda among them, whose own seats are written where it stands.
+    fn unhanded_at(v: int, m: SyntaxMismatch) -> AvraFault? {
+        let why? = m.misplaced else { return null }
+        let short? = match why {
+            .Unhanded(given, takes) -> AvraShort { given: given, takes: takes },
+            _ -> null,
+        } else { return null }
+        let named? = self.fn_named(v, short.takes) else { return null }
+        AvraFault { at: named, voice: seats_unhanded(self.meant.tree.text_of(named), short.given, short.takes) }
+    }
+
+    /// The fn of `takes` seats the value at `v` is, read by name: an argument's value, a fn's or a block's answer, or `v`.
+    fn fn_named(v: int, takes: int) -> int? {
+        let tree = self.meant.tree
+        let made = when {
+            tree.rule_of(v) == parse_avra_rule_id_argument -> AvraArgument { tree: tree, at: v }
+                .expr()?.at
+            self.is_fn(v) -> tree.nodes_in(v).last()
+            _ -> v
+        }
+        let from? = made else { return null }
+        value_leaves(tree, from).find(
+            (n) -> self.read_by_name(n) && avra_seats(self.typed.type_at(n)).length == takes,
+        )
+    }
+
+    /// Whether the value at `v` is a name read, or a member read and not called.
+    fn read_by_name(v: int) -> bool {
+        if self.name_read(v) != null { return true }
+        let tree = self.meant.tree
+        let inner? = tree.lone_node(v) ?? tree.nodes_in(v).last() else { return false }
+        if tree.rule_of(inner) != parse_avra_rule_id_step { return tree.lone_node(v) != null && self.read_by_name(inner) }
+        let step = AvraStep { tree: tree, at: inner }
+        step.named() != null && step.asked() == null
     }
 
     /// The clash `m` of a literal that is an argument of a call, whole: said by the seat it fills, which gave it the type it
