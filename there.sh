@@ -888,10 +888,12 @@ trunk_ready() { # <commit> <avra3>
   emptied "$w"; return $s
 }
 # What was last sent for <commit> and left without a name given it, or what was sent by <word>, however much was sent since, whose compiler
-# has to be <sha256>'s: `named`. It fails, and names nothing, where none was, or where the pool holds a part of it or of what it stands on no more.
+# has to be <sha256>'s: `named`, and so where the pool tells of it as that already, since whoever asks gives one runner up and asks the next.
+# It fails, and names nothing, where none was, or where the pool holds a part of it or of what it stands on no more.
 trunk_name() { # <commit> [<word> <sha256>]
   local n w s=1; pool_there || { echo "trunk-name $1: this runner's boot holds no pool" >&2; return 1; }
   n=$(pool_names | cut -d' ' -f2 | grep "^trunk-$1[.]${2:-[0-9]*-[0-9]*}[.]told\$" | sort -t. -k2,2n | tail -n 1)
+  if [ -z "$n" ]; then w=$(packs_told "$1" | head -n 1 | cut -d' ' -f4); if [ -n "$w" ] && { [ -z "${2:-}" ] || [ "$w" = "${3:-}" ]; }; then echo named; return 0; fi; fi
   [ -n "$n" ] || { echo "trunk-name $1: nothing was sent for it that waits for a name" >&2; return 1; }
   mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/name.XXXXXX"); pool_down "$n" > "$w/told"
   if [ ! -s "$w/told" ] || ! sed 1d "$w/told" | packs_stand; then echo "trunk-name $1: a part of it is gone from the pool" >&2
