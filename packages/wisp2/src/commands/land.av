@@ -10,7 +10,7 @@
 //! begun, which holds nothing (`commands/backup.av`), and the table of what landed, every edit timed beside the trunk's before
 //! it, which holds the next landing a table measures (`commands/land_debt.av`), as does a file that was green and is looked at again
 //! (`commands/land_looks.av`).
-use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.cli.{CliResult, Runnable, arg, argv, command, flag, option}
 use @std.io.{env, exists, is_file, make_dirs, text_at}
 use @std.path.{dir_of, joined_path}
 use @std.process.{Exit, Streams, cmd, inherited, this_program}
@@ -20,7 +20,8 @@ use commands.affected.{owed_since}
 use commands.backup.{backup_begun, last_backup}
 use commands.children.{bounded}
 use commands.land_ahead.{row_asked}
-use commands.land_apart.{apart_named, discard_scratch, ended_told, outlived, ran_apart, runs_ended}
+use commands.land_client.{by_trunk_client}
+use commands.land_apart.{apart_named, ended_told, ran_apart, runs_ended}
 use commands.land_debt.{
     LANDS,
     LandDebt,
@@ -73,7 +74,8 @@ use commands.land_proof.{
     proof_line,
 }
 use commands.land_put.{named_first, owed_first, proof_known, proven_put, put_here, put_of_last}
-use commands.land_said.{LandClock, measured_aside, said_kept, said_told, verdict_said}
+use commands.land_row.{row_over}
+use commands.land_said.{LandClock, verdict_said}
 use commands.land_seed.{seed_owed, seed_told, seed_tried}
 use commands.land_table.{
     TABLE_MOST_S,
@@ -122,16 +124,6 @@ use runs.commit.{WispCommit, WispTree}
 use runs.unkept.{added_or_told}
 use runs.verdict.{SpecRun, counted}
 
-/// One READY branch: the name it is called by, and the commit it stands at.
-export type ReadyRef = { label: string, tip: string }
-
-/// What became of one READY branch in the composition.
-export enum Compose {
-    Applied(commits: int)
-    Nothing
-    Conflict(files: List<string>, why: string)
-}
-
 /// What a git command came to, both streams kept.
 type GitOut = { ok: bool, out: string, err: string }
 
@@ -139,6 +131,8 @@ type LandCmd = {}
 
 impl Runnable for LandCmd {
     fn run(args: CliResult) -> int {
+        let handed = by_trunk_client(main_checkout() catch "", argv())
+        if handed != null { return handed! }
         if args.has_flag("row") {
             return match land_row(args) {
                 .Ok(said) -> {
@@ -398,28 +392,19 @@ fn started(task: string, words: List<string>, runners: int, cap: int, dry: bool)
             .Err(_) -> { fail "ready `${r.label}`: no commit at `${r.tip}`" },
         }
     }
-    let home = env("HOME") ?? "."
-    let land_home = joined_path(joined_path(home, ".avra"), "land")
-    let _ = make_dirs(land_home) catch { fail "${land_home} could not be made" }
-    let at = joined_path(land_home, "${task}-${now_ns()}")
     let clock = LandClock {}
-    let _ = git_told(["worktree", "add", "-q", "--detach", at, base])?
-    clock.ended("its tree laid out")
     let began = wall_secs()
-    let ended = land_composed(tree, at, task, base, readies, runners, cap, dry, clock)
+    let ended = land_composed(tree, task, base, readies, runners, cap, dry, clock)
     println("    ${clock.told()}")
-    if ended is .Err { let_go(tree, at) }
     println(
         "    ${locks_told(git_told(["rev-parse", "--path-format=absolute", "--git-common-dir"])?, began)}",
     )
     ended
 }
 
-/// The composed tree at `at`: its branches applied, its tables and trunk clash judged, and its proof run before the
-/// trunk moves. A refusal leaves the tree for the caller to discard.
+/// The branches laid together, their tables and trunk clash judged, and what they come to proven before the trunk moves.
 fn land_composed(
     tree: string,
-    at: string,
     task: string,
     base: string,
     readies: List<ReadyRef>,
@@ -434,12 +419,14 @@ fn land_composed(
     let unlooked = if dry { "" } else { unlooked_told(looks_at(main).standing(.Owed), () -> looks_begun(tree, task)) }
     for said in [unlooked, if dry { "" } else { seed_told(main) }] { if !said.is_empty() { println("    ${said}") } }
     mut conflicts: List<string> = []
+    mut tip = base
     mut applied: int = 0
     mut touched: int = 0
     for r in readies {
-        match compose_one(at, base, r) {
-            .Ok(.Applied(n)) -> {
+        match compose_one(tree, base, tip, r) {
+            .Ok(.Applied(n, next)) -> {
                 println("    ✓ ${r.label}  ${n} commit(s)")
+                tip = next
                 applied = applied + n
                 touched = touched + 1
             },
@@ -456,58 +443,32 @@ fn land_composed(
         fail "branch conflict(s):\n    ${conflicts.join("\n    ")}\nthe trunk is unchanged"
     }
     if applied == 0 {
-        discard_scratch(tree, at)
         return .Ok(
             "nothing to land: no READY branch has a commit off ${short(base)}; the trunk is unchanged",
         )
     }
     clock.ended("its branches laid")
-    let growth = growth_held(at, base, "HEAD")?
+    let growth = growth_held(tree, base, tip)?
     if !growth.is_empty() { println("    ${growth}") }
-    let owed = owed_growth(owed_at(at, base)?, owed_at(at, "HEAD")?)
+    let owed = owed_growth(owed_at(tree, base)?, owed_at(tree, tip)?)
     if !owed.is_empty() {
         fail "the batch owes more than the trunk, and what is owed only shrinks:\n    ${owed.join("\n    ")}\nthe trunk is unchanged"
     }
-    let tip = git_trim_at(at, ["rev-parse", "HEAD"])?
-    red_looks(main, at, base, tip)?
+    red_looks(main, tree, base, tip)?
     let last = last_judged(tree)
     let lines = causes_with(tree, last, base, tip)?
     let debt = debt_of(tree, last, base, tip, lines)?
     if debt is .Unmade { println("    ${table_begun(tree, task)}") }
-    let clash = land_clash(tree, at, base, tip)?
+    let clash = land_clash(tree, base, tip)?
     if !clash.is_empty() {
         fail "the trunk checkout has tracked changes to files this landing touches: ${clash.join(", ")}; the trunk is unchanged"
     }
     clock.ended("held to what it may not grow or owe")
-    let child = cmd(
-        this_program(),
-        [
-            "land",
-            "--row",
-            "--now",
-            task,
-            "--base",
-            base,
-            "--runners",
-            "${runners}",
-            "--cap",
-            "${cap / 60000}",
-        ]
-            .concat(if dry { ["--dry"] } else { [] }),
-    ) with { cwd: at, env: inherited().with_var("PWD", at), streams: Streams.Inherited }
-    let watching = spawn outlived(at, this_program().path)
-    let outcome = match bounded(child) {
-        .Ok(o) -> o,
-        .Err(e) -> { fail "could not start the proof: ${e.describe().message}" },
-    }
-    watching.cancel()
+    let asked = ["--runners", "${runners}", "--cap", "${cap / 60000}"].concat(
+        if dry { ["--dry"] } else { [] },
+    )
+    let off = row_over(tree, task, WispCommit(base), WispCommit(tip), asked)?
     clock.ended("its row")
-    let scratch = RemoteLane.at(at) catch null
-    // however it ended, by itself or by a signal, no runner is left with a run of it
-    if scratch != null && !(outcome.exit is .Clean) { println("    ${runs_ended(scratch!)}") }
-    if scratch != null { scratch!.forgotten() }
-    let unproven = unproven_told(outcome.exit, base)
-    if !unproven.is_empty() { fail unproven }
     // the last landing's table was still owed as this one began, and by now this one's proof says whether it moves a compiler
     if debt is .Unmade && debt_of(tree, last, base, tip, lines)? is .Unmade {
         match table_of_last(false) {
@@ -517,82 +478,36 @@ fn land_composed(
         if debt_of(tree, last, base, tip, lines)? is .Unmade { fail "the last landing, ${last!.told()}, has no table, so nobody knows what it cost; the trunk stays at ${short(base)}" }
     }
     // one may have come out red meanwhile
-    red_looks(main, at, base, tip)?
+    red_looks(main, tree, base, tip)?
     if dry {
-        let_go(tree, at)
         return .Ok(
             "DRY: all of it held, and nothing moved: ${TRUNK} stays at ${short(base)}, where ${short(tip)} would have landed (${applied} commit(s) from ${touched} READY branch(es))",
         )
     }
     let files = WispCommit(tip).tree()?
-    let messages = git_trim_at(at, ["log", "--format=%B", "${base}..${tip}"])?
+    let messages = git_trim_at(tree, ["log", "--format=%B", "${base}..${tip}"])?
     println("    ${named_first(main, files, WispCommit(tip))}")
     let moved = git_at(tree, moving_words(task, tip, base))?
     if !moved.ok { fail unmoved_told(base, git_trim_at(tree, ["rev-parse", TRUNK]) catch "", moved.err) }
     clock.ended("the trunk moved")
     let refreshed = git_at(tree, ["read-tree", "-m", "-u", base, tip])?
     println("    ${backup_begun(tree)}\n    ${table_begun(tree, task)}")
-    looks_said(main, looks_at(main).landed(files, messages, put_off_in(at)))
+    looks_said(main, looks_at(main).landed(files, messages, off))
     if !looks_at(main).standing(.Owed).is_empty() || seed_owed(main) { println("    ${looks_begun(tree, task)}") }
-    measured_aside(at)
     if !refreshed.ok {
         fail "landed ${short(base)}..${short(tip)} on ${TRUNK}, but the working tree could not be refreshed: ${refreshed.err.trim()}"
     }
     .Ok(
-        "landed ${task} on ${TRUNK}: ${short(base)}..${short(tip)} (${applied} commit(s) from ${touched} READY branch(es); scratch tree: ${at})",
+        "landed ${task} on ${TRUNK}: ${short(base)}..${short(tip)} (${applied} commit(s) from ${touched} READY branch(es))",
     )
-}
-
-/// Why the proof that ended by `exit` moves no trunk, which stays at `base`; empty where it held. Status 1 is a refusal, told by the
-/// proof itself; any other end is no verdict.
-export fn unproven_told(exit: Exit, base: string) -> string {
-    match exit {
-        .Clean -> "",
-        .Code(1) -> "the proof refused; the trunk stays at ${short(base)}",
-        .Code(_) or .Signal(_, _) -> "THE PROOF CAME TO NO VERDICT: ${ended_told(exit)}; nothing is judged by it, and the trunk stays at ${short(base)}",
-    }
-}
-
-/// The scratch worktree at `at` deleted once what its packages said is kept, and where that is told.
-fn let_go(tree: string, at: string) {
-    let said = said_told(said_kept(at))
-    if !said.is_empty() { println("    ${said}") }
-    discard_scratch(tree, at)
 }
 
 /// The tracked files changed in the checkout at `tree` against `base` that the landing from `base` to `tip` also
 /// changes. Untracked files and tracked files the landing leaves are not a clash.
-export fn land_clash(tree: string, at: string, base: string, tip: string) -> Result<
-    List<string>,
-    string,
-> {
+export fn land_clash(tree: string, base: string, tip: string) -> Result<List<string>, string> {
     let mine = lines_of(git_trim_at(tree, ["diff", "--name-only", "--no-renames", base])?)
-    let landing = lines_of(git_trim_at(at, ["diff", "--name-only", "--no-renames", base, tip])?)
+    let landing = lines_of(git_trim_at(tree, ["diff", "--name-only", "--no-renames", base, tip])?)
     .Ok([f for f in mine if landing.contains(f)])
-}
-
-/// The commits of `ready` since its merge-base with `base`, picked onto the tree at `at`; a conflict leaves the tree at
-/// its place before the branch and says what did not apply.
-export fn compose_one(at: string, base: string, ready: ReadyRef) -> Result<Compose, string> {
-    let mb = git_trim_at(at, ["merge-base", base, ready.tip])?
-    let listed = git_trim_at(at, ["rev-list", "--reverse", "${mb}..${ready.tip}"])?
-    let commits = listed.split("\n").filter(!it.is_empty())
-    if commits.is_empty() { return .Ok(Compose.Nothing) }
-    let picked = git_at(at, ["cherry-pick", "--ff", "${mb}..${ready.tip}"])?
-    if picked.ok { return .Ok(Compose.Applied(commits.length)) }
-    let files = lines_of(git_said_at(at, ["diff", "--name-only", "--diff-filter=U"]))
-    let why = lines_of(picked.err).first() ?? "did not apply"
-    let _ = git_at(at, ["cherry-pick", "--abort"])?
-    .Ok(Compose.Conflict(files, why))
-}
-
-/// How a conflicting branch is named to the lead: the branch, and the files or git's first word of why.
-export fn conflict_words(ready: ReadyRef, files: List<string>, why: string) -> string {
-    if !files.is_empty() {
-        "${ready.label}: conflict in ${files.join(", ")}"
-    } else {
-        "${ready.label}: ${why}"
-    }
 }
 
 /// Why the trunk, which stood at `base`, is not the landing's: another landed meanwhile, so it stands at `now`, or git did not
@@ -642,10 +557,10 @@ export fn moving_words(task: string, tip: string, base: string) -> List<string> 
     ["update-ref", "-m", "${LANDS} ${task}", "refs/heads/${TRUNK}", tip, base]
 }
 
-/// A refusal that names each file red on the trunk as it was looked at again, but one that the landing from `base` to `tip`, composed
-/// at `at`, mends or says why of.
-fn red_looks(main: string, at: string, base: string, tip: string) -> Result<bool, string> {
-    let messages = git_trim_at(at, ["log", "--format=%B", "${base}..${tip}"])?
+/// A refusal that names each file red on the trunk as it was looked at again, but one that the landing from `base` to `tip` in the
+/// repository at `tree` mends or says why of.
+fn red_looks(main: string, tree: string, base: string, tip: string) -> Result<bool, string> {
+    let messages = git_trim_at(tree, ["log", "--format=%B", "${base}..${tip}"])?
     let why = looks_refusal(looks_at(main).refused(WispCommit(tip).tree()?, messages))
     if !why.is_empty() { fail "${why}\nthe trunk is unchanged" }
     .Ok(true)
@@ -747,11 +662,7 @@ fn land_row(args: CliResult) -> Result<string, string> {
         TABLE_MOST_S,
     )?
     let held = row_kept(main, ".", tree, beside)
-    if held != null {
-        return .Ok(
-            "HELD BEFORE, whole, by the row of these very files beside the same trunk, so nothing is run or proven again: ${held!}",
-        )
-    }
+    if held != null { return .Ok(held!.told()) }
     let cap = cap_ms(args.option("cap"))?
     let budget = runner_budget(args.option("runners"))?
     // a line written wrong is known before anything runs

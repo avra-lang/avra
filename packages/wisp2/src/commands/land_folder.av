@@ -1,0 +1,73 @@
+//! THE FOLDER A ROW RUNS IN, where one must: a checkout of the commit it proves, made where this machine has room for it, and gone with
+//! what made it.
+use @std.io.{exists, make_dirs}
+use @std.path.{dir_of}
+use @std.text.{parse_int}
+use @std.time.{secs, sleep}
+use commands.steps.{git_told_over, printed, run_of}
+use runs.commit.{WispCommit}
+
+/// How much stays free beside a folder, in megabytes: what this machine swaps out grows by as much at a time.
+const BESIDE_MB = 1000
+
+/// How often a folder is asked for while another git holds a lock it needs.
+const LOCK_TRIES = 10
+
+/// A checkout of `commit` of the repository at `tree` made at `at`, where there is room for it.
+export fn folder_made(tree: string, at: string, commit: WispCommit) -> Result<string, string> {
+    let _ = make_dirs(dir_of(at)) catch { fail "${dir_of(at)} could not be made" }
+    let short = room_short(files_mb(tree, commit)?, free_mb(dir_of(at))?)
+    if !short.is_empty() { fail short }
+    checkout_at(tree, at, commit)
+}
+
+/// The same, room or none: a git that meets another's lock is asked again.
+export fn checkout_at(tree: string, at: string, commit: WispCommit) -> Result<string, string> {
+    mut why = ""
+    for _n in 0..LOCK_TRIES {
+        why = match git_told_over(tree, ["worktree", "add", "-q", "--detach", at, commit.of]) {
+            .Ok(_) -> { return .Ok(at) },
+            .Err(said) -> said,
+        }
+        if !is_locked(why) { fail why }
+        folder_gone(tree, at)
+        sleep(secs(1))
+    }
+    fail why
+}
+
+/// Whether git says in `why` that another holds a lock.
+export fn is_locked(why: string) -> bool { why.contains(".lock") && why.contains("File exists") }
+
+/// What is missing for a folder of `needs` megabytes where `free` are left; empty where nothing is.
+export fn room_short(needs: int, free: int) -> string {
+    let missing = needs + BESIDE_MB - free
+    if missing <= 0 { return "" }
+    "this machine has ${free} MB free, and a row takes a folder of ${needs} MB with ${BESIDE_MB} MB left beside it: ${missing} MB more are needed, and nothing was begun"
+}
+
+/// How many megabytes the files of `commit` hold.
+fn files_mb(tree: string, commit: WispCommit) -> Result<int, string> {
+    let said = printed(
+        run_of("git", ["-C", tree, "ls-tree", "-r", "--format=%(objectsize)", commit.of])?,
+    )?
+    .Ok((said.split("\n").map(parse_int(it) ?? 0).sum() ?? 0) / 1000000 + 1)
+}
+
+/// How many megabytes are free where `at` stands.
+fn free_mb(at: string) -> Result<int, string> {
+    let words = (printed(run_of("df", ["-Pm", at])?)?).trim().split("\n").last()!
+        .split(" ")
+        .filter(!it.is_empty())
+    let free? = parse_int(words.get(3) ?? "") else { fail "df does not say how much is free at ${at}" }
+    .Ok(free)
+}
+
+/// The checkout at `at` of the repository at `tree` gone, with all that stands in it.
+export fn folder_gone(tree: string, at: string) {
+    if !exists(at) { return }
+    let _ = git_told_over(tree, ["worktree", "remove", "--force", at]) catch why -> {
+        println("    !! ${at} STAYS: ${why}")
+        ""
+    }
+}

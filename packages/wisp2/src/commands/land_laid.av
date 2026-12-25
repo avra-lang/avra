@@ -1,0 +1,114 @@
+//! A LANDING'S BRANCHES LAID TOGETHER IN GIT'S OWN STORE: each commit is made again on the one before it by git's merge of three
+//! trees, so nothing is written out and no checkout stands for it. One that stands on the commit before it already is taken as it is.
+use @std.process.{Command, Outcome}
+use commands.children.{bounded}
+use commands.steps.{git_told_over, printed, run_of}
+use runs.commit.{WispCommit}
+
+/// One READY branch: the name it is called by, and the commit it stands at.
+export type ReadyRef = { label: string, tip: string }
+
+/// What became of one READY branch laid on what stands: the commit that then stands, where its commits apply.
+export enum Compose {
+    Applied(commits: int, tip: string)
+    Nothing
+    Conflict(files: List<string>, why: string)
+}
+
+/// The commits of `ready` since its merge-base with `base` laid on the commit `onto` of the repository at `at`; where one does not
+/// apply, what did not.
+export fn compose_one(at: string, base: string, onto: string, ready: ReadyRef) -> Result<
+    Compose,
+    string,
+> {
+    let from = git_told_over(at, ["merge-base", base, ready.tip])?
+    let commits = (git_told_over(at, ["rev-list", "--reverse", "${from}..${ready.tip}"])?)
+        .split("\n")
+        .filter(!it.is_empty())
+    if commits.is_empty() { return .Ok(Compose.Nothing) }
+    mut tip = onto
+    for c in commits {
+        match laid_on(at, tip, c)? {
+            .Applied(_, next) -> { tip = next },
+            rest -> { return .Ok(rest) },
+        }
+    }
+    .Ok(Compose.Applied(commits.length, tip))
+}
+
+/// `commit` laid on `onto`.
+fn laid_on(at: string, onto: string, commit: string) -> Result<Compose, string> {
+    let parents = (git_told_over(at, ["rev-list", "--parents", "-n", "1", commit])?)
+        .split(" ")
+        .drop(1)
+    if parents == [onto] { return .Ok(Compose.Applied(1, commit)) }
+    if parents.length != 1 {
+        return .Ok(
+            Compose.Conflict(
+                [],
+                "${WispCommit(commit).short()} has ${parents.length} parents, and only a commit with one is laid again",
+            ),
+        )
+    }
+    let merged = merge_of(at, parents[0], onto, commit)?
+    let lines = merged.out.stdout.trim().split("\n")
+    if !(merged.exit is .Clean) {
+        let files = lines.drop(1).filter(!it.is_empty())
+        // git says nothing of files where it could not merge at all
+        if files.is_empty() { fail "git merge-tree: ${merged.out.stderr.trim()}" }
+        return .Ok(Compose.Conflict(files, "${WispCommit(commit).short()} did not apply"))
+    }
+    let tree = lines[0]
+    let changes = (c: string) -> git_told_over(at, ["rev-parse", "${c}^{tree}"])
+    if tree == changes(onto)? && changes(commit)? != changes(parents[0])? {
+        return .Ok(
+            Compose.Conflict(
+                [],
+                "${WispCommit(commit).short()} changes nothing here: what it does stands already",
+            ),
+        )
+    }
+    .Ok(Compose.Applied(1, (printed(made_again(at, onto, commit, tree)?)?).trim()))
+}
+
+/// The tree of `commit`, which stands on `parent`, merged onto `onto`: its name, and the files that clash, a line each.
+fn merge_of(at: string, parent: string, onto: string, commit: string) -> Result<Outcome, string> {
+    let asked = run_of(
+        "git",
+        [
+            "-C",
+            at,
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "--merge-base=${parent}",
+            onto,
+            commit,
+        ],
+    )?
+    match bounded(asked) { .Ok(o) -> .Ok(o), .Err(e) -> .Err(e.describe().message) }
+}
+
+/// The making of a commit of `tree` on `onto` that says what `commit` says, by whoever wrote that and when.
+fn made_again(at: string, onto: string, commit: string, tree: string) -> Result<Command, string> {
+    let wrote = (git_told_over(at, ["log", "-1", "--format=%an%n%ae%n%ad", "--date=raw", commit])?)
+        .split("\n")
+    let said = printed(run_of("git", ["-C", at, "log", "-1", "--format=%B", commit])?)?
+    let asked = run_of("git", ["-C", at, "commit-tree", "-p", onto, "-F", "-", tree])?
+    let env = asked
+        .env
+        .with_var("GIT_AUTHOR_NAME", wrote[0])
+        .with_var("GIT_AUTHOR_EMAIL", wrote[1])
+        .with_var("GIT_AUTHOR_DATE", wrote[2])
+    .Ok(asked with { env: env, stdin: .Text("${said.trim()}\n") })
+}
+
+/// How a conflicting branch is named to the lead: the branch, and the files or git's first word of why.
+export fn conflict_words(ready: ReadyRef, files: List<string>, why: string) -> string {
+    if !files.is_empty() {
+        "${ready.label}: conflict in ${files.join(", ")}"
+    } else {
+        "${ready.label}: ${why}"
+    }
+}

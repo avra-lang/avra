@@ -1,0 +1,45 @@
+// A landing begun by its path is run by the client of the trunk's own shim, and ends with who asked for it.
+use @std.io.{exists, read_text}
+use @std.process.{cmd, tool_at}
+use @std.test.{awaited, case_dir, must, same, write_file}
+use commands.land_client.{HANDED, by_trunk_client, client_ready}
+
+/// A checkout whose shim says in `said` what it was asked, and ends by `status`.
+fn checkout_ending(status: int) -> string {
+    let at = case_dir()
+    write_file("${at}/wisp2", "echo \"\$*\" >> ${at}/said; exit ${status}\n")
+    at
+}
+
+spec "a landing begun by its path" {
+    then "is run by the trunk's client, with its words, and ends as that did" {
+        let at = checkout_ending(3)
+        let ended = by_trunk_client(at, ["land", "avra-1", "a b"], "")
+        same("${ended ?? 0 - 1}: ${read_text("${at}/said") catch "?"}", "3: land avra-1 a b\n")
+    }
+    then "goes on by itself where a shim began it, or the main checkout has none" {
+        let at = checkout_ending(3)
+        by_trunk_client(at, ["land"], "12 /a") == null &&
+            by_trunk_client("${at}/none", ["land"], "") == null &&
+            !exists("${at}/said")
+    }
+    then "takes what it handed on with it where it is killed" {
+        let at = case_dir()
+        write_file(
+            "${at}/wisp2",
+            "trap 'echo ended > ${at}/said; exit 1' TERM; while :; do sleep 0.1; done\n",
+        )
+        let asked = "sh -c \"\$0\" \"\$1\" > /dev/null 2>&1 & sleep 0.5"
+        let _ = must(cmd(tool_at("sh", "/bin/sh"), ["-c", asked, HANDED, "${at}/wisp2"]).outcome())
+        awaited(() -> exists("${at}/said"))
+    }
+}
+
+spec "the client of the next landing" {
+    then "is had by the shim of the checkout once one has landed, and why not is said" {
+        client_ready(checkout_ending(0)).is_empty() &&
+            client_ready(checkout_ending(2)).starts_with(
+                "the next landing has its client made first: ",
+            )
+    }
+}
