@@ -225,89 +225,19 @@ impl EmitIndex {
     }
 }
 
-/// WHICH BODIES A MODULE DEFINES: every one; one file's; the PROGRAM's — what
-/// no file owns (an instantiation, a wrapper several files ask for) and the
-/// entry — or one BUCKET of that: the program's bodies whose name falls in bucket
-/// `i` of `of` (a power of two), bucket 0 carrying the entry; or none, laying out
-/// the frames of the file at `at` of the program's; or exactly the bodies at `positions` of
-/// `l.fns`, with the entry where `entry`. Exactly one module of a program defines the entry.
-export enum Owned {
-    Whole
-    File(home: string)
-    Program
-    Bucket(i: int, of: int, root: int)
-    Frames(at: int, apart: bool)
-    At(positions: List<int>, entry: bool)
-}
-
-impl Owned {
-    /// Where in `l.fns` the bodies this module defines stand, in program order: the index's answer
-    /// to what `defines` asks of every body.
-    fn defined_at(l: Lowered, ix: EmitIndex) -> List<int> {
-        match self {
-            .Whole -> [i for i in 0..l.fns.length],
-            .File(home) -> ix.homed.get(home) ?? [],
-            .Program -> ix.homeless,
-            .Bucket(i, of, _) -> ix.bucket_positions(l, i, of),
-            .Frames(_, _) -> [],
-            .At(positions, _) -> positions,
-        }
-    }
-
-    fn carries_entry() -> bool {
-        match self {
-            .Whole or .Program -> true,
-            .File(_) or .Frames(_, _) -> false,
-            .Bucket(i, _, root) -> i == root,
-            .At(_, entry) -> entry,
-        }
-    }
-
-    /// Whether the module lays out every static it's handed, each for the other modules to read: a
-    /// file's frames, read by the modules of the bodies they frame.
-    fn shares_statics() -> bool { self is .Frames }
-
-    /// Whether `st`, laid out by this module, is the other modules' to read. A bucket of a whole program lays what its own
-    /// bodies read, so it offers none.
-    fn shares(st: Static) -> bool {
-        match self {
-            .Frames(_, _) -> true,
-            .Bucket(_, _, _) -> false,
-            .Whole or .File(_) or .Program or .At(_, _) -> st.laid_by != null,
-        }
-    }
-}
-
-/// The bucket of `of` a program body falls in: its home's, else its name's — except a body whose
-/// code reads the whole program, which falls in the last.
-export fn program_bucket(b: Body, of: int) -> int {
-    when {
-        b.program_wide -> of - 1
-        b.apart != null -> of + b.apart!
-        _ -> symbol_bucket(b.home ?? b.name, of)
-    }
-}
-
-/// How many buckets past a program's own hold the bodies it keeps apart (`Body.apart`).
-export const APART: int = 1024
-
-/// The bucket of `of` the home `home` falls in, by its hash alone: one home's bucket moves with no
-/// other's. The last is the program-wide bodies'.
-export fn symbol_bucket(home: string, of: int) -> int { (text_fold(home) & 9223372036854775807) % (of - 1) }
-
-export fn home_of(b: Body) -> string? { b.home }
-
 /// What these bodies NAME, and their own names with it: a module declares a
 /// body it owns as much as one it only calls. A STATIC this module lays out
 /// names too — a capture-free closure's `Slot.Code` is a body reference as
-/// real as an instruction's, just not one an `Ins` scan would ever see.
-fn refs_of(bodies: List<Body>, statics: List<Static>, ix: EmitIndex) -> Refs {
+/// real as an instruction's, just not one an `Ins` scan would ever see. `laid` is what
+/// it lays that none of them need read.
+fn refs_of(bodies: List<Body>, statics: List<Static>, ix: EmitIndex, laid: List<string> = []) -> Refs {
     mut r = Refs { whole: false, bodies: {}, hosted: {}, statics: {} }
     // SETS, NOT LISTS: a symbol is NAMED once however many instructions name it, and
     // `carries` asks membership per body, per static and per runtime row. The lists this
     // replaces held one entry per REFERENCING INSTRUCTION and were SCANNED linearly for
     // each of them — the repeated-whole-program-scan shape, one `contains` at a time.
     for bd in bodies { r.bodies.set(bd.name, true) }
+    for n in laid { r.statics.set(n, true) }
     for bd in bodies {
         for i in bd.ins {
             let body = body_symbol(i)
@@ -613,7 +543,7 @@ fn emit_mode(
         .concat(carried_in)
         .concat(if which.carries_entry() { [l.entry] } else { [] })
     let wasm = target.wasm()
-    let refs: Refs = if which is .Whole || which.shares_statics() { every_name() } else { refs_of(scanned, l.statics, ix) }
+    let refs: Refs = if which is .Whole || which.shares_statics() { every_name() } else { refs_of(scanned, l.statics, ix, which.laid_for_others(l.statics)) }
     mut mine: Map<string, bool> = {}
     for bd in own {
         if mine.has(bd.name) { return miscompiled(bd.name, NAMED_TWICE) }
@@ -622,7 +552,7 @@ fn emit_mode(
     declare_externs(lc, m, if refs.whole { l.externs } else { named_rows(l.externs, refs) }, refs, ix.hosted, wasm)
     let named_at = if refs.whole { [i for i in 0..l.fns.length] } else { ix.named_positions(refs.bodies.keys()) }
     for p in named_at { declare_user(lc, m, l.fns[p]) }
-    let carried = if refs.whole { l.statics } else { [l.statics[p] for p in ix.static_positions(refs.statics.keys())] }
+    let carried = if refs.whole { l.statics } else { [if which.lays(st) { st } else { st.by_name() } for p in ix.static_positions(refs.statics.keys()) for st in [l.statics[p]]] }
     for st in in_read_order(carried, scanned, refs, ix) {
         emit_static(lc, m, st, which.shares(st))
         let rows = st.rows()

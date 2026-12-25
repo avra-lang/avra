@@ -1,0 +1,84 @@
+//! Which of a program's bodies, and of the data they read, a module of it holds.
+use @std.ir.{Static}
+
+/// WHICH BODIES A MODULE DEFINES: every one; one file's; the PROGRAM's — what
+/// no file owns (an instantiation, a wrapper several files ask for) and the
+/// entry — or one BUCKET of that: the program's bodies whose name falls in bucket
+/// `i` of `of` (a power of two), bucket 0 carrying the entry; or none, laying out
+/// the frames of the file at `at` of the program's; or exactly the bodies at `positions` of
+/// `l.fns`, with the entry where `entry`. Exactly one module of a program defines the entry.
+export enum Owned {
+    Whole
+    File(home: string)
+    Program
+    Bucket(i: int, of: int, root: int)
+    Frames(at: int, apart: bool)
+    At(positions: List<int>, entry: bool)
+}
+
+impl Owned {
+    /// Where in `l.fns` the bodies this module defines stand, in program order: the index's answer
+    /// to what `defines` asks of every body.
+    fn defined_at(l: Lowered, ix: EmitIndex) -> List<int> {
+        match self {
+            .Whole -> [i for i in 0..l.fns.length],
+            .File(home) -> ix.homed.get(home) ?? [],
+            .Program -> ix.homeless,
+            .Bucket(i, of, _) -> ix.bucket_positions(l, i, of),
+            .Frames(_, _) -> [],
+            .At(positions, _) -> positions,
+        }
+    }
+
+    fn carries_entry() -> bool {
+        match self {
+            .Whole or .Program -> true,
+            .File(_) or .Frames(_, _) -> false,
+            .Bucket(i, _, root) -> i == root,
+            .At(_, entry) -> entry,
+        }
+    }
+
+    /// Whether the module lays out every static it's handed, each for the other modules to read: a
+    /// file's frames, read by the modules of the bodies they frame.
+    fn shares_statics() -> bool { self is .Frames }
+
+    /// Whether `st`, laid out by this module, is the other modules' to read.
+    fn shares(st: Static) -> bool { self is .Frames || st.laid_by != null }
+
+    /// Whether this module lays `st` where it reads it: of a whole program written as buckets, what is laid once for every
+    /// reader is laid in the one its name falls in.
+    fn lays(st: Static) -> bool {
+        match self {
+            .Bucket(i, of, _) -> st.laid_by == null || symbol_bucket(st.name, of) == i,
+            .Whole or .File(_) or .Program or .Frames(_, _) or .At(_, _) -> true,
+        }
+    }
+
+    /// Those of `all` this module lays though no body of its own need read them.
+    fn laid_for_others(all: List<Static>) -> List<string> {
+        match self {
+            .Bucket(_, _, _) -> [st.name for st in all if st.laid_by != null && self.lays(st)],
+            .Whole or .File(_) or .Program or .Frames(_, _) or .At(_, _) -> [],
+        }
+    }
+}
+
+/// The bucket of `of` a program body falls in: its home's, else its name's — except a body whose
+/// code reads the whole program, which falls in the last.
+export fn program_bucket(b: Body, of: int) -> int {
+    when {
+        b.program_wide -> of - 1
+        b.apart != null -> of + b.apart!
+        _ -> symbol_bucket(b.home ?? b.name, of)
+    }
+}
+
+/// How many buckets past a program's own hold the bodies it keeps apart (`Body.apart`).
+export const APART: int = 1024
+
+/// The bucket of `of` the home `home` falls in, by its hash alone: one home's bucket moves with no
+/// other's. The last is the program-wide bodies'.
+export fn symbol_bucket(home: string, of: int) -> int { (text_fold(home) & 9223372036854775807) % (of - 1) }
+
+export fn home_of(b: Body) -> string? { b.home }

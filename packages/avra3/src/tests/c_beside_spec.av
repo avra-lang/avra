@@ -1,0 +1,146 @@
+// A long compile of C is begun as soon as a build knows its packages: a program refused meanwhile ends it, clang and all, and one
+// that links without that C waits for none of it. A short one is left to the link that asks for it. By the compiler this test was
+// made by, its clang one that writes down each compile it begins and each it ends, and holds one until it is let go on.
+use generators.{STD_ROOT}
+use tested.{TestStand, standing}
+use @std.io.{read_text, this_process}
+use @std.process.{cmd, inherited, tool, tool_from_env}
+use @std.test.{case_dir, same, write_file}
+use @std.text.{repeat}
+use @std.time.{ms, now_ms, sleep}
+
+/// A program, the package of C it may call, and the clang its builds run.
+type CProgram = { root: string, at: TestStand }
+
+/// A source that says what the C answers, one that takes the package's text and none of its C, and one no build takes.
+const SOUND: string = "use @o.q.{n}\nprintln(\"\${n()}\")\n"
+const BARE: string = "use @o.q.{NAMED}\nprintln(NAMED)\n"
+const REFUSED: string = "use @o.q.{n}\nlet s: string = n()\n"
+
+/// How much text makes a file long to compile, as a build reckons it, and how much does not.
+const LONG: int = 1000000
+const SHORT: int = 100
+
+impl CProgram {
+    static fn laid() -> CProgram {
+        let p = CProgram { root: case_dir(), at: standing() }
+        write_file(
+            "${p.root}/p/avra.toml",
+            "[package]\nname = \"@o/p\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@o/q\" = { path = \"../q\" }\n",
+        )
+        write_file(
+            "${p.root}/q/avra.toml",
+            "[package]\nname = \"@o/q\"\nversion = \"0.0.1\"\n\n[link]\ndefines = [\"Q=1\"]\n",
+        )
+        write_file(
+            "${p.root}/q/src/lib.av",
+            "extern fn q_n() -> int\n\n/// The number the C answers.\nexport fn n() -> int { q_n() }\n\nexport const NAMED: string = \"q\"\n",
+        )
+        let clang = tool_from_env("CC", "clang").ok()?.path ?? "clang"
+        write_file(
+            p.clang(),
+            "#!/bin/sh\ncase \"$*\" in *\"-c src/c/n.c\"*) echo $$ >> ${p.said()}; n=0; while [ ! -e ${p.free()} ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; echo ended >> ${p.said()} ;; esac\nexec ${clang} \"$@\"\n",
+        )
+        let _ = p.ran("chmod", ["755", p.clang()])
+        p
+    }
+
+    fn clang() -> string { "${self.root}/clang" }
+
+    /// The file that clang writes its own number in as it begins to compile the package's C, and a word once it goes on.
+    fn said() -> string { "${self.root}/said" }
+
+    /// The file that lets it go on, a minute being the most it waits for one.
+    fn free() -> string { "${self.root}/free" }
+
+    /// The source `main` written, and C that answers `n` in a file of `long` octets no build saw before.
+    fn written(main: string, n: int, long: int) {
+        write_file("${self.root}/p/src/main.av", main)
+        write_file(
+            "${self.root}/q/src/c/n.c",
+            "// ${this_process()} ${now_ms()} ${repeat("x", long)}\n#include <stdint.h>\nint64_t q_n(void) { return ${n}; }\n",
+        )
+    }
+
+    /// What `program` says of `args`; why not where it does not end clean.
+    fn ran(program: string, args: List<string>) -> Result<string, string> {
+        let t = tool(program) catch { fail "no ${program}" }
+        let env = inherited().with_var(STD_ROOT, self.at.std).with_var("CC", self.clang())
+        let o = (cmd(t, args) with { env: env.with_var("AVRA_WORK_AHEAD_CORES", "4") }).outcome() catch { fail "${program} did not run" }
+        if o.exit is .Clean { .Ok(o.out.stdout.trim()) } else { .Err(o.out.stderr.trim()) }
+    }
+
+    /// What the program built says, or that it was refused for the text it takes a number for; any other refusal whole.
+    fn built() -> string {
+        match self.ran(self.at.compiler, ["build", "${self.root}/p"]) {
+            .Ok(image) -> match self.ran(image, []) { .Ok(said) -> said, .Err(why) -> "did not run: ${why}" },
+            .Err(why) -> if why.contains("src/main.av:2:") { "refused" } else { "not built: ${why}" },
+        }
+    }
+
+    /// The lines that clang wrote.
+    fn lines() -> List<string> { (read_text(self.said()) catch "").split("\n") }
+
+    /// How many compiles of its C were begun, how many of them are still at work, and how many ended.
+    fn compiles() -> string {
+        let ended = self.lines().filter(it == "ended").length
+        let begun = self.lines().filter(it != "ended")
+        "begun ${begun.length}, at work ${begun.filter((n) -> self.ran("sh", ["-c", "kill -0 ${n}"]) is .Ok).length}, ended ${ended}"
+    }
+
+    /// The same once none is at work, looked at for ten seconds at most.
+    fn compiles_at_rest() -> string {
+        for _look in 0..200 { if !self.compiles().contains("at work 0") { sleep(ms(50)) } }
+        self.compiles()
+    }
+}
+
+/// A build of a program no build takes that was refused while its C was being compiled: one refused before that began is no
+/// witness, so one twice as long to read is written.
+fn refused_at_work(p: CProgram) -> string {
+    for n in 0..8 {
+        if !p.lines().is_empty() { break }
+        let fns = ["fn f${n}_${i}(x: int) -> int { x + ${i} }\n" for i in 0..200 << n].join("")
+        p.written("${REFUSED}${fns}", 7, LONG)
+        let said = p.built()
+        if said != "refused" { return said }
+    }
+    "refused"
+}
+
+spec "the C of a package, begun beside its build" {
+    then "a program refused while it is compiled ends at once and leaves no clang at work" {
+        let p = CProgram.laid()
+        same(
+            "${refused_at_work(p)} | ${p.compiles_at_rest()}",
+            "refused | begun 1, at work 0, ended 0",
+        )
+    }
+    then "a program that takes none of it links while it is compiled, and it is kept for the one that does" {
+        let p = CProgram.laid()
+        p.written(BARE, 7, LONG)
+        let bare = p.built()
+        let first = p.compiles()
+        write_file(p.free(), "")
+        let rested = p.compiles_at_rest()
+        write_file("${p.root}/p/src/main.av", SOUND)
+        same(
+            "${bare} ${first} | ${rested} | ${p.built()} ${p.compiles()}",
+            "q begun 1, at work 1, ended 0 | begun 1, at work 0, ended 1 | 7 begun 1, at work 0, ended 1",
+        )
+    }
+    then "a short one is compiled by the link alone" {
+        let p = CProgram.laid()
+        write_file(p.free(), "")
+        p.written(SOUND, 7, SHORT)
+        let first = p.built()
+        let once = p.compiles()
+        p.written(REFUSED, 8, SHORT)
+        let refused = p.built()
+        sleep(ms(1500))
+        same(
+            "${first} ${once} | ${refused} ${p.compiles()}",
+            "7 begun 1, at work 0, ended 1 | refused begun 1, at work 0, ended 1",
+        )
+    }
+}

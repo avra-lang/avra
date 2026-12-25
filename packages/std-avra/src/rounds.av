@@ -1,10 +1,10 @@
 //! A PROGRAM'S WALK, ROUND BY ROUND: the definitions a walk goes to next, each file's of a round asked by one question,
 //! which answers what they call already resolved to the definitions that answer it. So a definition that calls something
-//! else works its own file's round again, and the walk goes over rounds, never over every definition.
+//! else works its own file's round again, and no other's.
 //!
-//! COST: one question a file a round. A definition gone to is carried as octets, read once, where the walk first meets it;
-//! a call to one met already costs a look at sixteen.
-use @std.engine.encoding.{Encoded}
+//! COST: one question a file a round, its answer read as ints: a definition, a unit and a call are each a few of them, and
+//! only what few say is a node of its own. A definition gone to is carried as octets, read once, where the walk first meets it.
+use @std.engine.encoding.{Encoded, EngineInts}
 use @std.engine.files.{EngineLocation}
 use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.engine.marks.{question}
@@ -38,67 +38,176 @@ impl AvraClosureSite {
     }
 }
 
-/// A definition a program reaches: its site, written, and which of its units, by name. The program's own entry, which
-/// nothing asks, has no site. So what a program reaches is read, kept and compared with no name in it opened.
+/// What a program reaches of one file: the site of each definition, written; of each definition, in the order first reached,
+/// which of the sites is its own and how many units of it are reached; and which each of those is, by the two words of its
+/// name. The program's own entry, which nothing asks, has no site, and a definition's own unit no name: each is a zero. So
+/// what a program reaches is read, kept and compared with no name in it opened.
 @Encoded
-export type AvraReachedPiece = { site: Bytes?, units: List<AvraUnitPart> }
+export type AvraReachedHome = { home: AvraPackageFile, sites: List<Bytes>, pieces: List<int>, parts: List<int> }
 
-impl AvraReachedPiece {
-    /// The unit `part` of its definition.
-    fn unit(part: AvraUnitPart) -> AvraUnitAt { if self.site == null { entry_at(part) } else { AvraClosureSite.from_saved(self.site!)!.unit(part) } }
-
-    /// Each unit it names, in order.
+impl AvraReachedHome {
+    /// Each unit it holds, in order.
     fn ats() -> List<AvraUnitAt> {
-        let at = self.unit(.Own)
-        self.units.map((part) -> at with { part: part })
+        mut out: List<AvraUnitAt> = []
+        mut from = 0
+        for p in 0..self.pieces.length / 2 {
+            let at = self.own_at(self.pieces[2 * p])
+            let end = from + self.pieces[2 * p + 1]
+            for u in from..end {
+                out.push(
+                    at with { part: unit_part_of(hash_of_words(self.parts[2 * u], self.parts[2 * u + 1])) },
+                )
+            }
+            from = end
+        }
+        out
+    }
+
+    /// What asks each of its definitions, in order.
+    fn asked() -> List<AvraSymbol> { [self.own_at(self.pieces[2 * p]).asked for p in 0..self.pieces.length / 2] }
+
+    /// The own unit of the definition whose site is the `site`th, the entry's where it is none.
+    fn own_at(site: int) -> AvraUnitAt { if site == 0 { entry_at(.Own) } else { AvraClosureSite.from_saved(self.sites[site - 1])!.unit(.Own) } }
+}
+
+/// The name a definition's own unit goes by among a home's parts, which no unit spells.
+export const OWN_PART: EngineHash = hash_of_words(0, 0)
+
+/// Which unit of its definition the one named `of` is.
+export fn unit_part_of(of: EngineHash) -> AvraUnitPart { if of == OWN_PART { AvraUnitPart.Own } else { AvraUnitPart.Named(AvraUnitId { of: of }) } }
+
+/// What a definition gone to says to the walk that few do: the calls an instance of a generic makes of one, each fn it leaves to
+/// the host, whether it is refused, and whether it breaks a law past its own types.
+@Encoded
+export type AvraGoneSays = { grows: List<AvraInstanceCall>, hosted: List<string>, refused: bool, astray: bool }
+
+/// What few units say, as `AvraUnitCalls` does.
+@Encoded
+export type AvraUnitSays = { refused: bool, untold: List<AvraSymbol>, leaves: List<AvraSymbol> }
+
+/// THE INTS OF A ROUND, a list each. Of each definition: where what it goes to ends among `next`, how wide the widest instance it
+/// wants is, which of the round's `says` is its own, one more than its place, and where its units end. Of each unit: its name by
+/// its place, its marks, and where what it calls and what it asks end. Of each definition gone to: the file it stands in by its
+/// place, and its marks.
+export type AvraRoundInts = {
+    next_ends: List<int>,
+    widest: List<int>,
+    says_at: List<int>,
+    unit_ends: List<int>,
+    next: List<int>,
+    unit_names: List<int>,
+    unit_marks: List<int>,
+    call_ends: List<int>,
+    ask_ends: List<int>,
+    calls: List<int>,
+    asks: List<int>,
+    going_homes: List<int>,
+    going_marks: List<int>,
+}
+
+/// How many lists they are.
+const ROUND_LISTS: int = 13
+
+impl AvraRoundInts {
+    /// All of them in one, before it how long each is: what `AvraRoundRuns` reads.
+    fn joined() -> List<int> {
+        let all = [
+            self.next_ends,
+            self.widest,
+            self.says_at,
+            self.unit_ends,
+            self.next,
+            self.unit_names,
+            self.unit_marks,
+            self.call_ends,
+            self.ask_ends,
+            self.calls,
+            self.asks,
+            self.going_homes,
+            self.going_marks,
+        ]
+        all.map(it.length).concat(all.flatten())
     }
 }
 
-/// A definition a walk goes to, as what asks it says it: known by the hash of what is asked, the file it stands in by its
-/// place among the round's, whether it gathers, whether another answers its symbol too, and the site itself, written.
-@Encoded
-export type AvraGoing = { id: EngineHash, home: int, gathers: bool, twice: bool, site: Bytes }
-
-/// A unit without its code, as `AvraUnitCalls` says it, each name of a unit by its place among the round's.
-@Encoded
-export type AvraGoneUnit = {
-    name: int,
-    calls: List<int>,
-    asks: List<int>,
-    refused: bool,
-    untold: List<AvraSymbol>,
-    waits: bool,
-    leaves: List<AvraSymbol>,
-    own: bool,
-}
-
-/// What a definition gone to says to the walk: itself, what it goes to next by place among the round's, the calls an
-/// instance of a generic makes of one, how wide the widest instance it wants is, its units without their code, each fn it
-/// leaves to the host, whether it is refused, and whether it breaks a law past its own types.
-@Encoded
-export type AvraGone = {
-    definer: AvraDefinerId,
-    next: List<int>,
-    grows: List<AvraInstanceCall>,
+/// Where each list of `AvraRoundInts` begins among them joined, and how many definitions, units and definitions gone to there are.
+export type AvraRoundRuns = {
+    next_ends: int,
     widest: int,
-    units: List<AvraGoneUnit>,
-    hosted: List<string>,
-    refused: bool,
-    astray: bool,
+    says_at: int,
+    unit_ends: int,
+    next: int,
+    unit_names: int,
+    unit_marks: int,
+    call_ends: int,
+    ask_ends: int,
+    calls: int,
+    asks: int,
+    going_homes: int,
+    going_marks: int,
+    definitions: int,
+    units: int,
+    going: int,
 }
 
-/// What one round learns of the definitions of one file: what it was read under; the file; what each says, in the order they
-/// were asked, and the two words each is known by, as `AvraGoing.id`; each definition they go to, in the order first gone to,
-/// the files those stand in beside them; and each name of a unit they hold, once.
+/// Where the lists joined as `ints` begin.
+export fn round_runs(ints: EngineInts) -> AvraRoundRuns {
+    let n = ints.at(0)
+    let next_count = ints.at(4)
+    let units = ints.at(5)
+    let calls = ints.at(9)
+    let asks = ints.at(10)
+    let going = ints.at(12)
+    let next = ROUND_LISTS + 4 * n
+    let unit_names = next + next_count
+    let called = unit_names + 4 * units
+    AvraRoundRuns {
+        next_ends: ROUND_LISTS,
+        widest: ROUND_LISTS + n,
+        says_at: ROUND_LISTS + 2 * n,
+        unit_ends: ROUND_LISTS + 3 * n,
+        next: next,
+        unit_names: unit_names,
+        unit_marks: unit_names + units,
+        call_ends: unit_names + 2 * units,
+        ask_ends: unit_names + 3 * units,
+        calls: called,
+        asks: called + calls,
+        going_homes: called + calls + asks,
+        going_marks: called + calls + asks + going,
+        definitions: n,
+        units: units,
+        going: going,
+    }
+}
+
+/// The marks of a definition gone to: whether it gathers, and whether another answers its symbol too.
+export const GATHERS: int = 1
+
+export const TWICE: int = 2
+
+/// The marks of a unit: whether it is its definition's own, whether it calls a row of the scheduler's, and above them which of the
+/// round's `units_say` is its own, one more than its place.
+export const OWN: int = 1
+
+export const WAITS: int = 2
+
+export const UNIT_SAYS: int = 4
+
+/// What one round learns of the definitions of one file: what it was read under; the file; its ints joined; as pairs of words what
+/// each definition was asked by, what defines it, what each definition gone to is asked by, and the name of each unit any of
+/// them holds, each once; what few definitions and few units say beside; and the site of each definition gone to, in the order
+/// first gone to, with the files those stand in.
 @Encoded
 export type AvraRound = {
     under: EngineHash,
     home: AvraPackageFile,
-    ids: List<int>,
-    gone: List<AvraGone>,
-    next: List<AvraGoing>,
+    ints: List<int>,
+    words: List<int>,
+    says: List<AvraGoneSays>,
+    units_say: List<AvraUnitSays>,
+    sites: List<Bytes>,
     homes: List<AvraPackageFile>,
-    names: List<AvraUnitId>,
 }
 
 /// A definition a walk goes to this round: the file it stands in, whether it gathers, whether another answers its symbol
@@ -130,19 +239,23 @@ export fn round_under(parts: List<AvraPart>, linking: EngineLocation?) -> Engine
 /// What the definition `definer` asked over `instance` is known by.
 fn ask_id(definer: AvraDefiner, instance: AvraSymbol?) -> EngineHash { hash(AvraAsk { definer: definer, instance: instance }.saved()) }
 
-/// What a round goes to next, as it is gathered: each definition once by each name it is asked by, each file they stand in, and
-/// each name of a unit.
+/// A round as it is gathered: each definition gone to once by each name it is asked by, each file they stand in, each name of a
+/// unit, and what each definition says.
 type AvraRoundNext = {
-    next: Cell<List<AvraGoing>>,
-    sites: Cell<List<AvraClosureSite>>,
-    places: Cell<Map<EngineHash, int>>,
-    homes: Cell<Map<AvraPackageFile, int>>,
-    names: Cell<Map<AvraUnitId, int>>,
+    sites: Cell<List<AvraClosureSite>> = Cell.new([]),
+    ids: Cell<List<EngineHash>> = Cell.new([]),
+    places: Cell<Map<EngineHash, int>> = Cell.new({}),
+    homes: Cell<Map<AvraPackageFile, int>> = Cell.new({}),
+    names: Cell<Map<AvraUnitId, int>> = Cell.new({}),
+    going_homes: Cell<List<int>> = Cell.new([]),
+    gone: Cell<List<AvraGone>> = Cell.new([]),
 }
 
-impl AvraRoundNext {
-    static fn of() -> AvraRoundNext { AvraRoundNext { next: Cell.new([]), sites: Cell.new([]), places: Cell.new({}), homes: Cell.new({}), names: Cell.new({}) } }
+/// A definition of a round as it is gathered: what defines it, what it goes to next by place, how wide the widest instance it wants
+/// is, its units, and what it says beside where it says any of it.
+type AvraGone = { definer: AvraDefinerId, next: List<int>, widest: int, units: List<AvraUnitCalls>, says: AvraGoneSays? }
 
+impl AvraRoundNext {
     /// The place of `site` among those gone to next. A definition asked by two names has a place for each: which of them a walk
     /// says it by turns on what asks it first, never on what else its round is asked of.
     fn place(site: AvraClosureSite) -> int {
@@ -155,50 +268,90 @@ impl AvraRoundNext {
 
     /// `site`, of the definition asked as `id`, put last and found by `key`: its place.
     fn put(key: EngineHash, id: EngineHash, site: AvraClosureSite) -> int {
-        let at = self.places.get().length
+        let at = self.sites.get().length
         self.places.put(key, at)
         self.sites.push(site)
-        self
-            .next
-            .push(
-                AvraGoing {
-                    id: id,
-                    home: self.home(site.definer.in_package()),
-                    gathers: site.gathers,
-                    twice: site.other != null,
-                    site: site.saved(),
-                },
-            )
+        self.ids.push(id)
+        self.going_homes.push(numbered(self.homes, site.definer.in_package()))
         at
     }
 
-    fn home(h: AvraPackageFile) -> int { numbered(self.homes, h) }
-
-    /// `u`, each name it holds by its place.
-    fn unit(u: AvraUnitCalls) -> AvraGoneUnit {
-        AvraGoneUnit {
-            name: numbered(self.names, u.id),
-            calls: u.calls.map((n) -> numbered(self.names, n)),
-            asks: u.asks.map((n) -> numbered(self.names, n)),
-            refused: u.refused,
-            untold: u.untold,
-            waits: u.waits,
-            leaves: u.leaves,
-            own: u.own,
+    /// The round it is, asked under `under` of the definitions of `home` known by `ids`.
+    fn round(under: EngineHash, home: AvraPackageFile, ids: List<EngineHash>) -> AvraRound {
+        let gone = self.gone.get()
+        let units = gone.flat_map(it.units)
+        let says = [s! for g in gone for s in [g.says] if s != null]
+        let units_say = [s! for u in units for s in [unit_says(u)] if s != null]
+        let calls = units.map((u) -> u.calls.map((n) -> numbered(self.names, n)))
+        let asks = units.map((u) -> u.asks.map((n) -> numbered(self.names, n)))
+        let unit_names = units.map((u) -> numbered(self.names, u.id))
+        let says_to = places_of(gone.map(it.says != null))
+        let units_say_to = places_of(units.map(unit_says(it) != null))
+        let sites = self.sites.get()
+        let ints = AvraRoundInts {
+            next_ends: ends_of(gone.map(it.next.length)),
+            widest: gone.map(it.widest),
+            says_at: says_to,
+            unit_ends: ends_of(gone.map(it.units.length)),
+            next: gone.flat_map(it.next),
+            unit_names: unit_names,
+            unit_marks: [(if u.own { OWN } else { 0 }) +
+                (if u.waits { WAITS } else { 0 }) +
+                UNIT_SAYS * units_say_to[k] for k, u in units],
+            call_ends: ends_of(calls.map(it.length)),
+            ask_ends: ends_of(asks.map(it.length)),
+            calls: calls.flatten(),
+            asks: asks.flatten(),
+            going_homes: self.going_homes.get(),
+            going_marks: sites.map(
+                (s) -> (if s.gathers { GATHERS } else { 0 }) +
+                    (if s.other != null { TWICE } else { 0 }),
+            ),
         }
-    }
-
-    fn round(under: EngineHash, home: AvraPackageFile, ids: List<EngineHash>, gone: List<AvraGone>) -> AvraRound {
         AvraRound {
             under: under,
             home: home,
-            ids: ids.flat_map([it.high, it.low]),
-            gone: gone,
-            next: self.next.get(),
+            ints: ints.joined(),
+            words: words_of(ids)
+                .concat(words_of(gone.map(it.definer.of)))
+                .concat(words_of(self.ids.get()))
+                .concat(words_of(self.names.get().keys().map(it.of))),
+            says: says,
+            units_say: units_say,
+            sites: sites.map(it.saved()),
             homes: self.homes.get().keys(),
-            names: self.names.get().keys(),
         }
     }
+}
+
+/// What `u` says that few units do; none where it says none of it.
+fn unit_says(u: AvraUnitCalls) -> AvraUnitSays? {
+    if !u.refused && u.untold.is_empty() && u.leaves.is_empty() { null } else { AvraUnitSays { refused: u.refused, untold: u.untold, leaves: u.leaves } }
+}
+
+/// The two words of each of `of`, one after another.
+fn words_of(of: List<EngineHash>) -> List<int> { of.flat_map([it.high, it.low]) }
+
+/// Where runs of `lengths` items end, laid one after another.
+fn ends_of(lengths: List<int>) -> List<int> {
+    mut out: List<int> = []
+    mut end = 0
+    for n in lengths {
+        end = end + n
+        out.push(end)
+    }
+    out
+}
+
+/// Of each of `held`, how many up to it are, it with them, where it is one; else 0.
+fn places_of(held: List<bool>) -> List<int> {
+    mut out: List<int> = []
+    mut met = 0
+    for h in held {
+        if h { met = met + 1 }
+        out.push(if h { met } else { 0 })
+    }
+    out
 }
 
 /// Which of `known` `x` is, put last where it is none yet.
@@ -232,14 +385,13 @@ export impl AvraPackage {
     /// the parts `parts`: one that gathers does in the closure of the program `linking` names.
     @question
     fn round_gone(parts: List<AvraPart>, sites: List<Bytes>, linking: EngineLocation?) -> AvraRound {
-        let onward = AvraRoundNext.of()
+        let onward = AvraRoundNext {}
         let asked = sites.map((s) -> AvraClosureSite.from_saved(s)!)
-        let gone = asked.map((s) -> self.gone_to(parts, s, linking, onward))
+        for s in asked { onward.gone.push(self.gone_to(parts, s, linking, onward)) }
         onward.round(
             round_under(parts, linking),
             asked[0].definer.in_package(),
             asked.map((s) -> ask_id(s.definer, s.apart)),
-            gone,
         )
     }
 
@@ -251,15 +403,20 @@ export impl AvraPackage {
     ) -> AvraGone {
         let d = site.definer
         let calls = AvraPackage { name: d.package }.linked_calls(d, site.instance, linking)
+        let beside = !calls.grows.is_empty() ||
+            !calls.hosted.is_empty() ||
+            calls.refused ||
+            calls.astray
         AvraGone {
             definer: definer_id(d),
             next: self.sites_asked(parts, calls.asks, calls.wanted).map(onward.place),
-            grows: calls.grows,
             widest: widest_wanted(calls.wanted),
-            units: calls.units.map(onward.unit),
-            hosted: calls.hosted,
-            refused: calls.refused,
-            astray: calls.astray,
+            units: calls.units,
+            says: if beside {
+                AvraGoneSays { grows: calls.grows, hosted: calls.hosted, refused: calls.refused, astray: calls.astray }
+            } else {
+                null
+            },
         }
     }
 
@@ -275,18 +432,17 @@ export impl AvraPackage {
     /// Where a walk of a program of this package begins, as a round of one definition says it: one of the file `home`, whose units
     /// are `units`, that leaves the fns `hosted` to the host, and goes to what `asks` name.
     fn round_begun(parts: List<AvraPart>, from: AvraRoundFrom) -> AvraRound {
-        let onward = AvraRoundNext.of()
+        let onward = AvraRoundNext {}
         let next = self.sites_asked(parts, from.asks, from.wanted).map(onward.place)
-        let own = AvraGone {
-            definer: AvraDefinerId { of: hash_of_words(0, 0) },
-            next: next.distinct(),
-            grows: [],
-            widest: 0,
-            units: from.units.map(onward.unit),
-            hosted: from.hosted,
-            refused: false,
-            astray: false,
-        }
-        onward.round(round_under(parts, null), from.home, [], [own])
+        onward.gone.push(
+            AvraGone {
+                definer: AvraDefinerId { of: hash_of_words(0, 0) },
+                next: next.distinct(),
+                widest: 0,
+                units: from.units,
+                says: if from.hosted.is_empty() { null } else { AvraGoneSays { grows: [], hosted: from.hosted, refused: false, astray: false } },
+            },
+        )
+        onward.round(round_under(parts, null), from.home, [hash_of_words(0, 0)])
     }
 }
