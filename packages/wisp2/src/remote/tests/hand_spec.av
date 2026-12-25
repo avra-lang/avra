@@ -36,16 +36,31 @@ fn ran(at: string, tests: List<HandTest>, width: int, secs: int = 100) -> string
         [hand_entry(i, by_avra3(at, t)) for i, t in tests].join("") + HAND_END,
         width,
         secs,
+        told_secs: 1,
     )
 }
 
-/// What a hand says that reads `words`, where a compile may take `build_secs`, or as long as a run where that is not said.
-fn said_over(at: string, words: string, width: int, secs: int = 100, build_secs: int? = null) -> string {
+/// What a hand says that reads `words`, where a compile may take `build_secs`, or as long as a run where that is not said, and
+/// the telling of what passed its limit `told_secs`. A tool in the tree's own `bin` goes before the machine's.
+fn said_over(
+    at: string,
+    words: string,
+    width: int,
+    secs: int = 100,
+    build_secs: int? = null,
+    told_secs: int = 60,
+) -> string {
     match (cmd(
         tool_at("bash", "/bin/bash"),
         [
             "-c",
-            hand_line(width, secs, "echo before; export NOBODYS_SETTING=1; ", build_secs ?? secs),
+            hand_line(
+                width,
+                secs,
+                "echo before; export NOBODYS_SETTING=1 PATH='${at}/bin':\$PATH; ",
+                build_secs ?? secs,
+                told_secs,
+            ),
         ],
     ) with { cwd: at, stdin: .Text(words) })
         .outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
@@ -113,12 +128,25 @@ spec "a hand run" {
     then "names the compiler and the store root it opens" { all.all(it.root == "noted-9" && it.compiler.length == 12) }
 }
 
-/// What a hand tells of `lines`, a run held to `secs` and a compile to `build_secs`.
-fn held(name: string, lines: List<string>, secs: int, build_secs: int) -> List<HandTold> {
+/// What a hand tells of `lines`, a run held to `secs` and a compile to `build_secs`, and the telling of what passed that to
+/// `told_secs`, where each look for a process's children first does `slowed`.
+fn held(
+    name: string,
+    lines: List<string>,
+    secs: int,
+    build_secs: int,
+    told_secs: int = 60,
+    slowed: string = ":",
+) -> List<HandTold> {
     let at = tree(name)
+    write_file(
+        "${at}/bin/pgrep",
+        "#!/bin/sh\n${slowed}\nPATH=\"\${PATH#*:}\"; exec pgrep \"\$@\"\n",
+    )
+    must(cmd(tool_at("chmod", "/bin/chmod"), ["+x", "${at}/bin/pgrep"]).outcome())
     let words = [hand_entry(i, by_avra3(at, HandTest { dir: ".", line: line })) for i, line in lines]
         .join("")
-    let all = hand_told(said_over(at, words + HAND_END, 2, secs, build_secs))
+    let all = hand_told(said_over(at, words + HAND_END, 2, secs, build_secs, told_secs))
     must(removed_tree(at))
     all
 }
@@ -139,9 +167,34 @@ spec "a test's compile and its run" {
             told_at(held("limit-told", ["exec \$${HAND_RUNS} sleep 90"], 3, 100), 0).err,
         ).split("\n")
         same(
-            "${told.any(it.starts_with("at 1 s of 3, process ") && it.trim().ends_with(": sleep 90"))} ${told.any(it.contains(" sleep: S 0 0, in ") && it.contains("nanosleep"))}",
+            "${told.any(it.starts_with("at 3 s, its limit, process ") && it.trim().ends_with(": sleep 90"))} ${told.any(it.contains(" sleep: S 0 0, in ") && it.contains("nanosleep"))}",
             "true true",
         )
+    }
+    then "are told whole before they are ended, however slowly that goes" {
+        let one = told_at(
+            held("told-slowly", ["exec \$${HAND_RUNS} sleep 90"], 1, 100, slowed: "sleep 1"),
+            0,
+        )
+        let why = text(one.err)
+        same(
+            "${one.status} ${why.contains(": sleep 90 \n  thread ")} ${why.contains("cut here")}",
+            "124 true false",
+        )
+    }
+    then "are ended all the same where that never ends, and it says so" {
+        let one = told_at(
+            held(
+                "never-told",
+                ["exec \$${HAND_RUNS} sleep 90"],
+                1,
+                100,
+                told_secs: 2,
+                slowed: "sleep 90",
+            ),
+            0,
+        )
+        same("${one.status} ${text(one.err)}", "124 cut here: not told whole in 2 s\n")
     }
     then "are told apart where the compile is what took too long" {
         let line = "img=\$(\$${HAND_BUILDS} sleep 90) && ${made_mark()} && echo ran"
