@@ -13,10 +13,20 @@ use types.{FN, NULLABLE}
 export type SyntaxArgument = { name: string? = null, spreads: bool = false }
 
 /// The seat among `names` each of the arguments `given` goes to: the one its name names, else the one where it stands, past
-/// the spreads before it; -1 where its name names none, or it spreads a record.
-export fn seats_given(given: List<SyntaxArgument>, names: List<string>) -> List<int> {
-    [if a.spreads { -1 } else if a.name == null { i - given.take(i).filter(it.spreads).length } else { names.index_of(a.name!) } for i, a in given]
+/// the spreads before it — the seat `rest`, which takes the rest of them, for each at it or past it; -1 where its name names
+/// none, or it spreads a record.
+export fn seats_given(given: List<SyntaxArgument>, names: List<string>, rest: int? = null) -> List<
+    int,
+> {
+    [when {
+        a.spreads -> -1
+        a.name != null -> names.index_of(a.name!)
+        _ -> gathered_at(i - given.take(i).filter(it.spreads).length, rest)
+    } for i, a in given]
 }
+
+/// The seat a value standing at `at` fills where the seat `rest` takes the rest of them.
+export fn gathered_at(at: int, rest: int?) -> int { if rest != null && at > rest! { rest! } else { at } }
 
 /// What fills the seat `seat` of a call: the argument at `arg`, or the field `field` of the record it spreads.
 type SyntaxSeatSource = { seat: int, arg: int, field: string? = null }
@@ -54,16 +64,16 @@ impl SyntaxSolving {
         List<SyntaxSeatSource>,
         SyntaxMisplaced,
     > {
-        let rest = seats.find_index((s) -> self.terms.head(s) == SPREAD) ?? seats.length
+        let rest = seats.find_index((s) -> self.terms.head(s) == SPREAD)
         let said = given.map(
             (w) -> SyntaxArgument {
                 name: self.named_seat(w),
-                spreads: rest == seats.length && self.terms.head(w) == SPREAD,
+                spreads: rest == null && self.terms.head(w) == SPREAD,
             },
         )
         mut plan: Map<int, SyntaxSeatSource> = {}
         mut gathered: List<SyntaxSeatSource> = []
-        for i, j in seats_given(said, names) {
+        for i, j in seats_given(said, names, rest) {
             if said[i].spreads {
                 let record? = self.terms.head(self.terms.arguments(given[i])[0]) else { continue }
                 for k, n in names.take(seats.length) {
@@ -71,8 +81,8 @@ impl SyntaxSolving {
                 }
                 continue
             }
-            if rest < seats.length && j >= rest && said[i].name == null {
-                gathered.push(SyntaxSeatSource { seat: rest, arg: i })
+            if j == rest && said[i].name == null {
+                gathered.push(SyntaxSeatSource { seat: j, arg: i })
                 continue
             }
             if j < 0 {

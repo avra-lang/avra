@@ -1,0 +1,74 @@
+// A quote's shape against code as Avra's grammar reads it: a hole that heads a chain stands for the chain so far, one
+// name is the same code both times, and what only looks alike is not taken.
+use @std.syntax.{SyntaxTree}
+use @std.test.{facts, same}
+use avra.{AVRA, parsed, parse_avra_rule_id_quote_}
+use features.quotes.patterns.{code_shape, quote_read}
+
+/// The shape the quote `text` is.
+fn shape(text: string) -> string {
+    let t = parsed("let q = ${text}")
+    quote_read(t, (0..t.count()).find((e) -> t.rule_of(e) == parse_avra_rule_id_quote_)!).shape
+}
+
+/// The text the entries `es` of `t` span, side by side.
+fn text_of(t: SyntaxTree, es: List<int>) -> string { t.text.substring(t.span_of(es[0])!.from, t.span_of(es.last()!)!.to) }
+
+/// What the quote `quoted` binds in each place of `code` it takes, each place's parts by name, places apart by ` / `.
+fn taken(quoted: string, code: string) -> string {
+    let s = code_shape(shape(quoted))
+    let t = parsed(code)
+    [[n + "=" + text_of(t, es) for n, es in found!].join(" ") for e in 0..t.count() if t.kind(e) == AVRA.ends_at(s) for found in [AVRA.taken(s, t, e)] if found != null]
+        .join(" / ")
+}
+
+/// The quote the last-element law is.
+const LAST: string = "quote { \${xs}[\${xs}.length - 1] }"
+
+spec "shapes — a chain" {
+    then "a hole that heads one stands for the whole of it, before the steps written after" {
+        facts(
+            {
+                "a name": taken(LAST, "let a = xs[xs.length - 1]") == "xs=xs",
+                "a path": taken(LAST, "let a = p.sets[p.sets.length - 1]") == "xs=p.sets",
+                "read on from": taken(LAST, "let a = xs[xs.length - 1].at") == "xs=xs",
+                "a call": taken(LAST, "let a = f(1)[f(1).length - 1]") == "xs=f(1)",
+                "an index": taken(LAST, "let a = b[0][b[0].length - 1]") == "xs=b[0]",
+                "spaced apart": taken(LAST, "let a = xs[ xs . length-1 ]") == "xs=xs",
+            },
+        )
+    }
+    then "one name is the same code both times, and other code is not taken" {
+        facts(
+            {
+                "another list": taken(LAST, "let a = xs[ys.length - 1]") == "",
+                "its end alone": taken(LAST, "let a = p.sets[sets.length - 1]") == "",
+                "its start alone": taken(LAST, "let a = p.sets[p.length - 1]") == "",
+                "another number": taken(LAST, "let a = xs[xs.length - 2]") == "",
+                "another call": taken(LAST, "let a = f(1)[f(2).length - 1]") == "",
+                "a list of one": taken(LAST, "let a = [xs.length - 1]") == "",
+                "in a list": taken(LAST, "let a = ys.concat([xs.length - 1])") == "",
+            },
+        )
+    }
+    then "each place is taken by itself" {
+        same(taken(LAST, "let a = xs[xs.length - 1] + ys[ys.length - 1]"), "xs=xs / xs=ys")
+    }
+}
+
+spec "shapes — other code" {
+    then "a statement, a call's arguments, a stretch of them, and an operand beside an argument" {
+        facts(
+            {
+                "a let": taken("quote { let \${x} = \${v} }", "let a = 1 + 2") == "x=a v=1 + 2",
+                "a loop": taken(
+                    "quote { for \${x} in \${xs} { \${out}.push(\${v}) } }",
+                    "for a in b { c.d.push(a + 1) }",
+                ) == "x=a xs=b out=c.d v=a + 1",
+                "a stretch": taken("quote { f(\${a}, \${..rest}) }", "let a = f(1, 2, 3)") == "a=1 rest=2, 3",
+                "beside": taken("quote { f(\${x}) + \${x} }", "let a = f(y) + y") == "x=y",
+                "beside another": taken("quote { f(\${x}) + \${x} }", "let a = f(y) + z") == "",
+            },
+        )
+    }
+}

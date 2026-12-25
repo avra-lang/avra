@@ -4,6 +4,8 @@
    runtime's descriptor rows, which are the only door that mints a
    managed box (docs/2026_09_07_PACKAGE_C_STANDARD.md §2.5).  */
 
+// An older glibc names `posix_spawn_file_actions_addchdir_np` to GNU source alone.
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

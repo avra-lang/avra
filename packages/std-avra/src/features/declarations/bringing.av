@@ -1,0 +1,57 @@
+//! WHICH `use` BRINGS A NAME nothing in a file's scope declares: the module of the file's own package that exports it, else
+//! each package its manifest names, or std carries, whose library's root module does.
+//!
+//! COST: asked where a refusal is said, and nowhere else: a read of the text of each file that may export the name, and a
+//! parse of those that write it.
+use @std.engine.files.{EngineLocation, EnginePlace, dir_entries, file_text}
+use @std.engine.marks.{question}
+use avra.{parsed}
+use declarations.{exported_names}
+use homes.{PRELUDE}
+use items.{AvraSourceFile, read_tree}
+use names.{use_line}
+use package.{AvraPackage, SOURCES, STD_PREFIX}
+
+/// A file that may export a name, and the path a `use` names its module by.
+type AvraBringer = { module: List<string>, at: EngineLocation }
+
+export impl AvraPackage {
+    /// Each `use` that would bring the name `n` to the file `file`, as it is written: none where no module it may import
+    /// exports it.
+    @question
+    fn uses_bringing(file: AvraSourceFile, n: string) -> List<string> {
+        let own = uses_of(self.bringers_own(file), n)
+        if own.is_empty() { uses_of(self.bringers_beyond(), n) } else { own }
+    }
+
+    /// This package's own files in another module than `file`'s, its tests aside.
+    fn bringers_own(file: AvraSourceFile) -> List<AvraBringer> {
+        let home = self.module_home(file)
+        [AvraBringer { module: m, at: self.file(f.path()) } for f in self.listed() for m in [self.module_home(f)] if !m.is_empty() && m != home && !m.contains(TESTS)]
+    }
+
+    /// The files of the root module of each package this one may import: each its manifest names, and each std carries.
+    fn bringers_beyond() -> List<AvraBringer> {
+        let named = [f for p in self.dependencies().keys() for f in bringers_in(p, AvraPackage { name: p }.file(SOURCES))]
+        let std = EnginePlace.Above(PRELUDE, 1)
+        let carried = [f for e in dir_entries(std.at("")) ?? [] for rest in [e.name.strip_prefix(STD_DIR)] if rest != null for f in bringers_in("${STD_PREFIX}${rest!}", std.at("${e.name}/${SOURCES}"))]
+        named.concat(carried).filter(it.module != [self.name])
+    }
+}
+
+/// Where a package keeps its tests, which nobody imports from beyond them.
+const TESTS: string = "tests"
+
+/// What the directory of a std package begins with, under the std root.
+const STD_DIR: string = "std-"
+
+/// The source files standing in the directory `dir`, the root module of the package `package`.
+fn bringers_in(package: string, dir: EngineLocation) -> List<AvraBringer> {
+    [AvraBringer { module: [package], at: dir with { path: "${dir.path}/${e.name}" } } for e in dir_entries(dir) ?? [] if !e.dir && e.name.ends_with(".av")]
+}
+
+/// The `use` bringing `n` from each module of `from` that exports it, each once.
+fn uses_of(from: List<AvraBringer>, n: string) -> List<string> { [use_line(b.module, n) for b in from if exports(file_text(b.at) ?? "", n)].distinct() }
+
+/// Whether the source `text` exports the name `n`, or passes it on.
+fn exports(text: string, n: string) -> bool { text.contains(n) && read_tree(parsed(text)).items.any(exported_names(it.face).contains(n)) }

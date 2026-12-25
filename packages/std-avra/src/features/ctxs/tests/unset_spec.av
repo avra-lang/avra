@@ -3,7 +3,9 @@ use @std.engine.engine.{Engine, engine}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.test.{all_of, same}
+use @std.text.{line_starts}
 use tests.package_support.{P, listed_from}
+use tests.parts_support.{beside_parts}
 use tests.prelude_support.{prelude_built}
 use tests.verbs_spec.{prelude_refused}
 
@@ -113,6 +115,57 @@ spec "a required context — read with nothing setting it" {
         same(
             test_refused("use tests.between.{handed}\n\nlet _ = handed()\n"),
             unset("db", "program", "`handed` → `read`"),
+        )
+    }
+}
+
+/// What a file of specs saying `text` is refused for, each by the line it stands on, beside a required context `db` and a fn
+/// `named` that reads it.
+fn cases_refused(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let whole = "ctx db: string\nfn named() -> string { ctx.db }\n${text}"
+    let lines = line_starts(whole)
+    beside_parts("src/a_spec.av", whole)
+        .checked()
+        .map((s) -> "${lines.line_of(s.span.from) - 1} ${s.voice.said}")
+        .join(" / ")
+}
+
+spec "a required context — read in a case of a test" {
+    then "is refused at the case, where no part around it sets it" {
+        same(
+            cases_refused(
+                "spec \"s\" {\n    given \"g\" {\n        then \"a\" { named() == \"B\" }\n        then \"b\" { true }\n        then \"c\" { ctx.db == \"B\" }\n    }\n}\n",
+            ),
+            "3 ${unset("db", "case", "`named`")} / 5 ${unset("db", "case", "where it starts")}",
+        )
+    }
+    then "is refused at the file's start, where a group's own setting up reads it" {
+        same(
+            cases_refused("spec \"s\" {\n    let _ = named()\n    then \"a\" { true }\n}\n"),
+            "1 ${unset("db", "program", "`named`")}",
+        )
+    }
+    then "is lawful where the case or a part around it sets it, and in a lambda, which is not followed" {
+        all_of(
+            [
+                same(
+                    cases_refused(
+                        "spec \"s\" {\n    ctx db = \"B\"\n    given \"g\" { then \"a\" { named() == \"B\" } }\n}\n",
+                    ),
+                    "",
+                ),
+                same(
+                    cases_refused(
+                        "spec \"s\" {\n    then \"a\" {\n        ctx db = \"B\"\n        named() == \"B\"\n    }\n}\n",
+                    ),
+                    "",
+                ),
+                same(
+                    cases_refused("spec \"s\" { then \"a\" { [() -> named()].length == 1 } }\n"),
+                    "",
+                ),
+            ],
         )
     }
 }

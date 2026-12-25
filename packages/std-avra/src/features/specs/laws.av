@@ -1,0 +1,122 @@
+//! WHERE A PART OF A TEST STANDS, AND WHAT A CASE IS CALLED. A `spec`, a `given` or a `then` keeps its block for whoever
+//! runs the group around it: a file of specs runs those of its top level, and a group those of its own block. One a fn's
+//! body or a case keeps, or one in a file nothing ends by running, is kept for nobody — so it is refused, never lost.
+//!
+//! COST: one look at each node of a definition's tree; where a part of a test is among them, one sweep names the part, the
+//! fn or the file around each node.
+use @std.syntax.{NO_KIND, SyntaxKind, SyntaxTree, kind_set}
+use avra.{
+    parse_avra_rule_id_arm,
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_given_,
+    parse_avra_rule_id_quote_,
+    parse_avra_rule_id_spec_,
+    parse_avra_rule_id_str,
+    parse_avra_rule_id_then_,
+    parse_avra_rule_id_when_arm,
+}
+use feature.{PART_ROLE}
+use features.specs.voices.{named_twice, unrun}
+use items.{AvraLabel, AvraSaid, avra_span, voiced_at}
+use lowers.{played}
+use names.{AvraNamed}
+use readings.{AVRA_LOWERING}
+
+/// The rules of the parts that hold others.
+const GROUPS: List<SyntaxKind> = [parse_avra_rule_id_spec_, parse_avra_rule_id_given_]
+
+/// The rules whose nodes say what runs the parts in them: another part, a fn's body, a template, judged where it lands.
+const AROUND: List<SyntaxKind> = [
+    parse_avra_rule_id_spec_,
+    parse_avra_rule_id_given_,
+    parse_avra_rule_id_then_,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_quote_,
+]
+
+/// The rules whose nodes are run each apart from the others beside them: a name said in one is no other's.
+const BRANCHES: List<SyntaxKind> = [
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_arm,
+    parse_avra_rule_id_when_arm,
+]
+
+const AT_TOP: string = "at the top level of a `*_spec.av` file of `tests/`"
+
+const IN_GROUP: string = "in the block of a `spec`, or of a `given` in one"
+
+/// Each part of a test the tree `t` holds, one in another before it: none where its word is `taken`, another's name than
+/// the test library's.
+fn parts_of(t: SyntaxTree, taken: fn(string) -> bool) -> List<int> { [e for e in 0..t.count() if played(t, AVRA_LOWERING, e, PART_ROLE) && !taken(word_of(t, e))] }
+
+/// Each part of a test the tree `t` holds that nothing runs, and each case called as one before it is; `runs` says whether
+/// its file is one of specs, which runs those of its top level, and `taken` whether a word is another's name.
+export fn parts_refused(t: SyntaxTree, runs: bool, taken: fn(string) -> bool) -> List<AvraSaid> {
+    let parts = parts_of(t, taken)
+    if parts.is_empty() { return [] }
+    let around = t.enclosing(kind_set(AROUND))
+    [voiced_at(
+        t.span_of(e),
+        unrun(word_of(t, e), if GROUPS[0] == rule_at(t, e) { AT_TOP } else { IN_GROUP }),
+    ) for e in parts if !runs_in(rule_at(t, e), rule_at(t, around[e]), runs)].concat(
+        called_twice(t, parts, around),
+    )
+}
+
+/// The rule the node `e` of `t` is read by; none for a node of none, or where there is no node.
+fn rule_at(t: SyntaxTree, e: int) -> SyntaxKind { if e < 0 { NO_KIND } else { t.rule_of(e) ?? NO_KIND } }
+
+/// Whether something runs a part read by the rule `part` where the nearest of `AROUND` is read by `around`, none at the top
+/// level of a file, which runs its parts where `runs`.
+fn runs_in(part: SyntaxKind, around: SyntaxKind, runs: bool) -> bool {
+    when {
+        around == parse_avra_rule_id_quote_ -> true
+        part == parse_avra_rule_id_spec_ -> around == NO_KIND && runs
+        _ -> GROUPS.contains(around)
+    }
+}
+
+/// The word that begins the part `e` of `t`.
+fn word_of(t: SyntaxTree, e: int) -> string { t.text_of(e).split(" ").first() ?? "" }
+
+/// The name of the part `e` of `t`, as it is written.
+fn name_of(t: SyntaxTree, e: int) -> string { t.text_of(t.children(e).find(rule_at(t, it) == parse_avra_rule_id_str) ?? e) }
+
+/// Each case of `parts` called, with the names of the groups around it, as one before it: the first told beside it.
+fn called_twice(t: SyntaxTree, parts: List<int>, around: List<int>) -> List<AvraSaid> {
+    let branches = t.enclosing(kind_set(BRANCHES))
+    let holders = t.parents()
+    mut called: Map<int, string> = {}
+    // a group ends after the parts in it, so it is met first from the last
+    for i in 0..parts.length {
+        let e = parts[parts.length - 1 - i]
+        let group = around[e]
+        let branch = branches[e]
+        let apart = if branch < 0 || holders[branch] == group { "" } else { "${branch} " }
+        called.set(e, "${called.get(group) ?? ""}/${apart}${name_of(t, e)}")
+    }
+    mut first: Map<string, int> = {}
+    mut out: List<AvraSaid> = []
+    for e in parts {
+        if rule_at(t, e) != parse_avra_rule_id_then_ { continue }
+        let path = called.get(e)!
+        let before? = first.get(path) else {
+            first.set(path, e)
+            continue
+        }
+        let here = AvraLabel { span: avra_span(t.span_of(before)), said: "the first is here" }
+        out.push(voiced_at(t.span_of(e), named_twice(name_of(t, e)) with { labels: [here] }))
+    }
+    out
+}
+
+/// Of the names `missing` from the tree `t`, those that are no word of a part of a test, where some part of it is refused: a
+/// word is brought by the file of specs the part belongs in, never by a `use` where it stands.
+export fn unworded(t: SyntaxTree, missing: List<AvraNamed>, refused: List<AvraSaid>) -> List<
+    AvraNamed,
+> {
+    if refused.is_empty() || missing.is_empty() { return missing }
+    let words = [avra_span(t.span_of(e)).from for e in parts_of(t, (_w) -> false)]
+    missing.filter((n) -> !words.contains(n.span.from))
+}

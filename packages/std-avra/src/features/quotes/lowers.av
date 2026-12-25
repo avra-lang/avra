@@ -1,10 +1,45 @@
-//! WHAT A QUOTE REACHES: the calls its holes make, each by the body the quote stands in.
-use @std.syntax.{SyntaxLowered}
+//! QUOTES' LOWERING: a quote as a pattern asks the code matched for the parts its shape binds — the arm taken where it
+//! answers any, and what it answers taken apart by the list pattern that binds them; and what a quote reaches: the calls its holes make, each by the body the quote stands in.
+use @std.ir.{Layout, Reg}
+use @std.syntax.{NULLABLE, SyntaxLowered, made_type}
 use calls.{AvraCallSite}
-use lowers.{AvraLowering, AvraSiting, resolving}
+use features.quotes.checks.{QUOTED_PARTS}
+use features.quotes.patterns.{unquoted}
+use fitted.mod.{made_args}
+use layouts.{avra_layout}
+use lowers.{AvraLowering, AvraSiting, lowering, not_one, resolving, unarmed}
+
+/// A quote's shape as a pattern: taken where the code matched answers its parts, and asked again to bind, so what it
+/// binds stands in the region that took it.
+@lowering
+fn quote_taken(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
+    let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    let parts? = cx.nodes(args[1]).first() else { return cx.refuse(e, not_one(0)) }
+    let t = cx.type_of(e)
+    let head? = t.head() else { return cx.unlaid_at(e, t) }
+    let m? = cx.members_named(head, QUOTED_PARTS).find(!it.on_type) else { return cx.unlaid_at(e, t) }
+    let listed = cx.type_of(parts)
+    let whole? = avra_layout(made_type(NULLABLE, [listed]), cx.laying) else { return cx.unlaid_at(e, listed) }
+    let answered? = cx.called(
+        e,
+        cx.member_symbol(head, QUOTED_PARTS, m.package) with { on: m.instance(), filled: m.filled },
+        made_args([s.value, cx.spelled_const(unquoted(cx.text(args[0])))]),
+        whole,
+    ) else { return null }
+    if !s.binds { return cx.present(answered, true) }
+    let l? = avra_layout(listed, cx.laying) else { return cx.unlaid_at(e, listed) }
+    let held? = cx.present_as(e, answered, l) else { return null }
+    (cx with { scrutinee: s with { value: held } }).lowered(parts)
+}
 
 /// A quote: the sites of its holes alone, each run by the body the quote stands in. Its text is another program's.
 @resolving("templated")
 fn templated_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: AvraSiting) -> List<
     AvraCallSite,
 > { [s for h in cx.quotes().holes_in(e) for s in cx.sites_under(h, at)] }
+
+/// A quote's shape as a pattern's site: the method that answers its parts, called on the code matched.
+@resolving("quote_taken")
+fn quote_taken_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: AvraSiting) -> List<
+    AvraCallSite,
+> { cx.site(e, cx.called_member(cx.type_of(e), QUOTED_PARTS), at) }

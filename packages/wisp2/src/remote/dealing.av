@@ -29,6 +29,7 @@ use remote.hand.{
 }
 use remote.job.{RemoteEars, RemoteJob}
 use remote.late.{late_at}
+use remote.needed.{LineNeeds}
 use remote.openers.{LineOpeners}
 use remote.places.{PlaceWait, PlacesWaited}
 use remote.room.{RemoteRoom}
@@ -39,9 +40,9 @@ use @std.test.{HostKind}
 /// How often a file is given to a runner where none tells of it.
 export const BEGUN = 3
 
-/// A file nobody has: its place among its package's own, what it is expected to take in milliseconds, how a runner runs it, and
-/// the one host it runs on, where it has one.
-export type LineFile = { at: int, ms: int, test: HandTest, host: HostKind? = null }
+/// A file nobody has: its place among its package's own, what it is expected to take in milliseconds, how a runner runs it,
+/// the one host it runs on, where it has one, and the tools it needs there.
+export type LineFile = { at: int, ms: int, test: HandTest, host: HostKind? = null, needs: List<string> = [] }
 
 /// A file taken and not told of: the runner that has it, when it was given it, from when on it is late, and what stands at it there,
 /// where that runner was asked.
@@ -61,7 +62,7 @@ export type LineStand = { stands: bool, due_ms: int }
 
 /// A package in the line, by its files still to take, the longest first. `hears` is told of each file by its place, and says
 /// whether that was a verdict: false where the runner had no room for it. `lost` is told of one without a verdict in `BEGUN`
-/// tries, and `elsewhere` of one that runs on another host.
+/// tries, `elsewhere` of one that runs on another host, and `unmet` of one no held runner has the tools of, and why.
 export type LinePackage = {
     name: string,
     files: int,
@@ -71,6 +72,7 @@ export type LinePackage = {
     hears: fn(int, LineTold) -> Result<bool, string>,
     lost: fn(int, Runner) -> void,
     elsewhere: fn(int, HostKind) -> void,
+    unmet: fn(int, string) -> void,
     // whether what a hand told of a file is green
     is_green: fn(int, HandTold) -> bool = (_at, t) -> t.status == 0,
     stands: Cell<Map<string, LineStand>> = Cell.new({}),
@@ -150,6 +152,7 @@ export type RemoteLine = {
     hands: bool = false,
     seats: Cell<Map<string, Runner>> = Cell.new({}),
     openers: LineOpeners = LineOpeners {},
+    needs: LineNeeds = LineNeeds {},
     // what its runners begin from, worked out ahead
     ahead: LineAhead? = null,
     // how long one may stand idle while files wait, since when each does, and those that did for that long, which wait for nothing
@@ -427,9 +430,10 @@ impl RemoteLine {
         work()
     }
 
-    /// The packages with files nobody has.
-    fn waiting() -> List<LinePackage> {
-        if self.refused() { [] } else { self.packages.get().filter(!it.left.get().is_empty()) }
+    /// The packages with files nobody has, that `runner` has the tools of where one is named.
+    fn waiting(runner: string? = null) -> List<LinePackage> {
+        if self.refused() { return [] }
+        self.packages.get().filter((p) -> p.left.get().any((f) -> self.fits(f, runner)))
     }
 
     /// The package a free place on `runner` takes a file of, `width` places there; on one more runner, where that is none. One that stood
@@ -456,7 +460,7 @@ impl RemoteLine {
 
     /// Whether `runner` has no file at work while some wait, and not for what is still worked out ahead.
     fn is_idle(runner: string) -> bool {
-        let waiting = self.waiting()
+        let waiting = self.waiting(runner)
         !waiting.is_empty() &&
             !(self.ahead?.is_made() == true && waiting.any((p) -> self.waits_ahead(p, runner))) &&
             self.files_at(runner).is_empty()
@@ -466,10 +470,10 @@ impl RemoteLine {
     /// alone before they are expected.
     fn chosen(runner: string?, width: int) -> LinePackage? {
         let now = now_ms()
-        let waiting = self.waiting()
+        let waiting = self.waiting(runner)
         let owed = owed_by(waiting)
         let of = (all: List<LinePackage>) -> {
-            let at? = next_of([p.seen(runner, now, owed) for p in all], width) else { return null }
+            let at? = next_of([self.left_for(p, runner, now, owed) for p in all], width) else { return null }
             self.longest_beside(all[at], runner, all)
         }
         let on? = runner else { return of(waiting) }
@@ -577,9 +581,10 @@ impl RemoteLine {
     /// Whether a file may still come to `runner`, which has none to take now.
     fn may_come(runner: string) -> bool {
         !self.coming.get().is_empty() ||
+            !self.unmet().is_empty() ||
             !self.hurried.get().contains(runner) &&
                 self
-                    .waiting()
+                    .waiting(runner)
                     .any(
                         (p) -> self.waits_ahead(p, runner) && !self.is_spare(runner) ||
                             self.handed_there(p, runner, now_ms()) != null,
@@ -636,8 +641,8 @@ impl RemoteLine {
         let on = seat.runner.name.of
         while true {
             let package? = self.next(on, width) else { return self.begun_again(on, width) }
-            let file = package.left.get()[0]
-            package.left.set(package.left.get().drop(1))
+            let file? = package.left.get().find((f) -> self.fits(f, on)) else { return null }
+            package.left.set(package.left.get().filter(it.at != file.at))
             if file.host != null && file.host != seat.host {
                 package.elsewhere(file.at, seat.host)
                 package.ended.set(package.ended.get() + 1)
@@ -799,21 +804,25 @@ impl RemoteLine {
     }
 
     /// `works` done for `runner`, held meanwhile with its `width` places, and what is worked out ahead laid there by `lays` beside it, whether or not a file is at
-    /// work there as that comes.
+    /// work there as that comes. `has` says which of some tools it has.
     fn held_for(
         runner: string,
         width: int,
         lays: fn(LinePut) -> bool,
         renews: fn(),
         works: fn() -> Result<bool, string>,
+        has: fn(List<string>) -> List<string>,
     ) -> Result<bool, string> {
+        let asking = spawn self.tools_asked(runner, has)
         let laying = spawn self.begins_ahead(runner, lays)
         let looking = spawn self.looked_at(runner, width)
         let renewing = spawn self.place_kept(runner, renews)
         let over = works()
+        asking.cancel()
         laying.cancel()
         looking.cancel()
         renewing.cancel()
+        let _ = asking.await catch _c -> false
         let _ = laying.await catch _c -> false
         let _ = looking.await catch _c -> false
         let _ = renewing.await catch _c -> false
@@ -856,7 +865,7 @@ impl RemoteLine {
     fn waits_for(runner: string, on: List<LineRunning>, width: int) -> PlaceWait {
         if !self.equipped.get().contains(runner) { return .Compiler }
         if on.any(it.file.test.alone) { return .Alone }
-        let waiting = self.waiting()
+        let waiting = self.waiting(runner)
         if waiting.is_empty() { return if self.coming.get().is_empty() { .Nothing } else { .Coming } }
         if self.chosen(runner, width) != null { return .Given }
         if waiting.any((p) -> self.waits_ahead(p, runner)) { return if self.ahead?.is_made() == true { .Making } else { .Laying } }
@@ -894,6 +903,7 @@ impl RemoteLine {
         self.idle.set(self.idle.get().filter(it.key != runner))
         self.hurried.set(self.hurried.get().filter(it != runner))
         self.equipped.set(self.equipped.get().filter(it != runner))
+        self.needs.has.set(self.needs.has.get().filter(it.key != runner))
         self.ahead?.left_by(runner)
         self.openers.leaves(runner)
         let since? = self.held.get().get(runner) else { return }

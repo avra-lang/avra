@@ -12,7 +12,7 @@
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
-PLANTS="fmt-lossless traps clock-holds wasm-refuses tool-witnesses runtime-tests runtime-mutations witness-place-kill witness-machine-store inputs externs layers bash-parse dogfooding-rules rt-header pkgs-witness"
+PLANTS="fmt-lossless traps clock-holds tool-witnesses runtime-tests runtime-mutations witness-place-kill witness-machine-store inputs externs layers bash-parse dogfooding-rules rt-header pkgs-witness"
 case ${1:-} in
     --list) printf '%s\n' $PLANTS; exit 0 ;;
     --pick)
@@ -52,10 +52,6 @@ case $plant in
     clock-holds)
         printf '#include <unistd.h>\nvoid avra_planted_wait(void) { sleep(1); }\n' >runtime/avra_planted.c
         word='avra_planted.c'
-        ;;
-    wasm-refuses)
-        sed -i.planted "s/^check package '@std\/process' || fail=1$/check package '@std\/planted' || fail=1/" tools/wasm-refuses.sh
-        word='@std/planted'
         ;;
     tool-witnesses)
         printf '#!/bin/sh\n[ "$1" = --self-test ] && exit 0\n' >tools/planted_selftest.sh

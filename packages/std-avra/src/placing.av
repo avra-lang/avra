@@ -16,7 +16,7 @@ use features.rest_seats.lowers.{AvraLowering as RestSeatsLowering}
 use features.spread.seats.{AvraLowering as SpreadLowering}
 use features.spread.voices.{spread_variant}
 use items.{AvraCause, AvraSymbol, AvraTypeMember, AvraVoice}
-use layouts.{avra_defaulted, avra_seat_writes_through, avra_seats, seat_word}
+use layouts.{avra_defaulted, avra_seat_writes_through, avra_seats, rest_seat, seat_word}
 use features.generics.lowers.{AvraLowering as GenericsLowering}
 use features.generics.read_over.{AvraCalleeRead}
 use trait_defaults.{AvraLowering as TraitDefaultsLowering}
@@ -64,11 +64,13 @@ export impl AvraLowering {
         if i < given.length { self.handed_place(given[i]) } else { null }
     }
 
-    /// The seat each of the arguments `given` fills among seats named `names`: where it stands, past the record spreads
+    /// The seat each of the arguments `given` fills among `seats`, named `names`: where it stands, past the record spreads
     /// before it, or the seat its name names; none (-1) for a record spread, whose fields fill seats by their names —
     /// said at the call `e` where a name is no seat's, two arguments fill one seat, or the callee is a value, whose seats
     /// `names` none, as its typing says it.
-    fn placed_at(e: int, given: List<int>, names: List<string>?) -> List<int>? {
+    fn placed_at(e: int, given: List<int>, names: List<string>?, seats: List<SyntaxType>) -> List<
+        int,
+    >? {
         let words = given.map(self.argument_name)
         let named = [w! for w in words if w != null].first() ?? [self.text_of(a) for a in given if self.record_spread(a) != null]
             .first()
@@ -76,12 +78,13 @@ export impl AvraLowering {
             return self.misplaced(e, nameless_seats(named!))
         }
         let known = names ?? []
-        let at = self.seats_of_args(given, known)
+        let at = self.seats_of_args(given, known, seats)
         let stray = [words[i]! for i, j in at if j < 0 && words[i] != null].first()
         if stray != null {
             return self.misplaced(e, unnamed_seat(stray!))
         }
-        let twice = [j for i, j in at if j >= 0 && at.take(i).contains(j)].first()
+        let rest = rest_seat(seats)
+        let twice = [j for i, j in at if j >= 0 && j != rest && at.take(i).contains(j)].first()
         if twice == null { at } else { self.misplaced(e, seated_twice(known[twice!])) }
     }
 
@@ -92,8 +95,10 @@ export impl AvraLowering {
         self.shape_seen(held_type(self.shape_seen(t)))
     }
 
-    /// The seat among `names` each of the arguments `given` goes to, as the solver sends them.
-    fn seats_of_args(given: List<int>, names: List<string>) -> List<int> {
+    /// The seat of `seats`, named `names`, each of the arguments `given` goes to, as the solver sends them.
+    fn seats_of_args(given: List<int>, names: List<string>, seats: List<SyntaxType> = []) -> List<
+        int,
+    > {
         seats_given(
             given.map(
                 (n) -> SyntaxArgument {
@@ -102,6 +107,7 @@ export impl AvraLowering {
                 },
             ),
             names,
+            rest_seat(seats),
         )
     }
 
@@ -131,7 +137,7 @@ export impl AvraLowering {
 
     /// The values the seats `written` — named `names` — take at the call `e` of `given`, `defaults` the unit of each one's default:
     /// each argument of `xs` at the seat `at` places it, a spread record's field at its name's seat, a rest seat
-    /// the list of those at it or past it, every other seat its default, run at the call. None where a seat has no layout
+    /// the list of those at it, every other seat its default, run at the call. None where a seat has no layout
     /// or no default. Values no node names stand in seat order, a rest seat's its list already.
     fn seats_filled(
         e: int,
@@ -142,7 +148,7 @@ export impl AvraLowering {
         xs: List<AvraValue>,
         at: List<int>,
     ) -> AvraArgs? {
-        let rest = if given.is_empty() && !xs.is_empty() { null } else { self.rest_seat(written) }
+        let rest = if given.is_empty() && !xs.is_empty() { null } else { rest_seat(written) }
         let past = at.find_index((j) -> rest == null && j >= written.length)
         if past != null {
             return self.misseated(e, past_seats(given.length, written.length))
@@ -168,7 +174,7 @@ export impl AvraLowering {
     /// holds it: what a callee takes that reads no seat by its place — a closure, a row, a verb. Refused where one is past
     /// the last seat.
     fn seated_in_turn(e: int, seats: List<SyntaxType>, xs: List<AvraValue>, at: List<int>) -> AvraArgs? {
-        if self.rest_seat(seats) == null && at.any((j) -> j >= seats.length) { return self.misseated(e, past_seats(xs.length, seats.length)) }
+        if rest_seat(seats) == null && at.any((j) -> j >= seats.length) { return self.misseated(e, past_seats(xs.length, seats.length)) }
         let fit? = self.placed_fit(seats, xs, at) else { return null }
         self.fitted(e, fit.map(it.own), fit)
     }
@@ -238,7 +244,7 @@ export impl AvraLowering {
             )
         }
         let seats = self.method_seats(e, m, r)
-        let bare = xs.length >= seats.length && self.rest_seat(seats) == null
+        let bare = xs.length >= seats.length && rest_seat(seats) == null
         if !self.seats_named(given) && (verb || bare) { return self.nameless_taken(e, given, xs, seats) }
         let owner = dispatched ?? m.scheme.ty.args()[0].head()!
         let named_as = self.member_symbol(owner, name, m.package)
@@ -270,8 +276,8 @@ export impl AvraLowering {
     /// The arguments `xs` of the call at `e`, given as the nodes `given`, each as the one of `seats` at its own place holds
     /// it: a callee whose seats have no names takes none by name.
     fn nameless_taken(e: int, given: List<int>, xs: List<AvraValue>, seats: List<SyntaxType>) -> AvraSeatsTaken? {
-        if self.seats_named(given) && self.placed_at(e, given, null) == null { return null }
-        let at = [i for i in 0..xs.length]
+        if self.seats_named(given) && self.placed_at(e, given, null, seats) == null { return null }
+        let at = self.seated_by_place(given, seats, xs.length)
         let args? = self.seated_in_turn(e, seats, xs, at) else { return null }
         AvraSeatsTaken { args: args, placed: at }
     }
@@ -287,7 +293,8 @@ export impl AvraLowering {
         reached: fn(List<int>) -> AvraMemberReach,
     ) -> AvraSeatsTaken? {
         let names = m.scheme.seats.drop(1)
-        let placed? = (if given == null { [i for i in 0..xs.length] } else { self.placed_at(e, given!, names) }) else { return null }
+        let seats = avra_seats(m.scheme.ty).drop(1)
+        let placed? = (if given == null { [i for i in 0..xs.length] } else { self.placed_at(e, given!, names, seats) }) else { return null }
         let to = reached(placed)
         let fit? = self.placed_fit(to.seats, xs, placed) else { return null }
         let filled? = self.seats_filled(e, to.seats, names, to.defaults, given ?? [], fit, placed) else { return null }
@@ -309,7 +316,7 @@ export impl AvraLowering {
             return self.misplaced(spread!, spread_variant(name))
         }
         let names = self.members_named(head, name).first()?.scheme?.seats?.drop(1) ?? []
-        let at? = self.placed_at(e, given, names) else { return null }
+        let at? = self.placed_at(e, given, names, seats) else { return null }
         let lowered = [self.seated_arg(n, seats.get(at[i])) for i, n in given]
         if lowered.any(it == null) { return null }
         let filled? = self.seats_filled(

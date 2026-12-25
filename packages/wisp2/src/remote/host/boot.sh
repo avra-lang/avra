@@ -396,14 +396,13 @@ debuggers() {
 # what a page's module is made with, beside the LLVM the system carries: its C library, its builtins and wasm-opt. A page's spec is red without
 page_tools() {
   v=$(ls -d /usr/lib/llvm-* 2>/dev/null | sort -V | tail -1); v=${v##*-}
-  page_lacks; [ ! -s "$W/lacks" ] || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends wasi-libc "lld-$v" "libclang-rt-$v-dev-wasm32" binaryen > "$W/page.log" 2>&1
-  page_lacks; said "a page's tools: $([ -s "$W/lacks" ] && echo "none of $(cat "$W/lacks")" || echo all)"
+  [ -z "$(page_lacks)" ] || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends wasi-libc "lld-$v" "libclang-rt-$v-dev-wasm32" binaryen > "$W/page.log" 2>&1
+  l=$(page_lacks); said "a page's tools: ${l:+none of }${l:-all}"
 }
-# which of those are not here, kept for whoever asks how this runner stands
+# which of those are not here
 page_lacks() {
   { command -v wasm-opt >/dev/null || echo wasm-opt; command -v "wasm-ld-$v" >/dev/null || echo "wasm-ld-$v"; [ -f /usr/include/wasm32-wasi/stdio.h ] || echo "WebAssembly's libc"
-    ls /usr/lib/llvm-"$v"/lib/clang/*/lib/wasi/*builtins* >/dev/null 2>&1 || echo "WebAssembly's builtins"; } | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }' > "$W/lacks.next"
-  mv "$W/lacks.next" "$W/lacks"
+    ls /usr/lib/llvm-"$v"/lib/clang/*/lib/wasi/*builtins* >/dev/null 2>&1 || echo "WebAssembly's builtins"; } | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }'
 }
 # one after the other, since apt lets in one at a time
 { page_tools; debuggers; } &

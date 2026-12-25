@@ -2226,6 +2226,20 @@ int avra_trap_unwinding(void) {
 
 static void ctx_restored(void* frame);
 
+#ifdef __wasm__
+// A PAGE'S CATCH POINT STANDS APART. What carries a waiting task's frames off a page's stack and back takes no `try` in
+// them, so the `try` has a fn to itself, left out of that by its name (packages/std-link/src/module.av): it keeps nothing
+// of its own over a wait, and is entered anew when the frames come back. It is called through a pointer, so the frames
+// above it are still known to wait.
+static int64_t avra_guard_apart(GuardCode code, void* on, Guard* g) {
+    if (setjmp(g->at) != 0) return 1;
+    (void)code(on); // LICENSED calls.no_unwind: a trap the body raises is caught here
+    return 0;
+}
+
+static int64_t (*volatile guard_apart)(GuardCode, void*, Guard*) = avra_guard_apart;
+#endif
+
 // `code` run on `on`: whether it trapped, its words kept.
 static int64_t guard_called(GuardCode code, void* on) {
     Guard g;
@@ -2238,13 +2252,23 @@ static int64_t guard_called(GuardCode code, void* on) {
     // trap leaves no block's end to hand it back.
     void* frame = avra_task_local->slot[AVRA_SLOT_CTX];
     avra_rc_retain(frame);
+#ifdef __wasm__
+    // entered anew, it leaves the stack where the task before this one stood
+    void* mine = shadow_get();
+    int64_t caught = guard_apart(code, on, &g);
+    shadow_set(mine);
+    if (caught) {
+#else
     if (setjmp(g.at) != 0) {
+#endif
         guard_close(&g);
         ctx_restored(frame);
         avra_rc_release(frame);
         return 1;
     }
+#ifndef __wasm__
     (void)code(on); // LICENSED calls.no_unwind: a trap the body raises is caught here
+#endif
     guard_close(&g);
     avra_rc_release(frame);
     if (g.owed == NULL) return 0;

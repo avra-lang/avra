@@ -12,6 +12,9 @@
 set -eu
 
 . "$(dirname "$0")/lib/tree.sh"
+. "$here/lib/avra3.sh"
+avra=${AVRA:-$(cd "$tree" && standing_avra3)} || exit 1
+export AVRA_STD="$tree/packages"
 which=${1:-all}
 sizes=${ROWS:-"1000 10000 100000"}
 scratch_dir work
@@ -19,12 +22,13 @@ scratch_also 'kill $(jobs -p) 2>/dev/null || true'
 
 native() {
     cp -R "$tree/tools/ui-bench" "$work/native"
-    "$avra" build "$work/native/native" >"$work/n.out" 2>"$work/n.err" || { cat "$work/n.err"; echo "ui-bench: the native bench did not build"; return 1; }
+    "$avra" build --release "$work/native/native" >"$work/n.out" 2>"$work/n.err" || { cat "$work/n.err"; echo "ui-bench: the native bench did not build"; return 1; }
     bin=$(tail -1 "$work/n.out")
+    told=$("$avra" build --instruments "$work/native/native" 2>"$work/n.err" | tail -1)
     for n in $sizes; do
         echo "=== native, $n rows"
         ROWS=$n "$bin"
-        echo "peak memory: $(ROWS=$n AVRA_MEM_STATS=1 "$bin" 2>&1 >/dev/null | sed -n 's/^mem: peak \(.*\)$/\1/p' | head -1)"
+        echo "peak memory: $(ROWS=$n AVRA_MEM_STATS=1 "$told" 2>&1 >/dev/null | sed -n 's/^mem: peak \(.*\)$/\1/p' | head -1)"
     done
 }
 
@@ -38,7 +42,7 @@ browser() {
         if [ "${MODE:-}" = windowed ]; then
             sed "s/^mount(view)\$/mount(view_windowed)/; s/^use @ui.bench.{\(.*\)}\$/use @ui.bench.{\1, view_windowed}/" "$d/ui-bench/src/main.av" > "$d/ui-bench/src/m.av" && mv "$d/ui-bench/src/m.av" "$d/ui-bench/src/main.av"
         fi
-        "$avra" build --target wasm --wasm_reactor "$d/ui-bench" >"$d/out.txt" 2>"$d/err.txt" || { cat "$d/err.txt"; echo "ui-bench: the web bench did not build"; return 1; }
+        "$avra" build --target wasm "$d/ui-bench" >"$d/out.txt" 2>"$d/err.txt" || { cat "$d/err.txt"; echo "ui-bench: the web bench did not build"; return 1; }
         wasm=$(tail -1 "$d/out.txt")
         node "$tree/tools/ui-bench/serve.mjs" "$wasm" "$tree/runtime/dom" >"$d/serve.txt" 2>&1 &
         tries=0

@@ -27,11 +27,15 @@ export fn module_tools() -> Result<ModuleTools, string> {
     .Ok(ModuleTools { way: way, optimizer: tool_at(OPTIMIZER, path) })
 }
 
-/// The module `out` linked of the objects clang reads as `objects`, then `words` and `libraries`, and made small.
-export fn module_linked(out: string, objects: string, words: List<string>, libraries: List<string>) -> Result<
-    string,
-    string,
-> {
+/// The module `out` linked of the objects clang reads as `objects`, then `words` and `libraries`, and made small; `twin`
+/// beside it where one is asked for, made while the whole module stands, whose names the optimizer is told a fn by.
+export fn module_linked(
+    out: string,
+    objects: string,
+    words: List<string>,
+    libraries: List<string>,
+    twin: string? = null,
+) -> Result<string, string> {
     let tools = module_tools()?
     let c = Clang.found(tools.way) catch e -> { fail e.describe().message }
     let whole = "${out}.whole"
@@ -43,17 +47,24 @@ export fn module_linked(out: string, objects: string, words: List<string>, libra
             .concat(libraries)
             .concat(["-o", whole]),
     )?
-    let small = optimized(tools.optimizer, shrinking(whole, out), out)
+    let made = made_small(tools.optimizer, whole, out, twin)
     cleared(whole)
-    small
+    made
+}
+
+/// The module at `whole` made small at `out`, then its twin at `twin` where one is asked for.
+fn made_small(optimizer: Tool, whole: string, out: string, twin: string?) -> Result<string, string> {
+    let _ = optimized(optimizer, shrinking(whole, out), out)?
+    let beside? = twin else { return .Ok(out) }
+    optimized(optimizer, unwinding(whole, beside), beside)
 }
 
 /// WHERE A MODULE'S OWN DATA BEGINS: past the low 64 KiB, which the runtime reads as holding no box. Data laid lower is
 /// taken for none, so what a write would open first is written where it lies.
 const DATA_BASE: int = 65536
 
-/// The words every module is linked by: its machine, where its data begins, no names and no DWARF, a reactor's start, and
-/// every name found nowhere told at once.
+/// The words every module is linked by: its machine, where its data begins, no DWARF, a reactor's start, and every name
+/// found nowhere told at once. Its fns' names stand until the optimizer, which is told some by name, writes none.
 export fn module_words(target: BuildTarget) -> List<string> {
     target
         .words()
@@ -63,7 +74,7 @@ export fn module_words(target: BuildTarget) -> List<string> {
                 "-Wno-deprecated",
                 "-mexec-model=reactor",
                 "-Wl,--global-base=${DATA_BASE}",
-                "-Wl,--strip-all",
+                "-Wl,--strip-debug",
                 "-Wl,--error-limit=0",
             ],
         )
@@ -99,28 +110,39 @@ const NEWER_FEATURES: List<string> = ["bulk-memory-opt", "call-indirect-overlong
 /// first. Fns are numbered by how often each is called, so the most called is the shortest to call; the data stands whole,
 /// since a module travels compressed, where a run of zeros costs less than the header that would cut it out.
 export fn shrinking(whole: string, out: string) -> List<List<string>> {
-    let small = ["-Oz", "--reorder-functions", whole, "-o", out]
+    let small = ["-Oz", "--reorder-functions"].concat(UNTOLD).concat([whole, "-o", out])
     featured(["--skip-pass=memory-packing"].concat(small)).concat(featured(small))
 }
 
+/// The optimizer's words that leave out what a linker tells of a module and no page reads.
+@source
+const UNTOLD: List<string> = ["--strip-producers", "--strip-target-features"]
+
 /// The optimizer's words that make of `module` its twin `out`, each way to ask it in turn: every fn a task may wait under
-/// unwinds its frames into memory where it waits, and winds them again as it goes on.
+/// unwinds its frames into memory where it waits, and winds them again as it goes on, but for the one that stands apart. The
+/// module is made small first, so no frame is unwound that a caller takes in.
 export fn unwinding(module: string, out: string) -> List<List<string>> {
     featured(
         [
+            "-Oz",
             "--asyncify",
             "--pass-arg=asyncify-imports@${HANDS_OVER.join(",")}",
+            "--pass-arg=asyncify-removelist@${STANDS_APART}",
             "-Oz",
-            module,
-            "-o",
-            out,
-        ],
+        ]
+            .concat(UNTOLD)
+            .concat([module, "-o", out]),
     )
 }
 
 /// The two rows of its page through which a program that runs tasks hands its thread over (runtime/avra_fiber.c).
 @source
 const HANDS_OVER: List<string> = ["avra_host.switch", "avra_host.idle"]
+
+/// The runtime's fn that holds a guarded run's catch point, which no optimizer need know how to unwind: it is entered anew
+/// instead (runtime/avra_runtime.c).
+@source
+const STANDS_APART: string = "avra_guard_apart"
 
 /// `words` told each set of features in turn, the newest optimizer's first.
 fn featured(words: List<string>) -> List<List<string>> { [FEATURES.concat(newer).map("--enable-${it}").concat(words) for newer in [NEWER_FEATURES, []]] }
@@ -133,9 +155,6 @@ fn optimized(optimizer: Tool, ways: List<List<string>>, out: string) -> Result<s
     }
     fail "`${OPTIMIZER}` made no module of the one linked: ${said}"
 }
-
-/// The twin `out` of the module at `module`, for a page that cannot suspend a stack.
-export fn twin_made(module: string, out: string) -> Result<string, string> { optimized((module_tools()?).optimizer, unwinding(module, out), out) }
 
 /// The optimizer's name.
 const OPTIMIZER: string = "wasm-opt"

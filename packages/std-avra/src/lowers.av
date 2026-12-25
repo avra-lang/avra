@@ -69,7 +69,8 @@ use avra.{
     AvraInstance,
 }
 use grammar.literal.{PINNED_ROLE}
-use names.{AVRA_SCOPING, names_broken, unbrought}
+use imports.{is_spec}
+use names.{AVRA_SCOPING, names_broken, unbrought, undefined, use_line}
 use tabled.{uneven_rows}
 use walks.{walked}
 use feature.{CLOSES_ROLE, NUMBERS_ROLE, RECEIVER_ROLE}
@@ -187,7 +188,6 @@ use state_reads.{AvraLowering as StateReadsLowering}
 use features.lists.plans.{AvraLowering as PlansLowering}
 use told.{rendered}
 use items.{
-    RECEIVER,
     LISTED,
     AvraItemKind,
     AvraPackageFile,
@@ -592,8 +592,8 @@ export type AvraFrameRead = { states: List<AvraSymbol>, unnamed: bool, callees: 
 export fn no_frame_reads(_name: AvraSymbol) -> AvraFrameReads { AvraFrameReads { states: [], unnamed: true } }
 
 /// What a definition is lowered under: the types its file sees, the fns the host defines, the type its fns belong to
-/// where it is a file of the prelude's verbs, whether a name is known beyond it — asked of each name it reads — and the
-/// top-level run-time bindings of its file, which a fn body never reads.
+/// where it is a file of the prelude's verbs, whether a name is known beyond it — asked of each name it reads — and why
+/// one missing there is refused.
 export type AvraPieceSeen = {
     layers: AvraLayers,
     /// The module-level `state` its file sees as a name: the symbol of the unit keeping its box; none for any other name.
@@ -602,7 +602,7 @@ export type AvraPieceSeen = {
     fills: List<AvraHoleFill> = [],
     owner: SyntaxHead? = null,
     known: fn(string) -> bool = (_n) -> true,
-    aloft: List<string> = [],
+    missing: fn(string) -> AvraVoice = (n) -> undefined(n),
     /// The fns the file moves aside, each its definition filed under its moved name.
     moved: List<string> = [],
     here: AvraSourceFile? = null,
@@ -716,7 +716,8 @@ fn started_typed(
                 (n) -> declared.params_of(typed.head(n)),
                 file.meant,
                 typed.resolved,
-            ).told(seen.aloft),
+                runs: seen.here == null || is_spec(seen.here!),
+            ).told(seen.missing),
             seen.contexts,
             file.types.said,
         )
@@ -1129,7 +1130,7 @@ impl AvraLowering {
         if t.refused() || unread { return self.refuse(e, refused_value()) }
         if t.open() { return self.refuse(e, untyped()) }
         let unseen? = t.heads().find((h) -> !self.sees_type(h)) else { return self.refuse(e, unlaid(t)) }
-        self.refuse(e, unseen_type(unseen.name()))
+        self.refuse(e, unseen_type(unseen) with { cause: AvraCause.Follows })
     }
 
     /// Whether a declaration this body reads answers the head `h` — a type laid out or over a shape, a trait, a file that
@@ -2107,12 +2108,14 @@ impl AvraLowering {
     /// The seat each of the arguments `given` to the member `name` of the type `owner` the call `e` takes fills — by place, or
     /// by the name it is passed by — the receiver's seat passed over.
     fn member_seated(e: int, owner: SyntaxType, name: string, given: List<int>) -> AvraSeated {
-        let s? = (self.member_on(owner, name, e) ?? self.static_member(owner, name, e))?.scheme else { return AvraSeated { names: [], writes: [] } }
-        let all = avra_seat_writes(s.ty)
-        let states = avra_seat_states(s.ty)
-        let past = if s.seats.first() == RECEIVER || all.length == given.length + 1 { 1 } else { 0 }
-        let seats = s.seats.drop(past)
-        seated_at(seats, all.drop(past), states.drop(past), self.seats_of_args(given, seats))
+        let m? = self.member_on(owner, name, e) ?? self.static_member(owner, name, e) else { return AvraSeated { names: [], writes: [] } }
+        let seats = m.scheme.seats.drop(1)
+        seated_at(
+            seats,
+            avra_seat_writes(m.scheme.ty).drop(1),
+            avra_seat_states(m.scheme.ty).drop(1),
+            self.seats_of_args(given, seats, avra_seats(m.scheme.ty).drop(1)),
+        )
     }
 
     /// The seat each of the arguments `given` to the member `name` of a value of type `owner` the call `e` takes fills: a
@@ -3857,7 +3860,8 @@ fn callee_called(
         .Closure or .Row(_) or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> null,
     }
     let names = scheme?.seats
-    let placed? = cx.placed_at(e, given, names) else { return null }
+    let seats = avra_seats(cx.read_type(at.node))
+    let placed? = cx.placed_at(e, given, names, seats) else { return null }
     let writes = match callee {
         .Defined(_) or .Closure -> avra_seat_writes(cx.read_type(at.node)),
         .Row(row) -> if rt_sig_of(row) == null { avra_seat_writes(cx.read_type(at.node)) } else { [] },
@@ -3871,7 +3875,6 @@ fn callee_called(
     if !cx.exclusive(e, given, seated_at(names ?? [], writes, states, placed)) { return null }
     if callee is .Closure && at.held == null && at.late == null && !cx.root_primed(at.node) { return null }
     let framing = cx.framed_args(callee, given, placed, false, writes.any(it))
-    let seats = avra_seats(cx.read_type(at.node))
     let over = cx.callee_over(at.node, callee, seats, given, placed)
     let xs? = (cx with { in_frame: framing, as_own: over.kept }).seated_args(
         over.seats,
@@ -4972,16 +4975,12 @@ fn unsigned(name: string) -> AvraVoice {
 /// A value's type is learned from what it says of itself; typing says so where it is this body's mistake, so here it follows.
 fn untyped() -> AvraVoice { UNLEARNED.said({}) with { cause: AvraCause.Follows } }
 
-/// A value's type lays out.
-/// A type is read where a declaration of it stands: a name no declaration read answers names no type.
-export fn unseen_type(name: string) -> AvraVoice {
-    AvraVoice {
-        said: "`${name}` names no type — no declaration this program reads declares it",
-        help: "declare `${name}`, or `use` the module that exports it",
-        cause: AvraCause.Follows,
-    }
+/// A type is read where a declaration of it stands: one no declaration read answers is brought from its home.
+export fn unseen_type(h: SyntaxHead) -> AvraVoice {
+    undefined(h.name(), if h.home().is_empty() { [] } else { [use_line(h.home(), h.name())] })
 }
 
+/// A value's type lays out.
 export fn unlaid(t: SyntaxType) -> AvraVoice {
     AvraVoice { said: "a value of `${avra_shown(t)}` has no layout", cause: AvraCause.Follows }
 }

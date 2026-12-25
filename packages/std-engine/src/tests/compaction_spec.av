@@ -1536,3 +1536,213 @@ spec "a compaction is owed by what was let go of" {
         )
     }
 }
+
+/// How many seconds are a day.
+const DAY: int = 86400
+
+/// More room than any disk has: a store asked to leave so much free is short of it.
+const NEVER_FREE: int = 1000000000000000
+
+/// The frontier `name` of the store in `dir` told as last kept `secs` ago.
+fn kept_ago(dir: EnginePath, name: string, secs: int) {
+    let store = disk_store(dir)
+    Engine.opened(store, definitions()).kept_by(name, null, (wall_secs() - secs) * 1000)
+    store.closed()
+}
+
+/// One job of the store in `dir`, `spare` octets of its disk to stand free: whether a compaction was owed, whether old programs
+/// were let go of, and which of `names` are kept once it ended.
+fn job_short(dir: EnginePath, spare: int, names: List<string>) -> string {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions())
+    e.retired_told()
+    let owed = e.compaction_owed(spare)
+    let gave = e.older_let_go(owed)
+    if owed.owed() { let _ = e.compacted() }
+    "${owed.owed()} ${gave} ${stood(e, names)}"
+}
+
+/// Which of `names` the store of `e` keeps.
+fn stood(e: Engine, names: List<string>) -> string { names.filter((n) -> e.stands_kept(n, LAYOUT)).join("") }
+
+/// Whether so many jobs, one after another, say `says` of a store of the programs `ran`, each last run so many seconds ago.
+fn jobs_of(case: string, ran: Map<string, int>, spare: int, says: List<string>) -> Same {
+    in_dir(
+        case,
+        (dir) -> {
+            for name in ran.keys() { let _ = ran_kept(dir, name, null, name) }
+            for name, secs in ran { kept_ago(dir, name, secs) }
+            same(
+                [job_short(dir, spare, ran.keys()) for _i in 0..says.length].join(" | "),
+                says.join(" | "),
+            )
+        },
+    )
+}
+
+/// One of many questions that read the source, each with an answer of its own.
+fn counted(i: int) -> EngineAsk { EngineQuestion { query: "counted", arguments: "${i}".bytes() }.keyed() }
+
+fn definitions_counted() -> List<EngineDefinition> {
+    definitions().concat(
+        [
+            EngineDefinition {
+                query: "counted",
+                body_print: code_print("1"),
+                input: false,
+                run: (e, a) -> Words {
+                    words: "${a.text()!} ${Words.from_saved(e.asked(source()))!.words}",
+                }.saved(),
+            },
+        ],
+    )
+}
+
+/// One process of the program `name`: its source is `letters` long, and three hundred questions read it, so what it keeps is what it
+/// answered and little else.
+fn read_kept(dir: EnginePath, name: string, letters: int) {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions_counted())
+    e.set(source(), Words { words: ["x" for _i in 0..letters].join("") }.saved())
+    for i in 0..300 { let _ = e.asked(counted(i)) }
+    e.kept_frontier(name)
+}
+
+/// Whether `stand` alone are kept of the programs `ran`, each last run so many days ago on a source of so many letters, once a
+/// job lets go of what held `short` hundredths of their store.
+fn weighed(case: string, ran: Map<string, List<int>>, short: int, stand: string) -> Same {
+    in_dir(
+        case,
+        (dir) -> {
+            for name, of in ran { read_kept(dir, name, of[1]) }
+            for name, of in ran { kept_ago(dir, name, of[0] * DAY) }
+            let store = disk_store(dir)
+            defer store.closed()
+            let e = Engine.opened(store, definitions())
+            let _ = e.older_let_go(
+                EngineOwed {
+                    octets: 100,
+                    kept_octets: 100,
+                    segments: 1,
+                    kept_segments: 1,
+                    short: short,
+                    old: true,
+                },
+            )
+            same(stood(e, ran.keys()), stand)
+        },
+    )
+}
+
+spec "a store and the room on its disk" {
+    then "with room it lets go of nothing for its size, and owes nothing" {
+        jobs_of("with_room", {"a": 9 * DAY, "b": 2 * DAY, "c": 60}, 0, ["false false abc"])
+    }
+    then "with too little it keeps every program run in its last day, though minutes apart, and owes nothing for them" {
+        jobs_of(
+            "short_recent",
+            {"a": 20 * 3600, "b": 3600, "c": 600, "d": 60},
+            NEVER_FREE,
+            ["false false abcd", "false false abcd"],
+        )
+    }
+    then "with less than all its octets free it lets every older one go at once, and is owed nothing after" {
+        jobs_of(
+            "short_old",
+            {"a": 2 * DAY, "b": 9 * DAY, "c": 3600, "d": 60},
+            NEVER_FREE,
+            ["true true cd", "false false cd"],
+        )
+    }
+    then "that day is counted from its last run, so one left alone keeps what it was left with" {
+        jobs_of("left_alone", {"a": 7 * DAY + 3600, "b": 7 * DAY}, NEVER_FREE, ["false false ab"])
+    }
+    then "the oldest goes first, and no more than held what is missing" {
+        weighed("oldest_first", {"a": [9, 1], "b": [3, 2], "c": [6, 3], "d": [0, 4]}, 10, "bcd")
+    }
+    then "a second goes where the oldest held too little" {
+        weighed("oldest_two", {"a": [9, 1], "b": [3, 2], "c": [6, 3], "d": [0, 4]}, 40, "bd")
+    }
+    then "copies of one program weigh as one" {
+        // eight programs, seven of them one: a quarter of them would be two
+        weighed(
+            "copies",
+            {
+                "a": [0, 1],
+                "b": [2, 1],
+                "c": [3, 1],
+                "d": [4, 1],
+                "e": [5, 1],
+                "f": [6, 1],
+                "g": [7, 1],
+                "h": [9, 2],
+            },
+            25,
+            "abcdefg",
+        )
+    }
+    then "what a program let go of alone held goes from the disk, and nothing another holds" {
+        in_dir(
+            "short_disk_holds",
+            (dir) -> {
+                let names = ["a", "b", "c"]
+                let blobs = [ran_kept(dir, names[i], null, w).blob for i, w in ["a", "bb", "ccc"]]
+                kept_ago(dir, "b", 9 * DAY)
+                let job = job_short(dir, NEVER_FREE, names)
+                same(
+                    "${job} | ${blobs.map("${holds(dir, it)}").join(" ")}",
+                    "true true ac | true false true",
+                )
+            },
+        )
+    }
+    then "a program let go of stays so though what it kept is another's too, and lies here yet" {
+        in_dir(
+            "let_go_of_alike",
+            (dir) -> {
+                for n in ["a", "b"] { let _ = ran_kept(dir, n, null, "alike") }
+                kept_ago(dir, "a", 2 * DAY)
+                same(
+                    [job_short(dir, NEVER_FREE, ["a", "b"]) for _i in 0..2].join(" | "),
+                    "true true b | false false b",
+                )
+            },
+        )
+    }
+    then "a program let go of for its room is kept again by its next run" {
+        in_dir(
+            "run_again",
+            (dir) -> {
+                for n in ["a", "b"] { let _ = ran_kept(dir, n, null, n) }
+                kept_ago(dir, "a", 2 * DAY)
+                let store = disk_store(dir)
+                let e = Engine.opened(store, definitions())
+                let let_go = e.older_let_go(e.compaction_owed(NEVER_FREE)) &&
+                    e.retired("a") &&
+                    !e.retired("b")
+                store.closed()
+                let worked = ran_kept(dir, "a", null, "a").worked
+                let again = disk_store(dir)
+                let kept = !Engine.opened(again, definitions()).retired("a")
+                again.closed()
+                facts({"let go of": let_go, "nothing worked out again": !worked, "kept": kept})
+            },
+        )
+    }
+    then "a compaction is owed at a quarter more than was kept only on a short disk, for an old program at once, and never by an empty store" {
+        let owes = (octets: int, short: int, old: bool) -> EngineOwed {
+            octets: octets,
+            kept_octets: 100,
+            segments: 1,
+            kept_segments: 1,
+            short: short,
+            old: old,
+        }.owed()
+        same(
+            "${owes(124, 1, false)} ${owes(125, 1, false)} ${owes(125, 0, false)} ${owes(100, 1, true)} ${owes(0, 1, true)}",
+            "false true false true false",
+        )
+    }
+}

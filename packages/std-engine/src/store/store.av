@@ -91,7 +91,7 @@ export trait EngineStore {
     /// `kept_through` keeps. A step writes again `copy_most` octets at most, or one segment where that holds more.
     fn sweeping(spare: int, copy_most: int)
 
-    /// The octets free where the store lies.
+    /// The octets free where the store lies; -1 where nothing says.
     fn room() -> int
 
     /// What `keep` names kept through the sweep, and what every live lease holds.
@@ -229,12 +229,12 @@ once fn unnamed_root() -> string { unnamed_print() }
 /// The file in a root that says when it was last used: in seconds of the wall clock, and by its own time.
 const USED: string = "used"
 
-/// The least time between two stamps of one root: far inside the reaper's window, far above a publish's.
-const RESTAMP_NS: int = 60000000000
+/// The least seconds between two stamps of one root: far inside the reaper's window, far above a publish's.
+const RESTAMP_SECS: int = 60
 
 extern fn avra_now_ns() -> int
 
-/// Each root this process opened, by when its stamp was last written.
+/// Each root this process opened, by when it last wrote its stamp or found it fresh.
 once fn used_roots() -> Cell<Map<string, int>> { Cell.new({}) }
 
 /// Writes `root`'s used stamp and files when, in this process too. A stamp that could not be written lets the root be reaped as an old one,
@@ -248,14 +248,19 @@ fn stamped(root: string) {
 /// When the root at `root` was last used, as its stamp says; none where it says none.
 export fn used_at(root: string) -> int? { parse_int(text_at(joined_path(root, USED)) ?? "") }
 
-/// Marks `root` used now: once per open, so a root kept warm by a compiler is not taken for an old one.
-export fn marked_used(root: string) { stamped(root) }
+/// Marks `root` used now, at an open: one whose stamp is younger than `RESTAMP_SECS` keeps it, so commands run one after another write
+/// one stamp between them.
+export fn marked_used(root: string) {
+    // LICENSED input.clock: when a root was last used, read only to let go of one nobody uses
+    let since = wall_secs() - (used_at(root) ?? 0)
+    if since >= 0 && since < RESTAMP_SECS { used_roots().put(root, avra_now_ns()) } else { stamped(root) }
+}
 
-/// Refreshes `root`'s used stamp on a publish, at most once per `RESTAMP_NS`, so a store open past the reaper's window
+/// Refreshes `root`'s used stamp on a publish, at most once per `RESTAMP_SECS`, so a store open past the reaper's window
 /// is not taken for an old one.
 export fn refreshed_used(root: string) {
     let last? = used_roots().get().get(root) else { return }
-    if avra_now_ns() - last < RESTAMP_NS { return }
+    if avra_now_ns() - last < RESTAMP_SECS * 1000000000 { return }
     stamped(root)
 }
 
@@ -339,7 +344,7 @@ impl EngineStore for EngineMemoryStore {
 
     fn sweeping(_spare: int, _copy_most: int) {}
 
-    fn room() -> int { 0 }
+    fn room() -> int { -1 }
 
     fn kept_through(_keep: EngineHashes) {}
 

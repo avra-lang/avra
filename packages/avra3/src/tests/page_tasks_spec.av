@@ -7,6 +7,18 @@ const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\
 /// It waits on a channel that only a task it spawned fills, then on a task's answer.
 const WAITS: string = "use @std.task.{Sink, unbounded_channel}\nfn feed(to: Sink<int>, n: int) -> bool { to.send(n + 1) }\nlet line = unbounded_channel<int>()\nlet _ = spawn feed(line.sink, 41)\nlet t = spawn { 7 }\nprintln(\"\${line.source.next() ?? 0} \${t.await}\")\n"
 
+/// Six tasks at once, each a guarded run that waits in frames of its own under another that waits before it and after: the
+/// inner one traps from the third on, the outer one in every second.
+const GUARDS: string = "use @std.meta.{guarded}\nuse @std.time.{ms, sleep}\n\nfn deep(n: int, at: int) -> int {\n    if n == 0 {\n        sleep(ms(at % 4 + 1))\n        return [1, 2][at]\n    }\n    let words = [\"\${n}\", \"\${at}\"]\n    let below = deep(n - 1, at)\n    below + words.join(\"\").length\n}\n\nfn inner(at: int) -> string {\n    let got: Cell<int> = Cell.new(0)\n    let why = guarded(() -> {\n        got.set(deep(5, at))\n        true\n    })\n    sleep(ms(2))\n    \"\${got.get()}\${if why == null { \"\" } else { \" caught\" }}\"\n}\n\nfn both(at: int) -> string {\n    let said: Cell<string> = Cell.new(\"\")\n    let why = guarded(() -> {\n        sleep(ms(1))\n        said.set(inner(at))\n        sleep(ms(3))\n        [9][at % 2] == 9\n    })\n    sleep(ms(1))\n    \"\${said.get()}\${if why == null { \"\" } else { \" caught\" }}\"\n}\n\nfn main() {\n    let all = [spawn both(at) for at in 0..6]\n    println([t.await for t in all].join(\", \"))\n}\n\nmain()\n"
+
+const GUARDED: string = "11, 12 caught, 0 caught, 0 caught caught, 0 caught, 0 caught caught"
+
+/// Eight tasks, each caught in a guarded run that sets a context: the value it held ends as the guard catches, and its end
+/// waits, while the frames of the others come and go.
+const SLOW_END: string = "use @std.meta.{guarded}\nuse @std.time.{ms, sleep}\n\ntype Slow = {\n    at: int,\n    defer { let _ = within ms(500) { slowly(self.at) } catch _ -> 0 }\n}\n\nctx slow: Slow? = null\nstate ended: List<int> = []\n\nfn slowly(at: int) -> int {\n    let before = \"\${at}\${at + 1}\"\n    sleep(ms(at % 3 + 1))\n    if before == \"\${at}\${at + 1}\" { ended = ended.concat([at]) }\n    1\n}\n\nfn deep(n: int, at: int) -> int {\n    if n == 0 {\n        sleep(ms(at % 3 + 1))\n        return [1][(ctx.slow?.at ?? 0) + 1]\n    }\n    deep(n - 1, at) + 1\n}\n\nfn kept(at: int) -> string {\n    let why = guarded(() -> {\n        ctx slow = Slow { at: at }\n        deep(at, at) == 0\n    })\n    sleep(ms(1))\n    if why == null { \"ran on\" } else { \"\${at} caught\" }\n}\n\nfn main() {\n    let all = [spawn kept(at) for at in 0..8]\n    println([t.await for t in all].join(\", \"))\n    println(\"\${ended.length} ended\")\n}\n\nmain()\n"
+
+const ENDED: string = "0 caught, 1 caught, 2 caught, 3 caught, 4 caught, 5 caught, 6 caught, 7 caught\n8 ended"
+
 /// The package whose program is `text`.
 fn program(text: string) -> Map<string, string> { {"avra.toml": MANIFEST, "src/main.av": text} }
 
@@ -14,4 +26,9 @@ spec "a page's program" {
     then "that waits on its tasks runs where a page suspends a stack" { same(page_run(program(WAITS)), "42 7") }
     then "that waits on its tasks runs by its twin where a page cannot" { same(page_run(program(WAITS), twin: true), "42 7") }
     then "that runs none is run with no host for tasks" { same(page_run(program("println(\"here\")\n")), "here") }
+    then "whose guarded runs wait catches each its own trap where a page suspends a stack" { same(page_run(program(GUARDS)), GUARDED) }
+    then "whose guarded runs wait catches each its own trap by its twin" { same(page_run(program(GUARDS), twin: true), GUARDED) }
+    then "whose guard catches while a value it lets go waits goes on where it stood, by its twin" { same(page_run(program(SLOW_END), twin: true), ENDED) }
+    then "whose module is gone has it made again" { same(page_run(program(WAITS), lost: true), "42 7") }
+    then "whose twin is gone has it made again" { same(page_run(program(WAITS), twin: true, lost: true), "42 7") }
 }

@@ -2,6 +2,7 @@
 //! query took of its own. Beside them the instructions the build ran and the most memory it held. The record every build
 //! leaves, in counts no machine's load moves but the time.
 use @std.engine.encoding.{Encoded}
+use @std.engine.encoding.answers.{owned_by_query, owned_forgotten}
 use @std.engine.events.{unwatched}
 use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.path.{joined_path}
@@ -47,6 +48,8 @@ export type EngineWork = {
     wrote: EngineWritten = EngineWritten {},
     /// The one that read the most others, where it read more than `WIDE_READS`.
     widest: EngineWidest? = null,
+    /// How many times an answer of theirs, or a list in one, was decoded whole, whichever question read it.
+    decoded: int = 0,
 }
 
 impl EngineWork {
@@ -55,7 +58,7 @@ impl EngineWork {
 
     /// This and `other`, done for questions of the same query.
     fn plus(other: EngineWork) -> EngineWork {
-        self with { computed: self.computed + other.computed, recomputed: self.recomputed + other.recomputed, computed_same: self.computed_same + other.computed_same, found: self.found + other.found, micros: self.micros + other.micros, octets: self.octets + other.octets, wall: self.wall + other.wall, wrote: self.wrote.plus(other.wrote), widest: wider(self.widest, other.widest) }
+        self with { computed: self.computed + other.computed, recomputed: self.recomputed + other.recomputed, computed_same: self.computed_same + other.computed_same, found: self.found + other.found, micros: self.micros + other.micros, octets: self.octets + other.octets, wall: self.wall + other.wall, wrote: self.wrote.plus(other.wrote), widest: wider(self.widest, other.widest), decoded: self.decoded + other.decoded }
     }
 }
 
@@ -343,8 +346,16 @@ impl EngineProcessesFolded {
 }
 
 impl Engine {
-    /// What was done for the questions of each query, in the order each was first worked out.
-    fn work_done() -> List<EngineWork> { self.work.get().values().map(it.get()) }
+    /// What was done for the questions of each query, in the order each was first worked out, with what this process decoded
+    /// whole of their answers.
+    fn work_done() -> List<EngineWork> {
+        let own = owned_by_query()
+        let known = self.work.get()
+        [
+            ..[w.get() with { decoded: w.get().decoded + (own.get(of) ?? 0) } for of, w in known],
+            ..[EngineWork { of: of, decoded: n } for of, n in own if !known.has(of)],
+        ]
+    }
 
     /// What each step that is no question took of its own, in the order each first ended.
     fn steps_done() -> List<EngineWork> { self.steps.get().values().map(it.get()) }
@@ -451,6 +462,7 @@ impl Engine {
     /// This process's count begun: what the process that forked it did is not its to tell.
     fn work_forked() {
         unwatched()
+        owned_forgotten()
         self.work.set({})
         self.steps.set({})
         self.forked_from.set(self.keyed.get())

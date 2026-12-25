@@ -8,6 +8,7 @@ use green.{SyntaxTree, cell}
 use lexicon.{SyntaxLexed, hole_read, named_from}
 use numbers.{
     HOLE_KIND,
+    NO_KIND,
     SyntaxByKind,
     SyntaxKind,
     UNKNOWN_KIND,
@@ -91,45 +92,145 @@ impl SyntaxParser {
         if self.matches(template, template.root(), tree, tree.root(), bound) { bound } else { null }
     }
 
-    /// Whether the entry `te` of `tree` is of the shape of `pe` of `template`, each hole met bound in `bound`.
+    /// What the node `at` of `template` holds as the shape code is taken apart by: the innermost node that is the whole of
+    /// it. `chain` names the rule that writes one thing and then its steps, side by side: a call, a field and an index
+    /// after a name.
+    fn shaped(template: SyntaxTree, at: int, chain: string) -> SyntaxCodeShape {
+        mut root = at
+        while true {
+            let inside = self.significant(template, root)
+            if inside.length != 1 || !is_rule(template.kind(inside[0])) { break }
+            root = inside[0]
+        }
+        SyntaxCodeShape { tree: template, root: root, chain: self.rule_kind(chain) }
+    }
+
+    /// What each hole of `shape` stands for in the code of `tree` that ends at the entry `e`, by name, in the order the
+    /// shape writes them: the entries side by side it is made of, one but for a stretch of a list or of a chain; none
+    /// where that code is not of the shape. The steps of a chain stand side by side, so code that ends at a step is the
+    /// chain up to it.
+    fn taken(shape: SyntaxCodeShape, tree: SyntaxTree, e: int) -> Map<string, List<int>>? {
+        mut bound: Map<string, List<int>> = {}
+        if !self.shape_met(shape, tree, e, bound) { return null }
+        mut out: Map<string, List<int>> = {}
+        for name, _run in shape.tree.holes() { out.set(name, bound.get(name)!) }
+        out
+    }
+
+    /// Whether the code of `tree` that ends at `e` is of the shape `shape`, each hole bound in `bound`.
+    fn shape_met(
+        shape: SyntaxCodeShape,
+        tree: SyntaxTree,
+        e: int,
+        mut bound: Map<string, List<int>>,
+    ) -> bool {
+        let last? = self.last_step(shape) else { return self.matches(shape.tree, shape.root, tree, e, bound, shape.chain) }
+        if tree.kind(e) != shape.tree.kind(last) { return false }
+        let whole? = tree.around(e) else { return false }
+        if tree.kind(whole) != shape.chain { return false }
+        self.alike(
+            shape.tree,
+            self.significant(shape.tree, shape.root),
+            tree,
+            self.significant(tree, whole).filter(it <= e),
+            bound,
+            shape.chain,
+            true,
+        )
+    }
+
+    /// The kind of the entry code of the shape `shape` ends at.
+    fn ends_at(shape: SyntaxCodeShape) -> SyntaxKind { shape.tree.kind(self.last_step(shape) ?? shape.root) }
+
+    /// The last step of `shape` where it is a chain with one; none for any other.
+    fn last_step(shape: SyntaxCodeShape) -> int? {
+        if shape.tree.kind(shape.root) != shape.chain { return null }
+        let links = self.significant(shape.tree, shape.root)
+        if links.length > 1 { links.last() } else { null }
+    }
+
+    /// Whether the entry `te` of `tree` is of the shape of `pe` of `template`, each hole met bound in `bound`; a hole that
+    /// heads a node of the kind `chain` may stand for the chain up to the steps written after it.
     fn matches(
         template: SyntaxTree,
         pe: int,
         tree: SyntaxTree,
         te: int,
         mut bound: Map<string, List<int>>,
+        chain: SyntaxKind = NO_KIND,
     ) -> bool {
         match template.entry(pe) {
             .Hole(stands, _run) -> {
                 if !self.derives(stands, tree.kind(te)) && !self.derives(tree.kind(te), stands) { return false }
-                let name = template.hole_name(pe)
-                let was = bound.get(name)
-                if was != null {
-                    return was!.length == 1 &&
-                        self.shown_at(tree, was![0]) == self.shown_at(tree, te)
-                }
-                bound.set(name, [te])
-                true
+                self.binds(template.hole_name(pe), tree, [te], bound)
             },
             .Token(kind, place) -> tree.kind(te) == kind && tree.token_text(tree.place(te)) == template.token_text(place),
             .Node(_) -> {
-                if tree.kind(te) != template.kind(pe) { return false }
-                let ps = self.significant(template, pe)
-                let ts = self.significant(tree, te)
-                let at = ps.find_index((p) -> template.ran(p)) ?? ps.length
-                let after = if at == ps.length { 0 } else { ps.length - at - 1 }
-                if at == ps.length && ts.length != ps.length || ts.length < at + after { return false }
-                for i in 0..at {
-                    if !self.matches(template, ps[i], tree, ts[i], bound) { return false }
-                }
-                for i in 0..after {
-                    if !self.matches(template, ps[at + 1 + i], tree, ts[ts.length - after + i], bound) { return false }
-                }
-                if at < ps.length { bound.set(template.hole_name(ps[at]), ts.slice(at, ts.length - after)) }
-                true
+                let kind = tree.kind(te)
+                kind == template.kind(pe) &&
+                    self.alike(
+                        template,
+                        self.significant(template, pe),
+                        tree,
+                        self.significant(tree, te),
+                        bound,
+                        chain,
+                        kind == chain,
+                    )
             },
             .Missing(_) or .Error -> false,
         }
+    }
+
+    /// Whether the entries `ts` of `tree`, side by side, are of the shapes of `ps` of `template`: one each, but for a run
+    /// hole, which stands for the rest of its list, and — where `headed` — a hole that heads them, which stands for every
+    /// entry before those the others take.
+    fn alike(
+        template: SyntaxTree,
+        ps: List<int>,
+        tree: SyntaxTree,
+        ts: List<int>,
+        mut bound: Map<string, List<int>>,
+        chain: SyntaxKind,
+        headed: bool,
+    ) -> bool {
+        let at = if headed && self.heads(template, ps, tree, ts) { 0 } else { ps.find_index((p) -> template.ran(p)) ?? ps.length }
+        let after = if at == ps.length { 0 } else { ps.length - at - 1 }
+        if at == ps.length && ts.length != ps.length || ts.length < at + after { return false }
+        for i in 0..at {
+            if !self.matches(template, ps[i], tree, ts[i], bound, chain) { return false }
+        }
+        for i in 0..after {
+            if !self.matches(template, ps[at + 1 + i], tree, ts[ts.length - after + i], bound, chain) { return false }
+        }
+        at == ps.length ||
+            self.binds(template.hole_name(ps[at]), tree, ts.slice(at, ts.length - after), bound)
+    }
+
+    /// Whether the first of `ps` is a hole that may stand for the first of `ts` and the steps after it.
+    fn heads(template: SyntaxTree, ps: List<int>, tree: SyntaxTree, ts: List<int>) -> bool {
+        if ps.length < 2 || ts.length < ps.length { return false }
+        match template.entry(ps[0]) {
+            .Hole(stands, run) -> !run && self.derives(stands, tree.kind(ts[0])),
+            .Token(_, _) or .Node(_) or .Missing(_) or .Error -> false,
+        }
+    }
+
+    /// Binds `name` to the entries `now` of `tree` in `bound`: whether it was unbound, or bound to the same code.
+    fn binds(name: string, tree: SyntaxTree, now: List<int>, mut bound: Map<string, List<int>>) -> bool {
+        let was? = bound.get(name) else {
+            bound.set(name, now)
+            return true
+        }
+        self.same_code(tree, was, now)
+    }
+
+    /// Whether the entries `a` and `b` of `tree` are the same code: the same tokens but for trivia.
+    fn same_code(tree: SyntaxTree, a: List<int>, b: List<int>) -> bool { self.tokens_of(tree, a) == self.tokens_of(tree, b) }
+
+    /// The text of each token the entries `es` of `tree` hold, trivia left out.
+    fn tokens_of(tree: SyntaxTree, es: List<int>) -> List<string> {
+        [tree.token_text(tree.place(x)) for e in es for x in tree.written_in(e - tree.size(e) + 1, e + 1)]
     }
 
     /// The children of `e` in `t` that are not trivia.
@@ -269,6 +370,10 @@ fn hole_run_differs(name: string, run: bool) -> string {
     }
 }
 
+/// A shape code is taken apart by: a source with holes read as a template, the innermost node that holds the whole of it, and
+/// the kind of the rule that writes a chain.
+export type SyntaxCodeShape = { tree: SyntaxTree, root: int, chain: SyntaxKind }
+
 /// A tree with its sugars rewritten, and where each of its entries came from in the tree read: an entry copied its own,
 /// an entry a sugar's meaning made the sugar's.
 @Encoded
@@ -373,9 +478,9 @@ impl SyntaxParser {
         true
     }
 
-    /// `tree` with each node `at` names made a hole of that name, standing for the node's own kind: a template written
-    /// and parsed as plain source, each placeholder a hole — so no hole stands where the grammar tries another reading
-    /// first.
+    /// `tree` with each node `at` names made a hole of that name — a run where the name ends in `...` — standing for the
+    /// node's own kind: a template written and parsed as plain source, each placeholder a hole — so no hole stands where
+    /// the grammar tries another reading first.
     fn holed(tree: SyntaxTree, at: Map<int, string>) -> SyntaxTree {
         mut starts: Map<int, int> = {}
         for n, _name in at { starts.set(n - tree.size(n) + 1, n) }
@@ -388,7 +493,11 @@ impl SyntaxParser {
             if n != null {
                 for _k in e + 1..n! + 1 { begins.push(s.cells.length) }
                 s.token(UNKNOWN_KIND, "\$${at.get(n!)!}")
-                s.noting(HOLE_KIND, 2, [tree.kind(n!).of, 0])
+                s.noting(
+                    HOLE_KIND,
+                    2,
+                    [tree.kind(n!).of, if at.get(n!)!.ends_with("...") { 1 } else { 0 }],
+                )
                 s.labelled_as(tree, n!)
                 e = n! + 1
                 continue

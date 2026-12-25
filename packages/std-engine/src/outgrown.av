@@ -1,8 +1,15 @@
 //! WHEN A STORE IS OWED A COMPACTION: what it holds against what it held when nothing of it was let go of. Octets say how
-//! much of it may be dead; segments say how many files a process opens to read it.
+//! much of it may be dead; segments say how many files a process opens to read it. AND ON A SHORT DISK WHAT IS OLD GOES:
+//! where under `ROOM_LEAST` octets of its disk stand free, programs nobody ran in the store's last day are kept no more, the
+//! oldest first, as many as held what is missing. Each is weighed by what it alone reached, so copies of one program weigh as
+//! one. What was run since stands, whatever it weighs, and a store whose disk has room gives nothing for its size.
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{Engine}
-use @std.engine.hash.{EngineHash, hash}
+use @std.engine.frontier.{EngineKeeper}
+use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+use @std.engine.layouts.{LAYOUTS}
+use @std.engine.stale_roots.{PRESSED_SECS, ROOM_LEAST, UNUSED_SECS}
+use @std.time.{wall_secs}
 
 /// How many times the octets a store held after its last compaction it holds before it is compacted again.
 export const OUTGROWN: int = 2
@@ -14,25 +21,44 @@ export const OUTGROWN_SEGMENTS: int = 4
 /// hundred.
 export const SEGMENTS_FREE: int = 5000
 
+/// How much more than it kept a store on a short disk holds, one part in this many, before a compaction gives enough back.
+const SHORT_PART: int = 4
+
+/// What no clock counting from a machine's boot reaches: a keeper's time at or under it is of such a clock, so it says
+/// nothing of the frontier's age.
+const BOOT_CLOCK_END: int = 1000000000000
+
+/// A frontier the store keeps, and when it was last kept.
+type EngineLastRun = { name: string, layout: string, at_ms: int }
+
 /// What a store holds against what it held when it was last told whole: its octets and segments, and those it held then. Its
-/// octets are not weighed, and none, where it let go of nothing since: all of them are kept, so they owe it nothing.
+/// octets are not weighed, and none, where it let go of nothing since and its disk has room: all of them are kept, so they
+/// owe it nothing.
 export type EngineOwed = {
     octets: int?,
     kept_octets: int,
     segments: int,
     kept_segments: int,
+    /// How many octets are missing to what stands free of its disk; none where it has room.
+    short: int = 0,
+    /// Whether it keeps a program nobody ran in its last day.
+    old: bool = false,
 }
 
 impl EngineOwed {
     /// Whether a compaction is owed: the store holds `OUTGROWN` times the octets, or more than `SEGMENTS_FREE` segments and
     /// `OUTGROWN_SEGMENTS` times those it held. An empty store is owed nothing; one that holds anything and was never told
-    /// whole is owed one; one told whole that did not say how many segments it kept is judged by octets alone.
+    /// whole is owed one; one told whole that did not say how many segments it kept is judged by octets alone. One on a short
+    /// disk is owed one while it keeps an old program, or where a part in `SHORT_PART` more than it kept lies here.
     fn owed() -> bool {
         let octets = self.octets ?? 0
         octets > 0 && octets >= OUTGROWN * self.kept_octets ||
             self.kept_segments > 0 &&
                 self.segments > SEGMENTS_FREE &&
-                self.segments >= OUTGROWN_SEGMENTS * self.kept_segments
+                self.segments >= OUTGROWN_SEGMENTS * self.kept_segments ||
+            octets > 0 &&
+                self.short > 0 &&
+                (self.old || (octets - self.kept_octets) * SHORT_PART >= self.kept_octets)
     }
 }
 
@@ -82,15 +108,103 @@ impl Engine {
     /// Whether a compaction is owed (`compaction_owed`).
     fn outgrown() -> bool { self.compaction_owed().owed() }
 
-    /// What the store holds against what it held when it was last told whole: `owed` says whether a compaction is owed.
-    fn compaction_owed() -> EngineOwed {
+    /// What the store holds against what it held when it was last told whole, and how far its disk is from `spare` octets free:
+    /// `owed` says whether a compaction is owed.
+    fn compaction_owed(spare: int = ROOM_LEAST) -> EngineOwed {
+        let room = self.store.room()
+        let short = if room < 0 { 0 } else { [spare - room, 0].max()! }
         EngineOwed {
-            octets: if self.let_go_of() == false { null } else { self.store.octets() },
+            octets: if short == 0 && self.let_go_of() == false { null } else { self.store.octets() },
             kept_octets: self.compacted_octets(),
             segments: self.store.segments(),
             kept_segments: self.compacted_segments(),
+            short: short,
+            old: short > 0 && self.keeps_old(),
         }
     }
+
+    /// Old programs told as kept no more where the disk is short, so a compaction lets go of what they alone reached: whether
+    /// there are any.
+    fn older_let_go(owed: EngineOwed) -> bool {
+        if owed.short == 0 || !owed.old { return false }
+        let before = self.missing_held(owed)
+        // told as a keeper's time, so no form of what a store keeps moves
+        self.store.in_turn(
+            () -> self.store.name(
+                let_go_before_key(),
+                self.store.kept(EngineKeeper { kept_ms: before }.saved()),
+            ),
+        )
+        self.retired_told()
+        true
+    }
+
+    /// The time before which the old programs were last run that held what is missing of `owed`, the oldest first and one at
+    /// least. Each is weighed by the records it reached beside those run after it, as a part of the store's octets.
+    fn missing_held(owed: EngineOwed) -> int {
+        let runs = self.last_runs()
+        let recent = recent_from(runs)
+        let reached = hashes()
+        let asked = hashes()
+        let held = hashes()
+        let with_each = [self.reached_with(run, reached, asked, held) for run in runs]
+        for set in [reached, asked, held] { set.freed() }
+        let octets = [owed.octets ?? 0, 1].max()!
+        let most = with_each.last()! * (octets - owed.short) / octets
+        let past = (0..runs.length).find((i) -> runs[i].at_ms < recent && with_each[i] > most)
+        runs[past ?? runs.length - 1].at_ms + 1
+    }
+
+    /// How many records are `reached` once what `run` kept is among them.
+    fn reached_with(
+        run: EngineLastRun,
+        reached: EngineHashes,
+        asked: EngineHashes,
+        held: EngineHashes,
+    ) -> int {
+        for k in kept_keys(run.name, run.layout) {
+            let h? = self.store.named(k) else { continue }
+            let _ = self.frontier_reached(h, run.layout, reached, asked, held)
+        }
+        reached.count()
+    }
+
+    /// The frontiers the store keeps, the last kept first; none that does not say when.
+    fn last_runs() -> List<EngineLastRun> {
+        [EngineLastRun { name: n, layout: l, at_ms: self.kept_ms(n, l) } for n in self.frontier_names() for l in LAYOUTS if self.stands_kept(n, l)]
+            .filter(it.at_ms > BOOT_CLOCK_END)
+            .sorted_by_key(0 - it.at_ms)
+    }
+
+    /// Whether the store keeps a program nobody ran in its last day.
+    fn keeps_old() -> bool {
+        let runs = self.last_runs()
+        runs.any(it.at_ms < recent_from(runs))
+    }
+
+    /// Whether the frontier `name`, laid as `layout`, is named here and not retired.
+    fn stands_kept(name: string, layout: string) -> bool { !self.retired(name, layout) && self.store.named(frontier_key(name, layout)) != null }
+
+    /// When the frontier `name`, laid as `layout`, was last kept, as its keeper tells; 0 where none does.
+    fn kept_ms(name: string, layout: string) -> int { EngineKeeper.from_saved(self.named_blob(self.keeper_of(name, layout)) ?? "".bytes())?.kept_ms ?? 0 }
+
+    /// The names the keepers of the frontiers `retired` finds are told under, where the store names both. A sweep that left a
+    /// frontier's name and took its keeper's would leave one nobody may retire; the name alone, what it named gone, says enough.
+    fn keepers_left(retired: fn(EngineHash, EngineHash) -> bool) -> List<EngineHash> {
+        [k for n in self.frontier_names() for l in LAYOUTS for k in [self.keeper_of(n, l)] if retired(frontier_key(n, l), k) &&
+            self.store.named(frontier_key(n, l)) != null &&
+            self.store.named(k) != null]
+    }
+
+    /// Whether what was last kept at `ms` of the wall clock is kept no more: for its age, or for the room it held.
+    fn aged(ms: int) -> bool {
+        // LICENSED input.clock: how long since a frontier was kept, read only to retire it
+        ms > BOOT_CLOCK_END &&
+            (wall_secs() * 1000 - ms > UNUSED_SECS * 1000 || ms < self.let_go_before())
+    }
+
+    /// When what was let go of for its room had last been kept, at the latest; 0 where nothing was.
+    fn let_go_before() -> int { EngineKeeper.from_saved(self.named_blob(let_go_before_key()) ?? "".bytes())?.kept_ms ?? 0 }
 
     /// The octets the store held when it was last compacted; none where it never was.
     fn compacted_octets() -> int {
@@ -109,9 +223,17 @@ impl Engine {
 /// The name what the store held at its last compaction is kept under.
 fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
 
+/// The name the time before which programs were let go of for their room is kept under. It stands through a compaction, which
+/// leaves what is dead where most beside it lives: a program let go of stays so until it runs again.
+export fn let_go_before_key() -> EngineHash { hash("let go of before".bytes()) }
+
 /// The name how many segments the store kept at its last compaction is kept under.
 fn compacted_segments_key() -> EngineHash { hash("compacted segments".bytes()) }
 
 /// The name of the frontier let go of since the store was last told whole; of what it was told as (`compacted_key`) where none was.
 /// Each keeper tells it, so a store that names nothing so was kept by one that does not.
 fn let_go_key() -> EngineHash { hash("let go of".bytes()) }
+
+/// When the last day of a store began whose frontiers were kept as `runs` say, the last first: counted from the last of them,
+/// so a store left alone keeps what it was left with.
+fn recent_from(runs: List<EngineLastRun>) -> int { (runs.first()?.at_ms ?? 0) - PRESSED_SECS * 1000 }

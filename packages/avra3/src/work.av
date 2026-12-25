@@ -18,7 +18,7 @@ use @std.engine.work.{WORK_AS, child_work, work_left_at}
 use @std.engine.frontier.{EngineFrontierTold, EngineStoodBack}
 use @std.engine.outgrown.{EngineOwed, OUTGROWN, OUTGROWN_SEGMENTS, SEGMENTS_FREE}
 use @std.engine.marks.{definitions}
-use @std.engine.stale_roots.{kept_for, stale_roots_let_go}
+use @std.engine.stale_roots.{ROOM_LEAST, kept_for, stale_roots_let_go}
 use @std.engine.store.{
     EngineDiskStore,
     EngineJobHeld,
@@ -42,7 +42,7 @@ use @std.io.{
 use @std.link.{LINK_PACKAGE, LinkKind}
 use c_beside.{c_left, c_stopped, early_units}
 use full.{command_store}
-use laying_room.{laying_fits_now}
+use laying_room.{LAYING_BEGUN, laying_fits_now, laying_told}
 use named.{named_at}
 use image.{
     STANDS_ALONE,
@@ -228,6 +228,7 @@ export fn over_store<T>(
         ),
     )
     in_force().step("the store's last job read", () -> last_job_told())
+    if times != null { last_laying_told() }
     in_force().step(
         "the next job started aside",
         () -> {
@@ -362,16 +363,21 @@ export fn collected(said: bool, less: bool = false, force: bool = false) -> int 
     let _ = stale_roots_let_go(at, kept_for(store.room()))
     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
     ctx engine = Engine.opened(store, definitions())
+    mut gave = false
     if !force {
         in_force().retired_told()
-        if !in_force().outgrown() { return told(said, not_owed()) }
+        let owed = in_force().compaction_owed()
+        if !owed.owed() { return told(said, not_owed()) }
         let stands = stood_by()
         if stands != null { return told(said, stands!) }
-        let unfit = unfit_now(store)
+        // on a short disk it is begun whether it fits or not, and gives up by what it took
+        let unfit = if owed.short > 0 { null } else { unfit_now(store) }
         if unfit != null { return past_bound(said, unfit!) }
+        gave = in_force().older_let_go(owed)
     }
     let before = in_force().stands_back()
-    if !less && before != null { return stood_back(said, before!) }
+    // what older programs held goes with nothing written, so a job that lacked room begins again once some are let go of
+    if !less && before != null && !(gave && before! is .Short(_)) { return stood_back(said, before!) }
     let bound = if force { null } else { bound_begun(store) }
     match store_compacted(less, bound) {
         .Whole(done) -> {
@@ -427,7 +433,8 @@ fn owed_said(owed: EngineOwed) -> string {
         "${owed.kept_octets / 1000000} MB"
     }
     let held = if owed.octets == null { "all it kept" } else { "${owed.octets! / 1000000} MB" }
-    "compaction is owed: the store holds ${held} in ${owed.segments} segments; the last compaction kept ${kept} (owed at ${OUTGROWN} times the octets or ${OUTGROWN_SEGMENTS} times the segments past ${SEGMENTS_FREE})"
+    let short = if owed.short > 0 { ". Under ${ROOM_LEAST / 1000000} MB of its disk stand free" } else { "" }
+    "compaction is owed: the store holds ${held} in ${owed.segments} segments; the last compaction kept ${kept} (owed at ${OUTGROWN} times the octets or ${OUTGROWN_SEGMENTS} times the segments past ${SEGMENTS_FREE})${short}"
 }
 
 /// What a compaction begun now would keep and let go of, said; nothing done.
@@ -542,6 +549,19 @@ fn last_job_told() {
     if !said.is_empty() { eprintln("the store's last job said: ${said}") }
 }
 
+/// What the last job that laid a graph anew said of how it ended, told on a timed build's errors: until it is laid, each build plays
+/// back what the ones before it learned.
+fn last_laying_told() {
+    let said = read_text(laying_log()) catch ""
+    if !said.is_empty() { eprintln("the last graph laid beside the builds: ${said}") }
+}
+
+/// `words` kept as the last such job's: by the one that has the turn to lay.
+fn laying_said(words: string) { let _ = write_text(laying_log(), words) catch _ -> "" }
+
+/// Where that job keeps its words.
+fn laying_log() -> string { joined_path(machine_store(STORE).of, "laying.log") }
+
 /// Where the store's job aside keeps its words.
 fn job_log() -> string { joined_path(machine_store(STORE).of, JOB_LOG) }
 
@@ -642,6 +662,7 @@ export fn graph_laid_aside(kept: string, dir: string) -> int {
     if !exists(at.of) { return 1 }
     let turn? = laying_turn(at) else { return 1 }
     if !(turn.locked() catch false) { return 1 }
+    laying_said(LAYING_BEGUN)
     let store = disk_store(at)
     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
     ctx engine = Engine.opened(store, definitions())
@@ -650,6 +671,7 @@ export fn graph_laid_aside(kept: string, dir: string) -> int {
         .Laid(at, now) -> in_force().aside_named(at, now),
         .NotOwed or .NoRoom or .Overtaken -> false,
     }
+    laying_said(laying_told(aside, named))
     let overtaken = !named && (aside is .Laid || aside is .Overtaken)
     store.closed()
     let _ = turn.closed() catch 0

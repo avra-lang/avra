@@ -1395,7 +1395,6 @@ pkgs_part() {
 }
 slice_doors_b() {
     doors $(gate_packages doors b)
-    row ui-host-test make -s -o avra ui-host-test
     row ui-host make -s -o avra ui-host
 }
 
@@ -1405,9 +1404,7 @@ slice_doors_b() {
 # setjmp cannot link the board). A board that SKIPPED ran no claim, and is no pass.
 slice_ui_board() {
     row ui-machine sh -c 'node --version && firefox --version && wasm-ld-22 --version 2>/dev/null | head -1; for d in /usr/lib/wasm32-wasi /usr/lib/wasm32-wasip1 "${WASI_SYSROOT:-/nonexistent}/lib/wasm32-wasip1"; do [ ! -d "$d" ] || echo "libc $d: setjmp $(ls "$d"/libsetjmp.a 2>/dev/null || echo absent)"; done'
-    row ui-board sh tools/ui_board.sh
     row ui-board-native sh tools/ui_board_native.sh
-    judged ui-board-ran "$(grep -c 'SKIPPED' "$out/ui-board.log")"
     dev_built
     row board-dev env CI=true sh tools/witness_board_dev.sh build/avra
 }

@@ -9,5 +9,5 @@ The task board: one view, mounted on a page, with a server beside it.
 `avra.toml`) and serves both on one origin: the page at `/`, the tasks
 at `/tasks`. A save to either is rebuilt without a restart.
 
-`term/` mounts the same view in a terminal; `make ui-board` proves the
+`term/` mounts the same view in a terminal; `avra3 test packages/programs page_host` proves the
 page glue headless.

@@ -46,7 +46,8 @@ int64_t avra_cores_fork(int64_t g, int64_t serving);
 int64_t avra_cores_stop_fd(int64_t g);
 int64_t avra_cores_stopped(int64_t g);
 
-// A core's open connections published; the supervisor's sum of them.
+// A count each core tells of itself, its open connections or the questions it answered; the
+// supervisor's sum of them, a core's kept as it ends.
 void avra_cores_count(int64_t g, int64_t core, int64_t live);
 int64_t avra_cores_live(int64_t g);
 

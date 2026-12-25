@@ -1,0 +1,111 @@
+//! A file goes to a held runner that has the tools it needs, waits for one that comes to have them, and is told as not run where none
+//! does.
+use @std.process.{cmd, tool_at}
+use @std.test.{HostKind, case_dir, same, write_file}
+use remote.dealing.{LineFile, LinePackage, LineSeat, RemoteLine}
+use remote.hand.{HandTest}
+use remote.needed.{LineNeeds, tools_line}
+use remote.github.{RemoteName}
+use remote.runner.{Runner}
+
+/// A package of one file for each of `needs`, the first the longest, each told of in `said`.
+fn needing(needs: List<List<string>>, said: Cell<List<string>>) -> LinePackage {
+    LinePackage {
+        name: "a",
+        files: needs.length,
+        first_ms: 1000,
+        left: Cell.new(
+            [LineFile { at: i, ms: 900000 - i, test: HandTest { dir: ".", line: "true" }, needs: n } for i, n in needs],
+        ),
+        hears: (_at, _t) -> .Ok(true),
+        lost: (_at, _r) -> {},
+        elsewhere: (_at, _h) -> {},
+        unmet: (at, why) -> { said.push("${at}: ${why}") },
+    }
+}
+
+fn seat_of(name: string) -> LineSeat { LineSeat { runner: Runner { name: RemoteName(name), home: "." }, host: HostKind.Elf, log: "" } }
+
+/// The place of the file `on` takes of `line`, one of three it has; none where it takes none.
+fn takes(line: RemoteLine, on: string) -> string {
+    let t? = line.taken(seat_of(on), 3) else { return "none" }
+    t.package.stood(on)
+    "${t.file.at}"
+}
+
+/// What p1 takes while it waits in `line`, held as a round holds one, where it has the tools it is asked for from the `nth` asking on;
+/// and what was said of files not run.
+fn waits(nth: int, most: int) -> string {
+    let said: Cell<List<string>> = Cell.new([])
+    let line = RemoteLine { needs: LineNeeds { asked_ms: 20, most_ms: most } }
+    line.enters(needing([["wasm-opt"]], said))
+    line.seated(seat_of("p1").runner)
+    let asked: Cell<int> = Cell.new(0)
+    let took: Cell<string> = Cell.new("none")
+    let held = line.held_for(
+        "p1",
+        3,
+        (_p) -> true,
+        () -> {},
+        () -> {
+            if line.comes_to("p1", 3) { took.set(takes(line, "p1")) }
+            .Ok(true)
+        },
+        (tools) -> {
+            asked.set(asked.get() + 1)
+            if asked.get() >= nth { tools } else { [] }
+        },
+    )
+    "${held is .Ok(_)} ${took.get()} [${said.get().join("; ")}] ${line.may_come("p1")}"
+}
+
+spec "a file that needs a tool" {
+    then "goes to the runner that has it, while the others take what they can run" {
+        let line = RemoteLine {}
+        line.enters(needing([["wasm-opt"], [], []], Cell.new([])))
+        for on in ["p1", "p2"] { line.seated(seat_of(on).runner) }
+        line.needs.has.put("p2", ["wasm-opt"])
+        let first = takes(line, "p1")
+        same(
+            "${first} ${takes(line, "p2")} ${takes(line, "p1")} ${takes(line, "p1")} ${line.may_come("p1")}",
+            "1 0 2 none false",
+        )
+    }
+    then "is what one more runner may take, whatever the held ones lack" {
+        let line = RemoteLine {}
+        line.enters(needing([["wasm-opt"]], Cell.new([])))
+        line.seated(seat_of("p1").runner)
+        same("${line.next("p1", 3) == null} ${line.next(null, 3) == null}", "true false")
+    }
+    then "waits for the runner that comes to have it" { same(waits(3, 20000), "true 0 [] false") }
+    then "is told as not run, by the tool's name, where no held runner comes to have it" {
+        same(
+            waits(1000000, 100),
+            "true none [0: no runner held for 0 s has all it needs: wasm-opt] false",
+        )
+    }
+}
+
+/// What a shell says to `line`.
+fn shelled(line: string) -> string {
+    match cmd(tool_at("bash", "/bin/bash"), ["-c", line]).outcome() {
+        .Ok(o) -> o.out.stdout,
+        .Err(e) -> e.describe().message,
+    }
+}
+
+spec "the line a runner is asked by" {
+    given "one with a program its runs find by its own settings, and a file" {
+        let dir = case_dir()
+        write_file(
+            "${dir}/warm/there.sh",
+            "[ \"$1\" = settings ] && echo \"export PATH='${dir}/own':\\$PATH\"\n",
+        )
+        write_file("${dir}/own/wasm-opt", "#!/bin/sh\n")
+        write_file("${dir}/usr/stdio.h", "")
+        let said = shelled(
+            "chmod +x '${dir}/own/wasm-opt'; cd '${dir}'; ${tools_line(["wasm-opt", "no-such-tool", "${dir}/usr/stdio.h", "${dir}/usr/none.h", "usr/stdio.h"])}",
+        )
+        then "names those it has and no other" { same(said, "wasm-opt\n${dir}/usr/stdio.h\n") }
+    }
+}

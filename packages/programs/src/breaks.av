@@ -1,0 +1,100 @@
+//! A PAGE'S SCHEDULER BROKEN ON PURPOSE: one line of its port changed, the programs that run tasks run over it, and which of
+//! them no longer ends as it says. A break none of them tells is one the page's own specs would let through.
+//!
+//! One line of the port is not here: the check, as a thread is handed over, that a task's stack still reads as it was
+//! written. A task that overruns its stack so has written over other memory by then, and ends in whatever that breaks.
+//!
+//! COST: of a break of the runtime's C, the runtime made for a page again and each program linked over it; of one of the
+//! page's own script, a run of each program.
+use programs.{FIXTURES, HERE, built}
+use runs.{FOR_A_PAGE, NODE_HOST, due_of, page_ending}
+use @std.io.{list_dir, make_dirs, read_text, real_path, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.test.{case_dir, own_copy}
+
+/// One line of the port changed: what it leaves undone, its file under `runtime`, what stands there, and what is put instead.
+export type Break = { leaves: string, file: string, written: string, instead: string }
+
+/// Each line of the port that a program can tell broken.
+export const BREAKS: List<Break> = [
+    Break {
+        leaves: "a new task on its parent's stack",
+        file: "avra_fiber.c",
+        written: "    shadow_set(g_current->sp);\n    fiber_start();",
+        instead: "    fiber_start();",
+    },
+    Break {
+        leaves: "a resumed task on the stack of whoever ran before it",
+        file: "avra_fiber.c",
+        written: "(void*)avra_task_entry, (void*)avra_asyncify_buffer);\n    shadow_set(mine);\n",
+        instead: "(void*)avra_task_entry, (void*)avra_asyncify_buffer);\n",
+    },
+    Break {
+        leaves: "a task that ended suspended for ever",
+        file: "avra_fiber.c",
+        written: "avra_host_switch(self, next, self->state == FIBER_DONE, ",
+        instead: "avra_host_switch(self, next, 0, ",
+    },
+    Break {
+        leaves: "an ended task's place to the next one at its address",
+        file: "dom/tasks.js",
+        written: "      if (ends) slots.delete(from);\n      else slot(from).running = true;",
+        instead: "      slot(from).running = true;",
+    },
+    Break {
+        leaves: "a suspended task asleep",
+        file: "dom/tasks.js",
+        written: "        next.resume();",
+        instead: "        void next;",
+    },
+    Break {
+        leaves: "an overflow to the engine's own words",
+        file: "dom/tasks.js",
+        written: "  if (e instanceof RangeError && /call stack/i.test(e.message)) return \"avra: a task's stack overflowed\";\n",
+        instead: "",
+    },
+    Break {
+        leaves: "every sleeper asleep",
+        file: "dom/tasks.js",
+        written: "        setTimeout(resolve, Number((ns + 999999n) / 1000000n));",
+        instead: "        void ns;",
+    },
+]
+
+/// The programs that hand their thread over, by their folders under `FIXTURES`.
+const TASKED: List<string> = ["tasks", "cancel", "frames", "stack_overflow"]
+
+/// The programs that run tasks and end otherwise than they say over the port as `b` changes it, or as it stands where there
+/// is none; or why none was run.
+export fn told_by(b: Break?) -> string {
+    let over = match laid(b) { .Ok(at) -> at, .Err(why) -> { return "not run: ${why}" } }
+    let programs = TASKED.map((n) -> own_copy(joined_path(FIXTURES, n)))
+    let pages = built(programs, FOR_A_PAGE, joined_path(over, "packages"))
+    [n for i, n in TASKED if page_ending(pages[i], due_of(programs[i]), over) != due_of(programs[i]).whole]
+        .join(" ")
+}
+
+/// A tree of this case's own that a page is built and run over: the packages of this one, each by a link, and a runtime of
+/// its own beside them, changed as `b` says.
+fn laid(b: Break?) -> Result<string, string> {
+    let over = case_dir()
+    let runtime = own_copy(joined_path(HERE, "runtime"))
+    let packages = real_path(joined_path(HERE, "packages")) ?? ""
+    let names = list_dir(packages) catch e -> { return .Err(e.describe().message) }
+    let links = joined_path(over, "packages")
+    let _ = make_dirs(links) catch e -> { return .Err(e.describe().message) }
+    let std = names.filter(it.starts_with("std-")).map(joined_path(packages, it))
+    let _ = cmd(tool_at("ln", "/bin/ln"), ["-s"].concat(std).concat([links])).run() catch e -> { return .Err(e.describe().message) }
+    let host = read_text(joined_path(HERE, NODE_HOST)) catch e -> { return .Err(e.describe().message) }
+    let _ = write_text(joined_path(over, NODE_HOST), host, true) catch e -> { return .Err(e.describe().message) }
+    if b == null { return .Ok(over) }
+    let at = joined_path(runtime, b!.file)
+    let text = read_text(at) catch e -> { return .Err(e.describe().message) }
+    let stands = text.split(b!.written).length - 1
+    if stands != 1 { return .Err("what it changes stands ${stands} times in ${b!.file}") }
+    match write_text(at, text.replace(b!.written, b!.instead)) {
+        .Ok(_) -> .Ok(over),
+        .Err(e) -> .Err(e.describe().message),
+    }
+}

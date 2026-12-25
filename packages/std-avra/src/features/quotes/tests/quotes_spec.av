@@ -1,0 +1,211 @@
+// A quote in pattern position is its shape and the names its holes bind: read where the file is meant, typed as a list
+// of the code matched, asked of the code itself.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{facts, same}
+use avra.{parsed, parse_avra_rule_id_quote_}
+use features.quotes.patterns.{quote_read}
+use items.{AvraSourceFile}
+use package.{AvraPackage, AvraSources}
+use quoted.{AvraPackage as QuotedPackage}
+use tests.prelude_support.{prelude_built, real_prelude_listed}
+
+/// `@std/meta` as these programs read it.
+const META: string = "export type Code = { n: int }\n\nexport type Named = { name: string }\n\nexport trait Quotable {\n    fn quoted_parts(shape: string) -> List<Self>?\n}\n"
+
+/// Code in hand: a word, and what it answers a shape.
+const WORD: string = "use @std.meta.{Named, Quotable}\n\ntype Word = { text: string }\n\nimpl Quotable for Word {\n    fn quoted_parts(shape: string) -> List<Word>? { if shape == \"a\" { [] } else { null } }\n}\n\n"
+
+/// What the program `main` refuses, beside `@std/meta`.
+fn refused_in(main: string) -> string { prelude_built(main, {"@std.meta": META}).refused.map(it.voice.said).join(" / ") }
+
+/// What a check of the program `main` says, beside `@std/meta`: read alone, never lowered.
+fn checked_in(main: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    listed(main).checked().map(it.voice.said).join(" / ")
+}
+
+/// The package whose one file says `main`, beside `@std/meta`, in the engine here.
+fn listed(main: string) -> AvraPackage {
+    real_prelude_listed()
+    for name, text in {"@std.meta": META, "p": main} {
+        ctx.engine.buffered(EnginePlace.Package(name).at(MAIN), text)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: [MAIN] })
+    }
+    AvraPackage { name: "p" }
+}
+
+/// The file a program is written in.
+const MAIN: string = "src/main.av"
+
+/// The shapes each fn `p` marks `@judged` matches, by its name.
+fn matched(p: AvraPackage) -> string {
+    p
+        .package_marked("judged", AvraSourceFile.Written(MAIN))
+        .map((m) -> "${m.name}: ${p.quotes_matched(m.symbol).join(" | ")}")
+        .join("; ")
+}
+
+/// The quote `text` writes as a pattern: its shape, then the names it binds, or the hole that binds nothing.
+fn read(text: string) -> string {
+    let t = parsed("let x = ${text}")
+    let q = (0..t.count()).find((e) -> t.rule_of(e) == parse_avra_rule_id_quote_)!
+    let r = quote_read(t, q)
+    if r.stray == null { "${r.shape} | ${r.names.join(",")}" } else { "stray ${r.stray!}" }
+}
+
+spec "quotes — a quote read as a pattern" {
+    then "its shape is its text, each name once in the order first met" {
+        facts(
+            {
+                "twice": read("quote { \${xs}[\${xs}.length - 1] }") == "\${xs}[\${xs}.length - 1] | xs",
+                "two": read("quote { \${b} + \${a} }") == "\${b} + \${a} | b,a",
+                "a stretch": read("quote { f(\${..xs}) }") == "f(\${..xs}) | xs",
+                "none": read("quote { a }") == "a | ",
+            },
+        )
+    }
+    then "a hole that is no one name, or stands inside a word, binds nothing" {
+        facts(
+            {
+                "computed": read("quote { \${1 + 1} }") == "stray \${1 + 1}",
+                "a path": read("quote { \${a.b} }") == "stray \${a.b}",
+                "in a word": read("quote { \${x}_y }") == "stray \${x}",
+                "no name": read("quote { f(\${_x}) }") == "f(\${_x}) | _x",
+            },
+        )
+    }
+}
+
+spec "quotes — matched" {
+    then "a hole's name is the code it binds, in the arm, its guard and beside another by `or`" {
+        same(
+            refused_in(
+                WORD +
+                    "fn f(w: Word) -> string { match w { quote { \${a} + \${b} } if a.text == b.text -> a.text, quote { f(\${a}) } or quote { g(\${a}) } -> a.text, _ -> \"\" } }\n\nlet _s = f(Word { text: \"a\" })\n",
+            ),
+            "",
+        )
+    }
+    then "a match of quotes alone is refused, for some code is of no shape it names" {
+        same(
+            "${refused_in(WORD + "fn f(w: Word) -> int { match w { quote { a } -> 1, quote { b } -> 2 } }\n\nlet _x = f(Word { text: \"a\" })\n") == ""}",
+            "false",
+        )
+    }
+    then "a quote written twice is refused at the second, and one behind a guard is not" {
+        facts(
+            {
+                "twice": refused_in(
+                    WORD +
+                        "fn f(w: Word) -> int { match w { quote { a } -> 1, quote { a } -> 2, _ -> 0 } }\n\nlet _x = f(Word { text: \"a\" })\n",
+                ) != "",
+                "behind a guard": refused_in(
+                    WORD +
+                        "fn f(w: Word) -> int { match w { quote { a } if w.text == \"b\" -> 1, quote { a } -> 2, _ -> 0 } }\n\nlet _x = f(Word { text: \"a\" })\n",
+                ) == "",
+            },
+        )
+    }
+    then "inside a variant's payload" {
+        same(
+            refused_in(
+                WORD +
+                    "enum E { Of(w: Word), None }\n\nfn f(e: E) -> string { match e { .Of(quote { g(\${x}) }) -> x.text, .Of(_) -> \"\", .None -> \"\" } }\n\nlet _s = f(E.None)\n",
+            ),
+            "",
+        )
+    }
+    then "under `is`" {
+        same(
+            refused_in(
+                WORD +
+                    "fn f(w: Word) -> bool { w is quote { a } }\n\nlet _s = f(Word { text: \"a\" })\n",
+            ),
+            "",
+        )
+    }
+    then "a value that is no code is refused, naming its type" {
+        same(
+            refused_in(
+                "fn f(n: int) -> int { match n { quote { a } -> 1, _ -> 0 } }\n\nlet _x = f(1)\n",
+            ),
+            "a quote in pattern position takes code apart, and this value is `int`",
+        )
+    }
+    then "a hole that binds nothing is refused, naming it" {
+        same(
+            refused_in(
+                WORD +
+                    "fn f(w: Word) -> int { match w { quote { \${1 + 1} } -> 1, _ -> 0 } }\n\nlet _x = f(Word { text: \"a\" })\n",
+            ),
+            "a hole of a quote in pattern position binds what stands there, and `\${1 + 1}` is no name to bind it by",
+        )
+    }
+}
+
+spec "quotes — checked" {
+    then "a check says of each what a build does" {
+        let programs = [
+            "fn f(n: int) -> int { match n { quote { a } -> 1, _ -> 0 } }\n\nlet _x = f(1)\n",
+            WORD +
+                "fn f(w: Word) -> int { match w { quote { \${1 + 1} } -> 1, _ -> 0 } }\n\nlet _x = f(Word { text: \"a\" })\n",
+            WORD +
+                "fn f(w: Word) -> int { match w { quote { a } -> 1, quote { b } -> 2 } }\n\nlet _x = f(Word { text: \"a\" })\n",
+            WORD +
+                "fn f(w: Word) -> int { match w { quote { a } -> 1, _ -> 0 } }\n\nlet _x = f(Word { text: \"a\" })\n",
+        ]
+        same(programs.map(checked_in).join("\n"), programs.map(refused_in).join("\n"))
+    }
+}
+
+spec "quotes — gathered" {
+    let one = "@judged\nfn one(w: Word) -> int { match w { quote { a } -> 1, quote { g(\${x}) } -> 2, _ -> 0 } }\n\n"
+    let two = "@judged\nfn two(w: Word) -> int { if w is quote { b } { 1 } else { 0 } }\n\n"
+    let gathering = WORD +
+        "fn judged(_f: Named) {}\n\ntype J = { shapes: List<string>, run: fn(Word) -> int }\n\n" +
+        one +
+        two
+    then "a collect may read `it.quotes`, a list of text" {
+        same(
+            refused_in(
+                gathering +
+                    "collect js: List<J> = @judged in self as J { shapes: it.quotes, run: it } by it.name\n\nlet _n = js.length\n",
+            ),
+            "",
+        )
+    }
+    then "they are the shapes the fn's own body matches, asked again only where it is edited" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let p = listed(gathering)
+        let first = matched(p)
+        let asked = () -> ctx.engine.worked().filter(it.ends_with(".quotes_matched")).length
+        let cold = asked()
+        ctx.engine.buffered(
+            EnginePlace.Package("p").at(MAIN),
+            gathering.replace("fn judged", "fn above() -> int { 7 }\n\nfn judged"),
+        )
+        let moved = matched(p)
+        let after_move = asked() - cold
+        ctx.engine.buffered(
+            EnginePlace.Package("p").at(MAIN),
+            gathering.replace("quote { b }", "quote { c }"),
+        )
+        same(
+            [
+                first,
+                moved,
+                matched(p),
+                "${cold} cold, ${after_move} moved, ${asked() - cold - after_move} edited",
+            ].join("\n"),
+            [
+                "one: a | g(\${x}); two: b",
+                "one: a | g(\${x}); two: b",
+                "one: a | g(\${x}); two: c",
+                "2 cold, 0 moved, 1 edited",
+            ].join("\n"),
+        )
+    }
+}

@@ -361,8 +361,9 @@ function program(cases, slacks = []) {
   const defs = cases.map((c, i) => `fn case_${i}() -> Node { ${nodeSrc(c)} }`).join("\n");
   const slackSrc = (m) => `{ ${Object.entries(m ?? {}).map(([t, v]) => `"${t}": ${v}`).join(", ")} }`;
   const runs = cases.map((_, i) => `show(${i}, case_${i}(), ${Object.keys(slacks[i] ?? {}).length === 0 ? "{}" : slackSrc(slacks[i])})`).join("\n");
-  return `use @std.ui.tree.node.{Node}
+  return `use @std.ui.tree.node.{Node, Prim}
 use @std.ui.env.{Env}
+use @std.ui.style.box.{Box}
 use @std.ui.style.layout.{Layout, Edge}
 use @std.ui.style.tokens.{Size}
 use @std.ui.style.theme.{Theme, default_theme}
@@ -374,7 +375,12 @@ use @std.ui.place.solve.{place_fine, whole, Placed}
 use @std.ui.realize.tui.layout.{own_lines}
 use @std.ui.realize.tui.glyphs.{unicode}
 use @std.ui.realize.html.html.{render}
-use @std.ui.realize.tests.support.{boxed, placed, text_node}
+
+fn boxed(prim: Prim, layout: Layout, kids: List<Node>) -> Node { Node { prim: prim, attrs: [], box: Box { layout: layout }, children: kids } }
+
+fn placed(n: Node, layout: Layout) -> Node { n with { box: n.box with { layout: layout } } }
+
+fn text_node(s: string) -> Node { Node { prim: .Text, attrs: [.Text(s)], box: Box {}, children: [] } }
 
 /// The target's measure, wrapped to COUNT: the solver's own line structure for a text is what its
 /// own lines_in answers at the width the solver hands it, so the count is read, never inferred
@@ -462,12 +468,12 @@ function solved(cases, work, slacks = []) {
   fs.mkdirSync(path.join(work, "src"), { recursive: true });
   fs.writeFileSync(path.join(work, "avra.toml"), `[package]\nname = "layout-oracle"\nversion = "0.0.1"\n`);
   fs.writeFileSync(path.join(work, "src/main.av"), program(cases, slacks));
-  const avra = process.env.AVRA ?? path.join(tree, "build/avra");
+  const avra = process.env.AVRA ?? path.join(tree, "packages/avra3/build/avra3");
   // BUILT, then run natively: the evaluator walks 300 trees in two minutes where the program,
   // compiled, answers them in seconds (the two engines agree on every program the tree tests).
-  const built = spawnSync(avra, ["build", work], { encoding: "utf8", maxBuffer: 1 << 28 });
+  const built = spawnSync(avra, ["build", work], { encoding: "utf8", maxBuffer: 1 << 28, env: { ...process.env, AVRA_STD: path.join(tree, "packages") } });
   if (built.status !== 0) { console.error(built.stdout.slice(-2000), built.stderr.slice(-4000)); process.exit(2); }
-  const ran = spawnSync(path.join(work, "src/main"), { encoding: "utf8", maxBuffer: 1 << 28 });
+  const ran = spawnSync(built.stdout.trim().split("\n").pop(), { encoding: "utf8", maxBuffer: 1 << 28 });
   if (ran.status !== 0) { console.error(ran.stdout.slice(-2000), ran.stderr.slice(-4000)); process.exit(2); }
   const out = [], pages = [], counts = [], fines = [];
   for (const l of ran.stdout.split("\n")) { const m = l.match(/^space (\w+) (-?\d+)$/); if (m) SPACE[m[1]] = Number(m[2]); }

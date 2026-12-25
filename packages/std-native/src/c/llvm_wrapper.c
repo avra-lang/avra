@@ -1491,10 +1491,11 @@ static void said_line(const char* fmt, ...) {
     (void)wrote;
 }
 
-// A FILE WRITTEN WHOLE, OR WHY NOT IN WORDS: `bytes` written to `tmp` and
-// flushed; a disk that fills mid-write is named — the file it was writing,
-// how many of its bytes did not reach it, and what the disk had free —
-// never left to the stream's own fatal error, which says no path at all.
+// A FILE WRITTEN WHOLE, OR WHY NOT IN WORDS: `bytes` written to `tmp`, no
+// flush asked: the build reads the file back at once and the store keeps its own
+// copy. A disk that fills mid-write is named — the file it was writing, how many
+// of its bytes did not reach it, and what the disk had free — never left to the
+// stream's own fatal error, which says no path at all.
 static int file_put(const char* tmp, const char* path, const char* bytes, size_t n) {
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
@@ -1512,7 +1513,6 @@ static int file_put(const char* tmp, const char* path, const char* bytes, size_t
         }
         done += (size_t)w;
     }
-    if (!err && fsync(fd) != 0 && errno != EINVAL) err = errno;
     if (close(fd) != 0 && !err) err = errno;
     if (!err) return 0;
     if (err == ENOSPC || err == EDQUOT) {

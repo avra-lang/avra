@@ -255,7 +255,7 @@ int64_t avra_cores_stopped(int64_t g) {
     return got == 0 || (got < 0 && errno != EAGAIN && errno != EINTR);
 }
 
-// The core's open connections, for the supervisor to sum.
+// What the core counts of itself, for the supervisor to sum.
 void avra_cores_count(int64_t g, int64_t core, int64_t live) {
     __atomic_store_n(&group_at(g)->slots[core].live, live, __ATOMIC_RELAXED);
 }

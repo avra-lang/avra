@@ -317,8 +317,8 @@ a reachable fn is kept exactly when that fn is. So a page that neither
 spawns nor waits links no scheduler, whatever its units' members carry: the
 linker's own GC is the reachability. The runtime's two settings readers
 (trace, tick) run lazily at the scheduler's first start on a hosted target,
-for the same reason: a constructor is a root too. `make ui-board` counts the
-board's `avra_host` and `path_open` imports and refuses any.
+for the same reason: a constructor is a root too. `avra3 test packages/programs
+page_host` counts the board's `avra_host` and `path_open` imports and refuses any.
 
 ## Open
 

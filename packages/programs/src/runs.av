@@ -3,7 +3,8 @@
 use @std.io.{exists, read_bytes, text_at}
 use @std.path.{joined_path}
 use @std.process.{Command, cmd, inherited, status_of, tool_at, tool_from_env}
-use programs.{Built, ProgramsHome, built, programs_in}
+use @std.time.{secs}
+use programs.{Built, HERE, ProgramsHome, built, programs_in}
 
 /// How a run ended: its status, then what it printed, and after a failure what it said of itself.
 export alias Ending = string
@@ -24,17 +25,44 @@ export const FOR_A_PAGE: List<string> = ["--target", "wasm"]
 
 /// The runs of the program at `folder`: its image `here`, and its module `page`.
 fn told(folder: string, here: Built, page: Built) -> Told {
-    let refusal = text_at(joined_path(folder, "refuses.txt"))?.trim()
+    let due = due_of(folder)
     let twin = twin_of(page)
     Told {
         at: here.at,
-        due: if refusal == null { "0\n${text_at(joined_path(folder, "expected.txt")) ?? "no expected.txt stands"}" } else { "2\n${refusal!}" },
-        here: if here.said.is_empty() { ending(cmd(tool_at("program", here.made), []), refusal) } else { here.said },
-        page: if page.said.is_empty() { under_node([page.made], refusal) } else { page.said },
-        twin: if exists(twin) { under_node(["--asyncify", twin], refusal) } else { null },
+        due: due.whole,
+        here: if here.said.is_empty() { ending(cmd(tool_at("program", here.made), []), due.refusal) } else { here.said },
+        page: page_ending(page, due),
+        twin: if exists(twin) { under_node(["--asyncify", twin], due.refusal) } else { null },
         waits: hands_over(page.made),
     }
 }
+
+/// What a program says is owed of a run of it: the whole of it, and what it is refused in, of one that is.
+export type Due = { whole: Ending, refusal: string? }
+
+/// What the program at `folder` says is owed of its runs.
+export fn due_of(folder: string) -> Due {
+    let refusal = text_at(joined_path(folder, "refuses.txt"))?.trim()
+    Due {
+        whole: if refusal == null { "0\n${text_at(joined_path(folder, "expected.txt")) ?? "no expected.txt stands"}" } else { "2\n${refusal!}" },
+        refusal: refusal,
+    }
+}
+
+/// How the page `page` ends as the tree at `tree` starts one, by a program that says `due` of itself.
+export fn page_ending(page: Built, due: Due, tree: string = HERE) -> Ending { if page.said.is_empty() { under_node([page.made], due.refusal, tree) } else { page.said } }
+
+/// What a module asks of its page and what it gives it, each by its name.
+export type BesidePage = { asks: List<string>, gives: List<string> }
+
+/// What the module at `path` asks and gives, as an engine that reads it says.
+export fn beside_page(path: string) -> BesidePage {
+    let said = ending(node(["-e", READ_MODULE, path]), null).split("\n")
+    BesidePage { asks: (said.get(1) ?? "").split(" "), gives: (said.get(2) ?? "").split(" ") }
+}
+
+/// What a module imports, then what it exports, a line of names each.
+const READ_MODULE: string = "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1])); console.log(WebAssembly.Module.imports(m).map((i) => i.module + '.' + i.name).join(' ')); console.log(WebAssembly.Module.exports(m).map((e) => e.name).join(' '))"
 
 /// Where the twin of the module `page` stands, where it has one.
 export fn twin_of(page: Built) -> string { "${page.made.strip_suffix(".wasm") ?? page.made}.asyncify.wasm" }
@@ -47,22 +75,37 @@ fn hands_over(path: string) -> bool {
     }
 }
 
-/// How the module `words` name ends under node.
-fn under_node(words: List<string>, refusal: string?) -> Ending { ending(node(["../../tools/wasm-node.mjs"].concat(words)), refusal) }
+/// What starts a module under node, from a tree's root.
+export const NODE_HOST: string = "tools/wasm-node.mjs"
+
+/// How the module `words` name ends under node, started by the tree at `tree`.
+fn under_node(words: List<string>, refusal: string?, tree: string = HERE) -> Ending { ending(node([joined_path(tree, NODE_HOST)].concat(words)), refusal) }
 
 /// Node told to run `words`, with the switch a page's stack is suspended by.
 fn node(words: List<string>) -> Command {
     cmd(
         tool_from_env("NODE", "node") catch _e -> { tool_at("node", "node") },
         ["--no-warnings", "--experimental-wasm-jspi"].concat(words),
-    ) with { env: inherited() }
+    ) with { env: inherited(), timeout: secs(60) }
 }
 
 /// What a script of the page's own checks, at `script` under `runtime/dom` and told `words`, says is wrong; nothing where all
 /// of them hold.
-export fn page_checks(script: string, words: List<string> = []) -> string {
-    let said = ending(node(["../../runtime/dom/${script}"].concat(words)), null)
-    if said.starts_with("0\n") && said.contains("checks hold") { "" } else { said }
+export fn page_checks(script: string, words: List<string> = []) -> string { node_checks("runtime/dom/${script}", words) }
+
+/// What a script that checks, at `script` in the tree and told `words`, says is wrong; nothing where all it checks holds,
+/// which it says too.
+export fn node_checks(script: string, words: List<string> = []) -> string {
+    let said = ending(node([joined_path(HERE, script)].concat(words)), null)
+    if said.starts_with("0\n") && said != "0\n" { "" } else { said.split("\n").filter(!it.starts_with("ok ")).join("\n") }
+}
+
+/// What the program at `program` prints, `told` in its environment; or how it failed.
+export fn printed(program: string, told: Map<string, string>) -> Result<string, string> {
+    mut around = inherited()
+    for name, value in told { around = around.with_var(name, value) }
+    let said = ending(cmd(tool_at("program", program), []) with { env: around }, null)
+    match said.strip_prefix("0\n") { null -> .Err(said), words? -> .Ok(words) }
 }
 
 /// How `run` ends: of one that fails saying `refusal`, that alone, since each machine frames it in words of its own.

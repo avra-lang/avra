@@ -20,6 +20,9 @@
 set -eu
 
 . "$(dirname "$0")/lib/tree.sh"
+. "$here/lib/avra3.sh"
+avra=${AVRA:-$(cd "$tree" && standing_avra3)} || exit 1
+export AVRA_STD="$tree/packages"
 seeds=${LAYOUT_ORACLE_SEEDS:-1}
 cases=${LAYOUT_ORACLE_CASES:-300}
 show=${LAYOUT_ORACLE_SHOW:-2}

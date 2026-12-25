@@ -2,7 +2,7 @@
 // (bootstrap + WASI surface) over a stub document. Each claim below is
 // CHECKED — a line says `ok` or `FAILED`, and one failure exits 1 — so
 // the wire, the glue, `mount` and the app are proven together before any
-// browser is opened. `make ui-board` builds the module and runs this.
+// browser is opened. `avra3 test packages/programs page_host` builds the module and runs this.
 //
 // THE CONTROLS ARE THE LIBRARY'S OWN, so the events are the ones they
 // declare: a button's `press`, a checkbox's `change` saying its state, a

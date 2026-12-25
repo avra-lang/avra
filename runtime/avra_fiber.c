@@ -1800,14 +1800,6 @@ static void ages_noted(int64_t now);
 // more than it saves.
 #define HOSTED_CANARY 0xC0DEF00Du
 
-static inline void* shadow_get(void) {
-    void* p;
-    __asm__ volatile("global.get __stack_pointer\n\tlocal.set %0" : "=r"(p));
-    return p;
-}
-
-static inline void shadow_set(void* p) { __asm__ volatile("local.get %0\n\tglobal.set __stack_pointer" ::"r"(p)); }
-
 // `sp` is the top of the task's shadow stack, `base` what the heap gave.
 static void fiber_bound(Fiber* f) {
     hosted_settled();
@@ -1825,8 +1817,10 @@ static inline void canary_held(const Fiber* f) {
 }
 
 static void host_idle(int64_t timeout_ns) {
+    void* mine = shadow_get();
     hosted_settled();
     avra_host_idle(timeout_ns, (void*)avra_asyncify_buffer);
+    shadow_set(mine);
 }
 
 static inline void fiber_switched(Fiber* self, Fiber* next) {

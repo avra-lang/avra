@@ -1,0 +1,112 @@
+//! A FILE THAT NEEDS TOOLS IS GIVEN TO A RUNNER THAT HAS THEM. The `.needs` beside a test names them, and nothing else does. Every
+//! runner the line holds is asked which of them it has, and again for as long as it lacks one, since a new runner begins before all of
+//! its tools are laid. A file no held runner has the tools of waits `UNMET_MS` for one that comes to have them, and is then told as
+//! not run, by the tools' names.
+use @std.time.{ms, now_ms, sleep}
+use commands.children.{bounded}
+use commands.land_table.{shell_quoted}
+use remote.dealing.{LineFile, LineLeft, LinePackage, RemoteLine}
+use remote.runner.{Runner}
+
+/// How often a runner that lacks a tool is asked again, and how often it is looked whether one is to be asked for, in milliseconds.
+const ASKED_MS = 5000
+const LOOKED_MS = 500
+
+/// How long a runner is given to say which tools it has, in milliseconds.
+const SAID_WITHIN_MS = 8000
+
+/// How long a file waits for a held runner that has its tools, in milliseconds: more than a new runner takes to lay them.
+const UNMET_MS = 120000
+
+/// The tools each held runner said it has, of those the line's files need; and since when each file is one that no held runner has the
+/// tools of.
+export type LineNeeds = {
+    has: Cell<Map<string, List<string>>> = Cell.new({}),
+    unmet: Cell<Map<string, int>> = Cell.new({}),
+    asked_ms: int = ASKED_MS,
+    most_ms: int = UNMET_MS,
+}
+
+/// A file nobody has whose tools no held runner has.
+type LineUnmet = { package: LinePackage, file: LineFile }
+
+impl LineUnmet {
+    /// The name it is kept by.
+    fn key() -> string { "${self.package.name}/${self.file.at}" }
+}
+
+/// The line that names each of `tools` that stands where it runs: a file by its whole path, or a program the runs there find.
+export fn tools_line(tools: List<string>) -> string {
+    "eval \"$(bash warm/there.sh settings)\"; for t in ${tools.map((t) -> shell_quoted(t)).join(" ")}; do case $t in /*) [ -e \"$t\" ] ;; */*) false ;; *) command -v \"$t\" > /dev/null ;; esac && echo \"$t\"; done; true"
+}
+
+impl Runner {
+    /// Which of `tools` it has; none of them where it does not answer.
+    fn has_tools(tools: List<string>) -> List<string> {
+        let asked = self.ssh([], tools_line(tools)) catch { return [] }
+        let o = bounded(asked with { timeout: ms(SAID_WITHIN_MS), drain_grace: ms(0) }) catch { return [] }
+        if !(o.exit is .Clean) { return [] }
+        let said = o.out.stdout.split("\n")
+        tools.filter((t) -> said.contains(t))
+    }
+}
+
+impl RemoteLine {
+    /// Whether `runner` said it has all that `file` needs; one more runner, where that is none, may.
+    fn fits(file: LineFile, runner: string?) -> bool {
+        if file.needs.is_empty() { return true }
+        let on? = runner else { return true }
+        let has = self.needs.has.get().get(on) ?? []
+        file.needs.all((t) -> has.contains(t))
+    }
+
+    /// What `package` has left, as a place on `runner` chooses by it: as one begun nowhere, where a file of it can be taken there and on
+    /// none of the runners its answers stand on, since those end it no sooner.
+    fn left_for(package: LinePackage, runner: string?, now: int, owed: Map<string, int>) -> LineLeft {
+        let left = package.seen(runner, now, owed)
+        let on = package.stands.get().keys()
+        let waits = package
+            .left
+            .get()
+            .any((f) -> self.fits(f, runner) && !on.any((r) -> self.fits(f, r)))
+        if waits { left with { stands: [] } } else { left }
+    }
+
+    /// The files nobody has whose tools no held runner has.
+    fn unmet() -> List<LineUnmet> {
+        let held = self.seats.get().keys()
+        [LineUnmet { package: p, file: f } for p in self.waiting() for f in p.left.get() if !held.any((r) -> self.fits(f, r))]
+    }
+
+    /// `runner` asked by `has` for the tools the files nobody has need, for as long as it is held.
+    fn tools_asked(runner: string, has: fn(List<string>) -> List<string>) -> bool {
+        while true {
+            let known = self.needs.has.get().get(runner) ?? []
+            let wanted = [t for p in self.waiting() for f in p.left.get() for t in f.needs if !known.contains(t)]
+                .distinct()
+            if !wanted.is_empty() { self.needs.has.put(runner, known.concat(has(wanted))) }
+            self.unmet_told(now_ms())
+            sleep(ms(if wanted.is_empty() { LOOKED_MS } else { self.needs.asked_ms }))
+        }
+        true
+    }
+
+    /// Each file that no held runner has the tools of for too long at `now` told as not run.
+    fn unmet_told(now: int) {
+        let all = self.unmet()
+        let before = self.needs.unmet.get()
+        mut since: Map<string, int> = {}
+        for u in all { since.set(u.key(), before.get(u.key()) ?? now) }
+        self.needs.unmet.set(since)
+        for u in all {
+            if now - since.get(u.key())! < self.needs.most_ms { continue }
+            let p = u.package
+            p.left.set(p.left.get().filter(it.at != u.file.at))
+            p.unmet(
+                u.file.at,
+                "no runner held for ${self.needs.most_ms / 1000} s has all it needs: ${u.file.needs.join(", ")}",
+            )
+            p.ended.set(p.ended.get() + 1)
+        }
+    }
+}

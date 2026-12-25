@@ -2007,10 +2007,9 @@ are in hand, and the consumer is one exhaustive match with no fallback.
 A module a native link cannot reach has no unit test that is not a test
 of a stand-in. Keep its logic behind a fn seat a native test fills, AND
 give the seam itself a gate step that builds and runs the real artifact
-with every claim checked (`make ui-board`: tools/ui_board.sh builds the
-board for wasm and runs tools/ui-board/demo.mjs). It skips aloud where
-the toolchain is absent, naming what is missing, so a machine without it
-is never read as green.
+with every claim checked (`avra3 test packages/programs page_host` builds the
+board for a page and runs tools/ui-board/demo.mjs). Its `.needs` names the
+toolchain, so a machine without it is never read as green.
 
 ## A derive refuses by name
 

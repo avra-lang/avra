@@ -15,7 +15,7 @@ playwright_ready "$tree" "$log" || {
     echo "layout-oracle boundary self-test: ran 0 trees — SKIPPED: Playwright's WebKit did not install: $(tail -1 "$log")"
     exit 0
 }
-run() { AVRA="${AVRA:-$tree/build/avra}" node "$here/layout-oracle/oracle.mjs" --browser webkit --face prop --seed 2 --cases 70 --show 0 "$@" 2>&1; }
+run() { node "$here/layout-oracle/oracle.mjs" --browser webkit --face prop --seed 2 --cases 70 --show 0 "$@" 2>&1; }
 # what an assertion compared: the engine, the tree count and the oracle's own words, never a bare line
 saw() {
     echo "layout-oracle boundary self-test: $1" >&2

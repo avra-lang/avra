@@ -2,11 +2,11 @@
 # THE BOARD IN A REAL BROWSER: tools/ui-board served by `avra dev` and
 # driven in headless Firefox by
 # tools/ui-board/browser.mjs, which checks each claim and exits 1 on the
-# first that fails. `make ui-board` proves the wire over a stub document;
+# first that fails. packages/programs proves the wire over a stub document;
 # this proves what only an engine can — and the dev loop: the view's file is
 # edited and the running page must follow.
 #
-# It needs what `make ui-board` needs, Firefox (and, where it is asked for, Playwright's WebKit) (FIREFOX names one that is
+# It needs node and what builds a page, Firefox (and, where it is asked for, Playwright's WebKit) (FIREFOX names one that is
 # not in a usual place). Where one is absent this FAILS, naming what is
 # missing: a run that examined nothing is no pass. Only a hand-set
 # UI_BROWSER_SKIP=<reason> stands it down on a local machine, loudly; on the
