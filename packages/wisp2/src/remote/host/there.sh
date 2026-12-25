@@ -133,7 +133,7 @@ over_tree() { # <dir> <command...>
 # The directory of /tmp by which the processes of one user here agree what each may take (`runtime/avra_door.h`).
 SHARED_TMP=avra-$UID
 # Where runs left what they wrote to /tmp before it was each its own, and how many minutes what nobody holds or writes stands there.
-MACHINE_TMP=${WARM_TMP:-/tmp}; TMP_MINUTES=${WARM_TMP_MINUTES:-120}
+MACHINE_TMP=${WARM_TMP:-/tmp}; TMP_MINUTES=${WARM_TMP_MINUTES:-120}; LEFT_MINUTES=${WARM_LEFT_MINUTES:-30}
 # This script, wherever it is run from: what a run calls back into stands elsewhere.
 case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
@@ -994,14 +994,14 @@ emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -l
 swept() { for t in "$TEMP"/*; do [ -f "$W/live/${t##*/}" ] || emptied "$t"; done; left_in_tmp; }
 left_in_tmp() { left_in "$MACHINE_TMP" .; }
 # Every directory of this user's in <dir>, its name as <like> has it, gone that no process stands in, runs from, holds open or was told
-# of, and where nothing was written for TMP_MINUTES. Never one whose name begins with a dot, systemd's, or the one every process here
-# shares.
+# of, and where nothing was written for TMP_MINUTES. Never one whose name begins with a dot, systemd's, the one every process here
+# shares, or one named by the number of a process that lives.
 left_in() { # <dir> <like>
   local d
   lays_tree || return 0
   sudo -n perl -e '
     my ($tmp, $uid, $shared, $like) = @ARGV; opendir my $in, $tmp or exit; my %left;
-    for (readdir $in) { next if !/^[\w][\w.+-]*$/ || /^systemd-/ || $_ eq $shared || !/$like/; my @s = lstat "$tmp/$_"; $left{$_} = 1 if -d _ && $s[4] == $uid }
+    for (readdir $in) { next if !/^[\w][\w.+-]*$/ || /^systemd-/ || $_ eq $shared || !/$like/ || /[.](\d+)$/ && -d "/proc/$1"; my @s = lstat "$tmp/$_"; $left{$_} = 1 if -d _ && $s[4] == $uid }
     for my $p (glob "/proc/[0-9]*") {
       last if !%left;
       my $said = join "\n", map { readlink($_) // "" } "$p/cwd", "$p/root", "$p/exe", glob "$p/fd/*";
@@ -1087,13 +1087,13 @@ reclaimed() {
 # Room made where there is too little for a whole runner: what no run holds gone by the waits of a short disk, and by shorter ones
 # only where a run [asked] for it, since a lane that comes back builds again what went. The root of the compiler every lane is given stands, however long unused.
 roomy() { # [asked]
-  local root
-  [ "$(free_mb)" -lt "$ROOMY" ] || return 0
+  local root; [ "$(free_mb)" -lt "$ROOMY" ] || return 0
   root=$(root_of "$(given)"); [ -z "$root" ] || [ ! -d "$STORE/engine3/$root" ] || touch "$STORE/engine3/$root/used"
   swept; reclaimed
   [ "${1:-}" != asked ] || [ "$(free_mb)" -ge "$ROOMY" ] || { LANE_MINUTES=30 ROOT_MINUTES=60 OWN_MINUTES=60 reclaimed; own_shed "$ROOMY"; }
-  # where nobody holds this runner, no store of a run's own is worth its room, since each begins as links to what the shared one holds,
-  # nor is a folder some run made for itself beside the lanes' trees, its name a dotted one
+  # a folder a process made for itself beside the lanes' trees, named by its number, goes once that process is gone, held or not;
+  # where nobody holds this runner, every dotted one, and each store of a run's own, which began as links to what the shared one holds
+  [ "$(free_mb)" -ge "$ROOMY" ] || TMP_MINUTES=$LEFT_MINUTES left_in "${LANES%/*}" '[.][0-9]+$'
   [ "$(free_mb)" -ge "$ROOMY" ] || [ -n "$(held)" ] || { OWN_MINUTES=0 stale_stores; left_in "${LANES%/*}" '[.]'; }
 }
 # The run <id> is begun, or it never was.
@@ -1312,10 +1312,10 @@ store_put() {
   fi
 }
 if [ -z "$WARM_SWAPPING_SELF" ] && [ -e "$W/swapping" ]; then
-  sw=0
-  while [ -e "$W/swapping" ] && [ "$sw" -lt 50 ]; do sleep 0.05; sw=$((sw + 1)); done
-  [ ! -e "$W/swapping" ] || exit 255
+  sw=0; while [ -e "$W/swapping" ] && [ "$sw" -lt 50 ]; do sleep 0.05; sw=$((sw + 1)); done; [ ! -e "$W/swapping" ] || exit 255
 fi
+. "${SELF%/*}/words.sh" || { echo "there.sh: its part words.sh cannot be read, so it answers nothing" >&2; exit 1; }
+counted "$@" || exit 2
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
   # the stores first, and by a process that holds none of them
