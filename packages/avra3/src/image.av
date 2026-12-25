@@ -2,6 +2,7 @@
 //! link does — the manifests, each unit's object, the C beside the program, the runtime, the words and the libraries they
 //! name, clang — and the file it leaves, so a build of nothing changed asks it and is answered, and a binary gone,
 //! replaced or written over is linked again.
+use @std.avra.host.{AvraHost}
 use @std.avra.items.{AvraPackageFile}
 use @std.avra.features.manifest.holes.{HOT_LEAVES, environment, hole_empty, hole_filled}
 use @std.avra.features.manifest.kinds.{whole_hole}
@@ -20,10 +21,19 @@ use @std.engine.marks.{question}
 use @std.engine.ran.{LEVEL_OPENED}
 use @std.io.{IoError, make_dirs, read_bytes, write_text}
 use @std.link.{LinkAsk, LinkKind, image_laid_again, image_outgrown, linked_image}
+use @std.link.module.{MODULE_LIBRARIES, module_tools}
 use @std.link.units.{LinkUnit}
 use @std.link.unlinked.{unlinked}
 use @std.meta.{source}
-use @std.native.{host_kept_words, units_kept, unreached_dropped}
+use @std.ir.{rt_sigs}
+use @std.native.{
+    host_export_words,
+    host_kept_words,
+    reactor_entry_words,
+    table_export_words,
+    units_kept,
+    unreached_dropped,
+}
 use @std.path.{file_name, joined_path}
 use @std.test.{HostKind}
 use c_beside.{c_awaited, c_begun}
@@ -40,6 +50,7 @@ use objects.{
     codes_object,
     entry_program,
     hash_fns,
+    host_beside,
     homes_listed,
     homes_parts,
     objects_ahead,
@@ -88,6 +99,7 @@ impl ImageParts {
             .Development -> ObjectKind.developed(),
             .Release -> ObjectKind { image: kind, noted: self.asks, instrumented: self.instrumented },
             .Instrumented -> ObjectKind { image: LinkKind.Release, noted: self.asks, instrumented: true },
+            .Module -> ObjectKind { image: kind, noted: self.asks, instrumented: false },
         }
     }
 }
@@ -125,27 +137,31 @@ export fn generators_owed_ahead(package: string, entry: string, kind: LinkKind) 
 }
 
 /// The long C of each package `package`'s program may link begun beside what else its image takes, where the image may not
-/// stand, their std packages under `std`. A tool's build begins none: the build it is for has.
+/// stand, their std packages under `std`. A tool's build begins none, since the build it is
+/// for has; nor does a page's, whose C is another machine's.
 export fn c_owed_beside(package: string, entry: string, kind: LinkKind, std: string) {
-    if in_tool() || for_consts() || !in_force().doubted(image_question(package, entry, kind)) { return }
-    c_begun(AvraPackage { name: package }.linked_with().flat_map(c_held), std)
+    let elsewhere = kind == LinkKind.Module || in_tool() || for_consts()
+    if elsewhere || !in_force().doubted(image_question(package, entry, kind)) { return }
+    c_begun(AvraPackage { name: package }.linked_with().flat_map((p) -> c_held(p)), std)
 }
 
 /// The objects an image of `package`'s program owes, worked out at once where the image may not stand: whether a kept one does
 /// is told by asking what it read in order, which would make them one after another.
 export fn objects_owed_ahead(package: string, entry: string, kind: LinkKind) {
     if !in_force().doubted(image_question(package, entry, kind)) { return }
-    let parts = image_parts(package, entry) catch { return }
+    let parts = image_parts(package, entry, host_beside(kind)) catch { return }
     tables_ahead(
         package,
         parts.entry,
+        host_beside(kind),
         objects_ahead(package, parts.entry, parts.homes, parts.objects(kind)),
     )
 }
 
-/// What a link of `package`'s program reads, apart from its objects: an edit inside a body moves none of it.
+/// What a link of `package`'s program reads with the host `on` beside it, apart from its objects: an edit inside a body moves
+/// none of it.
 @question
-fn image_parts(package: string, entry: string) -> Result<ImageParts, ImageRefusal> { stop_unkept(parts_made(package, entry)) }
+fn image_parts(package: string, entry: string, on: AvraHost?) -> Result<ImageParts, ImageRefusal> { stop_unkept(parts_made(package, entry, on)) }
 
 /// `made`, asked again the next run where it is a stop: what would lift one is nothing it read.
 fn stop_unkept<T>(made: Result<T, ImageRefusal>) -> Result<T, ImageRefusal> {
@@ -154,10 +170,10 @@ fn stop_unkept<T>(made: Result<T, ImageRefusal>) -> Result<T, ImageRefusal> {
     made
 }
 
-fn parts_made(package: string, entry: string) -> Result<ImageParts, ImageRefusal> {
+fn parts_made(package: string, entry: string, on: AvraHost?) -> Result<ImageParts, ImageRefusal> {
     let me = AvraPackage { name: package }
-    let refused = me.program_refused(entry)
-    let r = me.reached(entry)
+    let refused = me.program_refused(entry, on)
+    let r = me.reached(entry, on)
     if !refused.is_empty() {
         let said = refused.join("\n")
         fail if me.manifests_unfit(r.packages()) { ImageRefusal.Unfit(said) } else { ImageRefusal.Refused(said) }
@@ -167,11 +183,12 @@ fn parts_made(package: string, entry: string) -> Result<ImageParts, ImageRefusal
             "internal compiler error: `${package}` reaches what does not stand, and nothing says why",
         )
     }
+    if on != null && r.waits { fail ImageRefusal.Unfit(page_waits(package)) }
     ImageParts {
         entry: entry,
         homes: r.homes.map(it.home),
         packages: r.packages(),
-        hosted: me.hosted_body_names(entry),
+        hosted: me.hosted_body_names(entry, on),
         asks: r.hosted.contains(LEVEL_OPENED),
         instrumented: me.instrumented(),
     }
@@ -179,13 +196,13 @@ fn parts_made(package: string, entry: string) -> Result<ImageParts, ImageRefusal
 
 /// The units `parts` links into an image of `kind` that stand in none of its files, each with its object, its entry last.
 fn own_units(package: string, parts: ImageParts, kind: ObjectKind) -> Result<List<LinkUnit>, string> {
-    let entry = entry_program(package, parts.entry)
+    let entry = entry_program(package, parts.entry, kind.on())
     .Ok(
         [
             LinkUnit {
                 name: "code hashes",
                 object: (codes_object(package, parts.entry, kind)?).blob(),
-                fns: hash_fns(package, parts.entry),
+                fns: hash_fns(package, parts.entry, kind.on()),
             },
             ..chunks_linked(package, parts, kind)?,
             LinkUnit {
@@ -225,29 +242,38 @@ fn written<T>(r: Result<T, IoError>) -> Result<T, ImageRefusal> {
 }
 
 /// `package`'s program linked from its parts, each package's C and words, and the runtime, once every const of it has a
-/// value.
+/// value. A page's module runs nowhere here, so its consts are first worked out in the page; what makes one is asked before
+/// anything is made for it.
 fn linked(package: string, entry: string, kind: LinkKind) -> Result<EngineLocation, ImageRefusal> {
-    let _ = image_parts(package, entry)?
-    if parts_at(entry) == [AvraPart.Package] {
+    let _ = c_way(kind)?
+    let _ = image_parts(package, entry, host_beside(kind))?
+    if parts_at(entry) == [AvraPart.Package] && kind != LinkKind.Module {
         let said = consts_stopped(package, entry, kind)?
         if !said.is_empty() { fail ImageRefusal.Refused(said.join("\n")) }
     }
-    let at = linked_by(package, entry, () -> image_ask(package, entry, kind))?
+    let at = linked_by(package, entry, kind, () -> image_ask(package, entry, kind))?
     in_force().left(at)
     .Ok(at)
 }
 
 /// Where the image `asked` says of `package`'s program stands, linked.
-fn linked_by(package: string, entry: string, asked: fn() -> Result<LinkAsk, ImageRefusal>) -> Result<
-    EngineLocation,
-    ImageRefusal,
-> {
+fn linked_by(
+    package: string,
+    entry: string,
+    kind: LinkKind,
+    asked: fn() -> Result<LinkAsk, ImageRefusal>,
+) -> Result<EngineLocation, ImageRefusal> {
     let ask = asked()?
     // an object the store lost is let go with the answers that named it, so asked again the units are made again
     let _ = linked_image(ask) catch {
         linked_image(asked()?) catch said -> {
             fail ImageRefusal.Stopped(
-                unlinkable(entry, (image_parts(package, entry)?).packages, said),
+                unlinkable(
+                    entry,
+                    (image_parts(package, entry, host_beside(kind))?).packages,
+                    kind,
+                    said,
+                ),
             )
         }
     }
@@ -263,10 +289,11 @@ export fn image_beside(
     past: string,
     first: LinkUnit,
 ) -> Result<string, ImageRefusal> {
-    let at = made_in(package).at("${joined_path(BUILD, image_name(package, entry))}${past}")
+    let at = made_in(package).at("${joined_path(BUILD, image_name(package, entry, kind))}${past}")
     let _ = linked_by(
         package,
         entry,
+        kind,
         () -> {
             let ask = image_ask(package, entry, kind)?
             .Ok(ask with { at: at, units: ask.units.take(ask.units.length - 1).concat([first]) })
@@ -276,26 +303,27 @@ export fn image_beside(
 }
 
 /// Whether so much moved since the image of `package`'s program was laid that it is to be laid again.
-export fn outgrown(package: string, entry: string) -> bool { image_outgrown(standing_image(package, entry)) }
+export fn outgrown(package: string, entry: string) -> bool { image_outgrown(standing_image(package, entry, LinkKind.Development)) }
 
 /// The image of `package`'s program laid again with all that moved, where nothing linked it or wrote its sources since.
 export fn laid_again(package: string, entry: string) -> Result<bool, ImageRefusal> {
     stopped(image_laid_again(image_ask(package, entry, LinkKind.Development)?))
 }
 
-/// Where the image of `package`'s program beginning at `entry` stands.
-fn standing_image(package: string, entry: string) -> EngineLocation {
-    made_in(package).at(joined_path(BUILD, image_name(package, entry)))
+/// Where the image of `kind` of `package`'s program beginning at `entry` stands.
+fn standing_image(package: string, entry: string, kind: LinkKind) -> EngineLocation {
+    made_in(package).at(joined_path(BUILD, image_name(package, entry, kind)))
 }
 
 /// The place an image of `package`'s program is made in: the package itself, or what is a lone file's own.
 fn made_in(package: string) -> EnginePlace { EnginePlace.Package(if package == LONE { LONE_MADE } else { package }) }
 
-/// The name of the image of `package`'s program beginning at `entry`: the package's for its own program, a lone file's stem,
-/// and any other's path, a file of specs say. A name's own `.` is spelled `%2E`, so no two files of a package are one.
-fn image_name(package: string, entry: string) -> string {
+/// The name of the image of `kind` of `package`'s program beginning at `entry`: the package's for its own program, a lone file's
+/// stem, and any other's path, a file of specs say. A name's own `.` is spelled `%2E`, so no two files of a package are one. A
+/// page's module says that it is one, and stands beside the program of this machine.
+fn image_name(package: string, entry: string, kind: LinkKind) -> string {
     let own = match program_entry(package) { .Ok(e) -> e == entry, .Err(_) -> false }
-    when {
+    let name = when {
         own -> package
         package == LONE -> stem_of(entry)
         _ -> (entry.strip_suffix(".av") ?? entry)
@@ -303,6 +331,7 @@ fn image_name(package: string, entry: string) -> string {
             .replace(".", "%2E")
             .replace("/", ".")
     }
+    match kind { .Module -> "${name}.wasm", .Release or .Instrumented or .Development -> name }
 }
 
 /// The name of the file at `path`: its directory gone, and all from its first `.`.
@@ -313,43 +342,68 @@ fn stem_of(path: string) -> string {
 
 /// What an image of `package`'s program is linked from: its parts, each package's C and words, and the runtime.
 fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, ImageRefusal> {
-    let parts = image_parts(package, entry)?
-    c_awaited(parts.packages.flat_map(c_held))
-    let taken = host_fn_taken(package, parts)
+    let parts = image_parts(package, entry, host_beside(kind))?
+    let way = c_way(kind)?
+    c_awaited(parts.packages.flat_map((p) -> c_held(p, way)))
+    let taken = host_fn_taken(package, parts, way)
     if taken != null { fail taken! }
     let build = made_in(package).at(BUILD)
     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
     let _ = written(make_dirs(dir))?
-    let out = joined_path(dir, image_name(package, entry))
+    let out = joined_path(dir, image_name(package, entry, kind))
     let made = parts.objects(kind)
     let units = stopped(own_units(package, parts, made))?
     let homes = stopped(homes_parts(package, parts.entry, parts.homes, made))?
     let listed = stopped(homes_listed(package, parts.entry, parts.homes, made))?
     let chunks = if made.noted { stopped(chunks_parts(package, parts.entry, made))? } else { [] }
-    let linked = link_words(package, parts.packages, made, parts.hosted)?
-    let libraries = [w for p in parts.packages for w in stopped(manifest_words(p))?]
+    let linked = link_words(package, parts.packages, made, parts.hosted, way)?
+    let libraries = if kind == LinkKind.Module { MODULE_LIBRARIES } else { [w for p in parts.packages for w in stopped(manifest_words(p))?] }
     let _ = written(write_text("${out}.units", "${listed}${units_listed(units)}"))?
     .Ok(
         LinkAsk {
             kind: kind,
-            at: standing_image(package, entry),
+            at: standing_image(package, entry, kind),
             units: units,
             parts: homes.concat(chunks),
             words: linked.words,
             libraries: libraries,
-            alone: ["-w", unreached_dropped()].concat(units_kept()),
-            around: stopped(link_print(linked.held, parts.packages))?,
+            alone: alone_words(kind),
+            around: stopped(
+                link_print(
+                    linked.held,
+                    if kind == LinkKind.Module { [] } else { parts.packages },
+                    way,
+                ),
+            )?,
         },
     )
+}
+
+/// The words an image of `kind` that is one file is linked by: a page's module leaves open what its page calls — the program,
+/// the rows a page reads what it is handed by, and the table a page finds a fn in — and each host fn says so itself.
+fn alone_words(kind: LinkKind) -> List<string> {
+    match kind {
+        .Module -> reactor_entry_words().concat(host_export_words()).concat(table_export_words()),
+        .Release or .Instrumented or .Development -> ["-w", unreached_dropped()].concat(units_kept()),
+    }
+}
+
+/// How the C of an image of `kind` is compiled, but for what its package says: refused where this machine has not all that
+/// makes such an image.
+fn c_way(kind: LinkKind) -> Result<CWay, ImageRefusal> {
+    match kind {
+        .Module -> .Ok((stopped(module_tools())?).way),
+        .Release or .Instrumented or .Development -> .Ok(CWay {}),
+    }
 }
 
 /// Why `package`'s program may not be linked: a host fn of it wears a name the C of the runtime, or of a package it stands
 /// in, defines or asks the link for, and the linker would take the one for the other and say nothing. `package`'s own C calls
 /// its host fns by name: it is their host. None where no host fn is so named, or where nothing here reads an object.
-fn host_fn_taken(package: string, parts: ImageParts) -> ImageRefusal? {
+fn host_fn_taken(package: string, parts: ImageParts, way: CWay) -> ImageRefusal? {
     if parts.hosted.is_empty() { return null }
-    let runtime = runtime_c()
-    for c in [runtime].concat(parts.packages.flat_map(c_held)) {
+    let runtime = runtime_c(!way.target.wasm(), way)
+    for c in [runtime].concat(parts.packages.flat_map((p) -> c_held(p, way))) {
         let made = c.defines() ?? []
         let wanted = if c.name == package { [] } else { c.wants() ?? [] }
         let taken? = parts.hosted.find((n) -> made.contains(n) || wanted.contains(n)) else { continue }
@@ -368,8 +422,10 @@ fn host_fn_taken(package: string, parts: ImageParts) -> ImageRefusal? {
 
 /// Why the program of `packages` that begins at `entry` does not link, where the linker `said` why: each name and each library
 /// it found nowhere, told where the program asks for it; the linker's own words where it says anything of another kind.
-fn unlinkable(entry: string, packages: List<string>, said: string) -> string {
-    let missing = unlinked(said, HostKind.here() == HostKind.MachO)
+fn unlinkable(entry: string, packages: List<string>, kind: LinkKind, said: string) -> string {
+    let missing = unlinked(said, kind != LinkKind.Module && HostKind.here() == HostKind.MachO)
+    let rows = if kind == LinkKind.Module { missing.names.filter(bodiless) } else { [] }
+    if !rows.is_empty() { return rows_bodiless(rows) }
     let told = missing
         .libraries
         .map((l) -> first_told(packages, (p) -> AvraPackage { name: p }.library_absent(l)?.told()))
@@ -382,6 +438,20 @@ fn unlinkable(entry: string, packages: List<string>, said: string) -> string {
             ),
         )
     if told.is_empty() || told.any(it == null) { said } else { told.map(it!).join("\n") }
+}
+
+/// Why a page's program that runs tasks has no module: a page that cannot suspend a stack runs none of it.
+fn page_waits(package: string) -> string {
+    "`${package}` runs tasks, and no page's module with tasks is made yet: a page that cannot suspend a stack needs one of its own beside it, which is avra-35ol.58.13"
+}
+
+/// Whether the runtime's row `name` has no body in a page's module.
+fn bodiless(name: string) -> bool { rt_sigs().any(it.name == name && !it.wasm) }
+
+/// Why a page's program that calls the runtime's `rows` is not linked.
+fn rows_bodiless(rows: List<string>) -> string {
+    let named = rows.map("`${it}`").join(", ")
+    "a page's module has no body for ${named}: a task, a core, a wait on a file and memory shared between processes are this machine's, and a page's program that runs tasks is avra-35ol.58.13"
 }
 
 /// What `say` first says of one of `packages`; none where it says nothing of any.
@@ -413,8 +483,8 @@ const BUILD: string = "build"
 
 /// A print of what a link reads beside its units, the same wherever this machine keeps it: `held`, what its words are and
 /// hold, then each library `packages` name and what every file it may be found as holds, and clang.
-fn link_print(held: List<string>, packages: List<string>) -> Result<string, string> {
-    let clang = match Clang.found(CWay {}) { .Ok(c) -> c, .Err(e) -> { fail e.describe().message } }
+fn link_print(held: List<string>, packages: List<string>, way: CWay) -> Result<string, string> {
+    let clang = match Clang.found(way) { .Ok(c) -> c, .Err(e) -> { fail e.describe().message } }
     let named = ["-l${l}" for p in packages for l in filled(p, AvraManifestRead.LinkLibs)?]
     let files = [f for p in packages for f in library_files(p)?]
     .Ok(
@@ -439,16 +509,21 @@ type LinkedWords = { words: List<string>, held: List<string> }
 
 /// What the program of `root`, standing in `packages`, links past its objects: the machine's memory pool,
 /// each package's C, then the runtime with the instruments and the task stack an image of `kind` needs.
-fn link_words(root: string, packages: List<string>, kind: ObjectKind, hosted: List<string>) -> Result<
-    LinkedWords,
-    ImageRefusal,
-> {
-    let twice = defined_twice(packages.flat_map(c_held).concat([runtime_c(kind.instrumented)]))
-    if twice != null { fail ImageRefusal.Stopped(twice!.describe().message) }
-    let archives = [a for p in packages for a in archive(p)?].concat(
-        [runtime_archive(kind.instrumented)?],
+fn link_words(
+    root: string,
+    packages: List<string>,
+    kind: ObjectKind,
+    hosted: List<string>,
+    way: CWay,
+) -> Result<LinkedWords, ImageRefusal> {
+    let twice = defined_twice(
+        packages.flat_map((p) -> c_held(p, way)).concat([runtime_c(kind.instrumented, way)]),
     )
-    let plain = pool_words(root).concat(stack_words(kind.image)).concat(host_kept_words(hosted))
+    if twice != null { fail ImageRefusal.Stopped(twice!.describe().message) }
+    let archives = [a for p in packages for a in archive(p, way)?].concat(
+        [runtime_archive(kind.instrumented, way)?],
+    )
+    let plain = if kind.image == LinkKind.Module { [] } else { pool_words(root).concat(stack_words(kind.image)).concat(host_kept_words(hosted)) }
     .Ok(
         LinkedWords {
             words: plain.concat(archives.map(it.path)),
@@ -472,8 +547,8 @@ const DEEP_STACK: string = "avra_task_stack_unoptimised"
 const POOL: string = "avra_pool_linked"
 
 /// The runtime's C, archived as a program links it, with its `instruments` or with none.
-fn runtime_archive(instruments: bool) -> Result<CLibrary, ImageRefusal> {
-    match runtime_c(instruments).library(CLinkage.Linked) {
+fn runtime_archive(instruments: bool, way: CWay) -> Result<CLibrary, ImageRefusal> {
+    match runtime_c(instruments, way).library(CLinkage.Linked) {
         .Ok(lib) -> .Ok(lib),
         .Err(e) -> .Err(c_unbuilt("the runtime's C", e)),
     }
@@ -485,25 +560,22 @@ fn c_unbuilt(what: string, e: CRefusal) -> ImageRefusal {
     match e { .Refused(_, _, _) -> ImageRefusal.Unfit(said), rest -> ImageRefusal.Stopped(said) }
 }
 
-/// The package `p`'s own C.
-fn c_of(p: string) -> Result<CPackage, string> {
+/// The package `p`'s own C, compiled as `way` says and as its manifest does.
+fn c_of(p: string, way: CWay = CWay {}) -> Result<CPackage, string> {
     .Ok(
         CPackage {
             name: p,
-            way: CWay {
-                include: filled(p, AvraManifestRead.LinkInclude)?,
-                defines: filled(p, AvraManifestRead.LinkDefines)?,
-            },
+            way: way with { include: filled(p, AvraManifestRead.LinkInclude)?, defines: filled(p, AvraManifestRead.LinkDefines)? },
         },
     )
 }
 
 /// It in a list of one, or none where its manifest cannot be read: its own link says why.
-export fn c_held(p: string) -> List<CPackage> { match c_of(p) { .Ok(c) -> [c], .Err(_) -> [] } }
+export fn c_held(p: string, way: CWay = CWay {}) -> List<CPackage> { match c_of(p, way) { .Ok(c) -> [c], .Err(_) -> [] } }
 
 /// The archive of the package `p`'s own C, where it has any.
-fn archive(p: string) -> Result<List<CLibrary>, ImageRefusal> {
-    let c = stopped(c_of(p))?
+fn archive(p: string, way: CWay) -> Result<List<CLibrary>, ImageRefusal> {
+    let c = stopped(c_of(p, way))?
     if c.units().is_empty() { return .Ok([]) }
     match c.library(CLinkage.Linked) {
         .Ok(lib) -> .Ok([lib]),
@@ -579,7 +651,10 @@ fn hot_leaves_unit() -> Result<CUnit, string> {
 /// THE C A PROGRAM'S IMAGE LINKS, as a recipe names it: the runtime's hot leaves as bitcode where any reached package
 /// asks for them, every reached package's own C, and the runtime's C — and no old compiler in the reading.
 export fn recipe_units(package: string, entry: string) -> Result<List<CUnit>, string> {
-    let parts = match image_parts(package, entry) { .Ok(p) -> p, .Err(why) -> { fail why.told() } }
+    let parts = match image_parts(package, entry, null) {
+        .Ok(p) -> p,
+        .Err(why) -> { fail why.told() },
+    }
     let packages = [match c_of(p) { .Ok(c) -> c, .Err(why) -> { fail why } } for p in parts.packages]
     let hot = if packages.any((c) -> c.way.defines.any(it.starts_with("${HOT_LEAVES}="))) { [hot_leaves_unit()?] } else { [] }
     .Ok(

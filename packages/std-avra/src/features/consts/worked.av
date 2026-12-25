@@ -12,6 +12,7 @@ use @std.ir.{digest_bytes, digest_key, new_digest}
 use code_hash.{AvraCodesIn, AvraUnitNames}
 use features.consts.circles.{AvraPackage as CirclesPackage}
 use features.consts.package.{AvraPackage as ConstsPackage}
+use host.{AvraHost}
 use items.{AvraItemKind, AvraPackageFile}
 use package.{AvraDefiner, AvraPackage}
 use pieces.{AvraUnitId, unit_id}
@@ -35,20 +36,20 @@ type AvraConstUnit = { at: AvraUnitAt, id: AvraUnitId, work: AvraConstWork? }
 export impl AvraPackage {
     /// The consts of the file `home` the program at `path` reaches that its build works out, in the order they stand.
     @question
-    fn consts_worked(path: string, home: AvraPackageFile) -> List<AvraConstWorked> {
+    fn consts_worked(path: string, on: AvraHost?, home: AvraPackageFile) -> List<AvraConstWorked> {
         let owner = AvraPackage { name: home.package }
         let consts = owner
             .values_of_whole(home.file)
             .keys()
             .filter(it.declared.kind == AvraItemKind.Const)
         if consts.is_empty() { return [] }
-        let reached = self.reached_in(path, home)
+        let reached = self.reached_in(path, home, on)
         mut out: List<AvraConstWorked> = []
         for n in consts {
             let d = AvraDefiner { package: home.package, file: home.file, item: n }
             let u? = owner.const_owed(d) else { continue }
             if !reached.contains(u.at) { continue }
-            let work? = u.work ?? self.const_gathering(path, u.id) else { continue }
+            let work? = u.work ?? self.const_gathering(path, on, u.id) else { continue }
             out.push(AvraConstWorked { of: d, at: u.at, id: u.id, work: work })
         }
         out
@@ -57,12 +58,14 @@ export impl AvraPackage {
     /// `consts_worked` of each of the files `homes`, in order.
     @question
     @whole("a sum over many files asks itself of fewer of them")
-    fn consts_over(path: string, homes: List<AvraPackageFile>) -> List<AvraConstWorked> {
+    fn consts_over(path: string, on: AvraHost?, homes: List<AvraPackageFile>) -> List<
+        AvraConstWorked,
+    > {
         summed(
             homes,
             (h) -> h.shown(),
-            (h) -> self.consts_worked(path, h),
-            (run) -> self.consts_over(path, run),
+            (h) -> self.consts_worked(path, on, h),
+            (run) -> self.consts_over(path, on, run),
             (sums) -> sums.flatten(),
         )
     }
@@ -101,9 +104,9 @@ export impl AvraPackage {
     /// What the unit `id` of the program at `path` of this package does there, by what the program gathers; none where it comes to
     /// the world.
     @question
-    fn const_gathering(path: string, id: AvraUnitId) -> AvraConstWork? {
-        let homes = self.homes_reached(path)
-        let told = homes.map((h) -> self.names_reached(path, h).units)
+    fn const_gathering(path: string, on: AvraHost?, id: AvraUnitId) -> AvraConstWork? {
+        let homes = self.homes_reached(path, on)
+        let told = homes.map((h) -> self.names_reached(path, on, h).units)
         mut named: Map<AvraUnitId, AvraUnitNames> = {}
         for u in told.flatten() { named.set(u.unit, u) }
         let reached = walked([id], (n) -> named.get(n)?.refs ?? [])
@@ -112,7 +115,7 @@ export impl AvraPackage {
             .filter(!it.places.is_empty())
         AvraConstWork {
             code: digest_key(
-                self.digests_over(path, read).map(it.saved()).fold(new_digest(), digest_bytes),
+                self.digests_over(path, on, read).map(it.saved()).fold(new_digest(), digest_bytes),
             ),
             units: reached.keys(),
         }

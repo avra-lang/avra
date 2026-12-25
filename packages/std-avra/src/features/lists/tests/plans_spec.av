@@ -2,12 +2,15 @@
 // the value asked is the same on every turn; else it scans whole. What each walk answers is std-relation's planner
 // program's to hold equal to the scan's.
 use @std.test.{same}
+use tests.prelude_support.{checked_beside}
 use tests.unwind_spec.{unit_tested}
-use tests.verbs_spec.{prelude_refused}
 
 /// A relation by hand: its whole set and its `tag` lookup, each a static wearing the planner's mark, and a static with no
 /// mark.
 const ITEMS: string = "type Item = { tag: string, n: int }\n\nimpl Item {\n    @plans_all\n    static fn all(db: int) -> List<Item> { [] }\n    @plans(\"tag\")\n    static fn by_tag(db: int, v: string) -> List<Item> { [] }\n    static fn some(db: int) -> List<Item> { [] }\n}\n\nfn pick() -> string { \"a\" }\n\nfn echoed(s: string) -> string { s }\n\n"
+
+/// `@std/meta`'s two marks a planner reads.
+const MARKS: string = "export type Fn = { name: string }\n\nexport fn plans_all(_f: Fn) {}\n\nexport fn plans(_f: Fn, _field: string) {}\n"
 
 /// A relation whose list field has a lookup, and a field of a named list that declares a `contains` of its own.
 const TAGGED: string = "type Tags = List<string>\n\nimpl Tags {\n    fn contains(s: string) -> bool { true }\n}\n\ntype Item = { tags: List<string>, marks: Tags, n: int }\n\nimpl Item {\n    @plans_all\n    static fn all(db: int) -> List<Item> { [] }\n    @plans(\"tags\")\n    static fn by_tag(db: int, v: string) -> List<Item> { [] }\n    @plans(\"marks\")\n    static fn by_tag_of_marks(db: int, v: string) -> List<Item> { [] }\n}\n\n"
@@ -24,6 +27,12 @@ fn walks(walk: string, items: string = ITEMS) -> string {
     )
     [if c.contains("by_tag") { "lookup" } else if c.contains("some") { "other" } else { "scan" } for c in calls.split(", ") if c.contains("Item") || c.contains("Flag")]
         .join(" ")
+}
+
+/// What a check says of a relation whose lookup wears `mark`, which nothing walks.
+fn plans_said(mark: string) -> string {
+    let main = "use @std.meta.{plans, plans_all}\n\n${ITEMS.replace("@plans(\"tag\")", mark)}"
+    checked_beside(main, {"@std.meta": MARKS}).map(it.voice.said).join(" / ")
 }
 
 spec "the planner — a head over a whole set" {
@@ -114,11 +123,13 @@ spec "the planner — a head over a whole set" {
             "lookup",
         )
     }
-    then "refuses a lookup whose mark spells its field as an expression, naming the lookup" {
-        prelude_refused(
-            "${ITEMS.replace("@plans(\"tag\")", "@plans(1 + 1)")}let _ = [i.n for i in Item.all(1) if i.tag == \"a\"].length\n",
-        ).contains("`@plans(1 + 1)` on `by_tag` names its field as an expression")
+    then "refuses a lookup whose mark spells its field as an expression, naming the lookup, walked or not" {
+        same(
+            plans_said("@plans(\"t\" + \"ag\")"),
+            "`@plans(\"t\" + \"ag\")` on `by_tag` names its field as an expression, and a lookup names its field by its name or as a text",
+        )
     }
+    then "is quiet of a mark that names its field" { same(plans_said("@plans(\"tag\")"), "") }
     then "walks a static with no mark as written" { same(walks("[i.n for i in Item.some(db) if i.tag == want]"), "other") }
     then "walks the lookup of a list field its region asks `contains` of" {
         same(walks("[i.n for i in Item.all(db) if i.tags.contains(want)]", TAGGED), "lookup")

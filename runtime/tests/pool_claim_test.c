@@ -22,8 +22,9 @@ int64_t avra_pool_held(void);
 int64_t avra_pool_free_bytes(void);
 void avra_pool_forked(void);
 void* avra_array_sized_words(int64_t n);
-int avra_lock_taken(int fd, int how);
+int avra_lock_taken(int fd, int how, int again);
 void avra_lock_ended(int fd);
+int avra_locks_held(void);
 
 enum { SLOT = 256 << 20, ROUNDS = 10, MOST_RUNS = 3 };
 
@@ -207,11 +208,11 @@ static void holding_a_lock(const char* dir, int killed) {
         if (runs[i] != 0) continue;
         char all;
         int fd = turn_file(dir);
-        if (i == 0) avra_lock_taken(fd, LOCK_EX);
+        if (i == 0) avra_lock_taken(fd, LOCK_EX, 0);
         int first = held_for(i == 0 ? 1 : 3);
         (void)!write(held[1], "h", 1);
         if (first < 0 || (i == 0 && read(go[0], &all, 1) != 1)) _exit(99);
-        if (i == 1) _exit(avra_lock_taken(fd, LOCK_EX) == 0 ? (int)avra_pool_held() : 99);
+        if (i == 1) _exit(avra_lock_taken(fd, LOCK_EX, 0) == 0 ? (int)avra_pool_held() : 99);
         (void)!write(past[1], held_for(2) == 2 ? "p" : "n", 1);
         for (hang_watched(HANG_S, "a run that works to be killed"); killed;) pause();
         avra_lock_ended(fd);
@@ -230,15 +231,16 @@ static void holding_a_lock(const char* dir, int killed) {
 // Who holds a lock: told to what it starts, and never let go of by a fork.
 static void locks_told(const char* self, const char* dir) {
     int fd = turn_file(dir), other = turn_file(dir);
-    CHECK(avra_lock_taken(fd, LOCK_EX | LOCK_NB) == 0 && avra_lock_taken(other, LOCK_EX | LOCK_NB) != 0, "one at a time holds a lock");
+    CHECK(avra_lock_taken(fd, LOCK_EX | LOCK_NB, 0) == 0 && avra_lock_taken(other, LOCK_EX | LOCK_NB, 0) != 0, "one at a time holds a lock");
     CHECK(getenv("AVRA_COMPILE_SLOT") != NULL, "what a holder starts is told it stands beneath one");
+    CHECK(avra_lock_taken(fd, LOCK_EX | LOCK_NB, 1) == 0 && avra_locks_held() == 1, "a lock taken again counts once");
     pid_t beside = fork();
     if (beside == 0) { avra_pool_forked(); avra_lock_ended(fd); _exit(0); }
     ended(beside);
-    CHECK(avra_lock_taken(other, LOCK_EX | LOCK_NB) != 0, "a fork lets go of none of its parent's");
+    CHECK(avra_lock_taken(other, LOCK_EX | LOCK_NB, 0) != 0, "a fork lets go of none of its parent's");
     avra_lock_ended(fd);
     CHECK(getenv("AVRA_COMPILE_SLOT") == NULL && started(self, "asks") == 1, "one that let its lock go is no holder");
-    CHECK(avra_lock_taken(other, LOCK_EX | LOCK_NB) == 0, "and the next has it");
+    CHECK(avra_lock_taken(other, LOCK_EX | LOCK_NB, 0) == 0, "and the next has it");
     avra_lock_ended(other);
 }
 

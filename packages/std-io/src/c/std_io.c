@@ -26,8 +26,6 @@
 // The runtime's: a blocking call here holds the world, so a virtual
 // clock flows at wall rate across it.
 void avra_clock_hold(int64_t by);
-int avra_lock_taken(int fd, int how);
-void avra_lock_ended(int fd);
 
 /* What stands at the path: 0 nothing, 1 a file, 2 a directory, 3
    something else; -errno when the host will not say. */
@@ -133,9 +131,6 @@ int64_t avra_io_offset(int64_t fd) { return (int64_t)lseek((int)fd, 0, SEEK_CUR)
    Avra targets the descriptor is already gone, and a retry would
    close whatever took its number. */
 int64_t avra_io_close(int64_t fd) {
-#if !defined(__wasm32__)
-    avra_lock_ended((int)fd);
-#endif
     return close((int)fd) == 0 || errno == EINTR ? 0 : -errno;
 }
 
@@ -160,18 +155,6 @@ int64_t avra_fd_sync(int64_t fd) {
     avra_clock_hold(-1);
     if (err) return -err;
     return 0;
-}
-
-/* The descriptor's open file locked until it closes or its process dies, by itself or, `shared`, beside others, and waited
-   for where `waiting`: 0 held, 1 another open file holds it, -errno otherwise. */
-int64_t avra_fd_locked(int64_t fd, int64_t shared, int64_t waiting) {
-#if defined(__wasm32__)
-    (void)fd; (void)shared; (void)waiting;
-    return -ENOTSUP;
-#else
-    int err = avra_lock_taken((int)fd, (shared ? LOCK_SH : LOCK_EX) | (waiting ? 0 : LOCK_NB));
-    return err == EWOULDBLOCK ? 1 : -err;
-#endif
 }
 
 /* The file cut back to exactly `len` bytes. A caller trims a TORN

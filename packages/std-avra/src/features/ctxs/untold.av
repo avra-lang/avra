@@ -1,0 +1,84 @@
+//! A QUESTION READS NO CONTEXT NOTHING TELLS APART: what a question answered stands while each context it read holds what it
+//! held, which a word says — and a fn has none. One reaching such a read is refused where it is declared, saying how the read is
+//! reached, but where a set of its own stands around it, past a fn that is a question itself, and past one marked `@input`,
+//! which is asked again every time.
+//!
+//! COST: nothing for a file that declares no question; else one question a package, which finds no such context almost
+//! always; where there is one, a walk of what each question reaches.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxHead, SyntaxType}
+use declarations.{AvraRefusal}
+use facts.{AvraPackage as FactsPackage, INPUT, asking}
+use features.ctxs.kept.{AvraPackage as KeptPackage}
+use features.ctxs.parks.{AvraReach}
+use features.ctxs.tellable.{AvraTellable}
+use features.ctxs.unset.{AvraPackage as UnsetPackage, unset_from}
+use features.ctxs.voices.{context_untold}
+use imports.{ITSELF, in_tests, refusal_at}
+use items.{AvraItemKind, AvraSourceFile}
+use laid_reads.{AvraPackage as LaidPackage}
+use layouts.{avra_layout}
+use package.{AvraPackage, AvraPart, defining}
+use package_laws.{file_law}
+use packages_read.{AvraPackage as ReadPackage}
+use types.{module_dir}
+
+/// A context nothing tells apart, and its type.
+@Encoded
+export type AvraUntold = { context: SyntaxHead, ty: SyntaxType }
+
+/// Each question of the file `file` that reaches a read of a context nothing tells apart.
+@file_law
+fn questions_untold(p: AvraPackage, file: AvraSourceFile) -> List<AvraRefusal> {
+    let asked = p.marked_bodies(file, (marks) -> marks.any(asking) && !marks.contains(INPUT))
+    if asked.is_empty() { return [] }
+    let untold = p.contexts_untold_at(file)
+    if untold.is_empty() { return [] }
+    let named = (h: SyntaxHead) -> untold.any(it.context == h)
+    [refusal_at(ITSELF, b.item, context_untold(b.shown, c.context.name(), c.ty, u.route)) for b in asked for u in unset_from(p.context_use(b.body), named, asked_itself).take(1) for c in untold.filter(it.context == u.context)]
+}
+
+export impl AvraPackage {
+    /// Each context nothing tells apart that a fn of the file `file` may read by name: those of the libraries it reads, and of its
+    /// own package's tests those standing in a directory it reaches.
+    fn contexts_untold_at(file: AvraSourceFile) -> List<AvraUntold> {
+        if !in_tests(file.path()) { return self.contexts_untold() }
+        let root = self.source_root()
+        let reached = self.test_dirs_reached(module_dir(file.path(), root))
+        self
+            .contexts_untold()
+            .concat(
+                [c for f in self.files_in([AvraPart.Tests]) if reached.contains(module_dir(f.path(), root)) for c in self.untold_in(f)],
+            )
+    }
+
+    /// Each context the library of a package this one reads declares, itself among them, that nothing tells apart.
+    @question
+    fn contexts_untold() -> List<AvraUntold> { self.program_packages().flat_map((p) -> p.own_contexts_untold()) }
+
+    /// Each context this package's library, written and made, declares that nothing tells apart.
+    @question
+    fn own_contexts_untold() -> List<AvraUntold> { self.files_in([AvraPart.Package]).flat_map(self.untold_in) }
+
+    /// Each context the file `f` declares that nothing tells apart.
+    @question
+    fn untold_in(f: AvraSourceFile) -> List<AvraUntold> {
+        if !self.faces(f).any(it.declared.kind == AvraItemKind.Context) { return [] }
+        let told = AvraTellable { declared: self.file_layers(f), laying: self.laying_for(f) }
+        let placed = self.placed(f)
+        [AvraUntold { context: self.head_in(f, name!), ty: ty! } for x in placed.faces if x.declared.kind == AvraItemKind.Context for name in [x.declared.name] if name != null for ty in [x.signature?.spelled(placed.renamed)?.ty] if ty != null && !tells_apart(told, ty!)]
+    }
+}
+
+/// Whether a value of the type `t` has a word telling it apart; so too one of no layout, which typing refuses.
+fn tells_apart(told: AvraTellable, t: SyntaxType) -> bool {
+    let l? = avra_layout(t, told.laying) else { return true }
+    told.tells(t, l)
+}
+
+/// Whether the fn `r` reaches is a question itself, so what it reads is said of it.
+fn asked_itself(r: AvraReach) -> bool {
+    let d? = defining(r.symbol, r.package).first() else { return false }
+    AvraPackage { name: d.package }.questions_in(d.file).any(it.same(r.symbol))
+}

@@ -1,0 +1,114 @@
+// The host fns of a package beside a program's own: a program answers them where the host they name stands beside it, and a
+// program beside none carries none of them.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use @std.text.{text_before}
+use features.externs.hosts.{AvraPackage as HostsPackage}
+use host.{AvraHost}
+use package.{AvraPackage, AvraSources}
+
+const APP: AvraPackage = AvraPackage { name: "app" }
+
+/// A package a page speaks to: `ready`, which a program calls, and `kit_pressed`, which the page does, through `held`.
+const KIT: string = "use @std.meta.{Host, host}\n\nexport fn ready() -> int { 1 }\n\nfn held(n: int) -> int { n + 1 }\n\n@host(Host.Page)\nextern fn kit_pressed(n: int) -> int { held(n) }\n"
+
+/// `text` as `app`'s entry, beside `kit` as the library of `@x.kit`, and `mid` as that of `@x.mid`.
+fn stands(
+    text: string,
+    kit: string = KIT,
+    mid: string = "use @x.kit.{ready}\n\nexport fn through() -> int { ready() }\n",
+) {
+    let beside = {"@x.kit": kit, "@x.mid": mid}
+    for name, lib in beside {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), lib)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), text)
+    APP.list(AvraSources { root: "src", paths: ["src/main.av"] })
+}
+
+/// Each unit `app`'s program reaches with `on` beside it, one a host calls marked with `!`.
+fn reaches(on: AvraHost?) -> string {
+    let entry = "src/main.av"
+    let r = APP.reached(entry, on)
+    if !r.stands { return "does not stand" }
+    [if u.hosted_fn { "${u.symbol.spelled()}!" } else { u.symbol.spelled() } for h in r.homes for at in APP.reached_in(entry, h.home, on) for u in [APP.unit_read(entry, at, on).unit]]
+        .sorted_by(text_before)
+        .join(" ")
+}
+
+/// What `app`'s program is refused for with `on` beside it: the kind of each, and where it stands.
+fn refused(on: AvraHost?) -> string {
+    APP.program_refused("src/main.av", on).map(it.split("]")[0]).join(" / ")
+}
+
+const CALLS: string = "use @x.kit.{ready}\nlet _ = ready()\n"
+
+const THROUGH: string = "use @x.mid.{through}\nlet _ = through()\n"
+
+spec "externs — the host fns of a package beside a program's own" {
+    then "are the program's where the host they name stands beside it, with all they reach, and are not reached where none does" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        stands(CALLS)
+        all_of(
+            [
+                same(reaches(null), "ready@@x.kit/"),
+                same(reaches(AvraHost.Page), "held@@x.kit/ kit_pressed@@x.kit/! ready@@x.kit/"),
+                same(APP.hosted_body_names("src/main.av", AvraHost.Page).join(" "), "kit_pressed"),
+                same(APP.hosted_body_names("src/main.av", null).join(" "), ""),
+                same("${refused(null)}|${refused(AvraHost.Page)}", "|"),
+            ],
+        )
+    }
+    then "an edit inside one moves nothing of a program beside no host" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        stands(CALLS)
+        let _ = [reaches(null), reaches(AvraHost.Page)]
+        stands(CALLS, KIT.replace("held(n) }", "held(n) + 2 }"))
+        let before = ctx.engine.worked().length
+        let _ = APP.reached("src/main.av", null)
+        same(
+            ctx.engine
+                .worked()
+                .drop(before)
+                .map(it.split(".").last()!)
+                .filter(it == "reached")
+                .join(" "),
+            "",
+        )
+    }
+    then "are refused where one names no host, and only beside a host" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        stands(CALLS, KIT.replace("@host(Host.Page)\n", ""))
+        same(
+            "${refused(null)}|${refused(AvraHost.Page)}",
+            "|@x.kit/src/lib.av:7:11: error[externs.unhosted",
+        )
+    }
+    then "are refused where the program's own sources never import their package" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        stands(THROUGH)
+        same(
+            "${refused(null)}|${refused(AvraHost.Page)}",
+            "|@x.kit/src/lib.av:8:11: error[externs.unasked",
+        )
+    }
+    then "are refused where one answers what another package leaves to the host, and the program's own may answer it" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let left = "extern fn kit_pressed(n: int) -> int\n\nexport fn through() -> int { kit_pressed(1) }\n"
+        stands("use @x.kit.{ready}\nuse @x.mid.{through}\nlet _ = ready() + through()\n", KIT, left)
+        let theirs = refused(AvraHost.Page)
+        stands(
+            "use @x.mid.{through}\nextern fn kit_pressed(n: int) -> int { n }\nlet _ = through()\n",
+            KIT,
+            left,
+        )
+        same(
+            "${theirs}|${refused(AvraHost.Page)}",
+            "@x.kit/src/lib.av:8:11: error[externs.answers|",
+        )
+    }
+}

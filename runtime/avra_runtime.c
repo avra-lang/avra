@@ -914,37 +914,31 @@ void avra_pool_install(const AvraPool* pool) {
 #if !defined(__wasm32__)
 #include <sys/file.h>
 
-// The descriptors this process holds a lock by.
-static int* g_locks = NULL;
+// How many locks this process holds.
 static int g_lock_count = 0;
 
 int avra_locks_held(void) { return g_lock_count; }
 
-static int lock_at(int fd) {
-    int i = 0;
-    while (i < g_lock_count && g_locks[i] != fd) i++;
-    return i;
-}
-
-int avra_lock_taken(int fd, int how) {
+int avra_lock_taken(int fd, int how, int again) {
     int waits = !(how & LOCK_NB), why = 0;
     avra_clock_hold(waits);
     while (flock(fd, how) != 0 && (why = errno) == EINTR) why = 0;
     avra_clock_hold(-waits);
-    if (why || lock_at(fd) < g_lock_count) return why;
-    g_locks = realloc(g_locks, (size_t)(g_lock_count + 1) * sizeof(int));
-    g_locks[g_lock_count++] = fd;
+    if (why) return why == EWOULDBLOCK ? 1 : -why;
+    g_lock_count += !again;
     if (g_pool) g_pool->locks();
     return 0;
 }
 
 void avra_lock_ended(int fd) {
-    int at = lock_at(fd);
-    if (at == g_lock_count) return;
+    if (fd < 0 || g_lock_count == 0) return;
     flock(fd, LOCK_UN);
-    g_locks[at] = g_locks[--g_lock_count];
+    g_lock_count--;
     if (g_pool) g_pool->locks();
 }
+#else
+int avra_lock_taken(int fd, int how, int again) { return (void)fd, (void)how, (void)again, -ENOTSUP; }
+void avra_lock_ended(int fd) { (void)fd; }
 #endif
 
 void avra_pool_forked(void) {

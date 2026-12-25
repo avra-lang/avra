@@ -22,17 +22,28 @@ type AvraWitnessSaid = { kind: string, told: string }
 /// Whether `r`'s witness is a package — files and an entry — rather than one file lowered alone.
 fn package_witness(r: AvraVoiceRow) -> bool { r.witness_entry != "" }
 
-/// Each refusal of the package `r` builds with `entry` as its entry file's text.
-fn beside_witness(r: AvraVoiceRow) -> bool { !r.witness_beside.is_empty() }
-
-/// Each refusal of the one-file witness `r` built beside its packages, with its rendering.
+/// Each refusal `check` says of the one-file witness `r`, `entry` its text, over the real prelude and beside its packages, with
+/// its rendering — what a build says of it, where a check says nothing.
 fn beside_said(r: AvraVoiceRow, entry: string) -> List<AvraWitnessSaid> {
-    prelude_built(entry, r.witness_beside).refused.map(
-        (s) -> AvraWitnessSaid {
-            kind: s.voice.kind?.word ?? "",
-            told: avra_told(entry, "witness.av", s.span, s.voice),
-        },
-    )
+    let checked = checked_beside(entry, r.witness_beside)
+    if !checked.is_empty() { return checked.map((s) -> witness_told(entry, s.span, s.voice)) }
+    prelude_built(entry, r.witness_beside).refused.map((s) -> witness_told(entry, s.span, s.voice))
+}
+
+/// `voice`, said at `span` of the one-file witness `entry`, told.
+fn witness_told(entry: string, span: AvraSpan, voice: AvraVoice) -> AvraWitnessSaid {
+    AvraWitnessSaid { kind: voice.kind?.word ?? "", told: avra_told(entry, "witness.av", span, voice) }
+}
+
+/// Each refusal the witness of `r` draws, `entry` its text: of a package, from its files; of one file, as it is lowered alone —
+/// or, where a law of the package it stands in says it, as a package of its own is checked.
+fn witness_said(r: AvraVoiceRow, entry: string) -> List<AvraWitnessSaid> {
+    if package_witness(r) { return package_said(r, entry) }
+    if !r.witness_beside.is_empty() { return beside_said(r, entry) }
+    let l = avra_lowered(entry, [], witness_layers())
+    let said = l.refused.concat(l.units.flat_map(it.refused))
+    if said.any(it.voice.cause is .LetThrough) { return beside_said(r, entry) }
+    said.map((s) -> witness_told(entry, s.span, s.voice))
 }
 
 /// The runner a witness's generators answer by: each ask the text its row says they make; none where it says none.
@@ -86,48 +97,40 @@ fn package_said(r: AvraVoiceRow, entry: string) -> List<AvraWitnessSaid> {
         .concat(
             [s! for n in r.witness_unlinked for s in [p.extern_undefined(r.witness_entry, n), p.library_absent(n)] if s != null],
         )
+        .concat(
+            if r.witness_on == null {
+                []
+            } else {
+                p.hosts_owed(r.witness_entry, r.witness_beside.keys(), r.witness_on!)
+            },
+        )
         .map((s) -> AvraWitnessSaid { kind: s.voice.kind?.word ?? "", told: s.told() })
 }
 
-/// The prelude a witness stands on: the property files, `ptr.of`, and the verbs of a cell.
+/// The prelude a witness stands on: the property files, `ptr.of`, and what makes, reads and writes a cell.
 fn witness_layers() -> List<AvraDeclaredTypes> {
     [
         prelude_layer(
             prelude_verbs(
                 {
                     "verbs/Cell.av": "fn get<T>(c: Cell<T>) -> T {}\n\nfn set<T>(c: Cell<T>, value: T) {}",
+                    "verbs/statics/Cell.av": "fn new<T>(value: T) -> Cell<T> {}",
                     "verbs/statics/ptr.av": "fn of<T>(value: T) -> ptr {}",
                 },
             ),
+            all: true,
         ),
     ]
 }
 
 /// The kinds a row's witness draws, each once.
-fn drawn(r: AvraVoiceRow) -> string {
-    if package_witness(r) {
-        return package_said(r, r.witness).map(it.kind).join(", ")
-    }
-    if beside_witness(r) { return beside_said(r, r.witness).map(it.kind).join(", ") }
-    let l = avra_lowered(r.witness, [], witness_layers())
-    l.refused.concat(l.units.flat_map(it.refused)).map((s) -> s.voice.kind?.word ?? "").join(", ")
-}
+fn drawn(r: AvraVoiceRow) -> string { witness_said(r, r.witness).map(it.kind).join(", ") }
 
 /// Why one witness does not render to its row's golden: none drawn, many, or the rendering it drew.
 fn golden_fault(r: AvraVoiceRow) -> string {
-    let package = if package_witness(r) { package_said(r, r.witness) } else if beside_witness(r) { beside_said(r, r.witness) } else { [] }
-    if package_witness(r) || beside_witness(r) {
-        let said = package
-        if said.length != 1 { return "${r.kind.word}: drew ${said.length} refusals" }
-        let got = said.first()!.told
-        if got == r.golden { return "" }
-        return "${r.kind.word}: drew [${got}] not [${r.golden}]"
-    }
-    let l = avra_lowered(r.witness, [], witness_layers())
-    let said = l.refused.concat(l.units.flat_map(it.refused))
+    let said = witness_said(r, r.witness)
     if said.length != 1 { return "${r.kind.word}: drew ${said.length} refusals" }
-    let s = said.first()!
-    let got = avra_told(r.witness, "witness.av", s.span, s.voice)
+    let got = said.first()!.told
     if got == r.golden { return "" }
     "${r.kind.word}: drew [${got}] not [${r.golden}]"
 }
@@ -156,16 +159,9 @@ fn fix_fault(r: AvraVoiceRow) -> string {
     if [i for i in 1..edits.length].any((i) -> edits[i].from < edits[i - 1].to) {
         return "${r.kind.word}: the fix's edits overlap or stand out of order"
     }
-    if package_witness(r) || beside_witness(r) {
-        let fixed = spliced(r.witness, edits)
-        let left = if package_witness(r) { package_said(r, fixed) } else { beside_said(r, fixed) }
-        if left.is_empty() { return "" }
-        return "${r.kind.word}: the fixed witness still draws ${left.map(it.kind).join(", ")}"
-    }
-    let l = avra_lowered(spliced(r.witness, edits), [], witness_layers())
-    let left = l.refused.concat(l.units.flat_map(it.refused))
+    let left = witness_said(r, spliced(r.witness, edits))
     if left.is_empty() { return "" }
-    "${r.kind.word}: the fixed witness still draws ${left.map((s) -> s.voice.kind?.word ?? "").join(", ")}"
+    "${r.kind.word}: the fixed witness still draws ${left.map(it.kind).join(", ")}"
 }
 
 /// Whether `r` names its kind and law and has a help, a witness and a golden.
@@ -366,7 +362,7 @@ spec "voices — one rendering for every command" {
     then "a build's refusal is the told rendering a check prints" {
         ctx engine = Engine.opened(memory_store(), definitions())
         let entry = listed_from(["src/main.av", "let n = 1\nlet _ = n < null\n"]).last()!
-        let built = P.program_refused(entry)
+        let built = P.program_refused(entry, null)
         let b = P.program(entry)
         let s = b.refused.first()!
         let at = s.home ?? 0

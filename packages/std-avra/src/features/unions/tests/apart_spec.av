@@ -1,0 +1,153 @@
+// A union's members are told apart by their types' names: two of one name are refused where the union is written, or where
+// a type parameter's filling makes them so; named types tell any two apart.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+
+/// What typing and lowering `text` over the real prelude refuse, each once, `|` between.
+fn refused(text: string) -> string {
+    let b = prelude_built(text)
+    b
+        .refused
+        .map((s) -> s.voice.said)
+        .concat(b.units.flat_map(it.refused).map((s) -> s.voice.said))
+        .distinct()
+        .join(" | ")
+}
+
+/// What a union written `union` is refused for, `one` and `other` its members both `name`.
+fn alike(union: string, one: string, other: string, name: string) -> string {
+    "a pattern names a union's member by its type's name, and in `${union}` both `${one}` and `${other}` are ${name}"
+}
+
+/// What a filling that makes a union of `List<string>` beside `List<int>` is refused for.
+const FILLED: string = "filled here, a union is `List<string> or List<int>`: a pattern names a member by its type's name, and both `List<string>` and `List<int>` are a `List`"
+
+/// What two written lists are refused for.
+fn two_lists() -> string { alike("List<int> or List<string>", "List<int>", "List<string>", "a `List`") }
+
+const PAIR: string = "type Pair<T> = { x: T or List<int> }\n"
+
+spec "a union written with two members of one name" {
+    then "is refused in a seat, a field, a payload and a binding" {
+        all_of(
+            [
+                same(refused("fn f(x: List<int> or List<string>) -> int { 1 }\n1"), two_lists()),
+                same(refused("type P = { x: List<int> or List<string> }\n1"), two_lists()),
+                same(refused("enum P { a(List<int> or List<string>), b }\n1"), two_lists()),
+                same(
+                    refused(
+                        "fn f() -> int {\n    let _x: List<int> or List<string> = [1]\n    1\n}\n1",
+                    ),
+                    two_lists(),
+                ),
+            ],
+        )
+    }
+    then "is refused through an alias, which is the type it stands for" {
+        same(
+            refused("alias Ints = List<int>\nfn f(x: Ints or List<string>) -> int { 1 }\n1"),
+            two_lists(),
+        )
+    }
+    then "is refused of two nullables, and of two instances of a declared type" {
+        all_of(
+            [
+                same(
+                    refused("fn f(x: int? or string?) -> int { 1 }\n1"),
+                    alike("int? or string?", "int?", "string?", "a nullable"),
+                ),
+                same(
+                    refused(
+                        "type Box<T> = { v: T }\nfn f(x: Box<int> or Box<string>) -> int { 1 }\n1",
+                    ),
+                    alike("Box<int> or Box<string>", "Box<int>", "Box<string>", "a `Box`"),
+                ),
+            ],
+        )
+    }
+}
+
+spec "a union whose members each wear a name of their own" {
+    then "is taken: named types over one shape, a name and its shape, one list beside text" {
+        all_of(
+            [
+                same(
+                    refused(
+                        "type Ints = List<int>\ntype Words = List<string>\nfn f(x: Ints or Words) -> string { match x { .Ints(_) -> \"ints\", .Words(_) -> \"words\" } }\nf(Ints([1]))",
+                    ),
+                    "",
+                ),
+                same(
+                    refused(
+                        "type N = int\nfn f(x: N or int) -> string { match x { .N(_) -> \"N\", .int(_) -> \"int\" } }\nf(5)",
+                    ),
+                    "",
+                ),
+                same(
+                    refused(
+                        "fn f(x: List<int> or string) -> int { match x { .List(_) -> 1, .string(_) -> 2 } }\nf([1])",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a union a type parameter's filling makes alike" {
+    then "is refused where a type applies it, and where one is declared through another" {
+        all_of(
+            [
+                same(refused("${PAIR}fn f(p: Pair<List<string>>) -> int { 1 }\n1"), FILLED),
+                same(
+                    refused(
+                        "${PAIR}type Two<T> = { p: Pair<T> }\nfn f(p: Two<List<string>>) -> int { 1 }\n1",
+                    ),
+                    FILLED,
+                ),
+            ],
+        )
+    }
+    then "is refused at the call that fills it, in a body of its own too" {
+        all_of(
+            [
+                same(
+                    refused(
+                        "fn f<T>(x: T or List<int>, y: List<T>) -> int { y.length }\nf([1], [[\"a\"]])",
+                    ),
+                    FILLED,
+                ),
+                same(
+                    refused(
+                        "fn f<T>(x: T or List<int>, y: T) -> int { 1 }\nfn g<T>(y: T) -> int { f(y, y) }\ng([\"a\"])",
+                    ),
+                    FILLED,
+                ),
+            ],
+        )
+    }
+    then "is taken where the filling wears another name, or is the member itself" {
+        all_of(
+            [
+                same(
+                    refused(
+                        "fn f<T>(x: T or List<int>, y: T) -> int { match x { .List(_) -> 1, _ -> 2 } }\nf(7, 7)",
+                    ),
+                    "",
+                ),
+                same(
+                    refused(
+                        "fn f<T>(x: T or List<int>, y: T) -> int { match x { .List(_) -> 1, _ -> 2 } }\nf([1], [2])",
+                    ),
+                    "",
+                ),
+                same(
+                    refused(
+                        "type Words = List<string>\nfn f<T>(x: T or List<int>, y: T) -> int { match x { .List(_) -> 1, _ -> 2 } }\nf(Words([\"a\"]), Words([]))",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}

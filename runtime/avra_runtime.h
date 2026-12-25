@@ -161,8 +161,10 @@ void avra_pool_forked(void);
 // bytes, 0 with no pool.
 int64_t avra_pool_admitted(const char* where);
 // THE LOCKS ANOTHER PROCESS MAY SLEEP ON are taken and let go of by this pair alone. While this process holds one it never
-// waits for the pool, so none that holds memory sleeps on one that waits for it. Taken is 0, or the errno it was refused with.
-int avra_lock_taken(int fd, int how);
+// waits for the pool, so none that holds memory sleeps on one that waits for it. Taken is 0, 1 where another open file holds it,
+// or -errno; `again` where the asker holds it by `fd` already, which counts once. Only who took a lock ends it: a forked child
+// ends none of its parent's.
+int avra_lock_taken(int fd, int how, int again);
 void avra_lock_ended(int fd);
 int avra_locks_held(void);
 // A group of `n` cores about to be forked, counted toward this process's peak.

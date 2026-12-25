@@ -1,7 +1,7 @@
 //! THE ONE CLANG: found once a run, and run from here alone. Sealed, so nothing outside this file can
 //! name a C compiler to run.
-use @std.meta.{sealed}
-use @std.path.{dir_of, file_name, joined_path}
+use @std.meta.{sealed, source}
+use @std.path.{dir_of, file_name, is_absolute, joined_path}
 use @std.process.{
     minimal,
     Command,
@@ -17,12 +17,13 @@ use @std.process.{
     tool_from_env,
 }
 use @std.engine.engine.{engine, in_force, not_kept}
+use @std.engine.files.{EnginePlace, file_standing}
 use @std.engine.wall.{EngineWaited}
 use @std.engine.marks.{input, question}
 use @std.process.at_once.{processes_at_once}
-use @std.io.{exists, stamp}
+use @std.io.{env, exists, stamp}
 use refusal.{CRefusal, refused}
-use way.{BuildTarget, CWay}
+use way.{BuildTarget, CWay, WASM_TRIPLES}
 
 /// A C compiler of this machine, what it says it is, and whether the code asked of it is for Apple's systems:
 /// a fact of the machine, whoever made the compiler.
@@ -49,6 +50,19 @@ impl Clang {
             version: version,
             apple: machine(way.target, version)?.contains("apple") ?? false,
         }
+    }
+
+    /// HOW C IS COMPILED FOR A PAGE'S MODULE: for its octets, by the first C compiler of this machine that has a libc for
+    /// WebAssembly's system, under the triple it spells that by; refused where none has.
+    static fn for_module() -> Result<CWay, CRefusal> {
+        let asked = module_compilers()
+        for path in asked {
+            for triple in WASM_TRIPLES {
+                if has_libc(path, triple) { return .Ok(CWay { target: BuildTarget.Wasm(triple), size: true, clang: path }) }
+            }
+        }
+        not_kept()
+        fail CRefusal.NoWasi(asked)
     }
 
     /// What clang says of each ask, in order, as many at once as may run (`processes_at_once`); `of` is the file
@@ -150,6 +164,42 @@ fn tool_path(name: string) -> string? {
     // LICENSED input.tool_run: where a tool stands, found as a run finds its own
     match tool(name) { .Ok(t) -> t.path, .Err(_) -> null }
 }
+
+/// The C compilers that may make a page's module, in the order they are asked: the one `CC` names alone, else the one of the
+/// LLVM `LLVM_PREFIX` names, those a package manager puts, and the PATH's. The system's own has no libc for it on macOS.
+fn module_compilers() -> List<string> {
+    let named = !(variable("CC") ?? "").is_empty()
+    let installed = if named { [] } else { [variable("LLVM_PREFIX") ?? ""].concat(LLVM_PREFIXES) }
+    installed
+        .filter(!it.is_empty())
+        .map((p) -> joined_path(p, "bin/clang"))
+        .filter(stands)
+        .concat([p! for p in [clang_path()] if p != null])
+        .distinct()
+}
+
+/// Where a package manager puts an LLVM of its own.
+@source
+const LLVM_PREFIXES: List<string> = ["/opt/homebrew/opt/llvm", "/usr/local/opt/llvm"]
+
+/// Whether the clang at `path` has a libc for `triple`: where it says a program of that system begins, a file stands. One that
+/// has none says the file's bare name, asked again the next run: one installed since is nothing this read.
+@question
+fn has_libc(path: string, triple: string) -> bool {
+    let c = Clang.found(CWay { clang: path }) catch { return false }
+    let said = c.answer(Ask { words: ["--target=${triple}", "-print-file-name=${BEGINS}"] }, BEGINS) catch { return false }
+    let at = said.out.trim()
+    let stands = is_absolute(at) && file_standing(EnginePlace.Machine.at(at)) != null
+    if !stands { not_kept() }
+    stands
+}
+
+/// The object a program of WebAssembly's system begins by.
+const BEGINS = "crt1.o"
+
+/// What the environment sets `name` to.
+@input
+fn variable(name: string) -> string? { env(name) }
 
 /// Where the C compiler stands; absent where none does.
 @input

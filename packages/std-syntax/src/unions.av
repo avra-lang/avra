@@ -9,6 +9,13 @@
 use terms.{SyntaxMismatch}
 use types.{NULLABLE, UNION, SyntaxHead}
 
+/// Which of a union's members, their heads `heads`, the word `word` names: the one declared by `head`, what the file reads
+/// the word as; else each declared under that name, which the file may never have taken.
+export fn members_worn(heads: List<SyntaxHead?>, word: string, head: SyntaxHead?) -> List<int> {
+    let own = [i for i, h in heads if h != null && h == head]
+    if own.is_empty() { [i for i, h in heads if h?.name() == word] } else { own }
+}
+
 impl SyntaxSolving {
     /// Whether the fit of `have` into the nullable or union `want` waits for `have` to be known: `have` not known yet.
     fn waits(have: int, want: int) -> bool {
@@ -28,12 +35,13 @@ impl SyntaxSolving {
         if head == UNION { null } else { head }
     }
 
-    /// Whether a literal filling the nullable `want` is of the type that holds: known, and no type a lift reaches, whose
-    /// value the literal becomes and never is — a `5` in a `Result<int, E>?` is an `int`.
+    /// Whether a literal filling the nullable `want` is of the type that holds: known, no union, which never says which of its
+    /// members a value is, and no type a lift reaches, whose value the literal becomes and never is — a `5` in a
+    /// `Result<int, E>?` is an `int`.
     fn meets_held(want: int) -> bool {
         let held = self.present(want)
         let head? = self.terms.head(held) else { return false }
-        self.told(held) && self.lift_into(head) == null
+        self.told(held) && head != UNION && self.lift_into(head) == null
     }
 
     /// The named types a literal of the type `given` fills as their shape where the seat `want` awaits it: the one a
@@ -55,9 +63,16 @@ impl SyntaxSolving {
     /// The members named `name` a value of the union `s` may receive: called by one of its member types' names, that member
     /// whole (`.IoError(e)` takes an `IoError`); by any other name, what its members name so.
     fn union_candidates(s: int, name: string, called: bool) -> List<SyntaxRead> {
-        let whole = [m for m in self.terms.arguments(s) if called && self.terms.head(m)?.name() == name]
+        let whole = if called { self.worn(s, name) } else { [] }
         if !whole.is_empty() { return whole.map((m) -> self.member_whole(m)) }
         [c for m in self.terms.arguments(s) for c in self.candidates(m, name, called)]
+    }
+
+    /// The members of the union `s` the word `name` of the file being typed names.
+    fn worn(s: int, name: string) -> List<int> {
+        let members = self.terms.arguments(s)
+        members_worn(members.map((m) -> self.terms.head(m)), name, self.terms.facts.placed(name))
+            .map((i) -> members[i])
     }
 
     /// The members named `name` of the union the type `s`, which has none of its own, is a name for: none where it is none.
@@ -102,13 +117,8 @@ impl SyntaxSolving {
     /// Whether no member of the union `s` is named `name`, nor has a member so named, each known whole.
     fn union_lacks(s: int, name: string) -> bool {
         !self.empty_union(s) &&
-            self
-                .terms
-                .arguments(s)
-                .all(
-                    (m) -> self.terms.head(m)?.name() != name &&
-                        self.lacked(self.terms.seen(m, null), name),
-                )
+            self.worn(s, name).is_empty() &&
+            self.terms.arguments(s).all((m) -> self.lacked(self.terms.seen(m, null), name))
     }
 
     /// The named types, standing over what `given` is, that the declared seat the value `root` fills awaits, or a value beside
@@ -185,14 +195,21 @@ impl SyntaxSolving {
     /// Whether some member of `s` is of the constructor `a` holds.
     fn member_named(s: int, a: int) -> bool { self.members_of(s).any((m) -> self.terms.head(m) == self.terms.head(a)) }
 
-    /// `have` filling the union `want`: each member of `have` filling the member of `want` of its constructor — a clash
-    /// where `want` has none.
+    /// `have` filling the union `want`: each member of `have` filling the member of `want` of its constructor, and those `want`
+    /// names none for the one member of it not known yet, which alone may hold them — a clash where it has no such member.
     mut fn united(e: int, have: int, want: int, declared: bool) -> SyntaxMismatch? {
         mut apart = false
-        for a in self.members_of(have) {
-            let m? = self.members_of(want).find((w) -> self.terms.head(w) == self.terms.head(a)) else { return self.terms.met(have, want) }
+        for a in self.members_of(have).filter((a) -> self.member_named(want, a)) {
+            let m = self.members_of(want).find((w) -> self.terms.head(w) == self.terms.head(a))!
             if self.fitted(e, a, m, declared) != null { return self.terms.met(have, want) }
             apart = apart || !self.terms.settled_as(a, m)
+        }
+        let rest = self.members_of(have).filter((a) -> !self.member_named(want, a))
+        if !rest.is_empty() {
+            let open = self.members_of(want).filter((w) -> self.terms.head(w) == null)
+            if open.length != 1 { return self.terms.met(have, want) }
+            let left = if rest.length == 1 { rest[0] } else { self.terms.made(UNION, rest) }
+            if self.fitted(e, left, open[0], declared) != null { return self.terms.met(have, want) }
         }
         if apart { self.held_apart(e, have, want) }
         null

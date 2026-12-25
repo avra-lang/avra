@@ -9,6 +9,7 @@ use @std.avra.features.consts.lowers.{AvraUnit as ConstsUnit}
 use @std.avra.features.consts.package.{AvraPackage as ConstsPackage}
 use @std.avra.features.unwraps.lowers.{AvraUnit as UnwrapsUnit}
 use @std.avra.features.unwraps.placed.{AvraForcedIn, place_lines}
+use @std.avra.host.{AvraHost}
 use @std.avra.items.{AvraPackageFile, AvraSourceFile, AvraSymbol}
 use @std.avra.package.{AvraPackage, answered_by, parts_at}
 use @std.avra.reached.{
@@ -73,13 +74,22 @@ impl ObjectKind {
     /// For an image run between edits: its bodies note always, so every program shares the objects of its units.
     static fn developed() -> ObjectKind { ObjectKind { image: LinkKind.Development, noted: true, instrumented: true } }
 
+    /// The host that stands beside a program in such an image: a page beside its module, and none beside any other.
+    fn on() -> AvraHost? { host_beside(self.image) }
+
     /// The program `l` with its bodies as such an image holds them.
     fn told(l: Lowered) -> Lowered { if self.noted { ran_told(l) } else { l } }
 }
 
+/// The host that stands beside a program in an image of `kind`.
+export fn host_beside(kind: LinkKind) -> AvraHost? { match kind { .Module -> AvraHost.Page, .Release or .Instrumented or .Development -> null } }
+
+/// The level that is for size.
+const SMALLEST: int = -1
+
 /// The level a unit's object is optimized at for an image of `kind`: none where it is run between edits, so an edit waits
 /// for no optimizer; a file that stands alone is as fast as it can be made.
-export fn level(kind: ObjectKind) -> int { match kind.image { .Release or .Instrumented -> 2, .Development -> 0 } }
+export fn level(kind: ObjectKind) -> int { match kind.image { .Release or .Instrumented -> 2, .Module -> SMALLEST, .Development -> 0 } }
 
 /// How many fns a module of an optimized image holds: each module optimizes anew the bodies it carries, so a compiler costs
 /// LLVM 407 s of processor time at one and 233 at fifty.
@@ -131,25 +141,25 @@ impl UnitMade {
     fn linked() -> LinkUnit { LinkUnit { name: self.name, object: self.object.blob(), fns: if self.lays.is_empty() { null } else { [self.name].concat(self.lays) } } }
 }
 
-/// Where a program begins: its package, and its entry there.
+/// Where a program begins: its package, its entry there, and the host beside it.
 @Encoded
-export type ProgramEntry = { package: string, path: string }
+export type ProgramEntry = { package: string, path: string, on: AvraHost? = null }
 
 /// A unit of a program: the entry itself where `at` is none; the declaration `at` read at `spot`, which names no more of the
 /// program than is asked of it there; or `at` of the entry's own top-level code, which alone names the entry.
 @Encoded
 export type ProgramUnit = { entry: ProgramEntry?, spot: AvraUnitSpot?, at: AvraUnitAt? }
 
-/// The program of `package` whose entry is the file `entry`.
-export fn entry_program(package: string, entry: string) -> ProgramUnit {
-    ProgramUnit { entry: ProgramEntry { package: package, path: entry }, spot: null, at: null }
+/// The program of `package` whose entry is the file `entry`, the host `on` beside it.
+export fn entry_program(package: string, entry: string, on: AvraHost? = null) -> ProgramUnit {
+    ProgramUnit { entry: ProgramEntry { package: package, path: entry, on: on }, spot: null, at: null }
 }
 
 /// The unit `at` beside `u`, in the same program.
 export fn unit_beside(u: ProgramUnit, at: AvraUnitAt) -> ProgramUnit { u.beside(at) }
 
-/// The unit `at` of the program whose entry is `entry`.
-export fn unit_at(package: string, entry: string, at: AvraUnitAt) -> ProgramUnit { entry_program(package, entry).beside(at) }
+/// The unit `at` of the program whose entry is `entry`, the host `on` beside it.
+export fn unit_at(package: string, entry: string, at: AvraUnitAt, on: AvraHost? = null) -> ProgramUnit { entry_program(package, entry, on).beside(at) }
 
 /// The declaration `at` read at `spot`.
 fn unit_at_spot(spot: AvraUnitSpot, at: AvraUnitAt) -> ProgramUnit { ProgramUnit { entry: null, spot: spot, at: at } }
@@ -179,7 +189,10 @@ impl ProgramUnit {
     /// The unit `at` of the same program.
     fn beside(at: AvraUnitAt) -> ProgramUnit {
         if at.asked.head == null || self.spot != null { return self with { at: at } }
-        unit_at_spot(AvraPackage { name: self.entry!.package }.unit_spot(self.entry!.path), at)
+        unit_at_spot(
+            AvraPackage { name: self.entry!.package }.unit_spot(self.entry!.path, self.entry!.on),
+            at,
+        )
     }
 
     /// It at each spot it is asked at in turn, so what it does not hear of its program is no part of its question.
@@ -201,8 +214,8 @@ impl ProgramUnit {
     fn read() -> AvraUnitRead? {
         let spot? = self.spot else {
             let p = AvraPackage { name: self.entry!.package }
-            let at? = self.at else { return p.entry_read(self.entry!.path) }
-            return p.unit_read(self.entry!.path, at)
+            let at? = self.at else { return p.entry_read(self.entry!.path, self.entry!.on) }
+            return p.unit_read(self.entry!.path, at, self.entry!.on)
         }
         spot.read(self.at!)
     }
@@ -369,10 +382,10 @@ export fn home_linked(package: string, entry: string, home: AvraPackageFile, kin
     List<UnitMade>,
     string,
 > {
-    let h = AvraPackage { name: package }.home_units(entry, home, run_most(kind))
+    let h = AvraPackage { name: package }.home_units(entry, home, kind.on(), run_most(kind))
     let held = h.told((o) -> home_made(o, kind))?
     .Ok(
-        [if u == null { unit_at(package, entry, h.units[i]).made_told(kind)? } else { u! } for i, u in held],
+        [if u == null { unit_at(package, entry, h.units[i], kind.on()).made_told(kind)? } else { u! } for i, u in held],
     )
 }
 
@@ -477,23 +490,23 @@ export fn objects_ahead(
     let me = AvraPackage { name: package }
     let units = homes
         .filter((home) -> !in_force().held_here(home_linked_question(package, entry, home, kind)))
-        .map((home) -> me.home_units(entry, home, run_most(kind)))
+        .map((home) -> me.home_units(entry, home, kind.on(), run_most(kind)))
     mut open = units
-    for spot in me.unit_spot(entry).turns() {
+    for spot in me.unit_spot(entry, kind.on()).turns() {
         let asked = open
             .flat_map((h) -> h.asked_at(spot))
             .filter((h) -> !in_force().held_here(home_made_question(h, kind)))
         owed_across(asked.flat_map((h) -> modules_of(h, kind)), kind, cores)
         open = [h.without(h.told_at(spot, (o) -> home_made(o, kind)) catch { return units }) for h in open]
     }
-    let own = [[unit_at(package, entry, at)] for h in units for at in h.units if at.asked.head == null]
-    owed_across(own.concat([[entry_program(package, entry)]]), kind, cores)
+    let own = [[unit_at(package, entry, at, kind.on())] for h in units for at in h.units if at.asked.head == null]
+    owed_across(own.concat([[entry_program(package, entry, kind.on())]]), kind, cores)
     units
 }
 
 /// What the tables of the whole program read of the files `homes`, worked out at once, the file of most units first; a file
 /// or two are left to who asks them. The C of their packages is read here before, so no two cores compile it.
-export fn tables_ahead(package: string, entry: string, homes: List<AvraHomeRuns>) {
+export fn tables_ahead(package: string, entry: string, on: AvraHost?, homes: List<AvraHomeRuns>) {
     let cores = cores_at_once()
     if cores < 2 || homes.length <= LEFT_MOST { return }
     for p in homes.map(it.home.package).distinct() {
@@ -503,7 +516,7 @@ export fn tables_ahead(package: string, entry: string, homes: List<AvraHomeRuns>
         home_tabled_definition(),
         homes.map(
             (h) -> AvraPieceAhead {
-                question: home_tabled_question(package, entry, h.home),
+                question: home_tabled_question(package, entry, on, h.home),
                 cost: h.units.length,
             },
         ),
@@ -514,9 +527,9 @@ export fn tables_ahead(package: string, entry: string, homes: List<AvraHomeRuns>
 /// What each table of the whole program reads of the file `home`, asked by one process, so its pieces are read once for them
 /// all: what its units name, and the places of the reads they force. Answers how many units it asked of.
 @question
-fn home_tabled(package: string, entry: string, home: AvraPackageFile) -> int {
-    let _ = home_places(package, entry, home)
-    AvraPackage { name: package }.names_reached(entry, home).units.length
+fn home_tabled(package: string, entry: string, on: AvraHost?, home: AvraPackageFile) -> int {
+    let _ = home_places(package, entry, on, home)
+    AvraPackage { name: package }.names_reached(entry, on, home).units.length
 }
 
 /// The objects of `modules`, each its units, that may not stand worked out by up to `cores` processes, the largest first; one
@@ -580,8 +593,8 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
     let gives = given_in(m, held)
     let alone = places.length == 1 && m.carried.is_empty() && level(kind) == 0
     let prints = if alone || !kind.noted { null } else { [(body_print(units[i])?)! for i in places] }
-    let together = bitcode_of(m)?
-    let object = compiled(together, level(kind))?
+    let together = bitcode_of(m, kind)?
+    let object = compiled(together, kind)?
     for k, i in places {
         let unit = held[k].own.unit
         let laid = said.prints[k]
@@ -625,37 +638,42 @@ export fn cells_read(units: List<ProgramUnit>, held: List<UnitWhole>) -> Map<str
 fn body_print(u: ProgramUnit) -> Result<int?, string> {
     let own? = u.heard() else { return .Ok(null) }
     let w? = u.holding(own, []) else { return .Ok(null) }
-    .Ok((bitcode_of(module_of([w], u.at == null, ObjectKind.developed()))?).print.high)
+    .Ok(
+        (bitcode_of(module_of([w], u.at == null, ObjectKind.developed()), ObjectKind.developed())?)
+            .print
+            .high,
+    )
 }
 
 /// A module's bitcode, held in memory by the process that wrote it, and what it is known by.
 type UnitBitcode = { octets: Bytes, print: EngineHash }
 
-/// The module `m` written as bitcode, the bodies at `carried` beside its own; read of what writes it, so another writer writes it anew.
-fn bitcode_of(m: UnitModule) -> Result<UnitBitcode, string> {
+/// The module `m` written as bitcode for the machine an image of `kind` runs on, the bodies at `carried` beside its own; read of what writes it, so another writer writes it anew.
+fn bitcode_of(m: UnitModule, kind: ObjectKind) -> Result<UnitBitcode, string> {
     let _ = emission()
     let octets = emit_bitcode(
         m.lowered,
         emit_index(m.lowered),
         m.owned,
-        BuildTarget.Host,
+        kind.image.target(),
         m.carried,
     ) catch why -> { fail unkept(why) }
     .Ok(UnitBitcode { octets: octets, print: hash(octets) })
 }
 
-/// The object of the module `m` at the level `opt`, its bitcode compiled where no other module wrote the same.
-export fn object_of(m: UnitModule, opt: int) -> Result<UnitObject, string> { compiled(bitcode_of(m)?, opt) }
+/// The object of the module `m` for an image of `kind`, its bitcode compiled where no other module wrote the same.
+export fn object_of(m: UnitModule, kind: ObjectKind) -> Result<UnitObject, string> { compiled(bitcode_of(m, kind)?, kind) }
 
-/// The object of the bitcode `b` at the level `opt`, compiled where nothing alike was.
-fn compiled(b: UnitBitcode, opt: int) -> Result<UnitObject, string> {
+/// The object of the bitcode `b` for an image of `kind`, compiled where nothing alike was: the bitcode says its own machine.
+fn compiled(b: UnitBitcode, kind: ObjectKind) -> Result<UnitObject, string> {
+    let opt = level(kind)
     let h = hash("${b.print.spelled()} ${opt} ${emission()}".bytes())
     let print = UnitPrint { high: h.high, low: h.low }
     // the bitcode stands for this moment alone, so its question is never one another reads: this one read what it is
     // made of, and holds the object itself
-    staged().set(b.octets)
+    staged().set(StagedBitcode { octets: b.octets, target: kind.image.target() })
     let made = in_force().vouched_answer(.Content, () -> module_object(print, opt))
-    staged().set("".bytes())
+    staged().set(NOTHING_STAGED)
     let object = made?
     in_force().kept_too(object.blob())
     object
@@ -793,14 +811,14 @@ export fn codes_object(package: string, entry: string, kind: ObjectKind) -> Resu
     UnitObject,
     string,
 > {
-    let bodies = [hash_body(hash_fn(of), [Ins.ConstStr(Reg { index: 0 }, h), Ins.RetVal(Reg { index: 0 })]) for of, h in AvraPackage { name: package }.code_hashes(entry)]
+    let bodies = [hash_body(hash_fn(of), [Ins.ConstStr(Reg { index: 0 }, h), Ins.RetVal(Reg { index: 0 })]) for of, h in AvraPackage { name: package }.code_hashes(entry, kind.on())]
     object_of(
         UnitModule {
             lowered: memory(kind.told(Lowered { fns: bodies, entry: no_entry(), externs: [], statics: [] })),
             owned: Owned.At([i for i in 0..bodies.length], false),
             carried: [],
         },
-        level(kind),
+        kind,
     )
 }
 
@@ -886,31 +904,35 @@ export fn places_object(
     let me = AvraPackage { name: package }
     let own = place_lines(
         me.in_package(AvraSourceFile.Written(entry)),
-        me.units_forced(entry, [null]),
+        me.units_forced(entry, [null], kind.on()),
     )
-    text_object(PLACE_TABLE, "${homes_places(package, entry, homes)}${own[0] ?? ""}", kind)
+    text_object(
+        PLACE_TABLE,
+        "${homes_places(package, entry, kind.on(), homes)}${own[0] ?? ""}",
+        kind,
+    )
 }
 
 /// The lines of the table of places for the units of the files `homes` the program links, in order.
 @question
-fn homes_places(package: string, entry: string, homes: List<AvraPackageFile>) -> string {
+fn homes_places(package: string, entry: string, on: AvraHost?, homes: List<AvraPackageFile>) -> string {
     summed(
         homes,
         (h) -> h.shown(),
-        (h) -> home_places(package, entry, h),
-        (run) -> homes_places(package, entry, run),
+        (h) -> home_places(package, entry, on, h),
+        (run) -> homes_places(package, entry, on, run),
         (texts) -> texts.join(""),
     )
 }
 
 /// The lines of the table of places of each unit of the file `home` that program links: its text is read once for them all.
 @question
-fn home_places(package: string, entry: string, home: AvraPackageFile) -> string {
+fn home_places(package: string, entry: string, on: AvraHost?, home: AvraPackageFile) -> string {
     let me = AvraPackage { name: package }
-    let h = me.home_units(entry, home)
+    let h = me.home_units(entry, home, on)
     let held = h.held((o) -> home_forced(o))
     let left = [i for i, f in held if f == null]
-    let rest = me.units_forced(entry, left.map((i) -> h.units[i]))
+    let rest = me.units_forced(entry, left.map((i) -> h.units[i]), on)
     mut reads = held
     for k, i in left { reads.set(i, rest[k]) }
     place_lines(home, reads).map(it ?? "").join("")
@@ -973,7 +995,7 @@ fn answering_object(answering: Body, externs: List<RtSig>, statics: List<Static>
             owned: Owned.At([0], false),
             carried: [],
         },
-        level(kind),
+        kind,
     )
 }
 
@@ -1043,7 +1065,7 @@ fn list_of(
 fn unit_files(package: string, entry: string, kind: ObjectKind) -> Result<List<EngineHash>, string> {
     let me = AvraPackage { name: package }
     .Ok(
-        (homes_unit_files(package, entry, me.homes_reached(entry), kind)?).concat(
+        (homes_unit_files(package, entry, me.homes_reached(entry, kind.on()), kind)?).concat(
             [own_unit_file(package, entry, kind)?],
         ),
     )
@@ -1052,8 +1074,13 @@ fn unit_files(package: string, entry: string, kind: ObjectKind) -> Result<List<E
 /// That of the program's own: its entry, each code-hash fn, and the C.
 @question
 fn own_unit_file(package: string, entry: string, kind: ObjectKind) -> Result<EngineHash, string> {
-    let main = rows_of([entry_program(package, entry).made_told(kind)?], package, package, entry)
-    let codes = [UnitRow { key: hash_fn(of), print: hash(h.bytes()).high } for of, h in AvraPackage { name: package }.code_hashes(entry)]
+    let main = rows_of(
+        [entry_program(package, entry, kind.on()).made_told(kind)?],
+        package,
+        package,
+        entry,
+    )
+    let codes = [UnitRow { key: hash_fn(of), print: hash(h.bytes()).high } for of, h in AvraPackage { name: package }.code_hashes(entry, kind.on())]
     let beneath = UnitRow {
         key: C_UNIT,
         print: hash("${runtime_print()} ${emission()}".bytes()).high,
@@ -1097,22 +1124,22 @@ fn units_blob(rows: List<UnitRow>) -> EngineHash {
 type UnitRow = { key: string, print: int }
 
 /// The fns `codes_object` defines.
-export fn hash_fns(package: string, entry: string) -> List<string> { AvraPackage { name: package }.code_hashes(entry).keys().map((of) -> hash_fn(of)) }
+export fn hash_fns(package: string, entry: string, on: AvraHost?) -> List<string> { AvraPackage { name: package }.code_hashes(entry, on).keys().map((of) -> hash_fn(of)) }
 
 /// THE WHOLE PROGRAM AS ONE LOWERED, for a seed's `seed.ll`: its entry, every unit it reaches, the code-hash fns
 /// its units call, and the hosted rows and statics of all of them — one module a machine with no compiler yet can
 /// make with nothing but clang.
 export fn whole_lowered(package: string, entry: string) -> Result<Lowered, string> {
     let me = AvraPackage { name: package }
-    let refused = me.program_refused(entry)
+    let refused = me.program_refused(entry, null)
     if !refused.is_empty() { fail refused.join("\n") }
-    let r = me.reached(entry)
+    let r = me.reached(entry, null)
     if !r.stands { fail "internal compiler error: `${package}` reaches what does not stand, and nothing says why" }
-    let others = [unit_at(package, entry, at) for h in r.homes for at in me.reached_in(entry, h.home)]
+    let others = [unit_at(package, entry, at) for h in r.homes for at in me.reached_in(entry, h.home, null)]
     let codes = [entry_program(package, entry)].concat(others).map((u) -> u.code_told())
     mut fns: Map<string, Body> = {}
     for c in codes { for n in c.hashes { if !fns.has(n) { fns.set(n, hash_body(n, [])) } } }
-    for of, h in me.code_hashes(entry) {
+    for of, h in me.code_hashes(entry, null) {
         let name = hash_fn(of)
         fns.set(
             name,
@@ -1188,7 +1215,8 @@ export fn stub_of(f: UnitFace) -> Body {
 @question
 fn module_object(print: UnitPrint, opt: int) -> Result<UnitObject, string> {
     let object = draft_of("unit.o")
-    let failure = object_of_bitcode(staged().get(), object, opt, BuildTarget.Host)
+    let bitcode = staged().get()
+    let failure = object_of_bitcode(bitcode.octets, object, opt, bitcode.target)
     if failure != null {
         ended_where_full(object)
         fail unkept(failure!)
@@ -1197,5 +1225,10 @@ fn module_object(print: UnitPrint, opt: int) -> Result<UnitObject, string> {
     UnitObject { high: blob.high, low: blob.low }
 }
 
-/// The bitcode of the module this process compiles now, while its object is asked; none between two.
-once fn staged() -> Cell<Bytes> { Cell.new("".bytes()) }
+/// The bitcode of the module this process compiles now, and the machine it is for, while its object is asked; none between
+/// two.
+type StagedBitcode = { octets: Bytes, target: BuildTarget }
+
+const NOTHING_STAGED: StagedBitcode = StagedBitcode { octets: "".bytes(), target: BuildTarget.Host }
+
+once fn staged() -> Cell<StagedBitcode> { Cell.new(NOTHING_STAGED) }

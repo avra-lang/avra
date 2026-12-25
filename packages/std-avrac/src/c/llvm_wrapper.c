@@ -1895,7 +1895,7 @@ static int object_written(LLVMModuleRef m, const char* path, int64_t level, cons
     LLVMSetModuleDataLayout(m, layout);
     int failed = 0;
     int off_host = target_is_wasm(triple);
-    if (level > 0) {
+    if (level != 0) {
         // THE HOT LEAVES' BITCODE IS THE HOST'S, so it is linked into a
         // host-targeted module alone: its 64-bit pointer layout would
         // contradict a wasm32 module's. A wasm build takes the leaves as

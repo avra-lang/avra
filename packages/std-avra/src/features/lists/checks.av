@@ -1,0 +1,41 @@
+//! LISTS' TYPING LAWS: what `pop` takes off a list is counted without reading it; and a lookup's `@plans` mark names its
+//! field.
+//!
+//! COST: one layout an element's type, a call of `pop`; one look at the word of each mark.
+use @std.ir.{Layout}
+use avra.{AvraAnnotation, AvraStmt, parse_avra_rule_id_annotation, parse_avra_rule_id_step}
+use called.{AvraTypedFile as CalledFile}
+use features.lists.planning.{PLANS}
+use features.lists.voices.{plans_mark_unread, unpopped}
+use items.{META, avra_home_of}
+use laws.{AvraFault, law}
+use marked.{mark_given}
+use layouts.{LIST, avra_layout}
+use types.{AvraTypedFile}
+
+/// The call at `e` of `t` of `pop` on a list whose elements hold a variant.
+@law(parse_avra_rule_id_step)
+fn popped_variant(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let c? = t.called_at(e) else { return [] }
+    let of? = c.receiver else { return [] }
+    let laying = t.seen.laying()
+    let list = laying.seen(of)
+    if c.name != "pop" || list.head() != LIST { return [] }
+    let held? = avra_layout(list.args()[0], laying) else { return [] }
+    if holds_variant(held) { [AvraFault { at: e, voice: unpopped() }] } else { [] }
+}
+
+/// The mark at `e` of `t`, which names a lookup's field by an expression.
+@law(parse_avra_rule_id_annotation)
+fn field_unnamed(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let a = AvraAnnotation { tree: tree, at: e }
+    if a.at_name() != "@${PLANS}" || (avra_home_of(t.head(PLANS))?.package ?? META) != META { return [] }
+    let given = mark_given(a)
+    if given.all(it.given_name() != null) { return [] }
+    let lookup = AvraStmt { tree: tree, at: tree.around(e) ?? e }.decl()?.fn_()?.word()?.written() ?? ""
+    [AvraFault { at: e, voice: plans_mark_unread(given.map(it.word()).join(", "), lookup) }]
+}
+
+/// Whether a value laid out `l` holds a variant beside its tag.
+fn holds_variant(l: Layout) -> bool { l is .Tagged(_) || l.parts().any(holds_variant(it)) }

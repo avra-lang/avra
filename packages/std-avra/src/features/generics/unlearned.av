@@ -58,11 +58,13 @@ fn undecided(t: AvraTypedFile, at: int, voice: AvraVoice) -> List<AvraFault> {
     ]
 }
 
-/// The name at `e` of `t`, a generic fn's, one of whose parameters nothing here decides — read without its types written.
+/// The name at `e` of `t`, a generic fn's: read as a value, or without its types written and with a parameter nothing here
+/// decides.
 @law(parse_avra_rule_id_primary, parse_avra_rule_id_seated_head)
 fn parameter_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let tree = t.meant.tree
-    let read = if tree.rule_of(e) == parse_avra_rule_id_primary { AvraPrimary { tree: tree, at: e }.name() } else { AvraSeated_head { tree: tree, at: e }.name() }
+    let pinned = AvraPrimary { tree: tree, at: e }.generic()
+    let read = if tree.rule_of(e) == parse_avra_rule_id_primary { AvraPrimary { tree: tree, at: e }.name() ?? pinned?.name() } else { AvraSeated_head { tree: tree, at: e }.name() }
     let name? = read else { return [] }
     let r? = t.resolved.find(
         (r) -> r.signed() && e - tree.size(e) < r.reference.at && r.reference.at <= e,
@@ -70,17 +72,21 @@ fn parameter_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let head = t.seen.stands_for((t.head)(name))
     let scheme? = t.seen.signature(head) else { return [] }
     if scheme.names.is_empty() || t.seen.any(head, (d) -> d.lays || d.shape != null) { return [] }
+    if pinned != null { return if read_alone(tree, e) { [AvraFault { at: r.reference.at, voice: generic_value(name) }] } else { [] } }
     let filled = t.seen.instance_fills(
         scheme.ty,
         scheme.names.length,
         t.typed.type_at(r.reference.at),
     )
+    let whole = read_alone(tree, r.reference.at)
     let open? = [n for i, n in scheme.names if filled.get(i) == null || t.left_open(filled.get(i)!)]
-        .first() else { return [] }
+        .first() else {
+        return if whole { [AvraFault { at: r.reference.at, voice: generic_value(name) }] } else { [] }
+    }
     undecided(
         t,
         r.reference.at,
-        if read_alone(tree, r.reference.at) { generic_value(name) } else { undecided_param(name, open.replace("'", "")) },
+        if whole { generic_value(name) } else { undecided_param(name, open.replace("'", "")) },
     )
 }
 
@@ -94,7 +100,7 @@ fn bound_undecided(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let l = AvraLet_ { tree: t.meant.tree, at: e }
     let value? = l.expr() else { return [] }
     let bound? = l.bound() else { return [] }
-    if t.left_open(t.typed.type_at(bound.at)) && !t.undeclared_call(value.at) { undecided(t, value.at, UNLEARNED.said({})) } else { [] }
+    if t.left_open(t.typed.type_at(bound.at)) && !t.calls_no_static(value.at) { undecided(t, value.at, UNLEARNED.said({})) } else { [] }
 }
 
 /// The statement at `e` of `t`, a list or a map written with nothing in it, which nothing beside it reads.
@@ -166,14 +172,14 @@ impl AvraTypedFile {
         held.length == 1 && self.dotted_alone(held[0])
     }
 
-    /// Whether the value `e` calls on a type's name a member nothing this file reads declares: what it answers is not known
-    /// here, which is no mistake of the binding's.
-    fn undeclared_call(e: int) -> bool {
+    /// Whether the value `e` calls on a type's name a member that is no static fn of it, as far as this file reads: what it
+    /// answers is not known here, and the call is what is refused.
+    fn calls_no_static(e: int) -> bool {
         let path? = path_in(self.meant.tree, e) else { return false }
         let owner? = path.primary()?.name() else { return false }
         let called? = path.step().first()?.named()?.written() else { return false }
         let head = (self.head)(owner)
-        self.seen.names_type(head) && self.seen.members_of(head, called).is_empty()
+        self.seen.names_type(head) && !self.seen.members_of(head, called).any(it.on_type)
     }
 }
 

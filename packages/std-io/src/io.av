@@ -49,7 +49,9 @@ extern fn avra_pid_alive(pid: int) -> int
 extern fn avra_io_env_set(name: string) -> int
 extern fn avra_io_open_append(path: string) -> int
 extern fn avra_fd_sync(fd: int) -> int
-extern fn avra_fd_locked(fd: int, shared: int, waiting: int) -> int
+/// The runtime's, which counts the locks a process holds: 0 taken, 1 another open file holds it, or a negative errno.
+extern fn avra_lock_taken(fd: i32, how: i32, again: i32) -> i32
+extern fn avra_lock_ended(fd: i32)
 extern fn avra_io_temps_leaving() -> int
 extern fn avra_io_temps_left(gone: int) -> int
 extern fn avra_io_heir_of() -> int
@@ -488,12 +490,23 @@ export fn synced(path: string) -> Result<string, IoError> {
 /// of `open`/`close` paid once for a whole session of `append_bytes`
 /// calls, not once per call, the same shape `append_bytes` itself
 /// gives durability.
-export type AppendFile = { path: string, fd: int }
+///
+/// `holder` is the process that holds the file's lock by this descriptor, 0 while none does: a
+/// forked child holds none of its parent's, so its close lets go of none.
+export type AppendFile = { path: string, fd: int, holder: Cell<int> }
+
+/// How a file is locked, as every host's `flock` spells it: beside others that share it, by one
+/// alone, and, added to either, never waited for.
+const LOCK_SHARED: int = 1
+
+const LOCK_ALONE: int = 2
+
+const LOCK_AT_ONCE: int = 4
 
 export fn opened_for_append(path: string) -> Result<AppendFile, IoError> {
     let clean = one_path(path)?
     let fd = done(clean, avra_io_open_append(clean))?
-    AppendFile { path: clean, fd: fd }
+    AppendFile { path: clean, fd: fd, holder: Cell.new(0) }
 }
 
 impl AppendFile {
@@ -505,20 +518,37 @@ impl AppendFile {
     /// THE FILE'S ONE WRITER, if no other open file is: true when this
     /// descriptor now holds the exclusive lock, false when another does.
     /// Never waits. The lock ends at `closed`, or when the process dies.
-    fn locked() -> Result<bool, IoError> { done(self.path, avra_fd_locked(self.fd, 0, 0))? == 0 }
+    fn locked() -> Result<bool, IoError> { self.taken(LOCK_ALONE + LOCK_AT_ONCE) }
 
     /// The file's one writer, waited for: true once this descriptor holds the exclusive lock.
-    fn held() -> Result<bool, IoError> { done(self.path, avra_fd_locked(self.fd, 0, 1))? == 0 }
+    fn held() -> Result<bool, IoError> { self.taken(LOCK_ALONE) }
 
     /// Whether no other open file is the file's one writer now: held against one until `closed`
     /// where so. Never waits.
-    fn free() -> Result<bool, IoError> { done(self.path, avra_fd_locked(self.fd, 1, 0))? == 0 }
+    fn free() -> Result<bool, IoError> { self.taken(LOCK_SHARED + LOCK_AT_ONCE) }
 
     /// Waits until no other open file is the file's one writer, and holds it against one until
     /// `closed`.
-    fn awaited() -> Result<int, IoError> { done(self.path, avra_fd_locked(self.fd, 1, 1)) }
+    fn awaited() -> Result<bool, IoError> { self.taken(LOCK_SHARED) }
 
-    fn closed() -> Result<int, IoError> { done(self.path, avra_io_close(self.fd)) }
+    /// The file locked `how`: whether this descriptor now holds it.
+    fn taken(how: int) -> Result<bool, IoError> {
+        let again = if self.holds() { 1 } else { 0 }
+        let took = done(self.path, avra_lock_taken(self.fd, how, again))? == 0
+        if took { self.holder.set(this_process()) }
+        took
+    }
+
+    /// Whether this process holds the file's lock by this descriptor.
+    fn holds() -> bool { self.holder.get() == this_process() }
+
+    fn closed() -> Result<int, IoError> {
+        if self.holds() {
+            avra_lock_ended(self.fd)
+            self.holder.set(0)
+        }
+        done(self.path, avra_io_close(self.fd))
+    }
 }
 
 /// A file being written beside `near`, under a name no other draft shares: grown by appends,

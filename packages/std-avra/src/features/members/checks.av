@@ -1,30 +1,53 @@
-//! MEMBERS' TYPING: each absence typing recorded of a member read, said where it was read, and of a field written, said as
-//! the field its record does not declare.
+//! MEMBERS' TYPING: each absence typing recorded of a member read or written, said where it stands; and a `static fn`, which is
+//! called on its type's name alone.
+//!
+//! COST: one probe of the called name's members, a call of a member.
 use @std.engine.marks.{whole}
 use @std.syntax.{SyntaxAbsent}
 use avra.{
     AvraPostfix,
+    AvraStep,
     parse_avra_rule_id_dotted,
     parse_avra_rule_id_pattern,
     parse_avra_rule_id_postfix,
     parse_avra_rule_id_step,
 }
 use called.{AvraTypedFile as CalledFile}
-use items.{avra_shown}
-use laws.{AvraFault}
-use members_known.{names_a_field, no_field}
-use features.members.voices.{member_absent}
+use items.{AvraVoice, avra_shown}
+use laws.{AvraFault, law}
+use lowers.{off_value}
+use members_known.{names_a_field, no_field, written_step}
+use features.members.voices.{member_absent, member_no_block, variant_absent}
+use standing.{AvraTypedFile as StandingFile}
 use types.{AvraTypedFile}
 
 /// Each absence of `absent` in the file `t`: a member read by what could be read instead, a field written by those its record
 /// declares.
 export fn absences_said(t: AvraTypedFile, absent: List<SyntaxAbsent>) -> List<AvraFault> {
-    [f! for a in absent for f in [
-        if names_a_field(t.meant.tree, a.at) { t.unfilled(a) } else { AvraFault { at: a.at, voice: member_absent(a.type, a.name, t.open_at(a)) } },
-    ] if f != null]
+    [f! for a in absent for f in [t.absence_said(a)] if f != null]
+}
+
+/// The call at `e` of `t` of a `static fn` on a value of its type, which has no method of that name beside it.
+@law(parse_avra_rule_id_step)
+fn static_on_value(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let before? = t.callee_of(e) else { return [] }
+    let name? = AvraStep { tree: t.meant.tree, at: before }.named()?.written() else { return [] }
+    let owner? = t.beside(before) else { return [] }
+    let head? = t.typed.type_at(owner).head() else { return [] }
+    if t.beside(owner) == null && t.type_named_at(owner) != null { return [] }
+    let named = t.seen.members_of(head, name)
+    if !named.is_empty() && named.all(it.on_type) { [AvraFault { at: before, voice: off_value(head, name) }] } else { [] }
 }
 
 impl AvraTypedFile {
+    /// The absence `a`, said where it stands: none of a field filled in what is no record, which its type is said to be.
+    fn absence_said(a: SyntaxAbsent) -> AvraFault? {
+        let tree = self.meant.tree
+        if names_a_field(tree, a.at) { return self.unfilled(a) }
+        let written = if written_step(tree, a.at) { self.unfilled(a) } else { null }
+        written ?? AvraFault { at: a.at, voice: self.absence_told(a) }
+    }
+
     /// The absence `a` of a field written, said at the word naming it; none where what it is written in is no record.
     @whole("a refusal lists what could have been named")
     fn unfilled(a: SyntaxAbsent) -> AvraFault? {
@@ -53,5 +76,32 @@ impl AvraTypedFile {
             off_name: i == 0 && self.reads_a_type(p.primary()),
             called: after != null && (after!.called() != null || !after!.trail().is_empty()),
         )
+    }
+
+    /// The word before a block (`given "…" { … }`) the step `e` was made for; none where the step names what is written.
+    fn blocked_word(e: int) -> string? {
+        let tree = self.meant.tree
+        if tree.rule_of(e) != parse_avra_rule_id_step { return null }
+        let named? = AvraStep { tree: tree, at: e }.named() else { return null }
+        if self.source.text_of(self.meant.origins[named.at]) == named.written() { return null }
+        self.callee_name(tree.nodes_in(tree.around(e)!)[0])
+    }
+
+    /// Whether the member the node `e` names is read off a type's own name, or after a dot alone.
+    fn named_off_type(e: int) -> bool {
+        let tree = self.meant.tree
+        if tree.rule_of(e) != parse_avra_rule_id_step { return tree.rule_of(e) == parse_avra_rule_id_dotted }
+        let path = AvraPostfix { tree: tree, at: self.around(e) ?? e }
+        path.step().first()?.at == e && self.reads_a_type(path.primary())
+    }
+
+    /// What is said of the absence `a`: of the word a block follows, or of the member a read names.
+    @whole("a refusal lists what could have been named")
+    fn absence_told(a: SyntaxAbsent) -> AvraVoice {
+        let word = self.blocked_word(a.at)
+        if word != null { return member_no_block(word!, a.type) }
+        let variants = if self.named_off_type(a.at) { self.seen.variant_names(a.of.head()!) } else { [] }
+        if !variants.is_empty() { return variant_absent(a.type, a.name, variants) }
+        member_absent(a.type, a.name, self.open_at(a))
     }
 }

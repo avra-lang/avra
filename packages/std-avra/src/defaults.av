@@ -12,6 +12,7 @@ use instance_owed.{AvraLowering as OwedLowering}
 use items.{AvraSymbol, AvraVoice, avra_shown}
 use layouts.{AvraLaidField, avra_field_type, avra_layout, avra_seats}
 use lowers.{AvraFields, AvraLowering, ungiven}
+use types.{AvraLayers}
 
 export impl AvraLowering {
     /// The default of the field `i` of `f` the literal `e` leaves off, its unit run there — or, where it reads the instance,
@@ -33,8 +34,10 @@ export impl AvraLowering {
     /// field's type in this instance, which is given one there.
     fn default_held(e: int, owner: SyntaxType, f: AvraLaidField, unit: AvraSymbol, xs: List<Reg>) -> Reg? {
         let t? = f.type_in(owner) else { return self.unlaid_at(e, f.member) }
-        let own = self.default_type(f, unit) ?? t
-        if self.fills(own, t) { self.default_filled(e, unit, xs, own, t) } else { self.refuse(e, self.default_apart(owner, f, own, t)) }
+        let own = self.declared.default_type(f, unit.args, () -> (self.default_read)(unit).seat) ?? t
+        let why = self.declared.default_astray(owner, f, own)
+        if why != null { return self.refuse(e, why!) }
+        self.default_filled(e, unit, xs, own, t)
     }
 
     /// The default of the seat `name`, of the type `t`, of the fn the call at `e` reaches, its unit `unit` run there: worked out
@@ -42,18 +45,10 @@ export impl AvraLowering {
     /// type in this call, which is given one there.
     fn seat_default_held(e: int, name: string, unit: AvraSymbol, t: SyntaxType) -> Reg? {
         let own = self.seat_default_type(unit) ?? t
-        if self.fills(own, t) {
-            self.default_filled(e, unit, [], own, t)
-        } else {
-            self.refuse(
-                e,
-                default_unfit(name, "of `${avra_shown(own)}`", "it is of `${avra_shown(t)}`"),
-            )
-        }
+        if self.declared.fits_as(own, t) { return self.default_filled(e, unit, [], own, t) }
+        let why = default_unfit(name, "of `${avra_shown(own)}`", "it is of `${avra_shown(t)}`")
+        if self.instancing == null { self.refuse_built(e, why) } else { self.refuse(e, why) }
     }
-
-    /// Whether a value of `own` fills a place of `t`.
-    fn fills(own: SyntaxType, t: SyntaxType) -> bool { type_fills(own, t, self.declared.facts((n) -> head_named(n))) }
 
     /// What the default `unit` answers over `xs`, of the type `own`, as a place of `t` holds it.
     fn default_filled(e: int, unit: AvraSymbol, xs: List<Reg>, own: SyntaxType, t: SyntaxType) -> Reg? {
@@ -74,20 +69,27 @@ export impl AvraLowering {
         (self with { filling: instance.filling, param_names: instance.param_names(), self_type: instance.self_type })
             .instance_type(said)
     }
+}
 
-    /// The type the default of the field `f` is worked out as by `unit`, in the instance that is of; none where its record
-    /// takes no parameters, so the field's own type is it.
-    fn default_type(f: AvraLaidField, unit: AvraSymbol) -> SyntaxType? {
-        if unit.args.is_empty() { return null }
+export impl AvraLayers {
+    /// Whether a value of `own` fills a place of `t`.
+    fn fits_as(own: SyntaxType, t: SyntaxType) -> bool { type_fills(own, t, self.facts((n) -> head_named(n))) }
+
+    /// The type the default of the field `f` is worked out as where its record's parameters are filled by `args`, `seat` what
+    /// its declaration's typing settled for it; none where its record takes no parameters, so the field's own type is it.
+    fn default_type(f: AvraLaidField, args: List<SyntaxType>, seat: fn() -> SyntaxType?) -> SyntaxType? {
+        if args.is_empty() { return null }
         mut places: Map<string, int> = {}
-        for i, p in self.declared.params_of(f.home) { places.set(p, i) }
-        (self.default_read)(unit).seat?.paramed(places, unit.args)
+        for i, p in self.params_of(f.home) { places.set(p, i) }
+        seat()?.paramed(places, args)
     }
 
-    /// Why the default of the field `f`, of the type `own`, fills it not in `owner`, where it is a `t`: each parameter
-    /// the default says a type for that `owner` fills with another; the two types, where it says none.
-    fn default_apart(owner: SyntaxType, f: AvraLaidField, own: SyntaxType, t: SyntaxType) -> AvraVoice {
-        let names = self.declared.params_of(owner.head()!)
+    /// Why the default of the field `f`, of the type `own`, fills it not in `owner`: each parameter the default says a type for
+    /// that `owner` fills with another; the two types, where it says none. None where it fills it.
+    fn default_astray(owner: SyntaxType, f: AvraLaidField, own: SyntaxType) -> AvraVoice? {
+        let t? = f.type_in(owner) else { return null }
+        if self.fits_as(own, t) { return null }
+        let names = self.params_of(owner.head()!)
         let args = owner.args()
         let field = avra_field_type(f.member, avra_seats(f.member).first() ?? owner)
         let said = field?.matched(own) ?? {}

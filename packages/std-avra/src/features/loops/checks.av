@@ -1,21 +1,71 @@
-//! LOOPS' TYPING CHECKS: a type no `for` walks, told the members of it that answer one a `for` does, a jump that names a
-//! loop it does not stand in, and one out of a comprehension.
+//! LOOPS' TYPING: a type no `for` walks, told the members of it that answer one a `for` does; a type parameter, which says
+//! nothing of what it holds; `zip` anywhere but at the end of a walk's head; a jump
+//! that names a loop it does not stand in, and one out of a comprehension.
 //!
-//! COST: one climb from a jump to the loop it ends.
-use @std.syntax.{SyntaxKind, SyntaxUnfit}
+//! COST: one read of the walked type a walk; one walk out to the head around it a call of `zip`; one climb from a jump
+//! to the loop it ends.
+use @std.syntax.{SyntaxKind, SyntaxTree, SyntaxUnfit}
 use avra.{
+    AvraComp,
     AvraFor_,
     AvraJump,
+    parse_avra_rule_id_comp,
     parse_avra_rule_id_for_,
+    parse_avra_rule_id_grouped,
     parse_avra_rule_id_jump,
+    parse_avra_rule_id_step,
     parse_avra_rule_id_while_,
 }
 use bodies.{AvraTypedFile as BodiesTyped}
-use features.loops.voices.{LOOP_GATHERS, LOOP_LABEL, LOOP_UNWALKED, unwalked, unwalked_but}
-use items.{AvraVoice}
-use laws.{AvraFault, law}
+use called.{AvraTypedFile as CalledFile}
+use features.loops.voices.{
+    LOOP_GATHERS,
+    LOOP_LABEL,
+    LOOP_UNWALKED,
+    LOOP_ZIP_HEAD,
+    unwalked,
+    unwalked_but,
+}
+use items.{AvraVoice, avra_shown}
+use laws.{AvraFault, AvraTelling, law}
+use layouts.{LIST}
 use looped.{heads_in}
 use types.{AvraTypedFile, avra_functions}
+
+/// A list's verb a walk's head alone may end in.
+const ZIP: string = "zip"
+
+/// The walk at `e` of `t`, of a value of a type parameter: whatever fills it, the body here is told of nothing to walk.
+@law(parse_avra_rule_id_for_, parse_avra_rule_id_comp)
+fn parameter_walked(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let source? = AvraComp { tree: tree, at: e }.source() ?? AvraFor_ { tree: tree, at: e }.expr() else { return [] }
+    let of = t.typed.type_at(source.at)
+    let head? = of.head() else { return [] }
+    if of.refused() || !t.seen.any(head, it.parameter) { [] } else { [AvraFault { at: source.at, voice: unwalked(avra_shown(of)), told: AvraTelling.Last }] }
+}
+
+/// The call at `e` of `t` of a list's `zip`, which no walk's head ends in: there is no pair to hold.
+@law(parse_avra_rule_id_step)
+fn zipped_apart(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let c? = t.called_at(e) else { return [] }
+    let of? = c.receiver else { return [] }
+    if c.name != ZIP || t.seen.laying().seen(of).head() != LIST || ends_head(t.meant.tree, e) { return [] }
+    [AvraFault { at: e, voice: LOOP_ZIP_HEAD.said({}) }]
+}
+
+/// Whether the step `e` of `t` is the last of what a walk goes over.
+fn ends_head(t: SyntaxTree, e: int) -> bool {
+    mut at = t.around(e)!
+    if t.nodes_in(at).last() != e { return false }
+    while true {
+        let up? = t.around(at) else { return false }
+        if t.rule_of(up) == parse_avra_rule_id_for_ { return true }
+        if t.rule_of(up) == parse_avra_rule_id_comp { return AvraComp { tree: t, at: up }.source()?.at == at }
+        if t.rule_of(up) == parse_avra_rule_id_grouped || t.lone_node(up) != at { return false }
+        at = up
+    }
+}
 
 /// What is said of `u`, a type of the file `t` its type function takes none of: the function's own words, and where they
 /// are that no `for` walks it, the members that answer what one does.

@@ -1,0 +1,118 @@
+//! WHAT TELLS A CONTEXT'S VALUE APART: a word, where every part of the value folds into one — a number, a text, a record, an
+//! enum or a list of such, or a type marked `@told` or `@identity`. A fn has none, so what reads one is kept by no question.
+//!
+//! COST: one read of a type and of each type it is made of.
+use @std.ir.{Layout}
+use @std.syntax.{SyntaxType}
+use fields_given.{record_fields}
+use layouts.{AvraLaying, avra_field_layout, avra_layout}
+use members_known.{AvraLayers as KnownLayers}
+use types.{AvraLayers, IDENTITY, TOLD}
+
+/// How deep a type is read for what tells it apart.
+const DEPTH: int = 16
+
+/// How deep a type's arguments are read for a mark.
+const MARK_DEPTH: int = 8
+
+/// The types a context is told apart by: what declares them, and how they are laid out.
+export type AvraTellable = { declared: AvraLayers, laying: AvraLaying }
+
+export impl AvraTellable {
+    /// Whether a value of the type `t`, laid out `l`, has a word telling it apart: every part it folds is one.
+    fn tells(t: SyntaxType, l: Layout, depth: int = 0) -> bool {
+        if depth > DEPTH { return false }
+        if self.declared.type_marked(t, TOLD) || self.marked(t, IDENTITY) { return true }
+        let opened = self.laying.opened(t)
+        if opened != null { return self.tells(opened!, l, depth + 1) }
+        if t.nullable() { return self.tells(t.args().first() ?? t, inside(l), depth + 1) }
+        match l {
+            .Boxed(.List) -> {
+                let el? = t.args().first() else { return false }
+                let ll? = avra_layout(el, self.laying) else { return false }
+                self.tells(el, ll, depth + 1)
+            },
+            .Boxed(.Record) -> self.fields_tell(t, (ft, fl) -> self.tells(ft, fl, depth + 1)),
+            .Boxed(.Enum) -> self.enum_tells(t, depth),
+            .Boxed(.Dyn) -> self.boxed_tells(t),
+            rest -> tells_laid(l, depth),
+        }
+    }
+
+    /// Whether the payload of each variant of the enum type `t` is told by its shape alone.
+    fn enum_tells(t: SyntaxType, depth: int) -> bool {
+        let head? = t.head() else { return false }
+        self
+            .declared
+            .variants_marked(head)
+            .all(
+                (m) -> {
+                    let seats = m.scheme.ty.args()
+                    seats
+                        .slice(1, if seats.length > 2 { seats.length - 1 } else { 1 })
+                        .all(
+                            (p) -> {
+                                let l? = avra_layout(p, self.laying) else { return false }
+                                self.shape_tells(p, l, depth + 1)
+                            },
+                        )
+                },
+            )
+    }
+
+    /// Whether a value carried with its methods, of the type `t`, is told by which value it is.
+    fn boxed_tells(t: SyntaxType) -> bool { self.marked(t, TOLD) || self.marked(t, IDENTITY) }
+
+    /// Whether `t` or a type it names wears `mark`.
+    fn marked(t: SyntaxType, mark: string, depth: int = 0) -> bool {
+        depth <= MARK_DEPTH &&
+            (self.declared.type_marked(t, mark) ||
+                t.args().any((a) -> self.marked(a, mark, depth + 1)))
+    }
+}
+
+impl AvraTellable {
+    /// Whether `tell` says yes of each field of the record type `t`, by its type and its layout.
+    fn fields_tell(t: SyntaxType, tell: fn(SyntaxType, Layout) -> bool) -> bool {
+        let fields? = record_fields(self.laying, t) else { return false }
+        [i for i in 0..fields.names.length].all(
+            (i) -> {
+                let l? = avra_field_layout(fields.members[i], fields.owner, self.laying) else { return false }
+                tell(fields.type_at(i) ?? fields.members[i], l)
+            },
+        )
+    }
+
+    /// Whether a value's shape is honest to hash: no mark's word and no box without one is inside it.
+    fn shape_tells(t: SyntaxType, l: Layout, depth: int) -> bool {
+        if depth > DEPTH || self.declared.type_marked(t, TOLD) || self.marked(t, IDENTITY) { return false }
+        let opened = self.laying.opened(t)
+        if opened != null { return self.shape_tells(opened!, l, depth + 1) }
+        if t.nullable() { return self.shape_tells(t.args().first() ?? t, inside(l), depth + 1) }
+        match l {
+            .Word or .Truth or .Real or .Boxed(.Text) or .Boxed(.Bytes) -> true,
+            .Boxed(.List) -> {
+                let el? = t.args().first() else { return false }
+                let ll? = avra_layout(el, self.laying) else { return false }
+                self.shape_tells(el, ll, depth + 1)
+            },
+            .Boxed(.Record) -> self.fields_tell(t, (ft, fl) -> self.shape_tells(ft, fl, depth + 1)),
+            .Maybe(inner) -> tells_laid(inner, depth + 1),
+            .Boxed(_) or .Bare or .Void or .Fields(_) or .Tagged(_) -> false,
+        }
+    }
+}
+
+/// The layout of what a nullable laid out `l` holds.
+fn inside(l: Layout) -> Layout { match l { .Maybe(x) -> x, rest -> l } }
+
+/// Whether a value laid out `l` is told apart by its layout alone.
+fn tells_laid(l: Layout, depth: int) -> bool {
+    if depth > DEPTH { return false }
+    match l {
+        .Word or .Truth or .Real or .Boxed(.Text) or .Boxed(.Bytes) or .Boxed(.Cell) -> true,
+        .Maybe(inner) -> tells_laid(inner, depth + 1),
+        .Fields(fs) -> fs.all((p) -> tells_laid(p, depth + 1)),
+        .Boxed(_) or .Bare or .Void or .Tagged(_) -> false,
+    }
+}

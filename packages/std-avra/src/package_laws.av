@@ -1,6 +1,6 @@
 //! THE LAWS OF A PACKAGE, beside what typing says of its definitions: what its files break read together, what one file
-//! breaks read among them, and what its manifest breaks. A law is a fn in its feature's own directory marked `@package_law`,
-//! `@file_law` or `@manifest_law`; no list names one. What a package breaks is one question, the same for every reader:
+//! breaks read among them, what its manifest breaks, and what a definition breaks by what its calls reach. A law is a fn in
+//! its feature's own directory marked `@package_law`, `@file_law`, `@manifest_law` or `@reach_law`; no list names one. What a package breaks is one question, the same for every reader:
 //! `check` says all of it, and a build says what its program reaches of it (beside.av), so neither can hold a law the
 //! other does not. Both judge the declarations of their own package: a law a library breaks is said by the library's own check,
 //! and by a program only where a definition it lowers reads what breaks it.
@@ -11,12 +11,17 @@
 //! no answer of a law asks nothing of the package again.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
-use @std.meta.{Named}
+use @std.meta.{Annotation, Named}
+use @std.syntax.{SyntaxKind, SyntaxKindSet, kind_set}
 use declarations.{AvraRefusal}
 use imports.{said_of}
+use laws.{rules_marked}
+use features.ctxs.parks.{AvraPackage as ParksPackage}
 use items.{AvraSaid, AvraSourceFile}
-use package.{AvraPackage}
+use package.{AvraDefiner, AvraPackage, AvraPlacedSaid, moved_said}
 use placement.{feature_rule}
+use types.{AvraFileRead}
+use verbs.{AvraPackage as VerbsPackage}
 
 /// Marks a fn as a law a package is held to whole.
 @feature_rule
@@ -31,6 +36,12 @@ export fn file_law(_f: Named) {}
 @feature_rule
 export fn manifest_law(_f: Named) {}
 
+/// Marks a fn as a law a definition is held to by what its calls reach, through any fn they call: read of its typed tree and
+/// its call sites, never of what it lowers to, so a check says it as a build does. It is asked only of a definition holding a
+/// node of one of the grammar rules `rules`; of every one where it names none.
+@feature_rule
+export fn reach_law(_f: Named, .._rules: List<SyntaxKind>) {}
+
 /// What a package breaks: each law an item of its files breaks, and each its manifest does.
 @Encoded
 export type AvraPackageSaid = { items: List<AvraRefusal>, manifest: List<AvraSaid> }
@@ -44,13 +55,59 @@ type AvraFileLaw = { name: string, broken: fn(AvraPackage, AvraSourceFile) -> Li
 /// A law of a manifest: what it says of a package's.
 type AvraManifestLaw = { name: string, broken: fn(AvraPackage) -> List<AvraSaid> }
 
+/// A definition as a law of what it reaches reads it: the item texts of the file `file` it is made of, typed, and at `at` its
+/// nodes of the rules the law is about.
+export type AvraReaching = { file: AvraSourceFile, texts: List<string>, read: AvraFileRead, at: List<int> }
+
+/// A law of what a definition reaches: its mark, naming the rules it is about, and what it says of one.
+type AvraReachLaw = { mark: Annotation, broken: fn(AvraPackage, AvraReaching) -> List<AvraSaid> }
+
 collect package_laws: List<AvraPackageLaw> = @package_law in closure as AvraPackageLaw { name: it.name, broken: it } by it.module, it.name
 
 collect file_laws: List<AvraFileLaw> = @file_law in closure as AvraFileLaw { name: it.name, broken: it } by it.module, it.name
 
 collect manifest_laws: List<AvraManifestLaw> = @manifest_law in closure as AvraManifestLaw { name: it.name, broken: it } by it.module, it.name
 
+collect reach_laws: List<AvraReachLaw> = @reach_law in closure as AvraReachLaw { mark: it.mark, broken: it } by it.module, it.name
+
+/// The rules each law of a reach is about, in the laws' order: settled once a run.
+once fn reach_rules() -> List<List<SyntaxKind>> { reach_laws.map((l) -> rules_marked(l.mark)) }
+
+/// Every rule one of them is about: settled once a run.
+once fn reach_kinds() -> SyntaxKindSet { kind_set(reach_rules().flatten()) }
+
 export impl AvraPackage {
+    /// Each law a definition of the file `file` breaks by what its calls reach, said where it stands.
+    fn broken_in(file: AvraSourceFile) -> List<AvraSaid> { self.typing_said(file).astray }
+
+    /// Each law the definition `d` breaks by what its calls reach, said where it stands.
+    fn definition_broken(d: AvraDefiner) -> List<AvraSaid> {
+        let own = self.definition(d)
+        self.definition_typed(d.file, own.texts).astray.map((s) -> moved_said(s, own))
+    }
+
+    /// Whether the definition `d` breaks a law by what its calls reach: read of its texts alone, so an edit beside it asks
+    /// nothing again.
+    fn breaks_by_reach(d: AvraDefiner) -> bool { !self.definition_typed(d.file, self.definition_texts(d)).astray.is_empty() }
+
+    /// Each law the source of the program whose entry is `entry` breaks by what its calls reach.
+    fn own_broken(entry: AvraSourceFile) -> List<AvraPlacedSaid> { [self.placed_said(f, s) for f in self.own_sources(entry) for s in self.broken_in(f)] }
+
+    /// Each law the definition made of the item texts `texts` of the file `file` breaks by what its calls reach.
+    fn reaches_astray(file: AvraSourceFile, texts: List<string>) -> List<AvraSaid> {
+        let read = self.typed_file(file, texts)
+        let tree = read.meant.tree
+        let held = tree.marked(reach_kinds())
+        [s for i, l in reach_laws for rules in [reach_rules()[i]] for at in [held.filter((e) -> rules.contains(tree.rule_of(e)!))] if rules.is_empty() || !at.is_empty() for s in l.broken(self, AvraReaching { file: file, texts: texts, read: read, at: at })]
+    }
+
+    /// Those of the calls at `calls`, by node, of the definition made of the item texts `texts` of the file `file` whose callee may
+    /// reach past what its types say it writes.
+    fn reaching_out(file: AvraSourceFile, texts: List<string>, calls: List<int>) -> List<int> {
+        let sites = self.resolution(file, texts, null).sites
+        calls.filter((n) -> self.callee_reaches_out(sites.find(it.node == n)?.resolved?.reaches()))
+    }
+
     /// Every law this package breaks as its files declare it, read by a program or not, and as its manifest says it.
     @question
     fn package_said() -> AvraPackageSaid {

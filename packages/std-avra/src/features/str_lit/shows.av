@@ -5,9 +5,15 @@
 //!
 //! COST: a hole the language shows asks nothing more. One of another type is one impl looked up, and one call.
 use @std.ir.{BoxKind, Ins, Layout, Reg}
-use @std.syntax.{SyntaxType, SyntaxUnfit, head_named, made_type}
+use @std.syntax.{SyntaxType, SyntaxUnfit, head_named, made_type, void_type}
+use answered.{nothing}
 use calls.{AvraCallSite}
-use features.str_lit.voices.{HOLE_UNSHOWN, HOLE_UNSHOWN_PARAM, HOLE_UNSHOWN_SHAPE}
+use features.str_lit.voices.{
+    HOLE_UNSHOWN,
+    HOLE_UNSHOWN_NOTHING,
+    HOLE_UNSHOWN_PARAM,
+    HOLE_UNSHOWN_SHAPE,
+}
 use impl_lookup.{AvraLayers as ImplLayers}
 use items.{AvraVoice}
 use layouts.{SHOWN, appended_by}
@@ -29,6 +35,7 @@ export impl AvraLayers {
     /// Whether a hole of the type `t` shows nothing: the language shows it by no row, and `t` is known to have no `Show`. A
     /// type parameter is known by its bounds, though the file reaches no declaration of the trait.
     fn lacks_show(t: SyntaxType) -> bool {
+        if t == void_type() { return true }
         let h? = t.head() else { return false }
         if t.nullable() || SHOWN.contains(self.laying().seen(t).head()?.plain() ?? "") { return false }
         match h {
@@ -37,6 +44,19 @@ export impl AvraLayers {
             ),
             rest -> self.implemented(t, SHOW) == false,
         }
+    }
+
+    /// Why a hole of the type `t`, said as `shown`, shows nothing: the remedy its type takes.
+    fn unshown(t: SyntaxType, shown: string) -> AvraVoice {
+        let head = t.head()
+        let row = when {
+            nothing(t) -> HOLE_UNSHOWN_NOTHING
+            head == null -> HOLE_UNSHOWN_SHAPE
+            self.any(head!, it.bounded != null || it.parameter) -> HOLE_UNSHOWN_PARAM
+            head!.home().is_empty() -> HOLE_UNSHOWN_SHAPE
+            _ -> HOLE_UNSHOWN
+        }
+        row.said({"type": shown})
     }
 }
 
@@ -52,17 +72,8 @@ export impl AvraTypedFile {
         )
     }
 
-    /// Why the hole at `at`, of a type said as `shown`, shows nothing: the remedy its type takes.
-    fn unshown(at: int, shown: string) -> AvraVoice {
-        let head = self.typed.type_at(at).head()
-        let row = when {
-            head == null -> HOLE_UNSHOWN_SHAPE
-            self.seen.any(head!, it.bounded != null || it.parameter) -> HOLE_UNSHOWN_PARAM
-            head!.home().is_empty() -> HOLE_UNSHOWN_SHAPE
-            _ -> HOLE_UNSHOWN
-        }
-        row.said({"type": shown})
-    }
+    /// Why the hole at `at`, of a type said as `shown`, shows nothing.
+    fn unshown(at: int, shown: string) -> AvraVoice { self.seen.unshown(self.typed.type_at(at), shown) }
 }
 
 export impl AvraLowering {
@@ -105,10 +116,8 @@ export impl AvraLowering {
         let rows = [appended_by(self.held_layout(v!)) for v in values]
         let unshown_at = rows.index_of(null)
         if unshown_at >= 0 {
-            return self.refuse(
-                holes[unshown_at],
-                HOLE_UNSHOWN.said({"type": avra_shown(self.type_of(holes[unshown_at]))}),
-            )
+            let t = self.type_of(holes[unshown_at])
+            return self.refuse(holes[unshown_at], self.declared.unshown(t, avra_shown(t)))
         }
         if values.length == 1 &&
             pieces.all(it.is_empty()) &&

@@ -1,13 +1,19 @@
 // The one-writer lock on an append-mode file: who holds it, who is
 // refused, and when it ends.
 use @std.test.{case_dir, must}
-use @std.io.{AppendFile, IoError, opened_for_append}
+use @std.io.{AppendFile, IoError, opened_for_append, this_process}
+
+/// How many locks the runtime counts this process to hold.
+extern fn avra_locks_held() -> i32
 
 /// A path in the folder of its case, nothing standing at it.
 fn fresh_lock(name: string) -> string { "${case_dir()}/${name}" }
 
 fn opened(path: string) -> AppendFile {
-    match opened_for_append(path) { .Ok(f) -> f, .Err(e) -> AppendFile { path: path, fd: -1 } }
+    match opened_for_append(path) {
+        .Ok(f) -> f,
+        .Err(e) -> AppendFile { path: path, fd: -1, holder: Cell.new(0) },
+    }
 }
 
 fn held(f: AppendFile) -> string {
@@ -65,6 +71,48 @@ spec "std/io lock" {
             must(a.closed())
             must(b.closed())
             got == "true true"
+        }
+    }
+    given "what the runtime counts" {
+        then "a lock taken twice by one open file counts once, and is over at one close" {
+            let before = avra_locks_held()
+            let f = opened(fresh_lock("counted"))
+            let took = "${held(f)} ${held(f)}"
+            let during = avra_locks_held() - before
+            must(f.closed())
+            "${took} ${during} ${avra_locks_held() - before}" == "true true 1 0"
+        }
+        then "two locks count twice, and each close ends its own" {
+            let before = avra_locks_held()
+            let a = opened(fresh_lock("first"))
+            let b = opened(fresh_lock("second"))
+            let took = "${held(a)} ${held(b)}"
+            must(a.closed())
+            let after_one = avra_locks_held() - before
+            must(b.closed())
+            "${took} ${after_one} ${avra_locks_held() - before}" == "true true 1 0"
+        }
+        then "a lock refused is none" {
+            let before = avra_locks_held()
+            let p = fresh_lock("refused")
+            let a = opened(p)
+            let b = opened(p)
+            let took = "${held(a)} ${held(b)}"
+            must(b.closed())
+            let after_refused = avra_locks_held() - before
+            must(a.closed())
+            "${took} ${after_refused} ${avra_locks_held() - before}" == "true false 1 0"
+        }
+        then "a close by a process that did not take the lock ends none" {
+            let before = avra_locks_held()
+            let p = fresh_lock("forked")
+            let f = opened(p)
+            let other = opened(p)
+            let took = held(f)
+            must((other with { holder: Cell.new(this_process() + 1) }).closed())
+            let kept = avra_locks_held() - before
+            must(f.closed())
+            "${took} ${kept} ${avra_locks_held() - before}" == "true 1 0"
         }
     }
     given "a closed descriptor" {

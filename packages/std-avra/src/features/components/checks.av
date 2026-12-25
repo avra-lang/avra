@@ -1,32 +1,51 @@
-//! COMPONENTS' TYPING LAWS: an instance's head is written before its block, never set in it by name; a value is shown over a
-//! place, or the place is handed, never both; each child a block writes has a list to stand in; a repeated instance that
-//! keeps state wears a key; and a component's parts read its inputs through the instance.
-use @std.syntax.{NO_KIND, SyntaxHead, SyntaxTree}
+//! COMPONENTS' TYPING LAWS: an instance's head is written once, before its block, never set in it by name; a value is shown
+//! over a place, or the place is handed, never both; each child a block writes has a list to stand in; a block written as a fn
+//! is the body of its record's one fn field; a repeated instance that keeps state wears a key, and a row's key is of the type
+//! its rows are keyed by; a default reads the fields before its own; and a component's parts read its inputs through the
+//! instance.
+//!
+//! COST: one read of its owner's fields a block written as a fn, and a keyed instance; one walk of a default; one read of what
+//! a component's names resolve to.
+use @std.engine.marks.{whole}
+use @std.syntax.{NO_KIND, SyntaxHead, SyntaxTree, SyntaxType}
 use avra.{
+    AvraCmember,
     AvraComp,
     AvraComponent_,
+    AvraField,
     AvraFor_,
+    AvraKeyed,
+    AvraParam,
     AvraRecord,
     AvraSettings,
+    AvraType_,
+    parse_avra_rule_id_cmember,
     parse_avra_rule_id_comp,
     parse_avra_rule_id_component_,
+    parse_avra_rule_id_field,
     parse_avra_rule_id_for_,
     parse_avra_rule_id_instance,
     parse_avra_rule_id_keyed,
     parse_avra_rule_id_list,
     parse_avra_rule_id_led,
     parse_avra_rule_id_led_headed,
+    parse_avra_rule_id_param,
     parse_avra_rule_id_record,
     parse_avra_rule_id_settings,
     parse_avra_rule_id_targs,
     parse_avra_rule_id_typed_headed,
     parse_avra_rule_id_titled,
+    parse_avra_rule_id_type_,
 }
 use features.components.children.{body_fault}
+use features.components.default_reads.{instance_reads}
 use features.components.types.{AvraLayers as ComponentLayers}
 use features.components.voices.{
+    default_reads_later,
     head_named_setting,
+    head_twice,
     input_read_bare,
+    key_mistyped,
     row_unkeyed,
     shown_over_place,
     unplaced_child,
@@ -34,13 +53,14 @@ use features.components.voices.{
 use fields_given.{AvraTypedFile as GivenFile, KEY_FIELD, MAKERS, record_judged, written_as_fn}
 use feature.{CLOSES_ROLE}
 use items.{avra_shown}
-use lowers.{played, pronoun_of}
+use lowers.{enclosing, played, pronoun_of}
 use laws.{AvraFault, AvraTelling, law}
 use standing.{AvraTypedFile as StandingFile}
-use types.{AvraTypedFile}
+use spelling.{avra_shown_beside}
+use types.{AvraLayers, AvraTypedFile, avra_lifts}
 use readings.{AVRA_LOWERING}
 
-/// The block at `e` of `t`, which sets by name the head its instance would write before it.
+/// The block at `e` of `t`, which sets by name the head its instance would write before it, or has written.
 @law(parse_avra_rule_id_settings, parse_avra_rule_id_record)
 fn sets_head(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let owner? = t.typed.type_at(e).head() else { return [] }
@@ -52,8 +72,8 @@ fn sets_head(t: AvraTypedFile, e: int) -> List<AvraFault> {
         .init()
         .find((i) -> i.expr() != null && t.seats_head(owner, i.word()?.written()))
     let value? = set?.expr() ?? filled?.expr() else { return [] }
-    if headed(tree, e) { return [] }
     let seat = set?.word()?.written() ?? filled?.word()?.written() ?? ""
+    if headed(tree, e) { return [AvraFault { at: tree.around(e)!, voice: head_twice(seat) }] }
     [
         AvraFault {
             at: set?.at ?? filled?.at ?? value.at,
@@ -185,4 +205,100 @@ type AvraSetting = { word: string, value: int? }
 fn seat_read_bare(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let seats = [b!.at for p in AvraComponent_ { tree: t.meant.tree, at: e }.param() for b in [p.bound()] if b != null]
     [AvraFault { at: r.reference.at, voice: input_read_bare(r.reference.name) } for r in t.resolved if !r.implicit && seats.contains(r.definition)]
+}
+
+/// The keyed instance at `e` of `t`, whose element's field is not of the type its rows are keyed by.
+@law(parse_avra_rule_id_keyed)
+fn key_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let k = AvraKeyed { tree: t.meant.tree, at: e }
+    let field? = k.field() else { return [] }
+    let bound? = k.bound() else { return [] }
+    let row? = k.stmt().last() else { return [] }
+    let of = t.typed.type_at(row.at)
+    let got? = t.field_type(t.typed.type_at(bound.at), field) else { return [] }
+    let want? = t.field_type(of, KEY_FIELD) else { return [] }
+    let read = t.seen.laying().seen(want)
+    let held = if read.nullable() { read.args().first() ?? want } else { want }
+    let one = if got.nullable() { got.args().first() ?? got } else { got }
+    if got == held ||
+        got == want ||
+        got.refused() ||
+        want.refused() ||
+        t.seen.lifted_into(one, held) { return [] }
+    let at = k
+        .tree
+        .children(e)
+        .filter((c) -> k.tree.rule_of(c) == null && k.tree.text_of(c) == field)
+        .last() ?? e
+    [
+        AvraFault {
+            at: at,
+            voice: key_mistyped(
+                field,
+                avra_shown_beside(got, held),
+                avra_shown(of),
+                avra_shown_beside(held, got),
+            ),
+        },
+    ]
+}
+
+impl AvraLayers {
+    /// Whether a value of `t` fills a seat of `into` by one of the language's lifts whose relation holds of it, or may.
+    fn lifted_into(t: SyntaxType, into: SyntaxType) -> bool {
+        avra_lifts().any(
+            (l) -> l.into.head() == into.head() &&
+                l.holds != "" &&
+                (self.related_as(l.holds, t, into) ?? true),
+        )
+    }
+}
+
+impl AvraTypedFile {
+    /// The type of the field `name` a value of the record `owner` holds; none where it holds none.
+    fn field_type(owner: SyntaxType, name: string) -> SyntaxType? {
+        let head? = owner.head() else { return null }
+        self.seen.field_of(head, name)?.scheme?.ty?.args()?.get(1)?.filled(owner.args())
+    }
+}
+
+/// The default of the field at `e` of `t`, reading by `self` a field no value stands in yet: its own, or one after it.
+@law(parse_avra_rule_id_field, parse_avra_rule_id_cmember, parse_avra_rule_id_param)
+@whole("which of two fields comes first is read among them all")
+fn default_reads_ahead(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let f? = field_written(tree, e) else { return [] }
+    let reads = instance_reads(tree, f.default)
+    if reads.is_empty() { return [] }
+    let owner? = enclosing(tree, e).find_map((n) -> declared_word(tree, n)) else { return [] }
+    let head = (t.head)(owner)
+    let names = (t.seen.laying().fields_of(head) ?? []).map(it.name)
+    let own = names.index_of(f.name)
+    if own < 0 ||
+        t.seen.seeds_at_need(head) &&
+            t.seen.members_of(head, f.name).any((m) -> m.stated && !m.seated && !m.prop) { return [] }
+    [AvraFault { at: r.at, voice: default_reads_later(f.name, r.name) } for r in reads if names.index_of(r.name) >= own]
+}
+
+/// A field a declaration writes with a default: its name, and the node of its default.
+type AvraDefaultedField = { name: string, default: int }
+
+/// The field the node `e` of `t` writes with a default; none for any other.
+fn field_written(t: SyntaxTree, e: int) -> AvraDefaultedField? {
+    let name = AvraField { tree: t, at: e }.word()?.written() ?? AvraCmember { tree: t, at: e }
+        .word()?.written() ?? AvraParam { tree: t, at: e }.bound()?.written()
+    let given = AvraField { tree: t, at: e }.expr()?.at ?? AvraCmember { tree: t, at: e }.expr()?.at ?? AvraParam {
+        tree: t,
+        at: e,
+    }.expr()?.at
+    if name == null || given == null { null } else { AvraDefaultedField { name: name!, default: given! } }
+}
+
+/// The name the declaration of a record at `n` of `t` writes; none for any other node.
+fn declared_word(t: SyntaxTree, n: int) -> string? {
+    match t.rule_of(n) ?? NO_KIND {
+        parse_avra_rule_id_component_ -> AvraComponent_ { tree: t, at: n }.word()?.written()
+        parse_avra_rule_id_type_ -> AvraType_ { tree: t, at: n }.ident()?.written()
+        _ -> null
+    }
 }

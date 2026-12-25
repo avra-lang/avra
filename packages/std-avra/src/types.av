@@ -45,6 +45,7 @@ use features.loops.voices.{unwalked}
 use features.members.checks.{absences_said}
 use features.declarations.twice.{declared_twice}
 use features.generics.binders.{AvraBinders, binders_in, own_bounds}
+use features.generics.calls.{AvraTypedFile as GenericFile}
 use features.dyn.types.{IMPL, impl_relation}
 use features.keys.types.{KEYED, key_lift, key_relation}
 use features.refs.types.{NAMES, names_relation}
@@ -120,12 +121,12 @@ use features.select.voices.{SELECT_UNWAITED}
 use layouts.{
     AvraLaidReads,
     DYN_HEAD,
+    memberless_heads,
     MARKS,
     SHOWN,
     WALKABLE,
     WIDTHS,
     avra_payloads,
-    heads_alone,
     avra_spread_of,
 }
 use readings.{AVRA_LOWERING, AVRA_TYPING}
@@ -220,17 +221,15 @@ export once fn avra_lifts() -> List<SyntaxLift> {
     ]
 }
 
-/// Each place in `text` two types met that cannot be one, what other files declare `layers`, the nearest first, each type name
-/// spelled as `placed` says where the file stands in a package — its sugars read
-/// as what they stand for, each clash said where the writer wrote it: a name the
-/// file declares read as its own declaration, any other as the first layer gives it; each type name as the file's own
-/// declarations, then each layer, say it
-/// stands — an alias for what it is, a named type for its shape where it is read, a type's members by name.
+/// Each mistake typing finds in `text`, said where the writer wrote it, its sugars read as what they stand for: each name read
+/// as the file's own declaration, any other as the first of `layers` gives it, nearest first, and each type name spelled as
+/// `placed` says where the file stands in a package — an alias for what it is, a named type for its shape where it is read,
+/// a type's members by name.
 export fn mistyped_in(
     text: string,
     layers: List<AvraDeclaredTypes> = [],
     placed: AvraSurface? = null,
-) -> List<AvraSaid> { typed_in(text, layers, placed).mistyped() }
+) -> List<AvraSaid> { typed_in(text, layers, placed).settled().said }
 
 /// What a package's files declare of types: each name's signature, each alias's expansion, each named type's shape,
 /// each type's members — the first of a name where two files declare one — each spelled in names any file reads, never
@@ -681,11 +680,11 @@ impl AvraLayers {
         ]
     }
 
-    /// The members named `n` the type `t` has: those a layer declares for it, else those its bounds give, else those
-    /// every enum whose variants carry nothing has.
+    /// The members named `n` the type `t` has: those a layer declares for it, and beside a method the property every
+    /// enum whose variants carry nothing has; else those its bounds give; else those every such enum has.
     fn members_of(t: SyntaxHead, n: string) -> List<AvraTypeMember> {
         let declared = self.declared_named(t, n)
-        if !declared.is_empty() { return declared }
+        if !declared.is_empty() { return if declared.any(it.property) { declared } else { declared.concat(self.listed_members(t, n).filter(it.property)) } }
         let bound = self.bound_members(t, n)
         if !bound.is_empty() { return bound }
         let spread = self.spread_members(t, n, [])
@@ -1071,9 +1070,9 @@ export fn directory_of(path: string) -> string {
     parts.take(parts.length - 1).join("/")
 }
 
-/// The layer the prelude's verbs make: the language's own types, each with every member it has.
-export fn prelude_layer(verbs: AvraTypeMembers) -> AvraDeclaredTypes {
-    AvraDeclaredTypes { members: verbs, whole: verbs.keys().concat(heads_alone()), owned: named_as_values(verbs) }
+/// The layer the prelude's verbs make, each type with every member it has: where `verbs` are `all` it writes, a verbless type too.
+export fn prelude_layer(verbs: AvraTypeMembers, all: bool = false) -> AvraDeclaredTypes {
+    AvraDeclaredTypes { members: verbs, whole: verbs.keys().concat(memberless_heads(all)), owned: named_as_values(verbs) }
 }
 
 /// The mark a prelude verb of a language-owned enum carries where it is one of its variants, in tag order.
@@ -1518,10 +1517,9 @@ export fn typed_meant(
     typed_under(t, meant, own, own.over(layers), surface.head, binders, surface.home)
 }
 
-/// The tree `t`, whose sugars rewritten are `meant`, typed under the declared types `seen`, nearest first — the file's
-/// own `own` among them — each name it writes read as the head `head` gives it, asked one name at a time, a type
-/// parameter as `binders` binds it where it is written; `home` where the file stands. Typed once more where a `catch` leaves
-/// a failure to a fn whose own is worked out, which then fails with it.
+/// The tree `t`, its sugars rewritten as `meant`, typed under `seen`, nearest first, the file's `own` among them: a name is
+/// read as the head `head` gives it, a type parameter as `binders` binds it, and the file stands at `home`. Typed once more
+/// where a `catch` leaves a failure to a fn whose own is worked out; with `before`, its answer, nothing is solved.
 export fn typed_under(
     t: SyntaxTree,
     meant: SyntaxMeant,
@@ -1530,13 +1528,14 @@ export fn typed_under(
     head: fn(string) -> SyntaxHead,
     binders: AvraBinders = AvraBinders {},
     home: AvraHome? = null,
+    before: SyntaxTyped? = null,
 ) -> AvraTypedFile {
     let signed = (name: string) -> seen.signature(head(name))
     let found = avra_resolved(meant.tree)
     let typed = (taking: Map<int, SyntaxType>) -> AvraTypedFile {
         source: t,
         meant: meant,
-        typed: meant.tree.typed_with(
+        typed: before ?? meant.tree.typed_with(
             AVRA_SCOPING,
             AVRA_TYPING,
             (n) -> signed(n)?.ty,
@@ -1644,12 +1643,11 @@ export type AvraTypes = {
     warned: List<AvraSaid> = [],
     /// What its package has yet to judge: nothing of a file refused.
     owed: List<AvraOwed> = [],
+    /// Each call that fills a generic's parameter with a type holding one its own body binds: nothing of a file refused.
+    widens: List<int> = [],
 }
 
 impl AvraTypedFile {
-    /// What typing says of this file: what solving it found that cannot be, and each law a feature holds it to.
-    fn mistyped() -> List<AvraSaid> { self.told(self.unsolved(), self.broken(avra_laws())) }
-
     /// What solving this file found that cannot be: each place two types met that cannot be one, a type lacks a member read
     /// of it or a field written in it, a function of types refused its argument, a relation its two, a read fits more than
     /// one member, and an empty value nothing gives a type.
@@ -1692,6 +1690,7 @@ impl AvraTypedFile {
             offered: [self.typed.offered.contains(e) for e in 0..count],
             warned: if said.is_empty() { self.warned(avra_warnings()) } else { [] },
             owed: if said.is_empty() { self.owed(faults) } else { [] },
+            widens: if said.is_empty() { self.widening() } else { [] },
         }
     }
 

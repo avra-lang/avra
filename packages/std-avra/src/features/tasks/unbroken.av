@@ -4,17 +4,18 @@
 //!
 //! COST: nothing of a definition that marks none; else one pass over its call sites, which lowering reads too, and one read
 //! of each callee's declaration.
-use @std.syntax.{SyntaxSpan, SyntaxTree}
-use @std.engine.marks.{question}
+use @std.syntax.{SyntaxTree}
 use avra.{
     AvraFn_,
     AvraStep,
+    parse_avra_rule_id_annotation,
     parse_avra_rule_id_fn_,
     parse_avra_rule_id_param,
     parse_avra_rule_id_select_,
     parse_avra_rule_id_spawn_,
     parse_avra_rule_id_step,
 }
+use called.{awaits, call_span}
 use calls.{AvraCallSite}
 use features.tasks.voices.{broken_call, broken_default, broken_spawn, broken_value, broken_wait}
 use homes.{PRELUDE}
@@ -22,8 +23,10 @@ use items.{AvraSaid, AvraSourceFile, AvraSymbol, AvraVoice, voiced_at}
 use lowers.{enclosing}
 use names.{AVRA_SCOPING}
 use package.{AvraPackage, callee_waits, defining}
-use types.{AvraFileRead}
-use unheld.{UNBROKEN}
+use package_laws.{AvraReaching, reach_law}
+
+/// The mark of a fn inside which no other task runs.
+const UNBROKEN: string = "unbroken"
 
 export impl AvraPackage {
     /// Each fn, method or static among the definition made of `texts` of `file` that carries the `@unbroken` mark:
@@ -43,18 +46,21 @@ export impl AvraPackage {
             [m.name for m in f.members if m.marks.has(mark)],
         ) if n != ""].distinct()
     }
+}
 
-    /// Each place an `@unbroken` fn of the definition made of the item texts `texts` of the file `file` lets another task
-    /// run.
-    @question
-    fn unbroken_refused(file: AvraSourceFile, texts: List<string>) -> List<AvraSaid> {
-        let marked = self.definition_unbroken_names(file, texts)
+/// Each place an `@unbroken` fn of the definition `d` lets another task run.
+@reach_law(parse_avra_rule_id_annotation)
+fn unbroken_broken(p: AvraPackage, d: AvraReaching) -> List<AvraSaid> { p.unbroken_refused(d) }
+
+impl AvraPackage {
+    /// What `unbroken_broken` says.
+    fn unbroken_refused(d: AvraReaching) -> List<AvraSaid> {
+        let marked = self.definition_unbroken_names(d.file, d.texts)
         if marked.is_empty() { return [] }
-        let read = self.typed_file(file, texts)
-        let tree = read.meant.tree
+        let tree = d.read.meant.tree
         let around = (n: int) -> unbroken_around(tree, n, marked)
-        let own = [voiced_at(call_span(read, e), v!) for e, held in tree.quoted(AVRA_SCOPING) if !held for name in [around(e)] if name != null for v in [node_breaks(name!, tree, e)] if v != null]
-        let called = [voiced_at(call_span(read, s.node), v!) for s in self.resolution(file, texts, null).sites for name in [around(s.node)] if name != null for v in [self.site_breaks(name!, s, tree)] if v != null]
+        let own = [voiced_at(call_span(d.read, e), v!) for e, held in tree.quoted(AVRA_SCOPING) if !held for name in [around(e)] if name != null for v in [node_breaks(name!, tree, e)] if v != null]
+        let called = [voiced_at(call_span(d.read, s.node), v!) for s in self.resolution(d.file, d.texts, null).sites for name in [around(s.node)] if name != null for v in [self.site_breaks(name!, s, tree)] if v != null]
         own.concat(called).distinct()
     }
 
@@ -103,9 +109,6 @@ fn node_breaks(name: string, t: SyntaxTree, e: int) -> AvraVoice? {
     }
 }
 
-/// Whether the step `s` waits for a task: `.await`, or `?.await` where the task may be absent.
-fn awaits(s: AvraStep) -> bool { s.awaited() != null || s.asked() != null && s.named()?.written() == "await" }
-
 /// The fn among `marked` whose body the node `n` of `t` stands in — never its seats, whose defaults their
 /// calls run, nor a task it spawns, which is refused whole.
 fn unbroken_around(t: SyntaxTree, n: int, marked: List<string>) -> string? {
@@ -123,15 +126,6 @@ fn given_at(t: SyntaxTree, n: int) -> int {
     if t.rule_of(n) != parse_avra_rule_id_step { return 0 }
     let s = AvraStep { tree: t, at: n }
     s.argument().length + s.trail().length
-}
-
-/// Where the node `e` stands in the file `f` as written: a step reaching back over what it is a step of.
-fn call_span(f: AvraFileRead, e: int) -> SyntaxSpan? {
-    let t = f.meant.tree
-    let own? = f.source.span_of(f.meant.origins[e]) else { return null }
-    if t.rule_of(e) != parse_avra_rule_id_step { return own }
-    let path? = f.source.span_of(f.meant.origins[t.around(e) ?? e]) else { return own }
-    SyntaxSpan { from: path.from, to: own.to }
 }
 
 /// Whether the expression `e` of `t` calls anything.

@@ -1,0 +1,104 @@
+//! THE BOUNDED CLEANUP: what a deferred body runs waits for nothing, or waits in a `within` that body writes.
+//!
+//! COST: nothing of a definition that defers nothing; else its deferred bodies' call sites, and one question a fn they call.
+use @std.syntax.{SyntaxTree}
+use avra.{
+    AvraDeferral,
+    AvraStep,
+    parse_avra_rule_id_deferral,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_select_,
+    parse_avra_rule_id_step,
+    parse_avra_rule_id_within_,
+}
+use called.{awaits}
+use calls.{AvraCallSite, AvraResolution}
+use feature.{CLOSES_ROLE}
+use features.defers.voices.{defer_unbounded}
+use items.{AvraSaid, AvraSourceFile, voiced_at}
+use lowers.{avra_resolution, enclosing, no_frame_reads, played}
+use package.{AvraPackage, callee_waits}
+use package_laws.{AvraReaching, reach_law}
+use readings.{AVRA_LOWERING}
+use called.{call_span}
+
+/// Each place a deferred body of the definition `d` waits, no `within` around
+/// it there: an `await`, a `select`, or a call that waits. A file's own statements are run once and end the program, so
+/// theirs are not judged.
+@reach_law(parse_avra_rule_id_deferral)
+fn cleanups_unbounded(p: AvraPackage, d: AvraReaching) -> List<AvraSaid> {
+    let t = d.read.meant.tree
+    let own = p.resolution_under(d.file, d.texts, d.at)
+    if !own.refused.is_empty() { return [] }
+    let waits = [AvraWait { at: e, does: w! } for e in 0..t.count() for w in [node_waits(t, e)] if w != null]
+        .concat(
+            [AvraWait { at: s.node, does: "calls `${called_word(t, s.node)}`" } for s in own.sites if deferred_around(t, s.node) != null && p.reaches_wait(s)],
+        )
+    [voiced_at(call_span(d.read, w.at), defer_unbounded(word!, w.does)) for w in waits.distinct_by(it.at) for word in [deferred_around(t, w.at)] if word != null]
+}
+
+impl AvraPackage {
+    /// The call sites under the nodes `under` of the definition made of the item texts `texts` of the file `file`, as `resolution`
+    /// decides them: read by one law of a few nodes, so no question of its own.
+    fn resolution_under(file: AvraSourceFile, texts: List<string>, under: List<int>) -> AvraResolution {
+        let gate = AvraResolution { sites: [], refused: self.typed_items(file, texts).said }
+        avra_resolution(
+            self.lowering_read(file, texts),
+            self.piece_seen(file, texts, null, null, no_frame_reads),
+            null,
+            gate,
+            under,
+        )
+    }
+}
+
+/// A wait: the node that waits, and what it does.
+type AvraWait = { at: int, does: string }
+
+/// What the node `e` of `t` does that waits by what it is; none for any other.
+fn node_waits(t: SyntaxTree, e: int) -> string? {
+    let rule = t.rule_of(e)
+    when {
+        rule == parse_avra_rule_id_select_ -> "waits in a `select`"
+        rule == parse_avra_rule_id_step && awaits(AvraStep { tree: t, at: e }) -> "awaits a task"
+        _ -> null
+    }
+}
+
+impl AvraPackage {
+    /// Whether the call `s` waits: a row it calls does, or a fn it reaches.
+    fn reaches_wait(s: AvraCallSite) -> bool {
+        let c? = s.resolved.reaches() else { return false }
+        callee_waits(c) || c.bodies().any((f) -> self.waits(f))
+    }
+}
+
+/// The word of the deferral whose body the node `e` of `t` runs in, in a fn; none where it stands in none, in a `within` or in
+/// a closure that body only makes.
+fn deferred_around(t: SyntaxTree, e: int) -> string? {
+    let l = AVRA_LOWERING
+    let around = enclosing(t, e)
+    for i, n in around {
+        if t.rule_of(n) == parse_avra_rule_id_within_ || played(t, l, n, CLOSES_ROLE) { return null }
+        let word = deferring(t, n)
+        if word != null { return if around.drop(i).any((f) -> t.rule_of(f) == parse_avra_rule_id_fn_) { word } else { null } }
+    }
+    null
+}
+
+/// The word the node `e` of `t` defers a body by; none where it defers none.
+fn deferring(t: SyntaxTree, e: int) -> string? {
+    if t.rule_of(e) != parse_avra_rule_id_deferral { return null }
+    if AvraDeferral { tree: t, at: e }.failing() == null { "defer" } else { "errdefer" }
+}
+
+/// What the call at `e` of `t` calls, as it is written.
+fn called_word(t: SyntaxTree, e: int) -> string {
+    let run = t.nodes_in(t.around(e) ?? e)
+    let i = run.index_of(e)
+    if t.rule_of(e) != parse_avra_rule_id_step ||
+        AvraStep { tree: t, at: e }.called() == null ||
+        i < 1 { return t.text_of(e) }
+    let before = t.text_of(run[i - 1])
+    if before.starts_with(".") { before.substring(1, before.length) } else { before }
+}

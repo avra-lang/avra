@@ -12,9 +12,17 @@ use avra.{
     parse_avra_rule_id_postfix,
 }
 use items.{AvraSurface, AvraTypeMember, AvraVoice, LISTED}
-use layouts.{DYN_HEAD, avra_answer, avra_payloads, avra_spread_of, avra_unmarked, avra_walked}
+use layouts.{
+    DYN_HEAD,
+    avra_answer,
+    avra_payloads,
+    avra_spread_of,
+    avra_unmarked,
+    avra_walked,
+    union_members,
+}
 use package.{AvraPackage}
-use types.{AvraLayers, SHAPE_READ}
+use types.{AvraLayers, SHAPE_READ, VARIANT_MARK}
 
 /// The surface `s` as a layer of types reads it: once every generator its file asks ran, its items declare what they spell
 /// and what its companions do, which the layer reads beside it, so none of them may yet declare more.
@@ -43,7 +51,7 @@ export impl AvraLayers {
     /// The names of the members a read of the type `t` may reach where these layers stand: off the type's own name, where
     /// `off_name`, an enum's variants and the statics; off a value, its fields and its methods, the methods first where
     /// the read is `called` — then those of the shape a named type stands over, none of the named types `beneath` again.
-    /// A `dyn` is read by its trait's, a union by its members'.
+    /// A `dyn` is read by its trait's; a union by its members' names off its name, and by all they name off a value.
     @whole("a refusal lists every member it could have named")
     fn open_names(
         t: SyntaxType,
@@ -51,15 +59,16 @@ export impl AvraLayers {
         called: bool = false,
         beneath: List<SyntaxHead> = [],
     ) -> List<string> {
+        if t.head() == UNION {
+            return union_members(t)
+                .flat_map(
+                    (m) -> if off_name { [h!.name() for h in [m.head()] if h != null] } else { self.open_names(m, called: called) },
+                )
+                .distinct()
+        }
         let read_as = if t.head() == DYN_HEAD { t.args().first() ?? t } else { t }
         let head? = read_as.head() else { return [] }
         if beneath.contains(head) { return [] }
-        if head == UNION {
-            return read_as
-                .args()
-                .flat_map((m) -> self.open_names(m, off_name, called, beneath))
-                .distinct()
-        }
         let variants = self.variant_names(head)
         let all = self.every_member(head).filter(received(it, t))
         if off_name { return variants.concat([m.name for m in all if m.on_type]).distinct() }
@@ -101,10 +110,23 @@ export impl AvraLayers {
         [m for h in of for named in self.memberships(h) for _n, ms in named for m in ms]
     }
 
-    /// The names of the variants of the type `t`, in order; none where it is no enum.
+    /// Whether the declaration of `t` wears `mark`, one the language reads of a type.
+    fn type_marked(t: SyntaxType, mark: string) -> bool {
+        let head? = t.head() else { return false }
+        self.any(head, it.type_marks.has(mark))
+    }
+
+    /// The variants of the language's own type `head`, each the fn the prelude marks one, in the order it declares them.
+    @whole("the variants of an enum are all of them")
+    fn variants_marked(head: SyntaxHead) -> List<AvraTypeMember> {
+        [m for by in self.memberships(head) for _n, ms in by for m in ms.filter(it.marks.has(VARIANT_MARK)).take(1)]
+    }
+
+    /// The names of the variants of the type `t`, in order, the language's own enums' as the prelude marks them; none where it is
+    /// no enum.
     @whole("a refusal lists every variant it could have named")
     fn variant_names(t: SyntaxHead) -> List<string> {
-        let laid? = self.laid(t) else { return [] }
+        let laid? = self.laid(t) else { return self.variants_marked(t).map(it.name) }
         match laid { .Enum(_, _, names) -> names, .Record(_, _, _, _, _) -> [] }
     }
 
@@ -147,15 +169,14 @@ fn received(m: AvraTypeMember, t: SyntaxType) -> bool {
     receiver.head() != t.head() || receiver.args().is_empty() || receiver.meets(t)
 }
 
-/// Whether the node `at` of `tree` names a field to fill — a record literal's init, a setting, the last step of an
-/// assignment's place — so a field it names that is absent is refused as the field it would fill.
+/// Whether the node `at` of `tree` names a field to fill — a record literal's init, a setting — so a field it names that is
+/// absent is refused as the field it would fill.
 export fn names_a_field(tree: SyntaxTree, at: int) -> bool {
-    [parse_avra_rule_id_init, parse_avra_rule_id_member].any((r) -> tree.rule_of(at) == r) ||
-        written_step(tree, at)
+    [parse_avra_rule_id_init, parse_avra_rule_id_member].any((r) -> tree.rule_of(at) == r)
 }
 
 /// Whether the node `at` of `tree` is the last step of the place an assignment writes: the field it fills.
-fn written_step(tree: SyntaxTree, at: int) -> bool {
+export fn written_step(tree: SyntaxTree, at: int) -> bool {
     let path? = tree.around(at) else { return false }
     if tree.rule_of(path) != parse_avra_rule_id_postfix || tree.nodes_in(path).last() != at { return false }
     mut place = path

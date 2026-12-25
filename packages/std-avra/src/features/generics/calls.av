@@ -1,0 +1,120 @@
+//! THE GENERICS A BODY CALLS, as typing reads them: each by its symbol, beside what the call fills its parameters with — what
+//! holds a generic to what its instances meet, before any instance of it is lowered.
+//!
+//! COST: one typing of a generic's definition, kept by its symbol.
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxHead, SyntaxTree, SyntaxType, param_word}
+use avra.{AvraFn_}
+use called.{AvraCalled, AvraTypedFile as CalledFile}
+use homes.{PRELUDE}
+use items.{AvraScheme, AvraSpan, AvraSymbol, AvraTypeMember, avra_home_of, avra_span, statements}
+use lowers.{AvraInstanceCall}
+use package.{AvraPackage, defining}
+use types.{AvraTypedFile}
+
+/// A generic called: the word that names it, its scheme and its symbol, and the type each of its parameters is filled with.
+export type AvraGenericCalled = { name: string, scheme: AvraScheme, symbol: AvraSymbol, fills: Map<int, SyntaxType> }
+
+/// The body of a generic fn, typed: its nodes run from `from` up to `to`, and `names` holds the place of each parameter.
+export type AvraGenericBody = { typed: AvraTypedFile, from: int, to: int, names: Map<string, int> }
+
+export impl AvraTypedFile {
+    /// Where the node `e` stands in this file as written.
+    fn span_at(e: int) -> AvraSpan { avra_span(self.source.span_of(self.meant.origins[e])) }
+
+    /// The generic fn the step `e` calls; none where it calls none, or one no declaration names.
+    fn generic_called(e: int) -> AvraGenericCalled? {
+        let c? = self.called_at(e) else { return null }
+        if c.scheme.names.is_empty() { return null }
+        let symbol? = self.symbol_called(c) else { return null }
+        AvraGenericCalled { name: c.name, scheme: c.scheme, symbol: symbol, fills: self.call_fills(c) }
+    }
+
+    /// Each step of this file that fills a generic's parameter with a type holding a type parameter: none of a file that binds none.
+    fn widening() -> List<int> {
+        if self.binders.binders.is_empty() { return [] }
+        [e for e in 0..self.meant.tree.count() for c in [self.generic_called(e)] if c != null && c!.fills.values().any(holds_param)]
+    }
+
+    /// The symbol of the fn `c` calls; none of a member of a type no declaration names.
+    fn symbol_called(c: AvraCalled) -> AvraSymbol? {
+        if c.receiver == null { return homed(self.head(c.name), null, null) }
+        let head? = c.receiver!.head() else { return null }
+        let m? = c.member else { return null }
+        member_symbol(m.default_of ?? head, m)
+    }
+
+    /// The scheme the fn `symbol` is declared under, as this file sees it.
+    fn scheme_of(symbol: AvraSymbol) -> AvraScheme? {
+        let head? = symbol.head else { return null }
+        if symbol.member == null { self.seen.signature(head) } else { self.seen.members_of(head, symbol.member!).first()?.scheme }
+    }
+}
+
+/// Whether a type `t` is made of holds a type parameter.
+fn holds_param(t: SyntaxType) -> bool { t.args().any((a) -> a.heads().any((h) -> h is .Bound(_, _))) }
+
+/// The symbol of the member `m` of the type `head`: of the impl that declares it, where one does.
+fn member_symbol(head: SyntaxHead, m: AvraTypeMember) -> AvraSymbol { homed(head, m.name, m.package) with { on: m.instance(), filled: m.filled } }
+
+/// The symbol of the fn `head` names, or of its member `member` the package `package` declares: homed where its head is, one of
+/// the language's own types in the prelude.
+fn homed(head: SyntaxHead, member: string?, package: string?) -> AvraSymbol { AvraSymbol { head: head, member: member, package: package ?? avra_home_of(head)?.package ?? PRELUDE } }
+
+export impl AvraPackage {
+    /// The body of the generic fn `symbol`, which this package declares; none where it declares none of that name, or one that
+    /// takes no type parameter.
+    fn generic_body(symbol: AvraSymbol) -> AvraGenericBody? {
+        let d? = defining(symbol, self.name).first() else { return null }
+        let texts = self.definition_texts(d)
+        let t = self.typed_kept(d.file, texts)
+        let f? = self.fn_of(d, symbol, t.meant.tree)?.f ?? component_fn(t.meant.tree, symbol) else { return null }
+        let names = t.scheme_of(symbol)?.names ?? []
+        if names.is_empty() { return null }
+        AvraGenericBody { typed: t, from: f.at - t.meant.tree.size(f.at) + 1, to: f.at, names: places_of(names) }
+    }
+
+    /// Each call the body of the generic fn `symbol` makes of a generic, what fills it read in its own parameters.
+    @question
+    fn generic_calls(symbol: AvraSymbol) -> List<AvraInstanceCall> {
+        let home = symbol.package ?? self.name
+        if home != self.name { return AvraPackage { name: home }.generic_calls(symbol) }
+        let b? = self.generic_body(symbol) else { return [] }
+        let names = b.names.keys().map(it.replace("'", ""))
+        [AvraInstanceCall {
+            caller: symbol,
+            own: [i for i in 0..names.length],
+            own_names: names,
+            callee: c!.symbol,
+            fills: b.placed_all(c!.fills),
+            symbol: c!.symbol,
+            within: symbol,
+            span: b.typed.span_at(e),
+        } for e in b.from..b.to for c in [b.typed.generic_called(e)] if c != null]
+    }
+}
+
+impl AvraGenericBody {
+    /// The type `t`, each word that names a parameter of this fn read as the parameter.
+    fn placed(t: SyntaxType) -> SyntaxType { t.paramed(self.names, []) }
+
+    /// `fills`, each type `placed`.
+    fn placed_all(fills: Map<int, SyntaxType>) -> Map<int, SyntaxType> {
+        mut out: Map<int, SyntaxType> = {}
+        for i, t in fills { out.set(i, self.placed(t)) }
+        out
+    }
+}
+
+/// The fn a component of `t` declares by the member's name in `symbol`.
+fn component_fn(t: SyntaxTree, symbol: AvraSymbol) -> AvraFn_? {
+    [f! for s in statements(t) for m in s.decl()?.component_()?.cmember() ?? [] for f in [m.decl()?.fn_()] if f?.word()?.written() == symbol.member && f != null]
+        .first()
+}
+
+/// The place of each parameter named in `names`, by its word.
+fn places_of(names: List<string>) -> Map<string, int> {
+    mut out: Map<string, int> = {}
+    for i, n in names { out.set(param_word(n), i) }
+    out
+}

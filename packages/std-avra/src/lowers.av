@@ -169,11 +169,11 @@ use layouts.{
 use features.annotations.marks.{AvraMarkArg, moved_aside, moved_key}
 use features.annotations.voices.{unfilled, unhashable}
 use meta_value.{AvraLowering as MetaLowering, AvraMetaValue}
+use features.unions.apart.{AvraLowering as ApartLowering}
 use features.unions.lowers.{AvraLowering as UnionLowering}
 use features.generics.lowers.{AvraLowering as GenericsLowering}
 use features.generics.binders.{AvraBinders}
 use features.generics.reads.{AvraPackage as ReadsPackage}
-use features.generics.voices.{bound_unmet}
 use impl_lookup.{AvraLayers as ImplLayers, AvraScheme as ImplScheme}
 use instance_owed.{AvraLowering as OwedLowering}
 use fields_given.{NAME_FIELD, record_fields}
@@ -183,6 +183,7 @@ use stepped.{AvraLowering as SteppedLowering}
 use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 use state_reads.{AvraLowering as StateReadsLowering}
 use features.lists.plans.{AvraLowering as PlansLowering}
+use told.{rendered}
 use items.{
     RECEIVER,
     LISTED,
@@ -199,7 +200,6 @@ use items.{
     AvraVoice,
     AvraLabel,
     voiced_at,
-    rendered,
     AvraScheme,
     AvraSpan,
     AvraTypeMember,
@@ -338,8 +338,6 @@ export type AvraLowering = {
     units: Cell<List<AvraUnit>>,
     /// What could not be lowered: where, and the words saying why.
     refused: Cell<List<AvraSaid>>,
-    /// Each context read no told field names, by the fn it stands in.
-    untold: Cell<List<AvraUntold>>,
     /// Each fn called by name, with the refusal it earns where no fn answers the name.
     asked: Cell<List<AvraNameCalled>>,
     /// The row each fn the host defines is called by, once per call.
@@ -457,12 +455,7 @@ export type AvraLowering = {
 /// One fn lowered: its name, each seat's layout (its first registers), its answer's, its instructions, each register's
 /// layout, and whether the process runs it `once`, its answer kept.
 @Encoded
-export type AvraUnit = { symbol: AvraSymbol, seats: List<Layout>, answer: Layout?, ins: List<Ins>, layouts: List<Layout>, refused: List<AvraSaid> = [], untold: List<AvraUntold> = [], asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], home: int? = null, statics: List<Static> = [], relocations: List<AvraRelocation> = [], forced: List<AvraForcedRead> = [], hosted_fn: bool = false, once: bool = false }
-
-/// A context read no told field names, in the fn `definer`: refused, as `said`, in a program a question of which reaches
-/// that fn.
-@Encoded
-export type AvraUntold = { definer: AvraSymbol, said: AvraSaid }
+export type AvraUnit = { symbol: AvraSymbol, seats: List<Layout>, answer: Layout?, ins: List<Ins>, layouts: List<Layout>, refused: List<AvraSaid> = [], asked: List<AvraNameCalled> = [], hosted: List<AvraHostRow> = [], home: int? = null, statics: List<Static> = [], relocations: List<AvraRelocation> = [], forced: List<AvraForcedRead> = [], hosted_fn: bool = false, once: bool = false }
 
 /// A constant a unit's code holds a place for, answered once the whole program is lowered: the code hash of the fn
 /// `target`. Kept by the register its constant defines, never by where the constant stands, so no pass that moves
@@ -796,7 +789,6 @@ fn started_typed(
             forced: list_cell(),
             probes: list_cell(),
             refused: list_cell(),
-            untold: list_cell(),
             on_call: wanted,
             lazy: owner != null,
             impl_head: owner,
@@ -833,7 +825,6 @@ impl AvraLowering {
             ins: self.ins.get(),
             layouts: self.layouts.get(),
             refused: self.refused.get(),
-            untold: self.untold.get(),
             asked: self.asked.get(),
             hosted: self.hosted.get(),
             statics: self.laid_statics.get(),
@@ -1108,18 +1099,20 @@ impl AvraLowering {
     /// Where node `e` stands in the definition's text; none where it was written nowhere.
     fn spanned(e: int) -> SyntaxSpan? { written_at(self.file.source, self.file.meant, self.lowering, self.near, e) }
 
-    /// `said` filed at node `e`, once — one mistake, one error, however many times its node is lowered; no register.
+    /// `voice` filed at node `e`, once — one mistake, one error, however many times its node is lowered; no register. A law is
+    /// typing's to say, so one said here first is let through by it: in this body, or by what fills this instance.
     fn refuse(e: int, voice: AvraVoice) -> Reg? {
+        self.refuse_built(
+            e,
+            if self.instancing == null { let_through(voice) } else { by_filling(voice) },
+        )
+    }
+
+    /// `voice` filed at node `e`, once, in its own words: a law a build says and a check does not; no register.
+    fn refuse_built(e: int, voice: AvraVoice) -> Reg? {
         let said = voiced_at(self.spanned(e), voice)
         if !self.refused.get().contains(said) { self.refused.push(said) }
         null
-    }
-
-    /// `voice` filed at node `e` against the fn lowering now, once: refused in a program a question of which reaches that fn.
-    fn owe_question(e: int, voice: AvraVoice) {
-        let d? = self.definer else { return }
-        let owed = AvraUntold { definer: d, said: voiced_at(self.spanned(e), voice) }
-        if !self.untold.get().contains(owed) { self.untold.push(owed) }
     }
 
     /// Whether the subject node `s`, read for its member `name` at `e`, may be absent: then said, since a value that may
@@ -1429,20 +1422,8 @@ impl AvraLowering {
             self.declared.instance_fills(generic, declared.names.length, actual),
         )
         let filling = complete_fills(declared.names.length, matched)
-        if self.instancing != null {
-            for b in declared.bounds_filled(matched) {
-                if self.declared.implemented(b.type, b.of) != false { continue }
-                let _ = self.refuse(
-                    at,
-                    bound_unmet(
-                        name.member ?? name.head?.name() ?? "",
-                        b.param,
-                        avra_shown(b.type),
-                        avra_shown(b.of),
-                    ) with { cause: self.blamed() },
-                )
-            }
-        }
+        self.fills_apart(at, declared, matched)
+        self.bounds_held(at, name, declared, matched)
         let symbol = name with { args: [t! for i in 0..declared.names.length for t in [matched.get(i)] if t != null] }
         self.instance_called(
             name,
@@ -1783,10 +1764,7 @@ impl AvraLowering {
     }
 
     /// Whether the declaration of `t` wears `mark`, one the language reads of a type.
-    fn type_marked(t: SyntaxType, mark: string) -> bool {
-        let head? = t.head() else { return false }
-        self.declared.any(head, (it) -> it.type_marks.has(mark))
-    }
+    fn type_marked(t: SyntaxType, mark: string) -> bool { self.declared.type_marked(t, mark) }
 
     /// The fields a value of the record type `owner` holds, in order, each spread read as its record's; none where it
     /// names no record.
@@ -2682,8 +2660,8 @@ fn templated(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
     let whole = cx.type_of(e)
     let l? = avra_layout(whole, cx.laying) else { return cx.unlaid_at(e, whole) }
     let node? = avra_answer(cx.fields(whole)?.members?.first() ?? whole) else { return cx.unlaid_at(e, whole) }
-    let definer? = cx.quote_definer() else { return cx.refuse(e, homeless_quote()) }
-    let package? = definer.package else { return cx.refuse(e, homeless_quote()) }
+    let definer? = cx.quote_definer() else { return cx.refuse_built(e, homeless_quote()) }
+    let package? = definer.package else { return cx.refuse_built(e, homeless_quote()) }
     let span? = cx.spanned(e) else { return cx.refuse(e, unwritten_quote()) }
     let text = cx.file.source.text.substring(span.from, span.to)
     let opens = text.index_of("{") + 1
@@ -3040,7 +3018,7 @@ impl AvraLowering {
     /// A body of its own beside this one: every table empty, no instance, the rest — the file, the program — shared.
     fn fresh() -> AvraLowering {
         let none: Map<int, Reg> = {}
-        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), untold: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, receiver_cell: null, answer: null, exits: null, answering: null, tasking: null, sinking: null, last_act: null, collecting: null, gathering: [], path_reads: null, seats_kept: [], caught_here: [], roots: null }
+        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, receiver_cell: null, answer: null, exits: null, answering: null, tasking: null, sinking: null, last_act: null, collecting: null, gathering: [], path_reads: null, seats_kept: [], caught_here: [], roots: null }
     }
 
     /// Each binding `names` holds, its lowering reached.
@@ -3262,9 +3240,7 @@ impl AvraLowering {
     }
 
     /// The variants of the language's own type `head`, each the fn the prelude marks one, in the order it declares them.
-    fn variants_marked(head: SyntaxHead) -> List<AvraTypeMember> {
-        [m for by in self.declared.memberships(head) for _n, ms in by for m in ms.filter(it.marks.has(VARIANT_MARK)).take(1)]
-    }
+    fn variants_marked(head: SyntaxHead) -> List<AvraTypeMember> { self.declared.variants_marked(head) }
 
     /// `a op b` over two values of one layout: a machine comparison over scalars, the runtime's over texts — which
     /// also joins two texts by `+`. Where `a` is a nullable, `b` may be what one holds, as a pattern's literal is.
@@ -3486,7 +3462,7 @@ impl AvraLowering {
     }
 
     /// `v`, after the running task's unwinding flag is read where the call at `e` `parks`, and the fn left where the flag
-    /// is set. A deferred body of a declaration is refused instead; an entry's own closures are not judged, as the old
+    /// is set. A deferred body of a declaration, which a law refuses, is a defect instead; an entry's own closures are not judged, as the old
     /// compiler judged only a fn's, method's or trait member's body.
     fn tested_after(e: int, parks: bool, wait: string, v: Reg?) -> Reg? {
         if !parks { return v }
@@ -3736,11 +3712,13 @@ impl AvraLowering {
     fn key_layout(written: SyntaxType) -> Layout? { avra_layout(written.args().first()?, self.laying) }
 
     /// The type the variant node `e` writes its enum as: its own, else the type wanted there, as a seat written with a
-    /// default takes it.
+    /// default takes it — a name standing over a type that may be absent read as that type.
     fn variant_written(e: int) -> SyntaxType {
         let own = self.type_of(e)
         let worn = if own.head() == null { self.wanted ?? own } else { own }
-        avra_defaulted(worn) ?? worn
+        let written = avra_defaulted(worn) ?? worn
+        let seen = self.shape_seen(written)
+        if seen.nullable() { seen } else { written }
     }
 
     /// The enum a variant node written `written` carries: the type its nullable box holds, where it is one.
@@ -4230,12 +4208,8 @@ impl AvraLowering {
         let all = self.members_named(head, name)
         let served = [avra_shown(avra_unmarked(r!)) for m in all for r in [m.scheme.ty.args().first()] if r != null]
             .distinct()
-        let said = if all.is_empty() { self.uncallable(t, name) } else { member_unserved(avra_shown(t), name, served) }
-        said with { cause: if self.instancing == null { AvraCause.Law } else { AvraCause.Follows } }
+        if all.is_empty() { self.uncallable(t, name) } else { member_unserved(avra_shown(t), name, served) }
     }
-
-    /// Whose mistake a type that fits nothing is here: the call's that filled this instance, or this body's own.
-    fn blamed() -> AvraCause { if self.instancing == null { AvraCause.Law } else { AvraCause.Filling } }
 
     /// What a call of the member `name` of a value of the type `t` reaches, as `member_callee` says — refused where `t`
     /// has a field holding a fn and a method both of that name, between which a call cannot choose: a field holding
@@ -4417,27 +4391,24 @@ export collect resolvers: List<AvraResolver> = @resolving in closure as AvraReso
 /// Every call site of the file `typed`, seen as `seen`, decided — `instance` a generic member of it over its filling,
 /// whose body's sites alone are kept; none where it does not lower, and what it is refused for. `own` is the definition's
 /// own, where `instance` is given: the gate is passed once a definition, since a filling moves nothing the gate reads.
+/// `under` holds the nodes whose sites alone are decided; none for the whole file.
 export fn avra_resolution(
     typed: AvraTypedRead,
     seen: AvraPieceSeen,
     instance: AvraInstanced?,
     own: AvraResolution? = null,
+    under: List<int>? = null,
 ) -> AvraResolution {
     let started = started_typed(typed, seen, on_call_none(), own?.refused)
     let cx? = started.cx else { return AvraResolution { sites: [], refused: started.refused } }
-    cx.resolution_over(instance)
+    cx.resolution_over(instance, under)
 }
 
 impl AvraLowering {
-    /// Every call site of this file decided, over `instance`'s filling where one is given.
-    fn resolution_over(instance: AvraInstanced?) -> AvraResolution {
+    /// Every call site under the nodes `under`, or of this whole file, decided, over `instance`'s filling where one is given.
+    fn resolution_over(instance: AvraInstanced?, under: List<int>? = null) -> AvraResolution {
         let over = if instance == null { self } else { self with { filling: instance!.filling, param_names: instance!.param_names(), self_type: instance!.self_type, instance: instance!.symbol, instancing: instance } }
-        AvraResolution {
-            sites: over.sites_under(
-                self.file.meant.tree.root(),
-                AvraSiting { definer: null, kept: instance == null },
-            ),
-        }
+        AvraResolution { sites: [s for n in under ?? [self.file.meant.tree.root()] for s in over.sites_under(n, AvraSiting { definer: null, kept: instance == null })] }
     }
 
     /// This lowering with each site of `r` decided as `r` decides it.
@@ -5109,6 +5080,12 @@ export fn unwalked_walked(t: SyntaxType) -> AvraVoice {
 /// A name read is bound before it is read.
 export fn unbound(n: string) -> AvraVoice { AvraVoice { said: "`${n}` is read before it is bound", help: "read `${n}` below where it is bound" } }
 
+/// `v`, where it is a law, let through that what fills an instance breaks.
+fn by_filling(v: AvraVoice) -> AvraVoice { if v.cause is .Law { v with { cause: AvraCause.Filling } } else { v } }
+
+/// What `v` says of a program that reached lowering: a law it breaks is one no law of typing said, which is the compiler's fault.
+export fn let_through(v: AvraVoice) -> AvraVoice { if v.cause is .Law { v with { cause: AvraCause.LetThrough } } else { v } }
+
 /// A register is defined in the order it was minted: operands first, the answer last.
 fn minted_late() -> AvraVoice {
     AvraVoice {
@@ -5175,7 +5152,7 @@ export fn unscalar(s: string, l: string) -> AvraVoice {
 }
 
 /// Only `==` and `!=` read an absence.
-fn null_operand(s: string) -> AvraVoice { NULLABLE_COMPARED.said({"s": s}) }
+export fn null_operand(s: string) -> AvraVoice { NULLABLE_COMPARED.said({"s": s}) }
 
 /// A name called is answered by a fn.
 export fn unanswerable(name: string) -> AvraVoice {
@@ -5939,7 +5916,7 @@ fn unlowered_verb(verb: AvraSymbol) -> AvraVoice {
     }
 }
 
-fn unheld_value(l: string) -> AvraVoice {
+export fn unheld_value(l: string) -> AvraVoice {
     AvraVoice { said: "a map's value laid out `${l}` holds nothing a map files" }
 }
 
@@ -5965,7 +5942,7 @@ export fn unstatic(t: string, name: string) -> AvraVoice {
 }
 
 /// What is said of a static called on a value.
-fn off_value(head: SyntaxHead, name: string) -> AvraVoice {
+export fn off_value(head: SyntaxHead, name: string) -> AvraVoice {
     AvraVoice {
         said: "`${name}` is a `static fn` of `${head.name()}`, called on its name — `${head.name()}.${name}(…)` — never on a value",
         help: "call it on the type's name: `${head.name()}.${name}(…)`",

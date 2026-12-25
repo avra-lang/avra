@@ -94,13 +94,18 @@ spec "calls — what each site reaches" {
 
 /// The calls a program makes, filed as it is built: its package `t`'s one file saying `entry`, over an empty prelude.
 fn filed(entry: string) -> List<Calls> {
+    let _ = package_of(entry).program("src/main.av")
+    Calls.rows()
+}
+
+/// The package `t`, whose one file says `entry`, over an empty prelude.
+fn package_of(entry: string) -> AvraPackage {
     ctx.engine.buffered(EnginePlace.Package(PRELUDE).at("src/prelude.av"), "")
     AvraPackage { name: PRELUDE }.list(AvraSources { root: "src", paths: ["src/prelude.av"] })
     ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), entry)
     let t = AvraPackage { name: "t" }
     t.list(AvraSources { root: "src", paths: ["src/main.av"] })
-    let _ = t.program("src/main.av")
-    Calls.rows()
+    t
 }
 
 spec "calls — filed as rows, asked both ways" {
@@ -204,5 +209,25 @@ spec "whether a fn waits is asked where a deferred body calls it" {
     then "of the one fn a deferred body calls, and not of the fn called beside it" {
         let text = "fn one() -> int { 1 }\nfn three() -> int { 3 }\nfn two() -> int {\n    defer { let _ = one() }\n    three()\n}\nlet _t = two()\n"
         same("${waits_asked(text)}", "1")
+    }
+}
+
+/// The fns whose calls are all decided as a check reads the package that says `text`.
+fn decided_by_check(text: string) -> int {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = package_of(text).checked()
+    ctx.engine.worked().filter(it.ends_with("AvraPackage.resolution")).length
+}
+
+spec "what a check decides of the calls of a fn that defers" {
+    then "the calls of the fn its deferred body reaches, and of the fn itself those of that body alone" {
+        let text = "fn one() -> int { 1 }\nfn three() -> int { 3 }\nfn two() -> int {\n    defer { let _ = one() }\n    three()\n}\nlet _t = two()\n"
+        same("${decided_by_check(text)}", "1")
+    }
+    then "none where a deferred body calls nothing" {
+        same(
+            "${decided_by_check("fn three() -> int { 3 }\nfn two() -> int {\n    defer { let _ = 1 }\n    three()\n}\nlet _t = two()\n")}",
+            "0",
+        )
     }
 }

@@ -3,11 +3,17 @@
 //! COST: one read of its operator and of its two operands' types an operation.
 use @std.meta.{source}
 use @std.syntax.{NULLABLE, SyntaxTree}
-use avra.{parse_avra_rule_id_binary, parse_avra_rule_id_coalesced}
+use avra.{
+    AvraUnary,
+    parse_avra_rule_id_binary,
+    parse_avra_rule_id_coalesced,
+    parse_avra_rule_id_unary,
+}
 use features.operators.voices.{operand_unfit, operators_mixed, shift_unfit}
 use items.{avra_shown}
-use laws.{AvraFault, law}
+use laws.{AvraFault, law, null_written}
 use literals.{whole_of}
+use lowers.{null_operand}
 use types.{AvraTypedFile}
 
 /// What an ordering, and an arithmetic operator, takes.
@@ -35,8 +41,8 @@ const BITS: List<string> = ["|", "^", "&"]
 /// The bits a word shifts by, at most.
 const LAST_BIT: int = 63
 
-/// The operation at `e` of `t`: the first operand its operator does not take, one of another bitwise operator with no
-/// parentheses around it, and a shift past a word's bits.
+/// The operation at `e` of `t`: an operand written `null`, the first operand its operator does not take, one of another
+/// bitwise operator with no parentheses around it, and a shift past a word's bits.
 @law(parse_avra_rule_id_binary, parse_avra_rule_id_coalesced)
 fn operation_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let tree = t.meant.tree
@@ -45,6 +51,7 @@ fn operation_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let op = tree.operator_text(e)
     let takes = TAKES.get(op) ?? []
     if !takes.is_empty() {
+        if sides.any(null_written(tree, it)) { return [AvraFault { at: e, voice: null_operand(op) }] }
         let n? = sides.find((n) -> t.untaken(n, takes)) else { return [] }
         return [
             AvraFault { at: n, voice: operand_unfit(op, takes, avra_shown(t.typed.type_at(n))) },
@@ -59,10 +66,29 @@ fn operation_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
     if by >= 0 && by <= LAST_BIT { [] } else { [AvraFault { at: sides[1], voice: shift_unfit(by) }] }
 }
 
+/// The `-` at `e` of `t` before a value that is no number.
+@law(parse_avra_rule_id_unary)
+fn negated_unfit(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let u = AvraUnary { tree: t.meant.tree, at: e }
+    if u.neg() == null { return [] }
+    let n? = u.unary()?.at else { return [] }
+    if !t.clashed(e) && t.untaken(n, NUMBERS) { [AvraFault { at: n, voice: operand_unfit("-", NUMBERS, avra_shown(t.typed.type_at(n))) }] } else { [] }
+}
+
 impl AvraTypedFile {
-    /// Whether the value of the node `n` is of a type known to be none of `takes`: a parameter's, a nullable's and a
-    /// value no path leaves are not judged here.
+    /// Whether solving said of the value of the node `n`, or of what it alone is written around, that it is not what it fills.
+    fn clashed(n: int) -> bool {
+        if self.typed.misses.is_empty() && self.typed.unrelated.is_empty() { return false }
+        let tree = self.meant.tree
+        let own = tree.subtree(n).filter((x) -> tree.text_of(x).trim() == tree.text_of(n).trim())
+        self.typed.misses.any((m) -> own.contains(m.at)) ||
+            self.typed.unrelated.any((u) -> own.contains(u.given ?? u.at))
+    }
+
+    /// Whether the value of the node `n` is of a type known to be none of `takes`: a parameter's, a nullable's, a value no
+    /// path leaves and one a clash is said of are not judged here.
     fn untaken(n: int, takes: List<string>) -> bool {
+        if self.clashed(n) { return false }
         let own = self.seen.laying().seen(self.typed.type_at(n))
         let head? = own.head() else { return false }
         let word = head.plain() ?? ""

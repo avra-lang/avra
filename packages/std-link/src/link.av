@@ -5,7 +5,7 @@
 //! body ever runs, so whatever a body keeps is kept by the new one alone. Mach-O's loader is told which body stands for
 //! which by a table of what moved (macho.av); ELF's gives a name to the first library that defines it, and what moved comes
 //! first.
-use @std.c.{CPackage, CWay}
+use @std.c.{BuildTarget, CPackage, CWay}
 use @std.engine.drafts.{draft_of}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{engine, in_force, not_kept}
@@ -35,6 +35,7 @@ use file.{alone}
 use flags.{LinkFlags}
 use linker.{Linker, clang, linked_by, linker, ran, said}
 use macho.{Replacement, is_macho, macho_symbols, replacing_object}
+use module.{module_linked}
 use reason.{LaidReason}
 use symbols.{ENTRY, MOVED_SYMBOL, ObjectSymbols, standing_symbol, unit_symbol}
 use units.{LinkUnit, LinkedProgram, MovedUnit}
@@ -50,6 +51,18 @@ export enum LinkKind {
     /// One run where it was built, over and over, between edits: not optimized, so an edit waits for no optimizer. A loop of
     /// its own code takes some 1.6 times the instructions of one that stands alone, so nothing is timed by it.
     Development
+    /// A module a page loads: made for WebAssembly's machine, and small, since it travels.
+    Module
+}
+
+impl LinkKind {
+    /// The machine its code runs on.
+    fn target() -> BuildTarget {
+        match self {
+            .Release or .Instrumented or .Development -> BuildTarget.Host,
+            .Module -> BuildTarget.page(),
+        }
+    }
 }
 
 /// What an image is linked from: its kind, where it stands, its units (`parts` and `units`, a `LinkedProgram`), the words after
@@ -180,7 +193,12 @@ impl LinkedImage {
 
     fn linked() -> Result<LinkMade, string> {
         let e = in_force()
-        if self.ask.kind != LinkKind.Development || !self.interposes() { return e.step("the program linked whole", () -> self.whole()) }
+        let whole = match self.ask.kind {
+            .Module -> { return e.step("the page's module linked", () -> self.module()) },
+            .Release or .Instrumented -> true,
+            .Development -> !self.interposes(),
+        }
+        if whole { return e.step("the program linked whole", () -> self.whole()) }
         match e.step("what moved linked beside the library", () -> self.beside()) {
             .Ok(made) -> .Ok(made),
             .Err(reason) -> e.step("the library linked whole: ${reason.told()}", () -> self.laid(reason)),
@@ -191,6 +209,24 @@ impl LinkedImage {
     fn interposes() -> bool {
         let o? = in_force().blob(self.ask.units.last()!.object) else { return false }
         match HostKind.here() { .MachO -> is_macho(o), .Elf -> is_elf(o) }
+    }
+
+    // ── A page's module ──
+
+    fn module() -> Result<LinkMade, string> {
+        self.by_list(
+            self.objects()?,
+            (objects) -> linked_over(
+                self.path,
+                (out) -> module_linked(
+                    out,
+                    objects,
+                    self.ask.alone.concat(self.ask.words),
+                    self.ask.libraries,
+                ),
+            ),
+        )?
+        .Ok(LinkMade.Whole)
     }
 
     // ── One file ──

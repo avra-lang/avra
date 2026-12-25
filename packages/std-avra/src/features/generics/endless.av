@@ -1,0 +1,87 @@
+//! WHAT A GENERIC'S CALLS WANT WITHOUT END: one called, on a cycle of calls back to itself, at a type wider than the one it was
+//! called at wants an instance for every one it lowers. Each call is a step of its caller's parameters into its callee's; a
+//! step that grows and stands on a cycle has no end.
+use @std.graph.{components}
+use items.{AvraSymbol, AvraVoice, avra_shown}
+use lowers.{AvraInstanceCall, AvraInstanced}
+
+/// A step of a generic's parameter into another's: the call fills `to` with `from` itself, or with a type holding it.
+type AvraGrowth = { from: AvraSeatOf, to: AvraSeatOf, grows: bool }
+
+/// A type parameter of a generic fn, by the fn's symbol and the parameter's place.
+export type AvraSeatOf = { owner: AvraSymbol, param: int }
+
+/// The steps the call `c` makes from its caller's parameters into its callee's.
+fn growths(c: AvraInstanceCall) -> List<AvraGrowth> {
+    [AvraGrowth {
+        from: AvraSeatOf { owner: c.caller, param: v },
+        to: AvraSeatOf { owner: c.callee, param: u },
+        grows: !t.args().is_empty(),
+    } for u, t in c.fills for v in t.params() if c.own.contains(v)]
+}
+
+/// The cycles the steps of `calls` stand on: each seat by its strongly connected component, so a step stands on a
+/// cycle exactly where both its ends share one.
+export fn cycles_of(calls: List<AvraInstanceCall>) -> Map<AvraSeatOf, int> {
+    let steps = calls.flat_map(growths)
+    let out = steps.grouped_by(it.from)
+    components(steps.map(it.from), (at) -> (out.get(at) ?? []).map(it.to))
+}
+
+/// Whether the call `c` grows a parameter on a cycle, `cycles` its steps' components: the steps back from what it fills
+/// reach what it fills it from, so each instance along the cycle wants a wider one.
+export fn looping(c: AvraInstanceCall, cycles: Map<AvraSeatOf, int>) -> bool {
+    growths(c).any((g) -> g.grows && cycles.get(g.from) == cycles.get(g.to))
+}
+
+/// Whether the call `c` fills a parameter with a type holding one of its caller's.
+export fn widens(c: AvraInstanceCall) -> bool { growths(c).any(it.grows) }
+
+/// Whether any of `calls` grows a parameter on a cycle of them, so what they want has no end.
+export fn endless(calls: List<AvraInstanceCall>) -> bool {
+    let cycles = cycles_of(calls)
+    calls.any((c) -> looping(c, cycles))
+}
+
+/// WHEN A WALK'S CALLS ARE JUDGED: at each of its first few, then each time they or the widest instance they want are
+/// twice what they were when last judged, and once at its end. A walk without end makes ever more calls, so it stops
+/// before it made twice those it had, and where each call doubles what it wants, at the first; one that ends is judged a
+/// few times whatever its length.
+export type AvraJudged = { calls: Cell<int>, width: Cell<int> }
+
+/// A walk nothing was judged of.
+export fn unjudged() -> AvraJudged { AvraJudged { calls: Cell.new(0), width: Cell.new(0) } }
+
+/// How many calls are judged one by one.
+const FEW_CALLS: int = 8
+
+impl AvraJudged {
+    /// Whether a walk that has made `calls` calls, the widest instance the last of them wants `widest` wide, is judged now;
+    /// where it is, what it had is noted, so it is judged next at twice that.
+    fn judges_now(calls: int, widest: int) -> bool {
+        if calls == self.calls.get() { return false }
+        let more = calls <= FEW_CALLS || calls >= 2 * self.calls.get()
+        let wider = widest >= 2 * self.width.get()
+        if !more && !wider { return false }
+        self.calls.set(calls)
+        if widest > self.width.get() { self.width.set(widest) }
+        true
+    }
+}
+
+/// How wide the widest type an instance of `wanted` is filled with is.
+export fn widest_wanted(wanted: List<AvraInstanced>) -> int { [t.width() for v in wanted for t in v.filling].max() ?? 0 }
+
+/// A generic called, on a cycle of calls back to itself, at a type wider than the one it was called at wants a new
+/// instance for every one it lowers.
+export fn expansive(c: AvraInstanceCall) -> AvraVoice {
+    let callee = shown_fn(c.callee)
+    let how = if c.callee == c.caller { "calls itself" } else { "is called by `${shown_fn(c.caller)}`, which it reaches," }
+    AvraVoice {
+        said: "`${callee}` ${how} at `${c.fills.values().map(avra_shown(it.with_param_names(c.own_names))).join(", ")}`, wider than its own type argument — each instance would want a wider one, without end",
+        help: "call it at its own type parameter, or carry the growing part as a value",
+    }
+}
+
+/// A fn's symbol as its source names it: its member, or its head's name with its placing dropped.
+fn shown_fn(symbol: AvraSymbol) -> string { symbol.member ?? symbol.head?.name() ?? "" }

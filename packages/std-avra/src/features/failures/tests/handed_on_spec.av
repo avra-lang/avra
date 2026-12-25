@@ -1,0 +1,86 @@
+// A failure is handed on by a fn that answers one.
+use @std.test.{all_of, same}
+use tests.prelude_support.{said_by_check}
+
+spec "`?`" {
+    then "at the top level is refused, in a block too" {
+        all_of(
+            [
+                same(
+                    said_by_check(
+                        "fn a() -> Result<int, string> { .Ok(3) }\nlet n = a()?\nprintln(\"\${n}\")",
+                    ),
+                    "2:12 failures.handed_nowhere",
+                ),
+                same(
+                    said_by_check(
+                        "fn a() -> Result<int, string> { .Ok(3) }\nif true { println(\"\${a()?}\") }",
+                    ),
+                    "2:25 failures.handed_nowhere",
+                ),
+            ],
+        )
+    }
+    then "in a task goes by what the task answers" {
+        same(
+            said_by_check(
+                "fn a() -> Result<int, string> { .Ok(3) }\nfn f() -> Result<int, string> {\n    let t = spawn a()?\n    t.await\n}\nprintln(\"\${f() catch 7}\")",
+            ),
+            "3:13 `?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `int`",
+        )
+    }
+    then "of an absence hands on into no `Result`, and of a failure into no absence" {
+        all_of(
+            [
+                same(
+                    said_by_check(
+                        "fn a() -> int? { null }\nfn f() -> Result<int, string> { .Ok(a()?) }\nprintln(\"\${f() catch 7}\")",
+                    ),
+                    "2:40 failures.into_result",
+                ),
+                same(
+                    said_by_check(
+                        "fn a() -> Result<int, string> { .Err(\"x\") }\nfn f() -> int? { a()? }\nprintln(\"\${f() ?? 7}\")",
+                    ),
+                    "2:21 failures.into_absence",
+                ),
+            ],
+        )
+    }
+    then "out of a lambda goes by what the lambda answers" {
+        all_of(
+            [
+                same(
+                    said_by_check(
+                        "fn a(n: int) -> int? { if n > 1 { n } else { null } }\nlet g = (n: int) -> int? { a(n)? + 1 }\nprintln(\"\${g(1) ?? 7} \${g(5) ?? 7}\")",
+                    ),
+                    "2:26 `?` hands a failure or an absence on, so it stands in a fn that answers a `Result` or a nullable, and this one answers `int`",
+                ),
+                same(
+                    said_by_check(
+                        "fn a(n: int) -> Result<int, string> { if n > 1 { .Ok(n) } else { .Err(\"low\") } }\nfn f(xs: List<int>) -> Result<List<int>, string> { .Ok(xs.map((n) -> n + 1).concat([a(3)?])) }\nprintln(\"\${(f([1]) catch []).length}\")",
+                    ),
+                    "none",
+                ),
+            ],
+        )
+    }
+    then "on a union is asked of the one that fails" {
+        all_of(
+            [
+                same(
+                    said_by_check(
+                        "type A = { n: int }\ntype B = { m: int }\nfn a() -> Result<int, A> { .Err(A { n: 1 }) }\nfn b() -> Result<int, B> { .Err(B { m: 1 }) }\nfn f() -> Result<int, A or B> { .Ok(a()? + b()?) }\nprintln(\"\${f() catch 9}\")",
+                    ),
+                    "none",
+                ),
+                same(
+                    said_by_check(
+                        "type A = { n: int }\ntype B = { m: int }\ntype C = { m: int }\nfn b() -> Result<int, C> { .Err(C { m: 1 }) }\nfn f() -> Result<int, A or B> { .Ok(b()?) }\nprintln(\"\${f() catch 9}\")",
+                    ),
+                    "5:40 union.unjoined",
+                ),
+            ],
+        )
+    }
+}

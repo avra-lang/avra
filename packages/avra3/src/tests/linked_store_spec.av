@@ -2,9 +2,9 @@
 //! file, and not where it lacks files its records name.
 use generators.{STD_ROOT}
 use tested.{standing}
-use @std.io.{link, list_dir, make_dirs, opened_for_append}
+use @std.io.{AppendFile, link, list_dir, make_dirs, opened_for_append}
 use @std.process.{cmd, inherited, tool_at}
-use @std.test.{case_dir, same, write_file, must}
+use @std.test.{awaited, case_dir, same, write_file, must}
 
 /// The compiler this test was made by, given `words` over the store in `store`: how it ended and what it printed.
 fn compiled(store: string, words: List<string>) -> string {
@@ -33,13 +33,28 @@ once fn built_over() -> string {
     "${case_dir()}/pack"
 }
 
-/// The files of the one root of the store at `store`, each by its directory there and its name: its segments first and its blobs
-/// listed after, and none a process still writes, as a runner links them, since a job a build left behind may be at work there.
-fn files_of(store: string) -> List<string> {
-    let root = "${store}/engine3/${root_in(store)}"
-    let segments = ["segments/${n}" for n in list_dir("${root}/segments") catch [] if ended("${root}/segments/${n}")]
-    segments.concat(["blobs/${n}" for n in list_dir("${root}/blobs") catch []])
+/// The files of the store's root at `root`, each by its directory there and its name: its segments first and its blobs after.
+fn files_of(root: string) -> List<string> {
+    ["${k}/${n}" for k in ["segments", "blobs"] for n in list_dir("${root}/${k}") catch []]
 }
+
+/// The store's root at `root` held against its own sweep once no process writes a segment of it, as a runner takes it: what a
+/// job a build left behind writes last may name what lies in a file still written, so none is left out alone. None where one
+/// is written still after all it waits.
+fn at_rest(root: string) -> AppendFile? {
+    for _again in 0..10 {
+        if !awaited(() -> all_ended(root)) { return null }
+        let held = must(opened_for_append("${root}/standing"))
+        let _ = must(held.awaited())
+        // one begun before it was held
+        if all_ended(root) { return held }
+        let _ = must(held.closed())
+    }
+    null
+}
+
+/// Whether no process writes a segment of the store's root at `root` now.
+fn all_ended(root: string) -> bool { (list_dir("${root}/segments") catch []).all(ended("${root}/segments/${it}")) }
 
 /// Whether no process writes the file at `path` now.
 fn ended(path: string) -> bool {
@@ -57,8 +72,10 @@ fn verified_over(name: string, given: fn(string) -> bool) -> string {
     let from = built_over()
     let root = "engine3/${root_in(from)}"
     let to = "${case_dir()}/${name}"
+    let held? = at_rest("${from}/${root}") else { return "written still" }
     for sub in ["segments", "blobs"] { let _ = must(make_dirs("${to}/${root}/${sub}")) }
-    for f in files_of(from) { if given(f) { let _ = must(link("${from}/${root}/${f}", "${to}/${root}/${f}")) } }
+    for f in files_of("${from}/${root}") { if given(f) { let _ = must(link("${from}/${root}/${f}", "${to}/${root}/${f}")) } }
+    let _ = must(held.closed())
     let said = compiled(to, ["--verify"])
     "${said.split(":").first() ?? ""}, ${if said.contains(": 0 blobs recorded whose file is gone") { "no" } else { "some" }} file gone"
 }

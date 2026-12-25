@@ -5,7 +5,6 @@
 //! is that file's own question, so an edit re-resolves the file it is in, and no other. A question is keyed by the
 //! package's name and a path, never by the listing, so what it is keyed by stays small however large the package.
 use @std.engine.encoding.{Encoded}
-use @std.graph.{components}
 use @std.ir.{rt_waits}
 use @std.syntax.{
     SyntaxFill,
@@ -15,7 +14,9 @@ use @std.syntax.{
     SyntaxSpan,
     SyntaxTree,
     SyntaxType,
+    SyntaxTyped,
     head_named,
+    typed_before,
 }
 use @std.engine.engine.{in_force}
 use @std.engine.hash.{hash}
@@ -34,6 +35,7 @@ use avra.{
     meant_of,
 }
 use avra_text.{grammar_bodies, grammars_declared}
+use features.generics.endless.{cycles_of, expansive, looping, unjudged, widest_wanted}
 use features.trailing_block.checks.{names_layed}
 use features.trailing_block.rewrite.{bare_trails, instances_called}
 use features.generics.binders.{AvraBinders, binders_in}
@@ -42,29 +44,32 @@ use tabled.{tabled_at}
 use worded.{AvraMeantRules, REF, expanded_fill, expansion_key, grammar_read, worded_at}
 use @std.relation.engine.{list_cell}
 use @std.text.{LineStarts, cells, graphemes, line_starts, repeat}
+use features.ctxs.lowers.{context_named}
+use features.ctxs.mod.{CONTEXT_SET_ROLE}
 use lowers.{
-    AvraFrameRead,
-    AvraFrameReads,
-    frame_piece_direct,
-    no_frame_reads,
-    AvraMarked,
-    AvraHoleFill,
-    enclosing,
-    played,
-    folded,
-    unread_in,
     AvraBuilt,
     AvraBuiltSaid,
-    AvraLowered,
-    AvraNameCalled,
+    AvraFrameRead,
+    AvraFrameReads,
+    AvraHoleFill,
     AvraInstanceCall,
     AvraInstanced,
+    AvraLowered,
+    AvraMarked,
+    AvraNameCalled,
     AvraPiece,
     AvraPieceSeen,
     AvraUnit,
     avra_piece,
     avra_program,
     avra_resolution,
+    enclosing,
+    folded,
+    frame_piece_direct,
+    let_through,
+    no_frame_reads,
+    played,
+    unread_in,
 }
 use code_hash.{code_hashes_answered}
 use gate.{gate_refused, unread_of}
@@ -83,7 +88,7 @@ use features.manifest.read.{manifest_read}
 use features.manifest.shape.{MANIFEST, PROGRAM_ENTRY}
 use features.manifest.voices.{misnamed}
 use features.tasks.unbroken.{AvraPackage as UnbrokenPackage}
-use unheld.{AvraPackage as UnheldPackage}
+use package_laws.{AvraPackage as LawsPackage}
 use features.failures.fill.{AvraTypeEntry as FailingEntry, failing_member}
 use features.failures.package.{AvraPackage as FailuresPackage}
 use features.collects.gathered.{AvraPackage as GatheredPackage}
@@ -107,8 +112,6 @@ use features.ctxs.parks.{
 }
 use features.consts.circles.{AvraPackage as CirclesPackage}
 use features.consts.const_patterns.{const_patterns}
-use features.ctxs.lowers.{context_named}
-use features.ctxs.mod.{CONTEXT_SET_ROLE}
 use features.consts.package.{AvraPackage as ConstsPackage, unwritten_const}
 use features.consts.unsettled.{AvraPackage as UnsettledPackage}
 use features.components.declared.{instance_binding}
@@ -147,6 +150,7 @@ use imports.{
 }
 use features.annotations.marks.{AvraMarkArg, COMPOSES, DERIVE, moved_aside, moved_key}
 use homes.{PRELUDE}
+use host.{AvraHost}
 use items.{
     META,
     TEST,
@@ -169,19 +173,16 @@ use items.{
     AvraSaid,
     AvraSurface,
     AvraVoice,
-    headline,
-    help_line,
-    rendered,
     avra_head,
     avra_spelled,
     avra_home_of,
-    avra_shown,
     written_scheme,
     voiced_at,
     parsed_file,
     read_tree,
 }
 use tasks_held.{AvraLaying as TasksLaying}
+use told.{headline, help_line, rendered}
 use layer_index.{
     AvraFaceOutline,
     AvraFacesFrom,
@@ -1305,7 +1306,7 @@ impl AvraPackage {
     /// Each mistake typing finds in the files `files` of this package, said where it stands — in a definition anything
     /// reaches or not.
     fn typed_placed(files: List<AvraSourceFile>) -> List<AvraPlacedSaid> {
-        [self.placed_said(f, s) for f in files for s in self.mistyped(f).concat(self.broken_past(f))]
+        [self.placed_said(f, s) for f in files for s in self.mistyped(f).concat(self.broken_in(f))]
     }
 
     /// What a build of the program whose entry is this package's file at `path` warns of, as a reader reads it: all of its
@@ -1692,8 +1693,12 @@ impl AvraPackage {
     fn declared_layer() -> AvraDeclaredTypes { declared_types(self.files_in([AvraPart.Package]).map(self.placed)) }
 
     /// What this package's verbs give the language's own types, as a layer: the prelude's is asked, one answer beneath every file.
+    /// A package that writes no verb says nothing of what those types lack.
     @question
-    fn verbs_layer() -> AvraDeclaredTypes { prelude_layer(self.verbs()) }
+    fn verbs_layer() -> AvraDeclaredTypes {
+        let verbs = self.verbs()
+        prelude_layer(verbs, all: !verbs.is_empty())
+    }
 
     /// The directories the files of this package's module `module` stand in, as its homes name them.
     @question
@@ -1734,7 +1739,7 @@ impl AvraPackage {
         AvraDefinitionSaid {
             refused: said_in_order(said, (s) -> s.refused),
             warned: said_in_order(said, (s) -> s.warned),
-            owing: said.any(it.said.owing),
+            astray: said_in_order(said, (s) -> s.astray),
         }
     }
 
@@ -1744,7 +1749,7 @@ impl AvraPackage {
     @whole("a definition is its texts: one of them moved is another definition")
     fn definition_typed(file: AvraSourceFile, texts: List<string>) -> AvraDefinitionSaid {
         let types = self.typed_items(file, texts)
-        AvraDefinitionSaid { refused: types.said, warned: types.warned, owing: !types.owed.is_empty() }
+        AvraDefinitionSaid { refused: types.said, warned: types.warned, astray: self.reaches_astray(file, texts) }
     }
 
     /// Each definition of the file `file`: each item that stands alone, an impl's each method one, then its statements
@@ -1889,8 +1894,6 @@ impl AvraPackage {
         )
     }
 
-    /// Whether the fn `symbol` names, as this package reads it, can read a context: where its body — or a fn it reaches
-    /// — reads one, or calls a value of fn type.
     /// Whether the fn `symbol` names, as this package reads it, can read the context `context`: where its body — or a fn
     /// it reaches — reads it, or calls a value of fn type.
     @least
@@ -1902,6 +1905,8 @@ impl AvraPackage {
         )
     }
 
+    /// Whether the fn `symbol` names, as this package reads it, can read a context: where its body — or a fn it reaches
+    /// — reads one, or calls a value of fn type.
     @least
     fn reads_context(symbol: AvraSymbol) -> bool {
         body_reaches(
@@ -1968,33 +1973,6 @@ impl AvraPackage {
 
     /// This package's call sites, filed file by file: how many.
     fn calls_filed() -> int { self.sources().map(self.calls_filed_in).sum() }
-
-    /// Every fn a question of the program at `entry` reaches through calls.
-    @question
-    fn question_reach(entry: string?) -> Map<string, bool> {
-        mut seen: Map<string, bool> = {}
-        let packages = if entry == null { [self.name] } else { self.linked_packages(entry) }
-        mut todo = [AvraReach { symbol: s, package: p } for p in packages for f in AvraPackage { name: p }.sources() for s in AvraPackage { name: p }.questions_in(f)]
-        mut i = 0
-        while i < todo.length {
-            let r = todo[i]
-            i = i + 1
-            let key = "${r.symbol.package ?? r.package} ${r.symbol.spelled()}"
-            if seen.has(key) { continue }
-            seen.set(key, true)
-            for n in body_calls_of(r).defined { todo.push(n) }
-        }
-        seen
-    }
-
-    fn question_reached(symbol: AvraSymbol, entry: string?) -> bool {
-        let pkg = symbol.package ?? self.name
-        self.question_reach(entry).has("${pkg} ${symbol.spelled()}")
-    }
-
-    /// Whether a question of the program at `path` reaches the fn a symbol names: what a context read no told field
-    /// names in that fn is refused for, in that program alone.
-    fn questioned(path: string) -> fn(AvraSymbol) -> bool { (s) -> self.question_reached(s, program_path(path)) }
 
     /// What the definition made of the item texts `texts` of the file `file` is lowered and resolved under — `instance`
     /// over its filling, a collect `in closure` gathering in the closure of the program `linking` names, else this package's.
@@ -2268,14 +2246,14 @@ impl AvraPackage {
     /// them, the host fns it calls, and what a generator could not make in a file it asks — never for another package's
     /// file or item it never reaches, which a check of that package says.
     /// Whole, its code and every refusal worded: what a build asks is `reached`, and this only where that does not stand.
-    fn program(path: string) -> AvraBuilt {
+    /// `on` is the host that stands beside it.
+    fn program(path: string, on: AvraHost? = null) -> AvraBuilt {
         // walked first, so every piece it asks is worked out across cores
-        let _ = self.reached(path)
+        let _ = self.reached(path, on)
         let entry = AvraSourceFile.Written(path)
         let top = self.statements(entry)
-        let reaches = self.questioned(path)
         let first = placed_in_file(
-            self.piece(entry, top.texts, null, self.file(path), true, null).owed(reaches),
+            self.piece(entry, top.texts, null, self.file(path), true, null),
             top,
         )
         let _ = self.resolved(entry, top, null)
@@ -2294,7 +2272,7 @@ impl AvraPackage {
         }
         for w in first.wanted { work.instances.put(w.symbol, w) }
         let judged = unjudged()
-        mut todo = asked_by(first).concat(self.hosted_body_symbols(path))
+        mut todo = asked_by(first).concat(self.hosted_body_symbols(path, on))
         mut next = 0
         while next < todo.length {
             let symbol = todo[next]
@@ -2303,25 +2281,23 @@ impl AvraPackage {
             let d = a.ask.definer
             let owner = AvraPackage { name: d.package }
             let made = owner.definition(d)
-            let p = owner
-                .linked_piece(
-                    d,
-                    a.instance,
-                    if owner.gathers_linked(d) { self.file(program_path(path)) } else { null },
-                )
-                .owed(reaches)
+            let p = owner.linked_piece(
+                d,
+                a.instance,
+                if owner.gathers_linked(d) { self.file(program_path(path)) } else { null },
+            )
             let _ = owner.resolved(d.file, made, a.instance)
             work.take(symbol, placed_in_file(p, made), d.in_package())
             todo.extend(asked_by(p))
             if judged.judges_now(work.calls.get().length, widest_wanted(p.wanted)) { work.judge() }
         }
         work.judge()
-        let rows = self.hosted_body_rows(path)
-        let bodyHosts = self.hosted_body_symbols(path)
+        let rows = self.hosted_body_rows(path, on)
+        let bodyHosts = self.hosted_body_symbols(path, on)
         work.units.set(work.units.get().map((u) -> self.hosted_unit(u, rows, bodyHosts)))
         work.built(
             first.lowered,
-            self.said_beside(path, work.reach(self.in_package(entry), first.lowered)),
+            self.said_beside(path, work.reach(self.in_package(entry), first.lowered), on),
         )
     }
 
@@ -2415,8 +2391,14 @@ impl AvraPackage {
         verbs_of(files, "")
     }
 
-    /// The definition made of the item texts `texts` of the file `file`, typed under what it sees of `names`.
-    fn typed_reading(file: AvraSourceFile, texts: List<string>, names: List<string>) -> AvraTypedFile {
+    /// The definition made of the item texts `texts` of the file `file`, typed under what it sees of `names`, or read
+    /// again by `before`, what typing it so answered.
+    fn typed_reading(
+        file: AvraSourceFile,
+        texts: List<string>,
+        names: List<string>,
+        before: SyntaxTyped? = null,
+    ) -> AvraTypedFile {
         let own = self.definition_types(file, texts, names)
         typed_under(
             self.reading_tree(file, texts),
@@ -2426,6 +2408,18 @@ impl AvraPackage {
             (n) -> self.head_in(file, n),
             self.binders(file, texts),
             self.file_home(file) with { file: file },
+            before,
+        )
+    }
+
+    /// The definition made of the item texts `texts` of the file `file` as it was typed, read again with what it sees: what a
+    /// law of what it calls or reads asks, nothing solved a second time.
+    fn typed_kept(file: AvraSourceFile, texts: List<string>) -> AvraTypedFile {
+        self.typed_reading(
+            file,
+            texts,
+            self.names_read(file, texts),
+            typed_before(self.typed_file(file, texts).types.at),
         )
     }
 
@@ -2909,12 +2903,6 @@ fn placed_within(item: AvraSpan, place: AvraSpan?) -> AvraSpan {
     AvraSpan { from: item.from + w.from, to: item.from + w.to }
 }
 
-/// A step of a generic's parameter into another's: the call fills `to` with `from` itself, or with a type holding it.
-type AvraGrowth = { from: AvraSeatOf, to: AvraSeatOf, grows: bool }
-
-/// A type parameter of a generic fn, by the fn's symbol and the parameter's place.
-type AvraSeatOf = { owner: AvraSymbol, param: int }
-
 /// A call, by the generic making it and where it stands.
 type AvraCallAt = { caller: AvraSymbol, span: AvraSpan }
 
@@ -3090,78 +3078,6 @@ export impl AvraAnnotated {
 /// The trait `@std.meta` marks each type an annotation's fn answers declarations by with.
 const DECLARES: string = "Declares"
 
-/// The steps the call `c` makes from its caller's parameters into its callee's.
-fn growths(c: AvraInstanceCall) -> List<AvraGrowth> {
-    [AvraGrowth {
-        from: AvraSeatOf { owner: c.caller, param: v },
-        to: AvraSeatOf { owner: c.callee, param: u },
-        grows: !t.args().is_empty(),
-    } for u, t in c.fills for v in t.params() if c.own.contains(v)]
-}
-
-/// The cycles the steps of `calls` stand on: each seat by its strongly connected component, so a step stands on a
-/// cycle exactly where both its ends share one.
-fn cycles_of(calls: List<AvraInstanceCall>) -> Map<AvraSeatOf, int> {
-    let steps = calls.flat_map(growths)
-    let out = steps.grouped_by(it.from)
-    components(steps.map(it.from), (at) -> (out.get(at) ?? []).map(it.to))
-}
-
-/// Whether the call `c` grows a parameter on a cycle, `cycles` its steps' components: the steps back from what it fills
-/// reach what it fills it from, so each instance along the cycle wants a wider one.
-fn looping(c: AvraInstanceCall, cycles: Map<AvraSeatOf, int>) -> bool {
-    growths(c).any((g) -> g.grows && cycles.get(g.from) == cycles.get(g.to))
-}
-
-/// Whether any of `calls` grows a parameter on a cycle of them, so what they want has no end.
-export fn endless(calls: List<AvraInstanceCall>) -> bool {
-    let cycles = cycles_of(calls)
-    calls.any((c) -> looping(c, cycles))
-}
-
-/// WHEN A WALK'S CALLS ARE JUDGED: at each of its first few, then each time they or the widest instance they want are
-/// twice what they were when last judged, and once at its end. A walk without end makes ever more calls, so it stops
-/// before it made twice those it had, and where each call doubles what it wants, at the first; one that ends is judged a
-/// few times whatever its length.
-export type AvraJudged = { calls: Cell<int>, width: Cell<int> }
-
-/// A walk nothing was judged of.
-export fn unjudged() -> AvraJudged { AvraJudged { calls: Cell.new(0), width: Cell.new(0) } }
-
-/// How many calls are judged one by one.
-const FEW_CALLS: int = 8
-
-impl AvraJudged {
-    /// Whether a walk that has made `calls` calls, the widest instance the last of them wants `widest` wide, is judged now;
-    /// where it is, what it had is noted, so it is judged next at twice that.
-    fn judges_now(calls: int, widest: int) -> bool {
-        if calls == self.calls.get() { return false }
-        let more = calls <= FEW_CALLS || calls >= 2 * self.calls.get()
-        let wider = widest >= 2 * self.width.get()
-        if !more && !wider { return false }
-        self.calls.set(calls)
-        if widest > self.width.get() { self.width.set(widest) }
-        true
-    }
-}
-
-/// How wide the widest type an instance of `wanted` is filled with is.
-export fn widest_wanted(wanted: List<AvraInstanced>) -> int { [t.width() for v in wanted for t in v.filling].max() ?? 0 }
-
-/// A generic called, on a cycle of calls back to itself, at a type wider than the one it was called at wants a new
-/// instance for every one it lowers.
-fn expansive(c: AvraInstanceCall) -> AvraVoice {
-    let callee = shown_fn(c.callee)
-    let how = if c.callee == c.caller { "calls itself" } else { "is called by `${shown_fn(c.caller)}`, which it reaches," }
-    AvraVoice {
-        said: "`${callee}` ${how} at `${c.fills.values().map(avra_shown(it.with_param_names(c.own_names))).join(", ")}`, wider than its own type argument — each instance would want a wider one, without end",
-        help: "call it at its own type parameter, or carry the growing part as a value",
-    }
-}
-
-/// A fn's symbol as its source names it: its member, or its head's name with its placing dropped.
-fn shown_fn(symbol: AvraSymbol) -> string { symbol.member ?? symbol.head?.name() ?? "" }
-
 impl AvraPackageFile {
     /// Its text: as written, or as its file's annotations make it; none where it cannot be read.
     fn text() -> string? { AvraPackage { name: self.package }.text_of(self.file) }
@@ -3236,7 +3152,7 @@ impl AvraWork {
             entry: entry,
             files: self.homes.get().concat(asked.keys().map(it.in_package())).distinct_by(it.shown()),
             asks: (d) -> asked.has(d),
-            astray: asked.keys().filter((d) -> AvraPackage { name: d.package }.breaks_past(d)),
+            astray: asked.keys().filter((d) -> AvraPackage { name: d.package }.breaks_by_reach(d)),
             hosted: first.hosted.concat(self.units.get().flat_map(it.hosted)).map(it.name).distinct(),
         }
     }
@@ -3283,7 +3199,9 @@ impl AvraWork {
             let i? = units.find_index((u) -> u.symbol == c.within) else { continue }
             self.units.set_at(
                 i,
-                units[i] with { refused: units[i].refused.concat([AvraSaid { span: c.span, voice: expansive(c) }]) },
+                units[i] with { refused: units[i].refused.concat(
+                    [AvraSaid { span: c.span, voice: let_through(expansive(c)) }],
+                ) },
             )
         }
     }
@@ -3360,9 +3278,9 @@ export fn said_item(s: AvraPlacedSaid) -> AvraItem? {
     AvraPackage { name: s.file.package }.read(s.file.file).items.find((i) -> i.span.holds(s.span))
 }
 
-/// What typing says: what it refuses, what it warns of, and whether it leaves its package something to judge.
+/// What is said of a definition: what typing refuses and warns of, and each law it breaks by what its calls reach.
 @Encoded
-type AvraDefinitionSaid = { refused: List<AvraSaid>, warned: List<AvraSaid>, owing: bool }
+type AvraDefinitionSaid = { refused: List<AvraSaid>, warned: List<AvraSaid>, astray: List<AvraSaid> }
 
 /// What typing says of the definition `of`, by its own texts.
 type AvraDefinitionTold = { of: AvraDefinition, said: AvraDefinitionSaid }

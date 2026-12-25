@@ -3,7 +3,7 @@
 //!
 //! COST: one probe of the called name's signature, or of its receiver's member, a call, kept for each law that asks; one
 //! match of the scheme.
-use @std.syntax.{FN, SPREAD, SyntaxHead, SyntaxType, made_type}
+use @std.syntax.{FN, SPREAD, SyntaxHead, SyntaxSpan, SyntaxType, made_type}
 use aliases.{AvraLayers as AliasLayers}
 use avra.{AvraArgument, AvraPostfix, AvraPrimary, AvraStep}
 use items.{AvraScheme, AvraTypeMember, RECEIVER}
@@ -11,11 +11,11 @@ use layouts.{LANGUAGE_TYPES, avra_seat_stated, avra_seat_writes_through, avra_se
 use places_written.{AvraTypedFile as PlacesFile}
 use standing.{AvraTypedFile as StandingFile}
 use type_names.{declares_type, owned_here}
-use types.{AvraTypedFile}
+use types.{AvraFileRead, AvraTypedFile}
 
-/// A fn called: its name and its scheme, the place of the seat its first argument fills, the node it is read at, and the
-/// type it is a member of, where it is one.
-export type AvraCalled = { name: string, scheme: AvraScheme, from: int, at: int, receiver: SyntaxType? = null }
+/// A fn called: its name and its scheme, the place of the seat its first argument fills, the node it is read at, and where it is
+/// a member, that member and the type it is one of.
+export type AvraCalled = { name: string, scheme: AvraScheme, from: int, at: int, receiver: SyntaxType? = null, member: AvraTypeMember? = null }
 
 /// A member a step calls, whether the call writes the place it is called on, and whether the program declares it.
 export type AvraMemberRead = { member: AvraTypeMember, writes: bool, declared: bool }
@@ -44,6 +44,11 @@ export impl AvraCallRead {
 }
 
 export impl AvraTypedFile {
+    /// Whether a scope of this file defines the name `word` the node `e` reads, whatever names what fills it reads beside it.
+    fn binds(e: int, word: string) -> bool {
+        self.read_under(e).any((r) -> !r.signed() && r.reference.name == word)
+    }
+
     /// The node of what the step `e` calls, which stands before it; none where it calls nothing.
     fn callee_of(e: int) -> int? {
         let at = self.standing.callees[e]
@@ -79,7 +84,7 @@ export impl AvraTypedFile {
     /// The name read at `callee`, its type arguments written or left off; none where it is no name.
     fn callee_name(callee: int) -> string? {
         let read = AvraPrimary { tree: self.meant.tree, at: callee }
-        read.name() ?? read.generic()?.name()
+        name_alone(read) ?? read.generic()?.name()
     }
 
     /// Whether a scope of this file defines the name the node `e` alone reads.
@@ -88,7 +93,7 @@ export impl AvraTypedFile {
     /// Whether `callee` names a type, whose call makes a value of that type of its shape.
     fn converts(callee: int) -> bool {
         let name? = self.callee_name(callee) else { return false }
-        !self.defines(callee) && self.seen.first(self.head(name), declares_type) != null
+        !self.binds(callee, name) && self.seen.first(self.head(name), declares_type) != null
     }
 
     /// The call the step `e` makes, read once for every law that asks; one of nothing where it makes none.
@@ -118,13 +123,19 @@ export impl AvraTypedFile {
         c.scheme.seats.drop(c.from)
     }
 
-    /// Whether the primary `p` is a type's own name: no binding of the file's, and no value declared by a signature — a
-    /// const, a `state` — which is read for what it holds.
-    fn reads_a_type(p: AvraPrimary?) -> bool {
-        let named? = p?.name() else { return false }
-        let head = self.head(named)
-        if self.defines(p!.at) || !self.seen.names_type(head) { return false }
-        !(self.seen.signature(head)?.held ?? false)
+    /// Whether the primary `p` is a type's own name.
+    fn reads_a_type(p: AvraPrimary?) -> bool { p != null && self.type_named_at(p!.at) != null }
+
+    /// The type whose own name the primary `e` reads, alone or over what fills it, a type parameter's own too: none where it is a
+    /// binding of the file's, or a value a signature declares — a const, a `state` — which is read for what it holds.
+    fn type_named_at(e: int) -> SyntaxHead? {
+        let word? = self.callee_name(e) else { return null }
+        let own = self.typed.type_at(e).head()
+        if own?.name() == word && self.seen.any(own!, it.parameter) { return own }
+        let head = self.head(word)
+        if self.binds(e, word) ||
+            !self.seen.names_type(head) ||
+            self.seen.signature(head)?.held == true { null } else { head }
     }
 
     /// How many type arguments what the name `name`, read at the node `e`, resolves to takes: a value or a type parameter a
@@ -155,7 +166,7 @@ impl AvraTypedFile {
     /// The call `e` of the value `callee`, which stands on nothing.
     fn name_called(e: int, callee: int) -> AvraCallRead {
         let name = self.callee_name(callee)
-        let scheme = if name == null || self.defines(callee) { null } else { self.seen.signature(self.head(name!)) }
+        let scheme = if name == null || self.binds(callee, name!) { null } else { self.seen.signature(self.head(name!)) }
         let called = if scheme == null { null } else { AvraCalled { name: name!, scheme: scheme!, from: 0, at: callee } }
         let read = AvraCallRead { at: e, called: called }.marked(
             avra_seats(self.callee_type(callee)),
@@ -176,7 +187,7 @@ impl AvraTypedFile {
         let among = if head == null { [] } else { self.seen.members_of(head!, name) }
         let mine = if own.head() == head { among } else if own.head() == null { [] } else { self.seen.members_of(own.head()!, name) }
         let served = mine.find(it.serves(own))
-        let read = plain with { called: if served == null { null } else { AvraCalled { name: name, scheme: served!.scheme, from: 1, at: callee, receiver: own } } }
+        let read = plain with { called: if served == null { null } else { AvraCalled { name: name, scheme: served!.scheme, from: 1, at: callee, receiver: own, member: served } } }
         let m = among.find(it.serves(owner)) ?? among.first()
         if m == null || m!.property { return read.marked(avra_seats(self.callee_type(callee))) }
         let member = AvraMemberRead {
@@ -191,11 +202,26 @@ impl AvraTypedFile {
     fn type_before(n: int) -> SyntaxHead? {
         if self.beside(n) != null { return null }
         let first = AvraPostfix { tree: self.meant.tree, at: self.around(n)! }.primary()
-        if self.reads_a_type(first) { self.head(first!.name()!) } else { null }
+        if first == null { null } else { self.type_named_at(first!.at) }
     }
 }
 
 impl AvraCallRead {
     /// This call, whose arguments fill `seats`.
     fn marked(seats: List<SyntaxType>) -> AvraCallRead { self with { seat_writes: seats.any(avra_seat_writes_through), states: seats.any(avra_seat_stated) } }
+}
+
+/// Whether the step `s` waits for a task: `.await`, or `?.await` where the task may be absent.
+export fn awaits(s: AvraStep) -> bool { s.awaited() != null || s.asked() != null && s.named()?.written() == "await" }
+
+/// The name the primary `p` reads, a soft word (`then`, `given`) a name as any other; none where it is more than a name.
+export fn name_alone(p: AvraPrimary) -> string? { p.name() ?? p.soft()?.written() }
+
+/// Where the node `e` stands in the file `f` as written: a step reaching back over what it is a step of.
+export fn call_span(f: AvraFileRead, e: int) -> SyntaxSpan? {
+    let t = f.meant.tree
+    let own? = f.source.span_of(f.meant.origins[e]) else { return null }
+    if t.rule_of(e) != parse_avra_rule_id_step { return own }
+    let path? = f.source.span_of(f.meant.origins[t.around(e) ?? e]) else { return own }
+    SyntaxSpan { from: path.from, to: own.to }
 }

@@ -20,6 +20,7 @@ use @std.syntax.{
     SyntaxType,
     UNION,
     coverage,
+    members_worn,
     param_type,
     shown as cover_shown,
     written_type,
@@ -42,6 +43,7 @@ use features.destructure.covers.{
     list_reach,
     record_patterns,
 }
+use features.unions.checks.{AvraTypedFile as UnionsTyped}
 use features.unions.covers.{member_ctors}
 use items.{AvraLaid, AvraVoice}
 use layouts.{
@@ -98,6 +100,8 @@ export impl AvraTypedFile {
             made: Cell.new([]),
             placed: Cell.new({}),
             lists: list_reach(tree, m),
+            head: self.head,
+            word: (h) -> self.word_for(h),
             records: [h! for e in record_patterns(tree, m) for h in [self.typed.head_of(e)] if h != null],
         }
     }
@@ -115,7 +119,7 @@ export impl AvraTypedFile {
         let read = [CoverArm { pat: c.alternatives(a.patterns, ty) ?? CoverPat.Or([]), guarded: a.guarded } for a in arms]
         let space = CoverSpace { types: c.types.get() }
         if coverage(space, ty, read).missing == null { return [] }
-        let members = (c.made.get()[ty] ?? []).filter(it.member)
+        let members = (c.made.get()[ty] ?? []).filter(it.member != null)
         if members.is_empty() { return whole }
         let others = (i: int) -> [CoverArm { pat: CoverPat.Ctor(j, [CoverPat.Any]), guarded: false } for j in 0..members.length if j != i]
         [written_type(k.fields[0], MARKS) for i, k in members if coverage(space, ty, read.concat(others(i))).missing != null]
@@ -150,24 +154,26 @@ fn term_at(terms: SyntaxTerms, s: int) -> SyntaxTermWritten {
 }
 
 /// A type's constructors: its name, as a pattern writes it, the types of its fields, how it is written, and the names of
-/// its fields where it is a record; a `member` is a union's, which a pattern may name alone.
+/// its fields where it is a record; a `member` is the type a union's is, which a pattern may name alone.
 export type AvraCtor = {
     name: string,
     fields: List<SyntaxTermWritten>,
     form: CoverForm = CoverForm.Named,
     named: List<string> = [],
-    member: bool = false,
+    member: SyntaxHead? = null,
 }
 
 /// The types a match reaches, being placed, a named one as what it stands over: each type's coverage type, its constructors — none where it is not known
 /// whole, no one of them where it is open — and each type's place by the type it is; and what the match takes apart: how
-/// far its list patterns read, and the records its patterns name.
+/// far its list patterns read, the records its patterns name, and what each word of the file is declared by, and back.
 export type AvraCovering = {
     seen: AvraLayers,
     types: Cell<List<CoverType>>,
     made: Cell<List<List<AvraCtor>?>>,
     placed: Cell<Map<SyntaxType, int>>,
     lists: AvraListReach?,
+    head: fn(string) -> SyntaxHead,
+    word: fn(SyntaxHead) -> string,
     records: List<SyntaxHead>,
 }
 
@@ -194,7 +200,7 @@ impl AvraCovering {
     fn known(ty: int) -> bool { self.made.get()[ty] != null }
 
     /// Whether the type at `ty` is a union.
-    fn of_members(ty: int) -> bool { self.made_by(ty, it.member) != null }
+    fn of_members(ty: int) -> bool { self.made_by(ty, it.member != null) != null }
 
     /// The constructor of the type at `ty` that `test` holds of; none where it has none.
     fn made_by(ty: int, test: fn(AvraCtor) -> bool) -> int? { (self.made.get()[ty] ?? []).find_index(test) }
@@ -224,7 +230,7 @@ impl AvraCovering {
                 AvraCtor { name: ".Err", fields: [args[1]] },
             ]
         }
-        if head == UNION { return member_ctors(args) }
+        if head == UNION { return member_ctors(args, self.word) }
         let reach = self.lists
         if head == LIST && args.length == 1 && reach != null { return list_ctors(args[0], reach!) }
         // A language type that is neither is open: no finite list of constructors names its values.
@@ -289,12 +295,17 @@ impl AvraCovering {
     }
 
     /// Whether the pattern `p` names a variant the type at `ty` has none of.
-    fn names_none(p: AvraPattern, ty: int) -> bool { p.variant() != null && self.made_by(ty, it.name == ".${p.variant()!.written()}") == null }
+    fn names_none(p: AvraPattern, ty: int) -> bool { p.variant() != null && self.variant_at(ty, p.variant()!.written()) == null }
+
+    /// The constructor of the type at `ty` the word `word` names: a union's by the member it is, any other's by its own name.
+    fn variant_at(ty: int, word: string) -> int? {
+        if !self.of_members(ty) { return self.made_by(ty, it.name == ".${word}") }
+        members_worn((self.made.get()[ty] ?? []).map(it.member), word, (self.head)(word)).first()
+    }
 
     /// The variant pattern `p` over the type at `ty`, its payload's patterns over its fields' types.
     fn variant(p: AvraPattern, ty: int) -> CoverPat? {
-        let name = ".${p.variant()?.written() ?? ""}"
-        let c? = self.made_by(ty, it.name == name) else { return null }
+        let c? = self.variant_at(ty, p.variant()?.written() ?? "") else { return null }
         let fields = self.fields(ty, c)
         let parts = p.either()
         if parts.is_empty() && self.of_members(ty) { return CoverPat.Ctor(c, [CoverPat.Any]) }

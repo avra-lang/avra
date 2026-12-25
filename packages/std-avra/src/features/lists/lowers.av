@@ -3,8 +3,8 @@ use @std.ir.{Ins, Layout, Level, Operation, Reg, Slot, Static, StaticBox}
 use @std.meta.{source}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{SyntaxLowered, SyntaxType}
-use items.{AvraVoice}
 use avra.{AvraComp}
+use features.lists.voices.{unpopped}
 use layouts.{avra_element, avra_element_type}
 use filling.{AvraLowering as FillingLowering}
 use fitted.mod.{AvraLowering as FittedLowering}
@@ -187,13 +187,6 @@ fn list_contains(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, at, zero))
 }
 
-/// A list's `pop` takes a value one word wide so far.
-fn unpopped(l: string) -> AvraVoice {
-    AvraVoice {
-        said: "`pop` takes an element laid out `${l}` off a list, which is not lowered yet",
-    }
-}
-
 export impl AvraLowering {
     /// The empty list laid out `l` of elements laid out `elem`: the binary's own, one for lists of words and one for lists
     /// of boxes, which the first write through any holder of it opens.
@@ -277,16 +270,29 @@ export impl AvraLowering {
         match l {
             .Word or .Truth or .Real -> self.row_called("avra_array_pop", [xs], l),
             .Boxed(_) -> self.row_called("avra_array_pop_owned", [xs], l),
-            .Fields(parts) -> {
-                let last_first = [self.popped(e, xs, parts[parts.length - 1 - j]) for j in 0..parts.length]
-                if last_first.any(it == null) { return null }
-                self.minted(
-                    l,
-                    (r) -> Ins.Pack(r, [last_first[parts.length - 1 - j]! for j in 0..parts.length]),
+            .Fields(_) -> self.popped_parts(e, xs, l),
+            .Maybe(inner) -> {
+                if !l.one_cell() { return self.popped_parts(e, xs, l) }
+                let there = self.minted(
+                    Layout.Truth,
+                    (r) -> Ins.CallRt(r, "avra_array_last_present", [xs]),
                 )
+                let held? = self.popped(e, xs, inner) else { return null }
+                self.minted(l, (r) -> Ins.Pack(r, [there, held]))
             },
-            .Void or .Bare or .Tagged(_) or .Maybe(_) -> self.refuse(e, unpopped(l.spelled())),
+            .Void or .Bare or .Tagged(_) -> self.refuse(e, unpopped()),
         }
+    }
+
+    /// The last value laid out `l`, of several cells, the list `xs` holds, each part taken off it from the end.
+    fn popped_parts(e: int, xs: Reg, l: Layout) -> Reg? {
+        let parts = l.parts()
+        let last_first = [self.popped(e, xs, parts[parts.length - 1 - j]) for j in 0..parts.length]
+        if last_first.any(it == null) { return null }
+        self.minted(
+            l,
+            (r) -> Ins.Pack(r, [last_first[parts.length - 1 - j]! for j in 0..parts.length]),
+        )
     }
 
     /// The index of the first element of the list `c` asks equal to the value it hands, else -1 — elements compared by

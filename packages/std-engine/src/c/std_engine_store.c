@@ -48,7 +48,7 @@
 #include "avra_box.h"
 #include "avra_cores.h"
 
-int avra_lock_taken(int fd, int how);
+int avra_lock_taken(int fd, int how, int again);
 void avra_lock_ended(int fd);
 
 /* This process's number, asked of the system once: a fork's child asks for its own. */
@@ -212,7 +212,7 @@ static int lock_taken(const char* dir, const char* name, int how) {
     char file[1200];
     snprintf(file, sizeof file, "%s/%s", dir, name);
     int fd = lock_opened(file);
-    if (fd < 0 || avra_lock_taken(fd, how) == 0) return fd;
+    if (fd < 0 || avra_lock_taken(fd, how, 0) == 0) return fd;
     close(fd);
     return -1;
 }
@@ -1448,7 +1448,7 @@ void avra_engine_store_close(void* p) {
     }
     lease_ended(&s->begun);
     int held[] = { s->standing, s->number_fd, s->turn };
-    for (int k = 0; k < 3 && s->holder == own_process; k++) lock_let_go(held[k]);
+    for (int k = 0; k < 3 && s->holder == own_process; k++) close(held[k]);
     tiers_closed(s);
     free(s->named);
     scanned_gone(s);
@@ -2175,8 +2175,7 @@ int64_t avra_engine_store_turn_taken(void* p) {
     Store* s = p;
     held_here(s);
     if (s->turn < 0) return s->turn = lock_taken(s->dir, "turn", LOCK_EX);
-    avra_lock_taken(s->turn, LOCK_EX);
-    return s->turn;
+    return avra_lock_taken(s->turn, LOCK_EX, 0) == 0 ? s->turn : -1;
 }
 
 void avra_engine_store_turn_ended(int64_t turn) { avra_lock_ended((int)turn); }

@@ -1,15 +1,15 @@
 //! ASSET'S LAWS: a file a program takes in as it is built is one the build can take in, whether anything reads the value or
-//! not. The path of an `embed`, a `provided` or an `asset` is a literal; the file stands inside its package, is reached
+//! not. An `asset` says the kind it is read as, and that kind reads a file; the path of an `embed`, a `provided` or an `asset` is a literal; the file stands inside its package, is reached
 //! through no link, and gives what is asked of it.
 //!
 //! COST: one look at the name before each call of one argument; the file is asked of the calls that take one in alone.
-use @std.syntax.{SyntaxTree}
+use @std.syntax.{SyntaxType}
 use avra.{AvraAsset_, AvraStep, parse_avra_rule_id_asset_, parse_avra_rule_id_step}
 use called.{AvraTypedFile as CalledFile}
 use features.asset.embed.{path_literal}
-use features.asset.lowers.{EMBED_HEAD, PROVIDED_HEAD, provided_octets}
-use features.asset.voices.{ASSET_COMPUTED}
-use items.{AvraVoice, unquote_text}
+use features.asset.lowers.{EMBED_HEAD, PROVIDE, PROVIDED_HEAD, provided_octets}
+use features.asset.voices.{ASSET_COMPUTED, ASSET_UNPINNED, ASSET_UNPROVIDED}
+use items.{AvraVoice, avra_shown, unquote_text}
 use laws.{AvraFault, law}
 use package.{AvraPackage}
 use types.{AvraTypedFile}
@@ -23,14 +23,19 @@ fn call_takes_none(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let rel? = path_literal(t.meant.tree, given[0].expr()?.at ?? given[0].at) else {
         return [AvraFault { at: e, voice: ASSET_COMPUTED.said({"word": word}) }]
     }
-    t.file_untaken(e, word, rel)
+    let unread = if word == "embed" { [] } else { t.unprovided(e, t.typed.type_at(e)) }
+    if unread.is_empty() { t.file_untaken(e, word, rel) } else { unread }
 }
 
 /// The `asset` at `e` of `t`, whose file the build cannot take in.
 @law(parse_avra_rule_id_asset_)
 fn asset_takes_none(t: AvraTypedFile, e: int) -> List<AvraFault> {
-    let written? = AvraAsset_ { tree: t.meant.tree, at: e }.str()?.text() else { return [] }
-    t.file_untaken(e, "asset", unquote_text(written))
+    let a = AvraAsset_ { tree: t.meant.tree, at: e }
+    let name? = a.ident() else { return [] }
+    if a.ty() == null { return [AvraFault { at: e, voice: ASSET_UNPINNED.said({"name": name.written()}) }] }
+    let written? = a.str()?.text() else { return [] }
+    let unread = t.unprovided(e, t.typed.type_at(name.at))
+    if unread.is_empty() { t.file_untaken(e, "asset", unquote_text(written)) } else { unread }
 }
 
 impl AvraTypedFile {
@@ -44,6 +49,16 @@ impl AvraTypedFile {
             head == PROVIDED_HEAD -> "provided"
             _ -> null
         }
+    }
+
+    /// Why `e` reads no file as the kind `kind`: it declares no `static fn provide`; nothing of a type parameter, whose bound
+    /// says it, or of a type this file does not know.
+    fn unprovided(e: int, kind: SyntaxType) -> List<AvraFault> {
+        let head? = kind.head() else { return [] }
+        if !self.seen.names_type(head) ||
+            self.seen.any(head, it.parameter) ||
+            self.seen.members_of(head, PROVIDE).any(it.on_type) { return [] }
+        [AvraFault { at: e, voice: ASSET_UNPROVIDED.said({"kind": avra_shown(kind)}) }]
     }
 
     /// Why the file `rel` names, taken in by `word` at `e`, cannot be: nothing in a file read alone, which stands in no

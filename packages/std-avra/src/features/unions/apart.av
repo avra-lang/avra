@@ -1,0 +1,159 @@
+//! A UNION'S MEMBERS ARE TOLD APART: a pattern names a member by its type's name, never by what that type is over, so two
+//! members of one name — `List<int> or List<string>` — are two a pattern would both take, and a value of either is lost in
+//! it. Refused where the union is written; where only a type parameter's filling makes two alike, where it is filled: the
+//! type applied, the literal made, the call, and for a call in a generic body, the call that made the instance.
+//!
+//! COST: each written type one read of its members; each application of a declared generic, and each call of a generic fn,
+//! one walk of the types it declares, a type met once.
+use @std.engine.marks.{whole}
+use @std.syntax.{FN, NULLABLE, SyntaxHead, SyntaxTree, SyntaxType, UNION}
+use avra.{
+    AvraTy_atom,
+    parse_avra_rule_id_instance,
+    parse_avra_rule_id_led,
+    parse_avra_rule_id_record,
+    parse_avra_rule_id_step,
+    parse_avra_rule_id_ty,
+    parse_avra_rule_id_ty_atom,
+}
+use called.{AvraTypedFile as CalledFile}
+use features.unions.voices.{UNION_ALIKE, UNION_FILLED_ALIKE}
+use items.{AvraScheme, AvraVoice, avra_shown}
+use laws.{AvraFault, AvraTelling, law}
+use layouts.{AvraLaying, avra_payloads, union_members}
+use lowers.{AvraLowering}
+use type_names.{type_written}
+use types.{AvraTypedFile}
+use voices.{AvraVoiceRow}
+
+/// A union and two of its members one pattern would both take.
+type AvraAlike = { union: SyntaxType, one: SyntaxType, other: SyntaxType }
+
+/// The type at `e` of `t`, a union written with two members alike.
+@law(parse_avra_rule_id_ty)
+fn written_alike(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let a? = alike(type_written(t, t.meant.tree, e)) else { return [] }
+    [AvraFault { at: e, voice: a.said(UNION_ALIKE), told: AvraTelling.Instead }]
+}
+
+/// The type at `e` of `t`, a declared one whose arguments make two members of a union it holds alike.
+@law(parse_avra_rule_id_ty_atom)
+fn applied_alike(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    if AvraTy_atom { tree: t.meant.tree, at: e }.targs() == null { [] } else { filled_alike(e, t.seen.laying().applied_alike(type_written(t, t.meant.tree, e), [])) }
+}
+
+/// The literal or instance at `e` of `t`, whose type's arguments, learned from it, make two members alike.
+@law(parse_avra_rule_id_record, parse_avra_rule_id_instance, parse_avra_rule_id_led)
+fn made_alike(t: AvraTypedFile, e: int) -> List<AvraFault> { filled_alike(e, t.seen.laying().applied_alike(t.typed.type_at(e), [])) }
+
+/// The call at `e` of `t`, of a generic fn whose seats or answer, as the call fills them, hold a union of two alike.
+@law(parse_avra_rule_id_step)
+fn called_alike(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let c? = t.called_at(e) else { return [] }
+    if c.scheme.names.is_empty() { [] } else { filled_alike(e, t.seen.laying().called_alike(c.scheme, t.call_fills(c))) }
+}
+
+/// What the node `e` is refused for, its filling making `a` of a union.
+fn filled_alike(e: int, a: AvraAlike?) -> List<AvraFault> {
+    if a == null { [] } else { [AvraFault { at: e, voice: a!.said(UNION_FILLED_ALIKE), told: AvraTelling.Instead }] }
+}
+
+export impl AvraLowering {
+    /// The call at `at` of the fn declared `declared`, its parameters filled as `matched`, refused where that makes two
+    /// members of a union alike, as the call's that filled this body: a body that is no instance is judged as it is typed.
+    fn fills_apart(at: int, declared: AvraScheme, matched: Map<int, SyntaxType>) {
+        if self.instancing == null { return }
+        let a? = self.laying.called_alike(declared, matched) else { return }
+        let _ = self.refuse(at, a.said(UNION_FILLED_ALIKE))
+    }
+
+    /// Why no pattern chooses among the members of the union `t`; none where each is told from the rest.
+    fn members_alike(t: SyntaxType) -> AvraVoice? {
+        let a? = alike(t) else { return null }
+        a.said(UNION_FILLED_ALIKE)
+    }
+}
+
+impl AvraLaying {
+    /// Two members alike of a union the fn declared `s` seats or answers, or a type it answers holds, once `fill` fills
+    /// its parameters: a value a seat takes was judged where it was made.
+    fn called_alike(s: AvraScheme, fill: Map<int, SyntaxType>) -> AvraAlike? {
+        let by = (i: int) -> fill.get(i)
+        let own = made_alike_by(s.ty, by)
+        if own != null { return own }
+        let answer? = s.ty.args().last() else { return null }
+        self.applied_alike(answer.mapped_params(by), [])
+    }
+
+    /// Two members alike of a union that a declared type `t` applies, or one it holds, is over once `t` fills it; none where
+    /// each is told from the rest. The declared types `met` are not opened again.
+    fn applied_alike(t: SyntaxType, met: List<SyntaxHead>) -> AvraAlike? {
+        let head? = t.head() else { return null }
+        let args = t.args()
+        let held = args.find_map((a) -> self.applied_alike(a, met))
+        if held != null || args.is_empty() || met.contains(head) { return held }
+        let by = (i: int) -> args.get(i)
+        self
+            .carried(head)
+            .find_map(
+                (m) -> made_alike_by(m, by) ?? self.applied_alike(
+                    m.mapped_params(by),
+                    met.concat([head]),
+                ),
+            )
+    }
+
+    /// The types a value of the declared type `h` carries, over its parameters: a record's fields, an enum's payloads, what a
+    /// name stands over; none of the language's own.
+    @whole("a union is sought in every type a value of the type carries")
+    fn carried(h: SyntaxHead) -> List<SyntaxType> {
+        let over = self.shape(h)
+        if over != null { return [over!] }
+        let laid? = self.laid(h) else { return [] }
+        match laid {
+            .Record(_, fields, _, _, _) -> fields.flat_map((f) -> f.args().drop(1)),
+            .Enum(_, variants, _) -> variants.flat_map(avra_payloads),
+        }
+    }
+}
+
+/// Two members alike of a union in `t` that `fill` makes so: none where `t` is written with them, said where it is.
+fn made_alike_by(t: SyntaxType, fill: fn(int) -> SyntaxType?) -> AvraAlike? { if alike_within(t) == null { alike_within(t.mapped_params(fill)) } else { null } }
+
+/// Two members alike of a union `t` is, or is over; none where it holds none.
+fn alike_within(t: SyntaxType) -> AvraAlike? { alike(t) ?? t.args().find_map(alike_within) }
+
+/// The first two members of the union `t` that wear one name and are two types; none where each wears its own, or `t` is no
+/// union. One type written twice is one member.
+fn alike(t: SyntaxType) -> AvraAlike? {
+    if t.head() != UNION { return null }
+    let members = union_members(t).distinct()
+    let i? = (0..members.length).find(
+        (i) -> members[i].head() != null && members.take(i).any(it.head() == members[i].head()),
+    ) else { return null }
+    AvraAlike { union: t, one: members.find(it.head() == members[i].head())!, other: members[i] }
+}
+
+impl AvraAlike {
+    /// The words of `row` about it.
+    fn said(row: AvraVoiceRow) -> AvraVoice {
+        row.said(
+            {
+                "union": avra_shown(self.union),
+                "one": avra_shown(self.one),
+                "other": avra_shown(self.other),
+                "name": self.named(),
+            },
+        )
+    }
+
+    /// What a pattern knows both members by.
+    fn named() -> string {
+        let head = self.one.head()!
+        when {
+            head == NULLABLE -> "a nullable"
+            head == FN -> "a `fn`"
+            _ -> "a `${head.name()}`"
+        }
+    }
+}

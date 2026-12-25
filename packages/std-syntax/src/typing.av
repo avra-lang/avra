@@ -16,7 +16,6 @@ use numbers.{NO_KINDS, SyntaxByKind, SyntaxKind, SyntaxKindSet, either, is_token
 use notation.{SPREAD, SyntaxMark, SyntaxNameWritten, SyntaxSideWritten, SyntaxWritten}
 use operators.{SyntaxByOperator, SyntaxOperatorHeld, SyntaxOperatorKey, by_operators}
 use terms.{
-    SyntaxGathered,
     SyntaxLift,
     SyntaxMismatch,
     SyntaxMisplaced,
@@ -672,6 +671,7 @@ impl SyntaxTree {
         solving.read = solving.reads(written, typing)
         solving.literals = solving.literals_of()
         let templated = self.templated(typing)
+        for e in solving.binders.keys() { if !templated[e] { solving.members_declared(e) } }
         for e in 0..self.count() { if !templated[e] { solving.each(e, .Says, typing.defaults) } }
         for at, t in facts.taking { solving.filled(at, solving.terms.instance_of(t, Cell.new([])), solving.slots[at]) }
         solving.settled(typing.defaults)
@@ -899,8 +899,9 @@ type SyntaxSolving = {
 type SyntaxBinderMember = { binder: int, name: string, ty: int }
 
 /// A fit of the value `have` into the seat `want` at node `at`, waiting for the value to be known: an `answer` fit is a
-/// fn's answer filling the answer wanted, held as `answer_fitted` holds one once the value is known.
-type SyntaxLater = { at: int, have: int, want: int, answer: bool = false }
+/// fn's answer filling the answer wanted, held as `answer_fitted` holds one once the value is known. One a gathering seat
+/// `gathers` takes waits as its one item, `want`, and is held against that seat once known.
+type SyntaxLater = { at: int, have: int, want: int, answer: bool = false, gathers: int? = null }
 
 /// A seat filled while its value was unknown: the unknown values it was filled from, and whether one borrowed the
 /// seat's type.
@@ -947,11 +948,7 @@ impl SyntaxSolving {
     ) {
         let all = self.holding[e]
         for c in all {
-            if c.pass != pass || !among(c) { continue }
-            if c.declares {
-                self.member_declared(e, c)
-                continue
-            }
+            if c.pass != pass || c.declares || !among(c) { continue }
             if c.mark == SyntaxMark.Shares { self.spreading.push(SyntaxSpread { at: e, constraint: c }) } else { self.heard(e, c, defaults) }
         }
         if pass == SyntaxPass.Says && !all.any((c) -> self.says_itself(e, c)) { self.passed_through(e) }
@@ -1283,22 +1280,6 @@ impl SyntaxSolving {
     /// The first lift into the constructor `head`; none where nothing lifts into it.
     fn lift_into(head: SyntaxHead) -> SyntaxLift? { self.terms.facts.lifts.find(it.into.head() == head) }
 
-    /// `have` filling the gathering seat `want`: as one of what it gathers, as nothing, or as a run, met item by item where known.
-    mut fn gathered_fit(
-        e: int,
-        have: int,
-        want: int,
-        g: SyntaxGathered,
-        declared: bool,
-        follows: bool,
-    ) -> SyntaxMismatch? {
-        let one = self.terms.arguments(want)[0]
-        let held = if self.terms.head(have) == self.terms.head(one) { have } else { self.terms.seen(have, g.many) }
-        if self.terms.head(held) != g.many || self.terms.head(one) == g.many { return if self.terms.head(have) == g.none { null } else { self.fit(e, have, one, declared, follows) } }
-        if self.terms.head(self.terms.arguments(held)[0]) != null &&
-            self.fitted(e, self.terms.arguments(held)[0], one, declared, follows) == null { null } else { self.fit(e, held, self.terms.made(g.many, [one]), declared, follows) }
-    }
-
     /// Whether `have`, of `want`'s own constructor with parts still to be learned, may fill `want` as it is or lifted
     /// through `l` into it, what `l` lifts from being of that constructor too — a `Result` filling a `Result` whose ok side
     /// is a `Result` — so which it does waits until those parts are known.
@@ -1512,7 +1493,7 @@ impl SyntaxSolving {
     /// type, a named type over it, a union holding it or a name for it, a nullable whose held type takes it, or one a lift
     /// reaches; said at `e` where it is any other type known here, a type parameter among them. A `null` meeting a type that is
     /// not nullable WIDENS it — `[1, null]` holds `int?`, which a union cannot state — so it is never said. A literal unknown
-    /// where it fills a rule's own nullable first meets what that holds (`meets_held`); one a declared nullable of a named type
+    /// where it fills a rule's own nullable first meets what that holds, past every absence (`meets_held`); one a declared nullable of a named type
     /// waits for, itself or through the join it fills, is of that name, which it fills as its shape.
     mut fn defaulted(e: int, slot: int, given: int, defaults: List<SyntaxHead>) {
         let head? = self.terms.head(slot) else {
@@ -1526,7 +1507,11 @@ impl SyntaxSolving {
                 return if !named.is_empty() { self.defaulted(e, slot, given, defaults) }
             }
             self.later = self.later.filter(it != met)
-            self.joined(e, slot, self.present(met.want))
+            self.joined(
+                e,
+                slot,
+                if self.terms.head(given) == NULLABLE { self.present(met.want) } else { self.innermost(met.want) },
+            )
             return self.defaulted(e, slot, given, defaults)
         }
         if head == self.terms.head(given) {
@@ -1782,11 +1767,14 @@ impl SyntaxSolving {
 
     /// The waiting fit `l` held now its value is known: as an answer where it is one.
     mut fn refitted(l: SyntaxLater) -> SyntaxMismatch? {
-        if l.answer { self.answer_fitted(l.at, l.have, l.want) } else { self.fitted(l.at, l.have, l.want) }
+        if l.answer { self.answer_fitted(l.at, l.have, l.want) } else { self.fitted(l.at, l.have, l.gathers ?? l.want) }
     }
 
     /// Whether the waiting fit `l` can be held: its value is known, or it is an absence and its seat says what it holds.
-    fn ripe(l: SyntaxLater) -> bool { self.told(l.have) || self.is_absence(l.have) && !self.learning(l.want) }
+    fn ripe(l: SyntaxLater) -> bool {
+        self.told(l.have) ||
+            self.is_absence(l.have) && (l.gathers != null || !self.learning(l.want))
+    }
 
     /// Whether `t` says what it holds: its head is known, and a nullable's is too.
     fn told(t: int) -> bool {
@@ -1957,6 +1945,8 @@ impl SyntaxSolving {
         for r in self.sided(e, receiver) {
             if !names.is_empty() && names.all((n) -> self.binder_member(r, n) != null) { continue }
             if self.terms.head(self.placed_receiver(e, r, receiver)) == null { return false }
+            if self.terms.root(r) == self.terms.root(self.slots[e]) &&
+                self.terms.head(self.innermost(r)) == null { return false }
             if names.any((n) -> self.candidates(r, n, called).length > 1) { return false }
         }
         true
@@ -2094,7 +2084,7 @@ impl SyntaxSolving {
     mut fn members_named(e: int, receiver: SyntaxSide, name: SyntaxMemberName, called: bool) -> List<
         int,
     > {
-        [self.member_of(e, self.placed_receiver(e, s, receiver), n, called) for s in self.sided(e, receiver) for n in self.words(e, name)]
+        [self.member_of(e, self.placed_receiver(e, s, receiver), n, called, receiver.is_own()) for s in self.sided(e, receiver) for n in self.words(e, name)]
     }
 
     /// The slot of the name node `e` binds implicitly, made the first time it is read.
@@ -2105,44 +2095,6 @@ impl SyntaxSolving {
             return fresh
         }
         held
-    }
-
-    /// The member `c` declares of the name node `e` binds implicitly, as its right side is — nothing where nothing
-    /// reads the name.
-    mut fn member_declared(e: int, c: SyntaxConstraint) {
-        let b? = self.binders.get(e) else { return }
-        let named = match c.left {
-            .Member(_receiver, name, _called) -> self.words(e, name),
-            rest -> [],
-        }
-        for n in named {
-            for t in self.sided(e, c.right) { self.binder_members.push(SyntaxBinderMember { binder: b, name: n, ty: t }) }
-            self.terms.waits.changed(self.terms.root(b))
-        }
-    }
-
-    /// The type of the member `name` a rule declares of the implicit name whose type the slot `s` is; none where no rule
-    /// declares one.
-    fn binder_member(s: int, name: string) -> int? {
-        let at = self.terms.root(s)
-        self.binder_members.find((m) -> m.name == name && self.terms.root(m.binder) == at)?.ty
-    }
-
-    /// Where a read of the type slot `s` at `e` finds no member named by the node `n`: an absence said where the facts
-    /// know the type whole and it has no member of that name, or the value may be absent; the read open either way.
-    mut fn absence(e: int, s: int, name: string) -> int {
-        if self.saying && self.lacked(s, name) { self.absent.push(SyntaxLacked { at: e, slot: s, name: name }) }
-        self.terms.open()
-    }
-
-    /// Whether the type slot `s` is of a type the facts know whole, or of a nullable — whose shape is the terms' own — with
-    /// no member named `name`; never a refused value's.
-    fn lacked(s: int, name: string) -> bool {
-        let head? = self.terms.head(s) else { return false }
-        if head == UNION { return self.union_lacks(s, name) }
-        !self.terms.is_refused(s) &&
-            (self.terms.facts.complete(head) || head == NULLABLE) &&
-            self.terms.facts.members(head, name).is_empty()
     }
 
     /// Where no member named `name` that the type slot `s` at `e` may receive agrees with it: where the type declares one,
@@ -2216,15 +2168,23 @@ impl SyntaxSolving {
     /// The member named by the node `n` of the type slot `s` holds, its receiver seat made `s`: a property's answer, a
     /// method's fn of its other seats — of those whose receiver agrees with `s` — overloads by receiver — a
     /// method first where `called`, a field first otherwise, since a type may have both; open where none agrees, and where the
-    /// receiver is still to be learned.
-    mut fn member_of(e: int, s: int, name: string, called: bool) -> int {
+    /// receiver is still to be learned. `bare` where no value stands before the name, as none does where `s` is `e`'s own.
+    mut fn member_of(e: int, s: int, name: string, called: bool, bare: bool = false) -> int {
         let declared = self.binder_member(s, name)
         if declared != null { return declared! }
+        let alone = bare || self.terms.root(s) == self.terms.root(self.slots[e])
+        let held = if alone { self.innermost(s) } else { s }
+        if held != s && self.terms.head(held) != null { return self.answering(self.member_of(e, held, name, called, alone), held, s, called) }
+        if !alone && self.part_lacked(s, name) { return self.absent_at(e, s, name) }
         let found = self.candidates(s, name, called)
         if self.terms.head(s) == null { return self.terms.open() }
         let chosen? = found.first() else {
-            return self.shaped_member(e, s, name, called) ?? self.lifted_member(e, s, name, called) ?? self
-                .misfit(e, s, name)
+            return self.shaped_member(e, s, name, called, alone) ?? self.lifted_member(
+                e,
+                s,
+                name,
+                called,
+            ) ?? self.misfit(e, s, name)
         }
         let m = chosen.member
         let seats = chosen.seats
@@ -2251,12 +2211,12 @@ impl SyntaxSolving {
     /// The member named `name` of the type slot `s` at `e` read from the shape its type declares, where its own members
     /// name none of that word: a type with a declared shape answers a read its own members lack from its shape, and a
     /// member neither has is said absent of the type itself. None where it declares no shape, or a member of that name.
-    mut fn shaped_member(e: int, s: int, name: string, called: bool) -> int? {
+    mut fn shaped_member(e: int, s: int, name: string, called: bool, bare: bool) -> int? {
         let head? = self.terms.head(s) else { return null }
         if !self.terms.facts.members(head, name).is_empty() { return null }
         let shape = self.terms.shaped(s, null)
         if shape == s { return null }
-        let read = self.member_of(e, shape, name, called)
+        let read = self.member_of(e, shape, name, called, bare)
         self.absent = [if a.at == e && a.slot == shape { a with { slot: s } } else { a } for a in self.absent]
         read
     }
