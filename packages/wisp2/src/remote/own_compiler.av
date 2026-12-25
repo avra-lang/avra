@@ -4,8 +4,11 @@ use @std.path.{dir_of, joined_path}
 use @std.text.{parse_int}
 use @std.time.{ms, now_ms, secs, sleep}
 use remote.compiler_key.{
+    BROKEN,
+    UNTRIED,
     IN_PLACE,
     OWN_SECS,
+    RUNNER_KEPT,
     STANDS_ALONE,
     compiler_key_at,
     kept_laid,
@@ -19,7 +22,7 @@ use remote.compiler_key.{
 use remote.copies.{copies_cleared, copies_root}
 use remote.github.{RemoteName}
 use remote.in_turn.{in_turn}
-use remote.infra.{infra_fault}
+use remote.infra.{infra_fault, untried_on}
 use remote.job.{RemoteEars, RemoteJob}
 use remote.locks.{LockAsked, lock_let_go, lock_taken}
 use remote.own_pool.{OwnMade, built_again, built_noted, own_comes, own_step, pool_holds}
@@ -198,11 +201,20 @@ impl RemoteRound {
         fail why
     }
 
-    /// `key`'s compiler, just built on `runner`, kept in that runner's own store for the others, and the runner named here.
+    /// `key`'s compiler, just built on `runner`, kept in that runner's own store for the others, and the runner named here. A broken one
+    /// is handed to nobody, and its runner is set aside; one its runner could not try is built by another.
     fn publish_build(runner: Runner, key: string) -> Result<bool, string> {
         let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: RemoteStore.Shared }
         let ended = job.ran(".", kept_put(key, self.compiler_target()), self.room, RemoteEars.Log)?
         if ended == null { return .Ok(false) }
+        let err = text_at(joined_path(job.log, "err")) ?? ""
+        if ended!.of == UNTRIED { fail untried_on(runner.name, last_said(err)) }
+        if ended!.of == BROKEN {
+            let why = broken(key, runner.name, self.store.word(), err)
+            let aside = RemoteJob.on(runner, self.lane)? with { token: self.token }
+            let _ = aside.ran(".", RUNNER_KEPT, self.room, RemoteEars.Log) catch _ -> null
+            fail why
+        }
         if ended!.of != 0 { fail "the built avra3 of ${key} could not be kept on ${runner.name.of}: ${build_stopped(job)}" }
         built_noted(self.built_path(key), runner)
         // those that wait go on as the runner is named, so it stands in the pool by then, for each to lay for itself
@@ -519,9 +531,17 @@ impl RemoteRound {
 /// What is said of the compiler kept as `key` where it does not start on `runner`, by `err`, what it said there: the round's
 /// own fault, and none of a spec's.
 export fn unstarted(key: string, runner: RemoteName, err: string) -> string {
-    let last = err.split("\n").map(it.trim()).filter(!it.is_empty()).last() ?? "it said nothing"
-    "this round is at fault, and no spec: the tree's own avra3 kept as ${key} does not start on ${runner.of}, so no spec was given to it: ${last}"
+    "this round is at fault, and no spec: the tree's own avra3 kept as ${key} does not start on ${runner.of}, so no spec was given to it: ${last_said(err)}"
 }
+
+/// What is said of the compiler built for `key` on `runner`, over the store `over`, that does not pass one small program, by `err`, what
+/// was said of it there: the round's own fault, and none of a spec's.
+export fn broken(key: string, runner: RemoteName, over: string, err: string) -> string {
+    "this round is at fault, and no spec: THE TREE'S OWN COMPILER IS BROKEN, so nobody is handed it. ${key} on ${runner.of}, which is kept for whoever looks, built over its store ${over}: ${last_said(err)}"
+}
+
+/// The last word of `err`.
+fn last_said(err: string) -> string { err.split("\n").map(it.trim()).filter(!it.is_empty()).last() ?? "it said nothing" }
 
 /// The line that builds `entry` in `dir`, from a tree's root, by the trunk's compiler, until the compiler kept as `key` stands in
 /// the runner's store, and for `AHEAD_SECS` at most.

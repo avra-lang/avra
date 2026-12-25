@@ -4,6 +4,7 @@ use @std.io.{exists, text_at}
 use @std.path.{dir_of, file_name, joined_path}
 use @std.process.{exit}
 use commands.steps.{printed, run_of}
+use remote.hand.{FULL_MB, short_said}
 use remote.in_turn.{in_turn}
 use remote.lane.{RemoteLane}
 use remote.package_tests.{JUDGE}
@@ -112,11 +113,36 @@ export fn compiler_key_in(root: string, mode: string) -> Result<string, string> 
 
 /// The line that keeps the compiler at `target`, from a tree's root, as `key` in its runner's own store, whole or not at all,
 /// beside a pack of it for another runner to be handed; `beside`, a directory, goes with it in both. What built it is kept as `by`.
+/// One that does not pass `SMALL` is kept as no key's: it is put aside for whoever looks, and the line ends by `BROKEN`, or by
+/// `UNTRIED` where the runner had no room, no memory or no time for that program, which says nothing of the compiler.
 export fn kept_put(key: string, target: string, beside: string = "") -> string {
     let along = if beside.is_empty() { "" } else { " && cp -Rp \"${beside}\" \"\$n/\"" }
     let packed = if beside.is_empty() { "avra3" } else { "avra3 ${file_name(beside)}" }
-    "k=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}\"; n=\"\$k.next.\$\$\"; mkdir -p \"\$n\" && cp -p ${target} \"\$n/avra3\" && { cp ${target}.by \"\$n/by\" 2>/dev/null || true; }${along} && tar cf - -C \"\$n\" ${packed} | gzip -1 > \"\$n/${KEPT_PACK}\" && gzip -t \"\$n/${KEPT_PACK}\" && { find \"\$k\" -delete 2>/dev/null; mv \"\$n\" \"\$k\"; }"
+    "k=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${key}\"; n=\"\$k.next.\$\$\"; mkdir -p \"\$n\" && cp -p ${target} \"\$n/avra3\" && { cp ${target}.by \"\$n/by\" 2>/dev/null || true; } && ${small_passed()}${along} && tar cf - -C \"\$n\" ${packed} | gzip -1 > \"\$n/${KEPT_PACK}\" && gzip -t \"\$n/${KEPT_PACK}\" && { find \"\$k\" -delete 2>/dev/null; mv \"\$n\" \"\$k\"; }"
 }
+
+/// The one small program a compiler checks, builds and runs before it is handed to anybody, from a tree's root.
+export const SMALL: string = "packages/std-prelude/src/tests/hello/src/main.av"
+
+/// What the line that keeps a compiler ends by where that does not pass `SMALL`.
+export const BROKEN: int = 45
+
+/// What it ends by where the runner could not try that.
+export const UNTRIED: int = 46
+
+/// Where `kept_put` laid a compiler, `$n`, that it passes `SMALL`; else how that ended is said, and one the runner could try is put
+/// aside beside its key, `$k`.
+fn small_passed() -> string {
+    [
+        "{ timeout 60 \"\$n/avra3\" test ${SMALL} > \"\$n/said\" 2>&1; x=\$?; if [ \$x = 0 ] && grep -q \" 1 passed\" \"\$n/said\"; then find \"\$n/said\" -delete;",
+        "else w=\"avra3 \$(sha256sum \"\$n/avra3\" | cut -c1-12) ended by \$x\$([ \$x -le 128 ] || echo \" (\$(kill -l \$x))\") over ${SMALL}\"; l=\$(tail -n 1 \"\$n/said\");",
+        "if [ \$x = 124 ] || [ \$x = 137 ] || ${short_said("\"\$n/said\"")} || [ \"\$(df -Pm \"\$n\" | awk 'NR > 1 { print \$4 }')\" -lt ${FULL_MB} ]; then find \"\$n\" -delete; echo \"\$w: \$l\" >&2; (exit ${UNTRIED});",
+        "else find \"\$k.broken\" -delete 2>/dev/null; mv \"\$n\" \"\$k.broken\"; echo \"\$w, and stands as \$k.broken/avra3: \$l\" >&2; (exit ${BROKEN}); fi; fi; }",
+    ].join(" ")
+}
+
+/// What sets the runner it runs on aside for whoever looks: it takes no other lane, and goes once nobody did for an hour.
+export const RUNNER_KEPT: string = "touch \"\$HOME/warm/kept\" \"\$HOME/warm/leaving\""
 
 /// The line that packs the compiler kept as `key` in its runner's own store, where no pack of it lies, so that it is handed on
 /// from there.

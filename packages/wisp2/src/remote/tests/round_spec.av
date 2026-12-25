@@ -9,7 +9,10 @@ use remote.hand.{HandTold, made_mark}
 use remote.lane.{RemoteLane}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.compiler_key.{
+    BROKEN,
+    UNTRIED,
     OWN_SECS,
+    SMALL,
     compiler_key_at,
     compiler_key_warm,
     compiler_sources_in,
@@ -24,6 +27,7 @@ use remote.compiler_key.{
 use remote.dealing.{RemoteLine}
 use remote.landing_suites.{landing_own}
 use remote.own_compiler.{
+    broken,
     election_step,
     seat_step,
     ahead_line,
@@ -759,6 +763,9 @@ fn laid_said(at: string, line: string) -> string {
     }
 }
 
+/// A compiler that passes the one small program.
+const RUNS_SMALL = "#!/bin/sh\necho 0 failed, 1 passed in hello\n"
+
 /// A folder for the case `name`: a store that keeps `k1`, a compiler that is the script `body`, and a lane where an older
 /// run's compiler and stamp stand. It lies in the case's own TMPDIR, where no case that runs beside it writes.
 fn kept_bench(name: string, body: string) -> string {
@@ -807,11 +814,23 @@ fn standing(at: string) -> string {
     ).outcome() { .Ok(o) -> o.out.stdout.trim(), .Err(_) -> "not run" }
 }
 
+/// How the line that keeps a compiler ends, and what stands in the store after it, where that is the script `body`.
+fn small_refused(name: string, body: string) -> string {
+    let at = kept_bench(name, "exit 3")
+    write_file("${at}/lane/build/avra3", "#!/bin/sh\n${body}\n")
+    let put = laid_said(at, "chmod +x build/avra3 && ${kept_put("k9", "build/avra3")}")
+    let stands = standing(at)
+    must(removed_tree(at))
+    // a shell may say of its own that a signal ended it
+    let said = put.split("\n").last()!.split(", and stands as ")[0].split(" ")
+    "${put.split(" ")[0]} ${said.drop(said.index_of("ended") ?? 0).join(" ")}; ${stands}"
+}
+
 spec "a compiler kept on the runner that built it" {
     then "goes to another as its pack, whole, and starts there" {
         let at = kept_bench("holder", "exit 0")
         let other = kept_bench("other", "exit 3")
-        write_file("${at}/lane/build/avra3", "#!/bin/sh\nexit 0\n")
+        write_file("${at}/lane/build/avra3", RUNS_SMALL)
         let put = laid_said(at, "chmod +x build/avra3 && ${kept_put("k9", "build/avra3")}")
         let kept = standing(at)
         let went = laid_said(
@@ -824,13 +843,50 @@ spec "a compiler kept on the runner that built it" {
     }
     then "takes the place of an older one of its key, and leaves it where there is none to keep" {
         let at = kept_bench("again", "exit 3")
-        write_file("${at}/lane/build/avra3", "#!/bin/sh\nexit 0\n")
+        write_file("${at}/lane/build/avra3", RUNS_SMALL)
+        let _ = laid_said(at, "chmod +x build/avra3")
         let none = laid_said(at, kept_put("k1", "build/gone")).starts_with("0")
         let old = (read_text("${at}/store/wisp2-build/k1/avra3") catch "").contains("exit 3")
         let put = laid_said(at, kept_put("k1", "build/avra3"))
-        let new = (read_text("${at}/store/wisp2-build/k1/avra3") catch "").contains("exit 0")
+        let new = (read_text("${at}/store/wisp2-build/k1/avra3") catch "") == RUNS_SMALL
         must(removed_tree(at))
         same("${none} ${old} ${put} ${new}", "false true 0 true")
+    }
+    then "is kept for nobody where it does not pass one small program: put aside, and said with what it ended by" {
+        let told = (ended: string) -> "${BROKEN} ended by ${ended} over ${SMALL}; ./k1/avra3 ./k9.broken/avra3 ./k9.broken/said"
+        same(
+            "${small_refused("crashes", "kill -SEGV \$\$")}\n${small_refused("silent", "exit 0")}\n${small_refused("wrong", "echo 1 failed, 0 passed; exit 1")}",
+            "${told("139 (SEGV)")}\n${told("0")}\n${told("1")}",
+        )
+    }
+    then "is not called broken where its runner had no time, no memory or no room for that program, and lies nowhere there" {
+        let told = (ended: string, said: string) -> "${UNTRIED} ended by ${ended} over ${SMALL}: ${said}; ./k1/avra3"
+        same(
+            [
+                small_refused("late", "echo half; exit 124"),
+                small_refused("killed", "kill -KILL \$\$"),
+                small_refused("pool", "echo the machine\\'s memory pool is held by others; exit 2"),
+                small_refused("full", "echo x: No space left on device; exit 1"),
+            ].join("\n"),
+            [
+                told("124", "half"),
+                told("137 (KILL)", "Killed"),
+                told("2", "the machine's memory pool is held by others"),
+                told("1", "x: No space left on device"),
+            ].join("\n"),
+        )
+    }
+    then "and that program lies in the tree" { exists("../../${SMALL}") }
+    then "is told broken in one line, with its key, its runner, the store it was built over and what was said of it there" {
+        same(
+            broken(
+                "6a60203e",
+                RemoteName("p14"),
+                "own:line-6a60203e",
+                "x\navra3 a7a2c4d987c3 ended by 139 over p, and stands as /s/avra3: \n",
+            ),
+            "this round is at fault, and no spec: THE TREE'S OWN COMPILER IS BROKEN, so nobody is handed it. 6a60203e on p14, which is kept for whoever looks, built over its store own:line-6a60203e: avra3 a7a2c4d987c3 ended by 139 over p, and stands as /s/avra3:",
+        )
     }
     then "is known here by the names of those that hold it alone, each once, and by none where nothing says it" {
         let at = kept_bench("note", "exit 0")
@@ -1019,7 +1075,8 @@ spec "a compiler of a known key" {
     then "keeps what built it, noted before it is built, beside it on its runner" {
         let at = kept_bench("by", "exit 0")
         write_file("${at}/lane/build/avra3.by", "605e2310ab6e\n")
-        let put = laid_said(at, kept_put("k1", "build/avra3"))
+        write_file("${at}/lane/build/avra3", RUNS_SMALL)
+        let put = laid_said(at, "chmod +x build/avra3 && ${kept_put("k1", "build/avra3")}")
         let by = (read_text("${at}/store/wisp2-build/k1/by") catch "none").trim()
         must(removed_tree(at))
         "${put} ${by}" == "0 605e2310ab6e" &&
