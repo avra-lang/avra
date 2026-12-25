@@ -28,6 +28,7 @@ use @std.ir.{
 }
 use @std.text.{text_before}
 use @std.meta.{source}
+use filled.{Fill, fills}
 
 // The runtime's wreck. The backend has no diagnostic channel — by the
 // time IR is emitted the program has been judged — so an IR shape the
@@ -50,29 +51,27 @@ type Emit = {
     vals: List<ptr>,
     frames: List<Region>,
     loops: List<LoopFrame>,
-    // the open scopes, innermost last
-    scopes: List<Open>,
     // THE BODY'S UNWIND COVER (a wasm module has none: `unwinds` is false there and
     // every call is plain): its instructions, the cleanup regions open at each
     // position (`cleanups_open`), the instruction being emitted, and the blocks
-    // built so far for the unwind — a region's, a landing's, the resume — by name
+    // built so far for the unwind — a landing's, a deferred body's, the resume — by name
     ins: List<Ins>,
     unwinds: bool,
     open: List<List<int>>,
     at: int,
     blocks: Map<string, ptr>,
-    ends: List<Closing>,
     // WHAT AN UNWIND FROM HERE RELEASES (`Ins.Owed`), and the blocks that do it: each releases one entry and goes on to the
     // next, so lists that end alike share their end. A list is the number of its first block, 0 the block that hands the
-    // unwind on. Where cleanup regions run first, `owing` keeps the list's number over them, `awaited` the numbers kept, and
-    // `carried` the slot each reference stands in: the block that releases it follows landings where it was not made yet
+    // unwind on.
     owed: List<Reg>,
     owed_cells: List<Reg>,
     steps: List<ptr>,
     step_ids: Map<string, int>,
-    owing: ptr?,
-    awaited: List<int>,
-    carried: Map<int, ptr>,
+    // the deferred bodies stepped over, by the position of each one's opener, and where the last one closes; while one is
+    // laid, the list it goes on to, which ends what an unwind from inside it releases (deferred_emit.av)
+    bodies: Map<int, Deferred> = {},
+    past: int = -1,
+    ending: int = 0,
     externs: List<RtSig>,
     // the runtime's rows by name, built once per module
     rt: Map<string, RtSig>,
@@ -102,18 +101,16 @@ type Emit = {
     addressed: Map<int, string> = {},
     /// The body's cells whose place no call is handed, by the register.
     own_cells: Map<int, bool> = {},
+    /// Each push whose cell is known, by where it stands.
+    fills: Map<int, Fill> = {},
 }
 
-/// One open scope: a plain one, or a cleanup region and the block the walk
-/// returns to when it closes.
-enum Open {
-    Plain
-    Cleanup(resume: ptr, at: int)
+/// The lists `statics` read by name whose cells are told, each with how many it holds.
+fn cells_told(statics: List<Static>) -> Map<string, int> {
+    mut out: Map<string, int> = {}
+    for s in statics { if s.cells != null { out.set(s.name, s.cells!) } }
+    out
 }
-
-/// A cleanup region's last block, whose end waits for the fn to know whether
-/// anything unwinds into it, and the position of the region's opener.
-type Closing = { block: ptr, at: int }
 
 /// One open region: N arms merging into ONE value. `arms` holds
 /// every arm's block in order and `next` the one to build when the
@@ -409,20 +406,6 @@ export fn emit_bitcode(
     let failure = emit_mode(l, ix, "", which, Written.Bitcode(made), target, imported)
     if failure != null { fail failure! }
     .Ok(made.get())
-}
-
-/// Where an attribute stands that is the fn's own, and no seat's nor its answer's.
-const OF_THE_FN: int = 4294967295
-
-/// The body `f` is handed to no optimizer and nothing is inlined into it: each of its instructions runs once.
-fn left_alone(lc: ptr, f: ptr) { said_of(lc, f, ["noinline", "optnone"]) }
-
-/// Each of `words`, attributes LLVM knows by these names, said of the fn `f`.
-fn said_of(lc: ptr, f: ptr, words: List<string>) {
-    for name in words {
-        let kind = LLVMGetEnumAttributeKindForName(name, name.length)
-        LLVMAddAttributeAtIndex(f, OF_THE_FN, LLVMCreateEnumAttribute(lc, kind, 0))
-    }
 }
 
 /// The octets of the module `m` as bitcode.
@@ -914,20 +897,15 @@ fn emit_body(
         vals: vals,
         frames: [],
         loops: [],
-        scopes: [],
         ins: bd.ins,
         unwinds: unwinds,
         open: if unwinds { cleanups_open(bd.ins) } else { [] },
         at: 0,
         blocks: {},
-        ends: [],
         owed: [],
         owed_cells: [],
         steps: [],
         step_ids: {},
-        owing: null,
-        awaited: [],
-        carried: {},
         externs: externs,
         rt: rt,
         census: avra_llvm_census_types() != 0,
@@ -941,10 +919,10 @@ fn emit_body(
         still: still_lists(bd),
         written: if in_line { probes_written(bd.ins) } else { {} },
         own_cells: own_cells(bd.ins),
+        fills: fills(bd.ins),
     }
     avra_llvm_position_at_end(b, avra_llvm_append_basic_block(lc, f, "entry"))
-    if unwinds && bd.ins.any(it is .Cleanup) { em.owing = avra_llvm_build_alloca(b, avra_llvm_int64_type(lc), "owing") }
-    if bd.noted { avra_llvm_unit_note(b, m, bd.unit()) }
+    if bd.noted { em.unit_noted(bd.unit()) }
     for at, i in bd.ins {
         let room? = framed_room(i) else { continue }
         em.framed.set(at, avra_llvm_frame_storage(b, m, room))
@@ -958,9 +936,8 @@ fn emit_body(
                 "is broken at instruction ${at} of ${bd.ins.length}, ${broken!}",
             )
         }
-        em.emit_ins(i)
+        if !em.stepped_over(i) { em.emit_ins(i) }
     }
-    em.finished()
     if verified { unsound(bd, f) } else { null }
 }
 
@@ -991,11 +968,6 @@ export fn host_export_words() -> List<string> { ["-Wl,--export=${n}" for n in HO
 /// unwind-buffer allocator as table indices, exports neither, and the host reaches them through this table. Exporting
 /// the table roots no fn: only an address some reachable fn takes is in it.
 export fn table_export_words() -> List<string> { ["-Wl,--export-table"] }
-
-/// What LLVM is told of a trap: it never returns, and its call, in few bytes off the hot path, is joined with no other:
-/// calls joined into one take their words from every place that traps, so a loop would hold ready what it never uses.
-@source
-const TRAP_WORDS: List<string> = ["noreturn", "cold", "minsize", "nomerge"]
 
 /// The runtime row `s` in `m`, declared straight from the registry (`@std/ir`'s rows.av is the one
 /// definition, runtime/avra_runtime.c its implementation twin) where a call first reaches it, with

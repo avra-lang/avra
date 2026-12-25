@@ -3,20 +3,26 @@
 //! None that is data as written, that `@settled` or a look at the program's declarations has the build work out already, or
 //! that comes to the world, which no build reads.
 //!
+//! One that stands in a fn's body is worked out by a unit nothing of the program calls (`inside.av`), in each instance the
+//! program reaches of that fn.
+//!
 //! COST: one question a file the program reaches; of a const with something to work out, its units and their code, which its
-//! readers' code is made of too. One that gathers from its program reads what every unit of the program names.
+//! readers' code is made of too. One that gathers from its program reads what every unit of the program names. A file that
+//! holds a const inside an item reads the pieces its reached units are of.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question, whole}
 use @std.engine.sums.{summed}
 use @std.ir.{digest_bytes, digest_key, new_digest}
+use @std.relation.engine.{list_cell}
 use code_hash.{AvraCodesIn, AvraUnitNames}
 use features.consts.circles.{AvraPackage as CirclesPackage}
 use features.consts.package.{AvraPackage as ConstsPackage}
+use features.consts.unsettled.{AvraConstOf}
 use host.{AvraHost}
-use items.{AvraItemKind, AvraPackageFile}
-use package.{AvraDefiner, AvraPackage}
-use pieces.{AvraUnitId, unit_id}
-use reached.{AvraUnitAt}
+use items.{AvraItemKind, AvraPackageFile, AvraSourceFile}
+use package.{AvraDefiner, AvraPackage, defining_in, parts_at}
+use pieces.{AvraUnitId, AvraUnitPart, reads_context, unit_id}
+use reached.{AvraUnitAt, AvraUnitRead, entry_at, units_by_name}
 use settle.{AvraPackage as SettlingPackage}
 use walks.{walked}
 
@@ -24,9 +30,9 @@ use walks.{walked}
 @Encoded
 export type AvraConstWork = { code: string, units: List<AvraUnitId> }
 
-/// A const a build works out: its definition, the unit that answers its value, its place and its name, and what that does.
+/// A const a build works out: which it is, the unit that works its value out, its place and its name, and what that does.
 @Encoded
-export type AvraConstWorked = { of: AvraDefiner, at: AvraUnitAt, id: AvraUnitId, work: AvraConstWork }
+export type AvraConstWorked = { of: AvraConstOf, at: AvraUnitAt, id: AvraUnitId, work: AvraConstWork }
 
 /// A const that has something to work out: the unit that answers its value, and what that does; none where only the program that
 /// links it says.
@@ -36,7 +42,10 @@ type AvraConstUnit = { at: AvraUnitAt, id: AvraUnitId, work: AvraConstWork? }
 export impl AvraPackage {
     /// The consts of the file `home` the program at `path` reaches that its build works out, in the order they stand.
     @question
-    fn consts_worked(path: string, on: AvraHost?, home: AvraPackageFile) -> List<AvraConstWorked> {
+    fn consts_worked(path: string, on: AvraHost?, home: AvraPackageFile) -> List<AvraConstWorked> { self.consts_beside(path, on, home).concat(self.consts_inside(path, on, home)) }
+
+    /// Those of them that are items of the file.
+    fn consts_beside(path: string, on: AvraHost?, home: AvraPackageFile) -> List<AvraConstWorked> {
         let owner = AvraPackage { name: home.package }
         let consts = owner
             .values_of_whole(home.file)
@@ -50,9 +59,83 @@ export impl AvraPackage {
             let u? = owner.const_owed(d) else { continue }
             if !reached.contains(u.at) { continue }
             let work? = u.work ?? self.const_gathering(path, on, u.id) else { continue }
-            out.push(AvraConstWorked { of: d, at: u.at, id: u.id, work: work })
+            out.push(AvraConstWorked { of: AvraConstOf.Item(d), at: u.at, id: u.id, work: work })
         }
         out
+    }
+
+    /// Those of them that stand in the body of a unit the program reaches.
+    fn consts_inside(path: string, on: AvraHost?, home: AvraPackageFile) -> List<AvraConstWorked> {
+        if !AvraPackage { name: home.package }.holds_consts(home.file) { return [] }
+        let reached = self.reached_in(path, home, on)
+        mut out: List<AvraConstWorked> = []
+        let own = if home == self.in_package(AvraSourceFile.Written(path)) { [entry_at(.Own)] } else { [] }
+        for a in reached.map(it with { part: AvraUnitPart.Own }).concat(own).distinct() {
+            let p = self.piece_holding(path, a)
+            let apart = p.lowered.units.filter(it.inside != null)
+            if apart.is_empty() { continue }
+            let named = units_by_name(p, a)
+            let d = if a.asked.head == null { null } else { defining_in(a.asked, self.name, parts_at(path)).first() }
+            for u in apart {
+                let c = u.inside!
+                let around = named.get(c.within.spelled())
+                if around != null && !reached.contains(around!) { continue }
+                let at = named.get(u.symbol.spelled())!
+                let work? = self.work_alone(path, on, at) else { continue }
+                out.push(
+                    AvraConstWorked {
+                        of: AvraConstOf.Inside(home, d, c),
+                        at: at,
+                        id: unit_id(u.symbol.spelled()),
+                        work: work with { units: work.units.concat(c.reads.map((s) -> unit_id(s.spelled()))) },
+                    },
+                )
+            }
+        }
+        out
+    }
+
+    /// Whether an item of the file `file` of this package holds a const inside it: what its cut into items says of it.
+    @question
+    fn holds_consts(file: AvraSourceFile) -> bool { self.item_cuts(file, self.words(file)).consts }
+
+    /// What the unit `at`, which nothing of the program at `path` calls, does there: none where it comes to the world, or
+    /// reads a context, which only what calls its fn sets.
+    fn work_alone(path: string, on: AvraHost?, at: AvraUnitAt) -> AvraConstWork? {
+        let reads: Cell<List<AvraUnitRead>> = list_cell()
+        let reached = walked(
+            [at],
+            (a) -> {
+                let r = self.unit_read(path, a, on)
+                reads.push(r)
+                r.named.values()
+            },
+        ).keys()
+        if reads.get().any((r) -> r.unit.ins.any(reads_context(it))) { return null }
+        let codes = reached.map(
+            (a) -> self.entry_named_code(
+                path,
+                on,
+                a,
+                defining_in(a.asked, self.name, parts_at(path)).first()?.package ?? self.name,
+            ),
+        )
+        if codes.any(it.world != null) { return null }
+        AvraConstWork {
+            code: digest_key(codes.map((c) -> c.digest().saved()).fold(new_digest(), digest_bytes)),
+            units: codes.drop(1).map(it.unit),
+        }
+    }
+
+    /// The consts the build of the program at `path` works out: its entry's file's, then each other's it reaches.
+    fn consts_reached(path: string, on: AvraHost?) -> List<AvraConstWorked> {
+        self.consts_over(
+            path,
+            on,
+            [self.in_package(AvraSourceFile.Written(path))]
+                .concat(self.homes_reached(path, on))
+                .distinct(),
+        )
     }
 
     /// `consts_worked` of each of the files `homes`, in order.

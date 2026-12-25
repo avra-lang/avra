@@ -124,3 +124,88 @@ spec "the consts of a file" {
         )
     }
 }
+
+spec "a const of a fn's body" {
+    then "is refused where it is written, though no call comes to it" {
+        same(
+            package_run(
+                program(
+                    "fn f(n: int) -> int {\n    if n > 5 {\n        const A = at([1, 2], 5)\n        return A\n    }\n    n\n}\nprintln(\"\${f(1)}\")\n",
+                ),
+            ),
+            "p/src/main.av:4:9: error[consts.stopped]: `A` holds one value however its fn is called, so it is worked out while the program is built, and that stopped: ${PAST}",
+        )
+    }
+    then "is refused beside no const of the body that reads it" {
+        same(
+            stopped(
+                "fn f() -> int {\n    const A = at([1, 2], 5)\n    const B = A * 7\n    const C = at([3, 4], 1) + at([1, 2], 5)\n    B + C\n}\nprintln(\"\${f()}\")\n",
+            ),
+            "A: ${PAST}\nC: ${PAST}",
+        )
+    }
+    then "is refused once, of a fn over many types" {
+        same(
+            stopped(
+                "fn f<T>(x: T) -> T {\n    const A = at([1, 2], 5)\n    if A > 0 { x } else { x }\n}\nprintln(\"\${f(1)} \${f(\"a\")}\")\n",
+            ),
+            "A: ${PAST}",
+        )
+    }
+    then "is refused in a lambda, and in a block of the file's own run" {
+        same(
+            stopped(
+                "fn f() -> int {\n    const K = 5\n    [1].map((x) -> {\n        const A = at([1, 2], K)\n        x + A\n    })[0]\n}\nif f() > 9 {\n    const B = at([1, 2], 5)\n    println(\"\${B}\")\n}\n",
+            ),
+            "A: ${PAST}\nB: ${PAST}",
+        )
+    }
+    then "is left to the run where it reads a seat, a binding or a context" {
+        same(
+            package_run(
+                program(
+                    [
+                        "ctx step: int = 9",
+                        "fn seat(const n: int) -> int {",
+                        "    const A = at([1, 2], n)",
+                        "    let m = n - 1",
+                        "    const B = at([1, 2], m)",
+                        "    A * 10 + B",
+                        "}",
+                        "fn set() -> int {",
+                        "    const A = at([1, 2], ctx.step)",
+                        "    A",
+                        "}",
+                        "fn under() -> int {",
+                        "    ctx step = 0",
+                        "    set()",
+                        "}",
+                        "println(\"\${seat(1)} \${under()}\")",
+                        "",
+                    ].join("\n"),
+                ),
+            ),
+            "21 1",
+        )
+    }
+    then "is left to the run where it leaves its fn" {
+        same(
+            package_run(
+                program(
+                    "fn some(n: int) -> int? { if n > 1 { n } else { null } }\nfn f(n: int) -> int? {\n    const A: int = some(1)?\n    A + n\n}\nprintln(\"\${f(2) ?? 7}\")\n",
+                ),
+            ),
+            "7",
+        )
+    }
+    then "holds what each call makes of it where it has a value" {
+        same(
+            package_run(
+                program(
+                    "fn next() -> int {\n    const c: Cell<int> = Cell.new(at([0, 2], 0))\n    c.set(c.get() + 1)\n    c.get()\n}\nprintln(\"\${next()} \${next()}\")\n",
+                ),
+            ),
+            "1 1",
+        )
+    }
+}

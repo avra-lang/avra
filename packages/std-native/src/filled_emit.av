@@ -1,0 +1,138 @@
+//! A PUSH WHOSE CELL IS KNOWN, as the machine meets it (filled.av): the word stored where the cell lies, its mark where it
+//! has one, the box's new length where the push tells it. A box is made with its cells right behind it and their marks
+//! behind those (runtime/avra_box.h), every mark clear.
+use @std.ir.{Reg}
+use filled.{Fill}
+
+/// What a mark says of its cell (runtime/avra_box.h).
+const MARK_OWNED: int = 1
+const MARK_ABSENT: int = 2
+const MARK_FRAME: int = 4
+
+/// The cell that holds the running task's frame.
+const FRAME_NOW: string = "avra_ctx_now"
+
+impl Emit {
+    /// The push `callee` made as a store, where its cell is known; whether it was.
+    mut fn filled_row(callee: string, args: List<Reg>) -> bool {
+        let fill? = self.fills.get(self.at) else { return false }
+        let row = self.rt.get(callee)!
+        let box = self.vals[args[0].index]
+        let seats = self.rt_args(callee, args)
+        match row.host {
+            .CtxFramePushed -> {
+                let frame = avra_llvm_build_load(
+                    self.b,
+                    avra_llvm_pointer_type(self.lc),
+                    avra_llvm_runtime_byte(self.m, FRAME_NOW),
+                    "frame",
+                )
+                let there = self.widened(
+                    self.compared(
+                        INT_NE,
+                        frame,
+                        avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc)),
+                    ),
+                )
+                self.cell_filled(
+                    box,
+                    fill,
+                    frame,
+                    avra_llvm_build_or(self.b, there, self.word(MARK_FRAME), "mark"),
+                )
+                let _ = self.call("avra_rc_retain", [frame])
+            },
+            .ArrayPushMaybe -> {
+                let there = self.widened(self.compared(INT_NE, seats[1], self.word(0)))
+                let held = self.kept_if(there, self.word_of(seats[2]))
+                let absent = avra_llvm_build_mul(
+                    self.b,
+                    avra_llvm_build_xor(self.b, there, self.word(1), "gone"),
+                    self.word(MARK_ABSENT),
+                    "absent",
+                )
+                let counts = !(row.takes is .Never)
+                self.cell_filled(
+                    box,
+                    fill,
+                    held,
+                    if counts { avra_llvm_build_or(self.b, there, absent, "mark") } else { absent },
+                )
+                if counts { let _ = self.call("avra_rc_retain", [self.address_of(held)]) }
+            },
+            rest -> match row.takes {
+                .Never -> self.cell_filled(
+                    box,
+                    fill,
+                    seats[1],
+                    if row.keeps.any(it) { self.word(MARK_OWNED) } else { null },
+                ),
+                .Always(_) or .Present(_, _) -> {
+                    self.cell_filled(box, fill, seats[1], self.word(MARK_OWNED))
+                    let _ = self.call("avra_rc_retain", [seats[1]])
+                },
+                .Counted(_, tag, counted) -> {
+                    self.cell_filled(
+                        box,
+                        fill,
+                        seats[1],
+                        self.counted_bit(seats[tag], seats[counted]),
+                    )
+                    let _ = self.call(
+                        "avra_rc_retain_tagged",
+                        [seats[1], seats[tag], seats[counted]],
+                    )
+                },
+            },
+        }
+        true
+    }
+
+    /// `held` in the cell `fill` names of `box`, its mark `mark` where it wears one, and the length where it is told.
+    fn cell_filled(box: ptr, fill: Fill, held: ptr, mark: ptr?) {
+        let word = avra_llvm_int64_type(self.lc)
+        let p = avra_llvm_pointer_type(self.lc)
+        let octet = avra_llvm_int8_type(self.lc)
+        let cells = self.stepped_to(self.struct_of([word, word, p, p, p]), box, [self.word(1)])
+        let _ = avra_llvm_build_store(
+            self.b,
+            self.word_of(held),
+            self.stepped_to(word, cells, [self.word(fill.cell)]),
+        )
+        if mark != null && fill.marks {
+            let marks = self.stepped_to(word, cells, [self.word(fill.room)])
+            let _ = avra_llvm_build_store(
+                self.b,
+                avra_llvm_build_trunc(self.b, mark!, octet, "mark"),
+                self.stepped_to(octet, marks, [self.word(fill.cell)]),
+            )
+        }
+        if fill.told {
+            let _ = avra_llvm_build_store(
+                self.b,
+                self.word(fill.cell + 1),
+                self.list_part(box, LIST_LENGTH),
+            )
+        }
+    }
+
+    /// `v` where the word `there` is one, and nothing where it is none.
+    fn kept_if(there: ptr, v: ptr) -> ptr {
+        avra_llvm_build_and(
+            self.b,
+            v,
+            avra_llvm_build_sub(self.b, self.word(0), there, "all"),
+            "held",
+        )
+    }
+
+    /// Bit `tag` of `counted`, none for the tag of what is not there: the word shows no bit that far.
+    fn counted_bit(tag: ptr, counted: ptr) -> ptr {
+        self.masked(LLVMBuildLShr(self.b, counted, self.masked(tag, 63), "bit"), 1)
+    }
+
+    /// `v` as the word a cell holds.
+    fn word_of(v: ptr) -> ptr { avra_llvm_cast_to_type(self.b, v, avra_llvm_int64_type(self.lc)) }
+
+    fn address_of(v: ptr) -> ptr { avra_llvm_build_int_to_ptr(self.b, v, avra_llvm_pointer_type(self.lc), "held") }
+}

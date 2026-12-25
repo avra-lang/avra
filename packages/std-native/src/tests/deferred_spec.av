@@ -1,0 +1,102 @@
+// A deferred body is laid where a landing asks for it, once for each list of references the unwind lets go of after it, and
+// goes straight on to that list: no word is carried across it, and nothing asks behind it which list was meant.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_text, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.path.{joined_path}
+use @std.test.{must, same}
+use llvm.{emit_ll}
+use native.{Body, Lowered}
+
+fn trap() -> Ins { Ins.CallRtVoid("avra_trap", [Reg { index: 0 }]) }
+
+/// A body that defers a call, then traps at three points: twice where one list is owed, once where a longer one is.
+fn deferring() -> Body {
+    let first = Reg { index: 1 }
+    let second = Reg { index: 2 }
+    Body {
+        name: "main",
+        gives: null,
+        ins: [
+            Ins.ConstStr(Reg { index: 0 }, "boom"),
+            Ins.Cleanup(0),
+            trap(),
+            Ins.ScopeExit(null),
+            Ins.ConstStr(first, "one"),
+            Ins.Owed([first], []),
+            trap(),
+            trap(),
+            Ins.ConstStr(second, "two"),
+            Ins.Owed([first, second], []),
+            trap(),
+            Ins.Ret(0),
+        ],
+        layouts: [Layout.Boxed(BoxKind.Text), Layout.Boxed(BoxKind.Text), Layout.Boxed(BoxKind.Text)],
+        answer: Layout.Void,
+    }
+}
+
+/// A body that defers one that defers another, each trapping where it stands, then traps itself.
+fn nesting() -> Body {
+    Body {
+        name: "main",
+        gives: null,
+        ins: [
+            Ins.ConstStr(Reg { index: 0 }, "boom"),
+            Ins.Cleanup(0),
+            Ins.Cleanup(1),
+            Ins.ConstStr(Reg { index: 1 }, "inner"),
+            trap(),
+            Ins.ScopeExit(null),
+            Ins.ConstStr(Reg { index: 2 }, "outer"),
+            Ins.CallRtVoid("avra_trap", [Reg { index: 2 }]),
+            Ins.ScopeExit(null),
+            Ins.ConstStr(Reg { index: 3 }, "after"),
+            Ins.CallRtVoid("avra_trap", [Reg { index: 3 }]),
+            Ins.Ret(0),
+        ],
+        layouts: [Layout.Boxed(BoxKind.Text) for _i in 0..4],
+        answer: Layout.Void,
+    }
+}
+
+/// The lines of the module LLVM is given for `entry`.
+fn lines_of(entry: Body) -> List<string> {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-deferred-${this_process()}.ll")
+    let failure = emit_ll(
+        Lowered { fns: [], entry: entry, externs: [], statics: [] },
+        path,
+        BuildTarget.Host,
+    )
+    if failure != null { return ["FAILED: ${failure!}"] }
+    let text = must(read_text(path))
+    must(remove(path))
+    text.split("\n")
+}
+
+/// How many lines of `lines` hold `word`.
+fn held(lines: List<string>, word: string) -> int { lines.filter(it.contains(word)).length }
+
+spec "llvm — a deferred body" {
+    given "one that stands before two lists" {
+        let lines = lines_of(deferring())
+        then "is laid once for each" { same("${lines.filter(it.starts_with("deferred")).length}", "2") }
+        then "is entered by one landing a list" { same("${held(lines, " landingpad ")}", "2") }
+        then "asks nothing behind it, and carries nothing across" {
+            same("${held(lines, "switch ")} ${held(lines, "alloca ")}", "0 1")
+        }
+        then "keeps the unwind in flight and no more" {
+            same(
+                "${held(lines, "alloca ptr")} ${held(lines, "store { ptr, i32 }")} ${held(lines, " resume ")}",
+                "1 0 1",
+            )
+        }
+    }
+    then "holds none of a body deferred within it, and neither does what stands after the two" {
+        let lines = lines_of(nesting())
+        same(
+            "${lines.filter(it.starts_with("deferred")).length} ${lines.filter((l) -> l.contains(" @avra_trap(") && !l.starts_with("declare")).length}",
+            "1 2",
+        )
+    }
+}

@@ -1,0 +1,140 @@
+//! A BOX MADE WITH ROOM FOR WHAT FILLS IT IS WRITTEN, NOT PUSHED ONTO. Where one stretch of code makes a box of a room it
+//! names and then pushes onto it, each push's cell is known: it can neither run out of room nor trap, so it is a store
+//! where the cell lies. That is a record's fields, a list literal's elements, what a lambda carries.
+//!
+//! It is a law of the instructions, after the memory pass has said every count. A box is known for as long as nothing but
+//! such pushes and counts meets it, and only where the code that made it surely ran: in the same arm, the same turn.
+use @std.ir.{Ins, Reg, reads_of, rt_sig_of}
+
+/// A push into a box whose room is known: the cell it writes, the room the box was made with, whether the box keeps a mark
+/// a cell, and whether the box's length is told here or by the next push, no instruction between being one that could
+/// see it untold.
+export type Fill = { cell: int, room: int, marks: bool, told: bool = true }
+
+/// How a push fills one cell.
+export enum FillKind {
+    /// A word; `counted` where the box answers for a count of it.
+    Word(counted: bool)
+    /// A word there or not, as the seat before it says.
+    Maybe
+    /// The frame in force.
+    Frame
+}
+
+/// Each push of `ins` whose cell is known, by where it stands.
+export fn fills(ins: List<Ins>) -> Map<int, Fill> {
+    if !ins.any((i) -> fill_kind(i) != null) { return {} }
+    mut walk = Filled { stretches: [0] }
+    for at, i in ins { walk.passed(at, i) }
+    walk.fills
+}
+
+/// How `i` fills a cell, where it is a push.
+export fn fill_kind(i: Ins) -> FillKind? {
+    let callee? = match i { .CallRtVoid(callee, _) -> callee, rest -> null } else { return null }
+    let sig? = rt_sig_of(callee) else { return null }
+    match sig.host {
+        .ArrayPush -> FillKind.Word(sig.keeps.any(it) || !(sig.takes is .Never)),
+        .ArrayPushMaybe -> FillKind.Maybe,
+        .CtxFramePushed -> FillKind.Frame,
+        rest -> null,
+    }
+}
+
+/// The runtime's rows that make a list of a room: one that keeps a mark a cell, and one of plain words, which keeps none.
+const SIZED: string = "avra_array_sized"
+const SIZED_WORDS: string = "avra_array_sized_words"
+
+/// A box known so far: its room, whether it keeps marks, the stretch of code that made it, how many cells are filled, and
+/// where the push of the last stands.
+type Filling = { room: int, marks: bool, within: int, filled: int = 0, last: int = -1 }
+
+/// A body walked so far.
+type Filled = {
+    /// Each number a register holds, by the register.
+    words: Map<int, int> = {},
+    boxes: Map<int, Filling> = {},
+    /// The arms and turns open here, innermost last, and how many there have been.
+    stretches: List<int>,
+    opened: int = 0,
+    /// Where the last instruction stands that may see a box.
+    seen: int = -1,
+    fills: Map<int, Fill> = {},
+}
+
+impl Filled {
+    mut fn passed(at: int, i: Ins) {
+        if self.filled(at, i) { return }
+        if !(i is .Retain) && !(i is .Owed) { for r in reads_of(i) { let _ = self.boxes.remove(r.index) } }
+        if !unseeing(i) { self.seen = at }
+        self.made(i)
+        self.moved(i)
+    }
+
+    /// The number or the box `i` makes, where a push may ask for it.
+    mut fn made(i: Ins) {
+        match i {
+            .ConstInt(dst, v) -> self.words.set(dst.index, v),
+            .FrameBox(dst, room) -> self.known(dst, room, true),
+            .CallRt(dst, callee, args) -> if callee == SIZED || callee == SIZED_WORDS {
+                let room = self.words.get(args[0].index)
+                if room != null { self.known(dst, room!, callee == SIZED) }
+            },
+            rest -> {},
+        }
+    }
+
+    mut fn known(box: Reg, room: int, marks: bool) {
+        self.boxes.set(
+            box.index,
+            Filling { room: room, marks: marks, within: self.stretches.last() ?? 0 },
+        )
+    }
+
+    /// The stretch of code `i` opens, leaves or turns into another.
+    mut fn moved(i: Ins) {
+        let closes = match i {
+            .ArmEnd(_) or .LoopCond(_) or .Cleanup(_) or .RegionEnd(_, _) or .LoopEnd -> true,
+            rest -> false,
+        }
+        let opens = match i {
+            .IfStart(_) or .SwitchStart(_, _) or .LoopStart or .ArmEnd(_) or .LoopCond(_) or .Cleanup(_) -> true,
+            rest -> false,
+        }
+        if closes { let _ = self.stretches.pop() }
+        if opens {
+            self.opened = self.opened + 1
+            self.stretches.push(self.opened)
+        }
+    }
+
+    /// Whether `i`, at `at`, is a push whose cell is known; kept where it is.
+    mut fn filled(at: int, i: Ins) -> bool {
+        let kind? = fill_kind(i) else { return false }
+        let seats = reads_of(i)
+        let box? = self.boxes.get(seats[0].index) else { return false }
+        if box.within != self.stretches.last() ||
+            box.filled >= box.room ||
+            !box.marks && !kind.plain() { return false }
+        if box.last > self.seen { self.fills.set(box.last, self.fills.get(box.last)! with { told: false }) }
+        self.fills.set(at, Fill { cell: box.filled, room: box.room, marks: box.marks })
+        // a box pushed onto another is that one's from here on
+        for r in seats.drop(1) { let _ = self.boxes.remove(r.index) }
+        self.boxes.set(seats[0].index, box with { filled: box.filled + 1, last: at })
+        true
+    }
+}
+
+impl FillKind {
+    /// Whether it leaves its cell with no mark.
+    fn plain() -> bool { match self { .Word(counted) -> !counted, .Maybe or .Frame -> false } }
+}
+
+/// Whether nothing `i` does can see a box: it makes a value of what registers hold, or moves a count.
+fn unseeing(i: Ins) -> bool {
+    match i {
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .StaticAddr(_, _) -> true,
+        .FnAddr(_, _) or .Extract(_, _, _) or .Pack(_, _) or .Retain(_) or .Owed(_, _) -> true,
+        rest -> false,
+    }
+}

@@ -23,7 +23,7 @@ use @std.derive.{Show, Words}
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question}
 use @std.engine.rows.{Relation, fact}
-use @std.meta.{derive, source}
+use @std.meta.{derive}
 use @std.syntax.{SyntaxHead, SyntaxResolved, SyntaxTree}
 use @std.text.{line_starts}
 use avra.{
@@ -35,10 +35,13 @@ use avra.{
 }
 use calls.{AvraCallSite, AvraCallee}
 use items.{AvraSourceFile, AvraSymbol}
-use layouts.{LIST, LOOKS_FOR}
-use looped.{WALKS, turned_by}
+use own_members.{searches, walks}
+use homes.{PRELUDE}
+use layouts.{LIST, walked_heads}
+use looped.{turned_by}
 use names.{avra_resolved}
 use package.{AvraPackage}
+use types.{AvraDeclaredTypes}
 
 /// How the list of a search stands to the innermost loop around it.
 @Encoded
@@ -70,26 +73,6 @@ export type Searched = {
     written: string,
 }
 
-/// The members of `List` that read it from its start until they find.
-const SEARCHES: List<string> = [..LOOKS_FOR, "find", "any"]
-
-/// The members of `List` that change it where it stands.
-@source
-const CHANGES: List<string> = [
-    "push",
-    "extend",
-    "pop",
-    "insert",
-    "remove",
-    "set",
-    "set_at",
-    "clear",
-]
-
-/// The heads whose walks call a closure for each thing held.
-@source
-const HELD: List<string> = ["List", "Map", "Range"]
-
 /// A member of the language's own type a site reaches.
 type AvraOwnMember = { owner: SyntaxHead, name: string }
 
@@ -109,17 +92,18 @@ type AvraSearching = {
     parents: List<int>,
     reads: Map<int, SyntaxResolved>,
     sites: Map<int, AvraCallSite>,
+    verbs: AvraDeclaredTypes,
 }
 
 impl AvraSearching {
-    static fn of(t: SyntaxTree, sites: List<AvraCallSite>) -> AvraSearching {
+    static fn of(t: SyntaxTree, sites: List<AvraCallSite>, verbs: AvraDeclaredTypes) -> AvraSearching {
         mut parents = [-1 for _i in 0..t.count()]
         for p in 0..t.count() { for c in t.children(p) { parents.set(c, p) } }
         mut reads: Map<int, SyntaxResolved> = {}
         for r in avra_resolved(t) { reads.set(r.reference.at, r) }
         mut by: Map<int, AvraCallSite> = {}
         for s in sites { by.set(s.node, s) }
-        AvraSearching { tree: t, parents: parents, reads: reads, sites: by }
+        AvraSearching { tree: t, parents: parents, reads: reads, sites: by, verbs: verbs }
     }
 
     /// The member of the language's own type the site at `node` calls; none where it calls another thing.
@@ -149,8 +133,8 @@ impl AvraSearching {
     fn runs(up: int, at: int, closures: List<int>) -> bool {
         if turned_by(self.tree, up, at) { return true }
         let walk? = self.member_at(up) else { return false }
-        WALKS.contains(walk.name) &&
-            HELD.contains(walk.owner.name()) &&
+        walked_heads().contains(walk.owner) &&
+            self.verbs.named(walk.owner, walk.name).any(walks) &&
             closures.any((c) -> self.holds(up, c))
     }
 
@@ -183,7 +167,7 @@ impl AvraSearching {
                     return a.set() != null && self.led_by(a.expr()?.at ?? -1, d)
                 }
                 let m? = self.member_at(n) else { return false }
-                CHANGES.contains(m.name) &&
+                self.verbs.named(m.owner, m.name).any(it.writes) &&
                     self.handed(n) != null &&
                     self.led_by(self.handed(n)!, d)
             },
@@ -213,16 +197,18 @@ impl AvraSearching {
 export type AvraSearch = { site: AvraCallSite, how: AvraSearchedHow, member: string, written: string }
 
 /// Each search of a list the definition whose meant tree is `t`, its call sites `sites`, makes inside a loop, in the order its
-/// sites stand.
-export fn searches_in(t: SyntaxTree, sites: List<AvraCallSite>) -> List<AvraSearch> {
-    if !sites.any(searching(it)) { return [] }
-    let all = AvraSearching.of(t, sites)
+/// sites stand; `verbs` the members the prelude gives the language's own types.
+export fn searches_in(t: SyntaxTree, sites: List<AvraCallSite>, verbs: AvraDeclaredTypes) -> List<
+    AvraSearch,
+> {
+    if !sites.any(searching(it, verbs)) { return [] }
+    let all = AvraSearching.of(t, sites, verbs)
     [AvraSearch {
         site: s,
         how: all.how(all.first(path), list!, l!),
         member: own_member(s.resolved.reaches()!)!.name,
         written: t.text_of(path),
-    } for s in sites if searching(s) for list in [all.handed(s.node)] if list != null for path in [all.parents[s.node]] for l in [all.loop_around(path, s.closures)] if l != null]
+    } for s in sites if searching(s, verbs) for list in [all.handed(s.node)] if list != null for path in [all.parents[s.node]] for l in [all.loop_around(path, s.closures)] if l != null]
 }
 
 export impl AvraPackage {
@@ -230,11 +216,13 @@ export impl AvraPackage {
     @question
     fn searched_in(file: AvraSourceFile) -> int {
         let lines = line_starts(self.text(file))
+        let verbs = AvraPackage { name: PRELUDE }.verbs_layer()
         mut filed = 0
         for d in self.item_definitions(file).values() {
             for s in searches_in(
                 self.typed_file(file, d.texts).meant.tree,
                 self.resolution(file, d.texts, null).sites,
+                verbs,
             ) {
                 fact(
                     Searched {
@@ -257,9 +245,9 @@ export impl AvraPackage {
     fn searches_filed() -> int { self.listed().map(self.searched_in).sum() }
 }
 
-/// Whether the site `s` searches a list: it reaches a member of `List` that reads the list until it finds.
-fn searching(s: AvraCallSite) -> bool {
+/// Whether the site `s` searches a list: it reaches a member of `List`, as `verbs` signs it, that reads the list until it finds.
+fn searching(s: AvraCallSite, verbs: AvraDeclaredTypes) -> bool {
     let c? = s.resolved.reaches() else { return false }
     let m? = own_member(c) else { return false }
-    m.owner.name() == LIST.name() && SEARCHES.contains(m.name)
+    m.owner == LIST && verbs.named(m.owner, m.name).any(searches)
 }

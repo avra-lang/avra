@@ -1,0 +1,76 @@
+//! THE TWO ENDS OF AN UNWIND THROUGH A FN: the pad it lands on, and the resume that hands it on. A pad answers the unwind
+//! in flight and which handler was chosen; a pad that only cleans up is chosen by none, and the resume reads the first
+//! alone, so that word is all a landing keeps.
+
+/// The fn that reads a frame's own table for the unwinder: C's, which knows cleanups and no handlers.
+const PERSONALITY = "__gcc_personality_v0"
+
+impl Emit {
+    /// What a pad answers: the unwind in flight, and the handler chosen.
+    fn unwound() -> ptr {
+        let parts = avra_llvm_type_array_new(2)
+        avra_llvm_type_array_set(parts, 0, avra_llvm_pointer_type(self.lc))
+        avra_llvm_type_array_set(parts, 1, avra_llvm_int32_type(self.lc))
+        let ty = avra_llvm_struct_type(self.lc, parts, 2)
+        avra_llvm_type_array_free(parts)
+        ty
+    }
+
+    /// The fn's pad, where the builder stands: a cleanup alone, the unwind it answers kept.
+    mut fn pad_laid() {
+        let slot = self.slot()
+        let personality = LLVMGetNamedFunction(self.m, PERSONALITY) ?? LLVMAddFunction(
+            self.m,
+            PERSONALITY,
+            avra_llvm_function_type(
+                avra_llvm_int32_type(self.lc),
+                avra_llvm_type_array_new(0),
+                0,
+                1,
+            ),
+        )
+        LLVMSetPersonalityFn(self.fn_val, personality)
+        let pad = LLVMBuildLandingPad(self.b, self.unwound(), personality, 0, "unwound")
+        LLVMSetCleanup(pad, 1)
+        let _ = avra_llvm_build_store(
+            self.b,
+            avra_llvm_build_extract_value(self.b, pad, 0, "raised"),
+            slot,
+        )
+    }
+
+    /// Where the fn keeps the unwind in flight, made at the start of its entry the first time a landing needs it: the
+    /// cleanups chain by branches, so it lives in memory and not in a register one landing alone dominates.
+    mut fn slot() -> ptr {
+        let held = self.blocks.get("slot")
+        if held != null { return held! }
+        let here = avra_llvm_get_insert_block(self.b)
+        let entry = LLVMGetEntryBasicBlock(self.fn_val)
+        let first = LLVMGetFirstInstruction(entry)
+        if first == null { avra_llvm_position_at_end(self.b, entry) } else { LLVMPositionBuilderBefore(self.b, first!) }
+        let slot = LLVMBuildAlloca(self.b, avra_llvm_pointer_type(self.lc), "unwinding")
+        avra_llvm_position_at_end(self.b, here)
+        self.blocks.set("slot", slot)
+        slot
+    }
+
+    /// The block where the unwind ends: what the landing kept goes on to the caller's unwinder, chosen by no handler.
+    mut fn resume_block() -> ptr {
+        let block = self.appended("resume")
+        self.frame_left()
+        let ty = self.unwound()
+        let raised = avra_llvm_build_load(
+            self.b,
+            avra_llvm_pointer_type(self.lc),
+            self.slot(),
+            "raised",
+        )
+        let none = avra_llvm_const_int(avra_llvm_int32_type(self.lc), 0, 0)
+        let whole = avra_llvm_build_insert_value(self.b, avra_llvm_get_undef(ty), raised, 0, "")
+        let _ = LLVMBuildResume(
+            self.b,
+            avra_llvm_build_insert_value(self.b, whole, none, 1, "pending"),
+        )
+        block
+    }
+}

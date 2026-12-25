@@ -1,0 +1,79 @@
+//! A DEFERRED BODY ON AN UNWIND'S WAY, as the machine meets it. The walk steps over the body where it stands: only an unwind
+//! runs it. A landing asks for it, and it is laid once for each list of references the unwind lets go of after it, so it
+//! goes straight on to that list: what is let go of stands where the landing left it, and no word is carried across a body.
+use @std.ir.{Ins, Reg, dst_of, retires}
+use let_go.{closed_at}
+
+/// A deferred body the walk stepped over: where it closes, how many registers stood before it, what an unwind from its
+/// first instruction owes, and the lists open there: one a later loop opens is open in that loop alone.
+type Deferred = {
+    to: int,
+    made: int,
+    owed: List<Reg>,
+    owed_cells: List<Reg>,
+    opened: Map<int, OpenList>,
+}
+
+impl Emit {
+    /// Whether the walk steps over `i`, a deferred body's opener or an instruction of one. Its register is counted, with
+    /// nothing in it, so each after it has its place; what it says an unwind owes holds past the body too. A body within
+    /// a body is stepped over with it, and again as the outer one is laid: no unwind from inside a body runs one
+    /// (`cleanups_open`).
+    mut fn stepped_over(i: Ins) -> bool {
+        if self.at > self.past {
+            if !(i is .Cleanup) || retires(self.ins, self.at) { return false }
+            self.past = closed_at(self.ins, self.at)
+            let body = Deferred {
+                to: self.past,
+                made: self.vals.length,
+                owed: self.owed,
+                owed_cells: self.owed_cells,
+                opened: self.opened,
+            }
+            self.bodies.set(self.at, body)
+            return true
+        }
+        if i is .Owed { self.emit_ins(i) }
+        if dst_of(i) != null { self.define(avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))) }
+        true
+    }
+
+    /// The block that runs the body opened at `at`, then those older than it, then lets go of the list numbered `owed`:
+    /// built once for the two. The walk stands where it stood when it is laid.
+    mut fn deferred(at: int, owed: int) -> ptr {
+        let key = "deferred${at}.${owed}"
+        let held = self.blocks.get(key)
+        if held != null { return held! }
+        let older = self.open[at].last()
+        let next = if older == null { self.steps[owed] } else { self.deferred(older!, owed) }
+        let body = self.bodies.get(at)!
+        let stood = self.at
+        let vals = self.vals
+        let rs = self.owed
+        let cells = self.owed_cells
+        let ending = self.ending
+        let past = self.past
+        let opened = self.opened
+        self.vals = vals.slice(0, body.made)
+        self.owed = body.owed
+        self.owed_cells = body.owed_cells
+        self.ending = owed
+        self.past = at
+        self.opened = body.opened
+        let block = self.appended(key)
+        for k in (at + 1)..body.to {
+            self.at = k
+            let i = self.ins[k]
+            if !self.stepped_over(i) { self.emit_ins(i) }
+        }
+        let _ = avra_llvm_build_br(self.b, next)
+        self.at = stood
+        self.vals = vals
+        self.owed = rs
+        self.owed_cells = cells
+        self.ending = ending
+        self.past = past
+        self.opened = opened
+        block
+    }
+}

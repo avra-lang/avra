@@ -10,17 +10,16 @@ use types.{layered, prelude_layer, typed_in}
 /// Each search the fn `f` over `xs`, `ys` and `ws`, whose body is `body`, makes inside a loop: its member and how its list
 /// stands to the loop, in the order written.
 fn searched(body: string) -> string {
-    let layers = [
-        prelude_layer(
-            prelude_verbs({"verbs/List.av": package_text("../std-prelude/verbs/List.av")}),
-        ),
-    ]
+    let verbs = prelude_layer(
+        prelude_verbs({"verbs/List.av": package_text("../std-prelude/verbs/List.av")}),
+    )
+    let layers = [verbs]
     let t = typed_in(
         "type W = { n: int, of: List<int> }\nfn more() -> List<int> { [1] }\nfn f(xs: List<int>, ys: List<int>, ws: List<W>) {\n${body}\n}\n",
         layers,
     )
     let r = avra_resolution(t.as_read(), AvraPieceSeen { layers: layered(layers), hosts: [] }, null)
-    searches_in(t.meant.tree, r.sites).map("${it.member} ${it.how.word()}").join(", ")
+    searches_in(t.meant.tree, r.sites, verbs).map("${it.member} ${it.how.word()}").join(", ")
 }
 
 spec "a list searched on every turn of a loop" {
@@ -43,6 +42,37 @@ spec "a list searched on every turn of a loop" {
                 searched("let a = (x: int) -> ys.contains(x)"),
             ].join(" | "),
             "contains steady | contains steady | ",
+        )
+    }
+    then "in a closure handed to any member that calls it for each thing held" {
+        same(
+            [
+                "take_while((x) -> ys.contains(x))",
+                "find_last((x) -> ys.contains(x))",
+                "max_by((x) -> ys.index_of(x))",
+                "sorted_by((a, b) -> ys.index_of(a) < b)",
+                "grouped_by((x) -> ys.contains(x))",
+            ]
+                .map((w) -> searched("let a = xs.${w}"))
+                .join(" | "),
+            "contains steady | contains steady | index_of steady | index_of steady | contains steady",
+        )
+    }
+    then "each member that reads a list until it finds, and none that reads it whole" {
+        same(
+            [
+                "all(it > x)",
+                "find_last(it > x)",
+                "find_index(it > x)",
+                "find_map((y) -> if y > x { y } else { null })",
+                "filter(it > x)",
+                "fold(x, (a, b) -> a + b)",
+                "min_by(it - x)",
+                "get(x)",
+            ]
+                .map((w) -> searched("let a = [ys.${w} for x in xs]"))
+                .join(" | "),
+            "all steady | find_last steady | find_index steady | find_map steady |  |  |  | ",
         )
     }
     then "`any` and `find` read a list as `contains` does" {

@@ -1,0 +1,74 @@
+//! A CONST OF A FN'S BODY, WORKED OUT ALONE. Its fn makes it anew each time it runs, so one that stops or has no end is met
+//! only by the call that comes to it. Beside the fn's code stands a unit that works it out from nothing its call handed:
+//! the consts of the body it reads, then itself. No call reaches that unit, so no program holds it; a build runs it.
+use @std.engine.encoding.{Encoded}
+use @std.ir.{Ins}
+use @std.syntax.{SyntaxLowered, void_type}
+use avra.{parse_avra_rule_id_const_}
+use items.{AvraSpan, AvraSymbol, avra_span}
+use lowers.{AvraLowering}
+use walks.{walked}
+
+/// A const of a fn's body worked out by a unit of its own: its name, where it is written in its definition's text, the unit
+/// whose body it stands in, and the units of the consts beside it that it reads.
+@Encoded
+export type AvraConstInside = { name: string, at: AvraSpan, within: AvraSymbol, reads: List<AvraSymbol> }
+
+/// Whether running `i` may stop or never end: it calls, or it begins a loop.
+fn may_stop(i: Ins) -> bool {
+    match i {
+        .Call(_, _, _) or .CallPtr(_, _, _) or .CallRt(_, _, _) or .CallRtVoid(_, _) or .LoopStart -> true,
+        rest -> false,
+    }
+}
+
+export impl AvraLowering {
+    /// The const `e` of the body being lowered, named `name`, filed as a unit that works it out alone: none where it reads
+    /// what its body's call handed it, or leaves its fn, or nothing in it may stop.
+    fn filed_alone(e: int, name: string) {
+        if (self.roots ?? []).contains(e) { return }
+        let needed? = self.read_alone(e) else { return }
+        let before = self.units.get().length
+        let symbol = self.lambda_at(self.definer, e)
+        if !self.first_filed(symbol) { return }
+        let _ = self.filed(
+            e,
+            symbol,
+            [],
+            SyntaxLowered.Nodes(needed),
+            false,
+            received: false,
+            stmts: needed,
+            holds: void_type(),
+        )
+        let standing = self.units.get().take(before)
+        let made = self.units.get().drop(before)
+        let last? = made.last() else { return }
+        if !made.all(it.refused.is_empty()) || !last.ins.any(may_stop) {
+            self.units.set(standing)
+            return
+        }
+        let read = needed.filter(it != e).map((c) -> avra_span(self.spanned(c)))
+        let inside = AvraConstInside {
+            name: name,
+            at: avra_span(self.spanned(e)),
+            within: self.definer ?? AvraSymbol { head: null },
+            reads: [u.symbol for u in standing for c in [u.inside] if c != null && read.contains(c!.at)],
+        }
+        self.units.set([..standing, ..made.take(made.length - 1), last with { inside: inside }])
+    }
+
+    /// The consts of this body the const `e` reads, however far, in the order they stand, itself last: none where one of them
+    /// reads anything else the body binds.
+    fn read_alone(e: int) -> List<int>? {
+        let read = walked([e], (c) -> self.read_beside(c).filter_map(self.const_naming)).keys()
+        let alone = read.all((c) -> self.read_beside(c).all((d) -> self.const_naming(d) != null))
+        if alone { read.sorted_by_key(it) } else { null }
+    }
+
+    /// The const the binding `d` is the name of; none where it is no const's.
+    fn const_naming(d: int) -> int? {
+        let c? = self.file.meant.tree.around(d) else { return null }
+        if self.file.meant.tree.rule_of(c) == parse_avra_rule_id_const_ { c } else { null }
+    }
+}

@@ -18,22 +18,10 @@ use @std.syntax.{
 use avra.{
     AVRA,
     AvraIf_,
-    AvraInstance,
-    AvraLed,
-    AvraLed_headed,
-    AvraMade,
-    AvraTitled,
-    AvraTyped_headed,
-    AvraRecord,
     AvraStmt,
     parse_avra_rule_id_braced,
     parse_avra_rule_id_if_,
     parse_avra_rule_id_init,
-    parse_avra_rule_id_instance,
-    parse_avra_rule_id_led,
-    parse_avra_rule_id_led_headed,
-    parse_avra_rule_id_typed_headed,
-    parse_avra_rule_id_titled,
     parse_avra_rule_id_list,
     parse_avra_rule_id_made,
     parse_avra_rule_id_member,
@@ -51,6 +39,8 @@ use leaves.{gathered_values}
 use fields_given.{AvraChildAt, AvraRecordPlacing, member_stmt, written_as_fn}
 use instance_owed.{AvraLowering as OwedLowering}
 use laws.{AvraFault}
+use features.components.instances.{placed_instance}
+use names.{AVRA_SCOPING}
 use features.components.expand.{STATEMENTS, settings_written}
 use features.components.voices.{fn_body_left, fn_body_setting, fn_body_unfilled, unplaced_child}
 use types.{AvraDeclaredTypes}
@@ -415,18 +405,10 @@ export fn children_wanted(
     if fills.is_empty() { m } else { m.replaced(fills) }
 }
 
-/// The name the instance node `owner` of `t` writes, read through its own rule's view.
+/// The name the instance or the literal at `owner` of `t` writes; none for any other node.
 export fn instance_word(t: SyntaxTree, owner: int) -> string? {
-    match t.rule_of(owner) ?? NO_KIND {
-        parse_avra_rule_id_led -> AvraLed { tree: t, at: owner }.name()
-        parse_avra_rule_id_led_headed -> AvraLed_headed { tree: t, at: owner }.name()
-        parse_avra_rule_id_typed_headed -> AvraTyped_headed { tree: t, at: owner }.name()
-        parse_avra_rule_id_titled -> AvraTitled { tree: t, at: owner }.name()
-        parse_avra_rule_id_instance -> AvraInstance { tree: t, at: owner }.name()
-        parse_avra_rule_id_made -> AvraMade { tree: t, at: owner }.name()
-        parse_avra_rule_id_record -> AvraRecord { tree: t, at: owner }.name()
-        _ -> null
-    }
+    if t.rule_of(owner) != parse_avra_rule_id_record && !owns_children(t, owner) { return null }
+    t.named(owner, AVRA_SCOPING.refers).first()?.name
 }
 
 /// The node a block of children `e` of `t` belongs to: a record literal, its own; settings, the instance they follow;
@@ -435,18 +417,11 @@ export fn owner_of(t: SyntaxTree, e: int) -> int? {
     if t.rule_of(e) == parse_avra_rule_id_record { return e }
     if t.rule_of(e) != parse_avra_rule_id_settings { return null }
     let owner? = t.around(e) else { return null }
-    if OWNERS.contains(t.rule_of(owner) ?? NO_KIND) { owner } else { null }
+    if owns_children(t, owner) { owner } else { null }
 }
 
-/// The rules an instance whose block holds children is read as.
-const OWNERS: List<SyntaxKind> = [
-    parse_avra_rule_id_led,
-    parse_avra_rule_id_led_headed,
-    parse_avra_rule_id_typed_headed,
-    parse_avra_rule_id_titled,
-    parse_avra_rule_id_instance,
-    parse_avra_rule_id_made,
-]
+/// Whether the node `e` of `t` is one whose block after it holds children: an instance, or what may be read as one.
+fn owns_children(t: SyntaxTree, e: int) -> bool { t.rule_of(e) == parse_avra_rule_id_made || placed_instance(t, e) }
 
 /// The hole a wanted child's statement fills.
 const CHILD: string = "child"
@@ -461,7 +436,7 @@ fn single_child(t: SyntaxTree, n: int) -> int? {
     mut at = a.expr()?.at ?? -1
     while at >= 0 {
         let rule = t.rule_of(at) ?? NO_KIND
-        if OWNERS.contains(rule) { return s }
+        if owns_children(t, at) { return s }
         if GATHERED.contains(rule) { return null }
         if rule == parse_avra_rule_id_if_ && if_gathers(t, at) { return null }
         let kids = t.nodes_in(at)
@@ -477,7 +452,7 @@ fn gathered_children(t: SyntaxTree, n: int) -> List<int> {
     let s? = t.nodes_in(n).find((c) -> t.rule_of(c) == parse_avra_rule_id_stmt) else { return [] }
     let plain? = AvraStmt { tree: t, at: s }.plain() else { return [] }
     if plain.instance() != null || plain.assign()?.set() != null { return [] }
-    gathered_values(t, s).filter((v) -> plain.control() != null || !OWNERS.contains(t.rule_of(v)!))
+    gathered_values(t, s).filter((v) -> plain.control() != null || !owns_children(t, v))
 }
 
 /// Whether the `if` at `at` gathers its children rather than being one: through any `elif` chain, a branch holds
@@ -513,7 +488,7 @@ fn wanted_parsed(field: AvraFieldName, rule: SyntaxKind, run: bool) -> SyntaxTre
 /// set before one in that definition reaches as a placed view, even across an inner block.
 export fn views_placed(t: SyntaxTree, at: int) -> List<int> {
     let limit = definition_limit(t, at)
-    [n for n in at + 1..limit if OWNERS.contains(t.rule_of(n) ?? NO_KIND)]
+    [n for n in at + 1..limit if owns_children(t, n)]
 }
 
 /// One past the last entry of the definition (top-level item) holding `at`: the whole tree where it is root.

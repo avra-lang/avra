@@ -1,4 +1,5 @@
-// The trap row's LLVM promise: a call never returns, stands cold off the hot path and is joined with no other; it may unwind, as a guard above has it do.
+// What LLVM is told of a fn of the runtime where a module declares it. A trap never returns, stands cold off the hot path and is
+// joined with no other; it may unwind, as a guard above has it do. The note that a unit ran hands no unwind on.
 use @std.c.{BuildTarget}
 use @std.io.{env_or, read_text, remove, this_process}
 use @std.ir.{BoxKind, Ins, Layout, Reg}
@@ -7,10 +8,9 @@ use @std.test.{same, must}
 use llvm.{emit_ll}
 use native.{Body, Lowered}
 
-/// The attribute words of `avra_trap`'s declaration in an emitted module that calls it.
-fn trap_attrs() -> string {
-    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-trap-attrs-${this_process()}.ll")
-    let entry = Body {
+/// A body that notes it ran, and traps.
+fn trapping() -> Body {
+    Body {
         name: "main",
         gives: null,
         ins: [
@@ -20,7 +20,13 @@ fn trap_attrs() -> string {
         ],
         layouts: [Layout.Boxed(BoxKind.Text)],
         answer: Layout.Void,
+        noted: true,
     }
+}
+
+/// The attribute words of `callee`'s declaration in an emitted module whose entry is `entry`.
+fn attrs_of(callee: string, entry: Body) -> string {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-attrs-${callee}-${this_process()}.ll")
     let failure = emit_ll(
         Lowered { fns: [], entry: entry, externs: [], statics: [] },
         path,
@@ -29,7 +35,7 @@ fn trap_attrs() -> string {
     if failure != null { return "FAILED: ${failure!}" }
     let text = read_text(path) catch { "" }
     must(remove(path))
-    let decl = text.split("\n").find((l) -> l.starts_with("declare ") && l.contains("@avra_trap(")) ?? ""
+    let decl = text.split("\n").find((l) -> l.starts_with("declare ") && l.contains("@${callee}(")) ?? ""
     let group = decl.trim().split(" ").last() ?? ""
     let attrs = text.split("\n").find((l) -> l.starts_with("attributes ${group} = ")) ?? ""
     if attrs.is_empty() { return "NOATTR [${decl}]" }
@@ -37,5 +43,9 @@ fn trap_attrs() -> string {
 }
 
 spec "llvm — the trap row" {
-    then "is cold and noreturn, joined with no other, and may unwind" { same(trap_attrs(), "cold nomerge noreturn") }
+    then "is cold and noreturn, joined with no other, and may unwind" { same(attrs_of("avra_trap", trapping()), "cold nomerge noreturn") }
+}
+
+spec "llvm — the note that a unit ran" {
+    then "hands no unwind on" { same(attrs_of("avra_unit_ran", trapping()), "nounwind") }
 }
