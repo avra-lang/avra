@@ -159,6 +159,22 @@ export fn hand_entry(at: int, test: HandTest, first: bool = false) -> string {
 /// The line that ends the `at`th test, whose verdict another hand told: nothing is told of it.
 export fn hand_drop(at: int) -> string { "drop ${at} .\n" }
 
+/// The line that asks what stands at the `at`th test, which is told in a line of its own.
+export fn hand_ask(at: int) -> string { "asks ${at} .\n" }
+
+/// What a shell calls to have every process under one named, the one it is given first.
+const PROCESSES_OF = "of() { echo \"\$1\"; local c; for c in \$(pgrep -P \"\$1\"); do of \"\$c\"; done; }"
+
+/// What a shell calls to have it told what stands at a test: whether it is built, and of each process under it that waits for none of its own,
+/// how long it is there, the processor time it had, its state and its words.
+const DOING_ASKED: string = [
+    "asked() {",
+    "  local s='waiting for a place'",
+    "  [ -z \"\${P[\$1]:-}\" ] || s=\$([ -s \"\$B/\$1.made\" ] && printf built || printf 'not built'; for p in \$(of \"\${P[\$1]}\"); do [ -n \"\$(pgrep -P \"\$p\")\" ] || ps -o etimes=,cputimes=,stat=,args= -p \"\$p\" | awk '{ printf \", %s s at\", \$1; for (i = 4; i <= NF && i < 24; i++) printf \" %s\", \$i; printf \" (%s s of processor, state %s)\", \$2, \$3 }'; done)",
+    "  { flock 6; echo \"${DOING}\$1 \$(tr '\\n' ' ' <<< \"\$s\")\"; } 6>> \"\$B/telling\"",
+    "}",
+].join("\n")
+
 /// What a shell calls to have every process under one stopped and named, the one it is given last: none begins another meanwhile.
 export const TREE_STOPPED = "tree() { local c; kill -STOP \"\$1\" 2>/dev/null; for c in \$(pgrep -P \"\$1\"); do tree \"\$c\"; done; echo \"\$1\"; }"
 
@@ -169,7 +185,7 @@ export const TREE_STOPPED = "tree() { local c; kill -STOP \"\$1\" 2>/dev/null; f
 fn held_to(told_secs: int) -> string {
     [
         "s=\$1; shift; f=\$0.\$\$",
-        "of() { echo \"\$1\"; local c; for c in \$(pgrep -P \"\$1\"); do of \"\$c\"; done; }",
+        PROCESSES_OF,
         "told() {",
         "  local p t; for p in \$(of \"\$(pgrep -P \$\$ -x timeout)\"); do",
         "    echo \"at \$s s, its limit, process \$p: \$(tr '\\0' ' ' < /proc/\$p/cmdline | cut -c1-200)\"",
@@ -242,6 +258,8 @@ export fn hand_line(
         "}",
         "at_work() { jobs -rp | wc -l; }",
         TREE_STOPPED,
+        PROCESSES_OF,
+        DOING_ASKED,
         // the lock is held meanwhile, so no line of it is cut in two
         "drop() {",
         "  [ ! -e \"\$B/\$1.dropped\" ] || return 0; : > \"\$B/\$1.dropped\"; local g=\${P[\$1]:-}",
@@ -262,6 +280,7 @@ export fn hand_line(
         "while next; do",
         "  read -r at a s q k d x n h z <<< \"\$l\"; [ \"\$at\" != end ] || { E=1; continue; }",
         "  [ \"\$at\" != drop ] || { [ \"\$s\" != . ] || drop \"\$a\"; continue; }",
+        "  [ \"\$at\" != asks ] || { [ \"\$s\" != . ] || asked \"\$a\"; continue; }",
         "  if [ \$o = 0 ]; then",
         "    [ \"\$z\" = . ] && [ ! -e \"\$B/\$at.seen\" ] || continue; : > \"\$B/\$at.seen\"",
         "    [ \${#Q[@]} = 0 ] && [ \"\$(at_work)\" -lt ${width} ] || { Q+=(\"\$l\"); continue; }",
@@ -281,6 +300,24 @@ const BUILT = "built "
 /// Those that `said`, words of a hand's run, tells are built.
 export fn built_told(said: string) -> List<int> {
     [at! for l in said.split("\n") for at in [parse_int(l.strip_prefix(BUILT) ?? "")] if at != null]
+}
+
+/// How the line begins that tells what stands at a test that was asked after.
+const DOING = "doing "
+
+/// What stands at the `at`th test.
+export type HandDoing = { at: int, what: string }
+
+/// Those that `said`, words of a hand's run, tells what stands at.
+export fn doing_told(said: string) -> List<HandDoing> {
+    [d! for l in said.split("\n") for d in [doing_line(l)] if d != null]
+}
+
+/// The test `line` tells what stands at; none where it tells of none.
+fn doing_line(line: string) -> HandDoing? {
+    let told? = line.strip_prefix(DOING) else { return null }
+    let at? = parse_int(told.split(" ")[0]) else { return null }
+    HandDoing { at: at, what: told.substring("${at} ".length, told.length).trim() }
 }
 
 /// How much of `said` is lines that came whole.

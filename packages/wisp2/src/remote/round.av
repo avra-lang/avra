@@ -182,8 +182,12 @@ impl RoundPlan {
     fn kept_to() -> int { self.on.filter(it != null).length }
 }
 
-/// How long a file never timed is expected to take, in milliseconds: about what a spec of std-avra does.
+/// How long a file never timed is expected to take where none of its package is, in milliseconds: about what a spec of std-avra does.
 const UNTIMED_MS = 5000
+
+/// How long `file` is expected to take by `ms`, what those of its package take: one never timed as long as the dearest of them, since
+/// it may be dearer, so it goes out first and is late no sooner.
+export fn expected_ms(file: string, ms: Map<string, int>) -> int { ms.get(file) ?? ms.values().max() ?? UNTIMED_MS }
 
 /// When a round that runs on fewer runners than it wants first says so, and how often after that, in milliseconds.
 const SHORT_FIRST_MS = 20000
@@ -302,7 +306,7 @@ impl RemoteRound {
             left: Cell.new(
                 [LineFile {
                     at: i,
-                    ms: self.plan.ms.get(f.file.of) ?? UNTIMED_MS,
+                    ms: expected_ms(f.file.of, self.plan.ms),
                     test: self.test_of(f) with { alone: self.alone || self.plan.alone.contains(f.file.of) },
                     host: f.host,
                 } for i, f in files],
@@ -388,7 +392,7 @@ impl RemoteRound {
             ms.set(f.file.of, known)
         }
         // a number named is what is wanted where nothing kept makes the last times good; else as many as win something by them
-        let paid = if !held && most < POOL.length { most } else { runners_paid(self.files.map((f) -> ms.get(f.file.of) ?? UNTIMED_MS), self.width(), most) }
+        let paid = if !held && most < POOL.length { most } else { runners_paid(self.files.map((f) -> expected_ms(f.file.of, ms)), self.width(), most) }
         let runners = [paid, most, self.files.length].min()!
         // a line many share is worked by nobody of this round's
         let warm = if held && !self.shares { warm_runners(self.room_as(false)) } else { [] }
@@ -631,7 +635,14 @@ impl RemoteRound {
             if self.left_ms() == 0 { return .Ok(null) }
             match self.ready_asked() {
                 .Ok(s) -> {
-                    self.line.seated(s.runner, s.runner.status()?.pace() ?? 1)
+                    let status = s.runner.status()
+                    self.line.seated(s.runner, status?.pace() ?? 1)
+                    let lacks = status?.lacks ?? ""
+                    if !lacks.is_empty() {
+                        println(
+                            "    !! ${s.runner.name.of} lacks ${lacks}: what needs it is red there",
+                        )
+                    }
                     return .Ok(s)
                 },
                 .Err(why) -> {
