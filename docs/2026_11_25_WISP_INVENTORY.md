@@ -271,7 +271,6 @@ A running list: each entry is gone from the tree, named with the train that remo
 | fmt_roundtrip.sh | fmt_lossless.sh | internal | merge: keepers |  |
 | footprint.py | Makefile | internal | merge: cost |  |
 | footprint/ | checks.yml, Makefile, cost.baseline +8 | internal | merge: cost |  |
-| footprint_bytes.sh | Makefile, footprint.py | internal | merge: keepers | new since d7cd84d9 |
 | frame_place_attack.sh | gate.sh | internal | merge: oracle |  |
 | fuzz.sh | Makefile | internal | merge: oracle |  |
 | fuzz_http.sh | Makefile, main.av | internal | merge: oracle |  |

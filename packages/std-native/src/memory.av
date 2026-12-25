@@ -776,19 +776,18 @@ fn changes_cell(defs: List<int>, ins: List<Ins>, i: Ins, slot: Reg, identity: bo
 /// before the call may be gone after it.
 fn hands_opened(defs: List<int>, ins: List<Ins>, args: List<Reg>, slot: Reg) -> bool {
     let roots = cell_roots(defs, ins, slot)
-    args.any((a) -> opened_over(defs, ins, a, roots))
+    args.any((a) -> opened_from(defs, ins, a).any((r) -> roots.contains(r)))
 }
 
-/// Whether `a` is a writing row's answer over a box one of `roots` names.
-fn opened_over(defs: List<int>, ins: List<Ins>, a: Reg, roots: List<Reg>) -> bool {
+/// Whether `i` opens a box for writing and answers it.
+fn opens_box(i: Ins) -> bool { match i { .CallRt(_, callee, _) -> rt_writes(callee, 0), rest -> false } }
+
+/// The roots `a` was opened for writing from, by a writing row on any step its box was reached by; none where no step did.
+fn opened_from(defs: List<int>, ins: List<Ins>, a: Reg) -> List<Reg> {
     let d = defs[a.index]
-    if d < 0 { return false }
-    match ins[d] {
-        .CallRt(_, callee, seats) -> rt_writes(callee, 0) &&
-            !seats.is_empty() &&
-            cell_roots(defs, ins, seats[0]).any((s) -> roots.any(same_reg(it, s))),
-        _ -> false,
-    }
+    if d < 0 { return [] }
+    if opens_box(ins[d]) { return cell_roots(defs, ins, a) }
+    [r for s in view_sources(ins[d]) for r in opened_from(defs, ins, s)]
 }
 
 /// Whether `callee`'s call writes through `slot` — matched at the
@@ -849,9 +848,9 @@ fn reads_part(i: Ins) -> bool {
 /// two registers for the one slot) and through a VIEW to EACH of its
 /// sources (a field read run twice is two registers for the one box; an
 /// answer that may be either of two seats has both) — down to a param or
-/// an `Alloca`, which name themselves. Unlike `Lives.roots_of`, never
-/// empty: this walk exists to COMPARE two provenances, so it must land
-/// somewhere, itself when there is nowhere further to go.
+/// an `Alloca`, which name themselves. Never empty: this walk exists to
+/// COMPARE two provenances, so it must land somewhere, itself when there
+/// is nowhere further to go.
 fn cell_roots(defs: List<int>, ins: List<Ins>, r: Reg) -> List<Reg> {
     let d = defs[r.index]
     if d < 0 { return [r] }
@@ -1019,19 +1018,20 @@ fn gives_upward(i: Ins) -> bool {
         i is .Pack
 }
 
-/// WHETHER THIS CALL IS HANDED ONE OF `ar`'s ROOTS: a write only ever lands
-/// through a seat the call itself receives (THE ROOT OF A PATH
-/// DECIDES WHERE A WRITE LANDS), so a view whose root never reaches
-/// this call cannot be written through here, let alone emptied — no
-/// defensive retain is owed. Conservative at the root itself: `ar`
-/// with no view behind it roots at `ar`, which is always among its
-/// own call's seats, so it keeps its guard — and conservative at a
-/// LOAD too, where `roots_of` answers absent and this call is read as
-/// reaching it whether or not that is literally the register it was
-/// handed.
+/// WHETHER THE CALL HANDED `handed` MAY FREE WHAT `ar` RIDES. A callee reaches what it is handed, what its closure caught
+/// (the closure is handed too), and what a cell or a context leads to. A part read through a cell owns itself past any call
+/// (`crosses_cell`), and a context's read answers a count of its own: what is left is a box handed to it. That is `ar`'s
+/// root; or, where a slot of this body holds the root, another box opened in a slot for writing, any slot's, for two may
+/// hold one box. A slot itself is handed to nobody, whoever else holds its box writes a copy, and a box itself opened is its
+/// slot's alone.
 fn root_handed(life: Lives, handed: List<Reg>, ar: Reg) -> bool {
-    let roots? = life.roots_of(ar) else { return true }
-    roots.any((r) -> handed.contains(r))
+    let d = life.defs[ar.index]
+    let alone = d >= 0 && opens_box(life.ins[d])
+    let in_slot = (a: Reg) -> a != ar &&
+        opened_from(life.defs, life.ins, a).any((r) -> life.slot(r))
+    cell_roots(life.defs, life.ins, ar).any(
+        (r) -> if life.slot(r) { !alone && handed.any(in_slot) } else { handed.contains(r) },
+    )
 }
 
 /// What each open scope from `floor` in owes at an early exit: its
@@ -1729,20 +1729,8 @@ impl Lives {
         match self.ins[d] { .FrameView(_, list, _, _, _) -> self.lends(list), rest -> r }
     }
 
-    /// `views`' inverse: the registers `r`'s view chain may ultimately be
-    /// taken from, walked back through Extract and a lending or aliasing
-    /// row to whatever defines its reference outright — `r` itself when
-    /// it does. ABSENT AT A LOAD, ON PURPOSE: a `mut` cell may be loaded more than once, each load its own register for the
-    /// SAME box, so register identity alone cannot say the call already holds it: a second load, thawed for a `mut` seat,
-    /// names the box a first load's view already rides.
-    fn roots_of(r: Reg) -> List<Reg>? {
-        let d = self.defs[r.index]
-        if d < 0 { return [r] }
-        if self.ins[d] is .Load { return null }
-        let sources = view_sources(self.ins[d])
-        if sources.is_empty() { return [r] }
-        [root for s in sources for root in self.roots_of(s)?]
-    }
+    /// Whether `r` is a slot of this body.
+    fn slot(r: Reg) -> bool { self.defs[r.index] >= 0 && self.ins[self.defs[r.index]] is .Alloca }
 
     /// THE CELL `r` WAS BORROWED FROM, when handing its reference over is
     /// sound: `r` rides the cell's reference, the call runs once per load

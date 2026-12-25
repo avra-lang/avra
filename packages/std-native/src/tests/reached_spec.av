@@ -1,0 +1,154 @@
+// A value read out of a list takes a count round a call only where the call may reach the list it was read from: each shape
+// by its own instructions.
+use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
+use @std.test.{same}
+use memory.{memory}
+use native.{Body, Lowered}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+const ITEM: Layout = Layout.Boxed(BoxKind.Dyn)
+const PAIR: Layout = Layout.Fields([LIST, Layout.Word])
+
+/// The registers every shape has: a list it is handed, a word, the item it reads, and what the call answers; and the first
+/// of its own.
+const SEAT: int = 0
+const AT: int = 1
+const READ: int = 2
+const ANSWER: int = 3
+const FIRST: int = 4
+
+/// How the item stands through the call of a body that does `ins` over registers laid `own`: by a count of its own, or by
+/// the list's.
+fn stands(own: List<Layout>, ins: List<Ins>) -> string {
+    let b = Body {
+        name: "f",
+        gives: null,
+        ins: [Ins.ScopeEnter(Level.Application), Ins.ConstInt(r(AT), 0)]
+            .concat(ins)
+            .concat([Ins.ScopeExit(null)]),
+        layouts: [LIST, Layout.Word, ITEM, Layout.Word].concat(own),
+        seats: [LIST],
+    }
+    let l = memory(
+        Lowered {
+            fns: [b],
+            entry: b with { name: "main", ins: [], layouts: [], seats: [] },
+            externs: [],
+            statics: [],
+        },
+    )
+    if l.fns[0].ins.any(counts(it)) { "counted" } else { "lent" }
+}
+
+/// Whether `i` takes a count of the item.
+fn counts(i: Ins) -> bool {
+    match i {
+        .Retain(x) -> x == r(READ),
+        .CallRt(d, callee, _) -> d == r(READ) && callee.ends_with("_owned"),
+        rest -> false,
+    }
+}
+
+/// The item read out of the list `list`, and the call `g` handed it after `before`.
+fn read_and_handed(list: int, before: List<int> = []) -> List<Ins> {
+    [
+        Ins.CallRt(r(READ), "avra_array_get", [r(list), r(AT)]),
+        Ins.Call(r(ANSWER), "g", before.map(r(it)).concat([r(READ)])),
+    ]
+}
+
+/// A slot holding the seat's list, and the list read out of it.
+fn in_slot(slot: int, list: int) -> List<Ins> {
+    [Ins.Alloca(r(slot)), Ins.Store(r(slot), r(SEAT)), Ins.Load(r(list), r(slot))]
+}
+
+/// A slot holding the seat's list and a word, its list opened in a slot of its own for writing and put back; then the list
+/// read out of the first again. The opened list is register `FIRST + 4`, the one read again `FIRST + 8`.
+fn opened_in_pair() -> List<Ins> {
+    let at = (i: int) -> r(FIRST + i)
+    [
+        Ins.Alloca(at(0)),
+        Ins.Pack(at(1), [r(SEAT), r(AT)]),
+        Ins.Store(at(0), at(1)),
+        Ins.Load(at(2), at(0)),
+        Ins.Extract(at(5), at(2), 0),
+        Ins.Alloca(at(3)),
+        Ins.Store(at(3), at(5)),
+        Ins.CallRt(at(4), "avra_cell_unique", [at(3)]),
+        Ins.Pack(at(6), [at(4), r(AT)]),
+        Ins.Store(at(0), at(6)),
+        Ins.Load(at(7), at(0)),
+        Ins.Extract(at(8), at(7), 0),
+    ]
+}
+
+const OPENED: List<Layout> = [PAIR, PAIR, PAIR, LIST, LIST, LIST, PAIR, PAIR, LIST, LIST]
+
+spec "a value handed to a call" {
+    then "is lent where it was read out of a list a slot holds, for the slot is handed to nobody" {
+        same(
+            stands([LIST, LIST], in_slot(FIRST, FIRST + 1).concat(read_and_handed(FIRST + 1))),
+            "lent",
+        )
+    }
+    then "and beside that list read out of the slot again, for a list lent is not written" {
+        let ins = in_slot(FIRST, FIRST + 1)
+            .concat([Ins.Load(r(FIRST + 2), r(FIRST))])
+            .concat(read_and_handed(FIRST + 1, [FIRST + 2]))
+        same(stands([LIST, LIST, LIST], ins), "lent")
+    }
+    then "is counted beside that list opened for writing" {
+        let ins = in_slot(FIRST, FIRST + 1)
+            .concat([Ins.CallRt(r(FIRST + 2), "avra_cell_unique", [r(FIRST)])])
+            .concat(read_and_handed(FIRST + 1, [FIRST + 2]))
+        same(stands([LIST, LIST, LIST], ins), "counted")
+    }
+    then "is counted beside the same list opened in another slot" {
+        same(
+            stands(OPENED, opened_in_pair().concat(read_and_handed(FIRST + 8, [FIRST + 4]))),
+            "counted",
+        )
+    }
+    then "and beside what is read out of the list opened" {
+        let unwrapped = Ins.CallRt(r(FIRST + 9), "avra_unwrap", [r(FIRST + 4)])
+        same(
+            stands(
+                OPENED,
+                opened_in_pair().concat([unwrapped]).concat(read_and_handed(FIRST + 8, [FIRST + 9])),
+            ),
+            "counted",
+        )
+    }
+    then "is lent where it is itself opened in its slot, alone or beside another so opened" {
+        let ins = [Ins.Alloca(r(FIRST)), Ins.Alloca(r(FIRST + 1))]
+            .concat([Ins.Store(r(FIRST), r(SEAT)), Ins.Store(r(FIRST + 1), r(SEAT))])
+            .concat(
+                [
+                    Ins.CallRt(r(READ), "avra_cell_unique", [r(FIRST)]),
+                    Ins.CallRt(r(FIRST + 2), "avra_cell_unique", [r(FIRST + 1)]),
+                ],
+            )
+        let handed = (args: List<Reg>) -> stands(
+            [LIST, LIST, LIST],
+            ins.concat([Ins.Call(r(ANSWER), "g", args)]),
+        )
+        same("${handed([r(READ)])} ${handed([r(READ), r(FIRST + 2)])}", "lent lent")
+    }
+    then "is counted beside a row of a seat's opened for writing, where it was read out of that row" {
+        let ins = [
+            Ins.CallRt(r(FIRST), "avra_slot_get", [r(SEAT), r(AT)]),
+            Ins.CallRt(r(FIRST + 1), "avra_slot_unique", [r(SEAT), r(AT)]),
+        ].concat(read_and_handed(FIRST, [FIRST + 1]))
+        same(stands([LIST, LIST], ins), "counted")
+    }
+    then "is counted beside the record it is a part of, where a call made that" {
+        let ins = [
+            Ins.Call(r(FIRST), "made", []),
+            Ins.Extract(r(READ), r(FIRST), 0),
+            Ins.Call(r(ANSWER), "g", [r(FIRST), r(READ)]),
+        ]
+        same(stands([PAIR], ins), "counted")
+    }
+}

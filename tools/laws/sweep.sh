@@ -22,6 +22,8 @@ AVRA3=${AVRA3:-avra3}
 
 # the column `$2` of the ruling on the case `$1`, nothing where none stands
 ruled() { awk -F'\t' -v c="$1" -v n="$2" '$1 == c { print $n }' "$root/tools/laws/ruled.tsv"; }
+twice=$(cut -f1 "$root/tools/laws/ruled.tsv" | sort | uniq -d | tr "\n" " ")
+[ -z "$twice" ] || { echo "sweep: ruled twice in tools/laws/ruled.tsv, strike the ruling that no longer stands: $twice" >&2; exit 2; }
 
 # how the refusals told in the files `$3` and `$4` say the law `$1`, owed at the place `$2` where that is not `-`
 owned() {

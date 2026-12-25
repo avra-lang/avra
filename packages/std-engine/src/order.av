@@ -63,7 +63,7 @@ export type EnginePending = {
     mixed: EnginePlaces = EnginePlaces {},
     /// How far the reads of a place were looked at, while what is trusted is.
     stood_to: Cell<Map<int, EngineLookedTo>> = Cell.new({}),
-    /// Whether every place learned out of the columns has its turn: asked of a graph taken up only where something moves.
+    /// Whether each place learned has its turn, or is given it when it is met: asked of a graph taken up only where something moves.
     in_order: Cell<bool> = Cell.new(false),
     /// Whether more was looked at than a walk costs: nothing is owed or trusted here any more.
     given_up: Cell<bool> = Cell.new(false),
@@ -275,11 +275,13 @@ impl EnginePending {
 }
 
 impl EngineGraph {
-    /// Where `place` stands in the order: after all it read, but on a cycle.
+    /// Where `place` stands in the order: after all it read, but on a cycle. 0 for one not learned yet.
     fn turn_of(place: int) -> int {
-        let own = self.turns.at(place)
-        if own != 0 { return own }
-        if place < self.laid_count() { (place + 1) * ORDER_STEP } else { 0 }
+        let given = self.turn_given(place)
+        if given != 0 ||
+            !self.owed.in_order.get() ||
+            self.owed.given_up.get() ||
+            !self.unturned(place) { given } else { self.turn_met(place) }
     }
 
     /// `place` read `reads` now, `among` on a cycle with it: after the last of the rest in the order, and
@@ -290,7 +292,7 @@ impl EngineGraph {
         self.owed.below.unknown()
         if !self.looked(reads.length + 1) { return }
         let _ = self.owed.mixed.put(place)
-        let own = self.turn_of(place)
+        let own = self.turn_given(place)
         // one with no turn yet comes after its reads as they are
         let left = Cell.new(if own == 0 { 0 } else { READS_MOST })
         mut last = 0
@@ -328,14 +330,15 @@ impl EngineGraph {
         last + 1
     }
 
-    /// Every place learned out of the columns given its turn, and each laid cycle brought to one. What that looks at is held
-    /// to what all the order looks at is.
+    /// Every place of the columns learned anew brought after what it read since, for what rests on it there has its turn by them, and
+    /// each laid cycle brought to one turn. One new over the columns has its own when it is met (turned.av). What that looks at is
+    /// held to what all the order looks at is.
     fn put_in_order() {
         if self.owed.in_order.get() || self.way_given() { return }
         self.owed.in_order.set(true)
         if self.laid != null { for i in 0..self.laid!.unsure.length { self.ordered_round(self.laid!.unsure.at(i)) } }
-        for known in self.learned.all() {
-            self.ordered(known.place, self.reads_of(known.place), EnginePlaces {})
+        for place in self.learned.rows.below.get().keys() {
+            self.ordered(place, self.reads_of(place), EnginePlaces {})
             if self.owed.given_up.get() { return }
         }
     }
@@ -371,6 +374,8 @@ impl EngineGraph {
             let readers = self.readers_of(raised[at])
             if !self.looked(readers.length + 1) { return }
             for r in readers {
+                // it comes after this one when it is met
+                if self.turn_given(r) == 0 { continue }
                 self.owed.read_raised(r, raised[at], after)
                 if r == raised[at] { continue }
                 let _ = self.owed.mixed.put(r)

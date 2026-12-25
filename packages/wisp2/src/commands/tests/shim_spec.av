@@ -4,6 +4,7 @@ use @std.test.{facts, must, same, write_file}
 use @std.io.{env, exists, make_dirs, read_text, removed_tree}
 use @std.path.{joined_path}
 use @std.process.{cmd, tool_at}
+use @std.time.{now_ns}
 
 const BENCH = "build/shim-spec"
 
@@ -81,14 +82,18 @@ fn mac(at: string, asking: string, listing: string = ONE_UP) {
 /// What a runner answers: parts whose linking lays a client that says where it stands.
 const ANSWERS = "mkdir parts\ncat > parts/link.sh <<'L'\nprintf '#!/bin/sh\\necho \"$0\"\\n' > \"$3\"; chmod +x \"$3\"\nL\necho made > parts/made-by\ntar czf client-parts.tar.gz -C parts .\nls packages/wisp2/src > ../sent"
 
+/// A command that never ends by itself, as no other run of this spec on the machine writes it, so what is counted is this one's alone.
+fn unending() -> string { "sleep 86400.${now_ns()}" }
+
+/// How many run whose command is `line`.
+fn running(line: string) -> string { "ps -A -o args | grep -c '^${line}'" }
+
 /// What such a Mac at `at` says where it waits a second for a runner, then what its store holds and how much of what was begun
-/// still runs, `hangs` being what never ends by itself.
+/// still runs, `hangs` being the command that never ends by itself.
 fn runs_unheard(at: string, asking: string, listing: string, hangs: string) -> string {
     mac(at, asking, listing)
     let said = runs_on_mac(at, "WISP2_ANSWERS_S=1 WISP2_TAKEN_UP_S=1")
-    let left = sh(
-        "ls -A ${at}/store ${at}/store/wisp2-build | tr '\n' ' '; ps -A -o args | grep -c '^${hangs.split(" & ")[0]}'",
-    )
+    let left = sh("ls -A ${at}/store ${at}/store/wisp2-build | tr '\n' ' '; ${running(hangs)}")
     if builds_in("${at}/builds") == 0 { said + left } else { "it built one" }
 }
 
@@ -306,9 +311,9 @@ spec "wisp2 shim" {
         }
         then "ends in seconds where no runner answers, says so in one line, and leaves nothing behind" {
             let at = "${bench}-none-up"
-            let hangs = "sleep 86413 & sleep 86413"
+            let hangs = unending()
             let nothing = "${at}/store: wisp2-build  ${at}/store/wisp2-build: old 0\n"
-            ["echo '    p1   does not answer yet'", hangs]
+            ["echo '    p1   does not answer yet'", "${hangs} & ${hangs}"]
                 .map((listing) -> runs_unheard(at, "exit 1", listing, hangs))
                 .all(
                     it.contains("no runner answers.") &&
@@ -318,9 +323,9 @@ spec "wisp2 shim" {
         }
         then "lets go of an asking no runner takes up, with all it began" {
             let at = "${bench}-unheard"
-            let hangs = "sleep 86414 & sleep 86414"
+            let hangs = unending()
             let nothing = "${at}/store: wisp2-build  ${at}/store/wisp2-build: old 0\n"
-            let said = runs_unheard(at, hangs, ONE_UP, hangs)
+            let said = runs_unheard(at, "${hangs} & ${hangs}", ONE_UP, hangs)
             said.contains("none took it up in time") && said.ends_with("status 69\n${nothing}")
         }
         then "waits for a runner as long as it is told, and tells the client nothing of that" {
@@ -344,9 +349,10 @@ spec "wisp2 shim" {
         }
         then "asks no more once who asked was killed" {
             let at = "${bench}-killed"
-            mac(at, "sleep 86415 & sleep 86415")
+            let hangs = unending()
+            mac(at, "${hangs} & ${hangs}")
             let left = sh(
-                "cd ${at}/one || exit; PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store WISP2_TAKEN_UP_S=600 perl -e 'setpgrp; exec @ARGV' ./wisp2 > /dev/null 2>&1 & p=$!; asks() { ps -A -o args | grep -c '^sleep 86415'; }; n=0; while [ $(asks) -lt 2 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; printf '%s ' $(asks); kill -9 -$p; n=0; while [ $(asks) -gt 0 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; asks",
+                "cd ${at}/one || exit; PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store WISP2_TAKEN_UP_S=600 perl -e 'setpgrp; exec @ARGV' ./wisp2 > /dev/null 2>&1 & p=$!; asks() { ${running(hangs)}; }; n=0; while [ $(asks) -lt 2 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; printf '%s ' $(asks); kill -9 -$p; n=0; while [ $(asks) -gt 0 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; asks",
             )
             same(left.trim(), "2 0")
         }

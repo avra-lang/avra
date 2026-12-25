@@ -1,0 +1,203 @@
+// A value read out of a list and handed to a call stands through it, whatever the callee does to the list: reached by a cell,
+// a closure, a context, a module's state or a seat it writes.
+trait Animal { fn told() -> string }
+type Dog = { name: string, n: int }
+impl Animal for Dog { fn told() -> string { "${self.name} ${self.n}" } }
+
+type One = { xs: List<dyn Animal> }
+type Two = { xs: List<dyn Animal>, n: int }
+type Deep = { two: Two, name: string, more: int, last: int }
+
+ctx shelf: Cell<List<dyn Animal>> = Cell.new([])
+state all: List<dyn Animal> = dogs("state")
+
+fn dogs(w: string) -> List<dyn Animal> { [Dog { name: "${w}${i}", n: i } for i in 0..3] }
+
+/// What `a` says once more boxes of its size were made.
+fn after(a: dyn Animal) -> string {
+    let more = dogs("junk")
+    "${a.told()} ${more.length}"
+}
+
+fn by_cell(c: Cell<List<dyn Animal>>, a: dyn Animal) -> string {
+    c.set([])
+    after(a)
+}
+
+fn by_closure(f: fn() -> int, a: dyn Animal) -> string { "${f()} ${after(a)}" }
+
+fn by_ctx(a: dyn Animal) -> string {
+    ctx.shelf.set([])
+    after(a)
+}
+
+fn by_state(a: dyn Animal) -> string {
+    all = []
+    after(a)
+}
+
+fn by_seat(mut xs: List<dyn Animal>, a: dyn Animal) -> string {
+    xs[0] = Dog { name: "new", n: 9 }
+    after(a)
+}
+
+fn by_record(mut t: Two, a: dyn Animal) -> string {
+    t.xs[0] = Dog { name: "new", n: 9 }
+    after(a)
+}
+
+fn by_map(mut m: Map<string, List<dyn Animal>>, a: dyn Animal) -> string {
+    m.set("a", [])
+    after(a)
+}
+
+impl Two {
+    mut fn swapped(a: dyn Animal) -> string {
+        self.xs[0] = Dog { name: "new", n: 9 }
+        after(a)
+    }
+}
+
+fn names(c: Cell<List<dyn Animal>>, k: int) -> string {
+    mut xs = c.get()
+    if k > 5 { xs = [] }
+    mut out = ""
+    for i in 0..xs.length { out = "${out}${by_cell(c, xs[i])}, " }
+    out
+}
+
+fn ctx_names(k: int) -> string {
+    mut xs = ctx.shelf.get()
+    if k > 5 { xs = [] }
+    mut out = ""
+    for x in xs { out = "${out}${by_ctx(x)}, " }
+    out
+}
+
+fn cells() -> string {
+    let c = Cell.new(dogs("cell"))
+    let handed = by_cell(c, c.get()[0])
+    c.set(dogs("caught"))
+    let emptied = () -> {
+        c.set([])
+        1
+    }
+    let caught = by_closure(emptied, c.get()[1])
+    c.set(dogs("named"))
+    "${handed} / ${caught} / ${names(c, 0)}"
+}
+
+fn contexts() -> string {
+    ctx shelf = Cell.new(dogs("ctx"))
+    let read = by_ctx(ctx.shelf.get()[0])
+    ctx.shelf.set(dogs("again"))
+    "${read} / ${ctx_names(0)}"
+}
+
+fn states(k: int) -> string {
+    let read = by_state(all[0])
+    all = dogs("more")
+    mut xs = all
+    if k > 5 { xs = [] }
+    mut out = ""
+    for x in xs { out = "${out}${by_state(x)}, " }
+    "${read} / ${out}"
+}
+
+fn seats() -> string {
+    mut xs = dogs("seat")
+    let a = xs[0]
+    let one = by_seat(xs, a)
+    mut ys = xs
+    "${one} ${xs[0].told()} / ${by_seat(xs, ys[1])} ${by_seat(ys, xs[0])}"
+}
+
+fn between() -> string {
+    mut xs = dogs("seat")
+    mut ys = dogs("other")
+    let said = by_seat(
+        xs,
+        {
+            ys = xs
+            ys[0]
+        },
+    )
+    "${said} / ${xs[0].told()}"
+}
+
+fn lone() -> string {
+    mut one = One { xs: dogs("one") }
+    let a = one.xs[0]
+    let said = by_seat(one.xs, a)
+    "${said} / ${one.xs[0].told()}"
+}
+
+fn field() -> string {
+    mut two = Two { xs: dogs("two"), n: 1 }
+    let a = two.xs[0]
+    let said = by_seat(two.xs, a)
+    "${said} / ${two.xs[0].told()}"
+}
+
+fn record() -> string {
+    mut two = Two { xs: dogs("whole"), n: 1 }
+    let a = two.xs[0]
+    let said = by_record(two, a)
+    "${said} / ${two.xs[0].told()}"
+}
+
+fn itself() -> string {
+    mut two = Two { xs: dogs("self"), n: 1 }
+    let a = two.xs[0]
+    let said = two.swapped(a)
+    "${said} / ${two.xs[0].told()}"
+}
+
+fn deeper() -> string {
+    mut deep = Deep { two: Two { xs: dogs("deep"), n: 1 }, name: "d", more: 1, last: 2 }
+    let a = deep.two.xs[0]
+    let said = by_seat(deep.two.xs, a)
+    "${said} / ${deep.two.xs[0].told()}"
+}
+
+fn unwrapped() -> string {
+    mut maybe: Two? = Two { xs: dogs("maybe"), n: 1 }
+    let a = maybe!.xs[0]
+    let said = by_seat(maybe!.xs, a)
+    "${said} / ${maybe!.xs[0].told()}"
+}
+
+fn unwrapped_list() -> string {
+    mut listed: List<dyn Animal>? = dogs("listed")
+    let a = listed![0]
+    let said = by_seat(listed!, a)
+    "${said} / ${listed![0].told()}"
+}
+
+fn rows() -> string {
+    mut rows = [dogs("row"), dogs("other")]
+    let a = rows[0][0]
+    let said = by_seat(rows[0], a)
+    "${said} / ${rows[0][0].told()}"
+}
+
+fn mapped() -> string {
+    mut m: Map<string, List<dyn Animal>> = {"a": dogs("map")}
+    let a = m.get("a")![0]
+    "${by_map(m, a)} / ${m.get("a")!.length}"
+}
+
+println("a cell's: ${cells()}")
+println("a context's: ${contexts()}")
+println("a state's: ${states(0)}")
+println("a seat's: ${seats()}")
+println("a name given between: ${between()}")
+println("lone: ${lone()}")
+println("field: ${field()}")
+println("record: ${record()}")
+println("itself: ${itself()}")
+println("deeper: ${deeper()}")
+println("unwrapped: ${unwrapped()}")
+println("unwrapped_list: ${unwrapped_list()}")
+println("rows: ${rows()}")
+println("mapped: ${mapped()}")

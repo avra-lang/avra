@@ -1,0 +1,150 @@
+//! AN INSTANCE'S COMPONENT JUDGES IT: a component's `check() -> List<Diagnostic>` is run over each instance a file declares,
+//! by the tool that asks its package's judges, and each refusal it answers is said at the instance.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxHead, SyntaxType, made_type}
+use features.annotations.generated.{
+    AvraGenerated,
+    AvraGeneratorAsk,
+    TOOL_SECS,
+    answered_together,
+    generators_run,
+}
+use features.annotations.laws.{DIAGNOSTIC}
+use features.annotations.recipes.{answer_recipe}
+use features.annotations.voices.{COMPONENT_CHECK_UNRUN, COMPONENT_CHECKED}
+use declarations.{AvraRefusal}
+use imports.{ITSELF, refusal_at}
+use items.{
+    AvraFace,
+    AvraGeneratorCall,
+    AvraItemKind,
+    AvraSourceFile,
+    AvraSurface,
+    AvraTypeMember,
+    AvraVoice,
+}
+use layouts.{LIST}
+use package.{AvraDefiner, AvraItemName, AvraPackage, AvraPart, parts_under}
+use package_laws.{package_law}
+use settle.{for_consts}
+
+/// The member of a component that judges each instance of it.
+const CHECK: string = "check"
+
+/// What it answers: each thing it found wrong.
+fn found() -> SyntaxType { made_type(LIST, [made_type(DIAGNOSTIC)]) }
+
+/// An instance a file declares whose component judges it, beside what its tool is asked.
+@Encoded
+type AvraInstanceJudged = { item: AvraItemName, ask: AvraGeneratorAsk }
+
+/// Each refusal the `check` of a component answers of an instance the written files its part `part` reads declare, said at the instance:
+/// every one asked at once, before any is read.
+@package_law
+fn instances_checked(p: AvraPackage, part: AvraPart) -> List<AvraRefusal> {
+    if !generators_run() || for_consts() { return [] }
+    let files = p.files_read(part)
+    let judging = parts_under(part).flat_map(p.written_in).filter((f) -> p.judges_instances(f))
+    let asks = [j.ask for f in judging for j in p.instances_judged(f)]
+    if asks.is_empty() { return [] }
+    answered_together(asks)
+    [r with { file: files.index_of(f) ?? 0 } for f in judging for r in p.instances_refused(f)]
+}
+
+export impl AvraPackage {
+    /// Whether the file `file` declares an instance whose component judges it.
+    @question
+    fn judges_instances(file: AvraSourceFile) -> bool { !self.instances_judged(file).is_empty() }
+
+    /// Each refusal a component answers of an instance the file `file` declares.
+    @question
+    fn instances_refused(file: AvraSourceFile) -> List<AvraRefusal> {
+        [refusal_at(ITSELF, self.item_place(file, j.item), v) for j in self.instances_judged(file) for v in self.instance_told(AvraDefiner { package: self.name, file: file, item: j.item }, j.ask)]
+    }
+
+    /// What is said of the instance `d`, judged by `ask`: nothing of one that reads a `state`, which only a run knows, nor of one
+    /// whose tool is refused for what typing refuses of it or of what it names, which is said there.
+    fn instance_told(d: AvraDefiner, ask: AvraGeneratorAsk) -> List<AvraVoice> {
+        let made = ask.made()
+        let said = made.judged(ask)
+        if said.is_empty() ||
+            self.named_beneath(d).names.any(it.item.declared.kind == AvraItemKind.State) { return [] }
+        if made is .Failed(_) && !self.unmistaken(d) { return [] }
+        said
+    }
+
+    /// Each instance the file `file` declares whose component judges it, in the order they stand. Told by the items' faces, so
+    /// an edit inside an instance asks it again by the code it is alone.
+    @question
+    fn instances_judged(file: AvraSourceFile) -> List<AvraInstanceJudged> {
+        let s = self.surface(file)
+        if s.torn { return [] }
+        [AvraInstanceJudged {
+            item: i.item,
+            ask: self.instance_asked(file, i.face.declared.name!, "", CHECK, DIAGNOSTIC) with { runs: [
+                self.symbol_in(file, i.face.declared.name!),
+                self.symbol_in(file, i.face.instance!) with { member: CHECK },
+            ] },
+        } for i in self.faced_items(file) if i.face.instance != null &&
+            i.face.declared.name != null &&
+            self.judging_component(file, s, i.face.instance!)]
+    }
+
+    /// The method `member`, answering a list of `answer`, of the instance `name` the file `file` holds, handed the instance as
+    /// written, `site`, or nothing where that is empty: run on the instance itself, which the tool reads from the file's module.
+    fn instance_asked(
+        file: AvraSourceFile,
+        name: string,
+        site: string,
+        member: string,
+        answer: SyntaxHead,
+    ) -> AvraGeneratorAsk {
+        AvraGeneratorAsk {
+            package: self.name,
+            name: name,
+            site: site,
+            module: self.module_words(file),
+            answer: answer,
+            recipe: answer_recipe(answer),
+            many: true,
+            call: AvraGeneratorCall.Member(member),
+            home: self.declared_home(file),
+            file: self.in_package(file).shown(),
+        }
+    }
+
+    /// Whether the component `word` names in the file `file`, whose surface is `s`, judges its instances: its `check` answers a
+    /// list of diagnostics.
+    fn judging_component(file: AvraSourceFile, s: AvraSurface, word: string) -> bool {
+        let a = self.annotation(file, s, word)
+        [placed for p in a.files() for at, f in a.owner.surface(p).faces if f.declared.name == a.name &&
+            f.declared.kind == AvraItemKind.Component &&
+            check_of(f) != null for placed in [a.owner.placed(p)] if answer_of(check_of(placed.faces[at])!, placed) == found()]
+            .length > 0
+    }
+}
+
+/// The `check` the component `f` declares; none where it declares none.
+fn check_of(f: AvraFace) -> AvraTypeMember? { f.members.find((m) -> m.name == CHECK && !m.property) }
+
+/// What the method `m` of a surface placed as `s` answers.
+fn answer_of(m: AvraTypeMember, s: AvraSurface) -> SyntaxType? { m.scheme.spelled(s.renamed).ty.args().last() }
+
+impl AvraGenerated {
+    /// Each refusal the instance `of` asks about hears by it: what its component refuses, or why that never ran. An instance that
+    /// reads what only a run knows is judged by nothing.
+    fn judged(of: AvraGeneratorAsk) -> List<AvraVoice> {
+        match self {
+            .Refused(problems) -> problems.map(
+                (p) -> p.voiced_as(of.package, COMPONENT_CHECKED.said({"said": p.said}), null).voice,
+            ),
+            .Failed(why) or .Stopped(why) -> [unrun(why)],
+            .Overran(_) -> [unrun("it spent ${TOOL_SECS} seconds of processor time and had no answer")],
+            .Made(_) or .Unrun or .Worldly(_, _) -> [],
+        }
+    }
+}
+
+/// A `check` that never ran to an answer, `why` telling what stopped it.
+fn unrun(why: string) -> AvraVoice { COMPONENT_CHECK_UNRUN.said({"why": why}) }

@@ -1,0 +1,70 @@
+// What a native program carries: the C it calls and no more, and what the smallest ones weigh as they ship, stripped, since a
+// symbol spells the path its program was built at. `native_weights_spec.needs` names the machine the ceilings are of.
+use programs.{ProgramsHome, built}
+use @std.io.{read_bytes}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.test.{all_of, case_dir, same}
+
+/// The words after a program's folder that build it as it ships.
+const SHIPPED: List<string> = ["--release"]
+
+/// The board in a terminal, which reaches the database's package through its model and calls nothing of it; and the server
+/// that keeps its records there.
+const BOARD: ProgramsHome = "../../tools/ui-board/term"
+const KEEPER: ProgramsHome = "../../tools/ui-board/server"
+
+/// What the name of each fn of the database's C begins with.
+const DATABASE: string = "sqlite3_"
+
+/// Whether the image at `path` names a fn of the database's C; or why it was not read.
+fn names_database(path: string) -> string {
+    match read_bytes(path) {
+        .Ok(o) -> "${o.text_lossy().contains(DATABASE)}",
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// A program, the most octets its image may hold once stripped, and what last raised that, measured with it and without: the
+/// most is only ever lowered, or raised by a change that says why here.
+type Ceiling = { at: ProgramsHome, most: int, raised: string }
+
+const CEILINGS: List<Ceiling> = table<Ceiling> {
+    at                            | most    | raised
+    "../../tools/footprint/hello" | 41376   | "768 for boxes of cells, a list of which lies packed: avra-35ol.215.4"
+    "../../tools/footprint/data"  | 80168   | "1376 for boxes of cells, a list of which lies packed: avra-35ol.215.4"
+    "../../tools/ui-board/term"   | 1346432 | "11744 for boxes of cells, a list of which lies packed: avra-35ol.215.4"
+}
+
+/// The octets of the image at `path` without its names; or why none was made.
+fn stripped(path: string) -> Result<int, string> {
+    let bare = joined_path(case_dir(), "bare")
+    let _ = cmd(tool_at("strip", "/usr/bin/strip"), ["-o", bare, path]).run() catch e -> { return .Err(e.describe().message) }
+    match read_bytes(bare) { .Ok(o) -> .Ok(o.length), .Err(e) -> .Err(e.describe().message) }
+}
+
+spec "a program that calls no fn of a C library" {
+    let images = built([BOARD, KEEPER], SHIPPED)
+    then "is built, as is one that does" { same(images.map(it.said).join(""), "") }
+    then "carries none of it, where the other carries it" {
+        all_of(
+            [
+                same(names_database(images[0].made), "false"),
+                same(names_database(images[1].made), "true"),
+            ],
+        )
+    }
+}
+
+spec "a program as it ships" {
+    let images = built(CEILINGS.map(it.at), SHIPPED)
+    for i, c in CEILINGS {
+        then "${images[i].at} weighs no more than it may" {
+            let said = match stripped(images[i].made) {
+                .Ok(n) -> if n > c.most { "${n} octets, past ${c.most}, last raised by ${c.raised}" } else { "" },
+                .Err(why) -> "${images[i].said}${why}",
+            }
+            same(said, "")
+        }
+    }
+}

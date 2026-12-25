@@ -1578,9 +1578,10 @@ one box. `root_of(b.rows[0])` walked to the second load's register;
 the call's own arg was the first; `same_reg` said no; the retain was
 elided; `b.rows = []` inside `emptied` freed the list `row` still
 pointed at; native answered `2` where eval and `.expected` both say
-`s1`. `root_of` now returns absent the moment its walk meets ANY
-`.Load`, and `root_handed` reads absence as "reachable" — conservative,
-never wrong. `features/fns/tests/borrowed_params` caught this on the
+`s1`. So a root a slot holds is compared by the slot, never by the
+register a load minted: `root_handed` asks whether the call is handed
+another box opened for writing in a slot (`opened_from`), any slot's,
+since two may hold one box. `features/fns/tests/borrowed_params` caught this on the
 FIRST run of the full suite, exactly as its own header promises
 ("each rule witnessed failing without it").
 

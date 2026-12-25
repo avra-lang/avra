@@ -1,0 +1,97 @@
+// An instance a file declares is judged by its component's `check`: which instances are asked, and what is said of each way
+// its tool ends.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.annotations.generated.{AvraGenerated, generating, per_ask}
+use features.annotations.refused.{AvraProblem}
+use package.{AvraPackage, AvraPart, AvraSources}
+
+/// `@std.meta` as a component's `check` reads it.
+const META: string = "export type Diagnostic = { message: string }\n"
+
+/// A component that judges its instances, one that declares a `check` answering nothing it found, and one with none.
+const TRAYS: string = "use @std.meta.{Diagnostic}\n\nexport component tray {\n    capacity: int = 1\n    fn check() -> List<Diagnostic> { [] }\n}\n\nexport component sieve {\n    n: int = 1\n    fn check() -> int { self.n }\n}\n\nexport component box { n: int = 1 }\n"
+
+/// Each refusal of the package whose entry is `text`, each instance's `check` ending as `made`.
+fn told(text: string, made: AvraGenerated) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = per_ask((_a) -> made)
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/lib.av"), META)
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/trays.av"), TRAYS)
+    ctx.engine.buffered(
+        EnginePlace.Package("t").at("src/main.av"),
+        "use trays.{box, sieve, tray}\n\n" + text,
+    )
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av", "src/trays.av"] })
+    t
+        .law_said("instances_checked", AvraPart.Package)
+        .map(
+            (r) -> "${t.files_read(AvraPart.Package)[r.file].path()} ${r.item} ${r.voice.kind?.word ?? "-"}: ${r.voice.said}",
+        )
+        .join(" / ")
+}
+
+/// What a component refuses, in the words `said`.
+fn refused(said: List<string>) -> AvraGenerated { AvraGenerated.Refused(said.map((s) -> AvraProblem { said: s })) }
+
+spec "annotations — an instance's component judges it" {
+    then "each instance of a component with a `check` is asked, and what it refuses is said there" {
+        same(
+            told("tray a { capacity: 0 }\n\ntray b {}\n", refused(["too few"])),
+            "src/main.av 1 component.checked: too few / src/main.av 2 component.checked: too few",
+        )
+    }
+    then "each thing one check found wrong is said" {
+        same(
+            told("tray a {}\n", refused(["one", "two"])),
+            "src/main.av 1 component.checked: one / src/main.av 1 component.checked: two",
+        )
+    }
+    then "an instance of a component with no `check`, or with one that answers no diagnostics, is asked nothing" {
+        same(told("box a {}\n\nsieve b {}\n", refused(["never"])), "")
+    }
+    then "a check that never ran to its end says why" {
+        same(
+            told("tray a {}\n", AvraGenerated.Stopped("index 5 is out of bounds (length 0)")),
+            "src/main.av 1 component.check_unrun: this instance's `check` did not run to its end: index 5 is out of bounds (length 0)",
+        )
+    }
+    then "a tool refused for its source says so of an instance typing takes, and leaves one it refuses to typing" {
+        all_of(
+            [
+                same(
+                    told("tray a {}\n", AvraGenerated.Failed("no tool")),
+                    "src/main.av 1 component.check_unrun: this instance's `check` did not run to its end: no tool",
+                ),
+                same(told("tray a { capacity: \"a\" }\n", AvraGenerated.Failed("no tool")), ""),
+            ],
+        )
+    }
+    then "an instance that reads a `state`, itself or by a fn, is judged by nothing" {
+        all_of(
+            [
+                same(told("state n: int = 0\n\ntray a { capacity: n }\n", refused(["never"])), ""),
+                same(
+                    told(
+                        "state n: int = 0\n\nfn held() -> int { n }\n\ntray a { capacity: held() }\n",
+                        refused(["never"]),
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+    then "an instance that reads what only a run knows is judged by nothing" {
+        all_of(
+            [
+                same(told("tray a {}\n", AvraGenerated.Worldly("a", ["now_ms", "avra_now_ns"])), ""),
+                same(told("tray a {}\n", AvraGenerated.Made([])), ""),
+            ],
+        )
+    }
+}

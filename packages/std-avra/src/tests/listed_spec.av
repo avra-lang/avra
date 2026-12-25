@@ -3,8 +3,10 @@
 use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
-use @std.engine.store.{memory_store}
-use @std.test.{case_files, same}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.io.{remove}
+use @std.test.{case_files, must, same, write_file}
+use package.{AvraPart}
 
 /// The package `p` laid out in a directory of the case's own and placed in `e`: two modules, a file that is no source,
 /// and a source outside `src`.
@@ -27,23 +29,105 @@ spec "package — listed by asking" {
     then "a package placed and never listed holds the sources below `src`, in byte order" {
         ctx engine = Engine.opened(memory_store(), definitions())
         placed(ctx.engine)
-        let s = P.listing()
+        let s = P.listing(AvraPart.Package)
         same("${s.root}: ${s.paths.join(" ")}", "src: src/a.av src/b.av src/inner/c.av")
     }
     then "an edit inside a file asks neither the listing nor the modules again" {
         ctx engine = Engine.opened(memory_store(), definitions())
         placed(ctx.engine)
-        let _first = P.modules_at("")
+        let _first = P.modules_at(AvraPart.Package, "")
         let before = ctx.engine.worked().length
         ctx.engine.buffered(EnginePlace.Package("p").at("src/a.av"), "use b.{f}\nfn g() { 2 }")
-        let _again = P.modules_at("")
+        let _again = P.modules_at(AvraPart.Package, "")
         let asked = [q for w in ctx.engine.worked().drop(before) for q in [w.split(".").last()!] if q == "sources" || q == "modules"]
         same(if asked.is_empty() { "none" } else { asked.join(", ") }, "none")
     }
     then "a listing given stands over the disk's" {
         ctx engine = Engine.opened(memory_store(), definitions())
         placed(ctx.engine)
-        P.list(P.listing() with { paths: ["src/b.av"] })
-        same(P.listing().paths.join(" "), "src/b.av")
+        P.list(P.listing(AvraPart.Package) with { paths: ["src/b.av"] })
+        same(P.listing(AvraPart.Package).paths.join(" "), "src/b.av")
+    }
+}
+
+/// A program that calls the file beside it, one directory of tests under its sources, and one holding none.
+fn program_laid() -> string {
+    case_files(
+        {
+            "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
+            "src/main.av": "use a.{f}\nuse inner.c.{h}\n\nlet _ = f() + h()\n",
+            "src/a.av": "export fn f() -> int { 1 }\n",
+            "src/inner/c.av": "export fn h() -> int { 2 }\n",
+            "src/tests/a_spec.av": "use a.{f}\n\nlet _ = f()\n",
+        },
+    )
+}
+
+/// What a run of its own came to: whether the program stands and how many questions it worked out for it, those of them asked
+/// of a directory of tests; then the tests a check after it lists, and what that check refuses.
+type ListedRun = { built: bool, worked: int, of_tests: List<string>, tests: List<string>, refused: List<string> }
+
+/// The program at `root` asked for over `store`, then checked, in a run of its own.
+fn built_then_checked(store: EngineMemoryStore, root: string) -> ListedRun {
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.place("p", root)
+    let built = P.program("src/main.av").refused.is_empty()
+    let worked = ctx.engine.worked().length
+    let of_tests = asked_of_tests(ctx.engine)
+    ListedRun {
+        built: built,
+        worked: worked,
+        of_tests: of_tests,
+        tests: P.listing(AvraPart.Tests).paths,
+        refused: P.refused().map(it.voice.said),
+    }
+}
+
+/// The query of each question `e` worked out whose arguments name a directory of tests.
+fn asked_of_tests(e: Engine) -> List<string> {
+    [q.question.query for q in e.done.get() if q.question.arguments.text_lossy().contains("tests")]
+        .distinct()
+}
+
+/// What a second run over what a first kept says, `path` written with `text` between them or gone where there is none: how
+/// many questions the program's took past those of a run nothing moved for, and what the check found.
+fn checked_after(path: string, text: string?) -> string {
+    let store = memory_store()
+    let root = program_laid()
+    let _ = built_then_checked(store, root)
+    let still = built_then_checked(store, root)
+    if text == null { must(remove("${root}/${path}")) } else { write_file("${root}/${path}", text!) }
+    let r = built_then_checked(store, root)
+    "${if r.built { "built" } else { "refused" }} +${r.worked - still.worked} [${r.of_tests.join(" ")}] ${r.tests.join(" ")} [${r.refused.join(" / ")}]"
+}
+
+spec "package — its library listed apart from its tests" {
+    then "a build asks nothing of a directory of tests, and a check lists each" {
+        let r = built_then_checked(memory_store(), program_laid())
+        same(
+            "${r.built} [${r.of_tests.join(" ")}] ${r.tests.join(" ")}",
+            "true [] src/tests/a_spec.av",
+        )
+    }
+    then "what is asked of a directory of tests is told by what it is asked of" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.place("p", program_laid())
+        let _ = P.refused()
+        same("${asked_of_tests(ctx.engine).contains("@std/engine directory listing")}", "true")
+    }
+    then "a test come beside others moves a check and no build" {
+        same(
+            checked_after("src/tests/b_spec.av", "use a.{gone}\n"),
+            "built +0 [] src/tests/a_spec.av src/tests/b_spec.av [`a` declares no `gone`]",
+        )
+    }
+    then "a directory of tests made where none was moves a check, and of a build its listing alone" {
+        same(
+            checked_after("src/inner/tests/c_spec.av", "use a.{gone}\n"),
+            "built +1 [] src/inner/tests/c_spec.av src/tests/a_spec.av [`a` declares no `gone`]",
+        )
+    }
+    then "a test gone moves a check and no build" {
+        same(checked_after("src/tests/a_spec.av", null), "built +0 []  []")
     }
 }

@@ -16,7 +16,8 @@ awk -F'\t' '
     END {
         printf "%d cases\n", NR
         printf "good programs: %d of %d right\n", right, owed["prints"] + owed["traps"]
-        printf "programs with a mistake: %d of %d refused by their own law where they stand, %d by it at another line, %d for something else, %d let through; %d refused by a build alone\n", refused, owed["refuses"], n["astray"], n["else"], n["through"], n["built"]
+        printf "programs with a mistake: %d of %d refused by their own law where they stand, %d by it at another line, %d for something else, %d let through\n", refused, owed["refuses"], n["astray"], n["else"], n["through"]
+        printf "mistakes a check says nothing of, and a build refuses or dies at: %d\n", n["built"]
         printf "mistakes only a build can see: %d of %d refused by it\n", byBuild, owed["build"]
         printf "programs a warning is owed: %d of %d say one, %d are refused, %d say nothing\n", warned, owed["warns"], n["stopped"], n["unsaid"]
         printf "out of time: %d; not whole: %d\n", n["late"], n["lacks"]

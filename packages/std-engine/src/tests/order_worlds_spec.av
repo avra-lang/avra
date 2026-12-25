@@ -92,10 +92,19 @@ impl World {
 
 /// What the builds of one world came to: what went wrong first, how many places were set aside, and left to their reads, and
 /// whether the order gave up at the last.
-type Built = { wrong: string?, aside: int, by_reads: int = 0, gave_up: bool = false }
+/// Of the places learned over a laid graph, how many were met by an edit's order and how many by none.
+type Built = {
+    wrong: string?,
+    aside: int,
+    by_reads: int = 0,
+    gave_up: bool = false,
+    met: int = 0,
+    unmet: int = 0,
+}
 
 /// A world of `count` questions built `builds` times, up to `moves` inputs moved before each: some taken up by a process of its
-/// own, more in the one before, which is told what moved. Each place has `share` looks of its own.
+/// own, more in the one before, which is told what moved. Each place has `share` looks of its own. One `unlaid` asks half of its
+/// questions at first, and no run lays its graph anew for what it learned after.
 fn built(
     count: int,
     seed: int,
@@ -103,6 +112,7 @@ fn built(
     share: int = SHARE_LOOKS,
     moves: int = 3,
     wide: bool = false,
+    unlaid: bool = false,
 ) -> Built {
     let w = World {
         count: count,
@@ -116,7 +126,17 @@ fn built(
     e.by_the_order(share)
     mut aside = 0
     mut by_reads = 0
+    mut met = 0
+    mut unmet = 0
     mut r = seed
+    if unlaid {
+        let _ = w.told(e, w.count / 2)
+        e.kept_frontier("w")
+        e = Engine.opened(store, w.definitions())
+        e.by_the_order(share)
+        e.resumed("w")
+        e.laying.set(.Beside)
+    }
     for b in 0..builds {
         r = stirred(r, b)
         let moved = [stirred(r, n) % w.inputs for n in 0..r % (moves + 1)].distinct()
@@ -127,9 +147,14 @@ fn built(
             e.kept_frontier("w")
             aside = aside + e.graph.get().owed.set_aside.get()
             by_reads = by_reads + e.graph.get().owed.own.by_reads.get()
+            let graph = e.graph.get()
+            let learned = [n.place for n in graph.learned.all() if n.place >= graph.laid_count()]
+            met = met + learned.filter((p) -> !graph.unturned(p)).length
+            unmet = unmet + learned.filter((p) -> graph.unturned(p)).length
             e = Engine.opened(store, w.definitions())
             e.by_the_order(share)
             e.resumed("w")
+            if unlaid { e.laying.set(.Beside) }
         }
         let truths = w.truths()
         // the last is what a build asks; the others come and go
@@ -168,6 +193,8 @@ fn built(
         aside: aside + owed.set_aside.get(),
         by_reads: by_reads + owed.own.by_reads.get(),
         gave_up: owed.given_up.get(),
+        met: met,
+        unmet: unmet,
     }
 }
 
@@ -176,6 +203,14 @@ fn judged(worlds: List<Built>) -> string { said(worlds, "places set aside: ${wor
 
 /// The same, and whether any place was left to its reads.
 fn judged_by_reads(worlds: List<Built>) -> string { said(worlds, "left to their reads: ${worlds.map(it.by_reads).sum() > worlds.length}") }
+
+/// The same, and whether places learned over a laid graph had their turn as they were met, and others none.
+fn judged_unlaid(worlds: List<Built>) -> string {
+    said(
+        worlds,
+        "met: ${worlds.map(it.met).sum() > worlds.length}, never met: ${worlds.map(it.unmet).sum() > worlds.length}",
+    )
+}
 
 fn said(worlds: List<Built>, right: string) -> string { [b.wrong! for b in worlds if b.wrong != null].first() ?? "${worlds.length} right, ${right}" }
 
@@ -243,6 +278,17 @@ spec "worlds of questions built again and again, the order deciding what stands"
                 [built(2000, 51, 8, SHARE_LOOKS, 300), built(400, 1, 12, SHARE_LOOKS, 20)],
             ),
             "2 right, left to their reads: true",
+        )
+    }
+    then "where no run lays the graph anew for what the runs learned over it" {
+        same(
+            judged_unlaid(
+                [built(18, seed, 30, unlaid: true) for seed in 1..401]
+                    .concat([built(90, seed, 20, unlaid: true) for seed in 1..151])
+                    .concat([built(18, seed, 20, 5, unlaid: true) for seed in 1..101])
+                    .concat([built(60, seed, 20, SHARE_LOOKS, 8, true, true) for seed in 1..61]),
+            ),
+            "710 right, met: true, never met: true",
         )
     }
     then "where each place beneath one that spent its share is left to its own reads, and the order looks at too much for none" {

@@ -42,7 +42,6 @@ use features.annotations.marks.{
 }
 use features.annotations.recipes.{
     AvraAnswerRecipe,
-    answer_recipe,
     made_text,
     recipe_key,
     recipe_missing,
@@ -112,6 +111,8 @@ export type AvraGeneratorAsk = {
     call: AvraGeneratorCall,
     /// How the const it reads is written, where it works one out and calls no generator.
     lift: AvraLift? = null,
+    /// The code of the program it runs on a value the program builds: none where it is asked of source.
+    runs: List<AvraSymbol> = [],
     many: bool = false,
     /// Whether its fn takes what the site declares by its name alone, whatever that is.
     by_name: bool = false,
@@ -434,8 +435,8 @@ impl AvraGeneratorAsk {
     /// What a reader calls it by: a generator as its annotation is written, a const by its name.
     fn called() -> string { if self.lift == null { "@${self.name}" } else { self.name } }
 
-    /// What the words of its failure name it by: a const by nothing, since its own refusal names it.
-    fn blamed() -> string { if self.lift == null { self.called() } else { "" } }
+    /// What the words of its failure name it by: one asked of a value by nothing, since its own refusal names it.
+    fn blamed() -> string { if self.lift != null || !self.runs.is_empty() { "" } else { self.called() } }
 
     /// Each package its tool reads private names of, as a site does: its own, each its const's value is written through, and
     /// each its arguments take a name of.
@@ -717,7 +718,13 @@ export impl AvraPackage {
     fn whole_ask(file: AvraSourceFile, by: AvraAsking) -> AvraGeneratorAsk {
         let written = self.asking_texts_at(file, by.item)!
         match by.way {
-            .Instance -> self.declares_asked(file, by.item.declared.name!, written),
+            .Instance -> self.instance_asked(
+                file,
+                by.item.declared.name!,
+                written,
+                by.name,
+                avra_head(DIRECTIVE, META, ""),
+            ),
             .Worn or .Composed or .Method -> self.asked(file, by.way, by.item.declared.name, written, by.name),
         }
     }
@@ -813,23 +820,6 @@ export impl AvraPackage {
     /// stands in.
     fn declared_home(file: AvraSourceFile) -> string { [self.name, module_of(file.path(), self.source_root())].filter(it != "").join(".") }
 
-    /// The `declares` of the instance `name` the file `file` holds, asked of the instance written as `site`: its
-    /// component's, run on the instance itself, which the tool reads from the file's module.
-    fn declares_asked(file: AvraSourceFile, name: string, site: string) -> AvraGeneratorAsk {
-        AvraGeneratorAsk {
-            package: self.name,
-            name: name,
-            site: site,
-            module: self.module_words(file),
-            answer: avra_head(DIRECTIVE, META, ""),
-            recipe: answer_recipe(avra_head(DIRECTIVE, META, "")),
-            many: true,
-            call: AvraGeneratorCall.Member(DECLARES),
-            home: self.declared_home(file),
-            file: self.in_package(file).shown(),
-        }
-    }
-
     /// The types the item `name` of the file `file`, written as `site`, reaches through those its fields, payloads, shape
     /// and seats name, itself first, and what `library` takes: none of its own for one that declares no name.
     fn reach_of(file: AvraSourceFile, name: string?, site: string, library: AvraPackageFile? = null) -> AvraTypeReach {
@@ -921,8 +911,10 @@ export impl AvraPackage {
     fn collect_variants(file: AvraSourceFile, site: string) -> List<AvraSiteVariant> {
         let g? = read_tree(parsed(site)).items.first()?.face?.gathers else { return [] }
         let files = match g.scope {
-            .Module -> self.listed().filter((f) -> self.module_words(f) == self.module_words(file)),
-            .Package -> self.listed(),
+            .Module -> self
+                .written_in(part_of(file.path()))
+                .filter((f) -> self.module_words(f) == self.module_words(file)),
+            .Package -> parts_at(file.path()).flat_map(self.written_in),
             .Unnamed(_) -> [],
         }
         mut out: List<AvraSiteVariant> = []
@@ -1456,6 +1448,7 @@ export type AvraToolCall = {
     call: AvraGeneratorCall,
     /// How the const it reads is written; none where it calls a generator.
     lift: AvraLift? = null,
+    runs: List<AvraSymbol> = [],
     answer: string,
     recipe: AvraAnswerRecipe? = null,
     many: bool,
@@ -1531,12 +1524,13 @@ fn call_read(ask: AvraGeneratorAsk) -> AvraToolCall? {
             arguments: [],
         }
     }
-    let takes? = if ask.by_name { AvraSiteSeat.Named } else { site_seat(ask.site) } else { return null }
+    let takes? = if ask.by_name { AvraSiteSeat.Named } else if ask.site == "" { AvraSiteSeat.Nothing } else { site_seat(ask.site) } else { return null }
     let answer? = ask.answer else { return null }
     if answer != avra_head(answer.name(), META, "") { return null }
     AvraToolCall {
         generator: generator_of(ask),
         call: ask.call,
+        runs: ask.runs,
         answer: answer.name(),
         recipe: ask.recipe,
         many: ask.many,
@@ -1554,7 +1548,7 @@ impl AvraToolCall {
     fn shown() -> string {
         let l = self.lift
         if l != null { return "${self.generator.shown()} const ${hash(l!.saved()).spelled()}" }
-        let args = ["site.${self.takes.reads()}"].concat(self.arguments.map(quoted)).join(", ")
+        let args = self.takes.handed().concat(self.arguments.map(quoted)).join(", ")
         "${self.generator.shown()} ${self.call.spelled(self.generator.name)}(${args}) ${quoted(self.answer)} ${self.many} ${recipe_key(self.recipe)}"
     }
 
@@ -1572,8 +1566,8 @@ impl AvraToolCall {
             return "fn ${named}(_ask: Asked) -> ${ANSWERED} {\n    .Err([refuse(${quoted(recipe_missing(self.answer))})])\n}"
         }
         let call = [
-            "    let site = given(ask)",
-            "    let made = ${self.call.spelled(local)}(${["site.${self.takes.reads()}"].concat(self.arguments).join(", ")})",
+            "    let ${if self.takes.handed().is_empty() { "_" } else { "site" }} = given(ask)",
+            "    let made = ${self.call.spelled(local)}(${self.takes.handed().concat(self.arguments).join(", ")})",
         ]
         let body = call
             .concat(refusal_lines(self.many, recipe))
@@ -1717,8 +1711,8 @@ fn handed_read(ask: AvraGeneratorAsk) -> AvraHanded? {
     }
 }
 
-/// The site of an ask that reads a const: its name, which its tool reads nothing of; none for a generator's.
-fn const_site(ask: AvraGeneratorAsk) -> string? { if ask.lift == null { null } else { "Named { name: ${quoted(ask.name)}, at: null }" } }
+/// The site of an ask that is handed none, a const's or an instance's own: its name, which its tool reads nothing of.
+fn const_site(ask: AvraGeneratorAsk) -> string? { if ask.lift == null && ask.site != "" { null } else { "Named { name: ${quoted(ask.name)}, at: null }" } }
 
 /// The line of a tool that writes what the ask at `at` answers to its files `f`.
 fn answered_line(f: AvraToolAnswer, at: int) -> string { "answered(${quoted(f.made)}, ${quoted(f.refused)}, ${quoted(f.runs)}, made_${at}())" }
