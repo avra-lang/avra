@@ -5,8 +5,9 @@ use @std.path.{joined_path}
 use @std.process.{Command, Exit}
 use @std.text.{parse_int}
 use @std.time.{Duration, ms, now_ms, secs, sleep, wall_secs}
-use commands.children.{bounded, bounded_pipeline_run, ended_well}
-use commands.steps.{printed, run_of, stage_cause}
+use commands.children.{bounded, ended_well}
+use commands.steps.{printed, run_of}
+use remote.carried.{carried}
 use remote.github.{RemoteName}
 use remote.net.{config, ready, shared, socket}
 use remote.room.{RemoteRoom}
@@ -197,19 +198,16 @@ impl Runner {
         ) != null
     }
 
-    /// The compiler `from` keeps as `key` put into this runner's official store, through this machine and never kept on it.
+    /// The compiler `from` keeps as `key` put into this runner's official store, through this machine and never kept on it. Where it did not
+    /// come, the next goes over connections of its own.
     fn store_from(from: Runner, key: string) -> Result<bool, string> {
         let pack = from.there(["store-get", key, KEPT_PACK])?
         let pipe = pack.pipe(run_of("gzip", ["-dc"])?).pipe(self.there(["store-put", key])?)
-        match bounded_pipeline_run(pipe) {
-            .Ok(_) -> .Ok(true),
-            .Err(.StageFailed(stage, exit, outs)) -> .Err(
-                "the compiler did not go from ${from.name.of} to ${self.name.of}: ${stage_cause(stage, exit, outs)}",
-            ),
-            .Err(e) -> .Err(
-                "the compiler did not go from ${from.name.of} to ${self.name.of}: ${e.describe().message}",
-            ),
+        let _ = carried(pipe) catch why -> {
+            for end in [from, self] { end.unlinked() }
+            fail "the compiler did not go from ${from.name.of} to ${self.name.of}: ${why}"
         }
+        .Ok(true)
     }
 
     /// The published host commit it booted with; empty from a runner too old to say.

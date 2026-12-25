@@ -1,0 +1,95 @@
+//! A COPY OVER A CONNECTION, ended where it stands still: a runner that answers all else at once may hold one for good, and what waits
+//! for the copy then waits with it. How far it came is counted here, between its first stage and the rest.
+use @std.io.{text_at}
+use @std.path.{joined_path}
+use @std.process.{Command, Output, Pipeline, ProcessError, cmd, tool_at}
+use @std.text.{parse_int}
+use @std.time.{Duration, ms, now_ms, now_ns, secs, sleep}
+use commands.children.{bounded_pipeline_run}
+use commands.steps.{stage_cause}
+use remote.net.{ready}
+use runs.unkept.{gone}
+
+/// How long none of a copy's octets may move once more of them went than its pipes and its connection hold, `held`, so that the far end is
+/// known to read; and how long that may take to begin, and to end once all went, where it is not let wait as long as it wants to.
+export type Carry = { still_ms: int = 20000, ends_ms: int? = 60000, held: int = 8388608 }
+
+/// How far a copy came, and whether its first stage has ended.
+export type Carried = { octets: int, whole: bool }
+
+/// Passes on what it reads and keeps at the path of its first word how many octets that is so far, in as many digits always, and a dot
+/// once that is all.
+const COUNTS = "open my \$m, '>', shift or die; my \$t = 0; my \$says = sub { sysseek \$m, 0, 0; syswrite \$m, sprintf '%020d', \$t }; \$says->(); while (my \$n = sysread STDIN, my \$b, 65536) { my \$o = 0; while (\$o < \$n) { my \$w = syswrite STDOUT, \$b, \$n - \$o, \$o; defined \$w or exit 1; \$o += \$w; \$t += \$w; \$says->() } } syswrite \$m, '.'"
+
+/// What the count at `at` says; none before a first is there.
+export fn carried_at(at: string) -> Carried? {
+    let said = text_at(at) ?? ""
+    let octets? = parse_int(said.substring(0, [said.length, 20].min()!)) else { return null }
+    Carried { octets: octets, whole: said.ends_with(".") }
+}
+
+impl Carry {
+    /// Why a copy that came as far as `on` and did not move for `quiet_ms` is to be ended; none where it may go on.
+    fn ended_for(on: Carried, quiet_ms: int) -> string? {
+        let most? = if on.whole || on.octets <= self.held { self.ends_ms } else { self.still_ms } else { return null }
+        if quiet_ms < most { return null }
+        let far = "${on.octets / 1048576} MB"
+        let quiet = "${quiet_ms / 1000} s"
+        if on.whole { "all ${far} of it went, and its far end did not end for ${quiet} after: ended here" } else { "nothing of it moved for ${quiet} after ${far}: ended here" }
+    }
+}
+
+/// How often a copy is looked at.
+const LOOKED = ms(200)
+
+/// `p` run to its end, each stage judged, or ended with all it started where it stands still by `rule`: what its last stage said, or why it
+/// did not come whole.
+export fn carried(p: Pipeline, rule: Carry = Carry {}) -> Result<Output, string> {
+    let at = joined_path(ready(), "carried.${now_ns()}")
+    defer { let _ = gone(at) }
+    let counts = cmd(tool_at("perl", "/usr/bin/perl"), ["-e", COUNTS, at])
+    let end: Cell<Result<Output, ProcessError>?> = Cell.new(null)
+    let running = spawn ended_into(
+        end,
+        Pipeline { stages: p.stages.take(1).concat([counts]).concat(p.stages.drop(1)) },
+    )
+    defer running.cancel()
+    let still = stood_still(at, rule, () -> end.get() != null)
+    if still != null { running.cancel() }
+    let _ = running.await catch _c -> false
+    match end.get() ?? .Err(.Empty("the copy")) {
+        .Ok(o) -> .Ok(o),
+        .Err(why) -> fail still ?? told_why(why),
+    }
+}
+
+/// The end of `p` kept in `end`.
+fn ended_into(end: Cell<Result<Output, ProcessError>?>, p: Pipeline) -> bool {
+    end.set(bounded_pipeline_run(p))
+    true
+}
+
+/// Why the copy counted at `at` is to be ended by `rule`, waited for until it is so; none once it has `ended` of itself.
+fn stood_still(at: string, rule: Carry, ended: fn() -> bool) -> string? {
+    mut last: Carried? = null
+    mut since = now_ms()
+    while !ended() {
+        let on = carried_at(at)
+        if on?.octets != last?.octets || on?.whole != last?.whole {
+            last = on
+            since = now_ms()
+        }
+        let why = if on == null { null } else { rule.ended_for(on!, now_ms() - since) }
+        if why != null { return why }
+        sleep(LOOKED)
+    }
+    null
+}
+
+/// Why a copy ended by itself did not come whole.
+fn told_why(e: ProcessError) -> string {
+    match e {
+        .StageFailed(stage, exit, outs) -> stage_cause(stage, exit, outs),
+        rest -> rest.describe().message,
+    }
+}

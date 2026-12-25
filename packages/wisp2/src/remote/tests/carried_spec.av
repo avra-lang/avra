@@ -1,0 +1,49 @@
+//! What a copy over a connection comes to: whole, or ended where it stands still.
+use @std.process.{Command, cmd, tool_at}
+use @std.test.{same}
+use @std.time.{now_ns}
+use remote.carried.{Carry, carried}
+
+fn sh(line: string) -> Command { cmd(tool_at("sh", "/bin/sh"), ["-c", line]) }
+
+/// What a copy from `from` to `to` by `rule` comes to.
+fn told(from: string, to: string, rule: Carry = Carry {}) -> string { match carried(sh(from).pipe(sh(to)), rule) { .Ok(o) -> o.stdout.trim(), .Err(why) -> why } }
+
+/// As many octets as `Carry` holds and a million more, and then `rest`.
+fn passes_held(rest: string) -> string { "yes | head -c 9437184; ${rest}" }
+
+/// A rule by which nothing stands for long.
+fn quick() -> Carry { Carry { still_ms: 300, ends_ms: 300 } }
+
+spec "a copy over a connection" {
+    then "comes whole, octet for octet" { same(told(passes_held("printf end"), "wc -c"), "9437187") }
+    then "fails by what the stage that failed said" { same(told("printf x", "cat > /dev/null; echo no room >&2; exit 1"), "no room") }
+    then "is ended with all it began where what sends it stalls half way" {
+        let mark = "build/carried.${now_ns()}"
+        let said = told(
+            "mkdir -p build; echo \$\$ > ${mark}; ${passes_held("exec sleep 60")}",
+            "cat > /dev/null",
+            quick(),
+        )
+        let left = told(
+            "kill -0 \$(cat ${mark}) 2>/dev/null && echo runs; find ${mark} -delete",
+            "cat",
+        )
+        same("${said}; ${left}", "nothing of it moved for 0 s after 9 MB: ended here; ")
+    }
+    then "and where its far end reads no more of it" {
+        same(
+            told("yes", "head -c 9437184 > /dev/null; exec sleep 60", quick()).split(" after ")[0],
+            "nothing of it moved for 0 s",
+        )
+    }
+    then "is ended where its far end does not end once all went, or begins to read nothing" {
+        let waits = "exec sleep 60"
+        same(
+            "${told("printf abc", waits, quick())}; ${told("yes", waits, quick()).split(" after ")[0]}",
+            "all 0 MB of it went, and its far end did not end for 0 s after: ended here; nothing of it moved for 0 s",
+        )
+    }
+    // LICENSED waits_law: a far end slower than every bound of the rule is what the case is of
+    then "but waits for a far end that may take as long as it wants to begin" { same(told("printf abc", "sleep 1; wc -c", quick() with { ends_ms: null }), "3") }
+}
