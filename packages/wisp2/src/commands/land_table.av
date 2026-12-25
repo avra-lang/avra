@@ -1,5 +1,5 @@
 //! THE TABLE OF A LANDING: begun beside its proof or after it, and what is said of the one that stands.
-use @std.io.{env, make_dirs}
+use @std.io.{env, exists, make_dirs}
 use @std.path.{dir_of, joined_path}
 use @std.process.{this_program}
 use @std.time.{secs, sleep}
@@ -8,7 +8,10 @@ use commands.land_debt.{
     LandLast,
     causes_between,
     ceilings_standing,
+    landing_at,
     last_judged,
+    rows_beside,
+    rows_here,
     table_base,
     last_landing,
 }
@@ -39,6 +42,7 @@ use remote.github.{RemoteName, RemoteStanding}
 use remote.known.{main_checkout}
 use remote.lane.{RemoteLane}
 use remote.locks.{alone_at, lock_let_go, lock_taken}
+use remote.own_pool.{trunk_pooled}
 use remote.placing.{TABLE_DISK_MB}
 use remote.pool.{COMING_S}
 use remote.room.{RemoteRoom, RemoteStore}
@@ -49,6 +53,7 @@ use runs.ceiling.{CEILINGS_SAID}
 use runs.commit.{WispCommit}
 use runs.cost.{WispRow}
 use runs.peak.{BUILD_CEILING}
+use runs.unkept.{gone}
 
 /// The trunk commit `asked`, the trunk's last where none is, which the commit here stands on.
 export fn trunk_under(asked: string) -> Result<string, string> {
@@ -162,7 +167,7 @@ export fn table_awaited(tree: string, last: LandLast, making: fn() -> string, ag
     let lines = last.causes(tree)?
     mut waits = false
     mut made = false
-    while !made && table_wanted((last.kept(tree)?).rows(), lines, again) {
+    while !made && table_wanted(rows_beside(tree, last.kept(tree)?, last.before), lines, again) {
         match lock_taken(lock, TABLE_MOST_S) {
             .Taken -> {},
             .Unable(why) -> { fail why },
@@ -179,7 +184,7 @@ export fn table_awaited(tree: string, last: LandLast, making: fn() -> string, ag
         if kept.rows() == null { fail "the table of ${last.told()} was not made: ${if said.is_empty() { "it ended as one that holds, and no rows of it stand in ${kept.at}" } else { said }}" }
         made = true
     }
-    match table_by((last.kept(tree)?).rows(), lines) {
+    match table_by(rows_beside(tree, last.kept(tree)?, last.before), lines) {
         .Refused(why) -> .Err(why),
         .Holds(_) or .Asked -> match last.debt(tree, last.after, lines)? {
             .Owed(why) -> .Err(why),
@@ -231,8 +236,14 @@ export fn ahead_told(log: string, ended: bool, rows: List<WispRow>?, cause: stri
     match table_by(rows, cause) {
         .Holds(_) -> "its table holds",
         .Refused(why) -> "!! ITS TABLE IS PAST A LIMIT, which holds the next landing of a compiler: ${why}",
-        .Asked -> "!! A CLOCK OF ITS TABLE IS PAST ITS LIMIT, which holds the next landing of a compiler: `wisp2 land <task> --table` reads it again",
+        .Asked -> "!! A CLOCK OF ITS TABLE IS PAST ITS LIMIT, OR A ROW OF IT HAS NO BEFORE, which holds the next landing of a compiler: `wisp2 land <task> --table` reads it again",
     }
+}
+
+/// The same of the commits that stand here over `from`, by what is kept of their table and the lines they carry.
+export fn own_table_told(log: string, from: WispCommit) -> Result<string, string> {
+    let cause = causes_between(".", from.of, "HEAD")?
+    .Ok(ahead_told(log, log.is_empty() || exists("${log}.exit"), rows_here(from), cause))
 }
 
 /// Why the run `name` of a landing refuses it: `verdict` where it ended by a status of its own that is not 0, and what kept it
@@ -257,7 +268,8 @@ fn landing_table_run(base: string, cause: string, kept: LandKept, ahead: bool) -
                 "    the landing table: made before of these two trees, and judged by the lines the branch has now",
             )
             if !said.is_empty() { println(said) }
-            return .Ok(true)
+            let unset = unset_read(kept, base, cause)
+            return if unset.is_empty() { .Ok(true) } else { .Err(unset) }
         },
         .Refused(why) -> { fail "${why}\n${table_refusal(1)}" },
         .Asked -> {},
@@ -272,7 +284,12 @@ fn landing_table_run(base: string, cause: string, kept: LandKept, ahead: bool) -
     table_cleared(".")?
     // what a proof left stands on its runner alone, so there the rows of the app come last, on that one
     let beside = if left == null { [table_asked(app_line(base, cause, tip), base, null)] } else { [] }
-    let why = table_ran(kept, table_asked("${ceilings_line(base)?}${line}", base, left?.on), beside)
+    let why = table_ran(
+        kept,
+        table_asked("${ceilings_line(base)?}${line}", base, left?.on),
+        beside,
+        () -> unset_read(kept, base, cause),
+    )
     if why.is_empty() { .Ok(true) } else { .Err(why) }
 }
 
@@ -302,15 +319,40 @@ fn table_asked(line: string, base: string, on: RemoteName?, avoid: List<RemoteNa
 }
 
 /// That run, and that of the app's rows `beside` it on a runner of its own, or after it where none was had meanwhile, the rows of both kept as one
-/// table's: why they refuse, empty where they hold.
-fn table_ran(kept: LandKept, asked: RemoteAsked, beside: List<RemoteAsked>) -> string {
+/// table's, then what `unset` says of those: why they refuse, empty where they hold.
+fn table_ran(kept: LandKept, asked: RemoteAsked, beside: List<RemoteAsked>, unset: fn() -> string) -> string {
     let going = [spawn ran_refused("the rows of a user's app", b with { taken: asked.taken }) for b in beside]
     let refused = ran_refused("the landing table", asked)
     let first = [g.await catch _c -> "the rows of a user's app were cancelled" for g in going]
     let missed = beside.filter((b) -> b.at.get() == null && !b.stopped.get())
     let apps = if missed.is_empty() { first } else { missed.map((b) -> ran_refused("the rows of a user's app", b)) }
     kept.rows_from(".")
-    [refused].concat(apps).filter(!it.is_empty()).join("\n")
+    [refused, ..apps, unset()].filter(!it.is_empty()).join("\n")
+}
+
+/// The rows of a user's app that the table of the landing which made `base` did not hold, read by the compiler before that landing where the
+/// pool still holds it: why they refuse by the `Cost:` lines `cause`, empty where none does. No compiler is built for them.
+fn unset_read(kept: LandKept, base: string, cause: string) -> string {
+    let last? = landing_at(".", WispCommit(base)) else { return "" }
+    let had? = (last.kept(".") catch { return "" }).rows() else { return "" }
+    let refused = () -> kept.unset_refused(had, last.told(), cause)
+    if kept.unset(had, last.told()).is_empty() || kept.earlier() != null { return refused() }
+    let tip? = kept.proven() else { return refused() }
+    if !trunk_pooled(last.before) {
+        println(
+            "    the pool no longer holds the compiler before ${last.told()}, so the rows its table did not hold are not read by it",
+        )
+        return refused()
+    }
+    println(
+        "    the rows of a user's app that the table of ${last.told()} did not hold: read by the compiler before it",
+    )
+    let _ = gone(APP_ROWS) catch why -> { return why }
+    let asked = table_asked(app_line(last.before.of, cause, tip.of), last.before.of, null)
+    let why = ran_refused("the rows of a user's app by the compiler before ${last.told()}", asked)
+    kept.earlier_from(".")
+    if kept.earlier() == null { println("    !! they were not read: ${why}") }
+    refused()
 }
 
 /// The run `asked`: why it refuses, empty where it holds.
@@ -370,7 +412,7 @@ fn table_beside(base: string, cause: string, kept: LandKept, tip: WispCommit, ad
         "    the landing table: laid on one runner beside the rest of the proof, while ${added.of} sends what the first half added",
     )
     (TableBeside {
-        lays: () -> table_ran(kept, asked, [beside]),
+        lays: () -> table_ran(kept, asked, [beside], () -> unset_read(kept, base, cause)),
         stops: () -> {
             asked.stop()
             beside.stop()

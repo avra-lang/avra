@@ -7,7 +7,7 @@ use measure.limit.{MeasureJudged}
 use runs.cost.{cost_lines, landing_gate}
 use runs.counted.{WispCounted, counted_of}
 use runs.edit.{WispEdit}
-use runs.landing.{WispLanded, WispSide, landing_judged}
+use runs.landing.{WispLanded, WispSide, in_turns, landing_judged}
 use runs.profiled.{LandingCounted, profile_judged, unprofiled_told}
 
 /// A timed build's record: 4 s of processor time over 1 s, so 4.00 cores busy, every microsecond named.
@@ -187,8 +187,8 @@ spec "a landing's profile rows" {
             !past(before, profile([question(1, 3, 300000)])).any(it.reading.seat.of == .Rework)
     }
     then "a family's processor time is held by the margin" {
-        past(profile(), profile(parse: 3400000)).any(it.reading.seat.of == .FamilyCpu) &&
-            !past(profile(), profile(parse: 3300000)).any(it.reading.seat.of == .FamilyCpu)
+        past(profile(), profile(parse: 3700000)).any(it.reading.seat.of == .FamilyCpu) &&
+            !past(profile(), profile(parse: 3500000)).any(it.reading.seat.of == .FamilyCpu)
     }
     then "the unnamed remainder may not pass 5%" {
         let named = (d: EngineWorkDone, cpu: int) -> past(profile(), d with { cpu: cpu }).any(
@@ -211,6 +211,23 @@ spec "a landing's profile rows" {
         same(
             told.join("; "),
             "family-cpu module_object 90 worked, by the before 62 worked | family-cpu module_object, body changed",
+        )
+    }
+    then "a family past its limit is refused by two readings, though the second build has ten that took longer, and says both" {
+        // the family `named` for `micros` among as many longer ones as a landing holds
+        let wide = (micros: int) -> profile() with { work: [EngineWork { of: "o.av:named", computed: 1, micros: micros }].concat(
+            [EngineWork { of: "o.av:long${n}", computed: 1, micros: 700000 } for n in 0..10],
+        ) }
+        let first = past(
+            profile() with { work: [EngineWork { of: "o.av:named", computed: 1, micros: 100000 }] },
+            profile() with { work: [EngineWork { of: "o.av:named", computed: 1, micros: 200000 }] },
+        ).filter(it.reading.seat.of == .FamilyCpu)
+        let twice = (micros: int) -> [in_turns(r, profile_judged(.Body, wide(100000), wide(micros), again: true)) for r in first]
+        same(
+            [..twice(110000), ..twice(150000)]
+                .map((r) -> "${r.held()} ${r.reading.seat.what}")
+                .join("; "),
+            "true family-cpu named 1 worked, by the before 1 worked; false family-cpu named 1 worked, by the before 1 worked, read again 150.0 ms beside 100.0 ms",
         )
     }
     then "cores busy are told and not held in a build too short for the clock to tell" {

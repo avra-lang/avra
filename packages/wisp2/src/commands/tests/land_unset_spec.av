@@ -1,0 +1,84 @@
+use @std.io.{env}
+use @std.test.{all_of, facts, same, write_file}
+use @std.time.{now_ns}
+use commands.land_kept.{APP_ROWS, APPS_KEPT, LandRows, kept_as}
+use commands.land_unset.{rows_over, rows_unset}
+use runs.commit.{WispTree}
+use runs.cost.{WispRow, landing_gate}
+
+const APP = "users-app of 6 files, built first"
+
+/// A row of `amount`, past its limit where not `held`.
+fn row(name: string, amount: int, held: bool = true) -> WispRow { WispRow { row: name, amount: amount, held: held, count: true, told: "      ${name} ${amount}" } }
+
+/// What a landing of the rows `apps` with the lines `cause` is told, the table of the landing a..b having held `had` and the compiler before
+/// that having made `earlier` of them.
+fn told(apps: List<WispRow>, had: List<WispRow>, earlier: List<WispRow> = [], cause: string = "") -> string {
+    match landing_gate(rows_over(apps, rows_unset(apps, had, earlier, "a..b")), cause) {
+        .Ok(said) -> "holds: ${said.trim()}",
+        .Err(why) -> why.split("\n").drop(1).map(it.trim()).join("; "),
+    }
+}
+
+spec "a row of a user's app that the table before did not hold" {
+    let past = "lands only by: Cost: ${APP}"
+    let unheld = "${APP}: this row has no before: the landing a..b was not held to it"
+    then "is refused for want of a before, though it is within its limit" {
+        same(
+            told([row(APP, 473)], [row("landing, nothing changed", 1)]),
+            "${unheld}; ${past} | 473 | <why>",
+        )
+    }
+    then "holds where that table held it" { same(told([row(APP, 473)], [row(APP, 473)]), "holds: ") }
+    then "lands by a line of its own" {
+        told([row(APP, 473)], [], cause: "Cost: ${APP} | 473 | read first by this table")
+            .starts_with("holds: ")
+    }
+    then "holds where the compiler before that landing read it within its limit, and is refused by that reading where it did not" {
+        all_of(
+            [
+                same(told([row(APP, 473)], [], [row(APP, 474)]), "holds: "),
+                same(
+                    told([row(APP, 473)], [], [row(APP, 474, held: false)]),
+                    "${APP} 474; that is beside the compiler before a..b, whose table did not hold this row; ${past} | 474 | <why>",
+                ),
+            ],
+        )
+    }
+    then "says its own rise too, where it is past its limit beside the trunk as well" {
+        same(told([row(APP, 473, held: false)], []), "${APP} 473; ${unheld}; ${past} | 473 | <why>")
+    }
+    then "may be brought under by another reading only while none was made" {
+        let counts = (earlier: List<WispRow>) -> rows_unset([row(APP, 473)], [], earlier, "a..b")
+            .map(it.count)
+        let both = [..counts([]), ..counts([row(APP, 474, held: false)])]
+        same(both.map("${it}").join(" "), "false true")
+    }
+}
+
+spec "what is kept of such rows" {
+    given "a table that says which rows are of a user's app" {
+        let at = "${env("PWD") ?? "."}/build/land-unset/${now_ns()}"
+        let kept = kept_as(at, WispTree("a"), WispTree("t"))
+        let writes = (path: string, rows: List<WispRow>) -> write_file(
+            path,
+            LandRows { rows: rows }.json_text(),
+        )
+        writes("${kept.at}/${APPS_KEPT}", [row(APP, 473)])
+        let lacked = kept.unset([], "a..b").length
+        kept.earlier_from(at)
+        let unread = kept.earlier() == null
+        writes("${at}/${APP_ROWS}", [row(APP, 474)])
+        kept.earlier_from(at)
+        then "names those the table before lacks, until what the earlier compiler made of them came home" {
+            facts(
+                {
+                    "it was lacked": lacked == 1,
+                    "nothing was read before": unread,
+                    "it is lacked no more": kept.unset([], "a..b").is_empty(),
+                    "nothing refuses": kept.unset_refused([], "a..b", "").is_empty(),
+                },
+            )
+        }
+    }
+}
