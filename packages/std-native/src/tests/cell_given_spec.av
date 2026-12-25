@@ -1,0 +1,161 @@
+// What a scope reads of its own cell last and gives leaves the cell with the reference it held, uncounted; and the store that
+// follows a cell's making lets go of nothing. Everywhere else a cell keeps what it holds, and a value read out of it is counted.
+use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
+use @std.test.{same}
+use memory.{memory}
+use native.{Body, Lowered}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+
+/// A first list, the cell, and what is read of it; a second list and read; a word; a truth.
+const FIRST: int = 0
+const CELL: int = 1
+const READ: int = 2
+const SECOND: int = 3
+const AGAIN: int = 4
+const WORD: int = 5
+const TURNS: int = 6
+
+const OPEN: Ins = Ins.ScopeEnter(Level.Application)
+const MADE: Ins = Ins.CallRt(r(FIRST), "avra_array_sized", [])
+const HELD: List<Ins> = [MADE, Ins.Alloca(r(CELL)), Ins.Store(r(CELL), r(FIRST))]
+const LOOPED: List<Ins> = [Ins.LoopStart, Ins.ConstBool(r(TURNS), true), Ins.LoopCond(r(TURNS))]
+
+/// What the pass places around `ins`, in a fn that answers `gives`: a count, a cell emptied or settled, a value let go of.
+fn placed(ins: List<Ins>, gives: Reg?) -> string {
+    let b = Body {
+        name: "f",
+        gives: gives,
+        ins: [OPEN, ..ins, Ins.ScopeExit(gives)],
+        layouts: [LIST, LIST, LIST, LIST, LIST, Layout.Word, Layout.Truth],
+        seats: [],
+    }
+    let l = memory(
+        Lowered {
+            fns: [b],
+            entry: b with { name: "main", gives: null, ins: [], layouts: [] },
+            externs: [],
+            statics: [],
+        },
+    )
+    l.fns[0].ins.flat_map(word(it)).join(" ")
+}
+
+/// The value `v` pushed onto the list `into`.
+fn pushed_into(into: int, v: int) -> Ins { Ins.CallRtVoid("avra_array_push", [r(into), r(v)]) }
+
+fn word(i: Ins) -> List<string> {
+    match i {
+        .Retain(_) -> ["count"],
+        .Release(rs) -> rs.map((_r) -> "release"),
+        .CallRtVoid("avra_cell_forget", _) -> ["empty"],
+        .CallRtVoid("avra_cell_release", _) -> ["settle"],
+        rest -> [],
+    }
+}
+
+spec "a cell's value its scope gives" {
+    then "leaves the cell, uncounted" { same(placed(HELD.concat([Ins.Load(r(READ), r(CELL))]), r(READ)), "empty") }
+    then "leaves it after every other read of the cell" {
+        same(
+            placed(
+                HELD.concat(
+                    [
+                        Ins.Load(r(READ), r(CELL)),
+                        Ins.CallRt(r(WORD), "avra_array_len", [r(READ)]),
+                        Ins.Load(r(AGAIN), r(CELL)),
+                    ],
+                ),
+                r(AGAIN),
+            ),
+            "empty",
+        )
+    }
+    then "leaves it at every turn, made anew in each" {
+        let turn = [
+            OPEN,
+            OPEN,
+            ..HELD,
+            Ins.Load(r(READ), r(CELL)),
+            Ins.ScopeExit(r(READ)),
+            Ins.ScopeExit(null),
+        ]
+        same(placed([..LOOPED, ..turn, Ins.LoopEnd], null), "empty release")
+    }
+    then "is counted where a step stands between" {
+        same(
+            placed(
+                HELD.concat(
+                    [Ins.Load(r(READ), r(CELL)), Ins.CallRt(r(WORD), "avra_array_len", [r(READ)])],
+                ),
+                r(READ),
+            ),
+            "count settle",
+        )
+    }
+    then "is counted where a scope outside holds the cell" {
+        same(
+            placed(
+                HELD.concat(
+                    [
+                        OPEN,
+                        Ins.Load(r(READ), r(CELL)),
+                        Ins.ScopeExit(r(READ)),
+                        Ins.CallRt(r(WORD), "avra_array_len", [r(READ)]),
+                    ],
+                ),
+                null,
+            ),
+            "count settle release",
+        )
+    }
+}
+
+spec "a value read of a cell to be written into" {
+    then "is not counted, the box standing through a write into it" {
+        same(
+            placed(HELD.concat([Ins.Load(r(READ), r(CELL)), pushed_into(READ, WORD)]), null),
+            "settle",
+        )
+    }
+    then "is not counted where what is stored in it is a part read of it, which holds a count of its own" {
+        let part = Ins.CallRt(r(AGAIN), "avra_slot_get", [r(READ), r(WORD)])
+        same(
+            placed(HELD.concat([Ins.Load(r(READ), r(CELL)), part, pushed_into(READ, AGAIN)]), null),
+            "settle",
+        )
+    }
+    then "is counted where it is read again past the write" {
+        let read = Ins.CallRt(r(WORD), "avra_array_len", [r(READ)])
+        same(
+            placed(HELD.concat([Ins.Load(r(READ), r(CELL)), pushed_into(READ, WORD), read]), null),
+            "count release settle",
+        )
+    }
+    then "is counted where it is stored in itself" {
+        same(
+            placed(HELD.concat([Ins.Load(r(READ), r(CELL)), pushed_into(READ, READ)]), null),
+            "count release settle",
+        )
+    }
+}
+
+spec "a store into a cell" {
+    then "lets go of nothing where the cell was just made" { same(placed(HELD, null), "settle") }
+    then "lets go of what an earlier store left" {
+        same(
+            placed(
+                HELD.concat(
+                    [Ins.CallRt(r(SECOND), "avra_array_sized", []), Ins.Store(r(CELL), r(SECOND))],
+                ),
+                null,
+            ),
+            "settle settle",
+        )
+    }
+    then "lets go of the turn's before it, where the cell stands outside the turn" {
+        same(placed([..LOOPED, ..HELD, Ins.LoopEnd], null), "settle settle")
+    }
+}

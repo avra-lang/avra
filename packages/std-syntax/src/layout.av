@@ -3,7 +3,7 @@
 //! law is read off the rules: a bracket is a sequence opened and closed by literals; it is quiet where no break stands
 //! at its own depth; a token goes on where no sequence can end right after it, or where it joins two parts — never
 //! where it closes a bracket, though it joins too (`>` both compares and closes `List<int>`).
-use lexicon.{SyntaxLexed, SyntaxLexicon, SyntaxTokenId}
+use lexicon.{SyntaxCut, SyntaxLexed, SyntaxLexicon, SyntaxTokenId}
 use numbers.{SyntaxKind}
 use parser.{SyntaxParser}
 use set.{SyntaxSet}
@@ -189,7 +189,7 @@ impl SyntaxParser {
     /// deeper line going on with this one — no deeper line goes on with an item over at its block's close. Each line's
     /// indentation is its first token's column — the first line inside an opener's too, though a header (`{ cx ->`) goes
     /// on past its break — and a closer returns to the line its opener stood on.
-    fn laid_out(text: string, lexed: SyntaxLexed) -> SyntaxLaid {
+    fn laid_out(text: string, lexed: SyntaxCut) -> SyntaxLaid {
         let lex = self.lexicon
         let quiet? = (0..lex.trivia.length).find(lex.trivia[it]) else { return self.signified(lexed) }
         if !lex.breaks.any(it) { return self.signified(lexed) }
@@ -208,11 +208,11 @@ impl SyntaxParser {
         // LICENSED nullable.nullable_flag_local: a running fold, not a scan — the find_last per break it replaced measured slower
         mut last: SyntaxTokenId? = null
         mut fresh = false
-        mut line_indent = column(b, start_of(lexed, self.significant_after(lexed, -1) ?? 0))
+        mut line_indent = column(b, start_of(lexed.ends, self.significant_after(lexed, -1) ?? 0))
         for x, k in lexed.kinds.enumerate() {
             let next = if lex.breaks[k] { self.significant_after(lexed, x) } else { null }
             if next != null {
-                let at = column(b, start_of(lexed, next!))
+                let at = column(b, start_of(lexed.ends, next!))
                 while self.left_open(open, opened_at, at, last, lexed.kinds[next!]) {
                     let _ = open.pop()
                     line_indent = opened_at.pop()
@@ -224,7 +224,7 @@ impl SyntaxParser {
                 (!lex.breaks[k] ||
                     self.ends_line(last, open) && self.begins_anew(lexed, next, b, line_indent, began, shut))
             if next != null && (kept || fresh && self.heads_line(last)) {
-                line_indent = column(b, start_of(lexed, next!))
+                line_indent = column(b, start_of(lexed.ends, next!))
                 began = -1
             } else if kept && began < 0 {
                 began = x
@@ -255,7 +255,7 @@ impl SyntaxParser {
             if kept { last = k }
         }
         SyntaxLaid {
-            lexed: lexed with { kinds: kinds },
+            lexed: SyntaxLexed { kinds: kinds, ends: lexed.ends },
             significant: significant,
             kinds: sig_kinds,
             ends: ends,
@@ -263,10 +263,10 @@ impl SyntaxParser {
     }
 
     /// `lexed` as it lies where no line law re-reads it: its tokens by number, the significant ones, and their kinds.
-    fn signified(lexed: SyntaxLexed) -> SyntaxLaid {
+    fn signified(lexed: SyntaxCut) -> SyntaxLaid {
         let significant = [i for i in 0..lexed.kinds.length if !self.lexicon.trivia[lexed.kinds[i]]]
         SyntaxLaid {
-            lexed: lexed with { kinds: lexed.kinds.map(self.lexicon.kind_of) },
+            lexed: SyntaxLexed { kinds: lexed.kinds.map(self.lexicon.kind_of), ends: lexed.ends },
             significant: significant,
             kinds: significant.map(lexed.kinds[it]),
         }
@@ -309,16 +309,16 @@ impl SyntaxParser {
 
     /// Whether the line beginning at token `next` begins anew: nothing follows, or its first token can begin a line and
     /// it is no deeper line going on with the one at `line_indent`, whose item, begun at token `began`, may be over.
-    fn begins_anew(lexed: SyntaxLexed, next: int?, b: Bytes, line_indent: int, began: int, shut: int) -> bool {
+    fn begins_anew(lexed: SyntaxCut, next: int?, b: Bytes, line_indent: int, began: int, shut: int) -> bool {
         let n? = next else { return true }
         let k = lexed.kinds[n]
         self.layout.begins[k] &&
-            !(self.layout.deepens[k] && column(b, start_of(lexed, n)) > line_indent && !self.over(lexed, n, began, shut))
+            !(self.layout.deepens[k] && column(b, start_of(lexed.ends, n)) > line_indent && !self.over(lexed, n, began, shut))
     }
 
     /// Whether the item begun at token `began` is over before token `next`: a kind that heads one begins it, and what stands
     /// last closes its block — the bracket opened at token `shut`, one such a block opens with — not its tail's.
-    fn over(lexed: SyntaxLexed, next: int, began: int, shut: int) -> bool {
+    fn over(lexed: SyntaxCut, next: int, began: int, shut: int) -> bool {
         if began < 0 || shut < 0 || self.layout.heads[lexed.kinds[began]] != lexed.kinds[shut] { return false }
         let last? = self.significant_before(lexed, next) else { return false }
         let before? = self.significant_before(lexed, shut) else { return false }
@@ -326,21 +326,21 @@ impl SyntaxParser {
     }
 
     /// The last token before `x` that is neither trivia nor a break; none where none is.
-    fn significant_before(lexed: SyntaxLexed, x: int) -> int? {
+    fn significant_before(lexed: SyntaxCut, x: int) -> int? {
         mut i = x - 1
         while i >= 0 && (self.lexicon.trivia[lexed.kinds[i]] || self.lexicon.breaks[lexed.kinds[i]]) { i = i - 1 }
         if i < 0 { null } else { i }
     }
 
     /// The first token after `x` that is neither trivia nor a break; none where none is.
-    fn significant_after(lexed: SyntaxLexed, x: int) -> int? {
+    fn significant_after(lexed: SyntaxCut, x: int) -> int? {
         (x + 1..lexed.kinds.length)
             .find(!self.lexicon.trivia[lexed.kinds[it]] && !self.lexicon.breaks[lexed.kinds[it]])
     }
 }
 
-/// Where token `x` of `lexed` starts.
-fn start_of(lexed: SyntaxLexed, x: int) -> int { if x == 0 { 0 } else { lexed.ends[x - 1] } }
+/// Where the token at `x` starts, `ends` where each one ends.
+fn start_of(ends: List<int>, x: int) -> int { if x == 0 { 0 } else { ends[x - 1] } }
 
 /// The column of byte `at` in `b`: how many bytes stand between it and the line end before it.
 fn column(b: Bytes, at: int) -> int {

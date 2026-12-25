@@ -14,6 +14,7 @@ use sharing.{SyntaxLiteral, SyntaxSpread}
 use syntax.{rule, syntax}
 use numbers.{NO_KINDS, SyntaxByKind, SyntaxKind, SyntaxKindSet, either, is_token, is_trivia, unsaid}
 use notation.{SPREAD, SyntaxMark, SyntaxNameWritten, SyntaxSideWritten, SyntaxWritten}
+use operators.{SyntaxByOperator, SyntaxOperatorHeld, SyntaxOperatorKey, by_operators}
 use terms.{
     SyntaxGathered,
     SyntaxLift,
@@ -138,7 +139,7 @@ export enum SyntaxPass {
 export type SyntaxTyping = {
     rules: SyntaxByKind<List<SyntaxConstraint>>,
     defaults: List<SyntaxHead>,
-    operators: Map<SyntaxOperatorKey, List<SyntaxConstraint>>,
+    operators: SyntaxByOperator<List<SyntaxConstraint>>,
     /// For each rule, the rules whose nodes' parts its constraints read as inner parts of its own: what its node owns of
     /// the nodes below it.
     owns: SyntaxByKind<List<SyntaxKind>>,
@@ -167,9 +168,9 @@ export type SyntaxTyping = {
     /// For each rule, the hops reaching the type arguments its reference is read with; none where it pins none.
     pinning: SyntaxByKind<List<List<SyntaxPath>>>,
     /// Each operator that tests presence, and how.
-    tests: Map<SyntaxOperatorKey, SyntaxPresence> = {},
+    tests: SyntaxByOperator<SyntaxPresence>,
     /// Each operator of the folds, by its key: how it is spelled, its tokens' texts joined.
-    spellings: Map<SyntaxOperatorKey, string> = {},
+    spellings: SyntaxByOperator<string>,
     /// For each rule, whether its node holding nothing takes its type from what reads it.
     vacant: SyntaxKindSet,
     /// For each rule, the hops reaching the binders a function literal of it may take a record's members by; none where
@@ -291,7 +292,7 @@ impl syntax {
 
 impl SyntaxKinds {
     /// Each operator of `rules`' folds, keyed by its rule and its tokens' kinds, and its tier's constraints.
-    fn operator_typing(rules: List<rule>) -> Map<SyntaxOperatorKey, List<SyntaxConstraint>> {
+    fn operator_typing(rules: List<rule>) -> SyntaxByOperator<List<SyntaxConstraint>> {
         self.by_operator(rules, (r, t) -> t.types.map((w) -> self.constraint(r, w, rules)))
     }
 
@@ -306,33 +307,28 @@ impl SyntaxKinds {
     }
 
     /// Each operator of `rules` that tests presence, or joins or turns what tests do, keyed as its typing is, and how.
-    fn presence_tests(rules: List<rule>) -> Map<SyntaxOperatorKey, SyntaxPresence> {
-        mut out: Map<SyntaxOperatorKey, SyntaxPresence> = {}
-        for r in rules {
-            for op in r.turns { out.set(self.operator_keyed(r, [op]), .Turned) }
-            for t in r.shape.tiers() {
-                let key = (op: string) -> self.operator_keyed(r, [op])
-                for op in t.present { out.set(key(op), .Present) }
-                for op in t.absent { out.set(key(op), .Absent) }
-                for op in t.both { out.set(key(op), .Both) }
-                for op in t.either { out.set(key(op), .Either) }
-            }
-        }
-        out
+    fn presence_tests(rules: List<rule>) -> SyntaxByOperator<SyntaxPresence> {
+        let tests = (r: rule, ops: List<string>, how: SyntaxPresence) -> ops
+            .map((op) -> SyntaxOperatorHeld { key: self.operator(r, [op]), holds: how })
+        by_operators(
+            [h for r in rules for h in tests(r, r.turns, .Turned)]
+                .concat(
+                    [h for r in rules for t in r.shape.tiers() for h in tests(r, t.present, .Present)
+                        .concat(tests(r, t.absent, .Absent))
+                        .concat(tests(r, t.both, .Both))
+                        .concat(tests(r, t.either, .Either))],
+                ),
+        )
     }
 
-    /// The key the operator spelled by the tokens `op` is filed under in the fold of rule `r`.
-    fn operator_keyed(r: rule, op: List<string>) -> SyntaxOperatorKey { SyntaxOperatorKey { fold: self.kind(r.name), kinds: self.of(op.map("\"${it}\"")) } }
+    /// The operator the tokens `op` spell in the fold of rule `r`.
+    fn operator(r: rule, op: List<string>) -> SyntaxOperatorKey { SyntaxOperatorKey { fold: self.kind(r.name), kinds: self.of(op.map("\"${it}\"")) } }
 
     /// Each operator of `rules`' folds, keyed as its typing is, and its spelling.
-    fn operator_spellings(rules: List<rule>) -> Map<SyntaxOperatorKey, string> {
-        mut out: Map<SyntaxOperatorKey, string> = {}
-        for r in rules {
-            for t in r.shape.tiers() {
-                for op in t.tokens() { out.set(self.operator_keyed(r, op), op.join("")) }
-            }
-        }
-        out
+    fn operator_spellings(rules: List<rule>) -> SyntaxByOperator<string> {
+        by_operators(
+            [SyntaxOperatorHeld { key: self.operator(r, op), holds: op.join("") } for r in rules for t in r.shape.tiers() for op in t.tokens()],
+        )
     }
 
     /// How `r`'s node spells a type, its parts as hops; none where it spells none.
@@ -363,20 +359,10 @@ impl SyntaxKinds {
     }
 
     /// What `read` makes of each operator's tier in `rules`' folds, keyed by its fold's rule and its tokens' kinds.
-    fn by_operator<T>(rules: List<rule>, read: fn(rule, SyntaxTier) -> T) -> Map<
-        SyntaxOperatorKey,
-        T,
-    > {
-        mut out: Map<SyntaxOperatorKey, T> = {}
-        for r in rules {
-            for t in r.shape.tiers() {
-                let made = read(r, t)
-                for op in t.tokens() {
-                    out.set(self.operator_keyed(r, op), made)
-                }
-            }
-        }
-        out
+    fn by_operator<T>(rules: List<rule>, read: fn(rule, SyntaxTier) -> T) -> SyntaxByOperator<T> {
+        by_operators(
+            [SyntaxOperatorHeld { key: self.operator(r, op), holds: made } for r in rules for t in r.shape.tiers() for made in [read(r, t)] for op in t.tokens()],
+        )
     }
 
     /// The constraint `w` reads, in rule `r`.
@@ -409,7 +395,7 @@ impl SyntaxKinds {
     /// operator tokens; none for any other word.
     fn part(r: rule, word: string) -> List<SyntaxPath>? {
         if word == OPERATOR && !r.shape.operators().is_empty() {
-            return r.shape.operators().map((op) -> path_over(self.of([op]).concat([-1]), []))
+            return r.shape.operators().map((op) -> path_over(self.hop([op]), []))
         }
         if self.rule_slots(r).any(it.name == word) { self.paths(r, [word]) } else { null }
     }
@@ -936,7 +922,7 @@ impl SyntaxSolving {
     /// of them, when that is one of `of` — a nearer one shields it; else its parent where that is one; -1 where none is. A
     /// hole is read where its template stands, so from a hole the walk passes everything up to the template holding it.
     fn enclosing_of(e: int, of: List<SyntaxKind>) -> int {
-        let around = self.within.get(self.tree.rule_of(e) ?? -1) ?? []
+        let around = self.within.get_any(self.tree.rule_of(e)) ?? []
         let deep = of.any((o) -> around.contains(o))
         mut h = self.holders.get(e) ?? -1
         mut holed = false
@@ -949,7 +935,7 @@ impl SyntaxSolving {
             }
             h = self.holders.get(h) ?? -1
         }
-        if h >= 0 && of.contains(self.tree.rule_of(h) ?? -1) { h } else { -1 }
+        if h >= 0 && of.any((o) -> self.tree.rule_of(h) == o) { h } else { -1 }
     }
 
     /// Node `e`'s constraints of pass `pass` that `among` keeps.
@@ -1389,7 +1375,7 @@ impl SyntaxSolving {
     /// The function literal `e`, where its rule names binders it may take a record's members by: filed by its slot's term,
     /// with each binder's name, so a fill of it can ask.
     mut fn offer_at(e: int, typing: SyntaxTyping) {
-        let hops = typing.offers.get(self.tree.rule_of(e) ?? -1) ?? []
+        let hops = typing.offers.get_any(self.tree.rule_of(e)) ?? []
         if hops.is_empty() { return }
         let binders = hops
             .fold([e], (nodes: List<int>, paths) -> [c for n in nodes for c in self.reached(n, paths)])
@@ -1633,7 +1619,7 @@ impl SyntaxSolving {
     /// argument written at that place where the rule node `holder` that holds the reference pins them — one written
     /// past the scheme's parameters pins nothing.
     mut fn pinned(at: int, holder: int, params: List<int>, typing: SyntaxTyping) {
-        let hops = typing.pinning.get(self.tree.rule_of(holder) ?? -1) ?? []
+        let hops = typing.pinning.get_any(self.tree.rule_of(holder)) ?? []
         if hops.is_empty() { return }
         let written = hops
             .fold(
@@ -2228,7 +2214,7 @@ impl SyntaxSolving {
         let seats = chosen.seats
         let _ = self.terms.unified(seats[0], chosen.receiver)
         self.giving(chosen.params, m.given)
-        let hops = self.pinning.get(self.tree.rule_of(e) ?? -1) ?? []
+        let hops = self.pinning.get_any(self.tree.rule_of(e)) ?? []
         if !hops.is_empty() && !m.params.is_empty() {
             let written = hops
                 .fold(
@@ -2403,9 +2389,6 @@ const TEXT_WORDS: List<string> = [WRITTEN, OPENED]
 
 /// The part a fold's node reads its operator tokens by.
 const OPERATOR: string = "operator"
-
-/// What an operator is keyed by: the rule its fold is, and the kinds of its tokens.
-export type SyntaxOperatorKey = { fold: SyntaxKind, kinds: List<SyntaxKind> }
 
 impl SyntaxSide {
     /// The rules whose nearest holding node this side reads, itself or as a member's receiver; none for any other side.

@@ -1,0 +1,77 @@
+// A cell no call is handed is let go of by its value, so nothing holds it in memory; any other where it lies.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_text, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.path.{joined_path}
+use @std.test.{same, must}
+use cells_emit.{own_cells}
+use llvm.{emit_ll}
+use native.{Body, Lowered}
+
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+
+/// The registers of the body told of: the room, the cell, the list made, and what is read of the cell.
+const ROOM: int = 0
+const CELL: int = 1
+const MADE: int = 2
+const READ: int = 3
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+/// A list made and kept in a cell, what `between` does, then the cell let go of by `row`.
+fn held(between: List<Ins>, row: string) -> List<Ins> {
+    [
+        Ins.Alloca(r(CELL)),
+        Ins.CallRt(r(MADE), "avra_array_sized", [r(ROOM)]),
+        Ins.Store(r(CELL), r(MADE)),
+        ..between,
+        Ins.CallRtVoid(row, [r(CELL)]),
+    ]
+}
+
+/// The cells of `ins` that are the body's own.
+fn owned(ins: List<Ins>) -> string { own_cells(ins).keys().map("${it}").join(" ") }
+
+/// What stands between: the cell opened by a call that is handed it, or read.
+const OPENED: Ins = Ins.CallRt(Reg { index: READ }, "avra_cell_unique", [Reg { index: CELL }])
+const LOADED: Ins = Ins.Load(Reg { index: READ }, Reg { index: CELL })
+
+/// Which cell rows the module of a body of `ins` calls.
+fn calls(ins: List<Ins>) -> string {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-cells-${this_process()}.ll")
+    let f = Body {
+        name: "f",
+        gives: null,
+        ins: [..ins, Ins.RetVal(r(ROOM))],
+        layouts: [Layout.Word, LIST, LIST, LIST],
+        seats: [Layout.Word],
+        answer: Layout.Word,
+    }
+    let entry = Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void }
+    let failure = emit_ll(
+        Lowered { fns: [f], entry: entry, externs: [], statics: [] },
+        path,
+        BuildTarget.Host,
+    )
+    if failure != null { return "FAILED: ${failure!}" }
+    let text = read_text(path) catch { "" }
+    must(remove(path))
+    [n for n in ["avra_cell_release", "avra_cell_forget", "avra_rc_release_tagged"] if text.contains("@${n}(")]
+        .join(" ")
+}
+
+spec "a cell of a body" {
+    then "is its own where it is stored to, read and let go of" {
+        same(owned(held([LOADED], "avra_cell_release")), "${CELL}")
+    }
+    then "is not where a call is handed it" { same(owned(held([OPENED], "avra_cell_release")), "") }
+    then "is not where it is stored in another" {
+        same(
+            owned([Ins.Alloca(r(CELL)), Ins.Alloca(r(MADE)), Ins.Store(r(MADE), r(CELL))]),
+            "${MADE}",
+        )
+    }
+    then "is let go of by its value where it is the body's own" { same(calls(held([LOADED], "avra_cell_release")), "avra_rc_release_tagged") }
+    then "and forgotten with no call" { same(calls(held([LOADED], "avra_cell_forget")), "") }
+    then "is let go of where it lies where a call is handed it" { same(calls(held([OPENED], "avra_cell_release")), "avra_cell_release") }
+}

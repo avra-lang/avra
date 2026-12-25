@@ -310,19 +310,13 @@ fn memory_ins(
                 manages(layouts, open_scopes, i)
                 out.push(i)
             },
-            // THE CALLER KEEPS ITS ARGUMENTS STANDING, and most stand already. A VIEW does not — the callee may empty the
-            // box it looks into — so it is held across the call. The indirect call wears the same convention.
+            // THE CALLER KEEPS ITS ARGUMENTS STANDING, and most stand already. A VIEW does not — the callee may empty the box it
+            // looks into — so it is held across the call. The indirect call wears the same convention.
             //
-            // A CONSUMING SEAT (R3) IS THE ONE EXCEPTION: that seat's own callee will scope-own the argument from its own
-            // entry (this same pass, seeded above), so THIS call is the transfer, not a loan — the SAME
-            // `dies_at`/`owned_top` question R1 already asks of a `CallRt`'s first seat (`Lives.moves`, the `.Store` arm
-            // below), generalized to any owned-seat argument here: a dying,
-            // scope-owned argument is handed over with no retain at all
-            // (`disowns`, so this scope's own exit never releases it a
-            // second time); anything else earns the callee its OWN
-            // reference, exactly as `.Store` mints one for a value that does
-            // not move. Independent of `lent` above, which exists for VIEWS
-            // a standing/scope-owned argument is excluded from either way.
+            // A CONSUMING SEAT IS THE ONE EXCEPTION: its callee owns the argument from its own entry, so this call is the
+            // transfer, not a loan. An argument that dies here and is owned by the innermost scope is handed over with no
+            // retain (`disowns`, so this scope's exit never releases it again); any other earns the callee its OWN reference,
+            // as `.Store` mints one for a value that does not move.
             .Call(_, _, _) or .CallPtr(_, _, _) -> {
                 let handed = lent_args(i).map(life.lends)
                 let lent = [ar for ar in handed if layouts[ar.index].counted() &&
@@ -370,8 +364,7 @@ fn memory_ins(
                 out.push(i)
                 owns_again(open_scopes, parted, at)
             },
-            // AN EARLY END OF A TURN settles what the turn's own close
-            // would: every scope opened since its loop's `LoopCond`.
+            // AN EARLY END OF A TURN settles what the turn's own close would: every scope opened since its loop's `LoopCond`.
             .LoopJump(outward, _) -> {
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
                 for s in noted_all(
@@ -380,20 +373,16 @@ fn memory_ins(
                 ) { out.push(s) }
                 out.push(i)
             },
-            // THE MUT-CELL PROTOCOL: the cell owns ONE reference.
-            // A store takes the incoming value's reference FIRST — a
-            // retain, or the scope's own when the value dies there —
-            // then releases what the cell held (a self-store must not
-            // free what it is keeping). The cell's own reference
-            // settles when its scope does.
+            // THE MUT-CELL PROTOCOL: the cell owns ONE reference. A store takes the incoming value's reference FIRST — a retain,
+            // or the scope's own when the value dies there — then releases what the cell held (a self-store must not free
+            // what it is keeping). The cell's own reference settles when its scope does.
             .Alloca(dst) -> {
                 if layouts[dst.index].counted() && !open_scopes.is_empty() {
                     holds_cell(open_scopes, dst)
                 }
                 out.push(i)
             },
-            // A STORE SETTLES BY THE CELL'S TYPE, never the value's:
-            // `x = null` into a managed cell releases what x held.
+            // A STORE SETTLES BY THE CELL'S TYPE, never the value's: `x = null` into a managed cell releases what x held.
             .Store(slot, src) -> {
                 if layouts[slot.index].counted() {
                     // a value that dies here MOVES in: the scope's reference becomes the cell's
@@ -407,21 +396,26 @@ fn memory_ins(
                             out.push(Ins.Retain(src))
                         }
                     }
-                    // EVERY store settles what the cell held: a fresh
-                    // cell holds nothing (the alloca nulls it), and a
-                    // store inside a loop runs many times where the
-                    // pass sees it once
-                    out.push(cell_settle(slot))
+                    // a store settles what the cell held, for one inside a loop runs many times where the pass sees it once;
+                    // the store right after its cell is made settles nothing, as the close of its scope left it empty
+                    let made = defs[slot.index]
+                    let own = open_scopes.depth() > (floors.last() ?? 0)
+                    let fresh = own && made >= 0 && made == at - 1 && ins[made] is .Alloca
+                    if !fresh { out.push(cell_settle(slot)) }
                 }
                 out.push(i)
             },
-            // A managed LOAD is a BORROW of the cell's reference —
-            // it earns its own +1 only when it must OUTLIVE it.
-            // Retain and ownership travel together: a borrow the
-            // scope does not own is a release it must not emit.
+            // A managed LOAD is a BORROW of the cell's reference — it earns its own +1 only when it must OUTLIVE it. Retain
+            // and ownership travel together: a borrow the scope does not own is a release it must not emit. What a scope
+            // reads of its own cell last, and gives, leaves the cell with its reference.
             .Load(dst, slot) -> {
                 out.push(i)
-                if layouts[dst.index].counted() &&
+                if layouts[dst.index].counted() && leaves_with(ins, open_scopes, dst, slot, at) {
+                    noted("moved: a cell's value, out with its scope", 1)
+                    out.push(cell_forget(slot))
+                    lets_cell(open_scopes, slot)
+                    manages(layouts, open_scopes, i)
+                } else if layouts[dst.index].counted() &&
                     borrow_outlives(
                         twins,
                         last,
@@ -439,12 +433,9 @@ fn memory_ins(
                     manages(layouts, open_scopes, i)
                 }
             },
-            // THE CONDITION RUNS EVERY TURN: what it mints is settled
-            // at each LoopCond, never at the enclosing scope's exit —
-            // a release placed after the loop settles one turn's
-            // debts for all of them, and every other turn's owned
-            // load leaks (and, holding a reference, turns each write
-            // in the body into a copy).
+            // THE CONDITION RUNS EVERY TURN: what it mints is settled at each LoopCond, never at the enclosing scope's exit — a
+            // release placed after the loop settles one turn's debts for all of them, and every other turn's owned load
+            // leaks (and, holding a reference, turns each write in the body into a copy).
             .LoopStart -> {
                 open_scopes.push(nested_scope(open_scopes))
                 floors.push(0)
@@ -461,12 +452,9 @@ fn memory_ins(
                 let _ = floors.pop()
                 out.push(i)
             },
-            // A FLAT RECORD'S PACK IS IDENTITY, so the destination is
-            // a SECOND NAME for the part's box and takes its OWN
-            // reference — the part keeps the one it had, and the
-            // scope settles both. (Every other pack is a scalar
-            // pair, which owns nothing.) Its twin `Extract` is a
-            // VIEW and owns nothing, which `managed_dst` says.
+            // A FLAT RECORD'S PACK IS IDENTITY, so the destination is a SECOND NAME for the part's box and takes its OWN
+            // reference — the part keeps the one it had, and the scope settles both. (Every other pack is a scalar pair, which
+            // owns nothing.) Its twin `Extract` is a VIEW and owns nothing, which `managed_dst` says.
             .Pack(dst, elems) -> {
                 out.push(i)
                 if tallying() &&
@@ -554,21 +542,14 @@ fn memory_ins(
 
 /// A managed LOAD is a BORROW: the cell holds one reference and the loaded register rides it. The borrow earns its own
 /// +1 only when it must OUTLIVE that reference — it is given UPWARD, or a use of it (or of a borrow taken from it)
-/// stands past a step that could change the cell, or past the close of a bracket open
-/// at the load. Conservative by construction: what the scan cannot
-/// read as safe owns.
+/// stands past a step that could change the cell, or past the close of a bracket open at the load. Conservative by
+/// construction: what the scan cannot read as safe owns.
 ///
-/// THE +1 IS NOT BOOKKEEPING. `avra_cell_unique` copies only when
-/// the count is above one, so a borrow that does NOT retain is
-/// exactly what lets a write land in place — the retain was what
-/// made a read-then-write clone.
+/// THE +1 IS NOT BOOKKEEPING. `avra_cell_unique` copies only when the count is above one, so a borrow that does NOT retain
+/// is exactly what lets a write land in place.
 ///
-/// WHAT THE SCAN DOES NOT ASK, and why it need not: a runtime row
-/// handed the borrow. A row BORROWS its arguments, and a C body
-/// that KEEPS what it was handed takes its own reference — that
-/// law (CLAUDE.md) is what makes a stored borrow safe, and it held
-/// before this pass counted uses. A row that keeps without
-/// retaining is a dangling store whether the read owns or not.
+/// WHAT THE SCAN DOES NOT ASK, and why it need not: a runtime row handed the borrow. A row BORROWS its arguments, and a C
+/// body that KEEPS what it was handed takes its own reference, which is what makes a stored borrow safe.
 fn borrow_outlives(
     twins: List<bool>,
     lasts: List<int>,
@@ -598,7 +579,19 @@ fn borrow_outlives(
         }
         j = j + 1
     }
-    leaves_or_changes(defs, next_barrier, ins, at, last, slot, identity)
+    let end = if writes_through(ins[last], views) { last - 1 } else { last }
+    leaves_or_changes(defs, next_barrier, ins, at, end, slot, identity)
+}
+
+/// Whether `i` is a row that writes into the box the first of `family` is, and reads no other of them: the box stands
+/// through a write into it, so a borrow written through at its last read rides on.
+fn writes_through(i: Ins, family: List<Reg>) -> bool {
+    match i {
+        .CallRtVoid(callee, args) -> args.first() == family[0] &&
+            rt_writes(callee, 0) &&
+            !args.drop(1).any((a) -> family.contains(a)),
+        rest -> false,
+    }
 }
 
 /// What the step at `j` makes ride one of `family`, beyond what already does: a counted view, and what carries a raw
@@ -730,22 +723,12 @@ fn region_exit(ins: List<Ins>, k: int) -> int {
     at
 }
 
-/// A step that could CHANGE what the cell holds: a store to it, a
-/// runtime row that WRITES THROUGH the seat `slot` fills (the
-/// registry's own `writes` column — never "took `slot` as an
-/// operand", which an ORDINARY READ also does), or a writing row
-/// handed the cell itself under a different register. A second load
-/// only reads it.
+/// A step that could CHANGE what the cell holds: a store to it, a runtime row that WRITES THROUGH the seat `slot` fills (the
+/// registry's own `writes` column — never "took `slot` as an operand", which an ORDINARY READ also does), or a writing row
+/// handed the cell itself under a different register. A second load only reads it.
 ///
-/// A ROW THAT ONLY READS COSTS NOTHING HERE, THE SAME LAW THE
-/// CALLING CONVENTION ALREADY STATES FOR USER CALLS. `avra_array_get`
-/// reading `self`'s OTHER field a few lines past `slot`'s own read is
-/// not a change to `slot` — treating every operand-match as a change
-/// forced `self.record_kernel`'s own read to its owned twin merely
-/// because `self.record_items` was read afterward, in the same
-/// stretch, on the way to a call that never touched `record_kernel`
-/// at all (avra-8sb5.57.108). `writes_arg` asks the registry which
-/// SEAT a row changes; a row nobody has named there answers false,
+/// A ROW THAT ONLY READS CHANGES NOTHING: `avra_array_get` reading another field of `self` past `slot`'s own read leaves
+/// `slot` as it was. `writes_arg` asks the registry which SEAT a row changes; a row nobody has named there answers false,
 /// same polarity as `writes[j]`'s own default.
 ///
 /// EXACT IDENTITY IS COMPLETE ONLY WHEN `slot` IS A STABLE REGISTER —
@@ -1184,6 +1167,22 @@ fn holds_cell(mut open_scopes: Stack<Scope>, r: Reg) {
     let top = held
     let grown = top with { cells: top.cells.concat([r]) }
     open_scopes.rewrite_top(grown)
+}
+
+/// Whether the load of `dst` from `slot` at `at` is the last its cell is read by: the innermost scope holds the cell, closes
+/// next, and gives `dst`.
+fn leaves_with(ins: List<Ins>, open_scopes: Stack<Scope>, dst: Reg, slot: Reg, at: int) -> bool {
+    let next? = ins.get(at + 1) else { return false }
+    match next {
+        .ScopeExit(gives) -> gives == dst && (open_scopes.top()?.cells ?? []).contains(slot),
+        rest -> false,
+    }
+}
+
+/// The innermost scope holds the cell `slot` no more.
+fn lets_cell(mut open_scopes: Stack<Scope>, slot: Reg) {
+    let top? = open_scopes.top() else { return }
+    open_scopes.rewrite_top(top with { cells: top.cells.filter(it != slot) })
 }
 
 /// A scope owning nothing — what an unbalanced stream would pop,

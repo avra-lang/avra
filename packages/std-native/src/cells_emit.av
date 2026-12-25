@@ -1,0 +1,85 @@
+//! A CELL, AS THE MACHINE HOLDS IT: made empty, and let go of. One whose place no call is handed is let go of by its value,
+//! so nothing holds it in memory: it lives in a register, and a loop that reads it reads that. Any other is handed to the
+//! runtime where it lies.
+use @std.ir.{Ins, Reg, reads_of, rt_sig_of}
+
+/// The bit of a value of one shape, among the tags whose word is counted.
+const ONE_SHAPE: int = 1
+
+/// The cells `ins` make whose place no call is handed but to let go of it, and nothing keeps, by the register.
+fn own_cells(ins: List<Ins>) -> Map<int, bool> {
+    mut out: Map<int, bool> = {}
+    for i in ins {
+        if i is .Alloca(dst) { out.set(dst.index, true) } else if !out.is_empty() { for r in places_handed(i) { out.remove(r.index) } }
+    }
+    out
+}
+
+/// The registers `i` reads that, were one a cell, it would hand the place of on.
+fn places_handed(i: Ins) -> List<Reg> {
+    match i {
+        .Load(_, _) or .Owed(_, _) -> [],
+        .Store(_, src) -> [src],
+        .CallRt(_, callee, args) or .CallRtVoid(callee, args) -> {
+            let host = rt_sig_of(callee)?.host
+            if host is .CellRelease || host is .CellForget { [] } else { args }
+        },
+        rest -> reads_of(i),
+    }
+}
+
+impl Emit {
+    /// A cell's release or forget laid here, the cell left empty: a value enum's, whose tag and word are never one pointer,
+    /// and a pointer's no call is handed. Whether `callee` was one, and laid.
+    mut fn cell_let_go(callee: string, args: List<Reg>) -> bool {
+        let sig? = self.callee_sig(callee) else { return false }
+        if !(sig.host is .CellRelease || sig.host is .CellForget) { return false }
+        let slot = args[0]
+        let mask = self.layouts[slot.index].tag_mask()
+        if mask == null && !(self.layouts[slot.index].pointer() && self.own_cells.has(slot.index)) { return false }
+        let cell = self.vals[slot.index]
+        if sig.host is .CellRelease {
+            let held = avra_llvm_build_load(self.b, self.reg_type(slot), cell, "held")
+            if mask == null { self.let_go_whole(held) } else { self.counted_by_tag(tagged_release, held, mask!) }
+        }
+        let none = if mask == null { avra_llvm_const_pointer_null(self.reg_type(slot)) } else { self.absent_valued(slot) }
+        let _ = avra_llvm_build_store(self.b, none, cell)
+        true
+    }
+
+    /// The box `held` let go of by a call, never in line: a value of one shape, whose word is counted.
+    mut fn let_go_whole(held: ptr) {
+        let i64 = avra_llvm_int64_type(self.lc)
+        let _ = self.call(
+            tagged_release,
+            [
+                avra_llvm_build_ptr_to_int(self.b, held, i64, "word"),
+                avra_llvm_const_int(i64, 0, 0),
+                avra_llvm_const_int(i64, ONE_SHAPE, 0),
+            ],
+        )
+    }
+
+    /// A FRESH CELL HOLDS NOTHING, as the evaluator's does: the memory pass settles a cell before its first store, so a
+    /// value enum's cell starts at the absent tag, never stack garbage its settle would release by tag. A pointer's cell
+    /// starts null at the alloca itself.
+    mut fn allocated(dst: Reg) {
+        self.define(avra_llvm_build_alloca(self.b, self.reg_type(dst), "slot"))
+        if self.layouts[dst.index].tag_mask() != null {
+            let _ = avra_llvm_build_store(self.b, self.absent_valued(dst), self.vals[dst.index])
+        }
+    }
+
+    /// The absent tag and no word, as a cell of `slot`'s type holds them.
+    fn absent_valued(slot: Reg) -> ptr {
+        let i64 = avra_llvm_int64_type(self.lc)
+        let tagged = avra_llvm_build_insert_value(
+            self.b,
+            avra_llvm_get_undef(self.reg_type(slot)),
+            avra_llvm_const_int(i64, absent_tag, 1),
+            0,
+            "absent",
+        )
+        avra_llvm_build_insert_value(self.b, tagged, avra_llvm_const_int(i64, 0, 0), 1, "absent")
+    }
+}

@@ -93,10 +93,20 @@ impl AvraLowering {
     }
 
     /// Whether the statement `s` is an expression whose value is spelled as text: no assignment, no binding, no
-    /// declaration.
+    /// declaration, and no component's instance, which its type says, however it is written.
     fn shows_tail(s: int) -> bool {
-        let assign? = AvraStmt { tree: self.file.meant.tree, at: s }.plain()?.assign() else { return false }
-        assign.set() == null && self.spells(self.type_of(s), [])
+        let plain? = AvraStmt { tree: self.file.meant.tree, at: s }.plain() else { return false }
+        let assign = plain.assign()
+        let made = plain.instance()
+        if !(assign != null && assign!.set() == null || made != null && made!.bound() == null) { return false }
+        let t = self.type_of(s)
+        !self.of_component(t) && self.spells(t, [])
+    }
+
+    /// Whether `t` is a component's type, seen through every name, which its declaration says.
+    fn of_component(t: SyntaxType) -> bool {
+        let head? = self.shape_seen(t).head() else { return false }
+        self.declared.any(head, (it) -> it.type_marks.component)
     }
 
     /// Whether a value of `written` is spelled as text, a named type as its shape: a number, a truth, text, a list of what
@@ -119,8 +129,10 @@ impl AvraLowering {
     }
 
     /// The text the value `v` of `t`, which `spells` passes, is spelled as at `e`: a number or a truth by its row, text as
-    /// itself, a list and a record as the list of its parts' texts joined as text is.
+    /// itself, a list and a record as the list of its parts' texts joined as text is, whatever registers hold the record.
     fn spelled_as(e: int, v: Reg, t: SyntaxType) -> Reg? {
+        let seen = self.shape_seen(t)
+        if self.fields(seen) != null { return self.parts_spelled(e, v, seen) }
         let text = Layout.Boxed(BoxKind.Text)
         match self.held_layout(v) {
             .Word -> self.minted(text, (r) -> Ins.CallRt(r, "avra_int_text", [v])),
@@ -129,9 +141,9 @@ impl AvraLowering {
             .Boxed(box) -> match box {
                 .Text -> v,
                 .List -> self.list_spelled(e, v, t),
-                rest -> self.parts_spelled(e, v, self.shape_seen(t)),
+                rest -> self.unlaid_at(e, t),
             },
-            .Void or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> self.parts_spelled(e, v, self.shape_seen(t)),
+            .Void or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> self.unlaid_at(e, t),
         }
     }
 

@@ -36,6 +36,7 @@ use @std.meta.{Annotation, Named, source}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{
     FN,
+    SyntaxByOperator,
     SyntaxFound,
     SyntaxHead,
     head_named,
@@ -44,7 +45,6 @@ use @std.syntax.{
     SyntaxLowerCall,
     SyntaxNear,
     SyntaxLowered,
-    SyntaxOperatorKey,
     SyntaxLowering,
     SyntaxMeant,
     SyntaxResolved,
@@ -186,8 +186,6 @@ use items.{
     AvraPackageFile,
     AvraSourceFile,
     SELF_TYPE,
-    avra_lowering,
-    avra_typing,
     META,
     avra_head,
     AvraCause,
@@ -229,6 +227,7 @@ use standing.{written_at}
 use verbs.{verb_received}
 use package.{AvraPackage}
 use calls.{AvraCallSite, AvraCallee, AvraOn, AvraResolution, AvraResolved}
+use readings.{AVRA_LOWERING, AVRA_TYPING}
 
 /// One body being lowered: its typed file, the grammar's lowerings, how its types lay out, and what it has emitted — each
 /// register's layout, and the instructions in order.
@@ -729,7 +728,7 @@ fn started_typed(
     AvraStarted {
         cx: AvraLowering {
             file: file,
-            lowering: avra_lowering(),
+            lowering: AVRA_LOWERING,
             near: file.meant.tree.near(),
             verbs: avra_verbs(),
             members: avra_member_table(),
@@ -2401,7 +2400,7 @@ fn found_once(t: SyntaxTree, resolved: List<SyntaxResolved>) -> fn() -> List<Syn
     let none: List<SyntaxFound>? = null
     let held = Cell.new(none)
     () -> held.get() ?? {
-        let found = t.found_present(avra_typing(), AVRA_SCOPING, resolved)
+        let found = t.found_present(AVRA_TYPING, AVRA_SCOPING, resolved)
         held.set(found)
         found
     }
@@ -2423,7 +2422,7 @@ type AvraStateKeys = { reads: Map<int, int>, nodes: Map<int, AvraSymbol> }
 /// file sees as a name: a reference of a module state maps to the piece's one node for it — a read outside every closure
 /// where one stands, else its first — and the state declarations the piece itself holds keep their name's node.
 fn state_keys(t: SyntaxTree, resolved: List<SyntaxResolved>, declared: fn(string) -> AvraSymbol?) -> AvraStateKeys {
-    let l = avra_lowering()
+    let l = AVRA_LOWERING
     let closes = t.enclosing(l.plays.having((p) -> p.contains(CLOSES_ROLE)))
     mut reads = reads_in(resolved)
     mut nodes: Map<int, AvraSymbol> = {}
@@ -2477,7 +2476,7 @@ fn followed_callee(callee: AvraCallee) -> AvraSymbol? {
             s.dispatched == null &&
             s.defaulted == null &&
             s.field == null { s } else { null },
-        .Row(_) or .Closure or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) -> null,
+        .Row(_) or .Closure or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> null,
     }
 }
 
@@ -2560,7 +2559,7 @@ export fn frame_scan(
                 }
                 let c = reached!
                 match c {
-                    .Verb(_, _) or .Context(_) -> {},
+                    .Verb(_, _) or .Context(_) or .Made(_) -> {},
                     .Defined(s) -> {
                         let followed = followed_callee(c)
                         if followed == null {
@@ -2600,7 +2599,7 @@ export fn frame_piece_direct(
     roots: List<int>,
 ) -> AvraFrameRead {
     let t = typed.file.meant.tree
-    let l = avra_lowering()
+    let l = AVRA_LOWERING
     let keys = state_keys(t, typed.resolved, state)
     mut calls: Map<int, AvraResolved> = {}
     for site in sites { calls.set(site.node, site.resolved) }
@@ -2686,14 +2685,7 @@ export fn literal(token: string) -> string { decoded(token.substring(1, token.le
 
 /// Each operator the grammar spells an operation with, by its typed key: the one table every reader of an operation
 /// reads, its spelling compared once, here.
-once fn operation_keys() -> Map<SyntaxOperatorKey, Operation> {
-    mut out: Map<SyntaxOperatorKey, Operation> = {}
-    for key, spelled in avra_typing().spellings {
-        let op? = Operation.all().find(it.symbol() == spelled) else { continue }
-        out.set(key, op)
-    }
-    out
-}
+once fn operation_keys() -> SyntaxByOperator<Operation> { AVRA_TYPING.spellings.read_as((spelled) -> Operation.all().find(it.symbol() == spelled)) }
 
 impl AvraLowering {
     /// The operation the node `e` is written with; none where it is no operation.
@@ -3899,10 +3891,8 @@ export fn arguments(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg?
     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
     let given = cx.call_given(e, args[0])
     let callee? = cx.reached(e) else { return null }
-    let shape = if callee is .Defined(_) && cx.signature(cx.text_of(at.node))?.ty?.head() != FN { cx.laying.shape(cx.type_named(cx.text_of(at.node))) } else { null }
-    if shape == null { return cx.answering(e, (l) -> callee_called(cx, e, at, callee, given, args[0], l)) }
-    let l? = cx.laid(e) else { return null }
-    cx.named_into(e, given, cx.laying.opened(cx.type_of(e)) ?? shape!, l)
+    if callee is .Made(_) { return cx.named_made(e, at.node, given) }
+    cx.answering(e, (l) -> callee_called(cx, e, at, callee, given, args[0], l))
 }
 
 /// The call at `e` of `callee`, which its subject `at` reaches, with the arguments `given` that `argument` writes, answering in `l`.
@@ -3928,19 +3918,19 @@ fn callee_called(cx: AvraLowering, e: int, at: AvraSubject, callee: AvraCallee, 
             }
             declared
         },
-        .Closure or .Row(_) or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) -> null,
+        .Closure or .Row(_) or .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> null,
     }
     let names = scheme?.seats
     let placed? = cx.placed_at(e, given, names) else { return null }
     let writes = match callee {
         .Defined(_) or .Closure -> avra_seat_writes(cx.read_type(at.node)),
         .Row(row) -> if rt_sig_of(row) == null { avra_seat_writes(cx.read_type(at.node)) } else { [] },
-        .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) -> [],
+        .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> [],
     }
     let states = match callee {
         .Defined(_) or .Closure -> avra_seat_states(cx.read_type(at.node)),
         .Row(row) -> if rt_sig_of(row) == null { avra_seat_states(cx.read_type(at.node)) } else { [] },
-        .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) -> [],
+        .Verb(_, _) or .Dispatched(_, _) or .Chosen(_) or .Context(_) or .Made(_) -> [],
     }
     if !cx.exclusive(e, given, seated_at(names ?? [], writes, states, placed)) { return null }
     if callee is .Closure && at.held == null && at.late == null && !cx.root_primed(at.node) { return null }
@@ -3985,7 +3975,7 @@ fn callee_called(cx: AvraLowering, e: int, at: AvraSubject, callee: AvraCallee, 
             let args? = cx.seated_in_turn(e, seats, xs, placed) else { return null }
             cx.verb_called(owner, name, AvraMemberCall { e: e, args: args, l: l, receiver: cx.answer_type(e) })
         },
-        .Dispatched(_, _) or .Chosen(_) -> cx.refuse(e, unresolved()),
+        .Dispatched(_, _) or .Chosen(_) or .Made(_) -> cx.refuse(e, unresolved()),
     }
 }
 
@@ -4069,6 +4059,8 @@ impl AvraLowering {
             AvraCallee.Closure
         } else if self.hosts.contains(name) {
             AvraCallee.Row(name)
+        } else if self.shape_named(name) != null {
+            AvraCallee.Made(self.named(name))
         } else {
             AvraCallee.Defined(self.named(name))
         }
@@ -4261,7 +4253,7 @@ impl AvraLowering {
                 let args? = self.static_handed(e, owner, name, nodes, given) else { return null }
                 self.row_verb(e, row, args, l)
             },
-            .Closure or .Dispatched(_, _) or .Chosen(_) -> self.refuse_typed(e, unstatic(written, name)),
+            .Closure or .Dispatched(_, _) or .Chosen(_) or .Made(_) -> self.refuse_typed(e, unstatic(written, name)),
             .Context(_) -> self.refuse(e, context_called()),
         }
     }
@@ -4301,7 +4293,7 @@ impl AvraLowering {
                         (i) -> self.argument_place(r, all.placed.index_of(i)),
                     )
             },
-            .Chosen(_) -> self.refuse(e, unresolved()),
+            .Chosen(_) or .Made(_) -> self.refuse(e, unresolved()),
             .Context(_) -> self.refuse(e, context_called()),
             .Closure -> {
                 let all? = self.member_seated_all(e, r, name, xs) else { return null }

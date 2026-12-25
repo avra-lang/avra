@@ -4,6 +4,7 @@ use @std.meta.{source}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{SyntaxLowered, SyntaxType}
 use items.{AvraVoice}
+use avra.{AvraComp}
 use layouts.{avra_element, avra_element_type}
 use filling.{AvraLowering as FillingLowering}
 use fitted.mod.{AvraLowering as FittedLowering}
@@ -22,6 +23,7 @@ use lowers.{
 }
 use instance_owed.{AvraLowering as OwedLowering}
 use tasks_held.{task_overwritten}
+use types.{SUPPLY}
 use walks.{walked}
 
 /// The name of the one empty list of boxes the binary holds.
@@ -29,7 +31,8 @@ const EMPTY_LIST: string = "~empty_list"
 
 /// A list literal: the binary's own data where it is written out whole, `[]` the one empty list of its kind; else a box
 /// with room for its elements, each then lowered into it in order — packed where its element is one word. A
-/// comprehension's box is made by its first part (`roomed`).
+/// comprehension of one `for` part keeps every turn, so its list has room for them all; any other makes its list at the
+/// first element it keeps.
 @lowering
 fn listed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let l? = cx.laid(e) else { return null }
@@ -42,10 +45,9 @@ fn listed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let data = cx.laid_down(e, l)
     if data != null { return data }
     if !parts.is_empty() {
-        let room = AvraRoom { at: e, list: t, made: list_cell() }
-        (cx with { wanted: avra_element_type(t, cx.laying), comprehending: AvraComprehending { parts: parts, element: cx.nodes(args[0])[0], room: room } })
-            .comprehended()
-        return room.made.get().first()?.list
+        let c = AvraComprehending { parts: parts, element: cx.nodes(args[0])[0] }
+        let into = cx with { wanted: avra_element_type(t, cx.laying) }
+        return if parts.length == 1 && cx.turns_known(parts[0]) { into.turns_listed(e, t, c) } else { into.kept_listed(e, t, l, c) }
     }
     let filling? = cx.listing_begun(e, t, cx.word(cx.nodes(args[0]).length)) else { return null }
     let into = cx with { listing: filling, wanted: filling.of }
@@ -108,17 +110,15 @@ fn comp_walk(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
             names,
             source,
             (inner) -> inner.comprehended(),
-            room: (outer, s) -> outer
-                .roomed((x) -> x.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, s.to, s.from))),
+            room: (outer, s) -> outer.turning(s.from, s.to),
         )
 }
 
-/// An `if` part of a list comprehension: the parts after it lowered where it holds — the list made with room for one
-/// where it waits to be made.
+/// An `if` part of a list comprehension: the parts after it lowered where it holds.
 @lowering
 fn comp_if(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let held? = cx.operand(e, args[0]) else { return null }
-    cx.roomed((x) -> x.word(1)).void_when(held, (inner) -> inner.comprehended())
+    cx.void_when(held, (inner) -> inner.comprehended())
     null
 }
 
@@ -254,7 +254,7 @@ export impl AvraLowering {
         let t? = avra_element_type(own, self.laying) else { return self.unlaid_at(source, own) }
         let given? = (self with { wanted: t }).valued_node(item) else { return null }
         let v? = self.laid_fit(given, t, l) else { return null }
-        let into = self.roomed((x) -> x.word(1))
+        let into = self.roomed((x, listed, elem) -> x.list_made(listed, elem, x.word(1)))
         into.ins.push(Ins.ScopeEnter(Level.Application))
         into.bound.put(name, v)
         (into with { repeated: into.repeated + 1 }).comprehended()
@@ -312,13 +312,67 @@ export impl AvraLowering {
             )
     }
 
-    /// The context a comprehension's first part lowers the rest in: where the list waits to be made, the list made — with
-    /// room for the `turns` it counts where it is the only part, else with none — and the rest finding it made; else this
-    /// one.
-    fn roomed(turns: fn(AvraLowering) -> Reg) -> AvraLowering {
+    /// Whether the comprehension's part `at` walks a source whose turns are counted before the first.
+    fn turns_known(at: int) -> bool {
+        let source? = AvraComp { tree: self.file.meant.tree, at: at }.source() else { return false }
+        !self.type_marked(self.type_of(source.at), SUPPLY)
+    }
+
+    /// The list of the comprehension `c` of one `for` part, of the type `t`, which makes it once it has counted its turns.
+    fn turns_listed(e: int, t: SyntaxType, c: AvraComprehending) -> Reg? {
+        let room = AvraRoom { at: e, list: t, made: list_cell() }
+        (self with { comprehending: c with { room: room } }).comprehended()
+        room.made.get().first()?.list
+    }
+
+    /// The list of the comprehension `c`, of the type `t` laid out `l`: held in a cell, where the first element kept makes
+    /// it, and the empty one where none was; the room its elements never took given back.
+    fn kept_listed(e: int, t: SyntaxType, l: Layout, c: AvraComprehending) -> Reg? {
+        self.ins.push(Ins.ScopeEnter(Level.Application))
+        let made = self.listing_made(e, t, (cx, listed, _q) -> cx.minted(listed, (r) -> Ins.Alloca(r)))
+        if made == null {
+            self.ins.push(Ins.ScopeExit(null))
+            return null
+        }
+        let into = made! with { waits: true }
+        (self with { listing: into, comprehending: c }).comprehended()
+        self.made_once(into, (cx, listed) -> cx.empty_list(listed, into.element))
+        let full = self.minted(l, (r) -> Ins.Load(r, into.list))
+        self.ins.push(Ins.CallRtVoid("avra_array_fit", [full]))
+        let kept = self.minted(l, (r) -> Ins.Load(r, into.list))
+        self.ins.push(Ins.ScopeExit(kept))
+        kept
+    }
+
+    /// The context the turns from `from` up to `to` of a comprehension's walk are lowered in: its list made with room for
+    /// them where it is made before the first, told how many they are where it waits.
+    fn turning(from: Reg, to: Reg) -> AvraLowering {
+        if self.comprehending?.room != null { return self.roomed((x, l, elem) -> x.turns_roomed(from, to, l, elem)) }
+        let into? = self.listing else { return self }
+        if !into.waits { return self }
+        let turns = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, to, from))
+        self with { listing: into with { turns: turns } }
+    }
+
+    /// A list with room for each turn from `from` up to `to`; the empty one where there is none.
+    fn turns_roomed(from: Reg, to: Reg, l: Layout, elem: Layout) -> Reg {
+        let turns = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, to, from))
+        let zero = self.word(0)
+        self
+            .chosen(
+                l,
+                self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, turns, zero)),
+                (cx) -> cx.list_made(l, elem, turns),
+                (cx) -> cx.empty_list(l, elem),
+            )
+    }
+
+    /// The context a comprehension's part lowers the rest in: where the list waits for it, the list `make` makes, and the
+    /// rest finding it made; else this one.
+    fn roomed(make: fn(AvraLowering, Layout, Layout) -> Reg) -> AvraLowering {
         let c? = self.comprehending else { return self }
         let room? = c.room else { return self }
-        let into? = self.listing_begun(room.at, room.list, if c.parts.is_empty() { turns(self) } else { self.word(0) }) else { return self }
+        let into? = self.listing_made(room.at, room.list, make) else { return self }
         room.made.push(into)
         self with { listing: into, comprehending: c with { room: null } }
     }

@@ -4,16 +4,23 @@
 //! its seat holds it has no way in.
 //!
 //! COST: a fit an item; a run whose items stand as the list reads them already is joined whole.
-use @std.ir.{Ins, Layout, MapKeys, Reg}
+use @std.ir.{Ins, Layout, MapKeys, Operation, Reg}
 use @std.syntax.{SyntaxType}
 use features.maps.lowers.{AvraLowering as MapsLowering}
 use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use held_as.{AvraLaying as HeldLaying}
 use layouts.{avra_element_type, avra_layout}
-use lowers.{AvraLowering, placed_reframed, placed_seat}
+use lowers.{AvraLowering, packs, placed_reframed, placed_seat}
 
-/// A list being filled: its register, the type of its items, and how one is laid out.
-export type AvraListing = { list: Reg, of: SyntaxType, element: Layout }
+/// A list being filled: its register, the type of its items, and how one is laid out. One that `waits` is the cell that
+/// holds it, none there until its first item makes it (`filled`), and `turns` counts those of the walk it is met in.
+export type AvraListing = { list: Reg, of: SyntaxType, element: Layout, waits: bool = false, turns: Reg? = null }
+
+/// The cells a list made at its first item has room for, where the walk it is met in turns no more or is not counted.
+const FIRST_ROOM: int = 8
+
+/// The most cells it is made with, however many turns are counted: past them it grows as any list does.
+const MOST_ROOM: int = 65536
 
 /// A map being filled: its register, how it files its keys, the types of its keys and its values, and how each is laid out.
 export type AvraMapping = { map: Reg, keys: MapKeys, named: SyntaxType, of: SyntaxType, key: Layout, value: Layout }
@@ -21,6 +28,12 @@ export type AvraMapping = { map: Reg, keys: MapKeys, named: SyntaxType, of: Synt
 export impl AvraLowering {
     /// A new list of the type `t`, made at `e` with room for `room` items; refused there where `t` is no list.
     fn listing_begun(e: int, t: SyntaxType, room: Reg) -> AvraListing? {
+        self.listing_made(e, t, (cx, l, element) -> cx.list_made(l, element, room))
+    }
+
+    /// The list `make` makes, handed how a list of the type `t` and its items are laid out, begun at `e`; refused there
+    /// where `t` is no list.
+    fn listing_made(e: int, t: SyntaxType, make: fn(AvraLowering, Layout, Layout) -> Reg) -> AvraListing? {
         let l = avra_layout(t, self.laying)
         let of = avra_element_type(t, self.laying)
         let element = if of == null { null } else { avra_layout(of!, self.laying) }
@@ -28,18 +41,68 @@ export impl AvraLowering {
             let _ = self.unlaid_at(e, of ?? t)
             return null
         }
-        AvraListing { list: self.list_made(l!, element!, room), of: of!, element: element! }
+        AvraListing { list: make(self, l!, element!), of: of!, element: element! }
+    }
+
+    /// The register of the list `into` fills: of one that waits, what its cell holds, made there first where it holds none.
+    fn filled(into: AvraListing) -> Reg {
+        if !into.waits { return into.list }
+        self.made_once(into, (cx, l) -> cx.first_made(l, into))
+        self.minted(self.held_layout(into.list), (r) -> Ins.Load(r, into.list))
+    }
+
+    /// The cell of `into`, a list that waits, given what `make` makes, handed how the list is laid out, where it holds none.
+    fn made_once(into: AvraListing, make: fn(AvraLowering, Layout) -> Reg) {
+        let l = self.held_layout(into.list)
+        let held = self.minted(l, (r) -> Ins.Load(r, into.list))
+        let none = self.zero(l)
+        self.void_when(
+            self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, held, none)),
+            (cx) -> cx.ins.push(Ins.Store(into.list, make(cx, l))),
+        )
+    }
+
+    /// The list `into`, one that waits, laid out `l`, made at its first item: with room for the turns of the walk it is met
+    /// in, in a buffer beside its box where they are many, so what its items never take is given back. Turns past
+    /// `MOST_ROOM` are asked no room for: a walk may count more than memory holds and keep few.
+    fn first_made(l: Layout, into: AvraListing) -> Reg {
+        let few = self.word(FIRST_ROOM)
+        let turns? = into.turns else { return self.list_made(l, into.element, few) }
+        self.chosen(
+            l,
+            self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, turns, few)),
+            (cx) -> {
+                let most = cx.word(MOST_ROOM)
+                let past = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, turns, most))
+                let room = cx.chosen(Layout.Word, past, (_q) -> most, (_q) -> turns)
+                let row = if packs(into.element) { "avra_array_reserved_words" } else { "avra_array_reserved" }
+                cx.minted(l, (r) -> Ins.CallRt(r, row, [room]))
+            },
+            (cx) -> cx.list_made(l, into.element, few),
+        )
     }
 
     /// `v` put at the end of `into`, as an item of it; false where it was refused.
     fn item_put(into: AvraListing, v: AvraValue) -> bool {
         let x? = self.laid_fit(v, into.of, into.element) else { return false }
-        self.laid_in(v.at, into.list, x)
+        self.laid_in(v.at, self.filled(into), x)
         true
     }
 
     /// Each item of the list `v` put at the end of `into`, in order: joined whole where an item stands as `into` reads it.
+    /// A list that waits goes on waiting where `v` holds none.
     fn items_put(into: AvraListing, v: AvraValue) -> bool {
+        if into.waits {
+            let length = self.minted(Layout.Word, (r) -> Ins.CallRt(r, "avra_array_len", [v.reg]))
+            let zero = self.word(0)
+            self.void_when(
+                self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, length, zero)),
+                (cx) -> {
+                    let _ = cx.items_put(into with { list: cx.filled(into), waits: false }, v)
+                },
+            )
+            return true
+        }
         let own? = avra_element_type(v.own, self.laying) else { return self.unlaid_at(v.at, v.own) != null }
         if !self.laying.stands_as(own, into.of, true, []) { return each_put(self, into, v, own, false) }
         self.ins.push(Ins.CallRtVoid("avra_array_extend", [into.list, v.reg]))

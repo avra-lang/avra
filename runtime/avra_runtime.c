@@ -1938,7 +1938,7 @@ const int avra_rc_guard_off __asm__(AVRA_LABEL(avra_rc_guard_on)) = 0;
 __attribute__((constructor))
 static void uninstrumented_told(void) {
     if (avra_set_rc_guard() || avra_set_mem_stats() || avra_set_alias_log() || avra_set_map_stats() || getenv(AVRA_SET_HASH_SEED))
-        avra_say("avra: this finished program carries none of the runtime's instruments: a development build has them\n");
+        avra_say("avra: this finished program carries none of the runtime's instruments: a development build has them, or one made `--instruments`\n");
 }
 #endif
 static void* g_chain[64];

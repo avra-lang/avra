@@ -4,7 +4,7 @@
 use @std.graph.{reach}
 use green.{SyntaxTree, cell}
 use layout.{SyntaxLayout, layout_of}
-use lexicon.{SyntaxHole, SyntaxLexed, SyntaxLexicon, SyntaxTokenId, lexicon}
+use lexicon.{SyntaxCut, SyntaxHole, SyntaxLexed, SyntaxLexicon, SyntaxTokenId, lexicon}
 use atn.{SyntaxAtn, atn_of}
 use numbers.{
     END_KIND,
@@ -12,6 +12,7 @@ use numbers.{
     HOLE_KIND,
     RULES_FROM,
     SyntaxByKind,
+    NO_KIND,
     SyntaxKind,
     SyntaxPlaces,
     is_rule,
@@ -195,10 +196,10 @@ impl SyntaxParser {
     /// The name of the rule whose nodes are of `kind`.
     fn rule_name(kind: SyntaxKind) -> string { self.names[self.rule_at(kind)] }
 
-    /// The kind of the nodes the rule `name` makes; -1 where no rule has that name.
+    /// The kind of the nodes the rule `name` makes; `NO_KIND` where no rule has that name.
     fn rule_kind(name: string) -> SyntaxKind {
         let r = self.names.index_of(name)
-        if r < 0 { -1 } else { self.kinds[r] }
+        if r < 0 { NO_KIND } else { self.kinds[r] }
     }
 
     /// The name of the token or rule `kind` is.
@@ -234,7 +235,7 @@ impl SyntaxParser {
     }
 
     /// `text`, cut as `lexed` with its `holes` marked, as a tree of the rule `start`.
-    fn parsed_from(text: string, lexed: SyntaxLexed, holes: List<SyntaxHole?>, start: SyntaxRuleId) -> SyntaxTree {
+    fn parsed_from(text: string, lexed: SyntaxCut, holes: List<SyntaxHole?>, start: SyntaxRuleId) -> SyntaxTree {
         mut run = self.running(text, lexed, holes, false)
         if run.holed() && run.significant.length == 1 { run.hole(self.kinds[start]) } else { run.step(self.rules[start]) }
         run.ended(self.kinds[start])
@@ -249,7 +250,7 @@ impl SyntaxParser {
 
     /// A run over `text` cut as `lexed`, its `holes` marked, nothing in its tree yet: it reads each token `by_number`, as
     /// compiled code names it, else by its place in the lexicon, as a step does.
-    fn running(text: string, lexed: SyntaxLexed, holes: List<SyntaxHole?>, by_number: bool) -> SyntaxRun {
+    fn running(text: string, lexed: SyntaxCut, holes: List<SyntaxHole?>, by_number: bool) -> SyntaxRun {
         let laid = self.laid_out(text, lexed)
         let more = learned_for(self.print)
         more.guessed.set(false)
@@ -259,10 +260,10 @@ impl SyntaxParser {
             lexed: laid.lexed,
             holes: holes,
             significant: laid.significant,
-            kinds: if by_number { laid.significant.map(laid.lexed.kinds[it]) } else { laid.kinds },
+            kinds: if by_number { laid.significant.map(laid.lexed.kinds[it].of) } else { laid.kinds },
             places: laid.kinds,
             by_number: by_number,
-            end: if by_number { END_KIND } else { self.lexicon.end() },
+            end: if by_number { END_KIND.of } else { self.lexicon.end() },
             at: 0,
             depth: 0,
             done: 0,
@@ -357,11 +358,11 @@ impl SyntaxRun {
     }
 
     /// The number of the token this run knows as `kind`.
-    fn number(kind: int) -> SyntaxKind { if self.by_number { kind } else { self.parser.lexicon.kind_of(kind) } }
+    fn number(kind: int) -> SyntaxKind { if self.by_number { SyntaxKind(kind) } else { self.parser.lexicon.kind_of(kind) } }
 
     /// The kinds at the places `places`, as this run knows them.
     fn known(places: SyntaxSet) -> SyntaxSet {
-        if self.by_number { set_of(places.members().map(self.parser.lexicon.kind_of), RULES_FROM) } else { places }
+        if self.by_number { set_of(places.members().map((k) -> self.parser.lexicon.kind_of(k).of), RULES_FROM) } else { places }
     }
 
     /// Whether the next token that is not trivia is a template's hole.
@@ -495,7 +496,7 @@ impl SyntaxRun {
         let mark = self.mark()
         let run = self.holes[self.significant[self.at]]?.run ?? false
         self.take()
-        self.noting(HOLE_KIND, mark, [kind, if run { 1 } else { 0 }])
+        self.noting(HOLE_KIND, mark, [kind.of, if run { 1 } else { 0 }])
     }
 
     /// How many entries the tree holds so far: where the next one goes.
@@ -509,8 +510,8 @@ impl SyntaxRun {
     mut fn erred(expected: List<int>, mark: int) {
         let guessed = self.more.guessed.get()
         if guessed { self.more.guessed.set(false) }
-        let wanted = expected.map(self.number).distinct().sorted()
-        self.noting(ERROR_KIND, mark, if guessed { wanted.concat([ERROR_KIND]) } else { wanted })
+        let wanted = expected.map((k) -> self.number(k).of).distinct().sorted()
+        self.noting(ERROR_KIND, mark, if guessed { wanted.concat([ERROR_KIND.of]) } else { wanted })
     }
 
     /// Opens a label: where the entries stand before its item.
@@ -530,10 +531,10 @@ impl SyntaxRun {
     }
 
     /// How many entries the entry `e` appended so far spans: a token, one.
-    fn spans(e: int) -> int { if is_token(self.cells[e] & 65535) { 1 } else { self.cells[e] >> 16 } }
+    fn spans(e: int) -> int { if is_token(SyntaxKind(self.cells[e] & 65535)) { 1 } else { self.cells[e] >> 16 } }
 
     /// Whether the entry `e` appended so far is a trivia token.
-    fn trivial(e: int) -> bool { is_trivia(self.cells[e] & 65535) }
+    fn trivial(e: int) -> bool { is_trivia(SyntaxKind(self.cells[e] & 65535)) }
 
     /// Closes an entry of `kind` over every entry since `mark`, its `note` beside it.
     mut fn noting(kind: SyntaxKind, mark: int, note: List<int>) {
@@ -550,6 +551,9 @@ impl SyntaxRun {
     /// The tier of the operator standing here: a join's, where its tokens stand side by side here, else `alone`, the next
     /// token's (-1 for none).
     fn tier_of(alone: int, joins: List<SyntaxJoin>) -> int { self.join_here(joins)?.tier ?? alone }
+
+    /// The tier of the operator standing here, `tiers` each token's.
+    fn tier_by(tiers: SyntaxByKind<int>, joins: List<SyntaxJoin>) -> int { self.tier_of(tiers.get(SyntaxKind(self.next())) ?? -1, joins) }
 
     /// The operator standing here taken: a join's every token, else one.
     mut fn operator_taken(joins: List<SyntaxJoin>) {
@@ -618,7 +622,7 @@ impl SyntaxRun {
 
     /// The branch the next token starts in `jump`, which says it of each token that starts one: `branch_in`'s.
     mut fn branch_by(jump: SyntaxByKind<int>, empty: bool, whole: int) -> int {
-        self.branch_in(jump.get(self.next()) ?? -1, jump, empty, whole)
+        self.branch_in(jump.get(SyntaxKind(self.next())) ?? -1, jump, empty, whole)
     }
 
     /// The branch the decision `k` of the rule numbered `body` takes, `jump` saying which the next token starts:
@@ -630,7 +634,7 @@ impl SyntaxRun {
         empty: bool,
         whole: int,
     ) -> int {
-        let at = jump.get(self.next()) ?? -1
+        let at = jump.get(SyntaxKind(self.next())) ?? -1
         self
             .branch_in(
                 if at < 0 { at } else { self.decided(at, self.parser.bodies.at(body).decision + k) },
@@ -645,7 +649,7 @@ impl SyntaxRun {
     mut fn branch_in(at: int, jump: SyntaxByKind<int>, empty: bool, whole: int) -> int {
         if whole >= 0 && self.holed() { return whole }
         if at >= 0 || empty { return at }
-        self.branch_sought(jump.places.kinds, (k) -> jump.get(k) ?? -1)
+        self.branch_sought(jump.places.kinds.map(it.of), (k) -> jump.get(SyntaxKind(k)) ?? -1)
     }
 
     /// The branch `starting` says of the first token it says one of, those before it skipped: where a choice that wants one
@@ -766,7 +770,7 @@ impl SyntaxRun {
 
     /// How many errors stand in the tree so far.
     fn failures() -> int {
-        self.notes.at.filter((e) -> self.cells[e] & 65535 == ERROR_KIND).length
+        self.notes.at.filter((e) -> SyntaxKind(self.cells[e] & 65535) == ERROR_KIND).length
     }
 
     /// Goes on from where `trial`, begun here, came to.

@@ -160,9 +160,9 @@ export fn form_said(kinds: List<Kind>, head: string = "") -> Stmts {
 /// A part of a declared type: a field, a payload, or the shape it stands over.
 type Part = { label: string, kind: Kind }
 
-/// Each part of `t`, in the order it lies.
+/// Each part of `t`, in the order it lies: what a name stands over says whether a list of it is packed.
 fn parts_of(t: MetaType) -> List<Part> {
-    [Part { label: "over", kind: o! } for o in [t.shape_over()] if o != null]
+    [Part { label: if shape(o!)?.packs() ?? false { "packed over" } else { "over" }, kind: o! } for o in [t.shape_over()] if o != null]
         .concat([Part { label: f.name, kind: f.kind } for f in t.fields])
         .concat(
             [Part { label: "${v.name}.${f.name}", kind: f.kind } for v in t.variants for f in v.fields],
@@ -246,15 +246,29 @@ impl SavedShape {
 
     /// Whether a list of this shape is packed.
     fn packs() -> bool {
-        match self { .Plain(_verb, _word, packs) -> packs, rest -> false }
+        match self {
+            .Plain(_verb, _word, packs) -> packs,
+            .Named(_type_name, over) -> over.packs(),
+            rest -> false,
+        }
     }
 
     /// A lambda reading one item of a packed list of this shape from its word, through the view `node`: none where a
     /// list of it is not packed.
     fn packed_reader(node: Code, depth: int) -> Code? {
         let word = "word${depth}"
+        let read? = self.packed_read(node, name(word)) else { return null }
+        quote { (${word}) -> ${read} }
+    }
+
+    /// Code reading one item of a packed list of this shape from its word `word`: none where a list of it is not packed.
+    fn packed_read(node: Code, word: Code) -> Code? {
         match self {
-            .Plain(verb, _word, packs) -> if packs { quote { (${word}) -> ${node}.${"${verb}_word"}(${name(word)}) } } else { null },
+            .Plain(verb, _word, packs) -> if packs { quote { ${node}.${"${verb}_word"}(${word}) } } else { null },
+            .Named(type_name, over) -> {
+                let read? = over.packed_read(node, word) else { return null }
+                quote { ${type_name}(${read}?) }
+            },
             rest -> null,
         }
     }

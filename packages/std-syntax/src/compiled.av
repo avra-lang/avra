@@ -15,8 +15,8 @@ use words.{SyntaxWord}
 /// The kind and name of a rule or token the generated code exports a handle for.
 type SyntaxExport = { kind: SyntaxKind, name: string }
 
-/// The branch each token starts in a choice: `starts[i]` begins the branch `branches[i]`.
-type SyntaxJump = { starts: List<SyntaxKind>, branches: List<int> }
+/// The branch each token starts in a choice: the token numbered `starts[i]` begins the branch `branches[i]`.
+type SyntaxJump = { starts: List<int>, branches: List<int> }
 
 /// A language being compiled: its rules, the names its code takes, its distinct sets and choices, each named by a number
 /// of what it holds, and its folds. Its code says nothing by a place in the grammar — a token or a rule by its number,
@@ -79,14 +79,14 @@ fn named_by<T>(xs: List<T>, text: fn(T) -> string) -> Map<T, int> {
 }
 
 /// The numbers of the tokens at `places`, in order, `tokens` each token's.
-fn numbers_at(tokens: List<SyntaxKind>, places: List<int>) -> List<SyntaxKind> { places.map(tokens[it]).sorted() }
+fn numbers_at(tokens: List<SyntaxKind>, places: List<int>) -> List<int> { places.map(tokens[it].of).sorted() }
 
 /// Which branch each token starts in a choice whose branches start at the places `firsts`: the first that it starts.
 fn jump_of(tokens: List<SyntaxKind>, firsts: List<List<int>>) -> SyntaxJump {
-    mut branch: Map<SyntaxKind, int> = {}
+    mut branch: Map<int, int> = {}
     for b, places in firsts {
         for p in places {
-            if !branch.has(tokens[p]) { branch.set(tokens[p], b) }
+            if !branch.has(tokens[p].of) { branch.set(tokens[p].of, b) }
         }
     }
     let starts = branch.keys().sorted()
@@ -109,7 +109,7 @@ impl SyntaxCompiling {
 
     /// The const naming the kind `kind` by `name`.
     fn handle(name: string, kind: SyntaxKind, site: Named) -> Directive {
-        declares(name, site.at, quote { export const ${name}: int = ${kind} })
+        declares(name, site.at, quote { export const ${name}: SyntaxKind = ${kind.of} })
     }
 
     /// The consts the code reads: the parser, each set, each choice's jump table, each fold's tiers.
@@ -153,12 +153,12 @@ impl SyntaxCompiling {
         let right = self.fold_name(f, "right")
         let joins = self.fold_name(f, "joins")
         let operators = [k for k in 0..f.tiers.length if f.tiers[k] >= 0]
-        let joined = [quote { SyntaxJoin { kinds: [..${codes(j.kinds.map(self.tokens[it]))}], tier: ${j.tier} } } for j in f.joins]
+        let joined = [quote { SyntaxJoin { kinds: [..${codes(j.kinds.map(self.tokens[it].of))}], tier: ${j.tier} } } for j in f.joins]
         [
             declares(
                 tiers,
                 site.at,
-                quote { const ${tiers}: SyntaxByKind<int> = by_kind([..${codes(operators.map(self.tokens[it]))}], [..${codes(operators.map(f.tiers[it]))}]) },
+                quote { const ${tiers}: SyntaxByKind<int> = by_kind([..${codes(operators.map(self.tokens[it].of))}], [..${codes(operators.map(f.tiers[it]))}]) },
             ),
             declares(right, site.at, quote { const ${right}: List<int> = [..${codes(f.right)}] }),
             declares(joins, site.at, quote { const ${joins}: List<SyntaxJoin> = [..${joined}] }),
@@ -168,7 +168,7 @@ impl SyntaxCompiling {
     /// A fn for each rule's body and each fold, and the parse they make from the start rule.
     fn fns(site: Named) -> List<Directive> {
         let start = name(self.rule_fn(self.p.start))
-        let root = self.kinds[self.p.start]
+        let root = self.kinds[self.p.start].of
         let parser = name("${self.prefix}_syntax")
         [
             declares(
@@ -195,7 +195,7 @@ impl SyntaxCompiling {
     /// copied it, `n` the number of its own name — one holding `-`, which no code can spell; the two prefixes never meet.
     fn spelled(r: int) -> string {
         let origin = self.p.origins[r]
-        if origin == r { "rule_${self.p.names[r]}" } else { "copy${self.bodies[r]}_${self.p.names[origin]}" }
+        if origin == r { "rule_${self.p.names[r]}" } else { "copy${self.bodies[r].of}_${self.p.names[origin]}" }
     }
 
     /// The const a set is.
@@ -216,7 +216,7 @@ impl SyntaxCompiling {
     /// What `step` matches, as statements over `run`.
     fn code(step: SyntaxStep) -> List<Stmts> {
         match step {
-            .Token(id) -> [quote { run.token(${self.tokens[id]}) }],
+            .Token(id) -> [quote { run.token(${self.tokens[id].of}) }],
             .Rule(id, call) -> [self.ruled(id, call)],
             .Seq(items, follows) -> [s for i in 0..items.length for s in self.anchored(follows[i], items[i])],
             .Choice(branches, firsts, empty, _ordered, decision) -> self.chosen(branches, firsts, empty, decision),
@@ -230,13 +230,13 @@ impl SyntaxCompiling {
 
     /// Rule `id` where it stands: a hole standing for it, or a node of it over what its body matches.
     fn ruled(id: int, call: int) -> Stmts {
-        let kind = self.kinds[id]
+        let kind = self.kinds[id].of
         quote {
             if run.holed_for(${kind}) {
                 run.hole(${kind})
             } else if run.enter() {
                 let mark = run.mark()
-                run.called_in(${self.bodies[self.rule]}, ${call - self.p.froms[self.rule].call})
+                run.called_in(${self.bodies[self.rule].of}, ${call - self.p.froms[self.rule].call})
                 ${self.rule_fn(id)}(run)
                 run.returned()
                 run.close(${kind}, mark)
@@ -250,7 +250,7 @@ impl SyntaxCompiling {
     fn anchored(anchor: SyntaxSet, step: SyntaxStep) -> List<Stmts> {
         let set = name(self.set(anchor))
         let token = if step.label() == null { step.token_id() } else { null }
-        if token != null { return [quote { run.token_in(${self.tokens[token!]}, ${set}) }] }
+        if token != null { return [quote { run.token_in(${self.tokens[token!].of}, ${set}) }] }
         if step.rule_id() != null { return self.code(step) }
         let open: List<Stmts> = [quote { run.anchor(${set}) }]
         let close: List<Stmts> = [quote { run.unanchor() }]
@@ -312,7 +312,7 @@ impl SyntaxCompiling {
             if decision < 0 {
                 quote { let ${taken} = run.branch_by(${jump}, ${empties} == 1, ${whole}) }
             } else {
-                quote { let ${taken} = run.branch_decided(${jump}, ${self.bodies[self.rule]}, ${own}, ${empties} == 1, ${whole}) }
+                quote { let ${taken} = run.branch_decided(${jump}, ${self.bodies[self.rule].of}, ${own}, ${empties} == 1, ${whole}) }
             },
         ]
         pick.concat([self.branch(taken, b, branches[b]) for b in 0..branches.length])
@@ -330,11 +330,11 @@ impl SyntaxCompiling {
         let tiers = name(self.fold_name(f, "tiers"))
         let right = name(self.fold_name(f, "right"))
         let joins = name(self.fold_name(f, "joins"))
-        let kind = self.kinds[f.rule]
+        let kind = self.kinds[f.rule].of
         let climb: List<Stmts> = [
             quote {
-                while run.tier_of(${tiers}.get(run.next()) ?? -1, ${joins}) >= least {
-                    let tier = run.tier_of(${tiers}.get(run.next()) ?? -1, ${joins})
+                while run.tier_by(${tiers}, ${joins}) >= least {
+                    let tier = run.tier_by(${tiers}, ${joins})
                     run.grouped(mark, ${kind})
                     run.operator_taken(${joins})
                     let rhs = run.mark()

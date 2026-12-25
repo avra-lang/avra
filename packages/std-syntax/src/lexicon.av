@@ -85,10 +85,13 @@ impl SyntaxRole {
 /// One kind of token: its name, its pattern, whether it is trivia or a line's end, and what it does to holes.
 type SyntaxKindRow = { name: string, pattern: SyntaxPattern, trivia: bool, breaks: bool, role: SyntaxRole, after: List<string> }
 
-/// A source cut into tokens: each token's kind, and where it ends; each starts where the one before it ends. A kind is its
-/// place in the lexicon as a lexicon cuts it, and its number where a tree holds it.
+/// A source as the lexicon cuts it: each token's kind, by its place there, and where it ends; each starts where the one
+/// before it ends.
+export type SyntaxCut = { kinds: List<SyntaxTokenId>, ends: List<int> }
+
+/// A source's tokens as a tree holds them: each one's kind, and where it ends.
 @Encoded
-export type SyntaxLexed = { kinds: List<int>, ends: List<int> }
+export type SyntaxLexed = { kinds: List<SyntaxKind>, ends: List<int> }
 
 /// The lexicon of `lang`.
 export fn lexicon(lang: syntax) -> SyntaxLexicon {
@@ -271,11 +274,24 @@ impl SyntaxLexicon {
     /// open hole's depth of brackets, counted by the hole's own opener and closer.
     /// A balanced token opens after one of its `after` words, or after any of `words` — a block word the text's context
     /// declares (a grammar a file imports), read by its text where it is a name.
-    fn lexed(text: string, words: List<string> = []) -> SyntaxLexed {
+    fn lexed(text: string, words: List<string> = []) -> SyntaxCut {
+        let dfa = self.dfa
+        let scanned = (b: Bytes, at: int, start: int) -> avra_syntax_scan(
+            b,
+            at,
+            start,
+            dfa.packed,
+            dfa.kinds.length,
+            dfa.width,
+        )
+        self.cut_by(text, words, scanned)
+    }
+
+    /// `text` cut as `lexed` cuts it, each token scanned by `scans`, given the text, where the token starts and the state.
+    fn cut_by(text: string, words: List<string>, scans: fn(Bytes, int, int) -> int) -> SyntaxCut {
         let b = text.bytes()
         let modal = self.roles.any(it.after_hole())
         let touches = self.touches_holes
-        let dfa = self.dfa
         mut kinds: List<SyntaxTokenId> = []
         mut ends: List<int> = []
         let unknown = self.unknown()
@@ -295,7 +311,7 @@ impl SyntaxLexicon {
         mut before_last_at = 0
         while at < b.length {
             let start = if modal { self.resumed(holes) } else { 1 }
-            let scan = if marked { self.remembered(b, at, start, failed) } else { avra_syntax_scan(b, at, start, dfa.packed, dfa.kinds.length, dfa.width) }
+            let scan = if marked { self.remembered(b, at, start, failed) } else { scans(b, at, start) }
             let end = scan % SCANNED
             let kind = if scan / SCANNED % 65536 == 0 { unknown } else { scan / SCANNED % 65536 - 1 }
             if scan >= PAST_END {
@@ -343,7 +359,7 @@ impl SyntaxLexicon {
             kinds.push(raws[inside].kind)
             ends.push(b.length)
         }
-        SyntaxLexed { kinds: kinds, ends: ends }
+        SyntaxCut { kinds: kinds, ends: ends }
     }
 
     /// The holes open after a token of `kind`: a text's beginning opens one, its end closes it, and inside one its
@@ -432,7 +448,7 @@ const PAST_END: int = 4611686018427387904
 
 /// A source cut into tokens with its template holes found: each `$name` one token of the unknown kind, and which tokens
 /// are holes.
-export type SyntaxHoled = { lexed: SyntaxLexed, holes: List<SyntaxHole?> }
+export type SyntaxHoled = { lexed: SyntaxCut, holes: List<SyntaxHole?> }
 
 /// A template's hole: whether it is a RUN, standing for the rest of the list it stands in (`$args...`), and the rule it
 /// stands for where it names one (`$f:atom`) — else whatever the grammar wants where it stands.
@@ -442,7 +458,8 @@ impl SyntaxLexicon {
     /// `text` cut into tokens, each `$` no token starts and the name after it — letters, digits and `_`, then perhaps `:` and
     /// the rule it stands for, then perhaps `...` — one hole.
     fn holed(text: string) -> SyntaxHoled {
-        let lexed = self.lexed(text)
+        // in Avra alone, since a template is cut while the compiler that holds it is built
+        let lexed = self.cut_by(text, [], (b, at, start) -> self.remembered(b, at, start, {}))
         let b = text.bytes()
         mut kinds: List<SyntaxTokenId> = []
         mut ends: List<int> = []
