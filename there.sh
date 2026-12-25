@@ -71,7 +71,7 @@
 #                                       pool's, before anything is put
 #   store-based <dir>                   the store <dir> begun as links to the packs of the compiler a line is given and to nothing else,
 #                                       so what a run adds to it is all `trunk-more` sends
-#   store-beside <store> <dir>          the store <dir> begun as links to all <store> answered, which nothing asked over it writes to
+#   store-beside <store> <dir> [<secs>] the store <dir> begun as links to all <store> answered, which nothing asked over it writes to
 #   trunk-await <commit> <lane>         the place of <lane> held, answered as `trunk` once its compiler is laid from the pool
 #   compiler <lane>                     the identity of the compiler its tree is built from: its source files and the
 #                                       compilers the disk stands behind the lane's own
@@ -450,25 +450,6 @@ root_of() {
   local d; d=$(mktemp -d); AVRA_MACHINE_STORE_DIR=$d "$1" --collect --owed > /dev/null 2>&1
   ls "$d/engine3" 2>/dev/null | head -n 1; find "$d" -delete
 }
-# The files of the store root <root> that are whole for good linked into the store <dir>, which takes no room, no sweep
-# letting one of them go meanwhile. A segment is whole once its writer ended, waited for up to SETTLED_S: one held longer is
-# left out, and counted on stderr. A file two stores hold is written by neither again, so it may be written by none.
-# The index's tiers are left out: a store reads the segments no tier covers as it opens, and writes a tier of its own.
-settled() { # <root> <dir>
-  perl -MFcntl=:flock -e '
-    my ($store, $root, $out) = @ARGV; my $d = "$store/engine3/$root"; my $to = "$out/engine3/$root"; my @held;
-    my ($newest) = sort { $b <=> $a } grep { /^\d+$/ } map { s{.*/}{}r } glob "$d/leaving/*";
-    for my $f ("$d/standing", defined $newest ? "$d/leaving/$newest" : ()) { open my $h, "<", $f or next; flock $h, LOCK_SH; push @held, $h }
-    sub linked { my ($f, $as) = @_; chmod((stat $f)[2] & 07555, $f) or die "$f: $!\n"; link $f, "$to/$as" or die "$f: $!\n" }
-    mkdir $_ for $out, "$out/engine3", $to, "$to/segments", "$to/blobs";
-    my $until = time + $ENV{SETTLED_S}; my %written;
-    sub held_by_writer { my $f = shift; open my $h, "<", $f or return 0; return !flock $h, LOCK_SH | LOCK_NB }
-    while (1) { %written = map { $_ => 1 } grep { held_by_writer($_) } glob "$d/segments/*.seg"; last if !%written || time >= $until; select undef, undef, undef, 0.2 }
-    print STDERR scalar(keys %written), " segment(s) still written left out\n" if %written;
-    for my $k ("segments", "blobs") { opendir my $in, "$d/$k" or next; for (sort readdir $in) {
-      next if /^\./ || /\.staged$/; my $f = "$d/$k/$_"; next if $written{$f} || !-s $f || ($k eq "segments" && !/\.seg$/);
-      linked($f, "$k/$_") } }' "$STORE" "$@"
-}
 # The own store <dir> given links to what the shared one holds under the root the compiler a line is given opens, once a root,
 # which its `beside` says; what is left out, or a root that could not be linked, is worked out again there, and told in <dir>/said.
 begun_beside() { # <dir>
@@ -767,6 +748,26 @@ pack_known() { # <dir> <chain> <root> <names>
   local p; p=$(cut -d' ' -f1 "$2"); mkdir -p "$PACKS"; { echo "$p $3"; cat "$4"; } > "$PACKS/$p"
   chain_names "$3" < "$2" > "$1/pooled.names"; cp "$2" "$1/pooled"
 }
+# The files of the store root <root> that are whole for good linked into the store <dir>, which takes no room, no sweep
+# letting one of them go meanwhile. A segment is whole once its writer ended, waited for up to SETTLED_S: one held longer is
+# left out, and told on stderr with who writes it. A file two stores hold is written by neither again, so it may be written by none.
+# The index's tiers are left out: a store reads the segments no tier covers as it opens, and writes a tier of its own.
+settled() { # <root> <dir>
+  perl -MFcntl=:flock -e '
+    my ($store, $root, $out) = @ARGV; my $d = "$store/engine3/$root"; my $to = "$out/engine3/$root"; my @held;
+    my ($newest) = sort { $b <=> $a } grep { /^\d+$/ } map { s{.*/}{}r } glob "$d/leaving/*";
+    for my $f ("$d/standing", defined $newest ? "$d/leaving/$newest" : ()) { open my $h, "<", $f or next; flock $h, LOCK_SH; push @held, $h }
+    sub linked { my ($f, $as) = @_; chmod((stat $f)[2] & 07555, $f) or die "$f: $!\n"; link $f, "$to/$as" or die "$f: $!\n" }
+    mkdir $_ for $out, "$out/engine3", $to, "$to/segments", "$to/blobs";
+    my $until = time + $ENV{SETTLED_S}; my %written;
+    sub held_by_writer { my $f = shift; open my $h, "<", $f or return 0; return !flock $h, LOCK_SH | LOCK_NB }
+    while (1) { %written = map { $_ => 1 } grep { held_by_writer($_) } glob "$d/segments/*.seg"; last if !%written || time >= $until; select undef, undef, undef, 0.2 }
+    sub writers { my %at = map { (stat $_)[1] => 1 } @_; open my $l, "<", "/proc/locks" or return ""; join "; ", map { my ($p, $i) = (split)[4, 5]; my $c = ""; if (/WRITE/ && $at{(split /:/, $i)[2]} && open my $h, "<", "/proc/$p/cmdline") { local $/; ($c = <$h> // "") =~ tr/\0/ / } $c ? "$p $c" : () } <$l> }
+    print STDERR scalar(keys %written), " segment(s) still written left out after $ENV{SETTLED_S} s: ", writers(keys %written), "\n" if %written;
+    for my $k ("segments", "blobs") { opendir my $in, "$d/$k" or next; for (sort readdir $in) {
+      next if /^\./ || /\.staged$/; my $f = "$d/$k/$_"; next if $written{$f} || !-s $f || ($k eq "segments" && !/\.seg$/);
+      linked($f, "$k/$_") } }' "$STORE" "$@"
+}
 # The store <dir> begun as links to the packs of the compiler a line is given, and to nothing else that stands here, so that all a run
 # adds is what a put over it sends: `based` says which they are, and `based.names` what they hold. Where they do not stand here it
 # begins as the whole root, and what is put of it is whole.
@@ -779,9 +780,10 @@ store_based() { # <dir>
     echo "a store begun with all of $root that stands here: its packs do not" >&2; emptied "$1/engine3"; SETTLED_S=0 settled "$root" "$1"
   fi
 }
-# The store <dir> begun as links to all the store <store> answered: what is asked over it adds nothing to that one.
-store_beside() { # <store> <dir>
-  local r; mkdir -p "$2"; for r in "$1"/engine3/*/; do r=${r%/}; STORE=$1 SETTLED_S=$HELD_S settled "${r##*/}" "$2" || return 1; done
+# The store <dir> begun as links to all the store <store> answered: what is asked over it adds nothing to that one. What is still being
+# written is waited for <secs>, and as long as any job of a store where none are said.
+store_beside() { # <store> <dir> [<secs>]
+  local r; mkdir -p "$2"; for r in "$1"/engine3/*/; do r=${r%/}; STORE=$1 SETTLED_S=${3:-$HELD_S} settled "${r##*/}" "$2" || return 1; done
 }
 # Whether the pool holds every part of the packs on stdin.
 packs_stand() { local l; l=$(pool_names | cut -d' ' -f2); awk 'NR == FNR { has[$1]; next } { for (i = 0; i < $2; i++) if (!(($1 "." i) in has)) exit 1 }' <(echo "$l") -; }
@@ -1643,9 +1645,9 @@ counted() { # <verb> <words...>
 1 2 answers-up trunk-make trunk_claimed trunk_got
 1 3 trunk-put trunk_put trunk-name trunk-name-of
 2 2 changed_own goes_live leave level_own own-is promise promise_held take take_locked take_own
-2 2 linked_beside pooled_built store-beside store-clean store-get store-warm-take store-warm-restore
+2 2 linked_beside pooled_built store-clean store-get store-warm-take store-warm-restore
 2 2 trunk-await trunk-more trunk-named trunk-ready trunk_ready trunk-soon
-2 3 own-up store-install
+2 3 own-up store-beside store-install
 2 999 cancel-named
 3 3 begins check follow linked_line put_back set_by store_anew store-warm-save store-warm-save-key store-warm-save-locked
 3 4 answers-down place
@@ -1715,7 +1717,7 @@ case $1 in
   trunk_ready) trunk_ready "$2" "$3" ;;
   trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
   trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;;
-  store-beside) store_beside "$2" "$3" ;;
+  store-beside) store_beside "$2" "$3" "${4:-}" ;;
   store-based) trunk_held .build.lock "$SELF" store_based "$2" ;;
   store_based) store_based "$2" ;;
   trunk-left | trunk_left) trunk_left "$2" ;;
