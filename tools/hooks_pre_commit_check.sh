@@ -1,8 +1,10 @@
 #!/bin/sh
-# THE PRE-COMMIT HOOK'S CONTRACT, pinned: staged Avra is held to its canonical text by an avra3 whose `fmt` answers — the
-# one AVRA3 names, this worktree's, the main checkout's, the one on PATH — over the staged text, never the working copy's.
-# None that answers refuses the commit. Left as they are: a package whose expected text quotes its lines, a case of the
-# laws, and the packages that go with the old compiler.
+# THE PRE-COMMIT HOOK'S CONTRACT, pinned: staged Avra formats with a TRUSTED compiler, a compiler
+# whose stamp names this tree's compiler source or a clean ancestor of pipeline-rebuild. Every door
+# is tried before refusing: this worktree's build/avra, the main checkout's, the avra on PATH
+# (identity stamped and answering `fmt --check --staged`), then what `tools/work compiler` places.
+# A lane-built compiler of this tree's own edits is trusted, so the fix cannot deadlock; an old
+# clean ancestor passes; a non-executable build/avra is never used.
 #
 #   sh tools/hooks_pre_commit_check.sh
 . "$(dirname "$0")/lib/scratch.sh"
@@ -11,34 +13,19 @@ here=$(cd "$(dirname "$0")" && pwd)
 hook=$here/hooks/pre-commit
 fail() { echo "hooks_pre_commit_check: $1"; exit 1; }
 scratch_dir scratch
-unset AVRA3
-built=packages/avra3/build
 
-# run_hook <repo> [<PATH prefix>]: the hook's status in $status, all it says in $err.
+# run_hook <repo> [PATH-prefix]: hook's status in $status, its stderr in $err.
 run_hook() {
-    err=$(cd "$1" && PATH="${2:+$2:}/usr/bin:/bin:/usr/sbin:/sbin" sh "$hook" 2>&1)
+    if [ -n "${2:-}" ]; then
+        err=$(cd "$1" && PATH="$2:/usr/bin:/bin:/usr/sbin:/sbin" sh "$hook" 2>&1 >/dev/null)
+    else
+        err=$(cd "$1" && sh "$hook" 2>&1 >/dev/null)
+    fi
     status=$?
 }
 
-# avra3_at <path>: an avra3 that calls a source ragged where it holds two spaces together, and unread where it says BROKEN.
-avra3_at() {
-    mkdir -p "$(dirname "$1")"
-    cat > "$1" <<'EOF'
-#!/bin/sh
-unread() { awk -v f="$1" '{ n = index($0, "BROKEN"); print f ":" NR ":" n ": expected end"; print "   |"; print " " NR " | " $0; printf "   | %*s^^^^^^\n", n - 1, "" }' "$1"; }
-[ "$1 $2" = "fmt --check" ] || exit 2
-shift 2
-status=0
-for f in "$@"; do
-    if grep -q BROKEN "$f"; then unread "$f" >&2; status=1
-    elif grep -q '  ' "$f"; then echo "$f"; status=1; fi
-done
-exit $status
-EOF
-    chmod 755 "$1"
-}
-
-# fixture: a repo with the twins in place, and a package's `src/a.av` staged.
+# fixture <top-hash> [<work-script>]: a fresh pipeline-rebuild repo with the twins in place, a
+# Makefile commit `first`, a compiler-source Makefile commit `second`, and a.av staged.
 fixture() {
     d=$(scratch_under "$scratch")
     (
@@ -46,119 +33,184 @@ fixture() {
         git init -q -b pipeline-rebuild
         git config user.name t
         git config user.email t@t
-        mkdir -p tools/lib packages/std-avrac/src/c packages/std-native/src/c packages/new/src
+        mkdir -p tools build packages/std-avrac/src/c packages/std-native/src/c
         cp "$here/twins.sh" tools/twins.sh
-        for l in avra3 avra3_fmt cases scratch; do cp "$here/lib/$l.sh" tools/lib/; done
-        for p in std-avrac std-native; do for x in c h; do echo "$x" > "packages/$p/src/c/llvm_wrapper.$x"; done; done
-        printf '[package]\nname = "new"\n' > packages/new/avra.toml
-        printf 'let x = 1\n' > packages/new/src/a.av
+        printf '#!/bin/sh\necho Makefile\n' > tools/compiler_paths.sh
+        chmod 755 tools/compiler_paths.sh
+        printf 'x\n' > packages/std-avrac/src/c/llvm_wrapper.c
+        printf 'x\n' > packages/std-native/src/c/llvm_wrapper.c
+        printf 'y\n' > packages/std-avrac/src/c/llvm_wrapper.h
+        printf 'y\n' > packages/std-native/src/c/llvm_wrapper.h
+        echo one > Makefile
         git add -A
         git commit -q -m one
-        printf 'let x = 2\n' > packages/new/src/a.av
-        git add -A
+        git rev-parse HEAD > .first
+        echo two > Makefile
+        git add Makefile
+        git commit -q -m two
+        git rev-parse HEAD > .second
+        printf '#!/bin/sh\ncase "$1" in compiler-hash) echo %s;; esac\n' "$1" > tools/work
+        chmod 755 tools/work
+        if [ -n "${2:-}" ]; then printf '%s' "$2" > tools/work; chmod 755 tools/work; fi
+        printf 'let x = 1\n' > a.av
+        git add a.av
     )
     echo "$d"
 }
 
-# staged <repo> <file> <text>: the file of that text, staged.
-staged() { printf '%s\n' "$3" > "$1/$2"; (cd "$1" && git add "$2"); }
+# compiler_at <repo> <stamp-text>: an executable fake compiler and its stamp.
+compiler_at() {
+    mkdir -p "$1/build"
+    printf '#!/bin/sh\nprintf "fmt --check: 1 examined, 0 differing, 0 refused\\n"\n' > "$1/build/avra"
+    chmod 755 "$1/build/avra"
+    printf '%s\n' "$2" > "$1/build/.avra-built-from"
+}
 
-d=$(fixture)
-(cd "$d" && git reset -q --hard && echo x > notes.txt && git add notes.txt)
+# 1. no staged .av: passes with no compiler.
+d=$(fixture hash000)
+printf 'x\n' > "$d/notes.txt"
+(cd "$d" && git add notes.txt && git reset -q -- a.av)
 run_hook "$d"
-[ "$status" = 0 ] || fail "1. no .av staged must pass with no avra3, gave $status: $err"
+[ "$status" = 0 ] || fail "no .av staged must pass with no compiler, gave $status: $err"
 
-d=$(fixture)
-mkdir -p "$d/$built" && printf '#!/bin/sh\nexit 0\n' > "$d/$built/avra3" && chmod 755 "$d/$built/avra3"
+# 2. staged .av, no compiler at any door: refused, clear, naming the fix.
+d=$(fixture hash000)
 run_hook "$d"
-{ [ "$status" = 2 ] && printf '%s' "$err" | grep -q 'build/avra3 does not answer'; } ||
-    fail "2. an avra3 that does not format must be refused by name, gave $status: $err"
+{ [ "$status" = 1 ] && printf '%s' "$err" | grep -q refused && printf '%s' "$err" | grep -q tools/work; } ||
+    fail "staged .av with no compiler gave $status: $err"
 
-d=$(fixture)
-avra3_at "$d/$built/avra3"
+# 3. DEADLOCK: a lane-built compiler of THIS tree's edits is trusted. top-hash matches its stamp.
+d=$(fixture hash000)
+compiler_at "$d" 'hash000 edited 2'
 run_hook "$d"
-[ "$status" = 0 ] || fail "3. a canonical staged file must pass, gave $status: $err"
+[ "$status" = 0 ] || fail "a compiler of this tree's own compiler source ('edited') must be trusted, gave $status: $err"
 
-staged "$d" packages/new/src/a.av 'let  x = 1'
+# 4. a clean commit whose source hash is this tree's compiler source is trusted.
+d=$(fixture hash000)
+second=$(cat "$d/.second")
+compiler_at "$d" "hash000 $second 1"
 run_hook "$d"
-{ [ "$status" = 1 ] && printf '%s' "$err" | grep -q 'fmt --write packages/new/src/a.av'; } ||
-    fail "4. a ragged staged file must be refused with its fix, gave $status: $err"
+[ "$status" = 0 ] || fail "a compiler of this tree's compiler source at a clean commit gave $status: $err"
 
-printf 'let x = 1\n' > "$d/packages/new/src/a.av"
+# 5. an old clean ancestor of the trunk passes, whatever its compiler source hash.
+d=$(fixture hash111)
+first=$(cat "$d/.first")
+compiler_at "$d" "hash000 $first 1"
 run_hook "$d"
-[ "$status" = 1 ] || fail "5. the staged text is held, not a mended working copy, gave $status: $err"
+[ "$status" = 0 ] || fail "an old clean ancestor of the trunk must pass, gave $status: $err"
 
-staged "$d" packages/new/src/a.av 'let x = 1'
-printf 'let  x = 1\n' > "$d/packages/new/src/a.av"
-run_hook "$d"
-[ "$status" = 0 ] || fail "6. a ragged working copy of a canonical staged file must pass, gave $status: $err"
-
-staged "$d" packages/new/src/a.av 'BROKEN'
-run_hook "$d"
-[ "$status" = 1 ] || fail "7. a file that does not read must be refused, gave $status: $err"
-
-(cd "$d" && git reset -q --hard)
-staged "$d" packages/new/src/a.av 'let x = 4'
-echo moved >> "$d/packages/std-native/src/c/llvm_wrapper.c"
-(cd "$d" && git add -A)
-run_hook "$d"
-[ "$status" = 1 ] || fail "8. a file apart from its twin must be refused, gave $status: $err"
-
-staged "$d" packages/std-native/src/c/llvm_wrapper.c c
-staged "$d" packages/new/src/a.av 'let y = BROKEN rest'
-run_hook "$d"
-{ [ "$status" = 1 ] && printf '%s' "$err" | grep -q 'a.av: avra3 does not read `let y = BROKEN`. At HEAD it read'; } ||
-    fail "9. a source an edit broke must be refused at the words it stops at, gave $status: $err"
-
-(cd "$d" && git -c core.hooksPath=/dev/null commit -q -m unread)
-staged "$d" packages/new/src/a.av 'let z = 1; let y = BROKEN rest'
-run_hook "$d"
-{ [ "$status" = 1 ] && printf '%s' "$err" | grep -q 'does not read `let z = 1; let y = BROKEN`. NOT YOUR EDIT'; } ||
-    fail "10. a source that did not read before the edit must be refused as such, gave $status: $err"
-
-echo told > "$d/packages/new/refuses.expected"
-run_hook "$d"
-[ "$status" = 1 ] || fail "11. a package quotes its lines by what is staged, not by a file beside it, gave $status: $err"
-
-mkdir -p "$d/packages/new/vendor/c/src" && printf '[package]\nname = "c"\n' > "$d/packages/new/vendor/c/avra.toml"
-echo 'let  x = 1' > "$d/packages/new/vendor/c/src/c.av"
-(cd "$d" && git add packages/new)
-run_hook "$d"
-[ "$status" = 0 ] || fail "12. a refused program is left as it is, and a package within it, gave $status: $err"
-
-(cd "$d" && git mv -f packages/new/refuses.expected packages/new/warns.expected)
-run_hook "$d"
-[ "$status" = 0 ] || fail "13. a program whose warnings quote it is left as it is, gave $status: $err"
-
-main=$(fixture)
-avra3_at "$main/$built/avra3"
-(cd "$main" && git commit -q -m two && git worktree add -q -b lane "$main-lane" HEAD)
-staged "$main-lane" packages/new/src/a.av 'let x = 3'
-run_hook "$main-lane"
-[ "$status" = 0 ] || fail "14. a linked worktree must use the main checkout's avra3, gave $status: $err"
-
-d=$(fixture)
+# 6. EVERY DOOR TRIED: an untrusted worktree compiler does not stop a trusted PATH avra.
+d=$(fixture hash222)
+compiler_at "$d" 'hash000 edited 2'
 bin=$(scratch_under "$scratch")
-avra3_at "$bin/avra3"
+printf '#!/bin/sh\nprintf "fmt --check: 1 examined, 0 differing, 0 refused\\n"\n' > "$bin/avra"
+chmod 755 "$bin/avra"
+printf 'hash222 edited 2\n' > "$bin/.avra-built-from"
 run_hook "$d" "$bin"
-[ "$status" = 0 ] || fail "15. the avra3 on PATH must be used where none is nearer, gave $status: $err"
+[ "$status" = 0 ] || fail "an untrusted worktree compiler must not stop a trusted PATH avra, gave $status: $err"
 
-d=$(fixture)
+# 7. PATH avra needs an identity stamp: answering the verb is not enough.
+d=$(fixture hash222)
+bin=$(scratch_under "$scratch")
+printf '#!/bin/sh\nprintf "fmt --check: 1 examined, 0 differing, 0 refused\\n"\n' > "$bin/avra"
+chmod 755 "$bin/avra"
+run_hook "$d" "$bin"
+{ [ "$status" = 1 ] && printf '%s' "$err" | grep -q "avra on PATH"; } ||
+    fail "an unstamped PATH avra must be refused, gave $status: $err"
+
+# 8. PATH avra that does not answer `fmt --check --staged` is refused even when stamped trusted.
+d=$(fixture hash222)
+bin=$(scratch_under "$scratch")
+printf '#!/bin/sh\necho "unknown flag --staged" >&2\nexit 2\n' > "$bin/avra"
+chmod 755 "$bin/avra"
+printf 'hash222 edited 2\n' > "$bin/.avra-built-from"
+run_hook "$d" "$bin"
+{ [ "$status" = 1 ] && printf '%s' "$err" | grep -q "does not answer"; } ||
+    fail "a PATH avra that cannot answer fmt --check --staged must be refused, gave $status: $err"
+
+# 9. USE -x: a non-executable build/avra is not a compiler, even with a trusted stamp.
+d=$(fixture hash000)
+mkdir -p "$d/build"
+printf '#!/bin/sh\nexit 0\n' > "$d/build/avra"
+chmod 644 "$d/build/avra"
+printf 'hash000 edited 2\n' > "$d/build/.avra-built-from"
 run_hook "$d"
-{ [ "$status" = 2 ] && printf '%s' "$err" | grep -q 'nothing was held'; } ||
-    fail "16. staged Avra with no avra3 must be refused, gave $status: $err"
+[ "$status" = 1 ] || fail "a non-executable build/avra must not be used, gave $status: $err"
 
-avra3_at "$d/$built/avra3"
-for left in tools/laws/witnesses/x tools/program-refusals/x packages/avra2/src packages/cli/src packages/std-avrac/src packages/std-build/src packages/std-program/src; do
-    mkdir -p "$d/$left"
-    staged "$d" "$left/b.av" 'BROKEN  BROKEN'
+# 10. THE FIX REPLACES IT: tools/work compiler places a trusted compiler, the hook accepts it.
+d=$(fixture hash222 '#!/bin/sh
+case "$1" in
+    compiler)
+        mkdir -p build
+        printf "#!/bin/sh\nprintf \\"fmt --check: 1 examined, 0 differing, 0 refused\\\\n\\"\n" > build/avra
+        chmod 755 build/avra
+        printf "hash222 edited 2\n" > build/.avra-built-from
+        ;;
+    compiler-hash) echo hash222 ;;
+esac
+')
+compiler_at "$d" 'hash000 edited 2'
+run_hook "$d"
+[ "$status" = 0 ] || fail "tools/work placing a trusted compiler must let the commit pass, gave $status: $err"
+
+# 11. THE MAIN CHECKOUT'S COMPILER: a linked worktree with no compiler of its own uses main's.
+main=$(fixture hash000)
+lane="$main-lane"
+(cd "$main" && git worktree add -q -b lane "$lane" HEAD)
+main_second=$(cat "$main/.second")
+compiler_at "$main" "hash000 $main_second 1"
+printf 'let x = 1\n' > "$lane/a.av"
+(cd "$lane" && git add a.av)
+run_hook "$lane"
+[ "$status" = 0 ] || fail "a linked worktree must use the main checkout's trusted compiler, gave $status: $err"
+
+# 12. AN avra3-JUDGED PACKAGE (manifest `[test] by = "avra3"`) is skipped by the old fmt, with a note;
+#     no compiler is needed where nothing remains for the old fmt.
+d=$(fixture hash000)
+mkdir -p "$d/packages/std-net/src"
+printf '[test]\nby = "avra3"\n' > "$d/packages/std-net/avra.toml"
+printf 'inline fn probe() -> int { 1 }\n' > "$d/packages/std-net/src/inline_probe.av"
+(cd "$d" && git add packages/std-net/avra.toml packages/std-net/src/inline_probe.av && git reset -q -- a.av)
+run_hook "$d"
+{ [ "$status" = 0 ] && printf '%s' "$err" | grep -q 'packages/std-net/src/inline_probe.av: judged by avra3, not checked by the old fmt until avra-35ol.30'; } ||
+    fail "an avra3-judged staged .av must skip the old fmt with its note, gave $status: $err"
+
+# 13. A MIXED COMMIT: the avra3-judged file is not handed to the old fmt, while the old-package file is
+#     checked (and refused) through its hidden staging seat.
+d=$(fixture hash000)
+mkdir -p "$d/packages/std-net/src"
+printf '[test]\nby = "avra3"\n' > "$d/packages/std-net/avra.toml"
+printf 'inline fn probe() -> int { 1 }\n' > "$d/packages/std-net/src/inline_probe.av"
+(cd "$d" && git add packages/std-net/avra.toml packages/std-net/src/inline_probe.av)
+mkdir -p "$d/build"
+cat > "$d/build/avra" <<'EOF'
+#!/bin/sh
+found=
+for a in "$@"; do
+    case "$a" in *inline_probe*) echo "old fmt saw the skipped file $a" >&2; exit 2 ;; esac
+    case "$a" in *a.av) found=1 ;; esac
 done
+[ -n "$found" ] || { echo "old fmt did not see a.av: $*" >&2; exit 2; }
+echo 'fmt --check: 1 examined, 1 differing, 0 refused'
+echo 'a.av: not canonical' >&2
+exit 1
+EOF
+chmod 755 "$d/build/avra"
+judge=$d/build/avra
+printf 'hash000 edited 2\n' > "$d/build/.avra-built-from"
 run_hook "$d"
-[ "$status" = 0 ] || fail "17. a law's case and the old compiler's packages are left as they are, gave $status: $err"
+{ [ "$status" = 1 ] && printf '%s' "$err" | grep -q 'packages/std-net/src/inline_probe.av: judged by avra3, not checked by the old fmt until avra-35ol.30'; } ||
+    fail "a mixed commit must skip the avra3 file and refuse the old-package file, gave $status: $err"
 
-staged "$d" packages/new/src/a.av 'let  x = 1'
+# 14. A CASE OF THE LAWS is broken on purpose: it is not formatted, and a.av beside it still is.
+d=$(fixture hash000)
+mkdir -p "$d/tools/laws/witnesses/x" "$d/build"
+printf 'fn (\n' > "$d/tools/laws/witnesses/x/inline_probe.av"
+(cd "$d" && git add tools/laws/witnesses/x/inline_probe.av)
+cp "$judge" "$d/build/avra"
+printf 'hash000 edited 2\n' > "$d/build/.avra-built-from"
 run_hook "$d"
-{ [ "$status" = 1 ] && printf '%s' "$err" | grep -q 'fmt --write packages/new/src/a.av$'; } ||
-    fail "18. a ragged file beside those left must be refused, and it alone, gave $status: $err"
+{ [ "$status" = 1 ] && printf '%s' "$err" | grep -q 'inline_probe.av: a case of the laws, not formatted'; } ||
+    fail "a case of the laws must not be formatted, and the file beside it must, gave $status: $err"
 
-echo "hooks_pre_commit_check: contract pinned — 18 fixtures"
+echo "hooks_pre_commit_check: contract pinned — 14 fixtures"

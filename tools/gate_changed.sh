@@ -14,7 +14,7 @@
 #
 # With the tree's OWN compiler (${AVRA:-build/avra}), it runs, cheapest first, so a
 # bounded run answers the quick checks before the long ones:
-#   - `avra3 fmt --check` on the changed `.av`, by the rule the pre-commit hook asks (tools/lib/avra3_fmt.sh)
+#   - `fmt --check` on the changed `.av` — the pre-commit hook's own check
 #   - `check <pkg> --baseline tools/idioms.baseline` on each affected package
 #   - the keepers (`make keepers`, the keeper registry — the wasm target's
 #     proof among them)
@@ -111,7 +111,7 @@ if [ -z "$files" ] && [ -z "$packages" ]; then
     echo "gate_changed: nothing changed — no .av, no affected package"
     exit 0
 fi
-[ -z "$files" ] || sh "$(dirname "$0")/lib/avra3_fmt.sh" $files || { echo "gate_changed: a changed .av is not as avra3 fmt prints it" >&2; exit 1; }
+[ -z "$files" ] || "$avra" fmt --check $files
 for p in $packages; do
     [ -d "packages/$p/src" ] || continue
     "$avra" check "packages/$p" --baseline tools/idioms.baseline \

@@ -43,9 +43,8 @@ fn selected(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let tree = cx.file.meant.tree
     let views = arms.map((a) -> AvraSel_arm { tree: tree, at: a })
     let others = [v.body()!.at for v in views if v.otherwise() != null || v.always() != null]
-    let waits = [j for j, v in views if v.otherwise() == null && v.always() == null].filter_map(
-        (j) -> cx.waiting(e, views[j], j),
-    )
+    let waits = [j for j, v in views if v.otherwise() == null && v.always() == null]
+        .filter_map((j) -> cx.waiting(e, views[j], j))
     if waits.length + others.length != arms.length { return null }
     let l = cx.answered_in(e)
     let answer = if l is .Void { null } else { cx.minted(l, (r) -> Ins.Alloca(r)) }
@@ -187,16 +186,14 @@ impl AvraLowering {
         }
         let w = s.waits[j]
         let mine = self.word(j)
-        let in_pass = self.minted(
-            Layout.Truth,
-            (r) -> Ins.Bin(r, if first { Operation.Ge } else { Operation.Lt }, mine, start),
-        )
+        let in_pass = self
+            .minted(
+                Layout.Truth,
+                (r) -> Ins.Bin(r, if first { Operation.Ge } else { Operation.Lt }, mine, start),
+            )
         let here = self.chosen(Layout.Truth, in_pass, (x) -> x.arm_ready(w), (x) -> x.truth(false))
-        self.void_region(
-            here,
-            (x) -> x.arm_taken(s, w),
-            (x) -> x.scanned_fair_pass(s, start, j + 1, first),
-        )
+        self
+            .void_region(here, (x) -> x.arm_taken(s, w), (x) -> x.scanned_fair_pass(s, start, j + 1, first))
     }
 
     /// THE SCAN, from arm `j` down: the first ready arm taken; past the last, nothing was.
@@ -206,11 +203,8 @@ impl AvraLowering {
             return
         }
         let w = s.waits[j]
-        self.void_region(
-            self.arm_ready(w),
-            (x) -> x.arm_taken(s, w),
-            (x) -> x.scanned_from(s, j + 1),
-        )
+        self
+            .void_region(self.arm_ready(w), (x) -> x.arm_taken(s, w), (x) -> x.scanned_from(s, j + 1))
     }
 
     /// Whether the arm `w` may be taken: it is live, and what it waits on is ready.
@@ -244,24 +238,25 @@ impl AvraLowering {
         self.ins.push(Ins.Store(pick, self.word(0 - 1)))
         let least = self.cell_of(Layout.Word, self.word(0))
         let el? = avra_layout(w.ty.args().first() ?? w.ty, self.laying) else { return self.truth(false) }
-        self.counted(
-            self.word(0),
-            self.elements_in(w.head, el),
-            (cx, at, _end) -> {
-                let member = cx.element_within(w.node, w.head, at, el, unwaitable(w.ty)) ?? cx.word(
-                    0,
-                )
-                let since = cx.row_called("avra_task_since", [member], Layout.Word)!
-                let seen = cx.minted(Layout.Word, (r) -> Ins.Load(r, least))
-                cx.void_when(
-                    cx.earlier(since, seen),
-                    (inner) -> {
-                        inner.ins.push(Ins.Store(least, since))
-                        inner.ins.push(Ins.Store(pick, at))
-                    },
-                )
-            },
-        )
+        self
+            .counted(
+                self.word(0),
+                self.elements_in(w.head, el),
+                (cx, at, _end) -> {
+                    let member = cx.element_within(w.node, w.head, at, el, unwaitable(w.ty)) ?? cx
+                        .word(0)
+                    let since = cx.row_called("avra_task_since", [member], Layout.Word)!
+                    let seen = cx.minted(Layout.Word, (r) -> Ins.Load(r, least))
+                    cx
+                        .void_when(
+                            cx.earlier(since, seen),
+                            (inner) -> {
+                                inner.ins.push(Ins.Store(least, since))
+                                inner.ins.push(Ins.Store(pick, at))
+                            },
+                        )
+                },
+            )
         let picked = self.minted(Layout.Word, (r) -> Ins.Load(r, pick))
         let floor = self.word(0)
         self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, picked, floor))
@@ -269,21 +264,24 @@ impl AvraLowering {
 
     /// Whether the stamp `since` is an answer's, and before `least`, the least seen so far — zero where none is.
     fn earlier(since: Reg, least: Reg) -> Reg {
-        self.chosen(
-            Layout.Truth,
-            self.nonzero(since),
-            (x) -> {
-                let none = x.word(0)
-                let first = x.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, least, none))
-                x.chosen(
-                    Layout.Truth,
-                    first,
-                    (y) -> y.truth(true),
-                    (y) -> y.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Lt, since, least)),
-                )
-            },
-            (x) -> x.truth(false),
-        )
+        self
+            .chosen(
+                Layout.Truth,
+                self.nonzero(since),
+                (x) -> {
+                    let none = x.word(0)
+                    let first = x.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, least, none))
+                    x
+                        .chosen(
+                            Layout.Truth,
+                            first,
+                            (y) -> y.truth(true),
+                            (y) -> y
+                                .minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Lt, since, least)),
+                        )
+                },
+                (x) -> x.truth(false),
+            )
     }
 
     /// The verb `name` of the supply `w` reads, called with `xs`: a supply's verbs are values on its record.
@@ -303,10 +301,8 @@ impl AvraLowering {
                 let member = self.element_within(w.node, w.head, at, el, unwaitable(w.ty))
                 self.bound_to(w.index, at)
                 if member != null {
-                    self.bound_to(
-                        w.bound,
-                        self.awaited(w.node, member!, self.binder_layout(w.bound)),
-                    )
+                    self
+                        .bound_to(w.bound, self.awaited(w.node, member!, self.binder_layout(w.bound)))
                 }
             },
             .Source -> {
@@ -360,56 +356,48 @@ impl AvraLowering {
         let place = self.word(w.at)
         match w.kind {
             .Task -> {
-                let _ = self.row_called(
-                    "avra_wait_task",
-                    [w.head, place, self.word(0)],
-                    Layout.Void,
-                )
+                let _ = self
+                    .row_called("avra_wait_task", [w.head, place, self.word(0)], Layout.Void)
             },
             .Source or .Ended -> { let _ = self.supplied(w, ARM, [place], Layout.Void) },
             .Timer -> {
-                let _ = self.row_called(
-                    "avra_wait_until",
-                    [w.head, place, self.word(0)],
-                    Layout.Void,
-                )
+                let _ = self
+                    .row_called("avra_wait_until", [w.head, place, self.word(0)], Layout.Void)
             },
             .Tasks -> {
                 let el? = avra_layout(w.ty.args().first() ?? w.ty, self.laying) else { return }
-                self.counted(
-                    self.word(0),
-                    self.elements_in(w.head, el),
-                    (cx, at, _end) -> {
-                        let member = cx.element_within(w.node, w.head, at, el, unwaitable(w.ty)) ?? cx
-                            .word(0)
-                        let done = cx.row_called("avra_task_done", [member], Layout.Word)!
-                        let zero = cx.word(0)
-                        let runs = cx.minted(
-                            Layout.Truth,
-                            (r) -> Ins.Bin(r, Operation.Eq, done, zero),
-                        )
-                        cx.void_when(
-                            runs,
-                            (inner) -> {
-                                let _ = inner.row_called(
-                                    "avra_wait_task",
-                                    [member, place, at],
-                                    Layout.Void,
+                self
+                    .counted(
+                        self.word(0),
+                        self.elements_in(w.head, el),
+                        (cx, at, _end) -> {
+                            let member = cx.element_within(w.node, w.head, at, el, unwaitable(w.ty)) ?? cx
+                                .word(0)
+                            let done = cx.row_called("avra_task_done", [member], Layout.Word)!
+                            let zero = cx.word(0)
+                            let runs = cx
+                                .minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, done, zero))
+                            cx
+                                .void_when(
+                                    runs,
+                                    (inner) -> {
+                                        let _ = inner
+                                            .row_called("avra_wait_task", [member, place, at], Layout.Void)
+                                    },
                                 )
-                            },
-                        )
-                    },
-                )
+                        },
+                    )
             },
         }
     }
 
     /// The body `body` run as the `select`'s answer, the name `bound` standing to its end, and the loop left.
     fn left(s: Scanning, body: int, bound: int? = null) {
-        let v = self.names_held(
-            [d! for d in [bound] if d != null],
-            (cx) -> cx.arm(SyntaxLowered.Nodes([body]), s.l, s.t),
-        ) ?? self.zero(s.l)
+        let v = self
+            .names_held(
+                [d! for d in [bound] if d != null],
+                (cx) -> cx.arm(SyntaxLowered.Nodes([body]), s.l, s.t),
+            ) ?? self.zero(s.l)
         if s.answer != null && !(s.l is .Void) { self.ins.push(Ins.Store(s.answer!, v)) }
         self.ins.push(Ins.LoopJump(0, false))
     }

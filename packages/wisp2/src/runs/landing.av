@@ -71,9 +71,9 @@ export const LANDING_EDITS: List<WispEdit> = [
     WispEdit.NewTest,
 ]
 
-/// How many times each compiler builds where no source changed, the best taken: the first after an edit undone is warm only for the
-/// one that built it, and what the kernel runs for such a build is as much as the build's own, and twice that in another.
-const UNCHANGED_TURNS: int = 3
+/// How many times each compiler builds after nothing changed, the best taken: the first after an edit undone is warm only
+/// for the one that built it.
+const NOTHING_TURNS: int = 3
 
 /// How many readings of each side the clock of an edit past its limit is judged by: an even many, so that each side builds first as
 /// often as the other, and what going second costs is in the middle of both.
@@ -246,13 +246,14 @@ impl WispLanding {
             } else {
                 step(
                     "the after laid, with what the pool holds of ${named.after.short()}",
-                    () -> self.pooled(
-                        tree,
-                        named.after,
-                        joined_path(at, "after"),
-                        env,
-                        if named.waits { PUT_WITHIN } else { ms(0) },
-                    ),
+                    () -> self
+                        .pooled(
+                            tree,
+                            named.after,
+                            joined_path(at, "after"),
+                            env,
+                            if named.waits { PUT_WITHIN } else { ms(0) },
+                        ),
                 )?
             }
             if before != null && after != null {
@@ -463,8 +464,8 @@ type WispLandingRun = {
 }
 
 impl WispLandingSide {
-    /// It in a folder beside its own, where nothing was built, over its own store: the `nth` such one.
-    fn near(nth: int) -> WispLandingSide { self with { at: "${self.at}.near${nth}" } }
+    /// It in the folder beside its own, where nothing was built, over its own store: the `next` such one, or the first.
+    fn near(next: bool = false) -> WispLandingSide { self with { at: "${self.at}.near${if next { "2" } else { "" }}" } }
 
     /// It in a folder no build that is read stands in, over its own store.
     fn aside() -> WispLandingSide { self with { at: "${self.at}.aside" } }
@@ -553,17 +554,16 @@ impl WispLandingRun {
         .Ok(self with { unread: unread.filter((f) -> !tests.contains(f)) })
     }
 
-    /// The builds after `edit` by both sides, and their rows judged at once: where no source changed, the best of a few; after a
+    /// The builds after `edit` by both sides, and their rows judged at once: after nothing, the quickest of a few; after a
     /// change, one of each. A count past its limit is refused as it is. A clock past its own is no verdict of one sample, so
     /// where no line of `costs` lets it past, both are read `READINGS` times, each the first as often as the other, and the middle
     /// one of each side is judged by the clock.
     fn edited(edit: WispEdit, costs: List<WispCost> = []) -> Result<WispRowsMade, string> {
-        if edit == .Nothing || edit == .NewFolder {
-            let turns = [b for n in 0..UNCHANGED_TURNS for b in self.both(edit, nth: n + 1)?]
-            let built = if edit == .Nothing { best_of(turns) } else { first_worked(turns) }
-            return .Ok(judged_at_once(built, costs))
+        if edit == .Nothing {
+            let turns = [b for _t in 0..NOTHING_TURNS for b in self.both(edit)?]
+            return .Ok(judged_at_once(best_of(turns), costs))
         }
-        if edit == .NewTest { return self.once_each(edit, costs) }
+        if edit.is_once() { return self.once_each(edit, costs) }
         if edit == .Wide { return self.widened(costs) }
         let place? = LANDING_PLACES.find(it.edit == edit) else { fail "${edit.word()}: no place in the compiler's tree is edited" }
         let stood = self.before.text(place.file)?
@@ -588,16 +588,16 @@ impl WispLandingRun {
         )
     }
 
-    /// The builds after `edit` by both sides, and their rows, where nothing is built twice: a test never built before. Where a clock is
-    /// past its limit the next one is built, the after first.
+    /// The builds after `edit` by both sides, and their rows, where nothing is built twice: a test never built before, or the tree in
+    /// a new folder. Where a clock is past its limit the next of its kind is built, the after first.
     fn once_each(edit: WispEdit, costs: List<WispCost>) -> Result<WispRowsMade, string> {
         self.read_again(
             edit,
             costs,
             self.both(edit)?,
             () -> {
-                let after = self.by(.After, edit, false, nth: 2)?
-                .Ok([self.by(.Before, edit, false, nth: 2)?, after])
+                let after = self.by(.After, edit, false, next: true)?
+                .Ok([self.by(.Before, edit, false, next: true)?, after])
             },
         )
     }
@@ -650,20 +650,17 @@ impl WispLandingRun {
         .Ok(true)
     }
 
-    /// The trees built by the before, then by the after, or the other way round where `turned`, once `edit` was made or `undone`, or
-    /// for the `nth` time where it makes none: the before's is told first either way. A before that builds none is told and
+    /// The trees built by the before, then by the after, or the other way round where `turned`, once `edit` was made or `undone`: the
+    /// before's is told first either way. A before that builds none is told and
     /// leaves the after's with nothing beside it; an after that builds none ends the table.
-    fn both(edit: WispEdit, undone: bool = false, turned: bool = false, nth: int = 1) -> Result<
+    fn both(edit: WispEdit, undone: bool = false, turned: bool = false) -> Result<
         List<WispLanded>,
         string,
     > {
-        let ahead = if turned { [self.by(.After, edit, undone, nth)?] } else { [] }
-        let before = self.by(.Before, edit, undone, nth) catch why -> self.unbuilt(
-            edit,
-            undone,
-            first_refusal(why),
-        )
-        .Ok([before, ahead.first() ?? self.by(.After, edit, undone, nth)?])
+        let ahead = if turned { [self.by(.After, edit, undone)?] } else { [] }
+        let before = self.by(.Before, edit, undone) catch why -> self
+            .unbuilt(edit, undone, first_refusal(why))
+        .Ok([before, ahead.first() ?? self.by(.After, edit, undone)?])
     }
 
     /// That the before built nothing after `edit`, since it `refused`; its store is left at rest before the after builds.
@@ -677,21 +674,24 @@ impl WispLandingRun {
     }
 
     /// The compiler's tree built by `side`'s compiler over its store copy, linked whole, after `edit` was made or
-    /// `undone`; for a new test, the test; the `nth` of its kind, a test or a folder. What it took, and what its store took to rest, is
-    /// said at once.
-    fn by(side: WispSide, edit: WispEdit, undone: bool, nth: int = 1) -> Result<WispLanded, string> {
+    /// `undone`; for a new test, the test: the next one, or the next folder, where `next`. What it took, and what its store took to
+    /// rest, is said at once.
+    fn by(side: WispSide, edit: WispEdit, undone: bool, next: bool = false) -> Result<
+        WispLanded,
+        string,
+    > {
         if side == .Before && edit == .NewTest && !self.unread.is_empty() { fail "it cannot read ${self.unread.join(", ")}, which the tree cannot go without, and so asks less there than the after" }
         let own = match side { .Before -> self.before, .After -> self.after }
-        let over = if edit == .NewFolder { own.near(nth) } else { own }
+        let over = if edit == .NewFolder { own.near(next) } else { own }
         if edit == .NewFolder { step("the tree copied for the ${side.word()}", () -> sources_copied(own.at, over.at))? }
         let package = joined_path(
             over.at,
             if edit == .NewTest { NEW_TEST_PACKAGE } else { "packages/avra3" },
         )
         let counting = "${over.store}.count"
-        let words = if edit == .NewTest { [joined_path(over.at, if nth > 1 { NEXT_TEST } else { NEW_TEST }), "--time"] } else { [package, WHOLE, "--time"] }
+        let words = if edit == .NewTest { [joined_path(over.at, if next { NEXT_TEST } else { NEW_TEST }), "--time"] } else { [package, WHOLE, "--time"] }
         if edit == .NewTest {
-            if self.afresh && nth == 1 { println("  ${step("the disk", () -> .Ok(disk_let_go()))?}") }
+            if self.afresh && !next { println("  ${step("the disk", () -> .Ok(disk_let_go()))?}") }
             let read = step("the store of the ${side.word()} read whole", () -> over.read_whole())?
             println("  the store of the ${side.word()} is read first: ${megabytes(read)}")
         }
@@ -780,15 +780,8 @@ fn emptied_at(tree: WispPath) -> Result<WispPath, string> {
 /// Where the sources of the commit called `before` stand in `tree`; nowhere where they do not.
 fn sources_before(tree: WispPath, before: string) -> WispPath { joined_path(tree, (WispCommit.standing(tree, before) catch { return "" }).dir()) }
 
-/// The quickest build of each side, with what was counted of the one that ran least: neither tells which the other is.
-fn best_of(all: List<WispLanded>) -> List<WispLanded> { each_side(all, (took) -> took[0] with { counted: least_ran(took) }) }
-
-/// As `best_of`, with the work each side's first turn did: that one finds nothing of another folder in its store, and the next do, so
-/// what two turns worked out is not to be set beside one another.
-fn first_worked(all: List<WispLanded>) -> List<WispLanded> { [b with { done: all.find(it.side == b.side)?.done } for b in best_of(all)] }
-
-/// What was counted of the build in `of` that ran least; none where nothing was.
-fn least_ran(of: List<WispLanded>) -> WispCounted? { [b.counted! for b in of if b.counted != null].sorted_by_key((c) -> c.ran).first() }
+/// The quickest build of each side.
+fn best_of(all: List<WispLanded>) -> List<WispLanded> { each_side(all, (took) -> took[0]) }
 
 /// The middle build of each side by what it took, the slower of the two in the middle of an even many.
 fn middle_of(all: List<WispLanded>) -> List<WispLanded> { each_side(all, (took) -> took[took.length / 2]) }

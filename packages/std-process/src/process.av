@@ -17,6 +17,7 @@ use @std.time.{Duration, host_ms, now_ns, secs}
 use @std.errors.{Error, ErrorInfo, info}
 use @std.text.{nul_at}
 use @std.io.{env}
+use @std.process.spent.{POOL_SLOT, memory_pool}
 use @std.task.{Sig, sig_kind}
 
 // THIS PACKAGE'S OWN C (src/c/std_process.c) — the spawn table, the
@@ -393,9 +394,8 @@ export fn tool_from_env(var: string, default: string) -> Result<Tool, ProcessErr
 /// same split as @std/io's environment predicate.
 fn which(name: string, path: string) -> string {
     if name.contains("/") { return if avra_proc_executable(name) == 0 { name } else { "" } }
-    let hit: string? = [candidate(d, name) for d in path.split(":") if d.starts_with("/")].find(
-        avra_proc_executable(it) == 0,
-    )
+    let hit: string? = [candidate(d, name) for d in path.split(":") if d.starts_with("/")]
+        .find(avra_proc_executable(it) == 0)
     hit ?? ""
 }
 
@@ -438,37 +438,40 @@ fn terminator_of(name: string) -> string? {
 /// stripped), HOME, TMPDIR and TERM when set, `LANG=C`, `LC_ALL=C`,
 /// `NO_COLOR=1` so parsed output is stable.
 export fn minimal() -> Env {
-    Env.Only(
-        present(["HOME", "TMPDIR", "TERM"]).concat(
-            [
-                pair("PATH", search_path()),
-                pair("LANG", "C"),
-                pair("LC_ALL", "C"),
-                pair("NO_COLOR", "1"),
-            ],
-        ),
-    )
+    Env
+        .Only(
+            present(["HOME", "TMPDIR", "TERM"])
+                .concat(
+                    [
+                        pair("PATH", search_path()),
+                        pair("LANG", "C"),
+                        pair("LC_ALL", "C"),
+                        pair("NO_COLOR", "1"),
+                    ],
+                ),
+        )
 }
 
 /// The developer's base: `minimal` plus the homes, proxies and agents a
 /// toolchain reaches for.
 export fn developer() -> Env {
-    minimal().passing(
-        [
-            "USER",
-            "LOGNAME",
-            "SHELL",
-            "SSH_AUTH_SOCK",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "NO_PROXY",
-            "CARGO_HOME",
-            "RUSTUP_HOME",
-            "GOPATH",
-            "XDG_CONFIG_HOME",
-            "XDG_CACHE_HOME",
-        ],
-    )
+    minimal()
+        .passing(
+            [
+                "USER",
+                "LOGNAME",
+                "SHELL",
+                "SSH_AUTH_SOCK",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+                "GOPATH",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+            ],
+        )
 }
 
 /// The invoker's whole environment, as it stands.
@@ -1179,9 +1182,8 @@ fn launched(c: Command, upstream: int) -> Result<Stage, ProcessError> {
 /// command is never spawned missing a word it was given — past the host's count of words a stage holds, the launch is
 /// refused, never run on the words that fit.
 fn staged_all(token: int, c: Command) -> ProcessError? {
-    let answers = [avra_proc_word(token, w) for w in c.args].concat(
-        [avra_proc_var(token, v) for v in c.env.words()],
-    )
+    let answers = [avra_proc_word(token, w) for w in c.args]
+        .concat([avra_proc_var(token, v) for v in c.env.words()])
     let refused? = answers.find(it < 0) else { return null }
     ProcessError.Host(0 - refused, "staging a child's words")
 }
@@ -1457,11 +1459,8 @@ fn capped(s: Stage) -> bool {
 /// The bound a stage broke, as the error a driver fails with.
 fn broken(c: Command, s: Stage) -> ProcessError {
     if s.timed { return ProcessError.TimedOut(timeout_ms(c.timeout), gathered(s)) }
-    ProcessError.TooMuch(
-        if s.out.over(s.cap) { Stream.Stdout } else { Stream.Stderr },
-        c.max_capture,
-        gathered(s),
-    )
+    ProcessError
+        .TooMuch(if s.out.over(s.cap) { Stream.Stdout } else { Stream.Stderr }, c.max_capture, gathered(s))
 }
 
 /// A stage's death by SIGPIPE — as a signal, or as the shell's
@@ -1642,15 +1641,10 @@ export fn parallel(cs: List<Command>, limit: int, idle: fn() = () -> {}) -> Resu
     [o! for o in outs]
 }
 
-extern fn avra_proc_memory_slots() -> int
-
 /// How many processes the machine's memory pool holds at once, by the pool's own rule: its slots,
 /// each the allowance a process takes before it asks the pool for more. One where the pool is
 /// turned off, so a loop sized to it never runs unbounded.
-export fn memory_slots() -> int {
-    let slots = avra_proc_memory_slots()
-    if slots < 1 { 1 } else { slots }
-}
+export fn memory_slots() -> int { (memory_pool() ?? POOL_SLOT) / POOL_SLOT }
 
 /// The commands run as many at a time as the machine's memory pool holds, their outcomes in the
 /// list's order, so what a loop of them prints never depends on which one finished first.

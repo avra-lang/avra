@@ -2,14 +2,14 @@
 # start.sh: what a cloud machine runs, from a bare Ubuntu 24.04 with a clone alone, to this tree's own compiler: from the
 # newest pack it descends from (packed.sh), else from a seed of avra3, whose compiler builds itself to the same file. Run it
 # at the clone's root, as root or where sudo asks nothing; the script itself may stand elsewhere. AVRA_PACKS=none takes no pack.
-#   bash bootstrap/linux/start.sh [seed.tar.gz] [suites]
+#   bash bootstrap/linux/start.sh [seed] [suites]
 set -eu; export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 SEED=${1:-}; T0=$(date +%s); say() { echo "[$(($(date +%s) - T0))] $*"; }
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -E "$@"; fi; }
 
 # 1. LLVM 22, clang, its headers and lld's of one version, by apt.llvm.org where no source here offers them; git, curl, a time
 # that says a peak. All are asked for where any is missing: a machine may have clang and not lld's headers.
-WANTED="clang-22 llvm-22-dev lld-22 liblld-22-dev libclang-rt-22-dev libzstd-dev zlib1g-dev zstd openssl curl g++ git time"
+WANTED="clang-22 llvm-22-dev lld-22 liblld-22-dev libclang-rt-22-dev libzstd-dev zlib1g-dev zstd xz-utils openssl curl g++ git time"
 stands() { [ "$(dpkg-query -W -f '${db:Status-Status}' "$1" 2> /dev/null)" = installed ]; }
 offered() { apt-cache policy liblld-22-dev | grep "Candidate: 1:22" > /dev/null; }
 installed() { as_root apt-get install -y -qq --no-install-recommends "$@" > /dev/null; }
@@ -31,14 +31,12 @@ say "$(uname -m), $(nproc) cores, $(free -m | awk '/^Mem/ {print $2}') MB, $(. /
 . "$(dirname "$0")/env.sh"
 
 # 3. A compiler to begin with: a pack's, else the seed's text made one, and by it the tree's own: build/avra3
-timed() { local w=$1; shift; local e=0; /usr/bin/time -f "%e s wall, %U user, %M KB" -o build/cloud/tm "$@" > build/cloud/said 2>&1 || e=$?; say "$w: status $e, $(tail -1 build/cloud/tm)"; [ $e = 0 ] || { tail -40 build/cloud/said | cut -c1-240; for f in c3 link3 compiler3; do [ ! -s build/conjure/$f.log ] || { echo "== $f.log"; tail -15 build/conjure/$f.log | cut -c1-300; }; done; echo FAILED; exit 1; }; }
+timed() { local w=$1; shift; local e=0; /usr/bin/time -f "%e s wall, %U user, %M KB" -o build/cloud/tm "$@" > build/cloud/said 2>&1 || e=$?; say "$w: status $e, $(tail -1 build/cloud/tm)"; [ $e = 0 ] || { tail -40 build/cloud/said | cut -c1-240; for f in c link compiler; do [ ! -s build/conjure/$f.log ] || { echo "== $f.log"; tail -15 build/conjure/$f.log | cut -c1-300; }; done; echo FAILED; exit 1; }; }
 . "$(dirname "$0")/packed.sh"
 mkdir -p build/cloud
 from=seed
 if [ "$PACKS" != none ] && packed build/avra3; then from=pack
 else
-  # the tree's seed holds the old compiler too, which this start has no use for: without it, avra3 alone is made
-  if [ -z "$SEED" ]; then SEED=$PWD/build/avra3-seed.tar.gz; k=$(mktemp -d); tar -xzf bootstrap/seed.tar.gz -C "$k" avra3; tar -czf "$SEED" -C "$k" avra3; rm -rf "$k"; fi
   AVRA_SEED=$SEED timed "one, by the seed" ./conjure; grep -a "✓\|✗\|ready" build/cloud/said || true
 fi
 

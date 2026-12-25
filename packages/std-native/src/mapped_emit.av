@@ -174,15 +174,7 @@ impl Emit {
     }
 
     /// Each chunk from the key's own on, asked for the key until one that none was pushed past, which leads to `none`.
-    fn chunks_walked(
-        f: ptr,
-        index: ptr,
-        chunks: ptr,
-        cells: ptr,
-        key: ptr,
-        hashed: HashedKey,
-        none: ptr,
-    ) {
+    fn chunks_walked(f: ptr, index: ptr, chunks: ptr, cells: ptr, key: ptr, hashed: HashedKey, none: ptr) {
         let from = avra_llvm_get_insert_block(self.b)
         let mask = avra_llvm_build_sub(self.b, chunks, self.word(1), "mask")
         let home = avra_llvm_build_and(self.b, hashed.low, mask, "home")
@@ -190,10 +182,8 @@ impl Emit {
         let chunk = self.at_new(f, "chunk")
         let c = avra_llvm_build_phi(self.b, avra_llvm_int64_type(self.lc), "c")
         let steps = avra_llvm_build_phi(self.b, avra_llvm_int64_type(self.lc), "steps")
-        let line = self.octet_at(
-            index,
-            avra_llvm_build_mul(self.b, c, self.word(CHUNK_OCTETS), "octets"),
-        )
+        let line = self
+            .octet_at(index, avra_llvm_build_mul(self.b, c, self.word(CHUNK_OCTETS), "octets"))
         let held = self.loaded_word(line)
         let first = self.lanes_alike(held, tags, CHUNK_TAGS)
         let lane = self.block(f, "lane")
@@ -209,18 +199,15 @@ impl Emit {
         self.parted(self.compared(INT_EQ, left, self.word(0)), past, look)
         avra_llvm_position_at_end(self.b, look)
         let rest = self.one_less(left)
-        let entry = self.loaded_word(
-            self.octet_at(self.octet_at(line, self.word(CHUNK_WORDS)), self.lane_octets(left)),
-        )
+        let entry = self
+            .loaded_word(self.octet_at(self.octet_at(line, self.word(CHUNK_WORDS)), self.lane_octets(left)))
         let slot = self.masked(entry, 4294967295)
-        self.parted(
-            self.both(
-                self.compared(INT_EQ, self.shifted(entry, 32), hashed.low),
-                self.compared(INT_NE, slot, self.word(0)),
-            ),
-            here,
-            lane,
-        )
+        self
+            .parted(
+                self.both(self.compared(INT_EQ, self.shifted(entry, 32), hashed.low), self.compared(INT_NE, slot, self.word(0))),
+                here,
+                lane,
+            )
         avra_llvm_position_at_end(self.b, here)
         let at = avra_llvm_build_sub(self.b, slot, self.word(1), "slot")
         self.parted(self.compared(INT_EQ, self.cell_word(cells, at), key), found, lane)
@@ -238,21 +225,10 @@ impl Emit {
     }
 
     /// A small index's eight tags asked for the key at once; `none` where it is not there.
-    fn small_asked(
-        f: ptr,
-        index: ptr,
-        keys: ptr,
-        cells: ptr,
-        key: ptr,
-        hashed: HashedKey,
-        none: ptr,
-    ) {
+    fn small_asked(f: ptr, index: ptr, keys: ptr, cells: ptr, key: ptr, hashed: HashedKey, none: ptr) {
         let from = avra_llvm_get_insert_block(self.b)
-        let first = self.lanes_alike(
-            self.loaded_word(index),
-            self.each_octet(self.shifted(hashed.whole, 57)),
-            SMALL_TAGS,
-        )
+        let first = self
+            .lanes_alike(self.loaded_word(index), self.each_octet(self.shifted(hashed.whole, 57)), SMALL_TAGS)
         let many = self.loaded_word(self.list_part(keys, LIST_LENGTH))
         let lane = self.block(f, "tag")
         let look = self.block(f, "tagged")
@@ -293,25 +269,13 @@ impl Emit {
         let ask = self.block(f, "ask")
         self.unless(f, self.compared(INT_SGE, slot, self.word(0)), ask)
         let keys = self.map_list(seats[0], MAP_KEYS)
-        self.unless(
-            f,
-            self.compared(INT_SLT, slot, self.loaded_word(self.list_part(keys, LIST_LENGTH))),
-            ask,
-        )
-        self.unless(
-            f,
-            self.compared(INT_EQ, self.cell_word(self.cells_of(keys), slot), seats[1]),
-            ask,
-        )
+        self.unless(f, self.compared(INT_SLT, slot, self.loaded_word(self.list_part(keys, LIST_LENGTH))), ask)
+        self.unless(f, self.compared(INT_EQ, self.cell_word(self.cells_of(keys), slot), seats[1]), ask)
         self.unmarked(f, keys, slot, ask)
         let values = self.map_list(seats[0], MAP_VALUES)
         self.unless(f, self.owned_plain(values), ask)
         self.unmarked(f, values, slot, ask)
-        let _ = avra_llvm_build_store(
-            self.b,
-            seats[3],
-            self.cell_place(self.cells_of(values), slot),
-        )
+        let _ = avra_llvm_build_store(self.b, seats[3], self.cell_place(self.cells_of(values), slot))
         let _ = avra_llvm_build_ret_void(self.b)
         avra_llvm_position_at_end(self.b, ask)
         let _ = self.plainly_called(row, seats)
@@ -322,27 +286,16 @@ impl Emit {
     fn owned_plain(box: ptr) -> ptr {
         let narrow = avra_llvm_int32_type(self.lc)
         let part = (at: ptr, name: string) -> avra_llvm_build_load(self.b, narrow, at, name)
-        let kind = avra_llvm_build_and(
-            self.b,
-            part(self.header_part(box, HEADER_KIND), "kind"),
-            self.narrow(KIND_AND_FLAGS),
-            "kind",
-        )
-        self.both(
-            self.compared(
-                INT_EQ,
-                part(avra_llvm_runtime_byte(self.m, GUARD_ON), "guard"),
-                self.narrow(0),
-            ),
-            self.both(
-                self.compared(
-                    INT_EQ,
-                    part(self.header_part(box, HEADER_COUNT), "count"),
-                    self.narrow(1),
-                ),
-                self.compared(INT_EQ, kind, self.narrow(PLAIN_LIST)),
-            ),
-        )
+        let kind = avra_llvm_build_and(self.b, part(self.header_part(box, HEADER_KIND), "kind"), self.narrow(KIND_AND_FLAGS), "kind")
+        self
+            .both(
+                self.compared(INT_EQ, part(avra_llvm_runtime_byte(self.m, GUARD_ON), "guard"), self.narrow(0)),
+                self
+                    .both(
+                        self.compared(INT_EQ, part(self.header_part(box, HEADER_COUNT), "count"), self.narrow(1)),
+                        self.compared(INT_EQ, kind, self.narrow(PLAIN_LIST)),
+                    ),
+            )
     }
 
     /// The builder led on where cell `at` of the list `box` keeps no mark, and to `ask` where it keeps one.
@@ -414,35 +367,27 @@ impl Emit {
     /// named too, so each is asked for its key.
     fn lanes_alike(held: ptr, tags: ptr, lanes: int) -> ptr {
         let apart = avra_llvm_build_xor(self.b, held, tags, "apart")
-        self.masked(
-            avra_llvm_build_and(
-                self.b,
-                avra_llvm_build_sub(self.b, apart, self.word(EACH_OCTET), "less"),
-                avra_llvm_build_not(self.b, apart, "not"),
-                "alike",
-            ),
-            lanes,
-        )
+        self
+            .masked(
+                avra_llvm_build_and(
+                    self.b,
+                    avra_llvm_build_sub(self.b, apart, self.word(EACH_OCTET), "less"),
+                    avra_llvm_build_not(self.b, apart, "not"),
+                    "alike",
+                ),
+                lanes,
+            )
     }
 
     /// `lanes` without its lowest.
-    fn one_less(lanes: ptr) -> ptr {
-        avra_llvm_build_and(
-            self.b,
-            lanes,
-            avra_llvm_build_sub(self.b, lanes, self.word(1), "less"),
-            "rest",
-        )
-    }
+    fn one_less(lanes: ptr) -> ptr { avra_llvm_build_and(self.b, lanes, avra_llvm_build_sub(self.b, lanes, self.word(1), "less"), "rest") }
 
     /// Eight times the place of the lowest of `lanes`: how far on the word of that lane lies.
     fn lane_octets(lanes: ptr) -> ptr {
         let word = avra_llvm_int64_type(self.lc)
         let bit = avra_llvm_int1_type(self.lc)
-        let zeros = self.plainly_called(
-            self.llvm_fn(TRAILING_ZEROS, word, [word, bit]),
-            [lanes, avra_llvm_const_int(bit, 1, 0)],
-        )
+        let zeros = self
+            .plainly_called(self.llvm_fn(TRAILING_ZEROS, word, [word, bit]), [lanes, avra_llvm_const_int(bit, 1, 0)])
         self.masked(zeros, 56)
     }
 

@@ -7,8 +7,9 @@ use @std.io.{env, exists, make_dirs, renamed, write_text}
 use @std.path.{joined_path}
 use @std.process.{Command, cmd, inherited, tool_at}
 use @std.time.{secs}
-use commands.recipe.{Compiled, CompiledFile, Hole, directories_of, recipe_of}
+use commands.recipe.{Compiled, CompiledFile, Hole, directories_of, recipe_of, written_by}
 use commands.steps.{portable_tar, printed, step, told, tree_root}
+use remote.unsent.{SEED}
 use runs.unkept.{gone}
 use runs.way.{compiler, standing_compiler}
 use runs.workload.{WispPath}
@@ -26,12 +27,11 @@ impl Runnable for SeedCmd {
     }
 }
 
-/// Where the kit is laid out before it is packed, and where it stands packed.
+/// Where the kit is laid out before it is packed.
 const KIT = "build/seed-kit"
-const SEED = "bootstrap/seed.tar.gz"
 
 /// Where a seed that is only linked stands packed, and where what is made of it is kept.
-const LINKED = "build/seed-linked.tar.gz"
+const LINKED = "build/seed-linked.tar.xz"
 const LINKED_CACHE = "build/seed-linked"
 
 /// What the part is of: avra3's own program.
@@ -79,12 +79,16 @@ fn recipe_kept(tree: string, by: WispPath) -> Result<List<string>, string> {
         .Err(e) -> { fail "the compiler's answer does not read: ${e.describe().message}" },
     }
     if files.is_empty() { fail "the compiler names no C of its own, so this would be a seed with none" }
+    let llvm = told_of(files, "AVRA_LLVM_PREFIX")
     let holes = [
         Hole { path: told_of(files, "AVRA_HOT_LEAVES"), name: "hot" },
-        Hole { path: told_of(files, "AVRA_LLVM_PREFIX"), name: "llvm" },
+        Hole { path: llvm, name: "llvm" },
     ]
+    let version = printed(
+        cmd(tool_at("llvm-config", joined_path(llvm, "bin/llvm-config")), ["--version"]),
+    )?
     let at = joined_path(KIT_AVRA3, "recipe")
-    if write_text(at, recipe_of(files, tree, holes) + "\n") is .Err { fail "${at} could not be written" }
+    if write_text(at, "${written_by(version.trim())}\n${recipe_of(files, tree, holes)}\n") is .Err { fail "${at} could not be written" }
     directories_of(files, tree)
 }
 
@@ -113,7 +117,7 @@ fn c_packed(files: List<string>) -> Result<string, string> {
 
 /// The kit packed as `seed`, whole or not at all.
 fn packed(seed: WispPath) -> Result<string, string> {
-    let _ = printed(portable_tar(["czf", "${seed}.next", "-C", KIT, AVRA3])?)?
+    let _ = printed(portable_tar(["cJf", "${seed}.next", "-C", KIT, AVRA3])?)?
     match renamed("${seed}.next", seed) {
         .Ok(at) -> .Ok(at),
         .Err(_) -> .Err("${seed} could not be written"),

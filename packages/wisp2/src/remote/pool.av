@@ -79,9 +79,8 @@ const JOBS_AT_ONCE = 60
 const JOBS_LEFT_FREE = 2
 
 /// Every runner there may be, in the order they are started: the first is the one that puts by what it learned.
-export const POOL: List<RemoteName> = [RemoteName("main")].concat(
-    [RemoteName("p${i}") for i in 1..JOBS_AT_ONCE - JOBS_LEFT_FREE],
-)
+export const POOL: List<RemoteName> = [RemoteName("main")]
+    .concat([RemoteName("p${i}") for i in 1..JOBS_AT_ONCE - JOBS_LEFT_FREE])
 
 /// What is said of the runner `name` told to end: the first of the pool puts by what it learned, every other keeps nothing.
 
@@ -400,13 +399,14 @@ impl RemoteSeeker {
     /// Its turn waited for, `looking` being those that look now. One that may have none yet keeps nobody behind it.
     fn waits_in_line(looking: Cell<int>) -> Result<string, string> {
         let line = line_of(self.room)
-        line.push(
-            RemoteInLine {
-                token: self.token,
-                left: () -> self.left_for_one_more(),
-                may: () -> self.one_more(),
-            },
-        )
+        line
+            .push(
+                RemoteInLine {
+                    token: self.token,
+                    left: () -> self.left_for_one_more(),
+                    may: () -> self.one_more(),
+                },
+            )
         defer line.set(line.get().filter(it.token != self.token))
         while true {
             if self.left_for_one_more() == 0 { fail NOTHING_LEFT }
@@ -426,11 +426,8 @@ impl RemoteSeeker {
 
     /// Whether the run goes on on `runner`, which it was just given a place on, by the compiler that stands there.
     fn follows(runner: Runner) -> Result<bool, string> {
-        self.follows_by(
-            runner,
-            (r) -> r.trunk_followed(self.lane.id, self.follow),
-            () -> trunk_stands(),
-        )
+        self
+            .follows_by(runner, (r) -> r.trunk_followed(self.lane.id, self.follow), () -> trunk_stands())
     }
 
     /// Whether the run goes on on `runner`. One that `lacks` the compiler for it is given back and
@@ -513,7 +510,8 @@ impl RemoteSeeker {
                 if self.left() == 0 { NOTHING_LEFT } else { "" },
                 self.follow.refused.get(),
                 only_given_up(self.only, now_ms() - began, self.only_wait_ms),
-            ].find(!it.is_empty()) ?? ""
+            ]
+                .find(!it.is_empty()) ?? ""
             if !over.is_empty() {
                 self.unasks_beside(null)
                 fail over
@@ -657,11 +655,8 @@ impl RemoteSeeker {
     /// `name` is no longer booked by this worker: another of the lane's own may ask from it before it begins.
     fn unask(name: RemoteName) { self.taken.set(self.taken.get().filter(it != name)) }
 
-    /// Whether it builds compilers for a landing: it hears how soon each runner builds before it takes one.
-    fn by_kind() -> bool { lands_here().get() && (self.room is .Whole || self.room is .Maker) }
-
-    /// This worker's own warm runner, where it goes by one.
-    fn home() -> RemoteName? { first_home(self.only, self.lane.home(self.worker), self.lane.last(), self.by_kind()) }
+    /// Whether `name` is this worker's own warm runner.
+    fn home() -> RemoteName? { first_home(self.only, self.lane.home(self.worker), self.lane.last()) }
 
     /// When this lane was last sent to `name`, in wall seconds, where that was lately enough for the runner to hold what the
     /// lane's last round worked out, read into memory; none where it was not.
@@ -684,7 +679,7 @@ impl RemoteSeeker {
     /// next free answer is tried, all within one DIRECT_DIAL_MS round.
     fn direct() -> Result<RemoteSeat?, string> {
         let began = now_ms()
-        let home = own_home_of(self.only, self.lane.home(self.worker), self.by_kind())
+        let home = own_home_of(self.only, self.lane.home(self.worker))
         if home != null && self.may(home!) {
             let open = Runner.named(home!)?
             let status = if open.linked() { open.status_within(secs(2)) } else { null }
@@ -725,25 +720,23 @@ impl RemoteSeeker {
         mut seat: RemoteSeat? = null
         let answers: Cell<List<RemoteDial>> = Cell.new([])
         let tasks = [spawn dial_into(n, self.room, self.lane.id, answers) for n in names]
+        // a landing builds compilers on a runner of its own, so it hears which build soonest before it takes one
+        let builds = lands_here().get() && (self.room is .Whole || self.room is .Maker)
         while seat == null && now_ms() < until {
-            if self.by_kind() &&
-                answers.get().length < names.length &&
-                now_ms() - began < DIAL_WITHIN_MS {
+            if builds && answers.get().length < names.length && now_ms() - began < DIAL_WITHIN_MS {
                 sleep(ms(50))
                 continue
             }
-            let free = free_dials(answers.get().filter((d) -> !self.leaves(d.name, d.wide))).filter(
-                (n) -> !tried.contains(n) && self.may(n),
-            )
+            let free = free_dials(answers.get().filter((d) -> !self.leaves(d.name, d.wide)))
+                .filter((n) -> !tried.contains(n) && self.may(n))
             let homed = if home != null { free.filter((n) -> n == home!) } else { [] }
             let other = if home != null { free.filter((n) -> n != home!) } else { free }
             let warmed = other
                 .filter((n) -> self.sent_lately(n) != null)
                 .sorted_by_key((n) -> -(self.sent_lately(n) ?? 0))
             let heard = answers.get().map(it.name)
-            let missed = names.any(
-                (n) -> !heard.contains(n) && self.may(n) && self.sent_lately(n) != null,
-            )
+            let missed = names
+                .any((n) -> !heard.contains(n) && self.may(n) && self.sent_lately(n) != null)
             let cold_ready = now_ms() - began >= if missed { LATELY_GRACE_MS } else { COLD_GRACE_MS } ||
                 answers.get().length >= names.length
             let old = if cold_ready { other.filter((n) -> self.sent_lately(n) == null) } else { [] }
@@ -756,7 +749,8 @@ impl RemoteSeeker {
                 .concat(warmed)
                 .concat(rest)
                 .distinct()
-            for name in if self.by_kind() { swift_first(near, answers.get()) } else { near } {
+            let candidates = if builds { swift_first(near, answers.get()) } else { near }
+            for name in candidates {
                 if now_ms() >= until { break }
                 tried.push(name)
                 let placed = self.tried_seat(Runner.named(name)?)
@@ -842,9 +836,10 @@ impl RemoteSeeker {
             let status = runner.status_within(secs(2))
             let whole = runner_free(status, RemoteRoom.Whole, self.token, self.lane.id)
             if self.leaves(runner.name, whole) {
-                self.tell(
-                    "leaving ${runner.name.of} to a run beside this one that waits for a runner of its own",
-                )
+                self
+                    .tell(
+                        "leaving ${runner.name.of} to a run beside this one that waits for a runner of its own",
+                    )
                 return .Ok(null)
             }
             let why = not_placeable(status, self.room)
@@ -883,9 +878,8 @@ impl RemoteSeeker {
                         self.passes(runner.name)
                         return .Ok(null)
                     }
-                    let run = (runner.status_within(secs(2))?.lanes ?? []).find(
-                        it.lane == self.lane.id.of,
-                    )?.run ?? ""
+                    let run = (runner.status_within(secs(2))?.lanes ?? [])
+                        .find(it.lane == self.lane.id.of)?.run ?? ""
 
                     self.tell("waiting: this lane's run ${run} is running on ${runner.name.of}")
                     sleep(secs(2))
@@ -894,9 +888,10 @@ impl RemoteSeeker {
                     let since = full_since ?? now_ms()
                     full_since = since
                     if full_wait(self.room, wait_busy, self.warm(runner.name), now_ms() - since) {
-                        self.tell(
-                            "waiting for its warm runner ${runner.name.of} to free, then another is asked",
-                        )
+                        self
+                            .tell(
+                                "waiting for its warm runner ${runner.name.of} to free, then another is asked",
+                            )
                         sleep(secs(1))
                         continue
                     }
@@ -965,9 +960,13 @@ impl RemoteSeeker {
                 self.tell("${name.of} is silent past ${GONE_AFTER} s; its ref is let go")
             } else {
                 // silent still, so the next sweep asks again
-                kept.push(
-                    was.find(it.name == name) ?? RemoteSilence { name: name, since_ms: now_ms() },
-                )
+                kept
+                    .push(
+                        was.find(it.name == name) ?? RemoteSilence {
+                            name: name,
+                            since_ms: now_ms(),
+                        },
+                    )
             }
         }
         silenced().set(kept)

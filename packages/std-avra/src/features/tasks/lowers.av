@@ -63,14 +63,15 @@ fn produced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let sink_type? = cx.field_type(channel_type, "sink") else { return cx.unlaid_at(e, channel_type) }
     let sink_layout? = avra_layout(sink_type, cx.laying) else { return cx.unlaid_at(e, sink_type) }
     let sink? = cx.field_read(e, ch, channel_type, "sink", sink_layout) else { return null }
-    let task? = cx.closed(
-        e,
-        [],
-        args[1],
-        tasked: true,
-        extra: [AvraCarried { ty: sink_type, value: sink }],
-        ending: AvraLastAct { does: close_producer },
-    ) else { return null }
+    let task? = cx
+        .closed(
+            e,
+            [],
+            args[1],
+            tasked: true,
+            extra: [AvraCarried { ty: sink_type, value: sink }],
+            ending: AvraLastAct { does: close_producer },
+        ) else { return null }
     let source_type? = cx.field_type(channel_type, "source") else { return cx.unlaid_at(e, channel_type) }
     let source_layout? = avra_layout(source_type, cx.laying) else { return cx.unlaid_at(e, source_type) }
     let source? = cx.field_read(e, ch, channel_type, "source", source_layout) else { return null }
@@ -119,22 +120,13 @@ fn opened(cx: AvraLowering, e: int, whole: SyntaxType, cap: Reg) -> Reg? {
     let open_head = SyntaxHead.Named("open_channel", head.home())
     let open_name = cx.placed(open_head)
     let open = open_name with { args: [elem] }
-    cx.on_call.instances.push(
-        AvraInstanced { name: open_name, symbol: open, filling: [elem], names: ["'T"] },
-    )
+    cx.on_call.instances.push(AvraInstanced { name: open_name, symbol: open, filling: [elem], names: ["'T"] })
     let l? = avra_layout(whole, cx.laying) else { return cx.unlaid_at(e, whole) }
     cx.called(e, open, made_args([cap]), l, "open_channel")
 }
 
 /// The closure field `name` of the sink type `sink_type`, called with `xs`.
-fn sink_called(
-    cx: AvraLowering,
-    e: int,
-    sink_type: SyntaxType,
-    sink: Reg,
-    name: string,
-    xs: List<Reg>,
-) -> Reg? {
+fn sink_called(cx: AvraLowering, e: int, sink_type: SyntaxType, sink: Reg, name: string, xs: List<Reg>) -> Reg? {
     let field_type? = cx.field_type(sink_type, name) else { return cx.unlaid_at(e, sink_type) }
     let field_layout? = avra_layout(field_type, cx.laying) else { return cx.unlaid_at(e, field_type) }
     let f? = cx.field_read(e, sink, sink_type, name, field_layout) else { return null }
@@ -164,17 +156,18 @@ export impl AvraLowering {
         let closure = body.seated(Layout.Boxed(BoxKind.Closure))
         let seats = body.layouts.get()
         body.ins.push(Ins.ScopeEnter(Level.Application))
-        let answered = body.framed(
-            false,
-            () -> {
-                let l? = avra_layout(made, body.laying) else { return body.unlaid_at(e, made) }
-                let gives? = avra_layout(own, body.laying) else { return body.unlaid_at(e, own) }
-                let task? = body.slot(e, closure, 1, l) else { return null }
-                body.joining(task, made)
-                let v? = body.awaited(e, task, gives) else { return null }
-                body.fit(AvraValue { at: e, reg: v, own: own }, into)?.reg
-            },
-        )
+        let answered = body
+            .framed(
+                false,
+                () -> {
+                    let l? = avra_layout(made, body.laying) else { return body.unlaid_at(e, made) }
+                    let gives? = avra_layout(own, body.laying) else { return body.unlaid_at(e, own) }
+                    let task? = body.slot(e, closure, 1, l) else { return null }
+                    body.joining(task, made)
+                    let v? = body.awaited(e, task, gives) else { return null }
+                    body.fit(AvraValue { at: e, reg: v, own: own }, into)?.reg
+                },
+            )
         let cell = body.handed_out(answered ?? body.nothing())
         body.ins.push(Ins.ScopeExit(cell))
         body.ins.push(Ins.RetVal(cell))
@@ -187,19 +180,18 @@ export impl AvraLowering {
         if j.owner != null && j.work != null {
             let work? = self.field_read(0, held, j.owner!, "work", j.work!) else { return }
             let live = self.present(work, true)
-            self.void_when(
-                live,
-                (cx) -> {
-                    cx.ins.push(Ins.CallRtVoid(CANCEL, [work]))
-                    cx.ins.push(Ins.CallRtVoid(SETTLE, [work]))
-                },
-            )
+            self
+                .void_when(
+                    live,
+                    (cx) -> {
+                        cx.ins.push(Ins.CallRtVoid(CANCEL, [work]))
+                        cx.ins.push(Ins.CallRtVoid(SETTLE, [work]))
+                    },
+                )
             return
         }
         if j.alone {
-            self.ins.push(
-                Ins.CallRtVoid(TASKS_RELEASED, [held, self.word(if j.cut { 1 } else { 0 })]),
-            )
+            self.ins.push(Ins.CallRtVoid(TASKS_RELEASED, [held, self.word(if j.cut { 1 } else { 0 })]))
             return
         }
         if j.cut { self.cancelled_all(held) }
@@ -208,15 +200,16 @@ export impl AvraLowering {
 
     /// Each task of the list `tasks` cancelled, none joined.
     fn cancelled_all(tasks: Reg) {
-        self.looped(
-            self.word(0),
-            self.length_of(tasks),
-            (cx, here) -> {
-                let l? = language_layout(TASK) else { return }
-                let task? = cx.slot_at(0, tasks, here, l) else { return }
-                cx.ins.push(Ins.CallRtVoid(CANCEL, [task]))
-            },
-        )
+        self
+            .looped(
+                self.word(0),
+                self.length_of(tasks),
+                (cx, here) -> {
+                    let l? = language_layout(TASK) else { return }
+                    let task? = cx.slot_at(0, tasks, here, l) else { return }
+                    cx.ins.push(Ins.CallRtVoid(CANCEL, [task]))
+                },
+            )
     }
 
     /// The owner a value of `t` is, seen through each name it wears: the type marked `@owns`; none where it is none.
@@ -247,9 +240,7 @@ export impl AvraLowering {
         let many? = self.laying.tasks_held(t) else {
             let owner? = self.owner_of(t) else { return }
             let wl? = self.work_layout(owner) else { return }
-            self.joined_where_ended(
-                AvraJoined { task: r, many: false, celled: celled, owner: owner, work: wl },
-            )
+            self.joined_where_ended(AvraJoined { task: r, many: false, celled: celled, owner: owner, work: wl })
             return
         }
         self.joined_where_ended(AvraJoined { task: r, many: many, celled: celled })
@@ -323,33 +314,18 @@ fn cancel_caught(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let pattern? = view.pattern()?.at else { return cx.refuse(caught, not_one(0)) }
     let handled? = view.handled()?.at else { return cx.refuse(caught, not_one(1)) }
     let cancel? = cx.layout_of(pattern) else { return cx.unlaid_at(pattern, cx.type_of(pattern)) }
-    let cells? = cx.row_verb(
-        e,
-        "avra_task_join_caught",
-        made_args([task]),
-        Layout.Boxed(BoxKind.List),
-        AWAITED,
-    ) else { return null }
-    cx.chosen(
-        l,
-        cx.present(cells, true),
-        (inner) -> inner.cancel_handled(
-            e,
-            cells,
-            cancel,
-            pattern,
-            SyntaxLowered.Nodes([handled]),
+    let cells? = cx
+        .row_verb(e, "avra_task_join_caught", made_args([task]), Layout.Boxed(BoxKind.List), AWAITED) else { return null }
+    cx
+        .chosen(
             l,
-        ),
-        (inner) -> {
-            let kept? = inner.awaited(e, task, given) else { return inner.zero(l) }
-            inner.laid_fit(
-                AvraValue { at: e, reg: kept, own: inner.read_type(at.node).args()[0] },
-                inner.type_of(e),
-                l,
-            ) ?? inner.zero(l)
-        },
-    )
+            cx.present(cells, true),
+            (inner) -> inner.cancel_handled(e, cells, cancel, pattern, SyntaxLowered.Nodes([handled]), l),
+            (inner) -> {
+                let kept? = inner.awaited(e, task, given) else { return inner.zero(l) }
+                inner.laid_fit(AvraValue { at: e, reg: kept, own: inner.read_type(at.node).args()[0] }, inner.type_of(e), l) ?? inner.zero(l)
+            },
+        )
 }
 
 impl AvraLowering {
@@ -366,7 +342,8 @@ impl AvraLowering {
         let parts = [self.slot(e, cells, i, Layout.Word) for i in 0..2]
         if parts.any(it == null) { return self.zero(l) }
         let c? = self.own_record(e, cancel, parts.map(it!), self.type_of(pattern)) else { return self.zero(l) }
-        (self with { scrutinee: AvraScrutinee { value: c, binds: false } }).bind_taken([pattern])
+        (self with { scrutinee: AvraScrutinee { value: c, binds: false } })
+            .bind_taken([pattern])
         let v? = self.valued_operand(e, handled) else { return self.zero(l) }
         self.fit(v, self.type_of(e))?.reg ?? self.zero(l)
     }

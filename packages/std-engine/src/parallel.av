@@ -29,12 +29,7 @@ impl Engine {
     /// here, so the asking process holds it and its frontier keeps it. An answer worked out ahead that nothing read would be
     /// let go by the next compaction, and worked out again after it. A core holding `room` octets more than it began with
     /// takes no more. A list shorter than a wave costs (`worth_wave`) is left to who asks each.
-    fn worked_ahead(
-        of: EngineDefinition,
-        questions: List<EngineAsk>,
-        cores: int,
-        room: int = CORE_ROOM,
-    ) {
+    fn worked_ahead(of: EngineDefinition, questions: List<EngineAsk>, cores: int, room: int = CORE_ROOM) {
         let was = ran_aside()
         defer ran_again(was)
         self.defined(of)
@@ -98,15 +93,16 @@ impl Engine {
         let was = ran_aside()
         defer ran_again(was)
         let shared = self.shares_now()
-        items.filter(
-            (i) -> {
-                // what is asked for is code of who calls, so it is noted
-                ran_again(was)
-                let q = asked(i)
-                let _ = ran_aside()
-                if shared { self.waits_for(q.key) != null } else { !self.stands(q) }
-            },
-        )
+        items
+            .filter(
+                (i) -> {
+                    // what is asked for is code of who calls, so it is noted
+                    ran_again(was)
+                    let q = asked(i)
+                    let _ = ran_aside()
+                    if shared { self.waits_for(q.key) != null } else { !self.stands(q) }
+                },
+            )
     }
 
     /// Whether `owed`, shared by `cores` processes, is thought to spare more than a wave costs: by how long what each waits for took
@@ -189,26 +185,33 @@ impl Engine {
             let _ = avra_cores_leave(group, core, 0, 0)
         }
         let handed = now_ns()
-        self.waited(
-            EngineWaited.Cores,
-            () -> self.step(
-                CORES_WAITED,
-                () -> {
-                    for c in 0..cores {
-                        while avra_cores_heard(group, c) != 0 {
-                            self.beaten("${cores} cores working ahead")
-                            let _ = avra_fiber_park_fd(avra_cores_end_fd(group, c), 0, CORE_WAIT_MS)
-                        }
-                    }
-                },
-            ),
-        )
+        self
+            .waited(
+                EngineWaited.Cores,
+                () -> self
+                    .step(
+                        CORES_WAITED,
+                        () -> {
+                            for c in 0..cores {
+                                while avra_cores_heard(group, c) != 0 {
+                                    self.beaten("${cores} cores working ahead")
+                                    let _ = avra_fiber_park_fd(
+                                        avra_cores_end_fd(group, c),
+                                        0,
+                                        CORE_WAIT_MS,
+                                    )
+                                }
+                            }
+                        },
+                    ),
+            )
         let ended = now_ns()
         self.step(CORES_READ_BACK, () -> self.store.refreshed())
-        self.step(
-            CORES_JOINED,
-            () -> { for c in 0..cores { let _ = self.work_joined(core_work(process, wave, c)) } },
-        )
+        self
+            .step(
+                CORES_JOINED,
+                () -> { for c in 0..cores { let _ = self.work_joined(core_work(process, wave, c)) } },
+            )
         self.wave_told((handed - began + now_ns() - ended) / 1000)
         let claimed = avra_cores_claimed(group)
         if claimed == 0 { questions.length } else { [claimed, questions.length].min()! }

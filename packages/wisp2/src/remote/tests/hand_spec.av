@@ -36,36 +36,19 @@ fn ran(at: string, tests: List<HandTest>, width: int, secs: int = 100) -> string
         [hand_entry(i, by_avra3(at, t)) for i, t in tests].join("") + HAND_END,
         width,
         secs,
-        told_secs: 1,
     )
 }
 
-/// What a hand says that reads `words`, where a compile may take `build_secs`, or as long as a run where that is not said, and
-/// the telling of what passed its limit `told_secs`. A tool in the tree's own `bin` goes before the machine's.
-fn said_over(
-    at: string,
-    words: string,
-    width: int,
-    secs: int = 100,
-    build_secs: int? = null,
-    told_secs: int = 60,
-) -> string {
+/// What a hand says that reads `words`, where a compile may take `build_secs`, or as long as a run where that is not said.
+fn said_over(at: string, words: string, width: int, secs: int = 100, build_secs: int? = null) -> string {
     match (cmd(
         tool_at("bash", "/bin/bash"),
         [
             "-c",
-            hand_line(
-                width,
-                secs,
-                "echo before; export NOBODYS_SETTING=1 PATH='${at}/bin':\$PATH; ",
-                build_secs ?? secs,
-                told_secs,
-            ),
+            hand_line(width, secs, "echo before; export NOBODYS_SETTING=1; ", build_secs ?? secs),
         ],
-    ) with { cwd: at, stdin: .Text(words) }).outcome() {
-        .Ok(o) -> o.out.stdout,
-        .Err(e) -> e.describe().message,
-    }
+    ) with { cwd: at, stdin: .Text(words) })
+        .outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
 }
 
 /// A tree with one package and a compiler that opens the store root `noted-9`.
@@ -130,25 +113,12 @@ spec "a hand run" {
     then "names the compiler and the store root it opens" { all.all(it.root == "noted-9" && it.compiler.length == 12) }
 }
 
-/// What a hand tells of `lines`, a run held to `secs` and a compile to `build_secs`, and the telling of what passed that to
-/// `told_secs`, where each look for a process's children first does `slowed`.
-fn held(
-    name: string,
-    lines: List<string>,
-    secs: int,
-    build_secs: int,
-    told_secs: int = 60,
-    slowed: string = ":",
-) -> List<HandTold> {
+/// What a hand tells of `lines`, a run held to `secs` and a compile to `build_secs`.
+fn held(name: string, lines: List<string>, secs: int, build_secs: int) -> List<HandTold> {
     let at = tree(name)
-    write_file(
-        "${at}/bin/pgrep",
-        "#!/bin/sh\n${slowed}\nPATH=\"\${PATH#*:}\"; exec pgrep \"\$@\"\n",
-    )
-    must(cmd(tool_at("chmod", "/bin/chmod"), ["+x", "${at}/bin/pgrep"]).outcome())
     let words = [hand_entry(i, by_avra3(at, HandTest { dir: ".", line: line })) for i, line in lines]
         .join("")
-    let all = hand_told(said_over(at, words + HAND_END, 2, secs, build_secs, told_secs))
+    let all = hand_told(said_over(at, words + HAND_END, 2, secs, build_secs))
     must(removed_tree(at))
     all
 }
@@ -169,34 +139,9 @@ spec "a test's compile and its run" {
             told_at(held("limit-told", ["exec \$${HAND_RUNS} sleep 90"], 3, 100), 0).err,
         ).split("\n")
         same(
-            "${told.any(it.starts_with("at 3 s, its limit, process ") && it.trim().ends_with(": sleep 90"))} ${told.any(it.contains(" sleep: S 0 0, in ") && it.contains("nanosleep"))}",
+            "${told.any(it.starts_with("at 1 s of 3, process ") && it.trim().ends_with(": sleep 90"))} ${told.any(it.contains(" sleep: S 0 0, in ") && it.contains("nanosleep"))}",
             "true true",
         )
-    }
-    then "are told whole before they are ended, however slowly that goes" {
-        let one = told_at(
-            held("told-slowly", ["exec \$${HAND_RUNS} sleep 90"], 1, 100, slowed: "sleep 1"),
-            0,
-        )
-        let why = text(one.err)
-        same(
-            "${one.status} ${why.contains(": sleep 90 \n  thread ")} ${why.contains("cut here")}",
-            "124 true false",
-        )
-    }
-    then "are ended all the same where that never ends, and it says so" {
-        let one = told_at(
-            held(
-                "never-told",
-                ["exec \$${HAND_RUNS} sleep 90"],
-                1,
-                100,
-                told_secs: 2,
-                slowed: "sleep 90",
-            ),
-            0,
-        )
-        same("${one.status} ${text(one.err)}", "124 cut here: not told whole in 2 s\n")
     }
     then "are told apart where the compile is what took too long" {
         let line = "img=\$(\$${HAND_BUILDS} sleep 90) && ${made_mark()} && echo ran"
@@ -399,12 +344,11 @@ spec "a test the machine had no memory for" {
         "${at}/cold",
         "#!/bin/sh\n[ \"\${AVRA_MEM_CEILING_MB:-6000}\" -gt 7769 ] || { echo 'memory ceiling exceeded: 6000 MB (AVRA_MEM_CEILING_MB)' >&2; exit 2; }; echo built cold\n",
     )
-    must(
-        cmd(
-            tool_at("chmod", "/bin/chmod"),
-            ["+x", "${at}/big", "${at}/other", "${at}/never", "${at}/cold"],
-        ).outcome(),
+    must(cmd(
+        tool_at("chmod", "/bin/chmod"),
+        ["+x", "${at}/big", "${at}/other", "${at}/never", "${at}/cold"],
     )
+        .outcome())
     let lines = ["./other a 0", "./other b 3", "./big", "./never", "./other c 0", "./cold"]
     let all = hand_told(ran(at, [HandTest { dir: ".", line: l } for l in lines], 3))
     let tries = (text_at("${at}/tries") ?? "").length / 2
@@ -474,7 +418,8 @@ spec "a hand given its tests as it runs" {
             "-c",
             "${AWAITED}: > out; bash line < in >> out & awaited 'the first built' \"grep -q '^built 0' out\"; cat head >> in; sleep 0.4; cat rest >> in; wait; cat out",
         ],
-    ) with { cwd: at }).outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
+    ) with { cwd: at })
+        .outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
     let took = now_ms() - began
     let all = hand_told(said)
     must(removed_tree(at))
@@ -500,10 +445,8 @@ fn told_of_disk(name: string, mb: int, lines: List<string>) -> List<HandTold> {
     let said = match (cmd(
         tool_at("bash", "/bin/bash"),
         ["-c", hand_line(1, 100, "PATH='${at}/bin':\$PATH; ", 100)],
-    ) with { cwd: at, stdin: .Text(words) }).outcome() {
-        .Ok(o) -> o.out.stdout,
-        .Err(e) -> e.describe().message,
-    }
+    ) with { cwd: at, stdin: .Text(words) })
+        .outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
     must(removed_tree(at))
     hand_told(said)
 }
@@ -569,11 +512,7 @@ spec "a hand cut short" {
 
 /// The files of a runner's start the line `line` names one beside another: its scripts, and `PACK`.
 fn files_listed(line: string) -> List<string> {
-    line
-        .replace("{", " ")
-        .replace("}", " ")
-        .replace(",", " ")
-        .replace(";", " ")
+    line.replace("{", " ").replace("}", " ").replace(",", " ").replace(";", " ")
         .split(" ")
         .filter((w) -> w == "PACK" || w.ends_with(".sh") && !w.contains("/"))
 }
@@ -608,10 +547,7 @@ spec "how files are shared out" {
             .flat_map((f) -> (text_at("src/remote/host/${f}") ?? "").split("\n"))
             .map(files_listed)
             .filter((l) -> l.length > 1 && l.contains("PACK"))
-        same(
-            "${lists.length} ${lists.all((l) -> l.length == all.length && all.all((n) -> l.contains(n)))}",
-            "5 true",
-        )
+        same("${lists.length} ${lists.all((l) -> l.length == all.length && all.all((n) -> l.contains(n)))}", "5 true")
     }
     then "and never more than were asked for" { runners_paid([10000 for _i in 0..100], 1, 4) == 4 }
     then "the wall is the longest file, or the work where that is more" {

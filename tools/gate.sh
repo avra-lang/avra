@@ -538,7 +538,7 @@ share() {
             (
                 cd "$sd/$s"
                 base=
-                case $s in keepers-alone-*)
+                case $s in fmt | keepers-alone-*)
                     git fetch -q --unshallow origin 2> /dev/null || :
                     git fetch -q origin program:refs/remotes/origin/program
                     base=$(git merge-base origin/program HEAD) ;;
@@ -1283,6 +1283,14 @@ idioms_part() {
     [ ! -s "$out/owed-prefixed" ] || echo "fact idioms-$1: $(wc -l <"$out/owed-prefixed" | tr -d ' ') root(s) under an owed prefix left to its owner (tools/gate/checks.owed)" >>"$out/rows"
 }
 
+# every `.av` the diff from the base sha `$1` changes, canonical as the tree's own compiler prints it.
+# The base is the program landed last: a batch gated against its own base would hold none of what
+# its lanes wrote to the printer's word
+fmt_on() {
+    [ -n "${1:-}" ] || { echo "gate: $slice needs the base sha its diff starts at — the program landed last" >&2; exit 2; }
+    row fmt-changed build/avra fmt --check --base "$1"
+}
+
 # THE STORE FUZZED BY A MODEL, on a bounded budget: a failing seed is shrunk and said as a line that
 # replays it. Each store bug it exists for is found by it with its fix taken back
 # (`make store-fuzz-regressions`, a compiler built a bug, too long for a slice) — and every such
@@ -1747,6 +1755,7 @@ if compiler; then
         build-cli) cli_built ;;
         idioms-avrac) idioms_on std-avrac ;;
         idioms-cli) idioms_on cli ;;
+        fmt) fmt_on "${1:-}" ;;
         store-fuzz) slice_store_fuzz ;;
         sound) slice_sound ;;
         doors-a) slice_doors_a ;;
