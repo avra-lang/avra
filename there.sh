@@ -55,14 +55,14 @@
 #                                       caller, its compiler laid from the pool, or where no runner put it there built by the
 #                                       trunk's compiler that stands, or that of the last head laid from the pool, never by the
 #                                       saved one, and once more by what that made, under one lock: answered as `trunk`
-#   trunk-put <commit> [<avra3>]        its compiler, <avra3> where none stands yet, and what the asking run's tree was built
+#   trunk-put <commit> [<avra3> [<word>]]  its compiler, <avra3> where none stands yet, and what the asking run's tree was built
 #                                       from of the store root that compiler opens put on the pool, for every other
 #                                       runner to lay instead of building: `<MB> MB as <MB> MB in <s> s: <root>`. A runner that
 #                                       builds one puts it by itself; asked again once more is known, it is put anew
 #   trunk-ready <commit> <avra3>        that of a store begun by `store-based` sent: what it added alone, as one pack more, which nobody is given
 #                                       before it has a name, `ready`; nothing, and refused,
 #                                       where that comes to over half a whole one
-#   trunk-name <commit>                 what was sent so given its name, by any runner: `named`
+#   trunk-name <commit>                 what was sent so given its name, by any runner: `named`; trunk-name-of <commit> <word> <sha256>: a put's by its <word>
 #   trunk-more <commit> <avra3>         both, one after the other
 #   trunk-named <commit> <as>           what stands on the pool as <as>'s told as <commit>'s too, and no octet of it sent again: `named`
 #   trunk-headed <commit>               the pool told once that <commit> was the trunk's head: a client asks for the head alone, and a landing says its own
@@ -799,9 +799,9 @@ verified() { # <compiler> <dir>
   [ $s -le 1 ] && ! grep -q "^build $TREE/packages/[^/]*, laid as " "$2/verified"
 }
 # The parts in <dir> sent as the last of <commit>'s packs, <chain> before it, and named by nobody: `$w/told` is what will tell of them and
-# `$pack` the pack. <check> is a process that must end well too: where it does not, or a part did not go up, they go again.
-pack_sent() { # <commit> <dir> <root> <mb> <chain> <check>
-  local c=$1 n why=; pack=trunk-$c.$(date +%s)-$$; n=$(ls "$2" | grep -c '^part\.')
+# `$pack` the pack, called by <word> where one is given. <check> is a process that must end well too: where it does not, or a part did not go up, they go again.
+pack_sent() { # <commit> <dir> <root> <mb> <chain> <check> [<word>]
+  local c=$1 n why=; pack=trunk-$c.${7:-$(date +%s)-$$}; n=$(ls "$2" | grep -c '^part\.')
   at_once "$n" part_up "$2" "$pack" || why="its parts did not go up"
   wait "$6" || why=${why:-"what was sent of it does not hold"}
   [ -n "$why" ] || [ -z "$5" ] || packs_stand <<< "$5" || why="a pack it stands on is gone from the pool"
@@ -885,18 +885,20 @@ trunk_ready() { # <commit> <avra3>
   else trunk_grown "$c" "$w" "$root"; s=$?; fi
   emptied "$w"; return $s
 }
-# What was last sent for <commit> and left without a name given it: `named`. It fails, and names nothing, where none was, or where the pool
-# holds a part of it or of what it stands on no more.
-trunk_name() { # <commit>
+# What was last sent for <commit> and left without a name given it, or what was sent by <word>, however much was sent since, whose compiler
+# has to be <sha256>'s: `named`. It fails, and names nothing, where none was, or where the pool holds a part of it or of what it stands on no more.
+trunk_name() { # <commit> [<word> <sha256>]
   local n w s=1; pool_there || { echo "trunk-name $1: this runner's boot holds no pool" >&2; return 1; }
-  n=$(pool_names | cut -d' ' -f2 | grep "^trunk-$1[.][0-9]*-[0-9]*[.]told\$" | sort -t. -k2,2n | tail -n 1)
+  n=$(pool_names | cut -d' ' -f2 | grep "^trunk-$1[.]${2:-[0-9]*-[0-9]*}[.]told\$" | sort -t. -k2,2n | tail -n 1)
   [ -n "$n" ] || { echo "trunk-name $1: nothing was sent for it that waits for a name" >&2; return 1; }
   mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/name.XXXXXX"); pool_down "$n" > "$w/told"
   if [ ! -s "$w/told" ] || ! sed 1d "$w/told" | packs_stand; then echo "trunk-name $1: a part of it is gone from the pool" >&2
+  elif [ -n "${2:-}" ] && [ "$(head -n 1 "$w/told" | cut -d' ' -f4)" != "${3:-}" ]; then echo "trunk-name $1: what was sent by $2 is another compiler than the one that was proven" >&2
   else pack_named "$1" "$w/told" && pool_off "$n" && echo named; s=$?; fi
   emptied "$w"; return $s
 }
-trunk_put() { # <commit> [<avra3>]
+# A <word> has it end as `trunk_ready` does: sent, and named by nobody.
+trunk_put() { # <commit> [<avra3> [<word>]]
   if ! over_copy; then over_run trunk_put "$@"; return; fi
   local c=$1 t=$TRUNKS/$1 root w s mb was t0 lost check pack own=$STORE
   local STORE=${AVRA_MACHINE_STORE_DIR:-$STORE}
@@ -923,7 +925,7 @@ trunk_put() { # <commit> [<avra3>]
   ( cd "$w/engine3/$root" && find blobs segments -type f | LC_ALL=C sort ) > "$w/new"; packed "$w" "$root" < "$w/new" || { emptied "$w"; echo "trunk-put $c: not packed" >&2; return 1; }
   stepped packed
   ( verified "$t/avra3" "$w" || { echo "trunk-put $c: a kept build of its root reaches what lies nowhere in it" >&2; exit 1; } ) & check=$!
-  pack_sent "$c" "$w" "$root" "$mb" "" "$check" && pack_named "$c" "$w/told" || { emptied "$w"; return 1; }
+  pack_sent "$c" "$w" "$root" "$mb" "" "$check" "${3:-}" && if [ -n "${3:-}" ]; then pool_up "$w/told" "$pack.told"; else pack_named "$c" "$w/told"; fi || { emptied "$w"; return 1; }
   stepped "sent and verified"; echo "$steps"
   # this runner's own root holds it only where it was put from there and nothing was compacted for it: else it is brought as any is
   [ "$STORE" != "$own" ] || ! { echo "- $root"; cat "$w/new"; } > "$w/names" || ! linked_whole "$w/names" "$own" 2>/dev/null || pack_known "$t" "$w/chain" "$root" "$w/new"
@@ -1676,11 +1678,11 @@ case $1 in
   store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; parent=$(dirname "$s"); mkdir -p "$parent" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-restore "$k" "$sw" ;;
   store-warm-restore) k=$2; sw=$3; o=$(own_dir x "$sw"); s=$o/store; rm -rf "${s}.next."* "${s}.old."*; t="${s}.next.$$"; old="${s}.old.$$"; mkdir -p "$t" || exit 1; if tar xzf - -C "$t"; then [ ! -d "$s" ] || mv "$s" "$old"; if mv "$t" "$s"; then rm -rf "$old"; else { [ ! -e "$s" ] && [ -d "$old" ] && mv "$old" "$s"; }; rm -rf "$t"; exit 1; fi; else rm -rf "$t"; exit 1; fi ;;
   trunk) trunk_state "$2"; trunk_topped "$2" ;;
-  trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ;;
-  trunk_put) trunk_put "$2" "${3:-}" ;;
+  trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ${4:+"$4"} ;;
+  trunk_put) trunk_put "$2" "${3:-}" "${4:-}" ;;
   trunk-ready | trunk-more) trunk_held .build.lock "$SELF" trunk_ready "$2" "$(readlink -f "$3")" && { [ "$1" = trunk-ready ] || trunk_name "$2"; } ;;
   trunk_ready) trunk_ready "$2" "$3" ;;
-  trunk-name) trunk_name "$2" ;;
+  trunk-name | trunk-name-of) trunk_name "$2" "${3:-}" "${4:-}" ;;
   trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;;
   store-beside) store_beside "$2" "$3" ;;
   store-based) trunk_held .build.lock "$SELF" store_based "$2" ;;
