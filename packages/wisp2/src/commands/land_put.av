@@ -8,17 +8,18 @@
 //! the trunk's once the claim is past its time, and the next proof puts its own.
 use @std.io.{make_dirs, text_at}
 use @std.path.{dir_of, joined_path}
-use @std.time.{duration_text, now_ms, secs, sleep}
+use @std.time.{Duration, duration_text, ms, now_ms, secs, sleep}
 use commands.land_apart.{ran_apart}
-use commands.land_debt.{LandLast, last_landing}
+use commands.land_debt.{LandLast, landing_at, last_judged, last_landing}
 use commands.land_kept.{PROVEN_AHEAD, PROVEN_BY, PROVEN_SUM, LandKept, LandStore, kept_as}
 use commands.steps.{git_told, git_told_over}
 use remote.asked.{RemoteAsked}
 use remote.github.{RemoteName, RemoteStanding}
-use remote.own_pool.{OwnMade, OwnPut, own_proven, pool_holds}
+use remote.own_pool.{OwnMade, OwnPut, own_proven, pool_holds, trunk_pooled}
 use remote.placing.{PUT_DISK_MB}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.known.{main_checkout}
+use remote.lane.{RemoteLane}
 use remote.locks.{alone_at, lock_let_go, lock_taken}
 use remote.landing_suites.{settled_key}
 use remote.runner.{Runner}
@@ -185,13 +186,15 @@ fn run_there(on: RemoteName, line: string, room: RemoteRoom, waits_ms: int = 0) 
     line_run(on, line, room, waits_ms: waits_ms)
 }
 
-/// `line` run on `on` once that is free within `waits_ms`, or on any runner but those of `avoid`: why it did not end well, empty where it did.
+/// `line` run on `on` once that is free within `waits_ms`, or on any runner but those of `avoid`, one free `at_once` or none: why it did not end well,
+/// empty where it did.
 fn line_run(
     on: RemoteName?,
     line: string,
     room: RemoteRoom,
     avoid: List<RemoteName> = [],
     waits_ms: int = 0,
+    at_once: bool = false,
 ) -> string {
     let asked = RemoteAsked {
         on: on,
@@ -202,6 +205,7 @@ fn line_run(
         verbose: true,
         avoid: Cell.new(avoid),
         only_wait_ms: waits_ms,
+        at_once: at_once,
     }
     let status = asked.ran().of
     let lost = asked.error.get()
@@ -424,20 +428,56 @@ fn put_claimed(kept: LandKept, tip: WispCommit) -> bool {
 /// What the last landing of the repository at `tree` proved, put here where nobody puts it, or waited for.
 export fn put_of_last(tree: string) -> Result<string, string> {
     let last? = last_landing(tree) else { return .Ok("no landing is known that owes a compiler") }
+    put_landed(tree, last)
+}
+
+/// What the table of the landing `last` lays, put where the pool holds no compiler told as that commit's: its own, and the one it begins at.
+export fn table_pooled(tree: string, last: LandLast) {
+    for tip in [last.after, last.before] {
+        if trunk_pooled(tip) { continue }
+        let owes? = landing_at(tree, tip) else { continue }
+        println("    ${put_landed(tree, owes) catch why -> "!! ${why}"}")
+    }
+}
+
+/// The put of `owed`, begun by `puts` where nobody else is at it, which says nothing where another was sooner; one that goes on is waited
+/// for, `waits` called between two looks at `stands`. What it came to, empty where the pool holds it.
+export fn put_settled(
+    stands: fn() -> LandPut,
+    puts: fn(LandStore) -> Result<string?, string>,
+    waits: fn() -> void,
+) -> Result<string, string> {
+    while true {
+        match stands() {
+            .Done -> { return .Ok("") },
+            .Going -> {},
+            .Owed(held) -> {
+                let put = puts(held)?
+                if put != null { return .Ok(put!) }
+            },
+        }
+        waits()
+    }
+    .Ok("")
+}
+
+/// What the landing `last` of the repository at `tree` proved, put or waited for, and told as the trunk's head.
+fn put_landed(tree: string, last: LandLast) -> Result<string, string> {
     let kept = last.kept(tree)?
-    mut waits = false
-    while kept.put_of(last.after) is .Going {
-        if !waits { println("    the compiler of ${last.after.short()} is being put; it is waited for") }
-        waits = true
-        sleep(secs(5))
-    }
-    let put = match kept.put_of(last.after) {
-        .Owed(held) -> put_by(kept, held, tree, last.after)?,
-        .Done or .Going -> "the compiler of ${last.after.short()} is put",
-    }
+    let told = Cell.new(false)
+    let put = put_settled(
+        () -> kept.put_of(last.after),
+        (held) -> put_by(kept, held, tree, last.after),
+        () -> {
+            if !told.get() { println("    the compiler of ${last.after.short()} is being put; it is waited for") }
+            told.set(true)
+            sleep(secs(5))
+        },
+    )?
+    let said = if put.is_empty() { "the compiler of ${last.after.short()} is put" } else { put }
     let why = kept.told_head(last.after)
     .Ok(
-        if why.is_empty() { put } else { "${put}; !! THE POOL IS NOT TOLD IT WAS THE TRUNK'S HEAD, so it may let go of it before the next table begins there: ${why}" },
+        if why.is_empty() { said } else { "${said}; !! THE POOL IS NOT TOLD IT WAS THE TRUNK'S HEAD, so it may let go of it before the next table begins there: ${why}" },
     )
 }
 
@@ -452,9 +492,9 @@ const SEED_ENDS_MS = 120000
 
 /// What the proof of the commit `tip` left put as that commit's before it lands, so its landing has a word to say and no octet to send, and its
 /// table is made on any runner: what is said of that. It is asked as the lane the runner's next place is kept for.
-/// One that never lands is let go of with the pool's others.
-export fn put_ahead(kept: LandKept, tip: WispCommit) -> string {
-    let why = ahead_put(kept, tip)
+/// One that never lands is let go of with the pool's others, and nothing more of it is tried once `over` says why nobody wants it.
+export fn put_ahead(kept: LandKept, tip: WispCommit, over: fn() -> string) -> string {
+    let why = ahead_put(kept, tip, over)
     if why.is_empty() { "what its proof left is in the pool before it lands" } else { "!! WHAT ITS PROOF LEFT IS NOT IN THE POOL, so its landing puts it: ${why}" }
 }
 
@@ -486,7 +526,7 @@ export fn added_named(kept: LandKept, tip: WispCommit) -> string {
 }
 
 /// The same: why it is not, empty where the pool holds it as `tip`'s.
-fn ahead_put(kept: LandKept, tip: WispCommit) -> string {
+fn ahead_put(kept: LandKept, tip: WispCommit, over: fn() -> string) -> string {
     if kept.proven() == tip { return "" }
     let held? = kept.stored() else { return "nobody wrote down where its proof left it" }
     let key = settled_key(tip.of) catch why -> { return why }
@@ -497,18 +537,18 @@ fn ahead_put(kept: LandKept, tip: WispCommit) -> string {
         .Held -> { return "another process puts it now" },
         .Unable(why) -> { return why },
     }
-    let why = put_alone(main, put_tries(kept, held, key, tip, PROOF_ENDS_MS), () -> "")
+    let why = put_alone(main, put_tries(kept, held, key, tip, PROOF_ENDS_MS, .Behind), over)
     if why.is_empty() { kept.proves(tip) }
     lock_let_go(kept.put_lock())
     why
 }
 
-/// `held` put as `tip`'s, from a tree of its own; the pool then holds what `kept` says.
-fn put_by(kept: LandKept, held: LandStore, tree: string, tip: WispCommit) -> Result<string, string> {
+/// `held` put as `tip`'s, from a tree of its own; the pool then holds what `kept` says. Nothing where another began that sooner.
+fn put_by(kept: LandKept, held: LandStore, tree: string, tip: WispCommit) -> Result<string?, string> {
     let _ = make_dirs(kept.own) catch { fail "${kept.own} could not be made" }
     match lock_taken(kept.put_lock(), PUT_MOST_S) {
         .Taken -> {},
-        .Held -> { fail "another process began to put the compiler of ${tip.short()}" },
+        .Held -> { return .Ok(null) },
         .Unable(why) -> { fail why },
     }
     let began = now_ms()
@@ -521,13 +561,15 @@ fn put_by(kept: LandKept, held: LandStore, tree: string, tip: WispCommit) -> Res
     .Ok("the compiler of ${tip.short()} is put, in ${duration_text(now_ms() - began)}")
 }
 
-/// Why the commit `tip` is nobody's to put: the trunk of the repository at `tree` has left it. Nothing where it stands there, or git
-/// does not say.
+/// Why the commit `tip` is nobody's to put: the trunk of the repository at `tree` has left it, and no table lays it any more. Nothing where it
+/// stands there, where it is the last landing a table judges or the one that table begins at, or where git does not say.
 export fn trunk_left(tree: string, tip: WispCommit) -> string {
     let now = WispCommit(
         git_told_over(tree, ["rev-parse", "refs/heads/${TRUNK}"]) catch { return "" },
     )
-    if now == tip { "" } else { "the trunk stands at ${now.short()} by now, whose landing puts its own" }
+    let last = last_judged(tree)
+    if now == tip || last?.after == tip || last?.before == tip { return "" }
+    "the trunk stands at ${now.short()} by now, and no table begins at ${tip.short()} any more"
 }
 
 /// What the last of `tries` that was made came to, which says why it failed and nothing where it did not: each is made only where
@@ -546,10 +588,15 @@ export fn put_tried(tries: List<fn() -> string>, left: fn() -> string) -> string
 
 /// The ways what `kept` says was proven, as `held` and of the compiler `key`, comes to stand in the pool as `tip`'s, the soonest first: told so
 /// where the pool holds it as another commit's or its proof sent it ahead, by what one half of the proof added to the trunk's packs, or whole by the other's runner, each where
-/// that is free within `waits_ms`, or by any other.
-fn put_tries(kept: LandKept, held: LandStore, key: string, tip: WispCommit, waits_ms: int = 0) -> List<
-    fn() -> string,
-> {
+/// that is free within `waits_ms`, or by any other, which a row's put takes only where one is free now: whoever waits holds up every other put.
+fn put_tries(
+    kept: LandKept,
+    held: LandStore,
+    key: string,
+    tip: WispCommit,
+    waits_ms: int,
+    turn: PutTurn,
+) -> List<fn() -> string> {
     let there = [
         () -> if held.added.is_empty() {
             "nobody wrote down where what it added stands"
@@ -565,7 +612,13 @@ fn put_tries(kept: LandKept, held: LandStore, key: string, tip: WispCommit, wait
         () -> if held.sum.is_empty() {
             "nobody wrote down which compiler ${held.on.of} proved, so no other runner can put it"
         } else {
-            line_run(null, put_anew_line(key, held.sum, tip.of), .Whole, [held.on])
+            line_run(
+                null,
+                put_anew_line(key, held.sum, tip.of),
+                .Whole,
+                [held.on],
+                at_once: turn is .Behind,
+            )
         },
     ]
     when {
@@ -581,19 +634,96 @@ fn put_tries(kept: LandKept, held: LandStore, key: string, tip: WispCommit, wait
 /// The lock of whoever writes the pool's packs from this machine: one put may let go of packs the next is about to stand on.
 const PACKS_LOCK: string = "build/remote/packs.lock"
 
-/// Those `tries` made while nobody else writes the pool's packs from this machine, whose main checkout is `main`.
-fn put_alone(main: string, tries: List<fn() -> string>, left: fn() -> string) -> string {
+/// The lock of whoever is next to: a landing holds it as long as it waits, and a row for each look alone, so no row comes before a landing.
+const PACKS_NEXT: string = "build/remote/packs.next"
+
+/// Which puts wait for which.
+export enum PutTurn {
+    /// A landing's, before every row's.
+    First
+    /// A row's own.
+    Behind
+}
+
+/// The turn to write the pool's packs from this machine, whose main checkout is `main`, waited for and `looked` after so often: the lock that
+/// says so, which whoever has it lets go.
+export fn packs_turn(main: string, turn: PutTurn, looked: Duration = secs(5)) -> Result<
+    string,
+    string,
+> {
     let lock = joined_path(main, PACKS_LOCK)
-    let _ = make_dirs(dir_of(lock)) catch { return "${lock} could not be made" }
-    let _ = alone_at(
+    let next = joined_path(main, PACKS_NEXT)
+    let _ = make_dirs(dir_of(lock)) catch { fail "${lock} could not be made" }
+    let taken = () -> alone_at(
         lock,
         "another writes the pool's packs from this machine; it is waited for",
         PUT_MOST_S,
-        secs(5),
-    ) catch why -> { return why }
+        looked,
+    )
+    match turn {
+        .First -> {
+            let _ = alone_at(
+                next,
+                "another is the next to write the pool's packs; it is waited for",
+                PUT_MOST_S,
+                ms(200),
+            )?
+            let mine = taken()
+            lock_let_go(next)
+            let _ = mine?
+        },
+        .Behind -> {
+            mut told = false
+            while true {
+                let _ = alone_at(
+                    next,
+                    "a landing is the next to write the pool's packs; it is waited for",
+                    PUT_MOST_S,
+                    looked,
+                )?
+                let mine = lock_taken(lock, PUT_MOST_S)
+                lock_let_go(next)
+                match mine { .Taken -> { break }, .Unable(why) -> { fail why }, .Held -> {} }
+                if !told {
+                    println(
+                        "    another writes the pool's packs from this machine; it is waited for",
+                    )
+                }
+                told = true
+                sleep(looked)
+            }
+        },
+    }
+    .Ok(lock)
+}
+
+/// Those `tries` made in this one's `turn` to write the pool's packs from this machine, whose main checkout is `main`.
+fn put_alone(
+    main: string,
+    tries: List<fn() -> string>,
+    left: fn() -> string,
+    turn: PutTurn = .Behind,
+) -> string {
+    let lock = packs_turn(main, turn) catch why -> { return why }
     let why = put_tried(tries, left)
     lock_let_go(lock)
     why
+}
+
+/// How long a landing's put waits for the runner whose whole store it puts, in milliseconds: any other builds all of that anew, which takes longer.
+const LANDING_WAITS_MS = 300000
+
+/// How long the next place on the runners of a proof is kept for the put of its landing, in seconds.
+const PUT_KEPT_S = 600
+
+/// The next place on the runners that proved `held` given to the tree here for `within_s` seconds: none of them where the pool is only to be told.
+fn put_promised(kept: LandKept, held: LandStore, within_s: int) {
+    if within_s > 0 && kept.proven() != null { return }
+    let lane = RemoteLane.here() catch { return }
+    for on in [held.added, held.on.of].filter(!it.is_empty()) {
+        let runner = Runner.named(RemoteName(on)) catch { continue }
+        let _ = runner.promises(lane.id, within_s)
+    }
 }
 
 /// What was proven of the files of the commit this is run in put as that commit's.
@@ -604,7 +734,22 @@ export fn put_here() -> Result<string, string> {
     let kept = kept_as(main, files, files)
     let held? = kept.stored() else { fail "nothing is kept that was proven of ${tip.short()}" }
     let key = settled_key(tip.of)?
-    let why = put_alone(main, put_tries(kept, held, key, tip), () -> trunk_left(".", tip))
+    put_promised(kept, held, PUT_KEPT_S)
+    let tries = put_tries(kept, held, key, tip, LANDING_WAITS_MS, .First)
+    let why = put_alone(
+        main,
+        [
+            () -> {
+                // the wait for this turn may have outlived what was kept
+                put_promised(kept, held, PUT_KEPT_S)
+                tries[0]()
+            },
+            ..tries.drop(1),
+        ],
+        () -> trunk_left(".", tip),
+        .First,
+    )
+    put_promised(kept, held, 0)
     if !why.is_empty() { fail why }
     .Ok("what was proven as ${held.tip.short()} is put as ${tip.short()}'s")
 }

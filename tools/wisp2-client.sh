@@ -11,8 +11,10 @@
 # IT ASKS UNDER A NAME OF ITS OWN: from one folder of the store that holds those sources and reads the tree's own commits, so the
 # asking waits for no run of the lane's, only for another client on its way.
 PARTS=client-parts.tar.gz TASK=avra-35ol.343.3
-# How many seconds the runners have to answer at all, and one of them to take the asking up, which may await the trunk's compiler.
+# How many seconds the runners have to answer at all, and one of them to take the asking up, which may await the trunk's compiler. An asking
+# before this one has as long, and what it is made in.
 ANSWERS_S=${WISP2_ANSWERS_S:-12} TAKEN_UP_S=${WISP2_TAKEN_UP_S:-150}
+TURN_S=$((TAKEN_UP_S + 750))
 
 refused() {
     if [ -n "$commit" ]; then printf 'no compiler was made for this Mac: %s\n' "$1" >&2; exit 75; fi
@@ -56,7 +58,7 @@ asked() { # <store> <folder> <path ...>
     ask=$(asker "$store")
     [ -n "$ask" ] || refused "none is kept here to ask a runner by"
     . tools/lib/turn.sh
-    turn_taken "$maker.lock" 900 || refused "another has been on its way for 15 minutes"
+    turn_taken "$maker.lock" "$TURN_S" || refused "another has been on its way for $((TURN_S / 60)) minutes"
     asking=
     trap 'let_go; cleared; turn_over "$maker.lock"' EXIT
     trap 'exit 130' INT TERM
@@ -72,12 +74,29 @@ asked() { # <store> <folder> <path ...>
     cp "$own/parts/made-by" "$out/"
 }
 
-# A command of the client that asks, from the folder that asks and in a group of its own: let go of where it neither ended in time
-# nor made the folder named, which a run does once a runner took it up.
+# The command after it in a group of its own, that whole group told to end once the process that began this is gone: a killed one tells
+# its children nothing.
+BESIDE='
+    use POSIX ":sys_wait_h";
+    setpgrp;
+    my $by = getppid;
+    my $child = fork;
+    if (!$child) { exec @ARGV; exit 127 }
+    $SIG{TERM} = "IGNORE";
+    my $told = 0;
+    until (waitpid $child, WNOHANG) {
+        $told ||= kill TERM => -$$ if getppid != $by;
+        select undef, undef, undef, 0.2;
+    }
+    exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+'
+
+# A command of the client that asks, from the folder that asks and beside this one: let go of where it neither ended in time nor made
+# the folder named, which a run does once a runner took it up.
 said_by() { # <seconds> <folder, or none> <word ...>
     left=$1 made=$2
     shift 2
-    (cd "$maker" && exec perl -e 'setpgrp; exec @ARGV' env -u CLAUDE_SOCK_NAME "$ask" "$@") </dev/null &
+    (cd "$maker" && exec perl -e "$BESIDE" env -u CLAUDE_SOCK_NAME "$ask" "$@") </dev/null &
     asking=$!
     while ! { [ -n "$made" ] && [ -d "$made" ]; } && kill -0 "$asking" 2>/dev/null; do
         [ "$left" -gt 0 ] || { let_go; echo "none took it up in time"; return 1; }

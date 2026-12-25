@@ -1,7 +1,15 @@
-// The table of a landing made beside the rest of its proof: what is done in which order, and what comes of each part that fails.
+// The table of a landing made beside the rest of its proof: what is done in which order, and what comes of each part that fails. And whose put
+// and table go before whose.
+use @std.io.{env, exists, make_dirs}
+use @std.path.{joined_path}
 use @std.test.{same}
-use @std.time.{ms, sleep}
-use commands.land_table.{TableBeside, table_heard}
+use @std.time.{ms, now_ns, sleep}
+use commands.land_kept.{LandStore}
+use commands.land_put.{LandPut, PutTurn, packs_turn, put_settled}
+use commands.land_table.{TableBeside, TableEarly, table_heard}
+use remote.github.{RemoteName}
+use remote.locks.{lock_let_go}
+use runs.commit.{WispCommit}
 
 /// What a table came to whose proof `holds`, whose first half's pack is `sent` and `named`, each a reason or nothing: what was done, the proof's end
 /// only as that pack was sent or refused, and its last word.
@@ -86,4 +94,83 @@ spec "what a landing's table came to" {
         )
     }
     then "is told nobody where it holds" { same(heard(.Ok("holds")), " -> holds") }
+}
+
+/// The turn at the packs of `main` had as a put's of `turn`, said as `name` among `had`, and let go.
+fn turn_had(main: string, turn: PutTurn, name: string, had: Cell<List<string>>) {
+    let lock = packs_turn(main, turn, ms(20)) catch why -> {
+        had.push(why)
+        return
+    }
+    had.push(name)
+    lock_let_go(lock)
+}
+
+/// Who puts after a row's put that is at work, where another row asks and then a landing does.
+fn turns() -> string {
+    let main = "${env("PWD") ?? "."}/build/put-turns/${now_ns()}"
+    let _ = make_dirs(main) catch { return "no folder" }
+    let had: Cell<List<string>> = Cell.new([])
+    let first = packs_turn(main, .Behind, ms(20)) catch why -> { return why }
+    let landing = spawn turn_had(main, .First, "landing", had)
+    while !exists(joined_path(main, "build/remote/packs.next")) { sleep(ms(5)) }
+    let row = spawn turn_had(main, .Behind, "row", had)
+    lock_let_go(first)
+    landing.await catch _c -> {}
+    row.await catch _c -> {}
+    had.get().join(", ")
+}
+
+/// What a put comes to whose state is each of `stands` in turn, and that began by this one says each of `puts`: how often it waited, and its end.
+fn settled(stands: List<LandPut>, puts: List<string?>) -> string {
+    let looks = Cell.new(0)
+    let begun = Cell.new(0)
+    let waited = Cell.new(0)
+    let end = put_settled(
+        () -> {
+            looks.set(looks.get() + 1)
+            stands[looks.get() - 1]
+        },
+        (_held) -> {
+            begun.set(begun.get() + 1)
+            .Ok(puts[begun.get() - 1])
+        },
+        () -> { waited.set(waited.get() + 1) },
+    )
+    "${waited.get()} waited: ${end catch why -> why}"
+}
+
+spec "the turn to put" {
+    then "is a landing's before any row's that asks beside it" { same(turns(), "landing, row") }
+    then "is waited for while another is at the same compiler, however often it is met there, and never taken for done" {
+        let owed = LandPut.Owed(
+            LandStore { tip: WispCommit("c1"), on: RemoteName("p7"), sum: "5a" },
+        )
+        same(
+            [
+                settled([.Going, .Going, .Done], []),
+                settled([.Going, owed], ["put"]),
+                settled([owed, .Going, owed], [null, "put"]),
+            ].join("; "),
+            "2 waited: ; 1 waited: put; 2 waited: put",
+        )
+    }
+}
+
+spec "a table made ahead of its landing" {
+    then "goes on while nothing goes first, then is stopped once, and stays ended" {
+        let looks = Cell.new(0)
+        let stopped = Cell.new(0)
+        let early = TableEarly {
+            over: () -> {
+                looks.set(looks.get() + 1)
+                if looks.get() == 3 { "another's" } else { "" }
+            },
+        }
+        early.watched(() -> { stopped.set(stopped.get() + 1) }, ms(1))
+        same(
+            "${looks.get()} ${stopped.get()} ${early.gives_way()} ${looks.get()}",
+            "3 1 another's 3",
+        )
+    }
 }

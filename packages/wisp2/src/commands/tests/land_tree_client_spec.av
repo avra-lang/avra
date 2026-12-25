@@ -1,0 +1,87 @@
+// The client of a tree that lands is asked for before its suites are, and has the next place of a full pool.
+use @std.path.{joined_path}
+use @std.test.{facts, same}
+use @std.time.{ms, sleep}
+use commands.land_own_way.{own_way_judged}
+use commands.land_tree_client.{LandTreeClient}
+use remote.github.{RemoteName}
+
+/// Such a client, taken up by a runner `up` ms after it is asked for and made `made` ms after that, ending by `why`; each place asked for
+/// it or given back is told in `said`, as is the asking.
+fn client(
+    said: Cell<List<string>>,
+    up: int,
+    made: int = 0,
+    why: string = "",
+    ways: List<string> = ["packages/wisp2/src/remote/hand.av"],
+) -> LandTreeClient {
+    let on: Cell<bool> = Cell.new(false)
+    LandTreeClient {
+        ways: ways,
+        asks: () -> {
+            said.push("asked")
+            sleep(ms(up))
+            on.set(true)
+            sleep(ms(made))
+            why
+        },
+        up: () -> on.get(),
+        next: (had, within_s) -> {
+            said.push("${had?.of ?? "any"} for ${within_s} s")
+            if within_s == 0 { null } else { RemoteName("p7") }
+        },
+        free_ms: 300,
+    }
+}
+
+spec "the client of a tree that lands" {
+    then "is kept the next place of a full pool, which is given back once a runner has it" {
+        let said: Cell<List<string>> = Cell.new([])
+        let full = client(said, 1500)
+        full.made()
+        same(said.get().join(", "), "asked, any for 120 s, p7 for 0 s")
+    }
+    then "takes no place from another where one is free, and is not asked for where nothing owes it" {
+        let free: Cell<List<string>> = Cell.new([])
+        client(free, 0, 600).made()
+        let none: Cell<List<string>> = Cell.new([])
+        let unowed = client(none, 0, ways: [])
+        unowed.made()
+        same("${free.get().join(", ")}; ${none.get().length} ${unowed.stands()}", "asked; 0 true")
+    }
+    then "holds the suites until a runner has it, and not until it is made" {
+        let up: Cell<bool> = Cell.new(false)
+        let done: Cell<bool> = Cell.new(false)
+        let one = client(Cell.new([]), 0) with { asks: () -> {
+            while !done.get() { sleep(ms(10)) }
+            ""
+        }, up: () -> up.get(), free_ms: 60000 }
+        let making = spawn one.made()
+        sleep(ms(100))
+        let before = one.stands()
+        up.set(true)
+        let taken = one.stands() && !one.ended.get()
+        done.set(true)
+        making.await catch _c -> {}
+        facts(
+            {
+                "none has it": !before,
+                "one has it, and it is not made": taken,
+                "it is made": one.ended.get(),
+            },
+        )
+    }
+    then "refuses its landing where it was not made, and says that of nothing else" {
+        let said: Cell<List<string>> = Cell.new([])
+        let broken = client(said, 0, why: "it does not start")
+        broken.made()
+        facts(
+            {
+                "not made": own_way_judged(broken, "HEAD", "avra-1").ends_with(
+                    "WAS NOT MADE, so nobody saw how the next row would run its suites: it does not start",
+                ),
+                "none owed": own_way_judged(client(said, 0, ways: []), "HEAD", "avra-1") == "",
+            },
+        )
+    }
+}

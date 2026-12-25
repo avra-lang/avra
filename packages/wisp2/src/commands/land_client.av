@@ -1,13 +1,24 @@
 //! A LANDING IS JUDGED BY THE TRUNK'S OWN CLIENT: one begun by its path was built from whatever stood that day, and lands by the rules of
 //! then. So it hands its words to the main checkout's shim, which has the client of what stands there made where none is kept.
-use @std.io.{env, exists}
+use @std.io.{env, exists, real_path}
 use @std.path.{joined_path}
-use @std.process.{Exit, Streams, cmd, inherited, tool_at}
+use @std.process.{Env, Exit, Streams, cmd, inherited, tool_at}
+use commands.land.{PROOF_MINUTES}
 use commands.steps.{printed, run_of}
 use runs.store.{machine_store_dir}
 
 /// The name a tree's shim leaves in the environment of every client it begins, and of all that client begins.
 const BEGUN = "WISP2_BEGUN"
+
+/// What a landing tells the shim that has a client made for it: the store, and to wait for a runner as long as the landing itself may go on. An
+/// asking at a prompt gives up sooner; what is proved is never lost to a pool that is full.
+export fn shim_told() -> Map<string, string> {
+    {
+        "AVRA_MACHINE_STORE_DIR": machine_store_dir(),
+        "WISP2_ANSWERS_S": "60",
+        "WISP2_TAKEN_UP_S": "${PROOF_MINUTES * 60}",
+    }
+}
 
 /// The shim $0 with the words after it, ended once the process it was started by is gone: a killed one tells its children nothing.
 export const HANDED = "p=\$PPID; sh \"\$0\" \"\$@\" & c=\$!; while kill -0 \$c 2>/dev/null; do kill -0 \"\$p\" 2>/dev/null || kill \$c; sleep 1; done; wait \$c"
@@ -17,7 +28,7 @@ export const HANDED = "p=\$PPID; sh \"\$0\" \"\$@\" & c=\$!; while kill -0 \$c 2
 export fn by_trunk_client(main: string, words: List<string>, begun: string = env(BEGUN) ?? "") -> int? {
     let shim = joined_path(main, "wisp2")
     if !begun.is_empty() || !exists(shim) { return null }
-    let asked = cmd(tool_at("sh", "/bin/sh"), ["-c", HANDED, shim, ..words]) with { env: inherited().with_var("AVRA_MACHINE_STORE_DIR", machine_store_dir()), streams: Streams.Inherited }
+    let asked = cmd(tool_at("sh", "/bin/sh"), ["-c", HANDED, shim, ..words]) with { env: told_too(shim_told()), streams: Streams.Inherited }
     let ended = asked.outcome() catch e -> {
         println("    !! the trunk's own client did not begin: ${e.describe().message}")
         return 1
@@ -27,10 +38,19 @@ export fn by_trunk_client(main: string, words: List<string>, begun: string = env
 
 /// The client of the checkout at `tree` had for its next landing; why not, where it was not.
 export fn client_ready(tree: string) -> string {
+    let why = client_had(tree, {"AVRA_MACHINE_STORE_DIR": machine_store_dir()})
+    if why.is_empty() { "" } else { "the next landing has its client made first: ${why}" }
+}
+
+/// The client of the checkout at `tree` had by its own shim, which is `told` these; why not, where it was not.
+export fn client_had(tree: string, told: Map<string, string>) -> string {
     if !exists(joined_path(tree, "wisp2")) { return "" }
     let asked = run_of("sh", ["wisp2", "help"]) catch why -> { return why }
     let _ = printed(
-        asked with { cwd: tree, env: inherited().with_var("AVRA_MACHINE_STORE_DIR", machine_store_dir()).with_var("PWD", tree) },
-    ) catch why -> { return "the next landing has its client made first: ${why}" }
+        asked with { cwd: tree, env: told_too(told).with_var("PWD", real_path(tree) ?? tree) },
+    ) catch why -> { return why }
     ""
 }
+
+/// This environment and what a shim is `told` beside.
+fn told_too(told: Map<string, string>) -> Env { told.fold(inherited(), (e, one) -> e.with_var(one.key, one.value)) }

@@ -1,6 +1,6 @@
 // The wisp2 shim builds one binary for one set of sources and one compiler in the machine's store: two worktrees with the same
 // build once and reuse that build, changed sources build anew, and the dylibs the build stands on go with it.
-use @std.test.{must, same, write_file}
+use @std.test.{facts, must, same, write_file}
 use @std.io.{env, exists, make_dirs, read_text, removed_tree}
 use @std.path.{joined_path}
 use @std.process.{cmd, tool_at}
@@ -322,6 +322,33 @@ spec "wisp2 shim" {
             let nothing = "${at}/store: wisp2-build  ${at}/store/wisp2-build: old 0\n"
             let said = runs_unheard(at, hangs, ONE_UP, hangs)
             said.contains("none took it up in time") && said.ends_with("status 75\n${nothing}")
+        }
+        then "waits for a runner as long as it is told, and tells the client nothing of that" {
+            let at = "${bench}-full"
+            let late = "sleep 3\n${ANSWERS}"
+            mac(at, late)
+            let short = runs_on_mac(at, "WISP2_TAKEN_UP_S=1")
+            mac(at, late)
+            let long = runs_on_mac(at, "WISP2_TAKEN_UP_S=60")
+            let _ = sh(
+                "for c in ${at}/store/wisp2-build/*/wisp2; do printf '#!/bin/sh\\necho waits \"$WISP2_ANSWERS_S$WISP2_TAKEN_UP_S.\"\\n' > $c; done",
+            )
+            let told = runs_on_mac(at, "WISP2_ANSWERS_S=60 WISP2_TAKEN_UP_S=60")
+            facts(
+                {
+                    "one second is not enough": short.contains("none took it up in time"),
+                    "a minute is": long.contains("status 0"),
+                    "the client hears of neither: ${told}": told.contains("waits .\n"),
+                },
+            )
+        }
+        then "asks no more once who asked was killed" {
+            let at = "${bench}-killed"
+            mac(at, "sleep 86415 & sleep 86415")
+            let left = sh(
+                "cd ${at}/one || exit; PATH=${at}/bin:$PATH AVRA_MACHINE_STORE_DIR=${at}/store WISP2_TAKEN_UP_S=600 perl -e 'setpgrp; exec @ARGV' ./wisp2 > /dev/null 2>&1 & p=$!; asks() { ps -A -o args | grep -c '^sleep 86415'; }; n=0; while [ $(asks) -lt 2 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; printf '%s ' $(asks); kill -9 -$p; n=0; while [ $(asks) -gt 0 ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; asks",
+            )
+            same(left.trim(), "2 0")
         }
         then "says so where what came does not start" {
             let at = "${bench}-broken"

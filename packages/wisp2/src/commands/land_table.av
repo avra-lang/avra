@@ -2,7 +2,7 @@
 use @std.io.{env, exists, make_dirs}
 use @std.path.{dir_of, joined_path}
 use @std.process.{this_program}
-use @std.time.{secs, sleep}
+use @std.time.{Duration, secs, sleep}
 use commands.land_apart.{apart_named, ran_at}
 use commands.land_debt.{
     LandLast,
@@ -34,6 +34,7 @@ use commands.land_put.{
     put_ahead,
     put_name,
     put_told,
+    table_pooled,
 }
 use commands.steps.{git_told, printed, run_of, tree_root}
 use measure.reading.{MeasureOf}
@@ -76,13 +77,60 @@ export fn table_alone(asked: string, ahead: bool, added: string = "") -> Result<
     let cause = causes_between(".", base, "HEAD")?
     let tip = WispCommit(git_told(["rev-parse", "HEAD"])?)
     let beside = ahead && !added.is_empty() && kept.rows() == null
-    if !beside || !table_beside(base, cause, kept, tip, RemoteName(added))? {
-        if ahead { println("    ${put_ahead(kept, tip)}") }
-        let _ = landing_table_run(base, cause, kept, ahead)?
+    let early = if ahead { early_of(base, tip) } else { null }
+    mut made = beside && table_beside(base, cause, kept, tip, RemoteName(added), early)?
+    if !made {
+        if ahead { println("    ${put_ahead(kept, tip, () -> early?.gives_way() ?? "")}") }
+        made = landing_table_run(base, cause, kept, early)?
     }
     .Ok(
-        "the landing table holds, and it is kept for a landing that asks for these files beside ${base.substring(0, 10)}",
+        if made { "the landing table holds, and it is kept for a landing that asks for these files beside ${base.substring(0, 10)}" } else { NOT_AHEAD },
     )
+}
+
+/// What is said of a table that is not made ahead of its landing.
+const NOT_AHEAD = "no table is made ahead of the landing, so it is made once that stands"
+
+/// A table made ahead of its landing, which goes behind every landing's own: it takes a place that is free or none, and `over` says why it is
+/// to end, empty while it goes on.
+export type TableEarly = { over: fn() -> string, ended: Cell<string> = Cell.new("") }
+
+impl TableEarly {
+    /// Why it is to end, said once; empty while it goes on.
+    fn gives_way() -> string {
+        if self.ended.get().is_empty() {
+            let why = (self.over)()
+            if !why.is_empty() { println("    the table made ahead ends: ${why}") }
+            self.ended.set(why)
+        }
+        self.ended.get()
+    }
+
+    /// `stops` called once it is to end, looked for every `looked`.
+    fn watched(stops: fn() -> void, looked: Duration = EARLY_LOOKED) {
+        while self.gives_way().is_empty() { sleep(looked) }
+        stops()
+    }
+}
+
+/// How often a table made ahead looks whether a landing's own has begun.
+const EARLY_LOOKED = secs(20)
+
+/// The table of the commit `tip` beside `base`, made ahead of its landing: over once the trunk stands at a newer landing that a table judges, and
+/// somebody makes that one's. The landing of the very files of `tip` is its own.
+fn early_of(base: string, tip: WispCommit) -> TableEarly {
+    let began = last_judged(".")?.after
+    let own = landing_of(base, tip.of).table_lock(".") catch ""
+    TableEarly { over: () -> early_over(".", began, own) }
+}
+
+/// Why a table made ahead ends, begun as the trunk's last landing in the repository at `tree` that a table judges was `began`, and made under the lock
+/// `own`; empty while it goes on.
+export fn early_over(tree: string, began: WispCommit?, own: string) -> string {
+    let last? = last_judged(tree) else { return "" }
+    if last.after == began { return "" }
+    let lock = last.table_lock(tree) catch { return "" }
+    if lock == own || !exists(lock) { "" } else { "the table of the landing ${last.told()} is being made, which goes first" }
 }
 
 /// Whether this runs on the trunk checkout.
@@ -129,13 +177,26 @@ export fn table_of_last(again: bool) -> Result<string, string> {
     let tree = tree_root()?
     let last? = last_judged(tree) else { fail "no landing on ${TRUNK} is known, so none owes a table" }
     if !last.stands_told().is_empty() { println(last.stands_told()) }
-    // what another landing put since says nothing of this one
-    if last_landing(tree)?.after == last.after && (last.kept(tree)?).rows() == null { put_told(tree) }
+    if (last.kept(tree)?).rows() == null {
+        // what another landing put since says nothing of this one
+        if last_landing(tree)?.after == last.after { put_told(tree) }
+        table_pooled(tree, last)
+    }
     table_made(tree, last, again: again)
 }
 
 /// The landing of the commit `tip` on the trunk's `base`, whether it is made yet or not.
 export fn landing_of(base: string, tip: string) -> LandLast { LandLast { before: WispCommit(base), after: WispCommit(tip), stands: WispCommit(tip) } }
+
+/// The table of the commit `of` beside `base` made ahead of its landing, in a tree of its own at `place`: beside the rest of its proof, whose first half
+/// ended on the runner `added`, where one is named.
+export fn table_early(tree: string, base: string, of: string, place: string, added: string) -> Result<
+    string,
+    string,
+> {
+    let words = ["--of", of].concat(if added.is_empty() { [] } else { ["--added", added] })
+    table_made(tree, landing_of(base, of), place, words, early: true)
+}
 
 /// The table of the landing `last` in the repository at `tree`, made in a tree of its own at `place` with `words` more, or waited for
 /// where another makes it. One that is kept stands, unless it is asked for `again`.
@@ -145,6 +206,7 @@ export fn table_made(
     place: string = apart_named("table"),
     words: List<string> = [],
     again: bool = false,
+    early: bool = false,
 ) -> Result<string, string> {
     let making = () -> ran_at(
         tree,
@@ -152,16 +214,19 @@ export fn table_made(
         last.after,
         ["land", "table", "--table", "--base", last.before.of].concat(words),
     ) catch why -> why
-    table_awaited(tree, last, making, again)
+    table_awaited(tree, last, making, again, early)
 }
 
 /// What the table of the landing `last` in the repository at `tree` asks, once `making` or another process left its rows; `making`
-/// says why it left none. What a table measures is known by the tool that makes it, so where the rows stand is asked after the
-/// making as before it.
-export fn table_awaited(tree: string, last: LandLast, making: fn() -> string, again: bool = false) -> Result<
-    string,
-    string,
-> {
+/// says why it left none, and one `early` may leave none and say nothing. What a table measures is known by the tool that makes it, so where the
+/// rows stand is asked after the making as before it.
+export fn table_awaited(
+    tree: string,
+    last: LandLast,
+    making: fn() -> string,
+    again: bool = false,
+    early: bool = false,
+) -> Result<string, string> {
     let lock = last.table_lock(tree)?
     let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
     let lines = last.causes(tree)?
@@ -181,6 +246,7 @@ export fn table_awaited(tree: string, last: LandLast, making: fn() -> string, ag
         let said = making()
         lock_let_go(lock)
         let kept = last.kept(tree)?
+        if kept.rows() == null && early && said.is_empty() { return .Ok(NOT_AHEAD) }
         if kept.rows() == null { fail "the table of ${last.told()} was not made: ${if said.is_empty() { "it ended as one that holds, and no rows of it stand in ${kept.at}" } else { said }}" }
         made = true
     }
@@ -257,8 +323,8 @@ export fn run_refused(name: string, status: int, lost: string, verdict: string) 
 /// branch's `Cost:` lines. Refuses a row past its limit without a line of its own. The rows of a table made before of these two
 /// trees are judged by the lines the branch has now, and it is made again only where a clock of it is past its limit. One that is
 /// made is made over what the pool holds of both compilers; where this tree's is not put yet, on the runner its proof left it on.
-/// Made `ahead` of its landing it is made there or not at all.
-fn landing_table_run(base: string, cause: string, kept: LandKept, ahead: bool) -> Result<
+/// One `early` is made there or not at all: false where it gave way, or no runner is free for it.
+fn landing_table_run(base: string, cause: string, kept: LandKept, early: TableEarly?) -> Result<
     bool,
     string,
 > {
@@ -276,20 +342,19 @@ fn landing_table_run(base: string, cause: string, kept: LandKept, ahead: bool) -
     }
     let tip = kept.proven()?.of ?? ""
     let left = if tip.is_empty() { proof_standing(kept) } else { null }
-    if ahead && tip.is_empty() && left == null { fail "the runner that proved this tree keeps nothing of it, so its table is made once it has landed" }
+    if early != null && !early!.gives_way().is_empty() { return .Ok(false) }
+    if early != null && tip.is_empty() && left == null { fail "the runner that proved this tree keeps nothing of it, so its table is made once it has landed" }
     let line = if left == null { table_line(base, cause, tip) } else { left_line(left!.tip.of, both_line(base, cause, left!.tip.of)) }
     println(
         "    the landing table: the before and the after compilers side by side on one runner${if tip.is_empty() && left == null { "" } else { ", each over what it answered as it was proven" }}${if left == null { "" } else { ", on ${left!.on.of}, which proved this tree's" }}",
     )
     table_cleared(".")?
     // what a proof left stands on its runner alone, so there the rows of the app come last, on that one
-    let beside = if left == null { [table_asked(app_line(base, cause, tip), base, null)] } else { [] }
-    let why = table_ran(
-        kept,
-        table_asked("${ceilings_line(base)?}${line}", base, left?.on),
-        beside,
-        () -> unset_read(kept, base, cause),
-    )
+    let now = early != null
+    let beside = if left == null { [table_asked(app_line(base, cause, tip), base, null, at_once: now)] } else { [] }
+    let asked = table_asked("${ceilings_line(base)?}${line}", base, left?.on, at_once: now)
+    let why = table_ran(kept, asked, beside, () -> unset_read(kept, base, cause), early)
+    if asked.gave_way() { return .Ok(false) }
     if why.is_empty() { .Ok(true) } else { .Err(why) }
 }
 
@@ -302,8 +367,15 @@ fn ceilings_line(base: string) -> Result<string, string> {
     )
 }
 
-/// The run of the table's `line` beside `base`, on `on`, whose proof left there what it lays, or on any runner but those of `avoid`.
-fn table_asked(line: string, base: string, on: RemoteName?, avoid: List<RemoteName> = []) -> RemoteAsked {
+/// The run of the table's `line` beside `base`, on `on`, whose proof left there what it lays, or on any runner but those of `avoid`: one that is free
+/// `at_once`, or none.
+fn table_asked(
+    line: string,
+    base: string,
+    on: RemoteName?,
+    avoid: List<RemoteName> = [],
+    at_once: bool = false,
+) -> RemoteAsked {
     RemoteAsked {
         on: on,
         // what it lays there is links to what that runner holds already
@@ -315,17 +387,33 @@ fn table_asked(line: string, base: string, on: RemoteName?, avoid: List<RemoteNa
         verbose: true,
         avoid: Cell.new(avoid),
         only_wait_ms: PROOF_ENDS_MS,
+        at_once: at_once,
     }
 }
 
+impl RemoteAsked {
+    /// Whether it is one of a table made ahead that was ended for a landing's own, or found no runner free.
+    fn gave_way() -> bool { self.at_once && (self.stopped.get() || self.at.get() == null) }
+}
+
 /// That run, and that of the app's rows `beside` it on a runner of its own, or after it where none was had meanwhile, the rows of both kept as one
-/// table's, then what `unset` says of those: why they refuse, empty where they hold.
-fn table_ran(kept: LandKept, asked: RemoteAsked, beside: List<RemoteAsked>, unset: fn() -> string) -> string {
+/// table's, then what `unset` says of those: why they refuse, empty where they hold. One `early` is ended as it gives way.
+fn table_ran(
+    kept: LandKept,
+    asked: RemoteAsked,
+    beside: List<RemoteAsked>,
+    unset: fn() -> string,
+    early: TableEarly? = null,
+) -> string {
+    let watching = spawn ended_for(early, [asked].concat(beside))
+    defer watching.cancel()
     let going = [spawn ran_refused("the rows of a user's app", b with { taken: asked.taken }) for b in beside]
     let refused = ran_refused("the landing table", asked)
     let first = [g.await catch _c -> "the rows of a user's app were cancelled" for g in going]
+    if asked.gave_way() { return NOT_AHEAD }
     let missed = beside.filter((b) -> b.at.get() == null && !b.stopped.get())
-    let apps = if missed.is_empty() { first } else { missed.map((b) -> ran_refused("the rows of a user's app", b)) }
+    let apps = if missed.is_empty() { first } else { missed.map((b) -> ran_refused("the rows of a user's app", b with { at_once: false })) }
+    if asked.gave_way() { return NOT_AHEAD }
     kept.rows_from(".")
     [refused, ..apps, unset()].filter(!it.is_empty()).join("\n")
 }
@@ -353,6 +441,11 @@ fn unset_read(kept: LandKept, base: string, cause: string) -> string {
     kept.earlier_from(".")
     if kept.earlier() == null { println("    !! they were not read: ${why}") }
     refused()
+}
+
+/// The runs of a table `early` ended once it gives way; nothing where it is a landing's own.
+fn ended_for(early: TableEarly?, runs: List<RemoteAsked>) {
+    if early != null { early!.watched(() -> { for r in runs { r.stop() } }) }
 }
 
 /// The run `asked`: why it refuses, empty where it holds.
@@ -395,24 +488,39 @@ impl TableBeside {
     }
 }
 
-/// The table of the commit `tip` beside `base`, begun as the first half of its proof ends on the runner `added`: false as `made` says it.
-fn table_beside(base: string, cause: string, kept: LandKept, tip: WispCommit, added: RemoteName) -> Result<
-    bool,
-    string,
-> {
+/// The table of the commit `tip` beside `base`, begun as the first half of its proof ends on the runner `added`: false as `made` says it, and where it
+/// gave way as one `early` does.
+fn table_beside(
+    base: string,
+    cause: string,
+    kept: LandKept,
+    tip: WispCommit,
+    added: RemoteName,
+    early: TableEarly?,
+) -> Result<bool, string> {
     table_cleared(".")?
     let asked = table_asked(
         "${ceilings_line(base)?}${table_line(base, cause, tip.of, waits: true)}",
         base,
         null,
         [added],
+        at_once: true,
     )
-    let beside = table_asked(app_line(base, cause, tip.of, waits: true), base, null, [added])
+    let beside = table_asked(
+        app_line(base, cause, tip.of, waits: true),
+        base,
+        null,
+        [added],
+        at_once: true,
+    )
     println(
         "    the landing table: laid on one runner beside the rest of the proof, while ${added.of} sends what the first half added",
     )
-    (TableBeside {
-        lays: () -> table_ran(kept, asked, [beside], () -> unset_read(kept, base, cause)),
+    let made = (TableBeside {
+        lays: () -> {
+            let why = table_ran(kept, asked, [beside], () -> unset_read(kept, base, cause), early)
+            if asked.gave_way() { "" } else { why }
+        },
         stops: () -> {
             asked.stop()
             beside.stop()
@@ -420,7 +528,8 @@ fn table_beside(base: string, cause: string, kept: LandKept, tip: WispCommit, ad
         sends: () -> added_sent(kept, tip, added),
         holds: () -> proof_awaited(kept, tip),
         names: () -> added_named(kept, tip),
-    }).made()
+    }).made()?
+    .Ok(made && !asked.gave_way())
 }
 
 /// The proof of `tip`, which another process makes, waited for: why it does not hold, empty where it does.

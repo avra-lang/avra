@@ -50,11 +50,12 @@ use commands.land_looks.{
 }
 use commands.land_mac.{put_and_ready}
 use commands.land_owed.{LandOwed, suites_owed}
-use commands.land_own_way.{land_own_way, own_way_here, own_way_judged}
+use commands.land_own_way.{client_owed, land_own_way, own_way_here, own_way_judged}
 use commands.land_proof.{
     EMPTY_HALF,
     KEPT_HALF,
     LandNext,
+    SEATED_FIRST_MS,
     UNLINKED,
     beside_line,
     code_told,
@@ -66,24 +67,25 @@ use commands.land_proof.{
     proof_half,
     proof_key_of,
     proof_line,
+    seated_told,
     seeded_key_of,
 }
 use commands.land_put.{named_first, owed_first, proof_known, proof_left, put_here, put_of_last}
 use commands.land_row.{row_over}
 use commands.land_said.{LandClock, every_refusal, unsaid_told}
 use commands.land_suite.{suite_run}
+use commands.land_tree_client.{LandTreeClient}
 use commands.land_seed.{seed_owed, seed_told, seed_tried}
 use commands.land_table.{
     TABLE_MOST_S,
     own_table_told,
-    landing_of,
     on_trunk,
     run_refused,
     table_ahead,
     table_alone,
     table_begun,
+    table_early,
     table_heard,
-    table_made,
     table_of_last,
     table_owed,
     trunk_under,
@@ -142,23 +144,14 @@ impl Runnable for LandCmd {
                 () -> {
                     let of = args.option("of")
                     let base = args.option("base")
+                    let added = args.option("added")
                     if !of.is_empty() && on_trunk() {
-                        let words = [
-                            "--of",
-                            of,
-                            ..[w for w in ["--added", args.option("added")] if !args.option("added").is_empty()],
-                        ]
                         return table_heard(
                             args.arg("task"),
-                            table_made(
-                                tree_root()?,
-                                landing_of(base, of),
-                                args.option("apart"),
-                                words,
-                            ),
+                            table_early(tree_root()?, base, of, args.option("apart"), added),
                         )
                     }
-                    if !base.is_empty() || !on_trunk() { return table_alone(base, !of.is_empty(), args.option("added")) }
+                    if !base.is_empty() || !on_trunk() { return table_alone(base, !of.is_empty(), added) }
                     if !args.has_flag("unmade") { return table_heard(args.arg("task"), table_of_last(true)) }
                     let tree = tree_root()?
                     let putting = spawn put_and_ready(tree)
@@ -672,6 +665,9 @@ fn land_row(args: CliResult) -> Result<string, string> {
     let growth = if args.has_flag("now") { "" } else { growth_held(".", base, "HEAD")? }
     if !growth.is_empty() { println("    ${growth}") }
     clock.ended("held to what it may not grow or owe")
+    let client = client_owed(base)?
+    let making_client = spawn client.made()
+    defer making_client.cancel()
     let keeping = spawn land_kept(".", WispCommit(base), tree)
     let owed = suites_owed(base)?
     clock.ended("what it owes")
@@ -682,7 +678,7 @@ fn land_row(args: CliResult) -> Result<string, string> {
     let ahead = place.waited()?
     clock.ended("its place in the line")
     let kept = keeping.await?
-    let row = row_proven(args, base, tip, owed, budget, cap, ahead, kept, clock)
+    let row = row_proven(args, base, tip, owed, budget, cap, ahead, kept, clock, client)
     place.ended(row is .Ok(_))
     let _ = making.await catch _c -> 0
     // a dry one put its compiler where nobody finds it, and one whose tree is no commit's any more told of other files
@@ -701,6 +697,7 @@ fn row_proven(
     laid: LineAhead?,
     kept: LandKept,
     clock: LandClock,
+    client: LandTreeClient,
 ) -> Result<string, string> {
     let proof_at = LandProofAt {}
     let proof_refused: Cell<string> = Cell.new("")
@@ -719,14 +716,15 @@ fn row_proven(
         proof_at,
         begins,
     )
-    // it needs the most room, so it has its runners before the many that need less
+    // the proof needs the most room and the client keeps nobody waiting, so both have their runners before the many
     let looked = now_ms()
     let seated: Cell<int?> = Cell.new(null)
     let watching = spawn proof_seated(looked, ended, proof_at, seated)
-    while now_ms() - looked < SEATED_FIRST_MS && !ended.get() && seated.get() == null { sleep(ms(200)) }
-    clock.ended("its compiler known or on its runners")
+    while now_ms() - looked < SEATED_FIRST_MS &&
+        !(client.stands() && (ended.get() || seated.get() != null)) { sleep(ms(200)) }
+    clock.ended("its compiler and its client known or on their runners")
     println("    ${clock.told()}")
-    let own_way = spawn own_way_judged(base, tip, args.arg("task"))
+    let own_way = spawn own_way_judged(client, tip, args.arg("task"))
     let suites = suites_judged(
         owed,
         base,
@@ -934,19 +932,10 @@ impl LandProofAt {
     fn seated() -> bool { self.kept.get() != null && self.empty.get() != null }
 }
 
-/// How long the suites wait for the proof to have its runners, in milliseconds.
-const SEATED_FIRST_MS = 90000
-
 /// How long the proof looked for its runners since `looked`, in milliseconds, set in `seated` as it has both.
 fn proof_seated(looked: int, ended: Cell<bool>, at: LandProofAt, seated: Cell<int?>) {
     while !ended.get() && !at.seated() { sleep(ms(200)) }
     if at.seated() { seated.set(now_ms() - looked) }
-}
-
-/// What the record of a landing says of its proof's wait for a runner, `seated` ms long; nothing of one that `ended` and asked for none.
-export fn seated_told(seated: int?, ended: bool) -> string {
-    if seated != null { return "; its proof waited ${seated! / 1000} s for a runner" }
-    if ended { "" } else { "; its proof had no runner yet" }
 }
 
 /// The compiler's own proof in its own task, beside the suites: why it refused is left in `refused`, empty where it holds.
